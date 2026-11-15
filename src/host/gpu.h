@@ -180,6 +180,9 @@ struct GxDrawObjects {
     std::uint32_t blend_id = 0, depth_stencil_id = 0, raster_id = 0;
     // A plugin's draw restyled into the G-buffer (kGxDrawGbuffer, API 19).
     bool gbuffer = false;
+    // Stage 7 (host/mw_native.h): a middleware draw's objects - its library's
+    // own, not GX's (1: YEBIS's) - drawn from GX records built from them.
+    std::uint8_t middleware = 0;
     // The vertex-stage program's object (the domain shader's in a
     // tessellated draw), the pixel shader's and the input layout's, as
     // engine/gx_resources.h ids (0: not known); the renderer finds programs
@@ -432,6 +435,15 @@ void host_gpu_segment_skipped(std::uint64_t ns, bool lost);
 void host_gpu_segment_follows(bool follows);  // BBHOST_GXVK_SEGMENTS_FLAGS=needed: a ready segment follows this draw
 bool host_gpu_segment_flags_needed();
 std::string host_gpu_segment_report(bool spliced_part);  // the builder's line (false), the splices' (true)
+// Stage 7's compare (host/mw_native.h: BBHOST_YEBIS_OBJECTS=2): a middleware
+// draw from its GX records, then today's way into its targets as they were
+// before it - the records' draw's result kept aside, the targets put back -
+// and the two compared texel by texel on the GPU (mw_compare.cpp; its report
+// line says what differed). Begin before the records' draw, between before
+// today's, end after it, on the command processor's thread.
+enum : int { kMwCompareBegin, kMwCompareBetween, kMwCompareEnd };
+void host_gpu_mw_compare(int step);
+std::string host_gpu_mw_compare_report();
 // Runs queued work and waits for it; call before the command processor
 // reads or writes memory the shaders may touch.
 void host_gpu_flush();

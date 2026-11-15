@@ -46,6 +46,7 @@
 #include "host/cb_proof.h"
 #include "host/gxvk.h"
 #include "host/gxvk_homes.h"
+#include "host/mw_native.h"
 #include "host/gxvk_lists.h"
 #include "host/gxvk_lists_internal.h"
 #include "host/list_cb_memo.h"
@@ -719,6 +720,12 @@ void note_fill_last(RtImage& r, std::uint64_t va, std::size_t bytes, const float
 std::atomic<std::uint64_t> g_tess_ls_user_gx{0}, g_tess_ls_user_fallback{0};
 std::atomic<std::uint64_t> g_tess_ls_slot[16] = {}, g_tess_ls_slot_bad[16] = {}, g_tess_ls_table{0};
 std::atomic<std::uint64_t> g_token_draws_seen{0}, g_token_with_gx{0}, g_token_tess{0};
+// Stage 7 (host/mw_native.h): the draw under way is a middleware draw from GX
+// records (host_gpu_draw): its bindings its records mark as known memory are
+// copied as it records, with no lookup (resolve_stage_buffers, plan_vertex_input).
+thread_local bool t_mw_draw = false;
+std::atomic<std::uint64_t> g_mw_draws{0}, g_mw_cb_known{0}, g_mw_vertex_known{0}, g_mw_vertex_known_failed{0}, g_mw_vertex_unknown{0},
+    g_mw_index_known{0};
 // BBHOST_VPORT_SCISSOR=0 leaves viewport scissor 0 out of the draw scissor
 // (for frame comparisons); g_vport_narrowed counts draws it narrows.
 const bool g_vport_scissor = [] {
@@ -14995,6 +15002,14 @@ void render_report() {
                  static_cast<unsigned long long>(g_token_draws_seen.load()), static_cast<unsigned long long>(g_token_with_gx.load()),
                  static_cast<unsigned long long>(g_token_tess.load()));
     }
+    if (g_mw_draws.load()) {
+        host_log("render: middleware draws from GX records (stage 7) %llu: constant buffers copied as known memory %llu, vertex records "
+                 "%llu (%llu known but not copied, %llu not known: today's path), index ranges by their copy %llu",
+                 static_cast<unsigned long long>(g_mw_draws.load()), static_cast<unsigned long long>(g_mw_cb_known.load()),
+                 static_cast<unsigned long long>(g_mw_vertex_known.load()), static_cast<unsigned long long>(g_mw_vertex_known_failed.load()),
+                 static_cast<unsigned long long>(g_mw_vertex_unknown.load()), static_cast<unsigned long long>(g_mw_index_known.load()));
+        if (const std::string mc = mw_copies::report(); !mc.empty()) host_log("render:   the middleware's geometry by its bytes: %s", mc.c_str());
+    }
     if (g_frames_watched) {
         host_log("render: %llu of %llu frames watched went over the brightness mark (%.1f%%)",
                  static_cast<unsigned long long>(g_frames_bright), static_cast<unsigned long long>(g_frames_watched),
@@ -17571,7 +17586,8 @@ void cb_run_draw(std::uint64_t mu_taken) {
 // records: not a dispatch's, YEBIS's or Scaleform's) of the command processor's
 // own (not a run part's, not the pool's), the very draw cb_run_draw was told of.
 bool cb_run_stage(const GxStageRecords* gx) {
-    return t_cb_run && gx && !t_run_draw && t_cb_run_draw == g.draw_calls.load(std::memory_order_relaxed);
+    // (A middleware draw's records - YEBIS's, stage 7 - are not GX's: kept out, as the rule above says.)
+    return t_cb_run && gx && !t_run_draw && !t_mw_draw && t_cb_run_draw == g.draw_calls.load(std::memory_order_relaxed);
 }
 }  // namespace
 
@@ -17904,7 +17920,14 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         // records' handles are read only while the homes are made, and the binding is made out of line: with the homes
         // off - the default - this loop reads and runs what it did before them.)
         std::uint32_t home_handle = 0;
-        if (gxvk_homes::made_on() && gx && plan && base && !b.pointer && i < plan->buffers.size() &&
+        // Stage 7 (host/mw_native.h): a middleware draw's constant buffer its records name as known memory - its
+        // library's bytes, final at the call and kept until the draw has run - is the snapshot below with the
+        // lookups' answers known (no copy version, twin, GPU write still to land or mapping to ask).
+        bool mw_known = false;
+        if (t_mw_draw && gx && plan && base && !b.pointer && i < plan->buffers.size() && plan->buffers[i].source == GxBindingPlan::kCb &&
+            ((gx->obj_cb_set >> plan->buffers[i].slot) & 1) && gx->cb_home[plan->buffers[i].slot] == mw_native::kKnownHandle)
+            mw_known = true;
+        if (!mw_known && gxvk_homes::made_on() && gx && plan && base && !b.pointer && i < plan->buffers.size() &&
             plan->buffers[i].source == GxBindingPlan::kCb && ((gx->obj_cb_set >> plan->buffers[i].slot) & 1))
             home_handle = gx->cb_home[plan->buffers[i].slot];
         if (home_handle && gxvk_homes::bind_on() && !b.written && bytes && !(base & 3) && shape && !t_snapshot_cbs &&
@@ -17987,6 +18010,10 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         // 74-90% of the draws to the command processor in the first session
         // after each update, until the lean variants were built.
         if (!known && !in_heap && outcome == kUnmapped && base && !b.written && gx_ring_holds(base, bytes)) known = true;
+        if (!known && mw_known && !in_heap && outcome == kUnmapped && !b.written) {
+            known = true;
+            bump(g_mw_cb_known);
+        }
         // A run part's draw (BBHOST_RUN_COMMIT) stops at a binding the shader
         // stores to - the store changes what later draws are answered - and at
         // copies to put in place.
@@ -19314,7 +19341,8 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         ends[e] = va + need;
         std::uint64_t placed_need = need;  // what loc must hold (less than need only where a twin's edge cut it, below)
         int handle_result = -1;            // stage 1b's for the record (the import census)
-        if (handles) {
+        // (A middleware draw's record known by its records - stage 7's handle - is no GX buffer's: below.)
+        if (handles && !(t_mw_draw && o.vtx_handle[fe.slot] == mw_native::kKnownHandle)) {
             const std::uint64_t holder = o.vtx_obj[fe.slot];
             const std::uint32_t h = o.vtx_handle[fe.slot];
             const int r = !holder ? gxvk::kFallNoObject
@@ -19345,13 +19373,45 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
             run_part_stop(kRunStopMirror);
             return false;
         }
+        // Stage 7 (host/mw_native.h): a middleware draw's vertex record its records name as known memory - its
+        // library's bytes, final at the call and kept until the draw has run - is copied as the draw records (the
+        // snapshots' ring), shared by the record's elements, with no copy version, window, mirror or import to ask.
+        Located loc;
+        bool windowed = false, mirrored = false, snapped = false;
+        Located snap;  // snapped: the record's snapshot
+        if (t_mw_draw && o.vtx_handle[fe.slot] == mw_native::kKnownHandle) {
+            const RecordShadow* had = nullptr;
+            for (std::size_t k = 0; k < n_shadows; ++k) {
+                if (std::memcmp(shadows[k].w, w, 12) == 0) had = &shadows[k];
+            }
+            if (had && had->snapped) {
+                snap = had->whole;
+                snapped = true;
+            } else {
+                // Its copy by its bytes (mw_copies.cpp: made once, at the second frame the bytes are seen in - YEBIS's
+                // geometry is the same few hundred bytes at every draw), else a snapshot as the draw records.
+                const std::uint64_t rec_bytes = w[2] ? static_cast<std::uint64_t>(w[2]) * stride : fe.offset + bytes;
+                const std::uint64_t read = rec_bytes >= fe.offset + bytes ? draw_read_bytes(w, stride, rec_bytes) : 0;
+                if (read && read <= (1u << 20)) {
+                    snapped = mw_copies::make_locked(va - fe.offset, static_cast<std::uint32_t>(read), snap) ||
+                              shadow_snapshot_known_locked(va - fe.offset, read, snap);
+                }
+            }
+            if (snapped) {
+                loc = {snap.buffer, snap.offset + fe.offset, need};
+                bump(g_mw_vertex_known);
+            } else {
+                bump(g_mw_vertex_known_failed);
+            }
+        } else if (t_mw_draw) {
+            bump(g_mw_vertex_unknown);
+        }
         // GX's upload heap (stage 1c, BBHOST_GXVK_ARENA=1): a record in a renamed
         // copy is bound where GX wrote it, as far as its draw reads - no copy
         // version, window, mirror, snapshot or import to find (host/gxvk_arena.cpp
         // proves the copy holds those bytes until the GPU has done with them).
-        Located loc;
         bool heap_record = false;
-        if (arena_here()) {
+        if (!snapped && arena_here()) {
             const std::uint64_t rec_va = va - fe.offset;
             std::uint64_t lo = 0, hi = 0;
             if (gxvk::arena_heap(&lo, &hi) && rec_va >= lo && rec_va < hi) {
@@ -19367,7 +19427,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
                 }
             }
         }
-        const int version = heap_record ? kCopyVersionNone : copy_version_lookup_locked(va, need, &loc);
+        const int version = heap_record || snapped ? kCopyVersionNone : copy_version_lookup_locked(va, need, &loc);
         if (version != kCopyVersionNone) gxvk_lists::note_order(gxvk_lists::kOrderVertexVersion);
         if (version == kCopyVersionStraddles) {
             if (run_part_stop(kRunStopOrder)) return false;
@@ -19376,9 +19436,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         // In one of the draw's CPU-written windows (YEBIS, host_gpu_draw_window):
         // the copy taken as the draw records, never the ring slot, which the
         // CPU may rewrite for a draw sixteen on before this one runs.
-        bool windowed = false, mirrored = false, snapped = false;
-        Located snap;  // snapped: the record's snapshot
-        if (!heap_record && version != kCopyVersionInside) {
+        if (!snapped && !heap_record && version != kCopyVersionInside) {
             windowed = !t_draw_windows.empty() && draw_window_locked(va, need, loc);
             if (!windowed && !imports_whole()) {
                 // Window imports: the record from the buffer shadow's mirror
@@ -23058,6 +23116,18 @@ bool host_gpu_draw(const GpuDraw& d) {
     struct CanaryAfter {
         ~CanaryAfter() { copy_elide_canary_after_draw(); }
     } canary_after;
+    // Stage 7 (host/mw_native.h): a middleware draw from GX records - YEBIS's (BBHOST_YEBIS_OBJECTS=1).
+    struct MwDraw {
+        const bool on;
+        explicit MwDraw(bool b) : on(b) {
+            if (!on) return;
+            t_mw_draw = true;
+            g_mw_draws.fetch_add(1, std::memory_order_relaxed);
+        }
+        ~MwDraw() {
+            if (on) t_mw_draw = false;
+        }
+    } mw_draw(d.gx_objects && d.gx_objects->middleware && d.gx_objects->records);
     const ResolveKind resolve_kind(d.gx_token ? (d.gx_token_kind ? d.gx_token_kind : "token draw") : "packet draw");
     // The windows given since the last draw are this one's (host_gpu_draw_window).
     t_draw_windows.swap(t_given_windows);
@@ -25293,11 +25363,13 @@ static bool draw_impl(const GpuDraw& d) {
         if (run_part_stop(kRunStopRare)) return false;
         // The wrapper's own draws (Scaleform, the gamma pass, the present)
         // carry no shader objects; one that does and has no id was made
-        // where the registry did not see it.
+        // where the registry did not see it. A middleware draw's objects are
+        // its library's, its programs found by code address (stage 7): not
+        // counted.
         const bool object = ids->shader[0] || ids->shader[2];
-        ++(object ? g_by_id_unseen : g_by_id_none);
+        if (!t_mw_draw) ++(object ? g_by_id_unseen : g_by_id_none);
         static std::set<std::string> logged;
-        if (object && logged.size() < 16 && logged.insert(vs_cp->name).second) {
+        if (object && !t_mw_draw && logged.size() < 16 && logged.insert(vs_cp->name).second) {
             host_log("render: a GX draw from 0x%llx has vertex program %s (object 0x%llx, stages %llx %llx %llx) with no object id",
                      static_cast<unsigned long long>(ids->caller), vs_cp->name.c_str(), static_cast<unsigned long long>(ids->shader[0]),
                      static_cast<unsigned long long>(ids->shader[1]), static_cast<unsigned long long>(ids->shader[2]),
@@ -25894,7 +25966,7 @@ static bool draw_impl(const GpuDraw& d) {
         survey_images(pl.vs.meta(), s.vs_user, "VS");
         survey_images(pl.ps.meta(), s.ps_user, "PS");
     }
-    if (d.gx_objects && !part) {  // a run part's draw leaves the probes to the command processor's
+    if (d.gx_objects && !part && !t_mw_draw) {  // a run part's draw leaves the probes to the command processor's (a middleware draw's objects are not GX's)
         probe_gx_descriptors(pl, *d.gx_objects);
         if (d.gx_objects->records && !d.gx_render) {
             compare_gx_bindings(pl, s.vs_user, s.ps_user, *d.gx_objects);
@@ -28437,6 +28509,11 @@ static bool draw_impl(const GpuDraw& d) {
             return false;
         }
     } else {
+        // Stage 7's compare (mw_compare.cpp): a records' draw keeps its targets' contents aside first; one it cannot is
+        // not drawn (today's is, alone).
+        if (MwCompare* const mc = t_mw_compare) [[unlikely]] {
+            if (!mw_compare_at_pass_locked(*mc, s.color, s.depth, s.depth_control, s.ps_va, stage_images)) return true;
+        }
         g_pass_profile_name = &bind_pl->profile_name;
         begin_pass(s, pass_key(s), sample_hazard);
         if (feedback_census_on()) note_feedback_loops(s, stage_images, 2, bind_pl->name);
@@ -28856,6 +28933,17 @@ static bool draw_impl(const GpuDraw& d) {
                     loc = hl;
                     by_handle = true;
                 }
+            }
+        }
+        // Stage 7 (host/mw_native.h): a middleware draw's indices - its library's bytes, final at the call (YEBIS's
+        // IASetIndexBuffer keeps the address alone: no object to prove them by, so by their bytes) - from their copy
+        // (mw_copies.cpp: made once), bound as a handle's copy is.
+        if (!by_handle && t_mw_draw && !d.indirect_va && index_bytes && index_bytes <= (1u << 16) && !(run && run->list)) {
+            Located c;
+            if (mw_copies::make_locked(d.index_va, static_cast<std::uint32_t>(index_bytes), c)) {
+                loc = c;
+                by_handle = true;
+                bump(g_mw_index_known);
             }
         }
         if (!by_handle && run && run->list && run_part_stop(kRunStopIndex)) return false;  // stage 4b.1b: its indices by handle only

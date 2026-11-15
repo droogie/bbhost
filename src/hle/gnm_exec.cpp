@@ -17,6 +17,7 @@
 #include "host/host_completions.h"
 #include "host/label_landing.h"
 #include "host/list_resolve.h"
+#include "host/mw_native.h"
 #include "host/gxvk_lists.h"
 #include "hle/wait_reg_mem.h"
 #include "engine/gx_resources.h"
@@ -521,6 +522,38 @@ void native_draw(const GpuDrawInputs* in, const char* kind) {
         d.instance_count = a[1] ? a[1] : 1;
     }
     if (!host_gpu_draw(d)) g_draw_failed.fetch_add(1);
+}
+
+// A YEBIS draw's token with the flip on (BBHOST_GX_NATIVE_YEBIS=5): its draw
+// from the inputs its call built, the wrapper's context state completing them
+// (or the register file, for a partial description). False: no draw stored
+// for the token (the flip is off: the draw packet comes next).
+bool yebis_token_draw(std::uint64_t id) {
+    GxYebisDraw yd{};
+    const GpuDrawInputs* yin = hle_gx_yebis_token_draw(id, &yd);
+    if (!yin) return false;
+    g_draws.fetch_add(1);
+    GpuDraw d;
+    d.gx = yin;
+    d.gx_render = true;
+    // Targets, blend, depth and viewport: the wrapper's context state when the
+    // token is complete, else the register file's.
+    d.gx_partial = !yin->complete;
+    d.gx_token = true;
+    d.gx_token_kind = "yebis";
+    d.registers = cp_registers();
+    d.sh = t_regs.sh;
+    d.ctx = t_regs.ctx;
+    d.uconfig = t_regs.uconfig;
+    d.index_count = yd.index_count;
+    d.instance_count = 1;
+    d.index_va = yd.index_va;
+    d.index_type = yd.state_built ? yd.index_type : (t_index_type & 1);
+    if (yd.state_built && !yin->complete && cp_registers()) {
+        hle_gx_wrapper_compare(*yin, yd.index_count, yd.index_va, d.index_type, 1, t_regs.uconfig[0x242], t_regs.sh, t_regs.ctx);
+    }
+    if (!host_gpu_draw(d)) g_draw_failed.fetch_add(1);
+    return true;
 }
 
 void trace_draw(const char* kind, std::uint32_t count, std::uint64_t index_va, std::uint32_t instances = 0,
@@ -2787,32 +2820,26 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             }
             // A YEBIS draw's token. With the flip on the method wrote no draw
             // packet and the CP draws here; otherwise the packet comes next.
+            // Stage 7 (BBHOST_YEBIS_OBJECTS=1): a draw its call stored as GX
+            // records is drawn as a GX-native draw from them; =2 draws it so,
+            // then today's way into its targets as they were before, and
+            // compares the two (host_gpu_mw_compare).
             if (n >= 3 && b[0] == kGxYebisMagic) {
-                GxYebisDraw yd{};
-                if (const GpuDrawInputs* yin = hle_gx_yebis_token_draw(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), &yd)) {
-                    g_draws.fetch_add(1);
-                    GpuDraw d;
-                    d.gx = yin;
-                    d.gx_render = true;
-                    // Targets, blend, depth and viewport: the wrapper's context state when the
-                    // token is complete, else the register file's.
-                    d.gx_partial = !yin->complete;
-                    d.gx_token = true;
-                    d.gx_token_kind = "yebis";
-                    d.registers = cp_registers();
-                    d.sh = t_regs.sh;
-                    d.ctx = t_regs.ctx;
-                    d.uconfig = t_regs.uconfig;
-                    d.index_count = yd.index_count;
-                    d.instance_count = 1;
-                    d.index_va = yd.index_va;
-                    d.index_type = yd.state_built ? yd.index_type : (t_index_type & 1);
-                    if (yd.state_built && !yin->complete && cp_registers()) {
-                        hle_gx_wrapper_compare(*yin, yd.index_count, yd.index_va, d.index_type, 1, t_regs.uconfig[0x242], t_regs.sh, t_regs.ctx);
+                const std::uint64_t yid = b[1] | (static_cast<std::uint64_t>(b[2]) << 32);
+                if (const int objects = mw_native::yebis_objects()) {
+                    if (const GpuDrawInputs* yin = hle_gx_yebis_take(yid)) {
+                        if (objects == 2) host_gpu_mw_compare(kMwCompareBegin);
+                        native_draw(yin, "yebis");
+                        hle_gx_native_release();
+                        if (objects == 2) {
+                            host_gpu_mw_compare(kMwCompareBetween);
+                            yebis_token_draw(yid);
+                            host_gpu_mw_compare(kMwCompareEnd);
+                        }
+                        break;
                     }
-                    if (!host_gpu_draw(d)) g_draw_failed.fetch_add(1);
-                    break;
                 }
+                if (yebis_token_draw(yid)) break;
             }
             if (n >= 3 && b[0] == kGxYebisMagic) {
                 GxYebisDraw want{};

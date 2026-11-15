@@ -2362,6 +2362,21 @@ bool shadow_snapshot_locked(std::uint64_t va, std::uint64_t bytes, Located& loc)
     return snap_copy_locked(va, bytes, loc);
 }
 
+// Stage 7 (host/mw_native.h): [va, va + bytes) of memory whose answers are
+// known - a middleware library's bytes, final at its draw's call and kept until
+// the draw has run - copied into the snapshot ring for the open recording, with
+// none of shadow_snapshot_locked's questions (a page the game rewrites, a twin,
+// a GPU write still to land).
+bool shadow_snapshot_known_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
+    if (!bytes || bytes > kSnapMaxBytes) return false;
+    if (!g_snap.buffer && !g_snap.failed && run_part_stop(kRunStopRing)) return false;  // the ring made in order (BBHOST_RUN_COMMIT)
+    if (g_snap.failed || (!g_snap.buffer && !snap_ring_make())) {
+        g_snap.failed = true;
+        return false;
+    }
+    return snap_copy_locked(va, bytes, loc);
+}
+
 namespace {
 // [va, va+bytes) copied into the snapshot ring now, `loc` the copy (the ring
 // made already).

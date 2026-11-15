@@ -163,6 +163,11 @@ std::uint64_t gx_view_gen(std::uint64_t view);
 std::uint64_t gx_view_gen_by_id(std::uint32_t id);
 // gx_view_extent and gx_view_gen in one lookup: a draw's targets take both.
 std::uint32_t gx_view_extent_gen(std::uint64_t view, std::uint64_t* gen);
+// Stage 7 (host/mw_native.h): a YEBIS view's id, size (gx_view_extent's form)
+// and resource generation, from the views YEBIS made (a table apart from GX's
+// objects; ids stable across re-creations of the same description). False:
+// not known (made before the hooks, or its slot taken by a newer view).
+bool gx_yebis_view(std::uint64_t view, std::uint32_t* id, std::uint32_t* extent, std::uint64_t* gen);
 // Shader-resource views (0x25669a0) and samplers (0x2565b40)
 // are registered too, with their T# (at +0x10) or S# (at +0x0) hashed at
 // creation (gx_words_hash of the 32 bytes). The id of `object` and that hash.

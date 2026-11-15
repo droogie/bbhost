@@ -426,6 +426,11 @@ void hle_gx_yebis_check(const std::uint32_t* sh);
 // With BBHOST_GX_NATIVE_YEBIS=5 the method wrote no draw packet, so the CP
 // draws at the token from these inputs; null when the flip is off.
 const GpuDrawInputs* hle_gx_yebis_token_draw(std::uint64_t id, GxYebisDraw* out);
+// Stage 7 (BBHOST_YEBIS_OBJECTS=1, host/mw_native.h): the draw a YEBIS token
+// stands for, stored by its call as GX records - taken as a GX-native token's
+// slot is (its objects the trace's for native_draw, released with
+// hle_gx_native_release); null when the draw took today's path.
+const GpuDrawInputs* hle_gx_yebis_take(std::uint64_t id);
 // With BBHOST_GX_BACKEND: the GX objects of the draw hle_gx_trace_draw last
 // matched on this thread (null when it did not come through a GX method).
 struct GxDrawObjects;
