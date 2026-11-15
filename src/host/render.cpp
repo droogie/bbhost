@@ -17739,7 +17739,7 @@ struct ListCbArena {
     std::uint32_t next = 0;                               // where the next take looks first (under mu)
     std::atomic<std::uint64_t> takes{0}, full{0}, shared{0};
     std::atomic<std::uint64_t> changed{0};  // copies of the same address and flip not shared: the guest's bytes had changed
-    std::atomic<std::uint64_t> vtx_copies{0}, vtx_bytes{0};  // S5's
+    std::atomic<std::uint64_t> vtx_copies{0}, vtx_bytes{0}, vtx_shared{0};  // S5's (shared: records another's copy held)
 };
 ListCbArena g_list_arena;
 // Its ring's buffer once made (RunDigest's vertex input: the pool's vertex copies lie in it), else none.
@@ -17839,7 +17839,16 @@ bool list_cb_take(VkDeviceSize bytes, VkDeviceSize& at, ListNotes& notes) {
 
 // S5: [va, va + bytes) - the bytes a list-mode draw reads of a vertex record in
 // GX's upload heap - copied into the list arena for the draw under way on this
-// thread, `loc` the copy, its segment noted. The heap's ranges are a
+// thread, its segment noted: `loc` the copy of [lo, hi), which reaches back to
+// the 256-byte line below va and on a stride past the bytes read where the heap
+// holds that much ([va, va + bytes) else). A record's elements with V#s of
+// their own (a stream's elements, each at its offset) then share one copy
+// (list_vertex_record), laid out as guest memory: the attribute offsets of the
+// draw's binding, and the alignment pack_vertex_input asks, are the ones the
+// draw in order gets from the buffer shadow's mirror or the record in place -
+// one copy and one pipeline where a copy an element made five copies and a
+// pipeline no draw in order builds. (The bytes around the record are other
+// allocations of the heap, read and never used.) The heap's ranges are a
 // renamed copy's or a ring allocation's, written by the game on the CPU before
 // the GX call that recorded the draw, and GX hands a range out again only
 // behind an end-of-pipe label that follows the draw's work (decomp/gx's release
@@ -17851,19 +17860,49 @@ bool list_cb_take(VkDeviceSize bytes, VkDeviceSize& at, ListNotes& notes) {
 // splice of a draw copied before the trip falls (ListNotes::heap). False: no
 // arena for them (the ring not made, or in a discrete GPU's host memory), the
 // range not the heap's, or no segment free - the draw stops ('mirrors').
-bool list_vertex_snapshot(std::uint64_t va, std::uint64_t bytes, Located& loc, ListNotes& notes) {
+bool list_vertex_snapshot(std::uint64_t va, std::uint64_t bytes, std::uint32_t stride, Located& loc, std::uint64_t& lo, std::uint64_t& hi,
+                          ListNotes& notes) {
     ListCbArena& a = g_list_arena;
     if (!g_lists_vertex || !a.made.load(std::memory_order_acquire) || !a.vtx_ok || !gxvk::heap_snap_known(va, bytes)) return false;
+    lo = va & ~std::uint64_t{255};
+    hi = va + bytes + stride;
+    if (hi - lo > ListCbArena::kSegment || !gxvk::heap_snap_known(lo, hi - lo)) {
+        lo = va;
+        hi = va + bytes;
+    }
     VkDeviceSize at = 0;
-    if (!list_cb_take(bytes, at, notes)) return false;
+    if (!list_cb_take(hi - lo, at, notes)) return false;
     const VkDeviceSize in_ring = a.base + at;  // (the arena lies in the ring's buffer)
-    std::memcpy(static_cast<std::uint8_t*>(a.ring->map) + in_ring, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), bytes);
-    loc = {a.ring->buffer, in_ring, bytes};
+    std::memcpy(static_cast<std::uint8_t*>(a.ring->map) + in_ring, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(lo)), hi - lo);
+    loc = {a.ring->buffer, in_ring, hi - lo};
     notes.heap = true;
-    // (BBHOST_GXVK_LISTS_VERTEX=2 under a compare: the copy's bytes, for its draw in order to check)
-    if (g_lists_vertex == 2 && run_digest_on()) notes.note_vbytes(va, bytes, fnv1a(static_cast<std::uint8_t*>(a.ring->map) + in_ring, bytes));
     bump(a.vtx_copies);
-    bump(a.vtx_bytes, bytes);
+    bump(a.vtx_bytes, hi - lo);
+    return true;
+}
+// A list-mode draw's vertex record [va, va + bytes) in GX's upload heap (plan_vertex_input): from a copy this draw
+// made already that holds it - `copies` (lo, hi, where), `n` of them - else a new one (list_vertex_snapshot); `at`
+// is the record's place in it (the copy's from va on). BBHOST_GXVK_LISTS_VERTEX=2 under a compare: the record's
+// bytes in the copy noted for its draw in order to check.
+struct ListVertexCopy {
+    std::uint64_t lo = 0, hi = 0;
+    Located where;
+};
+bool list_vertex_record(std::uint64_t va, std::uint64_t bytes, std::uint32_t stride, ListVertexCopy* copies, std::size_t& n, std::size_t most,
+                        Located& at, ListNotes& notes) {
+    std::size_t k = 0;
+    while (k < n && !(copies[k].lo <= va && va + bytes <= copies[k].hi)) ++k;
+    if (k == n) {
+        if (n == most) return false;
+        if (!list_vertex_snapshot(va, bytes, stride, copies[n].where, copies[n].lo, copies[n].hi, notes)) return false;
+        ++n;
+    } else {
+        bump(g_list_arena.vtx_shared);
+    }
+    const ListVertexCopy& c = copies[k];
+    at = {c.where.buffer, c.where.offset + (va - c.lo), c.hi - va};
+    if (g_lists_vertex == 2 && run_digest_on())
+        notes.note_vbytes(va, bytes, fnv1a(static_cast<std::uint8_t*>(g_list_arena.ring->map) + at.offset, bytes));
     return true;
 }
 
@@ -19393,6 +19432,9 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         std::uint8_t served = kServedUnknown;  // how its bytes reach the GPU (VertexServed)
     } shadows[16];
     std::size_t n_shadows = 0;
+    // Stage 4b.1b's list mode (S5): the copies of GX's upload heap this draw's records were given (list_vertex_record).
+    ListVertexCopy list_copies[8];
+    std::size_t n_list_copies = 0;
     // The mirrors' answer for each record this draw asked them about
     // (shadow_mirror_locked, window imports), once per record: an interleaved
     // record's elements all ask about the same range, and a record read in
@@ -19499,8 +19541,8 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
                 if (std::memcmp(shadows[k].w, w, 12) == 0) had = &shadows[k];
             }
             if (had ? !had->snapped || !had->whole.buffer
-                    : rec_bytes < fe.offset + bytes ||
-                          !list_vertex_snapshot(rec_va, draw_read_bytes(w, stride, rec_bytes), snap, *t_run_draw->list)) {
+                    : rec_bytes < fe.offset + bytes || !list_vertex_record(rec_va, draw_read_bytes(w, stride, rec_bytes), stride, list_copies,
+                                                                           n_list_copies, 8, snap, *t_run_draw->list)) {
                 if (gxvk_lists::times()) list_mirror_note(handle_result, rec_va);
                 run_part_stop(kRunStopMirror);
                 return false;
@@ -31759,8 +31801,9 @@ std::string host_gpu_splice_report(bool window) {
                   static_cast<unsigned long long>(g_list_image_stops[1].load()), static_cast<unsigned long long>(g_list_image_stops[2].load()));
     out += buf;
     if (g_lists_vertex) {
-        std::snprintf(buf, sizeof(buf), "vertex records copied from GX's upload heap %llu (%llu KiB)%s; ",
+        std::snprintf(buf, sizeof(buf), "vertex records copied from GX's upload heap %llu (%llu KiB; records in another's copy %llu)%s; ",
                       static_cast<unsigned long long>(g_list_arena.vtx_copies.load()), static_cast<unsigned long long>(g_list_arena.vtx_bytes.load() >> 10),
+                      static_cast<unsigned long long>(g_list_arena.vtx_shared.load()),
                       g_list_arena.vtx_ok ? "" : " - none: the constant-buffer copies' ring not made, or in host memory");
         out += buf;
     }
