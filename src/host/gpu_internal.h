@@ -12,6 +12,7 @@
 #include "host/copy_elide.h"
 #include "host/list_resolve.h"
 #include "host/cache_rw.h"
+#include "host/gxvk_homes.h"
 #include "host/gxvk_lists.h"
 #include "host/stream_ops.h"
 
@@ -1142,6 +1143,10 @@ std::string memory_type_words(std::uint32_t type);
 // once a type and way - the first at the device's start, its probe of the direct memory - the first type kept for a
 // device-loss report.
 void note_import_memory(std::uint32_t type, int how) noexcept;
+// A buffer of create_dev_buffer's usages in memory type `type` (another type of the same properties where the buffer
+// cannot take that one), mapped when host-visible: the constant buffers' homes in host memory
+// (gxvk_homes_vk.cpp homes_block_make). False: no such type or no room.
+bool create_buffer_in_type(DevBuffer& b, std::uint64_t size, std::uint32_t type);
 bool rings_in_vram();
 // Whether a ring of `bytes` may go in memory type `type` (video memory the CPU
 // writes) by its heap's budget (host/ring_budget.h); logs and counts it as left
@@ -2681,12 +2686,19 @@ void copy_versions_flush_locked();
 // Stage 4b.3a(i) (BBHOST_GXVK_HOMES=1): the twin homes' pending GPU copies from their captures, put in place as a batch of
 // their own - at the next pass's start, before a dispatch, transfer or submission, or a put-in-place (no pass open).
 void home_copies_flush_locked();
-// Stage 4b.3c (BBHOST_GXVK_HOMES=1, host/gxvk_homes.h): GX's constant buffers' device-local homes, the command
-// processor's side (gxvk_homes_vk.cpp), every one under g.mu.
-// At the device's choice: homes on (1, compare, or by the default) unless the GPU is integrated, its memory tight or its
-// small video memory under host/gxvk_homes.h kSmallHomesFreeMiB free (`free_at_start`, bytes, the memory policy's); the
-// pool's budget; and the run commit's Windows default given way where the default's rule holds.
-void homes_decide(bool integrated, bool small_vram, bool tight, std::uint64_t free_at_start);
+// Stage 4b.3c (BBHOST_GXVK_HOMES=1, host/gxvk_homes.h): GX's constant buffers' homes, the command processor's side
+// (gxvk_homes_vk.cpp), every one under g.mu.
+// At the device's choice: homes on (1, compare, or by the default) where the device takes them (host/gxvk_homes.h
+// homes_allowed: not an integrated GPU, tight memory or small video memory under kSmallHomesFreeMiB free, unless a
+// setup's switch lets them in), the memory policy - their memory and budget - and the run commit's Windows default
+// given way wherever they end bound.
+void homes_decide(const gxvk_homes::DeviceInfo& d);
+// The homes' memory policy's two halves (host/gxvk_homes.h MemoryPolicy), for every kind of home: a block of `bytes`
+// in the policy's memory - device-local (one that fell into host memory refused) or host memory, mapped - false with
+// no policy or no room; and the room in the kind's line of the budget, taken and given back (false past the line).
+bool homes_block_make(gxvk_homes::Kind kind, DevBuffer& b, std::uint64_t bytes);
+bool homes_budget_take(gxvk_homes::Kind kind, std::uint64_t bytes);
+void homes_budget_give(gxvk_homes::Kind kind, std::uint64_t bytes);
 // A recording begins: the homes GX made and ended since are in the index by address, ended ones taken back once no
 // draw recorded before their end is still to come, their ranges freed once the work that read them has run.
 void homes_begin_recording_locked();

@@ -36,6 +36,11 @@ void set_on() {
     g_mode.store(Mode::kOn, std::memory_order_relaxed);
 }
 
+void set_compare() {
+    g_by_default.store(true, std::memory_order_relaxed);
+    g_mode.store(Mode::kCompare, std::memory_order_relaxed);
+}
+
 namespace {
 
 using u8 = std::uint8_t;

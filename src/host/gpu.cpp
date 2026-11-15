@@ -3083,6 +3083,62 @@ bool create_dev_buffer(DevBuffer& b, std::uint64_t size, bool host_visible, bool
     return true;
 }
 
+bool create_buffer_in_type(DevBuffer& b, std::uint64_t size, std::uint32_t type) {
+    // (The physical device's own memory properties: a GX thread may make a home's block while the device's are still
+    // being read into g.mem_props, init_locked having decided the homes first.)
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(g.phys, &mp);
+    if (type >= mp.memoryTypeCount) return false;
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    if (vkCreateBuffer(g.device, &bci, nullptr, &b.buffer) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(g.device, b.buffer, &req);
+    std::uint32_t t = type;
+    if (!((req.memoryTypeBits >> t) & 1)) {
+        // Another type with the same properties in a heap of the same kind.
+        const VkMemoryType& want = mp.memoryTypes[type];
+        const VkMemoryHeapFlags heap = mp.memoryHeaps[want.heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+        t = UINT32_MAX;
+        for (std::uint32_t i = 0; i < mp.memoryTypeCount && t == UINT32_MAX; ++i) {
+            const VkMemoryType& m = mp.memoryTypes[i];
+            if (((req.memoryTypeBits >> i) & 1) && m.propertyFlags == want.propertyFlags &&
+                (mp.memoryHeaps[m.heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == heap)
+                t = i;
+        }
+    }
+    VkMemoryAllocateFlagsInfo flags{};
+    flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &flags;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = t;
+    if (t == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &b.memory) != VK_SUCCESS) {
+        vkDestroyBuffer(g.device, b.buffer, nullptr);
+        b.buffer = VK_NULL_HANDLE;
+        return false;
+    }
+    vkBindBufferMemory(g.device, b.buffer, b.memory, 0);
+    VkBufferDeviceAddressInfo bai{};
+    bai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    bai.buffer = b.buffer;
+    b.address = vkGetBufferDeviceAddress(g.device, &bai);
+    b.size = size;
+    b.in_host = !(mp.memoryHeaps[mp.memoryTypes[t].heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT);
+    if (mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) vkMapMemory(g.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.map);
+    if (g_va_trace) {
+        const char* owner = bb_memory_owner_now();
+        va_note("buffer made", b.address, b.size, b.map ? 1 : 0, b.in_host ? 1 : 0, owner ? owner : "(no owner)");
+    }
+    return true;
+}
+
 // Whether the rings the CPU writes and every draw's shaders read - the
 // constant-buffer copies (render.cpp's scratch ring: 87% of the constant
 // buffers bound in an RTX 5090's log) and the params ring - go in video
@@ -4360,14 +4416,32 @@ bool init_locked() {
             g_imports_whole.compare_exchange_strong(undecided, mp.windows ? 0 : 1, std::memory_order_relaxed);
         }
         twins_decide(c.type_rank == 4);
-        homes_decide(g.integrated, host_gpu_memory_policy().device == memory_policy::Device::kSmallVram, g.tight,
-                     host_gpu_memory_policy().free_at_start);
+        gxvk_homes::DeviceInfo hd;
+        {
+            const memory_policy::Policy& mp = host_gpu_memory_policy();
+            hd.integrated = g.integrated;
+            hd.integrated_room = mp.device == memory_policy::Device::kIntegratedRoomy;
+            hd.tight = g.tight;
+            hd.small_vram = mp.device == memory_policy::Device::kSmallVram;
+            hd.free_mib = mp.free_at_start >> 20;
+            homes_decide(hd);
+        }
         {
             // Stage 4b.2's switch follows the homes when it is unset (host/gxvk_lists.h settle). Off by their default,
             // the homes' own line said why (null: no second line).
-            const bool hb = gxvk_homes::made_on() && gxvk_homes::bind_on();
+            // Nor where GX's buffers are on today's path (a smaller integrated GPU, tight memory: host/memory_policy.h): the
+            // pool's list mode stops at a vertex record no GX buffer's handle binds, which is nearly every draw's there - on a
+            // Steam Deck with the segments forced it committed none ('mirrors' 90-98% of the draws looked at) and cost 2-3%
+            // of the frame rate through the APU's power.
+            // (Only where the device keeps them there - a discrete card's BBHOST_GXVK_BUFFERS=0 leaves the segments as they were.)
+            const bool homes_bind = gxvk_homes::made_on() && gxvk_homes::bind_on();
+            const bool hb = homes_bind && (gxvk::buffers_on() || !gxvk_homes::device_keeps_buffers(hd));
             const gxvk_homes::Mode hm = gxvk_homes::env_mode();
-            const char* why = hb                                  ? ""
+            const char* why = hb ? ""
+                              : homes_bind ? "GX's buffers are on today's path here (read where they lie): the pool's commits would stop at nearly every "
+                                             "draw's vertex records"
+                              : gxvk_homes::compare_on() && hm == gxvk_homes::Mode::kAuto
+                                  ? "the constant buffers' homes are compared, not bound (a setup's switch at 2)"
                               : hm == gxvk_homes::Mode::kAuto    ? nullptr
                               : hm == gxvk_homes::Mode::kOff     ? "the constant buffers' homes are off (BBHOST_GXVK_HOMES=0)"
                               : hm == gxvk_homes::Mode::kCompare ? "the constant buffers' homes are compared, not bound (BBHOST_GXVK_HOMES=compare)"
@@ -13672,7 +13746,7 @@ bool host_gpu_copy_guest(std::uint64_t dst, std::uint64_t src, std::size_t bytes
     if (dst < src + bytes && src < dst + bytes) return false;
     // BBHOST_GXVK_HOMES=compare (stage 4b.3c): a home this copy writes takes its bytes too (=1 finds the home by
     // locate below, and the copy lands there on the GPU).
-    if (gxvk_homes::env_mode() == gxvk_homes::Mode::kCompare && gxvk_homes::made_on() && hle_kernel_va_mapped(src, bytes)) {
+    if (gxvk_homes::compare_on() && hle_kernel_va_mapped(src, bytes)) {
         const bool captured = cap_at != cb_capture::kNone && g_capture_ring.buffer && cb_capture::piece_live(cap_piece);
         homes_copy_in_staged_locked(dst, bytes, captured ? cb_capture::bytes_at(cap_at) : reinterpret_cast<const void*>(static_cast<std::uintptr_t>(src)));
     }
@@ -14209,8 +14283,7 @@ bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
     note_gpu_write_over_marker("guest copy", dst, src, bytes);
     gxvk::heap_written(gxvk::kHeapGuardCopyVersion, dst, bytes);  // a copy-back's destination is never GX's upload heap (stage 1d.1)
     // BBHOST_GXVK_HOMES=compare: the home takes the version's bytes too, on the GPU and in its mirror (stage 4b.3c).
-    if (gxvk_homes::env_mode() == gxvk_homes::Mode::kCompare && gxvk_homes::made_on())
-        homes_copy_in_locked(dst, bytes, v.copy.buffer, v.offset, v.copy.map);
+    if (gxvk_homes::compare_on()) homes_copy_in_locked(dst, bytes, v.copy.buffer, v.offset, v.copy.map);
     copy_version_add(v);
     bump(g_cv_made);  // not a locked add: that waits for the copy to leave the write-combining buffers
     return true;

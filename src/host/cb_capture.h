@@ -48,6 +48,8 @@ inline Mode mode() { return g_mode.load(std::memory_order_relaxed); }
 inline bool on() { return mode() != Mode::kOff; }
 // The homes on by default (BBHOST_GXVK_HOMES unset): captures as =1's.
 void set_on();
+// ...made in compare mode by a setup's switch at 2 (host/gxvk_homes.h default_at): captures as =compare's.
+void set_compare();
 
 constexpr std::uint32_t kSegments = 16;                 // GX threads with a segment
 constexpr std::uint64_t kSegmentBytes = 4ull << 20;     // each

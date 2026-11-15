@@ -18,6 +18,7 @@
 #include "hle/modules.h"
 #include "host/cb_capture.h"
 #include "host/gpu_internal.h"
+#include "host/gxvk.h"
 #include "host/list_resolve.h"
 #include "host/memory_policy.h"
 #include "log.h"
@@ -68,6 +69,7 @@ struct Home {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceSize offset = 0;
     VkDeviceAddress address = 0;
+    std::uint8_t* map = nullptr;  // a home in host memory: its bytes as the CPU writes them (its fill); device-local: null
     // Whether its fill is recorded: written by the command processor (under g.mu) with release, read with acquire -
     // also by stage 4b's pool, whose list-mode binding (homes_bind_locked) runs outside g.mu and leaves a home not
     // filled yet to the command processor's draw in order.
@@ -117,8 +119,14 @@ struct Block {
 };
 std::vector<Block> g_blocks;
 std::vector<std::pair<std::int32_t, VkDeviceSize>> g_class_free[kClasses];
-std::uint64_t g_budget = 0;          // bytes the pool may hold in ranges taken; 0 until decided
-std::uint64_t g_held = 0, g_held_peak = 0;
+
+// The homes' memory policy (host/gxvk_homes.h MemoryPolicy): written once by homes_decide before g_made is set, read
+// without a lock after it; and what each kind's homes hold against their line.
+MemoryPolicy g_policy;
+constexpr int kKindCount = static_cast<int>(Kind::kKinds);
+std::atomic<std::uint64_t> g_kind_held[kKindCount] = {}, g_kind_peak[kKindCount] = {};
+std::atomic<std::uint64_t> g_blocks_host{0};  // blocks made in host memory (the rest device-local)
+std::atomic<std::uint64_t> g_fills_cpu{0};    // fills written by the CPU into a home in host memory
 // Events for the command processor's index, in the order GX's threads made
 // them: a home made, a home ended, a range covered (unmapped, or given to a new
 // resource - the homes over it end, whatever the registry saw of their buffers).
@@ -275,7 +283,7 @@ void end_locked(std::uint32_t index, Home& e, int why) {
 void free_range(std::int32_t block, VkDeviceSize offset, std::uint8_t cls) {
     std::lock_guard<std::mutex> lk(g_mu);
     g_class_free[cls].emplace_back(block, offset);
-    g_held -= std::min<std::uint64_t>(g_held, class_bytes(cls));
+    homes_budget_give(Kind::kConstant, class_bytes(cls));
 }
 
 void recycle(std::uint32_t index) {
@@ -324,21 +332,30 @@ int pending_lookup(std::uint64_t base, std::uint64_t bytes, Located* out) {
 // where a GPU write of the memory's last user could still land.
 bool fill_locked(Home& e) {
     if (!hle_kernel_va_mapped(e.memory, e.bytes)) return false;
-    begin_recording_locked();
-    const VkCommandBuffer cmd = shadow_upload_cmd_locked();
-    if (!cmd) return false;
-    DevBuffer sb;
-    VkDeviceSize so = 0;
-    if (!acquire_staging_locked(sb, e.bytes, so)) return false;
-    std::memcpy(sb.map, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e.memory)), e.bytes);
-    const VkBufferCopy region{so, e.offset, e.bytes};
-    vkCmdCopyBuffer(cmd, sb.buffer, e.buffer, 1, &region);
-    VkMemoryBarrier mb{};
-    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;  // before every use of the home in the recording
-    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    if (env_mode() == Mode::kCompare) {
+    if (e.map) {
+        // A home in host memory: its bytes written here by the CPU - no staging copy, no transfer. Nothing on the GPU
+        // reads the home yet (this is its first use: no copy into it has been recorded either, ready_for_copy fills
+        // first) or still reads its range (a range is freed once the work that read it has run), and the recording
+        // that binds it is submitted after this write, which the memory's coherence makes visible to it.
+        std::memcpy(e.map, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e.memory)), e.bytes);
+        g_fills_cpu.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        begin_recording_locked();
+        const VkCommandBuffer cmd = shadow_upload_cmd_locked();
+        if (!cmd) return false;
+        DevBuffer sb;
+        VkDeviceSize so = 0;
+        if (!acquire_staging_locked(sb, e.bytes, so)) return false;
+        std::memcpy(sb.map, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e.memory)), e.bytes);
+        const VkBufferCopy region{so, e.offset, e.bytes};
+        vkCmdCopyBuffer(cmd, sb.buffer, e.buffer, 1, &region);
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;  // before every use of the home in the recording
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+    if (compare_on()) {
         if (!e.mirror) e.mirror = new std::uint8_t[e.bytes];
         std::memcpy(e.mirror, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e.memory)), e.bytes);
     }
@@ -353,7 +370,7 @@ bool ready_for_copy(Home& e, std::uint64_t dst, std::uint64_t bytes) {
     if (dst == e.memory && bytes >= e.bytes) {
         e.filled.store(true, std::memory_order_release);
         g_fill_skipped.fetch_add(1, std::memory_order_relaxed);
-        if (env_mode() == Mode::kCompare && !e.mirror) e.mirror = new std::uint8_t[e.bytes]();
+        if (compare_on() && !e.mirror) e.mirror = new std::uint8_t[e.bytes]();
         return true;
     }
     return fill_locked(e);
@@ -378,108 +395,250 @@ void sync_one_locked(Home& e) {
 
 // ---- GX's threads ----
 
-void homes_decide(bool integrated, bool small_vram, bool tight, std::uint64_t free_at_start) {
+namespace {
+
+// BBHOST_GXVK_HOMES_RATE, _APU and _SMALL: unset or 0 today's rule, 1 the setup's homes, 2 (or "compare") made in
+// compare mode there.
+int rule_switch(const char* name) {
+    const char* e = std::getenv(name);
+    if (!e || !*e) return 0;
+    if (std::strcmp(e, "compare") == 0) return 2;
+    return e[0] == '1' ? 1 : e[0] == '2' ? 2 : 0;
+}
+
+// BBHOST_GXVK_HOMES_MEMORY=device|host (unset: by the device, memory_for).
+Memory memory_forced() {
+    const char* e = std::getenv("BBHOST_GXVK_HOMES_MEMORY");
+    if (!e || !*e) return Memory::kNone;
+    if (std::strcmp(e, "host") == 0) return Memory::kHost;
+    if (std::strcmp(e, "device") == 0) return Memory::kDevice;
+    return Memory::kNone;
+}
+
+// The memory type for homes in host memory: host-visible and host-coherent, in a heap that is not device-local, not
+// host-cached (write-combined) where the device has such a type - the GPU reads the homes, the CPU only writes a
+// fill. A device with no heap outside its video memory (lavapipe, whose one heap is the system's) takes its
+// host-visible coherent type: the same RAM. `outside`: the type found is outside every device-local heap; `flags` its
+// property flags. Asked of the physical device itself: the homes are decided before the device's memory properties are
+// read into g.mem_props (gpu.cpp init_locked).
+std::uint32_t host_home_type(bool* outside, VkMemoryPropertyFlags* flags) {
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(g.phys, &mp);
+    constexpr VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    std::uint32_t best[2][2] = {{UINT32_MAX, UINT32_MAX}, {UINT32_MAX, UINT32_MAX}};  // [device-local heap][host-cached]
+    for (std::uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        const VkMemoryType& t = mp.memoryTypes[i];
+        if ((t.propertyFlags & want) != want) continue;
+        const int local = (mp.memoryHeaps[t.heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? 1 : 0;
+        const int cached = (t.propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? 1 : 0;
+        if (best[local][cached] == UINT32_MAX) best[local][cached] = i;
+    }
+    for (int local = 0; local < 2; ++local) {
+        for (int cached = 0; cached < 2; ++cached) {
+            if (best[local][cached] != UINT32_MAX) {
+                if (outside) *outside = local == 0;
+                if (flags) *flags = mp.memoryTypes[best[local][cached]].propertyFlags;
+                return best[local][cached];
+            }
+        }
+    }
+    return UINT32_MAX;
+}
+
+}  // namespace
+
+bool homes_budget_take(Kind kind, std::uint64_t bytes) {
+    const int k = static_cast<int>(kind);
+    const std::uint64_t line = g_policy.line[k];
+    std::uint64_t held = g_kind_held[k].load(std::memory_order_relaxed);
+    do {
+        if (held + bytes > line) return false;
+    } while (!g_kind_held[k].compare_exchange_weak(held, held + bytes, std::memory_order_relaxed));
+    std::uint64_t peak = g_kind_peak[k].load(std::memory_order_relaxed);
+    while (held + bytes > peak && !g_kind_peak[k].compare_exchange_weak(peak, held + bytes, std::memory_order_relaxed)) {
+    }
+    return true;
+}
+
+void homes_budget_give(Kind kind, std::uint64_t bytes) {
+    const int k = static_cast<int>(kind);
+    std::uint64_t held = g_kind_held[k].load(std::memory_order_relaxed);
+    while (!g_kind_held[k].compare_exchange_weak(held, held - std::min(held, bytes), std::memory_order_relaxed)) {
+    }
+}
+
+bool homes_block_make(Kind kind, DevBuffer& b, std::uint64_t bytes) {
+    MemOwner own_mem(kind == Kind::kConstant ? "gxvk homes" : "gxvk homes (vertex and index)");
+    if (g_policy.memory == Memory::kDevice) {
+        if (create_dev_buffer(b, bytes, false) && !b.in_host) return true;
+        if (b.buffer) {  // (fell into host memory: refused, as the device-local pool's rule has it)
+            vkDestroyBuffer(g.device, b.buffer, nullptr);
+            vkFreeMemory(g.device, b.memory, nullptr);
+            g_blocks_refused.fetch_add(1, std::memory_order_relaxed);
+        }
+        b = DevBuffer{};
+        return false;
+    }
+    if (g_policy.memory == Memory::kHost && create_buffer_in_type(b, bytes, g_policy.memory_type)) {
+        g_blocks_host.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    b = DevBuffer{};
+    return false;
+}
+
+void homes_decide(const DeviceInfo& d) {
     Mode m = env_mode();
     const char* budget_env = std::getenv("BBHOST_GXVK_HOMES_BUDGET_MB");
     const bool budget_given = budget_env && *budget_env;
-    const ull free_mib = free_at_start >> 20;
-    // Small video memory: the homes from kSmallHomesFreeMiB free at the start, with the pool's budget; under it off
-    // unless a budget is given (below).
-    const bool small_off = small_refused(small_vram, free_mib, budget_given);
-    // The default's rule (host/gxvk_homes.h default_off). Wherever the homes end bound - by it, or by
-    // BBHOST_GXVK_HOMES=1 where the device takes them (homes_bound) - the run commit on by Windows' default alone gives
-    // way to them and the pool's segments (run_commit_gives_way), before any draw. The frame rate was chosen as the
-    // game's code was patched, before the device.
+    const ull free_mib = d.free_mib;
+    RuleSwitches sw;
+    sw.rate = rule_switch("BBHOST_GXVK_HOMES_RATE");
+    sw.apu = rule_switch("BBHOST_GXVK_HOMES_APU");
+    sw.small = rule_switch("BBHOST_GXVK_HOMES_SMALL");
+    const Memory forced = memory_forced();
+    // Whether homes may be made here (the device rule of before, unless a setup's switch or a forced memory lets them
+    // in) and the default's answer (host/gxvk_homes.h default_at). Wherever the homes end bound - by it, or by
+    // BBHOST_GXVK_HOMES=1 where they may be made (bound_at) - the run commit on by Windows' default alone gives way to
+    // them and the pool's segments (run_commit_gives_way), before any draw. The frame rate was chosen as the game's
+    // code was patched, before the device.
+    // Their memory first: homes in host memory need a host-visible, host-coherent type (every device has one; without
+    // it no home is made, and nothing gives way to them).
+    const Memory memory = memory_for(d, budget_given, forced);
+    bool outside = true;
+    VkMemoryPropertyFlags host_flags = 0;
+    const std::uint32_t host_type = memory == Memory::kHost ? host_home_type(&outside, &host_flags) : UINT32_MAX;
+    const bool no_type = memory == Memory::kHost && host_type == UINT32_MAX;
+    const bool allowed = homes_allowed(d, budget_given, sw, forced != Memory::kNone) && !no_type;
     const unsigned threads = host_cpu_threads();
     const int fps = frame_rate_game_fps();
-    const unsigned off = default_off(integrated, tight, small_off, fps, list_resolve::commit_by_setting(), list_resolve::commit_by_default());
-    const bool gave_way = run_commit_gives_way(homes_bound(m, off, integrated, tight, small_off), list_resolve::commit_by_default());
+    const DefaultIs def = default_at(d, budget_given, fps, list_resolve::commit_by_setting(), list_resolve::commit_by_default(), sw);
+    if (no_type && def.is != Default::kOff) {
+        host_log("gxvk homes: off - the device has no host-visible, host-coherent memory type for homes in host memory");
+        return;
+    }
+    const bool gave_way = run_commit_gives_way(bound_at(m, def, allowed), list_resolve::commit_by_default());
     if (gave_way) list_resolve::commit_give_way();
-    // The default (BBHOST_GXVK_HOMES unset): on as 1 turns them on, or off with its reasons in one line.
-    char by_default[448] = "";
+    char switches[160] = "";
+    if (sw.rate || sw.apu || sw.small || forced != Memory::kNone)
+        std::snprintf(switches, sizeof(switches), "; BBHOST_GXVK_HOMES_RATE=%d, _APU=%d, _SMALL=%d%s%s", sw.rate, sw.apu, sw.small,
+                      forced != Memory::kNone ? ", _MEMORY=" : "", forced == Memory::kHost ? "host" : forced == Memory::kDevice ? "device" : "");
+    // The default (BBHOST_GXVK_HOMES unset): on as 1 turns them on, in compare mode where a setup's switch at 2 lets them
+    // in, or off with its reasons in one line.
+    char by_default[512] = "";
     if (m == Mode::kAuto) {
-        if (off) {
+        if (def.is == Default::kOff) {
             std::string why;
             char b[160];
             const auto add = [&why](const char* w) {
                 if (!why.empty()) why += ", ";
                 why += w;
             };
-            if (off & kDefaultOffIntegrated) add("an integrated GPU");
-            if (off & kDefaultOffTight) add("tight memory");
-            if (off & kDefaultOffSmall) {
+            if (def.off & kDefaultOffIntegrated) add("an integrated GPU");
+            if (def.off & kDefaultOffTight) add("tight memory");
+            if (def.off & kDefaultOffSmall) {
                 std::snprintf(b, sizeof(b), "small video memory, %llu MiB free at the start", free_mib);
                 add(b);
             }
-            if (off & kDefaultOffRate) {
+            if (def.off & kDefaultOffRate) {
                 std::snprintf(b, sizeof(b), "%d fps", fps);
                 add(b);
             }
-            if (off & kDefaultOffRunCommit) add("the run commit on by BBHOST_RUN_COMMIT, which the pool's segments give way to");
-            host_log("gxvk homes: off by default here (%s) - the constant buffers' homes, and with them the draw segments prepared on "
+            if (def.off & kDefaultOffRunCommit) add("the run commit on by BBHOST_RUN_COMMIT, which the pool's segments give way to");
+            host_log("gxvk homes: off by default here (%s%s) - the constant buffers' homes, and with them the draw segments prepared on "
                      "the pool's threads, are on by default only with a graphics card with room or %llu MiB of video memory free at the "
                      "start and a frame rate above %d - at any frame rate where the run commit is on by Windows' default, which gives "
                      "way to them. Decided at start: a frame rate changed in play applies at the next start. BBHOST_GXVK_HOMES=1 turns "
-                     "them on",
-                     why.c_str(), kSmallHomesFreeMiB, kDefaultAboveFps);
+                     "them on%s",
+                     why.c_str(), switches, kSmallHomesFreeMiB, kDefaultAboveFps,
+                     (def.off & (kDefaultOffIntegrated | kDefaultOffTight | kDefaultOffSmall))
+                         ? " where the device takes them; BBHOST_GXVK_HOMES_APU=1 (an integrated GPU) and BBHOST_GXVK_HOMES_SMALL=1 (a card "
+                           "under 5,000 MiB free or with tight memory: homes in host memory) let them in"
+                         : (def.off & kDefaultOffRate) ? "; BBHOST_GXVK_HOMES_RATE=1 at any frame rate"
+                                                       : "");
             return;
         }
         const char* rc = std::getenv("BBHOST_RUN_COMMIT");
-        char card[128];
-        if (small_vram)
-            std::snprintf(card, sizeof(card), "a graphics card with %llu MiB of video memory free at the start (%llu or more)", free_mib,
-                          kSmallHomesFreeMiB);
+        char card[160];
+        if (d.integrated)
+            std::snprintf(card, sizeof(card), "an integrated GPU%s (BBHOST_GXVK_HOMES_APU)", d.integrated_room ? " with 8 GiB of video memory or more" : "");
+        else if (d.tight)
+            std::snprintf(card, sizeof(card), "a graphics card with tight memory (BBHOST_GXVK_HOMES_SMALL)");
+        else if (d.small_vram)
+            std::snprintf(card, sizeof(card), "a graphics card with %llu MiB of video memory free at the start%s", free_mib,
+                          free_mib < kSmallHomesFreeMiB && !budget_given ? " (BBHOST_GXVK_HOMES_SMALL)" : "");
         else
             std::snprintf(card, sizeof(card), "a graphics card with room");
         std::snprintf(by_default, sizeof(by_default),
-                      "on by default: %s, %u hardware threads, %d fps, the run commit %s; decided at start, a frame rate changed in play "
-                      "applies at the next start; BBHOST_GXVK_HOMES=0: off",
-                      card, threads, fps,
+                      "%s by default: %s, %u hardware threads, %d fps%s, the run commit %s; decided at start, a frame rate changed in "
+                      "play applies at the next start; BBHOST_GXVK_HOMES=0: off%s",
+                      def.is == Default::kCompare ? "compared" : "on", card, threads, fps,
+                      fps <= kDefaultAboveFps && !list_resolve::commit_by_default() ? (d.integrated ? "" : " (BBHOST_GXVK_HOMES_RATE)") : "",
                       gave_way    ? "off (on by Windows' default, it gives way to them; BBHOST_RUN_COMMIT=on keeps it on)"
                       : rc && *rc ? "off (BBHOST_RUN_COMMIT)"
-                                  : "off");
-        m = Mode::kHandle;
-        cb_capture::set_on();          // the copy-backs captured at the resolve, as 1 has them
-        list_resolve::follow_homes();  // and the run batching and the part machinery the segments need
+                                  : "off",
+                      switches);
+        if (def.is == Default::kCompare) {
+            m = Mode::kCompare;
+            cb_capture::set_compare();  // the captures compared with the bytes today's path takes, as =compare has them
+        } else {
+            m = Mode::kHandle;
+            cb_capture::set_on();  // the copy-backs captured at the resolve, as 1 has them
+            // And the run batching and the part machinery the segments need - but where the device keeps GX's buffers
+            // on today's path, whose segments stay off (gpu.cpp), the machinery would cost the command processor its
+            // counters' sink lookups for nothing.
+            if (!(device_keeps_buffers(d) && !gxvk::buffers_on())) list_resolve::follow_homes();
+        }
     }
     if (m != Mode::kHandle && m != Mode::kCompare) return;
-    if (integrated || tight) {
-        host_log("gxvk homes: off on this GPU (%s: its video memory is the system's) - BBHOST_GXVK_HOMES takes today's path",
-                 integrated ? "an integrated GPU" : "tight memory");
+    if (!allowed) {
+        host_log("gxvk homes: off on this GPU (%s) - BBHOST_GXVK_HOMES takes today's path; %s",
+                 no_type      ? "no host-visible, host-coherent memory type for homes in host memory"
+                 : d.integrated ? "an integrated GPU: its video memory is the system's"
+                 : d.tight    ? "tight memory"
+                              : "small video memory under 5,000 MiB free at the start: their pool would take the room the images and the mirrors need",
+                 d.integrated ? "BBHOST_GXVK_HOMES_APU=1 makes them there (in host memory under 8 GiB of video memory)"
+                              : "BBHOST_GXVK_HOMES_SMALL=1 makes them in host memory, BBHOST_GXVK_HOMES_BUDGET_MB=N in video memory with that budget");
         return;
     }
-    // Small video memory under kSmallHomesFreeMiB free: off unless a budget is given. Acting out a 4 GB card
-    // (BBHOST_TEST_VRAM_MB=2950) the pool's 80 MiB left the GX copies' pool under the mirrors' cushion, the mirrors grew
-    // and images went to host memory: OY's GPU time 4.7 -> 11.1 ms a flip, 99 -> 80 fps. A budget under the ~60 MiB a
-    // world's constant buffers take would leave most of them on today's path anyway. An 8 GB card (7,249 MiB free under
-    // Windows) took the 128 MiB budget with its frame rate up and its shared GPU memory unchanged (host/gxvk_homes.h).
-    if (small_off) {
-        host_log("gxvk homes: off with small video memory (%llu MiB free at the start, under %llu: their pool would take the room the "
-                 "images and the mirrors need) - BBHOST_GXVK_HOMES takes today's path; BBHOST_GXVK_HOMES_BUDGET_MB=N turns them on with "
-                 "that budget",
-                 free_mib, kSmallHomesFreeMiB);
-        return;
-    }
-    std::uint64_t mib = 128;
-    if (budget_given) mib = std::strtoull(budget_env, nullptr, 10);
+    // The policy: the memory, and the constant buffers' line of the budget (host/gxvk_homes.h constant_line_mib). A
+    // buffer made past it gets no home and takes today's path for its life.
+    MemoryPolicy p;
+    p.memory = memory;
+    p.memory_type = host_type;
+    const std::uint64_t mib = constant_line_mib(d, memory, budget_given, budget_given ? std::strtoull(budget_env, nullptr, 10) : 0);
+    p.line[static_cast<int>(Kind::kConstant)] = mib << 20;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        g_budget = mib << 20;
+        g_policy = p;
     }
     g_bind.store(m == Mode::kHandle, std::memory_order_relaxed);
     g_made.store(true, std::memory_order_release);
     char small[96] = "";
-    if (small_vram) std::snprintf(small, sizeof(small), " (small video memory, %llu MiB free at the start)", free_mib);
+    if (d.small_vram) std::snprintf(small, sizeof(small), " (small video memory, %llu MiB free at the start)", free_mib);
+    char where[200];
+    if (memory == Memory::kHost)
+        std::snprintf(where, sizeof(where), "host memory (memory type %u, %s%s), read by the GPU across its link%s", p.memory_type,
+                      (host_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? "host-cached" : "write-combined",
+                      outside ? "" : "; the device has no heap outside its video memory", forced == Memory::kHost ? " (BBHOST_GXVK_HOMES_MEMORY)" : "");
+    else
+        std::snprintf(where, sizeof(where), "device-local memory%s", forced == Memory::kDevice ? " (BBHOST_GXVK_HOMES_MEMORY)" : "");
     const char* asked = m != Mode::kHandle ? "BBHOST_GXVK_HOMES=compare"
                         : gave_way         ? "BBHOST_GXVK_HOMES=1; the run commit, on by Windows' default, gives way to them: "
                                              "BBHOST_RUN_COMMIT=on keeps it on"
                                            : "BBHOST_GXVK_HOMES=1";
-    host_log("gxvk homes: GX's constant buffers in device-local homes made at their creation, %s (%s); the pool's budget %llu MiB%s",
-             m == Mode::kHandle ? "bound by handle" : "kept beside today's path and checked against it", by_default[0] ? by_default : asked,
-             static_cast<ull>(mib), small);
+    host_log("gxvk homes: GX's constant buffers in homes made at their creation, in %s, %s (%s%s); the pool's budget %llu MiB%s",
+             where, m == Mode::kHandle ? "bound by handle" : "kept beside today's path and checked against it", by_default[0] ? by_default : asked,
+             by_default[0] ? "" : switches, static_cast<ull>(mib), small);
 }
 
 }  // namespace gpu
+
+const gxvk_homes::MemoryPolicy& gxvk_homes::memory_policy() {
+    // (Written once before g_made's release store, never after: a reader that sees the homes made sees it whole.)
+    static const MemoryPolicy none;
+    return g_made.load(std::memory_order_acquire) ? gpu::g_policy : none;
+}
 
 void host_gpu_home_made(std::uint64_t holder, std::uint64_t memory, std::uint32_t bytes, std::uint8_t usage, std::uint8_t cpu, std::uint8_t bind,
                         std::uint32_t spare) {
@@ -516,7 +675,9 @@ void host_gpu_home_made(std::uint64_t holder, std::uint64_t memory, std::uint32_
     VkDeviceSize offset = 0;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (g_held + need > g_budget) {
+        // (The policy's line of the budget for the constant buffers' homes: taken here, given back below if no home
+        // comes of it.)
+        if (!homes_budget_take(Kind::kConstant, need)) {
             why = kNoHomeBudget;
         } else if (!g_free_index.empty()) {
             index = g_free_index.back();
@@ -533,13 +694,7 @@ void host_gpu_home_made(std::uint64_t holder, std::uint64_t memory, std::uint32_
             } else {
                 if (g_blocks.empty() || g_blocks.back().carved + need > g_blocks.back().buf.size) {
                     Block nb;
-                    MemOwner own_mem("gxvk homes");
-                    if (!create_dev_buffer(nb.buf, kBlockBytes, false) || nb.buf.in_host) {
-                        if (nb.buf.buffer) {
-                            vkDestroyBuffer(g.device, nb.buf.buffer, nullptr);
-                            vkFreeMemory(g.device, nb.buf.memory, nullptr);
-                            g_blocks_refused.fetch_add(1, std::memory_order_relaxed);
-                        }
+                    if (!homes_block_make(Kind::kConstant, nb.buf, kBlockBytes)) {
                         why = kNoHomeNoRoom;
                     } else {
                         g_blocks.push_back(std::move(nb));
@@ -553,6 +708,7 @@ void host_gpu_home_made(std::uint64_t holder, std::uint64_t memory, std::uint32_
                 }
             }
         }
+        if (why >= 0 && why != kNoHomeBudget) homes_budget_give(Kind::kConstant, need);
         if (why < 0) {
             if (!g_free_index.empty() && g_free_index.back() == index) {
                 g_free_index.pop_back();
@@ -561,8 +717,6 @@ void host_gpu_home_made(std::uint64_t holder, std::uint64_t memory, std::uint32_
                 if (!g_chunks[c].load(std::memory_order_relaxed)) g_chunks[c].store(new Home[1u << kChunkBits], std::memory_order_release);
                 ++g_next;
             }
-            g_held += need;
-            g_held_peak = std::max(g_held_peak, g_held);
             Home& e = *home_at(index);
             e.holder = holder;
             e.memory = memory;
@@ -572,6 +726,8 @@ void host_gpu_home_made(std::uint64_t holder, std::uint64_t memory, std::uint32_
             e.buffer = g_blocks[static_cast<std::size_t>(block)].buf.buffer;
             e.offset = offset;
             e.address = g_blocks[static_cast<std::size_t>(block)].buf.address + offset;
+            e.map = g_blocks[static_cast<std::size_t>(block)].buf.map ? static_cast<std::uint8_t*>(g_blocks[static_cast<std::size_t>(block)].buf.map) + offset
+                                                                     : nullptr;
             e.end_why.store(0, std::memory_order_relaxed);
             const std::uint32_t gen = gen_of(e.word.load(std::memory_order_relaxed));
             e.word.store(gen << 8 | kLive, std::memory_order_release);
@@ -1029,8 +1185,8 @@ void homes_compare_locked(std::uint32_t handle, std::uint64_t base, std::uint64_
 }
 
 std::string homes_report() {
-    const Mode m = env_mode() == Mode::kAuto && made_on() ? Mode::kHandle : env_mode();
-    if (m != Mode::kHandle && m != Mode::kCompare) return {};
+    if (!made_on()) return {};
+    const Mode m = bind_on() ? Mode::kHandle : Mode::kCompare;
     static const char* const kNoName[kNoHomes] = {"not a constant buffer of default or dynamic usage", "bound as something else too", "CPU access", "size",
                                                   "the pool at its budget", "no device memory", "the table full", "before the device"};
     static const char* const kEndName[kEnds] = {"released", "replaced", "unmapped", "mapped by the CPU", "a GPU access across its edge or a walk's stores"};
@@ -1055,12 +1211,11 @@ std::string homes_report() {
             fl += b;
         }
     }
-    std::uint64_t held = 0, peak = 0, blocks = 0;
+    const std::uint64_t held = g_kind_held[static_cast<int>(Kind::kConstant)].load(), peak = g_kind_peak[static_cast<int>(Kind::kConstant)].load();
+    std::uint64_t blocks = 0;
     std::size_t live = 0;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        held = g_held;
-        peak = g_held_peak;
         blocks = g_blocks.size();
     }
     {
@@ -1069,23 +1224,27 @@ std::string homes_report() {
     }
     char out[1800];
     std::snprintf(out, sizeof(out),
-                  "gxvk homes: %s; made %llu (%llu KiB of constants), none for: %s; %zu live; the pool %llu blocks (%llu MiB), ranges held %llu KiB "
-                  "now, %llu KiB at most; ended: %s; taken back %llu, ranges freed %llu\n"
+                  "gxvk homes: %s; made %llu (%llu KiB of constants), none for: %s; %zu live; the pool %llu blocks (%llu MiB) in %s, ranges held "
+                  "%llu KiB now, %llu KiB at most of a %llu MiB line; ended: %s; taken back %llu, ranges freed %llu\n"
                   "gxvk homes: bindings by handle %llu (%llu after their buffer's end, %llu reading past the buffer's bytes), of a pending "
                   "copy's source %llu, after putting the copies in place first %llu, by address %llu (%llu with a copy pending); by handle to "
-                  "today's path: %s; filled from their memory %llu, a whole copy-back first "
+                  "today's path: %s; filled from their memory %llu (%llu written by the CPU into host memory), a whole copy-back first "
                   "%llu; copies in %llu (%llu staged, %llu refused, %llu taking a pending one's place) in %llu batches (%llu copies, %llu "
                   "overwritten); copied back to their memory %llu (walks %llu, edges %llu, CPU maps %llu)",
-                  m == Mode::kCompare                  ? "compared beside today's path (BBHOST_GXVK_HOMES=compare)"
+                  m == Mode::kCompare ? (env_mode() == Mode::kCompare ? "compared beside today's path (BBHOST_GXVK_HOMES=compare)"
+                                                                      : "compared beside today's path (a setup's switch at 2)")
                   : env_mode() == Mode::kAuto ? "bound by handle (on by default)"
-                                                       : "bound by handle (BBHOST_GXVK_HOMES=1)",
+                                              : "bound by handle (BBHOST_GXVK_HOMES=1)",
                   static_cast<ull>(g_made_n.load()), static_cast<ull>(g_made_bytes.load() >> 10), nh.empty() ? "none" : nh.c_str(), live,
-                  static_cast<ull>(blocks), static_cast<ull>((blocks * kBlockBytes) >> 20), static_cast<ull>(held >> 10),
-                  static_cast<ull>(peak >> 10), en.empty() ? "none" : en.c_str(), static_cast<ull>(g_taken_back.load()),
+                  static_cast<ull>(blocks), static_cast<ull>((blocks * kBlockBytes) >> 20),
+                  g_policy.memory == Memory::kHost ? "host memory" : "device-local memory", static_cast<ull>(held >> 10),
+                  static_cast<ull>(peak >> 10), static_cast<ull>(g_policy.line[static_cast<int>(Kind::kConstant)] >> 20), en.empty() ? "none" : en.c_str(),
+                  static_cast<ull>(g_taken_back.load()),
                   static_cast<ull>(g_ranges_freed.load()), static_cast<ull>(g_bound.load()), static_cast<ull>(g_bound_ended.load()),
                   static_cast<ull>(g_bound_past.load()), static_cast<ull>(g_bound_pending.load()), static_cast<ull>(g_bound_flushed.load()),
                   static_cast<ull>(g_bound_addr.load()), static_cast<ull>(g_addr_pending.load()), fl.empty() ? "none" : fl.c_str(),
-                  static_cast<ull>(g_fills.load()), static_cast<ull>(g_fill_skipped.load()), static_cast<ull>(g_copies_in.load()),
+                  static_cast<ull>(g_fills.load()), static_cast<ull>(g_fills_cpu.load()), static_cast<ull>(g_fill_skipped.load()),
+                  static_cast<ull>(g_copies_in.load()),
                   static_cast<ull>(g_copies_staged.load()), static_cast<ull>(g_copies_refused.load()), static_cast<ull>(g_copies_replaced.load()),
                   static_cast<ull>(g_flushes.load()),
                   static_cast<ull>(g_flush_copies.load()), static_cast<ull>(g_flush_overwritten.load()), static_cast<ull>(g_syncs.load()),

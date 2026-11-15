@@ -283,6 +283,135 @@ int main() {
             check(!list_resolve::duty_wanted(true, true, 0), "BBHOST_RUN_COMMIT_REST=0: no duty", 0, 1);
         }
     }
+    // The setups the rule keeps off, and where their homes lie (BBHOST_GXVK_HOMES_RATE, _APU, _SMALL, _MEMORY): with every
+    // switch 0 the new functions answer as the rule above does, device by device; each switch at 1 lets its setup in
+    // (on by default, bound), at 2 makes its homes in compare mode there; the memory follows the device's class.
+    {
+        using namespace gxvk_homes;
+        const auto dev = [](bool integrated, bool room, bool tight, bool small, unsigned long long free_mib) {
+            DeviceInfo d;
+            d.integrated = integrated;
+            d.integrated_room = room;
+            d.tight = tight;
+            d.small_vram = small;
+            d.free_mib = free_mib;
+            return d;
+        };
+        const DeviceInfo roomy = dev(false, false, false, false, 11000), six = dev(false, false, false, true, 5152),
+                         four = dev(false, false, false, true, 2950), tight4 = dev(false, false, true, false, 3500),
+                         deck = dev(true, false, true, false, 1024), apu_room = dev(true, true, false, false, 10833),
+                         apu_small = dev(true, false, false, false, 512);
+        const DeviceInfo all[] = {roomy, six, four, tight4, deck, apu_room, apu_small};
+        // Every switch 0: default_off_at is default_off, homes_allowed is homes_bound's device test, at every rate, with the
+        // run commit set or on by the platform's default or neither, a budget given or not.
+        for (const DeviceInfo& d : all) {
+            for (int fps : {30, 60, 61, 120, 960}) {
+                for (int rc = 0; rc < 4; ++rc) {
+                    for (bool budget : {false, true}) {
+                        const bool set = rc & 1, by_default = rc & 2;
+                        const bool sref = small_refused(d.small_vram, d.free_mib, budget);
+                        check(default_off_at(d, budget, fps, set, by_default, false, false, false) == default_off(d.integrated, d.tight, sref, fps, set, by_default),
+                              "every switch 0: default_off_at is default_off", d.free_mib, static_cast<std::uint64_t>(fps));
+                        const DefaultIs def = default_at(d, budget, fps, set, by_default, RuleSwitches{});
+                        check(def.is != Default::kCompare, "every switch 0: never compare by default", d.free_mib, static_cast<std::uint64_t>(fps));
+                        check((def.is == Default::kBound) == homes_bound(Mode::kAuto, default_off(d.integrated, d.tight, sref, fps, set, by_default),
+                                                                         d.integrated, d.tight, sref),
+                              "every switch 0: the default binds where it bound", d.free_mib, static_cast<std::uint64_t>(fps));
+                        check(homes_allowed(d, budget, RuleSwitches{}, false) == homes_bound(Mode::kHandle, 0, d.integrated, d.tight, sref),
+                              "every switch 0: =1 takes the devices it took", d.free_mib, budget);
+                    }
+                }
+            }
+        }
+        // Where the homes lie.
+        check(memory_for(roomy, false) == Memory::kDevice && memory_for(six, false) == Memory::kDevice && memory_for(apu_room, false) == Memory::kDevice,
+              "device-local with room, from 5,000 MiB free, on an integrated GPU with 8 GiB or more", 0, 0);
+        check(memory_for(four, false) == Memory::kHost && memory_for(tight4, false) == Memory::kHost && memory_for(deck, false) == Memory::kHost &&
+                  memory_for(apu_small, false) == Memory::kHost,
+              "host memory under 5,000 MiB free, with tight memory, on a smaller integrated GPU", 2950, 0);
+        check(memory_for(four, true) == Memory::kDevice, "under 5,000 MiB free with a budget given: device-local, as before", 2950, 1);
+        check(memory_for(dev(true, true, true, false, 9000), false) == Memory::kHost, "an integrated GPU with room but tight memory: host memory", 9000, 0);
+        check(memory_for(roomy, false, Memory::kHost) == Memory::kHost && memory_for(deck, false, Memory::kDevice) == Memory::kDevice,
+              "BBHOST_GXVK_HOMES_MEMORY wins", 0, 0);
+        // Each switch lets its setup in: the rate (a discrete card under Linux at 60 and 30), an integrated GPU (at any rate:
+        // its CPU time is its GPU's power), small and tight discrete cards.
+        RuleSwitches rate1, rate2, apu1, apu2, small1, small2;
+        rate1.rate = 1;
+        rate2.rate = 2;
+        apu1.apu = 1;
+        apu2.apu = 2;
+        small1.small = 1;
+        small2.small = 2;
+        for (int fps : {30, 60}) {
+            check(default_at(roomy, false, fps, false, false, RuleSwitches{}).is == Default::kOff &&
+                      default_at(roomy, false, fps, false, false, RuleSwitches{}).off == kDefaultOffRate,
+                  "Linux at 60 and 30: off, the rate's reason", 0, static_cast<std::uint64_t>(fps));
+            check(default_at(roomy, false, fps, false, false, rate1).is == Default::kBound, "BBHOST_GXVK_HOMES_RATE=1: bound at 60 and 30", 1,
+                  static_cast<std::uint64_t>(fps));
+            check(default_at(roomy, false, fps, false, false, rate2).is == Default::kCompare, "BBHOST_GXVK_HOMES_RATE=2: compared at 60 and 30", 2,
+                  static_cast<std::uint64_t>(fps));
+            check(default_at(roomy, false, fps, false, false, apu1).is == Default::kOff && default_at(roomy, false, fps, false, false, small1).is == Default::kOff,
+                  "the others' switches leave a discrete card's rate alone", 3, static_cast<std::uint64_t>(fps));
+            // The Steam Deck: off for three reasons at its 30 and 60; let in by _APU alone, at any rate.
+            check(default_at(deck, false, fps, false, false, RuleSwitches{}).off == (kDefaultOffIntegrated | kDefaultOffTight | kDefaultOffRate),
+                  "the Deck: an integrated GPU, tight memory, the rate", 1024, static_cast<std::uint64_t>(fps));
+            check(default_at(deck, false, fps, false, false, apu1).is == Default::kBound && default_at(deck, false, fps, false, false, apu2).is == Default::kCompare,
+                  "the Deck with BBHOST_GXVK_HOMES_APU=1 bound, =2 compared, at 60 and 30", 1024, static_cast<std::uint64_t>(fps));
+            check(default_at(deck, false, fps, false, false, rate1).is == Default::kOff && default_at(deck, false, fps, false, false, small1).is == Default::kOff,
+                  "the Deck stays off by the other switches", 1024, static_cast<std::uint64_t>(fps));
+            // Windows' integrated GPUs (the run commit on by the platform's default): let in, and the run commit gives way.
+            check(default_at(apu_room, false, fps, false, true, apu1).is == Default::kBound &&
+                      run_commit_gives_way(bound_at(Mode::kAuto, default_at(apu_room, false, fps, false, true, apu1), true), true),
+                  "a roomy APU under Windows with _APU=1: bound, the run commit gives way", 10833, static_cast<std::uint64_t>(fps));
+            check(!run_commit_gives_way(bound_at(Mode::kAuto, default_at(apu_room, false, fps, false, true, apu2), true), true),
+                  "compared (=2), the run commit stays", 10833, static_cast<std::uint64_t>(fps));
+        }
+        // Small and tight discrete cards: _SMALL lets them in (host memory), at any rate under Windows and above 60 under Linux.
+        check(default_at(four, false, 960, false, false, RuleSwitches{}).off == kDefaultOffSmall && default_at(tight4, false, 960, false, false, RuleSwitches{}).off == kDefaultOffTight,
+              "4 GB and tight cards off by their reasons", 2950, 960);
+        check(default_at(four, false, 960, false, false, small1).is == Default::kBound && default_at(tight4, false, 960, false, false, small1).is == Default::kBound &&
+                  default_at(four, false, 60, false, true, small1).is == Default::kBound,
+              "BBHOST_GXVK_HOMES_SMALL=1: bound (above 60 under Linux, at 60 under Windows)", 2950, 1);
+        check(default_at(four, false, 60, false, false, small1).off == kDefaultOffRate && default_at(four, false, 60, false, false, [] {
+                                                                                          RuleSwitches s;
+                                                                                          s.small = 1;
+                                                                                          s.rate = 1;
+                                                                                          return s;
+                                                                                      }()).is == Default::kBound,
+              "a small card under Linux at 60 needs the rate's switch too", 2950, 60);
+        check(default_at(four, false, 960, false, false, small2).is == Default::kCompare && default_at(tight4, false, 960, false, false, small2).is == Default::kCompare,
+              "BBHOST_GXVK_HOMES_SMALL=2: compared", 2950, 2);
+        check(default_at(six, false, 960, false, false, small2).is == Default::kBound && default_at(roomy, false, 960, false, false, small2).is == Default::kBound,
+              "a switch at 2 changes nothing where its 0 binds already", 5152, 2);
+        // The run commit turned on by its setting keeps them off whatever the switches say.
+        {
+            RuleSwitches every;
+            every.rate = every.apu = every.small = 1;
+            for (const DeviceInfo& d : all)
+                check(default_at(d, false, 960, true, false, every).off == kDefaultOffRunCommit, "BBHOST_RUN_COMMIT set keeps them off", d.free_mib, 1);
+        }
+        // =1 binds wherever the device takes them; the switches let =1 in where they let the default in.
+        check(!homes_allowed(deck, false, RuleSwitches{}, false) && homes_allowed(deck, false, apu1, false) && homes_allowed(deck, false, apu2, false),
+              "=1 on the Deck: with _APU", 1024, 1);
+        check(!homes_allowed(four, false, RuleSwitches{}, false) && homes_allowed(four, false, small1, false) && homes_allowed(four, true, RuleSwitches{}, false) &&
+                  !homes_allowed(tight4, false, RuleSwitches{}, false) && homes_allowed(tight4, false, small1, false),
+              "=1 on a 4 GB or tight card: with _SMALL (or a budget, device-local)", 2950, 1);
+        check(homes_allowed(deck, false, RuleSwitches{}, true) && homes_allowed(four, false, RuleSwitches{}, true), "a forced memory takes any device", 0, 1);
+        check(bound_at(Mode::kHandle, DefaultIs{}, true) && !bound_at(Mode::kHandle, DefaultIs{}, false) && !bound_at(Mode::kCompare, {Default::kBound, 0}, true) &&
+                  !bound_at(Mode::kOff, {Default::kBound, 0}, true) && bound_at(Mode::kAuto, {Default::kBound, 0}, false) &&
+                  !bound_at(Mode::kAuto, {Default::kCompare, 0}, true),
+              "bound_at: the default's answer, =1 where allowed, nothing else", 0, 0);
+        // Where the device keeps GX's buffers on today's path (a smaller integrated GPU, tight memory), the segments and
+        // their part machinery stay off with the homes on.
+        check(device_keeps_buffers(deck) && device_keeps_buffers(apu_small) && device_keeps_buffers(tight4) && !device_keeps_buffers(apu_room) &&
+                  !device_keeps_buffers(roomy) && !device_keeps_buffers(four) && !device_keeps_buffers(six),
+              "the devices that keep GX's buffers on today's path", 0, 0);
+        // The constant buffers' line: 96 MiB on a smaller integrated GPU in host memory, 128 elsewhere, a budget given wins.
+        check(constant_line_mib(deck, Memory::kHost, false, 0) == 96 && constant_line_mib(apu_small, Memory::kHost, false, 0) == 96 &&
+                  constant_line_mib(four, Memory::kHost, false, 0) == 128 && constant_line_mib(roomy, Memory::kDevice, false, 0) == 128 &&
+                  constant_line_mib(apu_room, Memory::kDevice, false, 0) == 128 && constant_line_mib(deck, Memory::kHost, true, 64) == 64,
+              "the constant line", 96, 128);
+    }
 
     std::mt19937_64 rng(4321);
     HomeIndex ix;
