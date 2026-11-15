@@ -398,14 +398,9 @@ void sync_one_locked(Home& e) {
 
 namespace {
 
-// BBHOST_GXVK_HOMES_RATE, _APU and _SMALL: unset or 0 today's rule, 1 the setup's homes, 2 (or "compare") made in
-// compare mode there.
-int rule_switch(const char* name) {
-    const char* e = std::getenv(name);
-    if (!e || !*e) return 0;
-    if (std::strcmp(e, "compare") == 0) return 2;
-    return e[0] == '1' ? 1 : e[0] == '2' ? 2 : 0;
-}
+// BBHOST_GXVK_HOMES_RATE, _APU and _SMALL (host/gxvk_homes.h rule_switch_value): unset kRuleSwitchesUnset's value
+// (RATE 1, the others 0), 0 the rule before them, 1 the setup's homes, 2 (or "compare") made in compare mode there.
+int rule_switch(const char* name, int unset) { return rule_switch_value(std::getenv(name), unset); }
 
 // BBHOST_GXVK_HOMES_MEMORY=device|host (unset: by the device, memory_for).
 Memory memory_forced() {
@@ -503,9 +498,9 @@ void homes_decide(const DeviceInfo& d) {
     const bool budget_given = budget_env && *budget_env;
     const ull free_mib = d.free_mib;
     RuleSwitches sw;
-    sw.rate = rule_switch("BBHOST_GXVK_HOMES_RATE");
-    sw.apu = rule_switch("BBHOST_GXVK_HOMES_APU");
-    sw.small = rule_switch("BBHOST_GXVK_HOMES_SMALL");
+    sw.rate = rule_switch("BBHOST_GXVK_HOMES_RATE", kRuleSwitchesUnset.rate);
+    sw.apu = rule_switch("BBHOST_GXVK_HOMES_APU", kRuleSwitchesUnset.apu);
+    sw.small = rule_switch("BBHOST_GXVK_HOMES_SMALL", kRuleSwitchesUnset.small);
     const Memory forced = memory_forced();
     // Whether homes may be made here (the device rule of before, unless a setup's switch or a forced memory lets them
     // in) and the default's answer (host/gxvk_homes.h default_at). Wherever the homes end bound - by it, or by
@@ -530,7 +525,7 @@ void homes_decide(const DeviceInfo& d) {
     const bool gave_way = run_commit_gives_way(bound_at(m, def, allowed), list_resolve::commit_by_default());
     if (gave_way) list_resolve::commit_give_way();
     char switches[160] = "";
-    if (sw.rate || sw.apu || sw.small || forced != Memory::kNone)
+    if (sw.rate != kRuleSwitchesUnset.rate || sw.apu != kRuleSwitchesUnset.apu || sw.small != kRuleSwitchesUnset.small || forced != Memory::kNone)
         std::snprintf(switches, sizeof(switches), "; BBHOST_GXVK_HOMES_RATE=%d, _APU=%d, _SMALL=%d%s%s", sw.rate, sw.apu, sw.small,
                       forced != Memory::kNone ? ", _MEMORY=" : "", forced == Memory::kHost ? "host" : forced == Memory::kDevice ? "device" : "");
     // The default (BBHOST_GXVK_HOMES unset): on as 1 turns them on, in compare mode where a setup's switch at 2 lets them
@@ -557,14 +552,14 @@ void homes_decide(const DeviceInfo& d) {
             if (def.off & kDefaultOffRunCommit) add("the run commit on by BBHOST_RUN_COMMIT, which the pool's segments give way to");
             host_log("gxvk homes: off by default here (%s%s) - the constant buffers' homes, and with them the draw segments prepared on "
                      "the pool's threads, are on by default only with a graphics card with room or %llu MiB of video memory free at the "
-                     "start and a frame rate above %d - at any frame rate where the run commit is on by Windows' default, which gives "
-                     "way to them. Decided at start: a frame rate changed in play applies at the next start. BBHOST_GXVK_HOMES=1 turns "
-                     "them on%s",
+                     "start, at any frame rate (with BBHOST_GXVK_HOMES_RATE=0 above %d fps only, where the run commit is not on by "
+                     "Windows' default; where it is, it gives way to them). Decided at start: a frame rate changed in play applies at "
+                     "the next start. BBHOST_GXVK_HOMES=1 turns them on%s",
                      why.c_str(), switches, kSmallHomesFreeMiB, kDefaultAboveFps,
                      (def.off & (kDefaultOffIntegrated | kDefaultOffTight | kDefaultOffSmall))
                          ? " where the device takes them; BBHOST_GXVK_HOMES_APU=1 (an integrated GPU) and BBHOST_GXVK_HOMES_SMALL=1 (a card "
                            "under 5,000 MiB free or with tight memory: homes in host memory) let them in"
-                         : (def.off & kDefaultOffRate) ? "; BBHOST_GXVK_HOMES_RATE=1 at any frame rate"
+                         : (def.off & kDefaultOffRate) ? "; BBHOST_GXVK_HOMES_RATE unset or 1 at any frame rate"
                                                        : "");
             return;
         }

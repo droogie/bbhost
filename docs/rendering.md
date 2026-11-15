@@ -959,13 +959,14 @@ each draw of a segment that would have been spliced with its commit. On an RTX
 0.35-0.5 us a spliced draw, and the frame rate rose 5-11% at Old Yharnam,
 where the command processor had been the limit.
 
-**On by default above 60 fps, and on Windows at any rate (`BBHOST_GXVK_HOMES`
-unset).** The constant buffers' homes - and with them the segments and the
-copy-back captures they take - are on by default only where the frame rate can gain from them: a graphics card with
-room, or one with small video memory that has 5,000 MiB or more free at the
-start (the homes' own rule below: not an integrated GPU, no tight memory), and
-a frame rate above 60 (a fixed rate above 60, or Display-Limited on a display
-above 60 Hz). The pool takes its threads from the CPUs the process may run on
+**On by default with a card with room (`BBHOST_GXVK_HOMES` unset).** The
+constant buffers' homes - and with them the segments and the copy-back
+captures they take - are on by default with a graphics card with room, or one
+with small video memory that has 5,000 MiB or more free at the start (the
+homes' own rule below: not an integrated GPU, no tight memory), at any frame
+rate since v0.2.36; before it, under Linux, only where the frame rate could
+gain from them, above 60 (a fixed rate above 60, or Display-Limited on a
+display above 60 Hz), which `BBHOST_GXVK_HOMES_RATE=0` keeps. The pool takes its threads from the CPUs the process may run on
 (its CPU affinity, so a `taskset` counts): two from 16 hardware threads, one
 from 8, none under 8, where the homes go on alone. With fewer threads the old
 path's command processor competes with the game's own, and the homes win
@@ -977,8 +978,8 @@ Windows on an RTX 3070 Ti Laptop GPU with the game on 8 hardware threads
 (`start /affinity FF`) the default ran Old Yharnam 42% faster than the run
 commit and the other four places 3.2-6.3%, the process 19-51 points of CPU
 lower but at Old Yharnam. On Linux at 60 and below the frame
-waits for its limit anyway, and the command processor draws in order as it
-did before them. On Windows, where the run commit is on by default, the
+waits for its limit anyway: the pool rests at the cap, and the homes cost
+nothing measured there (`BBHOST_GXVK_HOMES_RATE`, below). On Windows, where the run commit is on by default, the
 homes take its place at any frame rate: the run commit gives way to them and
 the pool rests while a cap holds the frame (its duty rule, below). At a true
 60 on an RTX 3070 Ti Laptop GPU (1080p, alternating runs) they took 15-33
@@ -996,18 +997,19 @@ places 2.6-4.7%, the GPU's time no longer) and 24% faster than the old path
 on an RTX 4070 under Linux (the Nightmare of Mensis 6.3%, Central Yharnam
 level, the GPU's time 2.6% longer), no image pushed to host memory.
 
-**The setups the rule leaves on the old path: one switch each
-(`BBHOST_GXVK_HOMES_RATE`, `_APU`, `_SMALL`).** Linux at 60 fps and below, an
-integrated GPU, and a card under 5,000 MiB free or with tight memory keep the
-path before the homes by default: each of their constant buffers is resolved
-through copy versions, twins and pending GPU writes on the command processor
-(and under Windows the run commit is on there). Each has a switch: unset or 0
-today's rule, 1 its homes on by default there, 2 (or `compare`) its homes made
-there in compare mode - today's path bound, each binding checked against the
-home's mirror. Measured with alternating runs on an RTX 4070 (Linux) and the
+**The setups the rule left on the old path: one switch each
+(`BBHOST_GXVK_HOMES_RATE`, `_APU`, `_SMALL`).** Linux at 60 fps and below
+(until v0.2.36), an integrated GPU, and a card under 5,000 MiB free or with
+tight memory keep the path before the homes by default: each of their
+constant buffers is resolved through copy versions, twins and pending GPU
+writes on the command processor (and under Windows the run commit is on
+there). Each has a switch: 0 the rule before, 1 its homes on by default
+there, 2 (or `compare`) its homes made there in compare mode - today's path
+bound, each binding checked against the home's mirror. Unset, the rate's is 1
+since v0.2.36 and the others' 0. Measured with alternating runs on an RTX 4070 (Linux) and the
 laptop's RTX 3070 Ti and Radeon 680M (Windows):
-- `BBHOST_GXVK_HOMES_RATE=1`, Linux at 60 fps and below, the pool resting at
-  the cap: at a true 60 at Old Yharnam, the Nightmare of Mensis, Cainhurst's
+- `BBHOST_GXVK_HOMES_RATE=1` (the default since v0.2.36), Linux at 60 fps
+  and below, the pool resting at the cap: at a true 60 at Old Yharnam, the Nightmare of Mensis, Cainhurst's
   courtyard, Central Yharnam, the sewer pit and the Hunter's Dream the frame
   rate and the slowest frames stayed the same and the process's CPU within its
   run-to-run noise, and at 30 fps the same at three of them. The one cost
@@ -1379,9 +1381,9 @@ as today, runs the proof over the sources as 1 would, and compares each
 version with its source at its batch.
 
 **Constant buffers in device-local homes made at their creation, bound by
-handle (`BBHOST_GXVK_HOMES`, on by default above 60 fps - on Windows at any
-rate - with a card with room or 5,000 MiB free, the run commit giving way on
-Windows: "On by default above 60 fps, and on Windows at any rate" above).** A
+handle (`BBHOST_GXVK_HOMES`, on by default with a card with room or 5,000
+MiB free, the run commit giving way on Windows: "On by default with a card
+with room" above).** A
 constant buffer's own memory is written only by GX's GPU copies: every
 UpdateSubresource of one, and every Map of a dynamic one, writes a renamed
 copy, and the map resolves copy the renames back. With `BBHOST_GXVK_HOMES=1`

@@ -12,9 +12,10 @@
 // the writer put where they are (no freed list read back); every list retired
 // is freed once the readers are done (concurrent_test).
 // The handle's packing is checked too (host/gxvk_homes.h), and the default's
-// rule (default_off: on only with a card with room or 5,000 MiB of small video
-// memory free and a frame rate above 60 - at any frame rate where the run
-// commit is on by the platform's default; any number of threads;
+// rule (default_off, BBHOST_GXVK_HOMES_RATE=0's: on only with a card with room
+// or 5,000 MiB of small video memory free and a frame rate above 60 - at any
+// frame rate where the run commit is on by the platform's default, and with
+// the rate's switch unset since v0.2.36 (kRuleSwitchesUnset); any number of threads;
 // small_refused; homes_bound and run_commit_gives_way: Windows' run commit
 // gives way wherever the homes are bound, by the rule or BBHOST_GXVK_HOMES=1).
 #include "host/gxvk_homes.h"
@@ -352,6 +353,21 @@ int main() {
                   static_cast<std::uint64_t>(fps));
             check(default_at(roomy, false, fps, false, false, apu1).is == Default::kOff && default_at(roomy, false, fps, false, false, small1).is == Default::kOff,
                   "the others' switches leave a discrete card's rate alone", 3, static_cast<std::uint64_t>(fps));
+            // The switches unset (kRuleSwitchesUnset, since v0.2.36: the rate's 1): a card with room, or 5,000 MiB free, bound under
+            // Linux at 60 and 30; an integrated GPU, a 4 GB card and tight memory off by their own reasons, the rate's not among them.
+            check(default_at(roomy, false, fps, false, false, kRuleSwitchesUnset).is == Default::kBound &&
+                      default_at(six, false, fps, false, false, kRuleSwitchesUnset).is == Default::kBound,
+                  "unset: a card with room or 5,000 MiB free bound under Linux at 60 and 30", 5152, static_cast<std::uint64_t>(fps));
+            check(default_at(deck, false, fps, false, false, kRuleSwitchesUnset).off == (kDefaultOffIntegrated | kDefaultOffTight) &&
+                      default_at(apu_room, false, fps, false, false, kRuleSwitchesUnset).off == kDefaultOffIntegrated &&
+                      default_at(apu_small, false, fps, false, false, kRuleSwitchesUnset).off == kDefaultOffIntegrated,
+                  "unset: integrated GPUs off, not for the rate", 1024, static_cast<std::uint64_t>(fps));
+            check(default_at(four, false, fps, false, false, kRuleSwitchesUnset).off == kDefaultOffSmall &&
+                      default_at(tight4, false, fps, false, false, kRuleSwitchesUnset).off == kDefaultOffTight,
+                  "unset: a 4 GB card and tight memory off by their reasons", 2950, static_cast<std::uint64_t>(fps));
+            check(default_at(roomy, false, fps, false, true, kRuleSwitchesUnset).is == Default::kBound &&
+                      default_at(roomy, false, fps, true, false, kRuleSwitchesUnset).off == kDefaultOffRunCommit,
+                  "unset: Windows' run commit gives way as before, BBHOST_RUN_COMMIT set keeps them off", 0, static_cast<std::uint64_t>(fps));
             // The Steam Deck: off for three reasons at its 30 and 60; let in by _APU alone, at any rate.
             check(default_at(deck, false, fps, false, false, RuleSwitches{}).off == (kDefaultOffIntegrated | kDefaultOffTight | kDefaultOffRate),
                   "the Deck: an integrated GPU, tight memory, the rate", 1024, static_cast<std::uint64_t>(fps));
@@ -383,6 +399,14 @@ int main() {
               "BBHOST_GXVK_HOMES_SMALL=2: compared", 2950, 2);
         check(default_at(six, false, 960, false, false, small2).is == Default::kBound && default_at(roomy, false, 960, false, false, small2).is == Default::kBound,
               "a switch at 2 changes nothing where its 0 binds already", 5152, 2);
+        // The switches as read (rule_switch_value): unset or empty, kRuleSwitchesUnset's value - the rate's 1, the others' 0;
+        // 0 the rule before them, 1, 2 or "compare"; anything else 0.
+        check(rule_switch_value(nullptr, kRuleSwitchesUnset.rate) == 1 && rule_switch_value("", kRuleSwitchesUnset.rate) == 1 &&
+                  rule_switch_value(nullptr, kRuleSwitchesUnset.apu) == 0 && rule_switch_value(nullptr, kRuleSwitchesUnset.small) == 0,
+              "unset: BBHOST_GXVK_HOMES_RATE 1, _APU and _SMALL 0", 0, 0);
+        check(rule_switch_value("0", 1) == 0 && rule_switch_value("1", 0) == 1 && rule_switch_value("2", 0) == 2 &&
+                  rule_switch_value("compare", 1) == 2 && rule_switch_value("off", 1) == 0,
+              "set: 0, 1, 2 or compare; anything else 0", 0, 1);
         // The run commit turned on by its setting keeps them off whatever the switches say.
         {
             RuleSwitches every;

@@ -92,14 +92,16 @@
 // (0 / 1 / 2): the homes in host memory on a discrete card under
 // kSmallHomesFreeMiB free or with tight memory, by default; 2 the same in
 // compare mode. BBHOST_GXVK_HOMES_RATE (0 / 1 / 2): the default at 60 fps and
-// below where the run commit is not on by the platform's default (Linux); 2
-// compare there. Each switch 0 (the default) keeps today's rule.
+// below where the run commit is not on by the platform's default (Linux) - 1,
+// on, unset since v0.2.36; 0 the rule before (above 60 only); 2 compare there.
+// _APU and _SMALL unset or 0 keep the rule before them.
 // BBHOST_GXVK_HOMES_MEMORY=device|host picks the memory wherever homes are
 // made (a measurement: the bus's cost of constants in host memory).
 #pragma once
 
 #include <atomic>
 #include <cstdint>
+#include <string_view>
 
 namespace gxvk_homes {
 
@@ -212,11 +214,22 @@ struct DeviceInfo {
     unsigned long long free_mib = 0;
 };
 
-// BBHOST_GXVK_HOMES_RATE, _APU and _SMALL as read: 0 today's rule, 1 the setup's homes (on by default there), 2 made
-// in compare mode there (today's path bound, each binding checked against the home's mirror).
+// BBHOST_GXVK_HOMES_RATE, _APU and _SMALL as read: 0 the rule before them (v0.2.35's), 1 the setup's homes (on by
+// default there), 2 made in compare mode there (today's path bound, each binding checked against the home's mirror).
 struct RuleSwitches {
     int rate = 0, apu = 0, small = 0;
 };
+// The switches unset: BBHOST_GXVK_HOMES_RATE 1 since v0.2.36 - with a card with room the homes are on by default at
+// 60 fps and below under Linux too (an RTX 4070 at a true 60 at six places and at 30 at three: the frame rate, the
+// slowest frames and the process's CPU within their run-to-run noise) - _APU and _SMALL 0.
+constexpr RuleSwitches kRuleSwitchesUnset{1, 0, 0};
+// A switch's value from its variable's text: `unset` when unset or empty, 1 for "1", 2 for "2" or "compare", 0 for
+// anything else (0 itself: the rule before them).
+constexpr int rule_switch_value(const char* text, int unset) {
+    if (!text || !*text) return unset;
+    if (std::string_view(text) == "compare") return 2;
+    return text[0] == '1' ? 1 : text[0] == '2' ? 2 : 0;
+}
 
 // The memory homes take on a device: device-local on a discrete GPU with room, or with small video memory from
 // kSmallHomesFreeMiB free (or under it with BBHOST_GXVK_HOMES_BUDGET_MB, as before), and on an integrated GPU with

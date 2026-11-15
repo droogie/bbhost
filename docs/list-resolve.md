@@ -786,7 +786,7 @@ on the live save), 182.4 and 177.4 off against 182.0 and 184.5, and 200.9 on.
   2026-11-04 Windows' default gives way where the constant buffers' homes and the
   pool's segments are on by their rule - a card with room or 5,000 MiB of
   video memory free, above 60 fps (rendering.md, "On by
-  default above 60 fps, and on Windows at any rate"): there they ran Old
+  default with a card with room"): there they ran Old
   Yharnam 27-29% faster than the run commit on an RTX 3070 Ti Laptop GPU, and
   three other places 2.2-4.0%; since 2026-11-09 wherever `BBHOST_GXVK_HOMES=1`
   binds the homes too, and by default at 60 and below as well (at a true 60
