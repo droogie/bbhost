@@ -16,6 +16,7 @@
 #include "host/gxvk_lists.h"
 #include "host/gxvk_lists_internal.h"
 #include "host/gxvk_rest.h"
+#include "host/host_lists.h"
 
 #include "hle/modules.h"
 #include "host/cache_rw.h"
@@ -607,17 +608,18 @@ void settle(bool homes_bind, const char* homes_why) {
         }
         if (mode && n) cache_rw::g_readers.store(true, std::memory_order_release);
         g_pool_mode.store(mode && n ? mode : 0, std::memory_order_release);
-        // Stage 4b.5's list tokens (host/gxvk_list_token.h): with the segments only - their list records are the lists'.
+        // Stage 4b.5's list tokens (host/gxvk_list_token.h): every list a program, the pool working or not - the pool's
+        // where it cuts segments (with the heads marked), else built by the submission that carries the list's spans.
         if (const char* e = std::getenv("BBHOST_GXVK_LIST_TOKEN"); e && (e[0] == '1' || e[0] == '2')) {
-            if (mode >= 5 && n) {
-                g_list_token.store(e[0] - '0', std::memory_order_release);
-                host_log(e[0] == '1' ? "gxvk-lists: stage 4b.5's list tokens (BBHOST_GXVK_LIST_TOKEN=1): each list's program built by the pool "
-                                       "and run by the command processor in place of its walk of the list's spans"
-                                     : "gxvk-lists: stage 4b.5's list tokens in compare (BBHOST_GXVK_LIST_TOKEN=2): each list's program built by the "
-                                       "pool and checked against the command processor's walk, nothing skipped");
-            } else {
-                host_log("gxvk-lists: BBHOST_GXVK_LIST_TOKEN=%c asks for the list tokens, which need the segments: off", e[0]);
-            }
+            g_list_token.store(e[0] - '0', std::memory_order_release);
+            const bool pool_builds = mode >= 5 && n;
+            host_log("gxvk-lists: stage 4b.5's list tokens (BBHOST_GXVK_LIST_TOKEN=%c): every list's program %s, %s%s", e[0],
+                     pool_builds ? "the pool's when it has it ready (its segments' heads marked), else built by the submission that carries "
+                                   "the list's spans"
+                                 : "built by the submission that carries the list's spans (the pool cuts no segments here)",
+                     e[0] == '1' ? "run by the command processor in place of its walk of the spans"
+                                 : "checked against the command processor's walk of the spans, nothing skipped",
+                     host_lists::g_mode == 1 ? "" : " - but with BBHOST_HOST_LISTS not 1 no program is made (no hand-over)");
         }
     });
 }
@@ -1030,7 +1032,14 @@ void cp_look_end() {
 }
 
 void pool_report(bool at_exit) {
-    if (!pool_mode()) return;
+    if (!pool_mode()) {
+        // Stage 4b.5's lists run where the pool does not (their programs built by the submissions).
+        if (at_exit && list_token()) {
+            host_log("%s", list_token::report().c_str());
+            host_log("%s", list_token::report_items().c_str());
+        }
+        return;
+    }
     if (at_exit) {
         // Stopped and joined first: an exit through std::exit must not race them.
         g_stop.store(true, std::memory_order_release);

@@ -851,39 +851,44 @@ run tried that evening.
 
 ## A list as one token (stage 4b.5, `BBHOST_GXVK_LIST_TOKEN`)
 
-With the pool's segments on, the command processor still walks every packet
-of every GX list's spans - handed over as their host lists' packets - and
-meets a spliced segment's members one token at a time. The step that takes
-that walk away starts with its check: `BBHOST_GXVK_LIST_TOKEN=2` has ours of
-ExecuteCommandList(s) write a list token where each list's spans begin, and
-the pool, once the list is closed, build the list's program - its spans as
-the execution will submit them and, in order, the packets the command
-processor acts on in them, copied from the spans' host lists as the hand-over
-copies them. The token and the program both name the recording they belong
-to - its FinishCommandList's sequence - so a program built from one recording
-of a list object is never taken for a later one. At the token the command
-processor takes the program and checks it against its walk of the ranges that
-follow: each must be the list's next span, each packet it acts on the
-program's next, and the program must end with the last span. Nothing is
-skipped; the exit report counts the lists compared, agreeing and differing by
-reason, and why a list had no program (a record that filled, a list in more
-than one record, a span no host list holds). Off by default (`0`).
+The command processor walks every packet of every GX list's spans - handed
+over as their host lists' packets - and meets a spliced segment's members one
+token at a time. The step that takes that walk away gives every list a
+program, whether the draw pool works or rests or is off: the packets the
+command processor acts on in the list's spans, in order, copied from the
+spans' host lists as the hand-over copies them.
 
-`BBHOST_GXVK_LIST_TOKEN=1` runs the programs. The pool now makes each program
-ready only after it has cut the list into segments, and marks in it each draw
-that heads a segment ready to splice whose members are the very draws that
-follow it in its span with nothing between them done in order - the check the
-walk makes at the draw's token. At a list token the command processor takes
-the program at the range after it, checks that the job's ranges from there
-are the program's spans as the game submitted them, each handed over as its
-host list's packets and none with a constant-engine buffer beside it, and
-runs the program's packets in their place; those ranges are not walked. Each
-packet is acted on as the walk would act on it - the walk's bounds on the
-span's packets in the program, as on a hand-over's copy - except that a
-marked draw is spliced without the walk's segment look-up and look-ahead, and
-a spliced segment's members are given back without a pass over each of their
-tokens. Anything else - no program ready, another list's or recording's, the
-ranges not the program's spans, a range walked whole - walks the ranges as
-before, counted by why in the exit report, with the lists run, the ranges not
-walked and the segments spliced from their programs. A second execution of
-the same recording runs its program again.
+Ours of ExecuteCommandList(s) writes a list token where each list's spans
+begin - the list, its recording (its FinishCommandList's sequence) and its
+count of spans - and publishes the execution: the list, the recording and its
+spans as they are about to be submitted, in a table keyed by the first span's
+address (a slot's version odd while the execution writes it, so a reader never
+takes half of one). The submission that carries the spans takes it at the
+range of the first span and gives the list its program there. Where the pool
+cuts segments it made one once the list closed - with each draw that heads a
+segment ready to splice marked, its members the very draws that follow it in
+its span with nothing between them done in order - and the submission claims
+it when it is ready and for that recording; otherwise the submission builds
+the program right there from the spans' host lists, in place of the
+hand-over's copy of those ranges: one copy, not two. The program is the job's,
+at the range of its first span, until the command processor is done with it;
+none is left in a table for a later list to meet.
+
+`BBHOST_GXVK_LIST_TOKEN=2` checks: at a program's first range the command
+processor checks the program against its walk of the ranges - each the list's
+next span, each packet it acts on the program's next, the program ending with
+the last span. Nothing is skipped. `BBHOST_GXVK_LIST_TOKEN=1` runs the
+programs: at a program's first range the command processor runs its packets
+in place of the ranges' walk, each acted on as the walk would act on it - the
+walk's bounds on the span's packets in the program, as on a hand-over's copy -
+except that a marked draw is spliced without the walk's segment look-up and
+look-ahead, and a spliced segment's members are given back without a pass over
+each of their tokens. Both check the list token met last against each program
+met - its list, its recording, its count of spans, the range it begins at - so
+the programs run in the order the lists were executed. The exit report counts
+the executions published and taken, the programs claimed from the pool and
+built at the submissions, why a list's spans went without one (the job's
+ranges not its spans, a constant-engine buffer beside one, a span no host list
+holds, more spans than kept), the tokens met in order and out of it by why,
+the tokens whose spans came with no program, and the lists run or compared.
+Off by default (`0`).

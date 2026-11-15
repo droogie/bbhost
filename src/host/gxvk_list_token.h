@@ -1,39 +1,43 @@
 // Stage 4b.5 (S6): a GX list as one token (host/gxvk_lists.h list_token()).
 //
-// Today the command processor walks every packet of every GX list's spans -
-// handed over as their host lists' packets (host/host_lists.h) - meets each of
-// a spliced segment's members one token at a time and gives it back, and reads
-// the stream ahead at each segment's first token. Here, once a list is closed
-// (FinishCommandList) the pool builds the list's program: the packets the
-// command processor acts on in the list's spans, in order, copied from the
-// spans' host lists, as the hand-over would copy them. Ours of
-// ExecuteCommandList(s) writes a list token {kGxListMagic, list, identity} into
-// the immediate context's stream where the list's spans begin
-// (decomp/gx/command_list.cpp): the identity is the recording's - its
-// FinishCommandList's sequence (gxvk_lists::token_seq_next) - which its program
-// carries too, so a program built from one recording of a list object is never
-// taken for another.
+// Ours of ExecuteCommandList(s) writes a list token {kGxListMagic, list,
+// identity, spans} into the immediate context's stream where the list's spans
+// begin (decomp/gx/command_list.cpp), and publishes the execution: the list,
+// its recording's identity - its FinishCommandList's sequence
+// (gxvk_lists::token_seq_next) - and its spans as they are about to be
+// submitted (gxvk_lists::list_executed). The submission that carries the spans
+// finds it by the first span's range and gives the list its program there,
+// whether the draw pool works or not: the packets the command processor acts
+// on in the spans, in order, as the hand-over copies them (host/host_lists.h).
+// That is the pool's when it made one for this recording once the list closed
+// (the draws heading a segment ready to splice marked) and it is ready; else it
+// is built right there from the spans' host lists, in place of the hand-over's
+// copy - one copy, not two. The program belongs to the job, at the range of its
+// first span, until the command processor is done with it.
 //
-// S6.0 (BBHOST_GXVK_LIST_TOKEN=2, compare): nothing is skipped; at a list
-// token the command processor takes the list's program and checks it against
-// its walk of the ranges that follow - the list's spans, each by its guest
-// range, and every packet it acts on in them, op and dwords, in order - and the
-// program must end with the last span. Agreements and differences are counted
-// by reason, the first differences logged.
+// S6.0 (BBHOST_GXVK_LIST_TOKEN=2, compare): nothing is skipped; at a program's
+// first range the command processor checks it against its walk of the ranges -
+// each span by its guest range, and every packet it acts on in them, op and
+// dwords, in order - and the program must end with the last span. Agreements and
+// differences are counted by reason, the first differences logged.
 //
-// S6.1 (BBHOST_GXVK_LIST_TOKEN=1, the run): at a list token the command
-// processor takes the program at the range after it, checks that the job's
-// ranges from there are the program's spans - each a guest range as the game
-// submitted it, handed over as its host list's packets, no constant-engine
-// buffer beside it - and runs the program's packets in their place, the ranges
-// skipped (hle/gnm_exec.cpp run_list_program): each packet as the walk would
-// act on it, except that a segment's first member the pool found ready, its
-// members the very draws that follow it with nothing between them done in
-// order, is spliced without the walk's look-up and look-ahead, and the members
-// are given back without a walk of their tokens. Anything else walks the ranges
-// as before, counted by why.
+// S6.1 (BBHOST_GXVK_LIST_TOKEN=1, the run): at a program's first range the
+// command processor runs its packets in place of the ranges' walk
+// (hle/gnm_exec.cpp run_list_program): each as the walk would act on it, except
+// that a segment's first member the pool found ready, its members the very draws
+// that follow it with nothing between them done in order, is spliced without
+// the walk's look-up and look-ahead, and the members are given back without a
+// walk of their tokens.
+//
+// Both: the list token met last is checked against each program met - its list,
+// its recording, its spans' count, the range it begins at - so the programs run
+// in execution order (counted by why not); a token whose spans came with no
+// program is counted at the next token.
 #pragma once
 
+#include "host/gxvk_lists.h"
+
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -43,10 +47,26 @@ namespace list_token {
 // feed hands it on: build() before its segments are cut copies its packets
 // (the program held, null when none is built - counted by why); publish() once
 // they are cut marks each draw that heads a segment ready to splice (S6.1) and
-// makes the program ready.
+// makes the program ready for its execution's submission to claim.
 struct Building;
 Building* build(std::uint32_t rec);
 void publish(Building* b);
+
+// A list's program (the .cpp's).
+struct Program;
+// The submitting thread (hosted), before the job is queued: the program of the executed list `e`, whose spans are the
+// job's ranges from where its first span lies (the caller checked them) - the pool's, claimed (`*pool` true), or one
+// built there; null when none can be had (counted by why).
+Program* submit_program(const gxvk_lists::ExecSpans& e, bool* pool);
+// Why an executed list's spans went without a program at their submission: the caller's checks (the job's ranges from
+// its first span not its spans, a constant-engine buffer beside one, more spans than kept) and submit_program's (a
+// span with no host list, a span's host list filled up, a packet past its span's end).
+enum SubmitMiss : int { kSmRanges, kSmConstantEngine, kSmMoreSpans, kSmNoHostList, kSmOverflowed, kSmPastEnd, kSmKinds };
+void submit_miss(int why);
+// Span j of the program as the hand-over gives its range: its packets, whole, in order (`*bytes` of them).
+const std::uint32_t* span_packets(const Program* p, std::uint32_t j, std::size_t* bytes);
+// Back once the job is done with it: run, compared, or neither.
+void submit_release(Program* p, bool pool);
 
 // The program as the command processor runs it (S6.1): its spans and its
 // packets, each with the segment it heads.
@@ -64,24 +84,19 @@ struct RunView {
     const std::uint32_t* span_items;  // the item each span begins at; nspans + 1 entries
     const RunItem* items;
 };
-// Why a list token's ranges were walked as before (S6.1).
-enum RunMiss : int { kRmNotReady, kRmOther, kRmFewRanges, kRmNotSpans, kRmNotHandedOver, kRmConstantEngine, kRmKinds };
-// The command processor after a list token (t_run_due): the program for the token's list and recording whose first
-// span is the range [va, va + bytes) - taken, its view in *out - or false, counted by why.
-extern thread_local bool t_run_due;
-bool cp_take(std::uint64_t va, std::uint64_t bytes, RunView* out);
-// The program cp_take took last, given back: run (`why` < 0, with what the run did) or not, by why.
 struct RunStats {
     std::uint64_t items = 0, heads = 0, heads_missed = 0, members = 0;
 };
-void cp_release(int why, const RunStats& st = {});
 
-// The command processor (one thread at a time per queue): a list token for the
-// list object `list`'s recording `seq`; the next range it walks (its guest range,
-// `va` and `bytes`) and the end of it; a packet it acts on at the top level of a
-// range.
-void cp_token(std::uint64_t list, std::uint32_t seq);
-void cp_range_begin(std::uint64_t va, std::uint64_t bytes);
+// The command processor (one thread at a time per queue): a list token for the list object `list`'s recording `seq`
+// with `spans` spans (~0u: not said); a program met at its first range - `va`, the range as the game submitted it - its
+// order checked against the token met last, and its view (S6.1); then what its run did.
+void cp_token(std::uint64_t list, std::uint32_t seq, std::uint32_t spans);
+void cp_program(const Program* p, std::uint64_t va, RunView* out);
+void cp_ran(const Program* p, const RunStats& st);
+// S6.0's compare: each range the walk begins (its guest range; `attached`: the program met at its first range, else
+// null) and ends, and each packet it acts on at the top level of a range while a list's span is under way.
+void cp_range_begin(std::uint64_t va, std::uint64_t bytes, const Program* attached);
 void cp_range_end();
 extern thread_local bool t_in_span;  // a list's span under way: cp_packet wants every packet acted on
 void cp_packet(std::uint32_t op, const std::uint32_t* body, std::size_t n);

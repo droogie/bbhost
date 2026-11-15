@@ -115,21 +115,26 @@ void take_last_targets(u64 ctx, u64 list) {
     store<u64>(ctx + 0xb5f8 + ((load<u32>(ctx + 0xb6e0) >> (MUTANT(2) ? 0 : 1)) & 1) * 0x48, depth);
 }
 
-// Stage 4b.5 (BBHOST_GXVK_LIST_TOKEN, host/gxvk_list_token.h): a list token
-// {kGxListMagic, list, the recording's identity} into the immediate context's
-// buffer where the list's spans begin - the last packet of the segment appended
-// before them - the room asked as the writers ask; nothing when the refill gives
-// none.
+// Stage 4b.5 (BBHOST_GXVK_LIST_TOKEN, host/gxvk_list_token.h): the list's
+// execution published - its spans, as they are about to be submitted, for the
+// submission that carries them to find and build its program from
+// (gxvk_lists::list_executed) - and a list token {kGxListMagic, list, the
+// recording's identity, its spans' count} into the immediate context's buffer
+// where the list's spans begin - the last packet of the segment appended before
+// them - the room asked as the writers ask; no token when the refill gives none.
 void write_list_token(u64 cb, u64 list) {
+    const u32 seq = gxvk_lists::token_seq_of(list);
+    const u32 spans = gxvk_lists::list_executed(list, seq);
     u64 wp, failed;
-    if (!decomp_gx::completion_room(cb, 5, &wp, &failed)) return;
-    store<u32>(wp, 0xc0031000u);  // NOP, four dwords of body
+    if (!decomp_gx::completion_room(cb, 6, &wp, &failed)) return;
+    store<u32>(wp, 0xc0041000u);  // NOP, five dwords of body
     store<u32>(wp + 4, kGxListMagic);
     store<u32>(wp + 8, static_cast<u32>(list));
     store<u32>(wp + 12, static_cast<u32>(list >> 32));
-    store<u32>(wp + 16, gxvk_lists::token_seq_of(list));
+    store<u32>(wp + 16, seq);
+    store<u32>(wp + 20, spans);
     host_lists::note(cb, wp, 0x10);
-    store<u64>(cb + 0x10, wp + 20);
+    store<u64>(cb + 0x10, wp + 24);
 }
 
 // The list's pages back to their allocator (its +0x70; a page's link read

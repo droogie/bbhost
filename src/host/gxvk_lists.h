@@ -98,14 +98,16 @@ void settle(bool homes_bind, const char* homes_why);
 
 
 // Stage 4b.5 (BBHOST_GXVK_LIST_TOKEN): a GX list as one token. Ours of
-// ExecuteCommandList(s) writes a list token where each list's spans begin
-// (decomp/gx/command_list.cpp), and the pool builds the list's program - its
-// packets the command processor acts on, in order, from its spans' host lists -
-// once the list is closed (host/gxvk_list_token.h). 1 (S6.1): the command
-// processor runs the program in place of its walk of the list's spans; 2 (S6.0,
-// compare): it checks the program against its walk, nothing skipped; 0 (the
-// default for now): no tokens, no programs. Settled with the pool (settle):
-// only with the segments on.
+// ExecuteCommandList(s) writes a list token where each list's spans begin and
+// publishes the execution (decomp/gx/command_list.cpp); every list gets its
+// program - its packets the command processor acts on, in order, from its
+// spans' host lists - the pool's once the list is closed where it cuts
+// segments, else built by the submission that carries the spans
+// (host/gxvk_list_token.h). 1 (S6.1): the command processor runs the program in
+// place of its walk of the list's spans; 2 (S6.0, compare): it checks the
+// program against its walk, nothing skipped; 0 (the default for now): no
+// tokens, no programs. Settled with the pool (settle), whether the pool runs or
+// not.
 extern std::atomic<int> g_list_token;
 inline int list_token() { return g_list_token.load(std::memory_order_relaxed); }
 // FinishCommandList's leaf, right after the game's finish (decomp/gx/command_list.cpp): the recording list object
@@ -114,6 +116,31 @@ inline int list_token() { return g_list_token.load(std::memory_order_relaxed); }
 void token_seq_next(std::uint64_t ctx, std::uint64_t list, bool ok);
 // ExecuteCommandList(s)' leaf: the identity token_seq_next gave `list` last (0: none known). Leaf-safe.
 std::uint32_t token_seq_of(std::uint64_t list);
+// 4b.5, every list a program (host/gxvk_list_token.h submit_program): an executed list as the submission that carries
+// its spans finds it - the list object, its recording, and its spans in the order they are submitted, each
+// [va, va + bytes), the empty ones left out.
+constexpr std::uint32_t kExecSpans = 16;  // the spans an executed list keeps (more: n is kExecSpans + 1)
+struct ExecSpans {
+    std::uint64_t list = 0;
+    std::uint32_t seq = 0, n = 0;
+    std::uint64_t span_va[kExecSpans] = {};
+    std::uint32_t span_bytes[kExecSpans] = {};
+};
+// ExecuteCommandList(s)' leaf, beside the list token, before the list's spans go and the list is emptied: list object
+// `list`'s recording `seq` executed - its spans published under the first one's address for the submission that
+// carries them (exec_spans_take). Returns how many spans it has (kExecSpans + 1: more than kept); an empty list
+// publishes nothing. Leaf-safe: a slot's version odd while its one writer fills it, even once published.
+std::uint32_t list_executed(std::uint64_t list, std::uint32_t seq);
+// The submitting thread (hosted): the executed list whose first span is the range [va, va + bytes), taken - each
+// publication once - into *out; false when none is there (most ranges: no list begins there), or the one there was
+// being written, or is not this range's (counted: exec_counts).
+bool exec_spans_take(std::uint64_t va, std::uint64_t bytes, ExecSpans* out);
+// The executed lists' counts: published, not published (their slot being written by another), published over one not
+// taken, taken, and found mid-write or overwritten when taken.
+struct ExecCounts {
+    std::uint64_t published, busy, overwritten, taken, torn, stale;
+};
+ExecCounts exec_counts();
 
 // BBHOST_GXVK_LISTS_TIMES=1 (a diagnostic, in the pool's lines): when each
 // stored draw was stored, when its list closed and when the pool's commit of

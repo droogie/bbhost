@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cstdint>
 
+#include "host/gxvk_lists.h"  // kExecSpans
+
 namespace gxvk_lists {
 // BBHOST_GXVK_LISTS as given: the pool mode it asks for, -1 unset.
 int pool_mode_from_env();
@@ -126,5 +128,23 @@ extern std::atomic<std::uint64_t> g_rec_none;     // draws that found no free re
 extern std::atomic<std::uint64_t> g_immediate;    // the immediate context (its draws go into no record)
 // The context's open record closed and fed (its list `list`, 0 when it filled).
 void list_closed(CtxSlot& s, std::uint64_t list);
+// 4b.5 (list_executed): the executed lists by their first span's address, open to the submission that carries their
+// spans. A slot's version is odd while a leaf fills it and even once it is published (a seqlock: the reader checks it
+// before and after); `key` is the first span's address, 0 when none is there (taken, or never written). The fields are
+// relaxed atomics, so a read that races a write is a stale or torn read the version tells, not a data race.
+constexpr std::uint32_t kExecSlots = 1024;  // ~42 lists a flip, each taken within its submission (microseconds)
+struct ExecSlot {
+    std::atomic<std::uint32_t> ver{0};
+    std::atomic<std::uint64_t> key{0};
+    std::atomic<std::uint64_t> list{0};
+    std::atomic<std::uint32_t> seq{0}, n{0};
+    std::atomic<std::uint64_t> span_va[kExecSpans] = {};
+    std::atomic<std::uint32_t> span_bytes[kExecSpans] = {};
+};
+extern ExecSlot g_exec_spans[kExecSlots];
+inline ExecSlot& exec_slot(std::uint64_t va) { return g_exec_spans[((va >> 2) * 0x9e3779b97f4a7c15ull) >> 54 & (kExecSlots - 1)]; }
+// A list object's spans as its execution submits them (0x2abb730), the empty ones left out: up to `most` into va/bytes;
+// the count (more than `most`: all of them counted).
+std::uint32_t list_spans(std::uint64_t list, std::uint64_t* va, std::uint32_t* bytes, std::uint32_t most);
 
 }  // namespace gxvk_lists::detail
