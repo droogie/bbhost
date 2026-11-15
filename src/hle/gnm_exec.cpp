@@ -13,6 +13,7 @@
 #include "host/perf_meter.h"
 #include "hle/modules.h"
 #include "host/host_lists.h"
+#include "host/gxvk_list_token.h"
 #include "host/host_completions.h"
 #include "host/label_landing.h"
 #include "host/list_resolve.h"
@@ -1860,6 +1861,7 @@ int list_split_of(std::uint32_t op, const std::uint32_t* b, std::size_t n) {
                 case kGxQueryMagic: return kSplitQuery;
                 case kGxReleaseMagic: case kGxArenaRetireMagic:
                     return kSplitLabel;  // where the label was (decomp/gx/block_release.cpp, decomp/gx/arena_retire.cpp)
+                case kGxListMagic: return kSplitCall;  // a list's spans follow (host/gxvk_list_token.h)
                 case kGxYebisMagic: case kGxScaleformMagic: return kSplitOtherDraw;
                 case kGxCopyMagic: case kGxFillMagic: case kGxUploadMagic: case kGxImageCopyMagic: case kGxClearMagic:
                 case kGxCountCopyMagic:
@@ -2716,6 +2718,11 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 host_gpu_completion_token(b[0] == kGxArenaRetireMagic ? 1 : 0, b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
                 break;
             }
+            // Stage 4b.5: a GX list's spans follow (host/gxvk_list_token.h).
+            if (n >= 3 && b[0] == kGxListMagic) {
+                if (gxvk_lists::list_token()) list_token::cp_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), n >= 4 ? b[3] : 0);
+                break;
+            }
             // BBHOST_GX_NATIVE: a GX draw's host-draw token.
             if (n >= 3 && b[0] == kGxNativeMagic) {
                 g_token_nops.fetch_add(1, std::memory_order_relaxed);
@@ -2991,6 +2998,7 @@ void execute(const std::uint32_t* cb, std::size_t dwords, int depth) {
             const std::size_t n = ((hdr >> 16) & 0x3fff) + 1;
             t_cur_op = op;
             if (host_lists::g_mode == 2) host_lists::shadow_packet(reinterpret_cast<std::uintptr_t>(cb + i), op, cb + i + 1, n);
+            if (list_token::t_in_span && depth == 0) list_token::cp_packet(op, cb + i + 1, n);  // stage 4b.5's compare
             if (!g_exec_cost) {
                 execute_packet(op, cb + i + 1, n, depth);
             } else {
@@ -3346,7 +3354,14 @@ void cp_thread(Queue* q, int id) {
                 t_top_from_lo = reinterpret_cast<std::uintptr_t>(job.origin[i].first);
                 t_top_from_bytes = job.origin[i].second;
             }
+            // Stage 4b.5: a list's span, by the range the game submitted (host/gxvk_list_token.h).
+            const bool token_ranges = gxvk_lists::list_token() != 0;
+            if (token_ranges) {
+                const auto& og = i < job.origin.size() && job.origin[i].first ? job.origin[i] : job.cbs[i];
+                list_token::cp_range_begin(reinterpret_cast<std::uintptr_t>(og.first), og.second);
+            }
             execute_one(job.cbs[i].first, job.cbs[i].second, !job.owned.empty());
+            if (token_ranges) list_token::cp_range_end();
             t_top_from_kind = kTopInPlace;
             if (shadow) host_lists::shadow_end();
             t_top_snap_lo = t_top_snap_hi = 0;

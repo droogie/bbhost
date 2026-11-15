@@ -51,6 +51,7 @@ const bool g_times = [] {
     return e && e[0] == '1';
 }();
 std::atomic<int> g_pool_mode{0};
+std::atomic<int> g_list_token{0};
 
 namespace detail {
 
@@ -73,11 +74,57 @@ std::uint64_t feed_push(std::uint64_t id, std::uint32_t kind) {
     return pos;
 }
 
+// 4b.5: the list object's spans as its execution submits them (0x2abb730): pages of 64-byte spans from +0x8, a
+// page's last slot (+0x18, the spans a page holds) linking the next, the last page's count at +0x1c; each span a
+// command buffer's header whose range is [+0x0, +0x0 + (+0x10 - +0x0) as 32 bits). Empty ones are not submitted.
+std::uint64_t rd64(std::uint64_t va) {
+    std::uint64_t v;
+    std::memcpy(&v, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), 8);
+    return v;
+}
+std::uint32_t rd32(std::uint64_t va) {
+    std::uint32_t v;
+    std::memcpy(&v, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), 4);
+    return v;
+}
+void spans_of(std::uint64_t list, ListRec& r) {
+    const std::uint64_t per = rd32(list + 0x18);
+    std::uint32_t n = 0;
+    std::uint64_t page = rd64(list + 8);
+    for (int pages = 0; page && pages < 64; ++pages) {
+        const std::uint64_t next = rd64(page + (per << 6));
+        const std::uint64_t count = next ? per : rd32(list + 0x1c);
+        for (std::uint64_t k = 0; k < count; ++k) {
+            const std::uint64_t span = page + (k << 6);
+            const std::uint64_t va = rd64(span);
+            const std::uint32_t bytes = rd32(span + 0x10) - static_cast<std::uint32_t>(va);
+            if (!bytes) continue;
+            if (n < kRecSpans) {
+                r.span_va[n] = va;
+                r.span_bytes[n] = bytes;
+            }
+            ++n;
+        }
+        page = next;
+    }
+    r.nspans = n > kRecSpans ? kRecSpans + 1 : n;
+}
+
 void list_closed(CtxSlot& s, std::uint64_t list) {
     const std::uint32_t open = s.open.exchange(0, std::memory_order_acq_rel);
+    // 4b.5: a record that filled leaves the list under way with draws in another record; its finish clears that.
+    const std::uint32_t partial = list ? s.partial.exchange(0, std::memory_order_relaxed) : (s.partial.store(1, std::memory_order_relaxed), 1u);
     if (!open || open > kRecs) return;  // none (or none to be had for this list: kRecs + 1)
     ListRec& r = g_recs[open - 1];
     r.list = list;
+    r.nspans = 0;
+    r.seq = 0;
+    r.whole = false;
+    if (list > 1 && g_list_token.load(std::memory_order_relaxed)) {
+        r.whole = !partial;
+        r.seq = s.token_seq.load(std::memory_order_relaxed);
+        spans_of(list, r);
+    }
     if (g_times) {
         const std::uint64_t now = __rdtsc();
         const std::uint32_t n = r.n < kRecMost ? r.n : kRecMost;
@@ -90,6 +137,8 @@ void list_closed(CtxSlot& s, std::uint64_t list) {
 CtxSlot g_ctx[kCtxSlots];
 std::atomic<std::uint64_t> g_ctx_full{0};
 ListSlot g_list_map[kListSlots];
+TokenSlot g_token_map[kListSlots];
+std::atomic<std::uint32_t> g_token_seq{0};
 FinishRec g_finish[kRing];
 ExecRec g_exec[kRing];
 std::atomic<std::uint64_t> g_finish_pos{0}, g_exec_pos{0};
@@ -157,6 +206,25 @@ void executed(std::uint64_t list, std::uint32_t index, std::uint32_t count) {
     r.index = index;
     r.count = count;
     r.done.store(pos + 1, std::memory_order_release);
+}
+
+void token_seq_next(std::uint64_t ctx, std::uint64_t list, bool ok) {
+    std::uint32_t seq = 0;
+    if (ok) {
+        seq = g_token_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (!seq) seq = g_token_seq.fetch_add(1, std::memory_order_relaxed) + 1;  // (0 is none)
+    }
+    TokenSlot& t = g_token_map[((list >> 4) * 0x9e3779b97f4a7c15ull) >> 52 & (kListSlots - 1)];
+    t.seq.store(0, std::memory_order_relaxed);
+    t.list.store(list, std::memory_order_relaxed);
+    t.seq.store(seq, std::memory_order_release);
+    if (CtxSlot* s = ok ? ctx_slot(ctx) : nullptr) s->token_seq.store(seq, std::memory_order_relaxed);
+}
+
+std::uint32_t token_seq_of(std::uint64_t list) {
+    const TokenSlot& t = g_token_map[((list >> 4) * 0x9e3779b97f4a7c15ull) >> 52 & (kListSlots - 1)];
+    const std::uint32_t seq = t.seq.load(std::memory_order_acquire);
+    return t.list.load(std::memory_order_relaxed) == list ? seq : 0;
 }
 
 void immediate_context(std::uint64_t ctx) {

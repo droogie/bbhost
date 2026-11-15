@@ -238,6 +238,7 @@ add_executable(bbhost
   src/hle/system.cpp
   src/host/label_landing.cpp
   src/host/host_completions.cpp
+  src/host/gxvk_list_token.cpp
 )
 
 target_include_directories(bbhost PRIVATE src include ${CMAKE_BINARY_DIR}/gen third_party/upscaler_bridge third_party/fidelityfx)
@@ -1419,7 +1420,7 @@ if(UNIX)
   bbhost_decomp_test(gx_dma SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_constant_engine SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_draw SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
-  bbhost_decomp_test(gx_command_list SOURCES src/host/gxvk_lists_leaf.cpp src/core/portable.cpp)
+  bbhost_decomp_test(gx_command_list SOURCES src/host/gxvk_lists_leaf.cpp src/host/host_lists.cpp src/core/portable.cpp)
   bbhost_decomp_test(gx_present)
   bbhost_decomp_test(gx_resources SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_upload_heap)
@@ -1438,6 +1439,14 @@ if(UNIX)
   bbhost_decomp_test(physics_ragdoll_drive SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(chr_replay_manipulator)
   bbhost_decomp_test(chr_sync)
+  # Stage 4b.5's list programs without the game, a walk compared with them, with mutants (tests/gxvk_list_token_test.cpp).
+  add_executable(gxvk_list_token_test tests/gxvk_list_token_test.cpp src/host/host_lists.cpp src/host/gxvk_lists_leaf.cpp src/core/portable.cpp)
+  target_include_directories(gxvk_list_token_test PRIVATE src include)
+  target_compile_options(gxvk_list_token_test PRIVATE -fno-stack-protector)
+  target_compile_definitions(gxvk_list_token_test PRIVATE GXVK_LIST_TOKEN_MUTANTS)
+  target_link_libraries(gxvk_list_token_test PRIVATE pthread)
+  add_test(NAME gxvk_list_token_test COMMAND gxvk_list_token_test)
+  set_tests_properties(gxvk_list_token_test PROPERTIES ENVIRONMENT "BBHOST_HOST_LISTS=1")
   # The host command lists without the game (tests/host_lists_test.cpp), in shadow mode.
   add_executable(host_lists_test tests/host_lists_test.cpp src/core/portable.cpp)
   target_include_directories(host_lists_test PRIVATE src include)

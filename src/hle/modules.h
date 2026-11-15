@@ -405,6 +405,11 @@ constexpr std::uint32_t kGxReleaseMagic = 0x4c524242u;  // "BBRL"
 // end-of-pipe label of 0 onto the chunk's marker; the marker's 0 is stored once
 // the submission the work before it is recorded into has run.
 constexpr std::uint32_t kGxArenaRetireMagic = 0x52414242u;  // "BBAR"
+// Stage 4b.5: a GX list's execution as one token (host/gxvk_list_token.h):
+// {kGxListMagic, list low, list high, the recording's identity} where
+// ExecuteCommandList(s) begins the list's spans in the immediate context's
+// stream.
+constexpr std::uint32_t kGxListMagic = 0x544c4242u;  // "BBLT"
 struct GxYebisDraw {
     std::uint32_t index_count;
     std::uint64_t index_va;

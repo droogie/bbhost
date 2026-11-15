@@ -106,6 +106,10 @@ void shadow_packet(std::uint64_t va, std::uint32_t op, const std::uint32_t* body
 void shadow_pop();
 void shadow_end();
 
+// Whether the command processor acts on a packet (opcode `op`, `n` dwords of
+// body from `body`): what a list records and the hand-over carries.
+bool acted_on(std::uint32_t op, const std::uint32_t* body, std::size_t n);
+
 void report();
 
 }  // namespace host_lists

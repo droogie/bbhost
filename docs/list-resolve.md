@@ -848,3 +848,23 @@ and 286.3 - the census costs nothing there, which says nothing about the
 command processor. A clean alternating series at the 18:11 save is still to
 run: another session's test games, which take no GPU lock, overlapped every
 run tried that evening.
+
+## A list as one token (stage 4b.5, `BBHOST_GXVK_LIST_TOKEN`)
+
+With the pool's segments on, the command processor still walks every packet
+of every GX list's spans - handed over as their host lists' packets - and
+meets a spliced segment's members one token at a time. The step that takes
+that walk away starts with its check: `BBHOST_GXVK_LIST_TOKEN=2` has ours of
+ExecuteCommandList(s) write a list token where each list's spans begin, and
+the pool, once the list is closed, build the list's program - its spans as
+the execution will submit them and, in order, the packets the command
+processor acts on in them, copied from the spans' host lists as the hand-over
+copies them. The token and the program both name the recording they belong
+to - its FinishCommandList's sequence - so a program built from one recording
+of a list object is never taken for a later one. At the token the command
+processor takes the program and checks it against its walk of the ranges that
+follow: each must be the list's next span, each packet it acts on the
+program's next, and the program must end with the last span. Nothing is
+skipped; the exit report counts the lists compared, agreeing and differing by
+reason, and why a list had no program (a record that filled, a list in more
+than one record, a span no host list holds). Off by default (`0`).

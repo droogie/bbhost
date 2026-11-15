@@ -12,6 +12,7 @@
 // while its slot is held and read by the command processor only after it took
 // the slot, and the next token of that index cannot be stored before the
 // command processor released this one: the slot's state orders every access.
+#include "host/gxvk_list_token.h"
 #include "host/gxvk_lists.h"
 #include "host/gxvk_lists_internal.h"
 #include "host/gxvk_rest.h"
@@ -328,6 +329,7 @@ void pool_main_loop(int index) {
         }
         if (kind == detail::kFeedList) {
             g_lists_fed.add();
+            if (list_token()) list_token::build(static_cast<std::uint32_t>(id));  // stage 4b.5: the list's program
             gpu::lists_segment(static_cast<std::uint32_t>(id));  // stage 4b.2: the list's segments
             continue;
         }
@@ -602,6 +604,16 @@ void settle(bool homes_bind, const char* homes_why) {
         }
         if (mode && n) cache_rw::g_readers.store(true, std::memory_order_release);
         g_pool_mode.store(mode && n ? mode : 0, std::memory_order_release);
+        // Stage 4b.5's list tokens (host/gxvk_list_token.h): with the segments only - their list records are the lists'.
+        if (const char* e = std::getenv("BBHOST_GXVK_LIST_TOKEN"); e && e[0] == '2') {
+            if (mode >= 5 && n) {
+                g_list_token.store(2, std::memory_order_release);
+                host_log("gxvk-lists: stage 4b.5's list tokens in compare (BBHOST_GXVK_LIST_TOKEN=2): each list's program built by the pool and "
+                         "checked against the command processor's walk, nothing skipped");
+            } else {
+                host_log("gxvk-lists: BBHOST_GXVK_LIST_TOKEN=2 asks for the list tokens, which need the segments: off");
+            }
+        }
     });
 }
 
@@ -1027,6 +1039,10 @@ void pool_report(bool at_exit) {
         g_threads.clear();
     }
     report_line(at_exit);
+    if (at_exit && list_token()) {
+        host_log("%s", list_token::report().c_str());
+        host_log("%s", list_token::report_items().c_str());
+    }
 }
 
 }  // namespace gxvk_lists

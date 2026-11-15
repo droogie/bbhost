@@ -20,6 +20,10 @@ struct CtxSlot {
     std::atomic<std::uint32_t> finishes{0};
     std::atomic<std::uint32_t> tokens{0};
     std::atomic<std::uint32_t> open{0};
+    // 4b.5: a record of the list under way filled and was closed as it was (its draws go on in another record).
+    std::atomic<std::uint32_t> partial{0};
+    // 4b.5: the finish sequence of the list this context finished last (token_seq_next), for its record.
+    std::atomic<std::uint32_t> token_seq{0};
 };
 CtxSlot* ctx_slot(std::uint64_t ctx);
 constexpr std::uint32_t kCtxSlots = 1024;
@@ -34,6 +38,16 @@ struct ListSlot {
 };
 constexpr std::uint32_t kListSlots = 4096;
 extern ListSlot g_list_map[kListSlots];
+
+// 4b.5: each list object's latest recording, by its finish's sequence (a count over every finish; 0 none known): what
+// its execution's list token names, so a program built from an earlier recording of the same object is never taken
+// for a later one. Written at every FinishCommandList (a failed one too: 0), read at the execution. Leaf-safe.
+struct TokenSlot {
+    std::atomic<std::uint64_t> list{0};
+    std::atomic<std::uint32_t> seq{0};
+};
+extern TokenSlot g_token_map[kListSlots];
+extern std::atomic<std::uint32_t> g_token_seq;
 
 // The rings the leaves write: a record is written once `done` is its place
 // plus one.
@@ -90,12 +104,21 @@ extern DrawTime g_draw_times[kTimeSlots];
 enum RecState : std::uint32_t { kRecFree, kRecOpen, kRecClosed, kRecPool };
 constexpr std::uint32_t kRecMost = 256;   // draws a record holds
 constexpr std::uint32_t kRecs = 1024;     // records in the ring (~30 lists a flip)
+constexpr std::uint32_t kRecSpans = 16;   // a list's spans a record keeps (4b.5)
 struct ListRec {
     std::atomic<std::uint32_t> state{kRecFree};
     std::uint32_t n = 0;
     std::uint64_t ctx = 0, list = 0;     // list: 0 while open, or for a record closed full
     std::uint64_t id[kRecMost];          // the draws' token ids
     std::uint64_t va[kRecMost];          // and where each token lies in the context's command buffer
+    // 4b.5 (BBHOST_GXVK_LIST_TOKEN): at the list's FinishCommandList, its spans as its execution submits them - each
+    // [va, va + bytes), the empty ones left out - and whether every draw of the list is in this record (no record of
+    // it filled before). nspans kRecSpans + 1: more than kept.
+    std::uint32_t nspans = 0;
+    std::uint32_t seq = 0;  // the finish's sequence (TokenSlot)
+    bool whole = false;
+    std::uint64_t span_va[kRecSpans];
+    std::uint32_t span_bytes[kRecSpans];
 };
 extern ListRec g_recs[kRecs];
 extern std::atomic<std::uint64_t> g_rec_pos;      // where the next record is looked for

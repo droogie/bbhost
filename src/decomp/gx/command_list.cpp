@@ -31,7 +31,10 @@
 
 #include "decomp/decomp.h"
 #include "decomp/guest.h"
+#include "decomp/gx/completion_token.h"
+#include "hle/modules.h"
 #include "host/gxvk_lists.h"
+#include "host/host_lists.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -112,6 +115,23 @@ void take_last_targets(u64 ctx, u64 list) {
     store<u64>(ctx + 0xb5f8 + ((load<u32>(ctx + 0xb6e0) >> (MUTANT(2) ? 0 : 1)) & 1) * 0x48, depth);
 }
 
+// Stage 4b.5 (BBHOST_GXVK_LIST_TOKEN, host/gxvk_list_token.h): a list token
+// {kGxListMagic, list, the recording's identity} into the immediate context's
+// buffer where the list's spans begin - the last packet of the segment appended
+// before them - the room asked as the writers ask; nothing when the refill gives
+// none.
+void write_list_token(u64 cb, u64 list) {
+    u64 wp, failed;
+    if (!decomp_gx::completion_room(cb, 5, &wp, &failed)) return;
+    store<u32>(wp, 0xc0031000u);  // NOP, four dwords of body
+    store<u32>(wp + 4, kGxListMagic);
+    store<u32>(wp + 8, static_cast<u32>(list));
+    store<u32>(wp + 12, static_cast<u32>(list >> 32));
+    store<u32>(wp + 16, gxvk_lists::token_seq_of(list));
+    host_lists::note(cb, wp, 0x10);
+    store<u64>(cb + 0x10, wp + 20);
+}
+
 // The list's pages back to their allocator (its +0x70; a page's link read
 // before the page goes), the queue emptied.
 void free_pages(u64 list) {
@@ -157,6 +177,7 @@ DECOMP_LEAF u64 gx_finish_command_list_impl(u64 ctx, u64 state, u64 list, u64 re
     clear_pending_byte(ctx);
     call1(kCommandBufferFlush, cb);
     const u32 result = game_function<Ret2>(kFinishRecording)(cb, list);
+    if (gxvk_lists::list_token()) gxvk_lists::token_seq_next(ctx, list, result == 0);  // stage 4b.5: the recording's identity
     if (result && !MUTANT(3)) return result;
     if (gxvk_lists::census() || gxvk_lists::segments()) gxvk_lists::finished(ctx, list);  // stage 4's census, 4b.2's segments (host/gxvk_lists.h)
     game_function<Ctx3>(kSnapshotOutputs)(ctx + 0xb558, list + offsetof(GxCommandList, first_records),
@@ -180,6 +201,7 @@ DECOMP_LEAF u64 gx_context_execute_command_list(u64 ctx, u64 unused, u64 list) {
     call2(kRenameResolve, ctx + 0xb3c0, ctx);
     game_function<Ctx3>(kOutputTransition)(ctx + 0xb558, ctx, list + offsetof(GxCommandList, first_records));
     call2(kApplyPendingFlags, ctx + 0xb478, cb);
+    if (gxvk_lists::list_token()) write_list_token(cb, list);
     call1(kCloseCurrentSegment, cb);
     call1(kSubmitListSpans, list);
     reset_caches(ctx);
@@ -212,6 +234,7 @@ DECOMP_LEAF void gx_context_execute_command_lists(u64 ctx, u64 unused, u64 lists
             call2(kRenameResolve, ctx + 0xb3c0, ctx);
             game_function<Ctx3>(kOutputTransition)(ctx + 0xb558, ctx, list + offsetof(GxCommandList, first_records));
             call2(kApplyPendingFlags, ctx + 0xb478, cb);
+            if (gxvk_lists::list_token()) write_list_token(cb, list);
             if (u64 page = load<u64>(list + 8)) {
                 const u64 per = load<u32>(list + 0x18);
                 do {

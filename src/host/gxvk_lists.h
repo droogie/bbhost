@@ -97,6 +97,23 @@ inline bool segments_compare() { return pool_mode() == 6; }
 void settle(bool homes_bind, const char* homes_why);
 
 
+// Stage 4b.5 (BBHOST_GXVK_LIST_TOKEN): a GX list as one token. Ours of
+// ExecuteCommandList(s) writes a list token where each list's spans begin
+// (decomp/gx/command_list.cpp), and the pool builds the list's program - its
+// packets the command processor acts on, in order, from its spans' host lists -
+// once the list is closed (host/gxvk_list_token.h). 2 (S6.0, compare): the
+// command processor checks the program against its walk of the list's spans,
+// nothing skipped; 0 (the default for now): no tokens, no programs. Settled
+// with the pool (settle): only with the segments on.
+extern std::atomic<int> g_list_token;
+inline int list_token() { return g_list_token.load(std::memory_order_relaxed); }
+// FinishCommandList's leaf, right after the game's finish (decomp/gx/command_list.cpp): the recording list object
+// `list` of context `ctx` has a new identity - a fresh finish sequence, 0 when the finish failed (`ok` false) - for
+// its record and its execution's token. Leaf-safe.
+void token_seq_next(std::uint64_t ctx, std::uint64_t list, bool ok);
+// ExecuteCommandList(s)' leaf: the identity token_seq_next gave `list` last (0: none known). Leaf-safe.
+std::uint32_t token_seq_of(std::uint64_t list);
+
 // BBHOST_GXVK_LISTS_TIMES=1 (a diagnostic, in the pool's lines): when each
 // stored draw was stored, when its list closed and when the pool's commit of
 // it began and ended, against the command processor's arrival at its token -
