@@ -7,8 +7,11 @@
 // a range other than the list's next span, another token before the spans are
 // done, each differs and is counted by its reason; a record closed full, one
 // of a list with more than one record, one with no spans, a span no list holds,
-// and a token with no program build or compare nothing. Then the mutants, each
-// of which must be caught. Runs with BBHOST_HOST_LISTS=1.
+// and a token with no program build or compare nothing. S6.1's run: the draws
+// that head a segment ready to splice marked when the program is made (the
+// segments a fake pool cut, the members following or not), and the program
+// taken at the range after a token only for its list and recording. Then the
+// mutants, each of which must be caught. Runs with BBHOST_HOST_LISTS=1.
 #include "host/gxvk_list_token.cpp"
 
 #include "hle/modules.h"
@@ -16,7 +19,29 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
+#include <map>
 #include <vector>
+
+// The segments a fake pool cut, as render.cpp's host_gpu_segment_ids answers the command processor: a draw's id -> the
+// segment's members, the draw first.
+std::map<std::uint64_t, std::vector<std::uint64_t>> g_fake_segments;
+const std::uint64_t* host_gpu_segment_ids(std::uint64_t id, std::uint32_t* count, std::uint64_t* word) {
+    const auto it = g_fake_segments.find(id);
+    if (it == g_fake_segments.end()) return nullptr;
+    *count = static_cast<std::uint32_t>(it->second.size());
+    *word = 0x5e90000000ull + id;
+    return it->second.data();
+}
+// What a packet is to a run of draws (gnm_exec.cpp's, for the packets the tests write): another draw's token and a copy
+// split it, a barrier token and the register writes nothing reads do not.
+int hle_gnm_list_split_of(std::uint32_t op, const std::uint32_t* body, std::size_t n) {
+    if (op == 0x10 && n >= 1) {
+        if (body[0] == kGxNativeMagic || body[0] == kGxCopyMagic || body[0] == kGxReleaseMagic) return 1;
+        if (body[0] == kGxBarrierMagic) return -2;
+        return -1;
+    }
+    return op == 0x69 ? -1 : 1;
+}
 
 namespace {
 
@@ -108,6 +133,9 @@ void walk(const Buffer& b, std::size_t lo, std::size_t hi) {
 
 u64 df(int k) { return list_token::g_df[k].load(); }
 
+// The pool's two steps around the segments' cut.
+void make(u32 rec) { list_token::publish(list_token::build(rec)); }
+
 int check_all() {
     const int before = g_failed;
     gxvk_lists::g_list_token.store(2);
@@ -119,7 +147,7 @@ int check_all() {
         const u64 list = 0x7000;
         const u32 rec = record(list, {{a.va(0), static_cast<u32>(a.wp * 4)}, {b.va(0), static_cast<u32>(b.wp * 4)}});
         const u64 built = list_token::g_built.load();
-        list_token::build(rec);
+        make(rec);
         CHECK(list_token::g_built.load() == built + 1);
         const u64 agree = list_token::g_agree.load();
         list_token::cp_token(list, g_last_seq);
@@ -134,7 +162,7 @@ int check_all() {
         fill(a, 5);
         fill(b, 15);
         const u64 list = 0x7080;
-        list_token::build(record(list, {{a.va(0), static_cast<u32>(a.wp * 4)}, {b.va(0), static_cast<u32>(b.wp * 4)}}));
+        make(record(list, {{a.va(0), static_cast<u32>(a.wp * 4)}, {b.va(0), static_cast<u32>(b.wp * 4)}}));
         const u64 agree = list_token::g_agree.load();
         list_token::cp_token(list, g_last_seq);
         list_token::cp_range_begin(b.va(0), 0);
@@ -150,7 +178,7 @@ int check_all() {
         Buffer a(256);
         fill(a, 20);
         const u64 list = 0x7100;
-        list_token::build(record(list, {{a.va(0), static_cast<u32>(a.wp * 4)}}));
+        make(record(list, {{a.va(0), static_cast<u32>(a.wp * 4)}}));
         a.chunk[a.wp - 5] ^= 1;  // the release token's node (the register write nothing reads comes after it)
         const u64 d = df(list_token::kDfPacket);
         list_token::cp_token(list, g_last_seq);
@@ -164,7 +192,7 @@ int check_all() {
         Buffer a(256);
         fill(a, 30);
         const u64 list = 0x7200;
-        list_token::build(record(list, {{a.va(0), static_cast<u32>(a.wp * 4)}}));
+        make(record(list, {{a.va(0), static_cast<u32>(a.wp * 4)}}));
         a.chunk[a.wp - 3] = 0xc0011000u;  // NOP, two dwords of body
         a.chunk[a.wp - 2] = kGxBarrierMagic;
         a.chunk[a.wp - 1] = 0;
@@ -178,7 +206,7 @@ int check_all() {
         Buffer a(256);
         fill(a, 40);
         const u64 list = 0x7300;
-        list_token::build(record(list, {{a.va(0), static_cast<u32>(a.wp * 4)}}));
+        make(record(list, {{a.va(0), static_cast<u32>(a.wp * 4)}}));
         const u64 d = df(list_token::kDfMissing);
         list_token::cp_token(list, g_last_seq);
         list_token::cp_range_begin(a.va(0), a.wp * 4);
@@ -192,7 +220,7 @@ int check_all() {
         fill(b, 60);
         fill(c, 70);
         const u64 list = 0x7400;
-        list_token::build(record(list, {{a.va(0), static_cast<u32>(a.wp * 4)}, {b.va(0), static_cast<u32>(b.wp * 4)}}));
+        make(record(list, {{a.va(0), static_cast<u32>(a.wp * 4)}, {b.va(0), static_cast<u32>(b.wp * 4)}}));
         const u64 d = df(list_token::kDfSpans);
         list_token::cp_token(list, g_last_seq);
         walk(a, 0, a.wp);
@@ -205,7 +233,7 @@ int check_all() {
         fill(a, 80);
         fill(b, 90);
         const u64 list = 0x7500;
-        list_token::build(record(list, {{a.va(0), static_cast<u32>(a.wp * 4)}, {b.va(0), static_cast<u32>(b.wp * 4)}}));
+        make(record(list, {{a.va(0), static_cast<u32>(a.wp * 4)}, {b.va(0), static_cast<u32>(b.wp * 4)}}));
         const u64 d = df(list_token::kDfTokenInList);
         list_token::cp_token(list, g_last_seq);
         walk(a, 0, a.wp);
@@ -220,11 +248,11 @@ int check_all() {
         fill(a, 100);
         const u64 full = g_np[list_token::kNpRecordFull].load(), part = g_np[list_token::kNpPartial].load(),
                   none = g_np[list_token::kNpNoSpans].load(), nolist = g_np[list_token::kNpNoHostList].load();
-        list_token::build(record(0, {{a.va(0), static_cast<u32>(a.wp * 4)}}));
-        list_token::build(record(0x7700, {{a.va(0), static_cast<u32>(a.wp * 4)}}, false));
-        list_token::build(record(0x7800, {}));
+        make(record(0, {{a.va(0), static_cast<u32>(a.wp * 4)}}));
+        make(record(0x7700, {{a.va(0), static_cast<u32>(a.wp * 4)}}, false));
+        make(record(0x7800, {}));
         static u32 orphan[64] = {0xc0001000u, kGxBarrierMagic};
-        list_token::build(record(0x7900, {{reinterpret_cast<u64>(orphan), 8}}));
+        make(record(0x7900, {{reinterpret_cast<u64>(orphan), 8}}));
         CHECK(g_np[list_token::kNpRecordFull].load() == full + 1);
         CHECK(g_np[list_token::kNpPartial].load() == part + 1);
         CHECK(g_np[list_token::kNpNoSpans].load() == none + 1);
@@ -242,7 +270,7 @@ int check_all() {
         Buffer a(256);
         fill(a, 110);
         const u64 list = 0x7b00;
-        list_token::build(record(list, {{a.va(0), static_cast<u32>(a.wp * 4)}}, true, 7));
+        make(record(list, {{a.va(0), static_cast<u32>(a.wp * 4)}}, true, 7));
         const u64 other = list_token::g_tm[list_token::kTmOther].load();
         const u64 agree = list_token::g_agree.load();
         list_token::cp_token(list, 8);
@@ -256,7 +284,7 @@ int check_all() {
         Buffer a(256);
         fill(a, 120);
         const u64 noseq = list_token::g_np[list_token::kNpNoSeq].load();
-        list_token::build(record(0x7c00, {{a.va(0), static_cast<u32>(a.wp * 4)}}, true, 0));
+        make(record(0x7c00, {{a.va(0), static_cast<u32>(a.wp * 4)}}, true, 0));
         CHECK(list_token::g_np[list_token::kNpNoSeq].load() == noseq + 1);
         list_token::slot_of(a.va(0)).state.store(list_token::kFree);
     }
@@ -283,6 +311,70 @@ int check_all() {
         CHECK(gxvk_lists::token_seq_of(0x7d00) == 0);
         CHECK(gxvk_lists::token_seq_of(same) != 0);
     }
+    // S6.1 (the run): the draws heading a segment marked as the program is made - a segment whose member is the next draw
+    // with only a register write nothing reads between them in the span (the program holds neither), one with a copy
+    // between its draws, one whose next draw is not its member; then the program taken at the range after its list's
+    // token, run (ready again: a second execution of the same recording runs it too), not taken for another recording or
+    // at a range that is no program's first span, and given back unrun when the ranges do not match.
+    {
+        gxvk_lists::g_list_token.store(1);
+        Buffer a(256), b(256);
+        fill(a, 200);  // draws 300, 301, 302
+        fill(b, 300);  // draws 400, 401, 402
+        g_fake_segments = {{300, {300, 301}}, {301, {301, 302}}, {400, {400, 999}}};
+        const u64 list = 0x7e00;
+        const u64 heads = list_token::g_heads.load(), apart = list_token::g_heads_apart.load();
+        make(record(list, {{a.va(0), static_cast<u32>(a.wp * 4)}, {b.va(0), static_cast<u32>(b.wp * 4)}}));
+        const u32 seq = g_last_seq;
+        CHECK(list_token::g_heads.load() == heads + 1);
+        CHECK(list_token::g_heads_apart.load() == apart + 2);
+        list_token::cp_token(list, seq);
+        CHECK(list_token::t_run_due);
+        list_token::RunView v{};
+        const bool took = list_token::cp_take(a.va(0), a.wp * 4, &v);
+        CHECK(took && !list_token::t_run_due);
+        if (took) {
+            CHECK(v.nspans == 2 && v.span_va[0] == a.va(0) && v.span_va[1] == b.va(0) && v.span_bytes[1] == b.wp * 4);
+            CHECK(v.span_items[0] == 0 && v.span_items[1] == 6 && v.span_items[2] == 12);
+            // span a's items: draw 300 (heads {300, 301}), draw 301, barrier, copy, draw 302, release
+            CHECK(v.items[0].head == 2 && v.items[0].members && v.items[0].members[0] == 301 && v.items[0].word == 0x5e90000000ull + 300);
+            CHECK(v.items[1].head == 0 && v.items[4].head == 0 && v.items[6].head == 0);
+            CHECK(v.items[0].packet[1] == kGxNativeMagic && v.items[0].packet[2] == 300 && v.items[0].n == 4);
+            CHECK(v.items[3].packet[1] == kGxCopyMagic && v.items[5].packet[1] == kGxReleaseMagic);
+            const u64 runs = list_token::g_runs.load();
+            list_token::RunStats st;
+            st.items = 12;
+            st.heads = 1;
+            st.members = 1;
+            list_token::cp_release(-1, st);
+            CHECK(list_token::g_runs.load() == runs + 1);
+            CHECK(list_token::slot_of(a.va(0)).state.load() == list_token::kReady);
+        }
+        list_token::cp_token(list, seq);  // the same recording executed again
+        CHECK(list_token::cp_take(a.va(0), a.wp * 4, &v));
+        list_token::cp_release(-1);
+        const u64 other = list_token::g_rm[list_token::kRmOther].load(), notready = list_token::g_rm[list_token::kRmNotReady].load();
+        list_token::cp_token(list, seq + 1);  // a later recording at the same spans
+        CHECK(!list_token::cp_take(a.va(0), a.wp * 4, &v));
+        CHECK(list_token::g_rm[list_token::kRmOther].load() == other + 1);
+        list_token::cp_token(list, seq);
+        CHECK(!list_token::cp_take(a.va(0), a.wp * 4 - 4, &v));  // not its first span's range
+        CHECK(list_token::g_rm[list_token::kRmOther].load() == other + 2);
+        list_token::cp_token(list, seq);
+        Buffer c(64);
+        fill(c, 500);
+        CHECK(!list_token::cp_take(c.va(0), c.wp * 4, &v));  // no program's first span
+        CHECK(list_token::g_rm[list_token::kRmNotReady].load() == notready + 1);
+        const u64 spans = list_token::g_rm[list_token::kRmNotSpans].load();
+        list_token::cp_token(list, seq);
+        CHECK(list_token::cp_take(a.va(0), a.wp * 4, &v));
+        list_token::cp_release(list_token::kRmNotSpans);  // (the job's ranges were not the program's spans)
+        CHECK(list_token::g_rm[list_token::kRmNotSpans].load() == spans + 1);
+        CHECK(list_token::slot_of(a.va(0)).state.load() == list_token::kReady);
+        list_token::slot_of(a.va(0)).state.store(list_token::kFree);
+        g_fake_segments.clear();
+        gxvk_lists::g_list_token.store(2);
+    }
     return g_failed - before;
 }
 
@@ -301,9 +393,10 @@ int main() {
     }
     static const char* const kMistake[] = {"", "a packet's dwords one short in the program", "a span's packets not ended at its end",
                                            "the program keyed by the list, not its first span", "a record with no identity built",
-                                           "a program taken for another recording of its list"};
+                                           "a program taken for another recording of its list",
+                                           "a draw that is not the segment's member taken as following its head"};
     int missed = 0;
-    for (int m = 1; m <= 5; ++m) {
+    for (int m = 1; m <= 6; ++m) {
         g_list_token_mutant = m;
         g_quiet = true;
         const int bad = check_all();

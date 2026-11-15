@@ -101,10 +101,11 @@ void settle(bool homes_bind, const char* homes_why);
 // ExecuteCommandList(s) writes a list token where each list's spans begin
 // (decomp/gx/command_list.cpp), and the pool builds the list's program - its
 // packets the command processor acts on, in order, from its spans' host lists -
-// once the list is closed (host/gxvk_list_token.h). 2 (S6.0, compare): the
-// command processor checks the program against its walk of the list's spans,
-// nothing skipped; 0 (the default for now): no tokens, no programs. Settled
-// with the pool (settle): only with the segments on.
+// once the list is closed (host/gxvk_list_token.h). 1 (S6.1): the command
+// processor runs the program in place of its walk of the list's spans; 2 (S6.0,
+// compare): it checks the program against its walk, nothing skipped; 0 (the
+// default for now): no tokens, no programs. Settled with the pool (settle):
+// only with the segments on.
 extern std::atomic<int> g_list_token;
 inline int list_token() { return g_list_token.load(std::memory_order_relaxed); }
 // FinishCommandList's leaf, right after the game's finish (decomp/gx/command_list.cpp): the recording list object

@@ -2954,6 +2954,17 @@ void note_stale_walk(std::uint64_t va, std::uint64_t bytes, int depth) {
 // a frame) each waited for the stores before them to drain.
 thread_local std::uint32_t t_op_counts[256];
 thread_local std::uint64_t t_op_touched[4];
+// A top-level walk's counts to the shared histogram (execute's end, a list program's run).
+void flush_op_counts() {
+    for (int w = 0; w < 4; ++w) {
+        for (std::uint64_t m = t_op_touched[w]; m; m &= m - 1) {
+            const int op = w * 64 + __builtin_ctzll(m);
+            g_op_hist[op].fetch_add(t_op_counts[op], std::memory_order_relaxed);
+            t_op_counts[op] = 0;
+        }
+        t_op_touched[w] = 0;
+    }
+}
 
 void execute(const std::uint32_t* cb, std::size_t dwords, int depth) {
     struct Counts {
@@ -2963,14 +2974,7 @@ void execute(const std::uint32_t* cb, std::size_t dwords, int depth) {
             if (packets) g_exec_packets.fetch_add(packets, std::memory_order_relaxed);
             if (dwords) g_exec_dwords.fetch_add(dwords, std::memory_order_relaxed);
             if (depth != 0) return;
-            for (int w = 0; w < 4; ++w) {
-                for (std::uint64_t m = t_op_touched[w]; m; m &= m - 1) {
-                    const int op = w * 64 + __builtin_ctzll(m);
-                    g_op_hist[op].fetch_add(t_op_counts[op], std::memory_order_relaxed);
-                    t_op_counts[op] = 0;
-                }
-                t_op_touched[w] = 0;
-            }
+            flush_op_counts();
         }
     } counts{depth};
     const std::uint64_t saved_lo = t_cb_lo, saved_hi = t_cb_hi;
@@ -3250,6 +3254,115 @@ void cpu_profile_tick(CpuProfile& p) {
     }
 }
 
+// Stage 4b.5 (S6.1, BBHOST_GXVK_LIST_TOKEN=1): the job's ranges from `i` - the list's spans after the list token the
+// walk met last - run from the list's program (host/gxvk_list_token.h) in place of the walk of their handed-over
+// packets: the same packets, in order, through execute_packet, the walk's bounds (t_cb_lo/hi: look-aheads, deferred
+// writes) on each span's packets in the program as on a hand-over's copy of it. Two steps go without the walk's
+// look-up: a draw the pool found heading a segment ready to splice, its members following it, is spliced at once
+// (segment_token's work less host_gpu_segment_ids and segment_follows, the same checks made when the program was
+// made), and a spliced segment's members are given back as the walk gives them back at their tokens, without
+// execute_packet's pass over each. Returns the ranges it ran (0: none - the walk goes on as before, counted by why):
+// they must be the program's spans as the game submitted them, each handed over (a range walked whole holds more than
+// its list's packets) and none with a constant-engine buffer beside it.
+std::size_t run_list_program(const Job& job, std::size_t i) {
+    const auto range = [&job](std::size_t k) {
+        const auto& og = k < job.origin.size() && job.origin[k].first ? job.origin[k] : job.cbs[k];
+        return std::pair<std::uint64_t, std::uint64_t>(reinterpret_cast<std::uintptr_t>(og.first), og.second);
+    };
+    const auto [va, bytes] = range(i);
+    list_token::RunView v;
+    if (!list_token::cp_take(va, bytes, &v)) return 0;
+    int why = -1;
+    if (i + v.nspans > job.cbs.size()) why = list_token::kRmFewRanges;
+    for (std::uint32_t j = 0; why < 0 && j < v.nspans; ++j) {
+        const std::size_t k = i + j;
+        const auto [a, b] = range(k);
+        if (a != v.span_va[j] || b != v.span_bytes[j]) why = list_token::kRmNotSpans;
+        else if (k >= job.guest.size() || job.guest[k].first) why = list_token::kRmNotHandedOver;  // (the hand-over clears `guest`)
+        else if (k < job.ce_cbs.size() && job.ce_cbs[k].first && job.ce_cbs[k].second >= 4) why = list_token::kRmConstantEngine;
+    }
+    if (why >= 0) {
+        list_token::cp_release(why);
+        return 0;
+    }
+    list_token::RunStats st;
+    std::uint64_t dwords = 0;
+    const std::uint64_t saved_lo = t_cb_lo, saved_hi = t_cb_hi;
+    const bool times_arrival = gxvk_lists::times() && gxvk_lists::splice();
+    for (std::uint32_t j = 0; j < v.nspans; ++j) {
+        const list_token::RunItem* it = v.items + v.span_items[j];
+        const list_token::RunItem* const end = v.items + v.span_items[j + 1];
+        t_cb_lo = reinterpret_cast<std::uintptr_t>(it < end ? it->packet : nullptr);
+        t_cb_hi = it < end ? reinterpret_cast<std::uintptr_t>((end - 1)->packet + (end - 1)->n) : t_cb_lo;
+        t_top_from_kind = kTopHandedOver;
+        t_top_from_lo = v.span_va[j];
+        t_top_from_bytes = v.span_bytes[j];
+        t_ce_stack.clear();
+        t_ce_count = t_de_count = 0;
+        for (; it < end; ++it) {
+            const std::uint32_t* const body = it->packet + 1;
+            const std::uint32_t op = (it->packet[0] >> 8) & 0xff;
+            const std::size_t n = it->n - 1;
+            t_cur_op = op;
+            ++st.items;
+            dwords += it->n;
+            ++t_op_counts[op];
+            t_op_touched[op >> 6] |= 1ull << (op & 63);
+            const bool token = op == kNop && n >= 3 && body[0] == kGxNativeMagic;
+            if (token && t_seg_left) {
+                // A spliced segment's member: given back, as segment_token gives it back.
+                const std::uint64_t id = body[1] | (static_cast<std::uint64_t>(body[2]) << 32);
+                if (id == t_seg_ids[t_seg_at]) {
+                    g_token_nops.fetch_add(1, std::memory_order_relaxed);
+                    if (times_arrival) host_gpu_lists_arrival(id);
+                    ++t_seg_at;
+                    --t_seg_left;
+                    segment_give_back(id);
+                    ++st.members;
+                    continue;
+                }
+            }
+            if (token && it->head && !t_seg_left && gxvk_lists::segments() && !list_resolve::commit_draws() && !list_resolve::committing()) {
+                // A segment's first member, its members found following it when the program was made: spliced here.
+                const std::uint64_t id = body[1] | (static_cast<std::uint64_t>(body[2]) << 32);
+                if (hle_gx_native_fed(id)) {
+                    std::memcpy(t_seg_ids, it->members, sizeof(std::uint64_t) * (it->head - 1));
+                    if (host_gpu_splice_segment(id, it->word)) {
+                        g_token_nops.fetch_add(1, std::memory_order_relaxed);
+                        if (times_arrival) host_gpu_lists_arrival(id);
+                        t_seg_left = it->head - 1;
+                        t_seg_at = 0;
+                        segment_give_back(id);
+                        ++st.heads;
+                        continue;
+                    }
+                    ++st.heads_missed;  // (then its token goes the walk's way: the segment let go, its draw in order)
+                }
+            }
+            if (!g_exec_cost) {
+                execute_packet(op, body, n, 0);
+            } else {
+                const auto t0 = std::chrono::steady_clock::now();
+                execute_packet(op, body, n, 0);
+                g_op_ns[op].fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now() - t0).count()),
+                                      std::memory_order_relaxed);
+            }
+        }
+        while (ce_step()) {
+        }
+        t_ce_stack.clear();
+    }
+    t_cb_lo = saved_lo;
+    t_cb_hi = saved_hi;
+    t_top_from_kind = kTopInPlace;
+    g_exec_packets.fetch_add(st.items, std::memory_order_relaxed);
+    g_exec_dwords.fetch_add(dwords, std::memory_order_relaxed);
+    flush_op_counts();
+    list_token::cp_release(-1, st);
+    return v.nspans;
+}
+
 void cp_thread(Queue* q, int id) {
     t_queue_id = id;
     {
@@ -3324,6 +3437,13 @@ void cp_thread(Queue* q, int id) {
         for (const auto& cb : job.cbs) note_command_buffer(reinterpret_cast<std::uintptr_t>(cb.first), cb.second);
         for (const auto& cb : job.ce_cbs) note_command_buffer(reinterpret_cast<std::uintptr_t>(cb.first), cb.second);
         for (std::size_t i = 0; i < job.cbs.size(); ++i) {
+            // Stage 4b.5 (S6.1): the ranges of the list whose token the walk met last, run from its program.
+            if (list_token::t_run_due) {
+                if (const std::size_t ran = run_list_program(job, i)) {
+                    i += ran - 1;
+                    continue;
+                }
+            }
             // Arm the constant engine for this pair, then let the draw stream
             // pull it forward; anything the draws never waited for runs at the
             // end so its memory writes still land.
@@ -3354,8 +3474,8 @@ void cp_thread(Queue* q, int id) {
                 t_top_from_lo = reinterpret_cast<std::uintptr_t>(job.origin[i].first);
                 t_top_from_bytes = job.origin[i].second;
             }
-            // Stage 4b.5: a list's span, by the range the game submitted (host/gxvk_list_token.h).
-            const bool token_ranges = gxvk_lists::list_token() != 0;
+            // Stage 4b.5's compare (S6.0): a list's span, by the range the game submitted (host/gxvk_list_token.h).
+            const bool token_ranges = gxvk_lists::list_token() == 2;
             if (token_ranges) {
                 const auto& og = i < job.origin.size() && job.origin[i].first ? job.origin[i] : job.cbs[i];
                 list_token::cp_range_begin(reinterpret_cast<std::uintptr_t>(og.first), og.second);

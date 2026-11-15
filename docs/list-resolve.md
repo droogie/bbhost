@@ -868,3 +868,22 @@ program's next, and the program must end with the last span. Nothing is
 skipped; the exit report counts the lists compared, agreeing and differing by
 reason, and why a list had no program (a record that filled, a list in more
 than one record, a span no host list holds). Off by default (`0`).
+
+`BBHOST_GXVK_LIST_TOKEN=1` runs the programs. The pool now makes each program
+ready only after it has cut the list into segments, and marks in it each draw
+that heads a segment ready to splice whose members are the very draws that
+follow it in its span with nothing between them done in order - the check the
+walk makes at the draw's token. At a list token the command processor takes
+the program at the range after it, checks that the job's ranges from there
+are the program's spans as the game submitted them, each handed over as its
+host list's packets and none with a constant-engine buffer beside it, and
+runs the program's packets in their place; those ranges are not walked. Each
+packet is acted on as the walk would act on it - the walk's bounds on the
+span's packets in the program, as on a hand-over's copy - except that a
+marked draw is spliced without the walk's segment look-up and look-ahead, and
+a spliced segment's members are given back without a pass over each of their
+tokens. Anything else - no program ready, another list's or recording's, the
+ranges not the program's spans, a range walked whole - walks the ranges as
+before, counted by why in the exit report, with the lists run, the ranges not
+walked and the segments spliced from their programs. A second execution of
+the same recording runs its program again.
