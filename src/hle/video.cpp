@@ -783,7 +783,7 @@ void flip_waiter() {
         if (still) {
             const bool timeline = host_gpu_wait_completed(0, 0);  // true at once when there is one
             if (timeline && need != ~0ull) {
-                host_gpu_wait_completed(need, 2'000'000);
+                host_gpu_wait_completed_at(kTimelineVblank, need, 2'000'000);
             } else {
                 std::this_thread::sleep_for(std::chrono::microseconds(500));
             }

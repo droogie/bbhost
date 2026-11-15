@@ -14926,6 +14926,42 @@ void host_gpu_apply_completions() {
 
 namespace {
 
+// The timeline read until `need` submissions have run or `timeout_ns` passed, the thread asleep between reads (a GX
+// catch-up's wait where the driver's own would hold its lock: label_landing::waits_block), their labels landed after.
+bool timeline_poll(std::uint64_t need, std::uint64_t timeout_ns, const slow_calls::Site& site) {
+    const bool done = gpu_catch_up::poll_until(
+        need, timeout_ns,
+        [&site] {
+            if (g_device_lost.load(std::memory_order_relaxed)) return ~0ull;  // nothing more will run
+            std::uint64_t v = 0;
+            slow_calls::Scope timed(site);
+            return vkGetSemaphoreCounterValue(g.device, g.timeline, &v) == VK_SUCCESS ? v : ~0ull;
+        },
+        [] { return host_clock_monotonic_ns(); },
+        [](int k) {
+            if (k < 32) std::this_thread::yield();
+            else host_sleep_us(50);
+        });
+    if (done && landing_on()) label_landing::land_through(g_device_lost.load(std::memory_order_relaxed) ? ~0ull : need);
+    return done;
+}
+
+// The waits for the timeline at the sites host_gpu_wait_completed_at names, by site: the waits, those whose value
+// bb-submit had not handed to the driver yet when the wait began, those the rule polled, those that ran out, and their
+// time (all, the longest). BBHOST_TIMELINE_SITES: 1 the catch-up's rule at stage 0's step and a CP write's wait (in the
+// driver where that is sound, else the value read and the thread asleep between reads); 0 (unset) the driver's wait
+// at every site, as before. The vblank's wait for its frame keeps the driver's either way: counted.
+const char* const kTimelineSiteName[kTimelineSites] = {"stage 0's catch-up step", "a CP write behind a label", "the vblank's frame"};
+struct TimelineSiteWaits {
+    std::atomic<std::uint64_t> n{0}, unsubmitted{0}, polled{0}, timeouts{0}, us{0}, longest_us{0};
+};
+TimelineSiteWaits g_site_waits[kTimelineSites];
+const int g_timeline_sites = [] {
+    const char* e = std::getenv("BBHOST_TIMELINE_SITES");
+    return e && *e ? std::atoi(e) : 0;
+}();
+constexpr slow_calls::Site kSiteValueSite{slow_calls::kSemaphoreValue, "a site's polled wait"};
+
 // BBHOST_GX_CATCH_UP=0: the GX layer's catch-ups are flushes, as before (the measurement's baseline).
 bool catch_up_on() {
     static const bool on = [] {
@@ -15049,26 +15085,46 @@ struct CatchUpOps {
     // the submission's own too: there the value is read, the thread asleep between reads (label_landing::waits_block).
     bool wait(std::uint64_t need, std::uint64_t timeout_ns) {
         if (label_landing::waits_block() || g_device_lost.load(std::memory_order_relaxed)) return host_gpu_wait_completed(need, timeout_ns);
-        const bool done = gpu_catch_up::poll_until(
-            need, timeout_ns,
-            [] {
-                if (g_device_lost.load(std::memory_order_relaxed)) return ~0ull;  // nothing more will run
-                std::uint64_t v = 0;
-                slow_calls::Scope timed(kCatchUpValueSite);
-                return vkGetSemaphoreCounterValue(g.device, g.timeline, &v) == VK_SUCCESS ? v : ~0ull;
-            },
-            [] { return host_clock_monotonic_ns(); },
-            [](int k) {
-                if (k < 32) std::this_thread::yield();
-                else host_sleep_us(50);
-            });
-        if (done && landing_on()) label_landing::land_through(g_device_lost.load(std::memory_order_relaxed) ? ~0ull : need);
-        return done;
+        return timeline_poll(need, timeout_ns, kCatchUpValueSite);
     }
     void retire_through_locked(std::uint64_t serial) { gpu::retire_through_locked(serial); }
 };
 
 }  // namespace
+
+bool host_gpu_wait_completed_at(int site, std::uint64_t need, std::uint64_t timeout_ns) {
+    if (site < 0 || site >= kTimelineSites || !g_timeline_on.load(std::memory_order_acquire)) return host_gpu_wait_completed(need, timeout_ns);
+    TimelineSiteWaits& w = g_site_waits[site];
+    const bool unsubmitted = stream_submitted_serial() < need;  // (submission need - 1 not handed to the driver yet)
+    const bool polled = g_timeline_sites && site != kTimelineVblank && !label_landing::waits_block() &&
+                        !g_device_lost.load(std::memory_order_relaxed);
+    const std::uint64_t t0 = host_clock_monotonic_ns();
+    const bool done = polled ? timeline_poll(need, timeout_ns, kSiteValueSite) : host_gpu_wait_completed(need, timeout_ns);
+    const std::uint64_t us = (host_clock_monotonic_ns() - t0) / 1000;
+    w.n.fetch_add(1, std::memory_order_relaxed);
+    if (unsubmitted) w.unsubmitted.fetch_add(1, std::memory_order_relaxed);
+    if (polled) w.polled.fetch_add(1, std::memory_order_relaxed);
+    if (!done) w.timeouts.fetch_add(1, std::memory_order_relaxed);
+    w.us.fetch_add(us, std::memory_order_relaxed);
+    for (std::uint64_t m = w.longest_us.load(std::memory_order_relaxed); us > m && !w.longest_us.compare_exchange_weak(m, us, std::memory_order_relaxed);) {
+    }
+    return done;
+}
+
+std::string host_gpu_timeline_sites_report() {
+    std::string out = std::string("timeline waits by site (BBHOST_TIMELINE_SITES=") + (g_timeline_sites ? "1" : "0") + ", the driver's waits " +
+                      (label_landing::waits_block() ? "block" : "poll") + " here):";
+    for (int k = 0; k < kTimelineSites; ++k) {
+        const TimelineSiteWaits& w = g_site_waits[k];
+        char b[256];
+        std::snprintf(b, sizeof(b), " %s %llu (the value not handed to the driver yet %llu, polled %llu, ran out %llu; %llu ms in all, the longest %llu us);",
+                      kTimelineSiteName[k], static_cast<unsigned long long>(w.n.load()), static_cast<unsigned long long>(w.unsubmitted.load()),
+                      static_cast<unsigned long long>(w.polled.load()), static_cast<unsigned long long>(w.timeouts.load()),
+                      static_cast<unsigned long long>(w.us.load() / 1000), static_cast<unsigned long long>(w.longest_us.load()));
+        out += b;
+    }
+    return out;
+}
 
 void host_gpu_catch_up(std::uint64_t timeout_ns) {
     const std::uint64_t t0 = host_clock_monotonic_ns();
@@ -15122,6 +15178,7 @@ void host_gpu_report() {
         return;
     }
     log_validation_census();
+    host_log("gpu: %s", host_gpu_timeline_sites_report().c_str());
     {
         // Guest memory the GPU reaches as imports: how much, made by what, and
         // with window imports what replaced what and what the prefetch did.

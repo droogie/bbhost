@@ -1095,6 +1095,14 @@ std::uint32_t host_gpu_vendor_id();
 // `timeout_ns` passed: true when they have. False at once without a timeline
 // (the caller polls host_gpu_submissions_completed as before).
 bool host_gpu_wait_completed(std::uint64_t need, std::uint64_t timeout_ns);
+// The same wait at a named site, counted by site - the waits, those whose value bb-submit had not handed to the driver
+// yet when they began, those that ran out, their time (host_gpu_timeline_sites_report). With BBHOST_TIMELINE_SITES=1,
+// stage 0's catch-up step and a CP write's wait for a label take a GX catch-up's rule: in the driver where that is sound,
+// else (NVIDIA's Windows driver, which holds its own lock through a wait for a value still to be submitted - the
+// submission's own call queued behind it) the value read and the thread asleep between reads (label_landing::waits_block).
+enum TimelineWaitSite : int { kTimelineStep, kTimelineCpWrite, kTimelineVblank, kTimelineSites };
+bool host_gpu_wait_completed_at(int site, std::uint64_t need, std::uint64_t timeout_ns);
+std::string host_gpu_timeline_sites_report();
 // The GX layer's catch-up (host/gpu_catch_up.h), for the block reclaim and the
 // discard rename: what host_gpu_flush gives them - the recording under way
 // submitted, every submission through it run, its labels in memory, its slot

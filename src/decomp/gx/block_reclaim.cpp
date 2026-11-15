@@ -234,7 +234,7 @@ DecompGxReclaimCounts decomp_gx_reclaim_counts() {
 bool decomp_gx_gpu_step() {
     const std::uint64_t done = host_gpu_submissions_completed();
     if (done + 1 >= host_gpu_work_needs()) return false;  // none handed over still running: what is left takes a flush
-    return host_gpu_wait_completed(done + 1, 50'000'000ull);
+    return host_gpu_wait_completed_at(kTimelineStep, done + 1, 50'000'000ull);
 }
 std::uint64_t decomp_gx_rename_reclaims() { return g_rename_walks.load(std::memory_order_relaxed); }
 

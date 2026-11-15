@@ -247,7 +247,7 @@ void cp_wait_for_label() {
     GpuPhaseTimer wait_timer(kPhaseWait);
     if (!host_gpu_timeline()) {
         host_gpu_flush();  // no timeline to wait on: everything queued, run and waited for
-    } else if (!host_gpu_wait_completed(need, 2'000'000'000ull)) {
+    } else if (!host_gpu_wait_completed_at(kTimelineCpWrite, need, 2'000'000'000ull)) {
         static std::atomic<int> logs{0};
         if (logs.fetch_add(1) < 4) {
             host_log("gnm exec: a CP write waited 2 s for submission %llu (%llu done); written anyway",
