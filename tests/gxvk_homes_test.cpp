@@ -406,6 +406,14 @@ int main() {
         check(device_keeps_buffers(deck) && device_keeps_buffers(apu_small) && device_keeps_buffers(tight4) && !device_keeps_buffers(apu_room) &&
                   !device_keeps_buffers(roomy) && !device_keeps_buffers(four) && !device_keeps_buffers(six),
               "the devices that keep GX's buffers on today's path", 0, 0);
+        // The copy-backs' flush: unset, host memory defers them past a pass's start and device-local memory does not
+        // (as before); the switch's pass, defer and auto win on either.
+        check(flush_for(nullptr, Memory::kHost) == Flush::kDefer && flush_for("", Memory::kHost) == Flush::kDefer &&
+                  flush_for(nullptr, Memory::kDevice) == Flush::kPass && flush_for("", Memory::kDevice) == Flush::kPass,
+              "the flush by the memory, unset", 0, 0);
+        check(flush_for("pass", Memory::kHost) == Flush::kPass && flush_for("defer", Memory::kDevice) == Flush::kDefer &&
+                  flush_for("auto", Memory::kDevice) == Flush::kAuto && flush_for("auto", Memory::kHost) == Flush::kAuto,
+              "BBHOST_GXVK_HOMES_FLUSH wins", 0, 1);
         // The constant buffers' line: 96 MiB on a smaller integrated GPU in host memory, 128 elsewhere, a budget given wins.
         check(constant_line_mib(deck, Memory::kHost, false, 0) == 96 && constant_line_mib(apu_small, Memory::kHost, false, 0) == 96 &&
                   constant_line_mib(four, Memory::kHost, false, 0) == 128 && constant_line_mib(roomy, Memory::kDevice, false, 0) == 128 &&

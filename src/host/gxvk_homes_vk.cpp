@@ -19,6 +19,7 @@
 #include "host/cb_capture.h"
 #include "host/gpu_internal.h"
 #include "host/gxvk.h"
+#include "host/gxvk_lists.h"
 #include "host/list_resolve.h"
 #include "host/memory_policy.h"
 #include "log.h"
@@ -143,7 +144,7 @@ std::atomic<std::uint64_t> g_ev_n{0};
 std::atomic<std::uint64_t> g_made_n{0}, g_made_bytes{0}, g_no_home[kNoHomes] = {}, g_ended[kEnds] = {}, g_blocks_made{0},
     g_blocks_refused{0};
 std::atomic<std::uint64_t> g_bound{0}, g_bound_pending{0}, g_bound_addr{0}, g_bound_ended{0}, g_fall[kFalls] = {}, g_fills{0},
-    g_fill_skipped{0}, g_copies_in{0}, g_copies_staged{0}, g_copies_refused{0}, g_flushes{0}, g_flush_copies{0},
+    g_fill_skipped{0}, g_copies_in{0}, g_copies_now{0}, g_copies_staged{0}, g_copies_refused{0}, g_flushes{0}, g_flushes_shared{0}, g_flush_copies{0},
     g_flush_overwritten{0}, g_syncs{0}, g_sync_walk{0}, g_sync_edge{0}, g_sync_map{0}, g_taken_back{0}, g_ranges_freed{0},
     g_cmp_same{0}, g_cmp_diff{0}, g_cmp_none{0}, g_cmp_gpu{0}, g_bound_past{0}, g_cmp_past{0}, g_copies_replaced{0}, g_bound_flushed{0},
     g_addr_pending{0};
@@ -447,6 +448,15 @@ std::uint32_t host_home_type(bool* outside, VkMemoryPropertyFlags* flags) {
 
 }  // namespace
 
+bool homes_flush_deferred_now() {
+    if (!made_on()) return false;
+    switch (g_policy.flush) {
+    case Flush::kDefer: return true;
+    case Flush::kAuto: return !gxvk_lists::splice() || gxvk_lists::resting();
+    default: return false;
+    }
+}
+
 bool homes_budget_take(Kind kind, std::uint64_t bytes) {
     const int k = static_cast<int>(kind);
     const std::uint64_t line = g_policy.line[k];
@@ -606,6 +616,7 @@ void homes_decide(const DeviceInfo& d) {
     MemoryPolicy p;
     p.memory = memory;
     p.memory_type = host_type;
+    p.flush = flush_for(std::getenv("BBHOST_GXVK_HOMES_FLUSH"), memory);
     const std::uint64_t mib = constant_line_mib(d, memory, budget_given, budget_given ? std::strtoull(budget_env, nullptr, 10) : 0);
     p.line[static_cast<int>(Kind::kConstant)] = mib << 20;
     {
@@ -627,9 +638,14 @@ void homes_decide(const DeviceInfo& d) {
                         : gave_way         ? "BBHOST_GXVK_HOMES=1; the run commit, on by Windows' default, gives way to them: "
                                              "BBHOST_RUN_COMMIT=on keeps it on"
                                            : "BBHOST_GXVK_HOMES=1";
-    host_log("gxvk homes: GX's constant buffers in homes made at their creation, in %s, %s (%s%s); the pool's budget %llu MiB%s",
+    host_log("gxvk homes: GX's constant buffers in homes made at their creation, in %s, %s (%s%s); the pool's budget %llu MiB%s; their "
+             "copy-backs put in place %s",
              where, m == Mode::kHandle ? "bound by handle" : "kept beside today's path and checked against it", by_default[0] ? by_default : asked,
-             by_default[0] ? "" : switches, static_cast<ull>(mib), small);
+             by_default[0] ? "" : switches, static_cast<ull>(mib), small,
+             p.flush == Flush::kPass    ? "at each pass's start (BBHOST_GXVK_HOMES_FLUSH=defer: at the next transfer batch, dispatch or submission)"
+             : p.flush == Flush::kDefer ? "at the next transfer batch, dispatch or submission, as the copy versions are (BBHOST_GXVK_HOMES_FLUSH)"
+                                        : "at the next transfer batch, dispatch or submission while the pool commits nothing, else at each pass's start "
+                                          "(BBHOST_GXVK_HOMES_FLUSH=auto)");
 }
 
 }  // namespace gpu
@@ -980,7 +996,7 @@ bool homes_splice_ok(std::uint32_t handle) {
            !pending_of(*e);
 }
 
-int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, VkDeviceSize src_off, const void* src_map) {
+int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, VkDeviceSize src_off, const void* src_map, bool into_open_batch) {
     if (!gxvk_homes::made_on() || !bytes) return kHomeCopyNotHome;
     drain_locked();
     if (!g_ix.may_meet(dst, bytes)) return kHomeCopyNotHome;
@@ -1000,6 +1016,13 @@ int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, V
     }
     if (e->mirror && src_map) std::memcpy(e->mirror + (dst - e->memory), src_map, bytes);
     bump(g_copies_in);
+    // Into the transfer batch open now (where the homes' copies defer: the caller's `into_open_batch`), at this point of
+    // the stream, as a copy-back the copy versions refuse there goes - a home with no copy pending, whose older copy
+    // could otherwise land after this one. No batch of its own later.
+    if (into_open_batch && !pending_of(*e) && copy_in_stream_locked(src, src_off, e->buffer, e->offset + (dst - e->memory), bytes)) {
+        bump(g_copies_now);
+        return kHomeCopyTaken;
+    }
     // A newer copy over the same bytes takes the older one's place, as its batch would leave only it (a copy-back writes
     // its buffer whole: a constant buffer copied back twice between two passes is one copy). A draw that bound the older
     // one's source keeps it.
@@ -1073,11 +1096,10 @@ bool homes_before_transfer_locked(VkBuffer buffer, VkDeviceSize off, VkDeviceSiz
     return false;
 }
 
-// The pending copies into place: a batch of their own (no pass is open; the callers see to it), newest first, each
-// byte from the newest copy that has it - copies in one batch run in any order.
-void homes_flush_locked() {
-    if (g_pending.empty()) return;
-    begin_recording_locked();
+namespace {
+// The pending copies recorded into the transfer batch the caller has open (no pass is open; the callers see to it),
+// newest first, each byte from the newest copy that has it - copies in one batch run in any order. Returns how many.
+std::size_t record_pending_locked() {
     static std::vector<Pending> pending;
     pending.clear();
     pending.swap(g_pending);
@@ -1089,9 +1111,6 @@ void homes_flush_locked() {
     ++g_pend_epoch;
     const bool overlap = g_pend_overlap;
     g_pend_overlap = false;
-    std::optional<DrawCmds> own;
-    if (!DrawCmds::open() && !stream_on()) own.emplace(!g.profile && !g.has_checkpoints);
-    if (DrawCmds* c = DrawCmds::open(); !c || !c->transfer_begin()) rec().transfer_barrier(true);
     std::size_t copies = 0;
     if (!overlap) {
         // One pending copy a home (the usual batch): no two share bytes, so they run in any order.
@@ -1104,10 +1123,7 @@ void homes_flush_locked() {
             ++copies;
         }
         pending.clear();
-        if (DrawCmds* c = DrawCmds::open(); !c || !c->transfer_end()) rec().transfer_barrier(false);
-        g_flushes.fetch_add(1, std::memory_order_relaxed);
-        g_flush_copies.fetch_add(copies, std::memory_order_relaxed);
-        return;
+        return copies;
     }
     static std::map<std::uint64_t, std::uint64_t> covered;  // start -> end, disjoint, of the newer copies
     covered.clear();
@@ -1143,11 +1159,31 @@ void homes_flush_locked() {
         }
         covered.emplace(lo, hi);
     }
+    g_flush_overwritten.fetch_add(pending.size() > copies ? pending.size() - copies : 0, std::memory_order_relaxed);
+    pending.clear();
+    return copies;
+}
+}  // namespace
+
+// The pending copies into place: a batch of their own (no pass is open; the callers see to it).
+void homes_flush_locked() {
+    if (g_pending.empty()) return;
+    begin_recording_locked();
+    std::optional<DrawCmds> own;
+    if (!DrawCmds::open() && !stream_on()) own.emplace(!g.profile && !g.has_checkpoints);
+    if (DrawCmds* c = DrawCmds::open(); !c || !c->transfer_begin()) rec().transfer_barrier(true);
+    const std::size_t copies = record_pending_locked();
     if (DrawCmds* c = DrawCmds::open(); !c || !c->transfer_end()) rec().transfer_barrier(false);
     g_flushes.fetch_add(1, std::memory_order_relaxed);
     g_flush_copies.fetch_add(copies, std::memory_order_relaxed);
-    g_flush_overwritten.fetch_add(pending.size() > copies ? pending.size() - copies : 0, std::memory_order_relaxed);
-    pending.clear();
+}
+
+bool homes_flush_in_batch_locked() {
+    if (g_pending.empty()) return false;
+    const std::size_t copies = record_pending_locked();
+    g_flushes_shared.fetch_add(1, std::memory_order_relaxed);
+    g_flush_copies.fetch_add(copies, std::memory_order_relaxed);
+    return true;
 }
 
 void homes_compare_locked(std::uint32_t handle, std::uint64_t base, std::uint64_t bytes, const void* today) {
@@ -1229,7 +1265,7 @@ std::string homes_report() {
                   "gxvk homes: bindings by handle %llu (%llu after their buffer's end, %llu reading past the buffer's bytes), of a pending "
                   "copy's source %llu, after putting the copies in place first %llu, by address %llu (%llu with a copy pending); by handle to "
                   "today's path: %s; filled from their memory %llu (%llu written by the CPU into host memory), a whole copy-back first "
-                  "%llu; copies in %llu (%llu staged, %llu refused, %llu taking a pending one's place) in %llu batches (%llu copies, %llu "
+                  "%llu; copies in %llu (%llu staged, %llu refused, %llu taking a pending one's place, %llu into a transfer batch open then) in %llu batches of their own and %llu of the copy versions' (%llu copies, %llu "
                   "overwritten); copied back to their memory %llu (walks %llu, edges %llu, CPU maps %llu)",
                   m == Mode::kCompare ? (env_mode() == Mode::kCompare ? "compared beside today's path (BBHOST_GXVK_HOMES=compare)"
                                                                       : "compared beside today's path (a setup's switch at 2)")
@@ -1246,7 +1282,8 @@ std::string homes_report() {
                   static_cast<ull>(g_fills.load()), static_cast<ull>(g_fills_cpu.load()), static_cast<ull>(g_fill_skipped.load()),
                   static_cast<ull>(g_copies_in.load()),
                   static_cast<ull>(g_copies_staged.load()), static_cast<ull>(g_copies_refused.load()), static_cast<ull>(g_copies_replaced.load()),
-                  static_cast<ull>(g_flushes.load()),
+                  static_cast<ull>(g_copies_now.load()),
+                  static_cast<ull>(g_flushes.load()), static_cast<ull>(g_flushes_shared.load()),
                   static_cast<ull>(g_flush_copies.load()), static_cast<ull>(g_flush_overwritten.load()), static_cast<ull>(g_syncs.load()),
                   static_cast<ull>(g_sync_walk.load()), static_cast<ull>(g_sync_edge.load()), static_cast<ull>(g_sync_map.load()));
     std::string s = out;

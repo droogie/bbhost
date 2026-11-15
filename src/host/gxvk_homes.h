@@ -289,11 +289,30 @@ constexpr bool bound_at(Mode homes, const DefaultIs& def, bool allowed) {
 // constant buffers' homes here, stage 4b's S5 homes for GX's dynamic vertex and index buffers next, which add their
 // own line, not a second policy.
 enum class Kind : int { kConstant = 0, kVertex = 1, kKinds = 2 };
+// When the copy-backs pending into homes are put in place (BBHOST_GXVK_HOMES_FLUSH): at the next pass's start - so the
+// draws of the passes after it bind the home itself, which the pool's commits need (a home with a copy pending stops
+// them) - or deferred, as the copy versions are, to the next transfer batch, dispatch or submission (or a binding across
+// a pending copy's edge), the draws meanwhile binding the copy's source (the capture): about a third of the transfer
+// batches (an RTX 4070 at a true 60: 14.6 batches of the homes' copies a flip against the copy versions' 4.7 on the
+// old path). kAuto defers while the pool commits nothing (resting, or off). Homes in host memory defer: each of their
+// batches reads and writes host memory across the link, which an RTX 2060's device losses fell in.
+enum class Flush : int { kPass = 0, kDefer = 1, kAuto = 2 };
 struct MemoryPolicy {
     Memory memory = Memory::kNone;           // where every home's blocks lie
     std::uint32_t memory_type = 0xffffffffu;  // host memory: the Vulkan memory type its blocks take (device-local: create_dev_buffer's)
     std::uint64_t line[static_cast<int>(Kind::kKinds)] = {};  // bytes each kind's homes may hold in ranges taken (0: none)
+    Flush flush = Flush::kPass;              // when the pending copy-backs into homes are put in place
 };
+// The flush by the switch's value (null or empty: unset) and the homes' memory: unset, host memory defers and
+// device-local memory flushes at each pass's start (as before).
+constexpr Flush flush_for(const char* env, Memory memory) {
+    if (env && *env) {
+        if (env[0] == 'd') return Flush::kDefer;  // "defer"
+        if (env[0] == 'a') return Flush::kAuto;   // "auto"
+        if (env[0] == 'p') return Flush::kPass;   // "pass"
+    }
+    return memory == Memory::kHost ? Flush::kDefer : Flush::kPass;
+}
 // The policy once the homes are made (made_on: 1, compare, or the default's); before, or with no homes, Memory::kNone
 // and no lines.
 const MemoryPolicy& memory_policy();

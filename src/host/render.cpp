@@ -12795,7 +12795,7 @@ void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
     transfer_flush_locked();
     if (hazard && g_pass.active && g_pass.key == key) g_barriers_mid_pass.fetch_add(1, std::memory_order_relaxed);
     end_pass_for_draw_locked();
-    home_copies_flush_locked();  // stage 4b.3a(i): the copy-backs into twin homes since the last pass, before this one
+    home_copies_flush_locked(true);  // stage 4b.3a(i): the copy-backs into twin homes since the last pass, before this one (4b.3c's homes': their policy)
     if (g_hazards.owed) {
         bool need = hazard;
         for (int t = 0; t < 8 && !need; ++t) {

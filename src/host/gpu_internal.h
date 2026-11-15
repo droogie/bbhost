@@ -2685,7 +2685,11 @@ bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
 void copy_versions_flush_locked();
 // Stage 4b.3a(i) (BBHOST_GXVK_HOMES=1): the twin homes' pending GPU copies from their captures, put in place as a batch of
 // their own - at the next pass's start, before a dispatch, transfer or submission, or a put-in-place (no pass open).
-void home_copies_flush_locked();
+// `at_pass_start`: a pass is beginning (render.cpp begin_pass) - the homes' pending copies go in place there unless their
+// policy defers them (host/gxvk_homes.h Flush); the twin homes' always.
+void home_copies_flush_locked(bool at_pass_start = false);
+// Whether the homes' pending copies wait past a pass's start now (host/gxvk_homes.h Flush).
+bool homes_flush_deferred_now();
 // Stage 4b.3c (BBHOST_GXVK_HOMES=1, host/gxvk_homes.h): GX's constant buffers' homes, the command processor's side
 // (gxvk_homes_vk.cpp), every one under g.mu.
 // At the device's choice: homes on (1, compare, or by the default) where the device takes them (host/gxvk_homes.h
@@ -2728,7 +2732,8 @@ void homes_end_meeting_locked(std::uint64_t va, std::uint64_t bytes);
 // there (the copy as today); kHomeCopyRefused: one across a home's edge (that home copied back and ended; the copy as
 // today).
 enum { kHomeCopyNotHome = 0, kHomeCopyTaken = 1, kHomeCopyRefused = 2 };
-int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, VkDeviceSize src_off, const void* src_map);
+int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, VkDeviceSize src_off, const void* src_map,
+                         bool into_open_batch = false);
 // ...from the CPU bytes at `from` (a copy the captures missed), staged now.
 int homes_copy_in_staged_locked(std::uint64_t dst, std::uint64_t bytes, const void* from);
 // A binding by address against the copies into homes still to land (as copy_version_lookup_locked's answers).
@@ -2736,7 +2741,11 @@ int homes_pending_lookup_locked(std::uint64_t base, std::uint64_t bytes, Located
 bool homes_pending_locked();
 // BBHOST_RUN_COMMIT's fork: no event waits to be drained (a run part's draws read the index, and never change it).
 bool homes_settled_locked();
+// The pending copies into homes in a transfer batch of their own...
 void homes_flush_locked();
+// ...or recorded into the one the caller has open (the copy versions', copy_versions_flush_locked, where the homes'
+// policy defers them): false when none is pending.
+bool homes_flush_in_batch_locked();
 // A transfer about to read or write [off, +bytes) of `buffer`: pending copies into homes that meet it go first.
 bool homes_before_transfer_locked(VkBuffer buffer, VkDeviceSize off, VkDeviceSize bytes);
 // =compare: a binding today's path made of [base, +bytes) of the home `handle` names, its bytes `today` (null: not on

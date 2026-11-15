@@ -13996,10 +13996,10 @@ bool home_copies_write_locked(VkBuffer buffer, VkDeviceSize off, VkDeviceSize by
 }
 }  // namespace
 
+namespace {
 // The pending twin-home copies into their twins: a batch of their own, as the versions' (no pass is open; the callers
 // see to it). Newest first, each byte from the newest copy that has it: copies in one batch run in any order.
-void home_copies_flush_locked() {
-    homes_flush_locked();  // stage 4b.3c's copies into homes: a batch of their own, at the same points
+void twin_copies_flush_locked() {
     if (g_home_copies.empty()) return;
     begin_recording_locked();  // made between recordings, their copies go in the next
     std::vector<HomeCopy> pending;
@@ -14051,6 +14051,14 @@ void home_copies_flush_locked() {
     g_hc_batches.fetch_add(1, std::memory_order_relaxed);
     g_hc_copies.fetch_add(copies, std::memory_order_relaxed);
 }
+}  // namespace
+
+void home_copies_flush_locked(bool at_pass_start) {
+    // Stage 4b.3c's copies into homes: a batch of their own, at the same points - at a pass's start only where their
+    // policy does not defer them past it (host/gxvk_homes.h Flush) - then the twins'.
+    if (!at_pass_start || !homes_flush_deferred_now()) homes_flush_locked();
+    twin_copies_flush_locked();
+}
 
 bool home_copies_before_transfer_locked(VkBuffer dst, VkDeviceSize off, VkDeviceSize bytes) {
     if (g_home_copies.empty() || !home_copies_write_locked(dst, off, bytes)) return false;
@@ -14094,8 +14102,7 @@ void copy_versions_put_in_place_locked(int why) {
     if (g_copy_versions.empty() && g_home_copies.empty() && !homes_pending_locked()) return;
     g_cv_put[why].fetch_add(1, std::memory_order_relaxed);
     render_end_pass_locked();
-    home_copies_flush_locked();
-    copy_versions_flush_locked();
+    copy_versions_flush_locked();  // (the homes' and twins' copies with them: copy_versions_flush_locked)
 }
 
 bool copy_versions_overlap_locked(std::uint64_t lo, std::uint64_t hi) {
@@ -14292,7 +14299,18 @@ bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
 // A batch of its own, closed here: the callers that end a pass go on to
 // record other work without looking for an open transfer batch.
 void copy_versions_flush_locked() {
-    home_copies_flush_locked();  // (stage 4b.3a(i): none pending outside a pass; a batch of their own if one is)
+    // Stage 4b.3c's copies into homes, where their policy defers them past passes (homes in host memory: host/gxvk_homes.h
+    // Flush), go in the versions' batch rather than one of their own before it - one transfer batch where there were
+    // two. No version is made over a home, and neither set reads what the other writes (a version reads staging, the
+    // captures' ring or GX's upload heap and writes guest memory; a home's copy reads the ring or staging and writes the
+    // home), so the batch holds both in any order. Elsewhere, and the twins' (stage 4b.3a(i): none pending outside a
+    // pass), a batch of their own each.
+    const bool homes_here = !g_copy_versions.empty() && homes_pending_locked() && homes_flush_deferred_now();
+    if (homes_here) {
+        twin_copies_flush_locked();
+    } else {
+        home_copies_flush_locked();
+    }
     if (g_copy_versions.empty()) return;
     begin_recording_locked();  // made between recordings, their copies go in the next
     std::vector<CopyVersion> pending;
@@ -14309,6 +14327,7 @@ void copy_versions_flush_locked() {
     std::optional<DrawCmds> own;
     if (!DrawCmds::open() && !stream_on()) own.emplace(!g.profile && !g.has_checkpoints);  // with the stream, ops of their own
     if (DrawCmds* c = DrawCmds::open(); !c || !c->transfer_begin()) rec().transfer_barrier(true);
+    if (homes_here) homes_flush_in_batch_locked();
     // Newest first, each byte from the newest version that has it: copies in
     // one batch run in any order, and a range GX copied back twice since the
     // last batch (most of them, a constant buffer a draw) was two writes of
@@ -14433,10 +14452,12 @@ std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::ui
         }
         const VkDeviceSize ring_off = cb_capture::offset(at[i]);
         // A constant buffer's home made at its creation (stage 4b.3c, BBHOST_GXVK_HOMES=1): the copy goes ring -> home,
-        // pending until the next pass starts (or a dispatch, transfer or submission comes first). One across a home's
-        // edge ended that home: a version, as below.
+        // pending until the next pass starts (or a dispatch, transfer or submission comes first) - where the homes'
+        // copies defer, into the transfer batch open now if one is. One across a home's edge ended that home: a version,
+        // as below.
         if (gxvk_homes::bind_on()) {
-            const int r = homes_copy_in_locked(dst[i], bytes[i], g_capture_ring.buffer, ring_off, cb_capture::bytes_at(at[i]));
+            const int r = homes_copy_in_locked(dst[i], bytes[i], g_capture_ring.buffer, ring_off, cb_capture::bytes_at(at[i]),
+                                               g.in_transfer && homes_flush_deferred_now());
             if (r == kHomeCopyTaken) {
                 cb_capture::bound(piece, g.flushes);
                 cb_capture::count(cb_capture::kUseHomeNow);

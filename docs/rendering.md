@@ -996,6 +996,66 @@ places 2.6-4.7%, the GPU's time no longer) and 24% faster than the old path
 on an RTX 4070 under Linux (the Nightmare of Mensis 6.3%, Central Yharnam
 level, the GPU's time 2.6% longer), no image pushed to host memory.
 
+**The setups the rule leaves on the old path: one switch each
+(`BBHOST_GXVK_HOMES_RATE`, `_APU`, `_SMALL`).** Linux at 60 fps and below, an
+integrated GPU, and a card under 5,000 MiB free or with tight memory keep the
+path before the homes by default: each of their constant buffers is resolved
+through copy versions, twins and pending GPU writes on the command processor
+(and under Windows the run commit is on there). Each has a switch: unset or 0
+today's rule, 1 its homes on by default there, 2 (or `compare`) its homes made
+there in compare mode - today's path bound, each binding checked against the
+home's mirror. Measured with alternating runs on an RTX 4070 (Linux) and the
+laptop's RTX 3070 Ti and Radeon 680M (Windows):
+- `BBHOST_GXVK_HOMES_RATE=1`, Linux at 60 fps and below, the pool resting at
+  the cap: at a true 60 at Old Yharnam, the Nightmare of Mensis, Cainhurst's
+  courtyard, Central Yharnam, the sewer pit and the Hunter's Dream the frame
+  rate and the slowest frames stayed the same and the process's CPU within its
+  run-to-run noise, and at 30 fps the same at three of them. The one cost
+  found is the copy-back captures on the GX threads, 0.09-0.15 ms a flip.
+- `BBHOST_GXVK_HOMES_APU=1`, an integrated GPU at any rate, its homes
+  device-local where it has 8 GiB of video memory or more and in host memory
+  on a smaller one: the Radeon 680M (the run commit giving way, GPU-bound at
+  40-44 fps) ran 0.3-0.6% faster, the slowest frames the same or better. On a
+  Steam Deck the homes in host memory cost the command processor 0.5-0.9 ms a
+  flip at its 60 fps profile and 1.3-3.2 ms at 30 whichever way their
+  copy-backs are put in place - the old path reads GX's buffers in place there
+  - and at the APU's 15 W limit that power was the GPU's: 2-3% of the frame
+  rate at Old Yharnam and the Nightmare of Mensis. The Deck keeps the old path.
+- `BBHOST_GXVK_HOMES_SMALL=1`, a discrete card under 5,000 MiB free or with
+  tight memory, its homes in host memory: with a 4 GB card acted out
+  (`BBHOST_TEST_VRAM_MB=2950`) the RTX 4070 under Linux ran as fast as the
+  old path or faster (the Hunter's Dream 5%), but the laptop's RTX 3070 Ti
+  under Windows lost 6-15% at a true 60 at Old Yharnam and Central Yharnam,
+  the GPU's time up by half or more (below), and as much with the homes
+  device-local (`BBHOST_GXVK_HOMES_MEMORY=device`), so it stays off by
+  default until the cause is found and a real 4 GB card is measured.
+
+**Homes in host memory (`BBHOST_GXVK_HOMES_MEMORY`, `BBHOST_GXVK_HOMES_FLUSH`).**
+Where the pool would take the video memory the images need, the homes' blocks
+lie in host memory instead: a host-visible, host-coherent memory type outside
+the device-local heaps, write-combined where the device has one, which the GPU
+reads across its link (on an integrated GPU, the same DRAM). A home's first
+bytes are written there by the CPU at its first use - no staging copy, no
+transfer - and its copy-backs are put in place as the copy versions' are: in
+a transfer batch open when they come, else in the copy versions' own batch at
+the next transfer batch, dispatch or submission, the draws meanwhile binding
+the copy's source, the capture. Put in place at every pass's start, as
+device-local homes are, they added transfer batches that read and write host
+memory - the batches an RTX 2060's device losses fell in: with a 4 GB card
+acted out on the RTX 4070 (`BBHOST_TEST_VRAM_MB=2950`), 54 a flip at Old
+Yharnam against the old path's 38, 40 at the Hunter's Dream against 26 -
+though the pool's segments then spliced and Old Yharnam ran 69% faster.
+Deferred, the batches are the old path's within one or two a flip, and the
+transfers' count and bytes the same or fewer. What reading constants across
+the link costs depends on the machine: on the RTX 4070 under Linux the GPU's
+time did not move, on the laptop's RTX 3070 Ti under Windows it more than
+doubled at Central Yharnam. `BBHOST_GXVK_HOMES_MEMORY=device|host` picks the
+memory wherever homes are made; `BBHOST_GXVK_HOMES_FLUSH=pass|defer|auto`
+when their copy-backs go in place (auto: deferred while the pool commits
+nothing). The homes' memory, their budget's lines and the flush are one
+decision with the device (host/gxvk_homes.h `MemoryPolicy`) that every kind of
+home takes its blocks and room from.
+
 The pool's splices give way to the run commit (`BBHOST_RUN_COMMIT`). Turned
 on by its setting, it keeps the homes off by default. On by Windows' default
 alone, it gives way instead where the rest of the rule holds: there the draws
@@ -1382,6 +1442,7 @@ another thread before the capture read it.
 | `BBHOST_GPU_MARKER_OPS=all` | with the markers on, the front end's word before every op between draws: where the front end was held between two barriers shows too, at a cost on NVIDIA's GPUs, where a word between two copies holds them apart |
 | `BBHOST_MARKER_TRACE=<prefix or *>[:n]` | with the markers on, the ops noted after the first n (4) draws of the pipelines whose name starts with the prefix, and every 300 flips what a lost device would say from the words as they stand |
 | `BBHOST_TEST_LOSS_REPORT=<flip>` | with the markers on (`BBHOST_GPU_CHECKPOINTS=markers-dry` on lavapipe), once, at the first 300-flip report when that many flips have been shown: the report a lost device would make from the ops recorded and words made to fit them - the GPU stopped at the newest transfer barrier out of a batch of copies and fills after a draw, then at a submission's start - with nothing lost or hung |
+| `BBHOST_TRANSFER_CENSUS=1` | counts every buffer copy, fill and update and every buffer-image copy by whether it reads or writes host memory (a buffer outside the device-local heaps, or the game's own memory imported), with their bytes and the transfer batches holding any: a line every 120 flips, the same by call site every 1,200 flips, the whole run's at the exit (`gpu: transfer census ...`) |
 | `BBHOST_UPSCALE_CHECK=4` + `tools/upscale_check.py` | the upscalers' reprojection check, with an upscaler on and `BBHOST_UPSCALE_JITTER=0`: in place of the upscaler's picture, green where the motion explains how the scene changed since the last frame, red where it does not, blue where a surface came from off the screen; every 30 frames the log has red's share of what changed, over the picture and in sixteen bands of its width, and the tool sums it over the windows where the picture moved |
 | `bbhost --stream-selftest[=N]` | checks the command stream headless against a CPU model, N rounds (16 by default), and exits with 0 when it matched; run it with `BBHOST_VK_VALIDATE=1` too |
 
