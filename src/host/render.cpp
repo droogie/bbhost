@@ -4328,12 +4328,30 @@ struct VertexInputPlan {
     std::uint64_t bytes[16] = {};  // and from there to its last record's furthest element's end
     std::uint64_t hash = 0;     // pipeline identity: elements, bindings and attributes
     std::uint8_t served[16] = {};  // by element (its location): VertexServed
+    // By element: the guest address it reads at vertex 0 (a binding's va is its lowest element's, and a binding may hold
+    // elements of several records copied side by side: RunDigest's vertex input).
+    std::uint64_t el_va[16] = {};
 };
 std::uint64_t vertex_plan_hash(const VertexInputPlan& p) {
     std::uint64_t h = fnv1a("vertex input", 12);
     h = fnv1a(p.elements.data(), p.elements.size() * sizeof(gcn::VertexElement), h);
     h = fnv1a(p.bindings.data(), p.bindings.size() * sizeof(VkVertexInputBindingDescription), h);
     return fnv1a(p.attributes.data(), p.attributes.size() * sizeof(VkVertexInputAttributeDescription), h);
+}
+// The same plan as its elements, unpacked, and each attribute's location and the stride it reads with: what a
+// pipeline takes from it but which attributes share a binding at which offset and which elements arrive packed - both
+// decided by where the elements' bytes lie (RunDigest::pipeline_unplaced).
+std::uint64_t vertex_unplaced_hash(const VertexInputPlan& p) {
+    std::uint64_t h = fnv1a("vertex attributes", 17);
+    for (gcn::VertexElement e : p.elements) {
+        e.packed = 0;
+        h = fnv1a(&e, sizeof(e), h);
+    }
+    for (const VkVertexInputAttributeDescription& a : p.attributes) {
+        const std::uint32_t v[2] = {a.location, a.binding < p.bindings.size() ? p.bindings[a.binding].stride : 0u};
+        h = fnv1a(v, sizeof(v), h);
+    }
+    return h;
 }
 
 // Read masks (table_slots_read) run the SPIRV-Tools optimizer, tens of
@@ -17724,6 +17742,10 @@ struct ListCbArena {
     std::atomic<std::uint64_t> vtx_copies{0}, vtx_bytes{0};  // S5's
 };
 ListCbArena g_list_arena;
+// Its ring's buffer once made (RunDigest's vertex input: the pool's vertex copies lie in it), else none.
+VkBuffer list_arena_buffer() {
+    return g_list_arena.made.load(std::memory_order_acquire) && g_list_arena.ring ? g_list_arena.ring->buffer : VK_NULL_HANDLE;
+}
 struct ListCbCursor {  // a pool thread's segment
     std::uint32_t seg = ~0u;
     std::uint64_t lap = 0;
@@ -19456,6 +19478,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
                 // (bound after its buffer's end, the copy holds what the draw recorded and guest memory may be another's)
                 p.served[e] = ended_el[e] ? kServedUnknown : kServedHandle;
                 placed[e] = {gxvk_plan_buffer(va), va, stride, fmt, va};
+                p.el_va[e] = va;
                 continue;
             }
         }
@@ -19814,6 +19837,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         // A copy version's bytes stand where the record shadow kept the version's location.
         p.served[e] = version == kCopyVersionInside && rs->served == kServedInPlace ? kServedVersion : rs->served;
         placed[e] = {loc.buffer, loc.offset, stride, fmt, va};
+        p.el_va[e] = va;
     }
     // Every element reads address + v0 * stride, so elements in one buffer
     // with one stride can share a binding at their lowest offset with the rest
@@ -23870,8 +23894,22 @@ void run_digest_call(const DrawCall& call) {
     d.instances = call.instances;
     d.vertex_offset = call.vertex_offset;
 }
-std::uint64_t run_digest_params(const gcn::StageParams& p, int stage) {
+std::uint64_t run_digest_params(const gcn::StageParams& p, int stage, bool unplaced = false) {
     gcn::StageParams q = p;
+    // (The splice compare's, RunDigest::params_unplaced: each vertex format's
+    // packing - bits 12-13 of its descriptor, gcn::vertex_format_descriptor -
+    // left out, as the address of the element's copy decided it; and where the
+    // slot holds an LS's user data (a tessellated draw's, TessDraw::attrs)
+    // its pointer pairs into the GX ring, as the user data's below.)
+    if (unplaced && stage == 0) {
+        const std::uint64_t lo = g_gx_ring.base, hi = g_gx_ring.base + g_gx_ring.size;
+        for (int k = 0; k + 1 < 16; k += 2) {
+            const std::uint64_t a16 = q.vertex_formats[k] | (static_cast<std::uint64_t>(q.vertex_formats[k + 1] & 0xffff) << 32);
+            const std::uint64_t a8 = q.vertex_formats[k] | (static_cast<std::uint64_t>(q.vertex_formats[k + 1] & 0xff) << 32);
+            if (lo && ((a16 >= lo && a16 < hi) || (a8 >= lo && a8 < hi))) q.vertex_formats[k] = q.vertex_formats[k + 1] = 0;
+        }
+        for (std::uint32_t& f : q.vertex_formats) f &= ~(3u << 12);
+    }
     const std::uint64_t lo = g_gx_ring.base, hi = g_gx_ring.base + g_gx_ring.size;
     for (int k = 0; k + 1 < 16; k += 2) {
         // A pointer pair, or a V#'s first two dwords (its base's top 8 bits
@@ -25973,6 +26011,9 @@ static bool draw_impl(const GpuDraw& d) {
     const std::vector<bool>& vs_sampler_modes = key_stages[0].modes;
     const std::vector<bool>& ps_sampler_modes = key_stages[1].modes;
     std::uint64_t key = pipeline_key(s, vs_hash, use_vertex_input ? vertex_input.hash : fetch_hash, ps_hash);
+    // (A digest's: the same key with where the vertex records lie left out - RunDigest::pipeline_unplaced - from the
+    // key's own inputs, the salts below mixed into both.)
+    std::uint64_t key_digest = digest ? pipeline_key(s, vs_hash, use_vertex_input ? vertex_unplaced_hash(vertex_input) : fetch_hash, ps_hash) : 0;
     const VertexInputPlan* vertex_plan = use_vertex_input ? &vertex_input : nullptr;
     {
         // The sampler modes and image dimensions the translation depends on,
@@ -25987,12 +26028,19 @@ static bool draw_impl(const GpuDraw& d) {
         shape.push_back(~0u);
         for (const auto& d2 : ps_dims) shape.push_back(d2.first | (d2.second ? 0x80000000u : 0u));
         key = fnv1a(shape.data(), shape.size() * sizeof(std::uint32_t), key);
+        if (digest) key_digest = fnv1a(shape.data(), shape.size() * sizeof(std::uint32_t), key_digest);
     }
     // A velocity shader rebuilt motion vectors rewrite: a pipeline per
     // Motion vectors setting (velo_variant).
-    if (const std::uint32_t v = velo_variant(ps_name)) key = fnv1a(&v, sizeof(v), key);
+    if (const std::uint32_t v = velo_variant(ps_name)) {
+        key = fnv1a(&v, sizeof(v), key);
+        key_digest = fnv1a(&v, sizeof(v), key_digest);
+    }
     // Edited shaders: a pipeline per set of the programs' sources.
-    if (hlsl_salted(s)) key = fnv1a(s.hlsl_salt, sizeof(s.hlsl_salt), key ^ kHlslOverrideSalt);
+    if (hlsl_salted(s)) {
+        key = fnv1a(s.hlsl_salt, sizeof(s.hlsl_salt), key ^ kHlslOverrideSalt);
+        key_digest = fnv1a(s.hlsl_salt, sizeof(s.hlsl_salt), key_digest ^ kHlslOverrideSalt);
+    }
     // A plugin's vertex snap (host/scene_look.h, the Bloodborne PS1's): a camera
     // draw takes a pipeline whose last stage before the rasterizer snaps to
     // the grid (build_gfx_pipeline), one per grid - the 3D's size and the
@@ -26010,6 +26058,8 @@ static bool draw_impl(const GpuDraw& d) {
             s.gbuffer_slots = gbuffer_slots(s);
             key = fnv1a(&s.gbuffer_slots, sizeof(s.gbuffer_slots), key);
             key = fnv1a(&s.gbuffer_ambient, sizeof(s.gbuffer_ambient), fnv1a(&kGbufferSalt, sizeof(kGbufferSalt), key));
+            key_digest = fnv1a(&s.gbuffer_slots, sizeof(s.gbuffer_slots), key_digest);
+            key_digest = fnv1a(&s.gbuffer_ambient, sizeof(s.gbuffer_ambient), fnv1a(&kGbufferSalt, sizeof(kGbufferSalt), key_digest));
         }
     }
     // And a plugin's cutaway (host/vertex_cutaway.h, the Isometric's): the same
@@ -26019,6 +26069,7 @@ static bool draw_impl(const GpuDraw& d) {
         scene_look_cutaway(&s.snap_cells[2]);
         if (look_twin(s.snap_cells)) {
             key = fnv1a(s.snap_cells, sizeof(s.snap_cells), key ^ kSnapSalt);
+            key_digest = fnv1a(s.snap_cells, sizeof(s.snap_cells), key_digest ^ kSnapSalt);
             look_prewarm_seen(s.snap_cells);
         }
     }
@@ -26095,6 +26146,7 @@ static bool draw_impl(const GpuDraw& d) {
         }
         s.pixel_cut_on = true;
         key = fnv1a(&s.pixel_cut, sizeof(s.pixel_cut), key ^ kPixelCutSalt);
+        key_digest = fnv1a(&s.pixel_cut, sizeof(s.pixel_cut), key_digest ^ kPixelCutSalt);
         static std::atomic<int> said{0};
         if (said.fetch_add(1, std::memory_order_relaxed) == 0)
             host_log("render: cutaway: the view's tangents %.3f %.3f, depth 1 / (%g z + %g)%s", static_cast<double>(view_tan[0]),
@@ -29384,6 +29436,7 @@ static bool draw_impl(const GpuDraw& d) {
         RunDigest& dg = t_run_digest;
         dg.done = true;
         dg.pipeline = key;  // the pipeline's identity: its fallback, lean variant or relink alike
+        dg.pipeline_unplaced = key_digest;
         std::snprintf(dg.name, sizeof(dg.name), "%s", bind_pl->name.c_str());
         dg.sets[0] = sets[0];
         dg.sets[1] = sets[1];
@@ -29405,8 +29458,40 @@ static bool draw_impl(const GpuDraw& d) {
                     dg.vertex = fnv1a(&vertex_input.offset[k], sizeof(vertex_input.offset[k]), dg.vertex);
                 }
             }
+            // The splice compare's (RunDigest::vertex_unplaced): by attribute, its
+            // location and stride and the guest address its element reads, and
+            // where it reads it where that is an object of its own - a GX
+            // buffer's copy by handle, a copy version - but not where it reads
+            // the guest bytes at that address or a copy of them (in place, GX's
+            // upload heap in place, the buffer shadow's mirror, the snapshot
+            // ring, a staged copy, a window's, the pool's list arena): those lie
+            // elsewhere in a commit and its draw in order, and the bytes are the
+            // guest's (BBHOST_GXVK_LISTS_VERTEX=2 checks the pool's copies').
+            const VkBuffer arena = list_arena_buffer();
+            const std::size_t n_el = vertex_input.elements.size();
+            int at = 0;
+            for (const VkVertexInputAttributeDescription& a : vertex_input.attributes) {
+                const std::uint32_t b = a.binding;
+                const bool el = a.location < n_el && a.location < 16;
+                const std::uint8_t served = el ? vertex_input.served[a.location] : static_cast<std::uint8_t>(kServedUnknown);
+                const VkBuffer buf = vertex_input.buffer[b];
+                const bool copy = buf == ring || (arena && buf == arena) || served == kServedSnapshot || served == kServedStaged ||
+                                  served == kServedWindow || served == kServedMirror || served == kServedInPlace || served == kServedHeap;
+                const std::uint64_t v[3] = {a.location, el ? vertex_input.el_va[a.location] : 0, vertex_input.bindings[b].stride};
+                dg.vertex_unplaced = fnv1a(v, sizeof(v), dg.vertex_unplaced);
+                if (!copy) {
+                    const std::uint64_t where[2] = {reinterpret_cast<std::uint64_t>(buf), vertex_input.offset[b] + a.offset};
+                    dg.vertex_unplaced = fnv1a(where, sizeof(where), dg.vertex_unplaced);
+                }
+                if (at < static_cast<int>(sizeof(dg.vi)) - 40) {
+                    at += std::snprintf(dg.vi + at, sizeof(dg.vi) - at, "%u:b%u/%u+%u:f%u:%c/%s ", a.location, b, vertex_input.bindings[b].stride,
+                                        a.offset, static_cast<unsigned>(a.format), buf == ring ? 'S' : arena && buf == arena ? 'A' : 'O',
+                                        el ? vertex_served_name(served) : "-");
+                }
+            }
         }
         for (int st = 0; st < 2; ++st) {
+            dg.params_unplaced[st] = run_digest_params(stage_params[st], st, true);
             dg.params[st] = run_digest_params(stage_params[st], st);
             std::memcpy(dg.user[st], stage_params[st].user_sgpr, sizeof(dg.user[st]));
         }
@@ -30706,6 +30791,9 @@ void names_of(const RunTargets& m, std::uint32_t (&n)[kTargetNames]) {
 std::atomic<std::uint64_t> g_lc_committed{0}, g_lc_why[kListWhys] = {}, g_lc_ns{0}, g_lc_looked{0};
 std::atomic<std::uint64_t> g_sp_spliced{0}, g_sp_why[kSpliceWhys] = {}, g_sp_ns{0}, g_sp_timed{0};
 std::atomic<std::uint64_t> g_sp_compared{0}, g_sp_differed{0}, g_sp_field_diff[kCmpFields] = {};
+// Compared draws the same but for where their copies lie (splice_compare_locked: RunDigest::*_unplaced), and by field:
+// the pipeline, the vertex input, the params.
+std::atomic<std::uint64_t> g_sp_placed{0}, g_sp_placed_field[3] = {};
 // Compared draws whose draw in order built its user data with read masks, or left out a stage's, other than its commit -
 // none, since the draw in order takes the commit's (host_gpu_splice_compare_begin): a check of that.
 std::atomic<std::uint64_t> g_sp_masks_moved{0};
@@ -31166,19 +31254,40 @@ void splice_compare_locked(const ListCommit& c) {
     const RunDigest& b = t_run_digest;
     bool diff[kCmpFields] = {};
     diff[kCmpDone] = a.done != b.done;
+    bool placed[3] = {};  // pipeline, vertex input, params: differing only where the copies lie (RunDigest::*_unplaced)
     if (a.done && b.done) {
-        diff[kCmpPipeline] = a.pipeline != b.pipeline;
+        diff[kCmpPipeline] = a.pipeline_unplaced != b.pipeline_unplaced;
         diff[kCmpSets] = a.sets[0] != b.sets[0] || a.sets[1] != b.sets[1];
         diff[kCmpDynamic] = std::memcmp(&a.vp, &b.vp, sizeof(a.vp)) != 0 || std::memcmp(&a.sc, &b.sc, sizeof(a.sc)) != 0 ||
                             std::memcmp(a.bounds, b.bounds, sizeof(a.bounds)) != 0 || std::memcmp(a.stencil, b.stencil, sizeof(a.stencil)) != 0 ||
                             std::memcmp(a.blend, b.blend, sizeof(a.blend)) != 0;
         diff[kCmpIndex] = a.index_buffer != b.index_buffer || a.index_offset != b.index_offset || a.index_type != b.index_type;
         diff[kCmpCall] = a.call_kind != b.call_kind || a.count != b.count || a.instances != b.instances || a.vertex_offset != b.vertex_offset;
-        diff[kCmpVertex] = a.vertex != b.vertex;
-        diff[kCmpParams] = a.params[0] != b.params[0] || a.params[1] != b.params[1];
+        diff[kCmpVertex] = a.vertex_unplaced != b.vertex_unplaced;
+        diff[kCmpParams] = a.params_unplaced[0] != b.params_unplaced[0] || a.params_unplaced[1] != b.params_unplaced[1];
         diff[kCmpBuffers] = a.buffers != b.buffers;
+        placed[0] = !diff[kCmpPipeline] && a.pipeline != b.pipeline;
+        placed[1] = !diff[kCmpVertex] && a.vertex != b.vertex;
+        placed[2] = !diff[kCmpParams] && (a.params[0] != b.params[0] || a.params[1] != b.params[1]);
     }
     g_sp_compared.fetch_add(1, std::memory_order_relaxed);
+    if (placed[0] || placed[1] || placed[2]) {
+        // The same draw but for where its copies lie: counted, the first few logged with both vertex inputs.
+        g_sp_placed.fetch_add(1, std::memory_order_relaxed);
+        for (int f = 0; f < 3; ++f)
+            if (placed[f]) g_sp_placed_field[f].fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<int> logs{0};
+        if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            host_log("gxvk-lists: splice compare: token %llu the same as its draw in order but where its copies lie (%s%s%s); its vertex input "
+                     "(commit/in order): %s / %s",
+                     static_cast<unsigned long long>(c.id), placed[0] ? "pipeline " : "", placed[1] ? "vertex input " : "", placed[2] ? "params" : "",
+                     a.vi, b.vi);
+            for (int st = 0; st < 2 && placed[2]; ++st) {
+                if (a.params[st] != b.params[st])
+                    host_log("gxvk-lists:   its %s params as hashed (commit/in order):%s", st ? "PS" : "VS", run_params_fields_differing(a, b, st, 12).c_str());
+            }
+        }
+    }
     if (std::memcmp(a.masks, b.masks, sizeof(a.masks)) != 0 || a.user_skipped[0] != b.user_skipped[0] || a.user_skipped[1] != b.user_skipped[1])
         g_sp_masks_moved.fetch_add(1, std::memory_order_relaxed);
     std::string which;
@@ -31189,11 +31298,15 @@ void splice_compare_locked(const ListCommit& c) {
     }
     if (which.empty()) return;
     g_sp_differed.fetch_add(1, std::memory_order_relaxed);
-    if (g_sp_diff_logs.fetch_add(1, std::memory_order_relaxed) < 32) {
+    // (The first 32 differences, and the first 12 in params apart: theirs come after the others' in a run.)
+    static std::atomic<int> g_sp_param_logs{0};
+    const bool said = g_sp_diff_logs.fetch_add(1, std::memory_order_relaxed) < 32;
+    if (said || (diff[kCmpParams] && g_sp_param_logs.fetch_add(1, std::memory_order_relaxed) < 12)) {
         host_log("gxvk-lists: splice compare: token %llu (committed at flip %llu, now %llu) differs from its draw in order: %s; "
                  "pipeline %s / %s",
                  static_cast<unsigned long long>(c.id), static_cast<unsigned long long>(c.flip),
                  static_cast<unsigned long long>(hle_video_flip_count()), which.c_str(), a.name, b.name);
+        if (diff[kCmpVertex] || diff[kCmpPipeline]) host_log("gxvk-lists:   its vertex input (commit/in order): %s / %s", a.vi, b.vi);
         if (diff[kCmpParams]) {
             for (int st = 0; st < 2; ++st) {
                 if (a.params[st] != b.params[st])
@@ -31668,6 +31781,10 @@ std::string host_gpu_splice_compare_report() {
     out += fields + ")";
     std::snprintf(buf, sizeof(buf), "; read masks or user data left out other than the commit's %llu",
                   static_cast<unsigned long long>(g_sp_masks_moved.load()));
+    out += buf;
+    std::snprintf(buf, sizeof(buf), "; the same but for where their copies lie %llu (pipeline %llu, vertex input %llu, params %llu)",
+                  static_cast<unsigned long long>(g_sp_placed.load()), static_cast<unsigned long long>(g_sp_placed_field[0].load()),
+                  static_cast<unsigned long long>(g_sp_placed_field[1].load()), static_cast<unsigned long long>(g_sp_placed_field[2].load()));
     out += buf;
     if (g_lists_vertex == 2) {
         std::snprintf(buf, sizeof(buf), "; vertex copies from the upload heap checked against the guest bytes %llu, differed %llu",

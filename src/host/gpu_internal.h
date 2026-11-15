@@ -1448,6 +1448,14 @@ struct RunDigest {
     std::uint64_t vertex = 0;      // its vertex input: each binding's guest address and stride
     std::uint64_t params[2] = {};  // each stage's params block
     std::uint64_t buffers = 0;     // its constant buffers: each binding's guest base, size and outcome
+    // The splice compare's pipeline, vertex input and params, with where copies lie left out. A commit's copies of
+    // vertex records (BBHOST_GXVK_LISTS_VERTEX: the pool's arena) and its draw in order's (the snapshot ring, a staged
+    // copy) lie apart by construction, and where they lie decides which attributes share a binding at which offset
+    // (plan_vertex_input's bind) and which elements may arrive packed (pack_vertex_input: the address's alignment) - so
+    // the pipeline's key with the vertex input as its elements, unpacked, and each attribute's location and stride; each
+    // attribute's location, stride and the guest address its element reads, and where it reads it but in such a copy;
+    // the params with the vertex formats' packing left out. (The copies' bytes: BBHOST_GXVK_LISTS_VERTEX=2.)
+    std::uint64_t pipeline_unplaced = 0, vertex_unplaced = 0, params_unplaced[2] = {};
     std::uint64_t first[6][3] = {};  // the first bindings' (base, size, outcome), for the log
     std::uint32_t nbuffers = 0;
     std::uint32_t user[2][16] = {};  // each stage's user data as its params block had it, for the log
@@ -1462,6 +1470,7 @@ struct RunDigest {
     bool part_first = false;  // a part's draw whose part had bound nothing yet (t_part_recorded empty)
     std::uint64_t flip = 0;   // the flip it was committed at
     char name[48] = {};       // its pipeline's name (its programs' ids)
+    char vi[160] = {};        // its vertex input as text (bindings, attributes, served), for the log of a difference
     // The table and user-data read masks each stage built its user data with
     // (BBHOST_GX_SKIP_TABLES: its lean variant's, ~0 while that is not known):
     // the splice compare tells a mask that arrived between the pool's commit
