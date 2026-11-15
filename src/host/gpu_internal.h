@@ -1133,7 +1133,9 @@ void note_oob_compute_slot(std::uint32_t slot, const std::string& name);
 // memory the CPU can write on a discrete GPU (rings_in_vram), else as
 // create_dev_buffer(b, size, true). `what` names it in the log, with the
 // memory type it took, and in a device-loss report that names its buffer.
-bool create_upload_buffer(DevBuffer& b, std::uint64_t size, const char* what);
+// `usage`: more than a ring's own usage (a ring a draw also binds as its vertex or index data); `in_vram`: set to
+// whether it went to video memory the CPU writes.
+bool create_upload_buffer(DevBuffer& b, std::uint64_t size, const char* what, VkBufferUsageFlags usage = 0, bool* in_vram = nullptr);
 // That ring logged with its buffer and memory type, and kept for a device-loss report to name (read without a lock).
 // (noexcept, as note_import_memory: a call from code with cleanups to run keeps that code's shape - no unwind edge.)
 void note_upload_ring(const DevBuffer& b, const char* what, std::uint32_t type) noexcept;
@@ -1534,8 +1536,8 @@ struct ListNotes {
     std::uint32_t nhomes = 0;
     std::uint32_t home[kMost] = {};   // constant buffers' homes it binds by handle (none with a copy pending)
     std::uint32_t nsegs = 0;
-    std::uint32_t seg[4] = {};        // the list arena's segments its constant-buffer copies went into
-    std::uint64_t seg_lap[4] = {};
+    std::uint32_t seg[6] = {};        // the list arena's segments its constant-buffer (and S5: vertex) copies went into
+    std::uint64_t seg_lap[6] = {};
     std::uint32_t ngx = 0;
     std::uint32_t gx_seg[2] = {};     // the GX tables ring's pool-arena segments its tables went into (host/gx_tables_ring.h)
     std::uint64_t gx_lap[2] = {};
@@ -1552,6 +1554,16 @@ struct ListNotes {
     VkFormat color_fmt[8] = {};
     VkFormat depth_fmt = VK_FORMAT_UNDEFINED, stencil_fmt = VK_FORMAT_UNDEFINED;
     bool formats_ok = false;
+    // Stage 4's S4: a tessellated draw, which in order makes every clear owed
+    // before it (its other stages sample too): spliced only where none is owed.
+    bool all_clears = false;
+    // S5: vertex records copied from GX's upload heap, under 1d.1's guards
+    // (gxvk::heap_snap_known): spliced only while none has tripped. With a
+    // compare on, the copies' first ranges and their bytes' hashes, which the
+    // draw in order checks against the guest bytes it reads (vbytes_*).
+    bool heap = false;
+    std::uint32_t nvbytes = 0;
+    std::uint64_t vbytes_va[4] = {}, vbytes_len[4] = {}, vbytes_hash[4] = {};
     bool full = false;  // more to note than fits: not committed
     void clear() {
         params.n = 0;
@@ -1559,12 +1571,22 @@ struct ListNotes {
         ncolor = 0;
         depth_fmt = stencil_fmt = VK_FORMAT_UNDEFINED;
         formats_ok = false;
+        all_clears = false;
+        heap = false;
+        nvbytes = 0;
         nsampled = nviews = 0;
         view_target = 0;
         set_key[0] = set_key[1] = 0;
         set[0] = set[1] = VK_NULL_HANDLE;
         nhomes = nsegs = ngx = 0;
         full = false;
+    }
+    void note_vbytes(std::uint64_t va, std::uint64_t len, std::uint64_t hash) {
+        if (nvbytes < 4) {
+            vbytes_va[nvbytes] = va;
+            vbytes_len[nvbytes] = len;
+            vbytes_hash[nvbytes++] = hash;
+        }
     }
     void note_gx(std::uint32_t s, std::uint64_t lap) {
         for (std::uint32_t k = 0; k < ngx; ++k) {

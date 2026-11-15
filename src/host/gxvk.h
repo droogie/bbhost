@@ -327,6 +327,12 @@ int heap_snap_class(const HeapSnapCase& c);
 // True: the binding takes the snapshot with the answers known (=1), or has its
 // lookups checked against them (compare).
 bool heap_snap_binding(std::uint64_t base, std::uint64_t bytes, bool stored, bool windows, bool snapshots, bool check, bool ring);
+// Stage 4's S5 (render.cpp list_vertex_snapshot, any thread): whether the
+// heap's answers are known for [base, +bytes) - the heap's whole, at most the
+// snapshot's 1 MiB, the answers taken (=1) and no guard tripped - and whether a
+// guard has tripped (from then on for the run).
+bool heap_snap_known(std::uint64_t base, std::uint64_t bytes);
+bool heap_snap_tripped();
 // The writers': what would make an answer wrong for the heap's bindings. A
 // range that meets the heap trips the guard; anything else returns at once.
 enum HeapGuard : int { kHeapGuardGpuWrite, kHeapGuardCopyVersion, kHeapGuardTwin, kHeapGuardUnmap, kHeapGuards };

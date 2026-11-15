@@ -161,6 +161,16 @@ bool heap_snap_binding(std::uint64_t base, std::uint64_t bytes, bool stored, boo
     return true;
 }
 
+bool heap_snap_known(std::uint64_t base, std::uint64_t bytes) {
+    if (g_mode != HeapSnap::kOn && !MUTANT(20)) return false;
+    const std::uint64_t lo = g_lo.load(std::memory_order_acquire);
+    if (!lo || base < lo) return false;
+    const std::uint64_t hi = g_hi.load(std::memory_order_relaxed);
+    return base < hi && bytes && bytes <= kMaxBytes && (MUTANT(18) ? bytes <= hi - base + 16 : bytes <= hi - base) &&
+           (MUTANT(19) || !g_tripped.load(std::memory_order_acquire));
+}
+bool heap_snap_tripped() { return g_tripped.load(std::memory_order_acquire); }
+
 void heap_written(HeapGuard what, std::uint64_t va, std::uint64_t bytes) {
     if (g_mode == HeapSnap::kOff || !bytes) return;
     const std::uint64_t lo = g_lo.load(std::memory_order_acquire);

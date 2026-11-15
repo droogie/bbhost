@@ -3218,12 +3218,13 @@ std::string rings_placement_report() {
     return buf;
 }
 
-bool create_upload_buffer(DevBuffer& b, std::uint64_t size, const char* what) {
+bool create_upload_buffer(DevBuffer& b, std::uint64_t size, const char* what, VkBufferUsageFlags usage, bool* in_vram) {
+    if (in_vram) *in_vram = false;
     if (rings_in_vram()) {
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bci.size = size;
         bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | usage;
         if (vkCreateBuffer(g.device, &bci, nullptr, &b.buffer) == VK_SUCCESS) {
             VkMemoryRequirements req{};
             vkGetBufferMemoryRequirements(g.device, b.buffer, &req);
@@ -3248,6 +3249,7 @@ bool create_upload_buffer(DevBuffer& b, std::uint64_t size, const char* what) {
                 host_log("gpu: %s in video memory the CPU writes (memory type %u, %s before it; BBHOST_RINGS_IN_VRAM=0: host memory)", what,
                          mai.memoryTypeIndex, note.c_str());
                 note_upload_ring(b, what, mai.memoryTypeIndex);
+                if (in_vram) *in_vram = true;
                 return true;
             }
             vkDestroyBuffer(g.device, b.buffer, nullptr);

@@ -2804,10 +2804,11 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     if (look) gxvk_lists::cp_look_begin(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
                     const bool flags_needed = host_gpu_segment_flags_needed();
                     if (flags_needed) host_gpu_segment_follows(segment_follows_next(b + n));
-                    if (gxvk_lists::splice_compare()) host_gpu_splice_compare_begin(token_id);
+                    const bool compare = gxvk_lists::splice_compare() || host_gpu_splice_compares();
+                    if (compare) host_gpu_splice_compare_begin(token_id);
                     native_draw(in, "native");
                     if (flags_needed) host_gpu_segment_follows(false);
-                    if (gxvk_lists::splice_compare()) host_gpu_splice_compare(token_id);
+                    if (compare) host_gpu_splice_compare(token_id);
                     if (look) gxvk_lists::cp_look_end();
                     if (lists_census) gxvk_lists::cp_draw_end();
                     // The run commit resting (list_resolve::run_resting, its duty): no fork - the run's draws are

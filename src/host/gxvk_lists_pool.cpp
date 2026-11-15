@@ -523,12 +523,13 @@ void report_line(bool at_exit) {
     }
     if (splice()) {
         host_log("gxvk-lists (%s): stage 4b.1b: %s", what, host_gpu_splice_report(!at_exit).c_str());
+        if (const std::string cmp = host_gpu_splice_compare_report(); !cmp.empty()) host_log("gxvk-lists (%s): stage 4b.1b: %s", what, cmp.c_str());
         if (segments()) {
             host_log("gxvk-lists (%s): stage 4b.2: %s", what, host_gpu_segment_report(false).c_str());
             host_log("gxvk-lists (%s): stage 4b.2: %s", what, host_gpu_segment_report(true).c_str());
         }
         if (g_times) {
-            for (int part = 0; part < 4; ++part)
+            for (int part = 0; part < 5; ++part)
                 host_log("gxvk-lists (%s): %s%s", what, host_gpu_lists_times_report(part, g_parked_ticks.get(), g_parks.get()).c_str(),
                          part == 1 ? hw_line().c_str() : "");
         }

@@ -413,7 +413,11 @@ void host_gpu_splice_compare(std::uint64_t id);
 // Before that draw in order (gnm_exec.cpp): a token whose commit will be compared is drawn with the read masks its
 // commit built its user data with, so a mask that arrived between the two changes nothing the digests compare.
 void host_gpu_splice_compare_begin(std::uint64_t id);
+// Whether the draws in order are to be compared with their commits beside
+// splice-compare's: BBHOST_GXVK_LISTS_TESS=2 compares the tessellated ones.
+bool host_gpu_splice_compares();
 std::string host_gpu_splice_report(bool window = false);
+std::string host_gpu_splice_compare_report();  // its compares' line (empty with no compare on)
 // BBHOST_GXVK_LISTS_TIMES (host/gxvk_lists.h times): the command processor
 // arrives at GX-native draw token `id`, before anything takes it; the line,
 // in three parts, with the pool's time parked (rdtsc ticks) and its parks.
