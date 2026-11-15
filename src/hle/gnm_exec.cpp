@@ -724,7 +724,8 @@ std::atomic<std::uint64_t> g_arena_data_writes{0}, g_arena_data_bytes{0};  // no
 // write (cp_write). Off by default: with the GX hooks armed, 2 of 3 runs
 // crashed in the GX heap's release pass or hung, against 0 of 2 with it off.
 // BBHOST_GX_HOST_COMPLETIONS=2: each label checked against the release token before it (host/host_completions.h).
-const bool g_completions_compare = host_completions::requested_mode() == 2;
+const bool g_completions_compare = host_completions::requested_mode(host_completions::kPoolRelease) == 2 ||
+                                   host_completions::requested_mode(host_completions::kArenaRetire) == 2;
 const bool g_arena_early_free = [] {
     const char* e = std::getenv("BBHOST_ARENA_EARLY_FREE");
     return e && e[0] == '1';
@@ -1857,7 +1858,8 @@ int list_split_of(std::uint32_t op, const std::uint32_t* b, std::size_t n) {
             switch (b[0]) {
                 case kGxBarrierMagic: return kSplitBarrier;
                 case kGxQueryMagic: return kSplitQuery;
-                case kGxReleaseMagic: return kSplitLabel;  // where the release's label was (decomp/gx/block_release.cpp)
+                case kGxReleaseMagic: case kGxArenaRetireMagic:
+                    return kSplitLabel;  // where the label was (decomp/gx/block_release.cpp, decomp/gx/arena_retire.cpp)
                 case kGxYebisMagic: case kGxScaleformMagic: return kSplitOtherDraw;
                 case kGxCopyMagic: case kGxFillMagic: case kGxUploadMagic: case kGxImageCopyMagic: case kGxClearMagic:
                 case kGxCountCopyMagic:
@@ -2706,10 +2708,12 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 zpass_dump(kind == 1 ? block + 8 : block, false);
                 break;
             }
-            // A block-pool node's release (decomp/gx/block_release.cpp): its 4
-            // queued with the submission the work before it is recorded into.
-            if (n >= 3 && b[0] == kGxReleaseMagic) {
-                host_gpu_release_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
+            // A block-pool node's release (decomp/gx/block_release.cpp) or a
+            // command-arena chunk's retirement (decomp/gx/arena_retire.cpp): its
+            // 4, or its marker's 0, queued with the submission the work before
+            // it is recorded into.
+            if (n >= 3 && (b[0] == kGxReleaseMagic || b[0] == kGxArenaRetireMagic)) {
+                host_gpu_completion_token(b[0] == kGxArenaRetireMagic ? 1 : 0, b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
                 break;
             }
             // BBHOST_GX_NATIVE: a GX draw's host-draw token.
@@ -3893,6 +3897,7 @@ bool hle_gx_arena_marker(std::uint64_t va) {
 }
 
 bool hle_gnm_arena_monitor() { return g_arena_monitor; }
+bool hle_gnm_arena_early_free() { return g_arena_early_free; }
 
 // Whether [va, va+bytes) covers a chunk's marker. The first few host-GPU
 // writes that do are logged by the caller: a marker is only ever written by
@@ -3988,6 +3993,14 @@ GUEST_ABI int hle_gx_arena_acquire(std::uint64_t* allocator, std::uint64_t* out)
     };
     int status = scan();
     if (status == 0) return 0;
+    // None free: the markers whose retirement is a host completion
+    // (decomp/gx/arena_retire.cpp) - the 0 of every one whose submission has
+    // run stored (as the flip's reclaim walk stores them each frame), then a
+    // scan again before any wait. (Before every scan, the acquires' own reads
+    // of the timeline were ~20 a flip.)
+    host_gpu_apply_completions();
+    status = scan();
+    if (status == 0) return 0;
     MainThreadWait timed(0);  // for frame stats and BBHOST_WAIT_LOG
     const auto start = std::chrono::steady_clock::now();
     do {
@@ -3999,6 +4012,7 @@ GUEST_ABI int hle_gx_arena_acquire(std::uint64_t* allocator, std::uint64_t* out)
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        host_gpu_apply_completions();
         status = scan();
     } while (status != 0 && std::chrono::steady_clock::now() - start < std::chrono::seconds(10));
     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();

@@ -48,6 +48,7 @@
 // the host list (leaf-safe) and their own counts. No compare stand-in: a push
 // cannot run twice.
 #include "decomp/gx/block_release.h"
+#include "decomp/gx/completion_token.h"
 
 #include "decomp/decomp.h"
 #include "decomp/guest.h"
@@ -77,32 +78,11 @@ namespace {
 
 constexpr u64 kEndOfPipe = 0x14778f0;  // gnm_write_end_of_pipe_event(cb, event, flags, addr, data_sel, value, cache action, cache policy)
 using EndOfPipe = GUEST_ABI u64 (*)(u64 cb, u32 event, u32 flags, u64 addr, u32 data_sel, u64 value, u32 cache_action, u32 cache_policy);
-using Refill = GUEST_ABI u64 (*)(u64 cb, u32 dwords, u64 arg, u64 room);
 
 // Written from many GX threads; a leaf takes no lock, so the counts are relaxed atomics.
 std::atomic<std::uint64_t> g_tokens{0}, g_labels{0}, g_shared{0}, g_refused{0};
 int g_requested = 0;          // the mode asked for (settle)
 const char* g_why_not = nullptr;  // why the tokens are not written though asked for
-
-// The room for `need` dwords, as the game's writers check it (decomp/gx/labels.cpp
-// make_room): the low 32 bits of the dwords left against the size; with too few, the
-// refill (cb, dwords, its argument, the room left as a 64-bit count) and the write
-// pointer read again; false with the refill's result when it gave nothing.
-__attribute__((always_inline)) inline bool make_room(u64 cb, u32 need, u64* wp, u64* failed) {
-    u64 p = load<u64>(cb + 0x10);
-    const u64 room = (load<u64>(cb + 0x8) - p) >> 2;
-    if (static_cast<u32>(room) < need) {
-        const auto refill = reinterpret_cast<Refill>(static_cast<std::uintptr_t>(load<u64>(cb + 0x18)));
-        const u64 r = refill(cb, need, load<u64>(cb + 0x20), room);
-        if (static_cast<u8>(r) == 0) {
-            *failed = r;
-            return false;
-        }
-        p = load<u64>(cb + 0x10);
-    }
-    *wp = p;
-    return true;
-}
 
 // The node on the pool's list at `list`: its +0x28 the head read, the head
 // swapped from that to the node, again from a fresh read until it takes.
@@ -115,26 +95,6 @@ __attribute__((always_inline)) inline void push(u64 pool, u64 list, u64 node) {
     }
 }
 
-// The token's four dwords at `at`: NOP with three dwords of body, the magic, the node.
-__attribute__((always_inline)) inline void put_token(u64 at, u64 node) {
-    store<u32>(at, 0xc0021000u);
-    store<u32>(at + 4, kGxReleaseMagic);
-    store<u32>(at + 8, static_cast<u32>(node));
-    store<u32>(at + 12, static_cast<u32>(node >> (MUTANT(2) ? 31 : 32)));
-}
-
-// The game's label, as its end-of-pipe writer lays it out for the four's call
-// (event 0x28, flags 0, data select 1 - 32 bits - data 4, cache action 0, cache
-// policy 2): only for =2, where it follows the token in the room asked for both.
-__attribute__((always_inline)) inline void put_label(u64 at, u64 node) {
-    store<u32>(at, 0xc0044700u);
-    store<u32>(at + 4, 0x28u | 0x500u | (2u << 25));
-    store<u32>(at + 8, static_cast<u32>(node) & 0xfffffff8u);
-    store<u32>(at + 12, (1u << 29) | static_cast<u32>((node >> 32) & 0xffff));
-    store<u32>(at + 16, 4);
-    store<u32>(at + 20, 0);
-}
-
 // What the four write for the node, through the command buffer `cb`; what
 // 0x2aaa5a0 and 0x2aaa620 return.
 __attribute__((always_inline)) inline u64 write_release(u64 cb, u64 node) {
@@ -144,18 +104,19 @@ __attribute__((always_inline)) inline u64 write_release(u64 cb, u64 node) {
         return game_function<EndOfPipe>(kEndOfPipe)(cb, 0x28, 0, node, 1, 4, 0, 2);
     }
     u64 wp, failed;
-    if (!make_room(cb, mode == 2 ? 10 : 4, &wp, &failed)) {
+    if (!decomp_gx::completion_room(cb, mode == 2 ? 10 : 4, &wp, &failed)) {
         g_refused.fetch_add(1, std::memory_order_relaxed);
         return failed;
     }
-    put_token(wp, node);
+    decomp_gx::put_completion_token(wp, kGxReleaseMagic, MUTANT(2) ? node ^ (1ull << 32) : node);
     host_lists::note(cb, wp, 0x10);
     g_tokens.fetch_add(1, std::memory_order_relaxed);
     if (mode != 2) {
         store<u64>(cb + 0x10, wp + 16);
         return wp;
     }
-    put_label(wp + 16, node);
+    // The game's label as its writer lays it out for the four's call: event 0x28, data select 1 (32 bits), 4, cache policy 2.
+    decomp_gx::put_end_of_pipe(wp + 16, 0x28, node, 1, 4, 0, 2);
     host_lists::note(cb, wp + 16, 0x47);
     store<u64>(cb + 0x10, wp + 40);
     g_labels.fetch_add(1, std::memory_order_relaxed);

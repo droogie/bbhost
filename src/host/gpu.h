@@ -1083,14 +1083,17 @@ bool host_gpu_wait_completed(std::uint64_t need, std::uint64_t timeout_ns);
 // that runs out (`timeout_ns`) waits for the same submissions under the lock,
 // as the flush does. No timeline, or BBHOST_GX_CATCH_UP=0: host_gpu_flush.
 void host_gpu_catch_up(std::uint64_t timeout_ns);
-// The command processor met GX's block-pool release token for `node`
-// (decomp/gx/block_release.cpp): its 4 queued with the submission the work
-// before it is recorded into (host/host_completions.h), or with
-// BBHOST_GX_HOST_COMPLETIONS=2 checked against the label that follows it.
-void host_gpu_release_token(std::uint64_t node);
-// Before the block pool's reclaim walk (decomp/gx/block_reclaim.cpp): the 4 of
-// every queued node whose submission has run, stored - the timeline's value
-// read, never waited on.
+// The command processor met a host-completion token for `va`: kind 0 GX's
+// block-pool release (decomp/gx/block_release.cpp, the node's 4), 1 a
+// command-arena chunk's retirement (decomp/gx/arena_retire.cpp, the marker's
+// 0) - queued with the submission the work before it is recorded into
+// (host/host_completions.h), or in its compare mode checked against the label
+// that follows it.
+void host_gpu_completion_token(int kind, std::uint64_t va);
+// Before the block pool's reclaim walk (decomp/gx/block_reclaim.cpp) and the
+// command arena's acquire scan (hle/gnm_exec.cpp): every queued completion
+// whose submission has run stored - the timeline's value read, never waited
+// on, and those submissions' labels landed first.
 void host_gpu_apply_completions();
 // The labels' counts so far, for the 300-flip lines: GPU fills into guest
 // memory by what they write - onto command-arena chunk markers, 4-byte 4s (GX's

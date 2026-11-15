@@ -26,8 +26,8 @@ namespace {
 using ull = unsigned long long;
 
 // Read on first use (other files' statics ask for it before this file's are made).
-int read_requested() {
-    const char* e = std::getenv("BBHOST_GX_HOST_COMPLETIONS");
+int read_requested(const char* name) {
+    const char* e = std::getenv(name);
     if (!e || !e[0]) return 0;
     return e[0] == '1' ? 1 : e[0] == '2' ? 2 : 0;
 }
@@ -79,7 +79,7 @@ State& g_st = *new State;
 std::atomic<std::uint64_t> g_applied{0}, g_queued{0}, g_most{0};
 std::atomic<std::uint64_t> g_added[kKinds] = {}, g_stored[kKinds] = {}, g_at_once[kKinds] = {};
 std::atomic<std::uint64_t> g_applies{0}, g_applies_storing{0}, g_out_of_order{0};
-const char* const kKindName[kKinds] = {"GX's block-pool releases"};
+const char* const kKindName[kKinds] = {"GX's block-pool releases", "GX's command-arena chunk retirements"};
 
 // The compare (BBHOST_GX_HOST_COMPLETIONS=2): the token met last on this
 // command processor's thread, waiting for its label.
@@ -112,9 +112,10 @@ void store(const Entry& e) {
 
 }  // namespace
 
-int requested_mode() {
-    static const int mode = read_requested();
-    return mode;
+int requested_mode(Kind kind) {
+    static const int releases = read_requested("BBHOST_GX_HOST_COMPLETIONS");
+    static const int retirements = read_requested("BBHOST_GX_ARENA_COMPLETIONS");
+    return kind == kArenaRetire ? retirements : releases;
 }
 
 void add(Kind kind, std::uint64_t due, std::uint64_t va, std::uint64_t value, std::uint32_t bytes) {
@@ -203,19 +204,21 @@ std::string report() {
     std::string out;
     char b[640];
     for (int k = 0; k < kKinds; ++k) {
-        std::snprintf(b, sizeof(b),
-                      "%s as host completions: %llu queued by the command processor, %llu stored once their submission had run, "
-                      "%llu stored at once (no GPU); %llu still queued (at most %llu), %llu applies (%llu storing any), %llu out of order",
-                      kKindName[k], static_cast<ull>(g_added[k].load()), static_cast<ull>(g_stored[k].load()),
-                      static_cast<ull>(g_at_once[k].load()), static_cast<ull>(g_queued.load()), static_cast<ull>(g_most.load()),
-                      static_cast<ull>(g_applies.load()), static_cast<ull>(g_applies_storing.load()),
-                      static_cast<ull>(g_out_of_order.load()));
+        if (!requested_mode(static_cast<Kind>(k)) && !g_added[k].load() && !g_at_once[k].load()) continue;
+        std::snprintf(b, sizeof(b), "%s%s as host completions (mode %d): %llu queued by the command processor, %llu stored once their submission had run, "
+                      "%llu stored at once (no GPU)",
+                      out.empty() ? "" : "; ", kKindName[k], requested_mode(static_cast<Kind>(k)), static_cast<ull>(g_added[k].load()),
+                      static_cast<ull>(g_stored[k].load()), static_cast<ull>(g_at_once[k].load()));
         out += b;
     }
-    if (requested_mode() == 2) {
+    std::snprintf(b, sizeof(b), "; %llu still queued (at most %llu), %llu applies (%llu storing any), %llu out of order",
+                  static_cast<ull>(g_queued.load()), static_cast<ull>(g_most.load()), static_cast<ull>(g_applies.load()),
+                  static_cast<ull>(g_applies_storing.load()), static_cast<ull>(g_out_of_order.load()));
+    out += b;
+    if (requested_mode(kPoolRelease) == 2 || requested_mode(kArenaRetire) == 2) {
         std::snprintf(b, sizeof(b),
-                      "; compare (BBHOST_GX_HOST_COMPLETIONS=2): %llu tokens due with their label's submission, %llu earlier (must be 0), "
-                      "%llu later, %llu with no label after them",
+                      "; compare (=2): %llu tokens due with their label's submission, %llu earlier (must be 0), %llu later, %llu with no label "
+                      "after them",
                       static_cast<ull>(g_cmp_same.load()), static_cast<ull>(g_cmp_earlier.load()), static_cast<ull>(g_cmp_later.load()),
                       static_cast<ull>(g_cmp_no_label.load()));
         out += b;

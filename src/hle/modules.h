@@ -118,6 +118,7 @@ bool hle_gx_arena_overlap(std::uint64_t va, std::uint64_t bytes, std::uint64_t* 
 bool hle_gx_arena_marker(std::uint64_t va);  // the last word of a chunk in a known arena
 bool hle_gx_arena_covers_marker(std::uint64_t va, std::uint64_t bytes);  // a range covering any chunk's marker
 bool hle_gnm_arena_monitor();  // BBHOST_ARENA_MONITOR=1
+bool hle_gnm_arena_early_free();  // BBHOST_ARENA_EARLY_FREE=1
 // The buttons the last scePadRead handed the game (system.cpp).
 std::uint32_t hle_pad_delivered_buttons();
 // How long ago (seconds) Cross or Circle last went down in what the game was
@@ -399,6 +400,11 @@ constexpr std::uint32_t kGxQueryMagic = 0x514f4242u;  // "BBOQ"
 // with the submission the work before it is recorded into, and the node's 4 is
 // stored once that submission has run (host/host_completions.h).
 constexpr std::uint32_t kGxReleaseMagic = 0x4c524242u;  // "BBRL"
+// A command-arena chunk's retirement as a host completion (decomp/gx/arena_retire.cpp):
+// {kGxArenaRetireMagic, marker low, marker high} where the retirement wrote an
+// end-of-pipe label of 0 onto the chunk's marker; the marker's 0 is stored once
+// the submission the work before it is recorded into has run.
+constexpr std::uint32_t kGxArenaRetireMagic = 0x52414242u;  // "BBAR"
 struct GxYebisDraw {
     std::uint32_t index_count;
     std::uint64_t index_va;

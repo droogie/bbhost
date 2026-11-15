@@ -113,7 +113,10 @@ std::uint64_t host_gpu_work_needs() { return 0; }
 std::uint64_t host_gpu_submissions_completed() { return ~0ull; }
 bool host_gpu_wait_completed(std::uint64_t, std::uint64_t) { return false; }
 void host_gpu_catch_up(std::uint64_t) {}
-void host_gpu_release_token(std::uint64_t node) { *reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(node)) = 4; }  // no GPU: at once
+void host_gpu_completion_token(int kind, std::uint64_t va) {  // no GPU: at once
+    if (kind == 1) *reinterpret_cast<std::uint64_t*>(static_cast<std::uintptr_t>(va)) = 0;
+    else *reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(va)) = 4;
+}
 void host_gpu_apply_completions() {}
 GpuLabelCounts host_gpu_label_counts() { return {}; }
 void* host_gpu_timeline() { return nullptr; }

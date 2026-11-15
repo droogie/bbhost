@@ -26,11 +26,13 @@
 
 namespace host_completions {
 
-// What a completion is, for the counts.
-enum Kind : std::uint8_t { kPoolRelease, kKinds };
+// What a completion is: a block-pool node's release (its state's 4), or a
+// command-arena chunk's retirement (its marker's 0: decomp/gx/arena_retire.cpp).
+enum Kind : std::uint8_t { kPoolRelease, kArenaRetire, kKinds };
 
-// BBHOST_GX_HOST_COMPLETIONS as asked (0, 1, 2), read once.
-int requested_mode();
+// The mode asked for each kind (0, 1, 2), read once: BBHOST_GX_HOST_COMPLETIONS
+// for the releases, BBHOST_GX_ARENA_COMPLETIONS for the retirements.
+int requested_mode(Kind kind = kPoolRelease);
 
 // The command processor: `bytes` (4 or 8) of `value` are due at `va` once
 // submission `due` has run (submissions counted from 0, as

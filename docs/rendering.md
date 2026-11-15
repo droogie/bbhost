@@ -111,6 +111,12 @@ stores the 4 of every record whose submission has run - reading the timeline's
 value, never waiting on it. No label is recorded, landed or, on Windows, filled
 into the game's memory by the GPU for them. `=2` writes both, and the command
 processor checks release by release that the token's submission is the label's.
+GX's command arena frees its chunks the same way (`BBHOST_GX_ARENA_COMPLETIONS`):
+a retirement marks the chunk's last qword 2 and had the GPU write 0 onto it
+behind the work before; with `=1` it writes a token, and the arena's acquire -
+ours - stores the 0 of every chunk whose submission has run before it scans,
+once that submission's labels are in memory, so no label into a chunk lands
+after the chunk is handed out again.
 
 **Recording.** The command processor leaves the Vulkan calls to a thread of
 its own, `bb-record`. Each draw goes into a packet, and most of its other

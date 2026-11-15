@@ -671,6 +671,7 @@ set(BBHOST_DECOMP_SOURCES
   src/decomp/gx/flush_wait.cpp
   src/decomp/gx/block_reclaim.cpp
   src/decomp/gx/block_release.cpp
+  src/decomp/gx/arena_retire.cpp
   src/decomp/gx/rename_wait.cpp
   src/decomp/gx/drain_token.cpp
   src/decomp/gx/query_token.cpp
@@ -1413,6 +1414,8 @@ if(UNIX)
   bbhost_decomp_test(gx_labels SOURCES src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_block_release SOURCES src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   target_compile_definitions(decomp_gx_block_release PRIVATE DECOMP_GX_BLOCK_RELEASE_MUTANTS)
+  bbhost_decomp_test(gx_arena_retire SOURCES src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
+  target_compile_definitions(decomp_gx_arena_retire PRIVATE DECOMP_GX_ARENA_RETIRE_MUTANTS)
   bbhost_decomp_test(gx_dma SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_constant_engine SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_draw SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)

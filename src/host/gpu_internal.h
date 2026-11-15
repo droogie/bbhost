@@ -2261,7 +2261,7 @@ std::uint64_t gpu_writes_dropped_locked();
 extern std::atomic<std::uint64_t> g_completed_submits_seen;
 // The recording under way's submission + 1, 0 while none is open: set where
 // begin_recording_locked opens one and cleared where submit_locked ends it, for
-// the command processor's host completions (host_gpu_release_token), which
+// the command processor's host completions (host_gpu_completion_token), which
 // read it without the lock.
 extern std::atomic<std::uint64_t> g_open_recording;
 extern std::uint64_t g_draw_rec_next;

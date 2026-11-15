@@ -14735,7 +14735,12 @@ namespace {
 std::atomic<std::uint64_t> g_hc_opened{0}, g_hc_reads{0};
 }  // namespace
 
-void host_gpu_release_token(std::uint64_t node) {
+void host_gpu_completion_token(int kind_in, std::uint64_t va) {
+    const auto kind = kind_in == 1 ? host_completions::kArenaRetire : host_completions::kPoolRelease;
+    // A release stores 4 bytes of 4 into the node's state, a retirement 8 bytes of 0 onto the chunk's marker.
+    const std::uint64_t value = kind == host_completions::kArenaRetire ? 0 : 4;
+    const std::uint32_t bytes = kind == host_completions::kArenaRetire ? 8 : 4;
+    const bool compare = host_completions::requested_mode(kind) == 2;
     // The submission the work before the token is recorded into: the recording
     // under way's (published without the lock: the work was recorded under it
     // into this recording or an earlier one, and serials only grow), or, with
@@ -14749,20 +14754,20 @@ void host_gpu_release_token(std::uint64_t node) {
     } else {
         std::lock_guard<GpuMutex> lock(g.mu);
         if (!g.ok) {
-            if (host_completions::requested_mode() != 2) host_completions::stored_at_once(host_completions::kPoolRelease, node, 4, 4);
+            if (!compare) host_completions::stored_at_once(kind, va, value, bytes);
             return;
         }
         begin_recording_locked();
         g_hc_opened.fetch_add(1, std::memory_order_relaxed);
         due = g.flushes;
     }
-    if (host_completions::requested_mode() == 2) {
-        // Compare: the label after the token stores the 4; the token's submission is checked against the label's.
-        host_completions::compare_token(host_completions::kPoolRelease, node, due);
+    if (compare) {
+        // Compare: the label after the token stores it; the token's submission is checked against the label's.
+        host_completions::compare_token(kind, va, due);
         return;
     }
-    gxvk::arena_label(node, 4, due);  // BBHOST_GXVK_COPYBACK_CHECK: a block's retire, as the label's write tells it (a no-op without it)
-    host_completions::add(host_completions::kPoolRelease, due, node, 4, 4);
+    if (kind == host_completions::kPoolRelease) gxvk::arena_label(va, 4, due);  // BBHOST_GXVK_COPYBACK_CHECK: a block's retire, as its label told it
+    host_completions::add(kind, due, va, value, bytes);
 }
 
 GpuLabelCounts host_gpu_label_counts() {
