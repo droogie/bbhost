@@ -14977,6 +14977,30 @@ void host_gpu_catch_up(std::uint64_t timeout_ns) {
     }
 }
 
+void host_gpu_transfer_census_flip(std::uint64_t flip) {
+    if (!bb_transfer_census_on() || !flip || flip % 120 != 0) return;
+    static std::uint64_t last[kTcCounts] = {}, last_flip = 0;
+    std::uint64_t now[kTcCounts];
+    bb_transfer_census(now);
+    host_log("gpu: transfer census at flip %llu, over the last %llu flips: %s | so far: %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+             static_cast<unsigned long long>(flip), static_cast<unsigned long long>(flip - last_flip),
+             bb_transfer_census_line(now, last, flip - last_flip).c_str(), static_cast<unsigned long long>(now[kTcOps]),
+             static_cast<unsigned long long>(now[kTcImageOps]), static_cast<unsigned long long>(now[kTcBytes]),
+             static_cast<unsigned long long>(now[kTcBatches]), static_cast<unsigned long long>(now[kTcHostReadOps]),
+             static_cast<unsigned long long>(now[kTcHostReadBytes]), static_cast<unsigned long long>(now[kTcHostWriteOps]),
+             static_cast<unsigned long long>(now[kTcHostWriteBytes]), static_cast<unsigned long long>(now[kTcHostBatches]),
+             static_cast<unsigned long long>(now[kTcUnknown]));
+    std::copy(now, now + kTcCounts, last);
+    last_flip = flip;
+    // By call site every 1,200 flips, counts since the start (a place's window is the difference of two).
+    if (flip % 1200 == 0) {
+        const std::vector<std::string> lines = bb_transfer_census_sites(820);
+        for (std::size_t i = 0; i < lines.size(); ++i)
+            host_log("gpu: transfer census by call site at flip %llu (%zu/%zu; ops, reading host memory, writing it, their bytes): %s",
+                     static_cast<unsigned long long>(flip), i + 1, lines.size(), lines[i].c_str());
+    }
+}
+
 void host_gpu_report() {
     dispatch_cost_report();
 
@@ -15291,6 +15315,17 @@ void host_gpu_report() {
     }
     if (glitch_on()) host_log("%s", glitch_report().c_str());
     if (occlusion_on()) host_log("%s", occlusion_report(true).c_str());
+    if (bb_transfer_census_on()) {
+        std::uint64_t now[kTcCounts], zero[kTcCounts] = {};
+        bb_transfer_census(now);
+        const std::uint64_t flips = hle_video_flip_count();
+        host_log("gpu: transfer census, the whole run (%llu flips; BBHOST_TRANSFER_CENSUS=1): %s", static_cast<unsigned long long>(flips),
+                 bb_transfer_census_line(now, zero, flips).c_str());
+        const std::vector<std::string> lines = bb_transfer_census_sites(820);
+        for (std::size_t i = 0; i < lines.size(); ++i)
+            host_log("gpu: transfer census by call site, the whole run (%zu/%zu; ops, reading host memory, writing it, their bytes): %s", i + 1,
+                     lines.size(), lines[i].c_str());
+    }
     host_gpu_log_video_memory(true);
     if (vb_race_on()) {
         std::lock_guard<GpuMutex> lock(g.mu);

@@ -54,6 +54,29 @@ bool bb_memory_test_limited(std::uint64_t* limit, std::uint64_t* used);
 #define vkFreeMemory(d, m, a) bb_free_memory((d), (m), (a), BB_SLOW_CALL_SITE(::slow_calls::kFreeMemory))
 #define vkMapMemory(dev, mem, off, size, flags, out) \
     bb_map_memory((dev), (mem), (off), (size), (flags), (out), BB_SLOW_CALL_SITE(::slow_calls::kMapMemory))
+// BBHOST_TRANSFER_CENSUS=1 (host/transfer_census.cpp): buffers by the memory they are bound to, and every transfer
+// command by whether it reads or writes host memory, in all and by its call site (`file`, `line`). Off, each wrapper
+// calls straight through.
+VkResult bb_bind_buffer_memory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset);
+void bb_destroy_buffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* cb);
+void bb_cmd_copy_buffer(VkCommandBuffer cmd, VkBuffer src, VkBuffer dst, std::uint32_t n, const VkBufferCopy* regions, const char* file, int line);
+void bb_cmd_fill_buffer(VkCommandBuffer cmd, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size, std::uint32_t data, const char* file, int line);
+void bb_cmd_update_buffer(VkCommandBuffer cmd, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size, const void* data, const char* file, int line);
+void bb_cmd_copy_buffer_to_image(VkCommandBuffer cmd, VkBuffer src, VkImage image, VkImageLayout layout, std::uint32_t n,
+                                 const VkBufferImageCopy* regions, const char* file, int line);
+void bb_cmd_copy_image_to_buffer(VkCommandBuffer cmd, VkImage image, VkImageLayout layout, VkBuffer dst, std::uint32_t n,
+                                 const VkBufferImageCopy* regions, const char* file, int line);
+void bb_cmd_pipeline_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags dep, std::uint32_t nm,
+                             const VkMemoryBarrier* m, std::uint32_t nb, const VkBufferMemoryBarrier* b, std::uint32_t ni,
+                             const VkImageMemoryBarrier* i);
+#define vkBindBufferMemory(d, b, m, o) bb_bind_buffer_memory((d), (b), (m), (o))
+#define vkDestroyBuffer(d, b, a) bb_destroy_buffer((d), (b), (a))
+#define vkCmdCopyBuffer(c, s, d, n, r) bb_cmd_copy_buffer((c), (s), (d), (n), (r), __FILE__, __LINE__)
+#define vkCmdFillBuffer(c, d, o, s, v) bb_cmd_fill_buffer((c), (d), (o), (s), (v), __FILE__, __LINE__)
+#define vkCmdUpdateBuffer(c, d, o, s, p) bb_cmd_update_buffer((c), (d), (o), (s), (p), __FILE__, __LINE__)
+#define vkCmdCopyBufferToImage(c, s, i, l, n, r) bb_cmd_copy_buffer_to_image((c), (s), (i), (l), (n), (r), __FILE__, __LINE__)
+#define vkCmdCopyImageToBuffer(c, i, l, d, n, r) bb_cmd_copy_image_to_buffer((c), (i), (l), (d), (n), (r), __FILE__, __LINE__)
+#define vkCmdPipelineBarrier(c, s, d, f, nm, m, nb, b, ni, i) bb_cmd_pipeline_barrier((c), (s), (d), (f), (nm), (m), (nb), (b), (ni), (i))
 
 #include <array>
 #include <atomic>

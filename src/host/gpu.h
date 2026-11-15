@@ -925,6 +925,9 @@ std::string host_gpu_memory_budget_report();
 // Empty with BBHOST_VRAM_REPORT=0 or no GPU.
 std::string host_gpu_video_memory_report(bool at_exit);
 void host_gpu_log_video_memory(bool at_exit);  // the same, logged a line a call (indented but the exit's first)
+// BBHOST_TRANSFER_CENSUS=1 (host/transfer_census.cpp): every 120 flips, the transfers since the last line by whether
+// they read or write host memory, and the counters so far (cumulative, for a place's window); nothing when off.
+void host_gpu_transfer_census_flip(std::uint64_t flip);
 // Serialises queue use between the presenter and the executor.
 void host_gpu_lock();
 void host_gpu_unlock();

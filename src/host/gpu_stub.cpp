@@ -148,6 +148,7 @@ std::string host_gpu_ps_wave_report() { return {}; }
 std::string host_gpu_memory_budget_report() { return {}; }
 std::string host_gpu_video_memory_report(bool) { return {}; }
 void host_gpu_log_video_memory(bool) {}
+void host_gpu_transfer_census_flip(std::uint64_t) {}
 void host_gpu_set_loading(bool) {}
 void host_gpu_world_reached() {}
 std::size_t host_gpu_shader_backlog() { return 0; }

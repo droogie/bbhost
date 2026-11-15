@@ -566,6 +566,7 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
         prev_hash_us = hash_us;
         prev_repl = repl;
     }
+    host_gpu_transfer_census_flip(static_cast<std::uint64_t>(n));  // BBHOST_TRANSFER_CENSUS=1: a line every 120 flips
     // The video memory lines (host_gpu_log_video_memory) come from a census of
     // every image and mirror page that holds the GPU lock for 2-3 ms on an RTX
     // 4070 at 1080p and 1440p, so they go with every sixth 300-flip report -
