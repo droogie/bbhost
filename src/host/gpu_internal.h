@@ -2872,8 +2872,7 @@ TestWords recorder_test_words();
 // for the buffer. An offset into it (`offset_known`) names the guest address there.
 struct BufferMemory {
     std::string tag, detail;
-    bool by_offset = false;        // many places in one buffer (an import, a home block, a twins' block): an offset's own tag says which
-    bool no_transfer_dst = false;  // made without VK_BUFFER_USAGE_TRANSFER_DST_BIT (a flexible mapping's import)
+    bool by_offset = false;  // many places in one buffer (an import, a home block, a twins' block): an offset's own tag says which
 };
 BufferMemory buffer_memory_for_report(VkBuffer b, bool offset_known, std::uint64_t offset, bool locked);
 // The homes' part of it (gxvk_homes_vk.cpp): 1 when `b` is a home block (`out` its words), 0 when it is not, -1 when

@@ -2538,9 +2538,12 @@ const Chunk* import_anon(std::uint64_t va, std::uint64_t len) {
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.pNext = &ext;
     bci.size = len;
+    // Transfer-destination usage too, as a direct-memory import's (kImportUsage): locate() hands this buffer out for any
+    // range in the mapping, so a fill or a copy whose destination lies there (a label, a WRITE_DATA, a DMA, a GDS
+    // counter's start) is recorded into it - legal only with the usage.
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+                VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     if (vkCreateBuffer(g.device, &bci, nullptr, &c.buffer) != VK_SUCCESS) return nullptr;
     VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
     imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
@@ -7335,8 +7338,7 @@ public:
         std::string s;
         for (int i = 0; i < count; ++i) {
             if (!nb[i].buffer) continue;
-            Seen& e = of(nb[i].buffer);
-            e.written |= nb[i].writes;
+            const Seen& e = of(nb[i].buffer);
             std::string words = e.m.tag;
             if (nb[i].offset_known && e.m.by_offset)
                 words = buffer_memory_for_report(reinterpret_cast<VkBuffer>(nb[i].buffer), true, nb[i].offset, locked_).tag;
@@ -7352,7 +7354,7 @@ public:
             NoteBuffer nb[2];
             const int count = recorder_note_buffers(n, nb);
             for (int i = 0; i < count; ++i)
-                if (nb[i].buffer) of(nb[i].buffer).written |= nb[i].writes;
+                if (nb[i].buffer) of(nb[i].buffer);
         }
     }
     void log_all() const {
@@ -7360,10 +7362,7 @@ public:
         host_log("gpu: AMD marker: the memory of the buffers these ops name (read now from the host's own registries%s):",
                  locked_ ? "" : "; the renderer's lock was busy");
         for (const Seen& e : seen_) {
-            host_log("gpu: AMD marker:   buffer 0x%llx: %s%s", static_cast<unsigned long long>(e.buffer), e.m.detail.c_str(),
-                     e.written && e.m.no_transfer_dst ? "; an op here writes it, and it was made without the transfer-destination usage "
-                                                        "a fill or a copy into it takes"
-                                                      : "");
+            host_log("gpu: AMD marker:   buffer 0x%llx: %s", static_cast<unsigned long long>(e.buffer), e.m.detail.c_str());
         }
     }
 
@@ -7371,12 +7370,11 @@ private:
     struct Seen {
         std::uint64_t buffer = 0;
         BufferMemory m;
-        bool written = false;
     };
     Seen& of(std::uint64_t buffer) {
         for (Seen& e : seen_)
             if (e.buffer == buffer) return e;
-        seen_.push_back(Seen{buffer, buffer_memory_for_report(reinterpret_cast<VkBuffer>(buffer), false, 0, locked_), false});
+        seen_.push_back(Seen{buffer, buffer_memory_for_report(reinterpret_cast<VkBuffer>(buffer), false, 0, locked_)});
         return seen_.back();
     }
     bool locked_;
@@ -14426,7 +14424,6 @@ BufferMemory import_memory_locked(const Chunk& c, std::uint32_t chunk, std::uint
     const std::uint32_t type = g_import_type.load(std::memory_order_relaxed);
     m.detail = std::string("an import of guest memory - host memory, the game's own RAM: ") + where + "; " + state + "; imported into " +
                (type == UINT32_MAX ? std::string("a memory type not known") : memory_type_words(type));
-    m.no_transfer_dst = flex_va != 0;  // (import_anon makes a flexible mapping's buffer without TRANSFER_DST)
     char t[96];
     if (offset_known && va) {
         std::snprintf(t, sizeof(t), "guest 0x%llx, imported: host memory", static_cast<ull>(va + offset));
