@@ -13,6 +13,7 @@
 #include "host/perf_meter.h"
 #include "hle/modules.h"
 #include "host/host_lists.h"
+#include "host/host_completions.h"
 #include "host/label_landing.h"
 #include "host/list_resolve.h"
 #include "host/gxvk_lists.h"
@@ -722,6 +723,8 @@ std::atomic<std::uint64_t> g_arena_data_writes{0}, g_arena_data_bytes{0};  // no
 // BBHOST_ARENA_EARLY_FREE=1 frees a retired chunk when the CP walks its zeroing
 // write (cp_write). Off by default: with the GX hooks armed, 2 of 3 runs
 // crashed in the GX heap's release pass or hung, against 0 of 2 with it off.
+// BBHOST_GX_HOST_COMPLETIONS=2: each label checked against the release token before it (host/host_completions.h).
+const bool g_completions_compare = host_completions::requested_mode() == 2;
 const bool g_arena_early_free = [] {
     const char* e = std::getenv("BBHOST_ARENA_EARLY_FREE");
     return e && e[0] == '1';
@@ -1150,6 +1153,7 @@ void cp_write(std::uint64_t va, const void* src, std::size_t n) {
     }
     std::uint64_t serial = 0;
     if (host_gpu_mem_write_serial(va, src, n, &serial)) {
+        if (g_completions_compare) host_completions::compare_label(va, serial);  // BBHOST_GX_HOST_COMPLETIONS=2
         record(va, src, n, false);  // the shadow was told, under the lock the write took
         g_exec_writes.fetch_add(1, std::memory_order_relaxed);
         if (g_arena_monitor) note_arena_queued(va, src, n, serial);
@@ -1853,6 +1857,7 @@ int list_split_of(std::uint32_t op, const std::uint32_t* b, std::size_t n) {
             switch (b[0]) {
                 case kGxBarrierMagic: return kSplitBarrier;
                 case kGxQueryMagic: return kSplitQuery;
+                case kGxReleaseMagic: return kSplitLabel;  // where the release's label was (decomp/gx/block_release.cpp)
                 case kGxYebisMagic: case kGxScaleformMagic: return kSplitOtherDraw;
                 case kGxCopyMagic: case kGxFillMagic: case kGxUploadMagic: case kGxImageCopyMagic: case kGxClearMagic:
                 case kGxCountCopyMagic:
@@ -2699,6 +2704,12 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 g_query_tokens[kind < 3 ? kind : 2].fetch_add(1, std::memory_order_relaxed);
                 if (kind == 0) query_reset(block);
                 zpass_dump(kind == 1 ? block + 8 : block, false);
+                break;
+            }
+            // A block-pool node's release (decomp/gx/block_release.cpp): its 4
+            // queued with the submission the work before it is recorded into.
+            if (n >= 3 && b[0] == kGxReleaseMagic) {
+                host_gpu_release_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
                 break;
             }
             // BBHOST_GX_NATIVE: a GX draw's host-draw token.

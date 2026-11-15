@@ -237,6 +237,7 @@ add_executable(bbhost
   src/hle/ajm.cpp
   src/hle/system.cpp
   src/host/label_landing.cpp
+  src/host/host_completions.cpp
 )
 
 target_include_directories(bbhost PRIVATE src include ${CMAKE_BINARY_DIR}/gen third_party/upscaler_bridge third_party/fidelityfx)
@@ -669,6 +670,7 @@ set(BBHOST_DECOMP_SOURCES
   src/decomp/camera/follow_camera.cpp
   src/decomp/gx/flush_wait.cpp
   src/decomp/gx/block_reclaim.cpp
+  src/decomp/gx/block_release.cpp
   src/decomp/gx/rename_wait.cpp
   src/decomp/gx/drain_token.cpp
   src/decomp/gx/query_token.cpp
@@ -1170,6 +1172,12 @@ if(UNIX)
   add_executable(gpu_catch_up_test tests/gpu_catch_up_test.cpp)
   target_include_directories(gpu_catch_up_test PRIVATE src)
   add_test(NAME gpu_catch_up_test COMMAND gpu_catch_up_test)
+  # Completions the host writes once their submission has run, a counter for the GPU, with mutants (host/host_completions.h).
+  add_executable(host_completions_test tests/host_completions_test.cpp)
+  target_include_directories(host_completions_test PRIVATE src)
+  target_compile_definitions(host_completions_test PRIVATE HOST_COMPLETIONS_MUTANTS)
+  target_link_libraries(host_completions_test PRIVATE pthread)
+  add_test(NAME host_completions_test COMMAND host_completions_test)
   # The render targets' sizes learned by their geometry, and the rule by the address alone failing (host/rt_extent.h).
   add_executable(rt_extent_test tests/rt_extent_test.cpp)
   target_include_directories(rt_extent_test PRIVATE src)
@@ -1403,6 +1411,8 @@ if(UNIX)
   bbhost_decomp_test(gx_drain_token SOURCES src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_dead_packets SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_labels SOURCES src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
+  bbhost_decomp_test(gx_block_release SOURCES src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
+  target_compile_definitions(decomp_gx_block_release PRIVATE DECOMP_GX_BLOCK_RELEASE_MUTANTS)
   bbhost_decomp_test(gx_dma SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_constant_engine SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_draw SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)

@@ -21,6 +21,7 @@
 #include "host/import_mode.h"
 #include "host/import_prefetch.h"
 #include "host/memory_policy.h"
+#include "host/host_completions.h"
 #include "host/host_lists.h"
 #include "host/import_retire.h"
 #include "host/import_table.h"
@@ -242,6 +243,7 @@ constexpr slow_calls::Site kLandingValueSite{slow_calls::kSemaphoreValue, "the l
 constexpr slow_calls::Site kLandingWaitSite{slow_calls::kWaitSemaphores, "the label landing"};
 constexpr slow_calls::Site kPresentReadsSite{slow_calls::kSemaphoreValue, "the presenter's copy"};
 constexpr slow_calls::Site kTimelineValueSite{slow_calls::kSemaphoreValue, "the timeline"};
+constexpr slow_calls::Site kCompletionsValueSite{slow_calls::kSemaphoreValue, "the host completions"};
 constexpr slow_calls::Site kTimelineWaitSite{slow_calls::kWaitSemaphores, "the timeline"};
 constexpr slow_calls::Site kPresenterTicketSite{slow_calls::kSubmitted, "the presenter's copy"};
 constexpr slow_calls::Site kFrameSubmittedSite{slow_calls::kSubmitted, "the frame's submissions"};
@@ -5675,6 +5677,7 @@ void begin_recording_locked() {
         }
         ++g.record_serial;  // dynamic state recorded so far is gone
         g.recording = true;
+        g_open_recording.store(g.flushes + 1, std::memory_order_release);  // its submission, for the host completions
         twins_arm_wanted_locked();  // BBHOST_PARTICLE_TWINS: from this recording's first use of each
         gxvk_begin_recording_locked();  // GX buffers by handle: retired entries taken back
         homes_begin_recording_locked();  // stage 4b.3c: the homes made and ended since, ended ones taken back
@@ -10062,6 +10065,7 @@ void submit_locked() {
         bump(g_stream_stats.endbegin_n);
     }
     g.recording = false;
+    g_open_recording.store(0, std::memory_order_release);
     g_submit_ending = true;  // until the next command buffer is current: nothing records (begin_recording_locked)
     // The vertex and index copies this recording's draws read go first.
     const VkCommandBuffer cmds[2] = {shadow_end_uploads_locked(), g.cmd_};
@@ -12818,6 +12822,23 @@ std::atomic<std::uint64_t> g_arena_retires_ordered{0};
 // had already written again when the fill was recorded (host_lists.h
 // rounds_since), and those of them within what its new round had written.
 std::atomic<std::uint64_t> g_fills_reused{0}, g_fills_reused_over{0}, g_fills_landed_over{0}, g_fills_landed_unsubmitted{0}, g_fills_dropped{0};
+// The labels and CP writes filled by the GPU into guest memory (BBHOST_LABEL_LANDING=0, Windows' default), by what
+// they write: [0] a command-arena chunk's marker (8 bytes onto it), [1] a 4-byte 4 (what GX's block-pool releases
+// write), [2] anything else; and the batches they came in (a submission's that filled any).
+std::atomic<std::uint64_t> g_label_fills[3] = {}, g_label_fill_batches{0};
+// The others (class [2]) by the command processor's opcode that made them - EVENT_WRITE_EOP, _EOS, RELEASE_MEM,
+// WRITE_DATA, DMA_DATA, anything else - and their size (4 or 8 bytes).
+std::atomic<std::uint64_t> g_label_fills_other[6][2] = {};
+int fill_op_class(std::uint32_t op) {
+    switch (op) {
+        case 0x47: return 0;
+        case 0x48: return 1;
+        case 0x49: return 2;
+        case 0x37: return 3;
+        case 0x50: return 4;
+        default: return 5;
+    }
+}
 // Whether `w` goes into memory the game has written again (counted, the first
 // logged) and is to be left out (`drop`, but never in a GX arena chunk: see
 // label_landing.cpp); one that does not is kept to be looked at again once it
@@ -12933,6 +12954,7 @@ void flush_deferred_writes_locked() {
         }
         return false;
     };
+    bool filled_any = false;
     // The command-arena chunks filled into since the last barrier.
     std::uint64_t filled_chunks[8];
     int nfilled_chunks = 0;
@@ -12995,6 +13017,10 @@ void flush_deferred_writes_locked() {
         } else {
             for (std::uint32_t k = 0; k < w.bytes; k += 4) rec().fill_buffer(loc.buffer, loc.offset + k, 4, d[k / 4]);
         }
+        const int fill_class = in_arena && w.bytes == 8 && hle_gx_arena_marker(w.va) ? 0 : w.bytes == 4 && d[0] == 4 ? 1 : 2;
+        bump(g_label_fills[fill_class]);
+        if (fill_class == 2) bump(g_label_fills_other[fill_op_class(w.op)][w.bytes == 8 ? 1 : 0]);
+        filled_any = true;
         for (std::uint32_t k = 0; k < w.bytes; k += 4) {
             if (small) {
                 filled_small[nfilled++] = w.va + k;  // at most two dwords a write, kSmall writes
@@ -13014,6 +13040,7 @@ void flush_deferred_writes_locked() {
             }
         }
     }
+    if (filled_any) bump(g_label_fill_batches);
     g.deferred_writes.clear();
 }
 
@@ -13302,6 +13329,7 @@ std::uint64_t host_gpu_completed_submits() {
 
 std::atomic<std::uint64_t> gpu::g_completed_submits_seen{0};
 std::uint64_t host_gpu_completed_submits_seen() { return gpu::g_completed_submits_seen.load(std::memory_order_relaxed); }
+std::atomic<std::uint64_t> gpu::g_open_recording{0};
 
 
 // A host-GPU write whose destination covers a command-arena chunk's marker
@@ -14700,6 +14728,76 @@ bool host_gpu_wait_completed(std::uint64_t need, std::uint64_t timeout_ns) {
     return done;
 }
 
+// ---- Host completions (host/host_completions.h): GX's block-pool releases with no label recorded ----
+namespace {
+// Recordings opened for a release token (no recording was open, so one is, as
+// today's label opens one), and the timeline's values read to apply them.
+std::atomic<std::uint64_t> g_hc_opened{0}, g_hc_reads{0};
+}  // namespace
+
+void host_gpu_release_token(std::uint64_t node) {
+    // The submission the work before the token is recorded into: the recording
+    // under way's (published without the lock: the work was recorded under it
+    // into this recording or an earlier one, and serials only grow), or, with
+    // none open, the one opened for it - a submission then carries it, as
+    // today's label opens one (host_gpu_mem_write_serial). No GPU: stored at
+    // once, as cp_write stores a label at once then.
+    std::uint64_t due;
+    const std::uint64_t open = g_open_recording.load(std::memory_order_acquire);
+    if (open) {
+        due = open - 1;
+    } else {
+        std::lock_guard<GpuMutex> lock(g.mu);
+        if (!g.ok) {
+            if (host_completions::requested_mode() != 2) host_completions::stored_at_once(host_completions::kPoolRelease, node, 4, 4);
+            return;
+        }
+        begin_recording_locked();
+        g_hc_opened.fetch_add(1, std::memory_order_relaxed);
+        due = g.flushes;
+    }
+    if (host_completions::requested_mode() == 2) {
+        // Compare: the label after the token stores the 4; the token's submission is checked against the label's.
+        host_completions::compare_token(host_completions::kPoolRelease, node, due);
+        return;
+    }
+    gxvk::arena_label(node, 4, due);  // BBHOST_GXVK_COPYBACK_CHECK: a block's retire, as the label's write tells it (a no-op without it)
+    host_completions::add(host_completions::kPoolRelease, due, node, 4, 4);
+}
+
+GpuLabelCounts host_gpu_label_counts() {
+    GpuLabelCounts c;
+    c.fills_marker = g_label_fills[0].load(std::memory_order_relaxed);
+    c.fills_four = g_label_fills[1].load(std::memory_order_relaxed);
+    c.fills_other = g_label_fills[2].load(std::memory_order_relaxed);
+    c.fill_batches = g_label_fill_batches.load(std::memory_order_relaxed);
+    c.landed = label_landing::writes_landed();
+    c.completions = host_completions::stored();
+    c.completion_reads = g_hc_reads.load(std::memory_order_relaxed);
+    return c;
+}
+
+void host_gpu_apply_completions() {
+    if (!host_completions::queued()) return;
+    // How many submissions have run: the timeline's value, read - never a wait,
+    // so no driver lock is held for a value bb-submit has still to hand over -
+    // and nothing landed with it (the labels are the landing's); without a
+    // timeline the fences' count; with the device lost, everything.
+    std::uint64_t v = ~0ull;
+    if (!g_timeline_on.load(std::memory_order_acquire)) {
+        v = host_gpu_submissions_completed();
+    } else if (!g_device_lost.load(std::memory_order_relaxed)) {
+        g_hc_reads.fetch_add(1, std::memory_order_relaxed);
+        slow_calls::Scope timed(kCompletionsValueSite);
+        if (vkGetSemaphoreCounterValue(g.device, g.timeline, &v) != VK_SUCCESS) v = ~0ull;
+    }
+    // The labels of those submissions in memory first (on the host's landing),
+    // as for any completion asked of the GPU: what was written into memory
+    // behind the same work is there before anything is handed out again.
+    if (landing_on()) label_landing::land_through(v);
+    host_completions::apply(v);
+}
+
 namespace {
 
 // BBHOST_GX_CATCH_UP=0: the GX layer's catch-ups are flushes, as before (the measurement's baseline).
@@ -15078,6 +15176,23 @@ void host_gpu_report() {
                  static_cast<unsigned long long>(g_arena_retires_ordered.load()));
         host_log("gpu: %s", landing.c_str());
         if (!landing_reused.empty()) host_log("gpu: %s", landing_reused.c_str());
+        if (host_completions::requested_mode() || host_completions::stored() || host_completions::queued()) {
+            host_log("gpu: %s; recordings opened for a release token %llu; timeline values read to apply them %llu", host_completions::report().c_str(),
+                     static_cast<unsigned long long>(g_hc_opened.load()), static_cast<unsigned long long>(g_hc_reads.load()));
+        }
+        if (const std::uint64_t fills = g_label_fills[0].load() + g_label_fills[1].load() + g_label_fills[2].load()) {
+            static const char* const kOp[6] = {"EVENT_WRITE_EOP", "EVENT_WRITE_EOS", "RELEASE_MEM", "WRITE_DATA", "DMA_DATA", "other"};
+            std::string others;
+            for (int o = 0; o < 6; ++o)
+                for (int b = 0; b < 2; ++b)
+                    if (const std::uint64_t n = g_label_fills_other[o][b].load())
+                        others += std::string(others.empty() ? "" : ", ") + kOp[o] + (b ? " 8-byte " : " 4-byte ") + std::to_string(n);
+            host_log("gpu: labels and command-processor writes filled by the GPU into guest memory: %llu in %llu batches - onto command-arena "
+                     "chunk markers %llu, 4-byte 4s (GX's block-pool releases) %llu, others %llu%s%s%s",
+                     static_cast<unsigned long long>(fills), static_cast<unsigned long long>(g_label_fill_batches.load()),
+                     static_cast<unsigned long long>(g_label_fills[0].load()), static_cast<unsigned long long>(g_label_fills[1].load()),
+                     static_cast<unsigned long long>(g_label_fills[2].load()), others.empty() ? "" : " (", others.c_str(), others.empty() ? "" : ")");
+        }
         if (const std::uint64_t n = g_cu_n[0].load() + g_cu_n[1].load() + g_cu_n[2].load() + g_cu_n[3].load()) {
             using gpu_catch_up::Way;
             const auto at = [](Way w) { return static_cast<int>(w); };

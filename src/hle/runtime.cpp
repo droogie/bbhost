@@ -26,6 +26,7 @@
 #include "engine/guest.h"
 #include "decomp/decomp.h"
 #include "decomp/events/flag_store.h"
+#include "decomp/gx/block_release.h"
 #include "engine/event_flags.h"
 #include "engine/player_data.h"
 #include "engine/world_chr.h"
@@ -38,6 +39,7 @@
 #include "engine/lua_events.h"
 #include "engine/params.h"
 #include "engine/patch_manifest.h"
+#include "host/host_completions.h"
 #include "host/plugins.h"
 #include "log.h"
 
@@ -429,6 +431,9 @@ void hle_patch_guest(ElfImage* image) {
     // The game's functions as our source, in its place (decomp/, docs/decomp.md).
     decomp_add_areas();
     decomp_install(image);
+    // After the list: GX's block-pool releases as host completions only where
+    // the reclaim that stores their 4 is ours (decomp/gx/block_release.cpp).
+    decomp_gx_block_release_settle(host_completions::requested_mode(), decomp_placed("sub_2aaa860") == 1);
     // After the list: with the frame clock on, the frame rate's values a decomp
     // converts every frame keep the game's only where that decomp is in place
     // (engine/frame_rate.h).

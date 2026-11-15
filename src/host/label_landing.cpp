@@ -129,6 +129,7 @@ bool g_on_thread = false;  // under g_mu: the thread is landing (for the counts)
 std::uint64_t g_n_writes = 0, g_n_batches = 0, g_by_thread = 0, g_by_others = 0, g_unmapped = 0, g_most_batches = 0, g_most_writes = 0;
 std::uint64_t g_n_copies = 0, g_copy_bytes = 0;
 std::atomic<std::uint64_t> g_waits{0}, g_polls{0}, g_unsubmitted{0};
+std::atomic<std::uint64_t> g_writes_landed{0};  // g_n_writes, readable without the lock
 // Submit to landed, in 0.1 ms buckets up to 256 ms (the last bucket: more).
 constexpr int kBuckets = 2561;
 constexpr std::uint64_t kBucketNs = 100000;
@@ -265,6 +266,7 @@ void land_locked(std::uint64_t completed) {
             g_writes.pop_front();
         }
         g_n_writes += b.count;  // (copies among them counted apart in store)
+        g_writes_landed.fetch_add(b.count, std::memory_order_relaxed);
         ++g_n_batches;
         ++(g_on_thread ? g_by_thread : g_by_others);
         const std::uint64_t age = t > b.added_ns ? (t - b.added_ns) / kBucketNs : 0;
@@ -374,6 +376,7 @@ std::uint64_t land_through(std::uint64_t completed) {
 }
 
 std::uint64_t landed() { return g_landed.load(std::memory_order_acquire); }
+std::uint64_t writes_landed() { return g_writes_landed.load(std::memory_order_relaxed); }
 std::uint64_t landing() { return g_landing.load(std::memory_order_acquire); }
 
 bool wait_landed_past(std::uint64_t seen, std::chrono::microseconds timeout) {

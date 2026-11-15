@@ -97,6 +97,8 @@ std::uint64_t land_through(std::uint64_t completed);
 std::uint64_t landing();
 // Every submission before this count has its writes in memory.
 std::uint64_t landed();
+// The writes stored so far (copies among them), for the 300-flip lines.
+std::uint64_t writes_landed();
 // A diagnostic's look at memory just before the labels of every submission
 // before `completed` land, while nothing has been told they have run (the
 // renderer's race census, BBHOST_VB_RACE): called with the landing's lock

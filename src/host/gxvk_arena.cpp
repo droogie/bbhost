@@ -30,6 +30,7 @@
 #include "host/gxvk.h"
 
 #include "host/gpu.h"
+#include "host/host_completions.h"
 #include "host/label_landing.h"
 #include "log.h"
 
@@ -175,12 +176,15 @@ std::atomic<std::uint64_t> g_waits_in_minute{0};
 // The records are kept for in-place bindings (BBHOST_GXVK_ARENA) or copy-backs from the heap (BBHOST_GXVK_HEAP_COPY).
 bool proof_wanted() { return g_mode != Arena::kOff || heap_copy_wanted() || g_check; }
 
-// The submissions whose work is done: the landing's count or the retirements',
-// whichever is further. The landing's count raised before their labels are in
-// memory (landing(), not landed()): GX hands a range out again as soon as it
-// reads its release label, which can be before landed() counts the submission.
+// The submissions whose work is done: the landing's count, the retirements'
+// or the host completions', whichever is further. The landing's count raised
+// before their labels are in memory (landing(), not landed()): GX hands a range
+// out again as soon as it reads its release label, which can be before landed()
+// counts the submission; the host completions' raised before their 4s are
+// stored (host/host_completions.h), for a release written as a token.
 std::uint64_t done_submissions() {
-    return std::max<std::uint64_t>(MUTANT(7) ? label_landing::landed() : label_landing::landing(), host_gpu_completed_submits_seen());
+    return std::max({MUTANT(7) ? label_landing::landed() : label_landing::landing(), host_gpu_completed_submits_seen(),
+                     host_completions::applied()});
 }
 
 // A hand-out over a record that looks still in flight, by the counts above: the GPU's own timeline read, and read

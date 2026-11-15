@@ -15,3 +15,11 @@ std::uint64_t decomp_gx_rename_reclaims();
 // it idle at each one. False when none handed to the GPU is still to finish
 // (the recording under way is not one: that takes a flush), or after 50 ms.
 bool decomp_gx_gpu_step();
+// The pool's pressure so far, for the 300-flip lines: walks from an empty
+// pool (the allocators found no room), those of them that freed nothing at
+// first, the steps a submission at a time they took, and every walk (the
+// flip's each frame among them).
+struct DecompGxReclaimCounts {
+    std::uint64_t empty_walks = 0, freed_nothing = 0, steps = 0, walks = 0;
+};
+DecompGxReclaimCounts decomp_gx_reclaim_counts();

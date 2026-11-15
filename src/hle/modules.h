@@ -393,6 +393,12 @@ constexpr std::uint32_t kGxBarrierMagic = 0x52424242u;  // "BBBR"
 // the counters dumped at it), 1 an end (dumped at block + 8), 2 a dump at the
 // block alone.
 constexpr std::uint32_t kGxQueryMagic = 0x514f4242u;  // "BBOQ"
+// A block-pool node's release as a host completion (decomp/gx/block_release.cpp):
+// {kGxReleaseMagic, node low, node high} where GX's release wrote an
+// end-of-pipe label of 4 aimed at the node. The command processor queues it
+// with the submission the work before it is recorded into, and the node's 4 is
+// stored once that submission has run (host/host_completions.h).
+constexpr std::uint32_t kGxReleaseMagic = 0x4c524242u;  // "BBRL"
 struct GxYebisDraw {
     std::uint32_t index_count;
     std::uint64_t index_va;

@@ -98,6 +98,20 @@ be left out. The chunk rounds this needs come from the host command lists, and
 the exit report counts what was found (and the CP what it lost: a wait no
 value could pass, a token without its magic).
 
+**Host completions** (`BBHOST_GX_HOST_COMPLETIONS`, off by default while
+they are measured). GX's upload heap hands a block out again only once the
+work that used it has run: its four release writers push the block's record
+on a list and had the GPU write a label of 4 into the record behind that work -
+2.5 million of a 12-place tour's 4.4 million labels. Nothing on the GPU reads
+it, and on the CPU only the heap's reclaim walk, which is ours and which all
+three of the game's callers reach. With `=1` the release writes a token in the
+label's place; the command processor queues the record with the submission the
+work before the token is recorded into, and the reclaim, before each walk,
+stores the 4 of every record whose submission has run - reading the timeline's
+value, never waiting on it. No label is recorded, landed or, on Windows, filled
+into the game's memory by the GPU for them. `=2` writes both, and the command
+processor checks release by release that the token's submission is the label's.
+
 **Recording.** The command processor leaves the Vulkan calls to a thread of
 its own, `bb-record`. Each draw goes into a packet, and most of its other
 commands - barriers, fills, copies and the like - into the same ordered

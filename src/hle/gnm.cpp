@@ -12,6 +12,7 @@
 #include "hle/hle.h"
 #include "core/imports.h"
 #include "hle/modules.h"
+#include "decomp/gx/block_reclaim.h"
 #include "host/draw_digest.h"
 #include "host/frame_stats.h"
 #include "host/gpu.h"
@@ -619,6 +620,29 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
                  static_cast<unsigned long long>(now.pipelines - last.pipelines),
                  static_cast<unsigned long long>(now.transfers - last.transfers),
                  static_cast<unsigned long long>(now.transfer_batches - last.transfer_batches), hle_gnm_flush_reasons().c_str());
+        {
+            // The labels over the window: the GPU's fills into guest memory (BBHOST_LABEL_LANDING=0, Windows' default)
+            // by what they write, the writes the host landed, and the host completions stored in their place.
+            static GpuLabelCounts last_l{};
+            static DecompGxReclaimCounts last_r{};
+            const GpuLabelCounts l = host_gpu_label_counts();
+            const DecompGxReclaimCounts r = decomp_gx_reclaim_counts();
+            host_log("  labels: GPU fills into guest memory %llu in %llu batches (onto command-arena chunk markers %llu, 4-byte 4s %llu, "
+                     "others %llu); writes landed by the host %llu; host completions stored %llu (%llu timeline values read for them); "
+                     "GX's block pool: walks %llu, from an empty pool %llu (%llu freeing nothing at first, %llu steps a submission at a time)",
+                     static_cast<unsigned long long>((l.fills_marker + l.fills_four + l.fills_other) -
+                                                     (last_l.fills_marker + last_l.fills_four + last_l.fills_other)),
+                     static_cast<unsigned long long>(l.fill_batches - last_l.fill_batches),
+                     static_cast<unsigned long long>(l.fills_marker - last_l.fills_marker),
+                     static_cast<unsigned long long>(l.fills_four - last_l.fills_four),
+                     static_cast<unsigned long long>(l.fills_other - last_l.fills_other), static_cast<unsigned long long>(l.landed - last_l.landed),
+                     static_cast<unsigned long long>(l.completions - last_l.completions),
+                     static_cast<unsigned long long>(l.completion_reads - last_l.completion_reads),
+                     static_cast<unsigned long long>(r.walks - last_r.walks), static_cast<unsigned long long>(r.empty_walks - last_r.empty_walks),
+                     static_cast<unsigned long long>(r.freed_nothing - last_r.freed_nothing), static_cast<unsigned long long>(r.steps - last_r.steps));
+            last_l = l;
+            last_r = r;
+        }
         {
             // The window's draws by how their pixel shader ran: the share the
             // lifter (BBHOST_DECOMP) carries.

@@ -1083,6 +1083,23 @@ bool host_gpu_wait_completed(std::uint64_t need, std::uint64_t timeout_ns);
 // that runs out (`timeout_ns`) waits for the same submissions under the lock,
 // as the flush does. No timeline, or BBHOST_GX_CATCH_UP=0: host_gpu_flush.
 void host_gpu_catch_up(std::uint64_t timeout_ns);
+// The command processor met GX's block-pool release token for `node`
+// (decomp/gx/block_release.cpp): its 4 queued with the submission the work
+// before it is recorded into (host/host_completions.h), or with
+// BBHOST_GX_HOST_COMPLETIONS=2 checked against the label that follows it.
+void host_gpu_release_token(std::uint64_t node);
+// Before the block pool's reclaim walk (decomp/gx/block_reclaim.cpp): the 4 of
+// every queued node whose submission has run, stored - the timeline's value
+// read, never waited on.
+void host_gpu_apply_completions();
+// The labels' counts so far, for the 300-flip lines: GPU fills into guest
+// memory by what they write - onto command-arena chunk markers, 4-byte 4s (GX's
+// block-pool releases), others - and the batches they came in; writes the host
+// landed; host completions stored, and the timeline values read for them.
+struct GpuLabelCounts {
+    std::uint64_t fills_marker = 0, fills_four = 0, fills_other = 0, fill_batches = 0, landed = 0, completions = 0, completion_reads = 0;
+};
+GpuLabelCounts host_gpu_label_counts();
 const char* host_present_step(double& seconds);  // window.cpp: what the presenting thread is doing  // BBHOST_STALL_TEST: hold the renderer, as a frame dump does
 // Last few recorded draws, read without the renderer lock: for the watchdog,
 // which runs precisely when some thread is stuck holding it.
