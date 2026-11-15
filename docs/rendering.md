@@ -110,7 +110,14 @@ work before the token is recorded into, and the reclaim, before each walk,
 stores the 4 of every record whose submission has run - reading the timeline's
 value, never waiting on it. No label is recorded, landed or, on Windows, filled
 into the game's memory by the GPU for them. `=2` writes both, and the command
-processor checks release by release that the token's submission is the label's.
+processor checks release by release that the token's submission is the label's
+(a label lands one submission later when another thread submits the recording
+between the token and the label). In every mode each token's submission is
+also checked against the one the command processor recorded its last work
+before the token into - its draws, its splices of the pool's work, its copies
+and the deferred writes that land at that submission's end: a token due before
+that would store a completion ahead of the work it stands behind. The exit
+report counts both; the second must stay 0.
 GX's command arena frees its chunks the same way (`BBHOST_GX_ARENA_COMPLETIONS`):
 a retirement marks the chunk's last qword 2 and had the GPU write 0 onto it
 behind the work before; with `=1` it writes a token, and the arena's acquire -

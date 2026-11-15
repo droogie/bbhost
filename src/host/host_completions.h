@@ -61,6 +61,17 @@ void stored_at_once(Kind kind, std::uint64_t va, std::uint64_t value, std::uint3
 void compare_token(Kind kind, std::uint64_t va, std::uint64_t due);
 void compare_label(std::uint64_t label_va, std::uint64_t serial);
 
+// Every mode, on a command processor's thread, at each token: the strict
+// check - the token's submission `due` against `recorded`, the submission the
+// command processor recorded its last work into before the token (its draws,
+// splices of the pool's work, copies, and the deferred writes that land at
+// that submission's end; ~0: none yet). Due before it would store the
+// completion before work the release stands behind had run: counted, the
+// first ones logged; must stay 0. (The compare above checks against the
+// label, which lands one submission later when another thread submits the
+// recording between the token and its label - which is not this.)
+void check_due(Kind kind, std::uint64_t va, std::uint64_t due, std::uint64_t recorded);
+
 std::string report();
 
 // For tests: the queue and the counts emptied.

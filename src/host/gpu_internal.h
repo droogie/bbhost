@@ -2264,6 +2264,7 @@ extern std::atomic<std::uint64_t> g_completed_submits_seen;
 // the command processor's host completions (host_gpu_completion_token), which
 // read it without the lock.
 extern std::atomic<std::uint64_t> g_open_recording;
+extern thread_local std::uint64_t t_recorded_serial;  // the submission this thread last recorded into (the strict check)
 extern std::uint64_t g_draw_rec_next;
 
 // A compute shader's pipeline at its first use, with or without the driver's

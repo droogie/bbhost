@@ -5695,6 +5695,7 @@ void begin_recording_locked() {
         }
         shader_data_upload_locked();  // the plugins' shader data a frame's end latched (host/shader_overrides.h)
     }
+    t_recorded_serial = g.flushes;  // what this thread records next goes into this submission
 }
 
 // A params block into its slot in the ring, which is write-combined memory,
@@ -13330,6 +13331,10 @@ std::uint64_t host_gpu_completed_submits() {
 std::atomic<std::uint64_t> gpu::g_completed_submits_seen{0};
 std::uint64_t host_gpu_completed_submits_seen() { return gpu::g_completed_submits_seen.load(std::memory_order_relaxed); }
 std::atomic<std::uint64_t> gpu::g_open_recording{0};
+// The submission this thread last recorded into (begin_recording_locked: every recording path's door - the command
+// processor's draws, its splices of the pool's work, its copies, the deferred writes that land at the submission's end):
+// the host completions' strict check (host_completions::check_due). ~0: none yet.
+thread_local std::uint64_t gpu::t_recorded_serial = ~0ull;
 
 
 // A host-GPU write whose destination covers a command-arena chunk's marker
@@ -14737,6 +14742,7 @@ std::atomic<std::uint64_t> g_hc_opened{0}, g_hc_reads{0};
 
 void host_gpu_completion_token(int kind_in, std::uint64_t va) {
     const auto kind = kind_in == 1 ? host_completions::kArenaRetire : host_completions::kPoolRelease;
+    const std::uint64_t recorded = t_recorded_serial;  // (before the token opens a recording of its own)
     // A release stores 4 bytes of 4 into the node's state, a retirement 8 bytes of 0 onto the chunk's marker.
     const std::uint64_t value = kind == host_completions::kArenaRetire ? 0 : 4;
     const std::uint32_t bytes = kind == host_completions::kArenaRetire ? 8 : 4;
@@ -14761,6 +14767,7 @@ void host_gpu_completion_token(int kind_in, std::uint64_t va) {
         g_hc_opened.fetch_add(1, std::memory_order_relaxed);
         due = g.flushes;
     }
+    host_completions::check_due(kind, va, due, recorded);  // the strict check: never before the work recorded ahead of it
     if (compare) {
         // Compare: the label after the token stores it; the token's submission is checked against the label's.
         host_completions::compare_token(kind, va, due);

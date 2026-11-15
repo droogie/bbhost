@@ -31,6 +31,7 @@ void check_that(bool ok, const char* what, int line) {
 #define CHECK(x) check_that((x), #x, __LINE__)
 
 using host_completions::kPoolRelease;
+using host_completions::kArenaRetire;
 
 // Nodes, as the pool has them: a state word each, 2 when released.
 struct alignas(8) Node {
@@ -103,6 +104,18 @@ void compare() {
     CHECK(host_completions::g_cmp_earlier.load() == 1);
     CHECK(host_completions::g_cmp_later.load() == 1);
     CHECK(host_completions::g_cmp_no_label.load() == 1);
+}
+
+// The strict check: a token's submission against the one the command processor recorded its work before it into.
+void strict() {
+    host_completions::test_reset();
+    host_completions::check_due(kPoolRelease, 0x1000, 7, ~0ull);  // nothing recorded yet on this thread: not checked
+    host_completions::check_due(kPoolRelease, 0x1000, 7, 7);      // its own submission
+    host_completions::check_due(kArenaRetire, 0x2000, 9, 7);      // a later one (the recording went between them)
+    host_completions::check_due(kPoolRelease, 0x3000, 6, 7);      // before its work: the one that must never be
+    CHECK(host_completions::g_strict_checked.load() == 3);
+    CHECK(host_completions::g_strict_earlier.load() == 1);
+    CHECK(host_completions::report().find("1 due earlier (must be 0)") != std::string::npos);
 }
 
 // A command processor adds with growing submissions, a GPU runs them, two
@@ -207,6 +220,7 @@ int check_all() {
     const int before = g_failed;
     basics();
     compare();
+    strict();
     order();
     race();
     return g_failed - before;

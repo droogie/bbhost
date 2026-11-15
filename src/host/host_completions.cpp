@@ -90,6 +90,8 @@ struct Pending {
 thread_local Pending t_pending;
 std::atomic<std::uint64_t> g_cmp_same{0}, g_cmp_earlier{0}, g_cmp_later{0}, g_cmp_no_label{0};
 std::atomic<int> g_cmp_said{0};
+std::atomic<std::uint64_t> g_strict_checked{0}, g_strict_earlier{0};
+std::atomic<int> g_strict_said{0};
 
 #ifdef HOST_COMPLETIONS_MUTANTS
 void (*g_test_on_store)(std::uint64_t va) = nullptr;  // the test's look at each store, just before it
@@ -200,6 +202,18 @@ void compare_label(std::uint64_t label_va, std::uint64_t serial) {
     }
 }
 
+void check_due(Kind kind, std::uint64_t va, std::uint64_t due, std::uint64_t recorded) {
+    (void)kind;
+    if (recorded == ~0ull) return;  // nothing recorded yet on this thread
+    g_strict_checked.fetch_add(1, std::memory_order_relaxed);
+    if (due >= recorded) return;
+    g_strict_earlier.fetch_add(1, std::memory_order_relaxed);
+    if (g_strict_said.fetch_add(1, std::memory_order_relaxed) < 8) {
+        host_log("host completions (strict): 0x%llx due with submission %llu, the command processor's work before it recorded into %llu",
+                 static_cast<ull>(va), static_cast<ull>(due), static_cast<ull>(recorded));
+    }
+}
+
 std::string report() {
     std::string out;
     char b[640];
@@ -217,10 +231,17 @@ std::string report() {
     out += b;
     if (requested_mode(kPoolRelease) == 2 || requested_mode(kArenaRetire) == 2) {
         std::snprintf(b, sizeof(b),
-                      "; compare (=2): %llu tokens due with their label's submission, %llu earlier (must be 0), %llu later, %llu with no label "
-                      "after them",
+                      "; compare (=2): %llu tokens due with their label's submission, %llu earlier (the label in a later recording: the "
+                      "token's submitted between them), %llu later, %llu with no label after them",
                       static_cast<ull>(g_cmp_same.load()), static_cast<ull>(g_cmp_earlier.load()), static_cast<ull>(g_cmp_later.load()),
                       static_cast<ull>(g_cmp_no_label.load()));
+        out += b;
+    }
+    if (const std::uint64_t checked = g_strict_checked.load()) {
+        std::snprintf(b, sizeof(b),
+                      "; strict: %llu tokens checked against the submission of the command processor's work before them, %llu due earlier "
+                      "(must be 0)",
+                      static_cast<ull>(checked), static_cast<ull>(g_strict_earlier.load()));
         out += b;
     }
     return out;
@@ -245,6 +266,8 @@ void test_reset() {
     g_cmp_earlier.store(0);
     g_cmp_later.store(0);
     g_cmp_no_label.store(0);
+    g_strict_checked.store(0);
+    g_strict_earlier.store(0);
     t_pending = {};
 }
 
