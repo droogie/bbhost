@@ -1103,4 +1103,38 @@ std::string homes_report() {
     return s;
 }
 
+// A device-loss report's question (gpu_internal.h buffer_memory_for_report): whether `b` is one of the pool's blocks,
+// and with an offset into it, which home holds that offset. The pool's lock is only tried - GX's threads hold it while
+// they make a home, the driver's allocation of a new block among it - and the homes' fields are read under it.
+int homes_buffer_memory(VkBuffer b, bool offset_known, std::uint64_t offset, BufferMemory& out) {
+    std::unique_lock<std::mutex> lk(g_mu, std::defer_lock);
+    for (int k = 0; k < 50 && !lk.try_lock(); ++k) host_sleep_us(100);
+    if (!lk.owns_lock()) return -1;
+    std::size_t block = g_blocks.size();
+    for (std::size_t k = 0; k < g_blocks.size(); ++k)
+        if (g_blocks[k].buf.buffer == b) block = k;
+    if (block == g_blocks.size()) return 0;
+    const Block& bl = g_blocks[block];
+    char t[160], d[400];
+    // (A block that found video memory full is never made one: device-local.)
+    std::snprintf(d, sizeof(d), "a home block of GX's constant buffers (block %zu of %zu, %llu MiB, %llu KiB of it given out) - device-local",
+                  block + 1, g_blocks.size(), static_cast<ull>(bl.buf.size >> 20), static_cast<ull>(bl.carved >> 10));
+    std::snprintf(t, sizeof(t), "a home block, device-local");
+    if (offset_known) {
+        static const char* const kState[4] = {"free", "live", "ended", "mapped by the CPU"};
+        for (std::uint32_t i = 0; i < g_next; ++i) {
+            const Home* e = home_at(i);
+            if (!e || e->block != static_cast<std::int32_t>(block) || offset < e->offset || offset - e->offset >= class_bytes(e->cls)) continue;
+            const std::uint32_t st = state_of(e->word.load(std::memory_order_acquire));
+            std::snprintf(t, sizeof(t), "the home of guest 0x%llx (+%llu of %u bytes, %s), device-local", static_cast<ull>(e->memory),
+                          static_cast<ull>(offset - e->offset), e->bytes, st < 4 ? kState[st] : "?");
+            break;
+        }
+    }
+    out.tag = t;
+    out.detail = d;
+    out.by_offset = true;
+    return 1;
+}
+
 }  // namespace gpu

@@ -1629,11 +1629,65 @@ std::uint32_t recorder_note_op(std::uint16_t kind, std::uint64_t a, std::uint64_
     return seq;
 }
 
+namespace {
+// The notes' lock for a report: tried for up to ~50 ms, never waited on beyond that - a device-loss report must not stop
+// behind a thread that holds it (the recorder holds it only while it writes a note).
+bool notes_try_lock(std::unique_lock<std::mutex>& lk) {
+    for (int k = 0; k < 500; ++k) {
+        if (lk.try_lock()) return true;
+        host_sleep_us(100);
+    }
+    return false;
+}
+}  // namespace
+
 // The recorder's note of op `seq` (host/gpu_markers.h) as one line.
 std::string recorder_op_note_text(std::uint32_t seq) {
-    std::lock_guard<std::mutex> lk(g_op_notes_mu);
+    std::unique_lock<std::mutex> lk(g_op_notes_mu, std::defer_lock);
+    if (!notes_try_lock(lk)) return std::string();
     const gpu_markers::Note* f = g_op_notes.find(seq);
     return f ? recorder_op_note_text_locked(*f) : std::string();
+}
+
+std::string recorder_note_text(const gpu_markers::Note& n, bool with_after) {
+    gpu_markers::Note m = n;  // (a copy: formatted without the ring's lock)
+    if (!with_after) m.after = 0;
+    return recorder_op_note_text_locked(m);
+}
+
+std::string recorder_note_waits_for(const gpu_markers::Note& n) {
+    switch (static_cast<Op>(n.kind)) {
+    case Op::kTransferBarrier: return n.a ? "everything before it has finished" : "the copies and fills before it have finished";
+    case Op::kCopyOrderBarrier: return "the copies and fills before it have finished";  // transfer to transfer
+    case Op::kPassBarrier: return "the draws before it have finished";                    // all graphics stages
+    case Op::kEndRendering: return n.a ? "the draws before it have finished" : "";        // its pass barrier
+    case Op::kBarrier: {
+        if (n.a & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) return "everything before it has finished";
+        char w[96];
+        std::snprintf(w, sizeof(w), "the work of stages 0x%llx before it has finished", static_cast<unsigned long long>(n.a));
+        return w;
+    }
+    default: return "";
+    }
+}
+
+int recorder_note_buffers(const gpu_markers::Note& n, NoteBuffer (&out)[2]) {
+    const auto one = [&](int i, std::uint64_t buffer, std::uint64_t offset, std::uint64_t bytes, bool known, bool writes) {
+        out[i] = NoteBuffer{buffer, offset, bytes, known, writes};
+    };
+    switch (static_cast<Op>(n.kind)) {
+    case Op::kFill:
+    case Op::kUpdateBuffer: one(0, n.a, n.b, n.c, true, true); return 1;
+    case Op::kCopyBuffer:  // (the note keeps no offsets: the replay's hot path notes the size alone)
+        one(0, n.a, 0, n.c, false, false);
+        one(1, n.b, 0, n.c, false, true);
+        return 2;
+    case Op::kCopyBufferToImage: one(0, n.a, 0, 0, false, false); return 1;
+    case Op::kCopyImageToBuffer: one(0, n.b, 0, 0, false, true); return 1;
+    case Op::kCopyQueryResults: one(0, n.c, 0, 0, false, true); return 1;
+    case Op::kDispatchIndirect: one(0, n.a, n.b, 12, true, false); return 1;
+    default: return 0;
+    }
 }
 
 // The last op number given to an op with the front end's word (host/gpu_markers.h, word_on), 0 before any.
@@ -1648,15 +1702,16 @@ std::uint32_t recorder_last_op_note() {
     return 0;
 }
 
-// What the front end had reached after the draw or dispatch `started` (its
-// marker value), the op word being `reached` (host/gpu_markers.h reach_after),
-// and the ops from the first after it to `reached`, a line each, into `lines`
-// (at most `max`). A barrier holds the front end for the draw when its source
-// stages take in a draw's last ones (the pass end's and the pass barrier's
-// all-graphics, the transfer barrier's all-commands), for a dispatch when they
-// take in the compute stage.
-gpu_markers::Reach recorder_reach_after(std::uint32_t started, std::uint32_t reached, std::vector<std::string>& lines, std::size_t max) {
+// The ops around the front end's word (gpu_internal.h OpWindow). A barrier
+// holds the front end for the draw when its source stages take in a draw's
+// last ones (the pass end's and the pass barrier's all-graphics, the transfer
+// barrier's all-commands), for a dispatch when they take in the compute stage.
+// The ops after the word are those noted after `started` when it is a draw's,
+// a dispatch's or a window's beginning, else after the word's own draw or
+// dispatch (a submission's mark does not move it).
+OpWindow recorder_op_window(std::uint32_t started, std::uint32_t reached, std::size_t max_after) {
     const unsigned kind = started >> 30;
+    const bool inferable = kind == 1 || kind == 2 || (kind == 0 && (started & 1));
     const auto classify = [kind](const gpu_markers::Note& n) -> int {
         constexpr std::uint64_t kDrawEnds = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
                                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
@@ -1672,32 +1727,68 @@ gpu_markers::Reach recorder_reach_after(std::uint32_t started, std::uint32_t rea
         default: return gpu_markers::kPlain;
         }
     };
-    std::lock_guard<std::mutex> lk(g_op_notes_mu);
-    const gpu_markers::Reach r = gpu_markers::reach_after(g_op_notes, started, reached, classify);
-    if (r.ops) {
-        for (std::uint32_t seq = r.first; seq && lines.size() < max; ++seq) {
-            const gpu_markers::Note* n = g_op_notes.find(seq);
-            const int c = n ? classify(*n) : gpu_markers::kOtherThread;
-            if (c != gpu_markers::kOtherThread) {
-                char head[64];
-                std::snprintf(head, sizeof(head), "op %u%s: ", seq, c == gpu_markers::kHolds ? " (a barrier that holds the front end)" : "");
-                lines.push_back(head + recorder_op_note_text_locked(*n));
-            }
-            if (seq == reached) break;
-        }
-        // The ops after it with no word of their own (word_on): the front end may have passed them.
-        for (std::uint32_t seq = reached + 1; seq && lines.size() < max; ++seq) {
-            const gpu_markers::Note* n = g_op_notes.find(seq);
-            if (!n) break;
-            const int c = classify(*n);
-            if (c == gpu_markers::kOtherThread) continue;
-            if (n->after != started || word_on(static_cast<Op>(n->kind))) break;
-            char head[80];
-            std::snprintf(head, sizeof(head), "op %u (no word of its own: it may have been reached): ", seq);
-            lines.push_back(head + recorder_op_note_text_locked(*n));
+    const auto word = [](const gpu_markers::Note& n) { return word_on(static_cast<Op>(n.kind)); };
+    OpWindow w;
+    std::unique_lock<std::mutex> lk(g_op_notes_mu, std::defer_lock);
+    if (!reached || !notes_try_lock(lk)) return w;
+    w.read = true;
+    if (const gpu_markers::Note* n = g_op_notes.find(reached)) w.word = *n;
+    w.other = w.word.seq && classify(w.word) == gpu_markers::kOtherThread;
+    if (w.other) return w;  // the presenter's: its place among the stream's ops is not known
+    if (inferable) {
+        w.reach = gpu_markers::reach_after(g_op_notes, started, reached, classify);
+        std::uint32_t seq = w.reach.first;
+        for (std::uint32_t steps = 0; w.reach.ops && seq != reached && steps < 4096; ++steps) {
+            if (const gpu_markers::Note* n = g_op_notes.find(seq); n && classify(*n) != gpu_markers::kOtherThread) w.before.push_back(*n);
+            if (++seq == 0) seq = 1;
         }
     }
-    return r;
+    if (inferable || w.word.seq) {
+        w.past = gpu_markers::past_word(g_op_notes, reached, inferable ? started : w.word.after, static_cast<std::uint32_t>(max_after), classify,
+                                        word, [&w](const gpu_markers::Note& n) { w.after.push_back(n); });
+        if (const gpu_markers::Note* s = w.past.stop ? g_op_notes.find(w.past.stop) : nullptr) w.stop = *s;
+    }
+    return w;
+}
+
+// BBHOST_TEST_LOSS_REPORT's words (gpu.cpp test_loss_report): newest first, a transfer barrier out after a draw whose
+// batch holds copies and fills (else fills; else after no draw), not among the newest notes (the ops after the word are
+// what it shows).
+TestWords recorder_test_words() {
+    TestWords t;
+    std::unique_lock<std::mutex> lk(g_op_notes_mu, std::defer_lock);
+    if (!notes_try_lock(lk)) return t;
+    t.noted = g_op_notes.last;
+    int best = -1;
+    std::uint32_t seq = g_op_notes.last;
+    for (std::uint32_t steps = 0; seq && steps < 4096; --seq, ++steps) {
+        const gpu_markers::Note* n = g_op_notes.find(seq);
+        if (!n) break;
+        if (static_cast<Op>(n->kind) != Op::kTransferBarrier) continue;
+        if (n->a) {
+            if (!t.in) t.in = seq;
+            continue;
+        }
+        if (steps < 16) continue;
+        std::uint32_t copies = 0, fills = 0;
+        for (std::uint32_t s = seq - 1, k = 0; s && k < 4096; --s, ++k) {
+            const gpu_markers::Note* m = g_op_notes.find(s);
+            if (!m || m->after != n->after) break;
+            copies += static_cast<Op>(m->kind) == Op::kCopyBuffer;
+            fills += static_cast<Op>(m->kind) == Op::kFill;
+        }
+        // (After a draw first; the stream self-test's draws have no markers, its ops follow the window's beginning.)
+        const int score = ((n->after >> 30) == 1 ? 4 : 0) + (copies && fills ? 2 : fills ? 1 : 0);
+        if (score > best) {
+            best = score;
+            t.out = seq;
+            t.out_after = n->after;
+            t.out_copies = copies;
+            t.out_fills = fills;
+        }
+        if (best == 6 && t.in) break;
+    }
+    return t;
 }
 
 void recorder_drain() {

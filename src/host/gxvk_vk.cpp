@@ -668,4 +668,22 @@ std::string gxvk_report() {
     return s;
 }
 
+// A device-loss report's question (gpu_internal.h buffer_memory_for_report): whether `b` is one of the copies' pool
+// blocks. Under g.mu.
+bool gxvk_copies_buffer_memory(VkBuffer b, BufferMemory& out) {
+    for (std::size_t k = 0; k < g_blocks.size(); ++k) {
+        const Block& bl = g_blocks[k];
+        if (bl.buf.buffer != b) continue;
+        const bool host = bl.host || bl.buf.in_host;
+        char d[400];
+        std::snprintf(d, sizeof(d), "a block of GX's buffer copies (block %zu of %zu, %llu MiB%s, %llu MiB of it free) - %s", k + 1,
+                      g_blocks.size(), static_cast<ull>(bl.buf.size >> 20), bl.dedicated ? ", one buffer's own" : "",
+                      static_cast<ull>(bl.free_bytes >> 20), host ? "host memory (video memory was short)" : "device-local");
+        out.tag = host ? "GX's buffer copies, host memory" : "GX's buffer copies, device-local";
+        out.detail = d;
+        return true;
+    }
+    return false;
+}
+
 }  // namespace gpu

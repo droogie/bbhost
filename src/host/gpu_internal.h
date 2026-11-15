@@ -67,10 +67,7 @@ bool bb_memory_test_limited(std::uint64_t* limit, std::uint64_t* used);
 #include <vector>
 
 #include "host/heap_compact.h"  // the compaction's blocks and items (global namespace)
-
-namespace gpu_markers {
-struct Reach;  // host/gpu_markers.h
-}  // namespace gpu_markers
+#include "host/gpu_markers.h"   // the ops between the draws, for a device-loss report (OpWindow below)
 
 namespace gpu {
 
@@ -1110,8 +1107,18 @@ std::vector<std::uint64_t> oob_totals();
 void note_oob_compute_slot(std::uint32_t slot, const std::string& name);
 // A host-visible buffer the CPU writes and shaders read every draw: in video
 // memory the CPU can write on a discrete GPU (rings_in_vram), else as
-// create_dev_buffer(b, size, true). `what` names it in the log.
+// create_dev_buffer(b, size, true). `what` names it in the log, with the
+// memory type it took, and in a device-loss report that names its buffer.
 bool create_upload_buffer(DevBuffer& b, std::uint64_t size, const char* what);
+// That ring logged with its buffer and memory type, and kept for a device-loss report to name (read without a lock).
+// (noexcept, as note_import_memory: a call from code with cleanups to run keeps that code's shape - no unwind edge.)
+void note_upload_ring(const DevBuffer& b, const char* what, std::uint32_t type) noexcept;
+// A memory type as the log says it: its index, property flags and heap.
+std::string memory_type_words(std::uint32_t type);
+// Guest memory imported into memory type `type` `how` (0 as host pointers, 1 as dma-bufs, 2 as flexible mappings): logged
+// once a type and way - the first at the device's start, its probe of the direct memory - the first type kept for a
+// device-loss report.
+void note_import_memory(std::uint32_t type, int how) noexcept;
 bool rings_in_vram();
 // Whether a ring of `bytes` may go in memory type `type` (video memory the CPU
 // writes) by its heap's budget (host/ring_budget.h); logs and counts it as left
@@ -2802,15 +2809,78 @@ void gpu_write_markers(VkCommandBuffer cmd, std::uint32_t value);
 void gpu_write_op_marker(VkCommandBuffer cmd, std::uint32_t seq);
 // The recorder's note of op `seq` (host/gpu_markers.h), as one line: its
 // kind, its words and the draw or dispatch replayed before it; "" when the
-// ring has moved past it.
+// ring has moved past it, or its lock stayed busy (it is only tried).
 std::string recorder_op_note_text(std::uint32_t seq);
 // The last op number given to an op with the front end's word, 0 before any.
 std::uint32_t recorder_last_op_note();
-// What the GPU's front end had reached after the draw or dispatch `started`
-// (its marker value), the op word being `reached` (host/gpu_markers.h
-// reach_after), with the ops from the first after it to `reached` as lines
-// (at most `max`).
-gpu_markers::Reach recorder_reach_after(std::uint32_t started, std::uint32_t reached, std::vector<std::string>& lines, std::size_t max);
+// The ops around the front end's word as a device-loss report reads them,
+// copied out of the recorder's notes (whose lock is only tried, never waited
+// on): `started` the draw's or dispatch's marker the GPU had started (or a
+// submission's or a window's), `reached` the op word.
+//   reach, before: the ops after `started` up to the word, the word left out
+//     (host/gpu_markers.h reach_after: `reach.holds` the last barrier past
+//     which `started` had finished) - a draw's, a dispatch's or a window's
+//     beginning only;
+//   word: the word's own note (seq 0: the ring no longer holds it); `other`:
+//     another thread's (the presenter's), nothing inferred from it;
+//   past, after, stop: the ops after the word with no word of their own, at
+//     most `max_after` (gpu_markers::past_word) - what the GPU was in or had
+//     not started - and the op that ends them (seq 0: none noted).
+struct OpWindow {
+    bool read = false;  // the notes' lock was taken; nothing below otherwise
+    bool other = false;
+    gpu_markers::Reach reach;
+    std::vector<gpu_markers::Note> before;
+    gpu_markers::Note word;
+    gpu_markers::Past past;
+    std::vector<gpu_markers::Note> after;
+    gpu_markers::Note stop;
+};
+OpWindow recorder_op_window(std::uint32_t started, std::uint32_t reached, std::size_t max_after);
+// A note as one line, with the draw or dispatch before it ("; after draw N") or without.
+std::string recorder_note_text(const gpu_markers::Note& n, bool with_after);
+// What a barrier's op holds the front end until, as words ("everything before it has finished", "the copies and fills
+// before it have finished"); "" for an op that is no barrier.
+std::string recorder_note_waits_for(const gpu_markers::Note& n);
+// The buffers an op's note names (a copy's source and destination, a fill's destination, ...): how many, at most 2.
+struct NoteBuffer {
+    std::uint64_t buffer = 0, offset = 0, bytes = 0;
+    bool offset_known = false;  // the note has the offset into it (a fill's, an update's; not a copy's)
+    bool writes = false;        // the op writes it
+};
+int recorder_note_buffers(const gpu_markers::Note& n, NoteBuffer (&out)[2]);
+// A device-loss report of the words as they would read (host/gpu_markers.h): the started, finished and op words given,
+// not the marker buffer's - the loss report's own reading of them (report_checkpoints), or a test's.
+// `locked`: the caller holds the renderer's lock (every loss path does); otherwise it is only tried, for the
+// buffers' memory.
+void report_marker_words(std::uint32_t started, std::uint32_t finished, std::uint32_t reached, bool locked);
+void report_between_draws(std::uint32_t started, std::uint32_t reached, bool locked);
+// BBHOST_TEST_LOSS_REPORT=<flip> (gpu.cpp): the loss report made once from the ops the recorder noted
+// (BBHOST_GPU_CHECKPOINTS=amd-dry records them on lavapipe) and words made to fit them - no loss, no GPU hang.
+void test_loss_report();
+// For it (recorder.cpp): the newest transfer barrier out of the transfer stage noted after a draw with a transfer batch
+// of copies and fills before it (`out`, and that draw's marker `out_after` - or the window's, where no draw has one),
+// and the newest transfer barrier into the transfer stage (`in`); 0 when the notes hold none (or their lock stayed busy).
+// `noted`: the ops noted so far.
+struct TestWords {
+    std::uint32_t out = 0, out_after = 0, out_copies = 0, out_fills = 0, in = 0, noted = 0;
+};
+TestWords recorder_test_words();
+// What memory a buffer a noted op names is, read at report time from the registries that hold it - the guest memory
+// imports, the homes, the twins, GX's copies, the rings, upload staging, the scratch (`locked`: the caller holds the
+// renderer's lock; the homes' own lock is only tried). `tag`: a few words for the op's line; `detail`: the report's line
+// for the buffer. An offset into it (`offset_known`) names the guest address there.
+struct BufferMemory {
+    std::string tag, detail;
+    bool by_offset = false;        // many places in one buffer (an import, a home block, a twins' block): an offset's own tag says which
+    bool no_transfer_dst = false;  // made without VK_BUFFER_USAGE_TRANSFER_DST_BIT (a flexible mapping's import)
+};
+BufferMemory buffer_memory_for_report(VkBuffer b, bool offset_known, std::uint64_t offset, bool locked);
+// The homes' part of it (gxvk_homes_vk.cpp): 1 when `b` is a home block (`out` its words), 0 when it is not, -1 when
+// the homes' lock stayed busy (only tried) and it was not looked up.
+int homes_buffer_memory(VkBuffer b, bool offset_known, std::uint64_t offset, BufferMemory& out);
+// GX's buffer copies' part (gxvk_vk.cpp, under g.mu): whether `b` is one of their blocks.
+bool gxvk_copies_buffer_memory(VkBuffer b, BufferMemory& out);
 // A note of an op another thread recorded (the presenter's command buffer), its number for the markers.
 std::uint32_t recorder_note_op(std::uint16_t kind, std::uint64_t a, std::uint64_t b = 0, std::uint64_t c = 0);
 // Logs one recorded draw by index, if it is still in the ring.

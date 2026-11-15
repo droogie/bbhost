@@ -128,6 +128,60 @@ Reach reach_after(const Ring<N>& ring, std::uint32_t started, std::uint32_t reac
     return r;
 }
 
+// The other side of the word: the ops noted after `reached` with no word of
+// their own (`word` false), which the front end either had not come to - held
+// at the word's op, a barrier waiting for the work before it - or was in when
+// the GPU stopped. From reached + 1 on, other threads' notes passed over, the
+// ops noted after the draw or dispatch `after` (a marker value) are visited in
+// order, up to the first of:
+//   - an op with a word of its own: had the front end reached it, the word
+//     would be its number (`stop`, `stop_word`);
+//   - an op noted after another draw or dispatch: that one's marker would have
+//     moved the started word (`stop`);
+//   - `max` ops visited (`more`).
+// When the word's own op was noted before `after` (the front end went on to
+// that draw's marker), the ops before the first one after it are passed over:
+// the front end went past them too - unless one of them has a word of its own,
+// which ends the walk with none visited (`stop`). `stop` 0: nothing noted
+// after them yet, or the ring has moved on past them.
+struct Past {
+    std::uint32_t ops = 0, stop = 0;
+    bool stop_word = false, more = false;
+};
+template <std::uint32_t N, typename Classify, typename Word, typename Visit>
+Past past_word(const Ring<N>& ring, std::uint32_t reached, std::uint32_t after, std::uint32_t max, Classify classify, Word word,
+               Visit visit) {
+    Past p;
+    const Note* w = ring.find(reached);
+    bool listing = !w || w->after == after;
+    std::uint32_t seq = reached;
+    for (std::uint32_t steps = 0; steps < N; ++steps) {
+        if (++seq == 0) seq = 1;  // (the numbers skip 0 as they wrap)
+        const Note* n = ring.find(seq);
+        if (!n) break;
+        if (classify(*n) == kOtherThread) continue;
+        if (n->after != after) {
+            if (!listing && !word(*n)) continue;  // before the draw: the front end went past it
+            p.stop = seq;
+            p.stop_word = word(*n);
+            break;
+        }
+        listing = true;
+        if (word(*n)) {
+            p.stop = seq;
+            p.stop_word = true;
+            break;
+        }
+        if (p.ops == max) {
+            p.more = true;
+            break;
+        }
+        ++p.ops;
+        visit(*n);
+    }
+    return p;
+}
+
 // ---- When they are written: the loading screens' window ----
 //
 // By default the markers are written only while a loading screen is up, and
