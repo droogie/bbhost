@@ -459,6 +459,24 @@ budget at 2560x1600, an RTX 4070 drew Old Yharnam at 70 fps uncapped with
 the scene's geometry read across the bus for the whole visit; with this it
 was back to 102 within seconds of each arrival.
 
+In some arrivals the targets' blocks also hold the surfaces the GPU wrote
+while the area loaded, and there the drain used to stop short: the
+arrival's render targets made a new block beside the one being emptied, or
+took the other blocks' holes so the block's last few targets found none,
+or a block was passed over for the GPU-written surfaces in it. So while the
+copies are refused room the drain finishes the block it began: what the
+other blocks' holes cannot take of a block's last 64 MiB gets video memory
+of its own (the block goes back for its 256 MiB), the surfaces the GPU
+wrote move with the block however many there are, and a pause the drain
+began before the copies were refused is cut short; and the image heap puts
+an image in the block being emptied rather than make a new block beside
+it, and begins no drain in the first 3 s after a load, while the area makes
+its render targets (`BBHOST_HEAP_DRAIN_FINISH=0` keeps the drain as above).
+Held to a 4 GB card's budget at 2560x1600, the RTX 4070 was back to full
+speed within 2-18 s of every Old Yharnam arrival and 1-6 s at Central
+Yharnam; without it one Old Yharnam arrival in three stayed at 70-88 fps
+uncapped (the GPU 10-14 ms a flip against 7) for the whole visit.
+
 **Task Manager shows more GPU memory than shadPS4.** Task Manager's GPU
 columns for a process count two things: *dedicated GPU memory* is the card's
 video memory, *shared GPU memory* is system memory the GPU can reach. bbhost

@@ -935,6 +935,11 @@ void image_heap_avoid_block_locked(int block);
 int image_heap_avoided_block_locked();
 std::uint64_t image_heap_block_used_locked(int block);
 bool image_memory_place_existing_locked(const VkMemoryRequirements& req, ImageMemory& out, int cls);
+// BBHOST_HEAP_DRAIN_FINISH (host/heap_drain.h): an image a drain moves out of a block that no other block's hole takes,
+// in video memory of its own (false: none); and how many images went in the block being emptied for want of a new
+// block, so far (its drain then ends).
+bool image_memory_own_vram_locked(const VkMemoryRequirements& req, ImageMemory& out);
+std::uint64_t image_heap_avoid_taken_locked();
 // textures.cpp: whether the block holds a surface that cannot be made again
 // (a shader or a copy wrote it), and letting go of what it holds that can -
 // textures, copies of targets' regions, level aliases (made again at their
@@ -975,7 +980,11 @@ std::string textures_relocate_report();
 // The targets' drain (render.cpp) asking for block `block`'s pinned surfaces
 // to move at the next flush, as the textures' drain does: true when they will
 // (BBHOST_HEAP_RELOCATE on, none failed, 32 MiB at most, no other block named).
-bool textures_relocate_block_locked(int block);
+// Under pressure (BBHOST_HEAP_DRAIN_FINISH) however many there are, and one no hole takes may get video memory of its
+// own (host/heap_drain.h leftover_own).
+bool textures_relocate_block_locked(int block, bool pressed = false);
+// The surfaces the relocation moved so far (the drain's turns tell from it whether any moved since).
+std::uint64_t textures_relocated_count_locked();
 // The video memory this process may still take, in bytes (negative: over
 // budget): BBHOST_TEST_VRAM_MB's limit less what our allocations hold against
 // it, else the driver's budget for the heap less its usage
@@ -1888,6 +1897,11 @@ std::uint64_t gxvk_room_refusals();
 // Under g.mu: whether the copies or the mirrors were refused video memory in the last two seconds, where the switch
 // applies (gpu.cpp; the drain's turns and the keeper's both ask).
 bool copies_pressed_locked();
+// BBHOST_HEAP_DRAIN_FINISH (on unless 0; host/heap_drain.h): where the rule above applies, a drain under pressure
+// finishes the block it began. Whether it applies here (gpu.cpp).
+bool heap_drain_finish();
+// Milliseconds since the latest loading screen ended (UINT64_MAX before the first one ended).
+std::uint64_t ms_since_load_end();
 std::uint64_t fnv1a(const void* data, std::size_t n, std::uint64_t h = 1469598103934665603ull);
 void bind_dummy_images(VkDescriptorSet set, const gcn::TranslateResult& meta, std::vector<VkWriteDescriptorSet>& writes,
                        std::vector<VkDescriptorImageInfo>& infos, VkDescriptorImageInfo& smp_info);

@@ -4,7 +4,11 @@
 // quiet time (2 s under pressure, 30 s without); its choice of block - the
 // emptiest, one it cannot move passed over for the next under pressure (up to
 // four), a block it could not empty passed over a while; and the keeper's
-// give-back of an emptied block (at once under pressure).
+// give-back of an emptied block (at once under pressure). And
+// BBHOST_HEAP_DRAIN_FINISH: a drained block's last few given video memory of
+// their own, the surfaces the GPU wrote moved however many under pressure,
+// and an image the other blocks cannot take put in the block being emptied
+// rather than in a new one.
 #include "host/heap_drain.h"
 
 #include <cstdio>
@@ -131,6 +135,122 @@ void test_give_back() {
 
 }  // namespace
 
+// Why a turn chose none: what the log says.
+void test_why() {
+    const auto all = [](int) { return true; };
+    CHECK(choose({{0, 20 * M}, {1, 200 * M}}, kBlock, false, kMost, kSpare, all).why == kChosen);
+    CHECK(choose({{0, 40 * M}}, kBlock, false, kMost, kSpare, all).why == kFewBlocks);
+    CHECK(choose({{0, 100 * M}, {1, 100 * M}}, kBlock, false, kMost, kSpare, all).why == kFull);
+    CHECK(choose({{0, 60 * M}, {1, 200 * M}}, kBlock, false, kMost, kSpare, all).why == kRoom);  // 56 MiB elsewhere for 60 + 32
+    CHECK(choose({{0, 30 * M}, {1, 40 * M}, {2, 50 * M}}, kBlock, true, kMostPressed, kSpare, [](int) { return false; }).why == kHeld);
+    CHECK(choose({{0, 30 * M}, {1, 40 * M}}, kBlock, false, kMost, kSpare, [](int) { return false; }).why == kHeld);  // not pressed: ends there
+    // Every block held from the start under pressure.
+    CHECK(choose({{0, 30 * M}, {1, 40 * M}}, kBlock, true, kMostPressed, kSpare, all, {0, 1}).why == kHeld);
+}
+
+// Under the finish rule a block is drained when the others' holes take all
+// but kLeftoverMost of it, no spare asked: the arrival where the one block of
+// 160 MiB or less held 94 MiB and the other targets' blocks 36 MiB of holes.
+void test_choose_own() {
+    const auto all = [](int) { return true; };
+    const std::vector<Block> arrival = {{1, 253 * M}, {2, 240 * M}, {3, 254 * M}, {6, 241 * M}, {7, 94 * M}};
+    Choice c = choose(arrival, kBlock, true, kMostPressed, kSpare, all);
+    CHECK(c.block == -1 && c.why == kRoom);  // as before: 36 MiB of room for 94 + 32
+    c = choose(arrival, kBlock, true, kMostPressed, kSpare, all, {}, true);
+    CHECK(c.block == 7 && c.used == 94 * M && c.room == 36 * M);
+    // More than kLeftoverMost over the others' room: still none.
+    c = choose({{0, 250 * M}, {1, 110 * M}}, kBlock, true, kMostPressed, kSpare, all, {}, true);
+    CHECK(c.block == -1 && c.why == kRoom);  // 6 MiB of room, 110 - 64 = 46 over it
+    c = choose({{0, 250 * M}, {1, 70 * M}}, kBlock, true, kMostPressed, kSpare, all, {}, true);
+    CHECK(c.block == 1);  // 6 + 64 takes 70
+    c = choose({{0, 250 * M}, {1, 71 * M}}, kBlock, true, kMostPressed, kSpare, all, {}, true);
+    CHECK(c.block == -1);  // one MiB more: not
+    // The limit on what a block may hold still applies.
+    c = choose({{0, 100 * M}, {1, 170 * M}}, kBlock, true, kMostPressed, kSpare, [](int b) { return b != 0; }, {}, true);
+    CHECK(c.block == -1 && c.why == kFull);
+}
+
+void test_finish_switch() {
+    CHECK(finish_on(nullptr));
+    CHECK(finish_on("1"));
+    CHECK(!finish_on("0"));
+}
+
+// Old Yharnam's stuck arrival: a block down to 29 MiB of targets, no hole of
+// that size elsewhere, 412 MiB of headroom; and right after another arrival,
+// the headroom down near the reserve of 256, a block's last two 9 MiB targets.
+void test_leftover_own() {
+    const std::int64_t head = 412 * static_cast<std::int64_t>(M);
+    CHECK(leftover_own(true, 29 * M, 29 * M, head));
+    CHECK(!leftover_own(false, 29 * M, 29 * M, head));         // no pressure: passed over as before
+    CHECK(leftover_own(true, 64 * M, 31 * M, head));           // a quarter of a block left: still
+    CHECK(!leftover_own(true, 64 * M + 1, 31 * M, head));      // more: passed over
+    CHECK(!leftover_own(true, 20 * M, 21 * M, head));          // more than is left: not this block's
+    CHECK(leftover_own(true, 18 * M, 9 * M, static_cast<std::int64_t>(260 * M)));  // into the reserve, as a target may
+    CHECK(leftover_own(true, 40 * M, 40 * M, static_cast<std::int64_t>(40 * M)));       // within the budget, to the byte
+    CHECK(!leftover_own(true, 40 * M, 40 * M, static_cast<std::int64_t>(40 * M) - 1));  // over it: no
+    CHECK(!leftover_own(true, 40 * M, 40 * M, -static_cast<std::int64_t>(M)));          // over budget already
+}
+
+// A quiet time set without pressure is cut to the pressed one from its start
+// once the copies are pressed (with the finish rule); one set under pressure
+// keeps its length.
+void test_quiet_cut() {
+    Quiet q;
+    CHECK(q.over(0, false) && q.over(0, true));  // none set yet
+    q.set(1000, 30000, false);                     // a block emptied as a load ended
+    CHECK(!q.over(2999, true));
+    CHECK(q.over(3000, true));     // pressed now: 2 s from its start
+    CHECK(!q.over(3000, false));   // not pressed (or the rule off): the whole 30 s
+    CHECK(!q.over(30999, false));
+    CHECK(q.over(31000, false));
+    q.set(1000, 5000, true);  // set under pressure (every block held): kept
+    CHECK(!q.over(3000, true));
+    CHECK(!q.over(5999, true));
+    CHECK(q.over(6000, true));
+    q.set(1000, 1000, false);  // shorter than the pressed one: never lengthened
+    CHECK(q.over(2000, true));
+}
+
+// A turn under the finish rule that moved nothing while a target found no
+// hole ends the drain; one that moved anything goes on.
+void test_turn_stuck() {
+    CHECK(turn_stuck(1, 0, 0, false));
+    CHECK(!turn_stuck(0, 0, 0, false));        // nothing refused: an emptied block's turn
+    CHECK(!turn_stuck(2, 16 * M, 0, false));   // other targets moved
+    CHECK(!turn_stuck(2, 0, 4 * M, false));    // textures let go
+    CHECK(!turn_stuck(2, 0, 0, true));         // surfaces the GPU wrote still to move
+    CHECK(kNoRoomTurn == 8);
+}
+
+// A block taken back by an arrival's targets is passed over a short while,
+// and no drain begins within kArrivalMs of a load's end (with the rule's
+// scope; before any load, at once).
+void test_arrival() {
+    Held h;
+    h.add(7, 1000, kHeldTakenMs);
+    CHECK(h.at(5999).size() == 1);
+    CHECK(h.at(6000).empty());  // 5 s on: tried again
+    CHECK(kHeldTakenMs == 5000 && kHeldMs == 30000);
+    CHECK(!may_begin(true, 0));
+    CHECK(!may_begin(true, 2999));
+    CHECK(may_begin(true, 3000));
+    CHECK(may_begin(true, UINT64_MAX));  // no load ended yet
+    CHECK(may_begin(false, 0));          // outside the rule's scope: as before
+}
+
+void test_relocate_most() {
+    CHECK(relocate_most(false) == 32 * M);
+    CHECK(relocate_most(true) > 256 * M);  // a whole block's
+}
+
+void test_into_avoided() {
+    CHECK(into_avoided(false, true, true));    // nothing else took it, a block would be made, the emptied block has a hole
+    CHECK(!into_avoided(true, true, true));    // placed elsewhere
+    CHECK(!into_avoided(false, false, true));  // no new block wanted (the drain's own moves, a texture held to the reserve)
+    CHECK(!into_avoided(false, true, false));  // no hole there either: a new block
+}
+
 int main() {
     test_switch();
     test_pressure();
@@ -139,6 +259,15 @@ int main() {
     test_emptiest();
     test_choose();
     test_give_back();
+    test_why();
+    test_choose_own();
+    test_finish_switch();
+    test_leftover_own();
+    test_quiet_cut();
+    test_turn_stuck();
+    test_arrival();
+    test_relocate_most();
+    test_into_avoided();
     if (g_fail) {
         std::printf("heap_drain_test: %d failed\n", g_fail);
         return 1;

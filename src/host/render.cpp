@@ -83,6 +83,7 @@
 #include <deque>
 #include <map>
 #include <condition_variable>
+#include <cstdarg>
 #include <memory>
 #include <mutex>
 #include <filesystem>
@@ -13978,8 +13979,9 @@ std::uint64_t g_rt_returned = 0, g_rt_returned_bytes = 0;  // under g.mu
 // The image made again in other memory: `existing_room` - from room the
 // image heap's video memory blocks already have (the targets' blocks drain,
 // below), never a new block or host memory - or wherever rt_image_memory
-// places a target.
-bool rt_remake_locked(RtImage& r, bool existing_room) {
+// places a target; `own`: in video memory of its own (a drain's leftover,
+// BBHOST_HEAP_DRAIN_FINISH).
+bool rt_remake_locked(RtImage& r, bool existing_room, bool own = false) {
     // Its pixels are carried into the new image: a pending copy into it made first (BBHOST_COPY_ELIDE).
     if (copy_elide_live()) copy_elide_touch_locked(r.base, copy_elide::kReadOther);
     RtImage n = r;
@@ -14009,7 +14011,12 @@ bool rt_remake_locked(RtImage& r, bool existing_room) {
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(g.device, &ici, nullptr, &n.image) != VK_SUCCESS) return false;
     bool placed = false;
-    if (existing_room) {
+    if (own) {
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(g.device, n.image, &req);
+        placed = image_memory_own_vram_locked(req, n.memory) &&
+                 vkBindImageMemory(g.device, n.image, n.memory.memory, n.memory.offset) == VK_SUCCESS;
+    } else if (existing_room) {
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(g.device, n.image, &req);
         placed = image_memory_place_existing_locked(req, n.memory, kHeapTargets) &&
@@ -14076,6 +14083,24 @@ bool rt_return_one_locked(RtImage& r) { return rt_remake_locked(r, false); }
 std::uint64_t g_td_blocks = 0, g_td_emptied = 0, g_td_targets = 0, g_td_bytes = 0, g_td_dropped = 0, g_td_refused = 0,
               g_td_pinned = 0, g_td_gave_up = 0, g_td_relocating = 0, g_td_pressed = 0;
 std::uint64_t g_td_copies_turns = 0;  // turns taken while the copies or the mirrors were refused room (BBHOST_HEAP_DRAIN_FOR_COPIES)
+// BBHOST_HEAP_DRAIN_FINISH: images a drained block's last given video memory of their own, and drains ended by an image
+// the heap put in the block for want of a new one.
+std::uint64_t g_td_own = 0, g_td_own_bytes = 0, g_td_taken_back = 0;
+
+// BBHOST_SLOW_DIAG=1: the drain's decisions while the copies are refused room, a line each (at most kDrainDiagLines).
+void drain_diag(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void drain_diag(const char* fmt, ...) {
+    constexpr int kDrainDiagLines = 400;
+    static int lines = 0;
+    if (!slow_diag::on() || lines >= kDrainDiagLines) return;
+    ++lines;
+    char b[400];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    host_log("slow diag: heap drain at flip %llu: %s", static_cast<unsigned long long>(hle_video_flip_count()), b);
+}
 }  // namespace
 
 void drain_target_blocks_locked() {
@@ -14085,7 +14110,8 @@ void drain_target_blocks_locked() {
     }();
     if (!on || !image_heap_classes_on() || loading_screen_now()) return;
     if (image_heap_spare_in_play() && image_heap_avoided_block_locked() < 0) return;
-    static std::uint64_t last_ms = 0, began_ms = 0, quiet_until_ms = 0;
+    static std::uint64_t last_ms = 0, began_ms = 0;
+    static heap_drain::Quiet quiet;  // after a drain ends (host/heap_drain.h)
     // BBHOST_TEST_TARGET_DRAIN=1 (a test switch): any targets' block with the
     // room elsewhere drains, 2 s apart - the moves a long session makes now
     // and then, made over and over (the device lost in a draw reading a moved
@@ -14111,18 +14137,35 @@ void drain_target_blocks_locked() {
     const bool pressed = pressed_on && (refusals != refusals_seen || copies);  // the mirrors refused room since the last turn
     refusals_seen = refusals;
     if (copies) ++g_td_copies_turns;
+    // BBHOST_HEAP_DRAIN_FINISH (host/heap_drain.h): under that pressure the
+    // drain finishes the block it began.
+    const bool finish = copies && heap_drain_finish();
     // The block it empties, its own: the avoided-block slot is shared with
     // the compaction (heap_compact::slot_free, slot_mine).
     static int td_block = -1;
+    static std::uint64_t taken_seen = 0;  // image_heap_avoid_taken_locked when the block was taken
     static heap_drain::Held held;  // blocks a drain could not empty, passed over a while under pressure
     const int avoided = image_heap_avoided_block_locked();
-    if (td_block >= 0 && !heap_compact::slot_mine(td_block, avoided)) td_block = -1;  // its slot reused: given back
+    if (td_block >= 0 && !heap_compact::slot_mine(td_block, avoided)) {
+        // Its slot reused: given back - or, BBHOST_HEAP_DRAIN_FINISH, an
+        // image the heap had no other room for went in it, which ends the
+        // drain: passed over a while as one that could not be emptied.
+        if (image_heap_avoid_taken_locked() != taken_seen) {
+            ++g_td_taken_back;
+            held.add(td_block, now, heap_drain::kHeldTakenMs);  // (not back and forth with an arrival's targets)
+            quiet.set(now, test_often ? quiet_ms : heap_drain::quiet_after_failed(copies), copies);
+            drain_diag("block %d taken back by an image no other block had room for (%llu MiB in it)", td_block,
+                       static_cast<unsigned long long>(image_heap_block_used_locked(td_block) >> 20));
+        }
+        td_block = -1;
+    }
     int block = td_block;
     if (block >= 0 && image_heap_block_used_locked(block) == 0) {  // emptied: the keeper gives it back
         image_heap_avoid_block_locked(-1);
         td_block = -1;
         ++g_td_emptied;
-        quiet_until_ms = now + (test_often ? quiet_ms : heap_drain::quiet_after_emptied(copies));
+        quiet.set(now, test_often ? quiet_ms : heap_drain::quiet_after_emptied(copies), copies);
+        drain_diag("block %d emptied (%llu ms after it began)", block, static_cast<unsigned long long>(now - began_ms));
         return;
     }
     if (block >= 0 && now - began_ms >= (test_often ? 5000u : 30000u)) {  // something in it stays: let it be
@@ -14130,11 +14173,15 @@ void drain_target_blocks_locked() {
         td_block = -1;
         ++g_td_gave_up;
         if (copies) held.add(block, now);  // (passed over while the copies are refused room)
-        quiet_until_ms = now + (test_often ? quiet_ms : heap_drain::quiet_after_failed(copies));
+        quiet.set(now, test_often ? quiet_ms : heap_drain::quiet_after_failed(copies), copies);
+        drain_diag("block %d given up after 30 s, %llu MiB still in it", block,
+                   static_cast<unsigned long long>(image_heap_block_used_locked(block) >> 20));
         return;
     }
     if (block < 0) {
-        if (now < quiet_until_ms || !heap_compact::slot_free(avoided)) return;  // (the compaction may hold the slot)
+        if (!quiet.over(now, finish) || !heap_compact::slot_free(avoided)) return;  // (the compaction may hold the slot)
+        // (BBHOST_HEAP_DRAIN_FINISH) not while an arrival's first frames make its targets
+        if (!heap_drain::may_begin(heap_drain_finish(), ms_since_load_end())) return;
         constexpr std::uint64_t kMostUsed = 64ull << 20, kMostUsedPressed = 160ull << 20, kSpare = 32ull << 20;
         // The emptiest targets' block; while the copies are refused room
         // (BBHOST_HEAP_DRAIN_FOR_COPIES, host/heap_drain.h) one whose surfaces
@@ -14152,15 +14199,30 @@ void drain_target_blocks_locked() {
                     if (x.index == b && x.used > kMostUsed) ++g_td_pressed;
                 }
                 if (!textures_block_pinned_locked(b)) return true;
-                if (textures_relocate_block_locked(b)) {
+                if (textures_relocate_block_locked(b, finish)) {
                     ++g_td_relocating;  // its GPU-written surfaces move at this flush
                     return true;
                 }
                 ++g_td_pinned;
                 return false;
-            }, passed_over);
+            }, passed_over, finish);
         if (ch.block < 0) {
-            if (ch.quiet_ms) quiet_until_ms = now + ch.quiet_ms;
+            if (ch.quiet_ms) quiet.set(now, ch.quiet_ms, copies);
+            if (copies) {
+                // (one line a reason while it stays the same, BBHOST_SLOW_DIAG)
+                static int last_why = -1;
+                static std::uint64_t last_said_ms = 0;
+                if (ch.why != last_why || now - last_said_ms >= 5000) {
+                    last_why = ch.why;
+                    last_said_ms = now;
+                    static const char* const kWhy[] = {"chosen", "fewer than two blocks", "the emptiest holds over the limit",
+                                                       "the others' room short", "the blocks it may take held or pinned"};
+                    std::string bl;
+                    for (const heap_drain::Block& x : blocks) bl += " #" + std::to_string(x.index) + ":" + std::to_string(x.used >> 20);
+                    drain_diag("no block under copy pressure (%s; %zu held); targets' blocks MiB in use:%s", kWhy[ch.why], passed_over.size(),
+                               bl.c_str());
+                }
+            }
             return;
         }
         const std::uint64_t used = ch.used, room = ch.room;
@@ -14169,32 +14231,73 @@ void drain_target_blocks_locked() {
         image_heap_avoid_block_locked(block);
         began_ms = now;
         ++g_td_blocks;
+        taken_seen = image_heap_avoid_taken_locked();
         static int logs = 0;
         if (logs++ < (test_often ? 200 : 8))
             host_log("render: the targets' image heap block %d holds %llu MiB, the other targets' blocks %llu MiB of free room: its images "
                      "move there (BBHOST_HEAP_TARGET_DRAIN=0 keeps them)",
                      block, static_cast<unsigned long long>(used >> 20), static_cast<unsigned long long>(room >> 20));
+        drain_diag("block %d begun: %llu MiB in it, %llu MiB of room elsewhere%s", block, static_cast<unsigned long long>(used >> 20),
+                   static_cast<unsigned long long>(room >> 20), copies ? " (copy pressure)" : "");
     }
-    g_td_dropped += textures_drop_block_locked(block);
+    const std::uint64_t dropped = textures_drop_block_locked(block);
+    g_td_dropped += dropped;
     // (Surfaces the GPU wrote that are still there - one busy at the last
     // flush - are asked to move again.)
-    if (textures_block_pinned_locked(block)) textures_relocate_block_locked(block);
+    const bool pinned_left = textures_block_pinned_locked(block);
+    if (pinned_left) textures_relocate_block_locked(block, finish);
+    // Whether the relocation moved any since the last turn (or this turn began the block): what is left of them still moving.
+    static std::uint64_t reloc_seen = 0;
+    const std::uint64_t reloc_now = textures_relocated_count_locked();
+    const bool reloc_moved = reloc_now != reloc_seen || began_ms == now;
+    reloc_seen = reloc_now;
+    // A target with no room elsewhere: while the copies are refused room the
+    // next emptiest block is tried soon, this one passed over (at Mensis at
+    // 2560x1600 a block holding only a 64 MiB depth target, no hole elsewhere
+    // that big, ended each drain).
+    const auto pass_over = [&]() {
+        image_heap_avoid_block_locked(-1);
+        td_block = -1;
+        ++g_td_refused;
+        if (copies) held.add(block, now);
+        quiet.set(now, heap_drain::quiet_after_failed(copies), copies);
+    };
     std::uint64_t moved = 0;
+    int no_room = 0;  // (BBHOST_HEAP_DRAIN_FINISH) targets no hole took this turn, left for a later one
     for (std::map<std::uint64_t, RtImage>* m : {&g_rts, &g_snapshots}) {
         for (auto& [base, r] : *m) {
             if (!r.image || r.memory.block != block || !image_memory_in_vram(r.memory)) continue;
             if (moved >= (32ull << 20)) return;
             const std::uint64_t bytes = r.memory.size;
             if (!rt_remake_locked(r, true)) {
-                image_heap_avoid_block_locked(-1);
-                td_block = -1;
-                ++g_td_refused;
-                // A target with no room elsewhere: while the copies are refused
-                // room the next emptiest block is tried soon, this one passed
-                // over (at Mensis at 2560x1600 a block holding only a 64 MiB
-                // depth target, no hole elsewhere that big, ended each drain).
-                if (copies) held.add(block, now);
-                quiet_until_ms = now + heap_drain::quiet_after_failed(copies);
+                // BBHOST_HEAP_DRAIN_FINISH: no other block's hole takes it, and
+                // the block is down to its last few - video memory of its own,
+                // and the block goes back.
+                const std::uint64_t left = image_heap_block_used_locked(block);
+                if (finish && heap_drain::leftover_own(true, left, bytes, vram_headroom()) &&
+                    rt_remake_locked(r, false, true)) {
+                    moved += bytes;
+                    g_td_bytes += bytes;
+                    ++g_td_targets;
+                    ++g_td_own;
+                    g_td_own_bytes += bytes;
+                    drain_diag("block %d: a %llu KiB %s no hole elsewhere takes, given video memory of its own (%llu MiB left in the block)",
+                               block, static_cast<unsigned long long>(bytes >> 10), m == &g_rts ? "target" : "snapshot",
+                               static_cast<unsigned long long>(left >> 20));
+                    continue;
+                }
+                if (finish) {  // the rest may still move: this one at a later turn
+                    if (no_room++ == 0)
+                        drain_diag("block %d: no room for a %llu KiB %s, %llu MiB left in the block - the rest moves first", block,
+                                   static_cast<unsigned long long>(bytes >> 10), m == &g_rts ? "target" : "snapshot",
+                                   static_cast<unsigned long long>(left >> 20));
+                    if (no_room >= heap_drain::kNoRoomTurn) return;
+                    continue;
+                }
+                drain_diag("block %d: no room for a %llu KiB %s, %llu MiB left in the block - passed over", block,
+                           static_cast<unsigned long long>(bytes >> 10), m == &g_rts ? "target" : "snapshot",
+                           static_cast<unsigned long long>(left >> 20));
+                pass_over();
                 return;
             }
             moved += bytes;
@@ -14202,21 +14305,29 @@ void drain_target_blocks_locked() {
             ++g_td_targets;
         }
     }
+    if (heap_drain::turn_stuck(no_room, moved, dropped, pinned_left && reloc_moved)) {
+        drain_diag("block %d: nothing moved this turn, %d target(s) no hole takes, %llu MiB left - passed over", block, no_room,
+                   static_cast<unsigned long long>(image_heap_block_used_locked(block) >> 20));
+        pass_over();
+    }
 }
 
 std::string target_drain_report() {
     if (!g_td_blocks && !g_td_pinned) return {};
-    char buf[512];
+    char buf[768];
     std::snprintf(buf, sizeof(buf),
                   "; targets' blocks drained %llu (emptied %llu, given up %llu, no room for a target %llu, a GPU-written surface in it %llu, "
                   "its GPU-written surfaces moved too %llu, holding over 64 MiB for the mirrors %llu): targets moved %llu (%llu MiB), "
-                  "textures and copies let go %llu MiB; turns while the copies were refused room %llu",
+                  "textures and copies let go %llu MiB; turns while the copies were refused room %llu; the last few given video "
+                  "memory of their own %llu (%llu MiB), drains ended by an image the heap had no other room for %llu",
                   static_cast<unsigned long long>(g_td_blocks), static_cast<unsigned long long>(g_td_emptied),
                   static_cast<unsigned long long>(g_td_gave_up), static_cast<unsigned long long>(g_td_refused),
                   static_cast<unsigned long long>(g_td_pinned), static_cast<unsigned long long>(g_td_relocating),
                   static_cast<unsigned long long>(g_td_pressed),
                   static_cast<unsigned long long>(g_td_targets), static_cast<unsigned long long>(g_td_bytes >> 20),
-                  static_cast<unsigned long long>(g_td_dropped >> 20), static_cast<unsigned long long>(g_td_copies_turns));
+                  static_cast<unsigned long long>(g_td_dropped >> 20), static_cast<unsigned long long>(g_td_copies_turns),
+                  static_cast<unsigned long long>(g_td_own), static_cast<unsigned long long>(g_td_own_bytes >> 20),
+                  static_cast<unsigned long long>(g_td_taken_back));
     return buf;
 }
 

@@ -8654,6 +8654,8 @@ std::uint64_t g_heap_cp_play = 0, g_heap_cp_play_us = 0, g_heap_cp_play_max_us =
 // what moves out of it and whatever comes next fill room elsewhere, and it can
 // empty for the keeper to give back.
 int g_heap_avoid = -1;
+// Images that went in the block being emptied for want of a new block (BBHOST_HEAP_DRAIN_FINISH), ending its drain.
+std::uint64_t g_heap_avoid_taken = 0;
 
 // A new block's slot: a released one if any, so the indices live images
 // hold never move.
@@ -8816,6 +8818,25 @@ bool heap_place_locked(const VkMemoryRequirements& req, std::uint32_t type, bool
                 return true;
             }
             if (pass || !grow) break;
+            // (BBHOST_HEAP_DRAIN_FINISH, host/heap_drain.h) Before a new
+            // block, the one being emptied, if it has a hole for the image:
+            // its drain ends rather than the heap growing beside it.
+            if (g_heap_avoid >= 0 && static_cast<std::size_t>(g_heap_avoid) < g_heap.size() && heap_drain_finish()) {
+                HeapBlock& b = g_heap[static_cast<std::size_t>(g_heap_avoid)];
+                std::uint64_t at = 0;
+                const bool fits = b.memory != VK_NULL_HANDLE && b.type == type && kHeapBlock - b.used >= req.size && heap_class_fits(b.cls, cls) &&
+                                  heap_place::first_fit(b.free, req.size, align, at);
+                if (heap_drain::into_avoided(false, grow, fits)) {
+                    heap_place::take(b.free, at, req.size);
+                    b.used += req.size;
+                    if (b.cls < 0) b.cls = static_cast<std::int8_t>(cls);
+                    out = {b.memory, at, req.size, g_heap_avoid, type};
+                    ++g_heap_allocs;
+                    g_heap_avoid = -1;
+                    ++g_heap_avoid_taken;
+                    return true;
+                }
+            }
             // No room: another block, made here on the command processor
             // (5-10 ms) because the keeper's spare ran out (memory_keeper).
             VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -8937,6 +8958,26 @@ bool image_memory_place_existing_locked(const VkMemoryRequirements& req, ImageMe
     if (local == UINT32_MAX || req.size > kHeapLargest) return false;
     return heap_place_locked(req, local, false, out, cls);
 }
+
+bool image_memory_own_vram_locked(const VkMemoryRequirements& req, ImageMemory& out) {
+    out = ImageMemory{};
+    const std::uint32_t local = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (local == UINT32_MAX) return false;
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = local;
+    MemOwner own_mem("images of their own");
+    if (vkAllocateMemory(g.device, &mai, nullptr, &out.memory) != VK_SUCCESS) {
+        out.memory = VK_NULL_HANDLE;
+        return false;
+    }
+    out.size = req.size;
+    out.type = local;
+    ++g_heap_own;
+    return true;
+}
+
+std::uint64_t image_heap_avoid_taken_locked() { return g_heap_avoid_taken; }
 
 int image_memory_class_locked(const ImageMemory& m) {
     if (m.block < 0 || static_cast<std::size_t>(m.block) >= g_heap.size()) return -2;
@@ -9060,6 +9101,19 @@ bool cache_budget_pressing(std::uint64_t more) { return world_settled() && cache
 bool heap_drain_for_copies() {
     static const bool on = heap_drain::on(std::getenv("BBHOST_HEAP_DRAIN_FOR_COPIES"));
     return on;
+}
+
+// BBHOST_HEAP_DRAIN_FINISH (on unless 0): where the rule above applies - a
+// discrete GPU with the reserve (copies_pressed_locked).
+bool heap_drain_finish() {
+    static const bool on = heap_drain::finish_on(std::getenv("BBHOST_HEAP_DRAIN_FINISH"));
+    return on && heap_drain_for_copies() && !g.integrated && g_vram_reserve;
+}
+
+std::uint64_t ms_since_load_end() {
+    const std::uint64_t end = g_loading_ended_ms.load(std::memory_order_relaxed);
+    const std::uint64_t now = static_cast<std::uint64_t>(steady_ms());
+    return end && now >= end ? now - end : UINT64_MAX;
 }
 
 bool copies_pressed_locked() {

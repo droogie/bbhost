@@ -5905,7 +5905,9 @@ std::uint64_t g_drained_blocks = 0, g_drained_surfaces = 0, g_drained_bytes = 0,
 // BBHOST_HEAP_RELOCATE=0: such a block is left as it is.
 namespace {
 int g_relocate_block = -1;  // the textures' block whose pinned surfaces move at the next flush
-std::uint64_t g_relocate_named = 0, g_relocated = 0, g_relocated_bytes = 0, g_relocate_no_room = 0, g_relocate_busy = 0;
+// Named under the copies' pressure (BBHOST_HEAP_DRAIN_FINISH): a surface no hole takes may get video memory of its own.
+bool g_relocate_pressed = false;
+std::uint64_t g_relocate_named = 0, g_relocated = 0, g_relocated_bytes = 0, g_relocate_no_room = 0, g_relocate_busy = 0, g_relocated_own = 0;
 bool relocate_on() {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_HEAP_RELOCATE");
@@ -5919,7 +5921,7 @@ bool relocate_on() {
 // copies its own blocks, then the targets' holes), and its pixels copied there
 // in the open recording; the old image and views go behind the submissions
 // that may still read them.
-bool relocate_surface_locked(Surface& sf, int cls = kHeapTargets) {
+bool relocate_surface_locked(Surface& sf, int cls = kHeapTargets, bool own = false) {
     record_pending_locked(sf, ahead_defer::kAtMove);
     if (sf.failed) return false;
     VkImageCreateInfo ici = sf.info;
@@ -5930,7 +5932,8 @@ bool relocate_surface_locked(Surface& sf, int cls = kHeapTargets) {
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(g.device, img, &req);
     ImageMemory mem;
-    if (!image_memory_place_existing_locked(req, mem, cls)) {
+    // `own`: video memory of its own (a drained block's last few, BBHOST_HEAP_DRAIN_FINISH).
+    if (own ? !image_memory_own_vram_locked(req, mem) : !image_memory_place_existing_locked(req, mem, cls)) {
         vkDestroyImage(g.device, img, nullptr);
         return false;
     }
@@ -5985,7 +5988,9 @@ bool relocate_surface_locked(Surface& sf, int cls = kHeapTargets) {
 void textures_relocate_pinned_locked() {
     if (g_relocate_block < 0) return;
     const int block = g_relocate_block;
+    const bool pressed = g_relocate_pressed;
     g_relocate_block = -1;
+    g_relocate_pressed = false;
     std::uint64_t moved = 0, n = 0;
     for (auto& [base, sf] : g_surfaces) {
         if (!sf.image || sf.memory.block != block || surface_in_host(sf) || !(sf.gpu_written || sf.copied_mips)) continue;
@@ -5996,6 +6001,15 @@ void textures_relocate_pinned_locked() {
         if (moved >= (32ull << 20)) break;
         const std::uint64_t bytes = sf.memory.size;
         if (!relocate_surface_locked(sf)) {
+            // Under the copies' pressure (BBHOST_HEAP_DRAIN_FINISH) one of a
+            // block's last few that no hole takes: video memory of its own.
+            if (pressed && heap_drain::leftover_own(true, image_heap_block_used_locked(block), bytes, vram_headroom()) &&
+                relocate_surface_locked(sf, kHeapTargets, true)) {
+                ++g_relocated_own;
+                moved += bytes;
+                ++n;
+                continue;
+            }
             ++g_relocate_no_room;
             break;
         }
@@ -6119,7 +6133,7 @@ void drain_texture_blocks_locked() {
     }
 }
 
-bool textures_relocate_block_locked(int block) {
+bool textures_relocate_block_locked(int block, bool pressed) {
     if (!relocate_on() || block < 0 || (g_relocate_block >= 0 && g_relocate_block != block)) return false;
     std::uint64_t pinned = 0;
     for (const auto& [base, sf] : g_surfaces) {
@@ -6127,11 +6141,15 @@ bool textures_relocate_block_locked(int block) {
         if (sf.failed) return false;  // made by no copy: it cannot move
         pinned += sf.memory.size;
     }
-    if (pinned > (32ull << 20)) return false;
+    // (BBHOST_HEAP_DRAIN_FINISH: under the copies' pressure however many, a flush's 32 MiB at a time.)
+    if (pinned > heap_drain::relocate_most(pressed)) return false;
     if (g_relocate_block != block) ++g_relocate_named;
     g_relocate_block = block;
+    g_relocate_pressed = pressed;
     return true;
 }
+
+std::uint64_t textures_relocated_count_locked() { return g_relocated; }
 
 bool textures_block_pinned_locked(int block) {
     for (const auto& [base, sf] : g_surfaces) {
@@ -6292,13 +6310,13 @@ void textures_drain_counts(std::uint64_t out[4]) {
 
 std::string textures_relocate_report() {
     if (!g_relocate_named) return {};
-    char buf[256];
+    char buf[320];
     std::snprintf(buf, sizeof(buf),
-                  "; image heap blocks named for their GPU-written surfaces to move %llu: moved %llu (%llu KiB), no room for one %llu, one still "
-                  "uploading or failed %llu",
+                  "; image heap blocks named for their GPU-written surfaces to move %llu: moved %llu (%llu KiB; %llu of them into video "
+                  "memory of their own), no room for one %llu, one still uploading or failed %llu",
                   static_cast<unsigned long long>(g_relocate_named), static_cast<unsigned long long>(g_relocated),
-                  static_cast<unsigned long long>(g_relocated_bytes >> 10), static_cast<unsigned long long>(g_relocate_no_room),
-                  static_cast<unsigned long long>(g_relocate_busy));
+                  static_cast<unsigned long long>(g_relocated_bytes >> 10), static_cast<unsigned long long>(g_relocated_own),
+                  static_cast<unsigned long long>(g_relocate_no_room), static_cast<unsigned long long>(g_relocate_busy));
     return buf;
 }
 
