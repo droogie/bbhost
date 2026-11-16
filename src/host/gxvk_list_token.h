@@ -21,8 +21,8 @@
 // dwords, in order - and the program must end with the last span. Agreements and
 // differences are counted by reason, the first differences logged.
 //
-// S6.1 (BBHOST_GXVK_LIST_TOKEN=1, the run): at a program's first range the
-// command processor runs its packets in place of the ranges' walk
+// S6.1 (BBHOST_GXVK_LIST_TOKEN=1, the run - the default): at a program's first
+// range the command processor runs its packets in place of the ranges' walk
 // (hle/gnm_exec.cpp run_list_program): each as the walk would act on it, except
 // that a segment's first member the pool found ready, its members the very draws
 // that follow it with nothing between them done in order, is spliced without
@@ -42,6 +42,14 @@
 #include <string>
 
 namespace list_token {
+
+// BBHOST_GXVK_LIST_TOKEN (`env`, null when unset): 1, the run (S6.1), unless it is 0 - the command processor walks
+// every list's spans, as before the lists were programs - or 2, the compare (S6.0); unset, empty or anything else is 1.
+// (0 and 2 are kept for a release after the default turned.)
+constexpr int mode_from_env(const char* env) {
+    if (!env || !env[0]) return 1;
+    return env[0] == '0' ? 0 : env[0] == '2' ? 2 : 1;
+}
 
 // The pool, for list record `rec` (host/gxvk_lists_internal.h g_recs) as the
 // feed hands it on: build() before its segments are cut copies its packets

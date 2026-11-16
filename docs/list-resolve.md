@@ -891,4 +891,5 @@ built at the submissions, why a list's spans went without one (the job's
 ranges not its spans, a constant-engine buffer beside one, a span no host list
 holds, more spans than kept), the tokens met in order and out of it by why,
 the tokens whose spans came with no program, and the lists run or compared.
-Off by default (`0`).
+On by default (`1`); `0` gives the command processor back its walk of every
+list's spans, and `0` and `2` are kept for a release after the default.

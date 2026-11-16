@@ -608,6 +608,17 @@ int main() {
         std::printf("gxvk_list_token_test: needs BBHOST_HOST_LISTS=1 (got %d)\n", host_lists::g_mode);
         return 1;
     }
+    // BBHOST_GXVK_LIST_TOKEN: the run (1) by default - unset, empty, or anything but 0 (the walk) and 2 (the compare).
+    CHECK(list_token::mode_from_env(nullptr) == 1);
+    CHECK(list_token::mode_from_env("") == 1);
+    CHECK(list_token::mode_from_env("1") == 1);
+    CHECK(list_token::mode_from_env("0") == 0);
+    CHECK(list_token::mode_from_env("2") == 2);
+    CHECK(list_token::mode_from_env("on") == 1);
+    if (g_failed) {
+        std::printf("gxvk_list_token_test: %d failures in BBHOST_GXVK_LIST_TOKEN's values\n", g_failed);
+        return 1;
+    }
     if (check_all()) {
         std::printf("gxvk_list_token_test: %d failures\n", g_failed);
         return 1;
