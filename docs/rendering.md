@@ -127,6 +127,22 @@ ours - stores the 0 of every chunk whose submission has run before it scans,
 once that submission's labels are in memory, so no label into a chunk lands
 after the chunk is handed out again.
 
+**Timeline waits by site (`BBHOST_TIMELINE_SITES`, off by default while it
+is measured).** Two of the host's waits for a submission - stage 0's
+catch-up step (the block reclaim's and the discard rename's, a submission at
+a time) and a command processor write that waits for a label - wait in the
+driver for a value the command processor has handed over, which the thread
+that submits may not have handed to the driver yet; NVIDIA's Windows driver
+holds its lock through such a wait, and the submit for that very value waits
+behind it until the wait runs out (50 ms, 2 s). `=1` gives both the GX
+catch-up's rule - read the value and sleep between reads where label waits
+poll (Windows) - and the driver's wait elsewhere. The exit report counts each
+site's waits whatever the switch says (`gpu: timeline waits by site`): how
+many, how many began before their value was with the driver, polled, ran out,
+their time and the longest. On an RTX 4070 under Linux (five places, 4.8 min)
+stage 0's step waited 6,356 times, 496 of them for a value not yet with the
+driver, 4.8 s in all, 28 ms at most; no command processor write waited.
+
 **Recording.** The command processor leaves the Vulkan calls to a thread of
 its own, `bb-record`. Each draw goes into a packet, and most of its other
 commands - barriers, fills, copies and the like - into the same ordered
@@ -1187,6 +1203,54 @@ for 3 s (the title's menus meet an uncapped game's 960 cap).
 (what resting costs against the pool off); `=cycle:N` rests and works N frames
 each in turn (a check); `BBHOST_GXVK_LISTS_REST_LOG=1`: every window of the
 rule in the log.
+
+**Tessellated draws and the upload heap's vertex records
+(`BBHOST_GXVK_LISTS_TESS`, `BBHOST_GXVK_LISTS_VERTEX`, off by default while
+they are measured).** The pool refused every tessellated draw - 10% of Old
+Yharnam's draws, 7-9% at Cainhurst's courtyard and the sewer pit - and the
+command processor drew them in order. Nearly all of them are the particles on
+the host's tessellator with the LS as the pipeline's vertex stage: nothing is
+recorded or made before their draw, so `BBHOST_GXVK_LISTS_TESS=1` has the pool
+commit them as it commits a plain draw, with the hull factors and the programs
+the command processor made (one not made yet stops the commit: the draw in
+order makes it). The game's own hull draws and the LS pass stay the command
+processor's, and a tessellated draw in order makes every clear owed before
+it, so its splice falls where one is owed. Their vertex records - and 52% of
+the plain draws' the pool left to the command processor ('mirrors') - lie in
+GX's upload heap: renamed copies and ring allocations the game wrote before
+the GX call, handed out again only behind an end-of-pipe label after the
+draw's work. `BBHOST_GXVK_LISTS_VERTEX=1` has the pool copy them as it
+commits, into its list arena in the constant-buffer copies' ring (32 MiB of
+the ring's 64 then, the ring made with vertex and index usage), only where
+that ring is in video memory the CPU writes or on an integrated GPU (in a
+discrete card's host memory the GPU would read the copies across the bus). A
+draw's records share its copies - a copy reaches back to the 256-byte line
+below its record and on a stride past it, where the heap holds that much - so
+a stream's elements read one copy laid out as guest memory, with the binding,
+the attribute offsets and the packing the draw in order has: the commits take
+the pipelines the draws in order build. Any other writer of the heap - a GPU
+write, a copy version, a twin, its unmap - trips stage 1d.1's guard, and a
+commit copied before a trip falls at its splice. `=2` for either draws every
+commit or segment that holds such a draw or copy in order too and compares
+it, and checks each record's bytes in the copy against the guest bytes its
+draw in order reads; the splice compare leaves out where copies lie (which
+attributes share a binding at which offset, which elements arrive packed, a
+copy's or an import's buffer and offset), counts the draws that differ only
+there apart and logs the first few. On an RTX 4070 (segments-compare, the
+pool never resting, Old Yharnam, Laurence's staircase and Central Yharnam)
+2,263,704 commits compared with 0 differences, 0 of 2,100,988 records' bytes
+different, 731,000 copies for 4.61 million records; on lavapipe 202,807 and
+0. With both on, 'kind' is left to the geometry-shader draws (0.1-1.2% of the
+draws) and 'mirrors' to the dynamic buffers' own memory (33-50 draws a flip),
+and the pool commits 76-93% of the draws at the census places (the Hunter's
+Dream 64 -> 84%, Laurence's staircase 53 -> 83%). The draws they free still
+wait: with the pool's duty rule (uncapped, alternating runs, the copies still
+made an element at a time) the frame rate stayed within -0.8% and +1.0% of the defaults and the command processor's time
+a flip within -0.07 and +0.22 ms - the freed draws arrive late at Central
+Yharnam, the sewer pit and the Nightmare of Mensis, and a tessellated run's
+first draw opens its run in order at Old Yharnam. At 60 the pool rests and
+they cost nothing: 1-5 points of CPU over the path before the homes, as the
+homes alone.
 
 **The run commit's duty (`BBHOST_RUN_COMMIT_REST`).** Where Windows' default
 keeps the run commit - an integrated GPU, tight memory, a card under 5,000 MiB
