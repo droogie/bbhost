@@ -57,26 +57,6 @@
 
 namespace gxvk_homes {
 
-// A range known to meet no home, kept by the thread that asked (gpu: thread_local): every range inside it meets none
-// too, while the index stands (its version) and no event waits to change it (`events`: the events the index had taken
-// in when it answered - the caller's count, compared with the count made since). A vertex record a draw takes by
-// address asks about the same range four or five times a draw - the twins' straddle test its whole extent first, then
-// locate's holding and straddle tests and the mirrors' twin test about the part the draw reads - and nearly always
-// none meets it.
-struct NoneMemo {
-    std::uint64_t lo = 1, hi = 0, version = ~0ull, events = ~0ull;
-    bool known(std::uint64_t va, std::uint64_t bytes, std::uint64_t index_version, std::uint64_t events_now) const {
-        return va >= lo && va <= hi && bytes <= hi - va && version == index_version && events == events_now;
-    }
-    void note(std::uint64_t va, std::uint64_t bytes, std::uint64_t index_version, std::uint64_t events_in) {
-        if (va + bytes < va) return;
-        lo = va;
-        hi = va + bytes;
-        version = index_version;
-        events = events_in;
-    }
-};
-
 class HomeIndex {
 public:
     struct Hit {
@@ -201,6 +181,32 @@ public:
     bool straddles(std::uint64_t va, std::uint64_t bytes) const {
         Hit h;
         return meets(va, bytes, &h) && (va < h.memory || va + bytes > h.memory + h.bytes);
+    }
+    // The homes meeting [va, va + bytes), in address order, into out[0, most): how many - every home meeting [va, *upto),
+    // *upto the start of the first one past `most` (va + bytes where none is left) - or -1 for a range the pages do not
+    // answer (exact() false: the map's). The writer's own read, as meets(): a home on several pages' lists is taken
+    // once (at its first: the lists are in address order and homes do not overlap). `most` at least 1.
+    int collect(std::uint64_t va, std::uint64_t bytes, Hit* out, int most, std::uint64_t* upto) const {
+        *upto = va + bytes;
+        if (!filter_ || !bytes || va >= hi_ || va + bytes <= lo_) return 0;
+        if (!exact(va, bytes)) return -1;
+        const std::uint64_t first = va >> kPageBits, last = (va + bytes - 1) >> kPageBits;
+        int n = 0;
+        for (std::uint64_t p = next_page(first, last); p != kNoPage; p = p < last ? next_page(p + 1, last) : kNoPage) {
+            const List* const l = own_list(p);
+            for (std::uint32_t k = 0; l && k < l->n; ++k) {
+                const Entry& e = l->e[k];
+                if (e.memory + e.bytes <= va) continue;
+                if (e.memory >= va + bytes) return n;  // (past the range: so is every later one)
+                if (n && e.memory < out[n - 1].memory + out[n - 1].bytes) continue;  // taken from an earlier page
+                if (n == most) {
+                    *upto = e.memory;
+                    return n;
+                }
+                out[n++] = Hit{e.index, e.memory, e.bytes};
+            }
+        }
+        return n;
     }
     std::size_t size() const { return map_.size(); }
     // An answer for [va, va + bytes) kept beside this stamp is good while the stamp stands: the sum of the stamps of the
@@ -571,6 +577,47 @@ private:
     std::vector<Retired> retired_;
     mutable Slot slots_[kReaders];
     mutable std::atomic<int> next_slot_{0};
+};
+
+// The homes meeting a range, kept by the thread that asked (gpu: thread_local), as HomeIndex::collect found them: every
+// range inside it is answered from them - its first home, as HomeIndex::meets answers - while the index stands (its
+// version) and no event waits to change it (`events`: the events the index had taken in when it answered - the
+// caller's count, compared with the count made since); a range more homes meet than it keeps is kept up to the first
+// it has no room for. A vertex record a draw takes by address asks about the same
+// range four or five times a draw - the mirrors' and the snapshots' twin tests about its whole extent, then the twins'
+// straddle test and locate's holding and straddle tests about the part the draw reads. Nearly always no home meets it;
+// until 2026-11-16 only that answer was kept, and a record whose extent runs on into a constant buffer's home - a V#
+// with more records than its buffer holds - asked the index again at each test.
+struct RangeMemo {
+    static constexpr int kMost = 8;
+    std::uint64_t lo = 1, hi = 0, version = ~0ull, events = ~0ull;
+    int n = 0;
+    HomeIndex::Hit hit[kMost];  // every home meeting [lo, hi), in address order
+    bool known(std::uint64_t va, std::uint64_t bytes, std::uint64_t index_version, std::uint64_t events_now) const {
+        return va >= lo && va <= hi && bytes <= hi - va && version == index_version && events == events_now;
+    }
+    // The first home meeting [va, va + bytes) - the one holding va, else the first starting inside the range - for a
+    // range known() puts inside this one.
+    bool meets(std::uint64_t va, std::uint64_t bytes, HomeIndex::Hit* out) const {
+        for (int k = 0; k < n; ++k) {
+            if (hit[k].memory + hit[k].bytes <= va) continue;
+            if (hit[k].memory >= va + bytes) return false;
+            if (out) *out = hit[k];
+            return true;
+        }
+        return false;
+    }
+    // `count` homes in `h`: every home meeting [va, va + bytes) (collect's answer, to its `upto`); a count collect could
+    // not give keeps nothing.
+    void note(std::uint64_t va, std::uint64_t bytes, std::uint64_t index_version, std::uint64_t events_in, const HomeIndex::Hit* h, int count) {
+        if (va + bytes < va || count < 0 || count > kMost) return;
+        lo = va;
+        hi = va + bytes;
+        version = index_version;
+        events = events_in;
+        n = count;
+        for (int k = 0; k < count; ++k) hit[k] = h[k];
+    }
 };
 
 }  // namespace gxvk_homes

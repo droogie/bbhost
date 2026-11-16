@@ -28,6 +28,7 @@
 #include "host/gxvk_homes_settle.h"
 #include "host/list_resolve.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -283,19 +284,21 @@ void page_bits_test() {
                 static_cast<unsigned long long>(queries), static_cast<unsigned long long>(hits), static_cast<unsigned long long>(longs));
 }
 
-// The per-thread memo of a range meeting no home (NoneMemo): homes made by events a drain takes in (the GX threads'),
-// homes made and ended by the command processor itself, queries often inside the last range that met none (a vertex
-// record's later lookups) - every answer the memo gives checked against the index after a drain. A stale "none" is a
-// failure.
-void none_memo_test() {
+// The per-thread memo of the homes meeting a range (RangeMemo, from HomeIndex::collect): homes made by events a drain
+// takes in (the GX threads'), homes made and ended by the command processor itself, small homes packed close (a
+// vertex record's extent running on into one), queries often inside the last range asked about (a vertex record's
+// later lookups) - every collect checked against the plain list of the live homes (all of them, in address order, or
+// -1 only past the memo's room), and every answer the memo gives checked against the index after a drain: the same
+// first home, or none. A stale answer is a failure.
+void range_memo_test() {
     using gxvk_homes::HomeIndex;
-    using gxvk_homes::NoneMemo;
+    using gxvk_homes::RangeMemo;
     HomeIndex ix;
-    NoneMemo memo;
+    RangeMemo memo;
     std::mt19937_64 r(5);
     const std::uint64_t base = 0x300000000ull;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> live, events;
-    std::uint64_t made = 0, seen = 0, queries = 0, kept = 0, stale = 0;
+    std::uint64_t made = 0, seen = 0, queries = 0, kept = 0, kept_meeting = 0, stale = 0, collected = 0, over = 0, wrong_collect = 0;
     const auto taken = [&](std::uint64_t m, std::uint32_t b) {
         for (const auto& l : live)
             if (m < l.first + l.second && l.first < m + b) return true;
@@ -311,77 +314,145 @@ void none_memo_test() {
         events.clear();
         seen = made;
     };
-    // A new home's place: half the time inside the range the memo holds (the change it must not miss).
+    // A new home's place: half the time inside the range the memo holds (the change it must not miss), and small homes
+    // a fifth of the time near the last query's end (a record's extent running on into a constant buffer).
+    std::uint64_t last_end = base;
     const auto place = [&]() -> std::uint64_t {
-        if (r() % 2 && memo.lo <= memo.hi && memo.hi - memo.lo > 32) return (memo.lo + r() % (memo.hi - memo.lo)) & ~0xfull;
+        const int k = static_cast<int>(r() % 10);
+        if (k < 5 && memo.lo <= memo.hi && memo.hi - memo.lo > 32) return (memo.lo + r() % (memo.hi - memo.lo)) & ~0xfull;
+        if (k < 7) return (last_end - 2048 + r() % 4096) & ~0xfull;
         return base + ((r() % (16ull << 20)) & ~0xfull);
+    };
+    const auto first_live = [&](std::uint64_t va, std::uint64_t bytes, std::uint64_t* m, std::uint32_t* b) {
+        bool any = false;
+        for (const auto& l : live) {
+            if (l.first < va + bytes && va < l.first + l.second && (!any || l.first < *m)) {
+                *m = l.first;
+                *b = l.second;
+                any = true;
+            }
+        }
+        return any;
     };
     for (int step = 0; step < 300000; ++step) {
         const int what = static_cast<int>(r() % 32);
-        if (what < 2) {  // a GX thread makes a home: an event, taken in at the next drain
+        if (what < 3) {  // a GX thread makes a home: an event, taken in at the next drain
             const std::uint64_t m = place();
-            const std::uint32_t b = static_cast<std::uint32_t>(16 + r() % 4096) & ~0xfu;
+            const std::uint32_t b = static_cast<std::uint32_t>(16 + r() % (r() % 2 ? 1024 : 4096)) & ~0xfu;
             if (b && !taken(m, b)) {
                 events.push_back({m, b});
                 ++made;
             }
-        } else if (what == 2) {  // the command processor makes one itself (as a home made again would be)
+        } else if (what == 3) {  // the command processor makes one itself (as a home made again would be)
             const std::uint64_t m = place();
             const std::uint32_t b = static_cast<std::uint32_t>(16 + r() % 4096) & ~0xfu;
             if (b && !taken(m, b)) {
                 ix.insert(index_of(m, b), m, b);
                 live.push_back({m, b});
             }
-        } else if (what == 3 && !live.empty()) {  // ... or ends one (an edge)
+        } else if (what < 6 && !live.empty()) {  // ... or ends one (an edge)
             const std::size_t k = r() % live.size();
             ix.erase(index_of(live[k].first, live[k].second), live[k].first);
             live[k] = live.back();
             live.pop_back();
-        } else if (what == 4) {
+        } else if (what == 6) {
             drain();
-        } else {  // a lookup, often inside the last range that met none
+        } else {  // a lookup, often inside the last range asked about
             std::uint64_t va, bytes;
             if (r() % 2 && memo.lo <= memo.hi && memo.hi - memo.lo > 4) {
                 va = memo.lo + r() % (memo.hi - memo.lo);
                 bytes = 1 + r() % (memo.hi - va + (r() % 8 == 0 ? 4096 : 0));
             } else {
                 va = base + r() % (16ull << 20);
-                bytes = 4 + r() % (r() % 4 ? 4096 : (1u << 20));
+                bytes = 4 + r() % (r() % 4 ? 4096 : (r() % 4 ? 65536 : (1u << 20)));
             }
+            last_end = va + bytes;
             ++queries;
             if (memo.known(va, bytes, ix.version(), made)) {
                 ++kept;
+                HomeIndex::Hit got, want;
+                const bool g = memo.meets(va, bytes, &got);
                 drain();
-                if (ix.meets(va, bytes, nullptr)) ++stale;
+                const bool w = ix.meets(va, bytes, &want);
+                if (g) ++kept_meeting;
+                if (g != w || (g && (got.index != want.index || got.memory != want.memory || got.bytes != want.bytes))) ++stale;
             } else {
                 drain();
-                if (!ix.meets(va, bytes, nullptr)) memo.note(va, bytes, ix.version(), seen);
+                HomeIndex::Hit hits[RangeMemo::kMost];
+                std::uint64_t upto = 0;
+                const int n = ix.collect(va, bytes, hits, RangeMemo::kMost, &upto);
+                std::vector<std::pair<std::uint64_t, std::uint32_t>> m;
+                for (const auto& l : live)
+                    if (l.first < va + bytes && va < l.first + l.second) m.push_back(l);
+                std::sort(m.begin(), m.end());
+                if (n < 0) {
+                    ++wrong_collect;  // (every query here is inside the pages' reach)
+                } else {
+                    ++collected;
+                    const std::size_t most = RangeMemo::kMost;
+                    if (m.size() > most) ++over;
+                    bool same = static_cast<std::size_t>(n) == std::min(m.size(), most) && upto == (m.size() > most ? m[most].first : va + bytes) && upto > va;
+                    for (int k = 0; same && k < n; ++k)
+                        same = hits[k].memory == m[k].first && hits[k].bytes == m[k].second && hits[k].index == index_of(m[k].first, m[k].second);
+                    if (!same) ++wrong_collect;
+                    memo.note(va, upto - va, ix.version(), seen, hits, n);
+                    std::uint64_t fm = 0;
+                    std::uint32_t fb = 0;
+                    HomeIndex::Hit h;
+                    const bool fl = first_live(va, bytes, &fm, &fb);
+                    if (memo.meets(va, bytes, &h) != fl || (fl && (h.memory != fm || h.bytes != fb))) ++stale;
+                }
             }
         }
     }
-    check(stale == 0, "a range the memo knew to meet no home meets none", stale, kept);
-    check(kept > queries / 8, "the memo answers a vertex record's later lookups", kept, queries);
+    check(stale == 0, "every answer the memo gave is the index's", stale, kept);
+    check(wrong_collect == 0, "collect: the live homes meeting the range, in order, up to the first past the memo's room", wrong_collect, collected);
+    check(kept > queries / 8 && kept_meeting > queries / 100, "the memo answers a vertex record's later lookups, those meeting a home too", kept, kept_meeting);
+    check(over > 0, "some ranges met more homes than the memo keeps", over, 0);
     {  // deterministic: a home made inside the memo's range by an event (not drained yet) or by the command processor
         HomeIndex e;
-        NoneMemo m;
+        RangeMemo m;
         const std::uint64_t b0 = 0x400000000ull;
         e.insert(index_of(b0, 64), b0, 64);
         std::uint64_t ev = 0;
-        check(!e.meets(b0 + 4096, 1u << 16, nullptr), "deterministic: none there", 1, 0);
-        m.note(b0 + 4096, 1u << 16, e.version(), ev);
+        HomeIndex::Hit hs[RangeMemo::kMost];
+        std::uint64_t up = 0;
+        check(e.collect(b0 + 4096, 1u << 16, hs, RangeMemo::kMost, &up) == 0 && up == b0 + 4096 + (1u << 16), "deterministic: none there", 1, 0);
+        m.note(b0 + 4096, 1u << 16, e.version(), ev, hs, 0);
         check(m.known(b0 + 8192, 4096, e.version(), ev) && !m.known(b0 + 4096, (1u << 16) + 16, e.version(), ev) &&
-                  !m.known(b0 + 4000, 4096, e.version(), ev),
-              "deterministic: inside the range known, past either end not", 2, 0);
+                  !m.known(b0 + 4000, 4096, e.version(), ev) && !m.meets(b0 + 8192, 4096, nullptr),
+              "deterministic: inside the range known (none), past either end not", 2, 0);
         ++ev;  // an event: a home made at b0 + 8192, not drained yet
         check(!m.known(b0 + 8192, 4096, e.version(), ev), "deterministic: an event made since: not known", 3, 0);
         e.insert(index_of(b0 + 8192, 64), b0 + 8192, 64);  // drained
-        m.note(b0 + 16384, 4096, e.version(), ev);
+        check(e.collect(b0 + 16384, 4096, hs, RangeMemo::kMost, &up) == 0, "deterministic: none at b0 + 16 KiB", 4, 0);
+        m.note(b0 + 16384, 4096, e.version(), ev, hs, 0);
         e.insert(index_of(b0 + 16384 + 1024, 64), b0 + 16384 + 1024, 64);  // the command processor's own
         check(!m.known(b0 + 16384, 4096, e.version(), ev) && e.meets(b0 + 16384, 4096, nullptr),
-              "deterministic: a home made by the command processor since: not known", 4, 0);
+              "deterministic: a home made by the command processor since: not known", 5, 0);
+        // A record's extent [b0 + 16 KiB, +12 KiB) running on into two homes, one across a page edge: both kept, in order,
+        // and the answers inside it - before them none, across the first's edge the first, between them none, inside the
+        // second the second.
+        e.insert(index_of(b0 + 24576 - 32, 96), b0 + 24576 - 32, 96);
+        const int n = e.collect(b0 + 16384, 12288, hs, RangeMemo::kMost, &up);
+        check(n == 2 && up == b0 + 16384 + 12288 && hs[0].memory == b0 + 16384 + 1024 && hs[0].bytes == 64 && hs[1].memory == b0 + 24576 - 32 &&
+                  hs[1].bytes == 96,
+              "deterministic: collect over two homes", static_cast<std::uint64_t>(n), 0);
+        m.note(b0 + 16384, 12288, e.version(), ev, hs, n);
+        HomeIndex::Hit h;
+        check(m.known(b0 + 16384, 512, e.version(), ev) && !m.meets(b0 + 16384, 512, nullptr), "deterministic: before the first home: none", 6, 0);
+        check(m.meets(b0 + 16384 + 1000, 64, &h) && h.memory == b0 + 16384 + 1024, "deterministic: across the first home's start: it", 7, 0);
+        check(!m.meets(b0 + 16384 + 2048, 1024, nullptr), "deterministic: between the homes: none", 8, 0);
+        check(!m.meets(b0 + 16384, 1024, nullptr) && !m.meets(b0 + 16384 + 1024 + 64, 64, nullptr),
+              "deterministic: a range ending at a home's start, or starting at its end: none", 10, 0);
+        check(e.collect(b0 + 16384 + 1024 + 64, 64, hs, RangeMemo::kMost, &up) == 0 && e.collect(b0 + 16384, 1024, hs, RangeMemo::kMost, &up) == 0,
+              "deterministic: collect - a range at a home's end or up to its start meets none", 11, 0);
+        check(m.meets(b0 + 24576, 16, &h) && h.memory == b0 + 24576 - 32 && h.bytes == 96, "deterministic: inside the second (its second page): it", 9, 0);
     }
-    std::printf("gxvk_homes_test: none memo: %llu lookups, %llu answered by the memo, %llu stale\n", static_cast<unsigned long long>(queries),
-                static_cast<unsigned long long>(kept), static_cast<unsigned long long>(stale));
+    std::printf("gxvk_homes_test: range memo: %llu lookups, %llu answered by the memo (%llu meeting a home), %llu stale; %llu collected "
+                "exactly, %llu over the memo's room\n",
+                static_cast<unsigned long long>(queries), static_cast<unsigned long long>(kept), static_cast<unsigned long long>(kept_meeting),
+                static_cast<unsigned long long>(stale), static_cast<unsigned long long>(collected), static_cast<unsigned long long>(over));
 }
 
 // Settled homes (host/gxvk_homes_settle.h, BBHOST_GXVK_HOMES_FLUSH=cpu) against a GPU that runs the submissions behind
@@ -1340,7 +1411,7 @@ int main() {
     concurrent_test();
     region_stamp_test();
     page_bits_test();
-    none_memo_test();
+    range_memo_test();
     settle_model_test();
     splice_model_test();
     std::printf("gxvk_homes_test: %llu queries, the filter said maybe to %llu; %d failures\n", static_cast<unsigned long long>(queries),
