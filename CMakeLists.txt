@@ -1201,6 +1201,10 @@ if(UNIX)
   add_executable(vertex_clamp_test tests/vertex_clamp_test.cpp)
   target_include_directories(vertex_clamp_test PRIVATE src)
   add_test(NAME vertex_clamp_test COMMAND vertex_clamp_test)
+  # A draw's highest 16-bit index, eight at once, against the plain loop, with its mistakes (host/index_max.h).
+  add_executable(index_max_test tests/index_max_test.cpp)
+  target_include_directories(index_max_test PRIVATE src)
+  add_test(NAME index_max_test COMMAND index_max_test)
   # The run's lookups answered from the last one while what it was made of is unchanged, with their mistakes (host/run_lookups.h).
   add_executable(run_lookups_test tests/run_lookups_test.cpp)
   target_include_directories(run_lookups_test PRIVATE src)

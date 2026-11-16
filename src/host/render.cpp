@@ -29,6 +29,7 @@
 #include "host/fill_pending.h"
 #include "host/heap_compact.h"
 #include "host/import_fallback.h"
+#include "host/index_max.h"
 #include "host/label_landing.h"
 #include "host/list_resolve.h"
 #include "host/lvp_split.h"
@@ -1515,9 +1516,8 @@ bool draw_last_vertex(std::int64_t& last) {
                 if (v.index_type) {
                     const auto* p = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(v.index_va));
                     for (std::uint32_t i = 0; i < v.count; ++i) hi = std::max(hi, p[i]);
-                } else {
-                    const auto* p = reinterpret_cast<const std::uint16_t*>(static_cast<std::uintptr_t>(v.index_va));
-                    for (std::uint32_t i = 0; i < v.count; ++i) hi = std::max<std::uint32_t>(hi, p[i]);
+                } else {  // (eight at once: host/index_max.h)
+                    hi = index_max::u16(reinterpret_cast<const std::uint16_t*>(static_cast<std::uintptr_t>(v.index_va)), v.count);
                 }
                 v.last = v.base + hi;
             }
