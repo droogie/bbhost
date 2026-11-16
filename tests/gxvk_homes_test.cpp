@@ -65,6 +65,91 @@ std::uint32_t index_of(std::uint64_t memory, std::uint32_t bytes) {
     return static_cast<std::uint32_t>(((memory >> 4) * 2654435761ull) ^ (bytes * 40503u)) & gxvk_homes::kIndexMask;
 }
 
+// The meets memo's stamp (HomeIndex::region_stamp): an answer kept beside it must be the answer while the stamp stands.
+// Homes made and ended at random over 64 MiB (sizes 16 B..96 KiB, a few across region edges); queries of vertex-record
+// shape (64 B..4 MiB, some reaching into the next regions, a few past 16 MiB); a memo of 512 answers keyed by
+// (va, bytes, stamp) checked against the map on every query - a stale answer is a failure.
+void region_stamp_test() {
+    using gxvk_homes::HomeIndex;
+    HomeIndex ix;
+    const std::uint64_t base = 0x200000000ull;
+    std::mt19937_64 r(7);
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> live;  // memory, bytes
+    struct Memo {
+        std::uint64_t va = ~0ull, bytes = 0, stamp = ~0ull;
+        bool hit = false;
+        std::uint64_t memory = 0;
+    };
+    std::vector<Memo> memo(512);
+    std::uint64_t queries = 0, kept = 0, stale = 0, empties = 0;
+    const auto overlaps = [&](std::uint64_t m, std::uint32_t b) {
+        for (const auto& l : live)
+            if (m < l.first + l.second && l.first < m + b) return true;
+        return false;
+    };
+    for (int step = 0; step < 200000; ++step) {
+        const int what = static_cast<int>(r() % 16);
+        if (what == 0 && live.size() < 400) {  // a home made
+            const std::uint64_t m = base + ((r() % (64ull << 20)) & ~0xfull);
+            const std::uint32_t b = static_cast<std::uint32_t>(16 + (r() % 4 == 0 ? r() % 98304 : r() % 2048)) & ~0xfu;
+            if (!b || overlaps(m, b)) continue;
+            ix.insert(index_of(m, b), m, b);
+            live.push_back({m, b});
+        } else if (what == 1 && !live.empty()) {  // a home ended
+            const std::size_t k = r() % live.size();
+            if (!ix.erase(index_of(live[k].first, live[k].second), live[k].first)) check(false, "the stamp test's erase", live[k].first, 0);
+            live[k] = live.back();
+            live.pop_back();
+        } else {  // a query, often one asked before
+            std::uint64_t va, bytes;
+            if (r() % 4 && queries) {
+                const Memo& old = memo[r() % memo.size()];
+                if (old.va == ~0ull) continue;
+                va = old.va;
+                bytes = old.bytes;
+            } else {
+                va = base + (r() % (64ull << 20));
+                const int k = static_cast<int>(r() % 32);
+                bytes = k == 0 ? (17ull << 20) + r() % (4ull << 20) : 64 + r() % (k < 8 ? (4ull << 20) : 65536);
+            }
+            ++queries;
+            HomeIndex::Hit h;
+            const bool truth = ix.meets(va, bytes, &h);
+            if (truth && ix.region_empty(va, bytes)) ++stale;  // the regions' "no home" must be exact
+            if (!truth && ix.region_empty(va, bytes)) ++empties;
+            Memo& m = memo[((va >> 4) ^ bytes) % memo.size()];
+            const std::uint64_t stamp = ix.region_stamp(va, bytes);
+            if (m.va == va && m.bytes == bytes && m.stamp == stamp) {
+                ++kept;
+                if (m.hit != truth || (truth && m.memory != h.memory)) ++stale;
+            } else {
+                m.va = va;
+                m.bytes = bytes;
+                m.stamp = stamp;
+                m.hit = truth;
+                m.memory = truth ? h.memory : 0;
+            }
+        }
+    }
+    check(stale == 0, "an answer kept beside the region stamp is the map's answer", stale, kept);
+    check(kept > queries / 10, "the stamp keeps answers across changes elsewhere", kept, queries);
+    {  // the regions' count, deterministic: a home at +3 MiB, another across the 9/10 MiB edge; queries near and far
+        HomeIndex e;
+        const std::uint64_t b0 = 0x400000000ull;
+        e.insert(index_of(b0 + (3ull << 20) + 64, 256), b0 + (3ull << 20) + 64, 256);
+        e.insert(index_of(b0 + (10ull << 20) - 128, 512), b0 + (10ull << 20) - 128, 512);
+        check(e.region_empty(b0 + (5ull << 20), 64 << 10) && e.region_empty(b0, 2ull << 20), "no home in the regions: empty", 5, 0);
+        check(!e.region_empty(b0 + (3ull << 20) + 4096, 4096), "a region with a home is not empty, even away from the home", 3, 0);
+        check(!e.region_empty(b0 + (10ull << 20) + 256, 64), "both regions of a home across their edge count it", 10, 0);
+        check(!e.region_empty(b0 + (8ull << 20), 2ull << 20), "a range reaching into a region with a home", 8, 0);
+        e.erase(index_of(b0 + (3ull << 20) + 64, 256), b0 + (3ull << 20) + 64);
+        check(e.region_empty(b0 + (3ull << 20), 1ull << 20), "the region empty again once its home ended", 3, 1);
+    }
+    std::printf("gxvk_homes_test: region stamps: %llu queries, %llu answers kept, %llu stale, %llu answered by the regions' count\n",
+                static_cast<unsigned long long>(queries), static_cast<unsigned long long>(kept), static_cast<unsigned long long>(stale),
+                static_cast<unsigned long long>(empties));
+}
+
 void concurrent_test() {
     using gxvk_homes::HomeIndex;
     HomeIndex ix;
@@ -545,6 +630,7 @@ int main() {
         check(ix.retired() == 0, "freed once the reader left", ix.retired(), 0);
     }
     concurrent_test();
+    region_stamp_test();
     std::printf("gxvk_homes_test: %llu queries, the filter said maybe to %llu; %d failures\n", static_cast<unsigned long long>(queries),
                 static_cast<unsigned long long>(maybes), g_failures.load());
     return g_failures.load() ? 1 : 0;

@@ -160,6 +160,29 @@ public:
         return meets(va, bytes, &h) && (va < h.memory || va + bytes > h.memory + h.bytes);
     }
     std::size_t size() const { return map_.size(); }
+    // An answer for [va, va + bytes) kept beside this stamp is good while the stamp stands: the sum of the stamps of the
+    // 1 MiB regions the range spans (hashed into kRegions; each only grows, so the sum stands only while none of them
+    // moved), which only a home put into or taken out of one of those regions moves - unlike version(), which every
+    // home made or ended anywhere moves (~8 a flip). Ranges over kRegionMaxSpan regions take version(), flagged in the
+    // top bit so the two kinds never compare equal.
+    static constexpr std::uint32_t kRegionShift = 20, kRegionBits = 12, kRegions = 1u << kRegionBits, kRegionMaxSpan = 16;
+    // No home in any 1 MiB region [va, va + bytes) spans: true only where none is (a region's count - hashed, so a
+    // count shared with another region only says "maybe"). A vertex range far from the constant buffers' memory ends
+    // here: one or two loads of a 16 KiB table, where the page filter walks up to 63 hashed pages of a 2 MiB one.
+    bool region_empty(std::uint64_t va, std::uint64_t bytes) const {
+        const std::uint64_t first = va >> kRegionShift, last = (va + std::max<std::uint64_t>(bytes, 1) - 1) >> kRegionShift;
+        if (last - first >= kRegionMaxSpan) return false;
+        for (std::uint64_t r = first; r <= last; ++r)
+            if (region_occ_[region_slot(r)]) return false;
+        return true;
+    }
+    std::uint64_t region_stamp(std::uint64_t va, std::uint64_t bytes) const {
+        const std::uint64_t first = va >> kRegionShift, last = (va + std::max<std::uint64_t>(bytes, 1) - 1) >> kRegionShift;
+        if (last - first >= kRegionMaxSpan) return version_ | (1ull << 63);
+        std::uint64_t sum = 0;
+        for (std::uint64_t r = first; r <= last; ++r) sum += region_[region_slot(r)];
+        return sum & ~(1ull << 63);
+    }
     // Moves at every insert and erase: an answer kept beside it is good while it stands.
     std::uint64_t version() const { return version_; }
     // The retired lists no reader can hold any more, freed (a batch's end does it; the writer may call it any time
@@ -250,7 +273,17 @@ private:
         std::uint32_t index, bytes;
     };
     static std::uint32_t slot(std::uint64_t page) { return static_cast<std::uint32_t>((page * 0x9e3779b97f4a7c15ull) >> (64 - kBits)); }
+    static std::uint32_t region_slot(std::uint64_t region) { return static_cast<std::uint32_t>((region * 0x9e3779b97f4a7c15ull) >> (64 - kRegionBits)); }
+    std::uint64_t region_[kRegions] = {};
+    std::uint32_t region_occ_[kRegions] = {};
     void count(std::uint64_t memory, std::uint32_t bytes, int d) {
+        // Every region the home spans moves its stamp (region_stamp): an answer kept for a range stands while no home
+        // was put into or taken out of the regions it spans.
+        for (std::uint64_t r = memory >> kRegionShift; r <= (memory + std::max<std::uint32_t>(bytes, 1) - 1) >> kRegionShift; ++r) {
+            ++region_[region_slot(r)];
+            std::uint32_t& o = region_occ_[region_slot(r)];
+            o = d > 0 ? o + 1 : (o ? o - 1 : 0);
+        }
         for (std::uint64_t p = memory >> 12; p <= (memory + std::max<std::uint32_t>(bytes, 1) - 1) >> 12; ++p) {
             std::uint16_t& c = filter_[slot(p)];
             if (c == 0xffff) continue;  // saturated: stays so
