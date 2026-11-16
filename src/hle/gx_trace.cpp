@@ -5068,7 +5068,7 @@ Why stage(ScaleformDraw& d, int k, std::uint64_t obj, std::uint64_t layout, GxSt
             std::memcpy(s.obj_tex + 32 * t, w, 32);
             s.obj_tex_set |= 1ull << t;
             // A plane Scaleform made (Texture::Initialize) by its view's id while the T# is the one it was made with;
-            // others (a plane over a GX resource's memory, another T#) by their words.
+            // a T# over a live GX texture (the game's own) by the id its first binding made; others by their words.
             const std::uint64_t base = (static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xff) << 32)) << 8;
             s.obj_tex_id[t] = gx_scaleform_view_id(base, w);
             (s.obj_tex_id[t] ? g_tex_by_id : g_tex_by_words).fetch_add(1, std::memory_order_relaxed);
@@ -8481,7 +8481,8 @@ void report_scaleform() {
         for (int k = 0; k < sf_obj::kWhys; ++k)
             if (const std::uint64_t n = sf_obj::g_why[k].load()) appendf(why, " %s %llu;", sf_obj::kWhyName[k], static_cast<ull>(n));
         host_log("gx-scaleform: by identity (S7.4, BBHOST_SF_OBJECTS=%d):%s taken by the CP %llu (uniform blocks placed %llu, not %llu; "
-                 "no record in the map %llu); textures by their plane's id %llu, by their words %llu; colour targets by generation %llu, "
+                 "no record in the map %llu); textures by an id %llu (a plane's or a GX texture's), by their words %llu; "
+                 "colour targets by generation %llu, "
                  "not %llu; depth-stencil by generation %llu, not %llu", objects, why.empty() ? " none;" : why.c_str(),
                  static_cast<ull>(sf_obj::g_taken.load()), static_cast<ull>(sf_obj::g_placed.load()), static_cast<ull>(sf_obj::g_place_failed.load()),
                  static_cast<ull>(sf_obj::g_unmatched.load()), static_cast<ull>(sf_obj::g_tex_by_id.load()),
