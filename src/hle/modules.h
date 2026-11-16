@@ -92,6 +92,10 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
 void hle_gnm_explain_table(std::uint64_t va, std::size_t bytes);
 void hle_gnm_cp_drain();
 std::uint64_t hle_gnm_cp_backlog();
+// BBHOST_FLIP_TIMELINE=2 (hle/gnm.cpp): the game's main loop let a frame go (engine/frame_rate.cpp), and
+// the game read the pad - each frame's latency on the flip timeline. Nothing without it.
+void hle_gnm_tl_main_frame();
+void hle_gnm_tl_pad_read();
 // The game's flips (sceGnmSubmitAndFlip) so far: the next one is `stall:`'s
 // "flip #N" with this N.
 std::uint64_t hle_gnm_flip_calls();

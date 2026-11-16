@@ -2353,6 +2353,7 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
         host_gpu_recorder_paced(steady_recorder_rest ? waited_ns : rest_ns, cap_fps, loading_screen_up());
         g_fast_target = false;
         host_fps_frame_start();  // the FPS counter: the frame starts as the limiter lets it go (host/window.h)
+        hle_gnm_tl_main_frame();  // BBHOST_FLIP_TIMELINE=2: when each frame began (hle/gnm.cpp)
         if (converted) each_frame(f);
         if (g_frames.fetch_add(1, std::memory_order_relaxed) == 0) {
             host_log("frame source: SprjFlipper::Update is ours (0x%llx, %s); the guest's no longer runs",

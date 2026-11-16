@@ -785,6 +785,20 @@ held every frame two refreshes behind (`BBHOST_PRESENT_ON_ARRIVAL=0` brings that
 back, to compare). Every 300 flips the log's `pacing:` line says how late the
 clock's ticks woke and how long flips took from queued to shown and to
 completed.
+After a load the game can come back with its frames ready just after the tick
+its wait for a flip would have met: the wait then never blocks, and its frames
+follow its own timing instead of the display's, unevenly against the refresh
+(at 30 it then hands over its whole frame just before each flip, which the
+command processor records 8-12 ms later). The flip keeper puts it back on the
+tick: once the game has asked for its flip late three frames in a row at its
+pace, one flip completes a tick or a few later, at most once in 300 ticks.
+`BBHOST_FLIP_KEEPER=1` (the default) runs it at 60 on a 60 Hz display, `=2` at
+every cap that is the display's rate or a half or a third of it (30 on a 60 or
+90 Hz display, 40 on a 40 Hz one), and `=0` turns it off.
+`BBHOST_FLIP_TIMELINE=1` logs each flip's timeline: when the game called it
+against the clock, how much of its frame came just before, and when the command
+processor had it. `=2` adds each frame's latency: when its submissions came, when
+the game's main loop began it and last read the pad, and when the GPU had run it.
 A flip completes - and what the frame used goes back to the game - only once
 the GPU has rendered that frame: on the console a flip is the GPU reaching it,
 and the game writes the next frames' data over what a completed frame read. A

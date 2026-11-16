@@ -1089,6 +1089,10 @@ std::uint64_t host_gpu_draw_mark();
 // and how many have (~0 with no GPU to wait for).
 std::uint64_t host_gpu_work_needs();
 std::uint64_t host_gpu_submissions_completed();
+// host_gpu_wait_completed (below) without landing the labels it reaches: a diagnostic's
+// (BBHOST_FLIP_TIMELINE=2 times each frame's GPU completion without moving
+// when the game sees its labels). False without a timeline semaphore.
+bool host_gpu_wait_completed_quiet(std::uint64_t need, std::uint64_t timeout_ns);
 // The GPU's PCI vendor (0x10de NVIDIA, 0x1002 AMD, 0x8086 Intel); 0 before the device is made.
 std::uint32_t host_gpu_vendor_id();
 // Sleeps until `need` submissions have finished (the timeline semaphore) or

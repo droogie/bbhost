@@ -1725,6 +1725,7 @@ float wheel_zoom(float notches) {
 }
 
 GUEST_ABI int hle_pad_read(int handle, std::uint8_t* st) {
+    hle_gnm_tl_pad_read();  // BBHOST_FLIP_TIMELINE=2: when the game read its input (hle/gnm.cpp)
     if (!st || handle != 1) {
         return static_cast<int>(0x80920002u);  // SCE_PAD_ERROR_INVALID_HANDLE
     }

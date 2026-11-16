@@ -14834,6 +14834,16 @@ std::uint64_t host_gpu_submissions_completed() {
 void* host_gpu_timeline() { return g_timeline_on.load(std::memory_order_acquire) ? g.timeline : VK_NULL_HANDLE; }
 void* host_gpu_present_timeline() { return g_timeline_on.load(std::memory_order_acquire) ? g.present_timeline : VK_NULL_HANDLE; }
 std::uint32_t host_gpu_vendor_id() { return g.vendor_id; }
+bool host_gpu_wait_completed_quiet(std::uint64_t need, std::uint64_t timeout_ns) {
+    if (!g_timeline_on.load(std::memory_order_acquire)) return false;
+    if (g_device_lost.load(std::memory_order_relaxed)) return true;
+    VkSemaphoreWaitInfo wi{};
+    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    wi.semaphoreCount = 1;
+    wi.pSemaphores = &g.timeline;
+    wi.pValues = &need;
+    return vkWaitSemaphores(g.device, &wi, timeout_ns) == VK_SUCCESS;
+}
 void host_gpu_present_reads_locked(std::uint64_t target) {
     if (!g.slot_count) return;
     Gpu::Slot& sl = g.slots[g.slot];

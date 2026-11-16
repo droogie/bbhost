@@ -124,6 +124,7 @@ GpuLabelCounts host_gpu_label_counts() { return {}; }
 void* host_gpu_timeline() { return nullptr; }
 void* host_gpu_present_timeline() { return nullptr; }
 void host_gpu_present_reads_locked(std::uint64_t) {}
+bool host_gpu_wait_completed_quiet(std::uint64_t, std::uint64_t) { return false; }
 void host_gpu_note_shader_created(int, const std::uint8_t*, std::size_t, std::uint64_t) {}
 
 void host_gpu_shadow_cp_write(std::uint64_t, std::size_t) {}
