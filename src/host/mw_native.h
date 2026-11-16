@@ -12,11 +12,14 @@
 // it through GX's records path.
 //
 // The switches, read once:
-//   BBHOST_YEBIS_OBJECTS  0 today's path (the default until its gate), 1 YEBIS's
-//                         draws by identity, 2 compare (both drawn, compared)
+//   BBHOST_YEBIS_OBJECTS  1 YEBIS's draws by identity (the default since its
+//                         gate), 0 the path before it (kept for one release),
+//                         2 compare (both drawn, compared)
 //   BBHOST_PPFX_OBJECTS   0/1/2 the same for the frame's colour and depth PPFX
 //                         hands YEBIS (YEBIS's wrappers of GX textures: their
-//                         views named by the GX resource's generation)
+//                         views named by the GX resource's generation); unset,
+//                         it follows BBHOST_YEBIS_OBJECTS, so
+//                         BBHOST_YEBIS_OBJECTS=0 alone gives the path before
 #pragma once
 
 #include <cstdint>
@@ -24,19 +27,19 @@
 
 namespace mw_native {
 
-inline int env_mode(const char* name) {
-    const char* e = std::getenv(name);
-    if (!e || !*e) return 0;
-    const int v = std::atoi(e);
-    return v < 0 || v > 2 ? 0 : v;
+// A switch's mode: 0, 1 or 2 as set; unset, empty or anything else, its default.
+inline int mode_of(const char* value, int fallback) {
+    if (!value || !*value || value[1] || value[0] < '0' || value[0] > '2') return fallback;
+    return value[0] - '0';
 }
+inline int env_mode(const char* name, int fallback) { return mode_of(std::getenv(name), fallback); }
 
 inline int yebis_objects() {
-    static const int mode = env_mode("BBHOST_YEBIS_OBJECTS");
+    static const int mode = env_mode("BBHOST_YEBIS_OBJECTS", 1);
     return mode;
 }
 inline int ppfx_objects() {
-    static const int mode = env_mode("BBHOST_PPFX_OBJECTS");
+    static const int mode = env_mode("BBHOST_PPFX_OBJECTS", yebis_objects());
     return mode;
 }
 

@@ -1158,6 +1158,10 @@ if(UNIX)
   add_executable(gnm_usage_test tests/gnm_usage_test.cpp)
   target_include_directories(gnm_usage_test PRIVATE src)
   add_test(NAME gnm_usage_test COMMAND gnm_usage_test)
+  # Stage 7's switches and their defaults (host/mw_native.h).
+  add_executable(mw_native_test tests/mw_native_test.cpp)
+  target_include_directories(mw_native_test PRIVATE src)
+  add_test(NAME mw_native_test COMMAND mw_native_test)
   # The bottleneck meter's verdict (host/bottleneck.h).
   add_executable(bottleneck_test tests/bottleneck_test.cpp)
   target_include_directories(bottleneck_test PRIVATE src)

@@ -488,24 +488,25 @@ path at all:
   level the offset now scales with the picture's height over 1080, which
   keeps the 1080-line look at every Resolution; with an upscaler the height
   is the picture's, the one YEBIS works at.
-  With `BBHOST_YEBIS_OBJECTS=1` a YEBIS draw is drawn from YEBIS's own
-  objects, as GX's draws are: its shaders' resource tables in GX's form, the
-  views it bound by their ids, its targets by their resources' generations,
-  and the constant and vertex buffers it bound as the bytes its Map calls
-  wrote, which YEBIS keeps until the draw has run - nothing of it is looked
-  up by address. Its vertex and index bytes are copied once, by their
-  contents, into a buffer of their own (YEBIS's full-screen geometry is the
-  same few hundred bytes at every draw), not at each draw - from the second
-  frame they are seen in, so bytes rewritten every frame keep the per-draw
-  copy and never fill that buffer. A draw it cannot
-  express that way keeps the path above,
-  counted by reason in the exit report's `yebis: by identity` line. `=2`
+  A YEBIS draw is drawn from YEBIS's own objects, as GX's draws are: its
+  shaders' resource tables in GX's form, the views it bound by their ids,
+  its targets by their resources' generations, and the constant and vertex
+  buffers it bound as the bytes its Map calls wrote, which YEBIS keeps until
+  the draw has run - nothing of it is looked up by address. Its vertex and
+  index bytes are copied once, by their contents, into a buffer of their own
+  (YEBIS's full-screen geometry is the same few hundred bytes at every
+  draw), not at each draw - from the second frame they are seen in, so bytes
+  rewritten every frame keep the per-draw copy and never fill that buffer. A
+  draw it cannot express that way keeps the path above, counted by reason in
+  the exit report's `yebis: by identity` line. `BBHOST_YEBIS_OBJECTS=2`
   draws each YEBIS draw both ways from the same contents of its targets and
   compares the pixels, the targets and the bound images and samplers (the
-  `yebis:   compared` line); the picture stays the first path's.
-  `BBHOST_PPFX_OBJECTS=1` also names the frame's colour and depth that the
-  game hands YEBIS by their GX resources, so the passes that read the scene
-  bind GX's own views of it. Both are off until they are measured.
+  `yebis:   compared` line); the picture stays the first path's. The frame's
+  colour and depth that the game hands YEBIS are named by their GX resources
+  too, so the passes that read the scene bind GX's own views of it
+  (`BBHOST_PPFX_OBJECTS`, which follows `BBHOST_YEBIS_OBJECTS` unless set).
+  `BBHOST_YEBIS_OBJECTS=0` draws YEBIS the way before this for one more
+  release.
 - Scaleform, the menu renderer: its draws are taken from its hardware
   abstraction layer.
 - Depth snapshots, the on-screen overlay and FSR 1 upscaling are bbhost's
