@@ -87,6 +87,12 @@ struct Home {
     std::uint32_t pend_at = 0;      // ... the newest one's place in the pending list, valid in pend_epoch's batch
     std::uint64_t pend_epoch = 0;
     std::uint8_t* mirror = nullptr;  // compare: what the home holds at this point of the walk
+    // Something may have written it since its fill - a copy put into it, a capture to settle, a binding by address for
+    // a GPU access that may write (homes_holding_locked's callers but a read's) - so its bytes may not be its memory's.
+    // A home with none holds what its memory does (the fill took them; the CPU's maps and a GPU access across its edge
+    // end it first), so a read of guest memory across its edge reads it as the home would (homes_read_locked).
+    // Relaxed: the command processor's, and a pool thread's binding by address (pool_holding).
+    std::atomic<bool> differs{false};
     // Settled homes (BBHOST_GXVK_HOMES_FLUSH=cpu, host/gxvk_homes_settle.h): the newest copy-back's capture until the CPU
     // copies it in, and what in flight reads or writes the home's own bytes. While its capture is set the home counts a
     // copy pending (`pending`): stage 4b's pool, which reads no capture, draws it in order.
@@ -267,16 +273,28 @@ bool ix_meets(std::uint64_t va, std::uint64_t bytes, HomeIndex::Hit* out) {
 // and asks the index as the fork left it.
 thread_local RangeMemo t_range;
 void drain_locked();
-// The first home meeting [va, va + bytes), as ix_meets answers (the one holding va, else the first starting inside it).
-bool meets_kept(std::uint64_t va, std::uint64_t bytes, HomeIndex::Hit* out) {
-    if (run_part()) return ix_meets(va, bytes, out);
-    if (t_range.known(va, bytes, g_ix.version(), g_ev_n.load(std::memory_order_acquire))) return t_range.meets(va, bytes, out);
+// The first home meeting [va, va + bytes), as ix_meets answers (the one holding va, else the first starting inside it);
+// `whole`: the memo holds every home meeting the range (RangeMemo::across can answer it). The index's homes are
+// collected straight into the memo.
+bool meets_kept(std::uint64_t va, std::uint64_t bytes, HomeIndex::Hit* out, bool* whole = nullptr) {
+    if (run_part()) {
+        if (whole) *whole = false;
+        return ix_meets(va, bytes, out);
+    }
+    if (t_range.known(va, bytes, g_ix.version(), g_ev_n.load(std::memory_order_acquire))) {
+        if (whole) *whole = true;
+        return t_range.meets(va, bytes, out);
+    }
     drain_locked();
-    HomeIndex::Hit hits[RangeMemo::kMost];
     std::uint64_t upto = 0;
-    const int n = g_ix.collect(va, bytes, hits, RangeMemo::kMost, &upto);
-    if (n < 0) return ix_meets(va, bytes, out);  // (a range past the pages' reach)
-    t_range.note(va, upto - va, g_ix.version(), g_ev_seen, hits, n);  // (after the drain: the index holds every event to g_ev_seen)
+    const int n = g_ix.collect(va, bytes, t_range.hit, RangeMemo::kMost, &upto);
+    if (n < 0) {  // (a range past the pages' reach)
+        t_range.clear();
+        if (whole) *whole = false;
+        return ix_meets(va, bytes, out);
+    }
+    t_range.set(va, upto - va, g_ix.version(), g_ev_seen, n);  // (after the drain: the index holds every event to g_ev_seen)
+    if (whole) *whole = upto == va + bytes;
     return t_range.meets(va, bytes, out);  // (the first of them: in address order, the range's first whatever `upto`)
 }
 
@@ -355,6 +373,7 @@ void recycle(std::uint32_t index) {
     delete[] e->mirror;
     e->mirror = nullptr;
     e->settle.reset();
+    e->differs.store(false, std::memory_order_relaxed);
     e->filled.store(false, std::memory_order_relaxed);  // (made again, it is published by its word's release)
     e->pending.store(0, std::memory_order_relaxed);
     e->end_queued = false;
@@ -949,6 +968,7 @@ bool pool_holding(std::uint64_t va, std::uint64_t bytes, Located* out, VkDeviceA
     const VkDeviceAddress at = e->address + (va - e->memory);
     if (e->word.load(std::memory_order_acquire) != w) return stop(kRunStopOrder);  // (ended, or taken back and made again, meanwhile)
     t_run_draw->list->note_home(addr_note(h.index, gen_of(w)));
+    if (out || address) e->differs.store(true, std::memory_order_relaxed);  // (what the draw does with it is not known here)
     if (out) *out = loc;
     if (address) *address = at;
     g_bound_addr.fetch_add(1, std::memory_order_relaxed);
@@ -960,7 +980,7 @@ bool pool_holding(std::uint64_t va, std::uint64_t bytes, Located* out, VkDeviceA
 }
 }  // namespace
 
-bool homes_holding_locked(std::uint64_t va, std::uint64_t bytes, Located* out, VkDeviceAddress* address) {
+bool homes_holding_locked(std::uint64_t va, std::uint64_t bytes, Located* out, VkDeviceAddress* address, bool reads) {
     if (!gxvk_homes::made_on() || !bytes) return false;
     if (pool_draw()) return pool_holding(va, bytes, out, address);
     HomeIndex::Hit h;
@@ -983,6 +1003,7 @@ bool homes_holding_locked(std::uint64_t va, std::uint64_t bytes, Located* out, V
         return true;
     }
     if (pending_of(*e)) bump(g_addr_pending);  // (a copy into it pending: the callers that bind ask the copies first - counted)
+    if ((out || address) && !reads) e->differs.store(true, std::memory_order_relaxed);
     if (out) *out = {e->buffer, e->offset + (va - e->memory), class_bytes(e->cls) - (va - e->memory)};
     if (address) *address = e->address + (va - e->memory);
     if ((out || address) && settle_on()) e->settle.stamp_read(g.flushes);
@@ -1009,6 +1030,27 @@ bool homes_straddle_locked(std::uint64_t va, std::uint64_t bytes) {
         return r == HomeIndex::kReadUnsure || (r == HomeIndex::kReadMeets && (va < h.memory || va + bytes > h.memory + h.bytes));
     }
     return meets_kept(va, bytes, &h) && (va < h.memory || va + bytes > h.memory + h.bytes);
+}
+
+int homes_read_locked(std::uint64_t va, std::uint64_t bytes, Located* out) {
+    if (!g_bind.load(std::memory_order_relaxed) || !bytes) return kHomesNone;
+    if (pool_draw() || run_part()) {  // (their lookups keep no memo: holding, else any straddle)
+        if (homes_holding_locked(va, bytes, out, nullptr, true)) return kHomesInside;
+        return homes_straddle_locked(va, bytes) ? kHomesAcrossDiffers : kHomesNone;
+    }
+    HomeIndex::Hit h;
+    bool whole = false;
+    if (!meets_kept(va, bytes, &h, &whole)) return kHomesNone;
+    if (va >= h.memory && va + bytes <= h.memory + h.bytes)  // (inside it: bound as homes_holding_locked binds - asked again, a memo hit)
+        return homes_holding_locked(va, bytes, out, nullptr, true) ? kHomesInside : kHomesNone;
+    // (More homes meet it than the memo keeps: as any straddle.)
+    if (!whole) return kHomesAcrossDiffers;
+    return t_range.across(va, bytes, [](const HomeIndex::Hit& m) {
+               const Home* const e = home_at(m.index);
+               return !e || e->differs.load(std::memory_order_relaxed);
+           }) == 2
+               ? kHomesAcrossDiffers
+               : kHomesAcrossSame;
 }
 
 void homes_sync_locked(std::uint64_t va, std::uint64_t bytes, int why) {
@@ -1167,6 +1209,7 @@ int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, V
     }
     unsettle_locked(index, *e);  // (a settled home's capture goes first, on the GPU: this copy is newer)
     if (e->mirror && src_map) std::memcpy(e->mirror + (dst - e->memory), src_map, bytes);
+    e->differs.store(true, std::memory_order_relaxed);
     bump(g_copies_in);
     // Into the transfer batch open now (where the homes' copies defer: the caller's `into_open_batch`), at this point of
     // the stream, as a copy-back the copy versions refuse there goes - a home with no copy pending, whose older copy
@@ -1210,6 +1253,7 @@ int homes_settle_in_locked(std::uint64_t dst, std::uint64_t bytes, std::uint32_t
     if (!ready_for_copy(*e, dst, bytes)) return kHomeCopyNotHome;  // (a whole copy-back: a new home counts as filled)
     if (e->mirror) std::memcpy(e->mirror, cb_capture::bytes_at(at), bytes);
     if (!e->settle.settling()) pending_add(*e, 1);
+    e->differs.store(true, std::memory_order_relaxed);
     e->settle.set(at, piece, static_cast<std::uint32_t>(bytes));
     g_settle.add(index, e->settle);
     cb_capture::bound(piece, g.flushes);  // (its piece held through this submission: the settle comes no later)

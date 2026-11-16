@@ -1203,6 +1203,12 @@ Located locate(std::uint64_t va, std::uint64_t bytes = 1);
 // past a lookup is good only while this has not moved: after, its buffer may
 // be one that is freed (the renderer's lock held).
 std::uint64_t imports_retired_locked();
+// locate() for a range only read (a vertex record) with the homes' answer for it (homes_read_locked; kHomesUnknown: asked
+// here; kHomesInside is the caller's own binding): across the edge of homes that hold their memory's bytes the guest's
+// bytes are read as they stand and the homes go on (counted); across one that may differ it is copied back and ended
+// first, as locate() does any.
+Located locate_read(std::uint64_t va, std::uint64_t bytes, int homes);
+extern std::atomic<std::uint64_t> g_reads_across_kept;  // reads across homes kept (render's vertex records line)
 // The import of direct-memory chunk `chunk` holding [in, in + bytes) (offsets
 // in the chunk), made now when that lies in the chunk's GPU-visible span;
 // nullptr when it does not, or the import failed.
@@ -1336,7 +1342,8 @@ bool twin_candidate_holds(std::uint64_t va, std::uint64_t bytes);  // a twin hol
 bool twin_holds_live_locked(std::uint64_t va, std::uint64_t bytes);  // inside a live twin: its stores leave guest memory as it was
 // Stage 4b.3a(i): the live twin holding [va, +bytes) whole, its place in `out` - none made, none let go.
 bool twin_live_holding_locked(std::uint64_t va, std::uint64_t bytes, Located& out);
-bool twin_candidate_straddles(std::uint64_t va, std::uint64_t bytes);  // runs across a candidate's edge
+// Runs across a candidate's edge - or a home's (`homes`: asked too; false, the caller asked them itself).
+bool twin_candidate_straddles(std::uint64_t va, std::uint64_t bytes, bool homes = true);
 void twin_note_import_near_locked(std::uint64_t va, std::uint64_t bytes, const char* site);  // logs a few imports over a candidate's kind
 // A GPU copy (a copy token, a copy version) about to write [dst, dst + bytes):
 // with BBHOST_GX_TWINS=2 the GX buffer it lies in becomes a candidate.
@@ -2832,11 +2839,19 @@ int homes_bind_locked(std::uint32_t handle, std::uint64_t base, std::uint64_t by
 // copy into it pending in this pass.
 bool homes_splice_ok(std::uint32_t handle);
 // By address (no handle): [va, +bytes) inside a live home - `out` the home (filled first), `address` its device
-// address. With =compare, false (today's path is bound).
-bool homes_holding_locked(std::uint64_t va, std::uint64_t bytes, Located* out, VkDeviceAddress* address = nullptr);
+// address. With =compare, false (today's path is bound). `reads`: the caller only reads what it binds (else the home
+// counts as written: homes_read_locked).
+bool homes_holding_locked(std::uint64_t va, std::uint64_t bytes, Located* out, VkDeviceAddress* address = nullptr, bool reads = false);
 // [va, +bytes) meets a live home (its guest bytes stale: no CPU copy of them), or runs across one's edge.
 bool homes_meet_locked(std::uint64_t va, std::uint64_t bytes);
 bool homes_straddle_locked(std::uint64_t va, std::uint64_t bytes);
+// The homes for a read of [va, +bytes) (a vertex record): kHomesNone (none meets it), kHomesInside (one holds it whole:
+// `out` the home, as homes_holding_locked binds it for a read), kHomesAcrossSame (it runs across the edge of homes that
+// hold their memory's bytes - nothing written into them since their fill: guest memory there reads as they would),
+// kHomesAcrossDiffers (across one whose bytes may differ, or one it cannot tell). One lookup (the homes' range memo)
+// for what locate() asked three times.
+enum HomesRead : int { kHomesNone = 0, kHomesInside, kHomesAcrossSame, kHomesAcrossDiffers, kHomesUnknown };
+int homes_read_locked(std::uint64_t va, std::uint64_t bytes, Located* out);
 // The live homes meeting [va, +bytes) copied back to their memory at this point of the stream (a page-table walk,
 // `why` 0; a range across an edge, 1; a CPU read, 2): they stay the homes.
 void homes_sync_locked(std::uint64_t va, std::uint64_t bytes, int why);

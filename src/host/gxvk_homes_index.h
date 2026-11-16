@@ -607,16 +607,45 @@ struct RangeMemo {
         }
         return false;
     }
+    // Whether [va, va + bytes) - a range known() puts inside this one - runs across a home's edge: 0 no (no home meets
+    // it, or one holds it whole), 1 across homes whose bytes are their memory's (`differs` false for each: nothing
+    // copied into them since their fill), 2 across one whose bytes differ - a read of the memory there would miss them.
+    template <class Differs>
+    int across(std::uint64_t va, std::uint64_t bytes, Differs differs) const {
+        int r = 0;
+        for (int k = 0; k < n; ++k) {
+            const HomeIndex::Hit& h = hit[k];
+            if (h.memory + h.bytes <= va) continue;
+            if (h.memory >= va + bytes) break;
+            if (va >= h.memory && va + bytes <= h.memory + h.bytes) return 0;  // (inside it: the home itself is read)
+            if (differs(h)) return 2;
+            r = 1;
+        }
+        return r;
+    }
     // `count` homes in `h`: every home meeting [va, va + bytes) (collect's answer, to its `upto`); a count collect could
     // not give keeps nothing.
     void note(std::uint64_t va, std::uint64_t bytes, std::uint64_t index_version, std::uint64_t events_in, const HomeIndex::Hit* h, int count) {
         if (va + bytes < va || count < 0 || count > kMost) return;
+        for (int k = 0; k < count; ++k) hit[k] = h[k];
+        set(va, bytes, index_version, events_in, count);
+    }
+    // As note(), with collect's answer already in hit[0, count) (collected straight into it: no copy, no array to clear).
+    void set(std::uint64_t va, std::uint64_t bytes, std::uint64_t index_version, std::uint64_t events_in, int count) {
+        if (va + bytes < va || count < 0 || count > kMost) {
+            clear();
+            return;
+        }
         lo = va;
         hi = va + bytes;
         version = index_version;
         events = events_in;
         n = count;
-        for (int k = 0; k < count; ++k) hit[k] = h[k];
+    }
+    void clear() {
+        lo = 1;
+        hi = 0;
+        n = 0;
     }
 };
 

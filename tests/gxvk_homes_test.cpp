@@ -323,6 +323,18 @@ void range_memo_test() {
         if (k < 7) return (last_end - 2048 + r() % 4096) & ~0xfull;
         return base + ((r() % (16ull << 20)) & ~0xfull);
     };
+    // A quarter of the homes hold bytes other than their memory's (a copy into them since their fill): across()'s model.
+    const auto differs = [](const HomeIndex::Hit& h) { return (index_of(h.memory, h.bytes) & 3) == 0; };
+    const auto across_live = [&](std::uint64_t va, std::uint64_t bytes) {
+        int r = 0;
+        for (const auto& l : live) {
+            if (!(l.first < va + bytes && va < l.first + l.second)) continue;
+            if (va >= l.first && va + bytes <= l.first + l.second) return 0;
+            if (r < 2) r = differs(HomeIndex::Hit{index_of(l.first, l.second), l.first, l.second}) ? 2 : 1;
+        }
+        return r;
+    };
+    std::uint64_t across_checked = 0, across_by[3] = {};
     const auto first_live = [&](std::uint64_t va, std::uint64_t bytes, std::uint64_t* m, std::uint32_t* b) {
         bool any = false;
         for (const auto& l : live) {
@@ -376,6 +388,10 @@ void range_memo_test() {
                 const bool w = ix.meets(va, bytes, &want);
                 if (g) ++kept_meeting;
                 if (g != w || (g && (got.index != want.index || got.memory != want.memory || got.bytes != want.bytes))) ++stale;
+                const int a = memo.across(va, bytes, differs);
+                ++across_checked;
+                ++across_by[a];
+                if (a != across_live(va, bytes)) ++stale;
             } else {
                 drain();
                 HomeIndex::Hit hits[RangeMemo::kMost];
@@ -401,6 +417,12 @@ void range_memo_test() {
                     HomeIndex::Hit h;
                     const bool fl = first_live(va, bytes, &fm, &fb);
                     if (memo.meets(va, bytes, &h) != fl || (fl && (h.memory != fm || h.bytes != fb))) ++stale;
+                    if (upto == va + bytes) {  // (the memo holds the whole range: across() answers it)
+                        const int a = memo.across(va, bytes, differs);
+                        ++across_checked;
+                        ++across_by[a];
+                        if (a != across_live(va, bytes)) ++stale;
+                    }
                 }
             }
         }
@@ -409,6 +431,8 @@ void range_memo_test() {
     check(wrong_collect == 0, "collect: the live homes meeting the range, in order, up to the first past the memo's room", wrong_collect, collected);
     check(kept > queries / 8 && kept_meeting > queries / 100, "the memo answers a vertex record's later lookups, those meeting a home too", kept, kept_meeting);
     check(over > 0, "some ranges met more homes than the memo keeps", over, 0);
+    check(across_by[1] > 100 && across_by[2] > 100, "across(): ranges across homes holding their memory's bytes and across others", across_by[1],
+          across_by[2]);
     {  // deterministic: a home made inside the memo's range by an event (not drained yet) or by the command processor
         HomeIndex e;
         RangeMemo m;
@@ -448,11 +472,20 @@ void range_memo_test() {
         check(e.collect(b0 + 16384 + 1024 + 64, 64, hs, RangeMemo::kMost, &up) == 0 && e.collect(b0 + 16384, 1024, hs, RangeMemo::kMost, &up) == 0,
               "deterministic: collect - a range at a home's end or up to its start meets none", 11, 0);
         check(m.meets(b0 + 24576, 16, &h) && h.memory == b0 + 24576 - 32 && h.bytes == 96, "deterministic: inside the second (its second page): it", 9, 0);
+        // across(): the first home differs, the second holds its memory's bytes.
+        const auto first_differs = [&](const HomeIndex::Hit& x) { return x.memory == b0 + 16384 + 1024; };
+        check(m.across(b0 + 16384, 512, first_differs) == 0 && m.across(b0 + 16384 + 1024 + 8, 16, first_differs) == 0 &&
+                  m.across(b0 + 16384 + 1000, 64, first_differs) == 2 && m.across(b0 + 24576 - 64, 64, first_differs) == 1 &&
+                  m.across(b0 + 16384 + 1000, 8192, first_differs) == 2 && m.across(b0 + 16384 + 2048, 8192, first_differs) == 1,
+              "deterministic: across() - none, inside one, across the one that differs, across the other, across both", 12, 0);
     }
     std::printf("gxvk_homes_test: range memo: %llu lookups, %llu answered by the memo (%llu meeting a home), %llu stale; %llu collected "
-                "exactly, %llu over the memo's room\n",
+                "exactly, %llu over the memo's room; across() %llu checked (none %llu, homes holding their memory's bytes %llu, "
+                "others %llu)\n",
                 static_cast<unsigned long long>(queries), static_cast<unsigned long long>(kept), static_cast<unsigned long long>(kept_meeting),
-                static_cast<unsigned long long>(stale), static_cast<unsigned long long>(collected), static_cast<unsigned long long>(over));
+                static_cast<unsigned long long>(stale), static_cast<unsigned long long>(collected), static_cast<unsigned long long>(over),
+                static_cast<unsigned long long>(across_checked), static_cast<unsigned long long>(across_by[0]),
+                static_cast<unsigned long long>(across_by[1]), static_cast<unsigned long long>(across_by[2]));
 }
 
 // Settled homes (host/gxvk_homes_settle.h, BBHOST_GXVK_HOMES_FLUSH=cpu) against a GPU that runs the submissions behind

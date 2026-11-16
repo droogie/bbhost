@@ -774,6 +774,9 @@ std::atomic<std::uint64_t> g_vertex_staged_records{0};  // plan_vertex_input: re
 // plan_vertex_input: records in host memory whose extent stopped at the end of
 // their GX buffer, and of those the ones the mirrors then kept (BBHOST_VERTEX_CLAMP).
 std::atomic<std::uint64_t> g_vertex_records_clamped{0}, g_vertex_clamped_mirrored{0};
+// plan_vertex_input: records read up to the draw's last vertex, short of a twin or of a home whose bytes may differ from
+// its memory's that their extent runs on into.
+std::atomic<std::uint64_t> g_vertex_records_cut{0};
 const bool g_vertex_clamp = [] {
     const char* e = std::getenv("BBHOST_VERTEX_CLAMP");
     return !(e && e[0] == '0');
@@ -15594,11 +15597,14 @@ void render_report() {
                  static_cast<unsigned long long>(g_vertex_tables_with_input.load()), static_cast<unsigned long long>(g_vertex_tables_read.load()));
         host_log("render: vertex records the buffer shadow keeps in host memory, copied into device memory for their draw %llu; "
                  "records the game rewrites, copied as their draw recorded %llu; records whose V# runs past their GX buffer, stopped at "
-                 "its end %llu (mirrored then %llu)%s",
+                 "its end %llu (mirrored then %llu)%s; records running on into a twin or a constant buffer's home whose bytes may "
+                 "differ from its memory's, read up to the draw's last vertex %llu; reads across a home holding its memory's bytes, "
+                 "the home kept %llu",
                  static_cast<unsigned long long>(g_vertex_staged_records.load()),
                  static_cast<unsigned long long>(g_vertex_snapshot_records.load()),
                  static_cast<unsigned long long>(g_vertex_records_clamped.load()),
-                 static_cast<unsigned long long>(g_vertex_clamped_mirrored.load()), g_vertex_clamp ? "" : " (BBHOST_VERTEX_CLAMP=0)");
+                 static_cast<unsigned long long>(g_vertex_clamped_mirrored.load()), g_vertex_clamp ? "" : " (BBHOST_VERTEX_CLAMP=0)",
+                 static_cast<unsigned long long>(g_vertex_records_cut.load()), static_cast<unsigned long long>(g_reads_across_kept.load()));
         host_log("render: draws without GX geometry with vertex input from their fetch shader's table %llu, fetch shader kept %llu; "
                  "vertex records read from the draw's window copy %llu",
                  static_cast<unsigned long long>(g_vertex_input_no_gx_draws.load()), static_cast<unsigned long long>(g_vertex_input_no_gx_kept.load()),
@@ -19885,14 +19891,24 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
                 // device-local twin (BBHOST_GX_TWINS=1) - a V# with more records
                 // than its buffer holds: the bytes the draw reads, when known,
                 // which stop short of it (else the twin is let go, or inside a
-                // pass its part is read from guest memory as it stands).
-                if (twins_on() && twin_candidate_straddles(va, need)) {
+                // pass its part is read from guest memory as it stands). So for
+                // a constant buffer's home whose bytes may differ from its
+                // memory's (else ended first); one that holds them is read
+                // there whole, the home kept, with no last vertex worked out -
+                // its indices read for every such draw were 0.05-0.09 ms of a
+                // Steam Deck's command processor a flip. The homes are asked
+                // once (homes_read_locked), for the straddle test and the
+                // binding both: three lookups a record before.
+                Located home;
+                const int homes = gxvk_homes::bind_on() ? homes_read_locked(va, need, &home) : kHomesNone;
+                if (homes == kHomesAcrossDiffers || twin_candidate_straddles(va, need, false)) {
                     if (std::int64_t last = 0; draw_last_vertex(last) && last >= 0) {
                         placed_need = std::min<std::uint64_t>(need, static_cast<std::uint64_t>(last) * stride + bytes);
+                        bump(g_vertex_records_cut);
                     }
                 }
                 const ImportFall fall(handle_result);
-                loc = locate(va, placed_need);
+                loc = homes == kHomesInside ? home : locate_read(va, placed_need, placed_need == need ? homes : kHomesUnknown);
             }
         }
         if (g_import_audit && !listed) audit_range(va, need, kUseMirror);

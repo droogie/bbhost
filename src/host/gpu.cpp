@@ -3865,6 +3865,11 @@ Located located_in(const GuestMapInfo& mi, std::uint64_t va, std::uint64_t bytes
 }
 }  // namespace
 
+std::atomic<std::uint64_t> g_reads_across_kept{0};
+namespace {
+extern std::atomic<int> g_twins;  // (BBHOST_GX_TWINS, below)
+}  // namespace
+
 Located locate(std::uint64_t va, std::uint64_t bytes) {
     // A constant buffer's device-local home (stage 4b.3c, host/gxvk_homes.h): made at the buffer's creation, so no
     // answer of the order (the census notes none). A range across a home's edge reads guest memory: the home copied
@@ -3874,11 +3879,30 @@ Located locate(std::uint64_t va, std::uint64_t bytes) {
         if (homes_holding_locked(va, bytes, &h)) return h;
         if (homes_straddle_locked(va, bytes)) homes_end_meeting_locked(va, bytes);
     }
-    // A GX buffer the GPU writes, kept as a device-local twin (BBHOST_GX_TWINS=1).
-    if (twins_on()) {
+    // A GX buffer the GPU writes, kept as a device-local twin (BBHOST_GX_TWINS=1) - none without it (twins_on() is the
+    // homes' too: their lookups are above).
+    if (g_twins.load(std::memory_order_relaxed)) {
         Located t;
         if (twin_locate_locked(va, bytes, t)) {
             gxvk_lists::note_order(gxvk_lists::kOrderTwin);  // stage 4's census (host/gxvk_lists.h)
+            return t;
+        }
+    }
+    return locate_guest(va, bytes);
+}
+
+Located locate_read(std::uint64_t va, std::uint64_t bytes, int homes) {
+    if (homes == kHomesUnknown) {
+        Located h;
+        homes = homes_read_locked(va, bytes, &h);
+        if (homes == kHomesInside) return h;
+    }
+    if (homes == kHomesAcrossDiffers) homes_end_meeting_locked(va, bytes);
+    else if (homes == kHomesAcrossSame) bump(g_reads_across_kept);
+    if (g_twins.load(std::memory_order_relaxed)) {
+        Located t;
+        if (twin_locate_locked(va, bytes, t)) {
+            gxvk_lists::note_order(gxvk_lists::kOrderTwin);
             return t;
         }
     }
@@ -12785,8 +12809,8 @@ bool twin_live_holding_locked(std::uint64_t va, std::uint64_t bytes, Located& ou
     return true;
 }
 
-bool twin_candidate_straddles(std::uint64_t va, std::uint64_t bytes) {
-    if (gxvk_homes::bind_on() && homes_straddle_locked(va, bytes)) return true;
+bool twin_candidate_straddles(std::uint64_t va, std::uint64_t bytes, bool homes) {
+    if (homes && gxvk_homes::bind_on() && homes_straddle_locked(va, bytes)) return true;
     if (!g_twins || !bytes || !g_twin_cand_n.load(std::memory_order_relaxed)) return false;
     if (g_twins.load(std::memory_order_relaxed) == 3 && (twin_filter_misses_locked(va, bytes) || !twin_armed_meets_locked(va, bytes)))
         return false;  // (callers hold g.mu)
