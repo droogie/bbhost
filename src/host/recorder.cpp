@@ -52,6 +52,7 @@
 #include "host/list_resolve.h"
 #include "host/recorder_rest.h"
 #include "host/stream_ops.h"
+#include "host/stream_words.h"
 
 #include <algorithm>
 #include "core/futex.h"
@@ -356,7 +357,7 @@ bool before_binds(const DrawPacket& p) {
 // A block of the stream: op records, in the order they were appended.
 struct alignas(64) Block {  // the same
     VkCommandBuffer cmd = VK_NULL_HANDLE;  // the command buffer it records into
-    std::vector<std::uint64_t> words;      // the records; grown, never shrunk
+    stream_words::Words words;             // the records; grown once past the first op's size, never shrunk
     std::size_t used = 0;                  // words in use
     std::uint32_t ops = 0;
     bool kick = false;
@@ -370,6 +371,8 @@ constexpr std::uint64_t kBlocks = 2048;
 constexpr std::uint64_t kPackets = 1024;
 // A block whose records pass this many words is handed over at once.
 constexpr std::size_t kBlockWords = 4096;
+// A block's words once it grows past its first op's size: a whole block's and room for the op that ends it.
+constexpr std::size_t kBlockWhole = kBlockWords + 1024;
 
 enum Mode : int { kModeOff, kModeInline, kModeThread };
 
@@ -447,6 +450,7 @@ std::uint64_t g_done_seen = 0, g_pk_done_seen = 0;      // the producer's last r
 bool g_block_open = false;                  // the block at g_published is being appended to (under g.mu)
 bool g_inplace_dirty = false;               // recorded in place since the last publish (R3)
 std::uint64_t g_appends = 0, g_inplace_seq = 0;  // ops appended, in-place sections (under g.mu): stage 4b.1b's chained splices
+std::atomic<std::uint64_t> g_block_growths{0};  // blocks' words allocated (host/stream_words.h)
 DrawCmds* g_open = nullptr;  // under g.mu
 bool g_thread_started = false;
 
@@ -1341,7 +1345,10 @@ std::uint8_t* append_record(Op kind, std::size_t payload) {
     Block& b = open_block();
     const std::size_t bytes = sizeof(stream::Header) + round8(payload);
     const std::size_t words = bytes / 8;
-    if (b.used + words > b.words.size()) b.words.resize(std::max<std::size_t>(b.words.size() * 2, b.used + words + 256));
+    if (b.used + words > b.words.size()) {
+        b.words.reserve(b.used, b.used + words, kBlockWhole, 256);
+        g_block_growths.fetch_add(1, std::memory_order_relaxed);
+    }
     auto* h = reinterpret_cast<stream::Header*>(&b.words[b.used]);
     h->kind = kind;
     h->site = 0;
@@ -2027,14 +2034,14 @@ std::string recorder_report() {
         "recorder: %llu draws replayed; %llu drains, %llu of them waited; %llu waits for a free packet. This window: %llu blocks "
         "(%llu draws), %llu ops (fill %llu, barrier %llu, copy %llu, pass %llu, query %llu, begin/submit %llu, other %llu); drains %llu "
         "(%llu waited, %llu us); submitted-waits %llu (%llu us); waits for a free block %llu / packet %llu; recorder spin %llu ms, "
-        "replay %llu ms, sleeps %llu, resting %llu ms%s",
+        "replay %llu ms, sleeps %llu, resting %llu ms; blocks' words allocated %llu%s",
         ull(g_pk_done.load()), ull(c.drains), ull(c.drain_waits), ull(c.packet_waits), ull(c.blocks - l.blocks), ull(draws), ull(all),
         ull(fills), ull(barriers), ull(copies), ull(passes), ull(queries), ull(submits),
         ull(all - fills - barriers - copies - passes - queries - submits - draws), ull(c.drains - l.drains), ull(c.drain_waits - l.drain_waits),
         ull((c.drain_ns - l.drain_ns) / 1000), ull(c.submitted_waits - l.submitted_waits), ull((c.submitted_wait_ns - l.submitted_wait_ns) / 1000),
         ull(c.full_waits - l.full_waits), ull(c.packet_waits - l.packet_waits), ull((spin - last.spin) / 1000000),
         ull((replay - last.replay) / 1000000), ull(sleeps - last.sleeps), ull((rested - last.rested) / 1000000),
-        g_mode == kModeOff ? " (recorder off)" : g_mode == kModeInline ? " (inline)" : stream_on() ? "" : " (BBHOST_STREAM_SUBMIT=0)");
+        ull(g_block_growths.load(std::memory_order_relaxed)), g_mode == kModeOff ? " (recorder off)" : g_mode == kModeInline ? " (inline)" : stream_on() ? "" : " (BBHOST_STREAM_SUBMIT=0)");
     // What a submission costs on its way, wherever it runs.
     const std::uint64_t ns = subs - last.submits;
     if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf)) {

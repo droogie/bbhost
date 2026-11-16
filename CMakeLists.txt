@@ -1205,6 +1205,10 @@ if(UNIX)
   add_executable(index_max_test tests/index_max_test.cpp)
   target_include_directories(index_max_test PRIVATE src)
   add_test(NAME index_max_test COMMAND index_max_test)
+  # A recorder block's words kept across its growths, grown at most twice, with its mistakes (host/stream_words.h).
+  add_executable(stream_words_test tests/stream_words_test.cpp)
+  target_include_directories(stream_words_test PRIVATE src)
+  add_test(NAME stream_words_test COMMAND stream_words_test)
   # The run's lookups answered from the last one while what it was made of is unchanged, with their mistakes (host/run_lookups.h).
   add_executable(run_lookups_test tests/run_lookups_test.cpp)
   target_include_directories(run_lookups_test PRIVATE src)
