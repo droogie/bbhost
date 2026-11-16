@@ -792,9 +792,11 @@ follow its own timing instead of the display's, unevenly against the refresh
 command processor records 8-12 ms later). The flip keeper puts it back on the
 tick: once the game has asked for its flip late three frames in a row at its
 pace, one flip completes a tick or a few later, at most once in 300 ticks.
-`BBHOST_FLIP_KEEPER=1` (the default) runs it at 60 on a 60 Hz display, `=2` at
-every cap that is the display's rate or a half or a third of it (30 on a 60 or
-90 Hz display, 40 on a 40 Hz one), and `=0` turns it off.
+`BBHOST_FLIP_KEEPER=2` (the default) runs it at every cap that is the display's
+rate or a half or a third of it (60 or 30 on a 60 Hz display, 30 on a 90 Hz one,
+40 on a 40 Hz one), `=1` only at 60 on a 60 Hz display, and `=0` turns it off.
+On the tick a finished frame waits for its flip; with a fast GPU, frames off the
+tick reached the screen up to ~18 ms sooner, at uneven frame times.
 `BBHOST_FLIP_TIMELINE=1` logs each flip's timeline: when the game called it
 against the clock, how much of its frame came just before, and when the command
 processor had it. `=2` adds each frame's latency: when its submissions came, when

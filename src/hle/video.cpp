@@ -131,13 +131,14 @@ std::atomic<int> g_fps_cap{30};  // video.fps_cap: upper bound on presented fram
 // late, once.
 // It reads the game's first look at the flip status after each flip call
 // (hle_video_status, on the thread that calls its flips) and acts on the
-// vblank. BBHOST_FLIP_KEEPER=0 turns it off; 1 (the default) keeps it to 60
-// on a 60 Hz flip clock; 2 also runs it at every cap that is the clock's rate
-// or a half or a third of it (30 on a 60 Hz display, 40 on a 40 Hz one).
+// vblank. BBHOST_FLIP_KEEPER=2 (the default) runs it at every cap that is the
+// clock's rate or a half or a third of it (60 or 30 on a 60 Hz display, 30 on
+// a 90 Hz one, 40 on a 40 Hz one); 1 keeps it to 60 on a 60 Hz flip clock; 0
+// turns it off.
 const int g_flip_keeper = [] {
     const char* e = std::getenv("BBHOST_FLIP_KEEPER");
-    if (!e || !*e) return 1;
-    return e[0] == '0' ? 0 : e[0] == '2' ? 2 : 1;
+    if (!e || !*e) return 2;
+    return e[0] == '0' ? 0 : e[0] == '1' ? 1 : 2;
 }();
 flip_pacing::TickKeeper g_keeper;           // under g_vo_mu
 std::int64_t g_last_called_arg = -1;        // under g_vo_mu: the game's last flip call's argument (its flip count)
@@ -620,9 +621,9 @@ void wake_flip_waiter() {
 }
 
 // The keeper runs for this port now: flips paced to the vblank at 60 on a 60
-// Hz flip clock, or with BBHOST_FLIP_KEEPER=2 at a cap that is the clock's
-// rate or a half or a third of it. The ticks one flip period takes; 0 when it
-// does not run.
+// Hz flip clock, or at BBHOST_FLIP_KEEPER=2 (the default) at a cap that is
+// the clock's rate or a half or a third of it. The ticks one flip period
+// takes; 0 when it does not run.
 int keeper_ticks_locked(const VideoPort& p) {
     if (!g_flip_keeper || g_flip_uncapped.load(std::memory_order_relaxed) || g_flip_loading.load(std::memory_order_relaxed)) return 0;
     return flip_pacing::keeper_ticks(p.flip_rate, g_fps_cap.load(std::memory_order_relaxed), g_tick_period_ns.load(std::memory_order_relaxed),
@@ -811,8 +812,8 @@ void start_vsync() {
         if (g_flip_keeper) {
             host_log("video: a game back from a pause of its own off the vblank tick is put back on it with one flip a tick late "
                      "(the flip keeper; %s; BBHOST_FLIP_KEEPER=0 leaves it)",
-                     g_flip_keeper >= 2 ? "at every cap the display's rate or a half or a third of it, BBHOST_FLIP_KEEPER=2"
-                                        : "at 60 on a 60 Hz display; BBHOST_FLIP_KEEPER=2 also at 30 on one and other such caps");
+                     g_flip_keeper >= 2 ? "at every cap the display's rate or a half or a third of it; BBHOST_FLIP_KEEPER=1 keeps it to 60 on a 60 Hz display"
+                                        : "at 60 on a 60 Hz display only, BBHOST_FLIP_KEEPER=1");
         }
         host_log("video: %s", g_present_on_arrival
                                   ? "a frame is shown when the command processor has it, its flip completes on the vblank "
