@@ -47,6 +47,7 @@
 #include "host/gxvk.h"
 #include "host/gxvk_homes.h"
 #include "host/mw_native.h"
+#include "host/gxvk_homes_index.h"
 #include "host/gxvk_lists.h"
 #include "host/gxvk_lists_internal.h"
 #include "host/list_cb_memo.h"
@@ -777,6 +778,9 @@ std::atomic<std::uint64_t> g_vertex_records_clamped{0}, g_vertex_clamped_mirrore
 // plan_vertex_input: records read up to the draw's last vertex, short of a twin or of a home whose bytes may differ from
 // its memory's that their extent runs on into.
 std::atomic<std::uint64_t> g_vertex_records_cut{0};
+// ... BBHOST_GXVK_HOMES_RECORDS with compare (4): elements a draw's clear records answered, whose lookup made anyway met no
+// home (the same) or one (different).
+std::atomic<std::uint64_t> g_homes_clear_same{0}, g_homes_clear_diff{0};
 const bool g_vertex_clamp = [] {
     const char* e = std::getenv("BBHOST_VERTEX_CLAMP");
     return !(e && e[0] == '0');
@@ -15605,6 +15609,9 @@ void render_report() {
                  static_cast<unsigned long long>(g_vertex_records_clamped.load()),
                  static_cast<unsigned long long>(g_vertex_clamped_mirrored.load()), g_vertex_clamp ? "" : " (BBHOST_VERTEX_CLAMP=0)",
                  static_cast<unsigned long long>(g_vertex_records_cut.load()), static_cast<unsigned long long>(g_reads_across_kept.load()));
+        if (g_homes_clear_same.load() || g_homes_clear_diff.load())
+            host_log("render: homes compare: elements of a draw's records whose extent met no home, looked up anyway: %llu met none, %llu met one",
+                     static_cast<unsigned long long>(g_homes_clear_same.load()), static_cast<unsigned long long>(g_homes_clear_diff.load()));
         host_log("render: draws without GX geometry with vertex input from their fetch shader's table %llu, fetch shader kept %llu; "
                  "vertex records read from the draw's window copy %llu",
                  static_cast<unsigned long long>(g_vertex_input_no_gx_draws.load()), static_cast<unsigned long long>(g_vertex_input_no_gx_kept.load()),
@@ -19674,6 +19681,10 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         std::uint8_t why;  // shadow_locate_why() after the question
     } asks[16];
     std::size_t n_asks = 0;
+    // The draw's records whose whole extent meets no home: the elements whose ranges lie inside one answered without a
+    // lookup while the homes' stamp stands (gxvk_homes::ClearRecords; BBHOST_GXVK_HOMES_RECORDS bit 2).
+    gxvk_homes::ClearRecords homes_clear;
+    static const bool homes_clear_on = (homes_records_switch() & 2) != 0, homes_clear_compare = (homes_records_switch() & 4) != 0;
     const auto asked = [&](const std::uint32_t* w, std::uint64_t bytes) -> const MirrorAsk* {
         for (std::size_t k = 0; k < n_asks; ++k)
             if (asks[k].bytes == bytes && std::memcmp(asks[k].w, w, 12) == 0) return &asks[k];
@@ -19898,9 +19909,27 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
                 // its indices read for every such draw were 0.05-0.09 ms of a
                 // Steam Deck's command processor a flip. The homes are asked
                 // once (homes_read_locked), for the straddle test and the
-                // binding both: three lookups a record before.
+                // binding both: three lookups a record before - about the
+                // record's whole extent, which its other elements' ranges lie
+                // in, so the homes are collected once a record; where no home
+                // meets the extent, the draw's elements inside it (each with
+                // a V# of its own a few bytes on) ask none while the homes'
+                // stamp stands.
                 Located home;
-                const int homes = gxvk_homes::bind_on() ? homes_read_locked(va, need, &home) : kHomesNone;
+                const std::uint64_t rec_end = rec_va + rec_bytes;
+                int homes = kHomesNone;
+                if (gxvk_homes::bind_on()) {
+                    if (homes_clear.n && homes_clear.clear(va, need, homes_stamp_locked())) {
+                        if (homes_clear_compare) {  // (=compare: the lookup made anyway, its answer checked)
+                            Located unused;
+                            bump(homes_read_locked(va, need, &unused) == kHomesNone ? g_homes_clear_same : g_homes_clear_diff);
+                        }
+                    } else {
+                        std::uint64_t clear_at = kNoStamp;
+                        homes = homes_read_locked(va, need, &home, rec_va, rec_end, homes_clear_on ? &clear_at : nullptr);
+                        if (clear_at != kNoStamp) homes_clear.note(rec_va, rec_end, clear_at);
+                    }
+                }
                 if (homes == kHomesAcrossDiffers || twin_candidate_straddles(va, need, false)) {
                     if (std::int64_t last = 0; draw_last_vertex(last) && last >= 0) {
                         placed_need = std::min<std::uint64_t>(need, static_cast<std::uint64_t>(last) * stride + bytes);

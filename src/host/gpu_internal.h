@@ -2849,9 +2849,19 @@ bool homes_straddle_locked(std::uint64_t va, std::uint64_t bytes);
 // `out` the home, as homes_holding_locked binds it for a read), kHomesAcrossSame (it runs across the edge of homes that
 // hold their memory's bytes - nothing written into them since their fill: guest memory there reads as they would),
 // kHomesAcrossDiffers (across one whose bytes may differ, or one it cannot tell). One lookup (the homes' range memo)
-// for what locate() asked three times.
+// for what locate() asked three times. [extent_lo, extent_hi): the vertex record's whole extent, where it holds the range
+// - the homes are collected over it once, its other elements' ranges answered by the memo (BBHOST_GXVK_HOMES_RECORDS);
+// `extent_clear_at`: the homes' stamp (homes_stamp_locked) at which no home met the extent, else kNoStamp
+// (gxvk_homes::ClearRecords keeps that for the draw's other elements).
 enum HomesRead : int { kHomesNone = 0, kHomesInside, kHomesAcrossSame, kHomesAcrossDiffers, kHomesUnknown };
-int homes_read_locked(std::uint64_t va, std::uint64_t bytes, Located* out);
+constexpr std::uint64_t kNoStamp = ~0ull;
+int homes_read_locked(std::uint64_t va, std::uint64_t bytes, Located* out, std::uint64_t extent_lo = 0, std::uint64_t extent_hi = 0,
+                      std::uint64_t* extent_clear_at = nullptr);
+// The homes' stamp: the index's version plus the homes' events made (both only grow) - an answer kept beside it stands
+// while it does (no home put into the index or taken out, none waiting to be).
+std::uint64_t homes_stamp_locked();
+// BBHOST_GXVK_HOMES_RECORDS as read (gxvk_homes_vk.cpp: 1 a record's extent, 2 a draw's clear records, 4 compare).
+int homes_records_switch();
 // The live homes meeting [va, +bytes) copied back to their memory at this point of the stream (a page-table walk,
 // `why` 0; a range across an edge, 1; a CPU read, 2): they stay the homes.
 void homes_sync_locked(std::uint64_t va, std::uint64_t bytes, int why);

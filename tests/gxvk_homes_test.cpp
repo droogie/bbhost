@@ -488,6 +488,145 @@ void range_memo_test() {
                 static_cast<unsigned long long>(across_by[1]), static_cast<unsigned long long>(across_by[2]));
 }
 
+// A vertex record's lookups as the command processor makes them (gxvk_homes_vk.cpp homes_read_locked, render.cpp
+// plan_vertex_input): draws of a few records each, every record a few elements whose ranges lie inside its extent; an
+// element is answered by the draw's clear records (ClearRecords, while the homes' stamp - the index's version plus the
+// events made - stands), else by the memo (known), else the homes' events are drained and collected over the record's
+// extent into the memo; an element meeting no home whose record's extent the memo now holds clear (RangeMemo::none_over,
+// at the stamp read with it) is noted for the draw. Homes made by the GX threads' events - often inside a record's
+// extent a draw already found clear, the change it must not miss - by the command processor, ended. Every answer is
+// checked against the live homes after a drain: a home meeting the element's range missed, or one reported where none
+// is, is a failure.
+void clear_records_test() {
+    using gxvk_homes::ClearRecords;
+    using gxvk_homes::HomeIndex;
+    using gxvk_homes::RangeMemo;
+    HomeIndex ix;
+    RangeMemo memo;
+    std::mt19937_64 r(31);
+    const std::uint64_t base = 0x700000000ull;
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> live, events;
+    std::uint64_t made = 0, seen = 0, elements = 0, by_clear = 0, by_memo = 0, collected = 0, noted = 0, wrong = 0;
+    const auto taken = [&](std::uint64_t m, std::uint32_t b) {
+        for (const auto& l : live)
+            if (m < l.first + l.second && l.first < m + b) return true;
+        for (const auto& l : events)
+            if (m < l.first + l.second && l.first < m + b) return true;
+        return false;
+    };
+    const auto drain = [&]() {
+        for (const auto& e : events) {
+            ix.insert(index_of(e.first, e.second), e.first, e.second);
+            live.push_back(e);
+        }
+        events.clear();
+        seen = made;
+    };
+    const auto stamp = [&]() { return ix.version() + made; };
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> recs;  // the draw's records' extents
+    ClearRecords clear;
+    for (int step = 0; step < 300000; ++step) {
+        const int what = static_cast<int>(r() % 40);
+        if (what < 3) {  // a GX thread makes a home: an event - half the time inside one of the draw's records
+            std::uint64_t m = base + ((r() % (32ull << 20)) & ~0xfull);
+            if (!recs.empty() && r() % 2) {
+                const auto& x = recs[r() % recs.size()];
+                m = (x.first + r() % (x.second - x.first)) & ~0xfull;
+            }
+            const std::uint32_t b = static_cast<std::uint32_t>(16 + r() % 2048) & ~0xfu;
+            if (b && !taken(m, b)) {
+                events.push_back({m, b});
+                ++made;
+            }
+        } else if (what == 3) {  // the command processor makes one itself
+            std::uint64_t m = base + ((r() % (32ull << 20)) & ~0xfull);
+            if (!recs.empty() && r() % 2) m = (recs[0].first + r() % (recs[0].second - recs[0].first)) & ~0xfull;
+            const std::uint32_t b = static_cast<std::uint32_t>(16 + r() % 1024) & ~0xfu;
+            if (b && !taken(m, b)) {
+                ix.insert(index_of(m, b), m, b);
+                live.push_back({m, b});
+            }
+        } else if (what < 6 && !live.empty()) {  // ... or ends one
+            const std::size_t k = r() % live.size();
+            ix.erase(index_of(live[k].first, live[k].second), live[k].first);
+            live[k] = live.back();
+            live.pop_back();
+        } else if (what == 6 || recs.empty()) {  // a new draw: 1-4 records, their clear list empty
+            recs.clear();
+            clear = ClearRecords{};
+            for (int k = 1 + static_cast<int>(r() % 4); k > 0; --k) {
+                const std::uint64_t lo = base + ((r() % (32ull << 20)) & ~0xfull);
+                recs.push_back({lo, lo + 64 + r() % (r() % 4 ? 8192 : (1u << 18))});
+            }
+        } else {  // an element of one of the draw's records
+            const auto& x = recs[r() % recs.size()];
+            const std::uint64_t off = r() % std::min<std::uint64_t>(64, x.second - x.first - 1);
+            const std::uint64_t va = x.first + off, bytes = 1 + r() % (x.second - va);
+            ++elements;
+            bool got = false;  // a home meets the element's range
+            if (clear.clear(va, bytes, stamp())) {
+                ++by_clear;
+            } else {
+                HomeIndex::Hit h;
+                if (memo.known(va, bytes, ix.version(), made)) {
+                    ++by_memo;
+                    got = memo.meets(va, bytes, &h);
+                } else {
+                    ++collected;
+                    drain();
+                    std::uint64_t upto = 0;
+                    int n = ix.collect(x.first, x.second - x.first, memo.hit, RangeMemo::kMost, &upto);
+                    std::uint64_t lo = x.first;
+                    if (n >= 0 && upto < va + bytes && lo < va) {
+                        n = ix.collect(va, bytes, memo.hit, RangeMemo::kMost, &upto);
+                        lo = va;
+                    }
+                    memo.set(lo, upto - lo, ix.version(), seen, n);
+                    got = memo.meets(va, bytes, &h);
+                }
+                if (!got && memo.none_over(x.first, x.second, ix.version(), made)) {
+                    clear.note(x.first, x.second, stamp());
+                    ++noted;
+                }
+            }
+            drain();
+            bool want = false;
+            for (const auto& l : live)
+                if (l.first < va + bytes && va < l.first + l.second) want = true;
+            if (got != want) ++wrong;
+        }
+    }
+    check(wrong == 0, "every element's answer is the index's after a drain", wrong, elements);
+    check(by_clear > elements / 10 && noted > 1000 && by_memo > 1000, "the draws' clear records and the memo both answer elements", by_clear, by_memo);
+    {  // deterministic: a record noted clear, then a home made inside it by an event (not drained) and by the CP itself
+        HomeIndex e;
+        RangeMemo m;
+        ClearRecords c;
+        const std::uint64_t b0 = 0x800000000ull;
+        std::uint64_t ev = 0, up = 0;
+        const int n = e.collect(b0, 4096, m.hit, RangeMemo::kMost, &up);
+        m.set(b0, up - b0, e.version(), ev, n);
+        check(n == 0 && m.none_over(b0, b0 + 4096, e.version(), ev) && !m.none_over(b0, b0 + 4097, e.version(), ev),
+              "deterministic: the extent clear; a longer range not known", 1, 0);
+        c.note(b0, b0 + 4096, e.version() + ev);
+        check(c.clear(b0, 4096, e.version() + ev) && c.clear(b0 + 12, 4084, e.version() + ev) && c.clear(b0 + 16, 64, e.version() + ev) &&
+                  !c.clear(b0, 4097, e.version() + ev) && !c.clear(b0 + 12, 4085, e.version() + ev) && !c.clear(b0 - 4, 64, e.version() + ev),
+              "deterministic: clear for ranges inside that extent only", 2, 0);
+        ++ev;  // a home made inside it by a GX thread
+        check(!c.clear(b0 + 12, 64, e.version() + ev) && !m.none_over(b0, b0 + 4096, e.version(), ev), "deterministic: an event since: not clear", 3, 0);
+        e.insert(index_of(b0 + 1024, 64), b0 + 1024, 64);
+        check(!c.clear(b0 + 12, 64, e.version() + ev - 1), "deterministic: a home put in the index since: not clear", 4, 0);
+        const int n2 = e.collect(b0, 4096, m.hit, RangeMemo::kMost, &up);
+        m.set(b0, up - b0, e.version(), ev, n2);
+        check(n2 == 1 && !m.none_over(b0, b0 + 4096, e.version(), ev) && m.none_over(b0, b0 + 1024, e.version(), ev),
+              "deterministic: a home inside: the extent not clear, the part before it clear", 5, 0);
+    }
+    std::printf("gxvk_homes_test: clear records: %llu elements, %llu answered by the draw's clear records, %llu by the memo, %llu collected "
+                "(%llu records noted clear), %llu wrong\n",
+                static_cast<unsigned long long>(elements), static_cast<unsigned long long>(by_clear), static_cast<unsigned long long>(by_memo),
+                static_cast<unsigned long long>(collected), static_cast<unsigned long long>(noted), static_cast<unsigned long long>(wrong));
+}
+
 // Settled homes (host/gxvk_homes_settle.h, BBHOST_GXVK_HOMES_FLUSH=cpu) against a GPU that runs the submissions behind
 // the command processor: homes holding a value each, a ring of a few pieces of captures that the GX thread writes again
 // once a piece's tokens were walked and the newest submission that read one of its captures has completed (as
@@ -1445,6 +1584,7 @@ int main() {
     region_stamp_test();
     page_bits_test();
     range_memo_test();
+    clear_records_test();
     settle_model_test();
     splice_model_test();
     std::printf("gxvk_homes_test: %llu queries, the filter said maybe to %llu; %d failures\n", static_cast<unsigned long long>(queries),

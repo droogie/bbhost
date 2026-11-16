@@ -623,6 +623,11 @@ struct RangeMemo {
         }
         return r;
     }
+    // Whether no home meets [lo, hi): the range inside this one (known) and none of its homes meeting it - a vertex
+    // record's whole extent, whose elements' ranges then meet none either.
+    bool none_over(std::uint64_t lo, std::uint64_t hi, std::uint64_t index_version, std::uint64_t events_now) const {
+        return hi > lo && known(lo, hi - lo, index_version, events_now) && !meets(lo, hi - lo, nullptr);
+    }
     // `count` homes in `h`: every home meeting [va, va + bytes) (collect's answer, to its `upto`); a count collect could
     // not give keeps nothing.
     void note(std::uint64_t va, std::uint64_t bytes, std::uint64_t index_version, std::uint64_t events_in, const HomeIndex::Hit* h, int count) {
@@ -646,6 +651,33 @@ struct RangeMemo {
         lo = 1;
         hi = 0;
         n = 0;
+    }
+};
+
+// A draw's vertex records whose whole extent meets no home (render.cpp plan_vertex_input): the draw's other elements
+// whose ranges lie inside such an extent - an interleaved stream's later elements, each with a V# of its own a few bytes
+// on (the same count of records) - are answered here, with no lookup, while the homes' stamp (gpu homes_stamp_locked:
+// the index's version plus the homes' events made, both only growing) is the one the extent was found clear at - no home
+// put into the index or taken out, no event waiting. On a Steam Deck at 30 fps (Normal detail) nearly every record
+// meets no home, and the lookups of the later elements, each a memo's answer, were much of the homes' 0.4 ms of the
+// command processor a flip at Old Yharnam.
+struct ClearRecords {
+    static constexpr int kMost = 8;
+    struct Entry {
+        std::uint64_t lo, hi, stamp;
+    };
+    Entry e[kMost];
+    int n = 0;
+    // Whether [va, va + bytes) lies inside a range noted clear at `stamp`.
+    bool clear(std::uint64_t va, std::uint64_t bytes, std::uint64_t stamp) const {
+        if (va + bytes < va) return false;
+        for (int k = 0; k < n; ++k)
+            if (e[k].stamp == stamp && va >= e[k].lo && va + bytes <= e[k].hi) return true;
+        return false;
+    }
+    // [lo, hi) meets no home at `stamp` (a full list keeps what it has).
+    void note(std::uint64_t lo, std::uint64_t hi, std::uint64_t stamp) {
+        if (n < kMost && hi > lo) e[n++] = Entry{lo, hi, stamp};
     }
 };
 

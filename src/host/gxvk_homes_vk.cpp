@@ -272,29 +272,86 @@ bool ix_meets(std::uint64_t va, std::uint64_t bytes, HomeIndex::Hit* out) {
 // The command processor's alone (or a thread holding its lock): a run part's draw reads no g_ev_seen (drain_locked),
 // and asks the index as the fork left it.
 thread_local RangeMemo t_range;
+// A vertex record's lookups (BBHOST_GXVK_HOMES_RECORDS, a measurement's switch, bits; unset 3): 1, by its whole extent -
+// the vertex branch asks about each element's range, and an interleaved record's later elements run past the range the
+// memo kept for the one before (the same count of records from an address a few bytes on): a collect for nearly every
+// element (26 M a run where 31 M lookups were asked on a Steam Deck at 30 fps), where asked about the extent once its
+// elements are the memo's; 2, a draw's later elements of a record whose extent meets no home answered without a lookup
+// (render.cpp, gxvk_homes::ClearRecords); 4, compare - every memo's answer checked against a collect of the range asked
+// alone (the homes meeting it, in order), counted.
+enum : int { kRecordExtent = 1, kRecordClear = 2, kRecordCompare = 4 };
+const int g_records = [] {
+    const char* e = std::getenv("BBHOST_GXVK_HOMES_RECORDS");
+    return e && *e >= '0' && *e <= '7' ? *e - '0' : kRecordExtent | kRecordClear;
+}();
+// Lookups the memo answered and collected, compare's answers the same and different.
+std::atomic<std::uint64_t> g_range_memo{0}, g_range_collected{0}, g_range_cmp_same{0}, g_range_cmp_diff{0};
+// Compare: the memo's homes meeting [va, va + bytes) against collect's for the range alone - all of them, in order, where
+// the memo holds them all (`whole`), else its first. The index holds every event (drained, or none since the memo's).
+void records_compare(std::uint64_t va, std::uint64_t bytes, bool whole) {
+    HomeIndex::Hit want[RangeMemo::kMost];
+    std::uint64_t upto = 0;
+    const int n = g_ix.collect(va, bytes, want, RangeMemo::kMost, &upto);
+    if (n < 0) return;
+    int k = 0;
+    bool same = true;
+    for (int i = 0; i < t_range.n && same; ++i) {
+        const HomeIndex::Hit& h = t_range.hit[i];
+        if (h.memory + h.bytes <= va || h.memory >= va + bytes) continue;
+        if (k >= n) {
+            same = false;
+            break;
+        }
+        same = want[k].index == h.index && want[k].memory == h.memory && want[k].bytes == h.bytes;
+        ++k;
+        if (!whole) break;  // (the first is what a memo short of the range answers)
+    }
+    if (same && whole) same = k == n && upto == va + bytes;
+    if (same && !whole) same = (k > 0) == (n > 0);
+    bump(same ? g_range_cmp_same : g_range_cmp_diff);
+    static int logs = 0;
+    if (!same && logs++ < 8)
+        host_log("gxvk homes: records compare: 0x%llx + %llu: the memo [0x%llx, 0x%llx) %d homes, %s; collect %d homes, to 0x%llx",
+                 static_cast<ull>(va), static_cast<ull>(bytes), static_cast<ull>(t_range.lo), static_cast<ull>(t_range.hi), t_range.n,
+                 whole ? "whole" : "short", n, static_cast<ull>(upto));
+}
 void drain_locked();
 // The first home meeting [va, va + bytes), as ix_meets answers (the one holding va, else the first starting inside it);
 // `whole`: the memo holds every home meeting the range (RangeMemo::across can answer it). The index's homes are
-// collected straight into the memo.
-bool meets_kept(std::uint64_t va, std::uint64_t bytes, HomeIndex::Hit* out, bool* whole = nullptr) {
+// collected straight into the memo - over [lo, hi) where that holds the range (a vertex record's extent: its other
+// elements' ranges lie inside it).
+bool meets_kept(std::uint64_t va, std::uint64_t bytes, HomeIndex::Hit* out, bool* whole = nullptr, std::uint64_t lo = 0, std::uint64_t hi = 0) {
     if (run_part()) {
         if (whole) *whole = false;
         return ix_meets(va, bytes, out);
     }
     if (t_range.known(va, bytes, g_ix.version(), g_ev_n.load(std::memory_order_acquire))) {
+        bump(g_range_memo);
+        if (g_records & kRecordCompare) records_compare(va, bytes, true);
         if (whole) *whole = true;
         return t_range.meets(va, bytes, out);
     }
     drain_locked();
+    if (!(g_records & kRecordExtent) || !(lo <= va && va + bytes <= hi && hi > lo)) {
+        lo = va;
+        hi = va + bytes;
+    }
     std::uint64_t upto = 0;
-    const int n = g_ix.collect(va, bytes, t_range.hit, RangeMemo::kMost, &upto);
+    int n = g_ix.collect(lo, hi - lo, t_range.hit, RangeMemo::kMost, &upto);
+    bump(g_range_collected);
+    if (n >= 0 && upto < va + bytes && lo < va) {
+        // The extent's first homes filled the memo short of the range (more than it keeps): the range's own, as before.
+        n = g_ix.collect(va, bytes, t_range.hit, RangeMemo::kMost, &upto);
+        lo = va;
+    }
     if (n < 0) {  // (a range past the pages' reach)
         t_range.clear();
         if (whole) *whole = false;
         return ix_meets(va, bytes, out);
     }
-    t_range.set(va, upto - va, g_ix.version(), g_ev_seen, n);  // (after the drain: the index holds every event to g_ev_seen)
-    if (whole) *whole = upto == va + bytes;
+    t_range.set(lo, upto - lo, g_ix.version(), g_ev_seen, n);  // (after the drain: the index holds every event to g_ev_seen)
+    if (g_records & kRecordCompare) records_compare(va, bytes, upto >= va + bytes);
+    if (whole) *whole = upto >= va + bytes;
     return t_range.meets(va, bytes, out);  // (the first of them: in address order, the range's first whatever `upto`)
 }
 
@@ -1032,7 +1089,9 @@ bool homes_straddle_locked(std::uint64_t va, std::uint64_t bytes) {
     return meets_kept(va, bytes, &h) && (va < h.memory || va + bytes > h.memory + h.bytes);
 }
 
-int homes_read_locked(std::uint64_t va, std::uint64_t bytes, Located* out) {
+int homes_read_locked(std::uint64_t va, std::uint64_t bytes, Located* out, std::uint64_t extent_lo, std::uint64_t extent_hi,
+                      std::uint64_t* extent_clear_at) {
+    if (extent_clear_at) *extent_clear_at = kNoStamp;
     if (!g_bind.load(std::memory_order_relaxed) || !bytes) return kHomesNone;
     if (pool_draw() || run_part()) {  // (their lookups keep no memo: holding, else any straddle)
         if (homes_holding_locked(va, bytes, out, nullptr, true)) return kHomesInside;
@@ -1040,7 +1099,15 @@ int homes_read_locked(std::uint64_t va, std::uint64_t bytes, Located* out) {
     }
     HomeIndex::Hit h;
     bool whole = false;
-    if (!meets_kept(va, bytes, &h, &whole)) return kHomesNone;
+    if (!meets_kept(va, bytes, &h, &whole, extent_lo, extent_hi)) {
+        // (The memo holds the extent now, if it was asked about: none meeting it answers the record's other elements while
+        // the stamp read with it stands - an event made after the one read here moves it.)
+        if (extent_clear_at && extent_hi > extent_lo) {
+            const std::uint64_t ev = g_ev_n.load(std::memory_order_acquire);
+            if (t_range.none_over(extent_lo, extent_hi, g_ix.version(), ev)) *extent_clear_at = g_ix.version() + ev;
+        }
+        return kHomesNone;
+    }
     if (va >= h.memory && va + bytes <= h.memory + h.bytes)  // (inside it: bound as homes_holding_locked binds - asked again, a memo hit)
         return homes_holding_locked(va, bytes, out, nullptr, true) ? kHomesInside : kHomesNone;
     // (More homes meet it than the memo keeps: as any straddle.)
@@ -1052,6 +1119,9 @@ int homes_read_locked(std::uint64_t va, std::uint64_t bytes, Located* out) {
                ? kHomesAcrossDiffers
                : kHomesAcrossSame;
 }
+
+std::uint64_t homes_stamp_locked() { return g_ix.version() + g_ev_n.load(std::memory_order_acquire); }
+int homes_records_switch() { return g_records; }
 
 void homes_sync_locked(std::uint64_t va, std::uint64_t bytes, int why) {
     if (!g_bind.load(std::memory_order_relaxed) || !bytes) return;
@@ -1574,6 +1644,15 @@ std::string homes_report() {
                       static_cast<ull>(g_settle_gpu_first.load()), static_cast<ull>(g_settle_dropped.load()));
         s += out;
     }
+    std::snprintf(out, sizeof(out),
+                  "\ngxvk homes: the command processor's lookups by address (BBHOST_GXVK_HOMES_RECORDS=%d): answered by the last range's memo "
+                  "%llu, collected from the index %llu%s",
+                  g_records, static_cast<ull>(g_range_memo.load()), static_cast<ull>(g_range_collected.load()),
+                  (g_records & kRecordCompare) ? ("; compared with each range's own collect: " + std::to_string(g_range_cmp_same.load()) + " the same, " +
+                                                  std::to_string(g_range_cmp_diff.load()) + " different")
+                                                     .c_str()
+                                               : "");
+    s += out;
     if (m == Mode::kCompare) {
         std::snprintf(out, sizeof(out),
                       "\ngxvk homes compare: bindings of a home today's path made: %llu the same bytes as the home's, %llu different; not "
