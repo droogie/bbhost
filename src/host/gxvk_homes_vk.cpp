@@ -203,7 +203,9 @@ void index_erase(std::uint32_t index, Home& e) {
 // Deck with the homes bound that was 1.5 ms of the command processor a flip (twin_candidate_straddles, twin_covers_locked)
 // - every vertex record goes by address there. The memo is asked first: the page filter's own "no" walks up to 63 hashed
 // pages of a 2 MiB table for a vertex range (cache misses each on a Deck), and it is as good as the memo's while the
-// range's regions stand (the filter is the index's).
+// range's regions stand (the filter is the index's). Since the index answers from its pages' bits and lists (HomeIndex::
+// exact: a load per 64 pages, the lists of the pages a home touches), the regions and the memo answer only what those
+// do not reach (a range or a home past the 40-bit space).
 struct MeetMemo {
     std::uint64_t va = ~0ull, bytes = 0, stamp = ~0ull;
     bool hit = false;
@@ -212,6 +214,7 @@ struct MeetMemo {
 constexpr std::uint32_t kMeetMemo = 4096;
 thread_local MeetMemo t_meet[kMeetMemo];
 bool ix_meets(std::uint64_t va, std::uint64_t bytes, HomeIndex::Hit* out) {
+    if (g_ix.exact(va, bytes)) return g_ix.meets(va, bytes, out);  // the pages' bits and lists: exact, no memo
     if (g_ix.region_empty(va, bytes)) return false;  // no home in the range's regions: a vertex range's usual answer
     const std::uint64_t key = (((va >> 4) ^ (va >> 16)) * 0x9e3779b97f4a7c15ull) ^ bytes;
     MeetMemo& m = t_meet[(key ^ (key >> 29)) & (kMeetMemo - 1)];

@@ -32,6 +32,19 @@
 // ThreadSanitizer, through a fast-loading stress, a pool thread's lookup read
 // the filter's bounds as an insert wrote them, and a std::map read while
 // another thread rebalances or frees its nodes can follow a freed node.
+//
+// The writer answers its own lookups (meets, may_meet) from the same lists,
+// with a bit per page beside them - set while the page's list holds a home,
+// exact - and a summary bit per word of 64 pages: a range no home touches
+// costs a load per 64 pages (one per 16 MiB past an empty word), and a range
+// a home touches costs the lists of its pages that hold one, never the map's
+// walk. With the homes bound, a vertex record a draw takes by address asks
+// about five times a draw whether its range meets a home, and nearly always
+// none does: GX's heaps hold its ~70,000 constant buffers beside its vertex
+// buffers, so the hashed page filter's walk (up to 63 pages of a 2 MiB table)
+// or the 1 MiB regions' count (region_empty) left a Steam Deck's command
+// processor about 1 ms a flip over today's path. The map answers what the
+// lists do not reach (a range or a home past kTopVa).
 #pragma once
 
 #include <algorithm>
@@ -100,10 +113,12 @@ public:
         if (!fresh) {
             count(it->first, it->second.bytes, -1);
             pages_remove(it->second.index, it->first, it->second.bytes);
+            unpublished_ -= !published(it->first, it->second.bytes);
             it->second = Value{index, bytes};
         }
         count(memory, bytes, 1);
         pages_add(index, memory, bytes);
+        unpublished_ += !published(memory, bytes);
         lo_ = std::min(lo_, memory);
         hi_ = std::max(hi_, memory + bytes);
         ++version_;
@@ -115,13 +130,19 @@ public:
         const Batch batch(*this);
         count(memory, it->second.bytes, -1);
         pages_remove(index, memory, it->second.bytes);
+        unpublished_ -= !published(memory, it->second.bytes);
         map_.erase(it);
         ++version_;
         return true;
     }
-    // Whether [va, va + bytes) may meet a home: false only where none does.
+    // Whether the pages' bits and lists answer for [va, va + bytes) (bytes > 0) exactly: every home lies in their reach,
+    // and so does the range (kTopVa). Else the filter and the map do.
+    bool exact(std::uint64_t va, std::uint64_t bytes) const { return !unpublished_ && va + bytes > va && va + bytes <= kTopVa; }
+    // Whether [va, va + bytes) may meet a home: false only where none does (where exact(), true only where a home touches
+    // one of its pages).
     bool may_meet(std::uint64_t va, std::uint64_t bytes) const {
         if (!filter_ || !bytes || va >= hi_ || va + bytes <= lo_) return false;
+        if (exact(va, bytes)) return next_page(va >> kPageBits, (va + bytes - 1) >> kPageBits) != kNoPage;
         const std::uint64_t first = va >> 12, last = (va + bytes - 1) >> 12;
         if (last - first >= 64) return true;  // a long range: the map answers it
         for (std::uint64_t p = first; p <= last; ++p) {
@@ -132,6 +153,8 @@ public:
     // The home meeting [va, va + bytes): the one at or below va whose range
     // reaches past va, else the first starting inside the range.
     bool meets(std::uint64_t va, std::uint64_t bytes, Hit* out) const {
+        if (!filter_ || !bytes || va >= hi_ || va + bytes <= lo_) return false;
+        if (exact(va, bytes)) return own_meets(va, bytes, out);
         if (!may_meet(va, bytes)) return false;
         auto it = map_.upper_bound(va);
         if (it != map_.begin()) {
@@ -205,6 +228,24 @@ public:
     }
     // Lists retired and not freed yet (tests).
     std::size_t retired() const { return retired_.size(); }
+    // Every page's bit set exactly while its list holds a home, every summary bit exactly while its word has a bit, and
+    // the homes past the lists' reach counted (tests: a bit left set answers right, but slower).
+    bool bits_consistent() const {
+        std::size_t far = 0;
+        for (const auto& [memory, v] : map_) far += !published(memory, v.bytes);
+        if (far != unpublished_) return false;
+        for (const std::atomic<Leaf*>& t : top_) {
+            const Leaf* const leaf = t.load(std::memory_order_relaxed);
+            if (!leaf) continue;
+            for (std::uint32_t w = 0; w < kLeafWords; ++w) {
+                std::uint64_t want = 0;
+                for (std::uint32_t b = 0; b < 64; ++b)
+                    if (leaf->page[w * 64 + b].load(std::memory_order_relaxed)) want |= 1ull << b;
+                if (leaf->bits[w] != want || ((leaf->sum[w >> 6] >> (w & 63)) & 1) != (want != 0)) return false;
+            }
+        }
+        return true;
+    }
 
     // ---- A reader beside the writer (a pool thread, without the writer's lock) ----
 
@@ -304,9 +345,20 @@ private:
     // reader is unsure there).
     static constexpr unsigned kPageBits = 12, kLeafBits = 18, kTopBits = 10;
     static constexpr std::uint64_t kTopVa = 1ull << (kPageBits + kLeafBits + kTopBits);
+    static constexpr std::uint32_t kLeafPages = 1u << kLeafBits, kLeafWords = kLeafPages / 64, kLeafSums = kLeafWords / 64;
+    static constexpr std::uint64_t kNoPage = ~0ull;
     struct Leaf {
-        std::atomic<const List*> page[1u << kLeafBits] = {};
+        std::atomic<const List*> page[kLeafPages] = {};
+        // The writer's own view (never the pool's threads': they read the lists): a page's bit set while its list holds a
+        // home, a word's summary bit while the word has one (bit_set keeps both exact).
+        std::uint64_t bits[kLeafWords] = {};
+        std::uint64_t sum[kLeafSums] = {};
     };
+    // A home the lists hold (pages_add's reach): one past kTopVa is the map's alone (unpublished_ counts them).
+    static bool published(std::uint64_t memory, std::uint32_t bytes) {
+        const std::uint64_t end = memory + std::max<std::uint32_t>(bytes, 1);
+        return end >= memory && end <= kTopVa;
+    }
     struct Retired {
         const List* list;
         std::uint64_t epoch;  // retired at
@@ -321,22 +373,30 @@ private:
         l->n = n;
         return l;
     }
-    // The writer's: a page's slot, its leaf made if need be.
-    std::atomic<const List*>& page_slot(std::uint64_t page) {
+    // The writer's: a page's leaf, made if need be.
+    Leaf& leaf_for(std::uint64_t page) {
         std::atomic<Leaf*>& t = top_[page >> kLeafBits];
         Leaf* leaf = t.load(std::memory_order_relaxed);
         if (!leaf) {
             leaf = new Leaf();
             t.store(leaf, std::memory_order_release);
         }
-        return leaf->page[page & ((1u << kLeafBits) - 1)];
+        return *leaf;
+    }
+    // A page's bit set or cleared, and its word's summary bit with it when the word went empty or stopped being so.
+    static void bit_set(Leaf& leaf, std::uint64_t page, bool on) {
+        const std::uint32_t i = static_cast<std::uint32_t>(page & (kLeafPages - 1)), w = i >> 6;
+        const std::uint64_t had = leaf.bits[w];
+        leaf.bits[w] = on ? had | (1ull << (i & 63)) : had & ~(1ull << (i & 63));
+        if ((had != 0) != (leaf.bits[w] != 0)) leaf.sum[w >> 6] ^= 1ull << (w & 63);
     }
     void retire(const List* l) { retired_.push_back({l, epoch_.load(std::memory_order_relaxed)}); }
     void pages_add(std::uint32_t index, std::uint64_t memory, std::uint32_t bytes) {
         const std::uint64_t end = memory + std::max<std::uint32_t>(bytes, 1);
         if (end < memory || end > kTopVa) return;
         for (std::uint64_t p = memory >> kPageBits; p <= (end - 1) >> kPageBits; ++p) {
-            std::atomic<const List*>& at = page_slot(p);
+            Leaf& leaf = leaf_for(p);
+            std::atomic<const List*>& at = leaf.page[p & (kLeafPages - 1)];
             const List* const old = at.load(std::memory_order_relaxed);
             const std::uint32_t n = old ? old->n : 0;
             List* const l = make_list(n + 1);
@@ -346,13 +406,15 @@ private:
             while (k < n) l->e[j++] = old->e[k++];
             at.store(l, std::memory_order_seq_cst);
             if (old) retire(old);
+            else bit_set(leaf, p, true);
         }
     }
     void pages_remove(std::uint32_t index, std::uint64_t memory, std::uint32_t bytes) {
         const std::uint64_t end = memory + std::max<std::uint32_t>(bytes, 1);
         if (end < memory || end > kTopVa) return;
         for (std::uint64_t p = memory >> kPageBits; p <= (end - 1) >> kPageBits; ++p) {
-            std::atomic<const List*>& at = page_slot(p);
+            Leaf& leaf = leaf_for(p);
+            std::atomic<const List*>& at = leaf.page[p & (kLeafPages - 1)];
             const List* const old = at.load(std::memory_order_relaxed);
             if (!old) continue;
             std::uint32_t k = 0;
@@ -366,8 +428,70 @@ private:
                 }
             }
             at.store(l, std::memory_order_seq_cst);
+            if (!l) bit_set(leaf, p, false);
             retire(old);
         }
+    }
+    // The writer's own reads of the lists and bits (a run part's draw too, while the command processor holds the lock at
+    // its fork: nothing changes them meanwhile). The first page in [p, last] a home touches, or kNoPage: a word of 64
+    // pages' bits at a time, past an empty word the summary's bit per word (a load per 64 words, 16 MiB), past an empty
+    // leaf the next (1 GiB).
+    std::uint64_t next_page(std::uint64_t p, std::uint64_t last) const {
+        while (p <= last) {
+            const std::uint64_t base = p & ~std::uint64_t{kLeafPages - 1}, end = std::min<std::uint64_t>(last, base + kLeafPages - 1);
+            if (const Leaf* const leaf = top_[p >> kLeafBits].load(std::memory_order_relaxed)) {
+                const std::uint32_t lw = static_cast<std::uint32_t>(end - base) >> 6;
+                std::uint32_t w = static_cast<std::uint32_t>(p - base) >> 6;
+                std::uint64_t bits = leaf->bits[w] & (~0ull << (p & 63));
+                while (!bits && w < lw) {
+                    std::uint32_t s = (w + 1) >> 6;
+                    std::uint64_t m = leaf->sum[s] & (~0ull << ((w + 1) & 63));
+                    while (!m && s < (lw >> 6)) m = leaf->sum[++s];
+                    if (!m) break;
+                    w = (s << 6) + static_cast<std::uint32_t>(__builtin_ctzll(m));
+                    if (w > lw) break;
+                    bits = leaf->bits[w];
+                }
+                if (bits && w <= lw) {
+                    const std::uint64_t q = base + (std::uint64_t{w} << 6) + static_cast<std::uint64_t>(__builtin_ctzll(bits));
+                    return q <= end ? q : kNoPage;  // (past end inside the leaf: past the range's last page)
+                }
+            }
+            p = base + kLeafPages;
+        }
+        return kNoPage;
+    }
+    const List* own_list(std::uint64_t page) const {
+        const Leaf* const leaf = top_[page >> kLeafBits].load(std::memory_order_relaxed);
+        return leaf ? leaf->page[page & (kLeafPages - 1)].load(std::memory_order_relaxed) : nullptr;
+    }
+    // meets() from the lists the bits point at (where exact()): the home holding va is the last on va's page starting at
+    // or below it; else the first home starting inside the range is the first past va on the first page with one (pages
+    // in order: one starting on an earlier page of the range is on that page's list too) - pages_meet's walk over the
+    // pages a home touches alone.
+    bool own_meets(std::uint64_t va, std::uint64_t bytes, Hit* out) const {
+        const std::uint64_t first = va >> kPageBits, last = (va + bytes - 1) >> kPageBits;
+        std::uint64_t p = next_page(first, last);
+        if (p == kNoPage) return false;
+        if (p == first) {
+            const List* const l = own_list(first);
+            const Entry* below = nullptr;
+            for (std::uint32_t k = 0; l && k < l->n && l->e[k].memory <= va; ++k) below = &l->e[k];
+            if (below && va < below->memory + below->bytes) {
+                if (out) *out = Hit{below->index, below->memory, below->bytes};
+                return true;
+            }
+        }
+        for (; p != kNoPage; p = p < last ? next_page(p + 1, last) : kNoPage) {
+            const List* const l = own_list(p);
+            for (std::uint32_t k = 0; l && k < l->n; ++k) {
+                if (l->e[k].memory <= va) continue;
+                if (l->e[k].memory >= va + bytes) return false;
+                if (out) *out = Hit{l->e[k].index, l->e[k].memory, l->e[k].bytes};
+                return true;
+            }
+        }
+        return false;
     }
     // A reader's: a page's list (null: no home touches it).
     const List* page_list(std::uint64_t page) const {
@@ -417,6 +541,7 @@ private:
     std::map<std::uint64_t, Value> map_;
     std::unique_ptr<std::uint16_t[]> filter_;
     std::uint64_t lo_ = ~0ull, hi_ = 0;  // every indexed home lies inside
+    std::size_t unpublished_ = 0;        // homes past the lists' reach (kTopVa): the map answers while any is live
     std::uint64_t version_ = 0;
     // The published side.
     std::atomic<Leaf*> top_[1u << kTopBits] = {};

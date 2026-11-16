@@ -150,6 +150,132 @@ void region_stamp_test() {
                 static_cast<unsigned long long>(empties));
 }
 
+// The writer's exact view (HomeIndex::exact: a bit per page while its list holds a home, a summary bit per word of 64
+// pages, the lists): homes made and ended at random over two 16 MiB spans - one across a 1 GiB leaf's edge, one 64 MiB
+// past it - sizes 16 B..96 KiB; queries near a home or anywhere from 40 MiB below the edge to 100 MiB above it, of any
+// length up to 64 MiB (across words, summary words and the leaf's edge); every answer checked against the model, and
+// may_meet against "a home touches one of the range's pages" (the bits' own answer, exact); the bits checked against the
+// lists as it goes. Then a home past the lists' reach (2^40): the map answers while it lives, and exactly.
+void page_bits_test() {
+    using gxvk_homes::HomeIndex;
+    HomeIndex ix;
+    std::mt19937_64 r(11);
+    std::vector<Live> live;
+    std::uint32_t next = 1;
+    const std::uint64_t edge = 0x140000000ull;  // a leaf's edge (1 GiB)
+    const std::uint64_t spans[2] = {edge - (8ull << 20), edge + (64ull << 20)};
+    const auto overlaps = [&](std::uint64_t m, std::uint64_t n) {
+        for (const Live& l : live)
+            if (l.memory < m + n && m < l.memory + l.bytes) return true;
+        return false;
+    };
+    const auto touches_page = [&](std::uint64_t va, std::uint64_t bytes) {
+        const std::uint64_t first = va >> 12, last = (va + bytes - 1) >> 12;
+        for (const Live& l : live)
+            if ((l.memory >> 12) <= last && first <= ((l.memory + l.bytes - 1) >> 12)) return true;
+        return false;
+    };
+    std::uint64_t queries = 0, hits = 0, longs = 0;
+    const auto ask = [&](std::uint64_t va, std::uint64_t bytes) {
+        bool m = false, h = false, s = false;
+        const Live* first = nullptr;
+        model(live, va, bytes, &m, &h, &s, &first);
+        check(ix.exact(va, bytes), "the lists reach every home and the range", va, bytes);
+        HomeIndex::Hit hit;
+        const bool im = ix.meets(va, bytes, &hit);
+        check(im == m, "exact: meets", va, bytes);
+        check(ix.holding(va, bytes, nullptr) == h, "exact: holding", va, bytes);
+        check(ix.straddles(va, bytes) == s, "exact: straddles", va, bytes);
+        // (may_meet's "no" is exact at the pages: a "maybe" only where a home touches one of the range's pages; its quick
+        // test of the homes' bounds may say "no" on such a page past them)
+        check(!ix.may_meet(va, bytes) || touches_page(va, bytes), "exact: may_meet only where a home touches one of the range's pages", va, bytes);
+        check(!m || ix.may_meet(va, bytes), "exact: may_meet where a home meets the range", va, bytes);
+        if (im) {
+            // the one holding va, else the lowest starting inside the range
+            const Live* want = nullptr;
+            for (const Live& l : live)
+                if (l.memory <= va && va < l.memory + l.bytes) want = &l;
+            if (!want) want = first;
+            check(want && hit.index == want->index && hit.memory == want->memory && hit.bytes == want->bytes, "exact: the home named", va, bytes);
+        }
+        ++queries;
+        hits += m;
+        longs += bytes > (1ull << 20);
+    };
+    for (int step = 0; step < 150000; ++step) {
+        const int what = static_cast<int>(r() % 8);
+        if (what < 2 && live.size() < 600) {  // a home made
+            const std::uint64_t m = spans[r() % 2] + ((r() % (16ull << 20)) & ~0xfull);
+            const std::uint32_t b = static_cast<std::uint32_t>(16 + (r() % 4 == 0 ? r() % 98304 : r() % 2048)) & ~0xfu;
+            if (!b || overlaps(m, b)) continue;
+            ix.insert(next, m, b);
+            live.push_back({next++, m, b});
+        } else if (what == 2 && !live.empty()) {  // a home ended
+            const std::size_t k = r() % live.size();
+            check(ix.erase(live[k].index, live[k].memory), "exact: erase", live[k].memory, live[k].bytes);
+            live[k] = live.back();
+            live.pop_back();
+        } else {  // a query
+            std::uint64_t va, bytes;
+            const int k = static_cast<int>(r() % 32);
+            bytes = k == 0 ? (1ull << 20) + r() % (64ull << 20) : k < 8 ? 64 + r() % (4ull << 20) : 4 + r() % 65536;
+            if (!live.empty() && r() % 2) {
+                const Live& l = live[r() % live.size()];
+                const int where = static_cast<int>(r() % 6);
+                va = where == 0   ? l.memory
+                     : where == 1 ? l.memory + r() % l.bytes
+                     : where == 2 ? l.memory + l.bytes - 4
+                     : where == 3 ? l.memory + l.bytes
+                     : where == 4 ? l.memory - std::min<std::uint64_t>(bytes, l.memory)  // ending at its start
+                                  : l.memory - 16;
+            } else {
+                va = edge - (40ull << 20) + r() % (140ull << 20);
+            }
+            ask(va, bytes);
+        }
+        if (step % 15000 == 0) check(ix.bits_consistent(), "the pages' bits and summary bits match the lists", step, live.size());
+    }
+    check(ix.bits_consistent(), "the pages' bits and summary bits match the lists at the end", 0, live.size());
+    {  // deterministic: a home across the leaf's edge, one 60 MiB above it; long ranges over empty words and summary words
+        HomeIndex e;
+        live.clear();
+        const auto put = [&](std::uint64_t m, std::uint32_t b) {
+            e.insert(next, m, b);
+            live.push_back({next++, m, b});
+        };
+        put(edge - 64, 128);
+        put(edge + (60ull << 20) + 4096, 256);
+        put(edge + (8ull << 20) + 2048, 256);
+        HomeIndex::Hit h;
+        check(e.meets(edge, 4, &h) && h.memory == edge - 64 && e.holding(edge, 4, nullptr), "a home across the leaf's edge holds its far side", 1, 4);
+        check(e.straddles(edge - 4096, 4096) && e.meets(edge - 4096, 4096, &h) && h.memory == edge - 64, "a range up to the edge meets it", 1, 4096);
+        check(e.meets(edge - (32ull << 20), 64ull << 20, &h) && h.memory == edge - 64, "a 64 MiB range around the edge: the first home inside it", 2, 64);
+        check(e.meets(edge + (9ull << 20), 52ull << 20, &h) && h.memory == edge + (60ull << 20) + 4096, "past empty words and summary words to the far home", 3, 52);
+        check(e.meets(edge + 128, 61ull << 20, &h) && h.memory == edge + (8ull << 20) + 2048, "the first home inside a long range", 3, 61);
+        check(!e.meets(edge + (9ull << 20), (51ull << 20) + 4096, &h) && !e.may_meet(edge + (9ull << 20), (51ull << 20) + 4096) &&
+                  !e.may_meet(edge + 4096, (8ull << 20) - 4096),
+              "a range ending at a home's page meets nothing, may not", 4, 60);
+        check(!e.meets(edge + (8ull << 20) + 1024, 64, nullptr) && e.may_meet(edge + (8ull << 20) + 1024, 64),
+              "just before a home on its page: may (the page), meets not", 5, 0);
+        check(e.meets(edge - (1ull << 20), 2ull << 20, &h) && h.memory == edge - 64, "from the leaf below into the next", 6, 2);
+        // A home past the lists' reach: the map answers, exactly; ended, the lists again.
+        const std::uint64_t top = 1ull << 40;
+        e.insert(next, top - 64, 128);
+        check(!e.exact(edge, 4) && e.meets(top - 32, 16, &h) && h.memory == top - 64 && e.meets(edge, 4, &h) && h.memory == edge - 64 &&
+                  !e.meets(edge + 4096, 64, nullptr),
+              "a home past 2^40: the map answers every range", 7, 0);
+        check(e.bits_consistent(), "the far home counted", 7, 1);
+        check(e.erase(next, top - 64), "the far home ended", 7, 2);
+        check(e.exact(edge, 4) && e.bits_consistent(), "the lists answer again", 7, 3);
+        for (const Live& l : live) check(e.erase(l.index, l.memory), "erase", l.memory, l.bytes);
+        check(!e.may_meet(edge - 64, 128) && !e.meets(edge - (32ull << 20), 64ull << 20, nullptr) && e.bits_consistent(),
+              "every home ended: no bit left", 8, 0);
+        live.clear();
+    }
+    std::printf("gxvk_homes_test: the pages' bits: %llu queries (%llu meeting a home, %llu over 1 MiB), the lists' answers exact\n",
+                static_cast<unsigned long long>(queries), static_cast<unsigned long long>(hits), static_cast<unsigned long long>(longs));
+}
+
 void concurrent_test() {
     using gxvk_homes::HomeIndex;
     HomeIndex ix;
@@ -609,6 +735,7 @@ int main() {
             }
         }
         check(ix.size() == live.size(), "size", 0, live.size());
+        if (step % 10000 == 0) check(ix.bits_consistent(), "the pages' bits match the lists", step, live.size());
     }
     // Every home erased: nothing meets anything, and the filter is back to "no".
     for (const Live& l : live) check(ix.erase(l.index, l.memory), "final erase", l.memory, l.bytes);
@@ -629,8 +756,10 @@ int main() {
         ix.reclaim();
         check(ix.retired() == 0, "freed once the reader left", ix.retired(), 0);
     }
+    check(ix.bits_consistent(), "the pages' bits match the lists after the random test", 0, 0);
     concurrent_test();
     region_stamp_test();
+    page_bits_test();
     std::printf("gxvk_homes_test: %llu queries, the filter said maybe to %llu; %d failures\n", static_cast<unsigned long long>(queries),
                 static_cast<unsigned long long>(maybes), g_failures.load());
     return g_failures.load() ? 1 : 0;
