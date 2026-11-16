@@ -1,6 +1,6 @@
 // The GPU's progress markers between the draws, for a device-loss report
 // (VK_AMD_buffer_marker, which NVIDIA's drivers have too: while a loading
-// screen is up by default, everywhere with BBHOST_GPU_CHECKPOINTS=amd;
+// screen is up by default, everywhere with BBHOST_GPU_CHECKPOINTS=markers;
 // gpu.cpp gpu_write_markers - the loading screens' window is at the end).
 //
 // Each draw and dispatch has two marker writes before it: the top of the pipe
@@ -191,19 +191,20 @@ Past past_word(const Ring<N>& ring, std::uint32_t reached, std::uint32_t after, 
 // the GPU flat out, several hundred frames a second - and none of them named
 // where the GPU was, the markers being off. In the world they cost frames
 // (the 1.5% above); a loading screen's length is set by the work the game's
-// loaders do, not by how many frames show. BBHOST_GPU_CHECKPOINTS=amd writes
-// them everywhere, =0 never.
+// loaders do, not by how many frames show. BBHOST_GPU_CHECKPOINTS=markers
+// writes them everywhere, =0 never.
 enum class Mode : int { kOff, kLoading, kAlways };
 
 // What BBHOST_GPU_CHECKPOINTS asks (`env`, null when unset) on a device with
-// AMD's buffer markers (`buffer_markers`) or NVIDIA's checkpoints:
+// buffer markers (`buffer_markers`: VK_AMD_buffer_marker, which NVIDIA's
+// drivers have too) or NVIDIA's checkpoints:
 //   unset        the buffer markers while a loading screen is up
 //   0            none, not even in loading screens
-//   amd          the buffer markers everywhere
+//   markers      the buffer markers everywhere (amd, its first name, the same)
 //   1            NVIDIA's checkpoints before every draw and dispatch instead
 //   after-loss   as unset, and a start after a lost device marks everything,
 //                for the three starts its note gives (gpu.cpp take_marked_start)
-//   amd-dry, loading-dry
+//   markers-dry (amd-dry), loading-dry
 //                everywhere / in loading screens, recorded as they would be and
 //                the GPU's writes left out where the device has no buffer
 //                markers (lavapipe: a check of the recording)
@@ -231,9 +232,9 @@ inline Arming arming(const char* env, bool buffer_markers, bool nv_checkpoints) 
         // none
     } else if (env[0] == '1') {
         a.nv = nv_checkpoints;
-    } else if (is("amd")) {
+    } else if (is("markers") || is("amd")) {
         a.mode = buffer_markers ? Mode::kAlways : Mode::kOff;
-    } else if (is("amd-dry")) {
+    } else if (is("markers-dry") || is("amd-dry")) {
         a.mode = Mode::kAlways;
         a.dry = !buffer_markers;
     } else if (is("loading-dry")) {

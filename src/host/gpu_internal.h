@@ -2856,7 +2856,7 @@ int recorder_note_buffers(const gpu_markers::Note& n, NoteBuffer (&out)[2]);
 void report_marker_words(std::uint32_t started, std::uint32_t finished, std::uint32_t reached, bool locked);
 void report_between_draws(std::uint32_t started, std::uint32_t reached, bool locked);
 // BBHOST_TEST_LOSS_REPORT=<flip> (gpu.cpp): the loss report made once from the ops the recorder noted
-// (BBHOST_GPU_CHECKPOINTS=amd-dry records them on lavapipe) and words made to fit them - no loss, no GPU hang.
+// (BBHOST_GPU_CHECKPOINTS=markers-dry records them on lavapipe) and words made to fit them - no loss, no GPU hang.
 void test_loss_report();
 // For it (recorder.cpp): the newest transfer barrier out of the transfer stage noted after a draw with a transfer batch
 // of copies and fills before it (`out`, and that draw's marker `out_after` - or the window's, where no draw has one),

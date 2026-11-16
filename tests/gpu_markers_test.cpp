@@ -12,7 +12,7 @@
 // nothing in the world); the window's steps where recordings begin - opened
 // at the first after a loading screen came up, held for its grace after it
 // went and opened again only by the next, never in the world, and once for
-// good with =amd; its marks, which no draw's, dispatch's or submission's is
+// good with =markers (or =amd); its marks, which no draw's, dispatch's or submission's is
 // and never 0; and the words read back as the report reads them - nothing
 // reached, a window begun, inside one, past its end, and whether what came
 // before had finished.
@@ -224,17 +224,25 @@ int main() {
         // =0: none at all, not even in loading screens.
         a = arming("0", true, true);
         check(a.mode == Mode::kOff && !a.nv && !a.after_loss && !a.dry, "=0: none");
-        // =amd: everywhere where there are buffer markers.
+        // =markers: everywhere where there are buffer markers; =amd, its first name, the same.
+        a = arming("markers", true, true);
+        check(a.mode == Mode::kAlways && !a.dry && !a.nv && !a.unknown, "=markers: everywhere");
+        a = arming("markers", false, true);
+        check(a.mode == Mode::kOff && !a.nv && !a.unknown, "=markers without buffer markers: none");
         a = arming("amd", true, true);
-        check(a.mode == Mode::kAlways && !a.dry && !a.nv, "=amd: everywhere");
+        check(a.mode == Mode::kAlways && !a.dry && !a.nv && !a.unknown, "=amd: everywhere, as =markers");
         a = arming("amd", false, true);
-        check(a.mode == Mode::kOff && !a.nv, "=amd without buffer markers: none");
+        check(a.mode == Mode::kOff && !a.nv && !a.unknown, "=amd without buffer markers: none, as =markers");
         // =1: NVIDIA's checkpoints, no buffer markers.
         a = arming("1", true, true);
         check(a.nv && a.mode == Mode::kOff, "=1: NVIDIA's checkpoints instead");
         a = arming("1", true, false);
         check(!a.nv && a.mode == Mode::kOff, "=1 without them: none");
-        // The dry ones: recorded where the device has none.
+        // The dry ones: recorded where the device has none (=markers-dry, or =amd-dry).
+        a = arming("markers-dry", false, false);
+        check(a.mode == Mode::kAlways && a.dry && !a.unknown, "=markers-dry on lavapipe: everywhere, recorded only");
+        a = arming("markers-dry", true, false);
+        check(a.mode == Mode::kAlways && !a.dry && !a.unknown, "=markers-dry with buffer markers: written");
         a = arming("amd-dry", false, false);
         check(a.mode == Mode::kAlways && a.dry, "=amd-dry on lavapipe: everywhere, recorded only");
         a = arming("amd-dry", true, false);
@@ -263,6 +271,10 @@ int main() {
         check(a.unknown && !a.after_loss, "a prefix of after-loss is not after-loss");
         a = arming("amd-dryer", false, false);
         check(a.unknown && !a.dry && a.mode == Mode::kOff, "amd-dry with more after it is not amd-dry");
+        a = arming("marker", true, false);
+        check(a.unknown && a.mode == Mode::kLoading, "a prefix of markers is not markers");
+        a = arming("markers-", true, false);
+        check(a.unknown && a.mode == Mode::kLoading, "markers with more after it is not markers");
     }
     {
         // The marks: kind 0, never 0, the beginning's low bit set, the number above it; apart from every draw's,

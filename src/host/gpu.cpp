@@ -3861,7 +3861,7 @@ void start_memory_reserve();  // below, beside the image heap
 void vram_reserve_init();     // the same
 
 bool g_use_buffer_marker = false;  // VK_AMD_buffer_marker checkpoints (gpu_checkpoint)
-bool g_dry_buffer_marker = false;  // BBHOST_GPU_CHECKPOINTS=amd-dry or loading-dry on a device without them: recorded, not written
+bool g_dry_buffer_marker = false;  // BBHOST_GPU_CHECKPOINTS=markers-dry or loading-dry on a device without them: recorded, not written
 // When they are written (host/gpu_markers.h): while a loading screen is up by
 // default; the window as the command processor records it (markers_live), and
 // where it stands, under g.mu.
@@ -4409,7 +4409,7 @@ bool init_locked() {
         // said nothing through VK_EXT_device_fault): AMD's buffer markers
         // (NVIDIA's drivers have them too) while a loading screen is up -
         // where the losses come - and nothing of them in the world, where they
-        // cost frames: two marker writes a draw. BBHOST_GPU_CHECKPOINTS=amd
+        // cost frames: two marker writes a draw. BBHOST_GPU_CHECKPOINTS=markers
         // writes them everywhere and =0 never; =1 puts NVIDIA's checkpoints
         // before every draw and dispatch instead (vkCmdSetCheckpointNV was
         // ~160 ns of each draw's ~11 us on the command processor, and they are
@@ -4418,11 +4418,11 @@ bool init_locked() {
         // with whichever this driver has - buffer markers first: they land in
         // host memory, readable after the loss, and NVIDIA's Linux driver
         // returned no checkpoints at all at three losses (an RTX 2060,
-        // 615.71); =amd-dry and =loading-dry record them where the device has
+        // 615.71); =markers-dry and =loading-dry record them where the device has
         // none (lavapipe; with BBHOST_MARKER_TRACE), the writes left out.
         const char* e = std::getenv("BBHOST_GPU_CHECKPOINTS");
         gpu_markers::Arming arm = gpu_markers::arming(e, c.buffer_marker, c.checkpoints);
-        if (arm.unknown) host_log("gpu: BBHOST_GPU_CHECKPOINTS=%s is not understood: as unset (amd, 0, 1, after-loss)", e);
+        if (arm.unknown) host_log("gpu: BBHOST_GPU_CHECKPOINTS=%s is not understood: as unset (markers, 0, 1, after-loss)", e);
         std::string why;
         if (arm.after_loss && take_marked_start(why)) {
             gpu_markers::after_loss_start(arm, c.buffer_marker);
@@ -5204,12 +5204,12 @@ bool init_locked() {
             g.has_checkpoints = false;
         } else {
             std::memset(g.marker_buf.map, 0, 256);
-            host_log("gpu: AMD buffer markers on each draw and dispatch, and the front end's word before the ops between them where "
+            host_log("gpu: buffer markers on each draw and dispatch, and the front end's word before the ops between them where "
                      "it stops or the pass changes, %s (a device loss names the work; BBHOST_GPU_MARKER_OPS=all: before every op)%s",
                      g_marker_mode == gpu_markers::Mode::kAlways
-                         ? "everywhere (BBHOST_GPU_CHECKPOINTS=amd)"
-                         : "while a loading screen is up - none in the world (BBHOST_GPU_CHECKPOINTS=amd: everywhere, =0: never)",
-                     g_dry_buffer_marker ? " - recorded only, the device has no buffer markers (BBHOST_GPU_CHECKPOINTS=amd-dry, loading-dry)" : "");
+                         ? "everywhere (BBHOST_GPU_CHECKPOINTS=markers)"
+                         : "while a loading screen is up - none in the world (BBHOST_GPU_CHECKPOINTS=markers: everywhere, =0: never)",
+                     g_dry_buffer_marker ? " - recorded only, the device has no buffer markers (BBHOST_GPU_CHECKPOINTS=markers-dry, loading-dry)" : "");
         }
     }
     if (g.device && g.has_checkpoints && !g_use_buffer_marker) {
@@ -7359,10 +7359,10 @@ public:
     }
     void log_all() const {
         if (seen_.empty()) return;
-        host_log("gpu: AMD marker: the memory of the buffers these ops name (read now from the host's own registries%s):",
+        host_log("gpu: buffer marker: the memory of the buffers these ops name (read now from the host's own registries%s):",
                  locked_ ? "" : "; the renderer's lock was busy");
         for (const Seen& e : seen_) {
-            host_log("gpu: AMD marker:   buffer 0x%llx: %s", static_cast<unsigned long long>(e.buffer), e.m.detail.c_str());
+            host_log("gpu: buffer marker:   buffer 0x%llx: %s", static_cast<unsigned long long>(e.buffer), e.m.detail.c_str());
         }
     }
 
@@ -7416,13 +7416,13 @@ void report_between_draws(std::uint32_t started, std::uint32_t reached, bool loc
     if (!reached) return;
     const OpWindow w = recorder_op_window(started, reached, 24);
     if (!w.read) {
-        host_log("gpu: AMD marker: of the ops between draws, the GPU's front end had reached op %u (the recorder's notes were busy: "
+        host_log("gpu: buffer marker: of the ops between draws, the GPU's front end had reached op %u (the recorder's notes were busy: "
                  "not read)",
                  reached);
         return;
     }
     const std::string s = w.word.seq ? recorder_note_text(w.word, true) : std::string();
-    host_log("gpu: AMD marker: of the ops between draws, the GPU's front end had reached op %u%s%s", reached, s.empty() ? "" : ": ",
+    host_log("gpu: buffer marker: of the ops between draws, the GPU's front end had reached op %u%s%s", reached, s.empty() ? "" : ": ",
              s.c_str());
     const unsigned kind = started >> 30;
     // (A window's beginning, its ops noted as after it: the ops listed, nothing inferred of a draw.)
@@ -7430,13 +7430,13 @@ void report_between_draws(std::uint32_t started, std::uint32_t reached, bool loc
     const bool inferable = kind == 1 || kind == 2 || window;
     const std::string what = marker_text(started);
     if (w.other) {
-        host_log("gpu: AMD marker: that is the presenter's command buffer, whose place among the stream's ops its number does not "
+        host_log("gpu: buffer marker: that is the presenter's command buffer, whose place among the stream's ops its number does not "
                  "give: nothing said of %s from it",
                  what.c_str());
         return;
     }
     if (!w.word.seq) {
-        host_log("gpu: AMD marker: the recorder's notes no longer hold op %u (they keep the last 4096): nothing more said from it", reached);
+        host_log("gpu: buffer marker: the recorder's notes no longer hold op %u (they keep the last 4096): nothing more said from it", reached);
         return;
     }
     ReportLock lock(locked);
@@ -7445,7 +7445,7 @@ void report_between_draws(std::uint32_t started, std::uint32_t reached, bool loc
     // past it before that), its words, and the memory of the buffers it names.
     const auto op_line = [&buffers](char side, const gpu_markers::Note& n) {
         const std::string waits = recorder_note_waits_for(n);
-        host_log("gpu: AMD marker:   %c op %u%s%s%s: %s%s", side, n.seq, waits.empty() ? "" : " (a barrier: the front end waits there until ",
+        host_log("gpu: buffer marker:   %c op %u%s%s%s: %s%s", side, n.seq, waits.empty() ? "" : " (a barrier: the front end waits there until ",
                  waits.c_str(), waits.empty() ? "" : ")", recorder_note_text(n, false).c_str(), buffers.tags(n).c_str());
     };
     // The ops after the draw up to the word: all of them when they are few, else the first and the last ones (the
@@ -7454,12 +7454,12 @@ void report_between_draws(std::uint32_t started, std::uint32_t reached, bool loc
     if (listed) {
         constexpr std::size_t kAll = 40, kFirst = 10, kLast = 30;
         const std::size_t n = w.before.size();
-        host_log("gpu: AMD marker: the ops after %s up to that word, which the front end had reached (%zu; '<' before the word, '=' "
+        host_log("gpu: buffer marker: the ops after %s up to that word, which the front end had reached (%zu; '<' before the word, '=' "
                  "the word%s):",
                  what.c_str(), n + 1, w.reach.known ? "" : "; the ring has moved past the first of them");
         for (std::size_t k = 0; k < n; ++k) {
             if (n > kAll && k == kFirst) {
-                host_log("gpu: AMD marker:   (ops %u to %u not listed: %zu)", w.before[k].seq, w.before[n - kLast - 1].seq, n - kFirst - kLast);
+                host_log("gpu: buffer marker:   (ops %u to %u not listed: %zu)", w.before[k].seq, w.before[n - kLast - 1].seq, n - kFirst - kLast);
                 k = n - kLast - 1;
                 continue;
             }
@@ -7485,12 +7485,12 @@ void report_between_draws(std::uint32_t started, std::uint32_t reached, bool loc
     }
     if (!w.after.empty()) {
         const std::string then = w.past.more ? "; more after them, not listed" : next.empty() ? "; nothing noted after them" : "; then " + next;
-        host_log("gpu: AMD marker: the ops %s with no word of their own - the GPU was in these, or had not started them (%zu, '>')%s:",
+        host_log("gpu: buffer marker: the ops %s with no word of their own - the GPU was in these, or had not started them (%zu, '>')%s:",
                  after_what.c_str(), w.after.size(), then.c_str());
         for (const gpu_markers::Note& n : w.after) op_line('>', n);
         buffers.name_all(w.after);
     } else {
-        host_log("gpu: AMD marker: no op without a word of its own %s: %s", after_what.c_str(),
+        host_log("gpu: buffer marker: no op without a word of its own %s: %s", after_what.c_str(),
                  next.empty() ? "nothing noted after it" : ("the next is " + next).c_str());
     }
     if (!listed && w.word.seq) {  // (the word's own buffers, a dispatch's arguments say, in the list too)
@@ -7506,18 +7506,18 @@ void report_between_draws(std::uint32_t started, std::uint32_t reached, bool loc
     if (window) return;
     if (!inferable) {
         if (waits.empty()) {
-            host_log("gpu: AMD marker: the front end had come to %s: the GPU stopped in it, in work before it that had not finished, or in "
+            host_log("gpu: buffer marker: the front end had come to %s: the GPU stopped in it, in work before it that had not finished, or in "
                      "the ops after it listed above %s",
                      at_word.c_str(), rule);
         } else {
-            host_log("gpu: AMD marker: the front end had come to %s: the GPU stopped there, in that work (whatever of it had not "
+            host_log("gpu: buffer marker: the front end had come to %s: the GPU stopped there, in that work (whatever of it had not "
                      "finished), or past it, in the ops after it listed above %s",
                      at_word.c_str(), rule);
         }
         return;
     }
     if (!w.reach.ops) {
-        host_log("gpu: AMD marker: the word was noted before %s: the front end had come to no op after it with a word of its own - "
+        host_log("gpu: buffer marker: the word was noted before %s: the front end had come to no op after it with a word of its own - "
                  "the GPU stopped in it, or in the ops after it listed above",
                  what.c_str());
         return;
@@ -7528,17 +7528,17 @@ void report_between_draws(std::uint32_t started, std::uint32_t reached, bool loc
         for (const gpu_markers::Note& n : w.before)
             if (n.seq == w.reach.holds && !recorder_note_waits_for(n).empty()) held = recorder_note_waits_for(n);
         if (waits.empty()) {
-            host_log("gpu: AMD marker: past op %u, a barrier that holds the front end until %s: %s had finished. The GPU stopped "
+            host_log("gpu: buffer marker: past op %u, a barrier that holds the front end until %s: %s had finished. The GPU stopped "
                      "after that barrier: in the ops from op %u on, %s among them, or in the ops after the word listed above %s",
                      w.reach.holds, held.c_str(), what.c_str(), w.reach.holds + 1, at_word.c_str(), rule);
         } else {
-            host_log("gpu: AMD marker: past op %u, a barrier that holds the front end until %s: %s had finished. The GPU stopped "
+            host_log("gpu: buffer marker: past op %u, a barrier that holds the front end until %s: %s had finished. The GPU stopped "
                      "after that barrier: held at %s - in what of that, from op %u on, had not finished - or past it, in the ops "
                      "after the word listed above %s",
                      w.reach.holds, held.c_str(), what.c_str(), at_word.c_str(), w.reach.holds + 1, rule);
         }
     } else {
-        host_log("gpu: AMD marker: no barrier that holds the front end between %s and the word: %s may not have finished - the GPU "
+        host_log("gpu: buffer marker: no barrier that holds the front end between %s and the word: %s may not have finished - the GPU "
                  "stopped in it, in the ops after it up to %s, or in the ops after the word listed above %s",
                  what.c_str(), what.c_str(), at_word.c_str(), rule);
     }
@@ -7550,7 +7550,7 @@ void report_marker_words(std::uint32_t started, std::uint32_t finished, std::uin
     const auto say = [](const char* what, std::uint32_t v) {
         const unsigned kind = v >> 30;
         const std::uint64_t which = v & 0x3fffffff;
-        host_log("gpu: AMD marker: the GPU had %s %s", what, marker_text(v).c_str());
+        host_log("gpu: buffer marker: the GPU had %s %s", what, marker_text(v).c_str());
         if (kind == 1) describe_draw_record(which);
         if (kind == 2) {
             const char* n = g_dispatch_names[which % 256];
@@ -7564,35 +7564,35 @@ void report_marker_words(std::uint32_t started, std::uint32_t finished, std::uin
     switch (at.where) {
     case gpu_markers::Where::kNothing:
         if (loading_only) {
-            host_log("gpu: AMD markers: the GPU had reached none - they are written only while a loading screen is up, and this "
+            host_log("gpu: buffer markers: the GPU had reached none - they are written only while a loading screen is up, and this "
                      "run's GPU work had not reached one's: the device was lost in the world or at the title, where the markers "
-                     "are off. BBHOST_GPU_CHECKPOINTS=amd writes them there too, at some cost to the frame rate");
+                     "are off. BBHOST_GPU_CHECKPOINTS=markers writes them there too, at some cost to the frame rate");
         } else {
-            host_log("gpu: AMD markers: the GPU had reached none yet");
+            host_log("gpu: buffer markers: the GPU had reached none yet");
         }
         return;
     case gpu_markers::Where::kEnded:
-        host_log("gpu: AMD markers: the GPU's front end had passed %s: the device was lost in work recorded after that loading "
-                 "screen, in the world, where the markers are off - BBHOST_GPU_CHECKPOINTS=amd writes them there too, at some cost to "
+        host_log("gpu: buffer markers: the GPU's front end had passed %s: the device was lost in work recorded after that loading "
+                 "screen, in the world, where the markers are off - BBHOST_GPU_CHECKPOINTS=markers writes them there too, at some cost to "
                  "the frame rate",
                  marker_text(started).c_str());
         if (at.finished_all) {
-            host_log("gpu: AMD markers: everything recorded before that end had finished");
+            host_log("gpu: buffer markers: everything recorded before that end had finished");
         } else {
             say("finished everything before", finished);
-            host_log("gpu: AMD markers: not everything before that end had finished: the GPU may have stopped in the loading "
+            host_log("gpu: buffer markers: not everything before that end had finished: the GPU may have stopped in the loading "
                      "screen's last work from there on");
         }
         return;
     case gpu_markers::Where::kBegun:
-        host_log("gpu: AMD markers: the GPU's front end had reached %s%s, and none of its draws or dispatches", marker_text(started).c_str(),
+        host_log("gpu: buffer markers: the GPU's front end had reached %s%s, and none of its draws or dispatches", marker_text(started).c_str(),
                  loading_only ? " (a loading screen's)" : "");
         if (!at.finished_all) say("finished everything before", finished);
         report_between_draws(started, reached, locked);
         return;
     case gpu_markers::Where::kInside:
         if (loading_only) {
-            host_log("gpu: AMD markers: the device was lost inside a loading screen's markers' window (the loading screen and the "
+            host_log("gpu: buffer markers: the device was lost inside a loading screen's markers' window (the loading screen and the "
                      "%llu ms after it)",
                      static_cast<unsigned long long>(gpu_markers::kWindowGraceMs));
         }
@@ -7611,7 +7611,7 @@ void report_checkpoints() {
     if (!g.has_checkpoints) return;
     if (g.cmd_buffer_marker && g.marker_buf.map) {
         if (g_dry_buffer_marker) {
-            host_log("gpu: AMD markers: recorded only, the device has none to write - nothing to read (BBHOST_GPU_CHECKPOINTS=amd-dry, "
+            host_log("gpu: buffer markers: recorded only, the device has none to write - nothing to read (BBHOST_GPU_CHECKPOINTS=markers-dry, "
                      "loading-dry; BBHOST_TEST_LOSS_REPORT reads the recorded ops as a loss would)");
             return;
         }
@@ -7628,7 +7628,7 @@ void report_checkpoints() {
     get_data(g.queue, &n, nullptr);
     if (!n) {
         host_log("gpu: the driver kept no checkpoints for the device loss (NVIDIA's Linux driver has given none at three); "
-                 "BBHOST_GPU_CHECKPOINTS=amd names the draw through buffer markers instead");
+                 "BBHOST_GPU_CHECKPOINTS=markers names the draw through buffer markers instead");
         return;
     }
     std::vector<VkCheckpointDataNV> data(n, {VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
@@ -14600,7 +14600,7 @@ BufferMemory buffer_memory_for_report(VkBuffer b, bool offset_known, std::uint64
 }
 
 // BBHOST_TEST_LOSS_REPORT=<flip> (host_gpu_resources_report: at the first 300-flip report once that many flips have
-// been shown): the report a device loss would make, from the ops the recorder noted (BBHOST_GPU_CHECKPOINTS=amd-dry
+// been shown): the report a device loss would make, from the ops the recorder noted (BBHOST_GPU_CHECKPOINTS=markers-dry
 // records them on lavapipe; amd on a GPU that has buffer markers) and words made to fit them - nothing lost or hung:
 //   - the newest transfer barrier out of the transfer stage after a draw whose batch holds copies and fills (as an
 //     RTX 2060's loss after the light composite read): started and finished that draw's marker, the word the barrier's
@@ -14612,7 +14612,7 @@ void test_loss_report() {
     const TestWords tw = recorder_test_words();
     if (!tw.out && !tw.in) {
         host_log("gpu: loss report test: no transfer barrier among the last of the %u ops noted - the "
-                 "markers note them (BBHOST_GPU_CHECKPOINTS=amd-dry on a device without them)",
+                 "markers note them (BBHOST_GPU_CHECKPOINTS=markers-dry on a device without them)",
                  tw.noted);
         return;
     }
@@ -15141,7 +15141,7 @@ void host_gpu_report() {
         std::memcpy(&started, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kStarted, 4);
         std::memcpy(&finished, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kFinishedBefore, 4);
         std::memcpy(&reached, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kOpReached, 4);
-        host_log("gpu: AMD markers at exit (%s, %u window%s, the last %s): last started %s, everything finished before %s; ops between "
+        host_log("gpu: buffer markers at exit (%s, %u window%s, the last %s): last started %s, everything finished before %s; ops between "
                  "draws: the last the front end reached %u (the last noted with a word %u)",
                  g_marker_mode == gpu_markers::Mode::kAlways ? "everywhere" : "in loading screens", windows, windows == 1 ? "" : "s",
                  open ? "open" : "closed", marker_text(started).c_str(), marker_text(finished).c_str(), reached, recorder_last_op_note());
