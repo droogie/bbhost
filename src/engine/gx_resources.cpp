@@ -1278,7 +1278,7 @@ GUEST_ABI std::int64_t scaleform_init_hook(std::uint64_t, const std::uint64_t* s
 // A Scaleform texture plane as a resource of the registry's
 // (BBHOST_RES_SCALEFORM): a 2D texture over [memory, +size) with its data in,
 // a new generation - unless a live GX resource holds that memory already.
-void register_scaleform_plane(std::uint64_t texture, unsigned plane, std::uint64_t memory, std::uint32_t size) {
+void register_scaleform_plane(std::uint64_t texture, unsigned plane, std::uint64_t memory, std::uint32_t size, const std::uint32_t* tsharp) {
     const std::uint64_t key = scaleform_key(texture, plane);
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -1302,6 +1302,15 @@ void register_scaleform_plane(std::uint64_t texture, unsigned plane, std::uint64
     e.info.created_submit = hle_gnm_submitted_total();
     e.info.initial_data = true;
     e.info.write_seq = g_write_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    // S7.4: its T#'s view by an id of its own, the id's generation the plane's (targets and views by generation).
+    if (tsharp) {
+        e.info.view_words = gx_words_hash(reinterpret_cast<const std::uint8_t*>(tsharp));
+        e.info.view_id = g_obj_next.fetch_add(1, std::memory_order_relaxed);
+        IdGen& ig = g_id_gen[e.info.view_id & (kIdGenSlots - 1)];
+        ig.id.store(0, std::memory_order_relaxed);
+        ig.gen.store(e.info.gen, std::memory_order_relaxed);
+        ig.id.store(e.info.view_id, std::memory_order_release);
+    }
     g_sf_registered.fetch_add(1, std::memory_order_relaxed);
     register_entry(e.holder, e);
 }
@@ -1326,7 +1335,7 @@ void note_scaleform_texture(std::uint64_t texture) {
                      i, (t[2] & 0x3fff) + 1, ((t[2] >> 14) & 0x3fff) + 1, (t[1] >> 20) & 0x3f, static_cast<unsigned long long>(memory), size);
         }
         if (!memory || memory == ~0ull || !size) continue;
-        if (g_res_scaleform) register_scaleform_plane(texture, i, memory, size);
+        if (g_res_scaleform) register_scaleform_plane(texture, i, memory, size, t);
         if (!g_census) continue;
         std::lock_guard<std::mutex> lk(g_mu);
         g_yebis_by_memory[memory] = YebisObject{texture, size, 8};
@@ -2203,6 +2212,17 @@ bool gx_resource_at(std::uint64_t va, std::size_t bytes, GxResourceInfo* out) {
     g_lookup_hits.fetch_add(1, std::memory_order_relaxed);
     if (out) *out = r;
     return true;
+}
+
+std::uint32_t gx_scaleform_view_id(std::uint64_t memory, const std::uint32_t* words) {
+    if (!memory || !words) return 0;
+    const std::uint64_t hash = gx_words_hash(reinterpret_cast<const std::uint8_t*>(words));
+    std::lock_guard<std::mutex> lk(g_mu);
+    const auto it = g_by_memory.find(memory);
+    if (it == g_by_memory.end() || !(it->second & kScaleformKey)) return 0;
+    const auto h = g_by_holder.find(it->second);
+    if (h == g_by_holder.end() || !h->second.info.alive || !h->second.info.view_id || h->second.info.view_words != hash) return 0;
+    return h->second.info.view_id;
 }
 
 namespace {

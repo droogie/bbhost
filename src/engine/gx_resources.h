@@ -53,6 +53,10 @@ struct GxResourceInfo {
     // The submissions made when it was created (hle_gnm_submitted_total): a
     // host image something wrote in a later one is this resource's.
     std::uint64_t created_submit = 0;
+    // S7.4: a Scaleform plane's view - an id of its own (stage 2's entries by id) for its T# as Texture::Initialize
+    // wrote it (the words' hash): one T#, one id, never reused for other words.
+    std::uint32_t view_id = 0;
+    std::uint64_t view_words = 0;
 };
 // A guest address as Binary Ninja shows it (the preferred slide).
 std::uint64_t gx_guest_to_bn(std::uint64_t va);
@@ -67,6 +71,9 @@ void gx_resources_install_late(ElfImage* image);
 std::uint64_t gx_resources_create_failures();
 // The live resource whose memory covers [va, va + bytes), if any.
 bool gx_resource_at(std::uint64_t va, std::size_t bytes, GxResourceInfo* out);
+// S7.4: the view id of the Scaleform plane whose memory starts at `memory` when `words` (its 8-dword T#) are the ones
+// it was registered with; 0 otherwise (a wrapped plane, another T#, none).
+std::uint32_t gx_scaleform_view_id(std::uint64_t memory, const std::uint32_t* words);
 // Whether live GX buffers (type 1) cover every byte of [va, va + bytes): the
 // CPU writes such memory through GX's Map or a creation with data, which the
 // buffer shadow's mirrors are told of (host_gpu_shadow_gx_write).

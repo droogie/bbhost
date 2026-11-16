@@ -5025,6 +5025,7 @@ const char* const kWhyName[kWhys] = {"built", "no shader pair", "the VS's table 
                                      "a constant-buffer slot 13 or 14 in use", "the uniform block not taken",
                                      "a constant buffer other than the uniform block", "its token's slot busy"};
 std::atomic<std::uint64_t> g_why[kWhys] = {}, g_taken{0}, g_placed{0}, g_place_failed{0}, g_unmatched{0};
+std::atomic<std::uint64_t> g_tex_by_id{0}, g_tex_by_words{0};
 constexpr int kUniformSlot = 13;  // Gnm's slot 15 (a shader's embedded block) in GX's 14-slot records
 
 Why stage(ScaleformDraw& d, int k, std::uint64_t obj, std::uint64_t layout, GxStageRecords& s, GxDrawObjects& o) {
@@ -5066,7 +5067,11 @@ Why stage(ScaleformDraw& d, int k, std::uint64_t obj, std::uint64_t layout, GxSt
         if (const std::uint32_t* w = words(u16(0x22 + 2 * t), 8)) {
             std::memcpy(s.obj_tex + 32 * t, w, 32);
             s.obj_tex_set |= 1ull << t;
-            s.obj_tex_id[t] = 0;  // (by its words; planes by id are step 2)
+            // A plane Scaleform made (Texture::Initialize) by its view's id while the T# is the one it was made with;
+            // others (a plane over a GX resource's memory, another T#) by their words.
+            const std::uint64_t base = (static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xff) << 32)) << 8;
+            s.obj_tex_id[t] = gx_scaleform_view_id(base, w);
+            (s.obj_tex_id[t] ? g_tex_by_id : g_tex_by_words).fetch_add(1, std::memory_order_relaxed);
             s.mask[0] |= 1ull << t;
         }
     }
@@ -8452,9 +8457,10 @@ void report_scaleform() {
         for (int k = 0; k < sf_obj::kWhys; ++k)
             if (const std::uint64_t n = sf_obj::g_why[k].load()) appendf(why, " %s %llu;", sf_obj::kWhyName[k], static_cast<ull>(n));
         host_log("gx-scaleform: by identity (S7.4, BBHOST_SF_OBJECTS=%d):%s taken by the CP %llu (uniform blocks placed %llu, not %llu; "
-                 "no record in the map %llu)", objects, why.empty() ? " none;" : why.c_str(), static_cast<ull>(sf_obj::g_taken.load()),
-                 static_cast<ull>(sf_obj::g_placed.load()), static_cast<ull>(sf_obj::g_place_failed.load()),
-                 static_cast<ull>(sf_obj::g_unmatched.load()));
+                 "no record in the map %llu); textures by their plane's id %llu, by their words %llu", objects, why.empty() ? " none;" : why.c_str(),
+                 static_cast<ull>(sf_obj::g_taken.load()), static_cast<ull>(sf_obj::g_placed.load()), static_cast<ull>(sf_obj::g_place_failed.load()),
+                 static_cast<ull>(sf_obj::g_unmatched.load()), static_cast<ull>(sf_obj::g_tex_by_id.load()),
+                 static_cast<ull>(sf_obj::g_tex_by_words.load()));
         if (objects == 2) host_log("gx-scaleform:   compared (BBHOST_SF_OBJECTS=2): %s", host_gpu_mw_compare_report().c_str());
     }
     std::uint64_t calls = 0;
