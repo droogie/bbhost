@@ -72,6 +72,22 @@ of all its bytes (`BBHOST_HOST_LISTS=1`, the default; a range no list covers
 is walked, counted by reason; `=0` walks every range as before, `=2` records
 the lists and checks them against the walk, range by range).
 
+**Programs.** With `BBHOST_CP_PROGRAMS=1` the command processor no longer
+walks what it is handed: a range handed over as its list's packets runs as a
+program, each packet once and in order through the walk's own handlers, with
+no header read - as a GX list's spans do (`BBHOST_GXVK_LIST_TOKEN`); an
+indirect buffer's callee is taken from its own list where the call is met; a
+range with no list that holds only NOPs of no token (Scaleform's once-a-frame
+marker, alone in its buffer) is handed over as nothing; and a constant-engine
+buffer that does nothing outside the constant engine (the game's: NOPs and a
+constant-RAM write no dump reads) is dropped - after one that does more, none
+is. Anything else is walked as before, counted by reason. The exit report's
+`cp programs` line counts the walk itself - ranges, callees, constant-engine
+packets stepped - and what ran in its place. `=0`, for now the default, walks
+the copies as before; `=2` walks them and compares each walk with its program
+packet for packet, the callees' and the NOP-only ranges' too, and watches the
+constant-engine buffers it would drop as they are stepped.
+
 **Labels.** A submission carries its labels, and a thread of the host's,
 `bb-labels`, writes them into guest memory in the order the command processor
 made them once the timeline semaphore says the submission has run: the
