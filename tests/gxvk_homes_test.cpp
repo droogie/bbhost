@@ -20,12 +20,14 @@
 // gives way wherever the homes are bound, by the rule or BBHOST_GXVK_HOMES=1).
 #include "host/gxvk_homes.h"
 #include "host/gxvk_homes_index.h"
+#include "host/gxvk_homes_settle.h"
 #include "host/list_resolve.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <random>
 #include <thread>
 #include <vector>
@@ -375,6 +377,206 @@ void none_memo_test() {
     }
     std::printf("gxvk_homes_test: none memo: %llu lookups, %llu answered by the memo, %llu stale\n", static_cast<unsigned long long>(queries),
                 static_cast<unsigned long long>(kept), static_cast<unsigned long long>(stale));
+}
+
+// Settled homes (host/gxvk_homes_settle.h, BBHOST_GXVK_HOMES_FLUSH=cpu) against a GPU that runs the submissions behind
+// the command processor: homes holding a value each, a ring of a few pieces of captures that the GX thread writes again
+// once a piece's tokens were walked and the newest submission that read one of its captures has completed (as
+// host/cb_capture.cpp's), copy-backs captured or not (the ring busy: the GPU path, a staged copy), bindings of a home's
+// own bytes or its capture, bindings past the capture's bytes and copies back to guest memory (the capture put in place
+// on the GPU first), GPU copies pending and recorded at flush points, submissions run one to three behind and retired
+// in order - each retire settling the ready homes before the GX thread may reuse a piece. Every read the GPU makes
+// must find the value the copy-backs' order gives at the point the binding was recorded; at the end every home holds
+// its newest value, none settling, the list empty.
+void settle_model_test() {
+    using namespace gxvk_homes;
+    constexpr int kHomes = 24, kPieces = 6, kPerPiece = 4;
+    std::mt19937_64 r(29);
+    struct Loc {
+        int kind = 0;  // 0 a home's bytes, 1 a ring slot, 2 a staged copy (never written again)
+        int a = 0, b = 0;
+    };
+    struct Cmd {
+        bool copy = false;
+        Loc loc;              // read: where; copy: the source
+        int dst = -1;         // copy: the home
+        std::uint64_t want = 0;
+    };
+    std::uint64_t home_mem[kHomes] = {}, logical[kHomes] = {};
+    Settle st[kHomes];
+    SettleList list;
+    std::uint64_t ring[kPieces][kPerPiece] = {};
+    std::uint32_t lap[kPieces] = {}, tokens[kPieces] = {};
+    std::uint64_t pserial[kPieces] = {};
+    int cur = -1, slot_n = kPerPiece;
+    std::vector<std::uint64_t> staged;
+    struct Pend {
+        int home;
+        Loc src;
+    };
+    std::vector<Pend> pending;
+    std::vector<Cmd> rec;
+    std::deque<std::pair<std::uint64_t, std::vector<Cmd>>> flight;  // submitted, not yet run
+    std::uint64_t flushes = 0, executed = 0, completed = 0, published = 0, next_value = 1;
+    std::uint64_t bad_reads = 0, reads = 0, settles = 0, captured = 0, missed = 0, edges = 0, cap_reads = 0;
+    const auto value_at = [&](const Loc& l) -> std::uint64_t {
+        return l.kind == 0 ? home_mem[l.a] : l.kind == 1 ? ring[l.a][l.b] : staged[static_cast<std::size_t>(l.a)];
+    };
+    const auto bound = [&](std::uint32_t piece, std::uint64_t serial) {
+        const int p = static_cast<int>(piece & 0xffff);
+        if ((piece >> 16) == lap[p] && pserial[p] < serial + 1) pserial[p] = serial + 1;
+    };
+    const auto capture = [&](std::uint64_t v, std::uint32_t* at, std::uint32_t* piece) {
+        if (cur < 0 || slot_n == kPerPiece) {
+            const int p = (cur + 1) % kPieces;
+            if (tokens[p] != 0 || pserial[p] > published) return false;  // still in use: not captured
+            cur = p;
+            slot_n = 0;
+            ++lap[p];
+            pserial[p] = 0;
+        }
+        ring[cur][slot_n] = v;
+        ++tokens[cur];
+        *at = static_cast<std::uint32_t>(cur * kPerPiece + slot_n++);
+        *piece = (lap[cur] << 16) | static_cast<std::uint32_t>(cur);
+        return true;
+    };
+    const auto cap_loc = [&](std::uint32_t at) { return Loc{1, static_cast<int>(at) / kPerPiece, static_cast<int>(at) % kPerPiece}; };
+    const auto flush = [&]() {
+        for (const Pend& p : pending) {
+            rec.push_back(Cmd{true, p.src, p.home, 0});
+            st[p.home].stamp_gpu(flushes);
+        }
+        pending.clear();
+    };
+    const auto unsettle = [&](int h) {
+        if (!st[h].settling()) return;
+        pending.push_back({h, cap_loc(st[h].at)});
+        bound(st[h].piece, flushes);
+        st[h].clear();
+        ++edges;
+    };
+    const auto read = [&](const Loc& l, int h) {
+        rec.push_back(Cmd{false, l, -1, logical[h]});
+        ++reads;
+    };
+    const auto submit = [&]() {
+        flush();
+        flight.emplace_back(flushes++, std::move(rec));
+        rec.clear();
+    };
+    const auto run_one = [&]() {
+        if (flight.empty()) return;
+        for (const Cmd& c : flight.front().second) {
+            if (c.copy) {
+                home_mem[c.dst] = value_at(c.loc);
+            } else if (value_at(c.loc) != c.want) {
+                if (++bad_reads <= 4) std::printf("FAIL: settle model: a read in submission %llu found %llu, wanted %llu (loc %d/%d/%d)\n",
+                                                  static_cast<unsigned long long>(flight.front().first), static_cast<unsigned long long>(value_at(c.loc)),
+                                                  static_cast<unsigned long long>(c.want), c.loc.kind, c.loc.a, c.loc.b);
+            }
+        }
+        flight.pop_front();
+        ++executed;
+    };
+    const auto retire = [&]() {
+        if (completed >= executed) return;
+        ++completed;
+        settles += list.retire(
+            completed, [&](std::uint32_t index) -> Settle* { return &st[index]; },
+            [&](std::uint32_t index, Settle& s) { home_mem[index] = ring[s.at / kPerPiece][s.at % kPerPiece]; });
+        published = completed;  // (after the settles: the GX thread may reuse a piece from here on)
+    };
+    for (int step = 0; step < 400000; ++step) {
+        const int what = static_cast<int>(r() % 100);
+        const int h = static_cast<int>(r() % kHomes);
+        if (what < 18) {  // a copy-back of home h, a new value
+            const std::uint64_t v = next_value++;
+            std::uint32_t at = 0, piece = 0;
+            const bool whole = r() % 16 != 0;
+            bool gpu_pending = false;  // a GPU copy into it pending (homes_settle_in_locked leaves the copy-back to the GPU path)
+            for (const Pend& p : pending) gpu_pending |= p.home == h;
+            const bool took = capture(v, &at, &piece);
+            if (took && whole && !gpu_pending && settle_takes(0, 64, 64)) {
+                st[h].set(at, piece, 64);
+                list.add(static_cast<std::uint32_t>(h), st[h]);
+                bound(piece, flushes);
+                ++captured;
+            } else {  // the GPU path: the capture (or, the ring busy, a staged copy) copied in, after the slot's capture
+                unsettle(h);
+                if (took) {
+                    pending.push_back({h, cap_loc(at)});
+                    bound(piece, flushes);
+                } else {
+                    staged.push_back(v);
+                    pending.push_back({h, Loc{2, static_cast<int>(staged.size() - 1), 0}});
+                }
+                ++missed;
+            }
+            if (took) --tokens[piece & 0xffff];  // (its token walked)
+            logical[h] = v;
+        } else if (what < 70) {  // a binding of home h (by handle or by address: the same choice)
+            const bool past = r() % 32 == 0;
+            const SettleBind b = settle_bind(st[h], 0, past ? 80 : 64);
+            if (past && st[h].settling()) check(b == SettleBind::kPast, "settle: a binding past the capture's bytes", static_cast<std::uint64_t>(h), 80);
+            if (b == SettleBind::kCapture) {
+                read(cap_loc(st[h].at), h);
+                bound(st[h].piece, flushes);
+                ++cap_reads;
+            } else {
+                if (b == SettleBind::kPast) {
+                    unsettle(h);
+                    flush();
+                }
+                // a GPU copy into it pending (the GPU path): the binding takes its source, as homes_bind_locked's
+                const Pend* newest = nullptr;
+                for (const Pend& p : pending)
+                    if (p.home == h) newest = &p;
+                if (newest) {
+                    read(newest->src, h);
+                    if (newest->src.kind == 1) bound((lap[newest->src.a] << 16) | static_cast<std::uint32_t>(newest->src.a), flushes);
+                } else {
+                    read(Loc{0, h, 0}, h);
+                    st[h].stamp_read(flushes);
+                }
+            }
+        } else if (what < 73) {  // home h copied back to guest memory (a GPU copy reading it, in stream order)
+            unsettle(h);
+            flush();
+            read(Loc{0, h, 0}, h);
+            st[h].stamp_read(flushes);
+        } else if (what < 80) {
+            flush();
+        } else if (what < 88 || rec.size() > 64) {
+            submit();
+        } else if (what < 96 || flight.size() > 3) {
+            run_one();
+        } else {
+            retire();
+        }
+        if (flight.size() > 3) run_one();
+        if (r() % 2) retire();
+    }
+    submit();
+    while (!flight.empty()) run_one();
+    while (completed < executed) retire();
+    submit();  // (the settles' homes read once more, by a recording after them)
+    for (int h = 0; h < kHomes; ++h) {
+        read(Loc{0, h, 0}, h);
+        check(!st[h].settling(), "settle: every home settled at the end", static_cast<std::uint64_t>(h), st[h].at);
+    }
+    submit();
+    while (!flight.empty()) run_one();
+    while (completed < executed) retire();
+    for (int h = 0; h < kHomes; ++h) check(home_mem[h] == logical[h], "settle: every home holds its newest value", static_cast<std::uint64_t>(h), home_mem[h]);
+    check(list.empty(), "settle: the list empty at the end", list.size(), 0);
+    check(bad_reads == 0, "settle: every read found the copy-backs' order's value", bad_reads, reads);
+    check(settles > captured / 2 && cap_reads > 0 && edges > 0, "settle: the model settles, binds captures and puts some in place on the GPU", settles, captured);
+    std::printf("gxvk_homes_test: settled homes: %llu reads (%llu of captures), %llu copy-backs captured and %llu settled, %llu on the GPU "
+                "(%llu captures put in place there); %llu wrong reads\n",
+                static_cast<unsigned long long>(reads), static_cast<unsigned long long>(cap_reads), static_cast<unsigned long long>(captured),
+                static_cast<unsigned long long>(settles), static_cast<unsigned long long>(missed), static_cast<unsigned long long>(edges),
+                static_cast<unsigned long long>(bad_reads));
 }
 
 void concurrent_test() {
@@ -750,6 +952,8 @@ int main() {
         check(flush_for("pass", Memory::kHost) == Flush::kPass && flush_for("defer", Memory::kDevice) == Flush::kDefer &&
                   flush_for("auto", Memory::kDevice) == Flush::kAuto && flush_for("auto", Memory::kHost) == Flush::kAuto,
               "BBHOST_GXVK_HOMES_FLUSH wins", 0, 1);
+        check(flush_for("cpu", Memory::kHost) == Flush::kCpu && flush_for("cpu", Memory::kDevice) == Flush::kDefer,
+              "BBHOST_GXVK_HOMES_FLUSH=cpu settles homes in host memory alone (device-local ones defer)", 0, 2);
         // The constant buffers' line: 96 MiB on a smaller integrated GPU in host memory, 128 elsewhere, a budget given wins.
         check(constant_line_mib(deck, Memory::kHost, false, 0) == 96 && constant_line_mib(apu_small, Memory::kHost, false, 0) == 96 &&
                   constant_line_mib(four, Memory::kHost, false, 0) == 128 && constant_line_mib(roomy, Memory::kDevice, false, 0) == 128 &&
@@ -862,6 +1066,7 @@ int main() {
     region_stamp_test();
     page_bits_test();
     none_memo_test();
+    settle_model_test();
     std::printf("gxvk_homes_test: %llu queries, the filter said maybe to %llu; %d failures\n", static_cast<unsigned long long>(queries),
                 static_cast<unsigned long long>(maybes), g_failures.load());
     return g_failures.load() ? 1 : 0;

@@ -1052,11 +1052,28 @@ transfers' count and bytes the same or fewer. What reading constants across
 the link costs depends on the machine: on the RTX 4070 under Linux the GPU's
 time did not move, on the laptop's RTX 3070 Ti under Windows it more than
 doubled at Central Yharnam. `BBHOST_GXVK_HOMES_MEMORY=device|host` picks the
-memory wherever homes are made; `BBHOST_GXVK_HOMES_FLUSH=pass|defer|auto`
+memory wherever homes are made; `BBHOST_GXVK_HOMES_FLUSH=pass|defer|auto|cpu`
 when their copy-backs go in place (auto: deferred while the pool commits
 nothing). The homes' memory, their budget's lines and the flush are one
 decision with the device (host/gxvk_homes.h `MemoryPolicy`) that every kind of
 home takes its blocks and room from.
+
+**Settled homes (`BBHOST_GXVK_HOMES_FLUSH=cpu`).** Where the homes lie in host
+memory and the GPU reads the same memory the CPU writes - an integrated GPU -
+a GPU copy of a copy-back into its home moves bytes the CPU could have put
+there, in a transfer batch with its barrier. With `cpu`, and the pool's
+segments off (as on a Steam Deck), a copy-back captured whole takes no GPU
+copy: the home's slot points at the capture, and every binding of the home -
+by handle or by address - binds the capture, until the command processor
+copies it into the home (a memcpy of about a kilobyte) at the retire of the
+last submission that read the home's old bytes, before the GX threads may
+write that capture's ring piece again (host/gxvk_homes_settle.h). The captures'
+ring and the homes then lie in host-cached memory, where the copy versions'
+and the imports' constant buffers lie with the homes off. A copy the captures
+miss, a binding past a capture's bytes and a copy back to guest memory put the
+capture in place on the GPU as before. With a setup's switch at 2 (compare),
+each binding today's path makes of a home is checked against what the settled
+home would bind, its capture or its own bytes, besides its mirror.
 
 The pool's splices give way to the run commit (`BBHOST_RUN_COMMIT`). Turned
 on by its setting, it keeps the homes off by default. On by Windows' default

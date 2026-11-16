@@ -2680,7 +2680,10 @@ struct CopyCapture {
     VkDeviceSize offset = 0;
     const void* map = nullptr;
 };
-bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const CopyCapture* cap = nullptr);
+// `home_settled` (=compare with settled homes): the copy-back's capture already set as its home's to settle - no copy into
+// the home beside the version.
+bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const CopyCapture* cap = nullptr,
+                              bool home_settled = false);
 // The pending versions' copies into place, recorded once no pass is open.
 void copy_versions_flush_locked();
 // Stage 4b.3a(i) (BBHOST_GXVK_HOMES=1): the twin homes' pending GPU copies from their captures, put in place as a batch of
@@ -2736,6 +2739,17 @@ int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, V
                          bool into_open_batch = false);
 // ...from the CPU bytes at `from` (a copy the captures missed), staged now.
 int homes_copy_in_staged_locked(std::uint64_t dst, std::uint64_t bytes, const void* from);
+// Settled homes (BBHOST_GXVK_HOMES_FLUSH=cpu, host/gxvk_homes_settle.h): a copy-back captured at `at` in ring piece `piece`
+// taken as its home's capture to settle - kHomeCopyTaken; kHomeCopyNotHome where it is not settled (no home there, a
+// part of one, a GPU copy pending into it, the policy off): the caller goes on as before.
+int homes_settle_in_locked(std::uint64_t dst, std::uint64_t bytes, std::uint32_t at, std::uint32_t piece);
+// ...at a submission's retire, `completed` submissions done - before that is published to the GX threads, which reuse a
+// captures' piece once the newest submission that read it has completed: the ready homes' captures copied in by the CPU.
+void homes_retired_locked(std::uint64_t completed);
+// ...the captures' ring as gpu.cpp made it (a capture binds by its buffer and device address), and whether it is to lie
+// in host-cached memory (the homes settled: the CPU reads it).
+void homes_ring_made(VkBuffer buffer, VkDeviceAddress address);
+bool homes_ring_cached();
 // A binding by address against the copies into homes still to land (as copy_version_lookup_locked's answers).
 int homes_pending_lookup_locked(std::uint64_t base, std::uint64_t bytes, Located* out);
 bool homes_pending_locked();

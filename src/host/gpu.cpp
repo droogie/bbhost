@@ -8451,6 +8451,9 @@ void retire_slot_locked(int k) {
     if (landing_on()) label_landing::land_through(sl.serial + 1);
     if (!sl.fill_checks.empty()) fills_retired_locked(sl);
     g.completed_submits = std::max(g.completed_submits, sl.serial + 1);
+    // Settled homes' captures copied in (host/gxvk_homes_settle.h) before the completion is published: a GX thread
+    // reuses a captures' piece once the newest submission that read it has completed (cb_capture::bound).
+    homes_retired_locked(g.completed_submits);
     g_completed_submits_seen.store(g.completed_submits, std::memory_order_relaxed);
     for (auto it = g.pending_writes.begin(); it != g.pending_writes.end();) {
         it = it->second.serial < g.completed_submits ? g.pending_writes.erase(it) : std::next(it);
@@ -14174,7 +14177,7 @@ void copy_versions_overlay_locked(std::uint64_t base, std::uint64_t bytes, std::
     }
 }
 
-bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const CopyCapture* cap) {
+bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const CopyCapture* cap, bool home_settled) {
     // Outside a pass the copy ends nothing; inside an open transfer batch it
     // costs nothing more, and a later transfer of the batch could read it.
     if (!g_copy_versions_mode || (g_copy_versions_mode == 1 && !render_pass_open_locked()) || g.in_transfer) return false;
@@ -14290,7 +14293,7 @@ bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
     note_gpu_write_over_marker("guest copy", dst, src, bytes);
     gxvk::heap_written(gxvk::kHeapGuardCopyVersion, dst, bytes);  // a copy-back's destination is never GX's upload heap (stage 1d.1)
     // BBHOST_GXVK_HOMES=compare: the home takes the version's bytes too, on the GPU and in its mirror (stage 4b.3c).
-    if (gxvk_homes::compare_on()) homes_copy_in_locked(dst, bytes, v.copy.buffer, v.offset, v.copy.map);
+    if (gxvk_homes::compare_on() && !home_settled) homes_copy_in_locked(dst, bytes, v.copy.buffer, v.offset, v.copy.map);
     copy_version_add(v);
     bump(g_cv_made);  // not a locked add: that waits for the copy to leave the write-combining buffers
     return true;
@@ -14426,9 +14429,16 @@ std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::ui
     if (!g.ok) return 0;
     if (!g_capture_ring.buffer && !g_capture_ring_tried) {
         g_capture_ring_tried = true;
-        if (create_upload_buffer(g_capture_ring, cb_capture::kRingBytes, "the copy-back captures (BBHOST_GXVK_HOMES)") && g_capture_ring.map) {
+        // Where the homes are settled by the CPU (BBHOST_GXVK_HOMES_FLUSH=cpu) the CPU reads the captures: host-cached
+        // memory, as the homes'.
+        const bool cached = homes_ring_cached();
+        if ((cached ? create_dev_buffer(g_capture_ring, cb_capture::kRingBytes, true, true)
+                    : create_upload_buffer(g_capture_ring, cb_capture::kRingBytes, "the copy-back captures (BBHOST_GXVK_HOMES)")) &&
+            g_capture_ring.map) {
             cb_capture::set_ring(g_capture_ring.map);
-            host_log("gxvk homes: the copy-back captures' ring made (%llu MiB)", static_cast<unsigned long long>(cb_capture::kRingBytes >> 20));
+            homes_ring_made(g_capture_ring.buffer, g_capture_ring.address);
+            host_log("gxvk homes: the copy-back captures' ring made (%llu MiB%s)", static_cast<unsigned long long>(cb_capture::kRingBytes >> 20),
+                     cached ? ", in host-cached memory: the CPU settles the homes from it" : "");
         } else {
             host_log("gxvk homes: the copy-back captures' ring could not be made: copy-backs as today");
         }
@@ -14447,7 +14457,10 @@ std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::ui
             cb_capture::compared(std::memcmp(cb_capture::bytes_at(at[i]), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(src[i])),
                                              bytes[i]) == 0,
                                  dst[i], src[i], bytes[i]);
-            if (!copy_version_make_locked(dst[i], src[i], bytes[i])) break;
+            // Settled homes compared (BBHOST_GXVK_HOMES_FLUSH=cpu): the capture set as the home's to settle - the mirror its
+            // bytes - and today's version without a copy of its own into the home.
+            const bool settled = homes_settle_in_locked(dst[i], bytes[i], at[i], piece) == kHomeCopyTaken;
+            if (!copy_version_make_locked(dst[i], src[i], bytes[i], nullptr, settled)) break;
             continue;
         }
         const VkDeviceSize ring_off = cb_capture::offset(at[i]);
@@ -14456,6 +14469,11 @@ std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::ui
         // copies defer, into the transfer batch open now if one is. One across a home's edge ended that home: a version,
         // as below.
         if (gxvk_homes::bind_on()) {
+            // Settled homes (BBHOST_GXVK_HOMES_FLUSH=cpu): the capture is the home's until the CPU copies it in - no GPU copy.
+            if (homes_settle_in_locked(dst[i], bytes[i], at[i], piece) == kHomeCopyTaken) {
+                cb_capture::count(cb_capture::kUseHomeSettled);
+                continue;
+            }
             const int r = homes_copy_in_locked(dst[i], bytes[i], g_capture_ring.buffer, ring_off, cb_capture::bytes_at(at[i]),
                                                g.in_transfer && homes_flush_deferred_now());
             if (r == kHomeCopyTaken) {

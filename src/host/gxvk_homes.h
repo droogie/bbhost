@@ -83,7 +83,11 @@
 // the home itself at its first use, no staging copy and no transfer (the range
 // is new, or freed only once the work that read it had run). The copy-backs
 // stay GPU copies from the captures' ring in stream order: a home's place must
-// not move while the pool's commits, made 1-2 flips ahead, bind it.
+// not move while the pool's commits, made 1-2 flips ahead, bind it - unless
+// BBHOST_GXVK_HOMES_FLUSH=cpu settles them (host/gxvk_homes_settle.h): where
+// the pool's segments are off, a copy-back captured whole is bound from its
+// capture until the CPU copies it into the home, once nothing in flight reads
+// the home's old bytes - no GPU copy, transfer batch or barrier for it.
 // BBHOST_GXVK_HOMES_APU (0 / 1 / 2): the homes on an integrated GPU -
 // device-local where it has 8 GiB of video memory or more, else in host memory
 // - and on by default there at any frame rate (its CPU time is its GPU's
@@ -308,8 +312,13 @@ enum class Kind : int { kConstant = 0, kVertex = 1, kKinds = 2 };
 // a pending copy's edge), the draws meanwhile binding the copy's source (the capture): about a third of the transfer
 // batches (an RTX 4070 at a true 60: 14.6 batches of the homes' copies a flip against the copy versions' 4.7 on the
 // old path). kAuto defers while the pool commits nothing (resting, or off). Homes in host memory defer: each of their
-// batches reads and writes host memory across the link, which an RTX 2060's device losses fell in.
-enum class Flush : int { kPass = 0, kDefer = 1, kAuto = 2 };
+// batches reads and writes host memory across the link, which an RTX 2060's device losses fell in. kCpu (settled
+// homes, host/gxvk_homes_settle.h): homes in host memory, where the pool's segments are off, take no GPU copy for a
+// copy-back captured whole - the bindings take its capture until the CPU copies it into the home at the retire of the
+// last submission that read the home's own bytes; the copies the captures miss defer as kDefer's. The captures' ring
+// then lies in host-cached memory (the CPU reads it to settle) and so do the homes, as the copy versions' and the
+// imports' constant buffers do where homes are off.
+enum class Flush : int { kPass = 0, kDefer = 1, kAuto = 2, kCpu = 3 };
 struct MemoryPolicy {
     Memory memory = Memory::kNone;           // where every home's blocks lie
     std::uint32_t memory_type = 0xffffffffu;  // host memory: the Vulkan memory type its blocks take (device-local: create_dev_buffer's)
@@ -317,12 +326,14 @@ struct MemoryPolicy {
     Flush flush = Flush::kPass;              // when the pending copy-backs into homes are put in place
 };
 // The flush by the switch's value (null or empty: unset) and the homes' memory: unset, host memory defers and
-// device-local memory flushes at each pass's start (as before).
+// device-local memory flushes at each pass's start (as before). "cpu" only with homes in host memory (the CPU writes
+// them): with device-local ones it defers.
 constexpr Flush flush_for(const char* env, Memory memory) {
     if (env && *env) {
         if (env[0] == 'd') return Flush::kDefer;  // "defer"
         if (env[0] == 'a') return Flush::kAuto;   // "auto"
         if (env[0] == 'p') return Flush::kPass;   // "pass"
+        if (env[0] == 'c') return memory == Memory::kHost ? Flush::kCpu : Flush::kDefer;  // "cpu"
     }
     return memory == Memory::kHost ? Flush::kDefer : Flush::kPass;
 }

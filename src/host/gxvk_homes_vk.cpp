@@ -12,6 +12,7 @@
 // bind it.
 #include "host/gxvk_homes.h"
 #include "host/gxvk_homes_index.h"
+#include "host/gxvk_homes_settle.h"
 
 #include "core/portable.h"
 #include "engine/frame_rate.h"
@@ -86,6 +87,10 @@ struct Home {
     std::uint32_t pend_at = 0;      // ... the newest one's place in the pending list, valid in pend_epoch's batch
     std::uint64_t pend_epoch = 0;
     std::uint8_t* mirror = nullptr;  // compare: what the home holds at this point of the walk
+    // Settled homes (BBHOST_GXVK_HOMES_FLUSH=cpu, host/gxvk_homes_settle.h): the newest copy-back's capture until the CPU
+    // copies it in, and what in flight reads or writes the home's own bytes. While its capture is set the home counts a
+    // copy pending (`pending`): stage 4b's pool, which reads no capture, draws it in order.
+    Settle settle;
 };
 inline std::uint32_t state_of(std::uint32_t w) { return w & 0xff; }
 inline std::uint32_t gen_of(std::uint32_t w) { return (w >> 8) & 0xff; }
@@ -148,6 +153,13 @@ std::atomic<std::uint64_t> g_bound{0}, g_bound_pending{0}, g_bound_addr{0}, g_bo
     g_flush_overwritten{0}, g_syncs{0}, g_sync_walk{0}, g_sync_edge{0}, g_sync_map{0}, g_taken_back{0}, g_ranges_freed{0},
     g_cmp_same{0}, g_cmp_diff{0}, g_cmp_none{0}, g_cmp_gpu{0}, g_bound_past{0}, g_cmp_past{0}, g_copies_replaced{0}, g_bound_flushed{0},
     g_addr_pending{0}, g_cmp_run_part{0};
+// Settled homes: copy-backs taken as captures to settle, settled by the CPU (and their bytes), bindings of a capture by
+// handle and by address, captures put in place on the GPU instead (a binding past the capture's bytes, a copy back to
+// guest memory, a copy the captures missed, a GPU copy pending into the home first), dropped with their homes taken back;
+// =compare's check of what a settled home holds.
+std::atomic<std::uint64_t> g_settle_in{0}, g_settled{0}, g_settled_bytes{0}, g_bound_settling{0}, g_addr_settling{0}, g_unsettled{0},
+    g_settle_dropped{0}, g_settle_gpu_first{0}, g_cmp_settled_same{0}, g_cmp_settled_diff{0}, g_cmp_settled_gpu{0};
+std::atomic<int> g_cmp_settled_logged{0};
 std::atomic<int> g_cmp_logged{0};
 
 // ---- The command processor's (under g.mu) ----
@@ -190,6 +202,19 @@ std::uint64_t g_pend_maxlen = 0;
 std::vector<VkBuffer> g_pend_bufs;  // the buffers the pending copies read or write (a few): a transfer's test
 std::uint64_t g_pend_epoch = 1;  // moves at each flush: a home's pend_at is good in its own batch only
 bool g_pend_overlap = false;     // two pending copies may share bytes: the flush keeps the newest's bytes
+
+// Settled homes (BBHOST_GXVK_HOMES_FLUSH=cpu, host/gxvk_homes_settle.h): the homes with a capture to settle, the captures'
+// ring (gpu.cpp makes it: its buffer and device address bind a capture), and whether the policy settles (homes in host
+// memory: decided once, with the device). A home with its capture set has no GPU copy pending into it in g_pending: a
+// copy into it the captures missed puts the capture in place on the GPU first (unsettle_locked), and a copy-back finding
+// such a copy pending goes on the GPU after it (homes_settle_in_locked).
+SettleList g_settle;
+VkBuffer g_ring_buf = VK_NULL_HANDLE;
+VkDeviceAddress g_ring_addr = 0;
+std::atomic<bool> g_settle_policy{false};
+// Whether copy-backs are settled now: the policy, with the pool's segments off - its list-mode draws read no capture, and
+// a commit made before a copy-back would bind the home's old bytes at its splice.
+inline bool settle_on() { return g_settle_policy.load(std::memory_order_relaxed) && !gxvk_lists::splice(); }
 
 void index_erase(std::uint32_t index, Home& e) {
     g_ix.erase(index, e.memory);
@@ -295,13 +320,13 @@ void drain_locked() {
     }
 }
 
-void sync_one_locked(Home& e);
+void sync_one_locked(std::uint32_t index, Home& e);
 
 // Out of the index; taken back some flips on (a draw recorded before the end may still bind it by handle). A home a
 // Map handed its own memory to is copied back to it first (the CPU reads or writes it there from now on).
 void end_locked(std::uint32_t index, Home& e, int why) {
     if (e.end_queued) return;  // (twice: its end event after a newer home over its memory ended it)
-    if ((why == kEndCpuMapped || why == kEndEdge) && e.filled.load(std::memory_order_acquire)) sync_one_locked(e);
+    if ((why == kEndCpuMapped || why == kEndEdge) && e.filled.load(std::memory_order_acquire)) sync_one_locked(index, e);
     index_erase(index, e);
     e.end_queued = true;
     g_ending.push_back({index, hle_video_flip_count() + kEndFlips});
@@ -318,6 +343,7 @@ void recycle(std::uint32_t index) {
     if (!e) return;
     delete[] e->mirror;
     e->mirror = nullptr;
+    e->settle.reset();
     e->filled.store(false, std::memory_order_relaxed);  // (made again, it is published by its word's release)
     e->pending.store(0, std::memory_order_relaxed);
     e->end_queued = false;
@@ -351,6 +377,33 @@ int pending_lookup(std::uint64_t base, std::uint64_t bytes, Located* out) {
     if (base < best->dst || base + bytes > best->dst + best->bytes) return kCopyVersionStraddles;
     if (out) *out = {best->src, best->src_off + (base - best->dst), best->bytes - (base - best->dst)};
     return kCopyVersionInside;
+}
+
+// A copy into home `index` pending - put in place at the next flush - kept by destination too, with its buffers. The
+// caller counts it in the home's `pending`.
+void pend_push(std::uint32_t index, Home& e, std::uint64_t dst, std::uint64_t bytes, VkBuffer src, VkDeviceSize src_off) {
+    e.pend_at = static_cast<std::uint32_t>(g_pending.size());
+    e.pend_epoch = g_pend_epoch;
+    g_pending.push_back({dst, bytes, src, src_off, e.buffer, e.offset + (dst - e.memory), index});
+    const std::pair<std::uint64_t, std::uint32_t> key{dst, static_cast<std::uint32_t>(g_pending.size() - 1)};
+    g_pend_sorted.insert(std::upper_bound(g_pend_sorted.begin(), g_pend_sorted.end(), key), key);
+    g_pend_maxlen = std::max(g_pend_maxlen, bytes);
+    for (const VkBuffer b : {src, e.buffer}) {
+        if (b && std::find(g_pend_bufs.begin(), g_pend_bufs.end(), b) == g_pend_bufs.end()) g_pend_bufs.push_back(b);
+    }
+    g_pend_lo = std::min(g_pend_lo, dst);
+    g_pend_hi = std::max(g_pend_hi, dst + bytes);
+}
+
+// A settled home's capture put in place on the GPU instead - a binding past its bytes, a copy back to guest memory, a
+// copy into the home the captures missed: a copy from the ring pending as before, in stream order (the home's count of
+// pending copies carries over), the slot cleared (the list drops the home at the next retire).
+void unsettle_locked(std::uint32_t index, Home& e) {
+    if (!e.settle.settling()) return;
+    pend_push(index, e, e.memory, e.settle.bytes, g_ring_buf, cb_capture::offset(e.settle.at));
+    cb_capture::bound(e.settle.piece, g.flushes);  // (the copy reads it in this submission)
+    e.settle.clear();
+    bump(g_unsettled);
 }
 
 // A home's bytes from its buffer's memory, in this recording's uploads (run
@@ -406,14 +459,16 @@ bool ready_for_copy(Home& e, std::uint64_t dst, std::uint64_t bytes) {
 // The home's bytes copied back to its buffer's memory, at this point of the
 // stream (pending copies into it first): what a reader of guest memory there
 // reads from now on. The home stays the home.
-void sync_one_locked(Home& e) {
+void sync_one_locked(std::uint32_t index, Home& e) {
     if (!e.filled.load(std::memory_order_acquire)) return;  // guest memory holds what the home would
+    unsettle_locked(index, e);  // (a settled home's capture in place on the GPU first, in order)
     if (pending_of(e)) {
         render_end_pass_locked();
         homes_flush_locked();
     }
     const Located guest = locate_guest(e.memory, e.bytes);
     if (!guest.buffer || guest.avail < e.bytes || !copy_in_stream_locked(e.buffer, e.offset, guest.buffer, guest.offset, e.bytes)) return;
+    e.settle.stamp_read(g.flushes);  // (the GPU reads its bytes in this submission)
     shadow_written_locked(e.memory, e.bytes, true);
     g_syncs.fetch_add(1, std::memory_order_relaxed);
 }
@@ -439,11 +494,12 @@ Memory memory_forced() {
 
 // The memory type for homes in host memory: host-visible and host-coherent, in a heap that is not device-local, not
 // host-cached (write-combined) where the device has such a type - the GPU reads the homes, the CPU only writes a
-// fill. A device with no heap outside its video memory (lavapipe, whose one heap is the system's) takes its
-// host-visible coherent type: the same RAM. `outside`: the type found is outside every device-local heap; `flags` its
-// property flags. Asked of the physical device itself: the homes are decided before the device's memory properties are
-// read into g.mem_props (gpu.cpp init_locked).
-std::uint32_t host_home_type(bool* outside, VkMemoryPropertyFlags* flags) {
+// fill - or host-cached first where they are settled (`cached`: BBHOST_GXVK_HOMES_FLUSH=cpu), as the copy versions'
+// and the imports' constant buffers are where the homes are off. A device with no heap outside its video memory
+// (lavapipe, whose one heap is the system's) takes its host-visible coherent type: the same RAM. `outside`: the type
+// found is outside every device-local heap; `flags` its property flags. Asked of the physical device itself: the homes
+// are decided before the device's memory properties are read into g.mem_props (gpu.cpp init_locked).
+std::uint32_t host_home_type(bool* outside, VkMemoryPropertyFlags* flags, bool cached_first) {
     VkPhysicalDeviceMemoryProperties mp{};
     vkGetPhysicalDeviceMemoryProperties(g.phys, &mp);
     constexpr VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -456,7 +512,8 @@ std::uint32_t host_home_type(bool* outside, VkMemoryPropertyFlags* flags) {
         if (best[local][cached] == UINT32_MAX) best[local][cached] = i;
     }
     for (int local = 0; local < 2; ++local) {
-        for (int cached = 0; cached < 2; ++cached) {
+        for (int k = 0; k < 2; ++k) {
+            const int cached = cached_first ? 1 - k : k;
             if (best[local][cached] != UINT32_MAX) {
                 if (outside) *outside = local == 0;
                 if (flags) *flags = mp.memoryTypes[best[local][cached]].propertyFlags;
@@ -472,7 +529,8 @@ std::uint32_t host_home_type(bool* outside, VkMemoryPropertyFlags* flags) {
 bool homes_flush_deferred_now() {
     if (!made_on()) return false;
     switch (g_policy.flush) {
-    case Flush::kDefer: return true;
+    case Flush::kDefer:
+    case Flush::kCpu: return true;  // (the copies the captures miss, and the captures put in place on the GPU)
     case Flush::kAuto: return !gxvk_lists::splice() || gxvk_lists::resting();
     default: return false;
     }
@@ -536,9 +594,10 @@ void homes_decide(const DeviceInfo& d) {
     // Their memory first: homes in host memory need a host-visible, host-coherent type (every device has one; without
     // it no home is made, and nothing gives way to them).
     const Memory memory = memory_for(d, budget_given, forced);
+    const Flush flush = flush_for(std::getenv("BBHOST_GXVK_HOMES_FLUSH"), memory);
     bool outside = true;
     VkMemoryPropertyFlags host_flags = 0;
-    const std::uint32_t host_type = memory == Memory::kHost ? host_home_type(&outside, &host_flags) : UINT32_MAX;
+    const std::uint32_t host_type = memory == Memory::kHost ? host_home_type(&outside, &host_flags, flush == Flush::kCpu) : UINT32_MAX;
     const bool no_type = memory == Memory::kHost && host_type == UINT32_MAX;
     const bool allowed = homes_allowed(d, budget_given, sw, forced != Memory::kNone) && !no_type;
     const unsigned threads = host_cpu_threads();
@@ -637,13 +696,14 @@ void homes_decide(const DeviceInfo& d) {
     MemoryPolicy p;
     p.memory = memory;
     p.memory_type = host_type;
-    p.flush = flush_for(std::getenv("BBHOST_GXVK_HOMES_FLUSH"), memory);
+    p.flush = flush;
     const std::uint64_t mib = constant_line_mib(d, memory, budget_given, budget_given ? std::strtoull(budget_env, nullptr, 10) : 0);
     p.line[static_cast<int>(Kind::kConstant)] = mib << 20;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_policy = p;
     }
+    g_settle_policy.store(p.flush == Flush::kCpu, std::memory_order_relaxed);
     g_bind.store(m == Mode::kHandle, std::memory_order_relaxed);
     g_made.store(true, std::memory_order_release);
     char small[96] = "";
@@ -665,8 +725,12 @@ void homes_decide(const DeviceInfo& d) {
              by_default[0] ? "" : switches, static_cast<ull>(mib), small,
              p.flush == Flush::kPass    ? "at each pass's start (BBHOST_GXVK_HOMES_FLUSH=defer: at the next transfer batch, dispatch or submission)"
              : p.flush == Flush::kDefer ? "at the next transfer batch, dispatch or submission, as the copy versions are (BBHOST_GXVK_HOMES_FLUSH)"
-                                        : "at the next transfer batch, dispatch or submission while the pool commits nothing, else at each pass's start "
-                                          "(BBHOST_GXVK_HOMES_FLUSH=auto)");
+             : p.flush == Flush::kCpu
+                 ? "by the CPU, a copy-back's capture into its home once no submission in flight reads the home's bytes, the bindings "
+                   "binding the capture meanwhile - no GPU copy - where the pool's segments are off; the copies the captures miss at the "
+                   "next transfer batch, dispatch or submission (BBHOST_GXVK_HOMES_FLUSH=cpu)"
+                 : "at the next transfer batch, dispatch or submission while the pool commits nothing, else at each pass's start "
+                   "(BBHOST_GXVK_HOMES_FLUSH=auto)");
 }
 
 }  // namespace gpu
@@ -821,6 +885,13 @@ void homes_begin_recording_locked() {
         g_ending.pop_front();
         Home* e = home_at(index);
         if (!e) continue;
+        // (A settled home's capture is dropped: nothing binds the home any more, and the bindings of the capture hold
+        // its piece.)
+        if (e->settle.settling()) {
+            e->settle.clear();
+            pending_add(*e, -1);
+            bump(g_settle_dropped);
+        }
         // (A copy still pending into it goes into place first: its range is free only after the work that reads it.)
         if (pending_of(*e)) {
             render_end_pass_locked();
@@ -882,9 +953,23 @@ bool homes_holding_locked(std::uint64_t va, std::uint64_t bytes, Located* out, V
     if (!e || va < e->memory || va + bytes > e->memory + e->bytes) return false;
     if (!bind_on()) return false;  // compare: today's path is bound
     if (!e->filled.load(std::memory_order_acquire) && (run_part_stop(kRunStopRefresh) || !fill_locked(*e))) return false;
+    if (e->settle.settling()) {
+        // A settled home's capture until the CPU copies it in (a range inside the home is inside its whole copy-back).
+        if (out || address) {
+            const std::uint64_t off = va - e->memory;
+            const VkDeviceSize at = cb_capture::offset(e->settle.at) + off;
+            if (out) *out = {g_ring_buf, at, e->settle.bytes - off};
+            if (address) *address = g_ring_addr + at;
+            cb_capture::bound(e->settle.piece, g.flushes);
+            bump(g_addr_settling);
+            g_bound_addr.fetch_add(1, std::memory_order_relaxed);
+        }
+        return true;
+    }
     if (pending_of(*e)) bump(g_addr_pending);  // (a copy into it pending: the callers that bind ask the copies first - counted)
     if (out) *out = {e->buffer, e->offset + (va - e->memory), class_bytes(e->cls) - (va - e->memory)};
     if (address) *address = e->address + (va - e->memory);
+    if ((out || address) && settle_on()) e->settle.stamp_read(g.flushes);
     g_bound_addr.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -931,9 +1016,10 @@ void homes_sync_locked(std::uint64_t va, std::uint64_t bytes, int why) {
     if (!g_ix.may_meet(va, bytes)) return;
     std::uint64_t at = va;
     for (int n = 0; n < 4096 && at < va + bytes; ++n) {
-        Home* e = index_meets(at, va + bytes - at, nullptr);
+        std::uint32_t index = 0;
+        Home* e = index_meets(at, va + bytes - at, &index);
         if (!e) break;
-        sync_one_locked(*e);
+        sync_one_locked(index, *e);
         (why == 0 ? g_sync_walk : why == 1 ? g_sync_edge : g_sync_map).fetch_add(1, std::memory_order_relaxed);
         at = e->memory + e->bytes;
     }
@@ -1001,6 +1087,24 @@ int homes_bind_locked(std::uint32_t handle, std::uint64_t base, std::uint64_t by
             return kHomeFall + static_cast<int>(kFallPart);
         }
         t_run_draw->list->note_home(handle);
+    } else if (e->settle.settling()) {
+        // A settled home: its capture until the CPU copies it in; a binding past the capture's bytes puts it in place on
+        // the GPU first (in order: a run part's draw stops), then binds the home.
+        if (settle_bind(e->settle, base - e->memory, bytes) == SettleBind::kCapture) {
+            const std::uint64_t off = base - e->memory;
+            out = {g_ring_buf, cb_capture::offset(e->settle.at) + off, e->settle.bytes - off};
+            cb_capture::bound(e->settle.piece, g.flushes);
+            bump(g_bound_settling);
+            return kHomePending;
+        }
+        if (run_part_stop(kRunStopOrder)) {
+            bump(g_fall[kFallPart]);
+            return kHomeFall + static_cast<int>(kFallPart);
+        }
+        unsettle_locked(gxvk_homes::handle_index(handle), *e);
+        render_end_pass_locked();
+        homes_flush_locked();
+        bump(g_bound_flushed);
     } else if (pending_of(*e)) {
         // A copy into it pending in this pass: the draw reads what the copy writes, from its source.
         if (pending_lookup(base, bytes, &out) == kCopyVersionInside) {
@@ -1016,6 +1120,7 @@ int homes_bind_locked(std::uint32_t handle, std::uint64_t base, std::uint64_t by
         bump(g_bound_flushed);
     }
     out = {e->buffer, e->offset + (base - e->memory), class_bytes(e->cls) - (base - e->memory)};
+    if (settle_on()) e->settle.stamp_read(g.flushes);  // (its own bytes read in this submission: a settle waits for it)
     bump(st == kEnded ? g_bound_ended : g_bound);
     if (bytes > e->bytes - (base - e->memory)) bump(g_bound_past);  // (a shader reading past the buffer's end: its class's room)
     return kHomeBound;
@@ -1048,12 +1153,14 @@ int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, V
         bump(g_copies_refused);
         return kHomeCopyRefused;
     }
+    unsettle_locked(index, *e);  // (a settled home's capture goes first, on the GPU: this copy is newer)
     if (e->mirror && src_map) std::memcpy(e->mirror + (dst - e->memory), src_map, bytes);
     bump(g_copies_in);
     // Into the transfer batch open now (where the homes' copies defer: the caller's `into_open_batch`), at this point of
     // the stream, as a copy-back the copy versions refuse there goes - a home with no copy pending, whose older copy
     // could otherwise land after this one. No batch of its own later.
     if (into_open_batch && !pending_of(*e) && copy_in_stream_locked(src, src_off, e->buffer, e->offset + (dst - e->memory), bytes)) {
+        e->settle.stamp_gpu(g.flushes);
         bump(g_copies_now);
         return kHomeCopyTaken;
     }
@@ -1071,22 +1178,56 @@ int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, V
         }
         g_pend_overlap = true;
     }
-    e->pend_at = static_cast<std::uint32_t>(g_pending.size());
-    e->pend_epoch = g_pend_epoch;
-    g_pending.push_back({dst, bytes, src, src_off, e->buffer, e->offset + (dst - e->memory), index});
-    {
-        const std::pair<std::uint64_t, std::uint32_t> key{dst, static_cast<std::uint32_t>(g_pending.size() - 1)};
-        g_pend_sorted.insert(std::upper_bound(g_pend_sorted.begin(), g_pend_sorted.end(), key), key);
-        g_pend_maxlen = std::max(g_pend_maxlen, bytes);
-        for (const VkBuffer b : {src, e->buffer}) {
-            if (b && std::find(g_pend_bufs.begin(), g_pend_bufs.end(), b) == g_pend_bufs.end()) g_pend_bufs.push_back(b);
-        }
-    }
-    g_pend_lo = std::min(g_pend_lo, dst);
-    g_pend_hi = std::max(g_pend_hi, dst + bytes);
+    pend_push(index, *e, dst, bytes, src, src_off);
     pending_add(*e, 1);
     return kHomeCopyTaken;
 }
+
+int homes_settle_in_locked(std::uint64_t dst, std::uint64_t bytes, std::uint32_t at, std::uint32_t piece) {
+    if (!settle_on() || !bytes || at == cb_capture::kNone || !g_ring_buf) return kHomeCopyNotHome;
+    drain_locked();
+    std::uint32_t index = 0;
+    Home* e = index_meets(dst, bytes, &index);
+    if (!e || !e->map || dst < e->memory || !settle_takes(dst - e->memory, bytes, e->bytes)) return kHomeCopyNotHome;  // (the GPU path decides)
+    // A GPU copy into it pending (one the captures missed, or a capture put in place there): this one goes on the GPU
+    // after it, as before - the slot's capture is always newer than what is pending into its home.
+    if (pending_of(*e) > (e->settle.settling() ? 1u : 0u)) {
+        bump(g_settle_gpu_first);
+        return kHomeCopyNotHome;
+    }
+    if (!ready_for_copy(*e, dst, bytes)) return kHomeCopyNotHome;  // (a whole copy-back: a new home counts as filled)
+    if (e->mirror) std::memcpy(e->mirror, cb_capture::bytes_at(at), bytes);
+    if (!e->settle.settling()) pending_add(*e, 1);
+    e->settle.set(at, piece, static_cast<std::uint32_t>(bytes));
+    g_settle.add(index, e->settle);
+    cb_capture::bound(piece, g.flushes);  // (its piece held through this submission: the settle comes no later)
+    bump(g_settle_in);
+    return kHomeCopyTaken;
+}
+
+void homes_retired_locked(std::uint64_t completed) {
+    if (g_settle.empty()) return;
+    const std::size_t n = g_settle.retire(
+        completed,
+        [](std::uint32_t index) -> Settle* {
+            Home* e = home_at(index);
+            return e ? &e->settle : nullptr;
+        },
+        [](std::uint32_t index, Settle& st) {
+            Home* e = home_at(index);
+            std::memcpy(e->map, cb_capture::bytes_at(st.at), st.bytes);
+            pending_add(*e, -1);
+            g_settled_bytes.fetch_add(st.bytes, std::memory_order_relaxed);
+        });
+    if (n) g_settled.fetch_add(n, std::memory_order_relaxed);
+}
+
+void homes_ring_made(VkBuffer buffer, VkDeviceAddress address) {
+    g_ring_buf = buffer;
+    g_ring_addr = address;
+}
+
+bool homes_ring_cached() { return g_settle_policy.load(std::memory_order_relaxed); }
 
 int homes_copy_in_staged_locked(std::uint64_t dst, std::uint64_t bytes, const void* from) {
     if (!gxvk_homes::made_on() || !bytes) return kHomeCopyNotHome;
@@ -1149,7 +1290,10 @@ std::size_t record_pending_locked() {
     if (!overlap) {
         // One pending copy a home (the usual batch): no two share bytes, so they run in any order.
         for (const Pending& p : pending) {
-            if (Home* e = home_at(p.index); e && pending_of(*e)) pending_add(*e, -1);
+            if (Home* e = home_at(p.index)) {
+                if (pending_of(*e)) pending_add(*e, -1);
+                e->settle.stamp_gpu(g.flushes);  // (a settle into it waits for this submission)
+            }
             const VkBufferCopy region{p.src_off, p.to_off, p.bytes};
             DrawCmds* c = DrawCmds::open();
             if (!c || !c->copy_buffer(p.src, p.to, region)) rec().copy_buffer(p.src, p.to, 1, &region);
@@ -1163,7 +1307,10 @@ std::size_t record_pending_locked() {
     covered.clear();
     for (auto it = pending.rbegin(); it != pending.rend(); ++it) {
         const Pending& p = *it;
-        if (Home* e = home_at(p.index); e && pending_of(*e)) pending_add(*e, -1);
+        if (Home* e = home_at(p.index)) {
+            if (pending_of(*e)) pending_add(*e, -1);
+            e->settle.stamp_gpu(g.flushes);
+        }
         const std::uint64_t end = p.dst + p.bytes;
         auto copy_piece = [&](std::uint64_t lo, std::uint64_t hi) {
             const VkBufferCopy region{p.src_off + (lo - p.dst), p.to_off + (lo - p.dst), hi - lo};
@@ -1247,6 +1394,31 @@ void homes_compare_locked(std::uint32_t handle, std::uint64_t base, std::uint64_
         bump(today ? g_cmp_none : g_cmp_gpu);
         return;
     }
+    if (settle_on() && e->map) {
+        // Settled homes: what a binding by handle would read now - the capture while it is set, else the home's own bytes,
+        // which the CPU's settles and the GPU copies wrote (not compared while a GPU copy into the home is pending or in
+        // flight: its bytes are still to land).
+        const std::uint64_t off = base - e->memory;
+        if (pending_of(*e) > (e->settle.settling() ? 1u : 0u) || e->settle.gpu > g.completed_submits) {
+            bump(g_cmp_settled_gpu);
+        } else {
+            const auto* view = e->settle.settling() ? static_cast<const std::uint8_t*>(cb_capture::bytes_at(e->settle.at)) + off : e->map + off;
+            if (std::memcmp(view, today, bytes) == 0) {
+                bump(g_cmp_settled_same);
+            } else {
+                bump(g_cmp_settled_diff);
+                if (g_cmp_settled_logged.fetch_add(1, std::memory_order_relaxed) < 12) {
+                    std::size_t k = 0;
+                    const auto* b = static_cast<const std::uint8_t*>(today);
+                    while (k < bytes && view[k] == b[k]) ++k;
+                    host_log("gxvk homes compare: the settled home of 0x%llx (%u bytes) would bind other bytes than today's path at 0x%llx + %llu: "
+                             "first at +%zu (%s %02x, today %02x)",
+                             static_cast<ull>(e->memory), e->bytes, static_cast<ull>(base), static_cast<ull>(bytes), k,
+                             e->settle.settling() ? "its capture" : "the home", view[k], b[k]);
+                }
+            }
+        }
+    }
     if (std::memcmp(e->mirror + (base - e->memory), today, bytes) == 0) {
         bump(g_cmp_same);
         return;
@@ -1293,7 +1465,7 @@ std::string homes_report() {
     }
     const std::uint64_t held = g_kind_held[static_cast<int>(Kind::kConstant)].load(), peak = g_kind_peak[static_cast<int>(Kind::kConstant)].load();
     std::uint64_t blocks = 0;
-    std::size_t live = 0;
+    std::size_t live = 0, settling = 0;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         blocks = g_blocks.size();
@@ -1301,6 +1473,7 @@ std::string homes_report() {
     {
         std::lock_guard<GpuMutex> lock(g.mu);
         live = g_ix.size();
+        settling = g_settle.size();
     }
     char out[1800];
     std::snprintf(out, sizeof(out),
@@ -1331,6 +1504,18 @@ std::string homes_report() {
                   static_cast<ull>(g_flush_copies.load()), static_cast<ull>(g_flush_overwritten.load()), static_cast<ull>(g_syncs.load()),
                   static_cast<ull>(g_sync_walk.load()), static_cast<ull>(g_sync_edge.load()), static_cast<ull>(g_sync_map.load()));
     std::string s = out;
+    if (g_policy.flush == Flush::kCpu) {
+        std::snprintf(out, sizeof(out),
+                      "\ngxvk homes: settled by the CPU (BBHOST_GXVK_HOMES_FLUSH=cpu%s): copy-backs taken as captures %llu, settled into "
+                      "their homes %llu (%llu KiB), on the list now %zu; bindings of a capture by handle %llu, by address %llu; captures put in "
+                      "place on the GPU instead %llu, copy-backs after a GPU copy pending into their home %llu, captures dropped with "
+                      "their homes %llu",
+                      settle_on() ? "" : "; the pool's segments on: none settled", static_cast<ull>(g_settle_in.load()),
+                      static_cast<ull>(g_settled.load()), static_cast<ull>(g_settled_bytes.load() >> 10), settling,
+                      static_cast<ull>(g_bound_settling.load()), static_cast<ull>(g_addr_settling.load()), static_cast<ull>(g_unsettled.load()),
+                      static_cast<ull>(g_settle_gpu_first.load()), static_cast<ull>(g_settle_dropped.load()));
+        s += out;
+    }
     if (m == Mode::kCompare) {
         std::snprintf(out, sizeof(out),
                       "\ngxvk homes compare: bindings of a home today's path made: %llu the same bytes as the home's, %llu different; not "
@@ -1339,6 +1524,14 @@ std::string homes_report() {
                       static_cast<ull>(g_cmp_same.load()), static_cast<ull>(g_cmp_diff.load()), static_cast<ull>(g_cmp_gpu.load()),
                       static_cast<ull>(g_cmp_none.load()), static_cast<ull>(g_cmp_run_part.load()), static_cast<ull>(g_cmp_past.load()));
         s += out;
+        if (g_policy.flush == Flush::kCpu) {
+            std::snprintf(out, sizeof(out),
+                          "\ngxvk homes compare: what a settled home would bind (its capture while set, else its own bytes): %llu the same as "
+                          "today's path, %llu different; not compared (a GPU copy into the home still to land) %llu",
+                          static_cast<ull>(g_cmp_settled_same.load()), static_cast<ull>(g_cmp_settled_diff.load()),
+                          static_cast<ull>(g_cmp_settled_gpu.load()));
+            s += out;
+        }
     }
     return s;
 }

@@ -98,6 +98,7 @@ enum Use : int {
     kUseGuestCopy,    // ...from the capture (host_gpu_copy_guest)
     kUseStale,        // the piece was taken back: as today
     kUseNotCaptured,  // not captured (no ring, no segment, busy, too long): as today
+    kUseHomeSettled,  // a home's capture to settle by the CPU (BBHOST_GXVK_HOMES_FLUSH=cpu, host/gxvk_homes_settle.h)
     kUses
 };
 void count(Use u, std::uint64_t n = 1);
