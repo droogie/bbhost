@@ -332,6 +332,8 @@ const GpuDrawInputs* hle_gx_scaleform_token(std::uint64_t id);
 // its uniform blocks placed in GX's ring (nullptr: today's way); the slot goes
 // back with hle_gx_native_release.
 const GpuDrawInputs* hle_gx_scaleform_take(std::uint64_t id);
+// Its uniform blocks' lines (beside the token slot), asked for ahead of the take.
+void hle_gx_scaleform_prefetch(std::uint64_t id);
 bool hle_gx_scaleform_pending();
 void hle_gx_scaleform_report();  // exit report (also on SIGTERM)
 std::string hle_gx_scaleform_last();  // the last Scaleform token this thread drew: its tables and slots (diagnostics)

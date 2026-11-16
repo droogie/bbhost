@@ -8236,6 +8236,12 @@ thread_local SfLast t_sf_last;
 // and the records' slot-13 V#s point there (memory GX's ring holds: known at
 // the draw). With BBHOST_SF_OBJECTS=2 today's record is in the map too, for the
 // compare's draw (hle_gx_scaleform_token takes it).
+void hle_gx_scaleform_prefetch(std::uint64_t id) {
+    const sf_obj::UniformSlot& u = sf_obj::uniform_slot(id);
+    const auto* lines = reinterpret_cast<const char*>(&u);
+    for (std::size_t off = 0; off < sizeof(sf_obj::UniformSlot); off += 64) __builtin_prefetch(lines + off);
+}
+
 const GpuDrawInputs* hle_gx_scaleform_take(std::uint64_t id) {
     NativeSlot& slot = native_slot(id);
     int expect = slot.state.load(std::memory_order_acquire);

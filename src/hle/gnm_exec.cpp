@@ -1418,6 +1418,14 @@ void census_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n) {
 // asked for now, so they arrive while this draw is drawn. A draw's slot and
 // records are written on a GX thread and are cold here, and read one line
 // at a time they were most of what a draw cost.
+// BBHOST_MW_PREFETCH=0: the middleware's draws (stage 7's records) neither look ahead nor are looked ahead for.
+bool mw_prefetch() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_MW_PREFETCH");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
 void lookahead_tokens(const std::uint32_t* p) {
     // BBHOST_TOKEN_PREFETCH=0: no lookahead (for pricing it on a machine).
     static const bool on = [] {
@@ -1431,6 +1439,7 @@ void lookahead_tokens(const std::uint32_t* p) {
         const char* e = std::getenv("BBHOST_TOKEN_PREFETCH_DEPTH");
         return e && e[0] == '3' ? 3 : 2;
     }();
+    const bool mw = mw_prefetch();
     const auto* end = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(t_cb_hi));
     int found = 0;
     for (int packets = 0; packets < 32 && found < depth && p + 1 < end; ++packets) {
@@ -1438,10 +1447,14 @@ void lookahead_tokens(const std::uint32_t* p) {
         if ((hdr >> 30) != 3) break;
         const std::size_t cnt = ((hdr >> 16) & 0x3fff) + 1;
         if (p + 1 + cnt > end) break;
-        if (((hdr >> 8) & 0xff) == kNop && cnt >= 3 && p[1] == kGxNativeMagic) {
+        // The middleware's draws drawn from their records (stage 7: YEBIS's, Scaleform's) sit in the same slots.
+        if (((hdr >> 8) & 0xff) == kNop && cnt >= 3 &&
+            (p[1] == kGxNativeMagic || (mw && p[1] == kGxScaleformMagic && mw_native::sf_objects()) ||
+             (mw && p[1] == kGxYebisMagic && mw_native::yebis_objects()))) {
             const std::uint64_t id = p[2] | (static_cast<std::uint64_t>(p[3]) << 32);
             if (depth == 3) hle_gx_native_prefetch_at(id, found);
             else hle_gx_native_prefetch(id, found == 0);
+            if (p[1] == kGxScaleformMagic) hle_gx_scaleform_prefetch(id);
             ++found;
         }
         p += 1 + cnt;
@@ -2828,6 +2841,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             if (n >= 3 && b[0] == kGxYebisMagic) {
                 const std::uint64_t yid = b[1] | (static_cast<std::uint64_t>(b[2]) << 32);
                 if (const int objects = mw_native::yebis_objects()) {
+                    if (mw_prefetch()) lookahead_tokens(b + n);  // (the next draws' slots and records, as a GX draw's token asks for them)
                     if (const GpuDrawInputs* yin = hle_gx_yebis_take(yid)) {
                         if (objects == 2) host_gpu_mw_compare(kMwCompareBegin);
                         native_draw(yin, "yebis");
@@ -2915,6 +2929,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 // S7.4 (BBHOST_SF_OBJECTS=1): from its GX records; =2 also today's way into its targets as they were
                 // before, the two compared (host_gpu_mw_compare).
                 if (const int objects = mw_native::sf_objects()) {
+                    if (mw_prefetch()) lookahead_tokens(b + n);  // (the next draws' slots, records and uniform blocks)
                     if (const GpuDrawInputs* sin = hle_gx_scaleform_take(sid)) {
                         if (objects == 2) host_gpu_mw_compare(kMwCompareBegin);
                         native_draw(sin, "scaleform");
