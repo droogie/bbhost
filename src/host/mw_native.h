@@ -20,10 +20,10 @@
 //                         views named by the GX resource's generation); unset,
 //                         it follows BBHOST_YEBIS_OBJECTS, so
 //                         BBHOST_YEBIS_OBJECTS=0 alone gives the path before
-//   BBHOST_SF_OBJECTS     0 Scaleform's draws as before (the default until its
-//                         gate), 1 from GX's records built at the HAL's draw
-//                         call, 2 compare (both drawn - colour, depth and
-//                         stencil - compared)
+//   BBHOST_SF_OBJECTS     1 Scaleform's draws from GX's records built at the
+//                         HAL's draw call (the default), 0 as before them,
+//                         2 compare (both drawn - colour, depth and stencil -
+//                         compared)
 #pragma once
 
 #include <cstdint>
@@ -46,11 +46,11 @@ inline int ppfx_objects() {
     static const int mode = env_mode("BBHOST_PPFX_OBJECTS", yebis_objects());
     return mode;
 }
-// BBHOST_SF_OBJECTS (S7.4): 0 Scaleform's draws as today (the default until
-// its gate), 1 from GX's records built at the HAL's draw call, 2 both drawn
-// and compared.
+// BBHOST_SF_OBJECTS (S7.4): 1 Scaleform's draws from GX's records built at
+// the HAL's draw call (the default), 0 as before them, 2 both drawn and
+// compared.
 inline int sf_objects() {
-    static const int mode = env_mode("BBHOST_SF_OBJECTS", 0);
+    static const int mode = env_mode("BBHOST_SF_OBJECTS", 1);
     return mode;
 }
 // BBHOST_SF_KNOWN_VERTEX: Scaleform's vertex records as memory whose bytes are known (1: copied by their bytes, as

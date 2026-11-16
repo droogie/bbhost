@@ -524,12 +524,15 @@ path at all:
   `BBHOST_YEBIS_OBJECTS=0` draws YEBIS the way before this for one more
   release.
 - Scaleform, the menu renderer: its draws are taken from its hardware
-  abstraction layer. With `BBHOST_SF_OBJECTS=1` (off by default) a
-  Scaleform draw is built at its call as GX's records - its shaders'
-  resource tables in GX's form, the textures, samplers and uniform block
-  its layout names, its vertex and index ranges as known memory - and the
-  uniform block, copied at the call, is placed where the draw reads it when
-  the draw is drawn. `BBHOST_SF_OBJECTS=2` draws each Scaleform draw both
+  abstraction layer. Each Scaleform draw is built at its call as GX's
+  records - its shaders' resource tables in GX's form, the textures (by
+  their views' ids), samplers and uniform block its layout names, its
+  targets by their resources' generations - and the uniform block, copied
+  at the call beside the draw's token, is placed where the draw reads it
+  when the draw is drawn. Its vertex buffers bind through the mirror of
+  Scaleform's mesh cache (`BBHOST_SF_KNOWN_VERTEX=1`: copied by their
+  bytes). `BBHOST_SF_OBJECTS=0` draws Scaleform the way before this for one
+  more release. `BBHOST_SF_OBJECTS=2` draws each Scaleform draw both
   ways and compares the colour targets and, for the masks and anything else
   that writes them, the depth and stencil (the `gx-scaleform:   compared`
   line). `BBHOST_SF_CENSUS=1` counts what Scaleform's draws carry (the
