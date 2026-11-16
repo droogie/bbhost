@@ -1297,6 +1297,8 @@ void gxvk_disagree_locked(int kind, std::uint32_t handle);
 void gxvk_begin_recording_locked();
 void gxvk_slot_retired_locked(int slot);
 std::string gxvk_report();
+std::string gxvk_window_report();  // BBHOST_SLOW_DIAG=1: the GX buffers' counts since the last call (gxvk_vk.cpp)
+std::string slow_diag_report();    // BBHOST_SLOW_DIAG=1: the draws' placement census since the last call (render.cpp)
 bool twins_on();
 // BBHOST_RUN_COMMIT: at a run's fork, true when no twin is owed a drop (a
 // buffer gone or mapped by the CPU since the last lookup) - the twins' miss

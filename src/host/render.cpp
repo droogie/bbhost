@@ -4332,6 +4332,113 @@ struct VertexInputPlan {
     // elements of several records copied side by side: RunDigest's vertex input).
     std::uint64_t el_va[16] = {};
 };
+// BBHOST_SLOW_DIAG=1 (a diagnostic, off by default): where each draw's
+// vertex elements and indices are read from - by what served them, and so
+// whether from video memory or across the bus from host memory - by
+// pipeline, reported with the buffer shadow's lines every 300 flips and
+// counted afresh for each report. For telling the windows where the scene's
+// pipelines take many times longer a draw from those where they do not.
+namespace slow_diag {
+// Where a draw's indices are read from.
+enum IndexWhere : int { kIdxNone, kIdxHandle, kIdxMirror, kIdxVersion, kIdxHost, kIdxOther, kIdxKinds };
+const char* const kIdxName[kIdxKinds] = {"none", "handle", "mirror", "copy version", "host", "other"};
+// Served kinds whose bytes the GPU reads from host memory: an import in
+// place, GX's upload heap in place, a copy version in upload staging, a
+// snapshot in its host ring.
+inline bool served_host(int k) { return k == kServedInPlace || k == kServedHeap || k == kServedVersion || k == kServedSnapshot; }
+struct PipeCounts {
+    std::string name;
+    std::uint64_t draws = 0, vtx_host_draws = 0, idx_host_draws = 0, host_bytes = 0;
+};
+std::mutex g_mu;
+std::unordered_map<const void*, PipeCounts> g_by_pipe;
+std::uint64_t g_draws = 0, g_served[kServedKinds] = {}, g_idx[kIdxKinds] = {}, g_vtx_host_draws = 0, g_host_bytes = 0, g_no_vi = 0;
+bool on() {
+    static const bool v = [] {
+        const char* e = std::getenv("BBHOST_SLOW_DIAG");
+        return e && e[0] == '1';
+    }();
+    return v;
+}
+void note(const void* pipe, const std::string& name, const VertexInputPlan* vi, int idx) {
+    std::uint8_t kinds[16];
+    std::size_t n = 0;
+    bool host = false;
+    std::uint64_t bytes = 0;
+    if (vi) {
+        bool binding_host[16] = {};
+        for (const gcn::VertexElement& e : vi->elements) {
+            const std::uint8_t k = vi->served[e.location & 15];
+            if (n < 16) kinds[n++] = k;
+            if (served_host(k)) host = true;
+        }
+        for (const VkVertexInputAttributeDescription& a : vi->attributes) {
+            if (a.binding < 16 && served_host(vi->served[a.location & 15])) binding_host[a.binding] = true;
+        }
+        for (std::size_t b = 0; b < vi->bindings.size() && b < 16; ++b) {
+            if (binding_host[b]) bytes += vi->bytes[b];
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_mu);
+    ++g_draws;
+    if (!vi) ++g_no_vi;
+    for (std::size_t i = 0; i < n; ++i) ++g_served[kinds[i] < kServedKinds ? kinds[i] : 0];
+    ++g_idx[idx >= 0 && idx < kIdxKinds ? idx : kIdxOther];
+    g_vtx_host_draws += host;
+    g_host_bytes += bytes;
+    PipeCounts& pc = g_by_pipe[pipe];
+    if (pc.name.empty()) pc.name = name;
+    ++pc.draws;
+    pc.vtx_host_draws += host;
+    pc.idx_host_draws += idx == kIdxHost;
+    pc.host_bytes += bytes;
+}
+// The window's lines (since the last report), then counted afresh.
+std::string report() {
+    if (!on()) return {};
+    std::lock_guard<std::mutex> lk(g_mu);
+    std::string s;
+    char b[640];
+    std::uint64_t elements = 0;
+    for (const std::uint64_t v : g_served) elements += v;
+    std::snprintf(b, sizeof b,
+                  "slow diag: draws %llu (%llu without a vertex input plan); draws with a vertex element read from host memory %llu (%.1f%%), "
+                  "%.1f MiB of their bindings' extents; vertex elements by what served them:",
+                  static_cast<unsigned long long>(g_draws), static_cast<unsigned long long>(g_no_vi),
+                  static_cast<unsigned long long>(g_vtx_host_draws), g_draws ? 100.0 * static_cast<double>(g_vtx_host_draws) / static_cast<double>(g_draws) : 0.0,
+                  static_cast<double>(g_host_bytes) / (1 << 20));
+    s += b;
+    for (int k = 0; k < kServedKinds; ++k) {
+        if (!g_served[k]) continue;
+        std::snprintf(b, sizeof b, " %s %llu (%.1f%%)", vertex_served_name(k), static_cast<unsigned long long>(g_served[k]),
+                      100.0 * static_cast<double>(g_served[k]) / static_cast<double>(elements));
+        s += b;
+    }
+    s += "; indices by where:";
+    for (int k = 0; k < kIdxKinds; ++k) {
+        if (!g_idx[k]) continue;
+        std::snprintf(b, sizeof b, " %s %llu", kIdxName[k], static_cast<unsigned long long>(g_idx[k]));
+        s += b;
+    }
+    std::vector<const PipeCounts*> top;
+    for (const auto& [k, v] : g_by_pipe) top.push_back(&v);
+    std::sort(top.begin(), top.end(), [](const PipeCounts* a, const PipeCounts* c) { return a->draws > c->draws; });
+    s += "\nslow diag: pipelines by draws (draws: vertex from host memory %, indices from host memory %, host MiB):";
+    for (std::size_t i = 0; i < top.size() && i < 12; ++i) {
+        const PipeCounts& p = *top[i];
+        std::snprintf(b, sizeof b, " %s %llu: %.0f%% %.0f%% %.1f;", p.name.c_str(), static_cast<unsigned long long>(p.draws),
+                      100.0 * static_cast<double>(p.vtx_host_draws) / static_cast<double>(p.draws),
+                      100.0 * static_cast<double>(p.idx_host_draws) / static_cast<double>(p.draws), static_cast<double>(p.host_bytes) / (1 << 20));
+        s += b;
+    }
+    g_by_pipe.clear();
+    g_draws = g_vtx_host_draws = g_host_bytes = g_no_vi = 0;
+    std::fill(std::begin(g_served), std::end(g_served), 0);
+    std::fill(std::begin(g_idx), std::end(g_idx), 0);
+    return s;
+}
+}  // namespace slow_diag
+
 std::uint64_t vertex_plan_hash(const VertexInputPlan& p) {
     std::uint64_t h = fnv1a("vertex input", 12);
     h = fnv1a(p.elements.data(), p.elements.size() * sizeof(gcn::VertexElement), h);
@@ -6146,6 +6253,8 @@ void recipe_note_created(GfxPipeline& pl, std::uint64_t key) {
     }
 }
 }  // namespace
+// BBHOST_SLOW_DIAG=1: the window's lines of the draws' placement census (slow_diag::report).
+std::string slow_diag_report() { return slow_diag::report(); }
 // A dispatch's compute pipeline (gpu.cpp pipeline_for): one it built itself
 // joins the manifest when the manifest lacks it; one it took counts the
 // record's use, where there is a record.
@@ -29240,6 +29349,7 @@ static bool draw_impl(const GpuDraw& d) {
             host_log("render: draw %s base_vertex=%d (VGT_INDX_OFFSET) count=%u", pl.name.c_str(), vtx_off, d.index_count);
     }
     std::uint8_t index_why = kLocNotAsked;  // why the mirrors left the indices where they are (BBHOST_VB_RACE)
+    int slow_idx_where = slow_diag::kIdxNone;  // where the indices are read from (BBHOST_SLOW_DIAG)
     if (d.index_va) {
         if (g_import_audit && d.indirect_va) audit_range(d.index_va, static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2), kUseIndex);
         const std::uint64_t index_bytes = static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2);
@@ -29321,6 +29431,11 @@ static bool draw_impl(const GpuDraw& d) {
             draw_failed(kFailIndexBuffer);
             return false;
         }
+        if (slow_diag::on())
+            slow_idx_where = by_handle                                           ? slow_diag::kIdxHandle
+                             : version == kCopyVersionInside                      ? slow_diag::kIdxVersion
+                             : index_why == kLocServed || index_why == kLocTwin ? slow_diag::kIdxMirror
+                                                                                  : slow_diag::kIdxHost;
         note_arena_read(kArenaIndex, d.index_va, static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2));
         if (gxvk::census())
             gxvk::census_binding(gxvk::kUseIndex, d.gx_objects ? d.gx_objects->ib_obj : 0, d.index_va, index_bytes, t_gxvk_call_seq, g.flushes);
@@ -29341,6 +29456,7 @@ static bool draw_impl(const GpuDraw& d) {
     if (use_vertex_input) {
         cmds.vertex_buffers(static_cast<std::uint32_t>(vertex_input.bindings.size()), vertex_input.buffer, vertex_input.offset);
     }
+    if (slow_diag::on()) slow_diag::note(&pl, pl.name, use_vertex_input ? &vertex_input : nullptr, slow_idx_where);
     draw_stamp.to(kRenderCostGeometry);
     if (g.cmd_buffer_marker) {
         // In the markers' window (a loading screen's by default: host/gpu_markers.h). A list-mode draw has none of its

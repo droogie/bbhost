@@ -3572,7 +3572,26 @@ std::string shadow_report() {
 
 std::string host_gpu_shadow_report() {
     std::lock_guard<GpuMutex> lock(gpu::g.mu);
-    return gpu::shadow_report();
+    std::string r = gpu::shadow_report();
+    // BBHOST_SLOW_DIAG=1: the window's placement lines (render.cpp, gxvk_vk.cpp) and the mirrors' room refusals in it.
+    if (const std::string d = gpu::slow_diag_report(); !d.empty()) {
+        using namespace gpu;
+        static std::uint64_t last[5] = {};
+        const std::uint64_t now[5] = {g_room_refusals, g_room_skips, g_async_waits, g_window_crossings, g_hits.load() + g_imports.load()};
+        std::uint64_t dd[5];
+        for (int k = 0; k < 5; ++k) dd[k] = now[k] - last[k], last[k] = now[k];
+        char b[320];
+        std::snprintf(b, sizeof b,
+                      "\nslow diag: mirrors in the window: refused for room %llu, read from host memory while refused %llu, while made %llu, "
+                      "across windows %llu, binds %llu; room above the reserve %lld MiB (the mirrors' cushion %llu MiB)",
+                      static_cast<unsigned long long>(dd[0]), static_cast<unsigned long long>(dd[1]), static_cast<unsigned long long>(dd[2]),
+                      static_cast<unsigned long long>(dd[3]), static_cast<unsigned long long>(dd[4]),
+                      static_cast<long long>((vram_headroom() - static_cast<std::int64_t>(vram_reserve_bytes())) >> 20),
+                      static_cast<unsigned long long>(g_cushion >> 20));
+        r += "\n" + d + b;
+        if (const std::string gx = gxvk_window_report(); !gx.empty()) r += "\n" + gx;
+    }
+    return r;
 }
 
 void host_gpu_shadow_gx_write(std::uint64_t va, std::size_t bytes) {

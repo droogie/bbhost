@@ -585,6 +585,48 @@ void gxvk_slot_retired_locked(int slot) {
     g_readback_slots[slot].clear();
 }
 
+// BBHOST_SLOW_DIAG=1: the GX buffers' counts since the last call - the
+// vertex records and index ranges bound by handle against those left on
+// today's path for want of room, the copies placed and refused - and the
+// pool's ranges held now. Under g.mu (host_gpu_shadow_report).
+std::string gxvk_window_report() {
+    if (!gxvk::buffers_on()) return {};
+    enum : int { kVb, kVnoMem, kVother, kIb, kInoMem, kIother, kPlaced, kPlacedBytes, kRefused, kHeld, kLater, kDropped, kShrinks, kN };
+    static std::uint64_t last[kN] = {};
+    std::uint64_t now[kN] = {};
+    for (int use = gxvk::kUseVertex; use <= gxvk::kUseIndex; ++use) {
+        const int base = use == gxvk::kUseVertex ? kVb : kIb;
+        now[base] = gxvk::g_bound[use].load();
+        for (int k = 0; k < gxvk::kFalls; ++k) {
+            const std::uint64_t n = gxvk::g_fallback[use][k].load();
+            if (k == gxvk::kFallNoRoom) now[base + 1] += n;
+            else now[base + 2] += n;
+        }
+    }
+    now[kPlaced] = g_placed[0].load() + g_placed[1].load();
+    now[kPlacedBytes] = g_placed_bytes[0].load() + g_placed_bytes[1].load();
+    now[kRefused] = g_room_refused.load();
+    now[kHeld] = g_room_held.load();
+    now[kLater] = g_room_placed_later.load();
+    now[kDropped] = g_dropped.load();
+    now[kShrinks] = g_shrinks.load();
+    std::uint64_t d[kN];
+    for (int k = 0; k < kN; ++k) d[k] = now[k] - last[k], last[k] = now[k];
+    const auto pct = [](std::uint64_t a, std::uint64_t b) { return b ? 100.0 * static_cast<double>(a) / static_cast<double>(b) : 0.0; };
+    char b[512];
+    std::snprintf(b, sizeof b,
+                  "slow diag: GX buffers in the window: vertex records by handle %llu, left on today's path for want of room %llu (%.1f%%), "
+                  "otherwise %llu; index ranges by handle %llu, for want of room %llu (%.1f%%), otherwise %llu; copies placed %llu (%llu MiB), "
+                  "refused for room %llu, bindings that waited out a refusal %llu, placed later %llu, dropped %llu, shrinks %llu; the pool holds "
+                  "%llu MiB (%llu MiB in its blocks)",
+                  static_cast<ull>(d[kVb]), static_cast<ull>(d[kVnoMem]), pct(d[kVnoMem], d[kVb] + d[kVnoMem] + d[kVother]), static_cast<ull>(d[kVother]),
+                  static_cast<ull>(d[kIb]), static_cast<ull>(d[kInoMem]), pct(d[kInoMem], d[kIb] + d[kInoMem] + d[kIother]), static_cast<ull>(d[kIother]),
+                  static_cast<ull>(d[kPlaced]), static_cast<ull>(d[kPlacedBytes] >> 20), static_cast<ull>(d[kRefused]), static_cast<ull>(d[kHeld]),
+                  static_cast<ull>(d[kLater]), static_cast<ull>(d[kDropped]), static_cast<ull>(d[kShrinks]), static_cast<ull>(g_live_bytes >> 20),
+                  static_cast<ull>(g_block_bytes[0].load() >> 20));
+    return b;
+}
+
 std::string gxvk_report() {
     if (!gxvk::buffers_on()) return {};
     std::string s;
