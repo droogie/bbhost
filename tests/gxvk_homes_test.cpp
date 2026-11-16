@@ -21,7 +21,8 @@
 // keeps the old path (and Windows' run commit) unless _SMALL is set - the
 // variables as read (rule_switches); any number of threads;
 // small_refused; homes_bound and run_commit_gives_way: Windows' run commit
-// gives way wherever the homes are bound, by the rule or BBHOST_GXVK_HOMES=1).
+// gives way wherever the homes are bound, by the rule or BBHOST_GXVK_HOMES=1). The splice's second look at the homes a
+// pool thread's draw read (splice_holds) is played against the command processor's own answers (splice_model_test).
 #include "host/gxvk_homes.h"
 #include "host/gxvk_homes_index.h"
 #include "host/gxvk_homes_settle.h"
@@ -583,6 +584,225 @@ void settle_model_test() {
                 static_cast<unsigned long long>(bad_reads));
 }
 
+// The splice's second look at the homes a pool thread's list-mode draw read (gxvk_homes.h splice_holds), against what
+// the command processor's own answer at the draw's token would bind. The pool commits draws ahead of the command
+// processor: a home bound by handle (the draw names it: live or ended, filled, no copy pending - homes_bind_locked's
+// list mode) noted by its handle, and a range read inside a home by address (the index as last published: a live home,
+// filled, no copy pending - pool_holding) noted with addr_note. Meanwhile GX makes homes (over free memory, and over a
+// live home's memory: that one ends at the drain) and ends them (gone, or a CPU map: copied back to guest memory at the
+// drain), the CPU writes memory no home holds, and the command processor drains the events, fills homes, puts copies
+// into them (pending: a draw after one binds the copy's source) and in place (a flush), and takes ended homes back
+// some steps on (the next generation). At each draw's token the splice asks its notes as they stand there (events
+// waiting: not drained); a spliced draw reads what its home holds in place there. The draw in order binds what the
+// command processor answers there: by handle, the home while its generation stands (a pending copy's source first),
+// else guest memory; by address, after the drain its lookup takes, the live home over the range (its newest bytes) or
+// guest memory. A splice reading other bytes than the draw in order is a failure. A fall where they are the same is
+// counted, not failed (the rule may be conservative), but most unchanged draws must splice; and the model must meet
+// each hazard the by-address notes guard against - a copy pending, an end, a newer home's event not drained - or it
+// proves nothing (without those notes the spliced draw read the bytes before the copy).
+void splice_model_test() {
+    using namespace gxvk_homes;
+    constexpr int kSlots = 10, kIdx = 32, kTakeBack = 9, kSteps = 400000;
+    std::mt19937_64 r(41);
+    struct Entry {
+        std::uint32_t word = 0;  // generation << 8 | state
+        bool filled = false, indexed = false, end_queued = false;
+        std::uint32_t pending = 0;
+        int slot = -1, ended_at = -1;
+        std::uint64_t inplace = 0, newest = 0;  // the bytes in place on the GPU here, and what a binding after the copies reads
+    };
+    Entry h[kIdx];
+    std::uint64_t guest[kSlots] = {};
+    int at[kSlots];  // the index: the home over each slot (-1: none)
+    for (int& a : at) a = -1;
+    struct Event {
+        int kind, index;  // 0 made, 1 gone, 2 a CPU map
+    };
+    std::vector<Event> events;
+    struct Draw {
+        int slot, index;
+        std::uint32_t note;
+        std::uint32_t word;              // the home's word at the commit
+        std::uint64_t inplace, newest;  // and its bytes
+    };
+    std::deque<Draw> draws;
+    std::uint64_t value = 1;
+    int step = 0;
+    const auto state = [&](int i) { return h[i].word & 0xff; };
+    const auto gen = [&](int i) { return (h[i].word >> 8) & 0xff; };
+    const auto end_locked = [&](int i, bool map) {
+        Entry& e = h[i];
+        if (e.end_queued) return;
+        if (map && e.filled) guest[e.slot] = e.newest;  // (copied back, its pending copies first)
+        if (e.indexed && at[e.slot] == i) at[e.slot] = -1;
+        e.indexed = false;
+        e.end_queued = true;
+        e.ended_at = step;
+    };
+    const auto drain = [&]() {
+        for (const Event& ev : events) {
+            Entry& e = h[ev.index];
+            if (ev.kind == 0) {
+                if ((e.word & 0xff) != kHomeLive || e.indexed) continue;
+                if (const int o = at[e.slot]; o >= 0) {  // an older home over its memory ends (replaced)
+                    if (state(o) == kHomeLive) h[o].word = (h[o].word & ~0xffu) | kHomeEnded;
+                    end_locked(o, false);
+                }
+                at[e.slot] = ev.index;
+                e.indexed = true;
+            } else {
+                end_locked(ev.index, ev.kind == 2);
+            }
+        }
+        events.clear();
+    };
+    const auto fill = [&](int i) {
+        if (!h[i].filled) {
+            h[i].inplace = h[i].newest = guest[h[i].slot];
+            h[i].filled = true;
+        }
+    };
+    const auto pick = [&](auto want) {  // a random entry meeting `want`, or -1
+        const int from = static_cast<int>(r() % kIdx);
+        for (int k = 0; k < kIdx; ++k) {
+            const int i = (from + k) % kIdx;
+            if (want(i)) return i;
+        }
+        return -1;
+    };
+    std::uint64_t spliced = 0, fell_same = 0, unchanged = 0, unchanged_spliced = 0, wrong = 0, by_handle_ended = 0;
+    std::uint64_t guarded[3] = {};  // by-address falls where the bytes differed: a copy pending, the home ended or remade, events waiting
+    for (step = 0; step < kSteps; ++step) {
+        const int op = static_cast<int>(r() % 100);
+        if (op < 6) {  // GX makes a home over a slot
+            const int i = pick([&](int k) { return state(k) == kHomeFree; });
+            if (i < 0) continue;
+            Entry& e = h[i];
+            e.word = (gen(i) << 8) | kHomeLive;
+            e.filled = e.indexed = e.end_queued = false;
+            e.pending = 0;
+            e.slot = static_cast<int>(r() % kSlots);
+            e.ended_at = -1;
+            e.inplace = e.newest = 0;
+            events.push_back({0, i});
+        } else if (op < 10) {  // GX ends one: its buffer gone, or a CPU map
+            const int i = pick([&](int k) { return state(k) == kHomeLive; });
+            if (i < 0) continue;
+            const bool map = r() % 3 == 0;
+            h[i].word = (h[i].word & ~0xffu) | (map ? kHomeMapped : kHomeEnded);
+            events.push_back({map ? 2 : 1, i});
+        } else if (op < 16) {  // the command processor drains
+            drain();
+        } else if (op < 26) {  // a draw in order binds a home: filled at its first use
+            const int i = pick([&](int k) { return state(k) == kHomeLive; });
+            if (i >= 0) fill(i);
+        } else if (op < 38) {  // a copy-back into a home (after a drain, through the index): pending until a flush
+            drain();
+            const int s = static_cast<int>(r() % kSlots);
+            if (at[s] < 0) continue;
+            fill(at[s]);
+            h[at[s]].pending += 1;
+            h[at[s]].newest = value++;
+        } else if (op < 46) {  // a flush puts every pending copy in place
+            for (Entry& e : h) {
+                if (e.pending) e.inplace = e.newest;
+                e.pending = 0;
+            }
+        } else if (op < 50) {  // taken back: the next generation, free
+            for (int i = 0; i < kIdx; ++i) {
+                Entry& e = h[i];
+                if (!e.end_queued || step - e.ended_at < kTakeBack) continue;
+                e.word = (((gen(i) + 1) & 0xff) << 8) | kHomeFree;
+                e.filled = e.indexed = e.end_queued = false;
+                e.pending = 0;
+                e.slot = e.ended_at = -1;
+            }
+        } else if (op < 56) {  // the CPU writes memory no home is over
+            const int s = static_cast<int>(r() % kSlots);
+            if (at[s] < 0) guest[s] = value++;
+        } else if (op < 80) {  // a pool thread commits a draw
+            if (draws.size() >= 8) continue;
+            if (r() % 2) {  // by address: the index as published (the last drain's)
+                const int s = static_cast<int>(r() % kSlots), i = at[s];
+                if (i < 0 || state(i) != kHomeLive || !h[i].filled || h[i].pending) continue;  // (none: not ours; else stopped)
+                draws.push_back({s, i, addr_note(static_cast<std::uint32_t>(i), gen(i)), h[i].word, h[i].inplace, h[i].newest});
+            } else {  // by handle: a home the draw names
+                const int i = pick([&](int k) { return (state(k) == kHomeLive || state(k) == kHomeEnded) && h[k].filled && !h[k].pending; });
+                if (i < 0) continue;
+                draws.push_back({h[i].slot, i, handle_of(static_cast<std::uint32_t>(i), gen(i)), h[i].word, h[i].inplace, h[i].newest});
+            }
+        } else {  // the command processor reaches the oldest draw's token
+            if (draws.empty()) continue;
+            const Draw d = draws.front();
+            draws.pop_front();
+            const Entry& e = h[d.index];
+            const bool addr = noted_by_address(d.note);
+            const bool waiting = !events.empty();
+            const bool same_gen = gen(d.index) == handle_gen(d.note);
+            const std::uint32_t st = state(d.index), pend = e.pending;  // (at the token: the draw in order drains below)
+            // (Nothing happened to its home since the commit, and no event is waiting: it must splice.)
+            const bool was_unchanged = e.word == d.word && e.inplace == d.inplace && e.newest == d.newest && !e.pending && !waiting;
+            const bool holds = splice_holds(d.note, e.word, e.filled, e.pending, addr && waiting);
+            const std::uint64_t read = e.inplace;  // a spliced draw: the home's bytes in place
+            std::uint64_t want = 0;                 // the draw in order
+            if (!addr) {
+                const bool bound = same_gen && (state(d.index) == kHomeLive || state(d.index) == kHomeEnded);
+                want = bound ? (e.pending ? e.newest : e.inplace) : guest[d.slot];
+            } else {
+                drain();
+                const int i = at[d.slot];
+                if (i >= 0) fill(i);
+                want = i >= 0 ? h[i].newest : guest[d.slot];
+            }
+            if (was_unchanged) {
+                ++unchanged;
+                if (holds) ++unchanged_spliced;
+            }
+            if (holds) {
+                ++spliced;
+                if (!addr && st == kHomeEnded) ++by_handle_ended;
+                if (read != want) {
+                    ++wrong;
+                    check(false, addr ? "a spliced draw read a home by address the draw in order would not have read"
+                                      : "a spliced draw read a home by handle the draw in order would not have read",
+                          d.slot, d.note);
+                }
+            } else if (read == want) {
+                ++fell_same;
+            } else if (addr) {
+                ++guarded[pend ? 0 : !same_gen || st != kHomeLive ? 1 : 2];
+            }
+        }
+    }
+    check(guarded[0] > 0 && guarded[1] > 0 && guarded[2] > 0, "the model met each by-address hazard (a copy pending, an end, an event waiting)",
+          guarded[0], guarded[1] * 1000000 + guarded[2]);
+    check(by_handle_ended > 0, "a home bound by handle after its end spliced", by_handle_ended, 0);
+    check(unchanged > 0 && unchanged_spliced == unchanged, "every draw with nothing changed spliced", unchanged_spliced, unchanged);
+    // The rule's cases one by one: by handle, live or ended; by address, live only and no event waiting; a generation,
+    // a fill, a copy pending each stop both.
+    const std::uint32_t hn = handle_of(7, 3), an = addr_note(7, 3);
+    check(handle_index(an) == 7 && handle_gen(an) == 3 && noted_by_address(an) && !noted_by_address(hn) && !is_handle(an), "the by-address note's packing", an, hn);
+    check(splice_holds(hn, 3u << 8 | kHomeLive, true, 0, false) && splice_holds(hn, 3u << 8 | kHomeEnded, true, 0, false) &&
+              splice_holds(hn, 3u << 8 | kHomeLive, true, 0, true),
+          "by handle: live or ended, events waiting or not", hn, 0);
+    check(!splice_holds(hn, 3u << 8 | kHomeMapped, true, 0, false) && !splice_holds(hn, 4u << 8 | kHomeLive, true, 0, false) &&
+              !splice_holds(hn, 3u << 8 | kHomeLive, false, 0, false) && !splice_holds(hn, 3u << 8 | kHomeLive, true, 1, false),
+          "by handle: not mapped, another generation, unfilled or a copy pending", hn, 0);
+    check(splice_holds(an, 3u << 8 | kHomeLive, true, 0, false), "by address: live, nothing changed", an, 0);
+    check(!splice_holds(an, 3u << 8 | kHomeEnded, true, 0, false) && !splice_holds(an, 3u << 8 | kHomeMapped, true, 0, false) &&
+              !splice_holds(an, 3u << 8 | kHomeLive, true, 0, true) && !splice_holds(an, 4u << 8 | kHomeLive, true, 0, false) &&
+              !splice_holds(an, 3u << 8 | kHomeLive, true, 2, false) && !splice_holds(an, 3u << 8 | kHomeLive, false, 0, false),
+          "by address: not ended, mapped, with events waiting, another generation, a copy pending or unfilled", an, 0);
+    std::printf("gxvk_homes_test: splices: %llu spliced (%llu of %llu draws with nothing changed), %llu fell with the same bytes; by address "
+                "kept from stale bytes: %llu a copy pending, %llu ended or made again, %llu an event waiting; %llu by handle after the "
+                "end; %llu wrong reads\n",
+                static_cast<unsigned long long>(spliced), static_cast<unsigned long long>(unchanged_spliced),
+                static_cast<unsigned long long>(unchanged), static_cast<unsigned long long>(fell_same),
+                static_cast<unsigned long long>(guarded[0]), static_cast<unsigned long long>(guarded[1]),
+                static_cast<unsigned long long>(guarded[2]), static_cast<unsigned long long>(by_handle_ended),
+                static_cast<unsigned long long>(wrong));
+}
+
 void concurrent_test() {
     using gxvk_homes::HomeIndex;
     HomeIndex ix;
@@ -1122,6 +1342,7 @@ int main() {
     page_bits_test();
     none_memo_test();
     settle_model_test();
+    splice_model_test();
     std::printf("gxvk_homes_test: %llu queries, the filter said maybe to %llu; %d failures\n", static_cast<unsigned long long>(queries),
                 static_cast<unsigned long long>(maybes), g_failures.load());
     return g_failures.load() ? 1 : 0;

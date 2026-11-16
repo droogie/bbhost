@@ -43,7 +43,7 @@ namespace {
 using ull = unsigned long long;
 using namespace gxvk_homes;
 
-enum State : std::uint32_t { kFree = 0, kLive = 1, kEnded = 2, kMapped = 3 };
+enum State : std::uint32_t { kFree = kHomeFree, kLive = kHomeLive, kEnded = kHomeEnded, kMapped = kHomeMapped };  // (splice_holds reads them)
 
 // The pool: blocks of device-local memory (kBlockBytes: host/gxvk_homes.h),
 // cut into ranges by size class, each class with its free list; a block is
@@ -153,6 +153,9 @@ std::atomic<std::uint64_t> g_bound{0}, g_bound_pending{0}, g_bound_addr{0}, g_bo
     g_flush_overwritten{0}, g_syncs{0}, g_sync_walk{0}, g_sync_edge{0}, g_sync_map{0}, g_taken_back{0}, g_ranges_freed{0},
     g_cmp_same{0}, g_cmp_diff{0}, g_cmp_none{0}, g_cmp_gpu{0}, g_bound_past{0}, g_cmp_past{0}, g_copies_replaced{0}, g_bound_flushed{0},
     g_addr_pending{0}, g_cmp_run_part{0};
+// The pool's list-mode draws' ranges read inside a home by address (each noted for the splice), and those the splice
+// found changed - a copy pending into the home, or the home ended or made again - and drew in order.
+std::atomic<std::uint64_t> g_pool_addr{0}, g_splice_addr_fell{0}, g_splice_addr_pending{0};
 // Settled homes: copy-backs taken as captures to settle, settled by the CPU (and their bytes), bindings of a capture by
 // handle and by address, captures put in place on the GPU instead (a binding past the capture's bytes, a copy back to
 // guest memory, a copy the captures missed, a GPU copy pending into the home first), dropped with their homes taken back;
@@ -918,7 +921,8 @@ void homes_begin_recording_locked() {
 namespace {
 // A pool thread's list-mode draw asking for the home holding a range (homes_holding_locked), from the index's published
 // lists: a live home, filled, with no copy into it pending, as its entry stands - anything else, or an index it is not
-// sure of, stops the draw (drawn in order, where the fill, the copies and the end are the command processor's).
+// sure of, stops the draw (drawn in order, where the fill, the copies and the end are the command processor's). A home
+// it answers is noted for the splice, which asks it again there (splice_holds, by address).
 bool pool_holding(std::uint64_t va, std::uint64_t bytes, Located* out, VkDeviceAddress* address) {
     const auto stop = [](int why) {
         run_part_stop(why);
@@ -936,9 +940,14 @@ bool pool_holding(std::uint64_t va, std::uint64_t bytes, Located* out, VkDeviceA
     const Located loc{e->buffer, e->offset + (va - e->memory), class_bytes(e->cls) - (va - e->memory)};
     const VkDeviceAddress at = e->address + (va - e->memory);
     if (e->word.load(std::memory_order_acquire) != w) return stop(kRunStopOrder);  // (ended, or taken back and made again, meanwhile)
+    t_run_draw->list->note_home(addr_note(h.index, gen_of(w)));
     if (out) *out = loc;
     if (address) *address = at;
     g_bound_addr.fetch_add(1, std::memory_order_relaxed);
+    if (g_pool_addr.fetch_add(1, std::memory_order_relaxed) < 4)
+        host_log("gxvk homes: a pool thread's draw reads 0x%llx + %llu inside the home of 0x%llx (%u bytes) by address (%s): noted for its "
+                 "splice",
+                 static_cast<ull>(va), static_cast<ull>(bytes), static_cast<ull>(e->memory), e->bytes, t_import_site ? t_import_site : "a GPU access");
     return true;
 }
 }  // namespace
@@ -1131,13 +1140,19 @@ int homes_bind_locked(std::uint32_t handle, std::uint64_t base, std::uint64_t by
     return kHomeBound;
 }
 
-bool homes_splice_ok(std::uint32_t handle) {
-    const Home* e = home_at(gxvk_homes::handle_index(handle));
+bool homes_splice_ok(std::uint32_t note) {
+    const Home* e = home_at(gxvk_homes::handle_index(note));
     if (!e) return false;
-    const std::uint32_t w = e->word.load(std::memory_order_acquire);
-    const std::uint32_t st = state_of(w);
-    return gen_of(w) == gxvk_homes::handle_gen(handle) && (st == kLive || st == kEnded) && e->filled.load(std::memory_order_acquire) &&
-           !pending_of(*e);
+    const bool by_address = noted_by_address(note);
+    const std::uint32_t pending = pending_of(*e);
+    if (splice_holds(note, e->word.load(std::memory_order_acquire), e->filled.load(std::memory_order_acquire), pending,
+                     by_address && g_ev_n.load(std::memory_order_acquire) != g_ev_seen))
+        return true;
+    if (by_address) {
+        bump(g_splice_addr_fell);
+        if (pending) bump(g_splice_addr_pending);
+    }
+    return false;
 }
 
 int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, VkDeviceSize src_off, const void* src_map, bool into_open_batch) {
@@ -1480,13 +1495,14 @@ std::string homes_report() {
         live = g_ix.size();
         settling = g_settle.size();
     }
-    char out[1800];
+    char out[2400];
     std::snprintf(out, sizeof(out),
                   "gxvk homes: %s; made %llu (%llu KiB of constants), none for: %s; %zu live; the pool %llu blocks (%llu MiB) in %s, ranges held "
                   "%llu KiB now, %llu KiB at most of a %llu MiB line; ended: %s; taken back %llu, ranges freed %llu\n"
                   "gxvk homes: bindings by handle %llu (%llu after their buffer's end, %llu reading past the buffer's bytes), of a pending "
-                  "copy's source %llu, after putting the copies in place first %llu, by address %llu (%llu with a copy pending); by handle to "
-                  "today's path: %s; filled from their memory %llu (%llu written by the CPU into host memory), a whole copy-back first "
+                  "copy's source %llu, after putting the copies in place first %llu, by address %llu (%llu with a copy pending; %llu a "
+                  "pool's draw's, which its splice drew in order for %llu - a copy pending into the home since %llu, the others "
+                  "ended, made again or with the homes' events waiting); by handle to today's path: %s; filled from their memory %llu (%llu written by the CPU into host memory), a whole copy-back first "
                   "%llu; copies in %llu (%llu staged, %llu refused, %llu taking a pending one's place, %llu into a transfer batch open then) in %llu batches of their own and %llu of the copy versions' (%llu copies, %llu "
                   "overwritten); copied back to their memory %llu (walks %llu, edges %llu, CPU maps %llu)",
                   m == Mode::kCompare ? (env_mode() == Mode::kCompare ? "compared beside today's path (BBHOST_GXVK_HOMES=compare)"
@@ -1500,7 +1516,8 @@ std::string homes_report() {
                   static_cast<ull>(g_taken_back.load()),
                   static_cast<ull>(g_ranges_freed.load()), static_cast<ull>(g_bound.load()), static_cast<ull>(g_bound_ended.load()),
                   static_cast<ull>(g_bound_past.load()), static_cast<ull>(g_bound_pending.load()), static_cast<ull>(g_bound_flushed.load()),
-                  static_cast<ull>(g_bound_addr.load()), static_cast<ull>(g_addr_pending.load()), fl.empty() ? "none" : fl.c_str(),
+                  static_cast<ull>(g_bound_addr.load()), static_cast<ull>(g_addr_pending.load()), static_cast<ull>(g_pool_addr.load()),
+                  static_cast<ull>(g_splice_addr_fell.load()), static_cast<ull>(g_splice_addr_pending.load()), fl.empty() ? "none" : fl.c_str(),
                   static_cast<ull>(g_fills.load()), static_cast<ull>(g_fills_cpu.load()), static_cast<ull>(g_fill_skipped.load()),
                   static_cast<ull>(g_copies_in.load()),
                   static_cast<ull>(g_copies_staged.load()), static_cast<ull>(g_copies_refused.load()), static_cast<ull>(g_copies_replaced.load()),

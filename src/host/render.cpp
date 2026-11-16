@@ -30922,7 +30922,7 @@ enum SpliceWhy : int {
     kSwClear,         // it samples an image that owes a clear
     kSwView,          // a view it binds changed or would refresh here
     kSwSet,           // a cached set it binds is no longer the cache's
-    kSwHome,          // a home it binds has a copy pending
+    kSwHome,          // a home it binds has a copy pending, or one it reads by address changed (gxvk_homes.h splice_holds)
     kSwArena,         // its constant-buffer copies' segment was taken again
     kSwOcclusion,     // a predicate or a query would take it here
     kSwOther,         // windows given, a run commit or a diagnostic at the walk
@@ -32278,7 +32278,7 @@ enum SegFall : int {
     kSfClear,        // it samples an image that owes a clear
     kSfView,         // a view it binds changed or would refresh here
     kSfSet,          // a cached set it binds is no longer the cache's
-    kSfHome,         // a home it binds has a copy pending
+    kSfHome,         // a home it binds has a copy pending, or one it reads by address changed (gxvk_homes.h splice_holds)
     kSfArena,        // its copies' or params' segment taken again
     kSfOcclusion,    // a predicate or a query would take its draws here
     kSfOther,        // windows given, a run commit, a diagnostic, the configuration

@@ -966,7 +966,9 @@ paths under a lock their writers take exclusive (`src/host/cache_rw.h`).
 Whatever only the command processor's place in the walk answers - the pass,
 the barriers owed for what the draw samples, owed clears, a texture's refresh in
 the recording it lands in, occlusion queries and predicates, a cached set
-still being the cache's, a home with a copy pending - is noted, not read. At
+still being the cache's, a home with a copy pending (one bound by its handle,
+or one a range is read inside by address, which must still be the home the
+command processor's own lookup would find there) - is noted, not read. At
 the draw's token the command processor checks those notes against the run it
 has open (the run's first draw drawn as before: its targets looked up, its
 pass begun), makes the refreshes as it would, copies the params into the

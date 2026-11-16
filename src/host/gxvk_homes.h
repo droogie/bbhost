@@ -384,6 +384,29 @@ inline std::uint32_t handle_of(std::uint32_t index, std::uint32_t gen) { return 
 inline std::uint32_t handle_index(std::uint32_t h) { return h & kIndexMask; }
 inline std::uint32_t handle_gen(std::uint32_t h) { return (h >> kIndexBits) & 0xff; }
 
+// The splice's second look at a home a pool thread's list-mode draw read (stage 4b.1b). The draw is committed beside
+// the command processor, which may put a copy into the home, end it, or take it back and make it again before it
+// reaches the draw's token; the splice asks each home the draw noted, as it stands there (render.cpp, both splices).
+// A home bound by handle (homes_bind_locked: a constant buffer GX's records name) is noted by its handle, and holds
+// while it has the generation it was bound at, live or ended (a draw recorded before its buffer's end still binds it),
+// filled, with no copy pending into it. A home a range is read inside by address (the pool's homes_holding_locked) is
+// noted with kAddrTag, and holds only while it is still the home the command processor's own lookup would find there:
+// the same generation, live, filled, no copy pending, and none of the homes' events waiting (`events_waiting`: that
+// lookup would take them first, and a newer home made over the range ends this one; the splice takes none itself - an
+// end can copy a home back, which ends the pass) - until 2026-11-16 such a home was noted nowhere, and a copy put into
+// it between the pool's look and the splice left the spliced draw reading the bytes from before it, where the draw in
+// order read the copy's.
+constexpr std::uint32_t kAddrTag = 0xc0000000u;
+constexpr std::uint32_t addr_note(std::uint32_t index, std::uint32_t gen) { return kAddrTag | ((gen & 0xff) << kIndexBits) | (index & kIndexMask); }
+constexpr bool noted_by_address(std::uint32_t note) { return (note & kTagMask) == kAddrTag; }
+// A home's word: its generation << 8 | its state (gxvk_homes_vk.cpp Home::word).
+enum HomeState : std::uint32_t { kHomeFree = 0, kHomeLive = 1, kHomeEnded = 2, kHomeMapped = 3 };
+constexpr bool splice_holds(std::uint32_t note, std::uint32_t word, bool filled, std::uint32_t pending, bool events_waiting) {
+    const std::uint32_t state = word & 0xff;
+    if (((word >> 8) & 0xff) != ((note >> kIndexBits) & 0xff) || !filled || pending) return false;
+    return noted_by_address(note) ? state == kHomeLive && !events_waiting : state == kHomeLive || state == kHomeEnded;
+}
+
 // The pool's blocks: a home is a range of one. A binding by handle binds its
 // block whole, the home's place in the dwords' bias (one descriptor for every
 // home in a block, as the constant-buffer snapshots bind their ring whole).
