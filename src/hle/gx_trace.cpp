@@ -5014,10 +5014,11 @@ std::set<std::uint64_t> g_sf_layouts_seen;  // under g_sf_mu
 // the layout's place in the builder's stage array or the SGPRs the wrapper
 // wrote, the shader's own uniform block (Gnm's constant-buffer slot 15, kept
 // in record slot 13: GX's records hold 14) placed in GX's tables ring when the
-// command processor takes it, the vertex buffers and indices as memory whose
-// bytes are known (Scaleform's mesh cache: written on the CPU before the draw,
-// reused after its fence). Nothing of Scaleform's is touched: no hook beyond
-// the HAL draw's own, nothing on another thread.
+// command processor takes it, the vertex buffers by their words through the
+// buffer shadow's mirror of Scaleform's mesh cache as before (or, with
+// BBHOST_SF_KNOWN_VERTEX=1, as memory whose bytes are known: written on the CPU
+// before the draw, reused after its fence). Nothing of Scaleform's is touched:
+// no hook beyond the HAL draw's own, nothing on another thread.
 namespace sf_obj {
 enum Why : int { kBuilt, kNoPair, kVsTable, kPsTable, kRw, kCbTable, kCbSlot, kUniform, kCbOther, kSlotBusy, kWhys };
 const char* const kWhyName[kWhys] = {"built", "no shader pair", "the VS's table refused", "the PS's table refused",
@@ -5122,7 +5123,7 @@ Why stage(ScaleformDraw& d, int k, std::uint64_t obj, std::uint64_t layout, GxSt
             std::memcpy(o.vtx_rec[e], w, 16);
             o.vtx_valid |= static_cast<std::uint16_t>(1u << e);
             o.vtx_obj[e] = 0;
-            o.vtx_handle[e] = mw_native::kKnownHandle;
+            o.vtx_handle[e] = mw_native::sf_known_vertex() ? mw_native::kKnownHandle : 0;  // (0: the mirror's way)
         }
     }
     return kBuilt;

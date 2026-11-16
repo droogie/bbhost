@@ -53,6 +53,14 @@ inline int sf_objects() {
     static const int mode = env_mode("BBHOST_SF_OBJECTS", 0);
     return mode;
 }
+// BBHOST_SF_KNOWN_VERTEX: Scaleform's vertex records as memory whose bytes are known (1: copied by their bytes, as
+// YEBIS's geometry is - what the draw pool's list mode will need), or (0, the default) bound as before S7.4: through
+// the buffer shadow's mirror of Scaleform's mesh cache. In order the mirror is the cheaper: hundreds of small meshes
+// a flip in a menu, most of them new bytes, against YEBIS's few repeated quads.
+inline int sf_known_vertex() {
+    static const int mode = env_mode("BBHOST_SF_KNOWN_VERTEX", 0);
+    return mode;
+}
 
 // A binding a middleware draw's records name as memory whose answers are
 // known - the bytes its library wrote on the CPU before the draw and keeps
