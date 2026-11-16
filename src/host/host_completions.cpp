@@ -28,8 +28,8 @@ using ull = unsigned long long;
 // Read on first use (other files' statics ask for it before this file's are made).
 int read_requested(const char* name) {
     const char* e = std::getenv(name);
-    if (!e || !e[0]) return 0;
-    return e[0] == '1' ? 1 : e[0] == '2' ? 2 : 0;
+    if (!e || !e[0]) return 1;  // on by default
+    return e[0] == '0' ? 0 : e[0] == '2' ? 2 : 1;
 }
 
 struct Entry {

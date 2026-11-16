@@ -9,7 +9,7 @@
 namespace decomp_gx {
 
 // What the releases write (BBHOST_GX_HOST_COMPLETIONS as settled): 0 the
-// game's end-of-pipe label, 1 a host-completion token, 2 both (compare). Set
+// game's end-of-pipe label, 1 (the default) a host-completion token, 2 both (compare). Set
 // before any of the game's code runs; read by the leaves.
 extern std::uint8_t g_release_mode;
 

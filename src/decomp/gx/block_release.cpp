@@ -22,7 +22,7 @@
 //
 // Nothing on the GPU reads the state, and on the CPU only the walk, whose three
 // callers (the two allocators when their pool looks empty, and the flip) all
-// come through our reclaim. So with BBHOST_GX_HOST_COMPLETIONS=1 ours write a
+// come through our reclaim. So by default (BBHOST_GX_HOST_COMPLETIONS=1) ours write a
 // token in the label's place, a NOP {kGxReleaseMagic, node low, node high} -
 // four dwords for the label's six - and the command processor queues the node
 // with the submission the work before it is recorded into; the reclaim stores

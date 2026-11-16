@@ -98,10 +98,11 @@ be left out. The chunk rounds this needs come from the host command lists, and
 the exit report counts what was found (and the CP what it lost: a wait no
 value could pass, a token without its magic).
 
-**Host completions** (`BBHOST_GX_HOST_COMPLETIONS`, off by default while
-they are measured). GX's upload heap hands a block out again only once the
-work that used it has run: its four release writers push the block's record
-on a list and had the GPU write a label of 4 into the record behind that work -
+**Host completions** (`BBHOST_GX_HOST_COMPLETIONS`, on by default; `=0`
+writes the game's labels as before). GX's upload heap hands a block out again
+only once the work that used it has run: its four release writers push the
+block's record on a list and had the GPU write a label of 4 into the record
+behind that work -
 2.5 million of a 12-place tour's 4.4 million labels. Nothing on the GPU reads
 it, and on the CPU only the heap's reclaim walk, which is ours and which all
 three of the game's callers reach. With `=1` the release writes a token in the
@@ -118,7 +119,8 @@ before the token into - its draws, its splices of the pool's work, its copies
 and the deferred writes that land at that submission's end: a token due before
 that would store a completion ahead of the work it stands behind. The exit
 report counts both; the second must stay 0.
-GX's command arena frees its chunks the same way (`BBHOST_GX_ARENA_COMPLETIONS`):
+GX's command arena frees its chunks the same way (`BBHOST_GX_ARENA_COMPLETIONS`,
+on by default too):
 a retirement marks the chunk's last qword 2 and had the GPU write 0 onto it
 behind the work before; with `=1` it writes a token, and the arena's acquire -
 ours - stores the 0 of every chunk whose submission has run before it scans,

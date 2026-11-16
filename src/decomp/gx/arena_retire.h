@@ -9,8 +9,8 @@
 namespace decomp_gx {
 
 // What a retirement writes (BBHOST_GX_ARENA_COMPLETIONS as settled): 0 the
-// game's end-of-pipe label of 0 onto the chunk's marker, 1 a host-completion
-// token, 2 both (compare). Set before any of the game's code runs.
+// game's end-of-pipe label of 0 onto the chunk's marker, 1 (the default) a
+// host-completion token, 2 both (compare). Set before any of the game's code runs.
 extern std::uint8_t g_retire_mode;
 
 }  // namespace decomp_gx

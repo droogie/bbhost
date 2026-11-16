@@ -15,7 +15,7 @@
 // the end of every submission that retires a chunk.
 //
 // Nothing on the GPU reads a marker, and on the CPU only the acquire, which is
-// ours. So with BBHOST_GX_ARENA_COMPLETIONS=1 ours writes a token in the
+// ours. So by default (BBHOST_GX_ARENA_COMPLETIONS=1) ours writes a token in the
 // label's place, a NOP {kGxArenaRetireMagic, marker low, marker high}; the
 // command processor queues the marker's 0 with the submission the work before
 // it is recorded into, and the acquire, before it scans, stores the 0 of every

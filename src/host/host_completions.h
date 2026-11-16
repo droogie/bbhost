@@ -14,8 +14,8 @@
 // (`apply`, with the timeline's count): no label recorded, landed or filled -
 // on Windows no GPU write into imported memory for it.
 //
-// BBHOST_GX_HOST_COMPLETIONS: 0 (today's, the default for now) the releases
-// write the game's labels; 1 the tokens, as above; 2 compare: the token and
+// BBHOST_GX_HOST_COMPLETIONS: 1 (the default) the tokens, as above; 0 the
+// releases write the game's labels, as before; 2 compare: the token and
 // the label both, the label driving the walk, and the command processor checks
 // at each label that the token before it named the same address and the same
 // submission (`compare_token`, `compare_label`).
