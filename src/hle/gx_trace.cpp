@@ -5025,7 +5025,7 @@ const char* const kWhyName[kWhys] = {"built", "no shader pair", "the VS's table 
                                      "a constant-buffer slot 13 or 14 in use", "the uniform block not taken",
                                      "a constant buffer other than the uniform block", "its token's slot busy"};
 std::atomic<std::uint64_t> g_why[kWhys] = {}, g_taken{0}, g_placed{0}, g_place_failed{0}, g_unmatched{0};
-std::atomic<std::uint64_t> g_tex_by_id{0}, g_tex_by_words{0};
+std::atomic<std::uint64_t> g_tex_by_id{0}, g_tex_by_words{0}, g_rt_by_gen{0}, g_rt_no_gen{0}, g_ds_by_gen{0}, g_ds_no_gen{0};
 constexpr int kUniformSlot = 13;  // Gnm's slot 15 (a shader's embedded block) in GX's 14-slot records
 
 Why stage(ScaleformDraw& d, int k, std::uint64_t obj, std::uint64_t layout, GxStageRecords& s, GxDrawObjects& o) {
@@ -5128,7 +5128,8 @@ Why stage(ScaleformDraw& d, int k, std::uint64_t obj, std::uint64_t layout, GxSt
     return kBuilt;
 }
 
-Why build(ScaleformDraw& d, GxDrawObjects& o, GxDrawRecords& rec) {
+// `rin`: the inputs the records' draw takes - today's, with its targets named by their resources' generations.
+Why build(ScaleformDraw& d, GxDrawObjects& o, GxDrawRecords& rec, GpuDrawInputs& rin) {
     const std::uint64_t si = d.hal + 0x2b828;
     const std::uint64_t vs_pair = rd64(si + 0x1158), ps_pair = rd64(si + 0x1168);
     const std::uint64_t vs = vs_pair ? rd64(vs_pair + 8) : 0, ps = ps_pair ? rd64(ps_pair + 8) : 0;
@@ -5139,7 +5140,28 @@ Why build(ScaleformDraw& d, GxDrawObjects& o, GxDrawRecords& rec) {
     o.shader[4] = ps;
     Why why = stage(d, 0, vs, vs_pair + 0x2a, rec.stage[kGxRecordSet0], o);
     if (why == kBuilt) why = stage(d, 1, ps, ps_pair + 0x2a, rec.stage[kGxRecordPixel], o);
-    return why;
+    if (why != kBuilt) return why;
+    // The HAL's colour target and its depth-stencil by their GX textures' generations (as a GX draw's), their extents
+    // the textures' own: the registry's answer at the call, not the register words' base looked up at the draw.
+    rin = d.in;
+    GxTextureExtent te;
+    const std::uint64_t cbase = static_cast<std::uint64_t>(d.in.color[0][0]) << 8;
+    if (cbase && gx_texture_extent(cbase, &te) && te.gen) {
+        rin.color_gen[0] = static_cast<std::uint32_t>(te.gen);
+        if (te.width && te.height) rin.color_extent[0] = (te.width << 16) | te.height;
+        g_rt_by_gen.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_rt_no_gen.fetch_add(1, std::memory_order_relaxed);
+    }
+    const std::uint64_t zbase = static_cast<std::uint64_t>(d.in.z_read_base) << 8;
+    if (zbase && gx_texture_extent(zbase, &te) && te.gen) {
+        rin.depth_gen = static_cast<std::uint32_t>(te.gen);
+        if (te.width && te.height) rin.depth_extent = (te.width << 16) | te.height;
+        g_ds_by_gen.fetch_add(1, std::memory_order_relaxed);
+    } else if (zbase) {
+        g_ds_no_gen.fetch_add(1, std::memory_order_relaxed);
+    }
+    return kBuilt;
 }
 
 bool store(std::uint64_t id, const GpuDrawInputs& in, const GxDrawObjects& o, GxRecordsPtr records) {
@@ -5162,10 +5184,11 @@ bool store(std::uint64_t id, const GpuDrawInputs& in, const GxDrawObjects& o, Gx
 // A Scaleform or wrapper draw: its record goes in the map, then its token in
 // the command buffer - so the command processor finds the record whenever it
 // walks the token - without g_sf_mu held over the write (write_native_token).
-bool sf_record_then_token(std::uint64_t ctx, ScaleformDraw&& d, GxRecordsPtr records = {}, const GxDrawObjects* objects = nullptr) {
+bool sf_record_then_token(std::uint64_t ctx, ScaleformDraw&& d, GxRecordsPtr records = {}, const GxDrawObjects* objects = nullptr,
+                          const GpuDrawInputs* records_in = nullptr) {
     const std::uint64_t id = next_native_id();
     if (records && objects) {  // S7.4: its records in the token's slot (the CP takes them: hle_gx_scaleform_take)
-        const bool stored = sf_obj::store(id, d.in, *objects, std::move(records));
+        const bool stored = sf_obj::store(id, records_in ? *records_in : d.in, *objects, std::move(records));
         sf_obj::g_why[stored ? sf_obj::kBuilt : sf_obj::kSlotBusy].fetch_add(1, std::memory_order_relaxed);
     }
     {
@@ -5685,16 +5708,17 @@ std::uint64_t native_scaleform_draw(Kind kind, const std::uint64_t* f) {
     // S7.4 (BBHOST_SF_OBJECTS): the draw as GX's records too, in its token's slot.
     GxRecordsPtr records;
     GxDrawObjects ob{};
+    GpuDrawInputs rin;
     if (mw_native::sf_objects() && !d.shadow) {
         records = new_records();
-        const sf_obj::Why why = sf_obj::build(d, ob, *records);
+        const sf_obj::Why why = sf_obj::build(d, ob, *records, rin);
         if (why != sf_obj::kBuilt) {
             sf_obj::g_why[why].fetch_add(1, std::memory_order_relaxed);
             records.reset();
         }
     }
     const GxDrawObjects* const obp = records ? &ob : nullptr;
-    if (!sf_record_then_token(ctx, std::move(d), std::move(records), obp)) return 0;
+    if (!sf_record_then_token(ctx, std::move(d), std::move(records), obp, &rin)) return 0;
     g_sf_tokens.fetch_add(1, std::memory_order_relaxed);
     return g_native_scaleform == 2 ? 1 : 0;
 }
@@ -8457,10 +8481,14 @@ void report_scaleform() {
         for (int k = 0; k < sf_obj::kWhys; ++k)
             if (const std::uint64_t n = sf_obj::g_why[k].load()) appendf(why, " %s %llu;", sf_obj::kWhyName[k], static_cast<ull>(n));
         host_log("gx-scaleform: by identity (S7.4, BBHOST_SF_OBJECTS=%d):%s taken by the CP %llu (uniform blocks placed %llu, not %llu; "
-                 "no record in the map %llu); textures by their plane's id %llu, by their words %llu", objects, why.empty() ? " none;" : why.c_str(),
+                 "no record in the map %llu); textures by their plane's id %llu, by their words %llu; colour targets by generation %llu, "
+                 "not %llu; depth-stencil by generation %llu, not %llu", objects, why.empty() ? " none;" : why.c_str(),
                  static_cast<ull>(sf_obj::g_taken.load()), static_cast<ull>(sf_obj::g_placed.load()), static_cast<ull>(sf_obj::g_place_failed.load()),
                  static_cast<ull>(sf_obj::g_unmatched.load()), static_cast<ull>(sf_obj::g_tex_by_id.load()),
-                 static_cast<ull>(sf_obj::g_tex_by_words.load()));
+                 static_cast<ull>(sf_obj::g_tex_by_words.load()), static_cast<ull>(sf_obj::g_rt_by_gen.load()),
+                 static_cast<ull>(sf_obj::g_rt_no_gen.load()), static_cast<ull>(sf_obj::g_ds_by_gen.load()),
+                 static_cast<ull>(sf_obj::g_ds_no_gen.load()));
+        host_log("gx-scaleform:   textures %s", gx_scaleform_view_report().c_str());
         if (objects == 2) host_log("gx-scaleform:   compared (BBHOST_SF_OBJECTS=2): %s", host_gpu_mw_compare_report().c_str());
     }
     std::uint64_t calls = 0;

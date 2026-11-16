@@ -2214,15 +2214,34 @@ bool gx_resource_at(std::uint64_t va, std::size_t bytes, GxResourceInfo* out) {
     return true;
 }
 
+namespace {
+// Why a Scaleform texture binding found no plane's id: no plane starts at its memory (a GX resource's, a plane laid
+// over one, inside a plane), or one does with another T#.
+std::atomic<std::uint64_t> g_sfv_gx{0}, g_sfv_none{0}, g_sfv_words{0}, g_sfv_found{0};
+}  // namespace
 std::uint32_t gx_scaleform_view_id(std::uint64_t memory, const std::uint32_t* words) {
     if (!memory || !words) return 0;
     const std::uint64_t hash = gx_words_hash(reinterpret_cast<const std::uint8_t*>(words));
     std::lock_guard<std::mutex> lk(g_mu);
     const auto it = g_by_memory.find(memory);
-    if (it == g_by_memory.end() || !(it->second & kScaleformKey)) return 0;
+    if (it == g_by_memory.end() || !(it->second & kScaleformKey)) {
+        (it != g_by_memory.end() ? g_sfv_gx : g_sfv_none).fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
     const auto h = g_by_holder.find(it->second);
-    if (h == g_by_holder.end() || !h->second.info.alive || !h->second.info.view_id || h->second.info.view_words != hash) return 0;
+    if (h == g_by_holder.end() || !h->second.info.alive || !h->second.info.view_id || h->second.info.view_words != hash) {
+        g_sfv_words.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    g_sfv_found.fetch_add(1, std::memory_order_relaxed);
     return h->second.info.view_id;
+}
+std::string gx_scaleform_view_report() {
+    char b[200];
+    std::snprintf(b, sizeof(b), "by a plane's id %llu; not: a GX resource's memory %llu, no plane there %llu, the plane's T# another %llu",
+                  static_cast<unsigned long long>(g_sfv_found.load()), static_cast<unsigned long long>(g_sfv_gx.load()),
+                  static_cast<unsigned long long>(g_sfv_none.load()), static_cast<unsigned long long>(g_sfv_words.load()));
+    return b;
 }
 
 namespace {

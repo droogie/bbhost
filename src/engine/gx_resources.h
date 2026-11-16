@@ -27,6 +27,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 struct ElfImage;
 
@@ -74,6 +75,7 @@ bool gx_resource_at(std::uint64_t va, std::size_t bytes, GxResourceInfo* out);
 // S7.4: the view id of the Scaleform plane whose memory starts at `memory` when `words` (its 8-dword T#) are the ones
 // it was registered with; 0 otherwise (a wrapped plane, another T#, none).
 std::uint32_t gx_scaleform_view_id(std::uint64_t memory, const std::uint32_t* words);
+std::string gx_scaleform_view_report();  // what gx_scaleform_view_id answered, by why
 // Whether live GX buffers (type 1) cover every byte of [va, va + bytes): the
 // CPU writes such memory through GX's Map or a creation with data, which the
 // buffer shadow's mirrors are told of (host_gpu_shadow_gx_write).
