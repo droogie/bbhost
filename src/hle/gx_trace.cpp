@@ -5164,7 +5164,25 @@ Why build(ScaleformDraw& d, GxDrawObjects& o, GxDrawRecords& rec, GpuDrawInputs&
     return kBuilt;
 }
 
-bool store(std::uint64_t id, const GpuDrawInputs& in, const GxDrawObjects& o, GxRecordsPtr records) {
+// Each token slot's uniform blocks (2c), in an array beside the slots (the same index): a stage's block of up to
+// 256 B inline, a larger one (2% of them in the census, up to 4 KiB) in a vector. Written before the slot reads
+// ready (store), read by the command processor that took the slot (hle_gx_scaleform_take): the slot's own protocol
+// orders them, so neither side takes a lock and no draw is kept in g_sf_draws' map for its uniforms.
+constexpr std::size_t kUniformInline = 64;  // dwords
+struct UniformSlot {
+    std::uint16_t dwords[2] = {0, 0};  // each stage's block, in dwords (0: none)
+    std::int8_t rec_slot[2] = {-1, -1};  // its constant-buffer slot in the stage's records
+    std::uint32_t inl[2][kUniformInline];
+    std::vector<std::uint32_t> big[2];
+    const std::uint32_t* data(int k) const { return dwords[k] <= kUniformInline ? inl[k] : big[k].data(); }
+};
+UniformSlot& uniform_slot(std::uint64_t id) {
+    static UniformSlot* const slots = new UniformSlot[kNativeSlots];
+    return slots[id & (kNativeSlots - 1)];
+}
+
+// `d`'s uniform blocks go with the slot: copied, or taken from `d` when `take_uniforms` (no map entry needs them).
+bool store(std::uint64_t id, const GpuDrawInputs& in, const GxDrawObjects& o, GxRecordsPtr records, ScaleformDraw& d, bool take_uniforms) {
     NativeSlot& slot = native_slot(id);
     int free_state = 0;
     if (!slot.state.compare_exchange_strong(free_state, 1, std::memory_order_acquire)) return false;
@@ -5175,31 +5193,61 @@ bool store(std::uint64_t id, const GpuDrawInputs& in, const GxDrawObjects& o, Gx
     slot.draw.records = std::move(records);
     slot.draw.records_bytes = 0;
     slot.draw.packed.reset();
+    UniformSlot& u = uniform_slot(id);
+    for (int k = 0; k < 2; ++k) {
+        std::vector<std::uint32_t>& b = d.stage[k].uniforms;
+        u.rec_slot[k] = d.uniform_slot[k];
+        u.dwords[k] = d.uniform_slot[k] >= 0 ? static_cast<std::uint16_t>(b.size()) : 0;
+        if (u.dwords[k] <= kUniformInline) {
+            if (u.dwords[k]) std::memcpy(u.inl[k], b.data(), 4ull * u.dwords[k]);
+        } else if (take_uniforms) {
+            u.big[k].swap(b);
+        } else {
+            u.big[k].assign(b.begin(), b.end());
+        }
+    }
     slot.state.store(2, std::memory_order_release);
     g_native_slot_pending.add();
     return true;
+}
+// A stored slot whose token was never written (write_native_token failed): nothing will take it.
+void unstore(std::uint64_t id) {
+    NativeSlot& slot = native_slot(id);
+    if (slot.state.load(std::memory_order_acquire) != 2 || slot.id != id) return;
+    slot.draw.records.reset();
+    slot.draw.packed.reset();
+    slot.state.store(0, std::memory_order_release);
+    g_native_slot_pending.add(~0ull);
 }
 }  // namespace sf_obj
 
 // A Scaleform or wrapper draw: its record goes in the map, then its token in
 // the command buffer - so the command processor finds the record whenever it
 // walks the token - without g_sf_mu held over the write (write_native_token).
+// S7.4: a draw whose records went into its token's slot (with its uniform
+// blocks) needs no map entry at BBHOST_SF_OBJECTS=1; =2 keeps it for today's draw.
 bool sf_record_then_token(std::uint64_t ctx, ScaleformDraw&& d, GxRecordsPtr records = {}, const GxDrawObjects* objects = nullptr,
                           const GpuDrawInputs* records_in = nullptr) {
     const std::uint64_t id = next_native_id();
+    bool stored = false;
+    const bool map_too = mw_native::sf_objects() != 1;
     if (records && objects) {  // S7.4: its records in the token's slot (the CP takes them: hle_gx_scaleform_take)
-        const bool stored = sf_obj::store(id, records_in ? *records_in : d.in, *objects, std::move(records));
+        stored = sf_obj::store(id, records_in ? *records_in : d.in, *objects, std::move(records), d, !map_too);
         sf_obj::g_why[stored ? sf_obj::kBuilt : sf_obj::kSlotBusy].fetch_add(1, std::memory_order_relaxed);
     }
-    {
+    const bool mapped = !stored || map_too;
+    if (mapped) {
         std::lock_guard<std::mutex> lk(g_sf_mu);
         if (g_sf_draws.size() > 16384) g_sf_draws.clear();
         g_sf_draws[id] = std::move(d);
     }
     if (write_native_token(ctx, kGxScaleformMagic, id)) return true;
     g_sf_unwritten.fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lk(g_sf_mu);
-    g_sf_draws.erase(id);
+    if (stored) sf_obj::unstore(id);
+    if (mapped) {
+        std::lock_guard<std::mutex> lk(g_sf_mu);
+        g_sf_draws.erase(id);
+    }
     return false;
 }
 
@@ -8182,10 +8230,11 @@ struct SfLast {
 thread_local SfLast t_sf_last;
 
 // S7.4: the command processor takes a Scaleform draw's records from its token's
-// slot. Its uniform blocks - kept at the call with today's record in the map -
-// go into GX's tables ring here, as sf_place_tables puts them, and the records'
-// slot-13 V#s point there (memory GX's ring holds: known at the draw). With
-// BBHOST_SF_OBJECTS=2 today's record stays in the map for the compare's draw.
+// slot. Its uniform blocks - kept at the call beside the slot (sf_obj::
+// UniformSlot) - go into GX's tables ring here, as sf_place_tables puts them,
+// and the records' slot-13 V#s point there (memory GX's ring holds: known at
+// the draw). With BBHOST_SF_OBJECTS=2 today's record is in the map too, for the
+// compare's draw (hle_gx_scaleform_token takes it).
 const GpuDrawInputs* hle_gx_scaleform_take(std::uint64_t id) {
     NativeSlot& slot = native_slot(id);
     int expect = slot.state.load(std::memory_order_acquire);
@@ -8197,31 +8246,18 @@ const GpuDrawInputs* hle_gx_scaleform_take(std::uint64_t id) {
     }
     NativeDraw& draw = slot.draw;
     t_native_slot = &slot;  // (released by hle_gx_native_release, also on the way out below)
-    std::vector<std::uint32_t> uniforms[2];
-    int uslot[2] = {-1, -1};
-    bool found = false;
-    {
-        std::lock_guard<std::mutex> lk(g_sf_mu);
-        const auto it = g_sf_draws.find(id);
-        if (it != g_sf_draws.end()) {
-            found = true;
-            for (int k = 0; k < 2; ++k) {
-                uniforms[k] = it->second.stage[k].uniforms;
-                uslot[k] = it->second.uniform_slot[k];
-            }
-        }
-    }
+    const sf_obj::UniformSlot& u = sf_obj::uniform_slot(id);  // (the slot's: stored before it read ready)
     GxDrawRecords* const rec = draw.records.get();
-    if (!found || !rec) {
+    if (!rec) {
         sf_obj::g_unmatched.fetch_add(1, std::memory_order_relaxed);
         hle_gx_native_release();
         return nullptr;
     }
     for (int k = 0; k < 2; ++k) {
         GxStageRecords& s = rec->stage[k ? kGxRecordPixel : kGxRecordSet0];
-        const int us = uslot[k];
+        const int us = u.rec_slot[k];
         if (us < 0 || !((s.obj_cb_set >> us) & 1)) continue;
-        const std::uint64_t va = uniforms[k].empty() ? 0 : host_gpu_ring_place(uniforms[k].data(), uniforms[k].size() * 4, 256);
+        const std::uint64_t va = u.dwords[k] ? host_gpu_ring_place(u.data(k), 4ull * u.dwords[k], 256) : 0;
         if (!va) {
             sf_obj::g_place_failed.fetch_add(1, std::memory_order_relaxed);
             hle_gx_native_release();
@@ -8233,10 +8269,6 @@ const GpuDrawInputs* hle_gx_scaleform_take(std::uint64_t id) {
         v[1] = (v[1] & ~0xfffu) | (static_cast<std::uint32_t>(va >> 32) & 0xfff);
         std::memcpy(s.obj_cb + 16 * us, v, 16);
         sf_obj::g_placed.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (mw_native::sf_objects() != 2) {  // (drawn from its records: today's record is not needed)
-        std::lock_guard<std::mutex> lk(g_sf_mu);
-        g_sf_draws.erase(id);
     }
     draw.objects.records = rec;
     t_native_objects = &draw.objects;
