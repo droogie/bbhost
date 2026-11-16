@@ -1548,19 +1548,23 @@ int homes_buffer_memory(VkBuffer b, bool offset_known, std::uint64_t offset, Buf
         if (g_blocks[k].buf.buffer == b) block = k;
     if (block == g_blocks.size()) return 0;
     const Block& bl = g_blocks[block];
-    char t[160], d[400];
-    // (A block that found video memory full is never made one: device-local.)
-    std::snprintf(d, sizeof(d), "a home block of GX's constant buffers (block %zu of %zu, %llu MiB, %llu KiB of it given out) - device-local",
-                  block + 1, g_blocks.size(), static_cast<ull>(bl.buf.size >> 20), static_cast<ull>(bl.carved >> 10));
-    std::snprintf(t, sizeof(t), "a home block, device-local");
+    char t[160], d[480];
+    // Where the memory policy put the blocks (homes_block_make): device-local - a block that found video memory full is
+    // never made one - or host memory of the policy's type (BBHOST_GXVK_HOMES_MEMORY=host, the 4 GB setup's).
+    const bool host = g_policy.memory == Memory::kHost;
+    const char* where = host ? "host memory" : "device-local";
+    std::snprintf(d, sizeof(d), "a home block of GX's constant buffers (block %zu of %zu, %llu MiB, %llu KiB of it given out) - %s%s%s",
+                  block + 1, g_blocks.size(), static_cast<ull>(bl.buf.size >> 20), static_cast<ull>(bl.carved >> 10), where,
+                  host ? ", " : "", host ? memory_type_words(g_policy.memory_type).c_str() : "");
+    std::snprintf(t, sizeof(t), "a home block, %s", where);
     if (offset_known) {
         static const char* const kState[4] = {"free", "live", "ended", "mapped by the CPU"};
         for (std::uint32_t i = 0; i < g_next; ++i) {
             const Home* e = home_at(i);
             if (!e || e->block != static_cast<std::int32_t>(block) || offset < e->offset || offset - e->offset >= class_bytes(e->cls)) continue;
             const std::uint32_t st = state_of(e->word.load(std::memory_order_acquire));
-            std::snprintf(t, sizeof(t), "the home of guest 0x%llx (+%llu of %u bytes, %s), device-local", static_cast<ull>(e->memory),
-                          static_cast<ull>(offset - e->offset), e->bytes, st < 4 ? kState[st] : "?");
+            std::snprintf(t, sizeof(t), "the home of guest 0x%llx (+%llu of %u bytes, %s), %s", static_cast<ull>(e->memory),
+                          static_cast<ull>(offset - e->offset), e->bytes, st < 4 ? kState[st] : "?", where);
             break;
         }
     }
