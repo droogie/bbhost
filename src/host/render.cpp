@@ -14075,6 +14075,7 @@ bool rt_return_one_locked(RtImage& r) { return rt_remake_locked(r, false); }
 // 20.3 ms a flip). BBHOST_HEAP_TARGET_DRAIN_PRESSED=0 keeps the 64 MiB.
 std::uint64_t g_td_blocks = 0, g_td_emptied = 0, g_td_targets = 0, g_td_bytes = 0, g_td_dropped = 0, g_td_refused = 0,
               g_td_pinned = 0, g_td_gave_up = 0, g_td_relocating = 0, g_td_pressed = 0;
+std::uint64_t g_td_copies_turns = 0;  // turns taken while the copies or the mirrors were refused room (BBHOST_HEAP_DRAIN_FOR_COPIES)
 }  // namespace
 
 void drain_target_blocks_locked() {
@@ -14103,11 +14104,17 @@ void drain_target_blocks_locked() {
     }();
     static std::uint64_t refusals_seen = 0;
     const std::uint64_t refusals = shadow_room_refusals_locked();
-    const bool pressed = pressed_on && refusals != refusals_seen;  // the mirrors refused room since the last turn
+    // BBHOST_HEAP_DRAIN_FOR_COPIES: the GX buffers' copies or the mirrors
+    // refused room in the last two seconds - the next block is drained at the
+    // next turn, not after the quiet time (copies_pressed_locked, gpu.cpp).
+    const bool copies = copies_pressed_locked();
+    const bool pressed = pressed_on && (refusals != refusals_seen || copies);  // the mirrors refused room since the last turn
     refusals_seen = refusals;
+    if (copies) ++g_td_copies_turns;
     // The block it empties, its own: the avoided-block slot is shared with
     // the compaction (heap_compact::slot_free, slot_mine).
     static int td_block = -1;
+    static heap_drain::Held held;  // blocks a drain could not empty, passed over a while under pressure
     const int avoided = image_heap_avoided_block_locked();
     if (td_block >= 0 && !heap_compact::slot_mine(td_block, avoided)) td_block = -1;  // its slot reused: given back
     int block = td_block;
@@ -14115,33 +14122,50 @@ void drain_target_blocks_locked() {
         image_heap_avoid_block_locked(-1);
         td_block = -1;
         ++g_td_emptied;
-        quiet_until_ms = now + quiet_ms;
+        quiet_until_ms = now + (test_often ? quiet_ms : heap_drain::quiet_after_emptied(copies));
         return;
     }
     if (block >= 0 && now - began_ms >= (test_often ? 5000u : 30000u)) {  // something in it stays: let it be
         image_heap_avoid_block_locked(-1);
         td_block = -1;
         ++g_td_gave_up;
-        quiet_until_ms = now + quiet_ms;
+        if (copies) held.add(block, now);  // (passed over while the copies are refused room)
+        quiet_until_ms = now + (test_often ? quiet_ms : heap_drain::quiet_after_failed(copies));
         return;
     }
     if (block < 0) {
         if (now < quiet_until_ms || !heap_compact::slot_free(avoided)) return;  // (the compaction may hold the slot)
-        std::uint64_t used = 0, room = 0;
-        const int c = image_heap_target_drain_candidate_locked(&used, &room);
         constexpr std::uint64_t kMostUsed = 64ull << 20, kMostUsedPressed = 160ull << 20, kSpare = 32ull << 20;
-        if (c < 0 || used > (test_often ? (1ull << 30) : pressed ? kMostUsedPressed : kMostUsed) || room < used + kSpare) return;
-        if (used > kMostUsed) ++g_td_pressed;
-        if (textures_block_pinned_locked(c)) {
-            if (!textures_relocate_block_locked(c)) {
+        // The emptiest targets' block; while the copies are refused room
+        // (BBHOST_HEAP_DRAIN_FOR_COPIES, host/heap_drain.h) one whose surfaces
+        // the GPU wrote cannot move is passed over for the next emptiest, up
+        // to four: the emptiest one so held kept every drain from beginning at
+        // Old Yharnam at 2560x1600, three tries 30 s apart, while the scene
+        // read its geometry across the bus.
+        static std::vector<heap_drain::Block> blocks;
+        image_heap_target_blocks_locked(blocks);
+        const std::vector<int> passed_over = held.at(now);
+        const std::uint64_t most = test_often ? (1ull << 30) : pressed ? kMostUsedPressed : kMostUsed;  // (the test switch: any block)
+        const heap_drain::Choice ch =
+            heap_drain::choose(blocks, heap_compact::kBlock, copies, most, kSpare, [&](int b) {
+                for (const heap_drain::Block& x : blocks) {
+                    if (x.index == b && x.used > kMostUsed) ++g_td_pressed;
+                }
+                if (!textures_block_pinned_locked(b)) return true;
+                if (textures_relocate_block_locked(b)) {
+                    ++g_td_relocating;  // its GPU-written surfaces move at this flush
+                    return true;
+                }
                 ++g_td_pinned;
-                quiet_until_ms = now + 30000;
-                return;
-            }
-            ++g_td_relocating;  // its GPU-written surfaces move at this flush
+                return false;
+            }, passed_over);
+        if (ch.block < 0) {
+            if (ch.quiet_ms) quiet_until_ms = now + ch.quiet_ms;
+            return;
         }
-        block = c;
-        td_block = c;
+        const std::uint64_t used = ch.used, room = ch.room;
+        block = ch.block;
+        td_block = ch.block;
         image_heap_avoid_block_locked(block);
         began_ms = now;
         ++g_td_blocks;
@@ -14165,7 +14189,12 @@ void drain_target_blocks_locked() {
                 image_heap_avoid_block_locked(-1);
                 td_block = -1;
                 ++g_td_refused;
-                quiet_until_ms = now + 30000;
+                // A target with no room elsewhere: while the copies are refused
+                // room the next emptiest block is tried soon, this one passed
+                // over (at Mensis at 2560x1600 a block holding only a 64 MiB
+                // depth target, no hole elsewhere that big, ended each drain).
+                if (copies) held.add(block, now);
+                quiet_until_ms = now + heap_drain::quiet_after_failed(copies);
                 return;
             }
             moved += bytes;
@@ -14177,17 +14206,17 @@ void drain_target_blocks_locked() {
 
 std::string target_drain_report() {
     if (!g_td_blocks && !g_td_pinned) return {};
-    char buf[400];
+    char buf[512];
     std::snprintf(buf, sizeof(buf),
                   "; targets' blocks drained %llu (emptied %llu, given up %llu, no room for a target %llu, a GPU-written surface in it %llu, "
                   "its GPU-written surfaces moved too %llu, holding over 64 MiB for the mirrors %llu): targets moved %llu (%llu MiB), "
-                  "textures and copies let go %llu MiB",
+                  "textures and copies let go %llu MiB; turns while the copies were refused room %llu",
                   static_cast<unsigned long long>(g_td_blocks), static_cast<unsigned long long>(g_td_emptied),
                   static_cast<unsigned long long>(g_td_gave_up), static_cast<unsigned long long>(g_td_refused),
                   static_cast<unsigned long long>(g_td_pinned), static_cast<unsigned long long>(g_td_relocating),
                   static_cast<unsigned long long>(g_td_pressed),
                   static_cast<unsigned long long>(g_td_targets), static_cast<unsigned long long>(g_td_bytes >> 20),
-                  static_cast<unsigned long long>(g_td_dropped >> 20));
+                  static_cast<unsigned long long>(g_td_dropped >> 20), static_cast<unsigned long long>(g_td_copies_turns));
     return buf;
 }
 

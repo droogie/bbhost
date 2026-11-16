@@ -585,6 +585,8 @@ void gxvk_slot_retired_locked(int slot) {
     g_readback_slots[slot].clear();
 }
 
+std::uint64_t gxvk_room_refusals() { return g_room_refused.load(std::memory_order_relaxed); }
+
 // BBHOST_SLOW_DIAG=1: the GX buffers' counts since the last call - the
 // vertex records and index ranges bound by handle against those left on
 // today's path for want of room, the copies placed and refused - and the

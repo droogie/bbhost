@@ -1261,6 +1261,10 @@ if(UNIX)
   add_executable(heap_compact_test tests/heap_compact_test.cpp)
   target_include_directories(heap_compact_test PRIVATE src)
   add_test(NAME heap_compact_test COMMAND heap_compact_test)
+  # The image heap's haste while the vertex copies are refused room: the pressure, the drain's quiet time and choice, the keeper.
+  add_executable(heap_drain_test tests/heap_drain_test.cpp)
+  target_include_directories(heap_drain_test PRIVATE src)
+  add_test(NAME heap_drain_test COMMAND heap_drain_test)
   # Where a plugin's read() reads: the image by Binary Ninja address, the rest at runtime - the slid Windows layout too.
   add_executable(plugin_address_test tests/plugin_address_test.cpp)
   target_include_directories(plugin_address_test PRIVATE src)

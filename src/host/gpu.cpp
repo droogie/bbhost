@@ -8894,22 +8894,13 @@ int image_heap_drain_candidate_locked(std::uint64_t* class_free, std::uint64_t* 
     return blocks >= 2 ? best : -1;  // the last texture block is never drained into nothing
 }
 
-int image_heap_target_drain_candidate_locked(std::uint64_t* used, std::uint64_t* room_elsewhere) {
-    int best = -1;
-    std::size_t blocks = 0;
-    std::uint64_t room = 0;
+void image_heap_target_blocks_locked(std::vector<heap_drain::Block>& out) {
+    out.clear();
     for (std::size_t k = 0; k < g_heap.size(); ++k) {
         const HeapBlock& b = g_heap[k];
         if (b.memory == VK_NULL_HANDLE || b.cls != kHeapTargets || g.mem_props.memoryTypes[b.type].heapIndex != g.local_heap) continue;
-        ++blocks;
-        room += kHeapBlock - b.used;
-        if (best < 0 || b.used < g_heap[static_cast<std::size_t>(best)].used) best = static_cast<int>(k);
+        out.push_back({static_cast<int>(k), b.used});
     }
-    if (best < 0 || blocks < 2) return -1;
-    const HeapBlock& b = g_heap[static_cast<std::size_t>(best)];
-    if (used) *used = b.used;
-    if (room_elsewhere) *room_elsewhere = room - (kHeapBlock - b.used);
-    return best;
 }
 
 void image_heap_avoid_block_locked(int block) { g_heap_avoid = block; }
@@ -9063,6 +9054,22 @@ bool world_settled() {
                                settle_ms);
 }
 bool cache_budget_pressing(std::uint64_t more) { return world_settled() && cache_over_budget(more); }
+
+// BBHOST_HEAP_DRAIN_FOR_COPIES (on unless 0): the rule and its reasons are
+// host/heap_drain.h's. Read once.
+bool heap_drain_for_copies() {
+    static const bool on = heap_drain::on(std::getenv("BBHOST_HEAP_DRAIN_FOR_COPIES"));
+    return on;
+}
+
+bool copies_pressed_locked() {
+    // Where it was measured: a discrete GPU, with the reserve (an integrated
+    // one keeps none, a spare block in play and its own drains, and its
+    // vertex data reads the same memory wherever it lies).
+    if (!heap_drain_for_copies() || g.integrated || !g_vram_reserve) return false;
+    static heap_drain::Pressure pressure;  // (the drain's turns and the keeper's both ask, under g.mu)
+    return pressure.update(shadow_room_refusals_locked() + gxvk_room_refusals(), static_cast<std::uint64_t>(steady_ms()));
+}
 std::uint64_t cache_budget_excess() { return apu_memory::excess(g_cache_budget.load(std::memory_order_relaxed), bb_memory_local_bytes()); }
 bool heap_lean_on() { return g_heap_lean.load(std::memory_order_relaxed); }
 
@@ -9750,15 +9757,20 @@ void start_memory_reserve() {
             const bool may_give_paced = reserve_short || now - last_given >= std::chrono::seconds(2);
             {
                 std::lock_guard<GpuMutex> lk(g.mu);
-                if (type != UINT32_MAX && may_give) {
+                // While the GX buffers' copies or the mirrors are refused room
+                // (BBHOST_HEAP_DRAIN_FOR_COPIES): as when short.
+                const bool pressed = copies_pressed_locked();
+                if (type != UINT32_MAX && (may_give || pressed)) {
                     const VkDeviceSize free = heap_spare_room_locked(type);
                     for (HeapBlock& b : g_heap) {
                         if (b.memory == VK_NULL_HANDLE || b.used != 0) continue;
-                        if (!short_now && now - b.empty_since < std::chrono::seconds(10)) continue;
                         // A block of host memory, made while video memory was
                         // full, goes back once empty; one of video memory only
-                        // above the spare.
-                        if (b.type == type && !short_now && free < (spare_now + 1) * kHeapBlock) continue;
+                        // above the spare (host/heap_drain.h).
+                        const auto empty_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - b.empty_since).count();
+                        if (!heap_drain::give_back(short_now, pressed, static_cast<std::uint64_t>(std::max<std::int64_t>(empty_ms, 0)),
+                                                   b.type == type, free, (spare_now + 1) * kHeapBlock))
+                            continue;
                         gone.push_back(b.memory);
                         b.memory = VK_NULL_HANDLE;
                         b.free.clear();

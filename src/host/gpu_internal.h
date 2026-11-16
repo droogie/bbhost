@@ -92,6 +92,7 @@ void bb_cmd_pipeline_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPi
 
 #include "host/heap_compact.h"  // the compaction's blocks and items (global namespace)
 #include "host/gpu_markers.h"   // the ops between the draws, for a device-loss report (OpWindow below)
+#include "host/heap_drain.h"    // the targets' drain and the keeper while the vertex copies are refused room
 
 namespace gpu {
 
@@ -924,12 +925,12 @@ int image_heap_drain_candidate_locked(std::uint64_t* class_free, std::uint64_t* 
 // The textures' blocks drain (textures.cpp, BBHOST_HEAP_DRAIN): see there.
 void drain_texture_blocks_locked();
 // The targets' blocks drain (render.cpp drain_target_blocks_locked): the
-// targets' block that holds least when the class has two or more - its index,
-// the bytes it holds and the free room of the others' (-1: none); a block no
-// image goes in while it is emptied (-1: none); a block's bytes in use; and an
-// image's memory from room the heap's video memory blocks already have -
-// never a new block, never host memory (false when there is none).
-int image_heap_target_drain_candidate_locked(std::uint64_t* used, std::uint64_t* room_elsewhere);
+// targets' blocks in video memory, by index with the bytes each holds (the
+// drain's choice among them: host/heap_drain.h); a block no image goes in
+// while it is emptied (-1: none); a block's bytes in use; and an image's
+// memory from room the heap's video memory blocks already have - never a new
+// block, never host memory (false when there is none).
+void image_heap_target_blocks_locked(std::vector<heap_drain::Block>& out);
 void image_heap_avoid_block_locked(int block);
 int image_heap_avoided_block_locked();
 std::uint64_t image_heap_block_used_locked(int block);
@@ -1878,6 +1879,15 @@ void shadow_vram_census_locked(ShadowCensus& c);
 // draws read from host memory while refused): a sign that video memory the
 // image heap's blocks hold idle would be better used by the mirrors.
 std::uint64_t shadow_room_refusals_locked();
+// BBHOST_HEAP_DRAIN_FOR_COPIES (on unless 0; host/heap_drain.h has the rule): while GX's buffer copies or the
+// mirrors are refused video memory, the targets' drain and the memory keeper give the image heap's idle room back at
+// once, block after block - on a discrete GPU with the reserve. Whether it is on (gpu.cpp).
+bool heap_drain_for_copies();
+// The GX buffers' copies refused video memory so far (gxvk_vk.cpp).
+std::uint64_t gxvk_room_refusals();
+// Under g.mu: whether the copies or the mirrors were refused video memory in the last two seconds, where the switch
+// applies (gpu.cpp; the drain's turns and the keeper's both ask).
+bool copies_pressed_locked();
 std::uint64_t fnv1a(const void* data, std::size_t n, std::uint64_t h = 1469598103934665603ull);
 void bind_dummy_images(VkDescriptorSet set, const gcn::TranslateResult& meta, std::vector<VkWriteDescriptorSet>& writes,
                        std::vector<VkDescriptorImageInfo>& infos, VkDescriptorImageInfo& smp_info);

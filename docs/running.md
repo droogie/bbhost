@@ -448,7 +448,16 @@ the copies leave the mirrors' cushion above the reserve alone, and when
 video memory falls under it the idle ones go first and an emptied block
 goes back to the driver. Without them the mirrors carried the meshes, and
 on a 4 GB card a mirror refused room made its draws read their vertices
-across the bus.
+across the bus. While the copies or the mirrors are refused room on a
+graphics card, the image heap gives its idle room back at once: after a
+load its blocks hold much free room that the copies cannot use, so the
+targets' drain empties the next nearly empty block two seconds after the
+last (30 s otherwise), passes over a block holding something it cannot move,
+and an emptied block goes back to the driver at once instead of after 10 s
+(`BBHOST_HEAP_DRAIN_FOR_COPIES=0` keeps the old pace). Held to a 4 GB card's
+budget at 2560x1600, an RTX 4070 drew Old Yharnam at 70 fps uncapped with
+the scene's geometry read across the bus for the whole visit; with this it
+was back to 102 within seconds of each arrival.
 
 **Task Manager shows more GPU memory than shadPS4.** Task Manager's GPU
 columns for a process count two things: *dedicated GPU memory* is the card's
