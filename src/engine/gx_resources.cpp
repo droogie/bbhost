@@ -2229,10 +2229,60 @@ struct GxTextureView {
 std::unordered_map<std::uint64_t, GxTextureView> g_sf_gx_views;
 constexpr std::size_t kSfGxViewsMax = 8192;  // (T#s that never come back: let go, their next bindings get new ids)
 std::atomic<std::uint64_t> g_sfv_gx_id{0}, g_sfv_gx_made{0}, g_sfv_gx_reset{0}, g_sfv_gx_buffer{0};
+// S7.4: the render thread's answers for Scaleform's draws - a binding's view id and a target's generation and extent -
+// remembered while the registry's shape (g_shape_gen) stands, as gx_buffer_end's memo is (host/run_lookups.h: each
+// change of the shape moves it before the lock is let go): a binding or target met since the shape last moved takes
+// no lock and walks no map. Direct-mapped, each entry tagged with the shape it was answered at.
+struct SfViewMemo {
+    std::uint64_t shape = 0, memory = 0, words = 0;
+    std::uint32_t id = 0;
+};
+struct SfExtentMemo {
+    std::uint64_t shape = 0, memory = 0;
+    GxTextureExtent ext{};
+};
+thread_local SfViewMemo t_sf_view_memo[64];
+thread_local SfExtentMemo t_sf_extent_memo[16];
+std::atomic<std::uint64_t> g_sfv_memo{0}, g_sfe_memo{0}, g_sfe_looked{0};
 }  // namespace
 std::uint32_t gx_scaleform_view_id(std::uint64_t memory, const std::uint32_t* words) {
     if (!memory || !words) return 0;
     const std::uint64_t hash = gx_words_hash(reinterpret_cast<const std::uint8_t*>(words));
+    const std::uint64_t shape = g_shape_gen.load(std::memory_order_acquire);
+    SfViewMemo& memo = t_sf_view_memo[((memory ^ hash) * 0x9e3779b97f4a7c15ull) >> 58];
+    if (memo.shape == shape && memo.memory == memory && memo.words == hash) {
+        g_sfv_memo.fetch_add(1, std::memory_order_relaxed);
+        return memo.id;
+    }
+    const std::uint32_t id = gx_scaleform_view_id_locked(memory, hash);
+    memo.shape = shape;
+    memo.memory = memory;
+    memo.words = hash;
+    memo.id = id;
+    return id;
+}
+// A Scaleform target's generation and extent (gx_texture_extent), remembered as above while the shape stands; only
+// an answer with a generation is kept (a texture's extent never changes, its generation only with a new resource).
+bool gx_scaleform_target_extent(std::uint64_t memory, GxTextureExtent* out) {
+    const std::uint64_t shape = g_shape_gen.load(std::memory_order_acquire);
+    // (Targets lie on large alignments: their low bits say nothing. A draw asks for its colour and its depth target, so
+    // an index of the low bits alone put both in one entry, each evicting the other.)
+    SfExtentMemo& memo = t_sf_extent_memo[(memory * 0x9e3779b97f4a7c15ull) >> 60];
+    if (memo.shape == shape && memo.memory == memory) {
+        g_sfe_memo.fetch_add(1, std::memory_order_relaxed);
+        *out = memo.ext;
+        return true;
+    }
+    g_sfe_looked.fetch_add(1, std::memory_order_relaxed);
+    if (!gx_texture_extent(memory, out)) return false;
+    if (out->gen) {
+        memo.shape = shape;
+        memo.memory = memory;
+        memo.ext = *out;
+    }
+    return true;
+}
+std::uint32_t gx_scaleform_view_id_locked(std::uint64_t memory, std::uint64_t hash) {
     std::lock_guard<std::mutex> lk(g_mu);
     const auto it = g_by_memory.find(memory);
     if (it != g_by_memory.end() && !(it->second & kScaleformKey)) {
@@ -2280,13 +2330,15 @@ std::uint32_t gx_scaleform_view_id(std::uint64_t memory, const std::uint32_t* wo
 }
 std::string gx_scaleform_view_report() {
     using ull = unsigned long long;
-    char b[360];
+    char b[480];
     std::snprintf(b, sizeof(b),
-                  "by a plane's id %llu, by the id of a T# over a GX texture %llu (ids made %llu, let go %llu times); not: a GX "
-                  "resource's memory, no live texture there %llu (a buffer's %llu), no plane there %llu, the plane's T# another %llu",
-                  static_cast<ull>(g_sfv_found.load()), static_cast<ull>(g_sfv_gx_id.load()), static_cast<ull>(g_sfv_gx_made.load()),
-                  static_cast<ull>(g_sfv_gx_reset.load()), static_cast<ull>(g_sfv_gx.load()), static_cast<ull>(g_sfv_gx_buffer.load()),
-                  static_cast<ull>(g_sfv_none.load()), static_cast<ull>(g_sfv_words.load()));
+                  "answered by the render thread's memo %llu; looked up: by a plane's id %llu, by the id of a T# over a GX texture %llu "
+                  "(ids made %llu, let go %llu times); not: a GX resource's memory, no live texture there %llu (a buffer's %llu), no "
+                  "plane there %llu, the plane's T# another %llu; targets' generations: from the memo %llu, looked up %llu",
+                  static_cast<ull>(g_sfv_memo.load()), static_cast<ull>(g_sfv_found.load()), static_cast<ull>(g_sfv_gx_id.load()),
+                  static_cast<ull>(g_sfv_gx_made.load()), static_cast<ull>(g_sfv_gx_reset.load()), static_cast<ull>(g_sfv_gx.load()),
+                  static_cast<ull>(g_sfv_gx_buffer.load()), static_cast<ull>(g_sfv_none.load()), static_cast<ull>(g_sfv_words.load()),
+                  static_cast<ull>(g_sfe_memo.load()), static_cast<ull>(g_sfe_looked.load()));
     return b;
 }
 

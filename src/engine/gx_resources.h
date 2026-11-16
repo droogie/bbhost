@@ -75,6 +75,7 @@ bool gx_resource_at(std::uint64_t va, std::size_t bytes, GxResourceInfo* out);
 // S7.4: the view id of the Scaleform plane whose memory starts at `memory` when `words` (its 8-dword T#) are the ones
 // it was registered with; 0 otherwise (a wrapped plane, another T#, none).
 std::uint32_t gx_scaleform_view_id(std::uint64_t memory, const std::uint32_t* words);
+std::uint32_t gx_scaleform_view_id_locked(std::uint64_t memory, std::uint64_t words_hash);  // (the memo's miss)
 std::string gx_scaleform_view_report();  // what gx_scaleform_view_id answered, by why
 // Whether live GX buffers (type 1) cover every byte of [va, va + bytes): the
 // CPU writes such memory through GX's Map or a creation with data, which the
@@ -134,6 +135,8 @@ struct GxTextureExtent {
     std::uint64_t gen = 0;
 };
 bool gx_texture_extent(std::uint64_t memory, GxTextureExtent* out);
+// gx_texture_extent for Scaleform's targets, remembered on the calling thread while the registry's shape stands.
+bool gx_scaleform_target_extent(std::uint64_t memory, GxTextureExtent* out);
 // The bytes of [va, va + bytes) that live resources hold, by kind, added to `out` (the import census, gpu.cpp,
 // BBHOST_IMPORT_CENSUS=1): [0] vertex or index buffers stage 1b can keep (immutable, or default made with data; no
 // constant, unordered-access or stream-output bind), [1] dynamic buffers, [2] buffers the GPU writes (unordered access,

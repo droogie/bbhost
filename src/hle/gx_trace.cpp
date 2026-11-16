@@ -5146,7 +5146,7 @@ Why build(ScaleformDraw& d, GxDrawObjects& o, GxDrawRecords& rec, GpuDrawInputs&
     rin = d.in;
     GxTextureExtent te;
     const std::uint64_t cbase = static_cast<std::uint64_t>(d.in.color[0][0]) << 8;
-    if (cbase && gx_texture_extent(cbase, &te) && te.gen) {
+    if (cbase && gx_scaleform_target_extent(cbase, &te) && te.gen) {
         rin.color_gen[0] = static_cast<std::uint32_t>(te.gen);
         if (te.width && te.height) rin.color_extent[0] = (te.width << 16) | te.height;
         g_rt_by_gen.fetch_add(1, std::memory_order_relaxed);
@@ -5154,7 +5154,7 @@ Why build(ScaleformDraw& d, GxDrawObjects& o, GxDrawRecords& rec, GpuDrawInputs&
         g_rt_no_gen.fetch_add(1, std::memory_order_relaxed);
     }
     const std::uint64_t zbase = static_cast<std::uint64_t>(d.in.z_read_base) << 8;
-    if (zbase && gx_texture_extent(zbase, &te) && te.gen) {
+    if (zbase && gx_scaleform_target_extent(zbase, &te) && te.gen) {
         rin.depth_gen = static_cast<std::uint32_t>(te.gen);
         if (te.width && te.height) rin.depth_extent = (te.width << 16) | te.height;
         g_ds_by_gen.fetch_add(1, std::memory_order_relaxed);
