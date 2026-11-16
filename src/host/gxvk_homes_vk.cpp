@@ -147,7 +147,7 @@ std::atomic<std::uint64_t> g_bound{0}, g_bound_pending{0}, g_bound_addr{0}, g_bo
     g_fill_skipped{0}, g_copies_in{0}, g_copies_now{0}, g_copies_staged{0}, g_copies_refused{0}, g_flushes{0}, g_flushes_shared{0}, g_flush_copies{0},
     g_flush_overwritten{0}, g_syncs{0}, g_sync_walk{0}, g_sync_edge{0}, g_sync_map{0}, g_taken_back{0}, g_ranges_freed{0},
     g_cmp_same{0}, g_cmp_diff{0}, g_cmp_none{0}, g_cmp_gpu{0}, g_bound_past{0}, g_cmp_past{0}, g_copies_replaced{0}, g_bound_flushed{0},
-    g_addr_pending{0};
+    g_addr_pending{0}, g_cmp_run_part{0};
 std::atomic<int> g_cmp_logged{0};
 
 // ---- The command processor's (under g.mu) ----
@@ -1193,7 +1193,17 @@ void homes_compare_locked(std::uint32_t handle, std::uint64_t base, std::uint64_
         bump(g_cmp_past);
         bytes = e->memory + e->bytes - base;
     }
-    if (!e->filled.load(std::memory_order_acquire)) fill_locked(*e);
+    if (!e->filled.load(std::memory_order_acquire)) {
+        // A run part's draw - BBHOST_RUN_COMMIT's workers, which compare mode leaves on, several at once - fills nothing: a
+        // home's fill records into the command processor's upload buffer, which no other thread may record into meanwhile
+        // (on AMD's Windows driver the workers' fills wrecked it: vulkan-1.dll read the loader's magic as its dispatch). The
+        // home's next use in order fills it, as bind mode's run parts leave it ("a run part's fill").
+        if (run_part()) {
+            bump(g_cmp_run_part);
+            return;
+        }
+        fill_locked(*e);
+    }
     if (!today || !e->mirror) {
         bump(today ? g_cmp_none : g_cmp_gpu);
         return;
@@ -1286,9 +1296,9 @@ std::string homes_report() {
         std::snprintf(out, sizeof(out),
                       "\ngxvk homes compare: bindings of a home today's path made: %llu the same bytes as the home's, %llu different; not "
                       "compared: today's bytes still to land on the GPU (a GPU copy at a token, a version across an edge) %llu, no live home "
-                      "%llu; %llu of them reading past the buffer's end (its bytes compared)",
+                      "%llu, a run part's home not filled yet %llu; %llu of them reading past the buffer's end (its bytes compared)",
                       static_cast<ull>(g_cmp_same.load()), static_cast<ull>(g_cmp_diff.load()), static_cast<ull>(g_cmp_gpu.load()),
-                      static_cast<ull>(g_cmp_none.load()), static_cast<ull>(g_cmp_past.load()));
+                      static_cast<ull>(g_cmp_none.load()), static_cast<ull>(g_cmp_run_part.load()), static_cast<ull>(g_cmp_past.load()));
         s += out;
     }
     return s;
