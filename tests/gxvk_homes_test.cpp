@@ -276,6 +276,107 @@ void page_bits_test() {
                 static_cast<unsigned long long>(queries), static_cast<unsigned long long>(hits), static_cast<unsigned long long>(longs));
 }
 
+// The per-thread memo of a range meeting no home (NoneMemo): homes made by events a drain takes in (the GX threads'),
+// homes made and ended by the command processor itself, queries often inside the last range that met none (a vertex
+// record's later lookups) - every answer the memo gives checked against the index after a drain. A stale "none" is a
+// failure.
+void none_memo_test() {
+    using gxvk_homes::HomeIndex;
+    using gxvk_homes::NoneMemo;
+    HomeIndex ix;
+    NoneMemo memo;
+    std::mt19937_64 r(5);
+    const std::uint64_t base = 0x300000000ull;
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> live, events;
+    std::uint64_t made = 0, seen = 0, queries = 0, kept = 0, stale = 0;
+    const auto taken = [&](std::uint64_t m, std::uint32_t b) {
+        for (const auto& l : live)
+            if (m < l.first + l.second && l.first < m + b) return true;
+        for (const auto& l : events)
+            if (m < l.first + l.second && l.first < m + b) return true;
+        return false;
+    };
+    const auto drain = [&]() {
+        for (const auto& e : events) {
+            ix.insert(index_of(e.first, e.second), e.first, e.second);
+            live.push_back(e);
+        }
+        events.clear();
+        seen = made;
+    };
+    // A new home's place: half the time inside the range the memo holds (the change it must not miss).
+    const auto place = [&]() -> std::uint64_t {
+        if (r() % 2 && memo.lo <= memo.hi && memo.hi - memo.lo > 32) return (memo.lo + r() % (memo.hi - memo.lo)) & ~0xfull;
+        return base + ((r() % (16ull << 20)) & ~0xfull);
+    };
+    for (int step = 0; step < 300000; ++step) {
+        const int what = static_cast<int>(r() % 32);
+        if (what < 2) {  // a GX thread makes a home: an event, taken in at the next drain
+            const std::uint64_t m = place();
+            const std::uint32_t b = static_cast<std::uint32_t>(16 + r() % 4096) & ~0xfu;
+            if (b && !taken(m, b)) {
+                events.push_back({m, b});
+                ++made;
+            }
+        } else if (what == 2) {  // the command processor makes one itself (as a home made again would be)
+            const std::uint64_t m = place();
+            const std::uint32_t b = static_cast<std::uint32_t>(16 + r() % 4096) & ~0xfu;
+            if (b && !taken(m, b)) {
+                ix.insert(index_of(m, b), m, b);
+                live.push_back({m, b});
+            }
+        } else if (what == 3 && !live.empty()) {  // ... or ends one (an edge)
+            const std::size_t k = r() % live.size();
+            ix.erase(index_of(live[k].first, live[k].second), live[k].first);
+            live[k] = live.back();
+            live.pop_back();
+        } else if (what == 4) {
+            drain();
+        } else {  // a lookup, often inside the last range that met none
+            std::uint64_t va, bytes;
+            if (r() % 2 && memo.lo <= memo.hi && memo.hi - memo.lo > 4) {
+                va = memo.lo + r() % (memo.hi - memo.lo);
+                bytes = 1 + r() % (memo.hi - va + (r() % 8 == 0 ? 4096 : 0));
+            } else {
+                va = base + r() % (16ull << 20);
+                bytes = 4 + r() % (r() % 4 ? 4096 : (1u << 20));
+            }
+            ++queries;
+            if (memo.known(va, bytes, ix.version(), made)) {
+                ++kept;
+                drain();
+                if (ix.meets(va, bytes, nullptr)) ++stale;
+            } else {
+                drain();
+                if (!ix.meets(va, bytes, nullptr)) memo.note(va, bytes, ix.version(), seen);
+            }
+        }
+    }
+    check(stale == 0, "a range the memo knew to meet no home meets none", stale, kept);
+    check(kept > queries / 8, "the memo answers a vertex record's later lookups", kept, queries);
+    {  // deterministic: a home made inside the memo's range by an event (not drained yet) or by the command processor
+        HomeIndex e;
+        NoneMemo m;
+        const std::uint64_t b0 = 0x400000000ull;
+        e.insert(index_of(b0, 64), b0, 64);
+        std::uint64_t ev = 0;
+        check(!e.meets(b0 + 4096, 1u << 16, nullptr), "deterministic: none there", 1, 0);
+        m.note(b0 + 4096, 1u << 16, e.version(), ev);
+        check(m.known(b0 + 8192, 4096, e.version(), ev) && !m.known(b0 + 4096, (1u << 16) + 16, e.version(), ev) &&
+                  !m.known(b0 + 4000, 4096, e.version(), ev),
+              "deterministic: inside the range known, past either end not", 2, 0);
+        ++ev;  // an event: a home made at b0 + 8192, not drained yet
+        check(!m.known(b0 + 8192, 4096, e.version(), ev), "deterministic: an event made since: not known", 3, 0);
+        e.insert(index_of(b0 + 8192, 64), b0 + 8192, 64);  // drained
+        m.note(b0 + 16384, 4096, e.version(), ev);
+        e.insert(index_of(b0 + 16384 + 1024, 64), b0 + 16384 + 1024, 64);  // the command processor's own
+        check(!m.known(b0 + 16384, 4096, e.version(), ev) && e.meets(b0 + 16384, 4096, nullptr),
+              "deterministic: a home made by the command processor since: not known", 4, 0);
+    }
+    std::printf("gxvk_homes_test: none memo: %llu lookups, %llu answered by the memo, %llu stale\n", static_cast<unsigned long long>(queries),
+                static_cast<unsigned long long>(kept), static_cast<unsigned long long>(stale));
+}
+
 void concurrent_test() {
     using gxvk_homes::HomeIndex;
     HomeIndex ix;
@@ -760,6 +861,7 @@ int main() {
     concurrent_test();
     region_stamp_test();
     page_bits_test();
+    none_memo_test();
     std::printf("gxvk_homes_test: %llu queries, the filter said maybe to %llu; %d failures\n", static_cast<unsigned long long>(queries),
                 static_cast<unsigned long long>(maybes), g_failures.load());
     return g_failures.load() ? 1 : 0;

@@ -57,6 +57,26 @@
 
 namespace gxvk_homes {
 
+// A range known to meet no home, kept by the thread that asked (gpu: thread_local): every range inside it meets none
+// too, while the index stands (its version) and no event waits to change it (`events`: the events the index had taken
+// in when it answered - the caller's count, compared with the count made since). A vertex record a draw takes by
+// address asks about the same range four or five times a draw - the twins' straddle test its whole extent first, then
+// locate's holding and straddle tests and the mirrors' twin test about the part the draw reads - and nearly always
+// none meets it.
+struct NoneMemo {
+    std::uint64_t lo = 1, hi = 0, version = ~0ull, events = ~0ull;
+    bool known(std::uint64_t va, std::uint64_t bytes, std::uint64_t index_version, std::uint64_t events_now) const {
+        return va >= lo && va <= hi && bytes <= hi - va && version == index_version && events == events_now;
+    }
+    void note(std::uint64_t va, std::uint64_t bytes, std::uint64_t index_version, std::uint64_t events_in) {
+        if (va + bytes < va) return;
+        lo = va;
+        hi = va + bytes;
+        version = index_version;
+        events = events_in;
+    }
+};
+
 class HomeIndex {
 public:
     struct Hit {

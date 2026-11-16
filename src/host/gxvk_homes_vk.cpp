@@ -229,6 +229,21 @@ bool ix_meets(std::uint64_t va, std::uint64_t bytes, HomeIndex::Hit* out) {
     return m.hit;
 }
 
+// The last range this thread found no home meeting (host/gxvk_homes_index.h NoneMemo): homes_holding_locked,
+// homes_meet_locked and homes_straddle_locked answer a range inside it at once - no drain, no lookup - while the index
+// and its events stand. On a Steam Deck with the homes bound the four or five lookups of each vertex record took
+// 0.5-0.6 ms of the command processor a flip after the index answered from its pages' bits, about 20 ns each, most of
+// it the first load of the bits and the drain's check.
+// The command processor's alone (or a thread holding its lock): a run part's draw reads no g_ev_seen (drain_locked).
+thread_local NoneMemo t_none;
+inline bool none_known(std::uint64_t va, std::uint64_t bytes) {
+    return !run_part() && t_none.known(va, bytes, g_ix.version(), g_ev_n.load(std::memory_order_acquire));
+}
+// (After drain_locked: the index holds every event up to g_ev_seen.)
+inline void none_note(std::uint64_t va, std::uint64_t bytes) {
+    if (!run_part()) t_none.note(va, bytes, g_ix.version(), g_ev_seen);
+}
+
 // A live home whose range meets [va, va + bytes): the one at or below va, else the first above it.
 Home* index_meets(std::uint64_t va, std::uint64_t bytes, std::uint32_t* out_index) {
     HomeIndex::Hit hit;
@@ -855,10 +870,15 @@ bool pool_holding(std::uint64_t va, std::uint64_t bytes, Located* out, VkDeviceA
 bool homes_holding_locked(std::uint64_t va, std::uint64_t bytes, Located* out, VkDeviceAddress* address) {
     if (!gxvk_homes::made_on() || !bytes) return false;
     if (pool_draw()) return pool_holding(va, bytes, out, address);
+    if (none_known(va, bytes)) return false;
     drain_locked();
-    if (!g_ix.may_meet(va, bytes)) return false;
+    if (!g_ix.may_meet(va, bytes)) {
+        none_note(va, bytes);
+        return false;
+    }
     std::uint32_t index = 0;
     Home* e = index_meets(va, bytes, &index);
+    if (!e) none_note(va, bytes);
     if (!e || va < e->memory || va + bytes > e->memory + e->bytes) return false;
     if (!bind_on()) return false;  // compare: today's path is bound
     if (!e->filled.load(std::memory_order_acquire) && (run_part_stop(kRunStopRefresh) || !fill_locked(*e))) return false;
@@ -876,8 +896,11 @@ bool homes_meet_locked(std::uint64_t va, std::uint64_t bytes) {
         if (r == HomeIndex::kReadUnsure) run_part_stop(kRunStopOrder);
         return r != HomeIndex::kReadNone;
     }
+    if (none_known(va, bytes)) return false;
     drain_locked();
-    return ix_meets(va, bytes, nullptr);
+    if (ix_meets(va, bytes, nullptr)) return true;
+    none_note(va, bytes);
+    return false;
 }
 
 bool homes_straddle_locked(std::uint64_t va, std::uint64_t bytes) {
@@ -888,8 +911,13 @@ bool homes_straddle_locked(std::uint64_t va, std::uint64_t bytes) {
         if (r == HomeIndex::kReadUnsure) run_part_stop(kRunStopOrder);
         return r == HomeIndex::kReadUnsure || (r == HomeIndex::kReadMeets && (va < h.memory || va + bytes > h.memory + h.bytes));
     }
+    if (none_known(va, bytes)) return false;
     drain_locked();
-    return ix_meets(va, bytes, &h) && (va < h.memory || va + bytes > h.memory + h.bytes);
+    if (!ix_meets(va, bytes, &h)) {
+        none_note(va, bytes);
+        return false;
+    }
+    return va < h.memory || va + bytes > h.memory + h.bytes;
 }
 
 void homes_sync_locked(std::uint64_t va, std::uint64_t bytes, int why) {
