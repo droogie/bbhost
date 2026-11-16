@@ -328,6 +328,10 @@ bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t
 // hle_gx_scaleform_check compares against the register file.
 constexpr std::uint32_t kGxScaleformMagic = 0x46534242u;  // "BBSF"
 const GpuDrawInputs* hle_gx_scaleform_token(std::uint64_t id);
+// S7.4 (BBHOST_SF_OBJECTS): a Scaleform draw's GX records from its token's slot,
+// its uniform blocks placed in GX's ring (nullptr: today's way); the slot goes
+// back with hle_gx_native_release.
+const GpuDrawInputs* hle_gx_scaleform_take(std::uint64_t id);
 bool hle_gx_scaleform_pending();
 void hle_gx_scaleform_report();  // exit report (also on SIGTERM)
 std::string hle_gx_scaleform_last();  // the last Scaleform token this thread drew: its tables and slots (diagnostics)

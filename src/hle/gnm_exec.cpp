@@ -2911,7 +2911,23 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             }
             // A Scaleform HAL draw's token.
             if (n >= 3 && b[0] == kGxScaleformMagic) {
-                if (const GpuDrawInputs* in = hle_gx_scaleform_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32))) native_draw(in, "scaleform");
+                const std::uint64_t sid = b[1] | (static_cast<std::uint64_t>(b[2]) << 32);
+                // S7.4 (BBHOST_SF_OBJECTS=1): from its GX records; =2 also today's way into its targets as they were
+                // before, the two compared (host_gpu_mw_compare).
+                if (const int objects = mw_native::sf_objects()) {
+                    if (const GpuDrawInputs* sin = hle_gx_scaleform_take(sid)) {
+                        if (objects == 2) host_gpu_mw_compare(kMwCompareBegin);
+                        native_draw(sin, "scaleform");
+                        hle_gx_native_release();
+                        if (objects == 2) {
+                            host_gpu_mw_compare(kMwCompareBetween);
+                            if (const GpuDrawInputs* in = hle_gx_scaleform_token(sid)) native_draw(in, "scaleform");
+                            host_gpu_mw_compare(kMwCompareEnd);
+                        }
+                        break;
+                    }
+                }
+                if (const GpuDrawInputs* in = hle_gx_scaleform_token(sid)) native_draw(in, "scaleform");
             }
             break;
         default:

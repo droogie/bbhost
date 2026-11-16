@@ -2275,6 +2275,10 @@ struct MwCompare {
     std::uint64_t tag = 0;        // what names the draw (its pixel shader's address)
     RtImage* target[8] = {};      // the records' draw's colour targets
     RtImage* today[8] = {};       // today's draw's
+    // S7.4: the depth-stencil target a draw writes (or the only one it has), kept and compared as the colour ones.
+    const RtImage* depth = nullptr;
+    const RtImage* today_depth = nullptr;
+    bool depth_kept = false;
     // The images and samplers the records' draw bound, by stage and binding (the bound-state compare at today's).
     std::uint8_t nimages[2] = {}, nsamplers[2] = {};
     VkImageView images[2][16] = {};
