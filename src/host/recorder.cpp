@@ -48,6 +48,7 @@
 #include "core/profile.h"
 #include "host/gpu_markers.h"
 #include "host/gxvk_lists.h"
+#include "host/list_hold.h"
 #include "host/list_resolve.h"
 #include "host/recorder_rest.h"
 #include "host/stream_ops.h"
@@ -837,6 +838,10 @@ void push_buffer_writes(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkP
 // replayed after it (stage 4b.1b's chained splices; the recorder's thread).
 thread_local const DrawPacket* t_list_prev = nullptr;
 thread_local bool t_list_prev_kept = false;
+// That packet is held from the pool (its replay not published, recorder_list_packet_free) while the next chained
+// replay may still compare against it: published once that one is replayed, or the chain ends (host/list_hold.h).
+thread_local list_hold::Held t_list_held;
+void list_publish(std::uint64_t index, std::uint64_t id) { g_list_replayed[index].store(id, std::memory_order_release); }
 void replay_block(const Block& b) {
     const VkCommandBuffer cmd = b.cmd;
     std::size_t at = 0;
@@ -847,7 +852,10 @@ void replay_block(const Block& b) {
         t_list_prev_kept = false;
         struct ListPrevEnd {
             ~ListPrevEnd() {
-                if (!t_list_prev_kept) t_list_prev = nullptr;
+                if (!t_list_prev_kept) {
+                    t_list_prev = nullptr;
+                    t_list_held.end(list_publish);
+                }
             }
         } list_prev_end;
         switch (h->kind) {
@@ -890,7 +898,7 @@ void replay_block(const Block& b) {
             op_marker(cmd, Op::kListDraw, r->index, r->id);
             const DrawPacket* const prev = r->chained && t_list_prev ? t_list_prev : nullptr;
             replay_packet(g_list_packets[r->index], cmd, prev);
-            g_list_replayed[r->index].store(r->id, std::memory_order_release);
+            t_list_held.replayed(r->index, r->id, list_publish);  // (the packet before it is no one's `prev` now)
             t_list_prev = &g_list_packets[r->index];
             t_list_prev_kept = true;
             break;
@@ -908,13 +916,15 @@ void replay_block(const Block& b) {
             const auto* d = tail<stream::ListRunDraw>(q, r->n);
             const DrawPacket* prev = nullptr;
             const std::uint32_t* prev_dyn = nullptr;
+            list_hold::Held held;  // as t_list_held: each packet published once the next is replayed
             for (std::uint32_t k = 0; k < r->n; ++k) {
                 DrawPacket& pk = g_list_packets[d[k].index % kListPackets];
                 replay_packet(pk, cmd, prev, d[k].dyn, prev_dyn);
-                g_list_replayed[d[k].index % kListPackets].store(d[k].id, std::memory_order_release);
+                held.replayed(d[k].index % kListPackets, d[k].id, list_publish);
                 prev = &pk;
                 prev_dyn = d[k].dyn;
             }
+            held.end(list_publish);
             break;
         }
         case Op::kBarrier: {

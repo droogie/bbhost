@@ -1150,6 +1150,10 @@ if(UNIX)
   add_executable(recorder_rest_test tests/recorder_rest_test.cpp)
   target_include_directories(recorder_rest_test PRIVATE src include)
   add_test(NAME recorder_rest_test COMMAND recorder_rest_test)
+  # The recorder holds a replayed list packet from the pool while the next replay may compare against it (host/list_hold.h).
+  add_executable(list_hold_test tests/list_hold_test.cpp)
+  target_include_directories(list_hold_test PRIVATE src include)
+  add_test(NAME list_hold_test COMMAND list_hold_test)
   # Stage 4b.1b/4b.2: the list arena's memo binds a copy only while the guest's bytes are the ones it took (host/list_cb_memo.h).
   add_executable(list_cb_memo_test tests/list_cb_memo_test.cpp)
   target_include_directories(list_cb_memo_test PRIVATE src include)
