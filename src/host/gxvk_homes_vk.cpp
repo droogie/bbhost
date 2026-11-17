@@ -681,7 +681,7 @@ void homes_decide(const DeviceInfo& d) {
     // Their memory first: homes in host memory need a host-visible, host-coherent type (every device has one; without
     // it no home is made, and nothing gives way to them).
     const Memory memory = memory_for(d, budget_given, forced);
-    const Flush flush = flush_for(std::getenv("BBHOST_GXVK_HOMES_FLUSH"), memory);
+    const Flush flush = flush_for(std::getenv("BBHOST_GXVK_HOMES_FLUSH"), memory, d.integrated);
     bool outside = true;
     VkMemoryPropertyFlags host_flags = 0;
     const std::uint32_t host_type = memory == Memory::kHost ? host_home_type(&outside, &host_flags, flush == Flush::kCpu) : UINT32_MAX;
@@ -820,7 +820,8 @@ void homes_decide(const DeviceInfo& d) {
              : p.flush == Flush::kCpu
                  ? "by the CPU, a copy-back's capture into its home once no submission in flight reads the home's bytes, the bindings "
                    "binding the capture meanwhile - no GPU copy - where the pool's segments are off; the copies the captures miss at the "
-                   "next transfer batch, dispatch or submission (BBHOST_GXVK_HOMES_FLUSH=cpu)"
+                   "next transfer batch, dispatch or submission (BBHOST_GXVK_HOMES_FLUSH=cpu; unset: an integrated GPU's homes in "
+                   "host memory)"
                  : "at the next transfer batch, dispatch or submission while the pool commits nothing, else at each pass's start "
                    "(BBHOST_GXVK_HOMES_FLUSH=auto)");
 }

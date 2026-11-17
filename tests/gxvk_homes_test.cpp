@@ -1462,15 +1462,20 @@ int main() {
         check(device_keeps_buffers(deck) && device_keeps_buffers(apu_small) && device_keeps_buffers(tight4) && !device_keeps_buffers(apu_room) &&
                   !device_keeps_buffers(roomy) && !device_keeps_buffers(four) && !device_keeps_buffers(six),
               "the devices that keep GX's buffers on today's path", 0, 0);
-        // The copy-backs' flush: unset, host memory defers them past a pass's start and device-local memory does not
-        // (as before); the switch's pass, defer and auto win on either.
-        check(flush_for(nullptr, Memory::kHost) == Flush::kDefer && flush_for("", Memory::kHost) == Flush::kDefer &&
-                  flush_for(nullptr, Memory::kDevice) == Flush::kPass && flush_for("", Memory::kDevice) == Flush::kPass,
-              "the flush by the memory, unset", 0, 0);
-        check(flush_for("pass", Memory::kHost) == Flush::kPass && flush_for("defer", Memory::kDevice) == Flush::kDefer &&
-                  flush_for("auto", Memory::kDevice) == Flush::kAuto && flush_for("auto", Memory::kHost) == Flush::kAuto,
+        // The copy-backs' flush: unset, homes in host memory are settled by the CPU on an integrated GPU and deferred
+        // past a pass's start on a discrete one, and device-local memory flushes at a pass's start (as before); the
+        // switch's pass, defer and auto win on any of them.
+        check(flush_for(nullptr, Memory::kHost, true) == Flush::kCpu && flush_for("", Memory::kHost, true) == Flush::kCpu &&
+                  flush_for(nullptr, Memory::kHost, false) == Flush::kDefer && flush_for("", Memory::kHost, false) == Flush::kDefer &&
+                  flush_for(nullptr, Memory::kDevice, true) == Flush::kPass && flush_for(nullptr, Memory::kDevice, false) == Flush::kPass &&
+                  flush_for("", Memory::kDevice, false) == Flush::kPass,
+              "the flush by the memory and the GPU, unset", 0, 0);
+        check(flush_for("pass", Memory::kHost, true) == Flush::kPass && flush_for("defer", Memory::kHost, true) == Flush::kDefer &&
+                  flush_for("defer", Memory::kDevice, false) == Flush::kDefer && flush_for("auto", Memory::kDevice, false) == Flush::kAuto &&
+                  flush_for("auto", Memory::kHost, true) == Flush::kAuto,
               "BBHOST_GXVK_HOMES_FLUSH wins", 0, 1);
-        check(flush_for("cpu", Memory::kHost) == Flush::kCpu && flush_for("cpu", Memory::kDevice) == Flush::kDefer,
+        check(flush_for("cpu", Memory::kHost, false) == Flush::kCpu && flush_for("cpu", Memory::kHost, true) == Flush::kCpu &&
+                  flush_for("cpu", Memory::kDevice, true) == Flush::kDefer && flush_for("cpu", Memory::kDevice, false) == Flush::kDefer,
               "BBHOST_GXVK_HOMES_FLUSH=cpu settles homes in host memory alone (device-local ones defer)", 0, 2);
         // The constant buffers' line: 96 MiB on a smaller integrated GPU in host memory, 128 elsewhere, a budget given wins.
         check(constant_line_mib(deck, Memory::kHost, false, 0) == 96 && constant_line_mib(apu_small, Memory::kHost, false, 0) == 96 &&

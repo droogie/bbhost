@@ -1139,14 +1139,16 @@ time did not move, on the laptop's RTX 3070 Ti under Windows it more than
 doubled at Central Yharnam. `BBHOST_GXVK_HOMES_MEMORY=device|host` picks the
 memory wherever homes are made; `BBHOST_GXVK_HOMES_FLUSH=pass|defer|auto|cpu`
 when their copy-backs go in place (auto: deferred while the pool commits
-nothing). The homes' memory, their budget's lines and the flush are one
+nothing; unset: settled, below, on an integrated GPU, deferred on a discrete
+one). The homes' memory, their budget's lines and the flush are one
 decision with the device (host/gxvk_homes.h `MemoryPolicy`) that every kind of
 home takes its blocks and room from.
 
-**Settled homes (`BBHOST_GXVK_HOMES_FLUSH=cpu`).** Where the homes lie in host
-memory and the GPU reads the same memory the CPU writes - an integrated GPU -
-a GPU copy of a copy-back into its home moves bytes the CPU could have put
-there, in a transfer batch with its barrier. With `cpu`, and the pool's
+**Settled homes (`BBHOST_GXVK_HOMES_FLUSH=cpu`, unset on an integrated GPU).**
+Where the homes lie in host memory and the GPU reads the same memory the CPU
+writes - an integrated GPU - a GPU copy of a copy-back into its home moves
+bytes the CPU could have put there, in a transfer batch with its barrier. With
+`cpu`, the default there, and the pool's
 segments off (as on a Steam Deck), a copy-back captured whole takes no GPU
 copy: the home's slot points at the capture, and every binding of the home -
 by handle or by address - binds the capture, until the command processor
