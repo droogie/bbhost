@@ -1,6 +1,8 @@
 // Window imports let go while idle (host/import_retire.h): the switch, which
 // imports a check finds idle - both views naming them, no window used within
-// the time, a window not stamped yet counted as used now - and the check's cap.
+// the time, a window not stamped yet counted as used now - the check's cap,
+// and when a check lets go (BBHOST_IMPORT_RETIRE_AT: any check, or at loads
+// and in play only over the driver's budget line).
 #include "host/import_retire.h"
 
 #include <atomic>
@@ -132,10 +134,61 @@ void test_fits() {
     CHECK(n == 1 && so_far == (512ull << 20));
 }
 
+// BBHOST_IMPORT_RETIRE_AT, and what a check does with each: any check as before; with "loads", at a load the imports
+// the area left behind (last used by the grace's end after the load began, once it has been up the settle time, a
+// bigger amount a check), in play only over the line of the driver's budget.
+void test_when() {
+    using namespace import_retire;
+    CHECK(when_of(nullptr, kAnytime) == kAnytime && when_of("", kLoads) == kLoads);
+    CHECK(when_of("loads", kAnytime) == kLoads && when_of("anytime", kLoads) == kAnytime && when_of("load", kAnytime) == kAnytime);
+    const Switch s = parse("1", nullptr, nullptr);
+    const std::uint64_t gib = 1ull << 30;
+    // Before: every check, in play or at a load, by the idle time.
+    Plan p = plan_at(s, kAnytime, false, 500000, 0, 3 * gib, 3 * gib);
+    CHECK(p.check && !p.at_load && p.after_ms == 60000 && p.per_check == (128ull << 20));
+    p = plan_at(s, kAnytime, true, 500000, 499000, 0, 0);
+    CHECK(p.check && !p.at_load && p.after_ms == 60000);
+    // At a load: nothing in its first two seconds, then those used by its first second's end.
+    const std::uint64_t began = 400000;
+    CHECK(!plan_at(s, kLoads, true, began + 1999, began, 0, 0).check);
+    p = plan_at(s, kLoads, true, began + 2000, began, 0, 0);
+    CHECK(p.check && p.at_load && p.after_ms == 1000 && p.per_check == (256ull << 20));
+    p = plan_at(s, kLoads, true, began + 9000, began, 0, 0);
+    CHECK(p.check && p.at_load && p.after_ms == 8000);
+    p = plan_at(s, kLoads, true, began + 90000, began, 0, 0);  // a load longer than the idle time: the idle time
+    CHECK(p.check && p.after_ms == 60000);
+    // ...a window used before the load and one used by its loader: the first goes, the second stays.
+    {
+        Chunk c;
+        Imp left, loader;
+        c.cover(0, 1, &left, began - 5000);
+        c.cover(2, 3, &loader, began + 3000);
+        const std::uint64_t now = began + 6000;
+        p = plan_at(s, kLoads, true, now, began, 0, 0);
+        CHECK(c.idle(0, 1, &left, now, p.after_ms));
+        CHECK(!c.idle(2, 3, &loader, now, p.after_ms));
+        // ...and one whose last use was the old area's last frames, walked within the grace.
+        Imp last;
+        c.cover(4, 4, &last, began + 900);
+        CHECK(c.idle(4, 4, &last, now, p.after_ms));
+        c.cover(5, 5, &last, began + 1100);
+        CHECK(!c.idle(5, 5, &last, now, p.after_ms));
+    }
+    // A bigger cap given wins at a load too.
+    CHECK(plan_at(parse("1", nullptr, "512"), kLoads, true, began + 5000, began, 0, 0).per_check == (512ull << 20));
+    // In play: only over 85% of the budget, by the idle time; a budget not known lets nothing go.
+    CHECK(!plan_at(s, kLoads, false, 500000, began, 2 * gib, 3 * gib).check);
+    CHECK(!plan_at(s, kLoads, false, 500000, began, 3 * gib * 85 / 100, 3 * gib).check);
+    p = plan_at(s, kLoads, false, 500000, began, 3 * gib * 85 / 100 + 1, 3 * gib);
+    CHECK(p.check && !p.at_load && p.after_ms == 60000 && p.per_check == (128ull << 20));
+    CHECK(!plan_at(s, kLoads, false, 500000, began, 3 * gib, 0).check);
+}
+
 }  // namespace
 
 int main() {
     test_parse();
+    test_when();
     test_idle();
     test_views();
     test_unstamped();

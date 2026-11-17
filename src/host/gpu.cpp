@@ -551,6 +551,10 @@ constexpr VkBufferUsageFlags kImportUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                                             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 
+// The heap the guest memory's imports lie in: the first import's memory type's (-1 before any); the retire's budget
+// line in play reads the driver's numbers for it (BBHOST_IMPORT_RETIRE_AT=loads).
+std::atomic<int> g_import_heap{-1};
+
 void free_import(Chunk& c) {
     if (c.buffer) vkDestroyBuffer(g.device, c.buffer, nullptr);
     if (c.memory) vkFreeMemory(g.device, c.memory, nullptr);
@@ -591,6 +595,8 @@ VkResult host_span(Chunk& c, void* ptr, std::uint64_t size) {
     mai.allocationSize = size;
     mai.memoryTypeIndex = type;
     MemOwner own_mem("guest memory imports");
+    if (g_import_heap.load(std::memory_order_relaxed) < 0)
+        g_import_heap.store(static_cast<int>(g.mem_props.memoryTypes[type].heapIndex), std::memory_order_relaxed);
     if (const VkResult r = vkAllocateMemory(g.device, &mai, nullptr, &c.memory); r != VK_SUCCESS) return r;
     note_import_memory(type, 0);  // (as host pointers)
     return vkBindBufferMemory(g.device, c.buffer, c.memory, 0);
@@ -666,6 +672,8 @@ VkDeviceMemory dmabuf_memory(std::uint64_t offset, std::uint64_t size, std::uint
     mai.memoryTypeIndex = type;
     VkDeviceMemory m = VK_NULL_HANDLE;
     MemOwner own_mem("guest memory imports");
+    if (g_import_heap.load(std::memory_order_relaxed) < 0)
+        g_import_heap.store(static_cast<int>(g.mem_props.memoryTypes[type].heapIndex), std::memory_order_relaxed);
     if (const VkResult r = vkAllocateMemory(g.device, &mai, nullptr, &m); r != VK_SUCCESS) {
         host_log("gpu: importing a dma-buf of %llu MiB at +%llu MiB of direct memory failed: %d", static_cast<unsigned long long>(size >> 20),
                  static_cast<unsigned long long>(offset >> 20), r);
@@ -889,6 +897,14 @@ VKAPI_ATTR VkBool32 VKAPI_CALL va_binding_callback(VkDebugUtilsMessageSeverityFl
 const import_retire::Switch g_retire =
     import_retire::parse(nullptr, std::getenv("BBHOST_IMPORT_RETIRE_S"), std::getenv("BBHOST_IMPORT_RETIRE_MB"));
 std::atomic<int> g_retire_mode{0};
+// BBHOST_IMPORT_RETIRE_AT (host/import_retire.h When): "loads" lets the imports the area left behind go at a load, and
+// in play only over the driver's budget line; unset or "anytime", any check as before.
+const int g_retire_when = import_retire::when_of(std::getenv("BBHOST_IMPORT_RETIRE_AT"), import_retire::kAnytime);
+// When the loading screen now up came (steady ms; host_gpu_set_loading).
+std::atomic<std::uint64_t> g_loading_began_ms{0};
+// With kLoads: the imports let go at loads and in play over the line (their MiB), and the checks in play that read the
+// driver's budget.
+std::uint64_t g_retire_load_n = 0, g_retire_load_bytes = 0, g_retire_play_n = 0, g_retire_play_bytes = 0, g_retire_budget_reads = 0;
 // The command processor's clock at its last submission (steady ms): what a use
 // stamps on its windows, without a clock read of its own.
 std::atomic<std::uint64_t> g_import_now_ms{0};
@@ -1680,12 +1696,28 @@ void let_go_idle_import_locked(std::uint32_t index, Chunk* c, std::uint64_t now)
     g_import_retire_gen.fetch_add(1, std::memory_order_relaxed);
 }
 
+// The driver's numbers for the imports' heap (BBHOST_IMPORT_RETIRE_AT=loads in play): its usage and budget, 0 and 0
+// where the driver tells neither (VK_EXT_memory_budget) or before any import.
+void import_heap_budget(std::uint64_t& used, std::uint64_t& budget) {
+    used = budget = 0;
+    const int h = g_import_heap.load(std::memory_order_relaxed);
+    if (h < 0 || !g.has_memory_budget || !g.phys) return;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT mb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    mp.pNext = &mb;
+    vkGetPhysicalDeviceMemoryProperties2(g.phys, &mp);
+    used = mb.heapUsage[h];
+    budget = mb.heapBudget[h];
+}
+
 // After every submission (submit_locked) - no recording and no run open, and
 // the dead imports go to the slot the next recording fills: the clock the
 // uses stamp, and once a second the window imports none of whose windows was
-// used for BBHOST_IMPORT_RETIRE_S let go (=1) or counted (=2). One a merge's
-// page-table view still moves over, or a copy version names, waits for a later
-// check.
+// used for BBHOST_IMPORT_RETIRE_S let go (=1) or counted (=2) - with
+// BBHOST_IMPORT_RETIRE_AT=loads, at a load those the area left behind, and in
+// play only over the driver's budget line (host/import_retire.h plan_at). One a
+// merge's page-table view still moves over, or a copy version names, waits for
+// a later check.
 void retire_idle_imports_locked() {
     if (!g_retire_mode.load(std::memory_order_relaxed) || imports_whole()) return;
     const std::uint64_t now = static_cast<std::uint64_t>(std::max<std::int64_t>(steady_ms(), 1));
@@ -1693,6 +1725,18 @@ void retire_idle_imports_locked() {
     static std::uint64_t last = 0;
     if (now - last < 1000) return;
     last = now;
+    const bool loading = loading_screen_now();
+    std::uint64_t heap_used = 0, heap_budget = 0;
+    if (g_retire_when == import_retire::kLoads && !loading) {
+        import_heap_budget(heap_used, heap_budget);
+        ++g_retire_budget_reads;
+    }
+    const import_retire::Plan plan =
+        import_retire::plan_at(g_retire, g_retire_when, loading, now, g_loading_began_ms.load(std::memory_order_relaxed), heap_used, heap_budget);
+    if (!plan.check) {
+        if (g_retire_mode.load(std::memory_order_relaxed) == 1) count_lagging_tables_locked();  // (the census, once a second as before)
+        return;
+    }
     ++g_retire_checks;
     std::uint64_t idle_now = 0, let_go = 0;
     std::vector<Chunk*> idle;
@@ -1703,7 +1747,7 @@ void retire_idle_imports_locked() {
             Chunk* c = up.get();
             std::uint32_t a = 0, b = 0;
             if (!import_windows_of(*c, a, b)) continue;
-            if (!import_retire::idle(d.window, d.table, d.used_ms, a, b, c, now, g_retire.after_ms)) continue;
+            if (!import_retire::idle(d.window, d.table, d.used_ms, a, b, c, now, plan.after_ms)) continue;
             if (copy_versions_name_buffer_locked(c->buffer)) {
                 ++g_retire_skipped;
                 continue;
@@ -1713,8 +1757,10 @@ void retire_idle_imports_locked() {
         for (Chunk* c : idle) {
             idle_now += c->size;
             if (g_retire_mode.load(std::memory_order_relaxed) == 1) {
-                if (!import_retire::fits(let_go, g_retire.per_check)) continue;  // the next check's
+                if (!import_retire::fits(let_go, plan.per_check)) continue;  // the next check's
                 let_go += c->size;
+                (plan.at_load ? g_retire_load_n : g_retire_play_n) += 1;
+                (plan.at_load ? g_retire_load_bytes : g_retire_play_bytes) += c->size;
                 let_go_idle_import_locked(k, c, now);
                 continue;
             }
@@ -13359,6 +13405,7 @@ VkDeviceAddress guest_device_address(std::uint64_t va, std::size_t bytes) {
 
 void host_gpu_set_loading(bool loading) {
     if (const bool was = gpu::g_loading_screen.exchange(loading); was != loading) {
+        if (loading) gpu::g_loading_began_ms.store(static_cast<std::uint64_t>(std::max<std::int64_t>(gpu::steady_ms(), 1)), std::memory_order_relaxed);
         gpu::g_loading_ended_ms.store(apu_memory::latest_load_end(gpu::g_loading_ended_ms.load(std::memory_order_relaxed), was, loading,
                                                                   static_cast<std::uint64_t>(gpu::steady_ms())),
                                       std::memory_order_relaxed);
@@ -15377,12 +15424,22 @@ void host_gpu_report() {
         if (g_retire_mode.load(std::memory_order_relaxed) && !imports_whole()) {
             std::lock_guard<GpuMutex> lock(g.mu);
             if (g_retire_mode.load(std::memory_order_relaxed) == 1)
-                host_log("gpu: idle window imports let go (BBHOST_IMPORT_RETIRE=1, after %.0f s without a use): %llu (%llu MiB) in %llu checks, "
+                host_log("gpu: idle window imports let go (BBHOST_IMPORT_RETIRE=1, after %.0f s without a use%s): %llu (%llu MiB) in %llu checks, "
                          "%llu put off while a copy version named them; windows wanted again and imported again by the paths that asked %llu "
-                         "(%llu MiB) in %.1f ms of the driver's time, the longest %.1f ms; by the import thread %llu",
-                         g_retire.after_ms / 1e3, static_cast<ull>(g_retire_n), static_cast<ull>(g_retire_bytes >> 20),
+                         "(%llu MiB) in %.1f ms of the driver's time, the longest %.1f ms; by the import thread %llu%s",
+                         g_retire.after_ms / 1e3,
+                         g_retire_when == import_retire::kLoads ? "; BBHOST_IMPORT_RETIRE_AT=loads: at a load those the area left behind, in play only "
+                                                                  "over 85% of the driver's budget for their heap"
+                                                                : "",
+                         static_cast<ull>(g_retire_n), static_cast<ull>(g_retire_bytes >> 20),
                          static_cast<ull>(g_retire_checks), static_cast<ull>(g_retire_skipped), static_cast<ull>(g_again_n),
-                         static_cast<ull>(g_again_bytes >> 20), g_again_us / 1e3, g_again_max_us / 1e3, static_cast<ull>(g_again_prefetch));
+                         static_cast<ull>(g_again_bytes >> 20), g_again_us / 1e3, g_again_max_us / 1e3, static_cast<ull>(g_again_prefetch),
+                         g_retire_when == import_retire::kLoads
+                             ? (std::string("; at loads ") + std::to_string(g_retire_load_n) + " (" + std::to_string(g_retire_load_bytes >> 20) +
+                                " MiB), in play over the line " + std::to_string(g_retire_play_n) + " (" + std::to_string(g_retire_play_bytes >> 20) +
+                                " MiB), the budget read in play " + std::to_string(g_retire_budget_reads) + " times")
+                                   .c_str()
+                             : "");
             else
                 host_log("gpu: idle window imports counted (BBHOST_IMPORT_RETIRE=2, after %.0f s without a use; none let go): would have let go "
                          "%llu (%llu MiB) in %llu checks, at most %llu MiB idle at once, %llu put off while a copy version named them; would have "
