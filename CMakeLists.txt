@@ -1534,6 +1534,12 @@ if(UNIX)
     target_include_directories(vertex_plan_test PRIVATE src)
     target_link_libraries(vertex_plan_test PRIVATE Vulkan::Headers)
     add_test(NAME vertex_plan_test COMMAND vertex_plan_test)
+    # The buffer shadow's mirror-page copies: a page copied twice in one upload command buffer waits behind a barrier,
+    # and the upload commands' last barrier orders the copies before shaders' reads too (host/shadow_copy_order.h).
+    add_executable(shadow_copy_order_test tests/shadow_copy_order_test.cpp)
+    target_include_directories(shadow_copy_order_test PRIVATE src)
+    target_link_libraries(shadow_copy_order_test PRIVATE Vulkan::Headers)
+    add_test(NAME shadow_copy_order_test COMMAND shadow_copy_order_test)
     # The device memory tracker's owners and heap classes, with the driver's
     # allocation calls faked (host/gpu_memtrack.h; tests/gpu_memtrack_test.cpp).
     add_executable(gpu_memtrack_test tests/gpu_memtrack_test.cpp src/host/gpu_memtrack.cpp src/host/slow_calls.cpp src/core/host_clock.cpp)
