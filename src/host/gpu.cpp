@@ -1731,8 +1731,9 @@ void retire_idle_imports_locked() {
         import_heap_budget(heap_used, heap_budget);
         ++g_retire_budget_reads;
     }
-    const import_retire::Plan plan =
-        import_retire::plan_at(g_retire, g_retire_when, loading, now, g_loading_began_ms.load(std::memory_order_relaxed), heap_used, heap_budget);
+    static std::uint64_t last_play_let_go = 0;
+    const import_retire::Plan plan = import_retire::plan_at(g_retire, g_retire_when, loading, now, g_loading_began_ms.load(std::memory_order_relaxed),
+                                                            heap_used, heap_budget, last_play_let_go);
     if (!plan.check) {
         if (g_retire_mode.load(std::memory_order_relaxed) == 1) count_lagging_tables_locked();  // (the census, once a second as before)
         return;
@@ -1761,6 +1762,7 @@ void retire_idle_imports_locked() {
                 let_go += c->size;
                 (plan.at_load ? g_retire_load_n : g_retire_play_n) += 1;
                 (plan.at_load ? g_retire_load_bytes : g_retire_play_bytes) += c->size;
+                if (!plan.at_load && g_retire_when == import_retire::kLoads) last_play_let_go = now;
                 let_go_idle_import_locked(k, c, now);
                 continue;
             }
@@ -15428,8 +15430,8 @@ void host_gpu_report() {
                          "%llu put off while a copy version named them; windows wanted again and imported again by the paths that asked %llu "
                          "(%llu MiB) in %.1f ms of the driver's time, the longest %.1f ms; by the import thread %llu%s",
                          g_retire.after_ms / 1e3,
-                         g_retire_when == import_retire::kLoads ? "; BBHOST_IMPORT_RETIRE_AT=loads: at a load those the area left behind, in play only "
-                                                                  "over 85% of the driver's budget for their heap"
+                         g_retire_when == import_retire::kLoads ? "; BBHOST_IMPORT_RETIRE_AT=loads: at a load, in play only over 85% of the driver's "
+                                                                  "budget for their heap, 16 MiB at most every 4 s"
                                                                 : "",
                          static_cast<ull>(g_retire_n), static_cast<ull>(g_retire_bytes >> 20),
                          static_cast<ull>(g_retire_checks), static_cast<ull>(g_retire_skipped), static_cast<ull>(g_again_n),

@@ -369,10 +369,11 @@ they are all kept: its import of a window wanted again took 23-57 ms, and
 the frame that wanted it waited. `BBHOST_IMPORT_RETIRE=0` keeps them all,
 `=1` lets them go on any GPU that imports by window, `=2` only counts in the
 log what `=1` would have let go; `BBHOST_IMPORT_RETIRE_S=<s>` sets the
-minute. `BBHOST_IMPORT_RETIRE_AT=loads` lets them go at a load instead -
-those the area left behind, once the loading screen has been up two seconds -
-and in play only while the heap they lie in holds more than 85% of the
-driver's budget for it (`anytime`, the default, lets them go in play too).
+minute. `BBHOST_IMPORT_RETIRE_AT=loads` lets them go at a load instead (by
+the same minute, once the loading screen has been up two seconds), and in play
+only while the heap they lie in holds more than 85% of the driver's budget
+for it, one 16 MiB window at most every four seconds (`anytime`, the default,
+lets them go in play as they come).
 
 Every 1,800 flips (`BBHOST_VRAM_REPORT_FLIPS=<n>` changes it) the log also
 says where the video memory goes: `gpu: video memory (MiB)`
