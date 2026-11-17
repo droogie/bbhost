@@ -150,8 +150,8 @@ constexpr std::uint32_t hdr3(std::uint32_t op, std::size_t len) { return 0xc0000
 int check_programs() {
     const int failed_before = g_failed;
     // BBHOST_CP_PROGRAMS: 0 (the walk) unless 1 (programs) or 2 (the compare).
-    CHECK(cp_programs_from_env(nullptr) == 0 && cp_programs_from_env("") == 0 && cp_programs_from_env("0") == 0);
-    CHECK(cp_programs_from_env("1") == 1 && cp_programs_from_env("2") == 2 && cp_programs_from_env("on") == 0);
+    CHECK(cp_programs_from_env(nullptr) == 1 && cp_programs_from_env("") == 1 && cp_programs_from_env("0") == 0);
+    CHECK(cp_programs_from_env("1") == 1 && cp_programs_from_env("2") == 2 && cp_programs_from_env("on") == 1);
 
     // A range handed over as a program: each listed packet placed in the copy, whole, in order - the first at the
     // copy's start, each after the one before, the last ending at the copy's end; the walks agree. Split in two

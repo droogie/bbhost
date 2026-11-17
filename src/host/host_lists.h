@@ -118,10 +118,10 @@ int copy_listed(std::uint64_t va, std::size_t bytes, const Taken& taken, std::ve
 // the copies, as before. 2: the walk, compared with the programs packet for
 // packet (and the indirect buffers', the NOP-only ranges' and the dropped
 // constant-engine buffers' with what their walks do); nothing skipped.
-// Unset, empty or anything else is 0 for now.
+// Unset, empty or anything else is 1, the default.
 constexpr int cp_programs_from_env(const char* env) {
-    if (!env || !env[0]) return 0;
-    return env[0] == '1' ? 1 : env[0] == '2' ? 2 : 0;
+    if (!env || !env[0]) return 1;
+    return env[0] == '0' ? 0 : env[0] == '2' ? 2 : 1;
 }
 // Read before any of the game's code runs.
 extern const int g_cp_programs;

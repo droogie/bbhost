@@ -83,7 +83,7 @@ buffer that does nothing outside the constant engine (the game's: NOPs and a
 constant-RAM write no dump reads) is dropped - after one that does more, none
 is. Anything else is walked as before, counted by reason. The exit report's
 `cp programs` line counts the walk itself - ranges, callees, constant-engine
-packets stepped - and what ran in its place. `=0`, for now the default, walks
+packets stepped - and what ran in its place. `=1` is the default; `=0` walks
 the copies as before; `=2` walks them and compares each walk with its program
 packet for packet, the callees' and the NOP-only ranges' too, and watches the
 constant-engine buffers it would drop as they are stepped.
