@@ -566,11 +566,12 @@ void sync_one_locked(std::uint32_t index, Home& e) {
 
 namespace {
 
-// BBHOST_GXVK_HOMES_RATE, _APU and _SMALL (host/gxvk_homes.h rule_switches): unset kRuleSwitchesUnset's values (RATE
-// 1, APU 0, SMALL 1 under 5,000 MiB free and 0 with tight memory), 0 the rule before them, 1 the setup's homes, 2 (or
-// "compare") made in compare mode there.
-RuleSwitches rule_switches_read() {
-    return rule_switches(std::getenv("BBHOST_GXVK_HOMES_RATE"), std::getenv("BBHOST_GXVK_HOMES_APU"), std::getenv("BBHOST_GXVK_HOMES_SMALL"));
+// BBHOST_GXVK_HOMES_RATE, _APU and _SMALL (host/gxvk_homes.h rule_switches): unset the device's values (unset_for:
+// RATE 1, APU 1 on a smaller integrated GPU under Linux and 0 elsewhere, SMALL 1 under 5,000 MiB free and 0 with tight
+// memory), 0 the rule before them, 1 the setup's homes, 2 (or "compare") made in compare mode there.
+RuleSwitches rule_switches_read(const RuleSwitches& unset) {
+    return rule_switches(std::getenv("BBHOST_GXVK_HOMES_RATE"), std::getenv("BBHOST_GXVK_HOMES_APU"), std::getenv("BBHOST_GXVK_HOMES_SMALL"),
+                         unset);
 }
 
 // BBHOST_GXVK_HOMES_MEMORY=device|host (unset: by the device, memory_for).
@@ -671,7 +672,13 @@ void homes_decide(const DeviceInfo& d) {
     const char* budget_env = std::getenv("BBHOST_GXVK_HOMES_BUDGET_MB");
     const bool budget_given = budget_env && *budget_env;
     const ull free_mib = d.free_mib;
-    const RuleSwitches sw = rule_switches_read();
+#if defined(_WIN32)
+    constexpr bool kWindowsHost = true;
+#else
+    constexpr bool kWindowsHost = false;
+#endif
+    const RuleSwitches unset = unset_for(d, kWindowsHost);
+    const RuleSwitches sw = rule_switches_read(unset);
     const Memory forced = memory_forced();
     // Whether homes may be made here (the device rule of before, unless a setup's switch or a forced memory lets them
     // in) and the default's answer (host/gxvk_homes.h default_at). Wherever the homes end bound - by it, or by
@@ -697,8 +704,7 @@ void homes_decide(const DeviceInfo& d) {
     const bool gave_way = run_commit_gives_way(bound_at(m, def, allowed), list_resolve::commit_by_default());
     if (gave_way) list_resolve::commit_give_way();
     char switches[160] = "";
-    if (sw.rate != kRuleSwitchesUnset.rate || sw.apu != kRuleSwitchesUnset.apu || sw.small != kRuleSwitchesUnset.small ||
-        sw.tight != kRuleSwitchesUnset.tight || forced != Memory::kNone)
+    if (sw.rate != unset.rate || sw.apu != unset.apu || sw.small != unset.small || sw.tight != unset.tight || forced != Memory::kNone)
         std::snprintf(switches, sizeof(switches), "; BBHOST_GXVK_HOMES_RATE=%d, _APU=%d, _SMALL=%d%s%s%s", sw.rate, sw.apu, sw.small,
                       sw.tight != sw.small ? " (unset: 0 with tight memory)" : "", forced != Memory::kNone ? ", _MEMORY=" : "",
                       forced == Memory::kHost ? "host" : forced == Memory::kDevice ? "device" : "");
@@ -729,8 +735,8 @@ void homes_decide(const DeviceInfo& d) {
                      "the pool's threads, are on by default with a graphics card - with room, or %llu MiB of video memory free at the "
                      "start, or in host memory with less (BBHOST_GXVK_HOMES_SMALL unset or 1) or with tight memory (=1) - at any frame rate "
                      "(with BBHOST_GXVK_HOMES_RATE=0 above %d fps only, where the run commit is not on by Windows' default; where it is, "
-                     "it gives way to them). Decided at start: a frame rate changed in play applies at the next start. "
-                     "BBHOST_GXVK_HOMES=1 turns them on%s",
+                     "it gives way to them), and the homes alone on a smaller integrated GPU under Linux. Decided at start: a frame rate "
+                     "changed in play applies at the next start. BBHOST_GXVK_HOMES=1 turns them on%s",
                      why.c_str(), switches, kSmallHomesFreeMiB, kDefaultAboveFps,
                      (def.off & (kDefaultOffIntegrated | kDefaultOffTight | kDefaultOffSmall))
                          ? " where the device takes them; BBHOST_GXVK_HOMES_APU=1 (an integrated GPU) and BBHOST_GXVK_HOMES_SMALL=1 (a card "

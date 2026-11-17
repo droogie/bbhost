@@ -375,6 +375,15 @@ only while the heap they lie in holds more than 85% of the driver's budget
 for it, one 16 MiB window at most every four seconds (`anytime`, the default,
 lets them go in play as they come).
 
+Since v0.2.40 a smaller integrated GPU under Linux (a Steam Deck) also gives
+the game's constant buffers homes of their own in system memory by default,
+bound by handle instead of looked up on the command processor at each draw:
+112 MiB with the ring their copy-backs are captured in ([rendering.md](rendering.md)).
+Under Windows an integrated GPU keeps them off by default until they are
+measured there, and under Linux so does one with 8 GB of video memory or
+more. `BBHOST_GXVK_HOMES_APU=0` turns them off, `=1` on; the log's
+`gxvk homes:` line says which.
+
 Every 1,800 flips (`BBHOST_VRAM_REPORT_FLIPS=<n>` changes it) the log also
 says where the video memory goes: `gpu: video memory (MiB)`
 gives what the driver counts against its budget, what bbhost's own
