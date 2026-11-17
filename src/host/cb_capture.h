@@ -51,7 +51,11 @@ void set_on();
 // ...made in compare mode by a setup's switch at 2 (host/gxvk_homes.h default_at): captures as =compare's.
 void set_compare();
 
-constexpr std::uint32_t kSegments = 16;                 // GX threads with a segment
+// A segment for each GX thread that resolves copy-backs: the game resolves them on 7 threads on every setup measured (a
+// Steam Deck, an RTX 4070 machine, lavapipe), and one more is spare; a thread past them captures nothing, its
+// copy-backs going as today (counted). Until 2026-11-16 the ring had 16: 36 of its 64 MiB, host memory the GPU reads,
+// were never written.
+constexpr std::uint32_t kSegments = 8;
 constexpr std::uint64_t kSegmentBytes = 4ull << 20;     // each
 constexpr std::uint64_t kPieceBytes = 512ull << 10;
 constexpr std::uint32_t kPieces = static_cast<std::uint32_t>(kSegmentBytes / kPieceBytes);
