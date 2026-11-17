@@ -13,7 +13,8 @@
 //   (BBHOST_STAGING_RETURN, gpu.staging_return; host/apu_memory.h
 //   staging_return);
 // - with window imports, a window import idle a minute let go
-//   (BBHOST_IMPORT_RETIRE; host/import_retire.h).
+//   (BBHOST_IMPORT_RETIRE; host/import_retire.h), at any check or at loads
+//   (BBHOST_IMPORT_RETIRE_AT).
 // Each part's switch wins on any device. Unset, the device decides:
 //
 //   the device                                  GX's buffers         imports          upload staging   idle windows
@@ -35,6 +36,13 @@
 //   the same frame rate, with 0.6-1.45 GB less pinned at a place's end.
 //   Window imports asked for on any GPU (BBHOST_IMPORT_WINDOWS,
 //   gpu.import_windows) let idle windows go too, but NVIDIA's under Windows.
+//   A smaller integrated GPU under Linux (the Steam Deck's kit) lets them go
+//   at a load, and in play only over 85% of the driver's budget for their
+//   heap, a window every 4 s (host/import_retire.h kLoads): on a Steam Deck
+//   10 of the 13 submissions in play of 100 ms or more (50 runs) fell within
+//   1.5 s after a free, where a sixth of the time in play lies; at a load the
+//   frees fall behind its screen. Elsewhere at any check, as before
+//   (unmeasured there).
 //
 // Why: a card with room has the video memory for the copies and the PCIe
 // link for whole imports, and its staging is kept: each 64 MiB chunk's
@@ -95,6 +103,7 @@ struct Switches {
     const char* staging_cfg = nullptr;  // gpu.staging_return
     const char* small = nullptr;        // BBHOST_SMALL_VRAM (only said: gpu.cpp small_vram reads it for the device's kind)
     const char* retire = nullptr;       // BBHOST_IMPORT_RETIRE
+    const char* retire_at = nullptr;    // BBHOST_IMPORT_RETIRE_AT
 };
 inline bool given(const char* s) { return s && *s; }
 
@@ -108,6 +117,7 @@ struct Policy {
     bool windows = false;                       // the game's memory imported a window at a time
     bool staging_return = false;                // the upload staging given back in play
     int retire = 0;                             // window imports idle a while let go: 0 kept, 1 let go, 2 counted (host/import_retire.h)
+    int retire_at = import_retire::kAnytime;    // when: at any check, or at loads (import_retire::When)
 };
 
 // `nvidia`: the device's driver is NVIDIA's (PCI vendor 0x10de).
@@ -129,6 +139,8 @@ inline Policy decide(Device d, bool windows_host, std::uint64_t free_at_start, b
     // window wanted again stalls the command processor 23-57 ms (the table's note).
     const int retire_dflt = nvidia && windows_host ? import_retire::kOff : import_retire::kOn;
     p.retire = !p.windows ? 0 : import_retire::parse(s.retire, nullptr, nullptr, retire_dflt).mode;
+    // When: at loads on a smaller integrated GPU under Linux (the table's note), elsewhere at any check.
+    p.retire_at = import_retire::when_of(s.retire_at, d == Device::kIntegrated && !windows_host ? import_retire::kLoads : import_retire::kAnytime);
     return p;
 }
 
@@ -207,9 +219,16 @@ inline std::string describe(const Policy& p, const Switches& s) {
                                                           : "every window import kept",
                       why);
         out += b;
+        if (p.retire != import_retire::kOff && p.retire_at == import_retire::kLoads) {
+            std::snprintf(b, sizeof b, ", at a load (in play only over 85%% of the driver's budget for them, a window every 4 s)%s",
+                          given(s.retire_at) ? " (BBHOST_IMPORT_RETIRE_AT)" : "");
+            out += b;
+        } else if (p.retire != import_retire::kOff && given(s.retire_at)) {
+            out += ", at any check (BBHOST_IMPORT_RETIRE_AT)";
+        }
     }
-    out += " - BBHOST_GXVK_BUFFERS, BBHOST_GXVK_BUFFERS_BUDGET_MB, BBHOST_IMPORT_WINDOWS, BBHOST_STAGING_RETURN and BBHOST_IMPORT_RETIRE change a part "
-           "(docs/running.md)";
+    out += " - BBHOST_GXVK_BUFFERS, BBHOST_GXVK_BUFFERS_BUDGET_MB, BBHOST_IMPORT_WINDOWS, BBHOST_STAGING_RETURN, BBHOST_IMPORT_RETIRE and "
+           "BBHOST_IMPORT_RETIRE_AT change a part (docs/running.md)";
     return out;
 }
 

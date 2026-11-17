@@ -897,9 +897,10 @@ VKAPI_ATTR VkBool32 VKAPI_CALL va_binding_callback(VkDebugUtilsMessageSeverityFl
 const import_retire::Switch g_retire =
     import_retire::parse(nullptr, std::getenv("BBHOST_IMPORT_RETIRE_S"), std::getenv("BBHOST_IMPORT_RETIRE_MB"));
 std::atomic<int> g_retire_mode{0};
-// BBHOST_IMPORT_RETIRE_AT (host/import_retire.h When): "loads" lets the imports the area left behind go at a load, and
-// in play only over the driver's budget line; unset or "anytime", any check as before.
-const int g_retire_when = import_retire::when_of(std::getenv("BBHOST_IMPORT_RETIRE_AT"), import_retire::kAnytime);
+// When they go (host/import_retire.h When; the memory policy decides it with the device, host/memory_policy.h, and
+// BBHOST_IMPORT_RETIRE_AT wins): kLoads at a load, and in play only over the driver's budget line - by default on a
+// smaller integrated GPU under Linux; kAnytime at any check. kAnytime until the policy is decided.
+std::atomic<int> g_retire_when{import_retire::kAnytime};
 // When the loading screen now up came (steady ms; host_gpu_set_loading).
 std::atomic<std::uint64_t> g_loading_began_ms{0};
 // With kLoads: the imports let go at loads and in play over the line (their MiB), and the checks in play that read the
@@ -1727,12 +1728,13 @@ void retire_idle_imports_locked() {
     last = now;
     const bool loading = loading_screen_now();
     std::uint64_t heap_used = 0, heap_budget = 0;
-    if (g_retire_when == import_retire::kLoads && !loading) {
+    const int when = g_retire_when.load(std::memory_order_relaxed);
+    if (when == import_retire::kLoads && !loading) {
         import_heap_budget(heap_used, heap_budget);
         ++g_retire_budget_reads;
     }
     static std::uint64_t last_play_let_go = 0;
-    const import_retire::Plan plan = import_retire::plan_at(g_retire, g_retire_when, loading, now, g_loading_began_ms.load(std::memory_order_relaxed),
+    const import_retire::Plan plan = import_retire::plan_at(g_retire, when, loading, now, g_loading_began_ms.load(std::memory_order_relaxed),
                                                             heap_used, heap_budget, last_play_let_go);
     if (!plan.check) {
         if (g_retire_mode.load(std::memory_order_relaxed) == 1) count_lagging_tables_locked();  // (the census, once a second as before)
@@ -1762,7 +1764,7 @@ void retire_idle_imports_locked() {
                 let_go += c->size;
                 (plan.at_load ? g_retire_load_n : g_retire_play_n) += 1;
                 (plan.at_load ? g_retire_load_bytes : g_retire_play_bytes) += c->size;
-                if (!plan.at_load && g_retire_when == import_retire::kLoads) last_play_let_go = now;
+                if (!plan.at_load && when == import_retire::kLoads) last_play_let_go = now;
                 let_go_idle_import_locked(k, c, now);
                 continue;
             }
@@ -10653,8 +10655,10 @@ const memory_policy::Policy& host_gpu_memory_policy() {
         const std::int64_t free = g_start_free.load();
         const bool nvidia = g_vendor.load() == 0x10de;
         sw.retire = std::getenv("BBHOST_IMPORT_RETIRE");
+        sw.retire_at = std::getenv("BBHOST_IMPORT_RETIRE_AT");
         const memory_policy::Policy p = memory_policy::decide(d, kWindowsHost, free > 0 ? static_cast<std::uint64_t>(free) : 0, nvidia, sw);
         host_log("gpu: memory: %s", memory_policy::describe(p, sw).c_str());
+        g_retire_when.store(p.retire_at, std::memory_order_relaxed);
         g_retire_mode.store(p.retire, std::memory_order_relaxed);
         return p;
     }();
@@ -15430,13 +15434,14 @@ void host_gpu_report() {
                          "%llu put off while a copy version named them; windows wanted again and imported again by the paths that asked %llu "
                          "(%llu MiB) in %.1f ms of the driver's time, the longest %.1f ms; by the import thread %llu%s",
                          g_retire.after_ms / 1e3,
-                         g_retire_when == import_retire::kLoads ? "; BBHOST_IMPORT_RETIRE_AT=loads: at a load, in play only over 85% of the driver's "
-                                                                  "budget for their heap, 16 MiB at most every 4 s"
-                                                                : "",
+                         g_retire_when.load(std::memory_order_relaxed) == import_retire::kLoads
+                             ? "; at loads, as BBHOST_IMPORT_RETIRE_AT=loads: at a load, in play only over 85% of the driver's budget for their "
+                               "heap, 16 MiB at most every 4 s"
+                             : "",
                          static_cast<ull>(g_retire_n), static_cast<ull>(g_retire_bytes >> 20),
                          static_cast<ull>(g_retire_checks), static_cast<ull>(g_retire_skipped), static_cast<ull>(g_again_n),
                          static_cast<ull>(g_again_bytes >> 20), g_again_us / 1e3, g_again_max_us / 1e3, static_cast<ull>(g_again_prefetch),
-                         g_retire_when == import_retire::kLoads
+                         g_retire_when.load(std::memory_order_relaxed) == import_retire::kLoads
                              ? (std::string("; at loads ") + std::to_string(g_retire_load_n) + " (" + std::to_string(g_retire_load_bytes >> 20) +
                                 " MiB), in play over the line " + std::to_string(g_retire_play_n) + " (" + std::to_string(g_retire_play_bytes >> 20) +
                                 " MiB), the budget read in play " + std::to_string(g_retire_budget_reads) + " times")

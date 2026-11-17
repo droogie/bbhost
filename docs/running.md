@@ -356,7 +356,7 @@ the start, says which of these the GPU is and what decided each part:
 | One with less free | copies in video memory, within a budget | imported a 16 MB window at a time | given back in play (kept on NVIDIA's driver, whose free of each chunk stalls a frame) | let go (kept on NVIDIA's driver under Windows) |
 | One with under 12 GB in all its memory heaps | read where they are | imported whole | kept | (no windows) |
 | An integrated GPU with 8 GB of video memory or more | copies in video memory | a window at a time under Windows, whole under Linux | given back under Windows | let go |
-| A smaller integrated GPU (a Steam Deck too) | read where they are | a window at a time under Windows, whole under Linux | given back under Windows | let go |
+| A smaller integrated GPU (a Steam Deck too) | read where they are | a window at a time under Windows, whole under Linux | given back under Windows | let go (under Linux at loads) |
 
 `BBHOST_GXVK_BUFFERS`, `BBHOST_GXVK_BUFFERS_BUDGET_MB`,
 `BBHOST_IMPORT_WINDOWS` (or `import_windows` under `[gpu]`),
@@ -372,8 +372,11 @@ log what `=1` would have let go; `BBHOST_IMPORT_RETIRE_S=<s>` sets the
 minute. `BBHOST_IMPORT_RETIRE_AT=loads` lets them go at a load instead (by
 the same minute, once the loading screen has been up two seconds), and in play
 only while the heap they lie in holds more than 85% of the driver's budget
-for it, one 16 MiB window at most every four seconds (`anytime`, the default,
-lets them go in play as they come).
+for it, one 16 MiB window at most every four seconds - the default on a
+smaller integrated GPU under Linux (the Steam Deck kit), where a free in play
+was followed within a second or two by most of the submissions in play that
+took 100 ms or more; `anytime`, the default elsewhere, lets them go in play as
+they come.
 
 Since v0.2.40 a smaller integrated GPU under Linux (a Steam Deck) also gives
 the game's constant buffers homes of their own in system memory by default,
