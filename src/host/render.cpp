@@ -50,6 +50,7 @@
 #include "host/gxvk_lists.h"
 #include "host/gxvk_lists_internal.h"
 #include "host/list_cb_memo.h"
+#include "host/list_segments.h"
 #include "host/gxvk_table.h"
 #include "host/gx_tables_ring.h"
 #include "host/draw_capture.h"
@@ -17995,12 +17996,7 @@ ListCbArena g_list_arena;
 VkBuffer list_arena_buffer() {
     return g_list_arena.made.load(std::memory_order_acquire) && g_list_arena.ring ? g_list_arena.ring->buffer : VK_NULL_HANDLE;
 }
-struct ListCbCursor {  // a pool thread's segment
-    std::uint32_t seg = ~0u;
-    std::uint64_t lap = 0;
-    VkDeviceSize next = 0;
-    std::uint64_t flip = 0;  // the flip it last stored as its segment's
-};
+using ListCbCursor = list_segments::Cursor<VkDeviceSize>;  // a pool thread's segment (host/list_segments.h)
 thread_local ListCbCursor t_list_cb;
 // Segment `seg` used at `flip` by this thread: its last flip stored when it moved (a take sees a segment in use as
 // recent, and leaves it).
@@ -18035,43 +18031,17 @@ bool list_cb_keep(std::uint32_t seg, std::uint64_t lap, ListNotes& notes) {
 bool list_cb_take(VkDeviceSize bytes, VkDeviceSize& at, ListNotes& notes) {
     ListCbArena& a = g_list_arena;
     if (!a.made.load(std::memory_order_acquire) || bytes > ListCbArena::kSegment) return false;
-    const std::uint32_t nsegs = a.nsegs;
     ListCbCursor& c = t_list_cb;
-    const std::uint64_t flip = hle_video_flip_count();
-    VkDeviceSize off = (c.next + 255) & ~VkDeviceSize{255};
-    // (A segment of this thread's taken again by another meanwhile - this thread left it unused long enough to look
-    // old - is this thread's no more: a new one.)
-    if (c.seg == ~0u || off + bytes > ListCbArena::kSegment || a.lap[c.seg].load(std::memory_order_acquire) != c.lap) {
-        std::lock_guard<std::mutex> lk(a.mu);
-        const std::uint64_t completed = g_completed_submits_seen.load(std::memory_order_acquire);
-        std::uint32_t found = ~0u;
-        for (std::uint32_t k = 0; k < nsegs; ++k) {
-            const std::uint32_t s = (a.next + k) % nsegs;
-            if (s == c.seg) continue;
-            const std::uint64_t last = a.last_flip[s].load(std::memory_order_relaxed);
-            const bool old = !last || last + kListMaxAge + 2 < flip;
-            if (old && a.max_serial[s].load(std::memory_order_acquire) < completed + (last ? 0 : 1)) {
-                found = s;
-                break;
-            }
-        }
-        if (found == ~0u) {
-            a.full.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        a.next = (found + 1) % nsegs;
-        a.last_flip[found].store(flip, std::memory_order_relaxed);
-        a.max_serial[found].store(0, std::memory_order_relaxed);
-        c.seg = found;
-        c.lap = a.lap[found].fetch_add(1, std::memory_order_acq_rel) + 1;
-        c.flip = flip;
-        a.takes.fetch_add(1, std::memory_order_relaxed);
-        off = 0;
-    } else if (c.flip != flip) {
-        c.flip = flip;
-        list_cb_used(c.seg, flip);
+    // Its own segment, or a new one: none yet, too little room left, or taken by another meanwhile (this thread left it
+    // unused long enough to look old, as a rest leaves every segment); a thread's first copy of a flip claims its
+    // segment for the flip under the takes' lock (host/list_segments.h).
+    const VkDeviceSize off = list_segments::cb_take(
+        a, a.nsegs, ListCbArena::kSegment, c, (c.next + 255) & ~VkDeviceSize{255}, bytes, hle_video_flip_count(), kListMaxAge,
+        [] { return g_completed_submits_seen.load(std::memory_order_acquire); }, [] {});
+    if (off == list_segments::kNoRoom) {
+        a.full.fetch_add(1, std::memory_order_relaxed);
+        return false;
     }
-    c.next = off + bytes;
     at = static_cast<VkDeviceSize>(c.seg) * ListCbArena::kSegment + off;
     bool noted = false;
     for (std::uint32_t k = 0; k < notes.nsegs; ++k) noted |= notes.seg[k] == c.seg && notes.seg_lap[k] == c.lap;
@@ -32242,11 +32212,7 @@ struct ListParamsArena {
     std::atomic<std::uint64_t> takes{0}, full{0};
 };
 ListParamsArena g_list_params;
-struct ListParamsCursor {
-    std::uint32_t seg = ~0u;
-    std::uint64_t lap = 0;
-    std::uint32_t next = 0;
-};
+using ListParamsCursor = list_segments::Cursor<std::uint32_t>;  // (host/list_segments.h)
 thread_local ListParamsCursor t_list_params;
 // `n` blocks of the region in one piece: their first block's index in the
 // region, the segment and its lap noted in `sg`. False when none is free.
@@ -32254,33 +32220,12 @@ bool list_params_take(std::uint32_t n, std::uint32_t& first, Segment& sg) {
     ListParamsArena& a = g_list_params;
     if (!g.ubo_list_blocks || n > ListParamsArena::kSegBlocks) return false;
     ListParamsCursor& c = t_list_params;
-    const std::uint64_t flip = hle_video_flip_count();
-    {
-        std::lock_guard<std::mutex> lk(a.mu);
-        if (c.seg == ~0u || c.next + n > ListParamsArena::kSegBlocks) {
-            const std::uint64_t completed = g_completed_submits_seen.load(std::memory_order_acquire);
-            std::uint32_t found = ~0u;
-            for (std::uint32_t k = 0; k < ListParamsArena::kSegments; ++k) {
-                const std::uint32_t s = (a.next + k) % ListParamsArena::kSegments;
-                if (s == c.seg) continue;
-                const bool old = !a.last_flip[s] || a.last_flip[s] + kListMaxAge + 2 < flip;
-                if (old && a.max_serial[s].load(std::memory_order_acquire) < completed + (a.last_flip[s] ? 0 : 1)) {
-                    found = s;
-                    break;
-                }
-            }
-            if (found == ~0u) {
-                a.full.fetch_add(1, std::memory_order_relaxed);
-                return false;
-            }
-            a.next = (found + 1) % ListParamsArena::kSegments;
-            a.max_serial[found].store(0, std::memory_order_relaxed);
-            c.seg = found;
-            c.lap = a.lap[found].fetch_add(1, std::memory_order_acq_rel) + 1;
-            c.next = 0;
-            a.takes.fetch_add(1, std::memory_order_relaxed);
-        }
-        a.last_flip[c.seg] = flip;
+    // Its own segment, or a new one: none yet, too little room left, or one another took meanwhile (left unused long
+    // enough to look old, as a rest leaves every segment) - never its old place in the other's (host/list_segments.h).
+    if (!list_segments::params_take(a, ListParamsArena::kSegments, ListParamsArena::kSegBlocks, c, n, hle_video_flip_count(), kListMaxAge,
+                                    [] { return g_completed_submits_seen.load(std::memory_order_acquire); })) {
+        a.full.fetch_add(1, std::memory_order_relaxed);
+        return false;
     }
     first = c.seg * ListParamsArena::kSegBlocks + c.next;
     c.next += n;

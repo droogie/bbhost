@@ -1154,6 +1154,10 @@ if(UNIX)
   add_executable(list_cb_memo_test tests/list_cb_memo_test.cpp)
   target_include_directories(list_cb_memo_test PRIVATE src include)
   add_test(NAME list_cb_memo_test COMMAND list_cb_memo_test)
+  # The draw pool's segments: a thread back from a rest never writes in a segment another took meanwhile (host/list_segments.h).
+  add_executable(list_segments_test tests/list_segments_test.cpp)
+  target_include_directories(list_segments_test PRIVATE src include)
+  add_test(NAME list_segments_test COMMAND list_segments_test)
   # The markers between the draws a device-loss report reads (host/gpu_markers.h).
   add_executable(gpu_markers_test tests/gpu_markers_test.cpp)
   target_include_directories(gpu_markers_test PRIVATE src include)
