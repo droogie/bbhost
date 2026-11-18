@@ -3141,18 +3141,32 @@ bool create_buffer_in_type(DevBuffer& b, std::uint64_t size, std::uint32_t type)
 
 // Whether the rings the CPU writes and every draw's shaders read - the
 // constant-buffer copies (render.cpp's scratch ring: 87% of the constant
-// buffers bound in an RTX 5090's log) and the params ring - go in video
-// memory the CPU can write, on a discrete GPU. In host memory (as on the
-// integrated GPU they were measured on, where it is the same RAM) every
-// shader's constant reads crossed the bus. BBHOST_RINGS_IN_VRAM=0: host memory.
-// Each one goes there only while the heap's budget leaves room for it
-// (ring_fits_budget); =1 puts them there whatever the budget says (a
-// measurement).
+// buffers bound in an RTX 5090's log), the params ring, the copy-back
+// captures, the rewritten vertex data's ring and the middleware's geometry
+// copies - go in video memory the CPU can write, on a discrete GPU. In host
+// memory (as on the integrated GPU they were measured on, where it is the
+// same RAM) every shader's constant reads cross the bus.
+// Not on NVIDIA's GPUs: there they stay in host memory. An RTX 3070 Ti Laptop
+// GPU under Windows (resizable BAR; two drivers) lost the device in loading
+// screens, every time in the depth-of-field mask's draw, one warp waiting on
+// loads that never came back - the draw read its constants, params and
+// geometry from these buffers in video memory the CPU writes. With them in
+// host memory: 0 losses in 1,870 loading screens against 5 in 1,484 as they
+// were, same build, same tour. Their cost there: 2.5-2.8% of the frame rate
+// uncapped (+0.24-0.27 ms a frame); on a desktop RTX 4070, none measured.
+// BBHOST_RINGS_IN_VRAM=1: video memory on any discrete GPU, whatever the
+// budget says (a measurement); =0: host memory everywhere. Each one goes there
+// only while the heap's budget leaves room for it (ring_fits_budget).
 bool rings_in_vram() {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_RINGS_IN_VRAM");
         if (e && *e) return e[0] == '1';
-        return !g.integrated;
+        if (g.integrated) return false;
+        if (g.vendor_id == 0x10de) {
+            host_log("gpu: the rings the CPU writes in host memory, as on every NVIDIA GPU (BBHOST_RINGS_IN_VRAM=1: in video memory)");
+            return false;
+        }
+        return true;
     }();
     return on;
 }
