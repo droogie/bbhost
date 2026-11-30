@@ -44,6 +44,26 @@ bool export_rtz_on();
 // operations - exactly GCN's round toward zero, denormals included.
 void set_native_half_rtz(bool on);
 bool native_half_rtz();  // and export_rtz_on()
+// What a device says of its float controls (VkPhysicalDeviceVulkan12Features
+// and Properties, read by the host and tools/pipeline_probe.cpp), for whether
+// it rounds halves itself.
+struct HalfRtzSupport {
+    bool float16 = false;            // shaderFloat16
+    bool rtz16 = false;              // shaderRoundingModeRTZFloat16
+    bool denorm_preserve16 = false;  // shaderDenormPreserveFloat16
+    bool rounding_apart = false;     // roundingModeIndependence is not NONE
+};
+// Whether it does (set_native_half_rtz's value before BBHOST_HALF_NATIVE=0): the
+// three features, and a rounding mode for 16-bit floats that may differ from
+// 32-bit floats'. With roundingModeIndependence NONE every width's rounding
+// mode must be set identically, and the module's RoundingModeRTZ 16 alone,
+// with the f32 arithmetic left to round to nearest, is not something such a
+// device takes: Intel's drivers report NONE (the Arc's under Windows, and
+// Mesa's ANV), and on an Arc B580 the lights' accumulation came out in wrong
+// blue blocks that the frame's post-processing blew out (issue #48), where the
+// integer form draws it right. 32_BIT_ONLY (AMD's, RADV's) is enough: the f16
+// mode is shared with f64 alone, and neither builder writes 64-bit floats.
+bool device_rounds_half_rtz(const HalfRtzSupport& s);
 // Whether a program may run under RoundingModeRTZ 16: its only conversion to
 // f16 is v_cvt_pkrtz_f16_f32 (no v_cvt_f16_f32, which rounds to nearest, and
 // no 16-bit float buffer stores).
