@@ -4069,6 +4069,21 @@ bool init_locked() {
         if (surface_caps2 && !asked) iext.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
     }
 #endif
+    // Native+ HDR: HDR10 and scRGB swapchains (VK_EXT_swapchain_colorspace), where the loader has it.
+    {
+        std::uint32_t n = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> ie(n);
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, ie.data());
+        bool listed = false;
+        for (const char* e : iext) listed |= std::strcmp(e, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0;
+        for (const VkExtensionProperties& e : ie) {
+            if (!listed && std::strcmp(e.extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0) {
+                iext.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+                listed = true;
+            }
+        }
+    }
     std::vector<const char*> layers;
     if (g_validate) {
         layers.push_back("VK_LAYER_KHRONOS_validation");
@@ -4421,6 +4436,7 @@ bool init_locked() {
         // VK_EXT_memory_budget: what the driver says this process holds per
         // heap - the number to compare with nvidia-smi when instances starve.
         g.has_memory_budget = has("VK_EXT_memory_budget");
+        g.has_hdr_metadata = has("VK_EXT_hdr_metadata");  // Native+ HDR's swapchain metadata
         // BBHOST_PIPELINE_STATS: the driver's statistics and disassembly of named pipelines (render.cpp).
         g.pipeline_stats = std::getenv("BBHOST_PIPELINE_STATS") && has("VK_KHR_pipeline_executable_properties");
         // Depth targets in layouts of their own (render.cpp, rt_set_layout_locked) where GENERAL costs
@@ -4541,6 +4557,7 @@ bool init_locked() {
     if (g_want_present && has_swapchain) {
         dext.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
         g.present_capable = true;
+        if (g.has_hdr_metadata) dext.push_back("VK_EXT_hdr_metadata");
         if (g.fifo_latest_ready_ext) dext.push_back(g.fifo_latest_ready_ext);
         if (g.full_screen_exclusive) dext.push_back("VK_EXT_full_screen_exclusive");
     } else {

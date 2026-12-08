@@ -157,6 +157,8 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
     VkDeviceSize vb_offset[kMaxVertexBindings] = {};
     DrawCall call{};
     bool draw = false;
+    // Native+: the draw again with this pipeline, then second_restore bound back (DrawCmds::second_draw).
+    VkPipeline second = VK_NULL_HANDLE, second_restore = VK_NULL_HANDLE;
     // AMD's buffer markers just before the draw, on a start after a lost
     // device (gpu_write_markers): here, so such a start still records its
     // draws on the recorder.
@@ -199,6 +201,7 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
         pipeline = VK_NULL_HANDLE;
         raster_discard = false;
         library = bind_sets = viewport = scissor = bounds = stencil = blend = index = draw = marker = false;
+        second = second_restore = VK_NULL_HANDLE;
         stage_set_bound = false;
         end_pass = begin_pass = false;
         end_pass_barrier = true;
@@ -687,6 +690,7 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
     }
     if (p.marker) gpu_write_markers(cmd, p.marker_value);
     if (p.draw) record_draw_call(cmd, p.call);
+    if (p.draw && p.second) record_second_draw(cmd, p.second, p.second_restore, p.call);
     if (p.marker && p.draw && g.cmd_buffer_marker) {  // (host/gpu_markers.h: the ops after it are noted as after it)
         t_after = p.marker_value;
         trace_mark(p.marker_value);
@@ -996,7 +1000,11 @@ void replay_block(const Block& b) {
             const auto* r = reinterpret_cast<const stream::CopyImage*>(p);
             const std::uint8_t* q = p + round8(sizeof(*r));
             op_marker(cmd, Op::kCopyImage, reinterpret_cast<std::uint64_t>(r->src), reinterpret_cast<std::uint64_t>(r->dst), r->n);
-            vkCmdCopyImage(cmd, r->src, r->src_layout, r->dst, r->dst_layout, r->n, tail<VkImageCopy>(q, r->n));
+            if (r->blit) {
+                record_blit_regions(cmd, r->src, r->src_layout, r->dst, r->dst_layout, r->n, tail<VkImageCopy>(q, r->n));
+            } else {
+                vkCmdCopyImage(cmd, r->src, r->src_layout, r->dst, r->dst_layout, r->n, tail<VkImageCopy>(q, r->n));
+            }
             break;
         }
         case Op::kDispatchIndirect: {
@@ -2180,6 +2188,32 @@ void Rec::copy_image(VkImage src, VkImageLayout src_layout, VkImage dst, VkImage
     after_op();
 }
 
+void record_blit_regions(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout, std::uint32_t n,
+                         const VkImageCopy* regions) {
+    for (std::uint32_t k = 0; k < n; ++k) {
+        const VkImageCopy& c = regions[k];
+        VkImageBlit b{};
+        b.srcSubresource = c.srcSubresource;
+        b.dstSubresource = c.dstSubresource;
+        b.srcOffsets[0] = c.srcOffset;
+        b.srcOffsets[1] = {c.srcOffset.x + static_cast<std::int32_t>(c.extent.width), c.srcOffset.y + static_cast<std::int32_t>(c.extent.height),
+                           c.srcOffset.z + static_cast<std::int32_t>(c.extent.depth)};
+        b.dstOffsets[0] = c.dstOffset;
+        b.dstOffsets[1] = {c.dstOffset.x + static_cast<std::int32_t>(c.extent.width), c.dstOffset.y + static_cast<std::int32_t>(c.extent.height),
+                           c.dstOffset.z + static_cast<std::int32_t>(c.extent.depth)};
+        vkCmdBlitImage(cmd, src, src_layout, dst, dst_layout, 1, &b, VK_FILTER_NEAREST);
+    }
+}
+
+void Rec::blit_image(VkImage src, VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout, std::uint32_t n, const VkImageCopy* regions) {
+    if (!stream_on()) return record_blit_regions(in_place(REC_SITE), src, src_layout, dst, dst_layout, n, regions);
+    before_op(REC_SITE);
+    std::uint8_t* at = append_record(Op::kCopyImage, round8(sizeof(stream::CopyImage)) + round8(n * sizeof(VkImageCopy)));
+    *put_struct<stream::CopyImage>(at) = stream::CopyImage{src, dst, src_layout, dst_layout, n, 1};
+    put_array(at, regions, n);
+    after_op();
+}
+
 void Rec::dispatch_indirect(VkBuffer buffer, VkDeviceSize offset) {
     if (!stream_on()) return vkCmdDispatchIndirect(in_place(REC_SITE), buffer, offset);
     before_op(REC_SITE);
@@ -2553,6 +2587,28 @@ void DrawCmds::draw(const DrawCall& call) {
     DrawPacket& p = *static_cast<DrawPacket*>(packet_);
     p.draw = true;
     p.call = call;
+}
+
+// Native+'s HDR draw of a composite (host/nativeplus.h): the draw again with `second` bound - the
+// same layout, so the bound sets stay - then `restore`, the pipeline the draw bound, again. No
+// query or condition: those are the game draw's.
+void record_second_draw(VkCommandBuffer cmd, VkPipeline second, VkPipeline restore, const DrawCall& call) {
+    DrawCall c = call;
+    c.query_pool = VK_NULL_HANDLE;
+    c.cond_buffer = VK_NULL_HANDLE;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, second);
+    record_draw_call(cmd, c);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, restore);
+}
+
+void DrawCmds::second_draw(VkPipeline second, VkPipeline restore, const DrawCall& call) {
+    if (!packet_) {
+        record_second_draw(g_cmd(), second, restore, call);
+        return;
+    }
+    DrawPacket& p = *static_cast<DrawPacket*>(packet_);
+    p.second = second;
+    p.second_restore = restore;
 }
 
 bool DrawCmds::end_rendering(bool barrier) {

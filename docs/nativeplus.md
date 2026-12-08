@@ -1,0 +1,153 @@
+# Native+ HDR
+
+Native+ HDR keeps the light of the game's scene all the way to the screen and
+tone maps it to the display's peak, with an in-game page laid out like a
+RenoDX mod. It is the Lantern Engine Native+ HDR mod (LRF17's fork of Lantern
+Engine) brought to bbhost: the same tone mappers, the same settings under the
+same names, the same shaders. Two tone mappers:
+
+- **Vanilla+** (default), by **souperman9**, from his RenoDX Bloodborne mod:
+  the game's own image, with brighter highlights up to the display's peak.
+- **PsychoV**: RenoDX's PsychoV-30 with the game's bloom kept: deeper blacks,
+  softer highlights with the most detail near the peak. Its Vanilla+ Blend
+  (Vanilla+ Highlights, Vanilla+ Shadows, Hue Correction) takes it towards
+  Vanilla+'s brightness, blacks and hues.
+
+Native+ HDR is written by LRF17, largely with an AI coding assistant (Claude).
+It reuses RenoDX's MIT-licensed code (PsychoV-30, its grading, hue correction,
+roll-off and gamut bridge: `src/host/shaders/nativeplus/LICENSE-RenoDX.txt`)
+and souperman9's Vanilla+; it is not a RenoDX mod and is not affiliated with
+or endorsed by RenoDX or its authors.
+
+## Use
+
+1. HDR on in Windows for the display (Settings > Display > Use HDR); the
+   Windows **HDR Calibration** app, run once, gives the display's real peak.
+2. **HDR output** on, in the setup window's **HDR** page before pressing Play
+   (its status line says whether Windows HDR is on for the window's display),
+   or in F10's **HDR** page, then restart the game. F10's status line says
+   **Native+: active** once a frame of the game is shown in HDR. Without an HDR
+   display (Windows HDR off) the game runs in SDR as before.
+3. The game's own **Brightness** option at **5**: it still changes the whole
+   image, shadows first.
+
+Every setting on the page but HDR output and Signal applies at once; they are
+saved in `nativeplus.ini`, beside the options file (`bbhost-options.toml`),
+when the menu closes (the setup window: at Save or Play). The setup window's
+page is the same but for Compare, which looks at the running game. Its keys are Lantern Native+'s (`lantern.ini`), so a
+Lantern player's HDR lines, presets included, can be pasted into it.
+
+| Setting | Values (default) | What it does |
+|---|---|---|
+| HDR output | Off, On (Off) | `hdr`. Native+ HDR at the next start. |
+| Signal | HDR10, scRGB (HDR10) | `hdr_output` 1 or 2: the swapchain's encoding, at the next start. |
+| Preset | Off, #1 to #3 (#1) | Off is the game's own SDR look, shown in HDR, without HDR highlights. Each numbered preset keeps its own settings (`hdr_preset`, `hdr_preset1..3`). |
+| Settings Mode | Simple, Intermediate, Advanced (Simple) | How many settings the page shows, as in RenoDX's mods; a hidden setting keeps its value. |
+| Tone Mapper | Vanilla+, PsychoV (Vanilla+) | `hdr_tonemapper` 5 or 4. |
+| Peak Brightness | 400 to 4000 nits (the display's) | `hdr_peak` / `hdr_peak_auto`: the display's peak as Windows reports it, until the slider sets one; Reset goes back to the display's. |
+| Game Brightness | 80 to 500 nits (203) | `hdr_paper_white`. |
+| UI Brightness | 48 to 500 nits (203) | `hdr_ui_nits`: the HUD and menus' white, whatever Game Brightness. |
+| Exposure, Highlights, Shadows *(Intermediate)*; Contrast, Saturation | 1.00, 50, 50, 50, 50 | Vanilla+: RenoDX's user grading. PsychoV: PsychoV-30's own parameters. Neutral at these values. |
+| Vanilla+ Highlights *(PsychoV, Vanilla+ Blend, Intermediate)* | 0 to 100 % (0) | PsychoV's highlights from its own curve (0) to Vanilla+'s brightness (100). |
+| Vanilla+ Shadows *(PsychoV, Vanilla+ Blend, Intermediate)* | 0 to 100 % (0) | PsychoV's shadows from its own curve (0) to the game's (100: Vanilla+'s blacks). `hdr_vplus_shadows`. |
+| Keep Deeper Blacks *(PsychoV, Vanilla+ Blend, Intermediate)* | Off, On (Off) | With Vanilla+ Shadows above 0, it only darkens. `hdr_vplus_shadows_deeper`. |
+| Hue Correction *(PsychoV, Vanilla+ Blend, Intermediate)* | 0 to 100 % (0) | How far the colors take Vanilla+'s hues (RenoDX's hue correction). |
+| Color Grade Strength *(Advanced)* | 0 to 100 % (100) | The game's own color table: 100 is the game's look, 0 the image before it. |
+| Black Floor *(Advanced)* | 0 to 2 nits (0) | Takes the game's darkest greys down to true black (OLED). |
+| Bloom | 0 to 100 (50) | 50 is the game's, 0 removes it. |
+| Compare *(Advanced)* | HDR, SDR | The game's own SDR picture; **F8** with the menus closed. Not saved. |
+
+With Native+ on, the Graphics page's Bloom and Saturation are left as the game
+sets them (the HDR page's are used), as Lantern Native+ leaves the game's PC
+colour settings.
+
+## How it works
+
+- **16-bit chain.** The game draws its final image in 8 bits, clipped at
+  white. Native+ keeps the game's own final composite (one of 1380 variants of
+  its program, `src/host/nativeplus_variants.h`) and draws, right after each
+  of its draws, a second one with the same inputs that adds the tone mapped
+  scene's HDR part to it (`shaders/nativeplus/np_composite.frag`). That
+  target and every one after it - its copies, the glow's addition, the color
+  table, the target the picture is copied into for the HUD (with live
+  resolution changes, the largest display's size) and the display buffers -
+  are made RGBA16F (`RtImage::guest` keeps the game's 8-bit format: what
+  their memory and T#s mean). A target joins at the draw or copy after the one
+  that shows it is part of the chain; copies between a chain target and an
+  8-bit image are blitted.
+- **The game's own interface.** The HDR draw and Native+'s versions of the
+  color table (`np_color_grading.frag`), the display copy
+  (`np_display_copy.frag`) and the glow's source copy (`np_glow_source.frag`)
+  are compiled once, offline, and given the lifted game shader's descriptor
+  bindings, input locations and constant-buffer slot when its pipeline is
+  built (`host/nativeplus.cpp`), so they draw with the game's pipeline layout
+  and the descriptors its draw bound: nothing is added to the game's own
+  pipelines. The live settings come from a buffer of the host's, read through
+  its device address. The composite variants' images and inputs were checked
+  against bbhost's lifts of all 1380 programs (`gcn2hlsl`). The lift exports
+  colors in the order the game computes them, so Lantern's channel swaps
+  (shadPS4's recompiler applies the target's component swap in the shader)
+  are not needed here.
+- **Mid grey.** Both tone mappers start from where the game's own curve
+  (constants 832..834 of the composite's constant buffer, read each frame)
+  gives mid grey, and its slope there.
+- **Color table.** Applied exactly as the game does up to white. Above white,
+  and for colors outside BT.709 (RenoDX's gamut bridge), the color is brought
+  inside the table's range, graded, then taken back out.
+- **HUD.** Told apart from the scene by comparing the frame with a copy of the
+  chain target taken just before the game's first Scaleform draw of the frame
+  (a frame without a HUD is its own copy); shown at UI Brightness.
+- **Presenting.** With an HDR10 or scRGB swapchain (Windows HDR on), the
+  presenter draws the F9/F10 menus into a layer of their own, then one pass
+  (`np_output.frag`, the Native+ part of Lantern's `hdr_output.frag`) shows
+  the chain's frame, the HUD at UI Brightness, the layer at Game Brightness,
+  and encodes PQ (BT.2020) or scRGB. The overlay (pointer, FPS counter,
+  performance overlay) is drawn over the picture in that same pass, encoded
+  for it at Game Brightness (`shaders/overlay_hdr.frag`), as the SDR pass draws
+  it. HDR10 metadata (`VK_EXT_hdr_metadata`) gives the peak and Game
+  Brightness.
+
+## With BBsuite
+
+BBsuite (Bloodborne NextGen Suite, a `vulkan-1.dll` beside `bbhost.exe`) runs
+with Native+ HDR: its effects and its upscaler work on the scene, before the
+tone mapping, and the HDR goes through. Tested with BBsuite 1.0.7.3:
+
+- Set `GameFolder=` in `BBsuite.ini` to the game's folder: otherwise BBsuite
+  waits for the game to open its first map file and stays off until then.
+- bbhost at the resolution wanted (3840x2160 for 4K) and BBsuite's Internal
+  resolution at "the game's own resolution". An Internal resolution above
+  bbhost's shows the picture in a corner of the window with Native+ on.
+- DLAA (Native) is fine. DLSS Balanced lost the GPU in Yahar'gul with or
+  without Native+ (BBsuite's own).
+
+## Switches and log
+
+- `BBHOST_HDR=0|1`: HDR output off or on for one run, whatever the file says.
+- `BBHOST_NATIVEPLUS=1` (checks): the chain and its passes whatever the
+  swapchain, or without one (`BBHOST_HEADLESS`): F12 captures then hold the
+  chain's RGBA16F targets.
+- `BBHOST_HDR_DEBUG=1`: the pixels taken as the HUD in red.
+- `BBHOST_NATIVEPLUS_INI=<file>`: another settings file.
+- `Native+:` lines: whether it runs and why not, each game shader replaced or
+  left as the game's (and why), each target made RGBA16F, the display's peak.
+
+## Known issues
+
+- A picture rendered smaller than the window is magnified linearly in HDR: FSR
+  1 is the SDR presenter's.
+- The bindless descriptor mode (`BBHOST_BINDLESS=1`) keeps the composite and
+  the chain's passes as the game's (logged): their replacements are built for
+  the stage's own bindings.
+- The HUD over very bright areas (the sun, a lamp) is brighter than UI
+  Brightness: over highlights the HUD and the scene blend. RenoDX's mods show
+  the same.
+
+## Credits
+
+- **Native+ HDR** by LRF17.
+- **Vanilla+** by **souperman9** (RenoDX Bloodborne mod).
+- **RenoDX** by Carlos Lopez (ShortFuse) and contributors, MIT: PsychoV-30,
+  the user color grading, the hue correction, `CInfinityRollOff`, the gamut
+  and LUT bridge, ported to GLSL
+  ([clshortfuse/renodx](https://github.com/clshortfuse/renodx)).
