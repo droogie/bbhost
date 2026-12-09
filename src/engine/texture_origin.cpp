@@ -21,6 +21,8 @@
 #include "hle/modules.h"
 #include "log.h"
 
+#include <emmintrin.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -79,7 +81,19 @@ std::uint64_t find_back(std::uint64_t from, std::uint32_t magic, std::uint64_t r
         std::uint64_t lo = 0, hi = 0;
         if (!hle_kernel_va_mapped_in(top - 4, 4, &lo, &hi)) return 0;
         const std::uint64_t bottom = (std::max(lo, floor) + 3) & ~3ull;
-        for (std::uint64_t a = top - 4; a >= bottom; a -= 4) {
+        std::uint64_t a = top - 4;
+        // Word by word down to a 16-byte line, then four words a compare.
+        for (; a >= bottom && (a & 15) != 12; a -= 4) {
+            if (*reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(a)) == magic) return a;
+            if (a < 4) return 0;
+        }
+        const __m128i want = _mm_set1_epi32(static_cast<int>(magic));
+        for (; a >= 16 && a >= bottom + 12; a -= 16) {
+            const __m128i v = _mm_load_si128(reinterpret_cast<const __m128i*>(static_cast<std::uintptr_t>(a - 12)));
+            const int m = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v, want)));
+            if (m) return a - 12 + 4 * static_cast<std::uint64_t>(31 - __builtin_clz(static_cast<unsigned>(m)));
+        }
+        for (; a >= bottom; a -= 4) {
             if (*reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(a)) == magic) return a;
             if (a < 4) break;
         }
@@ -236,15 +250,24 @@ std::string bnd_path(std::uint64_t t) {
 const std::unordered_set<std::string>& map_names() {
     static const std::unordered_set<std::string> names = [] {
         std::unordered_set<std::string> out;
-        std::error_code ec;
-        const std::filesystem::path root = hle_fs_map_path("/app0/dvdroot_ps4/map");
+        // The dump's map folder and its update's, not /app0's: a generated
+        // overlay with a map folder of its own (world-assets) answers for
+        // /app0/dvdroot_ps4/map, and it holds no tpfbhd - which left this
+        // empty and sent every area texture to bnd_path's 96 MiB look back for
+        // a BND4 that is not there, 25-50 ms on the game's thread as an area
+        // streamed in (2.3 s in Kyo's 2026-12-09 minute of play).
         std::vector<std::filesystem::path> bhds;
-        for (auto area = std::filesystem::directory_iterator(root, ec); !ec && area != std::filesystem::directory_iterator(); area.increment(ec)) {
-            const std::string dir = area->path().filename().string();
-            if (dir.size() != 3 || dir[0] != 'm' || !area->is_directory(ec)) continue;  // mNN, not mNN_NN_NN_NN
-            std::error_code ec2;
-            for (auto f = std::filesystem::directory_iterator(area->path(), ec2); !ec2 && f != std::filesystem::directory_iterator(); f.increment(ec2)) {
-                if (f->path().extension() == ".tpfbhd") bhds.push_back(f->path());
+        for (const char* r : {hle_fs_app0_root(), hle_fs_update_root()}) {
+            if (!r || !*r) continue;
+            std::error_code ec;
+            const std::filesystem::path root = std::filesystem::path(r) / "dvdroot_ps4" / "map";
+            for (auto area = std::filesystem::directory_iterator(root, ec); !ec && area != std::filesystem::directory_iterator(); area.increment(ec)) {
+                const std::string dir = area->path().filename().string();
+                if (dir.size() != 3 || dir[0] != 'm' || !area->is_directory(ec)) continue;  // mNN, not mNN_NN_NN_NN
+                std::error_code ec2;
+                for (auto f = std::filesystem::directory_iterator(area->path(), ec2); !ec2 && f != std::filesystem::directory_iterator(); f.increment(ec2)) {
+                    if (f->path().extension() == ".tpfbhd") bhds.push_back(f->path());
+                }
             }
         }
         for (const std::filesystem::path& bhd : bhds) {

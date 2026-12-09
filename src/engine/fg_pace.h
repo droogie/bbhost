@@ -17,12 +17,16 @@
 // checked every 32 frames; with the limiter no longer waiting (the scene got
 // heavier, or the pace was tried too fast) it is set again from what the
 // frames took, every 8th check it tries 2% faster, and a pace the limiter
-// waits on for a tenth of each frame or more comes down at once to what the
-// frames take. A held pace is never slower than the game's own 1/30 s and
+// waits on for a tenth of each frame or more comes down 7% a window, to
+// what the frames take at most. A held pace is never slower than the game's own 1/30 s and
 // goes as soon as the cap is reached again, frames stop being generated or a
 // loading screen comes up. A change of the upscaler's settings lets it go and
 // skips the next 64 frames (the rebuild's hitch is not a pace to hold), and a
 // frame that took longer than kStallNs (a load, a hitch) is not one to pace by.
+// A window is judged by its median frame and median wait, not their means: a
+// few long frames in it (a streaming hitch of 45 ms among 31 of 16.7) pushed
+// the mean past the cap and held a 54 pace the limiter then waited 8 ms a
+// frame on, let go a window later - 60 and 54 in turn (Kyo, 2026-12-09).
 
 #include <algorithm>
 #include <cmath>
@@ -37,6 +41,8 @@ constexpr float kLeastHz = 48.0f;
 // Frames a window of the held pace counts, and those skipped after a change
 // of the upscaler's settings.
 constexpr std::uint32_t kWindow = 32, kSkipAfterChange = 64;
+// How far a held pace comes down a window when the limiter waits on it.
+constexpr double kStepDown = 0.93;
 // A frame longer than this is a stall, not one to pace by.
 constexpr std::uint64_t kStallNs = 200000000ull;
 
@@ -44,9 +50,22 @@ constexpr std::uint64_t kStallNs = 200000000ull;
 // at the game's own 30, which has no target of ours), and while frames are
 // generated outside a loading screen at least two refreshes of a display of
 // `hz` - which 0, NaN or anything under kLeastHz leaves to the rate.
-inline float cap_s(float rate_s, bool generating, bool loading, float hz) {
+//
+// With V-Sync on (`vsync`) the shown rate must also divide the refresh rate:
+// FIFO holds every picture a whole number of refreshes, and 120 shown at
+// 180 Hz alternates one refresh and two (5.6 and 11.1 ms, half and half -
+// what CapFrameX draws as a saw). The real frames then take the shortest
+// interval of 2k refreshes the cap allows: 60 at 180 Hz is 45 real and 90
+// shown, 60 at 120 Hz stays 60 and 120, 60 at 144 Hz 36 and 72.
+inline float cap_s(float rate_s, bool generating, bool loading, float hz, bool vsync = false) {
     if (!(rate_s > 0.0f)) return 0.0f;  // also NaN
     if (!generating || loading || !(hz >= kLeastHz)) return rate_s;
+    if (vsync) {
+        const float two = 2.0f / hz;
+        // 1% of slack: a 60 cap at a display that says 119.98 Hz is still two refreshes.
+        const float k = std::max(1.0f, std::ceil(rate_s / two * 0.99f));
+        return k * two;
+    }
     return std::max(rate_s, 2.0f / hz);
 }
 
@@ -56,10 +75,11 @@ inline float target_s(float cap, float held_s) { return cap > 0.0f && held_s > 0
 // The held pace's state, the frame-rate code's one (g_fg_pace).
 struct Pace {
     float held_s = 0.0f;  // the held real frame interval, 0 when not holding
+    float floor_s = 0.0f;  // the interval the frames last took with the limiter not holding them: a step down stops there
     std::uint32_t n = 0;  // this window's frames
     std::uint32_t windows = 0;
     std::uint32_t skip = 0;  // frames still to let pass after a change
-    double interval_s = 0.0, wait_s = 0.0;  // this window's sums
+    float intervals[kWindow] = {}, waits[kWindow] = {}, works[kWindow] = {};  // this window's frames (works: less the wait), for its medians
     std::uint64_t last_ns = 0;
     std::uint64_t settings_key = 0;  // the upscaler's settings the pace was learned under
 };
@@ -76,7 +96,7 @@ struct Step {
     bool window_start = false;      // this frame began a window (from window_from_ns)
     std::uint64_t window_from_ns = 0;
     float before = 0.0f;
-    double interval_s = 0.0, wait_s = 0.0;  // the window's means
+    double interval_s = 0.0, wait_s = 0.0;  // the window's medians
 };
 
 // The frame just paced, at `now_ns` with the limiter's wait `wait_ns` in it,
@@ -94,6 +114,7 @@ inline Step note(Pace& p, std::uint64_t now_ns, std::uint64_t wait_ns, float cap
             s.before = p.held_s;
         }
         p.held_s = 0.0f;
+        p.floor_s = 0.0f;
         p.n = 0;
         return s;
     }
@@ -105,6 +126,7 @@ inline Step note(Pace& p, std::uint64_t now_ns, std::uint64_t wait_ns, float cap
         }
         p.settings_key = settings_key;
         p.held_s = 0.0f;
+        p.floor_s = 0.0f;
         p.n = 0;
         p.skip = kSkipAfterChange;
     }
@@ -113,14 +135,17 @@ inline Step note(Pace& p, std::uint64_t now_ns, std::uint64_t wait_ns, float cap
         return s;
     }
     if (p.n == 0) {
-        p.interval_s = p.wait_s = 0.0;
         s.window_start = true;
         s.window_from_ns = was;
     }
-    p.interval_s += static_cast<double>(now_ns - was) * 1e-9;
-    p.wait_s += static_cast<double>(wait_ns) * 1e-9;
+    p.intervals[p.n] = static_cast<float>(static_cast<double>(now_ns - was) * 1e-9);
+    p.waits[p.n] = static_cast<float>(static_cast<double>(wait_ns) * 1e-9);
+    p.works[p.n] = std::max(0.0f, p.intervals[p.n] - p.waits[p.n]);
     if (++p.n < kWindow) return s;
-    const double interval = p.interval_s / p.n, wait = p.wait_s / p.n;
+    std::nth_element(p.intervals, p.intervals + kWindow / 2, p.intervals + kWindow);
+    std::nth_element(p.waits, p.waits + kWindow / 2, p.waits + kWindow);
+    std::nth_element(p.works, p.works + kWindow / 2, p.works + kWindow);
+    const double interval = p.intervals[kWindow / 2], wait = p.waits[kWindow / 2], work = p.works[kWindow / 2];
     p.n = 0;
     ++p.windows;
     s.kind = Step::Window;
@@ -129,19 +154,34 @@ inline Step note(Pace& p, std::uint64_t now_ns, std::uint64_t wait_ns, float cap
     s.wait_s = wait;
     if (p.held_s <= 0.0f) {
         // Not holding: only a cap the frames do not reach is replaced.
-        if (interval > cap * 1.05) p.held_s = static_cast<float>(interval * headroom);
+        if (interval > cap * 1.05) {
+            p.held_s = static_cast<float>(interval * headroom);
+            p.floor_s = static_cast<float>(interval);
+        }
     } else if (wait < interval * 0.02) {
         p.held_s = static_cast<float>(interval * headroom);  // the limiter no longer holds them: as fast as they go, the pace follows
+        p.floor_s = static_cast<float>(interval);
     } else if (wait > interval * 0.10) {
-        // The limiter waits a tenth of each frame or more: the frames take
-        // less than the pace - it comes down to what they take.
-        p.held_s = static_cast<float>(std::max((interval - wait) * headroom, static_cast<double>(cap)));
+        // The limiter waits a tenth of each frame or more: the main thread
+        // has room, but the GPU may not (its wait is not in `work`) - the
+        // pace comes down 7% a window, not at once to what the main thread
+        // takes: at a 90 cap the GPU managed 75-80, and the jump to the cap
+        // swung the pace 74, 90, 79, 90 (Kyo's machine, 2026-12-09).
+        // Not under the interval the frames took when last unheld (floor_s),
+        // which only the probe below lowers.
+        p.held_s = static_cast<float>(std::max({work * headroom, static_cast<double>(p.held_s) * kStepDown, static_cast<double>(cap),
+                                                static_cast<double>(p.floor_s) * headroom}));
+        if (p.windows % 8 == 0) {
+            p.held_s *= 0.98f;
+            p.floor_s *= 0.98f;
+        }
     } else if (p.windows % 8 == 0) {
         p.held_s *= 0.98f;  // a little faster now and then: the scene may have got lighter
+        p.floor_s *= 0.98f;
     }
     if (!(p.held_s >= 0.0f)) p.held_s = 0.0f;  // NaN
     p.held_s = std::min(p.held_s, kThirtieth);
-    if (p.held_s > 0.0f && p.held_s <= cap * 1.01f) p.held_s = 0.0f;  // the cap is reached again: the cap paces
+    if (p.held_s > 0.0f && p.held_s <= cap * 1.01f) p.held_s = p.floor_s = 0.0f;  // the cap is reached again: the cap paces
     return s;
 }
 

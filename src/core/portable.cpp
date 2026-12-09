@@ -22,6 +22,7 @@
 #include <direct.h>
 #include <malloc.h>
 #include <windows.h>
+#include <intrin.h>
 #include <timeapi.h>
 #else
 #include <dirent.h>
@@ -96,6 +97,29 @@ std::uint64_t host_thread_cpu_ns() {
     timespec ts{};
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return 0;
     return static_cast<std::uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<std::uint64_t>(ts.tv_nsec);
+#endif
+}
+
+std::uint64_t host_thread_run_ns() {
+#if defined(_WIN32)
+    static const std::uint64_t tsc0 = __rdtsc();
+    static const std::uint64_t qpc0 = [] { LARGE_INTEGER q; QueryPerformanceCounter(&q); return static_cast<std::uint64_t>(q.QuadPart); }();
+    static std::atomic<double> ns_per_cycle{0.0};
+    double r = ns_per_cycle.load(std::memory_order_relaxed);
+    if (r == 0.0) {
+        LARGE_INTEGER q, f;
+        QueryPerformanceCounter(&q);
+        QueryPerformanceFrequency(&f);
+        const double ns = static_cast<double>(static_cast<std::uint64_t>(q.QuadPart) - qpc0) * 1e9 / static_cast<double>(f.QuadPart);
+        if (ns < 1e8) return 0;
+        r = ns / static_cast<double>(__rdtsc() - tsc0);
+        ns_per_cycle.store(r, std::memory_order_relaxed);
+    }
+    ULONG64 cycles = 0;
+    if (!QueryThreadCycleTime(GetCurrentThread(), &cycles)) return 0;
+    return static_cast<std::uint64_t>(static_cast<double>(cycles) * r);
+#else
+    return host_thread_cpu_ns();
 #endif
 }
 

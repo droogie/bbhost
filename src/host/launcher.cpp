@@ -1438,12 +1438,13 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
 #endif
             // The display's rows: Window, Frame rate, Native frame clock, Effect
             // timing, Resolution, Frame generation (Windows), Skip company logos
+            // (V-Sync under the window rows)
             // and Performance mode, with a warning line or two under Frame rate
             // and Frame generation (frame generation's limit).
 #if defined(_WIN32)
-            const float display_rows = 8.0f;
+            const float display_rows = 9.0f;
 #else
-            const float display_rows = 7.0f;
+            const float display_rows = 8.0f;
 #endif
             const float cards_h =
                 card_h(std::max(display_rows + (stay_borderless_row ? 1.0f : 0.0f) +
@@ -1480,6 +1481,16 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                                    "unless you need it - it may make the game draw hidden objects too, which lowers "
                                    "the frame rate.");
 #endif
+                // V-Sync: F10's row under Window mode - the same setting,
+                // changed and saved at once (Off, On, Variable).
+                ui::row_label("V-Sync", row_lw);
+                {
+                    static const char* const kVsync[] = {"Off", "On", "Variable"};
+                    int vsync = host_opt_index("vsync");
+                    if (vsync < 0 || vsync > 2) vsync = 1;
+                    if (ui::segmented("##vsync", &vsync, kVsync, 3, ImGui::GetContentRegionAvail().x)) host_opt_set_index("vsync", vsync);
+                    if (const char* note = host_opt_note("vsync")) ui::tooltip_for_item("V-Sync", note);
+                }
                 ui::row_label("Frame rate", row_lw);
                 // The list, or Custom limit's number, and its tick box - F10's own control.
                 host_frame_rate_control(&cap_choice, &cap_custom, &cap_custom_fps, ImGui::GetContentRegionAvail().x);

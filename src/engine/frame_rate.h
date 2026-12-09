@@ -115,3 +115,8 @@ void frame_rate_set_time_scale(float scale);
 // BBHOST_LIMITER_MARGIN_US), how late its sleeps woke, and how long it spun
 // a frame.
 std::string frame_rate_limiter_window();
+
+// The interval the limiter held the last frame to, in microseconds; 0 when it
+// did not wait (uncapped, a loading screen). The presenter paces its presents
+// to it (host/window.cpp, PresentPacer).
+std::int64_t frame_rate_present_interval_us();
