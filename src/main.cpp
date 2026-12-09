@@ -1149,11 +1149,11 @@ void log_to_file_if_asked(int argc, char** argv) {
     GetLocalTime(&t);
     wchar_t name[64];
     std::swprintf(name, 64, L"bbhost-%04u%02u%02u-%02u%02u%02u.log", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-    std::FILE* f = nullptr;
-    if (_wfreopen_s(&f, (dir / name).c_str(), L"w", stderr) != 0 || !f) return;
+    // _wfreopen, not _wfreopen_s: the _s one opens the file unshared, and the
+    // log could not be read while the game ran.
+    if (!_wfreopen((dir / name).c_str(), L"w", stderr)) return;
     std::setvbuf(stderr, nullptr, _IONBF, 0);
-    std::FILE* o = nullptr;
-    _wfreopen_s(&o, (dir / name).c_str(), L"a", stdout);
+    std::FILE* o = _wfreopen((dir / name).c_str(), L"a", stdout);
     SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stderr))));
     if (o) SetStdHandle(STD_OUTPUT_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stdout))));
 #else
