@@ -292,6 +292,10 @@ float host_window_refresh_hz();
 // then reads the primary display's as it started, never SDL's video brought
 // up and down off the window's thread (0 when neither says).
 float host_display_refresh_hz();
+// True once the display's blanks were seen coming further apart than its
+// rate says, with V-Sync on (Windows): it refreshes when frames arrive
+// (FreeSync, G-Sync, VRR). Stays true for the run.
+bool host_display_vrr_seen();
 // The steady-clock time, in nanoseconds, at which the presenting thread last
 // finished a present, and a counter of finished presents. With V-Sync on the
 // present returns on the display's own vblank, which is the phase the flip

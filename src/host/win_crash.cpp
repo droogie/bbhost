@@ -86,7 +86,7 @@ void where_log(std::uint64_t a, const char* what) {
     }
 }
 
-void report(EXCEPTION_POINTERS* ep) {
+void report(EXCEPTION_POINTERS* ep, DWORD tid) {
     const EXCEPTION_RECORD* r = ep->ExceptionRecord;
     const CONTEXT* c = ep->ContextRecord;
     const std::uint64_t pc = c->Rip;
@@ -103,7 +103,7 @@ void report(EXCEPTION_POINTERS* ep) {
     host_log("SIGSEGV pc=0x%llx addr=0x%llx (guest pc 0x%llx) [%s 0x%lx%s, thread %u]",
              static_cast<unsigned long long>(pc), static_cast<unsigned long long>(addr),
              static_cast<unsigned long long>(in_guest(pc) ? guest_pc(legacy_cpu_guest_pc(pc)) : pc), code_name(r->ExceptionCode),
-             static_cast<unsigned long>(r->ExceptionCode), kind, static_cast<unsigned>(GetCurrentThreadId()));
+             static_cast<unsigned long>(r->ExceptionCode), kind, static_cast<unsigned>(tid));
     legacy_cpu_crash_line(pc);
     host_log("  rax=%llx rdi=%llx rsi=%llx rdx=%llx rcx=%llx r8=%llx r13=%llx r15=%llx rsp=%llx rbp=%llx",
              static_cast<unsigned long long>(c->Rax), static_cast<unsigned long long>(c->Rdi),
@@ -184,6 +184,45 @@ void report(EXCEPTION_POINTERS* ep) {
     hle_gnm_dump_recent_writes(0, 48);
 }
 
+// The report is made on a thread of its own, started at launch, while the
+// faulting thread waits: a fault with little of its stack left (an overflow,
+// or deep in a library's frames) ran out of stack inside the report's first
+// line - a second fault in the stack probe, and the first was never said.
+// The waiting thread needs a few hundred bytes. One report at a time; a
+// fault on another thread meanwhile waits its turn.
+HANDLE g_report_go = nullptr, g_report_done = nullptr;
+EXCEPTION_POINTERS* g_report_ep = nullptr;
+DWORD g_report_tid = 0, g_reporter_tid = 0;
+SRWLOCK g_report_lock = SRWLOCK_INIT;
+
+DWORD WINAPI reporter_main(void*) {
+    for (;;) {
+        WaitForSingleObject(g_report_go, INFINITE);
+        if (g_report_ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) {
+            host_log("crash: STACK_OVERFLOW rsp=0x%llx (thread %lu); the report follows",
+                     static_cast<unsigned long long>(g_report_ep->ContextRecord->Rsp), static_cast<unsigned long>(g_report_tid));
+        }
+        report(g_report_ep, g_report_tid);
+        std::fflush(nullptr);
+        SetEvent(g_report_done);
+    }
+}
+
+// Reported on the reporter's thread; on the faulting one when it could not
+// be started.
+void report_elsewhere(EXCEPTION_POINTERS* ep) {
+    if (!g_report_go || GetCurrentThreadId() == g_reporter_tid) {  // (a fault in the reporter itself: it reports on its own stack)
+        report(ep, GetCurrentThreadId());
+        return;
+    }
+    AcquireSRWLockExclusive(&g_report_lock);
+    g_report_ep = ep;
+    g_report_tid = GetCurrentThreadId();
+    SetEvent(g_report_go);
+    WaitForSingleObject(g_report_done, 30000);
+    ReleaseSRWLockExclusive(&g_report_lock);
+}
+
 LONG CALLBACK crash_veh(EXCEPTION_POINTERS* ep) {
     if (!reportable(ep->ExceptionRecord->ExceptionCode)) return EXCEPTION_CONTINUE_SEARCH;
     host_log_force_on();  // a crash is reported with Tooling and logging off too (to wherever stderr goes)
@@ -194,14 +233,7 @@ LONG CALLBACK crash_veh(EXCEPTION_POINTERS* ep) {
                  static_cast<unsigned long long>(ep->ContextRecord->Rip));
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) {
-        // Little stack is left; the one line is what fits.
-        host_log("SIGSEGV pc=0x%llx STACK_OVERFLOW rsp=0x%llx thread %u",
-                 static_cast<unsigned long long>(ep->ContextRecord->Rip),
-                 static_cast<unsigned long long>(ep->ContextRecord->Rsp), static_cast<unsigned>(GetCurrentThreadId()));
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    report(ep);
+    report_elsewhere(ep);  // a stack overflow's too: the reporter has a whole stack
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -212,7 +244,7 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
     // filter before std::terminate would. The vectored handler reports only
     // faults (every thrown exception passes it first), so the report of
     // where it was thrown is made here.
-    if (!reportable(code) && t_reporting++ == 0) report(ep);
+    if (!reportable(code) && t_reporting++ == 0) report(ep, GetCurrentThreadId());
     hle_fs_log_recent_opens();
     host_log("crash: unhandled exception 0x%lx%s at 0x%llx; exiting 139", static_cast<unsigned long>(code),
              code == 0x20474343 ? " (a C++ exception nothing caught)" : "", static_cast<unsigned long long>(ep->ContextRecord->Rip));
@@ -269,6 +301,17 @@ void on_purecall() { end_after("a pure virtual function was called"); }
 void win_crash_install() {
     static PVOID h = AddVectoredExceptionHandler(0, crash_veh);  // last of the vectored handlers
     (void)h;
+    g_report_go = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_report_done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (g_report_go && g_report_done) {
+        if (HANDLE t = CreateThread(nullptr, 1u << 20, reporter_main, nullptr, 0, &g_reporter_tid)) {
+            CloseHandle(t);
+        } else {
+            g_report_go = nullptr;
+        }
+    } else {
+        g_report_go = nullptr;
+    }
     SetUnhandledExceptionFilter(crash_filter);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     std::signal(SIGABRT, on_abort_signal);

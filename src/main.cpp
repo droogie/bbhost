@@ -24,6 +24,7 @@
 #include "hle/fs.h"
 #include "hle/hle.h"
 #include "hle/modules.h"
+#include "host/discord_presence.h"
 #include "host/gpu.h"
 #include "host/options.h"
 #include "host/updater.h"
@@ -52,6 +53,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <cstring>
 #include <cwchar>
@@ -1118,11 +1120,64 @@ void hle_watch_arm_reads(std::uint64_t lo, std::uint64_t hi) {
 void hle_watch_report() {}
 #endif
 
+// --log: the log on, written to logsbhost-<date>-<time>.log beside the
+// exe, as run-bbhost.bat writes it - for a launch that cannot set
+// BBHOST_LOG=1 or redirect the output (a Steam shortcut's launch options).
+// The newest ten logs are kept. Before anything is logged, so the file has
+// every line; stderr and stdout go to the file at the Win32 level too, so
+// the console the log would otherwise open is not made.
+void log_to_file_if_asked(int argc, char** argv) {
+    bool asked = false;
+    for (int i = 1; i < argc; ++i) asked = asked || std::strcmp(argv[i], "--log") == 0;
+    if (!asked) return;
+#if defined(_WIN32)
+    _putenv("BBHOST_LOG=1");
+    wchar_t exe[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    std::filesystem::path dir = std::filesystem::path(exe).parent_path() / L"logs";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    std::vector<std::filesystem::path> old;
+    for (auto it = std::filesystem::directory_iterator(dir, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        const std::wstring name = it->path().filename().wstring();
+        if (name.rfind(L"bbhost-", 0) == 0 && it->path().extension() == L".log") old.push_back(it->path());
+    }
+    std::sort(old.begin(), old.end());  // the date and time in the name: oldest first
+    for (std::size_t k = 0; k + 9 < old.size(); ++k) std::filesystem::remove(old[k], ec);
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    wchar_t name[64];
+    std::swprintf(name, 64, L"bbhost-%04u%02u%02u-%02u%02u%02u.log", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    // _wfreopen, not _wfreopen_s: the _s one opens the file unshared, and the
+    // log could not be read while the game ran.
+    if (!_wfreopen((dir / name).c_str(), L"w", stderr)) return;
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    std::FILE* o = _wfreopen((dir / name).c_str(), L"a", stdout);
+    SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stderr))));
+    if (o) SetStdHandle(STD_OUTPUT_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stdout))));
+#else
+    setenv("BBHOST_LOG", "1", 1);  // the log on stderr, as without --log
+#endif
+}
+
 int main(int argc, char** argv) {
+    log_to_file_if_asked(argc, argv);
 #if defined(_WIN32)
     hle_kernel_reserve_guest_windows();  // before anything else can take those addresses
     write_watch_install();               // the vectored handler for write-protected texture memory
     win_crash_install();                 // the crash report, behind it
+    if (const char* t = std::getenv("BBHOST_TEST_CRASH"); t && std::strcmp(t, "stack") == 0) {
+        // A stack overflow at the start, to see the crash report made with no stack left.
+        struct Deep {
+            static int down(int n) {
+                volatile char pad[4096];
+                pad[0] = static_cast<char>(n);
+                return down(n + 1) + pad[0];
+            }
+        };
+        return Deep::down(0);
+    }
     legacy_cpu_install_handler();        // BMI1/MOVBE left unrewritten, and the int3s of rewritten ones, first in line
     SetConsoleCtrlHandler(on_console_ctrl, TRUE);
     host_log("bbhost %s (%s, Windows x86-64)", BBHOST_VERSION, BBHOST_GIT_REV);
@@ -1428,6 +1483,7 @@ int main(int argc, char** argv) {
         if (!windowed) {
             host_log("running headless");
         } else {
+            discord_presence_start();  // its thread; the setting turns it on (host_options_apply)
             host_options_apply();  // the display settings, now that there is one
         }
     }
@@ -1436,6 +1492,7 @@ int main(int argc, char** argv) {
              static_cast<unsigned long long>(image.entry), kGuestMainStack);
     run_guest_start(reinterpret_cast<GuestStart>(image.entry), stack.data(), windowed);
     host_log("_start returned");
+    discord_presence_stop();
     host_window_stop();
     engine_bind(nullptr);
     unload_elf(&image);

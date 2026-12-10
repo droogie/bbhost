@@ -143,6 +143,8 @@ int host_opt_index(const char* key);
 // Menu text size (menu_text_size) as a factor: 1.0 at 100%, 4.0 at 400%.
 float host_opt_menu_text_scale();
 void host_opt_set_index(const char* key, int index);
+// A setting's note (its tooltip), by the same name; nullptr for an unknown one.
+const char* host_opt_note(const char* key);
 // Menu hue and Menu vibrance (menu_hue, menu_vibrance): degrees round the
 // colour wheel (0 their own blue and violet) and -1 (black and white) to +1.
 void host_opt_menu_colour(float* hue_degrees, float* vibrance);

@@ -361,6 +361,7 @@ void* thread_tramp(void* p) {
         guest_thread_leave(tcb);
     } else {
         // Arrived via hle_pthread_exit. Host FS is installed already.
+        hle_host_stack_abandon();
         b->can_exit = false;
         guest_thread_leave(b->tcb);
     }

@@ -5,6 +5,7 @@
 
 #include "core/config.h"
 
+#include "engine/frame_rate.h"
 #include "engine/graphics_patch.h"
 #include "engine/menu_pointer.h"
 #include "engine/mouse_camera_step.h"
@@ -15,6 +16,7 @@
 #include "host/options.h"
 #include "host/settings.h"
 #include "host/overlay.h"
+#include "host/plugins.h"
 #include "host/perf_meter.h"
 #include "host/present_pass.h"
 #include "host/ingame_menu.h"
@@ -32,6 +34,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
+#include <cstdlib>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -580,11 +584,8 @@ std::vector<VkPresentModeKHR> surface_present_modes(const ExclusivePolicy& polic
 }
 
 // The present mode for the V-Sync setting, from what the surface offers.
-// V-Sync on: MAILBOX (the newest finished frame goes up at the next refresh, no
-// tearing, no queue of frames behind the display), else FIFO_LATEST_READY (the
-// same thing as a FIFO mode: AMD's Windows driver has it and no MAILBOX), else
-// FIFO - where every frame waits its turn, up to two refreshes behind with
-// three images. V-Sync off: IMMEDIATE (shown at once, tearing), else MAILBOX.
+// V-Sync on: FIFO - every frame waits its turn at the display's refresh
+// (see below for why not MAILBOX). V-Sync off: IMMEDIATE (shown at once, tearing), else MAILBOX.
 // FIFO is the only mode a surface must support, so it is what is left.
 // BBHOST_PRESENT_MODE=fifo|mailbox|latest|immediate|relaxed asks for one
 // (FIFO when the surface lacks it); =old is the choice before this one (FIFO
@@ -614,10 +615,16 @@ VkPresentModeKHR choose_present_mode(bool vsync, const std::vector<VkPresentMode
 #endif
         why += "; BBHOST_PRESENT_MODE=" + f;
     } else if (vsync) {
-        want = {VK_PRESENT_MODE_MAILBOX_KHR};
-#if defined(VK_KHR_present_mode_fifo_latest_ready)
-        want.push_back(VK_PRESENT_MODE_FIFO_LATEST_READY_KHR);
-#endif
+        // FIFO (returned below): every frame is shown for whole refreshes, in
+        // order, and the presenter waits for the display - an even cadence at
+        // a frame rate the display divides, and what VRR (G-Sync, FreeSync)
+        // follows. MAILBOX, the choice from 2026-10 to v0.2.35, put up the
+        // newest frame at whichever refresh came next and dropped the rest:
+        // frames from a cadence of their own (the command processor's)
+        // landed on the display's unevenly - the jagged frame-time graph
+        // with V-Sync on - and NVIDIA's driver treats a mailbox swapchain as
+        // its Fast Sync, outside VRR. BBHOST_PRESENT_MODE=mailbox for it.
+        why += "; V-Sync: FIFO";
     } else {
         want = {VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR};
     }
@@ -1060,6 +1067,243 @@ void present_step(const char* what) {
                             std::memory_order_relaxed);
     g_present_step.store(what, std::memory_order_relaxed);
 }
+
+// The presents' own pace (BBHOST_PRESENT_PACE=0: off). The limiter starts
+// each frame on a fixed grid (engine/frame_rate.cpp), but a frame is presented
+// once the GPU has it done, and how long that takes varies frame to frame:
+// the presents - what PresentMon, CapFrameX and RTSS time, and what V-Sync
+// puts on a refresh - wobbled by a millisecond and more around the grid (60
+// at 180 Hz: presents 15-18.5 ms apart, and 3% of the pictures held one
+// refresh long or short). So the presents get a grid of their own at the
+// limiter's interval: a present that comes early waits for its slot (a
+// high-resolution sleep, then a spin for the last millisecond); one a little
+// late goes at once and keeps
+// the grid; one later than half an interval (a hitch) starts it again. Every
+// 60 presents the grid moves: later when 3 or more of them came late (by the
+// latest lateness, so the wobble lands before the slot), earlier when none
+// did and every one waited 1.5 ms or more (half of what they waited past
+// 1 ms: the wait is latency). Off when the limiter does not wait (uncapped,
+// a loading screen).
+const bool g_present_pace = !present_env_off("BBHOST_PRESENT_PACE");
+
+// The display's own refreshes (Windows), for the pacer's lock with V-Sync: a
+// thread waits on each vertical blank of the window's monitor
+// (D3DKMTWaitForVerticalBlankEvent, from gdi32 at run time) and keeps when
+// the last one came and the period between them. Without it (Linux, a failed
+// open) the grid is not locked.
+std::atomic<std::int64_t> g_vblank_us{0};      // steady clock
+std::atomic<std::int64_t> g_vblank_period_ns{0};  // averaged; 0 until measured
+// The blanks seen coming further apart than the display's rate says (8% or
+// more, averaged): a FreeSync, G-Sync or VRR display waiting for frames.
+// Once seen it stays, for the run: V-Sync's On then acts as its Variable -
+// no lock to a refresh that does not come on time, and no frame generation
+// rate held to one that divides the refresh rate (host_display_vrr_seen).
+std::atomic<bool> g_vrr_seen{false};
+std::atomic<bool> g_vblank_started{false};
+void* g_vblank_hwnd = nullptr;
+#if defined(_WIN32)
+struct KmtOpenFromHdc {
+    HDC hdc;
+    UINT adapter;
+    LUID luid;
+    UINT source;
+};
+struct KmtWaitVblank {
+    UINT adapter;
+    UINT device;
+    UINT source;
+};
+struct KmtClose {
+    UINT adapter;
+};
+void vblank_watch() {
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
+    using OpenFn = LONG(APIENTRY*)(KmtOpenFromHdc*);
+    using WaitFn = LONG(APIENTRY*)(const KmtWaitVblank*);
+    using CloseFn = LONG(APIENTRY*)(const KmtClose*);
+    const auto open = gdi ? reinterpret_cast<OpenFn>(reinterpret_cast<void*>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromHdc"))) : nullptr;
+    const auto wait = gdi ? reinterpret_cast<WaitFn>(reinterpret_cast<void*>(GetProcAddress(gdi, "D3DKMTWaitForVerticalBlankEvent"))) : nullptr;
+    const auto close = gdi ? reinterpret_cast<CloseFn>(reinterpret_cast<void*>(GetProcAddress(gdi, "D3DKMTCloseAdapter"))) : nullptr;
+    if (!open || !wait || !close) {
+        host_log("present: no D3DKMT vertical-blank wait; the pacer is not locked to the display");
+        return;
+    }
+    HMONITOR mon = nullptr;
+    KmtOpenFromHdc o{};
+    bool opened = false;
+    std::int64_t last_ns = 0;
+    double period = 0.0;
+    std::uint32_t n = 0, fails = 0;
+    for (;;) {
+        // The window's monitor, looked at again every 256 refreshes (moved).
+        if (!opened || (n & 255) == 0) {
+            HMONITOR now_mon = MonitorFromWindow(static_cast<HWND>(g_vblank_hwnd), MONITOR_DEFAULTTOPRIMARY);
+            if (!opened || now_mon != mon) {
+                if (opened) close(reinterpret_cast<const KmtClose*>(&o.adapter));
+                opened = false;
+                MONITORINFOEXW mi{};
+                mi.cbSize = sizeof(mi);
+                HDC dc = GetMonitorInfoW(now_mon, &mi) ? CreateDCW(mi.szDevice, nullptr, nullptr, nullptr) : nullptr;
+                o = KmtOpenFromHdc{};
+                o.hdc = dc;
+                opened = dc && open(&o) == 0;
+                if (dc) DeleteDC(dc);
+                mon = now_mon;
+                period = 0.0;
+                last_ns = 0;
+                if (!opened) {
+                    host_log("present: the monitor's adapter did not open for its vertical blanks; the pacer is not locked to the display");
+                    g_vblank_period_ns.store(0);
+                    return;
+                }
+            }
+        }
+        KmtWaitVblank w{o.adapter, 0, o.source};
+        if (wait(&w) != 0) {
+            if (++fails > 100) {
+                host_log("present: the vertical-blank wait keeps failing; the pacer is not locked to the display");
+                g_vblank_period_ns.store(0);
+                return;
+            }
+            Sleep(5);
+            continue;
+        }
+        const std::int64_t t = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (last_ns) {
+            const double d = static_cast<double>(t - last_ns);
+            // A missed blank (twice the period or more) is not a period.
+            if (period == 0.0) period = d;
+            else if (d < period * 1.5) period += (d - period) * 0.02;
+            if (++n > 60) g_vblank_period_ns.store(static_cast<std::int64_t>(period), std::memory_order_relaxed);
+            if (n > 120 && (n & 31) == 0 && !g_vrr_seen.load(std::memory_order_relaxed)) {
+                const float hz = host_display_refresh_hz();
+                if (hz >= 30.0f && period > 1e9 / static_cast<double>(hz) * 1.08) {
+                    g_vrr_seen.store(true, std::memory_order_relaxed);
+                    host_log("present: the display's refreshes come %.3f ms apart on average, not every %.3f ms (%.0f Hz): it "
+                             "refreshes when frames arrive (FreeSync, G-Sync or VRR); V-Sync's On acts as Variable from now on",
+                             period / 1e6, 1e3 / static_cast<double>(hz), static_cast<double>(hz));
+                }
+            }
+        }
+        last_ns = t;
+        g_vblank_us.store(t / 1000, std::memory_order_relaxed);
+    }
+}
+#endif
+void vblank_watch_start(void* hwnd) {
+#if defined(_WIN32)
+    if (!hwnd || g_vblank_started.exchange(true)) return;
+    g_vblank_hwnd = hwnd;
+    std::thread([] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        vblank_watch();
+    }).detach();
+#else
+    (void)hwnd;
+#endif
+}
+
+struct PresentPacer {
+    std::int64_t interval_us = 0;
+    std::int64_t slot_us = 0;  // the last present's slot, steady clock; 0: no grid
+    std::uint32_t n = 0, late = 0;
+    std::int64_t late_max_us = 0, early_min_us = 0;
+    // For the log line, since the last one.
+    std::uint64_t held = 0, late_total = 0, regrid = 0, later = 0, earlier = 0, waited_us = 0;
+
+    static std::int64_t now_us() {
+        return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    void window_reset() {
+        n = late = 0;
+        late_max_us = 0;
+        early_min_us = INT64_MAX;
+    }
+    std::uint64_t locked = 0;  // presents put on the display's refresh phase (V-Sync)
+
+    // `vsync`: FIFO, the picture shown at a refresh; `framegen`: AMD's
+    // swapchain presents, and paces its own frames without V-Sync.
+    void pace(bool vsync, bool framegen) {
+        const std::int64_t want = g_present_pace && (vsync || !framegen) ? frame_rate_present_interval_us() : 0;
+        if (want <= 0) {
+            slot_us = 0;
+            return;
+        }
+        std::int64_t now = now_us();
+        if (!slot_us || std::llabs(want - interval_us) > interval_us / 50) {
+            interval_us = want;
+            slot_us = now;
+            window_reset();
+            return;
+        }
+        std::int64_t next = slot_us + interval_us;
+        // With V-Sync, at an interval of whole refreshes: the slot nearest
+        // the grid's that is a fifth of a refresh after a blank, so every
+        // present is in well before the refresh that shows it and the
+        // wobble never carries one across a blank (60 at 180 Hz had 3% of
+        // its pictures one refresh long or short).
+        // Not under frame generation (BBHOST_PRESENT_LOCK_FG=1 to try): AMD's
+        // swapchain presents the generated picture on its own timing after
+        // ours, and locking ours put a third of them a refresh off at 90
+        // shown at 180 Hz, where unlocked it was 7%.
+        static const bool lock_fg = [] {
+            const char* e = std::getenv("BBHOST_PRESENT_LOCK_FG");
+            return e && e[0] == '1';
+        }();
+        if (vsync && !host_settings_ref().vrr && !g_vrr_seen.load(std::memory_order_relaxed) && (lock_fg || !framegen)) {
+            const std::int64_t r_ns = g_vblank_period_ns.load(std::memory_order_relaxed);
+            const std::int64_t vb = g_vblank_us.load(std::memory_order_relaxed);
+            if (r_ns > 0 && vb && now - vb < 100000) {
+                const double r = static_cast<double>(r_ns) / 1000.0;
+                const double k = std::round(static_cast<double>(interval_us) / r);
+                if (k >= 1.0 && std::fabs(static_cast<double>(interval_us) - k * r) < r * 0.02 * k) {
+                    static const double frac = [] {
+                        const char* e = std::getenv("BBHOST_VBLANK_PHASE");
+                        return e && *e ? std::clamp(std::atof(e) / 100.0, 0.0, 0.99) : 0.2;
+                    }();
+                    const double phase0 = static_cast<double>(vb) + r * frac;
+                    const double m = std::round((static_cast<double>(next) - phase0) / r);
+                    next = static_cast<std::int64_t>(phase0 + m * r);
+                    ++locked;
+                }
+            }
+        }
+        if (now > next + interval_us / 2) {
+            slot_us = now;
+            ++regrid;
+            window_reset();
+            return;
+        }
+        if (now >= next) {
+            ++late;
+            ++late_total;
+            late_max_us = std::max(late_max_us, now - next);
+        } else {
+            const std::int64_t early = next - now;
+            early_min_us = std::min(early_min_us, early);
+            if (early > 1500) host_sleep_us(static_cast<std::uint64_t>(early - 1000));
+            while ((now = now_us()) < next) {
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#endif
+            }
+            ++held;
+            waited_us += static_cast<std::uint64_t>(early);
+        }
+        slot_us = next;
+        if (++n < 60) return;
+        if (late >= 3) {
+            slot_us += std::min(late_max_us, interval_us / 4);
+            ++later;
+        } else if (late == 0 && early_min_us != INT64_MAX && early_min_us > 1500) {
+            slot_us -= (early_min_us - 1000) / 2;
+            ++earlier;
+        }
+        window_reset();
+    }
+};
+PresentPacer g_pacer;
 
 // What the presenting thread did over the last 300 presents, for the second
 // `present:` line. Only that thread touches it.
@@ -1522,6 +1766,11 @@ bool vk_present() {
         vkWaitForFences(g_vk.device, 1, &g_vk.fence, VK_TRUE, 1000000000ull);
     }
     const auto t_gpu_done = std::chrono::steady_clock::now();
+    present_step("pacing");
+    if (g_present_pace && (g_vk.mode == VK_PRESENT_MODE_FIFO_KHR || g_vk.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) && g_window)
+        vblank_watch_start(SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    g_pacer.pace(g_vk.mode == VK_PRESENT_MODE_FIFO_KHR || g_vk.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR, framegen_active());
+    const auto t_paced = std::chrono::steady_clock::now();
     // The present itself goes on this thread's own queue, with no lock: it can
     // block - Xvfb copies the image inside it, ~20 ms a frame, and a full FIFO
     // waits for the display - and under the renderer's lock that held the
@@ -1590,6 +1839,38 @@ bool vk_present() {
         ps.latency_max_ns = std::max(ps.latency_max_ns, lat);
         ++ps.latency_n;
     }
+    // A present well past its interval (with the log on; the first 400): where
+    // the time went. The flip's own gap says whether the game handed the frame
+    // over late (its frame or the command processor behind it: the game's
+    // `hitch:` and the `stall:` lines) or it waited here after it came.
+    {
+        static std::chrono::steady_clock::time_point prev_presented{};
+        static std::uint64_t prev_arrived = 0;
+        static int hitches = 0;
+        const std::int64_t want = g_pacer.interval_us ? g_pacer.interval_us : frame_rate_present_interval_us();
+        const auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+            return static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count()) / 1e3;
+        };
+        if (host_tooling() && want > 0 && prev_presented.time_since_epoch().count() && hitches < 400) {
+            const double gap = ms(prev_presented, t_presented);
+            if (gap * 1e3 > static_cast<double>(want + std::max<std::int64_t>(want / 2, 4000)) && gap < 2000.0) {
+                ++hitches;
+                const auto now_ns = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(t_presented.time_since_epoch()).count());
+                const double flip_gap = flip.arrived_ns && prev_arrived && flip.arrived_ns > prev_arrived
+                                            ? static_cast<double>(flip.arrived_ns - prev_arrived) / 1e6 : -1.0;
+                const double held = flip.arrived_ns && now_ns > flip.arrived_ns ? static_cast<double>(now_ns - flip.arrived_ns) / 1e6 : -1.0;
+                host_log("hitch: a present %.1f ms after the last (paced %.1f): its flip came %.1f ms after the last flip and went up "
+                         "%.1f ms after it came; here: display wait %.1f, queued work %.1f, lock %.1f, blit %.1f, queue submit %.1f, "
+                         "GPU %.1f, pacing %.1f, present %.1f ms",
+                         gap, static_cast<double>(want) / 1e3, flip_gap, held, ms(t_enter, t_acquired), ms(t_acquired, t_flushed),
+                         ms(t_flushed, t_locked), ms(t_locked, t_recorded), ms(t_recorded, t_submitted), ms(t_submitted, t_gpu_done),
+                         ms(t_gpu_done, t_paced), ms(t_paced, t_presented));
+            }
+        }
+        prev_presented = t_presented;
+        if (flip.arrived_ns) prev_arrived = flip.arrived_ns;
+    }
     ps.on_arrival += flip.on_arrival;
     ps.cpu_ns += host_thread_cpu_ns() - cpu_enter;
     if (++presents % 300 == 0 && host_tooling()) {
@@ -1621,6 +1902,16 @@ bool vk_present() {
                  static_cast<unsigned long long>(ps.menu_frames), static_cast<double>(ps.gpu_wait_us) / 1e3 / n,
                  static_cast<double>(ps.acquire_wait_us) / 1e3 / n, static_cast<unsigned long long>(ps.own_queue),
                  present_mode_name(g_vk.mode), g_vk.images.size());
+        if (g_pacer.interval_us && (g_pacer.held || g_pacer.late_total || g_pacer.regrid))
+            host_log("present: paced to %.3f ms: %llu waited for their slot (%.2f ms each), %llu a little late, grid restarted %llu, "
+                     "moved later %llu, earlier %llu; %llu on the display's refresh phase (%.3f ms refreshes)",
+                     static_cast<double>(g_pacer.interval_us) / 1e3, static_cast<unsigned long long>(g_pacer.held),
+                     g_pacer.held ? static_cast<double>(g_pacer.waited_us) / 1e3 / static_cast<double>(g_pacer.held) : 0.0,
+                     static_cast<unsigned long long>(g_pacer.late_total), static_cast<unsigned long long>(g_pacer.regrid),
+                     static_cast<unsigned long long>(g_pacer.later), static_cast<unsigned long long>(g_pacer.earlier),
+                     static_cast<unsigned long long>(g_pacer.locked), static_cast<double>(g_vblank_period_ns.load()) / 1e6);
+        g_pacer.locked = 0;
+        g_pacer.held = g_pacer.late_total = g_pacer.regrid = g_pacer.later = g_pacer.earlier = g_pacer.waited_us = 0;
         ps = PresentStats{};
         wait_us = work_us = flush_us = lock_us = blit_us = submit_us = queue_present_us = 0;
         last = now;
@@ -2258,6 +2549,8 @@ std::atomic<bool> g_shell_started{false};
 std::atomic<float> g_desktop_hz_at_start{0.0f};
 }  // namespace
 
+bool host_display_vrr_seen() { return g_vrr_seen.load(std::memory_order_relaxed); }
+
 float host_display_refresh_hz() {
     if (const float hz = host_window_refresh_hz(); hz > 0.0f) return hz;
     // Before the window shell, on the thread that starts it (the frame rate
@@ -2737,6 +3030,19 @@ bool host_window_pump() {
     // The host overlay's contents for this frame. Rebuilt from scratch each
     // pump; when nothing draws, the presenter's path is exactly as it was.
     host_overlay_reset();
+    // The plugins' 2D (plugin API 30's screen_shapes: Quake's crosshair) under
+    // everything else the overlay draws.
+    {
+        float dw = 1920.0f, dh = 1080.0f;
+        {
+            std::lock_guard<std::mutex> ml(g_mouse_mu);
+            if (g_display_w && g_display_h) {
+                dw = static_cast<float>(g_display_w);
+                dh = static_cast<float>(g_display_h);
+            }
+        }
+        plugins_draw_screen_shapes(dw, dh);
+    }
     // The FPS counter, top right, under everything else the overlay draws: the
     // game's frame rate (host_fps_frame_start's average), refreshed three
     // times a second - every frame, it flickers between neighbours and cannot

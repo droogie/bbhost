@@ -228,6 +228,55 @@ bool framegen_wanted() {
     return host_settings().frame_generation && load();
 }
 
+namespace {
+// AMD's pacing of the generated frame (FfxApiSwapchainFramePacingTuning):
+// it shows it the real frames' average interval less `variance *
+// varianceFactor` less `safetyMarginInMs` after the last real one. Ours are
+// AMD's defaults, 0.1 ms and 0.1. 0 and 0 put the generated frame exactly
+// half way - presents as even as frame generation off (sd 0.27 ms against
+// 0.42), a straight line on Kyo's frame graph - but with no head start the
+// GPU had not always finished it by then and it reached the screen late
+// (PresentMon's display spread 2.9 ms against 1.6-2.1); the defaults felt
+// smoother to Kyo in play (2026-12-09), the graph's saw notwithstanding.
+// BBHOST_FG_PACING=<margin ms>,<variance factor>[,<hybrid spin 0/1>].
+// The pacing thread's wait is AMD's spin either way, on any vendor's GPU.
+constexpr float kPacingMarginMs = 0.1f, kPacingVariance = 0.1f;
+struct Pacing {
+    float margin_ms = kPacingMarginMs, variance = kPacingVariance;
+    bool hybrid = false;
+};
+Pacing pacing() {
+    static const Pacing p = [] {
+        Pacing q;
+        if (const char* e = std::getenv("BBHOST_FG_PACING"); e && *e) {
+            int h = 0;
+            const int n = std::sscanf(e, "%f,%f,%d", &q.margin_ms, &q.variance, &h);
+            if (n >= 3) q.hybrid = h != 0;
+            q.margin_ms = std::clamp(q.margin_ms, 0.0f, 5.0f);
+            q.variance = std::clamp(q.variance, 0.0f, 1.0f);
+        }
+        return q;
+    }();
+    return p;
+}
+void set_pacing() {
+    const Pacing p = pacing();
+    FfxApiSwapchainFramePacingTuning t{};
+    t.safetyMarginInMs = p.margin_ms;
+    t.varianceFactor = p.variance;
+    t.allowHybridSpin = p.hybrid;
+    t.hybridSpinTime = 2;
+    t.allowWaitForSingleObjectOnFence = false;
+    ffxConfigureDescFrameGenerationSwapChainKeyValueVK kv{};
+    kv.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_VK;
+    kv.key = FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING;
+    kv.ptr = &t;
+    const ffxReturnCode_t rc = g_configure(&g_swap_ctx, &kv.header);
+    host_log("framegen: AMD's pacing: safety margin %.2f ms, variance factor %.2f, %s%s", p.margin_ms, p.variance,
+             p.hybrid ? "a hybrid spin" : "a spin", rc == FFX_API_RETURN_OK ? "" : " (refused)");
+}
+}  // namespace
+
 bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkSwapchainCreateInfoKHR& sci, VkQueue game_queue,
                                std::uint32_t family, void* const fg_queues[3], VkSwapchainKHR* out) {
     if (!framegen_wanted() || !game_queue || !fg_queues[0] || !fg_queues[1] || !fg_queues[2]) return false;
@@ -257,6 +306,7 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
         g_swap_ctx = nullptr;
         return false;
     }
+    set_pacing();
     // The frame generation context, on the backend of this device.
     ffxCreateBackendVKDesc backend{};
     backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;

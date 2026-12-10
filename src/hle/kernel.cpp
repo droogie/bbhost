@@ -805,6 +805,32 @@ bool hle_kernel_reserve_guest_windows() {
              static_cast<unsigned long long>(kDmemVaBase), static_cast<unsigned long long>(kDmemMaxSize),
              static_cast<unsigned long long>(kGpuDmemBase), ok ? "reserved" : "NOT reserved");
     if (!ok) {
+        // What has them: a DLL injected before main (an overlay - Steam's,
+        // RivaTuner's - or a capture tool) or memory one made, by address.
+        const auto taken = [](std::uint64_t base, std::uint64_t len, const char* what) {
+            int said = 0;
+            for (std::uint64_t at = base; at < base + len && said < 8;) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (!VirtualQuery(reinterpret_cast<void*>(static_cast<std::uintptr_t>(at)), &mbi, sizeof(mbi))) break;
+                const std::uint64_t end = reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
+                if (mbi.State != MEM_FREE) {
+                    char name[MAX_PATH] = "";
+                    if (mbi.Type == MEM_IMAGE)
+                        GetModuleFileNameA(static_cast<HMODULE>(mbi.AllocationBase), name, sizeof(name));
+                    host_log("win-vm: the %s window holds [0x%llx, +0x%llx) %s %s", what,
+                             static_cast<unsigned long long>(reinterpret_cast<std::uint64_t>(mbi.BaseAddress)),
+                             static_cast<unsigned long long>(mbi.RegionSize),
+                             mbi.Type == MEM_IMAGE ? "image" : mbi.Type == MEM_MAPPED ? "mapping" : "memory", name);
+                    ++said;
+                }
+                if (end <= at) break;
+                at = end;
+            }
+        };
+        if (GetEnvironmentVariableA("BBHOST_TEST_RESERVE_FAIL", nullptr, 0) == 0) {
+            taken(kDmemVaBase, kDmemMaxSize, "direct memory's");
+            taken(kGpuDmemBase, 0x100000000ull, "GPU alias");
+        }
         // The windows are fixed addresses, and what took one of them (the
         // heap, a DLL, the stack: bottom-up ASLR places them before main
         // runs) cannot be moved. A fresh process is placed anew, so the run

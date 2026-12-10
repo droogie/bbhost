@@ -25,6 +25,13 @@ struct HostSettings {
     // driver (host/window.cpp); elsewhere it does nothing.
     bool stay_borderless = false;
     bool vsync = true;
+    // V-Sync's Variable (vsync is true with it): the display refreshes when a
+    // frame arrives (FreeSync, G-Sync). Frame generation's shown rate need not
+    // divide the refresh rate, and the presenter does not lock to fixed
+    // refreshes (engine/fg_pace.h, host/window.cpp).
+    bool vrr = false;
+    // Discord Rich Presence (host/discord_presence.h).
+    bool discord_presence = true;
     int frame_cap = 30;   // the game's frame rate (engine/frame_rate.h): 10 to 960; 0 is Display-Limited (the display's rate)
     // The Native frame clock (experimental, off): read once as the game starts
     // (engine/frame_rate.cpp, config_frame_clock; BBHOST_FRAME_CLOCK=0|1 wins).

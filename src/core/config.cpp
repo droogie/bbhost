@@ -641,6 +641,8 @@ bool config_load(int argc, char** argv, HostConfig* out, std::string* error) {
             c.setup_requested = true;
         } else if (a == "--no-setup") {
             c.setup_skip = true;
+        } else if (a == "--log") {
+            // main.cpp's log_to_file_if_asked took it
         } else if (a.rfind("--", 0) == 0) {
             *error = "unknown flag " + a;
             return false;
