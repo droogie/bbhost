@@ -1051,6 +1051,15 @@ struct FlipClock {
     virtual void spin_pause() {}
     // The wait is over (accounting only).
     virtual void wait_done() {}
+    // Whether the frames keep a fixed grid (RealClock, BBHOST_LIMITER_GRID):
+    // a frame that ends on time or a little late is stamped with its
+    // deadline, so the next deadline is that one plus the interval rather
+    // than the wake-up plus the interval. The eboot measures from the wake-up
+    // (replay and compare keep that).
+    virtual bool grid() { return false; }
+    // Whether frame skip and the tearing flag are held off (the
+    // real clock; a replay keeps the eboot's arithmetic).
+    virtual bool live_flags() { return false; }
     virtual ~FlipClock() = default;
 };
 
@@ -1068,6 +1077,19 @@ struct FlipClock {
 // is the second-latest of them plus 200 us, within 0.3-2 ms; it starts at
 // 2 ms and moves after 32 sleeps. BBHOST_LIMITER_MARGIN_US=<n> fixes it
 // (2000 is the old behaviour).
+// The limiter's fixed grid (FlipClock::grid): on by default,
+// BBHOST_LIMITER_GRID=0 measures every frame from its wake-up as before.
+// Counted for the pacing line: frames stamped with their deadline, and the
+// grid started again after a frame that ran a quarter interval past it.
+const bool g_limiter_grid = [] {
+    const char* e = std::getenv("BBHOST_LIMITER_GRID");
+    return !(e && e[0] == '0');
+}();
+std::atomic<std::uint64_t> g_limiter_on_grid{0}, g_limiter_regrid{0};
+// The interval the limiter held this frame to, for the presenter's own pace
+// (frame_rate_present_interval_us); 0 when it did not wait.
+std::atomic<std::int64_t> g_present_interval_us{0};
+
 struct LimiterTuning {
     std::int64_t fixed_us = -1;  // BBHOST_LIMITER_MARGIN_US, -1 for learnt
     std::int64_t late_us[128] = {};
@@ -1129,6 +1151,8 @@ struct RealClock final : FlipClock {
     // A sleep is worth taking down to the margin itself, not only above the
     // eboot's 1 ms: with a margin under 1 ms the remainder would be spun.
     float min_sleep_s() override { return spin_margin_s(); }
+    bool grid() override { return g_limiter_grid; }
+    bool live_flags() override { return true; }
     // The spin pauses between reads.
     void spin_pause() override {
         if (!spun_from_) spun_from_ = slept_until_ ? slept_until_ : now();
@@ -1269,6 +1293,18 @@ void sprj_flipper_update(SprjFlipper* f, FlipClock& clock, float target) {
         f->force_frame_advance = 0;
         f->reset_to_30_fps_pending = 0;
     }
+    // Frame skip and the tearing flag always off, whatever the flip mode set
+    // (the catch-up history counts at +0x268/+0x26c, the flipper's +0x14):
+    // with frame skip on, frames after a late one are shortened to catch up,
+    // bursts the pacing measured as a 2 ms spread on screen against 0.4 off
+    // (2026-12-08); the tearing flag has no say where bbhost's V-Sync
+    // presents. Kyo's skip/tear patch list set the same through the eboot's
+    // switch, which this update stands in for.
+    if (clock.live_flags()) {
+        f->foreground_history_count = 0;
+        f->background_history_count = 0;
+        f->allow_frame_skip = 0;
+    }
     f->previous_frame_microseconds = f->current_frame_microseconds;
     std::int64_t now = clock.now();
     f->current_frame_microseconds = static_cast<std::uint64_t>(now);
@@ -1280,6 +1316,37 @@ void sprj_flipper_update(SprjFlipper* f, FlipClock& clock, float target) {
                                  ? 1.0f
                                  : g_time_scale.load(std::memory_order_relaxed);
     std::int64_t interval_us = seconds_to_us(f->target_frame_seconds / pace_scale);
+    // A game frame that took half its interval more than it had (with the log
+    // on; the first 400): the game's own thread - its update and the GX hooks
+    // it calls - ran long, before any wait here. The presenter's `hitch:`
+    // line (host/window.cpp) says when a frame was held up after this.
+    // Where it went: the thread's time on a core, its waits on other threads,
+    // its sleeps and file reads (host/frame_stats.h, timed while the
+    // bottleneck meter runs); what is left the thread was ready but off a
+    // core (another thread had it) or in a page fault. The flip it ends
+    // finds the frame's samples (BBHOST_SAMPLE=main, host/sampler.h).
+    if (clock.live_flags() && host_tooling() && interval_us > 0) {
+        static int game_hitches = 0;
+        static std::uint64_t last_run = 0, last_wait[3] = {};
+        const std::uint64_t run = host_thread_run_ns();
+        std::uint64_t wait[3];
+        for (int k = 0; k < 3; ++k) wait[k] = main_thread_waited_total_ns(k);
+        const std::int64_t took = now - static_cast<std::int64_t>(f->previous_frame_microseconds);
+        if (!loading_screen_up() && last_run != 0 && took > interval_us + std::max<std::int64_t>(interval_us / 2, 4000) &&
+            took < 2000000 && game_hitches < 400) {
+            ++game_hitches;
+            const auto ms = [](std::uint64_t ns) { return static_cast<double>(ns) / 1e6; };
+            const double on_core = ms(run - last_run), sync = ms(wait[0] - last_wait[0]), sleep = ms(wait[1] - last_wait[1]),
+                         file = ms(wait[2] - last_wait[2]);
+            const double off = static_cast<double>(took) / 1e3 - on_core - sync - sleep - file;
+            host_log("hitch: the game's frame took %.1f ms (its interval %.1f ms) before the limiter, flip %llu: on a core %.1f, "
+                     "waiting on other threads %.1f, sleeping %.1f, files %.1f, off a core %.1f ms",
+                     static_cast<double>(took) / 1e3, static_cast<double>(interval_us) / 1e3,
+                     static_cast<unsigned long long>(hle_video_flip_count()), on_core, sync, sleep, file, off > 0.0 ? off : 0.0);
+        }
+        last_run = run;
+        for (int k = 0; k < 3; ++k) last_wait[k] = wait[k];
+    }
 
     // The last frames that ran behind, up to the foreground count of them:
     // how much time they took together.
@@ -1326,7 +1393,27 @@ void sprj_flipper_update(SprjFlipper* f, FlipClock& clock, float target) {
             remaining = target_s + us_to_float(now - prev) / -1000000.0f;
         }
         clock.wait_done();
+        // The fixed grid: a wake-up later than the deadline by no more than a
+        // quarter of the interval counts as the deadline itself. The next
+        // frame's deadline is then this one plus the interval - the late
+        // wake-up is taken back from the next wait instead of pushing every
+        // later frame back - and the frame's measured time (the game's step
+        // at a converted rate, the FPS average) is the interval, not the
+        // timer's jitter. Later than that (a hitch), the grid starts again at
+        // the wake-up, as the eboot does every frame.
+        if (clock.grid() && interval_us > 0) {
+            const std::int64_t deadline = prev + interval_us;
+            if (now >= deadline && now - deadline <= interval_us / 4) {
+                f->current_frame_microseconds = static_cast<std::uint64_t>(deadline);
+                g_limiter_on_grid.fetch_add(1, std::memory_order_relaxed);
+            } else if (now > deadline) {
+                g_limiter_regrid.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     }
+    if (clock.live_flags())
+        g_present_interval_us.store(no_wait || f->force_no_sleep ? 0 : seconds_to_us(f->target_frame_seconds / pace_scale),
+                                    std::memory_order_relaxed);
     if (f->force_no_sleep) f->frame_behind = 1;
     const std::uint32_t idx = (f->frame_history_index + 1) & 0x1f;
     f->frame_history_index = idx;
@@ -1625,11 +1712,15 @@ float fg_cap_target() {
     const bool generating = t > 0.0f && g_fg_pace.on && fg_generating();
     const bool loading = loading_screen_up();
     const float hz = generating && !loading ? host_display_refresh_hz() : 0.0f;
-    const float cap = fg_pace::cap_s(t, generating, loading, hz);
+    // With variable refresh the display waits for the frame: no refresh to
+    // divide - V-Sync's Variable, or its On on a display seen to do it.
+    const bool vsync = host_settings_ref().vsync && !host_settings_ref().vrr && !host_display_vrr_seen();
+    const float cap = fg_pace::cap_s(t, generating, loading, hz, vsync);
     const bool on = generating && !loading && cap > t;
     if (on && !was)
-        host_log("frame rate: frame generation on: real frames at most %.0f a second, half the display's %.0f Hz (the cap %.0f)",
-                 static_cast<double>(hz / 2.0f), static_cast<double>(hz), static_cast<double>(1.0f / t));
+        host_log("frame rate: frame generation on: real frames at most %.0f a second, %.0f shown at the display's %.0f Hz%s (the cap %.0f)",
+                 static_cast<double>(1.0f / cap), static_cast<double>(2.0f / cap), static_cast<double>(hz),
+                 vsync ? ", a whole number of refreshes each with V-Sync" : "", static_cast<double>(1.0f / t));
     if (!on && was)
         host_log("frame rate: frame generation's half-refresh limit off: %s",
                  loading ? "a loading screen (its frames uncapped, none generated)"
@@ -2821,5 +2912,16 @@ std::string frame_rate_limiter_window() {
                   static_cast<long long>(t.shown_late_p99_us.load(std::memory_order_relaxed)),
                   waits ? static_cast<double>(spin) / 1000.0 / static_cast<double>(waits) : 0.0,
                   static_cast<unsigned long long>(waits));
-    return buf;
+    std::string out = buf;
+    if (g_limiter_grid) {
+        std::snprintf(buf, sizeof(buf), "; on the grid %llu, grid restarted %llu",
+                      static_cast<unsigned long long>(g_limiter_on_grid.exchange(0, std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_limiter_regrid.exchange(0, std::memory_order_relaxed)));
+        out += buf;
+    } else {
+        out += "; no grid (BBHOST_LIMITER_GRID=0)";
+    }
+    return out;
 }
+
+std::int64_t frame_rate_present_interval_us() { return g_present_interval_us.load(std::memory_order_relaxed); }

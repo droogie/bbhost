@@ -6,6 +6,7 @@
 //   pass = "3e/25"      # the scene pass it is drawn ahead of: category/sub-category (BBHOST_SCENE_CATEGORIES=1)
 //   whole_map = true    # every loaded part's lo-hit, not only the part stood on and its neighbours
 //   show_hi_hit = false # the hi-hit (what characters and objects collide with) in place of the lo-hit
+//   show_navmesh = false # the navmesh (where enemies walk) in place of the lo-hit; over show_hi_hit
 //   wall_r = 46  wall_g = 20  wall_b = 108    # the walls' colour, as it comes out on the screen (0-255)
 //   floor_r = 32 floor_g = 56 floor_b = 128   # the floors'
 //   occluder_pass = "3e/04"  # where its depth-only play goes, for occlusion (ahead of the scene's objects)
@@ -64,6 +65,24 @@
 // parts are flagged with 0x20, and its colours are the lo-hit's. Its meshes go
 // through the same draw (sub_13dc900), so they are built once as well.
 //
+// Navmesh. The world's navmesh manager (SprjWorldNvmManager, its singleton
+// at 0x5940208) has a debug draw of its own, from its WORLD NAVMESH MANAGER
+// page (built by 0x222f810): "Draw all navmeshes" (+0x2c90), "Draw the
+// player's navmesh" (+0x2c91) and "Also draw nearby navmeshes" (+0x2c92),
+// read by its update (0x222bc10). With +0x2c90 every loaded part goes to the
+// AI debug drawer (0x59401a0, 0x21d6ea0); without it, each part flagged
+// +0x740 bit 2 (the one stood on, by +0x2c91) and its neighbours (+0x2c92)
+// do (0x22211b0). Either way the drawer is flushed into RendMan's first draw
+// list (0x21d34b0), the one the lo-hit is drawn into, so it is played where
+// the lo-hit is - early, lit, over its own depth. With `show_navmesh` the
+// lo-hit's and the hi-hit's switches are the game's again, no part is
+// flagged for them, and the plugin sets those bytes each frame (`whole_map`:
+// +0x2c90, else +0x2c91 and +0x2c92), clearing them when it is turned off.
+// The navmesh keeps the game's own colours, made for where it is drawn as the
+// lo-hit's are, and is built once into vertex buffers as the lo-hit's meshes
+// are ("The navmesh, built once"; LOHIT_NAV_CACHE=0: the game's own draw, a
+// triangle at a time, for a test).
+//
 // Occlusion. The game culls with occlusion queries: each object's draw
 // (0x2650690) is wrapped in a query (GX Begin 0x2569ec0, End 0x256a070) and
 // drawn the next frame predicated on it. With the map's geometry left out,
@@ -115,7 +134,7 @@ extern "C" BB_PLUGIN_EXPORT const BbPluginInfo bb_plugin_info = {
     BB_PLUGIN_OPT_IN,
     "lohit",
     "Lo-Hit",
-    "0.5.3",
+    "0.6.2",
     "Kyo",
     "The map's lo-hit collision drawn in place of the map, with the effects showing over it.",
 };
@@ -128,6 +147,10 @@ extern "C" BB_PLUGIN_EXPORT const BbOption bb_plugin_options[] = {
      "true"},
     {BB_OPT_BOOL | BB_OPT_LIVE, "show_hi_hit", "Hi-hit",
      "The hi-hit - what characters and objects collide with, in its full detail - in place of the lo-hit.", "false"},
+    {BB_OPT_BOOL | BB_OPT_LIVE, "show_navmesh", "Navmesh",
+     "The navmesh - where enemies can walk - in place of the lo-hit (and of the hi-hit), in the game's own colours. "
+     "Whole map off: the navmesh you stand on and the ones next to it.",
+     "false"},
     {BB_OPT_INT | BB_OPT_LIVE, "ambient", "Ambient light",
      "The light where no lamp or sun reaches (the map's own comes from its lightmaps). 0: black there.", "80",
      0, 100},
@@ -370,6 +393,7 @@ thread_local std::uint64_t t_bind = 0;  // our whole-mesh play: the buffer sub_2
 thread_local int t_pass = 0;            // sub_2590be0's calls in one sub_13673c0: 0 the faces, 1 the edges
 std::atomic<std::uint32_t> g_mesh_gen{0};  // bumped when the colours change: every mesh built again
 std::atomic<std::uint64_t> g_built{0}, g_played{0}, g_tris_played{0}, g_draws{0};
+std::atomic<std::uint64_t> g_nav_built{0}, g_nav_drawn{0};
 
 std::uint32_t seconds_now() {
     using namespace std::chrono;
@@ -609,13 +633,15 @@ int on_mesh_draw(BbHookCtx* ctx, void*) {
     return 1;
 }
 
+void sweep_navs(std::uint32_t now, std::size_t& kept, std::size_t& gone);  // the navmesh's, below (under g_mesh_mu)
+
 // Once a second (the main thread): meshes not played for 10 s go (a part
 // unloaded), buffers let go of 2 s before are released; with LOHIT_DIAG, the counts.
 void sweep_meshes() {
     const std::uint32_t now = seconds_now();
     if (now == g_seconds.load(std::memory_order_relaxed)) return;
     g_seconds.store(now, std::memory_order_relaxed);
-    std::size_t n = 0, buffers = 0, bytes = 0, gone = 0;
+    std::size_t n = 0, buffers = 0, bytes = 0, gone = 0, navs = 0, navs_gone = 0;
     std::vector<std::uint64_t> release;
     {
         std::lock_guard<std::mutex> lock(g_mesh_mu);
@@ -634,6 +660,7 @@ void sweep_meshes() {
             for (const Batch& b : it->second.batches) bytes += b.verts.size();
             ++it;
         }
+        sweep_navs(now, navs, navs_gone);
         for (auto it = g_dead_buffers.begin(); it != g_dead_buffers.end();) {
             if (now - it->second < 2) {
                 ++it;
@@ -651,6 +678,10 @@ void sweep_meshes() {
                  static_cast<unsigned long long>(g_played.exchange(0)),
                  static_cast<unsigned long long>(g_tris_played.exchange(0)),
                  static_cast<unsigned long long>(g_draws.exchange(0)));
+    if (g_diag > 0 && (navs || navs_gone))
+        api->log("lohit diag: navmesh %zu kept, %zu dropped; in the last second %llu built, %llu drawn",
+                 navs, navs_gone, static_cast<unsigned long long>(g_nav_built.exchange(0)),
+                 static_cast<unsigned long long>(g_nav_drawn.exchange(0)));
 }
 
 // ---- The connected parts ----
@@ -661,6 +692,32 @@ constexpr std::uint32_t kMaskOffset = 0x94;  // the mask that says which parts c
 
 std::atomic<bool> g_whole_map{true};  // every part flagged, not only the neighbours
 std::atomic<bool> g_hi{false};        // the hi-hit's flag, not the lo-hit's
+std::atomic<bool> g_nav{false};       // the navmesh in place of both
+
+// ---- The navmesh ----
+
+constexpr std::uint64_t kNvmMan = 0x5940208;  // SprjWorldNvmManager*
+constexpr std::uint32_t kNvmDrawAll = 0x2c90, kNvmDrawMine = 0x2c91, kNvmDrawNear = 0x2c92;
+std::uint64_t g_nvm_slot = 0;
+std::uint64_t g_nvm_set = 0;  // the manager whose switches we last set (0: none)
+
+// The main thread, once a frame: the navmesh manager's draw switches as the
+// options want them; a manager we set and no longer want shown, cleared.
+void nav_switches() {
+    const std::uint64_t man = g_nvm_slot ? at<std::uint64_t>(g_nvm_slot) : 0;
+    const bool on = g_nav.load(std::memory_order_relaxed);
+    if (g_nvm_set && (!on || g_nvm_set != man)) {
+        if (g_nvm_set == man)
+            for (std::uint32_t o : {kNvmDrawAll, kNvmDrawMine, kNvmDrawNear}) put<std::uint8_t>(man + o, 0);
+        g_nvm_set = 0;  // another manager: the old one is gone with its map
+    }
+    if (!on || !man) return;
+    const bool whole = g_whole_map.load(std::memory_order_relaxed);
+    put<std::uint8_t>(man + kNvmDrawAll, whole ? 1 : 0);
+    put<std::uint8_t>(man + kNvmDrawMine, whole ? 0 : 1);
+    put<std::uint8_t>(man + kNvmDrawNear, whole ? 0 : 1);
+    g_nvm_set = man;
+}
 std::uint8_t g_flag_bit = kDrawLo;    // the flag g_flagged were given
 std::uint64_t g_flagged[4096];
 std::size_t g_n_flagged = 0;
@@ -693,14 +750,257 @@ void set_draw(std::uint64_t part, bool on) {
 
 // sub_1c8a150's entry (the main thread): last frame's neighbours unflagged,
 // this frame's flagged (with `whole_map`, every part).
+// ---- The navmesh, built once ----
+//
+// The navmesh viewer (0x21d5960: drawer, ?, the navmesh instance, options -
+// what 0x21d58e0 and the draw-all loop 0x21d6ea0 call for each navmesh)
+// walks the instance's faces every frame, fans each into triangles, tests
+// each against the camera (0x21d9510, the drawer's six planes at +0x20) and
+// adds each one to the draw list on its own (0x135da60: the list's lock, its
+// state flushed, a command of its own), coloured through the list's state
+// (+0x20). Each triangle's command plays as a draw of its own with all its
+// state (0x135fc30 -> 0x13667b0): tens of thousands of draws a frame for a
+// whole map, and Lo-Hit plays the list twice.
+//
+// So, as for the lo-hit: the first time a navmesh is drawn (or when it, or
+// the colours, change) the plugin runs the viewer itself with the planes
+// opened (each (0, 0, 0, -1): every point inside) and its triangle adds
+// caught (0x135da60; its lines and boxes, 0x135d810 / 0x135d8d0, left out),
+// and puts them in one immutable vertex buffer - the vertices the lo-hit's
+// batch draw takes (0x30 bytes: position, colour), the colours as the
+// lo-hit's are for where it is drawn, the normals in the alpha when lit.
+// After that the viewer is skipped, and one command of the plugin's own
+// (0x135e7a0: the callback and a this-adjust, played as callback(buffer))
+// is put in the list each frame, in the lo-hit's state (+0x18 0, +0x1c 1);
+// it draws each navmesh the viewer was asked for that frame from its buffer
+// through sub_13673c0 (renderer: the buffer's +0x38, the identity
+// transform), as the lo-hit's meshes are played: two draws a navmesh at most,
+// nothing built or copied. A frame's navmeshes are kept by the list buffer
+// they were recorded into (the list's two buffers alternate), which is what
+// the command finds when played, on a GX worker, a frame later.
+
+constexpr std::uint64_t kNavPart = 0x21d5960;     // (drawer, ?, navmesh instance, options)
+constexpr std::uint64_t kListTri = 0x135da60;     // (list, three vec4 positions)
+constexpr std::uint64_t kListLine = 0x135d810, kListBox = 0x135d8d0;
+constexpr std::uint64_t kListCommand = 0x135e7a0; // (list buffer, callback, this-adjust)
+constexpr std::size_t kNavKey = 0xb0;  // the instance's head (faces, edges, vertices, transform): changed, built again
+
+using NavPartFn = BB_GUEST_ABI void (*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
+using CommandFn = BB_GUEST_ABI void (*)(std::uint64_t buffer, std::uint64_t fn, std::uint64_t adjust);
+using SelfFn = BB_GUEST_ABI void (*)(std::uint64_t self);
+using LockFn = BB_GUEST_ABI void (*)(std::uint64_t self, std::uint64_t timeout);
+
+NavPartFn g_nav_part = nullptr;
+CommandFn g_list_command = nullptr;
+bool g_nav_cache = false;  // the hooks are in
+
+struct NavMesh {
+    std::uint8_t key[kNavKey];
+    std::uint32_t gen = 0;
+    bool built = false, failed = false;
+    std::uint64_t buffer = 0;
+    std::uint32_t tris = 0;
+    std::uint32_t used = 0;
+};
+struct NavDraw {
+    std::uint64_t buffer;
+    std::uint32_t tris;
+};
+std::unordered_map<std::uint64_t, NavMesh> g_navs;                    // by instance (g_mesh_mu)
+std::unordered_map<std::uint64_t, std::vector<NavDraw>> g_nav_frame;  // by list buffer (g_nav_mu)
+std::mutex g_nav_mu;
+std::atomic<std::uint64_t> g_main_frame{0};  // on_hit_draw's count
+std::uint64_t g_nav_cmd_buffer = 0, g_nav_cmd_frame = ~0ull;
+thread_local std::vector<std::uint8_t>* t_nav_tris = nullptr;  // the viewer run by us: its triangles
+thread_local bool t_nav_ours = false;
+
+std::uint64_t list_buffer(std::uint64_t list) {
+    return at<std::uint64_t>(list + 0x10 + 8 * static_cast<std::int64_t>(at<std::int32_t>(list + 0x20)));
+}
+
+// 0x135da60's entry: in the viewer run by us, the triangle kept, not added.
+int on_list_tri(BbHookCtx* ctx, void*) {
+    std::vector<std::uint8_t>* out = t_nav_tris;
+    if (!out) return 0;
+    const std::uint64_t state = at<std::uint64_t>(list_buffer(ctx->arg[0]) + 0x40);
+    float col[4];
+    std::memcpy(col, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(state + 0x20)), sizeof col);
+    // A corner and the two edges from it (0x21d69c7: v0, v1 - v0, v2 - v0,
+    // the edges' w cleared), not three corners.
+    float t[12];
+    std::memcpy(t, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(ctx->arg[1])), sizeof t);
+    const float corners[3][4] = {{t[0], t[1], t[2], 1.0f},
+                                 {t[0] + t[4], t[1] + t[5], t[2] + t[6], 1.0f},
+                                 {t[0] + t[8], t[1] + t[9], t[2] + t[10], 1.0f}};
+    const std::size_t at0 = out->size();
+    out->resize(at0 + 3 * kVertex);
+    for (int k = 0; k < 3; ++k) {
+        std::uint8_t* v = out->data() + at0 + k * kVertex;
+        std::memcpy(v, corners[k], 0x10);
+        std::memcpy(v + 0x10, col, sizeof col);
+        std::memset(v + 0x20, 0, 0x10);
+    }
+    return 1;
+}
+
+// 0x135d810 / 0x135d8d0's entries: the viewer's lines and boxes left out of the build.
+int on_list_other(BbHookCtx*, void*) { return t_nav_tris ? 1 : 0; }
+
+float linear(float c) {
+    c = std::clamp(c, 0.0f, 1.0f);
+    return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+}
+
+// The colours as the lo-hit's are written for where it is drawn (make_colours).
+void nav_colours(Batch& b) {
+    const bool gbuffer = g_gbuffer_style.load(std::memory_order_relaxed) != 0;
+    for (std::size_t v = 0; v < std::size_t(b.tris) * 3; ++v) {
+        float* c = reinterpret_cast<float*>(b.verts.data() + v * kVertex + 0x10);
+        for (int k = 0; k < 3; ++k) c[k] = !g_early ? c[k] : gbuffer ? linear(c[k]) : 0.72f * linear(c[k]);
+        c[3] = 1.0f;  // opaque, as the lo-hit
+    }
+}
+
+// Built: false when the navmesh is left to the game's viewer.
+bool build_nav(NavMesh& m, const BbHookCtx* ctx) {
+    std::vector<std::uint8_t> tris;
+    const std::uint64_t planes = ctx->arg[0] + 0x20;
+    alignas(16) std::uint8_t saved[0x60];
+    std::memcpy(saved, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(planes)), sizeof saved);
+    static const float kInside[4] = {0.0f, 0.0f, 0.0f, -1.0f};
+    for (int k = 0; k < 6; ++k)
+        std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(planes + 0x10 * k)), kInside, sizeof kInside);
+    t_nav_tris = &tris;
+    t_nav_ours = true;
+    g_nav_part(ctx->arg[0], ctx->arg[1], ctx->arg[2], ctx->arg[3]);
+    t_nav_ours = false;
+    t_nav_tris = nullptr;
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(planes)), saved, sizeof saved);
+    std::vector<Batch> one(1);
+    Batch& b = one[0];
+    b.tris = static_cast<std::uint32_t>(tris.size() / (3 * kVertex));
+    b.verts = std::move(tris);
+    m.built = true;
+    m.tris = b.tris;
+    m.buffer = 0;
+    if (!b.tris) return true;  // nothing to draw
+    nav_colours(b);
+    if (g_gbuffer_style.load(std::memory_order_relaxed)) normal_batch(b);
+    m.buffer = make_buffer(one, b.tris);
+    m.failed = !m.buffer;
+    g_nav_built.fetch_add(1, std::memory_order_relaxed);
+    return !m.failed;
+}
+
+// The plugin's command, played (a GX worker): this frame's navmeshes from their buffers.
+BB_GUEST_ABI void nav_command(std::uint64_t buffer) {
+    std::vector<NavDraw> draws;
+    {
+        std::lock_guard<std::mutex> lock(g_nav_mu);
+        const auto it = g_nav_frame.find(buffer);
+        if (it == g_nav_frame.end()) return;
+        draws = it->second;
+    }
+    const std::uint64_t renderer = at<std::uint64_t>(buffer + 0x38);
+    if (!renderer) return;
+    alignas(16) static const float kIdentity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    static const std::uint8_t kNoVertices[16] = {};
+    t_mesh_ours = true;
+    for (const NavDraw& d : draws) {
+        t_bind = d.buffer;
+        g_batch_draw(renderer, kNoVertices, d.tris, kIdentity);
+    }
+    t_bind = 0;
+    t_mesh_ours = false;
+    g_nav_drawn.fetch_add(draws.size(), std::memory_order_relaxed);
+}
+
+// The navmesh asked for this frame: the frame's command put in the list
+// once (in the lo-hit's state), the navmesh added to what it draws.
+void nav_queue(std::uint64_t list, std::uint64_t buffer, std::uint32_t tris) {
+    const std::uint64_t lb = list_buffer(list);
+    if (!lb) return;
+    const std::uint64_t frame = g_main_frame.load(std::memory_order_relaxed);
+    if (frame != g_nav_cmd_frame || lb != g_nav_cmd_buffer) {
+        {
+            std::lock_guard<std::mutex> lock(g_nav_mu);
+            g_nav_frame[lb].clear();
+        }
+        const std::uint64_t lockobj = list + 0x28;
+        const std::uint64_t lvt = at<std::uint64_t>(lockobj);
+        reinterpret_cast<LockFn>(static_cast<std::uintptr_t>(at<std::uint64_t>(lvt + 0x18)))(lockobj, 0xffffffffull);
+        const std::uint64_t state = at<std::uint64_t>(lb + 0x40);
+        if (at<std::int32_t>(state + 0x18) != 0) {
+            put<std::int32_t>(state + 0x18, 0);
+            put<std::uint8_t>(state + 8, at<std::uint8_t>(state + 8) | 0x4);
+        }
+        if (at<std::int32_t>(state + 0x1c) != 1) {
+            put<std::int32_t>(state + 0x1c, 1);
+            put<std::uint8_t>(state + 8, at<std::uint8_t>(state + 8) | 0x8);
+        }
+        reinterpret_cast<SelfFn>(static_cast<std::uintptr_t>(at<std::uint64_t>(at<std::uint64_t>(list) + 0x28)))(list);
+        g_list_command(lb, reinterpret_cast<std::uint64_t>(&nav_command), 0);
+        reinterpret_cast<SelfFn>(static_cast<std::uintptr_t>(at<std::uint64_t>(lvt + 0x28)))(lockobj);
+        g_nav_cmd_frame = frame;
+        g_nav_cmd_buffer = lb;
+    }
+    std::lock_guard<std::mutex> lock(g_nav_mu);
+    g_nav_frame[lb].push_back({buffer, tris});
+}
+
+// 0x21d5960's entry (the main thread): a navmesh built once, then drawn from its buffer.
+int on_nav_part(BbHookCtx* ctx, void*) {
+    if (t_nav_ours || !g_nav_cache || !g_nav.load(std::memory_order_relaxed)) return 0;
+    const std::uint64_t drawer = ctx->arg[0], inst = ctx->arg[2];
+    if (!drawer || !inst) return 0;
+    const std::uint64_t list = at<std::uint64_t>(drawer + 8);
+    if (!list) return 0;
+    const auto* key = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(inst));
+    const std::uint32_t gen = g_mesh_gen.load(std::memory_order_relaxed);
+    std::uint64_t buffer = 0;
+    std::uint32_t tris = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mesh_mu);
+        NavMesh& m = g_navs[inst];
+        m.used = g_seconds.load(std::memory_order_relaxed);
+        if (!m.built || m.gen != gen || std::memcmp(m.key, key, kNavKey) != 0) {
+            if (m.buffer) g_dead_buffers.emplace_back(m.buffer, m.used);
+            std::memcpy(m.key, key, kNavKey);
+            m.gen = gen;
+            m.failed = false;
+            build_nav(m, ctx);
+        }
+        if (m.failed) return 0;  // the game's own, slow, draw
+        buffer = m.buffer;
+        tris = m.tris;
+    }
+    if (buffer) nav_queue(list, buffer, tris);
+    return 1;
+}
+
+void sweep_navs(std::uint32_t now, std::size_t& kept, std::size_t& gone) {
+    for (auto it = g_navs.begin(); it != g_navs.end();) {
+        if (now - it->second.used > 10) {
+            if (it->second.buffer) g_dead_buffers.emplace_back(it->second.buffer, now);
+            it = g_navs.erase(it);
+            ++gone;
+            continue;
+        }
+        ++kept;
+        ++it;
+    }
+}
+
 int on_hit_draw(BbHookCtx* ctx, void*) {
+    g_main_frame.fetch_add(1, std::memory_order_relaxed);
     const std::uint64_t whm = ctx->arg[0];
     const std::uint64_t standing = whm ? at<std::uint64_t>(whm + 0x2de8) : 0;
     sweep_meshes();
     for (std::size_t i = 0; i < g_n_flagged; ++i) set_draw(g_flagged[i], false);
     g_n_flagged = 0;
     g_flag_bit = g_hi.load(std::memory_order_relaxed) ? kDrawHi : kDrawLo;
-    if (!standing) return 0;
+    nav_switches();
+    if (!standing || g_nav.load(std::memory_order_relaxed)) return 0;
     if (g_diag > 0 && ++g_diag_calls % 120 == 0) {
         int n74 = 0, n94 = 0, cross = 0, total = 0, loaded = 0;
         each_part(whm, [&](std::uint64_t part) {
@@ -754,15 +1054,30 @@ const Site kHiSwitch = {"the hi-hit's switch", 0x1c8a176, 7, false, {0x40, 0x8a,
 // the area is loaded (its return) still asks only for their lo-hit.
 const Site kHiResident = {"the connected parts' hit", 0x1c86d46, 1, false, {0x02}, {0x04}};
 
-void show_hi(bool hi) {
-    if (hi == g_hi.load(std::memory_order_relaxed)) return;
-    const Site& lo = kLoHit[0];
-    if (api->patch(kHiResident.at, hi ? kHiResident.game : kHiResident.ours, hi ? kHiResident.ours : kHiResident.game, 1) != 0)
+// A site to ours (on) or the game's; whether it is now as asked.
+bool set_site(const Site& s, bool on) {
+    std::uint8_t now[8];
+    if (api->read(s.at, now, s.n) != 0) return false;
+    const std::uint8_t* want = on ? s.ours : s.game;
+    if (std::memcmp(now, want, s.n) == 0) return true;
+    return api->patch(s.at, on ? s.game : s.ours, want, s.n) == 0;
+}
+
+// What is shown: the lo-hit, the hi-hit or the navmesh (over the hi-hit).
+// The lo-hit's switch is ours for the lo-hit alone, the hi-hit's and the
+// connected parts' hit for the hi-hit alone; the navmesh has neither.
+bool g_shown_hi = false, g_shown_nav = false;
+void show(bool hi, bool nav) {
+    if (hi == g_shown_hi && nav == g_shown_nav) return;
+    const bool lo_on = !hi && !nav, hi_on = hi && !nav;
+    if (!set_site(kHiResident, hi_on))
         api->log("lohit: 0x1c86d46 is not the residency pick's 2; the connected parts' hi-hit is not loaded");
-    if (api->patch(lo.at, hi ? lo.ours : lo.game, hi ? lo.game : lo.ours, lo.n) != 0 ||
-        api->patch(kHiSwitch.at, hi ? kHiSwitch.game : kHiSwitch.ours, hi ? kHiSwitch.ours : kHiSwitch.game, kHiSwitch.n) != 0)
+    if (!set_site(kLoHit[0], lo_on) || !set_site(kHiSwitch, hi_on))
         api->log("lohit: the switches at 0x1c8a170/0x1c8a176 are not as expected; the %s is not shown", hi ? "hi-hit" : "lo-hit");
-    g_hi.store(hi, std::memory_order_relaxed);
+    g_shown_hi = hi;
+    g_shown_nav = nav;
+    g_hi.store(hi_on, std::memory_order_relaxed);
+    g_nav.store(nav, std::memory_order_relaxed);
 }
 
 // Each site to ours; one already ours (a patch manifest wrote the same) counts as done.
@@ -910,7 +1225,8 @@ bool truthy(const char* v) {
 void on_option(const char* key, const char* value, void*) {
     if (std::strcmp(key, "pass") == 0) set_pass(value);
     else if (std::strcmp(key, "whole_map") == 0) g_whole_map.store(truthy(value), std::memory_order_relaxed);
-    else if (std::strcmp(key, "show_hi_hit") == 0) show_hi(truthy(value));
+    else if (std::strcmp(key, "show_hi_hit") == 0) show(truthy(value), g_shown_nav);
+    else if (std::strcmp(key, "show_navmesh") == 0) show(g_shown_hi, truthy(value));
     else if (const int k = rgb_index(key); k >= 0) {
         if (read_rgb(k, value)) write_colours();
     }
@@ -1006,10 +1322,34 @@ extern "C" BB_PLUGIN_EXPORT int bb_plugin_image(const BbHostApi* host) {
         host->log("lohit: 0x2590be0 is not the batches' draw; the meshes are played a batch at a time");
         g_buffers_on = false;
     }
+    // The navmesh's (see "The navmesh, built once"): push rbp; mov rbp, rsp;
+    // push r15; push r14; push r13; push r12; push rbx; sub rsp, 0x4b8
+    static const std::uint8_t nav_entry[20] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+                                               0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0xb8, 0x04, 0x00, 0x00};
+    // push rbp; mov rbp, rsp; push r15; push r14; push rbx; push rax; mov r14, rsi; mov rbx, rdi
+    static const std::uint8_t list_entry[16] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56,
+                                                0x53, 0x50, 0x49, 0x89, 0xf6, 0x48, 0x89, 0xfb};
+    // push rbp; mov rbp, rsp; push r15; push r14; push r12; push rbx; mov r14, rdx; mov r15, rsi; mov rbx, rdi
+    static const std::uint8_t box_entry[17] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
+                                               0x54, 0x53, 0x49, 0x89, 0xd6, 0x49, 0x89, 0xf7};
+    g_nav_part = reinterpret_cast<NavPartFn>(static_cast<std::uintptr_t>(host->guest_addr(kNavPart)));
+    g_list_command = reinterpret_cast<CommandFn>(static_cast<std::uintptr_t>(host->guest_addr(kListCommand)));
+    if (const char* c = std::getenv("LOHIT_NAV_CACHE"); c && c[0] == '0') {
+        // the game's own navmesh draw, every triangle a draw (a test)
+    } else if (g_cache_on && g_buffers_on && g_nav_part && g_list_command &&
+               host->hook2(kListTri, list_entry, sizeof list_entry, &on_list_tri, nullptr) == 0 &&
+               host->hook2(kListLine, list_entry, sizeof list_entry, &on_list_other, nullptr) == 0 &&
+               host->hook2(kListBox, box_entry, sizeof box_entry, &on_list_other, nullptr) == 0 &&
+               host->hook2(kNavPart, nav_entry, sizeof nav_entry, &on_nav_part, nullptr) == 0) {
+        g_nav_cache = true;
+    } else {
+        host->log("lohit: the navmesh viewer's sites are not as expected; the navmesh is drawn a triangle at a time");
+    }
     if (host->hook2(kHitDraw, hit_draw_entry, sizeof hit_draw_entry, &on_hit_draw, nullptr) != 0)
         host->log("lohit: 0x1c8a150 is not WorldHitMan's debug draw; the connected parts are not drawn");
     write_colours();
-    if (option_on("lohit.show_hi_hit", false)) show_hi(true);
+    g_nvm_slot = host->guest_addr(kNvmMan);
+    show(option_on("lohit.show_hi_hit", false), option_on("lohit.show_navmesh", false));
     if (g_early) {
         if (host->on_frame) host->on_frame(&frame_tick, nullptr);
         const char* c = host->config("lohit.pass");
@@ -1032,7 +1372,8 @@ extern "C" BB_PLUGIN_EXPORT int bb_plugin_image(const BbHostApi* host) {
     host->log("lohit: the lo-hit shown in place of the map (%d of 2 sites), %s (ahead of the scene's %02x/%02x), %s%s; "
               "meshes %s, colours %d,%d,%d / %d,%d,%d",
               shown, g_early ? "under the effects" : "over everything", g_pass >> 6, g_pass & 0x3f,
-              g_whole_map.load() ? "the whole map" : "the part stood on and its neighbours", g_hi.load() ? " (the hi-hit)" : "",
+              g_whole_map.load() ? "the whole map" : "the part stood on and its neighbours",
+              g_nav.load() ? " (the navmesh)" : g_hi.load() ? " (the hi-hit)" : "",
               !g_cache_on ? "built every frame" : g_buffers_on ? "built once into buffers" : "built once", g_rgb[0], g_rgb[1],
               g_rgb[2], g_rgb[3], g_rgb[4], g_rgb[5]);
     host->log("lohit: occlusion %s", !g_can_occlude ? "not available (needs plugin API 17 and the early play)"

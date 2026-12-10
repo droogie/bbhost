@@ -85,6 +85,13 @@ void display_limited() {
     CHECK(fg_pace::cap_s(1.0f / 960.0f, true, false, 144.0f) == 2.0f / 144.0f);  // 960 at 144 Hz: 72 real
     CHECK(fg_pace::cap_s(1.0f / 60.0f, true, false, 32.0f) == 1.0f / 60.0f);  // RDP's 32 Hz: the cap alone
     CHECK(fg_pace::cap_s(1.0f / 60.0f, true, false, 0.0f) == 1.0f / 60.0f);   // headless: the cap alone
+    // V-Sync: the shown rate divides the refresh rate.
+    CHECK(std::fabs(fg_pace::cap_s(1.0f / 60.0f, true, false, 180.0f, true) - 1.0f / 45.0f) < 1e-6f);   // 45 real, 90 shown
+    CHECK(std::fabs(fg_pace::cap_s(1.0f / 60.0f, true, false, 120.0f, true) - 1.0f / 60.0f) < 1e-6f);   // 60 and 120
+    CHECK(std::fabs(fg_pace::cap_s(1.0f / 60.0f, true, false, 119.98f, true) - 2.0f / 119.98f) < 1e-6f);  // a display a hair under 120
+    CHECK(std::fabs(fg_pace::cap_s(1.0f / 60.0f, true, false, 144.0f, true) - 1.0f / 36.0f) < 1e-6f);   // 36 and 72
+    CHECK(std::fabs(fg_pace::cap_s(1.0f / 960.0f, true, false, 180.0f, true) - 1.0f / 90.0f) < 1e-6f);  // uncapped: 90 and 180
+    CHECK(fg_pace::cap_s(1.0f / 60.0f, true, true, 180.0f, true) == 1.0f / 60.0f);                       // a loading screen
 }
 
 void target() {
@@ -244,6 +251,54 @@ void fuzz() {
         }
     }
 }
+// A cap the frames reach, with a streaming hitch now and then (one 45 ms
+// frame in 16, two in a window): the median frame is at the cap, so nothing is
+// held - the mean (17.6 ms) once held a 54 pace the limiter then waited 8 ms on.
+void hitches_hold_nothing() {
+    const float cap = 1.0f / 60.0f;
+    fg_pace::Pace p;
+    Machine m;
+    for (int k = 0; k < 64 * 32; ++k) {
+        m.work_s = k % 16 == 7 ? 0.045 : 0.009;
+        const float t = fg_pace::target_s(cap, p.held_s);
+        const std::uint64_t wait = m.frame(t);
+        fg_pace::note(p, m.now_ns, wait, cap, true, 1, 1.03);
+        CHECK(p.held_s == 0.0f);
+    }
+    // Frames that truly take 20 ms are still held, hitches or not.
+    for (int k = 0; k < 8 * 32; ++k) {
+        m.work_s = k % 16 == 7 ? 0.045 : 0.020;
+        const float t = fg_pace::target_s(cap, p.held_s);
+        const std::uint64_t wait = m.frame(t);
+        fg_pace::note(p, m.now_ns, wait, cap, true, 1, 1.03);
+    }
+    CHECK(p.held_s > 0.020f && p.held_s < 0.0215f);
+}
+// The GPU the limit, not the main thread: the main thread takes 7 ms, the GPU
+// 12.8 (78 a second) and a frame asked faster than that waits on the GPU's
+// backlog in the main thread, not the limiter. Under a 90 cap the held pace
+// settles near 78 and stays within 8% of itself - not 74, 90, 79, 90.
+void gpu_bound_settles() {
+    const float cap = 1.0f / 90.0f;
+    const double gpu = 0.0128, work = 0.007;
+    fg_pace::Pace p;
+    std::uint64_t now = 1000000000ull;
+    float lo = 1.0f, hi = 0.0f;
+    for (int k = 0; k < 200 * 32; ++k) {
+        const double t = fg_pace::target_s(cap, p.held_s);
+        const double interval = std::max(t, gpu);
+        const double wait = t >= gpu ? t - work : 0.0;
+        now += static_cast<std::uint64_t>(interval * 1e9);
+        fg_pace::note(p, now, static_cast<std::uint64_t>(wait * 1e9), cap, true, 1, 1.03);
+        if (k > 40 * 32) {
+            const float e = fg_pace::target_s(cap, p.held_s);
+            lo = std::min(lo, e);
+            hi = std::max(hi, e);
+        }
+    }
+    CHECK(lo >= 0.0128f * 0.97f);  // never asked much faster than the GPU goes
+    CHECK(hi <= lo * 1.08f);       // no swing to the cap and back
+}
 }  // namespace
 
 int main() {
@@ -251,6 +306,8 @@ int main() {
     display_limited();
     target();
     held_pace();
+    hitches_hold_nothing();
+    gpu_bound_settles();
     fuzz();
     if (!g_fail) std::printf("fg_pace_test: ok\n");
     return g_fail ? 1 : 0;

@@ -58,6 +58,12 @@ std::uint8_t* thunk_emit_prologue_stub(std::uint8_t* code, std::uint64_t id, voi
 void* guest_thread_enter();
 // Restores host FS and frees the TLS block.
 void guest_thread_leave(void* tcb);
+// After a longjmp out of an HLE call back onto the thread's own stack
+// (scePthreadExit): the host stack is left, and on Windows the TEB's stack
+// limits are the thread's own again. The trampoline's way out, which would
+// have done it, never ran: a DLL's thread-detach code then probed its stack
+// against the host stack's limits (the Steam overlay's, which crashed).
+void hle_host_stack_abandon();
 
 // Everything here is asm written for SysV registers, or is called from that
 // asm, so each carries GUEST_ABI: a Windows caller must not use the MS

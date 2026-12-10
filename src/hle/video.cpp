@@ -622,11 +622,26 @@ void vblank_tick(std::uint64_t vcount) {
             const int cap = g_fps_cap.load();
             if (cap > 0) {
                 const auto now = std::chrono::steady_clock::now();
-                const auto min_gap = std::chrono::microseconds(1000000 / cap - 1000000 / 120);  // allow a little jitter
+                const auto period = std::chrono::microseconds(1000000 / cap);
+                const auto min_gap = period - std::chrono::microseconds(1000000 / 120);  // allow a little jitter
                 if (p.last_complete.time_since_epoch().count() != 0 && now - p.last_complete < min_gap) {
                     continue;
                 }
-                p.last_complete = now;
+                // On a grid: the completion is stamped with its due time
+                // (the last one's plus the period) while it is no more than a
+                // period late, so a tick that came early or late is made up
+                // at the next one rather than carried into every later gap -
+                // gaps measured from the tick itself alternated long and short
+                // where the display's refresh is not a multiple of the cap.
+                // BBHOST_FLIP_CAP_GRID=0: from the tick, as before.
+                static const bool cap_grid = [] {
+                    const char* e = std::getenv("BBHOST_FLIP_CAP_GRID");
+                    return !(e && e[0] == '0');
+                }();
+                const auto due = p.last_complete + period;
+                p.last_complete = cap_grid && p.last_complete.time_since_epoch().count() != 0 && now - due < period
+                                      ? due
+                                      : now;
             }
             const VideoPort::FlipReq req = p.flip_queue.front();
             p.flip_queue.pop_front();

@@ -3926,9 +3926,58 @@ bool integrated_room(const Candidate& c) { return c.type_rank == 3 && c.local >=
 // Window Capture needs no hook. Decided before any instance is made: the
 // loader reads the variable then. Linux's obs-vkcapture is opt-in already.
 void obs_capture_policy_once();
+// The implicit Vulkan layers - the ones the loader puts into every Vulkan
+// program, overlays and capture tools: their names in the log once, so a
+// player's log says what was in the process (RivaTuner, ReShade, the Steam
+// overlay, OBS...). Steam's fossilize layer records every pipeline a game
+// makes, to compile them ahead for the next launch; Steam turns it on for a
+// game it starts (a library entry or a non-Steam shortcut). bbhost keeps its
+// own pipeline cache, and makes tens of thousands of pipelines with chains
+// the layer does not know; kept out unless video.steam_fossilize = "on"
+// (DISABLE_VK_LAYER_VALVE_steam_fossilize_1, the layer's manifest's switch, and
+// VK_LOADER_LAYERS_DISABLE for a loader that has it). Decided before any
+// instance is made (with OBS's, below): the loader reads the variables then.
+void put_env(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+void implicit_layers_once() {
+    std::uint32_t n = 0;
+    vkEnumerateInstanceLayerProperties(&n, nullptr);
+    std::vector<VkLayerProperties> layers(n);
+    if (n) vkEnumerateInstanceLayerProperties(&n, layers.data());
+    layers.resize(n);
+    std::string names;
+    bool fossilize = false;
+    for (const VkLayerProperties& l : layers) {
+        if (!names.empty()) names += ", ";
+        names += l.layerName;
+        fossilize |= std::strstr(l.layerName, "steam_fossilize") != nullptr;
+    }
+    host_log("gpu: Vulkan layers installed (the implicit ones load into every Vulkan program): %s", names.empty() ? "none" : names.c_str());
+    if (!fossilize) return;
+    std::string mode = config_value("video.steam_fossilize");
+    for (char& ch : mode) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (mode == "on" || mode == "true" || mode == "1") {
+        host_log("gpu: Steam's fossilize layer let in (video.steam_fossilize = \"on\")");
+        return;
+    }
+    put_env("DISABLE_VK_LAYER_VALVE_steam_fossilize_1", "1");
+    std::string off = "*steam_fossilize*";
+    if (const char* e = std::getenv("VK_LOADER_LAYERS_DISABLE"); e && *e) off = std::string(e) + "," + off;
+    put_env("VK_LOADER_LAYERS_DISABLE", off.c_str());
+    host_log("gpu: Steam's fossilize layer kept out (it records every pipeline; bbhost has its own cache); "
+             "video.steam_fossilize = \"on\" lets it in");
+}
 void obs_capture_policy() {
     static std::once_flag once;  // the probe instance and the device's may be made on two threads
-    std::call_once(once, obs_capture_policy_once);
+    std::call_once(once, [] {
+        implicit_layers_once();
+        obs_capture_policy_once();
+    });
 }
 void obs_capture_policy_once() {
 #if defined(_WIN32)

@@ -336,6 +336,17 @@ extern "C" GUEST_ABI void hle_host_stack_leave() {
 }
 #endif
 
+void hle_host_stack_abandon() {
+#if defined(_WIN32)
+    if (t_host_stack_depth > 0) {
+        auto* tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
+        tib->StackBase = t_guest_stack_base;
+        tib->StackLimit = t_guest_stack_limit;
+        t_host_stack_depth = 0;
+    }
+#endif
+}
+
 // The save area of the last HLE call made from guest code on this thread
 // (not a nested one from the host stack): hle_guest_return() reads the
 // guest's return address out of it.

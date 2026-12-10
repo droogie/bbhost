@@ -19,6 +19,11 @@ std::uint64_t host_process_cpu_ms();
 // (CLOCK_THREAD_CPUTIME_ID; on Windows GetThreadTimes, which moves in the
 // scheduler's ticks - sum it over many frames, not one).
 std::uint64_t host_thread_cpu_ns();
+// The calling thread's time on a core, fine enough for one frame: on Windows
+// its cycle count (QueryThreadCycleTime) at the TSC's rate, measured against
+// the performance counter from the first call (0 for the first 100 ms); on
+// Linux host_thread_cpu_ns.
+std::uint64_t host_thread_run_ns();
 // The calling thread's CPU-time clock (0: none), whose time any thread then reads
 // with host_thread_cpu_ns_of (0 on failure): a thread watched from another, once
 // a window rather than at its every step.

@@ -1486,6 +1486,68 @@ bool defer_upload_locked(Surface& sf, const std::uint8_t* src) {
     return true;
 }
 
+// A texture made over a drawn render target's memory - the same base, size
+// and format, one level and layer: its pixels are in the target's image, not
+// in the guest memory underneath (nothing is written back), so an upload
+// reads what was there before the target was drawn - the black or stale
+// textures after a resolution change, a reload or a resource made again over
+// the same memory (the "STALE?" lines; an RTX 3060 at 3440x1440 logged 21 in
+// two flips). Such a texture is seeded by a copy of the target's image on
+// the GPU instead, and counts as GPU-written from then on (its memory is not
+// what it holds). BBHOST_SEED_FROM_TARGET=0: uploaded from memory as before.
+VkFormat unorm_sibling(VkFormat f);
+void surface_written(Surface& sf);
+std::atomic<std::uint64_t> g_seeded_from_target{0};
+bool seed_from_target_locked(Surface& sf, bool first) {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_SEED_FROM_TARGET");
+        return !(e && e[0] == '0');
+    }();
+    if (!on || !sf.image || !sf.total_src || sf.drop || sf.block != 1 || sf.levels.size() != 1 || sf.layers != 1 || sf.depth != 1)
+        return false;
+    const RtImage* found = rt_overlapping_locked(sf.base, sf.total_src);
+    if (!found || found->depth || !found->image || found->base != sf.base || found->width != sf.width || found->height != sf.height)
+        return false;
+    if (found->format != sf.format && unorm_sibling(found->format) != sf.format) return false;
+    RtImage& r = const_cast<RtImage&>(*found);  // g_rts' own entry, under g.mu
+    begin_recording_locked();
+    render_end_pass_locked();
+    if (r.view_clear) view_clear_apply_locked(r, kVcwCopy);  // owed clears first
+    rt_set_layout_locked(r, VK_IMAGE_LAYOUT_GENERAL);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    ib.oldLayout = first ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
+    ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib.image = sf.image;
+    ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+    ib.srcAccessMask = first ? 0 : VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 1, &ib);
+    VkImageCopy c{};
+    c.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    c.dstSubresource = c.srcSubresource;
+    c.extent = {sf.width, sf.height, 1};
+    vkCmdCopyImage(g_cmd(), r.image, VK_IMAGE_LAYOUT_GENERAL, sf.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    sf.content_hash = content_hash_of(sf.base, sf.total_src);
+    sf.exact_hash = content_hash_of(sf.base, sf.total_src, true);
+    sf.gpu_written = true;
+    surface_written(sf);
+    uploaded(sf);
+    const std::uint64_t n = g_seeded_from_target.fetch_add(1, std::memory_order_relaxed);
+    if (n < 8 || (n & (n - 1)) == 0)
+        host_log("texture: 0x%llx %ux%u vkformat %d seeded from the render target drawn there, not its stale memory (%llu so far; "
+                 "BBHOST_SEED_FROM_TARGET=0 uploads it)",
+                 static_cast<unsigned long long>(sf.base), sf.width, sf.height, static_cast<int>(sf.format),
+                 static_cast<unsigned long long>(n + 1));
+    return true;
+}
+
 bool upload_surface(Surface& sf, VkImageAspectFlags aspect, bool first, bool deferrable = false) {
     // An earlier upload still being prepared fills its own staging span (the
     // submission waits for it); its hashes are superseded by this one's.
@@ -1503,6 +1565,7 @@ bool upload_surface(Surface& sf, VkImageAspectFlags aspect, bool first, bool def
                   sf.height, static_cast<int>(sf.format), sf.levels.size(), first ? " (new)" : "",
                   sf.gpu_written ? " OVER GPU-WRITTEN" : "");
     }
+    if (aspect == VK_IMAGE_ASPECT_COLOR_BIT && seed_from_target_locked(sf, undefined)) return true;
     check_stale_upload(sf);
     // Watch before reading: a write after this faults and marks the surface,
     // and one before it is in what is read below (core/write_watch.h).

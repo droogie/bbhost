@@ -184,6 +184,7 @@ add_executable(bbhost
   src/host/framegen.cpp
   src/host/options.cpp
   src/host/updater.cpp
+  src/host/discord_presence.cpp
   src/host/update_verify.cpp
   src/host/bindings.cpp
   src/host/audio.cpp

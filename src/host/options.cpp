@@ -1,6 +1,7 @@
 #include "host/options.h"
 #include "host/updater.h"
 #include "host/settings.h"
+#include "host/discord_presence.h"
 #include "host/settings_store.h"
 
 #include "host/bindings.h"
@@ -167,6 +168,7 @@ enum SettingId {
     kMenuHue,
     kMenuVibrance,
     kTextScale,
+    kDiscordPresence,
     kSettingCount,
 };
 
@@ -224,8 +226,17 @@ Setting g_set[kSettingCount] = {
      "picture freezes for a few seconds while the game keeps running, for example while another window has focus. AMD "
      "cards: leave it off unless you need it - it may make the game draw hidden objects too, which lowers the frame "
      "rate.", false},
-    {"vsync", "V-Sync", {"Off", "On"}, 1,
-     "Off presents as soon as a frame is ready, and can tear.", false},
+    // Variable (host/settings.h vrr): V-Sync on a display that refreshes when
+    // a frame arrives. Read every frame by frame generation's pace
+    // (engine/frame_rate.cpp) and the presenter's (host/window.cpp). A file
+    // from before Variable was a choice here keeps vsync = "On" with vrr = "On"
+    // beside it, and reads as Variable (host_options_load).
+    {"vsync", "V-Sync", {"Off", "On", "Variable"}, 1,
+     "Off presents as soon as a frame is ready, and can tear. On waits for the display's refresh; with frame generation "
+     "the shown rate is one that divides the refresh rate (60 a second at 180 Hz shows 90). Variable: for a FreeSync, "
+     "G-Sync or VRR display - frames go up as they are ready and the display follows them, so frame generation shows "
+     "twice your frame rate (60 becomes 120). On also acts as Variable once the display is seen following the frames. "
+     "Keep the frame rate below the display's refresh rate.", false},
     // The game's own pace (engine/frame_rate.h), the same eleven the game's
     // Frame Rate pick list offers (engine/option_menu.cpp). The key is the old
     // Frame cap's, so a file keeps its 30 or 60; a file older than version 3
@@ -689,6 +700,9 @@ Setting g_set[kSettingCount] = {
      "The size of the game's own text. 100% is the game's own; smaller looks better at high resolutions. A menu "
      "takes the new size when it is opened again; the HUD after the next loading screen or a return to the title.",
      false},
+    {"discord_presence", "Discord Rich Presence", {"Off", "On"}, 1,
+     "Shows your area, boss fight, level and deaths on your Discord profile. Needs the Discord app running on this PC.",
+     false},
 };
 
 // The in-game menu's pages, one a header, in the setup window's order: Game
@@ -791,6 +805,7 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kFullPhantomHp},
     {Row::Option, nullptr, kAutoReplenish},
     {Row::Header, "SETTINGS"},
+    {Row::Option, nullptr, kDiscordPresence},
     {Row::Option, nullptr, kMenuTextSize},
     {Row::Option, nullptr, kMenuHue},
     {Row::Option, nullptr, kMenuVibrance},
@@ -1413,6 +1428,9 @@ void apply(int id) {
             break;  // the menus read them every frame (host_opt_menu_text_scale, host_opt_menu_colour)
         case kTextScale:
             break;  // the settings object carries it (engine/graphics_patch.cpp)
+        case kDiscordPresence:
+            discord_presence_set(s.index != 0);
+            break;
         default: break;
     }
 }
@@ -1490,7 +1508,8 @@ void rebuild_settings() {
     HostSettings h;
     h.fullscreen = index_of(kWindowMode) != 0;  // Borderless or Fullscreen
     h.stay_borderless = on_of(kStayBorderless);
-    h.vsync = on_of(kVsync);
+    h.vsync = on_of(kVsync);  // On or Variable
+    h.vrr = index_of(kVsync) == 2;
     h.frame_cap = frame_rate_now();
     h.frame_clock = on_of(kFrameClock);
     h.effect_timing = kEffectTimingValues[std::clamp(index_of(kEffectTiming), 0, kEffectTimingCount - 1)];
@@ -1584,6 +1603,7 @@ void rebuild_settings() {
     h.skill_issue = on_of(kSkillIssue);
     h.full_phantom_hp = on_of(kFullPhantomHp);
     h.auto_replenish = on_of(kAutoReplenish);
+    h.discord_presence = on_of(kDiscordPresence);
     settings_store().publish(h);
 }
 
@@ -1729,7 +1749,8 @@ void host_options_load() {
         std::string acct_name, acct_token;
         int file_version = 1;
         std::string frame_cap_val;
-        std::string window_mode_val;  // its label as saved (Fullscreen was Borderless before version 7)
+        std::string window_mode_val;
+        bool vrr_on = false;  // the old vrr key's On (V-Sync's Variable now)  // its label as saved (Fullscreen was Borderless before version 7)
         while (std::fgets(line, sizeof(line), f)) {
             if (line[0] == '[') {
                 keys = std::strncmp(line, "[keys]", 6) == 0;
@@ -1785,6 +1806,12 @@ void host_options_load() {
             if (key == "frame_cap") frame_cap_val = val;
             if (key == "text_scale") text_scale_saved = true;
             if (key == "window_mode") window_mode_val = val;
+            // Variable refresh rate was a setting of its own beside V-Sync
+            // until 2026-12-09: its On with V-Sync's On is V-Sync's Variable.
+            if (key == "vrr") {
+                vrr_on = val == "On";
+                continue;
+            }
             // HD motion blur quality's were Quarter, Half and Full until 2026-11-05.
             if (key == "hd_motion_blur_res") val = val == "Quarter" ? "Low" : val == "Half" ? "Medium" : val == "Full" ? "High" : val;
             // Texture quality's entries were 1.0x, 0.5x and 0.25x until 2026-11-05.
@@ -1829,6 +1856,11 @@ void host_options_load() {
         // Before version 6 the 0-10 sliders were eleven steps: a saved value is
         // the same place on today's 0-100 (Field of view's percents read as
         // they are).
+        if (vrr_on && g_set[kVsync].index == 1) {
+            g_set[kVsync].index = 2;
+            g_dirty = true;
+            host_log("options: V-Sync On with Variable refresh rate On reads as V-Sync Variable");
+        }
         if (file_version < 6) {
             for (const int id : {kBloom, kSaturation, kFog, kAoStrength, kCameraDistance, kCameraHeight, kMouseSens}) {
                 if (g_saved[static_cast<std::size_t>(id)]) g_set[id].index = std::min(g_set[id].index, 10) * 10;
@@ -3052,6 +3084,13 @@ int host_opt_index(const char* key) {
         if (std::strcmp(key, g_set[id].key) == 0) return g_set[id].index;
     }
     return -1;
+}
+
+const char* host_opt_note(const char* key) {
+    for (int id = 0; key && id < kSettingCount; ++id) {
+        if (std::strcmp(key, g_set[id].key) == 0) return g_set[id].note;
+    }
+    return nullptr;
 }
 
 void host_opt_set_index(const char* key, int index) {
