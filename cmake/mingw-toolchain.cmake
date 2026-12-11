@@ -22,10 +22,15 @@ set(CMAKE_RC_COMPILER llvm-windres)
 set(CMAKE_RC_COMPILER_INIT llvm-windres)
 set(CMAKE_SYSROOT ${MINGW_SYSROOT})
 
+if(EXISTS "${MINGW_GCC_DIR}/include/c++/ios")
+  set(MINGW_CXX_INCLUDE_ROOT "${MINGW_GCC_DIR}/include/c++")
+else()
+  set(MINGW_CXX_INCLUDE_ROOT "${MINGW_SYSROOT}/include/c++/${MINGW_GCC_VERSION}")
+endif()
 set(MINGW_CXX_INCLUDES
-  "-isystem ${MINGW_SYSROOT}/include/c++/${MINGW_GCC_VERSION} -isystem ${MINGW_SYSROOT}/include/c++/${MINGW_GCC_VERSION}/${MINGW_TRIPLE}")
+  "-isystem ${MINGW_CXX_INCLUDE_ROOT} -isystem ${MINGW_CXX_INCLUDE_ROOT}/${MINGW_TRIPLE}")
 # -Wno-invalid-constexpr: a libstdc++ header artifact under Clang.
-set(CMAKE_CXX_FLAGS_INIT "${MINGW_CXX_INCLUDES} -Wno-invalid-constexpr")
+set(CMAKE_CXX_FLAGS_INIT "${MINGW_CXX_INCLUDES} -Wno-invalid-constexpr -femulated-tls")
 set(CMAKE_EXE_LINKER_FLAGS_INIT
   "-fuse-ld=lld -L${MINGW_GCC_DIR} -static -static-libstdc++ -static-libgcc")
 set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld -L${MINGW_GCC_DIR} -static-libstdc++ -static-libgcc")
