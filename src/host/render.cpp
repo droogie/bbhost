@@ -6692,6 +6692,36 @@ void pair_samplers(GfxPipeline& pl) {
     }
 }
 
+// Which graphics pipelines the driver builds with its optimizer off: 0 none,
+// 1 the GPU particles' (the geometry-shader draws, as one vertex stage or
+// not), 2 every whole pipeline.
+//
+// By default 1 on GCN under AMD's own driver (a device whose only subgroup
+// size is 64; the proprietary driver or AMDVLK), else 0. On an RX 580 under
+// AMD's 26.5.2 the optimized particle pipelines drew the rain as streaks
+// across the screen and the Hunter's Dream's glow as a yellow-green wash over
+// it; 22.20.27.09 drew them right. With the optimizer off for those pipelines
+// alone they drew right, at the same GPU time in the world; the particles with
+// their geometry shader drew right too. Nothing else tried changed them (the
+// legacy multiply's form, the particle twins, the compute pipelines' builds,
+// GDS counting, the rings and the constant buffers' homes).
+//
+// BBHOST_GFX_UNOPTIMIZED: =0 off, =particles the particles', =1 every one.
+static int gfx_unoptimized_mode() {
+    static const int mode = [] {
+        const char* e = std::getenv("BBHOST_GFX_UNOPTIMIZED");
+        const bool gcn_amd = (g.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY || g.driver_id == VK_DRIVER_ID_AMD_OPEN_SOURCE) && g.subgroup_min == 64 &&
+                             g.subgroup_max == 64;
+        const int m = e && *e ? (e[0] == '0' ? 0 : std::strcmp(e, "particles") == 0 ? 1 : 2) : gcn_amd ? 1 : 0;
+        if (m)
+            host_log("render: graphics pipelines built with the driver's optimizer off: %s (%s; BBHOST_GFX_UNOPTIMIZED=0 turns it off)",
+                     m == 1 ? "the GPU particles'" : "every one",
+                     e && *e ? "BBHOST_GFX_UNOPTIMIZED" : "GCN under AMD's driver, whose optimizer draws the particles as streaks");
+        return m;
+    }();
+    return mode;
+}
+
 // ---- GPU particles as one vertex stage (BBHOST_GX_PARTICLES, gcn/gs_vertex.h) ----
 // A lift's own words: the stage's module may be DXC's (BBHOST_HLSL).
 std::vector<std::uint32_t> lift_words_of(const ShaderStage& st) {
@@ -11509,6 +11539,11 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     gpci.pColorBlendState = &cb;
     gpci.pDynamicState = &dsi;
     gpci.layout = pl.layout ? pl.layout : g.gfx_pipe_layout;
+    // BBHOST_GFX_UNOPTIMIZED (a diagnostic for a driver's shader compiler):
+    // =1 builds every whole pipeline with the driver's optimizer off,
+    // =particles only the GPU particles' (a geometry-shader draw). For GCN
+    // cards whose newer AMD drivers draw streaks across the screen.
+    if (gfx_unoptimized_mode() == 2 || (gfx_unoptimized_mode() == 1 && pl.gs_native)) gpci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     const auto t0 = std::chrono::steady_clock::now();
     // A whole pipeline, without libraries: the driver compiles every stage.
     const auto create_whole = [&] {
