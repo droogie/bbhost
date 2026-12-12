@@ -51,6 +51,7 @@
 #include "host/gxvk_table.h"
 #include "host/gx_tables_ring.h"
 #include "host/draw_capture.h"
+#include "host/nativeplus.h"
 #include "host/shaders/particleargs.spv.h"
 #include "host/shaders/gbuffer_flat_frag.spv.h"
 #include "gcn/container.h"
@@ -444,6 +445,13 @@ struct GfxPipeline {
     bool lean = false;         // translated without the page-table fallback (cb_no_fallback)
     bool layout_only = false;  // a fallback pipeline whose stages are its no-fallback ones, until a draw creates it
     bool library = false;      // linked from pipeline libraries: cull, front face, depth and stencil state are set per draw
+    // Native+ HDR (host/nativeplus.h): what its pixel shader is to Native+ - a composite variant,
+    // whose HDR draw (np_delta, the fragment stage np_stage on the same layout, vertex stage and
+    // state, its own blend) follows each of its draws; a pass replaced in `ps`; the glow's addition.
+    nativeplus::Pass np_pass = nativeplus::Pass::None;
+    nativeplus::Stage np_stage;
+    VkPipeline np_delta = VK_NULL_HANDLE;
+    bool np_scaled_glow = false;  // the glow's addition, its source factor the blend constant
     bool vs_formats_from_params = false;  // the vertex shader reads its vertex formats from its params (step 6c); captures record it
     // The pixel shader's TranslateOptions::ps_clip_discard (ps_clip_discard_count),
     // which also gives the vertex shader its clip varying; captures record it.
@@ -2789,9 +2797,14 @@ RtImage* target_image(int slot, std::uint64_t base, VkFormat format, std::uint32
     } else {
         ++g_extent_guessed;
     }
+    // Native+ HDR: a target of the 16-bit chain is made RGBA16F, its game's 8-bit format kept as
+    // what its memory holds (RtImage::guest). The memo keeps the format asked for.
+    const VkFormat asked = format;
+    if (!depth && nativeplus::on()) format = nativeplus::chain_format(base, w, h, format);
     RtImage* rt = rt_image(base, format, w, h, depth, layers, slice_bytes, res_gen);
+    if (rt && format != asked) rt->guest = asked;
     const std::uint32_t registered = use_extent && g_view_extents == 1 && !asked_extent ? extent : 0;
-    m = Memo{g_rt_gen, base, slice_bytes, format, padded_w, padded_h, scissor_right, scissor_bottom, layers, asked_extent, res_gen,
+    m = Memo{g_rt_gen, base, slice_bytes, asked, padded_w, padded_h, scissor_right, scissor_bottom, layers, asked_extent, res_gen,
              registered, from_yebis, rt};
     return rt;
 }
@@ -6074,6 +6087,8 @@ bool take_prebuilt(GfxPipeline& pl, std::uint64_t key) {
     pl.pipeline = pre->pipeline;
     pl.library = pre->library;
     pl.generic = pre->generic;
+    pl.np_delta = pre->np_delta;  // Native+: the composite's HDR draw, built with it at the start
+    pl.np_scaled_glow = pre->np_scaled_glow;
     std::memcpy(pl.spec_w3, pre->spec_w3, sizeof(pl.spec_w3));
     std::memcpy(pl.spec_stride, pre->spec_stride, sizeof(pl.spec_stride));
     std::memcpy(pl.spec_w3_mask, pre->spec_w3_mask, sizeof(pl.spec_w3_mask));
@@ -7742,6 +7757,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
             if (!t_pipeline_worker) g_pl_module_us.fetch_add(pl_us_since(t_stage), std::memory_order_relaxed);
             if (ps_cacheable) cache_stage(ps_key, pl.ps.meta(), pl.ps.module, pl.ps.lifted);
         }
+
         // A G-buffer draw (DrawState::host_gbuffer): the host's shader with the
         // draw's own bindings, which it leaves unread - the descriptor sets as
         // the draw's shader has them.
@@ -7754,6 +7770,29 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
             if (!make_module(pl.ps.meta().spirv, pl.ps.module)) return fail("G-buffer PS module");
             pl.ps_key = fnv1a(&s.gbuffer_slots, sizeof(s.gbuffer_slots), pl.ps_key);
             pl.ps_key = fnv1a(&s.gbuffer_ambient, sizeof(s.gbuffer_ambient), fnv1a(g_gbuffer_spec.data(), sizeof(g_gbuffer_spec), fnv1a(&kGbufferSalt, sizeof(kGbufferSalt), pl.ps_key)));
+        }
+// Native+ HDR (host/nativeplus.h): the composite's HDR draw is built on its stage's
+        // interface; the color table, display copy and glow source are Native+'s own shaders in its
+        // place, with the same bindings (so the same set layouts). The stage cache keeps the game's.
+        pl.np_pass = nativeplus::Pass::None;
+        pl.np_stage = {};
+        pl.np_delta = VK_NULL_HANDLE;
+        if (nativeplus::on()) {
+            const std::uint32_t ps_hash = nativeplus::hash_of_name(ps_name);
+            const std::uint32_t cb_set = cb_push_on() ? 2u : 1u;
+            pl.np_pass = nativeplus::pass_of(ps_hash);
+            if (pl.np_pass == nativeplus::Pass::Composite) {
+                pl.np_stage = nativeplus::composite_stage(ps_hash, pl.ps.meta(), cb_set);
+            } else if (pl.np_pass == nativeplus::Pass::ColorGrading || pl.np_pass == nativeplus::Pass::DisplayCopy ||
+                       pl.np_pass == nativeplus::Pass::GlowSource) {
+                const nativeplus::Stage st = nativeplus::replacement_stage(pl.np_pass, ps_hash, pl.ps.meta(), cb_set);
+                if (st.module) {
+                    pl.ps.shared = st.meta;
+                    pl.ps.own = gcn::TranslateResult{};
+                    pl.ps.lifted = false;  // not a lift: the HLSL path's swaps leave it alone
+                    pl.ps.module = st.module;
+                }
+            }
         }
     }
     // Vertex shader (+ fetch shader)
@@ -11279,6 +11318,43 @@ bool link_gfx_pipeline(GfxPipeline& pl, const GfxFixedState& f, const VertexInpu
     g_libs.link_us.fetch_add(pl_us_since(t0), std::memory_order_relaxed);
     g_libs.links.fetch_add(1, std::memory_order_relaxed);
     pl.library = ok;
+    // Native+: the composite's HDR draw, linked from the same vertex input and pre-rasterization
+    // libraries (the same dynamic state), its fragment stage and its additive blend.
+    if (ok && pl.np_stage.module && !pl.np_delta) {
+        if (f.color_formats.size() != 1 || f.depth_format != VK_FORMAT_UNDEFINED || f.stencil_format != VK_FORMAT_UNDEFINED) {
+            host_log("Native+: pipeline %s: not one colour target alone; no HDR draw", pl.name.c_str());
+        } else {
+            const VkPipeline dfs = fragment_library(*pl.np_stage.meta, pl.np_stage.module, pl.set_layouts[1], pl.layout);
+            const VkPipelineColorBlendAttachmentState delta = nativeplus::delta_blend();
+            const VkPipeline dfo = pipeline_library(kLibOutput, fnv1a(&delta, sizeof(delta), formats_key ^ 0x4e50000000000000ull), "fragment output", 0, [&] {
+                VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+                cb.attachmentCount = 1;
+                cb.pAttachments = &delta;
+                const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+                VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+                dsi.dynamicStateCount = 1;
+                dsi.pDynamicStates = dyn;
+                VkGraphicsPipelineCreateInfo dpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+                dpci.pColorBlendState = &cb;
+                dpci.pMultisampleState = &ms;
+                dpci.pDynamicState = &dsi;
+                return create_library(dpci, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT, &ri);
+            });
+            if (dfs && dfo) {
+                const VkPipeline dlibs[4] = {vi, pr, dfs, dfo};
+                VkPipelineLibraryCreateInfoKHR dlci{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
+                dlci.libraryCount = 4;
+                dlci.pLibraries = dlibs;
+                VkGraphicsPipelineCreateInfo dpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+                dpci.pNext = &dlci;
+                dpci.layout = pl.layout;
+                if (vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &dpci, nullptr, &pl.np_delta) != VK_SUCCESS) {
+                    pl.np_delta = VK_NULL_HANDLE;
+                }
+            }
+            host_log("Native+: pipeline %s: %s", pl.name.c_str(), pl.np_delta ? "the HDR draw linked" : "the HDR draw could not be linked");
+        }
+    }
     if (ok && g_library_relink) {
         // Queued at the first draw, which has the indexed loads' words 3 (queue_library_relink).
         std::copy(libs, libs + 4, pl.relink_libs);
@@ -11462,7 +11538,14 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
         vi.pVertexAttributeDescriptions = vertex_input->attributes.data();
     }
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    const GfxFixedState f = fixed_state(s);
+    GfxFixedState f = fixed_state(s);
+    // Native+: the glow's addition takes the menu's Bloom as its blend constant (Lantern's scaled
+    // glow; the draw sets the constant, draw_impl).
+    pl.np_scaled_glow = pl.np_pass == nativeplus::Pass::GlowAdd && !f.blends.empty() && nativeplus::glow_add_blend(f.blends[0]);
+    if (pl.np_scaled_glow) {
+        static std::atomic<int> logs{0};
+        if (logs.fetch_add(1) < 4) host_log("Native+: pipeline %s: the glow's addition weighted by the menu's Bloom", pl.name.c_str());
+    }
     // The pipeline manifest: a pipeline the start built from a recipe is
     // taken as it is; one built here goes into the manifest for the next.
     const std::uint64_t content_key = g_pmanifest.recording.load(std::memory_order_relaxed) && recipe_recordable(s)
@@ -11600,6 +11683,34 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
         return false;
     }
     if (content_key && !t_replaying) recipe_note_created(pl, content_key);
+    // Native+: the composite's HDR draw, built whole as the pipeline was (the same state and
+    // dynamic state), its fragment stage and its additive blend (linked: link_gfx_pipeline).
+    if (!linked && pl.np_stage.module && !pl.np_delta) {
+        if (f.color_formats.size() != 1 || f.depth_format != VK_FORMAT_UNDEFINED || f.stencil_format != VK_FORMAT_UNDEFINED) {
+            host_log("Native+: pipeline %s: not one colour target alone; no HDR draw", pl.name.c_str());
+        } else {
+            std::vector<VkPipelineShaderStageCreateInfo> dstages = stages;
+            for (VkPipelineShaderStageCreateInfo& st : dstages) {
+                if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+                    st.module = pl.np_stage.module;
+                    st.pNext = nullptr;
+                    st.flags = 0;
+                }
+            }
+            const VkPipelineColorBlendAttachmentState delta = nativeplus::delta_blend();
+            VkPipelineColorBlendStateCreateInfo dcb = cb;
+            dcb.attachmentCount = 1;
+            dcb.pAttachments = &delta;
+            VkGraphicsPipelineCreateInfo dpci = gpci;
+            dpci.stageCount = static_cast<std::uint32_t>(dstages.size());
+            dpci.pStages = dstages.data();
+            dpci.pColorBlendState = &dcb;
+            if (vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &dpci, nullptr, &pl.np_delta) != VK_SUCCESS) {
+                pl.np_delta = VK_NULL_HANDLE;
+            }
+            host_log("Native+: pipeline %s: %s", pl.name.c_str(), pl.np_delta ? "the HDR draw built" : "the HDR draw could not be built");
+        }
+    }
     pl.raster_discard = f.rasterizer_discard;
     vk_debug_name(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<std::uint64_t>(pl.pipeline), pl.name.c_str());  // the layer's draw messages name it
     const auto ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -14098,6 +14209,9 @@ std::size_t format_bytes_per_pixel(VkFormat format) {
 }
 
 std::size_t rt_bytes_per_pixel(const RtImage& r) { return format_bytes_per_pixel(r.format); }
+// What a pixel takes in guest memory: the game's format's size, also for a Native+ chain target
+// (RGBA16F images of 8-bit targets, RtImage::guest).
+std::size_t rt_guest_bytes_per_pixel(const RtImage& r) { return format_bytes_per_pixel(rt_guest_format(r)); }
 
 // Recognised fill shader: the whole image is this constant. The V# byte count
 // is the tiled allocation, often a few rows larger (or a 1024² slice) than
@@ -14151,7 +14265,7 @@ void clear_image_locked(RtImage& r, const float rgba[4], std::uint32_t first_lay
 
 std::size_t rt_size_bytes(const RtImage& r) {
     if (r.layers > 1 && r.slice_bytes) return static_cast<std::size_t>(r.slice_bytes) * r.layers;
-    const std::size_t bpp = r.depth ? (r.format == VK_FORMAT_D16_UNORM ? 2 : 4) : rt_bytes_per_pixel(r);
+    const std::size_t bpp = r.depth ? (r.format == VK_FORMAT_D16_UNORM ? 2 : 4) : rt_guest_bytes_per_pixel(r);
     return static_cast<std::size_t>(r.width) * r.height * bpp;
 }
 
@@ -14284,13 +14398,15 @@ bool render_clear_by_fill_locked(std::uint64_t va, std::size_t bytes, std::uint3
     if (it == g_rts.end()) return false;
     RtImage& r = it->second;
     float rgba[4] = {};
-    const bool bgra = r.format == VK_FORMAT_B8G8R8A8_UNORM || r.format == VK_FORMAT_B8G8R8A8_SRGB;
+    // A Native+ chain target's memory is the game's 8-bit format (RtImage::guest).
+    const VkFormat gf = rt_guest_format(r);
+    const bool bgra = gf == VK_FORMAT_B8G8R8A8_UNORM || gf == VK_FORMAT_B8G8R8A8_SRGB;
     if (r.depth) {
         float f;
         std::memcpy(&f, &value, 4);
         rgba[0] = r.format == VK_FORMAT_D32_SFLOAT || r.format == VK_FORMAT_D32_SFLOAT_S8_UINT ? f : static_cast<float>(value & 0xffffff) / 16777215.0f;
-    } else if (value != 0 && rt_bytes_per_pixel(r) == 4 &&
-               (r.format == VK_FORMAT_R8G8B8A8_UNORM || r.format == VK_FORMAT_R8G8B8A8_SRGB || bgra)) {
+    } else if (value != 0 && rt_guest_bytes_per_pixel(r) == 4 &&
+               (gf == VK_FORMAT_R8G8B8A8_UNORM || gf == VK_FORMAT_R8G8B8A8_SRGB || bgra)) {
         // Unpacked as the memory layout the shader would see (RGBA order).
         rgba[0] = (value & 0xff) / 255.0f;
         rgba[1] = ((value >> 8) & 0xff) / 255.0f;
@@ -15342,7 +15458,12 @@ bool record_target_copy_raw_locked(RtImage& src, RtImage& dst, std::uint32_t wid
         region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.extent = {width, height, 1};
-        rec().copy_image(src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        // A Native+ chain target (RGBA16F) and the game's 8-bit image of it: converted.
+        if (format_bytes_per_pixel(src.format) != format_bytes_per_pixel(dst.format)) {
+            rec().blit_image(src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        } else {
+            rec().copy_image(src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        }
     }
     if (g.profile) profile_end_locked();
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -16057,16 +16178,16 @@ const bool g_copy_overlap = [] {
 bool copy_overlap_locked(RtImage& src, std::uint64_t src_base, std::uint64_t dst_base, std::size_t bytes, VkFormat snap_format,
                          const char* via) {
     if (!g_copy_overlap) return false;
-    const std::size_t bpp = src.depth ? 4 : rt_bytes_per_pixel(src);
+    const std::size_t bpp = src.depth ? 4 : rt_guest_bytes_per_pixel(src);
     RtImage* dst = nullptr;
     const char* what = "";
     bool fresh = false;
     if (auto rt = g_rts.find(dst_base); rt != g_rts.end()) {
-        if (rt->second.depth || rt_bytes_per_pixel(rt->second) != bpp) return false;
+        if (rt->second.depth || rt_guest_bytes_per_pixel(rt->second) != bpp) return false;
         dst = &rt->second;
         what = "its target";
     } else if (auto st = g_snapshots.find(dst_base); st != g_snapshots.end()) {
-        if (rt_bytes_per_pixel(st->second) != bpp) return false;
+        if (rt_guest_bytes_per_pixel(st->second) != bpp) return false;
         dst = &st->second;
         what = "its snapshot";
     } else if (std::uint32_t t[8]; gx_resource_tsharp(dst_base, t)) {
@@ -16137,7 +16258,15 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
         return false;
     }
     const VkFormat snap_format = from_depth ? VK_FORMAT_R32_SFLOAT : src.format;
-    const std::size_t src_bytes = static_cast<std::size_t>(src.width) * src.height * (from_depth ? 4 : rt_bytes_per_pixel(src));
+    const std::size_t src_bytes = static_cast<std::size_t>(src.width) * src.height * (from_depth ? 4 : rt_guest_bytes_per_pixel(src));
+    // Native+: a copy of a 16-bit chain target makes its destination one too, from its next
+    // lookup (Lantern's NoteCopyTarget); until then the copy converts (record_target_copy_raw_locked).
+    if (!from_depth && src.guest != VK_FORMAT_UNDEFINED) {
+        if (auto d = g_rts.find(dst_base); d != g_rts.end() && !d->second.depth && d->second.guest == VK_FORMAT_UNDEFINED &&
+                                            nativeplus::note_copy(src_base, dst_base, d->second.width, d->second.height, d->second.format)) {
+            ++g_rt_gen;
+        }
+    }
     if (bytes < src_bytes) {
         // One destination long out of a larger target: its overlap.
         if (copy_overlap_locked(src, src_base, dst_base, bytes, snap_format, via)) return true;
@@ -16152,9 +16281,12 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
     // stayed at whatever the render half last left, which is how the composited
     // frame went black once the world started using that chain.
     RtImage* into = nullptr;
+    // A Native+ chain target and the game's own 8-bit image of it hold the same thing: a copy
+    // between them is made into the target there, converting (RtImage::guest).
     if (auto rt = g_rts.find(dst_base);
-        rt != g_rts.end() && !rt->second.depth && rt->second.format == snap_format && rt->second.width == src.width &&
-        rt->second.height == src.height) {
+        rt != g_rts.end() && !rt->second.depth &&
+        (rt->second.format == snap_format || (!from_depth && rt_guest_format(rt->second) == rt_guest_format(src))) &&
+        rt->second.width == src.width && rt->second.height == src.height) {
         into = &rt->second;
     }
     RtImage* snap = nullptr;
@@ -16175,6 +16307,7 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
             note_copy_refused_locked(kCopyRefusedNoImage, via, src_base, dst_base, bytes);
             return false;
         }
+        if (!from_depth) snap->guest = src.guest;  // a copy of a Native+ chain target is one too
         // A render target at the destination that did not match is now stale -
         // the copy overwrote the memory it stands for - and samplers would
         // still prefer it over the snapshot. Drop it.
@@ -23640,6 +23773,7 @@ void run_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, std::u
 
 }  // namespace
 
+
 // The temporal upscaler's frame (host/upscale_pass.cpp, its call point in
 // draw_impl): the scene and its depth as learned, the scene's write the last
 // upscale followed, and the jitter. Every draw with the G-buffer's depth that
@@ -23966,6 +24100,187 @@ static void onepass_faces(const float* f, float out[6][16]) {
 }
 
 void publish_run_targets_locked(const RunTargets& m);  // stage 4b.1b (below)
+
+namespace gpu {
+void render_targets_changed_locked() { ++g_rt_gen; }
+}  // namespace gpu
+
+// ---- Native+ HDR: the pre-HUD snapshot (host/nativeplus.h) ----
+// A copy of the chain target the game's first Scaleform draw of a frame draws into, taken just
+// before that draw; at the display copy (which copies the finished frame, HUD included, into a
+// display buffer) it goes with that display buffer, for the presenter to tell the HUD from the
+// scene. A frame with a scene but no HUD is its own snapshot (a copy of the target the display
+// copy reads: the last chain target drawn). A ring of four RGBA16F images: one is taken a frame,
+// and a display buffer is drawn again only once its frame was shown. Under g.mu.
+namespace {
+struct NpSnapImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    bool initialised = false;
+};
+struct NpSnapshots {
+    std::uint32_t w = 0, h = 0;
+    NpSnapImage ring[4];
+    int next = 0;
+    int taken = -1;                // this frame's, at its first UI draw
+    bool scene = false;            // a composite was drawn since the last display copy
+    std::uint64_t last_chain = 0;  // the last chain target a draw other than Scaleform's wrote
+    std::unordered_map<std::uint64_t, int> by_display;        // display buffer -> ring index
+    std::vector<std::pair<std::uint64_t, NpSnapImage>> dead;  // retired at a flip count
+} g_np_snap;
+
+void np_snap_destroy(NpSnapImage& s) {
+    if (s.view) vkDestroyImageView(g.device, s.view, nullptr);
+    if (s.image) vkDestroyImage(g.device, s.image, nullptr);
+    if (s.memory) vkFreeMemory(g.device, s.memory, nullptr);
+    s = NpSnapImage{};
+}
+
+bool np_snap_ring_locked(std::uint32_t w, std::uint32_t h) {
+    NpSnapshots& n = g_np_snap;
+    const std::uint64_t flip = hle_video_flip_count();
+    for (auto it = n.dead.begin(); it != n.dead.end();) {
+        if (it->first <= flip) {
+            np_snap_destroy(it->second);
+            it = n.dead.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (n.w == w && n.h == h && n.ring[0].image) return true;
+    for (NpSnapImage& s : n.ring) {
+        if (s.image) n.dead.emplace_back(flip + 8, s);  // the presenter may still read it
+        s = NpSnapImage{};
+    }
+    n.by_display.clear();
+    n.taken = -1;
+    n.w = w;
+    n.h = h;
+    for (NpSnapImage& s : n.ring) {
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = nativeplus::kChainFormat;
+        ici.extent = {w, h, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(g.device, &ici, nullptr, &s.image) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(g.device, s.image, &req);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &s.memory) != VK_SUCCESS ||
+            vkBindImageMemory(g.device, s.image, s.memory, 0) != VK_SUCCESS) {
+            np_snap_destroy(s);
+            return false;
+        }
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = s.image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = nativeplus::kChainFormat;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(g.device, &vci, nullptr, &s.view) != VK_SUCCESS) {
+            np_snap_destroy(s);
+            return false;
+        }
+    }
+    host_log("Native+: pre-HUD snapshots %ux%u", w, h);
+    return true;
+}
+
+// A copy of `src` into the ring's next image: its index, or -1.
+int np_snap_copy_locked(RtImage& src) {
+    if (src.depth || src.layers != 1 || !src.initialised || !np_snap_ring_locked(src.width, src.height)) return -1;
+    NpSnapshots& n = g_np_snap;
+    const int idx = n.next;
+    n.next = (n.next + 1) % 4;
+    NpSnapImage& s = n.ring[idx];
+    if (src.view_clear) view_clear_apply_locked(src, kVcwCopy);
+    begin_recording_locked();
+    render_end_pass_locked();
+    if (!s.initialised) {
+        image_barrier(g_cmd(), s.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+                      VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        s.initialised = true;
+    }
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    VkImageCopy region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {src.width, src.height, 1};
+    if (format_bytes_per_pixel(src.format) != format_bytes_per_pixel(nativeplus::kChainFormat)) {
+        rec().blit_image(src.image, VK_IMAGE_LAYOUT_GENERAL, s.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    } else {
+        rec().copy_image(src.image, VK_IMAGE_LAYOUT_GENERAL, s.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    }
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    return idx;
+}
+
+bool np_scaleform(const GpuDraw& d) { return d.gx_token && d.gx_token_kind && std::strcmp(d.gx_token_kind, "scaleform") == 0; }
+
+// Before a draw: Scaleform's first draw of a frame into a chain target takes the snapshot.
+void np_before_draw_locked(const GpuDraw& d, const DrawState& s) {
+    NpSnapshots& n = g_np_snap;
+    if (np_scaleform(d) && n.scene && n.taken < 0 && s.color[0] && s.color[0]->guest != VK_FORMAT_UNDEFINED) {
+        n.taken = np_snap_copy_locked(*s.color[0]);
+    }
+}
+
+// After a draw: its target joins the chain if it is part of it; the display copy hands the
+// frame's snapshot to its display buffer.
+void np_after_draw_locked(const GpuDraw& d, const DrawState& s, const GfxPipeline& pl, std::uint32_t ps_hash) {
+    NpSnapshots& n = g_np_snap;
+    RtImage* rt = s.color[0];
+    if (!rt || rt->depth) return;
+    if (pl.np_pass == nativeplus::Pass::Composite) n.scene = true;
+    if (pl.np_pass == nativeplus::Pass::DisplayCopy) {
+        nativeplus::gpu_settings_update();  // once a frame here too: the presenter may have none (headless)
+        int idx = n.taken;
+        if (n.scene && idx < 0 && n.last_chain) {
+            if (const auto it = g_rts.find(n.last_chain); it != g_rts.end() && it->second.guest != VK_FORMAT_UNDEFINED) {
+                idx = np_snap_copy_locked(it->second);
+            }
+        }
+        if (n.scene && idx >= 0) {
+            n.by_display[rt->base] = idx;
+        } else {
+            n.by_display.erase(rt->base);
+        }
+        n.taken = -1;
+        n.scene = false;
+    } else if (!np_scaleform(d) && rt->guest != VK_FORMAT_UNDEFINED) {
+        n.last_chain = rt->base;
+    }
+    if (pl.np_pass != nativeplus::Pass::None && nativeplus::note_target(ps_hash, rt->base, rt->width, rt->height, rt_guest_format(*rt))) {
+        ++g_rt_gen;  // the targets' lookups answer again: RGBA16F from the next one
+    }
+}
+}  // namespace
+
+namespace nativeplus {
+bool snapshot_for_display(std::uint64_t display_va, Snapshot& out) {
+    const auto it = g_np_snap.by_display.find(display_va);
+    if (it == g_np_snap.by_display.end() || it->second < 0 || it->second >= 4) return false;
+    const NpSnapImage& s = g_np_snap.ring[it->second];
+    if (!s.view || !s.initialised) return false;
+    out.image = s.image;
+    out.view = s.view;
+    out.width = g_np_snap.w;
+    out.height = g_np_snap.h;
+    return true;
+}
+}  // namespace nativeplus
 static bool draw_impl(const GpuDraw& d) {
     g_draw_dummies = 0;  // the draw record takes the count of this draw's
     t_draw_pipeline = nullptr;
@@ -24529,6 +24844,22 @@ static bool draw_impl(const GpuDraw& d) {
     const std::vector<std::uint32_t>& fetch_words = fetch ? fetch->words : no_words;
     draw_stamp.to(kRenderCostPrograms);
     const std::uint64_t ps_hash = ps_cp ? ps_cp->hash : 0;
+    // Native+ HDR (host/nativeplus.h): the draws it acts on - its passes, a Scaleform draw that
+    // takes the pre-HUD snapshot, the display copy that hands it over - change its state and may
+    // record a copy: committed in order (a run part stops at them).
+    const std::uint32_t np_hash = nativeplus::on() ? nativeplus::hash_of_name(ps_name) : 0u;
+    const nativeplus::Pass np_pass = np_hash ? nativeplus::pass_of(np_hash) : nativeplus::Pass::None;
+    if (nativeplus::on()) {
+        const bool np_ui = np_scaleform(d) && g_np_snap.scene && g_np_snap.taken < 0 && s.color[0] && s.color[0]->guest != VK_FORMAT_UNDEFINED;
+        if ((np_pass != nativeplus::Pass::None || np_ui) && run_part_stop(kRunStopOrder)) return false;
+        if (np_ui) np_before_draw_locked(d, s);
+        // A display copy in a frame without HUD: its own snapshot, the image it reads, before it.
+        if (np_pass == nativeplus::Pass::DisplayCopy && g_np_snap.scene && g_np_snap.taken < 0 && g_np_snap.last_chain) {
+            if (const auto it = g_rts.find(g_np_snap.last_chain); it != g_rts.end() && it->second.guest != VK_FORMAT_UNDEFINED) {
+                g_np_snap.taken = np_snap_copy_locked(it->second);
+            }
+        }
+    }
     // Rendering from GX resolves resources from the draw's
     // records where they cover a binding.
     // BBHOST_SF_SNAPSHOT=0: Scaleform draws read their constant buffers from
@@ -27677,6 +28008,11 @@ static bool draw_impl(const GpuDraw& d) {
     }
     float blend_const[4];
     std::memcpy(blend_const, in.blend_const, sizeof(blend_const));
+    if (bind_pl->np_scaled_glow) {  // Native+: the glow's addition at the menu's Bloom
+        const float k = nativeplus::glow_add_constant();
+        blend_const[0] = blend_const[1] = blend_const[2] = k;
+        blend_const[3] = 1.0f;
+    }
     if (!rs.blend_set || std::memcmp(rs.blend, blend_const, sizeof(blend_const)) != 0) {
         cmds.blend_constants(blend_const);
         std::memcpy(rs.blend, blend_const, sizeof(blend_const));
@@ -27889,6 +28225,7 @@ static bool draw_impl(const GpuDraw& d) {
         if (digest) run_digest_call(call);
         t_elide_drawn = true;
         cmds.draw(call);
+        if (bind_pl->np_delta && nativeplus::delta_wanted()) cmds.second_draw(bind_pl->np_delta, bind_vk, call);
     } else if (d.index_va) {
         DrawCall call;
         call.kind = DrawCall::kIndexed;
@@ -27901,6 +28238,7 @@ static bool draw_impl(const GpuDraw& d) {
         if (digest) run_digest_call(call);
         t_elide_drawn = true;
         cmds.draw(call);
+        if (bind_pl->np_delta && nativeplus::delta_wanted()) cmds.second_draw(bind_pl->np_delta, bind_vk, call);
     } else {
         DrawCall call;
         call.kind = DrawCall::kDirect;
@@ -27913,6 +28251,7 @@ static bool draw_impl(const GpuDraw& d) {
         if (digest) run_digest_call(call);
         t_elide_drawn = true;
         cmds.draw(call);
+        if (bind_pl->np_delta && nativeplus::delta_wanted()) cmds.second_draw(bind_pl->np_delta, bind_vk, call);
     }
     if (!g.profile_passes) profile_end_locked();
     if (digest) {
@@ -27948,6 +28287,7 @@ static bool draw_impl(const GpuDraw& d) {
         }
     }
     cmds.publish();  // the diagnostics below may record or flush: they come after this draw
+    if (nativeplus::on() && (np_pass != nativeplus::Pass::None || np_scaleform(d))) np_after_draw_locked(d, s, *bind_pl, np_hash);
     bump(g.draws);  // the one writer, under g.mu: no locked add
     bump(g.draws_ps[draw_ps_kind(*bind_pl)]);
     if (bind_pl->clip_discard) bump(g.draws_clip_discard);
@@ -30787,6 +31127,11 @@ bool host_gpu_display_image(std::uint64_t display_va, void** image, std::uint32_
     *width = it->second.width;
     *height = it->second.height;
     return true;
+}
+
+std::uint32_t host_gpu_display_guest_format(std::uint64_t display_va) {
+    const auto it = g_rts.find(display_va);
+    return it == g_rts.end() ? 0u : static_cast<std::uint32_t>(it->second.guest);
 }
 
 namespace gpu {

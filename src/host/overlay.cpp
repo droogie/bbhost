@@ -50,6 +50,8 @@ VkDeviceMemory g_vbo_mem = VK_NULL_HANDLE;
 void* g_vbo_map = nullptr;
 VkDeviceSize g_vbo_bytes = 0;
 VkFormat g_format = VK_FORMAT_UNDEFINED;
+int g_hdr = 0;              // Native+ HDR: 0 SDR, 1 HDR10, 2 scRGB (overlay_hdr.frag)
+float g_hdr_white = 203.0f;  // its white's nits there
 
 constexpr VkDeviceSize kVboBytes = 256u * 1024u;  // ~5.4k triangles a frame
 
@@ -289,11 +291,12 @@ float host_overlay_text(float x, float y, float scale, std::uint32_t rgba, const
     return pen - x;
 }
 
-bool host_overlay_init(VkDevice device, VkPhysicalDevice phys, VkFormat colour_format, VkQueue queue, std::uint32_t family) {
-    if (g_pipeline != VK_NULL_HANDLE && g_format == colour_format && g_device == device) return true;
+bool host_overlay_init(VkDevice device, VkPhysicalDevice phys, VkFormat colour_format, VkQueue queue, std::uint32_t family, int hdr) {
+    if (g_pipeline != VK_NULL_HANDLE && g_format == colour_format && g_device == device && g_hdr == hdr) return true;
     host_overlay_shutdown(g_device ? g_device : device);
     g_device = device;
     g_format = colour_format;
+    g_hdr = hdr;
 
     VkDescriptorSetLayoutBinding dslb{};
     dslb.binding = 0;
@@ -305,16 +308,19 @@ bool host_overlay_init(VkDevice device, VkPhysicalDevice phys, VkFormat colour_f
     dslci.pBindings = &dslb;
     if (vkCreateDescriptorSetLayout(device, &dslci, nullptr, &g_dsl) != VK_SUCCESS) return false;
 
-    VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(float) * 2};
+    // The vertex stage's display size; in HDR the fragment stage's white and encoding after it.
+    const VkPushConstantRange pcr[2] = {{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(float) * 2},
+                                        {VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(float) * 2, sizeof(float) * 2}};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.setLayoutCount = 1;
     plci.pSetLayouts = &g_dsl;
-    plci.pushConstantRangeCount = 1;
-    plci.pPushConstantRanges = &pcr;
+    plci.pushConstantRangeCount = hdr ? 2 : 1;
+    plci.pPushConstantRanges = pcr;
     if (vkCreatePipelineLayout(device, &plci, nullptr, &g_layout) != VK_SUCCESS) return false;
 
     VkShaderModule vs = make_module(device, overlay_spv::kVert, sizeof(overlay_spv::kVert) / 4);
-    VkShaderModule fs = make_module(device, overlay_spv::kFrag, sizeof(overlay_spv::kFrag) / 4);
+    VkShaderModule fs = hdr ? make_module(device, overlay_spv::kFragHdr, sizeof(overlay_spv::kFragHdr) / 4)
+                            : make_module(device, overlay_spv::kFrag, sizeof(overlay_spv::kFrag) / 4);
     if (!vs || !fs) return false;
 
     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -354,8 +360,11 @@ bool host_overlay_init(VkDevice device, VkPhysicalDevice phys, VkFormat colour_f
     cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
     cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     cba.colorBlendOp = VK_BLEND_OP_ADD;
+    // Alpha accumulates as coverage: in HDR (Native+) the overlay is drawn into a layer of its
+    // own, composed premultiplied by the presenter's pass (host/nativeplus_present.h); over the
+    // swapchain image, alpha is not shown.
     cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     cba.alphaBlendOp = VK_BLEND_OP_ADD;
     cba.colorWriteMask = 0xf;
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
@@ -451,11 +460,20 @@ std::uint32_t host_overlay_record(VkCommandBuffer cmd, VkRect2D area, float disp
     vkCmdSetScissor(cmd, 0, 1, &sc);
     const float inv[2] = {1.0f / display_w, 1.0f / display_h};
     vkCmdPushConstants(cmd, g_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(inv), inv);
+    if (g_hdr) {
+        struct {
+            float white;
+            std::uint32_t scrgb;
+        } hdr{g_hdr_white, g_hdr == 2 ? 1u : 0u};
+        vkCmdPushConstants(cmd, g_layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(inv), sizeof(hdr), &hdr);
+    }
     const VkDeviceSize off = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &g_vbo, &off);
     vkCmdDraw(cmd, count, 1, 0, 0);
     return count;
 }
+
+void host_overlay_set_hdr_white(float nits) { g_hdr_white = nits; }
 
 bool host_overlay_draw(VkDevice device, VkCommandBuffer cmd, VkImage image, VkImageView view, VkExtent2D extent, VkRect2D area,
                        float display_w, float display_h) {

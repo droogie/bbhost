@@ -4,12 +4,15 @@
 #include "bbhost_version.h"
 #include "core/config.h"
 #include "core/config_move.h"
+#include "core/elf.h"
 #include "core/sha256.h"
 #include "engine/addr.h"
 #include "engine/patch_manifest.h"
 #include "host/controls_page.h"
 #include "host/launcher_ui.h"
 #include "host/links.h"
+#include "host/nativeplus.h"
+#include "host/nativeplus_present.h"
 #include "host/options.h"
 #include "net/account.h"
 #include "net/http.h"
@@ -75,7 +78,7 @@ constexpr int kTextSizes[] = {100, 125, 150, 175, 200, 250, 300, 350, 400};
 const char* const kTextSizeLabels[] = {"100%", "125%", "150%", "175%", "200%", "250%", "300%", "350%", "400%"};
 
 // The window's pages, as the sidebar lists them.
-enum Page { kPageGame, kPageGraphics, kPageControls, kPageEnhancements, kPagePatches, kPageShaders, kPagePlugins, kPageSettings, kPageCount };
+enum Page { kPageGame, kPageGraphics, kPageControls, kPageEnhancements, kPageHdr, kPagePatches, kPageShaders, kPagePlugins, kPageSettings, kPageCount };
 struct PageInfo {
     const char* name;
     const char* slug;  // its picture's name (BBHOST_SETUP_TEST=shot)
@@ -86,6 +89,7 @@ constexpr PageInfo kPages[kPageCount] = {
     {"Graphics", "graphics", launcher_ui::Icon::Image},
     {"Controls", "controls", launcher_ui::Icon::Keyboard},
     {"PC Enhancements", "pc-enhancements", launcher_ui::Icon::Enhance},
+    {"HDR", "hdr", launcher_ui::Icon::Image},  // Native+ HDR (host/nativeplus.h): F10's HDR page
     {"Patches", "patches", launcher_ui::Icon::Patches},
     {"Shaders", "shaders", launcher_ui::Icon::Shaders},
     {"Plugins", "plugins", launcher_ui::Icon::Plugins},
@@ -156,7 +160,9 @@ EbootCheck check_eboot(const std::string& path) {
     if (!is_file(path)) return c;
     std::ifstream in(path, std::ios::binary);
     std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    unwrap_fake_self(data);  // an eboot.bin from a fake package: its ELF, as the loader reads it
     c.sha = sha256_hex(data.data(), data.size());
+    if (c.sha == kEboot109EuSha256) c.sha = kEboot109Sha256;  // the same build (core/elf.cpp)
     c.ok = c.sha == kEboot109Sha256;
     return c;
 }
@@ -694,6 +700,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
         host_opt_set_index("shaders", shaders);
         for (const Enhancement& x : enhancements) host_opt_set(x.key, x.on);
         host_options_save_now();
+        nativeplus::setup_saved();  // the HDR page: nativeplus.ini, and HDR output for this run
         saved_note = "Saved";
         saved_ok = true;
         host_log("setup: saved %s", file.c_str());
@@ -1977,10 +1984,24 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             for (int i = 0; i < host_options_page_count(); ++i) {
                 if (std::strcmp(host_options_page_name(i), "Graphics") == 0) host_options_draw_setup_page(i);
             }
+
         } else if (page == kPageControls) {
             // F10's Controls page: the mouse and the prompts, then the
             // bindings - the same settings and file.
             controls_page_draw(true);
+        } else if (page == kPageHdr) {
+            // Whether Windows HDR is on for the window's display, and its peak (the Peak Brightness
+            // row), asked again every two seconds: the window may move to another display.
+            static double hdr_asked = -10.0;
+            static int windows_hdr = -1;
+            if (ImGui::GetTime() - hdr_asked > 2.0) {
+                hdr_asked = ImGui::GetTime();
+                const SDL_DisplayID display = SDL_GetDisplayForWindow(win);
+                const SDL_PropertiesID props = display ? SDL_GetDisplayProperties(display) : 0;
+                windows_hdr = props ? (SDL_GetBooleanProperty(props, SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, false) ? 1 : 0) : -1;
+                nativeplus::update_display_peak(win);
+            }
+            nativeplus::setup_page_draw(windows_hdr);
         } else if (page == kPageEnhancements) {
             ui::card_begin("##enhancements", ImVec2(ImGui::GetContentRegionAvail().x, 0));
             for (std::size_t i = 0; i < std::size(enhancements); ++i) {

@@ -50,6 +50,9 @@ to run on a PC - it needs a place to live. bbhost provides that place:
   and its effects keeping the pace they have at 30 while they move smoothly.
 - **Keyboard and mouse**: mouse camera, a pointer in every menu, rebindable
   keys, and button prompts that show the keys.
+- **Native+ HDR**: the game's scene tone mapped to an HDR display's peak by
+  Vanilla+ or PsychoV, a 16-bit chain to the screen, HDR10 or scRGB, with its
+  own page in F10 ([docs/nativeplus.md](docs/nativeplus.md)).
 - **PC enhancements** that can be switched off for the game as it shipped: the
   Hunter's Dream mirror opens the character appearance editor (a feature cut
   from the release), "Rebirth in the Nightmare" at the Altar of
@@ -146,6 +149,7 @@ packaging are in [docs/building.md](docs/building.md).
 - [Running](docs/running.md) - configuration, controls, saves, troubleshooting, the debug menu
 - [Building](docs/building.md) - Linux, Windows, tests, packages
 - [Rendering](docs/rendering.md) - how the graphics work, and what is native
+- [Native+ HDR](docs/nativeplus.md) - HDR output, its tone mappers and settings
 - [Decompilation](docs/decomp.md) - game functions rewritten as source
 - [Modding](docs/modding.md) - replacement files, params, patches
 - [Plugins](docs/plugins.md) - the plugin API and the official plugins
@@ -198,7 +202,9 @@ version 3 or later (see [LICENSE](LICENSE)). It carries an additional
 permission under the license's section 7 to combine it with GPU vendors'
 upscaling and frame generation runtimes, such as NVIDIA DLSS, AMD FidelityFX
 and Intel XeSS (see [LICENSE-EXCEPTION](LICENSE-EXCEPTION)). The third-party
-code in `third_party/` and `src/host/shaders/fsr1/` keeps its own licenses.
+code in `third_party/` and `src/host/shaders/fsr1/` keeps its own licenses, as does
+RenoDX's code in `src/host/shaders/nativeplus/` (MIT,
+`LICENSE-RenoDX.txt`).
 The debug menu's glyphs (`plugins/debug_menu/font14.bin`) come from the X11
 fonts k14 and 7x14, which are in the public domain.
 

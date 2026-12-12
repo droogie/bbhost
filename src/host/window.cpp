@@ -19,6 +19,8 @@
 #include "host/plugins.h"
 #include "host/perf_meter.h"
 #include "host/present_pass.h"
+#include "host/nativeplus.h"
+#include "host/nativeplus_present.h"
 #include "host/ingame_menu.h"
 #include "host/audio.h"
 #include "host/foreign_hooks.h"
@@ -364,6 +366,11 @@ struct Presenter {
     std::uint32_t family = 0;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
+    // Native+ HDR (host/nativeplus.h): an HDR10 or scRGB swapchain, presented by its own pass
+    // (host/nativeplus_present.h); the overlay and the menus draw into its layer.
+    VkColorSpaceKHR space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    bool hdr = false;
+    float hdr_metadata[2] = {};  // the peak and Game Brightness last given to the swapchain
     VkExtent2D extent{};
     std::vector<VkImage> images;
     std::vector<VkImageView> views;  // for the overlay's dynamic rendering, and FSR's RCAS when `storage`
@@ -694,11 +701,25 @@ bool vk_create_swapchain() {
         return VK_FORMAT_B8G8R8A8_UNORM;
     }();
     g_vk.format = fmts.empty() ? VK_FORMAT_B8G8R8A8_UNORM : fmts[0].format;
+    g_vk.space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     for (const auto& f : fmts) {
         if (f.format == wanted && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
             g_vk.format = f.format;
         }
     }
+    // Native+ HDR: HDR10 (or scRGB) where the surface offers it - Windows HDR on for the display.
+    // Whether Native+ runs is decided with the first swapchain, before the first frame.
+    g_vk.hdr = false;
+    if (nativeplus::wanted()) {
+        VkSurfaceFormatKHR hdr{};
+        if (nativeplus::pick_surface_format(fmts.data(), static_cast<std::uint32_t>(fmts.size()), hdr)) {
+            g_vk.format = hdr.format;
+            g_vk.space = hdr.colorSpace;
+            g_vk.hdr = true;
+        }
+        nativeplus::update_display_peak(g_window);
+    }
+    nativeplus::set_output(g_vk.hdr);
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == 0xFFFFFFFFu) {
         int w = 0, h = 0;
@@ -735,7 +756,7 @@ bool vk_create_swapchain() {
     if (caps.maxImageCount) images = std::min(images, caps.maxImageCount);
     sci.minImageCount = images;
     sci.imageFormat = g_vk.format;
-    sci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    sci.imageColorSpace = g_vk.space;
     sci.imageExtent = g_vk.extent;
     sci.imageArrayLayers = 1;
     sci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -838,6 +859,8 @@ bool vk_create_swapchain() {
                  fg && policy.chained ? " - in AMD's frame generation swapchain's create info" : "",
                  sci.imageFormat == VK_FORMAT_R8G8B8A8_UNORM   ? "R8G8B8A8"
                  : sci.imageFormat == VK_FORMAT_B8G8R8A8_UNORM ? "B8G8R8A8"
+                 : g_vk.hdr && g_vk.space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? "HDR10 (PQ, BT.2020)"
+                 : g_vk.hdr                                    ? "scRGB (FP16)"
                                                                : "another format",
                  sci.minImageCount, static_cast<unsigned>(sci.imageUsage),
                  g_vk.storage ? " (storage: FSR writes the images; BBHOST_FSR_DIRECT=0 not)" : "");
@@ -876,8 +899,19 @@ bool vk_create_swapchain() {
         if (vkCreateSemaphore(g_vk.device, &sci, nullptr, &sem) != VK_SUCCESS) sem = VK_NULL_HANDLE;
         g_vk.render_sems.push_back(sem);
     }
-    host_overlay_init(g_vk.device, g_vk.phys, g_vk.format, g_vk.queue, g_vk.family);
-    ingame_menu_init(g_vk.instance, g_vk.phys, g_vk.device, g_vk.family, g_vk.queue, g_vk.format, n);
+    // In HDR the menus draw into Native+'s layer, in its format; the overlay into the swapchain
+    // image after the picture, encoded for it (as the SDR pass draws it: BBsuite, a vulkan-1.dll
+    // mod, does not know bbhost's frame when the overlay draws in a pass of its own).
+    const VkFormat overlay_format = g_vk.hdr ? nativeplus::kLayerFormat : g_vk.format;
+    const int overlay_hdr = !g_vk.hdr ? 0 : g_vk.space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? 2 : 1;
+    host_overlay_init(g_vk.device, g_vk.phys, g_vk.format, g_vk.queue, g_vk.family, overlay_hdr);
+    ingame_menu_init(g_vk.instance, g_vk.phys, g_vk.device, g_vk.family, g_vk.queue, overlay_format, n);
+    if (g_vk.hdr) {
+        nativeplus::present_init(g_vk.device, g_vk.phys, g_vk.format, g_vk.space, g_vk.extent);
+        nativeplus::present_metadata(g_vk.device, g_vk.swapchain);
+        g_vk.hdr_metadata[0] = nativeplus::peak_nits();
+        g_vk.hdr_metadata[1] = nativeplus::settings().hdr_paper_white.load();
+    }
     const bool pass = g_present_pass && present_pass_init(g_vk.device, g_vk.phys, g_vk.format);
     host_log("present: %s, V-Sync %s (%s); %u images (%u asked, the surface's least %u); %s", present_mode_name(g_vk.mode), vsync ? "on" : "off",
              why.c_str(), n, images, caps.minImageCount,
@@ -1540,7 +1574,50 @@ bool vk_present() {
     // The swapchain image is written from the stage its acquire is waited at.
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     bool recorded = false;
-    if (g_present_pass && present_pass_ready() && idx < g_vk.views.size() && g_vk.views[idx]) {
+    if (g_vk.hdr && nativeplus::present_ready() && idx < g_vk.views.size() && g_vk.views[idx]) {
+        // Native+ HDR (host/nativeplus_present.h): the menus into the layer, then one pass over the
+        // swapchain image - the picture (magnified linearly: FSR 1 is the SDR path's), the HUD at
+        // UI Brightness, the layer, HDR10 or scRGB - and the overlay drawn over it in that pass.
+        PresentSource src;
+        void* image = nullptr;
+        std::uint32_t format = 0, iw = 0, ih = 0;
+        const bool have = display_va && host_gpu_display_image(display_va, &image, &format, &iw, &ih);
+        if (have) {
+            src.image = static_cast<VkImage>(image);
+            src.format = static_cast<VkFormat>(format);
+            src.guest = static_cast<VkFormat>(host_gpu_display_guest_format(display_va));
+            src.width = iw;
+            src.height = ih;
+            src.x = std::min(src_x, iw);
+            src.y = std::min(src_y, ih);
+            src.w = src_w && src.x + src_w <= iw ? src_w : iw - src.x;
+            src.h = src_h && src.y + src_h <= ih ? src_h : ih - src.y;
+        }
+        nativeplus::Snapshot snapshot;
+        const bool snap = have && nativeplus::snapshot_for_display(display_va, snapshot);
+        // HDR metadata again when the peak or Game Brightness moved.
+        const float peak = nativeplus::peak_nits(), paper = nativeplus::settings().hdr_paper_white.load();
+        if (peak != g_vk.hdr_metadata[0] || paper != g_vk.hdr_metadata[1]) {
+            g_vk.hdr_metadata[0] = peak;
+            g_vk.hdr_metadata[1] = paper;
+            nativeplus::present_metadata(g_vk.device, g_vk.swapchain);
+        }
+        nativeplus::present_layer_begin(g_vk.cmd);
+        const bool menu = ingame_menu_record_in_pass(g_vk.cmd, g_vk.extent);
+        nativeplus::present_layer_end(g_vk.cmd);
+        nativeplus::present_frame(g_vk.cmd, g_vk.images[idx], g_vk.views[idx], g_vk.extent, shown, have ? &src : nullptr,
+                                  snap ? &snapshot : nullptr, menu);
+        // The overlay over the picture in the same pass, at Game Brightness (as the layer showed it).
+        host_overlay_set_hdr_white(paper);
+        const std::uint32_t verts = host_overlay_record(g_vk.cmd, area, overlay_w, overlay_h);
+        present_pass_end(g_vk.cmd, g_vk.images[idx]);
+        recorded = true;
+        wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        ++g_pstats.one_pass;
+        g_pstats.overlay_frames += verts != 0;
+        g_pstats.menu_frames += menu;
+    }
+    if (!recorded && g_present_pass && present_pass_ready() && idx < g_vk.views.size() && g_vk.views[idx]) {
         // One rendering (host/present_pass.h): the picture, the overlay and the
         // menu, the bars its clear. Not for a picture smaller than its
         // rectangle: FSR's upscale, on the blit's path below.
@@ -2811,6 +2888,12 @@ bool host_window_pump() {
                 }
                 if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_F12) {
                     host_gpu_request_dump();  // it logs the capture's folder
+                    break;
+                }
+                // Native+ HDR: Compare, HDR or the game's own SDR picture (Lantern's F9, which is
+                // bbhost's patch menu).
+                if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_F8 && nativeplus::on()) {
+                    nativeplus::toggle_compare();
                     break;
                 }
                 std::lock_guard<std::mutex> lock(g_text_mu);

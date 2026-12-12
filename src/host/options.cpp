@@ -1,4 +1,5 @@
 #include "host/options.h"
+#include "host/nativeplus.h"
 #include "host/updater.h"
 #include "host/settings.h"
 #include "host/discord_presence.h"
@@ -1664,6 +1665,9 @@ void host_options_load() {
     static bool loaded = false;
     if (loaded) return;
     loaded = true;
+#if defined(BBHOST_HAVE_SDL3)
+    nativeplus::load();  // Native+ HDR's settings (nativeplus.ini, beside the options file)
+#endif
     // bbhost.toml still sets the defaults; the options file is what the player
     // changed, and the environment switches still win over both.
     host_bindings_load_defaults();
@@ -1989,6 +1993,9 @@ void host_options_set_open(bool open) {
         host_mouse_state();
     } else {
         save();
+#if defined(BBHOST_HAVE_SDL3)
+        if (nativeplus::menu_take_dirty()) nativeplus::save();
+#endif
     }
     host_log("options: %s", open ? "open" : "closed");
 }
@@ -1997,6 +2004,9 @@ void host_options_close() {
     if (!g_open.exchange(false)) return;
     host_options_post([] {
         save();
+#if defined(BBHOST_HAVE_SDL3)
+        if (nativeplus::menu_take_dirty()) nativeplus::save();
+#endif
         host_log("options: closed");
     });
 }
@@ -2566,12 +2576,24 @@ void updates_page() {
 
 }  // namespace
 
-int host_options_page_count() { return static_cast<int>(pages().size()); }
+// Native+ HDR's page (host/nativeplus_menu.cpp), after Graphics; the table's pages around it.
+constexpr int kHdrPage = 3;
+const OptionsPage* table_page(int page) {
+    if (page == kHdrPage) return nullptr;
+    const int k = page > kHdrPage ? page - 1 : page;
+    return k >= 0 && k < static_cast<int>(pages().size()) ? &pages()[static_cast<std::size_t>(k)] : nullptr;
+}
+
+int host_options_page_count() { return static_cast<int>(pages().size()) + 1; }
 const char* host_options_page_name(int page) {
-    return page >= 0 && page < host_options_page_count() ? pages()[static_cast<std::size_t>(page)].name : "";
+    if (page == kHdrPage) return "HDR";
+    const OptionsPage* pg = table_page(page);
+    return pg ? pg->name : "";
 }
 const char* host_options_page_blurb(int page) {
-    return page >= 0 && page < host_options_page_count() ? pages()[static_cast<std::size_t>(page)].blurb : "";
+    if (page == kHdrPage) return "Native+ HDR: the game's scene tone mapped to your display's peak. Live, but HDR output itself.";
+    const OptionsPage* pg = table_page(page);
+    return pg ? pg->blurb : "";
 }
 
 // The upscaler's preset row, which shows what the chosen upscaler takes:
@@ -2712,7 +2734,12 @@ bool row_greyed(int id) {
 
 void host_options_draw_page(int page) {
     if (page < 0 || page >= host_options_page_count()) return;
-    const OptionsPage& pg = pages()[static_cast<std::size_t>(page)];
+    if (page == kHdrPage) return nativeplus::menu_draw();
+    const OptionsPage* found = table_page(page);
+    if (!found) return;
+    const OptionsPage& pg = *found;
+    if (std::strcmp(pg.header, "ACCOUNT") == 0) return account_page();
+    if (std::strcmp(pg.header, "UPDATES") == 0) return updates_page();
     ui::card_begin("##rows", ImVec2(ImGui::GetContentRegionAvail().x, 0));
     bool first = true;
     for (int r = pg.first; r < pg.end; ++r) {
@@ -3152,6 +3179,12 @@ int host_options_selftest(const std::string& dir) {
     check(text.find("debug_camera") == std::string::npos, "and the Debug camera's line, a setting that is gone, left out");
     std::printf("options selftest: %s (%s)\n", failed ? "FAILED" : "passed", path.c_str());
     return failed ? 1 : 0;
+}
+
+std::string host_options_dir() {
+    const std::string f = options_path();
+    const std::size_t slash = f.find_last_of("/\\");
+    return slash == std::string::npos ? std::string(".") : f.substr(0, slash);
 }
 
 bool host_steam_deck() {
