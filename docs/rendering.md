@@ -244,6 +244,15 @@ the refusals by reason. With `BBHOST_GPU_PROFILE=1` these draws' pipelines
 carry `~particles` in their names, and a `gpu profile particles` line lists
 each of them with the arguments' pass (`particle-args`).
 
+On GCN under AMD's own driver (a device whose only subgroup size is 64), these
+pipelines are built with the driver's optimizer off
+(`VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT`). On an RX 580, AMD's 26.5.2
+driver's optimizer drew the particles as streaks across the screen and a
+glow as a wash over it, where 22.20.27.09 drew them right; unoptimized they
+draw right, at the same GPU time in the world. `BBHOST_GFX_UNOPTIMIZED=0`
+turns that off, `=particles` turns it on on any device, and `=1` builds every
+whole graphics pipeline unoptimized (a diagnostic, and slower).
+
 `BBHOST_GX_PARTICLES=gs` is a debug switch for comparisons: the particles are
 drawn with the geometry shader's lift as a geometry stage and the export
 shader's as the vertex stage, as earlier versions drew them. On GCN under
