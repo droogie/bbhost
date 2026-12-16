@@ -1,4 +1,5 @@
 #!/bin/bash
+export BBHOST_TOOLING="${BBHOST_TOOLING:-1}"  # the log and reports these runs read (off by default since v0.2.38)
 # A frame-rate soak on a Windows machine over SSH:
 # upload a package, run the frozen seed headless with frame statistics, fetch
 # the log and summarise it the way tools/perf_soak.sh does on Linux.

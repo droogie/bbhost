@@ -1,4 +1,5 @@
 #!/bin/bash
+export BBHOST_TOOLING="${BBHOST_TOOLING:-1}"  # the log and reports these runs read (off by default since v0.2.38)
 # A frame-rate benchmark in the world: load the save, turn the camera in
 # steps and hold each view, walk on, turn again, run and attack - with frame
 # statistics every second - and summarise the last 60 seconds.

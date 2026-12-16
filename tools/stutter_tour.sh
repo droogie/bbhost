@@ -1,4 +1,5 @@
 #!/bin/bash
+export BBHOST_TOOLING="${BBHOST_TOOLING:-1}"  # the log and reports these runs read (off by default since v0.2.38)
 # Stutters while the world streams: the map-validation probe
 # (tools/mapval_plugin.c, BBHOST_TEST_WARP=1) warps the player through one
 # block - its lamps, player starts and enemy placements, 21 points 9.5 s

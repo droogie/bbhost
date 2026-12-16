@@ -230,7 +230,8 @@ exit: "the game printed this N more times". `BBHOST_GUEST_PRINTS=all` writes
 every line as it comes.
 
 The setup window's Settings page has **Tooling and logging** (`[debug] tooling`;
-`BBHOST_TOOLING=0` or `1` for one run), on by default: the log itself, the
+`BBHOST_TOOLING=0` or `1` for one run), off by default since v0.2.38 - they
+cost frame rate - and on for a run started with `run-bbhost.bat`: the log itself, the
 periodic reports in it, the stall detector, the GPU busy meter beside the FPS
 counter, the bottleneck meter's `perf summary:` lines, which say what limits
 the frame rate ([docs/performance.md](performance.md)), and the history of
@@ -241,7 +242,7 @@ started with (`run-bbhost.bat`'s), the terminal it was started from, or else a
 console window of its own, all only while the log is on. A crash's report is
 still written to wherever the log would go. `BBHOST_LOG=1` keeps the log with
 tooling off (a test measuring with tooling off that still reads the log).
-Leave it on when reporting a problem.
+Turn it on, or start with `run-bbhost.bat`, when reporting a problem.
 
 ## Troubleshooting
 

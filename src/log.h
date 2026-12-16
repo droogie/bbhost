@@ -9,13 +9,13 @@
 #endif
 
 // The setup window's "Tooling and logging" (bbhost.toml [debug] tooling,
-// BBHOST_TOOLING=0|1; on by default): the periodic reports - the 300-flip
+// BBHOST_TOOLING=0|1; off by default since v0.2.38): the periodic reports - the 300-flip
 // block, the renderer's, the GX threads', the presenter's - the stall
 // detector, the GPU busy meter and the recent-draw ring, and the log itself.
 // Off, none of them runs and nothing is logged (host_log_decide below), and
 // on Windows no console window opens for the log. Set once, by main() after
 // the configuration is final, before the game's threads start.
-inline bool g_host_tooling = true;
+inline bool g_host_tooling = false;
 inline bool host_tooling() { return g_host_tooling; }
 
 // Whether the log is written: undecided until main() has the configuration

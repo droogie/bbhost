@@ -1,4 +1,5 @@
 #!/bin/bash
+export BBHOST_TOOLING="${BBHOST_TOOLING:-1}"  # the log and reports these runs read (off by default since v0.2.38)
 # Drive bbhost to a menu screen and photograph it.
 #
 # Blind autopress navigation by wall time does not reproduce: the same script

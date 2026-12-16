@@ -1,4 +1,5 @@
 #!/bin/bash
+export BBHOST_TOOLING="${BBHOST_TOOLING:-1}"  # the log and reports these runs read (off by default since v0.2.38)
 # Resolutions and aspect ratios this machine's screen cannot show: the game run
 # headless at each size (BBHOST_RES), its displayed frame saved at the seconds
 # asked for - the title, the loading screen, the world - and each frame turned

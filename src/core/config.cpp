@@ -559,6 +559,29 @@ void move_playlog_to_default(const std::string& path) {
              path.c_str());
 }
 
+// Tooling and logging was on by default until v0.2.38, and the setup window
+// wrote debug.tooling = true with every save: a true in the per-user file below
+// config_version 6 is that old default, not a choice. It goes to false, the
+// default now (Kyo: the reports and the log cost frame rate); the next save
+// writes version 6, after which a true is the player's own.
+void move_tooling_to_default(const std::string& path) {
+    std::map<std::string, std::string> kv;
+    std::string err;
+    if (!parse_file(path, &kv, &err)) return;
+    const auto get = [&](const std::string& k) {
+        auto it = kv.find(k);
+        return it == kv.end() ? std::string() : unquote(it->second);
+    };
+    const std::string ver = get("bbhost.config_version");
+    const int version = ver.empty() ? 1 : std::atoi(ver.c_str());
+    if (version >= 6) return;
+    const std::string t = get("debug.tooling");
+    if (t != "true" && t != "1") return;
+    if (!config_set_values(path, {{"debug", "tooling", "false"}, {"bbhost", "config_version", "6"}})) return;
+    host_log("config: %s: debug.tooling was the old default (on); set to false, the default now (it costs frame rate)",
+             path.c_str());
+}
+
 // A bbhost.toml from before the per-user config (beside an older package's
 // exe, or in the working directory) that names the game: copied to the user
 // config once, its relative paths made absolute - the saves stay where they
@@ -706,6 +729,7 @@ bool config_load(int argc, char** argv, HostConfig* out, std::string* error) {
         move_live_server_to_https(user_cfg);
         move_ime_to_type(user_cfg);
         move_playlog_to_default(user_cfg);
+        move_tooling_to_default(user_cfg);
     }
     std::map<std::string, std::string> merged;
     std::string layers;

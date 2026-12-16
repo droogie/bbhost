@@ -1,4 +1,5 @@
 #!/bin/bash
+export BBHOST_TOOLING="${BBHOST_TOOLING:-1}"  # the log and reports these runs read (off by default since v0.2.38)
 # A perf pass on this Windows machine: the game loads a save and stands in the
 # world, headless at the 60 fps cap, while tools/win/perfmon.ps1 samples the
 # process's GPU engines and memory the way Task Manager counts them; then a

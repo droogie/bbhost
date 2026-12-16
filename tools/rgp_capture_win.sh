@@ -1,4 +1,5 @@
 #!/bin/bash
+export BBHOST_TOOLING="${BBHOST_TOOLING:-1}"  # the log and reports these runs read (off by default since v0.2.38)
 # An RGP (Radeon GPU Profiler) capture of a perf pass on an AMD GPU: the
 # Radeon Developer Panel's command line connects to bbhost as it starts, and
 # at CAPTURE_AT seconds into the run asks for a frame (RGP's frame is one

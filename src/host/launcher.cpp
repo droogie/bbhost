@@ -2640,10 +2640,10 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             ui::card_end();
             ImGui::Dummy(ImVec2(0, gap - st.ItemSpacing.y));
             ui::card_begin("##diagnostics", ImVec2(w, 0), "DIAGNOSTICS");
-            ui::toggle_row("Tooling and logging", "Leave it on when reporting a problem.", &tooling,
+            ui::toggle_row("Tooling and logging", "Off by default; turn it on when reporting a problem.", &tooling,
                            "The log and its window, the periodic reports in it, the stall detector, the GPU busy meter (GPU % beside "
-                           "the FPS counter) and the recent-draw history. Off gives the game that headroom: nothing is logged and no "
-                           "log window opens.");
+                           "the FPS counter) and the recent-draw history. They cost frame rate, so they are off by default: nothing "
+                           "is logged and no log window opens. Turn it on (or start with run-bbhost.bat) to send a log with a report.");
             ui::card_end();
         }
         ImGui::PopStyleVar();  // the fade
