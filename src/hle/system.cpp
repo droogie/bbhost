@@ -38,6 +38,10 @@
 #include <climits>
 #include <cmath>
 #include <csetjmp>
+#if defined(_WIN32) && defined(__MINGW32__)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -359,8 +363,15 @@ GUEST_ABI int hle_rtc_tick_res() { return 1000000; }
 
 std::int64_t host_utc_offset_us() {
 #if defined(_WIN32)
+#if defined(__MINGW32__)
+    TIME_ZONE_INFORMATION zone{};
+    const DWORD state = GetTimeZoneInformation(&zone);
+    const LONG seasonal = state == TIME_ZONE_ID_DAYLIGHT ? zone.DaylightBias : zone.StandardBias;
+    const long bias = zone.Bias + seasonal;
+#else
     long bias = 0;
     _get_timezone(&bias);
+#endif
     return -static_cast<std::int64_t>(bias) * 1000000ll;
 #else
     time_t now = time(nullptr);

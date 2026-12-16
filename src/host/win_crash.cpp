@@ -313,7 +313,9 @@ void win_crash_install() {
         g_report_go = nullptr;
     }
     SetUnhandledExceptionFilter(crash_filter);
+#if !defined(__MINGW32__)
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
     std::signal(SIGABRT, on_abort_signal);
     std::set_terminate(on_terminate);
     _set_invalid_parameter_handler(on_invalid_parameter);
