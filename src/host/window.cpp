@@ -499,6 +499,27 @@ bool present_gpu_wait_default(VkDriverId driver) {
     return !present_legacy() && driver == VK_DRIVER_ID_AMD_PROPRIETARY;
 }
 
+// Whether the picture is the game's 16:9 stage alone (no scene drawn: the title, a load, a
+// movie), its bars black, on a display of another shape. Held both ways: no scene for 3 flips
+// before the bars go black, and a scene in every one of 10 flips before they show the picture
+// again. A scene drawn now and then - a load's fade, a menu's change, the title's first world
+// frames - otherwise switched the bars between black and the frame's grey clear every few
+// frames: the flashing above and below the picture on a Steam Deck (#207).
+bool stage_only_now() {
+    static bool stage = false;
+    static std::uint64_t scene_since = 0;  // the first flip of the scene's current run, 0: none
+    const std::uint64_t now = hle_video_flip_count(), last = engine_scene_view_flip();
+    const bool scene = last + 3 >= now;
+    if (!scene) {
+        scene_since = 0;
+        stage = true;
+    } else if (stage) {
+        if (!scene_since) scene_since = now;
+        if (now - scene_since >= 10) stage = false;
+    }
+    return stage;
+}
+
 // Whether an overlay that draws inside the present (host_foreign_hooks_present_overlay) is in
 // the process. Asked every two seconds: RivaTuner injects late (its injection delay, 15 s on
 // the #181 report's machine), after the swapchain is made. BBHOST_PRESENT_OVERLAY_WAIT=0: never.
@@ -1581,7 +1602,7 @@ bool vk_present() {
     std::uint32_t src_x = 0, src_y = 0, src_w = display_w, src_h = display_h;
     VkRect2D shown = area;
     const std::uint64_t w9 = static_cast<std::uint64_t>(display_w) * 9, h16 = static_cast<std::uint64_t>(display_h) * 16;
-    if (display_w && display_h && (w9 > h16 + 9 || h16 > w9 + 16) && engine_scene_view_flip() + 3 < hle_video_flip_count()) {
+    if (display_w && display_h && (w9 > h16 + 9 || h16 > w9 + 16) && stage_only_now()) {
         if (w9 > h16) {
             src_w = (display_h * 16 + 4) / 9;
             src_x = (display_w - src_w) / 2;
