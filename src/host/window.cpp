@@ -2946,6 +2946,16 @@ bool host_window_pump() {
                     host_gpu_request_dump();  // it logs the capture's folder
                     break;
                 }
+                // BBHOST_DEV_SPEED's keys (engine/frame_rate.h): Ctrl+[ slower, Ctrl+] faster, Ctrl+\ 1x.
+                if (!e.key.repeat && (e.key.mod & SDL_KMOD_CTRL) && frame_rate_dev_speed_on() &&
+                    (e.key.scancode == SDL_SCANCODE_LEFTBRACKET || e.key.scancode == SDL_SCANCODE_RIGHTBRACKET ||
+                     e.key.scancode == SDL_SCANCODE_BACKSLASH)) {
+                    const int dir = e.key.scancode == SDL_SCANCODE_LEFTBRACKET ? -1 : e.key.scancode == SDL_SCANCODE_RIGHTBRACKET ? 1 : 0;
+                    char text[48];
+                    std::snprintf(text, sizeof(text), "Game speed %.2gx", static_cast<double>(frame_rate_dev_speed_step(dir)));
+                    host_message_show(text, 1.5f);
+                    break;
+                }
                 // Native+ HDR: Compare, HDR or the game's own SDR picture (Lantern's F9, which is
                 // bbhost's patch menu).
                 if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_F8 && nativeplus::on()) {

@@ -60,7 +60,15 @@
 
 namespace {
 
-std::atomic<float> g_time_scale{1.0f};
+// BBHOST_DEV_SPEED (frame_rate_dev_speed_on): the speed it starts at, 0 off.
+float dev_speed_env() {
+    const char* e = std::getenv("BBHOST_DEV_SPEED");
+    if (!e || !*e) return 0.0f;
+    const float v = static_cast<float>(std::atof(e));
+    return v >= 0.1f && v <= 4.0f ? v : 1.0f;
+}
+const float g_dev_speed_start = dev_speed_env();
+std::atomic<float> g_time_scale{g_dev_speed_start > 0.0f ? g_dev_speed_start : 1.0f};
 
 constexpr std::uint64_t kFrameManager = 0x2434770;
 constexpr std::uint8_t kFrameManagerPrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
@@ -2317,6 +2325,9 @@ int apply_rate(ElfImage* image, int want) {
                 le(step_disp, now + 4);
                 write(kStepLoad, now, sizeof(now));
                 g_scale_by_step.store(true, std::memory_order_relaxed);
+                if (frame_rate_dev_speed_on())
+                    host_log("frame rate: BBHOST_DEV_SPEED - game speed %.2fx (Ctrl+[ slower, Ctrl+] faster, Ctrl+Backslash 1x)",
+                             static_cast<double>(g_time_scale.load(std::memory_order_relaxed)));
             } else {
                 host_log("frame rate: 0x%x does not hold the 60 FPS++ cave's step; the cave keeps computing it", kStepLoad);
             }
@@ -2914,6 +2925,27 @@ void frame_rate_atk_params_loaded() {
     host_log("frame rate: AtkParam_Pc row %u's hit0_Radius 0.4 -> 0.6 m (the Bloodletter's L2 self-hit, its frenzy aura "
              "above 30)",
              kBloodletterSelfHit);
+}
+
+bool frame_rate_dev_speed_on() { return g_dev_speed_start > 0.0f; }
+
+float frame_rate_dev_speed_step(int dir) {
+    static constexpr float kSteps[] = {0.1f, 0.25f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f};
+    const float now = g_time_scale.load(std::memory_order_relaxed);
+    float next = 1.0f;
+    if (dir < 0) {
+        next = kSteps[0];
+        for (float v : kSteps) {
+            if (v < now - 0.001f) next = v;
+        }
+    } else if (dir > 0) {
+        next = kSteps[std::size(kSteps) - 1];
+        for (auto it = std::rbegin(kSteps); it != std::rend(kSteps); ++it) {
+            if (*it > now + 0.001f) next = *it;
+        }
+    }
+    frame_rate_set_time_scale(next);
+    return next;
 }
 
 void frame_rate_set_time_scale(float scale) {

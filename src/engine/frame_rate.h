@@ -110,6 +110,17 @@ void frame_rate_atk_params_loaded();
 // immediates) keeps real time.
 void frame_rate_set_time_scale(float scale);
 
+// A developer's game speed for slow-motion captures, never in a menu:
+// BBHOST_DEV_SPEED=<scale> (0.1 to 4) starts the game at that speed and turns
+// on its keys in the window - Ctrl+[ slower, Ctrl+] faster through 0.1, 0.25,
+// 0.5, 0.75, 1, 1.5, 2, 3 and 4, Ctrl+\ back to 1. It is the plugins' time
+// scale (frame_rate_set_time_scale), so above 30 the game's step scales, at
+// most 1/30 s a frame: 2x at 60 fps, 4x at 120; at 30 the frames' pace does.
+// A plugin that sets the scale (Mutators' Game speed) overrides it.
+bool frame_rate_dev_speed_on();
+// dir -1 slower, +1 faster, 0 back to 1; the new scale.
+float frame_rate_dev_speed_step(int dir);
+
 // The limiter since the last call, for the 300-flip report's timing line:
 // its margin (learnt from its own sleeps' lateness, or
 // BBHOST_LIMITER_MARGIN_US), how late its sleeps woke, and how long it spun
