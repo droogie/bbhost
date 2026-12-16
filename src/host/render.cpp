@@ -2898,8 +2898,8 @@ CachedProgram* program_at(std::uint64_t va) {
     CachedProgram cp;
     const std::uint32_t mask = shader_patch_mask();
     if (!extract_program(va, cp.words, cp.name)) return nullptr;
-    // BBHOST_DUMP_PROGRAM=<name>[,<name>..] (a test): those programs' code to build/prog-<name>.bin.
-    if (const char* e = std::getenv("BBHOST_DUMP_PROGRAM"); e && std::strstr(e, cp.name.c_str())) {
+    // BBHOST_DUMP_PROGRAM=<name>[,<name>..] or all (a test): those programs' code to build/prog-<name>-<va>.bin.
+    if (const char* e = std::getenv("BBHOST_DUMP_PROGRAM"); e && (std::strstr(e, cp.name.c_str()) || std::strcmp(e, "all") == 0)) {
         host_mkdir("build");
         char at[24];
         std::snprintf(at, sizeof at, "-%llx", static_cast<unsigned long long>(va));
