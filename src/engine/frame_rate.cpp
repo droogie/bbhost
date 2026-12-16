@@ -2326,7 +2326,7 @@ int apply_rate(ElfImage* image, int want) {
                 write(kStepLoad, now, sizeof(now));
                 g_scale_by_step.store(true, std::memory_order_relaxed);
                 if (frame_rate_dev_speed_on())
-                    host_log("frame rate: BBHOST_DEV_SPEED - game speed %.2fx (Ctrl+[ slower, Ctrl+] faster, Ctrl+Backslash 1x)",
+                    host_log("frame rate: BBHOST_DEV_SPEED - game speed %.2fx (Ctrl+[ slower, Ctrl+] faster, - and = 5%, Ctrl+Backslash 1x)",
                              static_cast<double>(g_time_scale.load(std::memory_order_relaxed)));
             } else {
                 host_log("frame rate: 0x%x does not hold the 60 FPS++ cave's step; the cave keeps computing it", kStepLoad);
@@ -2928,6 +2928,13 @@ void frame_rate_atk_params_loaded() {
 }
 
 bool frame_rate_dev_speed_on() { return g_dev_speed_start > 0.0f; }
+
+float frame_rate_dev_speed_nudge(int dir) {
+    const float now = g_time_scale.load(std::memory_order_relaxed);
+    const float next = std::clamp(std::round(now * 20.0f + static_cast<float>(dir)) / 20.0f, 0.1f, 4.0f);
+    frame_rate_set_time_scale(next);
+    return next;
+}
 
 float frame_rate_dev_speed_step(int dir) {
     static constexpr float kSteps[] = {0.1f, 0.25f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f};

@@ -2952,7 +2952,21 @@ bool host_window_pump() {
                      e.key.scancode == SDL_SCANCODE_BACKSLASH)) {
                     const int dir = e.key.scancode == SDL_SCANCODE_LEFTBRACKET ? -1 : e.key.scancode == SDL_SCANCODE_RIGHTBRACKET ? 1 : 0;
                     char text[48];
-                    std::snprintf(text, sizeof(text), "Game speed %.2gx", static_cast<double>(frame_rate_dev_speed_step(dir)));
+                    std::snprintf(text, sizeof(text), "Game speed %.2fx", static_cast<double>(frame_rate_dev_speed_step(dir)));
+                    host_message_show(text, 1.5f);
+                    break;
+                }
+                // And - / = (held: repeating), 5% slower or faster - outside a text box.
+                if (frame_rate_dev_speed_on() && !(e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT)) &&
+                    (e.key.scancode == SDL_SCANCODE_MINUS || e.key.scancode == SDL_SCANCODE_EQUALS || e.key.scancode == SDL_SCANCODE_KP_MINUS ||
+                     e.key.scancode == SDL_SCANCODE_KP_PLUS) &&
+                    [] {
+                        std::lock_guard<std::mutex> lk(g_text_mu);
+                        return !g_text_on;
+                    }()) {
+                    const int dir = e.key.scancode == SDL_SCANCODE_MINUS || e.key.scancode == SDL_SCANCODE_KP_MINUS ? -1 : 1;
+                    char text[48];
+                    std::snprintf(text, sizeof(text), "Game speed %.2fx", static_cast<double>(frame_rate_dev_speed_nudge(dir)));
                     host_message_show(text, 1.5f);
                     break;
                 }
