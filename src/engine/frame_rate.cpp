@@ -763,9 +763,34 @@ static_assert(dt_loads_apart(), "a redirected constant is not also rewritten in 
 // His first 90 list also fixed the character turn's step at 0.0125
 // (0x1cbdb42) - turns 12.5% fast at 90 - which 1.3 drops: the turn steps by
 // the frame's time, as at every other rate.
-constexpr Site kClothSites[] = {
+constexpr Site kClothSitesSquared[] = {
 #include "engine/ninety_fps_sites.inc"
 };
+// The default since v0.2.38: the stiffness scaled to second order of
+// 1 - (1 - s)^(60 dt) (engine/cloth_exact_sites.inc) - a rigid constraint stays
+// rigid at any rate, where (60 dt)^2 x s made the cloth limp above 60.
+// BBHOST_CLOTH_STIFFNESS=squared: the 90 FPS++ caves above.
+constexpr Site kClothSites[] = {
+#include "engine/cloth_exact_sites.inc"
+};
+const bool g_cloth_squared = [] {
+    const char* e = std::getenv("BBHOST_CLOTH_STIFFNESS");
+    return e && std::strcmp(e, "squared") == 0;
+}();
+template <class F>
+decltype(auto) with_cloth_sites(F&& f) {
+    return g_cloth_squared ? f(kClothSitesSquared) : f(kClothSites);
+}
+// The two floats the caves read at kClothScalars for r = 60 dt (at most 1):
+// the exact form's A = r, B = 1 - r (lanes 2-3 copies); the squared form's r^2 x 4.
+void cloth_scalars(float r, float out[4]) {
+    if (g_cloth_squared) {
+        for (int k = 0; k < 4; ++k) out[k] = r * r;
+    } else {
+        out[0] = out[2] = r;
+        out[1] = out[3] = 1.0f - r;
+    }
+}
 
 // No redirected load is an instruction another table rewrites (the 60 FPS++
 // list points some loads at the frame-time slot; those constants are dead).
@@ -783,7 +808,8 @@ constexpr bool dt_loads_clear_of(const Site (&sites)[N]) {
     }
     return true;
 }
-static_assert(dt_loads_clear_of(kSixtySites) && dt_loads_clear_of(kFrameTimeSites) && dt_loads_clear_of(kClothSites),
+static_assert(dt_loads_clear_of(kSixtySites) && dt_loads_clear_of(kFrameTimeSites) && dt_loads_clear_of(kClothSites) &&
+                  dt_loads_clear_of(kClothSitesSquared),
               "a redirected load is not rewritten by another table");
 
 // With the frame clock on: the loads of the values handed back to a slot
@@ -823,7 +849,7 @@ constexpr bool clock_loads_apart() {
     }
     return true;
 }
-static_assert(clock_loads_clear_of(kSixtySites) && clock_loads_clear_of(kFrameTimeSites) && clock_loads_clear_of(kClothSites) &&
+static_assert(clock_loads_clear_of(kSixtySites) && clock_loads_clear_of(kFrameTimeSites) && clock_loads_clear_of(kClothSites) && clock_loads_clear_of(kClothSitesSquared) &&
                   clock_loads_apart(),
               "a clock load is not rewritten by another table, nor one of the redirected loads");
 constexpr std::uint32_t kClothScalars = 0x4d3bd00;  // 4 x the stiffness scale
@@ -1819,7 +1845,9 @@ void each_frame(const SprjFlipper* f) {
     g_cloth_dt += (dt - g_cloth_dt) * 0.1f;
     const float cloth = std::min(1.0f, 60.0f * g_cloth_dt);
     if (g_cloth_va) {
-        for (int k = 0; k < 4; ++k) put<float>(g_cloth_va + 4 * static_cast<std::uint64_t>(k), cloth * cloth);
+        float scalars[4];
+        cloth_scalars(cloth, scalars);
+        for (int k = 0; k < 4; ++k) put<float>(g_cloth_va + 4 * static_cast<std::uint64_t>(k), scalars[k]);
     }
     // BBHOST_FRAME_RATE_LOG=1 (or the older BBHOST_UNCAPPED_LOG=1): what this
     // wrote, once a second.
@@ -1834,11 +1862,11 @@ void each_frame(const SprjFlipper* f) {
         if (now - last >= std::chrono::seconds(1)) {
             last = now;
             host_log("frame rate: frame %.2f ms (%.0f fps, %.0f measured over 16), momentum kept %.5f, sprint test x%.1f, "
-                     "cloth stiffness %.3f",
+                     "cloth r %.3f (%s)",
                      static_cast<double>(dt) * 1000.0, fps, static_cast<double>(f->calculated_fps),
                      static_cast<double>(rated_value(Kind::Keep, 0.95f, fps)),
                      static_cast<double>(rated_value(Kind::Rate, 30.0f, fps)),
-                     static_cast<double>(g_cloth_va ? cloth * cloth : 1.0f));
+                     static_cast<double>(g_cloth_va ? cloth : 1.0f), g_cloth_squared ? "squared" : "exact");
         }
     }
 }
@@ -1943,11 +1971,13 @@ void retarget(int want) {
                      mode_name(want).c_str());
             return;
         }
-        for (const Site& site : kClothSites) {
-            const std::vector<std::uint8_t> now = hex_bytes(site.now);
-            rate_write(site.at, now.data(), now.size());
-            ++g_cloth_applied;
-        }
+        with_cloth_sites([&](const auto& sites) {
+            for (const Site& site : sites) {
+                const std::vector<std::uint8_t> now = hex_bytes(site.now);
+                rate_write(site.at, now.data(), now.size());
+                ++g_cloth_applied;
+            }
+        });
         g_cloth_va = rate_va(kClothScalars);
         guest_keep_writable(&g_image->mem, g_cloth_va & ~0xfffull);
     }
@@ -2166,7 +2196,7 @@ int apply_rate(ElfImage* image, int want) {
                           sites_hold(image, kFrameTimeSites, "the frame-time sites");
     int mode = want;
     // Checked at 60 too: a rate above it chosen while the game runs puts them in (retarget).
-    g_cloth_ok = sixty_ok && sites_hold(image, kClothSites, "the cloth caves") &&
+    g_cloth_ok = sixty_ok && with_cloth_sites([&](const auto& sites) { return sites_hold(image, sites, "the cloth caves"); }) &&
                  std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va(kClothScalars))), kClothScalarsWas,
                              sizeof(kClothScalarsWas)) == 0;
     if (mode != 60) {
@@ -2577,10 +2607,11 @@ int apply_rate(ElfImage* image, int want) {
                  "from 60 fps frames to each frame's length (Camera tuning: Original for the game's own)");
     }
     if (mode != 60) {
-        g_cloth_applied = write_sites(kClothSites);
+        g_cloth_applied = with_cloth_sites([&](const auto& sites) { return write_sites(sites); });
         g_cloth_va = va(kClothScalars);
         const float scale = std::min(1.0f, 60.0f / static_cast<float>(fps));
-        const float scalars[4] = {scale * scale, scale * scale, scale * scale, scale * scale};
+        float scalars[4];
+        cloth_scalars(scale, scalars);
         write(kClothScalars, scalars, sizeof(scalars));
         g_cloth_dt = 1.0f / static_cast<float>(fps);
     }
