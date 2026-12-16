@@ -10,6 +10,8 @@
 #include "host/controls_page.h"
 #include "host/launcher_ui.h"
 #include "host/links.h"
+#include "host/nativeplus.h"
+#include "host/nativeplus_present.h"
 #include "host/options.h"
 #include "net/account.h"
 #include "net/http.h"
@@ -694,6 +696,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
         host_opt_set_index("shaders", shaders);
         for (const Enhancement& x : enhancements) host_opt_set(x.key, x.on);
         host_options_save_now();
+        nativeplus::setup_saved();  // the HDR page: nativeplus.ini, and HDR output for this run
         saved_note = "Saved";
         saved_ok = true;
         host_log("setup: saved %s", file.c_str());
@@ -1977,6 +1980,20 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             for (int i = 0; i < host_options_page_count(); ++i) {
                 if (std::strcmp(host_options_page_name(i), "Graphics") == 0) host_options_draw_setup_page(i);
             }
+            // HDR ends the Graphics page (host/nativeplus.h). Whether Windows HDR is on for the
+            // window's display, and its peak (the Peak Brightness row), asked again every two
+            // seconds: the window may move to another display.
+            ImGui::Dummy(ImVec2(0, 8 * ui::scale()));
+            static double hdr_asked = -10.0;
+            static int windows_hdr = -1;
+            if (ImGui::GetTime() - hdr_asked > 2.0) {
+                hdr_asked = ImGui::GetTime();
+                const SDL_DisplayID display = SDL_GetDisplayForWindow(win);
+                const SDL_PropertiesID props = display ? SDL_GetDisplayProperties(display) : 0;
+                windows_hdr = props ? (SDL_GetBooleanProperty(props, SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, false) ? 1 : 0) : -1;
+                nativeplus::update_display_peak(win);
+            }
+            nativeplus::setup_page_draw(windows_hdr);
         } else if (page == kPageControls) {
             // F10's Controls page: the mouse and the prompts, then the
             // bindings - the same settings and file.

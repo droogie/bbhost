@@ -1,4 +1,5 @@
 #include "host/options.h"
+#include "host/nativeplus.h"
 #include "host/updater.h"
 #include "host/settings.h"
 #include "host/discord_presence.h"
@@ -1664,6 +1665,9 @@ void host_options_load() {
     static bool loaded = false;
     if (loaded) return;
     loaded = true;
+#if defined(BBHOST_HAVE_SDL3)
+    nativeplus::load();  // Native+ HDR's settings (nativeplus.ini, beside the options file)
+#endif
     // bbhost.toml still sets the defaults; the options file is what the player
     // changed, and the environment switches still win over both.
     host_bindings_load_defaults();
@@ -1989,6 +1993,9 @@ void host_options_set_open(bool open) {
         host_mouse_state();
     } else {
         save();
+#if defined(BBHOST_HAVE_SDL3)
+        if (nativeplus::menu_take_dirty()) nativeplus::save();
+#endif
     }
     host_log("options: %s", open ? "open" : "closed");
 }
@@ -1997,6 +2004,9 @@ void host_options_close() {
     if (!g_open.exchange(false)) return;
     host_options_post([] {
         save();
+#if defined(BBHOST_HAVE_SDL3)
+        if (nativeplus::menu_take_dirty()) nativeplus::save();
+#endif
         host_log("options: closed");
     });
 }
@@ -2731,6 +2741,12 @@ void host_options_draw_page(int page) {
         ImGui::Dummy(ImVec2(0, 1 * ui::scale()));
     }
     ui::card_end();
+    // HDR (host/nativeplus.h) ends the Graphics page, in game and in the
+    // setup window alike (the setup window draws it with Windows' HDR state).
+    if (std::strcmp(pg.name, "Graphics") == 0 && !g_setup_page) {
+        ImGui::Dummy(ImVec2(0, 8 * ui::scale()));
+        nativeplus::menu_draw();
+    }
     // The pages that end in a card of their own, as the setup window's do.
     const bool game = std::strcmp(pg.header, "GAME") == 0, settings = std::strcmp(pg.header, "SETTINGS") == 0;
     if (game || settings) {
@@ -3152,6 +3168,12 @@ int host_options_selftest(const std::string& dir) {
     check(text.find("debug_camera") == std::string::npos, "and the Debug camera's line, a setting that is gone, left out");
     std::printf("options selftest: %s (%s)\n", failed ? "FAILED" : "passed", path.c_str());
     return failed ? 1 : 0;
+}
+
+std::string host_options_dir() {
+    const std::string f = options_path();
+    const std::size_t slash = f.find_last_of("/\\");
+    return slash == std::string::npos ? std::string(".") : f.substr(0, slash);
 }
 
 bool host_steam_deck() {

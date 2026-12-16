@@ -387,6 +387,7 @@ struct Gpu {
     int udmabuf = -1;
     PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_props = nullptr;
     bool has_memory_budget = false;  // VK_EXT_memory_budget enabled
+    bool has_hdr_metadata = false;   // VK_EXT_hdr_metadata (Native+ HDR's swapchain metadata), enabled with a swapchain
     // Video memory: the device-local heap images, targets and the buffer
     // shadow's mirrors are made in, and what this process may hold in it - the
     // driver's budget when the device was made (the card's memory less what
@@ -1857,6 +1858,10 @@ struct RtImage {
     VkImageView view = VK_NULL_HANDLE;
     ImageMemory memory;  // from the image heap (rt_image_memory, render.cpp)
     VkFormat format = VK_FORMAT_UNDEFINED;
+    // Native+ HDR (host/nativeplus.h): a target of the 16-bit chain is made RGBA16F (`format`) in
+    // place of the game's 8-bit format, which is this: what its guest memory holds - its size in
+    // memory (rt_guest_bytes_per_pixel) and the channel order its T#s name. UNDEFINED otherwise.
+    VkFormat guest = VK_FORMAT_UNDEFINED;
     std::uint32_t width = 0, height = 0;
     std::uint64_t base = 0;
     bool depth = false;
@@ -2464,6 +2469,9 @@ std::uint32_t tsharp_dim(std::uint32_t type, bool& arrayed);
 // image to match (TranslateOptions::image_dims, bits 8-9 of the dim).
 std::uint32_t tsharp_kind(const std::uint32_t* w);
 std::size_t format_bytes_per_pixel(VkFormat format);
+// The format a render target's guest memory holds: its own, or the game's for a Native+ chain
+// target (RtImage::guest).
+inline VkFormat rt_guest_format(const RtImage& r) { return r.guest != VK_FORMAT_UNDEFINED ? r.guest : r.format; }
 void textures_report();
 // What is resolving textures on this thread (a draw token's kind, "dispatch",
 // "upload token", ...), for the census of surfaces no GX resource covers;
@@ -2533,6 +2541,8 @@ void render_orphans_locked(OrphanImages out[2]);
 // image view, a surface or a render target is created or destroyed, so a
 // remembered descriptor cannot resolve to a view that is gone or stale.
 void bump_view_epoch();
+// A render target lookup could answer otherwise now (render.cpp target_image's memo answers again).
+void render_targets_changed_locked();
 std::string view_epoch_sites_report();  // BBHOST_EPOCH_SITES=1
 std::uint64_t view_epoch();  // moves whenever a view or image is let go (textures.cpp)
 std::uint64_t textures_upload_count();
@@ -3047,8 +3057,14 @@ public:
     void clear_depth_stencil_image(VkImage image, VkImageLayout layout, const VkClearDepthStencilValue& value, std::uint32_t n,
                                    const VkImageSubresourceRange* ranges);
     void copy_image(VkImage src, VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout, std::uint32_t n, const VkImageCopy* regions);
+    // The same regions blitted (nearest): a copy between two formats of other sizes - a Native+
+    // chain target (RGBA16F) and the game's 8-bit image of it.
+    void blit_image(VkImage src, VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout, std::uint32_t n, const VkImageCopy* regions);
 };
 Rec& rec();
+// vkCmdBlitImage of copy regions, nearest (Rec::blit_image).
+void record_blit_regions(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout, std::uint32_t n,
+                         const VkImageCopy* regions);
 
 // State a pipeline linked from libraries takes per draw.
 struct DrawLibraryState {
@@ -3082,6 +3098,8 @@ constexpr std::uint32_t kMaxVertexBindings = 16;
 void record_library_state(VkCommandBuffer cmd, const DrawLibraryState& s, bool has_depth_bounds);
 void record_stencil_words(VkCommandBuffer cmd, const std::uint32_t words[6]);
 void record_draw_call(VkCommandBuffer cmd, const DrawCall& call);
+// Native+ HDR: the draw again with `second` bound, then `restore` (DrawCmds::second_draw).
+void record_second_draw(VkCommandBuffer cmd, VkPipeline second, VkPipeline restore, const DrawCall& call);
 
 // One draw's descriptor writes and commands. Deferred (and the recorder on),
 // they go into a packet the recorder thread replays, handed over when this
@@ -3141,6 +3159,9 @@ public:
     void vertex_buffers(std::uint32_t n, const VkBuffer* buffers, const VkDeviceSize* offsets);
     void marker(std::uint32_t value);  // AMD's buffer markers before the draw (gpu_write_markers)
     void draw(const DrawCall& call);
+    // Native+ HDR: after the draw, the same draw with `second` bound, then `restore` bound again
+    // (a composite's HDR draw, host/nativeplus.h).
+    void second_draw(VkPipeline second, VkPipeline restore, const DrawCall& call);
     // Ending the current pass (vkCmdEndRendering and, unless `barrier` is
     // false, the barrier after it) and beginning one; a pass end's barrier
     // owed from earlier (lazy pass barriers). False when the packet cannot

@@ -26,6 +26,9 @@ bool present_pass_ready();
 struct PresentSource {
     VkImage image = VK_NULL_HANDLE;  // in GENERAL, written by earlier submissions on the renderer's queue
     VkFormat format = VK_FORMAT_UNDEFINED;
+    // Native+ HDR: the game's format of a display buffer drawn as a 16-bit chain image
+    // (host/nativeplus.h); UNDEFINED otherwise.
+    VkFormat guest = VK_FORMAT_UNDEFINED;
     std::uint32_t width = 0, height = 0;  // the image's size
     std::uint32_t x = 0, y = 0, w = 0, h = 0;  // the region
 };

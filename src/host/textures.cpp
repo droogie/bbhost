@@ -5,6 +5,7 @@
 #include "host/copy_census.h"
 #include "host/gpu_internal.h"
 #include "host/heap_compact.h"
+#include "host/nativeplus.h"
 #include "host/settings.h"
 #include "host/texture_quality.h"
 
@@ -2087,8 +2088,11 @@ VkImageView render_target_view(RtImage& r, const std::uint32_t* tsharp, std::uin
     vci.format = format;
     // BGRA by the view's format: an R8G8B8A8_UINT view of a BGRA target
     // presents memory byte 0 as .r, which is what DST_SEL names.
-    const bool bgra = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB || format == VK_FORMAT_B8G8R8A8_UINT ||
-                      format == VK_FORMAT_B8G8R8A8_SNORM;
+    // A Native+ chain target (RGBA16F) holds its channels as the game's 8-bit image of it would
+    // present them: DST_SEL names memory components in that image's order (RtImage::guest).
+    const VkFormat order = r.guest != VK_FORMAT_UNDEFINED && format == r.format ? r.guest : format;
+    const bool bgra = order == VK_FORMAT_B8G8R8A8_UNORM || order == VK_FORMAT_B8G8R8A8_SRGB || order == VK_FORMAT_B8G8R8A8_UINT ||
+                      order == VK_FORMAT_B8G8R8A8_SNORM;
     auto sel = [&](std::uint32_t v) {
         // DST_SEL names a memory component; a BGRA image already presents
         // memory byte 0 as .b and byte 2 as .r.
@@ -5221,11 +5225,22 @@ bool textures_copy_image_region_locked(const GpuImageCopy& c) {
         return false;
     }
     // vkCmdCopyImage wants size-compatible formats: the same one, or the same
-    // bytes per texel with no compression on either side.
+    // bytes per texel with no compression on either side. A Native+ chain
+    // target (RGBA16F, RtImage::guest) and an 8-bit image hold the same thing:
+    // blitted (converted) between them; the destination target joins the chain.
+    bool blit = false;
     if (src.format != dst.format && (src.esize != dst.esize || src.block != 1 || dst.block != 1)) {
-        g_image_copy_format.fetch_add(1, std::memory_order_relaxed);
-        refused("formats");
-        return false;
+        const bool chain = (src.rt && src.rt->guest != VK_FORMAT_UNDEFINED) || (dst.rt && dst.rt->guest != VK_FORMAT_UNDEFINED);
+        if (!chain || src.block != 1 || dst.block != 1) {
+            g_image_copy_format.fetch_add(1, std::memory_order_relaxed);
+            refused("formats");
+            return false;
+        }
+        blit = true;
+    }
+    if (src.rt && src.rt->guest != VK_FORMAT_UNDEFINED && dst.rt && !dst.rt->depth && dst.rt->guest == VK_FORMAT_UNDEFINED &&
+        nativeplus::note_copy(tsharp_base(c.src_tsharp), dst.rt->base, dst.rt->width, dst.rt->height, dst.rt->format)) {
+        render_targets_changed_locked();  // its lookups answer again: RGBA16F from the next one
     }
     const std::uint32_t sw = std::max(1u, src.width >> c.src_mip), sh = std::max(1u, src.height >> c.src_mip);
     const std::uint32_t dw = std::max(1u, dst.width >> c.dst_mip), dh = std::max(1u, dst.height >> c.dst_mip);
@@ -5303,8 +5318,14 @@ bool textures_copy_image_region_locked(const GpuImageCopy& c) {
         std::snprintf(key, sizeof(key), "img-copy-%ux%u-f%d", c.w, c.h, static_cast<int>(dst.format));
         profile_begin_locked(&profile_names.emplace(key, key).first->second);
     }
-    if (as_ops) rec().copy_image(src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
-    else vkCmdCopyImage(g_cmd(), src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    if (as_ops) {
+        if (blit) rec().blit_image(src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+        else rec().copy_image(src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    } else if (blit) {
+        record_blit_regions(g_cmd(), src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    } else {
+        vkCmdCopyImage(g_cmd(), src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    }
     if (g.profile) profile_end_locked();
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;

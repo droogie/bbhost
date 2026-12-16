@@ -156,6 +156,8 @@ void host_options_save_now();
 // player's is never touched. Character motion's Off was saved as Velocity map
 // until 2026-11-10: it reads as Off and is written back as Off. 0: passed.
 int host_options_selftest(const std::string& dir);
+// The folder the options file is in (Native+ HDR keeps nativeplus.ini beside it).
+std::string host_options_dir();
 
 // A Steam Deck - Valve's Jupiter or Galileo, from /sys/devices/virtual/dmi/id
 // on Linux and the BIOS registry key on Windows - where the System menu has a

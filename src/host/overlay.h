@@ -35,9 +35,12 @@ bool host_overlay_empty();
 float host_overlay_text(float x, float y, float scale, std::uint32_t rgba, const char* text);
 float host_overlay_text_width(float scale, const char* text);
 
-// `queue` and `family` are needed once, to upload the font atlas.
+// `queue` and `family` are needed once, to upload the font atlas. `hdr` (Native+ HDR): the
+// swapchain is HDR10 (1) or scRGB (2), the overlay drawn encoded for it (shaders/overlay_hdr.frag)
+// at host_overlay_set_hdr_white's nits.
 bool host_overlay_init(VkDevice device, VkPhysicalDevice phys, VkFormat colour_format, VkQueue queue,
-                       std::uint32_t family);
+                       std::uint32_t family, int hdr = 0);
+void host_overlay_set_hdr_white(float nits);
 void host_overlay_shutdown(VkDevice device);
 // `area`: where the game's picture is in the image (the overlay's display
 // coordinates map onto it, as the picture's pixels do). Its own rendering

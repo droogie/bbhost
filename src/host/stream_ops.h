@@ -223,7 +223,8 @@ struct ClearDepth {
 struct CopyImage {
     VkImage src, dst;
     VkImageLayout src_layout, dst_layout;
-    std::uint32_t n, pad;
+    std::uint32_t n;
+    std::uint32_t blit;  // 1: vkCmdBlitImage of the same regions (nearest), between formats (Native+'s chain)
     // + VkImageCopy[n]
 };
 struct DispatchIndirect {

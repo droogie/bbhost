@@ -10,6 +10,7 @@
 #include "core/thunk.h"
 #include "engine/addr.h"
 #include "engine/camera.h"
+#include "host/nativeplus.h"
 #include "engine/fmod_probe.h"
 #include "engine/fmod_ring.h"
 #include "engine/sf_text_layout.h"
@@ -1274,9 +1275,13 @@ GUEST_ABI std::int64_t yebis_record_hook(std::uint64_t, const std::uint64_t* sav
     const auto* yebis = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(saved[5]));
     if (yebis) log_dof_table(yebis);
     if (!g_post_block || !yebis || yebis[kYebisHeld]) return 0;
-    const float bloom = g_bloom.load(std::memory_order_relaxed);
+    // Native+ HDR (host/nativeplus.h) grades the picture itself - its Bloom, Saturation and the
+    // rest in its HDR page: the game's own are left as the area sets them, as Lantern Native+
+    // leaves the game's PC colour settings.
+    const bool native_plus = nativeplus::on();
+    const float bloom = native_plus ? 1.0f : g_bloom.load(std::memory_order_relaxed);
     const bool vignette = g_vignette.load(std::memory_order_relaxed);
-    const float saturation = g_saturation.load(std::memory_order_relaxed);
+    const float saturation = native_plus ? 1.0f : g_saturation.load(std::memory_order_relaxed);
     if (saturation != 1.0f) {
         float s = 0;
         std::memcpy(&s, g_post_block + kSaturation, 4);
