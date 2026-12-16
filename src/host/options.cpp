@@ -725,7 +725,6 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kWindowMode},
 #if defined(_WIN32)
     {Row::Option, nullptr, kStayBorderless},  // it does nothing elsewhere
-    {Row::Option, nullptr, kOverlays},        // Windows' overlays' layers (host/overlay_layers.h)
 #endif
     {Row::Option, nullptr, kVsync},
     {Row::Option, nullptr, kFrameCap},
@@ -816,6 +815,9 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kAutoReplenish},
     {Row::Header, "SETTINGS"},
     {Row::Option, nullptr, kDiscordPresence},
+#if defined(_WIN32)
+    {Row::Option, nullptr, kOverlays},  // Windows' overlays' layers (host/overlay_layers.h)
+#endif
     {Row::Option, nullptr, kMenuTextSize},
     {Row::Option, nullptr, kMenuHue},
     {Row::Option, nullptr, kMenuVibrance},
