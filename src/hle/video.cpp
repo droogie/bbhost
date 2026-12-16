@@ -278,6 +278,8 @@ const bool g_present_on_arrival = [] {
 //   menutap <button> [<ms>]  the same, only while one of the game's menus has the
 //                         input - the way through the title that cannot press
 //                         anything in the world, however late it arrives
+//   travel <return point> lamp travel (BBHOST_TEST_WARP=1): world_lamp_warp_queue
+//   flag <id> [0|1]       an event flag set (1, the default) or cleared (BBHOST_TEST_WARP=1)
 //   exit                  end the run as BBHOST_EXIT_SECONDS does (the exit
 //                         reports, then the caches saved): a harness's tour is done
 //   quit                  close the window as the game's Quit Game does (the
@@ -397,6 +399,10 @@ void test_requests(std::uint64_t display_va, std::uint64_t count) {
         } else if (verb == "travel" && !arg.empty()) {
             const bool ok = world_lamp_warp_queue(std::atoi(arg.c_str()));
             host_log("test: lamp travel to return point %s at flip %llu%s", arg.c_str(), static_cast<unsigned long long>(count),
+                     ok ? "" : ": not queued (BBHOST_TEST_WARP=1, in the world)");
+        } else if (verb == "flag" && !arg.empty()) {
+            const bool ok = world_event_flag_queue(static_cast<std::uint32_t>(std::strtoul(arg.c_str(), nullptr, 10)), arg2 != "0");
+            host_log("test: event flag %s %s at flip %llu%s", arg.c_str(), arg2 == "0" ? "clear" : "set", static_cast<unsigned long long>(count),
                      ok ? "" : ": not queued (BBHOST_TEST_WARP=1, in the world)");
         } else if (verb == "opt" && !arg.empty() && !arg2.empty()) {
             // A setting changed as the menus change it (host/options.h): its entry by index.

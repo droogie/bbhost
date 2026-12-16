@@ -46,6 +46,10 @@ void world_chr_tick();
 // WarpNextStage_Bonfire (0x172e050). Gated with the warp (BBHOST_TEST_WARP=1);
 // queued for the main thread.
 bool world_lamp_warp_queue(std::int32_t return_point);
+// Test-only: an event flag set or cleared through the game's SetEventFlag
+// (0x17cfcc0) at the next frame's start - a place's state as in play before a
+// travel's load (Cainhurst's courtyard snow: 12500000). Gated with the warp.
+bool world_event_flag_queue(std::uint32_t id, bool on);
 // Turns on player_warp / lamp_warp outside tests: for an opt-in gameplay
 // plugin (BB_PLUGIN_OPT_IN | BB_PLUGIN_GAMEPLAY) the player enabled.
 void world_warp_allow();
