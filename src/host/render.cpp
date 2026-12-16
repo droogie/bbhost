@@ -5085,6 +5085,7 @@ struct PsStageInputs {
     const std::vector<bool>* modes;
     const std::vector<std::uint8_t>* input_map;  // ps_input_locations
     std::uint32_t clip_discard = 0;              // TranslateOptions::ps_clip_discard
+    int debug_ps = -1;                           // BBHOST_DEBUG_PS_ONLY's pick; -1: BBHOST_DEBUG_PS_COLOR
 };
 std::uint64_t ps_stage_key(const PsStageInputs& in) {
     std::uint64_t key = fnv1a(in.words->data(), in.words->size() * 4, 0x9e3779b97f4a7c15ull);
@@ -5116,7 +5117,7 @@ gcn::TranslateOptions ps_translate_options(const PsStageInputs& in) {
     po.cb_no_fallback = in.no_fallback;
     po.exec_known = g.exec_known;
     po.early_fragment_tests = in.early_fragment_tests;
-    po.debug_ps = g_debug_ps_color;
+    po.debug_ps = in.debug_ps >= 0 ? in.debug_ps : g_debug_ps_color;
     po.ps_flat_mask = in.flat_mask;
     po.ps_input_map = *in.input_map;
     po.ps_clip_discard = in.clip_discard;
@@ -7632,8 +7633,20 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         const bool early_fragment_tests = !(s.depth_control & 5) && !clip_discard && ps_early_tests_matter(ps_words) != 0;
         const PsStageInputs ps_in{&ps_words, s.ps_rsrc1, s.ps_rsrc2, s.ps_input_ena, ps_flat_mask, early_fragment_tests, stage_lean,
                                   &ps_dims, &ps_sampler_modes, &ps_input_map, clip_discard};
-        const bool ps_lift = stage_lean && decomp_selects(ps_name);
-        std::uint64_t ps_key = lift_key(ps_stage_key(ps_in), ps_lift);
+        // BBHOST_DEBUG_PS_ONLY=<name>[,<name>..][:<mode>] (a test): only those pixel shaders
+        // export the debug colour (mode as BBHOST_DEBUG_PS_COLOR's, 1 magenta by default).
+        static const std::pair<std::string, int> debug_only = [] {
+            const char* e = std::getenv("BBHOST_DEBUG_PS_ONLY");
+            std::string v = e ? e : "";
+            int mode = 1;
+            if (const auto c = v.rfind(':'); c != std::string::npos) mode = std::atoi(v.c_str() + c + 1), v.resize(c);
+            return std::pair<std::string, int>{v.empty() ? v : "," + v + ",", mode};
+        }();
+        PsStageInputs ps_in_dbg = ps_in;
+        if (!debug_only.first.empty() && debug_only.first.find("," + ps_name + ",") != std::string::npos) ps_in_dbg.debug_ps = debug_only.second;
+        const bool ps_lift = stage_lean && decomp_selects(ps_name) && ps_in_dbg.debug_ps < 0;
+        std::uint64_t ps_key = lift_key(ps_stage_key(ps_in_dbg), ps_lift);
+        if (ps_in_dbg.debug_ps >= 0) ps_key ^= 0xdeb6c0104full + static_cast<std::uint64_t>(ps_in_dbg.debug_ps);
         // Its lift rewritten for rebuilt motion vectors: one per setting (velo_variant).
         if (const std::uint32_t v = ps_lift ? velo_variant(ps_name) : 0) ps_key = fnv1a(&v, sizeof(v), ps_key);
         // Its lift with the program's edited shaders: a stage per set of their
@@ -7658,7 +7671,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         } else {
             const gcn::Program ps_prog = gcn::decode(ps_words.data(), ps_words.size());
             if (!ps_prog.errors.empty()) return fail("PS decode: " + ps_prog.errors[0].what);
-            const gcn::TranslateOptions po = ps_translate_options(ps_in);
+            const gcn::TranslateOptions po = ps_translate_options(ps_in_dbg);
             pl.ps.fresh() = translate_cached(ps_prog, po);
             note_ps_early_tests(ps_words, pl.ps.meta().spirv);
             if (ps_noted) note_sweep_hit(ps_key);

@@ -267,7 +267,7 @@ struct TranslateOptions {
     static constexpr std::uint8_t kNoLink = 0xff;
     bool link_outputs = false;
     std::vector<std::uint8_t> output_links;
-    int debug_ps = 0;                        // 1: PS exports write magenta; 2: exports write the last sampled texel
+    int debug_ps = 0;                        // 1: PS exports write magenta; 2: the last sampled texel; 3: input 1 .xy; 4/5: input 0 .xy/.zw; 6: input 1 alpha; 7: samples at the base level
     std::uint32_t cs_threads[3] = {64, 1, 1};
     // Workgroup memory the device allows. GCN gives each workgroup up to 64 KiB
     // of LDS, more than Vulkan devices have to offer, so the array we declare is

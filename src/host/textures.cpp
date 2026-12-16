@@ -6722,12 +6722,17 @@ bool texture_dump_locked(std::uint64_t base, const char* path, std::uint32_t lev
     if (ok) {
         const auto* px = static_cast<const std::uint8_t*>(staging.map);
         std::vector<std::uint8_t> row(lw * 3);
+        // BBHOST_DUMP_TEXTURE_ALPHA=1 (a test): the alpha channel, as grey, in place of the colour.
+        static const bool alpha = [] {
+            const char* e = std::getenv("BBHOST_DUMP_TEXTURE_ALPHA");
+            return e && e[0] == '1';
+        }();
         for (std::uint32_t y = 0; y < lh; ++y) {
             for (std::uint32_t x = 0; x < lw; ++x) {
                 const std::uint8_t* p = px + (static_cast<std::size_t>(y) * lw + x) * 4;
-                row[x * 3] = p[0];
-                row[x * 3 + 1] = p[1];
-                row[x * 3 + 2] = p[2];
+                row[x * 3] = alpha ? p[3] : p[0];
+                row[x * 3 + 1] = alpha ? p[3] : p[1];
+                row[x * 3 + 2] = alpha ? p[3] : p[2];
             }
             f.row(row.data());
         }
