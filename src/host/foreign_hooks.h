@@ -14,6 +14,12 @@ std::string host_foreign_hooks();
 // its own switch (DISABLE_VULKAN_OBS_CAPTURE=1).
 bool host_foreign_hooks_obs();
 
+// The overlays among them that draw inside vkQueuePresentKHR on the present's
+// queue (RivaTuner's OSD, the Steam, Discord and Epic overlays, ReShade):
+// their names as host_foreign_hooks says them, "" when none. Cheap enough to
+// ask every few seconds (a module lookup each).
+std::string host_foreign_hooks_present_overlay();
+
 // Windows' graphics modules in this process ("dxgi.dll d3d12.dll ...", ""
 // when none or not Windows). Said before and after the swapchain is made: a
 // Vulkan driver that presents through DXGI loads them inside

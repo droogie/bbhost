@@ -499,6 +499,26 @@ bool present_gpu_wait_default(VkDriverId driver) {
     return !present_legacy() && driver == VK_DRIVER_ID_AMD_PROPRIETARY;
 }
 
+// Whether an overlay that draws inside the present (host_foreign_hooks_present_overlay) is in
+// the process. Asked every two seconds: RivaTuner injects late (its injection delay, 15 s on
+// the #181 report's machine), after the swapchain is made. BBHOST_PRESENT_OVERLAY_WAIT=0: never.
+bool present_overlay_hooked() {
+    static const bool off = present_env_off("BBHOST_PRESENT_OVERLAY_WAIT");
+    if (off) return false;
+    static std::chrono::steady_clock::time_point next{};
+    static bool hooked = false;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next) return hooked;
+    next = now + std::chrono::seconds(2);
+    const std::string which = host_foreign_hooks_present_overlay();
+    if (!which.empty() != hooked) {
+        hooked = !which.empty();
+        host_log("present: %s", hooked ? ("an overlay draws inside the present (" + which + "): the present waits for the frame's copy").c_str()
+                                        : "no overlay draws inside the present now");
+    }
+    return hooked;
+}
+
 const char* present_mode_name(VkPresentModeKHR m) {
     switch (m) {
         case VK_PRESENT_MODE_IMMEDIATE_KHR: return "IMMEDIATE";
@@ -1845,7 +1865,13 @@ bool vk_present() {
     const auto t_submitted = std::chrono::steady_clock::now();
     // The frame done on the GPU before the present is asked for, on no lock
     // (BBHOST_PRESENT_GPU_WAIT). Bounded: a lost device signals nothing.
-    if (g_vk.gpu_wait) {
+    // An overlay that draws inside vkQueuePresentKHR (RivaTuner's OSD, the Steam or Discord
+    // overlay) submits its draw on the present's queue, and on NVIDIA the copy went on the
+    // renderer's: GPU-bound, the copy landed after the OSD's draw and covered it - the OSD
+    // flickered or was gone in the world (issue #181). With such a hook loaded and the copy on
+    // another queue, the present waits for the copy (as BBHOST_PRESENT_GPU_WAIT=1 does).
+    const bool overlay_wait = !own_queue && g_vk.present_queue && present_overlay_hooked();
+    if (g_vk.gpu_wait || overlay_wait) {
         present_step("waiting for the frame on the GPU");
         slow_calls::Scope timed(kCopyGpuSite);
         vkWaitForFences(g_vk.device, 1, &g_vk.fence, VK_TRUE, 1000000000ull);

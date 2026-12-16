@@ -14,11 +14,12 @@ struct Hook {
     const char* module;  // the file a process holds when the hook is in (Linux: part of the name)
     const char* what;
     bool obs;
+    bool in_present = true;  // draws its own image inside the present (an OSD, an overlay)
 };
 
 #if defined(_WIN32)
 constexpr Hook kHooks[] = {
-    {"graphics-hook64.dll", "OBS game capture", true},
+    {"graphics-hook64.dll", "OBS game capture", true, false},
     {"RTSSHooks64.dll", "RivaTuner Statistics Server", false},
     {"GameOverlayRenderer64.dll", "the Steam overlay", false},
     {"DiscordHook64.dll", "the Discord overlay", false},
@@ -28,7 +29,7 @@ constexpr Hook kHooks[] = {
 };
 #else
 constexpr Hook kHooks[] = {
-    {"libobs_vkcapture", "OBS game capture (obs-vkcapture)", true},
+    {"libobs_vkcapture", "OBS game capture (obs-vkcapture)", true, false},
     {"libMangoHud", "MangoHud", false},
     {"gameoverlayrenderer", "the Steam overlay", false},
     {"libVkLayer_MESA_overlay", "Mesa's overlay layer", false},
@@ -63,6 +64,16 @@ std::string host_foreign_hooks() {
     std::string out;
     for (const Hook& h : kHooks) {
         if (!loaded(h.module)) continue;
+        if (!out.empty()) out += ", ";
+        out += std::string(h.what) + " (" + h.module + ")";
+    }
+    return out;
+}
+
+std::string host_foreign_hooks_present_overlay() {
+    std::string out;
+    for (const Hook& h : kHooks) {
+        if (!h.in_present || !loaded(h.module)) continue;
         if (!out.empty()) out += ", ";
         out += std::string(h.what) + " (" + h.module + ")";
     }
