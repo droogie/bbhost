@@ -117,6 +117,7 @@ int host_audio_open(unsigned freq, unsigned channels, bool is_float, unsigned fr
     Out& o = g_outs[h];
     o.stream = st;
     SDL_SetAudioStreamGetCallback(st, on_device_get, &o);
+    if (host_audio_muted()) SDL_SetAudioStreamGain(st, 0.0f);
     SDL_ResumeAudioStreamDevice(st);
     o.frame_bytes = channels * (is_float ? 4u : 2u);
     o.write_bytes = o.frame_bytes * frames_per_write;
@@ -256,12 +257,24 @@ void host_audio_write(int handle, const void* data, unsigned frames) {
 #endif
 }
 
+// BBHOST_MUTE=1: every output at gain 0 - the game runs and paces its audio
+// as ever, nothing is heard (test runs on a PC someone is using).
+bool host_audio_muted() {
+    static const bool muted = [] {
+        const char* e = std::getenv("BBHOST_MUTE");
+        const bool on = e && e[0] == '1';
+        if (on) host_log("audio: muted (BBHOST_MUTE=1)");
+        return on;
+    }();
+    return muted;
+}
+
 void host_audio_set_gain(int handle, float gain) {
 #if defined(BBHOST_HAVE_SDL3)
     std::lock_guard<std::mutex> lock(g_mu);
     auto it = g_outs.find(handle);
     if (it != g_outs.end() && !it->second.closing.load()) {
-        SDL_SetAudioStreamGain(it->second.stream, gain);
+        SDL_SetAudioStreamGain(it->second.stream, host_audio_muted() ? 0.0f : gain);
     }
 #else
     (void)handle;

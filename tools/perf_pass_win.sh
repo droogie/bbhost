@@ -18,6 +18,8 @@
 # switches, ...); PERF_ETW=<seconds>: a WPR CPU trace that long, from PERF_ETW_AT
 # (70) seconds into the run (tools/etw: one UAC prompt), reported into
 # build/perf/NAME.etw.txt by thread, module and function.
+# PERF_MUTE (1): the game silent (BBHOST_MUTE; a PERF_PLAY session keeps its
+# sound); 0 to hear it.
 # PERF_GAMEPAD (1): a controller drives the game too (0: BBHOST_NO_GAMEPAD, for
 # a run nothing should touch); PERF_DEBUG_MENU (1): the Debug Menu plugin is on
 # (its DLL must be in the exe's plugins/: tools/win_build_msys2.sh builds the
@@ -139,6 +141,7 @@ uncap=()
 [ "${PERF_UNCAPPED:-1}" = 1 ] && uncap=(BBHOST_UNCAP=1 BBHOST_BENCH_UNCAPPED=1)
 env BBHOST_CONFIG_DIR="$root/$out/cfg" BBHOST_SETUP_WINDOW=0 BBHOST_NO_GAMEPAD=$nogamepad BBHOST_SKIP_INTRO=1 \
     BBHOST_HEADLESS=${PERF_HEADLESS:-1} BBHOST_FRAME_STATS=1 $([ "${PERF_PLAY:-0}" = 1 ] || echo BBHOST_GAME_FPS=60) \
+    $([ "${PERF_PLAY:-0}" = 1 ] || echo BBHOST_MUTE=${PERF_MUTE:-1}) \
     BBHOST_EXIT_SECONDS=$secs BBHOST_AUTOPRESS="$taps" "${uncap[@]}" "${play[@]}" "${reqs[@]}" "$@" \
     timeout $((secs + 120)) "$exe" --config "$root/$out/cfg/bbhost.toml" > "$out/$NAME.log" 2>&1
 echo "exit $?" >> "$out/$NAME.log"
