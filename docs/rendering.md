@@ -1177,7 +1177,8 @@ hands a range out again only after an end-of-pipe label behind the work that
 used it has landed, and a label lands only once the host's submission has
 completed, so a renamed copy holds what its draws read until the GPU has
 done with them: in the census, 70% of constant-buffer bindings and 10% of
-vertex records lie in the heap. `BBHOST_GXVK_ARENA=1` binds those where they
+vertex records lie in the heap. `BBHOST_GXVK_ARENA=1` (the default since
+v0.2.38; `=0` for today's path) binds those where they
 are, in the heap's import - a vertex record as far as its draw reads -
 without the snapshot copy or the lookups. Every run it is used
 proves the rule again: each hand-out is a record, each binding stamps the

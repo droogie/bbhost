@@ -24,9 +24,9 @@
 // too: its records are dropped, and it records no more hand-outs and looks up
 // no more bindings, so the run costs what today's path costs.
 //
-// BBHOST_GXVK_ARENA=1 binds in place; =compare keeps today's path and checks
-// every binding of the heap as 1 would bind it (the records and the bytes,
-// every one). Off (0, the default) nothing here runs.
+// BBHOST_GXVK_ARENA=1 (the default since v0.2.38) binds in place; =compare
+// keeps the old path and checks every binding of the heap as 1 would bind it
+// (the records and the bytes, every one). =0: the old path, nothing here runs.
 #include "host/gxvk.h"
 
 #include "host/gpu.h"
@@ -64,9 +64,9 @@ Arena g_mode = Arena::kOff;  // tests/gxvk_arena_test.cpp sets it (arena_test_re
 #else
 const Arena g_mode = [] {
     const char* e = std::getenv("BBHOST_GXVK_ARENA");
-    if (!e || !*e) return Arena::kOff;
+    if (!e || !*e) return Arena::kInPlace;  // the default since v0.2.38
     if (std::strcmp(e, "compare") == 0) return Arena::kCompare;
-    return e[0] == '1' ? Arena::kInPlace : Arena::kOff;  // (2 is gone: arena_region says so)
+    return e[0] == '0' ? Arena::kOff : Arena::kInPlace;  // (2 is gone: arena_region says so)
 }();
 #endif
 
