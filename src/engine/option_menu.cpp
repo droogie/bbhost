@@ -162,7 +162,7 @@ const char kOurDeckName[] = "PCDeck";
 // Items. Each is read once at start, which its line help says.
 const char kOurEnhanceName[] = "PCEnhance";
 // The upscaler and what goes with it - Upscaling, its quality, Sharpness, Frame
-// generation, Reflection quality: the launcher's and F10's Graphics rows that
+// generation, character motion: the launcher's and F10's Graphics rows that
 // PC Graphics, whose seven slots are full, has no room for.
 const char kOurUpscaleName[] = "PCUpscale";
 
@@ -235,7 +235,7 @@ constexpr std::uint32_t kSystemUpscaleRowId = 110014;
 // motion (125006; 125041 Precise, 125042 Off), then the two pick
 // lists - Upscaling (125032..125035, TAA 125040) and its quality
 // (125036..125039).
-constexpr std::uint32_t kUpFrameGen = 125000, kUpSharpness = 125001, kUpReflection = 125002, kUpScaler = 125003,
+constexpr std::uint32_t kUpFrameGen = 125000, kUpSharpness = 125001, kUpScaler = 125003,
                         kUpQuality = 125004, kUpTaaStrength = 125005, kUpCharMotion = 125006;
 // PC Enhancements, 124000: six toggles, each for the next start (124000
 // was The Old Hunters, part of bbhost since: engine/patch_manifest.cpp).
@@ -762,7 +762,7 @@ constexpr int kEnhanceRows = static_cast<int>(sizeof(g_enhance) / sizeof(g_enhan
 // PC Upscaling: the settings by their index, as F10 and the setup window keep
 // them (host/options.cpp) - one setting, one order, three front ends. Frame
 // generation a toggle (on Windows alone: AMD's FidelityFX, no row elsewhere),
-// Sharpness a slider (its 0-100% in tenths), Reflection quality a left/right
+// Sharpness a slider (its 0-100% in tenths), character motion a left/right
 // pair, and the two lists last: a pick list opens over the rows under it (as
 // PC Settings' two do).
 Toggle g_up_frame_gen{"frame_generation", kUpFrameGen, 0, 0xff};
@@ -771,10 +771,9 @@ Slider g_up_sharpness{"sharpness", kUpSharpness, 0, 0xff};
 // has no rows that hide (F10 and the setup window show it under Upscaling, with
 // TAA alone).
 Slider g_up_taa_strength{"taa_strength", kUpTaaStrength, 0, 0xff};
-const Choice kReflectionQualities[2] = {{0, 125030}, {1, 125031}};
-std::uint8_t g_up_reflection = 0, g_up_reflection_last = 0xff;
-// Character motion: Precise or Off (the game's velocity map alone), a pair as
-// Reflection quality is.
+// Character motion: Precise or Off (the game's velocity map alone), a left/right
+// pair. (Reflection quality, 125002 and its 125030/125031, left the section:
+// reflections are On/Off at a quarter size, host/options.cpp.)
 const Choice kCharMotions[2] = {{0, 125041}, {1, 125042}};
 std::uint8_t g_up_char_motion = 0, g_up_char_motion_last = 0xff;
 // Off, TAA, FSR 3, FSR 4, DLSS: the option's own order (host/options.cpp), TAA's message after the list's.
@@ -848,7 +847,6 @@ void seed_upscale() {
     seed(g_up_frame_gen);
     seed(g_up_sharpness);
     seed(g_up_taa_strength);
-    g_up_reflection = g_up_reflection_last = static_cast<std::uint8_t>(std::max(0, host_opt_index("ssr_quality")) == 1 ? 1 : 0);
     g_up_char_motion = g_up_char_motion_last = static_cast<std::uint8_t>(host_opt_index("char_motion") == 1 ? 1 : 0);
     g_up_scaler = g_up_scaler_last = std::max(0, host_opt_index("upscaler"));
     g_up_quality = g_up_quality_last = std::max(0, host_opt_index("upscale_quality"));
@@ -871,10 +869,6 @@ void push_upscale() {
             value = last = std::max(0, host_opt_index(key));
         }
     };
-    std::int32_t reflection = g_up_reflection, reflection_last = g_up_reflection_last;
-    pick("ssr_quality", reflection, reflection_last);
-    g_up_reflection = static_cast<std::uint8_t>(reflection);
-    g_up_reflection_last = static_cast<std::uint8_t>(reflection_last);
     std::int32_t char_motion = g_up_char_motion, char_motion_last = g_up_char_motion_last;
     pick("char_motion", char_motion, char_motion_last);
     g_up_char_motion = static_cast<std::uint8_t>(char_motion);
@@ -1056,8 +1050,6 @@ GUEST_ABI void pc_upscale_handler(void* dialog, void* params) {
 #endif
     add_slider_row(dialog, &g_up_sharpness.value, g_up_sharpness.id, default_of(g_up_sharpness));
     add_slider_row(dialog, &g_up_taa_strength.value, g_up_taa_strength.id, default_of(g_up_taa_strength));
-    add_pair_row(dialog, &g_up_reflection, kUpReflection, kReflectionQualities,
-                 static_cast<std::uint8_t>(std::max(0, host_opt_default_index("ssr_quality")) == 1 ? 1 : 0));
     add_pair_row(dialog, &g_up_char_motion, kUpCharMotion, kCharMotions,
                  static_cast<std::uint8_t>(host_opt_default_index("char_motion") == 1 ? 1 : 0));
     // The upscalers this platform offers, and the one chosen (host/upscaler.h upscaler_offered).
