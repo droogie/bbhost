@@ -3362,6 +3362,7 @@ struct GuestUpload {
     std::uint64_t base;
     std::uint32_t tsharp[8];
     std::uint32_t mip, layer, x, y, w, h, row_bytes;
+    std::uint64_t gen;  // the resource's generation at the call (0: not known)
     std::vector<std::uint8_t> data;
 };
 const bool g_native_uploads = [] {
@@ -3427,6 +3428,10 @@ std::uint64_t native_upload(const std::uint64_t* f) {
         g_upload_no_tsharp.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
+    // Which resource the rows are for: by the token the memory's surface may
+    // still be a dead resource's image (retirement waits for the GPU), which
+    // must not take them.
+    if (GxResourceInfo ri; gx_resource_at(memory, 1, &ri) && ri.memory == memory) up.gen = ri.gen;
     up.mip = subresource % mips;
     up.layer = subresource / mips;
     const std::uint32_t mw = std::max(1u, static_cast<std::uint32_t>(width) >> up.mip), mh = std::max(1u, static_cast<std::uint32_t>(height) >> up.mip);
@@ -7242,7 +7247,7 @@ void hle_gx_upload_token(std::uint64_t id) {
         up = std::move(it->second);
         g_uploads.erase(it);
     }
-    host_gpu_upload_region(up.base, up.tsharp, up.mip, up.layer, up.x, up.y, up.w, up.h, up.data.data(), up.data.size(), up.row_bytes);
+    host_gpu_upload_region(up.base, up.tsharp, up.gen, up.mip, up.layer, up.x, up.y, up.w, up.h, up.data.data(), up.data.size(), up.row_bytes);
 }
 
 void hle_gx_fill_token(std::uint64_t id, const std::uint32_t* ctx) {

@@ -592,6 +592,9 @@ struct Surface {
     // That resource's generation (GxResourceInfo::gen) at the last upload: the
     // surface is that resource's image, and goes with it (retire_surfaces_locked).
     std::uint64_t gx_gen = 0;
+    // The generation an upload token last wrote rows for (0: none): those
+    // texels are that resource's, never a later one's to adopt by written_seq.
+    std::uint64_t written_gen = 0;
     std::uint64_t gx_memory = 0, gx_bytes = 0;  // that resource's own memory: the surface's layout can reach past it
     std::uint8_t gx_type = 0;  // that resource's type (GxResourceInfo::type): 1 a buffer, 2-4 a texture
     bool gx_dirty = false;  // GX mapped it since its upload (textures_gx_written): upload it again
@@ -1853,6 +1856,7 @@ void surface_written(Surface& sf) {
     sf.written_flip = hle_video_flip_count();
     sf.written_ms = now_ms();
     sf.written_seq = hle_gnm_cp_job_seq();
+    sf.written_gen = 0;  // a write of unknown owner (an upload token sets its own after)
 }
 // Surfaces whose image is in host memory for want of video memory
 // (textures_return_from_host_locked looks for them only while there are any).
@@ -3492,7 +3496,7 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
             // image (no ping-pong between an old view and the new resource's).
             GxResourceInfo live;
             other_gen = gx_resource_at(sf.base, std::max<std::size_t>(sf.total_src, 1), &live) && live.gen != sf.gx_gen;
-            if (other_gen && sf.written_seq > live.created_submit) {
+            if (other_gen && sf.written_seq > live.created_submit && (!sf.written_gen || sf.written_gen == live.gen)) {
                 // Written (an upload or copy token, a shader) by a submission
                 // made after the memory's resource was created: its image now.
                 sf.gx_gen = live.gen;
@@ -4707,7 +4711,8 @@ bool textures_create_ahead_locked(const std::uint32_t* w, std::uint64_t gen, boo
         // upload tokens, which carry the data it was created with, reached
         // the image before this job did: the image is this resource's.
         GxResourceInfo live;
-        if (sf.written_seq && gx_resource_at(base, 1, &live) && live.gen == gen && sf.written_seq > live.created_submit) {
+        if (sf.written_seq && gx_resource_at(base, 1, &live) && live.gen == gen && sf.written_seq > live.created_submit &&
+            (!sf.written_gen || sf.written_gen == gen)) {
             sf.gx_gen = gen;
             g_ahead_adopted.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -4927,7 +4932,7 @@ void take_pending_updates_locked(const Surface& sf) {
             continue;
         }
         const std::vector<std::uint8_t> rows = tex_update_packed(u, esize);
-        if (!textures_upload_region_locked(base, nullptr, u.mip, u.slice, u.x, u.y, u.w, u.h, rows.data(), rows.size(), u.w * esize)) {
+        if (!textures_upload_region_locked(base, nullptr, 0, u.mip, u.slice, u.x, u.y, u.w, u.h, rows.data(), rows.size(), u.w * esize)) {
             g_tex_updates_refused.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
@@ -4951,12 +4956,34 @@ void take_pending_updates_locked(const Surface& sf) {
 // dispatch and the cache re-untiled them at the next bind; here the image
 // takes the rows directly and is marked GPU-written, so nothing re-uploads
 // it from the memory the rows never reached.
-std::atomic<std::uint64_t> g_region_uploads{0}, g_region_bytes{0}, g_region_created{0}, g_region_no_surface{0}, g_region_out_of_range{0};
+std::atomic<std::uint64_t> g_region_uploads{0}, g_region_bytes{0}, g_region_created{0}, g_region_no_surface{0}, g_region_out_of_range{0},
+    g_region_other_gen{0};
 
-bool textures_upload_region_locked(std::uint64_t base, const std::uint32_t* tsharp, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
+bool textures_upload_region_locked(std::uint64_t base, const std::uint32_t* tsharp, std::uint64_t gen, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
                                    std::uint32_t y, std::uint32_t w, std::uint32_t h, const void* data, std::size_t bytes, std::uint32_t row_bytes) {
     const ResolveKind resolve_kind("upload token");
     auto it = g_surfaces.find(base);
+    // The surface is another resource's image (a dead one's, not yet retired,
+    // or one made before this resource over the same memory): writing the
+    // rows into it would leave this resource the old texels wherever the rows
+    // do not reach, and the old one's adopted later (written_seq). Replace it
+    // with this resource's, made from its T#. BBHOST_UPLOAD_GEN=0: the old way.
+    static const bool by_gen = [] {
+        const char* e = std::getenv("BBHOST_UPLOAD_GEN");
+        return !e || e[0] != '0';
+    }();
+    if (by_gen && gen && tsharp && it != g_surfaces.end() && it->second.gx_gen && it->second.gx_gen != gen && res_identity_on()) {
+        Surface& old = it->second;
+        tex_event(base, old.total_src, "upload token 0x%llx: the image is generation %llu's, the rows generation %llu's: replaced",
+                  static_cast<unsigned long long>(base), static_cast<unsigned long long>(old.gx_gen), static_cast<unsigned long long>(gen));
+        bump_view_epoch();
+        for (auto& v : old.views) defer_destroy_view(v.second);
+        defer_destroy_image(old.image, old.memory);
+        note_surface_erased(old);
+        g_surfaces.erase(it);
+        it = g_surfaces.end();
+        g_region_other_gen.fetch_add(1, std::memory_order_relaxed);
+    }
     // Texture quality: the rows land on a texture at full size, made so for
     // good (texture_full_size_locked); a reduced one is made again from its
     // memory first.
@@ -4968,7 +4995,7 @@ bool textures_upload_region_locked(std::uint64_t base, const std::uint32_t* tsha
         it = g_surfaces.find(base);
     }
     if (it == g_surfaces.end() && tsharp) {
-        if (textures_create_ahead_locked(tsharp)) g_region_created.fetch_add(1, std::memory_order_relaxed);
+        if (textures_create_ahead_locked(tsharp, gen)) g_region_created.fetch_add(1, std::memory_order_relaxed);
         it = g_surfaces.find(base);
     }
     if (const std::uint64_t probe = tex_probe_base(); probe && base == probe) {
@@ -5029,6 +5056,7 @@ bool textures_upload_region_locked(std::uint64_t base, const std::uint32_t* tsha
     b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     rec().pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     static_changed(sf);
+    if (gen) sf.gx_gen = sf.written_gen = gen;  // the rows are this resource's: so is the image
     if (!sf.gpu_written) {
         sf.gpu_written = true;
         sf.watched = false;
@@ -5655,7 +5683,7 @@ void retire_surfaces_locked() {
                     ++it;
                     continue;
                 }
-                if (sf.written_seq > e.after) {
+                if (sf.written_seq > e.after && sf.written_gen != e.gen) {
                     // Written by a submission made after the resource died:
                     // the image is a newer owner's now (a resource made over the
                     // memory and drawn into before this ran).
@@ -7138,10 +7166,10 @@ void textures_report() {
              static_cast<unsigned long long>(g_census_unexplained_exact.load()), static_cast<unsigned long long>(g_census_unregistered.load()),
              static_cast<unsigned long long>(g_census_unmapped.load()));
     host_log("texture: upload tokens: regions copied into images %llu (%llu MiB), surfaces created for them %llu, without a surface %llu, "
-             "out of range %llu",
+             "out of range %llu, another resource's image replaced %llu",
              static_cast<unsigned long long>(g_region_uploads.load()), static_cast<unsigned long long>(g_region_bytes.load() >> 20),
              static_cast<unsigned long long>(g_region_created.load()), static_cast<unsigned long long>(g_region_no_surface.load()),
-             static_cast<unsigned long long>(g_region_out_of_range.load()));
+             static_cast<unsigned long long>(g_region_out_of_range.load()), static_cast<unsigned long long>(g_region_other_gen.load()));
     {
         std::lock_guard<std::mutex> lk(g_tex_updates_mu);
         host_log("texture: YEBIS updates kept for the texture made for them (host/tex_update.h): %llu kept, %llu taken as the texture was made, "

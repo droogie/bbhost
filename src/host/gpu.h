@@ -614,7 +614,7 @@ bool host_gpu_fill(std::uint64_t va, std::size_t bytes, const float rgba[4], std
 // into the surface's image, which then holds what guest memory does not.
 // `tsharp` (the resource's, base filled in) creates the surface when the
 // cache has none yet; null when the registry has no T# for it.
-bool host_gpu_upload_region(std::uint64_t base, const std::uint32_t* tsharp, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
+bool host_gpu_upload_region(std::uint64_t base, const std::uint32_t* tsharp, std::uint64_t gen, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
                             std::uint32_t y, std::uint32_t w, std::uint32_t h, const void* data, std::size_t bytes, std::uint32_t row_bytes);
 // A texture-to-texture copy from a copy-image token. Each side is
 // a T# (the resource's, base filled in) with a subresource and an offset; the

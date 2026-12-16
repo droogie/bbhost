@@ -13008,10 +13008,10 @@ bool host_gpu_fill(std::uint64_t va, std::size_t bytes, const float rgba[4], std
     return false;
 }
 
-bool host_gpu_upload_region(std::uint64_t base, const std::uint32_t* tsharp, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
+bool host_gpu_upload_region(std::uint64_t base, const std::uint32_t* tsharp, std::uint64_t gen, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
                             std::uint32_t y, std::uint32_t w, std::uint32_t h, const void* data, std::size_t bytes, std::uint32_t row_bytes) {
     std::lock_guard<GpuMutex> lock(g.mu);
-    return g.ok && textures_upload_region_locked(base, tsharp, mip, layer, x, y, w, h, data, bytes, row_bytes);
+    return g.ok && textures_upload_region_locked(base, tsharp, gen, mip, layer, x, y, w, h, data, bytes, row_bytes);
 }
 
 bool host_gpu_copy_image_region(const GpuImageCopy& c) {

@@ -2846,7 +2846,7 @@ void textures_prewait_for_submit();                 // without g.mu: the same wa
 // `deferrable`: the creating thread's job (host_gpu_texture_create_ahead), whose upload may be recorded once its
 // copy is done (BBHOST_GXVK_AHEAD_DEFER, textures.cpp).
 bool textures_create_ahead_locked(const std::uint32_t* tsharp, std::uint64_t gen = 0, bool deferrable = false);
-bool textures_upload_region_locked(std::uint64_t base, const std::uint32_t* tsharp, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
+bool textures_upload_region_locked(std::uint64_t base, const std::uint32_t* tsharp, std::uint64_t gen, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
                                    std::uint32_t y, std::uint32_t w, std::uint32_t h, const void* data, std::size_t bytes, std::uint32_t row_bytes);
 bool textures_copy_image_region_locked(const GpuImageCopy& c);
 // A colour target created where a shader stored a texture of its size and
