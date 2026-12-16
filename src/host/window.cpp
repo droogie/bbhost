@@ -3409,7 +3409,7 @@ bool host_window_pump() {
         static bool showing = false;
         static std::chrono::steady_clock::time_point since{};
         const auto now = std::chrono::steady_clock::now();
-        constexpr float kIn = 0.35f, kHold = 5.0f, kOut = 0.5f;
+        constexpr float kIn = 0.4f, kHold = 5.0f, kOut = 0.4f;
         float t = showing ? std::chrono::duration<float>(now - since).count() : 0.0f;
         if (showing && t > kIn + kHold + kOut) showing = false;
         if (!showing) {
@@ -3429,8 +3429,11 @@ bool host_window_pump() {
             }
             // Sized from a 1080p layout, the HUD's own 16:9 height.
             const float u = std::min(dh / 1080.0f, dw / 1920.0f);
-            const float in = std::min(1.0f, t / kIn), ease = 1.0f - (1.0f - in) * (1.0f - in) * (1.0f - in);
-            const float alpha = t < kIn ? in : t > kIn + kHold ? std::max(0.0f, 1.0f - (t - kIn - kHold) / kOut) : 1.0f;
+            // A toast: slides in from the right edge (eased out), holds, slides
+            // back out the way it came (eased in), fading a little on the way.
+            const float in = std::min(1.0f, t / kIn), out = std::clamp((t - kIn - kHold) / kOut, 0.0f, 1.0f);
+            const float slide = t < kIn ? 1.0f - (1.0f - in) * (1.0f - in) * (1.0f - in) : 1.0f - out * out * out;
+            const float alpha = std::min(1.0f, 0.35f + 0.65f * slide);
             const auto a = [&](std::uint32_t rgba) {
                 return (rgba & 0xffffff00u) | static_cast<std::uint32_t>(static_cast<float>(rgba & 0xffu) * alpha);
             };
@@ -3440,8 +3443,11 @@ bool host_window_pump() {
             const float text_w = std::max({host_overlay_text_width(name_s, name), host_overlay_text_width(desc_s, desc),
                                            host_overlay_text_width(head_s, "TROPHY UNLOCKED")});
             const float gem = 46.0f * u, pad = 18.0f * u;
-            const float box_w = std::min(dw - 40.0f * u, gem + 4.5f * pad + text_w), box_h = 92.0f * u;
-            const float bx = (dw - box_w) * 0.5f, by = 28.0f * u - (1.0f - ease) * (box_h + 40.0f * u);
+            const float margin = 24.0f * u;
+            const float box_w = std::min(dw - 2.0f * margin, gem + 4.5f * pad + text_w), box_h = 92.0f * u;
+            // Top right, below the game's Blood Echoes and Insight counters
+            // (which reach about 165 of 1080) and bbhost's FPS line.
+            const float bx = dw - margin - box_w + (1.0f - slide) * (box_w + margin + 8.0f), by = 184.0f * u;
             // The grade's colour: the gem's face, and a lighter edge.
             std::uint32_t face = 0x9a6a3eff, edge = 0xd2a274ff;  // bronze
             if (shown.grade == TrophyGrade::Silver) face = 0x9aa3adff, edge = 0xe0e6ecff;
