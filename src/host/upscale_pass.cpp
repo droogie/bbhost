@@ -193,12 +193,12 @@ std::uint64_t g_velo_used = 0;  // frames it was read in
 // its copy taken before the motion blur's dilation and the frame it is of.
 std::uint64_t g_velo_frame = 1, g_velo_cleared = 0, g_velo_copied = 0;
 // The scene before the frame's particles (upscale_particles_copy_locked): its
-// copy, the frame it was made in, and whether this frame's TAA can read it.
+// copy and the frame it was made in (this frame's when it is g_velo_frame - 1:
+// upscale_locked counts the frame on before TAA or the embers read it).
 OwnImage g_particles;
 VkFormat g_particles_format = VK_FORMAT_UNDEFINED;
 std::uint32_t g_particles_w = 0, g_particles_h = 0;
 std::uint64_t g_particles_frame = 0;
-bool g_particles_fresh = false;
 bool g_velo_camera_pass = false;
 struct VeloCopy {
     VkImage image = VK_NULL_HANDLE;
@@ -926,6 +926,11 @@ VkDescriptorSetLayout g_taa_set_layout = VK_NULL_HANDLE;
 VkPipelineLayout g_taa_layout = VK_NULL_HANDLE;
 VkPipeline g_taa_pipeline = VK_NULL_HANDLE;
 VkSampler g_taa_sampler = VK_NULL_HANDLE;  // linear, clamped: the history's Catmull-Rom taps
+// The scene before this frame's particles is there to read (upscale_particles_copy_locked).
+bool particles_fresh(const RtImage& scene) {
+    return g_particles.image && g_particles_frame + 1 == g_velo_frame && g_particles_w == scene.width && g_particles_h == scene.height;
+}
+
 // BBHOST_PARTICLE_MASK=show (a test): TAA's picture is the particle mask in red over the picture's light in blue.
 bool particle_mask_shown() {
     static const bool on = [] {
@@ -1033,8 +1038,7 @@ bool record_taa(VkCommandBuffer cb, const RtImage& scene, VkImageView depth, VkI
     OwnImage &read = g_taa_hist[g_taa_read], &write = g_taa_hist[g_taa_read ^ 1];
     const bool no_history = reset || !read.initialised;
     // The scene before this frame's particles (upscale_particles_copy_locked).
-    const bool particles = g_particles_fresh && g_particles.image && g_particles_w == scene.width && g_particles_h == scene.height;
-    g_particles_fresh = false;
+    const bool particles = particles_fresh(scene);
     if (glow) {
         barrier(cb, glow->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -1144,18 +1148,19 @@ bool ember_pipeline_locked() {
     static bool tried = false;
     if (tried) return g_ember_pipeline != VK_NULL_HANDLE;
     tried = true;
-    const VkDescriptorSetLayoutBinding binds[5] = {
+    const VkDescriptorSetLayoutBinding binds[6] = {
         {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {3, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    sli.bindingCount = 5;
+    sli.bindingCount = 6;
     sli.pBindings = binds;
     if (vkCreateDescriptorSetLayout(g.device, &sli, nullptr, &g_ember_set_layout) != VK_SUCCESS) return false;
-    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1;
     pli.pSetLayouts = &g_ember_set_layout;
@@ -1199,17 +1204,21 @@ bool record_embers(VkCommandBuffer cb, const OwnImage& picture, const RtImage& s
     }
     const VkDescriptorSet set = alloc_set_locked(g_ember_set_layout);
     if (!set) return false;
-    const VkDescriptorImageInfo infos[5] = {
+    // The particles' mask as TAA has it (taa_resolve.comp, step 5): the scene
+    // before the frame's particles, when this frame copied it.
+    const bool particles = particles_fresh(scene);
+    const VkDescriptorImageInfo infos[6] = {
         {VK_NULL_HANDLE, picture.view, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, scene.view, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, glow.view, VK_IMAGE_LAYOUT_GENERAL},
         {g.dummy_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
         {VK_NULL_HANDLE, g_embers.view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, particles ? g_particles.view : scene.view, VK_IMAGE_LAYOUT_GENERAL},
     };
-    const VkDescriptorType types[5] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                                       VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
-    VkWriteDescriptorSet wr[5] = {};
-    for (int k = 0; k < 5; ++k) {
+    const VkDescriptorType types[6] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                       VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE};
+    VkWriteDescriptorSet wr[6] = {};
+    for (int k = 0; k < 6; ++k) {
         wr[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         wr[k].dstSet = set;
         wr[k].dstBinding = static_cast<std::uint32_t>(k);
@@ -1217,8 +1226,8 @@ bool record_embers(VkCommandBuffer cb, const OwnImage& picture, const RtImage& s
         wr[k].descriptorType = types[k];
         wr[k].pImageInfo = &infos[k];
     }
-    vkUpdateDescriptorSets(g.device, 5, wr, 0, nullptr);
-    const std::uint32_t pc[4] = {g_ow, g_oh, g_w, g_h};
+    vkUpdateDescriptorSets(g.device, 6, wr, 0, nullptr);
+    const std::uint32_t pc[8] = {g_ow, g_oh, g_w, g_h, particles ? 1u : 0u, 0u, 0u, 0u};
     // The scene and the glow were drawn into: their writes before the reads.
     barrier(cb, scene.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -1856,7 +1865,7 @@ bool upscale_particles_copy_due(std::uint64_t base) {
         const char* e = std::getenv("BBHOST_PARTICLE_MASK");
         return !(e && e[0] == '0');
     }();
-    return on && base && upscaler_method() == kUpscaleTaa && g_particles_frame != g_velo_frame;
+    return on && base && upscaler_method() != 0 && g_particles_frame != g_velo_frame;
 }
 
 void upscale_particles_copy_locked(RtImage& scene) {
@@ -1892,7 +1901,6 @@ void upscale_particles_copy_locked(RtImage& scene) {
             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
     barrier(cb, k.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_ACCESS_SHADER_READ_BIT);
-    g_particles_fresh = true;
 }
 
 bool upscale_velo_copy_due(std::uint64_t base) { return base && base == g_velo_base && g_velo_copied != g_velo_frame; }
