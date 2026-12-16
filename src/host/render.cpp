@@ -28419,6 +28419,12 @@ static bool draw_impl(const GpuDraw& d) {
             const std::size_t c2 = rest.find(':');
             occurrence = std::strtoull(rest.c_str(), nullptr, 10);
             if (c2 != std::string::npos) min_flip = std::strtoull(rest.c_str() + c2 + 1, nullptr, 10);
+            // "...:t<seconds>": from that many seconds after the first draw this looks at, whatever the frame rate.
+            if (c2 != std::string::npos && rest[c2 + 1] == 't') {
+                static const auto t0 = std::chrono::steady_clock::now();
+                const double secs = std::strtod(rest.c_str() + c2 + 2, nullptr);
+                min_flip = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() >= secs ? 0 : ~0ull;
+            }
         }
         if (const std::size_t pc = want.find('%'); pc != std::string::npos) {  // "%<n>": at least n indices
             min_count = static_cast<std::uint32_t>(std::strtoul(want.c_str() + pc + 1, nullptr, 10));
@@ -28438,8 +28444,14 @@ static bool draw_impl(const GpuDraw& d) {
                      static_cast<unsigned long long>(occurrence), pl.name.c_str(), s.color[0] ? "bound" : "none",
                      static_cast<unsigned long long>(s.depth ? s.depth->base : 0));
             flush_locked();
+            // BBHOST_DUMP_AT_DRAW_MAXW=<n> (a test): only targets at most n wide (a pass's small targets, not every 4K one).
+            static const std::uint32_t max_w = [] {
+                const char* e = std::getenv("BBHOST_DUMP_AT_DRAW_MAXW");
+                return e ? static_cast<std::uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
+            }();
             for (auto& kv : g_rts) {
                 if (!kv.second.initialised) continue;
+                if (max_w && kv.second.width > max_w) continue;
                 char pth[96];
                 std::snprintf(pth, sizeof(pth), "build/rtd-%llu-%llx%s.ppm", static_cast<unsigned long long>(hle_video_flip_count()),
                               static_cast<unsigned long long>(kv.first), kv.second.depth ? "-depth" : "");

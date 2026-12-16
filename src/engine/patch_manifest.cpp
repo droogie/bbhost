@@ -810,12 +810,17 @@ std::vector<Manifest> built_in_manifests() {
 // the list (the PS1 plugin's 8-bit colour is scene-rgba8, API 18): a player
 // who had them on would otherwise keep them, with no row to turn them off. A
 // package unpacked over an older one still has them in its patches folder;
-// they are passed over, not applied twice.
+// they are passed over, not applied twice. Aerial Vectors 1/480 and 1/960
+// wrote the movement controller's momentum (0.95 a frame at 30) as one rate's
+// value at every rate - right at 960 only, and at 144 a jump kept 99% of its
+// speed each 1/30 s where the game keeps 95%: bbhost follows that constant
+// with the frame time itself (engine/frame_rate.cpp's redirected loads), which
+// the patch, on, turned off.
 bool retired_file(const std::string& file) {
     return file.rfind("screen-space-reflections", 0) == 0 || file.rfind("performance-v3-", 0) == 0 || file == "fov-uncap.toml" ||
            file.rfind("hd-motion-blur-", 0) == 0 || file == "unlock-game-region.toml" || file == "intel-tonemap-fix.toml" ||
            file == "disable-dynamic-light-shadow.toml" || file == "old-hunters.toml" || file == "rgba8f-color-space.toml" ||
-           file == "lower-specific-renders.toml" || file == "text-scale-50.toml";
+           file == "lower-specific-renders.toml" || file == "text-scale-50.toml" || file.rfind("aerial-vectors-", 0) == 0;
 }
 
 // By file name, a later directory's file replacing an earlier one's.
