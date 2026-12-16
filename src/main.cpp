@@ -1422,7 +1422,11 @@ int main(int argc, char** argv) {
     hle_fs_set_roots(cfg.app0.c_str(), cfg.data.empty() ? nullptr : cfg.data.c_str(),
                      cfg.tmp.empty() ? nullptr : cfg.tmp.c_str(), eboot,
                      cfg.mods.empty() ? nullptr : cfg.mods.c_str());
-    hle_fs_set_mod_layers(mods_enabled_dirs(mods_root(cfg.mods, hle_fs_map_path_base("/data"))));
+    {
+        std::vector<bool> bare;
+        const std::vector<std::string> dirs = mods_enabled_dirs(mods_root(cfg.mods, hle_fs_map_path_base("/data")), &bare);
+        hle_fs_set_mod_layers(dirs, bare);
+    }
 #if defined(BBHOST_HAVE_SDL3)
     if (compile_session) {
         const int rc = shader_compile_session();

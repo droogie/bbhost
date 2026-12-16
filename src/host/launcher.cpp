@@ -549,9 +549,10 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             if (std::make_pair(o.p.order, o.p.name) > std::make_pair(r.p.order, r.p.name)) r.on = false;
         }
     }
-    // The Mods tab (core/mods.h): each mod package in the mods folder, its
-    // switch ([mods] <folder>) saved with the rest, read again by Refresh
-    // (a switch changed and not yet saved keeps its place).
+    // The Mods tab (core/mods.h): each mod package in the mods folder, in load
+    // order, its switch ([mods] <folder>) and its place ([mod_order] <folder>,
+    // the arrows) saved with the rest, read again by Refresh (a switch or an
+    // order changed and not yet saved is kept).
     struct ModRow {
         ModInfo m;
         bool was = true;  // what the file says
@@ -559,9 +560,26 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
     const std::string mods_dir = mods_root(cfg.mods, cfg.data.empty() ? config_default_data_dir() : cfg.data);
     std::vector<ModRow> mod_rows;
     std::size_t mod_loose = 0;
+    bool mod_order_changed = false;  // the arrows moved one since the last save
     auto scan_mods = [&]() {
         std::vector<ModRow> next;
-        for (ModInfo& m : mods_scan(mods_dir)) {
+        std::vector<ModInfo> found = mods_scan(mods_dir);
+        if (mod_order_changed) {  // the order on screen, the folders new to it after
+            std::vector<ModInfo> kept;
+            for (const ModRow& o : mod_rows) {
+                for (ModInfo& m : found) {
+                    if (!m.folder.empty() && m.folder == o.m.folder) {
+                        kept.push_back(std::move(m));
+                        m.folder.clear();
+                    }
+                }
+            }
+            for (ModInfo& m : found) {
+                if (!m.folder.empty()) kept.push_back(std::move(m));
+            }
+            found = std::move(kept);
+        }
+        for (ModInfo& m : found) {
             ModRow r;
             r.was = m.enabled;
             for (const ModRow& o : mod_rows) {
@@ -807,7 +825,13 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             if (r.p.option.empty() && r.on != r.was && bare_key(r.p.name)) e.push_back({"patches", r.p.name, r.on ? "true" : "false"});
         }
         for (const ModRow& r : mod_rows) {
-            if (r.m.switchable && r.m.enabled != r.was) e.push_back({"mods", r.m.folder, r.m.enabled ? "true" : "false"});
+            if (r.m.switchable && r.m.enabled != r.was) e.push_back({"mods", mods_key(r.m.folder), r.m.enabled ? "true" : "false"});
+        }
+        if (mod_order_changed) {  // every mod's place, as the list shows them
+            int n = 0;
+            for (const ModRow& r : mod_rows) {
+                if (r.m.switchable) e.push_back({"mod_order", mods_key(r.m.folder), std::to_string(++n)});
+            }
         }
         if (quick_reentry != quick_reentry_was) e.push_back({"loading", "quick_reentry", quick_reentry ? "true" : "false"});
         if (all_post_processors != all_post_processors_was)
@@ -820,9 +844,15 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             return false;
         }
         for (PatchRow& r : patch_rows) r.was = r.on;
-        for (ModRow& r : mod_rows) {
-            r.was = r.m.enabled;
-            if (r.m.switchable) config_value_set("mods." + r.m.folder, r.m.enabled ? "true" : "false");
+        {
+            int n = 0;
+            for (ModRow& r : mod_rows) {
+                r.was = r.m.enabled;
+                if (!r.m.switchable) continue;
+                config_value_set("mods." + mods_key(r.m.folder), r.m.enabled ? "true" : "false");
+                if (mod_order_changed) config_value_set("mod_order." + mods_key(r.m.folder), std::to_string(++n));
+            }
+            mod_order_changed = false;
         }
         quick_reentry_was = quick_reentry;
         all_post_processors_was = all_post_processors;
@@ -2471,6 +2501,8 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 const ImVec2 back = head_actions(b1 + b2 + st.ItemSpacing.x);
                 std::error_code ec;
                 if (ui::ghost_button("Open the folder")) {
+                    // Made the first time with the example in it: the layout to copy.
+                    if (!std::filesystem::exists(mods_dir, ec) && mods_make_example(mods_dir)) scan_mods();
                     std::filesystem::create_directories(mods_dir, ec);
                     SDL_OpenURL(("file:///" + generic(mods_dir)).c_str());
                 }
@@ -2490,15 +2522,25 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             };
             if (mod_rows.empty() && !mod_loose) {
                 ui::card_begin("##nomods", ImVec2(w, 0), "NO MODS YET");
-                dim("A mod is a folder in the mods folder with the game's files it replaces, laid out as in the game folder "
-                    "(dvdroot_ps4/...), and a mod.toml naming it:");
+                dim("A mod is a folder in the mods folder, named for the mod, holding the game's files it replaces laid out "
+                    "as in the game folder (dvdroot_ps4/...). The game dump itself is never changed.");
                 ImGui::Dummy(ImVec2(0, 4 * scale));
                 ImGui::PushStyleColor(ImGuiCol_Text, ui::kIce);
-                ImGui::TextUnformatted("  mods/my-mod/mod.toml\n  mods/my-mod/dvdroot_ps4/...");
+                ImGui::TextUnformatted("  mods/My-Mod/dvdroot_ps4/...\n  mods/My-Mod/mod.toml   (optional)");
                 ImGui::PopStyleColor();
                 ImGui::Dummy(ImVec2(0, 4 * scale));
-                dim("mod.toml: name, version, author, description (all optional), and priority - lower is read first when "
-                    "two mods change the same file. Files put straight in the mods folder still work, ahead of every mod.");
+                dim("Each mod is switched on or off here, and they load in the order listed: where two change the same file, "
+                    "the one lower in the list wins. mod.toml can give a name, version, author and description. Files put "
+                    "straight in the mods folder still work, ahead of every mod.");
+                ImGui::Dummy(ImVec2(0, 4 * scale));
+                if (ui::ghost_button("Make the example mod")) {
+                    if (mods_make_example(mods_dir)) {
+                        scan_mods();
+                        SDL_OpenURL(("file:///" + generic(mods_dir)).c_str());
+                    }
+                }
+                ui::tooltip_for_item(nullptr, "Makes mods/Example-Mod - a mod with no game files, switched off, with notes in "
+                                              "plain words on where a mod's files go - and opens the mods folder.");
                 ui::card_end();
             }
             for (std::size_t i = 0; i < mod_rows.size(); ++i) {
@@ -2509,11 +2551,12 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 std::string sub = m.version.empty() ? std::string() : "v" + m.version;
                 if (!m.author.empty()) sub += (sub.empty() ? "by " : "  \u00b7  by ") + m.author;
                 sub += (sub.empty() ? "" : "  \u00b7  ") + std::to_string(m.file_count) + (m.file_count == 1 ? " file" : " files");
-                if (!m.has_files) sub += " (no dvdroot_ps4: nothing to read)";
+                if (!m.has_files) sub += " (no dvdroot_ps4 and no game folders: nothing to read)";
+                else if (m.bare) sub += "  ·  JSGME layout";
                 ImGui::BeginDisabled(!m.switchable || !m.error.empty());
                 bool on = m.enabled;
                 if (ui::toggle_row(m.name.c_str(), sub.c_str(), &on,
-                                   m.switchable ? nullptr : "Its folder's name has characters bbhost.toml's [mods] cannot hold: use letters, digits, - and _."))
+                                   m.switchable ? nullptr : "Its folder's name has = or \" in it, which bbhost.toml's [mods] cannot hold: rename the folder."))
                     r.m.enabled = on;
                 ImGui::EndDisabled();
                 if (!m.description.empty()) {
@@ -2521,7 +2564,35 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                     dim(m.description);
                 }
                 if (!m.error.empty()) ui::banner(ui::Icon::Warning, ui::kWarn, "mod.toml: " + m.error);
-                if (r.m.enabled != r.was) {
+                // Its place in the load order, and the arrows that move it.
+                if (mod_rows.size() > 1 && m.switchable) {
+                    ImGui::Dummy(ImVec2(0, 2 * scale));
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::PushStyleColor(ImGuiCol_Text, ui::kTextDim);
+                    ImGui::Text("Load order %zu of %zu%s", i + 1, mod_rows.size(),
+                                i + 1 == mod_rows.size() ? "  (loads last: wins where mods overlap)" : "");
+                    ImGui::PopStyleColor();
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(i == 0);
+                    if (ImGui::ArrowButton("##up", ImGuiDir_Up)) {
+                        std::swap(mod_rows[i], mod_rows[i - 1]);
+                        mod_order_changed = true;
+                    }
+                    ImGui::EndDisabled();
+                    ui::tooltip_for_item(nullptr, "Load earlier");
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(i + 1 >= mod_rows.size());
+                    if (ImGui::ArrowButton("##down", ImGuiDir_Down)) {
+                        std::swap(mod_rows[i], mod_rows[i + 1]);
+                        mod_order_changed = true;
+                    }
+                    ImGui::EndDisabled();
+                    ui::tooltip_for_item(nullptr, "Load later (wins over the mods above it)");
+                }
+                if (mod_order_changed) {
+                    ImGui::Dummy(ImVec2(0, 2 * scale));
+                    dim("Order changed: saved with Save or Play, read at the game's next start.");
+                } else if (r.m.enabled != r.was) {
                     ImGui::Dummy(ImVec2(0, 2 * scale));
                     dim("Changed: saved with Save or Play, read at the game's next start.");
                 }

@@ -1038,6 +1038,12 @@ if(UNIX)
   target_compile_definitions(config_test PRIVATE CONFIG_MUTANTS)  # the play-log migration's mutants
   add_dependencies(config_test bbhost_version)
   add_test(NAME config_test COMMAND config_test)
+  # The mods folder's packages (core/mods.h): both layouts, the load order,
+  # the switches and the example mod, in a temporary folder.
+  add_executable(mods_test tests/mods_test.cpp src/core/mods.cpp src/core/config.cpp src/core/config_move.cpp src/core/sfo.cpp)
+  target_include_directories(mods_test PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+  add_dependencies(mods_test bbhost_version)
+  add_test(NAME mods_test COMMAND mods_test)
   # The per-user settings folder's move on Linux (core/config_move.h), in
   # temporary folders: a HOME and XDG folders of its own.
   add_executable(config_move_test tests/config_move_test.cpp src/core/config.cpp src/core/config_move.cpp src/core/sfo.cpp)

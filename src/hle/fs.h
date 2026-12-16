@@ -14,7 +14,9 @@ const char* hle_fs_mods_root();  // host path of the asset overlay; empty when t
 // The enabled mod packages' folders (core/mods.h), read behind the mods
 // folder's loose files in this order (the first wins). At start, after
 // hle_fs_set_roots and before the game reads a file.
-void hle_fs_set_mod_layers(const std::vector<std::string>& dirs);
+// `bare` (parallel to dirs, empty: none): a layer laid out as dvdroot_ps4
+// itself (JSGME's mods) - it answers dvdroot_ps4/<path> with <dir>/<path>.
+void hle_fs_set_mod_layers(const std::vector<std::string>& dirs, const std::vector<bool>& bare = {});
 const char* hle_fs_app0_root();  // host path of the dump; empty when none is set
 // The game's update beside it (<game folder>-UPDATE or -patch, core/config.h's
 // config_game_folders), whose files /app0 reads find in place of the game
