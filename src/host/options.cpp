@@ -2649,16 +2649,19 @@ const char* upscaler_note() {
     const UpscalerCaps caps = upscaler_caps();
     const bool dlss = u == 4;
 #if !defined(_WIN32)
-    // Linux: FSR 3 through bbhost's FidelityFX library, DLSS through the NGX bridge, no FSR 4 (a Windows choice kept
-    // runs FSR 3).
-    if (!dlss && !caps.fsr_loaded) {
+    // Linux: FSR 3 through bbhost's FidelityFX library, DLSS through the NGX bridge; FSR 4 only through AMD's DLLs where
+    // asked for (linux_fsr4, experimental), else a Windows choice kept runs FSR 3.
+    if (!dlss && u == 3 && caps.fsr4) {
+        note = "FSR 4 through AMD's Windows DLLs and bbhost's PE loader: experimental, untested on Linux. FSR 3 is the tested one.";
+    } else if (!dlss && !caps.fsr_loaded) {
         note = "Not running: libbbhost_fidelityfx_vk.so did not load (it belongs beside bbhost, as the packages have it). The game's "
                "own anti-aliasing runs instead.";
     } else if (!dlss && !caps.fsr) {
         note = "FSR 3 is not available here" + (caps.fsr_reason.empty() ? std::string() : " (" + caps.fsr_reason + ")") +
                ": the game's own anti-aliasing runs instead.";
     } else if (!dlss && u == 3) {
-        note = "FSR 4 runs on Windows only: FSR 3 runs here instead.";
+        note = "FSR 4 is not running here (on Linux it is experimental: linux_fsr4 = true under [upscaler] in bbhost.toml, with AMD's "
+               "two FidelityFX DLLs from the Windows package beside bbhost): FSR 3 runs instead.";
     } else if (!dlss) {
         return g_set[kUpscaler].note;
     } else if (!caps.loaded) {

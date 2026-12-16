@@ -383,6 +383,11 @@ if(Vulkan_FOUND)
                                 src/host/copy_census.cpp src/host/copy_compare.cpp
                                 src/host/shader_patch.cpp src/host/translation_cache.cpp src/host/dxc.cpp src/host/shader_bundles.cpp)
   target_link_libraries(bbhost PRIVATE Vulkan::Vulkan gcn replay_common)
+  # FSR 4 on Linux through AMD's own Windows DLLs (host/pe_loader.h; experimental, off unless
+  # linux_fsr4 is on): x86-64 only, the DLLs' architecture.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    target_sources(bbhost PRIVATE src/host/pe_loader.cpp)
+  endif()
   # The render probe (plugin API 27's frame info, render hooks and
   # anti-aliasing claim checked on the GPU: examples/plugins/render_probe): an
   # example and a test aid, built beside bbhost, never into plugins/ - where
@@ -850,6 +855,9 @@ if(UNIX)
     target_include_directories(ngx_bridge_test PRIVATE src third_party/upscaler_bridge)
     target_link_libraries(ngx_bridge_test PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})
     add_executable(upscaler_load_test tests/upscaler_load_test.cpp src/host/upscaler.cpp src/host/upscaler_ffx.cpp)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+      target_sources(upscaler_load_test PRIVATE src/host/pe_loader.cpp)
+    endif()
     target_include_directories(upscaler_load_test PRIVATE src third_party/upscaler_bridge third_party/fidelityfx ${CMAKE_BINARY_DIR}/gen)
     target_link_libraries(upscaler_load_test PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})
     add_dependencies(upscaler_load_test bbhost_version)
