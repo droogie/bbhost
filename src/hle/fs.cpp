@@ -120,8 +120,12 @@ struct OverlayLayer {
     const OverlayIndex* index;  // null: no index, probe the disk
 };
 thread_local bool t_without_plugins = false;  // hle_fs_map_path_base
+// The player's mod packages (core/mods.h), behind the mods folder's loose
+// files: set once at start, before the game reads a file.
+std::vector<std::string> g_mod_layers;
 std::vector<OverlayLayer> overlay_layers() {
     std::vector<OverlayLayer> v{{&g_mods, nullptr}};
+    for (const std::string& m : g_mod_layers) v.push_back({&m, nullptr});
     if (!t_without_plugins) {
         const int n = g_plugin_layer_count.load(std::memory_order_acquire);
         for (int i = 0; i < n; ++i) v.push_back({&g_plugin_layers[static_cast<std::size_t>(i)], nullptr});
@@ -1302,6 +1306,17 @@ void hle_fs_set_roots(const char* app0, const char* data, const char* tmp, const
 }
 
 const char* hle_fs_mods_root() { return g_mods.c_str(); }
+
+void hle_fs_set_mod_layers(const std::vector<std::string>& dirs) {
+    g_mod_layers.clear();
+    for (const std::string& d : dirs) {
+        const std::string c = canonical_dir(d);
+        if (c.empty()) continue;
+        g_mod_layers.push_back(c);
+        if (std::find(g_allowed_roots.begin(), g_allowed_roots.end(), c) == g_allowed_roots.end()) g_allowed_roots.push_back(c);
+        host_log("FS mod=%s (behind the mods folder's own files)", c.c_str());
+    }
+}
 const char* hle_fs_app0_root() { return g_app0.c_str(); }
 const char* hle_fs_update_root() { return g_update.c_str(); }
 std::string hle_fs_game_file(const std::string& rel) {

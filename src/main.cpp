@@ -22,6 +22,7 @@
 #include "engine/sf_heap_probe.h"
 #include "guest_abi.h"
 #include "hle/fs.h"
+#include "core/mods.h"
 #include "hle/hle.h"
 #include "hle/modules.h"
 #include "host/discord_presence.h"
@@ -1421,6 +1422,7 @@ int main(int argc, char** argv) {
     hle_fs_set_roots(cfg.app0.c_str(), cfg.data.empty() ? nullptr : cfg.data.c_str(),
                      cfg.tmp.empty() ? nullptr : cfg.tmp.c_str(), eboot,
                      cfg.mods.empty() ? nullptr : cfg.mods.c_str());
+    hle_fs_set_mod_layers(mods_enabled_dirs(mods_root(cfg.mods, hle_fs_map_path_base("/data"))));
 #if defined(BBHOST_HAVE_SDL3)
     if (compile_session) {
         const int rc = shader_compile_session();

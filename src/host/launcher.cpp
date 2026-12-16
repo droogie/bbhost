@@ -4,6 +4,7 @@
 #include "bbhost_version.h"
 #include "core/config.h"
 #include "core/config_move.h"
+#include "core/mods.h"
 #include "core/sha256.h"
 #include "core/trophies.h"
 #include "engine/addr.h"
@@ -40,6 +41,7 @@
 #include <filesystem>
 #include <fstream>
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <string>
@@ -78,7 +80,9 @@ constexpr int kTextSizes[] = {100, 125, 150, 175, 200, 250, 300, 350, 400};
 const char* const kTextSizeLabels[] = {"100%", "125%", "150%", "175%", "200%", "250%", "300%", "350%", "400%"};
 
 // The window's pages, as the sidebar lists them.
-enum Page { kPageGame, kPageGraphics, kPageControls, kPageEnhancements, kPagePatches, kPageShaders, kPagePlugins, kPageSettings, kPageCount };
+// Patches, Plugins and Mods are one section in the sidebar ("Mods"), a tab each.
+enum Page { kPageGame, kPageGraphics, kPageControls, kPageEnhancements, kPagePatches, kPageShaders, kPagePlugins, kPageMods, kPageSettings, kPageCount };
+constexpr bool mods_section(int p) { return p == kPagePatches || p == kPagePlugins || p == kPageMods; }
 struct PageInfo {
     const char* name;
     const char* slug;  // its picture's name (BBHOST_SETUP_TEST=shot)
@@ -92,6 +96,7 @@ constexpr PageInfo kPages[kPageCount] = {
     {"Patches", "patches", launcher_ui::Icon::Patches},
     {"Shaders", "shaders", launcher_ui::Icon::Shaders},
     {"Plugins", "plugins", launcher_ui::Icon::Plugins},
+    {"Mods", "mods", launcher_ui::Icon::Folder},
     {"Settings", "settings", launcher_ui::Icon::Settings},
 };
 
@@ -359,7 +364,13 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
     window_size(scale, &win_w, &win_h);
     host_log("setup: menu text size %s (x%.2f; the screen's own x%.2f)", kTextSizeLabels[text_choice], static_cast<double>(scale),
              static_cast<double>(screen_scale));
-    SDL_Window* win = SDL_CreateWindow("bbhost launcher", win_w, win_h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    // A test's shots (BBHOST_SETUP_TEST=shot:/trophies:) draw into a hidden
+    // window: the pictures are read back from the renderer, and nothing
+    // comes over the screen of whoever is using the PC.
+    const char* shot_test = std::getenv("BBHOST_SETUP_TEST");
+    const bool hidden = shot_test && (!std::strncmp(shot_test, "shot:", 5) || !std::strncmp(shot_test, "trophies:", 9));
+    SDL_Window* win = SDL_CreateWindow("bbhost launcher", win_w, win_h,
+                                       SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (hidden ? SDL_WINDOW_HIDDEN : 0));
     SDL_Renderer* ren = win ? SDL_CreateRenderer(win, nullptr) : nullptr;
     if (!win || !ren) {
         host_log("setup: no window (%s); edit %s instead", SDL_GetError(), config_user_file().c_str());
@@ -538,6 +549,35 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             if (std::make_pair(o.p.order, o.p.name) > std::make_pair(r.p.order, r.p.name)) r.on = false;
         }
     }
+    // The Mods tab (core/mods.h): each mod package in the mods folder, its
+    // switch ([mods] <folder>) saved with the rest, read again by Refresh
+    // (a switch changed and not yet saved keeps its place).
+    struct ModRow {
+        ModInfo m;
+        bool was = true;  // what the file says
+    };
+    const std::string mods_dir = mods_root(cfg.mods, cfg.data.empty() ? config_default_data_dir() : cfg.data);
+    std::vector<ModRow> mod_rows;
+    std::size_t mod_loose = 0;
+    auto scan_mods = [&]() {
+        std::vector<ModRow> next;
+        for (ModInfo& m : mods_scan(mods_dir)) {
+            ModRow r;
+            r.was = m.enabled;
+            for (const ModRow& o : mod_rows) {
+                if (o.m.folder == m.folder) {
+                    m.enabled = o.m.enabled;
+                    r.was = o.was;
+                }
+            }
+            r.m = std::move(m);
+            next.push_back(std::move(r));
+        }
+        mod_rows = std::move(next);
+        mod_loose = mods_loose_files(mods_dir);
+    };
+    scan_mods();
+    int mods_tab = kPagePatches;  // the section's tab last shown
     auto patch_switch = [&](PatchRow& r) -> bool* {
         const std::string& o = r.p.option;
         if (o == "startup.skip_intro") return &skip_logos;
@@ -766,6 +806,9 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
         for (const PatchRow& r : patch_rows) {
             if (r.p.option.empty() && r.on != r.was && bare_key(r.p.name)) e.push_back({"patches", r.p.name, r.on ? "true" : "false"});
         }
+        for (const ModRow& r : mod_rows) {
+            if (r.m.switchable && r.m.enabled != r.was) e.push_back({"mods", r.m.folder, r.m.enabled ? "true" : "false"});
+        }
         if (quick_reentry != quick_reentry_was) e.push_back({"loading", "quick_reentry", quick_reentry ? "true" : "false"});
         if (all_post_processors != all_post_processors_was)
             e.push_back({"streaming", "all_post_processors", all_post_processors ? "true" : "false"});
@@ -777,6 +820,10 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             return false;
         }
         for (PatchRow& r : patch_rows) r.was = r.on;
+        for (ModRow& r : mod_rows) {
+            r.was = r.m.enabled;
+            if (r.m.switchable) config_value_set("mods." + r.m.folder, r.m.enabled ? "true" : "false");
+        }
         quick_reentry_was = quick_reentry;
         all_post_processors_was = all_post_processors;
         host_opt_set_index("window_mode", window_mode);
@@ -986,7 +1033,9 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             }
         };
         auto go = [&](int p) {
+            if (mods_section(p)) mods_tab = p;
             if (page == p) return;
+            if (p == kPageMods) scan_mods();
             page = p;
             page_at = ImGui::GetTime();
         };
@@ -1096,6 +1145,12 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 if (i == kPageShaders) {
                     if (cv.running && cv.total) std::snprintf(badge, sizeof(badge), "%d%%", static_cast<int>(100 * cv.done / cv.total));
                     else if (recommend_compile) dot = ui::kWarn;
+                }
+                // Patches, Plugins and Mods: one entry, the tab last shown.
+                if (i == kPagePlugins || i == kPageMods) continue;
+                if (i == kPagePatches) {
+                    if (ui::nav_item("Mods", ui::Icon::Plugins, mods_section(page), dot, nullptr)) go(mods_tab);
+                    continue;
                 }
                 if (ui::nav_item(kPages[i].name, kPages[i].icon, page == i, dot, badge[0] ? badge : nullptr)) go(i);
             }
@@ -1372,10 +1427,22 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
         const ImVec2 head = ImGui::GetCursorScreenPos();
         const float head_right = head.x + ImGui::GetContentRegionAvail().x;
         ImGui::PushFont(ui::font_strong(), 27.0f);
-        ImGui::TextUnformatted(kPages[page].name);
+        ImGui::TextUnformatted(mods_section(page) ? "Mods" : kPages[page].name);
         const float title_h = ImGui::GetTextLineHeight();
         ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, 6 * scale));
+        if (mods_section(page)) {
+            // The section's tabs: the game's code (patches), the plugins, the
+            // file mods.
+            static const char* const kTabs[] = {"Patches", "Plugins", "Mods"};
+            static const char* const kTabTips[] = {"Changes to the game's code, each a switch.",
+                                                   "Add-ons that run beside the game: their switches and settings.",
+                                                   "Files that replace the game's own: textures, models, text, sounds."};
+            static constexpr int kTabPages[] = {kPagePatches, kPagePlugins, kPageMods};
+            int tab = page == kPagePlugins ? 1 : page == kPageMods ? 2 : 0;
+            if (ui::segmented("##modtabs", &tab, kTabs, 3, std::min(ImGui::GetContentRegionAvail().x, 420 * scale), kTabTips)) go(kTabPages[tab]);
+            ImGui::Dummy(ImVec2(0, 8 * scale));
+        }
         // Buttons at the heading's right, `w` wide in all: the cursor goes
         // there and comes back with the returned position.
         auto head_actions = [&](float w) {
@@ -2397,6 +2464,77 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             ImGui::PopStyleColor();
             ui::child_cards();
             plugin_seen = true;
+        } else if (page == kPageMods) {
+            {
+                const float b1 = ImGui::CalcTextSize("Open the folder").x + st.FramePadding.x * 2,
+                            b2 = ImGui::CalcTextSize("Refresh").x + st.FramePadding.x * 2;
+                const ImVec2 back = head_actions(b1 + b2 + st.ItemSpacing.x);
+                std::error_code ec;
+                if (ui::ghost_button("Open the folder")) {
+                    std::filesystem::create_directories(mods_dir, ec);
+                    SDL_OpenURL(("file:///" + generic(mods_dir)).c_str());
+                }
+                ui::tooltip_for_item(nullptr, generic(mods_dir) + "\n\nMade if it is not there yet.");
+                ImGui::SameLine();
+                if (ui::ghost_button("Refresh")) scan_mods();
+                ui::tooltip_for_item(nullptr, "Read the mods folder again.");
+                ImGui::SetCursorScreenPos(back);
+            }
+            const float w = ImGui::GetContentRegionAvail().x;
+            auto dim = [&](const std::string& t) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::kTextDim);
+                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
+                ImGui::TextUnformatted(t.c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::PopStyleColor();
+            };
+            if (mod_rows.empty() && !mod_loose) {
+                ui::card_begin("##nomods", ImVec2(w, 0), "NO MODS YET");
+                dim("A mod is a folder in the mods folder with the game's files it replaces, laid out as in the game folder "
+                    "(dvdroot_ps4/...), and a mod.toml naming it:");
+                ImGui::Dummy(ImVec2(0, 4 * scale));
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::kIce);
+                ImGui::TextUnformatted("  mods/my-mod/mod.toml\n  mods/my-mod/dvdroot_ps4/...");
+                ImGui::PopStyleColor();
+                ImGui::Dummy(ImVec2(0, 4 * scale));
+                dim("mod.toml: name, version, author, description (all optional), and priority - lower is read first when "
+                    "two mods change the same file. Files put straight in the mods folder still work, ahead of every mod.");
+                ui::card_end();
+            }
+            for (std::size_t i = 0; i < mod_rows.size(); ++i) {
+                ModRow& r = mod_rows[i];
+                const ModInfo& m = r.m;
+                ImGui::PushID(static_cast<int>(i));
+                ui::card_begin("##mod", ImVec2(w, 0), nullptr);
+                std::string sub = m.version.empty() ? std::string() : "v" + m.version;
+                if (!m.author.empty()) sub += (sub.empty() ? "by " : "  \u00b7  by ") + m.author;
+                sub += (sub.empty() ? "" : "  \u00b7  ") + std::to_string(m.file_count) + (m.file_count == 1 ? " file" : " files");
+                if (!m.has_files) sub += " (no dvdroot_ps4: nothing to read)";
+                ImGui::BeginDisabled(!m.switchable || !m.error.empty());
+                bool on = m.enabled;
+                if (ui::toggle_row(m.name.c_str(), sub.c_str(), &on,
+                                   m.switchable ? nullptr : "Its folder's name has characters bbhost.toml's [mods] cannot hold: use letters, digits, - and _."))
+                    r.m.enabled = on;
+                ImGui::EndDisabled();
+                if (!m.description.empty()) {
+                    ImGui::Dummy(ImVec2(0, 2 * scale));
+                    dim(m.description);
+                }
+                if (!m.error.empty()) ui::banner(ui::Icon::Warning, ui::kWarn, "mod.toml: " + m.error);
+                if (r.m.enabled != r.was) {
+                    ImGui::Dummy(ImVec2(0, 2 * scale));
+                    dim("Changed: saved with Save or Play, read at the game's next start.");
+                }
+                ui::card_end();
+                ImGui::PopID();
+            }
+            if (mod_loose) {
+                ui::card_begin("##loose", ImVec2(w, 0), nullptr);
+                ImGui::TextUnformatted("Files in the mods folder itself");
+                dim(std::to_string(mod_loose) + (mod_loose == 1 ? " file" : " files") +
+                    ", always read, ahead of every mod. Move them into a folder of their own to switch them.");
+                ui::card_end();
+            }
         } else if (page == kPageSettings) {
             const float w = ImGui::GetContentRegionAvail().x;
             ui::card_begin("##folders", ImVec2(w, 0), "FOLDERS");

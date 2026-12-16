@@ -102,6 +102,7 @@ add_executable(bbhost
   src/core/legacy_cpu_code.cpp
   src/core/config.cpp
   src/core/trophies.cpp
+  src/core/mods.cpp
   src/core/config_move.cpp
   src/engine/image_text.cpp
   src/core/sha256.cpp

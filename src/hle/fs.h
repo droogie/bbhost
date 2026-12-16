@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 // app0 is required. data/tmp default to <dir of eboot>/data and /tmp. `mods`
 // is the port's asset overlay - a directory resolved ahead of the dump for
@@ -10,6 +11,10 @@ void hle_fs_set_roots(const char* app0, const char* data, const char* tmp, const
                       const char* mods);
 const char* hle_fs_data_root();  // host path of the data root; empty when none is set
 const char* hle_fs_mods_root();  // host path of the asset overlay; empty when there is none
+// The enabled mod packages' folders (core/mods.h), read behind the mods
+// folder's loose files in this order (the first wins). At start, after
+// hle_fs_set_roots and before the game reads a file.
+void hle_fs_set_mod_layers(const std::vector<std::string>& dirs);
 const char* hle_fs_app0_root();  // host path of the dump; empty when none is set
 // The game's update beside it (<game folder>-UPDATE or -patch, core/config.h's
 // config_game_folders), whose files /app0 reads find in place of the game
