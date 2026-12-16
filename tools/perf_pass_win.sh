@@ -67,7 +67,7 @@ out=build/perf
 mkdir -p "$out/data" "$out/cfg"
 rm -rf "$out/data/saves"
 cp -r "$saves" "$out/data/saves"
-wm=""; [ -n "${PERF_FULLSCREEN:-}" ] && wm='window_mode = "Borderless"'
+wm=""; [ -n "${PERF_FULLSCREEN:-}" ] && [ "${PERF_FULLSCREEN}" != 0 ] && wm='window_mode = "Borderless"'
 cat > "$out/cfg/bbhost.toml" <<TOML
 [paths]
 app0 = "$app0"
@@ -128,7 +128,7 @@ fi
 nogamepad=1; [ "${PERF_GAMEPAD:-1}" = 1 ] && nogamepad=0
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/win/perfmon.ps1 -Name bbhost -Seconds "$secs" -Out "$root/$out/$NAME.perfmon" > /dev/null 2>&1 &
 mon=$!
-if [ -n "${PERF_FULLSCREEN:-}" ]; then
+if [ -n "${PERF_FULLSCREEN:-}" ] && [ "${PERF_FULLSCREEN}" != 0 ]; then
     PERF_HEADLESS=0
     [ "${PERF_PLAY:-0}" = 1 ] || { powershell -NoProfile -ExecutionPolicy Bypass -File tools/win/keep_focus.ps1 -Name bbhost -Seconds "$((secs + 60))" > /dev/null 2>&1 & }
 fi
