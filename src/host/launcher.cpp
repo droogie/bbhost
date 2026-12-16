@@ -5,6 +5,7 @@
 #include "core/config.h"
 #include "core/config_move.h"
 #include "core/sha256.h"
+#include "core/trophies.h"
 #include "engine/addr.h"
 #include "engine/patch_manifest.h"
 #include "host/controls_page.h"
@@ -225,6 +226,100 @@ void dim_text(const std::string& s, ImU32 col = launcher_ui::kTextDim, bool smal
 }
 
 }  // namespace
+
+// BBHOST_SETUP_TEST=trophies:DIR - the card in view with its list open, saved as DIR/trophies.png.
+bool g_trophy_shot = false;
+
+// The Game page's trophies (core/trophies.h): the count, each grade's, the list
+// (hidden ones as such until unlocked), and Reset Trophies behind a confirm.
+void trophy_card(float w, const std::string& data_dir) {
+    const float scale = ui::scale();
+    trophies_set_data_dir(data_dir);
+    const TrophyCount c = trophy_count();
+    char head[96];
+    std::snprintf(head, sizeof head, "TROPHIES");
+    ui::card_begin("##trophies", ImVec2(w, 0), head);
+    static const char* const kGradeName[5] = {"", "Platinum", "Gold", "Silver", "Bronze"};
+    static const ImU32 kGradeCol[5] = {0, IM_COL32(170, 212, 238, 255), IM_COL32(242, 206, 120, 255), IM_COL32(210, 218, 228, 255),
+                                       IM_COL32(205, 150, 104, 255)};
+    // The count large, the progress bar, then each grade's tally.
+    ImGui::PushFont(ui::font_title(), 26.0f);
+    ImGui::Text("%d / %d", c.unlocked, c.total);
+    ImGui::PopFont();
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushStyleColor(ImGuiCol_Text, ui::kTextDim);
+    ImGui::TextUnformatted(c.unlocked == c.total && c.total ? "every trophy unlocked" : "trophies unlocked");
+    ImGui::PopStyleColor();
+    ui::progress(c.total ? static_cast<float>(c.unlocked) / static_cast<float>(c.total) : 0.0f, nullptr, 6 * scale);
+    for (int g = 1; g <= 4; ++g) {
+        if (!c.by_grade_total[g]) continue;
+        if (g > 1) ImGui::SameLine(0, 18 * scale);
+        ImGui::PushStyleColor(ImGuiCol_Text, kGradeCol[g]);
+        ImGui::Text("%s %d/%d", kGradeName[g], c.by_grade_unlocked[g], c.by_grade_total[g]);
+        ImGui::PopStyleColor();
+    }
+    static bool open = false;
+    if (g_trophy_shot) open = true;
+    ui::disclosure("Every trophy", &open);
+    if (open) {
+        const std::vector<TrophyState> all = trophy_states();
+        ImGui::BeginChild("##trophy_list", ImVec2(0, std::min(320.0f * scale, ImGui::GetTextLineHeightWithSpacing() * 2.2f * all.size())), false);
+        for (const TrophyState& t : all) {
+            const int g = static_cast<int>(t.def->grade);
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            const float r = 5.5f * scale, lh = ImGui::GetTextLineHeight();
+            const ImVec2 c0(at.x + r + 2 * scale, at.y + lh * 0.55f);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const ImU32 col = t.unlocked ? kGradeCol[g] : ui::alpha(kGradeCol[g], 70);
+            dl->AddQuadFilled(ImVec2(c0.x, c0.y - r), ImVec2(c0.x + r * 0.75f, c0.y), ImVec2(c0.x, c0.y + r), ImVec2(c0.x - r * 0.75f, c0.y), col);
+            ImGui::Dummy(ImVec2(2 * r + 6 * scale, lh));
+            ImGui::SameLine();
+            const bool masked = t.def->hidden && !t.unlocked;
+            ImGui::PushStyleColor(ImGuiCol_Text, t.unlocked ? ui::kText : ui::kTextFaint);
+            ImGui::TextUnformatted(masked ? "Hidden trophy" : t.def->name);
+            ImGui::PopStyleColor();
+            if (t.unlocked && t.when > 0) {
+                char date[32];
+                const std::time_t tt = static_cast<std::time_t>(t.when);
+                std::tm tmv{};
+#if defined(_WIN32)
+                localtime_s(&tmv, &tt);
+#else
+                localtime_r(&tt, &tmv);
+#endif
+                std::strftime(date, sizeof date, "%Y-%m-%d", &tmv);
+                ImGui::SameLine();
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::kTextFaint);
+                ImGui::TextUnformatted(date);
+                ImGui::PopStyleColor();
+            }
+            ImGui::Indent(2 * r + 6 * scale + ImGui::GetStyle().ItemSpacing.x);
+            ImGui::PushStyleColor(ImGuiCol_Text, ui::kTextDim);
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextUnformatted(masked ? "Its details show once it is unlocked." : t.def->description);
+            ImGui::PopTextWrapPos();
+            ImGui::PopStyleColor();
+            ImGui::Unindent(2 * r + 6 * scale + ImGui::GetStyle().ItemSpacing.x);
+        }
+        ImGui::EndChild();
+    }
+    // Reset: two presses, the second within five seconds.
+    static double armed_at = -100.0;
+    const bool armed = ImGui::GetTime() - armed_at < 5.0;
+    ImGui::Dummy(ImVec2(0, 2 * scale));
+    if (ui::ghost_button(armed ? "Press again to reset every trophy" : "Reset trophies")) {
+        if (armed) {
+            trophies_reset();
+            armed_at = -100.0;
+        } else {
+            armed_at = ImGui::GetTime();
+        }
+    }
+    ui::tooltip_for_item(nullptr, "Forgets every unlocked trophy: they unlock again as you play. The list before is kept as trophies.toml.bak in the data folder.");
+    ui::card_end();
+    if (g_trophy_shot) ImGui::SetScrollHereY(1.0f);
+}
 
 LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bool plugins_tab) {
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
@@ -1096,6 +1191,14 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 nat_hook_at = ImGui::GetTime() + 1.0;
             }
             if (nat_hook_stage == 2) nat_scroll = true;
+        }
+        if (test && !std::strncmp(test, "trophies:", 9) && ++frames > 40 && hook_shot.empty() && relay_hook_step != 99) {
+            g_trophy_shot = true;
+            if (frames > 90) {
+                hook_shot = std::string(test + 9) + "/trophies.png";
+                hook_shot_at = ImGui::GetTime() + 0.5;
+                relay_hook_step = 99;  // closes once saved
+            }
         }
         if (!test_relay.empty() && ++frames > 30) {
             // The relay switch's walk (relay:, relayfail:), a step at a time.
@@ -1973,6 +2076,8 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 ui::tooltip_for_item(nullptr, "Builds every shader up front, so the first start does not. Otherwise the game builds them while you play.");
                 ui::card_end();
             }
+            ImGui::Dummy(ImVec2(0, gap - st.ItemSpacing.y));
+            trophy_card(w, cfg.data.empty() ? config_default_data_dir() : cfg.data);
         } else if (page == kPageGraphics) {
             // F10's Graphics page in the game, row for row (host/options.h):
             // the effects, detail and screen space reflections. Resolution is

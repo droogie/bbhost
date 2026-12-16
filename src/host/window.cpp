@@ -24,6 +24,7 @@
 #include "host/ingame_menu.h"
 #include "host/audio.h"
 #include "host/foreign_hooks.h"
+#include "core/trophies.h"
 #include "host/gpu.h"
 #include "host/slow_calls.h"
 #include "log.h"
@@ -3398,6 +3399,66 @@ bool host_window_pump() {
             };
             host_overlay_rect(bx, by, box_w, box_h, a(0x000000a0u));
             host_overlay_text(bx + pad_x, by + pad_y, t.scale, a(0xe8dcc0ffu), t.text.c_str());
+        }
+    }
+    {
+        // A trophy unlocked (core/trophies.h): bbhost's own card, top centre, clear of the HUD's
+        // corners. It drops in over a third of a second, stays five, fades over half of one;
+        // more than one in a row follow each other.
+        static TrophyDef shown{};
+        static bool showing = false;
+        static std::chrono::steady_clock::time_point since{};
+        const auto now = std::chrono::steady_clock::now();
+        constexpr float kIn = 0.35f, kHold = 5.0f, kOut = 0.5f;
+        float t = showing ? std::chrono::duration<float>(now - since).count() : 0.0f;
+        if (showing && t > kIn + kHold + kOut) showing = false;
+        if (!showing) {
+            std::int64_t when = 0;
+            if (trophy_take_popup(shown, when)) {
+                showing = true;
+                since = now;
+                t = 0.0f;
+            }
+        }
+        if (showing) {
+            float dw = 0.0f, dh = 0.0f;
+            {
+                std::lock_guard<std::mutex> ml(g_mouse_mu);
+                dw = g_display_w ? static_cast<float>(g_display_w) : 1920.0f;
+                dh = g_display_h ? static_cast<float>(g_display_h) : 1080.0f;
+            }
+            // Sized from a 1080p layout, the HUD's own 16:9 height.
+            const float u = std::min(dh / 1080.0f, dw / 1920.0f);
+            const float in = std::min(1.0f, t / kIn), ease = 1.0f - (1.0f - in) * (1.0f - in) * (1.0f - in);
+            const float alpha = t < kIn ? in : t > kIn + kHold ? std::max(0.0f, 1.0f - (t - kIn - kHold) / kOut) : 1.0f;
+            const auto a = [&](std::uint32_t rgba) {
+                return (rgba & 0xffffff00u) | static_cast<std::uint32_t>(static_cast<float>(rgba & 0xffu) * alpha);
+            };
+            const char* name = shown.name;
+            const char* desc = shown.description;
+            const float name_s = 1.05f * u, desc_s = 0.72f * u, head_s = 0.62f * u;
+            const float text_w = std::max({host_overlay_text_width(name_s, name), host_overlay_text_width(desc_s, desc),
+                                           host_overlay_text_width(head_s, "TROPHY UNLOCKED")});
+            const float gem = 46.0f * u, pad = 18.0f * u;
+            const float box_w = std::min(dw - 40.0f * u, gem + 4.5f * pad + text_w), box_h = 92.0f * u;
+            const float bx = (dw - box_w) * 0.5f, by = 28.0f * u - (1.0f - ease) * (box_h + 40.0f * u);
+            // The grade's colour: the gem's face, and a lighter edge.
+            std::uint32_t face = 0x9a6a3eff, edge = 0xd2a274ff;  // bronze
+            if (shown.grade == TrophyGrade::Silver) face = 0x9aa3adff, edge = 0xe0e6ecff;
+            else if (shown.grade == TrophyGrade::Gold) face = 0xc8a04aff, edge = 0xf2d98cff;
+            else if (shown.grade == TrophyGrade::Platinum) face = 0x8fb2c8ff, edge = 0xe8f4ffff;
+            host_overlay_rect(bx, by, box_w, box_h, a(0x0b0a0ce6u));
+            host_overlay_rect(bx, by, box_w, 1.5f * u, a(0xc8a05a90u));                      // the gilded rules
+            host_overlay_rect(bx, by + box_h - 1.5f * u, box_w, 1.5f * u, a(0xc8a05a90u));
+            host_overlay_rect(bx, by, 3.0f * u, box_h, a(edge & 0xffffffc0u));                // the grade's mark
+            const float cx = bx + pad + gem * 0.5f, cy = by + box_h * 0.5f, r = gem * 0.5f;
+            host_overlay_tri(cx, cy - r, cx + r * 0.72f, cy, cx, cy + r, a(face));             // the gem: a diamond,
+            host_overlay_tri(cx, cy - r, cx - r * 0.72f, cy, cx, cy + r, a(edge));             // lit from the left
+            host_overlay_tri(cx, cy - r * 0.45f, cx + r * 0.3f, cy, cx, cy + r * 0.45f, a(0xffffff30u));
+            const float tx = bx + 2.0f * pad + gem;
+            host_overlay_text(tx, by + 12.0f * u, head_s, a(0xc8a05aff), "TROPHY UNLOCKED");
+            host_overlay_text(tx, by + 32.0f * u, name_s, a(0xefe6d2ffu), name);
+            host_overlay_text(tx, by + 62.0f * u, desc_s, a(0xa89e8cffu), desc);
         }
     }
     {

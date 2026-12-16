@@ -10,6 +10,8 @@
 #include "engine/menu_pointer.h"
 #include "host/bindings.h"
 #include "engine/world_chr.h"
+#include "core/trophies.h"
+#include "hle/fs.h"
 #include "host/gpu.h"
 #include "host/options.h"
 #include "host/plugins.h"
@@ -279,6 +281,7 @@ const bool g_present_on_arrival = [] {
 //                         input - the way through the title that cannot press
 //                         anything in the world, however late it arrives
 //   travel <return point> lamp travel (BBHOST_TEST_WARP=1): world_lamp_warp_queue
+//   trophy <id>           a trophy unlocked as the game's unlock call does (its card shown)
 //   flag <id> [0|1]       an event flag set (1, the default) or cleared (BBHOST_TEST_WARP=1)
 //   exit                  end the run as BBHOST_EXIT_SECONDS does (the exit
 //                         reports, then the caches saved): a harness's tour is done
@@ -400,6 +403,12 @@ void test_requests(std::uint64_t display_va, std::uint64_t count) {
             const bool ok = world_lamp_warp_queue(std::atoi(arg.c_str()));
             host_log("test: lamp travel to return point %s at flip %llu%s", arg.c_str(), static_cast<unsigned long long>(count),
                      ok ? "" : ": not queued (BBHOST_TEST_WARP=1, in the world)");
+        } else if (verb == "trophy" && !arg.empty()) {
+            // The game's unlock as its own call makes it (core/trophies.h): the file, the card.
+            trophies_set_data_dir(hle_fs_map_path_base("/data"));
+            int plat = -1;
+            const bool fresh = trophy_unlock(std::atoi(arg.c_str()), &plat);
+            host_log("test: trophy %s unlocked at flip %llu%s", arg.c_str(), static_cast<unsigned long long>(count), fresh ? "" : " (it was already)");
         } else if (verb == "flag" && !arg.empty()) {
             const bool ok = world_event_flag_queue(static_cast<std::uint32_t>(std::strtoul(arg.c_str(), nullptr, 10)), arg2 != "0");
             host_log("test: event flag %s %s at flip %llu%s", arg.c_str(), arg2 == "0" ? "clear" : "set", static_cast<unsigned long long>(count),
