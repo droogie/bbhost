@@ -35,6 +35,7 @@
 #include "host/gxvk_homes.h"
 #include "host/gxvk_lists.h"
 #include "host/options.h"
+#include "host/overlay_layers.h"
 #include "host/render_hooks.h"
 #include "host/upscaler.h"
 
@@ -3926,6 +3927,20 @@ bool integrated_room(const Candidate& c) { return c.type_rank == 3 && c.local >=
 // Window Capture needs no hook. Decided before any instance is made: the
 // loader reads the variable then. Linux's obs-vkcapture is opt-in already.
 void obs_capture_policy_once();
+// Graphics' Overlays (host/overlay_layers.h): the third-party overlays' layers
+// let in only where their tools can use them, by default.
+void overlay_layers_once() {
+#if defined(_WIN32)
+    std::uint32_t n = 0;
+    vkEnumerateInstanceLayerProperties(&n, nullptr);
+    std::vector<VkLayerProperties> props(n);
+    if (n) vkEnumerateInstanceLayerProperties(&n, props.data());
+    std::vector<std::string> names;
+    for (std::uint32_t i = 0; i < n; ++i) names.emplace_back(props[i].layerName);
+    const int pick = host_opt_index("overlays");
+    overlay_layers::apply(names, pick == 1 ? overlay_layers::Mode::All : pick == 2 ? overlay_layers::Mode::None : overlay_layers::Mode::Auto);
+#endif
+}
 // The implicit Vulkan layers - the ones the loader puts into every Vulkan
 // program, overlays and capture tools: their names in the log once, so a
 // player's log says what was in the process (RivaTuner, ReShade, the Steam
@@ -3976,6 +3991,7 @@ void obs_capture_policy() {
     static std::once_flag once;  // the probe instance and the device's may be made on two threads
     std::call_once(once, [] {
         implicit_layers_once();
+        overlay_layers_once();
         obs_capture_policy_once();
     });
 }

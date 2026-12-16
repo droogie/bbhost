@@ -100,6 +100,7 @@ struct Setting {
 enum SettingId {
     kWindowMode,
     kStayBorderless,
+    kOverlays,
     kVsync,
     kFrameCap,
     kFrameCapCustom,
@@ -227,6 +228,14 @@ Setting g_set[kSettingCount] = {
      "picture freezes for a few seconds while the game keeps running, for example while another window has focus. AMD "
      "cards: leave it off unless you need it - it may make the game draw hidden objects too, which lowers the frame "
      "rate.", false},
+    // The third-party overlays' Vulkan layers (host/overlay_layers.h), read as
+    // the first Vulkan instance is made.
+    {"overlays", "Overlays", {"Auto", "All", "None"}, 0,
+     "Requires a restart. Overlay and capture tools (RivaTuner, OBS, CapFrameX, ReShade, Steam's overlay) put a layer into "
+     "every Vulkan game, which costs frame rate even when the tool is closed. Auto lets a tool's layer in only while the "
+     "tool is running (ReShade: with a ReShade.ini beside bbhost.exe; Steam's overlay: started from Steam). All lets "
+     "every layer in. None keeps them all out.",
+     true},
     // Variable (host/settings.h vrr): V-Sync on a display that refreshes when
     // a frame arrives. Read every frame by frame generation's pace
     // (engine/frame_rate.cpp) and the presenter's (host/window.cpp). A file
@@ -716,6 +725,7 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kWindowMode},
 #if defined(_WIN32)
     {Row::Option, nullptr, kStayBorderless},  // it does nothing elsewhere
+    {Row::Option, nullptr, kOverlays},        // Windows' overlays' layers (host/overlay_layers.h)
 #endif
     {Row::Option, nullptr, kVsync},
     {Row::Option, nullptr, kFrameCap},
