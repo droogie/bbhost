@@ -4851,7 +4851,9 @@ bool init_locked() {
     // and the packed colour exports that read it become two native conversions
     // a pair (gcn/half.h native_half_rtz), where the exact integer form was ~6
     // operations a component - a quarter of the hot G-buffer pixel shaders' ALU
-    // on a Steam Deck. BBHOST_HALF_NATIVE=0: the integer form.
+    // on a Steam Deck. A device that sets every width's rounding mode alike
+    // (roundingModeIndependence NONE: Intel's) keeps the integer form
+    // (gcn/half.h device_rounds_half_rtz). BBHOST_HALF_NATIVE=0: the integer form.
     {
         VkPhysicalDeviceVulkan12Features q12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
         VkPhysicalDeviceFeatures2 q2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -4862,7 +4864,10 @@ bool init_locked() {
         pp.pNext = &p12;
         vkGetPhysicalDeviceProperties2(g.phys, &pp);
         const char* e = std::getenv("BBHOST_HALF_NATIVE");
-        const bool native = q12.shaderFloat16 && p12.shaderRoundingModeRTZFloat16 && p12.shaderDenormPreserveFloat16 && !(e && e[0] == '0');
+        const bool native = gcn::device_rounds_half_rtz({q12.shaderFloat16 == VK_TRUE, p12.shaderRoundingModeRTZFloat16 == VK_TRUE,
+                                                         p12.shaderDenormPreserveFloat16 == VK_TRUE,
+                                                         p12.roundingModeIndependence != VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE}) &&
+                            !(e && e[0] == '0');
         if (q12.shaderFloat16) f12.shaderFloat16 = VK_TRUE;
         if (q12.timelineSemaphore && !(std::getenv("BBHOST_TIMELINE") && std::getenv("BBHOST_TIMELINE")[0] == '0'))
             f12.timelineSemaphore = VK_TRUE;
@@ -4886,9 +4891,13 @@ bool init_locked() {
         gcn::set_legacy_mul_select(drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || drv.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE);
         host_log("gpu: legacy multiplies' zero rule as %s", gcn::legacy_mul_plain() ? "nothing (BBHOST_LEGACY_MUL=plain)"
                                                              : gcn::legacy_mul_min_form() ? "min(|a|, |b|) == 0" : "a == 0 || b == 0");
-        host_log("gpu: f16 rounding toward zero by the device: %s (shaderFloat16 %d, RTZ %d, denorm preserve %d)", native ? "yes" : "no",
-                 static_cast<int>(q12.shaderFloat16), static_cast<int>(p12.shaderRoundingModeRTZFloat16),
-                 static_cast<int>(p12.shaderDenormPreserveFloat16));
+        const VkShaderFloatControlsIndependence ri = p12.roundingModeIndependence;
+        host_log("gpu: f16 rounding toward zero by the device: %s (shaderFloat16 %d, RTZ %d, denorm preserve %d, rounding modes apart: %s)",
+                 native ? "yes" : "no", static_cast<int>(q12.shaderFloat16), static_cast<int>(p12.shaderRoundingModeRTZFloat16),
+                 static_cast<int>(p12.shaderDenormPreserveFloat16),
+                 ri == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL           ? "all"
+                 : ri == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY ? "32-bit only"
+                                                                           : "none");
         // The GPU particles (the draws that bind a geometry shader): as one
         // vertex stage on every device; BBHOST_GX_PARTICLES=gs, a debug switch,
         // draws them with their geometry shader (on GCN under AMD's driver

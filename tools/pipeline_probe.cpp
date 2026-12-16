@@ -990,7 +990,10 @@ bool Prober::init(const std::string& select, bool validate, bool monolithic, std
     d.libraries = gpl && !monolithic && !env_off("BBHOST_PIPELINE_LIBRARY") && !env_off("BBHOST_SET_LAYOUTS");
     d.dynamic_depth_clamp = gpl && ext_eds3 && q3.extendedDynamicState3DepthClampEnable && !env_off("BBHOST_DYNAMIC_DEPTH_CLAMP");
     d.runtime_offsets = ext_m8 && q8.maintenance8 && !env_off("BBHOST_RUNTIME_OFFSETS");
-    d.native_half_rtz = q12.shaderFloat16 && p12.shaderRoundingModeRTZFloat16 && p12.shaderDenormPreserveFloat16 && !env_off("BBHOST_HALF_NATIVE");
+    d.native_half_rtz = gcn::device_rounds_half_rtz({q12.shaderFloat16 == VK_TRUE, p12.shaderRoundingModeRTZFloat16 == VK_TRUE,
+                                                     p12.shaderDenormPreserveFloat16 == VK_TRUE,
+                                                     p12.roundingModeIndependence != VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE}) &&
+                        !env_off("BBHOST_HALF_NATIVE");
     d.depth_bounds = q2.features.depthBounds == VK_TRUE;
     d.subgroup_size = p11.subgroupSize;
     d.subgroup_min = p13.minSubgroupSize;

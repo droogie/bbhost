@@ -682,7 +682,13 @@ the default, and nothing waits on DXC:
   form, which a driver cannot fold (RADV's compiler drops some f32-to-f16-to-f32
   round trips the native form leaves to it); on the Deck it cost ~1.8% of the
   frame rate GPU-bound (65.3-66.0 against 66.6-67.1 fps uncapped), so the
-  device's own rounding stays the default.
+  device's own rounding stays the default. The module asks for that rounding
+  for 16-bit floats alone, so a device must also let f16's rounding mode
+  differ from f32's (`roundingModeIndependence` not `NONE`): Intel's drivers
+  report `NONE` (the Arc's under Windows, and Mesa's ANV), and with the native
+  form an Arc B580 drew the lights' accumulation wrong (blue blocks, then a
+  blown-out frame); there the integer form is the default, and the log's `f16
+  rounding toward zero by the device` line names the device's independence.
 - **A driver that refuses DXC's module.** A pipeline the driver will not
   build from DXC's modules is built again from the lifts' own: a graphics
   pipeline whole or from its libraries, the native hulls' included, and a
