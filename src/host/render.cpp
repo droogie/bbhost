@@ -24702,6 +24702,35 @@ static bool draw_impl(const GpuDraw& d) {
     static const std::string no_name = "none";
     const std::vector<std::uint32_t>& ps_words = ps_cp ? ps_cp->words : no_words;
     const std::string& ps_name = ps_cp ? ps_cp->name : no_name;
+    // BBHOST_SKIP_SHADERS=<name>[,<name>...]: draws whose vertex (or geometry)
+    // or pixel shader has one of these names are not drawn - finding which
+    // draws make what on screen (a debug switch; logged once a name).
+    {
+        static const std::vector<std::string> skip = [] {
+            std::vector<std::string> v;
+            const char* e = std::getenv("BBHOST_SKIP_SHADERS");
+            std::string cur;
+            for (const char* p = e ? e : ""; ; ++p) {
+                if (!*p || *p == ',') {
+                    if (!cur.empty()) v.push_back(cur);
+                    cur.clear();
+                    if (!*p) break;
+                } else {
+                    cur.push_back(*p);
+                }
+            }
+            return v;
+        }();
+        if (!skip.empty()) {
+            for (const std::string& n : skip) {
+                if (n == ps_name || n == vs_name) {
+                    static std::atomic<int> logged{0};
+                    if (logged.fetch_add(1, std::memory_order_relaxed) < 4) host_log("render: a draw of %s+%s skipped (BBHOST_SKIP_SHADERS)", vs_name.c_str(), ps_name.c_str());
+                    return false;
+                }
+            }
+        }
+    }
     std::uint64_t vs_hash = vs_cp->hash;
     std::uint64_t fetch_hash = 0;
     // GX draws carry their geometry from the call: compare mode
