@@ -27489,6 +27489,19 @@ static bool draw_impl(const GpuDraw& d) {
             }
         }
         const bool writes_scene = scene_base && s.color[0] && s.color[0]->base == scene_base;
+        // TAA's particle mask (upscale_particles_copy_locked): the scene as it
+        // stands before the frame's first particle draw - a geometry shader's
+        // quads into the scene (Cainhurst's snow is 8e3f8dc4's: the glow bound
+        // beside it, never written, so the ember mask never saw it).
+        if (writes_scene && (pl.gs.module || pl.gs_as_vs) && upscale_particles_copy_due(scene_base)) {
+            if (part) {
+                run_part_stop(kRunStopOrder);
+                return false;
+            }
+            static std::atomic<int> logs{0};
+            if (logs.fetch_add(1) < 4) host_log("upscaler: the frame's particles begin at pipeline %s", pl.name.c_str());
+            upscale_particles_copy_locked(*s.color[0]);
+        }
         // (Its format is the game's own choice: RGBA16F in BBsuite's stream, the
         // scene's B10G11R11 under the performance patch - any float target of
         // the scene's size.)

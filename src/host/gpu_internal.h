@@ -2096,6 +2096,8 @@ void upscale_velo_clear_locked(RtImage& velo);
 // the map, the moving meshes' motion over what is around them.
 bool upscale_velo_copy_due(std::uint64_t base);
 void upscale_velo_copy_locked(RtImage& velo);
+bool upscale_particles_copy_due(std::uint64_t base);
+void upscale_particles_copy_locked(RtImage& scene);
 std::uint64_t upscale_pass_calls();
 // Copies left unmade (render.cpp, BBHOST_COPY_ELIDE; the rule in host/copy_elide.h).
 // copy_elide_live and copy_elide_hides only read (a run part may ask); the rest is
