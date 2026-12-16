@@ -1439,6 +1439,10 @@ std::uint64_t span_reach(std::uint32_t index) {
 // may name its buffer later than that goes first: a copy version's copy into
 // place, the cached descriptor sets (constant buffers in them, without push
 // descriptors - with them they are pushed per draw).
+}  // namespace
+std::uint64_t imports_retired_locked() { return g_imports_retired.load(std::memory_order_relaxed); }
+namespace {
+
 void retire_import_locked(std::uint32_t index, Chunk* old) {
     DmemChunk& d = g.dmem[index];
     const auto it = std::find_if(d.imports.begin(), d.imports.end(), [&](const std::unique_ptr<Chunk>& p) { return p.get() == old; });

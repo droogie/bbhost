@@ -1137,6 +1137,11 @@ bool precompile_compute_recorded(const std::string& name, const std::vector<std:
 // holds them all (imported now when they are direct memory the GPU may reach),
 // avail bytes of it from the offset. A null buffer otherwise.
 Located locate(std::uint64_t va, std::uint64_t bytes = 1);
+// How many window imports have been retired (replaced by a merge, or let go
+// while idle; freed once the work recorded with them has run). A Located kept
+// past a lookup is good only while this has not moved: after, its buffer may
+// be one that is freed (the renderer's lock held).
+std::uint64_t imports_retired_locked();
 // The import of direct-memory chunk `chunk` holding [in, in + bytes) (offsets
 // in the chunk), made now when that lies in the chunk's GPU-visible span;
 // nullptr when it does not, or the import failed.

@@ -17293,14 +17293,26 @@ bool draw_window_locked(std::uint64_t base, std::uint64_t bytes, Located& out) {
 }
 
 // GX's upload heap's buffer (stage 1c, host/gxvk.h): the one import over the
-// whole heap, found at its first binding (the renderer's lock held). With
-// none - the heap across two imports - its bindings take today's path. A
-// binding it does not bind is counted (gxvk::arena_no_backing).
+// whole heap, found at its first binding and again after any import is
+// retired (the renderer's lock held): a merge replaces the import, and the old
+// one is freed once the work recorded so far has run - a binding of its buffer
+// after that is a draw reading freed memory (the device lost, seen on Windows
+// at the arena's first runs past its proof). With none - the heap across two
+// imports - its bindings take today's path. A binding it does not bind is
+// counted (gxvk::arena_no_backing).
 bool heap_located_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
     static Located heap;
     static std::uint64_t heap_lo = 0;
     static bool tried = false;
+    static std::uint64_t retired_at = 0;  // imports_retired_locked() when heap was found
+    if (tried && imports_retired_locked() != retired_at) {
+        tried = false;
+        heap = {};
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 4) host_log("gxvk arena: an import retired: the heap's import looked up again");
+    }
     if (!tried) {
+        retired_at = imports_retired_locked();
         std::uint64_t lo = 0, hi = 0;
         if (!gxvk::arena_heap(&lo, &hi)) {
             gxvk::arena_no_backing();
