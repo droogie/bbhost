@@ -3437,6 +3437,31 @@ bool host_window_pump() {
             const auto a = [&](std::uint32_t rgba) {
                 return (rgba & 0xffffff00u) | static_cast<std::uint32_t>(static_cast<float>(rgba & 0xffu) * alpha);
             };
+            // The setup window's night (host/launcher_ui.h's palette), turned by
+            // Menu hue and Menu vibrance as the launcher and the F9/F10 menus
+            // are (launcher_ui::set_colour's matrix; the overlay's colours are
+            // 0xRRGGBBAA). The grade's gem keeps its own colour.
+            float hue = 0.0f, vib = 0.0f;
+            host_opt_menu_colour(&hue, &vib);
+            const float ha = hue * 3.14159265f / 180.0f, cs = std::cos(ha), sn = std::sin(ha);
+            const float m[9] = {0.2126f + cs * 0.7874f - sn * 0.2126f, 0.7152f - cs * 0.7152f - sn * 0.7152f, 0.0722f - cs * 0.0722f + sn * 0.9278f,
+                                0.2126f - cs * 0.2126f + sn * 0.143f,  0.7152f + cs * 0.2848f + sn * 0.140f,  0.0722f - cs * 0.0722f - sn * 0.283f,
+                                0.2126f - cs * 0.2126f - sn * 0.7874f, 0.7152f - cs * 0.7152f + sn * 0.7152f, 0.0722f + cs * 0.9278f + sn * 0.0722f};
+            vib = std::clamp(vib, -1.0f, 1.0f);
+            const auto th = [&](std::uint32_t rgba) {
+                if (hue == 0.0f && vib == 0.0f) return a(rgba);
+                const float r = static_cast<float>(rgba >> 24), g = static_cast<float>(rgba >> 16 & 0xff), b = static_cast<float>(rgba >> 8 & 0xff);
+                float o[3] = {m[0] * r + m[1] * g + m[2] * b, m[3] * r + m[4] * g + m[5] * b, m[6] * r + m[7] * g + m[8] * b};
+                if (vib != 0.0f) {
+                    const float luma = 0.2126f * o[0] + 0.7152f * o[1] + 0.0722f * o[2];
+                    const float hi = std::max({o[0], o[1], o[2]}), lo = std::min({o[0], o[1], o[2]});
+                    const float sat = hi > 0.0f ? (hi - lo) / hi : 0.0f;
+                    const float k = vib < 0.0f ? 1.0f + vib : 1.0f + vib * (2.0f - sat);
+                    for (float& v : o) v = luma + (v - luma) * k;
+                }
+                const auto ch = [](float v) { return static_cast<std::uint32_t>(std::clamp(v + 0.5f, 0.0f, 255.0f)); };
+                return a(ch(o[0]) << 24 | ch(o[1]) << 16 | ch(o[2]) << 8 | (rgba & 0xffu));
+            };
             const char* name = shown.name;
             const char* desc = shown.description;
             const float name_s = 1.05f * u, desc_s = 0.72f * u, head_s = 0.62f * u;
@@ -3453,18 +3478,23 @@ bool host_window_pump() {
             if (shown.grade == TrophyGrade::Silver) face = 0x9aa3adff, edge = 0xe0e6ecff;
             else if (shown.grade == TrophyGrade::Gold) face = 0xc8a04aff, edge = 0xf2d98cff;
             else if (shown.grade == TrophyGrade::Platinum) face = 0x8fb2c8ff, edge = 0xe8f4ffff;
-            host_overlay_rect(bx, by, box_w, box_h, a(0x0b0a0ce6u));
-            host_overlay_rect(bx, by, box_w, 1.5f * u, a(0xc8a05a90u));                      // the gilded rules
-            host_overlay_rect(bx, by + box_h - 1.5f * u, box_w, 1.5f * u, a(0xc8a05a90u));
-            host_overlay_rect(bx, by, 3.0f * u, box_h, a(edge & 0xffffffc0u));                // the grade's mark
+            const float e = std::max(1.0f, 1.5f * u);
+            host_overlay_rect(bx, by, box_w, box_h, th(0x0d0a1eebu));                         // ink, a card's indigo in it
+            host_overlay_rect(bx, by, box_w, box_h * 0.5f, th(0x1e164410u));                  // the card's glass, lighter above
+            host_overlay_rect(bx, by, box_w, e, th(0x7c4dffb0u));                             // the violet edge, all round
+            host_overlay_rect(bx, by + box_h - e, box_w, e, th(0x7c4dffb0u));
+            host_overlay_rect(bx, by, e, box_h, th(0x7c4dffb0u));
+            host_overlay_rect(bx + box_w - e, by, e, box_h, th(0x7c4dffb0u));
+            host_overlay_rect(bx + e, by + e, 3.0f * u, box_h * 0.5f - e, th(0x3d8bffffu));   // the accent: blue into violet
+            host_overlay_rect(bx + e, by + box_h * 0.5f, 3.0f * u, box_h * 0.5f - e, th(0x7c4dffffu));
             const float cx = bx + pad + gem * 0.5f, cy = by + box_h * 0.5f, r = gem * 0.5f;
             host_overlay_tri(cx, cy - r, cx + r * 0.72f, cy, cx, cy + r, a(face));             // the gem: a diamond,
             host_overlay_tri(cx, cy - r, cx - r * 0.72f, cy, cx, cy + r, a(edge));             // lit from the left
             host_overlay_tri(cx, cy - r * 0.45f, cx + r * 0.3f, cy, cx, cy + r * 0.45f, a(0xffffff30u));
             const float tx = bx + 2.0f * pad + gem;
-            host_overlay_text(tx, by + 12.0f * u, head_s, a(0xc8a05aff), "TROPHY UNLOCKED");
-            host_overlay_text(tx, by + 32.0f * u, name_s, a(0xefe6d2ffu), name);
-            host_overlay_text(tx, by + 62.0f * u, desc_s, a(0xa89e8cffu), desc);
+            host_overlay_text(tx, by + 12.0f * u, head_s, th(0xbfd8ffffu), "TROPHY UNLOCKED");  // ice
+            host_overlay_text(tx, by + 32.0f * u, name_s, th(0xe8ecffffu), name);              // the launcher's text
+            host_overlay_text(tx, by + 62.0f * u, desc_s, th(0x9ca2ceffu), desc);              // ... and its dim text
         }
     }
     {
