@@ -2,6 +2,7 @@
 #include "engine/frame_rate.h"
 #include "engine/frame_rate_step.h"
 #include "engine/fg_pace.h"
+#include "engine/steady_pace.h"
 #include "engine/frame_clock.h"
 #include "engine/uncapped_limit.h"
 #include "engine/frame_tick.h"
@@ -30,6 +31,7 @@
 #include "core/memory.h"
 #include "core/host_clock.h"
 #include "host/perf_meter.h"
+#include "host/pace_trace.h"
 #include "host/gxvk_lists.h"
 #include "core/portable.h"
 #include "engine/addr.h"
@@ -1477,6 +1479,7 @@ void sprj_flipper_update(SprjFlipper* f, FlipClock& clock, float target) {
             }
         }
     }
+    if (clock.live_flags()) pace_trace::note(pace_trace::kSim);
     if (clock.live_flags())
         g_present_interval_us.store(no_wait || f->force_no_sleep ? 0 : seconds_to_us(f->target_frame_seconds / pace_scale),
                                     std::memory_order_relaxed);
@@ -1797,7 +1800,131 @@ float fg_cap_target() {
     return cap;
 }
 
-float pace_target() { return fg_pace::target_s(fg_cap_target(), g_fg_pace.pace.held_s); }
+// The steady pace (engine/steady_pace.h): a cap the frames do not reach is
+// replaced by a held pace a little under what they manage, found from the
+// pipeline's own lag, so the limiter starts each frame on its grid instead of
+// the command processor's or the GPU's queue. At the rates whose flips
+// complete as their frame is done (above 60: hle/video.cpp), without frame
+// generation (fg_pace holds those), and where the display shows a frame when
+// it comes - V-Sync off or Variable, or a display seen to refresh so: with
+// V-Sync on a fixed refresh the display's own grid shows the frames.
+// BBHOST_STEADY_PACE=0: the cap as it is. BBHOST_STEADY_HEADROOM=<percent>,
+// BBHOST_STEADY_LAG=<percent of an interval> tune it.
+struct Steady {
+    bool on = true;
+    steady_pace::Tuning tune;
+    steady_pace::Pace pace;
+    std::uint64_t slows = 0, probes = 0, sets = 0;  // for the log
+};
+Steady g_steady = [] {
+    Steady s;
+    const char* e = std::getenv("BBHOST_STEADY_PACE");
+    s.on = !(e && e[0] == '0');
+    if (const char* h = std::getenv("BBHOST_STEADY_HEADROOM"); h && *h) s.tune.headroom = 1.0 + std::clamp(std::atof(h), 0.0, 50.0) / 100.0;
+    if (const char* h = std::getenv("BBHOST_STEADY_LAG"); h && *h) s.tune.lag_rise = std::clamp(std::atof(h), 1.0, 400.0) / 100.0;
+    return s;
+}();
+// The pipeline's lag and the backlog's holds since the last frame (any thread's).
+std::atomic<std::uint64_t> g_lag_sum_ns{0}, g_lag_n{0}, g_held_back_ns{0};
+
+// BBHOST_STEADY_AB=<seconds> (a test; with BBHOST_PACE_TRACE=1): the steady
+// pace by turns on and off for that long, each turn's frames - but its first
+// three seconds, the pace finding its place - a `pace:` line of their own. A
+// run with it against a run without is a comparison of two states of the
+// machine as much as of the two paces (a laptop's power limit after minutes of
+// load took a third of the frame rate between two such runs).
+struct SteadyAb {
+    std::uint64_t turn_ns = 0;  // 0: not asked for
+    std::uint64_t since_ns = 0;
+    bool off = false, settled = false;
+};
+SteadyAb g_steady_ab = [] {
+    SteadyAb a;
+    if (const char* e = std::getenv("BBHOST_STEADY_AB")) {
+        const long s = std::strtol(e, nullptr, 10);
+        if (s >= 5 && s <= 600) a.turn_ns = static_cast<std::uint64_t>(s) * 1000000000ull;
+    }
+    return a;
+}();
+void steady_ab_note(std::uint64_t now_ns) {
+    SteadyAb& a = g_steady_ab;
+    if (!a.turn_ns) return;
+    if (!a.since_ns) {
+        a.since_ns = now_ns;
+    } else if (!a.settled && now_ns - a.since_ns >= 3000000000ull) {
+        a.settled = true;
+        pace_trace::mark(nullptr);
+    } else if (now_ns - a.since_ns >= a.turn_ns) {
+        pace_trace::mark(a.off ? "a turn with the steady pace OFF" : "a turn with the steady pace ON");
+        a.off = !a.off;
+        a.settled = false;
+        a.since_ns = now_ns;
+    }
+}
+
+bool steady_applies(float cap) {
+    if (!g_steady.on || g_steady_ab.off || !(cap > 0.0f) || g_game_fps <= 60 || loading_screen_up() || fg_generating()) return false;
+    const HostSettings& h = host_settings_ref();
+    return !h.vsync || h.vrr || host_display_vrr_seen();
+}
+
+// The frame just paced (as fg_pace_note), under the cap `cap`.
+void steady_pace_note(std::uint64_t now_ns, std::uint64_t wait_ns, float cap) {
+    Steady& g = g_steady;
+    steady_ab_note(now_ns);
+    const std::uint64_t lag_n = g_lag_n.exchange(0, std::memory_order_relaxed);
+    const std::uint64_t lag_sum = g_lag_sum_ns.exchange(0, std::memory_order_relaxed);
+    const std::uint64_t blocked = g_held_back_ns.exchange(0, std::memory_order_relaxed);
+    const steady_pace::Step s =
+        steady_pace::note(g.pace, now_ns, wait_ns, blocked, lag_n ? lag_sum / lag_n : 0, cap, steady_applies(cap), g.tune);
+    using K = steady_pace::Step;
+    // BBHOST_STEADY_TRACE=1: every window of a held pace.
+    static const bool trace = [] {
+        const char* e = std::getenv("BBHOST_STEADY_TRACE");
+        return e && e[0] == '1';
+    }();
+    if (trace && s.window && (s.before > 0.0f || g.pace.held_s > 0.0f))
+        host_log("steady: held %.2f ms; frames %.2f (longest %.2f), wait %.2f (least %.2f) of %.2f, lag %.2f (most %.2f) over %.2f, backlog %.1f%%%s%s%s",
+                 static_cast<double>(s.before) * 1e3, s.interval_s * 1e3, s.interval_max_s * 1e3, s.wait_s * 1e3, s.wait_min_s * 1e3,
+                 static_cast<double>(g.pace.wait_base_s) * 1e3, s.lag_s * 1e3, s.lag_max_s * 1e3, static_cast<double>(g.pace.lag_base_s) * 1e3,
+                 s.blocked * 100.0, s.late ? " LATE" : "", s.lag_high ? " LAG" : "", s.wait_low ? " WAIT" : "");
+    if (s.kind == K::None) return;
+    g.slows += s.kind == K::Slow;
+    g.probes += s.kind == K::Probe;
+    g.sets += s.kind == K::Hold || s.kind == K::Missed;
+    const double held = g.pace.held_s > 0.0f ? 1.0 / static_cast<double>(g.pace.held_s) : 0.0;
+    const double was = s.before > 0.0f ? 1.0 / static_cast<double>(s.before) : 0.0;
+    switch (s.kind) {
+        case K::LetGo: host_log("frame rate: the steady pace %.1f fps let go", was); break;
+        case K::Reached: host_log("frame rate: the steady pace %.1f fps let go: the cap %.1f is reached", was, 1.0 / cap); break;
+        case K::Hold:
+        case K::Missed:
+            host_log("frame rate: the steady pace %.1f fps (%s: the frames make %.1f/s; the cap %.1f)", held,
+                     s.kind == K::Hold ? "the cap is not reached" : "the frames no longer kept it", 1.0 / s.interval_s, 1.0 / cap);
+            break;
+        default: {
+            // The steps of a held pace: the first hundred, then one in sixteen.
+            static std::uint64_t said = 0;
+            if (++said > 400 && (said & 15) != 0) break;
+            host_log("frame rate: the steady pace %.1f -> %.1f fps (%s; limiter wait %.2f ms of %.2f, lag %.2f ms over %.2f, backlog %.1f%%; "
+                     "%llu slower, %llu faster, %llu set so far)",
+                     was, held,
+                     s.kind == K::Probe   ? "calm, a step faster"
+                     : s.kind == K::Taken ? "the lag or the wait stayed so: the scene's, not a queue's"
+                     : s.late             ? "frames start late, a step slower"
+                     : s.lag_high         ? "the pipeline's lag rose, a step slower"
+                                          : "the game is held back for half its slack, a step slower",
+                     s.wait_s * 1e3, static_cast<double>(g.pace.wait_base_s) * 1e3, s.lag_s * 1e3,
+                     static_cast<double>(g.pace.lag_base_s) * 1e3, s.blocked * 100.0, static_cast<unsigned long long>(g.slows),
+                     static_cast<unsigned long long>(g.probes), static_cast<unsigned long long>(g.sets));
+        }
+    }
+}
+
+float pace_target() {
+    const float cap = fg_cap_target();
+    return steady_pace::target_s(fg_pace::target_s(cap, g_fg_pace.pace.held_s), cap > 0.0f ? g_steady.pace.held_s : 0.0f);
+}
 
 // BBHOST_TEST_STEP_FPS=N (a test switch): every frame's step is exactly 1/N
 // whatever the frame took - what a machine running N frames a second gives
@@ -2080,8 +2207,11 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
         const float cap_fps = g_fast_target ? 0.0f : target > 0.0f ? 1.0f / target : !converted ? 30.0f : 0.0f;
         perf_meter_limiter(waited_ns, static_cast<std::uint64_t>(clock.spun_us) * 1000, cap_fps);
         fg_pace_note(waited_t1, waited_ns, g_fast_target ? 0.0f : fg_cap_target());
-        gxvk_lists::frame_paced(waited_ns, cap_fps, loading_screen_up());  // the draw pool's duty (host/gxvk_lists.h resting)
-        host_gpu_recorder_paced(waited_ns, cap_fps, loading_screen_up());  // the recorder's rest at a cap (host/recorder_rest.h)
+        steady_pace_note(waited_t1, waited_ns, g_fast_target ? 0.0f : fg_cap_target());
+        // The rests take a waiting limiter for room in the frame; the steady pace's wait is not (engine/steady_pace.h).
+        const std::uint64_t rest_ns = g_steady.pace.holding() ? 0 : waited_ns;
+        gxvk_lists::frame_paced(rest_ns, cap_fps, loading_screen_up());  // the draw pool's duty (host/gxvk_lists.h resting)
+        host_gpu_recorder_paced(rest_ns, cap_fps, loading_screen_up());  // the recorder's rest at a cap (host/recorder_rest.h)
         g_fast_target = false;
         host_fps_frame_start();  // the FPS counter: the frame starts as the limiter lets it go (host/window.h)
         if (converted) each_frame(f);
@@ -3027,3 +3157,10 @@ std::string frame_rate_limiter_window() {
 }
 
 std::int64_t frame_rate_present_interval_us() { return g_present_interval_us.load(std::memory_order_relaxed); }
+
+void frame_rate_pipeline_lag(std::uint64_t ns) {
+    g_lag_sum_ns.fetch_add(ns, std::memory_order_relaxed);
+    g_lag_n.fetch_add(1, std::memory_order_relaxed);
+}
+
+void frame_rate_held_back(std::uint64_t ns) { g_held_back_ns.fetch_add(ns, std::memory_order_relaxed); }

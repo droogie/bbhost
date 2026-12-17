@@ -192,6 +192,7 @@ add_executable(bbhost
   src/host/audio.cpp
   src/host/audio_crush.cpp
   src/host/frame_stats.cpp
+  src/host/pace_trace.cpp
   src/host/slow_calls.cpp
   src/host/draw_digest.cpp
   src/host/perf_meter.cpp
@@ -987,6 +988,9 @@ if(UNIX)
   add_executable(fg_pace_test tests/fg_pace_test.cpp)
   target_include_directories(fg_pace_test PRIVATE src)
   add_test(NAME fg_pace_test COMMAND fg_pace_test)
+  add_executable(steady_pace_test tests/steady_pace_test.cpp)
+  target_include_directories(steady_pace_test PRIVATE src)
+  add_test(NAME steady_pace_test COMMAND steady_pace_test)
   add_executable(frame_clock_test tests/frame_clock_test.cpp)
   target_include_directories(frame_clock_test PRIVATE src)
   add_test(NAME frame_clock_test COMMAND frame_clock_test)
@@ -1088,6 +1092,9 @@ if(UNIX)
   add_executable(gxvk_rest_test tests/gxvk_rest_test.cpp)
   target_include_directories(gxvk_rest_test PRIVATE src include)
   add_test(NAME gxvk_rest_test COMMAND gxvk_rest_test)
+  add_executable(thread_plan_test tests/thread_plan_test.cpp)
+  target_include_directories(thread_plan_test PRIVATE src include)
+  add_test(NAME thread_plan_test COMMAND thread_plan_test)
   add_executable(recorder_rest_test tests/recorder_rest_test.cpp)
   target_include_directories(recorder_rest_test PRIVATE src include)
   add_test(NAME recorder_rest_test COMMAND recorder_rest_test)

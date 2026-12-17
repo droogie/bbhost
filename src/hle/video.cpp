@@ -1,10 +1,13 @@
 #include "hle/equeue.h"
+#include "core/host_clock.h"
+#include "host/pace_trace.h"
 #include "hle/flip_pacing.h"
 #include "hle/modules.h"
 #include "hle/common.h"
 #include "core/portable.h"
 #include "hle/platform.h"
 #include "hle/hle.h"
+#include "engine/frame_rate.h"
 #include "engine/guest.h"
 #include "engine/lua_events.h"
 #include "engine/menu_pointer.h"
@@ -594,6 +597,12 @@ FlipHolds g_holds, g_screen_holds;
 // one waits): on the vblank they would have held a loading screen to one
 // flip a refresh.
 std::condition_variable g_flip_wait_cv;  // with g_vo_mu: an at-once flip waits
+// An at-once flip completed, its frame done on the GPU: how long after the game called it (the steady pace's lag,
+// engine/steady_pace.h).
+void note_lag(const PresentFlip& flip) {
+    const std::uint64_t now = host_clock_monotonic_ns();
+    if (flip.called_ns && now > flip.called_ns) frame_rate_pipeline_lag(now - flip.called_ns);
+}
 void flip_waiter();
 void wake_flip_waiter() {
     static std::once_flag started;
@@ -691,6 +700,7 @@ void vblank_tick(std::uint64_t vcount) {
         }
     }
     for (const Done& d : present) {
+        pace_trace::note(pace_trace::kGpuDone);
         present_flip(d.buffer, d.va, d.w, d.h, d.count, d.mark, d.shown, d.flip);
     }
 }
@@ -700,6 +710,10 @@ void vblank_tick(std::uint64_t vcount) {
 // screen's only when one is due (loading_show_due).
 void flip_waiter() {
     host_thread_set_name("bb-flip-wait");
+    // With the presenter it hands each frame to: a frame's flip completes, and the game's next one begins, when this
+    // thread gets a core.
+    host_thread_set_class(HostThreadClass::GpuFeed, "bb-flip-wait");
+    host_thread_place(HostThreadRole::GpuFeed, "bb-flip-wait");
     for (;;) {
         const auto waiting = [] {
             for (const auto& kv : g_vo) {
@@ -749,6 +763,8 @@ void flip_waiter() {
             }
         }
         for (Done& d : present) {
+            pace_trace::note(pace_trace::kGpuDone);
+            note_lag(d.flip);
             if (!d.leave) d.leave = !g_flip_uncapped.load() && !loading_show_due(steady_ns());
             present_flip(d.buffer, d.va, d.w, d.h, d.count, d.mark, d.leave, d.flip);
         }
@@ -1318,7 +1334,7 @@ static void flip_holds_screen(bool was, bool on) {
     g_screen_holds.longest_ns.store(0);
 }
 
-void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool recorded) {
+void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool recorded, std::uint64_t called_ns) {
     // Called from the CP thread once it has recorded the frame's GPU work,
     // not once the GPU has run it: the flip completes only once it has
     // (g_flip_after_gpu). The flip is queued and completed by the vblank tick
@@ -1336,6 +1352,7 @@ void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool record
     PresentFlip flip;
     flip.submit_need = recorded ? work : ~0ull;
     flip.arrived_ns = steady_ns();
+    flip.called_ns = called_ns;
     if (!g_flip_uncapped.load() && !g_flip_loading.load(std::memory_order_relaxed)) {
         std::uint64_t display_va = 0;
         unsigned dw = 0, dh = 0;
@@ -1440,6 +1457,7 @@ void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool record
         dw = p->display_w;
         dh = p->display_h;
     }
+    note_lag(flip);
     // BBHOST_UNCAP's flips (benchmarks) are all shown; a loading screen's when
     // due (loading_show_due). `shown` true: present_flip leaves the window be.
     const bool unshown = !g_flip_uncapped.load() && !loading_show_due(flip.arrived_ns);

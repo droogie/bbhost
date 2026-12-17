@@ -255,6 +255,7 @@ void pool_main(int index) {
     std::snprintf(name, sizeof(name), "bb-list%d", index);
     host_thread_set_name(name);
     host_thread_set_class(HostThreadClass::GpuFeed, name);
+    host_thread_place(HostThreadRole::GpuFeed, name);
     if (g_times) hw_open();
     pool_main_loop(index);
     if (splice()) gpu::lists_thread_end();  // its statistics merged (the exit's lines come after the join)

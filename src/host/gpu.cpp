@@ -453,6 +453,7 @@ void submit_jobs_merged(const SubmitJob* jobs, std::uint32_t n) {
 void submit_thread() {
     host_thread_set_name("bb-submit");
     host_thread_set_class(HostThreadClass::GpuFeed, "bb-submit");  // core/host_clock.h
+    host_thread_place(HostThreadRole::GpuFeed, "bb-submit");
     SubmitJob jobs[16];
     for (;;) {
         std::uint32_t n = 0;
@@ -7850,6 +7851,7 @@ bool timeline_wait(std::uint64_t need, std::uint64_t timeout_ns) {
 void landing_thread_start() {
     host_thread_set_name("bb-labels");
     host_thread_set_class(HostThreadClass::GpuFeed, "bb-labels");
+    host_thread_place(HostThreadRole::GpuFeed, "bb-labels");
 }
 
 void start_label_landing() {

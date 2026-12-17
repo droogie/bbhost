@@ -1,6 +1,8 @@
 #include "hle/common.h"
+#include "host/pace_trace.h"
 
 #include "core/portable.h"
+#include "core/host_clock.h"
 #include "engine/graphics_patch.h"
 #include "engine/rebirth.h"
 #include "engine/sound_wake.h"
@@ -417,6 +419,7 @@ GUEST_ABI int hle_gnm_submit(unsigned count, void** dcb, unsigned* dcb_bytes, vo
 }
 GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_bytes, void** ccb, unsigned* ccb_bytes,
                                  int handle, int buffer, unsigned, std::int64_t arg) {
+    pace_trace::note(pace_trace::kFlipCall);
     const std::uint64_t tl_looked = hle_video_note_flip_call(arg);
     const std::uint64_t tl_call = g_flip_tl ? tl_now() : 0;
     std::uint64_t tl_n = 0;
@@ -424,16 +427,18 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
         std::lock_guard<std::mutex> lk(g_tl_mu);
         tl_n = ++g_tl_flips;
     }
+    const std::uint64_t called_ns = host_clock_monotonic_ns();
     hle_gnm_submit_async(0, collect_submit(count, dcb, dcb_bytes),
-                         [handle, buffer, arg, tl_call, tl_n] {
+                         [handle, buffer, arg, tl_call, tl_n, called_ns] {
                              if (tl_call) {
                                  const std::uint64_t t = tl_now();
                                  host_log("flip-tr #%llu recorded %.2f ms after the call, at tick phase %.2f",
                                           static_cast<unsigned long long>(tl_n), static_cast<double>(t - tl_call) / 1e6, tl_phase_ms(t));
                              }
                              if (draw_digest_on()) draw_digest_frame();  // BBHOST_DRAW_DIGEST: the frame's draws are all made
+                             pace_trace::note(pace_trace::kRecorded);
                              host_gpu_frame_recorded();  // the frame's end in command order (plugins' shader data latched)
-                             hle_video_finish_flip(handle, buffer, arg, true);  // the job's commands are recorded
+                             hle_video_finish_flip(handle, buffer, arg, true, called_ns);  // the job's commands are recorded
                              post_gnm_eop();
                          },
                          collect_ce(count, ccb, ccb_bytes));

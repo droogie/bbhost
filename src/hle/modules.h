@@ -151,7 +151,7 @@ void hle_gnm_find_writes(std::uint64_t va, std::uint64_t bytes, std::uint64_t va
 // `recorded`: called by the command processor once the frame's commands are
 // recorded and submitted (the frame may then be shown at once); false from a
 // game thread's flip request, which may be ahead of them.
-void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool recorded = false);
+void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool recorded = false, std::uint64_t called_ns = 0);
 // The game called sceGnmSubmitAndFlipCommandBuffers with flip argument `arg`, on
 // this thread (the flip keeper's view of its flips, hle/flip_pacing.h).
 // Returns when it first looked at the flip status since its flip before

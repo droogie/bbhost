@@ -25,6 +25,7 @@
 #include "core/mods.h"
 #include "hle/hle.h"
 #include "hle/modules.h"
+#include "host/pace_trace.h"
 #include "host/discord_presence.h"
 #include "host/gpu.h"
 #include "host/options.h"
@@ -165,6 +166,7 @@ DWORD WINAPI guest_main_thread(void* p) {
     frame_stats_mark_main_thread();
     perf_meter_note_main_thread();
     host_thread_set_name("main");  // Windows threads inherit no name, unlike Linux comm
+    host_thread_place(HostThreadRole::GameMain, "main");  // a core of its own where the CPU has them to spare (core/host_clock.h)
     void* tcb = hle_thread_enter_guest();  // the TCB in this thread's TLS slot, which the rewritten fs:[0] reads
     g->fn(g->argv, nullptr);
     hle_thread_leave_guest(tcb);
@@ -513,6 +515,7 @@ void exit_reports() {
     // between them on its thread.
     exit_step("perf_meter_exit");
     perf_meter_exit();
+    pace_trace::report();  // BBHOST_PACE_TRACE
     exit_step("hle_gx_scaleform_report");
     hle_gx_scaleform_report();
     exit_step("hle_gnm_cp_report");
@@ -1205,6 +1208,7 @@ int main(int argc, char** argv) {
                  "a user or folder name outside ASCII can stop it", cp);
     }
     host_timing_init();  // 1 ms timer resolution and no power throttling from here on (core/host_clock.h)
+    host_thread_placement_init();  // which cores the frame's threads get, before any of them starts
     {
         // The process's standing with Windows' schedulers, left as Windows
         // makes it unless asked.

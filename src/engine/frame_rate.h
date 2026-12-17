@@ -133,3 +133,9 @@ std::string frame_rate_limiter_window();
 // did not wait (uncapped, a loading screen). The presenter paces its presents
 // to it (host/window.cpp, PresentPacer).
 std::int64_t frame_rate_present_interval_us();
+
+// The steady pace's two signals (engine/steady_pace.h), from any thread: a
+// flip's frame done on the GPU `ns` after the game called the flip, and the
+// game held back `ns` by the command processor's backlog.
+void frame_rate_pipeline_lag(std::uint64_t ns);
+void frame_rate_held_back(std::uint64_t ns);

@@ -6,6 +6,7 @@
 #include "hle/common.h"
 #include "core/portable.h"
 #include "engine/yebis_bind.h"
+#include "engine/frame_rate.h"
 #include "core/host_clock.h"
 #include "host/frame_stats.h"
 #include "host/perf_meter.h"
@@ -3227,6 +3228,7 @@ void cp_thread(Queue* q, int id) {
         // this one, and a GX worker that took its core delayed every draw
         // behind it (core/host_clock.h, BBHOST_THREAD_PRIO=0).
         host_thread_set_class(HostThreadClass::GpuFeed, name);
+        host_thread_place(id == 0 ? HostThreadRole::CommandProcessor : HostThreadRole::GpuFeed, name);
     }
     // The thread's timed driver calls (host/slow_calls.h) are its "driver"
     // phase: those in a command buffer's packets, inside exec, and those
@@ -3611,6 +3613,7 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
     q->drained.wait(lk, room);
     const std::uint64_t held = host_clock_monotonic_ns() - t0;
     perf_meter_backlog_wait(held);
+    frame_rate_held_back(held);  // the steady pace's pressure (engine/steady_pace.h)
     gxvk_lists::cp_held(held);  // the draw pool's duty: whether the command processor in order holds the game back
 }
 

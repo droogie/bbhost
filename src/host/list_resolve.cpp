@@ -588,6 +588,7 @@ void worker(int i, u64 seen) {
     std::snprintf(name, sizeof(name), "bb-run%d", i);
     host_thread_set_name(name);
     host_thread_set_class(HostThreadClass::GpuFeed, name);  // with the command processor it serves
+    host_thread_place(HostThreadRole::RunWorker, name, i);
     for (;;) {
         u64 f = g_pool.fork.load(std::memory_order_acquire);
         if (f == seen) {

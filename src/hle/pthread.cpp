@@ -1,5 +1,6 @@
 // Orbis pthread / libc pthread HLE over hle/sync.cpp. Handles are pointers
 // written into the guest slot; see sync.h for the model.
+#include "core/host_clock.h"
 #include "hle/common.h"
 #include "hle/guest_fs.h"
 #include "hle/hle.h"
@@ -345,6 +346,8 @@ void* thread_tramp(void* p) {
     if (b->name[0]) {
         host_thread_set_name(b->name);
     }
+    // Its place (core/host_clock.h): the render thread a core of its own where the CPU has them to spare.
+    host_thread_place(std::strcmp(b->name, "GXRenderThread") == 0 ? HostThreadRole::GameRender : HostThreadRole::Game, b->name);
     using Fn = void*(GUEST_ABI*)(void*);  // the guest's thread function
     // scePthreadExit longjmps back here from inside HLE (host FS, host
     // stack); hle_setjmp_raw has no same-stack check.

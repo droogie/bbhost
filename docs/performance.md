@@ -120,3 +120,59 @@ The GX barrier's share needs the 1.09 eboot (the loop's addresses), and on
 Linux `kernel.perf_event_paranoid` at 2 or lower (the default on most
 distributions; `sysctl kernel.perf_event_paranoid`). Without it the log says
 so once, and `main` then includes the barrier.
+
+## Even frames: the steady pace
+
+A frame rate is only as smooth as its frames are evenly spaced. Where the
+machine does not reach the frame cap (a cap of 960 at 110 fps, say), nothing
+used to pace the game but the command processor's backlog: the game ran ahead
+until the backlog held it, in bursts, and the game's own steps came 8, 10 and
+22 ms apart at a 9 ms average. So above 60 fps, with no frames generated,
+bbhost now holds the frame limiter a little under what the pipeline does and
+follows it as the scene changes (`src/engine/steady_pace.h` has the rule and
+its measurements): the limiter paces the game on an even grid and the
+presenter shows the frames on it. The log says each pace it takes, as
+`frame rate: the steady pace ... fps`.
+
+On a Radeon 8060S (Ryzen AI Max+ 395) at Central Yharnam, 1080p, the pace on
+and off by turns in one run:
+
+| | frames a second | present intervals, median / p90 / p99 | frame to frame |
+|---|---|---|---|
+| held | 113 | 9.1 / 9.2-9.7 / 10.7-12.1 ms | 0.1-0.3 ms |
+| not held | 117 | 8.5 / 9.2-9.9 / 14.1-14.9 ms | 0.7 ms |
+
+It costs 1-4% of the average rate there, and nothing with the process kept
+to four cores (93.7 against 93.8 fps, the 99th percentile 12.0 ms for 15.7).
+
+- `BBHOST_STEADY_PACE=0`: off - the cap alone, as before.
+- `BBHOST_STEADY_HEADROOM=<percent>`: how far under the frames' own rate a
+  pace starts (2).
+- `BBHOST_STEADY_LAG=<percent>`: how far the pipeline's lag may rise, as a
+  share of a frame, before the pace slows (35).
+- `BBHOST_STEADY_TRACE=1`: a `steady:` line for every 32 frames of a held pace.
+- `BBHOST_STEADY_AB=<seconds>` with `BBHOST_PACE_TRACE=1`: the pace on and off
+  by turns, each turn's intervals a `pace:` line of their own - the way to
+  compare the two, since two runs differ by more than the pace does.
+- `BBHOST_PACE_TRACE=1`: every ten seconds a `pace:` line with the intervals
+  at each stage a frame passes (the game's step, its flip, recorded, done on
+  the GPU, presented): the first stage whose frame-to-frame change jumps is
+  where the unevenness is made.
+
+## Which cores the threads run on
+
+Left to Windows, the two or three threads busy all of a frame - the command
+processor, the recorder, the game's main loop - move from core to core and
+share cores with other threads of bbhost: a logical processor at 100% for a
+second, then another. On a CPU with eight fast cores or more bbhost gives
+each of them a core of its own and keeps its other threads off those cores
+(`src/core/thread_plan.h`): from twelve cores also the game's render thread
+and the run-commit workers, and with two last-level caches (a Ryzen 9, a
+Ryzen AI Max) the GPU-feeding threads on one and the game's on the other.
+Under eight cores nothing is placed. The log's `timing: ... cores of their
+own` line says what went where.
+
+It works within an affinity set on the process (Process Lasso, Task
+Manager): a core the process may use only part of is not given to a thread,
+and neither is the first core. `BBHOST_THREAD_PIN=0`: the scheduler's
+placement.

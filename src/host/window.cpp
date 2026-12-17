@@ -1,4 +1,5 @@
 #include "host/window.h"
+#include "host/pace_trace.h"
 #include "host/plugin_panel.h"
 #include "core/host_clock.h"
 #include "core/portable.h"
@@ -1321,6 +1322,9 @@ struct PresentPacer {
             window_reset();
             return;
         }
+        // A small change keeps the grid and takes the new interval: the steady pace (engine/steady_pace.h) moves a
+        // percent at a time, and a grid left at the old interval ran off the frames' by that much every present.
+        interval_us = want;
         std::int64_t next = slot_us + interval_us;
         // With V-Sync, at an interval of whole refreshes: the slot nearest
         // the grid's that is a fifth of a refresh after a blank, so every
@@ -1929,10 +1933,12 @@ bool vk_present() {
     pi.pImageIndices = &idx;
     present_step("presenting");
     VkResult pr;
+    pace_trace::note(pace_trace::kPresent);
     {
         slow_calls::Scope timed(kPresentSite);
         pr = (framegen_active() ? framegen_present : vkQueuePresentKHR)(g_vk.present_queue ? g_vk.present_queue : g_vk.queue, &pi);
     }
+    pace_trace::note(pace_trace::kPresented);
     if (queue_held) host_gpu_queue_unlock();
     if (locked) {
         host_gpu_unlock();
@@ -3826,6 +3832,7 @@ std::thread g_present_thread;
 void present_thread_main() {
     host_thread_set_name("bb-present");
     host_thread_set_class(HostThreadClass::GpuFeed, "bb-present");  // core/host_clock.h
+    host_thread_place(HostThreadRole::GpuFeed, "bb-present");
     g_present_tid.store(host_thread_id(), std::memory_order_relaxed);
     for (;;) {
         {

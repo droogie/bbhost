@@ -1042,6 +1042,7 @@ void replay_block(const Block& b) {
 void recorder_thread() {
     host_thread_set_name("bb-record");
     host_thread_set_class(HostThreadClass::GpuFeed, "bb-record");  // with the command processor it serves
+    host_thread_place(HostThreadRole::Recorder, "bb-record");
     const int spin_working = g_recorder_spin;
     std::uint64_t done = g_done.load(std::memory_order_acquire);
     for (;;) {
