@@ -584,6 +584,23 @@ const bool g_seg_flags_all = [] {
     return !(e && std::strcmp(e, "needed") == 0);
 }();
 thread_local bool t_segment_follows = false;
+// BBHOST_DRAW_CENSUS=2 (draw_impl): this draw's constant buffers' bytes, hashed - each stage's first eight - for what
+// repeats from frame to frame (a shadow map's casters) and from draw to draw (one mesh drawn many times).
+const int g_draw_census = [] {
+    const char* e = std::getenv("BBHOST_DRAW_CENSUS");
+    return e && *e ? std::atoi(e) : 0;
+}();
+thread_local std::uint64_t t_census_cb[2][8];
+// BBHOST_RUN_COMMIT_ARENA=1 (a test): the run commit with GX's upload heap bound in place (host/gxvk_arena.cpp), which
+// refuses it otherwise - its parts' draws were not checked with the arena's bindings when it became the default.
+bool run_commit_with_arena() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_RUN_COMMIT_ARENA");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+thread_local std::uint32_t t_census_cbs[2];
 // Passes ended and begun again for the other kind of contents (no maintenance7): [0] for a segment, [1] for a draw.
 std::atomic<std::uint64_t> g_pass_restarts[2] = {};
 const std::string* g_pass_profile_name = nullptr;  // the profile name of the draw beginning the next pass (BBHOST_GPU_PROFILE=3)
@@ -26466,8 +26483,20 @@ static bool draw_impl(const GpuDraw& d) {
                 host_log("%s", cl);
             }
         }
+        const bool census_cb = g_draw_census >= 2 && st < 2 && meta.buffers.size() <= 16;
         resolve_stage_buffers(meta, params.user_sgpr, params, buffer_infos, onepass_given ? nullptr : gx_stage[st], cb_exact_bindings(), nullptr,
-                              gate || camera || velo ? gate_bases : nullptr);
+                              gate || camera || velo || census_cb ? gate_bases : nullptr);
+        if (census_cb) {
+            t_census_cbs[st] = static_cast<std::uint32_t>(std::min<std::size_t>(meta.buffers.size(), 8));
+            for (std::uint32_t i = 0; i < t_census_cbs[st]; ++i) {
+                const std::size_t bytes = static_cast<std::size_t>(meta.buffers[i].max_dw) * 4;
+                t_census_cb[st][i] = gate_bases[i] && bytes && hle_kernel_va_mapped(gate_bases[i], bytes)
+                                         ? fnv1a(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(gate_bases[i])), bytes) ^ bytes
+                                         : 0;
+            }
+        } else if (g_draw_census >= 2 && st < 2) {
+            t_census_cbs[st] = 0;
+        }
         if (camera) {
             for (std::size_t i = 0; i < meta.buffers.size() && !camera_draw; ++i)
                 camera_draw = upscale_camera_block_locked(gate_bases[i], static_cast<std::uint64_t>(meta.buffers[i].max_dw) * 4);
@@ -28667,15 +28696,148 @@ static bool draw_impl(const GpuDraw& d) {
         g_order_logs.fetch_add(1);
         host_log("order: DRAW 0x%llx %s n=%u", static_cast<unsigned long long>(g_order_target), pl.name.c_str(), d.index_count);
     }
+    // BBHOST_DRAW_CENSUS=2: what repeats. A shadow map's draws (depth alone, 2048 wide or more): each against the same
+    // draw - its programs, its indices, its scissor - of the flip before, by which of its vertex stage's constant
+    // buffers hold other bytes. And a pass's meshes drawn more than once in a flip - the same programs, indices, vertex
+    // buffers and textures - with which constant buffers differ between two of them, and how many follow one another.
+    if (g_draw_census >= 2) {
+        struct Seen {
+            std::uint64_t cb[8] = {};
+            std::uint32_t n = 0;
+            std::uint64_t flip = 0;
+        };
+        struct PassCount {
+            std::uint64_t draws = 0, repeats = 0, adjacent = 0, vs_differs[8] = {}, ps_differs[8] = {}, ps_same = 0;
+        };
+        static std::mutex mu;
+        static std::unordered_map<std::uint64_t, Seen> shadow_last;                 // a shadow draw, as last drawn
+        static std::uint64_t shadow_draws = 0, shadow_same = 0, shadow_new = 0, shadow_differs[8] = {};
+        static std::unordered_map<std::uint64_t, std::uint64_t> shadow_by_scissor;  // scissor -> draws | same << 32
+        struct First {
+            std::uint64_t vs[8], ps[8];
+        };
+        static std::unordered_map<std::uint64_t, First> mesh_first[3];  // this flip's meshes: 0 the G-buffer, 1 shadow maps, 2 the velocity map
+        static std::uint64_t mesh_last[3] = {}, mesh_flip = 0, since = 0;
+        static PassCount pass[3];
+        int colours = 0;
+        for (int k = 0; k < 8; ++k) colours += s.color[k] != nullptr;
+        const bool shadow = colours == 0 && s.depth && s.depth->width >= 2048;
+        const int which = colours >= 6 ? 0 : shadow ? 1 : colours == 1 && s.depth && s.color[0]->width < s.depth->width + 1 && s.color[0]->width <= 1024 ? 2 : -1;
+        const std::uint64_t scissor = (static_cast<std::uint64_t>(static_cast<std::uint16_t>(sc.offset.x)) << 48) |
+                                      (static_cast<std::uint64_t>(static_cast<std::uint16_t>(sc.offset.y)) << 32) |
+                                      (static_cast<std::uint64_t>(sc.extent.width & 0xffff) << 16) | (sc.extent.height & 0xffff);
+        std::uint64_t mesh = fnv1a(pl.name.data(), pl.name.size());
+        mesh = fnv1a(&d.index_va, sizeof(d.index_va), mesh);
+        mesh = fnv1a(&d.index_count, sizeof(d.index_count), mesh);
+        if (use_vertex_input) {
+            for (std::size_t k = 0; k < vertex_input.bindings.size() && k < 4; ++k) mesh = fnv1a(&vertex_input.va[k], sizeof(vertex_input.va[k]), mesh);
+        }
+        std::uint64_t textured = mesh;
+        for (const StageImages::Image& im : stage_images[1].images) {
+            const std::uint64_t b = im.resolved ? image_base(im) : 0;
+            textured = fnv1a(&b, sizeof(b), textured);
+        }
+        const std::uint64_t flip = hle_video_flip_count();
+        std::lock_guard<std::mutex> lk(mu);
+        if (!since) since = flip;
+        if (flip != mesh_flip) {
+            for (auto& m : mesh_first) m.clear();
+            mesh_last[0] = mesh_last[1] = mesh_last[2] = 0;
+            mesh_flip = flip;
+        }
+        if (shadow) {
+            const std::uint64_t key = fnv1a(&scissor, sizeof(scissor), mesh);
+            Seen& was = shadow_last[key];
+            ++shadow_draws;
+            std::uint64_t& by = shadow_by_scissor[scissor];
+            ++by;
+            if (was.flip + 1 != flip && was.flip != flip) {
+                ++shadow_new;
+            } else {
+                bool same = was.n == t_census_cbs[0];
+                for (std::uint32_t i = 0; i < t_census_cbs[0]; ++i) {
+                    if (was.cb[i] != t_census_cb[0][i]) {
+                        same = false;
+                        ++shadow_differs[i];
+                    }
+                }
+                if (same) {
+                    ++shadow_same;
+                    by += 1ull << 32;
+                }
+            }
+            was.n = t_census_cbs[0];
+            for (std::uint32_t i = 0; i < 8; ++i) was.cb[i] = i < t_census_cbs[0] ? t_census_cb[0][i] : 0;
+            was.flip = flip;
+        }
+        if (which >= 0) {
+            PassCount& pc = pass[which];
+            ++pc.draws;
+            const std::uint64_t key = which == 0 ? textured : fnv1a(&scissor, sizeof(scissor), textured);
+            const auto [it, fresh] = mesh_first[which].try_emplace(key);
+            if (fresh) {
+                for (std::uint32_t i = 0; i < 8; ++i) {
+                    it->second.vs[i] = i < t_census_cbs[0] ? t_census_cb[0][i] : 0;
+                    it->second.ps[i] = i < t_census_cbs[1] ? t_census_cb[1][i] : 0;
+                }
+            } else {
+                ++pc.repeats;
+                pc.adjacent += mesh_last[which] == key;
+                bool ps_same = true;
+                for (std::uint32_t i = 0; i < 8; ++i) {
+                    if (i < t_census_cbs[0] && it->second.vs[i] != t_census_cb[0][i]) ++pc.vs_differs[i];
+                    if (i < t_census_cbs[1] && it->second.ps[i] != t_census_cb[1][i]) {
+                        ++pc.ps_differs[i];
+                        ps_same = false;
+                    }
+                }
+                pc.ps_same += ps_same;
+            }
+            mesh_last[which] = key;
+        }
+        if (flip >= since + 300) {
+            const double frames = static_cast<double>(flip - since);
+            char line[512];
+            int at = 0;
+            for (const auto& kv : shadow_by_scissor) {
+                if (at > static_cast<int>(sizeof(line)) - 64) break;
+                at += std::snprintf(line + at, sizeof(line) - static_cast<std::size_t>(at), " %ux%u+%u+%u: %.0f (%.0f the same)",
+                                    static_cast<unsigned>(kv.first >> 16 & 0xffff), static_cast<unsigned>(kv.first & 0xffff),
+                                    static_cast<unsigned>(kv.first >> 48), static_cast<unsigned>(kv.first >> 32 & 0xffff),
+                                    static_cast<double>(kv.second & 0xffffffffu) / frames, static_cast<double>(kv.second >> 32) / frames);
+            }
+            host_log("repeat census: shadow maps %.0f draws a flip, %.0f the same bytes as the flip before, %.0f not drawn then; constant buffers "
+                     "that differ, by index: %.0f %.0f %.0f %.0f %.0f %.0f; by scissor:%s",
+                     static_cast<double>(shadow_draws) / frames, static_cast<double>(shadow_same) / frames, static_cast<double>(shadow_new) / frames,
+                     static_cast<double>(shadow_differs[0]) / frames, static_cast<double>(shadow_differs[1]) / frames,
+                     static_cast<double>(shadow_differs[2]) / frames, static_cast<double>(shadow_differs[3]) / frames,
+                     static_cast<double>(shadow_differs[4]) / frames, static_cast<double>(shadow_differs[5]) / frames, line);
+            static const char* const kPass[3] = {"the G-buffer", "shadow maps", "the velocity map"};
+            for (int w = 0; w < 3; ++w) {
+                const PassCount& pc = pass[w];
+                host_log("repeat census: %s %.0f draws a flip, %.0f of them a mesh already drawn in the flip (%.0f right after it); between two "
+                         "of one mesh the vertex stage's buffers differ %.0f %.0f %.0f %.0f %.0f %.0f, the pixel stage's %.0f %.0f %.0f %.0f "
+                         "(%.0f with none)",
+                         kPass[w], static_cast<double>(pc.draws) / frames, static_cast<double>(pc.repeats) / frames,
+                         static_cast<double>(pc.adjacent) / frames, static_cast<double>(pc.vs_differs[0]) / frames,
+                         static_cast<double>(pc.vs_differs[1]) / frames, static_cast<double>(pc.vs_differs[2]) / frames,
+                         static_cast<double>(pc.vs_differs[3]) / frames, static_cast<double>(pc.vs_differs[4]) / frames,
+                         static_cast<double>(pc.vs_differs[5]) / frames, static_cast<double>(pc.ps_differs[0]) / frames,
+                         static_cast<double>(pc.ps_differs[1]) / frames, static_cast<double>(pc.ps_differs[2]) / frames,
+                         static_cast<double>(pc.ps_differs[3]) / frames, static_cast<double>(pc.ps_same) / frames);
+                pass[w] = PassCount{};
+            }
+            shadow_draws = shadow_same = shadow_new = 0;
+            for (std::uint64_t& v : shadow_differs) v = 0;
+            shadow_by_scissor.clear();
+            since = flip;
+        }
+    }
     // BBHOST_DRAW_CENSUS=1: every draw - a list's and a run part's too, which the ring below leaves out - counted by
     // its programs, its vertex count and its first target, with how many scissors it came under: what a frame's
     // draws are, for what could be merged (a deferred light's tiles, a menu's quads). A line every 600 flips.
     {
-        static const bool census = [] {
-            const char* e = std::getenv("BBHOST_DRAW_CENSUS");
-            return e && e[0] == '1';
-        }();
-        if (census) {
+        if (g_draw_census == 1) {
             struct Group {
                 std::uint64_t draws = 0;
                 std::unordered_set<std::uint64_t> scissors;
@@ -29121,7 +29283,7 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
     // (BBHOST_GXVK_ARENA) or the mirrors read in place (BBHOST_SHADOW_IN_PLACE,
     // an integrated GPU's with the mirrors on): there its draws are committed
     // in order.
-    if (g.bindless || (gxvk::buffers_on() && !gxvk_buffers_bind_mode()) || gxvk::arena_wanted() || shadow_in_place_on()) {
+    if (g.bindless || (gxvk::buffers_on() && !gxvk_buffers_bind_mode()) || (gxvk::arena_wanted() && !run_commit_with_arena()) || shadow_in_place_on()) {
         static bool said = false;  // under g.mu
         if (!said) {
             said = true;
@@ -29674,7 +29836,7 @@ bool list_config_ok_locked() {
     if (!g.ok || !recorder_threaded() || g.profile || g.profile_passes || (g.has_checkpoints && !g.cmd_buffer_marker) || !set_cache_on() || !cb_push_on() ||
         capture_wanted() || g_trace || glitch_on() || g_render_cost_enabled || run_diagnostics_on())
         return false;
-    if (g.bindless || (gxvk::buffers_on() && !gxvk_buffers_bind_mode()) || gxvk::arena_wanted() || shadow_in_place_on()) return false;
+    if (g.bindless || (gxvk::buffers_on() && !gxvk_buffers_bind_mode()) || (gxvk::arena_wanted() && !run_commit_with_arena()) || shadow_in_place_on()) return false;
     return true;
 }
 
