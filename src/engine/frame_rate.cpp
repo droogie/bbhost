@@ -774,10 +774,15 @@ static_assert(dt_loads_apart(), "a redirected constant is not also rewritten in 
 constexpr Site kClothSitesSquared[] = {
 #include "engine/ninety_fps_sites.inc"
 };
-// The default since v0.2.38: the stiffness scaled to second order of
-// 1 - (1 - s)^(60 dt) (engine/cloth_exact_sites.inc) - a rigid constraint stays
-// rigid at any rate, where (60 dt)^2 x s made the cloth limp above 60.
-// BBHOST_CLOTH_STIFFNESS=squared: the 90 FPS++ caves above.
+// The default since v0.2.38: each constraint's stiffness s becomes
+// s / (A + (1 - A) s) (engine/cloth_exact_sites.inc), so that over the
+// 1 / (60 dt) steps of one 60 fps frame it pulls as far as s pulled at 60 -
+// 1 - (1 - s')^(1 / (60 dt)) = s, within 0.1 for every s from 61 to 480 fps -
+// and a rigid constraint stays rigid. The 90 FPS++ caves' (60 dt)^2 x s took a
+// rigid one to a quarter at 120 (limp coats and capes); d64ccefc's
+// s (r + (1 - r) s), right only near 60, made every constraint far too stiff
+// higher up (0.5 acted as 0.73 at 200 fps, 0.9 as fully rigid): the cloth
+// sprang back too fast. BBHOST_CLOTH_STIFFNESS=squared: the 90 FPS++ caves.
 constexpr Site kClothSites[] = {
 #include "engine/cloth_exact_sites.inc"
 };
@@ -790,13 +795,17 @@ decltype(auto) with_cloth_sites(F&& f) {
     return g_cloth_squared ? f(kClothSitesSquared) : f(kClothSites);
 }
 // The two floats the caves read at kClothScalars for r = 60 dt (at most 1):
-// the exact form's A = r, B = 1 - r (lanes 2-3 copies); the squared form's r^2 x 4.
+// the exact form's A and B = 1 - A (lanes 2-3 copies), A = 1 + 1.568 (1 / r - 1)
+// (fitted: the least squares of the 60 fps-frame stiffness over s in (0, 1),
+// whose best A is that line within 0.07 from 61 to 360 fps); the squared form's
+// r^2 x 4.
 void cloth_scalars(float r, float out[4]) {
     if (g_cloth_squared) {
         for (int k = 0; k < 4; ++k) out[k] = r * r;
     } else {
-        out[0] = out[2] = r;
-        out[1] = out[3] = 1.0f - r;
+        const float a = 1.0f + 1.568f * (1.0f / std::max(r, 0.05f) - 1.0f);
+        out[0] = out[2] = a;
+        out[1] = out[3] = 1.0f - a;
     }
 }
 
