@@ -1665,23 +1665,39 @@ bool host_gpu_recorder_ns(std::uint64_t* replay_ns, std::uint64_t* spin_ns) {
     return true;
 }
 
+namespace {
+std::atomic<int> g_rest_test{-1};
+}
+void host_gpu_recorder_test_rest(int rest) { g_rest_test.store(rest, std::memory_order_relaxed); }
+
 void host_gpu_recorder_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
     using namespace gpu;
     // BBHOST_RECORDER_REST: 1 the rule (unset), 0 never rests, 2 always rests.
-    static const int mode = [] {
+    static const int env_mode = [] {
         const char* e = std::getenv("BBHOST_RECORDER_REST");
         if (!e || !*e) return 1;
         if (std::strcmp(e, "always") == 0) return 2;
         return e[0] == '0' ? 0 : 1;
     }();
-    if (!mode || g_mode != kModeThread || !g_blocks) return;
+    const int test = g_rest_test.load(std::memory_order_relaxed);
+    const int mode = test < 0 ? env_mode : test ? 2 : 0;
+    if (g_mode != kModeThread || !g_blocks) return;
     const std::uint64_t now = host_clock_monotonic_ns();
+    if (!mode) {
+        if (g_rest.load(std::memory_order_relaxed)) {  // a test's turn without the rest
+            const std::uint64_t at = g_rest_at.load(std::memory_order_relaxed);
+            g_rest.store(false, std::memory_order_relaxed);
+            g_rest_ns.fetch_add(at && now > at ? now - at : 0, std::memory_order_relaxed);
+        }
+        return;
+    }
     if (mode == 2) {
         if (!g_rest.load(std::memory_order_relaxed)) {
             g_rest_at.store(now, std::memory_order_relaxed);
             g_rest.store(true, std::memory_order_relaxed);
             g_rests.fetch_add(1, std::memory_order_relaxed);
-            host_log("recorder: rests from here on (BBHOST_RECORDER_REST=always)");
+            static int said = 0;
+            if (said++ < 2) host_log("recorder: rests from here on (BBHOST_RECORDER_REST=always, or a test's turn)");
         }
         return;
     }

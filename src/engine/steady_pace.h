@@ -62,11 +62,16 @@
 // as one at 2% it walked the pace from 152 to 143 fps with no lag at all):
 // that is in the wait, which it shortens. It only says how fast to try.
 //
-// The rests that take a waiting limiter for room in the frame - the
-// recorder's, the run commit's (host/recorder_rest.h, host/gxvk_rest.h) - are
-// told of no wait while this pace holds the frame: the wait is the pace's own,
-// the pipeline is as full as it goes, and resting it took the frames from
-// ~172 a second to ~150 with the pace swinging after them.
+// Of the rests that take a waiting limiter for room in the frame, the run
+// commit's and the draw pool's (host/gxvk_rest.h) are told of no wait while
+// this pace holds the frame: the wait is the pace's own, the pipeline is as
+// full as it goes, and resting them with the recorder took the frames from
+// ~172 a second to ~150 with the pace swinging after them. The recorder's own
+// (host/recorder_rest.h) is told the wait: by turns in one run it spun 75-78%
+// of its core without the rest and 0-1% with it (replaying 17-21% for 13%),
+// for 1-5% of the frames and the same pacing - a core at 90% doing nothing,
+// which is what a player sees in Task Manager. BBHOST_STEADY_RECORDER_REST=0:
+// no wait for it either.
 //
 // Not while frames are generated (engine/fg_pace.h holds those), on a loading
 // screen, or at a rate whose flips wait for a vblank (60 and under).
@@ -106,6 +111,7 @@ struct Tuning {
     double free_step = 0.98;       // a try from such a window
     int free_calm = 3;             // calm windows such a window counts for
     double crowded = 0.25;         // ... and over this share: no try from this window
+    int free_stale = 12;           // windows in a row with room to spare under a ceiling found twice: it is stale
 };
 
 struct Pace {
@@ -118,6 +124,7 @@ struct Pace {
     int ceil_life = 0;         // the windows it was given
     int settle = 0, calm = 0, probes = 0, soft = 0, cool = 0;
     int miss = 0;        // windows in a row whose frames did not keep the pace
+    int free_run = 0;    // calm windows in a row with room to spare
     int ceil_fails = 0;  // slowings at about the ceiling's pace since it was set from the frames or elsewhere
     std::uint32_t n = 0;       // this window's frames
     std::uint32_t windows = 0;
@@ -163,7 +170,7 @@ inline void set_from(Pace& p, double interval, const Tuning& t) {
     p.lag_base_s = p.wait_base_s = 0.0f;
     p.settle = t.settle;
     p.calm = p.probes = p.soft = p.cool = 0;
-    p.ceil_fails = p.miss = 0;
+    p.ceil_fails = p.miss = p.free_run = 0;
 }
 }  // namespace detail
 
@@ -260,7 +267,7 @@ inline Step note(Pace& p, std::uint64_t now_ns, std::uint64_t wait_ns, std::uint
             p.ceil_left = p.ceil_life;
             p.held_s = static_cast<float>(held * t.slow);
             p.soft = s.late ? 0 : p.soft + 1;
-            p.calm = p.probes = 0;
+            p.calm = p.probes = p.free_run = 0;
             p.cool = t.cool;
             s.kind = Step::Slow;
         } else {
@@ -281,6 +288,11 @@ inline Step note(Pace& p, std::uint64_t now_ns, std::uint64_t wait_ns, std::uint
             // Room to spare, and a ceiling one moment set: the tries go up to it, and with room to spare at it,
             // it is gone.
             const bool free = blocked < t.free_blocked;
+            // A ceiling found twice stands for its windows - but not against room to spare window after window
+            // under it: the pipeline does more now (a lighter scene; a pace sat 25% under what it did for the 17 s
+            // such a ceiling had left, the command processor 72% busy).
+            p.free_run = free ? p.free_run + 1 : 0;
+            if (p.ceil_left > 0 && p.ceil_fails > 0 && p.free_run >= t.free_stale) p.ceil_fails = 0;
             const bool reach = free && p.ceil_fails == 0;
             if (reach && p.ceil_left > 0 && held <= static_cast<double>(p.ceil_s) * 1.001) p.ceil_left = 0;
             if (blocked > t.crowded) p.calm = 0;

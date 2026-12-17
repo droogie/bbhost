@@ -145,6 +145,19 @@ and off by turns in one run:
 It costs 1-4% of the average rate there, and nothing with the process kept
 to four cores (93.7 against 93.8 fps, the 99th percentile 12.0 ms for 15.7).
 
+While a pace is held the recorder thread rests as it does at a cap you reach:
+it sleeps between batches of draws instead of spinning for the next one,
+which took its core from about 90% busy (three quarters of that the spin) to
+about 20%, for 1-5% of the frames (`BBHOST_STEADY_RECORDER_REST=0`: it spins).
+
+A frame much longer than the ones around it - a hitch - no longer makes cloth
+jump: the cloth takes that frame in as many substeps as bring each back to
+the usual frame's length (`BBHOST_CLOTH_SUBSTEPS=0`: one step, as before).
+And a ragdoll held on its animation is driven by the frame's real length at
+every frame rate, not by the frame cap's - with a cap the PC does not reach
+(960 set, 110 made) its drive acted nine times a frame
+(`BBHOST_RAGDOLL_STEP=0`: the cap's).
+
 - `BBHOST_STEADY_PACE=0`: off - the cap alone, as before.
 - `BBHOST_STEADY_HEADROOM=<percent>`: how far under the frames' own rate a
   pace starts (2).
@@ -154,6 +167,8 @@ to four cores (93.7 against 93.8 fps, the 99th percentile 12.0 ms for 15.7).
 - `BBHOST_STEADY_AB=<seconds>` with `BBHOST_PACE_TRACE=1`: the pace on and off
   by turns, each turn's intervals a `pace:` line of their own - the way to
   compare the two, since two runs differ by more than the pace does.
+  `BBHOST_AB_WHAT=recorder_rest` makes the turns the recorder's rest instead,
+  with its spin and replay shares after each.
 - `BBHOST_PACE_TRACE=1`: every ten seconds a `pace:` line with the intervals
   at each stage a frame passes (the game's step, its flip, recorded, done on
   the GPU, presented): the first stage whose frame-to-frame change jumps is

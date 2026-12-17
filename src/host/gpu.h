@@ -537,6 +537,9 @@ bool host_gpu_recorder_ns(std::uint64_t* replay_ns, std::uint64_t* spin_ns);
 // The main loop's frame limiter, once a frame (engine/frame_rate.cpp): how long it waited, the rate it held the frame to
 // and whether a loading screen is up - the recorder's rest at a frame cap (host/recorder_rest.h, BBHOST_RECORDER_REST).
 void host_gpu_recorder_paced(std::uint64_t wait_ns, float cap_fps, bool loading);
+// A test's (engine/frame_rate.cpp BBHOST_STEADY_AB with BBHOST_AB_WHAT=recorder_rest): the recorder rests always (1),
+// never (0), or by its rule again (-1), from the next frame paced.
+void host_gpu_recorder_test_rest(int rest);
 // A GX buffer was made over [memory, memory + bytes) with this usage, these
 // bind flags and the registry's generation: with BBHOST_GX_TWINS=1 one the
 // GPU writes (usage default, unordered-access bind) gets a device-local twin

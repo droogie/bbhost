@@ -139,6 +139,9 @@ void room_to_spare() {
                 window(r, now, r.held_s, 0.003, 0.008, kCap, true, 0.0);
                 CHECK(r.held_s >= at * static_cast<float>(t.under_ceiling) - 1e-7f);
             }
+            // ... until there has been room to spare for long enough: a lighter scene, the ceiling stale.
+            for (int w = 0; w < t.free_stale + 6 && r.held_s > at * 0.97f; ++w) window(r, now, r.held_s, 0.003, 0.008, kCap, true, 0.0);
+            CHECK(r.held_s <= at * 0.97f);
         } else {
             for (int w = 0; w < 10 && r.held_s > at * 1.0005f; ++w) window(r, now, r.held_s, 0.003, 0.008, kCap, true, 0.0);
             CHECK(r.held_s <= at * 1.0005f);  // back at it

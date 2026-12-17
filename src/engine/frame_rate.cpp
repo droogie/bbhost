@@ -361,8 +361,11 @@ constexpr HandedOver kHandedOver[] = {
     {0x0f383ca, Handover::Game, "BBHOST_PHYSICS_HINTS"},
     // The ragdoll keyframe controller's step (the constructor's 1/30 at
     // 0x1c0ca97): its drive's decomp hands the keyframe step the frame clock's
-    // step for it, every frame (decomp/physics/ragdoll_drive.cpp).
-    {0x1c0ca9a, Handover::Decomp, "BBHOST_RAGDOLL_STEP", "sub_ae4600"},
+    // step for it, every frame (decomp/physics/ragdoll_drive.cpp). On by
+    // default, the clock on or off, since 2026-12-17: at a cap the PC does not
+    // reach (960 set, 110 made) the rate's step had the drive's gains act nine
+    // times a frame - a body on its animation, a corpse, jumping.
+    {0x1c0ca9a, Handover::Decomp, "BBHOST_RAGDOLL_STEP", "sub_ae4600", true},
     // YEBIS's elapsed time (the post-process context's +4, set once at
     // 0x25df516): its setter's decomp stores the game's 1/60 times the frame in
     // 30 fps frames, every frame (decomp/yebis/ppfx_setters.cpp).
@@ -1004,6 +1007,41 @@ struct EachFrame {
 std::vector<EachFrame> g_each;
 std::uint64_t g_cloth_va = 0;
 float g_cloth_dt = 1.0f / 60.0f;
+// The cloth's substeps on a long frame. The 60 FPS++ list fixes the hcl
+// solver's substeps at one a frame (0xb6e67a: mov ebx, 1 for the game's
+// mov ebx, [rax+0x18] and its default), and the solver steps each by the
+// frame's time over that count (0xb6e69d). A frame three or four times as long
+// as the ones around it - a hitch - was then one step of that length against a
+// stiffness scale for the short ones: by the sag's own model (g dt^2 over the
+// stiffness) eight or nine times the stretch for a frame, a cape or a coat
+// tail jumping. So the count is ours, a slot the site loads: 1, and on a frame
+// much longer than the usual one as many as bring each substep back to about
+// the usual frame (kClothSubstepsMost at most). Four long frames in a row are
+// the scene's, not a hitch: the usual frame is theirs from there.
+// BBHOST_CLOTH_SUBSTEPS=0: one a frame, always.
+constexpr std::uint32_t kClothSubsteps = 0xb6e67a;
+constexpr char kClothSubstepsWas[] = "bb01000000909090909090";  // as the 60 FPS++ list leaves it
+constexpr float kClothLongFrame = 1.6f;
+constexpr int kClothSubstepsMost = 6, kClothLongRun = 4;
+std::uint64_t g_cloth_steps_va = 0;
+float g_cloth_usual = 0.0f;
+int g_cloth_longs = 0;
+std::uint64_t g_cloth_split_frames = 0, g_cloth_split_steps = 0;
+// This frame's count for a frame of `dt`, and the usual frame brought up to date.
+int cloth_substeps(float dt) {
+    if (!(g_cloth_usual > 0.0f)) g_cloth_usual = dt;
+    if (dt > g_cloth_usual * kClothLongFrame) {
+        if (++g_cloth_longs >= kClothLongRun) {
+            g_cloth_usual = dt;
+            g_cloth_longs = 0;
+            return 1;
+        }
+        return std::clamp(static_cast<int>(dt / g_cloth_usual + 0.5f), 2, kClothSubstepsMost);
+    }
+    g_cloth_longs = 0;
+    g_cloth_usual += (dt - g_cloth_usual) * 0.1f;
+    return 1;
+}
 // The play time's count (kPlayTimeAdd) and the part of a millisecond carried.
 std::uint64_t g_play_ms_va = 0;
 double g_play_ms_carry = 0.0;
@@ -1833,10 +1871,17 @@ std::atomic<std::uint64_t> g_lag_sum_ns{0}, g_lag_n{0}, g_held_back_ns{0};
 // run with it against a run without is a comparison of two states of the
 // machine as much as of the two paces (a laptop's power limit after minutes of
 // load took a third of the frame rate between two such runs).
+//
+// BBHOST_AB_WHAT=recorder_rest: the turns are the recorder's rest instead
+// (host/recorder_rest.h) - always, then never - with the steady pace on
+// throughout, and each turn's line is followed by the recorder's spin and
+// replay time and the command processor's CPU time in it.
 struct SteadyAb {
     std::uint64_t turn_ns = 0;  // 0: not asked for
     std::uint64_t since_ns = 0;
     bool off = false, settled = false;
+    int what = 0;  // 0 the steady pace, 1 the recorder's rest
+    std::uint64_t spin_at = 0, replay_at = 0, cp_at = 0, counted_at = 0;
 };
 SteadyAb g_steady_ab = [] {
     SteadyAb a;
@@ -1844,6 +1889,7 @@ SteadyAb g_steady_ab = [] {
         const long s = std::strtol(e, nullptr, 10);
         if (s >= 5 && s <= 600) a.turn_ns = static_cast<std::uint64_t>(s) * 1000000000ull;
     }
+    if (const char* w = std::getenv("BBHOST_AB_WHAT"); w && std::strcmp(w, "recorder_rest") == 0) a.what = 1;
     return a;
 }();
 void steady_ab_note(std::uint64_t now_ns) {
@@ -1851,19 +1897,34 @@ void steady_ab_note(std::uint64_t now_ns) {
     if (!a.turn_ns) return;
     if (!a.since_ns) {
         a.since_ns = now_ns;
+        if (a.what == 1) host_gpu_recorder_test_rest(1);
     } else if (!a.settled && now_ns - a.since_ns >= 3000000000ull) {
         a.settled = true;
         pace_trace::mark(nullptr);
+        host_gpu_recorder_ns(&a.replay_at, &a.spin_at);
+        a.cp_at = gxvk_lists::cp_cpu_ns();
+        a.counted_at = now_ns;
     } else if (now_ns - a.since_ns >= a.turn_ns) {
-        pace_trace::mark(a.off ? "a turn with the steady pace OFF" : "a turn with the steady pace ON");
+        if (a.what == 1) {
+            pace_trace::mark(a.off ? "a turn with the recorder's rest OFF" : "a turn with the recorder's rest ON");
+            std::uint64_t replay = 0, spin = 0;
+            host_gpu_recorder_ns(&replay, &spin);
+            const double span = static_cast<double>(now_ns - a.counted_at) / 100.0;  // for percent
+            host_log("pace:   in that turn the recorder spun %.0f%% of its time and replayed %.0f%%; the command processor used %.0f%% of a core",
+                     static_cast<double>(spin - a.spin_at) / span, static_cast<double>(replay - a.replay_at) / span,
+                     static_cast<double>(gxvk_lists::cp_cpu_ns() - a.cp_at) / span);
+        } else {
+            pace_trace::mark(a.off ? "a turn with the steady pace OFF" : "a turn with the steady pace ON");
+        }
         a.off = !a.off;
+        if (a.what == 1) host_gpu_recorder_test_rest(a.off ? 0 : 1);
         a.settled = false;
         a.since_ns = now_ns;
     }
 }
 
 bool steady_applies(float cap) {
-    if (!g_steady.on || g_steady_ab.off || !(cap > 0.0f) || g_game_fps <= 60 || loading_screen_up() || fg_generating()) return false;
+    if (!g_steady.on || (g_steady_ab.off && g_steady_ab.what == 0) || !(cap > 0.0f) || g_game_fps <= 60 || loading_screen_up() || fg_generating()) return false;
     const HostSettings& h = host_settings_ref();
     return !h.vsync || h.vrr || host_display_vrr_seen();
 }
@@ -2009,7 +2070,22 @@ void each_frame(const SprjFlipper* f) {
     for (const DtSlot& d : g_dt_slots) {
         for (std::uint8_t k = 0; k < d.lanes; ++k) put<float>(d.va + 4u * k, rated_value(d.kind, get<float>(d.src + 4u * k), fps));
     }
-    g_cloth_dt += (dt - g_cloth_dt) * 0.1f;
+    // The stiffness scale follows the substeps' length, not a long frame's.
+    int substeps = 1;
+    if (g_cloth_steps_va) {
+        substeps = cloth_substeps(dt);
+        put<std::int32_t>(g_cloth_steps_va, substeps);
+        if (substeps > 1) {
+            ++g_cloth_split_frames;
+            g_cloth_split_steps += static_cast<std::uint64_t>(substeps);
+            // The first few, and then one in 64.
+            if (g_cloth_split_frames <= 6 || (g_cloth_split_frames & 63) == 0)
+                host_log("frame rate: a frame of %.1f ms among frames of %.1f: the cloth takes %d substeps (%llu such frames so far)",
+                         static_cast<double>(dt) * 1e3, static_cast<double>(g_cloth_usual) * 1e3, substeps,
+                         static_cast<unsigned long long>(g_cloth_split_frames));
+        }
+    }
+    g_cloth_dt += (dt / static_cast<float>(substeps) - g_cloth_dt) * 0.1f;
     const float cloth = std::min(1.0f, 60.0f * g_cloth_dt);
     if (g_cloth_va) {
         float scalars[4];
@@ -2209,9 +2285,14 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
         fg_pace_note(waited_t1, waited_ns, g_fast_target ? 0.0f : fg_cap_target());
         steady_pace_note(waited_t1, waited_ns, g_fast_target ? 0.0f : fg_cap_target());
         // The rests take a waiting limiter for room in the frame; the steady pace's wait is not (engine/steady_pace.h).
-        const std::uint64_t rest_ns = g_steady.pace.holding() ? 0 : waited_ns;
+        const std::uint64_t rest_ns = g_steady.pace.holding() ? 0 : waited_ns;  // the run commit's and the draw pool's
         gxvk_lists::frame_paced(rest_ns, cap_fps, loading_screen_up());  // the draw pool's duty (host/gxvk_lists.h resting)
-        host_gpu_recorder_paced(rest_ns, cap_fps, loading_screen_up());  // the recorder's rest at a cap (host/recorder_rest.h)
+        // The recorder's rest at a cap (host/recorder_rest.h) - under a held pace too (engine/steady_pace.h says why).
+        static const bool steady_recorder_rest = [] {
+            const char* e = std::getenv("BBHOST_STEADY_RECORDER_REST");
+            return !(e && e[0] == '0');
+        }();
+        host_gpu_recorder_paced(steady_recorder_rest ? waited_ns : rest_ns, cap_fps, loading_screen_up());
         g_fast_target = false;
         host_fps_frame_start();  // the FPS counter: the frame starts as the limiter lets it go (host/window.h)
         if (converted) each_frame(f);
@@ -2459,7 +2540,7 @@ int apply_rate(ElfImage* image, int want) {
         // (with the guest's, BBHOST_FRAME_SOURCE=0 or 2 at 60, the cave and
         // the game's add stay).
         const std::uint64_t block = image->tail_va + image->tail_used + kPreferredGuestSlide;  // as a BN address
-        const std::uint64_t step_bn = block, sfx_bn = block + 4, play_bn = block + 8, wind_bn = block + 12;
+        const std::uint64_t step_bn = block, sfx_bn = block + 4, play_bn = block + 8, wind_bn = block + 12, cloth_bn = block + 16;
         const std::int64_t step_disp = static_cast<std::int64_t>(step_bn) - static_cast<std::int64_t>(kStepLoad + 8);
         const std::int64_t sfx_disp = static_cast<std::int64_t>(sfx_bn) - static_cast<std::int64_t>(kSfxStepLoad + 8);
         const std::int64_t play_disp = static_cast<std::int64_t>(play_bn) - static_cast<std::int64_t>(kPlayTimeAdd + 6);
@@ -2470,14 +2551,37 @@ int apply_rate(ElfImage* image, int want) {
         const auto rel32 = [](std::int64_t d) { return d >= INT32_MIN && d <= INT32_MAX; };
         if (g_source != Source::Ours) {
             host_log("frame rate: the guest's SprjFlipper::Update runs; the task step and the play time stay the game's");
-        } else if (image->tail_used + 16 > image->tail_size || !rel32(step_disp) || !rel32(sfx_disp) || !rel32(play_disp)) {
+        } else if (image->tail_used + 20 > image->tail_size || !rel32(step_disp) || !rel32(sfx_disp) || !rel32(play_disp)) {
             host_log("frame rate: no room in the image's tail; the task step and the play time stay the game's");
         } else {
-            image->tail_used += 16;
+            image->tail_used += 20;
             const auto le = [](std::int64_t d, std::uint8_t* out) {
                 const auto u = static_cast<std::uint32_t>(static_cast<std::int32_t>(d));
                 for (int k = 0; k < 4; ++k) out[k] = static_cast<std::uint8_t>(u >> (8 * k));
             };
+            // The cloth's substep count, ours (g_cloth_steps_va's comment).
+            {
+                static const bool substeps_on = [] {
+                    const char* e = std::getenv("BBHOST_CLOTH_SUBSTEPS");
+                    return !(e && e[0] == '0');
+                }();
+                const std::int64_t cloth_disp = static_cast<std::int64_t>(cloth_bn) - static_cast<std::int64_t>(kClothSubsteps + 6);
+                if (!substeps_on) {
+                    host_log("frame rate: BBHOST_CLOTH_SUBSTEPS=0: the cloth takes one substep a frame, a long frame's too");
+                } else if (!holds(kClothSubsteps, kClothSubstepsWas) || !rel32(cloth_disp)) {
+                    host_log("frame rate: 0x%x does not hold the 60 FPS++ list's one substep; the cloth keeps it", kClothSubsteps);
+                } else {
+                    g_cloth_steps_va = va(static_cast<std::uint32_t>(cloth_bn));
+                    put<std::int32_t>(g_cloth_steps_va, 1);
+                    std::uint8_t now[11] = {0x8b, 0x1d, 0, 0, 0, 0,           // mov ebx, [count]
+                                            0x0f, 0x1f, 0x44, 0x00, 0x00};   // nop5
+                    le(cloth_disp, now + 2);
+                    write(kClothSubsteps, now, sizeof(now));
+                    host_log("frame rate: the cloth's substeps are ours - one a frame, and on a frame %.1f times the usual or longer as "
+                             "many as bring each back to the usual frame, %d at most (0x%x; BBHOST_CLOTH_SUBSTEPS=0: always one)",
+                             static_cast<double>(kClothLongFrame), kClothSubstepsMost, kClothSubsteps);
+                }
+            }
             if (holds(kStepLoad, kStepLoadWas)) {
                 g_step_va = va(static_cast<std::uint32_t>(step_bn));
                 put<float>(g_step_va, 1.0f / static_cast<float>(fps));
@@ -2830,12 +2934,14 @@ void converted_start(int got) {
             const char* e = std::getenv(k);
             return e && e[0] == '0';
         };
-        const bool replay = !off("BBHOST_REPLAY_STEP"), sync = !off("BBHOST_CHR_SYNC_STEP");
-        frame_clock::set_publishing(g_source == Source::Ours && (replay || sync));
+        const bool replay = !off("BBHOST_REPLAY_STEP"), sync = !off("BBHOST_CHR_SYNC_STEP"), ragdoll = !off("BBHOST_RAGDOLL_STEP");
+        frame_clock::set_publishing(g_source == Source::Ours && (replay || sync || ragdoll));
         if (frame_clock::publishing() && !frame_clock::on())
-            host_log("frame rate: %s%s%s count game time, not the rate's frames (BBHOST_REPLAY_STEP=0, BBHOST_CHR_SYNC_STEP=0): the "
-                     "frame clock's 30 fps frames are published for them, nothing else of the clock is on (engine/frame_clock.h)",
-                     replay ? "the replay ghosts" : "", replay && sync ? " and " : "", sync ? "the character sync" : "");
+            host_log("frame rate: %s%s%s%s count game time, not the rate's frames (BBHOST_REPLAY_STEP=0, BBHOST_CHR_SYNC_STEP=0, "
+                     "BBHOST_RAGDOLL_STEP=0): the frame clock's step is published for them, nothing else of the clock is on "
+                     "(engine/frame_clock.h)",
+                     replay ? "the replay ghosts, " : "", sync ? "the character sync, " : "", ragdoll ? "the ragdolls' drive" : "",
+                     replay || sync || ragdoll ? "" : "nothing");
     }
     // Above 30 the effects' whole steps set the clock's sub-steps: two in a whole 1/30 s step, one in any other (a
     // whole 1/60 s step's one event an update is 60 a second already; a shorter step's events wait for their
