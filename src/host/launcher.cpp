@@ -80,9 +80,10 @@ constexpr int kTextSizes[] = {100, 125, 150, 175, 200, 250, 300, 350, 400};
 const char* const kTextSizeLabels[] = {"100%", "125%", "150%", "175%", "200%", "250%", "300%", "350%", "400%"};
 
 // The window's pages, as the sidebar lists them.
-// Patches, Plugins and Mods are one section in the sidebar ("Mods"), a tab each.
+// Mods and Patches are one section in the sidebar ("Mods"), a tab each, Mods
+// first; Plugins is its own entry.
 enum Page { kPageGame, kPageGraphics, kPageControls, kPageEnhancements, kPagePatches, kPageShaders, kPagePlugins, kPageMods, kPageSettings, kPageCount };
-constexpr bool mods_section(int p) { return p == kPagePatches || p == kPagePlugins || p == kPageMods; }
+constexpr bool mods_section(int p) { return p == kPagePatches || p == kPageMods; }
 struct PageInfo {
     const char* name;
     const char* slug;  // its picture's name (BBHOST_SETUP_TEST=shot)
@@ -596,7 +597,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
         mod_loose = mods_loose_files(mods_dir);
     };
     scan_mods();
-    int mods_tab = kPagePatches;  // the section's tab last shown
+    int mods_tab = kPageMods;  // the section's tab last shown (Mods, its first)
     auto patch_switch = [&](PatchRow& r) -> bool* {
         const std::string& o = r.p.option;
         if (o == "startup.skip_intro") return &skip_logos;
@@ -1177,10 +1178,10 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                     if (cv.running && cv.total) std::snprintf(badge, sizeof(badge), "%d%%", static_cast<int>(100 * cv.done / cv.total));
                     else if (recommend_compile) dot = ui::kWarn;
                 }
-                // Patches, Plugins and Mods: one entry, the tab last shown.
-                if (i == kPagePlugins || i == kPageMods) continue;
+                // Mods and Patches: one entry, the tab last shown.
+                if (i == kPageMods) continue;
                 if (i == kPagePatches) {
-                    if (ui::nav_item("Mods", ui::Icon::Plugins, mods_section(page), dot, nullptr)) go(mods_tab);
+                    if (ui::nav_item("Mods", kPages[kPageMods].icon, mods_section(page), dot, nullptr)) go(mods_tab);
                     continue;
                 }
                 if (ui::nav_item(kPages[i].name, kPages[i].icon, page == i, dot, badge[0] ? badge : nullptr)) go(i);
@@ -1463,15 +1464,14 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
         ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, 6 * scale));
         if (mods_section(page)) {
-            // The section's tabs: the game's code (patches), the plugins, the
-            // file mods.
-            static const char* const kTabs[] = {"Patches", "Plugins", "Mods"};
-            static const char* const kTabTips[] = {"Changes to the game's code, each a switch.",
-                                                   "Add-ons that run beside the game: their switches and settings.",
-                                                   "Files that replace the game's own: textures, models, text, sounds."};
-            static constexpr int kTabPages[] = {kPagePatches, kPagePlugins, kPageMods};
-            int tab = page == kPagePlugins ? 1 : page == kPageMods ? 2 : 0;
-            if (ui::segmented("##modtabs", &tab, kTabs, 3, std::min(ImGui::GetContentRegionAvail().x, 420 * scale), kTabTips)) go(kTabPages[tab]);
+            // The section's tabs: the file mods first, then the game's code
+            // (patches). The plugins are their own page.
+            static const char* const kTabs[] = {"Mods", "Patches"};
+            static const char* const kTabTips[] = {"Files that replace the game's own: textures, models, text, sounds.",
+                                                   "Changes to the game's code, each a switch."};
+            static constexpr int kTabPages[] = {kPageMods, kPagePatches};
+            int tab = page == kPagePatches ? 1 : 0;
+            if (ui::segmented("##modtabs", &tab, kTabs, 2, std::min(ImGui::GetContentRegionAvail().x, 300 * scale), kTabTips)) go(kTabPages[tab]);
             ImGui::Dummy(ImVec2(0, 8 * scale));
         }
         // Buttons at the heading's right, `w` wide in all: the cursor goes
