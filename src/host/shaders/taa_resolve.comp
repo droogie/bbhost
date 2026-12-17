@@ -210,11 +210,25 @@ void main() {
     if ((size.w & 4u) != 0u) {
         // A faint flake counts too, and a flake's soft edge: whatever the TAA
         // lost of the light the particles added (a smooth puff loses none).
+        // Only the light this pixel gained beyond the ring two pixels out: a
+        // flake or a fleck of ash stands out of it, a haze or a light shaft
+        // adds about as much everywhere - in the Grand Cathedral the smoke
+        // drawn after the first particle brightened the whole room, and every
+        // edge the TAA smoothed went back to the raw picture.
         const float n = smoothstep(0.0, 0.01, bright(raw) - bright(res));
         if (n > 0.0) {
             const vec3 before = fin(texelFetch(sampler2D(before_particles, lin), p, 0).rgb);
             const float added = luma(max(fin(raw) - before, vec3(0.0)));
-            e = max(e, n * clamp(2.0 * added / max(luma(fin(raw)), 0.0001), 0.0, 1.0));
+            float ring = 0.0;
+            for (int k = 0; k < 8; ++k) {
+                const ivec2 o = ivec2(k < 3 ? -2 : k < 5 ? 0 : 2, k == 0 || k == 3 || k == 5 ? -2 : k == 2 || k == 4 || k == 7 ? 2 : 0);
+                const ivec2 q = clamp(p + o, ivec2(0), lim);
+                const vec3 rq = fin(texelFetch(sampler2D(scene, lin), q, 0).rgb);
+                const vec3 bq = fin(texelFetch(sampler2D(before_particles, lin), q, 0).rgb);
+                ring += luma(max(rq - bq, vec3(0.0)));
+            }
+            const float own_added = max(added - ring / 8.0, 0.0);
+            e = max(e, n * clamp(2.0 * own_added / max(luma(fin(raw)), 0.0001), 0.0, 1.0));
         }
     }
 

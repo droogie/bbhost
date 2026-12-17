@@ -14,7 +14,9 @@
 // scene before the frame's first particle draw, b, at that render pixel; where
 // the particles added light since (a = luma(max(s - b, 0))) and the picture
 // lost some of it, k = max(k, smoothstep(0, 0.01, tm(s) - tm(c)) *
-// clamp(2a / luma(s), 0, 1)) - Cainhurst's snow, which never writes the glow.
+// clamp(2a / luma(s), 0, 1)) - Cainhurst's snow, which never writes the glow -
+// with a the light added beyond the mean of the ring two render pixels out, so
+// a fog or a haze drawn after the first particle is not counted.
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -56,8 +58,18 @@ void main() {
         if (lost > 0.0) {
             const ivec2 g = clamp(ivec2((vec2(p) + 0.5) * vec2(size.zw) / vec2(size.xy)), ivec2(0), in_lim);
             const vec3 sn = max(at(scene, g, in_lim).rgb, vec3(0.0));
-            const float added = dot(max(sn - max(at(before_particles, g, in_lim).rgb, vec3(0.0)), vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-            k = lost * clamp(2.0 * added / max(dot(sn, vec3(0.2126, 0.7152, 0.0722)), 0.0001), 0.0, 1.0);
+            const vec3 L = vec3(0.2126, 0.7152, 0.0722);
+            const float added = dot(max(sn - max(at(before_particles, g, in_lim).rgb, vec3(0.0)), vec3(0.0)), L);
+            // Only what this render pixel gained beyond the ring two pixels
+            // out (taa_resolve.comp's step 5): a fleck stands out of it, a fog
+            // or a haze adds about as much everywhere.
+            float ring = 0.0;
+            for (int k8 = 0; k8 < 8; ++k8) {
+                const ivec2 o = ivec2(k8 < 3 ? -2 : k8 < 5 ? 0 : 2, k8 == 0 || k8 == 3 || k8 == 5 ? -2 : k8 == 2 || k8 == 4 || k8 == 7 ? 2 : 0);
+                const vec3 sq = max(at(scene, g + o, in_lim).rgb, vec3(0.0));
+                ring += dot(max(sq - max(at(before_particles, g + o, in_lim).rgb, vec3(0.0)), vec3(0.0)), L);
+            }
+            k = lost * clamp(2.0 * max(added - ring / 8.0, 0.0) / max(dot(sn, L), 0.0001), 0.0, 1.0);
         }
     }
     if (ts - tm(c.rgb) > 0.02) {

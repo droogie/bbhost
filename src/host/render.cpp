@@ -27504,8 +27504,14 @@ static bool draw_impl(const GpuDraw& d) {
         // TAA's particle mask (upscale_particles_copy_locked): the scene as it
         // stands before the frame's first particle draw - a geometry shader's
         // quads into the scene (Cainhurst's snow is 8e3f8dc4's: the glow bound
-        // beside it, never written, so the ember mask never saw it).
-        if (writes_scene && (pl.gs.module || pl.gs_as_vs) && upscale_particles_copy_due(scene_base)) {
+        // beside it, never written, so the ember mask never saw it) - or a
+        // blended patch draw, the effects' billboards the game expands by
+        // tessellation (Central Yharnam's falling ash, 7f03e945+: no geometry
+        // shader in that scene, so the mask had never begun there). The sky
+        // blends into the scene before them as a triangle list (b28f5a56+),
+        // and stays out: what a layer that large adds would count as particles.
+        const bool fx_patches = in.prim == 9 && (in.blend[0] & (1u << 30));
+        if (writes_scene && (pl.gs.module || pl.gs_as_vs || fx_patches) && upscale_particles_copy_due(scene_base)) {
             if (part) {
                 run_part_stop(kRunStopOrder);
                 return false;
