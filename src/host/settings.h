@@ -113,9 +113,12 @@ struct HostSettings {
     // the game starts): 0 Lowest, 1 Low, 2 Default (the game's sizes), 3 High,
     // 4 Ultra, 5 Giga; Performance mode's sizes over them.
     int shadow_resolution = 2;
-    // Screen space reflections (engine/patch_manifest.cpp's ssr, read once as
-    // the game starts): the reflection pass on, its Fade To Viewer at -10000.
+    // Screen space reflections, the game's own pass (engine/patch_manifest.cpp's
+    // ssr, read once as the game starts): the reflection pass on, its Fade To
+    // Viewer at -10000. Only with BBHOST_SSR_GAME=1 since 2026-12-17: the
+    // setting is bbhost's own pass (ssr_native, host/ssr_pass.cpp).
     bool ssr = false;
+    bool ssr_native = false;
     // Reflection quality: the reflection pass's two targets at half the render
     // size each way (the game's own) instead of a quarter (the default since
     // 2026-11-05: ~1 ms a frame at 1080p on the Radeon 8060S against 3.9).

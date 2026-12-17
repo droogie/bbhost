@@ -505,9 +505,13 @@ Setting g_set[kSettingCount] = {
     // (engine/graphics_patch.cpp). The first time, a bbhost.toml that turned
     // the old patch file on ([patches] screen-space-reflections) seeds it
     // (host_options_load).
+    // Since 2026-12-17 bbhost's own pass (host/ssr_pass.cpp): this frame's
+    // scene traced at half the render size over a depth pyramid and added
+    // after the light composite; the game's pass stays off. BBHOST_SSR_GAME=1
+    // runs the game's as before (and Reflection quality is its).
     {"ssr", "Screen space reflections", {"Off", "On"}, 0,
-     "Wet streets, water and polished floors reflect what is on screen (traced at a quarter of the render size each way), "
-     "without fading out where they face the camera. Costs GPU time. Changes at once.",
+     "Wet streets, water and polished floors reflect what is on screen: bbhost's own reflections, traced at half the render "
+     "size from this frame's picture. Costs a little GPU time. Changes at once.",
      false},
     // The reflection pass's size (engine/patch_manifest.cpp ssr_manifest):
     // Quarter, the default, a quarter of the render size each way (480x270 at
@@ -1622,7 +1626,14 @@ void rebuild_settings() {
     h.texture_quality = 3 - std::clamp(index_of(kTextureQuality), 0, 3);  // the levels left out: High none, Lowest three
     h.sfx_texture_quality = 3 - std::clamp(index_of(kSfxTextureQuality), 0, 3);
     h.anisotropy = std::clamp(index_of(kAnisotropicFiltering), 0, 4) == 0 ? 0 : 1 << std::clamp(index_of(kAnisotropicFiltering), 0, 4);
-    h.ssr = on_of(kSsr);
+    {
+        static const bool game = [] {
+            const char* e = std::getenv("BBHOST_SSR_GAME");
+            return e && e[0] == '1';
+        }();
+        h.ssr = game && on_of(kSsr);
+        h.ssr_native = !game && on_of(kSsr);
+    }
     // Reflections are a plain On/Off at a quarter of the render size (Kyo, 2026-12-16): the
     // old Half (the game's own size) is no longer offered, and a saved ssr_quality = "Half" is
     // kept in the file but not used (Half traced sharper lines, 4x the GPU time).
@@ -2770,6 +2781,10 @@ bool row_hidden(int id) {
     if (id == kMotionVectors || id == kCharMotion)
         return shown_index(kUpscaler) == 0 && !reads_on(g_set[kFrameGeneration], shown_index(kFrameGeneration));
     if (id == kStayBorderless) return shown_index(kWindowMode) != 1;  // (Borderless's alone)
+    if (id == kSsrQuality) {  // (the game's own pass's alone: BBHOST_SSR_GAME=1)
+        const char* e = std::getenv("BBHOST_SSR_GAME");
+        return !(e && e[0] == '1');
+    }
     return false;
 }
 

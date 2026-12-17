@@ -26276,8 +26276,17 @@ static bool draw_impl(const GpuDraw& d) {
         // A plugin taking the frames (plugin API 27, host/render_hooks.h): with
         // no upscaler's motion, the frame's first camera draw's.
         const bool hooks_read = !motion && render_hooks_on() && !upscale_camera_noted();
-        const bool camera = st == 0 && !gate && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect &&
-                            meta.buffers.size() <= 16 && pl.velo != 2 && (motion || cut_read || hooks_read);
+        // bbhost's own reflections (host/ssr_pass.cpp) the same, with no upscaler's motion: the frame's first draw into
+        // the G-buffer (six targets or more) whose vertex stage reads a view block - the scene's depth need not be
+        // known for it, as it is not with Upscaling off.
+        bool ssr_read = false;
+        if (st == 0 && !motion && !upscale_camera_noted() && s.depth && !s.rect && ssr_pass_on()) {
+            int bound = 0;
+            for (int t = 0; t < 8; ++t) bound += s.color[t] != nullptr;
+            ssr_read = bound >= 6;
+        }
+        const bool camera = st == 0 && !gate && s.depth && ((g_upscale.depth && s.depth->base == g_upscale.depth) || ssr_read) && !s.rect &&
+                            meta.buffers.size() <= 16 && pl.velo != 2 && (motion || cut_read || hooks_read || ssr_read);
         // A pass of the game's velocity map: its scale's constant buffer.
         if (st == 1 && !pl.velo_known) velo_classify(pl);
         const bool velo = st == 1 && pl.velo && pl.velo != 4 && s.color[0] && pl.velo_cb < meta.buffers.size() &&
@@ -27449,6 +27458,33 @@ static bool draw_impl(const GpuDraw& d) {
                     ++flips[i];
                 }
             }
+        }
+    }
+    // bbhost's own screen space reflections (host/ssr_pass.cpp): what the deferred ambient pass samples (pixel
+    // shader 3fe9e964: the gloss, the depth, the normals, the specular colour, its occlusion, its cube-map specular)
+    // and the scene the light composite writes (8747a367+32e47788) are noted, and the pass runs at the first draw
+    // after that composite - in order, as the upscaler's work is.
+    if (ssr_pass_on()) {
+        if (s.depth && s.color[5]) {  // a G-buffer draw: its targets by role (gbuffer_targets_learn), and its depth
+            ssr_pass_note_gbuffer(g_gb_targets[0].load(std::memory_order_relaxed), g_gb_targets[1].load(std::memory_order_relaxed),
+                                  g_gb_targets[3].load(std::memory_order_relaxed), s.depth->base);
+        }
+        const std::size_t len = pl.name.size();
+        if (len >= 8 && pl.name.compare(len - 8, 8, "3fe9e964") == 0) {
+            std::uint64_t bases[8] = {};
+            int n = 0;
+            for (const StageImages::Image& im : stage_images[1].images) {
+                if (n < 8) bases[n++] = im.resolved ? image_base(im) : 0;
+            }
+            if (s.color[0]) ssr_pass_note_ambient(bases, n, s.color[0]->width, s.color[0]->height);
+        } else if (pl.name == "8747a367+32e47788") {
+            if (s.color[0]) ssr_pass_note_scene(s.color[0]->base, s.color[0]->width, s.color[0]->height);
+        } else if (ssr_pass_due()) {
+            if (part) {
+                run_part_stop(kRunStopOrder);
+                return false;
+            }
+            ssr_pass_run_locked();
         }
     }
     // The temporal upscaler's call point (host/upscale_pass.cpp): before the
@@ -28630,6 +28666,54 @@ static bool draw_impl(const GpuDraw& d) {
     if (g_order_target && s.color[0] && s.color[0]->base == g_order_target && hle_video_flip_count() >= 2000 && g_order_logs.load() < 120) {
         g_order_logs.fetch_add(1);
         host_log("order: DRAW 0x%llx %s n=%u", static_cast<unsigned long long>(g_order_target), pl.name.c_str(), d.index_count);
+    }
+    // BBHOST_DRAW_CENSUS=1: every draw - a list's and a run part's too, which the ring below leaves out - counted by
+    // its programs, its vertex count and its first target, with how many scissors it came under: what a frame's
+    // draws are, for what could be merged (a deferred light's tiles, a menu's quads). A line every 600 flips.
+    {
+        static const bool census = [] {
+            const char* e = std::getenv("BBHOST_DRAW_CENSUS");
+            return e && e[0] == '1';
+        }();
+        if (census) {
+            struct Group {
+                std::uint64_t draws = 0;
+                std::unordered_set<std::uint64_t> scissors;
+            };
+            static std::mutex mu;
+            static std::unordered_map<std::string, Group> groups;
+            static std::uint64_t total = 0, since = 0;
+            char key[160];
+            int targets = 0;
+            for (int k = 0; k < 8; ++k) targets += s.color[k] != nullptr;
+            std::snprintf(key, sizeof(key), "%s n=%u targets=%d%s rt0=%ux%u%s%s", pl.name.c_str(), d.index_count, targets, s.depth ? "+depth" : "",
+                          s.color[0] ? s.color[0]->width : 0u, s.color[0] ? s.color[0]->height : 0u, s.blend[0] ? " blend" : "",
+                          run && run->list ? " list" : "");
+            const std::uint64_t scissor = (static_cast<std::uint64_t>(static_cast<std::uint16_t>(sc.offset.x)) << 48) |
+                                          (static_cast<std::uint64_t>(static_cast<std::uint16_t>(sc.offset.y)) << 32) |
+                                          (static_cast<std::uint64_t>(sc.extent.width & 0xffff) << 16) | (sc.extent.height & 0xffff);
+            const std::uint64_t flip = hle_video_flip_count();
+            std::lock_guard<std::mutex> lk(mu);
+            Group& grp = groups[key];
+            ++grp.draws;
+            grp.scissors.insert(scissor);
+            ++total;
+            if (!since) since = flip;
+            if (flip >= since + 600) {
+                const double frames = static_cast<double>(flip - since);
+                std::vector<std::pair<std::string, const Group*>> order;
+                for (const auto& kv : groups) order.push_back({kv.first, &kv.second});
+                std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.second->draws > b.second->draws; });
+                host_log("draw census: %.0f draws a flip over %.0f flips, in %zu groups; the 40 largest (draws a flip, scissors seen):",
+                         static_cast<double>(total) / frames, frames, order.size());
+                for (std::size_t k = 0; k < order.size() && k < 40; ++k)
+                    host_log("  census %6.1f  %4zu sc  %s", static_cast<double>(order[k].second->draws) / frames, order[k].second->scissors.size(),
+                             order[k].first.c_str());
+                groups.clear();
+                total = 0;
+                since = flip;
+            }
+        }
     }
     // The recent-draw ring (gpu_internal.h): tooling, the glitch hunt's, and
     // the GPU's progress markers, whose draw numbers are its places.

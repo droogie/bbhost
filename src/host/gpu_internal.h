@@ -2083,6 +2083,19 @@ void upscale_capture_part_draw();  // a run part's draw captured (counted)
 void upscale_capture_note_moving(std::uint64_t index_va);  // a velocity-pass mesh's index buffer
 bool upscale_capture_moving(std::uint64_t index_va);
 bool upscale_camera_noted();
+// The frame's camera for the reflections (host/ssr_pass.cpp): tan_x, tan_y, a, r2w (view distance = r2w / (raw - a))
+// and the view-to-world rows (12). False with none noted this frame. Taken (the next frame notes its own) when
+// nothing else of the upscaler's path runs to do that.
+bool upscale_camera_for_ssr_locked(float out[16]);
+// bbhost's own screen space reflections (host/ssr_pass.cpp): on; what the frame's draws say - the deferred ambient
+// pass's sampled images, in its order, and its target's size; the light composite's target - whether the scene is
+// written and not yet reflected; and the pass, at the first draw after that composite.
+bool ssr_pass_on();
+void ssr_pass_note_ambient(const std::uint64_t* bases, int count, std::uint32_t w, std::uint32_t h);
+void ssr_pass_note_gbuffer(std::uint64_t normal, std::uint64_t gloss, std::uint64_t spec, std::uint64_t depth);  // a G-buffer draw's targets, by role
+void ssr_pass_note_scene(std::uint64_t base, std::uint32_t w, std::uint32_t h);
+bool ssr_pass_due();
+bool ssr_pass_run_locked();
 // The game's velocity map (the motion blur's) for the upscaler's motion: a
 // pass of it drawn into the target at `base` (`kind` 1: the camera's
 // full-screen pass, 2: a mesh's own, 3: the camera's pass with the camera

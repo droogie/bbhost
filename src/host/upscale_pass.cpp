@@ -2622,6 +2622,19 @@ VkImageView upscale_pass_output_view_locked(std::uint32_t scene_w, std::uint32_t
 
 bool upscale_camera_noted() { return g_cam_noted; }
 
+bool upscale_camera_for_ssr_locked(float out[16]) {
+    if (!g_cam_noted) return false;
+    out[0] = g_cam_now.tan_x;
+    out[1] = g_cam_now.tan_y;
+    out[2] = g_cam_now.a;
+    out[3] = g_cam_now.r2w;
+    std::memcpy(out + 4, g_cam_now.rows, sizeof(g_cam_now.rows));
+    // With no motion wanted and no plugin's hooks, nothing later in the frame takes the camera: the next frame's
+    // first camera draw notes its own.
+    if (!upscale_motion_on() && !render_hooks_on()) g_cam_noted = false;
+    return true;
+}
+
 void upscale_velo_note_locked(int kind, std::uint64_t base, float kx, float ky) {
     if (kind != 3 && (!std::isfinite(kx) || !std::isfinite(ky) || kx == 0.0f || ky == 0.0f)) return;
     std::lock_guard<std::mutex> lk(g_note_mu);

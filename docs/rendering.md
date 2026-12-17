@@ -1337,3 +1337,32 @@ another thread before the capture read it.
 | `BBHOST_MARKER_TRACE=<prefix or *>[:n]` | with the markers on, the ops noted after the first n (4) draws of the pipelines whose name starts with the prefix, and every 300 flips what a lost device would say from the words as they stand |
 | `BBHOST_UPSCALE_CHECK=4` + `tools/upscale_check.py` | the upscalers' reprojection check, with an upscaler on and `BBHOST_UPSCALE_JITTER=0`: in place of the upscaler's picture, green where the motion explains how the scene changed since the last frame, red where it does not, blue where a surface came from off the screen; every 30 frames the log has red's share of what changed, over the picture and in sixteen bands of its width, and the tool sums it over the windows where the picture moved |
 | `bbhost --stream-selftest[=N]` | checks the command stream headless against a CPU model, N rounds (16 by default), and exits with 0 when it matched; run it with `BBHOST_VK_VALIDATE=1` too |
+
+## Screen space reflections
+
+The game shipped with its reflection pass switched off. **Screen space
+reflections** (F10, PC Settings) is bbhost's own pass (`src/host/ssr_pass.cpp`):
+after the light composite has written the scene it builds a pyramid of the
+nearest view distance from the G-buffer's depth and a pyramid of this frame's
+lit scene, traces one ray a texel at half the scene's size - in strides that
+grow where nothing is near, and only for surfaces glossy, near and turned
+enough to mirror something on screen - smooths the result over each texel's
+own surface (wider the rougher it is), and adds it to the scene at full size
+as the difference the game's ambient pass would have made with this
+reflection in place of the cube map's. A wet street then mirrors the railings
+and the figures on it and loses the sky's glow where a building stands in the
+way; the sky itself, and anything off screen, stays the cube map's.
+
+It costs about 0.4 ms a frame at 1600x900 on a Radeon 8060S. The game's own
+pass, which the patch of that name switched back on, marched every pixel
+against plain depth and read the LAST frame's picture: 1 ms at a quarter of
+the size, 3.9-4.2 ms at half. `BBHOST_SSR_GAME=1` runs that one instead (and
+Reflection quality is its).
+
+Tests: `BBHOST_SSR_SPLIT=1` reflects the right half of the screen only;
+`BBHOST_SSR_VIEW=1` adds the reflection alone, `2` the gloss (green) and the
+trace's confidence (red), `3` the normals, `4` the view distance in bands,
+`5` the traced colour; `BBHOST_SSR_RESOLVE=0` leaves the smoothing out;
+`BBHOST_SSR_STRENGTH=<percent>`. `BBHOST_DRAW_CENSUS=1` (not the
+reflections': a count of every draw by its programs, vertex count and
+targets, a line every 600 flips).

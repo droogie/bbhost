@@ -1,0 +1,33 @@
+#version 450
+// The reflections' radiance pyramid (host/ssr_pass.cpp): the lit scene as it
+// stands after the light composite, halved a level at a time. The first level
+// tames what a reflection must not copy whole - a not-a-number, and a
+// highlight far above white, whose one texel would otherwise become a
+// flickering block in a rough surface's blurred level.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D src;
+layout(set = 0, binding = 1) uniform sampler linear_s;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D dst;
+layout(push_constant) uniform Params {
+    ivec2 dst_size;
+    int first;
+    float knee;   // luminance from which the first level is compressed
+} p;
+
+void main() {
+    const ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(xy, p.dst_size))) return;
+    const vec2 uv = (vec2(xy) + 0.5) / vec2(p.dst_size);
+    vec3 c = textureLod(sampler2D(src, linear_s), uv, 0.0).rgb;
+    if (p.first != 0) {
+        if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
+        c = max(c, vec3(0.0));
+        const float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        if (l > p.knee) {
+            // A shoulder from the knee towards twice it.
+            const float over = l - p.knee;
+            c *= (p.knee + over / (1.0 + over / p.knee)) / l;
+        }
+    }
+    imageStore(dst, xy, vec4(c, 1.0));
+}
