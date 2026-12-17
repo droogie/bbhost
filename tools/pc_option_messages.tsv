@@ -89,10 +89,10 @@
 121040	Default	
 121041	Fast	
 121042	Faster	
-121002	Camera Auto-Rotate	The camera swinging behind you as you move. Off: never. On: always. The third: off for mouse only.
+121002	Camera Auto-Rotate	The camera turning behind you as you move. KB&M only: off with keyboard and mouse, on with a pad.
 121050	Off	
 121051	On	
-121052	Off for KB&M only	
+121052	KB&M only	
 121003	Camera Tuning	Requires a restart. Above 30 fps: FPS++ is Kyo's retuned camera; Original, the game's own.
 121030	FPS++ (Kyo)	
 121031	Original	

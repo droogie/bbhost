@@ -557,7 +557,7 @@ const std::vector<Page>& menu_pages() {
     static const struct {
         const char* name;
         ui::Icon icon;
-    } kIcons[] = {{"Game", ui::Icon::Game},       {"Graphics", ui::Icon::Image},     {"PC Enhancements", ui::Icon::Enhance},
+    } kIcons[] = {{"Game", ui::Icon::Game},       {"PC Settings", ui::Icon::Image},     {"PC Enhancements", ui::Icon::Enhance},
                   {"Settings", ui::Icon::Settings}};
     auto own = [&](int* at, const Page& p) {
         *at = static_cast<int>(pages.size());
@@ -583,7 +583,7 @@ const std::vector<Page>& menu_pages() {
         }
         pages.push_back(p);
         g_options_of.push_back(i);
-        if (std::strcmp(p.name, "Graphics") == 0) add_controls();
+        if (std::strcmp(p.name, "PC Settings") == 0) add_controls();
         if (std::strcmp(p.name, "PC Enhancements") == 0) add_mods();
     }
     if (g_controls_page < 0) add_controls();  // no Graphics page: at the end

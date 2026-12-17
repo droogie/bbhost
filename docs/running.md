@@ -65,7 +65,7 @@ install, a bbhost update that changed the shader translator, a new graphics
 driver - the tab, and a line on the main tab, recommend it with the time it
 is likely to take; it is never forced. The same tab has the Shaders setting
 (HLSL, or Lifted for the translator's own shaders only; also F10 under
-Graphics, and HLSL Shaders in the game's System > PC Graphics).
+PC Settings, and HLSL Shaders in the game's System > PC Graphics).
 `bbhost --compile-shaders` does the same from a terminal.
 
 Without a display (a headless run) bbhost writes a template config instead and
@@ -202,8 +202,8 @@ itself as the character moves - following the character round, or turning
 away from walls. Lock On with no target (Q) still swings it round behind the
 character. That follows the device you used last: pick up a controller and
 the game's own camera is back; touch the keyboard or mouse and it holds
-again. That is Camera Auto-Rotate's default, "Off for KB&M only", on the PC
-Camera page (F10: Graphics, Camera auto-rotate); On gives the mouse the game's
+again. That is Camera Auto-Rotate's default, "KB&M only", on the PC
+Camera page (F10: PC Settings, Camera auto-rotate); On gives the mouse the game's
 own camera too, and Off holds the camera's own turns with a controller as
 well. Camera Chase, beside it, sets how fast the camera catches up with the
 character: Default is the game's own - the same at every frame rate - Fast
@@ -745,7 +745,7 @@ GPU for minutes.
 
 ## Upscaling
 
-Graphics > Upscaling (F10, the setup window's Graphics page, or System > PC
+PC Settings > Upscaling (F10, the setup window's PC Settings page, or System > PC
 Upscaling in the game) runs one of these in place of the game's own
 anti-aliasing. Whatever the choice, Off included, a Resolution below the
 window's draws only the 3D at it: the game, its post effects, the HUD and the
@@ -769,7 +769,7 @@ what TAA, FSR or DLSS gives. While one of them runs, the game's own
 Anti-aliasing pass is off: it came after their picture and only softened it
 again.
 
-Character motion (Graphics, or System > PC Upscaling in the game) is how the
+Character motion (PC Settings, or System > PC Upscaling in the game) is how the
 upscalers and frame generation follow the hunter, enemies and other moving
 characters; the camera's own motion always comes from the depth. It matters
 only while TAA, FSR, DLSS or frame generation runs, and F10 and the setup

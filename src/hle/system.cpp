@@ -1761,7 +1761,7 @@ GUEST_ABI int hle_pad_read(int handle, std::uint8_t* st) {
                           !menu_pointer_in_menu() && !host_text_entry_open() && !plugin_panel_shown();
         // What the follow camera turns by, and whether its own turns as the
         // character moves are held (Camera auto-rotate): Off holds them with
-        // every device; "Off for KB&M only" while the keyboard and mouse were
+        // every device; "KB&M only" while the keyboard and mouse were
         // used last and the mouse turns the camera - a controller picked up
         // gives the game's camera back (engine/mouse_camera.h); On never.
         mouse_camera_publish(hs.mouse_sens, hs.mouse_invert_x, hs.mouse_invert_y,

@@ -91,7 +91,7 @@ struct PageInfo {
 };
 constexpr PageInfo kPages[kPageCount] = {
     {"Game", "game", launcher_ui::Icon::Game},
-    {"Graphics", "graphics", launcher_ui::Icon::Image},
+    {"PC Settings", "graphics", launcher_ui::Icon::Image},
     {"Controls", "controls", launcher_ui::Icon::Keyboard},
     {"PC Enhancements", "pc-enhancements", launcher_ui::Icon::Enhance},
     {"Patches", "patches", launcher_ui::Icon::Patches},
@@ -2181,7 +2181,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             // the effects, detail and screen space reflections. Resolution is
             // the Game page's, the shader form the Shaders page's.
             for (int i = 0; i < host_options_page_count(); ++i) {
-                if (std::strcmp(host_options_page_name(i), "Graphics") == 0) host_options_draw_setup_page(i);
+                if (std::strcmp(host_options_page_name(i), "PC Settings") == 0) host_options_draw_setup_page(i);
             }
             // HDR ends the Graphics page (host/nativeplus.h). Whether Windows HDR is on for the
             // window's display, and its peak (the Peak Brightness row), asked again every two

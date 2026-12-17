@@ -57,7 +57,7 @@ Lantern player's HDR lines, presets included, can be pasted into it.
 | Bloom | 0 to 100 (50) | 50 is the game's, 0 removes it. |
 | Compare *(Advanced)* | HDR, SDR | The game's own SDR picture; **F8** with the menus closed. Not saved. |
 
-With Native+ on, the Graphics page's Bloom and Saturation are left as the game
+With Native+ on, the PC Settings page's Bloom and Saturation are left as the game
 sets them (the HDR page's are used), as Lantern Native+ leaves the game's PC
 colour settings.
 

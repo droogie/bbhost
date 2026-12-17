@@ -359,11 +359,12 @@ Setting g_set[kSettingCount] = {
     // The camera turning by itself as the character moves - following it round,
     // turning away from walls - held as the community's "Disable Camera Auto
     // Rotation" patch has it (engine/mouse_camera.h). The default is what
-    // Mouse auto-rotation's Off was until 2026-12-17: held while the keyboard
-    // and mouse were used last, a controller getting the game's own camera.
-    {"cam_auto_rotate", "Camera auto-rotate", {"Off", "On", "Off for KB&M only"}, 2,
-     "Whether the camera swings behind you by itself as you move. Off: never, with any device. On: always, as on the PS4. "
-     "Off for KB&M only: it stays where the mouse put it, and a controller has the game's own camera.", false},
+    // Mouse auto-rotation's Off was until 2026-12-17 ("KB&M only": the hold is
+    // the keyboard and mouse's only): held while they were used last, a
+    // controller getting the game's own camera back by itself.
+    {"cam_auto_rotate", "Camera auto-rotate", {"Off", "On", "KB&M only"}, 2,
+     "The camera turning behind you by itself as you move. Off: always off. On: always on. KB&M only: off while you play "
+     "with keyboard and mouse, and back on by itself when you use a controller.", false},
     {"draw_cursor", "Draw the pointer", {"Off", "On"}, 1,
      "The host draws it; the game has no cursor of its own.", false},
     // The game's key guide and its tutorial notes name a pad button as an
@@ -1881,8 +1882,9 @@ void host_options_load() {
             // 2026-12-17: its On is On, and its Off what is now the default.
             if (key == "mouse_auto_rotation") {
                 key = "cam_auto_rotate";
-                val = val == "On" ? "On" : "Off for KB&M only";
+                val = val == "On" ? "On" : "KB&M only";
             }
+            if (key == "cam_auto_rotate" && val == "Off for KB&M only") val = "KB&M only";  // its name for a day
             // The four named steps mouse_sens used to have, on the new scale.
             if (key == "mouse_sens") {
                 const char* old[] = {"Low", "Medium", "High", "Very high"};
@@ -2120,7 +2122,8 @@ const std::vector<OptionsPage>& pages() {
         } kNames[] = {
             {"GAME", "Game", "The window, the frame rate and the start, what is shown over the game, and the online account."},
             {"INPUT", "Input", "The mouse, the pointer and the button prompts."},
-            {"GRAPHICS", "Graphics", "The game's effects and detail. Most change at once."},
+            // "PC Settings" since 2026-12-17 (Kyo): the camera's settings head it, and it holds more than graphics.
+            {"GRAPHICS", "PC Settings", "The camera, and the game's effects and detail. Most change at once."},
             {"PC ENHANCEMENTS", "PC Enhancements", "Additions to the game itself, read as it starts."},
             {"SETTINGS", "Settings", "bbhost's own menus, and newer releases of bbhost."},
         };
@@ -2796,9 +2799,9 @@ void host_options_draw_page(int page) {
         ImGui::Dummy(ImVec2(0, 1 * ui::scale()));
     }
     ui::card_end();
-    // HDR (host/nativeplus.h) ends the Graphics page, in game and in the
+    // HDR (host/nativeplus.h) ends the PC Settings page, in game and in the
     // setup window alike (the setup window draws it with Windows' HDR state).
-    if (std::strcmp(pg.name, "Graphics") == 0 && !g_setup_page) {
+    if (std::strcmp(pg.name, "PC Settings") == 0 && !g_setup_page) {
         ImGui::Dummy(ImVec2(0, 8 * ui::scale()));
         nativeplus::menu_draw();
     }
