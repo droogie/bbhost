@@ -122,6 +122,8 @@ enum SettingId {
     kMouseAutoRotation,
     kDrawCursor,
     kButtonPrompts,
+    kSelectHold,
+    kSelectSwap,
     kLeftStickInner,
     kLeftStickOuter,
     kRightStickInner,
@@ -359,6 +361,17 @@ Setting g_set[kSettingCount] = {
     // (engine/key_prompts.h). Auto follows the device last used (host_input_device).
     {"button_prompts", "Button prompts", {"Auto", "Keyboard", "Controller"}, 0,
      "What the game's own prompts show. Auto follows the device you last used, keys or controller.", false},
+    // Select (Back, Share, View) on the controller: Gestures, the touchpad's
+    // left side, as the PS4's touchpad press there. A pad without a touchpad
+    // (an Xbox pad) has no other way to Personal Effects, the right side: a
+    // half-second hold is one (host/window.cpp update_pad). Swap trades the
+    // tap's and the hold's, or with no hold makes Select Personal Effects.
+    {"select_hold", "Hold Select for Personal Effects", {"Off", "On"}, 0,
+     "On: tap Select for Gestures, hold it half a second for Personal Effects - for controllers without a touchpad. "
+     "A tap's menu opens as Select is let go.", false},
+    {"select_swap", "Swap Select's tap and hold", {"Off", "On"}, 0,
+     "Trades Select's two menus: tap for Personal Effects and hold for Gestures. With the hold off, Select opens "
+     "Personal Effects alone.", false},
     // The controller's sticks (host/window.cpp stick_deadzone): radial, from
     // the centre - inside the inner deadzone the stick reads as at rest, from
     // the outer one out as pushed all the way, and between them the travel is
@@ -763,6 +776,8 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kMouseAutoRotation},
     {Row::Option, nullptr, kDrawCursor},
     {Row::Option, nullptr, kButtonPrompts},
+    {Row::Option, nullptr, kSelectHold},
+    {Row::Option, nullptr, kSelectSwap},
     {Row::Option, nullptr, kLeftStickInner},
     {Row::Option, nullptr, kLeftStickOuter},
     {Row::Option, nullptr, kRightStickInner},
@@ -1354,6 +1369,8 @@ void apply(int id) {
         case kMouseAutoRotation:
         case kDrawCursor:
         case kButtonPrompts:
+        case kSelectHold:
+        case kSelectSwap:
         case kLeftStickInner:
         case kLeftStickOuter:
         case kRightStickInner:
@@ -1564,6 +1581,8 @@ void rebuild_settings() {
     h.mouse_auto_rotation = on_of(kMouseAutoRotation);
     h.draw_cursor = on_of(kDrawCursor);
     h.button_prompts = index_of(kButtonPrompts) < 0 ? 0 : index_of(kButtonPrompts);
+    h.select_hold = on_of(kSelectHold);
+    h.select_swap = on_of(kSelectSwap);
     h.stick_inner[0] = static_cast<float>(std::max(index_of(kLeftStickInner), 0)) / 100.0f;
     h.stick_outer[0] = static_cast<float>(50 + std::max(index_of(kLeftStickOuter), 0)) / 100.0f;
     h.stick_inner[1] = static_cast<float>(std::max(index_of(kRightStickInner), 0)) / 100.0f;

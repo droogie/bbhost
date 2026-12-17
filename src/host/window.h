@@ -261,6 +261,8 @@ void host_window_recreate_swapchain();
 // A controller press as one of the bindable buttons (host/bindings.h
 // PadInput): a button down, or a trigger pulled past a quarter; -1 otherwise.
 int host_pad_input_of_event(const union SDL_Event& e);
+// Share or a back paddle pressed (host/bindings.h PadExtra), or -1.
+int host_pad_extra_of_event(const union SDL_Event& e);
 #endif
 void host_window_set_vsync(bool on);
 // The presented image's size in pixels (the swapchain: the window, or the

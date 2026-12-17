@@ -2178,6 +2178,54 @@ SDL_GamepadButton pad_sdl_button(int input) {
         SDL_GAMEPAD_BUTTON_DPAD_UP,     SDL_GAMEPAD_BUTTON_DPAD_DOWN,   SDL_GAMEPAD_BUTTON_DPAD_LEFT,  SDL_GAMEPAD_BUTTON_DPAD_RIGHT};
     return input >= 0 && input < kPadInputs ? kButtons[input] : SDL_GAMEPAD_BUTTON_INVALID;
 }
+// Personal Effects' own buttons past the sixteen (host/bindings.h PadExtra):
+// the touchpad's right side has none of its own (its finger says the side).
+SDL_GamepadButton pad_extra_sdl_button(int extra) {
+    switch (extra) {
+        case kPadExtraShare: return SDL_GAMEPAD_BUTTON_MISC1;
+        case kPadExtraPaddle1: return SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1;
+        case kPadExtraPaddle2: return SDL_GAMEPAD_BUTTON_LEFT_PADDLE1;
+        case kPadExtraPaddle3: return SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2;
+        case kPadExtraPaddle4: return SDL_GAMEPAD_BUTTON_LEFT_PADDLE2;
+        default: return SDL_GAMEPAD_BUTTON_INVALID;
+    }
+}
+
+// Select's two menus, by the Input page's settings (host/settings.h
+// select_hold, select_swap): Gestures, the touchpad's left side, unless swapped
+// - and with the hold on, a tap gives the one and a half-second hold the other.
+// A tap's menu is a short press as Select is let go (no press reaches the game
+// before it is known to be a tap), a hold's from the half second for as long as
+// Select stays down. Returns the side to press now: 0 none, 1 left
+// (Gestures), 2 right (Personal Effects).
+int select_side(bool held, bool hold_mode, bool swap) {
+    using clock = std::chrono::steady_clock;
+    static bool was = false, held_fired = false;
+    static clock::time_point down_at, pulse_until;
+    static int pulse_side = 0;
+    const clock::time_point now = clock::now();
+    const int tap = swap ? 2 : 1, hold = swap ? 1 : 2;
+    int side = 0;
+    if (!hold_mode) {
+        side = held ? tap : 0;
+        held_fired = false;
+    } else {
+        if (held && !was) {
+            down_at = now;
+            held_fired = false;
+        }
+        if (held && !held_fired && now - down_at >= std::chrono::milliseconds(500)) held_fired = true;
+        if (!held && was && !held_fired) {
+            // A tap: long enough for the game's reads at any frame rate down to 20.
+            pulse_side = tap;
+            pulse_until = now + std::chrono::milliseconds(100);
+        }
+        if (held && held_fired) side = hold;
+        else if (now < pulse_until) side = pulse_side;
+    }
+    was = held;
+    return side;
+}
 
 
 void update_pad() {
@@ -2259,7 +2307,7 @@ void update_pad() {
     }
     // Each pad's buttons are or-ed together, and each stick axis and trigger
     // is whichever pad pushes it furthest, so two pads never fight.
-    bool touch_done = false, back_held = false;
+    bool touch_done = false, back_held = false, effects_held = false;
     // A plugin's view of the controller, before what it takes from the game
     // (plugin API 29: host_plugin_pad, host_plugin_pad_take).
     PluginPad ctl;
@@ -2303,6 +2351,8 @@ void update_pad() {
             held[i] = b != SDL_GAMEPAD_BUTTON_INVALID && static_cast<int>(b) != end_button && SDL_GetGamepadButton(g_gamepad, b);
         }
         back_held |= SDL_GetGamepadButton(g_gamepad, SDL_GAMEPAD_BUTTON_BACK);  // below, after the touchpad's own fingers
+        if (const SDL_GamepadButton xb = pad_extra_sdl_button(host_pad_effects_extra()); xb != SDL_GAMEPAD_BUTTON_INVALID)
+            effects_held |= SDL_GetGamepadButton(g_gamepad, xb);
         const auto further = [](std::uint8_t have, std::uint8_t v) {
             return std::abs(static_cast<int>(v) - kStickRest) > std::abs(static_cast<int>(have) - kStickRest) ? v : have;
         };
@@ -2398,24 +2448,32 @@ void update_pad() {
         }
     }
     // Back / Select / Share is the touchpad's left side - Gestures - on pads
-    // without a touchpad and on those with one alike: the press, and a finger
-    // where the keyboard's Gestures key puts one (bindings.cpp), since the game
-    // reads the side from the finger. Its own stable id, so holding it is one
-    // touch and it can be held with the key.
-    if (back_held) {
+    // without a touchpad and on those with one alike, or by the Input page's
+    // Select settings Personal Effects, the right side, on a tap or a hold
+    // (select_side); Personal Effects' own button (Share, a paddle) the right
+    // side. Each the press, and a finger where the keyboard's Gestures and
+    // Personal Effects keys put one (bindings.cpp), since the game reads the
+    // side from the finger: its own stable id, so holding it is one touch and
+    // it can be held with the key.
+    if (back_held || effects_held) {
         ctl.buttons |= kTouchPad;
         ctl.play |= kTouchPad;
     }
-    if (back_held && !(take_buttons & kTouchPad)) {
+    const HostSettings& select_hs = host_settings_ref();
+    const int select = select_side(back_held, select_hs.select_hold, select_hs.select_swap);
+    const auto press_side = [&](int side, std::uint8_t id) {
+        if (!side || (take_buttons & kTouchPad)) return;
         p.buttons |= kTouchPad;
         if (p.touch_count < 2) {
             PadState::Touch& t = p.touch[p.touch_count++];
-            t.x = static_cast<std::uint16_t>(kPadTouchW / 4);
+            t.x = static_cast<std::uint16_t>(side == 2 ? kPadTouchW * 3 / 4 : kPadTouchW / 4);
             t.y = static_cast<std::uint16_t>(kPadTouchH / 2);
-            t.id = 201;
+            t.id = id;
             t.down = true;
         }
-    }
+    };
+    press_side(select, 201);
+    press_side(effects_held ? 2 : 0, 202);
     panel_held_pad = ((panel ? kPanelPadButtons : 0u) | panel_held_pad) & held_now;
     plugin_held_pad = ((panel_plugins ? kPanelPadButtons : 0u) | plugin_held_pad) & held_now;
     if (native_centred) ctl.lx = ctl.ly = ctl.rx = ctl.ry = 128, ctl.l2 = ctl.r2 = 0;
@@ -2611,6 +2669,14 @@ void apply_window_mode(int mode) {
 
 
 #if defined(BBHOST_HAVE_SDL3)
+int host_pad_extra_of_event(const SDL_Event& e) {
+    if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN) return -1;
+    for (int x = 0; x < kPadExtras; ++x) {
+        if (x != kPadExtraTouchpad && pad_extra_sdl_button(x) == e.gbutton.button) return x;
+    }
+    return -1;
+}
+
 int host_pad_input_of_event(const SDL_Event& e) {
     if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
         for (int i = 0; i < kPadInputs; ++i) {

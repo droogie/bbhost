@@ -206,3 +206,20 @@ void host_pad_capture_cancel();
 bool host_pad_capture_input(int input);
 // [pad] lines, `roll = "Cross"`: an action and the button it is on.
 bool host_pad_parse(const char* name, const char* value);
+
+// Personal Effects' own controller button: the touchpad's right side (its
+// default, the PS4's), or a button outside the sixteen above that the game has
+// no use for - Share (the Xbox Series pad's, the DualSense's mic button) or a
+// back paddle (Xbox Elite, Steam Deck) - which then presses the touchpad's
+// right side. A real touchpad's two sides always work as themselves. Select
+// is Gestures, or Personal Effects by the Input page's Select settings
+// (host_settings().select_hold, select_swap; host/window.cpp update_pad).
+// Chosen as the other buttons are: host_pad_capture_begin(kBindEffects), then
+// a press of the touchpad, Share or a paddle; saved in [pad] as
+// personal_effects = "Share".
+enum PadExtra : int { kPadExtraTouchpad, kPadExtraShare, kPadExtraPaddle1, kPadExtraPaddle2, kPadExtraPaddle3, kPadExtraPaddle4, kPadExtras };
+int host_pad_effects_extra();
+const char* host_pad_extra_name(int extra);  // "Touchpad (right)", "Share", "Paddle 1"
+// From the event pump, while Personal Effects' button is being chosen: a
+// press of Share or a paddle. True when it was the capture's.
+bool host_pad_capture_extra(int extra);

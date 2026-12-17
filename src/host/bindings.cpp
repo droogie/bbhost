@@ -122,6 +122,10 @@ const std::uint32_t kPadBits[kPadInputs] = {kCross, kCircle, kSquare, kTriangle,
 std::atomic<int> g_pad_gives[kPadInputs] = {kPadCross, kPadCircle, kPadSquare, kPadTriangle, kPadL1, kPadR1, kPadL2, kPadR2,
                                             kPadL3, kPadR3, kPadOptions, kPadTouchpad, kPadUp, kPadDown, kPadLeft, kPadRight};
 std::atomic<int> g_pad_capture{-1};
+// Personal Effects' own button (host_pad_effects_extra).
+std::atomic<int> g_effects_extra{kPadExtraTouchpad};
+const char* const kExtraNames[kPadExtras] = {"Touchpad (right)", "Share", "Paddle 1", "Paddle 2", "Paddle 3", "Paddle 4"};
+const char* const kExtraTokens[kPadExtras] = {"Touchpad", "Share", "Paddle1", "Paddle2", "Paddle3", "Paddle4"};
 std::atomic<std::int64_t> g_pad_capture_ms{0};
 
 int pad_input_of_bit(std::uint32_t bit) {
@@ -763,6 +767,7 @@ bool host_binding_at_default(int action) {
     default_of(action, &key, &mouse);
     const int own = pad_input_of_bit(kInfo[action].button);
     const int pad = host_pad_input_of(action);
+    if (action == kBindEffects && g_effects_extra.load() != kPadExtraTouchpad) return false;
     return g_key[action].load() == key && g_mouse[action].load() == mouse && (pad < 0 || pad == own);
 }
 
@@ -793,6 +798,7 @@ void host_binding_reset(int action) {
             break;
         }
     }
+    if (action == kBindEffects) g_effects_extra.store(kPadExtraTouchpad);
     g_serial.fetch_add(1, std::memory_order_relaxed);
     host_log("keys: %s back to its defaults", kInfo[action].key);
 }
@@ -800,6 +806,7 @@ void host_binding_reset(int action) {
 void host_bindings_reset_all() {
     host_bindings_load_defaults();
     for (int p = 0; p < kPadInputs; ++p) g_pad_gives[p].store(p);
+    g_effects_extra.store(kPadExtraTouchpad);
     g_serial.fetch_add(1, std::memory_order_relaxed);
     host_log("keys: every binding back to its default");
 }
@@ -878,6 +885,16 @@ bool host_pad_capture_input(int input) {
     const int a = g_pad_capture.load(std::memory_order_relaxed);
     if (a < 0 || input < 0 || input >= kPadInputs) return false;
     if (now_ms() - g_pad_capture_ms.load(std::memory_order_relaxed) < 300) return true;  // the press that began it
+    if (a == kBindEffects) {
+        // Its own button, not one of the sixteen's: the touchpad puts it back
+        // on the right side; the others are taken and stay their own.
+        if (input != kPadTouchpad) {
+            host_log("pad: personal_effects: %s is taken - press the touchpad, Share or a back paddle, or Select's "
+                     "settings on the Input page", kPadNames[input]);
+            return true;
+        }
+        return host_pad_capture_extra(kPadExtraTouchpad);
+    }
     const int f = pad_function_of(a);
     for (int p = 0; p < kPadInputs; ++p) {
         if (g_pad_gives[p].load() != f) continue;
@@ -893,8 +910,32 @@ bool host_pad_capture_input(int input) {
     return true;
 }
 
+bool host_pad_capture_extra(int extra) {
+    if (g_pad_capture.load(std::memory_order_relaxed) != kBindEffects || extra < 0 || extra >= kPadExtras) return false;
+    if (now_ms() - g_pad_capture_ms.load(std::memory_order_relaxed) < 300) return true;
+    g_effects_extra.store(extra);
+    g_pad_capture.store(-1, std::memory_order_relaxed);
+    g_serial.fetch_add(1, std::memory_order_relaxed);
+    host_log("pad: personal_effects on %s", kExtraNames[extra]);
+    return true;
+}
+
+int host_pad_effects_extra() { return g_effects_extra.load(std::memory_order_relaxed); }
+const char* host_pad_extra_name(int extra) { return extra >= 0 && extra < kPadExtras ? kExtraNames[extra] : nullptr; }
+
 bool host_pad_parse(const char* name, const char* value) {
     const int a = action_named(name);
+    if (a == kBindEffects) {
+        const std::string v = trim(value ? value : "");
+        for (int x = 0; x < kPadExtras; ++x) {
+            if (v != kExtraTokens[x]) continue;
+            g_effects_extra.store(x);
+            g_serial.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        host_log("pad: personal_effects = \"%s\" - Touchpad, Share or Paddle1 to Paddle4", v.c_str());
+        return false;
+    }
     const int f = pad_function_of(a);
     if (f < 0) return false;
     const std::string v = trim(value ? value : "");
@@ -914,11 +955,15 @@ bool host_pad_parse(const char* name, const char* value) {
 }
 
 // [pad]: the play actions with a button of their own, each on its button,
-// Gestures standing for the touchpad.
+// Gestures standing for the touchpad; Personal Effects' own button when it is
+// not the touchpad's right side.
 static void pad_save(std::FILE* f) {
     std::fprintf(f, "\n[pad]\n");
     for (int a = 0; a < kBindCount; ++a) {
-        if (a == kBindEffects) continue;
+        if (a == kBindEffects) {
+            if (const int x = g_effects_extra.load(); x != kPadExtraTouchpad) std::fprintf(f, "%s = \"%s\"\n", kInfo[a].key, kExtraTokens[x]);
+            continue;
+        }
         const int p = host_pad_input_of(a);
         if (p >= 0) std::fprintf(f, "%s = \"%s\"\n", kInfo[a].key, kPadTokens[p]);
     }
