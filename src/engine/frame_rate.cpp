@@ -775,14 +775,19 @@ constexpr Site kClothSitesSquared[] = {
 #include "engine/ninety_fps_sites.inc"
 };
 // The default since v0.2.38: each constraint's stiffness s becomes
-// s / (A + (1 - A) s) (engine/cloth_exact_sites.inc), so that over the
-// 1 / (60 dt) steps of one 60 fps frame it pulls as far as s pulled at 60 -
-// 1 - (1 - s')^(1 / (60 dt)) = s, within 0.1 for every s from 61 to 480 fps -
-// and a rigid constraint stays rigid. The 90 FPS++ caves' (60 dt)^2 x s took a
-// rigid one to a quarter at 120 (limp coats and capes); d64ccefc's
-// s (r + (1 - r) s), right only near 60, made every constraint far too stiff
-// higher up (0.5 acted as 0.73 at 200 fps, 0.9 as fully rigid): the cloth
-// sprang back too fast. BBHOST_CLOTH_STIFFNESS=squared: the 90 FPS++ caves.
+// s / (A + B s) (engine/cloth_exact_sites.inc), fitted (within 3% at the
+// default) to f = (1 - (1 - c s)^r) / c, r = 60 dt: over the 1 / r passes of
+// one 60 fps frame the cloth settles as far as one pass at s did at 60. c is
+// the share of its stiffness one pass achieves at 60 while hundreds of links
+// pull against each other: the slack a pass leaves is part of how the cloth
+// looks at 60, and more passes a second took it away - d64ccefc and c8ce1903
+// (c = 1, every link alone; a rigid one rigid at every rate) still left capes
+// stiffer the higher the rate (Kyo: "the higher you go the stiffer it
+// looks"). The cloth's damping, (1 - d)^dt (0xb6fef4), and its integrator,
+// dt^2 (0xb73f84), already follow the frame's time. c is 0.7, or
+// BBHOST_CLOTH_SLACK=0.05-1 (1: c8ce1903's). The 90 FPS++ caves' (60 dt)^2 x s
+// (BBHOST_CLOTH_STIFFNESS=squared) took a rigid link to a quarter at 120 (limp
+// coats and capes); at the default it keeps 0.65 at 120, 0.43 at 200.
 constexpr Site kClothSites[] = {
 #include "engine/cloth_exact_sites.inc"
 };
@@ -794,18 +799,25 @@ template <class F>
 decltype(auto) with_cloth_sites(F&& f) {
     return g_cloth_squared ? f(kClothSitesSquared) : f(kClothSites);
 }
+const float g_cloth_slack = [] {
+    const char* e = std::getenv("BBHOST_CLOTH_SLACK");
+    const float c = e && *e ? std::strtof(e, nullptr) : 0.7f;
+    return c >= 0.05f && c <= 1.0f ? c : 0.7f;
+}();
 // The two floats the caves read at kClothScalars for r = 60 dt (at most 1):
-// the exact form's A and B = 1 - A (lanes 2-3 copies), A = 1 + 1.568 (1 / r - 1)
-// (fitted: the least squares of the 60 fps-frame stiffness over s in (0, 1),
-// whose best A is that line within 0.07 from 61 to 360 fps); the squared form's
-// r^2 x 4.
+// the exact form's A and B (lanes 2-3 copies) - A = 1 / r, f's slope at 0,
+// and A + B = 1 / f(1), so the fit is exact at both ends and s at 60 (B = 0);
+// the squared form's r^2 x 4.
 void cloth_scalars(float r, float out[4]) {
     if (g_cloth_squared) {
         for (int k = 0; k < 4; ++k) out[k] = r * r;
     } else {
-        const float a = 1.0f + 1.568f * (1.0f / std::max(r, 0.05f) - 1.0f);
+        r = std::clamp(r, 0.05f, 1.0f);
+        const float c = g_cloth_slack;
+        const float rigid = (1.0f - std::pow(1.0f - c, r)) / c;  // f(1); 1 at c = 1
+        const float a = 1.0f / r;
         out[0] = out[2] = a;
-        out[1] = out[3] = 1.0f - a;
+        out[1] = out[3] = 1.0f / rigid - a;
     }
 }
 
@@ -1879,11 +1891,11 @@ void each_frame(const SprjFlipper* f) {
         if (now - last >= std::chrono::seconds(1)) {
             last = now;
             host_log("frame rate: frame %.2f ms (%.0f fps, %.0f measured over 16), momentum kept %.5f, sprint test x%.1f, "
-                     "cloth r %.3f (%s)",
+                     "cloth r %.3f (%s, slack %.2f)",
                      static_cast<double>(dt) * 1000.0, fps, static_cast<double>(f->calculated_fps),
                      static_cast<double>(rated_value(Kind::Keep, 0.95f, fps)),
                      static_cast<double>(rated_value(Kind::Rate, 30.0f, fps)),
-                     static_cast<double>(g_cloth_va ? cloth : 1.0f), g_cloth_squared ? "squared" : "exact");
+                     static_cast<double>(g_cloth_va ? cloth : 1.0f), g_cloth_squared ? "squared" : "exact", static_cast<double>(g_cloth_slack));
         }
     }
 }

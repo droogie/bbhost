@@ -2,9 +2,8 @@
 // operators' dead hkMonitorStream timer block (its JAE and the 23 bytes it
 // skips, which end where the stored stiffness is read back and broadcast)
 // becomes s' = s / (A + B s), the stored stiffness scaled in place - A at
-// 0x4d3bd00 and B = 1 - A at 0x4d3bd04 (frame_rate.cpp cloth_scalars). A
-// rigid constraint stays rigid (s' = 1 at s = 1), and over the steps of one
-// 60 fps frame each s acts as itself, within 0.1 from 61 to 480 fps.
+// 0x4d3bd00 and B at 0x4d3bd04 (frame_rate.cpp cloth_scalars says what they
+// are: the passes of one 60 fps frame settle the cloth as one did at 60).
 // xmm1 is free at each (the next use is a call or a write). Address (Binary
 // Ninja), old bytes (the eboot's), new bytes: vmulss xmm1, xmm0, [B];
 // vaddss xmm1, xmm1, [A]; vdivss xmm0, xmm0, xmm1; vmovss [rbp-..], xmm0.
