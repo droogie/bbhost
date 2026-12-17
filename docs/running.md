@@ -661,32 +661,33 @@ The follow camera runs the game's own values at every frame rate, converted
 to each frame's length, so above 30 it moves as it does at 30.
 `BBHOST_CAMERA_TUNING=fps++` runs Kyo's 60 FPS++ camera retune instead.
 
-Two things the game counts in its own frames count game time at every
-converted rate, so a rate the machine cannot hold keeps them at the game's
-pace: the replay ghosts (bloodstains and other players' ghosts) take their
-samples and move by game time, 3 samples a game second as recorded
-(`BBHOST_REPLAY_STEP=0` for the rate's frames), and the local player's
-character sync sends 6 packets a second as at 30, which other players see
-(`BBHOST_CHR_SYNC_STEP=0`).
+What the frame rate would otherwise set once, for the rate chosen at start,
+follows each frame's real length instead at every converted rate - so a rate
+the machine cannot hold (a 960 cap at 115 frames a second had these wrong by
+eight times), a variable refresh rate or a dip keeps them at the game's pace:
+- the replay ghosts (bloodstains and other players' ghosts) take their
+  samples and move by game time, 3 samples a game second as recorded
+  (`BBHOST_REPLAY_STEP=0` for the rate's frames);
+- the local player's character sync sends 6 packets a second as at 30, which
+  other players see (`BBHOST_CHR_SYNC_STEP=0`);
+- a ragdoll's bodies follow its animation by each frame's step
+  (`BBHOST_RAGDOLL_STEP=0` for the rate's step);
+- YEBIS's eye adaptation and afterimage follow each frame's length
+  (`BBHOST_YEBIS_STEP=0`);
+- the sound thread runs a pass for each frame's sound requests, woken as the
+  frame's work ends, the game's own sleep the longest it waits
+  (`BBHOST_SOUND_WAKE=0` for the rate's period);
+- the user-service event poll keeps the game's 33 ms (`BBHOST_USER_POLL=0`).
 
 The native frame clock (experimental, off by default: Native frame clock
 (experimental) under F10's Frame rate, or the same switch on the setup
 window's Game page; it applies when the game starts) converts each frame,
 from that frame's own length, the few values the frame rate otherwise sets
-once for the rate chosen at start, so a rate the machine cannot hold, a
-variable refresh rate or a dip keeps them right too:
-- a ragdoll's bodies follow its animation by each frame's step
-  (`BBHOST_RAGDOLL_STEP=0` for the rate's step);
-- YEBIS's eye adaptation and afterimage follow each frame's length
-  (`BBHOST_YEBIS_STEP=0`);
-- its lens simulation takes each frame's rate, above 60 too
+once for the rate chosen at start that the list above leaves to it:
+- YEBIS's lens simulation takes each frame's rate, above 60 too
   (`BBHOST_LENS_BLUR_RATE=0` keeps 60's);
 - the physics worlds' two step hints keep the game's 1/30
-  (`BBHOST_PHYSICS_HINTS=0` for the rate's);
-- the sound thread runs a pass for each frame's sound requests, woken as the
-  frame's work ends, and the game's own 33 ms at the longest
-  (`BBHOST_SOUND_WAKE=0` for the rate's period);
-- the user-service event poll keeps the game's 33 ms (`BBHOST_USER_POLL=0`).
+  (`BBHOST_PHYSICS_HINTS=0` for the rate's).
 
 With it on, the values that follow the frame's seconds also take the game's
 step itself, a loading screen's included. `[video] frame_clock = true` in

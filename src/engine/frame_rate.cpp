@@ -369,7 +369,9 @@ constexpr HandedOver kHandedOver[] = {
     // YEBIS's elapsed time (the post-process context's +4, set once at
     // 0x25df516): its setter's decomp stores the game's 1/60 times the frame in
     // 30 fps frames, every frame (decomp/yebis/ppfx_setters.cpp).
-    {0x25df519, Handover::Decomp, "BBHOST_YEBIS_STEP", "ppfx_sub_fb2800"},
+    // On by default since 2026-12-17 (as the ragdolls' drive): at a 960 cap with 115 frames made, the eye adaptation
+    // and the afterimage ran at an eighth of their speed.
+    {0x25df519, Handover::Decomp, "BBHOST_YEBIS_STEP", "ppfx_sub_fb2800", true},
     // YEBIS's lens simulation (LensSimu, sub_125d370) takes a frame rate - the
     // 30 here, in s = 30 / p[0x1c] x p[0x18] - which the 60 FPS++ list holds at
     // 60 at every rate above 30: its one load reads the frame's 1/dt through a
@@ -457,10 +459,11 @@ constexpr CountHandedOver kCountsHandedOver[] = {
     {0x1929676, Handover::Decomp, "BBHOST_CHR_SYNC_STEP", "sub_1929470", true},
     // The user-service event thread's usleep(33000) while no event waits: the
     // game's own poll, a sign-in or a sign-out seen within 33 ms at any rate.
-    {0x25629f1, Handover::Game, "BBHOST_USER_POLL"},
+    {0x25629f1, Handover::Game, "BBHOST_USER_POLL", nullptr, true},
     // The sound thread's update time: its sleep waits for the next frame
     // instead, at most this long (engine/sound_wake.h).
-    {0x4b33c51, Handover::Wake, "BBHOST_SOUND_WAKE"},
+    // On by default since 2026-12-17, with the hook taking the Performance patch's call too (engine/sound_wake.cpp).
+    {0x4b33c51, Handover::Wake, "BBHOST_SOUND_WAKE", nullptr, true},
 };
 constexpr bool counts_handed_over_in_counts() {
     for (const CountHandedOver& h : kCountsHandedOver) {
@@ -2934,14 +2937,15 @@ void converted_start(int got) {
             const char* e = std::getenv(k);
             return e && e[0] == '0';
         };
-        const bool replay = !off("BBHOST_REPLAY_STEP"), sync = !off("BBHOST_CHR_SYNC_STEP"), ragdoll = !off("BBHOST_RAGDOLL_STEP");
-        frame_clock::set_publishing(g_source == Source::Ours && (replay || sync || ragdoll));
+        const bool replay = !off("BBHOST_REPLAY_STEP"), sync = !off("BBHOST_CHR_SYNC_STEP"), ragdoll = !off("BBHOST_RAGDOLL_STEP"),
+                   yebis = !off("BBHOST_YEBIS_STEP");
+        frame_clock::set_publishing(g_source == Source::Ours && (replay || sync || ragdoll || yebis));
         if (frame_clock::publishing() && !frame_clock::on())
-            host_log("frame rate: %s%s%s%s count game time, not the rate's frames (BBHOST_REPLAY_STEP=0, BBHOST_CHR_SYNC_STEP=0, "
-                     "BBHOST_RAGDOLL_STEP=0): the frame clock's step is published for them, nothing else of the clock is on "
-                     "(engine/frame_clock.h)",
-                     replay ? "the replay ghosts, " : "", sync ? "the character sync, " : "", ragdoll ? "the ragdolls' drive" : "",
-                     replay || sync || ragdoll ? "" : "nothing");
+            host_log("frame rate: %s%s%s%s%s count game time, not the rate's frames (BBHOST_REPLAY_STEP=0, BBHOST_CHR_SYNC_STEP=0, "
+                     "BBHOST_RAGDOLL_STEP=0, BBHOST_YEBIS_STEP=0): the frame clock's step is published for them, nothing else of "
+                     "the clock is on (engine/frame_clock.h)",
+                     replay ? "the replay ghosts, " : "", sync ? "the character sync, " : "", ragdoll ? "the ragdolls' drive, " : "",
+                     yebis ? "YEBIS's elapsed time" : "", replay || sync || ragdoll || yebis ? "" : "nothing");
     }
     // Above 30 the effects' whole steps set the clock's sub-steps: two in a whole 1/30 s step, one in any other (a
     // whole 1/60 s step's one event an update is 60 a second already; a shorter step's events wait for their

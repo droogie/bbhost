@@ -524,7 +524,10 @@ constexpr u8 kEntry_fb37f0[] = {0x48, 0x8b, 0x3d, 0xd9, 0x26, 0x8b, 0x04};
 
 void decomp_yebis_ppfx_setters_add() {
     const char* e = std::getenv("BBHOST_YEBIS_STEP");
-    g_yebis_step = frame_clock::on() && !(e && e[0] == '0');
+    // By default, the clock on or off (engine/frame_rate.cpp's kHandedOver): the step passes the game's value through
+    // where nothing publishes a frame (the game's own 30), so nothing asks the clock here - it is not yet published
+    // when a game started at 30 is converted later.
+    g_yebis_step = !(e && e[0] == '0');
     const DecompFunction fns[] = {
         {"ppfx_set_render_scene_luminance_scale", "yebis", 0xfb2710, kEntry_fb2710, sizeof kEntry_fb2710, reinterpret_cast<void*>(&ppfx_set_render_scene_luminance_scale), DecompKind::Leaf},
         {"ppfx_sub_fb2720", "yebis", 0xfb2720, kEntry_fb2720, sizeof kEntry_fb2720, reinterpret_cast<void*>(&ppfx_sub_fb2720), DecompKind::Leaf},
