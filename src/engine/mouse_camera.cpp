@@ -275,8 +275,7 @@ void mouse_camera_publish(float sensitivity, bool invert_x, bool invert_y, bool 
     static int changes = 0;
     if (g_hold_logged.exchange(hold_auto_rotation ? 1 : 0) != (hold_auto_rotation ? 1 : 0) && (g_log || changes < 6)) {
         ++changes;
-        host_log("mouse camera: auto-rotation %s", hold_auto_rotation ? "held (the keyboard and mouse were used last)"
-                                                                      : "the game's own");
+        host_log("camera: auto-rotation %s", hold_auto_rotation ? "held (Camera auto-rotate, and the device used last)" : "the game's own");
     }
 }
 

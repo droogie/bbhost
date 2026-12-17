@@ -119,7 +119,8 @@ enum SettingId {
     kMouseSens,
     kMouseInvertX,
     kMouseInvertY,
-    kMouseAutoRotation,
+    kCamChase,
+    kCamAutoRotate,
     kDrawCursor,
     kButtonPrompts,
     kSelectHold,
@@ -348,12 +349,21 @@ Setting g_set[kSettingCount] = {
      "Reverses the mouse's horizontal camera movement.", false},
     {"mouse_invert_y", "Reverse mouse Y-axis", {"Off", "On"}, 0,
      "Reverses the mouse's vertical camera movement.", false},
-    // Off by default: with the mouse the camera stays where it is put, as
-    // the community's "Disable Camera Auto Rotation" patch has it - but only
-    // while the keyboard and mouse were used last; a controller gets the
-    // game's own camera back (engine/mouse_camera.h).
-    {"mouse_auto_rotation", "Mouse auto-rotation", {"Off", "On"}, 0,
-     "Off: while the mouse turns the camera, it stays where you put it instead of swinging behind you as you move. A controller always has the game's own camera.", false},
+    // How fast the follow camera catches up with the character
+    // (engine/frame_rate_step.h g_camera_chase): the game's own, whose weights
+    // are a 1/30 s frame's at every frame rate, or those weights as if run 60
+    // or 120 times a second - twice and four times as fast. The chase alone.
+    {"camchase", "Camera chase", {"Default", "Fast", "Faster"}, 0,
+     "How fast the camera catches up with your character. Default is the game's own (its 30 fps feel at any frame rate); "
+     "Fast is twice as fast (the 60 fps feel), Faster four times (the 120 fps feel).", false},
+    // The camera turning by itself as the character moves - following it round,
+    // turning away from walls - held as the community's "Disable Camera Auto
+    // Rotation" patch has it (engine/mouse_camera.h). The default is what
+    // Mouse auto-rotation's Off was until 2026-12-17: held while the keyboard
+    // and mouse were used last, a controller getting the game's own camera.
+    {"cam_auto_rotate", "Camera auto-rotate", {"Off", "On", "Off for KB&M only"}, 2,
+     "Whether the camera swings behind you by itself as you move. Off: never, with any device. On: always, as on the PS4. "
+     "Off for KB&M only: it stays where the mouse put it, and a controller has the game's own camera.", false},
     {"draw_cursor", "Draw the pointer", {"Off", "On"}, 1,
      "The host draws it; the game has no cursor of its own.", false},
     // The game's key guide and its tutorial notes name a pad button as an
@@ -773,7 +783,6 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kMouseSens},
     {Row::Option, nullptr, kMouseInvertX},
     {Row::Option, nullptr, kMouseInvertY},
-    {Row::Option, nullptr, kMouseAutoRotation},
     {Row::Option, nullptr, kDrawCursor},
     {Row::Option, nullptr, kButtonPrompts},
     {Row::Option, nullptr, kSelectHold},
@@ -783,6 +792,8 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kRightStickInner},
     {Row::Option, nullptr, kRightStickOuter},
     {Row::Header, "GRAPHICS"},
+    {Row::Option, nullptr, kCamChase},
+    {Row::Option, nullptr, kCamAutoRotate},
     {Row::Option, nullptr, kTextureQuality},
     {Row::Option, nullptr, kSfxTextureQuality},
     {Row::Option, nullptr, kModelDetail},
@@ -1366,7 +1377,8 @@ void apply(int id) {
         case kMouseSens:
         case kMouseInvertX:
         case kMouseInvertY:
-        case kMouseAutoRotation:
+        case kCamChase:
+        case kCamAutoRotate:
         case kDrawCursor:
         case kButtonPrompts:
         case kSelectHold:
@@ -1578,7 +1590,8 @@ void rebuild_settings() {
     h.mouse_sens = index_of(kMouseSens) < 0 ? 5.0f : static_cast<float>(index_of(kMouseSens)) / 10.0f;
     h.mouse_invert_x = on_of(kMouseInvertX);
     h.mouse_invert_y = on_of(kMouseInvertY);
-    h.mouse_auto_rotation = on_of(kMouseAutoRotation);
+    h.cam_chase = index_of(kCamChase) == 2 ? 4 : index_of(kCamChase) == 1 ? 2 : 1;
+    h.cam_auto_rotate = index_of(kCamAutoRotate) < 0 ? 2 : index_of(kCamAutoRotate);
     h.draw_cursor = on_of(kDrawCursor);
     h.button_prompts = index_of(kButtonPrompts) < 0 ? 0 : index_of(kButtonPrompts);
     h.select_hold = on_of(kSelectHold);
@@ -1863,6 +1876,12 @@ void host_options_load() {
                 if (val == "Original (30)") val = kHostEffectTimingLabels[0];
                 else if (val == "60 a second") val = kHostEffectTimingLabels[1];
                 else if (val == "Your frame rate") val = kHostEffectTimingLabels[2];
+            }
+            // Camera auto-rotate was Mouse auto-rotation, Off or On, until
+            // 2026-12-17: its On is On, and its Off what is now the default.
+            if (key == "mouse_auto_rotation") {
+                key = "cam_auto_rotate";
+                val = val == "On" ? "On" : "Off for KB&M only";
             }
             // The four named steps mouse_sens used to have, on the new scale.
             if (key == "mouse_sens") {

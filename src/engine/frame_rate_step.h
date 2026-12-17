@@ -22,6 +22,12 @@ inline std::atomic<float> g_frame_seconds{0.0f};
 // defaults), 30 with Original, the game's own; a weight is converted from a
 // frame of that rate to this frame's length. 0: nothing is converted.
 inline std::atomic<int> g_camera_tuned_fps{0};
+// The Camera chase setting (host/options.cpp camchase): how many times as fast
+// the follow camera catches up with the character - 1 the game's own (its
+// weights a 1/30 s frame), 2 as if each of those frames were two (the feel of
+// the game's weights run 60 times a second), 4 four. The chase alone: the
+// lock-on's turn, the pitch's return and the parameter blends keep their time.
+inline std::atomic<int> g_camera_chase{1};
 
 // The functions are always inlined and local to each file that uses them, so
 // the leaf's copy is built with the leaf's flags (no stack protector), never

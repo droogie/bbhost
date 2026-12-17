@@ -17,6 +17,7 @@
 #include "engine/menu_pointer.h"
 #include "engine/plugin_dialog.h"
 #include "engine/mouse_camera.h"
+#include "engine/frame_rate_step.h"
 #include "host/bindings.h"
 #include "host/ingame_menu.h"
 #include "host/options.h"
@@ -1759,12 +1760,14 @@ GUEST_ABI int hle_pad_read(int handle, std::uint8_t* st) {
         const bool want = hs.mouse_camera && !host_options_open() && !ingame_menu_open() &&
                           !menu_pointer_in_menu() && !host_text_entry_open() && !plugin_panel_shown();
         // What the follow camera turns by, and whether its own turns as the
-        // character moves are held: the keyboard and mouse used last, the
-        // mouse turning the camera, and Mouse auto-rotation off. A controller
-        // picked up gives the game's camera back (engine/mouse_camera.h).
+        // character moves are held (Camera auto-rotate): Off holds them with
+        // every device; "Off for KB&M only" while the keyboard and mouse were
+        // used last and the mouse turns the camera - a controller picked up
+        // gives the game's camera back (engine/mouse_camera.h); On never.
         mouse_camera_publish(hs.mouse_sens, hs.mouse_invert_x, hs.mouse_invert_y,
-                             !hs.mouse_auto_rotation && hs.mouse_camera &&
-                                 host_input_device() == InputDevice::KeyboardMouse);
+                             hs.cam_auto_rotate == 0 ||
+                                 (hs.cam_auto_rotate == 2 && hs.mouse_camera && host_input_device() == InputDevice::KeyboardMouse));
+        frame_rate_step::g_camera_chase.store(hs.cam_chase, std::memory_order_relaxed);
         if (want != host_mouse_relative()) {
             host_mouse_set_relative(want);
         }

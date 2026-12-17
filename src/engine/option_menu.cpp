@@ -248,7 +248,7 @@ constexpr std::uint32_t kDeckFrameRate = 123000, kDeckModelDetail = 123001;
 // Settings.
 constexpr std::uint32_t kCtlCamera = 118000, kCtlSensitivity = 118001, kCtlInvertX = 118002, kCtlInvertY = 118003;
 constexpr std::uint32_t kCtlFov = 118004;  // shown in PC Camera
-constexpr std::uint32_t kCamDistance = 121000, kCamHeight = 121001, kCamMouseAutoRotation = 121002;
+constexpr std::uint32_t kCamDistance = 121000, kCamHeight = 121001, kCamAutoRotate = 121002, kCamChase = 121004;
 constexpr std::uint32_t kCamTuning = 121003;  // its two entries: 121030 FPS++ (Kyo), 121031 Original
 constexpr std::uint32_t kCtlMouseMenu = 116002, kCtlDrawCursor = 116003;
 // Key Bindings, 119000: the page row, seven placeholder rows whose captions
@@ -724,13 +724,21 @@ constexpr int kControlsRows = 4 + static_cast<int>(sizeof(g_ctl_pointer) / sizeo
 Slider g_cam_fov{"fov", kCtlFov, 0, 0xff};
 Slider g_cam_distance{"camera_distance", kCamDistance, 5, 0xff};
 Slider g_cam_height{"camera_height", kCamHeight, 5, 0xff};
-Toggle g_cam_mouse_auto_rotation{"mouse_auto_rotation", kCamMouseAutoRotation, 0, 0xff};
+// Camera chase and Camera auto-rotate: pick lists of three, each the setting's
+// index (host/options.cpp camchase, cam_auto_rotate).
+const Choice kCamChases[3] = {{0, 121040}, {1, 121041}, {2, 121042}};
+const Choice kCamAutoRotates[3] = {{0, 121050}, {1, 121051}, {2, 121052}};
+std::int32_t g_cam_chase = 0, g_cam_chase_last = -1, g_cam_auto_rotate = 2, g_cam_auto_rotate_last = -1;
+void seed_camera_lists() {
+    g_cam_chase = g_cam_chase_last = std::max(0, host_opt_index("camchase"));
+    g_cam_auto_rotate = g_cam_auto_rotate_last = std::max(0, host_opt_index("cam_auto_rotate"));
+}
 // And its tuning above 30 fps (engine/frame_rate.cpp): a left/right choice of
 // two the port names, as the setting's index - 0 FPS++, 1 Original - read
 // when the game starts, so a change shows at once and applies then.
 const Choice kCameraTunings[2] = {{0, 121030}, {1, 121031}};
 std::uint8_t g_cam_tuning = 0, g_cam_tuning_last = 0xff;
-constexpr int kCameraRows = 4;
+constexpr int kCameraRows = 5;
 
 // Steam Deck (on one only, host_steam_deck): the frame rate as a left/right
 // choice of the two configurations - 0 is 30 fps at the screen's 1280x800, 1
@@ -1082,7 +1090,7 @@ GUEST_ABI void pc_controls_handler(void* dialog, void* params) {
     log_rows("PCControls", dialog, kControlsRows, kControlsRows);
 }
 
-// PC Camera: three sliders, the auto-rotation toggle and the tuning's pair.
+// PC Camera: three sliders, then the chase's and the auto-rotation's pick lists (last, as every list is).
 GUEST_ABI void pc_camera_handler(void* dialog, void* params) {
     host_log("pc-options: PCCamera opened, dialog=%p params=%p", dialog, params);
     alignas(16) std::uint8_t scratch[0x100]{};
@@ -1091,9 +1099,9 @@ GUEST_ABI void pc_camera_handler(void* dialog, void* params) {
         seed(*c);
         add_slider_row(dialog, &c->value, c->id, default_of(*c));
     }
-    seed(g_cam_mouse_auto_rotation);
-    add_toggle_row(dialog, &g_cam_mouse_auto_rotation.value, g_cam_mouse_auto_rotation.id,
-                   default_of(g_cam_mouse_auto_rotation));
+    seed_camera_lists();
+    add_list_row(dialog, &g_cam_chase, kCamChase, kCamChases, 3, std::max(0, host_opt_default_index("camchase")));
+    add_list_row(dialog, &g_cam_auto_rotate, kCamAutoRotate, kCamAutoRotates, 3, std::max(0, host_opt_default_index("cam_auto_rotate")));
     log_rows("PCCamera", dialog, kCameraRows, kCameraRows);
 }
 
@@ -2058,7 +2066,7 @@ void option_menu_poll() {
         seed(g_cam_fov);
         seed(g_cam_distance);
         seed(g_cam_height);
-        seed(g_cam_mouse_auto_rotation);
+        seed_camera_lists();
         seed_camera_tuning();
         seed_controls();
         seed_deck();
@@ -2116,7 +2124,19 @@ void option_menu_poll() {
     push(g_cam_fov);
     push(g_cam_distance);
     push(g_cam_height);
-    push(g_cam_mouse_auto_rotation);
+    {
+        const auto pick = [](const char* key, std::int32_t& value, std::int32_t& last) {
+            if (value != last) {
+                last = value;
+                host_opt_set_index(key, value);
+                host_log("pc-options: %s entry %d from the System menu", key, value);
+            } else if (std::max(0, host_opt_index(key)) != last) {
+                value = last = std::max(0, host_opt_index(key));
+            }
+        };
+        pick("camchase", g_cam_chase, g_cam_chase_last);
+        pick("cam_auto_rotate", g_cam_auto_rotate, g_cam_auto_rotate_last);
+    }
     if (g_cam_tuning != g_cam_tuning_last) {
         g_cam_tuning_last = g_cam_tuning;
         host_opt_set_index("camera_tuning", g_cam_tuning);

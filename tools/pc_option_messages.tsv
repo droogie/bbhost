@@ -85,7 +85,14 @@
 121020	PC Camera	
 121000	Camera Distance	How far behind the character the camera sits. 5 is the game's own.
 121001	Camera Height	How high above the character the camera looks. 5 is the game's own.
-121002	Mouse Auto-Rotation	Off: the camera stays where the mouse left it, not swinging behind you. Pads are unaffected.
+121004	Camera Chase	How fast the camera catches up with you. Default is the game's own; Fast twice that, Faster four times.
+121040	Default	
+121041	Fast	
+121042	Faster	
+121002	Camera Auto-Rotate	The camera swinging behind you as you move. Off: never. On: always. The third: off for mouse only.
+121050	Off	
+121051	On	
+121052	Off for KB&M only	
 121003	Camera Tuning	Requires a restart. Above 30 fps: FPS++ is Kyo's retuned camera; Original, the game's own.
 121030	FPS++ (Kyo)	
 121031	Original	

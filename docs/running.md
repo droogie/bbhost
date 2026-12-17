@@ -202,8 +202,12 @@ itself as the character moves - following the character round, or turning
 away from walls. Lock On with no target (Q) still swings it round behind the
 character. That follows the device you used last: pick up a controller and
 the game's own camera is back; touch the keyboard or mouse and it holds
-again. Mouse Auto-Rotation on the PC Camera page (F10: Mouse auto-rotation)
-turns it back on for the mouse too. It is the community's "Disable Camera
+again. That is Camera Auto-Rotate's default, "Off for KB&M only", on the PC
+Camera page (F10: Graphics, Camera auto-rotate); On gives the mouse the game's
+own camera too, and Off holds the camera's own turns with a controller as
+well. Camera Chase, beside it, sets how fast the camera catches up with the
+character: Default is the game's own - the same at every frame rate - Fast
+twice as fast, Faster four times. It is the community's "Disable Camera
 Auto Rotation via Movement" patch made part of the camera - less its hold on
 the lock-on button's recentre; that patch, applied as before, still works as
 it always did, with any device.

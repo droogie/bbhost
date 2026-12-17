@@ -59,9 +59,14 @@ struct HostSettings {
     bool mouse_camera = true;   // the mouse turns the camera outside menus
     float mouse_sens = 5.0f;    // 0..10 in tenths: 0.005 to 0.4 degrees a count (engine/mouse_camera_step.h)
     bool mouse_invert_x = false, mouse_invert_y = false;
-    // While the mouse turns the camera (the keyboard and mouse used last): off
-    // holds the camera's own turns as the character moves (engine/mouse_camera.h).
-    bool mouse_auto_rotation = false;
+    // The camera's own turns as the character moves (engine/mouse_camera.h):
+    // 0 held with every device, 1 the game's own with every device, 2 held
+    // while the keyboard and mouse were used last and the mouse turns the
+    // camera - a controller then has the game's camera.
+    int cam_auto_rotate = 2;
+    // How fast the follow camera catches up with the character: 1 the game's
+    // own, 2 twice, 4 four times (engine/frame_rate_step.h g_camera_chase).
+    int cam_chase = 1;
     bool draw_cursor = true;    // the host draws its own pointer
     // What the game's own button prompts show: 0 follows whether a pad is
     // plugged in, 1 always the bound key, 2 always the pad's glyph
