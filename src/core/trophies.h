@@ -23,7 +23,7 @@ enum class TrophyGrade : std::uint8_t { Platinum = 1, Gold = 2, Silver = 3, Bron
 struct TrophyDef {
     int id;
     TrophyGrade grade;
-    bool hidden;  // its name and description kept from the list until it unlocks
+    bool hidden;  // the PS4's hidden flag (the game's trophy details); the launcher's list shows them all
     bool dlc;     // The Old Hunters: not counted toward the platinum
     const char* name;
     const char* description;

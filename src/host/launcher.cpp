@@ -236,7 +236,9 @@ void dim_text(const std::string& s, ImU32 col = launcher_ui::kTextDim, bool smal
 bool g_trophy_shot = false;
 
 // The Game page's trophies (core/trophies.h): the count, each grade's, the list
-// (hidden ones as such until unlocked), and Reset Trophies behind a confirm.
+// (every trophy's name and how to get it, the PS4's hidden ones too: a player
+// cannot work towards a trophy whose name says nothing), and Reset Trophies
+// behind a confirm.
 void trophy_card(float w, const std::string& data_dir) {
     const float scale = ui::scale();
     trophies_set_data_dir(data_dir);
@@ -280,9 +282,8 @@ void trophy_card(float w, const std::string& data_dir) {
             dl->AddQuadFilled(ImVec2(c0.x, c0.y - r), ImVec2(c0.x + r * 0.75f, c0.y), ImVec2(c0.x, c0.y + r), ImVec2(c0.x - r * 0.75f, c0.y), col);
             ImGui::Dummy(ImVec2(2 * r + 6 * scale, lh));
             ImGui::SameLine();
-            const bool masked = t.def->hidden && !t.unlocked;
             ImGui::PushStyleColor(ImGuiCol_Text, t.unlocked ? ui::kText : ui::kTextFaint);
-            ImGui::TextUnformatted(masked ? "Hidden trophy" : t.def->name);
+            ImGui::TextUnformatted(t.def->name);
             ImGui::PopStyleColor();
             if (t.unlocked && t.when > 0) {
                 char date[32];
@@ -302,7 +303,7 @@ void trophy_card(float w, const std::string& data_dir) {
             ImGui::Indent(2 * r + 6 * scale + ImGui::GetStyle().ItemSpacing.x);
             ImGui::PushStyleColor(ImGuiCol_Text, ui::kTextDim);
             ImGui::PushTextWrapPos(0.0f);
-            ImGui::TextUnformatted(masked ? "Its details show once it is unlocked." : t.def->description);
+            ImGui::TextUnformatted(t.def->description);
             ImGui::PopTextWrapPos();
             ImGui::PopStyleColor();
             ImGui::Unindent(2 * r + 6 * scale + ImGui::GetStyle().ItemSpacing.x);
