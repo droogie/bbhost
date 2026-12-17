@@ -28682,6 +28682,7 @@ static bool draw_impl(const GpuDraw& d) {
             };
             static std::mutex mu;
             static std::unordered_map<std::string, Group> groups;
+            static std::unordered_map<std::string, std::uint64_t> passes;  // by what is bound alone
             static std::uint64_t total = 0, since = 0;
             char key[160];
             int targets = 0;
@@ -28698,6 +28699,13 @@ static bool draw_impl(const GpuDraw& d) {
             ++grp.draws;
             grp.scissors.insert(scissor);
             ++total;
+            {
+                char pass[96];
+                std::snprintf(pass, sizeof(pass), "targets=%d%s rt0=%ux%u%s depth=%ux%u%s", targets, s.depth ? "+depth" : "",
+                              s.color[0] ? s.color[0]->width : 0u, s.color[0] ? s.color[0]->height : 0u, s.blend[0] ? " blend" : "",
+                              s.depth ? s.depth->width : 0u, s.depth ? s.depth->height : 0u, d.index_count <= 6 ? " (6 vertices or fewer)" : "");
+                ++passes[pass];
+            }
             if (!since) since = flip;
             if (flip >= since + 600) {
                 const double frames = static_cast<double>(flip - since);
@@ -28709,6 +28717,11 @@ static bool draw_impl(const GpuDraw& d) {
                 for (std::size_t k = 0; k < order.size() && k < 40; ++k)
                     host_log("  census %6.1f  %4zu sc  %s", static_cast<double>(order[k].second->draws) / frames, order[k].second->scissors.size(),
                              order[k].first.c_str());
+                std::vector<std::pair<std::string, std::uint64_t>> by_pass(passes.begin(), passes.end());
+                std::sort(by_pass.begin(), by_pass.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+                for (std::size_t k = 0; k < by_pass.size() && k < 24; ++k)
+                    host_log("  census pass %7.1f  %s", static_cast<double>(by_pass[k].second) / frames, by_pass[k].first.c_str());
+                passes.clear();
                 groups.clear();
                 total = 0;
                 since = flip;
