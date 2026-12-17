@@ -283,6 +283,8 @@ const bool g_present_on_arrival = [] {
 //   travel <return point> lamp travel (BBHOST_TEST_WARP=1): world_lamp_warp_queue
 //   trophy <id>           a trophy unlocked as the game's unlock call does (its card shown)
 //   flag <id> [0|1]       an event flag set (1, the default) or cleared (BBHOST_TEST_WARP=1)
+//   camera [<note>]       the follow camera's place, yaw (as a thing's) and pitch logged:
+//                         how far a `tap` of a stick turned it
 //   exit                  end the run as BBHOST_EXIT_SECONDS does (the exit
 //                         reports, then the caches saved): a harness's tour is done
 //   quit                  close the window as the game's Quit Game does (the
@@ -442,6 +444,19 @@ void test_requests(std::uint64_t display_va, std::uint64_t count) {
             // Keys typed from a script (host/window.h host_test_keys_play).
             const bool ok = host_test_keys_play(arg.c_str());
             host_log("test: keys %s at flip %llu%s", arg.c_str(), static_cast<unsigned long long>(count), ok ? "" : ": no key in it");
+        } else if (verb == "camera") {
+            // Where the follow camera is and which way it looks: its yaw as a
+            // thing's (facing (-sin y, -cos y)) and its pitch, in degrees.
+            float pos[3], focus[3];
+            if (world_camera(pos, focus)) {
+                const float dx = focus[0] - pos[0], dy = focus[1] - pos[1], dz = focus[2] - pos[2];
+                const float yaw = std::atan2(-dx, -dz) * 57.29578f;
+                const float pitch = std::atan2(dy, std::sqrt(dx * dx + dz * dz)) * 57.29578f;
+                host_log("test: camera at (%.2f, %.2f, %.2f), yaw %.1f, pitch %.1f at flip %llu%s%s", pos[0], pos[1], pos[2], yaw, pitch,
+                         static_cast<unsigned long long>(count), arg.empty() ? "" : ": ", arg.c_str());
+            } else {
+                host_log("test: camera at flip %llu: no world camera", static_cast<unsigned long long>(count));
+            }
         } else if (verb == "zoom" && (arg == "in" || arg == "out" || arg == "reset")) {
             // The camera zoom's presses, as the wheel and the middle button make them.
             const int n = arg2.empty() ? 1 : std::atoi(arg2.c_str());
