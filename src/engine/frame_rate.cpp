@@ -774,20 +774,31 @@ static_assert(dt_loads_apart(), "a redirected constant is not also rewritten in 
 constexpr Site kClothSitesSquared[] = {
 #include "engine/ninety_fps_sites.inc"
 };
-// The default since v0.2.38: each constraint's stiffness s becomes
-// s / (A + B s) (engine/cloth_exact_sites.inc), fitted (within 3% at the
-// default) to f = (1 - (1 - c s)^r) / c, r = 60 dt: over the 1 / r passes of
-// one 60 fps frame the cloth settles as far as one pass at s did at 60. c is
-// the share of its stiffness one pass achieves at 60 while hundreds of links
-// pull against each other: the slack a pass leaves is part of how the cloth
-// looks at 60, and more passes a second took it away - d64ccefc and c8ce1903
-// (c = 1, every link alone; a rigid one rigid at every rate) still left capes
-// stiffer the higher the rate (Kyo: "the higher you go the stiffer it
-// looks"). The cloth's damping, (1 - d)^dt (0xb6fef4), and its integrator,
-// dt^2 (0xb73f84), already follow the frame's time. c is 0.7, or
-// BBHOST_CLOTH_SLACK=0.05-1 (1: c8ce1903's). The 90 FPS++ caves' (60 dt)^2 x s
-// (BBHOST_CLOTH_STIFFNESS=squared) took a rigid link to a quarter at 120 (limp
-// coats and capes); at the default it keeps 0.65 at 120, 0.43 at 200.
+// The default since v0.2.38. The hcl solver calls every constraint set with
+// one strength, a constant 1.0 (0xb746d9: vmovss xmm0, [0x4bb35d0]), which
+// each set multiplies into its own links' stiffnesses: the six link caves
+// (engine/cloth_exact_sites.inc) turn that 1.0 into s / (A + B s) at s = 1,
+// a multiplier m on every link (each link's stiffness times that strength,
+// 0xb4224b), three more give the non-MX link solvers the same m - left out
+// of the 90 FPS++ list, they scaled nothing, so a cape whose links are
+// standard ones stayed as stiff above 60 as it was - and two scale the volume
+// constraints' strength by v. Volume constraints are shape matching: each pass
+// pulls the cloth toward its modelled shape - a cape's flared cone - by the
+// set's strength, so at 200 fps, 3.3 passes for every one at 60, nothing
+// scaling them, the cape stood out in that cone however its links were set
+// (Kyo's shots at 193 and 207 fps; headless at a real 60 it hangs, at 185
+// frames a second with the game's step still 1/60 it flares, and slack 0.35
+// and 1 flared alike). d64ccefc's and c8ce1903's formulas give 1 at s = 1:
+// they changed nothing. v = 60 dt, a pull the 1 / (60 dt) passes of a 60 fps
+// frame add up to as one did at 60 (exact for a small strength). m = r^2,
+// r = 60 dt: each pass gravity moves a particle g dt^2 and a link pulls it
+// back by its stiffness times the stretch, so the cloth settles where the
+// stretch is g dt^2 / stiffness - the sag at 60 needs the stiffness times r^2
+// (headless at about 200 fps: 0.37 and 0.25 still flared, r^2 hangs as at 60,
+// 0.02 limp). BBHOST_CLOTH_POWER=1-3 tunes the exponent (2). The cloth's
+// damping, (1 - d)^dt (0xb6fef4), and its integrator, dt^2 (0xb73f84),
+// already follow the frame's time. BBHOST_CLOTH_STIFFNESS=squared: the 90
+// FPS++ caves, (60 dt)^2 on the links alone (a quarter at 120: limp).
 constexpr Site kClothSites[] = {
 #include "engine/cloth_exact_sites.inc"
 };
@@ -799,25 +810,25 @@ template <class F>
 decltype(auto) with_cloth_sites(F&& f) {
     return g_cloth_squared ? f(kClothSitesSquared) : f(kClothSites);
 }
-const float g_cloth_slack = [] {
-    const char* e = std::getenv("BBHOST_CLOTH_SLACK");
-    const float c = e && *e ? std::strtof(e, nullptr) : 0.7f;
-    return c >= 0.05f && c <= 1.0f ? c : 0.7f;
+const float g_cloth_power = [] {
+    const char* e = std::getenv("BBHOST_CLOTH_POWER");
+    const float p = e && *e ? std::strtof(e, nullptr) : 2.0f;
+    return p >= 1.0f && p <= 3.0f ? p : 2.0f;
 }();
-// The two floats the caves read at kClothScalars for r = 60 dt (at most 1):
-// the exact form's A and B (lanes 2-3 copies) - A = 1 / r, f's slope at 0,
-// and A + B = 1 / f(1), so the fit is exact at both ends and s at 60 (B = 0);
-// the squared form's r^2 x 4.
+// The floats the caves read at kClothScalars for r = 60 dt (at most 1): the
+// MX link caves' A and B, 1 / m and 0 - their s is the solver's 1.0, so they
+// give the links' multiplier m - then the volume caves' v = r, and
+// m itself for the three non-MX link caves; the squared form's r^2 x 4.
 void cloth_scalars(float r, float out[4]) {
     if (g_cloth_squared) {
         for (int k = 0; k < 4; ++k) out[k] = r * r;
     } else {
         r = std::clamp(r, 0.05f, 1.0f);
-        const float c = g_cloth_slack;
-        const float rigid = (1.0f - std::pow(1.0f - c, r)) / c;  // f(1); 1 at c = 1
-        const float a = 1.0f / r;
-        out[0] = out[2] = a;
-        out[1] = out[3] = 1.0f / rigid - a;
+        const float m = std::pow(r, g_cloth_power);  // the links' multiplier
+        out[0] = 1.0f / m;
+        out[1] = 0.0f;
+        out[2] = r;
+        out[3] = m;
     }
 }
 
@@ -1891,11 +1902,11 @@ void each_frame(const SprjFlipper* f) {
         if (now - last >= std::chrono::seconds(1)) {
             last = now;
             host_log("frame rate: frame %.2f ms (%.0f fps, %.0f measured over 16), momentum kept %.5f, sprint test x%.1f, "
-                     "cloth r %.3f (%s, slack %.2f)",
+                     "cloth r %.3f (%s, power %.2f)",
                      static_cast<double>(dt) * 1000.0, fps, static_cast<double>(f->calculated_fps),
                      static_cast<double>(rated_value(Kind::Keep, 0.95f, fps)),
                      static_cast<double>(rated_value(Kind::Rate, 30.0f, fps)),
-                     static_cast<double>(g_cloth_va ? cloth : 1.0f), g_cloth_squared ? "squared" : "exact", static_cast<double>(g_cloth_slack));
+                     static_cast<double>(g_cloth_va ? cloth : 1.0f), g_cloth_squared ? "squared" : "exact", static_cast<double>(g_cloth_power));
         }
     }
 }
