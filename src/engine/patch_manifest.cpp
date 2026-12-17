@@ -540,7 +540,7 @@ Manifest scene_rgba8_manifest() {
     return m;
 }
 
-// all-languages, Every text language (always on): the game's text languages
+// all-languages, Every language (always on): the game's text languages
 // are CSLocalize's, and which of them a disc offers is its region's - the
 // region the game makes of param.sfo's USER_DEFINED_PARAM_1 (the US disc's
 // Americas: English (US), French, Spanish (Latin America), Portuguese
@@ -560,13 +560,14 @@ Manifest scene_rgba8_manifest() {
 // the game region 5, took online play with it. That patch file is retired
 // (retired_file). A save with no pick of its own follows the system language,
 // which the region's console answers (hle/system.cpp), so a European disc
-// still starts in English (UK).
+// still starts in English (UK). The voice languages are the same table's
+// neighbour, below.
 Manifest all_languages_manifest() {
     Manifest m;
     m.name = "all-languages";
-    m.title = "Every text language";
+    m.title = "Every language";
     m.eboot = kEboot109Sha256;
-    m.description = "System > Language lists all 21 of the game's text languages, whatever the disc's region";
+    m.description = "System > Language lists all 21 of the game's text languages and all 8 of its voice languages, whatever the disc's region";
     m.order = 12;
     auto site = [&](const char* id, std::uint64_t at, std::vector<std::uint8_t> expect, std::vector<std::uint8_t> bytes) {
         m.sites.push_back(Site{id, at, std::move(expect), std::move(bytes), true, {}});
@@ -588,6 +589,48 @@ Manifest all_languages_manifest() {
     site("region4-list", 0x023b9773, {0x0d, 0xd1, 0x77, 0x02}, {0x79, 0xd1, 0x77, 0x02});
     site("region4-count", 0x023b9784, {0x01, 0x00, 0x00, 0x00}, {0x15, 0x00, 0x00, 0x00});
     site("region4-remap", 0x023b978b, {0x01, 0xd1, 0x77, 0x02}, {0xc1, 0xd1, 0x77, 0x02});
+
+    // Every voice language: System > Language > Voice is CSLocalize's too, a
+    // second table, built at 0x23b9c20 next to the text one, at 0x59995e0:
+    // 40 bytes a region - the list (+0, its count +8), what the player's pick
+    // becomes there (+0x10), what the system language becomes while there is
+    // no pick (+0x18) and the last resort (+0x20). The voices are eight of
+    // the text languages - Japanese, English, French, Italian, German,
+    // Spanish, Spanish (Latin America), Portuguese (Brazil) - and every disc
+    // carries all eight (sound/*_jaj.fsb ... *_ptb.fsb, and the eight in each
+    // sound project's LANG chunk); a bank is named by the first three letters
+    // of the language's code (sub_23b7810: sprj_main_jaj). Region 5 lists the
+    // eight and keeps each; the US disc's list is English, French, Spanish
+    // (Latin America) and Portuguese (Brazil), Europe's English, French,
+    // Italian, German and Spanish, Japan's and Asia's English alone. Region 7
+    // is a Japanese disc's when its edition is 1 (sub_23b97e0), which
+    // old-hunters makes it: English and Japanese. Region 6 is never picked.
+    //
+    // Each takes region 5's list (0x4b34b50), count (8) and pick mapping
+    // (0x4b36ba0), its last resort left as it was. In regions 0 to 4 one lea
+    // fills both mappings, so the system language's follows: the console
+    // language hle/system.cpp answers for those discs (English) still becomes
+    // English, and BBHOST_SYSTEM_LANG's now becomes its own voice where there
+    // is one. Region 7's system-language mapping (all English) is left, so a
+    // Japanese disc starts in English, as on the console.
+    site("japan-voice-list", 0x023b9c53, {0x4d, 0xcd, 0x77, 0x02}, {0xf9, 0xae, 0x77, 0x02});
+    site("japan-voice-count", 0x023b9c64, {0x01, 0x00, 0x00, 0x00}, {0x08, 0x00, 0x00, 0x00});
+    site("japan-voice-remap", 0x023b9c6b, {0x41, 0xcd, 0x77, 0x02}, {0x31, 0xcf, 0x77, 0x02});
+    site("americas-voice-list", 0x023b9c8a, {0x82, 0xcd, 0x77, 0x02}, {0xc2, 0xae, 0x77, 0x02});
+    site("americas-voice-count", 0x023b9c9b, {0x04, 0x00, 0x00, 0x00}, {0x08, 0x00, 0x00, 0x00});
+    site("americas-voice-remap", 0x023b9ca2, {0x7a, 0xcd, 0x77, 0x02}, {0xfa, 0xce, 0x77, 0x02});
+    site("europe-voice-list", 0x023b9cc1, {0xbb, 0xac, 0x77, 0x02}, {0x8b, 0xae, 0x77, 0x02});
+    site("europe-voice-count", 0x023b9cd2, {0x05, 0x00, 0x00, 0x00}, {0x08, 0x00, 0x00, 0x00});
+    site("europe-voice-remap", 0x023b9cd9, {0xa3, 0xcd, 0x77, 0x02}, {0xc3, 0xce, 0x77, 0x02});
+    site("asia-voice-list", 0x023b9cf8, {0xd8, 0xcd, 0x77, 0x02}, {0x54, 0xae, 0x77, 0x02});
+    site("asia-voice-count", 0x023b9d09, {0x01, 0x00, 0x00, 0x00}, {0x08, 0x00, 0x00, 0x00});
+    site("asia-voice-remap", 0x023b9d10, {0xcc, 0xcd, 0x77, 0x02}, {0x8c, 0xce, 0x77, 0x02});
+    site("region4-voice-list", 0x023b9d2f, {0x01, 0xce, 0x77, 0x02}, {0x1d, 0xae, 0x77, 0x02});
+    site("region4-voice-count", 0x023b9d40, {0x01, 0x00, 0x00, 0x00}, {0x08, 0x00, 0x00, 0x00});
+    site("region4-voice-remap", 0x023b9d47, {0xf5, 0xcd, 0x77, 0x02}, {0x55, 0xce, 0x77, 0x02});
+    site("japan-dlc-voice-list", 0x023b9dd4, {0x7c, 0xce, 0x77, 0x02}, {0x78, 0xad, 0x77, 0x02});
+    site("japan-dlc-voice-count", 0x023b9de5, {0x02, 0x00, 0x00, 0x00}, {0x08, 0x00, 0x00, 0x00});
+    site("japan-dlc-voice-remap", 0x023b9dec, {0x70, 0xce, 0x77, 0x02}, {0xb0, 0xcd, 0x77, 0x02});
     return m;
 }
 
