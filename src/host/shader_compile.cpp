@@ -268,12 +268,63 @@ int shader_compile_session() {
 
 // ---- The setup window's side ------------------------------------------------------
 
+namespace {
+// The setup window's GPU list is the first Vulkan instance of a start through
+// it, made before gpu.cpp's layer rules (Overlays, video.obs_capture) are
+// decided, so every implicit layer the PC has installed loaded into it - and
+// OBS's graphics-hook64.dll stayed in the process after the instance went,
+// into the game (a device loss on Kyo's Radeon 8060S, 2026-12-18, OBS not
+// running). The list keeps them all out: the loader's own switch (Vulkan
+// loader 1.3.234+) and the manifests' switches, put back as they were once
+// the instance is made, so the game's instance is decided as before.
+class NoImplicitLayers {
+public:
+    NoImplicitLayers() {
+        for (std::size_t i = 0; i < kVars; ++i) {
+            const char* v = std::getenv(kNames[i][0]);
+            had_[i] = v != nullptr;
+            if (v) old_[i] = v;
+            set(kNames[i][0], kNames[i][1]);
+        }
+    }
+    ~NoImplicitLayers() {
+        for (std::size_t i = 0; i < kVars; ++i) set(kNames[i][0], had_[i] ? old_[i].c_str() : nullptr);
+    }
+    NoImplicitLayers(const NoImplicitLayers&) = delete;
+    NoImplicitLayers& operator=(const NoImplicitLayers&) = delete;
+
+private:
+    static constexpr std::size_t kVars = 6;
+    static constexpr const char* kNames[kVars][2] = {
+        {"VK_LOADER_LAYERS_DISABLE", "~implicit~"},
+        {"DISABLE_VULKAN_OBS_CAPTURE", "1"},
+        {"DISABLE_RTSS_LAYER", "1"},
+        {"DISABLE_VK_LAYER_reshade_1", "1"},
+        {"DISABLE_VK_LAYER_VALVE_steam_overlay_1", "1"},
+        {"DISABLE_VK_LAYER_VALVE_steam_fossilize_1", "1"},
+    };
+    static void set(const char* name, const char* value) {
+#if defined(_WIN32)
+        _putenv_s(name, value ? value : "");
+#else
+        if (value) setenv(name, value, 1);
+        else unsetenv(name);
+#endif
+    }
+    bool had_[kVars] = {};
+    std::string old_[kVars];
+};
+}  // namespace
+
 std::vector<std::string> shader_vulkan_devices() {
     std::vector<std::string> out;
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "bbhost launcher", 1, nullptr, 0, VK_API_VERSION_1_1};
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, 0, nullptr};
     VkInstance inst = VK_NULL_HANDLE;
-    if (vkCreateInstance(&ci, nullptr, &inst) != VK_SUCCESS) return out;
+    {
+        const NoImplicitLayers no_layers;
+        if (vkCreateInstance(&ci, nullptr, &inst) != VK_SUCCESS) return out;
+    }
     std::uint32_t n = 0;
     vkEnumeratePhysicalDevices(inst, &n, nullptr);
     std::vector<VkPhysicalDevice> devs(n);
