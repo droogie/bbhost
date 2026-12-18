@@ -228,7 +228,9 @@ split the same way: no gain to keep.
 ## Tracy: where each thread's time goes
 
 A profiling build: `cmake -S . -B build-test -DBBHOST_TRACY=<Tracy v0.15.0's
-source tree>` (never a release). The Tracy client is built in, on demand -
+source tree>` (never a release: without the option every zone macro and
+Tracy call is compiled out, and a configure with both `BBHOST_RELEASE=ON` and
+`BBHOST_TRACY` set stops with an error). The Tracy client is built in, on demand -
 nothing is kept until a viewer or `tracy-capture` connects - and the zones of
 `core/profile.h` are on: each busy thread's loop with its waits and spins
 apart from its work (`cp: job`, `cp: wait for a job`, `cp: WAIT_REG_MEM`,

@@ -346,6 +346,10 @@ if(BBHOST_TRACY)
 endif()
 
 option(BBHOST_RELEASE "build a release: updates are checked for by default" OFF)
+# A release never carries Tracy's client: a cache left from a profiling build stops the configure here.
+if(BBHOST_RELEASE AND BBHOST_TRACY)
+  message(FATAL_ERROR "BBHOST_TRACY is a profiling build's, never a release's: configure with -DBBHOST_TRACY= (empty)")
+endif()
 if(BBHOST_RELEASE)
   target_compile_definitions(bbhost PRIVATE BBHOST_RELEASE_BUILD=1)
 endif()
