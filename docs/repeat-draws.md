@@ -1,20 +1,14 @@
-# A draw that repeats the draw before's state: the design, measured
+# A draw that repeats the draw before's state: built, measured, dropped
 
-Nothing here is built yet but the census that measured it
-(`BBHOST_DRAW_CENSUS=3`). This page is the plan for a fast path in
-`draw_impl` (`src/host/render.cpp`): a draw whose programs, state objects,
-targets, descriptor layouts, views and samplers are those of a draw just
-before it takes what those decided - the pipeline key, the pipeline, the
-views and samplers - instead of working them out again. What a draw's own
-data decides (its vertex and index buffers, constant buffers, user data, the
-counts) is worked out as today.
-
-It is the next step after the run batching (`BBHOST_RUN_BATCH`,
-[list-resolve.md](list-resolve.md)), which already has a run's draws share
-their targets' lookups, and it is built the same way: a reuse taken only when
-nothing that could change the answer has happened since, the same inputs by
-comparison, and a compare mode that works every answer out as before and
-counts where the reused one would have differed.
+A fast path in `draw_impl` (`src/host/render.cpp`) was built and measured on
+2026-12-18 and is not in the code: a draw whose GX records repeated the draw
+before's took the answers that draw left - its key stages and its images'
+prefetch - instead of working them out again. It was right everywhere it was
+checked and saved nothing: the draws that repeat are the ones whose answers
+were cheap already. This page keeps how often draws repeat
+(`BBHOST_DRAW_CENSUS=3`, still in the code), what was built, how it was
+checked and why it did not pay, so that it is not built again unless what it
+rests on changes.
 
 ## Measured (2026-12-18)
 
@@ -54,7 +48,91 @@ still (`=2`: the cascades' matrices differ at every flip, the cascades fitted
 to the view). Across draws within a flip they are: 105 of 282 shadow draws a
 flip follow a draw of the same mesh.
 
-## What it would save
+## What was built
+
+`draw_impl` kept, on the command processor's thread, what its thread-local
+answers had been made from (`BBHOST_DRAW_REPEAT`, on by default in the build
+measured):
+
+1. **Key stages.** At the key, a draw whose translations (`paths_for`'s) were
+   the draw before's and whose records were byte for byte its records - each
+   stage's `desc_fp` and descriptor count, the texture, sampler and
+   default-sampler slot bits, each set texture slot's 32-byte record and view
+   id, each sampler slot's 32-byte record, compared with `memcmp` - left
+   `key_stages` and the list of shapes the key hashes as the draw before left
+   them, without calling `resolve_key_stage`. The pipeline key itself
+   (`pipeline_key` reads the draw's state), the per-flip salts and the lookup
+   were still made at every draw.
+2. **Images.** A draw that took the key stages and looked up the same
+   pipeline left `stage_images` as the draw before left them, without calling
+   `prefetch_stage_images`, its samplers put back as the prefetch made them
+   (the mip bias, anisotropy, the look and the stretch adjust them in place).
+
+Either was taken only when:
+
+- the draw was in order on the command processor (no run part, no stage
+  4b.1b list draw), GX-native with records, not tessellated, no geometry
+  shader;
+- every image and sampler binding of both stages came from the records (none
+  read through user data, which can point at memory that changed);
+- the same recording and run, and nobody else had taken the renderer's lock
+  since the draw before (`mu_taken`, as `run_targets` asks);
+- the same view epoch (any view or image let go), binding-plan generation,
+  target generation and HTILE generation;
+- for the images: no GX writes waiting to be drained (they make a surface
+  refresh again within its recording), no copy elision decided at the draw,
+  and none of its images the destination of a copy left unmade
+  (`BBHOST_COPY_ELIDE` binds the copy's source until it is made); the
+  upscaler's swap of the scene's picture forgot them.
+
+`=compare` resolved every draw as before and checked the remembered answers
+wherever they would have been taken: the key stages, the shapes, each image's
+words, view, dimensions, slot and base, the samplers.
+
+### Checked
+
+0 differing, in each of:
+
+- Central Yharnam standing and walking (~3.5 million draws checked);
+- lamp travels to the Hunter's Dream, Cathedral Ward and the Forbidden Woods;
+- four travels to the Central Yharnam lamp, the area reloaded each time (its
+  textures let go and made again: the view epoch refused every answer from
+  before);
+- three reloads and Cathedral Ward again with the copy rule narrowed.
+
+Standing in Central Yharnam ~29% of draws took the key stages and ~28% the
+images too. The first build refused the images while any copy was left
+unmade anywhere: after a lamp travel a copy stays pending through part of
+every frame, and 59 of the 72 draws a frame that took their key stages took
+no images. Refused only where one of the draw's own images was the copy's
+destination, 50 of 72 took them, and in Cathedral Ward ~95 of 113 against
+none.
+
+### Why it was dropped
+
+Alternating runs at Central Yharnam on the Radeon 8060S, headless 1080p,
+on against `BBHOST_DRAW_REPEAT=0`:
+
+- Uncapped, three pairs: 121.1 / 125.3 / 116.8 fps on, 127.3 / 117.8 / 122.2
+  off - the runs' drift (~5 fps), and no difference under it.
+- At a 60 cap, two pairs: the command processor 49.1% and 41.2% of a core on,
+  50.8% and 44.5% off - with a 7-point move between pairs of the same
+  setting, within that too.
+- `BBHOST_GX_COST=1` at a 60 cap, the sections themselves, ns a draw over all
+  draws, three reports each: the pipeline key 243-258 on, 226-235 off; the
+  lookup 88-89 against 81-83; the prefetch 222-236 against 221-227.
+
+The key got dearer: the ~70% of draws that took nothing still asked, and kept
+their records for the next draw. The prefetch got no cheaper: a draw that
+repeats the draw before finds its views and samplers in memos the draw before
+has just warmed, so what it skipped was the cheap case of a section whose
+average is made by the draws that change. A reuse of the pipeline key and
+lookup too (the design's) would meet the same: `gfx_lookup`'s memo and the
+binding plans answer a repeated draw in a few compares already. What would
+pay is less work for the draws that change, not a path around the ones that
+do not.
+
+## The design: what it was estimated to save
 
 On a matched draw, ~550-750 ns of ~4,000: the program and fetch lookups
 (~100-150 of the 420), the key (~250 of 299: the per-flip parts below still
@@ -77,7 +155,7 @@ fetch lookups and - where the views' dimensions and sampler modes are the
 same - their key and pipeline could be reused too, with only the prefetch
 done again. `=3` would need to count how often the key then matches.
 
-## The fast path
+## The design
 
 In `draw_impl`, in order only at first (no run part, no stage 4b.1b list
 draw: `part` and `t_run_draw->list` keep today's path), for a GX-native draw
@@ -120,7 +198,7 @@ draw (`t_elide_bound_n`), not one of Native+'s passes:
 A ring of eight remembered draws, by fingerprint, as the stage-set cache's
 eight ways (`stage_set_matches`), takes the 11% the draw before misses.
 
-## Proving it
+## The design: proving it
 
 - `BBHOST_DRAW_REPEAT=compare`: the whole path as today on every draw, and on
   a draw that would have taken one, the remembered `key`, `pl`, `vs_cp`,
@@ -135,7 +213,7 @@ eight ways (`stage_set_matches`), takes the 11% the draw before misses.
   processor's CPU), as the packed records were measured.
 - `BBHOST_DRAW_REPEAT=0` turns it off.
 
-## Risks
+## The design: risks
 
 - **A side effect skipped with its section.** The sections reused here make
   calls whose effect is not their result (the steps above name them). Each
