@@ -45,6 +45,7 @@
 // to bb-submit (R4).
 
 #include "host/gpu_internal.h"
+#include "core/profile.h"
 #include "host/gpu_markers.h"
 #include "host/gxvk_lists.h"
 #include "host/list_resolve.h"
@@ -1055,20 +1056,25 @@ void recorder_thread() {
             // batches.
             const int spin = g_rest.load(std::memory_order_relaxed) ? recorder_rest::kRestSpin : spin_working;
             const std::uint64_t t0 = host_clock_monotonic_ns();
-            for (int i = 0; i < spin && published == done; ++i) {
-                cpu_relax();
-                published = g_published.load(std::memory_order_acquire);
+            {
+                BB_ZONE("record: spin");
+                for (int i = 0; i < spin && published == done; ++i) {
+                    cpu_relax();
+                    published = g_published.load(std::memory_order_acquire);
+                }
             }
             add_relaxed(g_spin_ns, host_clock_monotonic_ns() - t0);
             if (published == done) {
                 add_relaxed(g_sleeps, 1);
                 g_sleeping.store(true, std::memory_order_seq_cst);
+                BB_ZONE("record: sleep");
                 published_sleep(done);
                 g_sleeping.store(false, std::memory_order_relaxed);
                 continue;
             }
         }
         const std::uint64_t t1 = host_clock_monotonic_ns();
+        BB_ZONE("record: replay");
         while (done < published) {
             replay_block(g_blocks[done % kBlocks]);
             g_last_block.store(done, std::memory_order_relaxed);

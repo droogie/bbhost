@@ -328,6 +328,23 @@ target_include_directories(bb_plugin_debug_menu PRIVATE ${CMAKE_BINARY_DIR}/gen)
 target_link_libraries(bbhost PRIVATE atrac9 monocypher)
 # A release build (the release workflow) looks for updates by default; one
 # built from source only when update.check says so.
+# BBHOST_TRACY=<Tracy's source tree, v0.15.0>: a profiling build - the Tracy
+# profiler's client built in and the zones of core/profile.h on (each busy
+# thread's loop, its waits and spins apart from its work, the draws, the timed
+# driver calls, a frame mark at each flip). Never a release. Read with Tracy's
+# own tools of the same version (tracy-capture, tracy-profiler,
+# tracy-csvexport); docs/performance.md, "Tracy".
+set(BBHOST_TRACY "" CACHE PATH "Tracy's source tree: a profiling build with its zones on")
+if(BBHOST_TRACY)
+  target_sources(bbhost PRIVATE ${BBHOST_TRACY}/public/TracyClient.cpp)
+  target_include_directories(bbhost PRIVATE ${BBHOST_TRACY}/public)
+  # On demand: nothing is kept until tracy-capture or the profiler connects, so a capture is the window it is started for.
+  target_compile_definitions(bbhost PRIVATE BBHOST_TRACY=1 TRACY_ENABLE TRACY_ON_DEMAND TRACY_NO_FRAME_IMAGE)
+  if(WIN32)
+    target_link_libraries(bbhost PRIVATE ws2_32 dbghelp)
+  endif()
+endif()
+
 option(BBHOST_RELEASE "build a release: updates are checked for by default" OFF)
 if(BBHOST_RELEASE)
   target_compile_definitions(bbhost PRIVATE BBHOST_RELEASE_BUILD=1)

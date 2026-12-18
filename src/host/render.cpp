@@ -4,6 +4,7 @@
 // translator (the vertex shader with its fetch shader inlined); index buffers
 // come straight from the imported guest memory.
 #include "core/image_file.h"
+#include "core/profile.h"
 #include "core/portable.h"
 #include "core/host_clock.h"
 #include "engine/gx_resources.h"
@@ -22937,6 +22938,7 @@ static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
 }
 
 bool host_gpu_draw(const GpuDraw& d) {
+    BB_ZONE("draw");
     // Copy elision's compare: the canaries of the targets the draw was proven to write whole, counted once it is
     // recorded (its packet handed over) - before a run's parts follow it.
     struct CanaryAfter {

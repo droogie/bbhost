@@ -1,6 +1,7 @@
 // Resolving draws where their command lists are finished: the run census
 // (host/list_resolve.h).
 #include "host/list_resolve.h"
+#include "core/profile.h"
 
 #include "core/futex.h"
 #include "core/host_clock.h"
@@ -592,6 +593,7 @@ void worker(int i, u64 seen) {
     for (;;) {
         u64 f = g_pool.fork.load(std::memory_order_acquire);
         if (f == seen) {
+            BB_ZONE("run: spin and sleep");
             const std::int64_t until = now_ns() + g_commit_spin_ns;
             for (int k = 0; f == seen; ++k) {
                 cpu_pause();
@@ -611,7 +613,10 @@ void worker(int i, u64 seen) {
         if (static_cast<u64>(i) >= (f & kForkNeedMask)) continue;
         // Its part of the run (part i + 1: the command processor takes part 0);
         // none in the pricing step, which wakes every worker.
-        if (g_pool.fn) g_pool.fn(g_pool.job, i + 1);
+        if (g_pool.fn) {
+            BB_ZONE("run: part");
+            g_pool.fn(g_pool.job, i + 1);
+        }
         g_pool.joined.fetch_add(1, std::memory_order_release);
     }
 }

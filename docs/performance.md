@@ -224,3 +224,50 @@ Tried the same day and left out: the game's main loop and GXRenderThread at
 above-normal priority, as the GPU feeders run. Two alternating pairs gave
 114.8 / 118.1 fps raised against 120.5 / 114.1 at normal, the long frames
 split the same way: no gain to keep.
+
+## Tracy: where each thread's time goes
+
+A profiling build: `cmake -S . -B build-test -DBBHOST_TRACY=<Tracy v0.15.0's
+source tree>` (never a release). The Tracy client is built in, on demand -
+nothing is kept until a viewer or `tracy-capture` connects - and the zones of
+`core/profile.h` are on: each busy thread's loop with its waits and spins
+apart from its work (`cp: job`, `cp: wait for a job`, `cp: WAIT_REG_MEM`,
+`record: spin`, `record: sleep`, `record: replay`, `run: part`, `run: spin
+and sleep`), every draw and dispatch, every timed driver call (named as the
+log names them: `vkQueueSubmit`, `vkWaitSemaphores`...), the renderer lock
+when it has to wait, every futex sleep (`wait: futex`), the frame limiter's
+wait, and a frame mark at each flip. Thread names are bbhost's.
+
+Capture with Tracy's own tools of the same version (Windows: the release's
+`tracy-capture.exe`, `tracy-csvexport.exe`, `tracy-profiler.exe`):
+
+    tracy-capture -o run.tracy -f -s 20 -a 127.0.0.1    (20 s, the game running)
+    tracy-csvexport run.tracy                           (each zone's total, count, mean)
+    tracy-csvexport -e run.tracy                        (self time: a zone less the zones inside it)
+    tracy-csvexport -u -f "record: spin" run.tracy      (each event, with its thread)
+
+A zone's total over the capture's length is its share of a core.
+`tools/thread_cpu_win.py <pid|exe> [secs]` gives each thread's CPU over the
+same window (any build, no admin).
+
+What it said at Central Yharnam, uncapped (1080p, Radeon 8060S, 16 cores,
+119 fps, 403% of a core in all):
+
+- `bb-cp0`: 99.7% of a core in jobs, never waiting for one; 77.5% of a core
+  inside draws (about 1,770 a flip at 3.7 us each), 21.5% the packets
+  around them. The command processor is the limit uncapped.
+- `bb-record`: 100% CPU, of which 86% is `record: spin` - waiting for
+  `bb-cp0`'s next draw (210,000 spins a second, 4 us each) - and 12.6% the
+  replay itself. The thread meter's 100% is a spin, not work.
+- The parallel run commit (`BBHOST_RUN_COMMIT_ARENA=1` with the upload heap
+  in place, the default): half the draws move to `bb-run0..2` (`run: part`
+  56% of a core), `bb-cp0`'s draws fall to 48% of a core, but its own time
+  outside them rises from 21.5% to 50.6% (the fork, the join, the parts'
+  order) and it stays 98% busy: 118 fps against 119, 501% of a core
+  against 403%. That is why it stays off under the upload heap.
+- lapothecary's port at the same place (thread meter only): 124 fps, 457% of
+  a core in all - no thread above 50% but its present thread (89%); its
+  command processor 38%, draw recorder 38%, resolver 30%, Vulkan recorder
+  25%. The total is not far from bbhost's: the difference is that bbhost
+  puts the draws on one thread and lets the recorder spin beside it.
+

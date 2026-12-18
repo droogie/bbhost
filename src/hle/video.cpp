@@ -1,4 +1,5 @@
 #include "hle/equeue.h"
+#include "core/profile.h"
 #include "core/host_clock.h"
 #include "host/pace_trace.h"
 #include "hle/flip_pacing.h"
@@ -208,6 +209,7 @@ void post_flip_event(VideoPort& p) {
 }
 
 void finish_flip_locked(VideoPort& p, int buffer, std::int64_t arg) {
+    BB_FRAME();  // (a profiling build: core/profile.h)
     p.current_buffer = buffer;
     p.flip_arg = arg;
     p.submit_tsc = rdtsc_now();

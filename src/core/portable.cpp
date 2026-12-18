@@ -1,4 +1,5 @@
 #include "core/portable.h"
+#include "core/profile.h"
 #include "log.h"
 
 #include <pthread.h>
@@ -331,6 +332,9 @@ thread_local char t_thread_name[32];  // host_thread_name's
 void host_thread_set_name(const char* name) {
     if (!name || !name[0]) return;
     std::snprintf(t_thread_name, sizeof(t_thread_name), "%s", name);
+#if defined(BBHOST_TRACY)
+    tracy::SetThreadName(name);  // (a profiling build: core/profile.h)
+#endif
 #if defined(_WIN32)
     pthread_setname_np(pthread_self(), name);
 #else

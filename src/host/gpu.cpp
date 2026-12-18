@@ -1,4 +1,5 @@
 #include "core/config.h"
+#include "core/profile.h"
 #include "core/host_clock.h"
 #include "core/paced_file.h"
 #include "core/portable.h"
@@ -10375,6 +10376,7 @@ GpuDispatchClass host_gpu_last_dispatch_class(const char** program) {
 }
 
 bool host_gpu_dispatch(const GpuDispatch& d_in) {
+    BB_ZONE("dispatch");
     t_dispatch_user_reads = 0xffff;
     t_dispatch_class = kDcFailed;
     t_dispatch_name = nullptr;

@@ -59,6 +59,9 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#if defined(BBHOST_TRACY)
+#include <tracy/TracyC.h>
+#endif
 
 namespace slow_calls {
 
@@ -101,6 +104,11 @@ struct Slot;
 // Whether calls are timed: a threshold, and the tooling on (log.h).
 bool on();
 
+#if defined(BBHOST_TRACY)
+// A profiling build's zone for each kind of call (core/profile.h), named as the log names it.
+const ___tracy_source_location_data* tracy_site(Call c);
+#endif
+
 // A timed call: from the constructor to end() or the destructor. `slack_ns`:
 // a wait bounded by a timeout that short - a poll step, which comes back
 // after it with nothing wrong - counts and is logged by its time past it.
@@ -110,9 +118,13 @@ class Scope {
 public:
     explicit Scope(const Site& site, std::uint64_t slack_ns = 0, bool measure = false) noexcept : site_(&site), slack_(slack_ns) {
         begin(measure);
+#if defined(BBHOST_TRACY)
+        tz_ = ___tracy_emit_zone_begin(tracy_site(site.call), 1);
+#endif
     }
     ~Scope() {
         if (t0_) end();
+        tz_end();
     }
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
@@ -129,6 +141,15 @@ public:
 
 private:
     void begin(bool measure) noexcept;
+#if defined(BBHOST_TRACY)
+    void tz_end() noexcept {
+        if (tz_.active) ___tracy_emit_zone_end(tz_);
+        tz_.active = 0;
+    }
+    TracyCZoneCtx tz_{};
+#else
+    void tz_end() noexcept {}
+#endif
 
     const Site* site_;
     std::uint64_t slack_;

@@ -16,6 +16,7 @@
 // flip waiter took it some 2,000 times a second to ask the fences.
 
 #include "core/futex.h"
+#include "core/profile.h"
 
 #include <atomic>
 #include <cstdint>
@@ -26,7 +27,14 @@ class GpuMutex {
 public:
     void lock() {
         if (!profiling()) {
+#if defined(BBHOST_TRACY)
+            if (!m_.try_lock()) {
+                BB_ZONE("wait: the renderer's lock");
+                m_.lock();
+            }
+#else
             m_.lock();
+#endif
             held(__builtin_return_address(0));
             return;
         }

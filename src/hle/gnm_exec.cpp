@@ -4,6 +4,7 @@
 // the PM4 packets and perform exactly those writes; everything else is
 // skipped. Draw/dispatch state is ignored here (the renderer owns it).
 #include "hle/common.h"
+#include "core/profile.h"
 #include "core/portable.h"
 #include "engine/yebis_bind.h"
 #include "engine/frame_rate.h"
@@ -2384,6 +2385,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             }
             break;
         case kWaitRegMem: {
+            BB_ZONE("cp: WAIT_REG_MEM");
             // [0] function[2:0] (0 always,1 <,2 <=,3 ==,4 !=,5 >=,6 >), mem_space[4]; [1] addr_lo / reg;
             // [2] addr_hi; [3] ref; [4] mask; [5] poll interval. The CP blocks here; so do we.
             if (n >= 5 && (b[0] & 0x10)) {
@@ -3254,6 +3256,7 @@ void cp_thread(Queue* q, int id) {
         Job job;
         if (idle_log && q->pushed.load(std::memory_order_acquire) <= taken) ++idle_empty;
         {
+            BB_ZONE("cp: wait for a job");
             std::unique_lock<std::mutex> lk(q->mu);
             if (idle_log && q->jobs.empty()) {
                 const std::uint64_t t0 = host_clock_monotonic_ns();
@@ -3268,6 +3271,7 @@ void cp_thread(Queue* q, int id) {
             q->jobs.pop_front();
         }
         ++taken;
+        BB_ZONE("cp: job");
         // (the duty's command-processor share: the draw pool's rest, host/gxvk_lists.h, or the run commit's, list_resolve::duty_on)
         const std::uint64_t job_t0 = id == 0 && (gxvk_lists::pool() || list_resolve::duty_on()) ? host_clock_monotonic_ns() : 0;
         if (idle_log && id == 0) {

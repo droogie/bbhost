@@ -1,4 +1,5 @@
 #include "guest_abi.h"
+#include "core/profile.h"
 #include "engine/frame_rate.h"
 #include "engine/frame_rate_step.h"
 #include "engine/fg_pace.h"
@@ -1483,6 +1484,7 @@ void sprj_flipper_update(SprjFlipper* f, FlipClock& clock, float target) {
         }
     }
     if (!(no_wait || f->force_no_sleep)) {
+        BB_ZONE("pace: the frame limiter's wait");
         const float target_s = us_to_float(interval_us) / 1000000.0f;
         const std::int64_t prev = static_cast<std::int64_t>(f->previous_frame_microseconds);
         float remaining = target_s - us_to_float(now - prev) / 1000000.0f;
