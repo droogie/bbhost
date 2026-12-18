@@ -310,6 +310,7 @@ void cost() {
 }  // namespace
 
 int main() {
+    g_host_tooling = true;  // the timing runs with Tooling and logging on, off by default since v0.2.38
     host_log_decide(true);
     test_line_names_the_others();
     test_buckets_and_threshold();
