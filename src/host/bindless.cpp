@@ -26,6 +26,7 @@
 // never destroyed (sampler_for caches them), so their slots are permanent.
 // Slot 0 of each array holds a dummy, for a params block a draw left unset.
 #include "host/gpu_internal.h"
+#include "host/nativeplus.h"
 #include "log.h"
 
 #include <cstdlib>
@@ -92,10 +93,23 @@ void write_sampler(std::uint32_t slot, VkSampler sampler) {
 
 }  // namespace
 
+// On by default (BBHOST_BINDLESS=0: a set per draw, as before; =1: on even with Native+ HDR) - but for Native+ HDR,
+// whose replacements of the composite and the chain's passes are built for the stage's own bindings
+// (nativeplus.cpp refuses them bindless), and on a device without descriptor indexing (gpu.cpp falls back). A draw
+// then names its views' and samplers' slots instead of building, hashing and looking up a set of its own: at Central
+// Yharnam uncapped on a Radeon 8060S, 119.5 / 117.8 / 118.1 fps against 106.5 / 110.8 / 114.4 (alternating runs,
+// the command processor the limit), its every run above the per-draw sets' best.
 bool bindless_wanted() {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_BINDLESS");
-        return e && e[0] == '1';
+        if (e && e[0] == '0') return false;
+        if (e && e[0] == '1') return true;
+        if (nativeplus::wanted()) {
+            host_log("gpu: bindless descriptors off - Native+ HDR is on, and its passes are built for a set per draw "
+                     "(BBHOST_BINDLESS=1: bindless all the same, without Native+'s passes)");
+            return false;
+        }
+        return true;
     }();
     return on;
 }

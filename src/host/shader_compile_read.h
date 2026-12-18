@@ -5,6 +5,7 @@
 // (tests/shader_compile_read_test.cpp).
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -51,7 +52,9 @@ inline void shader_compile_take_line(ShaderCompileView& v, const std::string& li
     } else if (rest.rfind("phase ", 0) == 0) {
         v.phase = rest.substr(6);
     } else if (rest.rfind("reason ", 0) == 0) {
-        v.reasons.push_back(rest.substr(7));
+        // Once each: the setup window's second pass (the other descriptor mode) fails the same shaders again.
+        const std::string r = rest.substr(7);
+        if (std::find(v.reasons.begin(), v.reasons.end(), r) == v.reasons.end()) v.reasons.push_back(r);
     } else if (rest.rfind("error ", 0) == 0) {
         v.error = rest.substr(6);
     }

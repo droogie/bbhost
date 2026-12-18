@@ -39,7 +39,7 @@ void shader_compile_set_args(int argc, char** argv);
 // window starts while it stays open (--no-setup), the setup window again
 // (--setup), its output piped to this one when `pipe_stdio`. The SDL_Process,
 // or null with `error` set.
-void* host_start_again(const char* flag, bool pipe_stdio, std::string& error);
+void* host_start_again(const char* flag, bool pipe_stdio, std::string& error, const char* extra = nullptr);
 // The child's run, once the game's folders are known; its exit code.
 // BBHOST_TEST_COMPILE pretends the compile (no GPU) for the self-test below.
 int shader_compile_session();
@@ -124,9 +124,18 @@ public:
 
 private:
     void reader();
+    // One child's run, from its start to its result; `more`: another pass follows a clean end (the view stays
+    // running).
+    void read_one(bool more);
     mutable std::mutex mu_;
     View v_;
-    void* proc_ = nullptr;  // SDL_Process
+    void* proc_ = nullptr;  // SDL_Process (replaced under mu_ between passes)
+    // The passes, each the descriptor mode its child is held to (--compile-bindless=<mode>): bindless and the set
+    // per draw both - the mode these settings play in first, then the other, which Native+ HDR's start plays in -
+    // or one pass with no flag where BBHOST_BINDLESS holds the mode.
+    std::vector<std::string> passes_;
+    std::string label_;  // the pass's words before the child's phase ("" with one pass)
+    bool cancel_asked_ = false;  // under mu_: no further pass, even one not yet started
     std::thread thread_;
     std::string run_;     // the id the child was started with, which its record carries
     std::string record_;  // <data>/bbhost/shader-compile.txt

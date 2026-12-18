@@ -563,6 +563,12 @@ the default, and nothing waits on DXC:
   list's pipelines counted in it and on a line of their own), failures by
   reason and the HLSL counts show as it runs, and it ends when every job has;
   Cancel keeps what is done; the window stays live and Play waits for it.
+  It runs twice, once per descriptor mode, since their translations and
+  pipelines differ (the caches hold both, keyed apart): bindless, the default,
+  and a set per draw, which a start with Native+ HDR on plays in
+  (`src/host/bindless.cpp`). The mode these settings play in goes first, so a
+  Cancel during the second leaves it whole; `BBHOST_BINDLESS` set holds the
+  compile to that one mode.
   When the caches are missing, or were made by another bbhost's translator or
   for another GPU or driver, the window recommends it - on the Shaders tab and
   in a line on the main tab, each with its button and the time it is likely

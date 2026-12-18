@@ -136,9 +136,12 @@ tone mapping, and the HDR goes through. Tested with BBsuite 1.0.7.3:
 
 - A picture rendered smaller than the window is magnified linearly in HDR: FSR
   1 is the SDR presenter's.
-- The bindless descriptor mode (`BBHOST_BINDLESS=1`) keeps the composite and
-  the chain's passes as the game's (logged): their replacements are built for
-  the stage's own bindings.
+- Bindless descriptors, the default otherwise, are off for a start with
+  Native+ HDR on: its replacements of the composite and the chain's passes are
+  built for the stage's own bindings. `BBHOST_BINDLESS=1` forces bindless all
+  the same, and then keeps those passes as the game's (logged). HDR turned on
+  in the menu takes effect at the next start, in the per-draw mode, whose
+  shaders **Compile shaders now** builds too.
 - The HUD over very bright areas (the sun, a lamp) is brighter than UI
   Brightness: over highlights the HUD and the scene blend. RenoDX's mods show
   the same.
