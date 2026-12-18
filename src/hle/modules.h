@@ -238,6 +238,7 @@ const GpuDrawInputs* hle_gx_native_token(std::uint64_t id, const std::uint32_t* 
 void hle_gx_native_release();
 // The command processor's lookahead: a draw token further on in the stream.
 void hle_gx_native_prefetch(std::uint64_t id, bool next);
+void hle_gx_native_prefetch_at(std::uint64_t id, int depth);
 // Whether the draw pool (host/gxvk_lists.h) was given draw token `id`'s draw:
 // false for one stored while it rested (or in the overflow map, which it never
 // reads) - none of its threads reads that slot, and it has no commit, so the

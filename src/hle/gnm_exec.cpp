@@ -1374,8 +1374,8 @@ void census_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n) {
     }
 }
 
-// The next two draw tokens after this packet in the stream, a
-// few packets on: the slot of the second and the records of the first are
+// The next draw tokens after this packet in the stream, a
+// few packets on: the slot of the last and the records of the first are
 // asked for now, so they arrive while this draw is drawn. A draw's slot and
 // records are written on a GX thread and are cold here, and read one line
 // at a time they were most of what a draw cost.
@@ -1386,15 +1386,23 @@ void lookahead_tokens(const std::uint32_t* p) {
         return !(e && e[0] == '0');
     }();
     if (!on) return;
+    // Two tokens deep. BBHOST_TOKEN_PREFETCH_DEPTH=3: three (hle_gx_native_prefetch_at: the slot, then the records'
+    // headers, then the records, a draw apart) - a test: within the runs' noise at Central Yharnam on a Radeon 8060S.
+    static const int depth = [] {
+        const char* e = std::getenv("BBHOST_TOKEN_PREFETCH_DEPTH");
+        return e && e[0] == '3' ? 3 : 2;
+    }();
     const auto* end = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(t_cb_hi));
     int found = 0;
-    for (int packets = 0; packets < 32 && found < 2 && p + 1 < end; ++packets) {
+    for (int packets = 0; packets < 32 && found < depth && p + 1 < end; ++packets) {
         const std::uint32_t hdr = p[0];
         if ((hdr >> 30) != 3) break;
         const std::size_t cnt = ((hdr >> 16) & 0x3fff) + 1;
         if (p + 1 + cnt > end) break;
         if (((hdr >> 8) & 0xff) == kNop && cnt >= 3 && p[1] == kGxNativeMagic) {
-            hle_gx_native_prefetch(p[2] | (static_cast<std::uint64_t>(p[3]) << 32), found == 0);
+            const std::uint64_t id = p[2] | (static_cast<std::uint64_t>(p[3]) << 32);
+            if (depth == 3) hle_gx_native_prefetch_at(id, found);
+            else hle_gx_native_prefetch(id, found == 0);
             ++found;
         }
         p += 1 + cnt;

@@ -8412,6 +8412,33 @@ bool hle_gx_native_fed(std::uint64_t id) {
     return st >= 2 && slot.id == id && slot.fed;
 }
 
+// The command processor's lookahead three tokens deep (hle_gx_native_prefetch_at): each step reads only lines
+// the step before it asked for a draw earlier. Depth 2: the slot's lines. 1: from the slot, the records' headers
+// (the bit masks and counts the records are found by) - or, packed, the records whole. 0: from those headers, the
+// lines of the records the draw will read. At two deep (BBHOST_TOKEN_PREFETCH_DEPTH=2: hle_gx_native_prefetch's
+// `next`) the headers were asked for and read in the same step, and that read stood on lines a GX thread's core had
+// just written: 4-6% of bb-cp0's samples uncapped at Central Yharnam.
+void hle_gx_native_prefetch_at(std::uint64_t id, int depth) {
+    NativeSlot& slot = native_slot(id);
+    if (depth >= 2) {
+        const auto* lines = reinterpret_cast<const char*>(&slot);
+        for (std::size_t off = 0; off < sizeof(NativeSlot); off += 64) __builtin_prefetch(lines + off);
+        return;
+    }
+    if (slot.state.load(std::memory_order_acquire) != 2 || slot.id != id) return;
+    const GxDrawRecords* rec = slot.draw.records.get();
+    if (!rec) return;
+    if (g_packed_records == 1) {
+        if (depth == 1) prefetch_packed(rec, slot.draw.records_bytes);
+        return;
+    }
+    if (depth == 1) {
+        for (const GxStageRecords& s : rec->stage) __builtin_prefetch(&s);
+        return;
+    }
+    prefetch_records(*rec);
+}
+
 void hle_gx_native_prefetch(std::uint64_t id, bool next) {
     NativeSlot& slot = native_slot(id);
     if (!next) {
