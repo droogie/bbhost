@@ -60,7 +60,11 @@
 // mirror of what each holds - and each binding today's path makes of a home is
 // checked against its mirror, a sample of homes read back from the GPU after
 // their copies; twins: stage 4b.3a(i) as it was (the homes as level-2 twins).
-// Off on an integrated GPU (its video memory is the system's) and with small
+// Off on an integrated GPU (its video memory is the system's; one with room is
+// no exception: a Radeon 8060S with a 32 GiB carve-out, the homes and the
+// segments let on, ran Central Yharnam uncapped at 112.3 / 111.3 / 120.2 fps
+// against 114.3 / 119.0 / 123.2 without them, alternating, with more CPU, and
+// at a 60 cap the same) and with small
 // video memory under kSmallHomesFreeMiB free at the start (the pool's ~80 MiB
 // pushed a 4 GB card's images into host memory); elsewhere the pool has a
 // budget (128 MiB, or BBHOST_GXVK_HOMES_BUDGET_MB, which also turns the homes
