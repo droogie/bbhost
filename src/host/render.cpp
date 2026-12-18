@@ -24383,6 +24383,108 @@ bool snapshot_for_display(std::uint64_t display_va, Snapshot& out) {
     return true;
 }
 }  // namespace nativeplus
+// BBHOST_DRAW_CENSUS=3 (draw_impl, after the images' prefetch): how often a draw's state is the draw before's, by
+// fingerprint, and whether what the state decides - the pipeline key, the pipeline, the views and samplers - then
+// matched as well. Each draw's first difference from the draw before is counted by kind, and the fingerprint is looked
+// for among the recording's last eight draws too (a pass alternating two materials). Under g.mu.
+void draw_repeat_census(const GpuDraw& d, const GpuDrawInputs& in, const DrawState& s, const GxStageRecords* const gx_stage[2],
+                        std::uint64_t key, const void* pipeline, const StageImages stage_images[2]) {
+    enum Part { kPrograms, kStateIds, kTargets, kLayouts, kViews, kSamplers, kParts };
+    static const char* const kPartName[kParts] = {"programs", "state objects", "targets", "descriptor layouts", "views", "samplers"};
+    struct Seen {
+        std::uint64_t part[kParts] = {}, all = 0, key = 0, images = 0, serial = ~0ull;
+        const void* pipeline = nullptr;
+    };
+    static Seen last, ring[8];
+    static unsigned ring_at = 0;
+    static std::uint64_t draws = 0, no_records = 0, same = 0, same_ring = 0, same_key = 0, same_pl = 0, same_images = 0;
+    static std::uint64_t first_diff[kParts] = {}, other_serial = 0, since = 0;
+    if (!since) since = hle_video_flip_count();
+    ++draws;
+    const GxDrawObjects* o = d.gx_objects;
+    if (!o || !gx_stage[0]) {
+        ++no_records;
+        last = Seen{};
+        return;
+    }
+    Seen now;
+    now.serial = g.record_serial;
+    {
+        const std::uint64_t p[] = {o->vs_prog_id, o->ps_prog_id, o->il_id, in.program_fp, o->vtx_ud, s.prim, o->shader[1], o->shader[2], o->shader[3]};
+        now.part[kPrograms] = fnv1a(s.hlsl_salt, sizeof(s.hlsl_salt), fnv1a(p, sizeof(p)));
+        const std::uint64_t q[] = {o->blend_id, o->depth_stencil_id, o->raster_id, o->gbuffer ? 1u : 0u, s.gx_blend ? 1u : 0u};
+        now.part[kStateIds] = fnv1a(q, sizeof(q));
+        now.part[kTargets] = fnv1a(s.color, sizeof(s.color), fnv1a(&s.depth, sizeof(s.depth), fnv1a(s.color_mask, sizeof(s.color_mask))));
+    }
+    std::uint64_t layouts = 0, views = 0, samplers = 0;
+    for (int st = 0; st < 2; ++st) {
+        const GxStageRecords* r = gx_stage[st];
+        if (!r) {
+            layouts = fnv1a(&st, sizeof(st), layouts);
+            continue;
+        }
+        const std::uint64_t l[] = {r->desc_fp, r->ndesc, r->mask[0], r->mask[1], r->mask[2], r->obj_tex_set, r->obj_smp_set,
+                                   r->obj_smp_default, r->obj_cb_set, r->has_ctx_block ? 1u : 0u};
+        layouts = fnv1a(l, sizeof(l), layouts);
+        for (std::uint64_t m = r->obj_tex_set; m; m &= m - 1) {
+            const int j = __builtin_ctzll(m);
+            views = r->obj_tex_id[j] ? fnv1a(&r->obj_tex_id[j], 4, views) : fnv1a(r->obj_tex + j * 32, 32, views ^ 1);
+        }
+        for (std::uint32_t m = r->obj_smp_set | r->obj_smp_default; m; m &= m - 1) samplers = fnv1a(r->obj_smp + __builtin_ctz(m) * 32, 32, samplers);
+    }
+    now.part[kLayouts] = layouts;
+    now.part[kViews] = views;
+    now.part[kSamplers] = samplers;
+    now.all = fnv1a(now.part, sizeof(now.part));
+    now.key = key;
+    now.pipeline = pipeline;
+    std::uint64_t ih = 0;
+    for (int st = 0; st < 2; ++st) {
+        for (const StageImages::Image& im : stage_images[st].images) {
+            const std::uint64_t v[] = {reinterpret_cast<std::uintptr_t>(im.view), im.dim, im.arrayed ? 1u : 0u, im.resolved ? 1u : 0u};
+            ih = fnv1a(v, sizeof(v), ih);
+        }
+        ih = fnv1a(stage_images[st].samplers.data(), stage_images[st].samplers.size() * sizeof(VkSampler), ih ^ 0x5a);
+    }
+    now.images = ih;
+    if (last.all && last.serial != now.serial) ++other_serial;
+    if (last.all && last.all == now.all) {
+        ++same;
+        same_key += last.key == now.key;
+        same_pl += last.pipeline == now.pipeline;
+        same_images += last.images == now.images;
+    } else if (last.all) {
+        for (int k = 0; k < kParts; ++k) {
+            if (last.part[k] != now.part[k]) {
+                ++first_diff[k];
+                break;
+            }
+        }
+        for (const Seen& w : ring) same_ring += w.all == now.all && w.serial == now.serial;
+    }
+    last = now;
+    ring[ring_at++ & 7] = now;
+    const std::uint64_t flip = hle_video_flip_count();
+    if (flip >= since + 600) {
+        const double n = static_cast<double>(flip - since);
+        std::string firsts;
+        for (int k = 0; k < kParts; ++k) {
+            char t[64];
+            std::snprintf(t, sizeof(t), " %s %.0f;", kPartName[k], static_cast<double>(first_diff[k]) / n);
+            firsts += t;
+        }
+        host_log("repeat census: %.0f draws a flip (%.0f without GX records), %.0f with the draw before's state (by fingerprint) - of "
+                 "those the pipeline key the same %.0f, the pipeline %.0f, the views and samplers %.0f; %.0f others the state of one of "
+                 "the recording's last eight; a draw's first difference from the draw before:%s; recordings changed between two draws %.0f",
+                 static_cast<double>(draws) / n, static_cast<double>(no_records) / n, static_cast<double>(same) / n,
+                 static_cast<double>(same_key) / n, static_cast<double>(same_pl) / n, static_cast<double>(same_images) / n,
+                 static_cast<double>(same_ring) / n, firsts.c_str(), static_cast<double>(other_serial) / n);
+        draws = no_records = same = same_ring = same_key = same_pl = same_images = other_serial = 0;
+        for (std::uint64_t& v : first_diff) v = 0;
+        since = flip;
+    }
+}
+
 static bool draw_impl(const GpuDraw& d) {
     g_draw_dummies = 0;  // the draw record takes the count of this draw's
     t_draw_pipeline = nullptr;
@@ -25418,6 +25520,11 @@ static bool draw_impl(const GpuDraw& d) {
     // Phase 2 B1: an exact point copy left undrawn, a pending copy in its place (in order only).
     if (!part && g_elide_draws && copy_elide_point_copy_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images)) return true;
     draw_stamp.to(kRenderCostPrefetch);
+    // BBHOST_DRAW_CENSUS=3: whether a draw's state repeats the draw before's - its programs, state objects, targets,
+    // descriptor layouts, views and samplers, the inputs of the sections from the programs to the images' prefetch -
+    // and whether the pipeline key, the pipeline and the images those sections made then repeat too (a fingerprint that
+    // matched while they differed misses an input: a fast path keyed on it would draw wrongly). A line every 600 flips.
+    if (g_draw_census == 3) draw_repeat_census(d, in, s, gx_stage, key, &pl, stage_images);
     // Render scale (engine/render_scale.cpp): the scene is the render size and
     // YEBIS's copy of it - the post chain's first pass, at the output size -
     // samples the upscaler's picture in its place (host/upscale_pass.cpp).
@@ -26542,7 +26649,7 @@ static bool draw_impl(const GpuDraw& d) {
                 host_log("%s", cl);
             }
         }
-        const bool census_cb = g_draw_census >= 2 && st < 2 && meta.buffers.size() <= 16;
+        const bool census_cb = g_draw_census == 2 && st < 2 && meta.buffers.size() <= 16;
         resolve_stage_buffers(meta, params.user_sgpr, params, buffer_infos, onepass_given ? nullptr : gx_stage[st], cb_exact_bindings(), nullptr,
                               gate || camera || velo || census_cb ? gate_bases : nullptr);
         if (census_cb) {
@@ -26557,7 +26664,7 @@ static bool draw_impl(const GpuDraw& d) {
                     t_census_dw[i] = meta.buffers[i].max_dw;
                 }
             }
-        } else if (g_draw_census >= 2 && st < 2) {
+        } else if (g_draw_census == 2 && st < 2) {
             t_census_cbs[st] = 0;
         }
         if (camera) {
@@ -28778,7 +28885,7 @@ static bool draw_impl(const GpuDraw& d) {
     // draw - its programs, its indices, its scissor - of the flip before, by which of its vertex stage's constant
     // buffers hold other bytes. And a pass's meshes drawn more than once in a flip - the same programs, indices, vertex
     // buffers and textures - with which constant buffers differ between two of them, and how many follow one another.
-    if (g_draw_census >= 2) {
+    if (g_draw_census == 2) {
         constexpr std::uint32_t kWords = 216;  // (the view block's size: a longer buffer's first 864 bytes)
         struct Seen {
             std::uint64_t cb[8] = {};

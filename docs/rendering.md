@@ -1387,4 +1387,7 @@ reflections': a count of every draw by its programs, vertex count and
 targets, a line every 600 flips; `=2`: what repeats - a shadow map's draws
 against the same draws of the flip before, with the dwords of their vertex
 stage's constant buffers that differ, and each pass's meshes drawn more than
-once in a flip; a report every 300 flips).
+once in a flip; a report every 300 flips; `=3`: whether a draw's state -
+programs, state objects, targets, descriptor layouts, views, samplers - is
+the draw before's, and whether its pipeline key, pipeline and images then are
+too, a line every 600 flips: [repeat-draws.md](repeat-draws.md)).
