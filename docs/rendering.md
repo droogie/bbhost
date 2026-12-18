@@ -23,13 +23,14 @@ engine's own objects - its shaders, vertex layout, state descriptions,
 textures and constant buffers - and leaves a small token in the command
 buffer. When the command processor reaches the token, the draw is built from
 those inputs. No packet is decoded and no register file is consulted for a
-draw. At Uncapped, 90 and 120, where the command processor limits the frame
-rate, the draw's resource records travel packed - each stage's header and
+draw. The draw's resource records travel packed - each stage's header and
 only the slots it sets, a few hundred bytes - and the command processor
-unpacks them into a set of its own; at 30 and 60 the GX threads hand over the
-whole sparse set, which costs them less CPU, and a paced frame does not wait
-for the command processor (`BBHOST_GX_PACKED_RECORDS=1` or `=0` forces
-either).
+unpacks them into a set of its own and reads them ahead in one run, without
+first reading each stage's header (`BBHOST_GX_PACKED_RECORDS=0`: the whole
+sparse set, as at 30 and 60 before 2026-12-18). Packing costs the GX threads
+some CPU and saves the command processor more: uncapped on a Radeon 8060S at
+Central Yharnam 123 fps against 114, and at a 60 cap the command processor
+45% of a core against 52%, all threads 150% against 160%.
 
 **Compute dispatches** are tokens too. A dispatch through GX's compute
 commit - the GPU particles, the tone-map and depth-of-field look-up tables -

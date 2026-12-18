@@ -908,9 +908,15 @@ thread_local unsigned t_records_cached = 0;
 // 1,270 draws, Central Yharnam and Old Yharnam within their spread. Round 6's
 // gate at 60 fps: the GX workers 7-9 points of a core busier together for it,
 // and nothing gained - a paced frame does not wait for the command processor.
-// So by default it packs only where the command processor limits the frame
-// rate: above 60 (the game's pace, hle_video_game_pace, chosen before the
-// trace arms); not at 30 and 60. Set in hle_gx_trace_arm.
+// Packed by default at every pace since 2026-12-18 (bindless descriptors on,
+// Radeon 8060S, Central Yharnam, headless 1080p, alternating runs): the
+// command processor uncapped and the limit, 121.6 / 121.8 / 125.2 fps against
+// 109.7 / 112.8 / 118.1; at a 60 cap the command processor 45.5% of a core
+// against 51.7%, the five GX workers ~2.5 points each busier, all threads 150%
+// against 160% - work off the one serial thread onto the parallel ones, which
+// is the frame wherever the command processor limits it (a Steam Deck's at 60:
+// not measured). Compare mode found 0 of 9.9M draws differing. Set in
+// hle_gx_trace_arm; BBHOST_GX_PACKED_RECORDS=0: the sparse set.
 int g_packed_records = 0;
 // The set a GX thread snapshots a draw into before packing it: the same set
 // draw after draw, so in its caches, where a pooled set comes back cold.
@@ -6836,20 +6842,14 @@ void hle_gx_trace_arm(GuestMemory* mem) {
     g_slide = mem->slide;
     g_image_size = mem->size;
     {
-        const int pace = hle_video_game_pace();
         const char* e = std::getenv("BBHOST_GX_PACKED_RECORDS");
-        g_packed_records = e && e[0] ? std::atoi(e) : (pace == 0 || pace > 60) ? 1 : 0;
+        g_packed_records = e && e[0] ? std::atoi(e) : 1;
         if (e && e[0]) {
             host_log("gx-native: a draw's records %s (BBHOST_GX_PACKED_RECORDS=%d)", g_packed_records ? "packed at the call" : "handed over as the sparse set",
                      g_packed_records);
-        } else if (g_packed_records) {
-            host_log("gx-native: a draw's records packed at the call: the game runs at %d, where the command processor limits the frame "
-                     "rate (BBHOST_GX_PACKED_RECORDS=0: the sparse set)",
-                     pace);
         } else {
-            host_log("gx-native: a draw's records handed over as the sparse set: the game is paced at %d, where packing costs the GX threads "
-                     "more than it saves the command processor (BBHOST_GX_PACKED_RECORDS=1: packed)",
-                     pace > 0 ? pace : 30);
+            host_log("gx-native: a draw's records packed at the call, on the GX threads, which the command processor reads in one run "
+                     "(BBHOST_GX_PACKED_RECORDS=0: the sparse set)");
         }
     }
     void* host = thunk_wrap(reinterpret_cast<void*>(&gx_hook));
