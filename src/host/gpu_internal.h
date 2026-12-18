@@ -2096,6 +2096,10 @@ void ssr_pass_note_gbuffer(std::uint64_t normal, std::uint64_t gloss, std::uint6
 void ssr_pass_note_scene(std::uint64_t base, std::uint32_t w, std::uint32_t h);
 bool ssr_pass_due();
 bool ssr_pass_run_locked();
+// The scene as YEBIS's copy (the post chain's first pass) takes it - its effects, particles and transparency drawn -
+// kept for the next frame's reflections (host/ssr_pass.cpp): whether the image at `base` is due, and the capture.
+bool ssr_pass_late_due(std::uint64_t base);
+void ssr_pass_capture_late_locked(RtImage& scene);
 // The game's velocity map (the motion blur's) for the upscaler's motion: a
 // pass of it drawn into the target at `base` (`kind` 1: the camera's
 // full-screen pass, 2: a mesh's own, 3: the camera's pass with the camera

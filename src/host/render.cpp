@@ -27712,6 +27712,21 @@ static bool draw_impl(const GpuDraw& d) {
             }
         }
     }
+    // The reflections' colour for the next frame (host/ssr_pass.cpp): the scene as YEBIS's copy - the post chain's
+    // first pass - takes it, the frame's effects and transparency drawn and the upscaler's picture back in it.
+    if (ssr_pass_on() && pl.name == "0b0acf50+ccbf44a6") {
+        for (const StageImages::Image& im : stage_images[1].images) {
+            if (!im.resolved) continue;
+            if (ssr_pass_late_due(image_base(im))) {
+                if (part) {
+                    run_part_stop(kRunStopOrder);
+                    return false;
+                }
+                if (RtImage* scene = find_render_target(image_base(im))) ssr_pass_capture_late_locked(*scene);
+            }
+            break;
+        }
+    }
     // A plugin's look with no upscaler or frame generation (host/scene_look.h),
     // or the 3D drawn smaller with none running (Upscaling Off at a Resolution
     // below the window's, engine/render_scale.cpp): the scene and its depth

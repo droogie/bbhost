@@ -1353,6 +1353,18 @@ reflection in place of the cube map's. A wet street then mirrors the railings
 and the figures on it and loses the sky's glow where a building stands in the
 way; the sky itself, and anything off screen, stays the cube map's.
 
+What is mirrored is the LAST frame's finished scene, carried into this
+frame's view: the light composite comes before the game's effects
+(blood, sparks, fire, the lamps' glow) and its transparent draws, so this
+frame's scene at that point has none of them. When YEBIS's copy - the post
+chain's first pass, the upscaler's picture back in it - takes the scene,
+bbhost keeps a half-size copy of it with that frame's camera; the next frame
+reprojects each texel's view position into it (`ssr_reproject.comp`) and
+traces over that, falling back to this frame's scene where the last one
+saw nothing (an edge of the screen, a cut). `BBHOST_SSR_LATE=0` traces this
+frame's scene as before (no effects in it). The log's 300-flip line counts
+the frames reflected from the last frame's scene.
+
 It costs about 0.4 ms a frame at 1600x900 on a Radeon 8060S. The game's own
 pass, which the patch of that name switched back on, marched every pixel
 against plain depth and read the LAST frame's picture: 1 ms at a quarter of

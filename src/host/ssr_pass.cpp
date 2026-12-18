@@ -15,7 +15,11 @@
 // has written the scene -
 //   1. a pyramid of the nearest view distance, from the G-buffer's depth
 //      (ssr_depth.comp);
-//   2. a pyramid of this frame's lit scene (ssr_radiance.comp);
+//   2. a pyramid of the scene's light (ssr_reproject.comp, ssr_radiance.comp):
+//      the LAST frame's finished scene - taken as YEBIS's copy takes it, the
+//      effects, particles and transparency drawn (ssr_pass_capture_late_locked)
+//      - carried into this frame's view by the two frames' cameras, this
+//      frame's lit scene where that falls off the last frame's screen;
 //   3. one ray a texel at half the scene's size, marched over the depth
 //      pyramid in strides that grow where nothing is near, only for surfaces
 //      glossy, near and turned enough to mirror something on screen
@@ -34,8 +38,11 @@
 // the normals, the specular colour, its occlusion and its cube-map specular,
 // in that order; the light composite (8747a367+32e47788) writes the scene. It
 // runs at the first draw after that composite - before the frame's particles
-// and transparency, which a reflection then does not hold. The camera is the
-// G-buffer's view block, as the upscaler takes it (host/upscale_pass.cpp).
+// and transparency. Its first version took its colour from that scene, so no
+// effect (fire, lamps' glow, particles, blood) was ever reflected, unlike the
+// game's own pass, which reads the last frame's picture; the colour is the
+// last frame's finished scene now, a frame late for what moves. The camera is
+// the G-buffer's view block, as the upscaler takes it (host/upscale_pass.cpp).
 //
 // BBHOST_SSR_GAME=1: the game's own pass instead. BBHOST_SSR_VIEW=1: the
 // reflection alone added; 2-5: its inputs (ssr_composite.frag) - tests.
@@ -46,6 +53,7 @@
 #include "host/shaders/ssr_composite_vert.spv.h"
 #include "host/shaders/ssr_depth.spv.h"
 #include "host/shaders/ssr_radiance.spv.h"
+#include "host/shaders/ssr_reproject.spv.h"
 #include "host/shaders/ssr_resolve.spv.h"
 #include "host/shaders/ssr_trace.spv.h"
 #include "hle/modules.h"
@@ -74,6 +82,16 @@ struct Pyramid {
     bool initialised = false;
 };
 Pyramid g_hiz, g_radiance, g_trace, g_resolved;  // (the trace and its resolve: one level)
+// The reflections' colour: g_radiance's first level is the last frame's finished scene (g_late, made at YEBIS's copy)
+// carried into this frame's view (ssr_reproject.comp); g_here is this frame's lit scene, which the composite weighs
+// the cube map's reflection against.
+Pyramid g_late, g_here;
+struct LateCamera {
+    float cam[16] = {};
+    std::uint64_t flip = 0;  // the frame it was this frame's camera in (+1, as the notes count)
+};
+LateCamera g_cam_this;  // this frame's, from the reflections' run
+LateCamera g_cam_late;  // g_late's: the frame it was captured in
 std::uint32_t g_w = 0, g_h = 0;      // the scene's size these were made for
 VkSampler g_nearest = VK_NULL_HANDLE, g_linear = VK_NULL_HANDLE;
 
@@ -82,7 +100,7 @@ struct Compute {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
 };
-Compute g_depth_pass, g_radiance_pass, g_trace_pass, g_resolve_pass;
+Compute g_depth_pass, g_radiance_pass, g_reproject_pass, g_trace_pass, g_resolve_pass;
 VkDescriptorSetLayout g_comp_set_layout = VK_NULL_HANDLE;
 VkPipelineLayout g_comp_layout = VK_NULL_HANDLE;
 struct CompositeFor {
@@ -111,7 +129,7 @@ Noted g_noted;
 std::atomic<bool> g_due{false};
 
 const std::string g_prof = "ssr";
-std::atomic<std::uint64_t> g_runs{0}, g_no_camera{0}, g_no_inputs{0};
+std::atomic<std::uint64_t> g_runs{0}, g_no_camera{0}, g_no_inputs{0}, g_late_used{0}, g_late_taken{0};
 
 bool env_on(const char* name) {
     const char* e = std::getenv(name);
@@ -230,6 +248,9 @@ bool ready_locked() {
     const VkDescriptorSetLayoutBinding level_binds[3] = {{0, kImg, 1, cs, nullptr}, {1, kSmp, 1, cs, nullptr}, {2, kOut, 1, cs, nullptr}};
     ok = ok && make_compute(g_depth_pass, level_binds, 3, 32, k_ssr_depth_spv, sizeof(k_ssr_depth_spv));
     ok = ok && make_compute(g_radiance_pass, level_binds, 3, 16, k_ssr_radiance_spv, sizeof(k_ssr_radiance_spv));
+    const VkDescriptorSetLayoutBinding reproject_binds[6] = {{0, kImg, 1, cs, nullptr}, {1, kImg, 1, cs, nullptr}, {2, kImg, 1, cs, nullptr},
+                                                             {3, kSmp, 1, cs, nullptr}, {4, kSmp, 1, cs, nullptr}, {5, kOut, 1, cs, nullptr}};
+    ok = ok && make_compute(g_reproject_pass, reproject_binds, 6, 96, k_ssr_reproject_spv, sizeof(k_ssr_reproject_spv));
     const VkDescriptorSetLayoutBinding trace_binds[8] = {{0, kImg, 1, cs, nullptr}, {1, kImg, 1, cs, nullptr}, {2, kImg, 1, cs, nullptr},
                                                          {3, kImg, 1, cs, nullptr}, {4, kImg, 1, cs, nullptr}, {5, kSmp, 1, cs, nullptr},
                                                          {6, kSmp, 1, cs, nullptr}, {7, kOut, 1, cs, nullptr}};
@@ -253,7 +274,8 @@ bool ready_locked() {
         ok = ok && vkCreatePipelineLayout(g.device, &pli, nullptr, &g_comp_layout) == VK_SUCCESS;
     }
     g_ready = ok;
-    host_log("ssr: bbhost's own screen space reflections %s (a half-size trace over a depth pyramid, this frame's scene; "
+    host_log("ssr: bbhost's own screen space reflections %s (a half-size trace over a depth pyramid, the last frame's finished scene "
+             "carried into this frame's view; "
              "BBHOST_SSR_GAME=1: the game's own pass instead)",
              ok ? "ready" : "could not be set up; no reflections");
     return ok;
@@ -364,16 +386,22 @@ bool sized_locked(std::uint32_t w, std::uint32_t h) {
     drop(g_radiance);
     drop(g_trace);
     drop(g_resolved);
+    drop(g_late);
+    drop(g_here);
+    g_cam_late = LateCamera{};
     g_w = g_h = 0;
     const std::uint32_t hw = std::max(w / 2, 16u), hh = std::max(h / 2, 16u);
     std::uint32_t levels = 1;
     while (levels < kMostLevels && (hw >> levels) >= 8 && (hh >> levels) >= 8) ++levels;
     if (!make(g_hiz, VK_FORMAT_R32_SFLOAT, hw, hh, levels) || !make(g_radiance, VK_FORMAT_R16G16B16A16_SFLOAT, hw, hh, levels) ||
-        !make(g_trace, VK_FORMAT_R16G16B16A16_SFLOAT, hw, hh, 1) || !make(g_resolved, VK_FORMAT_R16G16B16A16_SFLOAT, hw, hh, 1)) {
+        !make(g_trace, VK_FORMAT_R16G16B16A16_SFLOAT, hw, hh, 1) || !make(g_resolved, VK_FORMAT_R16G16B16A16_SFLOAT, hw, hh, 1) ||
+        !make(g_late, VK_FORMAT_R16G16B16A16_SFLOAT, hw, hh, 1) || !make(g_here, VK_FORMAT_R16G16B16A16_SFLOAT, hw, hh, 1)) {
         drop(g_hiz);
         drop(g_radiance);
         drop(g_trace);
         drop(g_resolved);
+        drop(g_late);
+        drop(g_here);
         host_log("ssr: no images for a scene of %ux%u; no reflections", w, h);
         return false;
     }
@@ -536,7 +564,7 @@ bool ssr_pass_run_locked() {
     for (RtImage* r : {scene, normal, gloss, spec, ao, env}) {
         if (r) barrier(cb, r->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, drawn, kRead, 0, 1);
     }
-    for (Pyramid* p : {&g_hiz, &g_radiance, &g_trace, &g_resolved}) {
+    for (Pyramid* p : {&g_hiz, &g_radiance, &g_trace, &g_resolved, &g_here}) {
         if (p->initialised) {
             barrier(cb, p->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, kRead, kWrite);
         } else {
@@ -569,20 +597,83 @@ bool ssr_pass_run_locked() {
         record_level(cb, g_depth_pass, l == 0 ? g_depth_view : g_hiz.level[l - 1], l == 0 ? depth_layout : VK_IMAGE_LAYOUT_GENERAL, g_nearest, g_hiz, l,
                      &dp, sizeof(dp));
     }
-    // 2. The radiance pyramid.
+    // 2. The radiance pyramid: its first level the last frame's finished scene in this frame's view where there is
+    // one (ssr_reproject.comp), this frame's lit scene where not; and this frame's alone for the composite (g_here).
     struct RadiancePush {
         std::int32_t dst[2], first;
         float knee;
     };
-    for (std::uint32_t l = 0; l < g_radiance.levels; ++l) {
+    constexpr float kKnee = 3.5f;
+    const std::uint64_t flip = hle_video_flip_count() + 1;
+    static const bool late_on = [] {  // BBHOST_SSR_LATE=0: this frame's lit scene alone, as before (a test)
+        const char* e = std::getenv("BBHOST_SSR_LATE");
+        return !(e && e[0] == '0');
+    }();
+    const bool late = late_on && g_late.initialised && g_cam_late.flip && g_cam_late.flip + 1 == flip;
+    {
+        struct ReprojectPush {
+            float proj[4], m[12], last[4];
+            std::int32_t size[4];
+        } rp{};
+        std::memcpy(rp.proj, cam, sizeof(rp.proj));
+        if (late) {
+            // This frame's view to world (R, t), then into the last frame's view: Rl^T (R v + t - tl).
+            const float* now = cam + 4;
+            const float* was = g_cam_late.cam + 4;
+            for (int i = 0; i < 3; ++i) {
+                for (int j = 0; j < 3; ++j) {
+                    float sum = 0.0f;
+                    for (int k = 0; k < 3; ++k) sum += was[k * 4 + i] * now[k * 4 + j];
+                    rp.m[i * 4 + j] = sum;
+                }
+                float t = 0.0f;
+                for (int k = 0; k < 3; ++k) t += was[k * 4 + i] * (now[k * 4 + 3] - was[k * 4 + 3]);
+                rp.m[i * 4 + 3] = t;
+            }
+            rp.last[0] = g_cam_late.cam[0];
+            rp.last[1] = g_cam_late.cam[1];
+            rp.last[2] = 1.0f;
+        }
+        rp.last[3] = kKnee;
+        rp.size[0] = static_cast<std::int32_t>(g_radiance.w);
+        rp.size[1] = static_cast<std::int32_t>(g_radiance.h);
+        rp.size[2] = static_cast<std::int32_t>(scene->width);
+        rp.size[3] = static_cast<std::int32_t>(scene->height);
+        if (const VkDescriptorSet set = alloc_set_locked(g_reproject_pass.set_layout)) {
+            Write w(set);
+            w.image(g_late.initialised ? g_late.all : scene->view);
+            w.image(scene->view);
+            w.image(g_depth_view, depth_layout);
+            w.sampler(g_nearest);
+            w.sampler(g_linear);
+            w.out(g_radiance.level[0]);
+            w.commit();
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_reproject_pass.pipeline);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_reproject_pass.layout, 0, 1, &set, 0, nullptr);
+            vkCmdPushConstants(cb, g_reproject_pass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
+            vkCmdDispatch(cb, (g_radiance.w + 7) / 8, (g_radiance.h + 7) / 8, 1);
+            barrier(cb, g_radiance.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, kWrite, kRead, 0, 1);
+        }
+    }
+    for (std::uint32_t l = 1; l < g_radiance.levels; ++l) {
         RadiancePush rp{};
         rp.dst[0] = static_cast<std::int32_t>(std::max(g_radiance.w >> l, 1u));
         rp.dst[1] = static_cast<std::int32_t>(std::max(g_radiance.h >> l, 1u));
-        rp.first = l == 0;
-        rp.knee = 3.5f;
-        record_level(cb, g_radiance_pass, l == 0 ? scene->view : g_radiance.level[l - 1], VK_IMAGE_LAYOUT_GENERAL, g_linear, g_radiance, l, &rp,
-                     sizeof(rp));
+        rp.first = 0;
+        rp.knee = kKnee;
+        record_level(cb, g_radiance_pass, g_radiance.level[l - 1], VK_IMAGE_LAYOUT_GENERAL, g_linear, g_radiance, l, &rp, sizeof(rp));
     }
+    {
+        RadiancePush rp{};
+        rp.dst[0] = static_cast<std::int32_t>(g_here.w);
+        rp.dst[1] = static_cast<std::int32_t>(g_here.h);
+        rp.first = 1;
+        rp.knee = kKnee;
+        record_level(cb, g_radiance_pass, scene->view, VK_IMAGE_LAYOUT_GENERAL, g_linear, g_here, 0, &rp, sizeof(rp));
+    }
+    std::memcpy(g_cam_this.cam, cam, sizeof(g_cam_this.cam));
+    g_cam_this.flip = flip;
+    if (late) g_late_used.fetch_add(1, std::memory_order_relaxed);
     // 3. The trace.
     struct Push {
         float proj[4], rows[12], size[4], opt[4];
@@ -654,7 +745,7 @@ bool ssr_pass_run_locked() {
         w.image(spec->view);
         w.image(terms ? ao->view : gloss->view);
         w.image(terms ? env->view : gloss->view);
-        w.image(g_radiance.all);
+        w.image(g_here.all);
         w.sampler(g_nearest);
         w.sampler(g_linear);
         w.commit();
@@ -687,11 +778,48 @@ bool ssr_pass_run_locked() {
     ::run_forget_recorded_locked();
     const std::uint64_t runs = g_runs.fetch_add(1, std::memory_order_relaxed) + 1;
     if (runs == 1 || runs % 3600 == 0)
-        host_log("ssr: %llu frames reflected (%s the ambient pass's occlusion and cube map); %llu without a camera, %llu without the scene's inputs",
+        host_log("ssr: %llu frames reflected (%s the ambient pass's occlusion and cube map), %llu of them from the last frame's finished "
+                 "scene (%llu taken); %llu without a camera, %llu without the scene's inputs",
                  static_cast<unsigned long long>(runs), terms ? "with" : "without",
+                 static_cast<unsigned long long>(g_late_used.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_late_taken.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_no_camera.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_no_inputs.load(std::memory_order_relaxed)));
     return true;
+}
+
+bool ssr_pass_late_due(std::uint64_t base) {
+    if (!base || !g_ready) return false;
+    std::lock_guard<std::mutex> lk(g_note_mu);
+    return base == g_noted.scene && g_cam_this.flip == hle_video_flip_count() + 1 && g_cam_late.flip != g_cam_this.flip;
+}
+
+void ssr_pass_capture_late_locked(RtImage& scene) {
+    const std::uint64_t flip = hle_video_flip_count() + 1;
+    if (!g_ready || scene.depth || !scene.view || scene.width != g_w || scene.height != g_h || g_cam_this.flip != flip) return;
+    begin_recording_locked();
+    if (scene.view_clear) view_clear_apply_locked(scene);
+    render_end_pass_locked();
+    if (scene.managed_layout) rt_set_layout_locked(scene, VK_IMAGE_LAYOUT_GENERAL);
+    VkCommandBuffer cb = g_cmd();
+    barrier(cb, scene.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, kRead, 0, 1);
+    if (g_late.initialised) {
+        barrier(cb, g_late.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, kRead, kWrite);
+    } else {
+        barrier(cb, g_late.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, kWrite);
+        g_late.initialised = true;
+    }
+    struct {
+        std::int32_t dst[2], first;
+        float knee;
+    } rp{{static_cast<std::int32_t>(g_late.w), static_cast<std::int32_t>(g_late.h)}, 1, 3.5f};
+    record_level(cb, g_radiance_pass, scene.view, VK_IMAGE_LAYOUT_GENERAL, g_linear, g_late, 0, &rp, sizeof(rp));
+    barrier(cb, scene.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, kRead,
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | kRead, 0, 1);
+    ::run_forget_recorded_locked();
+    g_cam_late = g_cam_this;
+    g_late_taken.fetch_add(1, std::memory_order_relaxed);
 }
 
 }  // namespace gpu
