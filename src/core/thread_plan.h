@@ -30,6 +30,11 @@
 // Process Lasso's "all but CPU 0" left the first core's second hardware thread
 // alone, and the command processor, given that as a core of its own, shared
 // the system's core - 113 fps where it had made 178).
+//
+// The run workers' cores are given last, so a plan made again without them
+// (`run_workers` false: no run is ever forked here - the run commit off, or
+// refused for the configuration, as with GX's upload heap bound in place, the
+// default) is the same plan with those cores back in the pools.
 #pragma once
 
 #include <algorithm>
@@ -66,7 +71,7 @@ namespace detail {
 inline void add(Set& to, const Core& c) { to.insert(to.end(), c.cpus.begin(), c.cpus.end()); }
 }  // namespace detail
 
-inline Plan make(const std::vector<Core>& cores) {
+inline Plan make(const std::vector<Core>& cores, bool run_workers = true) {
     Plan p;
     if (cores.empty()) return p;
     std::uint32_t top = 0;
@@ -125,7 +130,8 @@ inline Plan make(const std::vector<Core>& cores) {
     if (p.fast_cores >= kFullMin) {
         give(p.record, feed_cache, false);
         give(p.render, game_cache, game_from_end);
-        for (Set& r : p.run) give(r, feed_cache, false);
+        if (run_workers)
+            for (Set& r : p.run) give(r, feed_cache, false);
     }
     if (p.cp.empty() || p.main.empty()) return Plan{};
 

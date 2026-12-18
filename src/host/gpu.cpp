@@ -5369,6 +5369,11 @@ bool init_locked() {
     hlsl_set_name_lookup(&shader_bundle_file_name);
     translation_cache_load(translation_cache_path());
     g.ok = true;
+    // The run workers (bb-run0..2) have cores of their own in the thread plan from twelve cores up; where no run is
+    // ever forked - the run commit off, or refused for this configuration (GX's upload heap bound in place, Windows'
+    // default) - those cores sat idle with every other GPU-feeding thread kept off them. They go back, before the
+    // submission thread starts.
+    if (const char* why = host_gpu_run_commit_never()) host_thread_drop_run_workers(why);
     start_submit_thread();
     start_hang_watchdog();
     start_memory_reserve();

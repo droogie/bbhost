@@ -99,6 +99,26 @@ int main() {
         CHECK(p.shared.size() == 18);
         check_whole(p, all);
     }
+    {  // the same machine where no run is ever forked (GX's upload heap bound in place): the run workers' cores go to
+       // the feed side's pool, every other core as before
+        const auto all = join(cores(8, 2, 0, 0, 0), cores(8, 2, 1, 0, 16));
+        const Plan with = thread_plan::make(all);
+        const Plan p = thread_plan::make(all, false);
+        CHECK(p.on && p.two_caches);
+        CHECK(p.cp == with.cp && p.record == with.record && p.main == with.main && p.render == with.render);
+        CHECK(p.run[0].empty() && p.run[1].empty() && p.run[2].empty());
+        CHECK((p.feed_pool == Set{0, 1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}));
+        CHECK(p.game_pool == with.game_pool);
+        CHECK(p.shared.size() == 24);
+        check_whole(p, all);
+    }
+    {  // twelve cores, two caches of 6, without the run workers: the feed side has a pool again (the first core and
+       // the three the workers had)
+        const auto all = join(cores(6, 2, 0, 0, 0), cores(6, 2, 1, 0, 12));
+        const Plan p = thread_plan::make(all, false);
+        CHECK(p.on && p.feed_pool.size() == 8);
+        check_whole(p, all);
+    }
     {  // twelve cores, two caches of 6 (a Ryzen 9 5900X): every role, the feed side's pool one core - no pool
         const auto all = join(cores(6, 2, 0, 0, 0), cores(6, 2, 1, 0, 12));
         const Plan p = thread_plan::make(all);

@@ -202,3 +202,25 @@ of them placed, 27 and 21 without, those of 20 ms or more 21 and 12 against
 frames of 10-20 ms have the main loop ready but off its core (208 and 89 ms
 in all against 95 and 36) - probably other programs' threads on its two
 logical processors, which the placement cannot keep off; not looked into.
+
+The run-commit workers' cores go back where no run is ever forked: with
+GX's upload heap bound in place (the default) the run commit is refused for
+the configuration, as it is with a bindless set, the mirrors read in place
+or `BBHOST_RUN_COMMIT=0`, and bb-run0..2 never start - yet from twelve cores
+they held three cores of their own, every other GPU-feeding thread kept off
+them. Once the device is made (`host_gpu_run_commit_never`), the plan is
+made again without them (the same cores for everyone else: the workers'
+are given last), the process's default processors and the pool's threads
+placed again; the log says `timing: the run workers' cores (...) go back`.
+On the Ryzen AI Max+ 395 the feed side's pool grows from 5 logical
+processors to 11. `BBHOST_RUN_CORES=keep`: the old plan, for an A/B.
+
+Measured 2026-12-17 (same machine and harness as above, two alternating
+pairs): given back 111.3 and 116.5 fps, kept 108.7 and 100.6; the game's
+long frames 37 and 48 a minute against 36 and 67, the main loop off a core
+in them 172 and 301 ms against 313 and 485.
+
+Tried the same day and left out: the game's main loop and GXRenderThread at
+above-normal priority, as the GPU feeders run. Two alternating pairs gave
+114.8 / 118.1 fps raised against 120.5 / 114.1 at normal, the long frames
+split the same way: no gain to keep.

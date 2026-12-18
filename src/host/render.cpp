@@ -603,15 +603,19 @@ thread_local std::uint32_t t_census_dw[8];
 // on four cores, for a core's worth more CPU (docs/list-resolve.md, the switches) - so it stays a test.
 // BBHOST_RUN_COMMIT_ARENA_AB=<seconds>: on and off by turns in one run (a run's fps is not another's: the scene's GPU
 // load differs from run to run), each turn logged; read under the renderer's lock, where a run or a list is refused.
+std::int64_t run_commit_arena_turn_s() {
+    static const std::int64_t turn_s = [] {
+        const char* e = std::getenv("BBHOST_RUN_COMMIT_ARENA_AB");
+        return e ? std::atoll(e) : 0;
+    }();
+    return turn_s;
+}
 bool run_commit_with_arena() {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_RUN_COMMIT_ARENA");
         return e && e[0] == '1';
     }();
-    static const std::int64_t turn_s = [] {
-        const char* e = std::getenv("BBHOST_RUN_COMMIT_ARENA_AB");
-        return e ? std::atoll(e) : 0;
-    }();
+    const std::int64_t turn_s = run_commit_arena_turn_s();
     if (turn_s <= 0) return on;
     static const auto t0 = std::chrono::steady_clock::now();
     static std::int64_t said = -1;  // under g.mu
@@ -29392,6 +29396,26 @@ static void run_compare_log() {
              static_cast<unsigned long long>(g_run_compared.load()), static_cast<unsigned long long>(g_run_differed.load()), fields.c_str());
 }
 
+// The configurations whose runs host_gpu_run_commit commits in order (below): fixed once the device is made, but for
+// BBHOST_RUN_COMMIT_ARENA_AB's turns.
+static bool run_config_refused() {
+    return g.bindless || (gxvk::buffers_on() && !gxvk_buffers_bind_mode()) || (gxvk::arena_wanted() && !run_commit_with_arena()) ||
+           shadow_in_place_on();
+}
+
+const char* host_gpu_run_commit_never() {
+    if (!list_resolve::committing()) return "the run commit is off here";
+    // (BBHOST_RUN_COMMIT=fork prices runs on the workers without committing them: they work whatever the configuration)
+    if (!list_resolve::commit_draws()) return nullptr;
+    if (run_commit_arena_turn_s() > 0) return nullptr;  // on by turns
+    if (!run_config_refused()) return nullptr;
+    return g.bindless                                                ? "every run committed in order with a bindless set"
+           : gxvk::buffers_on() && !gxvk_buffers_bind_mode()         ? "every run committed in order with GX's buffers compared"
+           : gxvk::arena_wanted() && !run_commit_with_arena()        ? "every run committed in order with GX's upload heap bound in place "
+                                                                       "(BBHOST_GXVK_ARENA=0 or BBHOST_RUN_COMMIT_ARENA=1 keep them)"
+                                                                     : "every run committed in order with the mirrors read in place";
+}
+
 int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uint32_t n, std::uint32_t& failed) {
     failed = 0;
     std::lock_guard<GpuMutex> lock(g.mu);
@@ -29411,7 +29435,7 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
     // (BBHOST_GXVK_ARENA) or the mirrors read in place (BBHOST_SHADOW_IN_PLACE,
     // an integrated GPU's with the mirrors on): there its draws are committed
     // in order.
-    if (g.bindless || (gxvk::buffers_on() && !gxvk_buffers_bind_mode()) || (gxvk::arena_wanted() && !run_commit_with_arena()) || shadow_in_place_on()) {
+    if (run_config_refused()) {
         static bool said = false;  // under g.mu
         if (!said) {
             said = true;

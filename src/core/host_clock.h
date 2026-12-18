@@ -69,6 +69,13 @@ enum class HostThreadRole {
     Game,              // the game's other threads
 };
 void host_thread_place(HostThreadRole role, const char* who, int index = 0);
+// Once it is known that no run is ever forked here (the run commit off, given
+// way, or refused for this configuration - GX's upload heap bound in place,
+// the default): the run workers' cores, if the plan gave them any, go back to
+// the other GPU-feeding threads and the shared pool, and the threads already
+// placed on the pool are placed again. `why` ends the log line. Once; later
+// calls do nothing.
+void host_thread_drop_run_workers(const char* why);
 // Once, at the start of main() after host_timing_init: the plan made and
 // logged, and the process's default processors set, before any thread starts.
 void host_thread_placement_init();

@@ -390,6 +390,12 @@ bool host_gpu_draw(const GpuDraw& d);
 // because the first draw took no answer a part could share (a tessellated or
 // geometry-shader draw ahead of plain ones): the next draw may start a run.
 int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uint32_t n, std::uint32_t& failed);
+// Why no run is ever forked here, or null when one may be: the run commit
+// off, or every run refused for the device's configuration (GX's upload heap
+// bound in place, a bindless set, the mirrors read in place). With the device
+// made; the thread plan then gives the run workers' cores back
+// (core/host_clock.h host_thread_drop_run_workers).
+const char* host_gpu_run_commit_never();
 // Stage 4b.1b (BBHOST_GXVK_LISTS=splice, host/gxvk_lists.h): at GX-native
 // draw token `id`, its slot taken - true when the pool's commit of its draw
 // was spliced into the stream (the draw is done), false when it is to be

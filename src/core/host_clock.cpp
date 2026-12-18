@@ -169,7 +169,24 @@ namespace {
 struct Placement {
     thread_plan::Plan plan;
     bool forced_off = false;
+    bool run_dropped = false;               // host_thread_drop_run_workers took the run workers' cores back
+    std::vector<thread_plan::Core> cores;   // what the plan was made from (Windows)
 };
+
+#if defined(_WIN32)
+// The plan is read and changed under this lock (a thread's start, and
+// host_thread_drop_run_workers once): both rare.
+std::mutex g_place_mu;
+
+// The GPU-feeding threads placed on their side's pool or as run workers: a
+// plan made again without the run workers places them again.
+struct Placed {
+    HANDLE thread;
+    HostThreadRole role;
+    int index;
+};
+std::vector<Placed> g_placed;  // under g_place_mu
+#endif
 
 #if defined(_WIN32)
 std::vector<thread_plan::Core> read_cores() {
@@ -229,8 +246,8 @@ std::string set_text(const thread_plan::Set& s) {
     return out;
 }
 
-const Placement& placement() {
-    static const Placement made = [] {
+Placement& placement() {
+    static Placement made = [] {
         Placement m;
         if (env_off("BBHOST_THREAD_PIN")) {
             m.forced_off = true;
@@ -238,7 +255,8 @@ const Placement& placement() {
             return m;
         }
 #if defined(_WIN32)
-        const std::vector<thread_plan::Core> cores = read_cores();
+        m.cores = read_cores();
+        const std::vector<thread_plan::Core>& cores = m.cores;
         m.plan = thread_plan::make(cores);
         const thread_plan::Plan& p = m.plan;
         if (!p.on) {
@@ -270,10 +288,15 @@ const Placement& placement() {
 
 }  // namespace
 
-void host_thread_place(HostThreadRole role, const char* who, int index) {
 #if defined(_WIN32)
-    const thread_plan::Plan& p = placement().plan;
-    if (!p.on) return;
+namespace {
+bool feed_side(HostThreadRole role) {
+    return role == HostThreadRole::CommandProcessor || role == HostThreadRole::Recorder || role == HostThreadRole::RunWorker ||
+           role == HostThreadRole::GpuFeed;
+}
+// `role`'s processors in `p`: a core of its own, else its side's pool; null: the process's default. `pooled`: not a
+// core of its own.
+const thread_plan::Set* set_for(const thread_plan::Plan& p, HostThreadRole role, int index, bool& pooled) {
     const thread_plan::Set* set = nullptr;
     switch (role) {
         case HostThreadRole::CommandProcessor: set = &p.cp; break;
@@ -284,13 +307,33 @@ void host_thread_place(HostThreadRole role, const char* who, int index) {
         case HostThreadRole::GpuFeed: set = &p.feed_pool; break;
         case HostThreadRole::Game: set = &p.game_pool; break;
     }
+    pooled = role == HostThreadRole::GpuFeed || role == HostThreadRole::Game;
     // No core of its own in this plan: its side's pool, or the process's default.
     if (set->empty()) {
-        const bool feed = role == HostThreadRole::CommandProcessor || role == HostThreadRole::Recorder || role == HostThreadRole::RunWorker ||
-                          role == HostThreadRole::GpuFeed;
-        set = feed ? &p.feed_pool : &p.game_pool;
+        set = feed_side(role) ? &p.feed_pool : &p.game_pool;
+        pooled = true;
     }
-    if (set->empty()) return;
+    return set->empty() ? nullptr : set;
+}
+}  // namespace
+#endif
+
+void host_thread_place(HostThreadRole role, const char* who, int index) {
+#if defined(_WIN32)
+    std::lock_guard<std::mutex> lock(g_place_mu);
+    const thread_plan::Plan& p = placement().plan;
+    if (!p.on) return;
+    bool pooled = false;
+    const thread_plan::Set* set = set_for(p, role, index, pooled);
+    // A GPU feeder on its side's pool, or a run worker, is placed again if the run workers' cores come back
+    // (host_thread_drop_run_workers).
+    if (feed_side(role) && (pooled || role == HostThreadRole::RunWorker)) {
+        HANDLE h = nullptr;
+        if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h,
+                            THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0))
+            g_placed.push_back({h, role, index});
+    }
+    if (!set) return;
     if (!SetThreadSelectedCpuSets(GetCurrentThread(), reinterpret_cast<const ULONG*>(set->data()), static_cast<ULONG>(set->size()))) {
         static std::atomic<bool> said{false};
         if (!said.exchange(true))
@@ -300,6 +343,50 @@ void host_thread_place(HostThreadRole role, const char* who, int index) {
     (void)role;
     (void)who;
     (void)index;
+#endif
+}
+
+void host_thread_drop_run_workers(const char* why) {
+#if defined(_WIN32)
+    std::lock_guard<std::mutex> lock(g_place_mu);
+    Placement& m = placement();
+    if (!m.plan.on || m.run_dropped) return;
+    m.run_dropped = true;
+    if (const char* e = std::getenv("BBHOST_RUN_CORES"); e && std::strcmp(e, "keep") == 0) {
+        host_log("timing: the run workers keep their cores though no run is forked here (BBHOST_RUN_CORES=keep)");
+        return;
+    }
+    std::string run;
+    for (const thread_plan::Set& r : m.plan.run) {
+        if (!r.empty()) run += (run.empty() ? "" : " | ") + set_text(r);
+    }
+    if (run.empty()) return;  // none given in this plan
+    const thread_plan::Plan p = thread_plan::make(m.cores, false);
+    // The same plan but for the run workers' cores (they are given last): anything else would move a thread with a
+    // core of its own.
+    if (!p.on || p.cp != m.plan.cp || p.record != m.plan.record || p.main != m.plan.main || p.render != m.plan.render) {
+        host_log("timing: the run workers' cores (%s) stay theirs: the plan made without them differs", run.c_str());
+        return;
+    }
+    if (!SetProcessDefaultCpuSets(GetCurrentProcess(), reinterpret_cast<const ULONG*>(p.shared.data()), static_cast<ULONG>(p.shared.size()))) {
+        host_log("timing: the run workers' cores (%s) stay theirs: the process's default processors could not be set (error %lu)",
+                 run.c_str(), static_cast<unsigned long>(GetLastError()));
+        return;
+    }
+    m.plan = p;
+    int moved = 0;
+    for (const Placed& t : g_placed) {
+        bool pooled = false;
+        const thread_plan::Set* set = set_for(m.plan, t.role, t.index, pooled);
+        // (an empty selection: the process's default, which now has the cores too; a thread that has ended fails here)
+        if (SetThreadSelectedCpuSets(t.thread, set ? reinterpret_cast<const ULONG*>(set->data()) : nullptr, set ? static_cast<ULONG>(set->size()) : 0))
+            ++moved;
+    }
+    host_log("timing: the run workers' cores (%s) go back to the other GPU-feeding threads, %s (%d placed again; they now run on %s, the "
+             "rest on %s)",
+             run.c_str(), why, moved, set_text(m.plan.feed_pool.empty() ? m.plan.shared : m.plan.feed_pool).c_str(), set_text(m.plan.shared).c_str());
+#else
+    (void)why;
 #endif
 }
 
