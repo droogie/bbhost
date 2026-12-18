@@ -191,3 +191,14 @@ It works within an affinity set on the process (Process Lasso, Task
 Manager): a core the process may use only part of is not given to a thread,
 and neither is the first core. `BBHOST_THREAD_PIN=0`: the scheduler's
 placement.
+
+Measured 2026-12-17 on a Ryzen AI Max+ 395 (16 cores, two last-level
+caches; headless 1080p, a 180 cap not reached, the steady pace on, two
+alternating pairs of 113 in-world seconds): 127 and 124 fps placed against
+109 and 109 left to Windows. The game's long frames (the log's `hitch: the
+game's frame took` lines, with tooling) are not the placement's: 49 and 32
+of them placed, 27 and 21 without, those of 20 ms or more 21 and 12 against
+19 and 10, most of them the main loop's own time on a core. Placed, more
+frames of 10-20 ms have the main loop ready but off its core (208 and 89 ms
+in all against 95 and 36) - probably other programs' threads on its two
+logical processors, which the placement cannot keep off; not looked into.

@@ -1365,4 +1365,7 @@ trace's confidence (red), `3` the normals, `4` the view distance in bands,
 `5` the traced colour; `BBHOST_SSR_RESOLVE=0` leaves the smoothing out;
 `BBHOST_SSR_STRENGTH=<percent>`. `BBHOST_DRAW_CENSUS=1` (not the
 reflections': a count of every draw by its programs, vertex count and
-targets, a line every 600 flips).
+targets, a line every 600 flips; `=2`: what repeats - a shadow map's draws
+against the same draws of the flip before, with the dwords of their vertex
+stage's constant buffers that differ, and each pass's meshes drawn more than
+once in a flip; a report every 300 flips).

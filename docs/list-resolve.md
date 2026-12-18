@@ -698,7 +698,8 @@ The twins: the fork is refused while a drop is owed (a buffer let go or
 mapped by the CPU since the last lookup), the miss filter is made current
 there, and the parts' lookups only read; a candidate's twin to make, let go
 or drop - which may end the pass - stops it, not locally. Still refused:
-bindless sets, `BBHOST_GXVK_BUFFERS=2`, `BBHOST_GXVK_ARENA`, the mirrors read
+bindless sets, `BBHOST_GXVK_BUFFERS=2`, `BBHOST_GXVK_ARENA` (but for the test
+`BBHOST_RUN_COMMIT_ARENA=1`, in the switches below), the mirrors read
 in place (an integrated GPU's with the mirrors forced on), and
 `BBHOST_SHADOW_VERIFY` and the GX census as diagnostics.
 
@@ -814,6 +815,30 @@ on the live save), 182.4 and 177.4 off against 182.0 and 184.5, and 200.9 on.
   8 GiB of video memory or more (`host_gpu_integrated_with_room`), as for a
   discrete GPU with room: the section above on the vertex data in video
   memory. A smaller integrated GPU keeps today's path.
+- `BBHOST_RUN_COMMIT_ARENA=1` (a test; `BBHOST_RUN_COMMIT_ARENA_AB=<seconds>`
+  turns it on and off by turns in one run, each turn logged): the run commit
+  where GX's upload heap is bound in place (`BBHOST_GXVK_ARENA`, the default
+  since v0.2.38), which refuses it otherwise - so by default there the command
+  processor commits every draw in order and `bb-run0..2` sleep. With the
+  switch the heap's import is found before the fork (`heap_prime_locked`) and
+  a part only reads it, and a list-mode draw, committed without the
+  renderer's lock, takes today's path for the heap (`arena_here`). It is
+  correct: `BBHOST_RUN_COMMIT=compare` found 0 of 8,490,989 part draws
+  differing and the arena's proof held (0 hand-outs reused early, 0 bytes
+  changed under a queued draw). It stays off because it is not faster where
+  it counts (2026-12-17, Radeon 8060S, headless 1080p uncapped, 8-s turns in
+  one run, the command processor at 97-98% either way): standing where the
+  test save loads 116-122 fps on against 118-124 off in every pair of turns
+  (two runs, -1.5%); eight seconds' walk on from there 147.3 against 141.0
+  (+4.5%); the process held to 4 cores / 8 threads 100 against 104 at the
+  first place (-3.6%) and 130 against 129 at the second - for 80-130 points
+  more CPU (the three workers at 30-38% each). 252 us from fork to join a
+  run, 77% of forks waking a sleeping worker: probably the workers' wakes
+  cost what the parts save, now that a draw in order skips the snapshot and
+  the lookups. Runs apart cannot tell this: two rounds of alternating
+  windowed runs gave 139 and 129 fps on, 136 and 116 with the arena alone,
+  131 and 139 with `BBHOST_GXVK_ARENA=0`, following the GPU's own load
+  (6.9-8.1 ms a frame from run to run).
 
 A/B, 100-s runs, medians of 60 in-world seconds: base (81cc83bb) 130.1 fps;
 the switch off 130.1 (its mean dipped while a build ran beside it); the

@@ -591,14 +591,36 @@ const int g_draw_census = [] {
     return e && *e ? std::atoi(e) : 0;
 }();
 thread_local std::uint64_t t_census_cb[2][8];
+// The vertex stage's buffers themselves, where they are and how many dwords the shader reads of them: a shadow map's
+// draw keeps their first 216 for which dwords differ from the flip before (a clock, or the caster's own matrix).
+thread_local std::uint64_t t_census_va[8];
+thread_local std::uint32_t t_census_dw[8];
 // BBHOST_RUN_COMMIT_ARENA=1 (a test): the run commit with GX's upload heap bound in place (host/gxvk_arena.cpp), which
 // refuses it otherwise - its parts' draws were not checked with the arena's bindings when it became the default.
+// With it: the heap's import is found before the fork (heap_prime_locked) and a part only reads it; a list-mode draw,
+// committed without the renderer's lock, binds the heap by today's path (arena_here). Checked since with
+// BBHOST_RUN_COMMIT=compare (no draw differed, the arena's proof held) and measured: not faster where it counts, slower
+// on four cores, for a core's worth more CPU (docs/list-resolve.md, the switches) - so it stays a test.
+// BBHOST_RUN_COMMIT_ARENA_AB=<seconds>: on and off by turns in one run (a run's fps is not another's: the scene's GPU
+// load differs from run to run), each turn logged; read under the renderer's lock, where a run or a list is refused.
 bool run_commit_with_arena() {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_RUN_COMMIT_ARENA");
         return e && e[0] == '1';
     }();
-    return on;
+    static const std::int64_t turn_s = [] {
+        const char* e = std::getenv("BBHOST_RUN_COMMIT_ARENA_AB");
+        return e ? std::atoll(e) : 0;
+    }();
+    if (turn_s <= 0) return on;
+    static const auto t0 = std::chrono::steady_clock::now();
+    static std::int64_t said = -1;  // under g.mu
+    const std::int64_t turn = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count() / turn_s;
+    if (turn != said) {
+        said = turn;
+        host_log("render: run commit with the arena: %s (BBHOST_RUN_COMMIT_ARENA_AB, turn %lld)", turn & 1 ? "on" : "off", static_cast<long long>(turn));
+    }
+    return (turn & 1) != 0;
 }
 thread_local std::uint32_t t_census_cbs[2];
 // Passes ended and begun again for the other kind of contents (no maintenance7): [0] for a segment, [1] for a draw.
@@ -17317,11 +17339,26 @@ bool draw_window_locked(std::uint64_t base, std::uint64_t bytes, Located& out) {
 // at the arena's first runs past its proof). With none - the heap across two
 // imports - its bindings take today's path. A binding it does not bind is
 // counted (gxvk::arena_no_backing).
+// A run part's draw (BBHOST_RUN_COMMIT_ARENA) only reads what the fork found
+// (heap_prime_locked): the parts run at once on the run workers while the
+// command processor holds the lock for them, so none of them looks the heap up
+// again - a stale answer there takes today's path.
+struct HeapFound {
+    Located heap;
+    std::uint64_t heap_lo = 0;
+    bool tried = false;
+    std::uint64_t retired_at = 0;  // imports_retired_locked() when heap was found
+};
+HeapFound g_heap_found;  // under g.mu
 bool heap_located_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
-    static Located heap;
-    static std::uint64_t heap_lo = 0;
-    static bool tried = false;
-    static std::uint64_t retired_at = 0;  // imports_retired_locked() when heap was found
+    Located& heap = g_heap_found.heap;
+    std::uint64_t& heap_lo = g_heap_found.heap_lo;
+    bool& tried = g_heap_found.tried;
+    std::uint64_t& retired_at = g_heap_found.retired_at;
+    if (run_part() && (!tried || imports_retired_locked() != retired_at)) {
+        gxvk::arena_no_backing();
+        return false;
+    }
     if (tried && imports_retired_locked() != retired_at) {
         tried = false;
         heap = {};
@@ -17349,6 +17386,22 @@ bool heap_located_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
     }
     loc = {heap.buffer, heap.offset + (va - heap_lo), heap.avail - (va - heap_lo)};
     return true;
+}
+// Before a run's fork (host_gpu_run_commit): the heap's import found now, so its parts' draws only read it.
+void heap_prime_locked() {
+    if (!gxvk::arena_wanted()) return;
+    std::uint64_t lo = 0, hi = 0;
+    if (!gxvk::arena_heap(&lo, &hi)) return;
+    Located unused;
+    heap_located_locked(lo, 1, unused);
+}
+// Whether this draw may bind GX's upload heap in place: not a list-mode draw (BBHOST_GXVK_LISTS), which commits
+// beside the command processor without its lock - the heap's import may be looked up again under it meanwhile.
+// Such a draw takes today's path for the heap (a snapshot), as with BBHOST_GXVK_ARENA=0.
+bool arena_here() {
+    if (!gxvk::arena_wanted()) return false;
+    const RunDraw* const r = t_run_draw;
+    return !(r && r->list);
 }
 
 // BBHOST_CB_RECORD_PROOF (host/cb_proof.h): the bytes a binding is about to
@@ -17845,7 +17898,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         // with it, which host/gxvk_arena.cpp proves as it binds - with no
         // copy-version, window, twin or pending-write lookup and no snapshot.
         bool in_heap = false;
-        if (outcome == kUnmapped && gxvk::arena_wanted() && gxvk::arena_bind(base, bytes, g.flushes, gxvk::kUseConstant, b.written))
+        if (outcome == kUnmapped && arena_here() && gxvk::arena_bind(base, bytes, g.flushes, gxvk::kUseConstant, b.written))
             in_heap = heap_located_locked(base, bytes, loc);  // (one it does not bind is counted there)
         // The rest of GX's upload heap (stage 1d.1, BBHOST_GXVK_HEAP_SNAP=1): a
         // renamed copy is snapshotted below with the lookups' answers known - no
@@ -19242,7 +19295,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         // proves the copy holds those bytes until the GPU has done with them).
         Located loc;
         bool heap_record = false;
-        if (gxvk::arena_wanted()) {
+        if (arena_here()) {
             const std::uint64_t rec_va = va - fe.offset;
             std::uint64_t lo = 0, hi = 0;
             if (gxvk::arena_heap(&lo, &hi) && rec_va >= lo && rec_va < hi) {
@@ -26493,6 +26546,10 @@ static bool draw_impl(const GpuDraw& d) {
                 t_census_cb[st][i] = gate_bases[i] && bytes && hle_kernel_va_mapped(gate_bases[i], bytes)
                                          ? fnv1a(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(gate_bases[i])), bytes) ^ bytes
                                          : 0;
+                if (st == 0) {
+                    t_census_va[i] = t_census_cb[st][i] ? gate_bases[i] : 0;
+                    t_census_dw[i] = meta.buffers[i].max_dw;
+                }
             }
         } else if (g_draw_census >= 2 && st < 2) {
             t_census_cbs[st] = 0;
@@ -28701,11 +28758,22 @@ static bool draw_impl(const GpuDraw& d) {
     // buffers hold other bytes. And a pass's meshes drawn more than once in a flip - the same programs, indices, vertex
     // buffers and textures - with which constant buffers differ between two of them, and how many follow one another.
     if (g_draw_census >= 2) {
+        constexpr std::uint32_t kWords = 216;  // (the view block's size: a longer buffer's first 864 bytes)
         struct Seen {
             std::uint64_t cb[8] = {};
             std::uint32_t n = 0;
             std::uint64_t flip = 0;
+            std::vector<std::uint32_t> words[8];  // each buffer's first kWords dwords, as far as the shader reads
         };
+        // A shadow draw's buffer against the flip before's, by its index and its length: which dwords differed, and
+        // which did at (nearly) every comparison of the report before - a clock, not the camera or the caster.
+        struct Words {
+            std::uint64_t compared = 0, differed = 0, differs[kWords] = {};
+            bool every_time[kWords] = {};
+        };
+        static std::map<std::pair<std::uint32_t, std::uint32_t>, Words> shadow_words;
+        static std::uint64_t shadow_same_but_clocks = 0;
+        static std::unordered_map<std::uint64_t, std::uint32_t> shadow_nth;  // this flip's shadow draws of one mesh and scissor so far
         struct PassCount {
             std::uint64_t draws = 0, repeats = 0, adjacent = 0, vs_differs[8] = {}, ps_differs[8] = {}, ps_same = 0;
         };
@@ -28742,32 +28810,55 @@ static bool draw_impl(const GpuDraw& d) {
         if (!since) since = flip;
         if (flip != mesh_flip) {
             for (auto& m : mesh_first) m.clear();
+            shadow_nth.clear();
             mesh_last[0] = mesh_last[1] = mesh_last[2] = 0;
             mesh_flip = flip;
         }
         if (shadow) {
-            const std::uint64_t key = fnv1a(&scissor, sizeof(scissor), mesh);
+            // A mesh drawn several times into one cascade (a fence's segments): each against the draw in its place
+            // the flip before - its second against the second - not against the one drawn just before it.
+            std::uint64_t key = fnv1a(&scissor, sizeof(scissor), mesh);
+            const std::uint32_t nth = shadow_nth[key]++;
+            key = fnv1a(&nth, sizeof(nth), key);
             Seen& was = shadow_last[key];
             ++shadow_draws;
             std::uint64_t& by = shadow_by_scissor[scissor];
             ++by;
-            if (was.flip + 1 != flip && was.flip != flip) {
+            if (was.flip + 1 != flip) {
                 ++shadow_new;
             } else {
-                bool same = was.n == t_census_cbs[0];
+                bool same = was.n == t_census_cbs[0], but_clocks = same;
                 for (std::uint32_t i = 0; i < t_census_cbs[0]; ++i) {
-                    if (was.cb[i] != t_census_cb[0][i]) {
-                        same = false;
-                        ++shadow_differs[i];
+                    const std::uint32_t nw = std::min(t_census_dw[i], kWords);
+                    const bool words = t_census_va[i] && was.words[i].size() == nw && nw != 0;
+                    Words* const w = words ? &shadow_words[{i, t_census_dw[i]}] : nullptr;
+                    if (w) ++w->compared;
+                    if (was.cb[i] == t_census_cb[0][i]) continue;
+                    same = false;
+                    ++shadow_differs[i];
+                    if (!w || t_census_dw[i] > kWords) but_clocks = false;  // (its bytes past the first 864 are not kept)
+                    if (!w) continue;
+                    ++w->differed;
+                    const auto* now = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(t_census_va[i]));
+                    for (std::uint32_t k = 0; k < nw; ++k) {
+                        if (now[k] == was.words[i][k]) continue;
+                        ++w->differs[k];
+                        if (!w->every_time[k]) but_clocks = false;
                     }
                 }
                 if (same) {
                     ++shadow_same;
                     by += 1ull << 32;
                 }
+                shadow_same_but_clocks += but_clocks;
             }
             was.n = t_census_cbs[0];
-            for (std::uint32_t i = 0; i < 8; ++i) was.cb[i] = i < t_census_cbs[0] ? t_census_cb[0][i] : 0;
+            for (std::uint32_t i = 0; i < 8; ++i) {
+                was.cb[i] = i < t_census_cbs[0] ? t_census_cb[0][i] : 0;
+                const std::uint32_t nw = i < t_census_cbs[0] && t_census_va[i] ? std::min(t_census_dw[i], kWords) : 0;
+                const auto* now = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(nw ? t_census_va[i] : 0));
+                was.words[i].assign(now, now + nw);
+            }
             was.flip = flip;
         }
         if (which >= 0) {
@@ -28812,6 +28903,43 @@ static bool draw_impl(const GpuDraw& d) {
                      static_cast<double>(shadow_differs[0]) / frames, static_cast<double>(shadow_differs[1]) / frames,
                      static_cast<double>(shadow_differs[2]) / frames, static_cast<double>(shadow_differs[3]) / frames,
                      static_cast<double>(shadow_differs[4]) / frames, static_cast<double>(shadow_differs[5]) / frames, line);
+            // Which dwords: runs of dwords that differed equally often (as a share of the buffer's comparisons), and
+            // the ones that differed at 95% of them or more - the next report's clocks.
+            for (auto& kv : shadow_words) {
+                Words& w = kv.second;
+                if (w.differed) {
+                    std::string runs;
+                    const auto share = [&](std::uint32_t k) {
+                        return static_cast<int>(100.0 * static_cast<double>(w.differs[k]) / static_cast<double>(w.compared) + 0.5);
+                    };
+                    for (std::uint32_t k = 0; k < kWords && runs.size() < 700;) {
+                        if (!w.differs[k]) {
+                            ++k;
+                            continue;
+                        }
+                        std::uint32_t e = k;
+                        while (e + 1 < kWords && w.differs[e + 1] && share(e + 1) == share(k)) ++e;
+                        char t[48];
+                        if (e > k)
+                            std::snprintf(t, sizeof(t), " %u-%u %d%%", k, e, share(k));
+                        else
+                            std::snprintf(t, sizeof(t), " %u %d%%", k, share(k));
+                        runs += t;
+                        k = e + 1;
+                    }
+                    host_log("repeat census: shadow maps' vertex buffer %u read to dword %u: %.0f compared a flip with the flip before's, %.0f "
+                             "differing; its dwords that differ, by share of the compared:%s",
+                             kv.first.first, kv.first.second, static_cast<double>(w.compared) / frames, static_cast<double>(w.differed) / frames,
+                             runs.c_str());
+                }
+                for (std::uint32_t k = 0; k < kWords; ++k) w.every_time[k] = w.compared >= 100 && w.differs[k] * 100 >= w.compared * 95;
+                w.compared = w.differed = 0;
+                for (std::uint64_t& v : w.differs) v = 0;
+            }
+            host_log("repeat census: shadow maps %.0f draws a flip the same but for the dwords that differed at 95%% or more of the report "
+                     "before's comparisons (clocks)",
+                     static_cast<double>(shadow_same_but_clocks) / frames);
+            shadow_same_but_clocks = 0;
             static const char* const kPass[3] = {"the G-buffer", "shadow maps", "the velocity map"};
             for (int w = 0; w < 3; ++w) {
                 const PassCount& pc = pass[w];
@@ -29309,6 +29437,7 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
     if (!rebuild_page_tables()) return refuse(kRefuseState);
     shadow_lite_drain_locked();
     textures_drain_gx_writes_locked();
+    heap_prime_locked();  // (GX's upload heap's import: its parts only read it)
     RunJob j;
     j.draws = draws;
     j.ids = ids;
