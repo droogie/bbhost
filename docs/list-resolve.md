@@ -701,7 +701,15 @@ or drop - which may end the pass - stops it, not locally. Still refused:
 bindless sets, `BBHOST_GXVK_BUFFERS=2`, `BBHOST_GXVK_ARENA` (but for the test
 `BBHOST_RUN_COMMIT_ARENA=1`, in the switches below), the mirrors read
 in place (an integrated GPU's with the mirrors forced on), and
-`BBHOST_SHADOW_VERIFY` and the GX census as diagnostics.
+`BBHOST_SHADOW_VERIFY` and the GX census as diagnostics. The draw pool's
+commits refuse the same configurations (`list_config_ok_locked`); where one
+of them holds for the whole run - Bindless descriptors or Upload heap in
+place at On (or their switches) where the pool would commit, but not under
+`BBHOST_RUN_COMMIT_ARENA_AB`'s turns - the pool is not started at all
+(`gxvk-lists: the pool not started`): its two threads only checked each draw
+and refused it, about 1 us a draw, from two cores kept for them; with them
+off (`BBHOST_GXVK_LISTS=0`) such a start ran 0.3-1.8% faster at 1080p
+uncapped on an RTX 4070 (2026-12-19).
 
 The compare mode's digest now holds each vertex binding's buffer and offset
 too (but in the ring vertex copies go to, whose places differ), so a mirror

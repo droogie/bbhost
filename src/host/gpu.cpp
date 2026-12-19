@@ -4269,6 +4269,20 @@ void obs_capture_policy_once() {
 #endif
 }
 
+// Whether the device can take bindless descriptors (bindless.cpp): descriptor indexing's features and pushed
+// constant buffers (set 2), so the global set can be set 3 of every layout.
+static bool bindless_device_ok(VkPhysicalDevice phys, bool push, VkPhysicalDeviceVulkan12Features* q12_out = nullptr) {
+    VkPhysicalDeviceVulkan12Features q12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 q2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    q2.pNext = &q12;
+    vkGetPhysicalDeviceFeatures2(phys, &q2);
+    q12.pNext = nullptr;
+    if (q12_out) *q12_out = q12;
+    return push && q12.runtimeDescriptorArray && q12.descriptorBindingPartiallyBound && q12.descriptorBindingSampledImageUpdateAfterBind &&
+           q12.descriptorBindingStorageImageUpdateAfterBind && q12.descriptorBindingUpdateUnusedWhilePending &&
+           q2.features.shaderSampledImageArrayDynamicIndexing && q2.features.shaderStorageImageArrayDynamicIndexing;
+}
+
 bool init_locked() {
     if (g.tried) {
         return g.ok;
@@ -4482,7 +4496,9 @@ bool init_locked() {
                               : g.integrated                     ? "the homes are off on an integrated GPU"
                               : g.tight                          ? "the homes are off with tight memory"
                                                                  : "the homes are off with small video memory, under 5,000 MiB free";
-            gxvk_lists::settle(hb, why);
+            // The pool is not started where this start's configuration has it refuse every draw it would commit
+            // (bindless descriptors, decided below, or the heap in place: host/draw_path.h).
+            gxvk_lists::settle(hb, why, list_config_refused_at_start(bindless_wanted() && bindless_device_ok(g.phys, g.has_push_descriptor)));
         }
 #if !defined(_WIN32)
         g.can_dmabuf = c.memory_fd && c.dma_buf;
@@ -5225,13 +5241,7 @@ bool init_locked() {
     // pushed (set 2), so the global set can be set 3 of every layout.
     if (bindless_wanted()) {
         VkPhysicalDeviceVulkan12Features q12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-        VkPhysicalDeviceFeatures2 q2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-        q2.pNext = &q12;
-        vkGetPhysicalDeviceFeatures2(g.phys, &q2);
-        g.bindless = g.has_push_descriptor && q12.runtimeDescriptorArray && q12.descriptorBindingPartiallyBound &&
-                     q12.descriptorBindingSampledImageUpdateAfterBind && q12.descriptorBindingStorageImageUpdateAfterBind &&
-                     q12.descriptorBindingUpdateUnusedWhilePending && q2.features.shaderSampledImageArrayDynamicIndexing &&
-                     q2.features.shaderStorageImageArrayDynamicIndexing;
+        g.bindless = bindless_device_ok(g.phys, g.has_push_descriptor, &q12);
         if (g.bindless) {
             f12.descriptorIndexing = q12.descriptorIndexing;
             f12.runtimeDescriptorArray = VK_TRUE;

@@ -603,7 +603,7 @@ u32 slot_of(u64 key) { return static_cast<u32>((key * 0x9e3779b97f4a7c15ull) >> 
 
 }  // namespace
 
-void settle(bool homes_bind, const char* homes_why) {
+void settle(bool homes_bind, const char* homes_why, const char* refused) {
     static std::once_flag once;
     std::call_once(once, [&] {
         const int env = pool_mode_from_env();
@@ -627,6 +627,15 @@ void settle(bool homes_bind, const char* homes_why) {
         } else if (env >= 3 && !homes_bind) {
             host_log("gxvk-lists: the homes are off (%s): most draws read a copy version and are not committed",
                      homes_why ? homes_why : "by their default here, as their line says");
+        }
+        if (mode >= 3 && n && refused) {
+            // Its threads would take each stored draw, check it (list_config_ok_locked, about 1 us) and refuse it, from
+            // two cores kept for them: bindless or the heap in place turned on (host/draw_path.h). (BBHOST_GXVK_LISTS=1
+            // or 2, the lookups, commit nothing: they stay.)
+            host_log("gxvk-lists: the pool not started - %s here has it refuse every draw it would commit, so the command processor "
+                     "draws them all in order (its threads would only check each draw and refuse it)",
+                     refused);
+            mode = 0;
         }
         if (mode && n) cache_rw::g_readers.store(true, std::memory_order_release);
         g_pool_mode.store(mode && n ? mode : 0, std::memory_order_release);

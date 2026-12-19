@@ -2645,6 +2645,14 @@ void lists_look_draw(const GpuDrawInputs& in, const GxDrawObjects& o, gxvk_lists
 // record the command processor's splice reads (render.cpp host_gpu_splice).
 void lists_commit(std::uint64_t id);
 void lists_thread_end();  // a pool thread ending: its commits' statistics and times added to the totals
+// What in this start's configuration, fixed once the device is made, has the
+// pool's commits refuse every draw (render.cpp list_config_ok_locked, as the
+// run commit's run_config_refused): its words, or null for nothing - and for
+// what changes during the run (BBHOST_RUN_COMMIT_ARENA_AB's turns, which the
+// pool has to be there for). `bindless`: the device's descriptors, decided
+// after the pool (gpu.cpp init_locked). The pool is not started where it says
+// something (gxvk_lists settle).
+const char* list_config_refused_at_start(bool bindless);
 // Stage 4b.2 (BBHOST_GXVK_LISTS=segments): a pool thread cuts list record
 // `rec` (host/gxvk_lists_internal.h ListRec) into segments and builds each -
 // its draws' params blocks and merged notes, and with

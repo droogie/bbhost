@@ -31300,6 +31300,15 @@ void commit_counts_flush() {
 }  // namespace
 
 namespace gpu {
+const char* list_config_refused_at_start(bool bindless) {
+    // (list_config_ok_locked's refusals for the configuration, as the device leaves them for the run.)
+    if (bindless) return "bindless descriptors";
+    if (gxvk::buffers_on() && !gxvk_buffers_bind_mode()) return "GX's buffers compared with today's path";
+    if (shadow_in_place_on()) return "the mirrors read in place";
+    if (gxvk::arena_wanted() && run_commit_arena_turn_s() <= 0 && !run_commit_with_arena()) return "GX's upload heap bound in place";
+    return nullptr;
+}
+
 // A pool thread ending (gxvk_lists_pool.cpp): what its commits counted, added.
 void lists_thread_end() {
     commit_counts_flush();

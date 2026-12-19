@@ -94,7 +94,12 @@ inline bool segments_compare() { return pool_mode() == 6; }
 // switch as given, or with it unset the homes' answer (`homes_bind`: they bind
 // by handle; else `homes_why`, why not, or null when the homes' default line
 // said so already) - and the readers' lock turned on when the pool will run.
-void settle(bool homes_bind, const char* homes_why);
+// `refused`: what in the start's configuration has the pool's commits refuse
+// every draw (gpu::list_config_refused_at_start), or null: then a pool that
+// would commit is not started - no threads, no cores kept for them, no draw
+// fed - and the command processor draws every draw in order, as with the pool
+// off.
+void settle(bool homes_bind, const char* homes_why, const char* refused = nullptr);
 
 
 // Stage 4b.5 (BBHOST_GXVK_LIST_TOKEN): a GX list as one token. Ours of
