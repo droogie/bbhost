@@ -30,9 +30,11 @@ endif()
 set(MINGW_CXX_INCLUDES
   "-isystem ${MINGW_CXX_INCLUDE_ROOT} -isystem ${MINGW_CXX_INCLUDE_ROOT}/${MINGW_TRIPLE}")
 # -femulated-tls only where the sysroot's libstdc++ was built with emulated
-# TLS (Ubuntu's mingw-w64 GCC: its thread_locals are __emutls_v.* symbols, which
-# code built against its headers must reference the same way). Elsewhere (Arch's
-# mingw-w64-gcc, the release container) it is native TLS, and the flag only costs:
+# TLS and its headers declare those thread_locals extern (Ubuntu's mingw-w64 GCC:
+# its __emutls_v.* symbols, which code built against its headers must reference
+# the same way). Elsewhere (Arch's mingw-w64-gcc, the release container: emulated
+# inside the library, reached through functions by its headers) code built
+# against it uses native TLS, and the flag only costs:
 # every thread_local access becomes a call to __emutls_get_address - 2,857 call
 # sites in the release exe, a draw's recording 65-81% longer and 16-30% fewer
 # frames a second on an RTX 3070 Ti Laptop (2026-12-19). -DMINGW_EMULATED_TLS=ON
@@ -54,6 +56,22 @@ else()
       break()
     endif()
   endforeach()
+  # The library's own __emutls_v symbols are not enough: Arch's GCC 16 keeps
+  # them too (std::__once_callable among them), yet its headers reach them
+  # through functions (_GLIBCXX_NO_EXTERN_THREAD_LOCAL in bits/os_defines.h),
+  # so code built against it names none of them and links with Clang's own TLS.
+  # Only headers that declare them extern - Ubuntu 24.04's GCC 13, where
+  # std::call_once then fails to link ("undefined symbol: std::__once_callable")
+  # - need the flag.
+  if(MINGW_TLS_EMULATED)
+    set(MINGW_OS_DEFINES "${MINGW_CXX_INCLUDE_ROOT}/${MINGW_TRIPLE}/bits/os_defines.h")
+    if(EXISTS "${MINGW_OS_DEFINES}")
+      file(STRINGS "${MINGW_OS_DEFINES}" MINGW_TLS_BY_FUNCTION LIMIT_COUNT 1 REGEX "^#define _GLIBCXX_NO_EXTERN_THREAD_LOCAL")
+      if(MINGW_TLS_BY_FUNCTION)
+        set(MINGW_TLS_EMULATED OFF)
+      endif()
+    endif()
+  endif()
   set(ENV{BBHOST_MINGW_TLS_SCANNED} ${MINGW_TLS_EMULATED})
   message(STATUS "mingw-toolchain: emulated TLS ${MINGW_TLS_EMULATED} (the sysroot's libstdc++; -DMINGW_EMULATED_TLS=ON|OFF decides it)")
 endif()
