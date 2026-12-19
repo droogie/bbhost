@@ -302,7 +302,7 @@ Setting g_set[kSettingCount] = {
      "Delta time (the default): the game keeps real time; a frame that misses your frame rate skips ahead by what it lost. "
      "Fixed timestep: every frame moves the game one frame of your frame rate, so when the PC cannot hold it, the game slows "
      "down instead of skipping - smoother motion on older hardware, at the cost of slow motion during heavy moments. "
-     "Uncapped (Display-Limited) runs Delta time. Changes at once.",
+     "Uncapped (Display-Limited) runs Delta time. With other players in your world the game keeps real time. Changes at once.",
      false},
     // The frame clock (engine/frame_clock.h), experimental and off by default:
     // what the frame rate otherwise sets once for the rate chosen at start

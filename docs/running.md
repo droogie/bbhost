@@ -696,8 +696,11 @@ Fixed timestep moves it one frame of the frame rate whatever the frame took
 (`engine/frame_rate.cpp` each_frame, as the test switch
 `BBHOST_TEST_STEP_FPS` does), so on a PC that cannot hold its rate the game
 plays in slow motion during a heavy moment instead of skipping. With
-Display-Limited (no rate of its own) it runs as Delta time. It does not make
-a frame cheaper: the GPU draws the same picture.
+Display-Limited (no rate of its own) it runs as Delta time, and with other
+players in your world (a cooperator or an invader: their characters here, or
+the session's other members) the game keeps real time, so every game in a
+session runs at the same speed (`engine/frame_timing.h`). It does not make a
+frame cheaper: the GPU draws the same picture.
 
 Effects shading (below Effect timing; it changes at once): Half shades the
 effects' billboards - smoke, dust, glow and fire, the blended patches of one

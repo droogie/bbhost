@@ -1,6 +1,7 @@
 #include "guest_abi.h"
 #include "core/profile.h"
 #include "engine/frame_rate.h"
+#include "engine/frame_timing.h"
 #include "engine/frame_rate_step.h"
 #include "engine/fg_pace.h"
 #include "engine/steady_pace.h"
@@ -2034,11 +2035,23 @@ void each_frame(const SprjFlipper* f) {
     // frame one frame of the frame rate, whatever it took - what
     // BBHOST_TEST_STEP_FPS does for a test, at the rate chosen. A missed frame
     // is slow motion, not a skip. Display-Limited (frame_cap 0) has no rate of
-    // its own to hold: the frame's time, as Delta time.
-    const float fixed = g_test_step > 0.0f                                         ? g_test_step
-                        : host_settings_ref().fixed_timestep && host_settings_ref().frame_cap > 0 && game_fps > 0
-                            ? 1.0f / static_cast<float>(game_fps)
-                            : 0.0f;
+    // its own to hold, and while another player is in this world every game
+    // in the session keeps the same speed: the frame's time, as Delta time
+    // (engine/frame_timing.h has the rule).
+    frame_timing::Inputs timing;
+    timing.fixed = host_settings_ref().fixed_timestep;
+    if (timing.fixed) {  // (the world's players read only with it on)
+        timing.frame_cap = host_settings_ref().frame_cap;
+        timing.game_fps = game_fps;
+        timing.others = host_world_others();
+        static unsigned logged_others = 0;
+        if ((timing.others > 0) != (logged_others > 0)) {
+            host_log("frame rate: Fixed timestep %s", timing.others ? "keeps real time: another player is in this world"
+                                                                   : "steps by the frame rate again: no other player in this world");
+        }
+        logged_others = timing.others;
+    }
+    const float fixed = g_test_step > 0.0f ? g_test_step : frame_timing::fixed_step(timing);
     const float measured = fixed > 0.0f ? fixed : f->measured_frame_seconds;
     const float step = scaled(std::min(std::max(measured, fixed > 0.0f ? fixed : f->target_frame_seconds), longest));
     if (step > 0.0f) {  // also NaN: the cave keeps the last step

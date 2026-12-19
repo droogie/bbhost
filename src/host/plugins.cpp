@@ -1969,6 +1969,17 @@ bool is_plugin_file(const std::string& n) {
 
 }  // namespace
 
+// Other players connected to this world - their characters here or the game's
+// session's other members, whichever counts more, as the plugins' world state
+// reads them (api_world_state): engine/frame_rate.cpp's Fixed timestep keeps
+// real time while there are any. Safe reads only.
+std::uint32_t host_world_others() {
+    if (!g_image || !api_eboot_is_109()) return 0;
+    std::uint32_t n = other_players();
+    if (const std::uint64_t sm = rp(runtime_of(bb::SPRJ_SESSION_MANAGER_SINGLETON_PTR.bn(), 8))) n = std::max(n, session_members(sm));
+    return n;
+}
+
 // The characters and param fields as the plugins see them, for the host's own
 // readers (host/discord_presence.cpp): safe reads only, from any thread.
 int host_chr_list(BbChr* out, std::size_t max, std::size_t* count) { return api_chr_list(out, max, count); }

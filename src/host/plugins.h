@@ -21,6 +21,12 @@ void plugins_event_flag(unsigned id, bool value);
 // --- the plugin manager (host/plugin_ui.cpp) -------------------------------
 
 #include <cstdint>
+
+// Other players connected to this world: their characters here, or the game's
+// session's other members, whichever counts more (as the plugins' world state
+// reads them). engine/frame_rate.cpp's Fixed timestep keeps real time while
+// there are any. The main thread's; safe reads.
+std::uint32_t host_world_others();
 #include <string>
 #include <vector>
 
