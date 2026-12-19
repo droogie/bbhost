@@ -326,8 +326,7 @@ Setting g_set[kSettingCount] = {
     {"effects_shading", "Effects shading", {"Full", "Half"}, 0,
      "Half shades the effects' smoke, dust, glow and fire once for each 2x2 block of pixels instead of every pixel - about a "
      "quarter of their cost, which is most of what heavy effects (boss attacks) add on older GPUs - with their edges still "
-     "sharp. Needs a GPU with variable-rate shading (NVIDIA GTX 16 / RTX, AMD RX 6000 or newer, Steam Deck, Intel Arc); "
-     "elsewhere it stays Full. Changes at once.",
+     "sharp. Needs variable-rate shading support in the GPU and its driver; elsewhere it stays Full. Changes at once.",
      false},
     // The game's frames a second, counted as they start (host/window.cpp,
     // host_fps_frame_start), with how busy the GPU is beside it.
