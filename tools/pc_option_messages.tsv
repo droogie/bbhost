@@ -85,11 +85,11 @@
 121020	PC Camera	
 121000	Camera Distance	How far behind the character the camera sits. 5 is the game's own.
 121001	Camera Height	How high above the character the camera looks. 5 is the game's own.
-121004	Camera Chase	How fast the camera catches up with you. Default is the game's own; Fast twice that, Faster four times.
+121004	Camera Chase	How fast the camera catches up. Default is the game's own; Fast twice that, Faster four times.
 121040	Default	
 121041	Fast	
 121042	Faster	
-121002	Camera Auto-Rotate	The camera turning behind you as you move. KB&M only: off with keyboard and mouse, on with a pad.
+121002	Camera Auto-Rotate	The camera turns behind you as you move. KB&M only: off with keyboard and mouse, on with a pad.
 121050	Off	
 121051	On	
 121052	KB&M only	
