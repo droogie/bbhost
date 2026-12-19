@@ -898,7 +898,9 @@ void start_vsync() {
                     const auto want = hz >= 20.0f && hz <= 1000.0f ? period_for(hz) : kDefaultPeriod;
                     period = want;
                     g_tick_period_ns.store(period.count(), std::memory_order_relaxed);
-                    if (hz != announced_hz) {
+                    // Said again only on a change of 0.01 Hz or more: under the display
+                    // lock the fitted rate moves in its last digits at every re-read.
+                    if (std::fabs(hz - announced_hz) >= 0.01f) {
                         announced_hz = hz;
                         if (hz >= 20.0f && hz <= 1000.0f) {
                             host_log("video: flip clock at %.2f Hz, the display's own", static_cast<double>(hz));
