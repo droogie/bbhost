@@ -1,15 +1,22 @@
 #include "hle/equeue.h"
+#include "core/profile.h"
+#include "core/host_clock.h"
+#include "host/pace_trace.h"
 #include "hle/flip_pacing.h"
 #include "hle/modules.h"
 #include "hle/common.h"
 #include "core/portable.h"
 #include "hle/platform.h"
 #include "hle/hle.h"
+#include "engine/graphics_patch.h"
+#include "engine/frame_rate.h"
 #include "engine/guest.h"
 #include "engine/lua_events.h"
 #include "engine/menu_pointer.h"
 #include "host/bindings.h"
 #include "engine/world_chr.h"
+#include "core/trophies.h"
+#include "hle/fs.h"
 #include "host/gpu.h"
 #include "host/options.h"
 #include "host/plugins.h"
@@ -203,6 +210,7 @@ void post_flip_event(VideoPort& p) {
 }
 
 void finish_flip_locked(VideoPort& p, int buffer, std::int64_t arg) {
+    BB_FRAME();  // (a profiling build: core/profile.h)
     p.current_buffer = buffer;
     p.flip_arg = arg;
     p.submit_tsc = rdtsc_now();
@@ -278,6 +286,11 @@ const bool g_present_on_arrival = [] {
 //   menutap <button> [<ms>]  the same, only while one of the game's menus has the
 //                         input - the way through the title that cannot press
 //                         anything in the world, however late it arrives
+//   travel <return point> lamp travel (BBHOST_TEST_WARP=1): world_lamp_warp_queue
+//   trophy <id>           a trophy unlocked as the game's unlock call does (its card shown)
+//   flag <id> [0|1]       an event flag set (1, the default) or cleared (BBHOST_TEST_WARP=1)
+//   camera [<note>]       the follow camera's place, yaw (as a thing's) and pitch logged:
+//                         how far a `tap` of a stick turned it
 //   exit                  end the run as BBHOST_EXIT_SECONDS does (the exit
 //                         reports, then the caches saved): a harness's tour is done
 //   quit                  close the window as the game's Quit Game does (the
@@ -398,10 +411,23 @@ void test_requests(std::uint64_t display_va, std::uint64_t count) {
             const bool ok = world_lamp_warp_queue(std::atoi(arg.c_str()));
             host_log("test: lamp travel to return point %s at flip %llu%s", arg.c_str(), static_cast<unsigned long long>(count),
                      ok ? "" : ": not queued (BBHOST_TEST_WARP=1, in the world)");
+        } else if (verb == "trophy" && !arg.empty()) {
+            // The game's unlock as its own call makes it (core/trophies.h): the file, the card.
+            trophies_set_data_dir(hle_fs_map_path_base("/data"));
+            int plat = -1;
+            const bool fresh = trophy_unlock(std::atoi(arg.c_str()), &plat);
+            host_log("test: trophy %s unlocked at flip %llu%s", arg.c_str(), static_cast<unsigned long long>(count), fresh ? "" : " (it was already)");
+        } else if (verb == "flag" && !arg.empty()) {
+            const bool ok = world_event_flag_queue(static_cast<std::uint32_t>(std::strtoul(arg.c_str(), nullptr, 10)), arg2 != "0");
+            host_log("test: event flag %s %s at flip %llu%s", arg.c_str(), arg2 == "0" ? "clear" : "set", static_cast<unsigned long long>(count),
+                     ok ? "" : ": not queued (BBHOST_TEST_WARP=1, in the world)");
         } else if (verb == "opt" && !arg.empty() && !arg2.empty()) {
             // A setting changed as the menus change it (host/options.h): its entry by index.
             host_opt_set_index(arg.c_str(), std::atoi(arg2.c_str()));
             host_log("test: option %s set to entry %s at flip %llu", arg.c_str(), arg2.c_str(), static_cast<unsigned long long>(count));
+        } else if (verb == "ssrparam" && !arg.empty() && !arg2.empty()) {
+            // Screen space reflections' parameter block, <hex offset> <float> (engine/graphics_patch.h).
+            graphics_ssr_param(std::strtoul(arg.c_str(), nullptr, 16), static_cast<float>(std::atof(arg2.c_str())));
         } else if (verb == "plugin" && arg.find('.') != std::string::npos && !arg2.empty()) {
             // A plugin's option changed as its menu changes it (host/plugins.h): <name>.<key> <value>.
             const std::size_t dot = arg.find('.');
@@ -427,6 +453,19 @@ void test_requests(std::uint64_t display_va, std::uint64_t count) {
             // Keys typed from a script (host/window.h host_test_keys_play).
             const bool ok = host_test_keys_play(arg.c_str());
             host_log("test: keys %s at flip %llu%s", arg.c_str(), static_cast<unsigned long long>(count), ok ? "" : ": no key in it");
+        } else if (verb == "camera") {
+            // Where the follow camera is and which way it looks: its yaw as a
+            // thing's (facing (-sin y, -cos y)) and its pitch, in degrees.
+            float pos[3], focus[3];
+            if (world_camera(pos, focus)) {
+                const float dx = focus[0] - pos[0], dy = focus[1] - pos[1], dz = focus[2] - pos[2];
+                const float yaw = std::atan2(-dx, -dz) * 57.29578f;
+                const float pitch = std::atan2(dy, std::sqrt(dx * dx + dz * dz)) * 57.29578f;
+                host_log("test: camera at (%.2f, %.2f, %.2f), yaw %.1f, pitch %.1f at flip %llu%s%s", pos[0], pos[1], pos[2], yaw, pitch,
+                         static_cast<unsigned long long>(count), arg.empty() ? "" : ": ", arg.c_str());
+            } else {
+                host_log("test: camera at flip %llu: no world camera", static_cast<unsigned long long>(count));
+            }
         } else if (verb == "zoom" && (arg == "in" || arg == "out" || arg == "reset")) {
             // The camera zoom's presses, as the wheel and the middle button make them.
             const int n = arg2.empty() ? 1 : std::atoi(arg2.c_str());
@@ -564,6 +603,12 @@ FlipHolds g_holds, g_screen_holds;
 // one waits): on the vblank they would have held a loading screen to one
 // flip a refresh.
 std::condition_variable g_flip_wait_cv;  // with g_vo_mu: an at-once flip waits
+// An at-once flip completed, its frame done on the GPU: how long after the game called it (the steady pace's lag,
+// engine/steady_pace.h).
+void note_lag(const PresentFlip& flip) {
+    const std::uint64_t now = host_clock_monotonic_ns();
+    if (flip.called_ns && now > flip.called_ns) frame_rate_pipeline_lag(now - flip.called_ns);
+}
 void flip_waiter();
 void wake_flip_waiter() {
     static std::once_flag started;
@@ -661,6 +706,7 @@ void vblank_tick(std::uint64_t vcount) {
         }
     }
     for (const Done& d : present) {
+        pace_trace::note(pace_trace::kGpuDone);
         present_flip(d.buffer, d.va, d.w, d.h, d.count, d.mark, d.shown, d.flip);
     }
 }
@@ -670,6 +716,10 @@ void vblank_tick(std::uint64_t vcount) {
 // screen's only when one is due (loading_show_due).
 void flip_waiter() {
     host_thread_set_name("bb-flip-wait");
+    // With the presenter it hands each frame to: a frame's flip completes, and the game's next one begins, when this
+    // thread gets a core.
+    host_thread_set_class(HostThreadClass::GpuFeed, "bb-flip-wait");
+    host_thread_place(HostThreadRole::GpuFeed, "bb-flip-wait");
     for (;;) {
         const auto waiting = [] {
             for (const auto& kv : g_vo) {
@@ -719,6 +769,8 @@ void flip_waiter() {
             }
         }
         for (Done& d : present) {
+            pace_trace::note(pace_trace::kGpuDone);
+            note_lag(d.flip);
             if (!d.leave) d.leave = !g_flip_uncapped.load() && !loading_show_due(steady_ns());
             present_flip(d.buffer, d.va, d.w, d.h, d.count, d.mark, d.leave, d.flip);
         }
@@ -1288,7 +1340,7 @@ static void flip_holds_screen(bool was, bool on) {
     g_screen_holds.longest_ns.store(0);
 }
 
-void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool recorded) {
+void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool recorded, std::uint64_t called_ns) {
     // Called from the CP thread once it has recorded the frame's GPU work,
     // not once the GPU has run it: the flip completes only once it has
     // (g_flip_after_gpu). The flip is queued and completed by the vblank tick
@@ -1306,6 +1358,7 @@ void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool record
     PresentFlip flip;
     flip.submit_need = recorded ? work : ~0ull;
     flip.arrived_ns = steady_ns();
+    flip.called_ns = called_ns;
     if (!g_flip_uncapped.load() && !g_flip_loading.load(std::memory_order_relaxed)) {
         std::uint64_t display_va = 0;
         unsigned dw = 0, dh = 0;
@@ -1410,6 +1463,7 @@ void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool record
         dw = p->display_w;
         dh = p->display_h;
     }
+    note_lag(flip);
     // BBHOST_UNCAP's flips (benchmarks) are all shown; a loading screen's when
     // due (loading_show_due). `shown` true: present_flip leaves the window be.
     const bool unshown = !g_flip_uncapped.load() && !loading_show_due(flip.arrived_ns);

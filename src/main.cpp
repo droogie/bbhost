@@ -22,8 +22,10 @@
 #include "engine/sf_heap_probe.h"
 #include "guest_abi.h"
 #include "hle/fs.h"
+#include "core/mods.h"
 #include "hle/hle.h"
 #include "hle/modules.h"
+#include "host/pace_trace.h"
 #include "host/discord_presence.h"
 #include "host/gpu.h"
 #include "host/options.h"
@@ -164,6 +166,7 @@ DWORD WINAPI guest_main_thread(void* p) {
     frame_stats_mark_main_thread();
     perf_meter_note_main_thread();
     host_thread_set_name("main");  // Windows threads inherit no name, unlike Linux comm
+    host_thread_place(HostThreadRole::GameMain, "main");  // a core of its own where the CPU has them to spare (core/host_clock.h)
     void* tcb = hle_thread_enter_guest();  // the TCB in this thread's TLS slot, which the rewritten fs:[0] reads
     g->fn(g->argv, nullptr);
     hle_thread_leave_guest(tcb);
@@ -512,6 +515,7 @@ void exit_reports() {
     // between them on its thread.
     exit_step("perf_meter_exit");
     perf_meter_exit();
+    pace_trace::report();  // BBHOST_PACE_TRACE
     exit_step("hle_gx_scaleform_report");
     hle_gx_scaleform_report();
     exit_step("hle_gnm_cp_report");
@@ -1204,6 +1208,7 @@ int main(int argc, char** argv) {
                  "a user or folder name outside ASCII can stop it", cp);
     }
     host_timing_init();  // 1 ms timer resolution and no power throttling from here on (core/host_clock.h)
+    host_thread_placement_init();  // which cores the frame's threads get, before any of them starts
     {
         // The process's standing with Windows' schedulers, left as Windows
         // makes it unless asked.
@@ -1381,6 +1386,7 @@ int main(int argc, char** argv) {
     // and they seed from bbhost.toml, so a run with no options file behaves
     // exactly as it did.
     host_options_load();
+    host_foreign_hooks_guard(host_opt_index("overlays") == 2);  // Overlays: None (host/foreign_hooks.h)
     config_set_skip_intro(host_settings().skip_logos);
     // The PC enhancements are read the same way, once: each installs (or its
     // patch applies) while the guest is prepared, so a change waits for the
@@ -1421,6 +1427,11 @@ int main(int argc, char** argv) {
     hle_fs_set_roots(cfg.app0.c_str(), cfg.data.empty() ? nullptr : cfg.data.c_str(),
                      cfg.tmp.empty() ? nullptr : cfg.tmp.c_str(), eboot,
                      cfg.mods.empty() ? nullptr : cfg.mods.c_str());
+    {
+        std::vector<bool> bare;
+        const std::vector<std::string> dirs = mods_enabled_dirs(mods_root(cfg.mods, hle_fs_map_path_base("/data")), &bare);
+        hle_fs_set_mod_layers(dirs, bare);
+    }
 #if defined(BBHOST_HAVE_SDL3)
     if (compile_session) {
         const int rc = shader_compile_session();

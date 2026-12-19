@@ -43,6 +43,9 @@ struct HostSettings {
     bool fps_counter = false;
     bool memory_counter = false;  // video memory and shared GPU memory, under the FPS counter (host/window.cpp)
     bool perf_overlay = false;    // the bottleneck meter's verdict under them (host/window.cpp, host/perf_meter.h)
+    bool frame_time_graph = false;  // the graphs over the game (host/perf_graphs.h)
+    bool cpu_busy_graph = false;
+    bool gpu_busy_graph = false;
     int res_width = 1920, res_height = 1080;  // the render resolution (BBHOST_RES wins)
 
     // Camera: multipliers on LockCamParam's values (engine/camera.cpp)
@@ -59,14 +62,23 @@ struct HostSettings {
     bool mouse_camera = true;   // the mouse turns the camera outside menus
     float mouse_sens = 5.0f;    // 0..10 in tenths: 0.005 to 0.4 degrees a count (engine/mouse_camera_step.h)
     bool mouse_invert_x = false, mouse_invert_y = false;
-    // While the mouse turns the camera (the keyboard and mouse used last): off
-    // holds the camera's own turns as the character moves (engine/mouse_camera.h).
-    bool mouse_auto_rotation = false;
+    // The camera's own turns as the character moves (engine/mouse_camera.h):
+    // 0 held with every device, 1 the game's own with every device, 2 held
+    // while the keyboard and mouse were used last and the mouse turns the
+    // camera - a controller then has the game's camera.
+    int cam_auto_rotate = 2;
+    // How fast the follow camera catches up with the character: 1 the game's
+    // own, 2 twice, 4 four times (engine/frame_rate_step.h g_camera_chase).
+    int cam_chase = 1;
     bool draw_cursor = true;    // the host draws its own pointer
     // What the game's own button prompts show: 0 follows whether a pad is
     // plugged in, 1 always the bound key, 2 always the pad's glyph
     // (engine/key_prompts.h).
     int button_prompts = 0;
+    // Select on the controller (host/window.cpp update_pad): Gestures, or with
+    // select_hold a tap for Gestures and a half-second hold for Personal
+    // Effects; select_swap trades the two (alone: Select is Personal Effects).
+    bool select_hold = false, select_swap = false;
     // The controller sticks' deadzones, left then right (host/window.cpp
     // stick_deadzone): inside `inner` of the full travel the stick is at
     // rest, from `outer` out it is pushed all the way.
@@ -104,9 +116,12 @@ struct HostSettings {
     // the game starts): 0 Lowest, 1 Low, 2 Default (the game's sizes), 3 High,
     // 4 Ultra, 5 Giga; Performance mode's sizes over them.
     int shadow_resolution = 2;
-    // Screen space reflections (engine/patch_manifest.cpp's ssr, read once as
-    // the game starts): the reflection pass on, its Fade To Viewer at -10000.
+    // Screen space reflections, the game's own pass (engine/patch_manifest.cpp's
+    // ssr, read once as the game starts): the reflection pass on, its Fade To
+    // Viewer at -10000: the setting. ssr_native in its place with
+    // BBHOST_SSR_OWN=1 (bbhost's own pass, host/ssr_pass.cpp).
     bool ssr = false;
+    bool ssr_native = false;
     // Reflection quality: the reflection pass's two targets at half the render
     // size each way (the game's own) instead of a quarter (the default since
     // 2026-11-05: ~1 ms a frame at 1080p on the Radeon 8060S against 3.9).

@@ -1,4 +1,5 @@
 #!/bin/bash
+export BBHOST_TOOLING="${BBHOST_TOOLING:-1}"  # the log and reports these runs read (off by default since v0.2.38)
 # Hunt the frames that flash or stretch, with nobody watching (host/glitch.cpp).
 #
 #   tools/glitch_hunt.sh [NAME] [VAR=value...]

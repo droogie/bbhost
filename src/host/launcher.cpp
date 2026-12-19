@@ -4,12 +4,18 @@
 #include "bbhost_version.h"
 #include "core/config.h"
 #include "core/config_move.h"
+#include "core/mods.h"
 #include "core/sha256.h"
+#include "core/trophies.h"
 #include "engine/addr.h"
 #include "engine/patch_manifest.h"
 #include "host/controls_page.h"
+#include "host/online_servers.h"
 #include "host/launcher_ui.h"
 #include "host/links.h"
+#include "host/nativeplus.h"
+#include "host/nativeplus_present.h"
+#include "host/foreign_hooks.h"
 #include "host/options.h"
 #include "net/account.h"
 #include "net/http.h"
@@ -17,6 +23,7 @@
 #include "net/nat_job.h"
 #include "host/plugin_ui.h"
 #include "host/shader_compile.h"
+#include "host/trophy_card.h"
 #include "host/updater.h"
 #include "log.h"
 
@@ -37,6 +44,7 @@
 #include <filesystem>
 #include <fstream>
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <string>
@@ -50,32 +58,27 @@ namespace ui = launcher_ui;
 // The name the sidebar shows.
 constexpr const char kName[] = "BBHOST";
 
-// The online servers the window offers; anything else is "Custom".
-struct Server {
-    const char* label;
-    const char* host;
-    const char* scheme;
-    bool verify_tls, require_account;
-    const char* auth_server;  // where /auth/* goes ("": the NP server's origin)
-};
+// The online servers the window offers (host/online_servers.h, F9's too);
+// anything else is "Custom".
+using Server = OnlineServer;
 // The server no longer takes this PC's sign-in (net::account_refused, from
 // the sign-in check): what the account places say, and the ways back in.
 constexpr const char kRefusedNotice[] =
     "Your sign-in has expired, or this PC was signed out. Online play needs a new sign-in: log in with Discord again, "
     "or recover an account kept on this PC with its recovery code.";
-// Both take only https and signed-in players; the playtest server as the
-// playtest kit's bbhost-playtest.toml has it.
-constexpr Server kServers[] = {
-    {"Live server (thehuntersdream.com)", "thehuntersdream.com", "https", true, true, "https://thehuntersdream.com"},
-    {"Playtest server (dev.thehuntersdream.com)", "dev.thehuntersdream.com", "https", true, true, "https://dev.thehuntersdream.com"},
-};
+constexpr const Server* kServers = kOnlineServers;
 
 // Menu text size's values (menu_text_size in host/options.cpp, the same list).
 constexpr int kTextSizes[] = {100, 125, 150, 175, 200, 250, 300, 350, 400};
 const char* const kTextSizeLabels[] = {"100%", "125%", "150%", "175%", "200%", "250%", "300%", "350%", "400%"};
 
-// The window's pages, as the sidebar lists them.
-enum Page { kPageGame, kPageGraphics, kPageControls, kPageEnhancements, kPagePatches, kPageShaders, kPagePlugins, kPageSettings, kPageCount };
+// The window's pages, as the sidebar lists them - F9's, in its order (Kyo,
+// 2026-12-18: PC Settings under Game, the Trophies after it), with the
+// Shaders page of the setup window's own.
+// Mods and Patches are one section in the sidebar ("Mods"), a tab each, Mods
+// first; Plugins is its own entry, above it.
+enum Page { kPageGame, kPageGraphics, kPageTrophies, kPageControls, kPageEnhancements, kPagePlugins, kPagePatches, kPageShaders, kPageMods, kPageSettings, kPageCount };
+constexpr bool mods_section(int p) { return p == kPagePatches || p == kPageMods; }
 struct PageInfo {
     const char* name;
     const char* slug;  // its picture's name (BBHOST_SETUP_TEST=shot)
@@ -83,12 +86,14 @@ struct PageInfo {
 };
 constexpr PageInfo kPages[kPageCount] = {
     {"Game", "game", launcher_ui::Icon::Game},
-    {"Graphics", "graphics", launcher_ui::Icon::Image},
+    {"PC Settings", "graphics", launcher_ui::Icon::Image},
+    {"Trophies", "trophies", launcher_ui::Icon::Trophy},
     {"Controls", "controls", launcher_ui::Icon::Keyboard},
     {"PC Enhancements", "pc-enhancements", launcher_ui::Icon::Enhance},
+    {"Plugins", "plugins", launcher_ui::Icon::Plugins},
     {"Patches", "patches", launcher_ui::Icon::Patches},
     {"Shaders", "shaders", launcher_ui::Icon::Shaders},
-    {"Plugins", "plugins", launcher_ui::Icon::Plugins},
+    {"Mods", "mods", launcher_ui::Icon::Folder},
     {"Settings", "settings", launcher_ui::Icon::Settings},
 };
 
@@ -224,6 +229,9 @@ void dim_text(const std::string& s, ImU32 col = launcher_ui::kTextDim, bool smal
 
 }  // namespace
 
+// BBHOST_SETUP_TEST=trophies:DIR - the Trophies page with its list open, saved as DIR/trophies.png.
+bool g_trophy_shot = false;
+
 LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bool plugins_tab) {
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
         host_log("setup: no window (%s); edit %s instead", SDL_GetError(), config_user_file().c_str());
@@ -239,6 +247,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
     // larger than the screen stops at the screen; the pages then scroll over
     // Play, Save and Quit, which stay in view.
     host_options_load();
+    host_foreign_hooks_guard(host_opt_index("overlays") == 2);  // Overlays: None, before the window (host/foreign_hooks.h)
     const SDL_DisplayID display = SDL_GetPrimaryDisplay();
     const float screen_scale = std::max(1.0f, SDL_GetDisplayContentScale(display));
     // Its size, or less where the screen is smaller.
@@ -262,7 +271,13 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
     window_size(scale, &win_w, &win_h);
     host_log("setup: menu text size %s (x%.2f; the screen's own x%.2f)", kTextSizeLabels[text_choice], static_cast<double>(scale),
              static_cast<double>(screen_scale));
-    SDL_Window* win = SDL_CreateWindow("bbhost launcher", win_w, win_h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    // A test's shots (BBHOST_SETUP_TEST=shot:/trophies:) draw into a hidden
+    // window: the pictures are read back from the renderer, and nothing
+    // comes over the screen of whoever is using the PC.
+    const char* shot_test = std::getenv("BBHOST_SETUP_TEST");
+    const bool hidden = shot_test && (!std::strncmp(shot_test, "shot:", 5) || !std::strncmp(shot_test, "trophies:", 9));
+    SDL_Window* win = SDL_CreateWindow("bbhost launcher", win_w, win_h,
+                                       SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (hidden ? SDL_WINDOW_HIDDEN : 0));
     SDL_Renderer* ren = win ? SDL_CreateRenderer(win, nullptr) : nullptr;
     if (!win || !ren) {
         host_log("setup: no window (%s); edit %s instead", SDL_GetError(), config_user_file().c_str());
@@ -315,31 +330,14 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
     bool tooling = cfg.tooling;
     // The F10 screen's start-up settings, through the same calls it uses.
     host_options_load();
-    int window_mode = std::max(0, host_opt_index("window_mode"));  // Windowed, Borderless, Fullscreen
-    bool stay_borderless = host_opt_get("stay_borderless");  // Windows' switch under the Window row, for Borderless
+    // Skip company logos and Performance mode, which the Patches tab shows as
+    // patches' switches too (patch_switch): kept in step with the settings, which
+    // the Game and PC Settings pages change at once (each frame, after the pump).
+    // The display's and the frame rate's settings are PC Settings' rows, F10's
+    // own, since 2026-12-18 (Kyo).
     bool skip_logos = host_opt_get("skip_logos");
     bool performance_mode = host_opt_get("performance_mode");
-    int frame_cap = host_opt_frame_cap();
-    // The Native frame clock (experimental, off): F10's DISPLAY row, read as the
-    // game starts (engine/frame_rate.cpp; BBHOST_FRAME_CLOCK=0|1 wins).
-    bool frame_clock = host_opt_get("frame_clock");
-    // Effect timing (60 fps by default): F10's DISPLAY row, read as the game
-    // starts (engine/frame_rate.cpp; BBHOST_SFX_STEP wins). The row shows what
-    // will run (host_effect_timing_row); a pick, one of the three, is the
-    // player's own from Save or Play on.
-    int effect_timing = -1;  // the pick, -1 none
-    // The game's frame rate (engine/frame_rate.h), in the setting's order: 0 is
-    // Display-Limited, the display's refresh rate. The list's labels and
-    // bubbles are host_frame_rate_control's, F10's.
-    static const int kCaps[] = {30, 60, 90, 120, 150, 180, 240, 360, 480, 960, 0};
-    constexpr int kCapCount = static_cast<int>(sizeof(kCaps) / sizeof(kCaps[0]));
-    // Frame rate's Custom limit: ticked, the game runs at the number typed (10 to 960).
-    bool cap_custom = host_opt_frame_cap_custom();
-    int cap_custom_fps = host_opt_frame_cap_custom_fps();
-    int cap_choice = kCapCount - 1;
-    for (int k = 0; k < kCapCount; ++k) {
-        if (kCaps[k] == frame_cap) cap_choice = k;
-    }
+    bool skip_logos_seen = skip_logos, performance_mode_seen = performance_mode;
     // The follow camera's tuning above 30 fps: the setting's index, 0 FPS++, 1 Original.
     int camera_tuning = host_opt_index("camera_tuning") == 1 ? 1 : 0;
     // The Shaders page: the Shaders setting (0 HLSL, 1 Lifted), the caches'
@@ -441,6 +439,53 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             if (std::make_pair(o.p.order, o.p.name) > std::make_pair(r.p.order, r.p.name)) r.on = false;
         }
     }
+    // The Mods tab (core/mods.h): each mod package in the mods folder, in load
+    // order, its switch ([mods] <folder>) and its place ([mod_order] <folder>,
+    // the arrows) saved with the rest, read again by Refresh (a switch or an
+    // order changed and not yet saved is kept).
+    struct ModRow {
+        ModInfo m;
+        bool was = true;  // what the file says
+    };
+    const std::string mods_dir = mods_root(cfg.mods, cfg.data.empty() ? config_default_data_dir() : cfg.data);
+    std::vector<ModRow> mod_rows;
+    std::size_t mod_loose = 0;
+    bool mod_order_changed = false;  // the arrows moved one since the last save
+    auto scan_mods = [&]() {
+        std::vector<ModRow> next;
+        std::vector<ModInfo> found = mods_scan(mods_dir);
+        if (mod_order_changed) {  // the order on screen, the folders new to it after
+            std::vector<ModInfo> kept;
+            for (const ModRow& o : mod_rows) {
+                for (ModInfo& m : found) {
+                    if (!m.folder.empty() && m.folder == o.m.folder) {
+                        kept.push_back(std::move(m));
+                        m.folder.clear();
+                    }
+                }
+            }
+            for (ModInfo& m : found) {
+                if (!m.folder.empty()) kept.push_back(std::move(m));
+            }
+            found = std::move(kept);
+        }
+        for (ModInfo& m : found) {
+            ModRow r;
+            r.was = m.enabled;
+            for (const ModRow& o : mod_rows) {
+                if (o.m.folder == m.folder) {
+                    m.enabled = o.m.enabled;
+                    r.was = o.was;
+                }
+            }
+            r.m = std::move(m);
+            next.push_back(std::move(r));
+        }
+        mod_rows = std::move(next);
+        mod_loose = mods_loose_files(mods_dir);
+    };
+    scan_mods();
+    int mods_tab = kPageMods;  // the section's tab last shown (Mods, its first)
     auto patch_switch = [&](PatchRow& r) -> bool* {
         const std::string& o = r.p.option;
         if (o == "startup.skip_intro") return &skip_logos;
@@ -669,6 +714,15 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
         for (const PatchRow& r : patch_rows) {
             if (r.p.option.empty() && r.on != r.was && bare_key(r.p.name)) e.push_back({"patches", r.p.name, r.on ? "true" : "false"});
         }
+        for (const ModRow& r : mod_rows) {
+            if (r.m.switchable && r.m.enabled != r.was) e.push_back({"mods", mods_key(r.m.folder), r.m.enabled ? "true" : "false"});
+        }
+        if (mod_order_changed) {  // every mod's place, as the list shows them
+            int n = 0;
+            for (const ModRow& r : mod_rows) {
+                if (r.m.switchable) e.push_back({"mod_order", mods_key(r.m.folder), std::to_string(++n)});
+            }
+        }
         if (quick_reentry != quick_reentry_was) e.push_back({"loading", "quick_reentry", quick_reentry ? "true" : "false"});
         if (all_post_processors != all_post_processors_was)
             e.push_back({"streaming", "all_post_processors", all_post_processors ? "true" : "false"});
@@ -680,20 +734,25 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             return false;
         }
         for (PatchRow& r : patch_rows) r.was = r.on;
+        {
+            int n = 0;
+            for (ModRow& r : mod_rows) {
+                r.was = r.m.enabled;
+                if (!r.m.switchable) continue;
+                config_value_set("mods." + mods_key(r.m.folder), r.m.enabled ? "true" : "false");
+                if (mod_order_changed) config_value_set("mod_order." + mods_key(r.m.folder), std::to_string(++n));
+            }
+            mod_order_changed = false;
+        }
         quick_reentry_was = quick_reentry;
         all_post_processors_was = all_post_processors;
-        host_opt_set_index("window_mode", window_mode);
-        host_opt_set("stay_borderless", stay_borderless);
         host_opt_set("skip_logos", skip_logos);
         host_opt_set("performance_mode", performance_mode);
-        host_opt_set_frame_cap(kCaps[cap_choice]);  // unticks Custom limit, set again next
-        host_opt_set_frame_cap_custom(cap_custom, cap_custom_fps);
-        host_opt_set("frame_clock", frame_clock);
-        if (effect_timing >= 0) host_opt_choose_effect_timing(effect_timing);
         host_opt_set_index("camera_tuning", camera_tuning);
         host_opt_set_index("shaders", shaders);
         for (const Enhancement& x : enhancements) host_opt_set(x.key, x.on);
         host_options_save_now();
+        nativeplus::setup_saved();  // the HDR page: nativeplus.ini, and HDR output for this run
         saved_note = "Saved";
         saved_ok = true;
         host_log("setup: saved %s", file.c_str());
@@ -754,6 +813,15 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
         // The Graphics page's rows hand their changes to the window's pump, as
         // F10's do in the game (host/options.h).
         host_options_frame(0.0f, 0.0f);
+        // The patches' switches for two settings (patch_switch): a flip there goes
+        // to the setting, else the setting (changed on its page) comes here.
+        const auto follow = [](bool& v, bool& seen, const char* key) {
+            if (v != seen) host_opt_set(key, v);
+            else v = host_opt_get(key);
+            seen = v;
+        };
+        follow(skip_logos, skip_logos_seen, "skip_logos");
+        follow(performance_mode, performance_mode_seen, "performance_mode");
         // A sign-in or sign-out in the account section: the token is kept in
         // the options file, written at once rather than at Save.
         if (host_account_take_save()) {
@@ -888,7 +956,9 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             }
         };
         auto go = [&](int p) {
+            if (mods_section(p)) mods_tab = p;
             if (page == p) return;
+            if (p == kPageMods) scan_mods();
             page = p;
             page_at = ImGui::GetTime();
         };
@@ -999,6 +1069,12 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                     if (cv.running && cv.total) std::snprintf(badge, sizeof(badge), "%d%%", static_cast<int>(100 * cv.done / cv.total));
                     else if (recommend_compile) dot = ui::kWarn;
                 }
+                // Mods and Patches: one entry, the tab last shown.
+                if (i == kPageMods) continue;
+                if (i == kPagePatches) {
+                    if (ui::nav_item("Mods", kPages[kPageMods].icon, mods_section(page), dot, nullptr)) go(mods_tab);
+                    continue;
+                }
                 if (ui::nav_item(kPages[i].name, kPages[i].icon, page == i, dot, badge[0] ? badge : nullptr)) go(i);
             }
             ImGui::PopStyleVar();
@@ -1020,8 +1096,8 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             }
             if (keys) {
                 ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(st.ItemSpacing.x, 6 * scale));
-                ui::key_hint("F9", "In-game patches");
-                ui::key_hint("F10", "In-game menu");
+                ui::key_hint("F9", "In-game menu");
+                ui::key_hint("F10", "FPS counter");
                 ImGui::PopStyleVar();
                 ImGui::Dummy(ImVec2(0, 4 * scale));
             }
@@ -1093,6 +1169,15 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 nat_hook_at = ImGui::GetTime() + 1.0;
             }
             if (nat_hook_stage == 2) nat_scroll = true;
+        }
+        if (test && !std::strncmp(test, "trophies:", 9) && ++frames > 40 && hook_shot.empty() && relay_hook_step != 99) {
+            g_trophy_shot = true;
+            if (page != kPageTrophies) go(kPageTrophies);
+            if (frames > 90) {
+                hook_shot = std::string(test + 9) + "/trophies.png";
+                hook_shot_at = ImGui::GetTime() + 0.5;
+                relay_hook_step = 99;  // closes once saved
+            }
         }
         if (!test_relay.empty() && ++frames > 30) {
             // The relay switch's walk (relay:, relayfail:), a step at a time.
@@ -1266,10 +1351,21 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
         const ImVec2 head = ImGui::GetCursorScreenPos();
         const float head_right = head.x + ImGui::GetContentRegionAvail().x;
         ImGui::PushFont(ui::font_strong(), 27.0f);
-        ImGui::TextUnformatted(kPages[page].name);
+        ImGui::TextUnformatted(mods_section(page) ? "Mods" : kPages[page].name);
         const float title_h = ImGui::GetTextLineHeight();
         ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, 6 * scale));
+        if (mods_section(page)) {
+            // The section's tabs: the file mods first, then the game's code
+            // (patches). The plugins are their own page.
+            static const char* const kTabs[] = {"Mods", "Patches"};
+            static const char* const kTabTips[] = {"Files that replace the game's own: textures, models, text, sounds.",
+                                                   "Changes to the game's code, each a switch."};
+            static constexpr int kTabPages[] = {kPageMods, kPagePatches};
+            int tab = page == kPagePatches ? 1 : 0;
+            if (ui::segmented("##modtabs", &tab, kTabs, 2, std::min(ImGui::GetContentRegionAvail().x, 300 * scale), kTabTips)) go(kTabPages[tab]);
+            ImGui::Dummy(ImVec2(0, 8 * scale));
+        }
         // Buttons at the heading's right, `w` wide in all: the cursor goes
         // there and comes back with the returned position.
         auto head_actions = [&](float w) {
@@ -1315,10 +1411,6 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
         auto problem = [&](const std::string& text) {
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetFrameHeight() * 0.72f + 8 * scale + label_w);
             dim_text(text, ui::kWarn);
-        };
-        // Equal cards side by side: the height of a caption and `rows` rows.
-        auto card_h = [&](float rows) {
-            return 2 * 14 * scale + 11.5f * scale + 4 * scale + st.ItemSpacing.y + rows * ImGui::GetFrameHeightWithSpacing() - st.ItemSpacing.y;
         };
 
         // The settings moved to their new folder: what moved, from where to
@@ -1417,131 +1509,31 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             ui::card_end();
             ImGui::Dummy(ImVec2(0, gap - st.ItemSpacing.y));
 
-            // The display, and online at a glance, side by side.
-            const float row_lw = std::min(104 * scale, (w - gap) * 0.19f);  // a third of the card at most
-            // The display, and online beside it: the server and the account, the
-            // way F10 > ACCOUNT has it in the game (no password - this PC linked to
-            // the account signed into on the website with Discord, or an account
-            // held by this PC with a recovery code). The two cards share the
-            // taller one's height.
-            const std::string acct_detail = host_account_detail();
-            // The sign-in check's lines: a refusal's notice over the ways back
-            // in, and an unchecked sign-in's line, which wraps.
-            const float online_rows = 8.5f + (server == 2 ? 4.0f : 0.0f) + (acct_detail.empty() ? 0.0f : 1.0f) +
-                                      (cfg.profile.empty() ? 0.0f : 1.0f) + (si.in && si.refused ? 3.5f : 0.0f) +
-                                      (si.in && si.unchecked ? 1.0f : 0.0f);
-            // Stay borderless's switch while Borderless is chosen (Windows).
-#if defined(_WIN32)
-            const bool stay_borderless_row = window_mode == 1;
-#else
-            const bool stay_borderless_row = false;
-#endif
-            // The display's rows: Window, Frame rate, Native frame clock, Effect
-            // timing, Resolution, Frame generation (Windows), Skip company logos
-            // (V-Sync under the window rows)
-            // and Performance mode, with a warning line or two under Frame rate
-            // and Frame generation (frame generation's limit).
-#if defined(_WIN32)
-            const float display_rows = 9.0f;
-#else
-            const float display_rows = 8.0f;
-#endif
-            const float cards_h =
-                card_h(std::max(display_rows + (stay_borderless_row ? 1.0f : 0.0f) +
-                                    1.5f * static_cast<float>(host_frame_rate_warning_count(cap_choice, cap_custom, cap_custom_fps)),
-                                online_rows));
-            ui::card_begin("##display", ImVec2(std::round((w - gap) * 0.56f), cards_h), "DISPLAY");
-            {
-                ui::row_label("Window", row_lw);
-                static const char* const kModes[] = {"Windowed", "Borderless", "Fullscreen"};
-                ui::segmented("##mode", &window_mode, kModes, 3, ImGui::GetContentRegionAvail().x);
-                ui::tooltip_for_item("Window mode",
-#if defined(_WIN32)
-                                     "Windowed is a window you can move and resize. Borderless fills the screen at the "
-                                     "desktop's resolution and switches away at once; the graphics driver may still "
-                                     "make it exclusive fullscreen (Stay borderless keeps it a window). Fullscreen "
-                                     "takes the display over at the mode nearest the Resolution, which can change the "
-                                     "screen's resolution. AMD cards: use Borderless or Fullscreen - in a window the "
-                                     "game has to draw hidden objects too and runs slower."
-#else
-                                     "Borderless fills the screen at the desktop's resolution and switches away "
-                                     "at once. Fullscreen takes the display over at the mode nearest the "
-                                     "Resolution, which can change the screen's resolution."
-#endif
-                );
-#if defined(_WIN32)
-                // Stay borderless (F10's row under Window mode): Borderless
-                // that the graphics driver never makes exclusive fullscreen
-                // (host/window.cpp). Shown while Borderless is chosen, as in F10.
-                if (window_mode == 1)
-                    ui::toggle_row("Stay borderless", nullptr, &stay_borderless,
-                                   "On: Borderless stays a window - the graphics driver never switches it to exclusive "
-                                   "fullscreen. Try it if the picture freezes for a few seconds while the game keeps "
-                                   "running, for example while another window has focus. AMD cards: leave it off "
-                                   "unless you need it - it may make the game draw hidden objects too, which lowers "
-                                   "the frame rate.");
-#endif
-                // V-Sync: F10's row under Window mode - the same setting,
-                // changed and saved at once (Off, On, Variable).
-                ui::row_label("V-Sync", row_lw);
-                {
-                    static const char* const kVsync[] = {"Off", "On", "Variable"};
-                    int vsync = host_opt_index("vsync");
-                    if (vsync < 0 || vsync > 2) vsync = 1;
-                    if (ui::segmented("##vsync", &vsync, kVsync, 3, ImGui::GetContentRegionAvail().x)) host_opt_set_index("vsync", vsync);
-                    if (const char* note = host_opt_note("vsync")) ui::tooltip_for_item("V-Sync", note);
-                }
-                ui::row_label("Frame rate", row_lw);
-                // The list, or Custom limit's number, and its tick box - F10's own control.
-                host_frame_rate_control(&cap_choice, &cap_custom, &cap_custom_fps, ImGui::GetContentRegionAvail().x);
-                ui::toggle_row("Native frame clock (experimental)", nullptr, &frame_clock,
-                               "Requires a restart. Timing follows each frame's real length, for PCs that do not hold their chosen frame rate.");
-                ui::row_label("Effect timing", row_lw);
-                ImGui::SetNextItemWidth(-FLT_MIN);
-                {
-                    const HostEffectTimingRow et = host_effect_timing_row();
-                    const char* labels[4] = {kHostEffectTimingLabels[0], kHostEffectTimingLabels[1], kHostEffectTimingLabels[2],
-                                             et.custom.c_str()};
-                    const char* tips[4] = {kHostEffectTimingTips[0], kHostEffectTimingTips[1], kHostEffectTimingTips[2], et.tip.c_str()};
-                    int shown = effect_timing >= 0 ? effect_timing : et.index;
-                    if (ui::combo("##effects", &shown, labels, et.index == 3 ? 4 : 3, tips) && shown < 3) effect_timing = shown;
-                }
-                ui::tooltip_for_item("Effect timing", kHostEffectTimingNote);
-                // Resolution: the Graphics page's own setting (host/options.h),
-                // changed and saved at once there and here alike.
-                ui::row_label("Resolution", row_lw);
-                ImGui::SetNextItemWidth(-FLT_MIN);
-                {
-                    int n = 0;
-                    const char* const* labels = host_opt_resolution_labels(&n);
-                    int res = host_opt_resolution_index();
-                    if (ui::combo("##resolution", &res, labels, n)) host_opt_set_resolution_index(res);
-                }
-                if (const char* note = host_opt_resolution_note()) ui::tooltip_for_item("Resolution", note);
-                // Frame generation: the same setting as the Graphics page's,
-                // changed and saved at once. AMD's frame generation, Windows' alone:
-                // no row elsewhere (host/options.cpp keeps it off there).
-#if defined(_WIN32)
-                {
-                    bool fg = host_opt_get("frame_generation");
-                    if (ui::toggle_row("Frame generation", nullptr, &fg,
-                                       "AMD FidelityFX frame generation: a frame made between each two of "
-                                       "the game's, from the 3D alone - the HUD and the menus are never interpolated. Works "
-                                       "with any Upscaling choice, Off included. While on, the game runs at most half your monitor's refresh rate and frame generation doubles it to the refresh rate (90 + 90 at 180 Hz): higher Frame rates are greyed out, and one set higher comes down to half as it turns on. Display-Limited runs the game at half the refresh rate and generates the frames between. Loading screens stay uncapped."))
-                        host_opt_set("frame_generation", fg);
-                    // While on, a Frame rate above half the refresh rate comes down to it (F10: as it turns on).
-                    if (fg) host_frame_rate_fit(&cap_choice, &cap_custom, &cap_custom_fps);
-                    host_frame_generation_warning(cap_choice, cap_custom, cap_custom_fps);
-                }
-#endif
-                ui::toggle_row("Skip company logos", nullptr, &skip_logos,
-                               "The three company logos and the Exit Game warning are skipped as the game starts.");
-                ui::toggle_row("Performance mode", nullptr, &performance_mode,
-                               "Every post-effect and YEBIS pass off for frame rate: SSAO, motion blur, anti-aliasing, depth of field, chromatic aberration, bloom, and the dynamic lights' shadows (lamps, torches, the lantern; the sun's and the moon's stay). The map's fog stays. Can be changed in game (F10).");
+            // The Game settings - F10's Game page, card for card (host/options.h): the
+            // start and what is shown over the game; the display and the frame rate
+            // are PC Settings' (Kyo, 2026-12-18). Then online: the server and the
+            // account, the way F10's Game page has it in the game (no password -
+            // this PC linked to the account signed into on the website with
+            // Discord, or an account held by this PC with a recovery code).
+            // General and Online side by side, as tall as the taller of the two
+            // needed last frame (Kyo, 2026-12-19); one under the other in a
+            // window too narrow for two.
+            static float general_h = 0.0f, online_h = 0.0f;
+            const bool pair = w >= 640 * scale;
+            const float row_h = pair ? std::max(general_h, online_h) : 0.0f;
+            const float general_w = pair ? std::round((w - gap) * 0.5f) : w;
+            ImGui::BeginGroup();
+            if (row_h > 0) ImGui::SetNextWindowSizeConstraints(ImVec2(0, row_h), ImVec2(FLT_MAX, FLT_MAX));
+            for (int i = 0; i < host_options_page_count(); ++i) {
+                if (std::strcmp(host_options_page_name(i), "Game") == 0) host_options_draw_setup_page(i, general_w);
             }
-            ui::card_end();
-            ImGui::SameLine(0, gap);
-            ui::card_begin("##online", ImVec2(0, cards_h), "ONLINE");
+            general_h = ui::last_card_height();
+            ImGui::EndGroup();
+            if (pair) ImGui::SameLine(0, gap);
+            else ImGui::Dummy(ImVec2(0, gap - st.ItemSpacing.y));
+            const std::string acct_detail = host_account_detail();
+            if (row_h > 0) ImGui::SetNextWindowSizeConstraints(ImVec2(0, row_h), ImVec2(FLT_MAX, FLT_MAX));
+            ui::card_begin("##online", ImVec2(pair ? 0.0f : w, 0), "ONLINE");
             {
                 const float lw = std::min(72 * scale, ImGui::GetContentRegionAvail().x * 0.3f);
                 ui::row_label("Server", lw);
@@ -1559,7 +1551,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                     ImGui::SetNextItemWidth(-FLT_MIN);
                     ImGui::InputText("##scheme", scheme, sizeof(scheme));
                     ui::toggle_row("Check the server's certificate", nullptr, &verify_tls);
-                    ui::toggle_row("Require an account", nullptr, &require_account, "Players sign in (here, or F10 > Account) to play online.");
+                    ui::toggle_row("Require an account", nullptr, &require_account, "Players sign in (here, or F9 > Game) to play online.");
                 }
                 if (!cfg.profile.empty()) dim_text("This run uses " + cfg.profile_config + ", whose own settings may choose another server.");
                 ImGui::Dummy(ImVec2(0, 4 * scale));
@@ -1680,6 +1672,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 ImGui::EndDisabled();
             }
             ui::card_end();
+            online_h = ui::last_card_height();
 
             // The connection test (net/nat_check.h): can other hunters reach
             // this PC directly, or does co-op go through the server's relay,
@@ -1970,13 +1963,30 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 ui::tooltip_for_item(nullptr, "Builds every shader up front, so the first start does not. Otherwise the game builds them while you play.");
                 ui::card_end();
             }
+        } else if (page == kPageTrophies) {
+            trophies_set_data_dir(cfg.data.empty() ? config_default_data_dir() : cfg.data);
+            trophy_card_draw(ImGui::GetContentRegionAvail().x, false, g_trophy_shot);
         } else if (page == kPageGraphics) {
-            // F10's Graphics page in the game, row for row (host/options.h):
-            // the effects, detail and screen space reflections. Resolution is
-            // the Game page's, the shader form the Shaders page's.
+            // F10's PC Settings page in the game, card for card (host/options.h):
+            // the display and the frame rate, the upscaler, the camera, the detail
+            // and the effects; only the shader form is the Shaders page's.
             for (int i = 0; i < host_options_page_count(); ++i) {
-                if (std::strcmp(host_options_page_name(i), "Graphics") == 0) host_options_draw_setup_page(i);
+                if (std::strcmp(host_options_page_name(i), "PC Settings") == 0) host_options_draw_setup_page(i);
             }
+            // HDR ends the Graphics page (host/nativeplus.h). Whether Windows HDR is on for the
+            // window's display, and its peak (the Peak Brightness row), asked again every two
+            // seconds: the window may move to another display.
+            ImGui::Dummy(ImVec2(0, 8 * ui::scale()));
+            static double hdr_asked = -10.0;
+            static int windows_hdr = -1;
+            if (ImGui::GetTime() - hdr_asked > 2.0) {
+                hdr_asked = ImGui::GetTime();
+                const SDL_DisplayID display = SDL_GetDisplayForWindow(win);
+                const SDL_PropertiesID props = display ? SDL_GetDisplayProperties(display) : 0;
+                windows_hdr = props ? (SDL_GetBooleanProperty(props, SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, false) ? 1 : 0) : -1;
+                nativeplus::update_display_peak(win);
+            }
+            nativeplus::setup_page_draw(windows_hdr);
         } else if (page == kPageControls) {
             // F10's Controls page: the mouse and the prompts, then the
             // bindings - the same settings and file.
@@ -2275,6 +2285,118 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             ImGui::PopStyleColor();
             ui::child_cards();
             plugin_seen = true;
+        } else if (page == kPageMods) {
+            {
+                const float b1 = ImGui::CalcTextSize("Open the folder").x + st.FramePadding.x * 2,
+                            b2 = ImGui::CalcTextSize("Refresh").x + st.FramePadding.x * 2;
+                const ImVec2 back = head_actions(b1 + b2 + st.ItemSpacing.x);
+                std::error_code ec;
+                if (ui::ghost_button("Open the folder")) {
+                    // Made the first time with the example in it: the layout to copy.
+                    if (!std::filesystem::exists(mods_dir, ec) && mods_make_example(mods_dir)) scan_mods();
+                    std::filesystem::create_directories(mods_dir, ec);
+                    SDL_OpenURL(("file:///" + generic(mods_dir)).c_str());
+                }
+                ui::tooltip_for_item(nullptr, generic(mods_dir) + "\n\nMade if it is not there yet.");
+                ImGui::SameLine();
+                if (ui::ghost_button("Refresh")) scan_mods();
+                ui::tooltip_for_item(nullptr, "Read the mods folder again.");
+                ImGui::SetCursorScreenPos(back);
+            }
+            const float w = ImGui::GetContentRegionAvail().x;
+            auto dim = [&](const std::string& t) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::kTextDim);
+                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
+                ImGui::TextUnformatted(t.c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::PopStyleColor();
+            };
+            if (mod_rows.empty() && !mod_loose) {
+                ui::card_begin("##nomods", ImVec2(w, 0), "NO MODS YET");
+                dim("A mod is a folder in the mods folder, named for the mod, holding the game's files it replaces laid out "
+                    "as in the game folder (dvdroot_ps4/...). The game dump itself is never changed.");
+                ImGui::Dummy(ImVec2(0, 4 * scale));
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::kIce);
+                ImGui::TextUnformatted("  mods/My-Mod/dvdroot_ps4/...\n  mods/My-Mod/mod.toml   (optional)");
+                ImGui::PopStyleColor();
+                ImGui::Dummy(ImVec2(0, 4 * scale));
+                dim("Each mod is switched on or off here, and they load in the order listed: where two change the same file, "
+                    "the one lower in the list wins. mod.toml can give a name, version, author and description. Files put "
+                    "straight in the mods folder still work, ahead of every mod.");
+                ImGui::Dummy(ImVec2(0, 4 * scale));
+                if (ui::ghost_button("Make the example mod")) {
+                    if (mods_make_example(mods_dir)) {
+                        scan_mods();
+                        SDL_OpenURL(("file:///" + generic(mods_dir)).c_str());
+                    }
+                }
+                ui::tooltip_for_item(nullptr, "Makes mods/Example-Mod - a mod with no game files, switched off, with notes in "
+                                              "plain words on where a mod's files go - and opens the mods folder.");
+                ui::card_end();
+            }
+            for (std::size_t i = 0; i < mod_rows.size(); ++i) {
+                ModRow& r = mod_rows[i];
+                const ModInfo& m = r.m;
+                ImGui::PushID(static_cast<int>(i));
+                ui::card_begin("##mod", ImVec2(w, 0), nullptr);
+                std::string sub = m.version.empty() ? std::string() : "v" + m.version;
+                if (!m.author.empty()) sub += (sub.empty() ? "by " : "  \u00b7  by ") + m.author;
+                sub += (sub.empty() ? "" : "  \u00b7  ") + std::to_string(m.file_count) + (m.file_count == 1 ? " file" : " files");
+                if (!m.has_files) sub += " (no dvdroot_ps4 and no game folders: nothing to read)";
+                else if (m.bare) sub += "  ·  JSGME layout";
+                ImGui::BeginDisabled(!m.switchable || !m.error.empty());
+                bool on = m.enabled;
+                if (ui::toggle_row(m.name.c_str(), sub.c_str(), &on,
+                                   m.switchable ? nullptr : "Its folder's name has = or \" in it, which bbhost.toml's [mods] cannot hold: rename the folder."))
+                    r.m.enabled = on;
+                ImGui::EndDisabled();
+                if (!m.description.empty()) {
+                    ImGui::Dummy(ImVec2(0, 2 * scale));
+                    dim(m.description);
+                }
+                if (!m.error.empty()) ui::banner(ui::Icon::Warning, ui::kWarn, "mod.toml: " + m.error);
+                // Its place in the load order, and the arrows that move it.
+                if (mod_rows.size() > 1 && m.switchable) {
+                    ImGui::Dummy(ImVec2(0, 2 * scale));
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::PushStyleColor(ImGuiCol_Text, ui::kTextDim);
+                    ImGui::Text("Load order %zu of %zu%s", i + 1, mod_rows.size(),
+                                i + 1 == mod_rows.size() ? "  (loads last: wins where mods overlap)" : "");
+                    ImGui::PopStyleColor();
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(i == 0);
+                    if (ImGui::ArrowButton("##up", ImGuiDir_Up)) {
+                        std::swap(mod_rows[i], mod_rows[i - 1]);
+                        mod_order_changed = true;
+                    }
+                    ImGui::EndDisabled();
+                    ui::tooltip_for_item(nullptr, "Load earlier");
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(i + 1 >= mod_rows.size());
+                    if (ImGui::ArrowButton("##down", ImGuiDir_Down)) {
+                        std::swap(mod_rows[i], mod_rows[i + 1]);
+                        mod_order_changed = true;
+                    }
+                    ImGui::EndDisabled();
+                    ui::tooltip_for_item(nullptr, "Load later (wins over the mods above it)");
+                }
+                if (mod_order_changed) {
+                    ImGui::Dummy(ImVec2(0, 2 * scale));
+                    dim("Order changed: saved with Save or Play, read at the game's next start.");
+                } else if (r.m.enabled != r.was) {
+                    ImGui::Dummy(ImVec2(0, 2 * scale));
+                    dim("Changed: saved with Save or Play, read at the game's next start.");
+                }
+                ui::card_end();
+                ImGui::PopID();
+            }
+            if (mod_loose) {
+                ui::card_begin("##loose", ImVec2(w, 0), nullptr);
+                ImGui::TextUnformatted("Files in the mods folder itself");
+                dim(std::to_string(mod_loose) + (mod_loose == 1 ? " file" : " files") +
+                    ", always read, ahead of every mod. Move them into a folder of their own to switch them.");
+                ui::card_end();
+            }
         } else if (page == kPageSettings) {
             const float w = ImGui::GetContentRegionAvail().x;
             ui::card_begin("##folders", ImVec2(w, 0), "FOLDERS");
@@ -2328,13 +2450,13 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 ImGui::SetCursorScreenPos(p);
                 ImGui::Dummy(ImVec2(w, h));
             };
-            choice_row("Menu text size", "This window, F9 and F10; the window grows with it.", 128 * scale, [&] {
+            choice_row("Menu text size", "This window and F9; the window grows with it.", 128 * scale, [&] {
                 ui::combo("##textsize", &text_choice, kTextSizeLabels, static_cast<int>(std::size(kTextSizeLabels)));
                 ui::tooltip_for_item("Menu text size",
-                                     "The text in bbhost's own menus - this window and the in-game F9 and F10 menus - and everything in "
+                                     "The text in bbhost's own menus - this window and the in-game F9 menu - and everything in "
                                      "them with it, this window's own size included: 150% or 200% for a 1440p or 4K screen. 100% is the "
                                      "usual size (with Windows' display scaling). A window larger than the screen stops at the screen and "
-                                     "scrolls. Applies at once; F10 has the same setting.");
+                                     "scrolls. Applies at once; F9 has the same setting.");
             });
             // Menu hue and Menu vibrance: F10's sliders (a degree and a percent a
             // step, the value shown), saved at once; the reset beside each, or a
@@ -2356,17 +2478,17 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 ImGui::PopID();
             };
             ImGui::Dummy(ImVec2(0, 2 * scale));
-            choice_row("Menu hue", "The colours of this window, F9 and F10.", 380 * scale, [&] {
+            choice_row("Menu hue", "The colours of this window and F9.", 380 * scale, [&] {
                 colour_slider("##hue", "menu_hue", 361, -180, 1, "°", "Menu hue",
-                              "Turns the colours of bbhost's own menus - this window and the in-game F9 and F10 menus - round the "
+                              "Turns the colours of bbhost's own menus - this window and the in-game F9 menu - round the "
                               "colour wheel: 0 is their own blue and violet. The green, amber and red that mean ok, a warning and a "
-                              "problem stay as they are. Double-click for 0; F10 has the same setting.");
+                              "problem stay as they are. Double-click for 0; F9 has the same setting.");
             });
             ImGui::Dummy(ImVec2(0, 2 * scale));
             choice_row("Menu vibrance", "-100% is black and white.", 380 * scale, [&] {
                 colour_slider("##vibrance", "menu_vibrance", 201, -100, 1, "%%", "Menu vibrance",
                               "How much colour bbhost's own menus have: -100% is black and white, 0 their own, +100% the most. "
-                              "Double-click for 0; F10 has the same setting.");
+                              "Double-click for 0; F9 has the same setting.");
             });
             ImGui::Dummy(ImVec2(0, 2 * scale));
             {
@@ -2379,11 +2501,20 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                      "A file holding a GitHub token, for update checks while the releases are private.");
             ui::card_end();
             ImGui::Dummy(ImVec2(0, gap - st.ItemSpacing.y));
+            // F9's own Settings rows the window lacked (Kyo, 2026-12-18): the
+            // same settings and file.
+            ui::card_begin("##ingame", ImVec2(w, 0), "IN THE GAME");
+            {
+                static const char* const kKeys[] = {"discord_presence", "overlays"};
+                host_options_draw_setup_settings(kKeys, 2);
+            }
+            ui::card_end();
+            ImGui::Dummy(ImVec2(0, gap - st.ItemSpacing.y));
             ui::card_begin("##diagnostics", ImVec2(w, 0), "DIAGNOSTICS");
-            ui::toggle_row("Tooling and logging", "Leave it on when reporting a problem.", &tooling,
+            ui::toggle_row("Tooling and logging", "Off by default; turn it on when reporting a problem.", &tooling,
                            "The log and its window, the periodic reports in it, the stall detector, the GPU busy meter (GPU % beside "
-                           "the FPS counter) and the recent-draw history. Off gives the game that headroom: nothing is logged and no "
-                           "log window opens.");
+                           "the FPS counter) and the recent-draw history. They cost frame rate, so they are off by default: nothing "
+                           "is logged and no log window opens. Turn it on (or start with run-bbhost.bat) to send a log with a report.");
             ui::card_end();
         }
         ImGui::PopStyleVar();  // the fade

@@ -18,6 +18,40 @@ game dump for every file the game opens. A file at
 `<mods>/dvdroot_ps4/<path>` replaces the game's `dvdroot_ps4/<path>`. The log
 lists the files served from it (`FS overlay: ...`).
 
+### Mod packages
+
+Each folder in the mods folder named for a mod is a package, switched on or
+off as a whole in the launcher's Mods tab:
+
+```
+<mods>/Better Snow/dvdroot_ps4/...   the game's files it replaces, as in the game folder
+<mods>/Better Snow/mod.toml          optional: name, version, author, description, enabled = false
+```
+
+A mod made for JSGME (Generic Mod Enabler) works as it comes: its game
+folders (`map`, `chr`, `parts`, `menu`, ...) straight inside the mod's folder,
+without `dvdroot_ps4` around them. The game dump is never changed, so there is
+no install or uninstall step and nothing to back up.
+
+Mods load in the order the Mods tab lists them; its arrows move one up or
+down. Where two mods replace the same file, the one loaded later (lower in
+the list) wins. The order is saved in `bbhost.toml`:
+
+```toml
+[mods]
+"Better Snow" = true          # the switch; a folder name that is not a bare key is quoted
+[mod_order]
+"Better Snow" = 1             # 1 loads first
+"00 FPS MOD LITE" = 2
+```
+
+A mod with no place in `[mod_order]` loads after those that have one, by
+mod.toml's `priority` (lower first), then by name. Files put straight in the
+mods folder (`<mods>/dvdroot_ps4/...`) win over every mod. The Mods tab's
+"Make the example mod" (and opening a mods folder that is not there yet)
+writes `<mods>/Example-Mod`, an empty mod switched off, with a README on the
+layout.
+
 Files are matched by their path as the game requests it, so a replacement
 keeps the original's name and container format (`.dcx` stays compressed).
 

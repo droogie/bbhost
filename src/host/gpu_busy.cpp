@@ -227,10 +227,11 @@ void busy_init_locked() {
         host_log("gpu: busy meter off (BBHOST_GPU_BUSY=0)");
         return;
     }
-    // With tooling off it still runs when the performance overlay (F10) is on
-    // at the start: the bottleneck meter's verdict needs the GPU's load.
-    if (!host_tooling() && !(e && e[0] == '1') && !host_settings_ref().perf_overlay) {
-        host_log("gpu: busy meter off (tooling off; BBHOST_GPU_BUSY=1 or the performance overlay turns it on)");
+    // With tooling off it still runs when the performance overlay or the GPU
+    // busy graph (F9) is on at the start: the bottleneck meter's verdict needs
+    // the GPU's load, and the graph is it.
+    if (!host_tooling() && !(e && e[0] == '1') && !host_settings_ref().perf_overlay && !host_settings_ref().gpu_busy_graph) {
+        host_log("gpu: busy meter off (tooling off; BBHOST_GPU_BUSY=1, the performance overlay or the GPU busy graph turns it on)");
         return;
     }
     std::uint32_t nq = 0;

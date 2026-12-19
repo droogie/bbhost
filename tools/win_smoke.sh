@@ -1,4 +1,5 @@
 #!/bin/bash
+export BBHOST_TOOLING="${BBHOST_TOOLING:-1}"  # the log and reports these runs read (off by default since v0.2.38)
 # The smoke run for the Windows cross build: bbhost.exe under wine must reach
 # flip SMOKE_FLIPS (default 18, the same as the Linux smoke's title-screen
 # progress) and end itself there (BBHOST_EXIT_FLIP, exit 0) with the exit

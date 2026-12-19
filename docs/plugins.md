@@ -27,7 +27,7 @@ signed_only = false   # true: load only signed official plugins
 ```
 
 The setup window has a Plugins tab with the same switches and each plugin's
-settings. In game, F9 opens the patch and plugin menu over the game.
+settings. In game, F9 opens bbhost's menu over the game, its Plugins and Patches pages among the rest.
 
 ## A first plugin
 
@@ -597,12 +597,12 @@ machinery bbhost's PC Settings pages use, read from the player's dump
 (nothing of the game's is shipped). A menu is pages of the plugin's options
 table, and a page is a `BB_OPT_HEADING` with `BB_OPT_PANEL` or-ed in and the
 rows under it, up to the next heading. Those rows are not in the settings of
-the in-game plugin menu (F10); the menu shows them.
+the in-game plugin menu (F9); the menu shows them.
 
 **Declaring menus.** `BB_OPT_MENU` on a page's heading starts a menu, named
 by the heading's `def` (its label when `NULL`); the pages after it, up to the
 next `BB_OPT_MENU` heading, are that menu's, in L1/R1 order. For each named
-menu the plugin's entry in F10 has an *Open* button, and the game's System
+menu the plugin's entry in F9 has an *Open* button, and the game's System
 menu has a *Plugins* row (beside PC Settings) that lists every turned-on
 plugin's named menus - so a plugin needs only its table to have a menu: no
 input code. A plugin with no `BB_OPT_MENU` heading has one unnamed menu of
@@ -637,14 +637,14 @@ order: it is opened on top of another page, by a row or by `panel_open`.
 A page of more than eight rows scrolls. The game's fields hold about 24
 characters of a label and 18 of a value; longer ones are set smaller to fit,
 so keep them short. A row in the table is a setting: the config keeps it, and
-its changes come to `on_option` with its key, as the F10 settings' do.
+its changes come to `on_option` with its key, as the F9 settings' do.
 
 **The help line.** The dialog's line help is one line under the rows: the
 cursor's row's help, **its first sentence** (up to the first `.`, `!` or `?`
 followed by a space), cut at a word with `...` when it does not fit, then the
 menu's guide. The line holds about 68 characters inside the dialog's frame,
 the guide's included, so give each row a short first sentence that says what
-it does, and the details after it: F10 and the host's own panel show the
+it does, and the details after it: F9 and the host's own panel show the
 whole help.
 
 **Rows set at run time.** `panel_rows(name, page, rows, n)` gives `page` rows
@@ -659,7 +659,7 @@ menu is up or not. `panel_open(name, page)` opens a page on top of the one
 shown - from `on_action`, say, after filling the page with one item's
 details.
 
-**Showing a menu.** The System menu's *Plugins* row, F10's *Open* button, or
+**Showing a menu.** The System menu's *Plugins* row, F9's *Open* button, or
 `panel_show(name, &panel)` from the plugin's own key or button, at the title
 or in the world. `BbPanel.page` is the page to start at (`NULL`: the one shown
 last); `pages` and `page_count` name the pages of the menu in L1/R1 order when
@@ -695,7 +695,7 @@ menu in a panel of its own instead (logged once).
   until it is gone, as the game does when it opens a menu from another. One
   shown over a menu of the game's in the world takes that menu's place, as
   the game's own menus do, and closing it leaves the player in the world.
-  The overlay (F9, F10) opens over a menu and hides it until it closes.
+  The overlay (F9) opens over a menu and hides it until it closes.
 - The game's own interruptions close a centred menu: a loading screen coming
   up (lamp travel, the one after a death), a cutscene starting, or the
   player's character dying. `panel_state` then reads `shown` 0 and `closed`
@@ -715,11 +715,11 @@ menu in a panel of its own instead (logged once).
 
 The example below is `examples/plugins/menu/menu.c`, built with bbhost as
 `build/menu.so` (`menu.dll`); copy it into a `plugins/` folder and open its
-menu from F10:
+menu from F9:
 
 ```c
 /* An in-game menu (plugin API 29): a counter with two buttons, in the game's
- * own look. Its table names the menu, so the in-game plugin menu (F10) has an
+ * own look. Its table names the menu, so the in-game plugin menu (F9) has an
  * "Open Counter" button for it: the plugin has no input code at all. */
 #include "bbhost_plugin.h"
 
@@ -1024,7 +1024,7 @@ setup window can download the latest signed plugins from the newest release.
 | `quake` | Off until turned on. First person with Quake 3's movement and view: strafe jumping, bunny hopping (hold jump to keep hopping), crouching, the walls only characters meet (the invisible ones along ledges) as solid as the rest, creatures as solid as Quake 3's players, and a choice of physics - Quake 3 (VQ3, the default), CPMA, Quake 1 + CPMA, QuakeWorld and DeFRaG's. Five guns made of Bloodborne's (Cannon, Church Cannon, Piercing Rifle, Blunderbuss, Gatling Gun), always +10, firing from the view with each gun's own flash and sound: rockets and grenades at Quake 3's speeds (the grenade bouncing until its fuse), the Blunderbuss's and the Gatling Gun's own bullets, and a plasma of A Call Beyond's star or Blacksky Eye's shard; their blasts throw the player (rocket and grenade jumps, plasma climbing), and the gun that is up is drawn at the lower right with Quake 3's bob and kick. Field of view, mouse sensitivity, gravity and knockback are settings. While another plugin holds the world, or its camera has the picture (a free camera's, the world held or running), Quake holds too: the player stays where they were and the view as it was, and the keys and the mouse fly that camera alone. |
 | `lohit` | Off until turned on. The map's lo-hit collision drawn in place of the map's own geometry (the game's own WorldHitMan debug draw, with GROUP MASK > Map off): every part loaded (Whole map, the default), or the part you stand on and the parts connected to it, one step out; Hi-hit shows the detailed collision characters and objects use instead. Each mesh is built once into a vertex buffer of its own and drawn with two draws a frame, where the game's debug draw rebuilt every triangle each frame and copied it twice (the triangles' edges the game drew over the faces, a second draw costing the GPU more than the faces, are left out). Its depth (plugin API 17) is drawn ahead of the scene's objects too, so the game's occlusion culling skips what is behind its walls, as the map's own geometry would. It is drawn inside the scene ahead of its effects so fire, sparks, blood and mist show over it, by default in the launcher's deep violet (walls) and dark blue (floors); the Colours sliders set both (0-255, as they come out on the screen) for the lo-hit and the hi-hit. Pair it with Performance mode (the setup window's main page) for the post-effects off. |
 | `ps1` | Off until turned on. Bloodborne PS1: the 3D drawn as the first PlayStation drew it, the HUD and the menus left sharp at the window's size: its vertices snapped to a grid of the screen as it moves (Vertex snap: 240p, the PS1's own screen, by default; 480p, 360p, 120p or off), its textures unfiltered (no bilinear, trilinear or anisotropic filtering), its colour targets 8 bits a channel (8-bit colour, as the rgba8f patch makes them; the colour grading then steps between its table's entries too, where it is smooth without it), and the 3D at its own Resolution - Native (the Resolution setting, at most the window's), 480p, 360p or 240p, each as wide as the window's shape gives - brought up to the window pixel for pixel, with no smoothing. Upscaling and the anti-aliasing stand aside while it is on. Old-hardware sound (off by default) makes everything the game plays sound like an old console's sound chip: PS1 (22050 Hz, 12 bits, muffled above 10 kHz), Crunchy (11025 Hz, 8 bits, no low-pass going in, so it aliases) or Custom (a rate and bits of its own). Each option changes in the game (F9). |
-| `hunter_cam` | Off until turned on. Hunter Cam: the hunter from closer in. Over the shoulder: a close third-person camera over the right or left shoulder, as Silent Hill 2's remake frames its hero, pulled in at walls by the game's own sphere cast, with a key that swaps shoulders while playing (Tab by default), the wheel zooming it and the middle button resetting the zoom. First person (Z toggles it): the view from the hunter's eyes with only their gloves (the arm armour) and weapons drawn, Head bob riding the view on the head's bone, the mouse turning it and the view free to look 80 degrees up and down (the game's aim stops at 35 and 40; Look up/down limit sets it). Only where the camera stands moves: the stick, the lock-on and the aim keep the game's turning; Right stick speed multiplies it. Always face the camera keeps the hunter facing where the camera looks (the monocular's precision-shooting state) while the script is answered as locked on, so they strafe, run and sprint at full speed; X still opens, picks up and talks there, items (Blood Vials, papers, tools) take effect, the mouse turns the view (its own sensitivity and Y reverse), and Crosshair shows or hides the monocular's sight. Lock-on in first person lets the lock-on button work there (the game drops the lock each frame the hunter aims): locked on, the view follows the target from the eyes, the hunter faces it and strafes about it, and the mouse and the right stick switch targets instead of turning the view. Tank controls turn the hunter with the left stick's left and right (or A and D) at the Tank turn speed instead of stepping sideways, the view staying behind them, as in Resident Evil 4. Dodge is a slider: 0 always the roll, locked on too, and the stick's way while facing the camera or in first person; 1 a sidestep in the stick's direction (the omni-roll); the Modern Movement Lite patch keeps working beside it. Distance, side offset, height, eye height, fields of view (+% wider, as F10's Field of view) and swap time are settings, all live. During a cutscene, and while another plugin's camera has the picture (a free camera's), the camera, the facing and the body are the game's again - that camera's pictures show the whole hunter - and its keys and the mouse do nothing; Hunter Cam takes them up again after. |
+| `hunter_cam` | Off until turned on. Hunter Cam: the hunter from closer in. Over the shoulder: a close third-person camera over the right or left shoulder, as Silent Hill 2's remake frames its hero, pulled in at walls by the game's own sphere cast, with a key that swaps shoulders while playing (Tab by default), the wheel zooming it and the middle button resetting the zoom. First person (Z toggles it): the view from the hunter's eyes with only their gloves (the arm armour) and weapons drawn, Head bob riding the view on the head's bone, the mouse turning it and the view free to look 80 degrees up and down (the game's aim stops at 35 and 40; Look up/down limit sets it). Only where the camera stands moves: the stick, the lock-on and the aim keep the game's turning; Right stick speed multiplies it. Always face the camera keeps the hunter facing where the camera looks (the monocular's precision-shooting state) while the script is answered as locked on, so they strafe, run and sprint at full speed; X still opens, picks up and talks there, items (Blood Vials, papers, tools) take effect, the mouse turns the view (its own sensitivity and Y reverse), and Crosshair shows or hides the monocular's sight. Lock-on in first person lets the lock-on button work there (the game drops the lock each frame the hunter aims): locked on, the view follows the target from the eyes, the hunter faces it and strafes about it, and the mouse and the right stick switch targets instead of turning the view. Tank controls turn the hunter with the left stick's left and right (or A and D) at the Tank turn speed instead of stepping sideways, the view staying behind them, as in Resident Evil 4. Dodge is a slider: 0 always the roll, locked on too, and the stick's way while facing the camera or in first person; 1 a sidestep in the stick's direction (the omni-roll); the Modern Movement Lite patch keeps working beside it. Distance, side offset, height, eye height, fields of view (+% wider, as F9's Field of view) and swap time are settings, all live. During a cutscene, and while another plugin's camera has the picture (a free camera's), the camera, the facing and the body are the game's again - that camera's pictures show the whole hunter - and its keys and the mouse do nothing; Hunter Cam takes them up again after. |
 | Photo mode | Not one of bbhost's plugins: Nox-'s [bbhost-photo-mode-plugin](https://github.com/Noxde/bbhost-photo-mode-plugin) carries on bbphoto, the photo mode plugin API 29's calls were made for - the world held still and stepped, the controller and the keyboard read as its own, the HUD left out of the picture, a look over the area's own and its settings as the game's own dialog at the bottom right. A `photo_mode` plugin in a plugins folder, not switched off (`photo_mode = false` under `[plugins]`), keeps bbhost from loading bbphoto beside it, so the two never both answer L3 and P. |
 | `debug_menu` | Restores the developers' debug menu (`` ` `` opens it), in English or the developers' Japanese, and makes the debug font it draws with from the public-domain X11 fonts k14 and 7x14, so nothing has to be downloaded. Cheating against other players with it gets an account banned; trying it out online with friends is fine. |
 

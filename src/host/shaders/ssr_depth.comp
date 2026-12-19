@@ -1,0 +1,41 @@
+#version 450
+// The reflections' depth pyramid (host/ssr_pass.cpp): each texel the nearest
+// view distance of the texels it covers - of the G-buffer's raw depth for the
+// first level (half the scene's size), of the level above for the rest. Sky is
+// kSky. A ray marched over a level's texel is in front of everything in it
+// while it is nearer than this.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D src;
+layout(set = 0, binding = 1) uniform sampler nearest_s;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D dst;
+layout(push_constant) uniform Params {
+    ivec2 src_size;
+    ivec2 dst_size;
+    float a;      // view distance = r2w / (raw - a)
+    float r2w;
+    int first;    // the source is raw depth
+    int pad;
+} p;
+
+const float kSky = 65000.0;
+
+float view_z(const float raw) {
+    const float d = p.r2w / (raw - p.a);
+    return d > 0.0 && d < 60000.0 ? d : kSky;
+}
+
+void main() {
+    const ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(xy, p.dst_size))) return;
+    const ivec2 last = p.src_size - 1;
+    const ivec2 lo = min((xy * p.src_size) / p.dst_size, last);
+    const ivec2 hi = clamp(((xy + 1) * p.src_size + p.dst_size - 1) / p.dst_size - 1, lo, min(lo + 2, last));
+    float z = kSky;
+    for (int y = lo.y; y <= hi.y; ++y) {
+        for (int x = lo.x; x <= hi.x; ++x) {
+            const float v = texelFetch(sampler2D(src, nearest_s), ivec2(x, y), 0).r;
+            z = min(z, p.first != 0 ? view_z(v) : v);
+        }
+    }
+    imageStore(dst, xy, vec4(z));
+}

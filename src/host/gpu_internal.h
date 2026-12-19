@@ -387,6 +387,7 @@ struct Gpu {
     int udmabuf = -1;
     PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_props = nullptr;
     bool has_memory_budget = false;  // VK_EXT_memory_budget enabled
+    bool has_hdr_metadata = false;   // VK_EXT_hdr_metadata (Native+ HDR's swapchain metadata), enabled with a swapchain
     // Video memory: the device-local heap images, targets and the buffer
     // shadow's mirrors are made in, and what this process may hold in it - the
     // driver's budget when the device was made (the card's memory less what
@@ -441,6 +442,10 @@ struct Gpu {
     VkQueue present_queue = VK_NULL_HANDLE;  // the family's second queue, the presenter's own; null with one
     VkQueue fg_queues[3] = {};  // queues 2-4 for frame generation's present, image acquire and async work; null under five
     std::uint32_t family_queues = 0;
+    // A compute-only queue family (UINT32_MAX: none), and the family of
+    // fg_queues[2], frame generation's async work: that one's queue when it
+    // was made, else `family` (host/framegen.h).
+    std::uint32_t compute_family = UINT32_MAX, fg_async_family = 0;
     VkCommandPool pool = VK_NULL_HANDLE;
     // The command buffer being recorded and its fence/pool: aliases of
     // slots[slot] so the recording code does not care about slots. Recording
@@ -1136,6 +1141,11 @@ bool precompile_compute_recorded(const std::string& name, const std::vector<std:
 // holds them all (imported now when they are direct memory the GPU may reach),
 // avail bytes of it from the offset. A null buffer otherwise.
 Located locate(std::uint64_t va, std::uint64_t bytes = 1);
+// How many window imports have been retired (replaced by a merge, or let go
+// while idle; freed once the work recorded with them has run). A Located kept
+// past a lookup is good only while this has not moved: after, its buffer may
+// be one that is freed (the renderer's lock held).
+std::uint64_t imports_retired_locked();
 // The import of direct-memory chunk `chunk` holding [in, in + bytes) (offsets
 // in the chunk), made now when that lies in the chunk's GPU-visible span;
 // nullptr when it does not, or the import failed.
@@ -1857,6 +1867,10 @@ struct RtImage {
     VkImageView view = VK_NULL_HANDLE;
     ImageMemory memory;  // from the image heap (rt_image_memory, render.cpp)
     VkFormat format = VK_FORMAT_UNDEFINED;
+    // Native+ HDR (host/nativeplus.h): a target of the 16-bit chain is made RGBA16F (`format`) in
+    // place of the game's 8-bit format, which is this: what its guest memory holds - its size in
+    // memory (rt_guest_bytes_per_pixel) and the channel order its T#s name. UNDEFINED otherwise.
+    VkFormat guest = VK_FORMAT_UNDEFINED;
     std::uint32_t width = 0, height = 0;
     std::uint64_t base = 0;
     bool depth = false;
@@ -2073,6 +2087,37 @@ void upscale_capture_part_draw();  // a run part's draw captured (counted)
 void upscale_capture_note_moving(std::uint64_t index_va);  // a velocity-pass mesh's index buffer
 bool upscale_capture_moving(std::uint64_t index_va);
 bool upscale_camera_noted();
+// The frame's camera for the reflections (host/ssr_pass.cpp): tan_x, tan_y, a, r2w (view distance = r2w / (raw - a))
+// and the view-to-world rows (12). False with none noted this frame. Taken (the next frame notes its own) when
+// nothing else of the upscaler's path runs to do that.
+bool upscale_camera_for_ssr_locked(float out[16]);
+// bbhost's own screen space reflections (host/ssr_pass.cpp): on; what the frame's draws say - the deferred ambient
+// pass's sampled images, in its order, and its target's size; the light composite's target - whether the scene is
+// written and not yet reflected; and the pass, at the first draw after that composite.
+bool ssr_pass_on();
+// An image retired (defer_destroy_image): a depth view the pass keeps of it
+// goes with it. The pass knew its depth by the image's handle alone, and the
+// driver hands a freed handle to a later image - 219 times in a six-minute
+// run on a Radeon 8060S (the VA trace's driver binding reports) - so a depth
+// target freed while the pass was not running (an area loaded, the render
+// size changed, the targets' drain) and a new one made under its handle kept
+// the old view: the pass read freed memory, a GPU page fault (Kyo,
+// 2026-12-18, "read invalid" in no imported region, shortly after a drain).
+// Both under g.mu; g_depth_views_ended counts the views so ended.
+void ssr_pass_image_gone_locked(VkImage image);
+void upscale_pass_image_gone_locked(VkImage image);
+extern std::atomic<std::uint64_t> g_depth_views_ended;
+// Of the next depth images those passes met, ones under the ended image's handle - each, before, a read of freed memory.
+extern std::atomic<std::uint64_t> g_depth_handle_reused;
+void ssr_pass_note_ambient(const std::uint64_t* bases, int count, std::uint32_t w, std::uint32_t h);
+void ssr_pass_note_gbuffer(std::uint64_t normal, std::uint64_t gloss, std::uint64_t spec, std::uint64_t depth);  // a G-buffer draw's targets, by role
+void ssr_pass_note_scene(std::uint64_t base, std::uint32_t w, std::uint32_t h);
+bool ssr_pass_due();
+bool ssr_pass_run_locked();
+// The scene as YEBIS's copy (the post chain's first pass) takes it - its effects, particles and transparency drawn -
+// kept for the next frame's reflections (host/ssr_pass.cpp): whether the image at `base` is due, and the capture.
+bool ssr_pass_late_due(std::uint64_t base);
+void ssr_pass_capture_late_locked(RtImage& scene);
 // The game's velocity map (the motion blur's) for the upscaler's motion: a
 // pass of it drawn into the target at `base` (`kind` 1: the camera's
 // full-screen pass, 2: a mesh's own, 3: the camera's pass with the camera
@@ -2091,6 +2136,8 @@ void upscale_velo_clear_locked(RtImage& velo);
 // the map, the moving meshes' motion over what is around them.
 bool upscale_velo_copy_due(std::uint64_t base);
 void upscale_velo_copy_locked(RtImage& velo);
+bool upscale_particles_copy_due(std::uint64_t base);
+void upscale_particles_copy_locked(RtImage& scene);
 std::uint64_t upscale_pass_calls();
 // Copies left unmade (render.cpp, BBHOST_COPY_ELIDE; the rule in host/copy_elide.h).
 // copy_elide_live and copy_elide_hides only read (a run part may ask); the rest is
@@ -2464,6 +2511,9 @@ std::uint32_t tsharp_dim(std::uint32_t type, bool& arrayed);
 // image to match (TranslateOptions::image_dims, bits 8-9 of the dim).
 std::uint32_t tsharp_kind(const std::uint32_t* w);
 std::size_t format_bytes_per_pixel(VkFormat format);
+// The format a render target's guest memory holds: its own, or the game's for a Native+ chain
+// target (RtImage::guest).
+inline VkFormat rt_guest_format(const RtImage& r) { return r.guest != VK_FORMAT_UNDEFINED ? r.guest : r.format; }
 void textures_report();
 // What is resolving textures on this thread (a draw token's kind, "dispatch",
 // "upload token", ...), for the census of surfaces no GX resource covers;
@@ -2533,6 +2583,8 @@ void render_orphans_locked(OrphanImages out[2]);
 // image view, a surface or a render target is created or destroyed, so a
 // remembered descriptor cannot resolve to a view that is gone or stale.
 void bump_view_epoch();
+// A render target lookup could answer otherwise now (render.cpp target_image's memo answers again).
+void render_targets_changed_locked();
 std::string view_epoch_sites_report();  // BBHOST_EPOCH_SITES=1
 std::uint64_t view_epoch();  // moves whenever a view or image is let go (textures.cpp)
 std::uint64_t textures_upload_count();
@@ -2836,7 +2888,7 @@ void textures_prewait_for_submit();                 // without g.mu: the same wa
 // `deferrable`: the creating thread's job (host_gpu_texture_create_ahead), whose upload may be recorded once its
 // copy is done (BBHOST_GXVK_AHEAD_DEFER, textures.cpp).
 bool textures_create_ahead_locked(const std::uint32_t* tsharp, std::uint64_t gen = 0, bool deferrable = false);
-bool textures_upload_region_locked(std::uint64_t base, const std::uint32_t* tsharp, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
+bool textures_upload_region_locked(std::uint64_t base, const std::uint32_t* tsharp, std::uint64_t gen, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
                                    std::uint32_t y, std::uint32_t w, std::uint32_t h, const void* data, std::size_t bytes, std::uint32_t row_bytes);
 bool textures_copy_image_region_locked(const GpuImageCopy& c);
 // A colour target created where a shader stored a texture of its size and
@@ -3047,8 +3099,14 @@ public:
     void clear_depth_stencil_image(VkImage image, VkImageLayout layout, const VkClearDepthStencilValue& value, std::uint32_t n,
                                    const VkImageSubresourceRange* ranges);
     void copy_image(VkImage src, VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout, std::uint32_t n, const VkImageCopy* regions);
+    // The same regions blitted (nearest): a copy between two formats of other sizes - a Native+
+    // chain target (RGBA16F) and the game's 8-bit image of it.
+    void blit_image(VkImage src, VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout, std::uint32_t n, const VkImageCopy* regions);
 };
 Rec& rec();
+// vkCmdBlitImage of copy regions, nearest (Rec::blit_image).
+void record_blit_regions(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout, std::uint32_t n,
+                         const VkImageCopy* regions);
 
 // State a pipeline linked from libraries takes per draw.
 struct DrawLibraryState {
@@ -3082,6 +3140,8 @@ constexpr std::uint32_t kMaxVertexBindings = 16;
 void record_library_state(VkCommandBuffer cmd, const DrawLibraryState& s, bool has_depth_bounds);
 void record_stencil_words(VkCommandBuffer cmd, const std::uint32_t words[6]);
 void record_draw_call(VkCommandBuffer cmd, const DrawCall& call);
+// Native+ HDR: the draw again with `second` bound, then `restore` (DrawCmds::second_draw).
+void record_second_draw(VkCommandBuffer cmd, VkPipeline second, VkPipeline restore, const DrawCall& call);
 
 // One draw's descriptor writes and commands. Deferred (and the recorder on),
 // they go into a packet the recorder thread replays, handed over when this
@@ -3141,6 +3201,9 @@ public:
     void vertex_buffers(std::uint32_t n, const VkBuffer* buffers, const VkDeviceSize* offsets);
     void marker(std::uint32_t value);  // AMD's buffer markers before the draw (gpu_write_markers)
     void draw(const DrawCall& call);
+    // Native+ HDR: after the draw, the same draw with `second` bound, then `restore` bound again
+    // (a composite's HDR draw, host/nativeplus.h).
+    void second_draw(VkPipeline second, VkPipeline restore, const DrawCall& call);
     // Ending the current pass (vkCmdEndRendering and, unless `barrier` is
     // false, the barrier after it) and beginning one; a pass end's barrier
     // owed from earlier (lazy pass barriers). False when the packet cannot

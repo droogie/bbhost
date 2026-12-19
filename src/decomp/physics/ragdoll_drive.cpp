@@ -37,9 +37,12 @@
 // bodies' struct; nothing reads the drive's result.
 //
 // A leaf: entered straight from the game's code, it touches only the game's
-// memory and its own globals. It is on the decomp list only with the frame
-// clock on; BBHOST_RAGDOLL_STEP=0 leaves it off too (the frame-rate code then
-// writes the rate's step into the constructor, as with the clock off).
+// memory and its own globals. It is on the decomp list at every converted
+// rate - the frame clock on, or off and published for what counts game time by
+// default (frame_clock::publishing) - since a cap the PC does not reach is the
+// common case (a 960 cap at 110 frames a second: the drive's gains acted nine
+// times). BBHOST_RAGDOLL_STEP=0 leaves it off (the frame-rate code then writes
+// the rate's step into the constructor).
 // BBHOST_DECOMP_COMPARE=1 runs the game's version with the step ours hands,
 // and checks ours' reading of the tests and the stores against what it does.
 #include "decomp/decomp.h"
@@ -190,10 +193,10 @@ bool ragdoll_drive_body_ok(const std::uint8_t* entry) {
 }
 
 void decomp_physics_ragdoll_drive_add() {
-    // Only with the frame clock on (engine/frame_rate.cpp's kHandedOver keeps
-    // the constructor's 1/30 for it then), and not with BBHOST_RAGDOLL_STEP=0.
+    // At a converted rate, the frame clock on or only published (engine/frame_rate.cpp's kHandedOver keeps the
+    // constructor's 1/30 for it then - by default), and not with BBHOST_RAGDOLL_STEP=0.
     const char* e = std::getenv("BBHOST_RAGDOLL_STEP");
-    if (!frame_clock::on() || (e && e[0] == '0')) return;
+    if ((!frame_clock::on() && !frame_clock::publishing()) || (e && e[0] == '0')) return;
     DecompFunction fn{"sub_ae4600", "physics", kDrive, kEntry, sizeof(kEntry), reinterpret_cast<void*>(&ragdoll_drive), DecompKind::Leaf,
                       &g_game_drive};
     fn.compare = reinterpret_cast<void*>(&compare_drive);

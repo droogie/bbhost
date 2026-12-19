@@ -162,7 +162,7 @@ const char kOurDeckName[] = "PCDeck";
 // Items. Each is read once at start, which its line help says.
 const char kOurEnhanceName[] = "PCEnhance";
 // The upscaler and what goes with it - Upscaling, its quality, Sharpness, Frame
-// generation, Reflection quality: the launcher's and F10's Graphics rows that
+// generation, character motion: the launcher's and F10's Graphics rows that
 // PC Graphics, whose seven slots are full, has no room for.
 const char kOurUpscaleName[] = "PCUpscale";
 
@@ -235,7 +235,7 @@ constexpr std::uint32_t kSystemUpscaleRowId = 110014;
 // motion (125006; 125041 Precise, 125042 Off), then the two pick
 // lists - Upscaling (125032..125035, TAA 125040) and its quality
 // (125036..125039).
-constexpr std::uint32_t kUpFrameGen = 125000, kUpSharpness = 125001, kUpReflection = 125002, kUpScaler = 125003,
+constexpr std::uint32_t kUpFrameGen = 125000, kUpSharpness = 125001, kUpScaler = 125003,
                         kUpQuality = 125004, kUpTaaStrength = 125005, kUpCharMotion = 125006;
 // PC Enhancements, 124000: six toggles, each for the next start (124000
 // was The Old Hunters, part of bbhost since: engine/patch_manifest.cpp).
@@ -248,7 +248,7 @@ constexpr std::uint32_t kDeckFrameRate = 123000, kDeckModelDetail = 123001;
 // Settings.
 constexpr std::uint32_t kCtlCamera = 118000, kCtlSensitivity = 118001, kCtlInvertX = 118002, kCtlInvertY = 118003;
 constexpr std::uint32_t kCtlFov = 118004;  // shown in PC Camera
-constexpr std::uint32_t kCamDistance = 121000, kCamHeight = 121001, kCamMouseAutoRotation = 121002;
+constexpr std::uint32_t kCamDistance = 121000, kCamHeight = 121001, kCamAutoRotate = 121002, kCamChase = 121004;
 constexpr std::uint32_t kCamTuning = 121003;  // its two entries: 121030 FPS++ (Kyo), 121031 Original
 constexpr std::uint32_t kCtlMouseMenu = 116002, kCtlDrawCursor = 116003;
 // Key Bindings, 119000: the page row, seven placeholder rows whose captions
@@ -724,13 +724,21 @@ constexpr int kControlsRows = 4 + static_cast<int>(sizeof(g_ctl_pointer) / sizeo
 Slider g_cam_fov{"fov", kCtlFov, 0, 0xff};
 Slider g_cam_distance{"camera_distance", kCamDistance, 5, 0xff};
 Slider g_cam_height{"camera_height", kCamHeight, 5, 0xff};
-Toggle g_cam_mouse_auto_rotation{"mouse_auto_rotation", kCamMouseAutoRotation, 0, 0xff};
+// Camera chase and Camera auto-rotate: pick lists of three, each the setting's
+// index (host/options.cpp camchase, cam_auto_rotate).
+const Choice kCamChases[3] = {{0, 121040}, {1, 121041}, {2, 121042}};
+const Choice kCamAutoRotates[3] = {{0, 121050}, {1, 121051}, {2, 121052}};
+std::int32_t g_cam_chase = 0, g_cam_chase_last = -1, g_cam_auto_rotate = 2, g_cam_auto_rotate_last = -1;
+void seed_camera_lists() {
+    g_cam_chase = g_cam_chase_last = std::max(0, host_opt_index("camchase"));
+    g_cam_auto_rotate = g_cam_auto_rotate_last = std::max(0, host_opt_index("cam_auto_rotate"));
+}
 // And its tuning above 30 fps (engine/frame_rate.cpp): a left/right choice of
 // two the port names, as the setting's index - 0 FPS++, 1 Original - read
 // when the game starts, so a change shows at once and applies then.
 const Choice kCameraTunings[2] = {{0, 121030}, {1, 121031}};
 std::uint8_t g_cam_tuning = 0, g_cam_tuning_last = 0xff;
-constexpr int kCameraRows = 4;
+constexpr int kCameraRows = 5;
 
 // Steam Deck (on one only, host_steam_deck): the frame rate as a left/right
 // choice of the two configurations - 0 is 30 fps at the screen's 1280x800, 1
@@ -762,7 +770,7 @@ constexpr int kEnhanceRows = static_cast<int>(sizeof(g_enhance) / sizeof(g_enhan
 // PC Upscaling: the settings by their index, as F10 and the setup window keep
 // them (host/options.cpp) - one setting, one order, three front ends. Frame
 // generation a toggle (on Windows alone: AMD's FidelityFX, no row elsewhere),
-// Sharpness a slider (its 0-100% in tenths), Reflection quality a left/right
+// Sharpness a slider (its 0-100% in tenths), character motion a left/right
 // pair, and the two lists last: a pick list opens over the rows under it (as
 // PC Settings' two do).
 Toggle g_up_frame_gen{"frame_generation", kUpFrameGen, 0, 0xff};
@@ -771,10 +779,9 @@ Slider g_up_sharpness{"sharpness", kUpSharpness, 0, 0xff};
 // has no rows that hide (F10 and the setup window show it under Upscaling, with
 // TAA alone).
 Slider g_up_taa_strength{"taa_strength", kUpTaaStrength, 0, 0xff};
-const Choice kReflectionQualities[2] = {{0, 125030}, {1, 125031}};
-std::uint8_t g_up_reflection = 0, g_up_reflection_last = 0xff;
-// Character motion: Precise or Off (the game's velocity map alone), a pair as
-// Reflection quality is.
+// Character motion: Precise or Off (the game's velocity map alone), a left/right
+// pair. (Reflection quality, 125002 and its 125030/125031, left the section:
+// reflections are On/Off at a quarter size, host/options.cpp.)
 const Choice kCharMotions[2] = {{0, 125041}, {1, 125042}};
 std::uint8_t g_up_char_motion = 0, g_up_char_motion_last = 0xff;
 // Off, TAA, FSR 3, FSR 4, DLSS: the option's own order (host/options.cpp), TAA's message after the list's.
@@ -848,7 +855,6 @@ void seed_upscale() {
     seed(g_up_frame_gen);
     seed(g_up_sharpness);
     seed(g_up_taa_strength);
-    g_up_reflection = g_up_reflection_last = static_cast<std::uint8_t>(std::max(0, host_opt_index("ssr_quality")) == 1 ? 1 : 0);
     g_up_char_motion = g_up_char_motion_last = static_cast<std::uint8_t>(host_opt_index("char_motion") == 1 ? 1 : 0);
     g_up_scaler = g_up_scaler_last = std::max(0, host_opt_index("upscaler"));
     g_up_quality = g_up_quality_last = std::max(0, host_opt_index("upscale_quality"));
@@ -871,10 +877,6 @@ void push_upscale() {
             value = last = std::max(0, host_opt_index(key));
         }
     };
-    std::int32_t reflection = g_up_reflection, reflection_last = g_up_reflection_last;
-    pick("ssr_quality", reflection, reflection_last);
-    g_up_reflection = static_cast<std::uint8_t>(reflection);
-    g_up_reflection_last = static_cast<std::uint8_t>(reflection_last);
     std::int32_t char_motion = g_up_char_motion, char_motion_last = g_up_char_motion_last;
     pick("char_motion", char_motion, char_motion_last);
     g_up_char_motion = static_cast<std::uint8_t>(char_motion);
@@ -1056,8 +1058,6 @@ GUEST_ABI void pc_upscale_handler(void* dialog, void* params) {
 #endif
     add_slider_row(dialog, &g_up_sharpness.value, g_up_sharpness.id, default_of(g_up_sharpness));
     add_slider_row(dialog, &g_up_taa_strength.value, g_up_taa_strength.id, default_of(g_up_taa_strength));
-    add_pair_row(dialog, &g_up_reflection, kUpReflection, kReflectionQualities,
-                 static_cast<std::uint8_t>(std::max(0, host_opt_default_index("ssr_quality")) == 1 ? 1 : 0));
     add_pair_row(dialog, &g_up_char_motion, kUpCharMotion, kCharMotions,
                  static_cast<std::uint8_t>(host_opt_default_index("char_motion") == 1 ? 1 : 0));
     // The upscalers this platform offers, and the one chosen (host/upscaler.h upscaler_offered).
@@ -1090,7 +1090,7 @@ GUEST_ABI void pc_controls_handler(void* dialog, void* params) {
     log_rows("PCControls", dialog, kControlsRows, kControlsRows);
 }
 
-// PC Camera: three sliders, the auto-rotation toggle and the tuning's pair.
+// PC Camera: three sliders, then the chase's and the auto-rotation's pick lists (last, as every list is).
 GUEST_ABI void pc_camera_handler(void* dialog, void* params) {
     host_log("pc-options: PCCamera opened, dialog=%p params=%p", dialog, params);
     alignas(16) std::uint8_t scratch[0x100]{};
@@ -1099,9 +1099,9 @@ GUEST_ABI void pc_camera_handler(void* dialog, void* params) {
         seed(*c);
         add_slider_row(dialog, &c->value, c->id, default_of(*c));
     }
-    seed(g_cam_mouse_auto_rotation);
-    add_toggle_row(dialog, &g_cam_mouse_auto_rotation.value, g_cam_mouse_auto_rotation.id,
-                   default_of(g_cam_mouse_auto_rotation));
+    seed_camera_lists();
+    add_list_row(dialog, &g_cam_chase, kCamChase, kCamChases, 3, std::max(0, host_opt_default_index("camchase")));
+    add_list_row(dialog, &g_cam_auto_rotate, kCamAutoRotate, kCamAutoRotates, 3, std::max(0, host_opt_default_index("cam_auto_rotate")));
     log_rows("PCCamera", dialog, kCameraRows, kCameraRows);
 }
 
@@ -2066,7 +2066,7 @@ void option_menu_poll() {
         seed(g_cam_fov);
         seed(g_cam_distance);
         seed(g_cam_height);
-        seed(g_cam_mouse_auto_rotation);
+        seed_camera_lists();
         seed_camera_tuning();
         seed_controls();
         seed_deck();
@@ -2124,7 +2124,19 @@ void option_menu_poll() {
     push(g_cam_fov);
     push(g_cam_distance);
     push(g_cam_height);
-    push(g_cam_mouse_auto_rotation);
+    {
+        const auto pick = [](const char* key, std::int32_t& value, std::int32_t& last) {
+            if (value != last) {
+                last = value;
+                host_opt_set_index(key, value);
+                host_log("pc-options: %s entry %d from the System menu", key, value);
+            } else if (std::max(0, host_opt_index(key)) != last) {
+                value = last = std::max(0, host_opt_index(key));
+            }
+        };
+        pick("camchase", g_cam_chase, g_cam_chase_last);
+        pick("cam_auto_rotate", g_cam_auto_rotate, g_cam_auto_rotate_last);
+    }
     if (g_cam_tuning != g_cam_tuning_last) {
         g_cam_tuning_last = g_cam_tuning;
         host_opt_set_index("camera_tuning", g_cam_tuning);

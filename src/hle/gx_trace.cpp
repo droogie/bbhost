@@ -908,9 +908,15 @@ thread_local unsigned t_records_cached = 0;
 // 1,270 draws, Central Yharnam and Old Yharnam within their spread. Round 6's
 // gate at 60 fps: the GX workers 7-9 points of a core busier together for it,
 // and nothing gained - a paced frame does not wait for the command processor.
-// So by default it packs only where the command processor limits the frame
-// rate: above 60 (the game's pace, hle_video_game_pace, chosen before the
-// trace arms); not at 30 and 60. Set in hle_gx_trace_arm.
+// Packed by default at every pace since 2026-12-18 (bindless descriptors on,
+// Radeon 8060S, Central Yharnam, headless 1080p, alternating runs): the
+// command processor uncapped and the limit, 121.6 / 121.8 / 125.2 fps against
+// 109.7 / 112.8 / 118.1; at a 60 cap the command processor 45.5% of a core
+// against 51.7%, the five GX workers ~2.5 points each busier, all threads 150%
+// against 160% - work off the one serial thread onto the parallel ones, which
+// is the frame wherever the command processor limits it (a Steam Deck's at 60:
+// not measured). Compare mode found 0 of 9.9M draws differing. Set in
+// hle_gx_trace_arm; BBHOST_GX_PACKED_RECORDS=0: the sparse set.
 int g_packed_records = 0;
 // The set a GX thread snapshots a draw into before packing it: the same set
 // draw after draw, so in its caches, where a pooled set comes back cold.
@@ -3217,6 +3223,14 @@ bool clear_rtv_view(const std::uint64_t* f) {
     return clear_view_token(ctx, c);
 }
 
+// hle_gx_depth_clear_rect_next's request, for this thread's next depth clear.
+struct ClearRect {
+    std::uint32_t extent = 0;
+    std::uint16_t x = 0, y = 0, w = 0, h = 0;
+};
+thread_local ClearRect t_clear_rect;
+std::atomic<std::uint64_t> g_cv_rects_refused{0};
+
 // The depth-stencil clear's view: f is 0x2ab5f50's frame (rdi ctx, rsi the
 // view's Gnm depth target = view + 0x10, rdx resource, rcx stencil, r8
 // flags: 1 depth, 2 stencil; the depth in xmm0, which the prologue stub
@@ -3246,6 +3260,18 @@ bool clear_dsv_view(const std::uint64_t* f) {
     c.om_stencil &= 0xff;
     c.extent = clear_view_extent(view, res, 0);
     c.gen = static_cast<std::uint32_t>(gx_view_gen(view));
+    if (t_clear_rect.w && c.extent == t_clear_rect.extent) {
+        c.rect[0] = t_clear_rect.x;
+        c.rect[1] = t_clear_rect.y;
+        c.rect[2] = t_clear_rect.w;
+        c.rect[3] = t_clear_rect.h;
+        t_clear_rect.w = 0;
+        if (!clear_view_token(ctx, c)) {
+            g_cv_rects_refused.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        return true;
+    }
     // GX's own pass builds HTILE from the output merger's depth clear, and
     // its quad (no HTILE) writes the argument.
     if (c.htile && c.om_depth != c.depth_value) g_cv_depth_differs.fetch_add(1, std::memory_order_relaxed);
@@ -3362,6 +3388,7 @@ struct GuestUpload {
     std::uint64_t base;
     std::uint32_t tsharp[8];
     std::uint32_t mip, layer, x, y, w, h, row_bytes;
+    std::uint64_t gen;  // the resource's generation at the call (0: not known)
     std::vector<std::uint8_t> data;
 };
 const bool g_native_uploads = [] {
@@ -3427,6 +3454,10 @@ std::uint64_t native_upload(const std::uint64_t* f) {
         g_upload_no_tsharp.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
+    // Which resource the rows are for: by the token the memory's surface may
+    // still be a dead resource's image (retirement waits for the GPU), which
+    // must not take them.
+    if (GxResourceInfo ri; gx_resource_at(memory, 1, &ri) && ri.memory == memory) up.gen = ri.gen;
     up.mip = subresource % mips;
     up.layer = subresource / mips;
     const std::uint32_t mw = std::max(1u, static_cast<std::uint32_t>(width) >> up.mip), mh = std::max(1u, static_cast<std::uint32_t>(height) >> up.mip);
@@ -6831,20 +6862,14 @@ void hle_gx_trace_arm(GuestMemory* mem) {
     g_slide = mem->slide;
     g_image_size = mem->size;
     {
-        const int pace = hle_video_game_pace();
         const char* e = std::getenv("BBHOST_GX_PACKED_RECORDS");
-        g_packed_records = e && e[0] ? std::atoi(e) : (pace == 0 || pace > 60) ? 1 : 0;
+        g_packed_records = e && e[0] ? std::atoi(e) : 1;
         if (e && e[0]) {
             host_log("gx-native: a draw's records %s (BBHOST_GX_PACKED_RECORDS=%d)", g_packed_records ? "packed at the call" : "handed over as the sparse set",
                      g_packed_records);
-        } else if (g_packed_records) {
-            host_log("gx-native: a draw's records packed at the call: the game runs at %d, where the command processor limits the frame "
-                     "rate (BBHOST_GX_PACKED_RECORDS=0: the sparse set)",
-                     pace);
         } else {
-            host_log("gx-native: a draw's records handed over as the sparse set: the game is paced at %d, where packing costs the GX threads "
-                     "more than it saves the command processor (BBHOST_GX_PACKED_RECORDS=1: packed)",
-                     pace > 0 ? pace : 30);
+            host_log("gx-native: a draw's records packed at the call, on the GX threads, which the command processor reads in one run "
+                     "(BBHOST_GX_PACKED_RECORDS=0: the sparse set)");
         }
     }
     void* host = thunk_wrap(reinterpret_cast<void*>(&gx_hook));
@@ -7206,6 +7231,12 @@ bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t
     return true;
 }
 
+void hle_gx_depth_clear_rect_next(std::uint32_t extent, std::uint16_t x, std::uint16_t y, std::uint16_t w, std::uint16_t h) {
+    t_clear_rect = ClearRect{extent, x, y, w, h};
+}
+bool hle_gx_depth_clear_rects_work() { return g_clear_views == 2 && g_native == 2 && g_backend == 1; }
+std::uint64_t hle_gx_depth_clear_rects_refused() { return g_cv_rects_refused.load(std::memory_order_relaxed); }
+
 void hle_gx_clear_token(std::uint64_t id) {
     GpuClearView c;
     {
@@ -7242,7 +7273,7 @@ void hle_gx_upload_token(std::uint64_t id) {
         up = std::move(it->second);
         g_uploads.erase(it);
     }
-    host_gpu_upload_region(up.base, up.tsharp, up.mip, up.layer, up.x, up.y, up.w, up.h, up.data.data(), up.data.size(), up.row_bytes);
+    host_gpu_upload_region(up.base, up.tsharp, up.gen, up.mip, up.layer, up.x, up.y, up.w, up.h, up.data.data(), up.data.size(), up.row_bytes);
 }
 
 void hle_gx_fill_token(std::uint64_t id, const std::uint32_t* ctx) {
@@ -8405,6 +8436,33 @@ bool hle_gx_native_fed(std::uint64_t id) {
     NativeSlot& slot = native_slot(id);
     const int st = slot.state.load(std::memory_order_acquire);
     return st >= 2 && slot.id == id && slot.fed;
+}
+
+// The command processor's lookahead three tokens deep (hle_gx_native_prefetch_at): each step reads only lines
+// the step before it asked for a draw earlier. Depth 2: the slot's lines. 1: from the slot, the records' headers
+// (the bit masks and counts the records are found by) - or, packed, the records whole. 0: from those headers, the
+// lines of the records the draw will read. At two deep (BBHOST_TOKEN_PREFETCH_DEPTH=2: hle_gx_native_prefetch's
+// `next`) the headers were asked for and read in the same step, and that read stood on lines a GX thread's core had
+// just written: 4-6% of bb-cp0's samples uncapped at Central Yharnam.
+void hle_gx_native_prefetch_at(std::uint64_t id, int depth) {
+    NativeSlot& slot = native_slot(id);
+    if (depth >= 2) {
+        const auto* lines = reinterpret_cast<const char*>(&slot);
+        for (std::size_t off = 0; off < sizeof(NativeSlot); off += 64) __builtin_prefetch(lines + off);
+        return;
+    }
+    if (slot.state.load(std::memory_order_acquire) != 2 || slot.id != id) return;
+    const GxDrawRecords* rec = slot.draw.records.get();
+    if (!rec) return;
+    if (g_packed_records == 1) {
+        if (depth == 1) prefetch_packed(rec, slot.draw.records_bytes);
+        return;
+    }
+    if (depth == 1) {
+        for (const GxStageRecords& s : rec->stage) __builtin_prefetch(&s);
+        return;
+    }
+    prefetch_records(*rec);
 }
 
 void hle_gx_native_prefetch(std::uint64_t id, bool next) {

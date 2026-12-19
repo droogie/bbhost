@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
+#include <vector>
 
 namespace {
 
@@ -160,6 +161,7 @@ constexpr std::uint64_t kSetReturnPointEntity = 0x196d110;  // GameStateMan: Ret
 constexpr std::uint64_t kSetUseReturnPoint = 0x196d0e0;     // GameStateMan +0x1524: the next load places the player there
 std::uint32_t g_unlock_block = 0;  // the block the last unlock ran in (one per load)
 std::int32_t g_lamp_warp = 0;      // under g_warp_mu
+std::vector<std::pair<std::uint32_t, bool>> g_flag_sets;  // under g_warp_mu: test flag requests
 
 void unlock_lamps(std::uint32_t block) {
     const std::uint64_t man = ptr(slot(kEventFlagMan));
@@ -193,7 +195,26 @@ bool world_lamp_warp_queue(std::int32_t return_point) {
     return true;
 }
 
+bool world_event_flag_queue(std::uint32_t id, bool on) {
+    if (!g_ok || !g_warp_enabled || !id) return false;
+    std::lock_guard<std::mutex> lk(g_warp_mu);
+    g_flag_sets.emplace_back(id, on);
+    return true;
+}
+
 void world_chr_tick() {
+    std::vector<std::pair<std::uint32_t, bool>> flags;
+    {
+        std::lock_guard<std::mutex> lk(g_warp_mu);
+        flags.swap(g_flag_sets);
+    }
+    if (!flags.empty()) {
+        const std::uint64_t man = ptr(slot(kEventFlagMan));
+        for (const auto& [id, on] : flags) {
+            if (man) hle_call_guest<std::int64_t>(reinterpret_cast<void*>(static_cast<std::uintptr_t>(slot(kSetEventFlag))), man, id, on ? 1 : 0);
+            host_log("world: event flag %u %s%s", id, on ? "set" : "cleared", man ? "" : " - dropped: no SprjEventFlagMan yet");
+        }
+    }
     if (g_unlock) {
         std::uint32_t b = 0;
         if (world_player_block(&b) && b != g_unlock_block) {

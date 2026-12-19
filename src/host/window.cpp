@@ -1,4 +1,5 @@
 #include "host/window.h"
+#include "host/pace_trace.h"
 #include "host/plugin_panel.h"
 #include "core/host_clock.h"
 #include "core/portable.h"
@@ -17,11 +18,15 @@
 #include "host/settings.h"
 #include "host/overlay.h"
 #include "host/plugins.h"
+#include "host/perf_graphs.h"
 #include "host/perf_meter.h"
 #include "host/present_pass.h"
+#include "host/nativeplus.h"
+#include "host/nativeplus_present.h"
 #include "host/ingame_menu.h"
 #include "host/audio.h"
 #include "host/foreign_hooks.h"
+#include "core/trophies.h"
 #include "host/gpu.h"
 #include "host/slow_calls.h"
 #include "log.h"
@@ -162,6 +167,20 @@ std::atomic<int> g_mode_w{0}, g_mode_h{0};
 // Stay borderless: Borderless never made exclusive (exclusive_policy).
 std::atomic<bool> g_want_stay_borderless{false};
 std::atomic<bool> g_want_vsync{true};
+// When a rebuild was last asked for by a setting - V-Sync, frame generation
+// (host_window_recreate_swapchain) - (host_clock_monotonic_ns): it waits until
+// the settings have stood kRebuildSettleNs, so clicking through Off, On and
+// Variable rebuilds once. Each rebuild with frame generation on ends AMD's
+// swapchain and makes another, 150-190 ms of no frames; one made 16 frames
+// after the last failed, our own after it too, and the presenter went on to
+// acquire from no swapchain - a crash in the driver, then the GPU lost (Kyo,
+// 2026-12-18, flipping V-Sync to make it crash). And AMD's swapchain is not
+// ended before it has presented kFgMinPresents frames (framegen_presents), up
+// to kFgMinPresentsNs after the ask: ended a frame or two after its making,
+// twice, AMD's destroy never came back.
+std::atomic<std::uint64_t> g_rebuild_asked_ns{0};
+constexpr std::uint64_t kRebuildSettleNs = 400'000'000ull, kFgMinPresentsNs = 2'000'000'000ull;
+constexpr std::uint64_t kFgMinPresents = 10;
 // When the presenting thread last finished a present, and how many it has
 // finished: with V-Sync on that instant is a display vblank, which is the
 // phase the flip clock steers towards.
@@ -362,8 +381,14 @@ struct Presenter {
     VkQueue present_queue = VK_NULL_HANDLE;  // this thread's own, when the device has one
     void* fg_queues[3] = {};                 // frame generation's three (host/gpu.h), null without them
     std::uint32_t family = 0;
+    std::uint32_t fg_async_family = 0;  // fg_queues[2]'s (host/gpu.h)
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
+    // Native+ HDR (host/nativeplus.h): an HDR10 or scRGB swapchain, presented by its own pass
+    // (host/nativeplus_present.h); the overlay and the menus draw into its layer.
+    VkColorSpaceKHR space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    bool hdr = false;
+    float hdr_metadata[2] = {};  // the peak and Game Brightness last given to the swapchain
     VkExtent2D extent{};
     std::vector<VkImage> images;
     std::vector<VkImageView> views;  // for the overlay's dynamic rendering, and FSR's RCAS when `storage`
@@ -490,6 +515,47 @@ bool present_gpu_wait_default(VkDriverId driver) {
     const char* e = std::getenv("BBHOST_PRESENT_GPU_WAIT");
     if (e) return e[0] == '1';
     return !present_legacy() && driver == VK_DRIVER_ID_AMD_PROPRIETARY;
+}
+
+// Whether the picture is the game's 16:9 stage alone (no scene drawn: the title, a load, a
+// movie), its bars black, on a display of another shape. Held both ways: no scene for 3 flips
+// before the bars go black, and a scene in every one of 10 flips before they show the picture
+// again. A scene drawn now and then - a load's fade, a menu's change, the title's first world
+// frames - otherwise switched the bars between black and the frame's grey clear every few
+// frames: the flashing above and below the picture on a Steam Deck (#207).
+bool stage_only_now() {
+    static bool stage = false;
+    static std::uint64_t scene_since = 0;  // the first flip of the scene's current run, 0: none
+    const std::uint64_t now = hle_video_flip_count(), last = engine_scene_view_flip();
+    const bool scene = last + 3 >= now;
+    if (!scene) {
+        scene_since = 0;
+        stage = true;
+    } else if (stage) {
+        if (!scene_since) scene_since = now;
+        if (now - scene_since >= 10) stage = false;
+    }
+    return stage;
+}
+
+// Whether an overlay that draws inside the present (host_foreign_hooks_present_overlay) is in
+// the process. Asked every two seconds: RivaTuner injects late (its injection delay, 15 s on
+// the #181 report's machine), after the swapchain is made. BBHOST_PRESENT_OVERLAY_WAIT=0: never.
+bool present_overlay_hooked() {
+    static const bool off = present_env_off("BBHOST_PRESENT_OVERLAY_WAIT");
+    if (off) return false;
+    static std::chrono::steady_clock::time_point next{};
+    static bool hooked = false;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next) return hooked;
+    next = now + std::chrono::seconds(2);
+    const std::string which = host_foreign_hooks_present_overlay();
+    if (!which.empty() != hooked) {
+        hooked = !which.empty();
+        host_log("present: %s", hooked ? ("an overlay draws inside the present (" + which + "): the present waits for the frame's copy").c_str()
+                                        : "no overlay draws inside the present now");
+    }
+    return hooked;
 }
 
 const char* present_mode_name(VkPresentModeKHR m) {
@@ -674,6 +740,9 @@ void framegen_end_for_idle() {
     g_vk.swapchain = VK_NULL_HANDLE;
 }
 
+// Native+'s HDR pass failed to build once: the rest of the run presents in SDR.
+bool g_hdr_refused = false;
+
 bool vk_create_swapchain() {
     VkSurfaceCapabilitiesKHR caps{};
     vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps);
@@ -694,11 +763,25 @@ bool vk_create_swapchain() {
         return VK_FORMAT_B8G8R8A8_UNORM;
     }();
     g_vk.format = fmts.empty() ? VK_FORMAT_B8G8R8A8_UNORM : fmts[0].format;
+    g_vk.space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     for (const auto& f : fmts) {
         if (f.format == wanted && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
             g_vk.format = f.format;
         }
     }
+    // Native+ HDR: HDR10 (or scRGB) where the surface offers it - Windows HDR on for the display.
+    // Whether Native+ runs is decided with the first swapchain, before the first frame.
+    g_vk.hdr = false;
+    if (nativeplus::wanted() && !g_hdr_refused) {
+        VkSurfaceFormatKHR hdr{};
+        if (nativeplus::pick_surface_format(fmts.data(), static_cast<std::uint32_t>(fmts.size()), hdr)) {
+            g_vk.format = hdr.format;
+            g_vk.space = hdr.colorSpace;
+            g_vk.hdr = true;
+        }
+        nativeplus::update_display_peak(g_window);
+    }
+    nativeplus::set_output(g_vk.hdr);
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == 0xFFFFFFFFu) {
         int w = 0, h = 0;
@@ -735,7 +818,7 @@ bool vk_create_swapchain() {
     if (caps.maxImageCount) images = std::min(images, caps.maxImageCount);
     sci.minImageCount = images;
     sci.imageFormat = g_vk.format;
-    sci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    sci.imageColorSpace = g_vk.space;
     sci.imageExtent = g_vk.extent;
     sci.imageArrayLayers = 1;
     sci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -802,12 +885,29 @@ bool vk_create_swapchain() {
     // copies it whole into AMD's ffxCreateContextDescFrameGenerationSwapChainVK
     // (its createInfo), pNext and all, so Stay borderless's word on
     // exclusive fullscreen (chained above) goes to the swapchain AMD makes.
+    // BBHOST_TEST_SWAPCHAIN_FAIL=N (a test switch): the Nth creation fails as
+    // one did after a V-Sync change, the frame generation swapchain ended
+    // first - the presenter must make one again, not present from none.
+    static const int fail_at = [] {
+        const char* e = std::getenv("BBHOST_TEST_SWAPCHAIN_FAIL");
+        return e ? std::atoi(e) : 0;
+    }();
+    static int creations = 0;
+    if (fail_at > 0 && ++creations == fail_at) {
+        g_vk.swapchain = VK_NULL_HANDLE;
+        host_log("vulkan: swapchain creation %d failed on purpose (BBHOST_TEST_SWAPCHAIN_FAIL)", creations);
+        return false;
+    }
     const bool fg = framegen_wanted() &&
                     framegen_create_swapchain(g_vk.phys, g_vk.device, sci, g_vk.present_queue ? g_vk.present_queue : g_vk.queue,
-                                              g_vk.family, g_vk.fg_queues, &g_vk.swapchain);
-    if (!fg && vkCreateSwapchainKHR(g_vk.device, &sci, nullptr, &g_vk.swapchain) != VK_SUCCESS) {
-        host_log("vulkan: swapchain creation failed%s", policy.text);
-        return false;
+                                              g_vk.family, g_vk.fg_async_family, g_vk.fg_queues, &g_vk.swapchain);
+    if (!fg) {
+        if (const VkResult made = vkCreateSwapchainKHR(g_vk.device, &sci, nullptr, &g_vk.swapchain); made != VK_SUCCESS) {
+            g_vk.swapchain = VK_NULL_HANDLE;
+            static int told = 0;
+            if (told++ < 8) host_log("vulkan: swapchain creation failed (VkResult %d)%s; tried again at the next frame", static_cast<int>(made), policy.text);
+            return false;
+        }
     }
     [[maybe_unused]] const std::string modules_after = host_graphics_modules();
     g_vk.mode = sci.presentMode;
@@ -838,6 +938,8 @@ bool vk_create_swapchain() {
                  fg && policy.chained ? " - in AMD's frame generation swapchain's create info" : "",
                  sci.imageFormat == VK_FORMAT_R8G8B8A8_UNORM   ? "R8G8B8A8"
                  : sci.imageFormat == VK_FORMAT_B8G8R8A8_UNORM ? "B8G8R8A8"
+                 : g_vk.hdr && g_vk.space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? "HDR10 (PQ, BT.2020)"
+                 : g_vk.hdr                                    ? "scRGB (FP16)"
                                                                : "another format",
                  sci.minImageCount, static_cast<unsigned>(sci.imageUsage),
                  g_vk.storage ? " (storage: FSR writes the images; BBHOST_FSR_DIRECT=0 not)" : "");
@@ -876,8 +978,33 @@ bool vk_create_swapchain() {
         if (vkCreateSemaphore(g_vk.device, &sci, nullptr, &sem) != VK_SUCCESS) sem = VK_NULL_HANDLE;
         g_vk.render_sems.push_back(sem);
     }
-    host_overlay_init(g_vk.device, g_vk.phys, g_vk.format, g_vk.queue, g_vk.family);
-    ingame_menu_init(g_vk.instance, g_vk.phys, g_vk.device, g_vk.family, g_vk.queue, g_vk.format, n);
+    // In HDR the menus draw into Native+'s layer, in its format; the overlay into the swapchain
+    // image after the picture, encoded for it (as the SDR pass draws it: BBsuite, a vulkan-1.dll
+    // mod, does not know bbhost's frame when the overlay draws in a pass of its own).
+    const VkFormat overlay_format = g_vk.hdr ? nativeplus::kLayerFormat : g_vk.format;
+    const int overlay_hdr = !g_vk.hdr ? 0 : g_vk.space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? 2 : 1;
+    host_overlay_init(g_vk.device, g_vk.phys, g_vk.format, g_vk.queue, g_vk.family, overlay_hdr);
+    // The graphs, each where it was put, drawn at each present in step with
+    // its frame (host/perf_graphs.h); with F9 open the menu draws them
+    // instead, as windows that move and size.
+    host_overlay_set_late(
+        [] {
+            const HostSettings& h = host_settings_ref();
+            return (h.frame_time_graph || h.cpu_busy_graph || h.gpu_busy_graph) && !ingame_menu_open();
+        },
+        [](float dw, float dh) { perf_graphs_overlay(dw, dh); });
+    ingame_menu_init(g_vk.instance, g_vk.phys, g_vk.device, g_vk.family, g_vk.queue, overlay_format, n);
+    if (g_vk.hdr && !nativeplus::present_init(g_vk.device, g_vk.phys, g_vk.format, g_vk.space, g_vk.extent)) {
+        // Without its pass an HDR swapchain would be handed the SDR pass's values, read as PQ or
+        // scRGB: the run goes on in SDR, the swapchain made again at the next present.
+        host_log("Native+: the HDR presenting pass could not be made: SDR for this run");
+        g_hdr_refused = true;
+        g_swap_dirty.store(true);
+    } else if (g_vk.hdr) {
+        nativeplus::present_metadata(g_vk.device, g_vk.swapchain);
+        g_vk.hdr_metadata[0] = nativeplus::peak_nits();
+        g_vk.hdr_metadata[1] = nativeplus::settings().hdr_paper_white.load();
+    }
     const bool pass = g_present_pass && present_pass_init(g_vk.device, g_vk.phys, g_vk.format);
     host_log("present: %s, V-Sync %s (%s); %u images (%u asked, the surface's least %u); %s", present_mode_name(g_vk.mode), vsync ? "on" : "off",
              why.c_str(), n, images, caps.minImageCount,
@@ -904,6 +1031,7 @@ bool vk_start() {
     g_vk.present_queue = static_cast<VkQueue>(h.present_queue);
     for (int i = 0; i < 3; ++i) g_vk.fg_queues[i] = h.fg_queues[i];
     g_vk.family = h.family;
+    g_vk.fg_async_family = h.fg_async_family;
     g_vk.latest_ready = h.fifo_latest_ready;
     g_vk.full_screen_exclusive = h.full_screen_exclusive;
 #if defined(_WIN32)
@@ -1237,6 +1365,9 @@ struct PresentPacer {
             window_reset();
             return;
         }
+        // A small change keeps the grid and takes the new interval: the steady pace (engine/steady_pace.h) moves a
+        // percent at a time, and a grid left at the old interval ran off the frames' by that much every present.
+        interval_us = want;
         std::int64_t next = slot_us + interval_us;
         // With V-Sync, at an interval of whole refreshes: the slot nearest
         // the grid's that is a fifth of a refresh after a blank, so every
@@ -1369,9 +1500,17 @@ bool vk_present() {
     }
     // A V-Sync change has no surface event behind it, nor has Stay
     // borderless's, so the options screen asks for the rebuild the acquire
-    // would otherwise never be told to do.
-    if (g_swap_dirty.exchange(false)) {
+    // would otherwise never be told to do. A setting's ask waits until the
+    // settings have stood a moment, and AMD's swapchain until it has presented
+    // a few frames (g_rebuild_asked_ns); the frames meanwhile go to the
+    // swapchain there is.
+    const std::uint64_t asked_at = g_rebuild_asked_ns.load(std::memory_order_relaxed);
+    const std::uint64_t since = asked_at ? host_clock_monotonic_ns() - asked_at : ~0ull;
+    const bool settling = g_vk.swapchain && g_swap_dirty.load() &&
+                          (since < kRebuildSettleNs || (framegen_active() && framegen_presents() < kFgMinPresents && since < kFgMinPresentsNs));
+    if (!settling && g_swap_dirty.exchange(false)) {
         host_gpu_lock();
+        if (framegen_active()) host_gpu_submit_held();  // the frame's prepare in before its context ends
         framegen_end_for_idle();
         host_gpu_queue_lock();
         {
@@ -1379,8 +1518,20 @@ bool vk_present() {
             vkDeviceWaitIdle(g_vk.device);
         }
         host_gpu_queue_unlock();
-        vk_create_swapchain();
+        const bool remade = vk_create_swapchain();
         host_gpu_unlock();
+        if (!remade) {
+            // No swapchain: this frame is not presented, and the next tries
+            // again (the surface can still be held by the one just ended).
+            g_swap_dirty.store(true);
+            return false;
+        }
+    }
+    if (!g_vk.swapchain) {
+        // A rebuild that failed: nothing to acquire from until one is made.
+        g_swap_dirty.store(true);
+        host_sleep_us(20'000);
+        return false;
     }
     present_step("acquiring an image");
     // The image is ours once the acquire's fence signals (or, the old way, once
@@ -1420,6 +1571,7 @@ bool vk_present() {
     }
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         host_gpu_lock();
+        if (framegen_active()) host_gpu_submit_held();  // the frame's prepare in before its context ends
         framegen_end_for_idle();
         host_gpu_queue_lock();
         {
@@ -1434,9 +1586,12 @@ bool vk_present() {
         }
         if (by_fence) vkResetFences(g_vk.device, 1, &g_vk.acquire_fence);
         slow_calls::Scope timed(kAcquireAgainSite);
-        r = (framegen_active() ? framegen_acquire : vkAcquireNextImageKHR)(g_vk.device, g_vk.swapchain, UINT64_MAX, acquire_sem,
+        // Bounded as the first acquire is (100 ms): unbounded, a swapchain that
+        // gave no image held the presenter - and the picture - for good.
+        r = (framegen_active() ? framegen_acquire : vkAcquireNextImageKHR)(g_vk.device, g_vk.swapchain, 100000000ull, acquire_sem,
                                                                                acquire_fence, &idx);
         if (r == VK_SUBOPTIMAL_KHR) r = VK_SUCCESS;  // ours all the same: not presenting it would keep it for ever
+        if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;
     }
     if (r != VK_SUCCESS) {
         return false;
@@ -1462,7 +1617,9 @@ bool vk_present() {
     static std::uint64_t display_va = 0;
     static unsigned display_w = 0, display_h = 0;
     PresentFlip flip;
-    if (!present_take(buffer_index, display_va, display_w, display_h, flip)) flip = PresentFlip{};
+    const bool fresh = present_take(buffer_index, display_va, display_w, display_h, flip);
+    if (!fresh) flip = PresentFlip{};
+    perf_graphs_present(fresh);  // the graphs' samples, a bar a frame shown (host/perf_graphs.h)
     const auto t_acquired = std::chrono::steady_clock::now();
     // Queued draws land before the blit: submissions on one queue execute in
     // submission order, so submitting them first is enough. Waiting for them
@@ -1519,7 +1676,7 @@ bool vk_present() {
     std::uint32_t src_x = 0, src_y = 0, src_w = display_w, src_h = display_h;
     VkRect2D shown = area;
     const std::uint64_t w9 = static_cast<std::uint64_t>(display_w) * 9, h16 = static_cast<std::uint64_t>(display_h) * 16;
-    if (display_w && display_h && (w9 > h16 + 9 || h16 > w9 + 16) && engine_scene_view_flip() + 3 < hle_video_flip_count()) {
+    if (display_w && display_h && (w9 > h16 + 9 || h16 > w9 + 16) && stage_only_now()) {
         if (w9 > h16) {
             src_w = (display_h * 16 + 4) / 9;
             src_x = (display_w - src_w) / 2;
@@ -1537,10 +1694,56 @@ bool vk_present() {
     const bool bars = shown.extent.width != g_vk.extent.width || shown.extent.height != g_vk.extent.height;
     const float overlay_w = static_cast<float>(display_w ? display_w : g_vk.extent.width);
     const float overlay_h = static_cast<float>(display_h ? display_h : g_vk.extent.height);
+    // The menu draws the graphs where the overlay would (host/perf_graphs.h).
+    perf_graphs_set_view(PerfGraphView{static_cast<float>(area.offset.x), static_cast<float>(area.offset.y),
+                                       static_cast<float>(area.extent.width), static_cast<float>(area.extent.height), overlay_w, overlay_h});
     // The swapchain image is written from the stage its acquire is waited at.
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     bool recorded = false;
-    if (g_present_pass && present_pass_ready() && idx < g_vk.views.size() && g_vk.views[idx]) {
+    if (g_vk.hdr && nativeplus::present_ready() && idx < g_vk.views.size() && g_vk.views[idx]) {
+        // Native+ HDR (host/nativeplus_present.h): the menus into the layer, then one pass over the
+        // swapchain image - the picture (magnified linearly: FSR 1 is the SDR path's), the HUD at
+        // UI Brightness, the layer, HDR10 or scRGB - and the overlay drawn over it in that pass.
+        PresentSource src;
+        void* image = nullptr;
+        std::uint32_t format = 0, iw = 0, ih = 0;
+        const bool have = display_va && host_gpu_display_image(display_va, &image, &format, &iw, &ih);
+        if (have) {
+            src.image = static_cast<VkImage>(image);
+            src.format = static_cast<VkFormat>(format);
+            src.guest = static_cast<VkFormat>(host_gpu_display_guest_format(display_va));
+            src.width = iw;
+            src.height = ih;
+            src.x = std::min(src_x, iw);
+            src.y = std::min(src_y, ih);
+            src.w = src_w && src.x + src_w <= iw ? src_w : iw - src.x;
+            src.h = src_h && src.y + src_h <= ih ? src_h : ih - src.y;
+        }
+        nativeplus::Snapshot snapshot;
+        const bool snap = have && nativeplus::snapshot_for_display(display_va, snapshot);
+        // HDR metadata again when the peak or Game Brightness moved.
+        const float peak = nativeplus::peak_nits(), paper = nativeplus::settings().hdr_paper_white.load();
+        if (peak != g_vk.hdr_metadata[0] || paper != g_vk.hdr_metadata[1]) {
+            g_vk.hdr_metadata[0] = peak;
+            g_vk.hdr_metadata[1] = paper;
+            nativeplus::present_metadata(g_vk.device, g_vk.swapchain);
+        }
+        nativeplus::present_layer_begin(g_vk.cmd);
+        const bool menu = ingame_menu_record_in_pass(g_vk.cmd, g_vk.extent);
+        nativeplus::present_layer_end(g_vk.cmd);
+        nativeplus::present_frame(g_vk.cmd, g_vk.images[idx], g_vk.views[idx], g_vk.extent, shown, have ? &src : nullptr,
+                                  snap ? &snapshot : nullptr, menu);
+        // The overlay over the picture in the same pass, at Game Brightness (as the layer showed it).
+        host_overlay_set_hdr_white(paper);
+        const std::uint32_t verts = host_overlay_record(g_vk.cmd, area, overlay_w, overlay_h);
+        present_pass_end(g_vk.cmd, g_vk.images[idx]);
+        recorded = true;
+        wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        ++g_pstats.one_pass;
+        g_pstats.overlay_frames += verts != 0;
+        g_pstats.menu_frames += menu;
+    }
+    if (!recorded && g_present_pass && present_pass_ready() && idx < g_vk.views.size() && g_vk.views[idx]) {
         // One rendering (host/present_pass.h): the picture, the overlay and the
         // menu, the bars its clear. Not for a picture smaller than its
         // rectangle: FSR's upscale, on the blit's path below.
@@ -1760,7 +1963,13 @@ bool vk_present() {
     const auto t_submitted = std::chrono::steady_clock::now();
     // The frame done on the GPU before the present is asked for, on no lock
     // (BBHOST_PRESENT_GPU_WAIT). Bounded: a lost device signals nothing.
-    if (g_vk.gpu_wait) {
+    // An overlay that draws inside vkQueuePresentKHR (RivaTuner's OSD, the Steam or Discord
+    // overlay) submits its draw on the present's queue, and on NVIDIA the copy went on the
+    // renderer's: GPU-bound, the copy landed after the OSD's draw and covered it - the OSD
+    // flickered or was gone in the world (issue #181). With such a hook loaded and the copy on
+    // another queue, the present waits for the copy (as BBHOST_PRESENT_GPU_WAIT=1 does).
+    const bool overlay_wait = !own_queue && g_vk.present_queue && present_overlay_hooked();
+    if (g_vk.gpu_wait || overlay_wait) {
         present_step("waiting for the frame on the GPU");
         slow_calls::Scope timed(kCopyGpuSite);
         vkWaitForFences(g_vk.device, 1, &g_vk.fence, VK_TRUE, 1000000000ull);
@@ -1796,10 +2005,13 @@ bool vk_present() {
     pi.pImageIndices = &idx;
     present_step("presenting");
     VkResult pr;
+    pace_trace::note(pace_trace::kPresent);
+    perf_graphs_frame_presented(fresh);  // the Frame time graph's sample, after the pacer's hold
     {
         slow_calls::Scope timed(kPresentSite);
         pr = (framegen_active() ? framegen_present : vkQueuePresentKHR)(g_vk.present_queue ? g_vk.present_queue : g_vk.queue, &pi);
     }
+    pace_trace::note(pace_trace::kPresented);
     if (queue_held) host_gpu_queue_unlock();
     if (locked) {
         host_gpu_unlock();
@@ -2045,6 +2257,54 @@ SDL_GamepadButton pad_sdl_button(int input) {
         SDL_GAMEPAD_BUTTON_DPAD_UP,     SDL_GAMEPAD_BUTTON_DPAD_DOWN,   SDL_GAMEPAD_BUTTON_DPAD_LEFT,  SDL_GAMEPAD_BUTTON_DPAD_RIGHT};
     return input >= 0 && input < kPadInputs ? kButtons[input] : SDL_GAMEPAD_BUTTON_INVALID;
 }
+// Personal Effects' own buttons past the sixteen (host/bindings.h PadExtra):
+// the touchpad's right side has none of its own (its finger says the side).
+SDL_GamepadButton pad_extra_sdl_button(int extra) {
+    switch (extra) {
+        case kPadExtraShare: return SDL_GAMEPAD_BUTTON_MISC1;
+        case kPadExtraPaddle1: return SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1;
+        case kPadExtraPaddle2: return SDL_GAMEPAD_BUTTON_LEFT_PADDLE1;
+        case kPadExtraPaddle3: return SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2;
+        case kPadExtraPaddle4: return SDL_GAMEPAD_BUTTON_LEFT_PADDLE2;
+        default: return SDL_GAMEPAD_BUTTON_INVALID;
+    }
+}
+
+// Select's two menus, by the Input page's settings (host/settings.h
+// select_hold, select_swap): Gestures, the touchpad's left side, unless swapped
+// - and with the hold on, a tap gives the one and a half-second hold the other.
+// A tap's menu is a short press as Select is let go (no press reaches the game
+// before it is known to be a tap), a hold's from the half second for as long as
+// Select stays down. Returns the side to press now: 0 none, 1 left
+// (Gestures), 2 right (Personal Effects).
+int select_side(bool held, bool hold_mode, bool swap) {
+    using clock = std::chrono::steady_clock;
+    static bool was = false, held_fired = false;
+    static clock::time_point down_at, pulse_until;
+    static int pulse_side = 0;
+    const clock::time_point now = clock::now();
+    const int tap = swap ? 2 : 1, hold = swap ? 1 : 2;
+    int side = 0;
+    if (!hold_mode) {
+        side = held ? tap : 0;
+        held_fired = false;
+    } else {
+        if (held && !was) {
+            down_at = now;
+            held_fired = false;
+        }
+        if (held && !held_fired && now - down_at >= std::chrono::milliseconds(500)) held_fired = true;
+        if (!held && was && !held_fired) {
+            // A tap: long enough for the game's reads at any frame rate down to 20.
+            pulse_side = tap;
+            pulse_until = now + std::chrono::milliseconds(100);
+        }
+        if (held && held_fired) side = hold;
+        else if (now < pulse_until) side = pulse_side;
+    }
+    was = held;
+    return side;
+}
 
 
 void update_pad() {
@@ -2126,7 +2386,7 @@ void update_pad() {
     }
     // Each pad's buttons are or-ed together, and each stick axis and trigger
     // is whichever pad pushes it furthest, so two pads never fight.
-    bool touch_done = false, back_held = false;
+    bool touch_done = false, back_held = false, effects_held = false;
     // A plugin's view of the controller, before what it takes from the game
     // (plugin API 29: host_plugin_pad, host_plugin_pad_take).
     PluginPad ctl;
@@ -2170,6 +2430,8 @@ void update_pad() {
             held[i] = b != SDL_GAMEPAD_BUTTON_INVALID && static_cast<int>(b) != end_button && SDL_GetGamepadButton(g_gamepad, b);
         }
         back_held |= SDL_GetGamepadButton(g_gamepad, SDL_GAMEPAD_BUTTON_BACK);  // below, after the touchpad's own fingers
+        if (const SDL_GamepadButton xb = pad_extra_sdl_button(host_pad_effects_extra()); xb != SDL_GAMEPAD_BUTTON_INVALID)
+            effects_held |= SDL_GetGamepadButton(g_gamepad, xb);
         const auto further = [](std::uint8_t have, std::uint8_t v) {
             return std::abs(static_cast<int>(v) - kStickRest) > std::abs(static_cast<int>(have) - kStickRest) ? v : have;
         };
@@ -2265,24 +2527,32 @@ void update_pad() {
         }
     }
     // Back / Select / Share is the touchpad's left side - Gestures - on pads
-    // without a touchpad and on those with one alike: the press, and a finger
-    // where the keyboard's Gestures key puts one (bindings.cpp), since the game
-    // reads the side from the finger. Its own stable id, so holding it is one
-    // touch and it can be held with the key.
-    if (back_held) {
+    // without a touchpad and on those with one alike, or by the Input page's
+    // Select settings Personal Effects, the right side, on a tap or a hold
+    // (select_side); Personal Effects' own button (Share, a paddle) the right
+    // side. Each the press, and a finger where the keyboard's Gestures and
+    // Personal Effects keys put one (bindings.cpp), since the game reads the
+    // side from the finger: its own stable id, so holding it is one touch and
+    // it can be held with the key.
+    if (back_held || effects_held) {
         ctl.buttons |= kTouchPad;
         ctl.play |= kTouchPad;
     }
-    if (back_held && !(take_buttons & kTouchPad)) {
+    const HostSettings& select_hs = host_settings_ref();
+    const int select = select_side(back_held, select_hs.select_hold, select_hs.select_swap);
+    const auto press_side = [&](int side, std::uint8_t id) {
+        if (!side || (take_buttons & kTouchPad)) return;
         p.buttons |= kTouchPad;
         if (p.touch_count < 2) {
             PadState::Touch& t = p.touch[p.touch_count++];
-            t.x = static_cast<std::uint16_t>(kPadTouchW / 4);
+            t.x = static_cast<std::uint16_t>(side == 2 ? kPadTouchW * 3 / 4 : kPadTouchW / 4);
             t.y = static_cast<std::uint16_t>(kPadTouchH / 2);
-            t.id = 201;
+            t.id = id;
             t.down = true;
         }
-    }
+    };
+    press_side(select, 201);
+    press_side(effects_held ? 2 : 0, 202);
     panel_held_pad = ((panel ? kPanelPadButtons : 0u) | panel_held_pad) & held_now;
     plugin_held_pad = ((panel_plugins ? kPanelPadButtons : 0u) | plugin_held_pad) & held_now;
     if (native_centred) ctl.lx = ctl.ly = ctl.rx = ctl.ry = 128, ctl.l2 = ctl.r2 = 0;
@@ -2478,6 +2748,14 @@ void apply_window_mode(int mode) {
 
 
 #if defined(BBHOST_HAVE_SDL3)
+int host_pad_extra_of_event(const SDL_Event& e) {
+    if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN) return -1;
+    for (int x = 0; x < kPadExtras; ++x) {
+        if (x != kPadExtraTouchpad && pad_extra_sdl_button(x) == e.gbutton.button) return x;
+    }
+    return -1;
+}
+
 int host_pad_input_of_event(const SDL_Event& e) {
     if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
         for (int i = 0; i < kPadInputs; ++i) {
@@ -2596,6 +2874,7 @@ std::uint64_t host_present_last_ns(std::uint64_t* serial) {
 
 void host_window_recreate_swapchain() {
 #if defined(BBHOST_HAVE_SDL3)
+    g_rebuild_asked_ns.store(host_clock_monotonic_ns(), std::memory_order_relaxed);
     g_swap_dirty.store(true);
 #endif
 }
@@ -2605,6 +2884,7 @@ void host_window_set_vsync(bool on) {
     if (g_want_vsync.exchange(on) == on) {
         return;
     }
+    g_rebuild_asked_ns.store(host_clock_monotonic_ns(), std::memory_order_relaxed);
     g_swap_dirty.store(true);
     host_log("present: v-sync %s", on ? "on" : "off");
 #else
@@ -2811,6 +3091,36 @@ bool host_window_pump() {
                 }
                 if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_F12) {
                     host_gpu_request_dump();  // it logs the capture's folder
+                    break;
+                }
+                // BBHOST_DEV_SPEED's keys (engine/frame_rate.h): Ctrl+[ slower, Ctrl+] faster, Ctrl+\ 1x.
+                if (!e.key.repeat && (e.key.mod & SDL_KMOD_CTRL) && frame_rate_dev_speed_on() &&
+                    (e.key.scancode == SDL_SCANCODE_LEFTBRACKET || e.key.scancode == SDL_SCANCODE_RIGHTBRACKET ||
+                     e.key.scancode == SDL_SCANCODE_BACKSLASH)) {
+                    const int dir = e.key.scancode == SDL_SCANCODE_LEFTBRACKET ? -1 : e.key.scancode == SDL_SCANCODE_RIGHTBRACKET ? 1 : 0;
+                    char text[48];
+                    std::snprintf(text, sizeof(text), "Game speed %.2fx", static_cast<double>(frame_rate_dev_speed_step(dir)));
+                    host_message_show(text, 1.5f);
+                    break;
+                }
+                // And - / = (held: repeating), 5% slower or faster - outside a text box.
+                if (frame_rate_dev_speed_on() && !(e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT)) &&
+                    (e.key.scancode == SDL_SCANCODE_MINUS || e.key.scancode == SDL_SCANCODE_EQUALS || e.key.scancode == SDL_SCANCODE_KP_MINUS ||
+                     e.key.scancode == SDL_SCANCODE_KP_PLUS) &&
+                    [] {
+                        std::lock_guard<std::mutex> lk(g_text_mu);
+                        return !g_text_on;
+                    }()) {
+                    const int dir = e.key.scancode == SDL_SCANCODE_MINUS || e.key.scancode == SDL_SCANCODE_KP_MINUS ? -1 : 1;
+                    char text[48];
+                    std::snprintf(text, sizeof(text), "Game speed %.2fx", static_cast<double>(frame_rate_dev_speed_nudge(dir)));
+                    host_message_show(text, 1.5f);
+                    break;
+                }
+                // Native+ HDR: Compare, HDR or the game's own SDR picture (Lantern's F9, which is
+                // bbhost's patch menu).
+                if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_F8 && nativeplus::on()) {
+                    nativeplus::toggle_compare();
                     break;
                 }
                 std::lock_guard<std::mutex> lock(g_text_mu);
@@ -3052,6 +3362,9 @@ bool host_window_pump() {
     g_fps_on.store(fps_on, std::memory_order_relaxed);
     if (fps_on) {
         static int shown = 0, shown_total = 0;  // the game's frames; with frame generation's, 0 without it
+        // Beside them the game's frame time, the same average's (Kyo,
+        // 2026-12-18): the game's frames alone, frame generation's never.
+        static double shown_ms = 0.0;
         static std::uint64_t shown_at = 0;
         // Beside it, how busy our work kept the GPU (host/gpu_busy.cpp) over
         // the last three refreshes, about a second. Task Manager's GPU column
@@ -3065,6 +3378,7 @@ bool host_window_pump() {
             double fps = g_fps_avg.load(std::memory_order_relaxed);
             if (last && now > last + 500'000'000) fps = std::min(fps, 1e9 / static_cast<double>(now - last));
             shown = last ? static_cast<int>(fps + 0.5) : 0;
+            shown_ms = last && fps > 0.0 ? 1000.0 / fps : 0.0;
             // With frame generation, beside it in brackets what is on screen:
             // the game's frames and the ones generated between them.
             // (None until AMD's swapchain has been measured: framegen_shown_per_frame 0.)
@@ -3094,11 +3408,15 @@ bool host_window_pump() {
             std::lock_guard<std::mutex> ml(g_mouse_mu);
             dw = g_display_w ? static_cast<float>(g_display_w) : 1920.0f;
         }
-        char rate[24], text[48];
+        char rate[40], text[64];
         if (shown_total > 0) {
             std::snprintf(rate, sizeof(rate), "%d (%d) FPS", shown, shown_total);
         } else {
             std::snprintf(rate, sizeof(rate), "%d FPS", shown);
+        }
+        if (shown_ms > 0.0) {
+            const std::size_t at = std::strlen(rate);
+            std::snprintf(rate + at, sizeof(rate) - at, "  %.1f ms", shown_ms);
         }
         if (gpu_pct >= 0) {
             std::snprintf(text, sizeof(text), "%s  GPU %d%%", rate, gpu_pct);
@@ -3192,6 +3510,8 @@ bool host_window_pump() {
         }
         corner_y += 8.0f;
     }
+    // The graphs (host/perf_graphs.h) are the presenter's: drawn at each
+    // present (host_overlay_set_late, set where the overlay is made).
     {
         // A plugin's banner (host_message_show): centred in the upper third,
         // fading over its last half second.
@@ -3260,6 +3580,102 @@ bool host_window_pump() {
             };
             host_overlay_rect(bx, by, box_w, box_h, a(0x000000a0u));
             host_overlay_text(bx + pad_x, by + pad_y, t.scale, a(0xe8dcc0ffu), t.text.c_str());
+        }
+    }
+    {
+        // A trophy unlocked (core/trophies.h): bbhost's own card, top centre, clear of the HUD's
+        // corners. It drops in over a third of a second, stays five, fades over half of one;
+        // more than one in a row follow each other.
+        static TrophyDef shown{};
+        static bool showing = false;
+        static std::chrono::steady_clock::time_point since{};
+        const auto now = std::chrono::steady_clock::now();
+        constexpr float kIn = 0.4f, kHold = 5.0f, kOut = 0.4f;
+        float t = showing ? std::chrono::duration<float>(now - since).count() : 0.0f;
+        if (showing && t > kIn + kHold + kOut) showing = false;
+        if (!showing) {
+            std::int64_t when = 0;
+            if (trophy_take_popup(shown, when)) {
+                showing = true;
+                since = now;
+                t = 0.0f;
+            }
+        }
+        if (showing) {
+            float dw = 0.0f, dh = 0.0f;
+            {
+                std::lock_guard<std::mutex> ml(g_mouse_mu);
+                dw = g_display_w ? static_cast<float>(g_display_w) : 1920.0f;
+                dh = g_display_h ? static_cast<float>(g_display_h) : 1080.0f;
+            }
+            // Sized from a 1080p layout, the HUD's own 16:9 height.
+            const float u = std::min(dh / 1080.0f, dw / 1920.0f);
+            // A toast: slides in from the right edge (eased out), holds, slides
+            // back out the way it came (eased in), fading a little on the way.
+            const float in = std::min(1.0f, t / kIn), out = std::clamp((t - kIn - kHold) / kOut, 0.0f, 1.0f);
+            const float slide = t < kIn ? 1.0f - (1.0f - in) * (1.0f - in) * (1.0f - in) : 1.0f - out * out * out;
+            const float alpha = std::min(1.0f, 0.35f + 0.65f * slide);
+            const auto a = [&](std::uint32_t rgba) {
+                return (rgba & 0xffffff00u) | static_cast<std::uint32_t>(static_cast<float>(rgba & 0xffu) * alpha);
+            };
+            // The setup window's night (host/launcher_ui.h's palette), turned by
+            // Menu hue and Menu vibrance as the launcher and the F9/F10 menus
+            // are (launcher_ui::set_colour's matrix; the overlay's colours are
+            // 0xRRGGBBAA). The grade's gem keeps its own colour.
+            float hue = 0.0f, vib = 0.0f;
+            host_opt_menu_colour(&hue, &vib);
+            const float ha = hue * 3.14159265f / 180.0f, cs = std::cos(ha), sn = std::sin(ha);
+            const float m[9] = {0.2126f + cs * 0.7874f - sn * 0.2126f, 0.7152f - cs * 0.7152f - sn * 0.7152f, 0.0722f - cs * 0.0722f + sn * 0.9278f,
+                                0.2126f - cs * 0.2126f + sn * 0.143f,  0.7152f + cs * 0.2848f + sn * 0.140f,  0.0722f - cs * 0.0722f - sn * 0.283f,
+                                0.2126f - cs * 0.2126f - sn * 0.7874f, 0.7152f - cs * 0.7152f + sn * 0.7152f, 0.0722f + cs * 0.9278f + sn * 0.0722f};
+            vib = std::clamp(vib, -1.0f, 1.0f);
+            const auto th = [&](std::uint32_t rgba) {
+                if (hue == 0.0f && vib == 0.0f) return a(rgba);
+                const float r = static_cast<float>(rgba >> 24), g = static_cast<float>(rgba >> 16 & 0xff), b = static_cast<float>(rgba >> 8 & 0xff);
+                float o[3] = {m[0] * r + m[1] * g + m[2] * b, m[3] * r + m[4] * g + m[5] * b, m[6] * r + m[7] * g + m[8] * b};
+                if (vib != 0.0f) {
+                    const float luma = 0.2126f * o[0] + 0.7152f * o[1] + 0.0722f * o[2];
+                    const float hi = std::max({o[0], o[1], o[2]}), lo = std::min({o[0], o[1], o[2]});
+                    const float sat = hi > 0.0f ? (hi - lo) / hi : 0.0f;
+                    const float k = vib < 0.0f ? 1.0f + vib : 1.0f + vib * (2.0f - sat);
+                    for (float& v : o) v = luma + (v - luma) * k;
+                }
+                const auto ch = [](float v) { return static_cast<std::uint32_t>(std::clamp(v + 0.5f, 0.0f, 255.0f)); };
+                return a(ch(o[0]) << 24 | ch(o[1]) << 16 | ch(o[2]) << 8 | (rgba & 0xffu));
+            };
+            const char* name = shown.name;
+            const char* desc = shown.description;
+            const float name_s = 1.05f * u, desc_s = 0.72f * u, head_s = 0.62f * u;
+            const float text_w = std::max({host_overlay_text_width(name_s, name), host_overlay_text_width(desc_s, desc),
+                                           host_overlay_text_width(head_s, "TROPHY UNLOCKED")});
+            const float gem = 46.0f * u, pad = 18.0f * u;
+            const float margin = 24.0f * u;
+            const float box_w = std::min(dw - 2.0f * margin, gem + 4.5f * pad + text_w), box_h = 92.0f * u;
+            // Top right, below the game's Blood Echoes and Insight counters
+            // (which reach about 165 of 1080) and bbhost's FPS line.
+            const float bx = dw - margin - box_w + (1.0f - slide) * (box_w + margin + 8.0f), by = 184.0f * u;
+            // The grade's colour: the gem's face, and a lighter edge.
+            std::uint32_t face = 0x9a6a3eff, edge = 0xd2a274ff;  // bronze
+            if (shown.grade == TrophyGrade::Silver) face = 0x9aa3adff, edge = 0xe0e6ecff;
+            else if (shown.grade == TrophyGrade::Gold) face = 0xc8a04aff, edge = 0xf2d98cff;
+            else if (shown.grade == TrophyGrade::Platinum) face = 0x8fb2c8ff, edge = 0xe8f4ffff;
+            const float e = std::max(1.0f, 1.5f * u);
+            host_overlay_rect(bx, by, box_w, box_h, th(0x0d0a1eebu));                         // ink, a card's indigo in it
+            host_overlay_rect(bx, by, box_w, box_h * 0.5f, th(0x1e164410u));                  // the card's glass, lighter above
+            host_overlay_rect(bx, by, box_w, e, th(0x7c4dffb0u));                             // the violet edge, all round
+            host_overlay_rect(bx, by + box_h - e, box_w, e, th(0x7c4dffb0u));
+            host_overlay_rect(bx, by, e, box_h, th(0x7c4dffb0u));
+            host_overlay_rect(bx + box_w - e, by, e, box_h, th(0x7c4dffb0u));
+            host_overlay_rect(bx + e, by + e, 3.0f * u, box_h * 0.5f - e, th(0x3d8bffffu));   // the accent: blue into violet
+            host_overlay_rect(bx + e, by + box_h * 0.5f, 3.0f * u, box_h * 0.5f - e, th(0x7c4dffffu));
+            const float cx = bx + pad + gem * 0.5f, cy = by + box_h * 0.5f, r = gem * 0.5f;
+            host_overlay_tri(cx, cy - r, cx + r * 0.72f, cy, cx, cy + r, a(face));             // the gem: a diamond,
+            host_overlay_tri(cx, cy - r, cx - r * 0.72f, cy, cx, cy + r, a(edge));             // lit from the left
+            host_overlay_tri(cx, cy - r * 0.45f, cx + r * 0.3f, cy, cx, cy + r * 0.45f, a(0xffffff30u));
+            const float tx = bx + 2.0f * pad + gem;
+            host_overlay_text(tx, by + 12.0f * u, head_s, th(0xbfd8ffffu), "TROPHY UNLOCKED");  // ice
+            host_overlay_text(tx, by + 32.0f * u, name_s, th(0xe8ecffffu), name);              // the launcher's text
+            host_overlay_text(tx, by + 62.0f * u, desc_s, th(0x9ca2ceffu), desc);              // ... and its dim text
         }
     }
     {
@@ -3501,6 +3917,7 @@ std::thread g_present_thread;
 void present_thread_main() {
     host_thread_set_name("bb-present");
     host_thread_set_class(HostThreadClass::GpuFeed, "bb-present");  // core/host_clock.h
+    host_thread_place(HostThreadRole::GpuFeed, "bb-present");
     g_present_tid.store(host_thread_id(), std::memory_order_relaxed);
     for (;;) {
         {
@@ -3571,6 +3988,7 @@ void host_window_stop() {
         std::lock_guard<std::mutex> lock(g_vk.mu);
         g_vk.ok = false;
         host_gpu_lock();
+        if (framegen_active()) host_gpu_submit_held();  // the frame's prepare in before its context ends
         framegen_end_for_idle();
         host_gpu_queue_lock();
         vkDeviceWaitIdle(g_vk.device);

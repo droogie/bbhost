@@ -261,6 +261,8 @@ void host_window_recreate_swapchain();
 // A controller press as one of the bindable buttons (host/bindings.h
 // PadInput): a button down, or a trigger pulled past a quarter; -1 otherwise.
 int host_pad_input_of_event(const union SDL_Event& e);
+// Share or a back paddle pressed (host/bindings.h PadExtra), or -1.
+int host_pad_extra_of_event(const union SDL_Event& e);
 #endif
 void host_window_set_vsync(bool on);
 // The presented image's size in pixels (the swapchain: the window, or the
@@ -307,6 +309,7 @@ struct PresentFlip {
     std::uint64_t submit_need = ~0ull;  // host_gpu_work_needs() when the flip arrived; ~0: not known, submit
     std::uint64_t arrived_ns = 0;       // steady clock when the flip was queued (for the flip-to-present time); 0: not known
     bool on_arrival = false;            // shown when it arrived, before its vblank completes it (BBHOST_PRESENT_ON_ARRIVAL)
+    std::uint64_t called_ns = 0;        // host_clock_monotonic_ns when the game called the flip (the steady pace's lag); 0: not known
 };
 // Present one frame: copies the render target the game displays (`display_va`
 // from sceVideoOutRegisterBuffers) into the swapchain, or clears when there

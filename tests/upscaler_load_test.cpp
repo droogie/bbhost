@@ -75,6 +75,7 @@ bool mapped(const char* name) {
 // What upscaler.cpp asks of the rest of bbhost.
 std::string config_exe_dir() { return g_exe_dir; }
 std::string config_user_dir() { return g_user_dir; }
+std::string config_value(const std::string&) { return {}; }  // no bbhost.toml: linux_fsr4 is off
 const HostSettings& host_settings_ref() { return g_settings; }
 int plugins_aa_claim() { return g_claim; }
 extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance i, const char* name) {

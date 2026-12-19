@@ -1,6 +1,7 @@
 // Resolving draws where their command lists are finished: the run census
 // (host/list_resolve.h).
 #include "host/list_resolve.h"
+#include "core/profile.h"
 
 #include "core/futex.h"
 #include "core/host_clock.h"
@@ -535,12 +536,17 @@ const int g_commit_threads = env_int("BBHOST_RUN_COMMIT_THREADS", 3, 1, 16);
 const std::uint32_t g_commit_min = static_cast<std::uint32_t>(env_int("BBHOST_RUN_COMMIT_MIN", 8, 2, 1 << 20));
 const std::int64_t g_commit_spin_ns = std::int64_t{env_int("BBHOST_RUN_COMMIT_SPIN_US", 50, 0, 100000)} * 1000;
 
-// A fork bumps `fork`; each worker does its part and counts itself in
-// `joined`, then spins on `fork` for a while and sleeps on it after that,
-// counted in `sleeping` so the fork wakes only when someone sleeps. The fork
-// bumps the word and then reads the count, a worker counts itself and then
-// compares the word (both sequentially consistent): one of the two sees the
-// other.
+// A fork bumps `fork`'s count (its bits from 8 up) and puts in its low 8 bits
+// how many workers it needs: workers 0 .. need - 1 do their part and count
+// themselves in `joined`; the others, with no part, go back to waiting without
+// touching the pool (a run of 8 draws is two parts - one worker - and waited
+// for all three before, each woken from its sleep just to say it had nothing).
+// Then each spins on `fork` for a while and sleeps on it after that, counted
+// in `sleeping` so the fork wakes only when someone sleeps. The fork stores
+// the word and then reads the count, a worker counts itself and then compares
+// the word (both sequentially consistent): one of the two sees the other. Only
+// the command processor forks, so the word is its alone to write.
+constexpr u64 kForkNeedMask = 0xff;
 struct Pool {
     alignas(64) std::atomic<u64> fork{0};
     void (*fn)(void*, int) = nullptr;  // the fork's parts (run_parts), set before it
@@ -583,9 +589,11 @@ void worker(int i, u64 seen) {
     std::snprintf(name, sizeof(name), "bb-run%d", i);
     host_thread_set_name(name);
     host_thread_set_class(HostThreadClass::GpuFeed, name);  // with the command processor it serves
+    host_thread_place(HostThreadRole::RunWorker, name, i);
     for (;;) {
         u64 f = g_pool.fork.load(std::memory_order_acquire);
         if (f == seen) {
+            BB_ZONE("run: spin and sleep");
             const std::int64_t until = now_ns() + g_commit_spin_ns;
             for (int k = 0; f == seen; ++k) {
                 cpu_pause();
@@ -600,9 +608,15 @@ void worker(int i, u64 seen) {
             }
         }
         seen = f;
+        // Not needed by this fork: nothing of the pool is read (a later fork
+        // may already be writing it), and the join does not count this worker.
+        if (static_cast<u64>(i) >= (f & kForkNeedMask)) continue;
         // Its part of the run (part i + 1: the command processor takes part 0);
-        // none in the pricing step.
-        if (g_pool.fn && i + 1 < g_pool.parts) g_pool.fn(g_pool.job, i + 1);
+        // none in the pricing step, which wakes every worker.
+        if (g_pool.fn) {
+            BB_ZONE("run: part");
+            g_pool.fn(g_pool.job, i + 1);
+        }
         g_pool.joined.fetch_add(1, std::memory_order_release);
     }
 }
@@ -663,17 +677,25 @@ std::uint32_t run_min() { return g_commit_min; }
 
 void run_parts(void (*fn)(void*, int), void* job, int parts) {
     start_pool();
+    // The workers this fork needs: one a part after the command processor's,
+    // or (the pricing step, no parts) every one of them.
+    const u32 need = fn ? static_cast<u32>(std::clamp(parts - 1, 0, g_commit_threads)) : static_cast<u32>(g_commit_threads);
+    if (!need) {
+        if (fn && parts > 0) fn(job, 0);  // one part: the command processor's alone, no fork
+        return;
+    }
     g_pool.fn = fn;
     g_pool.job = job;
     g_pool.parts = parts;
     g_pool.joined.store(0, std::memory_order_relaxed);
-    g_pool.fork.fetch_add(1, std::memory_order_seq_cst);
+    const u64 count = (g_pool.fork.load(std::memory_order_relaxed) >> 8) + 1;
+    g_pool.fork.store((count << 8) | need, std::memory_order_seq_cst);
     if (g_pool.sleeping.load(std::memory_order_seq_cst)) {
         host_futex_wake_all64(&g_pool.fork);
         commit_count(kForkWakes);
     }
     if (fn && parts > 0) fn(job, 0);  // the command processor's own part
-    while (g_pool.joined.load(std::memory_order_acquire) < static_cast<u32>(g_commit_threads)) cpu_pause();
+    while (g_pool.joined.load(std::memory_order_acquire) < need) cpu_pause();
 }
 
 void run_set(std::uint32_t following) { t_run_left = following; }

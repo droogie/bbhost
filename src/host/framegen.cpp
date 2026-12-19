@@ -39,6 +39,16 @@ ffxQueryDescSwapchainReplacementFunctionsVK g_fns{};
 VkSwapchainKHR g_swapchain = VK_NULL_HANDLE;
 VkDevice g_device = VK_NULL_HANDLE;
 VkPhysicalDevice g_phys = VK_NULL_HANDLE;
+VkQueue g_game_queue = VK_NULL_HANDLE;
+std::uint32_t g_families[2] = {};  // the game queue's family and the async work's (make_sc_hudless)  // the queue the game's work (its prepares) goes to
+// The switch's debounce (framegen_present): ready frames in a row, and the
+// presents counted for BBHOST_TEST_FG_SWITCH - this swapchain's, zeroed as one
+// is made. Function statics until 2026-12-18 kept the last swapchain's count,
+// so after a toggle (frame generation off and on, a V-Sync change with it on)
+// generation switched on at the new swapchain's first ready present - the
+// switch's device drain the debounce exists to keep from the first frames.
+int g_ready_in_a_row = 0;
+std::uint64_t g_switch_presents = 0;
 VkFormat g_sc_format = VK_FORMAT_UNDEFINED;
 VkExtent2D g_sc_extent{};
 // The largest render size the frame generation context was made for: the
@@ -120,6 +130,8 @@ struct DrainLock {
 std::atomic<float> g_shown_per_frame{0.0f};
 // Its counts, this swapchain's (framegen_present; reset as one is made).
 std::uint64_t g_count_ours = 0, g_count_base = 0, g_count_base60 = 0;
+// The presents made into this swapchain (framegen_presents; reset as one is made).
+std::atomic<std::uint64_t> g_presents_made{0};
 // The frames that went without generation and why, this swapchain's too
 // (framegen_frame; reset with the counts above).
 std::uint64_t g_skip_frames = 0, g_skip_none = 0, g_skip_again = 0;
@@ -176,6 +188,13 @@ bool make_sc_hudless() {
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    // Written on the game's queue, read by the generation on the async
+    // queue: shared by both families when that is another one.
+    if (g_families[1] != g_families[0]) {
+        ici.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        ici.queueFamilyIndexCount = 2;
+        ici.pQueueFamilyIndices = g_families;
+    }
     if (vkCreateImage(g_device, &ici, nullptr, &g_sc_hudless) != VK_SUCCESS) return false;
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(g_device, g_sc_hudless, &req);
@@ -278,7 +297,7 @@ void set_pacing() {
 }  // namespace
 
 bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkSwapchainCreateInfoKHR& sci, VkQueue game_queue,
-                               std::uint32_t family, void* const fg_queues[3], VkSwapchainKHR* out) {
+                               std::uint32_t family, std::uint32_t async_family, void* const fg_queues[3], VkSwapchainKHR* out) {
     if (!framegen_wanted() || !game_queue || !fg_queues[0] || !fg_queues[1] || !fg_queues[2]) return false;
     ffxCreateContextDescFrameGenerationSwapChainVK sc{};
     sc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK;
@@ -291,9 +310,9 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
     sc.gameQueue = queue_info(game_queue, family);
     sc.presentQueue = queue_info(fg_queues[0], family);
     sc.imageAcquireQueue = queue_info(fg_queues[1], family);
-    sc.asyncComputeQueue = queue_info(fg_queues[2], family);
-    if (g_create(&g_swap_ctx, &sc.header, nullptr) != FFX_API_RETURN_OK || !made) {
-        host_log("framegen: AMD's swapchain was not made; the presenter makes its own");
+    sc.asyncComputeQueue = queue_info(fg_queues[2], async_family);  // a compute-only family's, where there is one (host/gpu.cpp)
+    if (const ffxReturnCode_t rc = g_create(&g_swap_ctx, &sc.header, nullptr); rc != FFX_API_RETURN_OK || !made) {
+        host_log("framegen: AMD's swapchain was not made (code %u); the presenter makes its own", static_cast<unsigned>(rc));
         g_swap_ctx = nullptr;
         return false;
     }
@@ -336,10 +355,14 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
     // for its first ticks was the FPS counter's bracket after a toggle.
     g_shown_per_frame.store(0.0f, std::memory_order_relaxed);
     g_count_ours = g_count_base = g_count_base60 = 0;
+    g_presents_made.store(0, std::memory_order_relaxed);
     g_skip_frames = g_skip_none = g_skip_again = 0;
     g_swapchain = made;
     g_device = device;
     g_phys = phys;
+    g_game_queue = game_queue;
+    g_families[0] = family;
+    g_families[1] = async_family;
     g_sc_format = sci.imageFormat;
     g_sc_extent = sci.imageExtent;
     if (g_fg_ctx && !make_sc_hudless()) host_log("framegen: no image for the HUD-less picture; frames are presented as they are");
@@ -353,12 +376,16 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
              sci.imageExtent.width, sci.imageExtent.height, present_mode_text(sci.presentMode), g_max_render.width, g_max_render.height,
              family, g_fg_ctx ? ", frame generation on for the flips whose motion was prepared" : "");
     g_generating_now = false;
+    g_ready_in_a_row = 0;
+    g_switch_presents = 0;
     g_switches = g_switches_base = 0;
     g_switch_ms_max = 0.0;
     return true;
 }
 
 bool framegen_active() { return g_swap_ctx != nullptr; }
+
+std::uint64_t framegen_presents() { return g_swap_ctx ? g_presents_made.load(std::memory_order_relaxed) : 0; }
 
 const char* framegen_in_call(double& seconds) {
     const char* const what = g_amd_call.load(std::memory_order_acquire);
@@ -376,6 +403,9 @@ VkResult framegen_get_images(VkDevice device, VkSwapchainKHR swapchain, std::uin
 
 VkResult framegen_acquire(VkDevice device, VkSwapchainKHR swapchain, std::uint64_t timeout, VkSemaphore sem, VkFence fence,
                           std::uint32_t* index) {
+    // No swapchain of AMD's (one that failed to be made): out of date, so the
+    // presenter makes one rather than AMD's function reading a gone one.
+    if (!g_swap_ctx || !swapchain || !g_fns.pOutAcquireNextImageKHR) return VK_ERROR_OUT_OF_DATE_KHR;
     return g_fns.pOutAcquireNextImageKHR(device, swapchain, timeout, sem, fence, index);
 }
 
@@ -414,11 +444,9 @@ VkResult framegen_present(VkQueue queue, const VkPresentInfoKHR* info) {
             if (n > 1) host_log("framegen: BBHOST_TEST_FG_SWITCH=%d - one present in %d taken as not ready (a test switch)", n, n);
             return n > 1 ? n : 0;
         }();
-        static std::uint64_t presents = 0;
-        const bool forced_off = test_switch && ++presents % static_cast<std::uint64_t>(test_switch) == 0;
-        static int in_a_row = 0;
-        in_a_row = ready && !forced_off ? std::min(in_a_row + 1, need) : 0;  // held at need: no overflow in a long session
-        const bool on = ready && !forced_off && (g_generating_now || in_a_row >= need);
+        const bool forced_off = test_switch && ++g_switch_presents % static_cast<std::uint64_t>(test_switch) == 0;
+        g_ready_in_a_row = ready && !forced_off ? std::min(g_ready_in_a_row + 1, need) : 0;  // held at need: no overflow in a long session
+        const bool on = ready && !forced_off && (g_generating_now || g_ready_in_a_row >= need);
         ffxConfigureDescFrameGeneration cfg{};
         cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
         cfg.swapChain = g_swapchain;
@@ -512,6 +540,7 @@ VkResult framegen_present(VkQueue queue, const VkPresentInfoKHR* info) {
         const AmdCall in("presenting");
         r = g_fns.pOutQueuePresentKHR(queue, info);
     }
+    g_presents_made.fetch_add(1, std::memory_order_relaxed);
     // What reaches the screen, real and generated, against the game's frames:
     // the FPS counter's factor every 60, the log's line every 600.
     // (AMD's count of its presents, real and generated - what it handed the
@@ -710,7 +739,34 @@ void framegen_destroy_swapchain(VkDevice device) {
         // for a switching configure). Its callers hold the renderer's lock, so
         // no prepare is in the frame generation context either.
         const DrainLock drain(true);
-        if (g_fg_ctx) g_destroy(&g_fg_ctx, nullptr);
+        if (g_fg_ctx) {
+            // Frame generation off first, as AMD's sample ends it: a switch off
+            // waits inside the configure for what AMD has in flight. Then the
+            // game's queue idle - the frame's prepare (framegen_prepare) went in
+            // with the renderer's work its caller submitted (host_gpu_submit_held)
+            // - so nothing on the GPU still uses the context as it goes. It went
+            // first before (2026-12-18): a prepare still queued or running wrote
+            // into a context already destroyed, at a toggle of frame generation
+            // or of V-Sync with it on (Kyo: "flipping between framegen on/off and
+            // vsync settings ... freeze the game sometimes").
+            if (g_generating_now && g_swapchain) {
+                ffxConfigureDescFrameGeneration off{};
+                off.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+                off.swapChain = g_swapchain;
+                off.frameGenerationEnabled = false;
+                off.generationRect = {0, 0, static_cast<std::int32_t>(g_sc_extent.width), static_cast<std::int32_t>(g_sc_extent.height)};
+                off.frameID = g_present_id;
+                std::lock_guard<std::mutex> lk(g_ctx_mu);
+                const AmdCall in("switching frame generation off to end it");
+                if (g_configure(&g_fg_ctx, &off.header) == FFX_API_RETURN_OK) g_generating_now = false;
+            }
+            if (drain.held && g_game_queue) {
+                const AmdCall in("waiting for the game's queue before the context ends");
+                vkQueueWaitIdle(g_game_queue);
+            }
+            std::lock_guard<std::mutex> lk(g_ctx_mu);
+            g_destroy(&g_fg_ctx, nullptr);
+        }
         g_fg_ctx = nullptr;
         {
             const AmdCall in("ending its swapchain");  // its threads stopped, its presents waited for

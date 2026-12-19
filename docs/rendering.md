@@ -23,13 +23,14 @@ engine's own objects - its shaders, vertex layout, state descriptions,
 textures and constant buffers - and leaves a small token in the command
 buffer. When the command processor reaches the token, the draw is built from
 those inputs. No packet is decoded and no register file is consulted for a
-draw. At Uncapped, 90 and 120, where the command processor limits the frame
-rate, the draw's resource records travel packed - each stage's header and
+draw. The draw's resource records travel packed - each stage's header and
 only the slots it sets, a few hundred bytes - and the command processor
-unpacks them into a set of its own; at 30 and 60 the GX threads hand over the
-whole sparse set, which costs them less CPU, and a paced frame does not wait
-for the command processor (`BBHOST_GX_PACKED_RECORDS=1` or `=0` forces
-either).
+unpacks them into a set of its own and reads them ahead in one run, without
+first reading each stage's header (`BBHOST_GX_PACKED_RECORDS=0`: the whole
+sparse set, as at 30 and 60 before 2026-12-18). Packing costs the GX threads
+some CPU and saves the command processor more: uncapped on a Radeon 8060S at
+Central Yharnam 123 fps against 114, and at a 60 cap the command processor
+45% of a core against 52%, all threads 150% against 160%.
 
 **Compute dispatches** are tokens too. A dispatch through GX's compute
 commit - the GPU particles, the tone-map and depth-of-field look-up tables -
@@ -544,7 +545,7 @@ the default, and nothing waits on DXC:
   a driver compile in the middle of play. The next start takes DXC's
   modules, and its precompile builds their pipelines from the manifests
   before the world is drawn.
-- **The off switch.** The Shaders setting (F10, under Graphics; HLSL or
+- **The off switch.** The Shaders setting (F9, under PC Settings; HLSL or
   Lifted; the game's System > PC Graphics > HLSL Shaders, On or Off;
   `video.shaders` in `bbhost.toml`) applies at the next start.
   `BBHOST_HLSL=0` is the lift alone, `=1` compiles each module at its first
@@ -563,6 +564,12 @@ the default, and nothing waits on DXC:
   list's pipelines counted in it and on a line of their own), failures by
   reason and the HLSL counts show as it runs, and it ends when every job has;
   Cancel keeps what is done; the window stays live and Play waits for it.
+  It runs twice, once per descriptor mode, since their translations and
+  pipelines differ (the caches hold both, keyed apart): bindless, the default,
+  and a set per draw, which a start with Native+ HDR on plays in
+  (`src/host/bindless.cpp`). The mode these settings play in goes first, so a
+  Cancel during the second leaves it whole; `BBHOST_BINDLESS` set holds the
+  compile to that one mode.
   When the caches are missing, or were made by another bbhost's translator or
   for another GPU or driver, the window recommends it - on the Shaders tab and
   in a line on the main tab, each with its button and the time it is likely
@@ -682,7 +689,13 @@ the default, and nothing waits on DXC:
   form, which a driver cannot fold (RADV's compiler drops some f32-to-f16-to-f32
   round trips the native form leaves to it); on the Deck it cost ~1.8% of the
   frame rate GPU-bound (65.3-66.0 against 66.6-67.1 fps uncapped), so the
-  device's own rounding stays the default.
+  device's own rounding stays the default. The module asks for that rounding
+  for 16-bit floats alone, so a device must also let f16's rounding mode
+  differ from f32's (`roundingModeIndependence` not `NONE`): Intel's drivers
+  report `NONE` (the Arc's under Windows, and Mesa's ANV), and with the native
+  form an Arc B580 drew the lights' accumulation wrong (blue blocks, then a
+  blown-out frame); there the integer form is the default, and the log's `f16
+  rounding toward zero by the device` line names the device's independence.
 - **A driver that refuses DXC's module.** A pipeline the driver will not
   build from DXC's modules is built again from the lifts' own: a graphics
   pipeline whole or from its libraries, the native hulls' included, and a
@@ -1171,7 +1184,8 @@ hands a range out again only after an end-of-pipe label behind the work that
 used it has landed, and a label lands only once the host's submission has
 completed, so a renamed copy holds what its draws read until the GPU has
 done with them: in the census, 70% of constant-buffer bindings and 10% of
-vertex records lie in the heap. `BBHOST_GXVK_ARENA=1` binds those where they
+vertex records lie in the heap. `BBHOST_GXVK_ARENA=1` (the default since
+v0.2.38; `=0` for today's path) binds those where they
 are, in the heap's import - a vertex record as far as its draw reads -
 without the snapshot copy or the lookups. Every run it is used
 proves the rule again: each hand-out is a record, each binding stamps the
@@ -1324,9 +1338,136 @@ another thread before the capture read it.
 | `tools/area_check.py` | twelve places in the game measured the same way every time - frame times, GPU time, draws by how their pixel shader ran, compiles, frames and lift checks - and two builds compared against their own noise ([area-check.md](area-check.md)) |
 | `BBHOST_VK_VALIDATE=1` | runs with the Vulkan validation layer |
 | `BBHOST_VA_TRACE=1` | logs every guest-memory import made, put in place, retired and freed, every window whose page-table entries move, every device buffer made through `create_dev_buffer` with its owner and every staging or scratch chunk freed (`va:` lines, the wall clock in seconds and microseconds, to match `journalctl -k -o short-unix`); a device fault report then looks its addresses up in them. `=2` adds the driver's own binds and unbinds where it reports them (VK_EXT_device_address_binding_report) |
+| `BBHOST_VA_KEEP` | without the trace, the same events of ours (imports and buffers let go and freed) kept in a ring of 65,536, not logged, where the device reports its faults and is not NVIDIA's; a device fault's report then lists what last lived at its address and how long ago it went. `=2` keeps the driver's unbinds too (images and buffers freed, by type and handle; the newest names the kind of read that faulted), at 4% of the frame rate uncapped on a Radeon 8060S, so only when asked; `=0` keeps nothing. Added after a page fault after long play (2026-12-18) that the report could only place outside every import |
 | `BBHOST_GPU_PROFILE=1` | per-pass GPU timings |
 | `BBHOST_GPU_CHECKPOINTS=amd` | the GPU's progress markers (VK_AMD_buffer_marker, which NVIDIA's drivers have too) everywhere, not only while a loading screen is up, as they are by default: two words before each draw and dispatch, and the front end's word before the ops between them where it stops or the pass changes - barriers, pass ends and begins - with every op noted. A lost device then names the draw or dispatch the GPU had started, the op its front end had reached, the ops between the two, and whether a barrier among them says the draw had finished (barriers hold the front end on NVIDIA's and AMD's GPUs; the specification does not promise it); a loss after a loading screen's markers ended says so, and that they were off there. The default's window opens at the first submission recorded once a loading screen is up and closes at the first one 200 ms after it has gone, and nothing of them is written or done in between - in the world they cost frames. `=0` keeps them off in loading screens too; `=after-loss` also marks everything for the three starts after a loss; `=amd-dry` and `=loading-dry` record them, everywhere or in loading screens, on a device without the extension (lavapipe) |
 | `BBHOST_GPU_MARKER_OPS=all` | with the markers on, the front end's word before every op between draws: where the front end was held between two barriers shows too, at a cost on NVIDIA's GPUs, where a word between two copies holds them apart |
 | `BBHOST_MARKER_TRACE=<prefix or *>[:n]` | with the markers on, the ops noted after the first n (4) draws of the pipelines whose name starts with the prefix, and every 300 flips what a lost device would say from the words as they stand |
 | `BBHOST_UPSCALE_CHECK=4` + `tools/upscale_check.py` | the upscalers' reprojection check, with an upscaler on and `BBHOST_UPSCALE_JITTER=0`: in place of the upscaler's picture, green where the motion explains how the scene changed since the last frame, red where it does not, blue where a surface came from off the screen; every 30 frames the log has red's share of what changed, over the picture and in sixteen bands of its width, and the tool sums it over the windows where the picture moved |
 | `bbhost --stream-selftest[=N]` | checks the command stream headless against a CPU model, N rounds (16 by default), and exits with 0 when it matched; run it with `BBHOST_VK_VALIDATE=1` too |
+
+## Screen space reflections
+
+The game shipped with its reflection pass switched off. **Screen space
+reflections** (F9, PC Settings) was, for a day, bbhost's own pass (`src/host/ssr_pass.cpp`):
+after the light composite has written the scene it builds a pyramid of the
+nearest view distance from the G-buffer's depth and a pyramid of this frame's
+lit scene, traces one ray a texel at half the scene's size - in strides that
+grow where nothing is near, and only for surfaces glossy, near and turned
+enough to mirror something on screen - smooths the result over each texel's
+own surface (wider the rougher it is), and adds it to the scene at full size
+as the difference the game's ambient pass would have made with this
+reflection in place of the cube map's. A wet street then mirrors the railings
+and the figures on it and loses the sky's glow where a building stands in the
+way; the sky itself, and anything off screen, stays the cube map's.
+
+What is mirrored is the LAST frame's finished scene, carried into this
+frame's view: the light composite comes before the game's effects
+(blood, sparks, fire, the lamps' glow) and its transparent draws, so this
+frame's scene at that point has none of them. When YEBIS's copy - the post
+chain's first pass, the upscaler's picture back in it - takes the scene,
+bbhost keeps a half-size copy of it with that frame's camera; the next frame
+reprojects each texel's view position into it (`ssr_reproject.comp`) and
+traces over that, falling back to this frame's scene where the last one
+saw nothing (an edge of the screen, a cut). `BBHOST_SSR_LATE=0` traces this
+frame's scene as before (no effects in it). The log's 300-flip line counts
+the frames reflected from the last frame's scene.
+
+It costs about 0.4 ms a frame at 1600x900 on a Radeon 8060S. The game's own
+pass, which the patch of that name switched back on, marched every pixel
+against plain depth and read the LAST frame's picture: 1 ms at a quarter of
+the size, 3.9-4.2 ms at half.
+
+Since 2026-12-18 the setting is the game's own pass again, at a quarter of
+the render size: bbhost's did not reflect properly in play (Kyo). It stays in
+the code, off; `BBHOST_SSR_OWN=1` runs it in place of the game's.
+
+Reflection quality is back with it: Quarter (the default) or Half, the
+game's own size. Both sizes come from the render size as the targets are
+made, so they follow any Resolution, including a change while the game runs.
+A Full size (the render size: the game's two `shr` by 1 left out of both
+target blocks) was added and taken out again on 2026-12-18: four times
+Half's pixels, too dear on the GPU (Kyo).
+
+Half's horizontal streaks (Kyo, 2026-12-18) come from the upscaler's jitter,
+not from the ray march. These are headless runs at 1080p with Half on, six
+frames 2 s apart in the same run. The measure is the high frequency between
+rows of the reflection's difference from SSR off, on the street left of
+the hunter:
+
+- TAA: the streaks come and go between frames (0.23 to 0.66).
+- No upscaler: every frame is clean (0.26).
+- TAA without its jitter (`BBHOST_UPSCALE_JITTER=0`): every frame is clean (0.23).
+- The jitter's sign reversed (`=neg`): every frame streaks (0.59 to 0.73).
+
+The jitter moves the viewport of the camera's draws into the scene's depth,
+which the game's pass reads without knowing it. On a street seen at a grazing
+angle, the offset in some directions sends the march into the surface it
+starts from. The direction matters, since reversing the jitter makes every
+frame streak. Quarter streaks too, but softer.
+
+Partly fixed (2026-12-18): the pass's matrices get the frame's jitter
+(host/render.cpp ssr_unjitter_locked: its inverse projection and its
+reprojection to the previous frame, constant buffer 1's dwords 0-15 and
+48-63, and the projection's x and y offsets at 18 and 22), so its rays start
+from the depth where the jittered draws put it. `BBHOST_SSR_UNJITTER=0` turns
+it off, `=neg` reverses it. Counted as short bright dashes on the street, a
+mean over six frames of one run each, 1080p, TAA:
+
+| | fix on | fix off | jitter off | fix reversed |
+|---|---|---|---|---|
+| Half | 2.5 | 9.2 | 0.3 | 7.5 |
+| Full (since taken out) | 3.0 | 5.5 | 0.0 | - |
+
+So the sign is right and most dashes go, but not all: something else the pass
+reads still carries the jitter. Not found yet.
+
+Checked along the way: the ray march's step scale (the SSR parameter block's
++0x2c, 1.0, written by the graphics manager's constructor at 0x12a8cf7 and
+read every frame) does not change the look. Step 0.0, the shadPS4 list's, is
+dearer (86 fps against 62 when written live) and still streaks. Neither does
++0x20 (0.0002 against 0.002). Comparing frames from different runs is no use
+here: two SSR-off runs differ on the street as much as SSR does. Compare
+within one run instead: `ssrparam <hex offset> <float>` and `opt` test
+requests, with dumps between. `BBHOST_SSR_STEP=list|game|<number>` sets the
+step from the start.
+
+Tests: `BBHOST_SSR_SPLIT=1` reflects the right half of the screen only;
+`BBHOST_SSR_VIEW=1` adds the reflection alone, `2` the gloss (green) and the
+trace's confidence (red), `3` the normals, `4` the view distance in bands,
+`5` the traced colour; `BBHOST_SSR_RESOLVE=0` leaves the smoothing out;
+`BBHOST_SSR_STRENGTH=<percent>`. `BBHOST_DRAW_CENSUS=1` (not the
+reflections': a count of every draw by its programs, vertex count and
+targets, a line every 600 flips; `=2`: what repeats - a shadow map's draws
+against the same draws of the flip before, with the dwords of their vertex
+stage's constant buffers that differ, and each pass's meshes drawn more than
+once in a flip; a report every 300 flips; `=3`: whether a draw's state -
+programs, state objects, targets, descriptor layouts, views, samplers - is
+the draw before's, and whether its pipeline key, pipeline and images then are
+too, a line every 600 flips: [repeat-draws.md](repeat-draws.md)).
+
+## The sun's far shadows
+
+The sun's shadows come from four cascades, drawn into one 2x2 atlas each
+frame; cascades 2 and 3 cover the far shadows, some 8 m to 30 m away, and
+their casters are about a fifth of the frame's draws in Central Yharnam.
+Above 60 fps bbhost draws those two at 60 a second instead of every frame:
+one of them a frame, never older than 25 ms, and at once when the camera has
+turned about 2 degrees or moved half a metre since that cascade was drawn, or
+the light, the splits or the atlas change. Cascades 0 and 1 (the hunter, the
+enemies near) are drawn every frame. Each drawn cascade clears its own
+quadrant of the atlas (a rectangle clear token) rather than cascade 0
+clearing all four, so a cascade left out keeps last time's shadows and the
+matrices they were drawn with (`engine/shadow_cadence.h`).
+
+Performance mode draws them at 30 a second. `BBHOST_CSM_RATE=<Hz>` sets the
+rate (`0`: every frame, as the game); `BBHOST_CSM_TRACE=1` logs every 600
+frames how often each was drawn and why; `BBHOST_CSM_SKIP=<mask>` (a
+measurement) never draws the main view's cascades in the mask.
+
+Measured headless in Central Yharnam on a Radeon 8060S, alternating runs
+(2026-12-19): at 640x360, where the command processor limits, 118 and 116 fps
+without it against 125 and 124 with it (+6%, the lowest second 105-110
+against 113-119); at 1080p, where the GPU limits, no change (108 against
+104-108). Each far cascade was drawn about every other frame at 100-115 fps.
+At 60 fps or below nothing changes: every cascade is drawn every frame.

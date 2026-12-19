@@ -4,8 +4,10 @@
 // the PM4 packets and perform exactly those writes; everything else is
 // skipped. Draw/dispatch state is ignored here (the renderer owns it).
 #include "hle/common.h"
+#include "core/profile.h"
 #include "core/portable.h"
 #include "engine/yebis_bind.h"
+#include "engine/frame_rate.h"
 #include "core/host_clock.h"
 #include "host/frame_stats.h"
 #include "host/perf_meter.h"
@@ -1372,8 +1374,8 @@ void census_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n) {
     }
 }
 
-// The next two draw tokens after this packet in the stream, a
-// few packets on: the slot of the second and the records of the first are
+// The next draw tokens after this packet in the stream, a
+// few packets on: the slot of the last and the records of the first are
 // asked for now, so they arrive while this draw is drawn. A draw's slot and
 // records are written on a GX thread and are cold here, and read one line
 // at a time they were most of what a draw cost.
@@ -1384,15 +1386,23 @@ void lookahead_tokens(const std::uint32_t* p) {
         return !(e && e[0] == '0');
     }();
     if (!on) return;
+    // Two tokens deep. BBHOST_TOKEN_PREFETCH_DEPTH=3: three (hle_gx_native_prefetch_at: the slot, then the records'
+    // headers, then the records, a draw apart) - a test: within the runs' noise at Central Yharnam on a Radeon 8060S.
+    static const int depth = [] {
+        const char* e = std::getenv("BBHOST_TOKEN_PREFETCH_DEPTH");
+        return e && e[0] == '3' ? 3 : 2;
+    }();
     const auto* end = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(t_cb_hi));
     int found = 0;
-    for (int packets = 0; packets < 32 && found < 2 && p + 1 < end; ++packets) {
+    for (int packets = 0; packets < 32 && found < depth && p + 1 < end; ++packets) {
         const std::uint32_t hdr = p[0];
         if ((hdr >> 30) != 3) break;
         const std::size_t cnt = ((hdr >> 16) & 0x3fff) + 1;
         if (p + 1 + cnt > end) break;
         if (((hdr >> 8) & 0xff) == kNop && cnt >= 3 && p[1] == kGxNativeMagic) {
-            hle_gx_native_prefetch(p[2] | (static_cast<std::uint64_t>(p[3]) << 32), found == 0);
+            const std::uint64_t id = p[2] | (static_cast<std::uint64_t>(p[3]) << 32);
+            if (depth == 3) hle_gx_native_prefetch_at(id, found);
+            else hle_gx_native_prefetch(id, found == 0);
             ++found;
         }
         p += 1 + cnt;
@@ -2383,6 +2393,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             }
             break;
         case kWaitRegMem: {
+            BB_ZONE("cp: WAIT_REG_MEM");
             // [0] function[2:0] (0 always,1 <,2 <=,3 ==,4 !=,5 >=,6 >), mem_space[4]; [1] addr_lo / reg;
             // [2] addr_hi; [3] ref; [4] mask; [5] poll interval. The CP blocks here; so do we.
             if (n >= 5 && (b[0] & 0x10)) {
@@ -3227,6 +3238,7 @@ void cp_thread(Queue* q, int id) {
         // this one, and a GX worker that took its core delayed every draw
         // behind it (core/host_clock.h, BBHOST_THREAD_PRIO=0).
         host_thread_set_class(HostThreadClass::GpuFeed, name);
+        host_thread_place(id == 0 ? HostThreadRole::CommandProcessor : HostThreadRole::GpuFeed, name);
     }
     // The thread's timed driver calls (host/slow_calls.h) are its "driver"
     // phase: those in a command buffer's packets, inside exec, and those
@@ -3252,6 +3264,7 @@ void cp_thread(Queue* q, int id) {
         Job job;
         if (idle_log && q->pushed.load(std::memory_order_acquire) <= taken) ++idle_empty;
         {
+            BB_ZONE("cp: wait for a job");
             std::unique_lock<std::mutex> lk(q->mu);
             if (idle_log && q->jobs.empty()) {
                 const std::uint64_t t0 = host_clock_monotonic_ns();
@@ -3266,6 +3279,7 @@ void cp_thread(Queue* q, int id) {
             q->jobs.pop_front();
         }
         ++taken;
+        BB_ZONE("cp: job");
         // (the duty's command-processor share: the draw pool's rest, host/gxvk_lists.h, or the run commit's, list_resolve::duty_on)
         const std::uint64_t job_t0 = id == 0 && (gxvk_lists::pool() || list_resolve::duty_on()) ? host_clock_monotonic_ns() : 0;
         if (idle_log && id == 0) {
@@ -3611,6 +3625,7 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
     q->drained.wait(lk, room);
     const std::uint64_t held = host_clock_monotonic_ns() - t0;
     perf_meter_backlog_wait(held);
+    frame_rate_held_back(held);  // the steady pace's pressure (engine/steady_pace.h)
     gxvk_lists::cp_held(held);  // the draw pool's duty: whether the command processor in order holds the game back
 }
 

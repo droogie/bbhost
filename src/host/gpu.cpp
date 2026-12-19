@@ -1,4 +1,5 @@
 #include "core/config.h"
+#include "core/profile.h"
 #include "core/host_clock.h"
 #include "core/paced_file.h"
 #include "core/portable.h"
@@ -35,6 +36,7 @@
 #include "host/gxvk_homes.h"
 #include "host/gxvk_lists.h"
 #include "host/options.h"
+#include "host/overlay_layers.h"
 #include "host/render_hooks.h"
 #include "host/upscaler.h"
 
@@ -452,6 +454,7 @@ void submit_jobs_merged(const SubmitJob* jobs, std::uint32_t n) {
 void submit_thread() {
     host_thread_set_name("bb-submit");
     host_thread_set_class(HostThreadClass::GpuFeed, "bb-submit");  // core/host_clock.h
+    host_thread_place(HostThreadRole::GpuFeed, "bb-submit");
     SubmitJob jobs[16];
     for (;;) {
         std::uint32_t n = 0;
@@ -756,12 +759,30 @@ const int g_va_trace = [] {
     const char* e = std::getenv("BBHOST_VA_TRACE");
     return e && (e[0] == '1' || e[0] == '2') ? e[0] - '0' : 0;
 }();
+// Kept without the trace (BBHOST_VA_KEEP, 1 unless set): our events in the
+// ring, nothing logged, where the device reports its faults (not NVIDIA's,
+// whose fault query crashes its Windows driver), so a device fault's report
+// says what of ours last lived at its address and how long ago it went - a
+// GPU page fault after an hour's play (Kyo, 2026-12-18: "read invalid at
+// 0x3182ad000", in no imported region) said only where it was not, and the
+// trace that would have named it is too heavy to leave on. =2 keeps the
+// driver's unbinds too (images and buffers freed): its binding reports and
+// their messenger cost 4% uncapped at Central Yharnam on a Radeon 8060S
+// (102.4 / 108.1 fps against 107.0 / 112.5, alternating runs), so only when
+// asked. =0: nothing kept.
+const int g_va_keep_mode = [] {
+    const char* e = std::getenv("BBHOST_VA_KEEP");
+    return e && (e[0] == '0' || e[0] == '2') && !e[1] ? e[0] - '0' : 1;
+}();
+const bool g_va_keep_wanted = g_va_keep_mode != 0;
+bool g_va_keep = g_va_trace != 0;  // set at the device's creation (g_va_keep_wanted and a device that reports its faults)
+bool g_va_keep_driver = false;     // the driver's unbinds kept (its binds too with BBHOST_VA_TRACE=2)
 struct VaEvent {
     std::uint64_t wall_us = 0, addr = 0, size = 0;
     const char* what = nullptr;
     std::uint64_t a = 0, b = 0;
 };
-constexpr std::size_t kVaRing = 16384;
+constexpr std::size_t kVaRing = 65536;  // (3 MiB; six minutes of a trace's binds and unbinds, more of unbinds alone)
 std::mutex g_va_mu;
 VaEvent g_va_ring[kVaRing];  // under g_va_mu
 std::uint64_t g_va_next = 0;  // under g_va_mu
@@ -771,12 +792,13 @@ std::uint64_t va_wall_us() {
 }
 // One event: kept, and logged with `detail` (may be null).
 void va_note(const char* what, std::uint64_t addr, std::uint64_t size, std::uint64_t a = 0, std::uint64_t b = 0, const char* detail = nullptr) {
-    if (!g_va_trace) return;
+    if (!g_va_keep) return;
     const std::uint64_t us = va_wall_us();
     {
         std::lock_guard<std::mutex> lk(g_va_mu);
         g_va_ring[g_va_next++ % kVaRing] = {us, addr, size, what, a, b};
     }
+    if (!g_va_trace) return;
     host_log("va: %llu.%06llu %s [0x%llx, 0x%llx) %llu %llu%s%s", static_cast<unsigned long long>(us / 1000000),
              static_cast<unsigned long long>(us % 1000000), what, static_cast<unsigned long long>(addr),
              static_cast<unsigned long long>(addr + size), static_cast<unsigned long long>(a), static_cast<unsigned long long>(b),
@@ -785,7 +807,10 @@ void va_note(const char* what, std::uint64_t addr, std::uint64_t size, std::uint
 // The kept events whose range holds `addr` (the low 48 bits compared, as the
 // kernel prints them), the newest first, up to `most`.
 void va_lookup(std::uint64_t addr, int most = 8) {
-    if (!g_va_trace) return;
+    if (!g_va_keep) {
+        host_log("    va: nothing kept (BBHOST_VA_KEEP=0, or a device that does not report its faults)");
+        return;
+    }
     constexpr std::uint64_t kLow48 = (1ull << 48) - 1;
     const std::uint64_t want = addr & kLow48, now = va_wall_us();
     std::lock_guard<std::mutex> lk(g_va_mu);
@@ -795,12 +820,29 @@ void va_lookup(std::uint64_t addr, int most = 8) {
         const VaEvent& e = g_va_ring[(g_va_next - 1 - k) % kVaRing];
         const std::uint64_t lo = e.addr & kLow48;
         if (!e.what || want < lo || want >= lo + e.size) continue;
-        host_log("    va trace: %s [0x%llx, 0x%llx) %llu %llu, %.3f s before this report (+0x%llx into it)", e.what,
-                 static_cast<unsigned long long>(e.addr), static_cast<unsigned long long>(e.addr + e.size), static_cast<unsigned long long>(e.a),
-                 static_cast<unsigned long long>(e.b), (now - e.wall_us) / 1e6, static_cast<unsigned long long>(want - lo));
+        const bool driver = std::strncmp(e.what, "driver ", 7) == 0;
+        if (driver) {
+            // a: the object's type, b: its handle (va_binding_callback).
+            host_log("    va: %s [0x%llx, 0x%llx), %s 0x%llx, %.3f s before this report (+0x%llx into it)%s", e.what,
+                     static_cast<unsigned long long>(e.addr), static_cast<unsigned long long>(e.addr + e.size),
+                     vk_object_type_name(static_cast<VkObjectType>(e.a)), static_cast<unsigned long long>(e.b), (now - e.wall_us) / 1e6,
+                     static_cast<unsigned long long>(want - lo),
+                     shown == 0 && std::strcmp(e.what, "driver unbound") == 0
+                         ? (e.a == VK_OBJECT_TYPE_IMAGE    ? " - the newest: an image freed before the GPU read it (a view or descriptor kept past its image)"
+                            : e.a == VK_OBJECT_TYPE_BUFFER ? " - the newest: a buffer freed before the GPU read it"
+                                                           : " - the newest: freed before the GPU read it")
+                         : "");
+        } else {
+            host_log("    va: %s [0x%llx, 0x%llx) %llu %llu, %.3f s before this report (+0x%llx into it)", e.what,
+                     static_cast<unsigned long long>(e.addr), static_cast<unsigned long long>(e.addr + e.size),
+                     static_cast<unsigned long long>(e.a), static_cast<unsigned long long>(e.b), (now - e.wall_us) / 1e6,
+                     static_cast<unsigned long long>(want - lo));
+        }
         ++shown;
     }
-    if (!shown) host_log("    va trace: no event of the last %llu holds 0x%llx", static_cast<unsigned long long>(n), static_cast<unsigned long long>(addr));
+    if (!shown)
+        host_log("    va: no event of the last %llu (%s) holds 0x%llx", static_cast<unsigned long long>(n),
+                 g_va_keep_driver ? "ours and the driver's" : "ours alone", static_cast<unsigned long long>(addr));
 }
 
 // BBHOST_VA_TRACE=2: the driver's report of a device address range bound or
@@ -814,6 +856,12 @@ VKAPI_ATTR VkBool32 VKAPI_CALL va_binding_callback(VkDebugUtilsMessageSeverityFl
         const auto* b = reinterpret_cast<const VkDeviceAddressBindingCallbackDataEXT*>(p);
         const VkObjectType type = data->objectCount ? data->pObjects[0].objectType : VK_OBJECT_TYPE_UNKNOWN;
         const std::uint64_t handle = data->objectCount ? data->pObjects[0].objectHandle : 0;
+        const bool bind = b->bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT;
+        if (g_va_trace < 2) {
+            // Kept, not logged: the unbinds alone (what a fault's address last held).
+            if (!bind) va_note("driver unbound", b->baseAddress, b->size, static_cast<std::uint64_t>(type), handle);
+            continue;
+        }
         char det[96];
         std::snprintf(det, sizeof(det), "%s 0x%llx%s", vk_object_type_name(type), static_cast<unsigned long long>(handle),
                       (b->flags & VK_DEVICE_ADDRESS_BINDING_INTERNAL_OBJECT_BIT_EXT) ? " (the driver's own)" : "");
@@ -1438,6 +1486,10 @@ std::uint64_t span_reach(std::uint32_t index) {
 // may name its buffer later than that goes first: a copy version's copy into
 // place, the cached descriptor sets (constant buffers in them, without push
 // descriptors - with them they are pushed per draw).
+}  // namespace
+std::uint64_t imports_retired_locked() { return g_imports_retired.load(std::memory_order_relaxed); }
+namespace {
+
 void retire_import_locked(std::uint32_t index, Chunk* old) {
     DmemChunk& d = g.dmem[index];
     const auto it = std::find_if(d.imports.begin(), d.imports.end(), [&](const std::unique_ptr<Chunk>& p) { return p.get() == old; });
@@ -3749,6 +3801,7 @@ VKAPI_ATTR void VKAPI_CALL dry_buffer_marker(VkCommandBuffer, VkPipelineStageFla
 struct Candidate {
     VkPhysicalDevice device = VK_NULL_HANDLE;
     std::uint32_t family = 0, queues = 0;
+    std::uint32_t compute_family = UINT32_MAX;  // a family with compute and no graphics
     bool sparse = false, maint8 = false, maint7 = false, swapchain = false, push = false, fault = false, checkpoints = false, buffer_marker = false;
     bool memory_fd = false, dma_buf = false;
     bool address_report = false;  // VK_EXT_device_address_binding_report (BBHOST_VA_TRACE=2)
@@ -3832,6 +3885,10 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             std::vector<VkQueueFamilyProperties> qs(nq);
             vkGetPhysicalDeviceQueueFamilyProperties(d, &nq, qs.data());
             missing = "no graphics+compute queue";
+            for (std::uint32_t i = 0; i < nq && c.compute_family == UINT32_MAX; ++i) {
+                if ((qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && qs[i].queueCount > 0)
+                    c.compute_family = i;
+            }
             for (std::uint32_t i = 0; i < nq; ++i) {
                 if ((qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && (qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
                     c.family = i;
@@ -3926,6 +3983,20 @@ bool integrated_room(const Candidate& c) { return c.type_rank == 3 && c.local >=
 // Window Capture needs no hook. Decided before any instance is made: the
 // loader reads the variable then. Linux's obs-vkcapture is opt-in already.
 void obs_capture_policy_once();
+// Graphics' Overlays (host/overlay_layers.h): the third-party overlays' layers
+// let in only where their tools can use them, by default.
+void overlay_layers_once() {
+#if defined(_WIN32)
+    std::uint32_t n = 0;
+    vkEnumerateInstanceLayerProperties(&n, nullptr);
+    std::vector<VkLayerProperties> props(n);
+    if (n) vkEnumerateInstanceLayerProperties(&n, props.data());
+    std::vector<std::string> names;
+    for (std::uint32_t i = 0; i < n; ++i) names.emplace_back(props[i].layerName);
+    const int pick = host_opt_index("overlays");
+    overlay_layers::apply(names, pick == 1 ? overlay_layers::Mode::All : pick == 2 ? overlay_layers::Mode::None : overlay_layers::Mode::Auto);
+#endif
+}
 // The implicit Vulkan layers - the ones the loader puts into every Vulkan
 // program, overlays and capture tools: their names in the log once, so a
 // player's log says what was in the process (RivaTuner, ReShade, the Steam
@@ -3976,6 +4047,7 @@ void obs_capture_policy() {
     static std::once_flag once;  // the probe instance and the device's may be made on two threads
     std::call_once(once, [] {
         implicit_layers_once();
+        overlay_layers_once();
         obs_capture_policy_once();
     });
 }
@@ -4069,6 +4141,21 @@ bool init_locked() {
         if (surface_caps2 && !asked) iext.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
     }
 #endif
+    // Native+ HDR: HDR10 and scRGB swapchains (VK_EXT_swapchain_colorspace), where the loader has it.
+    {
+        std::uint32_t n = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> ie(n);
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, ie.data());
+        bool listed = false;
+        for (const char* e : iext) listed |= std::strcmp(e, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0;
+        for (const VkExtensionProperties& e : ie) {
+            if (!listed && std::strcmp(e.extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0) {
+                iext.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+                listed = true;
+            }
+        }
+    }
     std::vector<const char*> layers;
     if (g_validate) {
         layers.push_back("VK_LAYER_KHRONOS_validation");
@@ -4077,7 +4164,7 @@ bool init_locked() {
     // BBHOST_VA_TRACE=2: the driver's address binding reports come through a
     // debug-utils messenger.
     bool va_utils = g_validate;
-    if (g_va_trace >= 2 && !g_validate) {
+    if ((g_va_trace >= 2 || g_va_keep_mode == 2) && !g_validate) {
         std::uint32_t n = 0;
         vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
         std::vector<VkExtensionProperties> ie(n);
@@ -4118,7 +4205,7 @@ bool init_locked() {
         g_set_object_name = reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(vkGetInstanceProcAddr(g.instance, "vkSetDebugUtilsObjectNameEXT"));
         host_log("gpu: validation layer enabled");
     }
-    if (g_va_trace >= 2 && va_utils) {
+    if ((g_va_trace >= 2 || g_va_keep_mode == 2) && va_utils) {
         auto create = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(g.instance, "vkCreateDebugUtilsMessengerEXT"));
         if (create) {
             VkDebugUtilsMessengerCreateInfoEXT mci{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
@@ -4141,12 +4228,15 @@ bool init_locked() {
         g.phys = c.device;
         g.family = c.family;
         g.family_queues = c.queues;
+        g.compute_family = c.compute_family;
         g.has_sparse = c.sparse;
         g.has_maint8 = c.maint8;
         g.has_maint7 = c.maint7;  // (the feature asked below)
         g.has_push_descriptor = c.push;
         g.has_device_fault = c.fault;
-        if (c.address_report && g_va_trace >= 2 && g_va_messenger) {
+        // Kept quietly (BBHOST_VA_KEEP) where the device reports its faults and is not NVIDIA's.
+        g_va_keep = g_va_trace != 0 || (g_va_keep_wanted && c.fault && c.vendor != 0x10de);
+        if (c.address_report && g_va_messenger && (g_va_trace >= 2 || g_va_keep)) {
             // Only where the device says it reports (a feature asked for and not
             // there would fail the device's creation).
             VkPhysicalDeviceAddressBindingReportFeaturesEXT ar{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT};
@@ -4154,6 +4244,7 @@ bool init_locked() {
             f2q.pNext = &ar;
             vkGetPhysicalDeviceFeatures2(c.device, &f2q);
             g.has_address_report = ar.reportAddressBinding == VK_TRUE;
+            g_va_keep_driver = g.has_address_report;
         }
         g.integrated = c.type_rank == 3;
         copy_elide_decide(g.integrated);
@@ -4212,6 +4303,9 @@ bool init_locked() {
         host_log("gpu: diagnostics available: VK_EXT_device_fault=%d VK_NV_device_diagnostic_checkpoints=%d VK_AMD_buffer_marker=%d "
                  "VK_EXT_device_address_binding_report=%d",
                  static_cast<int>(c.fault), static_cast<int>(c.checkpoints), static_cast<int>(c.buffer_marker), static_cast<int>(c.address_report));
+        if (!g_va_trace && g_va_keep)
+            host_log("gpu: device addresses let go kept for a fault's report, not logged: ours%s (BBHOST_VA_KEEP=0: none%s)",
+                     g_va_keep_driver ? " and the driver's unbinds" : "", g_va_keep_driver ? "" : "; =2: the driver's unbinds too, 4% slower");
         if (g_va_trace)
             host_log("gpu: BBHOST_VA_TRACE=%d: the device addresses we make and let go are logged (va: lines, wall-clock seconds)%s", g_va_trace,
                      g_va_trace < 2 ? ""
@@ -4421,6 +4515,7 @@ bool init_locked() {
         // VK_EXT_memory_budget: what the driver says this process holds per
         // heap - the number to compare with nvidia-smi when instances starve.
         g.has_memory_budget = has("VK_EXT_memory_budget");
+        g.has_hdr_metadata = has("VK_EXT_hdr_metadata");  // Native+ HDR's swapchain metadata
         // BBHOST_PIPELINE_STATS: the driver's statistics and disassembly of named pipelines (render.cpp).
         g.pipeline_stats = std::getenv("BBHOST_PIPELINE_STATS") && has("VK_KHR_pipeline_executable_properties");
         // Depth targets in layouts of their own (render.cpp, rt_set_layout_locked) where GENERAL costs
@@ -4541,6 +4636,7 @@ bool init_locked() {
     if (g_want_present && has_swapchain) {
         dext.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
         g.present_capable = true;
+        if (g.has_hdr_metadata) dext.push_back("VK_EXT_hdr_metadata");
         if (g.fifo_latest_ready_ext) dext.push_back(g.fifo_latest_ready_ext);
         if (g.full_screen_exclusive) dext.push_back("VK_EXT_full_screen_exclusive");
     } else {
@@ -4851,7 +4947,9 @@ bool init_locked() {
     // and the packed colour exports that read it become two native conversions
     // a pair (gcn/half.h native_half_rtz), where the exact integer form was ~6
     // operations a component - a quarter of the hot G-buffer pixel shaders' ALU
-    // on a Steam Deck. BBHOST_HALF_NATIVE=0: the integer form.
+    // on a Steam Deck. A device that sets every width's rounding mode alike
+    // (roundingModeIndependence NONE: Intel's) keeps the integer form
+    // (gcn/half.h device_rounds_half_rtz). BBHOST_HALF_NATIVE=0: the integer form.
     {
         VkPhysicalDeviceVulkan12Features q12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
         VkPhysicalDeviceFeatures2 q2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -4862,7 +4960,10 @@ bool init_locked() {
         pp.pNext = &p12;
         vkGetPhysicalDeviceProperties2(g.phys, &pp);
         const char* e = std::getenv("BBHOST_HALF_NATIVE");
-        const bool native = q12.shaderFloat16 && p12.shaderRoundingModeRTZFloat16 && p12.shaderDenormPreserveFloat16 && !(e && e[0] == '0');
+        const bool native = gcn::device_rounds_half_rtz({q12.shaderFloat16 == VK_TRUE, p12.shaderRoundingModeRTZFloat16 == VK_TRUE,
+                                                         p12.shaderDenormPreserveFloat16 == VK_TRUE,
+                                                         p12.roundingModeIndependence != VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE}) &&
+                            !(e && e[0] == '0');
         if (q12.shaderFloat16) f12.shaderFloat16 = VK_TRUE;
         if (q12.timelineSemaphore && !(std::getenv("BBHOST_TIMELINE") && std::getenv("BBHOST_TIMELINE")[0] == '0'))
             f12.timelineSemaphore = VK_TRUE;
@@ -4886,9 +4987,13 @@ bool init_locked() {
         gcn::set_legacy_mul_select(drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || drv.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE);
         host_log("gpu: legacy multiplies' zero rule as %s", gcn::legacy_mul_plain() ? "nothing (BBHOST_LEGACY_MUL=plain)"
                                                              : gcn::legacy_mul_min_form() ? "min(|a|, |b|) == 0" : "a == 0 || b == 0");
-        host_log("gpu: f16 rounding toward zero by the device: %s (shaderFloat16 %d, RTZ %d, denorm preserve %d)", native ? "yes" : "no",
-                 static_cast<int>(q12.shaderFloat16), static_cast<int>(p12.shaderRoundingModeRTZFloat16),
-                 static_cast<int>(p12.shaderDenormPreserveFloat16));
+        const VkShaderFloatControlsIndependence ri = p12.roundingModeIndependence;
+        host_log("gpu: f16 rounding toward zero by the device: %s (shaderFloat16 %d, RTZ %d, denorm preserve %d, rounding modes apart: %s)",
+                 native ? "yes" : "no", static_cast<int>(q12.shaderFloat16), static_cast<int>(p12.shaderRoundingModeRTZFloat16),
+                 static_cast<int>(p12.shaderDenormPreserveFloat16),
+                 ri == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL           ? "all"
+                 : ri == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY ? "32-bit only"
+                                                                           : "none");
         // The GPU particles (the draws that bind a geometry shader): as one
         // vertex stage on every device; BBHOST_GX_PARTICLES=gs, a debug switch,
         // draws them with their geometry shader (on GCN under AMD's driver
@@ -4930,8 +5035,27 @@ bool init_locked() {
     }
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &f2;
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
+    // Frame generation's async work (AMD's interpolation) on a queue of a
+    // compute-only family, where the device has one: a queue of the graphics
+    // family is the same hardware pipe as the game's frames, so the generated
+    // frame waited behind the next real frame's work and, whenever that was
+    // heavy, reached the screen late - the frame before it held 17.6 ms and the
+    // next three squeezed into single refreshes, 4 times a second at 60 + 60
+    // on a Radeon 8060S (Kyo, 2026-12-19: 60 + frame generation less smooth
+    // than 120). BBHOST_FG_COMPUTE_QUEUE=0: the graphics family's queue, as before.
+    static const bool fg_compute = [] {
+        const char* e = std::getenv("BBHOST_FG_COMPUTE_QUEUE");
+        return !(e && e[0] == '0');
+    }();
+    VkDeviceQueueCreateInfo qcis[2] = {qci, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
+    const bool fg_async_own = fg_compute && qci.queueCount == 5 && g.compute_family != UINT32_MAX;
+    if (fg_async_own) {
+        qcis[1].queueFamilyIndex = g.compute_family;
+        qcis[1].queueCount = 1;
+        qcis[1].pQueuePriorities = prio;
+    }
+    dci.queueCreateInfoCount = fg_async_own ? 2u : 1u;
+    dci.pQueueCreateInfos = qcis;
     dci.enabledExtensionCount = static_cast<std::uint32_t>(dext.size());
     dci.ppEnabledExtensionNames = dext.data();
     const VkDeviceCreateInfo* dci_use = upscaler_prepare_device(g.instance, g.phys, &dci);
@@ -5012,6 +5136,15 @@ bool init_locked() {
     if (g.family_queues >= 2) vkGetDeviceQueue(g.device, g.family, 1, &g.present_queue);
     if (g.family_queues >= 5) {
         for (std::uint32_t i = 0; i < 3; ++i) vkGetDeviceQueue(g.device, g.family, 2 + i, &g.fg_queues[i]);
+        g.fg_async_family = g.family;
+        if (dci.queueCreateInfoCount == 2) {
+            vkGetDeviceQueue(g.device, g.compute_family, 0, &g.fg_queues[2]);
+            g.fg_async_family = g.compute_family;
+        }
+        host_log("gpu: frame generation's async work on %s", g.fg_async_family != g.family
+                                                                 ? ("a queue of compute family " + std::to_string(g.compute_family)).c_str()
+                                                             : g.compute_family == UINT32_MAX ? "the graphics family's queue 4 (no compute-only family)"
+                                                                                              : "the graphics family's queue 4 (BBHOST_FG_COMPUTE_QUEUE=0)");
     }
     if (f12.timelineSemaphore) {
         VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
@@ -5322,6 +5455,11 @@ bool init_locked() {
     hlsl_set_name_lookup(&shader_bundle_file_name);
     translation_cache_load(translation_cache_path());
     g.ok = true;
+    // The run workers (bb-run0..2) have cores of their own in the thread plan from twelve cores up; where no run is
+    // ever forked - the run commit off, or refused for this configuration (GX's upload heap bound in place, Windows'
+    // default) - those cores sat idle with every other GPU-feeding thread kept off them. They go back, before the
+    // submission thread starts.
+    if (const char* why = host_gpu_run_commit_never()) host_thread_drop_run_workers(why);
     start_submit_thread();
     start_hang_watchdog();
     start_memory_reserve();
@@ -7804,6 +7942,7 @@ bool timeline_wait(std::uint64_t need, std::uint64_t timeout_ns) {
 void landing_thread_start() {
     host_thread_set_name("bb-labels");
     host_thread_set_class(HostThreadClass::GpuFeed, "bb-labels");
+    host_thread_place(HostThreadRole::GpuFeed, "bb-labels");
 }
 
 void start_label_landing() {
@@ -8655,12 +8794,24 @@ static void render_hooks_note_gone(const void* handle) {
     if (handle && render_hooks_on()) render_hooks_gone_locked(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle)));
 }
 
+std::atomic<std::uint64_t> g_depth_views_ended{0}, g_depth_handle_reused{0};
+
+// An image retired: the passes that keep a view of an image they knew by its
+// handle let it go now, before the driver can make another under that handle
+// (gpu_internal.h, ssr_pass_image_gone_locked).
+static void passes_note_image_gone(VkImage image) {
+    if (!image) return;
+    ssr_pass_image_gone_locked(image);
+    upscale_pass_image_gone_locked(image);
+}
+
 void defer_destroy_image(VkImage image, const ImageMemory& m) {
     if (m.block < 0) {
         defer_destroy_image(image, m.memory);
         return;
     }
     render_hooks_note_gone(image);
+    passes_note_image_gone(image);
     bump_view_epoch();
     if (image) g.slots[g.slot].dead_images.push_back(image);
     g.slots[g.slot].dead_ranges.push_back(m);
@@ -8929,6 +9080,11 @@ std::string video_memory_report_locked(bool at_exit) {
                       static_cast<ull>(drained[3]));
         out += buf;
         out += target_drain_report();
+        std::snprintf(buf, sizeof(buf), "; the passes' depth views ended with their image (SSR, the upscaler) %llu, the next depth "
+                      "image under the same handle %llu (each a read of freed memory before 2026-12-18)",
+                      static_cast<ull>(g_depth_views_ended.load(std::memory_order_relaxed)),
+                      static_cast<ull>(g_depth_handle_reused.load(std::memory_order_relaxed)));
+        out += buf;
         out += heap_compact_report();
         out += textures_relocate_report();
         // The targets' blocks one by one: what each holds (MiB of colour,
@@ -9318,6 +9474,7 @@ void start_memory_reserve() {
 
 void defer_destroy_image(VkImage image, VkDeviceMemory memory) {
     render_hooks_note_gone(image);
+    passes_note_image_gone(image);
     bump_view_epoch();
     if (image) g.slots[g.slot].dead_images.push_back(image);
     if (memory) g.slots[g.slot].dead_memory.push_back(memory);
@@ -10016,6 +10173,7 @@ GpuHandles host_gpu_handles() {
     h.present_queue = g.present_queue;
     for (int i = 0; i < 3; ++i) h.fg_queues[i] = g.fg_queues[i];
     h.family = g.family;
+    h.fg_async_family = g.fg_async_family;
     h.fifo_latest_ready = g.fifo_latest_ready_ext != nullptr;
     h.full_screen_exclusive = g.full_screen_exclusive;
     return h;
@@ -10322,6 +10480,7 @@ GpuDispatchClass host_gpu_last_dispatch_class(const char** program) {
 }
 
 bool host_gpu_dispatch(const GpuDispatch& d_in) {
+    BB_ZONE("dispatch");
     t_dispatch_user_reads = 0xffff;
     t_dispatch_class = kDcFailed;
     t_dispatch_name = nullptr;
@@ -11359,6 +11518,10 @@ void host_gpu_submit() {
     if (g.ok) {
         submit_locked();
     }
+}
+
+void host_gpu_submit_held() {
+    if (g.ok) submit_locked();
 }
 
 namespace {
@@ -12982,10 +13145,10 @@ bool host_gpu_fill(std::uint64_t va, std::size_t bytes, const float rgba[4], std
     return false;
 }
 
-bool host_gpu_upload_region(std::uint64_t base, const std::uint32_t* tsharp, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
+bool host_gpu_upload_region(std::uint64_t base, const std::uint32_t* tsharp, std::uint64_t gen, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
                             std::uint32_t y, std::uint32_t w, std::uint32_t h, const void* data, std::size_t bytes, std::uint32_t row_bytes) {
     std::lock_guard<GpuMutex> lock(g.mu);
-    return g.ok && textures_upload_region_locked(base, tsharp, mip, layer, x, y, w, h, data, bytes, row_bytes);
+    return g.ok && textures_upload_region_locked(base, tsharp, gen, mip, layer, x, y, w, h, data, bytes, row_bytes);
 }
 
 bool host_gpu_copy_image_region(const GpuImageCopy& c) {
@@ -14177,6 +14340,12 @@ void host_gpu_report() {
                  static_cast<ull>(g_import_who_n[kIwSpan].load()), mib(g_import_who_bytes[kIwSpan]), static_cast<ull>(g_imports_merged.load()),
                  static_cast<ull>(g_imports_retired.load()), mib(g_import_retired_bytes), static_cast<ull>(live >> 20), nlive,
                  static_cast<ull>(flex >> 20));
+        if (g_va_keep && !g_va_trace) {
+            std::lock_guard<std::mutex> lk(g_va_mu);
+            host_log("gpu: device addresses let go kept for a fault's report: %llu events (the newest %llu kept)%s",
+                     static_cast<ull>(g_va_next), static_cast<ull>(std::min<std::uint64_t>(g_va_next, kVaRing)),
+                     g_va_keep_driver ? ", the driver's unbinds among them" : "");
+        }
         if (g_retire_mode.load(std::memory_order_relaxed) && !imports_whole()) {
             std::lock_guard<GpuMutex> lock(g.mu);
             if (g_retire_mode.load(std::memory_order_relaxed) == 1)

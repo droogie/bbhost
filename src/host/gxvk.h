@@ -201,8 +201,8 @@ bool kept_at(std::uint64_t va, std::uint64_t bytes);
 // snapshot, no lookup. The release order is proven for every binding and
 // the bytes for a sample of them, every run; a violation sends every
 // binding of the heap back to today's path.
-// BBHOST_GXVK_ARENA: 0 (the default) today's path; 1 in place, where the
-// heap is; compare: today's path, with every binding of the heap checked as
+// BBHOST_GXVK_ARENA: 1 (the default since v0.2.38) in place, where the
+// heap is; 0 today's path; compare: today's path, with every binding of the heap checked as
 // 1 would bind it. (2, the heap moved into video memory the CPU writes, was
 // measured slower and is gone: docs/rendering.md.)
 enum class Arena : int { kOff = 0, kInPlace = 1, kCompare = 2 };

@@ -81,6 +81,7 @@ import hashlib
 import json
 import math
 import os
+os.environ.setdefault("BBHOST_TOOLING", "1")  # the log and reports these runs read (off by default since v0.2.38)
 from pathlib import Path
 import platform
 import re

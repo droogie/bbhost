@@ -64,8 +64,8 @@ was compiled is kept. When the caches are missing or out of date - a new
 install, a bbhost update that changed the shader translator, a new graphics
 driver - the tab, and a line on the main tab, recommend it with the time it
 is likely to take; it is never forced. The same tab has the Shaders setting
-(HLSL, or Lifted for the translator's own shaders only; also F10 under
-Graphics, and HLSL Shaders in the game's System > PC Graphics).
+(HLSL, or Lifted for the translator's own shaders only; also F9 under
+PC Settings, and HLSL Shaders in the game's System > PC Graphics).
 `bbhost --compile-shaders` does the same from a terminal.
 
 Without a display (a headless run) bbhost writes a template config instead and
@@ -93,7 +93,7 @@ own. Without one, they save to the per-user file. (`--config` and
 The first log line names every file it read. Paths may use either slash; a
 relative path is taken from the folder of the file it is in.
 
-The in-game settings (F10, or the PC Settings, PC Graphics and Key Bindings
+The in-game settings (F9, or the PC Settings, PC Graphics and Key Bindings
 entries the game's own System menu gains) are saved beside the per-user config
 in `bbhost-options.toml` - or in one next to the executable, when there is
 one there.
@@ -149,7 +149,7 @@ to delete: the next start builds them again.
 
 A controller works as on the console. Without one, the keyboard and mouse
 take over and the button prompts follow: the mouse turns the camera and works
-in the menus, and every action can be rebound (F10 or the game's Key Bindings
+in the menus, and every action can be rebound (F9 or the game's Key Bindings
 menu) - to a key, any of five mouse buttons, or the wheel turned up or down
 (each notch a press). In the world the wheel zooms the camera, each notch a
 step of Camera distance (up closer, down further out), and the middle button
@@ -166,11 +166,13 @@ switches (Square and Triangle) - the Key Bindings menu's Menu Pages and
 Options page. The attacks,
 the firearm, Transform, the Blood Vial and the quick item work in play only,
 so their keys do nothing in a menu, and a menu's key may also be one of
-theirs. F9 opens the
-patch and plugin menu and F10 bbhost's own settings: menus over the game in
-the setup window's look, moved through with the mouse, the arrow keys or a
-controller (the d-pad and A, L1 and R1 for the pages, B or Escape to close).
-In F9's Patches page most patches turn on or off at once; the rest (render
+theirs. F9 opens bbhost's menu over the game - its settings, trophies,
+plugins and patches, the setup window's pages in its look - where it was last,
+moved through with the mouse, the arrow keys or a controller (the d-pad and A,
+L1 and R1 for the pages, B, Escape or F9 to close). F10 turns the FPS counter
+on and off. (Until 2026-12-18 F9 opened the menu at its Patches page and F10
+opened it where it was last.)
+In the menu's Patches page most patches turn on or off at once; the rest (render
 targets sized as the game starts, code bbhost itself rewrites) at the next
 start, and the page says which.
 
@@ -194,7 +196,7 @@ unless it was the old default.) The right stick turns it as on the
 console, and while the stick is moving the mouse waits. With a target locked
 on, a quick flick of the mouse switches targets. Mouse Sensitivity and
 inverting either axis are on the game's System > PC Controls page, and
-with the other input settings in F10 and the setup window; the game's own
+with the other input settings in F9 and the setup window; the game's own
 Camera Sensitivity, under Controls, is the stick's.
 
 With the mouse, the camera also stays where you put it: it does not turn by
@@ -202,8 +204,12 @@ itself as the character moves - following the character round, or turning
 away from walls. Lock On with no target (Q) still swings it round behind the
 character. That follows the device you used last: pick up a controller and
 the game's own camera is back; touch the keyboard or mouse and it holds
-again. Mouse Auto-Rotation on the PC Camera page (F10: Mouse auto-rotation)
-turns it back on for the mouse too. It is the community's "Disable Camera
+again. That is Camera Auto-Rotate's default, "KB&M only", on the PC
+Camera page (F9: PC Settings, Camera auto-rotate); On gives the mouse the game's
+own camera too, and Off holds the camera's own turns with a controller as
+well. Camera Chase, beside it, sets how fast the camera catches up with the
+character: Default is the game's own - the same at every frame rate - Fast
+twice as fast, Faster four times. It is the community's "Disable Camera
 Auto Rotation via Movement" patch made part of the camera - less its hold on
 the lock-on button's recentre; that patch, applied as before, still works as
 it always did, with any device.
@@ -230,7 +236,8 @@ exit: "the game printed this N more times". `BBHOST_GUEST_PRINTS=all` writes
 every line as it comes.
 
 The setup window's Settings page has **Tooling and logging** (`[debug] tooling`;
-`BBHOST_TOOLING=0` or `1` for one run), on by default: the log itself, the
+`BBHOST_TOOLING=0` or `1` for one run), off by default since v0.2.38 - they
+cost frame rate - and on for a run started with `run-bbhost.bat`: the log itself, the
 periodic reports in it, the stall detector, the GPU busy meter beside the FPS
 counter, the bottleneck meter's `perf summary:` lines, which say what limits
 the frame rate ([docs/performance.md](performance.md)), and the history of
@@ -241,7 +248,7 @@ started with (`run-bbhost.bat`'s), the terminal it was started from, or else a
 console window of its own, all only while the log is on. A crash's report is
 still written to wherever the log would go. `BBHOST_LOG=1` keeps the log with
 tooling off (a test measuring with tooling off that still reads the log).
-Leave it on when reporting a problem.
+Turn it on, or start with `run-bbhost.bat`, when reporting a problem.
 
 ## Troubleshooting
 
@@ -457,7 +464,7 @@ shared, bbhost 3.0 GB dedicated and 4.8 GB shared. On an integrated GPU
 Windows counts all of it as shared: on the same laptop's Radeon 680M, with the
 whole import a card of its own takes, shadPS4 showed 2.9 GB and bbhost 7.8 GB.
 To compare the two, read the dedicated column on a card of its own, or turn
-on the Memory counter (F10), which shows bbhost's own count under the FPS
+on the Memory counter (F9), which shows bbhost's own count under the FPS
 counter: the video memory in use, how much of it is cache that bbhost gives
 back when memory runs short, and the shared memory. With window imports
 (`import_windows = true` under `[gpu]`, the default on an integrated GPU
@@ -495,7 +502,7 @@ from the game and back ended the stop or came after it.
 
 <a id="amd-on-windows-slower-in-a-window"></a>
 **AMD on Windows, slower in a window.** Play in Borderless with Stay
-borderless off, or in Fullscreen (Window mode in F10 or the setup window;
+borderless off, or in Fullscreen (Window mode in F9 or the setup window;
 Fullscreen in PC Settings). In a window the desktop composites the picture,
 and AMD's driver then never completes the game's occlusion queries - the same
 as when the window is not focused - so the game, getting no answers, stops
@@ -521,7 +528,7 @@ The picture keeps its aspect ratio. The settings offer 16:9 sizes from
 bbhost paces the game to the refresh rate of the display its window is on;
 `[video] vblank_hz` overrides a display that reports the wrong rate.
 
-Window mode is one of three (the Game page of F10 or of the setup window;
+Window mode is one of three (the Game page of F9 or of the setup window;
 Fullscreen in the game's PC Settings fills the screen):
 - Windowed is a window you can move and resize.
 - Borderless covers the screen at the desktop's resolution and never changes
@@ -531,7 +538,7 @@ Fullscreen in the game's PC Settings fills the screen):
 - Fullscreen takes the display over at the mode nearest the Resolution, which
   can change the screen's resolution.
 
-Stay borderless (the row under Window mode in F10 and the setup window while
+Stay borderless (the row under Window mode in F9 and the setup window while
 Borderless is chosen, Stay Borderless in PC Settings; off by default) keeps
 Borderless a window that the driver never makes exclusive fullscreen, frame
 generation's swapchain too, and applies at once: try it if the picture freezes
@@ -562,7 +569,7 @@ between them are generated: Display-Limited then runs the game at half the
 refresh rate and shows the refresh rate (90 + 90 at 180 Hz), and a listed or
 Custom rate above half comes down to it as frame generation turns on.
 Custom limit, the tick box beside Frame rate (the setup window's Display card
-and F10's alike), runs the game at a number the player types instead, 30 to
+and F9's alike), runs the game at a number the player types instead, 30 to
 960 (45 runs it at 45, converted as the listed rates are); with frame
 generation on (Windows), twice as many frames are shown (45 shows 90). The
 file keeps it as `frame_cap_custom` and `frame_cap_custom_fps`; a rate picked
@@ -582,7 +589,13 @@ that sways grass and trees moves every frame at 30's pace: the game steps it a
 fixed 1/60 s each 1/30 s frame, so above 30 it takes half each frame's step,
 and its bend keeps the game's weight of 1/60 (`engine/wind_pace.h`;
 `BBHOST_WIND_PACE=0` steps it by the frame's time with a weight of 1/30, twice
-30's pace and bend). The frames between whole steps still
+30's pace and bend). The wind on cloth - the hunter's coat, rags, hair - is
+a random gust the game draws anew whenever the wind's clock moves, thirty a
+second at 30 and sixty above it, each half as long and above 60 of uneven
+length (one frame or two at 115 fps); above 30 each gust is held for 1/30 s
+of game time, the thirty a second the cloth was made with
+(`engine/cloth_wind.h`; `BBHOST_CLOTH_WIND=0` leaves the game's sixty,
+`BBHOST_CLOTH_WIND_TRACE=1` logs the seeds a second). The frames between whole steps still
 run the effects' update, so effects follow what they ride on and are drawn
 every frame, but - wherever there are fewer whole steps than frames - with
 what the game counts in updates held for the next whole step: a node's
@@ -594,7 +607,7 @@ Ebrietas's attacks left sparks that never ended - 1/30 s steps at 60, 1/60 s
 steps at 120). The wind's warm-up after a load (the grass and trees settling)
 counts whole steps too (`BBHOST_SFX_WIND_WARMUP_HOLD=0` counts frames as
 before). How the effects keep time is the Effect timing setting (the Game
-page of F10 or of the setup window; it applies
+page of F9 or of the setup window; it applies
 when the game starts):
 - 30 fps runs them all on whole 1/30 s steps, the cadence the game has at
   30: above 30 fps they move less smoothly than the rest of the picture.
@@ -618,7 +631,7 @@ choices as `30`, `auto` and `fps`, and three more: `smooth`, a number of steps
 a second (`"120"` or `120`, 1 to 960 - below 30 to test them in coarse
 steps, `5` a 1/5 s step five times a second; `60` is auto above 30), and
 `frame`, which steps them by the frame's time. It decides until a choice is
-made in F10 or the setup window: bbhost-options.toml holds Effect timing only
+made in F9 or the setup window: bbhost-options.toml holds Effect timing only
 once it has been chosen, so the file's value stays in force, and a later
 default reaches whoever never chose. The row shows what will run: a value
 none of its three is, from bbhost.toml or `BBHOST_SFX_STEP`, as a fourth entry
@@ -656,36 +669,37 @@ The follow camera runs the game's own values at every frame rate, converted
 to each frame's length, so above 30 it moves as it does at 30.
 `BBHOST_CAMERA_TUNING=fps++` runs Kyo's 60 FPS++ camera retune instead.
 
-Two things the game counts in its own frames count game time at every
-converted rate, so a rate the machine cannot hold keeps them at the game's
-pace: the replay ghosts (bloodstains and other players' ghosts) take their
-samples and move by game time, 3 samples a game second as recorded
-(`BBHOST_REPLAY_STEP=0` for the rate's frames), and the local player's
-character sync sends 6 packets a second as at 30, which other players see
-(`BBHOST_CHR_SYNC_STEP=0`).
-
-The native frame clock (experimental, off by default: Native frame clock
-(experimental) under F10's Frame rate, or the same switch on the setup
-window's Game page; it applies when the game starts) converts each frame,
-from that frame's own length, the few values the frame rate otherwise sets
-once for the rate chosen at start, so a rate the machine cannot hold, a
-variable refresh rate or a dip keeps them right too:
+What the frame rate would otherwise set once, for the rate chosen at start,
+follows each frame's real length instead at every converted rate - so a rate
+the machine cannot hold (a 960 cap at 115 frames a second had these wrong by
+eight times), a variable refresh rate or a dip keeps them at the game's pace:
+- the replay ghosts (bloodstains and other players' ghosts) take their
+  samples and move by game time, 3 samples a game second as recorded
+  (`BBHOST_REPLAY_STEP=0` for the rate's frames);
+- the local player's character sync sends 6 packets a second as at 30, which
+  other players see (`BBHOST_CHR_SYNC_STEP=0`);
 - a ragdoll's bodies follow its animation by each frame's step
   (`BBHOST_RAGDOLL_STEP=0` for the rate's step);
 - YEBIS's eye adaptation and afterimage follow each frame's length
   (`BBHOST_YEBIS_STEP=0`);
-- its lens simulation takes each frame's rate, above 60 too
-  (`BBHOST_LENS_BLUR_RATE=0` keeps 60's);
-- the physics worlds' two step hints keep the game's 1/30
-  (`BBHOST_PHYSICS_HINTS=0` for the rate's);
 - the sound thread runs a pass for each frame's sound requests, woken as the
-  frame's work ends, and the game's own 33 ms at the longest
+  frame's work ends, the game's own sleep the longest it waits
   (`BBHOST_SOUND_WAKE=0` for the rate's period);
 - the user-service event poll keeps the game's 33 ms (`BBHOST_USER_POLL=0`).
 
+The native frame clock (experimental, off by default: Native frame clock
+(experimental) under F9's Frame rate, or the same switch on the setup
+window's Game page; it applies when the game starts) converts each frame,
+from that frame's own length, the few values the frame rate otherwise sets
+once for the rate chosen at start that the list above leaves to it:
+- YEBIS's lens simulation takes each frame's rate, above 60 too
+  (`BBHOST_LENS_BLUR_RATE=0` keeps 60's);
+- the physics worlds' two step hints keep the game's 1/30
+  (`BBHOST_PHYSICS_HINTS=0` for the rate's).
+
 With it on, the values that follow the frame's seconds also take the game's
 step itself, a loading screen's included. `[video] frame_clock = true` in
-bbhost.toml is the switch's default (what F10 or the setup window saves wins
+bbhost.toml is the switch's default (what F9 or the setup window saves wins
 over it, as with `fps_cap`), and `BBHOST_FRAME_CLOCK=1` or `=0` overrides both
 for a run; the log's `frame rate: the frame clock is on (...)` line names what
 turned it on. `BBHOST_SOUND_CENSUS=1` (a test
@@ -740,7 +754,7 @@ GPU for minutes.
 
 ## Upscaling
 
-Graphics > Upscaling (F10, the setup window's Graphics page, or System > PC
+PC Settings > Upscaling (F9, the setup window's PC Settings page, or System > PC
 Upscaling in the game) runs one of these in place of the game's own
 anti-aliasing. Whatever the choice, Off included, a Resolution below the
 window's draws only the 3D at it: the game, its post effects, the HUD and the
@@ -759,15 +773,33 @@ picture drawn at the Resolution and stretched to the window.
 | FSR 3 | AMD FidelityFX FSR 3.1.6, any GPU, on Windows and Linux (the Steam Deck included): Native AA, Quality, Balanced or Performance |
 | FSR 4 | AMD's newest, on Windows only, where the GPU and driver run it (FSR 3 elsewhere) |
 
-Frame generation (AMD FidelityFX) runs on Windows only. Sharpness sharpens
+Frame generation (AMD FidelityFX) runs on Windows only. Turning it on or
+off, or changing V-Sync while it is on, makes AMD's swapchain again: the
+picture stops for about a fifth of a second. Changes made in quick
+succession are applied once they have stood 0.4 s, and a swapchain just made
+presents 10 frames before it can be ended (2 s at most). Ended a frame or
+two after its making, it twice never came back (the game frozen), and a
+swapchain that failed to be made after a quick change crashed the game; one
+that fails now is made again at the next frame (Kyo, 2026-12-18; windowed
+runs toggling V-Sync and frame generation every second, 260 changes, came
+through clean). The generated frame is made on a queue of the GPU's
+compute-only family, beside the next real frame's work: on the graphics
+family's queue it waited behind that frame, and whenever the frame was heavy
+the picture before it stayed up a whole real frame and the next ones were
+squeezed into single refreshes. At 60 + 60 on a 180 Hz VRR display
+(Radeon 8060S, windowed, PresentMon, two runs each): pictures more than 2 ms
+off their 8.3 ms 12-19% before, 3.3-3.5% after (120 without frame generation:
+2.7%), the 99th percentile 17.7-17.8 ms before, 9.9-10.1 after, the GPU busy
+79% before, 65% after. `BBHOST_FG_COMPUTE_QUEUE=0` puts it back on the
+graphics family. Sharpness sharpens
 what TAA, FSR or DLSS gives. While one of them runs, the game's own
 Anti-aliasing pass is off: it came after their picture and only softened it
 again.
 
-Character motion (Graphics, or System > PC Upscaling in the game) is how the
+Character motion (PC Settings, or System > PC Upscaling in the game) is how the
 upscalers and frame generation follow the hunter, enemies and other moving
 characters; the camera's own motion always comes from the depth. It matters
-only while TAA, FSR, DLSS or frame generation runs, and F10 and the setup
+only while TAA, FSR, DLSS or frame generation runs, and F9 and the setup
 window show it then:
 
 | Choice | What it does |

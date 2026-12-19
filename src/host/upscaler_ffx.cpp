@@ -41,6 +41,7 @@ void jitter(std::uint32_t frame, std::uint32_t phases, float* x, float* y) {
 #if !defined(__linux__)
 
 const ub_api* upscaler_ffx_api() { return nullptr; }
+const ub_api* upscaler_ffx_pe_api() { return nullptr; }
 
 #else
 
@@ -48,6 +49,8 @@ const ub_api* upscaler_ffx_api() { return nullptr; }
 #include "ffx_api_types.h"
 #include "ffx_upscale.h"
 #include "vk/ffx_api_vk.h"
+
+#include "host/pe_loader.h"
 
 #include <dlfcn.h>
 
@@ -64,6 +67,9 @@ const ub_api* upscaler_ffx_api() { return nullptr; }
 namespace {
 
 struct Ctx {
+    // AMD's own Windows DLLs through host/pe_loader.h (FSR 4), not bbhost's library (FSR 3).
+    bool pe = false;
+    bool fsr4 = false;  // (pe) the DLLs offer FSR 4 on this device
     std::mutex mu;
     ub_log_fn log = nullptr;
     void* log_user = nullptr;
@@ -92,7 +98,8 @@ struct Ctx {
     std::uint64_t frame = 0;
 };
 
-Ctx* g_ctx = nullptr;  // one a process, as the bridge's
+Ctx* g_ctx = nullptr;     // one a process, as the bridge's
+Ctx* g_pe_ctx = nullptr;  // and one of AMD's DLLs (FSR 4)
 std::mutex g_open_mu;
 std::string g_open_error;
 
@@ -120,12 +127,56 @@ void on_fsr_message(uint32_t type, const wchar_t* message) {
     c->log(c->log_user, type == FFX_API_MESSAGE_TYPE_ERROR ? UB_LOG_ERROR : UB_LOG_WARNING, ("FSR: " + text).c_str());
 }
 
-// What the library offers for upscaling (no device needed): "3.1.6".
-std::string offered_versions(Ctx& c) {
+#if defined(BBHOST_HAVE_PE_LOADER)
+// AMD's DLLs: their messages in Windows' wchar_t (UTF-16) and calling convention.
+PE_ABI void on_fsr_message_pe(uint32_t type, const char16_t* message) {
+    Ctx* c = g_pe_ctx;
+    if (!c || !c->log || !message) return;
+    std::string text;
+    for (const char16_t* p = message; *p && text.size() < 400; ++p) text += *p >= 32 && *p < 127 ? static_cast<char>(*p) : '?';
+    c->log(c->log_user, type == FFX_API_MESSAGE_TYPE_ERROR ? UB_LOG_ERROR : UB_LOG_WARNING, ("FSR 4: " + text).c_str());
+}
+
+// The DLLs' API functions, called through pe::run: a fatal path in AMD's
+// code is FFX_API_RETURN_ERROR here (and FSR 4 off for the run).
+using PeCreate = PE_ABI ffxReturnCode_t (*)(ffxContext*, ffxCreateContextDescHeader*, const ffxAllocationCallbacks*);
+using PeDestroy = PE_ABI ffxReturnCode_t (*)(ffxContext*, const ffxAllocationCallbacks*);
+using PeQuery = PE_ABI ffxReturnCode_t (*)(ffxContext*, ffxQueryDescHeader*);
+using PeDispatch = PE_ABI ffxReturnCode_t (*)(ffxContext*, const ffxDispatchDescHeader*);
+PeCreate g_pe_create = nullptr;
+PeDestroy g_pe_destroy = nullptr;
+PeQuery g_pe_query = nullptr;
+PeDispatch g_pe_dispatch = nullptr;
+ffxReturnCode_t pe_create(ffxContext* c, ffxCreateContextDescHeader* d, const ffxAllocationCallbacks* m) {
+    ffxReturnCode_t r = FFX_API_RETURN_ERROR;
+    pe::run([&] { r = g_pe_create(c, d, m); });
+    return r;
+}
+ffxReturnCode_t pe_destroy(ffxContext* c, const ffxAllocationCallbacks* m) {
+    ffxReturnCode_t r = FFX_API_RETURN_ERROR;
+    pe::run([&] { r = g_pe_destroy(c, m); });
+    return r;
+}
+ffxReturnCode_t pe_query(ffxContext* c, ffxQueryDescHeader* d) {
+    ffxReturnCode_t r = FFX_API_RETURN_ERROR;
+    pe::run([&] { r = g_pe_query(c, d); });
+    return r;
+}
+ffxReturnCode_t pe_dispatch(ffxContext* c, const ffxDispatchDescHeader* d) {
+    ffxReturnCode_t r = FFX_API_RETURN_ERROR;
+    pe::run([&] { r = g_pe_dispatch(c, d); });
+    return r;
+}
+#endif
+
+// What the library offers for upscaling, newest first: "3.1.6" (no device needed), or AMD's DLLs' for a device
+// ("4.1.2, 3.1.6, ...": what the driver and GPU allow).
+std::string offered_versions(Ctx& c, void* device = nullptr) {
     uint64_t count = 0;
     ffxQueryDescGetVersions q{};
     q.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
     q.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    q.device = device;
     q.outputCount = &count;
     if (c.query(nullptr, &q.header) != FFX_API_RETURN_OK || count == 0 || count > 16) return "";
     std::vector<uint64_t> ids(count);
@@ -186,7 +237,63 @@ ub_result UB_CALL open_context(const ub_open_desc* desc, ub_context** out) {
     return UB_OK;
 }
 
-Ctx* ctx_of(ub_context* c) { return c && reinterpret_cast<Ctx*>(c) == g_ctx ? g_ctx : nullptr; }
+#if defined(BBHOST_HAVE_PE_LOADER)
+// FSR 4: AMD's signed Windows DLLs from the vendor folder (amd_fidelityfx_loader_vk.dll, which loads
+// amd_fidelityfx_upscaler_vk.dll), through host/pe_loader.h. Experimental, untested on Linux hardware.
+constexpr const char* kPeLoaderDll = "amd_fidelityfx_loader_vk.dll";
+constexpr const char* kPeUpscalerDll = "amd_fidelityfx_upscaler_vk.dll";
+
+ub_result UB_CALL open_context_pe(const ub_open_desc* desc, ub_context** out) {
+    std::lock_guard<std::mutex> lk(g_open_mu);
+    g_open_error.clear();
+    if (out) *out = nullptr;
+    if (!desc || desc->struct_size < sizeof(std::uint32_t) * 2 || !out) {
+        g_open_error = "open_context: a NULL pointer or an old struct_size";
+        return UB_ERR_ARGUMENT;
+    }
+    if (g_pe_ctx) {
+        g_open_error = "open_context: one context a process, and one is open";
+        return UB_ERR_STATE;
+    }
+    const std::string folder = desc->vendor_folder && *desc->vendor_folder ? desc->vendor_folder : ".";
+    pe::set_root(folder);
+    pe::allow(kPeLoaderDll);
+    pe::allow(kPeUpscalerDll);
+    std::string error;
+    pe::Module* m = pe::load(kPeLoaderDll, &error);
+    if (!m) {
+        g_open_error = std::string(kPeLoaderDll) + " did not load: " + error;
+        return UB_ERR_UNAVAILABLE;
+    }
+    g_pe_create = reinterpret_cast<PeCreate>(pe::symbol(m, "ffxCreateContext"));
+    g_pe_destroy = reinterpret_cast<PeDestroy>(pe::symbol(m, "ffxDestroyContext"));
+    g_pe_query = reinterpret_cast<PeQuery>(pe::symbol(m, "ffxQuery"));
+    g_pe_dispatch = reinterpret_cast<PeDispatch>(pe::symbol(m, "ffxDispatch"));
+    if (!g_pe_create || !g_pe_destroy || !g_pe_query || !g_pe_dispatch) {
+        g_open_error = std::string(kPeLoaderDll) + " lacks the FidelityFX API's functions";
+        return UB_ERR_UNAVAILABLE;
+    }
+    auto* c = new Ctx();
+    c->pe = true;
+    c->log = desc->log;
+    c->log_user = desc->log_user;
+    c->create = &pe_create;
+    c->destroy = &pe_destroy;
+    c->query = &pe_query;
+    c->dispatch = &pe_dispatch;
+    c->versions = offered_versions(*c);  // (without a device: may be empty; asked again at attach_device)
+    g_pe_ctx = c;
+    say(*c, UB_LOG_INFO, "AMD's FidelityFX DLLs through bbhost's PE loader (experimental): %s%s", folder.c_str(),
+        c->versions.empty() ? "" : (" - FSR " + c->versions).c_str());
+    *out = reinterpret_cast<ub_context*>(c);
+    return UB_OK;
+}
+#endif
+
+Ctx* ctx_of(ub_context* c) {
+    Ctx* p = reinterpret_cast<Ctx*>(c);
+    return p && (p == g_ctx || p == g_pe_ctx) ? p : nullptr;
+}
 
 void UB_CALL detach_device(ub_context* cx);
 
@@ -195,7 +302,7 @@ void UB_CALL close_context(ub_context* cx) {
     if (!c) return;
     detach_device(cx);
     std::lock_guard<std::mutex> lk(g_open_mu);
-    g_ctx = nullptr;
+    (c == g_pe_ctx ? g_pe_ctx : g_ctx) = nullptr;
     // (The library stays loaded: AMD's code keeps state of its own, and nothing is gained by unloading it.)
     delete c;
 }
@@ -248,6 +355,24 @@ ub_result UB_CALL attach_device(ub_context* cx, const ub_device_desc* desc) {
     c->in_flight = desc->frames_in_flight ? desc->frames_in_flight : 8;
     c->cmd_barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(c->gdpa(c->device, "vkCmdPipelineBarrier"));
     c->reason = c->cmd_barrier ? device_why_not(*desc) : "the device has no vkCmdPipelineBarrier";
+#if defined(BBHOST_HAVE_PE_LOADER)
+    if (c->pe && c->reason.empty()) {
+        // The DLLs' Vulkan calls go to this device; what they offer for it.
+        pe::set_vulkan(desc->get_instance_proc_addr, desc->instance, desc->get_device_proc_addr, desc->device);
+        VkDeviceContext dc{};
+        dc.vkDevice = desc->device;
+        dc.vkPhysicalDevice = desc->physical_device;
+        dc.vkDeviceProcAddr = pe::device_proc_addr_for_dlls();
+        const std::string v = offered_versions(*c, &dc);
+        if (!v.empty()) c->versions = v;
+        c->fsr4 = c->versions.rfind("4.", 0) == 0;
+        if (pe::failed())
+            c->reason = "AMD's DLLs stopped: " + pe::failure();
+        else if (!c->fsr4)
+            c->reason = "AMD's DLLs offer no FSR 4 on this GPU and driver (" + (c->versions.empty() ? std::string("none") : c->versions) + ")";
+        say(*c, UB_LOG_INFO, "FSR 4 through AMD's DLLs: %s", c->reason.empty() ? ("offered: " + c->versions).c_str() : c->reason.c_str());
+    }
+#endif
     c->available = c->reason.empty() && !c->dead;
     return UB_OK;
 }
@@ -291,7 +416,8 @@ ub_result UB_CALL get_caps(ub_context* cx, ub_caps* out) {
     std::memset(out, 0, sizeof(ub_caps));
     out->struct_size = size;
     out->fsr_available = c->available && !c->dead;
-    copy_text(out->bridge_version, sizeof(out->bridge_version), "bbhost-ffx");
+    out->fsr4_available = c->pe && c->fsr4 && out->fsr_available;
+    copy_text(out->bridge_version, sizeof(out->bridge_version), c->pe ? "bbhost-pe-ffx" : "bbhost-ffx");
     copy_text(out->fsr_versions, sizeof(out->fsr_versions), c->versions);
     copy_text(out->fsr_running, sizeof(out->fsr_running), c->running);
     copy_text(out->dlss_reason, sizeof(out->dlss_reason), "DLSS is the NGX bridge's");
@@ -388,6 +514,9 @@ ub_result fsr_evaluate(Ctx& c, VkCommandBuffer cb, const ub_evaluate_desc& d) {
         be.deviceContext.vkDevice = c.device;
         be.deviceContext.vkPhysicalDevice = c.phys;
         be.deviceContext.vkDeviceProcAddr = c.gdpa;
+#if defined(BBHOST_HAVE_PE_LOADER)
+        if (c.pe) be.deviceContext.vkDeviceProcAddr = pe::device_proc_addr_for_dlls();  // (the DLLs call it: Microsoft's ABI)
+#endif
         // (The API version the host is built against, as the Windows bridge names it; FSR 3's provider reads none.)
         ffxCreateContextDescUpscaleVersion uv{};
         uv.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
@@ -401,6 +530,9 @@ ub_result fsr_evaluate(Ctx& c, VkCommandBuffer cb, const ub_evaluate_desc& d) {
         cd.maxRenderSize = {rw, rh};
         cd.maxUpscaleSize = {ow, oh};
         cd.fpMessage = &on_fsr_message;
+#if defined(BBHOST_HAVE_PE_LOADER)
+        if (c.pe) cd.fpMessage = reinterpret_cast<ffxApiMessage>(&on_fsr_message_pe);
+#endif
         ffxContext made = nullptr;
         const ffxReturnCode_t rc = c.create(&made, &cd.header, nullptr);
         if (rc != FFX_API_RETURN_OK || !made) {
@@ -492,6 +624,17 @@ const ub_api* upscaler_ffx_api() {
                                  &prepare_device, &device_done, &attach_device, &detach_device, &get_caps, &get_render_info, &get_jitter,
                                  &evaluate};
     return &table;
+}
+
+const ub_api* upscaler_ffx_pe_api() {
+#if defined(BBHOST_HAVE_PE_LOADER)
+    static const ub_api table = {sizeof(ub_api), UB_API_VERSION, &open_context_pe, &close_context, &last_error, &prepare_instance, &instance_done,
+                                 &prepare_device, &device_done, &attach_device, &detach_device, &get_caps, &get_render_info, &get_jitter,
+                                 &evaluate};
+    return &table;
+#else
+    return nullptr;
+#endif
 }
 
 #endif

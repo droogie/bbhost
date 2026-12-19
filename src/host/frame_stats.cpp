@@ -4,6 +4,7 @@
 #include "engine/frame_rate.h"
 #include "hle/modules.h"
 #include "host/gpu.h"
+#include "host/perf_graphs.h"
 #include "host/perf_meter.h"
 #include "log.h"
 

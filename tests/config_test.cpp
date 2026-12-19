@@ -153,6 +153,17 @@ int playlog_migration() {
         c = load_layers(text, "", "");
         pl_check(c.playlog_upload_seconds == std::atoi(v) && read(user) == text, "another value stays, the file untouched");
     }
+    // Tooling and logging (v0.2.38): off by default; an old setup window's
+    // true (below config_version 6) is that old default and goes to false, a
+    // true from version 6 on is the player's own.
+    c = load_layers("[online]\nhost = \"192.168.1.50\"\n", "", "");
+    pl_check(!c.tooling, "tooling: off by default");
+    c = load_layers("[debug]\ntooling = true\n\n[bbhost]\nconfig_version = 5\n", "", "");
+    pl_check(!c.tooling && read(user).find("tooling = false") != std::string::npos, "tooling: an old default true goes to false");
+    c = load_layers(read(user), "", "");
+    pl_check(!c.tooling, "tooling: and stays off on the next start");
+    c = load_layers("[debug]\ntooling = true\n\n[bbhost]\nconfig_version = 6\n", "", "");
+    pl_check(c.tooling && read(user).find("tooling = true") != std::string::npos, "tooling: a true at config_version 6 stays");
     // No key: the new default.
     c = load_layers("[online]\nhost = \"192.168.1.50\"\n", "", "");
     pl_check(c.playlog_upload_seconds == 30, "the default is 30");

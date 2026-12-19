@@ -1,12 +1,15 @@
 #include "guest_abi.h"
+#include "core/profile.h"
 #include "engine/frame_rate.h"
 #include "engine/frame_rate_step.h"
 #include "engine/fg_pace.h"
+#include "engine/steady_pace.h"
 #include "engine/frame_clock.h"
 #include "engine/uncapped_limit.h"
 #include "engine/frame_tick.h"
 #include "engine/sfx_schedule.h"
 #include "engine/sound_wake.h"
+#include "engine/cloth_wind.h"
 #include "engine/wind_pace.h"
 #include "decomp/decomp.h"
 #include "decomp/sfx/step_gate.h"
@@ -30,6 +33,7 @@
 #include "core/memory.h"
 #include "core/host_clock.h"
 #include "host/perf_meter.h"
+#include "host/pace_trace.h"
 #include "host/gxvk_lists.h"
 #include "core/portable.h"
 #include "engine/addr.h"
@@ -60,7 +64,15 @@
 
 namespace {
 
-std::atomic<float> g_time_scale{1.0f};
+// BBHOST_DEV_SPEED (frame_rate_dev_speed_on): the speed it starts at, 0 off.
+float dev_speed_env() {
+    const char* e = std::getenv("BBHOST_DEV_SPEED");
+    if (!e || !*e) return 0.0f;
+    const float v = static_cast<float>(std::atof(e));
+    return v >= 0.1f && v <= 4.0f ? v : 1.0f;
+}
+const float g_dev_speed_start = dev_speed_env();
+std::atomic<float> g_time_scale{g_dev_speed_start > 0.0f ? g_dev_speed_start : 1.0f};
 
 constexpr std::uint64_t kFrameManager = 0x2434770;
 constexpr std::uint8_t kFrameManagerPrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
@@ -351,12 +363,17 @@ constexpr HandedOver kHandedOver[] = {
     {0x0f383ca, Handover::Game, "BBHOST_PHYSICS_HINTS"},
     // The ragdoll keyframe controller's step (the constructor's 1/30 at
     // 0x1c0ca97): its drive's decomp hands the keyframe step the frame clock's
-    // step for it, every frame (decomp/physics/ragdoll_drive.cpp).
-    {0x1c0ca9a, Handover::Decomp, "BBHOST_RAGDOLL_STEP", "sub_ae4600"},
+    // step for it, every frame (decomp/physics/ragdoll_drive.cpp). On by
+    // default, the clock on or off, since 2026-12-17: at a cap the PC does not
+    // reach (960 set, 110 made) the rate's step had the drive's gains act nine
+    // times a frame - a body on its animation, a corpse, jumping.
+    {0x1c0ca9a, Handover::Decomp, "BBHOST_RAGDOLL_STEP", "sub_ae4600", true},
     // YEBIS's elapsed time (the post-process context's +4, set once at
     // 0x25df516): its setter's decomp stores the game's 1/60 times the frame in
     // 30 fps frames, every frame (decomp/yebis/ppfx_setters.cpp).
-    {0x25df519, Handover::Decomp, "BBHOST_YEBIS_STEP", "ppfx_sub_fb2800"},
+    // On by default since 2026-12-17 (as the ragdolls' drive): at a 960 cap with 115 frames made, the eye adaptation
+    // and the afterimage ran at an eighth of their speed.
+    {0x25df519, Handover::Decomp, "BBHOST_YEBIS_STEP", "ppfx_sub_fb2800", true},
     // YEBIS's lens simulation (LensSimu, sub_125d370) takes a frame rate - the
     // 30 here, in s = 30 / p[0x1c] x p[0x18] - which the 60 FPS++ list holds at
     // 60 at every rate above 30: its one load reads the frame's 1/dt through a
@@ -444,10 +461,11 @@ constexpr CountHandedOver kCountsHandedOver[] = {
     {0x1929676, Handover::Decomp, "BBHOST_CHR_SYNC_STEP", "sub_1929470", true},
     // The user-service event thread's usleep(33000) while no event waits: the
     // game's own poll, a sign-in or a sign-out seen within 33 ms at any rate.
-    {0x25629f1, Handover::Game, "BBHOST_USER_POLL"},
+    {0x25629f1, Handover::Game, "BBHOST_USER_POLL", nullptr, true},
     // The sound thread's update time: its sleep waits for the next frame
     // instead, at most this long (engine/sound_wake.h).
-    {0x4b33c51, Handover::Wake, "BBHOST_SOUND_WAKE"},
+    // On by default since 2026-12-17, with the hook taking the Performance patch's call too (engine/sound_wake.cpp).
+    {0x4b33c51, Handover::Wake, "BBHOST_SOUND_WAKE", nullptr, true},
 };
 constexpr bool counts_handed_over_in_counts() {
     for (const CountHandedOver& h : kCountsHandedOver) {
@@ -763,9 +781,66 @@ static_assert(dt_loads_apart(), "a redirected constant is not also rewritten in 
 // His first 90 list also fixed the character turn's step at 0.0125
 // (0x1cbdb42) - turns 12.5% fast at 90 - which 1.3 drops: the turn steps by
 // the frame's time, as at every other rate.
-constexpr Site kClothSites[] = {
+constexpr Site kClothSitesSquared[] = {
 #include "engine/ninety_fps_sites.inc"
 };
+// The default since v0.2.38. The hcl solver calls every constraint set with
+// one strength, a constant 1.0 (0xb746d9: vmovss xmm0, [0x4bb35d0]), which
+// each set multiplies into its own links' stiffnesses: the six link caves
+// (engine/cloth_exact_sites.inc) turn that 1.0 into s / (A + B s) at s = 1,
+// a multiplier m on every link (each link's stiffness times that strength,
+// 0xb4224b), three more give the non-MX link solvers the same m - left out
+// of the 90 FPS++ list, they scaled nothing, so a cape whose links are
+// standard ones stayed as stiff above 60 as it was - and two scale the volume
+// constraints' strength by v. Volume constraints are shape matching: each pass
+// pulls the cloth toward its modelled shape - a cape's flared cone - by the
+// set's strength, so at 200 fps, 3.3 passes for every one at 60, nothing
+// scaling them, the cape stood out in that cone however its links were set
+// (Kyo's shots at 193 and 207 fps; headless at a real 60 it hangs, at 185
+// frames a second with the game's step still 1/60 it flares, and slack 0.35
+// and 1 flared alike). d64ccefc's and c8ce1903's formulas give 1 at s = 1:
+// they changed nothing. v = 60 dt, a pull the 1 / (60 dt) passes of a 60 fps
+// frame add up to as one did at 60 (exact for a small strength). m = r^2,
+// r = 60 dt: each pass gravity moves a particle g dt^2 and a link pulls it
+// back by its stiffness times the stretch, so the cloth settles where the
+// stretch is g dt^2 / stiffness - the sag at 60 needs the stiffness times r^2
+// (headless at about 200 fps: 0.37 and 0.25 still flared, r^2 hangs as at 60,
+// 0.02 limp). BBHOST_CLOTH_POWER=1-3 tunes the exponent (2). The cloth's
+// damping, (1 - d)^dt (0xb6fef4), and its integrator, dt^2 (0xb73f84),
+// already follow the frame's time. BBHOST_CLOTH_STIFFNESS=squared: the 90
+// FPS++ caves, (60 dt)^2 on the links alone (a quarter at 120: limp).
+constexpr Site kClothSites[] = {
+#include "engine/cloth_exact_sites.inc"
+};
+const bool g_cloth_squared = [] {
+    const char* e = std::getenv("BBHOST_CLOTH_STIFFNESS");
+    return e && std::strcmp(e, "squared") == 0;
+}();
+template <class F>
+decltype(auto) with_cloth_sites(F&& f) {
+    return g_cloth_squared ? f(kClothSitesSquared) : f(kClothSites);
+}
+const float g_cloth_power = [] {
+    const char* e = std::getenv("BBHOST_CLOTH_POWER");
+    const float p = e && *e ? std::strtof(e, nullptr) : 2.0f;
+    return p >= 1.0f && p <= 3.0f ? p : 2.0f;
+}();
+// The floats the caves read at kClothScalars for r = 60 dt (at most 1): the
+// MX link caves' A and B, 1 / m and 0 - their s is the solver's 1.0, so they
+// give the links' multiplier m - then the volume caves' v = r, and
+// m itself for the three non-MX link caves; the squared form's r^2 x 4.
+void cloth_scalars(float r, float out[4]) {
+    if (g_cloth_squared) {
+        for (int k = 0; k < 4; ++k) out[k] = r * r;
+    } else {
+        r = std::clamp(r, 0.05f, 1.0f);
+        const float m = std::pow(r, g_cloth_power);  // the links' multiplier
+        out[0] = 1.0f / m;
+        out[1] = 0.0f;
+        out[2] = r;
+        out[3] = m;
+    }
+}
 
 // No redirected load is an instruction another table rewrites (the 60 FPS++
 // list points some loads at the frame-time slot; those constants are dead).
@@ -783,7 +858,8 @@ constexpr bool dt_loads_clear_of(const Site (&sites)[N]) {
     }
     return true;
 }
-static_assert(dt_loads_clear_of(kSixtySites) && dt_loads_clear_of(kFrameTimeSites) && dt_loads_clear_of(kClothSites),
+static_assert(dt_loads_clear_of(kSixtySites) && dt_loads_clear_of(kFrameTimeSites) && dt_loads_clear_of(kClothSites) &&
+                  dt_loads_clear_of(kClothSitesSquared),
               "a redirected load is not rewritten by another table");
 
 // With the frame clock on: the loads of the values handed back to a slot
@@ -823,7 +899,7 @@ constexpr bool clock_loads_apart() {
     }
     return true;
 }
-static_assert(clock_loads_clear_of(kSixtySites) && clock_loads_clear_of(kFrameTimeSites) && clock_loads_clear_of(kClothSites) &&
+static_assert(clock_loads_clear_of(kSixtySites) && clock_loads_clear_of(kFrameTimeSites) && clock_loads_clear_of(kClothSites) && clock_loads_clear_of(kClothSitesSquared) &&
                   clock_loads_apart(),
               "a clock load is not rewritten by another table, nor one of the redirected loads");
 constexpr std::uint32_t kClothScalars = 0x4d3bd00;  // 4 x the stiffness scale
@@ -936,6 +1012,41 @@ struct EachFrame {
 std::vector<EachFrame> g_each;
 std::uint64_t g_cloth_va = 0;
 float g_cloth_dt = 1.0f / 60.0f;
+// The cloth's substeps on a long frame. The 60 FPS++ list fixes the hcl
+// solver's substeps at one a frame (0xb6e67a: mov ebx, 1 for the game's
+// mov ebx, [rax+0x18] and its default), and the solver steps each by the
+// frame's time over that count (0xb6e69d). A frame three or four times as long
+// as the ones around it - a hitch - was then one step of that length against a
+// stiffness scale for the short ones: by the sag's own model (g dt^2 over the
+// stiffness) eight or nine times the stretch for a frame, a cape or a coat
+// tail jumping. So the count is ours, a slot the site loads: 1, and on a frame
+// much longer than the usual one as many as bring each substep back to about
+// the usual frame (kClothSubstepsMost at most). Four long frames in a row are
+// the scene's, not a hitch: the usual frame is theirs from there.
+// BBHOST_CLOTH_SUBSTEPS=0: one a frame, always.
+constexpr std::uint32_t kClothSubsteps = 0xb6e67a;
+constexpr char kClothSubstepsWas[] = "bb01000000909090909090";  // as the 60 FPS++ list leaves it
+constexpr float kClothLongFrame = 1.6f;
+constexpr int kClothSubstepsMost = 6, kClothLongRun = 4;
+std::uint64_t g_cloth_steps_va = 0;
+float g_cloth_usual = 0.0f;
+int g_cloth_longs = 0;
+std::uint64_t g_cloth_split_frames = 0, g_cloth_split_steps = 0;
+// This frame's count for a frame of `dt`, and the usual frame brought up to date.
+int cloth_substeps(float dt) {
+    if (!(g_cloth_usual > 0.0f)) g_cloth_usual = dt;
+    if (dt > g_cloth_usual * kClothLongFrame) {
+        if (++g_cloth_longs >= kClothLongRun) {
+            g_cloth_usual = dt;
+            g_cloth_longs = 0;
+            return 1;
+        }
+        return std::clamp(static_cast<int>(dt / g_cloth_usual + 0.5f), 2, kClothSubstepsMost);
+    }
+    g_cloth_longs = 0;
+    g_cloth_usual += (dt - g_cloth_usual) * 0.1f;
+    return 1;
+}
 // The play time's count (kPlayTimeAdd) and the part of a millisecond carried.
 std::uint64_t g_play_ms_va = 0;
 double g_play_ms_carry = 0.0;
@@ -1374,6 +1485,7 @@ void sprj_flipper_update(SprjFlipper* f, FlipClock& clock, float target) {
         }
     }
     if (!(no_wait || f->force_no_sleep)) {
+        BB_ZONE("pace: the frame limiter's wait");
         const float target_s = us_to_float(interval_us) / 1000000.0f;
         const std::int64_t prev = static_cast<std::int64_t>(f->previous_frame_microseconds);
         float remaining = target_s - us_to_float(now - prev) / 1000000.0f;
@@ -1411,6 +1523,7 @@ void sprj_flipper_update(SprjFlipper* f, FlipClock& clock, float target) {
             }
         }
     }
+    if (clock.live_flags()) pace_trace::note(pace_trace::kSim);
     if (clock.live_flags())
         g_present_interval_us.store(no_wait || f->force_no_sleep ? 0 : seconds_to_us(f->target_frame_seconds / pace_scale),
                                     std::memory_order_relaxed);
@@ -1731,7 +1844,154 @@ float fg_cap_target() {
     return cap;
 }
 
-float pace_target() { return fg_pace::target_s(fg_cap_target(), g_fg_pace.pace.held_s); }
+// The steady pace (engine/steady_pace.h): a cap the frames do not reach is
+// replaced by a held pace a little under what they manage, found from the
+// pipeline's own lag, so the limiter starts each frame on its grid instead of
+// the command processor's or the GPU's queue. At the rates whose flips
+// complete as their frame is done (above 60: hle/video.cpp), without frame
+// generation (fg_pace holds those), and where the display shows a frame when
+// it comes - V-Sync off or Variable, or a display seen to refresh so: with
+// V-Sync on a fixed refresh the display's own grid shows the frames.
+// BBHOST_STEADY_PACE=0: the cap as it is. BBHOST_STEADY_HEADROOM=<percent>,
+// BBHOST_STEADY_LAG=<percent of an interval> tune it.
+struct Steady {
+    bool on = true;
+    steady_pace::Tuning tune;
+    steady_pace::Pace pace;
+    std::uint64_t slows = 0, probes = 0, sets = 0;  // for the log
+};
+Steady g_steady = [] {
+    Steady s;
+    const char* e = std::getenv("BBHOST_STEADY_PACE");
+    s.on = !(e && e[0] == '0');
+    if (const char* h = std::getenv("BBHOST_STEADY_HEADROOM"); h && *h) s.tune.headroom = 1.0 + std::clamp(std::atof(h), 0.0, 50.0) / 100.0;
+    if (const char* h = std::getenv("BBHOST_STEADY_LAG"); h && *h) s.tune.lag_rise = std::clamp(std::atof(h), 1.0, 400.0) / 100.0;
+    return s;
+}();
+// The pipeline's lag and the backlog's holds since the last frame (any thread's).
+std::atomic<std::uint64_t> g_lag_sum_ns{0}, g_lag_n{0}, g_held_back_ns{0};
+
+// BBHOST_STEADY_AB=<seconds> (a test; with BBHOST_PACE_TRACE=1): the steady
+// pace by turns on and off for that long, each turn's frames - but its first
+// three seconds, the pace finding its place - a `pace:` line of their own. A
+// run with it against a run without is a comparison of two states of the
+// machine as much as of the two paces (a laptop's power limit after minutes of
+// load took a third of the frame rate between two such runs).
+//
+// BBHOST_AB_WHAT=recorder_rest: the turns are the recorder's rest instead
+// (host/recorder_rest.h) - always, then never - with the steady pace on
+// throughout, and each turn's line is followed by the recorder's spin and
+// replay time and the command processor's CPU time in it.
+struct SteadyAb {
+    std::uint64_t turn_ns = 0;  // 0: not asked for
+    std::uint64_t since_ns = 0;
+    bool off = false, settled = false;
+    int what = 0;  // 0 the steady pace, 1 the recorder's rest
+    std::uint64_t spin_at = 0, replay_at = 0, cp_at = 0, counted_at = 0;
+};
+SteadyAb g_steady_ab = [] {
+    SteadyAb a;
+    if (const char* e = std::getenv("BBHOST_STEADY_AB")) {
+        const long s = std::strtol(e, nullptr, 10);
+        if (s >= 5 && s <= 600) a.turn_ns = static_cast<std::uint64_t>(s) * 1000000000ull;
+    }
+    if (const char* w = std::getenv("BBHOST_AB_WHAT"); w && std::strcmp(w, "recorder_rest") == 0) a.what = 1;
+    return a;
+}();
+void steady_ab_note(std::uint64_t now_ns) {
+    SteadyAb& a = g_steady_ab;
+    if (!a.turn_ns) return;
+    if (!a.since_ns) {
+        a.since_ns = now_ns;
+        if (a.what == 1) host_gpu_recorder_test_rest(1);
+    } else if (!a.settled && now_ns - a.since_ns >= 3000000000ull) {
+        a.settled = true;
+        pace_trace::mark(nullptr);
+        host_gpu_recorder_ns(&a.replay_at, &a.spin_at);
+        a.cp_at = gxvk_lists::cp_cpu_ns();
+        a.counted_at = now_ns;
+    } else if (now_ns - a.since_ns >= a.turn_ns) {
+        if (a.what == 1) {
+            pace_trace::mark(a.off ? "a turn with the recorder's rest OFF" : "a turn with the recorder's rest ON");
+            std::uint64_t replay = 0, spin = 0;
+            host_gpu_recorder_ns(&replay, &spin);
+            const double span = static_cast<double>(now_ns - a.counted_at) / 100.0;  // for percent
+            host_log("pace:   in that turn the recorder spun %.0f%% of its time and replayed %.0f%%; the command processor used %.0f%% of a core",
+                     static_cast<double>(spin - a.spin_at) / span, static_cast<double>(replay - a.replay_at) / span,
+                     static_cast<double>(gxvk_lists::cp_cpu_ns() - a.cp_at) / span);
+        } else {
+            pace_trace::mark(a.off ? "a turn with the steady pace OFF" : "a turn with the steady pace ON");
+        }
+        a.off = !a.off;
+        if (a.what == 1) host_gpu_recorder_test_rest(a.off ? 0 : 1);
+        a.settled = false;
+        a.since_ns = now_ns;
+    }
+}
+
+bool steady_applies(float cap) {
+    if (!g_steady.on || (g_steady_ab.off && g_steady_ab.what == 0) || !(cap > 0.0f) || g_game_fps <= 60 || loading_screen_up() || fg_generating()) return false;
+    const HostSettings& h = host_settings_ref();
+    return !h.vsync || h.vrr || host_display_vrr_seen();
+}
+
+// The frame just paced (as fg_pace_note), under the cap `cap`.
+void steady_pace_note(std::uint64_t now_ns, std::uint64_t wait_ns, float cap) {
+    Steady& g = g_steady;
+    steady_ab_note(now_ns);
+    const std::uint64_t lag_n = g_lag_n.exchange(0, std::memory_order_relaxed);
+    const std::uint64_t lag_sum = g_lag_sum_ns.exchange(0, std::memory_order_relaxed);
+    const std::uint64_t blocked = g_held_back_ns.exchange(0, std::memory_order_relaxed);
+    const steady_pace::Step s =
+        steady_pace::note(g.pace, now_ns, wait_ns, blocked, lag_n ? lag_sum / lag_n : 0, cap, steady_applies(cap), g.tune);
+    using K = steady_pace::Step;
+    // BBHOST_STEADY_TRACE=1: every window of a held pace.
+    static const bool trace = [] {
+        const char* e = std::getenv("BBHOST_STEADY_TRACE");
+        return e && e[0] == '1';
+    }();
+    if (trace && s.window && (s.before > 0.0f || g.pace.held_s > 0.0f))
+        host_log("steady: held %.2f ms; frames %.2f (longest %.2f), wait %.2f (least %.2f) of %.2f, lag %.2f (most %.2f) over %.2f, backlog %.1f%%%s%s%s",
+                 static_cast<double>(s.before) * 1e3, s.interval_s * 1e3, s.interval_max_s * 1e3, s.wait_s * 1e3, s.wait_min_s * 1e3,
+                 static_cast<double>(g.pace.wait_base_s) * 1e3, s.lag_s * 1e3, s.lag_max_s * 1e3, static_cast<double>(g.pace.lag_base_s) * 1e3,
+                 s.blocked * 100.0, s.late ? " LATE" : "", s.lag_high ? " LAG" : "", s.wait_low ? " WAIT" : "");
+    if (s.kind == K::None) return;
+    g.slows += s.kind == K::Slow;
+    g.probes += s.kind == K::Probe;
+    g.sets += s.kind == K::Hold || s.kind == K::Missed;
+    const double held = g.pace.held_s > 0.0f ? 1.0 / static_cast<double>(g.pace.held_s) : 0.0;
+    const double was = s.before > 0.0f ? 1.0 / static_cast<double>(s.before) : 0.0;
+    switch (s.kind) {
+        case K::LetGo: host_log("frame rate: the steady pace %.1f fps let go", was); break;
+        case K::Reached: host_log("frame rate: the steady pace %.1f fps let go: the cap %.1f is reached", was, 1.0 / cap); break;
+        case K::Hold:
+        case K::Missed:
+            host_log("frame rate: the steady pace %.1f fps (%s: the frames make %.1f/s; the cap %.1f)", held,
+                     s.kind == K::Hold ? "the cap is not reached" : "the frames no longer kept it", 1.0 / s.interval_s, 1.0 / cap);
+            break;
+        default: {
+            // The steps of a held pace: the first hundred, then one in sixteen.
+            static std::uint64_t said = 0;
+            if (++said > 400 && (said & 15) != 0) break;
+            host_log("frame rate: the steady pace %.1f -> %.1f fps (%s; limiter wait %.2f ms of %.2f, lag %.2f ms over %.2f, backlog %.1f%%; "
+                     "%llu slower, %llu faster, %llu set so far)",
+                     was, held,
+                     s.kind == K::Probe   ? "calm, a step faster"
+                     : s.kind == K::Taken ? "the lag or the wait stayed so: the scene's, not a queue's"
+                     : s.late             ? "frames start late, a step slower"
+                     : s.lag_high         ? "the pipeline's lag rose, a step slower"
+                                          : "the game is held back for half its slack, a step slower",
+                     s.wait_s * 1e3, static_cast<double>(g.pace.wait_base_s) * 1e3, s.lag_s * 1e3,
+                     static_cast<double>(g.pace.lag_base_s) * 1e3, s.blocked * 100.0, static_cast<unsigned long long>(g.slows),
+                     static_cast<unsigned long long>(g.probes), static_cast<unsigned long long>(g.sets));
+        }
+    }
+}
+
+float pace_target() {
+    const float cap = fg_cap_target();
+    return steady_pace::target_s(fg_pace::target_s(cap, g_fg_pace.pace.held_s), cap > 0.0f ? g_steady.pace.held_s : 0.0f);
+}
 
 // BBHOST_TEST_STEP_FPS=N (a test switch): every frame's step is exactly 1/N
 // whatever the frame took - what a machine running N frames a second gives
@@ -1771,6 +2031,7 @@ void each_frame(const SprjFlipper* f) {
         frame_tick_frame(step);  // the fixed ticks' count for this frame (engine/frame_tick.h)
         if (g_step_va) put<float>(g_step_va, step);
         if (g_wind_va) put<float>(g_wind_va, wind_pace::step_for(step));
+        cloth_wind_frame(step);  // the cloth's gusts hold for 1/30 s of this time (engine/cloth_wind.h)
         if (g_play_ms_va) {
             // The step in whole milliseconds, the rest carried to the next frame.
             g_play_ms_carry += static_cast<double>(step) * 1000.0;
@@ -1816,10 +2077,27 @@ void each_frame(const SprjFlipper* f) {
     for (const DtSlot& d : g_dt_slots) {
         for (std::uint8_t k = 0; k < d.lanes; ++k) put<float>(d.va + 4u * k, rated_value(d.kind, get<float>(d.src + 4u * k), fps));
     }
-    g_cloth_dt += (dt - g_cloth_dt) * 0.1f;
+    // The stiffness scale follows the substeps' length, not a long frame's.
+    int substeps = 1;
+    if (g_cloth_steps_va) {
+        substeps = cloth_substeps(dt);
+        put<std::int32_t>(g_cloth_steps_va, substeps);
+        if (substeps > 1) {
+            ++g_cloth_split_frames;
+            g_cloth_split_steps += static_cast<std::uint64_t>(substeps);
+            // The first few, and then one in 64.
+            if (g_cloth_split_frames <= 6 || (g_cloth_split_frames & 63) == 0)
+                host_log("frame rate: a frame of %.1f ms among frames of %.1f: the cloth takes %d substeps (%llu such frames so far)",
+                         static_cast<double>(dt) * 1e3, static_cast<double>(g_cloth_usual) * 1e3, substeps,
+                         static_cast<unsigned long long>(g_cloth_split_frames));
+        }
+    }
+    g_cloth_dt += (dt / static_cast<float>(substeps) - g_cloth_dt) * 0.1f;
     const float cloth = std::min(1.0f, 60.0f * g_cloth_dt);
     if (g_cloth_va) {
-        for (int k = 0; k < 4; ++k) put<float>(g_cloth_va + 4 * static_cast<std::uint64_t>(k), cloth * cloth);
+        float scalars[4];
+        cloth_scalars(cloth, scalars);
+        for (int k = 0; k < 4; ++k) put<float>(g_cloth_va + 4 * static_cast<std::uint64_t>(k), scalars[k]);
     }
     // BBHOST_FRAME_RATE_LOG=1 (or the older BBHOST_UNCAPPED_LOG=1): what this
     // wrote, once a second.
@@ -1834,11 +2112,11 @@ void each_frame(const SprjFlipper* f) {
         if (now - last >= std::chrono::seconds(1)) {
             last = now;
             host_log("frame rate: frame %.2f ms (%.0f fps, %.0f measured over 16), momentum kept %.5f, sprint test x%.1f, "
-                     "cloth stiffness %.3f",
+                     "cloth r %.3f (%s, power %.2f)",
                      static_cast<double>(dt) * 1000.0, fps, static_cast<double>(f->calculated_fps),
                      static_cast<double>(rated_value(Kind::Keep, 0.95f, fps)),
                      static_cast<double>(rated_value(Kind::Rate, 30.0f, fps)),
-                     static_cast<double>(g_cloth_va ? cloth * cloth : 1.0f));
+                     static_cast<double>(g_cloth_va ? cloth : 1.0f), g_cloth_squared ? "squared" : "exact", static_cast<double>(g_cloth_power));
         }
     }
 }
@@ -1943,11 +2221,13 @@ void retarget(int want) {
                      mode_name(want).c_str());
             return;
         }
-        for (const Site& site : kClothSites) {
-            const std::vector<std::uint8_t> now = hex_bytes(site.now);
-            rate_write(site.at, now.data(), now.size());
-            ++g_cloth_applied;
-        }
+        with_cloth_sites([&](const auto& sites) {
+            for (const Site& site : sites) {
+                const std::vector<std::uint8_t> now = hex_bytes(site.now);
+                rate_write(site.at, now.data(), now.size());
+                ++g_cloth_applied;
+            }
+        });
         g_cloth_va = rate_va(kClothScalars);
         guest_keep_writable(&g_image->mem, g_cloth_va & ~0xfffull);
     }
@@ -2010,8 +2290,16 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
         const float cap_fps = g_fast_target ? 0.0f : target > 0.0f ? 1.0f / target : !converted ? 30.0f : 0.0f;
         perf_meter_limiter(waited_ns, static_cast<std::uint64_t>(clock.spun_us) * 1000, cap_fps);
         fg_pace_note(waited_t1, waited_ns, g_fast_target ? 0.0f : fg_cap_target());
-        gxvk_lists::frame_paced(waited_ns, cap_fps, loading_screen_up());  // the draw pool's duty (host/gxvk_lists.h resting)
-        host_gpu_recorder_paced(waited_ns, cap_fps, loading_screen_up());  // the recorder's rest at a cap (host/recorder_rest.h)
+        steady_pace_note(waited_t1, waited_ns, g_fast_target ? 0.0f : fg_cap_target());
+        // The rests take a waiting limiter for room in the frame; the steady pace's wait is not (engine/steady_pace.h).
+        const std::uint64_t rest_ns = g_steady.pace.holding() ? 0 : waited_ns;  // the run commit's and the draw pool's
+        gxvk_lists::frame_paced(rest_ns, cap_fps, loading_screen_up());  // the draw pool's duty (host/gxvk_lists.h resting)
+        // The recorder's rest at a cap (host/recorder_rest.h) - under a held pace too (engine/steady_pace.h says why).
+        static const bool steady_recorder_rest = [] {
+            const char* e = std::getenv("BBHOST_STEADY_RECORDER_REST");
+            return !(e && e[0] == '0');
+        }();
+        host_gpu_recorder_paced(steady_recorder_rest ? waited_ns : rest_ns, cap_fps, loading_screen_up());
         g_fast_target = false;
         host_fps_frame_start();  // the FPS counter: the frame starts as the limiter lets it go (host/window.h)
         if (converted) each_frame(f);
@@ -2166,7 +2454,7 @@ int apply_rate(ElfImage* image, int want) {
                           sites_hold(image, kFrameTimeSites, "the frame-time sites");
     int mode = want;
     // Checked at 60 too: a rate above it chosen while the game runs puts them in (retarget).
-    g_cloth_ok = sixty_ok && sites_hold(image, kClothSites, "the cloth caves") &&
+    g_cloth_ok = sixty_ok && with_cloth_sites([&](const auto& sites) { return sites_hold(image, sites, "the cloth caves"); }) &&
                  std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va(kClothScalars))), kClothScalarsWas,
                              sizeof(kClothScalarsWas)) == 0;
     if (mode != 60) {
@@ -2259,7 +2547,7 @@ int apply_rate(ElfImage* image, int want) {
         // (with the guest's, BBHOST_FRAME_SOURCE=0 or 2 at 60, the cave and
         // the game's add stay).
         const std::uint64_t block = image->tail_va + image->tail_used + kPreferredGuestSlide;  // as a BN address
-        const std::uint64_t step_bn = block, sfx_bn = block + 4, play_bn = block + 8, wind_bn = block + 12;
+        const std::uint64_t step_bn = block, sfx_bn = block + 4, play_bn = block + 8, wind_bn = block + 12, cloth_bn = block + 16;
         const std::int64_t step_disp = static_cast<std::int64_t>(step_bn) - static_cast<std::int64_t>(kStepLoad + 8);
         const std::int64_t sfx_disp = static_cast<std::int64_t>(sfx_bn) - static_cast<std::int64_t>(kSfxStepLoad + 8);
         const std::int64_t play_disp = static_cast<std::int64_t>(play_bn) - static_cast<std::int64_t>(kPlayTimeAdd + 6);
@@ -2270,14 +2558,37 @@ int apply_rate(ElfImage* image, int want) {
         const auto rel32 = [](std::int64_t d) { return d >= INT32_MIN && d <= INT32_MAX; };
         if (g_source != Source::Ours) {
             host_log("frame rate: the guest's SprjFlipper::Update runs; the task step and the play time stay the game's");
-        } else if (image->tail_used + 16 > image->tail_size || !rel32(step_disp) || !rel32(sfx_disp) || !rel32(play_disp)) {
+        } else if (image->tail_used + 20 > image->tail_size || !rel32(step_disp) || !rel32(sfx_disp) || !rel32(play_disp)) {
             host_log("frame rate: no room in the image's tail; the task step and the play time stay the game's");
         } else {
-            image->tail_used += 16;
+            image->tail_used += 20;
             const auto le = [](std::int64_t d, std::uint8_t* out) {
                 const auto u = static_cast<std::uint32_t>(static_cast<std::int32_t>(d));
                 for (int k = 0; k < 4; ++k) out[k] = static_cast<std::uint8_t>(u >> (8 * k));
             };
+            // The cloth's substep count, ours (g_cloth_steps_va's comment).
+            {
+                static const bool substeps_on = [] {
+                    const char* e = std::getenv("BBHOST_CLOTH_SUBSTEPS");
+                    return !(e && e[0] == '0');
+                }();
+                const std::int64_t cloth_disp = static_cast<std::int64_t>(cloth_bn) - static_cast<std::int64_t>(kClothSubsteps + 6);
+                if (!substeps_on) {
+                    host_log("frame rate: BBHOST_CLOTH_SUBSTEPS=0: the cloth takes one substep a frame, a long frame's too");
+                } else if (!holds(kClothSubsteps, kClothSubstepsWas) || !rel32(cloth_disp)) {
+                    host_log("frame rate: 0x%x does not hold the 60 FPS++ list's one substep; the cloth keeps it", kClothSubsteps);
+                } else {
+                    g_cloth_steps_va = va(static_cast<std::uint32_t>(cloth_bn));
+                    put<std::int32_t>(g_cloth_steps_va, 1);
+                    std::uint8_t now[11] = {0x8b, 0x1d, 0, 0, 0, 0,           // mov ebx, [count]
+                                            0x0f, 0x1f, 0x44, 0x00, 0x00};   // nop5
+                    le(cloth_disp, now + 2);
+                    write(kClothSubsteps, now, sizeof(now));
+                    host_log("frame rate: the cloth's substeps are ours - one a frame, and on a frame %.1f times the usual or longer as "
+                             "many as bring each back to the usual frame, %d at most (0x%x; BBHOST_CLOTH_SUBSTEPS=0: always one)",
+                             static_cast<double>(kClothLongFrame), kClothSubstepsMost, kClothSubsteps);
+                }
+            }
             if (holds(kStepLoad, kStepLoadWas)) {
                 g_step_va = va(static_cast<std::uint32_t>(step_bn));
                 put<float>(g_step_va, 1.0f / static_cast<float>(fps));
@@ -2287,6 +2598,9 @@ int apply_rate(ElfImage* image, int want) {
                 le(step_disp, now + 4);
                 write(kStepLoad, now, sizeof(now));
                 g_scale_by_step.store(true, std::memory_order_relaxed);
+                if (frame_rate_dev_speed_on())
+                    host_log("frame rate: BBHOST_DEV_SPEED - game speed %.2fx (Ctrl+[ slower, Ctrl+] faster, - and = 5%, Ctrl+Backslash 1x)",
+                             static_cast<double>(g_time_scale.load(std::memory_order_relaxed)));
             } else {
                 host_log("frame rate: 0x%x does not hold the 60 FPS++ cave's step; the cave keeps computing it", kStepLoad);
             }
@@ -2439,8 +2753,8 @@ int apply_rate(ElfImage* image, int want) {
                 return static_cast<std::uint64_t>(d.constant) << 16 | static_cast<std::uint64_t>(d.kind) << 8 | d.lanes;
             };
             // A constant a patch manifest rewrote keeps its loads: they read
-            // the patch's value as it wrote it (Kyo's Aerial Vectors 1/480
-            // writes the momentum's 0.95 as its 480 fps value), not that
+            // the patch's value as it wrote it (Aerial Vectors 1/480 wrote the
+            // momentum's 0.95 as its 480 fps value; retired, patch_manifest.cpp), not that
             // value taken for the 30 fps one and followed by the frame time.
             const auto dt_owned = [](const DtLoad& d) { return patch_manifest_owner(d.constant, 4u * d.lanes) != nullptr; };
             for (const DtLoad& d : kDtLoads) {
@@ -2577,10 +2891,11 @@ int apply_rate(ElfImage* image, int want) {
                  "from 60 fps frames to each frame's length (Camera tuning: Original for the game's own)");
     }
     if (mode != 60) {
-        g_cloth_applied = write_sites(kClothSites);
+        g_cloth_applied = with_cloth_sites([&](const auto& sites) { return write_sites(sites); });
         g_cloth_va = va(kClothScalars);
         const float scale = std::min(1.0f, 60.0f / static_cast<float>(fps));
-        const float scalars[4] = {scale * scale, scale * scale, scale * scale, scale * scale};
+        float scalars[4];
+        cloth_scalars(scale, scalars);
         write(kClothScalars, scalars, sizeof(scalars));
         g_cloth_dt = 1.0f / static_cast<float>(fps);
     }
@@ -2626,12 +2941,15 @@ void converted_start(int got) {
             const char* e = std::getenv(k);
             return e && e[0] == '0';
         };
-        const bool replay = !off("BBHOST_REPLAY_STEP"), sync = !off("BBHOST_CHR_SYNC_STEP");
-        frame_clock::set_publishing(g_source == Source::Ours && (replay || sync));
+        const bool replay = !off("BBHOST_REPLAY_STEP"), sync = !off("BBHOST_CHR_SYNC_STEP"), ragdoll = !off("BBHOST_RAGDOLL_STEP"),
+                   yebis = !off("BBHOST_YEBIS_STEP");
+        frame_clock::set_publishing(g_source == Source::Ours && (replay || sync || ragdoll || yebis));
         if (frame_clock::publishing() && !frame_clock::on())
-            host_log("frame rate: %s%s%s count game time, not the rate's frames (BBHOST_REPLAY_STEP=0, BBHOST_CHR_SYNC_STEP=0): the "
-                     "frame clock's 30 fps frames are published for them, nothing else of the clock is on (engine/frame_clock.h)",
-                     replay ? "the replay ghosts" : "", replay && sync ? " and " : "", sync ? "the character sync" : "");
+            host_log("frame rate: %s%s%s%s%s count game time, not the rate's frames (BBHOST_REPLAY_STEP=0, BBHOST_CHR_SYNC_STEP=0, "
+                     "BBHOST_RAGDOLL_STEP=0, BBHOST_YEBIS_STEP=0): the frame clock's step is published for them, nothing else of "
+                     "the clock is on (engine/frame_clock.h)",
+                     replay ? "the replay ghosts, " : "", sync ? "the character sync, " : "", ragdoll ? "the ragdolls' drive, " : "",
+                     yebis ? "YEBIS's elapsed time" : "", replay || sync || ragdoll || yebis ? "" : "nothing");
     }
     // Above 30 the effects' whole steps set the clock's sub-steps: two in a whole 1/30 s step, one in any other (a
     // whole 1/60 s step's one event an update is 60 a second already; a shorter step's events wait for their
@@ -2756,6 +3074,9 @@ void frame_rate_install(ElfImage* image) {
     // against the frames at any rate, its sleep left as it is unless the frame
     // clock's wake takes it over below (engine/sound_wake.h).
     if (const char* e = std::getenv("BBHOST_SOUND_CENSUS"); e && e[0] == '1') sound_wake_census_install(image);
+    // The cloth's wind seeds, held by the thirtieth of a second above 30 (engine/cloth_wind.h): placed at every
+    // rate, since a rate chosen while the game runs converts it then.
+    cloth_wind_install(image);
     int want = wanted_fps();
     // Uncapped: the display's refresh rate, read now (the window opens later, on
     // the primary display: core/portable.h) and run as that fixed rate - its
@@ -2885,6 +3206,34 @@ void frame_rate_atk_params_loaded() {
              kBloodletterSelfHit);
 }
 
+bool frame_rate_dev_speed_on() { return g_dev_speed_start > 0.0f; }
+
+float frame_rate_dev_speed_nudge(int dir) {
+    const float now = g_time_scale.load(std::memory_order_relaxed);
+    const float next = std::clamp(std::round(now * 20.0f + static_cast<float>(dir)) / 20.0f, 0.1f, 4.0f);
+    frame_rate_set_time_scale(next);
+    return next;
+}
+
+float frame_rate_dev_speed_step(int dir) {
+    static constexpr float kSteps[] = {0.1f, 0.25f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f};
+    const float now = g_time_scale.load(std::memory_order_relaxed);
+    float next = 1.0f;
+    if (dir < 0) {
+        next = kSteps[0];
+        for (float v : kSteps) {
+            if (v < now - 0.001f) next = v;
+        }
+    } else if (dir > 0) {
+        next = kSteps[std::size(kSteps) - 1];
+        for (auto it = std::rbegin(kSteps); it != std::rend(kSteps); ++it) {
+            if (*it > now + 0.001f) next = *it;
+        }
+    }
+    frame_rate_set_time_scale(next);
+    return next;
+}
+
 void frame_rate_set_time_scale(float scale) {
     if (!(scale >= 0.1f)) scale = 0.1f;  // also NaN
     if (scale > 4.0f) scale = 4.0f;
@@ -2925,3 +3274,10 @@ std::string frame_rate_limiter_window() {
 }
 
 std::int64_t frame_rate_present_interval_us() { return g_present_interval_us.load(std::memory_order_relaxed); }
+
+void frame_rate_pipeline_lag(std::uint64_t ns) {
+    g_lag_sum_ns.fetch_add(ns, std::memory_order_relaxed);
+    g_lag_n.fetch_add(1, std::memory_order_relaxed);
+}
+
+void frame_rate_held_back(std::uint64_t ns) { g_held_back_ns.fetch_add(ns, std::memory_order_relaxed); }

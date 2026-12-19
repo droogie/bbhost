@@ -1,5 +1,5 @@
 /* An in-game menu (plugin API 29): a counter with two buttons, in the game's
- * own look. Its table names the menu, so the in-game plugin menu (F10) has an
+ * own look. Its table names the menu, so the in-game plugin menu (F9) has an
  * "Open Counter" button for it: the plugin has no input code at all. */
 #include "bbhost_plugin.h"
 

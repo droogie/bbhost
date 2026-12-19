@@ -10,12 +10,14 @@
 #include "hle/hle.h"
 #include "hle/modules.h"
 #include "core/thunk.h"
+#include "core/trophies.h"
 #include "core/write_watch.h"
 #include "engine/camera.h"
 #include "engine/debug_menu.h"
 #include "engine/menu_pointer.h"
 #include "engine/plugin_dialog.h"
 #include "engine/mouse_camera.h"
+#include "engine/frame_rate_step.h"
 #include "host/bindings.h"
 #include "host/ingame_menu.h"
 #include "host/options.h"
@@ -38,6 +40,15 @@
 #include <climits>
 #include <cmath>
 #include <csetjmp>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -359,8 +370,12 @@ GUEST_ABI int hle_rtc_tick_res() { return 1000000; }
 
 std::int64_t host_utc_offset_us() {
 #if defined(_WIN32)
-    long bias = 0;
-    _get_timezone(&bias);
+    // The zone's bias with daylight saving in it, as localtime_r's tm_gmtoff
+    // has it below. GetTimeZoneInformation's biases are in minutes.
+    TIME_ZONE_INFORMATION zone{};
+    const DWORD state = GetTimeZoneInformation(&zone);
+    const LONG seasonal = state == TIME_ZONE_ID_DAYLIGHT ? zone.DaylightBias : zone.StandardBias;
+    const long bias = (zone.Bias + seasonal) * 60l;
     return -static_cast<std::int64_t>(bias) * 1000000ll;
 #else
     time_t now = time(nullptr);
@@ -1193,65 +1208,39 @@ GUEST_ABI int hle_trophy_handle(int* h) {
     host_log("sceNpTrophyCreateHandle -> %d", *h);
     return 0;
 }
-// Trophies persist as one line per id in <data>/trophies.txt.
-std::mutex g_trophy_mu;
-std::string trophy_file() { return hle_fs_map_path("/data/trophies.txt"); }
-bool trophy_unlocked(int id, std::int64_t* when) {
-    std::FILE* f = std::fopen(trophy_file().c_str(), "r");
-    if (!f) {
-        return false;
-    }
-    int tid;
-    long long ts;
-    bool found = false;
-    while (std::fscanf(f, "%d %lld", &tid, &ts) == 2) {
-        if (tid == id) {
-            found = true;
-            if (when) {
-                *when = ts;
-            }
-        }
-    }
-    std::fclose(f);
-    return found;
-}
+// Trophies: bbhost's own (core/trophies.h) - its table of what each one is, its file beside the
+// saves (<data>/trophies.toml), its card in the game when one unlocks.
+void trophy_dir() { trophies_set_data_dir(hle_fs_map_path_base("/data")); }  // not a mod's folder
 // sceNpTrophyUnlockTrophy(ctx, handle, trophyId, SceNpTrophyId* platinumId)
 GUEST_ABI int hle_trophy_unlock(int ctx, int handle, int id, int* platinum_id) {
-    std::lock_guard<std::mutex> lock(g_trophy_mu);
+    trophy_dir();
+    int plat = -1;
+    const bool fresh = trophy_unlock(id, &plat);
     if (platinum_id) {
-        *platinum_id = -1;  // SCE_NP_TROPHY_INVALID_TROPHY_ID: platinum not (yet) awarded
+        *platinum_id = plat;  // SCE_NP_TROPHY_INVALID_TROPHY_ID (-1) unless this one completed the platinum
     }
-    if (trophy_unlocked(id, nullptr)) {
-        return static_cast<int>(0x80551513u);  // SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED
-    }
-    std::FILE* f = std::fopen(trophy_file().c_str(), "a");
-    if (f) {
-        std::fprintf(f, "%d %lld\n", id, static_cast<long long>(std::time(nullptr)));
-        std::fclose(f);
-    }
-    host_log("sceNpTrophyUnlockTrophy ctx=%d handle=%d id=%d", ctx, handle, id);
-    return 0;
+    host_log("sceNpTrophyUnlockTrophy ctx=%d handle=%d id=%d%s", ctx, handle, id, fresh ? "" : " (already unlocked)");
+    return fresh ? 0 : static_cast<int>(0x80551513u);  // SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED
 }
 // SceNpTrophyGameDetails { size, numGroups, numTrophies, numPlatinum, numGold, numSilver, numBronze, title[128], description[1024] }
 // SceNpTrophyGameData { size, unlockedTrophies, unlockedPlatinum, unlockedGold, unlockedSilver, unlockedBronze, progressPercentage }
 GUEST_ABI int hle_trophy_game_info(int, int, std::uint8_t* details, std::uint8_t* data) {
-    constexpr std::uint32_t kTrophies = 40;
+    trophy_dir();
+    const TrophyCount c = trophy_count();
     if (details) {
         std::memset(details + 8, 0, 0x480 - 8);
-        std::uint32_t v[7] = {0x488, 1, kTrophies, 1, 3, 8, 28};
-        std::memcpy(details + 8, v + 1, 24);
+        const std::uint32_t v[6] = {1, static_cast<std::uint32_t>(c.total), static_cast<std::uint32_t>(c.by_grade_total[1]),
+                                    static_cast<std::uint32_t>(c.by_grade_total[2]), static_cast<std::uint32_t>(c.by_grade_total[3]),
+                                    static_cast<std::uint32_t>(c.by_grade_total[4])};
+        std::memcpy(details + 8, v, 24);
         std::strncpy(reinterpret_cast<char*>(details + 32), "Bloodborne", 127);
     }
     if (data) {
-        std::uint32_t unlocked = 0;
-        std::lock_guard<std::mutex> lock(g_trophy_mu);
-        for (int id = 0; id < static_cast<int>(kTrophies); ++id) {
-            if (trophy_unlocked(id, nullptr)) {
-                ++unlocked;
-            }
-        }
         std::memset(data + 8, 0, 24);
-        std::uint32_t u[6] = {unlocked, 0, 0, 0, unlocked, unlocked * 100 / kTrophies};
+        const std::uint32_t u[6] = {static_cast<std::uint32_t>(c.unlocked), static_cast<std::uint32_t>(c.by_grade_unlocked[1]),
+                                    static_cast<std::uint32_t>(c.by_grade_unlocked[2]), static_cast<std::uint32_t>(c.by_grade_unlocked[3]),
+                                    static_cast<std::uint32_t>(c.by_grade_unlocked[4]),
+                                    c.total ? static_cast<std::uint32_t>(c.unlocked * 100 / c.total) : 0u};
         std::memcpy(data + 8, u, 24);
     }
     return 0;
@@ -1259,21 +1248,25 @@ GUEST_ABI int hle_trophy_game_info(int, int, std::uint8_t* details, std::uint8_t
 // SceNpTrophyDetails { size, trophyId, trophyGrade, groupId, hidden, reserved[3], name[128], description[1024] }
 // SceNpTrophyData { size, trophyId, unlocked, reserved[3], timestamp }
 GUEST_ABI int hle_trophy_info(int, int, int id, std::uint8_t* details, std::uint8_t* data) {
+    trophy_dir();
+    const TrophyDef* def = trophy_def(id);
     if (details) {
         std::memset(details + 8, 0, 0x490 - 8);
         std::int32_t* d = reinterpret_cast<std::int32_t*>(details + 8);
         d[0] = id;
-        d[1] = 4;  // bronze
-        d[2] = 0;
-        std::snprintf(reinterpret_cast<char*>(details + 24), 127, "Trophy %d", id);
+        d[1] = def ? static_cast<std::int32_t>(def->grade) : 4;
+        d[2] = def && def->dlc ? 1 : -1;  // the DLC's group, else SCE_NP_TROPHY_BASE_GAME_GROUP_ID (-1)
+        details[20] = def && def->hidden ? 1 : 0;
+        if (def) {
+            std::strncpy(reinterpret_cast<char*>(details + 24), def->name, 127);
+            std::strncpy(reinterpret_cast<char*>(details + 24 + 128), def->description, 1023);
+        } else {
+            std::snprintf(reinterpret_cast<char*>(details + 24), 127, "Trophy %d", id);
+        }
     }
     if (data) {
         std::int64_t when = 0;
-        bool unlocked;
-        {
-            std::lock_guard<std::mutex> lock(g_trophy_mu);
-            unlocked = trophy_unlocked(id, &when);
-        }
+        const bool unlocked = trophy_unlocked(id, &when);
         std::int32_t* d = reinterpret_cast<std::int32_t*>(data + 8);
         d[0] = id;
         d[1] = unlocked ? 1 : 0;
@@ -1767,12 +1760,14 @@ GUEST_ABI int hle_pad_read(int handle, std::uint8_t* st) {
         const bool want = hs.mouse_camera && !host_options_open() && !ingame_menu_open() &&
                           !menu_pointer_in_menu() && !host_text_entry_open() && !plugin_panel_shown();
         // What the follow camera turns by, and whether its own turns as the
-        // character moves are held: the keyboard and mouse used last, the
-        // mouse turning the camera, and Mouse auto-rotation off. A controller
-        // picked up gives the game's camera back (engine/mouse_camera.h).
+        // character moves are held (Camera auto-rotate): Off holds them with
+        // every device; "KB&M only" while the keyboard and mouse were
+        // used last and the mouse turns the camera - a controller picked up
+        // gives the game's camera back (engine/mouse_camera.h); On never.
         mouse_camera_publish(hs.mouse_sens, hs.mouse_invert_x, hs.mouse_invert_y,
-                             !hs.mouse_auto_rotation && hs.mouse_camera &&
-                                 host_input_device() == InputDevice::KeyboardMouse);
+                             hs.cam_auto_rotate == 0 ||
+                                 (hs.cam_auto_rotate == 2 && hs.mouse_camera && host_input_device() == InputDevice::KeyboardMouse));
+        frame_rate_step::g_camera_chase.store(hs.cam_chase, std::memory_order_relaxed);
         if (want != host_mouse_relative()) {
             host_mouse_set_relative(want);
         }

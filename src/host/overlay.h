@@ -35,9 +35,12 @@ bool host_overlay_empty();
 float host_overlay_text(float x, float y, float scale, std::uint32_t rgba, const char* text);
 float host_overlay_text_width(float scale, const char* text);
 
-// `queue` and `family` are needed once, to upload the font atlas.
+// `queue` and `family` are needed once, to upload the font atlas. `hdr` (Native+ HDR): the
+// swapchain is HDR10 (1) or scRGB (2), the overlay drawn encoded for it (shaders/overlay_hdr.frag)
+// at host_overlay_set_hdr_white's nits.
 bool host_overlay_init(VkDevice device, VkPhysicalDevice phys, VkFormat colour_format, VkQueue queue,
-                       std::uint32_t family);
+                       std::uint32_t family, int hdr = 0);
+void host_overlay_set_hdr_white(float nits);
 void host_overlay_shutdown(VkDevice device);
 // `area`: where the game's picture is in the image (the overlay's display
 // coordinates map onto it, as the picture's pixels do). Its own rendering
@@ -48,3 +51,11 @@ bool host_overlay_draw(VkDevice device, VkCommandBuffer cmd, VkImage image, VkIm
 // pass over the swapchain image, host/present_pass.h): the vertices drawn, 0
 // for none. It sets its own pipeline, viewport and scissor.
 std::uint32_t host_overlay_record(VkCommandBuffer cmd, VkRect2D area, float display_w, float display_h);
+// Geometry built by the presenter at each present, after the frame it shows
+// was taken, drawn over the pump's: `build` calls the primitives above (on the
+// presenter's thread they write its own list), while `want` says so. What
+// moves with the game's frames (the frame graphs, host/perf_graphs.h) is then
+// in step with them: the pump rebuilds every 4 ms, out of step with the
+// frames, and a graph built there scrolled by none, one or two samples a
+// present.
+void host_overlay_set_late(bool (*want)(), void (*build)(float display_w, float display_h));

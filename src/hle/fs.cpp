@@ -118,10 +118,31 @@ std::mutex g_plugin_layer_mu;  // writers
 struct OverlayLayer {
     const std::string* dir;
     const OverlayIndex* index;  // null: no index, probe the disk
+    bool bare = false;          // laid out as dvdroot_ps4 itself (a JSGME mod): dvdroot_ps4/<path> is <dir>/<path>
 };
+
+// A path under the game folder as a bare layer has it: dvdroot_ps4/<path>
+// without its first folder; false when it is not under dvdroot_ps4.
+bool bare_rest(const std::string& rest, std::string* out) {
+    static constexpr char kRoot[] = "dvdroot_ps4";
+    const std::size_t n = sizeof(kRoot) - 1;
+    std::size_t at = !rest.empty() && rest[0] == '/' ? 1 : 0;
+    if (rest.size() < at + n + 2) return false;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (std::tolower(static_cast<unsigned char>(rest[at + i])) != kRoot[i]) return false;
+    }
+    if (rest[at + n] != '/') return false;
+    *out = rest.substr(at + n + 1);
+    return true;
+}
 thread_local bool t_without_plugins = false;  // hle_fs_map_path_base
+// The player's mod packages (core/mods.h), behind the mods folder's loose
+// files: set once at start, before the game reads a file.
+std::vector<std::string> g_mod_layers;
+std::vector<bool> g_mod_layer_bare;  // parallel: laid out as dvdroot_ps4 (OverlayLayer::bare)
 std::vector<OverlayLayer> overlay_layers() {
     std::vector<OverlayLayer> v{{&g_mods, nullptr}};
+    for (std::size_t i = 0; i < g_mod_layers.size(); ++i) v.push_back({&g_mod_layers[i], nullptr, g_mod_layer_bare[i]});
     if (!t_without_plugins) {
         const int n = g_plugin_layer_count.load(std::memory_order_acquire);
         for (int i = 0; i < n; ++i) v.push_back({&g_plugin_layers[static_cast<std::size_t>(i)], nullptr});
@@ -620,9 +641,12 @@ std::string guest_to_host(const char* guest) {
             }
         }
         if (layer_of.index) g_overlay_probes.fetch_add(1, std::memory_order_relaxed);
-        std::string over = confine(join_path(*layer, rest));
+        std::string bare_path;
+        if (layer_of.bare && !bare_rest(rest, &bare_path)) continue;
+        const std::string& in_layer = layer_of.bare ? bare_path : rest;
+        std::string over = confine(join_path(*layer, in_layer));
         if (!over.empty() && !path_exists(over.c_str())) {
-            const std::string ci = resolve_nocase(*layer, rest);
+            const std::string ci = resolve_nocase(*layer, in_layer);
             over = ci.empty() ? std::string() : confine(ci);
         }
         if (!over.empty() && path_exists(over.c_str())) {
@@ -1302,6 +1326,20 @@ void hle_fs_set_roots(const char* app0, const char* data, const char* tmp, const
 }
 
 const char* hle_fs_mods_root() { return g_mods.c_str(); }
+
+void hle_fs_set_mod_layers(const std::vector<std::string>& dirs, const std::vector<bool>& bare) {
+    g_mod_layers.clear();
+    g_mod_layer_bare.clear();
+    for (std::size_t i = 0; i < dirs.size(); ++i) {
+        const std::string c = canonical_dir(dirs[i]);
+        if (c.empty()) continue;
+        const bool b = i < bare.size() && bare[i];
+        g_mod_layers.push_back(c);
+        g_mod_layer_bare.push_back(b);
+        if (std::find(g_allowed_roots.begin(), g_allowed_roots.end(), c) == g_allowed_roots.end()) g_allowed_roots.push_back(c);
+        host_log("FS mod=%s (behind the mods folder's own files%s)", c.c_str(), b ? "; laid out as dvdroot_ps4" : "");
+    }
+}
 const char* hle_fs_app0_root() { return g_app0.c_str(); }
 const char* hle_fs_update_root() { return g_update.c_str(); }
 std::string hle_fs_game_file(const std::string& rel) {
@@ -1410,9 +1448,11 @@ std::string hle_fs_overlay_file(const char* rel) {
     for (const OverlayLayer& layer_of : overlay_layers()) {
         const std::string* layer = layer_of.dir;
         if (layer->empty() || !rel) continue;
-        const std::string p = join_path(*layer, rel[0] == '/' ? rel + 1 : rel);
+        std::string r = rel[0] == '/' ? rel + 1 : rel;
+        if (layer_of.bare && !bare_rest(std::string(r), &r)) continue;
+        const std::string p = join_path(*layer, r);
         if (path_exists(p.c_str())) return p;
-        const std::string ci = resolve_nocase(*layer, rel[0] == '/' ? rel + 1 : rel);
+        const std::string ci = resolve_nocase(*layer, r);
         if (!ci.empty()) return ci;
     }
     return {};

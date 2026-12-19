@@ -1,4 +1,6 @@
 #include "host/options.h"
+#include "host/perf_graphs.h"
+#include "host/nativeplus.h"
 #include "host/updater.h"
 #include "host/settings.h"
 #include "host/discord_presence.h"
@@ -52,6 +54,7 @@
 
 #if defined(BBHOST_HAVE_SDL3)
 #include "host/launcher_ui.h"
+#include "host/online_servers.h"
 
 #include "imgui.h"
 
@@ -99,6 +102,7 @@ struct Setting {
 enum SettingId {
     kWindowMode,
     kStayBorderless,
+    kOverlays,
     kVsync,
     kFrameCap,
     kFrameCapCustom,
@@ -108,6 +112,9 @@ enum SettingId {
     kFpsCounter,
     kMemoryCounter,
     kPerfOverlay,
+    kFrameTimeGraph,
+    kCpuBusyGraph,
+    kGpuBusyGraph,
     kFov,
     kCameraDistance,
     kCameraHeight,
@@ -117,9 +124,12 @@ enum SettingId {
     kMouseSens,
     kMouseInvertX,
     kMouseInvertY,
-    kMouseAutoRotation,
+    kCamChase,
+    kCamAutoRotate,
     kDrawCursor,
     kButtonPrompts,
+    kSelectHold,
+    kSelectSwap,
     kLeftStickInner,
     kLeftStickOuter,
     kRightStickInner,
@@ -195,7 +205,8 @@ struct Row {
     // Fields 10 and up are the UPDATES rows (host/updater.h): Info 10 the
     // version and what the check found, 11 why it failed or the newer
     // release's page; Action 10 check, 11 open that page in the browser.
-    enum Kind { Header, Option, Close, Text, Action, Info } kind;
+    // Section: a card of its own within the page, `text` its title.
+    enum Kind { Header, Option, Close, Text, Action, Info, Section } kind;
     const char* text;
     int setting = -1;
     int field = -1;
@@ -226,6 +237,18 @@ Setting g_set[kSettingCount] = {
      "picture freezes for a few seconds while the game keeps running, for example while another window has focus. AMD "
      "cards: leave it off unless you need it - it may make the game draw hidden objects too, which lowers the frame "
      "rate.", false},
+    // The third-party overlays' Vulkan layers (host/overlay_layers.h), read as
+    // the first Vulkan instance is made.
+    // None by default since 2026-12-18 (Kyo: OBS's graphics-hook64.dll, RivaTuner's
+    // and CapFrameX's hooks crashed players' games): no third-party layer, and the
+    // hooks that come in by injection kept inert (host/foreign_hooks.h).
+    {"overlays", "Overlays", {"Auto", "All", "None"}, 2,
+     "Requires a restart. Overlay and capture tools (OBS, RivaTuner, CapFrameX, the Discord and Steam overlays, ReShade) "
+     "hook into games, and their hooks can freeze or crash this one. None (the default) keeps them all out: no overlay "
+     "layer, and a hook another program puts into bbhost does nothing - use OBS's Window or Display Capture. Auto lets a "
+     "tool's layer in only while the tool is running (ReShade: with a ReShade.ini beside bbhost.exe; Steam's overlay: "
+     "started from Steam). All lets every layer in.",
+     true},
     // Variable (host/settings.h vrr): V-Sync on a display that refreshes when
     // a frame arrives. Read every frame by frame generation's pace
     // (engine/frame_rate.cpp) and the presenter's (host/window.cpp). A file
@@ -285,7 +308,9 @@ Setting g_set[kSettingCount] = {
     // The game's frames a second, counted as they start (host/window.cpp,
     // host_fps_frame_start), with how busy the GPU is beside it.
     {"fps_counter", "FPS counter", {"Off", "On"}, 0,
-     "The game's frames per second, in the top right corner; with frame generation, the frames shown in brackets after it.", false},
+     "The game's frames per second, in the top right corner; with frame generation, the frames shown in brackets after it. "
+     "Then the game's frame time in ms (its own frames, never frame generation's) and how busy the GPU is. F10 turns it on and off.",
+     false},
     // What bbhost holds of video memory and of the memory Windows counts as
     // shared GPU memory (host/window.cpp, host_gpu_memory_glance).
     {"memory_counter", "Memory counter", {"Off", "On"}, 0,
@@ -298,6 +323,26 @@ Setting g_set[kSettingCount] = {
     {"perf_overlay", "Performance meter", {"Off", "On"}, 0,
      "What limits the frame rate - the GPU, the main thread, the GX workers, the command processor, the frame cap - "
      "and how busy each part is, under the FPS counter (docs/performance.md).", false},
+    // The graphs over the game (host/perf_graphs.h), Agnosis's F10 graph's
+    // look: each frame a bar on a 0-33 ms scale by default, coloured by the
+    // rate it would hold. Moved, resized and their range changed with F9 open.
+    {"frame_time_graph", "Frame time graph", {"Off", "On"}, 0,
+     "Each of the game's frames as a bar of its time, flip to flip: an even line is even pacing, a spike a stutter. "
+     "With F9 open: drag it to move it, drag its corner to size it, the mouse wheel over it for its range, double-click to put it back.",
+     false},
+    // The keys stay cpu_busy_graph and gpu_busy_graph (saved files): they
+    // were milliseconds a frame until Kyo's 2026-12-18 (host/perf_graphs.h).
+    {"cpu_busy_graph", "CPU use graph", {"Off", "On"}, 0,
+     "Its line: the busiest of the threads a frame waits on (the game's main and render threads, bbhost's GPU commands and "
+     "presenter), 0 to 100% of a core over the last half second - near 100% that thread holds the frame rate back, however "
+     "low the whole CPU reads. Its grey columns: the whole CPU, every core and program, as Task Manager shows it. "
+     "With F9 open it moves and sizes as the frame time graph does.",
+     false},
+    {"gpu_busy_graph", "GPU use graph", {"Off", "On"}, 0,
+     "How busy bbhost keeps the GPU over the last half second, 0 to 100%, read off the GPU's own clock: the FPS counter's "
+     "GPU %, with its time a frame beside it. Near 100% the GPU is what holds the frame rate. Turned on while the game runs, it starts measuring at the next "
+     "start unless the FPS counter's GPU % already shows. With F9 open it moves and sizes as the frame time graph does.",
+     false},
     // The follow camera's vertical field of view, LockCamParam's camFovY
     // (43 degrees in most areas) widened 5% a step (engine/camera.h).
     {"fov", "Field of view", signed_steps(0, 100, "%"), 0,
@@ -336,12 +381,22 @@ Setting g_set[kSettingCount] = {
      "Reverses the mouse's horizontal camera movement.", false},
     {"mouse_invert_y", "Reverse mouse Y-axis", {"Off", "On"}, 0,
      "Reverses the mouse's vertical camera movement.", false},
-    // Off by default: with the mouse the camera stays where it is put, as
-    // the community's "Disable Camera Auto Rotation" patch has it - but only
-    // while the keyboard and mouse were used last; a controller gets the
-    // game's own camera back (engine/mouse_camera.h).
-    {"mouse_auto_rotation", "Mouse auto-rotation", {"Off", "On"}, 0,
-     "Off: while the mouse turns the camera, it stays where you put it instead of swinging behind you as you move. A controller always has the game's own camera.", false},
+    // How fast the follow camera catches up with the character
+    // (engine/frame_rate_step.h g_camera_chase): the game's own, whose weights
+    // are a 1/30 s frame's at every frame rate, or those weights as if run 60
+    // or 120 times a second - twice and four times as fast. The chase alone.
+    {"camchase", "Camera chase", {"Default", "Fast", "Faster"}, 0,
+     "How fast the camera catches up with your character. Default is the game's own (its 30 fps feel at any frame rate); "
+     "Fast is twice as fast (the 60 fps feel), Faster four times (the 120 fps feel).", false},
+    // The camera turning by itself as the character moves - following it round,
+    // turning away from walls - held as the community's "Disable Camera Auto
+    // Rotation" patch has it (engine/mouse_camera.h). The default is what
+    // Mouse auto-rotation's Off was until 2026-12-17 ("KB&M only": the hold is
+    // the keyboard and mouse's only): held while they were used last, a
+    // controller getting the game's own camera back by itself.
+    {"cam_auto_rotate", "Camera auto-rotate", {"Off", "On", "KB&M only"}, 2,
+     "The camera turning behind you by itself as you move. Off: always off. On: always on. KB&M only: off while you play "
+     "with keyboard and mouse, and back on by itself when you use a controller.", false},
     {"draw_cursor", "Draw the pointer", {"Off", "On"}, 1,
      "The host draws it; the game has no cursor of its own.", false},
     // The game's key guide and its tutorial notes name a pad button as an
@@ -349,6 +404,17 @@ Setting g_set[kSettingCount] = {
     // (engine/key_prompts.h). Auto follows the device last used (host_input_device).
     {"button_prompts", "Button prompts", {"Auto", "Keyboard", "Controller"}, 0,
      "What the game's own prompts show. Auto follows the device you last used, keys or controller.", false},
+    // Select (Back, Share, View) on the controller: Gestures, the touchpad's
+    // left side, as the PS4's touchpad press there. A pad without a touchpad
+    // (an Xbox pad) has no other way to Personal Effects, the right side: a
+    // half-second hold is one (host/window.cpp update_pad). Swap trades the
+    // tap's and the hold's, or with no hold makes Select Personal Effects.
+    {"select_hold", "Hold Select for Personal Effects", {"Off", "On"}, 0,
+     "On: tap Select for Gestures, hold it half a second for Personal Effects - for controllers without a touchpad. "
+     "A tap's menu opens as Select is let go.", false},
+    {"select_swap", "Swap Select's tap and hold", {"Off", "On"}, 0,
+     "Trades Select's two menus: tap for Personal Effects and hold for Gestures. With the hold off, Select opens "
+     "Personal Effects alone.", false},
     // The controller's sticks (host/window.cpp stick_deadzone): radial, from
     // the centre - inside the inner deadzone the stick reads as at rest, from
     // the outer one out as pushed all the way, and between them the travel is
@@ -471,19 +537,25 @@ Setting g_set[kSettingCount] = {
     // (engine/graphics_patch.cpp). The first time, a bbhost.toml that turned
     // the old patch file on ([patches] screen-space-reflections) seeds it
     // (host_options_load).
+    // bbhost's own pass (host/ssr_pass.cpp, 2026-12-17) was the setting for a
+    // day: it did not reflect properly (Kyo, 2026-12-18), so the game's pass is
+    // the setting again; BBHOST_SSR_OWN=1 runs bbhost's in its place.
     {"ssr", "Screen space reflections", {"Off", "On"}, 0,
-     "Wet streets, water and polished floors reflect what is on screen, at the Reflection quality's resolution, without fading "
-     "out where they face the camera. Costs GPU time. Changes at once.",
+     "Wet streets, water and polished floors reflect what is on screen (traced at a quarter of the render size each way), "
+     "without fading out where they face the camera. Costs GPU time. Changes at once.",
      false},
     // The reflection pass's size (engine/patch_manifest.cpp ssr_manifest):
     // Quarter, the default, a quarter of the render size each way (480x270 at
-    // 1080p: ~1 ms a frame on the Radeon 8060S), Half the game's own (3.9 ms).
+    // 1080p: ~0.3 ms a frame on the Radeon 8060S), Half the game's own (~4 ms).
+    // A Full size (the render size) was tried on 2026-12-18 and taken out: too
+    // dear on the GPU (Kyo).
     // Changes at once while reflections are in: the patch made again and the
-    // scene's targets with it (targets_follow_settings). Greyed while Screen
-    // space reflections is off (row_greyed).
+    // scene's targets with it (targets_follow_settings). Hidden while Screen
+    // space reflections is off (row_hidden).
     {"ssr_quality", "Reflection quality", {"Quarter", "Half"}, 0,
-     "The resolution of the reflections. Quarter (recommended) traces a quarter of the render size each way and costs about "
-     "a quarter of Half's GPU time; Half is the game's own, sharper and much slower. Changes at once.",
+     "The resolution of the reflections. Quarter (recommended) traces a quarter of the render size each way and costs "
+     "little; Half is the game's own size, sharper and much slower (about 4 ms a frame at 1080p on a Radeon 8060S). "
+     "Changes at once.",
      false},
     // Kyo's HD Motion Blur patches as a setting (engine/patch_manifest.cpp
     // hd_motion_blur_manifest): their buffers at a share of the render size
@@ -680,14 +752,14 @@ Setting g_set[kSettingCount] = {
     // in-game menus' follows the game's resolution (height / 900), the setup
     // window's is 1120x720 at Windows' scaling, and grows (host/launcher.cpp).
     {"menu_text_size", "Menu text size", {"100%", "125%", "150%", "175%", "200%", "250%", "300%", "350%", "400%"}, 0,
-     "The text in bbhost's own menus (this one, F9 and the setup window), and the menus with it. 100% is the usual size; "
+     "The text in bbhost's own menus (this one and the setup window), and the menus with it. 100% is the usual size; "
      "the setup window grows with it too. A menu larger than the screen scrolls.",
      false},
     // The colours of the same menus (launcher_ui recolour): 0 degrees and 0 percent
     // are their own blue and violet. Hue turns every colour in them round the
     // colour wheel but the green, amber and red that mean ok, a warning and a
     // problem; vibrance takes colour out (-100%: black and white) or adds it.
-    {"menu_hue", "Menu hue", signed_steps(-180, 180, "°"), 180, "Turns the colours of bbhost's own menus (this one, F9 and the setup window) round the colour wheel. 0 degrees "
+    {"menu_hue", "Menu hue", signed_steps(-180, 180, "°"), 180, "Turns the colours of bbhost's own menus (this one and the setup window) round the colour wheel. 0 degrees "
      "is their own blue and violet.",
      false},
     {"menu_vibrance", "Menu vibrance", signed_steps(-100, 100, "%"), 100, "How much colour bbhost's own menus have: -100% is black and white, 0% their own, +100% the most.", false},
@@ -711,26 +783,21 @@ Setting g_set[kSettingCount] = {
 // (INPUT, over the bindings), PC Enhancements - the patches and the plugins
 // after it (host/ingame_menu.cpp) - and Settings (the menus, the updates).
 const Row g_rows[] = {
+    // The pages are the same in F10 and the setup window, card for card (Kyo,
+    // 2026-12-18: "normalize the settings in the launcher and in-game"): Game is
+    // what the game does as it starts and what is shown over it, and the
+    // account; PC Settings the display and the frame rate, the upscaler, the
+    // detail, the effects and the camera, a card each (Row::Section) - Detail
+    // and Effects under Upscaling (Kyo, 2026-12-18).
     {Row::Header, "GAME"},
-    {Row::Option, nullptr, kWindowMode},
-#if defined(_WIN32)
-    {Row::Option, nullptr, kStayBorderless},  // it does nothing elsewhere
-#endif
-    {Row::Option, nullptr, kVsync},
-    {Row::Option, nullptr, kFrameCap},
-    {Row::Option, nullptr, kFrameClock},
-    {Row::Option, nullptr, kEffectTiming},
-#if defined(_WIN32)
-    {Row::Option, nullptr, kFrameGeneration},  // AMD's frame generation, Windows' alone: no row elsewhere
-#endif
+    {Row::Section, "GENERAL"},
     {Row::Option, nullptr, kSkipLogos},
-    {Row::Option, nullptr, kPerformanceMode},
     {Row::Option, nullptr, kFpsCounter},
     {Row::Option, nullptr, kMemoryCounter},
     {Row::Option, nullptr, kPerfOverlay},
-    {Row::Option, nullptr, kFov},
-    {Row::Option, nullptr, kCameraDistance},
-    {Row::Option, nullptr, kCameraHeight},
+    {Row::Option, nullptr, kFrameTimeGraph},
+    {Row::Option, nullptr, kCpuBusyGraph},
+    {Row::Option, nullptr, kGpuBusyGraph},
     // The private server's account (account_page, after the rows above). No
     // passwords: link this PC to the account signed into on the website with
     // Discord, or make one held by this PC with a recovery code. The token is
@@ -750,53 +817,70 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kMouseSens},
     {Row::Option, nullptr, kMouseInvertX},
     {Row::Option, nullptr, kMouseInvertY},
-    {Row::Option, nullptr, kMouseAutoRotation},
     {Row::Option, nullptr, kDrawCursor},
     {Row::Option, nullptr, kButtonPrompts},
+    {Row::Option, nullptr, kSelectHold},
+    {Row::Option, nullptr, kSelectSwap},
     {Row::Option, nullptr, kLeftStickInner},
     {Row::Option, nullptr, kLeftStickOuter},
     {Row::Option, nullptr, kRightStickInner},
     {Row::Option, nullptr, kRightStickOuter},
     {Row::Header, "GRAPHICS"},
-    {Row::Option, nullptr, kTextureQuality},
-    {Row::Option, nullptr, kSfxTextureQuality},
-    {Row::Option, nullptr, kModelDetail},
-    {Row::Option, nullptr, kTextScale},
-    {Row::Option, nullptr, kAnisotropicFiltering},
-    {Row::Option, nullptr, kHdMotionBlur},
-    {Row::Option, nullptr, kHdMotionBlurRes},
-    {Row::Option, nullptr, kSsao},
-    {Row::Option, nullptr, kMotionBlur},
-    {Row::Option, nullptr, kAntiAlias},
-    {Row::Option, nullptr, kDepthOfField},
-    {Row::Option, nullptr, kChromaticAberration},
-    {Row::Option, nullptr, kVignette},
-    {Row::Option, nullptr, kSsr},
-    {Row::Option, nullptr, kSsrQuality},
-    {Row::Option, nullptr, kDynamicShadows},
-    {Row::Option, nullptr, kShadowResolution},
-    // Frame generation on Graphics too, beside the upscaler (Kyo: on both
-    // pages); the same setting as the Game page's row, and like it Windows'
-    // alone.
+    {Row::Section, "DISPLAY"},
+    {Row::Option, nullptr, kWindowMode},
 #if defined(_WIN32)
-    {Row::Option, nullptr, kFrameGeneration},
+    {Row::Option, nullptr, kStayBorderless},  // it does nothing elsewhere
 #endif
+    {Row::Option, nullptr, kVsync},
     {Row::Option, nullptr, kResolution},
+    {Row::Option, nullptr, kFrameCap},
+    {Row::Option, nullptr, kFrameClock},
+    {Row::Option, nullptr, kEffectTiming},
+#if defined(_WIN32)
+    {Row::Option, nullptr, kFrameGeneration},  // AMD's frame generation, Windows' alone: no row elsewhere
+#endif
+    {Row::Option, nullptr, kPerformanceMode},
+    {Row::Section, "UPSCALING"},
     {Row::Option, nullptr, kUpscaler},
     {Row::Option, nullptr, kTaaStrength},  // (shown with TAA only: row_hidden)
     // The preset row (preset_row): for FSR its preset - the Upscaling quality
     // setting, which has no row of its own - for DLSS that quality and DLSS's
-    // preset, greyed with Upscaling off. The Resolution the upscaler brings the
-    // 3D back to above them, Sharpness over the upscaler's picture below.
+    // preset, greyed with Upscaling off. Sharpness over the upscaler's picture
+    // below.
     {Row::Option, nullptr, kDlssPreset},
     {Row::Option, nullptr, kSharpness},
     {Row::Option, nullptr, kCharMotion},  // (shown while an upscaler or frame generation takes the motion: row_hidden)
-    {Row::Option, nullptr, kBloom},
+    {Row::Section, "DETAIL"},
+    {Row::Option, nullptr, kTextureQuality},
+    {Row::Option, nullptr, kSfxTextureQuality},
+    {Row::Option, nullptr, kModelDetail},
+    {Row::Option, nullptr, kAnisotropicFiltering},
+    {Row::Option, nullptr, kDynamicShadows},
+    {Row::Option, nullptr, kShadowResolution},
     {Row::Option, nullptr, kShadowDistance},
+    {Row::Option, nullptr, kTextScale},
+    {Row::Option, nullptr, kShaders},  // (F10's alone: the setup window's Shaders page has it)
+    {Row::Section, "EFFECTS"},
+    {Row::Option, nullptr, kSsr},
+    {Row::Option, nullptr, kSsrQuality},  // (shown while Screen space reflections is on: row_hidden)
+    {Row::Option, nullptr, kSsao},
     {Row::Option, nullptr, kAoStrength},
+    {Row::Option, nullptr, kMotionBlur},
+    {Row::Option, nullptr, kHdMotionBlur},
+    {Row::Option, nullptr, kHdMotionBlurRes},
+    {Row::Option, nullptr, kAntiAlias},
+    {Row::Option, nullptr, kDepthOfField},
+    {Row::Option, nullptr, kChromaticAberration},
+    {Row::Option, nullptr, kVignette},
+    {Row::Option, nullptr, kBloom},
     {Row::Option, nullptr, kSaturation},
     {Row::Option, nullptr, kFog},
-    {Row::Option, nullptr, kShaders},
+    {Row::Section, "CAMERA"},
+    {Row::Option, nullptr, kFov},
+    {Row::Option, nullptr, kCameraDistance},
+    {Row::Option, nullptr, kCameraHeight},
+    {Row::Option, nullptr, kCamChase},
+    {Row::Option, nullptr, kCamAutoRotate},
     {Row::Header, "PC ENHANCEMENTS"},
     {Row::Option, nullptr, kChangeAppearance},
     {Row::Option, nullptr, kRebirth},
@@ -806,6 +890,9 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kAutoReplenish},
     {Row::Header, "SETTINGS"},
     {Row::Option, nullptr, kDiscordPresence},
+#if defined(_WIN32)
+    {Row::Option, nullptr, kOverlays},  // Windows' overlays' layers (host/overlay_layers.h)
+#endif
     {Row::Option, nullptr, kMenuTextSize},
     {Row::Option, nullptr, kMenuHue},
     {Row::Option, nullptr, kMenuVibrance},
@@ -1339,9 +1426,12 @@ void apply(int id) {
         case kMouseSens:
         case kMouseInvertX:
         case kMouseInvertY:
-        case kMouseAutoRotation:
+        case kCamChase:
+        case kCamAutoRotate:
         case kDrawCursor:
         case kButtonPrompts:
+        case kSelectHold:
+        case kSelectSwap:
         case kLeftStickInner:
         case kLeftStickOuter:
         case kRightStickInner:
@@ -1451,8 +1541,10 @@ void apply(int id) {
 // button, its default until then, gives it to Camera Zoom Reset. 7: Window
 // mode's Borderless and an exclusive Fullscreen; an older file's Fullscreen
 // was the borderless one. 8: Mouse sensitivity from 0.005 to 0.4 degrees a
-// count; an older file saved Dark Souls III's scale, 0.1 to 0.4.
-constexpr int kOptionsVersion = 8;
+// count; an older file saved Dark Souls III's scale, 0.1 to 0.4. 9: Overlays'
+// default None (2026-12-18); an older file's Auto, the default it was saved
+// under, reads as None.
+constexpr int kOptionsVersion = 9;
 
 void save() {
     if (!g_dirty) {
@@ -1464,7 +1556,7 @@ void save() {
         host_log("options: cannot write %s", path.c_str());
         return;
     }
-    std::fprintf(f, "# bbhost PC port options. Written by the options screen (F10).\n");
+    std::fprintf(f, "# bbhost PC port options. Written by the options screen (F9).\n");
     std::fprintf(f, "[options]\n");
     std::fprintf(f, "version = \"%d\"\n", kOptionsVersion);
     for (const Setting& s : g_set) {
@@ -1480,6 +1572,7 @@ void save() {
         std::fprintf(f, "%s = \"%s\"\n", s.key, s.values[static_cast<std::size_t>(index)]);
     }
     host_bindings_save(f);
+    perf_graphs_save(f);  // [graphs]: where they are, if moved
     // The account: its name and token.
     if (net::account_logged_in()) {
         std::fprintf(f, "[account]\nname = \"%s\"\ntoken = \"%s\"\n", net::account_name().c_str(),
@@ -1516,6 +1609,9 @@ void rebuild_settings() {
     h.fps_counter = on_of(kFpsCounter);
     h.memory_counter = on_of(kMemoryCounter);
     h.perf_overlay = on_of(kPerfOverlay);
+    h.frame_time_graph = on_of(kFrameTimeGraph);
+    h.cpu_busy_graph = on_of(kCpuBusyGraph);
+    h.gpu_busy_graph = on_of(kGpuBusyGraph);
     {
         // BBHOST_RES=WxH still wins, so an A/B run started with one behaves
         // the way its command line says.
@@ -1549,9 +1645,12 @@ void rebuild_settings() {
     h.mouse_sens = index_of(kMouseSens) < 0 ? 5.0f : static_cast<float>(index_of(kMouseSens)) / 10.0f;
     h.mouse_invert_x = on_of(kMouseInvertX);
     h.mouse_invert_y = on_of(kMouseInvertY);
-    h.mouse_auto_rotation = on_of(kMouseAutoRotation);
+    h.cam_chase = index_of(kCamChase) == 2 ? 4 : index_of(kCamChase) == 1 ? 2 : 1;
+    h.cam_auto_rotate = index_of(kCamAutoRotate) < 0 ? 2 : index_of(kCamAutoRotate);
     h.draw_cursor = on_of(kDrawCursor);
     h.button_prompts = index_of(kButtonPrompts) < 0 ? 0 : index_of(kButtonPrompts);
+    h.select_hold = on_of(kSelectHold);
+    h.select_swap = on_of(kSelectSwap);
     h.stick_inner[0] = static_cast<float>(std::max(index_of(kLeftStickInner), 0)) / 100.0f;
     h.stick_outer[0] = static_cast<float>(50 + std::max(index_of(kLeftStickOuter), 0)) / 100.0f;
     h.stick_inner[1] = static_cast<float>(std::max(index_of(kRightStickInner), 0)) / 100.0f;
@@ -1577,7 +1676,16 @@ void rebuild_settings() {
     h.texture_quality = 3 - std::clamp(index_of(kTextureQuality), 0, 3);  // the levels left out: High none, Lowest three
     h.sfx_texture_quality = 3 - std::clamp(index_of(kSfxTextureQuality), 0, 3);
     h.anisotropy = std::clamp(index_of(kAnisotropicFiltering), 0, 4) == 0 ? 0 : 1 << std::clamp(index_of(kAnisotropicFiltering), 0, 4);
-    h.ssr = on_of(kSsr);
+    {
+        static const bool game = [] {  // the game's own pass; BBHOST_SSR_OWN=1 bbhost's (host/ssr_pass.cpp)
+            const char* e = std::getenv("BBHOST_SSR_OWN");
+            return !(e && e[0] == '1');
+        }();
+        h.ssr = game && on_of(kSsr);
+        h.ssr_native = !game && on_of(kSsr);
+    }
+    // Reflection quality, back on 2026-12-18 (Kyo; a plain On/Off at a quarter of the render
+    // size since 2026-12-16): Quarter or Half, shown while reflections are on.
     h.ssr_half = index_of(kSsrQuality) == 1;
     h.hd_motion_blur = on_of(kHdMotionBlur);
     h.hd_motion_blur_res = std::clamp(index_of(kHdMotionBlurRes), 0, 2);
@@ -1664,6 +1772,9 @@ void host_options_load() {
     static bool loaded = false;
     if (loaded) return;
     loaded = true;
+#if defined(BBHOST_HAVE_SDL3)
+    nativeplus::load();  // Native+ HDR's settings (nativeplus.ini, beside the options file)
+#endif
     // bbhost.toml still sets the defaults; the options file is what the player
     // changed, and the environment switches still win over both.
     host_bindings_load_defaults();
@@ -1746,6 +1857,7 @@ void host_options_load() {
         bool keys = false;  // in [keys]: bindings, not settings
         bool pad = false;   // in [pad]: the controller's buttons
         bool account = false;  // in [account]: the name and token
+        bool graphs = false;   // in [graphs]: where the graphs are (host/perf_graphs.h)
         std::string acct_name, acct_token;
         int file_version = 1;
         std::string frame_cap_val;
@@ -1756,6 +1868,7 @@ void host_options_load() {
                 keys = std::strncmp(line, "[keys]", 6) == 0;
                 pad = std::strncmp(line, "[pad]", 5) == 0;
                 account = std::strncmp(line, "[account]", 9) == 0;
+                graphs = std::strncmp(line, "[graphs]", 8) == 0;
                 continue;
             }
             char* eq = std::strchr(line, '=');
@@ -1783,6 +1896,10 @@ void host_options_load() {
             }
             if (pad) {
                 host_pad_parse(key.c_str(), val.c_str());
+                continue;
+            }
+            if (graphs) {
+                perf_graphs_parse(key.c_str(), val.c_str());
                 continue;
             }
             if (account) {
@@ -1827,6 +1944,13 @@ void host_options_load() {
                 else if (val == "60 a second") val = kHostEffectTimingLabels[1];
                 else if (val == "Your frame rate") val = kHostEffectTimingLabels[2];
             }
+            // Camera auto-rotate was Mouse auto-rotation, Off or On, until
+            // 2026-12-17: its On is On, and its Off what is now the default.
+            if (key == "mouse_auto_rotation") {
+                key = "cam_auto_rotate";
+                val = val == "On" ? "On" : "KB&M only";
+            }
+            if (key == "cam_auto_rotate" && val == "Off for KB&M only") val = "KB&M only";  // its name for a day
             // The four named steps mouse_sens used to have, on the new scale.
             if (key == "mouse_sens") {
                 const char* old[] = {"Low", "Medium", "High", "Very high"};
@@ -1878,6 +2002,14 @@ void host_options_load() {
                          g_set[kMouseSens].index);
             }
             g_dirty = true;
+        }
+        // Before version 9 Overlays' default was Auto, and every save wrote it: an
+        // older file's Auto reads as today's default, None (the overlays' hooks
+        // crashed players' games, Kyo 2026-12-18). All stays All.
+        if (file_version < 9 && g_set[kOverlays].index == 0) {
+            g_set[kOverlays].index = 2;
+            g_dirty = true;
+            host_log("options: Overlays Auto from an older file reads as None, the default since 2026-12-18");
         }
         // Before version 7 Window mode's Fullscreen was borderless: it is
         // Borderless now, and Fullscreen the exclusive mode.
@@ -1989,6 +2121,9 @@ void host_options_set_open(bool open) {
         host_mouse_state();
     } else {
         save();
+#if defined(BBHOST_HAVE_SDL3)
+        if (nativeplus::menu_take_dirty()) nativeplus::save();
+#endif
     }
     host_log("options: %s", open ? "open" : "closed");
 }
@@ -1997,6 +2132,9 @@ void host_options_close() {
     if (!g_open.exchange(false)) return;
     host_options_post([] {
         save();
+#if defined(BBHOST_HAVE_SDL3)
+        if (nativeplus::menu_take_dirty()) nativeplus::save();
+#endif
         host_log("options: closed");
     });
 }
@@ -2036,6 +2174,16 @@ void host_options_frame(float, float) {
     }
 }
 
+namespace {
+// g_set's id of a key, -1 none.
+int setting_id(const char* key) {
+    for (int id = 0; key && id < kSettingCount; ++id) {
+        if (std::strcmp(key, g_set[id].key) == 0) return id;
+    }
+    return -1;
+}
+}  // namespace
+
 #if defined(BBHOST_HAVE_SDL3)
 namespace {
 
@@ -2056,9 +2204,10 @@ const std::vector<OptionsPage>& pages() {
             const char* name;
             const char* blurb;
         } kNames[] = {
-            {"GAME", "Game", "The window, the frame rate and the start, what is shown over the game, and the online account."},
+            {"GAME", "Game", "The start, what is shown over the game, and the online account."},
             {"INPUT", "Input", "The mouse, the pointer and the button prompts."},
-            {"GRAPHICS", "Graphics", "The game's effects and detail. Most change at once."},
+            // "PC Settings" since 2026-12-17 (Kyo): the camera's settings head it, and it holds more than graphics.
+            {"GRAPHICS", "PC Settings", "The display and the frame rate, the upscaler, the game's detail and effects, and the camera. Most change at once."},
             {"PC ENHANCEMENTS", "PC Enhancements", "Additions to the game itself, read as it starts."},
             {"SETTINGS", "Settings", "bbhost's own menus, and newer releases of bbhost."},
         };
@@ -2082,6 +2231,7 @@ const std::vector<OptionsPage>& pages() {
 
 // Drawing for the setup window (host_options_draw_setup_page), not the game.
 bool g_setup_page = false;
+float g_card_w = 0.0f;  // (host_options_draw_setup_page's card_w)
 
 // A setting as the menu shows it: what it set and the pump has not applied
 // yet, else the setting. The presenter's own (g_pending is never the pump's).
@@ -2564,6 +2714,135 @@ void updates_page() {
     ui::card_end();
 }
 
+// bbhost.toml's settings the setup window has (host/launcher.cpp), in F9 too
+// (Kyo, 2026-12-18): the online server and the P2P port on the Game page,
+// the start-up, the update check and the logging on the Settings page. bbhost
+// reads them as it starts, so each says so. The menu keeps its own copy, read
+// once from the loaded values (this is the presenter's thread); a change is
+// written to the file and to the values in memory on the window's thread
+// (host_options_post), as the setup window's Save writes them.
+struct TomlSettings {
+    bool read = false;
+    int server = 0;  // kOnlineServers' index, or kOnlineServerCount: a custom server (the setup window's to change)
+    std::string host;
+    int p2p_port = 9307;
+    char port_buf[8] = {};
+    bool setup_window = false, keep_open = false, animations = true, check_updates = false, tooling = false;
+};
+TomlSettings g_toml;
+
+bool toml_on(const char* key, bool fallback) {
+    const std::string v = config_value(key);
+    return v.empty() ? fallback : v == "true" || v == "1";
+}
+
+void toml_read() {
+    TomlSettings& t = g_toml;
+    if (t.read) return;
+    t.read = true;
+    const HostConfig& c = config();
+    t.host = config_value("online.host");
+    if (t.host.empty()) t.host = c.online_host;
+    t.server = t.host.empty() ? 0 : kOnlineServerCount;  // nothing set: the live server
+    for (int i = 0; i < kOnlineServerCount; ++i) {
+        if (t.host == kOnlineServers[i].host) t.server = i;
+    }
+    const std::string port = config_value("online.p2p_port");
+    t.p2p_port = port.empty() ? c.p2p_port : std::atoi(port.c_str());
+    if (t.p2p_port < 1024 || t.p2p_port > 65535) t.p2p_port = 9307;
+    std::snprintf(t.port_buf, sizeof(t.port_buf), "%d", t.p2p_port);
+    t.setup_window = toml_on("startup.setup_window", c.setup_always);
+    t.keep_open = toml_on("startup.setup_keep_open", c.setup_keep_open);
+    t.animations = toml_on("startup.setup_animations", c.setup_animations);
+#if defined(BBHOST_RELEASE_BUILD)
+    t.check_updates = toml_on("update.check", c.update_check != 0);
+#else
+    t.check_updates = toml_on("update.check", c.update_check == 1);
+#endif
+    t.tooling = toml_on("debug.tooling", c.tooling);
+}
+
+void toml_write(std::vector<ConfigEdit> edits) {
+    host_options_post([edits = std::move(edits)] {
+        if (!config_set_values(config_user_file(), edits)) {
+            host_log("options: could not write %s", config_user_file().c_str());
+            return;
+        }
+        for (const ConfigEdit& e : edits) config_value_set(e.section + "." + e.key, e.value);
+    });
+}
+const char* tf(bool on) { return on ? "true" : "false"; }
+std::string quoted(const char* s) { return std::string("\"") + s + "\""; }
+
+void online_card() {
+    toml_read();
+    TomlSettings& t = g_toml;
+    const float sc = ui::scale(), w = ImGui::GetContentRegionAvail().x;
+    ui::card_begin("##online_server", ImVec2(w, 0), "ONLINE");
+    const float lw = std::min(96 * sc, ImGui::GetContentRegionAvail().x * 0.3f);
+    std::vector<std::string> names;
+    for (int i = 0; i < kOnlineServerCount; ++i) names.emplace_back(kOnlineServers[i].label);
+    if (t.server == kOnlineServerCount) names.push_back("Custom (" + t.host + ")");
+    std::vector<const char*> labels;
+    for (const std::string& n : names) labels.push_back(n.c_str());
+    ui::row_label("Server", lw);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    int pick = t.server;
+    if (ui::combo("##server", &pick, labels.data(), static_cast<int>(labels.size())) && pick != t.server && pick < kOnlineServerCount) {
+        t.server = pick;
+        const OnlineServer& v = kOnlineServers[pick];
+        t.host = v.host;
+        toml_write({{"online", "host", quoted(v.host)},
+                    {"online", "scheme", quoted(v.scheme)},
+                    {"online", "verify_tls", tf(v.verify_tls)},
+                    {"online", "require_account", tf(v.require_account)},
+                    {"online", "auth_server", quoted(v.auth_server)}});
+    }
+    ui::tooltip_for_item("Server",
+                         "Where online play goes. From the next start: this run stays on the server it started with. A custom "
+                         "server's host, scheme and certificate check are set in the setup window (Game > Online).");
+    ui::row_label("P2P port", lw);
+    ImGui::SetNextItemWidth(120 * sc);
+    ImGui::InputText("##p2p_port", t.port_buf, sizeof(t.port_buf), ImGuiInputTextFlags_CharsDecimal);
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        const int typed = std::atoi(t.port_buf);
+        if (typed >= 1024 && typed <= 65535 && typed != t.p2p_port) {
+            t.p2p_port = typed;
+            toml_write({{"online", "p2p_port", std::to_string(typed)}});
+        }
+        std::snprintf(t.port_buf, sizeof(t.port_buf), "%d", t.p2p_port);
+    }
+    ui::tooltip_for_item("P2P port",
+                         "The UDP port other players reach this PC on (1024 to 65535; 9307 unless changed). From the next start. "
+                         "The setup window's Connection card tests it.");
+    ImGui::PushStyleColor(ImGuiCol_Text, ui::kTextDim);
+    ImGui::TextUnformatted("Both apply from the next start.");
+    ImGui::PopStyleColor();
+    ui::card_end();
+}
+
+void startup_cards() {
+    toml_read();
+    TomlSettings& t = g_toml;
+    const float w = ImGui::GetContentRegionAvail().x;
+    ui::card_begin("##startup", ImVec2(w, 0), "START-UP");
+    if (ui::toggle_row("Show the setup window at every start", "Or start bbhost with --setup to open it once. From the next start.",
+                       &t.setup_window))
+        toml_write({{"startup", "setup_window", tf(t.setup_window)}});
+    if (ui::toggle_row("Keep the setup window open", "Minimized while the game runs; back when it ends. From the next start.", &t.keep_open))
+        toml_write({{"startup", "setup_keep_open", tf(t.keep_open)}});
+    if (ui::toggle_row("Setup window animations", "Its drifting background, motes and the Play button's shine.", &t.animations))
+        toml_write({{"startup", "setup_animations", tf(t.animations)}});
+    if (ui::toggle_row("Check for updates", "A newer bbhost, from its GitHub releases, as bbhost starts.", &t.check_updates))
+        toml_write({{"update", "check", tf(t.check_updates)}});
+    ui::card_end();
+    ImGui::Dummy(ImVec2(0, 8 * ui::scale()));
+    ui::card_begin("##diagnostics", ImVec2(w, 0), "DIAGNOSTICS");
+    if (ui::toggle_row("Tooling and logging", "Off by default; turn it on when reporting a problem. From the next start.", &t.tooling))
+        toml_write({{"debug", "tooling", tf(t.tooling)}});
+    ui::card_end();
+}
+
 }  // namespace
 
 int host_options_page_count() { return static_cast<int>(pages().size()); }
@@ -2639,16 +2918,19 @@ const char* upscaler_note() {
     const UpscalerCaps caps = upscaler_caps();
     const bool dlss = u == 4;
 #if !defined(_WIN32)
-    // Linux: FSR 3 through bbhost's FidelityFX library, DLSS through the NGX bridge, no FSR 4 (a Windows choice kept
-    // runs FSR 3).
-    if (!dlss && !caps.fsr_loaded) {
+    // Linux: FSR 3 through bbhost's FidelityFX library, DLSS through the NGX bridge; FSR 4 only through AMD's DLLs where
+    // asked for (linux_fsr4, experimental), else a Windows choice kept runs FSR 3.
+    if (!dlss && u == 3 && caps.fsr4) {
+        note = "FSR 4 through AMD's Windows DLLs and bbhost's PE loader: experimental, untested on Linux. FSR 3 is the tested one.";
+    } else if (!dlss && !caps.fsr_loaded) {
         note = "Not running: libbbhost_fidelityfx_vk.so did not load (it belongs beside bbhost, as the packages have it). The game's "
                "own anti-aliasing runs instead.";
     } else if (!dlss && !caps.fsr) {
         note = "FSR 3 is not available here" + (caps.fsr_reason.empty() ? std::string() : " (" + caps.fsr_reason + ")") +
                ": the game's own anti-aliasing runs instead.";
     } else if (!dlss && u == 3) {
-        note = "FSR 4 runs on Windows only: FSR 3 runs here instead.";
+        note = "FSR 4 is not running here (on Linux it is experimental: linux_fsr4 = true under [upscaler] in bbhost.toml, with AMD's "
+               "two FidelityFX DLLs from the Windows package beside bbhost): FSR 3 runs instead.";
     } else if (!dlss) {
         return g_set[kUpscaler].note;
     } else if (!caps.loaded) {
@@ -2702,6 +2984,7 @@ bool row_hidden(int id) {
     if (id == kMotionVectors || id == kCharMotion)
         return shown_index(kUpscaler) == 0 && !reads_on(g_set[kFrameGeneration], shown_index(kFrameGeneration));
     if (id == kStayBorderless) return shown_index(kWindowMode) != 1;  // (Borderless's alone)
+    if (id == kSsrQuality) return !reads_on(g_set[kSsr], shown_index(kSsr));  // (with reflections on)
     return false;
 }
 
@@ -2713,12 +2996,31 @@ bool row_greyed(int id) {
 void host_options_draw_page(int page) {
     if (page < 0 || page >= host_options_page_count()) return;
     const OptionsPage& pg = pages()[static_cast<std::size_t>(page)];
-    ui::card_begin("##rows", ImVec2(ImGui::GetContentRegionAvail().x, 0));
-    bool first = true;
+    // A card a section (Row::Section, its title), begun at the section's first
+    // row shown: a section with every row hidden draws nothing.
+    const char* title = nullptr;
+    bool open = false, first = true;
+    int cards = 0;
     for (int r = pg.first; r < pg.end; ++r) {
+        if (g_rows[r].kind == Row::Section) {
+            if (open) {
+                ui::card_end();
+                ImGui::Dummy(ImVec2(0, 8 * ui::scale()));
+                open = false;
+            }
+            title = g_rows[r].text;
+            continue;
+        }
         if (g_rows[r].kind != Row::Option) continue;
         if (g_setup_page && g_rows[r].setting == kShaders) continue;
         if (row_hidden(g_rows[r].setting)) continue;
+        if (!open) {
+            char id[24];
+            std::snprintf(id, sizeof(id), "##rows%d", cards++);
+            ui::card_begin(id, ImVec2(g_card_w > 0.0f ? g_card_w : ImGui::GetContentRegionAvail().x, 0), title);
+            open = true;
+            first = true;
+        }
         if (!first) row_rule();
         first = false;
         const bool greyed = row_greyed(g_rows[r].setting);
@@ -2730,28 +3032,62 @@ void host_options_draw_page(int page) {
         if (greyed) ImGui::EndDisabled();
         ImGui::Dummy(ImVec2(0, 1 * ui::scale()));
     }
-    ui::card_end();
+    if (open) ui::card_end();
+    // HDR (host/nativeplus.h) ends the PC Settings page, in game and in the
+    // setup window alike (the setup window draws it with Windows' HDR state).
+    if (std::strcmp(pg.name, "PC Settings") == 0 && !g_setup_page) {
+        ImGui::Dummy(ImVec2(0, 8 * ui::scale()));
+        nativeplus::menu_draw();
+    }
     // The pages that end in a card of their own, as the setup window's do.
-    const bool game = std::strcmp(pg.header, "GAME") == 0, settings = std::strcmp(pg.header, "SETTINGS") == 0;
+    // (The setup window's Game page has the account in its own Online card.)
+    const bool game = std::strcmp(pg.header, "GAME") == 0 && !g_setup_page, settings = std::strcmp(pg.header, "SETTINGS") == 0;
     if (game || settings) {
         ImGui::Dummy(ImVec2(0, 8 * ui::scale()));
-        if (game) account_page();
-        else updates_page();
+        if (game) {
+            account_page();
+            ImGui::Dummy(ImVec2(0, 8 * ui::scale()));
+            online_card();
+        } else {
+            updates_page();
+            // The setup window's own Settings page has these (host/launcher.cpp).
+            if (!g_setup_page) {
+                ImGui::Dummy(ImVec2(0, 8 * ui::scale()));
+                startup_cards();
+            }
+        }
     }
 }
 
-void host_options_draw_setup_page(int page) {
+void host_options_draw_setup_settings(const char* const* keys, int n) {
+    g_setup_page = true;
+    bool first = true;
+    for (int i = 0; i < n; ++i) {
+        const int id = setting_id(keys[i]);
+        if (id < 0 || row_hidden(id)) continue;
+        if (!first) row_rule();
+        first = false;
+        setting_row(id);
+        ImGui::Dummy(ImVec2(0, 1 * ui::scale()));
+    }
+    g_setup_page = false;
+}
+
+void host_options_draw_setup_page(int page, float card_w) {
     // Resolution is the Graphics tab's here too (the upscaler's output size
     // and the render size follow it); only the shader form stays the Shaders
     // page's.
     g_setup_page = true;
+    g_card_w = card_w;
     host_options_draw_page(page);
+    g_card_w = 0.0f;
     g_setup_page = false;
 }
 
 #else  // a build without a window: no menu
 
-void host_options_draw_setup_page(int) {}
+void host_options_draw_setup_page(int, float) {}
+void host_options_draw_setup_settings(const char* const*, int) {}
 int host_options_page_count() { return 0; }
 const char* host_options_page_name(int) { return ""; }
 const char* host_options_page_blurb(int) { return ""; }
@@ -2808,12 +3144,6 @@ bool reads_on(const Setting& s, int index) {
     return index != 0;  // anything else: the first value is the "no"
 }
 
-int setting_id(const char* key) {
-    for (int id = 0; key && id < kSettingCount; ++id) {
-        if (std::strcmp(key, g_set[id].key) == 0) return id;
-    }
-    return -1;
-}
 
 }  // namespace
 
@@ -3152,6 +3482,12 @@ int host_options_selftest(const std::string& dir) {
     check(text.find("debug_camera") == std::string::npos, "and the Debug camera's line, a setting that is gone, left out");
     std::printf("options selftest: %s (%s)\n", failed ? "FAILED" : "passed", path.c_str());
     return failed ? 1 : 0;
+}
+
+std::string host_options_dir() {
+    const std::string f = options_path();
+    const std::size_t slash = f.find_last_of("/\\");
+    return slash == std::string::npos ? std::string(".") : f.substr(0, slash);
 }
 
 bool host_steam_deck() {

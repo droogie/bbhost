@@ -173,13 +173,23 @@ void controls_page_draw(bool setup_window) {
             // The controller: its button, or what it is fixed to.
             ImGui::TableSetColumnIndex(3);
             const int pad = host_pad_input_of(a);
-            if (pad >= 0) {
+            if (a == kBindEffects) {
+                // Its own button: the touchpad's right side, Share or a paddle.
+                if (cell("##pad", host_pad_extra_name(host_pad_effects_extra()), pad_choosing == a, cw, true)) {
+                    host_pad_capture_begin(a);
+                    g_page_capture = true;
+                }
+                ui::tooltip_for_item(info.label, "The touchpad's right side, or Share or a back paddle (Xbox Elite, "
+                                                 "Steam Deck): press the one you want. For a controller with none of "
+                                                 "those, the Select settings above open it with Select.");
+            } else if (pad >= 0) {
                 if (cell("##pad", host_pad_input_name(pad), pad_choosing == a, cw, true)) {
                     host_pad_capture_begin(a);
                     g_page_capture = true;
                 }
-                if (a == kBindGestures || a == kBindEffects)
-                    ui::tooltip_for_item(info.label, "Gestures and Personal Effects are the touchpad's two sides: they move together.");
+                if (a == kBindGestures)
+                    ui::tooltip_for_item(info.label, "The touchpad (its left side) - and Select, unless the Select "
+                                                     "settings above give Select to Personal Effects.");
             } else {
                 const char* fixed = pad_fixed(a);
                 cell("##pad", fixed ? fixed : "-", false, cw, false);
@@ -214,6 +224,10 @@ bool controls_capture_event(const SDL_Event& e) {
         }
         if (const int in = host_pad_input_of_event(e); in >= 0) {
             host_pad_capture_input(in);
+            return true;
+        }
+        if (const int x = host_pad_extra_of_event(e); x >= 0) {
+            host_pad_capture_extra(x);
             return true;
         }
         // Nothing of the controller reaches the menu while one is chosen.

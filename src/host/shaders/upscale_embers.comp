@@ -10,11 +10,19 @@
 //   tm(s) - tm(c) <= 0.02: c. Else m = the brightest tm in c's 3x3,
 //   n = smoothstep(0.02, 0.12, tm(s) - m), g = tm(glow) at the nearest render
 //   pixel: mix(c, s, n * clamp(g * 10, 0, 1)).
+// The particles' form (flags.x bit 0; TAA's own is in taa_resolve.comp): the
+// scene before the frame's first particle draw, b, at that render pixel; where
+// the particles added light since (a = luma(max(s - b, 0))) and the picture
+// lost some of it, k = max(k, smoothstep(0, 0.01, tm(s) - tm(c)) *
+// clamp(2a / luma(s), 0, 1)) - Cainhurst's snow, which never writes the glow -
+// with a the light added beyond the mean of the ring two render pixels out, so
+// a fog or a haze drawn after the first particle is not counted.
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(push_constant) uniform Constants {
     uvec4 size;  // x, y: the picture's (output) size; z, w: the scene's (render) size
+    uvec4 flags;  // x: bit 0 the scene before the particles is bound
 };
 
 layout(set = 0, binding = 0) uniform texture2D picture;
@@ -22,6 +30,7 @@ layout(set = 0, binding = 1) uniform texture2D scene;
 layout(set = 0, binding = 2) uniform texture2D glow;
 layout(set = 0, binding = 3) uniform sampler unused;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D dst;
+layout(set = 0, binding = 5) uniform texture2D before_particles;  // the scene's size (flags.x bit 0)
 
 float tm(vec3 x) {
     x = clamp(x, vec3(0.0), vec3(65504.0));
@@ -43,6 +52,26 @@ void main() {
     const vec3 s = mix(mix(at(scene, q0, in_lim).rgb, at(scene, q0 + ivec2(1, 0), in_lim).rgb, f.x),
                        mix(at(scene, q0 + ivec2(0, 1), in_lim).rgb, at(scene, q0 + ivec2(1, 1), in_lim).rgb, f.x), f.y);
     const float ts = tm(s);
+    float k = 0.0;
+    if ((flags.x & 1u) != 0u) {
+        const float lost = smoothstep(0.0, 0.01, ts - tm(c.rgb));
+        if (lost > 0.0) {
+            const ivec2 g = clamp(ivec2((vec2(p) + 0.5) * vec2(size.zw) / vec2(size.xy)), ivec2(0), in_lim);
+            const vec3 sn = max(at(scene, g, in_lim).rgb, vec3(0.0));
+            const vec3 L = vec3(0.2126, 0.7152, 0.0722);
+            const float added = dot(max(sn - max(at(before_particles, g, in_lim).rgb, vec3(0.0)), vec3(0.0)), L);
+            // Only what this render pixel gained beyond the ring two pixels
+            // out (taa_resolve.comp's step 5): a fleck stands out of it, a fog
+            // or a haze adds about as much everywhere.
+            float ring = 0.0;
+            for (int k8 = 0; k8 < 8; ++k8) {
+                const ivec2 o = ivec2(k8 < 3 ? -2 : k8 < 5 ? 0 : 2, k8 == 0 || k8 == 3 || k8 == 5 ? -2 : k8 == 2 || k8 == 4 || k8 == 7 ? 2 : 0);
+                const vec3 sq = max(at(scene, g + o, in_lim).rgb, vec3(0.0));
+                ring += dot(max(sq - max(at(before_particles, g + o, in_lim).rgb, vec3(0.0)), vec3(0.0)), L);
+            }
+            k = lost * clamp(2.0 * max(added - ring / 8.0, 0.0) / max(dot(sn, L), 0.0001), 0.0, 1.0);
+        }
+    }
     if (ts - tm(c.rgb) > 0.02) {
         float m = 0.0;
         for (int y = -1; y <= 1; ++y)
@@ -50,9 +79,9 @@ void main() {
         const float n = smoothstep(0.02, 0.12, ts - m);
         if (n > 0.0) {
             const ivec2 g = clamp(ivec2((vec2(p) + 0.5) * vec2(size.zw) / vec2(size.xy)), ivec2(0), in_lim);
-            const float k = n * clamp(tm(at(glow, g, in_lim).rgb) * 10.0, 0.0, 1.0);
-            c.rgb = mix(c.rgb, max(s, vec3(0.0)), k);
+            k = max(k, n * clamp(tm(at(glow, g, in_lim).rgb) * 10.0, 0.0, 1.0));
         }
     }
+    if (k > 0.0) c.rgb = mix(c.rgb, max(s, vec3(0.0)), k);
     imageStore(dst, p, c);
 }

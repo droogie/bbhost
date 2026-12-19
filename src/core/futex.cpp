@@ -1,4 +1,5 @@
 #include "core/futex.h"
+#include "core/profile.h"
 #include "core/portable.h"
 #include "log.h"
 
@@ -106,6 +107,7 @@ HostFutexCounts host_futex_counts() {
 
 bool host_futex_wait(std::atomic<std::uint32_t>* word, std::uint32_t expected, const HostDeadline* deadline) {
     if (word->load(std::memory_order_acquire) != expected) return true;
+    BB_ZONE("wait: futex");
     g_sleeps.fetch_add(1, std::memory_order_relaxed);
     if (!native_on()) {
         const bool in_time = parked_wait(word, expected, deadline);
@@ -174,6 +176,7 @@ void host_futex_wake_one(std::atomic<std::uint32_t>* word) {
 }
 
 void host_futex_wait64(std::atomic<std::uint64_t>* word, std::uint64_t expected) {
+    BB_ZONE("wait: futex");
 #if defined(_WIN32)
     WaitOnAddress(reinterpret_cast<volatile VOID*>(word), &expected, sizeof(expected), INFINITE);
 #else

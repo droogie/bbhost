@@ -53,8 +53,13 @@ void host_gpu_flush() {
     g_completed = ++g_serial;
 }
 std::uint64_t host_gpu_completed_submits_seen() { return trailing(); }
+std::uint64_t host_gpu_submissions_completed() { return g_completed; }  // the GPU's timeline: never behind
+// Labels written by the GPU (BBHOST_LABEL_LANDING=0, Windows): no count raised before they land, only the
+// timeline itself knows a submission is done when GX reads its label.
+bool g_gpu_labels = false;
 namespace label_landing {
-std::uint64_t landing() { return g_completed; }
+bool on() { return !g_gpu_labels; }
+std::uint64_t landing() { return g_gpu_labels ? trailing() : g_completed; }
 std::uint64_t landed() { return trailing(); }
 }  // namespace label_landing
 // Copy-backs from the heap (stage 1d.2a): its mode, which keeps the records for the holds with the bindings off.
@@ -262,6 +267,22 @@ int check_all(bool say) {
                         "no violation found\n",
                         static_cast<unsigned long long>(seed), r.handouts, r.bindings, r.in_place);
     }
+    // Clean, with the labels written by the GPU (Windows): every count bbhost raises trails by up to three
+    // submissions; GX reuses a range once the GPU has written its label, which only the timeline knows of.
+    for (std::uint64_t seed = 6; seed <= 7; ++seed) {
+        g_lag = 3;
+        g_gpu_labels = true;
+        const Result r = run(Arena::kInPlace, 60000, 0.0, 0.0, seed);
+        g_lag = 0;
+        g_gpu_labels = false;
+        const auto c = gxvk::arena_test_counts();
+        if (c.violations_order || c.violations_bytes) fail("a violation found where the GPU wrote the labels and the counts trailed", 0);
+        if (!c.in_place) fail("in place stopped where the GPU wrote the labels and the counts trailed", 0);
+        if (say)
+            std::printf("  clean run %llu, the labels the GPU's, every count three submissions behind: %ld hand-outs, %ld bindings (%ld in place), "
+                        "no violation found\n",
+                        static_cast<unsigned long long>(seed), r.handouts, r.bindings, r.in_place);
+    }
     // Early reuse: the first found at the hand-out that made it, and nothing before; then the arena stops.
     long made = 0, stopped = 0;
     for (std::uint64_t seed = 11; seed <= 16; ++seed) {
@@ -414,9 +435,10 @@ int main() {
                                            "the landing's count taken once the labels are in memory, not before",
                                            "a copy-back's source past its hand-out held", "a copy-back's source held without its stamp",
                                            "a copy-back's source no hand-out holds held", "a hand-out over a held source not waiting",
-                                           "the count of done submissions not read again after the wait", "the waits not limited"};
+                                           "the count of done submissions not read again after the wait", "the waits not limited",
+                                           "a hand-out that looks early not checked against the GPU's timeline"};
     int missed = 0;
-    for (int m = 1; m <= 13; ++m) {
+    for (int m = 1; m <= 14; ++m) {
         g_arena_mutant = m;
         g_quiet = true;
         const int bad = check_all(false);

@@ -10,6 +10,7 @@
 #include "core/thunk.h"
 #include "engine/addr.h"
 #include "engine/camera.h"
+#include "host/nativeplus.h"
 #include "engine/fmod_probe.h"
 #include "engine/fmod_ring.h"
 #include "engine/sf_text_layout.h"
@@ -19,6 +20,7 @@
 #include "engine/loading.h"
 #include "engine/menu_memory.h"
 #include "engine/sf_heap_probe.h"
+#include "engine/shadow_cadence.h"
 #include "hle/modules.h"
 #include "host/options.h"
 #include "host/plugins.h"
@@ -543,6 +545,27 @@ void graphics_ssr_live_in() {
     const float fade = -10000.0f;
     std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(gm + kSsrFadeToViewer)), &fade, sizeof(fade));
     host_log("graphics: screen space reflections' fade to viewer %g in the graphics manager", static_cast<double>(fade));
+}
+
+// The SSR parameter block (made at 0x269a580 by the graphics manager's
+// constructor, 0x12a8cc0: +0x20 0.0002, +0x24 2.0, +0x28 5000.0, +0x2c the
+// step scale 1.0) at the manager's +0x6080, read each frame (step 0.0 written
+// here: 86 fps -> 62, so the pass reads it live). A test aid only (the
+// `ssrparam` request, hle/video.cpp); written only when its +0x28 reads 5000.
+constexpr std::size_t kSsrParams = 0x6080, kSsrParamFar = 0x28, kSsrParamStep = 0x2c;
+
+void graphics_ssr_param(std::size_t off, float v) {
+    std::uint64_t gm = 0, block = 0;
+    if (g_velocity_slide)
+        std::memcpy(&gm, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(g_velocity_slide + (kGraphicsManagerOfBlur - kPreferredGuestSlide))), 8);
+    if (gm) std::memcpy(&block, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(gm + kSsrParams)), 8);
+    if (!block || off > 0x2c) return;
+    float far_v = 0.0f, was = 0.0f;
+    std::memcpy(&far_v, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(block + kSsrParamFar)), 4);
+    if (far_v != 5000.0f && off != kSsrParamFar) return;
+    std::memcpy(&was, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(block + off)), 4);
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(block + off)), &v, 4);
+    host_log("graphics: ssr parameter +0x%zx %g (was %g)", off, static_cast<double>(v), static_cast<double>(was));
 }
 
 namespace {
@@ -1274,9 +1297,13 @@ GUEST_ABI std::int64_t yebis_record_hook(std::uint64_t, const std::uint64_t* sav
     const auto* yebis = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(saved[5]));
     if (yebis) log_dof_table(yebis);
     if (!g_post_block || !yebis || yebis[kYebisHeld]) return 0;
-    const float bloom = g_bloom.load(std::memory_order_relaxed);
+    // Native+ HDR (host/nativeplus.h) grades the picture itself - its Bloom, Saturation and the
+    // rest in its HDR page: the game's own are left as the area sets them, as Lantern Native+
+    // leaves the game's PC colour settings.
+    const bool native_plus = nativeplus::on();
+    const float bloom = native_plus ? 1.0f : g_bloom.load(std::memory_order_relaxed);
     const bool vignette = g_vignette.load(std::memory_order_relaxed);
-    const float saturation = g_saturation.load(std::memory_order_relaxed);
+    const float saturation = native_plus ? 1.0f : g_saturation.load(std::memory_order_relaxed);
     if (saturation != 1.0f) {
         float s = 0;
         std::memcpy(&s, g_post_block + kSaturation, 4);
@@ -2425,6 +2452,8 @@ bool engine_site_hook(ElfImage* image, std::uint64_t at, const std::uint8_t* byt
     return install_prologue_hook(image, at, bytes, n, host, id, nullptr, 0, false, true);
 }
 
+void* engine_exec_page_near(std::uint64_t at) { return alloc_exec_near(at); }
+
 bool engine_call_site_hook(ElfImage* image, std::uint64_t at, std::uint64_t target, void* host) {
     return install_jump_hook(image, at, target, host);
 }
@@ -2534,4 +2563,5 @@ void graphics_patch_install(ElfImage* image) {
     sf_heap_probe_install(image);
     probe_patch(image);
     live_install(image);
+    shadow_cadence_install(image);
 }

@@ -1,4 +1,5 @@
 #!/bin/bash
+export BBHOST_TOOLING="${BBHOST_TOOLING:-1}"  # the log and reports these runs read (off by default since v0.2.38)
 # A perf pass on this Windows machine: the game loads a save and stands in the
 # world, headless at the 60 fps cap, while tools/win/perfmon.ps1 samples the
 # process's GPU engines and memory the way Task Manager counts them; then a
@@ -18,6 +19,8 @@
 # switches, ...); PERF_ETW=<seconds>: a WPR CPU trace that long, from PERF_ETW_AT
 # (70) seconds into the run (tools/etw: one UAC prompt), reported into
 # build/perf/NAME.etw.txt by thread, module and function.
+# PERF_MUTE (1): the game silent (BBHOST_MUTE; a PERF_PLAY session keeps its
+# sound); 0 to hear it.
 # PERF_GAMEPAD (1): a controller drives the game too (0: BBHOST_NO_GAMEPAD, for
 # a run nothing should touch); PERF_DEBUG_MENU (1): the Debug Menu plugin is on
 # (its DLL must be in the exe's plugins/: tools/win_build_msys2.sh builds the
@@ -64,7 +67,7 @@ out=build/perf
 mkdir -p "$out/data" "$out/cfg"
 rm -rf "$out/data/saves"
 cp -r "$saves" "$out/data/saves"
-wm=""; [ -n "${PERF_FULLSCREEN:-}" ] && wm='window_mode = "Borderless"'
+wm=""; [ -n "${PERF_FULLSCREEN:-}" ] && [ "${PERF_FULLSCREEN}" != 0 ] && wm='window_mode = "Borderless"'
 cat > "$out/cfg/bbhost.toml" <<TOML
 [paths]
 app0 = "$app0"
@@ -125,7 +128,7 @@ fi
 nogamepad=1; [ "${PERF_GAMEPAD:-1}" = 1 ] && nogamepad=0
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/win/perfmon.ps1 -Name bbhost -Seconds "$secs" -Out "$root/$out/$NAME.perfmon" > /dev/null 2>&1 &
 mon=$!
-if [ -n "${PERF_FULLSCREEN:-}" ]; then
+if [ -n "${PERF_FULLSCREEN:-}" ] && [ "${PERF_FULLSCREEN}" != 0 ]; then
     PERF_HEADLESS=0
     [ "${PERF_PLAY:-0}" = 1 ] || { powershell -NoProfile -ExecutionPolicy Bypass -File tools/win/keep_focus.ps1 -Name bbhost -Seconds "$((secs + 60))" > /dev/null 2>&1 & }
 fi
@@ -139,6 +142,7 @@ uncap=()
 [ "${PERF_UNCAPPED:-1}" = 1 ] && uncap=(BBHOST_UNCAP=1 BBHOST_BENCH_UNCAPPED=1)
 env BBHOST_CONFIG_DIR="$root/$out/cfg" BBHOST_SETUP_WINDOW=0 BBHOST_NO_GAMEPAD=$nogamepad BBHOST_SKIP_INTRO=1 \
     BBHOST_HEADLESS=${PERF_HEADLESS:-1} BBHOST_FRAME_STATS=1 $([ "${PERF_PLAY:-0}" = 1 ] || echo BBHOST_GAME_FPS=60) \
+    $([ "${PERF_PLAY:-0}" = 1 ] || echo BBHOST_MUTE=${PERF_MUTE:-1}) \
     BBHOST_EXIT_SECONDS=$secs BBHOST_AUTOPRESS="$taps" "${uncap[@]}" "${play[@]}" "${reqs[@]}" "$@" \
     timeout $((secs + 120)) "$exe" --config "$root/$out/cfg/bbhost.toml" > "$out/$NAME.log" 2>&1
 echo "exit $?" >> "$out/$NAME.log"

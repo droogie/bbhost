@@ -4,6 +4,7 @@
 #include "core/config.h"
 #include "hle/fs.h"
 #include "host/gpu.h"
+#include "host/nativeplus.h"
 #include "host/options.h"
 #include "host/translation_cache.h"
 #include "log.h"
@@ -79,6 +80,17 @@ bool shader_compile_take_flag(int& argc, char** argv) {
             found = true;
             const std::string id = argv[i] + 18;
             if (!id.empty() && id.size() <= 32 && id.find_first_not_of("0123456789abcdef") == std::string::npos) g_run = id;
+            continue;
+        }
+        // --compile-bindless=0|1 (the setup window's second pass, ShaderCompileJob): this child's descriptor mode,
+        // in its own environment only - the game the window starts never sees it.
+        if (std::strncmp(argv[i], "--compile-bindless=", 19) == 0) {
+            const char* v = argv[i][19] == '0' ? "0" : "1";
+#if defined(_WIN32)
+            _putenv_s("BBHOST_BINDLESS", v);
+#else
+            setenv("BBHOST_BINDLESS", v, 1);
+#endif
             continue;
         }
         argv[out++] = argv[i];
@@ -256,12 +268,63 @@ int shader_compile_session() {
 
 // ---- The setup window's side ------------------------------------------------------
 
+namespace {
+// The setup window's GPU list is the first Vulkan instance of a start through
+// it, made before gpu.cpp's layer rules (Overlays, video.obs_capture) are
+// decided, so every implicit layer the PC has installed loaded into it - and
+// OBS's graphics-hook64.dll stayed in the process after the instance went,
+// into the game (a device loss on Kyo's Radeon 8060S, 2026-12-18, OBS not
+// running). The list keeps them all out: the loader's own switch (Vulkan
+// loader 1.3.234+) and the manifests' switches, put back as they were once
+// the instance is made, so the game's instance is decided as before.
+class NoImplicitLayers {
+public:
+    NoImplicitLayers() {
+        for (std::size_t i = 0; i < kVars; ++i) {
+            const char* v = std::getenv(kNames[i][0]);
+            had_[i] = v != nullptr;
+            if (v) old_[i] = v;
+            set(kNames[i][0], kNames[i][1]);
+        }
+    }
+    ~NoImplicitLayers() {
+        for (std::size_t i = 0; i < kVars; ++i) set(kNames[i][0], had_[i] ? old_[i].c_str() : nullptr);
+    }
+    NoImplicitLayers(const NoImplicitLayers&) = delete;
+    NoImplicitLayers& operator=(const NoImplicitLayers&) = delete;
+
+private:
+    static constexpr std::size_t kVars = 6;
+    static constexpr const char* kNames[kVars][2] = {
+        {"VK_LOADER_LAYERS_DISABLE", "~implicit~"},
+        {"DISABLE_VULKAN_OBS_CAPTURE", "1"},
+        {"DISABLE_RTSS_LAYER", "1"},
+        {"DISABLE_VK_LAYER_reshade_1", "1"},
+        {"DISABLE_VK_LAYER_VALVE_steam_overlay_1", "1"},
+        {"DISABLE_VK_LAYER_VALVE_steam_fossilize_1", "1"},
+    };
+    static void set(const char* name, const char* value) {
+#if defined(_WIN32)
+        _putenv_s(name, value ? value : "");
+#else
+        if (value) setenv(name, value, 1);
+        else unsetenv(name);
+#endif
+    }
+    bool had_[kVars] = {};
+    std::string old_[kVars];
+};
+}  // namespace
+
 std::vector<std::string> shader_vulkan_devices() {
     std::vector<std::string> out;
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "bbhost launcher", 1, nullptr, 0, VK_API_VERSION_1_1};
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, 0, nullptr};
     VkInstance inst = VK_NULL_HANDLE;
-    if (vkCreateInstance(&ci, nullptr, &inst) != VK_SUCCESS) return out;
+    {
+        const NoImplicitLayers no_layers;
+        if (vkCreateInstance(&ci, nullptr, &inst) != VK_SUCCESS) return out;
+    }
     std::uint32_t n = 0;
     vkEnumeratePhysicalDevices(inst, &n, nullptr);
     std::vector<VkPhysicalDevice> devs(n);
@@ -317,7 +380,7 @@ ShaderCacheState shader_cache_state(const std::string& data, const std::vector<s
     return s;
 }
 
-void* host_start_again(const char* flag, bool pipe_stdio, std::string& error) {
+void* host_start_again(const char* flag, bool pipe_stdio, std::string& error, const char* extra) {
     // This executable again, by its own path.
     std::string name = g_exe_name;
 #if defined(_WIN32)
@@ -328,6 +391,7 @@ void* host_start_again(const char* flag, bool pipe_stdio, std::string& error) {
 #endif
     const std::string exe = config_exe_dir() + "/" + name;
     std::vector<std::string> args{exe, flag};
+    if (extra && *extra) args.push_back(extra);
     args.insert(args.end(), g_args.begin(), g_args.end());
     std::vector<const char*> argv;
     for (const std::string& a : args) argv.push_back(a.c_str());
@@ -360,7 +424,21 @@ bool ShaderCompileJob::start(const std::string& data, std::string& error) {
         run_ = id;
     }
     record_ = data_dir(data) + "/shader-compile.txt";
-    auto* p = static_cast<SDL_Process*>(host_start_again(("--compile-shaders=" + run_).c_str(), true, error));
+    // Both descriptor modes (render: bindless by default, a set per draw under Native+ HDR - gpu: bindless_wanted):
+    // their translations and pipelines differ, and a player who turns HDR on later starts in the other. The mode
+    // these settings play in first, so a cancel after it leaves the one they play compiled.
+    passes_.clear();
+    label_.clear();
+    cancel_asked_ = false;
+    if (const char* e = std::getenv("BBHOST_BINDLESS"); e && (e[0] == '0' || e[0] == '1')) {
+        passes_.push_back("");
+    } else {
+        const bool hdr = nativeplus::wanted();
+        passes_.push_back(hdr ? "--compile-bindless=0" : "--compile-bindless=1");
+        passes_.push_back(hdr ? "--compile-bindless=1" : "--compile-bindless=0");
+        label_ = "1 of 2: ";
+    }
+    auto* p = static_cast<SDL_Process*>(host_start_again(("--compile-shaders=" + run_).c_str(), true, error, passes_[0].c_str()));
     if (!p) {
         std::lock_guard<std::mutex> lk(mu_);
         v_ = View{};
@@ -381,15 +459,17 @@ bool ShaderCompileJob::start(const std::string& data, std::string& error) {
 }
 
 void ShaderCompileJob::cancel() {
-    if (!proc_ || !running()) return;
+    if (!running()) return;
+    std::lock_guard<std::mutex> plk(mu_);
+    if (!proc_) return;
     SDL_IOStream* in = SDL_GetProcessInput(static_cast<SDL_Process*>(proc_));
     if (in) {
         static const char kCancel[] = "cancel\n";
         SDL_WriteIO(in, kCancel, sizeof(kCancel) - 1);
         SDL_FlushIO(in);
     }
-    std::lock_guard<std::mutex> lk(mu_);
     v_.phase = "cancelling (writing what is done)";
+    cancel_asked_ = true;
 }
 
 bool ShaderCompileJob::running() const {
@@ -438,14 +518,53 @@ struct SdlCompileStream final : ShaderCompileStream {
 }  // namespace
 
 void ShaderCompileJob::reader() {
+    for (std::size_t k = 0; k < passes_.size(); ++k) {
+        const bool more = k + 1 < passes_.size();
+        read_one(more);
+        if (!more) break;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!v_.running || cancel_asked_) {  // cancelled, failed or ended early: no second pass
+                if (v_.running) {
+                    v_.running = false;
+                    v_.cancelled = true;
+                    v_.phase = "cancelled";
+                }
+                break;
+            }
+        }
+        std::string err;
+        auto* p = static_cast<SDL_Process*>(host_start_again(("--compile-shaders=" + run_).c_str(), true, err, passes_[k + 1].c_str()));
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!p) {
+            host_log("setup: compile-shaders: the second pass (the other descriptor mode) could not start: %s", err.c_str());
+            v_.running = false;
+            v_.finished = true;  // the first pass's caches are written: the mode these settings play in
+            break;
+        }
+        SDL_DestroyProcess(static_cast<SDL_Process*>(proc_));
+        proc_ = p;
+        label_ = "2 of 2 (for HDR): ";
+        if (passes_[k + 1] == "--compile-bindless=1") label_ = "2 of 2 (without HDR): ";
+        v_.phase = label_ + "starting";
+        host_log("setup: compile-shaders: the second pass, %s", passes_[k + 1].c_str());
+    }
+}
+
+void ShaderCompileJob::read_one(bool more) {
     SdlCompileStream s;
-    s.proc = static_cast<SDL_Process*>(proc_);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        s.proc = static_cast<SDL_Process*>(proc_);
+    }
     s.out = SDL_GetProcessOutput(s.proc);
     const int code = shader_compile_read(
         s,
         [this](const std::string& line) {
             std::lock_guard<std::mutex> lk(mu_);
+            const std::string was = v_.phase;
             shader_compile_take_line(v_, line);
+            if (!label_.empty() && v_.phase != was && v_.phase.rfind(label_, 0) != 0) v_.phase = label_ + v_.phase;
         },
         [&s](ShaderCompileStream::Status st) {
             host_log("setup: compile-shaders: the child's output %s while it runs%s%s; read on until it exits",
@@ -469,7 +588,13 @@ void ShaderCompileJob::reader() {
         }
     }
     std::lock_guard<std::mutex> lk(mu_);
-    if (shader_compile_finish(v_, code, record, run_))
+    const bool from_record = shader_compile_finish(v_, code, record, run_);
+    // A clean end with a pass to follow: still running for the window, which shows the second pass next.
+    if (more && v_.finished && !v_.cancelled && v_.error.empty() && !v_.failed_to_run) {
+        v_.running = true;
+        v_.finished = false;
+    }
+    if (from_record)
         host_log("setup: compile-shaders: its last line did not reach this window; the result (%s) is its record's: %s, run %s",
                  v_.finished ? "done" : "cancelled", record_.c_str(), run_.c_str());
     else if (need_record && (code == 0 || code == 1))

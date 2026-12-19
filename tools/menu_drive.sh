@@ -1,4 +1,5 @@
 #!/bin/bash
+export BBHOST_TOOLING="${BBHOST_TOOLING:-1}"  # the log and reports these runs read (off by default since v0.2.38)
 # Run the game on a virtual display and drive its menus with the mouse.
 #
 #   tools/menu_drive.sh [steps...]      (see tools/menu_drive.py for the steps)

@@ -51,6 +51,35 @@ enum class HostThreadClass {
 };
 void host_thread_set_class(HostThreadClass c, const char* who);
 
+// Where a thread runs (Windows; a no-op on Linux): on a CPU with cores to
+// spare the threads busy all of a frame get a core of their own and every
+// other thread of the process is kept off those cores (core/thread_plan.h has
+// the rule and why). Called by the thread itself as it starts; `index`: which
+// run-commit worker. A role without a core of its own in this machine's plan
+// runs on its side's pool, or wherever the scheduler puts it. Windows CPU sets:
+// the scheduler keeps a thread to its set, and an affinity the user sets on
+// the process still rules over both. BBHOST_THREAD_PIN=0: nothing is placed.
+enum class HostThreadRole {
+    CommandProcessor,  // bb-cp0
+    Recorder,          // bb-record
+    RunWorker,         // bb-run0..2
+    GameMain,          // the game's main loop
+    GameRender,        // GXRenderThread
+    GpuFeed,           // the other threads that feed the GPU: submission, presenter, labels, the draw pool
+    Game,              // the game's other threads
+};
+void host_thread_place(HostThreadRole role, const char* who, int index = 0);
+// Once it is known that no run is ever forked here (the run commit off, given
+// way, or refused for this configuration - GX's upload heap bound in place,
+// the default): the run workers' cores, if the plan gave them any, go back to
+// the other GPU-feeding threads and the shared pool, and the threads already
+// placed on the pool are placed again. `why` ends the log line. Once; later
+// calls do nothing.
+void host_thread_drop_run_workers(const char* why);
+// Once, at the start of main() after host_timing_init: the plan made and
+// logged, and the process's default processors set, before any thread starts.
+void host_thread_placement_init();
+
 // A call counter for entries many guest threads hit at once, raw (no thunk,
 // no host thread-locals): sixteen cache lines, one picked by the caller's
 // stack address (each thread has its own stack), so two threads rarely bump

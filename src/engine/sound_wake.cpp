@@ -24,6 +24,12 @@ namespace {
 // eax (the pass's milliseconds); jbe past the call.
 constexpr std::uint64_t kSleepCall = 0x2c0137d;
 constexpr std::uint64_t kUsleep = 0x248bac0;  // sceKernelUsleep for an argument above 0
+// The built-in Performance patch points that call at a cave of its own (engine/performance_v3_sites.inc s158, s159:
+// the sleep capped at 16000 us, then sceKernelUsleep): the call's target then, and the longest our wait lasts too.
+// The hook used to ask for kUsleep alone and was refused with the patch in - the default - so the sound thread took
+// the frame cap's period instead (1041 us at a 960 cap: a thousand passes a second for 115 frames).
+constexpr std::uint64_t kUsleepCapped = 0x2c012cc;
+constexpr std::int32_t kCappedWaitUs = 16000;
 constexpr std::uint64_t kSleepSetup = 0x2c01373;
 constexpr std::uint8_t kSleepSetupBytes[] = {0x8b, 0xbb, 0xd4, 0x08, 0x00, 0x00, 0x29, 0xc7, 0x76, 0x05};
 // The longest a wait lasts whatever the game asks: its 33333 us, with room.
@@ -31,6 +37,7 @@ constexpr std::int32_t kLongestWaitUs = 100000;
 
 enum Mode : int { kOff, kCensus, kWake };
 std::atomic<int> g_mode{kOff};
+std::int32_t g_longest_us = kLongestWaitUs;  // set as the hook is placed
 
 std::mutex g_mu;
 std::condition_variable g_cv;
@@ -79,7 +86,7 @@ GUEST_ABI std::int64_t sleep_hook(std::uint64_t, const std::uint64_t* saved) {
     // No frame begun since this pass began: wait for one, or for the game's
     // own sleep. One begun meanwhile: the next pass goes at once.
     if (g_frames == g_seen) {
-        const auto us = std::clamp<std::int32_t>(asked, 0, kLongestWaitUs);
+        const auto us = std::clamp<std::int32_t>(asked, 0, g_longest_us);
         if (!g_cv.wait_for(lock, std::chrono::microseconds(us), [] { return g_frames != g_seen; }))
             g_timeouts.fetch_add(1, std::memory_order_relaxed);
     }
@@ -101,8 +108,13 @@ bool place(ElfImage* image, int mode) {
                  static_cast<unsigned long long>(kSleepSetup));
         return false;
     }
+    // The call's target as it stands: the game's, or the Performance patch's cave.
+    std::int32_t rel = 0;
+    std::memcpy(&rel, static_cast<const std::uint8_t*>(guest_ptr(image->mem, s + kSleepCall)) + 1, 4);
+    const bool capped = s + kSleepCall + 5 + static_cast<std::int64_t>(rel) == s + kUsleepCapped;
+    g_longest_us = capped ? kCappedWaitUs : kLongestWaitUs;
     g_mode.store(mode, std::memory_order_relaxed);
-    if (!engine_call_site_hook(image, s + kSleepCall, s + kUsleep, reinterpret_cast<void*>(&sleep_hook))) {
+    if (!engine_call_site_hook(image, s + kSleepCall, s + (capped ? kUsleepCapped : kUsleep), reinterpret_cast<void*>(&sleep_hook))) {
         g_mode.store(kOff, std::memory_order_relaxed);
         host_log("sound: the sound thread's sleep (0x%llx) could not be hooked; its passes keep their own period",
                  static_cast<unsigned long long>(kSleepCall));

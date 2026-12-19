@@ -24,9 +24,9 @@
 // too: its records are dropped, and it records no more hand-outs and looks up
 // no more bindings, so the run costs what today's path costs.
 //
-// BBHOST_GXVK_ARENA=1 binds in place; =compare keeps today's path and checks
-// every binding of the heap as 1 would bind it (the records and the bytes,
-// every one). Off (0, the default) nothing here runs.
+// BBHOST_GXVK_ARENA=1 (the default since v0.2.38) binds in place; =compare
+// keeps the old path and checks every binding of the heap as 1 would bind it
+// (the records and the bytes, every one). =0: the old path, nothing here runs.
 #include "host/gxvk.h"
 
 #include "host/gpu.h"
@@ -41,6 +41,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -63,9 +64,9 @@ Arena g_mode = Arena::kOff;  // tests/gxvk_arena_test.cpp sets it (arena_test_re
 #else
 const Arena g_mode = [] {
     const char* e = std::getenv("BBHOST_GXVK_ARENA");
-    if (!e || !*e) return Arena::kOff;
+    if (!e || !*e) return Arena::kInPlace;  // the default since v0.2.38
     if (std::strcmp(e, "compare") == 0) return Arena::kCompare;
-    return e[0] == '1' ? Arena::kInPlace : Arena::kOff;  // (2 is gone: arena_region says so)
+    return e[0] == '0' ? Arena::kOff : Arena::kInPlace;  // (2 is gone: arena_region says so)
 }();
 #endif
 
@@ -177,6 +178,29 @@ bool proof_wanted() { return g_mode != Arena::kOff || heap_copy_wanted() || g_ch
 // reads its release label, which can be before landed() counts the submission.
 std::uint64_t done_submissions() {
     return std::max<std::uint64_t>(MUTANT(7) ? label_landing::landed() : label_landing::landing(), host_gpu_completed_submits_seen());
+}
+
+// A hand-out over a record that looks still in flight, by the counts above: the GPU's own timeline read, and read
+// again for a short while. Where the GPU writes the labels (BBHOST_LABEL_LANDING=0, Windows' default) GX reads a
+// block's release label the moment the GPU has written it - before bbhost has looked at the timeline (the seen
+// count stays behind until it does) and a moment before the timeline's value itself moves, the label being written
+// inside the submission it ends. (Where the host writes them, the landing's count is raised before they land: no
+// need.) Waiting here is safe in any case: the new owner has written nothing yet, and once
+// the submission has run, nothing still reads what it overwrites. Past the wait, it is the violation it looks like.
+constexpr std::int64_t kCatchUpUs = 5000;
+std::atomic<std::uint64_t> g_catch_ups{0}, g_catch_up_waits{0};  // hand-outs the timeline answered; of them, those that waited
+std::uint64_t catch_up(std::uint64_t need, std::uint64_t done) {
+    if (MUTANT(14) || label_landing::on()) return done;
+    g_catch_ups.fetch_add(1, std::memory_order_relaxed);
+    done = std::max(done, host_gpu_submissions_completed());
+    if (done >= need) return done;
+    g_catch_up_waits.fetch_add(1, std::memory_order_relaxed);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(kCatchUpUs);
+    while (done < need && std::chrono::steady_clock::now() < until) {
+        std::this_thread::yield();
+        done = std::max(done, host_gpu_submissions_completed());
+    }
+    return done;
 }
 
 std::uint64_t hash_of(std::uint64_t va, std::uint64_t bytes) {
@@ -389,6 +413,19 @@ bool arena_heap(std::uint64_t* lo, std::uint64_t* hi) {
 }
 
 // Whether a live record over [start, end) holds a copy-back's source whose stamp `done` has not reached (under g_mu).
+// The newest stamp among the live records over [start, end) (0: none).
+std::uint64_t newest_over_locked(std::uint64_t start, std::uint64_t end) {
+    std::uint64_t p0, p1, newest = 0;
+    page_range(start, end, p0, p1);
+    for (std::uint64_t p = p0; p <= p1; ++p) {
+        for (const std::uint32_t r : g_pages[p]) {
+            const Record& rec = g_records[r];
+            if (rec.live && rec.end > start && rec.start < end) newest = std::max(newest, rec.stamp);
+        }
+    }
+    return newest;
+}
+
 bool held_pending_locked(std::uint64_t start, std::uint64_t end, std::uint64_t done) {
     if (g_released) return false;
     std::uint64_t p0, p1;
@@ -452,6 +489,14 @@ void arena_handout(std::uint64_t pool, std::uint64_t node, bool top) {
         if (in_minute >= kHoldWaitsMax && !MUTANT(13))
             violation("the hand-outs' waits for held copy-backs' sources reached their limit for a minute", start, end - start, 0, done);
         lk.lock();
+    }
+    if (!g_released) {
+        const std::uint64_t need = newest_over_locked(start, end);
+        if (need > done) {  // looks early by the counts: what the GPU's timeline says (catch_up)
+            lk.unlock();
+            done = catch_up(need, done);
+            lk.lock();
+        }
     }
     if (g_released) {  // the proof failed while this hand-out came in
         g_unrecorded.fetch_add(1, std::memory_order_relaxed);
@@ -714,6 +759,8 @@ void arena_test_reset(Arena mode) {
     g_hold_bytes.store(0);
     for (auto& a : g_hold_fell) a.store(0);
     g_hold_waits.store(0);
+    g_catch_ups.store(0);
+    g_catch_up_waits.store(0);
     g_wait_minute.store(0);
     g_waits_in_minute.store(0);
 }
@@ -813,9 +860,9 @@ void arena_report() {
                       v(g_unrecorded), v(g_fell[kWhyProofOff]));
     host_log("gxvk arena: the release proof: %llu hand-outs recorded (%llu from the pool's top end, %llu outside the heap), %llu alive at most; "
              "%llu handed out again before their binding's submission completed; bytes checked %llu (%llu skipped: handed out again first, or "
-             "the ring full), %llu changed under a queued draw%s",
+             "the ring full), %llu changed under a queued draw; %llu hand-outs the GPU's timeline answered (%llu waited for it)%s",
              v(g_handouts), v(g_handouts_top), v(g_outside), static_cast<ull>(live_max), v(g_violations_order), v(g_samples_checked),
-             v(g_samples_skipped), v(g_violations_bytes), after);
+             v(g_samples_skipped), v(g_violations_bytes), v(g_catch_ups), v(g_catch_up_waits), after);
     static const char* const kNoteName[kArenaNotes] = {"constant-buffer snapshots", "vertex snapshots", "GPU writes pending",
                                                        "descriptor-table reads"};
     std::string notes;

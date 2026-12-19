@@ -94,10 +94,14 @@ source's absolute path (about 40% of them), so a profile used from another
 checkout would miss those. `tools/pgo_store.sh <profdata> <tree it was built
 from>` stores a new one; `tools/pgo_use.sh <out.profdata> [tree]` makes the
 `.profdata` for a tree. Record it again before a release (an instrumented
-build from a clean tree, headless runs in the places that limit the frame -
-Kyo's Central Yharnam house, the clinic, the burning Hunter's Dream - with
-`BBHOST_RUN_COMMIT=0 BBHOST_GXVK_BUFFERS=0`: a profile with the run commit's
-parts in it was no faster) and check it against the build without it. The
+build from a clean tree, runs in a borderless or fullscreen window in the
+places that limit the frame - Kyo's Central Yharnam house, the clinic, the
+burning Hunter's Dream - with `BBHOST_RUN_COMMIT=0 BBHOST_GXVK_BUFFERS=0`: a
+profile with the run commit's parts in it was no faster. Not headless or in a
+plain window: on AMD the occlusion queries resolve only borderless or
+fullscreen, so such runs record the game culling nothing. A profiling build
+(`BBHOST_TRACY`) is never the one to check: its zones change the functions)
+and check it against the build without it. The
 Linux builds stay without: Ubuntu 24.04's Clang 18 is not the profile's.
 
 A ThreadSanitizer build (`-DCMAKE_CXX_FLAGS=-fsanitize=thread`, the same in

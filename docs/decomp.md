@@ -442,7 +442,7 @@ last whole step's elapsed time and values instead, as at 30.
 
 ### Physics (`src/decomp/physics/`)
 
-On the list only with the frame clock on (the Native frame clock setting, or `BBHOST_FRAME_CLOCK=1`).
+On the list at every converted frame rate (`BBHOST_RAGDOLL_STEP=0` takes it off); at the game's own 30 too with the frame clock on.
 
 | Function | Address | What it does | Checked |
 |---|---|---|---|

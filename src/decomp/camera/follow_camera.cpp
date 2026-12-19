@@ -536,6 +536,11 @@ struct Step {
     // 30 with the game's own (frame_rate_step.h) - for the per-frame weights;
     // 0: the game's own arithmetic (30, or a compare run).
     float frames = 0.0f;
+    // The same for the chase of the character - its position, the wanted point,
+    // the camera's point and its distance - which the Camera chase setting runs
+    // two or four times as fast (frame_rate_step::g_camera_chase): `frames`
+    // times that, a whole frame times that at the game's own 30.
+    float chase_frames = 0.0f;
     void* world;
     Saved saved;
     Vec stick;         // the right stick: x turns the pitch, y the yaw (P7)
@@ -795,7 +800,7 @@ Vec follow_character_frame(FollowCam& cam, const u8* chr, const Step& step) {
     cam.chr_position = frame_position;
     if (!cam.reset_request)
         cam.chr_position = step.saved.chr_position +
-                           (frame_position - step.saved.chr_position) * _mm_set1_ps(frame_rate_step::weight(cam.chr_chase_rate, step.frames));
+                           (frame_position - step.saved.chr_position) * _mm_set1_ps(frame_rate_step::weight(cam.chr_chase_rate, step.chase_frames));
     return frame_position;
 }
 
@@ -832,7 +837,7 @@ void chase_wanted_point(FollowCam& cam, const Step& step) {
     cam.orbit_reference = cam.origin_b;
     cam.focus = cam.origin_b;
     cam.distance = cam.eased_distance;
-    const float rate = frame_rate_step::weight(cam.target_chase_rate + (1.0f - cam.target_chase_rate) * cam.follow_weight, step.frames);
+    const float rate = frame_rate_step::weight(cam.target_chase_rate + (1.0f - cam.target_chase_rate) * cam.follow_weight, step.chase_frames);
     const Vec move = (cam.chr_position - step.saved.chr_position) * _mm_set1_ps(rate);
     cam.wanted = move + cam.wanted;
     cam.wanted_tested = move + cam.wanted_tested;
@@ -1590,7 +1595,7 @@ void pull_toward_reference(FollowCam& cam) {
 // tuning's weights are for (60 FPS++, 30 Original) and `frames30` in 30 fps
 // frames, for the LockCamParam blend, which neither tuning changes; both 0
 // for the game's own arithmetic.
-void follow_cam_step(u8* cam_bytes, u8* chr, void* world, float dt, float frames, float frames30) {
+void follow_cam_step(u8* cam_bytes, u8* chr, void* world, float dt, float frames, float frames30, int chase = 1) {
     g_frames.fetch_add(1, std::memory_order_relaxed);
     FollowCam& cam = *reinterpret_cast<FollowCam*>(cam_bytes);
     if (const u8* row = lock_cam_row(camera_param_id(cam))) ease_toward_lock_cam_param(cam, row, frames30);  // P1, P2
@@ -1608,6 +1613,7 @@ void follow_cam_step(u8* cam_bytes, u8* chr, void* world, float dt, float frames
     step.dt = dt;
     step.dt4 = _mm_set1_ps(dt);
     step.frames = frames;
+    step.chase_frames = chase > 1 ? (frames > 0.0f ? frames : 1.0f) * static_cast<float>(chase) : frames;
     step.world = world;
     step.hold = held_turns();
     ride_moving_floor(cam, floor_chr, step);                                 // P5
@@ -1623,7 +1629,7 @@ void follow_cam_step(u8* cam_bytes, u8* chr, void* world, float dt, float frames
     place_wanted(cam, step);                                                 // P15
     cast_back_from_walls(cam, world);                                        // P16
     steer_around_walls(cam, step, world);                                    // P17
-    place_camera(cam, step, chase_point(cam, step.frames));                // P18
+    place_camera(cam, step, chase_point(cam, step.chase_frames));          // P18
     collide_camera(cam, world);                                              // P19
     clear_requests(cam);                                                     // P20
     guard_against_nan(cam, step.saved);                                      // P21
@@ -1641,7 +1647,7 @@ DECOMP_LEAF void follow_cam_update(u8* cam_bytes, u8* chr, void* world, float dt
     const int tuned = frame_rate_step::g_camera_tuned_fps.load(std::memory_order_relaxed);
     const bool converted = frame > 0.0f && tuned > 0;
     follow_cam_step(cam_bytes, chr, world, dt, converted ? frame * static_cast<float>(tuned) : 0.0f,
-                    converted ? frame * 30.0f : 0.0f);
+                    converted ? frame * 30.0f : 0.0f, frame_rate_step::g_camera_chase.load(std::memory_order_relaxed));
 }
 
 // ---- Placing it -------------------------------------------------------------

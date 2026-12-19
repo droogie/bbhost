@@ -45,6 +45,7 @@
 // to bb-submit (R4).
 
 #include "host/gpu_internal.h"
+#include "core/profile.h"
 #include "host/gpu_markers.h"
 #include "host/gxvk_lists.h"
 #include "host/list_resolve.h"
@@ -69,6 +70,8 @@
 
 #if defined(__x86_64__)
 #include <immintrin.h>
+#include <cpuid.h>
+#include <x86intrin.h>
 #endif
 
 #if !defined(_WIN32)
@@ -106,6 +109,98 @@ inline void cpu_relax() {
 #if defined(__x86_64__)
     _mm_pause();
 #endif
+}
+
+// The recorder's wait for the next block, between a burst's draws: on a CPU
+// that has one, a monitored wait on g_published's line (AMD's MONITORX/MWAITX,
+// Intel's UMONITOR/UMWAIT, both unprivileged) instead of a loop of pauses. The
+// core idles in it - its power to the rest of the package (an integrated GPU's
+// share above all) and the whole core to its other hardware thread - and wakes
+// at the command processor's store to the line, as soon as the loop would see
+// it, with no system call on either side. Windows still counts the time as the
+// thread's (it is not descheduled): the thread meter's figure is not its cost.
+// BBHOST_RECORDER_MWAIT=0: the loop of pauses.
+enum class LineWait { kPause, kMwaitx, kUmwait };
+const LineWait g_line_wait = [] {
+    const char* e = std::getenv("BBHOST_RECORDER_MWAIT");
+    if (e && e[0] == '0') return LineWait::kPause;
+#if defined(__x86_64__)
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (__get_cpuid(0x80000001u, &a, &b, &c, &d) && (c & (1u << 29))) return LineWait::kMwaitx;
+    if (__get_cpuid_count(7, 0, &a, &b, &c, &d) && (c & (1u << 5))) return LineWait::kUmwait;
+#endif
+    return LineWait::kPause;
+}();
+const char* line_wait_name() {
+    switch (g_line_wait) {
+    case LineWait::kMwaitx: return "MWAITX";
+    case LineWait::kUmwait: return "UMWAIT";
+    default: return "pauses";
+    }
+}
+#if defined(__x86_64__)
+// One wait: until `word` is written or about `tsc` time-stamp ticks pass (a
+// spurious wake is fine: the caller reads the word again). Armed before the
+// word is read, so a store between the read and the wait still ends it.
+__attribute__((target("mwaitx"))) inline void mwaitx_line(const std::atomic<std::uint64_t>& word, std::uint64_t seen, std::uint32_t tsc) {
+    _mm_monitorx(const_cast<std::atomic<std::uint64_t>*>(&word), 0, 0);
+    if (word.load(std::memory_order_acquire) != seen) return;
+    _mm_mwaitx(0x2, 0, tsc);  // ECX bit 1: the timer in EBX; EAX 0: C1
+}
+__attribute__((target("waitpkg"))) inline void umwait_line(const std::atomic<std::uint64_t>& word, std::uint64_t seen, std::uint32_t tsc) {
+    _umonitor(const_cast<std::atomic<std::uint64_t>*>(&word));
+    if (word.load(std::memory_order_acquire) != seen) return;
+    _umwait(1, __rdtsc() + tsc);  // 1: C0.1, the faster wake
+}
+#endif
+// The pauses' worth in nanoseconds of the spin budgets (BBHOST_RECORDER_SPIN
+// counts pauses), measured once: a monitored wait spends the same time.
+double pause_ns() {
+    static const double ns = [] {
+        const std::uint64_t t0 = host_clock_monotonic_ns();
+        for (int i = 0; i < 4000; ++i) cpu_relax();
+        return std::max(1.0, static_cast<double>(host_clock_monotonic_ns() - t0) / 4000.0);
+    }();
+    return ns;
+}
+#if defined(__x86_64__)
+// The time-stamp counter's ticks a nanosecond, measured once against the clock over 2 ms.
+double tsc_per_ns() {
+    static const double r = [] {
+        const std::uint64_t n0 = host_clock_monotonic_ns(), c0 = __rdtsc();
+        while (host_clock_monotonic_ns() - n0 < 2'000'000) cpu_relax();
+        const std::uint64_t n1 = host_clock_monotonic_ns(), c1 = __rdtsc();
+        return std::max(0.1, static_cast<double>(c1 - c0) / static_cast<double>(n1 - n0));
+    }();
+    return r;
+}
+#endif
+// Waits up to `pauses` pauses' worth for `word` to leave `seen`; its value then.
+std::uint64_t wait_line(const std::atomic<std::uint64_t>& word, std::uint64_t seen, int pauses) {
+    std::uint64_t v = word.load(std::memory_order_acquire);
+    if (g_line_wait == LineWait::kPause) {
+        for (int i = 0; i < pauses && v == seen; ++i) {
+            cpu_relax();
+            v = word.load(std::memory_order_acquire);
+        }
+        return v;
+    }
+#if defined(__x86_64__)
+    // The budget in time-stamp ticks, each slice the rest of it at most (10 us at most): a slice past the budget
+    // would keep a resting recorder (100 pauses, about a microsecond) awake ten times as long - its CPU at a 60
+    // cap went from 12% of a core to 21-26% with fixed 10 us slices.
+    const std::uint64_t budget = static_cast<std::uint64_t>(pause_ns() * pauses * tsc_per_ns());
+    const std::uint64_t t0 = __rdtsc();
+    while (v == seen) {
+        const std::uint64_t spent = __rdtsc() - t0;
+        if (spent >= budget) break;
+        const auto slice = static_cast<std::uint32_t>(std::min<std::uint64_t>(budget - spent, 40000));
+        if (g_line_wait == LineWait::kMwaitx) mwaitx_line(word, seen, slice);
+        else umwait_line(word, seen, slice);
+        v = word.load(std::memory_order_acquire);
+    }
+#endif
+    return v;
 }
 
 struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the one before
@@ -157,6 +252,8 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
     VkDeviceSize vb_offset[kMaxVertexBindings] = {};
     DrawCall call{};
     bool draw = false;
+    // Native+: the draw again with this pipeline, then second_restore bound back (DrawCmds::second_draw).
+    VkPipeline second = VK_NULL_HANDLE, second_restore = VK_NULL_HANDLE;
     // AMD's buffer markers just before the draw, on a start after a lost
     // device (gpu_write_markers): here, so such a start still records its
     // draws on the recorder.
@@ -199,6 +296,7 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
         pipeline = VK_NULL_HANDLE;
         raster_discard = false;
         library = bind_sets = viewport = scissor = bounds = stencil = blend = index = draw = marker = false;
+        second = second_restore = VK_NULL_HANDLE;
         stage_set_bound = false;
         end_pass = begin_pass = false;
         end_pass_barrier = true;
@@ -274,18 +372,34 @@ constexpr std::size_t kBlockWords = 4096;
 
 enum Mode : int { kModeOff, kModeInline, kModeThread };
 
-Block* g_blocks = nullptr;
+// The rings' pointers, which the recorder reads at every block and packet and
+// the command processor at every op: a cache line of their own, written once.
+// Beside the command processor's own counters (g_appends, g_splits: written at
+// every op), each such write took the line from the recorder's core and its next
+// read took it back - a line crossing between the cores at every draw (the
+// command processor's samples stood on the ring's pointer check, 1.3% of it).
+struct alignas(64) RingPointers {
+    Block* blocks = nullptr;
+    DrawPacket* packets = nullptr;
+    DrawPacket* list_packets = nullptr;
+    std::atomic<std::uint64_t>* list_spliced = nullptr;
+    std::atomic<std::uint64_t>* list_replayed = nullptr;
+};
+// (used: kept whole - the optimizer would split it into its five pointers and pack the next globals behind them)
+[[gnu::used]] RingPointers g_rings;
+static_assert(sizeof(RingPointers) == 64, "the rings' pointers fill their line alone");
+Block*& g_blocks = g_rings.blocks;
 Block g_inline_block;  // kModeInline: replayed as it is published
-DrawPacket* g_packets = nullptr;
+DrawPacket*& g_packets = g_rings.packets;
 // Stage 4b.1b: the packets the pool's threads commit ahead (render.cpp
 // lists_commit), one a token slot (the same index), spliced into the stream
 // as kListDraw ops. The token's id each was last spliced for, and replayed
 // for: a pool thread reuses one only once the recorder has replayed what was
 // spliced (recorder_list_packet_free).
 constexpr std::uint64_t kListPackets = 16384;
-DrawPacket* g_list_packets = nullptr;
-std::atomic<std::uint64_t>* g_list_spliced = nullptr;
-std::atomic<std::uint64_t>* g_list_replayed = nullptr;
+DrawPacket*& g_list_packets = g_rings.list_packets;
+std::atomic<std::uint64_t>*& g_list_spliced = g_rings.list_spliced;
+std::atomic<std::uint64_t>*& g_list_replayed = g_rings.list_replayed;
 std::once_flag g_list_made;
 // Each counter on a cache line of its own: the producer writes g_published
 // at every draw and the recorder g_done and g_pk_done after every block, and
@@ -687,6 +801,7 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
     }
     if (p.marker) gpu_write_markers(cmd, p.marker_value);
     if (p.draw) record_draw_call(cmd, p.call);
+    if (p.draw && p.second) record_second_draw(cmd, p.second, p.second_restore, p.call);
     if (p.marker && p.draw && g.cmd_buffer_marker) {  // (host/gpu_markers.h: the ops after it are noted as after it)
         t_after = p.marker_value;
         trace_mark(p.marker_value);
@@ -996,7 +1111,11 @@ void replay_block(const Block& b) {
             const auto* r = reinterpret_cast<const stream::CopyImage*>(p);
             const std::uint8_t* q = p + round8(sizeof(*r));
             op_marker(cmd, Op::kCopyImage, reinterpret_cast<std::uint64_t>(r->src), reinterpret_cast<std::uint64_t>(r->dst), r->n);
-            vkCmdCopyImage(cmd, r->src, r->src_layout, r->dst, r->dst_layout, r->n, tail<VkImageCopy>(q, r->n));
+            if (r->blit) {
+                record_blit_regions(cmd, r->src, r->src_layout, r->dst, r->dst_layout, r->n, tail<VkImageCopy>(q, r->n));
+            } else {
+                vkCmdCopyImage(cmd, r->src, r->src_layout, r->dst, r->dst_layout, r->n, tail<VkImageCopy>(q, r->n));
+            }
             break;
         }
         case Op::kDispatchIndirect: {
@@ -1034,6 +1153,12 @@ void replay_block(const Block& b) {
 void recorder_thread() {
     host_thread_set_name("bb-record");
     host_thread_set_class(HostThreadClass::GpuFeed, "bb-record");  // with the command processor it serves
+    host_thread_place(HostThreadRole::Recorder, "bb-record");
+    // The wait's clocks measured now, on its own core and before any block (2 ms, once).
+    (void)pause_ns();
+#if defined(__x86_64__)
+    if (g_line_wait != LineWait::kPause) (void)tsc_per_ns();
+#endif
     const int spin_working = g_recorder_spin;
     std::uint64_t done = g_done.load(std::memory_order_acquire);
     for (;;) {
@@ -1046,20 +1171,22 @@ void recorder_thread() {
             // batches.
             const int spin = g_rest.load(std::memory_order_relaxed) ? recorder_rest::kRestSpin : spin_working;
             const std::uint64_t t0 = host_clock_monotonic_ns();
-            for (int i = 0; i < spin && published == done; ++i) {
-                cpu_relax();
-                published = g_published.load(std::memory_order_acquire);
+            {
+                BB_ZONE("record: spin");
+                published = wait_line(g_published, done, spin);
             }
             add_relaxed(g_spin_ns, host_clock_monotonic_ns() - t0);
             if (published == done) {
                 add_relaxed(g_sleeps, 1);
                 g_sleeping.store(true, std::memory_order_seq_cst);
+                BB_ZONE("record: sleep");
                 published_sleep(done);
                 g_sleeping.store(false, std::memory_order_relaxed);
                 continue;
             }
         }
         const std::uint64_t t1 = host_clock_monotonic_ns();
+        BB_ZONE("record: replay");
         while (done < published) {
             replay_block(g_blocks[done % kBlocks]);
             g_last_block.store(done, std::memory_order_relaxed);
@@ -1100,7 +1227,9 @@ void ensure_started() {
     if (g_mode != kModeThread || g_thread_started) return;
     g_thread_started = true;
     std::thread(recorder_thread).detach();
-    host_log("recorder: draws are recorded on their own thread (BBHOST_RECORDER=0 records them in place)");
+    host_log("recorder: draws are recorded on their own thread (BBHOST_RECORDER=0 records them in place); between blocks it waits "
+             "with %s (BBHOST_RECORDER_MWAIT=0: pauses)",
+             line_wait_name());
     if (g_submit_on) {
         host_log("recorder: it also begins, ends and hands over the command buffers (BBHOST_STREAM_SUBMIT=0: the command processor does); "
                  "%s",
@@ -1656,23 +1785,39 @@ bool host_gpu_recorder_ns(std::uint64_t* replay_ns, std::uint64_t* spin_ns) {
     return true;
 }
 
+namespace {
+std::atomic<int> g_rest_test{-1};
+}
+void host_gpu_recorder_test_rest(int rest) { g_rest_test.store(rest, std::memory_order_relaxed); }
+
 void host_gpu_recorder_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
     using namespace gpu;
     // BBHOST_RECORDER_REST: 1 the rule (unset), 0 never rests, 2 always rests.
-    static const int mode = [] {
+    static const int env_mode = [] {
         const char* e = std::getenv("BBHOST_RECORDER_REST");
         if (!e || !*e) return 1;
         if (std::strcmp(e, "always") == 0) return 2;
         return e[0] == '0' ? 0 : 1;
     }();
-    if (!mode || g_mode != kModeThread || !g_blocks) return;
+    const int test = g_rest_test.load(std::memory_order_relaxed);
+    const int mode = test < 0 ? env_mode : test ? 2 : 0;
+    if (g_mode != kModeThread || !g_blocks) return;
     const std::uint64_t now = host_clock_monotonic_ns();
+    if (!mode) {
+        if (g_rest.load(std::memory_order_relaxed)) {  // a test's turn without the rest
+            const std::uint64_t at = g_rest_at.load(std::memory_order_relaxed);
+            g_rest.store(false, std::memory_order_relaxed);
+            g_rest_ns.fetch_add(at && now > at ? now - at : 0, std::memory_order_relaxed);
+        }
+        return;
+    }
     if (mode == 2) {
         if (!g_rest.load(std::memory_order_relaxed)) {
             g_rest_at.store(now, std::memory_order_relaxed);
             g_rest.store(true, std::memory_order_relaxed);
             g_rests.fetch_add(1, std::memory_order_relaxed);
-            host_log("recorder: rests from here on (BBHOST_RECORDER_REST=always)");
+            static int said = 0;
+            if (said++ < 2) host_log("recorder: rests from here on (BBHOST_RECORDER_REST=always, or a test's turn)");
         }
         return;
     }
@@ -2180,6 +2325,32 @@ void Rec::copy_image(VkImage src, VkImageLayout src_layout, VkImage dst, VkImage
     after_op();
 }
 
+void record_blit_regions(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout, std::uint32_t n,
+                         const VkImageCopy* regions) {
+    for (std::uint32_t k = 0; k < n; ++k) {
+        const VkImageCopy& c = regions[k];
+        VkImageBlit b{};
+        b.srcSubresource = c.srcSubresource;
+        b.dstSubresource = c.dstSubresource;
+        b.srcOffsets[0] = c.srcOffset;
+        b.srcOffsets[1] = {c.srcOffset.x + static_cast<std::int32_t>(c.extent.width), c.srcOffset.y + static_cast<std::int32_t>(c.extent.height),
+                           c.srcOffset.z + static_cast<std::int32_t>(c.extent.depth)};
+        b.dstOffsets[0] = c.dstOffset;
+        b.dstOffsets[1] = {c.dstOffset.x + static_cast<std::int32_t>(c.extent.width), c.dstOffset.y + static_cast<std::int32_t>(c.extent.height),
+                           c.dstOffset.z + static_cast<std::int32_t>(c.extent.depth)};
+        vkCmdBlitImage(cmd, src, src_layout, dst, dst_layout, 1, &b, VK_FILTER_NEAREST);
+    }
+}
+
+void Rec::blit_image(VkImage src, VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout, std::uint32_t n, const VkImageCopy* regions) {
+    if (!stream_on()) return record_blit_regions(in_place(REC_SITE), src, src_layout, dst, dst_layout, n, regions);
+    before_op(REC_SITE);
+    std::uint8_t* at = append_record(Op::kCopyImage, round8(sizeof(stream::CopyImage)) + round8(n * sizeof(VkImageCopy)));
+    *put_struct<stream::CopyImage>(at) = stream::CopyImage{src, dst, src_layout, dst_layout, n, 1};
+    put_array(at, regions, n);
+    after_op();
+}
+
 void Rec::dispatch_indirect(VkBuffer buffer, VkDeviceSize offset) {
     if (!stream_on()) return vkCmdDispatchIndirect(in_place(REC_SITE), buffer, offset);
     before_op(REC_SITE);
@@ -2553,6 +2724,28 @@ void DrawCmds::draw(const DrawCall& call) {
     DrawPacket& p = *static_cast<DrawPacket*>(packet_);
     p.draw = true;
     p.call = call;
+}
+
+// Native+'s HDR draw of a composite (host/nativeplus.h): the draw again with `second` bound - the
+// same layout, so the bound sets stay - then `restore`, the pipeline the draw bound, again. No
+// query or condition: those are the game draw's.
+void record_second_draw(VkCommandBuffer cmd, VkPipeline second, VkPipeline restore, const DrawCall& call) {
+    DrawCall c = call;
+    c.query_pool = VK_NULL_HANDLE;
+    c.cond_buffer = VK_NULL_HANDLE;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, second);
+    record_draw_call(cmd, c);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, restore);
+}
+
+void DrawCmds::second_draw(VkPipeline second, VkPipeline restore, const DrawCall& call) {
+    if (!packet_) {
+        record_second_draw(g_cmd(), second, restore, call);
+        return;
+    }
+    DrawPacket& p = *static_cast<DrawPacket*>(packet_);
+    p.second = second;
+    p.second_restore = restore;
 }
 
 bool DrawCmds::end_rendering(bool barrier) {

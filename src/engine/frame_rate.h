@@ -110,6 +110,19 @@ void frame_rate_atk_params_loaded();
 // immediates) keeps real time.
 void frame_rate_set_time_scale(float scale);
 
+// A developer's game speed for slow-motion captures, never in a menu:
+// BBHOST_DEV_SPEED=<scale> (0.1 to 4) starts the game at that speed and turns
+// on its keys in the window - Ctrl+[ slower, Ctrl+] faster through 0.1, 0.25,
+// 0.5, 0.75, 1, 1.5, 2, 3 and 4, - and = 5% slower and faster, Ctrl+\ back to 1. It is the plugins' time
+// scale (frame_rate_set_time_scale), so above 30 the game's step scales, at
+// most 1/30 s a frame: 2x at 60 fps, 4x at 120; at 30 the frames' pace does.
+// A plugin that sets the scale (Mutators' Game speed) overrides it.
+bool frame_rate_dev_speed_on();
+// dir -1 slower, +1 faster, 0 back to 1; the new scale.
+float frame_rate_dev_speed_step(int dir);
+// dir -1 or +1: 5% slower or faster (0.05 a press, on the 0.05 grid, 0.1 to 4); the new scale.
+float frame_rate_dev_speed_nudge(int dir);
+
 // The limiter since the last call, for the 300-flip report's timing line:
 // its margin (learnt from its own sleeps' lateness, or
 // BBHOST_LIMITER_MARGIN_US), how late its sleeps woke, and how long it spun
@@ -120,3 +133,9 @@ std::string frame_rate_limiter_window();
 // did not wait (uncapped, a loading screen). The presenter paces its presents
 // to it (host/window.cpp, PresentPacer).
 std::int64_t frame_rate_present_interval_us();
+
+// The steady pace's two signals (engine/steady_pace.h), from any thread: a
+// flip's frame done on the GPU `ns` after the game called the flip, and the
+// game held back `ns` by the command processor's backlog.
+void frame_rate_pipeline_lag(std::uint64_t ns);
+void frame_rate_held_back(std::uint64_t ns);

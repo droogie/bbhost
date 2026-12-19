@@ -1,0 +1,49 @@
+#version 450
+// Screen space reflections, the resolve (host/ssr_pass.cpp): the trace's
+// result smoothed over the texels around it that lie at its own view distance.
+// A ray a texel either finds something or does not, and on a surface whose
+// normals turn from texel to texel - wet cobbles - that is a field of specks;
+// a rough surface's reflection is a blur of many directions anyway, so the
+// rougher the surface the wider this reaches (a mirror keeps its texel).
+// Colour is weighed by confidence: a miss beside a hit does not darken it,
+// it lowers how much of it the composite takes.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D trace_tex;  // radiance, confidence
+layout(set = 0, binding = 1) uniform texture2D hiz_tex;    // its first level: view distance at the trace's size
+layout(set = 0, binding = 2) uniform texture2D gloss_tex;  // the scene's size
+layout(set = 0, binding = 3) uniform sampler nearest_s;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D dst;
+layout(push_constant) uniform Params {
+    ivec2 size;       // the trace's
+    ivec2 full_size;  // the scene's
+} p;
+
+void main() {
+    const ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(xy, p.size))) return;
+    const vec4 own = texelFetch(sampler2D(trace_tex, nearest_s), xy, 0);
+    const float z = texelFetch(sampler2D(hiz_tex, nearest_s), xy, 0).r;
+    const ivec2 full = clamp(ivec2((vec2(xy) + 0.5) / vec2(p.size) * vec2(p.full_size)), ivec2(0), p.full_size - 1);
+    const float rough = 1.0 - texelFetch(sampler2D(gloss_tex, nearest_s), full, 0).x;
+    const int reach = rough < 0.12 ? 0 : rough < 0.3 ? 1 : rough < 0.5 ? 2 : 3;
+    if (reach == 0 || z >= 60000.0) {
+        imageStore(dst, xy, own);
+        return;
+    }
+    const float spread = float(reach) * 0.6 + 0.25;
+    vec3 colour = vec3(0.0);
+    float trust = 0.0, weights = 0.0;
+    for (int dy = -reach; dy <= reach; ++dy) {
+        for (int dx = -reach; dx <= reach; ++dx) {
+            const ivec2 at = clamp(xy + ivec2(dx, dy), ivec2(0), p.size - 1);
+            const float gap = abs(texelFetch(sampler2D(hiz_tex, nearest_s), at, 0).r - z) / z;
+            if (gap > 0.2) continue;
+            const float w = exp(-float(dx * dx + dy * dy) / (2.0 * spread * spread)) * exp(-80.0 * gap * gap);
+            const vec4 s = texelFetch(sampler2D(trace_tex, nearest_s), at, 0);
+            colour += s.rgb * (s.a * w);
+            trust += s.a * w;
+            weights += w;
+        }
+    }
+    imageStore(dst, xy, weights > 1e-5 && trust > 1e-5 ? vec4(colour / trust, trust / weights) : vec4(0.0));
+}

@@ -114,8 +114,9 @@ struct HostConfig {
     int setup_text_size = 0;
     // debug.tooling / BBHOST_TOOLING=0|1 (the setup window's Settings page): the
     // periodic reports and the instrumentation behind them (log.h,
-    // host_tooling). Off, a run logs its start, warnings and errors only.
-    bool tooling = true;
+    // host_tooling). Off, a run logs its start, warnings and errors only. Off by
+    // default since v0.2.38 (Kyo): the reports and the log cost frame rate.
+    bool tooling = false;
 };
 
 // Parse argv (--config, --app0, --data, --eboot, first positional = eboot),
@@ -148,7 +149,7 @@ void config_set_skip_intro(bool on);
 //       bbhost.toml beside the exe, --config) it is set aside, the default
 //       standing. Any other value is the player's and stays, and so does a 5
 //       from this version on (BBHOST_PLAYLOG_UPLOAD_SECONDS=5 for a harness).
-constexpr int kUserConfigVersion = 5;
+constexpr int kUserConfigVersion = 6;
 // The game folder and its update. The PS4 applies an update by putting its
 // files in place of the game's; a dump can keep the update in a folder of its
 // own beside the game's, named after it with "-UPDATE" or "-patch" appended

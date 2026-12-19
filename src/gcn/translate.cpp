@@ -3714,6 +3714,7 @@ struct Translator {
         if (has_l) lod = f(ld(vgpr_var(va++)));
         if (has_lz) lod = cf(0.0f);
         if (has_cl) va++;  // clamp value: ignored
+        if (opt.debug_ps == 7 && opt.stage == Stage::Pixel && !lod && !dx && !bias && !is_gather) lod = cf(0.0f);  // 7: the base level only
         std::uint32_t mask = 0;
         std::vector<std::uint32_t> extra;
         if (bias) { mask |= spv::IoBias; extra.push_back(bias); }
@@ -3856,6 +3857,17 @@ struct Translator {
             }
             if (opt.debug_ps == 2) {
                 m.store(var, v_debug_texel ? m.load(t_v4f, v_debug_texel) : vec4f(cf(1.0f), cf(0.0f), cf(1.0f), cf(1.0f)));
+                return;
+            }
+            if (opt.debug_ps >= 4 && opt.debug_ps <= 6) {  // 4: input 0 .xy, 5: its .zw, 6: input 1's alpha
+                const Id v = in_value(opt.debug_ps == 6 ? 1 : 0);
+                const int c = opt.debug_ps == 5 ? 2 : 0;
+                if (opt.debug_ps == 6) {
+                    const Id a = extract(t_f32, v, 3);
+                    m.store(var, vec4f(a, a, a, cf(1.0f)));
+                } else {
+                    m.store(var, vec4f(extract(t_f32, v, c), extract(t_f32, v, c + 1), cf(0.0f), cf(1.0f)));
+                }
                 return;
             }
             if (opt.debug_ps == 3) {

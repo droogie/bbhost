@@ -4,6 +4,7 @@
 // translator (the vertex shader with its fetch shader inlined); index buffers
 // come straight from the imported guest memory.
 #include "core/image_file.h"
+#include "core/profile.h"
 #include "core/portable.h"
 #include "core/host_clock.h"
 #include "engine/gx_resources.h"
@@ -51,6 +52,7 @@
 #include "host/gxvk_table.h"
 #include "host/gx_tables_ring.h"
 #include "host/draw_capture.h"
+#include "host/nativeplus.h"
 #include "host/shaders/particleargs.spv.h"
 #include "host/shaders/gbuffer_flat_frag.spv.h"
 #include "gcn/container.h"
@@ -373,6 +375,10 @@ struct GfxPipeline {
     // far), -2 none.
     std::int8_t velo_mat_cb = -1;
     std::uint8_t velo_mat_tries = 0;
+    // The game's screen-space reflections (GXSsr), by its pixel shader
+    // (velo_classify): its matrices are given the upscaler's jitter
+    // (ssr_unjitter_locked).
+    bool ssr = false;
     // A tessellated draw's generated vertex and control stages. The
     // domain shader stays in `vs` - it binds what a vertex stage binds, so
     // every descriptor, prefetch and user-data path is the one already there -
@@ -444,6 +450,13 @@ struct GfxPipeline {
     bool lean = false;         // translated without the page-table fallback (cb_no_fallback)
     bool layout_only = false;  // a fallback pipeline whose stages are its no-fallback ones, until a draw creates it
     bool library = false;      // linked from pipeline libraries: cull, front face, depth and stencil state are set per draw
+    // Native+ HDR (host/nativeplus.h): what its pixel shader is to Native+ - a composite variant,
+    // whose HDR draw (np_delta, the fragment stage np_stage on the same layout, vertex stage and
+    // state, its own blend) follows each of its draws; a pass replaced in `ps`; the glow's addition.
+    nativeplus::Pass np_pass = nativeplus::Pass::None;
+    nativeplus::Stage np_stage;
+    VkPipeline np_delta = VK_NULL_HANDLE;
+    bool np_scaled_glow = false;  // the glow's addition, its source factor the blend constant
     bool vs_formats_from_params = false;  // the vertex shader reads its vertex formats from its params (step 6c); captures record it
     // The pixel shader's TranslateOptions::ps_clip_discard (ps_clip_discard_count),
     // which also gives the vertex shader its clip varying; captures record it.
@@ -576,6 +589,49 @@ const bool g_seg_flags_all = [] {
     return !(e && std::strcmp(e, "needed") == 0);
 }();
 thread_local bool t_segment_follows = false;
+// BBHOST_DRAW_CENSUS=2 (draw_impl): this draw's constant buffers' bytes, hashed - each stage's first eight - for what
+// repeats from frame to frame (a shadow map's casters) and from draw to draw (one mesh drawn many times).
+const int g_draw_census = [] {
+    const char* e = std::getenv("BBHOST_DRAW_CENSUS");
+    return e && *e ? std::atoi(e) : 0;
+}();
+thread_local std::uint64_t t_census_cb[2][8];
+// The vertex stage's buffers themselves, where they are and how many dwords the shader reads of them: a shadow map's
+// draw keeps their first 216 for which dwords differ from the flip before (a clock, or the caster's own matrix).
+thread_local std::uint64_t t_census_va[8];
+thread_local std::uint32_t t_census_dw[8];
+// BBHOST_RUN_COMMIT_ARENA=1 (a test): the run commit with GX's upload heap bound in place (host/gxvk_arena.cpp), which
+// refuses it otherwise - its parts' draws were not checked with the arena's bindings when it became the default.
+// With it: the heap's import is found before the fork (heap_prime_locked) and a part only reads it; a list-mode draw,
+// committed without the renderer's lock, binds the heap by today's path (arena_here). Checked since with
+// BBHOST_RUN_COMMIT=compare (no draw differed, the arena's proof held) and measured: not faster where it counts, slower
+// on four cores, for a core's worth more CPU (docs/list-resolve.md, the switches) - so it stays a test.
+// BBHOST_RUN_COMMIT_ARENA_AB=<seconds>: on and off by turns in one run (a run's fps is not another's: the scene's GPU
+// load differs from run to run), each turn logged; read under the renderer's lock, where a run or a list is refused.
+std::int64_t run_commit_arena_turn_s() {
+    static const std::int64_t turn_s = [] {
+        const char* e = std::getenv("BBHOST_RUN_COMMIT_ARENA_AB");
+        return e ? std::atoll(e) : 0;
+    }();
+    return turn_s;
+}
+bool run_commit_with_arena() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_RUN_COMMIT_ARENA");
+        return e && e[0] == '1';
+    }();
+    const std::int64_t turn_s = run_commit_arena_turn_s();
+    if (turn_s <= 0) return on;
+    static const auto t0 = std::chrono::steady_clock::now();
+    static std::int64_t said = -1;  // under g.mu
+    const std::int64_t turn = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count() / turn_s;
+    if (turn != said) {
+        said = turn;
+        host_log("render: run commit with the arena: %s (BBHOST_RUN_COMMIT_ARENA_AB, turn %lld)", turn & 1 ? "on" : "off", static_cast<long long>(turn));
+    }
+    return (turn & 1) != 0;
+}
+thread_local std::uint32_t t_census_cbs[2];
 // Passes ended and begun again for the other kind of contents (no maintenance7): [0] for a segment, [1] for a draw.
 std::atomic<std::uint64_t> g_pass_restarts[2] = {};
 const std::string* g_pass_profile_name = nullptr;  // the profile name of the draw beginning the next pass (BBHOST_GPU_PROFILE=3)
@@ -2789,9 +2845,14 @@ RtImage* target_image(int slot, std::uint64_t base, VkFormat format, std::uint32
     } else {
         ++g_extent_guessed;
     }
+    // Native+ HDR: a target of the 16-bit chain is made RGBA16F, its game's 8-bit format kept as
+    // what its memory holds (RtImage::guest). The memo keeps the format asked for.
+    const VkFormat asked = format;
+    if (!depth && nativeplus::on()) format = nativeplus::chain_format(base, w, h, format);
     RtImage* rt = rt_image(base, format, w, h, depth, layers, slice_bytes, res_gen);
+    if (rt && format != asked) rt->guest = asked;
     const std::uint32_t registered = use_extent && g_view_extents == 1 && !asked_extent ? extent : 0;
-    m = Memo{g_rt_gen, base, slice_bytes, format, padded_w, padded_h, scissor_right, scissor_bottom, layers, asked_extent, res_gen,
+    m = Memo{g_rt_gen, base, slice_bytes, asked, padded_w, padded_h, scissor_right, scissor_bottom, layers, asked_extent, res_gen,
              registered, from_yebis, rt};
     return rt;
 }
@@ -2885,8 +2946,8 @@ CachedProgram* program_at(std::uint64_t va) {
     CachedProgram cp;
     const std::uint32_t mask = shader_patch_mask();
     if (!extract_program(va, cp.words, cp.name)) return nullptr;
-    // BBHOST_DUMP_PROGRAM=<name>[,<name>..] (a test): those programs' code to build/prog-<name>.bin.
-    if (const char* e = std::getenv("BBHOST_DUMP_PROGRAM"); e && std::strstr(e, cp.name.c_str())) {
+    // BBHOST_DUMP_PROGRAM=<name>[,<name>..] or all (a test): those programs' code to build/prog-<name>-<va>.bin.
+    if (const char* e = std::getenv("BBHOST_DUMP_PROGRAM"); e && (std::strstr(e, cp.name.c_str()) || std::strcmp(e, "all") == 0)) {
         host_mkdir("build");
         char at[24];
         std::snprintf(at, sizeof at, "-%llx", static_cast<unsigned long long>(va));
@@ -5072,6 +5133,7 @@ struct PsStageInputs {
     const std::vector<bool>* modes;
     const std::vector<std::uint8_t>* input_map;  // ps_input_locations
     std::uint32_t clip_discard = 0;              // TranslateOptions::ps_clip_discard
+    int debug_ps = -1;                           // BBHOST_DEBUG_PS_ONLY's pick; -1: BBHOST_DEBUG_PS_COLOR
 };
 std::uint64_t ps_stage_key(const PsStageInputs& in) {
     std::uint64_t key = fnv1a(in.words->data(), in.words->size() * 4, 0x9e3779b97f4a7c15ull);
@@ -5103,7 +5165,7 @@ gcn::TranslateOptions ps_translate_options(const PsStageInputs& in) {
     po.cb_no_fallback = in.no_fallback;
     po.exec_known = g.exec_known;
     po.early_fragment_tests = in.early_fragment_tests;
-    po.debug_ps = g_debug_ps_color;
+    po.debug_ps = in.debug_ps >= 0 ? in.debug_ps : g_debug_ps_color;
     po.ps_flat_mask = in.flat_mask;
     po.ps_input_map = *in.input_map;
     po.ps_clip_discard = in.clip_discard;
@@ -6074,6 +6136,8 @@ bool take_prebuilt(GfxPipeline& pl, std::uint64_t key) {
     pl.pipeline = pre->pipeline;
     pl.library = pre->library;
     pl.generic = pre->generic;
+    pl.np_delta = pre->np_delta;  // Native+: the composite's HDR draw, built with it at the start
+    pl.np_scaled_glow = pre->np_scaled_glow;
     std::memcpy(pl.spec_w3, pre->spec_w3, sizeof(pl.spec_w3));
     std::memcpy(pl.spec_stride, pre->spec_stride, sizeof(pl.spec_stride));
     std::memcpy(pl.spec_w3_mask, pre->spec_w3_mask, sizeof(pl.spec_w3_mask));
@@ -7539,6 +7603,7 @@ void velo_classify(GfxPipeline& pl) {
     const std::size_t plus = pl.name.find('+');
     if (plus == std::string::npos) return;
     const std::string ps = pl.name.substr(plus + 1);
+    pl.ssr = ps == "6c2323c2";  // GXSsr
     for (const auto& v : kVelo) {
         if (ps == v.ps) {
             pl.velo = v.kind;
@@ -7617,8 +7682,20 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         const bool early_fragment_tests = !(s.depth_control & 5) && !clip_discard && ps_early_tests_matter(ps_words) != 0;
         const PsStageInputs ps_in{&ps_words, s.ps_rsrc1, s.ps_rsrc2, s.ps_input_ena, ps_flat_mask, early_fragment_tests, stage_lean,
                                   &ps_dims, &ps_sampler_modes, &ps_input_map, clip_discard};
-        const bool ps_lift = stage_lean && decomp_selects(ps_name);
-        std::uint64_t ps_key = lift_key(ps_stage_key(ps_in), ps_lift);
+        // BBHOST_DEBUG_PS_ONLY=<name>[,<name>..][:<mode>] (a test): only those pixel shaders
+        // export the debug colour (mode as BBHOST_DEBUG_PS_COLOR's, 1 magenta by default).
+        static const std::pair<std::string, int> debug_only = [] {
+            const char* e = std::getenv("BBHOST_DEBUG_PS_ONLY");
+            std::string v = e ? e : "";
+            int mode = 1;
+            if (const auto c = v.rfind(':'); c != std::string::npos) mode = std::atoi(v.c_str() + c + 1), v.resize(c);
+            return std::pair<std::string, int>{v.empty() ? v : "," + v + ",", mode};
+        }();
+        PsStageInputs ps_in_dbg = ps_in;
+        if (!debug_only.first.empty() && debug_only.first.find("," + ps_name + ",") != std::string::npos) ps_in_dbg.debug_ps = debug_only.second;
+        const bool ps_lift = stage_lean && decomp_selects(ps_name) && ps_in_dbg.debug_ps < 0;
+        std::uint64_t ps_key = lift_key(ps_stage_key(ps_in_dbg), ps_lift);
+        if (ps_in_dbg.debug_ps >= 0) ps_key ^= 0xdeb6c0104full + static_cast<std::uint64_t>(ps_in_dbg.debug_ps);
         // Its lift rewritten for rebuilt motion vectors: one per setting (velo_variant).
         if (const std::uint32_t v = ps_lift ? velo_variant(ps_name) : 0) ps_key = fnv1a(&v, sizeof(v), ps_key);
         // Its lift with the program's edited shaders: a stage per set of their
@@ -7643,7 +7720,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         } else {
             const gcn::Program ps_prog = gcn::decode(ps_words.data(), ps_words.size());
             if (!ps_prog.errors.empty()) return fail("PS decode: " + ps_prog.errors[0].what);
-            const gcn::TranslateOptions po = ps_translate_options(ps_in);
+            const gcn::TranslateOptions po = ps_translate_options(ps_in_dbg);
             pl.ps.fresh() = translate_cached(ps_prog, po);
             note_ps_early_tests(ps_words, pl.ps.meta().spirv);
             if (ps_noted) note_sweep_hit(ps_key);
@@ -7742,6 +7819,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
             if (!t_pipeline_worker) g_pl_module_us.fetch_add(pl_us_since(t_stage), std::memory_order_relaxed);
             if (ps_cacheable) cache_stage(ps_key, pl.ps.meta(), pl.ps.module, pl.ps.lifted);
         }
+
         // A G-buffer draw (DrawState::host_gbuffer): the host's shader with the
         // draw's own bindings, which it leaves unread - the descriptor sets as
         // the draw's shader has them.
@@ -7754,6 +7832,29 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
             if (!make_module(pl.ps.meta().spirv, pl.ps.module)) return fail("G-buffer PS module");
             pl.ps_key = fnv1a(&s.gbuffer_slots, sizeof(s.gbuffer_slots), pl.ps_key);
             pl.ps_key = fnv1a(&s.gbuffer_ambient, sizeof(s.gbuffer_ambient), fnv1a(g_gbuffer_spec.data(), sizeof(g_gbuffer_spec), fnv1a(&kGbufferSalt, sizeof(kGbufferSalt), pl.ps_key)));
+        }
+// Native+ HDR (host/nativeplus.h): the composite's HDR draw is built on its stage's
+        // interface; the color table, display copy and glow source are Native+'s own shaders in its
+        // place, with the same bindings (so the same set layouts). The stage cache keeps the game's.
+        pl.np_pass = nativeplus::Pass::None;
+        pl.np_stage = {};
+        pl.np_delta = VK_NULL_HANDLE;
+        if (nativeplus::on()) {
+            const std::uint32_t ps_hash = nativeplus::hash_of_name(ps_name);
+            const std::uint32_t cb_set = cb_push_on() ? 2u : 1u;
+            pl.np_pass = nativeplus::pass_of(ps_hash);
+            if (pl.np_pass == nativeplus::Pass::Composite) {
+                pl.np_stage = nativeplus::composite_stage(ps_hash, pl.ps.meta(), cb_set);
+            } else if (pl.np_pass == nativeplus::Pass::ColorGrading || pl.np_pass == nativeplus::Pass::DisplayCopy ||
+                       pl.np_pass == nativeplus::Pass::GlowSource) {
+                const nativeplus::Stage st = nativeplus::replacement_stage(pl.np_pass, ps_hash, pl.ps.meta(), cb_set);
+                if (st.module) {
+                    pl.ps.shared = st.meta;
+                    pl.ps.own = gcn::TranslateResult{};
+                    pl.ps.lifted = false;  // not a lift: the HLSL path's swaps leave it alone
+                    pl.ps.module = st.module;
+                }
+            }
         }
     }
     // Vertex shader (+ fetch shader)
@@ -11279,6 +11380,43 @@ bool link_gfx_pipeline(GfxPipeline& pl, const GfxFixedState& f, const VertexInpu
     g_libs.link_us.fetch_add(pl_us_since(t0), std::memory_order_relaxed);
     g_libs.links.fetch_add(1, std::memory_order_relaxed);
     pl.library = ok;
+    // Native+: the composite's HDR draw, linked from the same vertex input and pre-rasterization
+    // libraries (the same dynamic state), its fragment stage and its additive blend.
+    if (ok && pl.np_stage.module && !pl.np_delta) {
+        if (f.color_formats.size() != 1 || f.depth_format != VK_FORMAT_UNDEFINED || f.stencil_format != VK_FORMAT_UNDEFINED) {
+            host_log("Native+: pipeline %s: not one colour target alone; no HDR draw", pl.name.c_str());
+        } else {
+            const VkPipeline dfs = fragment_library(*pl.np_stage.meta, pl.np_stage.module, pl.set_layouts[1], pl.layout);
+            const VkPipelineColorBlendAttachmentState delta = nativeplus::delta_blend();
+            const VkPipeline dfo = pipeline_library(kLibOutput, fnv1a(&delta, sizeof(delta), formats_key ^ 0x4e50000000000000ull), "fragment output", 0, [&] {
+                VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+                cb.attachmentCount = 1;
+                cb.pAttachments = &delta;
+                const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+                VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+                dsi.dynamicStateCount = 1;
+                dsi.pDynamicStates = dyn;
+                VkGraphicsPipelineCreateInfo dpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+                dpci.pColorBlendState = &cb;
+                dpci.pMultisampleState = &ms;
+                dpci.pDynamicState = &dsi;
+                return create_library(dpci, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT, &ri);
+            });
+            if (dfs && dfo) {
+                const VkPipeline dlibs[4] = {vi, pr, dfs, dfo};
+                VkPipelineLibraryCreateInfoKHR dlci{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
+                dlci.libraryCount = 4;
+                dlci.pLibraries = dlibs;
+                VkGraphicsPipelineCreateInfo dpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+                dpci.pNext = &dlci;
+                dpci.layout = pl.layout;
+                if (vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &dpci, nullptr, &pl.np_delta) != VK_SUCCESS) {
+                    pl.np_delta = VK_NULL_HANDLE;
+                }
+            }
+            host_log("Native+: pipeline %s: %s", pl.name.c_str(), pl.np_delta ? "the HDR draw linked" : "the HDR draw could not be linked");
+        }
+    }
     if (ok && g_library_relink) {
         // Queued at the first draw, which has the indexed loads' words 3 (queue_library_relink).
         std::copy(libs, libs + 4, pl.relink_libs);
@@ -11462,7 +11600,14 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
         vi.pVertexAttributeDescriptions = vertex_input->attributes.data();
     }
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    const GfxFixedState f = fixed_state(s);
+    GfxFixedState f = fixed_state(s);
+    // Native+: the glow's addition takes the menu's Bloom as its blend constant (Lantern's scaled
+    // glow; the draw sets the constant, draw_impl).
+    pl.np_scaled_glow = pl.np_pass == nativeplus::Pass::GlowAdd && !f.blends.empty() && nativeplus::glow_add_blend(f.blends[0]);
+    if (pl.np_scaled_glow) {
+        static std::atomic<int> logs{0};
+        if (logs.fetch_add(1) < 4) host_log("Native+: pipeline %s: the glow's addition weighted by the menu's Bloom", pl.name.c_str());
+    }
     // The pipeline manifest: a pipeline the start built from a recipe is
     // taken as it is; one built here goes into the manifest for the next.
     const std::uint64_t content_key = g_pmanifest.recording.load(std::memory_order_relaxed) && recipe_recordable(s)
@@ -11600,6 +11745,34 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
         return false;
     }
     if (content_key && !t_replaying) recipe_note_created(pl, content_key);
+    // Native+: the composite's HDR draw, built whole as the pipeline was (the same state and
+    // dynamic state), its fragment stage and its additive blend (linked: link_gfx_pipeline).
+    if (!linked && pl.np_stage.module && !pl.np_delta) {
+        if (f.color_formats.size() != 1 || f.depth_format != VK_FORMAT_UNDEFINED || f.stencil_format != VK_FORMAT_UNDEFINED) {
+            host_log("Native+: pipeline %s: not one colour target alone; no HDR draw", pl.name.c_str());
+        } else {
+            std::vector<VkPipelineShaderStageCreateInfo> dstages = stages;
+            for (VkPipelineShaderStageCreateInfo& st : dstages) {
+                if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+                    st.module = pl.np_stage.module;
+                    st.pNext = nullptr;
+                    st.flags = 0;
+                }
+            }
+            const VkPipelineColorBlendAttachmentState delta = nativeplus::delta_blend();
+            VkPipelineColorBlendStateCreateInfo dcb = cb;
+            dcb.attachmentCount = 1;
+            dcb.pAttachments = &delta;
+            VkGraphicsPipelineCreateInfo dpci = gpci;
+            dpci.stageCount = static_cast<std::uint32_t>(dstages.size());
+            dpci.pStages = dstages.data();
+            dpci.pColorBlendState = &dcb;
+            if (vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &dpci, nullptr, &pl.np_delta) != VK_SUCCESS) {
+                pl.np_delta = VK_NULL_HANDLE;
+            }
+            host_log("Native+: pipeline %s: %s", pl.name.c_str(), pl.np_delta ? "the HDR draw built" : "the HDR draw could not be built");
+        }
+    }
     pl.raster_discard = f.rasterizer_discard;
     vk_debug_name(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<std::uint64_t>(pl.pipeline), pl.name.c_str());  // the layer's draw messages name it
     const auto ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -13702,6 +13875,15 @@ void drain_target_blocks_locked() {
     if (!on || !image_heap_classes_on() || loading_screen_now()) return;
     if (image_heap_spare_in_play() && image_heap_avoided_block_locked() < 0) return;
     static std::uint64_t last_ms = 0, began_ms = 0, quiet_until_ms = 0;
+    // BBHOST_TEST_TARGET_DRAIN=1 (a test switch): any targets' block with the
+    // room elsewhere drains, 2 s apart - the moves a long session makes now
+    // and then, made over and over (the device lost in a draw reading a moved
+    // target, players' logs on NVIDIA, 2026-10 to 11).
+    static const bool test_often = [] {
+        const char* e = std::getenv("BBHOST_TEST_TARGET_DRAIN");
+        return e && e[0] == '1';
+    }();
+    const std::uint64_t quiet_ms = test_often ? 2000 : 30000;
     const std::uint64_t now = steady_ms();
     if (now - last_ms < 1000) return;
     last_ms = now;
@@ -13723,14 +13905,14 @@ void drain_target_blocks_locked() {
         image_heap_avoid_block_locked(-1);
         td_block = -1;
         ++g_td_emptied;
-        quiet_until_ms = now + 30000;
+        quiet_until_ms = now + quiet_ms;
         return;
     }
-    if (block >= 0 && now - began_ms >= 30000) {  // something in it stays: let it be
+    if (block >= 0 && now - began_ms >= (test_often ? 5000u : 30000u)) {  // something in it stays: let it be
         image_heap_avoid_block_locked(-1);
         td_block = -1;
         ++g_td_gave_up;
-        quiet_until_ms = now + 30000;
+        quiet_until_ms = now + quiet_ms;
         return;
     }
     if (block < 0) {
@@ -13738,7 +13920,7 @@ void drain_target_blocks_locked() {
         std::uint64_t used = 0, room = 0;
         const int c = image_heap_target_drain_candidate_locked(&used, &room);
         constexpr std::uint64_t kMostUsed = 64ull << 20, kMostUsedPressed = 160ull << 20, kSpare = 32ull << 20;
-        if (c < 0 || used > (pressed ? kMostUsedPressed : kMostUsed) || room < used + kSpare) return;
+        if (c < 0 || used > (test_often ? (1ull << 30) : pressed ? kMostUsedPressed : kMostUsed) || room < used + kSpare) return;
         if (used > kMostUsed) ++g_td_pressed;
         if (textures_block_pinned_locked(c)) {
             if (!textures_relocate_block_locked(c)) {
@@ -13754,7 +13936,7 @@ void drain_target_blocks_locked() {
         began_ms = now;
         ++g_td_blocks;
         static int logs = 0;
-        if (logs++ < 8)
+        if (logs++ < (test_often ? 200 : 8))
             host_log("render: the targets' image heap block %d holds %llu MiB, the other targets' blocks %llu MiB of free room: its images "
                      "move there (BBHOST_HEAP_TARGET_DRAIN=0 keeps them)",
                      block, static_cast<unsigned long long>(used >> 20), static_cast<unsigned long long>(room >> 20));
@@ -14098,6 +14280,9 @@ std::size_t format_bytes_per_pixel(VkFormat format) {
 }
 
 std::size_t rt_bytes_per_pixel(const RtImage& r) { return format_bytes_per_pixel(r.format); }
+// What a pixel takes in guest memory: the game's format's size, also for a Native+ chain target
+// (RGBA16F images of 8-bit targets, RtImage::guest).
+std::size_t rt_guest_bytes_per_pixel(const RtImage& r) { return format_bytes_per_pixel(rt_guest_format(r)); }
 
 // Recognised fill shader: the whole image is this constant. The V# byte count
 // is the tiled allocation, often a few rows larger (or a 1024² slice) than
@@ -14151,7 +14336,7 @@ void clear_image_locked(RtImage& r, const float rgba[4], std::uint32_t first_lay
 
 std::size_t rt_size_bytes(const RtImage& r) {
     if (r.layers > 1 && r.slice_bytes) return static_cast<std::size_t>(r.slice_bytes) * r.layers;
-    const std::size_t bpp = r.depth ? (r.format == VK_FORMAT_D16_UNORM ? 2 : 4) : rt_bytes_per_pixel(r);
+    const std::size_t bpp = r.depth ? (r.format == VK_FORMAT_D16_UNORM ? 2 : 4) : rt_guest_bytes_per_pixel(r);
     return static_cast<std::size_t>(r.width) * r.height * bpp;
 }
 
@@ -14284,13 +14469,15 @@ bool render_clear_by_fill_locked(std::uint64_t va, std::size_t bytes, std::uint3
     if (it == g_rts.end()) return false;
     RtImage& r = it->second;
     float rgba[4] = {};
-    const bool bgra = r.format == VK_FORMAT_B8G8R8A8_UNORM || r.format == VK_FORMAT_B8G8R8A8_SRGB;
+    // A Native+ chain target's memory is the game's 8-bit format (RtImage::guest).
+    const VkFormat gf = rt_guest_format(r);
+    const bool bgra = gf == VK_FORMAT_B8G8R8A8_UNORM || gf == VK_FORMAT_B8G8R8A8_SRGB;
     if (r.depth) {
         float f;
         std::memcpy(&f, &value, 4);
         rgba[0] = r.format == VK_FORMAT_D32_SFLOAT || r.format == VK_FORMAT_D32_SFLOAT_S8_UINT ? f : static_cast<float>(value & 0xffffff) / 16777215.0f;
-    } else if (value != 0 && rt_bytes_per_pixel(r) == 4 &&
-               (r.format == VK_FORMAT_R8G8B8A8_UNORM || r.format == VK_FORMAT_R8G8B8A8_SRGB || bgra)) {
+    } else if (value != 0 && rt_guest_bytes_per_pixel(r) == 4 &&
+               (gf == VK_FORMAT_R8G8B8A8_UNORM || gf == VK_FORMAT_R8G8B8A8_SRGB || bgra)) {
         // Unpacked as the memory layout the shader would see (RGBA order).
         rgba[0] = (value & 0xff) / 255.0f;
         rgba[1] = ((value >> 8) & 0xff) / 255.0f;
@@ -15342,7 +15529,12 @@ bool record_target_copy_raw_locked(RtImage& src, RtImage& dst, std::uint32_t wid
         region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.extent = {width, height, 1};
-        rec().copy_image(src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        // A Native+ chain target (RGBA16F) and the game's 8-bit image of it: converted.
+        if (format_bytes_per_pixel(src.format) != format_bytes_per_pixel(dst.format)) {
+            rec().blit_image(src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        } else {
+            rec().copy_image(src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        }
     }
     if (g.profile) profile_end_locked();
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -16057,16 +16249,16 @@ const bool g_copy_overlap = [] {
 bool copy_overlap_locked(RtImage& src, std::uint64_t src_base, std::uint64_t dst_base, std::size_t bytes, VkFormat snap_format,
                          const char* via) {
     if (!g_copy_overlap) return false;
-    const std::size_t bpp = src.depth ? 4 : rt_bytes_per_pixel(src);
+    const std::size_t bpp = src.depth ? 4 : rt_guest_bytes_per_pixel(src);
     RtImage* dst = nullptr;
     const char* what = "";
     bool fresh = false;
     if (auto rt = g_rts.find(dst_base); rt != g_rts.end()) {
-        if (rt->second.depth || rt_bytes_per_pixel(rt->second) != bpp) return false;
+        if (rt->second.depth || rt_guest_bytes_per_pixel(rt->second) != bpp) return false;
         dst = &rt->second;
         what = "its target";
     } else if (auto st = g_snapshots.find(dst_base); st != g_snapshots.end()) {
-        if (rt_bytes_per_pixel(st->second) != bpp) return false;
+        if (rt_guest_bytes_per_pixel(st->second) != bpp) return false;
         dst = &st->second;
         what = "its snapshot";
     } else if (std::uint32_t t[8]; gx_resource_tsharp(dst_base, t)) {
@@ -16137,7 +16329,15 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
         return false;
     }
     const VkFormat snap_format = from_depth ? VK_FORMAT_R32_SFLOAT : src.format;
-    const std::size_t src_bytes = static_cast<std::size_t>(src.width) * src.height * (from_depth ? 4 : rt_bytes_per_pixel(src));
+    const std::size_t src_bytes = static_cast<std::size_t>(src.width) * src.height * (from_depth ? 4 : rt_guest_bytes_per_pixel(src));
+    // Native+: a copy of a 16-bit chain target makes its destination one too, from its next
+    // lookup (Lantern's NoteCopyTarget); until then the copy converts (record_target_copy_raw_locked).
+    if (!from_depth && src.guest != VK_FORMAT_UNDEFINED) {
+        if (auto d = g_rts.find(dst_base); d != g_rts.end() && !d->second.depth && d->second.guest == VK_FORMAT_UNDEFINED &&
+                                            nativeplus::note_copy(src_base, dst_base, d->second.width, d->second.height, d->second.format)) {
+            ++g_rt_gen;
+        }
+    }
     if (bytes < src_bytes) {
         // One destination long out of a larger target: its overlap.
         if (copy_overlap_locked(src, src_base, dst_base, bytes, snap_format, via)) return true;
@@ -16152,9 +16352,12 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
     // stayed at whatever the render half last left, which is how the composited
     // frame went black once the world started using that chain.
     RtImage* into = nullptr;
+    // A Native+ chain target and the game's own 8-bit image of it hold the same thing: a copy
+    // between them is made into the target there, converting (RtImage::guest).
     if (auto rt = g_rts.find(dst_base);
-        rt != g_rts.end() && !rt->second.depth && rt->second.format == snap_format && rt->second.width == src.width &&
-        rt->second.height == src.height) {
+        rt != g_rts.end() && !rt->second.depth &&
+        (rt->second.format == snap_format || (!from_depth && rt_guest_format(rt->second) == rt_guest_format(src))) &&
+        rt->second.width == src.width && rt->second.height == src.height) {
         into = &rt->second;
     }
     RtImage* snap = nullptr;
@@ -16175,6 +16378,7 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
             note_copy_refused_locked(kCopyRefusedNoImage, via, src_base, dst_base, bytes);
             return false;
         }
+        if (!from_depth) snap->guest = src.guest;  // a copy of a Native+ chain target is one too
         // A render target at the destination that did not match is now stale -
         // the copy overwrote the memory it stands for - and samplers would
         // still prefer it over the snapshot. Drop it.
@@ -17147,14 +17351,41 @@ bool draw_window_locked(std::uint64_t base, std::uint64_t bytes, Located& out) {
 }
 
 // GX's upload heap's buffer (stage 1c, host/gxvk.h): the one import over the
-// whole heap, found at its first binding (the renderer's lock held). With
-// none - the heap across two imports - its bindings take today's path. A
-// binding it does not bind is counted (gxvk::arena_no_backing).
+// whole heap, found at its first binding and again after any import is
+// retired (the renderer's lock held): a merge replaces the import, and the old
+// one is freed once the work recorded so far has run - a binding of its buffer
+// after that is a draw reading freed memory (the device lost, seen on Windows
+// at the arena's first runs past its proof). With none - the heap across two
+// imports - its bindings take today's path. A binding it does not bind is
+// counted (gxvk::arena_no_backing).
+// A run part's draw (BBHOST_RUN_COMMIT_ARENA) only reads what the fork found
+// (heap_prime_locked): the parts run at once on the run workers while the
+// command processor holds the lock for them, so none of them looks the heap up
+// again - a stale answer there takes today's path.
+struct HeapFound {
+    Located heap;
+    std::uint64_t heap_lo = 0;
+    bool tried = false;
+    std::uint64_t retired_at = 0;  // imports_retired_locked() when heap was found
+};
+HeapFound g_heap_found;  // under g.mu
 bool heap_located_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
-    static Located heap;
-    static std::uint64_t heap_lo = 0;
-    static bool tried = false;
+    Located& heap = g_heap_found.heap;
+    std::uint64_t& heap_lo = g_heap_found.heap_lo;
+    bool& tried = g_heap_found.tried;
+    std::uint64_t& retired_at = g_heap_found.retired_at;
+    if (run_part() && (!tried || imports_retired_locked() != retired_at)) {
+        gxvk::arena_no_backing();
+        return false;
+    }
+    if (tried && imports_retired_locked() != retired_at) {
+        tried = false;
+        heap = {};
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 4) host_log("gxvk arena: an import retired: the heap's import looked up again");
+    }
     if (!tried) {
+        retired_at = imports_retired_locked();
         std::uint64_t lo = 0, hi = 0;
         if (!gxvk::arena_heap(&lo, &hi)) {
             gxvk::arena_no_backing();
@@ -17174,6 +17405,22 @@ bool heap_located_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
     }
     loc = {heap.buffer, heap.offset + (va - heap_lo), heap.avail - (va - heap_lo)};
     return true;
+}
+// Before a run's fork (host_gpu_run_commit): the heap's import found now, so its parts' draws only read it.
+void heap_prime_locked() {
+    if (!gxvk::arena_wanted()) return;
+    std::uint64_t lo = 0, hi = 0;
+    if (!gxvk::arena_heap(&lo, &hi)) return;
+    Located unused;
+    heap_located_locked(lo, 1, unused);
+}
+// Whether this draw may bind GX's upload heap in place: not a list-mode draw (BBHOST_GXVK_LISTS), which commits
+// beside the command processor without its lock - the heap's import may be looked up again under it meanwhile.
+// Such a draw takes today's path for the heap (a snapshot), as with BBHOST_GXVK_ARENA=0.
+bool arena_here() {
+    if (!gxvk::arena_wanted()) return false;
+    const RunDraw* const r = t_run_draw;
+    return !(r && r->list);
 }
 
 // BBHOST_CB_RECORD_PROOF (host/cb_proof.h): the bytes a binding is about to
@@ -17670,7 +17917,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         // with it, which host/gxvk_arena.cpp proves as it binds - with no
         // copy-version, window, twin or pending-write lookup and no snapshot.
         bool in_heap = false;
-        if (outcome == kUnmapped && gxvk::arena_wanted() && gxvk::arena_bind(base, bytes, g.flushes, gxvk::kUseConstant, b.written))
+        if (outcome == kUnmapped && arena_here() && gxvk::arena_bind(base, bytes, g.flushes, gxvk::kUseConstant, b.written))
             in_heap = heap_located_locked(base, bytes, loc);  // (one it does not bind is counted there)
         // The rest of GX's upload heap (stage 1d.1, BBHOST_GXVK_HEAP_SNAP=1): a
         // renamed copy is snapshotted below with the lookups' answers known - no
@@ -19067,7 +19314,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         // proves the copy holds those bytes until the GPU has done with them).
         Located loc;
         bool heap_record = false;
-        if (gxvk::arena_wanted()) {
+        if (arena_here()) {
             const std::uint64_t rec_va = va - fe.offset;
             std::uint64_t lo = 0, hi = 0;
             if (gxvk::arena_heap(&lo, &hi) && rec_va >= lo && rec_va < hi) {
@@ -20060,6 +20307,53 @@ void clear_depth_layers_locked(RtImage& r, bool depth, bool stencil, float dval,
     g_clears.fetch_add(1);
 }
 
+// Depth and stencil cleared over a rectangle of layer 0 (a clear token's
+// GpuClearView::rect: a quadrant of the sun's shadow atlas). A transfer
+// clear takes whole layers only, so a pass whose render area is the
+// rectangle clears it as its load op - the area alone - and stores the rest
+// as it was.
+std::atomic<std::uint64_t> g_rect_clears{0};
+void clear_depth_rect_locked(RtImage& r, bool depth, bool stencil, float dval, std::uint32_t sval, const std::uint16_t rect[4]) {
+    if (r.view_clear && !g_in_view_flush) view_clear_apply_locked(r, kVcwClear);  // an owed clear is older than this one
+    begin_recording_locked();
+    render_end_pass_locked();
+    transfer_flush_locked();
+    const bool has_stencil = r.format != VK_FORMAT_D32_SFLOAT && r.format != VK_FORMAT_D16_UNORM;
+    stencil = stencil && has_stencil;
+    if (!depth && !stencil) return;
+    const std::uint32_t x = std::min<std::uint32_t>(rect[0], r.width), y = std::min<std::uint32_t>(rect[1], r.height);
+    const std::uint32_t w = std::min<std::uint32_t>(rect[2], r.width - x), h = std::min<std::uint32_t>(rect[3], r.height - y);
+    if (!w || !h) return;
+    if (r.managed_layout) {
+        rt_set_layout_locked(r, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false);
+    } else {
+        ensure_initialised(r);
+    }
+    // What read or wrote the image before (the lighting's samples of it) ends first.
+    VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    before.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                           0, 1, &before, 0, nullptr, 0, nullptr);
+    VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    da.imageView = attachment_view(r, 0);
+    da.imageLayout = r.managed_layout ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    da.clearValue.depthStencil = VkClearDepthStencilValue{dval, sval & 0xff};
+    VkRenderingAttachmentInfo sa = da;
+    da.loadOp = depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+    sa.loadOp = stencil ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{static_cast<std::int32_t>(x), static_cast<std::int32_t>(y)}, {w, h}};
+    ri.layerCount = 1;
+    ri.pDepthAttachment = &da;
+    ri.pStencilAttachment = has_stencil ? &sa : nullptr;
+    rec().begin_rendering(ri);
+    rec().end_rendering(true);  // its writes before what follows (record_pass_barrier)
+    g_clears.fetch_add(1);
+    g_rect_clears.fetch_add(1, std::memory_order_relaxed);
+}
+
 }  // namespace
 
 namespace gpu {
@@ -20356,6 +20650,22 @@ bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* 
         cc.height = r->height;
         cc.layers = r->layers;
         cc.kind = kind;
+    }
+    if (c.depth && c.rect[2] && c.rect[3]) {
+        // A part of the view (GpuClearView::rect): made now, an older clear first.
+        if (r->htile_clear_pending) {
+            r->htile_clear_pending = false;
+            float dval;
+            std::memcpy(&dval, &r->htile_clear_depth, 4);
+            clear_depth_layers_locked(*r, true, true, dval, r->htile_clear_stencil, 0, r->layers);
+        }
+        const DepthClearPlanes planes = depth_clear_planes(c);
+        if (copy_elide_live()) copy_elide_touch_locked(r->base, copy_elide::kWrite);
+        clear_depth_rect_locked(*r, planes.depth, planes.stencil, planes.depth_value, planes.stencil_value, c.rect);
+        const copy_census::As census_part(copy_census::kTouchClearPart);
+        rt_written(*r);
+        g_cv_by_image[r->base].last_write = r->last_write;
+        return true;
     }
     static const bool lazy = [] {
         const char* e = std::getenv("BBHOST_GX_CLEAR_LAZY");
@@ -22705,6 +23015,7 @@ static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
 }
 
 bool host_gpu_draw(const GpuDraw& d) {
+    BB_ZONE("draw");
     // Copy elision's compare: the canaries of the targets the draw was proven to write whole, counted once it is
     // recorded (its packet handed over) - before a run's parts follow it.
     struct CanaryAfter {
@@ -23640,6 +23951,7 @@ void run_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, std::u
 
 }  // namespace
 
+
 // The temporal upscaler's frame (host/upscale_pass.cpp, its call point in
 // draw_impl): the scene and its depth as learned, the scene's write the last
 // upscale followed, and the jitter. Every draw with the G-buffer's depth that
@@ -23661,6 +23973,10 @@ struct UpscaleFrame {
     std::uint32_t frame = 0;     // upscales so far: the jitter's index
     float jx = 0.0f, jy = 0.0f;  // this frame's offset, render pixels
     bool jittered = false;       // a draw had it since the last upscale
+    // The offset the draws had (the sign of BBHOST_UPSCALE_JITTER in it) and
+    // their viewport's size: the reflections' matrices take it as clip space's
+    // (ssr_unjitter_locked).
+    float moved_x = 0.0f, moved_y = 0.0f, vp_w = 0.0f, vp_h = 0.0f;
 };
 UpscaleFrame g_upscale;  // under g.mu
 // A plugin's look (host/scene_look.h) takes the camera's draws as the
@@ -23855,6 +24171,83 @@ float upscale_jitter_sign() {
 }
 bool upscale_jitter_on() { return upscale_jitter_sign() != 0.0f; }
 
+// The game's screen-space reflections (GXSsr, pl.ssr) march through the
+// G-buffer's depth, which the camera's draws wrote moved by the upscaler's
+// jitter (UpscaleFrame), with the camera's matrices as the game made them,
+// which know nothing of it. A pixel's depth is then that of a point a fraction
+// of a pixel away: on a surface seen at a low angle (a street, a floor) its
+// position comes out above or below the surface, and every other frame's rays
+// start under it and hit it at once - horizontal streaks through the
+// reflections, Half's most (Quarter's averaged away), clean with the jitter
+// off (docs/rendering.md). So the pass's matrices are given the frame's
+// offset, written into the game's constants before the stage copies them:
+// its constant buffer's dwords 0-15 take the pixel's clip position to the
+// view (unprojecting at the pixel less the offset), 16-27 the view to clip
+// space with w the view's z (projecting to the moved screen), 48-63 a hit's
+// clip position to last frame's picture (from the hit less the offset).
+// BBHOST_SSR_UNJITTER=0: the matrices as the game made them (a test); =neg:
+// the offset the other way (a test of its sign).
+bool ssr_unjitter_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_SSR_UNJITTER");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+float ssr_unjitter_sign() {
+    static const float sign = [] {
+        const char* e = std::getenv("BBHOST_SSR_UNJITTER");
+        return e && std::strcmp(e, "neg") == 0 ? -1.0f : 1.0f;
+    }();
+    return sign;
+}
+// The base of the constant buffer it changed, or 0.
+std::uint64_t ssr_unjitter_locked(const gcn::TranslateResult& meta, const std::uint32_t* user, const GxStageRecords* gx) {
+    const UpscaleFrame& u = g_upscale;
+    if (!u.jittered || u.vp_w < 1.0f || u.vp_h < 1.0f) return 0;
+    // The buffer the matrices are in: the one reaching dword 79 (the pass's
+    // other is a few dwords).
+    std::size_t at = meta.buffers.size();
+    for (std::size_t i = 0; i < meta.buffers.size() && i < 16; ++i) {
+        if (meta.buffers[i].max_dw >= 64 && (at == meta.buffers.size() || meta.buffers[i].max_dw > meta.buffers[at].max_dw)) at = i;
+    }
+    if (at == meta.buffers.size()) return 0;
+    const std::uint64_t base = velo_matrix_base(meta, at, user, gx);
+    if (!base) return 0;
+    auto* f = reinterpret_cast<float*>(static_cast<std::uintptr_t>(base));
+    // The game's own values: those of the last change when the buffer still
+    // holds what was written into it then (a second draw of the pass, or a
+    // buffer the game did not write again), so the offset is never taken twice.
+    static std::uint64_t last_base = 0;
+    static float game[64], wrote[64];
+    if (!(base == last_base && std::memcmp(f, wrote, sizeof(wrote)) == 0)) std::memcpy(game, f, sizeof(game));
+    for (int k = 0; k < 64; ++k) {
+        if (!std::isfinite(game[k])) return 0;
+    }
+    // The offset in the pass's clip space: x right, y up (its texture
+    // coordinate is 0.5 - 0.5 y), the draws' moved down the screen.
+    const float dx = ssr_unjitter_sign() * 2.0f * u.moved_x / u.vp_w;
+    const float dy = ssr_unjitter_sign() * -2.0f * u.moved_y / u.vp_h;
+    float m[64];
+    std::memcpy(m, game, sizeof(m));
+    for (const int first : {0, 48}) {  // unprojections: column 3 less the offset along columns 0 and 1
+        for (int r = 0; r < 4; ++r) {
+            float* row = m + first + 4 * r;
+            row[3] -= dx * row[0] + dy * row[1];
+        }
+    }
+    m[16 + 2] += dx;  // the projection's x and y rows: the offset times w (the view's z)
+    m[20 + 2] += dy;
+    std::memcpy(f, m, sizeof(m));
+    std::memcpy(wrote, m, sizeof(wrote));
+    last_base = base;
+    static std::atomic<int> logs{0};
+    if (logs.fetch_add(1, std::memory_order_relaxed) < 2)
+        host_log("render: reflections: the jitter (%.3f, %.3f px of %.0fx%.0f) given to their matrices (constant buffer %zu)", u.moved_x,
+                 u.moved_y, u.vp_w, u.vp_h, at);
+    return base;
+}
+
 // OnePass cube shadows (the debug menu's "OnePass CubeShadow", the graphics
 // manager's +0x78b3, which BBHOST_ONEPASS=1 holds on): each caster is drawn
 // once, its GS (7c49f753's and the like) putting each triangle in the six
@@ -23966,6 +24359,290 @@ static void onepass_faces(const float* f, float out[6][16]) {
 }
 
 void publish_run_targets_locked(const RunTargets& m);  // stage 4b.1b (below)
+
+namespace gpu {
+void render_targets_changed_locked() { ++g_rt_gen; }
+}  // namespace gpu
+
+// ---- Native+ HDR: the pre-HUD snapshot (host/nativeplus.h) ----
+// A copy of the chain target the game's first Scaleform draw of a frame draws into, taken just
+// before that draw; at the display copy (which copies the finished frame, HUD included, into a
+// display buffer) it goes with that display buffer, for the presenter to tell the HUD from the
+// scene. A frame with a scene but no HUD is its own snapshot (a copy of the target the display
+// copy reads: the last chain target drawn). A ring of four RGBA16F images: one is taken a frame,
+// and a display buffer is drawn again only once its frame was shown. Under g.mu.
+namespace {
+struct NpSnapImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    bool initialised = false;
+};
+struct NpSnapshots {
+    std::uint32_t w = 0, h = 0;
+    NpSnapImage ring[4];
+    int next = 0;
+    int taken = -1;                // this frame's, at its first UI draw
+    bool scene = false;            // a composite was drawn since the last display copy
+    std::uint64_t last_chain = 0;  // the last chain target a draw other than Scaleform's wrote
+    std::unordered_map<std::uint64_t, int> by_display;        // display buffer -> ring index
+    std::vector<std::pair<std::uint64_t, NpSnapImage>> dead;  // retired at a flip count
+} g_np_snap;
+
+void np_snap_destroy(NpSnapImage& s) {
+    if (s.view) vkDestroyImageView(g.device, s.view, nullptr);
+    if (s.image) vkDestroyImage(g.device, s.image, nullptr);
+    if (s.memory) vkFreeMemory(g.device, s.memory, nullptr);
+    s = NpSnapImage{};
+}
+
+bool np_snap_ring_locked(std::uint32_t w, std::uint32_t h) {
+    NpSnapshots& n = g_np_snap;
+    const std::uint64_t flip = hle_video_flip_count();
+    for (auto it = n.dead.begin(); it != n.dead.end();) {
+        if (it->first <= flip) {
+            np_snap_destroy(it->second);
+            it = n.dead.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (n.w == w && n.h == h && n.ring[0].image) return true;
+    for (NpSnapImage& s : n.ring) {
+        if (s.image) n.dead.emplace_back(flip + 8, s);  // the presenter may still read it
+        s = NpSnapImage{};
+    }
+    n.by_display.clear();
+    n.taken = -1;
+    n.w = w;
+    n.h = h;
+    const MemOwner owner("Native+ pre-HUD snapshots");  // four RGBA16F frames: ~265 MB at 4K
+    for (NpSnapImage& s : n.ring) {
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = nativeplus::kChainFormat;
+        ici.extent = {w, h, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(g.device, &ici, nullptr, &s.image) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(g.device, s.image, &req);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &s.memory) != VK_SUCCESS ||
+            vkBindImageMemory(g.device, s.image, s.memory, 0) != VK_SUCCESS) {
+            np_snap_destroy(s);
+            return false;
+        }
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = s.image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = nativeplus::kChainFormat;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(g.device, &vci, nullptr, &s.view) != VK_SUCCESS) {
+            np_snap_destroy(s);
+            return false;
+        }
+    }
+    host_log("Native+: pre-HUD snapshots %ux%u", w, h);
+    return true;
+}
+
+// A copy of `src` into the ring's next image: its index, or -1.
+int np_snap_copy_locked(RtImage& src) {
+    if (src.depth || src.layers != 1 || !src.initialised || !np_snap_ring_locked(src.width, src.height)) return -1;
+    NpSnapshots& n = g_np_snap;
+    const int idx = n.next;
+    n.next = (n.next + 1) % 4;
+    NpSnapImage& s = n.ring[idx];
+    if (src.view_clear) view_clear_apply_locked(src, kVcwCopy);
+    begin_recording_locked();
+    render_end_pass_locked();
+    if (!s.initialised) {
+        image_barrier(g_cmd(), s.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+                      VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        s.initialised = true;
+    }
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    VkImageCopy region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {src.width, src.height, 1};
+    if (format_bytes_per_pixel(src.format) != format_bytes_per_pixel(nativeplus::kChainFormat)) {
+        rec().blit_image(src.image, VK_IMAGE_LAYOUT_GENERAL, s.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    } else {
+        rec().copy_image(src.image, VK_IMAGE_LAYOUT_GENERAL, s.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    }
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    return idx;
+}
+
+bool np_scaleform(const GpuDraw& d) { return d.gx_token && d.gx_token_kind && std::strcmp(d.gx_token_kind, "scaleform") == 0; }
+
+// Before a draw: Scaleform's first draw of a frame into a chain target takes the snapshot.
+void np_before_draw_locked(const GpuDraw& d, const DrawState& s) {
+    NpSnapshots& n = g_np_snap;
+    if (np_scaleform(d) && n.scene && n.taken < 0 && s.color[0] && s.color[0]->guest != VK_FORMAT_UNDEFINED) {
+        n.taken = np_snap_copy_locked(*s.color[0]);
+    }
+}
+
+// After a draw: its target joins the chain if it is part of it; the display copy hands the
+// frame's snapshot to its display buffer.
+void np_after_draw_locked(const GpuDraw& d, const DrawState& s, const GfxPipeline& pl, std::uint32_t ps_hash) {
+    NpSnapshots& n = g_np_snap;
+    RtImage* rt = s.color[0];
+    if (!rt || rt->depth) return;
+    if (pl.np_pass == nativeplus::Pass::Composite) n.scene = true;
+    if (pl.np_pass == nativeplus::Pass::DisplayCopy) {
+        nativeplus::gpu_settings_update();  // once a frame here too: the presenter may have none (headless)
+        int idx = n.taken;
+        if (n.scene && idx < 0 && n.last_chain) {
+            if (const auto it = g_rts.find(n.last_chain); it != g_rts.end() && it->second.guest != VK_FORMAT_UNDEFINED) {
+                idx = np_snap_copy_locked(it->second);
+            }
+        }
+        if (n.scene && idx >= 0) {
+            n.by_display[rt->base] = idx;
+        } else {
+            n.by_display.erase(rt->base);
+        }
+        n.taken = -1;
+        n.scene = false;
+    } else if (!np_scaleform(d) && rt->guest != VK_FORMAT_UNDEFINED) {
+        n.last_chain = rt->base;
+    }
+    if (pl.np_pass != nativeplus::Pass::None && nativeplus::note_target(ps_hash, rt->base, rt->width, rt->height, rt_guest_format(*rt))) {
+        ++g_rt_gen;  // the targets' lookups answer again: RGBA16F from the next one
+    }
+}
+}  // namespace
+
+namespace nativeplus {
+bool snapshot_for_display(std::uint64_t display_va, Snapshot& out) {
+    const auto it = g_np_snap.by_display.find(display_va);
+    if (it == g_np_snap.by_display.end() || it->second < 0 || it->second >= 4) return false;
+    const NpSnapImage& s = g_np_snap.ring[it->second];
+    if (!s.view || !s.initialised) return false;
+    out.image = s.image;
+    out.view = s.view;
+    out.width = g_np_snap.w;
+    out.height = g_np_snap.h;
+    return true;
+}
+}  // namespace nativeplus
+// BBHOST_DRAW_CENSUS=3 (draw_impl, after the images' prefetch): how often a draw's state is the draw before's, by
+// fingerprint, and whether what the state decides - the pipeline key, the pipeline, the views and samplers - then
+// matched as well. Each draw's first difference from the draw before is counted by kind, and the fingerprint is looked
+// for among the recording's last eight draws too (a pass alternating two materials). Under g.mu.
+void draw_repeat_census(const GpuDraw& d, const GpuDrawInputs& in, const DrawState& s, const GxStageRecords* const gx_stage[2],
+                        std::uint64_t key, const void* pipeline, const StageImages stage_images[2]) {
+    enum Part { kPrograms, kStateIds, kTargets, kLayouts, kViews, kSamplers, kParts };
+    static const char* const kPartName[kParts] = {"programs", "state objects", "targets", "descriptor layouts", "views", "samplers"};
+    struct Seen {
+        std::uint64_t part[kParts] = {}, all = 0, key = 0, images = 0, serial = ~0ull;
+        const void* pipeline = nullptr;
+    };
+    static Seen last, ring[8];
+    static unsigned ring_at = 0;
+    static std::uint64_t draws = 0, no_records = 0, same = 0, same_ring = 0, same_key = 0, same_pl = 0, same_images = 0;
+    static std::uint64_t first_diff[kParts] = {}, other_serial = 0, since = 0;
+    if (!since) since = hle_video_flip_count();
+    ++draws;
+    const GxDrawObjects* o = d.gx_objects;
+    if (!o || !gx_stage[0]) {
+        ++no_records;
+        last = Seen{};
+        return;
+    }
+    Seen now;
+    now.serial = g.record_serial;
+    {
+        const std::uint64_t p[] = {o->vs_prog_id, o->ps_prog_id, o->il_id, in.program_fp, o->vtx_ud, s.prim, o->shader[1], o->shader[2], o->shader[3]};
+        now.part[kPrograms] = fnv1a(s.hlsl_salt, sizeof(s.hlsl_salt), fnv1a(p, sizeof(p)));
+        const std::uint64_t q[] = {o->blend_id, o->depth_stencil_id, o->raster_id, o->gbuffer ? 1u : 0u, s.gx_blend ? 1u : 0u};
+        now.part[kStateIds] = fnv1a(q, sizeof(q));
+        now.part[kTargets] = fnv1a(s.color, sizeof(s.color), fnv1a(&s.depth, sizeof(s.depth), fnv1a(s.color_mask, sizeof(s.color_mask))));
+    }
+    std::uint64_t layouts = 0, views = 0, samplers = 0;
+    for (int st = 0; st < 2; ++st) {
+        const GxStageRecords* r = gx_stage[st];
+        if (!r) {
+            layouts = fnv1a(&st, sizeof(st), layouts);
+            continue;
+        }
+        const std::uint64_t l[] = {r->desc_fp, r->ndesc, r->mask[0], r->mask[1], r->mask[2], r->obj_tex_set, r->obj_smp_set,
+                                   r->obj_smp_default, r->obj_cb_set, r->has_ctx_block ? 1u : 0u};
+        layouts = fnv1a(l, sizeof(l), layouts);
+        for (std::uint64_t m = r->obj_tex_set; m; m &= m - 1) {
+            const int j = __builtin_ctzll(m);
+            views = r->obj_tex_id[j] ? fnv1a(&r->obj_tex_id[j], 4, views) : fnv1a(r->obj_tex + j * 32, 32, views ^ 1);
+        }
+        for (std::uint32_t m = r->obj_smp_set | r->obj_smp_default; m; m &= m - 1) samplers = fnv1a(r->obj_smp + __builtin_ctz(m) * 32, 32, samplers);
+    }
+    now.part[kLayouts] = layouts;
+    now.part[kViews] = views;
+    now.part[kSamplers] = samplers;
+    now.all = fnv1a(now.part, sizeof(now.part));
+    now.key = key;
+    now.pipeline = pipeline;
+    std::uint64_t ih = 0;
+    for (int st = 0; st < 2; ++st) {
+        for (const StageImages::Image& im : stage_images[st].images) {
+            const std::uint64_t v[] = {reinterpret_cast<std::uintptr_t>(im.view), im.dim, im.arrayed ? 1u : 0u, im.resolved ? 1u : 0u};
+            ih = fnv1a(v, sizeof(v), ih);
+        }
+        ih = fnv1a(stage_images[st].samplers.data(), stage_images[st].samplers.size() * sizeof(VkSampler), ih ^ 0x5a);
+    }
+    now.images = ih;
+    if (last.all && last.serial != now.serial) ++other_serial;
+    if (last.all && last.all == now.all) {
+        ++same;
+        same_key += last.key == now.key;
+        same_pl += last.pipeline == now.pipeline;
+        same_images += last.images == now.images;
+    } else if (last.all) {
+        for (int k = 0; k < kParts; ++k) {
+            if (last.part[k] != now.part[k]) {
+                ++first_diff[k];
+                break;
+            }
+        }
+        for (const Seen& w : ring) same_ring += w.all == now.all && w.serial == now.serial;
+    }
+    last = now;
+    ring[ring_at++ & 7] = now;
+    const std::uint64_t flip = hle_video_flip_count();
+    if (flip >= since + 600) {
+        const double n = static_cast<double>(flip - since);
+        std::string firsts;
+        for (int k = 0; k < kParts; ++k) {
+            char t[64];
+            std::snprintf(t, sizeof(t), " %s %.0f;", kPartName[k], static_cast<double>(first_diff[k]) / n);
+            firsts += t;
+        }
+        host_log("repeat census: %.0f draws a flip (%.0f without GX records), %.0f with the draw before's state (by fingerprint) - of "
+                 "those the pipeline key the same %.0f, the pipeline %.0f, the views and samplers %.0f; %.0f others the state of one of "
+                 "the recording's last eight; a draw's first difference from the draw before:%s; recordings changed between two draws %.0f",
+                 static_cast<double>(draws) / n, static_cast<double>(no_records) / n, static_cast<double>(same) / n,
+                 static_cast<double>(same_key) / n, static_cast<double>(same_pl) / n, static_cast<double>(same_images) / n,
+                 static_cast<double>(same_ring) / n, firsts.c_str(), static_cast<double>(other_serial) / n);
+        draws = no_records = same = same_ring = same_key = same_pl = same_images = other_serial = 0;
+        for (std::uint64_t& v : first_diff) v = 0;
+        since = flip;
+    }
+}
+
 static bool draw_impl(const GpuDraw& d) {
     g_draw_dummies = 0;  // the draw record takes the count of this draw's
     t_draw_pipeline = nullptr;
@@ -24386,6 +25063,35 @@ static bool draw_impl(const GpuDraw& d) {
     static const std::string no_name = "none";
     const std::vector<std::uint32_t>& ps_words = ps_cp ? ps_cp->words : no_words;
     const std::string& ps_name = ps_cp ? ps_cp->name : no_name;
+    // BBHOST_SKIP_SHADERS=<name>[,<name>...]: draws whose vertex (or geometry)
+    // or pixel shader has one of these names are not drawn - finding which
+    // draws make what on screen (a debug switch; logged once a name).
+    {
+        static const std::vector<std::string> skip = [] {
+            std::vector<std::string> v;
+            const char* e = std::getenv("BBHOST_SKIP_SHADERS");
+            std::string cur;
+            for (const char* p = e ? e : ""; ; ++p) {
+                if (!*p || *p == ',') {
+                    if (!cur.empty()) v.push_back(cur);
+                    cur.clear();
+                    if (!*p) break;
+                } else {
+                    cur.push_back(*p);
+                }
+            }
+            return v;
+        }();
+        if (!skip.empty()) {
+            for (const std::string& n : skip) {
+                if (n == ps_name || n == vs_name) {
+                    static std::atomic<int> logged{0};
+                    if (logged.fetch_add(1, std::memory_order_relaxed) < 4) host_log("render: a draw of %s+%s skipped (BBHOST_SKIP_SHADERS)", vs_name.c_str(), ps_name.c_str());
+                    return false;
+                }
+            }
+        }
+    }
     std::uint64_t vs_hash = vs_cp->hash;
     std::uint64_t fetch_hash = 0;
     // GX draws carry their geometry from the call: compare mode
@@ -24529,6 +25235,22 @@ static bool draw_impl(const GpuDraw& d) {
     const std::vector<std::uint32_t>& fetch_words = fetch ? fetch->words : no_words;
     draw_stamp.to(kRenderCostPrograms);
     const std::uint64_t ps_hash = ps_cp ? ps_cp->hash : 0;
+    // Native+ HDR (host/nativeplus.h): the draws it acts on - its passes, a Scaleform draw that
+    // takes the pre-HUD snapshot, the display copy that hands it over - change its state and may
+    // record a copy: committed in order (a run part stops at them).
+    const std::uint32_t np_hash = nativeplus::on() ? nativeplus::hash_of_name(ps_name) : 0u;
+    const nativeplus::Pass np_pass = np_hash ? nativeplus::pass_of(np_hash) : nativeplus::Pass::None;
+    if (nativeplus::on()) {
+        const bool np_ui = np_scaleform(d) && g_np_snap.scene && g_np_snap.taken < 0 && s.color[0] && s.color[0]->guest != VK_FORMAT_UNDEFINED;
+        if ((np_pass != nativeplus::Pass::None || np_ui) && run_part_stop(kRunStopOrder)) return false;
+        if (np_ui) np_before_draw_locked(d, s);
+        // A display copy in a frame without HUD: its own snapshot, the image it reads, before it.
+        if (np_pass == nativeplus::Pass::DisplayCopy && g_np_snap.scene && g_np_snap.taken < 0 && g_np_snap.last_chain) {
+            if (const auto it = g_rts.find(g_np_snap.last_chain); it != g_rts.end() && it->second.guest != VK_FORMAT_UNDEFINED) {
+                g_np_snap.taken = np_snap_copy_locked(it->second);
+            }
+        }
+    }
     // Rendering from GX resolves resources from the draw's
     // records where they cover a binding.
     // BBHOST_SF_SNAPSHOT=0: Scaleform draws read their constant buffers from
@@ -24956,6 +25678,11 @@ static bool draw_impl(const GpuDraw& d) {
     // Phase 2 B1: an exact point copy left undrawn, a pending copy in its place (in order only).
     if (!part && g_elide_draws && copy_elide_point_copy_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images)) return true;
     draw_stamp.to(kRenderCostPrefetch);
+    // BBHOST_DRAW_CENSUS=3: whether a draw's state repeats the draw before's - its programs, state objects, targets,
+    // descriptor layouts, views and samplers, the inputs of the sections from the programs to the images' prefetch -
+    // and whether the pipeline key, the pipeline and the images those sections made then repeat too (a fingerprint that
+    // matched while they differed misses an input: a fast path keyed on it would draw wrongly). A line every 600 flips.
+    if (g_draw_census == 3) draw_repeat_census(d, in, s, gx_stage, key, &pl, stage_images);
     // Render scale (engine/render_scale.cpp): the scene is the render size and
     // YEBIS's copy of it - the post chain's first pass, at the output size -
     // samples the upscaler's picture in its place (host/upscale_pass.cpp).
@@ -25890,12 +26617,30 @@ static bool draw_impl(const GpuDraw& d) {
         // A plugin taking the frames (plugin API 27, host/render_hooks.h): with
         // no upscaler's motion, the frame's first camera draw's.
         const bool hooks_read = !motion && render_hooks_on() && !upscale_camera_noted();
-        const bool camera = st == 0 && !gate && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect &&
-                            meta.buffers.size() <= 16 && pl.velo != 2 && (motion || cut_read || hooks_read);
+        // bbhost's own reflections (host/ssr_pass.cpp) the same, with no upscaler's motion: the frame's first draw into
+        // the G-buffer (six targets or more) whose vertex stage reads a view block - the scene's depth need not be
+        // known for it, as it is not with Upscaling off.
+        bool ssr_read = false;
+        if (st == 0 && !motion && !upscale_camera_noted() && s.depth && !s.rect && ssr_pass_on()) {
+            int bound = 0;
+            for (int t = 0; t < 8; ++t) bound += s.color[t] != nullptr;
+            ssr_read = bound >= 6;
+        }
+        const bool camera = st == 0 && !gate && s.depth && ((g_upscale.depth && s.depth->base == g_upscale.depth) || ssr_read) && !s.rect &&
+                            meta.buffers.size() <= 16 && pl.velo != 2 && (motion || cut_read || hooks_read || ssr_read);
         // A pass of the game's velocity map: its scale's constant buffer.
         if (st == 1 && !pl.velo_known) velo_classify(pl);
         const bool velo = st == 1 && pl.velo && pl.velo != 4 && s.color[0] && pl.velo_cb < meta.buffers.size() &&
                           meta.buffers.size() <= 16 && upscale_motion_on();
+        // The game's reflections given the frame's jitter (ssr_unjitter_locked),
+        // in its constants before this stage takes its copy of them.
+        if (st == 1 && pl.ssr && g_upscale.jittered && ssr_unjitter_on()) {
+            if (part) {
+                run_part_stop(kRunStopOrder);
+                return false;
+            }
+            if (const std::uint64_t changed = ssr_unjitter_locked(meta, params.user_sgpr, gx_stage[1])) cb_snapshot_forget(changed);
+        }
         // A mesh velocity draw's previous matrix made last frame's (velo_previous_locked),
         // in the game's constants before this stage takes its copy of them.
         if (st == 0 && pl.velo == 2 && d.index_va) upscale_capture_note_moving(d.index_va);
@@ -26071,8 +26816,24 @@ static bool draw_impl(const GpuDraw& d) {
                 host_log("%s", cl);
             }
         }
+        const bool census_cb = g_draw_census == 2 && st < 2 && meta.buffers.size() <= 16;
         resolve_stage_buffers(meta, params.user_sgpr, params, buffer_infos, onepass_given ? nullptr : gx_stage[st], cb_exact_bindings(), nullptr,
-                              gate || camera || velo ? gate_bases : nullptr);
+                              gate || camera || velo || census_cb ? gate_bases : nullptr);
+        if (census_cb) {
+            t_census_cbs[st] = static_cast<std::uint32_t>(std::min<std::size_t>(meta.buffers.size(), 8));
+            for (std::uint32_t i = 0; i < t_census_cbs[st]; ++i) {
+                const std::size_t bytes = static_cast<std::size_t>(meta.buffers[i].max_dw) * 4;
+                t_census_cb[st][i] = gate_bases[i] && bytes && hle_kernel_va_mapped(gate_bases[i], bytes)
+                                         ? fnv1a(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(gate_bases[i])), bytes) ^ bytes
+                                         : 0;
+                if (st == 0) {
+                    t_census_va[i] = t_census_cb[st][i] ? gate_bases[i] : 0;
+                    t_census_dw[i] = meta.buffers[i].max_dw;
+                }
+            }
+        } else if (g_draw_census == 2 && st < 2) {
+            t_census_cbs[st] = 0;
+        }
         if (camera) {
             for (std::size_t i = 0; i < meta.buffers.size() && !camera_draw; ++i)
                 camera_draw = upscale_camera_block_locked(gate_bases[i], static_cast<std::uint64_t>(meta.buffers[i].max_dw) * 4);
@@ -27065,6 +27826,33 @@ static bool draw_impl(const GpuDraw& d) {
             }
         }
     }
+    // bbhost's own screen space reflections (host/ssr_pass.cpp): what the deferred ambient pass samples (pixel
+    // shader 3fe9e964: the gloss, the depth, the normals, the specular colour, its occlusion, its cube-map specular)
+    // and the scene the light composite writes (8747a367+32e47788) are noted, and the pass runs at the first draw
+    // after that composite - in order, as the upscaler's work is.
+    if (ssr_pass_on()) {
+        if (s.depth && s.color[5]) {  // a G-buffer draw: its targets by role (gbuffer_targets_learn), and its depth
+            ssr_pass_note_gbuffer(g_gb_targets[0].load(std::memory_order_relaxed), g_gb_targets[1].load(std::memory_order_relaxed),
+                                  g_gb_targets[3].load(std::memory_order_relaxed), s.depth->base);
+        }
+        const std::size_t len = pl.name.size();
+        if (len >= 8 && pl.name.compare(len - 8, 8, "3fe9e964") == 0) {
+            std::uint64_t bases[8] = {};
+            int n = 0;
+            for (const StageImages::Image& im : stage_images[1].images) {
+                if (n < 8) bases[n++] = im.resolved ? image_base(im) : 0;
+            }
+            if (s.color[0]) ssr_pass_note_ambient(bases, n, s.color[0]->width, s.color[0]->height);
+        } else if (pl.name == "8747a367+32e47788") {
+            if (s.color[0]) ssr_pass_note_scene(s.color[0]->base, s.color[0]->width, s.color[0]->height);
+        } else if (ssr_pass_due()) {
+            if (part) {
+                run_part_stop(kRunStopOrder);
+                return false;
+            }
+            ssr_pass_run_locked();
+        }
+    }
     // The temporal upscaler's call point (host/upscale_pass.cpp): before the
     // first draw that samples the scene after its last write - the lit scene
     // and its transparency done, nothing of the post chain begun. The scene is
@@ -27115,6 +27903,25 @@ static bool draw_impl(const GpuDraw& d) {
             }
         }
         const bool writes_scene = scene_base && s.color[0] && s.color[0]->base == scene_base;
+        // TAA's particle mask (upscale_particles_copy_locked): the scene as it
+        // stands before the frame's first particle draw - a geometry shader's
+        // quads into the scene (Cainhurst's snow is 8e3f8dc4's: the glow bound
+        // beside it, never written, so the ember mask never saw it) - or a
+        // blended patch draw, the effects' billboards the game expands by
+        // tessellation (Central Yharnam's falling ash, 7f03e945+: no geometry
+        // shader in that scene, so the mask had never begun there). The sky
+        // blends into the scene before them as a triangle list (b28f5a56+),
+        // and stays out: what a layer that large adds would count as particles.
+        const bool fx_patches = in.prim == 9 && (in.blend[0] & (1u << 30));
+        if (writes_scene && (pl.gs.module || pl.gs_as_vs || fx_patches) && upscale_particles_copy_due(scene_base)) {
+            if (part) {
+                run_part_stop(kRunStopOrder);
+                return false;
+            }
+            static std::atomic<int> logs{0};
+            if (logs.fetch_add(1) < 4) host_log("upscaler: the frame's particles begin at pipeline %s", pl.name.c_str());
+            upscale_particles_copy_locked(*s.color[0]);
+        }
         // (Its format is the game's own choice: RGBA16F in BBsuite's stream, the
         // scene's B10G11R11 under the performance patch - any float target of
         // the scene's size.)
@@ -27179,6 +27986,21 @@ static bool draw_impl(const GpuDraw& d) {
                     upscaler_jitter(upscaler_method(), 0, scene->width, scene->height, u.frame, &u.jx, &u.jy);
                 u.jittered = false;
             }
+        }
+    }
+    // The reflections' colour for the next frame (host/ssr_pass.cpp): the scene as YEBIS's copy - the post chain's
+    // first pass - takes it, the frame's effects and transparency drawn and the upscaler's picture back in it.
+    if (ssr_pass_on() && pl.name == "0b0acf50+ccbf44a6") {
+        for (const StageImages::Image& im : stage_images[1].images) {
+            if (!im.resolved) continue;
+            if (ssr_pass_late_due(image_base(im))) {
+                if (part) {
+                    run_part_stop(kRunStopOrder);
+                    return false;
+                }
+                if (RtImage* scene = find_render_target(image_base(im))) ssr_pass_capture_late_locked(*scene);
+            }
+            break;
         }
     }
     // A plugin's look with no upscaler or frame generation (host/scene_look.h),
@@ -27610,6 +28432,10 @@ static bool draw_impl(const GpuDraw& d) {
         vp.x += upscale_jitter_sign() * g_upscale.jx;
         vp.y += upscale_jitter_sign() * g_upscale.jy;
         g_upscale.jittered = true;
+        g_upscale.moved_x = upscale_jitter_sign() * g_upscale.jx;
+        g_upscale.moved_y = upscale_jitter_sign() * g_upscale.jy;
+        g_upscale.vp_w = std::fabs(vp.width);
+        g_upscale.vp_h = std::fabs(vp.height);
     }
     // The G-buffer's viewport, the jitter in it: the characters' capture
     // draws their motion through it (upscale_pass.cpp).
@@ -27677,6 +28503,11 @@ static bool draw_impl(const GpuDraw& d) {
     }
     float blend_const[4];
     std::memcpy(blend_const, in.blend_const, sizeof(blend_const));
+    if (bind_pl->np_scaled_glow) {  // Native+: the glow's addition at the menu's Bloom
+        const float k = nativeplus::glow_add_constant();
+        blend_const[0] = blend_const[1] = blend_const[2] = k;
+        blend_const[3] = 1.0f;
+    }
     if (!rs.blend_set || std::memcmp(rs.blend, blend_const, sizeof(blend_const)) != 0) {
         cmds.blend_constants(blend_const);
         std::memcpy(rs.blend, blend_const, sizeof(blend_const));
@@ -27889,6 +28720,7 @@ static bool draw_impl(const GpuDraw& d) {
         if (digest) run_digest_call(call);
         t_elide_drawn = true;
         cmds.draw(call);
+        if (bind_pl->np_delta && nativeplus::delta_wanted()) cmds.second_draw(bind_pl->np_delta, bind_vk, call);
     } else if (d.index_va) {
         DrawCall call;
         call.kind = DrawCall::kIndexed;
@@ -27901,6 +28733,7 @@ static bool draw_impl(const GpuDraw& d) {
         if (digest) run_digest_call(call);
         t_elide_drawn = true;
         cmds.draw(call);
+        if (bind_pl->np_delta && nativeplus::delta_wanted()) cmds.second_draw(bind_pl->np_delta, bind_vk, call);
     } else {
         DrawCall call;
         call.kind = DrawCall::kDirect;
@@ -27913,6 +28746,7 @@ static bool draw_impl(const GpuDraw& d) {
         if (digest) run_digest_call(call);
         t_elide_drawn = true;
         cmds.draw(call);
+        if (bind_pl->np_delta && nativeplus::delta_wanted()) cmds.second_draw(bind_pl->np_delta, bind_vk, call);
     }
     if (!g.profile_passes) profile_end_locked();
     if (digest) {
@@ -27948,6 +28782,7 @@ static bool draw_impl(const GpuDraw& d) {
         }
     }
     cmds.publish();  // the diagnostics below may record or flush: they come after this draw
+    if (nativeplus::on() && (np_pass != nativeplus::Pass::None || np_scaleform(d))) np_after_draw_locked(d, s, *bind_pl, np_hash);
     bump(g.draws);  // the one writer, under g.mu: no locked add
     bump(g.draws_ps[draw_ps_kind(*bind_pl)]);
     if (bind_pl->clip_discard) bump(g.draws_clip_discard);
@@ -28049,6 +28884,12 @@ static bool draw_impl(const GpuDraw& d) {
             const std::size_t c2 = rest.find(':');
             occurrence = std::strtoull(rest.c_str(), nullptr, 10);
             if (c2 != std::string::npos) min_flip = std::strtoull(rest.c_str() + c2 + 1, nullptr, 10);
+            // "...:t<seconds>": from that many seconds after the first draw this looks at, whatever the frame rate.
+            if (c2 != std::string::npos && rest[c2 + 1] == 't') {
+                static const auto t0 = std::chrono::steady_clock::now();
+                const double secs = std::strtod(rest.c_str() + c2 + 2, nullptr);
+                min_flip = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() >= secs ? 0 : ~0ull;
+            }
         }
         if (const std::size_t pc = want.find('%'); pc != std::string::npos) {  // "%<n>": at least n indices
             min_count = static_cast<std::uint32_t>(std::strtoul(want.c_str() + pc + 1, nullptr, 10));
@@ -28068,8 +28909,14 @@ static bool draw_impl(const GpuDraw& d) {
                      static_cast<unsigned long long>(occurrence), pl.name.c_str(), s.color[0] ? "bound" : "none",
                      static_cast<unsigned long long>(s.depth ? s.depth->base : 0));
             flush_locked();
+            // BBHOST_DUMP_AT_DRAW_MAXW=<n> (a test): only targets at most n wide (a pass's small targets, not every 4K one).
+            static const std::uint32_t max_w = [] {
+                const char* e = std::getenv("BBHOST_DUMP_AT_DRAW_MAXW");
+                return e ? static_cast<std::uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
+            }();
             for (auto& kv : g_rts) {
                 if (!kv.second.initialised) continue;
+                if (max_w && kv.second.width > max_w) continue;
                 char pth[96];
                 std::snprintf(pth, sizeof(pth), "build/rtd-%llu-%llx%s.ppm", static_cast<unsigned long long>(hle_video_flip_count()),
                               static_cast<unsigned long long>(kv.first), kv.second.depth ? "-depth" : "");
@@ -28204,6 +29051,271 @@ static bool draw_impl(const GpuDraw& d) {
     if (g_order_target && s.color[0] && s.color[0]->base == g_order_target && hle_video_flip_count() >= 2000 && g_order_logs.load() < 120) {
         g_order_logs.fetch_add(1);
         host_log("order: DRAW 0x%llx %s n=%u", static_cast<unsigned long long>(g_order_target), pl.name.c_str(), d.index_count);
+    }
+    // BBHOST_DRAW_CENSUS=2: what repeats. A shadow map's draws (depth alone, 2048 wide or more): each against the same
+    // draw - its programs, its indices, its scissor - of the flip before, by which of its vertex stage's constant
+    // buffers hold other bytes. And a pass's meshes drawn more than once in a flip - the same programs, indices, vertex
+    // buffers and textures - with which constant buffers differ between two of them, and how many follow one another.
+    if (g_draw_census == 2) {
+        constexpr std::uint32_t kWords = 216;  // (the view block's size: a longer buffer's first 864 bytes)
+        struct Seen {
+            std::uint64_t cb[8] = {};
+            std::uint32_t n = 0;
+            std::uint64_t flip = 0;
+            std::vector<std::uint32_t> words[8];  // each buffer's first kWords dwords, as far as the shader reads
+        };
+        // A shadow draw's buffer against the flip before's, by its index and its length: which dwords differed, and
+        // which did at (nearly) every comparison of the report before - a clock, not the camera or the caster.
+        struct Words {
+            std::uint64_t compared = 0, differed = 0, differs[kWords] = {};
+            bool every_time[kWords] = {};
+        };
+        static std::map<std::pair<std::uint32_t, std::uint32_t>, Words> shadow_words;
+        static std::uint64_t shadow_same_but_clocks = 0;
+        static std::unordered_map<std::uint64_t, std::uint32_t> shadow_nth;  // this flip's shadow draws of one mesh and scissor so far
+        struct PassCount {
+            std::uint64_t draws = 0, repeats = 0, adjacent = 0, vs_differs[8] = {}, ps_differs[8] = {}, ps_same = 0;
+        };
+        static std::mutex mu;
+        static std::unordered_map<std::uint64_t, Seen> shadow_last;                 // a shadow draw, as last drawn
+        static std::uint64_t shadow_draws = 0, shadow_same = 0, shadow_new = 0, shadow_differs[8] = {};
+        static std::unordered_map<std::uint64_t, std::uint64_t> shadow_by_scissor;  // scissor -> draws | same << 32
+        struct First {
+            std::uint64_t vs[8], ps[8];
+        };
+        static std::unordered_map<std::uint64_t, First> mesh_first[3];  // this flip's meshes: 0 the G-buffer, 1 shadow maps, 2 the velocity map
+        static std::uint64_t mesh_last[3] = {}, mesh_flip = 0, since = 0;
+        static PassCount pass[3];
+        int colours = 0;
+        for (int k = 0; k < 8; ++k) colours += s.color[k] != nullptr;
+        const bool shadow = colours == 0 && s.depth && s.depth->width >= 2048;
+        const int which = colours >= 6 ? 0 : shadow ? 1 : colours == 1 && s.depth && s.color[0]->width < s.depth->width + 1 && s.color[0]->width <= 1024 ? 2 : -1;
+        const std::uint64_t scissor = (static_cast<std::uint64_t>(static_cast<std::uint16_t>(sc.offset.x)) << 48) |
+                                      (static_cast<std::uint64_t>(static_cast<std::uint16_t>(sc.offset.y)) << 32) |
+                                      (static_cast<std::uint64_t>(sc.extent.width & 0xffff) << 16) | (sc.extent.height & 0xffff);
+        std::uint64_t mesh = fnv1a(pl.name.data(), pl.name.size());
+        mesh = fnv1a(&d.index_va, sizeof(d.index_va), mesh);
+        mesh = fnv1a(&d.index_count, sizeof(d.index_count), mesh);
+        if (use_vertex_input) {
+            for (std::size_t k = 0; k < vertex_input.bindings.size() && k < 4; ++k) mesh = fnv1a(&vertex_input.va[k], sizeof(vertex_input.va[k]), mesh);
+        }
+        std::uint64_t textured = mesh;
+        for (const StageImages::Image& im : stage_images[1].images) {
+            const std::uint64_t b = im.resolved ? image_base(im) : 0;
+            textured = fnv1a(&b, sizeof(b), textured);
+        }
+        const std::uint64_t flip = hle_video_flip_count();
+        std::lock_guard<std::mutex> lk(mu);
+        if (!since) since = flip;
+        if (flip != mesh_flip) {
+            for (auto& m : mesh_first) m.clear();
+            shadow_nth.clear();
+            mesh_last[0] = mesh_last[1] = mesh_last[2] = 0;
+            mesh_flip = flip;
+        }
+        if (shadow) {
+            // A mesh drawn several times into one cascade (a fence's segments): each against the draw in its place
+            // the flip before - its second against the second - not against the one drawn just before it.
+            std::uint64_t key = fnv1a(&scissor, sizeof(scissor), mesh);
+            const std::uint32_t nth = shadow_nth[key]++;
+            key = fnv1a(&nth, sizeof(nth), key);
+            Seen& was = shadow_last[key];
+            ++shadow_draws;
+            std::uint64_t& by = shadow_by_scissor[scissor];
+            ++by;
+            if (was.flip + 1 != flip) {
+                ++shadow_new;
+            } else {
+                bool same = was.n == t_census_cbs[0], but_clocks = same;
+                for (std::uint32_t i = 0; i < t_census_cbs[0]; ++i) {
+                    const std::uint32_t nw = std::min(t_census_dw[i], kWords);
+                    const bool words = t_census_va[i] && was.words[i].size() == nw && nw != 0;
+                    Words* const w = words ? &shadow_words[{i, t_census_dw[i]}] : nullptr;
+                    if (w) ++w->compared;
+                    if (was.cb[i] == t_census_cb[0][i]) continue;
+                    same = false;
+                    ++shadow_differs[i];
+                    if (!w || t_census_dw[i] > kWords) but_clocks = false;  // (its bytes past the first 864 are not kept)
+                    if (!w) continue;
+                    ++w->differed;
+                    const auto* now = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(t_census_va[i]));
+                    for (std::uint32_t k = 0; k < nw; ++k) {
+                        if (now[k] == was.words[i][k]) continue;
+                        ++w->differs[k];
+                        if (!w->every_time[k]) but_clocks = false;
+                    }
+                }
+                if (same) {
+                    ++shadow_same;
+                    by += 1ull << 32;
+                }
+                shadow_same_but_clocks += but_clocks;
+            }
+            was.n = t_census_cbs[0];
+            for (std::uint32_t i = 0; i < 8; ++i) {
+                was.cb[i] = i < t_census_cbs[0] ? t_census_cb[0][i] : 0;
+                const std::uint32_t nw = i < t_census_cbs[0] && t_census_va[i] ? std::min(t_census_dw[i], kWords) : 0;
+                const auto* now = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(nw ? t_census_va[i] : 0));
+                was.words[i].assign(now, now + nw);
+            }
+            was.flip = flip;
+        }
+        if (which >= 0) {
+            PassCount& pc = pass[which];
+            ++pc.draws;
+            const std::uint64_t key = which == 0 ? textured : fnv1a(&scissor, sizeof(scissor), textured);
+            const auto [it, fresh] = mesh_first[which].try_emplace(key);
+            if (fresh) {
+                for (std::uint32_t i = 0; i < 8; ++i) {
+                    it->second.vs[i] = i < t_census_cbs[0] ? t_census_cb[0][i] : 0;
+                    it->second.ps[i] = i < t_census_cbs[1] ? t_census_cb[1][i] : 0;
+                }
+            } else {
+                ++pc.repeats;
+                pc.adjacent += mesh_last[which] == key;
+                bool ps_same = true;
+                for (std::uint32_t i = 0; i < 8; ++i) {
+                    if (i < t_census_cbs[0] && it->second.vs[i] != t_census_cb[0][i]) ++pc.vs_differs[i];
+                    if (i < t_census_cbs[1] && it->second.ps[i] != t_census_cb[1][i]) {
+                        ++pc.ps_differs[i];
+                        ps_same = false;
+                    }
+                }
+                pc.ps_same += ps_same;
+            }
+            mesh_last[which] = key;
+        }
+        if (flip >= since + 300) {
+            const double frames = static_cast<double>(flip - since);
+            char line[512];
+            int at = 0;
+            for (const auto& kv : shadow_by_scissor) {
+                if (at > static_cast<int>(sizeof(line)) - 64) break;
+                at += std::snprintf(line + at, sizeof(line) - static_cast<std::size_t>(at), " %ux%u+%u+%u: %.0f (%.0f the same)",
+                                    static_cast<unsigned>(kv.first >> 16 & 0xffff), static_cast<unsigned>(kv.first & 0xffff),
+                                    static_cast<unsigned>(kv.first >> 48), static_cast<unsigned>(kv.first >> 32 & 0xffff),
+                                    static_cast<double>(kv.second & 0xffffffffu) / frames, static_cast<double>(kv.second >> 32) / frames);
+            }
+            host_log("repeat census: shadow maps %.0f draws a flip, %.0f the same bytes as the flip before, %.0f not drawn then; constant buffers "
+                     "that differ, by index: %.0f %.0f %.0f %.0f %.0f %.0f; by scissor:%s",
+                     static_cast<double>(shadow_draws) / frames, static_cast<double>(shadow_same) / frames, static_cast<double>(shadow_new) / frames,
+                     static_cast<double>(shadow_differs[0]) / frames, static_cast<double>(shadow_differs[1]) / frames,
+                     static_cast<double>(shadow_differs[2]) / frames, static_cast<double>(shadow_differs[3]) / frames,
+                     static_cast<double>(shadow_differs[4]) / frames, static_cast<double>(shadow_differs[5]) / frames, line);
+            // Which dwords: runs of dwords that differed equally often (as a share of the buffer's comparisons), and
+            // the ones that differed at 95% of them or more - the next report's clocks.
+            for (auto& kv : shadow_words) {
+                Words& w = kv.second;
+                if (w.differed) {
+                    std::string runs;
+                    const auto share = [&](std::uint32_t k) {
+                        return static_cast<int>(100.0 * static_cast<double>(w.differs[k]) / static_cast<double>(w.compared) + 0.5);
+                    };
+                    for (std::uint32_t k = 0; k < kWords && runs.size() < 700;) {
+                        if (!w.differs[k]) {
+                            ++k;
+                            continue;
+                        }
+                        std::uint32_t e = k;
+                        while (e + 1 < kWords && w.differs[e + 1] && share(e + 1) == share(k)) ++e;
+                        char t[48];
+                        if (e > k)
+                            std::snprintf(t, sizeof(t), " %u-%u %d%%", k, e, share(k));
+                        else
+                            std::snprintf(t, sizeof(t), " %u %d%%", k, share(k));
+                        runs += t;
+                        k = e + 1;
+                    }
+                    host_log("repeat census: shadow maps' vertex buffer %u read to dword %u: %.0f compared a flip with the flip before's, %.0f "
+                             "differing; its dwords that differ, by share of the compared:%s",
+                             kv.first.first, kv.first.second, static_cast<double>(w.compared) / frames, static_cast<double>(w.differed) / frames,
+                             runs.c_str());
+                }
+                for (std::uint32_t k = 0; k < kWords; ++k) w.every_time[k] = w.compared >= 100 && w.differs[k] * 100 >= w.compared * 95;
+                w.compared = w.differed = 0;
+                for (std::uint64_t& v : w.differs) v = 0;
+            }
+            host_log("repeat census: shadow maps %.0f draws a flip the same but for the dwords that differed at 95%% or more of the report "
+                     "before's comparisons (clocks)",
+                     static_cast<double>(shadow_same_but_clocks) / frames);
+            shadow_same_but_clocks = 0;
+            static const char* const kPass[3] = {"the G-buffer", "shadow maps", "the velocity map"};
+            for (int w = 0; w < 3; ++w) {
+                const PassCount& pc = pass[w];
+                host_log("repeat census: %s %.0f draws a flip, %.0f of them a mesh already drawn in the flip (%.0f right after it); between two "
+                         "of one mesh the vertex stage's buffers differ %.0f %.0f %.0f %.0f %.0f %.0f, the pixel stage's %.0f %.0f %.0f %.0f "
+                         "(%.0f with none)",
+                         kPass[w], static_cast<double>(pc.draws) / frames, static_cast<double>(pc.repeats) / frames,
+                         static_cast<double>(pc.adjacent) / frames, static_cast<double>(pc.vs_differs[0]) / frames,
+                         static_cast<double>(pc.vs_differs[1]) / frames, static_cast<double>(pc.vs_differs[2]) / frames,
+                         static_cast<double>(pc.vs_differs[3]) / frames, static_cast<double>(pc.vs_differs[4]) / frames,
+                         static_cast<double>(pc.vs_differs[5]) / frames, static_cast<double>(pc.ps_differs[0]) / frames,
+                         static_cast<double>(pc.ps_differs[1]) / frames, static_cast<double>(pc.ps_differs[2]) / frames,
+                         static_cast<double>(pc.ps_differs[3]) / frames, static_cast<double>(pc.ps_same) / frames);
+                pass[w] = PassCount{};
+            }
+            shadow_draws = shadow_same = shadow_new = 0;
+            for (std::uint64_t& v : shadow_differs) v = 0;
+            shadow_by_scissor.clear();
+            since = flip;
+        }
+    }
+    // BBHOST_DRAW_CENSUS=1: every draw - a list's and a run part's too, which the ring below leaves out - counted by
+    // its programs, its vertex count and its first target, with how many scissors it came under: what a frame's
+    // draws are, for what could be merged (a deferred light's tiles, a menu's quads). A line every 600 flips.
+    {
+        if (g_draw_census == 1) {
+            struct Group {
+                std::uint64_t draws = 0;
+                std::unordered_set<std::uint64_t> scissors;
+            };
+            static std::mutex mu;
+            static std::unordered_map<std::string, Group> groups;
+            static std::unordered_map<std::string, std::uint64_t> passes;  // by what is bound alone
+            static std::uint64_t total = 0, since = 0;
+            char key[160];
+            int targets = 0;
+            for (int k = 0; k < 8; ++k) targets += s.color[k] != nullptr;
+            std::snprintf(key, sizeof(key), "%s n=%u targets=%d%s rt0=%ux%u%s%s", pl.name.c_str(), d.index_count, targets, s.depth ? "+depth" : "",
+                          s.color[0] ? s.color[0]->width : 0u, s.color[0] ? s.color[0]->height : 0u, s.blend[0] ? " blend" : "",
+                          run && run->list ? " list" : "");
+            const std::uint64_t scissor = (static_cast<std::uint64_t>(static_cast<std::uint16_t>(sc.offset.x)) << 48) |
+                                          (static_cast<std::uint64_t>(static_cast<std::uint16_t>(sc.offset.y)) << 32) |
+                                          (static_cast<std::uint64_t>(sc.extent.width & 0xffff) << 16) | (sc.extent.height & 0xffff);
+            const std::uint64_t flip = hle_video_flip_count();
+            std::lock_guard<std::mutex> lk(mu);
+            Group& grp = groups[key];
+            ++grp.draws;
+            grp.scissors.insert(scissor);
+            ++total;
+            {
+                char pass[96];
+                std::snprintf(pass, sizeof(pass), "targets=%d%s rt0=%ux%u%s depth=%ux%u%s", targets, s.depth ? "+depth" : "",
+                              s.color[0] ? s.color[0]->width : 0u, s.color[0] ? s.color[0]->height : 0u, s.blend[0] ? " blend" : "",
+                              s.depth ? s.depth->width : 0u, s.depth ? s.depth->height : 0u, d.index_count <= 6 ? " (6 vertices or fewer)" : "");
+                ++passes[pass];
+            }
+            if (!since) since = flip;
+            if (flip >= since + 600) {
+                const double frames = static_cast<double>(flip - since);
+                std::vector<std::pair<std::string, const Group*>> order;
+                for (const auto& kv : groups) order.push_back({kv.first, &kv.second});
+                std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.second->draws > b.second->draws; });
+                host_log("draw census: %.0f draws a flip over %.0f flips, in %zu groups; the 40 largest (draws a flip, scissors seen):",
+                         static_cast<double>(total) / frames, frames, order.size());
+                for (std::size_t k = 0; k < order.size() && k < 40; ++k)
+                    host_log("  census %6.1f  %4zu sc  %s", static_cast<double>(order[k].second->draws) / frames, order[k].second->scissors.size(),
+                             order[k].first.c_str());
+                std::vector<std::pair<std::string, std::uint64_t>> by_pass(passes.begin(), passes.end());
+                std::sort(by_pass.begin(), by_pass.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+                for (std::size_t k = 0; k < by_pass.size() && k < 24; ++k)
+                    host_log("  census pass %7.1f  %s", static_cast<double>(by_pass[k].second) / frames, by_pass[k].first.c_str());
+                passes.clear();
+                groups.clear();
+                total = 0;
+                since = flip;
+            }
+        }
     }
     // The recent-draw ring (gpu_internal.h): tooling, the glitch hunt's, and
     // the GPU's progress markers, whose draw numbers are its places.
@@ -28579,6 +29691,26 @@ static void run_compare_log() {
              static_cast<unsigned long long>(g_run_compared.load()), static_cast<unsigned long long>(g_run_differed.load()), fields.c_str());
 }
 
+// The configurations whose runs host_gpu_run_commit commits in order (below): fixed once the device is made, but for
+// BBHOST_RUN_COMMIT_ARENA_AB's turns.
+static bool run_config_refused() {
+    return g.bindless || (gxvk::buffers_on() && !gxvk_buffers_bind_mode()) || (gxvk::arena_wanted() && !run_commit_with_arena()) ||
+           shadow_in_place_on();
+}
+
+const char* host_gpu_run_commit_never() {
+    if (!list_resolve::committing()) return "the run commit is off here";
+    // (BBHOST_RUN_COMMIT=fork prices runs on the workers without committing them: they work whatever the configuration)
+    if (!list_resolve::commit_draws()) return nullptr;
+    if (run_commit_arena_turn_s() > 0) return nullptr;  // on by turns
+    if (!run_config_refused()) return nullptr;
+    return g.bindless                                                ? "every run committed in order with a bindless set"
+           : gxvk::buffers_on() && !gxvk_buffers_bind_mode()         ? "every run committed in order with GX's buffers compared"
+           : gxvk::arena_wanted() && !run_commit_with_arena()        ? "every run committed in order with GX's upload heap bound in place "
+                                                                       "(BBHOST_GXVK_ARENA=0 or BBHOST_RUN_COMMIT_ARENA=1 keep them)"
+                                                                     : "every run committed in order with the mirrors read in place";
+}
+
 int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uint32_t n, std::uint32_t& failed) {
     failed = 0;
     std::lock_guard<GpuMutex> lock(g.mu);
@@ -28598,7 +29730,7 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
     // (BBHOST_GXVK_ARENA) or the mirrors read in place (BBHOST_SHADOW_IN_PLACE,
     // an integrated GPU's with the mirrors on): there its draws are committed
     // in order.
-    if (g.bindless || (gxvk::buffers_on() && !gxvk_buffers_bind_mode()) || gxvk::arena_wanted() || shadow_in_place_on()) {
+    if (run_config_refused()) {
         static bool said = false;  // under g.mu
         if (!said) {
             said = true;
@@ -28624,6 +29756,7 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
     if (!rebuild_page_tables()) return refuse(kRefuseState);
     shadow_lite_drain_locked();
     textures_drain_gx_writes_locked();
+    heap_prime_locked();  // (GX's upload heap's import: its parts only read it)
     RunJob j;
     j.draws = draws;
     j.ids = ids;
@@ -29151,7 +30284,7 @@ bool list_config_ok_locked() {
     if (!g.ok || !recorder_threaded() || g.profile || g.profile_passes || (g.has_checkpoints && !g.cmd_buffer_marker) || !set_cache_on() || !cb_push_on() ||
         capture_wanted() || g_trace || glitch_on() || g_render_cost_enabled || run_diagnostics_on())
         return false;
-    if (g.bindless || (gxvk::buffers_on() && !gxvk_buffers_bind_mode()) || gxvk::arena_wanted() || shadow_in_place_on()) return false;
+    if (g.bindless || (gxvk::buffers_on() && !gxvk_buffers_bind_mode()) || (gxvk::arena_wanted() && !run_commit_with_arena()) || shadow_in_place_on()) return false;
     return true;
 }
 
@@ -30787,6 +31920,11 @@ bool host_gpu_display_image(std::uint64_t display_va, void** image, std::uint32_
     *width = it->second.width;
     *height = it->second.height;
     return true;
+}
+
+std::uint32_t host_gpu_display_guest_format(std::uint64_t display_va) {
+    const auto it = g_rts.find(display_va);
+    return it == g_rts.end() ? 0u : static_cast<std::uint32_t>(it->second.guest);
 }
 
 namespace gpu {

@@ -21,12 +21,18 @@
 //      is far from this one's (a surface just come into view).
 //   4. The ember mask: a bright new dot the TAA lost, whose light the game
 //      drew into its glow, goes back into this frame's picture - never into
-//      the history (no trail).
+//      the history (no trail). The particles' form of it: the scene as it
+//      stood before the frame's first particle draw (a geometry shader's
+//      quads into the scene - the snow, ash, sparks) is copied, and
+//      where this frame added light since then and the TAA lost it, that
+//      light goes back the same way (size.w bit 2). Cainhurst's snow was
+//      all but gone under TAA: each flake lands on new pixels every frame.
 // Blended as light, not tone-mapped values: a tone-mapped average squeezes a
 // pixel far brighter than its neighbours (20 among 0.05 gave 2.1, the light
 // 13.8) and dimmed the bloom around fire. fin() keeps a NaN or infinity out:
 // one in the history spreads frame after frame. Each 8x8 group reads its
-// 10x10 of colour and depth once into shared memory, and works out the
+// 10x10 of colour and depth once into shared memory (under the particle
+// mask, its 12x12 of the light the particles added too), and works out the
 // motion there itself (motion_at.glsl, camera_motion.comp's): no motion pass
 // runs ahead of it and no motion image is read back - written only for frame
 // generation and the motion tests (size.w bit 1), with the depth's R32 copy.
@@ -42,7 +48,7 @@ layout(push_constant) uniform Constants {
     vec4 velo_k;
     vec4 velo_size;
     // TAA's.
-    uvec4 size;       // x, y: the scene's width and height; z: 1 no history (reset); w: bit 0 the glow is bound, bit 1 write the motion and the depth's copy
+    uvec4 size;       // x, y: the scene's width and height; z: 1 no history (reset); w: bit 0 the glow is bound, bit 1 write the motion and the depth's copy, bit 2 the scene before the particles is bound, bit 3 show the mask (red, the picture's light in blue)
     vec4 weights[3];  // the 3x3's weights for this jitter, row by row from the top left, summing to 1; the 12th this frame's share (TAA strength)
 };
 
@@ -57,6 +63,7 @@ layout(set = 0, binding = 7) uniform texture2D glow;
 layout(set = 0, binding = 8) uniform texture2D cap_map;  // the characters' capture
 layout(set = 0, binding = 9) uniform writeonly image2D motion;          // R16G16_SFLOAT, for frame generation (size.w bit 1)
 layout(set = 0, binding = 10, r32f) uniform writeonly image2D depth_copy;
+layout(set = 0, binding = 11) uniform texture2D before_particles;  // the scene before the frame's particles (size.w bit 2)
 
 #define MOTION_SAMPLER lin
 #include "motion_at.glsl"
@@ -104,9 +111,20 @@ vec3 clip_box(vec3 lo, vec3 hi, vec3 q) {
     return m > 1.0 ? c + v / m : q;
 }
 
-shared vec3 tile_c[10][10];   // fin(scene), light
+// fin(scene), light, as halves: the scene is RGBA16F or B10G11R11, so every
+// value fin() gives back is a half's (65504 the largest) - the same values in
+// two-thirds of the shared memory's reads (the 3x3 reads nine a pixel; any
+// other scene format differs by less than a half's step, which the RGBA16F
+// picture rounds to anyway: TAA 0.75 -> 0.70 ms at 1080p, Radeon 8060S). The
+// fourth half is the scene's alpha as it stands (a half too), the picture's.
+shared uvec2 tile_c[10][10];
+vec3 tile_rgb(const ivec2 at) {
+    const uvec2 u = tile_c[at.y][at.x];
+    return vec3(unpackHalf2x16(u.x), unpackHalf2x16(u.y).x);
+}
 shared float tile_d[10][10];  // view distance
 shared vec2 tile_m[10][10];   // motion
+shared float tile_a[12][12];  // the light the particles added (size.w bit 2), two pixels out: the ring's
 
 void main() {
     const ivec2 dims_i = ivec2(size.xy);
@@ -115,10 +133,25 @@ void main() {
     for (uint i = gl_LocalInvocationIndex; i < 100u; i += 64u) {
         const ivec2 t = ivec2(int(i % 10u), int(i / 10u));
         const ivec2 q = clamp(origin + t, ivec2(0), lim);
-        tile_c[t.y][t.x] = fin(texelFetch(sampler2D(scene, lin), q, 0).rgb);
+        const vec4 s4 = texelFetch(sampler2D(scene, lin), q, 0);
+        const vec3 c = fin(s4.rgb);
+        tile_c[t.y][t.x] = uvec2(packHalf2x16(c.rg), packHalf2x16(vec2(c.b, s4.a)));
         const float raw = texelFetch(sampler2D(depth, lin), q, 0).r;
         tile_d[t.y][t.x] = view_distance(raw);
         tile_m[t.y][t.x] = motion_at(q, raw);
+    }
+    if ((size.w & 4u) != 0u) {
+        // Read once a group: the ring below took sixteen reads a pixel over
+        // about half the picture (0.33 of TAA's 0.86 ms at 1080p, Central
+        // Yharnam, Radeon 8060S); the same values, so the same result.
+        const ivec2 origin2 = origin - 1;
+        for (uint i = gl_LocalInvocationIndex; i < 144u; i += 64u) {
+            const ivec2 t = ivec2(int(i % 12u), int(i / 12u));
+            const ivec2 q = clamp(origin2 + t, ivec2(0), lim);
+            const vec3 rq = fin(texelFetch(sampler2D(scene, lin), q, 0).rgb);
+            const vec3 bq = fin(texelFetch(sampler2D(before_particles, lin), q, 0).rgb);
+            tile_a[t.y][t.x] = luma(max(rq - bq, vec3(0.0)));
+        }
     }
     barrier();
     const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -132,7 +165,7 @@ void main() {
     ivec2 near_l = l;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
-            const vec3 f = tile_c[l.y + y][l.x + x];
+            const vec3 f = tile_rgb(l + ivec2(x, y));
             const vec3 t = ycocg(tm(f));
             m1 += t;
             m2 += t * t;
@@ -147,9 +180,9 @@ void main() {
             }
         }
     }
-    const vec3 raw = tile_c[l.y][l.x];
+    const vec3 raw = tile_rgb(l);
     const float own = tile_d[l.y][l.x];
-    float a = texelFetch(sampler2D(scene, lin), p, 0).a;
+    float a = unpackHalf2x16(tile_c[l.y][l.x].y).y;
     if (isnan(a) || isinf(a)) a = 1.0;
 
     // 2. The motion of the nearest surface; the background beside a
@@ -201,9 +234,34 @@ void main() {
             e = n * clamp(g / max(luma(raw), 0.0001), 0.0, 1.0);
         }
     }
+    if ((size.w & 4u) != 0u) {
+        // A faint flake counts too, and a flake's soft edge: whatever the TAA
+        // lost of the light the particles added (a smooth puff loses none).
+        // Only the light this pixel gained beyond the ring two pixels out: a
+        // flake or a fleck of ash stands out of it, a haze or a light shaft
+        // adds about as much everywhere - in the Grand Cathedral the smoke
+        // drawn after the first particle brightened the whole room, and every
+        // edge the TAA smoothed went back to the raw picture.
+        const float n = smoothstep(0.0, 0.01, bright(raw) - bright(res));
+        if (n > 0.0) {
+            const ivec2 l2 = l + 1;  // this pixel in tile_a
+            const float added = tile_a[l2.y][l2.x];
+            float ring = 0.0;
+            for (int k = 0; k < 8; ++k) {
+                const ivec2 o = ivec2(k < 3 ? -2 : k < 5 ? 0 : 2, k == 0 || k == 3 || k == 5 ? -2 : k == 2 || k == 4 || k == 7 ? 2 : 0);
+                ring += tile_a[l2.y + o.y][l2.x + o.x];
+            }
+            const float own_added = max(added - ring / 8.0, 0.0);
+            e = max(e, n * clamp(2.0 * own_added / max(luma(fin(raw)), 0.0001), 0.0, 1.0));
+        }
+    }
 
     // 6. The writes.
     const float len = mv_ok ? min(length(mv), 60000.0) : 0.0;
     imageStore(new_hist, p, vec4(usable ? mix(res, keep, e) : res, len));
+    if ((size.w & 8u) != 0u) {
+        imageStore(dst, p, vec4(e, 0.0, luma(res) * 0.25, a));
+        return;
+    }
     imageStore(dst, p, vec4(mix(res, raw, e), a));
 }

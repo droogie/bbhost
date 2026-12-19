@@ -390,6 +390,12 @@ bool host_gpu_draw(const GpuDraw& d);
 // because the first draw took no answer a part could share (a tessellated or
 // geometry-shader draw ahead of plain ones): the next draw may start a run.
 int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uint32_t n, std::uint32_t& failed);
+// Why no run is ever forked here, or null when one may be: the run commit
+// off, or every run refused for the device's configuration (GX's upload heap
+// bound in place, a bindless set, the mirrors read in place). With the device
+// made; the thread plan then gives the run workers' cores back
+// (core/host_clock.h host_thread_drop_run_workers).
+const char* host_gpu_run_commit_never();
 // Stage 4b.1b (BBHOST_GXVK_LISTS=splice, host/gxvk_lists.h): at GX-native
 // draw token `id`, its slot taken - true when the pool's commit of its draw
 // was spliced into the stream (the draw is done), false when it is to be
@@ -438,6 +444,10 @@ void host_gpu_report();
 // Submits the recorded work without waiting (the CP does this at the end of
 // every submission and before it polls memory).
 void host_gpu_submit();
+// The same with the renderer's lock already held (host_gpu_lock): the presenter's,
+// before AMD's frame generation ends at a swapchain rebuild - the frame's prepare,
+// recorded into the work under way, goes to the GPU while its context is still there.
+void host_gpu_submit_held();
 std::string host_gpu_profile_report();  // BBHOST_GPU_PROFILE=1: top pipelines by GPU time since the last call
 std::string host_gpu_fill_stats();      // fill-pending / fill-applied counters
 // Copies out of render targets: into images, and refused (copied as memory,
@@ -537,6 +547,9 @@ bool host_gpu_recorder_ns(std::uint64_t* replay_ns, std::uint64_t* spin_ns);
 // The main loop's frame limiter, once a frame (engine/frame_rate.cpp): how long it waited, the rate it held the frame to
 // and whether a loading screen is up - the recorder's rest at a frame cap (host/recorder_rest.h, BBHOST_RECORDER_REST).
 void host_gpu_recorder_paced(std::uint64_t wait_ns, float cap_fps, bool loading);
+// A test's (engine/frame_rate.cpp BBHOST_STEADY_AB with BBHOST_AB_WHAT=recorder_rest): the recorder rests always (1),
+// never (0), or by its rule again (-1), from the next frame paced.
+void host_gpu_recorder_test_rest(int rest);
 // A GX buffer was made over [memory, memory + bytes) with this usage, these
 // bind flags and the registry's generation: with BBHOST_GX_TWINS=1 one the
 // GPU writes (usage default, unordered-access bind) gets a device-local twin
@@ -614,7 +627,7 @@ bool host_gpu_fill(std::uint64_t va, std::size_t bytes, const float rgba[4], std
 // into the surface's image, which then holds what guest memory does not.
 // `tsharp` (the resource's, base filled in) creates the surface when the
 // cache has none yet; null when the registry has no T# for it.
-bool host_gpu_upload_region(std::uint64_t base, const std::uint32_t* tsharp, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
+bool host_gpu_upload_region(std::uint64_t base, const std::uint32_t* tsharp, std::uint64_t gen, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
                             std::uint32_t y, std::uint32_t w, std::uint32_t h, const void* data, std::size_t bytes, std::uint32_t row_bytes);
 // A texture-to-texture copy from a copy-image token. Each side is
 // a T# (the resource's, base filled in) with a subresource and an offset; the
@@ -718,6 +731,9 @@ struct GpuClearView {
     float depth_value = 0.0f, om_depth = 0.0f;
     std::uint32_t stencil = 0, om_stencil = 0;
     bool htile = false, tile_stencil_off = false;
+    // Depth: only this rectangle of the view - x, y, width, height; width 0
+    // the whole view (hle_gx_depth_clear_rect_next).
+    std::uint16_t rect[4] = {};
 };
 // What a clear (or, while BBHOST_GX_CLEAR_VIEWS=1 checks, the fill path's
 // clear that follows it) did. `apply` false resolves and reports only.
@@ -841,6 +857,7 @@ struct GpuHandles {
     void* present_queue = nullptr;   // VkQueue for presents only (the same family), or null
     void* fg_queues[3] = {};         // VkQueues for frame generation: present, image acquire, async compute; null when the family has fewer than five
     std::uint32_t family = 0;
+    std::uint32_t fg_async_family = 0;  // fg_queues[2]'s family: a compute-only one, or `family`
     bool fifo_latest_ready = false;  // the device may present in VK_PRESENT_MODE_FIFO_LATEST_READY_KHR
     // VK_EXT_full_screen_exclusive is on (Windows): a swapchain may chain
     // VkSurfaceFullScreenExclusiveInfoEXT, and its present modes are asked with
@@ -990,6 +1007,9 @@ void host_gpu_wait_work_submitted(std::uint64_t need);
 // records the read on the presenter's command buffer before letting it go.
 bool host_gpu_display_image(std::uint64_t display_va, void** image, std::uint32_t* format, std::uint32_t* width,
                             std::uint32_t* height);
+// Native+ HDR: the game's own format (VkFormat) of a display buffer drawn as a 16-bit chain image
+// (RtImage::guest), 0 for any other. Caller holds the renderer's lock.
+std::uint32_t host_gpu_display_guest_format(std::uint64_t display_va);
 // Records a blit of the render target the game displays (its VA from
 // sceVideoOutRegisterBuffers) - src_width x src_height of it from (src_x,
 // src_y) - into the rectangle (dst_x, dst_y, dst_w x dst_h) of `dst_image`

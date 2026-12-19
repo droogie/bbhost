@@ -1,10 +1,16 @@
 #include "core/host_clock.h"
+#include "core/thread_plan.h"
 #include "log.h"
 
+#include <algorithm>
+#include <vector>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <mutex>
+#include <string>
+#include <utility>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -154,6 +160,237 @@ void host_timing_init() {
              static_cast<unsigned long long>(qpc().freq));
 #endif
 }
+
+namespace {
+
+// The plan (core/thread_plan.h) for this machine, made once: the process's
+// cores read from the system's CPU sets, those its affinity leaves out left
+// out (a run held to four cores with `start /affinity` plans for four).
+struct Placement {
+    thread_plan::Plan plan;
+    bool forced_off = false;
+    bool run_dropped = false;               // host_thread_drop_run_workers took the run workers' cores back
+    std::vector<thread_plan::Core> cores;   // what the plan was made from (Windows)
+};
+
+#if defined(_WIN32)
+// The plan is read and changed under this lock (a thread's start, and
+// host_thread_drop_run_workers once): both rare.
+std::mutex g_place_mu;
+
+// The GPU-feeding threads placed on their side's pool or as run workers: a
+// plan made again without the run workers places them again.
+struct Placed {
+    HANDLE thread;
+    HostThreadRole role;
+    int index;
+};
+std::vector<Placed> g_placed;  // under g_place_mu
+#endif
+
+#if defined(_WIN32)
+std::vector<thread_plan::Core> read_cores() {
+    std::vector<thread_plan::Core> cores;
+    ULONG len = 0;
+    GetSystemCpuSetInformation(nullptr, 0, &len, GetCurrentProcess(), 0);
+    if (!len) return cores;
+    std::vector<unsigned char> buf(len);
+    if (!GetSystemCpuSetInformation(reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(buf.data()), len, &len, GetCurrentProcess(), 0)) return cores;
+    DWORD_PTR process_mask = 0, system_mask = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask)) process_mask = ~DWORD_PTR{0};
+    WORD own_group = 0;
+    {
+        PROCESSOR_NUMBER pn{};
+        GetCurrentProcessorNumberEx(&pn);
+        own_group = pn.Group;
+    }
+    std::vector<std::pair<unsigned, unsigned>> key;  // (group, core index) of cores[k]
+    for (ULONG off = 0; off < len;) {
+        const auto* e = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.data() + off);
+        if (e->Size == 0) break;
+        off += e->Size;
+        if (e->Type != CpuSetInformation) continue;
+        const auto& c = e->CpuSet;
+        // One processor group (64 logical processors): the process's own. Others are left to the scheduler.
+        if (c.Group != own_group) continue;
+        // A logical processor the process's affinity leaves out still says what its core is: the first one, or one
+        // the process has only part of (neither is given to a thread).
+        const bool ours = c.LogicalProcessorIndex >= 8 * sizeof(DWORD_PTR) || (process_mask >> c.LogicalProcessorIndex & 1);
+        const std::pair<unsigned, unsigned> k{c.Group, c.CoreIndex};
+        auto it = std::find(key.begin(), key.end(), k);
+        if (it == key.end()) {
+            key.push_back(k);
+            cores.push_back({});
+            it = key.end() - 1;
+            cores.back().cache = c.LastLevelCacheIndex;
+            cores.back().speed = c.EfficiencyClass;
+        }
+        thread_plan::Core& core = cores[static_cast<std::size_t>(it - key.begin())];
+        if (ours) core.cpus.push_back(c.Id);
+        else core.partial = true;
+        if (c.LogicalProcessorIndex == 0) core.first = true;
+    }
+    // A core with none of its logical processors ours is not there at all.
+    std::erase_if(cores, [](const thread_plan::Core& c) { return c.cpus.empty(); });
+    return cores;
+}
+#endif
+
+std::string set_text(const thread_plan::Set& s) {
+    if (s.empty()) return "-";
+    std::string out;
+    for (std::uint32_t id : s) {
+        if (!out.empty()) out += ',';
+        out += std::to_string(id & 0xff);  // a CPU set id is 0x100 + the logical processor's index
+    }
+    return out;
+}
+
+Placement& placement() {
+    static Placement made = [] {
+        Placement m;
+        if (env_off("BBHOST_THREAD_PIN")) {
+            m.forced_off = true;
+            host_log("timing: every thread keeps the scheduler's placement (BBHOST_THREAD_PIN=0)");
+            return m;
+        }
+#if defined(_WIN32)
+        m.cores = read_cores();
+        const std::vector<thread_plan::Core>& cores = m.cores;
+        m.plan = thread_plan::make(cores);
+        const thread_plan::Plan& p = m.plan;
+        if (!p.on) {
+            host_log("timing: %zu cores, %d of them the fastest: the threads keep the scheduler's placement (cores of their own from %d)",
+                     cores.size(), p.fast_cores, thread_plan::kDedicatedMin);
+            return m;
+        }
+        // Every thread not placed - the game's workers, the helpers, the
+        // driver's own - off the cores given away.
+        if (!SetProcessDefaultCpuSets(GetCurrentProcess(), reinterpret_cast<const ULONG*>(p.shared.data()), static_cast<ULONG>(p.shared.size()))) {
+            host_log("timing: the process's default processors could not be set (error %lu): the threads keep the scheduler's placement",
+                     static_cast<unsigned long>(GetLastError()));
+            m.plan = thread_plan::Plan{};
+            return m;
+        }
+        std::string run;
+        for (const thread_plan::Set& r : p.run) run += (run.empty() ? "" : " | ") + set_text(r);
+        host_log("timing: %zu cores (%d the fastest%s): cores of their own, by logical processor - the command processor %s, the recorder %s, "
+                 "the run workers %s, the main loop %s, the game's render thread %s; the other GPU-feeding threads on %s, the game's "
+                 "others on %s, the rest on %s (BBHOST_THREAD_PIN=0: the scheduler's placement)",
+                 cores.size(), p.fast_cores, p.two_caches ? ", two last-level caches" : "", set_text(p.cp).c_str(), set_text(p.record).c_str(),
+                 run.c_str(), set_text(p.main).c_str(), set_text(p.render).c_str(), set_text(p.feed_pool).c_str(), set_text(p.game_pool).c_str(),
+                 set_text(p.shared).c_str());
+#endif
+        return m;
+    }();
+    return made;
+}
+
+}  // namespace
+
+#if defined(_WIN32)
+namespace {
+bool feed_side(HostThreadRole role) {
+    return role == HostThreadRole::CommandProcessor || role == HostThreadRole::Recorder || role == HostThreadRole::RunWorker ||
+           role == HostThreadRole::GpuFeed;
+}
+// `role`'s processors in `p`: a core of its own, else its side's pool; null: the process's default. `pooled`: not a
+// core of its own.
+const thread_plan::Set* set_for(const thread_plan::Plan& p, HostThreadRole role, int index, bool& pooled) {
+    const thread_plan::Set* set = nullptr;
+    switch (role) {
+        case HostThreadRole::CommandProcessor: set = &p.cp; break;
+        case HostThreadRole::Recorder: set = &p.record; break;
+        case HostThreadRole::RunWorker: set = &p.run[std::clamp(index, 0, thread_plan::kRunWorkers - 1)]; break;
+        case HostThreadRole::GameMain: set = &p.main; break;
+        case HostThreadRole::GameRender: set = &p.render; break;
+        case HostThreadRole::GpuFeed: set = &p.feed_pool; break;
+        case HostThreadRole::Game: set = &p.game_pool; break;
+    }
+    pooled = role == HostThreadRole::GpuFeed || role == HostThreadRole::Game;
+    // No core of its own in this plan: its side's pool, or the process's default.
+    if (set->empty()) {
+        set = feed_side(role) ? &p.feed_pool : &p.game_pool;
+        pooled = true;
+    }
+    return set->empty() ? nullptr : set;
+}
+}  // namespace
+#endif
+
+void host_thread_place(HostThreadRole role, const char* who, int index) {
+#if defined(_WIN32)
+    std::lock_guard<std::mutex> lock(g_place_mu);
+    const thread_plan::Plan& p = placement().plan;
+    if (!p.on) return;
+    bool pooled = false;
+    const thread_plan::Set* set = set_for(p, role, index, pooled);
+    // A GPU feeder on its side's pool, or a run worker, is placed again if the run workers' cores come back
+    // (host_thread_drop_run_workers).
+    if (feed_side(role) && (pooled || role == HostThreadRole::RunWorker)) {
+        HANDLE h = nullptr;
+        if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h,
+                            THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0))
+            g_placed.push_back({h, role, index});
+    }
+    if (!set) return;
+    if (!SetThreadSelectedCpuSets(GetCurrentThread(), reinterpret_cast<const ULONG*>(set->data()), static_cast<ULONG>(set->size()))) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            host_log("timing: %s could not be given its processors (error %lu)", who, static_cast<unsigned long>(GetLastError()));
+    }
+#else
+    (void)role;
+    (void)who;
+    (void)index;
+#endif
+}
+
+void host_thread_drop_run_workers(const char* why) {
+#if defined(_WIN32)
+    std::lock_guard<std::mutex> lock(g_place_mu);
+    Placement& m = placement();
+    if (!m.plan.on || m.run_dropped) return;
+    m.run_dropped = true;
+    if (const char* e = std::getenv("BBHOST_RUN_CORES"); e && std::strcmp(e, "keep") == 0) {
+        host_log("timing: the run workers keep their cores though no run is forked here (BBHOST_RUN_CORES=keep)");
+        return;
+    }
+    std::string run;
+    for (const thread_plan::Set& r : m.plan.run) {
+        if (!r.empty()) run += (run.empty() ? "" : " | ") + set_text(r);
+    }
+    if (run.empty()) return;  // none given in this plan
+    const thread_plan::Plan p = thread_plan::make(m.cores, false);
+    // The same plan but for the run workers' cores (they are given last): anything else would move a thread with a
+    // core of its own.
+    if (!p.on || p.cp != m.plan.cp || p.record != m.plan.record || p.main != m.plan.main || p.render != m.plan.render) {
+        host_log("timing: the run workers' cores (%s) stay theirs: the plan made without them differs", run.c_str());
+        return;
+    }
+    if (!SetProcessDefaultCpuSets(GetCurrentProcess(), reinterpret_cast<const ULONG*>(p.shared.data()), static_cast<ULONG>(p.shared.size()))) {
+        host_log("timing: the run workers' cores (%s) stay theirs: the process's default processors could not be set (error %lu)",
+                 run.c_str(), static_cast<unsigned long>(GetLastError()));
+        return;
+    }
+    m.plan = p;
+    int moved = 0;
+    for (const Placed& t : g_placed) {
+        bool pooled = false;
+        const thread_plan::Set* set = set_for(m.plan, t.role, t.index, pooled);
+        // (an empty selection: the process's default, which now has the cores too; a thread that has ended fails here)
+        if (SetThreadSelectedCpuSets(t.thread, set ? reinterpret_cast<const ULONG*>(set->data()) : nullptr, set ? static_cast<ULONG>(set->size()) : 0))
+            ++moved;
+    }
+    host_log("timing: the run workers' cores (%s) go back to the other GPU-feeding threads, %s (%d placed again; they now run on %s, the "
+             "rest on %s)",
+             run.c_str(), why, moved, set_text(m.plan.feed_pool.empty() ? m.plan.shared : m.plan.feed_pool).c_str(), set_text(m.plan.shared).c_str());
+#else
+    (void)why;
+#endif
+}
+
+void host_thread_placement_init() { (void)placement(); }
 
 void host_thread_set_class(HostThreadClass c, const char* who) {
     static const bool on = !env_off("BBHOST_THREAD_PRIO");

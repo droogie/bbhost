@@ -54,6 +54,7 @@ constexpr CallNames kNames[kCallCount] = {
     {"submitted-wait", "submitted-wait"},
 };
 
+
 struct Config {
     std::uint64_t threshold = 50 * kMs;  // 0: off
     Call test_call = kCallCount;         // kCallCount: no test delay
@@ -92,6 +93,19 @@ Config g_cfg = parse(std::getenv("BBHOST_SLOW_CALL_MS"), std::getenv("BBHOST_TES
 std::uint64_t slow_entry_ns() { return std::min(kBuckets[0], g_cfg.threshold); }
 
 }  // namespace
+
+#if defined(BBHOST_TRACY)
+const ___tracy_source_location_data* tracy_site(Call c) {
+    static const auto sites = [] {
+        struct Sites {
+            ___tracy_source_location_data at[kCallCount];
+        } out{};
+        for (int k = 0; k < kCallCount; ++k) out.at[k] = {kNames[k].name, kNames[k].name, __FILE__, static_cast<std::uint32_t>(__LINE__), 0x8080ff};
+        return out;
+    }();
+    return &sites.at[c < kCallCount ? c : 0];
+}
+#endif
 
 struct alignas(64) Slot {
     std::atomic<const Site*> site{nullptr};  // the call it is in (null: none)
@@ -360,11 +374,13 @@ void Scope::begin(bool measure) noexcept {
 }
 
 std::uint64_t Scope::end() noexcept {
+    tz_end();
     if (!t0_) return 0;
     return end_at(host_clock_monotonic_ns());
 }
 
 std::uint64_t Scope::end_at(std::uint64_t t1) noexcept {
+    tz_end();
     if (!t0_) return 0;
     const std::uint64_t t0 = t0_;
     t0_ = 0;
@@ -389,6 +405,10 @@ std::uint64_t Scope::end_at(std::uint64_t t1) noexcept {
 }
 
 void Scope::next(const Site& next) noexcept {
+#if defined(BBHOST_TRACY)
+    tz_end();
+    tz_ = ___tracy_emit_zone_begin(tracy_site(next.call), 1);
+#endif
     if (!t0_) {
         site_ = &next;
         slack_ = 0;

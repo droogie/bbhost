@@ -1,4 +1,5 @@
 #!/bin/bash
+export BBHOST_TOOLING="${BBHOST_TOOLING:-1}"  # the log and reports these runs read (off by default since v0.2.38)
 # A frame-rate soak in the world: load the save and run, turn and attack for
 # about three minutes, with frame statistics every second - then summarise
 # the main loop's work per frame and the hitches.

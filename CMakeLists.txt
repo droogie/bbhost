@@ -101,6 +101,8 @@ add_executable(bbhost
   src/core/legacy_cpu.cpp
   src/core/legacy_cpu_code.cpp
   src/core/config.cpp
+  src/core/trophies.cpp
+  src/core/mods.cpp
   src/core/config_move.cpp
   src/engine/image_text.cpp
   src/core/sha256.cpp
@@ -158,6 +160,8 @@ add_executable(bbhost
   src/engine/frame_rate.cpp
   src/engine/frame_tick.cpp
   src/engine/sound_wake.cpp
+  src/engine/cloth_wind.cpp
+  src/engine/shadow_cadence.cpp
   src/engine/frame_pool.cpp
   src/engine/sf_heap_probe.cpp
   src/engine/debug_menu.cpp
@@ -181,6 +185,7 @@ add_executable(bbhost
   src/host/game_font.cpp
   src/host/game_menu_art.cpp
   src/host/controls_page.cpp
+  src/host/trophy_card.cpp
   src/host/framegen.cpp
   src/host/options.cpp
   src/host/updater.cpp
@@ -190,9 +195,11 @@ add_executable(bbhost
   src/host/audio.cpp
   src/host/audio_crush.cpp
   src/host/frame_stats.cpp
+  src/host/pace_trace.cpp
   src/host/slow_calls.cpp
   src/host/draw_digest.cpp
   src/host/perf_meter.cpp
+  src/host/perf_graphs.cpp
   src/host/main_wait.cpp
   src/host/sampler.cpp
   src/host/foreign_hooks.cpp
@@ -325,7 +332,28 @@ target_include_directories(bb_plugin_debug_menu PRIVATE ${CMAKE_BINARY_DIR}/gen)
 target_link_libraries(bbhost PRIVATE atrac9 monocypher)
 # A release build (the release workflow) looks for updates by default; one
 # built from source only when update.check says so.
+# BBHOST_TRACY=<Tracy's source tree, v0.15.0>: a profiling build - the Tracy
+# profiler's client built in and the zones of core/profile.h on (each busy
+# thread's loop, its waits and spins apart from its work, the draws, the timed
+# driver calls, a frame mark at each flip). Never a release. Read with Tracy's
+# own tools of the same version (tracy-capture, tracy-profiler,
+# tracy-csvexport); docs/performance.md, "Tracy".
+set(BBHOST_TRACY "" CACHE PATH "Tracy's source tree: a profiling build with its zones on")
+if(BBHOST_TRACY)
+  target_sources(bbhost PRIVATE ${BBHOST_TRACY}/public/TracyClient.cpp)
+  target_include_directories(bbhost PRIVATE ${BBHOST_TRACY}/public)
+  # On demand: nothing is kept until tracy-capture or the profiler connects, so a capture is the window it is started for.
+  target_compile_definitions(bbhost PRIVATE BBHOST_TRACY=1 TRACY_ENABLE TRACY_ON_DEMAND TRACY_NO_FRAME_IMAGE)
+  if(WIN32)
+    target_link_libraries(bbhost PRIVATE ws2_32 dbghelp)
+  endif()
+endif()
+
 option(BBHOST_RELEASE "build a release: updates are checked for by default" OFF)
+# A release never carries Tracy's client: a cache left from a profiling build stops the configure here.
+if(BBHOST_RELEASE AND BBHOST_TRACY)
+  message(FATAL_ERROR "BBHOST_TRACY is a profiling build's, never a release's: configure with -DBBHOST_TRACY= (empty)")
+endif()
 if(BBHOST_RELEASE)
   target_compile_definitions(bbhost PRIVATE BBHOST_RELEASE_BUILD=1)
 endif()
@@ -376,10 +404,16 @@ if(Vulkan_FOUND)
   add_library(replay_common STATIC src/replay/json.cpp src/replay/compare.cpp)
   target_include_directories(replay_common PUBLIC src)
   target_link_libraries(replay_common PUBLIC Vulkan::Headers)
-  target_sources(bbhost PRIVATE src/host/gpu.cpp src/host/gpu_busy.cpp src/host/gpu_memtrack.cpp src/host/gpu_mutex.cpp src/host/buffer_shadow.cpp src/host/gxvk_vk.cpp src/host/gxvk_homes_vk.cpp src/host/recorder.cpp src/host/bindless.cpp src/host/render.cpp src/host/vertex_snap.cpp src/host/vertex_cutaway.cpp src/host/pixel_cutaway.cpp src/host/textures.cpp src/host/gpu_untile.cpp src/host/depth_copy.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/upscaler.cpp src/host/upscaler_ffx.cpp src/host/upscale_pass.cpp src/host/glitch.cpp src/host/occlusion.cpp src/host/draw_capture.cpp src/host/stream_selftest.cpp
+  target_sources(bbhost PRIVATE src/host/gpu.cpp src/host/overlay_layers.cpp src/host/gpu_busy.cpp src/host/gpu_memtrack.cpp src/host/gpu_mutex.cpp src/host/buffer_shadow.cpp src/host/gxvk_vk.cpp src/host/gxvk_homes_vk.cpp src/host/recorder.cpp src/host/bindless.cpp src/host/render.cpp src/host/vertex_snap.cpp src/host/vertex_cutaway.cpp src/host/pixel_cutaway.cpp src/host/textures.cpp src/host/gpu_untile.cpp src/host/depth_copy.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/upscaler.cpp src/host/upscaler_ffx.cpp src/host/upscale_pass.cpp src/host/ssr_pass.cpp src/host/glitch.cpp src/host/occlusion.cpp src/host/draw_capture.cpp src/host/stream_selftest.cpp
+                                src/host/nativeplus.cpp
                                 src/host/copy_census.cpp src/host/copy_compare.cpp
                                 src/host/shader_patch.cpp src/host/translation_cache.cpp src/host/dxc.cpp src/host/shader_bundles.cpp)
   target_link_libraries(bbhost PRIVATE Vulkan::Vulkan gcn replay_common)
+  # FSR 4 on Linux through AMD's own Windows DLLs (host/pe_loader.h; experimental, off unless
+  # linux_fsr4 is on): x86-64 only, the DLLs' architecture.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    target_sources(bbhost PRIVATE src/host/pe_loader.cpp)
+  endif()
   # The render probe (plugin API 27's frame info, render hooks and
   # anti-aliasing claim checked on the GPU: examples/plugins/render_probe): an
   # example and a test aid, built beside bbhost, never into plugins/ - where
@@ -449,7 +483,8 @@ if(SDL3_FOUND AND Vulkan_FOUND)
   target_include_directories(imgui PUBLIC third_party/imgui)
   target_link_libraries(imgui PUBLIC SDL3::SDL3 Vulkan::Vulkan)
   target_compile_options(imgui PRIVATE -w)
-  target_sources(bbhost PRIVATE src/host/launcher.cpp src/host/launcher_ui.cpp src/host/plugin_ui.cpp src/host/shader_compile.cpp)
+  target_sources(bbhost PRIVATE src/host/launcher.cpp src/host/launcher_ui.cpp src/host/plugin_ui.cpp src/host/shader_compile.cpp
+                                src/host/nativeplus_present.cpp src/host/nativeplus_menu.cpp)
   # The setup window's backgrounds (res/launcher-art/*.png: Kyo's screenshots,
   # their light only, coloured by the palette at load; one picked each start),
   # taken in whole by the assembler's .incbin: build/gen/launcher_art.inc,
@@ -476,7 +511,7 @@ if(SDL3_FOUND AND Vulkan_FOUND)
   set_source_files_properties(src/host/launcher_ui.cpp PROPERTIES OBJECT_DEPENDS "${BB_LAUNCHER_ART}")
   target_link_libraries(bbhost PRIVATE imgui)
   set_source_files_properties(src/host/window.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
-  set_source_files_properties(src/host/overlay.cpp src/host/present_pass.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
+  set_source_files_properties(src/host/overlay.cpp src/host/present_pass.cpp src/host/nativeplus_present.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
   set_source_files_properties(src/host/ingame_menu.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
   set_source_files_properties(src/host/buffer_shadow.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
   set_source_files_properties(src/host/gpu_untile.cpp src/host/depth_copy.cpp src/host/copy_compare.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/glitch.cpp src/host/occlusion.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
@@ -846,6 +881,9 @@ if(UNIX)
     target_include_directories(ngx_bridge_test PRIVATE src third_party/upscaler_bridge)
     target_link_libraries(ngx_bridge_test PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})
     add_executable(upscaler_load_test tests/upscaler_load_test.cpp src/host/upscaler.cpp src/host/upscaler_ffx.cpp)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+      target_sources(upscaler_load_test PRIVATE src/host/pe_loader.cpp)
+    endif()
     target_include_directories(upscaler_load_test PRIVATE src third_party/upscaler_bridge third_party/fidelityfx ${CMAKE_BINARY_DIR}/gen)
     target_link_libraries(upscaler_load_test PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})
     add_dependencies(upscaler_load_test bbhost_version)
@@ -975,6 +1013,9 @@ if(UNIX)
   add_executable(fg_pace_test tests/fg_pace_test.cpp)
   target_include_directories(fg_pace_test PRIVATE src)
   add_test(NAME fg_pace_test COMMAND fg_pace_test)
+  add_executable(steady_pace_test tests/steady_pace_test.cpp)
+  target_include_directories(steady_pace_test PRIVATE src)
+  add_test(NAME steady_pace_test COMMAND steady_pace_test)
   add_executable(frame_clock_test tests/frame_clock_test.cpp)
   target_include_directories(frame_clock_test PRIVATE src)
   add_test(NAME frame_clock_test COMMAND frame_clock_test)
@@ -984,6 +1025,12 @@ if(UNIX)
   add_executable(wind_pace_test tests/wind_pace_test.cpp)
   target_include_directories(wind_pace_test PRIVATE src)
   add_test(NAME wind_pace_test COMMAND wind_pace_test)
+  add_executable(cloth_wind_test tests/cloth_wind_test.cpp)
+  target_include_directories(cloth_wind_test PRIVATE src)
+  add_test(NAME cloth_wind_test COMMAND cloth_wind_test)
+  add_executable(shadow_cadence_test tests/shadow_cadence_test.cpp)
+  target_include_directories(shadow_cadence_test PRIVATE src)
+  add_test(NAME shadow_cadence_test COMMAND shadow_cadence_test)
   # WAIT_REG_MEM's compare and its can-never-pass rule on synthetic packets
   # (tests/wait_reg_mem_test.cpp).
   add_executable(wait_reg_mem_test tests/wait_reg_mem_test.cpp)
@@ -1018,11 +1065,20 @@ if(UNIX)
   target_include_directories(image_file_test PRIVATE src)
   target_link_libraries(image_file_test PRIVATE ZLIB::ZLIB)
   add_test(NAME image_file_test COMMAND image_file_test)
+  add_executable(trophies_test tests/trophies_test.cpp src/core/trophies.cpp)
+  target_include_directories(trophies_test PRIVATE src)
+  add_test(NAME trophies_test COMMAND trophies_test ${CMAKE_BINARY_DIR}/trophies_test_dir)
   add_executable(config_test tests/config_test.cpp src/core/config.cpp src/core/config_move.cpp src/core/sfo.cpp)
   target_include_directories(config_test PRIVATE src ${CMAKE_BINARY_DIR}/gen)
   target_compile_definitions(config_test PRIVATE CONFIG_MUTANTS)  # the play-log migration's mutants
   add_dependencies(config_test bbhost_version)
   add_test(NAME config_test COMMAND config_test)
+  # The mods folder's packages (core/mods.h): both layouts, the load order,
+  # the switches and the example mod, in a temporary folder.
+  add_executable(mods_test tests/mods_test.cpp src/core/mods.cpp src/core/config.cpp src/core/config_move.cpp src/core/sfo.cpp)
+  target_include_directories(mods_test PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+  add_dependencies(mods_test bbhost_version)
+  add_test(NAME mods_test COMMAND mods_test)
   # The per-user settings folder's move on Linux (core/config_move.h), in
   # temporary folders: a HOME and XDG folders of its own.
   add_executable(config_move_test tests/config_move_test.cpp src/core/config.cpp src/core/config_move.cpp src/core/sfo.cpp)
@@ -1067,6 +1123,9 @@ if(UNIX)
   add_executable(gxvk_rest_test tests/gxvk_rest_test.cpp)
   target_include_directories(gxvk_rest_test PRIVATE src include)
   add_test(NAME gxvk_rest_test COMMAND gxvk_rest_test)
+  add_executable(thread_plan_test tests/thread_plan_test.cpp)
+  target_include_directories(thread_plan_test PRIVATE src include)
+  add_test(NAME thread_plan_test COMMAND thread_plan_test)
   add_executable(recorder_rest_test tests/recorder_rest_test.cpp)
   target_include_directories(recorder_rest_test PRIVATE src include)
   add_test(NAME recorder_rest_test COMMAND recorder_rest_test)
@@ -1565,6 +1624,9 @@ if(UNIX)
   add_executable(gcn_wave_test tests/gcn_wave_test.cpp)
   target_link_libraries(gcn_wave_test PRIVATE gcn)
   add_test(NAME gcn_wave_test COMMAND gcn_wave_test)
+  add_executable(gcn_half_device_test tests/gcn_half_device_test.cpp)
+  target_link_libraries(gcn_half_device_test PRIVATE gcn)
+  add_test(NAME gcn_half_device_test COMMAND gcn_half_device_test)
   add_executable(gcn_bindings_test tests/gcn_bindings_test.cpp)
   target_link_libraries(gcn_bindings_test PRIVATE gcn)
   add_test(NAME gcn_bindings_test COMMAND gcn_bindings_test)

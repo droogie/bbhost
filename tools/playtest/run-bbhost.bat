@@ -1,6 +1,8 @@
 @echo off
 rem Starts bbhost with the playtest settings and writes its log to the logs folder.
 cd /d "%~dp0"
+rem The log for a report: tooling and logging on for this run (off by default).
+if not defined BBHOST_TOOLING set BBHOST_TOOLING=1
 if not exist logs mkdir logs
 set TS=
 for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set TS=%%i

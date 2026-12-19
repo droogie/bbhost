@@ -21,8 +21,8 @@
 // derivative groups for FSR 3's two pyramid passes (host/upscaler.h
 // upscaler_wants_compute_derivatives).
 //
-// Only FSR (UB_METHOD_FSR) is here; FSR 4 and frame generation are AMD's
-// Windows libraries' alone.
+// Only FSR (UB_METHOD_FSR) is here; frame generation is AMD's Windows
+// libraries' alone, and FSR 4 is theirs too (upscaler_ffx_pe_api runs them).
 
 #include "upscaler_bridge.h"
 
@@ -30,6 +30,11 @@
 
 // The table, or nullptr where there is none (off Linux).
 const ub_api* upscaler_ffx_api();
+// FSR 4 on Linux x86-64 (experimental, off unless asked for: host/upscaler.cpp):
+// the same table over AMD's own Windows DLLs (amd_fidelityfx_loader_vk.dll and
+// amd_fidelityfx_upscaler_vk.dll beside bbhost) through host/pe_loader.h;
+// nullptr elsewhere.
+const ub_api* upscaler_ffx_pe_api();
 // The library's file name, beside the executable.
 constexpr const char* kFfxLibrary = "libbbhost_fidelityfx_vk.so";
 

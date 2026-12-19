@@ -35,9 +35,14 @@ bool framegen_wanted();
 // compute) for its own work, and the frame generation context for it. False:
 // nothing made, the presenter makes its own.
 bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkSwapchainCreateInfoKHR& sci, VkQueue game_queue,
-                               std::uint32_t family, void* const fg_queues[3], VkSwapchainKHR* out);
+                               std::uint32_t family, std::uint32_t async_family, void* const fg_queues[3], VkSwapchainKHR* out);
 // Its swapchain is the presenter's now.
 bool framegen_active();
+// The frames presented into AMD's swapchain since it was made (0 without one).
+// The presenter does not end one before it has presented a few: twice its end
+// within a frame or two of its making never came back (AMD's destroy waiting
+// inside the driver; Kyo, 2026-12-18, V-Sync and frame generation toggled).
+std::uint64_t framegen_presents();
 // The replacements, for its swapchain.
 VkResult framegen_get_images(VkDevice device, VkSwapchainKHR swapchain, std::uint32_t* count, VkImage* images);
 VkResult framegen_acquire(VkDevice device, VkSwapchainKHR swapchain, std::uint64_t timeout, VkSemaphore sem, VkFence fence,
