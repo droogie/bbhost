@@ -4496,6 +4496,7 @@ bool init_locked() {
             const char* e = std::getenv("BBHOST_VRS");
             g.vrs = qr.pipelineFragmentShadingRate && !(e && e[0] == '0');
             g.vrs_depth_writes = pr.fragmentShadingRateWithShaderDepthStencilWrites == VK_TRUE;
+            g.vrs_sample_mask = pr.fragmentShadingRateWithShaderSampleMask == VK_TRUE;
         }
         // GL's clip space (PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF clear: z clipped at
         // -w, not 0 - the point lights' cube shadows' casters): VK_EXT_depth_clip_control's
@@ -5146,8 +5147,9 @@ bool init_locked() {
             reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(vkGetDeviceProcAddr(g.device, "vkCmdSetFragmentShadingRateKHR"));
         if (!g.cmd_set_shading_rate) g.vrs = false;
     }
-    host_log("gpu: variable-rate shading %s (Effects shading Half%s)", g.vrs ? "on, the pipeline rate per draw" : "not offered",
-             g.vrs ? (g.vrs_depth_writes ? "; with depth-writing shaders too" : "; never with a depth-writing shader") : " runs Full");
+    host_log("gpu: variable-rate shading %s (Effects shading Half%s%s)", g.vrs ? "on, the pipeline rate per draw" : "not offered",
+             g.vrs ? (g.vrs_depth_writes ? "; with depth-writing shaders too" : "; never with a depth-writing shader") : " runs Full",
+             g.vrs ? (g.vrs_sample_mask ? ", and with the sample mask" : ", never with the sample mask") : "");
     if (g.device == VK_NULL_HANDLE) {
         host_log("gpu: device creation failed (needs Vulkan 1.3 dynamic rendering, bufferDeviceAddress, shaderInt64, geometry shaders, host memory import)");
         return false;

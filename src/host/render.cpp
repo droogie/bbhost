@@ -450,8 +450,9 @@ struct GfxPipeline {
     bool lean = false;         // translated without the page-table fallback (cb_no_fallback)
     bool layout_only = false;  // a fallback pipeline whose stages are its no-fallback ones, until a draw creates it
     bool library = false;      // linked from pipeline libraries: cull, front face, depth and stencil state are set per draw
-    // Its pixel shader writes depth, stencil or the sample mask (ps_writes_depth, read once): -1 not read yet.
-    // Such a draw keeps a 1x1 shading rate unless the driver takes a coarser one with them (g.vrs_depth_writes).
+    // What of its pixel shader's outputs a coarse shading rate needs the driver's leave for (ps_coarse_outputs,
+    // read once): kPsDepthStencil, kPsSampleMask; -1 not read yet. Such a draw keeps a 1x1 shading rate unless the
+    // driver takes a coarser one with them (g.vrs_depth_writes, g.vrs_sample_mask).
     std::int8_t ps_depth = -1;
     bool logged_half = false;  // named in the log as Effects shading Half's (render.cpp, the draw's library state)
     // Native+ HDR (host/nativeplus.h): what its pixel shader is to Native+ - a composite variant,
@@ -3885,30 +3886,30 @@ bool gl_clip_space_draw(const DrawState& s) {
     return g.has_depth_clip_control && !(s.gx_raster && s.gx_depth) && !(s.clip_cntl & kDxClipSpaceDef);
 }
 
-// Whether a pipeline's pixel shader writes depth, stencil or the sample mask:
-// its translation declares FragDepth, FragStencilRefEXT or SampleMask as a
-// built-in. A coarse shading rate needs the driver's
-// fragmentShadingRateWithShaderDepthStencilWrites with any of them (Effects
-// shading Half). Read once a pipeline; a translation with no SPIR-V kept is
-// taken as one that writes.
-bool ps_writes_depth(GfxPipeline& pl) {
-    if (pl.ps_depth >= 0) return pl.ps_depth != 0;
-    bool writes = false;
+// What a pipeline's pixel shader uses that a coarse shading rate needs the
+// driver's leave for (Effects shading Half): kPsDepthStencil when its
+// translation declares FragDepth or FragStencilRefEXT as a built-in
+// (fragmentShadingRateWithShaderDepthStencilWrites), kPsSampleMask for
+// SampleMask, read or written (fragmentShadingRateWithShaderSampleMask). A
+// translation with no SPIR-V kept is taken as one with both.
+constexpr int kPsDepthStencil = 1, kPsSampleMask = 2;
+int ps_coarse_outputs(GfxPipeline& pl) {
+    int outs = 0;
     if (pl.ps.module) {
         const std::vector<std::uint32_t>& w = pl.ps.meta().spirv;
-        writes = w.size() <= 5;
-        for (std::size_t i = 5; i < w.size() && !writes;) {
+        if (w.size() <= 5) outs = kPsDepthStencil | kPsSampleMask;
+        for (std::size_t i = 5; i < w.size();) {
             const std::uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
             if (n == 0) break;
-            // OpDecorate %id BuiltIn FragDepth (22) / SampleMask (20) / FragStencilRefEXT (5014)
-            if (op == 71 && n >= 4 && i + 3 < w.size() && w[i + 2] == 11 && (w[i + 3] == 22 || w[i + 3] == 20 || w[i + 3] == 5014)) {
-                writes = true;
+            // OpDecorate %id BuiltIn FragDepth (22) / FragStencilRefEXT (5014) / SampleMask (20)
+            if (op == 71 && n >= 4 && i + 3 < w.size() && w[i + 2] == 11) {
+                if (w[i + 3] == 22 || w[i + 3] == 5014) outs |= kPsDepthStencil;
+                if (w[i + 3] == 20) outs |= kPsSampleMask;
             }
             i += n;
         }
     }
-    pl.ps_depth = writes ? 1 : 0;
-    return writes;
+    return outs;
 }
 
 void fixed_raster_depth(const DrawState& s, GfxFixedState& f) {
@@ -28355,14 +28356,16 @@ static bool draw_impl(const GpuDraw& d) {
             if ((bind_pl->ps_depth < 0 || !bind_pl->logged_half) && run_part_stop(kRunStopRare)) return false;
             // Where the driver takes a coarse rate with any pixel shader its stage is not read, but the pipeline
             // counts as read: its next draws in a run part go on (the test above).
-            if (g.vrs_depth_writes && bind_pl->ps_depth < 0) bind_pl->ps_depth = 0;
-            if (g.vrs_depth_writes || !ps_writes_depth(*bind_pl)) now.shading_rate = 1;
+            if (bind_pl->ps_depth < 0)
+                bind_pl->ps_depth = static_cast<std::int8_t>(g.vrs_depth_writes && g.vrs_sample_mask ? 0 : ps_coarse_outputs(*bind_pl));
+            const int outs = bind_pl->ps_depth;
+            if ((!(outs & kPsDepthStencil) || g.vrs_depth_writes) && (!(outs & kPsSampleMask) || g.vrs_sample_mask)) now.shading_rate = 1;
             static std::atomic<int> logs{0};
             if (!bind_pl->logged_half) {
                 bind_pl->logged_half = true;
                 if (logs.fetch_add(1, std::memory_order_relaxed) < 16)
                     host_log("render: Effects shading Half: pipeline %s at a %s shading rate", bind_pl->name.c_str(),
-                             now.shading_rate ? "2x2" : "1x1 (its pixel shader writes depth)");
+                             now.shading_rate ? "2x2" : "1x1 (its pixel shader's depth, stencil or sample mask)");
             }
         }
         if (!rs.library_set || std::memcmp(&rs.library, &now, sizeof(now)) != 0) {

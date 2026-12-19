@@ -709,8 +709,8 @@ edges stay per pixel. At the Abhorrent Beast one such pixel shader shaded 1 to
 10 screens of pixels a frame, most of the GPU time its attacks add
 (2026-12-19). A GPU without the extension's pipeline rate, or a start without
 pipeline libraries, runs Full (the log's `gpu: variable-rate shading` line
-says which); a pixel shader that writes depth keeps a full rate unless the
-driver allows coarse shading with it. `BBHOST_VRS=0` turns the extension off.
+says which); a pixel shader that writes depth or stencil, or uses the sample
+mask, keeps a full rate unless the driver allows coarse shading with it. `BBHOST_VRS=0` turns the extension off.
 
 The native frame clock (experimental, off by default: Native frame clock
 (experimental) under F9's Frame rate, or the same switch on the setup

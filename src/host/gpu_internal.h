@@ -581,8 +581,10 @@ struct Gpu {
     // Effects shading Half draws the effects' billboards at 2x2
     // (DrawLibraryState::shading_rate). `vrs_depth_writes`: the driver takes a
     // coarse rate with a shader that writes depth or stencil
-    // (fragmentShadingRateWithShaderDepthStencilWrites).
-    bool vrs = false, vrs_depth_writes = false;
+    // (fragmentShadingRateWithShaderDepthStencilWrites); `vrs_sample_mask`:
+    // with one that reads or writes the sample mask
+    // (fragmentShadingRateWithShaderSampleMask).
+    bool vrs = false, vrs_depth_writes = false, vrs_sample_mask = false;
     PFN_vkCmdSetFragmentShadingRateKHR cmd_set_shading_rate = nullptr;
     // VK_EXT_depth_clip_control (BBHOST_GL_CLIP_SPACE=0 turns it off): a draw
     // in GL's clip space (PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF clear) clips z
