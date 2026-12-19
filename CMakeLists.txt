@@ -196,6 +196,7 @@ add_executable(bbhost
   src/host/slow_calls.cpp
   src/host/draw_digest.cpp
   src/host/perf_meter.cpp
+  src/host/perf_graphs.cpp
   src/host/main_wait.cpp
   src/host/sampler.cpp
   src/host/foreign_hooks.cpp

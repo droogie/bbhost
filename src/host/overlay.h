@@ -51,3 +51,11 @@ bool host_overlay_draw(VkDevice device, VkCommandBuffer cmd, VkImage image, VkIm
 // pass over the swapchain image, host/present_pass.h): the vertices drawn, 0
 // for none. It sets its own pipeline, viewport and scissor.
 std::uint32_t host_overlay_record(VkCommandBuffer cmd, VkRect2D area, float display_w, float display_h);
+// Geometry built by the presenter at each present, after the frame it shows
+// was taken, drawn over the pump's: `build` calls the primitives above (on the
+// presenter's thread they write its own list), while `want` says so. What
+// moves with the game's frames (the frame graphs, host/perf_graphs.h) is then
+// in step with them: the pump rebuilds every 4 ms, out of step with the
+// frames, and a graph built there scrolled by none, one or two samples a
+// present.
+void host_overlay_set_late(bool (*want)(), void (*build)(float display_w, float display_h));

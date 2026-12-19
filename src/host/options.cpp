@@ -1,4 +1,5 @@
 #include "host/options.h"
+#include "host/perf_graphs.h"
 #include "host/nativeplus.h"
 #include "host/updater.h"
 #include "host/settings.h"
@@ -110,6 +111,9 @@ enum SettingId {
     kFpsCounter,
     kMemoryCounter,
     kPerfOverlay,
+    kFrameTimeGraph,
+    kCpuBusyGraph,
+    kGpuBusyGraph,
     kFov,
     kCameraDistance,
     kCameraHeight,
@@ -302,7 +306,9 @@ Setting g_set[kSettingCount] = {
     // The game's frames a second, counted as they start (host/window.cpp,
     // host_fps_frame_start), with how busy the GPU is beside it.
     {"fps_counter", "FPS counter", {"Off", "On"}, 0,
-     "The game's frames per second, in the top right corner; with frame generation, the frames shown in brackets after it.", false},
+     "The game's frames per second, in the top right corner; with frame generation, the frames shown in brackets after it. "
+     "Then the game's frame time in ms (its own frames, never frame generation's) and how busy the GPU is. F10 turns it on and off.",
+     false},
     // What bbhost holds of video memory and of the memory Windows counts as
     // shared GPU memory (host/window.cpp, host_gpu_memory_glance).
     {"memory_counter", "Memory counter", {"Off", "On"}, 0,
@@ -315,6 +321,26 @@ Setting g_set[kSettingCount] = {
     {"perf_overlay", "Performance meter", {"Off", "On"}, 0,
      "What limits the frame rate - the GPU, the main thread, the GX workers, the command processor, the frame cap - "
      "and how busy each part is, under the FPS counter (docs/performance.md).", false},
+    // The graphs over the game (host/perf_graphs.h), Agnosis's F10 graph's
+    // look: each frame a bar on a 0-33 ms scale by default, coloured by the
+    // rate it would hold. Moved, resized and their range changed with F9 open.
+    {"frame_time_graph", "Frame time graph", {"Off", "On"}, 0,
+     "Each of the game's frames as a bar of its time, flip to flip: an even line is even pacing, a spike a stutter. "
+     "With F9 open: drag it to move it, drag its corner to size it, the mouse wheel over it for its range, double-click to put it back.",
+     false},
+    // The keys stay cpu_busy_graph and gpu_busy_graph (saved files): they
+    // were milliseconds a frame until Kyo's 2026-12-18 (host/perf_graphs.h).
+    {"cpu_busy_graph", "CPU use graph", {"Off", "On"}, 0,
+     "Its line: the busiest of the threads a frame waits on (the game's main and render threads, bbhost's GPU commands and "
+     "presenter), 0 to 100% of a core over the last half second - near 100% that thread holds the frame rate back, however "
+     "low the whole CPU reads. Its grey columns: the whole CPU, every core and program, as Task Manager shows it. "
+     "With F9 open it moves and sizes as the frame time graph does.",
+     false},
+    {"gpu_busy_graph", "GPU use graph", {"Off", "On"}, 0,
+     "How busy bbhost keeps the GPU over the last half second, 0 to 100%, read off the GPU's own clock: the FPS counter's "
+     "GPU %, with its time a frame beside it. Near 100% the GPU is what holds the frame rate. Turned on while the game runs, it starts measuring at the next "
+     "start unless the FPS counter's GPU % already shows. With F9 open it moves and sizes as the frame time graph does.",
+     false},
     // The follow camera's vertical field of view, LockCamParam's camFovY
     // (43 degrees in most areas) widened 5% a step (engine/camera.h).
     {"fov", "Field of view", signed_steps(0, 100, "%"), 0,
@@ -1534,6 +1560,7 @@ void save() {
         std::fprintf(f, "%s = \"%s\"\n", s.key, s.values[static_cast<std::size_t>(index)]);
     }
     host_bindings_save(f);
+    perf_graphs_save(f);  // [graphs]: where they are, if moved
     // The account: its name and token.
     if (net::account_logged_in()) {
         std::fprintf(f, "[account]\nname = \"%s\"\ntoken = \"%s\"\n", net::account_name().c_str(),
@@ -1570,6 +1597,9 @@ void rebuild_settings() {
     h.fps_counter = on_of(kFpsCounter);
     h.memory_counter = on_of(kMemoryCounter);
     h.perf_overlay = on_of(kPerfOverlay);
+    h.frame_time_graph = on_of(kFrameTimeGraph);
+    h.cpu_busy_graph = on_of(kCpuBusyGraph);
+    h.gpu_busy_graph = on_of(kGpuBusyGraph);
     {
         // BBHOST_RES=WxH still wins, so an A/B run started with one behaves
         // the way its command line says.
@@ -1815,6 +1845,7 @@ void host_options_load() {
         bool keys = false;  // in [keys]: bindings, not settings
         bool pad = false;   // in [pad]: the controller's buttons
         bool account = false;  // in [account]: the name and token
+        bool graphs = false;   // in [graphs]: where the graphs are (host/perf_graphs.h)
         std::string acct_name, acct_token;
         int file_version = 1;
         std::string frame_cap_val;
@@ -1825,6 +1856,7 @@ void host_options_load() {
                 keys = std::strncmp(line, "[keys]", 6) == 0;
                 pad = std::strncmp(line, "[pad]", 5) == 0;
                 account = std::strncmp(line, "[account]", 9) == 0;
+                graphs = std::strncmp(line, "[graphs]", 8) == 0;
                 continue;
             }
             char* eq = std::strchr(line, '=');
@@ -1852,6 +1884,10 @@ void host_options_load() {
             }
             if (pad) {
                 host_pad_parse(key.c_str(), val.c_str());
+                continue;
+            }
+            if (graphs) {
+                perf_graphs_parse(key.c_str(), val.c_str());
                 continue;
             }
             if (account) {

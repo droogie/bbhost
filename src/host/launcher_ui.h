@@ -35,7 +35,8 @@ ImU32 alpha(ImU32 col, int a);
 // every vertex but kGood's, kWarn's and kBad's (ok, a warning, a problem keep
 // their meaning). tint() is one colour the same way (a window's clear colour).
 void set_colour(float hue_degrees, float vibrance);
-void recolour(ImDrawData* dd);
+// `keep`: lists left in their own colours (the graphs over the game, host/perf_graphs.h).
+void recolour(ImDrawData* dd, const ImDrawList* const* keep = nullptr, int keep_count = 0);
 ImU32 tint(ImU32 col);
 
 enum class Icon {

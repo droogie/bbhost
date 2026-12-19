@@ -74,6 +74,58 @@ logging** off it starts the meter, and the GPU's load shows when the
 Performance meter was already on as the game started (`GPU -` otherwise: the
 GPU busy meter starts with the game).
 
+Three graphs sit beside them, each a setting of its own on the Game page
+(F9 or the setup window), all off by default. They look like Agnosis's F10 graph:
+a bar a frame, the last 30 frames' average and the worst shown above. Frame
+time is on a 0-33 ms scale, coloured by the rate that time would hold (red
+below 15 fps, orange to 30, green to 60, blue to 100, light blue, then white
+past 200 and purple past 300), with faint lines at 8.3 and 16.7 ms. The use
+graphs are 0 to 100%, blue below 60%, green to 85%, orange to 95%, red
+above, with faint lines at 25, 50 and 75%:
+
+- **Frame time graph**: the time between the game's frames as the screen
+  gets them, taken where the presenter picks up each new frame (frame
+  generation's frames left out). An even line is even pacing; a spike is a
+  stutter.
+- **CPU use graph**: its line is the busiest of the threads a frame waits
+  on, 0 to 100% of one core over the last half second: the game's main
+  thread, its render thread and workers, and bbhost's GPU command,
+  recording, submit and presenter threads (shader compiles, the watchdogs
+  and the network left out: the frame does not wait for them). Near 100%
+  that thread is what holds the frame rate, however low the whole CPU reads
+  on many cores. The grey columns under it are the whole CPU's use, every
+  core and every program, as Task Manager shows it. The label names the
+  thread: `game main 64%  all 18%`.
+- **GPU use graph**: how busy bbhost keeps the GPU, 0 to 100% over the last
+  half second, read off the GPU's own clock (the FPS counter's GPU %; Task
+  Manager cannot show it on some drivers), and in the label its time a frame
+  shown: `86%  6.0 ms a frame`. Near 100% the GPU is what holds the frame
+  rate. It starts with the game, so a graph turned on while the game runs
+  fills at the next start, unless the FPS counter's GPU % or the Performance
+  meter already started the meter.
+
+The FPS counter shows the game's frame time beside its rate, from the same
+average: the game's own frames, never frame generation's
+(`141 FPS  7.1 ms  GPU 86%`).
+
+The two use graphs were milliseconds a frame at first (the main loop's work,
+the GPU's time): 6 ms a frame at 141 fps read as an idle GPU on a 33 ms
+scale while the GPU was 86% busy, and the main loop left out bbhost's own
+threads (Kyo, 2026-12-18). The threads are read ten times a second (on
+Linux, their /proc files; the list of them every 2 s).
+
+With F9 open they become windows behind the menu. Drag one to move it, or
+drag its corner to size it. The mouse wheel over the frame time graph steps
+its range (8.3 to 100 ms at the top), and a double-click puts it back where it was.
+A wider graph shows more frames (one every 4 pixels). Their places are
+saved in bbhost-options.toml's `[graphs]` section once moved. While the
+menu is closed the overlay draws them, so no ImGui frame runs for them.
+They are drawn at each present, after its frame is taken, so they move a bar
+a frame in step with the picture. The first version drew them with the rest
+of the overlay every 4 ms, out of step with the frames: a present showed
+them moved by no bar, one or two, and the line shook while the game ran
+smoothly (Kyo, 2026-12-18).
+
 `BBHOST_FRAME_STATS=1` adds a `perf:` line every second, with the second's
 verdict and the same fields (the test harnesses turn it on).
 `BBHOST_PERF_METER=0` turns the meter off; `=1` turns it on with Tooling off.

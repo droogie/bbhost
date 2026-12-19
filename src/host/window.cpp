@@ -18,6 +18,7 @@
 #include "host/settings.h"
 #include "host/overlay.h"
 #include "host/plugins.h"
+#include "host/perf_graphs.h"
 #include "host/perf_meter.h"
 #include "host/present_pass.h"
 #include "host/nativeplus.h"
@@ -982,6 +983,15 @@ bool vk_create_swapchain() {
     const VkFormat overlay_format = g_vk.hdr ? nativeplus::kLayerFormat : g_vk.format;
     const int overlay_hdr = !g_vk.hdr ? 0 : g_vk.space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? 2 : 1;
     host_overlay_init(g_vk.device, g_vk.phys, g_vk.format, g_vk.queue, g_vk.family, overlay_hdr);
+    // The graphs, each where it was put, drawn at each present in step with
+    // its frame (host/perf_graphs.h); with F9 open the menu draws them
+    // instead, as windows that move and size.
+    host_overlay_set_late(
+        [] {
+            const HostSettings& h = host_settings_ref();
+            return (h.frame_time_graph || h.cpu_busy_graph || h.gpu_busy_graph) && !ingame_menu_open();
+        },
+        [](float dw, float dh) { perf_graphs_overlay(dw, dh); });
     ingame_menu_init(g_vk.instance, g_vk.phys, g_vk.device, g_vk.family, g_vk.queue, overlay_format, n);
     if (g_vk.hdr && !nativeplus::present_init(g_vk.device, g_vk.phys, g_vk.format, g_vk.space, g_vk.extent)) {
         // Without its pass an HDR swapchain would be handed the SDR pass's values, read as PQ or
@@ -1605,7 +1615,9 @@ bool vk_present() {
     static std::uint64_t display_va = 0;
     static unsigned display_w = 0, display_h = 0;
     PresentFlip flip;
-    if (!present_take(buffer_index, display_va, display_w, display_h, flip)) flip = PresentFlip{};
+    const bool fresh = present_take(buffer_index, display_va, display_w, display_h, flip);
+    if (!fresh) flip = PresentFlip{};
+    perf_graphs_present(fresh);  // the graphs' samples, a bar a frame shown (host/perf_graphs.h)
     const auto t_acquired = std::chrono::steady_clock::now();
     // Queued draws land before the blit: submissions on one queue execute in
     // submission order, so submitting them first is enough. Waiting for them
@@ -1680,6 +1692,9 @@ bool vk_present() {
     const bool bars = shown.extent.width != g_vk.extent.width || shown.extent.height != g_vk.extent.height;
     const float overlay_w = static_cast<float>(display_w ? display_w : g_vk.extent.width);
     const float overlay_h = static_cast<float>(display_h ? display_h : g_vk.extent.height);
+    // The menu draws the graphs where the overlay would (host/perf_graphs.h).
+    perf_graphs_set_view(PerfGraphView{static_cast<float>(area.offset.x), static_cast<float>(area.offset.y),
+                                       static_cast<float>(area.extent.width), static_cast<float>(area.extent.height), overlay_w, overlay_h});
     // The swapchain image is written from the stage its acquire is waited at.
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     bool recorded = false;
@@ -3344,6 +3359,9 @@ bool host_window_pump() {
     g_fps_on.store(fps_on, std::memory_order_relaxed);
     if (fps_on) {
         static int shown = 0, shown_total = 0;  // the game's frames; with frame generation's, 0 without it
+        // Beside them the game's frame time, the same average's (Kyo,
+        // 2026-12-18): the game's frames alone, frame generation's never.
+        static double shown_ms = 0.0;
         static std::uint64_t shown_at = 0;
         // Beside it, how busy our work kept the GPU (host/gpu_busy.cpp) over
         // the last three refreshes, about a second. Task Manager's GPU column
@@ -3357,6 +3375,7 @@ bool host_window_pump() {
             double fps = g_fps_avg.load(std::memory_order_relaxed);
             if (last && now > last + 500'000'000) fps = std::min(fps, 1e9 / static_cast<double>(now - last));
             shown = last ? static_cast<int>(fps + 0.5) : 0;
+            shown_ms = last && fps > 0.0 ? 1000.0 / fps : 0.0;
             // With frame generation, beside it in brackets what is on screen:
             // the game's frames and the ones generated between them.
             // (None until AMD's swapchain has been measured: framegen_shown_per_frame 0.)
@@ -3386,11 +3405,15 @@ bool host_window_pump() {
             std::lock_guard<std::mutex> ml(g_mouse_mu);
             dw = g_display_w ? static_cast<float>(g_display_w) : 1920.0f;
         }
-        char rate[24], text[48];
+        char rate[40], text[64];
         if (shown_total > 0) {
             std::snprintf(rate, sizeof(rate), "%d (%d) FPS", shown, shown_total);
         } else {
             std::snprintf(rate, sizeof(rate), "%d FPS", shown);
+        }
+        if (shown_ms > 0.0) {
+            const std::size_t at = std::strlen(rate);
+            std::snprintf(rate + at, sizeof(rate) - at, "  %.1f ms", shown_ms);
         }
         if (gpu_pct >= 0) {
             std::snprintf(text, sizeof(text), "%s  GPU %d%%", rate, gpu_pct);
@@ -3484,6 +3507,8 @@ bool host_window_pump() {
         }
         corner_y += 8.0f;
     }
+    // The graphs (host/perf_graphs.h) are the presenter's: drawn at each
+    // present (host_overlay_set_late, set where the overlay is made).
     {
         // A plugin's banner (host_message_show): centred in the upper third,
         // fading over its last half second.

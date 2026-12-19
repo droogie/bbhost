@@ -10,6 +10,7 @@
 #include "host/overlay_spv.h"
 #include "host/slow_calls.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -33,6 +34,13 @@ std::mutex g_mu;
 std::vector<Vertex> g_verts;  // being built by the pump (under g_mu)
 std::vector<Vertex> g_shown;  // what presents draw (under g_mu)
 std::atomic<std::size_t> g_shown_count{0};
+// The presenter's own geometry (host_overlay_set_late): built at each present,
+// after the frame was taken, into a list of its own - the primitives write
+// there, unlocked, while t_late is set on that thread.
+bool (*g_late_want)() = nullptr;
+void (*g_late_build)(float, float) = nullptr;
+thread_local std::vector<Vertex>* t_late = nullptr;
+bool late_wanted() { return g_late_want && g_late_build && g_late_want(); }
 
 // Presenter-owned, created once for the swapchain's format.
 VkDevice g_device = VK_NULL_HANDLE;
@@ -53,7 +61,7 @@ VkFormat g_format = VK_FORMAT_UNDEFINED;
 int g_hdr = 0;              // Native+ HDR: 0 SDR, 1 HDR10, 2 scRGB (overlay_hdr.frag)
 float g_hdr_white = 203.0f;  // its white's nits there
 
-constexpr VkDeviceSize kVboBytes = 256u * 1024u;  // ~5.4k triangles a frame
+constexpr VkDeviceSize kVboBytes = 1024u * 1024u;  // 32k vertices a frame (the graphs, host/perf_graphs.h, up to 8.6k at their largest)
 
 // The atlas texel that is fully lit: a plain rectangle points every corner at
 // it, so one pipeline draws rectangles and glyphs alike.
@@ -70,7 +78,7 @@ void push(float x, float y, std::uint32_t rgba, float u = kSolidU, float vv = kS
     v.g = static_cast<float>((rgba >> 16) & 0xff) / 255.0f;
     v.b = static_cast<float>((rgba >> 8) & 0xff) / 255.0f;
     v.a = static_cast<float>(rgba & 0xff) / 255.0f;
-    g_verts.push_back(v);
+    (t_late ? *t_late : g_verts).push_back(v);
 }
 
 std::uint32_t memory_type(VkPhysicalDevice phys, std::uint32_t bits, VkMemoryPropertyFlags want) {
@@ -105,15 +113,18 @@ void host_overlay_commit() {
 
 bool host_overlay_empty() { return g_shown_count.load(std::memory_order_acquire) == 0; }
 
+// The pump's list under the lock; the presenter's late list (t_late) is its own.
+std::unique_lock<std::mutex> build_lock() { return t_late ? std::unique_lock<std::mutex>() : std::unique_lock<std::mutex>(g_mu); }
+
 void host_overlay_tri(float x0, float y0, float x1, float y1, float x2, float y2, std::uint32_t rgba) {
-    std::lock_guard<std::mutex> lk(g_mu);
+    const auto lk = build_lock();
     push(x0, y0, rgba);
     push(x1, y1, rgba);
     push(x2, y2, rgba);
 }
 
 void host_overlay_rect(float x, float y, float w, float h, std::uint32_t rgba) {
-    std::lock_guard<std::mutex> lk(g_mu);
+    const auto lk = build_lock();
     push(x, y, rgba);
     push(x + w, y, rgba);
     push(x, y + h, rgba);
@@ -271,7 +282,7 @@ float host_overlay_text(float x, float y, float scale, std::uint32_t rgba, const
     const float cw = overlay_font::kCellW * scale, ch = overlay_font::kCellH * scale;
     const float ox = overlay_font::kOriginX * scale, oy = overlay_font::kOriginY * scale;
     float pen = x;
-    std::lock_guard<std::mutex> lk(g_mu);
+    const auto lk = build_lock();
     for (const char* c = text; *c; ++c, pen += aw) {
         const unsigned ch_code = static_cast<unsigned char>(*c);
         if (ch_code < overlay_font::kFirst || ch_code > overlay_font::kLast) continue;  // space included, just blank
@@ -439,18 +450,38 @@ void host_overlay_shutdown(VkDevice device) {
     g_atlas_mem = VK_NULL_HANDLE;
 }
 
+void host_overlay_set_late(bool (*want)(), void (*build)(float display_w, float display_h)) {
+    g_late_want = want;
+    g_late_build = build;
+}
+
 std::uint32_t host_overlay_record(VkCommandBuffer cmd, VkRect2D area, float display_w, float display_h) {
-    if (host_overlay_empty() || !g_pipeline || !g_vbo_map || display_w <= 0.0f || display_h <= 0.0f) return 0;
+    const bool late = late_wanted();
+    if ((host_overlay_empty() && !late) || !g_pipeline || !g_vbo_map || display_w <= 0.0f || display_h <= 0.0f) return 0;
+    // The late geometry, this present's (the presenter's thread alone records).
+    static std::vector<Vertex> late_verts;
+    late_verts.clear();
+    if (late) {
+        t_late = &late_verts;
+        g_late_build(display_w, display_h);
+        t_late = nullptr;
+    }
     std::uint32_t count = 0;
     {
         // Straight into the vertex buffer: the presenter's fence says the GPU
         // is done with what the last frame drew from it.
         std::lock_guard<std::mutex> lk(g_mu);
         const VkDeviceSize bytes = g_shown.size() * sizeof(Vertex);
-        if (g_shown.empty() || bytes > g_vbo_bytes) return 0;
+        if ((g_shown.empty() && late_verts.empty()) || bytes > g_vbo_bytes) return 0;
         std::memcpy(g_vbo_map, g_shown.data(), bytes);
         count = static_cast<std::uint32_t>(g_shown.size());
     }
+    // The late list over the pump's (what does not fit is left off).
+    const std::size_t room = static_cast<std::size_t>(g_vbo_bytes / sizeof(Vertex)) - count;
+    const std::size_t extra = std::min(late_verts.size(), room - room % 3);
+    std::memcpy(static_cast<Vertex*>(g_vbo_map) + count, late_verts.data(), extra * sizeof(Vertex));
+    count += static_cast<std::uint32_t>(extra);
+    if (!count) return 0;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 1, &g_dset, 0, nullptr);
     VkViewport vp{static_cast<float>(area.offset.x), static_cast<float>(area.offset.y), static_cast<float>(area.extent.width),
@@ -479,7 +510,7 @@ bool host_overlay_draw(VkDevice device, VkCommandBuffer cmd, VkImage image, VkIm
                        float display_w, float display_h) {
     (void)image;
     (void)device;
-    if (host_overlay_empty() || !g_pipeline || !g_vbo_map || display_w <= 0.0f || display_h <= 0.0f) return false;
+    if ((host_overlay_empty() && !late_wanted()) || !g_pipeline || !g_vbo_map || display_w <= 0.0f || display_h <= 0.0f) return false;
     VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     att.imageView = view;
     att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;

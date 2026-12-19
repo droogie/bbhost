@@ -492,9 +492,10 @@ void set_colour(float hue_degrees, float vibrance) {
     g_colour.on = on;
 }
 
-void recolour(ImDrawData* dd) {
+void recolour(ImDrawData* dd, const ImDrawList* const* keep, int keep_count) {
     if (!dd || !g_colour.on) return;
     for (ImDrawList* list : dd->CmdLists) {
+        if (keep && std::find(keep, keep + keep_count, list) != keep + keep_count) continue;
         for (ImDrawVert& v : list->VtxBuffer) v.col = recolour_one(v.col);
     }
 }
