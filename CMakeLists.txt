@@ -160,6 +160,7 @@ add_executable(bbhost
   src/engine/frame_rate.cpp
   src/engine/frame_tick.cpp
   src/engine/sound_wake.cpp
+  src/engine/shadow_cadence.cpp
   src/engine/frame_pool.cpp
   src/engine/sf_heap_probe.cpp
   src/engine/debug_menu.cpp
@@ -1023,6 +1024,9 @@ if(UNIX)
   add_executable(wind_pace_test tests/wind_pace_test.cpp)
   target_include_directories(wind_pace_test PRIVATE src)
   add_test(NAME wind_pace_test COMMAND wind_pace_test)
+  add_executable(shadow_cadence_test tests/shadow_cadence_test.cpp)
+  target_include_directories(shadow_cadence_test PRIVATE src)
+  add_test(NAME shadow_cadence_test COMMAND shadow_cadence_test)
   # WAIT_REG_MEM's compare and its can-never-pass rule on synthetic packets
   # (tests/wait_reg_mem_test.cpp).
   add_executable(wait_reg_mem_test tests/wait_reg_mem_test.cpp)

@@ -112,6 +112,9 @@ bool engine_site_hook(ElfImage* image, std::uint64_t at, const std::uint8_t* byt
 // returning nonzero, stands for the call (it made the call itself, around
 // its own work); 0 goes on to `target`.
 bool engine_call_site_hook(ElfImage* image, std::uint64_t at, std::uint64_t target, void* host);
+// An executable page within a rel32 of `at` for a stub of the caller's own
+// (null when none is free); legacy_cpu's rewritten sites are not checked.
+void* engine_exec_page_near(std::uint64_t at);
 // The same, for a variadic guest function: the stub keeps rax, which SysV uses
 // to tell the callee how many vector registers hold arguments (core/thunk.h).
 bool engine_prologue_hook_variadic(ElfImage* image, std::uint64_t at, const std::uint8_t* prologue, std::size_t n,

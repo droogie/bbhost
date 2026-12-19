@@ -1445,3 +1445,29 @@ once in a flip; a report every 300 flips; `=3`: whether a draw's state -
 programs, state objects, targets, descriptor layouts, views, samplers - is
 the draw before's, and whether its pipeline key, pipeline and images then are
 too, a line every 600 flips: [repeat-draws.md](repeat-draws.md)).
+
+## The sun's far shadows
+
+The sun's shadows come from four cascades, drawn into one 2x2 atlas each
+frame; cascades 2 and 3 cover the far shadows, some 8 m to 30 m away, and
+their casters are about a fifth of the frame's draws in Central Yharnam.
+Above 60 fps bbhost draws those two at 60 a second instead of every frame:
+one of them a frame, never older than 25 ms, and at once when the camera has
+turned about 2 degrees or moved half a metre since that cascade was drawn, or
+the light, the splits or the atlas change. Cascades 0 and 1 (the hunter, the
+enemies near) are drawn every frame. Each drawn cascade clears its own
+quadrant of the atlas (a rectangle clear token) rather than cascade 0
+clearing all four, so a cascade left out keeps last time's shadows and the
+matrices they were drawn with (`engine/shadow_cadence.h`).
+
+Performance mode draws them at 30 a second. `BBHOST_CSM_RATE=<Hz>` sets the
+rate (`0`: every frame, as the game); `BBHOST_CSM_TRACE=1` logs every 600
+frames how often each was drawn and why; `BBHOST_CSM_SKIP=<mask>` (a
+measurement) never draws the main view's cascades in the mask.
+
+Measured headless in Central Yharnam on a Radeon 8060S, alternating runs
+(2026-12-19): at 640x360, where the command processor limits, 118 and 116 fps
+without it against 125 and 124 with it (+6%, the lowest second 105-110
+against 113-119); at 1080p, where the GPU limits, no change (108 against
+104-108). Each far cascade was drawn about every other frame at 100-115 fps.
+At 60 fps or below nothing changes: every cascade is drawn every frame.

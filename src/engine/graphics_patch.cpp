@@ -20,6 +20,7 @@
 #include "engine/loading.h"
 #include "engine/menu_memory.h"
 #include "engine/sf_heap_probe.h"
+#include "engine/shadow_cadence.h"
 #include "hle/modules.h"
 #include "host/options.h"
 #include "host/plugins.h"
@@ -2451,6 +2452,8 @@ bool engine_site_hook(ElfImage* image, std::uint64_t at, const std::uint8_t* byt
     return install_prologue_hook(image, at, bytes, n, host, id, nullptr, 0, false, true);
 }
 
+void* engine_exec_page_near(std::uint64_t at) { return alloc_exec_near(at); }
+
 bool engine_call_site_hook(ElfImage* image, std::uint64_t at, std::uint64_t target, void* host) {
     return install_jump_hook(image, at, target, host);
 }
@@ -2560,4 +2563,5 @@ void graphics_patch_install(ElfImage* image) {
     sf_heap_probe_install(image);
     probe_patch(image);
     live_install(image);
+    shadow_cadence_install(image);
 }

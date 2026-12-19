@@ -303,6 +303,16 @@ void hle_gx_image_copy_token(std::uint64_t id);
 // view's image.
 constexpr std::uint32_t kGxClearMagic = 0x4c434242u;  // "BBCL"
 void hle_gx_clear_token(std::uint64_t id);
+// The next depth clear on this thread, when its view is `extent` ((width <<
+// 16) | height) and a clear token, clears only the rectangle x, y, w, h of it
+// (GpuClearView::rect: the sun's shadow atlas a quadrant at a time,
+// engine/shadow_cadence.h). Taken by that clear; w 0 drops a request.
+void hle_gx_depth_clear_rect_next(std::uint32_t extent, std::uint16_t x, std::uint16_t y, std::uint16_t w, std::uint16_t h);
+// Whether depth clears are clear tokens alone (BBHOST_GX_CLEAR_VIEWS=2, the
+// default, with the native GX path): the only way a rectangle is honoured.
+bool hle_gx_depth_clear_rects_work();
+// Requests a clear could not honour since the start (no token: it cleared whole).
+std::uint64_t hle_gx_depth_clear_rects_refused();
 // GX's CopyStructureCount (0x2568be0) writes a count copy token,
 // {kGxCountCopyMagic, id low, id high} (BBHOST_GX_COUNT_COPIES): the
 // destination and the UAV's count word; `check` when the packet still

@@ -731,6 +731,9 @@ struct GpuClearView {
     float depth_value = 0.0f, om_depth = 0.0f;
     std::uint32_t stencil = 0, om_stencil = 0;
     bool htile = false, tile_stencil_off = false;
+    // Depth: only this rectangle of the view - x, y, width, height; width 0
+    // the whole view (hle_gx_depth_clear_rect_next).
+    std::uint16_t rect[4] = {};
 };
 // What a clear (or, while BBHOST_GX_CLEAR_VIEWS=1 checks, the fill path's
 // clear that follows it) did. `apply` false resolves and reports only.

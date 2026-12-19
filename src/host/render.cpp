@@ -20307,6 +20307,53 @@ void clear_depth_layers_locked(RtImage& r, bool depth, bool stencil, float dval,
     g_clears.fetch_add(1);
 }
 
+// Depth and stencil cleared over a rectangle of layer 0 (a clear token's
+// GpuClearView::rect: a quadrant of the sun's shadow atlas). A transfer
+// clear takes whole layers only, so a pass whose render area is the
+// rectangle clears it as its load op - the area alone - and stores the rest
+// as it was.
+std::atomic<std::uint64_t> g_rect_clears{0};
+void clear_depth_rect_locked(RtImage& r, bool depth, bool stencil, float dval, std::uint32_t sval, const std::uint16_t rect[4]) {
+    if (r.view_clear && !g_in_view_flush) view_clear_apply_locked(r, kVcwClear);  // an owed clear is older than this one
+    begin_recording_locked();
+    render_end_pass_locked();
+    transfer_flush_locked();
+    const bool has_stencil = r.format != VK_FORMAT_D32_SFLOAT && r.format != VK_FORMAT_D16_UNORM;
+    stencil = stencil && has_stencil;
+    if (!depth && !stencil) return;
+    const std::uint32_t x = std::min<std::uint32_t>(rect[0], r.width), y = std::min<std::uint32_t>(rect[1], r.height);
+    const std::uint32_t w = std::min<std::uint32_t>(rect[2], r.width - x), h = std::min<std::uint32_t>(rect[3], r.height - y);
+    if (!w || !h) return;
+    if (r.managed_layout) {
+        rt_set_layout_locked(r, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false);
+    } else {
+        ensure_initialised(r);
+    }
+    // What read or wrote the image before (the lighting's samples of it) ends first.
+    VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    before.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                           0, 1, &before, 0, nullptr, 0, nullptr);
+    VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    da.imageView = attachment_view(r, 0);
+    da.imageLayout = r.managed_layout ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    da.clearValue.depthStencil = VkClearDepthStencilValue{dval, sval & 0xff};
+    VkRenderingAttachmentInfo sa = da;
+    da.loadOp = depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+    sa.loadOp = stencil ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{static_cast<std::int32_t>(x), static_cast<std::int32_t>(y)}, {w, h}};
+    ri.layerCount = 1;
+    ri.pDepthAttachment = &da;
+    ri.pStencilAttachment = has_stencil ? &sa : nullptr;
+    rec().begin_rendering(ri);
+    rec().end_rendering(true);  // its writes before what follows (record_pass_barrier)
+    g_clears.fetch_add(1);
+    g_rect_clears.fetch_add(1, std::memory_order_relaxed);
+}
+
 }  // namespace
 
 namespace gpu {
@@ -20603,6 +20650,22 @@ bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* 
         cc.height = r->height;
         cc.layers = r->layers;
         cc.kind = kind;
+    }
+    if (c.depth && c.rect[2] && c.rect[3]) {
+        // A part of the view (GpuClearView::rect): made now, an older clear first.
+        if (r->htile_clear_pending) {
+            r->htile_clear_pending = false;
+            float dval;
+            std::memcpy(&dval, &r->htile_clear_depth, 4);
+            clear_depth_layers_locked(*r, true, true, dval, r->htile_clear_stencil, 0, r->layers);
+        }
+        const DepthClearPlanes planes = depth_clear_planes(c);
+        if (copy_elide_live()) copy_elide_touch_locked(r->base, copy_elide::kWrite);
+        clear_depth_rect_locked(*r, planes.depth, planes.stencil, planes.depth_value, planes.stencil_value, c.rect);
+        const copy_census::As census_part(copy_census::kTouchClearPart);
+        rt_written(*r);
+        g_cv_by_image[r->base].last_write = r->last_write;
+        return true;
     }
     static const bool lazy = [] {
         const char* e = std::getenv("BBHOST_GX_CLEAR_LAZY");

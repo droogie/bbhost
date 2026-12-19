@@ -3223,6 +3223,14 @@ bool clear_rtv_view(const std::uint64_t* f) {
     return clear_view_token(ctx, c);
 }
 
+// hle_gx_depth_clear_rect_next's request, for this thread's next depth clear.
+struct ClearRect {
+    std::uint32_t extent = 0;
+    std::uint16_t x = 0, y = 0, w = 0, h = 0;
+};
+thread_local ClearRect t_clear_rect;
+std::atomic<std::uint64_t> g_cv_rects_refused{0};
+
 // The depth-stencil clear's view: f is 0x2ab5f50's frame (rdi ctx, rsi the
 // view's Gnm depth target = view + 0x10, rdx resource, rcx stencil, r8
 // flags: 1 depth, 2 stencil; the depth in xmm0, which the prologue stub
@@ -3252,6 +3260,18 @@ bool clear_dsv_view(const std::uint64_t* f) {
     c.om_stencil &= 0xff;
     c.extent = clear_view_extent(view, res, 0);
     c.gen = static_cast<std::uint32_t>(gx_view_gen(view));
+    if (t_clear_rect.w && c.extent == t_clear_rect.extent) {
+        c.rect[0] = t_clear_rect.x;
+        c.rect[1] = t_clear_rect.y;
+        c.rect[2] = t_clear_rect.w;
+        c.rect[3] = t_clear_rect.h;
+        t_clear_rect.w = 0;
+        if (!clear_view_token(ctx, c)) {
+            g_cv_rects_refused.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        return true;
+    }
     // GX's own pass builds HTILE from the output merger's depth clear, and
     // its quad (no HTILE) writes the argument.
     if (c.htile && c.om_depth != c.depth_value) g_cv_depth_differs.fetch_add(1, std::memory_order_relaxed);
@@ -7210,6 +7230,12 @@ bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t
     g_count_copy_records.erase(it);
     return true;
 }
+
+void hle_gx_depth_clear_rect_next(std::uint32_t extent, std::uint16_t x, std::uint16_t y, std::uint16_t w, std::uint16_t h) {
+    t_clear_rect = ClearRect{extent, x, y, w, h};
+}
+bool hle_gx_depth_clear_rects_work() { return g_clear_views == 2 && g_native == 2 && g_backend == 1; }
+std::uint64_t hle_gx_depth_clear_rects_refused() { return g_cv_rects_refused.load(std::memory_order_relaxed); }
 
 void hle_gx_clear_token(std::uint64_t id) {
     GpuClearView c;
