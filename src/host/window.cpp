@@ -166,6 +166,20 @@ std::atomic<int> g_mode_w{0}, g_mode_h{0};
 // Stay borderless: Borderless never made exclusive (exclusive_policy).
 std::atomic<bool> g_want_stay_borderless{false};
 std::atomic<bool> g_want_vsync{true};
+// When a rebuild was last asked for by a setting - V-Sync, frame generation
+// (host_window_recreate_swapchain) - (host_clock_monotonic_ns): it waits until
+// the settings have stood kRebuildSettleNs, so clicking through Off, On and
+// Variable rebuilds once. Each rebuild with frame generation on ends AMD's
+// swapchain and makes another, 150-190 ms of no frames; one made 16 frames
+// after the last failed, our own after it too, and the presenter went on to
+// acquire from no swapchain - a crash in the driver, then the GPU lost (Kyo,
+// 2026-12-18, flipping V-Sync to make it crash). And AMD's swapchain is not
+// ended before it has presented kFgMinPresents frames (framegen_presents), up
+// to kFgMinPresentsNs after the ask: ended a frame or two after its making,
+// twice, AMD's destroy never came back.
+std::atomic<std::uint64_t> g_rebuild_asked_ns{0};
+constexpr std::uint64_t kRebuildSettleNs = 400'000'000ull, kFgMinPresentsNs = 2'000'000'000ull;
+constexpr std::uint64_t kFgMinPresents = 10;
 // When the presenting thread last finished a present, and how many it has
 // finished: with V-Sync on that instant is a display vblank, which is the
 // phase the flip clock steers towards.
@@ -869,12 +883,29 @@ bool vk_create_swapchain() {
     // copies it whole into AMD's ffxCreateContextDescFrameGenerationSwapChainVK
     // (its createInfo), pNext and all, so Stay borderless's word on
     // exclusive fullscreen (chained above) goes to the swapchain AMD makes.
+    // BBHOST_TEST_SWAPCHAIN_FAIL=N (a test switch): the Nth creation fails as
+    // one did after a V-Sync change, the frame generation swapchain ended
+    // first - the presenter must make one again, not present from none.
+    static const int fail_at = [] {
+        const char* e = std::getenv("BBHOST_TEST_SWAPCHAIN_FAIL");
+        return e ? std::atoi(e) : 0;
+    }();
+    static int creations = 0;
+    if (fail_at > 0 && ++creations == fail_at) {
+        g_vk.swapchain = VK_NULL_HANDLE;
+        host_log("vulkan: swapchain creation %d failed on purpose (BBHOST_TEST_SWAPCHAIN_FAIL)", creations);
+        return false;
+    }
     const bool fg = framegen_wanted() &&
                     framegen_create_swapchain(g_vk.phys, g_vk.device, sci, g_vk.present_queue ? g_vk.present_queue : g_vk.queue,
                                               g_vk.family, g_vk.fg_queues, &g_vk.swapchain);
-    if (!fg && vkCreateSwapchainKHR(g_vk.device, &sci, nullptr, &g_vk.swapchain) != VK_SUCCESS) {
-        host_log("vulkan: swapchain creation failed%s", policy.text);
-        return false;
+    if (!fg) {
+        if (const VkResult made = vkCreateSwapchainKHR(g_vk.device, &sci, nullptr, &g_vk.swapchain); made != VK_SUCCESS) {
+            g_vk.swapchain = VK_NULL_HANDLE;
+            static int told = 0;
+            if (told++ < 8) host_log("vulkan: swapchain creation failed (VkResult %d)%s; tried again at the next frame", static_cast<int>(made), policy.text);
+            return false;
+        }
     }
     [[maybe_unused]] const std::string modules_after = host_graphics_modules();
     g_vk.mode = sci.presentMode;
@@ -1457,9 +1488,17 @@ bool vk_present() {
     }
     // A V-Sync change has no surface event behind it, nor has Stay
     // borderless's, so the options screen asks for the rebuild the acquire
-    // would otherwise never be told to do.
-    if (g_swap_dirty.exchange(false)) {
+    // would otherwise never be told to do. A setting's ask waits until the
+    // settings have stood a moment, and AMD's swapchain until it has presented
+    // a few frames (g_rebuild_asked_ns); the frames meanwhile go to the
+    // swapchain there is.
+    const std::uint64_t asked_at = g_rebuild_asked_ns.load(std::memory_order_relaxed);
+    const std::uint64_t since = asked_at ? host_clock_monotonic_ns() - asked_at : ~0ull;
+    const bool settling = g_vk.swapchain && g_swap_dirty.load() &&
+                          (since < kRebuildSettleNs || (framegen_active() && framegen_presents() < kFgMinPresents && since < kFgMinPresentsNs));
+    if (!settling && g_swap_dirty.exchange(false)) {
         host_gpu_lock();
+        if (framegen_active()) host_gpu_submit_held();  // the frame's prepare in before its context ends
         framegen_end_for_idle();
         host_gpu_queue_lock();
         {
@@ -1467,8 +1506,20 @@ bool vk_present() {
             vkDeviceWaitIdle(g_vk.device);
         }
         host_gpu_queue_unlock();
-        vk_create_swapchain();
+        const bool remade = vk_create_swapchain();
         host_gpu_unlock();
+        if (!remade) {
+            // No swapchain: this frame is not presented, and the next tries
+            // again (the surface can still be held by the one just ended).
+            g_swap_dirty.store(true);
+            return false;
+        }
+    }
+    if (!g_vk.swapchain) {
+        // A rebuild that failed: nothing to acquire from until one is made.
+        g_swap_dirty.store(true);
+        host_sleep_us(20'000);
+        return false;
     }
     present_step("acquiring an image");
     // The image is ours once the acquire's fence signals (or, the old way, once
@@ -1508,6 +1559,7 @@ bool vk_present() {
     }
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         host_gpu_lock();
+        if (framegen_active()) host_gpu_submit_held();  // the frame's prepare in before its context ends
         framegen_end_for_idle();
         host_gpu_queue_lock();
         {
@@ -1522,9 +1574,12 @@ bool vk_present() {
         }
         if (by_fence) vkResetFences(g_vk.device, 1, &g_vk.acquire_fence);
         slow_calls::Scope timed(kAcquireAgainSite);
-        r = (framegen_active() ? framegen_acquire : vkAcquireNextImageKHR)(g_vk.device, g_vk.swapchain, UINT64_MAX, acquire_sem,
+        // Bounded as the first acquire is (100 ms): unbounded, a swapchain that
+        // gave no image held the presenter - and the picture - for good.
+        r = (framegen_active() ? framegen_acquire : vkAcquireNextImageKHR)(g_vk.device, g_vk.swapchain, 100000000ull, acquire_sem,
                                                                                acquire_fence, &idx);
         if (r == VK_SUBOPTIMAL_KHR) r = VK_SUCCESS;  // ours all the same: not presenting it would keep it for ever
+        if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;
     }
     if (r != VK_SUCCESS) {
         return false;
@@ -2801,6 +2856,7 @@ std::uint64_t host_present_last_ns(std::uint64_t* serial) {
 
 void host_window_recreate_swapchain() {
 #if defined(BBHOST_HAVE_SDL3)
+    g_rebuild_asked_ns.store(host_clock_monotonic_ns(), std::memory_order_relaxed);
     g_swap_dirty.store(true);
 #endif
 }
@@ -2810,6 +2866,7 @@ void host_window_set_vsync(bool on) {
     if (g_want_vsync.exchange(on) == on) {
         return;
     }
+    g_rebuild_asked_ns.store(host_clock_monotonic_ns(), std::memory_order_relaxed);
     g_swap_dirty.store(true);
     host_log("present: v-sync %s", on ? "on" : "off");
 #else
@@ -3903,6 +3960,7 @@ void host_window_stop() {
         std::lock_guard<std::mutex> lock(g_vk.mu);
         g_vk.ok = false;
         host_gpu_lock();
+        if (framegen_active()) host_gpu_submit_held();  // the frame's prepare in before its context ends
         framegen_end_for_idle();
         host_gpu_queue_lock();
         vkDeviceWaitIdle(g_vk.device);

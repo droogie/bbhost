@@ -765,7 +765,16 @@ picture drawn at the Resolution and stretched to the window.
 | FSR 3 | AMD FidelityFX FSR 3.1.6, any GPU, on Windows and Linux (the Steam Deck included): Native AA, Quality, Balanced or Performance |
 | FSR 4 | AMD's newest, on Windows only, where the GPU and driver run it (FSR 3 elsewhere) |
 
-Frame generation (AMD FidelityFX) runs on Windows only. Sharpness sharpens
+Frame generation (AMD FidelityFX) runs on Windows only. Turning it on or
+off, or changing V-Sync while it is on, makes AMD's swapchain again: the
+picture stops for about a fifth of a second. Changes made in quick
+succession are applied once they have stood 0.4 s, and a swapchain just made
+presents 10 frames before it can be ended (2 s at most). Ended a frame or
+two after its making, it twice never came back (the game frozen), and a
+swapchain that failed to be made after a quick change crashed the game; one
+that fails now is made again at the next frame (Kyo, 2026-12-18; windowed
+runs toggling V-Sync and frame generation every second, 260 changes, came
+through clean). Sharpness sharpens
 what TAA, FSR or DLSS gives. While one of them runs, the game's own
 Anti-aliasing pass is off: it came after their picture and only softened it
 again.
