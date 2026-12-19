@@ -2839,6 +2839,13 @@ void record_library_state(VkCommandBuffer cmd, const DrawLibraryState& s, bool h
     vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_BACK_BIT, s.back_ops.failOp, s.back_ops.passOp, s.back_ops.depthFailOp, s.back_ops.compareOp);
     vkCmdSetDepthBias(cmd, s.bias_constant, s.bias_clamp, s.bias_slope);
     if (g.dynamic_depth_clamp) g.cmd_set_depth_clamp_enable(cmd, s.depth_clamp);
+    if (g.vrs) {
+        // The pipeline rate alone: KEEP takes it over the primitive and attachment rates, which nothing sets.
+        static const VkFragmentShadingRateCombinerOpKHR keep[2] = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+                                                                   VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
+        const VkExtent2D rate = s.shading_rate ? VkExtent2D{2, 2} : VkExtent2D{1, 1};
+        g.cmd_set_shading_rate(cmd, &rate, keep);
+    }
 }
 
 void record_stencil_words(VkCommandBuffer cmd, const std::uint32_t w[6]) {

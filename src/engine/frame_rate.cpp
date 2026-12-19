@@ -2022,8 +2022,17 @@ void each_frame(const SprjFlipper* f) {
     const int game_fps = g_game_fps.load(std::memory_order_relaxed);
     const float longest = game_fps > 0 && game_fps < 30 ? 1.0f / static_cast<float>(game_fps) : kThirtieth;
     const auto scaled = [scale, longest](float s) { return scale == 1.0f ? s : std::min(s * scale, longest); };
-    const float measured = g_test_step > 0.0f ? g_test_step : f->measured_frame_seconds;
-    const float step = scaled(std::min(std::max(measured, g_test_step > 0.0f ? g_test_step : f->target_frame_seconds), longest));
+    // Frame timing's Fixed timestep (host/settings.h fixed_timestep): every
+    // frame one frame of the frame rate, whatever it took - what
+    // BBHOST_TEST_STEP_FPS does for a test, at the rate chosen. A missed frame
+    // is slow motion, not a skip. Display-Limited (frame_cap 0) has no rate of
+    // its own to hold: the frame's time, as Delta time.
+    const float fixed = g_test_step > 0.0f                                         ? g_test_step
+                        : host_settings_ref().fixed_timestep && host_settings_ref().frame_cap > 0 && game_fps > 0
+                            ? 1.0f / static_cast<float>(game_fps)
+                            : 0.0f;
+    const float measured = fixed > 0.0f ? fixed : f->measured_frame_seconds;
+    const float step = scaled(std::min(std::max(measured, fixed > 0.0f ? fixed : f->target_frame_seconds), longest));
     if (step > 0.0f) {  // also NaN: the cave keeps the last step
         // The frame clock (engine/frame_clock.h): with BBHOST_FRAME_CLOCK=1, or
         // for what counts game time by default (frame_clock::publishing).
@@ -2068,7 +2077,7 @@ void each_frame(const SprjFlipper* f) {
     // would hold them at 1/N.
     const float floor_s = std::max(f->target_frame_seconds, 1.0f / static_cast<float>(g_game_fps));
     const float dt = frame_clock::on()  ? std::max(step, kShortestFrame)
-                     : g_test_step > 0.0f ? scaled(g_test_step)
+                     : fixed > 0.0f       ? scaled(fixed)
                                           : scaled(std::min(std::max(f->measured_frame_seconds, floor_s), longest));
     if (!(dt > 0.0f)) return;  // also NaN
     frame_rate_step::g_frame_seconds.store(dt, std::memory_order_relaxed);

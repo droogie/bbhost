@@ -687,6 +687,30 @@ eight times), a variable refresh rate or a dip keeps them at the game's pace:
   (`BBHOST_SOUND_WAKE=0` for the rate's period);
 - the user-service event poll keeps the game's 33 ms (`BBHOST_USER_POLL=0`).
 
+Frame timing (F9's Frame rate section and the setup window, below Frame
+rate; it changes at once) decides what a frame that misses the frame rate
+does to the game's time. Delta time, the default, moves the game by the
+frame's own length, so it keeps real time and a slow frame skips ahead.
+Fixed timestep moves it one frame of the frame rate whatever the frame took
+(`engine/frame_rate.cpp` each_frame, as the test switch
+`BBHOST_TEST_STEP_FPS` does), so on a PC that cannot hold its rate the game
+plays in slow motion during a heavy moment instead of skipping. With
+Display-Limited (no rate of its own) it runs as Delta time. It does not make
+a frame cheaper: the GPU draws the same picture.
+
+Effects shading (below Effect timing; it changes at once): Half shades the
+effects' billboards - smoke, dust, glow and fire, the blended patches of one
+control point that the game expands into quads by tessellation, the same draws
+TAA's particle mask finds - once for each 2x2 block of pixels, through
+`VK_KHR_fragment_shading_rate`'s pipeline rate set per draw with the pipeline
+libraries' other per-draw state (`src/host/render.cpp`). Depth, blending and
+edges stay per pixel. At the Abhorrent Beast one such pixel shader shaded 1 to
+10 screens of pixels a frame, most of the GPU time its attacks add
+(2026-12-19). A GPU without the extension's pipeline rate, or a start without
+pipeline libraries, runs Full (the log's `gpu: variable-rate shading` line
+says which); a pixel shader that writes depth keeps a full rate unless the
+driver allows coarse shading with it. `BBHOST_VRS=0` turns the extension off.
+
 The native frame clock (experimental, off by default: Native frame clock
 (experimental) under F9's Frame rate, or the same switch on the setup
 window's Game page; it applies when the game starts) converts each frame,
