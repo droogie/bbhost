@@ -138,14 +138,30 @@ private:
 // `target_ns` - later ticks where the frames come earlier than they need
 // (their wait is latency), earlier ones where the margin wears thin. The
 // clock takes it at most `kSlewNs` a tick (taken), so the game never sees a
-// tick move by more than that. Each window's ask replaces what is left of the
-// last one: the window measured what the ticks moved so far, and adding the
-// asks up overshot - the frames' lead swung 4 to 15 ms in the model.
+// tick move by more than that - 0.2 ms, inside the ticks' own wake-up spread.
+// Each window's ask replaces what is left of the last one: the window
+// measured what the ticks moved so far, and adding the asks up overshot - the
+// frames' lead swung 4 to 15 ms in the model.
+//
+// A frame presented too late for its slot (the presenting thread held up a
+// frame - on the Deck its acquire waited ~32 ms for the compositor every few
+// seconds - while the game's flips stayed on time) goes to the first refresh
+// it can make and the slots go on from there, so the frames behind it, on
+// time, each wait a whole frame more: their lead jumped 5 -> 38 ms at 30, and
+// the 64-frame windows at 20 us a tick took 20-28 s to work it off - 13-21 ms
+// more from the pad to the screen than v0.2.38 on the Deck's screen. So after
+// such a frame the steer measures the next `kQuick` frames alone (quick())
+// and asks for all of their least lead's distance from the target: on time
+// behind a held-up present, they say a frame, and the clock moves it in under
+// two seconds; come late themselves (the game's frames now come later), they
+// say nothing, and nothing moves.
 class LeadSteer {
 public:
     static constexpr int kEvery = 64;
-    static constexpr std::int64_t kSlewNs = 20000;
-    static constexpr std::int64_t kMostNs = 8000000;  // the most one window asks for
+    static constexpr std::int64_t kSlewNs = 200000;
+    static constexpr std::int64_t kMostNs = 8000000;        // the most one window asks for
+    static constexpr int kQuick = 8;                        // the frames measured after one presented too late
+    static constexpr std::int64_t kQuickMostNs = 50000000;  // the most that asks for (a frame at 20 fps)
 
     explicit LeadSteer(std::int64_t target_ns = 5000000) : target_(target_ns) {}
     std::int64_t target() const { return target_; }
@@ -155,6 +171,15 @@ public:
     // positive), in place of what was left of the last ask.
     bool add(std::int64_t lead_ns) {
         win_.push_back(lead_ns);
+        if (quick_) {
+            if (static_cast<int>(win_.size()) < kQuick) return false;
+            low_ = *std::min_element(win_.begin(), win_.end());
+            win_.clear();
+            quick_ = false;
+            ask_ = DISPLAY_LOCK_MUTANT(3) ? 0 : std::clamp(low_ - target_, -kQuickMostNs, kQuickMostNs);
+            if (DISPLAY_LOCK_MUTANT(4)) ask_ = -ask_;
+            return true;
+        }
         if (static_cast<int>(win_.size()) < kEvery) return false;
         std::vector<std::int64_t> v(win_.begin(), win_.end());
         win_.clear();
@@ -170,6 +195,14 @@ public:
         win_.clear();
         low_ = 0;
         ask_ = 0;
+        quick_ = false;
+    }
+    // A frame was presented too late for its slot (not added): the next
+    // kQuick frames make a window of their own.
+    void quick() {
+        if (DISPLAY_LOCK_MUTANT(6)) return;
+        win_.clear();
+        quick_ = true;
     }
 
     // What one tick takes of `pending` (later positive): at most kSlewNs.
@@ -182,6 +215,7 @@ private:
     std::int64_t target_;
     std::vector<std::int64_t> win_;
     std::int64_t low_ = 0, ask_ = 0;
+    bool quick_ = false;
 };
 
 }  // namespace display_lock

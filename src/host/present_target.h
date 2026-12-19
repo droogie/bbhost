@@ -99,6 +99,7 @@ public:
     std::int64_t choose(std::uint64_t id, std::int64_t now_ns, int n) {
         const std::int64_t earliest = refresh_at_or_after(now_ns + t_.lead_ns);
         std::int64_t slot = earliest;
+        late_present_ = false;
         if (!anchored_ || n != n_) {
             anchored_ = true;
             n_ = n;
@@ -107,6 +108,7 @@ public:
         } else {
             const std::int64_t next = refresh_nearest(last_ + static_cast<std::int64_t>(n) * p_);
             slot = PRESENT_TARGET_MUTANT(1) ? next : std::max(next, earliest);
+            late_present_ = slot > next;
         }
         last_ = slot;
         last_id_ = id;
@@ -138,6 +140,9 @@ public:
     }
 
     std::uint64_t moves() const { return moves_; }
+    // The last frame chosen was presented too late for its slot: it went to
+    // the first refresh it could make, and the slots go on from there.
+    bool late_present() const { return late_present_; }
 
 private:
     Tuning t_;
@@ -149,6 +154,7 @@ private:
     std::uint64_t counts_from_ = 0;  // the first frame chosen on the slots as they are
     int late_ = 0;                   // late frames in a row
     std::uint64_t moves_ = 0;
+    bool late_present_ = false;
 };
 
 }  // namespace present_target

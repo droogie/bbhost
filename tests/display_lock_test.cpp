@@ -26,7 +26,11 @@
 //     frames' work growing 6 ms or shrinking 10 ms over two minutes, and
 //     with the compositor's cycle 20 ppm off the screen's; the frames' lead
 //     to their slots held near the steer's 5 ms (no more wait than needed);
-//   - the flip clock's ticks never move by more than 20 us at once;
+//   - with the presenting thread held up 31 ms every 5 s (the frame behind
+//     it right after): one uneven interval each, no band, and the frames'
+//     lead back near the target within a couple of seconds (their mean lead
+//     within 10 ms of a run without);
+//   - the flip clock's ticks never move by more than 0.2 ms at once;
 //   - the period fit within 3 ppm of the screen's; where the lock runs
 //     (frame_refreshes) and which cycles it takes (cycle_backed).
 // Then each mistake display_lock.h can be made to make (DISPLAY_LOCK_MUTANT)
@@ -63,6 +67,7 @@ struct Result {
     double ticks_max_jump_us = 0;  // the largest move of a tick against the clock's period
     double late = 0;
     double low_ms = 0;             // the steer's last low quantile of the frames' lead (their margin at the latest)
+    double lead_mean_ms = 0;       // the frames' mean lead to their slots after the first 30 s (their wait: latency)
 };
 
 struct Case {
@@ -73,6 +78,10 @@ struct Case {
     std::int64_t cycle_ns = 11110617;  // gamescope's refresh cycle (90.004 Hz: 20 ppm off the screen's)
     double work_ms = 20.0, jitter_ms = 1.5, ramp_ms = 0.0;  // the frame's work, its spread, and how much it grows over 2 min
     double secs = 600;
+    // The presenting thread held up (its acquire waiting on the compositor, as the Deck showed every few seconds):
+    // every `hitch_every_s` a frame's present `hitch_ms` late, the next one right behind it - the game's own flips
+    // on time throughout.
+    double hitch_every_s = 0.0, hitch_ms = 31.0;
 };
 
 Result run(const Case& c) {
@@ -104,6 +113,9 @@ Result run(const Case& c) {
     Result r;
     std::uint64_t ticks = 0;
     double last_tick = 0;
+    double next_hitch = c.hitch_every_s > 0 ? c.hitch_every_s * 1e9 : 0.0, last_present = 0.0;
+    double lead_sum = 0;
+    std::uint64_t lead_n = 0;
     const int n_want = static_cast<int>(std::lround(c.screen_hz / c.cap));
     while (next < c.secs * 1e9) {
         // The flip clock: its period re-read every 60 ticks, the steer's part each tick.
@@ -129,7 +141,13 @@ Result run(const Case& c) {
         stamp = (!c.lock && stamp && now_ns - due < cap_period) ? due : now_ns;
         // The frame this completion lets go, presented after its work.
         const double ramp = c.ramp_ms * std::min(1.0, now / 120e9);
-        const double present = now + (c.work_ms + ramp + (u(rng) * 2 - 1) * c.jitter_ms) * 1e6;
+        double present = now + (c.work_ms + ramp + (u(rng) * 2 - 1) * c.jitter_ms) * 1e6;
+        if (c.hitch_every_s > 0 && present >= next_hitch) {
+            present += c.hitch_ms * 1e6;
+            next_hitch += c.hitch_every_s * 1e9;
+        }
+        present = std::max(present, last_present + 1.5e6);  // one presenting thread: a present right behind a held-up one
+        last_present = present;
         const auto present_ns = static_cast<std::int64_t>(present);
         // The shown times that are back by now (the compositor showed them before this present).
         while (!to_report.empty() && to_report.front().first + static_cast<std::int64_t>(vp) < present_ns) {
@@ -151,7 +169,12 @@ Result run(const Case& c) {
                 const std::int64_t slot = chooser.choose(id, present_ns, n);
                 desired = chooser.desired(slot);
                 sent.push_back({id, slot});
-                if (steer.add(slot - present_ns)) pending = steer.ask();
+                if (chooser.late_present()) {
+                    steer.quick();
+                } else if (steer.add(slot - present_ns)) {
+                    pending = steer.ask();
+                }
+                if (present > 30e9) lead_sum += static_cast<double>(slot - present_ns), ++lead_n;
             }
         }
         // The compositor: the first refresh it can make, held to the asked time, one new frame a refresh.
@@ -183,6 +206,7 @@ Result run(const Case& c) {
     r.bands_min = span > 0 ? bands / span * 60 : 0;
     r.ticks_max_jump_us = max_jump;
     r.low_ms = static_cast<double>(steer.low()) / 1e6;
+    r.lead_mean_ms = lead_n ? lead_sum / static_cast<double>(lead_n) / 1e6 : 0;
     return r;
 }
 
@@ -208,10 +232,28 @@ void checks() {
                             ramp, r.off_min, r.bands_min, r.late, r.ticks_max_jump_us, r.low_ms);
             check(r.off_min < 0.5, "the lock keeps every frame on its slot at " + std::to_string(cap) + (ramp > 0 ? " (work growing)" : ""));
             check(r.bands_min == 0, "no band under the lock at " + std::to_string(cap));
-            check(r.ticks_max_jump_us <= 20.5, "the ticks move at most 20 us at once");
+            check(r.ticks_max_jump_us <= display_lock::LeadSteer::kSlewNs / 1e3 + 0.5, "the ticks move at most kSlewNs at once");
             // The steer holds the frames' margin at its target: no more latency than it needs.
             check(std::fabs(r.low_ms - 5.0) <= 1.5, "the frames' lead held near 5 ms (" + std::to_string(r.low_ms) + ") at " + std::to_string(cap));
         }
+    }
+    // The presenting thread held up a frame every 5 s (each such frame one uneven interval): the frames behind it, on
+    // time, wait no whole frame more for long - their mean lead stays within 10 ms of an unhindered run's (the first
+    // version's 64-frame windows at 20 us a tick: 35 ms at 30 and at 45, the Deck's 13-21 ms more from the pad to the screen).
+    for (int cap : {30, 45}) {
+        Case c;
+        c.cap = cap;
+        c.lock = true;
+        const Result calm = run(c);
+        c.hitch_every_s = 5.0;
+        const Result r = run(c);
+        if (!g_display_lock_mutant)
+            std::printf("lock   cap %d, a present held up 31 ms every 5 s: off-slot %.2f/min, bands %.2f/min, lead mean %.2f ms (%.2f without)\n",
+                        cap, r.off_min, r.bands_min, r.lead_mean_ms, calm.lead_mean_ms);
+        check(r.off_min <= 12.5 && r.bands_min == 0, "one uneven interval a held-up present at " + std::to_string(cap));
+        check(r.lead_mean_ms <= calm.lead_mean_ms + 10.0,
+              "the frames' lead back soon after a held-up present at " + std::to_string(cap) + " (" + std::to_string(r.lead_mean_ms) + " ms)");
+        check(r.ticks_max_jump_us <= display_lock::LeadSteer::kSlewNs / 1e3 + 0.5, "the ticks move at most kSlewNs at once (held-up presents)");
     }
     // The period fit: within 3 ppm of the screen's from its shown times (vblank times, 20 us of jitter).
     {
@@ -247,7 +289,7 @@ int main() {
     const int real = g_failures;
     std::printf("%s: %d failure(s)\n", real ? "FAILED" : "ok", real);
     int caught = 0;
-    for (int m = 1; m <= 5; ++m) {
+    for (int m = 1; m <= 6; ++m) {
         g_display_lock_mutant = m;
         g_failures = 0;
         checks();
@@ -255,6 +297,6 @@ int main() {
         caught += g_failures ? 1 : 0;
     }
     g_display_lock_mutant = 0;
-    std::printf("%d of 5 mutants caught\n", caught);
-    return real || caught != 5 ? 1 : 0;
+    std::printf("%d of 6 mutants caught\n", caught);
+    return real || caught != 6 ? 1 : 0;
 }

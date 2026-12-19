@@ -454,6 +454,7 @@ struct DisplayLockState {
     std::uint64_t asked_at = 0;     // presents when the cycle was last asked
     int n = 0;                      // refreshes a frame while frames go to slots, 0 while not
     std::uint64_t on_slot = 0, late = 0, moved = 0, slotted = 0, timed = 0;
+    std::uint64_t late_presents = 0;  // presented too late for their slots (the slots went on from them)
     std::chrono::steady_clock::time_point logged{};
     std::string state;              // what the last line said (a change is said at once)
 };
@@ -557,12 +558,13 @@ void display_lock_report(int n) {
         host_log("display lock: %s (cycle %lld ns, display mode %.3f Hz)", st.c_str(), static_cast<long long>(g_dl.cycle),
                  static_cast<double>(sdl_mode_refresh_hz()));
     } else if (g_dl.backed) {
-        host_log("display lock: period %lld ns (fitted on %s), %llu frames on slots: %llu on their slot, %llu late, the slots moved %llu "
-                 "times; the frames' lead %.2f ms (low), the flip clock steered %+.3f ms to go",
+        host_log("display lock: period %lld ns (fitted on %s), %llu frames on slots: %llu on their slot, %llu late, %llu presented too "
+                 "late for theirs, the slots moved %llu times; the frames' lead %.2f ms (low), the flip clock steered %+.3f ms to go",
                  static_cast<long long>(g_dl.fit.period()), g_dl.fit.valid() ? "the shown times" : "nothing yet: the compositor's cycle",
                  static_cast<unsigned long long>(g_dl.slotted), static_cast<unsigned long long>(g_dl.on_slot),
-                 static_cast<unsigned long long>(g_dl.late), static_cast<unsigned long long>(g_dl.moved),
-                 static_cast<double>(g_dl.steer.low()) / 1e6, static_cast<double>(g_dl_steer_ns.load(std::memory_order_relaxed)) / 1e6);
+                 static_cast<unsigned long long>(g_dl.late), static_cast<unsigned long long>(g_dl.late_presents),
+                 static_cast<unsigned long long>(g_dl.moved), static_cast<double>(g_dl.steer.low()) / 1e6,
+                 static_cast<double>(g_dl_steer_ns.load(std::memory_order_relaxed)) / 1e6);
     }
 }
 
@@ -2192,7 +2194,12 @@ bool vk_present() {
             g_dl.sent.push_back({dl_time.presentID, slot});
             if (g_dl.sent.size() > 64) g_dl.sent.pop_front();
             ++g_dl.slotted;
-            if (g_dl.steer.add(slot - now)) g_dl_steer_ns.store(g_dl.steer.ask(), std::memory_order_relaxed);
+            if (g_dl.chooser.late_present()) {
+                ++g_dl.late_presents;
+                g_dl.steer.quick();
+            } else if (g_dl.steer.add(slot - now)) {
+                g_dl_steer_ns.store(g_dl.steer.ask(), std::memory_order_relaxed);
+            }
         } else {
             g_dl.chooser.restart();
             g_dl.steer.reset();
