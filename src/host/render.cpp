@@ -28353,6 +28353,9 @@ static bool draw_impl(const GpuDraw& d) {
             // The pipeline's first such draw reads its pixel shader and names it: a run part leaves that to the
             // command processor, as it does the pipeline's profile name.
             if ((bind_pl->ps_depth < 0 || !bind_pl->logged_half) && run_part_stop(kRunStopRare)) return false;
+            // Where the driver takes a coarse rate with any pixel shader its stage is not read, but the pipeline
+            // counts as read: its next draws in a run part go on (the test above).
+            if (g.vrs_depth_writes && bind_pl->ps_depth < 0) bind_pl->ps_depth = 0;
             if (g.vrs_depth_writes || !ps_writes_depth(*bind_pl)) now.shading_rate = 1;
             static std::atomic<int> logs{0};
             if (!bind_pl->logged_half) {
