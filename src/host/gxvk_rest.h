@@ -168,8 +168,9 @@
 //    tooling (off by default there), the performance overlay or the GPU busy
 //    graph, so a player's pool decided one way and the same player's with the
 //    overlay on - or our gates, tooling on - another; since v0.2.40 it runs
-//    whenever a duty decides by it (meter_why below), whatever Tooling says, and
-//    BBHOST_GPU_BUSY=0 still turns it off (the duty then as just said).
+//    whenever a duty decides by it (meter_why below: the pool's, the run
+//    commit's, or the recorder's rest, host/recorder_rest.h), whatever Tooling
+//    says, and BBHOST_GPU_BUSY=0 still turns it off (the duty then as just said).
 //  - The steady pace (engine/steady_pace.h) holds a frame a cap does not: a
 //    pace a little under what the frames manage, its wait its own (the caller
 //    passes none). Since v0.2.40 (rule 1) its rate is no cap either: a frame it

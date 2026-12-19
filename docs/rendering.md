@@ -1238,7 +1238,10 @@ or the GPU busy graph, so a player's pool decided by the cap's rule and the
 experiments alone and the same player's with the overlay on - or our tests,
 tooling on - by the GPU-bound rest too; since v0.2.40 the meter runs whenever a
 duty decides by it, whatever Tooling says (the log's `gpu: busy meter on`
-line says why). `BBHOST_GPU_BUSY=0` still turns it off: no window is then
+line says why): the pool's, the run commit's, or the recorder's rest - its
+GPU-bound rest and its rest at a cap, which begins only with the GPU busy under
+85% of the frame (`host/recorder_rest.h`), so on every setup that records on
+the recorder's thread (the default). `BBHOST_GPU_BUSY=0` still turns it off: no window is then
 GPU-bound, no GPU-bound rest or trial begins, and the cap's rule and the
 experiments decide alone, under either rule (the trial's measure and verdict
 are frame rates; its start and a kept rest's end read the meter).

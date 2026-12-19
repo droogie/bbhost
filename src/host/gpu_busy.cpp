@@ -227,15 +227,17 @@ void busy_init_locked() {
     const char* e = std::getenv("BBHOST_GPU_BUSY");
     // With tooling off it still runs where the draw pool's duty (or the run commit's) decides by the GPU's load - a
     // GPU-bound rest (host/gxvk_rest.h), so the pool decides the same way with the overlay on or off, and in our tests
-    // (tooling on) as for players - and when the performance overlay or the GPU busy graph (F9) is on at the start: the
-    // bottleneck meter's verdict needs the GPU's load, and the graph is it. The pool's mode is settled by now
-    // (init_locked: the homes, then gxvk_lists::settle, before the slots).
+    // (tooling on) as for players - or the recorder's rest does (host/recorder_rest.h: its GPU-bound rest, and its rest at
+    // a cap only with the GPU's time to spare), and when the performance overlay or the GPU busy graph (F9) is on at the
+    // start: the bottleneck meter's verdict needs the GPU's load, and the graph is it. The pool's mode is settled by now
+    // (init_locked: the homes, then gxvk_lists::settle, before the slots), the recorder's at the start.
+    const bool pool_reads = gxvk_lists::duty_reads_gpu_load(), recorder_reads = recorder_rest_reads_gpu_load();
     const gxvk_rest::MeterWhy why =
-        gxvk_rest::meter_why(e && e[0] == '0' ? 0 : e && e[0] == '1' ? 1 : -1, host_tooling(), gxvk_lists::duty_reads_gpu_load(),
+        gxvk_rest::meter_why(e && e[0] == '0' ? 0 : e && e[0] == '1' ? 1 : -1, host_tooling(), pool_reads || recorder_reads,
                              host_settings_ref().perf_overlay || host_settings_ref().gpu_busy_graph);
     if (why == gxvk_rest::kMeterEnvOff) {
-        host_log("gpu: busy meter off (BBHOST_GPU_BUSY=0)%s",
-                 gxvk_lists::duty_reads_gpu_load() ? " - the duty sees no GPU-bound frame: its cap's rule and its experiments alone" : "");
+        host_log("gpu: busy meter off (BBHOST_GPU_BUSY=0)%s%s", pool_reads ? " - the duty sees no GPU-bound frame: its cap's rule and its experiments alone" : "",
+                 recorder_reads ? "; the recorder rests at a cap whatever the GPU's load, and never for the GPU" : "");
         return;
     }
     if (!gxvk_rest::meter_runs(why)) {
@@ -276,8 +278,12 @@ void busy_init_locked() {
              "BBHOST_GPU_BUSY=0 turns it off",
              why == gxvk_rest::kMeterEnv       ? "BBHOST_GPU_BUSY=1"
              : why == gxvk_rest::kMeterTooling ? "tooling on"
-             : why == gxvk_rest::kMeterDuty    ? "a duty reads it - the draw pool's or the run commit's GPU-bound rest, host/gxvk_rest.h"
-                                               : "the performance overlay or the GPU busy graph",
+             : why == gxvk_rest::kMeterDuty
+                 ? (pool_reads && recorder_reads ? "a duty reads it - the draw pool's or the run commit's GPU-bound rest (host/gxvk_rest.h) and the "
+                                                   "recorder's rest (host/recorder_rest.h)"
+                    : pool_reads ? "a duty reads it - the draw pool's or the run commit's GPU-bound rest, host/gxvk_rest.h"
+                                 : "a duty reads it - the recorder's rest, host/recorder_rest.h")
+                 : "the performance overlay or the GPU busy graph",
              bits, static_cast<double>(g.timestamp_period_ns));
 }
 

@@ -1888,20 +1888,23 @@ bool host_gpu_recorder_ns(std::uint64_t* replay_ns, std::uint64_t* spin_ns) {
 
 namespace {
 std::atomic<int> g_rest_test{-1};
+// BBHOST_RECORDER_REST: 1 the rule (unset), 0 never rests, 2 always rests.
+const int g_rest_env = [] {
+    const char* e = std::getenv("BBHOST_RECORDER_REST");
+    if (!e || !*e) return 1;
+    if (std::strcmp(e, "always") == 0) return 2;
+    return e[0] == '0' ? 0 : 1;
+}();
 }
 void host_gpu_recorder_test_rest(int rest) { g_rest_test.store(rest, std::memory_order_relaxed); }
+namespace gpu {
+bool recorder_rest_reads_gpu_load() { return g_mode == kModeThread && g_rest_env == 1; }
+}  // namespace gpu
 
 void host_gpu_recorder_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
     using namespace gpu;
-    // BBHOST_RECORDER_REST: 1 the rule (unset), 0 never rests, 2 always rests.
-    static const int env_mode = [] {
-        const char* e = std::getenv("BBHOST_RECORDER_REST");
-        if (!e || !*e) return 1;
-        if (std::strcmp(e, "always") == 0) return 2;
-        return e[0] == '0' ? 0 : 1;
-    }();
     const int test = g_rest_test.load(std::memory_order_relaxed);
-    const int mode = test < 0 ? env_mode : test ? 2 : 0;
+    const int mode = test < 0 ? g_rest_env : test ? 2 : 0;
     if (g_mode != kModeThread || !g_blocks) return;
     const std::uint64_t now = host_clock_monotonic_ns();
     if (!mode) {

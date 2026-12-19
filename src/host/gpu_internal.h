@@ -3491,6 +3491,10 @@ private:
 // g.mu, nothing open), the first returned; a reserved packet's draw appended
 // to the stream in its order at the join; and the appended ops handed over.
 bool recorder_threaded();
+// Whether the recorder's rest decides by the GPU's load (host/recorder_rest.h: its GPU-bound rest, and its cap rest's
+// guard): the recorder's thread runs and BBHOST_RECORDER_REST is its rule (not 0 or always). The GPU busy meter starts
+// for it (gpu_busy.cpp busy_init_locked).
+bool recorder_rest_reads_gpu_load();
 std::uint64_t recorder_reserve_packets(std::uint32_t n);
 // The number the command processor's next packet takes (an in-order draw's,
 // before its packet starts): with a run's reserved numbers, the stream's order.
