@@ -690,15 +690,23 @@ void vblank_tick(std::uint64_t vcount) {
                 // at the next one rather than carried into every later gap -
                 // gaps measured from the tick itself alternated long and short
                 // where the display's refresh is not a multiple of the cap.
-                // BBHOST_FLIP_CAP_GRID=0: from the tick, as before.
+                // Where the cap is the clock's rate or a half or a third of
+                // it the completions are whole ticks apart already and the
+                // stamp is the tick's own (flip_pacing::cap_stamp_ns): the
+                // keeper times the game's asks from it.
+                // BBHOST_FLIP_CAP_GRID=0: from the tick everywhere, as before.
                 static const bool cap_grid = [] {
                     const char* e = std::getenv("BBHOST_FLIP_CAP_GRID");
                     return !(e && e[0] == '0');
                 }();
-                const auto due = p.last_complete + period;
-                p.last_complete = cap_grid && p.last_complete.time_since_epoch().count() != 0 && now - due < period
-                                      ? due
-                                      : now;
+                const auto ns_of = [](std::chrono::steady_clock::time_point t) {
+                    return static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+                };
+                const int whole = flip_pacing::keeper_ticks(p.flip_rate, cap, g_tick_period_ns.load(std::memory_order_relaxed), true);
+                const std::int64_t stamp = flip_pacing::cap_stamp_ns(ns_of(p.last_complete), ns_of(now), cap, whole, cap_grid);
+                p.last_complete = stamp == ns_of(now) ? now
+                                                      : std::chrono::steady_clock::time_point(std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                                            std::chrono::nanoseconds(stamp)));
             }
             const VideoPort::FlipReq req = p.flip_queue.front();
             p.flip_queue.pop_front();

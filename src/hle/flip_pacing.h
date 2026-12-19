@@ -101,6 +101,27 @@ inline int keeper_ticks(int flip_rate, int fps_cap, std::int64_t tick_ns, bool a
 // Whether the keeper runs at BBHOST_FLIP_KEEPER=1: 60 on a 60 Hz flip clock.
 inline bool keeper_paced(int flip_rate, int fps_cap, std::int64_t tick_ns) { return keeper_ticks(flip_rate, fps_cap, tick_ns, false) == 1; }
 
+// The time a completion at `now_ns` counts from for the cap's least gap to the
+// next one (vblank_tick); `last_ns` is the last one's, 0 for none. On the
+// cap's grid (`grid`, BBHOST_FLIP_CAP_GRID) that is its due time - the last
+// one's plus 1/cap - while it is under a period late: where the clock's rate
+// is no multiple of the cap (60 on 144 Hz) a tick that came early or late is
+// made up at the next one, and the completions keep the cap's rate. Where the
+// cap is the clock's rate or a half or a third of it (`whole_ticks`, what
+// keeper_ticks says with every cap taken: 30 on 59.94 Hz, on 89.89 Hz) it is
+// the tick itself: the least gap already leaves exactly that many ticks
+// between completions, and a grid at 1/cap - a little off that many ticks of
+// a clock a little off its nominal rate - drifts across them, a completion a
+// tick early and then one a tick late every half minute, and is no time the
+// keeper can measure the game's asks from.
+inline std::int64_t cap_stamp_ns(std::int64_t last_ns, std::int64_t now_ns, int fps_cap, int whole_ticks, bool grid) {
+    if (!grid || last_ns == 0 || fps_cap <= 0) return now_ns;
+    if (!FLIP_PACING_MUTANT(9) && whole_ticks > 0) return now_ns;
+    const std::int64_t period = static_cast<std::int64_t>(1000000 / fps_cap) * 1000;
+    const std::int64_t due = last_ns + period;
+    return now_ns - due < period ? due : now_ns;
+}
+
 struct KeeperTuning {
     std::int64_t period_ns = 16666667;  // the flip clock's tick (60 Hz)
     std::int64_t late_ns = 300000;      // an ask this long after the tick or more, up to half a period, missed it

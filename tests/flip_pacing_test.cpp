@@ -1286,6 +1286,77 @@ void keeper_ticks_cases() {
     check(flip_pacing::keeper_ticks(1, 30, ns(kPeriod), true) == 0, "flip rate 1 (=2)", "on at flip rate 1");
 }
 
+// The cap's grid (flip_pacing::cap_stamp_ns) through vblank_tick's rule, a
+// flip always waiting: the completions' gaps in ticks over two minutes of a
+// clock at `hz`.
+struct GridRun {
+    int least = 0, most = 0;
+    double rate = 0.0;
+};
+GridRun grid_run(double hz, int cap, bool grid) {
+    const std::int64_t tick = ns(1000.0 / hz), gap = flip_pacing::cap_gap_ns(cap);
+    const int whole = flip_pacing::keeper_ticks(0, cap, tick, true);
+    GridRun r;
+    std::int64_t last = 0, real = 0, n = 0;
+    const std::int64_t ticks = static_cast<std::int64_t>(120.0 * hz);
+    for (std::int64_t k = 1; k <= ticks; ++k) {
+        const std::int64_t now = k * tick + (k * 7919 % 300) * 1000;  // up to 0.3 ms of the clock's jitter
+        if (last != 0 && now - last < gap) continue;
+        if (real != 0) {
+            const int g = static_cast<int>((now - real + tick / 2) / tick);
+            r.least = r.least ? std::min(r.least, g) : g;
+            r.most = std::max(r.most, g);
+        }
+        last = flip_pacing::cap_stamp_ns(last, now, cap, whole, grid);
+        real = now;
+        ++n;
+    }
+    r.rate = static_cast<double>(n) / 120.0;
+    return r;
+}
+
+void cap_grid_cases() {
+    char what[128];
+    // Whole ticks apart: every gap that many ticks, the grid on or off.
+    const struct {
+        double hz;
+        int cap, ticks;
+        const char* name;
+    } whole[] = {{60.0, 30, 2, "cap grid, 30 on 60 Hz"},     {59.94, 30, 2, "cap grid, 30 on 59.94 Hz"}, {89.89, 30, 3, "cap grid, 30 on 89.89 Hz"},
+                 {90.0, 30, 3, "cap grid, 30 on 90 Hz"},     {89.89, 45, 2, "cap grid, 45 on 89.89 Hz"}, {59.94, 60, 1, "cap grid, 60 on 59.94 Hz"},
+                 {40.0, 40, 1, "cap grid, 40 on 40 Hz"}};
+    for (const auto& w : whole) {
+        for (const bool grid : {false, true}) {
+            const GridRun r = grid_run(w.hz, w.cap, grid);
+            std::snprintf(what, sizeof(what), "gaps of %d to %d ticks, not %d each (grid %d)", r.least, r.most, w.ticks, grid ? 1 : 0);
+            check(r.least == w.ticks && r.most == w.ticks, w.name, what);
+        }
+    }
+    // No whole ticks: on the grid the completions keep the cap's rate, off it
+    // they come at the least gap's.
+    const struct {
+        double hz;
+        int cap;
+        const char* name;
+    } off[] = {{144.0, 60, "cap grid, 60 on 144 Hz"}, {180.0, 60, "cap grid, 60 on 180 Hz"}, {120.0, 60, "cap grid, 60 on 120 Hz"},
+               {165.0, 60, "cap grid, 60 on 165 Hz"}, {75.0, 60, "cap grid, 60 on 75 Hz"}};
+    for (const auto& w : off) {
+        const GridRun on = grid_run(w.hz, w.cap, true), was = grid_run(w.hz, w.cap, false);
+        std::snprintf(what, sizeof(what), "%.2f completions a second on the grid, %.2f off it", on.rate, was.rate);
+        check(std::fabs(on.rate - w.cap) < 0.05 && was.rate > w.cap * 1.15, w.name, what);
+    }
+    // The stamp itself: the due time while under a period late, the tick's own past that, with no grid and for the first.
+    const std::int64_t p60 = 16666000;
+    check(flip_pacing::cap_stamp_ns(1000000000, 1000000000 + p60 + 2000000, 60, 0, true) == 1000000000 + p60, "cap stamp, a little late",
+          "not the due time");
+    check(flip_pacing::cap_stamp_ns(1000000000, 1000000000 + p60 - 3000000, 60, 0, true) == 1000000000 + p60, "cap stamp, early", "not the due time");
+    check(flip_pacing::cap_stamp_ns(1000000000, 1000000000 + 2 * p60, 60, 0, true) == 1000000000 + 2 * p60, "cap stamp, a period late",
+          "not the tick's own");
+    check(flip_pacing::cap_stamp_ns(1000000000, 1000000000 + p60 + 2000000, 60, 0, false) == 1000000000 + p60 + 2000000, "cap stamp, no grid",
+          "not the tick's own");
+    check(flip_pacing::cap_stamp_ns(0, 1000000000, 60, 0, true) == 1000000000, "cap stamp, the first", "not the tick's own");
+}
+
 void all_cases() {
     run_case("a1", kRunA1, sizeof kRunA1 / sizeof kRunA1[0], true, true);
     run_case("a2", kRunA2, sizeof kRunA2 / sizeof kRunA2[0], true, true);
@@ -1298,6 +1369,7 @@ void all_cases() {
     run_case30("cy30-dk6a3", kCy30Dk6A3, sizeof kCy30Dk6A3 / sizeof kCy30Dk6A3[0], false);
     made_up_cases30();
     keeper_ticks_cases();
+    cap_grid_cases();
 }
 
 }  // namespace
@@ -1305,13 +1377,14 @@ void all_cases() {
 int main() {
     all_cases();
     int failed = g_failed;
-    static const char* const kMistakes[8] = {"a kick while the game's wait blocks", "a kick after one late frame",
+    static const char* const kMistakes[9] = {"a kick while the game's wait blocks", "a kick after one late frame",
                                              "a kick for a game slower than 60", "kicks with no wait between them",
                                              "at a flip every other tick, an ask in the period's second half not late",
                                              "at a flip every other tick, a kick of one tick only",
                                              "a cap whose least gap leaves no whole ticks between completions taken as a whole fraction",
-                                             "at a flip every other tick, the kick sized as if the flip before were in flight"};
-    for (int m = 1; m <= 8; ++m) {
+                                             "at a flip every other tick, the kick sized as if the flip before were in flight",
+                                             "the cap's grid kept where the completions are whole ticks apart"};
+    for (int m = 1; m <= 9; ++m) {
         g_failed = 0;
         g_flip_pacing_mutant = m;
         all_cases();
