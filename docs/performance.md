@@ -325,3 +325,24 @@ What it said at Central Yharnam, uncapped (1080p, Radeon 8060S, 16 cores,
   25%. The total is not far from bbhost's: the difference is that bbhost
   puts the draws on one thread and lets the recorder spin beside it.
 
+Again on 2026-12-18, after bindless descriptors, packed records and the
+recorder's wait (same place, uncapped): 125 fps with the GPU busy 98% of the
+time - the frame is the GPU's now, not `bb-cp0`'s (85% busy; the recorder
+rests). `bb-cp0`'s `vkWaitForFences` (one before each command buffer it
+begins) is that wait for the GPU. The capture itself costs: 82 fps while
+`tracy-capture` reads, on an integrated GPU whose power the CPU shares.
+`BBHOST_GPU_PROFILE=3` (with `BBHOST_TOOLING=1`, or nothing is reported):
+7.5 ms of GPU a frame, the game's G-buffer passes about 3.3 ms of it, TAA
+the largest of bbhost's own at 0.86 ms - 0.33 ms of that the particle mask's
+ring (`BBHOST_PARTICLE_MASK=0`: 0.53), sixteen reads a pixel over about half
+the picture. Read once a group into shared memory, the same values: 0.76 ms;
+the colour tile then held as halves with the scene's alpha (the scene is
+RGBA16F or B10G11R11, so the same values in two-thirds of the shared
+memory's reads): 0.68. The PGO build, uncapped: 129.0 fps against 126.1,
+frame times 7.72/7.90/8.12 ms (median/p90/p99) against 7.90/8.07/8.23;
+capped at 60 the same pacing. Tried and slower: the 3x3's YCoCg in shared
+memory (0.89), 16x16 groups (0.69), the motion maps read ahead (0.69).
+The rest of bbhost's own: the camera's motion 0.06, the two target copies
+0.08, the page-table (`~fallback`) variants of three full-screen glow passes
+0.26 in all.
+

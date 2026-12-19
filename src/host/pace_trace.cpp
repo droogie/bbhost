@@ -31,6 +31,9 @@ struct StageLog {
 StageLog g_stage[kStages];
 std::atomic<std::uint64_t> g_window_start{0};
 std::atomic<bool> g_marked{false};  // mark() says the lines: none by the clock
+// Nothing presented yet (headless runs never present): the GPU's finished
+// frames keep the 10 s windows instead.
+std::atomic<bool> g_presented{false};
 constexpr std::uint64_t kWindowNs = 10'000'000'000ull;
 constexpr float kLongMs = 100.0f;  // a pause (a loading screen): not an interval
 
@@ -73,7 +76,9 @@ void note_slow(Stage s) {
         }
         st.last_ns = now;
     }
-    if (s != kPresented || g_marked.load(std::memory_order_relaxed)) return;
+    if (s == kPresented && !g_presented.load(std::memory_order_relaxed)) g_presented.store(true, std::memory_order_relaxed);
+    const Stage clock = g_presented.load(std::memory_order_relaxed) ? kPresented : kGpuDone;
+    if (s != clock || g_marked.load(std::memory_order_relaxed)) return;
     std::uint64_t start = g_window_start.load(std::memory_order_relaxed);
     if (!start) {
         g_window_start.store(now, std::memory_order_relaxed);
