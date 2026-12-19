@@ -442,6 +442,10 @@ struct Gpu {
     VkQueue present_queue = VK_NULL_HANDLE;  // the family's second queue, the presenter's own; null with one
     VkQueue fg_queues[3] = {};  // queues 2-4 for frame generation's present, image acquire and async work; null under five
     std::uint32_t family_queues = 0;
+    // A compute-only queue family (UINT32_MAX: none), and the family of
+    // fg_queues[2], frame generation's async work: that one's queue when it
+    // was made, else `family` (host/framegen.h).
+    std::uint32_t compute_family = UINT32_MAX, fg_async_family = 0;
     VkCommandPool pool = VK_NULL_HANDLE;
     // The command buffer being recorded and its fence/pool: aliases of
     // slots[slot] so the recording code does not care about slots. Recording

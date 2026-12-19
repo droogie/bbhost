@@ -84,8 +84,10 @@ graphs are 0 to 100%, blue below 60%, green to 85%, orange to 95%, red
 above, with faint lines at 25, 50 and 75%:
 
 - **Frame time graph**: the time between the game's frames as the screen
-  gets them, taken where the presenter picks up each new frame (frame
-  generation's frames left out). An even line is even pacing; a spike is a
+  gets them, taken as each new frame's present goes out, after the present
+  pacer has held it to its slot (frame generation's frames left out; until
+  2026-12-19 it was taken where the presenter picks the frame up, before that
+  hold, and showed at a cap a wobble the screen never got). An even line is even pacing; a spike is a
   stutter.
 - **CPU use graph**: its line is the busiest of the threads a frame waits
   on, 0 to 100% of one core over the last half second: the game's main

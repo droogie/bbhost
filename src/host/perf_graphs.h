@@ -9,8 +9,9 @@
 // through the bars' tops, and faint lines at 8.3 and 16.7 ms.
 //
 //   Frame time: present to present of the game's frames (window.cpp's
-//               vk_present, once the frame is taken): its pacing as the
-//               screen got it, frame generation's frames left out.
+//               vk_present, as the present goes out after the present
+//               pacer's hold): its pacing as the screen got it, frame
+//               generation's frames left out.
 //   CPU use:    its line the busiest of the threads a frame waits on (the
 //               game's main, render and worker threads, bbhost's GPU
 //               command, recording, submit and presenter threads), % of one
@@ -44,6 +45,12 @@ enum PerfGraph { kGraphFrame, kGraphCpu, kGraphGpu, kGraphCount };
 // The samples, at each present (`fresh`: of a frame the game had not shown
 // yet). Each costs a setting's load when its graph is off.
 void perf_graphs_present(bool fresh);
+// The Frame time graph's sample: as the present goes out, after the present
+// pacer's hold (host/window.cpp), so the graph shows the presents' pacing -
+// at a cap, taken as the frame was picked up, it showed the wobble the pacer
+// then evens out (Kyo, 2026-12-19: 60 + frame generation "a lot worse" than
+// 120 on the graph).
+void perf_graphs_frame_presented(bool fresh);
 
 // A graph's setting is on.
 bool perf_graph_on(int g);

@@ -39,7 +39,8 @@ ffxQueryDescSwapchainReplacementFunctionsVK g_fns{};
 VkSwapchainKHR g_swapchain = VK_NULL_HANDLE;
 VkDevice g_device = VK_NULL_HANDLE;
 VkPhysicalDevice g_phys = VK_NULL_HANDLE;
-VkQueue g_game_queue = VK_NULL_HANDLE;  // the queue the game's work (its prepares) goes to
+VkQueue g_game_queue = VK_NULL_HANDLE;
+std::uint32_t g_families[2] = {};  // the game queue's family and the async work's (make_sc_hudless)  // the queue the game's work (its prepares) goes to
 // The switch's debounce (framegen_present): ready frames in a row, and the
 // presents counted for BBHOST_TEST_FG_SWITCH - this swapchain's, zeroed as one
 // is made. Function statics until 2026-12-18 kept the last swapchain's count,
@@ -187,6 +188,13 @@ bool make_sc_hudless() {
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    // Written on the game's queue, read by the generation on the async
+    // queue: shared by both families when that is another one.
+    if (g_families[1] != g_families[0]) {
+        ici.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        ici.queueFamilyIndexCount = 2;
+        ici.pQueueFamilyIndices = g_families;
+    }
     if (vkCreateImage(g_device, &ici, nullptr, &g_sc_hudless) != VK_SUCCESS) return false;
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(g_device, g_sc_hudless, &req);
@@ -289,7 +297,7 @@ void set_pacing() {
 }  // namespace
 
 bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkSwapchainCreateInfoKHR& sci, VkQueue game_queue,
-                               std::uint32_t family, void* const fg_queues[3], VkSwapchainKHR* out) {
+                               std::uint32_t family, std::uint32_t async_family, void* const fg_queues[3], VkSwapchainKHR* out) {
     if (!framegen_wanted() || !game_queue || !fg_queues[0] || !fg_queues[1] || !fg_queues[2]) return false;
     ffxCreateContextDescFrameGenerationSwapChainVK sc{};
     sc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK;
@@ -302,7 +310,7 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
     sc.gameQueue = queue_info(game_queue, family);
     sc.presentQueue = queue_info(fg_queues[0], family);
     sc.imageAcquireQueue = queue_info(fg_queues[1], family);
-    sc.asyncComputeQueue = queue_info(fg_queues[2], family);
+    sc.asyncComputeQueue = queue_info(fg_queues[2], async_family);  // a compute-only family's, where there is one (host/gpu.cpp)
     if (const ffxReturnCode_t rc = g_create(&g_swap_ctx, &sc.header, nullptr); rc != FFX_API_RETURN_OK || !made) {
         host_log("framegen: AMD's swapchain was not made (code %u); the presenter makes its own", static_cast<unsigned>(rc));
         g_swap_ctx = nullptr;
@@ -353,6 +361,8 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
     g_device = device;
     g_phys = phys;
     g_game_queue = game_queue;
+    g_families[0] = family;
+    g_families[1] = async_family;
     g_sc_format = sci.imageFormat;
     g_sc_extent = sci.imageExtent;
     if (g_fg_ctx && !make_sc_hudless()) host_log("framegen: no image for the HUD-less picture; frames are presented as they are");

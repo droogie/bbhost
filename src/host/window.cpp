@@ -381,6 +381,7 @@ struct Presenter {
     VkQueue present_queue = VK_NULL_HANDLE;  // this thread's own, when the device has one
     void* fg_queues[3] = {};                 // frame generation's three (host/gpu.h), null without them
     std::uint32_t family = 0;
+    std::uint32_t fg_async_family = 0;  // fg_queues[2]'s (host/gpu.h)
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
     // Native+ HDR (host/nativeplus.h): an HDR10 or scRGB swapchain, presented by its own pass
@@ -899,7 +900,7 @@ bool vk_create_swapchain() {
     }
     const bool fg = framegen_wanted() &&
                     framegen_create_swapchain(g_vk.phys, g_vk.device, sci, g_vk.present_queue ? g_vk.present_queue : g_vk.queue,
-                                              g_vk.family, g_vk.fg_queues, &g_vk.swapchain);
+                                              g_vk.family, g_vk.fg_async_family, g_vk.fg_queues, &g_vk.swapchain);
     if (!fg) {
         if (const VkResult made = vkCreateSwapchainKHR(g_vk.device, &sci, nullptr, &g_vk.swapchain); made != VK_SUCCESS) {
             g_vk.swapchain = VK_NULL_HANDLE;
@@ -1030,6 +1031,7 @@ bool vk_start() {
     g_vk.present_queue = static_cast<VkQueue>(h.present_queue);
     for (int i = 0; i < 3; ++i) g_vk.fg_queues[i] = h.fg_queues[i];
     g_vk.family = h.family;
+    g_vk.fg_async_family = h.fg_async_family;
     g_vk.latest_ready = h.fifo_latest_ready;
     g_vk.full_screen_exclusive = h.full_screen_exclusive;
 #if defined(_WIN32)
@@ -2004,6 +2006,7 @@ bool vk_present() {
     present_step("presenting");
     VkResult pr;
     pace_trace::note(pace_trace::kPresent);
+    perf_graphs_frame_presented(fresh);  // the Frame time graph's sample, after the pacer's hold
     {
         slow_calls::Scope timed(kPresentSite);
         pr = (framegen_active() ? framegen_present : vkQueuePresentKHR)(g_vk.present_queue ? g_vk.present_queue : g_vk.queue, &pi);

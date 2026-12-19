@@ -776,7 +776,16 @@ two after its making, it twice never came back (the game frozen), and a
 swapchain that failed to be made after a quick change crashed the game; one
 that fails now is made again at the next frame (Kyo, 2026-12-18; windowed
 runs toggling V-Sync and frame generation every second, 260 changes, came
-through clean). Sharpness sharpens
+through clean). The generated frame is made on a queue of the GPU's
+compute-only family, beside the next real frame's work: on the graphics
+family's queue it waited behind that frame, and whenever the frame was heavy
+the picture before it stayed up a whole real frame and the next ones were
+squeezed into single refreshes. At 60 + 60 on a 180 Hz VRR display
+(Radeon 8060S, windowed, PresentMon, two runs each): pictures more than 2 ms
+off their 8.3 ms 12-19% before, 3.3-3.5% after (120 without frame generation:
+2.7%), the 99th percentile 17.7-17.8 ms before, 9.9-10.1 after, the GPU busy
+79% before, 65% after. `BBHOST_FG_COMPUTE_QUEUE=0` puts it back on the
+graphics family. Sharpness sharpens
 what TAA, FSR or DLSS gives. While one of them runs, the game's own
 Anti-aliasing pass is off: it came after their picture and only softened it
 again.

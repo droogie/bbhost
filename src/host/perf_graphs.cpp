@@ -325,22 +325,27 @@ void take_reading(const HostSettings& h, std::uint64_t now) {
 
 }  // namespace
 
+void perf_graphs_frame_presented(bool fresh) {
+    if (!fresh) return;
+    // Present to present of the game's frames, as they went to the screen;
+    // the first after the graph is turned on only starts the clock.
+    static bool frame_was = false;
+    static std::uint64_t last = 0;
+    if (!s().frame_time_graph) {
+        frame_was = false;
+        return;
+    }
+    const std::uint64_t now = host_clock_monotonic_ns();
+    if (frame_was && now > last) g_ring[kGraphFrame].push(static_cast<float>(static_cast<double>(now - last) * 1e-6));
+    frame_was = true;
+    last = now;
+}
+
 void perf_graphs_present(bool fresh) {
     if (!fresh) return;
     ++g_frames_shown;
     const HostSettings& h = s();
     const std::uint64_t now = host_clock_monotonic_ns();
-    // Present to present of the game's frames, as the screen got them; the
-    // first after the graph is turned on only starts the clock.
-    static bool frame_was = false;
-    static std::uint64_t last = 0;
-    if (!h.frame_time_graph) {
-        frame_was = false;
-    } else {
-        if (frame_was && now > last) g_ring[kGraphFrame].push(static_cast<float>(static_cast<double>(now - last) * 1e-6));
-        frame_was = true;
-        last = now;
-    }
     // The uses: a reading a tenth of a second (none while both are off), its
     // figures a bar a frame.
     static bool uses_were = false;

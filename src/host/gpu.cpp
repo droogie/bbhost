@@ -3801,6 +3801,7 @@ VKAPI_ATTR void VKAPI_CALL dry_buffer_marker(VkCommandBuffer, VkPipelineStageFla
 struct Candidate {
     VkPhysicalDevice device = VK_NULL_HANDLE;
     std::uint32_t family = 0, queues = 0;
+    std::uint32_t compute_family = UINT32_MAX;  // a family with compute and no graphics
     bool sparse = false, maint8 = false, maint7 = false, swapchain = false, push = false, fault = false, checkpoints = false, buffer_marker = false;
     bool memory_fd = false, dma_buf = false;
     bool address_report = false;  // VK_EXT_device_address_binding_report (BBHOST_VA_TRACE=2)
@@ -3884,6 +3885,10 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             std::vector<VkQueueFamilyProperties> qs(nq);
             vkGetPhysicalDeviceQueueFamilyProperties(d, &nq, qs.data());
             missing = "no graphics+compute queue";
+            for (std::uint32_t i = 0; i < nq && c.compute_family == UINT32_MAX; ++i) {
+                if ((qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && qs[i].queueCount > 0)
+                    c.compute_family = i;
+            }
             for (std::uint32_t i = 0; i < nq; ++i) {
                 if ((qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && (qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
                     c.family = i;
@@ -4223,6 +4228,7 @@ bool init_locked() {
         g.phys = c.device;
         g.family = c.family;
         g.family_queues = c.queues;
+        g.compute_family = c.compute_family;
         g.has_sparse = c.sparse;
         g.has_maint8 = c.maint8;
         g.has_maint7 = c.maint7;  // (the feature asked below)
@@ -5029,8 +5035,27 @@ bool init_locked() {
     }
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &f2;
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
+    // Frame generation's async work (AMD's interpolation) on a queue of a
+    // compute-only family, where the device has one: a queue of the graphics
+    // family is the same hardware pipe as the game's frames, so the generated
+    // frame waited behind the next real frame's work and, whenever that was
+    // heavy, reached the screen late - the frame before it held 17.6 ms and the
+    // next three squeezed into single refreshes, 4 times a second at 60 + 60
+    // on a Radeon 8060S (Kyo, 2026-12-19: 60 + frame generation less smooth
+    // than 120). BBHOST_FG_COMPUTE_QUEUE=0: the graphics family's queue, as before.
+    static const bool fg_compute = [] {
+        const char* e = std::getenv("BBHOST_FG_COMPUTE_QUEUE");
+        return !(e && e[0] == '0');
+    }();
+    VkDeviceQueueCreateInfo qcis[2] = {qci, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
+    const bool fg_async_own = fg_compute && qci.queueCount == 5 && g.compute_family != UINT32_MAX;
+    if (fg_async_own) {
+        qcis[1].queueFamilyIndex = g.compute_family;
+        qcis[1].queueCount = 1;
+        qcis[1].pQueuePriorities = prio;
+    }
+    dci.queueCreateInfoCount = fg_async_own ? 2u : 1u;
+    dci.pQueueCreateInfos = qcis;
     dci.enabledExtensionCount = static_cast<std::uint32_t>(dext.size());
     dci.ppEnabledExtensionNames = dext.data();
     const VkDeviceCreateInfo* dci_use = upscaler_prepare_device(g.instance, g.phys, &dci);
@@ -5111,6 +5136,15 @@ bool init_locked() {
     if (g.family_queues >= 2) vkGetDeviceQueue(g.device, g.family, 1, &g.present_queue);
     if (g.family_queues >= 5) {
         for (std::uint32_t i = 0; i < 3; ++i) vkGetDeviceQueue(g.device, g.family, 2 + i, &g.fg_queues[i]);
+        g.fg_async_family = g.family;
+        if (dci.queueCreateInfoCount == 2) {
+            vkGetDeviceQueue(g.device, g.compute_family, 0, &g.fg_queues[2]);
+            g.fg_async_family = g.compute_family;
+        }
+        host_log("gpu: frame generation's async work on %s", g.fg_async_family != g.family
+                                                                 ? ("a queue of compute family " + std::to_string(g.compute_family)).c_str()
+                                                             : g.compute_family == UINT32_MAX ? "the graphics family's queue 4 (no compute-only family)"
+                                                                                              : "the graphics family's queue 4 (BBHOST_FG_COMPUTE_QUEUE=0)");
     }
     if (f12.timelineSemaphore) {
         VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
@@ -10139,6 +10173,7 @@ GpuHandles host_gpu_handles() {
     h.present_queue = g.present_queue;
     for (int i = 0; i < 3; ++i) h.fg_queues[i] = g.fg_queues[i];
     h.family = g.family;
+    h.fg_async_family = g.fg_async_family;
     h.fifo_latest_ready = g.fifo_latest_ready_ext != nullptr;
     h.full_screen_exclusive = g.full_screen_exclusive;
     return h;
