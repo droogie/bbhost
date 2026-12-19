@@ -157,12 +157,16 @@
 //    windows' noise): the pool works, and a trial asks anew. At a cap nothing
 //    changes, and a probe's clear answer holds trials off as a trial's does.
 //    The GPU's share is the busy meter's (host/gpu_busy.cpp). With the meter off
-//    - tooling off, the players' default since v0.2.38, and neither the
-//    performance overlay nor the GPU busy graph on - no window is GPU-bound: no
-//    GPU-bound rest and no trial begin, and the cap's rule and the experiments
-//    decide alone, the same under rule 0 and rule 1 (at Old Yharnam the probe's
-//    clear answer keeps the pool working). The trial's measure and verdict are
-//    frame rates; only its start, and a kept rest's end and asks, read the meter.
+//    no window is GPU-bound: no GPU-bound rest and no trial begin, and the cap's
+//    rule and the experiments decide alone, the same under rule 0 and rule 1 (at
+//    Old Yharnam the probe's clear answer keeps the pool working). The trial's
+//    measure and verdict are frame rates; only its start, and a kept rest's end
+//    and asks, read the meter. In v0.2.38 and v0.2.39 the meter ran only with
+//    tooling (off by default there), the performance overlay or the GPU busy
+//    graph, so a player's pool decided one way and the same player's with the
+//    overlay on - or our gates, tooling on - another; since v0.2.40 it runs
+//    whenever a duty decides by it (meter_why below), whatever Tooling says, and
+//    BBHOST_GPU_BUSY=0 still turns it off (the duty then as just said).
 //  - A loading screen: its windows are not the place's and count for nothing;
 //    an experiment under way is dropped. The next place is one no experiment
 //    has judged, so a rest an experiment decided or the GPU began ends with it
@@ -301,6 +305,21 @@ struct Window {
 };
 
 enum Step { kStay, kRest, kWake };
+
+// Why the GPU busy meter runs (host/gpu_busy.cpp busy_init_locked), from what asks for it: BBHOST_GPU_BUSY (`env`: -1
+// unset, 0 off whatever else asks, 1 on), tooling, a duty that decides by the GPU's load (`duty`: the pool's, or the run
+// commit's, deciding by this rule - not off, not resting always, not cycling: host/gxvk_lists.h duty_reads_gpu_load), and
+// the performance overlay or the GPU busy graph on at the start. kMeterOff and kMeterEnvOff: not running.
+enum MeterWhy : int { kMeterOff, kMeterEnvOff, kMeterEnv, kMeterTooling, kMeterDuty, kMeterOverlay };
+constexpr MeterWhy meter_why(int env, bool tooling, bool duty, bool overlay_or_graph) {
+    return env == 0           ? kMeterEnvOff
+           : env == 1         ? kMeterEnv
+           : tooling          ? kMeterTooling
+           : duty             ? kMeterDuty
+           : overlay_or_graph ? kMeterOverlay
+                              : kMeterOff;
+}
+constexpr bool meter_runs(MeterWhy why) { return why != kMeterOff && why != kMeterEnvOff; }
 
 namespace detail {
 constexpr int kMostValues = kHeldWindows > kPhase ? kHeldWindows : kPhase;

@@ -171,6 +171,11 @@ inline bool resting() { return g_resting.load(std::memory_order_relaxed); }
 // duty, or where the pool is off and Windows' default turned the run commit on,
 // the run commit's by the same rule (host/list_resolve.h duty_on).
 void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading);
+// Whether a duty here decides by the GPU's load (host/gxvk_rest.h's GPU-bound rest): the pool's, or the run commit's
+// where it has the duty, by the rule - not BBHOST_GXVK_LISTS_REST=0/always/cycle:N, nor BBHOST_RUN_COMMIT_REST=0/always.
+// Decided once the device's pool mode is (settle; the run commit's give-way before it): the GPU busy meter starts for it
+// whatever Tooling says (host/gpu_busy.cpp).
+bool duty_reads_gpu_load();
 // The run commit's rests and experiments for its report line (list_resolve's).
 std::string run_duty_report();
 // The command processor's queue 0 (bb-cp0) spent `ns` on a job (hle/gnm_exec.cpp):

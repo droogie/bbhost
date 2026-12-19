@@ -1127,6 +1127,20 @@ int main() {
             ++at;
         }
     }
+    // The GPU busy meter's reasons (host/gpu_busy.cpp): BBHOST_GPU_BUSY=0 turns it off whatever else asks; =1 turns it
+    // on; then tooling, a duty that decides by the GPU's load (whatever Tooling says, since v0.2.40), the overlay or the
+    // graph; nothing asking leaves it off (no duty: the pool off, resting always or cycling, the run commit not deciding).
+    {
+        using gxvk_rest::meter_runs;
+        using gxvk_rest::meter_why;
+        check(meter_why(0, true, true, true) == gxvk_rest::kMeterEnvOff && !meter_runs(meter_why(0, true, true, true)), "BBHOST_GPU_BUSY=0 not off", 0);
+        check(meter_why(1, false, false, false) == gxvk_rest::kMeterEnv && meter_runs(meter_why(1, false, false, false)), "BBHOST_GPU_BUSY=1 not on", 1);
+        check(meter_why(-1, true, true, false) == gxvk_rest::kMeterTooling, "tooling not the reason", 2);
+        check(meter_why(-1, false, true, false) == gxvk_rest::kMeterDuty && meter_runs(gxvk_rest::kMeterDuty), "the duty does not start the meter", 3);
+        check(meter_why(-1, false, false, true) == gxvk_rest::kMeterOverlay && meter_runs(gxvk_rest::kMeterOverlay), "the overlay does not", 4);
+        check(meter_why(-1, false, false, false) == gxvk_rest::kMeterOff && !meter_runs(gxvk_rest::kMeterOff), "the meter on with nothing asking", 5);
+        static_assert(gxvk_rest::meter_why(-1, false, true, false) == gxvk_rest::kMeterDuty, "a players' duty starts the meter");
+    }
     // A trial's rest whose first counted windows are 5% slower and the rest of its phase 15% (the backlog filling): no
     // answer at once, the phase's median decides - a clear one: the pool works, the next trial 40 s on, no work phase.
     {

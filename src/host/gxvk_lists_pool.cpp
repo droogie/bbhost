@@ -734,8 +734,8 @@ void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
                                  : "v0.2.38's rule - a GPU-bound rest with no cap holding the frame is judged once the GPU has room",
                      g_rest_rule, g_rest_rule == 1 ? ", the default; =0: v0.2.38's rule, =2: both, where they part logged" : "",
                      host_gpu_busy().on ? ""
-                                        : "; the GPU busy meter is off (tooling off, no overlay or GPU graph): no window is GPU-bound - the "
-                                          "cap's rule and the experiments decide alone");
+                                        : "; the GPU busy meter is off (BBHOST_GPU_BUSY=0, or the GPU writes no timestamps): no window is "
+                                          "GPU-bound - the cap's rule and the experiments decide alone");
     }
     if (always) {
         if (!flag.load(std::memory_order_relaxed)) {
@@ -1009,6 +1009,11 @@ void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
 }
 
 std::string run_duty_report() { return duty_text(g_run_duty, "the run commit", list_resolve::run_resting()); }
+
+bool duty_reads_gpu_load() {
+    if (pool_mode()) return g_rest_on && !g_rest_always && !g_rest_cycle;
+    return list_resolve::duty_on() && !list_resolve::duty_always();
+}
 
 void draw_stored(std::uint64_t id, std::uint64_t ctx, std::uint64_t token_va, bool feed) {
     if (!g_ready.load(std::memory_order_acquire)) std::call_once(g_started, start);

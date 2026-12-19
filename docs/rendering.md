@@ -1228,12 +1228,16 @@ back 20% (a heavier place) or, the GPU under 90% resting, when the next
 experiment comes due - an answer 3% from the line can be the windows' noise -
 and a trial asks anew; resting GPU-bound it is never asked. At a cap nothing
 changes, and a probe that found resting 8% slower holds trials off as a trial's
-own clear answer does. The GPU's share is the busy meter's: with it off -
-tooling off, the players' default since v0.2.38, and neither the performance
-overlay nor the GPU busy graph on - no window is GPU-bound, no GPU-bound rest or
-trial begins, and the cap's rule and the experiments decide alone, under either
-rule (the trial's measure and verdict are frame rates; its start and a kept
-rest's end read the meter).
+own clear answer does. The GPU's share is the busy meter's. In v0.2.38 and
+v0.2.39 it ran only with tooling (off by default there), the performance overlay
+or the GPU busy graph, so a player's pool decided by the cap's rule and the
+experiments alone and the same player's with the overlay on - or our tests,
+tooling on - by the GPU-bound rest too; since v0.2.40 the meter runs whenever a
+duty decides by it, whatever Tooling says (the log's `gpu: busy meter on`
+line says why). `BBHOST_GPU_BUSY=0` still turns it off: no window is then
+GPU-bound, no GPU-bound rest or trial begins, and the cap's rule and the
+experiments decide alone, under either rule (the trial's measure and verdict
+are frame rates; its start and a kept rest's end read the meter).
 `BBHOST_GXVK_REST_RULE=0` keeps v0.2.38's rule; `=2` runs the trial with
 v0.2.38's rule stepped beside it on the same windows, the places where the two
 would part logged and counted in the duty's report. Whether resting costs the

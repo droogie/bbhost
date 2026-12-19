@@ -239,8 +239,10 @@ The setup window's Settings page has **Tooling and logging** (`[debug] tooling`;
 `BBHOST_TOOLING=0` or `1` for one run), off by default since v0.2.38 - they
 cost frame rate - and on for a run started with `run-bbhost.bat`: the log itself, the
 periodic reports in it, the stall detector, the GPU busy meter beside the FPS
-counter, the bottleneck meter's `perf summary:` lines, which say what limits
-the frame rate ([docs/performance.md](performance.md)), and the history of
+counter (it runs anyway where the draw pool's duty decides by the GPU's load:
+[docs/rendering.md](rendering.md)), the bottleneck meter's `perf summary:`
+lines, which say what limits the frame rate
+([docs/performance.md](performance.md)), and the history of
 recent draws. Off gives the game the time they take, and nothing is logged -
 not bbhost's lines, not the game's own prints - and on Windows no log window
 opens: bbhost.exe is a GUI program, whose log takes the file or pipe it was
