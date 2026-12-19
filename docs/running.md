@@ -699,8 +699,14 @@ plays in slow motion during a heavy moment instead of skipping. With
 Display-Limited (no rate of its own) it runs as Delta time, and with other
 players in your world (a cooperator or an invader: their characters here, or
 the session's other members) the game keeps real time, so every game in a
-session runs at the same speed (`engine/frame_timing.h`). It does not make a
-frame cheaper: the GPU draws the same picture.
+session runs at the same speed (`engine/frame_timing.h`). At a Frame rate of
+60 or below the game's frames also keep to the display's refresh rate (its
+flips land on the display's refreshes, `hle/video.cpp`): above it - 60 on a
+50 Hz panel - Fixed timestep plays at refresh/rate speed for good (0.83 there;
+a 59.94 Hz panel's 0.999 does not show), so keep Frame rate at or under the
+refresh. Above 60 the game paces itself and the presenter drops what the
+display cannot show, so V-Sync changes nothing there. It does not make a frame
+cheaper: the GPU draws the same picture.
 
 Effects shading (below Effect timing; it changes at once): Half shades the
 effects' billboards - smoke, dust, glow and fire, the blended patches of one
