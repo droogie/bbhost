@@ -692,7 +692,7 @@ const char* duty_state(const gxvk_rest::State& st) {
 }
 }  // namespace
 
-void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
+void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading, bool paced) {
     // Whose duty (host/gxvk_rest.h): the pool's where it runs, else the run commit's where Windows' default turned it on
     // and the homes did not take its place (list_resolve::duty_on) - one subject a run, but the device (and with it the
     // pool's mode and the run commit's give-way) can be chosen after the first frames: a change starts the rule anew.
@@ -786,6 +786,7 @@ void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
     gpu_known = b.on;
     gpu_at = b.busy_ns;
     w.cap_fps = cap_fps;
+    w.paced = paced;  // (the window's last frame's, as its cap)
     w.loading = win_loading;
     const double fps = static_cast<double>(frames) * 1e9 / span;
     w.fps = fps;
@@ -827,9 +828,9 @@ void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
         }
     }
     if (g_rest_log)
-        host_log("%s: duty window: %.1f fps, the limiter %.0f%% (cap %.0f), cp %.0f%%, held %.1f%%, gpu %.0f%%%s - %s",
-                 tag, fps, 100.0 * w.slack, static_cast<double>(cap_fps), 100.0 * w.cp, 100.0 * w.held, 100.0 * w.gpu,
-                 w.loading ? ", loading" : "", duty_state(state));
+        host_log("%s: duty window: %.1f fps, the limiter %.0f%% (cap %.0f%s), cp %.0f%%, held %.1f%%, gpu %.0f%%%s - %s",
+                 tag, fps, 100.0 * w.slack, static_cast<double>(cap_fps), w.paced ? ", the steady pace's" : "", 100.0 * w.cp,
+                 100.0 * w.held, 100.0 * w.gpu, w.loading ? ", loading" : "", duty_state(state));
     if (step == gxvk_rest::kRest) {
         flag.store(true, std::memory_order_relaxed);
         c.rests.fetch_add(1, std::memory_order_relaxed);

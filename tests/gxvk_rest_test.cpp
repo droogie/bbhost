@@ -1141,6 +1141,63 @@ int main() {
         check(meter_why(-1, false, false, false) == gxvk_rest::kMeterOff && !meter_runs(gxvk_rest::kMeterOff), "the meter on with nothing asking", 5);
         static_assert(gxvk_rest::meter_why(-1, false, true, false) == gxvk_rest::kMeterDuty, "a players' duty starts the meter");
     }
+    // The steady pace (engine/steady_pace.h) under rule 1: a frame it holds is held by no cap. A rest begun at the title's
+    // 960 cap (the limiter waiting 50%) goes on across the loading screen into the world, where the pace holds the frame -
+    // its own rate a little under the frames' (115 for 117 working, 98 for 100 resting: the command processor the wall),
+    // no wait passed. v0.2.38's rule rests on for good there (never far under the pace's rate, the game held back 10%);
+    // rule 1 ends the rest after six windows and the place's experiments judge it: the probe, resting 15% slower, works
+    // at once - in a minute the pool rests only those windows and two probes' (10 s on, then 40 s after).
+    for (const int rule : {0, 1}) {
+        State s;
+        s.rule = rule;
+        std::uint64_t tt = 100 * kSec;
+        step(s, win(0.5, 960.0f), tt += kWin);
+        check(step(s, win(0.5, 960.0f), tt += kWin) == kRest && s.why == gxvk_rest::kWhyCap, "no rest at the title's cap", rule);
+        for (int k = 0; k < 6; ++k) step(s, loading_window(), tt += kWin);
+        check(s.resting && s.why == gxvk_rest::kWhyCap, "the cap's rest not carried across the loading screen", rule);
+        const auto paced = [](bool resting, double slack = 0.0) {
+            gxvk_rest::Window w = openf(resting ? 0.10 : 0.05, resting ? 98.0 : 115.0, -1.0);
+            w.cap_fps = resting ? 98.0f : 115.0f;  // the pace's own rate
+            w.slack = slack;
+            w.paced = true;
+            return w;
+        };
+        int rested = 0, wakes = 0, probes = 0;
+        for (int k = 0; k < 120; ++k) {
+            step(s, paced(s.resting), tt += kWin);
+            rested += s.resting;
+            wakes += s.event == gxvk_rest::kEvCapWake;
+            probes += s.event == gxvk_rest::kEvProbe;
+        }
+        if (rule) check(rested <= 6 + 2 * (gxvk_rest::kSkip + gxvk_rest::kEarly + 1) && wakes == 1 && probes >= 1 && probes <= 2,
+                        "a cap's rest from the title held through a paced world (rule 1)", rested * 100 + wakes * 10 + probes);
+        else check(rested == 120, "v0.2.38's rule did not rest through the paced world (the case's premise)", rested);
+        // ... and a paced frame begins no rest at a cap, even with a wait passed (the pace's own is never a cap's), nor a
+        // trial near one; v0.2.38's rule rests at it.
+        State c;
+        c.rule = rule;
+        for (int k = 0; k < 40; ++k) step(c, paced(false, 0.30), tt += kWin);
+        if (rule) check(!(c.resting && (c.why == gxvk_rest::kWhyCap || c.why == gxvk_rest::kWhyNear)), "a rest at the steady pace's rate as a cap's", 1);
+        else check(c.resting && c.why == gxvk_rest::kWhyCap, "v0.2.38's rule did not rest at the pace's rate (the premise)", 0);
+    }
+    // A paced frame the GPU's either way (the laptop under the steady pace, the meter on): rule 1's GPU trial as uncapped -
+    // the rest kept within 3%.
+    {
+        GSim g;
+        g.arrive();
+        const auto lap = [](bool resting) {
+            gxvk_rest::Window w = openf(resting ? 0.6 : 0.3, 118.0, 0.97);
+            w.cap_fps = 116.0f;
+            w.paced = true;
+            return w;
+        };
+        int kept = 0;
+        for (int k = 0; k < 200; ++k) {
+            step(g.s, lap(g.s.resting), g.t += kWin);
+            kept += g.s.event == gxvk_rest::kEvGpuKept;
+        }
+        check(kept == 1 && g.s.resting && g.s.why == gxvk_rest::kWhyGpu, "a paced GPU-bound frame's trial did not keep the rest", kept);
+    }
     // A trial's rest whose first counted windows are 5% slower and the rest of its phase 15% (the backlog filling): no
     // answer at once, the phase's median decides - a clear one: the pool works, the next trial 40 s on, no work phase.
     {

@@ -1238,6 +1238,13 @@ line says why). `BBHOST_GPU_BUSY=0` still turns it off: no window is then
 GPU-bound, no GPU-bound rest or trial begins, and the cap's rule and the
 experiments decide alone, under either rule (the trial's measure and verdict
 are frame rates; its start and a kept rest's end read the meter).
+The steady pace's held rate (V-Sync off or Variable, a cap the frames do not
+reach: [docs/performance.md](performance.md)) is no cap under rule 1 either:
+a frame it holds is judged as uncapped. Taken for a cap, a rest begun in a menu
+that met the real one went on through the world - the pace followed the resting
+frames down, so the frame was never far under its rate - and on an RTX 3070 Ti
+Laptop GPU with V-Sync off two runs of three rested the pool for every second
+in the world.
 `BBHOST_GXVK_REST_RULE=0` keeps v0.2.38's rule; `=2` runs the trial with
 v0.2.38's rule stepped beside it on the same windows, the places where the two
 would part logged and counted in the duty's report. Whether resting costs the

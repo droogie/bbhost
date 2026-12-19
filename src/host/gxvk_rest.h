@@ -167,6 +167,14 @@
 //    overlay on - or our gates, tooling on - another; since v0.2.40 it runs
 //    whenever a duty decides by it (meter_why below), whatever Tooling says, and
 //    BBHOST_GPU_BUSY=0 still turns it off (the duty then as just said).
+//  - The steady pace (engine/steady_pace.h) holds a frame a cap does not: a
+//    pace a little under what the frames manage, its wait its own (the caller
+//    passes none). Since v0.2.40 (rule 1) its rate is no cap either: a frame it
+//    holds is uncapped here (Window::paced). As a cap, a rest begun at a real
+//    one - a menu that met it - went on through the world: the pace followed
+//    the resting frames down, the frame never far under its rate and the game
+//    seldom held back 20% under it (on an RTX 3070 Ti Laptop GPU with V-Sync
+//    off, two runs of three rested every second in the world).
 //  - A loading screen: its windows are not the place's and count for nothing;
 //    an experiment under way is dropped. The next place is one no experiment
 //    has judged, so a rest an experiment decided or the GPU began ends with it
@@ -302,6 +310,9 @@ struct Window {
     double slack = 0, cp = 0, held = 0, gpu = -1, fps = 0;
     float cap_fps = 0;
     bool loading = false;
+    // The steady pace held the frame (engine/steady_pace.h: a cap the frames did not reach, replaced by a pace a little
+    // under what they manage) - `cap_fps` is then the pace's own rate. Rule 1: no cap holds such a frame (below).
+    bool paced = false;
 };
 
 enum Step { kStay, kRest, kWake };
@@ -486,9 +497,13 @@ inline Step gpu_cost(State& s, std::uint64_t now, double rested, double working)
 }  // namespace detail
 
 // One window's verdict at `now` (ns): the state moved on, and whether a rest began or ended (s.event says why).
-inline Step step(State& s, const Window& w, std::uint64_t now) {
+inline Step step(State& s, const Window& in, std::uint64_t now) {
     using namespace detail;
     s.event = kEvNone;
+    // Rule 1: a frame the steady pace holds is held by no cap (the comment's steady-pace paragraph): uncapped, the
+    // place's experiments and trials judge it.
+    Window w = in;
+    if (s.rule && w.paced) w.cap_fps = 0;  // (a wait counts for nothing without a cap)
     if (w.loading) {
         // Not the place's: nothing counts, an experiment under way is dropped, and the next place is one no experiment
         // has judged - a rest an experiment decided (or began) or the GPU began ends here; one at a cap goes on.
