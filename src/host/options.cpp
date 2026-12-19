@@ -505,23 +505,25 @@ Setting g_set[kSettingCount] = {
     // (engine/graphics_patch.cpp). The first time, a bbhost.toml that turned
     // the old patch file on ([patches] screen-space-reflections) seeds it
     // (host_options_load).
-    // Since 2026-12-17 bbhost's own pass (host/ssr_pass.cpp): this frame's
-    // scene traced at half the render size over a depth pyramid and added
-    // after the light composite; the game's pass stays off. BBHOST_SSR_GAME=1
-    // runs the game's as before (and Reflection quality is its).
+    // bbhost's own pass (host/ssr_pass.cpp, 2026-12-17) was the setting for a
+    // day: it did not reflect properly (Kyo, 2026-12-18), so the game's pass is
+    // the setting again; BBHOST_SSR_OWN=1 runs bbhost's in its place.
     {"ssr", "Screen space reflections", {"Off", "On"}, 0,
-     "Wet streets, water and polished floors reflect what is on screen: bbhost's own reflections, traced at half the render "
-     "size from this frame's picture. Costs a little GPU time. Changes at once.",
+     "Wet streets, water and polished floors reflect what is on screen (traced at a quarter of the render size each way), "
+     "without fading out where they face the camera. Costs GPU time. Changes at once.",
      false},
     // The reflection pass's size (engine/patch_manifest.cpp ssr_manifest):
     // Quarter, the default, a quarter of the render size each way (480x270 at
-    // 1080p: ~1 ms a frame on the Radeon 8060S), Half the game's own (3.9 ms).
+    // 1080p: ~0.3 ms a frame on the Radeon 8060S), Half the game's own (~4 ms).
+    // A Full size (the render size) was tried on 2026-12-18 and taken out: too
+    // dear on the GPU (Kyo).
     // Changes at once while reflections are in: the patch made again and the
-    // scene's targets with it (targets_follow_settings). Greyed while Screen
-    // space reflections is off (row_greyed).
+    // scene's targets with it (targets_follow_settings). Hidden while Screen
+    // space reflections is off (row_hidden).
     {"ssr_quality", "Reflection quality", {"Quarter", "Half"}, 0,
-     "The resolution of the reflections. Quarter (recommended) traces a quarter of the render size each way and costs about "
-     "a quarter of Half's GPU time; Half is the game's own, sharper and much slower. Changes at once.",
+     "The resolution of the reflections. Quarter (recommended) traces a quarter of the render size each way and costs "
+     "little; Half is the game's own size, sharper and much slower (about 4 ms a frame at 1080p on a Radeon 8060S). "
+     "Changes at once.",
      false},
     // Kyo's HD Motion Blur patches as a setting (engine/patch_manifest.cpp
     // hd_motion_blur_manifest): their buffers at a share of the render size
@@ -1627,17 +1629,16 @@ void rebuild_settings() {
     h.sfx_texture_quality = 3 - std::clamp(index_of(kSfxTextureQuality), 0, 3);
     h.anisotropy = std::clamp(index_of(kAnisotropicFiltering), 0, 4) == 0 ? 0 : 1 << std::clamp(index_of(kAnisotropicFiltering), 0, 4);
     {
-        static const bool game = [] {
-            const char* e = std::getenv("BBHOST_SSR_GAME");
-            return e && e[0] == '1';
+        static const bool game = [] {  // the game's own pass; BBHOST_SSR_OWN=1 bbhost's (host/ssr_pass.cpp)
+            const char* e = std::getenv("BBHOST_SSR_OWN");
+            return !(e && e[0] == '1');
         }();
         h.ssr = game && on_of(kSsr);
         h.ssr_native = !game && on_of(kSsr);
     }
-    // Reflections are a plain On/Off at a quarter of the render size (Kyo, 2026-12-16): the
-    // old Half (the game's own size) is no longer offered, and a saved ssr_quality = "Half" is
-    // kept in the file but not used (Half traced sharper lines, 4x the GPU time).
-    h.ssr_half = false;
+    // Reflection quality, back on 2026-12-18 (Kyo; a plain On/Off at a quarter of the render
+    // size since 2026-12-16): Quarter or Half, shown while reflections are on.
+    h.ssr_half = index_of(kSsrQuality) == 1;
     h.hd_motion_blur = on_of(kHdMotionBlur);
     h.hd_motion_blur_res = std::clamp(index_of(kHdMotionBlurRes), 0, 2);
     {
@@ -2781,10 +2782,7 @@ bool row_hidden(int id) {
     if (id == kMotionVectors || id == kCharMotion)
         return shown_index(kUpscaler) == 0 && !reads_on(g_set[kFrameGeneration], shown_index(kFrameGeneration));
     if (id == kStayBorderless) return shown_index(kWindowMode) != 1;  // (Borderless's alone)
-    if (id == kSsrQuality) {  // (the game's own pass's alone: BBHOST_SSR_GAME=1)
-        const char* e = std::getenv("BBHOST_SSR_GAME");
-        return !(e && e[0] == '1');
-    }
+    if (id == kSsrQuality) return !reads_on(g_set[kSsr], shown_index(kSsr));  // (with reflections on)
     return false;
 }
 

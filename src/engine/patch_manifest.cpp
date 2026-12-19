@@ -347,6 +347,18 @@ Manifest fov_uncap_manifest() {
 // 0x26c3d7d, 0x26c4fd7) undo the performance patches' changes to what it
 // reads. It loads after every patch file, so its bytes win. Its Fade To Viewer
 // goes to -10000 with it (the last two sites).
+Manifest ssr_manifest();
+
+}  // namespace
+
+float patch_ssr_step() {
+    if (const char* e = std::getenv("BBHOST_SSR_STEP"); e && *e)
+        return std::strcmp(e, "list") == 0 ? 0.0f : std::strcmp(e, "game") == 0 ? 1.0f : static_cast<float>(std::atof(e));
+    return 1.0f;
+}
+
+namespace {
+
 Manifest ssr_manifest() {
     Manifest m;
     m.name = "ssr";
@@ -371,11 +383,17 @@ Manifest ssr_manifest() {
     site("depth-quarter-width", 0x0125b1d6, quarter_w, quarter_w);
     site("depth-quarter-height", 0x0125b1de, quarter_h, quarter_h);
     site("depth-format", 0x0125b1bf, {0x14}, {0x28});
-    // The game's own step scale, 1.0, unless BBHOST_SSR_STEP=list asks for
-    // the list's 0.0 (about twice the ray march's cost: the 100 fps and more
-    // Kyo saw SSR take, 2026-11-05).
-    if (const char* e = std::getenv("BBHOST_SSR_STEP"); e && std::strcmp(e, "list") == 0)
-        site("step-scale", 0x012a8cfd, {0x00, 0x00, 0x80, 0x3f}, {0x00, 0x00, 0x00, 0x00});
+    // The ray march's step scale: the game's own 1.0. The list's 0.0 costs
+    // about twice the march (Kyo saw SSR take 100 fps and more, 2026-11-05)
+    // and does not change the look: Half's horizontal streaks are the
+    // upscaler's jitter, not the step (docs/rendering.md).
+    // BBHOST_SSR_STEP: list (0.0), game (1.0) or a number.
+    const float step = patch_ssr_step();
+    if (step != 1.0f) {
+        std::uint8_t b[4];
+        std::memcpy(b, &step, 4);
+        site("step-scale", 0x012a8cfd, {0x00, 0x00, 0x80, 0x3f}, {b[0], b[1], b[2], b[3]});
+    }
     site("call-a", 0x026a10c0, {0xe8, 0xbb, 0xe0, 0xfe, 0xff}, {0xe8, 0xbb, 0xe0, 0xfe, 0xff});
     site("call-b", 0x026a2829, {0xe8, 0x52, 0xc9, 0xfe, 0xff}, {0xe8, 0x52, 0xc9, 0xfe, 0xff});
     site("size-a", 0x026c429a, {0x44, 0x89, 0xe1}, {0x6a, 0x0a, 0x59});  // mov ecx, r12d -> push 10; pop rcx

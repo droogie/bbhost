@@ -375,6 +375,10 @@ struct GfxPipeline {
     // far), -2 none.
     std::int8_t velo_mat_cb = -1;
     std::uint8_t velo_mat_tries = 0;
+    // The game's screen-space reflections (GXSsr), by its pixel shader
+    // (velo_classify): its matrices are given the upscaler's jitter
+    // (ssr_unjitter_locked).
+    bool ssr = false;
     // A tessellated draw's generated vertex and control stages. The
     // domain shader stays in `vs` - it binds what a vertex stage binds, so
     // every descriptor, prefetch and user-data path is the one already there -
@@ -7599,6 +7603,7 @@ void velo_classify(GfxPipeline& pl) {
     const std::size_t plus = pl.name.find('+');
     if (plus == std::string::npos) return;
     const std::string ps = pl.name.substr(plus + 1);
+    pl.ssr = ps == "6c2323c2";  // GXSsr
     for (const auto& v : kVelo) {
         if (ps == v.ps) {
             pl.velo = v.kind;
@@ -23905,6 +23910,10 @@ struct UpscaleFrame {
     std::uint32_t frame = 0;     // upscales so far: the jitter's index
     float jx = 0.0f, jy = 0.0f;  // this frame's offset, render pixels
     bool jittered = false;       // a draw had it since the last upscale
+    // The offset the draws had (the sign of BBHOST_UPSCALE_JITTER in it) and
+    // their viewport's size: the reflections' matrices take it as clip space's
+    // (ssr_unjitter_locked).
+    float moved_x = 0.0f, moved_y = 0.0f, vp_w = 0.0f, vp_h = 0.0f;
 };
 UpscaleFrame g_upscale;  // under g.mu
 // A plugin's look (host/scene_look.h) takes the camera's draws as the
@@ -24098,6 +24107,83 @@ float upscale_jitter_sign() {
     return sign;
 }
 bool upscale_jitter_on() { return upscale_jitter_sign() != 0.0f; }
+
+// The game's screen-space reflections (GXSsr, pl.ssr) march through the
+// G-buffer's depth, which the camera's draws wrote moved by the upscaler's
+// jitter (UpscaleFrame), with the camera's matrices as the game made them,
+// which know nothing of it. A pixel's depth is then that of a point a fraction
+// of a pixel away: on a surface seen at a low angle (a street, a floor) its
+// position comes out above or below the surface, and every other frame's rays
+// start under it and hit it at once - horizontal streaks through the
+// reflections, Half's most (Quarter's averaged away), clean with the jitter
+// off (docs/rendering.md). So the pass's matrices are given the frame's
+// offset, written into the game's constants before the stage copies them:
+// its constant buffer's dwords 0-15 take the pixel's clip position to the
+// view (unprojecting at the pixel less the offset), 16-27 the view to clip
+// space with w the view's z (projecting to the moved screen), 48-63 a hit's
+// clip position to last frame's picture (from the hit less the offset).
+// BBHOST_SSR_UNJITTER=0: the matrices as the game made them (a test); =neg:
+// the offset the other way (a test of its sign).
+bool ssr_unjitter_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_SSR_UNJITTER");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+float ssr_unjitter_sign() {
+    static const float sign = [] {
+        const char* e = std::getenv("BBHOST_SSR_UNJITTER");
+        return e && std::strcmp(e, "neg") == 0 ? -1.0f : 1.0f;
+    }();
+    return sign;
+}
+// The base of the constant buffer it changed, or 0.
+std::uint64_t ssr_unjitter_locked(const gcn::TranslateResult& meta, const std::uint32_t* user, const GxStageRecords* gx) {
+    const UpscaleFrame& u = g_upscale;
+    if (!u.jittered || u.vp_w < 1.0f || u.vp_h < 1.0f) return 0;
+    // The buffer the matrices are in: the one reaching dword 79 (the pass's
+    // other is a few dwords).
+    std::size_t at = meta.buffers.size();
+    for (std::size_t i = 0; i < meta.buffers.size() && i < 16; ++i) {
+        if (meta.buffers[i].max_dw >= 64 && (at == meta.buffers.size() || meta.buffers[i].max_dw > meta.buffers[at].max_dw)) at = i;
+    }
+    if (at == meta.buffers.size()) return 0;
+    const std::uint64_t base = velo_matrix_base(meta, at, user, gx);
+    if (!base) return 0;
+    auto* f = reinterpret_cast<float*>(static_cast<std::uintptr_t>(base));
+    // The game's own values: those of the last change when the buffer still
+    // holds what was written into it then (a second draw of the pass, or a
+    // buffer the game did not write again), so the offset is never taken twice.
+    static std::uint64_t last_base = 0;
+    static float game[64], wrote[64];
+    if (!(base == last_base && std::memcmp(f, wrote, sizeof(wrote)) == 0)) std::memcpy(game, f, sizeof(game));
+    for (int k = 0; k < 64; ++k) {
+        if (!std::isfinite(game[k])) return 0;
+    }
+    // The offset in the pass's clip space: x right, y up (its texture
+    // coordinate is 0.5 - 0.5 y), the draws' moved down the screen.
+    const float dx = ssr_unjitter_sign() * 2.0f * u.moved_x / u.vp_w;
+    const float dy = ssr_unjitter_sign() * -2.0f * u.moved_y / u.vp_h;
+    float m[64];
+    std::memcpy(m, game, sizeof(m));
+    for (const int first : {0, 48}) {  // unprojections: column 3 less the offset along columns 0 and 1
+        for (int r = 0; r < 4; ++r) {
+            float* row = m + first + 4 * r;
+            row[3] -= dx * row[0] + dy * row[1];
+        }
+    }
+    m[16 + 2] += dx;  // the projection's x and y rows: the offset times w (the view's z)
+    m[20 + 2] += dy;
+    std::memcpy(f, m, sizeof(m));
+    std::memcpy(wrote, m, sizeof(wrote));
+    last_base = base;
+    static std::atomic<int> logs{0};
+    if (logs.fetch_add(1, std::memory_order_relaxed) < 2)
+        host_log("render: reflections: the jitter (%.3f, %.3f px of %.0fx%.0f) given to their matrices (constant buffer %zu)", u.moved_x,
+                 u.moved_y, u.vp_w, u.vp_h, at);
+    return base;
+}
 
 // OnePass cube shadows (the debug menu's "OnePass CubeShadow", the graphics
 // manager's +0x78b3, which BBHOST_ONEPASS=1 holds on): each caster is drawn
@@ -26483,6 +26569,15 @@ static bool draw_impl(const GpuDraw& d) {
         if (st == 1 && !pl.velo_known) velo_classify(pl);
         const bool velo = st == 1 && pl.velo && pl.velo != 4 && s.color[0] && pl.velo_cb < meta.buffers.size() &&
                           meta.buffers.size() <= 16 && upscale_motion_on();
+        // The game's reflections given the frame's jitter (ssr_unjitter_locked),
+        // in its constants before this stage takes its copy of them.
+        if (st == 1 && pl.ssr && g_upscale.jittered && ssr_unjitter_on()) {
+            if (part) {
+                run_part_stop(kRunStopOrder);
+                return false;
+            }
+            if (const std::uint64_t changed = ssr_unjitter_locked(meta, params.user_sgpr, gx_stage[1])) cb_snapshot_forget(changed);
+        }
         // A mesh velocity draw's previous matrix made last frame's (velo_previous_locked),
         // in the game's constants before this stage takes its copy of them.
         if (st == 0 && pl.velo == 2 && d.index_va) upscale_capture_note_moving(d.index_va);
@@ -28274,6 +28369,10 @@ static bool draw_impl(const GpuDraw& d) {
         vp.x += upscale_jitter_sign() * g_upscale.jx;
         vp.y += upscale_jitter_sign() * g_upscale.jy;
         g_upscale.jittered = true;
+        g_upscale.moved_x = upscale_jitter_sign() * g_upscale.jx;
+        g_upscale.moved_y = upscale_jitter_sign() * g_upscale.jy;
+        g_upscale.vp_w = std::fabs(vp.width);
+        g_upscale.vp_h = std::fabs(vp.height);
     }
     // The G-buffer's viewport, the jitter in it: the characters' capture
     // draws their motion through it (upscale_pass.cpp).

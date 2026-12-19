@@ -115,8 +115,8 @@ struct HostSettings {
     int shadow_resolution = 2;
     // Screen space reflections, the game's own pass (engine/patch_manifest.cpp's
     // ssr, read once as the game starts): the reflection pass on, its Fade To
-    // Viewer at -10000. Only with BBHOST_SSR_GAME=1 since 2026-12-17: the
-    // setting is bbhost's own pass (ssr_native, host/ssr_pass.cpp).
+    // Viewer at -10000: the setting. ssr_native in its place with
+    // BBHOST_SSR_OWN=1 (bbhost's own pass, host/ssr_pass.cpp).
     bool ssr = false;
     bool ssr_native = false;
     // Reflection quality: the reflection pass's two targets at half the render

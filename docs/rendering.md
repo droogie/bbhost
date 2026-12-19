@@ -1349,7 +1349,7 @@ another thread before the capture read it.
 ## Screen space reflections
 
 The game shipped with its reflection pass switched off. **Screen space
-reflections** (F10, PC Settings) is bbhost's own pass (`src/host/ssr_pass.cpp`):
+reflections** (F9, PC Settings) was, for a day, bbhost's own pass (`src/host/ssr_pass.cpp`):
 after the light composite has written the scene it builds a pyramid of the
 nearest view distance from the G-buffer's depth and a pyramid of this frame's
 lit scene, traces one ray a texel at half the scene's size - in strides that
@@ -1376,8 +1376,61 @@ the frames reflected from the last frame's scene.
 It costs about 0.4 ms a frame at 1600x900 on a Radeon 8060S. The game's own
 pass, which the patch of that name switched back on, marched every pixel
 against plain depth and read the LAST frame's picture: 1 ms at a quarter of
-the size, 3.9-4.2 ms at half. `BBHOST_SSR_GAME=1` runs that one instead (and
-Reflection quality is its).
+the size, 3.9-4.2 ms at half.
+
+Since 2026-12-18 the setting is the game's own pass again, at a quarter of
+the render size: bbhost's did not reflect properly in play (Kyo). It stays in
+the code, off; `BBHOST_SSR_OWN=1` runs it in place of the game's.
+
+Reflection quality is back with it: Quarter (the default) or Half, the
+game's own size. Both sizes come from the render size as the targets are
+made, so they follow any Resolution, including a change while the game runs.
+A Full size (the render size: the game's two `shr` by 1 left out of both
+target blocks) was added and taken out again on 2026-12-18: four times
+Half's pixels, too dear on the GPU (Kyo).
+
+Half's horizontal streaks (Kyo, 2026-12-18) come from the upscaler's jitter,
+not from the ray march. These are headless runs at 1080p with Half on, six
+frames 2 s apart in the same run. The measure is the high frequency between
+rows of the reflection's difference from SSR off, on the street left of
+the hunter:
+
+- TAA: the streaks come and go between frames (0.23 to 0.66).
+- No upscaler: every frame is clean (0.26).
+- TAA without its jitter (`BBHOST_UPSCALE_JITTER=0`): every frame is clean (0.23).
+- The jitter's sign reversed (`=neg`): every frame streaks (0.59 to 0.73).
+
+The jitter moves the viewport of the camera's draws into the scene's depth,
+which the game's pass reads without knowing it. On a street seen at a grazing
+angle, the offset in some directions sends the march into the surface it
+starts from. The direction matters, since reversing the jitter makes every
+frame streak. Quarter streaks too, but softer.
+
+Partly fixed (2026-12-18): the pass's matrices get the frame's jitter
+(host/render.cpp ssr_unjitter_locked: its inverse projection and its
+reprojection to the previous frame, constant buffer 1's dwords 0-15 and
+48-63, and the projection's x and y offsets at 18 and 22), so its rays start
+from the depth where the jittered draws put it. `BBHOST_SSR_UNJITTER=0` turns
+it off, `=neg` reverses it. Counted as short bright dashes on the street, a
+mean over six frames of one run each, 1080p, TAA:
+
+| | fix on | fix off | jitter off | fix reversed |
+|---|---|---|---|---|
+| Half | 2.5 | 9.2 | 0.3 | 7.5 |
+| Full (since taken out) | 3.0 | 5.5 | 0.0 | - |
+
+So the sign is right and most dashes go, but not all: something else the pass
+reads still carries the jitter. Not found yet.
+
+Checked along the way: the ray march's step scale (the SSR parameter block's
++0x2c, 1.0, written by the graphics manager's constructor at 0x12a8cf7 and
+read every frame) does not change the look. Step 0.0, the shadPS4 list's, is
+dearer (86 fps against 62 when written live) and still streaks. Neither does
++0x20 (0.0002 against 0.002). Comparing frames from different runs is no use
+here: two SSR-off runs differ on the street as much as SSR does. Compare
+within one run instead: `ssrparam <hex offset> <float>` and `opt` test
+requests, with dumps between. `BBHOST_SSR_STEP=list|game|<number>` sets the
+step from the start.
 
 Tests: `BBHOST_SSR_SPLIT=1` reflects the right half of the screen only;
 `BBHOST_SSR_VIEW=1` adds the reflection alone, `2` the gloss (green) and the

@@ -1,8 +1,8 @@
 // Screen space reflections of bbhost's own (Screen space reflections: On).
 //
 // The game shipped with its reflection pass switched off; the patch that
-// switches it back on (engine/patch_manifest.cpp ssr_manifest, now
-// BBHOST_SSR_GAME=1) runs it as the game wrote it: a pixel shader that marches
+// switches it back on (engine/patch_manifest.cpp ssr_manifest, the setting
+// again) runs it as the game wrote it: a pixel shader that marches
 // every non-sky pixel in equal steps against plain depth, reads the hit's
 // colour from the LAST frame's picture, and is blurred by a chain of one draw
 // a level which the ambient pass then reads without regard for edges. At the
@@ -44,7 +44,9 @@
 // last frame's finished scene now, a frame late for what moves. The camera is
 // the G-buffer's view block, as the upscaler takes it (host/upscale_pass.cpp).
 //
-// BBHOST_SSR_GAME=1: the game's own pass instead. BBHOST_SSR_VIEW=1: the
+// Off by default since 2026-12-18 (Kyo: it did not reflect properly): the game's
+// own pass is the setting again, and BBHOST_SSR_OWN=1 runs this one in its
+// place. BBHOST_SSR_VIEW=1: the
 // reflection alone added; 2-5: its inputs (ssr_composite.frag) - tests.
 // BBHOST_SSR_STRENGTH=<percent>.
 #include "host/gpu_internal.h"
@@ -277,7 +279,7 @@ bool ready_locked() {
     g_ready = ok;
     host_log("ssr: bbhost's own screen space reflections %s (a half-size trace over a depth pyramid, the last frame's finished scene "
              "carried into this frame's view; "
-             "BBHOST_SSR_GAME=1: the game's own pass instead)",
+             "BBHOST_SSR_OWN=1, in place of the game's own pass)",
              ok ? "ready" : "could not be set up; no reflections");
     return ok;
 }
@@ -461,8 +463,7 @@ void record_level(VkCommandBuffer cb, const Compute& pass, VkImageView src, VkIm
 }  // namespace
 
 bool ssr_pass_on() {
-    static const bool game = env_on("BBHOST_SSR_GAME");
-    return !game && host_settings_ref().ssr_native;
+    return host_settings_ref().ssr_native;  // (BBHOST_SSR_OWN=1: host/options.cpp)
 }
 
 void ssr_pass_note_ambient(const std::uint64_t* bases, int count, std::uint32_t w, std::uint32_t h) {

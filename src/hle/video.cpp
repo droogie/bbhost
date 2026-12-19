@@ -8,6 +8,7 @@
 #include "core/portable.h"
 #include "hle/platform.h"
 #include "hle/hle.h"
+#include "engine/graphics_patch.h"
 #include "engine/frame_rate.h"
 #include "engine/guest.h"
 #include "engine/lua_events.h"
@@ -424,6 +425,9 @@ void test_requests(std::uint64_t display_va, std::uint64_t count) {
             // A setting changed as the menus change it (host/options.h): its entry by index.
             host_opt_set_index(arg.c_str(), std::atoi(arg2.c_str()));
             host_log("test: option %s set to entry %s at flip %llu", arg.c_str(), arg2.c_str(), static_cast<unsigned long long>(count));
+        } else if (verb == "ssrparam" && !arg.empty() && !arg2.empty()) {
+            // Screen space reflections' parameter block, <hex offset> <float> (engine/graphics_patch.h).
+            graphics_ssr_param(std::strtoul(arg.c_str(), nullptr, 16), static_cast<float>(std::atof(arg2.c_str())));
         } else if (verb == "plugin" && arg.find('.') != std::string::npos && !arg2.empty()) {
             // A plugin's option changed as its menu changes it (host/plugins.h): <name>.<key> <value>.
             const std::size_t dot = arg.find('.');

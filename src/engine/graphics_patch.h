@@ -53,6 +53,10 @@ void graphics_scene_context_made(std::uint64_t ctx);
 // its Fade To Viewer into the live graphics manager, as its constructor would
 // have taken it from the patched code.
 void graphics_ssr_live_in();
+// A test aid (the `ssrparam` test request): a float of the live graphics
+// manager's SSR parameter block (+0x6080; +0x20 0.0002, +0x24 2.0, +0x28
+// 5000, +0x2c the ray march's step scale 1.0) written while the game runs.
+void graphics_ssr_param(std::size_t off, float v);
 
 // Plugin API 29's post_look (host/plugins.cpp): a look over the area's own,
 // written each view into the numbers the area gives YEBIS (the post-process
