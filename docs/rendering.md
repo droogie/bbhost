@@ -657,7 +657,8 @@ the default, and nothing waits on DXC:
   reason and the HLSL counts show as it runs, and it ends when every job has;
   Cancel keeps what is done; the window stays live and Play waits for it.
   It runs once, in the descriptor mode the game plays in: a set per draw, or
-  bindless under `BBHOST_BINDLESS=1` (`src/host/bindless.cpp`), whose
+  bindless with the Bindless descriptors setting at On or `BBHOST_BINDLESS=1`
+  (`src/host/bindless.cpp`, `src/host/draw_path.h`), whose
   translations and pipelines differ. Bindless was the default and the compile
   ran twice, once per mode, until bindless was turned off by default
   (2026-12-19); one translation cache could not hold both modes (about 230 and
@@ -1456,8 +1457,9 @@ hands a range out again only after an end-of-pipe label behind the work that
 used it has landed, and a label lands only once the host's submission has
 completed, so a renamed copy holds what its draws read until the GPU has
 done with them: in the census, 70% of constant-buffer bindings and 10% of
-vertex records lie in the heap. `BBHOST_GXVK_ARENA=1` (off by default: it
-was the default in v0.2.38's previews) binds those where they
+vertex records lie in the heap. The Upload heap in place setting at On, or
+`BBHOST_GXVK_ARENA=1` over it (off by default: it was the default in
+v0.2.38's previews), binds those where they
 are, in the heap's import - a vertex record as far as its draw reads -
 without the snapshot copy or the lookups. Every run it is used
 proves the rule again: each hand-out is a record, each binding stamps the
@@ -1481,7 +1483,11 @@ recording thread records every draw itself. With bindless descriptors also on
 (`BBHOST_BINDLESS=1`, likewise off by default), the preview builds ran 14-44%
 slower than v0.2.37 at 1080p on an RTX 3070 Ti Laptop and an RTX 4070;
 with both off, within 2% (2026-12-19). On an integrated GPU the two did
-save recording time.
+save recording time. Both are PC Settings, Bindless descriptors and Upload
+heap in place (Off by default, or On; each applied at the next start, its
+environment switch over it: `src/host/draw_path.h`), whose help says where On
+helps - an integrated GPU where the CPU is the limit, a Radeon 8060S uncapped -
+and that on a graphics card On stops the parallel draw commit.
 Moving the heap into video memory the CPU writes was tried and dropped
 (`BBHOST_GXVK_ARENA=2`, removed): GX's device is made before bbhost's, so its
 pool was given a host mapping of bbhost's, whose bytes were copied into video

@@ -1109,7 +1109,7 @@ struct QueueGuard {
     QueueGuard& operator=(const QueueGuard&) = delete;
 };
 // bindless.cpp: the global descriptor arrays. Under g.mu.
-bool bindless_wanted();  // BBHOST_BINDLESS=1
+bool bindless_wanted();  // the Bindless descriptors setting or BBHOST_BINDLESS (host/draw_path.h)
 bool bindless_create_locked(std::uint32_t max_images, std::uint32_t max_samplers);
 void bindless_dummies_locked(VkImageView image, VkImageView storage, VkSampler sampler);  // slot 0 of each array
 std::uint32_t bindless_view_slot_locked(VkImageView view, bool storage);

@@ -183,8 +183,9 @@ tone mapping, and the HDR goes through. Tested with BBsuite 1.0.7.3:
   1 is the SDR presenter's.
 - Native+ HDR's replacements of the composite and the chain's passes are
   built for the stage's own bindings: a set per draw, bbhost's default.
-  `BBHOST_BINDLESS=1` (a test switch) turns bindless descriptors on all the
-  same, and then keeps those passes as the game's (logged). HDR turned on in
+  Bindless descriptors at On (PC Settings) or `BBHOST_BINDLESS=1` turns
+  bindless descriptors on all the same, and then keeps those passes as the
+  game's (logged). HDR turned on in
   the menu takes effect at the next start.
 - The HUD over very bright areas (the sun, a lamp) is brighter than HUD
   Brightness: over highlights the HUD and the scene blend. RenoDX's mods show

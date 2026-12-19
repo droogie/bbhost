@@ -202,9 +202,11 @@ bool kept_at(std::uint64_t va, std::uint64_t bytes);
 // the bytes for a sample of them, every run; a violation sends every
 // binding of the heap back to today's path.
 // BBHOST_GXVK_ARENA: 1 in place, where the heap is (the default in v0.2.38
-// only); 0 or unset today's path; compare: today's path, with every binding of the heap checked as
-// 1 would bind it. (2, the heap moved into video memory the CPU writes, was
-// measured slower and is gone: docs/rendering.md.)
+// only); 0 today's path; compare: today's path, with every binding of the heap
+// checked as 1 would bind it. Unset, the Upload heap in place setting decides
+// (Off, the default since v0.2.39, or On: host/draw_path.h). (2, the heap moved
+// into video memory the CPU writes, was measured slower and is gone:
+// docs/rendering.md.)
 enum class Arena : int { kOff = 0, kInPlace = 1, kCompare = 2 };
 Arena arena_mode();
 inline bool arena_wanted() { return arena_mode() != Arena::kOff; }
