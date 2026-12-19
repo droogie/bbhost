@@ -526,8 +526,8 @@ void display_lock_read_times() {
         if (!g_dl.sent.empty() && g_dl.sent.front().id == t[i].presentID) {
             switch (g_dl.chooser.shown(t[i].presentID, g_dl.sent.front().slot, actual)) {
                 case present_target::Shown::kOnSlot: ++g_dl.on_slot; break;
-                case present_target::Shown::kLate: ++g_dl.late; break;
-                case present_target::Shown::kMoved: ++g_dl.late, ++g_dl.moved; break;
+                case present_target::Shown::kLate: ++g_dl.late, g_dl.steer.late(1); break;
+                case present_target::Shown::kMoved: ++g_dl.late, ++g_dl.moved, g_dl.steer.late(1); break;
             }
             g_dl.sent.pop_front();
         }
@@ -559,11 +559,13 @@ void display_lock_report(int n) {
                  static_cast<double>(sdl_mode_refresh_hz()));
     } else if (g_dl.backed) {
         host_log("display lock: period %lld ns (fitted on %s), %llu frames on slots: %llu on their slot, %llu late, %llu presented too "
-                 "late for theirs, the slots moved %llu times; the frames' lead %.2f ms (low), the flip clock steered %+.3f ms to go",
+                 "late for theirs, the slots moved %llu times; the frames' lead %.2f ms (low) against %.2f (the late frames' margin %.2f), "
+                 "the flip clock steered %+.3f ms to go",
                  static_cast<long long>(g_dl.fit.period()), g_dl.fit.valid() ? "the shown times" : "nothing yet: the compositor's cycle",
                  static_cast<unsigned long long>(g_dl.slotted), static_cast<unsigned long long>(g_dl.on_slot),
                  static_cast<unsigned long long>(g_dl.late), static_cast<unsigned long long>(g_dl.late_presents),
                  static_cast<unsigned long long>(g_dl.moved), static_cast<double>(g_dl.steer.low()) / 1e6,
+                 static_cast<double>(g_dl.steer.target()) / 1e6, static_cast<double>(g_dl.steer.margin()) / 1e6,
                  static_cast<double>(g_dl_steer_ns.load(std::memory_order_relaxed)) / 1e6);
     }
 }

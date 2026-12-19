@@ -68,6 +68,7 @@ struct Result {
     double late = 0;
     double low_ms = 0;             // the steer's last low quantile of the frames' lead (their margin at the latest)
     double lead_mean_ms = 0;       // the frames' mean lead to their slots after the first 30 s (their wait: latency)
+    double margin_ms = 0;          // the late frames' margin at the end
 };
 
 struct Case {
@@ -82,6 +83,9 @@ struct Case {
     // every `hitch_every_s` a frame's present `hitch_ms` late, the next one right behind it - the game's own flips
     // on time throughout.
     double hitch_every_s = 0.0, hitch_ms = 31.0;
+    // The GPU work a frame still has after its present (its copy behind the game's own work, a GPU-bound place): the
+    // frame is ready for the compositor this long after the present, uniform in [tail_lo, tail_hi] ms.
+    double tail_lo_ms = 0.0, tail_hi_ms = 0.0;
 };
 
 Result run(const Case& c) {
@@ -157,7 +161,10 @@ Result run(const Case& c) {
             chooser.grid(t, fit.period());
             while (!sent.empty() && sent.front().id < pid) sent.pop_front();
             if (!sent.empty() && sent.front().id == pid) {
-                if (chooser.shown(pid, sent.front().slot, t) != present_target::Shown::kOnSlot) r.late += 1;
+                if (chooser.shown(pid, sent.front().slot, t) != present_target::Shown::kOnSlot) {
+                    r.late += 1;
+                    if (c.lock) steer.late(1);
+                }
                 sent.pop_front();
             }
         }
@@ -177,8 +184,10 @@ Result run(const Case& c) {
                 if (present > 30e9) lead_sum += static_cast<double>(slot - present_ns), ++lead_n;
             }
         }
-        // The compositor: the first refresh it can make, held to the asked time, one new frame a refresh.
-        const double earliest = std::max(present + static_cast<double>(latch), static_cast<double>(desired));
+        // The compositor: the first refresh it can make (the frame ready its GPU tail after the present), held to the
+        // asked time, one new frame a refresh.
+        const double ready = present + (c.tail_lo_ms + u(rng) * (c.tail_hi_ms - c.tail_lo_ms)) * 1e6;
+        const double earliest = std::max(ready + static_cast<double>(latch), static_cast<double>(desired));
         auto k = static_cast<std::uint64_t>(std::ceil((earliest - phase0) / vp));
         if (k <= vlast) k = vlast + 1;
         vlast = k;
@@ -207,6 +216,7 @@ Result run(const Case& c) {
     r.ticks_max_jump_us = max_jump;
     r.low_ms = static_cast<double>(steer.low()) / 1e6;
     r.lead_mean_ms = lead_n ? lead_sum / static_cast<double>(lead_n) / 1e6 : 0;
+    r.margin_ms = static_cast<double>(steer.margin()) / 1e6;
     return r;
 }
 
@@ -255,6 +265,32 @@ void checks() {
               "the frames' lead back soon after a held-up present at " + std::to_string(cap) + " (" + std::to_string(r.lead_mean_ms) + " ms)");
         check(r.ticks_max_jump_us <= display_lock::LeadSteer::kSlewNs / 1e3 + 0.5, "the ticks move at most kSlewNs at once (held-up presents)");
     }
+    // A GPU-bound place: each frame ready 6-14 ms after its present (the Deck's Nightmare of Mensis at 30, every
+    // place at 45: late at 10-14 ms of lead). The late frames' margin grows until they are rare, and no band; and
+    // where the tail is short (0-3 ms) the margin goes back to nothing - no lead the frames do not need.
+    for (int cap : {30, 45}) {
+        Case c;
+        c.cap = cap;
+        c.lock = true;
+        c.tail_lo_ms = 6.0;
+        c.tail_hi_ms = 14.0;
+        const Result r = run(c);
+        Case l = c;
+        l.tail_lo_ms = 0.0;
+        l.tail_hi_ms = 3.0;
+        const Result rl = run(l);
+        if (!g_display_lock_mutant)
+            std::printf("lock   cap %d, GPU tail 6-14 ms: off-slot %.2f/min, bands %.2f/min, late %.0f, margin %.2f ms, lead mean %.2f ms; "
+                        "tail 0-3 ms: off-slot %.2f/min, margin %.2f ms, lead mean %.2f ms\n",
+                        cap, r.off_min, r.bands_min, r.late, r.margin_ms, r.lead_mean_ms, rl.off_min, rl.margin_ms, rl.lead_mean_ms);
+        // Each late frame is two uneven intervals (a long one and the next frame back on its slot); the margin settles
+        // where one comes about every eight windows (2 ms up a late frame, 0.25 ms back a window without), and its first
+        // seconds' late frames can make a band.
+        check(r.off_min <= 12.0 && r.bands_min <= 2.0, "late frames rare where the GPU work outlasts the present at " + std::to_string(cap) + " (" +
+                                                         std::to_string(r.off_min) + "/min)");
+        check(rl.off_min <= 6.0 && rl.margin_ms <= 4.0 && rl.lead_mean_ms <= 9.0,
+              "little margin where the tail is short at " + std::to_string(cap) + " (" + std::to_string(rl.margin_ms) + " ms)");
+    }
     // The period fit: within 3 ppm of the screen's from its shown times (vblank times, 20 us of jitter).
     {
         display_lock::PeriodFit f;
@@ -289,7 +325,7 @@ int main() {
     const int real = g_failures;
     std::printf("%s: %d failure(s)\n", real ? "FAILED" : "ok", real);
     int caught = 0;
-    for (int m = 1; m <= 6; ++m) {
+    for (int m = 1; m <= 7; ++m) {
         g_display_lock_mutant = m;
         g_failures = 0;
         checks();
@@ -297,6 +333,6 @@ int main() {
         caught += g_failures ? 1 : 0;
     }
     g_display_lock_mutant = 0;
-    std::printf("%d of 6 mutants caught\n", caught);
-    return real || caught != 6 ? 1 : 0;
+    std::printf("%d of 7 mutants caught\n", caught);
+    return real || caught != 7 ? 1 : 0;
 }

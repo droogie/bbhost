@@ -162,9 +162,25 @@ public:
     static constexpr std::int64_t kMostNs = 8000000;        // the most one window asks for
     static constexpr int kQuick = 8;                        // the frames measured after one presented too late
     static constexpr std::int64_t kQuickMostNs = 50000000;  // the most that asks for (a frame at 20 fps)
+    // The margin the compositor's late frames add to the target: a frame it
+    // showed after its slot had a lead shorter than its own GPU work after the
+    // present (the Nightmare of Mensis at 30, every place at 45 on the Deck:
+    // late at 10-14 ms of lead), so each adds kLateStepNs, up to kMarginMostNs;
+    // a window of kEvery frames with none late gives back kMarginBackNs.
+    static constexpr std::int64_t kLateStepNs = 2000000;
+    static constexpr std::int64_t kMarginBackNs = 250000;
+    static constexpr std::int64_t kMarginMostNs = 25000000;
 
     explicit LeadSteer(std::int64_t target_ns = 5000000) : target_(target_ns) {}
-    std::int64_t target() const { return target_; }
+    // The lead the steer holds the frames' low quantile at: the target and the late frames' margin.
+    std::int64_t target() const { return target_ + margin_; }
+    std::int64_t margin() const { return margin_; }
+    // `n` frames the compositor showed after their slots.
+    void late(int n) {
+        if (n <= 0 || DISPLAY_LOCK_MUTANT(7)) return;
+        margin_ = std::min(margin_ + n * kLateStepNs, kMarginMostNs);
+        late_seen_ = true;
+    }
 
     // A frame presented `lead_ns` before its slot. True once a window is
     // full: ask() is then what the flip clock should still move by (ns, later
@@ -176,7 +192,7 @@ public:
             low_ = *std::min_element(win_.begin(), win_.end());
             win_.clear();
             quick_ = false;
-            ask_ = DISPLAY_LOCK_MUTANT(3) ? 0 : std::clamp(low_ - target_, -kQuickMostNs, kQuickMostNs);
+            ask_ = DISPLAY_LOCK_MUTANT(3) ? 0 : std::clamp(low_ - target(), -kQuickMostNs, kQuickMostNs);
             if (DISPLAY_LOCK_MUTANT(4)) ask_ = -ask_;
             return true;
         }
@@ -185,7 +201,9 @@ public:
         win_.clear();
         std::nth_element(v.begin(), v.begin() + 3, v.end());
         low_ = v[3];
-        ask_ = DISPLAY_LOCK_MUTANT(3) ? 0 : std::clamp((low_ - target_) / 2, -kMostNs, kMostNs);
+        if (!late_seen_) margin_ = std::max<std::int64_t>(0, margin_ - kMarginBackNs);
+        late_seen_ = false;
+        ask_ = DISPLAY_LOCK_MUTANT(3) ? 0 : std::clamp((low_ - target()) / 2, -kMostNs, kMostNs);
         if (DISPLAY_LOCK_MUTANT(4)) ask_ = -ask_;
         return true;
     }
@@ -196,6 +214,8 @@ public:
         low_ = 0;
         ask_ = 0;
         quick_ = false;
+        margin_ = 0;
+        late_seen_ = false;
     }
     // A frame was presented too late for its slot (not added): the next
     // kQuick frames make a window of their own.
@@ -216,6 +236,8 @@ private:
     std::vector<std::int64_t> win_;
     std::int64_t low_ = 0, ask_ = 0;
     bool quick_ = false;
+    std::int64_t margin_ = 0;  // the late frames' margin over target_
+    bool late_seen_ = false;   // a late frame since the last window
 };
 
 }  // namespace display_lock
