@@ -7530,6 +7530,7 @@ void device_lost_locked(const char* where, bool declared) {
     }
     g.pending_writes.clear();
     if (g_device_lost.exchange(true)) return;
+    host_log_force_on();  // a lost device is reported with Tooling and logging off too, as a crash is
     const unsigned long long flip = static_cast<unsigned long long>(hle_video_flip_count());
     if (declared) {
         host_log("gpu: the device is taken for lost (%s, flip %llu): the driver reports no loss, but the GPU never finished "

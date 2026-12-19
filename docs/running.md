@@ -245,10 +245,11 @@ recent draws. Off gives the game the time they take, and nothing is logged -
 not bbhost's lines, not the game's own prints - and on Windows no log window
 opens: bbhost.exe is a GUI program, whose log takes the file or pipe it was
 started with (`run-bbhost.bat`'s), the terminal it was started from, or else a
-console window of its own, all only while the log is on. A crash's report is
-still written to wherever the log would go. `BBHOST_LOG=1` keeps the log with
-tooling off (a test measuring with tooling off that still reads the log).
-Turn it on, or start with `run-bbhost.bat`, when reporting a problem.
+console window of its own, all only while the log is on. A crash's report, and
+a lost device's, are still written to wherever the log would go. `BBHOST_LOG=1`
+keeps the log with tooling off (a test measuring with tooling off that still
+reads the log). Turn it on, or start with `run-bbhost.bat`, when reporting a
+problem.
 
 ## Troubleshooting
 
