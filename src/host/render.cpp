@@ -13870,6 +13870,15 @@ void drain_target_blocks_locked() {
     if (!on || !image_heap_classes_on() || loading_screen_now()) return;
     if (image_heap_spare_in_play() && image_heap_avoided_block_locked() < 0) return;
     static std::uint64_t last_ms = 0, began_ms = 0, quiet_until_ms = 0;
+    // BBHOST_TEST_TARGET_DRAIN=1 (a test switch): any targets' block with the
+    // room elsewhere drains, 2 s apart - the moves a long session makes now
+    // and then, made over and over (the device lost in a draw reading a moved
+    // target, players' logs on NVIDIA, 2026-10 to 11).
+    static const bool test_often = [] {
+        const char* e = std::getenv("BBHOST_TEST_TARGET_DRAIN");
+        return e && e[0] == '1';
+    }();
+    const std::uint64_t quiet_ms = test_often ? 2000 : 30000;
     const std::uint64_t now = steady_ms();
     if (now - last_ms < 1000) return;
     last_ms = now;
@@ -13891,14 +13900,14 @@ void drain_target_blocks_locked() {
         image_heap_avoid_block_locked(-1);
         td_block = -1;
         ++g_td_emptied;
-        quiet_until_ms = now + 30000;
+        quiet_until_ms = now + quiet_ms;
         return;
     }
-    if (block >= 0 && now - began_ms >= 30000) {  // something in it stays: let it be
+    if (block >= 0 && now - began_ms >= (test_often ? 5000u : 30000u)) {  // something in it stays: let it be
         image_heap_avoid_block_locked(-1);
         td_block = -1;
         ++g_td_gave_up;
-        quiet_until_ms = now + 30000;
+        quiet_until_ms = now + quiet_ms;
         return;
     }
     if (block < 0) {
@@ -13906,7 +13915,7 @@ void drain_target_blocks_locked() {
         std::uint64_t used = 0, room = 0;
         const int c = image_heap_target_drain_candidate_locked(&used, &room);
         constexpr std::uint64_t kMostUsed = 64ull << 20, kMostUsedPressed = 160ull << 20, kSpare = 32ull << 20;
-        if (c < 0 || used > (pressed ? kMostUsedPressed : kMostUsed) || room < used + kSpare) return;
+        if (c < 0 || used > (test_often ? (1ull << 30) : pressed ? kMostUsedPressed : kMostUsed) || room < used + kSpare) return;
         if (used > kMostUsed) ++g_td_pressed;
         if (textures_block_pinned_locked(c)) {
             if (!textures_relocate_block_locked(c)) {
@@ -13922,7 +13931,7 @@ void drain_target_blocks_locked() {
         began_ms = now;
         ++g_td_blocks;
         static int logs = 0;
-        if (logs++ < 8)
+        if (logs++ < (test_often ? 200 : 8))
             host_log("render: the targets' image heap block %d holds %llu MiB, the other targets' blocks %llu MiB of free room: its images "
                      "move there (BBHOST_HEAP_TARGET_DRAIN=0 keeps them)",
                      block, static_cast<unsigned long long>(used >> 20), static_cast<unsigned long long>(room >> 20));

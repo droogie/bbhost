@@ -2091,6 +2091,20 @@ bool upscale_camera_for_ssr_locked(float out[16]);
 // pass's sampled images, in its order, and its target's size; the light composite's target - whether the scene is
 // written and not yet reflected; and the pass, at the first draw after that composite.
 bool ssr_pass_on();
+// An image retired (defer_destroy_image): a depth view the pass keeps of it
+// goes with it. The pass knew its depth by the image's handle alone, and the
+// driver hands a freed handle to a later image - 219 times in a six-minute
+// run on a Radeon 8060S (the VA trace's driver binding reports) - so a depth
+// target freed while the pass was not running (an area loaded, the render
+// size changed, the targets' drain) and a new one made under its handle kept
+// the old view: the pass read freed memory, a GPU page fault (Kyo,
+// 2026-12-18, "read invalid" in no imported region, shortly after a drain).
+// Both under g.mu; g_depth_views_ended counts the views so ended.
+void ssr_pass_image_gone_locked(VkImage image);
+void upscale_pass_image_gone_locked(VkImage image);
+extern std::atomic<std::uint64_t> g_depth_views_ended;
+// Of the next depth images those passes met, ones under the ended image's handle - each, before, a read of freed memory.
+extern std::atomic<std::uint64_t> g_depth_handle_reused;
 void ssr_pass_note_ambient(const std::uint64_t* bases, int count, std::uint32_t w, std::uint32_t h);
 void ssr_pass_note_gbuffer(std::uint64_t normal, std::uint64_t gloss, std::uint64_t spec, std::uint64_t depth);  // a G-buffer draw's targets, by role
 void ssr_pass_note_scene(std::uint64_t base, std::uint32_t w, std::uint32_t h);

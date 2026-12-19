@@ -759,12 +759,30 @@ const int g_va_trace = [] {
     const char* e = std::getenv("BBHOST_VA_TRACE");
     return e && (e[0] == '1' || e[0] == '2') ? e[0] - '0' : 0;
 }();
+// Kept without the trace (BBHOST_VA_KEEP, 1 unless set): our events in the
+// ring, nothing logged, where the device reports its faults (not NVIDIA's,
+// whose fault query crashes its Windows driver), so a device fault's report
+// says what of ours last lived at its address and how long ago it went - a
+// GPU page fault after an hour's play (Kyo, 2026-12-18: "read invalid at
+// 0x3182ad000", in no imported region) said only where it was not, and the
+// trace that would have named it is too heavy to leave on. =2 keeps the
+// driver's unbinds too (images and buffers freed): its binding reports and
+// their messenger cost 4% uncapped at Central Yharnam on a Radeon 8060S
+// (102.4 / 108.1 fps against 107.0 / 112.5, alternating runs), so only when
+// asked. =0: nothing kept.
+const int g_va_keep_mode = [] {
+    const char* e = std::getenv("BBHOST_VA_KEEP");
+    return e && (e[0] == '0' || e[0] == '2') && !e[1] ? e[0] - '0' : 1;
+}();
+const bool g_va_keep_wanted = g_va_keep_mode != 0;
+bool g_va_keep = g_va_trace != 0;  // set at the device's creation (g_va_keep_wanted and a device that reports its faults)
+bool g_va_keep_driver = false;     // the driver's unbinds kept (its binds too with BBHOST_VA_TRACE=2)
 struct VaEvent {
     std::uint64_t wall_us = 0, addr = 0, size = 0;
     const char* what = nullptr;
     std::uint64_t a = 0, b = 0;
 };
-constexpr std::size_t kVaRing = 16384;
+constexpr std::size_t kVaRing = 65536;  // (3 MiB; six minutes of a trace's binds and unbinds, more of unbinds alone)
 std::mutex g_va_mu;
 VaEvent g_va_ring[kVaRing];  // under g_va_mu
 std::uint64_t g_va_next = 0;  // under g_va_mu
@@ -774,12 +792,13 @@ std::uint64_t va_wall_us() {
 }
 // One event: kept, and logged with `detail` (may be null).
 void va_note(const char* what, std::uint64_t addr, std::uint64_t size, std::uint64_t a = 0, std::uint64_t b = 0, const char* detail = nullptr) {
-    if (!g_va_trace) return;
+    if (!g_va_keep) return;
     const std::uint64_t us = va_wall_us();
     {
         std::lock_guard<std::mutex> lk(g_va_mu);
         g_va_ring[g_va_next++ % kVaRing] = {us, addr, size, what, a, b};
     }
+    if (!g_va_trace) return;
     host_log("va: %llu.%06llu %s [0x%llx, 0x%llx) %llu %llu%s%s", static_cast<unsigned long long>(us / 1000000),
              static_cast<unsigned long long>(us % 1000000), what, static_cast<unsigned long long>(addr),
              static_cast<unsigned long long>(addr + size), static_cast<unsigned long long>(a), static_cast<unsigned long long>(b),
@@ -788,7 +807,10 @@ void va_note(const char* what, std::uint64_t addr, std::uint64_t size, std::uint
 // The kept events whose range holds `addr` (the low 48 bits compared, as the
 // kernel prints them), the newest first, up to `most`.
 void va_lookup(std::uint64_t addr, int most = 8) {
-    if (!g_va_trace) return;
+    if (!g_va_keep) {
+        host_log("    va: nothing kept (BBHOST_VA_KEEP=0, or a device that does not report its faults)");
+        return;
+    }
     constexpr std::uint64_t kLow48 = (1ull << 48) - 1;
     const std::uint64_t want = addr & kLow48, now = va_wall_us();
     std::lock_guard<std::mutex> lk(g_va_mu);
@@ -798,12 +820,29 @@ void va_lookup(std::uint64_t addr, int most = 8) {
         const VaEvent& e = g_va_ring[(g_va_next - 1 - k) % kVaRing];
         const std::uint64_t lo = e.addr & kLow48;
         if (!e.what || want < lo || want >= lo + e.size) continue;
-        host_log("    va trace: %s [0x%llx, 0x%llx) %llu %llu, %.3f s before this report (+0x%llx into it)", e.what,
-                 static_cast<unsigned long long>(e.addr), static_cast<unsigned long long>(e.addr + e.size), static_cast<unsigned long long>(e.a),
-                 static_cast<unsigned long long>(e.b), (now - e.wall_us) / 1e6, static_cast<unsigned long long>(want - lo));
+        const bool driver = std::strncmp(e.what, "driver ", 7) == 0;
+        if (driver) {
+            // a: the object's type, b: its handle (va_binding_callback).
+            host_log("    va: %s [0x%llx, 0x%llx), %s 0x%llx, %.3f s before this report (+0x%llx into it)%s", e.what,
+                     static_cast<unsigned long long>(e.addr), static_cast<unsigned long long>(e.addr + e.size),
+                     vk_object_type_name(static_cast<VkObjectType>(e.a)), static_cast<unsigned long long>(e.b), (now - e.wall_us) / 1e6,
+                     static_cast<unsigned long long>(want - lo),
+                     shown == 0 && std::strcmp(e.what, "driver unbound") == 0
+                         ? (e.a == VK_OBJECT_TYPE_IMAGE    ? " - the newest: an image freed before the GPU read it (a view or descriptor kept past its image)"
+                            : e.a == VK_OBJECT_TYPE_BUFFER ? " - the newest: a buffer freed before the GPU read it"
+                                                           : " - the newest: freed before the GPU read it")
+                         : "");
+        } else {
+            host_log("    va: %s [0x%llx, 0x%llx) %llu %llu, %.3f s before this report (+0x%llx into it)", e.what,
+                     static_cast<unsigned long long>(e.addr), static_cast<unsigned long long>(e.addr + e.size),
+                     static_cast<unsigned long long>(e.a), static_cast<unsigned long long>(e.b), (now - e.wall_us) / 1e6,
+                     static_cast<unsigned long long>(want - lo));
+        }
         ++shown;
     }
-    if (!shown) host_log("    va trace: no event of the last %llu holds 0x%llx", static_cast<unsigned long long>(n), static_cast<unsigned long long>(addr));
+    if (!shown)
+        host_log("    va: no event of the last %llu (%s) holds 0x%llx", static_cast<unsigned long long>(n),
+                 g_va_keep_driver ? "ours and the driver's" : "ours alone", static_cast<unsigned long long>(addr));
 }
 
 // BBHOST_VA_TRACE=2: the driver's report of a device address range bound or
@@ -817,6 +856,12 @@ VKAPI_ATTR VkBool32 VKAPI_CALL va_binding_callback(VkDebugUtilsMessageSeverityFl
         const auto* b = reinterpret_cast<const VkDeviceAddressBindingCallbackDataEXT*>(p);
         const VkObjectType type = data->objectCount ? data->pObjects[0].objectType : VK_OBJECT_TYPE_UNKNOWN;
         const std::uint64_t handle = data->objectCount ? data->pObjects[0].objectHandle : 0;
+        const bool bind = b->bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT;
+        if (g_va_trace < 2) {
+            // Kept, not logged: the unbinds alone (what a fault's address last held).
+            if (!bind) va_note("driver unbound", b->baseAddress, b->size, static_cast<std::uint64_t>(type), handle);
+            continue;
+        }
         char det[96];
         std::snprintf(det, sizeof(det), "%s 0x%llx%s", vk_object_type_name(type), static_cast<unsigned long long>(handle),
                       (b->flags & VK_DEVICE_ADDRESS_BINDING_INTERNAL_OBJECT_BIT_EXT) ? " (the driver's own)" : "");
@@ -4114,7 +4159,7 @@ bool init_locked() {
     // BBHOST_VA_TRACE=2: the driver's address binding reports come through a
     // debug-utils messenger.
     bool va_utils = g_validate;
-    if (g_va_trace >= 2 && !g_validate) {
+    if ((g_va_trace >= 2 || g_va_keep_mode == 2) && !g_validate) {
         std::uint32_t n = 0;
         vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
         std::vector<VkExtensionProperties> ie(n);
@@ -4155,7 +4200,7 @@ bool init_locked() {
         g_set_object_name = reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(vkGetInstanceProcAddr(g.instance, "vkSetDebugUtilsObjectNameEXT"));
         host_log("gpu: validation layer enabled");
     }
-    if (g_va_trace >= 2 && va_utils) {
+    if ((g_va_trace >= 2 || g_va_keep_mode == 2) && va_utils) {
         auto create = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(g.instance, "vkCreateDebugUtilsMessengerEXT"));
         if (create) {
             VkDebugUtilsMessengerCreateInfoEXT mci{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
@@ -4183,7 +4228,9 @@ bool init_locked() {
         g.has_maint7 = c.maint7;  // (the feature asked below)
         g.has_push_descriptor = c.push;
         g.has_device_fault = c.fault;
-        if (c.address_report && g_va_trace >= 2 && g_va_messenger) {
+        // Kept quietly (BBHOST_VA_KEEP) where the device reports its faults and is not NVIDIA's.
+        g_va_keep = g_va_trace != 0 || (g_va_keep_wanted && c.fault && c.vendor != 0x10de);
+        if (c.address_report && g_va_messenger && (g_va_trace >= 2 || g_va_keep)) {
             // Only where the device says it reports (a feature asked for and not
             // there would fail the device's creation).
             VkPhysicalDeviceAddressBindingReportFeaturesEXT ar{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT};
@@ -4191,6 +4238,7 @@ bool init_locked() {
             f2q.pNext = &ar;
             vkGetPhysicalDeviceFeatures2(c.device, &f2q);
             g.has_address_report = ar.reportAddressBinding == VK_TRUE;
+            g_va_keep_driver = g.has_address_report;
         }
         g.integrated = c.type_rank == 3;
         copy_elide_decide(g.integrated);
@@ -4249,6 +4297,9 @@ bool init_locked() {
         host_log("gpu: diagnostics available: VK_EXT_device_fault=%d VK_NV_device_diagnostic_checkpoints=%d VK_AMD_buffer_marker=%d "
                  "VK_EXT_device_address_binding_report=%d",
                  static_cast<int>(c.fault), static_cast<int>(c.checkpoints), static_cast<int>(c.buffer_marker), static_cast<int>(c.address_report));
+        if (!g_va_trace && g_va_keep)
+            host_log("gpu: device addresses let go kept for a fault's report, not logged: ours%s (BBHOST_VA_KEEP=0: none%s)",
+                     g_va_keep_driver ? " and the driver's unbinds" : "", g_va_keep_driver ? "" : "; =2: the driver's unbinds too, 4% slower");
         if (g_va_trace)
             host_log("gpu: BBHOST_VA_TRACE=%d: the device addresses we make and let go are logged (va: lines, wall-clock seconds)%s", g_va_trace,
                      g_va_trace < 2 ? ""
@@ -8709,12 +8760,24 @@ static void render_hooks_note_gone(const void* handle) {
     if (handle && render_hooks_on()) render_hooks_gone_locked(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle)));
 }
 
+std::atomic<std::uint64_t> g_depth_views_ended{0}, g_depth_handle_reused{0};
+
+// An image retired: the passes that keep a view of an image they knew by its
+// handle let it go now, before the driver can make another under that handle
+// (gpu_internal.h, ssr_pass_image_gone_locked).
+static void passes_note_image_gone(VkImage image) {
+    if (!image) return;
+    ssr_pass_image_gone_locked(image);
+    upscale_pass_image_gone_locked(image);
+}
+
 void defer_destroy_image(VkImage image, const ImageMemory& m) {
     if (m.block < 0) {
         defer_destroy_image(image, m.memory);
         return;
     }
     render_hooks_note_gone(image);
+    passes_note_image_gone(image);
     bump_view_epoch();
     if (image) g.slots[g.slot].dead_images.push_back(image);
     g.slots[g.slot].dead_ranges.push_back(m);
@@ -8983,6 +9046,11 @@ std::string video_memory_report_locked(bool at_exit) {
                       static_cast<ull>(drained[3]));
         out += buf;
         out += target_drain_report();
+        std::snprintf(buf, sizeof(buf), "; the passes' depth views ended with their image (SSR, the upscaler) %llu, the next depth "
+                      "image under the same handle %llu (each a read of freed memory before 2026-12-18)",
+                      static_cast<ull>(g_depth_views_ended.load(std::memory_order_relaxed)),
+                      static_cast<ull>(g_depth_handle_reused.load(std::memory_order_relaxed)));
+        out += buf;
         out += heap_compact_report();
         out += textures_relocate_report();
         // The targets' blocks one by one: what each holds (MiB of colour,
@@ -9372,6 +9440,7 @@ void start_memory_reserve() {
 
 void defer_destroy_image(VkImage image, VkDeviceMemory memory) {
     render_hooks_note_gone(image);
+    passes_note_image_gone(image);
     bump_view_epoch();
     if (image) g.slots[g.slot].dead_images.push_back(image);
     if (memory) g.slots[g.slot].dead_memory.push_back(memory);
@@ -14232,6 +14301,12 @@ void host_gpu_report() {
                  static_cast<ull>(g_import_who_n[kIwSpan].load()), mib(g_import_who_bytes[kIwSpan]), static_cast<ull>(g_imports_merged.load()),
                  static_cast<ull>(g_imports_retired.load()), mib(g_import_retired_bytes), static_cast<ull>(live >> 20), nlive,
                  static_cast<ull>(flex >> 20));
+        if (g_va_keep && !g_va_trace) {
+            std::lock_guard<std::mutex> lk(g_va_mu);
+            host_log("gpu: device addresses let go kept for a fault's report: %llu events (the newest %llu kept)%s",
+                     static_cast<ull>(g_va_next), static_cast<ull>(std::min<std::uint64_t>(g_va_next, kVaRing)),
+                     g_va_keep_driver ? ", the driver's unbinds among them" : "");
+        }
         if (g_retire_mode.load(std::memory_order_relaxed) && !imports_whole()) {
             std::lock_guard<GpuMutex> lock(g.mu);
             if (g_retire_mode.load(std::memory_order_relaxed) == 1)

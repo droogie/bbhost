@@ -111,6 +111,7 @@ CompositeFor g_composite[3];
 bool g_tried = false, g_ready = false;
 
 // The G-buffer's depth through a view of its depth aspect.
+VkImage g_depth_ended = VK_NULL_HANDLE;  // the image whose view last ended with it (counting a handle given again)
 VkImage g_depth_for = VK_NULL_HANDLE;
 VkImageView g_depth_view = VK_NULL_HANDLE;
 
@@ -362,7 +363,11 @@ VkPipeline composite_for_locked(VkFormat format) {
 }
 
 bool depth_view_locked(const RtImage& depth) {
-    if (depth.image == g_depth_for && g_depth_view) return true;
+    if (depth.image == g_depth_for && g_depth_view) return true;  // (ssr_pass_image_gone_locked ends it with its image)
+    // A new depth image under the handle of the one whose view just ended:
+    // before that ended, this was a view of the freed image (counted).
+    if (depth.image && depth.image == g_depth_ended) g_depth_handle_reused.fetch_add(1, std::memory_order_relaxed);
+    g_depth_ended = VK_NULL_HANDLE;
     if (g_depth_view) defer_destroy_private_view(g_depth_view);
     g_depth_view = VK_NULL_HANDLE;
     g_depth_for = depth.image;
@@ -820,6 +825,15 @@ void ssr_pass_capture_late_locked(RtImage& scene) {
     ::run_forget_recorded_locked();
     g_cam_late = g_cam_this;
     g_late_taken.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ssr_pass_image_gone_locked(VkImage image) {
+    if (!image || image != g_depth_for) return;
+    if (g_depth_view) defer_destroy_private_view(g_depth_view);
+    g_depth_view = VK_NULL_HANDLE;
+    g_depth_for = VK_NULL_HANDLE;
+    g_depth_ended = image;
+    g_depth_views_ended.fetch_add(1, std::memory_order_relaxed);
 }
 
 }  // namespace gpu
