@@ -630,6 +630,8 @@ struct Gpu {
     // feature on: the presenter may ask for FIFO_LATEST_READY (window.cpp).
     // The extension's name, or null.
     const char* fifo_latest_ready_ext = nullptr;
+    // VK_GOOGLE_display_timing (gamescope's WSI layer offers it): the display lock's refresh cycle and shown times (host/display_lock.h).
+    bool display_timing = false;
     // VK_EXT_full_screen_exclusive on (Windows, with the instance's
     // VK_KHR_get_surface_capabilities2): the presenter's swapchain may say
     // whether the driver can make the window exclusive fullscreen (window.cpp).

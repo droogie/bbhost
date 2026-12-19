@@ -1197,6 +1197,14 @@ if(UNIX)
   add_executable(flip_pacing_test tests/flip_pacing_test.cpp)
   target_include_directories(flip_pacing_test PRIVATE src)
   add_test(NAME flip_pacing_test COMMAND flip_pacing_test)
+  # The display lock: the flip clock on the compositor's refreshes and each frame on its slot, in a model of a Steam
+  # Deck's screen and the game's flips, with its mistakes (host/display_lock.h, host/present_target.h).
+  add_executable(display_lock_test tests/display_lock_test.cpp)
+  target_include_directories(display_lock_test PRIVATE src)
+  add_test(NAME display_lock_test COMMAND display_lock_test)
+  add_executable(present_target_test tests/present_target_test.cpp)
+  target_include_directories(present_target_test PRIVATE src)
+  add_test(NAME present_target_test COMMAND present_target_test)
   # The vertex clamp's lookup, only where its result is used (host/vertex_clamp.h).
   add_executable(vertex_clamp_test tests/vertex_clamp_test.cpp)
   target_include_directories(vertex_clamp_test PRIVATE src)

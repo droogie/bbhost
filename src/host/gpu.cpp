@@ -4871,6 +4871,14 @@ bool init_locked() {
             }
         }
 #endif
+        // VK_GOOGLE_display_timing (gamescope's WSI layer offers it; window.cpp's
+        // display lock, host/display_lock.h): the compositor's refresh cycle
+        // and the times it showed each present. BBHOST_DISPLAY_LOCK=0 leaves it
+        // off.
+        if (g_want_present && has(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) {
+            const char* e = std::getenv("BBHOST_DISPLAY_LOCK");
+            g.display_timing = !(e && e[0] == '0');
+        }
 #if defined(_WIN32)
         // VK_EXT_full_screen_exclusive, with the instance's
         // VK_KHR_get_surface_capabilities2 (above): the swapchain can say
@@ -4947,9 +4955,11 @@ bool init_locked() {
         if (g.has_hdr_metadata) dext.push_back("VK_EXT_hdr_metadata");
         if (g.fifo_latest_ready_ext) dext.push_back(g.fifo_latest_ready_ext);
         if (g.full_screen_exclusive) dext.push_back("VK_EXT_full_screen_exclusive");
+        if (g.display_timing) dext.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
     } else {
         g.fifo_latest_ready_ext = nullptr;
         g.full_screen_exclusive = false;
+        g.display_timing = false;
     }
     VkPhysicalDeviceFaultFeaturesEXT ffault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
     ffault.deviceFault = VK_TRUE;
@@ -10753,6 +10763,7 @@ GpuHandles host_gpu_handles() {
     h.family = g.family;
     h.fg_async_family = g.fg_async_family;
     h.fifo_latest_ready = g.fifo_latest_ready_ext != nullptr;
+    h.display_timing = g.display_timing;
     h.full_screen_exclusive = g.full_screen_exclusive;
     return h;
 }

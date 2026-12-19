@@ -7,6 +7,8 @@
 #include "core/config.h"
 
 #include "engine/frame_rate.h"
+#include "host/display_lock.h"
+#include "host/present_target.h"
 #include "engine/graphics_patch.h"
 #include "engine/menu_pointer.h"
 #include "engine/mouse_camera_step.h"
@@ -69,6 +71,8 @@ static std::atomic<std::uint64_t> g_window_pixels{0};
 // Told the window's pixel size when it changes (host_window_on_pixels).
 static std::atomic<void (*)(int, int)> g_on_pixels{nullptr};
 void note_window_display();  // the window's display's size, for any thread (host_window_display_now)
+
+float sdl_mode_refresh_hz();  // the display mode's rate as SDL reports it (host/display_lock.h: the display lock checks the compositor's cycle against it)
 
 namespace {
 
@@ -406,6 +410,11 @@ struct Presenter {
     VkFence acquire_fence = VK_NULL_HANDLE;
     VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
     bool latest_ready = false;  // the device has FIFO_LATEST_READY enabled (gpu.cpp)
+    // VK_GOOGLE_display_timing on (gpu.cpp: gamescope's WSI layer offers it): the display lock's refresh cycle and the
+    // times the compositor showed our presents (host/display_lock.h).
+    bool display_timing = false;
+    PFN_vkGetRefreshCycleDurationGOOGLE refresh_cycle = nullptr;
+    PFN_vkGetPastPresentationTimingGOOGLE past_timing = nullptr;
     // The device has VK_EXT_full_screen_exclusive on (gpu.cpp, Windows): the
     // swapchain can say whether the driver may make the window exclusive
     // fullscreen (exclusive_policy).
@@ -420,6 +429,142 @@ struct Presenter {
     std::uint64_t frames = 0;
 };
 Presenter g_vk;
+
+// ---- The display lock (host/display_lock.h) ---------------------------------
+// The flip clock on the screen's own refreshes where the compositor reports
+// them (VK_GOOGLE_display_timing), and, where the frame cap is the refresh
+// rate over 2, 3 or 4, each frame presented with the time of its slot.
+// BBHOST_DISPLAY_LOCK=0: off (today's path everywhere).
+const bool g_dlock_wanted = [] {
+    const char* e = std::getenv("BBHOST_DISPLAY_LOCK");
+    return !(e && e[0] == '0');
+}();
+struct DisplayLockState {
+    display_lock::PeriodFit fit;
+    display_lock::LeadSteer steer;
+    present_target::Chooser chooser;
+    struct Sent {
+        std::uint32_t id;
+        std::int64_t slot;
+    };
+    std::deque<Sent> sent;          // presents with a slot, waiting for the time they were shown
+    std::uint32_t next_id = 1;      // the presents' ids (VkPresentTimeGOOGLE)
+    std::int64_t cycle = 0;         // the compositor's refresh cycle as last asked (ns), 0 none
+    bool backed = false;            // that cycle is the display's (display_lock::cycle_backed)
+    std::uint64_t asked_at = 0;     // presents when the cycle was last asked
+    int n = 0;                      // refreshes a frame while frames go to slots, 0 while not
+    std::uint64_t on_slot = 0, late = 0, moved = 0, slotted = 0, timed = 0;
+    std::chrono::steady_clock::time_point logged{};
+    std::string state;              // what the last line said (a change is said at once)
+};
+DisplayLockState g_dl;                            // the presenting thread's
+std::atomic<std::int64_t> g_dl_period_ns{0};      // the flip clock's period while the lock has one (host_window_refresh_hz)
+std::atomic<std::int64_t> g_dl_steer_ns{0};       // the steer's ask, the flip clock takes it a tick at a time
+std::atomic<int> g_dl_refreshes{0};               // n while frames go to slots (the frame cap's grid stands aside)
+
+std::int64_t dl_now_ns() {
+    return static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// A swapchain was made: the slots start again, and the cycle is asked again.
+void display_lock_swapchain() {
+    g_dl.sent.clear();
+    g_dl.chooser.restart();
+    g_dl.asked_at = 0;
+    g_dl.cycle = 0;
+    g_dl.backed = false;
+    g_dl_refreshes.store(0, std::memory_order_relaxed);
+}
+
+// The compositor's refresh cycle, asked every 120 presents (gamescope's layer
+// answers its own 16.67 ms until the compositor has said one).
+void display_lock_ask_cycle() {
+    if (!g_vk.display_timing || !g_dlock_wanted) return;
+    if (g_dl.asked_at && g_vk.frames - g_dl.asked_at < 120) return;
+    g_dl.asked_at = g_vk.frames ? g_vk.frames : 1;
+    VkRefreshCycleDurationGOOGLE rc{};
+    if (g_vk.refresh_cycle(g_vk.device, g_vk.swapchain, &rc) != VK_SUCCESS) return;
+    const auto cycle = static_cast<std::int64_t>(rc.refreshDuration);
+    const bool backed = display_lock::cycle_backed(cycle, sdl_mode_refresh_hz());
+    if (cycle != g_dl.cycle) {
+        g_dl.cycle = cycle;
+        g_dl.fit.reset(cycle);
+        g_dl.steer.reset();
+        g_dl.chooser.restart();
+        g_dl.sent.clear();
+    }
+    g_dl.backed = backed;
+    if (!backed) g_dl_period_ns.store(0, std::memory_order_relaxed);
+}
+
+// The refreshes a frame takes where this present goes to a slot; 0: as today.
+int display_lock_refreshes() {
+    if (!g_vk.display_timing || !g_dlock_wanted || !g_dl.backed) return 0;
+    if (!(g_vk.mode == VK_PRESENT_MODE_FIFO_KHR || g_vk.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) || framegen_active()) return 0;
+    const int pace = hle_video_game_pace();
+    if (pace <= 0 || pace > 60) return 0;
+    return display_lock::frame_refreshes(g_dl.fit.period(), pace);
+}
+
+// The times the compositor showed our presents: the period's fit, the slots'
+// grid, each slotted frame on its slot or late.
+void display_lock_read_times() {
+    if (!g_vk.display_timing || !g_dlock_wanted || !g_dl.cycle) return;
+    std::uint32_t count = 0;
+    if (g_vk.past_timing(g_vk.device, g_vk.swapchain, &count, nullptr) != VK_SUCCESS || !count) return;
+    VkPastPresentationTimingGOOGLE t[32];
+    count = std::min<std::uint32_t>(count, 32);
+    if (g_vk.past_timing(g_vk.device, g_vk.swapchain, &count, t) < 0) return;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto actual = static_cast<std::int64_t>(t[i].actualPresentTime);
+        if (actual <= 0) continue;
+        ++g_dl.timed;
+        g_dl.fit.add(actual);
+        g_dl.chooser.grid(actual, g_dl.fit.period());
+        while (!g_dl.sent.empty() && g_dl.sent.front().id < t[i].presentID) g_dl.sent.pop_front();  // never shown (replaced)
+        if (!g_dl.sent.empty() && g_dl.sent.front().id == t[i].presentID) {
+            switch (g_dl.chooser.shown(t[i].presentID, g_dl.sent.front().slot, actual)) {
+                case present_target::Shown::kOnSlot: ++g_dl.on_slot; break;
+                case present_target::Shown::kLate: ++g_dl.late; break;
+                case present_target::Shown::kMoved: ++g_dl.late, ++g_dl.moved; break;
+            }
+            g_dl.sent.pop_front();
+        }
+    }
+    if (g_dl.backed) g_dl_period_ns.store(g_dl.fit.period(), std::memory_order_relaxed);
+}
+
+// Once every 10 s, and at once when the state changes: what the lock does.
+void display_lock_report(int n) {
+    std::string st;
+    if (!g_dlock_wanted) {
+        st = "off (BBHOST_DISPLAY_LOCK=0)";
+    } else if (!g_vk.display_timing) {
+        st = "off: the compositor gives no presentation times (no VK_GOOGLE_display_timing)";
+    } else if (!g_dl.backed) {
+        st = "off: the compositor's refresh cycle is not the display mode's";
+    } else if (!n) {
+        st = "the flip clock at the screen's rate; frames as they come (the frame cap is no whole number of refreshes, or uncapped)";
+    } else {
+        st = "the flip clock at the screen's rate and phase, " + std::to_string(n) + " refreshes a frame on slots";
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (st == g_dl.state && now - g_dl.logged < std::chrono::seconds(10)) return;
+    const bool changed = st != g_dl.state;
+    g_dl.state = st;
+    g_dl.logged = now;
+    if (changed) {
+        host_log("display lock: %s (cycle %lld ns, display mode %.3f Hz)", st.c_str(), static_cast<long long>(g_dl.cycle),
+                 static_cast<double>(sdl_mode_refresh_hz()));
+    } else if (g_dl.backed) {
+        host_log("display lock: period %lld ns (fitted on %s), %llu frames on slots: %llu on their slot, %llu late, the slots moved %llu "
+                 "times; the frames' lead %.2f ms (low), the flip clock steered %+.3f ms to go",
+                 static_cast<long long>(g_dl.fit.period()), g_dl.fit.valid() ? "the shown times" : "nothing yet: the compositor's cycle",
+                 static_cast<unsigned long long>(g_dl.slotted), static_cast<unsigned long long>(g_dl.on_slot),
+                 static_cast<unsigned long long>(g_dl.late), static_cast<unsigned long long>(g_dl.moved),
+                 static_cast<double>(g_dl.steer.low()) / 1e6, static_cast<double>(g_dl_steer_ns.load(std::memory_order_relaxed)) / 1e6);
+    }
+}
 
 // ---- How a frame reaches the display, and the switches back ----------------
 // BBHOST_PRESENT_LEGACY=1 puts every one of these back as it was before them,
@@ -910,6 +1055,7 @@ bool vk_create_swapchain() {
     }
     [[maybe_unused]] const std::string modules_after = host_graphics_modules();
     g_vk.mode = sci.presentMode;
+    display_lock_swapchain();
     if (old) {
         vkDestroySwapchainKHR(g_vk.device, old, nullptr);
         host_log("present: swapchain %ux%u", g_vk.extent.width, g_vk.extent.height);
@@ -1030,6 +1176,12 @@ bool vk_start() {
     g_vk.family = h.family;
     g_vk.fg_async_family = h.fg_async_family;
     g_vk.latest_ready = h.fifo_latest_ready;
+    g_vk.display_timing = h.display_timing;
+    if (g_vk.display_timing) {
+        g_vk.refresh_cycle = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(vkGetDeviceProcAddr(g_vk.device, "vkGetRefreshCycleDurationGOOGLE"));
+        g_vk.past_timing = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(vkGetDeviceProcAddr(g_vk.device, "vkGetPastPresentationTimingGOOGLE"));
+        if (!g_vk.refresh_cycle || !g_vk.past_timing) g_vk.display_timing = false;
+    }
     g_vk.full_screen_exclusive = h.full_screen_exclusive;
 #if defined(_WIN32)
     if (g_vk.full_screen_exclusive) {
@@ -1997,7 +2149,12 @@ bool vk_present() {
     present_step("pacing");
     if (g_present_pace && (g_vk.mode == VK_PRESENT_MODE_FIFO_KHR || g_vk.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) && g_window)
         vblank_watch_start(SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
-    g_pacer.pace(g_vk.mode == VK_PRESENT_MODE_FIFO_KHR || g_vk.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR, framegen_active());
+    // The display lock (host/display_lock.h): where it holds frames to slots the
+    // presents' own pacer stands aside - the compositor shows each at its slot.
+    display_lock_ask_cycle();
+    const int dl_n = display_lock_refreshes();
+    g_dl_refreshes.store(dl_n, std::memory_order_relaxed);
+    if (!dl_n) g_pacer.pace(g_vk.mode == VK_PRESENT_MODE_FIFO_KHR || g_vk.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR, framegen_active());
     const auto t_paced = std::chrono::steady_clock::now();
     // The present itself goes on this thread's own queue, with no lock: it can
     // block - Xvfb copies the image inside it, ~20 ms a frame, and a full FIFO
@@ -2022,6 +2179,30 @@ bool vk_present() {
     pi.swapchainCount = 1;
     pi.pSwapchains = &g_vk.swapchain;
     pi.pImageIndices = &idx;
+    // Under the display lock each present carries an id, so the compositor
+    // says when it showed it, and on slots the time of its slot.
+    VkPresentTimeGOOGLE dl_time{};
+    VkPresentTimesInfoGOOGLE dl_times{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
+    if (g_vk.display_timing && g_dlock_wanted && g_dl.cycle && !framegen_active()) {
+        dl_time.presentID = g_dl.next_id++;
+        if (dl_n && g_dl.chooser.has_grid()) {  // (the grid: a shown time is back)
+            const std::int64_t now = dl_now_ns();
+            const std::int64_t slot = g_dl.chooser.choose(dl_time.presentID, now, dl_n);
+            dl_time.desiredPresentTime = static_cast<std::uint64_t>(g_dl.chooser.desired(slot));
+            g_dl.sent.push_back({dl_time.presentID, slot});
+            if (g_dl.sent.size() > 64) g_dl.sent.pop_front();
+            ++g_dl.slotted;
+            if (g_dl.steer.add(slot - now)) g_dl_steer_ns.store(g_dl.steer.ask(), std::memory_order_relaxed);
+        } else {
+            g_dl.chooser.restart();
+            g_dl.steer.reset();
+            g_dl_steer_ns.store(0, std::memory_order_relaxed);
+        }
+        dl_times.swapchainCount = 1;
+        dl_times.pTimes = &dl_time;
+        dl_times.pNext = pi.pNext;
+        pi.pNext = &dl_times;
+    }
     present_step("presenting");
     VkResult pr;
     pace_trace::note(pace_trace::kPresent);
@@ -2036,6 +2217,8 @@ bool vk_present() {
         host_gpu_unlock();
         locked = false;
     }
+    display_lock_read_times();
+    display_lock_report(dl_n);
     // The next frame rebuilds first when the present says the swapchain no
     // longer fits: out of date always, suboptimal only on a new size.
     if (pr == VK_ERROR_OUT_OF_DATE_KHR || (pr == VK_SUBOPTIMAL_KHR && surface_size_changed())) g_swap_dirty.store(true);
@@ -2858,8 +3041,30 @@ float host_display_refresh_hz() {
     return g_desktop_hz_at_start.load(std::memory_order_relaxed);
 }
 
+// The flip clock's rate: under the display lock the screen's own (the
+// refreshes' fitted period, host/display_lock.h), else the display mode's.
 float host_window_refresh_hz() {
     if (const float t = host_test_refresh_hz(); t > 0.0f) return t;  // BBHOST_TEST_REFRESH_HZ (core/portable.h)
+    if (const std::int64_t p = g_dl_period_ns.load(std::memory_order_relaxed); p > 0) return static_cast<float>(1e9 / static_cast<double>(p));
+    return sdl_mode_refresh_hz();
+}
+
+// What the flip clock's next tick moves by for the display lock's phase (ns,
+// later positive): at most display_lock::LeadSteer::kSlewNs a tick.
+std::int64_t host_window_flip_clock_steer_ns() {
+    std::int64_t pending = g_dl_steer_ns.load(std::memory_order_relaxed);
+    if (!pending) return 0;
+    const std::int64_t take = display_lock::LeadSteer::taken(pending);
+    while (!g_dl_steer_ns.compare_exchange_weak(pending, pending - take, std::memory_order_relaxed)) {
+        if (!pending) return 0;
+    }
+    return take;
+}
+
+// The refreshes a frame takes while the display lock holds frames to slots, 0 while not.
+int host_window_display_lock_refreshes() { return g_dl_refreshes.load(std::memory_order_relaxed); }
+
+float sdl_mode_refresh_hz() {
 #if defined(BBHOST_HAVE_SDL3)
     if (!g_active.load() || !g_window) return 0.0f;
     // Cached: the flip clock asks once a second, and this walks SDL's display

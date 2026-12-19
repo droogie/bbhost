@@ -875,6 +875,7 @@ struct GpuHandles {
     std::uint32_t family = 0;
     std::uint32_t fg_async_family = 0;  // fg_queues[2]'s family: a compute-only one, or `family`
     bool fifo_latest_ready = false;  // the device may present in VK_PRESENT_MODE_FIFO_LATEST_READY_KHR
+    bool display_timing = false;     // VK_GOOGLE_display_timing is on (the display lock, host/display_lock.h)
     // VK_EXT_full_screen_exclusive is on (Windows): a swapchain may chain
     // VkSurfaceFullScreenExclusiveInfoEXT, and its present modes are asked with
     // vkGetPhysicalDeviceSurfacePresentModes2EXT.

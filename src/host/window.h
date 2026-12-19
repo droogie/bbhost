@@ -285,6 +285,11 @@ void host_window_on_pixels(void (*fn)(int, int));
 // when there is no window (headless) or the display does not say. The flip
 // clock runs at this rate instead of assuming 59.94 Hz.
 float host_window_refresh_hz();
+// The display lock (host/display_lock.h): what the flip clock's next tick
+// moves by for its phase (ns, later positive; at most 20 us a tick), and the
+// refreshes a frame takes while it holds frames to slots (0 while not).
+std::int64_t host_window_flip_clock_steer_ns();
+int host_window_display_lock_refreshes();
 // The refresh rate of the display the game is on: the window's
 // (host_window_refresh_hz) once there is one, before that the primary
 // display's, where the window opens (host_desktop_refresh_hz) - Display-Limited

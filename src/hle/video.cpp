@@ -695,6 +695,9 @@ void vblank_tick(std::uint64_t vcount) {
                 // stamp is the tick's own (flip_pacing::cap_stamp_ns): the
                 // keeper times the game's asks from it.
                 // BBHOST_FLIP_CAP_GRID=0: from the tick everywhere, as before.
+                // Where the display lock holds frames to slots (host/display_lock.h)
+                // the completions are whole ticks of a clock on the screen's own
+                // refreshes: the stamp is the tick's own there too.
                 static const bool cap_grid = [] {
                     const char* e = std::getenv("BBHOST_FLIP_CAP_GRID");
                     return !(e && e[0] == '0');
@@ -703,7 +706,8 @@ void vblank_tick(std::uint64_t vcount) {
                     return static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
                 };
                 const int whole = flip_pacing::keeper_ticks(p.flip_rate, cap, g_tick_period_ns.load(std::memory_order_relaxed), true);
-                const std::int64_t stamp = flip_pacing::cap_stamp_ns(ns_of(p.last_complete), ns_of(now), cap, whole, cap_grid);
+                const std::int64_t stamp = flip_pacing::cap_stamp_ns(ns_of(p.last_complete), ns_of(now), cap, whole,
+                                                                   cap_grid && host_window_display_lock_refreshes() == 0);
                 p.last_complete = stamp == ns_of(now) ? now
                                                       : std::chrono::steady_clock::time_point(std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                                             std::chrono::nanoseconds(stamp)));
@@ -904,6 +908,11 @@ void start_vsync() {
                     }
                 }
                 next += period;
+                // The display lock's phase (host/display_lock.h): where the
+                // compositor reports its refreshes, the ticks move - at most
+                // 20 us a tick - so the frames come a small margin before
+                // their slots. 0 elsewhere.
+                if (!forced_rate) next += std::chrono::nanoseconds(host_window_flip_clock_steer_ns());
                 // On the high-resolution waitable timer (host_sleep_until ->
                 // host_sleep_us), to an absolute deadline, so a late tick does
                 // not move the ones after it.
