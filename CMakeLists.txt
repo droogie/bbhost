@@ -160,6 +160,7 @@ add_executable(bbhost
   src/engine/frame_rate.cpp
   src/engine/frame_tick.cpp
   src/engine/sound_wake.cpp
+  src/engine/cloth_wind.cpp
   src/engine/shadow_cadence.cpp
   src/engine/frame_pool.cpp
   src/engine/sf_heap_probe.cpp
@@ -1024,6 +1025,9 @@ if(UNIX)
   add_executable(wind_pace_test tests/wind_pace_test.cpp)
   target_include_directories(wind_pace_test PRIVATE src)
   add_test(NAME wind_pace_test COMMAND wind_pace_test)
+  add_executable(cloth_wind_test tests/cloth_wind_test.cpp)
+  target_include_directories(cloth_wind_test PRIVATE src)
+  add_test(NAME cloth_wind_test COMMAND cloth_wind_test)
   add_executable(shadow_cadence_test tests/shadow_cadence_test.cpp)
   target_include_directories(shadow_cadence_test PRIVATE src)
   add_test(NAME shadow_cadence_test COMMAND shadow_cadence_test)

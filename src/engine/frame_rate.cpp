@@ -9,6 +9,7 @@
 #include "engine/frame_tick.h"
 #include "engine/sfx_schedule.h"
 #include "engine/sound_wake.h"
+#include "engine/cloth_wind.h"
 #include "engine/wind_pace.h"
 #include "decomp/decomp.h"
 #include "decomp/sfx/step_gate.h"
@@ -2030,6 +2031,7 @@ void each_frame(const SprjFlipper* f) {
         frame_tick_frame(step);  // the fixed ticks' count for this frame (engine/frame_tick.h)
         if (g_step_va) put<float>(g_step_va, step);
         if (g_wind_va) put<float>(g_wind_va, wind_pace::step_for(step));
+        cloth_wind_frame(step);  // the cloth's gusts hold for 1/30 s of this time (engine/cloth_wind.h)
         if (g_play_ms_va) {
             // The step in whole milliseconds, the rest carried to the next frame.
             g_play_ms_carry += static_cast<double>(step) * 1000.0;
@@ -3072,6 +3074,9 @@ void frame_rate_install(ElfImage* image) {
     // against the frames at any rate, its sleep left as it is unless the frame
     // clock's wake takes it over below (engine/sound_wake.h).
     if (const char* e = std::getenv("BBHOST_SOUND_CENSUS"); e && e[0] == '1') sound_wake_census_install(image);
+    // The cloth's wind seeds, held by the thirtieth of a second above 30 (engine/cloth_wind.h): placed at every
+    // rate, since a rate chosen while the game runs converts it then.
+    cloth_wind_install(image);
     int want = wanted_fps();
     // Uncapped: the display's refresh rate, read now (the window opens later, on
     // the primary display: core/portable.h) and run as that fixed rate - its

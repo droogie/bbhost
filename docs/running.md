@@ -589,7 +589,13 @@ that sways grass and trees moves every frame at 30's pace: the game steps it a
 fixed 1/60 s each 1/30 s frame, so above 30 it takes half each frame's step,
 and its bend keeps the game's weight of 1/60 (`engine/wind_pace.h`;
 `BBHOST_WIND_PACE=0` steps it by the frame's time with a weight of 1/30, twice
-30's pace and bend). The frames between whole steps still
+30's pace and bend). The wind on cloth - the hunter's coat, rags, hair - is
+a random gust the game draws anew whenever the wind's clock moves, thirty a
+second at 30 and sixty above it, each half as long and above 60 of uneven
+length (one frame or two at 115 fps); above 30 each gust is held for 1/30 s
+of game time, the thirty a second the cloth was made with
+(`engine/cloth_wind.h`; `BBHOST_CLOTH_WIND=0` leaves the game's sixty,
+`BBHOST_CLOTH_WIND_TRACE=1` logs the seeds a second). The frames between whole steps still
 run the effects' update, so effects follow what they ride on and are drawn
 every frame, but - wherever there are fewer whole steps than frames - with
 what the game counts in updates held for the next whole step: a node's
