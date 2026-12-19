@@ -450,6 +450,10 @@ struct GfxPipeline {
     bool lean = false;         // translated without the page-table fallback (cb_no_fallback)
     bool layout_only = false;  // a fallback pipeline whose stages are its no-fallback ones, until a draw creates it
     bool library = false;      // linked from pipeline libraries: cull, front face, depth and stencil state are set per draw
+    // Its pixel shader writes depth, stencil or the sample mask (ps_writes_depth, read once): -1 not read yet.
+    // Such a draw keeps a 1x1 shading rate unless the driver takes a coarser one with them (g.vrs_depth_writes).
+    std::int8_t ps_depth = -1;
+    bool logged_half = false;  // named in the log as Effects shading Half's (render.cpp, the draw's library state)
     // Native+ HDR (host/nativeplus.h): what its pixel shader is to Native+ - a composite variant,
     // whose HDR draw (np_delta, the fragment stage np_stage on the same layout, vertex stage and
     // state, its own blend) follows each of its draws; a pass replaced in `ps`; the glow's addition.
@@ -3879,6 +3883,32 @@ bool format_blends(VkFormat format) {
 // the draw its viewport's depth range from both ends (draw_impl).
 bool gl_clip_space_draw(const DrawState& s) {
     return g.has_depth_clip_control && !(s.gx_raster && s.gx_depth) && !(s.clip_cntl & kDxClipSpaceDef);
+}
+
+// Whether a pipeline's pixel shader writes depth, stencil or the sample mask:
+// its translation declares FragDepth, FragStencilRefEXT or SampleMask as a
+// built-in. A coarse shading rate needs the driver's
+// fragmentShadingRateWithShaderDepthStencilWrites with any of them (Effects
+// shading Half). Read once a pipeline; a translation with no SPIR-V kept is
+// taken as one that writes.
+bool ps_writes_depth(GfxPipeline& pl) {
+    if (pl.ps_depth >= 0) return pl.ps_depth != 0;
+    bool writes = false;
+    if (pl.ps.module) {
+        const std::vector<std::uint32_t>& w = pl.ps.meta().spirv;
+        writes = w.size() <= 5;
+        for (std::size_t i = 5; i < w.size() && !writes;) {
+            const std::uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+            if (n == 0) break;
+            // OpDecorate %id BuiltIn FragDepth (22) / SampleMask (20) / FragStencilRefEXT (5014)
+            if (op == 71 && n >= 4 && i + 3 < w.size() && w[i + 2] == 11 && (w[i + 3] == 22 || w[i + 3] == 20 || w[i + 3] == 5014)) {
+                writes = true;
+            }
+            i += n;
+        }
+    }
+    pl.ps_depth = writes ? 1 : 0;
+    return writes;
 }
 
 void fixed_raster_depth(const DrawState& s, GfxFixedState& f) {
@@ -8644,11 +8674,14 @@ VkPipeline pre_raster_library(const ShaderStage& vs, const ShaderStage& gs, VkPo
         // Depth bias on with dynamic values (DrawLibraryState), 0 0 0 for a
         // state without one - which is no bias - as D3D11 drivers treat it.
         rs.depthBiasEnable = VK_TRUE;
-        VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE,
-                                VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT,
-                                VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE};
+        VkDynamicState dyn[8] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE,
+                                 VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT,
+                                 VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE};
         std::uint32_t ndyn = g.dynamic_depth_clamp ? 6 : 5;
         if (discard) dyn[ndyn++] = VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE;
+        // The fragment shading rate is state of both the pre-rasterization and
+        // the fragment libraries: dynamic in both (DrawLibraryState::shading_rate).
+        if (g.vrs) dyn[ndyn++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
         VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
         dsi.dynamicStateCount = ndyn;
         dsi.pDynamicStates = dyn;
@@ -8788,12 +8821,14 @@ VkPipeline fragment_library(const gcn::TranslateResult& meta, VkShaderModule mod
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
         VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-        const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,   VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
-                                      VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,         VK_DYNAMIC_STATE_STENCIL_REFERENCE,
-                                      VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE,
-                                      VK_DYNAMIC_STATE_DEPTH_BOUNDS};
+        VkDynamicState dyn[11] = {VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,   VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+                                  VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,         VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                                  VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE,
+                                  VK_DYNAMIC_STATE_DEPTH_BOUNDS};
+        std::uint32_t ndyn = g.has_depth_bounds ? 10 : 8;
+        if (g.vrs) dyn[ndyn++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;  // as the pre-rasterization library's
         VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-        dsi.dynamicStateCount = g.has_depth_bounds ? 10 : 8;
+        dsi.dynamicStateCount = ndyn;
         dsi.pDynamicStates = dyn;
         VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         gpci.stageCount = module ? 1 : 0;
@@ -28310,6 +28345,23 @@ static bool draw_impl(const GpuDraw& d) {
             now.bias_slope = d.bias_slope;
         }
         now.depth_clamp = g.dynamic_depth_clamp && d.depth_clamp ? VK_TRUE : VK_FALSE;
+        // Effects shading Half: the effects' billboards - blended patch draws, one control point each, which the
+        // game expands by tessellation into quads (smoke, dust, glow, fire, the Abhorrent Beast's bursts), the
+        // same test as TAA's particle mask - shaded once a 2x2 block, with depth writes off. Their pixel shaders
+        // were most of the GPU time those effects add (7f03e945+71c96598: 1 to 10 screens of pixels a frame).
+        if (g.vrs && host_settings_ref().effects_half && in.prim == 9 && (in.blend[0] & (1u << 30)) && !d.depth_write) {
+            // The pipeline's first such draw reads its pixel shader and names it: a run part leaves that to the
+            // command processor, as it does the pipeline's profile name.
+            if ((bind_pl->ps_depth < 0 || !bind_pl->logged_half) && run_part_stop(kRunStopRare)) return false;
+            if (g.vrs_depth_writes || !ps_writes_depth(*bind_pl)) now.shading_rate = 1;
+            static std::atomic<int> logs{0};
+            if (!bind_pl->logged_half) {
+                bind_pl->logged_half = true;
+                if (logs.fetch_add(1, std::memory_order_relaxed) < 16)
+                    host_log("render: Effects shading Half: pipeline %s at a %s shading rate", bind_pl->name.c_str(),
+                             now.shading_rate ? "2x2" : "1x1 (its pixel shader writes depth)");
+            }
+        }
         if (!rs.library_set || std::memcmp(&rs.library, &now, sizeof(now)) != 0) {
             cmds.library_state(now, g.has_depth_bounds);
             rs.library = now;

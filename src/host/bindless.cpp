@@ -93,23 +93,22 @@ void write_sampler(std::uint32_t slot, VkSampler sampler) {
 
 }  // namespace
 
-// On by default (BBHOST_BINDLESS=0: a set per draw, as before; =1: on even with Native+ HDR) - but for Native+ HDR,
-// whose replacements of the composite and the chain's passes are built for the stage's own bindings
-// (nativeplus.cpp refuses them bindless), and on a device without descriptor indexing (gpu.cpp falls back). A draw
-// then names its views' and samplers' slots instead of building, hashing and looking up a set of its own: at Central
-// Yharnam uncapped on a Radeon 8060S, 119.5 / 117.8 / 118.1 fps against 106.5 / 110.8 / 114.4 (alternating runs,
-// the command processor the limit), its every run above the per-draw sets' best.
+// Off by default since v0.2.38's release (BBHOST_BINDLESS=1 turns it on, even with Native+ HDR, whose replacements
+// of the composite and the chain's passes are built for the stage's own bindings - nativeplus.cpp refuses them
+// bindless; a device without descriptor indexing falls back in gpu.cpp). Bindless, a draw names its views' and
+// samplers' slots instead of building, hashing and looking up a set of its own: at Central Yharnam uncapped on a
+// Radeon 8060S, 119.5 / 117.8 / 118.1 fps against 106.5 / 110.8 / 114.4 (alternating runs, the command processor the
+// limit). But it refuses the draw pool (list_config_ok_locked, run_config_refused), so on a discrete GPU, where the
+// pool takes draws, the recording thread recorded every draw itself: 14-44% slower at 1080p on an RTX 3070 Ti Laptop
+// and an RTX 4070 (2026-12-19), and no GPU time saved on NVIDIA. With it and the arena off, level with v0.2.37.
 bool bindless_wanted() {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_BINDLESS");
-        if (e && e[0] == '0') return false;
-        if (e && e[0] == '1') return true;
-        if (nativeplus::wanted()) {
-            host_log("gpu: bindless descriptors off - Native+ HDR is on, and its passes are built for a set per draw "
-                     "(BBHOST_BINDLESS=1: bindless all the same, without Native+'s passes)");
-            return false;
+        if (e && e[0] == '1') {
+            if (nativeplus::wanted()) host_log("gpu: bindless descriptors on (BBHOST_BINDLESS=1) with Native+ HDR: its passes stay the game's");
+            return true;
         }
-        return true;
+        return false;
     }();
     return on;
 }

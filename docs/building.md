@@ -132,6 +132,18 @@ build until it has been run there. It is linked at a
 fixed base (`0x600000000`) because the game's memory windows are reserved at
 fixed addresses before anything else runs.
 
+Thread-local storage is native unless the sysroot's libstdc++ was built with
+emulated TLS (Ubuntu's mingw-w64 GCC: its `thread_local`s are `__emutls_v.*`
+symbols). The toolchain file looks for those symbols in that `libstdc++.a`
+and adds `-femulated-tls` only when it finds them; the configure log says
+which (`mingw-toolchain: emulated TLS ON|OFF`), and `-DMINGW_EMULATED_TLS=ON`
+or `OFF` decides it by hand. Emulated TLS turns every `thread_local` access
+into a call to `__emutls_get_address`. With the flag on for every build
+(December 2026), the release exe had 2,857 such calls, recording a draw took
+65-81% longer, and an RTX 3070 Ti Laptop ran 16-30% fewer frames a second.
+`nm bbhost.debug.exe | grep -c __emutls_get_address` should be 0 for a
+release built in the Arch container.
+
 `tools/win_syntax_check.sh <file>` checks one source file for the Windows
 target while editing; `tools/win_tests.sh` builds and runs the low-level host
 tests (calling-convention thunks, TLS, `setjmp`/`longjmp`, `va_list`) under

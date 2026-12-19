@@ -64,9 +64,12 @@ Arena g_mode = Arena::kOff;  // tests/gxvk_arena_test.cpp sets it (arena_test_re
 #else
 const Arena g_mode = [] {
     const char* e = std::getenv("BBHOST_GXVK_ARENA");
-    if (!e || !*e) return Arena::kInPlace;  // the default since v0.2.38
+    // Off by default (=1 binds in place): in place it refuses the draw pool (render.cpp run_config_refused,
+    // list_config_ok_locked) and, on a discrete GPU, has the GPU read the heap from host memory over PCIe - 1.0-1.45 ms
+    // of GPU a frame on an RTX 3070 Ti Laptop; with bindless also on, 14-44% slower at 1080p on NVIDIA (2026-12-19).
+    if (!e || !*e) return Arena::kOff;
     if (std::strcmp(e, "compare") == 0) return Arena::kCompare;
-    return e[0] == '0' ? Arena::kOff : Arena::kInPlace;  // (2 is gone: arena_region says so)
+    return e[0] == '1' ? Arena::kInPlace : Arena::kOff;  // (2 is gone: arena_region says so)
 }();
 #endif
 

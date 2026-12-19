@@ -29,8 +29,40 @@ else()
 endif()
 set(MINGW_CXX_INCLUDES
   "-isystem ${MINGW_CXX_INCLUDE_ROOT} -isystem ${MINGW_CXX_INCLUDE_ROOT}/${MINGW_TRIPLE}")
+# -femulated-tls only where the sysroot's libstdc++ was built with emulated
+# TLS (Ubuntu's mingw-w64 GCC: its thread_locals are __emutls_v.* symbols, which
+# code built against its headers must reference the same way). Elsewhere (Arch's
+# mingw-w64-gcc, the release container) it is native TLS, and the flag only costs:
+# every thread_local access becomes a call to __emutls_get_address - 2,857 call
+# sites in the release exe, a draw's recording 65-81% longer and 16-30% fewer
+# frames a second on an RTX 3070 Ti Laptop (2026-12-19). -DMINGW_EMULATED_TLS=ON
+# or OFF decides it by hand.
+# The scan is remembered in the environment: CMake reads this file again for
+# each of its test compiles, in the same process.
+if(DEFINED MINGW_EMULATED_TLS)
+  set(MINGW_TLS_EMULATED ${MINGW_EMULATED_TLS})
+elseif(DEFINED ENV{BBHOST_MINGW_TLS_SCANNED})
+  set(MINGW_TLS_EMULATED $ENV{BBHOST_MINGW_TLS_SCANNED})
+else()
+  set(MINGW_TLS_EMULATED OFF)
+  foreach(lib "${MINGW_GCC_DIR}/libstdc++.a" "${MINGW_SYSROOT}/lib/libstdc++.a")
+    if(EXISTS "${lib}")
+      file(STRINGS "${lib}" MINGW_EMUTLS_SYMBOL LIMIT_COUNT 1 REGEX "__emutls_v\._Z")
+      if(MINGW_EMUTLS_SYMBOL)
+        set(MINGW_TLS_EMULATED ON)
+      endif()
+      break()
+    endif()
+  endforeach()
+  set(ENV{BBHOST_MINGW_TLS_SCANNED} ${MINGW_TLS_EMULATED})
+  message(STATUS "mingw-toolchain: emulated TLS ${MINGW_TLS_EMULATED} (the sysroot's libstdc++; -DMINGW_EMULATED_TLS=ON|OFF decides it)")
+endif()
+set(MINGW_TLS_FLAG "")
+if(MINGW_TLS_EMULATED)
+  set(MINGW_TLS_FLAG " -femulated-tls")
+endif()
 # -Wno-invalid-constexpr: a libstdc++ header artifact under Clang.
-set(CMAKE_CXX_FLAGS_INIT "${MINGW_CXX_INCLUDES} -Wno-invalid-constexpr -femulated-tls")
+set(CMAKE_CXX_FLAGS_INIT "${MINGW_CXX_INCLUDES} -Wno-invalid-constexpr${MINGW_TLS_FLAG}")
 set(CMAKE_EXE_LINKER_FLAGS_INIT
   "-fuse-ld=lld -L${MINGW_GCC_DIR} -static -static-libstdc++ -static-libgcc")
 set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld -L${MINGW_GCC_DIR} -static-libstdc++ -static-libgcc")
