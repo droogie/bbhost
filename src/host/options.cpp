@@ -233,11 +233,15 @@ Setting g_set[kSettingCount] = {
      "rate.", false},
     // The third-party overlays' Vulkan layers (host/overlay_layers.h), read as
     // the first Vulkan instance is made.
-    {"overlays", "Overlays", {"Auto", "All", "None"}, 0,
-     "Requires a restart. Overlay and capture tools (RivaTuner, OBS, CapFrameX, ReShade, Steam's overlay) put a layer into "
-     "every Vulkan game, which costs frame rate even when the tool is closed. Auto lets a tool's layer in only while the "
-     "tool is running (ReShade: with a ReShade.ini beside bbhost.exe; Steam's overlay: started from Steam). All lets "
-     "every layer in. None keeps them all out.",
+    // None by default since 2026-12-18 (Kyo: OBS's graphics-hook64.dll, RivaTuner's
+    // and CapFrameX's hooks crashed players' games): no third-party layer, and the
+    // hooks that come in by injection kept inert (host/foreign_hooks.h).
+    {"overlays", "Overlays", {"Auto", "All", "None"}, 2,
+     "Requires a restart. Overlay and capture tools (OBS, RivaTuner, CapFrameX, the Discord and Steam overlays, ReShade) "
+     "hook into games, and their hooks can freeze or crash this one. None (the default) keeps them all out: no overlay "
+     "layer, and a hook another program puts into bbhost does nothing - use OBS's Window or Display Capture. Auto lets a "
+     "tool's layer in only while the tool is running (ReShade: with a ReShade.ini beside bbhost.exe; Steam's overlay: "
+     "started from Steam). All lets every layer in.",
      true},
     // Variable (host/settings.h vrr): V-Sync on a display that refreshes when
     // a frame arrives. Read every frame by frame generation's pace
@@ -1499,8 +1503,10 @@ void apply(int id) {
 // button, its default until then, gives it to Camera Zoom Reset. 7: Window
 // mode's Borderless and an exclusive Fullscreen; an older file's Fullscreen
 // was the borderless one. 8: Mouse sensitivity from 0.005 to 0.4 degrees a
-// count; an older file saved Dark Souls III's scale, 0.1 to 0.4.
-constexpr int kOptionsVersion = 8;
+// count; an older file saved Dark Souls III's scale, 0.1 to 0.4. 9: Overlays'
+// default None (2026-12-18); an older file's Auto, the default it was saved
+// under, reads as None.
+constexpr int kOptionsVersion = 9;
 
 void save() {
     if (!g_dirty) {
@@ -1948,6 +1954,14 @@ void host_options_load() {
                          g_set[kMouseSens].index);
             }
             g_dirty = true;
+        }
+        // Before version 9 Overlays' default was Auto, and every save wrote it: an
+        // older file's Auto reads as today's default, None (the overlays' hooks
+        // crashed players' games, Kyo 2026-12-18). All stays All.
+        if (file_version < 9 && g_set[kOverlays].index == 0) {
+            g_set[kOverlays].index = 2;
+            g_dirty = true;
+            host_log("options: Overlays Auto from an older file reads as None, the default since 2026-12-18");
         }
         // Before version 7 Window mode's Fullscreen was borderless: it is
         // Borderless now, and Fullscreen the exclusive mode.

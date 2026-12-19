@@ -10,6 +10,17 @@
 // is lost, which such a hook can cause.
 std::string host_foreign_hooks();
 
+// Overlays: None (host/overlay_layers.h) also keeps the hooks that come in by
+// injection rather than as a layer (Kyo, 2026-12-18: OBS's graphics-hook64.dll,
+// RivaTuner's and the rest crashed players' games): Windows' extension points -
+// global window hooks, AppInit DLLs - are turned off for the process, and a known
+// hook DLL loaded anyway (another program's CreateRemoteThread) has its entry
+// point answered before it runs, so it starts no thread and patches nothing.
+// Steam's overlay is left be (its DLL carries Steam Input) and ReShade (put in by
+// the player on purpose). Call once the Overlays setting is read, as early as can
+// be; a second call does nothing. Windows only.
+void host_foreign_hooks_guard(bool on);
+
 // True when OBS's game capture is among them: the device-loss message names
 // its own switch (DISABLE_VULKAN_OBS_CAPTURE=1).
 bool host_foreign_hooks_obs();

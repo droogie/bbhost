@@ -1386,6 +1386,7 @@ int main(int argc, char** argv) {
     // and they seed from bbhost.toml, so a run with no options file behaves
     // exactly as it did.
     host_options_load();
+    host_foreign_hooks_guard(host_opt_index("overlays") == 2);  // Overlays: None (host/foreign_hooks.h)
     config_set_skip_intro(host_settings().skip_logos);
     // The PC enhancements are read the same way, once: each installs (or its
     // patch applies) while the guest is prepared, so a change waits for the
