@@ -817,9 +817,9 @@ on the live save), 182.4 and 177.4 off against 182.0 and 184.5, and 200.9 on.
   memory. A smaller integrated GPU keeps today's path.
 - `BBHOST_RUN_COMMIT_ARENA=1` (a test; `BBHOST_RUN_COMMIT_ARENA_AB=<seconds>`
   turns it on and off by turns in one run, each turn logged): the run commit
-  where GX's upload heap is bound in place (`BBHOST_GXVK_ARENA`, the default
-  since v0.2.38), which refuses it otherwise - so by default there the command
-  processor commits every draw in order and `bb-run0..2` sleep. With the
+  where GX's upload heap is bound in place (`BBHOST_GXVK_ARENA=1`, off by
+  default since 2026-12-19), which refuses it otherwise - so with the arena on
+  the command processor commits every draw in order and `bb-run0..2` sleep. With the
   switch the heap's import is found before the fork (`heap_prime_locked`) and
   a part only reads it, and a list-mode draw, committed without the
   renderer's lock, takes today's path for the heap (`arena_here`). It is

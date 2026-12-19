@@ -576,6 +576,16 @@ struct Gpu {
     // turns it off): pre-rasterization libraries leave it to the draw.
     bool dynamic_depth_clamp = false;
     PFN_vkCmdSetDepthClampEnableEXT cmd_set_depth_clamp_enable = nullptr;
+    // VK_KHR_fragment_shading_rate's pipeline rate, dynamic in the
+    // pre-rasterization and fragment libraries (BBHOST_VRS=0 turns it off):
+    // Effects shading Half draws the effects' billboards at 2x2
+    // (DrawLibraryState::shading_rate). `vrs_depth_writes`: the driver takes a
+    // coarse rate with a shader that writes depth or stencil
+    // (fragmentShadingRateWithShaderDepthStencilWrites); `vrs_sample_mask`:
+    // with one that reads or writes the sample mask
+    // (fragmentShadingRateWithShaderSampleMask).
+    bool vrs = false, vrs_depth_writes = false, vrs_sample_mask = false;
+    PFN_vkCmdSetFragmentShadingRateKHR cmd_set_shading_rate = nullptr;
     // VK_EXT_depth_clip_control (BBHOST_GL_CLIP_SPACE=0 turns it off): a draw
     // in GL's clip space (PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF clear) clips z
     // at -w as the PS4 does, not at 0 (GfxFixedState::gl_clip_space).
@@ -3119,6 +3129,7 @@ struct DrawLibraryState {
     // values, which are 0 for a state without one.
     float bias_constant = 0.0f, bias_clamp = 0.0f, bias_slope = 0.0f;
     VkBool32 depth_clamp = 0;  // under g.dynamic_depth_clamp
+    std::uint32_t shading_rate = 0;  // under g.vrs: 0 one shade a pixel, 1 one a 2x2 block (Effects shading Half)
 };
 struct DrawCall {
     enum Kind { kDirect, kIndexed, kIndirect, kIndexedIndirect } kind = kDirect;

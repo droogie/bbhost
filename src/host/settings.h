@@ -40,6 +40,12 @@ struct HostSettings {
     // or "fps" (core/config.h's config_effect_timing), read once as the game
     // starts; null until the options are loaded.
     const char* effect_timing = nullptr;
+    // Frame timing: Fixed timestep (engine/frame_rate.cpp each_frame) - every
+    // frame moves the game 1/frame_cap s, so a missed frame is slow motion.
+    bool fixed_timestep = false;
+    // Effects shading: Half - the effects' billboards at a 2x2 shading rate
+    // (render.cpp, VK_KHR_fragment_shading_rate where the GPU has it).
+    bool effects_half = false;
     bool fps_counter = false;
     bool memory_counter = false;  // video memory and shared GPU memory, under the FPS counter (host/window.cpp)
     bool perf_overlay = false;    // the bottleneck meter's verdict under them (host/window.cpp, host/perf_meter.h)

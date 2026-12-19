@@ -1,6 +1,7 @@
 #include "guest_abi.h"
 #include "core/profile.h"
 #include "engine/frame_rate.h"
+#include "engine/frame_timing.h"
 #include "engine/frame_rate_step.h"
 #include "engine/fg_pace.h"
 #include "engine/steady_pace.h"
@@ -1852,10 +1853,18 @@ float fg_cap_target() {
 // generation (fg_pace holds those), and where the display shows a frame when
 // it comes - V-Sync off or Variable, or a display seen to refresh so: with
 // V-Sync on a fixed refresh the display's own grid shows the frames.
-// BBHOST_STEADY_PACE=0: the cap as it is. BBHOST_STEADY_HEADROOM=<percent>,
-// BBHOST_STEADY_LAG=<percent of an interval> tune it.
+// Off by default since v0.2.39 (BBHOST_STEADY_PACE=1 turns it on): on a
+// recording-bound desktop with V-Sync off or a variable refresh rate - where
+// it applies, and the command processor holds the frame - the pace stepped
+// down each time the limiter's wait halved and cost 15-22% of the frame rate:
+// an RTX 4070 on two Xeon Gold 6230, 1080p, V-Sync off, a 960 cap, 134.5 /
+// 128.0 / 122.4 fps at Old Yharnam, Central Yharnam and the Nightmare of
+// Mensis against 174.8 / 151.9 / 150.0 without it (2026-12-19; the recorder
+// not resting under it, BBHOST_STEADY_RECORDER_REST=0, did not change that).
+// BBHOST_STEADY_HEADROOM=<percent>, BBHOST_STEADY_LAG=<percent of an
+// interval> tune it.
 struct Steady {
-    bool on = true;
+    bool on = false;
     steady_pace::Tuning tune;
     steady_pace::Pace pace;
     std::uint64_t slows = 0, probes = 0, sets = 0;  // for the log
@@ -1863,7 +1872,7 @@ struct Steady {
 Steady g_steady = [] {
     Steady s;
     const char* e = std::getenv("BBHOST_STEADY_PACE");
-    s.on = !(e && e[0] == '0');
+    s.on = e && e[0] == '1';
     if (const char* h = std::getenv("BBHOST_STEADY_HEADROOM"); h && *h) s.tune.headroom = 1.0 + std::clamp(std::atof(h), 0.0, 50.0) / 100.0;
     if (const char* h = std::getenv("BBHOST_STEADY_LAG"); h && *h) s.tune.lag_rise = std::clamp(std::atof(h), 1.0, 400.0) / 100.0;
     return s;
@@ -2022,8 +2031,29 @@ void each_frame(const SprjFlipper* f) {
     const int game_fps = g_game_fps.load(std::memory_order_relaxed);
     const float longest = game_fps > 0 && game_fps < 30 ? 1.0f / static_cast<float>(game_fps) : kThirtieth;
     const auto scaled = [scale, longest](float s) { return scale == 1.0f ? s : std::min(s * scale, longest); };
-    const float measured = g_test_step > 0.0f ? g_test_step : f->measured_frame_seconds;
-    const float step = scaled(std::min(std::max(measured, g_test_step > 0.0f ? g_test_step : f->target_frame_seconds), longest));
+    // Frame timing's Fixed timestep (host/settings.h fixed_timestep): every
+    // frame one frame of the frame rate, whatever it took - what
+    // BBHOST_TEST_STEP_FPS does for a test, at the rate chosen. A missed frame
+    // is slow motion, not a skip. Display-Limited (frame_cap 0) has no rate of
+    // its own to hold, and while another player is in this world every game
+    // in the session keeps the same speed: the frame's time, as Delta time
+    // (engine/frame_timing.h has the rule).
+    frame_timing::Inputs timing;
+    timing.fixed = host_settings_ref().fixed_timestep;
+    if (timing.fixed) {  // (the world's players read only with it on)
+        timing.frame_cap = host_settings_ref().frame_cap;
+        timing.game_fps = game_fps;
+        timing.others = host_world_others();
+        static unsigned logged_others = 0;
+        if ((timing.others > 0) != (logged_others > 0)) {
+            host_log("frame rate: Fixed timestep %s", timing.others ? "keeps real time: another player is in this world"
+                                                                   : "steps by the frame rate again: no other player in this world");
+        }
+        logged_others = timing.others;
+    }
+    const float fixed = g_test_step > 0.0f ? g_test_step : frame_timing::fixed_step(timing);
+    const float measured = fixed > 0.0f ? fixed : f->measured_frame_seconds;
+    const float step = scaled(std::min(std::max(measured, fixed > 0.0f ? fixed : f->target_frame_seconds), longest));
     if (step > 0.0f) {  // also NaN: the cave keeps the last step
         // The frame clock (engine/frame_clock.h): with BBHOST_FRAME_CLOCK=1, or
         // for what counts game time by default (frame_clock::publishing).
@@ -2068,7 +2098,7 @@ void each_frame(const SprjFlipper* f) {
     // would hold them at 1/N.
     const float floor_s = std::max(f->target_frame_seconds, 1.0f / static_cast<float>(g_game_fps));
     const float dt = frame_clock::on()  ? std::max(step, kShortestFrame)
-                     : g_test_step > 0.0f ? scaled(g_test_step)
+                     : fixed > 0.0f       ? scaled(fixed)
                                           : scaled(std::min(std::max(f->measured_frame_seconds, floor_s), longest));
     if (!(dt > 0.0f)) return;  // also NaN
     frame_rate_step::g_frame_seconds.store(dt, std::memory_order_relaxed);

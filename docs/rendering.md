@@ -564,12 +564,13 @@ the default, and nothing waits on DXC:
   list's pipelines counted in it and on a line of their own), failures by
   reason and the HLSL counts show as it runs, and it ends when every job has;
   Cancel keeps what is done; the window stays live and Play waits for it.
-  It runs twice, once per descriptor mode, since their translations and
-  pipelines differ (the caches hold both, keyed apart): bindless, the default,
-  and a set per draw, which a start with Native+ HDR on plays in
-  (`src/host/bindless.cpp`). The mode these settings play in goes first, so a
-  Cancel during the second leaves it whole; `BBHOST_BINDLESS` set holds the
-  compile to that one mode.
+  It runs once, in the descriptor mode the game plays in: a set per draw, or
+  bindless under `BBHOST_BINDLESS=1` (`src/host/bindless.cpp`), whose
+  translations and pipelines differ. Bindless was the default and the compile
+  ran twice, once per mode, until bindless was turned off by default
+  (2026-12-19); the translation cache could not hold both modes (about 230 and
+  245 MiB of its 256 for three places), so a start in the other mode
+  recompiled about 3,200 DXC modules behind the game.
   When the caches are missing, or were made by another bbhost's translator or
   for another GPU or driver, the window recommends it - on the Shaders tab and
   in a line on the main tab, each with its button and the time it is likely
@@ -1184,8 +1185,8 @@ hands a range out again only after an end-of-pipe label behind the work that
 used it has landed, and a label lands only once the host's submission has
 completed, so a renamed copy holds what its draws read until the GPU has
 done with them: in the census, 70% of constant-buffer bindings and 10% of
-vertex records lie in the heap. `BBHOST_GXVK_ARENA=1` (the default since
-v0.2.38; `=0` for today's path) binds those where they
+vertex records lie in the heap. `BBHOST_GXVK_ARENA=1` (off by default: it
+was the default in v0.2.38's previews) binds those where they
 are, in the heap's import - a vertex record as far as its draw reads -
 without the snapshot copy or the lookups. Every run it is used
 proves the rule again: each hand-out is a record, each binding stamps the
@@ -1202,6 +1203,14 @@ which can come before bbhost has counted the labels in memory, and counted
 after, such a reuse read as early in one of four runs at Old Yharnam.
 `BBHOST_GXVK_ARENA=compare` keeps today's path
 and checks every binding of the heap as in place would bind it.
+It is off by default because on a discrete GPU it costs more than it saves:
+the GPU reads the heap from host memory over PCIe (1.0-1.45 ms of GPU time a
+frame on an RTX 3070 Ti Laptop), and in place it refuses the draw pool, so the
+recording thread records every draw itself. With bindless descriptors also on
+(`BBHOST_BINDLESS=1`, likewise off by default), the preview builds ran 14-44%
+slower than v0.2.37 at 1080p on an RTX 3070 Ti Laptop and an RTX 4070;
+with both off, within 2% (2026-12-19). On an integrated GPU the two did
+save recording time.
 Moving the heap into video memory the CPU writes was tried and dropped
 (`BBHOST_GXVK_ARENA=2`, removed): GX's device is made before bbhost's, so its
 pool was given a host mapping of bbhost's, whose bytes were copied into video

@@ -107,8 +107,10 @@ enum SettingId {
     kFrameCap,
     kFrameCapCustom,
     kFrameCapCustomFps,
+    kFrameTiming,
     kFrameClock,
     kEffectTiming,
+    kEffectsShading,
     kFpsCounter,
     kMemoryCounter,
     kPerfOverlay,
@@ -290,6 +292,19 @@ Setting g_set[kSettingCount] = {
     // game's own System menu, the Steam Deck row) unticks it.
     {"frame_cap_custom", "Custom limit", {"Off", "On"}, 0, kHostFrameRateCustomNote, true},
     {"frame_cap_custom_fps", "Custom frame rate", signed_steps(kCustomFpsMin, 960, "", false), 60 - kCustomFpsMin, kHostFrameRateCustomNote, true},
+    // How the game's time moves on a frame that misses the frame rate
+    // (engine/frame_rate.cpp each_frame): Delta time (the default) moves it by
+    // the frame's own length, so the game keeps real time and a slow frame
+    // skips ahead; Fixed timestep moves it one frame of the frame rate
+    // whatever the frame took, so a slow frame plays in slow motion instead.
+    // Read every frame: changes at once.
+    {"frame_timing", "Frame timing", {"Delta time", "Fixed timestep"}, 0,
+     "Delta time (the default): the game keeps real time; a frame that misses your frame rate skips ahead by what it lost. "
+     "Fixed timestep: every frame moves the game one frame of your frame rate, so when the PC cannot hold it, the game slows "
+     "down instead of skipping - smoother motion on older hardware, at the cost of slow motion during heavy moments. "
+     "At 60 or below the game also keeps to your display's refresh rate, so keep Frame rate at or under it. "
+     "Uncapped (Display-Limited) runs Delta time. With other players in your world the game keeps real time. Changes at once.",
+     false},
     // The frame clock (engine/frame_clock.h), experimental and off by default:
     // what the frame rate otherwise sets once for the rate chosen at start
     // follows each frame's own length. Read once as the game starts
@@ -305,6 +320,15 @@ Setting g_set[kSettingCount] = {
     // Written to the file only once chosen (save).
     {"effect_timing", "Effect timing", {kHostEffectTimingLabels[0], kHostEffectTimingLabels[1], kHostEffectTimingLabels[2]},
      effect_timing_index(kEffectTimingDefault), kHostEffectTimingNote, false},
+    // The effects' billboards (blended patch draws the game expands by
+    // tessellation: smoke, dust, glow, fire) shaded once per 2x2 pixels where
+    // the GPU offers variable-rate shading (VK_KHR_fragment_shading_rate):
+    // render.cpp, the draw's library state. Read every draw: changes at once.
+    {"effects_shading", "Effects shading", {"Full", "Half"}, 0,
+     "Half shades the effects' smoke, dust, glow and fire once for each 2x2 block of pixels instead of every pixel - about a "
+     "quarter of their cost, which is most of what heavy effects (boss attacks) add on older GPUs - with their edges still "
+     "sharp. Needs variable-rate shading support in the GPU and its driver; elsewhere it stays Full. Changes at once.",
+     false},
     // The game's frames a second, counted as they start (host/window.cpp,
     // host_fps_frame_start), with how busy the GPU is beside it.
     {"fps_counter", "FPS counter", {"Off", "On"}, 0,
@@ -834,8 +858,10 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kVsync},
     {Row::Option, nullptr, kResolution},
     {Row::Option, nullptr, kFrameCap},
+    {Row::Option, nullptr, kFrameTiming},
     {Row::Option, nullptr, kFrameClock},
     {Row::Option, nullptr, kEffectTiming},
+    {Row::Option, nullptr, kEffectsShading},
 #if defined(_WIN32)
     {Row::Option, nullptr, kFrameGeneration},  // AMD's frame generation, Windows' alone: no row elsewhere
 #endif
@@ -1606,6 +1632,8 @@ void rebuild_settings() {
     h.frame_cap = frame_rate_now();
     h.frame_clock = on_of(kFrameClock);
     h.effect_timing = kEffectTimingValues[std::clamp(index_of(kEffectTiming), 0, kEffectTimingCount - 1)];
+    h.fixed_timestep = index_of(kFrameTiming) == 1;
+    h.effects_half = index_of(kEffectsShading) == 1;
     h.fps_counter = on_of(kFpsCounter);
     h.memory_counter = on_of(kMemoryCounter);
     h.perf_overlay = on_of(kPerfOverlay);

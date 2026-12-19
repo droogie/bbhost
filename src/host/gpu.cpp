@@ -4481,6 +4481,23 @@ bool init_locked() {
             const char* e = std::getenv("BBHOST_DYNAMIC_DEPTH_CLAMP");
             g.dynamic_depth_clamp = q3.extendedDynamicState3DepthClampEnable && !(e && e[0] == '0');
         }
+        // Variable-rate shading for Effects shading Half: the pipeline rate
+        // alone (no attachment, no primitive rate), set per draw. Only with
+        // pipeline libraries, whose per-draw state carries it.
+        if (g.has_gpl && has("VK_KHR_fragment_shading_rate")) {
+            VkPhysicalDeviceFragmentShadingRateFeaturesKHR qr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+            VkPhysicalDeviceFeatures2 qf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            qf.pNext = &qr;
+            vkGetPhysicalDeviceFeatures2(g.phys, &qf);
+            VkPhysicalDeviceFragmentShadingRatePropertiesKHR pr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR};
+            VkPhysicalDeviceProperties2 qp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            qp.pNext = &pr;
+            vkGetPhysicalDeviceProperties2(g.phys, &qp);
+            const char* e = std::getenv("BBHOST_VRS");
+            g.vrs = qr.pipelineFragmentShadingRate && !(e && e[0] == '0');
+            g.vrs_depth_writes = pr.fragmentShadingRateWithShaderDepthStencilWrites == VK_TRUE;
+            g.vrs_sample_mask = pr.fragmentShadingRateWithShaderSampleMask == VK_TRUE;
+        }
         // GL's clip space (PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF clear: z clipped at
         // -w, not 0 - the point lights' cube shadows' casters): VK_EXT_depth_clip_control's
         // [-1, 1]. Without it those draws lost everything in the near part of
@@ -4631,6 +4648,7 @@ bool init_locked() {
         dext.push_back("VK_EXT_graphics_pipeline_library");
     }
     if (g.dynamic_depth_clamp) dext.push_back("VK_EXT_extended_dynamic_state3");
+    if (g.vrs) dext.push_back("VK_KHR_fragment_shading_rate");
     if (g.has_depth_clip_control) dext.push_back("VK_EXT_depth_clip_control");
     if (g.compute_derivatives) dext.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
     if (g_want_present && has_swapchain) {
@@ -4705,6 +4723,12 @@ bool init_locked() {
     if (g.dynamic_depth_clamp) {
         feds3.pNext = f13.pNext;
         f13.pNext = &feds3;
+    }
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR fvrs{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    fvrs.pipelineFragmentShadingRate = VK_TRUE;
+    if (g.vrs) {
+        fvrs.pNext = f13.pNext;
+        f13.pNext = &fvrs;
     }
     VkPhysicalDeviceDepthClipControlFeaturesEXT fdcc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
     fdcc.depthClipControl = VK_TRUE;
@@ -5118,6 +5142,14 @@ bool init_locked() {
         if (!g.cmd_set_depth_clamp_enable) g.dynamic_depth_clamp = false;
         host_log("gpu: depth clamp %s", g.dynamic_depth_clamp ? "dynamic (VK_EXT_extended_dynamic_state3)" : "in the pipeline");
     }
+    if (g.device && g.vrs) {
+        g.cmd_set_shading_rate =
+            reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(vkGetDeviceProcAddr(g.device, "vkCmdSetFragmentShadingRateKHR"));
+        if (!g.cmd_set_shading_rate) g.vrs = false;
+    }
+    host_log("gpu: variable-rate shading %s (Effects shading Half%s%s)", g.vrs ? "on, the pipeline rate per draw" : "not offered",
+             g.vrs ? (g.vrs_depth_writes ? "; with depth-writing shaders too" : "; never with a depth-writing shader") : " runs Full",
+             g.vrs ? (g.vrs_sample_mask ? ", and with the sample mask" : ", never with the sample mask") : "");
     if (g.device == VK_NULL_HANDLE) {
         host_log("gpu: device creation failed (needs Vulkan 1.3 dynamic rendering, bufferDeviceAddress, shaderInt64, geometry shaders, host memory import)");
         return false;
@@ -7500,6 +7532,7 @@ void device_lost_locked(const char* where, bool declared) {
     }
     g.pending_writes.clear();
     if (g_device_lost.exchange(true)) return;
+    host_log_force_on();  // a lost device is reported with Tooling and logging off too, as a crash is
     const unsigned long long flip = static_cast<unsigned long long>(hle_video_flip_count());
     if (declared) {
         host_log("gpu: the device is taken for lost (%s, flip %llu): the driver reports no loss, but the GPU never finished "
