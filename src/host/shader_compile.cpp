@@ -5,6 +5,7 @@
 #include "hle/fs.h"
 #include "host/gpu.h"
 #include "host/options.h"
+#include "host/shader_cache_files.h"
 #include "host/translation_cache.h"
 #include "log.h"
 #include "translator_fingerprint.h"
@@ -347,7 +348,8 @@ ShaderCacheState shader_cache_state(const std::string& data, const std::vector<s
         std::ifstream in(d / "shader-cache-build.txt");
         std::getline(in, s.cache_translator);
     }
-    s.translation_bytes = size_of(d / "translation-cache.bin");
+    // (one file per descriptor mode: host/shader_cache_files.h)
+    s.translation_bytes = size_of(d / shader_cache_files::kTranslationSets) + size_of(d / shader_cache_files::kTranslationBindless);
     s.pipeline_bytes = size_of(d / "vulkan-pipeline-cache.bin");
     s.stage_manifest_bytes = size_of(d / "stage-manifest.bin");
     s.pipeline_manifest_bytes = size_of(d / "pipeline-manifest.bin");

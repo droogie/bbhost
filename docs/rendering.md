@@ -660,9 +660,12 @@ the default, and nothing waits on DXC:
   bindless under `BBHOST_BINDLESS=1` (`src/host/bindless.cpp`), whose
   translations and pipelines differ. Bindless was the default and the compile
   ran twice, once per mode, until bindless was turned off by default
-  (2026-12-19); the translation cache could not hold both modes (about 230 and
+  (2026-12-19); one translation cache could not hold both modes (about 230 and
   245 MiB of its 256 for three places), so a start in the other mode
-  recompiled about 3,200 DXC modules behind the game.
+  recompiled about 3,200 DXC modules behind the game. Each mode now keeps a
+  file of its own (`translation-cache.bin` for a set per draw,
+  `translation-cache-bindless.bin`: `src/host/shader_cache_files.h`), and a
+  start loads only its own mode's.
   When the caches are missing, or were made by another bbhost's translator or
   for another GPU or driver, the window recommends it - on the Shaders tab and
   in a line on the main tab, each with its button and the time it is likely

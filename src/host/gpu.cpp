@@ -30,6 +30,7 @@
 #include "host/shader_patch.h"
 #include "host/shaders/gpu_stall.spv.h"
 #include "host/shader_bundles.h"
+#include "host/shader_cache_files.h"
 #include "host/shader_overrides.h"
 #include "host/translation_cache.h"
 #include "host/twin_filter.h"
@@ -3395,12 +3396,15 @@ std::string pipeline_manifest_path() {
     return path.substr(0, path.rfind('/') + 1) + "pipeline-manifest.bin";
 }
 
-// <data root>/bbhost/translation-cache.bin (host/translation_cache.h), the same.
-std::string translation_cache_path() {
+// <data root>/bbhost/translation-cache.bin (host/translation_cache.h), the same - one file per descriptor mode
+// (host/shader_cache_files.h): a set per draw's translation-cache.bin, bindless's translation-cache-bindless.bin.
+std::string translation_cache_path_for(bool bindless) {
     std::string path = pipeline_cache_path();
     if (path.empty()) return path;
-    return path.substr(0, path.rfind('/') + 1) + "translation-cache.bin";
+    return path.substr(0, path.rfind('/') + 1) + shader_cache_files::translation(bindless);
 }
+// This start's: its mode decided with the device, before the cache is loaded (init_locked).
+std::string translation_cache_path() { return translation_cache_path_for(g.bindless); }
 
 // The shader caches belong to the translator that made them. A translation is
 // keyed by the program, every option and switch it was translated with and the
@@ -3434,7 +3438,7 @@ static void shader_caches_check_build() {
     } else {
         std::uintmax_t freed = 0;
         int removed = 0;
-        for (const std::string& path : {pipelines, translation_cache_path()}) {
+        for (const std::string& path : {pipelines, translation_cache_path_for(false), translation_cache_path_for(true)}) {
             const std::uintmax_t bytes = std::filesystem::file_size(path, ec);
             if (ec) continue;
             if (std::filesystem::remove(path, ec)) freed += bytes, ++removed;

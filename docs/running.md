@@ -124,8 +124,10 @@ the game writes a save (at most every five minutes) a copy goes to
 `<data>/save-backups/`, and the newest eight are kept. To restore one, quit and
 copy its files over `<data>/saves/SPRJ0005`.
 
-The shader caches in `<data>/bbhost` (`translation-cache.bin`,
-`vulkan-pipeline-cache.bin`) belong to the shader translator that made them,
+The shader caches in `<data>/bbhost` (`translation-cache.bin` and
+`translation-cache-bindless.bin`, one for each of Bindless descriptors' two
+modes - a start reads only its own mode's - and `vulkan-pipeline-cache.bin`)
+belong to the shader translator that made them,
 which `shader-cache-build.txt` names. An update that leaves the translator
 alone keeps them, so it starts as fast as the build before it; one that
 changed the translator throws both away (`gpu: shader caches made by
