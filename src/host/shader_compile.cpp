@@ -4,7 +4,6 @@
 #include "core/config.h"
 #include "hle/fs.h"
 #include "host/gpu.h"
-#include "host/nativeplus.h"
 #include "host/options.h"
 #include "host/translation_cache.h"
 #include "log.h"
@@ -424,20 +423,13 @@ bool ShaderCompileJob::start(const std::string& data, std::string& error) {
         run_ = id;
     }
     record_ = data_dir(data) + "/shader-compile.txt";
-    // Both descriptor modes (render: bindless by default, a set per draw under Native+ HDR - gpu: bindless_wanted):
-    // their translations and pipelines differ, and a player who turns HDR on later starts in the other. The mode
-    // these settings play in first, so a cancel after it leaves the one they play compiled.
+    // The descriptor mode the game plays in (gpu: bindless_wanted): a set per draw, unless BBHOST_BINDLESS=1, which
+    // the child inherits. One pass - bindless is a test switch now, and the translation cache cannot hold both modes'
+    // (about 230 and 245 MiB of its 256 for three places).
     passes_.clear();
     label_.clear();
     cancel_asked_ = false;
-    if (const char* e = std::getenv("BBHOST_BINDLESS"); e && (e[0] == '0' || e[0] == '1')) {
-        passes_.push_back("");
-    } else {
-        const bool hdr = nativeplus::wanted();
-        passes_.push_back(hdr ? "--compile-bindless=0" : "--compile-bindless=1");
-        passes_.push_back(hdr ? "--compile-bindless=1" : "--compile-bindless=0");
-        label_ = "1 of 2: ";
-    }
+    passes_.push_back("");
     auto* p = static_cast<SDL_Process*>(host_start_again(("--compile-shaders=" + run_).c_str(), true, error, passes_[0].c_str()));
     if (!p) {
         std::lock_guard<std::mutex> lk(mu_);
