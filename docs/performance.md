@@ -177,14 +177,24 @@ so once, and `main` then includes the barrier.
 
 ## Even frames: the steady pace
 
+Off by default since v0.2.39 (`BBHOST_STEADY_PACE=1` turns it on): on a
+recording-bound desktop with V-Sync off or a variable refresh rate, where it
+applies, it cost 15-22% of the frame rate. With the command processor holding
+the frame, the pace stepped down each time the limiter's wait halved and
+settled well under what the frames made - on an RTX 4070 with two Xeon Gold
+6230 at 1080p, V-Sync off and a 960 cap, 134.5, 128.0 and 122.4 fps at Old
+Yharnam, Central Yharnam and the Nightmare of Mensis against 174.8, 151.9 and
+150.0 without it (2026-12-19); the recorder not resting under the pace
+(`BBHOST_STEADY_RECORDER_REST=0`) did not change that.
+
 A frame rate is only as smooth as its frames are evenly spaced. Where the
 machine does not reach the frame cap (a cap of 960 at 110 fps, say), nothing
 used to pace the game but the command processor's backlog: the game ran ahead
 until the backlog held it, in bursts, and the game's own steps came 8, 10 and
 22 ms apart at a 9 ms average. So above 60 fps, with no frames generated,
-bbhost now holds the frame limiter a little under what the pipeline does and
-follows it as the scene changes (`src/engine/steady_pace.h` has the rule and
-its measurements): the limiter paces the game on an even grid and the
+the steady pace holds the frame limiter a little under what the pipeline does
+and follows it as the scene changes (`src/engine/steady_pace.h` has the rule
+and its measurements): the limiter paces the game on an even grid and the
 presenter shows the frames on it. The log says each pace it takes, as
 `frame rate: the steady pace ... fps`.
 
@@ -212,13 +222,14 @@ every frame rate, not by the frame cap's - with a cap the PC does not reach
 (960 set, 110 made) its drive acted nine times a frame
 (`BBHOST_RAGDOLL_STEP=0`: the cap's).
 
-- `BBHOST_STEADY_PACE=0`: off - the cap alone, as before.
+- `BBHOST_STEADY_PACE=1`: on (off by default since v0.2.39: the cap alone).
 - `BBHOST_STEADY_HEADROOM=<percent>`: how far under the frames' own rate a
   pace starts (2).
 - `BBHOST_STEADY_LAG=<percent>`: how far the pipeline's lag may rise, as a
   share of a frame, before the pace slows (35).
 - `BBHOST_STEADY_TRACE=1`: a `steady:` line for every 32 frames of a held pace.
-- `BBHOST_STEADY_AB=<seconds>` with `BBHOST_PACE_TRACE=1`: the pace on and off
+- `BBHOST_STEADY_AB=<seconds>` with `BBHOST_PACE_TRACE=1` (and
+  `BBHOST_STEADY_PACE=1`): the pace on and off
   by turns, each turn's intervals a `pace:` line of their own - the way to
   compare the two, since two runs differ by more than the pace does.
   `BBHOST_AB_WHAT=recorder_rest` makes the turns the recorder's rest instead,

@@ -1852,10 +1852,18 @@ float fg_cap_target() {
 // generation (fg_pace holds those), and where the display shows a frame when
 // it comes - V-Sync off or Variable, or a display seen to refresh so: with
 // V-Sync on a fixed refresh the display's own grid shows the frames.
-// BBHOST_STEADY_PACE=0: the cap as it is. BBHOST_STEADY_HEADROOM=<percent>,
-// BBHOST_STEADY_LAG=<percent of an interval> tune it.
+// Off by default since v0.2.39 (BBHOST_STEADY_PACE=1 turns it on): on a
+// recording-bound desktop with V-Sync off or a variable refresh rate - where
+// it applies, and the command processor holds the frame - the pace stepped
+// down each time the limiter's wait halved and cost 15-22% of the frame rate:
+// an RTX 4070 on two Xeon Gold 6230, 1080p, V-Sync off, a 960 cap, 134.5 /
+// 128.0 / 122.4 fps at Old Yharnam, Central Yharnam and the Nightmare of
+// Mensis against 174.8 / 151.9 / 150.0 without it (2026-12-19; the recorder
+// not resting under it, BBHOST_STEADY_RECORDER_REST=0, did not change that).
+// BBHOST_STEADY_HEADROOM=<percent>, BBHOST_STEADY_LAG=<percent of an
+// interval> tune it.
 struct Steady {
-    bool on = true;
+    bool on = false;
     steady_pace::Tuning tune;
     steady_pace::Pace pace;
     std::uint64_t slows = 0, probes = 0, sets = 0;  // for the log
@@ -1863,7 +1871,7 @@ struct Steady {
 Steady g_steady = [] {
     Steady s;
     const char* e = std::getenv("BBHOST_STEADY_PACE");
-    s.on = !(e && e[0] == '0');
+    s.on = e && e[0] == '1';
     if (const char* h = std::getenv("BBHOST_STEADY_HEADROOM"); h && *h) s.tune.headroom = 1.0 + std::clamp(std::atof(h), 0.0, 50.0) / 100.0;
     if (const char* h = std::getenv("BBHOST_STEADY_LAG"); h && *h) s.tune.lag_rise = std::clamp(std::atof(h), 1.0, 400.0) / 100.0;
     return s;
