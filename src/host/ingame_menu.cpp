@@ -10,14 +10,17 @@
 #include "host/controls_page.h"
 #include "host/launcher_ui.h"
 #include "host/options.h"
+#include "host/perf_graphs.h"
 #include "host/plugin_panel.h"
 #include "host/plugin_ui.h"
 #include "host/settings.h"
 #include "host/slow_calls.h"
+#include "host/trophy_card.h"
 #include "host/window.h"
 #include "log.h"
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "backends/imgui_impl_vulkan.h"
 
 #include <SDL3/SDL.h>
@@ -40,7 +43,8 @@ namespace {
 namespace ui = launcher_ui;
 
 // The menu is open while host_options_open() says so (it saves on closing);
-// F9 opens it at its Patches page, F10 where it was last.
+// F9 opens it where it was last, and closes it (Kyo, 2026-12-18: F9 opened the
+// Patches page and F10 the menu; F10 is the FPS counter's switch now).
 std::atomic<bool> g_ready{false};  // the Vulkan backend started: F9 and F10 open something
 
 // One input event, translated on the pump thread and applied on the
@@ -118,9 +122,6 @@ void push(Input in) {
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_queue.size() < 512) g_queue.push_back(std::move(in));
 }
-
-// F9 asks the presenter (which knows the pages) for the Patches page: -2.
-std::atomic<int> g_jump{-1};
 
 // The time the menu opened (it fades in), and whether it was up last frame.
 double g_shown_at = -100.0;
@@ -251,8 +252,8 @@ bool shell(const char* id, const char* caption, const Page* pages, int n, int* p
     ImGui::BeginChild("##foot", ImVec2(w, foot), 0, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     if (keys) {
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 6 * s));
-        ui::key_hint("F9", "Patches");
-        ui::key_hint("F10", "Menu");
+        ui::key_hint("F9", "Menu");
+        ui::key_hint("F10", "FPS counter");
         ui::key_hint("Esc", "Close");
         ImGui::PopStyleVar();
         ImGui::Dummy(ImVec2(0, 4 * s));
@@ -544,11 +545,12 @@ void patches_page(PatchMenu& m) {
 // ---- The menu ----------------------------------------------------------------
 
 // Its pages: the settings' (host_options_page_*) - Input's rows on the
-// Controls page, over the bindings - with the patches and the plugins after
-// PC Enhancements.
+// Controls page, over the bindings - with the trophies after Game and the
+// plugins and the patches after PC Enhancements: the setup window's, in its
+// order.
 int g_page = 0;
 double g_page_at = -100.0;
-int g_patches_page = -1, g_plugins_page = -1, g_controls_page = -1;  // their places among the pages
+int g_patches_page = -1, g_plugins_page = -1, g_controls_page = -1, g_trophies_page = -1;  // their places among the pages
 std::vector<int> g_options_of;  // each page's settings page, -1 for the menu's own
 
 const std::vector<Page>& menu_pages() {
@@ -564,10 +566,16 @@ const std::vector<Page>& menu_pages() {
         pages.push_back(p);
         g_options_of.push_back(-1);
     };
+    // Plugins above Patches, as the setup window has them (Kyo, 2026-12-18).
     auto add_mods = [&] {
+        own(&g_plugins_page, {"Plugins", ui::Icon::Plugins, "Each plugin's settings and actions. Those marked change at once; the rest at the next start."});
         own(&g_patches_page, {"Patches", ui::Icon::Patches,
                               "Changes to the game's code. Most turn on or off at once; the rest when the game starts again."});
-        own(&g_plugins_page, {"Plugins", ui::Icon::Plugins, "Each plugin's settings and actions. Those marked change at once; the rest at the next start."});
+    };
+    // The trophies after the PC Settings page, as in the setup window (Kyo,
+    // 2026-12-18: PC Settings under Game).
+    auto add_trophies = [&] {
+        own(&g_trophies_page, {"Trophies", ui::Icon::Trophy, "Every trophy, how to get it, and the ones you have."});
     };
     // The mouse and the prompts with the bindings: one page for input, after
     // Graphics (Input's own place in the settings is before it).
@@ -583,9 +591,13 @@ const std::vector<Page>& menu_pages() {
         }
         pages.push_back(p);
         g_options_of.push_back(i);
-        if (std::strcmp(p.name, "PC Settings") == 0) add_controls();
+        if (std::strcmp(p.name, "PC Settings") == 0) {
+            add_trophies();
+            add_controls();
+        }
         if (std::strcmp(p.name, "PC Enhancements") == 0) add_mods();
     }
+    if (g_trophies_page < 0) add_trophies();  // no PC Settings page: at the end
     if (g_controls_page < 0) add_controls();  // no Graphics page: at the end
     if (g_patches_page < 0) add_mods();  // no PC Enhancements page: at the end
     return pages;
@@ -605,6 +617,8 @@ bool draw_menu() {
             patches_page(g_patches);
         } else if (g_page == g_controls_page) {
             controls_page_draw(false);
+        } else if (g_page == g_trophies_page) {
+            trophy_card_draw(ImGui::GetContentRegionAvail().x, true);
         } else if (g_page == g_plugins_page) {
             ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(14, 12, 34, 190));
             plugin_ui_draw(g_ui, ui::scale(), 0.0f);  // the list and the details fill what is left, each scrolling
@@ -615,16 +629,18 @@ bool draw_menu() {
     });
 }
 
-// F9 (patches) or F10: open the menu - F9 at the patches - or close it when it
-// shows what the key opens.
-void menu_key(bool patches) {
-    const bool open = host_options_open();
-    if (open && (!patches || g_jump.load() == -2 || g_page == g_patches_page)) {
-        host_options_close();
-        return;
-    }
-    if (patches) g_jump.store(-2);
-    if (!open) host_options_set_open(true);
+// F9: the menu open where it was last, or closed.
+void menu_key() {
+    if (host_options_open()) host_options_close();
+    else host_options_set_open(true);
+}
+
+// F10: the FPS counter on or off, saved at once (the setting of that name).
+void fps_key() {
+    const bool on = !host_opt_get("fps_counter");
+    host_opt_set("fps_counter", on);
+    host_options_save_now();
+    host_log("menu: F10 - the FPS counter %s", on ? "on" : "off");
 }
 
 // A plugin's panel up (host/plugin_panel.h) and no menu: its keys, the
@@ -745,16 +761,20 @@ void panel_event(const SDL_Event& e, float ratio) {
 bool ingame_menu_open() { return host_options_open(); }
 
 bool ingame_menu_event(const SDL_Event& e, float ratio) {
-    if (e.type == SDL_EVENT_KEY_DOWN && (e.key.scancode == SDL_SCANCODE_F9 || e.key.scancode == SDL_SCANCODE_F10)) {
+    if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F10) {
+        if (!e.key.repeat) fps_key();
+        return true;
+    }
+    if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F9) {
         if (e.key.repeat) return true;
         if (!g_ready.load(std::memory_order_acquire)) {
             static bool told = false;
-            if (!told) host_log("menu: the in-game menus did not start; F9 and F10 do nothing");
+            if (!told) host_log("menu: the in-game menus did not start; F9 does nothing");
             told = true;
             return true;
         }
         const bool was = ingame_menu_open();
-        menu_key(e.key.scancode == SDL_SCANCODE_F9);
+        menu_key();
         if (!was && ingame_menu_open()) {
             // Where the pointer is now: no motion may come before the first click.
             Input focus;
@@ -876,8 +896,10 @@ void ingame_menu_pump() {
     while (next < steps.size() && now >= steps[next].first && g_ready.load(std::memory_order_acquire)) {
         const std::string& step = steps[next++].second;
         host_log("menu test: %.1f s: %s", now, step.c_str());
-        if (step == "f9" || step == "f10") {
-            menu_key(step == "f9");
+        if (step == "f9") {
+            menu_key();
+        } else if (step == "f10") {
+            fps_key();
         } else if (step == "close") {
             host_options_close();
         } else if (step.rfind("page:", 0) == 0) {
@@ -919,7 +941,7 @@ bool ingame_menu_init(VkInstance instance, VkPhysicalDevice phys, VkDevice devic
     g_format = format;
     info.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &g_format;
     if (!ImGui_ImplVulkan_Init(&info)) {
-        host_log("menu: the Vulkan backend did not start; F9 and F10 do nothing");
+        host_log("menu: the Vulkan backend did not start; F9 does nothing");
         ImGui::DestroyContext(g_ctx);
         g_ctx = nullptr;
         return false;
@@ -947,13 +969,13 @@ namespace {
 // The frame's end, the menu's or a plugin's panel's: rendered to draw data,
 // coloured (the menu's: a panel keeps the game's own colours), and ImGui's
 // texture uploads done under the queue's lock.
-bool finish_frame(bool menu) {
+bool finish_frame(bool menu, const ImDrawList* const* keep = nullptr, int keep_count = 0) {
     ImGui::Render();
     // Menu hue and Menu vibrance, on everything the menus draw.
     float hue = 0.0f, vibrance = 0.0f;
     host_opt_menu_colour(&hue, &vibrance);
     ui::set_colour(hue, vibrance);
-    if (menu) ui::recolour(ImGui::GetDrawData());
+    if (menu) ui::recolour(ImGui::GetDrawData(), keep, keep_count);
     // ImGui's own texture uploads - the font atlas when the menu first opens,
     // and again whenever 1.92 adds glyphs to it - submit on the renderer's
     // queue and then wait for that queue to go idle. Left to RenderDrawData
@@ -980,6 +1002,95 @@ bool finish_frame(bool menu) {
         host_gpu_queue_unlock();
     }
     return true;
+}
+
+// The graphs over the game (host/perf_graphs.h) while the menu is up: drawn
+// here rather than by the overlay, each a window of its own behind the menu -
+// a drag moves it, its corner sizes it, the wheel over it steps its range, a
+// double-click puts it back. Their draw lists keep their own colours (Menu
+// hue is the menu's). A change is saved as the drag ends.
+struct GraphSink final : PerfGraphSink {
+    ImDrawList* dl = nullptr;
+    float k = 1.0f;  // the menu's pixels to a display pixel
+    static ImU32 col(std::uint32_t c) { return IM_COL32(c >> 24, (c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff); }
+    void rect(float x, float y, float w, float h, std::uint32_t c) override { dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + h), col(c)); }
+    void tri(float x0, float y0, float x1, float y1, float x2, float y2, std::uint32_t c) override {
+        dl->AddTriangleFilled(ImVec2(x0, y0), ImVec2(x1, y1), ImVec2(x2, y2), col(c));
+    }
+    void text(float x, float y, float scale, std::uint32_t c, const char* t) override {
+        dl->AddText(ImGui::GetFont(), 24.0f * scale * k, ImVec2(x, y), col(c), t);
+    }
+    float text_width(float scale, const char* t) override { return ImGui::GetFont()->CalcTextSizeA(24.0f * scale * k, FLT_MAX, 0.0f, t).x; }
+};
+
+int graph_windows(const ImDrawList** lists) {
+    const PerfGraphView v = perf_graphs_view();
+    if (v.dw <= 0.0f || v.dh <= 0.0f || v.aw <= 0.0f || v.ah <= 0.0f) return 0;
+    const float kx = v.aw / v.dw, ky = v.ah / v.dh;
+    static bool changed = false;
+    int n = 0;
+    for (int g = 0; g < kGraphCount; ++g) {
+        if (!perf_graph_on(g)) continue;
+        char id[16];
+        std::snprintf(id, sizeof(id), "##graph%d", g);
+        // Placed from the setting unless the mouse is moving or sizing it.
+        ImGuiContext& ctx = *GImGui;
+        ImGuiWindow* was = ImGui::FindWindowByName(id);
+        const bool dragging = was && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+                              (ctx.MovingWindow == was || (ctx.ActiveId != 0 && ctx.ActiveIdWindow == was));
+        if (!dragging) {
+            const PerfGraphPlace p = perf_graph_place(g);
+            ImGui::SetNextWindowPos(ImVec2(v.ax + p.x * v.aw, v.ay + p.y * v.ah), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(p.w * v.aw, p.h * v.ah), ImGuiCond_Always);
+        }
+        ImGui::SetNextWindowSizeConstraints(ImVec2(120.0f * kx, 60.0f * ky), ImVec2(v.aw, v.ah));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1, 1));
+        ImGui::PushStyleColor(ImGuiCol_ResizeGrip, ui::alpha(ui::kViolet, 90));
+        ImGui::PushStyleColor(ImGuiCol_ResizeGripHovered, ui::alpha(ui::kViolet, 170));
+        ImGui::PushStyleColor(ImGuiCol_ResizeGripActive, ui::alpha(ui::kViolet, 230));
+        ImGui::Begin(id, nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoBringToFrontOnFocus |
+                         ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
+        ImGui::PopStyleColor(3);
+        ImGui::PopStyleVar(3);
+        ImGuiWindow* w = ImGui::GetCurrentWindow();
+        ImGui::BringWindowToDisplayBack(w);  // behind the menu, always
+        const ImVec2 pos = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+        if (dragging) {
+            perf_graph_set_place(g, PerfGraphPlace{(pos.x - v.ax) / v.aw, (pos.y - v.ay) / v.ah, size.x / v.aw, size.y / v.ah});
+            changed = true;
+        }
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        GraphSink sink;
+        sink.dl = dl;
+        sink.k = kx;
+        perf_graph_draw(g, sink, pos.x, pos.y, size.x, size.y, kx);
+        const bool hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+        dl->AddRect(pos, pos + size, ui::alpha(ui::kViolet, hovered || dragging ? 220 : 110), 0.0f, 0, std::max(1.0f, 1.5f * kx));
+        if (hovered && !dragging) {
+            const ImGuiIO& io = ImGui::GetIO();
+            if (io.MouseWheel != 0.0f && g == kGraphFrame) {  // the uses are 0 to 100% always
+                perf_graph_zoom(g, io.MouseWheel > 0.0f ? 1 : -1);
+                changed = true;
+            }
+            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                perf_graph_reset(g);
+                changed = true;
+            }
+            ImGui::SetTooltip(g == kGraphFrame ? "Drag to move it, its corner to size it.\nMouse wheel: its range. Double-click: back where it was."
+                                               : "Drag to move it, its corner to size it.\nDouble-click: back where it was.");
+        }
+        lists[n++] = dl;
+        ImGui::End();
+    }
+    if (changed && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        changed = false;
+        host_options_save_now();
+    }
+    return n;
 }
 
 // ImGui's frame for the menu, built and rendered to draw data; false when
@@ -1048,7 +1159,6 @@ bool build_frame(VkExtent2D extent) {
     }
     const int n = static_cast<int>(menu_pages().size());
     if (const int p = g_test_page.exchange(-1); p >= 0 && p < n) g_page = p;
-    if (g_jump.exchange(-1) == -2) g_page = g_patches_page;
     if (!g_was_up) {
         g_shown_at = ImGui::GetTime();
         g_page_at = g_shown_at;
@@ -1062,11 +1172,13 @@ bool build_frame(VkExtent2D extent) {
     // It fades in.
     const float k = std::min(1.0f, static_cast<float>(ImGui::GetTime() - g_shown_at) / 0.16f);
     veil(k);
+    const ImDrawList* graphs[kGraphCount];
+    const int graph_count = graph_windows(graphs);  // (behind the menu, at full strength)
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, std::max(0.05f, k));
     close = draw_menu() || close;
     ImGui::PopStyleVar();
     if (close) host_options_close();
-    return finish_frame(true);
+    return finish_frame(true, graphs, graph_count);
 }
 
 }  // namespace

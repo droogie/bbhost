@@ -52,7 +52,7 @@ to run on a PC - it needs a place to live. bbhost provides that place:
   keys, and button prompts that show the keys.
 - **Native+ HDR**: the game's scene tone mapped to an HDR display's peak by
   Vanilla+ or PsychoV, a 16-bit chain to the screen, HDR10 or scRGB, with its
-  own page in F10 ([docs/nativeplus.md](docs/nativeplus.md)).
+  own page in F9 ([docs/nativeplus.md](docs/nativeplus.md)).
 - **PC enhancements** that can be switched off for the game as it shipped: the
   Hunter's Dream mirror opens the character appearance editor (a feature cut
   from the release), "Rebirth in the Nightmare" at the Altar of

@@ -41,7 +41,12 @@ void host_options_draw_page(int page);
 // Resolution and Shaders - the setup window's own rows on its Game and Shaders
 // pages - are left out. Its changes are the setup window's to apply
 // (host_options_frame) and to save.
-void host_options_draw_setup_page(int page);
+// card_w, when set, is the width of the page's cards (the Game page's General
+// card beside the Online card), else the width there is.
+void host_options_draw_setup_page(int page, float card_w = 0.0f);
+// Some of F9's settings by key (g_set's), as rows of a card the setup window
+// has begun: its Settings page's Discord presence and Overlays.
+void host_options_draw_setup_settings(const char* const* keys, int n);
 // Runs `fn` on the window's thread at its next pump: the menus' changes to
 // settings and to bbhost.toml, which can touch the window or write files.
 void host_options_post(std::function<void()> fn);

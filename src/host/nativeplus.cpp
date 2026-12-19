@@ -244,7 +244,7 @@ void save() {
     Values& v = g_values;
     if (g_path.empty()) g_path = ini_path();
     std::string out =
-        "# Native+ HDR (docs/nativeplus.md). The HDR page (setup window or F10) writes this file; the keys are\n"
+        "# Native+ HDR (docs/nativeplus.md). The HDR page (setup window or F9) writes this file; the keys are\n"
         "# Lantern Native+ HDR's (lantern.ini), its HDR lines can be pasted here.\n";
     char line[96];
     const auto put = [&](const char* format, auto... args) {

@@ -45,6 +45,7 @@ enum class Icon {
     Display, Image, Keyboard,
     Problem,  // a cross in a disc: something stops it (Check's and Warning's third)
     Chat,     // a speech bubble: the community's Discord
+    Trophy,   // a cup on a stand: the trophies' page
 };
 
 // Once the ImGui context and its renderer backend exist: the fonts (the
@@ -94,6 +95,9 @@ std::string fit_text(const std::string& text, float width);
 // cards' backing, under them: for panels that are not cards themselves.
 void child_cards();
 void card_end();
+// The height the card card_end last closed needed for what it held, whatever
+// height it was drawn at: cards side by side are given the taller one's.
+float last_card_height();
 // The small spaced capitals that head a card or a group.
 void caption(const char* text);
 // A row's label: dim, on the frame's baseline, then the cursor at `x` (from

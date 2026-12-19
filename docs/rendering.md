@@ -545,7 +545,7 @@ the default, and nothing waits on DXC:
   a driver compile in the middle of play. The next start takes DXC's
   modules, and its precompile builds their pipelines from the manifests
   before the world is drawn.
-- **The off switch.** The Shaders setting (F10, under PC Settings; HLSL or
+- **The off switch.** The Shaders setting (F9, under PC Settings; HLSL or
   Lifted; the game's System > PC Graphics > HLSL Shaders, On or Off;
   `video.shaders` in `bbhost.toml`) applies at the next start.
   `BBHOST_HLSL=0` is the lift alone, `=1` compiles each module at its first

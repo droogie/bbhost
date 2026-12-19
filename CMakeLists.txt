@@ -183,6 +183,7 @@ add_executable(bbhost
   src/host/game_font.cpp
   src/host/game_menu_art.cpp
   src/host/controls_page.cpp
+  src/host/trophy_card.cpp
   src/host/framegen.cpp
   src/host/options.cpp
   src/host/updater.cpp

@@ -29,7 +29,7 @@ plain http is updated to these settings at the next start.
 
 Accounts have no passwords: a PC is linked to an account (with Discord, or
 with an account held by that PC plus a recovery code), and the account's name
-is the in-game online name. F10 has the same account screen in game.
+is the in-game online name. F9 has the same account screen in game.
 
 Each time the setup window opens with an account, it asks the server whether
 the sign-in still holds, without making the window wait, and says what it
@@ -38,7 +38,7 @@ expired (or this PC was signed out elsewhere: log in with Discord again, or
 recover an account kept on this PC), or not checked when the server did not
 answer (with a Retry). A sign-in the server refuses keeps the game offline
 instead of asking again all session; one refused while the game runs is said
-once over the game, and F10's Game page has the way back in.
+once over the game, and F9's Game page has the way back in.
 
 ## How a session connects
 
@@ -104,7 +104,7 @@ the one thing to do when there is something:
   saved. The server takes 10 tests an hour per account. Before a test runs
   in this window, the card shows your account's last one (also one taken on
   the website).
-- F10's Game page repeats the card's headline, in its colour, when the setup
+- F9's Game page repeats the card's headline, in its colour, when the setup
   window opened before the game. The log has one line per test
   (`connection test: ...`): the result, how many requests went out and how
   many the system refused (with its first error), and no addresses.

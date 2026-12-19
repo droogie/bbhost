@@ -61,7 +61,7 @@ it, and the game waited for it half the time.)
 
 At exit, `perf run:` gives the whole session's seconds by verdict.
 
-On screen, F10's **Performance meter** (off by default) shows the last
+On screen, F9's **Performance meter** (off by default) shows the last
 second's verdict under the FPS counter, in two lines:
 
     Limit: GPU 99% | next: command processor 42%

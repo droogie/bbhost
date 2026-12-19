@@ -1093,7 +1093,7 @@ bool config_write_template(const std::string& path) {
            "# Check the server's certificate.\n"
            "verify_tls = true\n"
            "online_id = \"Hunter\"\n"
-           "# true: the game is signed out until this PC is signed in on the F10\n"
+           "# true: the game is signed out until this PC is signed in on the F9\n"
            "# screen (Account section), and the account's name is the online id.\n"
            "# The live server plays only with signed-in players.\n"
            "require_account = true\n"

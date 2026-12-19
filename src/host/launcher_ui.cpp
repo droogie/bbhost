@@ -800,6 +800,19 @@ void draw_icon(ImDrawList* dl, Icon icon, ImVec2 at, float size, ImU32 col) {
         for (int k = -1; k <= 1; ++k) dl->AddCircleFilled(P(0.4f * static_cast<float>(k), -0.15f), 0.11f * h, col);
         break;
     }
+    case Icon::Trophy: {
+        // The cup: its rim, sides narrowing to the stem, the stand; a handle each side.
+        const ImVec2 cup[] = {P(-0.56f, -0.78f), P(-0.5f, -0.18f), P(-0.2f, 0.16f), P(0.2f, 0.16f), P(0.5f, -0.18f), P(0.56f, -0.78f)};
+        dl->AddPolyline(cup, 6, col, th, ImDrawFlags_Closed);
+        dl->AddLine(P(0.0f, 0.16f), P(0.0f, 0.56f), col, th);
+        dl->AddLine(P(-0.42f, 0.8f), P(0.42f, 0.8f), col, th);
+        dl->AddLine(P(-0.28f, 0.56f), P(0.28f, 0.56f), col, th);
+        const ImVec2 left[] = {P(-0.54f, -0.62f), P(-0.9f, -0.6f), P(-0.84f, -0.26f), P(-0.5f, -0.18f)};
+        const ImVec2 right[] = {P(0.54f, -0.62f), P(0.9f, -0.6f), P(0.84f, -0.26f), P(0.5f, -0.18f)};
+        dl->AddPolyline(left, 4, col, th);
+        dl->AddPolyline(right, 4, col, th);
+        break;
+    }
     }
 }
 
@@ -873,7 +886,13 @@ void card_begin(const char* id, ImVec2 size, const char* cap) {
     ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(0, 0, 0, 0));
     ImGuiChildFlags cf = ImGuiChildFlags_AlwaysUseWindowPadding;
     if (size.y == 0) cf |= ImGuiChildFlags_AutoResizeY;
-    ImGui::BeginChild(id, size, cf, size.y == 0 ? ImGuiWindowFlags_NoScrollbar : 0);
+    // A card sized to what it holds never scrolls itself: the wheel goes on to
+    // the page. Its height comes from the last frame's contents, so a card could
+    // be a fraction of a pixel short (or a frame behind a row shown) and take
+    // the wheel itself - ImGui then locked the wheel to it for 0.7 s, and the
+    // page did not move (Kyo, 2026-12-18: F10's PC Settings scrolled "not
+    // reliably").
+    ImGui::BeginChild(id, size, cf, size.y == 0 ? ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse : 0);
     ImGui::PopStyleColor();
     ImGui::PopStyleVar();
     ImGuiWindow* w = ImGui::GetCurrentWindow();
@@ -887,7 +906,17 @@ void card_begin(const char* id, ImVec2 size, const char* cap) {
     if (cap) caption(cap);
 }
 
-void card_end() { ImGui::EndChild(); }
+float g_last_card_h = 0.0f;
+
+void card_end() {
+    // Measured from what was drawn this frame (as ImGui's own auto-fit does),
+    // not from the card's size, which a row's height may have raised.
+    const ImGuiWindow* w = ImGui::GetCurrentWindow();
+    g_last_card_h = w->DC.CursorMaxPos.y - w->Pos.y + w->WindowPadding.y;
+    ImGui::EndChild();
+}
+
+float last_card_height() { return g_last_card_h; }
 
 std::string fit_text(const std::string& text, float width) {
     if (ImGui::CalcTextSize(text.c_str()).x <= width) return text;
@@ -1158,7 +1187,7 @@ void avatar(const std::string& name, float size) {
 
 bool nav_item(const char* label, Icon icon, bool selected, ImU32 dot, const char* badge) {
     const float s = g_scale;
-    const float w = ImGui::GetContentRegionAvail().x, h = 40 * s;
+    const float w = ImGui::GetContentRegionAvail().x, h = 35 * s;  // (40 until Trophies made the sidebar nine pages, 2026-12-18)
     const ImVec2 p = ImGui::GetCursorScreenPos();
     const bool pressed = ImGui::InvisibleButton(label, ImVec2(w, h));
     const bool hovered = ImGui::IsItemHovered();

@@ -25,7 +25,7 @@ or endorsed by RenoDX or its authors.
    Windows **HDR Calibration** app, run once, gives the display's real peak.
 2. **HDR output** on, in the setup window's **HDR** page before pressing Play
    (its status line says whether Windows HDR is on for the window's display),
-   or in F10's **HDR** page, then restart the game. F10's status line says
+   or in F9's **HDR** page, then restart the game. F9's status line says
    **Native+: active** once a frame of the game is shown in HDR. Without an HDR
    display (Windows HDR off) the game runs in SDR as before.
 3. The game's own **Brightness** option at **5**: it still changes the whole
@@ -98,7 +98,7 @@ colour settings.
   chain target taken just before the game's first Scaleform draw of the frame
   (a frame without a HUD is its own copy); shown at UI Brightness.
 - **Presenting.** With an HDR10 or scRGB swapchain (Windows HDR on), the
-  presenter draws the F9/F10 menus into a layer of their own, then one pass
+  presenter draws the F9 menu into a layer of their own, then one pass
   (`np_output.frag`, the Native+ part of Lantern's `hdr_output.frag`) shows
   the chain's frame, the HUD at UI Brightness, the layer at Game Brightness,
   and encodes PQ (BT.2020) or scRGB. The overlay (pointer, FPS counter,
