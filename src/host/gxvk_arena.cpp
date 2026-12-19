@@ -24,9 +24,11 @@
 // too: its records are dropped, and it records no more hand-outs and looks up
 // no more bindings, so the run costs what today's path costs.
 //
-// BBHOST_GXVK_ARENA=1 (the default since v0.2.38) binds in place; =compare
-// keeps the old path and checks every binding of the heap as 1 would bind it
-// (the records and the bytes, every one). =0: the old path, nothing here runs.
+// BBHOST_GXVK_ARENA=1 binds in place (the default in v0.2.38 only: off by
+// default since v0.2.39, in place it refuses the draw pool); =compare keeps
+// the old path and checks every binding of the heap as 1 would bind it (the
+// records and the bytes, every one). =0 or unset: the old path, nothing here
+// runs.
 #include "host/gxvk.h"
 
 #include "host/gpu.h"
