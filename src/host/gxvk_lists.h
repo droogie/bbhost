@@ -102,17 +102,15 @@ inline bool segments_compare() { return pool_mode() == 6; }
 void settle(bool homes_bind, const char* homes_why, const char* refused = nullptr);
 
 
-// Stage 4b.5 (BBHOST_GXVK_LIST_TOKEN): a GX list as one token. Ours of
-// ExecuteCommandList(s) writes a list token where each list's spans begin and
-// publishes the execution (decomp/gx/command_list.cpp); every list gets its
-// program - its packets the command processor acts on, in order, from its
-// spans' host lists - the pool's once the list is closed where it cuts
-// segments, else built by the submission that carries the spans
-// (host/gxvk_list_token.h). 1 (S6.1): the command processor runs the program in
-// place of its walk of the list's spans; 2 (S6.0, compare): it checks the
-// program against its walk, nothing skipped; 0 (the default for now): no
-// tokens, no programs. Settled with the pool (settle), whether the pool runs or
-// not.
+// Stage 4b.5: a GX list as one token. Ours of ExecuteCommandList(s) writes a
+// list token where each list's spans begin and publishes the execution
+// (decomp/gx/command_list.cpp); every list gets its program - its packets the
+// command processor acts on, in order, from its spans' host lists - the pool's
+// once the list is closed where it cuts segments, else built by the submission
+// that carries the spans (host/gxvk_list_token.h), and the command processor
+// runs the program in place of the list's spans. 0 until the pool settles (no
+// tokens, no programs: the spans run as any range's), 1 from then (settle),
+// whether the pool runs or not.
 extern std::atomic<int> g_list_token;
 inline int list_token() { return g_list_token.load(std::memory_order_relaxed); }
 // FinishCommandList's leaf, right after the game's finish (decomp/gx/command_list.cpp): the recording list object

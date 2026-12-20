@@ -2975,7 +2975,6 @@ std::size_t run_items(const list_token::RunItem* it, const list_token::RunItem* 
         const std::uint32_t op = (it->packet[0] >> 8) & 0xff;
         const std::size_t n = it->n - 1;
         t_cur_op = op;
-        if (list_token::t_in_span && depth == 0) list_token::cp_packet(op, body, n);  // stage 4b.5's compare
         if (!g_exec_cost) {
             execute_packet(op, body, n, depth);
         } else {
@@ -3177,16 +3176,15 @@ void cpu_profile_tick(CpuProfile& p) {
     }
 }
 
-// Stage 4b.5 (S6.1, BBHOST_GXVK_LIST_TOKEN=1): the job's ranges from `i` - the list's spans after the list token the
-// walk met last - run from the list's program (host/gxvk_list_token.h) in place of the walk of their handed-over
-// packets: the same packets, in order, through execute_packet, the walk's bounds (t_cb_lo/hi: look-aheads, deferred
-// writes) on each span's packets in the program as on a hand-over's copy of it. Two steps go without the walk's
-// look-up: a draw the pool found heading a segment ready to splice, its members following it, is spliced at once
-// (segment_token's work less host_gpu_segment_ids and segment_follows, the same checks made when the program was
-// made), and a spliced segment's members are given back as the walk gives them back at their tokens, without
-// execute_packet's pass over each. Returns the ranges it ran (0: none - the walk goes on as before, counted by why):
-// they must be the program's spans as the game submitted them, each handed over (a range walked whole holds more than
-// its list's packets) and none with a constant-engine buffer beside it.
+// Stage 4b.5 (S6.1): the job's ranges from `i` - the list's spans after the list token met last - run from the list's
+// program (host/gxvk_list_token.h) in place of their own: the packets their hand-over would hold, in order, through
+// execute_packet, the bounds (t_cb_lo/hi: look-aheads, deferred writes) on each span's packets in the program as on a
+// range program's copy. Two steps go without a token's look-up: a draw the pool found heading a segment ready to
+// splice, its members following it, is spliced at once (segment_token's work less host_gpu_segment_ids and
+// segment_follows, the same checks made when the program was made), and a spliced segment's members are given back as
+// segment_token gives them back, without execute_packet's pass over each. Returns the ranges it ran (0: none - never,
+// the submission put it at its spans: they are counted and not run): they must be the program's spans as the game
+// submitted them, none with a constant-engine buffer beside it.
 std::size_t run_list_program(const Job& job, const JobProgram& jp) {
     if (jp.first + jp.nspans > job.cbs.size()) return 0;  // (never: the submission put it at its spans)
     const auto& og = jp.first < job.origin.size() && job.origin[jp.first].first ? job.origin[jp.first] : job.cbs[jp.first];
@@ -3271,19 +3269,16 @@ std::size_t run_list_program(const Job& job, const JobProgram& jp) {
 }
 
 // The job's range `i` run from its program `rp` - its packets through execute_packet (run_items), with where they came
-// from (the wait log) and stage 4b.5's compare of a list's spans (`jp`: the program met at this range).
-void run_range_program(const Job& job, std::size_t i, const cp_handover::RangeProgram& rp, const JobProgram* jp) {
+// from (the wait log).
+void run_range_program(const Job& job, std::size_t i, const cp_handover::RangeProgram& rp) {
     const auto& og = i < job.origin.size() ? job.origin[i] : job.cbs[i];
     t_top_from_kind = kTopHandedOver;
     t_top_from_lo = reinterpret_cast<std::uintptr_t>(og.first);
     t_top_from_bytes = og.second;
-    const bool token_ranges = gxvk_lists::list_token() == 2;
-    if (token_ranges) list_token::cp_range_begin(reinterpret_cast<std::uintptr_t>(og.first), og.second, jp ? jp->p : nullptr);
     {
         GpuPhaseTimer timer(kPhaseExec);
         run_items(job.handed.items.data() + rp.lo, job.handed.items.data() + rp.hi, 0);
     }
-    if (token_ranges) list_token::cp_range_end();
     t_top_from_kind = kTopInPlace;
 }
 
@@ -3362,11 +3357,10 @@ void cp_thread(Queue* q, int id) {
         for (const auto& cb : job.cbs) note_command_buffer(reinterpret_cast<std::uintptr_t>(cb.first), cb.second);
         std::size_t next_program = 0, next_range = 0;
         for (std::size_t i = 0; i < job.cbs.size(); ++i) {
-            // Stage 4b.5: a GX list's spans from here, its program the job's - run in their place (S6.1); its spans are
-            // ranges of their own with the compare (S6.0).
+            // Stage 4b.5: a GX list's spans from here, its program the job's - run in their place (S6.1).
             JobProgram* const jp =
                 next_program < job.programs.size() && job.programs[next_program].first == i ? &job.programs[next_program++] : nullptr;
-            if (jp && gxvk_lists::list_token() == 1) {
+            if (jp) {
                 if (const std::size_t ran = run_list_program(job, *jp)) {
                     jp->reset();  // done with it
                     i += ran - 1;
@@ -3384,7 +3378,7 @@ void cp_thread(Queue* q, int id) {
                 continue;
             }
             // A handed-over range's program; a range with none has no entry - counted at its submission, nothing run.
-            if (const cp_handover::RangeProgram* const rp = job.handed.at(i, next_range)) run_range_program(job, i, *rp, jp);
+            if (const cp_handover::RangeProgram* const rp = job.handed.at(i, next_range)) run_range_program(job, i, *rp);
         }
         apply_arena_frees();  // the job's ranges are all run
         t_job_free_event = ~0ull;
@@ -3571,9 +3565,8 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
         for (std::size_t k = 0; k < cbs.size(); ++k) {
             const auto& cb = cbs[k];
             // Stage 4b.5: an executed GX list's spans from here (gxvk_lists::list_executed published them): its program,
-            // the pool's or built here from the very host lists the hand-over takes (host/gxvk_list_token.h). With the
-            // run (=1) the program's packets are its ranges' hand-over; with the compare (=2) the ranges are handed over
-            // as well, for the run of their programs to check the list's program against.
+            // the pool's or built here from the very host lists the hand-over takes (host/gxvk_list_token.h), whose
+            // packets are its ranges' hand-over.
             gxvk_lists::ExecSpans e;
             if (token_mode && cb.first && cb.second >= 4 && gxvk_lists::exec_spans_take(reinterpret_cast<std::uintptr_t>(cb.first), cb.second, &e)) {
                 int why = e.n > gxvk_lists::kExecSpans ? list_token::kSmMoreSpans : k + e.n > cbs.size() ? list_token::kSmRanges : -1;
@@ -3587,15 +3580,13 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
                 if (why >= 0) list_token::submit_miss(why);
                 if (prog) {
                     job.programs.emplace_back(prog, static_cast<std::uint32_t>(k), e.n, pool);
-                    if (token_mode == 1) {
-                        for (std::uint32_t j = 0; j < e.n; ++j) {
-                            std::size_t bytes = 0;
-                            const std::uint32_t* const packets = list_token::span_packets(prog, j, &bytes);
-                            job.cbs.emplace_back(packets, bytes);
-                        }
-                        k += e.n - 1;
-                        continue;
+                    for (std::uint32_t j = 0; j < e.n; ++j) {
+                        std::size_t bytes = 0;
+                        const std::uint32_t* const packets = list_token::span_packets(prog, j, &bytes);
+                        job.cbs.emplace_back(packets, bytes);
                     }
+                    k += e.n - 1;
+                    continue;
                 }
             }
             std::pair<const void*, std::size_t> kept{nullptr, 0};

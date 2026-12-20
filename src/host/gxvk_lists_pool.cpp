@@ -691,22 +691,12 @@ void settle(bool homes_bind, const char* homes_why, const char* refused) {
         g_pool_mode.store(mode && n ? mode : 0, std::memory_order_release);
         // Stage 4b.5's list tokens (host/gxvk_list_token.h): every list a program, the pool working or not - the pool's
         // where it cuts segments (with the heads marked), else built by the submission that carries the list's spans.
-        // On by default (1, the run); 0 the command processor's walk of the spans, 2 the compare.
-        const char* e = std::getenv("BBHOST_GXVK_LIST_TOKEN");
-        const int token = list_token::mode_from_env(e);
-        g_list_token.store(token, std::memory_order_release);
-        if (token) {
-            const bool pool_builds = mode >= 5 && n;
-            host_log("gxvk-lists: stage 4b.5's list tokens (BBHOST_GXVK_LIST_TOKEN=%d%s): every list's program %s, %s", token,
-                     e && e[0] ? "" : ", the default; =0: the walk of the spans",
-                     pool_builds ? "the pool's when it has it ready (its segments' heads marked), else built by the submission that carries "
-                                   "the list's spans"
-                                 : "built by the submission that carries the list's spans (the pool cuts no segments here)",
-                     token == 1 ? "run by the command processor in place of its walk of the spans"
-                                : "checked against the command processor's walk of the spans, nothing skipped");
-        } else {
-            host_log("gxvk-lists: stage 4b.5's list tokens off (BBHOST_GXVK_LIST_TOKEN=0): the command processor walks every list's spans");
-        }
+        g_list_token.store(1, std::memory_order_release);
+        const bool pool_builds = mode >= 5 && n;
+        host_log("gxvk-lists: stage 4b.5's list tokens: every list's program %s, run by the command processor in place of the list's spans",
+                 pool_builds ? "the pool's when it has it ready (its segments' heads marked), else built by the submission that carries the "
+                               "list's spans"
+                             : "built by the submission that carries the list's spans (the pool cuts no segments here)");
     });
 }
 

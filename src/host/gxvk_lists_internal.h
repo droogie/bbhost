@@ -113,7 +113,7 @@ struct ListRec {
     std::uint64_t ctx = 0, list = 0;     // list: 0 while open, or for a record closed full
     std::uint64_t id[kRecMost];          // the draws' token ids
     std::uint64_t va[kRecMost];          // and where each token lies in the context's command buffer
-    // 4b.5 (BBHOST_GXVK_LIST_TOKEN): at the list's FinishCommandList, its spans as its execution submits them - each
+    // 4b.5 (the list tokens, host/gxvk_list_token.h): at the list's FinishCommandList, its spans as its execution submits them - each
     // [va, va + bytes), the empty ones left out - and whether every draw of the list is in this record (no record of
     // it filled before). nspans kRecSpans + 1: more than kept.
     std::uint32_t nspans = 0;

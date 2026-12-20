@@ -73,7 +73,7 @@ of all its bytes.
 
 **Programs.** A range handed over as its list's packets runs as a program,
 each packet once and in order through the command processor's handlers, with
-no header read - as a GX list's spans do (`BBHOST_GXVK_LIST_TOKEN`); an
+no header read - as a GX list's spans do ([stage 4b.5](list-resolve.md)); an
 indirect buffer's callee is taken from its own list where the call is met; a
 range with no list that holds only NOPs of no token (Scaleform's once-a-frame
 marker, alone in its buffer) is handed over as nothing; and a constant-engine
