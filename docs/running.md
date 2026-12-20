@@ -126,7 +126,9 @@ copy its files over `<data>/saves/SPRJ0005`.
 
 The shader caches in `<data>/bbhost` (`translation-cache.bin` and
 `translation-cache-bindless.bin`, one for each of Bindless descriptors' two
-modes - a start reads only its own mode's - and `vulkan-pipeline-cache.bin`)
+modes - a start reads only its own mode's, its index at the start and each
+entry as it is needed, and adds what is new at each save, up to 1 GiB a
+file - and `vulkan-pipeline-cache.bin`)
 belong to the shader translator that made them,
 which `shader-cache-build.txt` names by the stamps of what the translator and
 its HLSL printer make (`src/gcn/stamp.h`). An update that leaves what they

@@ -7,6 +7,7 @@
 #include "gcn/hlsl.h"
 #include "host/dxc.h"
 #include "host/options.h"
+#include "host/shader_cache_files.h"
 #include "host/shader_overrides.h"
 
 #ifdef BBHOST_HAVE_SPIRV_TOOLS
@@ -17,6 +18,12 @@
 
 #if defined(__GLIBC__) && !defined(_WIN32)
 #include <malloc.h>
+#endif
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -60,14 +67,31 @@ static_assert(sizeof(gcn::LiftResult) == 296, "a new LiftResult field: add it to
 #endif
 
 constexpr std::uint32_t kMagic = 0x43544242;  // "BBTC"
-// The file's own layout. The translator's changes are its fingerprint's;
-// this changes only when the entries are written differently.
-constexpr std::uint32_t kVersion = 4;  // 2: wave64_needs; 3: gds_counters; 4: oob_slot
-// What the file may hold (compressed; it is kept in memory while the game
-// runs): past it, the entries this run did not use go first. A world run's
-// ~9,000 translations and lifts are a few tens of MiB.
-constexpr std::size_t kMaxEntries = 65536;
-constexpr std::uint64_t kMaxBytes = 256ull << 20;
+// The file's own layout. What the translator makes is its stamps' (gcn/stamp.h,
+// translator_fingerprint); this changes only when the file is laid out differently.
+// 2: wave64_needs; 3: gds_counters; 4: oob_slot; 5: parts, each its index
+// ahead of its entries, so that a start reads the indexes alone and each entry
+// as it is taken, and a write adds a part of what is new.
+constexpr std::uint32_t kVersion = 5;
+// A part: kPartMagic, its count, how many of them the start that wrote it had
+// taken (they come first), the index (key, raw and compressed sizes), then the
+// entries. A write adds one part of the entries made since the last; past
+// kMaxParts parts, or the cap, or after an entry that did not read back, it
+// writes the file again as one part, what the start took first.
+constexpr std::uint32_t kPartMagic = 0x50544242;  // "BBTP"
+constexpr std::uint32_t kMaxParts = 32;
+// What the file may hold (compressed): past it, the entries this run did not
+// use go first. The game's memory holds the file's index - ~100 bytes an
+// entry - and the entries this run made until they are written, not the file
+// (until v0.2.40 it was read whole and kept: 255 MiB). The byte cap is
+// host/shader_cache_files.h's, BBHOST_TRANSLATION_CACHE_MIB=<n> (64 to 16384,
+// a test switch) this start's.
+constexpr std::size_t kMaxEntries = 1u << 20;
+std::uint64_t g_max_bytes = [] {
+    const char* e = std::getenv("BBHOST_TRANSLATION_CACHE_MIB");
+    const long long v = e && *e ? std::atoll(e) : 0;
+    return v >= 64 && v <= 16384 ? static_cast<std::uint64_t>(v) << 20 : shader_cache_files::kTranslationMaxBytes;
+}();
 constexpr std::uint32_t kMaxRaw = 64u << 20;  // one entry uncompressed: the largest translations are ~1 MiB
 // A periodic write at most this often, and only once this much is new
 // (compressed): 4 MiB or 2% of what the file holds, the pipeline cache's rule
@@ -434,18 +458,31 @@ bool read_result(Reader& r, gcn::TranslateResult& t) {
 
 // ---- the cache ----
 struct Slot {
-    const std::uint8_t* data = nullptr;  // compressed: the loaded file's bytes, or an entry this run made (`made`)
+    // Compressed: an entry this run made, until a write has put it in the file
+    // (a lookup holds its own reference while it reads it)...
+    std::shared_ptr<const std::uint8_t[]> made;
+    std::uint64_t off = 0;  // ...or where it lies in the file (`Cache::file`)
     std::uint32_t size = 0, raw = 0;
-    bool used = false;  // taken or made in this run: kept first when the file is full
-    bool bad = false;   // did not read back: neither taken nor written again
+    std::uint32_t seq = 0;  // the order this run first took or made it: the order the next write keeps
+    bool used = false;      // taken or made in this run: kept first when the file is full
+    bool bad = false;       // did not read back: neither taken nor written again
 };
 struct Cache {
     std::mutex mu;
     std::atomic<bool> ready{false};
     bool on = false;
     std::string switches;                                  // gcn::translation_switches() at the load
-    std::vector<std::uint8_t> file;                        // what was loaded: slots point into it, never freed
-    std::vector<std::unique_ptr<std::uint8_t[]>> made;     // under mu: entries made in this run, never freed
+    // The file the slots' offsets are in, open for reading while the game runs.
+    // A write moves what it keeps, so it changes `file_gen` (under both
+    // mutexes): a lookup whose slot was read under another generation looks
+    // again. Order: file_mu, then mu.
+    std::mutex file_mu;
+    std::FILE* file = nullptr;      // under file_mu
+    std::uint64_t file_gen = 0;     // under file_mu and mu
+    std::uint64_t file_bytes = 0;   // under mu: its size, where the next part goes
+    std::uint32_t parts = 0;        // under mu: its parts
+    bool rewrite = false;           // under mu: the next write writes the file again whole (a part did not read, an entry did not read back)
+    std::uint32_t next_seq = 0;     // under mu
     std::unordered_map<Key, Slot, KeyHash> slots;          // under mu
     std::uint64_t bytes = 0;                               // under mu: compressed, every slot
     std::uint64_t saved_bytes = 0;                         // under mu: `bytes` at the last write (or the load)
@@ -491,23 +528,74 @@ bool read_lift(Reader& r, gcn::LiftResult& l) {
     return r.ok && r.p == r.end;
 }
 
+// `n` bytes at `off` of `f`.
+bool read_at(std::FILE* f, std::uint64_t off, std::uint8_t* out, std::size_t n) {
+#if defined(_WIN32)
+    if (_fseeki64(f, static_cast<__int64>(off), SEEK_SET) != 0) return false;
+#else
+    if (fseeko(f, static_cast<off_t>(off), SEEK_SET) != 0) return false;
+#endif
+    return std::fread(out, 1, n, f) == n;
+}
+// Of the open file. Under file_mu.
+bool read_at_locked(std::uint64_t off, std::uint8_t* out, std::size_t n) { return g_tc.file && read_at(g_tc.file, off, out, n); }
+// The file opened for the lookups: unbuffered - each read is a whole entry, and
+// a part added later is read where it was written.
+std::FILE* open_for_reads(const std::string& path) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f) std::setvbuf(f, nullptr, _IONBF, 0);
+    return f;
+}
+
 // The entry under `key`, uncompressed and given to `parse`: false when there
 // is none. One that does not read back is marked, translated again by the
 // caller, and left out of the next write.
 template <typename Parse>
 bool lookup(const Key& key, Parse&& parse) {
     Slot found;
+    std::uint64_t gen = 0;
+    bool have = false;
+    const auto find_locked = [&] {
+        have = false;
+        if (const auto it = g_tc.slots.find(key); it != g_tc.slots.end() && !it->second.bad) {
+            if (!it->second.used) {
+                it->second.used = true;
+                it->second.seq = ++g_tc.next_seq;
+            }
+            found = it->second;
+            gen = g_tc.file_gen;
+            have = true;
+        }
+    };
     {
         std::lock_guard<std::mutex> lk(g_tc.mu);
-        if (const auto it = g_tc.slots.find(key); it != g_tc.slots.end() && !it->second.bad) {
-            it->second.used = true;
-            found = it->second;
-        }
+        find_locked();
     }
-    if (!found.data) return false;
+    if (!have) return false;
+    std::vector<std::uint8_t> bytes;
+    const std::uint8_t* src = found.made.get();
+    bool read = src != nullptr;
+    // From the file: where the slot says, unless a write moved it since (then where it is now).
+    for (int tries = 0; !read && tries < 3; ++tries) {
+        {
+            std::lock_guard<std::mutex> fl(g_tc.file_mu);
+            if (g_tc.file_gen == gen) {
+                bytes.resize(found.size);
+                read = read_at_locked(found.off, bytes.data(), found.size);
+                if (!read) break;
+                src = bytes.data();
+                continue;
+            }
+        }
+        std::lock_guard<std::mutex> lk(g_tc.mu);
+        find_locked();
+        if (!have) return false;  // left out by the write
+        src = found.made.get();
+        read = src != nullptr;
+    }
     std::vector<std::uint8_t> raw(found.raw);
     uLongf n = static_cast<uLongf>(found.raw);
-    if (uncompress(raw.data(), &n, found.data, static_cast<uLong>(found.size)) == Z_OK && n == found.raw) {
+    if (read && uncompress(raw.data(), &n, src, static_cast<uLong>(found.size)) == Z_OK && n == found.raw) {
         Reader r{raw.data(), raw.data() + raw.size()};
         if (parse(r)) {
             g_tc.raw_hit_bytes.fetch_add(found.raw, std::memory_order_relaxed);
@@ -516,7 +604,8 @@ bool lookup(const Key& key, Parse&& parse) {
     }
     std::lock_guard<std::mutex> lk(g_tc.mu);
     if (const auto it = g_tc.slots.find(key); it != g_tc.slots.end()) it->second.bad = true;
-    g_tc.dirty = true;  // the next write leaves it out
+    g_tc.dirty = true;  // the next write leaves it out: the file written again
+    g_tc.rewrite = true;
     if (g_tc.bad.fetch_add(1) < 4) host_log("render: translation cache: an entry did not read back; translating it again");
     return false;
 }
@@ -526,22 +615,26 @@ thread_local bool t_bounded = false;  // translation_cache_bounded
 void store(const Key& key, const Writer& w) {
     if (t_bounded) {
         std::lock_guard<std::mutex> lk(g_tc.mu);
-        if (g_tc.bytes + w.out.size() / 4 > kMaxBytes) {  // a typical entry compresses to a third or less
+        if (g_tc.bytes + w.out.size() / 4 > g_max_bytes) {  // a typical entry compresses to a third or less
             g_tc.bounded_left_out.fetch_add(1, std::memory_order_relaxed);
             return;
         }
     }
     const auto t0 = std::chrono::steady_clock::now();
     uLongf n = compressBound(static_cast<uLong>(w.out.size()));
-    std::unique_ptr<std::uint8_t[]> data(new std::uint8_t[n]);
-    if (compress2(data.get(), &n, w.out.data(), static_cast<uLong>(w.out.size()), Z_BEST_SPEED) != Z_OK) return;
+    thread_local std::vector<std::uint8_t> scratch;
+    scratch.resize(n);
+    if (compress2(scratch.data(), &n, w.out.data(), static_cast<uLong>(w.out.size()), Z_BEST_SPEED) != Z_OK) return;
+    std::shared_ptr<std::uint8_t[]> data(new std::uint8_t[n]);  // as large as it compressed to: held until it is written
+    std::memcpy(data.get(), scratch.data(), n);
     {
         std::lock_guard<std::mutex> lk(g_tc.mu);
         Slot s;
-        s.data = data.get();
+        s.made = data;
         s.size = static_cast<std::uint32_t>(n);
         s.raw = static_cast<std::uint32_t>(w.out.size());
         s.used = true;
+        s.seq = ++g_tc.next_seq;
         auto [it, fresh] = g_tc.slots.try_emplace(key, s);
         if (!fresh && it->second.bad) {  // translated again because the entry did not read back: this one replaces it
             g_tc.bytes -= it->second.size;
@@ -549,7 +642,6 @@ void store(const Key& key, const Writer& w) {
             fresh = true;
         }
         if (fresh) {  // else another thread translated the same and kept its own
-            g_tc.made.push_back(std::move(data));
             g_tc.bytes += n;
             g_tc.dirty = true;
             g_tc.stored.fetch_add(1, std::memory_order_relaxed);
@@ -2059,6 +2151,21 @@ gcn::LiftResult lift_through_cache(const Key& key, const Lift& lift) {
 }
 }  // namespace
 
+namespace {
+bool file_size(std::FILE* f, std::uint64_t& size) {
+#if defined(_WIN32)
+    if (_fseeki64(f, 0, SEEK_END) != 0) return false;
+    const __int64 end = _ftelli64(f);
+#else
+    if (fseeko(f, 0, SEEK_END) != 0) return false;
+    const off_t end = ftello(f);
+#endif
+    if (end < 0) return false;
+    size = static_cast<std::uint64_t>(end);
+    return std::fseek(f, 0, SEEK_SET) == 0;
+}
+}  // namespace
+
 void translation_cache_load(const std::string& path) {
     // Once: a second device start keeps the first's slots, which lookups read
     // without a copy.
@@ -2071,63 +2178,160 @@ void translation_cache_load(const std::string& path) {
         return;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    {
-        // Read whole in one call (an istreambuf_iterator read was ~200 MB/s).
-        // A file past the cap and its slack is not one this build wrote.
-        std::ifstream in(path, std::ios::binary | std::ios::ate);
-        const std::streamoff size = in ? static_cast<std::streamoff>(in.tellg()) : 0;
-        if (size > 0 && static_cast<std::uint64_t>(size) <= kMaxBytes + (64ull << 20)) {
-            g_tc.file.resize(static_cast<std::size_t>(size));
-            in.seekg(0);
-            if (!in.read(reinterpret_cast<char*>(g_tc.file.data()), size)) g_tc.file.assign(1, 0);  // unreadable: start again
-        } else if (size > 0) {
-            g_tc.file.assign(1, 0);
+    // The header and the parts' indexes alone: each entry is read as it is
+    // taken (lookup), from the file kept open for them.
+    const std::string fingerprint = translator_fingerprint();
+    std::FILE* f = open_for_reads(path);
+    std::uint64_t size = 0;
+    if (f && (!file_size(f, size) || size == 0)) {
+        std::fclose(f);
+        f = nullptr;
+    }
+    bool header = false;
+    std::string theirs;
+    std::uint64_t pos = 0;
+    if (f) {
+        std::uint8_t h[12];
+        header = std::fread(h, 1, sizeof(h), f) == sizeof(h);
+        std::uint32_t magic = 0, version = 0, fp_len = 0;
+        if (header) {
+            std::memcpy(&magic, h, 4);
+            std::memcpy(&version, h + 4, 4);
+            std::memcpy(&fp_len, h + 8, 4);
+        }
+        header = header && magic == kMagic && version == kVersion && fp_len <= 256;
+        if (header) {
+            theirs.resize(fp_len);
+            header = std::fread(theirs.data(), 1, fp_len, f) == fp_len;
+            pos = 12 + std::uint64_t{fp_len};
         }
     }
-    const std::string fingerprint = translator_fingerprint();
-    Reader r{g_tc.file.data(), g_tc.file.data() + g_tc.file.size()};
-    bool header = g_tc.file.size() >= 16 && r.u32() == kMagic && r.u32() == kVersion;
-    const std::string theirs = header ? r.str() : std::string();
-    const std::uint32_t n = header ? r.u32() : 0;
-    header = header && r.ok;
-    if (g_tc.file.empty()) {
+    if (!f) {
         host_log("render: translation cache: none yet (%s); this run's translations are kept for the next start", path.c_str());
+        g_tc.rewrite = true;
     } else if (!header || theirs != fingerprint) {
         host_log("render: translation cache: %s (%s), starting again with this build's translator (%s)",
                  header ? "made by another build of the translator" : "not a file of this format", header ? theirs.c_str() : path.c_str(),
                  fingerprint.c_str());
-        g_tc.file.clear();
-        g_tc.file.shrink_to_fit();
+        std::fclose(f);
+        f = nullptr;
         g_tc.dirty = true;  // written over at the first save, even if nothing new comes
+        g_tc.rewrite = true;
     } else {
-        std::size_t dropped = 0;
-        for (std::uint32_t k = 0; k < n && r.ok; ++k) {
-            Key key;
-            key.a = r.u64();
-            key.b = r.u64();
-            Slot s;
-            s.raw = r.u32();
-            s.size = r.count(1);
-            if (!r.ok) break;
-            s.bad = s.raw > kMaxRaw;  // a damaged length: never allocated for
-            s.data = r.p;
-            r.p += s.size;
-            if (g_tc.slots.emplace(key, s).second) g_tc.bytes += s.size;
-            else ++dropped;
+        std::size_t dropped = 0, read = 0, promised = 0;
+        bool whole = true;
+        [[maybe_unused]] std::uint64_t used_end = 0, first_data = 0, later = 0;  // (the read-ahead's, where there is one)
+        std::vector<std::uint8_t> index;
+        while (pos < size) {
+            std::uint32_t ph[3] = {};
+            if (pos + sizeof(ph) > size || !read_at(f, pos, reinterpret_cast<std::uint8_t*>(ph), sizeof(ph)) || ph[0] != kPartMagic ||
+                ph[1] > kMaxEntries || ph[2] > ph[1] || pos + sizeof(ph) + std::uint64_t{ph[1]} * 24 > size) {
+                whole = false;
+                break;
+            }
+            const std::uint32_t n = ph[1];
+            promised += n;
+            index.resize(std::size_t{n} * 24);
+            if (!read_at(f, pos + sizeof(ph), index.data(), index.size())) {
+                whole = false;
+                break;
+            }
+            std::uint64_t off = pos + sizeof(ph) + index.size();
+            if (g_tc.parts == 0) first_data = off;
+            else if (!later) later = pos;
+            for (std::uint32_t k = 0; k < n; ++k) {
+                const std::uint8_t* e = index.data() + std::size_t{k} * 24;
+                Key key;
+                Slot sl;
+                std::memcpy(&key.a, e, 8);
+                std::memcpy(&key.b, e + 8, 8);
+                std::memcpy(&sl.raw, e + 16, 4);
+                std::memcpy(&sl.size, e + 20, 4);
+                if (off + sl.size > size) {  // past its end
+                    whole = false;
+                    break;
+                }
+                sl.off = off;
+                sl.bad = sl.raw > kMaxRaw;  // a damaged length: never allocated for
+                off += sl.size;
+                if (g_tc.parts == 0 && k < ph[2]) used_end = off;
+                ++read;
+                // A key in a later part is the entry made again: it replaces the earlier.
+                auto [it, fresh] = g_tc.slots.try_emplace(key, sl);
+                if (!fresh) {
+                    g_tc.bytes -= it->second.size;
+                    it->second = sl;
+                    ++dropped;
+                }
+                g_tc.bytes += sl.size;
+            }
+            if (!whole) break;
+            ++g_tc.parts;
+            pos = off;
         }
-        if (!r.ok) {
-            host_log("render: translation cache: the file ends early (%zu of %u entries read); the rest are translated again", g_tc.slots.size(), n);
+        if (!whole) {
+            host_log("render: translation cache: the file ends early (%zu of %zu entries read); the rest are translated again", read, promised);
             g_tc.dirty = true;
+            g_tc.rewrite = true;
         }
+        if (dropped) g_tc.rewrite = true;  // the earlier copies written out
+        g_tc.file = f;
+        g_tc.file_gen = 1;
+        g_tc.file_bytes = pos;
         g_tc.loaded = g_tc.slots.size();
-        host_log("render: translation cache: %zu translations and lifts from earlier runs (%.1f MiB, read in %llu ms); translator %s%s",
-                 g_tc.loaded, g_tc.file.size() / 1048576.0, static_cast<unsigned long long>(us_since(t0) / 1000), fingerprint.c_str(),
-                 dropped ? ", some keys twice" : "");
+#if defined(POSIX_FADV_WILLNEED)
+        // What the last start that wrote the file whole took - its first part's front - and every part added since, asked of
+        // the disk now: their stages are taken first.
+        if (used_end > first_data) posix_fadvise(fileno(f), static_cast<off_t>(first_data), static_cast<off_t>(used_end - first_data), POSIX_FADV_WILLNEED);
+        if (later) posix_fadvise(fileno(f), static_cast<off_t>(later), static_cast<off_t>(pos - later), POSIX_FADV_WILLNEED);
+#endif
+        host_log("render: translation cache: %zu translations and lifts from earlier runs (%.1f MiB in %u part%s; its indexes read in %llu ms, "
+                 "each entry as it is taken); translator %s",
+                 g_tc.loaded, size / 1048576.0, g_tc.parts, g_tc.parts == 1 ? "" : "s", static_cast<unsigned long long>(us_since(t0) / 1000),
+                 fingerprint.c_str());
     }
     g_tc.saved = std::chrono::steady_clock::now();
     g_tc.saved_bytes = g_tc.bytes;
     g_tc.ready.store(true, std::memory_order_release);
 }
+
+namespace {
+// The entries made since the last write, added to the file as a part of their
+// own where it is ours and has room: the entries in it stay where they are.
+// False when the part could not be written (the file is written again whole
+// at the next write; what it held is untouched).
+bool append_part(const std::string& path, const std::vector<std::pair<Key, Slot>>& made, std::uint64_t at) {
+    Writer w;
+    w.u32(kPartMagic);
+    w.u32(static_cast<std::uint32_t>(made.size()));
+    w.u32(static_cast<std::uint32_t>(made.size()));  // all of them this start's
+    for (const auto& [key, sl] : made) {
+        w.u64(key.a);
+        w.u64(key.b);
+        w.u32(sl.raw);
+        w.u32(sl.size);
+    }
+    std::FILE* f = std::fopen(path.c_str(), "r+b");
+    if (!f) return false;
+    // Where the file ends as this start knows it: else another wrote it meanwhile, and it is written again whole.
+    std::uint64_t size = 0;
+    bool ok = file_size(f, size) && size == at;
+#if defined(_WIN32)
+    ok = ok && _fseeki64(f, static_cast<__int64>(at), SEEK_SET) == 0;
+#else
+    ok = ok && fseeko(f, static_cast<off_t>(at), SEEK_SET) == 0;
+#endif
+    ok = ok && std::fwrite(w.out.data(), 1, w.out.size(), f) == w.out.size();
+    for (const auto& [key, sl] : made) ok = ok && std::fwrite(sl.made.get(), 1, sl.size, f) == sl.size;
+    ok = ok && std::fflush(f) == 0;
+#if defined(_WIN32)
+    ok = ok && _commit(_fileno(f)) == 0;
+#else
+    ok = ok && ::fdatasync(fileno(f)) == 0;
+#endif
+    return std::fclose(f) == 0 && ok;
+}
+}  // namespace
 
 void translation_cache_save(const std::string& path, bool force) {
     if (!g_tc.on || path.empty()) return;
@@ -2138,7 +2342,9 @@ void translation_cache_save(const std::string& path, bool force) {
         Slot slot;
     };
     std::vector<Out> out;
-    std::uint64_t fresh = 0;
+    std::vector<std::pair<Key, Slot>> made;
+    std::uint64_t fresh = 0, at = 0;
+    bool whole = false;
     {
         std::lock_guard<std::mutex> lk(g_tc.mu);
         if (!save_due_locked(force)) return;
@@ -2148,42 +2354,164 @@ void translation_cache_save(const std::string& path, bool force) {
         g_tc.saved = std::chrono::steady_clock::now();
         fresh = g_tc.bytes > g_tc.saved_bytes ? g_tc.bytes - g_tc.saved_bytes : 0;
         g_tc.saved_bytes = g_tc.bytes;
-        out.reserve(g_tc.slots.size());
-        for (const auto& [key, s] : g_tc.slots) {
-            if (!s.bad) out.push_back({key, s});
+        std::uint64_t made_bytes = 0;
+        for (const auto& [key, sl] : g_tc.slots) {
+            if (sl.made && !sl.bad) {
+                made.emplace_back(key, sl);
+                made_bytes += sl.size + 24;
+            }
+        }
+        // A part of its own for what is new, unless the file is to be written again whole: it is not there or not
+        // whole, an entry did not read back, it has its parts' fill, or the new part would take it past the cap.
+        at = g_tc.file_bytes;
+        whole = g_tc.rewrite || !g_tc.file || g_tc.parts >= kMaxParts || g_tc.file_bytes + made_bytes + 12 > g_max_bytes;
+        if (whole) {
+            out.reserve(g_tc.slots.size());
+            for (const auto& [key, sl] : g_tc.slots) {
+                if (!sl.bad) out.push_back({key, sl});
+            }
+            made.clear();
+        } else if (made.empty()) {
+            return;  // nothing new (a forced write at the exit after a part)
         }
     }
-    // Over the limits, what this run used goes first.
-    std::stable_sort(out.begin(), out.end(), [](const Out& x, const Out& y) { return x.slot.used && !y.slot.used; });
-    std::size_t keep = 0;
+    if (!whole) {
+        // In the order this start made them.
+        std::sort(made.begin(), made.end(), [](const auto& x, const auto& y) { return x.second.seq < y.second.seq; });
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!append_part(path, made, at)) {
+            host_log("render: adding to the translation cache at %s failed; it is written again whole at the next save", path.c_str());
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            g_tc.dirty = true;
+            g_tc.rewrite = true;
+            return;
+        }
+        std::uint64_t off = at + 12 + made.size() * 24, part = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            for (const auto& [key, sl] : made) {
+                const auto it = g_tc.slots.find(key);
+                if (it != g_tc.slots.end() && !it->second.bad && it->second.made == sl.made) {
+                    it->second.off = off;
+                    it->second.made.reset();
+                }
+                off += sl.size;
+                part += sl.size;
+            }
+            g_tc.file_bytes = off;
+            ++g_tc.parts;
+        }
+        host_log("render: translation cache saved: %zu translations and lifts added, %.1f MiB (the file %.1f MiB of %.0f, %u parts; written in %llu ms)",
+                 made.size(), part / 1048576.0, off / 1048576.0, g_max_bytes / 1048576.0, g_tc.parts,
+                 static_cast<unsigned long long>(us_since(t0) / 1000));
+        return;
+    }
+    // What this run took or made, in the order it first did - the order the
+    // next start takes them in, so that it reads the file front to back - and
+    // then the rest as the file held them. Over the limits, the rest goes first.
+    std::sort(out.begin(), out.end(), [](const Out& x, const Out& y) {
+        if (x.slot.used != y.slot.used) return x.slot.used;
+        return x.slot.used ? x.slot.seq < y.slot.seq : x.slot.off < y.slot.off;
+    });
+    std::size_t keep = 0, used = 0;
     std::uint64_t bytes = 0;
-    while (keep < out.size() && keep < kMaxEntries && bytes + out[keep].slot.size <= kMaxBytes) bytes += out[keep++].slot.size;
+    while (keep < out.size() && keep < kMaxEntries && bytes + out[keep].slot.size <= g_max_bytes) {
+        bytes += out[keep].slot.size;
+        if (out[keep++].slot.used) ++used;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     Writer head;
     head.u32(kMagic);
     head.u32(kVersion);
     head.str(translator_fingerprint());
+    head.u32(kPartMagic);
     head.u32(static_cast<std::uint32_t>(keep));
+    head.u32(static_cast<std::uint32_t>(used));
+    for (std::size_t k = 0; k < keep; ++k) {
+        head.u64(out[k].key.a);
+        head.u64(out[k].key.b);
+        head.u32(out[k].slot.raw);
+        head.u32(out[k].slot.size);
+    }
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
     // A chunk at a time: written at once, its write-back held every other file
-    // operation on a slow disk for as long - 1.5 s over NFS.
+    // operation on a slow disk for as long - 1.5 s over NFS. What is in the
+    // file now is read from it (only a write moves it, and this is the one).
     HostPacedFile f(path, path_tmp(path));
     bool ok = f.write(head.out.data(), head.out.size());
+    std::vector<std::uint64_t> offs(keep);
+    std::uint64_t off = head.out.size();
+    std::vector<std::uint8_t> bytes_of;
     for (std::size_t k = 0; k < keep && ok; ++k) {
-        Writer e;
-        e.u64(out[k].key.a);
-        e.u64(out[k].key.b);
-        e.u32(out[k].slot.raw);
-        e.u32(out[k].slot.size);
-        ok = f.write(e.out.data(), e.out.size()) && f.write(out[k].slot.data, out[k].slot.size);
+        const Slot& s = out[k].slot;
+        offs[k] = off;
+        off += s.size;
+        if (s.made) {
+            ok = f.write(s.made.get(), s.size);
+            continue;
+        }
+        bytes_of.resize(s.size);
+        {
+            std::lock_guard<std::mutex> fl(g_tc.file_mu);
+            ok = read_at_locked(s.off, bytes_of.data(), s.size);
+        }
+        ok = ok && f.write(bytes_of.data(), s.size);
     }
-    if (!ok || !f.commit()) {
+    // The open file is swapped for the new one, and the slots told where their
+    // entries lie in it: what this run made is now read from it too. Windows
+    // renames over no open file, so there it is closed for the rename.
+    bool committed = false;
+    {
+        std::lock_guard<std::mutex> fl(g_tc.file_mu);
+#if defined(_WIN32)
+        if (ok) {
+            if (g_tc.file) std::fclose(g_tc.file);
+            committed = f.commit();
+            g_tc.file = open_for_reads(path);  // the new file, or the old one when the rename failed
+        }
+        std::FILE* now = committed ? g_tc.file : nullptr;
+#else
+        committed = ok && f.commit();
+        std::FILE* now = committed ? open_for_reads(path) : nullptr;
+        if (now) {
+            if (g_tc.file) std::fclose(g_tc.file);
+            g_tc.file = now;
+        }
+#endif
+        if (now) {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            for (std::size_t k = 0; k < keep; ++k) {
+                const auto it = g_tc.slots.find(out[k].key);
+                // (A slot replaced since - it did not read back and was made again - is not the one written.)
+                if (it == g_tc.slots.end() || it->second.bad || it->second.made != out[k].slot.made) continue;
+                it->second.off = offs[k];
+                it->second.made.reset();
+            }
+            // What was left out of the file is gone from it: those this run made stay until a write has room.
+            std::uint64_t gone = 0;
+            for (std::size_t k = keep; k < out.size(); ++k) {
+                const auto it = g_tc.slots.find(out[k].key);
+                if (it == g_tc.slots.end() || it->second.made || it->second.bad) continue;
+                gone += it->second.size;
+                g_tc.slots.erase(it);
+            }
+            g_tc.bytes -= std::min(g_tc.bytes, gone);
+            g_tc.saved_bytes -= std::min(g_tc.saved_bytes, gone);
+            g_tc.file_bytes = off;
+            g_tc.parts = 1;
+            g_tc.rewrite = false;
+            ++g_tc.file_gen;
+        }
+    }
+    if (!committed) {
         host_log("render: saving the translation cache to %s failed", path.c_str());
+        std::lock_guard<std::mutex> lk(g_tc.mu);
+        g_tc.dirty = true;  // tried again at the next
         return;
     }
-    host_log("render: translation cache saved: %zu translations and lifts, %.1f MiB, %.1f MiB of it new (written in %llu ms)%s", keep,
-             bytes / 1048576.0, fresh / 1048576.0, static_cast<unsigned long long>(us_since(t0) / 1000),
+    host_log("render: translation cache saved whole: %zu translations and lifts, %.1f MiB (of %.0f), %.1f MiB of it new (written in %llu ms)%s", keep,
+             bytes / 1048576.0, g_max_bytes / 1048576.0, fresh / 1048576.0, static_cast<unsigned long long>(us_since(t0) / 1000),
              keep < out.size() ? ", the oldest left out" : "");
 }
 

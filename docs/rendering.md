@@ -684,7 +684,18 @@ the default, and nothing waits on DXC:
   recompiled about 3,200 DXC modules behind the game. Each mode now keeps a
   file of its own (`translation-cache.bin` for a set per draw,
   `translation-cache-bindless.bin`: `src/host/shader_cache_files.h`), and a
-  start loads only its own mode's.
+  start loads only its own mode's. A file holds up to 1 GiB in parts, each
+  its index ahead of its entries. A start reads the indexes alone (~100 bytes
+  an entry) and each entry as it takes it; a write adds a part of the entries
+  made since the last, and every 32 parts, at the cap or after an entry that
+  did not read back it writes the file again as one part - the entries the
+  start took first, in the order it took them (so the next start reads it
+  front to back), then the others, past the cap the oldest of those left out.
+  Until v0.2.40 the file was read whole and held while the game ran (255 MiB,
+  the Steam Deck's 16 GB included), written whole at every save (a minute
+  apart while new places brought DXC modules: 246 MiB for half a MiB new),
+  and its 256 MiB cap was 96% full after the twelve places of the tour, so a
+  longer session left out what the next one needed and compiled it again.
   When the caches are missing, or were made by another bbhost's translator or
   for another GPU or driver, the window recommends it - on the Shaders tab and
   in a line on the main tab, each with its button and the time it is likely
