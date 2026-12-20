@@ -217,8 +217,8 @@ ours writes nothing for twenty of them and returns the write pointer, the
 address no caller reads (`BBHOST_CP_DEAD_PACKETS=2` returns one no caller could
 follow instead, a check; `=0` writes the game's packets;
 `BBHOST_CP_DEAD_KEEP=<places>` keeps chosen ones writing, by their place in the
-table). The context-register writers write theirs while the command processor
-keeps a register file (its shadow and packet-path modes). `prepareFlip`'s
+table). The context-register writers write theirs only with
+`BBHOST_GX_SKIP_STATE_PACKETS=0`, a check. `prepareFlip`'s
 reservation writes the game's 64-dword NOP all the same: it changes where a
 frame's command buffer ends in its chunk, and without it the flips settled
 into a jittery pacing more often and Fishing Hamlet missed a refresh every

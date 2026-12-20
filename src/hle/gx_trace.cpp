@@ -4193,8 +4193,8 @@ const bool g_skip_state_packets = [] {
 std::atomic<std::uint64_t> g_state_packets_skipped[kKinds] = {};
 // The Gnm packet writers whose packets nothing reads any more - the command
 // processor's census found them: the ACQUIRE_MEM cache flushes the host's own
-// barriers replace, the context registers no draw reads while the register
-// file is not kept, Gnm's shader prefetch and prepareFlip's room for the
+// barriers replace, the context registers no draw reads, Gnm's shader
+// prefetch and prepareFlip's room for the
 // system's flip packets. They are ours, on the decomp list
 // (decomp/gx/dead_packets.cpp, which has their table), and
 // BBHOST_CP_DEAD_PACKETS says what the twenty dead ones write
@@ -6350,7 +6350,7 @@ void hle_gx_trace_arm(GuestMemory* mem) {
                  "packets); prepareFlip's reservation writes its NOP%s%s",
                  ours, kDeadWriterCount, nothing, g_dead_packets == 2 ? " and return an address no caller can follow" : "",
                  kept ? (std::string("; ") + std::to_string(kept) + " kept writing by BBHOST_CP_DEAD_KEEP").c_str() : "",
-                 on && !context_dead ? "; the context-register writers write theirs: the register file is kept" : "");
+                 on && !context_dead ? "; the context-register writers write theirs (BBHOST_GX_SKIP_STATE_PACKETS=0)" : "");
     }
     // BBHOST_GX_TOKEN_COUNTERS=2: the counters ride in the dispatch tokens, so
     // the DMA_DATA moves through GDS around a counting dispatch are not

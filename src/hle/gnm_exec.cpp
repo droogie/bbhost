@@ -88,9 +88,7 @@ constexpr std::uint32_t kSetShReg = 0x76;
 constexpr std::uint32_t kSetUconfigReg = 0x79;
 
 // No register file: the lists carry no register packet and no draw or dispatch packet runs, so nothing would write
-// one or read it. What still takes register-file pointers - a draw's (GpuDraw: zeros, `registers` false, as the pool's
-// commits pass them), a token's take, a fill's clears - is given these zeros.
-const std::uint32_t kNoRegisters[0x1000] = {};
+// one or read it; a draw, a token's take and a fill take nothing from one.
 
 std::atomic<std::uint64_t> g_dispatches{0}, g_dispatch_failed{0}, g_draws{0};
 thread_local std::uint64_t t_cb_lo = 0, t_cb_hi = 0;  // the packets the command processor is in (see defer_if_in_command_buffer)
@@ -310,12 +308,9 @@ void native_draw(const GpuDrawInputs* in, const char* kind) {
     g_draws.fetch_add(1);
     GpuDraw d;
     d.gx = in;
-    d.gx_render = true;
     d.gx_objects = o;
     d.gx_token = true;
     d.gx_token_kind = kind;
-    d.registers = false;
-    d.sh = d.ctx = d.uconfig = kNoRegisters;
     d.index_count = o->count;
     d.instance_count = o->instances ? o->instances : 1;
     d.index_va = o->indexed && o->index_known ? o->index_va : 0;
@@ -1693,12 +1688,9 @@ std::uint32_t run_following(const std::uint32_t* p, const GpuDrawInputs& first, 
                 if (o->geometry && o->count) {
                     GpuDraw d;
                     d.gx = in;
-                    d.gx_render = true;
                     d.gx_objects = o;
                     d.gx_token = true;
                     d.gx_token_kind = "native";
-                    d.registers = false;
-                    d.sh = d.ctx = d.uconfig = kNoRegisters;
                     d.index_count = o->count;
                     d.instance_count = o->instances ? o->instances : 1;
                     d.index_va = o->indexed && o->index_known ? o->index_va : 0;

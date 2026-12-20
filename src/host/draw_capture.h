@@ -98,7 +98,7 @@ struct CaptureDraw {
     bool lean = false;  // the no-fallback variant is bound
     CaptureTess tess;
     std::uint64_t flip = 0, draw_index = 0;
-    const char* source = "packets";  // "token": drawn from a host-draw token (BBHOST_GX_NATIVE=2)
+    const char* source = "gx";  // "token": drawn from a host-draw token
     CaptureStage stages[2];  // vertex, pixel
     const std::vector<std::uint32_t>* gs_spirv = nullptr;  // RECTLIST expansion, if any
     const std::vector<std::uint32_t>* fetch_words = nullptr;

@@ -55,10 +55,8 @@ struct GpuDispatch {
     const GxStageRecords* cs_records = nullptr;
 };
 
-// Everything a draw is decoded from, in register encodings. The PM4 path
-// copies it out of the command processor's register file; the GX backend
-// (BBHOST_GX_BACKEND, src/hle/gx_trace.cpp) builds it from
-// the GX objects the engine's draw call used.
+// Everything a draw is decoded from, in register encodings, built
+// (src/hle/gx_trace.cpp) from the GX objects the engine's draw call used.
 struct GpuDrawInputs {
     std::uint32_t vs_pgm[4] = {};        // SPI_SHADER_PGM_LO/HI/RSRC1/RSRC2_VS
     std::uint32_t ps_pgm[4] = {};        // SPI_SHADER_PGM_LO/HI/RSRC1/RSRC2_PS
@@ -132,35 +130,22 @@ struct GpuDrawInputs {
     std::uint64_t program_fp = 0;
 };
 
-// One draw as the command processor sees it: the register file plus the
-// draw packet's own fields. Register arrays are indexed by (reg - base).
+// One draw as the command processor hands it over: its inputs, built from the
+// objects the engine's draw call used (no register file), and its geometry.
 struct GpuDraw {
-    const std::uint32_t* sh;        // 0x2C00-based SH registers (0x400 entries)
-    const std::uint32_t* ctx;       // 0xA000-based context registers (0x1000 entries)
-    const std::uint32_t* uconfig;   // 0xC000-based user-config registers (0x400 entries)
     std::uint32_t index_count = 0;
     std::uint32_t instance_count = 1;
     std::uint64_t index_va = 0;     // 0: non-indexed (DRAW_INDEX_AUTO)
     std::uint32_t index_type = 0;   // 0: 16-bit, 1: 32-bit
     std::uint64_t indirect_va = 0;  // DRAW(_INDEX)_INDIRECT: GPU reads args here
-    // The same draw's inputs built from GX state, when the GX backend has them:
-    // `gx_render` draws from them, `gx_compare` checks them against the
-    // register file (both on with BBHOST_GX_BACKEND=1, compare only with =2).
+    // The draw's inputs, built from GX's objects (or the middleware's) at the
+    // call; a draw without them is not drawn.
     const GpuDrawInputs* gx = nullptr;
-    bool gx_render = false;
-    bool gx_compare = false;
     // The GX objects the draw was made with, when it came through a GX method.
     const struct GxDrawObjects* gx_objects = nullptr;
-    // Drawn from a host-draw token (BBHOST_GX_NATIVE=2) rather than a draw packet.
+    // Drawn from a host-draw token.
     bool gx_token = false;
     const char* gx_token_kind = nullptr;  // which: "native", "scaleform", "yebis" (diagnostics)
-    // `gx` supplies only the programs and their user data (YEBIS, whose commit
-    // the host replaced); everything else still comes from the register file,
-    // which its other packets wrote.
-    bool gx_partial = false;
-    // The command processor maintains the context register file (off by
-    // default once every draw is a token); checks against it only then.
-    bool registers = true;
 };
 
 // The GX objects behind one GX draw: context, pending-state block, the call
@@ -170,7 +155,7 @@ struct GxDrawObjects {
     std::uint64_t ctx = 0, state = 0, caller = 0;
     std::uint64_t call_flip = 0;  // the flip counter when the GX method was called
     std::uint64_t shader[6] = {};
-    const struct GxDrawRecords* records = nullptr;  // sampled draws only (BBHOST_GX_BIND_EVERY)
+    const struct GxDrawRecords* records = nullptr;  // the draw's resource records (null: none taken)
     // The draw's blend, depth-stencil and rasterizer state as
     // engine/gx_state.h ids, taken at the call while the objects were alive;
     // 0 where the registry did not know the object.
