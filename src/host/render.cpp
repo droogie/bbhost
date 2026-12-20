@@ -29106,11 +29106,6 @@ static bool draw_impl(const GpuDraw& d) {
             return false;
         }
     } else {
-        // Stage 7's compare (mw_compare.cpp): a records' draw keeps its targets' contents aside first; one it cannot is
-        // not drawn (today's is, alone).
-        if (MwCompare* const mc = t_mw_compare) [[unlikely]] {
-            if (!mw_compare_at_pass_locked(*mc, s.color, s.depth, s.depth_control, s.ps_va, stage_images)) return true;
-        }
         g_pass_profile_name = &bind_pl->profile_name;
         begin_pass(s, pass_key(s), sample_hazard);
         if (feedback_census_on()) note_feedback_loops(s, stage_images, 2, bind_pl->name);

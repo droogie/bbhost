@@ -2280,37 +2280,6 @@ void textures_forget_target_memos_locked(std::uint64_t a, std::uint64_t b);
 void copy_compare_record_locked(RtImage& a, RtImage& b, const char* why);
 std::string copy_compare_report_locked();
 bool copy_compare_comparable(VkFormat f);  // a format whose texels a fetch converts the same way for two images
-// Stage 7's compare (host/mw_native.h, mw_compare.cpp): a middleware draw drawn
-// from its GX records and today's way from the same contents of its targets.
-// draw_impl calls mw_compare_at_pass_locked before it begins the pass of a draw
-// drawn in order while t_mw_compare is set: the records' draw keeps its colour
-// targets' contents aside first (false: a draw the compare cannot keep - it is
-// not drawn, today's is alone); today's notes the targets it bound. Each target
-// is then compared with the records' result (mw_compare_record_locked: as
-// copy_compare_record_locked, counted and logged apart by `why`, `tag` naming
-// the draw).
-struct StageImages;
-struct MwCompare {
-    int phase = 0;                // 1 the records' draw, 2 today's
-    int skip = -1;                // why the records' draw was not drawn (mw_compare.cpp's outcomes), -1: it was not refused
-    bool kept = false;            // its targets' contents are kept aside
-    bool drew = false, today_drew = false;  // each reached its pass
-    std::uint64_t tag = 0;        // what names the draw (its pixel shader's address)
-    RtImage* target[8] = {};      // the records' draw's colour targets
-    RtImage* today[8] = {};       // today's draw's
-    // S7.4: the depth-stencil target a draw writes (or the only one it has), kept and compared as the colour ones.
-    const RtImage* depth = nullptr;
-    const RtImage* today_depth = nullptr;
-    bool depth_kept = false;
-    // The images and samplers the records' draw bound, by stage and binding (the bound-state compare at today's).
-    std::uint8_t nimages[2] = {}, nsamplers[2] = {};
-    VkImageView images[2][16] = {};
-    VkSampler samplers[2][16] = {};
-};
-extern thread_local constinit MwCompare* t_mw_compare;
-bool mw_compare_at_pass_locked(MwCompare& c, RtImage* const* color, const RtImage* depth, std::uint32_t depth_control, std::uint64_t tag,
-                               const StageImages* stage_images);
-bool mw_compare_record_locked(RtImage& target, RtImage& kept, const char* why, std::uint64_t tag);
 // Stage 7 (mw_copies.cpp): the middleware's known vertex and index bytes copied once each into a buffer of their own,
 // found again by their contents (their length and two hashes), wherever they lie now - made by the command processor
 // (under g.mu), found by any thread (S7.2: the pool's commits).
@@ -2323,7 +2292,6 @@ bool find(std::uint32_t bytes, const Key& key, Located& out);      // any thread
 bool make_locked(std::uint64_t va, std::uint32_t bytes, Located& out);  // the command processor, under g.mu
 std::string report();
 }  // namespace mw_copies
-std::string mw_compare_texels_report_locked();
 // compare: a coverage canary for a draw proven to write all of target `t` (copy_elide_decide_locked) - `t` filled with the
 // canary before the draw, and after it the texels still holding it counted on the GPU (against an image of the canary
 // alone); the counts for the report.

@@ -310,20 +310,18 @@ std::uint64_t hle_gx_depth_clear_rects_refused();
 // (hle_gnm_count_copy).
 constexpr std::uint32_t kGxCountCopyMagic = 0x43534242u;  // "BBSC"
 bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t* src, bool* check);
-// A Scaleform HAL draw (0x73e670, 0x73e6b0, 0x73e640)
-// writes a draw token built from the HAL's objects. BBHOST_GX_NATIVE_SCALEFORM=2
-// returns the draw's inputs (its objects through hle_gx_trace_objects) for the
-// CP to draw; =1 (shadow) keeps them for the draw packet that follows, which
-// hle_gx_scaleform_check compares against the register file.
+// A Scaleform HAL draw (0x73e670, 0x73e6b0, 0x73e640) or a utility draw
+// through the Gnm wrapper writes a draw token built from their objects. For a
+// draw whose record is in the map: the draw's inputs (its objects through
+// hle_gx_trace_objects) for the CP to draw.
 constexpr std::uint32_t kGxScaleformMagic = 0x46534242u;  // "BBSF"
 const GpuDrawInputs* hle_gx_scaleform_token(std::uint64_t id);
-// S7.4 (BBHOST_SF_OBJECTS): a Scaleform draw's GX records from its token's slot,
-// its uniform blocks placed in GX's ring (nullptr: today's way); the slot goes
-// back with hle_gx_native_release.
+// S7.4: a Scaleform draw's GX records from its token's slot, its uniform
+// blocks placed in GX's ring (nullptr: none there - its record is in the map);
+// the slot goes back with hle_gx_native_release.
 const GpuDrawInputs* hle_gx_scaleform_take(std::uint64_t id);
 // Its uniform blocks' lines (beside the token slot), asked for ahead of the take.
 void hle_gx_scaleform_prefetch(std::uint64_t id);
-bool hle_gx_scaleform_pending();
 void hle_gx_scaleform_report();  // exit report (also on SIGTERM)
 std::string hle_gx_scaleform_last();  // the last Scaleform token this thread drew: its tables and slots (diagnostics)
 // The register file: true when a shadow or packet-path mode is
@@ -363,8 +361,6 @@ struct GpuDispatchWriters {
 // user_reads: the user-data dwords the program reads (its translation's
 // liveness; 0xffff when not known).
 void hle_gx_dispatch_check(const GpuDispatch& regs, const GpuDispatchWriters* writers, std::uint32_t user_reads);
-void hle_gx_scaleform_check(std::uint32_t count, std::uint64_t index_va, std::uint32_t index_type, std::uint32_t instances,
-                            std::uint32_t prim, const std::uint32_t* sh, const std::uint32_t* ctx);
 void hle_gx_copy_token(std::uint64_t id);
 // YEBIS draws through its own D3D11-shaped context (0x15fbc40), whose commit
 // (0x15f9720) sets every stage's shader and resources on each draw - 392 dwords

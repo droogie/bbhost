@@ -1048,7 +1048,7 @@ void lookahead_tokens(const std::uint32_t* p) {
         if (p + 1 + cnt > end) break;
         // The middleware's draws drawn from their records (stage 7: YEBIS's, Scaleform's) sit in the same slots.
         if (((hdr >> 8) & 0xff) == kNop && cnt >= 3 &&
-            (p[1] == kGxNativeMagic || (mw && p[1] == kGxScaleformMagic && mw_native::sf_objects()) || (mw && p[1] == kGxYebisMagic))) {
+            (p[1] == kGxNativeMagic || (mw && (p[1] == kGxScaleformMagic || p[1] == kGxYebisMagic)))) {
             const std::uint64_t id = p[2] | (static_cast<std::uint64_t>(p[3]) << 32);
             if (depth == 3) hle_gx_native_prefetch_at(id, found);
             else hle_gx_native_prefetch(id, found == 0);
@@ -2335,21 +2335,13 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             // A Scaleform HAL draw's token.
             if (n >= 3 && b[0] == kGxScaleformMagic) {
                 const std::uint64_t sid = b[1] | (static_cast<std::uint64_t>(b[2]) << 32);
-                // S7.4 (BBHOST_SF_OBJECTS=1): from its GX records; =2 also today's way into its targets as they were
-                // before, the two compared (host_gpu_mw_compare).
-                if (const int objects = mw_native::sf_objects()) {
-                    if (mw_prefetch()) lookahead_tokens(b + n);  // (the next draws' slots, records and uniform blocks)
-                    if (const GpuDrawInputs* sin = hle_gx_scaleform_take(sid)) {
-                        if (objects == 2) host_gpu_mw_compare(kMwCompareBegin);
-                        native_draw(sin, "scaleform");
-                        hle_gx_native_release();
-                        if (objects == 2) {
-                            host_gpu_mw_compare(kMwCompareBetween);
-                            if (const GpuDrawInputs* in = hle_gx_scaleform_token(sid)) native_draw(in, "scaleform");
-                            host_gpu_mw_compare(kMwCompareEnd);
-                        }
-                        break;
-                    }
+                // S7.4: from its GX records; a wrapper draw, or a Scaleform draw its records could not express, from
+                // its record in the map.
+                if (mw_prefetch()) lookahead_tokens(b + n);  // (the next draws' slots, records and uniform blocks)
+                if (const GpuDrawInputs* sin = hle_gx_scaleform_take(sid)) {
+                    native_draw(sin, "scaleform");
+                    hle_gx_native_release();
+                    break;
                 }
                 if (const GpuDrawInputs* in = hle_gx_scaleform_token(sid)) native_draw(in, "scaleform");
             }

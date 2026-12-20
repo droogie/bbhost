@@ -430,15 +430,6 @@ void host_gpu_segment_skipped(std::uint64_t ns, bool lost);
 void host_gpu_segment_follows(bool follows);  // BBHOST_GXVK_SEGMENTS_FLAGS=needed: a ready segment follows this draw
 bool host_gpu_segment_flags_needed();
 std::string host_gpu_segment_report(bool spliced_part);  // the builder's line (false), the splices' (true)
-// Stage 7's compare (host/mw_native.h: BBHOST_YEBIS_OBJECTS=2): a middleware
-// draw from its GX records, then today's way into its targets as they were
-// before it - the records' draw's result kept aside, the targets put back -
-// and the two compared texel by texel on the GPU (mw_compare.cpp; its report
-// line says what differed). Begin before the records' draw, between before
-// today's, end after it, on the command processor's thread.
-enum : int { kMwCompareBegin, kMwCompareBetween, kMwCompareEnd };
-void host_gpu_mw_compare(int step);
-std::string host_gpu_mw_compare_report();
 // Runs queued work and waits for it; call before the command processor
 // reads or writes memory the shaders may touch.
 void host_gpu_flush();

@@ -1,6 +1,6 @@
 // Stage 7's switches (host/mw_native.h): a mode is 0, 1 or 2 as set and the
 // switch's default otherwise - unset, empty, out of range or not one digit.
-// BBHOST_SF_OBJECTS defaults to 1.
+// BBHOST_SF_KNOWN_VERTEX defaults to 0.
 #include "host/mw_native.h"
 
 #include <cstdio>
@@ -35,9 +35,9 @@ int main() {
     unsetenv("BBHOST_MW_NATIVE_TEST_B");
     check(mw_native::env_mode("BBHOST_MW_NATIVE_TEST_A", 1) == 0, "env: 0 turns a default-on switch off");
     check(mw_native::env_mode("BBHOST_MW_NATIVE_TEST_B", 1) == 1, "env: unset keeps the default");
-    // The process's own switches, as the run reads them: unset here.
-    unsetenv("BBHOST_SF_OBJECTS");
-    check(mw_native::sf_objects() == 1, "BBHOST_SF_OBJECTS defaults to 1");
+    // The process's own switch, as the run reads it: unset here.
+    unsetenv("BBHOST_SF_KNOWN_VERTEX");
+    check(mw_native::sf_known_vertex() == 0, "BBHOST_SF_KNOWN_VERTEX defaults to 0");
     if (g_failed) return 1;
     std::printf("mw_native_test: ok\n");
     return 0;

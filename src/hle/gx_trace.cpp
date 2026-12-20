@@ -402,16 +402,9 @@ const int g_native_om = [] {
 // 0x14762f0, 0x1476420, 0x1476390, 0x14764a0), the targets (0x14738b0,
 // 0x14739b0), the viewport (0x14765e0), the scissors, the blend,
 // depth-stencil, primitive and rasterizer words - and at the draw's
-// emitter writes a token built from it instead of the packet.
-// BBHOST_GX_NATIVE_UTILITY: 0 packet path, 1 shadow (token and packet, the
-// CP compares them), 2 native (the default with native GX draws).
-// BBHOST_GX_NATIVE_PASSES (bits): 1 the depth decompress pass is skipped, 2
-// the colour eliminate pass is skipped, 4 the clear pass is a fill token;
-// default 7, 0 leaves the passes as they are.
-const int g_native_utility = [] {
-    const char* e = std::getenv("BBHOST_GX_NATIVE_UTILITY");
-    return e && e[0] ? std::atoi(e) : 2;
-}();
+// emitter writes a token built from it instead of the packet. GX's depth
+// decompress and colour eliminate passes are skipped, and its depth-stencil
+// clear pass is a fill token.
 // A YEBIS draw is completed from the wrapper's context state - targets, blend,
 // depth-stencil, viewport, scissors, primitive and rasterizer words.
 bool wrapper_complete_inputs(std::uint64_t cb, GpuDrawInputs& in, std::uint32_t* index_type);
@@ -432,10 +425,6 @@ bool wrapper_complete_inputs(std::uint64_t cb, GpuDrawInputs& in, std::uint32_t*
 const int g_native_dispatch = [] {
     const char* e = std::getenv("BBHOST_GX_NATIVE_DISPATCH");
     return e && e[0] ? std::atoi(e) : 2;
-}();
-const int g_native_passes = [] {
-    const char* e = std::getenv("BBHOST_GX_NATIVE_PASSES");
-    return e && e[0] ? std::atoi(e) : 7;
 }();
 constexpr std::uint64_t kGammaPassDraw = 0x2ab70ff, kPresentDraw = 0x25d84a2;
 constexpr std::uint64_t kHtileSizeGetter = 0x1472630;
@@ -4015,29 +4004,14 @@ bool yebis_store(std::uint64_t id, const GpuDrawInputs& in, const GxDrawObjects&
     return true;
 }
 
-// What one of GX's clear passes costs, before deciding whether the family is
-// worth migrating: it draws a full-screen triangle a slice with a full state
-// save and restore, and the ring accounting puts the clear and copy passes at
-// 31% of the dwords - but dwords have not predicted CPU once this session.
-// An entry hook cannot time the method - it returns before it runs - so this
-// counts what a native clear would have to cover: calls and slices, one
-// full-screen triangle each. f: rdi ctx, rsi target, rdx resource, ecx first
-// slice, r8d slices.
+// GX's colour eliminate pass (the flush runs it to prepare a colour target:
+// CMASK/FMASK housekeeping the host has no equivalent for) is skipped; its
+// calls and slices are counted. f: rdi ctx, rsi target, rdx resource, ecx
+// first slice, r8d slices.
 std::atomic<std::uint64_t> g_clear_calls{0}, g_clear_slices{0};
-// BBHOST_GX_SKIP_CLEARS=1: do not run the pass at all. The flush runs it to
-// prepare a colour target, which on the hardware is partly CMASK/FMASK
-// housekeeping that bbhost has no equivalent for - so the first question is
-// whether anything it writes is visible here. If frames are unchanged the pass
-// is simply not needed; if they break it does real work and has to be migrated
-// rather than dropped.
-const bool g_skip_clears = [] {
-    const char* e = std::getenv("BBHOST_GX_SKIP_CLEARS");
-    return e && e[0] == '1';
-}();
-std::uint64_t clear_colour_cost(const std::uint64_t* f) {
+void clear_colour_cost(const std::uint64_t* f) {
     g_clear_calls.fetch_add(1, std::memory_order_relaxed);
     g_clear_slices.fetch_add(static_cast<std::uint32_t>(f[1]), std::memory_order_relaxed);
-    return g_skip_clears ? 1 : 0;
 }
 
 std::atomic<std::uint64_t> g_yebis_state_built{0}, g_yebis_state_missing{0};
@@ -4165,15 +4139,8 @@ std::uint64_t native_yebis(const std::uint64_t* f) {
 //     here for the buffer the HAL bound) and the draw gives the index offset
 //     and count; an instanced draw gives its instance count (0x73e610 wrote it
 //     as NUM_INSTANCES).
-// BBHOST_GX_NATIVE_SCALEFORM=1 (shadow) writes the token and lets the method
-// run; the command processor compares the token's inputs with the register
-// file at the draw packet that follows, by field. =2 (native, the default with
-// native GX draws) writes the token and returns: no flush, no draw packet, the
-// CP draws from the token. =0 leaves the HAL on the packet path.
-const int g_native_scaleform = [] {
-    const char* e = std::getenv("BBHOST_GX_NATIVE_SCALEFORM");
-    return e && e[0] ? std::atoi(e) : 2;
-}();
+// The hook writes the token and returns: no flush, no draw packet, the CP
+// draws from the token.
 // BBHOST_SF_UNIFORMS=0: a Scaleform draw's uniform block is read where the
 // game left it, when the command processor and the GPU get to the draw. By
 // default the token takes it at the call - the game writes the next frame's
@@ -4215,7 +4182,6 @@ struct ScaleformDraw {
     std::uint32_t blend_mode = 0, ds_mode = 0, raster_mode = 0;
     std::uint32_t hal_flags = 0, vp_flags = 0;
     std::int32_t rect[4] = {};
-    bool shadow = false;  // the method's packet follows: compare, do not draw
     std::int8_t uniform_slot[2] = {-1, -1};  // S7.4: the record slot of each stage's uniform block (-1: none)
 };
 // The wrapper's context state on a command buffer this thread writes, as its
@@ -4625,7 +4591,7 @@ std::atomic<std::uint64_t> g_sf_calls[3] = {}, g_sf_tokens{0}, g_sf_unwritten{0}
     g_sf_placed_failed{0}, g_sf_direct_layouts{0}, g_sf_no_viewport{0};
 std::set<std::uint64_t> g_sf_layouts_seen;  // under g_sf_mu
 
-// Stage 7's S7.4 (host/mw_native.h, BBHOST_SF_OBJECTS): a Scaleform HAL draw as
+// Stage 7's S7.4 (host/mw_native.h): a Scaleform HAL draw as
 // GX's records, built at the call on the render thread from what
 // build_scaleform_draw read - its shaders' input-usage tables in GX's dialect
 // (Gnm shader objects as YEBIS's: S7.1's conversion), each slot's words from
@@ -4800,8 +4766,8 @@ UniformSlot& uniform_slot(std::uint64_t id) {
     return slots[id & (kNativeSlots - 1)];
 }
 
-// `d`'s uniform blocks go with the slot: copied, or taken from `d` when `take_uniforms` (no map entry needs them).
-bool store(std::uint64_t id, const GpuDrawInputs& in, const GxDrawObjects& o, GxRecordsPtr records, ScaleformDraw& d, bool take_uniforms) {
+// `d`'s uniform blocks go with the slot: copied when small, else taken from `d` (no map entry needs them).
+bool store(std::uint64_t id, const GpuDrawInputs& in, const GxDrawObjects& o, GxRecordsPtr records, ScaleformDraw& d) {
     NativeSlot& slot = native_slot(id);
     int free_state = 0;
     if (!slot.state.compare_exchange_strong(free_state, 1, std::memory_order_acquire)) return false;
@@ -4819,10 +4785,8 @@ bool store(std::uint64_t id, const GpuDrawInputs& in, const GxDrawObjects& o, Gx
         u.dwords[k] = d.uniform_slot[k] >= 0 ? static_cast<std::uint16_t>(b.size()) : 0;
         if (u.dwords[k] <= kUniformInline) {
             if (u.dwords[k]) std::memcpy(u.inl[k], b.data(), 4ull * u.dwords[k]);
-        } else if (take_uniforms) {
-            u.big[k].swap(b);
         } else {
-            u.big[k].assign(b.begin(), b.end());
+            u.big[k].swap(b);
         }
     }
     slot.state.store(2, std::memory_order_release);
@@ -4842,19 +4806,18 @@ void unstore(std::uint64_t id) {
 
 // A Scaleform or wrapper draw: its record goes in the map, then its token in
 // the command buffer - so the command processor finds the record whenever it
-// walks the token - without g_sf_mu held over the write (write_native_token).
+// meets the token - without g_sf_mu held over the write (write_native_token).
 // S7.4: a draw whose records went into its token's slot (with its uniform
-// blocks) needs no map entry at BBHOST_SF_OBJECTS=1; =2 keeps it for today's draw.
+// blocks) needs no map entry.
 bool sf_record_then_token(std::uint64_t ctx, ScaleformDraw&& d, GxRecordsPtr records = {}, const GxDrawObjects* objects = nullptr,
                           const GpuDrawInputs* records_in = nullptr) {
     const std::uint64_t id = next_native_id();
     bool stored = false;
-    const bool map_too = mw_native::sf_objects() != 1;
     if (records && objects) {  // S7.4: its records in the token's slot (the CP takes them: hle_gx_scaleform_take)
-        stored = sf_obj::store(id, records_in ? *records_in : d.in, *objects, std::move(records), d, !map_too);
+        stored = sf_obj::store(id, records_in ? *records_in : d.in, *objects, std::move(records), d);
         sf_obj::g_why[stored ? sf_obj::kBuilt : sf_obj::kSlotBusy].fetch_add(1, std::memory_order_relaxed);
     }
-    const bool mapped = !stored || map_too;
+    const bool mapped = !stored;
     if (mapped) {
         std::lock_guard<std::mutex> lk(g_sf_mu);
         if (g_sf_draws.size() > 16384) g_sf_draws.clear();
@@ -5349,7 +5312,6 @@ void report() {
 
 // f: rdi HAL, esi count, (instanced: ecx instances), r8 index offset.
 std::uint64_t native_scaleform_draw(Kind kind, const std::uint64_t* f) {
-    if (!g_native_scaleform) return 0;
     g_sf_calls[kind - kScaleformDraw].fetch_add(1, std::memory_order_relaxed);
     ScaleformDraw d;
     SfRefusal why = kSfRefNoBuilder;
@@ -5370,23 +5332,21 @@ std::uint64_t native_scaleform_draw(Kind kind, const std::uint64_t* f) {
     // is not held over the write: the chunk's refill there can submit and
     // wait for the command processor, which takes the lock to look the id up
     // (a Steam Deck run froze that way at a load, the backlog full).
-    d.shadow = g_native_scaleform != 2;
-    // S7.4 (BBHOST_SF_OBJECTS): the draw as GX's records too, in its token's slot.
-    GxRecordsPtr records;
+    // S7.4: the draw as GX's records, in its token's slot; one they cannot
+    // express keeps its record in the map, as the wrapper's draws do (counted
+    // by why).
+    GxRecordsPtr records = new_records();
     GxDrawObjects ob{};
     GpuDrawInputs rin;
-    if (mw_native::sf_objects() && !d.shadow) {
-        records = new_records();
-        const sf_obj::Why why = sf_obj::build(d, ob, *records, rin);
-        if (why != sf_obj::kBuilt) {
-            sf_obj::g_why[why].fetch_add(1, std::memory_order_relaxed);
-            records.reset();
-        }
+    const sf_obj::Why ob_why = sf_obj::build(d, ob, *records, rin);
+    if (ob_why != sf_obj::kBuilt) {
+        sf_obj::g_why[ob_why].fetch_add(1, std::memory_order_relaxed);
+        records.reset();
     }
     const GxDrawObjects* const obp = records ? &ob : nullptr;
     if (!sf_record_then_token(ctx, std::move(d), std::move(records), obp, &rin)) return 0;
     g_sf_tokens.fetch_add(1, std::memory_order_relaxed);
-    return g_native_scaleform == 2 ? 1 : 0;
+    return 1;
 }
 
 void appendf(std::string& s, const char* fmt, ...);
@@ -5435,10 +5395,8 @@ bool wrapper_complete_inputs(std::uint64_t cb, GpuDrawInputs& in, std::uint32_t*
 
 // An emitter hook for a draw from a caller that is not a GX draw method (the
 // gamma pass, the present draw, whatever else emits through the wrapper): 0
-// not taken, 1 a token was written and the packet still goes (shadow), 2 the
-// token replaces the packet.
+// not taken, 2 the token replaces the packet.
 int wrapper_draw(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
-    if (!g_native_utility) return 0;
     const bool gx_caller = caller >= kGxImmediateLo && caller < kGxImmediateHi;
     if (gx_caller) return 0;
     if (kind == kEmitDispatch || kind == kEmitDispatchIndirect || kind == kEmitDispatchQueue) return 0;  // compute keeps its packets
@@ -5508,14 +5466,13 @@ int wrapper_draw(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
         d.obj.index_known = true;
     }
     if (!d.obj.count) return 0;
-    d.shadow = g_native_utility != 2;
     if (!sf_record_then_token(cb - 0x10, std::move(d))) return 0;
     g_wd_taken[caller == kPresentDraw ? 1 : caller == kGammaPassDraw ? 0 : 2].fetch_add(1, std::memory_order_relaxed);
     if (caller != kPresentDraw && caller != kGammaPassDraw) {
         std::lock_guard<std::mutex> lk(g_sf_mu);
         if (g_wd_taken_callers.size() < 64 || g_wd_taken_callers.count(caller)) ++g_wd_taken_callers[caller];
     }
-    return g_native_utility == 2 ? 2 : 1;
+    return 2;
 }
 
 // A dispatch emitted through the wrapper (GX's Dispatch method,
@@ -6419,7 +6376,7 @@ void report_dispatch_tokens() {
 // draw, so the draw is not needed.
 std::uint64_t native_clear_pass(const std::uint64_t* f) {
     if (g_clear_views && clear_dsv_view(f) && g_clear_views == 2) return 1;
-    if (!(g_native_passes & 4) || !g_native_fills) return 0;
+    if (!g_native_fills) return 0;
     const std::uint64_t ctx = f[5], view = f[4], res = f[3];
     if (!ctx || !view || !res) return 0;
     const std::uint32_t stencil = static_cast<std::uint32_t>(f[2]) & 0xff;
@@ -6471,7 +6428,7 @@ std::uint64_t native_clear_pass(const std::uint64_t* f) {
     std::vector<GuestFill> fills{fill};
     if (!fill_token(ctx, std::move(fills))) return 0;
     g_wd_clear_tokens.fetch_add(1, std::memory_order_relaxed);
-    return (g_native_passes & 8) ? 0 : 1;  // bit 8 (checks): the token and the pass both
+    return 1;
 }
 
 void report_wrapper_draws() {
@@ -6541,12 +6498,9 @@ GUEST_ABI std::uint64_t gx_hook(std::uint64_t id, const std::uint64_t* f) {
     if (id == kCopyBuffers || id == kCopyBuffer) return native_copy(static_cast<Kind>(id), f);
     if (id == kYebisDraw) return native_yebis(f);
     if (id == kClearColour) {
-        if (g_native_passes & 2) {
-            g_wd_skipped_colour.fetch_add(1, std::memory_order_relaxed);
-            clear_colour_cost(f);
-            return 1;
-        }
-        return clear_colour_cost(f);
+        g_wd_skipped_colour.fetch_add(1, std::memory_order_relaxed);
+        clear_colour_cost(f);
+        return 1;
     }
     if (id == kFill) return native_fill(f);
     if (id == kClearRtv) return native_clear_rtv(f);
@@ -6555,7 +6509,6 @@ GUEST_ABI std::uint64_t gx_hook(std::uint64_t id, const std::uint64_t* f) {
     if (id >= kScaleformDraw && id <= kScaleformDrawAuto) return native_scaleform_draw(static_cast<Kind>(id), f);
     if (id >= kSetIndexBuffer && id <= kSetCsQueue) return wrapper_note(static_cast<Kind>(id), f);
     if (id == kDepthDecompress) {
-        if (!(g_native_passes & 1)) return 0;
         g_wd_skipped_depth.fetch_add(1, std::memory_order_relaxed);
         return 1;
     }
@@ -7081,29 +7034,9 @@ void hle_gx_copy_token(std::uint64_t id) {
     }
 }
 
-// The CP walked a Scaleform draw token. Native mode
-// places the stage tables in the host ring, fills in the user-data pointers
-// and hands the inputs to the CP's draw; shadow mode keeps the record for the
-// draw packet that follows (hle_gx_scaleform_check).
-thread_local bool t_sf_pending = false;
-thread_local ScaleformDraw t_sf_rec;
-enum SfField {
-    kSfVsPgm, kSfPsPgm, kSfVsOutCntl, kSfPsRegs, kSfPsInputCntl, kSfVsTable, kSfPsTable, kSfVsSubTables, kSfPsSubTables, kSfVsValues,
-    kSfPsValues, kSfPrim, kSfTargetMask, kSfBlend, kSfColour, kSfDepthControl, kSfStencilControl, kSfStencilRef, kSfDepthTarget,
-    kSfSuScMode, kSfVte, kSfViewport, kSfScreenScissor, kSfGeometry, kSfInstances, kSfIndexOffset, kSfFields
-};
-const char* const kSfFieldName[kSfFields] = {
-    "the VS program", "the PS program", "PA_CL_VS_OUT_CNTL", "the PS's SPI/CB registers", "SPI_PS_INPUT_CNTL", "the VS table",
-    "the PS table", "the VS sub-table pointers", "the PS sub-table pointers", "the VS value slots", "the PS value slots",
-    "VGT_PRIMITIVE_TYPE", "CB_TARGET_MASK", "CB_BLEND0_CONTROL", "CB_COLOR0", "DB_DEPTH_CONTROL", "DB_STENCIL_CONTROL",
-    "DB_STENCILREFMASK", "the depth target", "PA_SU_SC_MODE_CNTL", "PA_CL_VTE_CNTL", "the viewport", "the screen scissor",
-    "the geometry", "NUM_INSTANCES", "VGT_INDX_OFFSET"};
-std::atomic<std::uint64_t> g_sf_compared{0}, g_sf_field_bad[kSfFields] = {}, g_sf_unnamed_set[2][16] = {};
-// The register-file fields a token does not carry, at the draws compared:
-// their distinct values, to choose what a token draw takes for them.
-std::map<std::string, std::map<std::uint32_t, std::uint64_t>> g_sf_inherited;  // under g_sf_mu
-std::atomic<std::uint64_t> g_sf_logged{0};
-
+// The CP met a Scaleform or wrapper draw's token whose record is in the map:
+// the stage tables placed in the host ring, the user-data pointers filled in,
+// the inputs handed to the CP's draw.
 bool sf_place_tables(ScaleformDraw& d) {
     for (int s = 0; s < 2; ++s) {
         SfStage& st = d.stage[s];
@@ -7148,8 +7081,7 @@ thread_local SfLast t_sf_last;
 // slot. Its uniform blocks - kept at the call beside the slot (sf_obj::
 // UniformSlot) - go into GX's tables ring here, as sf_place_tables puts them,
 // and the records' slot-13 V#s point there (memory GX's ring holds: known at
-// the draw). With BBHOST_SF_OBJECTS=2 today's record is in the map too, for the
-// compare's draw (hle_gx_scaleform_token takes it).
+// the draw).
 void hle_gx_scaleform_prefetch(std::uint64_t id) {
     const sf_obj::UniformSlot& u = sf_obj::uniform_slot(id);
     const auto* lines = reinterpret_cast<const char*>(&u);
@@ -7209,11 +7141,6 @@ const GpuDrawInputs* hle_gx_scaleform_token(std::uint64_t id) {
         d = std::move(it->second);
         g_sf_draws.erase(it);
     }
-    if (d.shadow) {
-        t_sf_rec = std::move(d);
-        t_sf_pending = true;
-        return nullptr;
-    }
     if (!sf_place_tables(d)) {
         g_sf_placed_failed.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
@@ -7243,192 +7170,25 @@ const GpuDrawInputs* hle_gx_scaleform_token(std::uint64_t id) {
     return &t_sf_in;
 }
 
-bool hle_gx_scaleform_pending() { return t_sf_pending; }
-
-bool hle_gx_shadow_wanted() {
-    return g_native_scaleform == 1 || g_native_utility == 1 ||
-           g_native_dispatch == 1;
-}
-
-void sf_compare(const ScaleformDraw& d, bool state_only, std::uint32_t count, std::uint64_t index_va, std::uint32_t index_type,
-                std::uint32_t instances, std::uint32_t prim, const std::uint32_t* sh, const std::uint32_t* ctx);
-
-void hle_gx_scaleform_check(std::uint32_t count, std::uint64_t index_va, std::uint32_t index_type, std::uint32_t instances,
-                            std::uint32_t prim, const std::uint32_t* sh, const std::uint32_t* ctx) {
-    t_sf_pending = false;
-    sf_compare(t_sf_rec, false, count, index_va, index_type, instances, prim, sh, ctx);
-}
-
-void sf_compare(const ScaleformDraw& d, bool state_only, std::uint32_t count, std::uint64_t index_va, std::uint32_t index_type,
-                std::uint32_t instances, std::uint32_t prim, const std::uint32_t* sh, const std::uint32_t* ctx) {
-    const GpuDrawInputs& in = d.in;
-    bool bad[kSfFields] = {};
-    std::string detail;
-    const auto differ = [&](SfField f, const char* what, std::uint64_t built, std::uint64_t regs) {
-        bad[f] = true;
-        if (detail.size() < 1500) appendf(detail, " %s built %llx registers %llx;", what, static_cast<ull>(built), static_cast<ull>(regs));
-    };
-    for (int i = 0; i < 4 && !state_only; ++i) {
-        if (in.vs_pgm[i] != sh[0x48 + i]) differ(kSfVsPgm, "vs_pgm", in.vs_pgm[i], sh[0x48 + i]);
-        if (in.ps_pgm[i] != sh[0x08 + i]) differ(kSfPsPgm, "ps_pgm", in.ps_pgm[i], sh[0x08 + i]);
-    }
-    if (state_only) goto state;
-    if (in.vs_out_cntl != ctx[0x207]) differ(kSfVsOutCntl, "vs_out_cntl", in.vs_out_cntl, ctx[0x207]);
-    if (in.ps_input_ena != ctx[0x1b3]) differ(kSfPsRegs, "ps_input_ena", in.ps_input_ena, ctx[0x1b3]);
-    if (in.ps_in_control != ctx[0x1b6]) differ(kSfPsRegs, "ps_in_control", in.ps_in_control, ctx[0x1b6]);
-    if (in.cb_shader_mask != ctx[0x8f]) differ(kSfPsRegs, "cb_shader_mask", in.cb_shader_mask, ctx[0x8f]);
-    if (in.ps_col_format != ctx[0x1c5]) differ(kSfPsRegs, "ps_col_format", in.ps_col_format, ctx[0x1c5]);
-    for (std::uint32_t i = 0; i < in.ps_input_count; ++i) {
-        if (in.ps_input_cntl[i] != ctx[0x191 + i]) differ(kSfPsInputCntl, "ps_input_cntl", in.ps_input_cntl[i], ctx[0x191 + i]);
-    }
-    // User data: the table's dwords at the register file's pointer against the
-    // copy; the sub-table pointers as offsets from it; the value slots as they
-    // are. Slots the token does not name that hold something are counted.
-    for (int s = 0; s < 2 && !state_only; ++s) {
-        const SfStage& st = d.stage[s];
-        const std::uint32_t* regs = sh + (s == 0 ? 0x4c : 0x0c);
-        const std::uint32_t* user = s == 0 ? in.vs_user : in.ps_user;
-        std::uint64_t base = 0;
-        for (int i = 0; i < st.nptrs; ++i) {
-            if (st.ptrs[i].off == 0) base = regs[st.ptrs[i].ud] | (static_cast<std::uint64_t>(regs[st.ptrs[i].ud + 1]) << 32);
-        }
-        if (!st.table.empty()) {
-            std::vector<std::uint32_t> theirs(st.table.size());
-            if (!base || !safe_read(base, theirs.data(), theirs.size() * 4)) {
-                differ(s ? kSfPsTable : kSfVsTable, "table pointer", 0, base);
-            } else if (theirs != st.table) {
-                std::size_t first = 0;
-                while (first < theirs.size() && theirs[first] == st.table[first]) ++first;
-                differ(s ? kSfPsTable : kSfVsTable, "table dword", st.table[first], theirs[first]);
-                if (detail.size() < 1500) appendf(detail, " (at dword %zu of %zu)", first, theirs.size());
-            }
-        }
-        for (int i = 0; i < st.nptrs; ++i) {
-            const std::uint64_t want = base + static_cast<std::uint64_t>(st.ptrs[i].off) * 4;
-            const std::uint64_t have = regs[st.ptrs[i].ud] | (static_cast<std::uint64_t>(regs[st.ptrs[i].ud + 1]) << 32);
-            if (have != want) differ(s ? kSfPsSubTables : kSfVsSubTables, "sub-table", want, have);
-        }
-        std::uint32_t pointer_slots = 0;
-        for (int i = 0; i < st.nptrs; ++i) pointer_slots |= 3u << st.ptrs[i].ud;
-        for (int k = 0; k < 16; ++k) {
-            if ((pointer_slots >> k) & 1) continue;
-            if ((st.named >> k) & 1) {
-                if (user[k] != regs[k]) differ(s ? kSfPsValues : kSfVsValues, "value slot", user[k], regs[k]);
-            } else if (regs[k]) {
-                g_sf_unnamed_set[s][k].fetch_add(1, std::memory_order_relaxed);
-                static std::atomic<int> unnamed_logs{0};
-                if (d.obj.caller != kSfHalDraw && unnamed_logs.fetch_add(1, std::memory_order_relaxed) < 12) {
-                    host_log("gx-wrapper: token from 0x%llx: %s user slot %d holds %08x in the register file, not in the wrapper's state",
-                             static_cast<ull>(d.obj.caller), s ? "PS" : "VS", k, regs[k]);
-                    if (d.obj.caller == kGammaPassDraw && unnamed_logs.load() == 1) {
-                        // The pass's GX shader objects (VS data_586c530, PS data_586c778): their user-data descriptors.
-                        for (std::uint64_t obj : {guest(0x586c530), guest(0x586c778)}) {
-                            const std::uint64_t table = rd64(obj + 0xe0), count = rd64(obj + 0xe8) & 0xff;
-                            std::string descs;
-                            for (std::uint64_t i = 0; i < count && table; ++i) appendf(descs, " %08x", rd32(table + 4 * i));
-                            host_log("gx-wrapper: shader object 0x%llx descriptors (%llu):%s", static_cast<ull>(gx_guest_to_bn(obj)),
-                                     static_cast<ull>(count), descs.c_str());
-                        }
-                    }
-                }
-            }
-        }
-    }
-state:
-    if (in.prim != prim) differ(kSfPrim, "prim", in.prim, prim);
-    if (in.target_mask != ctx[0x8e]) differ(kSfTargetMask, "target_mask", in.target_mask, ctx[0x8e]);
-    if (in.blend[0] != ctx[0x1e0]) differ(kSfBlend, "blend0", in.blend[0], ctx[0x1e0]);
-    for (int k = 0; k < 5; ++k) {
-        if (in.color[0][k] != ctx[0x318 + k]) differ(kSfColour, "color0", in.color[0][k], ctx[0x318 + k]);
-    }
-    // DB_DEPTH_CONTROL: with Z_ENABLE (bit 1) off the depth function is not
-    // read (YEBIS writes 0 where the flip's setter left ZFUNC always).
-    const auto ds_norm = [](std::uint32_t v) { return (v & 2) ? v : v & ~0x70u; };
-    if (ds_norm(in.depth_control) != ds_norm(ctx[0x200])) differ(kSfDepthControl, "depth_control", in.depth_control, ctx[0x200]);
-    if (in.stencil_control != ctx[0x10b]) differ(kSfStencilControl, "stencil_control", in.stencil_control, ctx[0x10b]);
-    // The reference is only written for a mode with stencil on (0x73de50).
-    if ((in.depth_control & 1) && in.stencil_ref != ctx[0x10c]) differ(kSfStencilRef, "stencil_ref", in.stencil_ref, ctx[0x10c]);
-    if (in.z_info != ctx[0x10]) differ(kSfDepthTarget, "z_info", in.z_info, ctx[0x10]);
-    if (in.stencil_info != ctx[0x11]) differ(kSfDepthTarget, "stencil_info", in.stencil_info, ctx[0x11]);
-    // No depth target (0x14739b0 with none writes Z_INFO and STENCIL_INFO 0 and
-    // leaves the rest): the other words are not read.
-    if (in.z_info || ctx[0x10]) {
-        if (in.z_read_base != ctx[0x12]) differ(kSfDepthTarget, "z_read_base", in.z_read_base, ctx[0x12]);
-        if (in.depth_size != ctx[0x16]) differ(kSfDepthTarget, "depth_size", in.depth_size, ctx[0x16]);
-        if (in.depth_view != ctx[0x02]) differ(kSfDepthTarget, "depth_view", in.depth_view, ctx[0x02]);
-        if (in.htile_base != ctx[0x05]) differ(kSfDepthTarget, "htile_base", in.htile_base, ctx[0x05]);
-    }
-    // PA_SU_SC_MODE_CNTL: with POLY_MODE (bits 3-4) off the polygon types
-    // (bits 5-10) are not read.
-    const auto su_norm = [](std::uint32_t v) { return ((v >> 3) & 3) ? v : v & ~0x7e0u; };
-    if (su_norm(in.su_sc_mode) != su_norm(ctx[0x205])) differ(kSfSuScMode, "su_sc_mode", in.su_sc_mode, ctx[0x205]);
-    if (in.vte_cntl != ctx[0x206]) differ(kSfVte, "vte_cntl", in.vte_cntl, ctx[0x206]);
-    for (int k = 0; k < 6; ++k) {
-        std::uint32_t built;
-        std::memcpy(&built, &in.vport[k], 4);
-        if (built != ctx[0x10f + k]) differ(kSfViewport, "vport", built, ctx[0x10f + k]);
-    }
-    if (in.screen_scissor[0] != ctx[0x0c] || in.screen_scissor[1] != ctx[0x0d]) {
-        differ(kSfScreenScissor, "screen_scissor", (static_cast<std::uint64_t>(in.screen_scissor[0]) << 32) | in.screen_scissor[1],
-               (static_cast<std::uint64_t>(ctx[0x0c]) << 32) | ctx[0x0d]);
-    }
-    if (d.obj.count != count) differ(kSfGeometry, "count", d.obj.count, count);
-    if (d.obj.indexed != (index_va != 0)) differ(kSfGeometry, "indexed", d.obj.indexed, index_va != 0);
-    if (d.obj.indexed && d.obj.index_va != index_va) differ(kSfGeometry, "index_va", d.obj.index_va, index_va);
-    if (d.obj.indexed && d.obj.index_type != index_type) differ(kSfGeometry, "index_type", d.obj.index_type, index_type);
-    if (d.obj.instances != (instances ? instances : 1)) differ(kSfInstances, "instances", d.obj.instances, instances);
-    if (ctx[0x102] != 0) differ(kSfIndexOffset, "indx_offset", 0, ctx[0x102]);
-    g_sf_compared.fetch_add(1, std::memory_order_relaxed);
-    bool any = false;
-    for (int k = 0; k < kSfFields; ++k) {
-        if (!bad[k]) continue;
-        any = true;
-        g_sf_field_bad[k].fetch_add(1, std::memory_order_relaxed);
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_sf_mu);
-        const auto note = [&](const char* name, std::uint32_t v) {
-            auto& m = g_sf_inherited[name];
-            if (m.size() < 8 || m.count(v)) ++m[v];
-        };
-        note("PA_CL_CLIP_CNTL", ctx[0x204]);
-        note("PA_SC_GENERIC_SCISSOR_TL", ctx[0x90]);
-        note("PA_SC_GENERIC_SCISSOR_BR", ctx[0x91]);
-        note("PA_SC_VPORT_SCISSOR_0_TL", ctx[0x94]);
-        note("PA_SC_VPORT_SCISSOR_0_BR", ctx[0x95]);
-        note("PA_SC_MODE_CNTL_0", ctx[0x292]);
-        note("DB_RENDER_CONTROL", ctx[0x000]);
-        note("CB_COLOR_CONTROL", ctx[0x202]);
-        note("DB_DEPTH_BOUNDS_MIN", ctx[0x008]);
-        note("DB_DEPTH_BOUNDS_MAX", ctx[0x009]);
-        note("CB_BLEND1_CONTROL", ctx[0x1e1]);
-    }
-    if (any && g_sf_logged.fetch_add(1, std::memory_order_relaxed) < 24) {
-        host_log("gx-scaleform: token from 0x%llx (blend mode %u, depth-stencil mode %u, raster mode %u, HAL flags %08x, VP flags %08x, "
-                 "rect %d,%d-%d,%d) differs from the draw packet:%s",
-                 static_cast<ull>(d.obj.caller), d.blend_mode, d.ds_mode, d.raster_mode, d.hal_flags, d.vp_flags, d.rect[0], d.rect[1], d.rect[2],
-                 d.rect[3], detail.c_str());
-    }
-}
+bool hle_gx_shadow_wanted() { return g_native_dispatch == 1; }
 
 // At exit (main.cpp's exit_reports), not in the periodic report.
 void report_scaleform() {
     sf_census::report();
-    if (const int objects = mw_native::sf_objects()) {
+    {
         std::string why;
         for (int k = 0; k < sf_obj::kWhys; ++k)
             if (const std::uint64_t n = sf_obj::g_why[k].load()) appendf(why, " %s %llu;", sf_obj::kWhyName[k], static_cast<ull>(n));
-        host_log("gx-scaleform: by identity (S7.4, BBHOST_SF_OBJECTS=%d):%s taken by the CP %llu (uniform blocks placed %llu, not %llu; "
+        host_log("gx-scaleform: by identity (S7.4):%s taken by the CP %llu (uniform blocks placed %llu, not %llu; "
                  "no record in the map %llu); textures by an id %llu (a plane's or a GX texture's), by their words %llu; "
                  "colour targets by generation %llu, "
-                 "not %llu; depth-stencil by generation %llu, not %llu", objects, why.empty() ? " none;" : why.c_str(),
+                 "not %llu; depth-stencil by generation %llu, not %llu", why.empty() ? " none;" : why.c_str(),
                  static_cast<ull>(sf_obj::g_taken.load()), static_cast<ull>(sf_obj::g_placed.load()), static_cast<ull>(sf_obj::g_place_failed.load()),
                  static_cast<ull>(sf_obj::g_unmatched.load()), static_cast<ull>(sf_obj::g_tex_by_id.load()),
                  static_cast<ull>(sf_obj::g_tex_by_words.load()), static_cast<ull>(sf_obj::g_rt_by_gen.load()),
                  static_cast<ull>(sf_obj::g_rt_no_gen.load()), static_cast<ull>(sf_obj::g_ds_by_gen.load()),
                  static_cast<ull>(sf_obj::g_ds_no_gen.load()));
         host_log("gx-scaleform:   textures %s", gx_scaleform_view_report().c_str());
-        if (objects == 2) host_log("gx-scaleform:   compared (BBHOST_SF_OBJECTS=2): %s", host_gpu_mw_compare_report().c_str());
     }
     std::uint64_t calls = 0;
     for (const auto& c : g_sf_calls) calls += c.load();
@@ -7448,27 +7208,6 @@ void report_scaleform() {
              static_cast<ull>(g_sf_calls[2].load()), static_cast<ull>(g_sf_tokens.load()), static_cast<ull>(g_sf_unwritten.load()),
              refused.empty() ? " none;" : refused.c_str(), static_cast<ull>(g_sf_direct_layouts.load()), static_cast<ull>(g_sf_no_viewport.load()),
              static_cast<ull>(g_sf_unmatched.load()), static_cast<ull>(g_sf_placed_failed.load()), static_cast<ull>(g_sf_drawn.load()), pending);
-    if (const std::uint64_t compared = g_sf_compared.load()) {
-        std::string fields;
-        for (int k = 0; k < kSfFields; ++k) {
-            if (const std::uint64_t n = g_sf_field_bad[k].load()) appendf(fields, " %s %llu;", kSfFieldName[k], static_cast<ull>(n));
-        }
-        host_log("gx-scaleform: shadow: %llu draws compared; fields differing:%s", static_cast<ull>(compared),
-                 fields.empty() ? " none" : fields.c_str());
-        std::string unnamed;
-        for (int s = 0; s < 2; ++s) {
-            for (int k = 0; k < 16; ++k) {
-                if (const std::uint64_t n = g_sf_unnamed_set[s][k].load()) appendf(unnamed, " %s[%d] %llu;", s ? "PS" : "VS", k, static_cast<ull>(n));
-            }
-        }
-        host_log("gx-scaleform: shadow: user-data slots the token does not name that hold a value:%s", unnamed.empty() ? " none" : unnamed.c_str());
-        std::lock_guard<std::mutex> lk(g_sf_mu);
-        for (const auto& [name, values] : g_sf_inherited) {
-            std::string vs;
-            for (const auto& [v, n] : values) appendf(vs, " %08x x%llu;", v, static_cast<ull>(n));
-            host_log("gx-scaleform: shadow: %s at the draws:%s", name.c_str(), vs.c_str());
-        }
-    }
 }
 std::string hle_gx_scaleform_last() {
     const SfLast& l = t_sf_last;

@@ -13,13 +13,8 @@
 //
 // YEBIS's draws are always drawn by identity, the frame's colour and depth PPFX
 // hands YEBIS (its wrappers of GX textures) with them: their views named by the
-// GX resource's generation.
-//
-// The switches, read once:
-//   BBHOST_SF_OBJECTS     1 Scaleform's draws from GX's records built at the
-//                         HAL's draw call (the default), 0 as before them,
-//                         2 compare (both drawn - colour, depth and stencil -
-//                         compared)
+// GX resource's generation; Scaleform's from GX's records built at the HAL's
+// draw call.
 #pragma once
 
 #include <cstdint>
@@ -34,13 +29,6 @@ inline int mode_of(const char* value, int fallback) {
 }
 inline int env_mode(const char* name, int fallback) { return mode_of(std::getenv(name), fallback); }
 
-// BBHOST_SF_OBJECTS (S7.4): 1 Scaleform's draws from GX's records built at
-// the HAL's draw call (the default), 0 as before them, 2 both drawn and
-// compared.
-inline int sf_objects() {
-    static const int mode = env_mode("BBHOST_SF_OBJECTS", 1);
-    return mode;
-}
 // BBHOST_SF_KNOWN_VERTEX: Scaleform's vertex records as memory whose bytes are known (1: copied by their bytes, as
 // YEBIS's geometry is - what the draw pool's list mode will need), or (0, the default) bound as before S7.4: through
 // the buffer shadow's mirror of Scaleform's mesh cache. In order the mirror is the cheaper: hundreds of small meshes
