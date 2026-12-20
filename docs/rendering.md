@@ -50,9 +50,10 @@ buffers: it runs the packets it acts on in them, handed over as their host
 lists hold them (below), mostly to take the tokens in their order. What else it does is the
 completions the game waits on - the labels GX's block pools, its command arena,
 Map and its queries' results, YEBIS's flush counter and Scaleform's fences are
-written with, which it records on the GPU's timeline - and a few waits and
-constant-engine writes outside GX (YEBIS's own drains, the flip's, Gnmx's
-constant update engine). GX's pipeline drains are barrier tokens: the CP's own
+written with, which it records on the GPU's timeline - and a few waits outside
+GX (YEBIS's own drains, the flip's). No constant engine runs: the game's
+constant-engine buffers only write constant RAM that no dump reads, and are
+dropped. GX's pipeline drains are barrier tokens: the CP's own
 writes after one go behind the work before it, with no label and no wait.
 Occlusion queries are tokens from GX's Begin and End, measured by the
 renderer's own queries. The packets nothing on the host reads - the cache

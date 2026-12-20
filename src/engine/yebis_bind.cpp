@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
 #include <thread>
 
 namespace {
@@ -158,9 +157,8 @@ struct Building {
     ~Building() { g_building.fetch_sub(1, std::memory_order_acq_rel); }
 };
 std::atomic<std::uint64_t> g_cmp_checked{0}, g_cmp_bad{0};
-std::atomic<std::uint64_t> g_verify_checked{0}, g_verify_bad{0}, g_verify_bytes{0}, g_verify_seen{0}, g_verify_stashed{0};
 std::atomic<std::uint64_t> g_unknown_type[32] = {};
-std::atomic<int> g_cmp_logged{0}, g_verify_logged{0};
+std::atomic<int> g_cmp_logged{0};
 std::atomic<std::uint32_t> g_ring_depth[32] = {}, g_ring_stride[32] = {};
 void note_ring(std::uint32_t type, std::uint32_t count, std::uint32_t stride) {
     g_ring_depth[type & 31].store(count, std::memory_order_relaxed);
@@ -168,17 +166,6 @@ void note_ring(std::uint32_t type, std::uint32_t count, std::uint32_t stride) {
 }
 
 int g_mode = -1;
-bool g_verify = false;
-
-// The stashed windows, oldest first, for the verify check.
-struct Stashed {
-    std::uint32_t ce, at, bytes;
-    bool taken;
-};
-constexpr int kStashed = 256;
-Stashed g_stashed[kStashed];
-unsigned g_stash_head = 0, g_stash_tail = 0;  // under g_stash_mu
-std::mutex g_stash_mu;
 
 // sub_15f8f70: the records the game has marked, into the mirror at the offset
 // they have in the array, and the marks cleared. `first` is where this slot's
@@ -218,13 +205,6 @@ std::uint32_t arena_room(std::uint32_t bytes, std::uint64_t* seq) {
 std::uint32_t stash(std::uint32_t ce, std::uint32_t bytes, std::uint64_t* seq) {
     const std::uint32_t at = arena_room(bytes, seq);
     std::memcpy(g_arena + at, g_mirror + ce, bytes);
-    if (g_verify) {
-        std::lock_guard<std::mutex> lk(g_stash_mu);
-        g_verify_stashed.fetch_add(1, std::memory_order_relaxed);
-        g_stashed[g_stash_tail % kStashed] = {ce, at, bytes, false};
-        ++g_stash_tail;
-        if (g_stash_tail - g_stash_head > kStashed) g_stash_head = g_stash_tail - kStashed;
-    }
     return at;
 }
 
@@ -236,13 +216,10 @@ int mode() {
     if (g_mode < 0) {
         const char* e = std::getenv("BBHOST_YEBIS_BIND");
         g_mode = e ? std::atoi(e) : 1;
-        const char* v = std::getenv("BBHOST_YEBIS_BIND_VERIFY");
-        g_verify = v && v[0] == '1';
         if (g_mode) g_arena = new std::uint8_t[kArenaBytes + kMaxWindow]();
     }
     return g_mode;
 }
-bool verifying() { return g_verify; }
 
 bool table_known(std::uint64_t table, std::uint32_t count) {
     if (count > 64) return false;
@@ -500,34 +477,6 @@ void compare(int stage, const std::uint64_t* mine, const std::uint64_t* theirs, 
     }
 }
 
-void check_dump(std::uint32_t off, const void* ce, std::uint32_t bytes) {
-    g_verify_seen.fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lk(g_stash_mu);
-    // The oldest window of this shape that no dump has taken: GX's own dumps
-    // come down the same stream and simply never match.
-    for (unsigned i = g_stash_head; i != g_stash_tail; ++i) {
-        Stashed& s = g_stashed[i % kStashed];
-        if (s.taken || s.ce != off || s.bytes != bytes) continue;
-        s.taken = true;
-        while (g_stash_head != g_stash_tail && g_stashed[g_stash_head % kStashed].taken) ++g_stash_head;
-        g_verify_checked.fetch_add(1, std::memory_order_relaxed);
-        g_verify_bytes.fetch_add(bytes, std::memory_order_relaxed);
-        if (std::memcmp(ce, g_arena + s.at, bytes) == 0) return;
-        g_verify_bad.fetch_add(1, std::memory_order_relaxed);
-        if (g_verify_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
-            std::uint32_t first = 0;
-            for (std::uint32_t k = 0; k < bytes; ++k) {
-                if (static_cast<const std::uint8_t*>(ce)[k] != g_arena[s.at + k]) {
-                    first = k;
-                    break;
-                }
-            }
-            host_log("yebis-bind: the window at constant RAM +0x%x (%u bytes) differs from ours at byte %u", off, bytes, first);
-        }
-        return;
-    }
-}
-
 void report() {
     if (mode() == 0) return;
     host_log("yebis-bind: %llu stages built natively, %llu draws fell back to the builder%s; %llu windows written (%llu MiB), "
@@ -570,12 +519,6 @@ void report() {
     if (g_cmp_checked.load()) {
         host_log("yebis-bind: %llu addresses checked against the builder, %llu differ", static_cast<ull>(g_cmp_checked.load()),
                  static_cast<ull>(g_cmp_bad.load()));
-    }
-    if (g_verify_checked.load()) {
-        host_log("yebis-bind: %llu constant-RAM dumps walked, %llu of our %llu windows matched one (%llu MiB), %llu differ",
-                 static_cast<ull>(g_verify_seen.load()), static_cast<ull>(g_verify_checked.load()),
-                 static_cast<ull>(g_verify_stashed.load()), static_cast<ull>(g_verify_bytes.load() >> 20),
-                 static_cast<ull>(g_verify_bad.load()));
     }
 }
 

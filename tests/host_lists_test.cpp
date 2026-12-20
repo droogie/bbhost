@@ -239,7 +239,8 @@ int check_programs() {
 
     // A constant-engine buffer: inert when all it does stays in the constant engine - the game's own (five NOPs of one
     // dword, then a constant-RAM write), loads, the counters - not with a constant-RAM dump, a call, a write to memory
-    // or a token in it. Read as ce_step reads it: a packet running past the end ends it, a type-0 header skips its count.
+    // or a token in it. Read as the constant engine would step it: a packet running past the end ends it, a type-0
+    // header skips its count.
     {
         std::uint32_t c[64] = {};
         for (int k = 0; k < 5; ++k) c[2 * k] = hdr3(0x10, 2);

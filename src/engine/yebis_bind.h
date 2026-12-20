@@ -32,7 +32,6 @@
 //
 // BBHOST_YEBIS_BIND: 0 the guest builder, 1 ours (default), 2 compare - ours
 // predicts, the guest's runs, and every address is checked against it.
-// BBHOST_YEBIS_BIND_VERIFY=1 also checks every window against constant RAM.
 
 #include <cstdint>
 
@@ -95,10 +94,6 @@ void run_ordered(const Work& work);
 // Compare mode: what a stage predicted, against what the guest builder left.
 void compare(int stage, const std::uint64_t* mine, const std::uint64_t* theirs, std::uint32_t count);
 
-// BBHOST_YEBIS_BIND_VERIFY=1: the window we stashed, against the one the
-// guest's constant engine dumped for the same draw.
-void check_dump(std::uint32_t off, const void* ce, std::uint32_t bytes);
-bool verifying();
 
 // Stage 7 (BBHOST_YEBIS_OBJECTS): `bytes` of the constant-RAM mirror at byte
 // offset `ce` - a window as build_stage left it for the draw just built (what

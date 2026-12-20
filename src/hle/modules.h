@@ -81,13 +81,11 @@ std::uint64_t hle_kernel_write_watch_alias(std::uint64_t va, std::size_t len, Wr
 // Queue command buffers for the command-processor thread; `done` runs after they execute.
 // queue_id 0 = graphics ring; compute rings use their sceGnmMapComputeQueue id.
 // `ce_cbs` are the constant-engine buffers (the CCBs) paired with `cbs` by
-// index; the command processor interleaves them the way the hardware does.
+// index: one that does nothing outside constant RAM is dropped, any other is
+// counted and not run (host/cp_handover.h).
 void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*, std::size_t>>& cbs,
                           std::function<void()> done,
                           const std::vector<std::pair<const void*, std::size_t>>& ce_cbs = {});
-// BBHOST_CE_HISTORY=1 (diagnostic, CP thread only): log which DumpConstRam
-// produced the memory at `va` and the WriteConstRam packets that filled it.
-void hle_gnm_explain_table(std::uint64_t va, std::size_t bytes);
 void hle_gnm_cp_drain();
 std::uint64_t hle_gnm_cp_backlog();
 // BBHOST_FLIP_TIMELINE=2 (hle/gnm.cpp): the game's main loop let a frame go (engine/frame_rate.cpp), and

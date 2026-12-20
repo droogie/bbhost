@@ -6,7 +6,6 @@
 #include "hle/common.h"
 #include "core/profile.h"
 #include "core/portable.h"
-#include "engine/yebis_bind.h"
 #include "engine/frame_rate.h"
 #include "core/host_clock.h"
 #include "host/frame_stats.h"
@@ -98,13 +97,6 @@ struct CpRegs {
 };
 thread_local CpRegs t_regs;
 
-// The constant engine's scratch RAM (48 KiB on this hardware). The CCB writes
-// shader constants into it and dumps them into memory for the DCB's draws to
-// read; Bloodborne builds most of its constant buffers this way, so ignoring
-// these packets left those buffers holding whatever was in memory. One copy per
-// CP thread: a submission's CCB and DCB are walked by the same thread.
-constexpr std::size_t kConstRamBytes = 48 * 1024;
-thread_local std::uint8_t t_const_ram[kConstRamBytes];
 std::atomic<std::uint64_t> g_dispatches{0}, g_dispatch_failed{0}, g_draws{0};
 const bool g_trace_draws = [] {
     const char* e = std::getenv("BBHOST_TRACE_DRAWS");
@@ -159,7 +151,6 @@ bool drop_draw_packet(DroppedDraw kind, std::uint32_t count) {
 }
 thread_local std::uint64_t t_cb_lo = 0, t_cb_hi = 0;  // the command buffer the walker is in (see defer_if_in_command_buffer)
 thread_local GpuDispatchWriters t_cs_writers;  // checks: per compute user-data slot, the packet that last wrote it
-thread_local bool t_in_ce = false;  // the packet being executed is the constant engine's
 thread_local std::uint64_t t_index_base = 0;
 thread_local std::uint32_t t_index_size = 0;
 thread_local std::uint32_t t_index_type = 0;
@@ -1276,106 +1267,6 @@ void not_run_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, con
 
 void call_program(std::uint64_t va, std::size_t dw, int depth);
 
-// The constant engine is a second command stream (the CCB) that runs ahead of
-// the draw engine: it fills a ring of constant buffers and dumps them into
-// memory, and the two streams keep in step through a pair of counters -
-// WaitOnCeCounter holds the draw engine back until the CE has produced the next
-// buffer, WaitOnDeCounterDiff holds the CE back so it cannot overwrite a buffer
-// the draws have not consumed. Walking the whole CCB first (what we did) made
-// every draw read whatever the CE wrote last.
-struct CeFrame {
-    const std::uint32_t* cb;
-    std::size_t left;  // dwords
-};
-thread_local std::vector<CeFrame> t_ce_stack;
-thread_local std::uint32_t t_ce_count = 0, t_de_count = 0;
-
-// BBHOST_CE_HISTORY=1 (diagnostic): the recent constant-engine packets on this
-// CP thread, so a draw can ask which DumpConstRam produced the resource table
-// it reads and which WriteConstRam packets filled that part of const RAM
-// (hle_gnm_explain_table).
-const bool g_ce_history = [] {
-    const char* e = std::getenv("BBHOST_CE_HISTORY");
-    return e && e[0] == '1';
-}();
-struct CeRecord {
-    std::uint64_t seq = 0, dst = 0;
-    std::uint32_t off = 0, bytes = 0, ce = 0, de = 0;
-    std::uint32_t head[4]{};
-    bool dump = false;
-};
-constexpr std::size_t kCeHistory = 16384;
-thread_local std::vector<CeRecord> t_ce_history;
-thread_local std::uint64_t t_ce_seq = 0;
-
-void note_ce(bool dump, std::uint64_t dst, std::uint32_t off, std::size_t bytes, const std::uint8_t* data) {
-    if (!g_ce_history) return;
-    if (t_ce_history.empty()) t_ce_history.resize(kCeHistory);
-    CeRecord& r = t_ce_history[t_ce_seq % kCeHistory];
-    r.seq = t_ce_seq++;
-    r.dst = dst;
-    r.off = off;
-    r.bytes = static_cast<std::uint32_t>(bytes);
-    r.ce = t_ce_count;
-    r.de = t_de_count;
-    r.dump = dump;
-    std::memset(r.head, 0, sizeof(r.head));
-    std::memcpy(r.head, data, std::min<std::size_t>(bytes, sizeof(r.head)));
-}
-
-// Runs one constant-engine packet. false when the stream is blocked on the draw
-// engine or exhausted.
-bool ce_step() {
-    while (!t_ce_stack.empty()) {
-        CeFrame& f = t_ce_stack.back();
-        if (f.left == 0) {
-            t_ce_stack.pop_back();
-            continue;
-        }
-        const std::uint32_t hdr = f.cb[0];
-        const unsigned type = hdr >> 30;
-        if (type != 3) {
-            const std::size_t adv = type == 2 ? 1u : 2u + ((hdr >> 16) & 0x3fff);
-            if (adv > f.left) {
-                f.left = 0;
-                continue;
-            }
-            f.cb += adv;
-            f.left -= adv;
-            continue;
-        }
-        const std::uint32_t op = (hdr >> 8) & 0xff;
-        const std::size_t n = static_cast<std::size_t>((hdr >> 16) & 0x3fff) + 1;
-        if (1 + n > f.left) {
-            f.left = 0;
-            continue;
-        }
-        const std::uint32_t* b = f.cb + 1;
-        if (op == kWaitOnDeCounterDiff) {
-            const std::uint32_t diff = b[0];
-            if (diff && (t_de_count - t_ce_count) >= diff) return false;  // leave it to retry
-        }
-        f.cb += 1 + n;
-        f.left -= 1 + n;
-        if (op == kIndirectBufferConst || op == kIndirectBuffer) {
-            if (n >= 3) {
-                const std::uint64_t va = gpu_va(b[0], b[1]);
-                const std::size_t dw = b[2] & 0xfffff;
-                if (dw && t_ce_stack.size() < 8 && hle_kernel_va_mapped(va, dw * 4)) {
-                    t_ce_stack.push_back({reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(va)), dw});
-                }
-            }
-            return true;
-        }
-        t_cur_op = op;
-        t_in_ce = true;
-        execute_packet(op, b, n, 1);
-        t_in_ce = false;
-        return true;
-    }
-    return false;
-}
-
 // The next draw tokens after this packet in the stream, a
 // few packets on: the slot of the last and the records of the first are
 // asked for now, so they arrive while this draw is drawn. A draw's slot and
@@ -2180,55 +2071,19 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             host_gpu_set_predication(gpu_va(b[0] & ~0xfu, b[1] & 0xff), (b[1] >> 16) & 7, ((b[1] >> 8) & 1) != 0, (b[1] >> 31) != 0);
             break;
         }
-        case kWriteConstRam: {
-            // [0] byte offset into const RAM, [1..] payload
-            if (n < 2) break;
-            const std::uint32_t off = b[0] & 0xffff;
-            const std::size_t bytes = static_cast<std::size_t>(n - 1) * 4;
-            if (off + bytes <= kConstRamBytes) {
-                std::memcpy(t_const_ram + off, &b[1], bytes);
-                note_ce(false, 0, off, bytes, t_const_ram + off);
-            }
+        case kDumpConstRam:
+            // Constant RAM into memory, in the draw engine's stream: no constant engine has filled it.
+            not_run_packet(op, b, n, "a constant-RAM dump in the draw engine's stream");
             break;
-        }
-        case kDumpConstRam: {
-            // [0] byte offset, [1] dwords, [2] addr_lo, [3] addr_hi
-            if (!t_in_ce) {
-                // In the draw engine's stream, where no constant engine has filled constant RAM for it.
-                not_run_packet(op, b, n, "a constant-RAM dump in the draw engine's stream");
-                break;
-            }
-            if (n < 4) break;
-            const std::uint32_t off = b[0] & 0xffff;
-            const std::size_t bytes = static_cast<std::size_t>(b[1] & 0x7fff) * 4;
-            if (!bytes || off + bytes > kConstRamBytes) break;
-            const std::uint64_t dst = gpu_va(b[2], b[3]);
-            // Does the constant engine fill holes in the draw stream itself?
-            warn_if_over_command_buffer("const-RAM dump", dst, bytes);
-            note_ce(true, dst, off, bytes, t_const_ram + off);
-            // The native binder replaces this round trip with a copy straight
-            // out of YEBIS's resource array, which rests on constant RAM being
-            // a mirror of it. BBHOST_YEBIS_BIND_VERIFY=1 checks that here.
-            if (yebis_bind::verifying()) {
-                yebis_bind::check_dump(off, t_const_ram + off, static_cast<std::uint32_t>(bytes));
-            }
-            cp_write(dst, t_const_ram + off, bytes);
-            break;
-        }
+        case kWriteConstRam:
         case kIncrementCeCounter:
-            ++t_ce_count;
-            break;
         case kIncrementDeCounter:
-            ++t_de_count;
-            break;
         case kWaitOnCeCounter:
-            // The draw engine waits for the constant engine to get ahead: pull
-            // the CE stream forward until it does, or until it blocks on us.
-            while (t_ce_count <= t_de_count && ce_step()) {
-            }
-            break;
         case kWaitOnDeCounterDiff:
-            break;  // handled by ce_step() in the CE stream
+            // The constant engine's packets in the draw engine's stream: its counters and waits, a write of its RAM. No
+            // constant engine runs - a constant-engine buffer that does more than write its constant RAM is not run
+            // (host/cp_handover.h) - so there is nothing for them to do.
+            break;
         case kEventWriteEos: {
             // [0] event, [1] addr_lo, [2] addr_hi[15:0] | cmd[31:29], [3] data.
             // cmd 2 (signal fence) writes the 32-bit data when the event
@@ -2579,7 +2434,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                                                      : 0;
                         t_cs_writers.packet[i] = t_packet_va;
                         t_cs_writers.buffer[i] = t_cb_lo;
-                        t_cs_writers.ce[i] = t_in_ce;
+                        t_cs_writers.ce[i] = false;  // (no constant engine runs)
                     }
                 }
             }
@@ -3202,8 +3057,6 @@ std::size_t run_list_program(const Job& job, const JobProgram& jp) {
         t_top_from_kind = kTopHandedOver;
         t_top_from_lo = v.span_va[j];
         t_top_from_bytes = v.span_bytes[j];
-        t_ce_stack.clear();
-        t_ce_count = t_de_count = 0;
         for (; it < end; ++it) {
             const std::uint32_t* const body = it->packet + 1;
             const std::uint32_t op = (it->packet[0] >> 8) & 0xff;
@@ -3254,9 +3107,6 @@ std::size_t run_list_program(const Job& job, const JobProgram& jp) {
                                       std::memory_order_relaxed);
             }
         }
-        while (ce_step()) {
-        }
-        t_ce_stack.clear();
     }
     t_cb_lo = saved_lo;
     t_cb_hi = saved_hi;
@@ -3488,42 +3338,6 @@ Queue* queue_for(int id) {
 }
 
 }  // namespace
-
-void hle_gnm_explain_table(std::uint64_t va, std::size_t bytes) {
-    if (!g_ce_history || t_ce_history.empty()) return;
-    const std::uint64_t newest = t_ce_seq;
-    const std::uint64_t oldest = newest > kCeHistory ? newest - kCeHistory : 0;
-    const CeRecord* dump = nullptr;
-    for (std::uint64_t s = newest; s-- > oldest;) {
-        const CeRecord& r = t_ce_history[s % kCeHistory];
-        if (r.dump && va >= r.dst && va < r.dst + r.bytes) {
-            dump = &r;
-            break;
-        }
-    }
-    if (!dump) {
-        host_log("cehist: no DumpConstRam in the last %llu CE packets covers 0x%llx (now ce=%u de=%u)",
-                 static_cast<unsigned long long>(newest - oldest), static_cast<unsigned long long>(va), t_ce_count, t_de_count);
-        return;
-    }
-    const std::uint32_t lo = dump->off + static_cast<std::uint32_t>(va - dump->dst);
-    const std::uint32_t hi = lo + static_cast<std::uint32_t>(bytes);
-    host_log("cehist: 0x%llx came from DumpConstRam #%llu (%llu CE packets ago): const RAM +0x%x %u bytes -> 0x%llx, "
-             "ce=%u de=%u at the dump, now ce=%u de=%u; this range is const RAM +0x%x..+0x%x",
-             static_cast<unsigned long long>(va), static_cast<unsigned long long>(dump->seq),
-             static_cast<unsigned long long>(newest - dump->seq), dump->off, dump->bytes,
-             static_cast<unsigned long long>(dump->dst), dump->ce, dump->de, t_ce_count, t_de_count, lo, hi);
-    int shown = 0;
-    for (std::uint64_t s = newest; s-- > oldest && shown < 24;) {
-        const CeRecord& r = t_ce_history[s % kCeHistory];
-        if (r.off >= hi || r.off + r.bytes <= lo) continue;
-        ++shown;
-        host_log("cehist:   %s #%llu (%+lld vs that dump) +0x%x %u bytes ce=%u de=%u: %08x %08x %08x %08x",
-                 r.dump ? "dump " : "write", static_cast<unsigned long long>(s),
-                 static_cast<long long>(s) - static_cast<long long>(dump->seq), r.off, r.bytes, r.ce, r.de,
-                 r.head[0], r.head[1], r.head[2], r.head[3]);
-    }
-}
 
 void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*, std::size_t>>& cbs,
                           std::function<void()> done, const std::vector<std::pair<const void*, std::size_t>>& ce_cbs) {

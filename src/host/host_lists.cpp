@@ -498,7 +498,7 @@ bool ce_inert_packet(u32 op, const u32* body, std::size_t n) {
 }
 
 bool ce_inert(const u32* p, std::size_t dwords) {
-    // As gnm_exec.cpp ce_step reads the buffer: a type-3 packet by its count (one that runs past the end ends the
+    // As the constant engine steps through a buffer: a type-3 packet by its count (one that runs past the end ends the
     // buffer), a type-2 dword alone, any other header with its count.
     for (std::size_t k = 0; k < dwords;) {
         const u32 hdr = p[k];

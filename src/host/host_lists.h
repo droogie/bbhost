@@ -102,7 +102,7 @@ int copy_listed(std::uint64_t va, std::size_t bytes, const Taken& taken, std::ve
 // token's three dwords, none past the end), type-2 and zero dwords - and so
 // can be handed over as nothing.
 bool nop_only(const std::uint32_t* p, std::size_t dwords);
-// A constant-engine buffer's `dwords`, read as the command processor steps
+// A constant-engine buffer's `dwords`, read as the constant engine would step
 // them: whether all it holds are writes into constant RAM, loads into it, the
 // engines' counters and waits, and NOPs of no token - nothing that reaches
 // memory (a constant-RAM dump), calls another buffer or does anything else.
