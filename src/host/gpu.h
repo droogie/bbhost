@@ -1010,6 +1010,11 @@ bool host_gpu_display_image(std::uint64_t display_va, void** image, std::uint32_
 // Native+ HDR: the game's own format (VkFormat) of a display buffer drawn as a 16-bit chain image
 // (RtImage::guest), 0 for any other. Caller holds the renderer's lock.
 std::uint32_t host_gpu_display_guest_format(std::uint64_t display_va);
+// Native+ HDR: the display copies the command processor has recorded so far - the last one's
+// number, 0 before the first (or with Native+ off). Any thread. A flip takes it when its frame
+// has just been recorded (PresentFlip::display_copy), and the presenter counts the presents whose
+// display buffer the game has recorded a newer frame into since (host/nativeplus_present.h).
+std::uint64_t host_gpu_display_copy_serial();
 // Records a blit of the render target the game displays (its VA from
 // sceVideoOutRegisterBuffers) - src_width x src_height of it from (src_x,
 // src_y) - into the rectangle (dst_x, dst_y, dst_w x dst_h) of `dst_image`

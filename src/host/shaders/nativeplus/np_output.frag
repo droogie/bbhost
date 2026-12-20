@@ -9,8 +9,10 @@
 // part of Lantern Native+'s hdr_output.frag: up to the game's white the frame is the game's SDR
 // signal, decoded with a 2.2 power (the piecewise sRGB curve lifts Bloodborne's shadows into
 // grey); above it, the chain's values (the composite's output, gamma 2.2 encoded), already tone
-// mapped to the peak by the composite, are only decoded and encoded here. The HUD is told from
-// the scene against the frame's pre-HUD snapshot and shown at UI Brightness.
+// mapped to the peak by the composite, are only decoded and encoded here. The HUD's share of each
+// pixel's light (np_hud_share.frag, made beside the display copy that drew the picture) is shown
+// at HUD Brightness, the rest of the pixel - the scene, and what of it shows through the HUD - as
+// it is: with HUD Brightness at Game Brightness the frame is shown exactly as the chain holds it.
 
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
@@ -18,7 +20,7 @@
 layout(location = 0) out vec4 color;
 
 layout(set = 0, binding = 0) uniform sampler2D game;      // the display image (linear filter)
-layout(set = 0, binding = 1) uniform sampler2D snapshot;  // the scene before its HUD (FLAG_SNAPSHOT)
+layout(set = 0, binding = 1) uniform sampler2D hud_share; // the HUD's share of the light, R8 (FLAG_SHARE)
 layout(set = 0, binding = 2) uniform texture2D overlay;   // the overlay and menus' layer (FLAG_OVERLAY)
 
 layout(push_constant) uniform NpOutput {
@@ -26,7 +28,7 @@ layout(push_constant) uniform NpOutput {
     vec4 uv;           // the display image's region shown: u0, v0, u1, v1
     float paper_white; // nits of the game's white (Game Brightness)
     float peak;        // nits the display reaches
-    float ui_white;    // UI Brightness, times paper white
+    float ui_white;    // HUD Brightness, times paper white
     float black_floor; // the game's black level taken to 0, in units of paper white
     uint flags;
 } hdr;
@@ -36,7 +38,7 @@ const uint FLAG_OVERLAY = 2u;   // the layer has something drawn
 const uint FLAG_DEBUG = 8u;     // BBHOST_HDR_DEBUG: the HUD found shown in red
 const uint FLAG_PICTURE = 64u;  // a display image to show (else black, the menus alone)
 const uint FLAG_ENCODED = 128u; // the frame's SDR part is the game's signal (else linear)
-const uint FLAG_SNAPSHOT = 256u;  // the scene before its HUD is bound (`snapshot`)
+const uint FLAG_SHARE = 256u;     // the display image's HUD share is bound (`hud_share`)
 const uint FLAG_GAME_LOOK = 512u; // shown as the game's SDR (preset Off, Compare SDR)
 
 // BT.709 -> BT.2020 primaries (columns).
@@ -95,24 +97,23 @@ vec3 NativePlusNits(vec3 v, vec2 uv, out vec3 signal) {
     if ((hdr.flags & FLAG_GAME_LOOK) != 0u) {
         return SdrNits(signal, hdr.paper_white);
     }
-    vec3 linear = BlackFloor(SdrToLinear(signal) *
-                             mix(vec3(1.0), pow(v, vec3(2.2)), greaterThan(v, vec3(1.0))));
-    // After Black Floor, which lowers the positive part only.
-    linear += encoded ? -pow(-below, vec3(2.2)) : below;
-    vec3 nits = min(max(BT709_TO_BT2020 * linear, vec3(0.0)) * hdr.paper_white, vec3(hdr.peak));
-    if ((hdr.flags & FLAG_SNAPSHOT) != 0u) {
-        // The HUD: the pixels the UI changed since the scene's snapshot, shown as the game's SDR
-        // at UI Brightness, told from luminance: the brightness curve comes after the snapshot,
-        // so the tolerance widens with brightness. Over highlights the HUD blends with the scene,
-        // as in RenoDX.
-        const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
-        float l_snap = dot(min(max(textureLod(snapshot, uv, 0.0).rgb, 0.0), 1.0), luma);
-        float tolerance = 0.04 + 0.22 * l_snap * l_snap;
-        float miss = abs(dot(signal, luma) - l_snap);
-        float scene = 1.0 - smoothstep(tolerance, tolerance + 0.10, miss);
-        nits = mix(SdrNits(signal, hdr.ui_white * hdr.paper_white), nits, scene);
-        if ((hdr.flags & FLAG_DEBUG) != 0u && scene < 0.5) {
-            nits = mix(nits, vec3(hdr.paper_white, 0.0, 0.0), 0.6); // the HUD in red
+    vec3 light = SdrToLinear(signal) * mix(vec3(1.0), pow(v, vec3(2.2)), greaterThan(v, vec3(1.0)));
+    vec3 under = encoded ? -pow(-below, vec3(2.2)) : below;
+    // Black Floor lowers the positive part only, and the scene's alone.
+    vec3 nits = min(max(BT709_TO_BT2020 * (BlackFloor(light) + under), vec3(0.0)) * hdr.paper_white,
+                    vec3(hdr.peak));
+    if ((hdr.flags & FLAG_SHARE) != 0u) {
+        // The HUD's share of the pixel's light at HUD Brightness - all of it alike, not its
+        // bright parts alone - and the rest as the scene: what shows through a see-through panel
+        // keeps its highlights, and a soft edge is its share of each, with no dark rim. The share
+        // is the picture's own (sampled as the picture is, linearly where it is magnified).
+        float share = textureLod(hud_share, uv, 0.0).r;
+        vec3 ui = min(max(BT709_TO_BT2020 * (light + under), vec3(0.0)) *
+                          (hdr.ui_white * hdr.paper_white),
+                      vec3(hdr.peak));
+        nits = mix(nits, ui, share);
+        if ((hdr.flags & FLAG_DEBUG) != 0u) {
+            nits = mix(nits, vec3(hdr.paper_white, 0.0, 0.0), 0.6 * share); // the HUD in red
         }
     }
     return nits;

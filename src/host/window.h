@@ -310,6 +310,9 @@ struct PresentFlip {
     std::uint64_t arrived_ns = 0;       // steady clock when the flip was queued (for the flip-to-present time); 0: not known
     bool on_arrival = false;            // shown when it arrived, before its vblank completes it (BBHOST_PRESENT_ON_ARRIVAL)
     std::uint64_t called_ns = 0;        // host_clock_monotonic_ns when the game called the flip (the steady pace's lag); 0: not known
+    // Native+ HDR: the display copy the command processor had just recorded when the flip arrived
+    // (host_gpu_display_copy_serial) - its frame's; 0: not known (a game thread's flip, or off).
+    std::uint64_t display_copy = 0;
 };
 // Present one frame: copies the render target the game displays (`display_va`
 // from sceVideoOutRegisterBuffers) into the swapchain, or clears when there

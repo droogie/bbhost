@@ -34,6 +34,7 @@ int hlsl_override_source(const std::string&, std::string&) { return 2; }
 }  // namespace gpu
 bool host_gpu_display_image(std::uint64_t, void**, std::uint32_t*, std::uint32_t*, std::uint32_t*) { return false; }
 std::uint32_t host_gpu_display_guest_format(std::uint64_t) { return 0; }
+std::uint64_t host_gpu_display_copy_serial() { return 0; }
 // Native+ HDR needs the GPU: never on without it.
 namespace nativeplus {
 bool on() { return false; }

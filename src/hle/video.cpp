@@ -1357,6 +1357,7 @@ void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool record
     const std::uint64_t gpu_need = g_flip_after_gpu ? work : 0;
     PresentFlip flip;
     flip.submit_need = recorded ? work : ~0ull;
+    flip.display_copy = recorded ? host_gpu_display_copy_serial() : 0;
     flip.arrived_ns = steady_ns();
     flip.called_ns = called_ns;
     if (!g_flip_uncapped.load() && !g_flip_loading.load(std::memory_order_relaxed)) {

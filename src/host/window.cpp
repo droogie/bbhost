@@ -388,7 +388,6 @@ struct Presenter {
     // (host/nativeplus_present.h); the overlay and the menus draw into its layer.
     VkColorSpaceKHR space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     bool hdr = false;
-    float hdr_metadata[2] = {};  // the peak and Game Brightness last given to the swapchain
     VkExtent2D extent{};
     std::vector<VkImage> images;
     std::vector<VkImageView> views;  // for the overlay's dynamic rendering, and FSR's RCAS when `storage`
@@ -1002,8 +1001,6 @@ bool vk_create_swapchain() {
         g_swap_dirty.store(true);
     } else if (g_vk.hdr) {
         nativeplus::present_metadata(g_vk.device, g_vk.swapchain);
-        g_vk.hdr_metadata[0] = nativeplus::peak_nits();
-        g_vk.hdr_metadata[1] = nativeplus::settings().hdr_paper_white.load();
     }
     const bool pass = g_present_pass && present_pass_init(g_vk.device, g_vk.phys, g_vk.format);
     host_log("present: %s, V-Sync %s (%s); %u images (%u asked, the surface's least %u); %s", present_mode_name(g_vk.mode), vsync ? "on" : "off",
@@ -1616,8 +1613,10 @@ bool vk_present() {
     static int buffer_index = 0;
     static std::uint64_t display_va = 0;
     static unsigned display_w = 0, display_h = 0;
+    static std::uint64_t display_copy = 0;  // the frame's display copy (Native+ HDR's pairing count), kept for a frame shown again
     PresentFlip flip;
     const bool fresh = present_take(buffer_index, display_va, display_w, display_h, flip);
+    if (fresh) display_copy = flip.display_copy;
     if (!fresh) flip = PresentFlip{};
     perf_graphs_present(fresh);  // the graphs' samples, a bar a frame shown (host/perf_graphs.h)
     const auto t_acquired = std::chrono::steady_clock::now();
@@ -1702,8 +1701,9 @@ bool vk_present() {
     bool recorded = false;
     if (g_vk.hdr && nativeplus::present_ready() && idx < g_vk.views.size() && g_vk.views[idx]) {
         // Native+ HDR (host/nativeplus_present.h): the menus into the layer, then one pass over the
-        // swapchain image - the picture (magnified linearly: FSR 1 is the SDR path's), the HUD at
-        // UI Brightness, the layer, HDR10 or scRGB - and the overlay drawn over it in that pass.
+        // swapchain image - the picture (magnified linearly: FSR 1 is the SDR path's), the HUD's
+        // share of it at HUD Brightness, the layer, HDR10 or scRGB - and the overlay drawn over it
+        // in that pass.
         PresentSource src;
         void* image = nullptr;
         std::uint32_t format = 0, iw = 0, ih = 0;
@@ -1719,20 +1719,19 @@ bool vk_present() {
             src.w = src_w && src.x + src_w <= iw ? src_w : iw - src.x;
             src.h = src_h && src.y + src_h <= ih ? src_h : ih - src.y;
         }
-        nativeplus::Snapshot snapshot;
-        const bool snap = have && nativeplus::snapshot_for_display(display_va, snapshot);
-        // HDR metadata again when the peak or Game Brightness moved.
-        const float peak = nativeplus::peak_nits(), paper = nativeplus::settings().hdr_paper_white.load();
-        if (peak != g_vk.hdr_metadata[0] || paper != g_vk.hdr_metadata[1]) {
-            g_vk.hdr_metadata[0] = peak;
-            g_vk.hdr_metadata[1] = paper;
-            nativeplus::present_metadata(g_vk.device, g_vk.swapchain);
-        }
+        // The HUD's share of the display buffer shown: the image the display copy that drew the
+        // picture wrote beside it, so the two are one frame's whatever the game has recorded since.
+        nativeplus::HudShare share;
+        const bool snap = have && nativeplus::hud_share_for_display(display_va, share);
+        nativeplus::present_note(have, snap ? &share : nullptr, display_copy);
+        // HDR metadata again once the peak or Game Brightness has moved and rested.
+        const float paper = nativeplus::settings().hdr_paper_white.load();
+        nativeplus::present_metadata_follow(g_vk.device, g_vk.swapchain);
         nativeplus::present_layer_begin(g_vk.cmd);
         const bool menu = ingame_menu_record_in_pass(g_vk.cmd, g_vk.extent);
         nativeplus::present_layer_end(g_vk.cmd);
         nativeplus::present_frame(g_vk.cmd, g_vk.images[idx], g_vk.views[idx], g_vk.extent, shown, have ? &src : nullptr,
-                                  snap ? &snapshot : nullptr, menu);
+                                  snap ? &share : nullptr, menu);
         // The overlay over the picture in the same pass, at Game Brightness (as the layer showed it).
         host_overlay_set_hdr_white(paper);
         const std::uint32_t verts = host_overlay_record(g_vk.cmd, area, overlay_w, overlay_h);

@@ -53,6 +53,7 @@
 #include "host/gx_tables_ring.h"
 #include "host/draw_capture.h"
 #include "host/nativeplus.h"
+#include "host/shaders/nativeplus/nativeplus_spv.h"
 #include "host/shaders/particleargs.spv.h"
 #include "host/shaders/gbuffer_flat_frag.spv.h"
 #include "gcn/container.h"
@@ -24400,102 +24401,127 @@ namespace gpu {
 void render_targets_changed_locked() { ++g_rt_gen; }
 }  // namespace gpu
 
-// ---- Native+ HDR: the pre-HUD snapshot (host/nativeplus.h) ----
+// ---- Native+ HDR: the HUD's share (host/nativeplus.h) ----
 // A copy of the chain target the game's first Scaleform draw of a frame draws into, taken just
-// before that draw; at the display copy (which copies the finished frame, HUD included, into a
-// display buffer) it goes with that display buffer, for the presenter to tell the HUD from the
-// scene. A frame with a scene but no HUD is its own snapshot (a copy of the target the display
-// copy reads: the last chain target drawn). A ring of four RGBA16F images: one is taken a frame,
-// and a display buffer is drawn again only once its frame was shown. Under g.mu.
+// before that draw (`before`: one RGBA16F image - the frame's own display copy is the only reader,
+// later in the same command stream). At the display copy (which copies the finished frame, HUD
+// included, into a display buffer) a pass of ours draws the HUD's share of each pixel's light -
+// the target as that copy reads it against `before` (shaders/nativeplus/np_hud_share.frag) - into
+// an R8 image of that display buffer's own; a frame with no HUD told (no scene: a loading screen,
+// the title; or a scene with no Scaleform draw) clears it to 0. The share is thus written where
+// the picture is, in submission order, and the presenter reads the two together: whichever frame
+// of a display buffer the GPU has reached, its share is that frame's. Under g.mu.
 namespace {
-struct NpSnapImage {
+struct NpImage {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
     bool initialised = false;
 };
-struct NpSnapshots {
+struct NpShare {  // a display buffer's
+    NpImage im;
     std::uint32_t w = 0, h = 0;
-    NpSnapImage ring[4];
-    int next = 0;
-    int taken = -1;                // this frame's, at its first UI draw
-    bool scene = false;            // a composite was drawn since the last display copy
-    std::uint64_t last_chain = 0;  // the last chain target a draw other than Scaleform's wrote
-    std::unordered_map<std::uint64_t, int> by_display;        // display buffer -> ring index
-    std::vector<std::pair<std::uint64_t, NpSnapImage>> dead;  // retired at a flip count
-} g_np_snap;
+    VkImage display = VK_NULL_HANDLE;  // the display buffer's image it was made beside
+    std::uint64_t serial = 0;          // the display copy it was last recorded with
+    std::uint64_t ready_flip = 0;      // the flip count from which the GPU has run its first write
+    bool hud = false;                  // that display copy's frame had a HUD told
+    bool zero = false;                 // 0 everywhere: a frame with no HUD need not clear it again
+};
+struct NpHud {
+    NpImage before;  // the frame's HUD target from before its first Scaleform draw
+    std::uint32_t w = 0, h = 0;
+    bool taken = false;        // this frame's copy is in `before`
+    std::uint64_t target = 0;  // the target it is the copy of
+    bool scene = false;        // a composite was drawn since the last display copy
+    std::unordered_map<std::uint64_t, NpShare> by_display;
+    std::vector<std::pair<std::uint64_t, NpImage>> dead;  // retired at a flip count
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    bool tried = false;
+    std::uint64_t told = 0, with_hud = 0;
+} g_np_hud;
+std::atomic<std::uint64_t> g_np_display_copies{0};
+constexpr VkFormat kNpShareFormat = VK_FORMAT_R8_UNORM;
 
-void np_snap_destroy(NpSnapImage& s) {
+void np_image_destroy(NpImage& s) {
     if (s.view) vkDestroyImageView(g.device, s.view, nullptr);
     if (s.image) vkDestroyImage(g.device, s.image, nullptr);
     if (s.memory) vkFreeMemory(g.device, s.memory, nullptr);
-    s = NpSnapImage{};
+    s = NpImage{};
 }
 
-bool np_snap_ring_locked(std::uint32_t w, std::uint32_t h) {
-    NpSnapshots& n = g_np_snap;
+bool np_image_make(NpImage& s, VkFormat format, std::uint32_t w, std::uint32_t h, VkImageUsageFlags usage) {
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = format;
+    ici.extent = {w, h, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(g.device, &ici, nullptr, &s.image) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(g.device, s.image, &req);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &s.memory) != VK_SUCCESS ||
+        vkBindImageMemory(g.device, s.image, s.memory, 0) != VK_SUCCESS) {
+        np_image_destroy(s);
+        return false;
+    }
+    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = s.image;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = format;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(g.device, &vci, nullptr, &s.view) != VK_SUCCESS) {
+        np_image_destroy(s);
+        return false;
+    }
+    return true;
+}
+
+// An image the presenter (or a submission not yet run) may still read: destroyed eight flips on.
+void np_retire_locked(NpImage& s) {
+    if (s.image) g_np_hud.dead.emplace_back(hle_video_flip_count() + 8, s);
+    s = NpImage{};
+}
+
+void np_sweep_locked() {
+    NpHud& n = g_np_hud;
+    if (n.dead.empty()) return;
     const std::uint64_t flip = hle_video_flip_count();
     for (auto it = n.dead.begin(); it != n.dead.end();) {
         if (it->first <= flip) {
-            np_snap_destroy(it->second);
+            np_image_destroy(it->second);
             it = n.dead.erase(it);
         } else {
             ++it;
         }
     }
-    if (n.w == w && n.h == h && n.ring[0].image) return true;
-    for (NpSnapImage& s : n.ring) {
-        if (s.image) n.dead.emplace_back(flip + 8, s);  // the presenter may still read it
-        s = NpSnapImage{};
-    }
-    n.by_display.clear();
-    n.taken = -1;
-    n.w = w;
-    n.h = h;
-    const MemOwner owner("Native+ pre-HUD snapshots");  // four RGBA16F frames: ~265 MB at 4K
-    for (NpSnapImage& s : n.ring) {
-        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ici.imageType = VK_IMAGE_TYPE_2D;
-        ici.format = nativeplus::kChainFormat;
-        ici.extent = {w, h, 1};
-        ici.mipLevels = 1;
-        ici.arrayLayers = 1;
-        ici.samples = VK_SAMPLE_COUNT_1_BIT;
-        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (vkCreateImage(g.device, &ici, nullptr, &s.image) != VK_SUCCESS) return false;
-        VkMemoryRequirements req{};
-        vkGetImageMemoryRequirements(g.device, s.image, &req);
-        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        mai.allocationSize = req.size;
-        mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &s.memory) != VK_SUCCESS ||
-            vkBindImageMemory(g.device, s.image, s.memory, 0) != VK_SUCCESS) {
-            np_snap_destroy(s);
-            return false;
-        }
-        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vci.image = s.image;
-        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vci.format = nativeplus::kChainFormat;
-        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(g.device, &vci, nullptr, &s.view) != VK_SUCCESS) {
-            np_snap_destroy(s);
-            return false;
-        }
-    }
-    host_log("Native+: pre-HUD snapshots %ux%u", w, h);
-    return true;
 }
 
-// A copy of `src` into the ring's next image: its index, or -1.
-int np_snap_copy_locked(RtImage& src) {
-    if (src.depth || src.layers != 1 || !src.initialised || !np_snap_ring_locked(src.width, src.height)) return -1;
-    NpSnapshots& n = g_np_snap;
-    const int idx = n.next;
-    n.next = (n.next + 1) % 4;
-    NpSnapImage& s = n.ring[idx];
+// A copy of `src` into `before`: false when it could not be made.
+bool np_before_copy_locked(RtImage& src) {
+    NpHud& n = g_np_hud;
+    if (src.depth || src.layers != 1 || !src.initialised) return false;
+    np_sweep_locked();
+    if (!n.before.image || n.w != src.width || n.h != src.height) {
+        np_retire_locked(n.before);
+        n.w = src.width;
+        n.h = src.height;
+        const MemOwner owner("Native+ pre-HUD copy");  // one RGBA16F frame: ~66 MB at 4K
+        if (!np_image_make(n.before, nativeplus::kChainFormat, n.w, n.h, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)) {
+            n.w = n.h = 0;
+            return false;
+        }
+        host_log("Native+: the copy from before the HUD %ux%u", n.w, n.h);
+    }
+    NpImage& s = n.before;
     if (src.view_clear) view_clear_apply_locked(src, kVcwCopy);
     begin_recording_locked();
     render_end_pass_locked();
@@ -24520,43 +24546,260 @@ int np_snap_copy_locked(RtImage& src) {
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     rec().pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    return idx;
+    return true;
+}
+
+// The share pass's pipeline (np_output.vert's triangle, np_hud_share.frag), made at its first use.
+bool np_share_pipeline_locked() {
+    NpHud& n = g_np_hud;
+    if (n.tried) return n.pipeline != VK_NULL_HANDLE;
+    n.tried = true;
+    const VkDescriptorSetLayoutBinding binds[2] = {
+        {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    sli.bindingCount = 2;
+    sli.pBindings = binds;
+    const VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4};
+    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smi.codeSize = sizeof(nativeplus_spv::k_np_output_vert);
+    smi.pCode = nativeplus_spv::k_np_output_vert;
+    bool ok = vkCreateDescriptorSetLayout(g.device, &sli, nullptr, &n.set_layout) == VK_SUCCESS;
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &n.set_layout;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &range;
+    ok = ok && vkCreatePipelineLayout(g.device, &pli, nullptr, &n.layout) == VK_SUCCESS;
+    ok = ok && vkCreateShaderModule(g.device, &smi, nullptr, &vs) == VK_SUCCESS;
+    smi.codeSize = sizeof(nativeplus_spv::k_np_hud_share_frag);
+    smi.pCode = nativeplus_spv::k_np_hud_share_frag;
+    ok = ok && vkCreateShaderModule(g.device, &smi, nullptr, &fs) == VK_SUCCESS;
+    if (ok) {
+        VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
+        st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        st[0].module = vs;
+        st[0].pName = "main";
+        st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        st[1].module = fs;
+        st[1].pName = "main";
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vps.viewportCount = 1;
+        vps.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        VkPipelineColorBlendAttachmentState att{};
+        att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+        VkPipelineColorBlendStateCreateInfo cbs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cbs.attachmentCount = 1;
+        cbs.pAttachments = &att;
+        const VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dys{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dys.dynamicStateCount = 2;
+        dys.pDynamicStates = dyn;
+        VkPipelineRenderingCreateInfo pr{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        pr.colorAttachmentCount = 1;
+        pr.pColorAttachmentFormats = &kNpShareFormat;
+        VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gp.pNext = &pr;
+        gp.stageCount = 2;
+        gp.pStages = st;
+        gp.pVertexInputState = &vi;
+        gp.pInputAssemblyState = &ia;
+        gp.pViewportState = &vps;
+        gp.pRasterizationState = &rs;
+        gp.pMultisampleState = &ms;
+        gp.pDepthStencilState = &ds;
+        gp.pColorBlendState = &cbs;
+        gp.pDynamicState = &dys;
+        gp.layout = n.layout;
+        ok = vkCreateGraphicsPipelines(g.device, g.cache, 1, &gp, nullptr, &n.pipeline) == VK_SUCCESS;
+    }
+    if (vs) vkDestroyShaderModule(g.device, vs, nullptr);
+    if (fs) vkDestroyShaderModule(g.device, fs, nullptr);
+    if (!ok) n.pipeline = VK_NULL_HANDLE;
+    host_log("Native+: the HUD's share pass %s", ok ? "ready" : "could not be built; the HUD is shown at Game Brightness");
+    return ok;
+}
+
+// The share image of the display buffer `display`, for the image it is now: made again when the
+// buffer's image is another one (the target joined the chain, or the game made it again).
+NpShare* np_share_for_locked(const RtImage& display) {
+    NpHud& n = g_np_hud;
+    NpShare& sh = n.by_display[display.base];
+    if (sh.im.image && sh.display == display.image && sh.w == display.width && sh.h == display.height) return &sh;
+    np_retire_locked(sh.im);
+    sh = NpShare{};
+    // The entries of display buffers long gone (a game that registers others): the oldest go.
+    if (n.by_display.size() > 8) {
+        for (auto it = n.by_display.begin(); it != n.by_display.end();) {
+            if (it->first != display.base && it->second.serial + 600 < g_np_display_copies.load(std::memory_order_relaxed)) {
+                np_retire_locked(it->second.im);
+                it = n.by_display.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    NpShare& made = n.by_display[display.base];
+    const MemOwner owner("Native+ HUD share");  // R8, a display buffer's size: ~8 MB at 4K, one a display buffer
+    if (!np_image_make(made.im, kNpShareFormat, display.width, display.height,
+                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+        n.by_display.erase(display.base);
+        return nullptr;
+    }
+    made.w = display.width;
+    made.h = display.height;
+    made.display = display.image;
+    // Read by the presenter only once the GPU has run the frame that first writes it: flips
+    // complete in order after their frames have run, and at most two are in flight before this
+    // frame's (a present of the buffer's frame from before may still come in between).
+    made.ready_flip = hle_video_flip_count() + 3;
+    host_log("Native+: the HUD's share of display buffer 0x%llx, %ux%u", static_cast<unsigned long long>(display.base), made.w, made.h);
+    return &made;
+}
+
+// At the display copy into `display`: the frame's HUD share into the display buffer's image, or
+// 0 everywhere for a frame with no HUD told.
+void np_share_record_locked(RtImage& display, std::uint64_t serial) {
+    NpHud& n = g_np_hud;
+    np_sweep_locked();
+    NpShare* sh = np_share_for_locked(display);
+    if (!sh) return;
+    RtImage* target = n.scene && n.taken && n.target ? find_render_target(n.target) : nullptr;
+    // The display copy reads its source pixel for pixel: a target of another size is not it.
+    const bool hud = target && target->view && !target->depth && target->initialised && target->width == n.w && target->height == n.h &&
+                     target->width == display.width && target->height == display.height && n.before.initialised && np_share_pipeline_locked();
+    sh->serial = serial;
+    sh->hud = hud;
+    ++n.told;
+    n.with_hud += hud;
+    if (!hud && sh->zero) return;  // still 0 from the last frame without a HUD
+    const VkDescriptorSet set = hud ? alloc_set_locked(n.set_layout) : VK_NULL_HANDLE;
+    const bool draw = hud && set;
+    begin_recording_locked();
+    if (draw && target->view_clear) view_clear_apply_locked(*target, kVcwCopy);
+    render_end_pass_locked();
+    VkCommandBuffer cb = g_cmd();
+    const VkAccessFlags write = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    image_barrier(cb, sh->im.image, VK_IMAGE_ASPECT_COLOR_BIT, sh->im.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_GENERAL, sh->im.initialised ? VK_ACCESS_SHADER_READ_BIT | write : 0, write);
+    sh->im.initialised = true;
+    if (draw) {
+        // The target's draws (the HUD's, the display copy's read) and the copy from before them.
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        const VkDescriptorImageInfo infos[2] = {
+            {VK_NULL_HANDLE, target->view, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, n.before.view, VK_IMAGE_LAYOUT_GENERAL},
+        };
+        VkWriteDescriptorSet wr[2] = {};
+        for (std::uint32_t k = 0; k < 2; ++k) {
+            wr[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wr[k].dstSet = set;
+            wr[k].dstBinding = k;
+            wr[k].descriptorCount = 1;
+            wr[k].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            wr[k].pImageInfo = &infos[k];
+        }
+        vkUpdateDescriptorSets(g.device, 2, wr, 0, nullptr);
+        VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        ca.imageView = sh->im.view;
+        ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // the pass draws every pixel
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {sh->w, sh->h}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        vkCmdBeginRendering(cb, &ri);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, n.pipeline);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, n.layout, 0, 1, &set, 0, nullptr);
+        // The game's target of an sRGB format holds linear values in the chain (np_output.frag's FLAG_ENCODED off).
+        const std::uint32_t flags = target->guest == VK_FORMAT_R8G8B8A8_SRGB || target->guest == VK_FORMAT_B8G8R8A8_SRGB ? 1u : 0u;
+        vkCmdPushConstants(cb, n.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(flags), &flags);
+        const VkViewport vp{0.0f, 0.0f, static_cast<float>(sh->w), static_cast<float>(sh->h), 0.0f, 1.0f};
+        const VkRect2D sc{{0, 0}, {sh->w, sh->h}};
+        vkCmdSetViewport(cb, 0, 1, &vp);
+        vkCmdSetScissor(cb, 0, 1, &sc);
+        vkCmdDraw(cb, 3, 1, 0, 0);
+        vkCmdEndRendering(cb);
+    } else {
+        const VkClearColorValue none{};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, sh->im.image, VK_IMAGE_LAYOUT_GENERAL, &none, 1, &range);
+    }
+    image_barrier(cb, sh->im.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, write,
+                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+    sh->zero = !draw;
+    sh->hud = draw;
+    // BBHOST_HDR_SHARE_VIEW=1 (a check, for a capture without an HDR display): the share in the
+    // display buffer's red in place of the picture.
+    static const bool view = [] {
+        const char* e = std::getenv("BBHOST_HDR_SHARE_VIEW");
+        return e && e[0] == '1';
+    }();
+    if (view) {
+        const VkAccessFlags drawn = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        image_barrier(cb, display.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, drawn, VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkImageBlit b{};
+        b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.srcOffsets[1] = b.dstOffsets[1] = {static_cast<std::int32_t>(sh->w), static_cast<std::int32_t>(sh->h), 1};
+        vkCmdBlitImage(cb, sh->im.image, VK_IMAGE_LAYOUT_GENERAL, display.image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
+        image_barrier(cb, display.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+    }
+    run_forget_recorded_locked();
+    if (n.told == 1 || n.told % 36000 == 0) {
+        host_log("Native+: %llu display copies told their HUD's share, %llu with a HUD (the rest: no scene, or no HUD drawn)",
+                 static_cast<unsigned long long>(n.told), static_cast<unsigned long long>(n.with_hud));
+    }
 }
 
 bool np_scaleform(const GpuDraw& d) { return d.gx_token && d.gx_token_kind && std::strcmp(d.gx_token_kind, "scaleform") == 0; }
 
-// Before a draw: Scaleform's first draw of a frame into a chain target takes the snapshot.
-void np_before_draw_locked(const GpuDraw& d, const DrawState& s) {
-    NpSnapshots& n = g_np_snap;
-    if (np_scaleform(d) && n.scene && n.taken < 0 && s.color[0] && s.color[0]->guest != VK_FORMAT_UNDEFINED) {
-        n.taken = np_snap_copy_locked(*s.color[0]);
-    }
+// Scaleform's first draw of a frame into a chain target, after the scene's composite: the copy
+// from before the HUD is taken before it.
+bool np_ui_first(const GpuDraw& d, const DrawState& s) {
+    return np_scaleform(d) && g_np_hud.scene && !g_np_hud.taken && s.color[0] && s.color[0]->guest != VK_FORMAT_UNDEFINED;
 }
 
-// After a draw: its target joins the chain if it is part of it; the display copy hands the
-// frame's snapshot to its display buffer.
-void np_after_draw_locked(const GpuDraw& d, const DrawState& s, const GfxPipeline& pl, std::uint32_t ps_hash) {
-    NpSnapshots& n = g_np_snap;
+void np_before_draw_locked(const GpuDraw& d, const DrawState& s) {
+    NpHud& n = g_np_hud;
+    if (!np_ui_first(d, s)) return;
+    n.taken = np_before_copy_locked(*s.color[0]);
+    n.target = n.taken ? s.color[0]->base : 0;
+}
+
+// After a draw: its target joins the chain if it is part of it; the display copy tells the frame's
+// HUD share into its display buffer's image.
+void np_after_draw_locked(const DrawState& s, const GfxPipeline& pl, std::uint32_t ps_hash) {
+    NpHud& n = g_np_hud;
     RtImage* rt = s.color[0];
     if (!rt || rt->depth) return;
     if (pl.np_pass == nativeplus::Pass::Composite) n.scene = true;
     if (pl.np_pass == nativeplus::Pass::DisplayCopy) {
         nativeplus::gpu_settings_update();  // once a frame here too: the presenter may have none (headless)
-        int idx = n.taken;
-        if (n.scene && idx < 0 && n.last_chain) {
-            if (const auto it = g_rts.find(n.last_chain); it != g_rts.end() && it->second.guest != VK_FORMAT_UNDEFINED) {
-                idx = np_snap_copy_locked(it->second);
-            }
-        }
-        if (n.scene && idx >= 0) {
-            n.by_display[rt->base] = idx;
-        } else {
-            n.by_display.erase(rt->base);
-        }
-        n.taken = -1;
+        const std::uint64_t serial = g_np_display_copies.fetch_add(1, std::memory_order_relaxed) + 1;
+        // A chain target: the display buffer's first copy still draws its 8-bit image (it joins below).
+        if (rt->guest != VK_FORMAT_UNDEFINED && rt->initialised && rt->layers == 1) np_share_record_locked(*rt, serial);
+        n.taken = false;
+        n.target = 0;
         n.scene = false;
-    } else if (!np_scaleform(d) && rt->guest != VK_FORMAT_UNDEFINED) {
-        n.last_chain = rt->base;
     }
     if (pl.np_pass != nativeplus::Pass::None && nativeplus::note_target(ps_hash, rt->base, rt->width, rt->height, rt_guest_format(*rt))) {
         ++g_rt_gen;  // the targets' lookups answer again: RGBA16F from the next one
@@ -24565,18 +24808,26 @@ void np_after_draw_locked(const GpuDraw& d, const DrawState& s, const GfxPipelin
 }  // namespace
 
 namespace nativeplus {
-bool snapshot_for_display(std::uint64_t display_va, Snapshot& out) {
-    const auto it = g_np_snap.by_display.find(display_va);
-    if (it == g_np_snap.by_display.end() || it->second < 0 || it->second >= 4) return false;
-    const NpSnapImage& s = g_np_snap.ring[it->second];
-    if (!s.view || !s.initialised) return false;
-    out.image = s.image;
-    out.view = s.view;
-    out.width = g_np_snap.w;
-    out.height = g_np_snap.h;
+bool hud_share_for_display(std::uint64_t display_va, HudShare& out) {
+    const auto it = g_np_hud.by_display.find(display_va);
+    if (it == g_np_hud.by_display.end()) return false;
+    const NpShare& sh = it->second;
+    const auto rt = g_rts.find(display_va);
+    if (rt == g_rts.end() || !sh.im.view || !sh.im.initialised || sh.display != rt->second.image || sh.w != rt->second.width ||
+        sh.h != rt->second.height || hle_video_flip_count() < sh.ready_flip) {
+        return false;
+    }
+    out.image = sh.im.image;
+    out.view = sh.im.view;
+    out.width = sh.w;
+    out.height = sh.h;
+    out.serial = sh.serial;
+    out.hud = sh.hud;
     return true;
 }
 }  // namespace nativeplus
+
+std::uint64_t host_gpu_display_copy_serial() { return g_np_display_copies.load(std::memory_order_relaxed); }
 // BBHOST_DRAW_CENSUS=3 (draw_impl, after the images' prefetch): how often a draw's state is the draw before's, by
 // fingerprint, and whether what the state decides - the pipeline key, the pipeline, the views and samplers - then
 // matched as well. Each draw's first difference from the draw before is counted by kind, and the fingerprint is looked
@@ -25272,20 +25523,14 @@ static bool draw_impl(const GpuDraw& d) {
     draw_stamp.to(kRenderCostPrograms);
     const std::uint64_t ps_hash = ps_cp ? ps_cp->hash : 0;
     // Native+ HDR (host/nativeplus.h): the draws it acts on - its passes, a Scaleform draw that
-    // takes the pre-HUD snapshot, the display copy that hands it over - change its state and may
-    // record a copy: committed in order (a run part stops at them).
+    // takes the copy from before the HUD, the display copy that tells the HUD's share - change its
+    // state and may record a copy or a pass: committed in order (a run part stops at them).
     const std::uint32_t np_hash = nativeplus::on() ? nativeplus::hash_of_name(ps_name) : 0u;
     const nativeplus::Pass np_pass = np_hash ? nativeplus::pass_of(np_hash) : nativeplus::Pass::None;
     if (nativeplus::on()) {
-        const bool np_ui = np_scaleform(d) && g_np_snap.scene && g_np_snap.taken < 0 && s.color[0] && s.color[0]->guest != VK_FORMAT_UNDEFINED;
+        const bool np_ui = np_ui_first(d, s);
         if ((np_pass != nativeplus::Pass::None || np_ui) && run_part_stop(kRunStopOrder)) return false;
         if (np_ui) np_before_draw_locked(d, s);
-        // A display copy in a frame without HUD: its own snapshot, the image it reads, before it.
-        if (np_pass == nativeplus::Pass::DisplayCopy && g_np_snap.scene && g_np_snap.taken < 0 && g_np_snap.last_chain) {
-            if (const auto it = g_rts.find(g_np_snap.last_chain); it != g_rts.end() && it->second.guest != VK_FORMAT_UNDEFINED) {
-                g_np_snap.taken = np_snap_copy_locked(it->second);
-            }
-        }
     }
     // Rendering from GX resolves resources from the draw's
     // records where they cover a binding.
@@ -28840,7 +29085,7 @@ static bool draw_impl(const GpuDraw& d) {
         }
     }
     cmds.publish();  // the diagnostics below may record or flush: they come after this draw
-    if (nativeplus::on() && (np_pass != nativeplus::Pass::None || np_scaleform(d))) np_after_draw_locked(d, s, *bind_pl, np_hash);
+    if (nativeplus::on() && np_pass != nativeplus::Pass::None) np_after_draw_locked(s, *bind_pl, np_hash);
     bump(g.draws);  // the one writer, under g.mu: no locked add
     bump(g.draws_ps[draw_ps_kind(*bind_pl)]);
     if (bind_pl->clip_discard) bump(g.draws_clip_discard);
