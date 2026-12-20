@@ -147,7 +147,20 @@ holds 2 - a block's record released and waiting for its 4, a chunk's marker
 retired and waiting for its 0. One that finds anything else (a record the
 heap has freed and handed out again, a chunk in use again) leaves the word
 alone; the exit report counts them beside the strict check's (they must stay
-0), and the first few are logged.
+0), and the first few are logged with the record's last events (the block pool's check below).
+
+**The block pool's check** (on by default; `BBHOST_GX_POOL_CHECK=0` turns it
+off). The heap's reclaim walk follows each of its four release lists until it
+ends, and the heap's free list - circular, round a sentinel - shares the link
+the release lists use: a record that is on a release list and in the free
+list at once turns the list into a path round the free list, and the walk
+never returns (the game's frame loop stops on a loading screen). Before every
+walk the reclaim takes the heap's lock and follows the four lists itself; a
+list that runs into a cycle is logged once in full - its records, whether it
+runs into the free list, each record's last events from a ring of the last
+65,536 releases, release tokens and stores - and set aside: its blocks are
+lost to the heap, the game goes on. The exit report counts the lists, the
+records on them by state and the check's time.
 
 **Timeline waits by site (`BBHOST_TIMELINE_SITES`, off by default while it
 is measured).** Two of the host's waits for a submission - stage 0's

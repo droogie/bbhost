@@ -35,11 +35,15 @@
 // Every walk - all three of the game's callers come here - is preceded by the
 // host completions due (BBHOST_GX_HOST_COMPLETIONS=1, decomp/gx/block_release.cpp):
 // a node released by a token rather than a label gets its 4 stored here, once
-// the submission the work before its token was recorded into has run.
+// the submission the work before its token was recorded into has run; and by
+// the pool's check (decomp/gx/pool_check.h, BBHOST_GX_POOL_CHECK=0: off): the
+// walk follows a release list until it ends, so one that runs into a cycle -
+// into the free list, which is circular - would keep the walk for good.
 #include "decomp/gx/block_reclaim.h"
 
 #include "decomp/decomp.h"
 #include "decomp/guest.h"
+#include "decomp/gx/pool_check.h"
 
 #include "core/portable.h"
 #include "core/thunk.h"
@@ -118,6 +122,21 @@ std::uint64_t in_use(std::uint64_t pool) {
 void walk(std::uint64_t pool, std::uint64_t cb) {
     host_gpu_apply_completions();
     g_walks.fetch_add(1, std::memory_order_relaxed);
+    if (decomp_gx::g_pool_check) {
+        // The pool's check (decomp/gx/pool_check.h): its release lists followed
+        // under the pool's lock - a recursive mutex (+0xd8: its vtable's +0x18
+        // locks, +0x28 unlocks), which the walk takes again - so nothing the
+        // walk would meet changes between the check and it; a list that runs
+        // into a cycle is set aside, and the walk returns.
+        const std::uint64_t lock = pool + 0xd8, vt = load<std::uint64_t>(lock);
+        void* const lock_fn = reinterpret_cast<void*>(static_cast<std::uintptr_t>(load<std::uint64_t>(vt + 0x18)));
+        void* const unlock_fn = reinterpret_cast<void*>(static_cast<std::uintptr_t>(load<std::uint64_t>(vt + 0x28)));
+        hle_call_guest<std::int64_t>(lock_fn, lock, 0xffffffffull);
+        decomp_gx_pool_check_lists(pool);
+        hle_call_guest<std::int64_t>(g_game, pool, cb);
+        hle_call_guest<std::int64_t>(unlock_fn, lock);
+        return;
+    }
     hle_call_guest<std::int64_t>(g_game, pool, cb);
 }
 

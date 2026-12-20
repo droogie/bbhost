@@ -50,6 +50,7 @@
 // cannot run twice.
 #include "decomp/gx/block_release.h"
 #include "decomp/gx/completion_token.h"
+#include "decomp/gx/pool_check.h"
 
 #include "decomp/decomp.h"
 #include "decomp/guest.h"
@@ -148,6 +149,7 @@ __attribute__((always_inline)) inline u64 write_release(u64 cb, u64 node) {
 
 // 0x2aaa5a0 / 0x2aaa620: the node onto `list`, its state 2, its release written.
 __attribute__((always_inline)) inline u64 release(u64 pool, u64 cb_ref, u64 node, u64 list) {
+    if (decomp_gx::g_pool_check) decomp_gx::pool_note(node, load<u64>(node), list, decomp_gx::kEvRelease);
     list_node(pool, list, node, MUTANT(4) ? 4 : 2);
     return write_release(load<u64>(cb_ref), node);
 }
@@ -156,10 +158,12 @@ __attribute__((always_inline)) inline u64 release(u64 pool, u64 cb_ref, u64 node
 // label's address | 1 for its state and nothing written; else as above onto `list`.
 __attribute__((always_inline)) inline u64 release_or_share(u64 pool, u64 cb_ref, u64 node, u64 shared, u64 list, u64 shared_list) {
     if (shared) {
+        if (decomp_gx::g_pool_check) decomp_gx::pool_note(node, load<u64>(node), shared_list, decomp_gx::kEvShare);
         list_node(pool, shared_list, node, shared | 1);
         g_shared.fetch_add(1, std::memory_order_relaxed);
         return shared;
     }
+    if (decomp_gx::g_pool_check) decomp_gx::pool_note(node, load<u64>(node), list, decomp_gx::kEvRelease);
     list_node(pool, list, node, 2);
     write_release(load<u64>(cb_ref), node);
     return MUTANT(5) ? shared : node;
@@ -182,6 +186,7 @@ void report() {
     static bool once = false;
     if (once) return;
     once = true;
+    decomp_gx_pool_check_report();
     host_log("decomp: GX's block-pool releases (BBHOST_GX_HOST_COMPLETIONS=%d%s%s): %llu as host-completion tokens, %llu as end-of-pipe "
              "labels, %llu onto a shared label (no packet), %llu not written (the refill gave no room)",
              static_cast<int>(decomp_gx::g_release_mode), g_why_not ? "; asked for " : "",

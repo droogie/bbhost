@@ -22,6 +22,7 @@
 #include "host/import_prefetch.h"
 #include "host/memory_policy.h"
 #include "host/host_completions.h"
+#include "decomp/gx/pool_check.h"
 #include "host/host_lists.h"
 #include "host/import_retire.h"
 #include "host/import_table.h"
@@ -15111,7 +15112,10 @@ void host_gpu_completion_token(int kind_in, std::uint64_t va) {
         host_completions::compare_token(kind, va, due);
         return;
     }
-    if (kind == host_completions::kPoolRelease) gxvk::arena_label(va, 4, due);  // BBHOST_GXVK_COPYBACK_CHECK: a block's retire, as its label told it
+    if (kind == host_completions::kPoolRelease) {
+        gxvk::arena_label(va, 4, due);  // BBHOST_GXVK_COPYBACK_CHECK: a block's retire, as its label told it
+        decomp_gx_pool_check_token(va, due);  // the pool's check: the node's state as its token finds it (its last events)
+    }
     host_completions::add(kind, due, va, value, bytes);
 }
 

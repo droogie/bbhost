@@ -28,6 +28,7 @@
 #include "decomp/events/flag_store.h"
 #include "decomp/gx/arena_retire.h"
 #include "decomp/gx/block_release.h"
+#include "decomp/gx/pool_check.h"
 #include "engine/event_flags.h"
 #include "engine/player_data.h"
 #include "engine/world_chr.h"
@@ -435,6 +436,10 @@ void hle_patch_guest(ElfImage* image) {
     // After the list: GX's block-pool releases as host completions only where
     // the reclaim that stores their 4 is ours (decomp/gx/block_release.cpp).
     decomp_gx_block_release_settle(host_completions::requested_mode(), decomp_placed("sub_2aaa860") == 1);
+    // The block pool's check (decomp/gx/pool_check.h), on unless BBHOST_GX_POOL_CHECK=0;
+    // BBHOST_GX_POOL_SIZES=1 counts the draw tables' requests of 0 and 4 bytes (a measurement).
+    decomp_gx_pool_check_settle();
+    decomp_gx_pool_sizes_install(image);
     // After the list: with the frame clock on, the frame rate's values a decomp
     // converts every frame keep the game's only where that decomp is in place
     // (engine/frame_rate.h).

@@ -99,6 +99,7 @@ void (*g_test_on_store)(std::uint64_t va) = nullptr;  // the test's look at each
 
 }  // namespace
 
+void (*g_before_store)(Kind kind, std::uint64_t va, std::uint64_t due) = nullptr;
 void (*g_on_refused)(Kind kind, std::uint64_t va, std::uint64_t found, std::uint64_t due) = nullptr;
 
 namespace {
@@ -118,6 +119,7 @@ bool store(const Entry& e) {
 #ifdef HOST_COMPLETIONS_MUTANTS
     if (g_test_on_store) g_test_on_store(e.va);
 #endif
+    if (g_before_store) g_before_store(e.kind, e.va, e.due);
     void* const p = reinterpret_cast<void*>(static_cast<std::uintptr_t>(e.va));
     if (!(e.va & 7)) {
         const std::uint64_t value = e.bytes == 8 && !MUTANT(4) ? e.value : static_cast<std::uint32_t>(e.value);

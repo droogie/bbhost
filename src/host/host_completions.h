@@ -81,7 +81,11 @@ void check_due(Kind kind, std::uint64_t va, std::uint64_t due, std::uint64_t rec
 
 std::string report();
 
-// A refused store's report, or null: the first few logged here.
+// A look at each completion just before it is stored (BBHOST_GX_POOL_CHECK:
+// decomp/gx/pool_check.h), or null.
+extern void (*g_before_store)(Kind kind, std::uint64_t va, std::uint64_t due);
+// A refused store's report (decomp/gx/pool_check.h: with the node's last
+// events), or null: the first few logged here.
 extern void (*g_on_refused)(Kind kind, std::uint64_t va, std::uint64_t found, std::uint64_t due);
 
 // For tests: the queue and the counts emptied.

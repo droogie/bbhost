@@ -672,6 +672,7 @@ set(BBHOST_DECOMP_SOURCES
   src/decomp/gx/flush_wait.cpp
   src/decomp/gx/block_reclaim.cpp
   src/decomp/gx/block_release.cpp
+  src/decomp/gx/pool_check.cpp
   src/decomp/gx/arena_retire.cpp
   src/decomp/gx/rename_wait.cpp
   src/decomp/gx/drain_token.cpp
@@ -1469,8 +1470,12 @@ if(UNIX)
   bbhost_decomp_test(gx_drain_token SOURCES src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_dead_packets SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_labels SOURCES src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
-  bbhost_decomp_test(gx_block_release SOURCES src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
+  bbhost_decomp_test(gx_block_release SOURCES src/decomp/gx/pool_check.cpp src/host/host_completions.cpp src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   target_compile_definitions(decomp_gx_block_release PRIVATE DECOMP_GX_BLOCK_RELEASE_MUTANTS)
+  # GX's block pool, the game's code with our releases and host completions: the routes to a release list
+  # that runs into the free list (the walk never returning), and the check that sets such a list aside.
+  bbhost_decomp_test(gx_pool_cycle SOURCES src/decomp/gx/pool_check.cpp src/host/host_lists.cpp src/host/host_completions.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
+  target_compile_definitions(decomp_gx_pool_cycle PRIVATE DECOMP_GX_POOL_CHECK_MUTANTS)
   bbhost_decomp_test(gx_arena_retire SOURCES src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   target_compile_definitions(decomp_gx_arena_retire PRIVATE DECOMP_GX_ARENA_RETIRE_MUTANTS)
   bbhost_decomp_test(gx_dma SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
