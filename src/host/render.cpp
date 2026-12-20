@@ -397,6 +397,17 @@ gcn::TranslateResult translation_for(const gcn::Program& prog, const gcn::Transl
 void translation_in_full(ShaderStage& st, const gcn::Program& prog, const gcn::TranslateOptions& o) {
     if (!st.lifted && st.meta().ok() && st.meta().spirv.empty()) st.fresh() = translate_cached(prog, o);
 }
+// The page-table walks of the module a stage runs: its translation's where the
+// translation runs, none where its lift does - a graphics lift takes no other
+// vector memory access (lift.cpp), and the particles' spliced stage reads its
+// arguments at a device address (gs_vertex.cpp). The reference's walk sites
+// (TranslateResult::walks) are what the translation would walk, not the
+// stage: read as the stage's, 22,190 particle draws a run were counted as
+// keeping walks and had runs cut and copy versions put in place for them.
+const std::map<std::string, std::uint32_t>& stage_walks(const ShaderStage& st) {
+    static const std::map<std::string, std::uint32_t> none;
+    return st.lifted ? none : st.meta().walks;
+}
 
 struct GfxPipeline {
     // Once made, changed only by the command processor adopting an optimized relink (apply_relinks_locked), or
@@ -15436,9 +15447,12 @@ void render_report() {
                  static_cast<unsigned long long>(g_cb_check_bytes.load()), static_cast<unsigned long long>(g_cb_check_changed.load()));
     }
     {
-        // Page-table walks the shaders keep, by reason: program
-        // sites and the draws that ran them, over the no-fallback variants.
-        // Draws also by source: from GX records, and of those from host-draw tokens.
+        // Page-table walks the shaders keep, by reason: program sites and the
+        // draws that ran them, in the modules that run (stage_walks: a lifted
+        // stage's none), over every pipeline. Draws also by source: from GX
+        // records, and of those from host-draw tokens. A pipeline that is not
+        // a no-fallback variant binds no constant buffer, so it has none of
+        // its own: the same stages, counted apart.
         struct WalkCount {
             std::uint64_t sites = 0, draws = 0, gx_draws = 0, token_draws = 0;
         };
@@ -15450,13 +15464,13 @@ void render_report() {
             if (!p.lean) {
                 other_draws += p.draws;
                 other_tokens += p.token_draws;
-                continue;
+            } else {
+                lean_draws += p.draws;
+                lean_tokens += p.token_draws;
             }
-            lean_draws += p.draws;
-            lean_tokens += p.token_draws;
             bool any = false;
-            for (const gcn::TranslateResult* meta : {&p.vs.meta(), &p.ps.meta()}) {
-                for (const auto& [why, sites] : meta->walks) {
+            for (const ShaderStage* st : {&p.vs, &p.ps, &p.tess_ls}) {
+                for (const auto& [why, sites] : stage_walks(*st)) {
                     WalkCount& w = walks[why];
                     w.sites += sites;
                     w.draws += p.draws;
@@ -15482,11 +15496,11 @@ void render_report() {
                      static_cast<unsigned long long>(g_skip_draws.load()), static_cast<unsigned long long>(g_tables_skipped.load()),
                      static_cast<unsigned long long>(g_skip_rebuilds.load()), static_cast<unsigned long long>(g_skip_rebuilds_lean.load()));
         }
-        host_log("render: draws on no-fallback pipelines %llu (%llu of them keep page-table walks), on fallback pipelines %llu; "
-                 "of them from host-draw tokens %llu (%llu), %llu",
-                 static_cast<unsigned long long>(lean_draws), static_cast<unsigned long long>(walk_draws),
-                 static_cast<unsigned long long>(other_draws), static_cast<unsigned long long>(lean_tokens),
-                 static_cast<unsigned long long>(walk_tokens), static_cast<unsigned long long>(other_tokens));
+        host_log("render: draws on no-fallback pipelines %llu, on pipelines with no constant buffer to bind (no variant of their own) %llu; "
+                 "%llu of all of them keep page-table walks in the modules they run; of them from host-draw tokens %llu, %llu (%llu)",
+                 static_cast<unsigned long long>(lean_draws), static_cast<unsigned long long>(other_draws),
+                 static_cast<unsigned long long>(walk_draws), static_cast<unsigned long long>(lean_tokens),
+                 static_cast<unsigned long long>(other_tokens), static_cast<unsigned long long>(walk_tokens));
         for (const auto& [why, v] : walks) {
             host_log("render:   walk %s: %llu sites, %llu draws (from GX records %llu, from tokens %llu)", why.c_str(),
                      static_cast<unsigned long long>(v.sites), static_cast<unsigned long long>(v.draws),
@@ -15496,20 +15510,21 @@ void render_report() {
             // criterion is per operation, and these are the operations left.
             std::vector<std::pair<std::uint64_t, const GfxPipeline*>> by_draws;
             for (const auto& [key, p] : g_gfx) {
-                if (p.building || !p.lean) continue;
-                const bool vs_has = p.vs.meta().walks.count(why) != 0;
-                const bool ps_has = p.ps.meta().walks.count(why) != 0;
+                if (p.building) continue;
+                const bool vs_has = stage_walks(p.vs).count(why) != 0;
+                const bool ps_has = stage_walks(p.ps).count(why) != 0;
                 if (vs_has || ps_has) by_draws.push_back({p.draws, &p});
             }
             std::sort(by_draws.begin(), by_draws.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
             for (std::size_t k = 0; k < by_draws.size() && k < 6; ++k) {
                 const GfxPipeline& p = *by_draws[k].second;
-                const auto sites = [&](const gcn::TranslateResult& m) {
-                    const auto it = m.walks.find(why);
-                    return it == m.walks.end() ? 0ull : static_cast<unsigned long long>(it->second);
+                const auto sites = [&](const ShaderStage& st) {
+                    const auto& w = stage_walks(st);
+                    const auto it = w.find(why);
+                    return it == w.end() ? 0ull : static_cast<unsigned long long>(it->second);
                 };
                 host_log("render:     %s: %llu draws, vs %llu sites, ps %llu sites", p.name.c_str(),
-                         static_cast<unsigned long long>(by_draws[k].first), sites(p.vs.meta()), sites(p.ps.meta()));
+                         static_cast<unsigned long long>(by_draws[k].first), sites(p.vs), sites(p.ps));
             }
         }
         // Which pipelines still have a lean variant reading a user-data table,
@@ -25643,11 +25658,11 @@ static bool draw_impl(const GpuDraw& d) {
     }
     // A pipeline that reads memory through the page table could read a
     // copy-back's destination before its copy is in place (copy versions).
-    if ((run && run->list) && (!pl.vs.meta().walks.empty() || !pl.ps.meta().walks.empty())) {
+    if ((run && run->list) && (!stage_walks(pl.vs).empty() || !stage_walks(pl.ps).empty() || !stage_walks(pl.tess_ls).empty())) {
         run_part_stop(kRunStopOrder);  // stage 4b.1b: page-table walks read the copy versions at their splice's place
         return false;
     }
-    if (!(run && run->list) && copy_versions_pending_locked() && (!pl.vs.meta().walks.empty() || !pl.ps.meta().walks.empty())) {
+    if (!(run && run->list) && copy_versions_pending_locked() && (!stage_walks(pl.vs).empty() || !stage_walks(pl.ps).empty() || !stage_walks(pl.tess_ls).empty())) {
         if (run_part_stop(kRunStopOrder)) return false;
         copy_versions_put_in_place_locked(kCvWalks);
     }
@@ -25655,11 +25670,11 @@ static bool draw_impl(const GpuDraw& d) {
     // only through bound constant buffers; a page-table walk would read the
     // ring slot itself, which the CPU may already have rewritten for a draw
     // sixteen on. Said once a pipeline; none known to.
-    if (!t_draw_windows.empty() && !pl.building && (!pl.vs.meta().walks.empty() || !pl.ps.meta().walks.empty())) {
+    if (!t_draw_windows.empty() && !pl.building && (!stage_walks(pl.vs).empty() || !stage_walks(pl.ps).empty() || !stage_walks(pl.tess_ls).empty())) {
         static std::set<std::string> said;
         if (said.size() < 16 && said.insert(pl.name).second) {
             host_log("render: YEBIS pipeline %s keeps page-table walks (vs %zu, ps %zu reasons): its windows can be read rewritten",
-                     pl.name.c_str(), pl.vs.meta().walks.size(), pl.ps.meta().walks.size());
+                     pl.name.c_str(), stage_walks(pl.vs).size(), stage_walks(pl.ps).size());
         }
     }
     draw_stamp.to(kRenderCostLookup);
@@ -28656,7 +28671,7 @@ static bool draw_impl(const GpuDraw& d) {
     }
     if (bind_pl->profile_name.empty()) {
         if (run_part_stop(kRunStopRare)) return false;
-        const bool walks = !bind_pl->vs.meta().walks.empty() || !bind_pl->ps.meta().walks.empty();
+        const bool walks = !stage_walks(bind_pl->vs).empty() || !stage_walks(bind_pl->ps).empty() || !stage_walks(bind_pl->tess_ls).empty();
         // "~particles": a geometry-shader draw, however BBHOST_GX_PARTICLES
         // draws it (host_gpu_profile_report lists those on lines of their own).
         bind_pl->profile_name = pl.name + (bind_pl->lean ? "" : "~fallback") + (walks ? "~walks" : "") + (pl.gs_native ? "~particles" : "");
@@ -28665,7 +28680,7 @@ static bool draw_impl(const GpuDraw& d) {
             ++logs;
             std::string why;
             for (int st = 0; st < 2; ++st) {
-                for (const auto& [site, n] : (st ? bind_pl->ps.meta() : bind_pl->vs.meta()).walks) {
+                for (const auto& [site, n] : stage_walks(st ? bind_pl->ps : bind_pl->vs)) {
                     if (why.size() < 400) why += std::string(why.empty() ? "" : "; ") + (st ? "PS " : "VS ") + site + " x" + std::to_string(n);
                 }
             }
