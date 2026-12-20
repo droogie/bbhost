@@ -329,8 +329,8 @@ int rounds_since(u64 va, std::size_t bytes, u64 seq, Reuse* out) {
     for (u32 i = 0, na = g_arena_count.load(std::memory_order_acquire); i < na; ++i) {
         out->arena = out->arena || (va >= g_arenas[i].base && va < g_arenas[i].end);
     }
-    // Before the round's submission of that place: the walk will read what
-    // lands there (its copy is made at the submission).
+    // Before the round's submission of that place: the copy made at the
+    // submission takes what lands there.
     out->unsubmitted = r->submitted_round.load(std::memory_order_acquire) != n || va >= r->submitted_to.load(std::memory_order_acquire);
     return later;
 }
@@ -367,7 +367,8 @@ void take(u64 va, std::size_t bytes, Taken* out) {
 
 namespace {
 
-// The handoff's counts (hand_over), and why a range was walked instead.
+// The handoff's counts (hand_over), and why a range had no list to hand over
+// (it is then NOP-only, or not run: host/cp_handover.h).
 const char* const kHrName[kRefusals] = {"no list (a chunk with no packet recorded)", "a list that filled up", "a packet past the range's end",
                                         "the proof found a packet the list does not account for"};
 std::atomic<u64> g_hand_ranges{0}, g_hand_bytes_in{0}, g_hand_bytes_out{0}, g_hand_refused[kRefusals] = {}, g_hand_proof_op[256] = {};
@@ -564,7 +565,7 @@ void report() {
         if (const u64 v = g_hand_refused[k].load()) why += std::string(why.empty() ? " " : "; ") + kHrName[k] + " " + std::to_string(v);
     }
     host_log("host-lists (handoff): %llu submitted ranges went to the command processor as their lists' packets (%.1f MiB of command "
-             "buffer as %.1f MiB); walked as before:%s%s%s",
+             "buffer as %.1f MiB); refused (NOP-only, or not run):%s%s%s",
              static_cast<ull>(g_hand_ranges.load()), static_cast<double>(g_hand_bytes_in.load()) / (1 << 20),
              static_cast<double>(g_hand_bytes_out.load()) / (1 << 20), why.empty() ? " none" : why.c_str(),
              g_prove ? "; the packets the proof refused ranges by:" : "", g_prove ? by_op(g_hand_proof_op).c_str() : "");

@@ -664,22 +664,14 @@ const std::uint64_t g_trace_label = [] {
 }();
 std::atomic<std::uint64_t> g_trace_label_writes{0};
 
-// The command buffer the walker is in (t_cb_lo, t_cb_hi). The engine reserves its fences *inside*
-// the command buffer - legal on hardware, where the CP has long since fetched
-// past them by the time the event retires - so writing one while we are still
-// walking would rewrite packets we have not read yet. Those writes are held
-// back and applied when the walk finishes.
-struct DeferredWrite {
-    std::uint64_t va;
-    std::uint64_t value;
-    std::size_t bytes;
-};
-thread_local std::vector<DeferredWrite> t_deferred;
+// The range the command processor is running (t_cb_lo, t_cb_hi). The engine
+// reserves its fences *inside* the command buffer - legal on hardware, where
+// the CP has long since fetched past them by the time the event retires. A
+// write there lands at once - a WAIT_REG_MEM later in the same stream polls
+// it - and changes nothing the command processor runs: it runs the range's
+// program, copied at the submission. Counted, the first few logged.
 std::atomic<std::uint64_t> g_deferred_writes{0};
 
-// Note a fence that lands in the command buffer we are walking. The write
-// itself must still happen at once - a WAIT_REG_MEM later in the same stream
-// polls it - which is why the walker reads a snapshot of the buffer instead.
 bool defer_if_in_command_buffer(std::uint64_t va, const void* src, std::size_t n) {
     if (!t_cb_lo || n > 8 || va + n <= t_cb_lo || va >= t_cb_hi) return false;
     std::uint64_t value = 0;
@@ -687,7 +679,7 @@ bool defer_if_in_command_buffer(std::uint64_t va, const void* src, std::size_t n
     g_deferred_writes.fetch_add(1);
     static std::atomic<int> logs{0};
     if (logs.fetch_add(1) < 6) {
-        host_log("gnm exec: CP write 0x%llx <- %llu (%zu bytes) is inside the command buffer being walked",
+        host_log("gnm exec: CP write 0x%llx <- %llu (%zu bytes) is inside the command buffer being run",
                  static_cast<unsigned long long>(va), static_cast<unsigned long long>(value), n);
     }
     return false;
@@ -2931,11 +2923,11 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
     // The command processor runs a copy of what it acts on in the command
     // buffers, taken here, not the guest's bytes: the engine puts its fences
     // *inside* them (a slot every few dozen packets) and the CP writes those
-    // as it goes; read in place, a fence recorded before a mid-walk submit
-    // landed in the live buffer while it was still being read, and one ahead
-    // of the walk overwrote a packet header - an unparsable dword, a packet
-    // lost (an ACQUIRE_MEM's header became the fence's 1), sometimes a 200 ms
-    // wait on a label that never came, in most soaks. The handoff: each range
+    // as it goes; read in place (as the walk once did), a fence landed in the
+    // live buffer while it was still being read, and one ahead of the reader
+    // overwrote a packet header - an unparsable dword, a packet lost (an
+    // ACQUIRE_MEM's header became the fence's 1), sometimes a 200 ms wait on a
+    // label that never came, in most soaks. The handoff: each range
     // as the packets its host list holds - our tokens, the labels, the waits,
     // the calls - copied out in order, instead of all its bytes; the data and
     // markers between them stay behind, and each range runs as its program
@@ -3003,13 +2995,12 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
     q->jobs.back().seq = g_submitted_total.fetch_add(1, std::memory_order_release) + 1;
     q->cv.notify_all();
     // Do not let the game get far ahead of the command processor. On hardware
-    // the GPU consumes a command buffer as it is submitted; here a software
-    // walker can fall many submits behind, and the game - which recycles its
-    // command buffers on its own schedule - then rewrites a buffer we have not
-    // walked yet. That shows up as a PM4 desync mid-buffer ("walk stopped
-    // early"), and everything after it is lost, including the end-of-flush
-    // fence the game waits on: it then spins for a flush that can never
-    // complete. That was with two submits of slack, which is also what bounded
+    // the GPU consumes a command buffer as it is submitted; here the command
+    // processor can fall many submits behind (its programs are copies taken at
+    // the submission; when it walked the buffers in place, the game - which
+    // recycles them on its own schedule - rewrote one before it was read, a
+    // desync that lost everything after it, the end-of-flush fence the game
+    // waits on included). That was with two submits of slack, which is also what bounded
     // the pipeline: the render thread spent 62% of its time here at a 60 fps
     // target, the game could not run a frame ahead of the command processor,
     // and neither was ever busy. Six (a frame and a half) took the world from

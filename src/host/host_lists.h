@@ -1,7 +1,6 @@
 // Host command lists: where each packet the command processor acts on begins
-// in the game's command buffers, recorded as it is written - the first step of
-// retiring the walk of those buffers (docs/rendering.md, "The command
-// processor"). A list belongs to a chunk of command buffer (what a Gnm command
+// in the game's command buffers, recorded as it is written - what replaced the
+// walk of those buffers (docs/rendering.md, "The command processor"). A list belongs to a chunk of command buffer (what a Gnm command
 // buffer object writes into: GX's arena chunks, YEBIS's, Gnmx's and the
 // compute ring's buffers), found by the chunk's end - the object's +0x8,
 // which stays put while +0x0 moves to each segment's start - and holds, in
@@ -55,7 +54,7 @@ struct Reuse {
     std::uint64_t first_seq = 0;                 // the first of them, by round_seq_now()
     std::uint64_t written_to = 0;                // the round under way's last packet recorded (0: none yet)
     bool arena = false;                          // a chunk of one of GX's command arenas (note_arena)
-    bool unsubmitted = false;                    // the new round has not submitted that place yet: its walk reads it
+    bool unsubmitted = false;                    // the new round has not submitted that place yet: its copy takes it
 };
 // Hosted: the rounds the chunk holding [va, va + bytes) has begun since
 // round_seq_now() read `seq` (up to four), 0 when no list holds it.

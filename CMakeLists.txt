@@ -1520,7 +1520,7 @@ if(UNIX)
   target_link_libraries(gxvk_list_token_test PRIVATE pthread)
   add_test(NAME gxvk_list_token_test COMMAND gxvk_list_token_test)
   # The host command lists without the game (tests/host_lists_test.cpp), each hand-over checked against a walk of its
-  # range; the command processor's programs over them (BBHOST_CP_PROGRAMS), with mutants.
+  # range; the command processor's programs over them, with mutants.
   add_executable(host_lists_test tests/host_lists_test.cpp src/core/portable.cpp)
   target_include_directories(host_lists_test PRIVATE src include)
   target_compile_options(host_lists_test PRIVATE -fno-stack-protector)
