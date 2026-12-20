@@ -4,6 +4,7 @@
 #include "core/portable.h"
 #include "log.h"
 #include "gcn/stamp.h"
+#include "gcn_source_hash.h"
 #include "gcn/hlsl.h"
 #include "host/dxc.h"
 #include "host/options.h"
@@ -85,7 +86,23 @@ constexpr std::size_t kIndexEntry = 28;
 enum Kind : std::uint32_t {
     kKindTranslator = 0,  // translations and lifts: gcn::kTranslatorStamp
     kKindPrinter = 1,     // DXC's modules, keyed on the lift's own words: gcn::kPrinterStamp
+    kKindTessGs = 2,      // the tessellation, geometry and export stages' translations and lifts: tess_gs_stamp
 };
+constexpr std::size_t kKinds = 3;
+// The tessellation, geometry and export stages' stamp: the translator's, and its
+// sources without their comments and spacing (cmake/gcn_source_hash.cmake). The
+// stamp's golden check (tests/translator_stamp_test.cpp) runs no such stage -
+// its inputs come from a draw's state - so any change to the code moves theirs
+// and they are made again: a few hundred entries a tour, made in a moment, their
+// DXC modules kept (keyed on the lifts' words).
+const std::string& tess_gs_stamp() {
+    static const std::string s = std::string(gcn::kTranslatorStamp) + "+" + BBHOST_GCN_SOURCE_HASH;
+    return s;
+}
+bool tess_gs_options(const gcn::TranslateOptions& o) {
+    return o.tess_role != gcn::TranslateOptions::TessRole::None || o.gs_role != gcn::TranslateOptions::GsRole::None ||
+           o.stage == gcn::Stage::TessControl || o.stage == gcn::Stage::TessEval;
+}
 constexpr std::uint32_t kMaxParts = 32;
 // What the file may hold (compressed): past it, the entries this run did not
 // use go first. The game's memory holds the file's index - ~100 bytes an
@@ -714,13 +731,13 @@ gcn::TranslateResult translate_cached(const gcn::Program& prog, const gcn::Trans
     g_window_miss_us.fetch_add(us, std::memory_order_relaxed);
     Writer w;
     write_result(w, t, !paths);
-    store(key, w);
+    store(key, w, tess_gs_options(o) ? kKindTessGs : kKindTranslator);
     return t;
 }
 
 namespace {
 template <typename Lift>
-gcn::LiftResult lift_through_cache(const Key& key, const Lift& lift);
+gcn::LiftResult lift_through_cache(const Key& key, const Lift& lift, Kind kind = kKindTranslator);
 
 // ---- BBHOST_HLSL: the lift through HLSL and DXC ----
 int hlsl_level() {
@@ -2108,7 +2125,7 @@ gcn::LiftResult lift_tess_cached(TranslationUse use, const gcn::Program& prog, c
     h.str(tess.constants_path);
     for (const std::uint32_t v : tess.constants) h.u32(v);
     const Key key{h.a, h.b};
-    gcn::LiftResult l = lift_through_cache(key, lift);
+    gcn::LiftResult l = lift_through_cache(key, lift, kKindTessGs);
     hlsl_stage(l, &key, &o);
     return l;
 }
@@ -2135,14 +2152,14 @@ gcn::LiftResult lift_gs_cached(TranslationUse use, const gcn::Program& prog, con
         h.u32(c.value);
     }
     const Key key{h.a, h.b};
-    gcn::LiftResult l = lift_through_cache(key, lift);
+    gcn::LiftResult l = lift_through_cache(key, lift, kKindTessGs);
     hlsl_stage(l, &key, &o);
     return l;
 }
 
 namespace {
 template <typename Lift>
-gcn::LiftResult lift_through_cache(const Key& key, const Lift& lift) {
+gcn::LiftResult lift_through_cache(const Key& key, const Lift& lift, Kind kind) {
     const auto t0 = std::chrono::steady_clock::now();
     gcn::LiftResult l;
     if (lookup(key, [&](Reader& r) { return read_lift(r, l); })) {
@@ -2162,7 +2179,7 @@ gcn::LiftResult lift_through_cache(const Key& key, const Lift& lift) {
     g_window_miss_us.fetch_add(us, std::memory_order_relaxed);
     Writer w;
     write_lift(w, l);
-    store(key, w);
+    store(key, w, kind);
     return l;
 }
 }  // namespace
@@ -2205,7 +2222,7 @@ void translation_cache_load(const std::string& path) {
     }
     // The header: magic, version, then the stamp each kind of entry was made under (Kind).
     bool header = false;
-    std::string theirs_translator, theirs_printer;
+    std::string theirs_translator, theirs_printer, theirs_tess_gs;
     std::uint64_t pos = 0;
     if (f) {
         std::uint8_t h[8];
@@ -2217,7 +2234,7 @@ void translation_cache_load(const std::string& path) {
         }
         header = header && magic == kMagic && version == kVersion;
         pos = 8;
-        for (std::string* stamp : {&theirs_translator, &theirs_printer}) {
+        for (std::string* stamp : {&theirs_translator, &theirs_printer, &theirs_tess_gs}) {
             std::uint32_t len = 0;
             header = header && std::fread(&len, 1, 4, f) == 4 && len <= 256;
             if (!header) break;
@@ -2226,7 +2243,8 @@ void translation_cache_load(const std::string& path) {
             pos += 4 + std::uint64_t{len};
         }
     }
-    const bool same_translator = theirs_translator == gcn::kTranslatorStamp, same_printer = theirs_printer == gcn::kPrinterStamp;
+    const bool same_translator = theirs_translator == gcn::kTranslatorStamp, same_printer = theirs_printer == gcn::kPrinterStamp,
+               same_tess_gs = theirs_tess_gs == tess_gs_stamp();
     if (!f) {
         host_log("render: translation cache: none yet (%s); this run's translations are kept for the next start", path.c_str());
         g_tc.rewrite = true;
@@ -2239,7 +2257,7 @@ void translation_cache_load(const std::string& path) {
         g_tc.dirty = true;  // written over at the first save, even if nothing new comes
         g_tc.rewrite = true;
     } else {
-        std::size_t dropped = 0, read = 0, promised = 0, other_kind[2] = {};
+        std::size_t dropped = 0, read = 0, promised = 0, other_kind[kKinds] = {};
         bool whole = true;
         [[maybe_unused]] std::uint64_t used_end = 0, first_data = 0, later = 0;  // (the read-ahead's, where there is one)
         std::vector<std::uint8_t> index;
@@ -2280,8 +2298,10 @@ void translation_cache_load(const std::string& path) {
                 ++read;
                 // A kind made under another stamp: not this build's (its translations and lifts after a translator
                 // change; DXC's modules stay, keyed on the lifts' own words).
-                if (sl.kind > kKindPrinter || (sl.kind == kKindTranslator ? !same_translator : !same_printer)) {
-                    ++other_kind[sl.kind == kKindPrinter ? 1 : 0];
+                const bool same = sl.kind == kKindTranslator ? same_translator : sl.kind == kKindPrinter ? same_printer
+                                  : sl.kind == kKindTessGs ? same_tess_gs : false;
+                if (!same) {
+                    ++other_kind[sl.kind < kKinds ? sl.kind : kKindTranslator];
                     continue;
                 }
                 // A key in a later part is the entry made again: it replaces the earlier.
@@ -2303,11 +2323,12 @@ void translation_cache_load(const std::string& path) {
             g_tc.rewrite = true;
         }
         if (dropped) g_tc.rewrite = true;  // the earlier copies written out
-        if (other_kind[0] || other_kind[1]) {
-            host_log("render: translation cache: %zu translations and lifts of translator %s and %zu DXC modules of printer %s left out; "
-                     "%s kept",
-                     other_kind[0], theirs_translator.c_str(), other_kind[1], theirs_printer.c_str(),
-                     same_printer ? "DXC's modules (keyed on the lifts' own words)" : "the translations and lifts");
+        if (other_kind[0] || other_kind[1] || other_kind[2]) {
+            host_log("render: translation cache: left out %zu translations and lifts of translator %s, %zu DXC modules of printer %s and "
+                     "%zu tessellation, geometry and export stages' of sources %s; the rest kept (DXC's modules are keyed on the lifts' own "
+                     "words)",
+                     other_kind[0], theirs_translator.c_str(), other_kind[1], theirs_printer.c_str(), other_kind[2],
+                     theirs_tess_gs.c_str());
             g_tc.dirty = true;
             g_tc.rewrite = true;
         }
@@ -2462,6 +2483,7 @@ void translation_cache_save(const std::string& path, bool force) {
     head.u32(kVersion);
     head.str(gcn::kTranslatorStamp);
     head.str(gcn::kPrinterStamp);
+    head.str(tess_gs_stamp());
     head.u32(kPartMagic);
     head.u32(static_cast<std::uint32_t>(keep));
     head.u32(static_cast<std::uint32_t>(used));

@@ -343,6 +343,7 @@ int main(int argc, char** argv) {
         r.u32();
         r.str();
         r.str();
+        r.str();
         CHECK(r.u32() == kPartMagic);
         const std::uint32_t n = r.u32();
         r.u32();
@@ -409,6 +410,7 @@ int main(int argc, char** argv) {
             r.u32();
             r.str();
             r.str();
+            r.str();
             counts.clear();
             while (r.ok && r.p < r.end) {
                 CHECK(r.u32() == kPartMagic);
@@ -420,7 +422,7 @@ int main(int argc, char** argv) {
                     r.u64();
                     r.u32();
                     data += r.u32();
-                    CHECK(r.u32() <= kKindPrinter);
+                    CHECK(r.u32() < kKinds);
                 }
                 CHECK(r.ok && data <= static_cast<std::uint64_t>(r.end - r.p));
                 r.p += data;
@@ -542,25 +544,40 @@ int main(int argc, char** argv) {
         w.str("");
         const Key module{0x5151515151515151ull, 0x2626262626262626ull};
         store(module, w, kKindPrinter);
+        Writer tw;
+        tw.u32(7);
+        const Key tess{0x7373737373737373ull, 0x1919191919191919ull};
+        store(tess, tw, kKindTessGs);
         {
             std::lock_guard<std::mutex> lk(g_tc.mu);
             g_tc.rewrite = true;
         }
         translation_cache_save(path, true);
-        const auto stamps_moved = [&](bool translator, bool printer) {
+        const auto stamps_moved = [&](bool translator, bool printer, bool tess_gs = false) {
             std::vector<std::uint8_t> bytes;
             CHECK(gcn::read_file(path, bytes));
-            std::uint32_t len = 0;
+            std::uint32_t len = 0, len2 = 0;
             std::memcpy(&len, bytes.data() + 8, 4);
+            std::memcpy(&len2, bytes.data() + 12 + len, 4);
             if (translator) bytes[12] ^= 1;  // its first character, after magic, version and its length
             if (printer) bytes[12 + len + 4] ^= 1;
+            if (tess_gs) bytes[12 + len + 4 + len2 + 4 + 1] ^= 1;  // past its first character (the translator's own)
             std::ofstream(path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(bytes.data()),
                                                                            static_cast<std::streamsize>(bytes.size()));
             reset_cache();
             translation_cache_load(path);
         };
+        // Other sources for the tessellation and geometry stages: their entry alone left out.
+        stamps_moved(false, false, true);
+        bool kept = false, tess_kept = true;
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            kept = g_tc.slots.count(module) == 1;
+            tess_kept = g_tc.slots.count(tess) == 1;
+        }
+        CHECK(kept && !tess_kept && g_tc.loaded == entries + 1);
+        translation_cache_save(path, true);  // written again with this build's stamps, without it
         stamps_moved(true, false);
-        bool kept = false;
         {
             std::lock_guard<std::mutex> lk(g_tc.mu);
             kept = g_tc.slots.count(module) == 1;

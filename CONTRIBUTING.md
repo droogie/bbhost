@@ -34,6 +34,11 @@
 
 ## Releasing
 
+Before tagging, run ctest on the commit with `BBHOST_APP0` set: CI skips
+the tests that read the game's files, and `translator_stamp_test` is one of
+them - a translator change released under an unmoved stamp hands players
+the old shaders from their caches.
+
 A release is an annotated tag on `master` whose message holds the release
 notes:
 
@@ -91,6 +96,10 @@ Bring evidence from a run:
   what they make moved under the same stamp; after moving one, record the new
   hashes with `BBHOST_STAMP_RECORD=1 ./translator_stamp_test`. Anything else -
   comments, refactors, deletions, the cache's own file - keeps every cache.
+  The check runs the vertex, pixel and compute stages; the tessellation,
+  geometry and export stages' translations and lifts, whose inputs come from
+  a draw, are kept by their sources as well, comments and spacing left out
+  (`cmake/gcn_source_hash.cmake`): any change to the code makes those again.
 
 ## Performance changes
 
