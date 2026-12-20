@@ -3402,7 +3402,7 @@ const char* const kStagingOwner[kStagedRings] = {"params ring staging", "constan
                                                  "middleware geometry copies staging"};
 // The pool arena's segments (render.cpp ListCbArena: 32 at most).
 staged_rings::Marks<64> g_arena_marks;
-std::uint64_t g_arena_bytes = 0;
+std::uint64_t g_arena_bytes = 0, g_arena_read = 0;  // (under g.mu) gone across; the spliced commits' own copies
 // A slot's command buffer for the copies when no upload commands are open.
 VkCommandPool g_ring_pool = VK_NULL_HANDLE;
 VkCommandBuffer g_ring_cmd[kSlots] = {};
@@ -3599,6 +3599,8 @@ void staged_note(int id, std::uint64_t at, std::uint64_t bytes, bool exact) {
     r.spans.add(at, bytes, exact);
 }
 
+void staged_note_arena_read(std::uint64_t bytes) { g_arena_read += bytes; }
+
 void staged_note_arena(std::uint64_t base, std::uint64_t seg_bytes, std::uint32_t seg, std::uint64_t lap, std::uint64_t end) {
     if (!g_staged[kStagedCb].on.load(std::memory_order_relaxed)) return;
     const staged_rings::Span s = g_arena_marks.advance(seg, lap, std::min(end, seg_bytes));
@@ -3743,14 +3745,14 @@ std::string staged_rings_report() {
     std::snprintf(b, sizeof(b),
                   "gpu: staged rings: %llu MiB copied across in %llu of %llu submissions (%.1f KiB a flip, %.1f KiB and %.2f regions a "
                   "submission that copied, the most %llu KiB), %llu with the uploads' commands, %llu in their own; params %llu MiB, "
-                  "constant-buffer copies %llu MiB (the pool's arena %llu), vertex copies %llu MiB, middleware %llu KiB; spans past "
+                  "constant-buffer copies %llu MiB (the pool's arena %llu, its spliced commits' own copies %llu), vertex copies %llu MiB, middleware %llu KiB; spans past "
                   "their ring %llu; no command buffer %llu",
                   static_cast<ull>(g_rs_bytes >> 20), static_cast<ull>(g_rs_copied), static_cast<ull>(g_rs_subs),
                   static_cast<double>(g_rs_bytes) / 1024.0 / static_cast<double>(flips),
                   g_rs_copied ? static_cast<double>(g_rs_bytes) / 1024.0 / static_cast<double>(g_rs_copied) : 0.0,
                   g_rs_copied ? static_cast<double>(g_rs_regions) / static_cast<double>(g_rs_copied) : 0.0, static_cast<ull>(g_rs_most >> 10),
                   static_cast<ull>(g_rs_uploads), static_cast<ull>(g_rs_own), static_cast<ull>(g_staged[kStagedParams].bytes >> 20),
-                  static_cast<ull>(g_staged[kStagedCb].bytes >> 20), static_cast<ull>(g_arena_bytes >> 20),
+                  static_cast<ull>(g_staged[kStagedCb].bytes >> 20), static_cast<ull>(g_arena_bytes >> 20), static_cast<ull>(g_arena_read >> 20),
                   static_cast<ull>(g_staged[kStagedSnap].bytes >> 20), static_cast<ull>(g_staged[kStagedMw].bytes >> 10),
                   static_cast<ull>(g_staged[0].clamped + g_staged[1].clamped + g_staged[2].clamped + g_staged[3].clamped),
                   static_cast<ull>(g_rs_no_cmd));

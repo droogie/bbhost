@@ -1212,6 +1212,8 @@ void staged_note(int id, std::uint64_t at, std::uint64_t bytes, bool exact = fal
 // `seg_bytes` a segment) at lap `lap` up to `end` in it - what of that lap has not gone across yet goes with the open
 // recording (staged_rings.h Marks). Under g.mu.
 void staged_note_arena(std::uint64_t base, std::uint64_t seg_bytes, std::uint32_t seg, std::uint64_t lap, std::uint64_t end);
+// A spliced commit's own copies in the arena, `bytes` (the report sets what went across against what was read).
+void staged_note_arena_read(std::uint64_t bytes);
 // submit_locked, the recording ended: its rings' copies recorded - into its upload commands when they are open, whose
 // last barrier then serves them (null returned), else into a command buffer of the slot's own, returned, to run first.
 VkCommandBuffer staged_rings_submit_locked();
@@ -1636,6 +1638,7 @@ struct ListNotes {
     std::uint32_t seg[6] = {};        // the list arena's segments its constant-buffer (and S5: vertex) copies went into
     std::uint64_t seg_lap[6] = {};
     std::uint64_t seg_end[6] = {};    // how far into each its copies (and the earlier ones it binds) reach (staged rings)
+    std::uint64_t arena_bytes = 0;    // the bytes of its own copies there (the staged rings' report: what spliced commits read)
     std::uint32_t ngx = 0;
     std::uint32_t gx_seg[2] = {};     // the GX tables ring's pool-arena segments its tables went into (host/gx_tables_ring.h)
     std::uint64_t gx_lap[2] = {};
@@ -1677,6 +1680,7 @@ struct ListNotes {
         set_key[0] = set_key[1] = 0;
         set[0] = set[1] = VK_NULL_HANDLE;
         nhomes = nsegs = ngx = 0;
+        arena_bytes = 0;
         full = false;
     }
     void note_vbytes(std::uint64_t va, std::uint64_t len, std::uint64_t hash) {

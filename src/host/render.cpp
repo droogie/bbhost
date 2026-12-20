@@ -18906,6 +18906,7 @@ bool list_cb_take(VkDeviceSize bytes, VkDeviceSize& at, ListNotes& notes) {
     }
     at = static_cast<VkDeviceSize>(c.seg) * ListCbArena::kSegment + off;
     notes.note_seg(c.seg, c.lap, off + bytes);
+    notes.arena_bytes += bytes;
     return true;
 }
 
@@ -32772,6 +32773,7 @@ bool host_gpu_splice(std::uint64_t id) {
         // Staged rings: what of the segment's lap this draw reads and has not gone across goes with this recording.
         staged_note_arena(g_list_arena.base, ListCbArena::kSegment, n.seg[k], n.seg_lap[k], n.seg_end[k]);
     }
+    staged_note_arena_read(n.arena_bytes);
     // What a run's join adds where the draws share it.
     for (std::uint32_t k = 0; k < n.nsampled; ++k) g_hazards.sampled.insert(n.sampled[k]);
     if (GfxPipeline* const p = static_cast<GfxPipeline*>(c.drew)) {
@@ -33178,6 +33180,7 @@ struct Segment {
     std::vector<std::pair<std::uint32_t, std::uint64_t>> cb_segs, pr_segs;  // the list arena's and the params region's segments, laps
     std::vector<std::uint64_t> cb_ends;  // how far into each of cb_segs the members' copies reach (staged rings)
     std::uint32_t pr_first = 0, pr_n = 0;  // its params blocks in the pool's region (staged rings)
+    std::uint64_t arena_bytes = 0;         // its members' own copies in the arena (the staged rings' report)
     std::vector<std::pair<std::uint32_t, std::uint64_t>> gx_segs;           // the GX ring's pool arena's (host/gx_tables_ring.h)
     struct Pipe {
         GfxPipeline* p;
@@ -33505,6 +33508,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     sg.all_clears = false;
     sg.tess = false;
     sg.heap = false;
+    sg.arena_bytes = 0;
     const ListCommit& head = all[r.id[m0] & (kListCommits - 1)];
     std::memcpy(sg.names, head.names, sizeof(sg.names));
     std::memcpy(sg.looked, head.looked, sizeof(sg.looked));
@@ -33519,6 +33523,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         sg.all_clears = sg.all_clears || ln.all_clears;
         sg.tess = sg.tess || c.tess;
         sg.heap = sg.heap || ln.heap;
+        sg.arena_bytes += ln.arena_bytes;
         std::uint32_t v = 0;
         for (std::uint32_t i = 0; i < ln.nsampled; ++i) {
             if (!seen.find_or_put(ln.sampled[i] ^ (1ull << 63), v)) sg.sampled.push_back(ln.sampled[i]);
@@ -33898,6 +33903,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
         std::uint64_t cur = ms.load(std::memory_order_relaxed);
         while (cur < g.flushes && !ms.compare_exchange_weak(cur, g.flushes, std::memory_order_acq_rel)) {}
     }
+    staged_note_arena_read(sg.arena_bytes);
     // ...and its members' params blocks in the pool's region.
     if (sg.pr_n)
         staged_note(kStagedParams, static_cast<std::uint64_t>(g.ubo_list_base + sg.pr_first) * kParamsStride,
