@@ -97,19 +97,53 @@ std::atomic<int> g_strict_said{0};
 void (*g_test_on_store)(std::uint64_t va) = nullptr;  // the test's look at each store, just before it
 #endif
 
-void store(const Entry& e) {
+}  // namespace
+
+void (*g_on_refused)(Kind kind, std::uint64_t va, std::uint64_t found, std::uint64_t due) = nullptr;
+
+namespace {
+
+std::atomic<std::uint64_t> g_refused[kKinds] = {};
+std::atomic<int> g_refused_said{0};
+
+// The completion into memory, guarded: only where the word still holds 2 -
+// a block-pool node released and waiting for its 4, a command-arena chunk's
+// marker retired and waiting for its 0. A node the pool has freed and handed
+// out again, or a marker of a chunk in use again, is left alone (counted, the
+// first few logged): a completion the walk or the acquire could only take for
+// that newer holder's. Its 4 bytes go in as the whole word (the high half of
+// the 2 they replace is 0). Every node and marker is 8-byte aligned; a word
+// that is not is stored as before.
+bool store(const Entry& e) {
 #ifdef HOST_COMPLETIONS_MUTANTS
     if (g_test_on_store) g_test_on_store(e.va);
 #endif
     void* const p = reinterpret_cast<void*>(static_cast<std::uintptr_t>(e.va));
-    if (e.bytes == 8 && !(e.va & 7) && !MUTANT(4)) {
-        __atomic_store_n(static_cast<std::uint64_t*>(p), e.value, __ATOMIC_RELEASE);
-    } else if (e.bytes == 4 && !(e.va & 3)) {
+    if (!(e.va & 7)) {
+        const std::uint64_t value = e.bytes == 8 && !MUTANT(4) ? e.value : static_cast<std::uint32_t>(e.value);
+        std::uint64_t seen = 2;
+        if (MUTANT(6)) {  // (unguarded)
+            __atomic_store_n(static_cast<std::uint64_t*>(p), value, __ATOMIC_RELEASE);
+            return true;
+        }
+        if (__atomic_compare_exchange_n(static_cast<std::uint64_t*>(p), &seen, value, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return true;
+        g_refused[e.kind].fetch_add(1, std::memory_order_relaxed);
+        if (g_on_refused) {
+            g_on_refused(e.kind, e.va, seen, e.due);
+        } else if (g_refused_said.fetch_add(1, std::memory_order_relaxed) < 8) {
+            host_log("host completions: %s for 0x%llx (submission %llu) not stored: the word holds 0x%llx, not the 2 it waits in",
+                     e.kind == kArenaRetire ? "a chunk's retirement" : "a block's release", static_cast<ull>(e.va), static_cast<ull>(e.due),
+                     static_cast<ull>(seen));
+        }
+        return false;
+    }
+    if (e.bytes == 4 && !(e.va & 3)) {
         __atomic_store_n(static_cast<std::uint32_t*>(p), static_cast<std::uint32_t>(e.value), __ATOMIC_RELEASE);
     } else {
         std::atomic_thread_fence(std::memory_order_release);
         std::memcpy(p, &e.value, e.bytes < 8 ? e.bytes : 8);
     }
+    return true;
 }
 
 }  // namespace
@@ -143,14 +177,16 @@ std::uint64_t apply(std::uint64_t completed) {
     std::uint64_t n = 0;
     {
         std::lock_guard<std::mutex> lk(g_st.mu);
+        std::uint64_t taken = 0;
         while (!g_st.ring.empty() && (MUTANT(3) ? g_st.ring.front().due <= completed : g_st.ring.front().due < completed)) {
             const Entry e = g_st.ring.front();
             g_st.ring.pop_front();
-            store(e);
+            ++taken;
+            if (!store(e)) continue;
             g_stored[e.kind].fetch_add(1, std::memory_order_relaxed);
             ++n;
         }
-        if (n && !MUTANT(5)) g_queued.fetch_sub(n, std::memory_order_relaxed);
+        if (taken && !MUTANT(5)) g_queued.fetch_sub(taken, std::memory_order_relaxed);
     }
     if (MUTANT(2)) {
         for (std::uint64_t a = g_applied.load(std::memory_order_relaxed);
@@ -170,9 +206,10 @@ std::uint64_t stored() {
 }
 
 void stored_at_once(Kind kind, std::uint64_t va, std::uint64_t value, std::uint32_t bytes) {
-    store({0, va, value, bytes, kind});
-    g_at_once[kind].fetch_add(1, std::memory_order_relaxed);
+    if (store({0, va, value, bytes, kind})) g_at_once[kind].fetch_add(1, std::memory_order_relaxed);
 }
+
+std::uint64_t refused(Kind kind) { return g_refused[kind].load(std::memory_order_relaxed); }
 
 void compare_token(Kind kind, std::uint64_t va, std::uint64_t due) {
     (void)kind;
@@ -237,11 +274,18 @@ std::string report() {
                       static_cast<ull>(g_cmp_no_label.load()));
         out += b;
     }
+    const std::uint64_t refused_all = g_refused[kPoolRelease].load() + g_refused[kArenaRetire].load();
     if (const std::uint64_t checked = g_strict_checked.load()) {
         std::snprintf(b, sizeof(b),
                       "; strict: %llu tokens checked against the submission of the command processor's work before them, %llu due earlier "
-                      "(must be 0)",
-                      static_cast<ull>(checked), static_cast<ull>(g_strict_earlier.load()));
+                      "(must be 0), %llu completions refused - their node or marker no longer at 2 (must be 0: %llu releases, %llu "
+                      "retirements)",
+                      static_cast<ull>(checked), static_cast<ull>(g_strict_earlier.load()), static_cast<ull>(refused_all),
+                      static_cast<ull>(g_refused[kPoolRelease].load()), static_cast<ull>(g_refused[kArenaRetire].load()));
+        out += b;
+    } else if (refused_all) {
+        std::snprintf(b, sizeof(b), "; %llu completions refused - their node or marker no longer at 2 (must be 0: %llu releases, %llu retirements)",
+                      static_cast<ull>(refused_all), static_cast<ull>(g_refused[kPoolRelease].load()), static_cast<ull>(g_refused[kArenaRetire].load()));
         out += b;
     }
     return out;
@@ -268,6 +312,7 @@ void test_reset() {
     g_cmp_no_label.store(0);
     g_strict_checked.store(0);
     g_strict_earlier.store(0);
+    for (int k = 0; k < kKinds; ++k) g_refused[k].store(0);
     t_pending = {};
 }
 

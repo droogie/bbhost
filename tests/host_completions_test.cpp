@@ -6,7 +6,8 @@
 // mode counts a token due with its label's submission, one earlier, one later
 // and one with no label. Then a command processor adding, a GPU running and two
 // appliers racing: every value lands exactly once, never before its
-// submission, and whoever reads it finds applied() past that submission.
+// submission, and whoever reads it finds applied() past that submission. And
+// the guard: nothing stored into a node or marker no longer at 2, counted.
 // Built again with mutants (HOST_COMPLETIONS_MUTANTS), each of which must fail.
 #include "host/host_completions.cpp"
 
@@ -215,6 +216,30 @@ void order() {
     CHECK(a.state == 4);
 }
 
+// The guard: a completion goes only into a word still at 2. A node the pool
+// freed and handed out again (its holder's bytes used, or free at 0), a marker
+// of a chunk in use again (1): left as they are, counted, and in the report's
+// strict part; the ones still waiting are stored as ever.
+void guarded() {
+    host_completions::test_reset();
+    Node held, freed, waiting;
+    held.state = 0x100;  // the draw tables' bytes used: a holder's block, released and handed out again since
+    freed.state = 0;
+    std::uint64_t in_use = 1, retired = 2;
+    host_completions::add(kPoolRelease, 1, va_of(&held), 4, 4);
+    host_completions::add(kPoolRelease, 1, va_of(&freed), 4, 4);
+    host_completions::add(kPoolRelease, 1, va_of(&waiting), 4, 4);
+    host_completions::add(kArenaRetire, 1, va_of(&in_use), 0, 8);
+    host_completions::add(kArenaRetire, 1, va_of(&retired), 0, 8);
+    CHECK(host_completions::apply(2) == 2);
+    CHECK(held.state == 0x100 && freed.state == 0 && in_use == 1);
+    CHECK(waiting.state == 4 && retired == 0);
+    CHECK(host_completions::refused(kPoolRelease) == 2 && host_completions::refused(kArenaRetire) == 1);
+    CHECK(host_completions::queued() == 0);  // refused ones leave the queue too
+    host_completions::check_due(kPoolRelease, 0x1000, 7, 7);
+    CHECK(host_completions::report().find("0 due earlier (must be 0), 3 completions refused") != std::string::npos);
+}
+
 // Every check once; the failures it found.
 int check_all() {
     const int before = g_failed;
@@ -223,6 +248,7 @@ int check_all() {
     strict();
     order();
     race();
+    guarded();
     return g_failed - before;
 }
 
@@ -239,9 +265,10 @@ int main() {
                                            "applied() raised after the stores",
                                            "a completion stored with its own submission still running",
                                            "eight bytes stored as four",
-                                           "the queue's count not taken down"};
+                                           "the queue's count not taken down",
+                                           "a completion stored into a word no longer at 2"};
     int missed = 0;
-    for (int m = 1; m <= 5; ++m) {
+    for (int m = 1; m <= 6; ++m) {
         g_hc_mutant = m;
         g_quiet = true;
         const int bad = check_all();

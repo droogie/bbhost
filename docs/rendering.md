@@ -142,6 +142,12 @@ behind the work before; with `=1` it writes a token, and the arena's acquire -
 ours - stores the 0 of every chunk whose submission has run before it scans,
 once that submission's labels are in memory, so no label into a chunk lands
 after the chunk is handed out again.
+Every host completion is guarded: it is stored only into a word that still
+holds 2 - a block's record released and waiting for its 4, a chunk's marker
+retired and waiting for its 0. One that finds anything else (a record the
+heap has freed and handed out again, a chunk in use again) leaves the word
+alone; the exit report counts them beside the strict check's (they must stay
+0), and the first few are logged.
 
 **Timeline waits by site (`BBHOST_TIMELINE_SITES`, off by default while it
 is measured).** Two of the host's waits for a submission - stage 0's

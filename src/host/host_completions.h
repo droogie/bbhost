@@ -40,7 +40,8 @@ int requested_mode(Kind kind = kPoolRelease);
 void add(Kind kind, std::uint64_t due, std::uint64_t va, std::uint64_t value, std::uint32_t bytes);
 // Stores every queued completion whose submission is below `completed`
 // (`completed` submissions have run; ~0: everything), oldest first, after
-// raising applied() to `completed`; the count stored.
+// raising applied() to `completed`; the count stored (a refused one is taken
+// off the queue and not counted).
 std::uint64_t apply(std::uint64_t completed);
 // Every submission below this count has had its completions stored, or is
 // having them stored now: raised before the stores, so a thread that has read
@@ -53,6 +54,12 @@ std::uint64_t queued();
 std::uint64_t stored();
 // Stored at once, with no GPU to wait for (as the label would have been).
 void stored_at_once(Kind kind, std::uint64_t va, std::uint64_t value, std::uint32_t bytes);
+// Every store is guarded: a completion goes only into a word that still holds
+// 2 - a node released and waiting for its 4, a marker retired and waiting for
+// its 0 - and one that finds anything else is refused, the word left as it is
+// (a node freed and handed out again, a chunk in use again): counted here and
+// in the report's strict part (must be 0), the first few logged.
+std::uint64_t refused(Kind kind);
 
 // BBHOST_GX_HOST_COMPLETIONS=2, on a command processor's thread: a token
 // named `va`, due with submission `due`; then a label recorded into
@@ -73,6 +80,9 @@ void compare_label(std::uint64_t label_va, std::uint64_t serial);
 void check_due(Kind kind, std::uint64_t va, std::uint64_t due, std::uint64_t recorded);
 
 std::string report();
+
+// A refused store's report, or null: the first few logged here.
+extern void (*g_on_refused)(Kind kind, std::uint64_t va, std::uint64_t found, std::uint64_t due);
 
 // For tests: the queue and the counts emptied.
 void test_reset();
