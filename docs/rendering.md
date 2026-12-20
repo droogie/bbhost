@@ -551,16 +551,11 @@ path at all:
   (YEBIS's full-screen geometry is the same few hundred bytes at every
   draw), not at each draw - from the second frame they are seen in, so bytes
   rewritten every frame keep the per-draw copy and never fill that buffer. A
-  draw it cannot express that way keeps the path above, counted by reason in
-  the exit report's `yebis: by identity` line. `BBHOST_YEBIS_OBJECTS=2`
-  draws each YEBIS draw both ways from the same contents of its targets and
-  compares the pixels, the targets and the bound images and samplers (the
-  `yebis:   compared` line); the picture stays the first path's. The frame's
-  colour and depth that the game hands YEBIS are named by their GX resources
-  too, so the passes that read the scene bind GX's own views of it
-  (`BBHOST_PPFX_OBJECTS`, which follows `BBHOST_YEBIS_OBJECTS` unless set).
-  `BBHOST_YEBIS_OBJECTS=0` draws YEBIS the way before this for one more
-  release.
+  draw it cannot express that way is not drawn: counted by reason in the
+  exit report's `yebis: by identity` line (none in any run), the first of
+  each reason logged. The frame's colour and depth that the game hands
+  YEBIS are named by their GX resources too, so the passes that read the
+  scene bind GX's own views of it.
 - Scaleform, the menu renderer: its draws are taken from its hardware
   abstraction layer. Each Scaleform draw is built at its call as GX's
   records - its shaders' resource tables in GX's form, the textures (by

@@ -2,7 +2,7 @@
 
 // YEBIS's resource binding, as our source instead of the game's.
 //
-// The YEBIS draw flip (BBHOST_GX_NATIVE_YEBIS=5) already draws from the state
+// The YEBIS draw flip already draws from the state
 // we read ourselves, but it still made seven guest calls a draw - and every one
 // of them exists only to build a PM4 packet:
 //
@@ -95,7 +95,7 @@ void run_ordered(const Work& work);
 void compare(int stage, const std::uint64_t* mine, const std::uint64_t* theirs, std::uint32_t count);
 
 
-// Stage 7 (BBHOST_YEBIS_OBJECTS): `bytes` of the constant-RAM mirror at byte
+// Stage 7: `bytes` of the constant-RAM mirror at byte
 // offset `ce` - a window as build_stage left it for the draw just built (what
 // its stash copied), null past the mirror. The caller's thread is the one that
 // built it.

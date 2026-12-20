@@ -11,15 +11,11 @@
 // buffers as memory whose answers are known, and the command processor draws
 // it through GX's records path.
 //
+// YEBIS's draws are always drawn by identity, the frame's colour and depth PPFX
+// hands YEBIS (its wrappers of GX textures) with them: their views named by the
+// GX resource's generation.
+//
 // The switches, read once:
-//   BBHOST_YEBIS_OBJECTS  1 YEBIS's draws by identity (the default since its
-//                         gate), 0 the path before it (kept for one release),
-//                         2 compare (both drawn, compared)
-//   BBHOST_PPFX_OBJECTS   0/1/2 the same for the frame's colour and depth PPFX
-//                         hands YEBIS (YEBIS's wrappers of GX textures: their
-//                         views named by the GX resource's generation); unset,
-//                         it follows BBHOST_YEBIS_OBJECTS, so
-//                         BBHOST_YEBIS_OBJECTS=0 alone gives the path before
 //   BBHOST_SF_OBJECTS     1 Scaleform's draws from GX's records built at the
 //                         HAL's draw call (the default), 0 as before them,
 //                         2 compare (both drawn - colour, depth and stencil -
@@ -38,14 +34,6 @@ inline int mode_of(const char* value, int fallback) {
 }
 inline int env_mode(const char* name, int fallback) { return mode_of(std::getenv(name), fallback); }
 
-inline int yebis_objects() {
-    static const int mode = env_mode("BBHOST_YEBIS_OBJECTS", 1);
-    return mode;
-}
-inline int ppfx_objects() {
-    static const int mode = env_mode("BBHOST_PPFX_OBJECTS", yebis_objects());
-    return mode;
-}
 // BBHOST_SF_OBJECTS (S7.4): 1 Scaleform's draws from GX's records built at
 // the HAL's draw call (the default), 0 as before them, 2 both drawn and
 // compared.

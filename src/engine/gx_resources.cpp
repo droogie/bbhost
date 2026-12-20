@@ -205,8 +205,7 @@ constexpr std::uint64_t kScaleformTexInit = 0x7a1d30, kScaleformUnmap = 0x7a3270
 constexpr std::uint8_t kScaleformUnmapPrologue[14] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x49, 0x89, 0xfe, 0x48, 0x8b, 0x5e, 0x50};
 // push rbp; mov rbp, rsp; push r15; push r14; push r12; push rbx; sub rsp, 0x60
 constexpr std::uint8_t kScaleformReleasePrologue[15] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x60};
-// Stage 7 (host/mw_native.h, BBHOST_YEBIS_OBJECTS / BBHOST_PPFX_OBJECTS):
-// YEBIS's view creators, each (device, resource, description, view** out) -
+// Stage 7 (host/mw_native.h): YEBIS's view creators, each (device, resource, description, view** out) -
 // CreateShaderResourceView (device slot 7 -> 0x15dd890), CreateRenderTargetView
 // (slot 9 -> 0x15dc040), CreateDepthStencilView (slot 10 -> 0x15ed550): a
 // 0xf8-byte view, its resource at +0x80, a shader-resource view's T# at +0x94
@@ -2114,16 +2113,14 @@ void gx_resources_install(ElfImage* image) {
         dtor_with(kYebisTex2DDelete, kYebisTex2DVtable, reinterpret_cast<void*>(&yebis_tex2d_dtor_hook));
         g_yebis_texture_vtable = at(kYebisTex2DVtable) + 0x10;  // (the vtable's address point, as the destructor stores it)
     }
-    // Stage 7: YEBIS's views by id (BBHOST_YEBIS_OBJECTS), the wrapped GX
-    // textures' views by the GX resource (BBHOST_PPFX_OBJECTS). Their ids come
-    // from the creators, as GX's do: a view made later at the same address
-    // gets a new one.
-    if (g_res_yebis && (mw_native::yebis_objects() || mw_native::ppfx_objects())) {
+    // Stage 7: YEBIS's views by id, the wrapped GX textures' views by the GX
+    // resource. Their ids come from the creators, as GX's do: a view made later
+    // at the same address gets a new one.
+    if (g_res_yebis) {
         hook(kYebisCreateSrv, kYebisSrvPrologue, sizeof(kYebisSrvPrologue), reinterpret_cast<void*>(&yebis_view_hook<1>), 0);
         hook(kYebisCreateRtv, kYebisRtvPrologue, sizeof(kYebisRtvPrologue), reinterpret_cast<void*>(&yebis_view_hook<2>), 0);
         hook(kYebisCreateDsv, kYebisRtvPrologue, sizeof(kYebisRtvPrologue), reinterpret_cast<void*>(&yebis_view_hook<3>), 0);
-        if (mw_native::ppfx_objects())
-            hook(kYebisWrapTexture, kYebisSrvPrologue, sizeof(kYebisSrvPrologue), reinterpret_cast<void*>(&yebis_view_hook<4>), 0);
+        hook(kYebisWrapTexture, kYebisSrvPrologue, sizeof(kYebisSrvPrologue), reinterpret_cast<void*>(&yebis_view_hook<4>), 0);
     }
     g_res_scaleform = [] {
         const char* e = std::getenv("BBHOST_RES_SCALEFORM");
@@ -2887,7 +2884,7 @@ void gx_resources_report() {
                  static_cast<ull>(g_yebis_map_other.load()));
     }
     if (g_yebis_views[1].load() || g_yebis_views[2].load() || g_yebis_views[3].load() || g_yebis_views[4].load()) {
-        // Stage 7 (BBHOST_YEBIS_OBJECTS / BBHOST_PPFX_OBJECTS).
+        // Stage 7.
         host_log("gx-resources: YEBIS's views registered (stage 7): shader-resource %llu (%llu by a resource's generation), render-target "
                  "%llu (%llu, %llu with their size), depth-stencil %llu (%llu); GX textures wrapped %llu (%llu by the GX resource's "
                  "generation; %llu without a view of their own)",

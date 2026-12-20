@@ -412,16 +412,8 @@ const int g_native_utility = [] {
     const char* e = std::getenv("BBHOST_GX_NATIVE_UTILITY");
     return e && e[0] ? std::atoi(e) : 2;
 }();
-// BBHOST_GX_YEBIS_FULL: a YEBIS token (BBHOST_GX_NATIVE_YEBIS=5) completed
-// from the wrapper's context state - targets, blend, depth-stencil, viewport,
-// scissors, primitive and rasterizer words - so it reads nothing from the
-// register file: 0 off (partial, the register file's), 1 shadow (partial,
-// the wrapper's state compared with the register file at the token), 2
-// (default) complete.
-const int g_yebis_full = [] {
-    const char* e = std::getenv("BBHOST_GX_YEBIS_FULL");
-    return e && e[0] ? std::atoi(e) : 2;
-}();
+// A YEBIS draw is completed from the wrapper's context state - targets, blend,
+// depth-stencil, viewport, scissors, primitive and rasterizer words.
 bool wrapper_complete_inputs(std::uint64_t cb, GpuDrawInputs& in, std::uint32_t* index_type);
 // BBHOST_GX_NATIVE_DISPATCH: compute dispatches as tokens, at the dispatch
 // emitters (0x1474c50, 0x148a350 direct; 0x1474de0 indirect through
@@ -446,7 +438,6 @@ const int g_native_passes = [] {
     return e && e[0] ? std::atoi(e) : 7;
 }();
 constexpr std::uint64_t kGammaPassDraw = 0x2ab70ff, kPresentDraw = 0x25d84a2;
-constexpr std::uint64_t kYebisDrawSite = 0x15fbc40;  // the YEBIS draw wrapper, for the compare's logs
 constexpr std::uint64_t kHtileSizeGetter = 0x1472630;
 
 std::atomic<std::uint64_t> g_wd_taken[3] = {}, g_wd_refused{0}, g_wd_skipped_depth{0}, g_wd_skipped_colour{0}, g_wd_clear_tokens{0},
@@ -3298,20 +3289,13 @@ std::uint64_t native_copy_texture(const std::uint64_t* f) {
     return 1;
 }
 
-// BBHOST_GX_NATIVE_YEBIS: YEBIS draws, by token id, until the CP walks the
-// token. Shadow only for now - the method still runs - so this says whether the
-// token lands where the draw's packets begin and names the draw the call asked
-// for. 0x15fbc40(ctx, index count, index VA, ...) runs a prep, the commit
-// 0x15f9720, the DRAW_INDEX_2 emitter 0x1474360 and a post-draw; its Gnm
-// command buffer is *(ctx + 8), the same struct GX contexts hold at +0x10.
-// Set with the other modes at the arm: 5 (draws from their tokens) by default.
-int g_native_yebis = 0;
-std::mutex g_yebis_mu;
-std::unordered_map<std::uint64_t, GxYebisDraw> g_yebis_draws;             // under g_yebis_mu
-std::unordered_map<std::uint64_t, GpuDrawInputs> g_yebis_inputs;          // built at the call, since YEBIS reuses its state
-std::unordered_map<std::uint64_t, yebis_bind::Work> g_yebis_work;         // the windows its ring slots are owed, written at the token
-std::atomic<std::uint64_t> g_yebis_calls{0}, g_yebis_tokens{0}, g_yebis_unwritten{0}, g_yebis_walked{0}, g_yebis_matched{0},
-    g_yebis_mismatched{0}, g_yebis_unmatched{0};
+// YEBIS's draws: 0x15fbc40(ctx, index count, index VA, ...) runs a prep, the
+// commit 0x15f9720, the DRAW_INDEX_2 emitter 0x1474360 and a post-draw; its
+// Gnm command buffer is *(ctx + 8), the same struct GX contexts hold at +0x10.
+// The hook does the method's work without its packets, builds the draw as GX
+// records (yebis_obj) and writes a token in their place; the command
+// processor takes the records at the token.
+std::atomic<std::uint64_t> g_yebis_calls{0}, g_yebis_tokens{0}, g_yebis_unwritten{0}, g_yebis_walked{0}, g_yebis_lost{0};
 
 // What YEBIS binds, so the native path knows what it has to supply. The commit
 // walks a descriptor table per stage - the same one-dword {type, resource slot,
@@ -3399,7 +3383,7 @@ void yebis_inventory(std::uint64_t state) {
         const std::uint32_t count = (head >> 24) & 0xff;  // byte 3 of the object
         if (!count || count > 64) continue;
         const int which = t.stage == 1 ? 1 : 0;
-        if (g_native_yebis >= 3 && g_yebis_dumped.fetch_add(1, std::memory_order_relaxed) < 12) {
+        if (g_yebis_dumped.fetch_add(1, std::memory_order_relaxed) < 12) {
             host_log("yebis: draw's stage %d table at 0x%llx, %u descriptors", t.stage, static_cast<ull>(obj + t.off), count);
             yebis_dump_resources(state, t.stage, obj, t.off, count);
         }
@@ -3415,9 +3399,8 @@ void yebis_inventory(std::uint64_t state) {
     }
 }
 
-// Step 2: the draw's programs and user data built from YEBIS's own state, to be
-// checked against the register file its commit writes before anything is
-// suppressed. YEBIS's shader objects are Gnm shader structures themselves -
+// The draw's programs and user data built from YEBIS's own state. YEBIS's
+// shader objects are Gnm shader structures themselves -
 // the commit passes *(state + 0x148) + 8 to the same setter GX passes
 // rd64(shader + 0x100) + 8 to - so the stage registers, the VS output table and
 // the PS input table are at the offsets build_inputs() already uses.
@@ -3498,8 +3481,7 @@ void yebis_user_data(std::uint64_t state, int stage, std::uint64_t obj, std::uin
     }
 }
 
-bool build_yebis_inputs(std::uint64_t state, GpuDrawInputs& in, std::uint32_t prep_a, std::uint32_t prep_b,
-                        bool with_user_data = true) {
+bool build_yebis_inputs(std::uint64_t state, GpuDrawInputs& in, std::uint32_t prep_a, std::uint32_t prep_b) {
     const std::uint64_t vs_gnm = rd64(state + 0x148), ps_gnm = rd64(state + 0x150);
     if (!vs_gnm || !ps_gnm) return false;
     in = GpuDrawInputs{};
@@ -3535,10 +3517,7 @@ bool build_yebis_inputs(std::uint64_t state, GpuDrawInputs& in, std::uint32_t pr
             in.ps_input_cntl[i] |= (((word >> 12) | (word >> 10)) & 1) << 10;
         }
     }
-    if (with_user_data) {
-        yebis_user_data(state, 2, vs_gnm, 0x28, in.vs_user);
-        yebis_user_data(state, 1, ps_gnm, 0x3c, in.ps_user);
-    }
+    // The tables' user data come from the binder (yebis_run_builders).
     // Slot 0 of the vertex-side stages is not a table descriptor at all: the
     // commit writes it straight from the state (sub_1476390(cb, stage, 0, ...)).
     if (const std::uint64_t v = rd64(state + 0x120)) {
@@ -3562,12 +3541,7 @@ bool build_yebis_inputs(std::uint64_t state, GpuDrawInputs& in, std::uint32_t pr
     return true;
 }
 
-// What the built inputs got right, by field, against the registers the commit
-// wrote for the same draw.
-std::atomic<std::uint64_t> g_yebis_checked{0}, g_yebis_field_bad[6] = {}, g_yebis_slot_bad[2][16] = {};
-const char* const kYebisField[6] = {"vs_pgm", "ps_pgm", "vs_user", "ps_user", "ps_input_ena", "cb_shader_mask"};
-
-// The flip (BBHOST_GX_NATIVE_YEBIS=5): the parts of the commit that are not
+// The flip: the parts of the commit that are not
 // packets, run as guest calls, and nothing else. 0x15f9720 opens the ring it
 // builds into (0x15fd230), builds each stage's resources (0x15f7840), writes
 // them and the shaders as packets - which is what this drops - uploads the
@@ -3684,7 +3658,7 @@ bool yebis_run_builders(std::uint64_t state, std::uint64_t cb, std::uint64_t arg
 }
 
 
-// Stage 7 (host/mw_native.h, BBHOST_YEBIS_OBJECTS): a YEBIS draw as a GX-native
+// Stage 7 (host/mw_native.h): a YEBIS draw as a GX-native
 // draw built from YEBIS's own objects - its shaders' input-usage tables in GX's
 // dialect (host/gnm_usage.h), its stage arrays' records as GX's records, the
 // views it bound by their ids (registered at their creation:
@@ -3993,6 +3967,15 @@ Why build(std::uint64_t gnm_ctx, std::uint64_t state, std::uint32_t index_count,
     return kBuilt;
 }
 
+// A draw with no records: not drawn, the first of each why logged.
+std::atomic<std::uint32_t> g_said{0};
+void not_drawn(Why why, std::uint64_t caller, std::uint32_t index_count) {
+    const std::uint32_t bit = 1u << why;
+    if (g_said.fetch_or(bit, std::memory_order_relaxed) & bit) return;
+    host_log("yebis: a draw from 0x%llx (%u indices) not drawn: %s (the first of that why; counted on the exit line)",
+             static_cast<ull>(caller), index_count, kWhyName[why]);
+}
+
 void report() {
     std::uint64_t total = 0;
     for (int w = 0; w < kWhys; ++w) total += g_why[w].load();
@@ -4000,9 +3983,8 @@ void report() {
     std::string why;
     for (int w = 1; w < kWhys; ++w)
         if (const std::uint64_t n = g_why[w].load()) appendf(why, " %s %llu;", kWhyName[w], static_cast<ull>(n));
-    host_log("yebis: by identity (stage 7, BBHOST_YEBIS_OBJECTS=%d): %llu of %llu draws built as GX records (%llu drawn from them); "
-             "today's path for the rest:%s",
-             mw_native::yebis_objects(), static_cast<ull>(g_why[kBuilt].load()), static_cast<ull>(total), static_cast<ull>(g_taken.load()),
+    host_log("yebis: by identity (stage 7): %llu of %llu draws built as GX records (%llu drawn from them); not drawn (no records):%s",
+             static_cast<ull>(g_why[kBuilt].load()), static_cast<ull>(total), static_cast<ull>(g_taken.load()),
              why.empty() ? " none" : why.c_str());
     host_log("yebis:   texture bindings by a view's id %llu, by their T#'s words %llu (a view's T# not its record's %llu); constant buffers "
              "as known memory %llu, not %llu; vertex records known %llu, not %llu; targets by generation %llu, without one %llu; context "
@@ -4011,16 +3993,12 @@ void report() {
              static_cast<ull>(g_buf_known.load()), static_cast<ull>(g_buf_unknown.load()), static_cast<ull>(g_vtx_known.load()),
              static_cast<ull>(g_vtx_unknown.load()), static_cast<ull>(g_rt_by_gen.load()), static_cast<ull>(g_rt_no_gen.load()),
              static_cast<ull>(g_ctx_blocks.load()));
-    if (mw_native::yebis_objects() == 2) {
-        const std::string cmp = host_gpu_mw_compare_report();
-        host_log("yebis:   compared (BBHOST_YEBIS_OBJECTS=2): %s", cmp.empty() ? "nothing yet" : cmp.c_str());
-    }
 }
 }  // namespace yebis_obj
 
 // Stores a built YEBIS draw in the token slot at `id` (state 2, never fed to
 // the pool), for the command processor's take (hle_gx_yebis_take). False when
-// the slot is busy: the caller keeps today's path for the draw.
+// the slot is busy: the draw is not drawn.
 bool yebis_store(std::uint64_t id, const GpuDrawInputs& in, const GxDrawObjects& o, GxRecordsPtr records) {
     NativeSlot& slot = native_slot(id);
     int free_state = 0;
@@ -4064,7 +4042,6 @@ std::uint64_t clear_colour_cost(const std::uint64_t* f) {
 
 std::atomic<std::uint64_t> g_yebis_state_built{0}, g_yebis_state_missing{0};
 std::uint64_t native_yebis(const std::uint64_t* f) {
-    if (!g_native_yebis) return 0;
     const std::uint64_t ctx = f[5];
     const std::uint32_t index_count = static_cast<std::uint32_t>(f[4]);
     const std::uint64_t index_va = f[3];
@@ -4075,109 +4052,71 @@ std::uint64_t native_yebis(const std::uint64_t* f) {
                  static_cast<ull>(index_va), static_cast<ull>(cb));
     }
     const std::uint64_t state = rd64(ctx + 0x28);
-    if (g_yebis_inventory && g_native_yebis >= 2 && state) yebis_inventory(state);
-    if (g_native_yebis == 5) {
-        // The method's own work, minus its packets, then the token in their place.
-        if (!state) return 0;
-        // Stage 7: the internal global table this draw writes, before the builders clear its flag.
-        if (mw_native::yebis_objects()) yebis_obj::note_global(state);
-        const std::uint64_t t0 = ns_now();
-        GpuDrawInputs flip{};
-        const bool ok_a = build_yebis_inputs(state, flip, static_cast<std::uint32_t>(f[2]), static_cast<std::uint32_t>(f[1]), false);
-        const std::uint64_t t1 = ns_now();
-        bool built_here = false;
-        yebis_bind::Work work;
-        const bool ok_b = ok_a && yebis_run_builders(state, cb, rd64(ctx + 0x10), flip, &built_here, work);
-        const std::uint64_t t2 = ns_now();
-        g_yebis_ns_host.fetch_add(t1 - t0, std::memory_order_relaxed);
-        g_yebis_ns_builders.fetch_add(t2 - t1, std::memory_order_relaxed);
-        g_yebis_ns_n.fetch_add(1, std::memory_order_relaxed);
-        if (!ok_b) {
-            g_yebis_flip_failed.fetch_add(1, std::memory_order_relaxed);
-            return 0;
-        }
-        // The rest of the draw's state from the wrapper's context
-        // state on this command buffer (targets, blend, depth-stencil,
-        // viewport, scissors, primitive, rasterizer); complete tokens read
-        // nothing from the register file.
-        GxYebisDraw record{index_count, index_va};
-        if (g_yebis_full && wrapper_complete_inputs(cb, flip, &record.index_type)) {
-            record.state_built = true;
-            flip.complete = g_yebis_full == 2;
-            g_yebis_state_built.fetch_add(1, std::memory_order_relaxed);
-        } else if (g_yebis_full) {
-            g_yebis_state_missing.fetch_add(1, std::memory_order_relaxed);
-        }
-        // Stage 7 (BBHOST_YEBIS_OBJECTS=1): the draw as GX's records from
-        // YEBIS's own objects, in the token's slot; the command processor
-        // draws it through GX's records path (hle_gx_yebis_take). A draw it
-        // cannot express stays on today's path, counted by why. =2: today's
-        // inputs are kept for it too, and the command processor draws and
-        // compares both.
-        const int objects = mw_native::yebis_objects();
-        GxDrawObjects ob{};
-        GxRecordsPtr ob_records;
-        yebis_obj::Why ob_why = yebis_obj::kWhys;
-        GpuDrawInputs ob_in;  // (today's inputs stay as they are for the draws that keep its path)
-        if (objects) {
-            ob_why = yebis_obj::kIncomplete;
-            if (built_here && record.state_built && flip.complete) {
-                ob_in = flip;
-                ob_records = new_records();
-                ob_why = yebis_obj::build(ctx, state, index_count, index_va, record.index_type, ob_in, ob, *ob_records);
-            }
-        }
+    if (g_yebis_inventory && state) yebis_inventory(state);
+    // The method's own work, minus its packets, then the token in their place.
+    if (!state) return 0;
+    // Stage 7: the internal global table this draw writes, before the builders clear its flag.
+    yebis_obj::note_global(state);
+    const std::uint64_t t0 = ns_now();
+    GpuDrawInputs flip{};
+    const bool ok_a = build_yebis_inputs(state, flip, static_cast<std::uint32_t>(f[2]), static_cast<std::uint32_t>(f[1]));
+    const std::uint64_t t1 = ns_now();
+    bool built_here = false;
+    yebis_bind::Work work;
+    const bool ok_b = ok_a && yebis_run_builders(state, cb, rd64(ctx + 0x10), flip, &built_here, work);
+    const std::uint64_t t2 = ns_now();
+    g_yebis_ns_host.fetch_add(t1 - t0, std::memory_order_relaxed);
+    g_yebis_ns_builders.fetch_add(t2 - t1, std::memory_order_relaxed);
+    g_yebis_ns_n.fetch_add(1, std::memory_order_relaxed);
+    if (!ok_b) {
+        g_yebis_flip_failed.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    // The rest of the draw's state from the wrapper's context state on this
+    // command buffer (targets, blend, depth-stencil, viewport, scissors,
+    // primitive, rasterizer): the draw reads nothing else.
+    std::uint32_t index_type = 0;
+    const bool state_built = wrapper_complete_inputs(cb, flip, &index_type);
+    if (state_built) {
+        flip.complete = true;
+        g_yebis_state_built.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_yebis_state_missing.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Stage 7: the draw as GX's records from YEBIS's own objects, in the
+    // token's slot; the command processor draws it through GX's records path
+    // (hle_gx_yebis_take). A draw they cannot express is not drawn: counted by
+    // why (none in any run), the first of each why logged.
+    yebis_obj::Why ob_why = yebis_obj::kIncomplete;
+    GxDrawObjects ob{};
+    GxRecordsPtr ob_records;
+    if (built_here && state_built) {
+        ob_records = new_records();
+        ob_why = yebis_obj::build(ctx, state, index_count, index_va, index_type, flip, ob, *ob_records);
+    }
+    if (ob_why == yebis_obj::kBuilt) {
         const std::uint64_t fid = write_native_token(cb - 0x10, kGxYebisMagic);
         if (!fid) {
             g_yebis_unwritten.fetch_add(1, std::memory_order_relaxed);
             return 0;
         }
-        if (ob_why == yebis_obj::kBuilt && !yebis_store(fid, ob_in, ob, std::move(ob_records))) ob_why = yebis_obj::kSlotBusy;
-        if (ob_why != yebis_obj::kWhys) yebis_obj::g_why[ob_why].fetch_add(1, std::memory_order_relaxed);
-        if (ob_why != yebis_obj::kBuilt || objects == 2) {
-            std::lock_guard<std::mutex> lk(g_yebis_mu);
-            if (g_yebis_draws.size() > 65536) {
-                g_yebis_draws.clear();
-                g_yebis_inputs.clear();
-                g_yebis_work.clear();
-            }
-            g_yebis_draws[fid] = record;
-            g_yebis_inputs[fid] = flip;
-            if (work.n && built_here) g_yebis_work[fid] = work;  // in compare mode the guest still writes them
-        }
+        if (!yebis_store(fid, flip, ob, std::move(ob_records))) ob_why = yebis_obj::kSlotBusy;
         g_yebis_tokens.fetch_add(1, std::memory_order_relaxed);
-        g_yebis_flipped.fetch_add(1, std::memory_order_relaxed);
-        // The post-draw clears one byte of state and increments the draw
-        // engine's counter - the other half of the ring bracket, so it goes
-        // when that does and the two counters stay level.
-        if (built_here) {
-            *reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(state + 0xa14)) = 0;
-        } else {
-            const std::uint64_t tc = ns_now();
-            yebis_call(kYebisPost, state, cb);
-            g_yebis_ns_call[5].fetch_add(ns_now() - tc, std::memory_order_relaxed);
-        }
-        return 1;  // the method does not run
     }
-    const std::uint64_t id = write_native_token(cb - 0x10, kGxYebisMagic);
-    if (!id) {
-        g_yebis_unwritten.fetch_add(1, std::memory_order_relaxed);
-        return 0;
+    yebis_obj::g_why[ob_why].fetch_add(1, std::memory_order_relaxed);
+    if (ob_why != yebis_obj::kBuilt) yebis_obj::not_drawn(ob_why, bn(f[6]), index_count);
+    g_yebis_flipped.fetch_add(1, std::memory_order_relaxed);
+    // The post-draw clears one byte of state and increments the draw
+    // engine's counter - the other half of the ring bracket, so it goes
+    // when that does and the two counters stay level.
+    if (built_here) {
+        *reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(state + 0xa14)) = 0;
+    } else {
+        const std::uint64_t tc = ns_now();
+        yebis_call(kYebisPost, state, cb);
+        g_yebis_ns_call[5].fetch_add(ns_now() - tc, std::memory_order_relaxed);
     }
-    GpuDrawInputs built{};
-    const bool have = g_native_yebis >= 4 && state &&
-                      build_yebis_inputs(state, built, static_cast<std::uint32_t>(f[2]), static_cast<std::uint32_t>(f[1]));
-    {
-        std::lock_guard<std::mutex> lk(g_yebis_mu);
-        if (g_yebis_draws.size() > 65536) {
-            g_yebis_draws.clear();
-            g_yebis_inputs.clear();
-        }
-        g_yebis_draws[id] = {index_count, index_va};
-        if (have) g_yebis_inputs[id] = built;
-    }
-    g_yebis_tokens.fetch_add(1, std::memory_order_relaxed);
-    return 0;  // shadow: the method still runs
+    return 1;  // the method does not run
 }
 
 // The Scaleform HAL's draws as draw tokens built from HAL
@@ -6071,7 +6010,7 @@ thread_local std::uint32_t t_yd_user[16] = {};
 thread_local std::uint16_t t_yd_written = 0;
 
 std::uint64_t native_yebis_dispatch(const std::uint64_t* f) {
-    const int mode = (g_native_yebis == 5 && g_native_dispatch == 2) ? g_yebis_dispatch : 0;
+    const int mode = g_native_dispatch == 2 ? g_yebis_dispatch : 0;
     if (!mode) return 0;
     const std::uint64_t ctx = f[5];
     const std::uint64_t state = ctx ? rd64(ctx + 0x28) : 0, cb = ctx ? rd64(ctx + 8) : 0;
@@ -6711,8 +6650,6 @@ std::uint8_t* emit_stub(std::uint8_t* c, std::uint64_t id, void* host, std::uint
 void hle_gx_trace_arm(GuestMemory* mem) {
     // GX's draws and dispatches are drawn from the engine's objects: every draw
     // the hooks take runs from its host-draw token, without its Gnm packets.
-    const char* y = std::getenv("BBHOST_GX_NATIVE_YEBIS");
-    g_native_yebis = y ? std::atoi(y) : 5;
     g_slide = mem->slide;
     g_image_size = mem->size;
     {
@@ -6845,7 +6782,7 @@ void hle_gx_trace_arm(GuestMemory* mem) {
         // YEBIS's tables come from its own state (its binder and its compute
         // passes ours) and Gnmx's draws are tokens. Its waits stay the game's
         // packets - their callers NOP over them (decomp/gx/constant_engine.cpp).
-        const bool ce_dead = g_cs_packets_dead && yebis_bind::mode() == 1 && g_yebis_dispatch == 2 && g_native_yebis == 5;
+        const bool ce_dead = g_cs_packets_dead && yebis_bind::mode() == 1 && g_yebis_dispatch == 2;
         gnm_ce_configure(ce_dead);
         host_log("gx: the constant engine's counter steps are %s",
                  ce_dead ? "not written (nothing dumps its RAM); its waits, RAM writes and dumps are written" : "written, as all its packets");
@@ -6925,51 +6862,24 @@ std::string hle_gx_source_window() {
     return out;
 }
 
-// A copy token (BBHOST_GX_NATIVE_COPIES): the call's copies, as buffer copies
-// at the token's place in the command stream.
-thread_local GpuDrawInputs t_yebis_built{};
-thread_local bool t_yebis_have = false;
-
-// With the flip on, the CP draws at the token: the method wrote no draw packet.
-const GpuDrawInputs* hle_gx_yebis_token_draw(std::uint64_t id, GxYebisDraw* out) {
-    if (g_native_yebis != 5) return nullptr;
-    std::lock_guard<std::mutex> lk(g_yebis_mu);
-    const auto it = g_yebis_draws.find(id);
-    const auto bi = g_yebis_inputs.find(id);
-    if (it == g_yebis_draws.end() || bi == g_yebis_inputs.end()) {
-        g_yebis_unmatched.fetch_add(1, std::memory_order_relaxed);
-        return nullptr;
-    }
-    *out = it->second;
-    t_yebis_built = bi->second;
-    g_yebis_draws.erase(it);
-    g_yebis_inputs.erase(bi);
-    // The windows the native binder stashed at the call go to their ring slots
-    // here, in the command processor's own order - the place the constant
-    // engine's dump held, and the moment before the renderer reads them.
-    const auto wi = g_yebis_work.find(id);
-    if (wi != g_yebis_work.end()) {
-        yebis_bind::run(wi->second);
-        g_yebis_work.erase(wi);
-    }
-    g_yebis_walked.fetch_add(1, std::memory_order_relaxed);
-    return &t_yebis_built;
-}
-
-// Stage 7 (BBHOST_YEBIS_OBJECTS=1): the command processor at a YEBIS token
-// whose draw its call stored as GX records (yebis_store): the slot taken as a
-// GX-native draw's is (its records unpacked: YEBIS's never are packed), its
-// objects the trace's for native_draw, released with hle_gx_native_release.
-// Its user data are kept: the prep's two values and the fetch shader's slot,
-// which no descriptor names; the named ones are built from the records. Null:
-// the draw took today's path (or a GX draw's slot is at that index).
+// Stage 7: the command processor at a YEBIS token, whose draw its call stored
+// as GX records (yebis_store): the slot taken as a GX-native draw's is (its
+// records unpacked: YEBIS's never are packed), its objects the trace's for
+// native_draw, released with hle_gx_native_release. Its user data are kept:
+// the prep's two values and the fetch shader's slot, which no descriptor
+// names; the named ones are built from the records. Null when the slot is not
+// the token's (a GX draw's slot is at that index).
 const GpuDrawInputs* hle_gx_yebis_take(std::uint64_t id) {
     NativeSlot& slot = native_slot(id);
     int expect = slot.state.load(std::memory_order_acquire);
-    if (expect != 2 || slot.id != id || slot.fed) return nullptr;
-    if (!slot.state.compare_exchange_strong(expect, 4, std::memory_order_acquire, std::memory_order_relaxed)) return nullptr;
+    if (expect != 2 || slot.id != id || slot.fed ||
+        !slot.state.compare_exchange_strong(expect, 4, std::memory_order_acquire, std::memory_order_relaxed)) {
+        g_yebis_lost.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
     if (slot.id != id) {
         slot.state.store(2, std::memory_order_release);
+        g_yebis_lost.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
     NativeDraw& draw = slot.draw;
@@ -6979,77 +6889,6 @@ const GpuDrawInputs* hle_gx_yebis_take(std::uint64_t id) {
     yebis_obj::g_taken.fetch_add(1, std::memory_order_relaxed);
     g_yebis_walked.fetch_add(1, std::memory_order_relaxed);
     return &draw.in;
-}
-
-bool hle_gx_yebis_token(std::uint64_t id, GxYebisDraw* out) {
-    g_yebis_walked.fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lk(g_yebis_mu);
-    const auto it = g_yebis_draws.find(id);
-    if (it == g_yebis_draws.end()) {
-        g_yebis_unmatched.fetch_add(1, std::memory_order_relaxed);
-        t_yebis_have = false;
-        return false;
-    }
-    *out = it->second;
-    g_yebis_draws.erase(it);
-    const auto bi = g_yebis_inputs.find(id);
-    t_yebis_have = bi != g_yebis_inputs.end();
-    if (t_yebis_have) {
-        t_yebis_built = bi->second;
-        g_yebis_inputs.erase(bi);
-    }
-    return true;
-}
-
-// The CP reached the DRAW_INDEX_2 that a token said was coming. By then the
-// commit's packets have been walked, so the register file holds what YEBIS
-// meant this draw to use and the inputs built from its own state can be checked
-// against it, field by field, with nothing suppressed.
-void hle_gx_yebis_check(const std::uint32_t* sh) {
-    if (!t_yebis_have || !sh) return;
-    t_yebis_have = false;
-    g_yebis_checked.fetch_add(1, std::memory_order_relaxed);
-    const GpuDrawInputs& b = t_yebis_built;
-    const bool bad[6] = {
-        std::memcmp(b.vs_pgm, &sh[0x48], sizeof(b.vs_pgm)) != 0,
-        std::memcmp(b.ps_pgm, &sh[0x08], sizeof(b.ps_pgm)) != 0,
-        std::memcmp(b.vs_user, &sh[0x4c], sizeof(b.vs_user)) != 0,
-        std::memcmp(b.ps_user, &sh[0x0c], sizeof(b.ps_user)) != 0,
-        false,
-        false,
-    };
-    for (int k = 0; k < 6; ++k) {
-        if (bad[k]) g_yebis_field_bad[k].fetch_add(1, std::memory_order_relaxed);
-    }
-    for (int i = 0; i < 16; ++i) {
-        if (b.vs_user[i] != sh[0x4c + i]) g_yebis_slot_bad[0][i].fetch_add(1, std::memory_order_relaxed);
-        if (b.ps_user[i] != sh[0x0c + i]) g_yebis_slot_bad[1][i].fetch_add(1, std::memory_order_relaxed);
-    }
-    static std::atomic<int> logs{0};
-    if ((bad[0] || bad[1] || bad[2] || bad[3]) && logs.fetch_add(1) < 6) {
-        host_log("yebis: built inputs differ: vs_pgm %d ps_pgm %d vs_user %d ps_user %d", bad[0], bad[1], bad[2], bad[3]);
-        for (int i = 0; i < 4; ++i) {
-            host_log("yebis:   vs_pgm[%d] built %08x registers %08x; ps_pgm[%d] built %08x registers %08x", i, b.vs_pgm[i],
-                     sh[0x48 + i], i, b.ps_pgm[i], sh[0x08 + i]);
-        }
-        for (int i = 0; i < 16; ++i) {
-            if (b.vs_user[i] != sh[0x4c + i] || b.ps_user[i] != sh[0x0c + i]) {
-                host_log("yebis:   user[%d] vs built %08x registers %08x; ps built %08x registers %08x", i, b.vs_user[i],
-                         sh[0x4c + i], b.ps_user[i], sh[0x0c + i]);
-            }
-        }
-    }
-}
-
-void hle_gx_yebis_drew(std::uint32_t index_count, std::uint64_t index_va, const GxYebisDraw& want) {
-    if (index_count == want.index_count && index_va == want.index_va) {
-        g_yebis_matched.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    if (g_yebis_mismatched.fetch_add(1, std::memory_order_relaxed) < 8) {
-        host_log("yebis: token asked for %u indices at 0x%llx, the draw packet has %u at 0x%llx", want.index_count,
-                 static_cast<ull>(want.index_va), index_count, static_cast<ull>(index_va));
-    }
 }
 
 void hle_gx_image_copy_token(std::uint64_t id) {
@@ -7407,8 +7246,8 @@ const GpuDrawInputs* hle_gx_scaleform_token(std::uint64_t id) {
 bool hle_gx_scaleform_pending() { return t_sf_pending; }
 
 bool hle_gx_shadow_wanted() {
-    return g_native_scaleform == 1 || g_native_utility == 1 || g_yebis_full == 1 ||
-           g_native_dispatch == 1 || (g_native_yebis != 5 && g_native_yebis != 0);
+    return g_native_scaleform == 1 || g_native_utility == 1 ||
+           g_native_dispatch == 1;
 }
 
 void sf_compare(const ScaleformDraw& d, bool state_only, std::uint32_t count, std::uint64_t index_va, std::uint32_t index_type,
@@ -7418,20 +7257,6 @@ void hle_gx_scaleform_check(std::uint32_t count, std::uint64_t index_va, std::ui
                             std::uint32_t prim, const std::uint32_t* sh, const std::uint32_t* ctx) {
     t_sf_pending = false;
     sf_compare(t_sf_rec, false, count, index_va, index_type, instances, prim, sh, ctx);
-}
-
-void hle_gx_wrapper_compare(const GpuDrawInputs& in, std::uint32_t count, std::uint64_t index_va, std::uint32_t index_type,
-                            std::uint32_t instances, std::uint32_t prim, const std::uint32_t* sh, const std::uint32_t* ctx) {
-    ScaleformDraw d;
-    d.in = in;
-    d.obj.caller = kYebisDrawSite;
-    d.obj.geometry = true;
-    d.obj.count = count;
-    d.obj.instances = instances;
-    d.obj.indexed = index_va != 0;
-    d.obj.index_va = index_va;
-    d.obj.index_type = index_type;
-    sf_compare(d, true, count, index_va, index_type, instances, prim, sh, ctx);
 }
 
 void sf_compare(const ScaleformDraw& d, bool state_only, std::uint32_t count, std::uint64_t index_va, std::uint32_t index_type,
@@ -7827,31 +7652,12 @@ const GpuDrawInputs* hle_gx_native_token(std::uint64_t id) {
             }
         }
         if (!stale.empty()) host_log("gx-native: calls whose token did not come back:%s", stale.c_str());
-        if (g_native_yebis) {
-            host_log("yebis: draws %llu, tokens written %llu (not written %llu), walked %llu, the draw packet after the token was "
-                     "the one it named %llu, a different draw %llu, token without a recorded draw %llu",
+        {
+            host_log("yebis: draws %llu, tokens written %llu (not written %llu), taken by the command processor %llu, a token "
+                     "without its draw %llu",
                      static_cast<ull>(g_yebis_calls.load()), static_cast<ull>(g_yebis_tokens.load()),
                      static_cast<ull>(g_yebis_unwritten.load()), static_cast<ull>(g_yebis_walked.load()),
-                     static_cast<ull>(g_yebis_matched.load()), static_cast<ull>(g_yebis_mismatched.load()),
-                     static_cast<ull>(g_yebis_unmatched.load()));
-            if (const std::uint64_t n = g_yebis_checked.load()) {
-                std::string fields;
-                for (int k = 0; k < 6; ++k) {
-                    appendf(fields, " %s %llu", kYebisField[k], static_cast<ull>(g_yebis_field_bad[k].load()));
-                }
-                host_log("yebis: inputs built from YEBIS's state checked against the registers its commit wrote: %llu draws, "
-                         "differing by field:%s",
-                         static_cast<ull>(n), fields.c_str());
-                for (int w = 0; w < 2; ++w) {
-                    std::string per;
-                    for (int i = 0; i < 16; ++i) {
-                        if (const std::uint64_t m = g_yebis_slot_bad[w][i].load()) {
-                            appendf(per, " s[%d]:%llu", i, static_cast<ull>(m));
-                        }
-                    }
-                    host_log("yebis:   %s user data differing by slot:%s", w ? "ps" : "vs", per.empty() ? " none" : per.c_str());
-                }
-            }
+                     static_cast<ull>(g_yebis_lost.load()));
             if (const std::uint64_t n = g_yebis_ns_n.load()) {
                 host_log("yebis: a flipped draw costs %llu ns reading the state and %llu ns building it, of which "
                          "%llu ns is ours and %llu ns the guest's calls (sub_15f7840 itself %llu ns)",
@@ -7870,7 +7676,7 @@ const GpuDrawInputs* hle_gx_native_token(std::uint64_t id) {
                          static_cast<ull>(g_yebis_flipped.load()), static_cast<ull>(g_yebis_flip_failed.load()));
             }
             yebis_obj::report();
-            if (g_native_yebis >= 2) {
+            if (g_yebis_inventory) {
                 std::string stages;
                 for (int k = 0; k < 8; ++k) {
                     if (const std::uint64_t n = g_yebis_stage_seen[k].load()) {

@@ -331,10 +331,6 @@ std::string hle_gx_scaleform_last();  // the last Scaleform token this thread dr
 // draw from draw packets; otherwise neither is done (BBHOST_CP_REGISTER_FILE=1
 // and BBHOST_CP_DRAW_PACKETS=1 keep them anyway).
 bool hle_gx_shadow_wanted();
-// The state fields of a token completed from the wrapper's context state,
-// against the register file (BBHOST_GX_YEBIS_FULL=1).
-void hle_gx_wrapper_compare(const GpuDrawInputs& in, std::uint32_t count, std::uint64_t index_va, std::uint32_t index_type,
-                            std::uint32_t instances, std::uint32_t prim, const std::uint32_t* sh, const std::uint32_t* ctx);
 void hle_gnm_cp_report();  // the command processor's register-file and draw-packet counters, at exit
 // A compute dispatch emitted through the wrapper writes a dispatch token,
 // {kGxDispatchMagic, id low, id high}, instead of its packet: the compute
@@ -370,13 +366,10 @@ void hle_gx_dispatch_check(const GpuDispatch& regs, const GpuDispatchWriters* wr
 void hle_gx_scaleform_check(std::uint32_t count, std::uint64_t index_va, std::uint32_t index_type, std::uint32_t instances,
                             std::uint32_t prim, const std::uint32_t* sh, const std::uint32_t* ctx);
 void hle_gx_copy_token(std::uint64_t id);
-// BBHOST_GX_NATIVE_YEBIS: YEBIS draws through its own D3D11-shaped
-// context (0x15fbc40), whose commit (0x15f9720) sets every stage's shader and
-// resources on each draw - 392 dwords a draw, 21% of the ring from 3% of the
-// draws, the largest single source of PM4 left. A type-3 NOP with payload
-// {kGxYebisMagic, id low, id high} marks one, written where its commit and
-// draw packets begin. Shadow first: the method still runs, and the CP checks
-// that the draw packet after the token is the one the call asked for.
+// YEBIS draws through its own D3D11-shaped context (0x15fbc40), whose commit
+// (0x15f9720) sets every stage's shader and resources on each draw - 392 dwords
+// a draw. A type-3 NOP with payload {kGxYebisMagic, id low, id high} takes the
+// place of its commit and draw packets; the method does not run.
 constexpr std::uint32_t kGxYebisMagic = 0x42595242u;  // "BRYB"
 // GX's pipeline drain as a barrier token (decomp/gx/drain_token.cpp): a
 // two-dword NOP {kGxBarrierMagic} where gx_command_buffer_wait_for_eop wrote
@@ -405,26 +398,10 @@ constexpr std::uint32_t kGxArenaRetireMagic = 0x52414242u;  // "BBAR"
 // count} where ExecuteCommandList(s) begins the list's spans in the immediate
 // context's stream.
 constexpr std::uint32_t kGxListMagic = 0x544c4242u;  // "BBLT"
-struct GxYebisDraw {
-    std::uint32_t index_count;
-    std::uint64_t index_va;
-    // The rest of the draw's state was built from the wrapper's
-    // context state at the call (the index type with it).
-    bool state_built = false;
-    std::uint32_t index_type = 0;
-};
-bool hle_gx_yebis_token(std::uint64_t id, GxYebisDraw* out);
-void hle_gx_yebis_drew(std::uint32_t index_count, std::uint64_t index_va, const GxYebisDraw& want);
-// With BBHOST_GX_NATIVE_YEBIS=4: checks the inputs built from YEBIS's own state
-// against the register file its commit wrote for the same draw.
-void hle_gx_yebis_check(const std::uint32_t* sh);
-// With BBHOST_GX_NATIVE_YEBIS=5 the method wrote no draw packet, so the CP
-// draws at the token from these inputs; null when the flip is off.
-const GpuDrawInputs* hle_gx_yebis_token_draw(std::uint64_t id, GxYebisDraw* out);
-// Stage 7 (BBHOST_YEBIS_OBJECTS=1, host/mw_native.h): the draw a YEBIS token
-// stands for, stored by its call as GX records - taken as a GX-native token's
-// slot is (its objects the trace's for native_draw, released with
-// hle_gx_native_release); null when the draw took today's path.
+// Stage 7 (host/mw_native.h): the draw a YEBIS token stands for, stored by its
+// call as GX records - taken as a GX-native token's slot is (its objects the
+// trace's for native_draw, released with hle_gx_native_release); null when the
+// slot is not the token's.
 const GpuDrawInputs* hle_gx_yebis_take(std::uint64_t id);
 // The GX objects of the draw token or Scaleform record last taken on this
 // thread (null when none is).

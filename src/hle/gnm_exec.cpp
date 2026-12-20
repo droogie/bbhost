@@ -358,33 +358,6 @@ void native_draw(const GpuDrawInputs* in, const char* kind) {
     if (!host_gpu_draw(d)) g_draw_failed.fetch_add(1);
 }
 
-// A YEBIS draw's token with the flip on (BBHOST_GX_NATIVE_YEBIS=5): its draw
-// from the inputs its call built, the wrapper's context state completing them
-// (or the register file, for a partial description). False: no draw stored
-// for the token (the flip is off: the draw packet comes next).
-bool yebis_token_draw(std::uint64_t id) {
-    GxYebisDraw yd{};
-    const GpuDrawInputs* yin = hle_gx_yebis_token_draw(id, &yd);
-    if (!yin) return false;
-    g_draws.fetch_add(1);
-    GpuDraw d;
-    d.gx = yin;
-    d.gx_render = true;
-    // Targets, blend, depth and viewport: the wrapper's context state when the
-    // token is complete, else the register file's.
-    d.gx_partial = !yin->complete;
-    d.gx_token = true;
-    d.gx_token_kind = "yebis";
-    d.registers = false;
-    d.sh = d.ctx = d.uconfig = kNoRegisters;
-    d.index_count = yd.index_count;
-    d.instance_count = 1;
-    d.index_va = yd.index_va;
-    d.index_type = yd.state_built ? yd.index_type : 0;
-    if (!host_gpu_draw(d)) g_draw_failed.fetch_add(1);
-    return true;
-}
-
 
 
 std::atomic<std::uint64_t> g_exec_packets{0};
@@ -1075,8 +1048,7 @@ void lookahead_tokens(const std::uint32_t* p) {
         if (p + 1 + cnt > end) break;
         // The middleware's draws drawn from their records (stage 7: YEBIS's, Scaleform's) sit in the same slots.
         if (((hdr >> 8) & 0xff) == kNop && cnt >= 3 &&
-            (p[1] == kGxNativeMagic || (mw && p[1] == kGxScaleformMagic && mw_native::sf_objects()) ||
-             (mw && p[1] == kGxYebisMagic && mw_native::yebis_objects()))) {
+            (p[1] == kGxNativeMagic || (mw && p[1] == kGxScaleformMagic && mw_native::sf_objects()) || (mw && p[1] == kGxYebisMagic))) {
             const std::uint64_t id = p[2] | (static_cast<std::uint64_t>(p[3]) << 32);
             if (depth == 3) hle_gx_native_prefetch_at(id, found);
             else hle_gx_native_prefetch(id, found == 0);
@@ -2286,29 +2258,17 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 }
                 hle_gx_native_release();
             }
-            // A YEBIS draw's token. With the flip on the method wrote no draw
-            // packet and the CP draws here; otherwise the packet comes next.
-            // Stage 7 (BBHOST_YEBIS_OBJECTS=1): a draw its call stored as GX
-            // records is drawn as a GX-native draw from them; =2 draws it so,
-            // then today's way into its targets as they were before, and
-            // compares the two (host_gpu_mw_compare).
+            // A YEBIS draw's token: the method wrote no packet, and its call
+            // stored the draw as GX records (stage 7), drawn as a GX-native
+            // draw from them.
             if (n >= 3 && b[0] == kGxYebisMagic) {
                 const std::uint64_t yid = b[1] | (static_cast<std::uint64_t>(b[2]) << 32);
-                if (const int objects = mw_native::yebis_objects()) {
-                    if (mw_prefetch()) lookahead_tokens(b + n);  // (the next draws' slots and records, as a GX draw's token asks for them)
-                    if (const GpuDrawInputs* yin = hle_gx_yebis_take(yid)) {
-                        if (objects == 2) host_gpu_mw_compare(kMwCompareBegin);
-                        native_draw(yin, "yebis");
-                        hle_gx_native_release();
-                        if (objects == 2) {
-                            host_gpu_mw_compare(kMwCompareBetween);
-                            yebis_token_draw(yid);
-                            host_gpu_mw_compare(kMwCompareEnd);
-                        }
-                        break;
-                    }
+                if (mw_prefetch()) lookahead_tokens(b + n);  // (the next draws' slots and records, as a GX draw's token asks for them)
+                if (const GpuDrawInputs* yin = hle_gx_yebis_take(yid)) {  // (null: counted there)
+                    native_draw(yin, "yebis");
+                    hle_gx_native_release();
                 }
-                if (yebis_token_draw(yid)) break;
+                break;
             }
             // A GX buffer-copy pass's copy token.
             if (n >= 3 && b[0] == kGxCopyMagic) {

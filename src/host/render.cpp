@@ -23682,7 +23682,7 @@ bool host_gpu_draw(const GpuDraw& d) {
     struct CanaryAfter {
         ~CanaryAfter() { copy_elide_canary_after_draw(); }
     } canary_after;
-    // Stage 7 (host/mw_native.h): a middleware draw from GX records - YEBIS's (BBHOST_YEBIS_OBJECTS=1).
+    // Stage 7 (host/mw_native.h): a middleware draw from GX records - YEBIS's.
     struct MwDraw {
         const bool on;
         explicit MwDraw(bool b) : on(b) {

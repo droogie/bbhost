@@ -1,4 +1,4 @@
-// Stage 7 (host/mw_native.h, BBHOST_YEBIS_OBJECTS): the middleware's
+// Stage 7 (host/mw_native.h): the middleware's
 // vertex and index bytes whose answers are known - its library writes them
 // on the CPU before the draw and keeps them until the draw has run (YEBIS's
 // Map contract) - copied once each into a buffer of their own, found again
