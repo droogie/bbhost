@@ -383,7 +383,11 @@ draw's native pipeline is built in order at the draw that first meets it, a
 wait there once, rather than on a worker while its draws went through the
 LS pass, whose translations walk the page table (`BBHOST_TESS_NATIVE_ASYNC=1`:
 on a worker, as to v0.2.40); the LS passes a recipe recorded for such a draw
-are no longer built at the start.
+are no longer built at the start. The LS pass cost more than that wait: on
+an RTX 4070 with every cache cold, its own compute pipelines were compiled in
+the first frame after the Forbidden Woods' and Moonside Lake's loading
+screens, the worst of which took 1.45-1.85 s against 0.7-0.95 s in order;
+with the driver's cache from v0.2.40, 97-173 ms against 89-143 ms.
 
 **Textures and memory.** The game's memory is shared with the GPU, as on the
 PS4: its GPU-visible parts (about 5 GB) are imported into Vulkan, because

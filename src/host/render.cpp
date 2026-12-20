@@ -6141,6 +6141,15 @@ void ls_pass_prebuild(const PipelineRecipe& r);
 // while a worker built it - a compute pass whose translations walk the page
 // table, and its pipelines built at every start. BBHOST_TESS_NATIVE_ASYNC=1:
 // on a worker, the draws taking the LS pass until it is there (to v0.2.40).
+// The worst frame after the Forbidden Woods' and Moonside Lake's loading
+// screens on an RTX 4070: every cache cold (a new player), 0.7-0.95 s in order
+// and 1.45-1.85 s through the LS pass, whose own compute pipelines are
+// compiled in order there (0.74-0.95 s); bbhost's caches cold over the
+// driver's from v0.2.40 (an update's first start), 89-143 ms in order and
+// 97-173 ms through it. Where the driver has the LS pass's pipelines but not
+// the hull's, in order waits for the hull's (Moonside Lake: 536 ms, 131 ms
+// through the LS pass): building it while its place loads, with no list of
+// earlier runs needed for it, would take that wait away too.
 bool tess_native_async() {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_TESS_NATIVE_ASYNC");
