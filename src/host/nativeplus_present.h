@@ -44,8 +44,18 @@ void present_layer_end(VkCommandBuffer cmd);
 void present_frame(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, VkExtent2D extent, VkRect2D shown, const PresentSource* src,
                    const Snapshot* snapshot, bool layer);
 
+// Frame generation's HUD-less picture of the frame present_frame just drew (host/framegen.h
+// framegen_frame_begin): `src` - the frame's copy from before its HUD, the region of it the frame
+// showed - drawn over `dst_view` (an image of the swapchain's format and size, in
+// COLOR_ATTACHMENT_OPTIMAL, left there) as present_frame draws the picture, tone mapped and
+// encoded alike, black around it, with no HUD looked for and no layer: what differs from the frame
+// is then the HUD, the menus and the overlay, which AMD keeps out of its generated frames. In a
+// rendering of its own, after the frame's has ended. False: nothing drawn.
+bool present_hudless(VkCommandBuffer cmd, VkImageView dst_view, VkExtent2D extent, VkRect2D shown, const PresentSource& src);
+
 // HDR10 metadata for the swapchain (VK_EXT_hdr_metadata, when the device has it): the peak, Game
-// Brightness. Called with each new swapchain, and again when the settings change.
+// Brightness. Called with each new swapchain, and again when the settings change. AMD's frame
+// generation swapchain takes it through AMD's replacement of the call (framegen_set_hdr_metadata).
 void present_metadata(VkDevice device, VkSwapchainKHR swapchain);
 
 // The display the window is on: its peak in nits as Windows reports it (DXGI: the Windows HDR

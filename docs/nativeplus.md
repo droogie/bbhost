@@ -107,6 +107,20 @@ colour settings.
   it. HDR10 metadata (`VK_EXT_hdr_metadata`) gives the peak and Game
   Brightness.
 
+## With Frame generation
+
+Frame generation (AMD's, `host/framegen.h`) runs with Native+ HDR. AMD's
+swapchain is made HDR10 or scRGB as the presenter's own would be, and takes its
+HDR metadata through AMD's replacement of `vkSetHdrMetadataEXT`: the handle
+the presenter holds is AMD's own object, and the driver's function, called with
+it, crashed the game (v0.2.39 and before, as soon as both were on). The picture
+AMD takes the HUD out of the frame with is drawn by the presenting pass too -
+the frame's copy from before its HUD, tone mapped and encoded as the frame -
+so what is generated is the scene, and the HUD, the menus and the overlay stay
+as they are. `BBHOST_FG_HDR=0` presents every HDR frame as it is, none
+generated. An HDR10 surface that offers only `A2R10G10B10` (no format of
+AMD's) keeps the presenter's own swapchain: no frame generation there.
+
 ## With BBsuite
 
 BBsuite (Bloodborne NextGen Suite, a `vulkan-1.dll` beside `bbhost.exe`) runs

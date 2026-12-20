@@ -1737,6 +1737,26 @@ bool vk_present() {
         host_overlay_set_hdr_white(paper);
         const std::uint32_t verts = host_overlay_record(g_vk.cmd, area, overlay_w, overlay_h);
         present_pass_end(g_vk.cmd, g_vk.images[idx]);
+        // Frame generation's HUD-less picture of this frame (host/framegen.h), by the same pass:
+        // the frame's copy from before its HUD, tone mapped and encoded as the frame was. Without
+        // it no HDR frame was ever one to generate after - the game held to half the refresh rate
+        // by Frame generation and nothing generated.
+        if (have && framegen_active()) {
+            FramegenHudless fh;
+            if (framegen_frame_begin(g_vk.cmd, display_va, src.x, src.y, src.w, src.h, fh)) {
+                PresentSource copy;
+                copy.image = fh.copy;
+                copy.format = fh.copy_format;
+                copy.guest = src.guest;
+                copy.width = fh.copy_w;
+                copy.height = fh.copy_h;
+                copy.x = fh.x;
+                copy.y = fh.y;
+                copy.w = fh.w;
+                copy.h = fh.h;
+                if (nativeplus::present_hudless(g_vk.cmd, fh.target_view, fh.extent, shown, copy)) framegen_frame_end(g_vk.cmd);
+            }
+        }
         recorded = true;
         wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         ++g_pstats.one_pass;
