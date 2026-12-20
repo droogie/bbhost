@@ -4,9 +4,8 @@
 // gives a chunk and one that gives nothing, every select's bits - ours must
 // leave everything as the game's leaves it: the return value, the command
 // buffer object, both chunks and the refill's calls. Then what bbhost runs it
-// with: the two GDS moves writing nothing (and only those two callers), and
-// the census's ring of callers. And the entry holds the instructions written
-// against. Skips without the 1.09 eboot.
+// with: the two GDS moves writing nothing (and only those two callers). And
+// the entry holds the instructions written against. Skips without the 1.09 eboot.
 #include "decomp/gx/dma.cpp"
 
 #include "eboot_kit.h"
@@ -165,15 +164,6 @@ int main(int argc, char** argv) {
         if (other != write_dma(cb(), 1, 2, 3, 4, 5, 0)) fail(t, "another caller's DMA did not write");
     }
     g_gds_dead = 0;
-
-    // The census's ring: each packet's caller, as a Binary Ninja address.
-    g_census = 1;
-    random_buffer();
-    store<u64>(cb() + 0x8, load<u64>(cb() + 0x10) + 4096);  // room
-    const u64 packet = dma_from(g_decomp_slide + 0x2ab2400 - 0x400000, cb(), 1, 2, 3, 4, 5, 0);
-    if (gnm_dma_caller(packet) != 0x2ab2400) fail(-1, "the census ring's caller");
-    if (gnm_dma_caller(packet + 4) != 0) fail(-1, "the census ring at another packet");
-    g_census = 0;
 
     std::printf("gx_dma: %s\n", g_failed ? "FAILED" : "ok");
     return g_failed ? 1 : 0;

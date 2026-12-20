@@ -40,10 +40,6 @@ namespace nativeplus {
 bool on() { return false; }
 }  // namespace nativeplus
 bool host_gpu_dispatch(const GpuDispatch&) { return false; }
-GpuDispatchClass host_gpu_last_dispatch_class(const char** program) {
-    if (program) *program = "-";
-    return kDcNone;
-}
 bool host_gpu_draw(const GpuDraw&) { return false; }
 int host_gpu_run_commit(const GpuDraw*, const std::uint64_t*, std::uint32_t, std::uint32_t&) { return 0; }
 void host_gpu_flush() {}

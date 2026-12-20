@@ -167,10 +167,6 @@ enum Kind : std::uint8_t {
     kCreateShader15,     // 0x2566f20: types 1 and 5
     kCreatePixelShader,  // 0x25672d0: type 2
     kCreateComputeShader,  // 0x25673e0: type 4
-    // Gnm's DMA_DATA writer (0x1473e60: cb, dst select, dst, src select,
-    // src/data, bytes, blocking), hooked only for BBHOST_CP_CENSUS, which
-    // names who emits the DMA packets the command processor still runs.
-    kEmitDma,
     // GX's CopyStructureCount (0x2568be0: ctx, -, destination holder, offset,
     // UAV view): a count copy token (BBHOST_GX_COUNT_COPIES).
     kCopyStructureCount,
@@ -192,7 +188,7 @@ const char* const kKindName[kKinds] = {
     "set clip control", "set primitive setup", "set shader stages", "set colour control", "set render control", "set stencil clear",
     "set viewport scissor", "set index offset", "set CS", "set base", "set CS user data (n)", "set CS user data (8)", "set CS user data (4)",
     "set CS user data (1)", "set CS user data pointer", "set CS user data (8, compute ring)", "set CS (compute ring)", "depth decompress pass", "depth-stencil clear pass",
-    "create shader (types 1, 5, 6)", "create shader (types 1, 5)", "create pixel shader", "create compute shader", "emit DMA_DATA",
+    "create shader (types 1, 5, 6)", "create shader (types 1, 5)", "create pixel shader", "create compute shader",
     "CopyStructureCount", "YEBIS dispatch"};
 const char* const kStageName[6] = {"VS", "HS", "DS", "GS", "PS", "CS"};
 bool is_dispatch(int k) { return k == kDispatch || k == kDispatchIndirect; }
@@ -300,7 +296,6 @@ const Hook kHooks[kKinds] = {
     {0x2566f20, 16, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x81, 0xec, 0x28, 0x01, 0x00, 0x00}},
     {0x25672d0, 16, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x81, 0xec, 0x28, 0x01, 0x00, 0x00}},
     {0x25673e0, 16, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x81, 0xec, 0x28, 0x01, 0x00, 0x00}},
-    {0x1473e60, 14, {BB_PUSH6, 0x50}},  // the DMA_DATA writer
     {0x2568be0, 17, {BB_PUSH6, 0x48, 0x83, 0xec, 0x18}},  // CopyStructureCount (sub rsp, 0x18)
     {0x15fbd10, 14, {BB_PUSH4_ECX}},                      // yebis_gnm_dispatch (..., mov r14d, ecx)
 };
@@ -2934,18 +2929,6 @@ std::uint64_t whole_texture_gen(std::uint64_t va, std::uint64_t bytes) {
 }
 std::mutex g_copies_mu;
 std::unordered_map<std::uint64_t, std::vector<GuestCopy>> g_copies;  // by token id, until the CP walks the token
-// BBHOST_CP_CENSUS: GX's buffer-copy passes by kind and caller (CopyResource,
-// CopySubresourceRegion, the map resolves' copy-backs, the movie player).
-extern const bool g_cp_census_hooks = [] {
-    const char* e = std::getenv("BBHOST_CP_CENSUS");
-    return e && e[0] == '1';
-}();
-std::mutex g_copy_callers_mu;
-std::map<std::pair<int, std::uint64_t>, std::uint64_t> g_copy_callers;
-void census_copy_caller(Kind kind, std::uint64_t caller) {
-    std::lock_guard<std::mutex> lk(g_copy_callers_mu);
-    if (g_copy_callers.size() < 256) ++g_copy_callers[{static_cast<int>(kind), caller}];
-}
 std::atomic<std::uint64_t> g_copy_calls{0}, g_copy_tokens{0}, g_copy_ranges{0}, g_copy_bytes{0}, g_copy_failed{0},
     g_copy_unmatched{0}, g_copy_unwritten{0};
 
@@ -3025,7 +3008,6 @@ std::uint64_t native_copy(Kind kind, const std::uint64_t* f) {
         host_log("gx-copy: %s from 0x%llx: %zu copies, first 0x%llx -> 0x%llx, %llu bytes", kKindName[kind], static_cast<ull>(bn(f[6])),
                  copies.size(), static_cast<ull>(copies[0].src), static_cast<ull>(copies[0].dst), static_cast<ull>(copies[0].bytes));
     }
-    if (g_cp_census_hooks) census_copy_caller(kind, bn(f[6]));
     if (g_gnm_sources) note_source(cb, rd64(cb + 0x10), rd64(cb + 0x8), kSourceCopy);
     const std::uint64_t id = write_native_token(cb - 0x10, kGxCopyMagic);
     if (!id) {
@@ -6923,19 +6905,6 @@ GUEST_ABI std::uint64_t gx_hook(std::uint64_t id, const std::uint64_t* f) {
     }
     if (id == kCopyStructureCount) return native_count_copy(f);
     if (id == kYebisDispatch) return native_yebis_dispatch(f);
-    if (id == kEmitDma) {
-        // Where the packet goes and who asked for it (hle_gx_emitter_caller).
-        const std::uint64_t cmd = rd64(f[5] + 0x10);
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (g_by_packet.size() > (1u << 20)) g_by_packet.clear();
-        EmitRec& e = g_by_packet[cmd];
-        e.kind = kEmitDma;
-        e.ret = f[6];
-        e.flip = hle_video_flip_count();
-        e.gx = false;
-        e.records.reset();
-        return 0;
-    }
     if (id == kCopyBuffers || id == kCopyBuffer) return native_copy(static_cast<Kind>(id), f);
     if (id == kYebisDraw) return native_yebis(f);
     if (id == kClearColour) {
@@ -7641,7 +7610,6 @@ void hle_gx_trace_arm(GuestMemory* mem) {
         if (id == kUpdateSubresource && !g_trace && !g_gx_cost_enabled && !g_watch_update && !g_upload_census && !gxvk::census() &&
             !gxvk::watch_writes() && !cb_capture::check_on())
             continue;
-        if (id == kEmitDma && (!g_cp_census_hooks || gnm_dma_placed())) continue;  // ours notes its callers itself
         if (id == kCopyStructureCount && !g_count_copies) continue;
         if (id == kYebisDispatch && !g_yebis_dispatch) continue;
         if (id <= kDispatchIndirect && decomp_placed(decomp_gx::kMethodNames[id]) == 1) continue;  // ours, which calls gx_hook
@@ -7766,11 +7734,10 @@ void hle_gx_trace_arm(GuestMemory* mem) {
     // DMA writer whose result nothing reads, which is ours
     // (decomp/gx/dma.cpp) and writes nothing for those two callers. Only with
     // every compute-commit dispatch a token with its records (the defaults),
-    // which is what carries them. With the CP census, the writer notes each
-    // packet's caller for it.
+    // which is what carries them.
     {
         const bool gds_dead = g_token_counters == 2 && g_native_dispatch == 2 && g_native == 2 && g_backend == 1 && g_ds_records_mode;
-        gnm_dma_configure(gds_dead, g_cp_census_hooks);
+        gnm_dma_configure(gds_dead);
         g_gds_moves_nopped = gds_dead && gnm_dma_placed();
         if (gds_dead) {
             host_log("gx: GPU particle counters in the dispatch tokens: the 2 moves through GDS %s (BBHOST_GX_TOKEN_COUNTERS=1 writes "
@@ -8592,18 +8559,6 @@ void report_clears_and_copies() {
              static_cast<ull>(g_fill_tokens.load()), static_cast<ull>(g_copy_calls.load()), static_cast<ull>(g_copy_tokens.load()),
              static_cast<ull>(g_icopy_calls.load()), static_cast<ull>(g_icopy_tokens.load()), static_cast<ull>(g_upload_calls.load()),
              static_cast<ull>(g_upload_tokens.load()), static_cast<ull>(g_wd_clear_tokens.load()));
-    if (g_cp_census_hooks) {
-        std::string by;
-        std::lock_guard<std::mutex> lk(g_copy_callers_mu);
-        std::vector<std::pair<std::uint64_t, std::pair<int, std::uint64_t>>> rows;
-        for (const auto& [k, n] : g_copy_callers) rows.push_back({n, k});
-        std::sort(rows.rbegin(), rows.rend());
-        for (std::size_t i = 0; i < rows.size() && i < 16; ++i) {
-            appendf(by, " %s from 0x%llx %llu;", kKindName[rows[i].second.first], static_cast<ull>(rows[i].second.second),
-                    static_cast<ull>(rows[i].first));
-        }
-        host_log("gx-clears-copies: buffer-copy passes by caller:%s", by.empty() ? " none" : by.c_str());
-    }
     if (g_count_copies) {
         host_log("gx-count-copy: BBHOST_GX_COUNT_COPIES=%d: CopyStructureCount calls %llu, tokens %llu, refused %llu, not written %llu, "
                  "unmatched %llu", g_count_copies, static_cast<ull>(g_cc_calls.load()), static_cast<ull>(g_cc_tokens.load()),
@@ -9441,17 +9396,6 @@ void hle_gx_native_release() {
         t_native_overflow.packed.reset();
     }
 }
-std::uint64_t hle_gx_emitter_caller(std::uint64_t packet_va) {
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        for (std::uint64_t d = 0; d <= 64; d += 4) {
-            const auto it = g_by_packet.find(packet_va - d);
-            if (it != g_by_packet.end()) return bn(it->second.ret);
-        }
-    }
-    return gnm_dma_caller(packet_va);  // a DMA_DATA packet from our writer
-}
-
 void hle_gx_trace_dispatch(std::uint32_t op, std::uint64_t packet_va, std::uint32_t x, std::uint32_t cs_lo) {
     if (!g_active.load(std::memory_order_relaxed)) return;
     const std::uint64_t flip = hle_video_flip_count();

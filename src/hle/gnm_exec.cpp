@@ -273,11 +273,6 @@ void indirect_log(const char* kind, std::uint64_t args, const std::uint32_t* a, 
 void bind_gds_counters(GpuDispatch& d);
 void note_counter_given(std::uint64_t word);
 void note_gpu_args(std::uint64_t va, std::size_t bytes);
-// BBHOST_CP_CENSUS=1: the clears and copies still reaching the command
-// processor as packets - each dispatch by what it was and who emitted it, and
-// each DMA_DATA by kind (defined with the packet census below).
-extern const bool g_cp_census;
-void census_dispatch(std::uint64_t packet_va);
 // BBHOST_GX_COUNT_COPIES: GX's CopyStructureCount as a token (gx_trace.cpp
 // native_count_copy): the copy of a UAV's count word, made at the token as
 // the DMA_DATA packet's was; in its check mode the packet that follows is
@@ -289,15 +284,7 @@ struct CountCheck {
 thread_local CountCheck t_count_check;
 std::atomic<std::uint64_t> g_cc_gpu{0}, g_cc_cpu{0}, g_cc_lost{0}, g_cc_same{0}, g_cc_differ{0}, g_cc_no_packet{0};
 void cp_count_copy(std::uint64_t dst, std::uint64_t src);
-enum CensusDma { kCdFillTarget, kCdFillResource, kCdFillMemory, kCdCopyResource, kCdCopy, kCdRegister, kCdGds, kCdCounter, kCdKinds };
-void census_dma(CensusDma kind, std::size_t bytes);
-// The top-level command buffer being walked is a snapshot of the guest's
-// (BBHOST_CP_COPY): where its packets were written, for the emitter lookups.
-thread_local std::uint64_t t_top_snap_lo = 0, t_top_snap_hi = 0, t_top_guest_lo = 0;
-std::uint64_t census_guest_va(std::uint64_t va) {
-    return va >= t_top_snap_lo && va < t_top_snap_hi ? va - t_top_snap_lo + t_top_guest_lo : va;
-}
-// Where the top-level buffer being walked came from, census or not (for the
+// Where the top-level buffer being walked came from (for the
 // wait log): the range the game submitted, when the walk reads a copy of it -
 // a snapshot at the same offsets, or the packets its host list holds, copied
 // out one after another (the handoff).
@@ -460,7 +447,6 @@ void run_dispatch(const char* kind, std::uint32_t x, std::uint32_t y, std::uint3
     bind_gds_counters(d);
     const bool ran = host_gpu_dispatch(d);
     if (shadow.d) shadow.reads = host_gpu_dispatch_user_reads();
-    if (g_cp_census) census_dispatch(census_guest_va(t_packet_va));
     if (!ran) {
         g_dispatch_failed.fetch_add(1);
         static std::atomic<int> logs{0};
@@ -1263,7 +1249,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
 
 // BBHOST_CP_PROGRAMS (host/host_lists.h) for the job the command processor is in, as its submission built it: 0 for
 // one walked as before (the programs off, or a job not handed over - BBHOST_SYNC_GNM, BBHOST_CP_COPY=0,
-// BBHOST_HOST_LISTS other than 1, BBHOST_CP_CENSUS).
+// BBHOST_HOST_LISTS other than 1).
 thread_local int t_job_programs = 0;
 
 // What the command processor still walks, counted where it happens - a range at the top (execute at depth 0), an
@@ -1458,64 +1444,6 @@ bool ce_step() {
         return true;
     }
     return false;
-}
-
-// BBHOST_CP_CENSUS=1: what the command processor still walks,
-// by packet type and dwords, with the NOP payloads (our tokens and Gnmx's
-// markers) told apart by their magic.
-extern const bool g_cp_census = [] {
-    const char* e = std::getenv("BBHOST_CP_CENSUS");
-    return e && e[0] == '1';
-}();
-std::mutex g_census_dispatch_mu;
-struct DispatchCensusKey {
-    std::uint8_t cls;
-    std::uint64_t caller;
-    std::string program;
-    bool operator<(const DispatchCensusKey& o) const { return std::tie(cls, caller, program) < std::tie(o.cls, o.caller, o.program); }
-};
-std::map<DispatchCensusKey, std::uint64_t> g_census_dispatches;
-std::atomic<std::uint64_t> g_census_dma[kCdKinds] = {}, g_census_dma_bytes[kCdKinds] = {};
-std::map<std::pair<int, std::uint64_t>, std::uint64_t> g_census_dma_callers;  // (kind, emitter caller) -> packets, under g_census_dispatch_mu
-const char* const kDispatchClassName[kDcClasses] = {"none", "fill (no shader)", "render-target copy (no shader)", "image copy shader",
-                                                    "buffer-to-image shader", "fill shader (not a target)", "copy shader (as memory)",
-                                                    "shader", "failed"};
-const char* const kCensusDmaName[kCdKinds] = {"fill clearing a render target", "fill of a GX resource", "fill of other memory",
-                                              "copy into a GX resource", "copy into other memory", "into a register (a prefetch)",
-                                              "through GDS", "counter word"};
-void census_dispatch(std::uint64_t packet_va) {
-    const char* program = nullptr;
-    const GpuDispatchClass cls = host_gpu_last_dispatch_class(&program);
-    const std::uint64_t caller = hle_gx_emitter_caller(packet_va);
-    std::lock_guard<std::mutex> lk(g_census_dispatch_mu);
-    if (g_census_dispatches.size() < 4096) ++g_census_dispatches[{static_cast<std::uint8_t>(cls), caller, program ? program : "-"}];
-}
-void census_dma(CensusDma kind, std::size_t bytes) {
-    g_census_dma[kind].fetch_add(1, std::memory_order_relaxed);
-    g_census_dma_bytes[kind].fetch_add(bytes, std::memory_order_relaxed);
-    const std::uint64_t caller = hle_gx_emitter_caller(census_guest_va(t_packet_va));
-    std::lock_guard<std::mutex> lk(g_census_dispatch_mu);
-    if (g_census_dma_callers.size() < 1024) ++g_census_dma_callers[{static_cast<int>(kind), caller}];
-}
-std::atomic<std::uint64_t> g_census_packets[0x100] = {}, g_census_dwords[0x100] = {};
-std::mutex g_census_mu;
-std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>> g_census_nops;  // magic -> {packets, dwords}
-
-std::atomic<std::uint64_t> g_census_ctx_reg[0x1000] = {};
-void census_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n) {
-    g_census_packets[op & 0xff].fetch_add(1, std::memory_order_relaxed);
-    g_census_dwords[op & 0xff].fetch_add(n + 1, std::memory_order_relaxed);
-    if ((op == kSetContextReg || op == kSetUconfigReg) && n >= 1 && b[0] < 0x1000) {
-        g_census_ctx_reg[b[0]].fetch_add(n, std::memory_order_relaxed);
-    }
-    if (op != kNop) return;
-    const std::uint32_t magic = n >= 1 ? b[0] : 0;
-    std::lock_guard<std::mutex> lk(g_census_mu);
-    if (g_census_nops.size() < 64 || g_census_nops.count(magic)) {
-        auto& e = g_census_nops[magic];
-        ++e.first;
-        e.second += n + 1;
-    }
 }
 
 // The next draw tokens after this packet in the stream, a
@@ -2264,7 +2192,6 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
     t_packet_va = reinterpret_cast<std::uintptr_t>(b) - 4;
     t_packet_op = op;
     t_next_packet = b + n;
-    if (g_cp_census) census_packet(op, b, n);
     if (list_resolve::on()) note_list_packet(op, b, n);
     if (gxvk_lists::census()) gxvk_lists::cp_packet(list_split_of(op, b, n));
     switch (op) {
@@ -2435,7 +2362,6 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     }
                 }
                 if (src_sel == 1 || dst_sel == 1) {
-                    if (g_cp_census) census_dma(kCdGds, bytes);
                     gds_dma(b, src_sel, dst_sel, bytes);
                     break;
                 }
@@ -2444,14 +2370,10 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     if (logs.fetch_add(1) < 4) host_log("gnm exec: DMA_DATA to select %u (reserved) dropped", dst_sel);
                     break;
                 }
-                // DAS (bit 27 of the command): the destination is a register -
-                // Gnm's shader prefetch reads the program through L2 into one.
-                if (g_cp_census && ((b[5] >> 27) & 1)) census_dma(kCdRegister, bytes);
                 // Into or out of a GDS counter's word: on the GPU's timeline,
                 // where the word's value is (CopyStructureCount, a reset).
                 if (host_gpu_gds_counters() && (covers_counter_word(dst, bytes) || (src_sel != 2 && covers_counter_word(gpu_va(b[1], b[2]), bytes)))) {
                     const bool ok = src_sel == 2 ? host_gpu_counter_fill(dst, b[1], bytes) : host_gpu_counter_copy(dst, gpu_va(b[1], b[2]), bytes);
-                    if (ok && g_cp_census) census_dma(kCdCounter, bytes);
                     if (ok) {
                         for (std::size_t k = 0; k + 4 <= bytes && k < 64; k += 4) note_counter_given(dst + k);
                         (src_sel == 2 ? g_counter_writes : g_counter_reads).fetch_add(1, std::memory_order_relaxed);
@@ -2482,10 +2404,6 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                             host_log("gnm exec: DMA fill 0x%llx %zu bytes with 0x%08x", static_cast<unsigned long long>(dst), bytes, b[1]);
                         }
                         const bool target = host_gpu_clear_target(dst, b[1], bytes);
-                        if (g_cp_census) {
-                            GxResourceInfo info;
-                            census_dma(target ? kCdFillTarget : gx_resource_at(dst, bytes, &info) ? kCdFillResource : kCdFillMemory, bytes);
-                        }
                         if (!target) {
                             // After a passed wait: the words on the GPU's timeline (cp_write_after_waits).
                             thread_local std::vector<std::uint32_t> words;
@@ -2504,10 +2422,6 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     }
                 } else if (src_sel == 0 || src_sel == 3) {
                     const std::uint64_t src = gpu_va(b[1], b[2]);
-                    if (g_cp_census && !((b[5] >> 27) & 1)) {
-                        GxResourceInfo info;
-                        census_dma(gx_resource_at(dst, bytes, &info) ? kCdCopyResource : kCdCopy, bytes);
-                    }
                     warn_if_over_command_buffer("DMA copy", dst, bytes);
                     if (hle_kernel_va_mapped(src, bytes) && hle_kernel_va_mapped(dst, bytes)) {
                         // After a passed wait: the bytes on the GPU's timeline
@@ -3786,11 +3700,6 @@ void cp_thread(Queue* q, int id) {
                 cp_programs::t_ce_watch = i < job.ce_inert.size() && job.ce_inert[i];
                 if (cp_programs::t_ce_watch) cp_programs::g.ce_watched.fetch_add(1, std::memory_order_relaxed);
             }
-            if (g_cp_census && !job.owned.empty() && i < job.guest.size()) {
-                t_top_snap_lo = reinterpret_cast<std::uintptr_t>(job.cbs[i].first);
-                t_top_snap_hi = t_top_snap_lo + job.cbs[i].second;
-                t_top_guest_lo = reinterpret_cast<std::uintptr_t>(job.guest[i].first);
-            }
             const bool shadow = host_lists::g_mode == 2 && job.cbs[i].first && job.cbs[i].second >= 4;
             if (shadow) {
                 host_lists::shadow_begin(i < job.lists.size() ? &job.lists[i] : nullptr, reinterpret_cast<std::uintptr_t>(job.cbs[i].first),
@@ -3818,7 +3727,6 @@ void cp_thread(Queue* q, int id) {
             if (token_ranges) list_token::cp_range_end();
             t_top_from_kind = kTopInPlace;
             if (shadow) host_lists::shadow_end();
-            t_top_snap_lo = t_top_snap_hi = 0;
             // With a snapshot, compare it against guest memory afterwards: if
             // they differ, something rewrote the buffer while we walked it.
             if (!job.owned.empty() && i < job.guest.size() && job.guest[i].first) {
@@ -4126,14 +4034,13 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
             if (cbs[k].first && cbs[k].second >= 4) host_lists::take(reinterpret_cast<std::uintptr_t>(cbs[k].first), cbs[k].second, &lists[k]);
         }
     }
-    if (copy_cbs && host_lists::g_mode == 1 && !g_cp_census) {
+    if (copy_cbs && host_lists::g_mode == 1) {
         // BBHOST_HOST_LISTS=1 (the handoff): each range as the packets its
         // host list holds - our tokens, the labels, the waits, the calls -
         // copied out in order, instead of all its bytes; the data and markers
         // between them stay behind. A range without a list it can trust
         // (host_lists::hand_over says why) is copied whole and walked as
-        // before. Not with the census, which maps what it walks back to the
-        // game's buffers.
+        // before.
         Job job;
         job.guest = cbs;
         job.origin = cbs;
@@ -4897,98 +4804,6 @@ void hle_gnm_cp_report() {
                  static_cast<unsigned long long>(g_cc_gpu.load()), static_cast<unsigned long long>(g_cc_cpu.load()),
                  static_cast<unsigned long long>(g_cc_lost.load()), static_cast<unsigned long long>(g_cc_same.load()),
                  static_cast<unsigned long long>(g_cc_differ.load()), static_cast<unsigned long long>(g_cc_no_packet.load()));
-    }
-    if (g_cp_census) {
-        struct Row {
-            std::uint32_t op;
-            std::uint64_t packets, dwords;
-        };
-        std::vector<Row> rows;
-        std::uint64_t total_packets = 0, total_dwords = 0;
-        for (std::uint32_t op = 0; op < 0x100; ++op) {
-            const std::uint64_t p = g_census_packets[op].load(), d = g_census_dwords[op].load();
-            if (!p) continue;
-            rows.push_back({op, p, d});
-            total_packets += p;
-            total_dwords += d;
-        }
-        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& c) { return a.dwords > c.dwords; });
-        std::string by_op;
-        for (const Row& r : rows) {
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), " op %02x: %llu packets %llu dwords;", r.op, static_cast<unsigned long long>(r.packets),
-                          static_cast<unsigned long long>(r.dwords));
-            by_op += buf;
-        }
-        host_log("cp-census: %llu packets, %llu dwords walked;%s", static_cast<unsigned long long>(total_packets),
-                 static_cast<unsigned long long>(total_dwords), by_op.c_str());
-        std::lock_guard<std::mutex> lk(g_census_mu);
-        std::vector<std::pair<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>>> nops(g_census_nops.begin(), g_census_nops.end());
-        std::sort(nops.begin(), nops.end(), [](const auto& a, const auto& c) { return a.second.second > c.second.second; });
-        std::string by_magic;
-        for (std::size_t i = 0; i < nops.size() && i < 16; ++i) {
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), " %08x: %llu x%llu dwords;", nops[i].first, static_cast<unsigned long long>(nops[i].second.first),
-                          static_cast<unsigned long long>(nops[i].second.second));
-            by_magic += buf;
-        }
-        host_log("cp-census: NOP payloads by magic:%s", by_magic.c_str());
-        std::vector<std::pair<std::uint32_t, std::uint64_t>> regs;
-        for (std::uint32_t r = 0; r < 0x1000; ++r) {
-            if (const std::uint64_t d = g_census_ctx_reg[r].load()) regs.push_back({r, d});
-        }
-        std::sort(regs.begin(), regs.end(), [](const auto& a, const auto& c) { return a.second > c.second; });
-        std::string by_reg;
-        for (std::size_t i = 0; i < regs.size() && i < 20; ++i) {
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), " 0x%03x: %llu;", regs[i].first, static_cast<unsigned long long>(regs[i].second));
-            by_reg += buf;
-        }
-        host_log("cp-census: context/user-config registers still written (dwords), %zu distinct:%s", regs.size(), by_reg.c_str());
-        std::string dma;
-        for (int k = 0; k < kCdKinds; ++k) {
-            if (const std::uint64_t n = g_census_dma[k].load()) {
-                char buf[128];
-                std::snprintf(buf, sizeof(buf), " %s %llu (%.1f MiB);", kCensusDmaName[k], static_cast<unsigned long long>(n),
-                              static_cast<double>(g_census_dma_bytes[k].load()) / (1 << 20));
-                dma += buf;
-            }
-        }
-        host_log("cp-census: DMA_DATA by kind:%s", dma.empty() ? " none" : dma.c_str());
-        std::lock_guard<std::mutex> dlk(g_census_dispatch_mu);
-        {
-            std::vector<std::pair<std::uint64_t, std::pair<int, std::uint64_t>>> rows;
-            for (const auto& [k, n] : g_census_dma_callers) rows.push_back({n, k});
-            std::sort(rows.rbegin(), rows.rend());
-            std::string by;
-            for (std::size_t i = 0; i < rows.size() && i < 24; ++i) {
-                char buf[128];
-                std::snprintf(buf, sizeof(buf), " %s from 0x%llx: %llu;", kCensusDmaName[rows[i].second.first],
-                              static_cast<unsigned long long>(rows[i].second.second), static_cast<unsigned long long>(rows[i].first));
-                by += buf;
-            }
-            host_log("cp-census: DMA_DATA by kind and emitter caller (0: no emitter record):%s", by.empty() ? " none" : by.c_str());
-        }
-        std::vector<std::pair<std::uint64_t, const DispatchCensusKey*>> ds;
-        std::uint64_t by_class[kDcClasses] = {};
-        for (const auto& [k, n] : g_census_dispatches) {
-            ds.push_back({n, &k});
-            by_class[k.cls < kDcClasses ? k.cls : 0] += n;
-        }
-        std::sort(ds.begin(), ds.end(), [](const auto& a, const auto& c) { return a.first > c.first; });
-        std::string classes;
-        for (int k = 0; k < kDcClasses; ++k) {
-            if (!by_class[k]) continue;
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), " %s %llu;", kDispatchClassName[k], static_cast<unsigned long long>(by_class[k]));
-            classes += buf;
-        }
-        host_log("cp-census: dispatch packets run, by what they were:%s", classes.empty() ? " none" : classes.c_str());
-        for (std::size_t i = 0; i < ds.size() && i < 40; ++i) {
-            host_log("cp-census:   %8llu %s, program %s, emitted from 0x%llx", static_cast<unsigned long long>(ds[i].first),
-                     kDispatchClassName[ds[i].second->cls < kDcClasses ? ds[i].second->cls : 0], ds[i].second->program.c_str(),
-                     static_cast<unsigned long long>(ds[i].second->caller));
-        }
     }
     std::string dropped;
     for (int k = 0; k < kDroppedDraws; ++k) {

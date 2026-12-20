@@ -16,8 +16,7 @@
 // store (0x2acd091) - write nothing, and return the write pointer: nothing
 // reads the packets or the result. That replaces the two five-byte NOPs
 // render/cporder wrote over those calls, the last byte patches of its dead
-// packets. With the CP census (BBHOST_CP_CENSUS=1) each packet's caller goes
-// into a ring the census reads (gnm_dma_caller), as its prologue hook did.
+// packets.
 //
 // A leaf: entered straight from the game's code, it touches only the game's
 // memory and its own globals. BBHOST_DECOMP_COMPARE=1 runs the game's version
@@ -50,17 +49,9 @@ struct GdsMove {
 constexpr GdsMove kGdsMoves[2] = {{0x2acc30f, {0xe8, 0x4c, 0x7b, 0x9a, 0xfe}}, {0x2acd08c, {0xe8, 0xcf, 0x6d, 0x9a, 0xfe}}};
 
 // Set by gnm_dma_configure before any of the game's code runs; read by the leaf.
-u8 g_gds_dead = 0, g_census = 0;
+u8 g_gds_dead = 0;
 u64 g_gds_return[2] = {~0ull, ~0ull};
 std::atomic<u64> g_gds_skipped{0};
-
-// The census's ring: the last packets' places and callers (leaf-safe).
-constexpr u32 kRing = 4096;
-struct RingSlot {
-    std::atomic<u64> va{0}, caller{0};
-};
-RingSlot g_ring[kRing];
-std::atomic<u32> g_ring_next{0};
 
 using Refill = GUEST_ABI u64 (*)(u64 cb, u32 dwords, u64 arg, u64 room);
 
@@ -93,14 +84,7 @@ inline u64 dma_from(u64 ret, u64 cb, u32 dst_sel, u64 dst, u32 src_sel, u64 src,
         g_gds_skipped.fetch_add(1, std::memory_order_relaxed);
         return load<u64>(cb + 0x10);
     }
-    const u64 wp = load<u64>(cb + 0x10);
-    const u64 r = write_dma(cb, dst_sel, dst, src_sel, src, bytes, blocking);
-    if (g_census && load<u64>(cb + 0x10) != wp) {
-        RingSlot& s = g_ring[g_ring_next.fetch_add(1, std::memory_order_relaxed) & (kRing - 1)];
-        s.caller.store(ret, std::memory_order_relaxed);
-        s.va.store(r, std::memory_order_release);
-    }
-    return r;
+    return write_dma(cb, dst_sel, dst, src_sel, src, bytes, blocking);
 }
 
 }  // namespace
@@ -171,8 +155,7 @@ void report() {
 
 }  // namespace
 
-void gnm_dma_configure(bool gds_moves_dead, bool census) {
-    g_census = census ? 1 : 0;
+void gnm_dma_configure(bool gds_moves_dead) {
     g_gds_dead = 0;
     if (!gds_moves_dead) return;
     // The two calls still the game's, as written against.
@@ -188,16 +171,6 @@ void gnm_dma_configure(bool gds_moves_dead, bool census) {
 }
 
 bool gnm_dma_placed() { return decomp_placed("gnm_dma_data") == 1; }
-
-std::uint64_t gnm_dma_caller(std::uint64_t packet_va) {
-    for (const RingSlot& s : g_ring) {
-        if (s.va.load(std::memory_order_acquire) == packet_va) {
-            const u64 ret = s.caller.load(std::memory_order_relaxed);
-            return ret ? ret - g_decomp_slide + 0x400000 : 0;
-        }
-    }
-    return 0;
-}
 
 void decomp_gx_dma_add() {
     if (const char* e = std::getenv("BBHOST_CP_WRITERS"); e && e[0] == '1') return;
