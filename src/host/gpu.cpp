@@ -6513,6 +6513,9 @@ struct PrecompiledCompute {
         std::shared_ptr<ComputeLean> lean;  // build_compute_lean
         bool lifted = false;   // ComputePipeline::lifted, lift_why
         std::string lift_why;
+        bool walking_deferred = false;  // ComputePipeline::walking_deferred, walk_words, walk_options
+        std::vector<std::uint32_t> walk_words;
+        gcn::TranslateOptions walk_options;
         std::uint64_t us = 0;  // translation and compile
     };
     enum State { kQueued, kCompiling, kDone, kFailed };
@@ -7028,6 +7031,9 @@ Precompiled take_precompiled_compute(std::uint64_t key, const GpuDispatch& d, co
     pl.lean = std::move(e.lean);
     pl.lifted = e.lifted;
     pl.lift_why = std::move(e.lift_why);
+    pl.walking_deferred = e.walking_deferred;
+    pl.walk_words = std::move(e.walk_words);
+    pl.walk_options = std::move(e.walk_options);
     e.failed = true;  // taken
     g_cs_pre.taken += 1;
     if (e.us >= 100000 || waited) {
@@ -7045,6 +7051,67 @@ bool precompiled_compute_done(std::uint64_t key) {
     std::lock_guard<std::mutex> lk(g_cs_pre.mu);
     const auto it = g_cs_pre.by_key.find(key);
     return it == g_cs_pre.by_key.end() || it->second.done;
+}
+
+// A compute program's walking variant - the pipeline a dispatch runs where a
+// buffer of its lean variant does not bind, or under a capture: its lift
+// (meta.spirv as apply_compute_lift left it) or its translation. "" when
+// built, else what failed. The driver's refusal of DXC's module takes the
+// lift's own, of the lift the translation (`meta` made again from `prog`
+// and `co`). With a lean variant it is built at the first dispatch that needs
+// it (ComputePipeline::walking_deferred): at defaults none does, and a cold
+// start built two pipelines a program for one dispatched.
+std::string walking_compute_make(gcn::TranslateResult& meta, bool& lifted, std::string& lift_why, VkShaderModule& module, VkPipeline& pipeline,
+                                 bool& standin, const gcn::Program& prog, const gcn::TranslateOptions& co, std::uint64_t key,
+                                 const std::string& name, const std::string& at) {
+    bool from_lift = false;  // BBHOST_HLSL: DXC's module was refused, this is the lift's own
+    for (;;) {
+        std::string why;
+        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smci.codeSize = meta.spirv.size() * 4;
+        smci.pCode = meta.spirv.data();
+        if (vkCreateShaderModule(g.device, &smci, nullptr, &module) != VK_SUCCESS) {
+            module = VK_NULL_HANDLE;
+            why = "module creation";
+        } else if (hlsl_test_refused_compute(meta.spirv)) {
+            why = "pipeline creation";
+        } else {
+            pipeline = first_compute_pipeline(module, key, name, meta.spirv, standin, at);
+            if (!pipeline) why = "pipeline creation";
+        }
+        if (from_lift) {
+            hlsl_note_refused("a compute pipeline", 1, why.empty());
+            from_lift = false;
+        }
+        if (why.empty()) return why;
+        if (!lifted) return why;
+        // BBHOST_HLSL: the driver refused DXC's module - the lift's own next.
+        if (std::vector<std::uint32_t> lift; hlsl_lift_of(meta.spirv, lift)) {
+            hlsl_note_override_refused(meta.spirv);
+            if (module) vkDestroyShaderModule(g.device, module, nullptr);
+            module = VK_NULL_HANDLE;
+            meta.spirv = std::move(lift);
+            from_lift = true;
+            continue;
+        }
+        // The driver refused what the lift built: the translation instead.
+        host_log("gpu: shader %s: the lift's %s failed; it runs translated", name.c_str(), why.c_str());
+        if (module) vkDestroyShaderModule(g.device, module, nullptr);
+        module = VK_NULL_HANDLE;
+        meta = translate_cached(prog, co);
+        lifted = false;
+        lift_why = "the driver refused the lift's " + why;
+        note_compute_lift(name, false, lift_why);
+    }
+}
+std::atomic<std::uint64_t> g_cs_walking_built{0}, g_cs_walking_deferred{0}, g_cs_walking_at_dispatch{0};
+// BBHOST_CS_WALKING_EAGER=1: every program's walking variant built with it, as to v0.2.40.
+bool cs_walking_eager() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_CS_WALKING_EAGER");
+        return e && e[0] == '1';
+    }();
+    return on;
 }
 
 ComputePipeline& pipeline_for(const GpuDispatch& d, std::uint64_t key, const std::vector<std::uint32_t>& words,
@@ -7128,54 +7195,26 @@ ComputePipeline& pipeline_for(const GpuDispatch& d, std::uint64_t key, const std
         host_log("gpu: creating compute pipeline %s", name.c_str());
     }
     const auto t0 = std::chrono::steady_clock::now();
-    bool from_lift = false;  // BBHOST_HLSL: DXC's module was refused, this is the lift's own
-    for (;;) {
-        const char* failed = nullptr;
-        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        smci.codeSize = pl.meta.spirv.size() * 4;
-        smci.pCode = pl.meta.spirv.data();
-        if (vkCreateShaderModule(g.device, &smci, nullptr, &pl.module) != VK_SUCCESS) {
-            pl.module = VK_NULL_HANDLE;
-            failed = "module creation";
-        } else if (hlsl_test_refused_compute(pl.meta.spirv)) {
-            failed = "pipeline creation";
-        } else {
-            pl.pipeline = first_compute_pipeline(pl.module, key, name, pl.meta.spirv, pl.standin, name + " (at its dispatch)");
-            if (!pl.pipeline) failed = "pipeline creation";
-        }
-        if (from_lift) {
-            hlsl_note_refused("a compute pipeline", 1, !failed);
-            from_lift = false;
-        }
-        if (!failed) break;
-        if (!pl.lifted) {
-            host_log("gpu: shader %s: %s failed", name.c_str(), failed);
-            pl.failed = true;
-            return pl;
-        }
-        // BBHOST_HLSL: the driver refused DXC's module - the lift's own next.
-        if (std::vector<std::uint32_t> lift; hlsl_lift_of(pl.meta.spirv, lift)) {
-            hlsl_note_override_refused(pl.meta.spirv);
-            if (pl.module) vkDestroyShaderModule(g.device, pl.module, nullptr);
-            pl.module = VK_NULL_HANDLE;
-            pl.meta.spirv = std::move(lift);
-            from_lift = true;
-            continue;
-        }
-        // The driver refused what the lift built: the translation instead.
-        host_log("gpu: shader %s: the lift's %s failed; it runs translated", name.c_str(), failed);
-        if (pl.module) vkDestroyShaderModule(g.device, pl.module, nullptr);
-        pl.module = VK_NULL_HANDLE;
-        pl.meta = translate_cached(prog, o);
-        pl.lifted = false;
-        pl.lift_why = std::string("the driver refused the lift's ") + failed;
-        note_compute_lift(name, false, pl.lift_why);
-    }
     // A lifted program runs its lift (render/next); ComputeLean, the translation
     // with its buffers pushed, is the form a translated one runs in, and the
     // lift of that translation a lifted one's (BBHOST_LIFT_CS_BUFFERS) - its
-    // walking lift when a buffer does not bind.
+    // walking variant when a buffer does not bind, built then
+    // (walking_compute_make).
     pl.lean = build_compute_lean(prog, d.rsrc1, d.rsrc2, d.threads, dims, sampler_modes, pl.meta, key, name, pl.lifted, salt);
+    if (pl.lean && pl.lean->pipeline && !cs_walking_eager()) {
+        pl.walking_deferred = true;
+        pl.walk_words = words;
+        pl.walk_options = o;
+        g_cs_walking_deferred.fetch_add(1, std::memory_order_relaxed);
+    } else if (const std::string failed =
+                   walking_compute_make(pl.meta, pl.lifted, pl.lift_why, pl.module, pl.pipeline, pl.standin, prog, o, key, name, name + " (at its dispatch)");
+               !failed.empty()) {
+        host_log("gpu: shader %s: %s failed", name.c_str(), failed.c_str());
+        pl.failed = true;
+        return pl;
+    } else {
+        g_cs_walking_built.fetch_add(1, std::memory_order_relaxed);
+    }
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     g.translated.fetch_add(1);
     static const char* trace_name = std::getenv("BBHOST_TRACE_DISPATCH");
@@ -7208,8 +7247,9 @@ ComputePipeline& pipeline_for(const GpuDispatch& d, std::uint64_t key, const std
     }
     // Built here, on the command processor: the next start (or a list's
     // first start) builds it on a precompile worker instead.
-    if (pl.pipeline && !salt) recipe_note_compute(name, words, key, d.rsrc1, d.rsrc2, d.threads, dims, sampler_modes, true);
-    if (pl.pipeline && salt) override_note_pipeline();
+    const bool built = pl.pipeline || pl.walking_deferred;  // (the lean one alone, its walking one at a dispatch that needs it)
+    if (built && !salt) recipe_note_compute(name, words, key, d.rsrc1, d.rsrc2, d.threads, dims, sampler_modes, true);
+    if (built && salt) override_note_pipeline();
     return pl;
 }
 
@@ -7299,46 +7339,18 @@ bool precompile_compute_key(const std::string& name, const std::vector<std::uint
         }();
         if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
         t_compute_worker = true;
-        bool from_lift = false;  // BBHOST_HLSL: DXC's module was refused, this is the lift's own
-        for (;;) {
-            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            smci.codeSize = e.meta.spirv.size() * 4;
-            smci.pCode = e.meta.spirv.data();
-            if (vkCreateShaderModule(g.device, &smci, nullptr, &e.module) != VK_SUCCESS) {
-                e.module = VK_NULL_HANDLE;
-                why = "shader module";
-            } else if (hlsl_test_refused_compute(e.meta.spirv)) {
-                why = "pipeline";
-            } else {
-                e.pipeline = first_compute_pipeline(e.module, key, name, e.meta.spirv, e.standin, name);
-                if (!e.pipeline) why = "pipeline";
-            }
-            if (from_lift) {
-                hlsl_note_refused("a compute pipeline", 1, why.empty());
-                from_lift = false;
-            }
-            if (why.empty() || !e.lifted) break;
-            // BBHOST_HLSL: the driver refused DXC's module - the lift's own next.
-            if (std::vector<std::uint32_t> lift; hlsl_lift_of(e.meta.spirv, lift)) {
-                if (e.module) vkDestroyShaderModule(g.device, e.module, nullptr);
-                e.module = VK_NULL_HANDLE;
-                e.meta.spirv = std::move(lift);
-                from_lift = true;
-                why.clear();
-                continue;
-            }
-            // The driver refused what the lift built: the translation instead.
-            host_log("gpu: shader %s: the lift's %s failed; it runs translated", name.c_str(), why.c_str());
-            if (e.module) vkDestroyShaderModule(g.device, e.module, nullptr);
-            e.module = VK_NULL_HANDLE;
-            e.meta = translate_cached(prog, co);
-            e.lifted = false;
-            e.lift_why = "the driver refused the lift's " + why;
-            note_compute_lift(name, false, e.lift_why);
-            why.clear();
+        // As in pipeline_for: the lean variant first, the walking one only without it (walking_compute_make).
+        e.lean = build_compute_lean(prog, rsrc1, rsrc2, threads, dims, modes, e.meta, key, name, e.lifted);
+        if (e.lean && e.lean->pipeline && !cs_walking_eager()) {
+            e.walking_deferred = true;
+            e.walk_words = words;
+            e.walk_options = co;
+            g_cs_walking_deferred.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            why = walking_compute_make(e.meta, e.lifted, e.lift_why, e.module, e.pipeline, e.standin, prog, co, key, name, name);
+            if (why.empty()) g_cs_walking_built.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    if (why.empty()) e.lean = build_compute_lean(prog, rsrc1, rsrc2, threads, dims, modes, e.meta, key, name, e.lifted);  // as in pipeline_for
     e.us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
     e.done = true;
     e.failed = !why.empty();
@@ -7454,6 +7466,10 @@ void compute_precompile_report() {
                  static_cast<unsigned long long>(g_cs_lean_failed.load()), static_cast<unsigned long long>(g_cs_lean_dispatches.load()),
                  static_cast<unsigned long long>(g_cs_lean_fallbacks.load()));
     }
+    host_log("gpu: compute shaders' walking variants: %llu built with their program (no lean one%s), %llu left for a dispatch that needs one, "
+             "%llu of those built at one",
+             static_cast<unsigned long long>(g_cs_walking_built.load()), cs_walking_eager() ? ", or BBHOST_CS_WALKING_EAGER=1" : "",
+             static_cast<unsigned long long>(g_cs_walking_deferred.load()), static_cast<unsigned long long>(g_cs_walking_at_dispatch.load()));
     if (!compute_precompile_enabled()) return;
     compute_compiling_report();  // anything still in the driver's compiler at exit
     std::lock_guard<std::mutex> lk(g_cs_pre.mu);
@@ -11490,6 +11506,26 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
             g_cs_lean_fallbacks.fetch_add(1, std::memory_order_relaxed);
         } else {
             g_cs_lean_dispatches.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (!lean && pl.walking_deferred) {
+        // Its walking variant, at the first dispatch that needs it (walking_compute_make): on the command processor,
+        // once.
+        pl.walking_deferred = false;
+        const gcn::Program prog = gcn::decode(pl.walk_words.data(), pl.walk_words.size());
+        const std::string failed = walking_compute_make(pl.meta, pl.lifted, pl.lift_why, pl.module, pl.pipeline, pl.standin, prog,
+                                                        pl.walk_options, key, pl.name, pl.name + " (its walking variant, at a dispatch)");
+        g_cs_walking_at_dispatch.fetch_add(1, std::memory_order_relaxed);
+        if (!failed.empty() || !pl.pipeline) {
+            host_log("gpu: shader %s: its walking variant's %s failed; the dispatches that need it are skipped", pl.name.c_str(),
+                     failed.empty() ? "pipeline" : failed.c_str());
+            pl.failed = true;
+            return false;
+        }
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 8) {
+            host_log("gpu: shader %s: its walking variant built at a dispatch a buffer of the lean one did not bind for%s", pl.name.c_str(),
+                     capture ? " (a capture)" : "");
         }
     }
     // Window imports: what the variant that runs reads through the page

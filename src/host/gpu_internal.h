@@ -294,6 +294,13 @@ struct ComputePipeline {
     VkPipeline pipeline = VK_NULL_HANDLE;
     gcn::TranslateResult meta;
     std::shared_ptr<ComputeLean> lean;  // null: none (off, nothing to bind, or it failed)
+    // The walking variant (module, pipeline) is built at the first dispatch
+    // that needs it - a buffer of the lean one does not bind, or a capture -
+    // when there is a lean one (gpu.cpp walking_compute_make): its program and
+    // options for that, `meta` holding its module's words already.
+    bool walking_deferred = false;
+    std::vector<std::uint32_t> walk_words;
+    gcn::TranslateOptions walk_options;
     std::string name;
     bool failed = false;
     // Its pipeline is still in the driver's compiler on a worker, and was not

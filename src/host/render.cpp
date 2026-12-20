@@ -6136,6 +6136,18 @@ bool recipe_attach_ls_pass(PipelineRecipe& r);
 // A recipe's LS passes' compute pipelines, built on this precompile worker
 // unless they are built already (replay_recipe). Defined with the LS pass.
 void ls_pass_prebuild(const PipelineRecipe& r);
+// A native hull pipeline is built in order, at the draw that first meets it: a
+// wait there once, in place of the frames its draws took through the LS pass
+// while a worker built it - a compute pass whose translations walk the page
+// table, and its pipelines built at every start. BBHOST_TESS_NATIVE_ASYNC=1:
+// on a worker, the draws taking the LS pass until it is there (to v0.2.40).
+bool tess_native_async() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_TESS_NATIVE_ASYNC");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
 // The LS passes' compute pipelines for the exit report: built from recipes at
 // the start (failed), taken by draws, built by the command processor.
 std::string ls_pass_report();
@@ -9614,7 +9626,7 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
     ok = ok && key != 0 && pl->pipeline;
     // The host tessellator's LS passes the recorded draws ran: their compute
     // pipelines too, or a draw builds them on the command processor.
-    if (ok) ls_pass_prebuild(r);
+    if (ok && !(r.s.tess_native && !tess_native_async())) ls_pass_prebuild(r);  // a native hull pipeline's draws take no LS pass
     // Relinked here, with its first draw's specialization, so the draw takes
     // the optimized pipeline at once.
     if (ok && pl->library && pl->relink_pending && r.relink && g_library_relink) {
@@ -25591,10 +25603,11 @@ static bool draw_impl(const GpuDraw& d) {
     // built here: until it is, the draw has no other way to be drawn native.
     const bool tess_native = t_tess && t_tess->native;
     if (tess_native) {
-        // Built by a worker, its lifts and its compile off the command
-        // processor; until then the draw goes through the LS pass.
+        // Built here, in order (tess_native_async): the draw waits for it once. With BBHOST_TESS_NATIVE_ASYNC=1 a
+        // worker builds it, its lifts and its compile off the command processor, and until then the draw goes
+        // through the LS pass. A worker's build already under way (a recipe's at the start) is left to finish so.
         GfxPipeline* const built = gfx_lookup(key);
-        if (!built && g_async_pipelines && !g_dump_spirv) {
+        if (!built && tess_native_async() && g_async_pipelines && !g_dump_spirv) {
             queue_native_pipeline(key, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes, ps_sampler_modes,
                                   vertex_plan);
             return tess_native_wait();

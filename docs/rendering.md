@@ -374,7 +374,16 @@ the lift of that translation, which reads what the translation binds from the
 same buffers and walks what it walks (`BBHOST_LIFT_CS_BUFFERS=0`: a lifted
 shader walks). `tools/lift_verify.py --stage cs --lean` replays dispatch
 captures in that form, both the translation and its lift against the walking
-translation, with their buffers bound from the captured pages.
+translation, with their buffers bound from the captured pages. The walking
+variant - for a dispatch one of whose buffers does not bind, or a capture -
+is built at the first dispatch that needs it where the program has the other
+one (`BBHOST_CS_WALKING_EAGER=1`: with the program, as to v0.2.40): none needs
+it at defaults, and a cold start built two pipelines a program. A game hull
+draw's native pipeline is built in order at the draw that first meets it, a
+wait there once, rather than on a worker while its draws went through the
+LS pass, whose translations walk the page table (`BBHOST_TESS_NATIVE_ASYNC=1`:
+on a worker, as to v0.2.40); the LS passes a recipe recorded for such a draw
+are no longer built at the start.
 
 **Textures and memory.** The game's memory is shared with the GPU, as on the
 PS4: its GPU-visible parts (about 5 GB) are imported into Vulkan, because
