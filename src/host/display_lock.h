@@ -163,18 +163,25 @@ public:
     static constexpr int kQuick = 8;                        // the frames measured after one presented too late
     static constexpr std::int64_t kQuickMostNs = 50000000;  // the most that asks for (a frame at 20 fps)
     // The margin the compositor's late frames add to the target: a frame it
-    // showed after its slot had a lead shorter than its own GPU work after the
-    // present (the Nightmare of Mensis at 30, every place at 45 on the Deck:
-    // late at 10-14 ms of lead), so each adds kLateStepNs, up to kMarginMostNs;
-    // a window of kEvery frames with none late gives back kMarginBackNs.
+    // showed after its slot, presented with the target's lead or more, had a
+    // lead shorter than its own GPU work after the present (the Nightmare of
+    // Mensis at 30, every place at 45 on the Deck: late at 10-14 ms of lead),
+    // so each adds kLateStepNs, up to kMarginMostNs; a window of kEvery frames
+    // with none late gives back kMarginBackNs, and it starts again when a
+    // loading screen goes. (Counting every late frame, the first load's 27 put
+    // the margin at its cap and play gave back 1 ms in 10 s.)
     static constexpr std::int64_t kLateStepNs = 2000000;
     static constexpr std::int64_t kMarginBackNs = 250000;
-    static constexpr std::int64_t kMarginMostNs = 25000000;
+    static constexpr std::int64_t kMarginMostNs = 20000000;
 
     explicit LeadSteer(std::int64_t target_ns = 5000000) : target_(target_ns) {}
     // The lead the steer holds the frames' low quantile at: the target and the late frames' margin.
     std::int64_t target() const { return target_ + margin_; }
     std::int64_t margin() const { return margin_; }
+    void clear_margin() {
+        margin_ = 0;
+        late_seen_ = false;
+    }
     // `n` frames the compositor showed after their slots.
     void late(int n) {
         if (n <= 0 || DISPLAY_LOCK_MUTANT(7)) return;

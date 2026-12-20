@@ -7,6 +7,7 @@
 #include "core/config.h"
 
 #include "engine/frame_rate.h"
+#include "engine/loading.h"
 #include "host/display_lock.h"
 #include "host/present_target.h"
 #include "engine/graphics_patch.h"
@@ -446,6 +447,7 @@ struct DisplayLockState {
     struct Sent {
         std::uint32_t id;
         std::int64_t slot;
+        bool full_lead = false;  // presented with the steer's target lead or more (a late one then counts toward the margin)
     };
     std::deque<Sent> sent;          // presents with a slot, waiting for the time they were shown
     std::uint32_t next_id = 1;      // the presents' ids (VkPresentTimeGOOGLE)
@@ -455,6 +457,7 @@ struct DisplayLockState {
     int n = 0;                      // refreshes a frame while frames go to slots, 0 while not
     std::uint64_t on_slot = 0, late = 0, moved = 0, slotted = 0, timed = 0;
     std::uint64_t late_presents = 0;  // presented too late for their slots (the slots went on from them)
+    bool loading = false;             // a loading screen was up at the last read of the shown times
     std::chrono::steady_clock::time_point logged{};
     std::string state;              // what the last line said (a change is said at once)
 };
@@ -511,6 +514,10 @@ int display_lock_refreshes() {
 // grid, each slotted frame on its slot or late.
 void display_lock_read_times() {
     if (!g_vk.display_timing || !g_dlock_wanted || !g_dl.cycle) return;
+    // A loading screen's late frames are the load's: the margin starts again in play.
+    const bool loading = loading_screen_up();
+    if (g_dl.loading && !loading) g_dl.steer.clear_margin();
+    g_dl.loading = loading;
     std::uint32_t count = 0;
     if (g_vk.past_timing(g_vk.device, g_vk.swapchain, &count, nullptr) != VK_SUCCESS || !count) return;
     VkPastPresentationTimingGOOGLE t[32];
@@ -526,8 +533,12 @@ void display_lock_read_times() {
         if (!g_dl.sent.empty() && g_dl.sent.front().id == t[i].presentID) {
             switch (g_dl.chooser.shown(t[i].presentID, g_dl.sent.front().slot, actual)) {
                 case present_target::Shown::kOnSlot: ++g_dl.on_slot; break;
-                case present_target::Shown::kLate: ++g_dl.late, g_dl.steer.late(1); break;
-                case present_target::Shown::kMoved: ++g_dl.late, ++g_dl.moved, g_dl.steer.late(1); break;
+                // Only a frame that had the target's lead, out of a loading screen, counts toward the margin: one
+                // presented late (behind a held-up present) came late for that, and a load's frames for the load.
+                case present_target::Shown::kLate: ++g_dl.late, g_dl.steer.late(g_dl.sent.front().full_lead && !loading ? 1 : 0); break;
+                case present_target::Shown::kMoved:
+                    ++g_dl.late, ++g_dl.moved, g_dl.steer.late(g_dl.sent.front().full_lead && !loading ? 1 : 0);
+                    break;
             }
             g_dl.sent.pop_front();
         }
@@ -2193,7 +2204,7 @@ bool vk_present() {
             const std::int64_t now = dl_now_ns();
             const std::int64_t slot = g_dl.chooser.choose(dl_time.presentID, now, dl_n);
             dl_time.desiredPresentTime = static_cast<std::uint64_t>(g_dl.chooser.desired(slot));
-            g_dl.sent.push_back({dl_time.presentID, slot});
+            g_dl.sent.push_back({dl_time.presentID, slot, slot - now >= g_dl.steer.target() - 1000000});
             if (g_dl.sent.size() > 64) g_dl.sent.pop_front();
             ++g_dl.slotted;
             if (g_dl.chooser.late_present()) {

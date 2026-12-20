@@ -109,6 +109,7 @@ Result run(const Case& c) {
     struct Pending {
         std::uint32_t id;
         std::int64_t slot;
+        bool full_lead;  // presented with the steer's target lead or more (window.cpp's Sent::full_lead)
     };
     std::deque<Pending> sent;
     std::vector<std::int64_t> shown;
@@ -163,7 +164,7 @@ Result run(const Case& c) {
             if (!sent.empty() && sent.front().id == pid) {
                 if (chooser.shown(pid, sent.front().slot, t) != present_target::Shown::kOnSlot) {
                     r.late += 1;
-                    if (c.lock) steer.late(1);
+                    if (c.lock) steer.late(sent.front().full_lead ? 1 : 0);
                 }
                 sent.pop_front();
             }
@@ -175,7 +176,7 @@ Result run(const Case& c) {
             if (n && chooser.has_grid()) {
                 const std::int64_t slot = chooser.choose(id, present_ns, n);
                 desired = chooser.desired(slot);
-                sent.push_back({id, slot});
+                sent.push_back({id, slot, slot - present_ns >= steer.target() - 1000000});
                 if (chooser.late_present()) {
                     steer.quick();
                 } else if (steer.add(slot - present_ns)) {
@@ -264,6 +265,9 @@ void checks() {
         check(r.lead_mean_ms <= calm.lead_mean_ms + 10.0,
               "the frames' lead back soon after a held-up present at " + std::to_string(cap) + " (" + std::to_string(r.lead_mean_ms) + " ms)");
         check(r.ticks_max_jump_us <= display_lock::LeadSteer::kSlewNs / 1e3 + 0.5, "the ticks move at most kSlewNs at once (held-up presents)");
+        // Frames late behind a held-up present had no full lead: they add no margin (counted, the Deck's first load put
+        // the margin at its cap).
+        check(r.margin_ms <= 2.0, "no margin from held-up presents at " + std::to_string(cap) + " (" + std::to_string(r.margin_ms) + " ms)");
     }
     // A GPU-bound place: each frame ready 6-14 ms after its present (the Deck's Nightmare of Mensis at 30, every
     // place at 45: late at 10-14 ms of lead). The late frames' margin grows until they are rare, and no band; and
@@ -284,10 +288,12 @@ void checks() {
                         "tail 0-3 ms: off-slot %.2f/min, margin %.2f ms, lead mean %.2f ms\n",
                         cap, r.off_min, r.bands_min, r.late, r.margin_ms, r.lead_mean_ms, rl.off_min, rl.margin_ms, rl.lead_mean_ms);
         // Each late frame is two uneven intervals (a long one and the next frame back on its slot); the margin settles
-        // where one comes about every eight windows (2 ms up a late frame, 0.25 ms back a window without), and its first
-        // seconds' late frames can make a band.
-        check(r.off_min <= 12.0 && r.bands_min <= 2.0, "late frames rare where the GPU work outlasts the present at " + std::to_string(cap) + " (" +
-                                                         std::to_string(r.off_min) + "/min)");
+        // where one comes about every eight windows (kLateStepNs up a late frame, kMarginBackNs back a window without):
+        // at most twice that, and its first seconds' late frames can make a band.
+        const double windows_min = 60.0 * cap / display_lock::LeadSteer::kEvery;
+        const double settled = 2.0 * windows_min * display_lock::LeadSteer::kMarginBackNs / display_lock::LeadSteer::kLateStepNs;
+        check(r.off_min <= 2.0 * settled && r.bands_min <= 2.0, "late frames rare where the GPU work outlasts the present at " +
+                                                                  std::to_string(cap) + " (" + std::to_string(r.off_min) + "/min)");
         check(rl.off_min <= 6.0 && rl.margin_ms <= 4.0 && rl.lead_mean_ms <= 9.0,
               "little margin where the tail is short at " + std::to_string(cap) + " (" + std::to_string(rl.margin_ms) + " ms)");
     }
