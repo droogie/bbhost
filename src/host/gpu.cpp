@@ -3420,6 +3420,16 @@ std::vector<RingCheck> g_ring_checks[kSlots];
 DevBuffer g_ring_readback[kSlots];
 constexpr std::uint64_t kRingReadbackBytes = 1ull << 20, kRingCheckMost = 256ull << 10;
 std::uint64_t g_rs_spans = 0, g_rs_checked = 0, g_rs_checked_bytes = 0, g_rs_differ = 0;
+// BBHOST_RINGS_STAGED_TIME=1 (a diagnostic): the copies' time on the GPU where they run in a command buffer of their
+// own - a timestamp before them (the previous submission's work done: its last barrier holds it) and one after them,
+// read when the slot retires.
+const bool g_rs_time = [] {
+    const char* e = std::getenv("BBHOST_RINGS_STAGED_TIME");
+    return e && e[0] == '1';
+}();
+VkQueryPool g_rs_qpool = VK_NULL_HANDLE;
+bool g_rs_timed[kSlots] = {};
+std::uint64_t g_rs_time_ns = 0, g_rs_time_n = 0, g_rs_time_most_ns = 0;
 // Every draw context made (render.cpp's CtxDraw): never freed, so the submission may read any. Past kMaxCtxs (never
 // expected: a context is a drawing thread's - a run's workers, the command processor) the spans of the ones past it
 // cannot be folded, and the two rings the contexts write go across whole at every submission instead.
@@ -3542,6 +3552,20 @@ VkCommandBuffer ring_cmd_begin_locked() {
     if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return VK_NULL_HANDLE;
     gpu_checkpoint_cmd(cmd, kGpuMarkSubmission, g.flushes * 4 + 3);
     busy_upload_begin_locked(g.slots[g.slot], cmd);  // the busy meter's span starts with the copies
+    g_rs_timed[g.slot] = false;
+    if (g_rs_time) {
+        if (!g_rs_qpool) {
+            VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qci.queryCount = 2 * kSlots;
+            if (vkCreateQueryPool(g.device, &qci, nullptr, &g_rs_qpool) != VK_SUCCESS) g_rs_qpool = VK_NULL_HANDLE;
+        }
+        if (g_rs_qpool) {
+            vkCmdResetQueryPool(cmd, g_rs_qpool, static_cast<std::uint32_t>(g.slot) * 2, 2);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_rs_qpool, static_cast<std::uint32_t>(g.slot) * 2);
+            g_rs_timed[g.slot] = true;
+        }
+    }
     return cmd;
 }
 }  // namespace
@@ -3621,10 +3645,13 @@ VkCommandBuffer staged_rings_submit_locked() {
             if (g_staged[id].on.load(std::memory_order_relaxed)) g_staged[id].spans.add(0, g_staged[id].size);
         }
     }
+    // (Only a run's parts and the command processor's own draws write a context's spans, and a run has joined before its
+    // recording is submitted; a pool thread's context - its draws copy into the pool's arena - is never written here, so
+    // one with no spans is not touched.)
     const int nctx = std::min(g_nctx.load(std::memory_order_acquire), kMaxCtxs);
     for (int k = 0; k < nctx; ++k) {
         DrawCtx* const c = g_ctxs[k].load(std::memory_order_acquire);
-        if (!c) continue;
+        if (!c || (c->cb_spans.empty() && c->snap_spans.empty())) continue;
         if (c->flushes == g.flushes) {
             g_staged[kStagedCb].spans.append(c->cb_spans);
             g_staged[kStagedSnap].spans.append(c->snap_spans);
@@ -3700,6 +3727,7 @@ VkCommandBuffer staged_rings_submit_locked() {
     if (joined) ++g_rs_uploads;
     if (!own) return VK_NULL_HANDLE;  // the uploads' last barrier orders them before every read (shadow_end_uploads_locked)
     ++g_rs_own;
+    if (g_rs_timed[g.slot]) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_rs_qpool, static_cast<std::uint32_t>(g.slot) * 2 + 1);
     // Every read after them - vertex input, any stage's loads of a binding, a copy - sees what they wrote.
     const VkMemoryBarrier mb = shadow_copy_order::end_barrier();
     vkCmdPipelineBarrier(cmd, shadow_copy_order::kEndSrc, shadow_copy_order::kEndDst, 0, 1, &mb, 0, nullptr, 0, nullptr);
@@ -3709,6 +3737,18 @@ VkCommandBuffer staged_rings_submit_locked() {
 
 void staged_rings_retired_locked(int slot) {
     if (slot < 0 || slot >= kSlots) return;
+    if (g_rs_timed[slot]) {
+        g_rs_timed[slot] = false;
+        std::uint64_t ts[2] = {};
+        if (vkGetQueryPoolResults(g.device, g_rs_qpool, static_cast<std::uint32_t>(slot) * 2, 2, sizeof(ts), ts, 8, VK_QUERY_RESULT_64_BIT) ==
+                VK_SUCCESS &&
+            ts[1] >= ts[0]) {
+            const std::uint64_t ns = static_cast<std::uint64_t>(static_cast<double>(ts[1] - ts[0]) * g.timestamp_period_ns);
+            g_rs_time_ns += ns;
+            ++g_rs_time_n;
+            g_rs_time_most_ns = std::max(g_rs_time_most_ns, ns);
+        }
+    }
     std::vector<RingCheck>& checks = g_ring_checks[slot];
     if (checks.empty()) return;
     const auto* rb = static_cast<const std::uint8_t*>(g_ring_readback[slot].map);
@@ -3757,6 +3797,14 @@ std::string staged_rings_report() {
                   static_cast<ull>(g_staged[0].clamped + g_staged[1].clamped + g_staged[2].clamped + g_staged[3].clamped),
                   static_cast<ull>(g_rs_no_cmd));
     std::string out = b;
+    if (g_rs_time_n) {
+        std::snprintf(b, sizeof(b), "; their own command buffers' copies on the GPU %.1f us on average (%llu timed, the longest %.1f us), %.1f us a flip",
+                      static_cast<double>(g_rs_time_ns) / 1000.0 / static_cast<double>(g_rs_time_n), static_cast<ull>(g_rs_time_n),
+                      static_cast<double>(g_rs_time_most_ns) / 1000.0,
+                      static_cast<double>(g_rs_time_ns) / 1000.0 / static_cast<double>(g_rs_time_n) *
+                          (static_cast<double>(g_rs_own) / static_cast<double>(flips)));
+        out += b;
+    }
     if (rings_placement() == staged_rings::Placement::kStagedCompare) {
         std::snprintf(b, sizeof(b), "; compare: %llu spans read back (%llu MiB), %llu differing", static_cast<ull>(g_rs_checked),
                       static_cast<ull>(g_rs_checked_bytes >> 20), static_cast<ull>(g_rs_differ));
