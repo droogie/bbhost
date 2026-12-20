@@ -87,80 +87,13 @@ constexpr std::uint32_t kSetContextReg = 0x69;
 constexpr std::uint32_t kSetShReg = 0x76;
 constexpr std::uint32_t kSetUconfigReg = 0x79;
 
-// Register file as the command processor sees it: SH registers (0x2C00
-// base, per-stage shader state), context registers (0xA000 base) and
-// user-config registers (0xC000 base). One copy per CP thread.
-struct CpRegs {
-    std::uint32_t sh[0x400];
-    std::uint32_t ctx[0x1000];
-    std::uint32_t uconfig[0x400];
-};
-thread_local CpRegs t_regs;
+// No register file: the lists carry no register packet and no draw or dispatch packet runs, so nothing would write
+// one or read it. What still takes register-file pointers - a draw's (GpuDraw: zeros, `registers` false, as the pool's
+// commits pass them), a token's take, a fill's clears - is given these zeros.
+const std::uint32_t kNoRegisters[0x1000] = {};
 
 std::atomic<std::uint64_t> g_dispatches{0}, g_dispatch_failed{0}, g_draws{0};
-const bool g_trace_draws = [] {
-    const char* e = std::getenv("BBHOST_TRACE_DRAWS");
-    return e && e[0] == '1';
-}();
-// With every draw a token, the CP neither keeps the context and
-// user-config register files nor draws from draw packets, unless a shadow or
-// packet-path mode needs them (hle_gx_shadow_wanted) or the switches keep them.
-// SH registers are still kept: the compute dispatches read them.
-bool cp_registers() {
-    static const bool v = [] {
-        const char* e = std::getenv("BBHOST_CP_REGISTER_FILE");
-        return (e && e[0] == '1') || hle_gx_shadow_wanted();
-    }();
-    return v;
-}
-bool cp_draw_packets() {
-    static const bool v = [] {
-        const char* e = std::getenv("BBHOST_CP_DRAW_PACKETS");
-        return (e && e[0] == '1') || hle_gx_shadow_wanted();
-    }();
-    return v;
-}
-// Dispatch packets run from the compute registers. With dispatch tokens
-// (hle_gx_dispatch_native) a dispatch the hooks took writes no packet, so a
-// packet that still arrives is one they left (gx-dispatch's fallbacks by
-// reason) and runs as before. BBHOST_CP_DISPATCH_PACKETS=0 drops them
-// instead, and the command processor keeps no compute registers (checks).
-bool cp_dispatch_packets() {
-    static const bool v = [] {
-        const char* e = std::getenv("BBHOST_CP_DISPATCH_PACKETS");
-        return !(e && e[0] == '0');
-    }();
-    return v;
-}
-std::atomic<std::uint64_t> g_dispatch_packets_dropped[2] = {};
-// Dispatch packets run from the register file while dispatches come from
-// their tokens: the fallbacks, direct and indirect.
-std::atomic<std::uint64_t> g_dispatch_fallbacks[2] = {};
-enum DroppedDraw { kDropIndex2, kDropAuto, kDropOffset2, kDropIndirect, kDropIndexIndirect, kDroppedDraws };
-const char* const kDroppedDrawName[kDroppedDraws] = {"DRAW_INDEX_2", "DRAW_INDEX_AUTO", "DRAW_INDEX_OFFSET_2", "DRAW_INDIRECT",
-                                                     "DRAW_INDEX_INDIRECT"};
-std::atomic<std::uint64_t> g_draw_packets_dropped[kDroppedDraws] = {};
-std::atomic<std::uint64_t> g_register_dwords_skipped{0};
-bool drop_draw_packet(DroppedDraw kind, std::uint32_t count) {
-    if (cp_draw_packets()) return false;
-    if (g_draw_packets_dropped[kind].fetch_add(1, std::memory_order_relaxed) < 4) {
-        host_log("cp: %s of %u at flip %llu not drawn: every draw is a token and the register file is not kept "
-                 "(BBHOST_CP_DRAW_PACKETS=1 draws it)", kDroppedDrawName[kind], count, static_cast<unsigned long long>(hle_video_flip_count()));
-    }
-    return true;
-}
-thread_local std::uint64_t t_cb_lo = 0, t_cb_hi = 0;  // the command buffer the walker is in (see defer_if_in_command_buffer)
-thread_local GpuDispatchWriters t_cs_writers;  // checks: per compute user-data slot, the packet that last wrote it
-thread_local std::uint64_t t_index_base = 0;
-thread_local std::uint32_t t_index_size = 0;
-thread_local std::uint32_t t_index_type = 0;
-thread_local std::uint32_t t_num_instances = 1;
-// SET_BASE's DrawIndexIndirPatchTable: where the indirect draw and dispatch
-// arguments live. The CP reads the counts from there instead of the packet.
-thread_local std::uint64_t t_indirect_base = 0;
-// The packet being executed (header address, opcode), for BBHOST_GX_TRACE.
-thread_local std::uint64_t t_packet_va = 0;
-thread_local std::uint32_t t_packet_op = 0;
+thread_local std::uint64_t t_cb_lo = 0, t_cb_hi = 0;  // the packets the command processor is in (see defer_if_in_command_buffer)
 thread_local const std::uint32_t* t_next_packet = nullptr;  // the packet after the one being executed
 
 std::atomic<std::uint64_t> g_draw_failed{0};
@@ -251,14 +184,6 @@ void cp_wait_for_label() {
     g_cp_writes_wait_us.fetch_add(static_cast<std::uint64_t>(
                                       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
                                   std::memory_order_relaxed);
-}
-
-// Hands a draw to the renderer; BBHOST_TRACE_DRAWS=1 also prints the state.
-void indirect_log(const char* kind, std::uint64_t args, const std::uint32_t* a, int count) {
-    static std::atomic<int> logs{0};
-    if (logs.fetch_add(1) >= 8) return;
-    host_log("gnm exec: %s args at 0x%llx: %u %u %u %u %u", kind, static_cast<unsigned long long>(args), a[0], a[1],
-             count > 2 ? a[2] : 0u, count > 3 ? a[3] : 0u, count > 4 ? a[4] : 0u);
 }
 
 void bind_gds_counters(GpuDispatch& d);
@@ -377,68 +302,6 @@ void log_wait_context(const std::uint32_t* b, std::size_t n, int depth, std::uin
     host_log("  labels landed in the range, of the last %u: %d%s", label_landing::kRecent, found, line.c_str());
 }
 
-void run_dispatch(const char* kind, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint64_t indirect_va = 0) {
-    GpuDispatch d;
-    const std::uint32_t* sh = t_regs.sh;
-    d.code_va = (static_cast<std::uint64_t>(sh[0x20D] & 0xff) << 40) | (static_cast<std::uint64_t>(sh[0x20C]) << 8);
-    d.rsrc1 = sh[0x212];
-    d.rsrc2 = sh[0x213];
-    d.threads[0] = sh[0x207];
-    d.threads[1] = sh[0x208];
-    d.threads[2] = sh[0x209];
-    std::memcpy(d.user_data, &sh[0x240], sizeof(d.user_data));
-    d.dim[0] = x;
-    d.dim[1] = y;
-    d.dim[2] = z;
-    d.indirect_va = indirect_va;
-    note_gpu_args(indirect_va, 12);
-    d.depth_clear = t_regs.ctx[0x0B];
-    d.stencil_clear = t_regs.ctx[0x0A];
-    // A dispatch token in shadow mode: this packet is the dispatch it
-    // described. Compared once the dispatch has run, whose pipeline says which
-    // user data the program reads (0xffff: not known - not run).
-    struct ShadowCheck {
-        const GpuDispatch* d = nullptr;
-        std::uint32_t reads = 0xffff;
-        ~ShadowCheck() {
-            if (d) hle_gx_dispatch_check(*d, &t_cs_writers, reads);
-        }
-    } shadow;
-    if (hle_gx_dispatch_pending()) {
-        t_cs_writers.dispatch_packet = t_packet_va;
-        t_cs_writers.dispatch_buffer = t_cb_lo;
-        d.want_user_reads = true;
-        shadow.d = &d;
-    }
-    if (!cp_dispatch_packets()) {
-        if (g_dispatch_packets_dropped[indirect_va ? 1 : 0].fetch_add(1, std::memory_order_relaxed) < 4) {
-            host_log("cp: %s %ux%ux%u at flip %llu not run: BBHOST_CP_DISPATCH_PACKETS=0 drops the dispatch packets", kind, x, y, z,
-                     static_cast<unsigned long long>(hle_video_flip_count()));
-        }
-        return;
-    }
-    if (hle_gx_dispatch_native() && g_dispatch_fallbacks[indirect_va ? 1 : 0].fetch_add(1, std::memory_order_relaxed) < 4) {
-        host_log("cp: %s %ux%ux%u of program 0x%llx at flip %llu runs from its packet and the register file: no token was made for it "
-                 "(gx-dispatch: fallbacks by reason)",
-                 kind, x, y, z, static_cast<unsigned long long>(d.code_va), static_cast<unsigned long long>(hle_video_flip_count()));
-    }
-    g_dispatches.fetch_add(1);
-    hle_gx_trace_dispatch(t_packet_op, t_packet_va, x, sh[0x20C]);
-    if ((!x || !y || !z) && !indirect_va) return;
-    if (!d.threads[0]) return;
-    bind_gds_counters(d);
-    const bool ran = host_gpu_dispatch(d);
-    if (shadow.d) shadow.reads = host_gpu_dispatch_user_reads();
-    if (!ran) {
-        g_dispatch_failed.fetch_add(1);
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 6) {
-            host_log("HLE fake: %s %ux%ux%u of shader 0x%llx (threads %ux%ux%u) skipped", kind, x, y, z,
-                     static_cast<unsigned long long>(d.code_va), d.threads[0], d.threads[1], d.threads[2]);
-        }
-    }
-}
-
 // BBHOST_GX_NATIVE=2: a draw its GX method left as a token.
 // Inputs, objects and geometry come from the call; the register file only
 // supplies what the draw's own packets never write.
@@ -452,10 +315,8 @@ void native_draw(const GpuDrawInputs* in, const char* kind) {
     d.gx_objects = o;
     d.gx_token = true;
     d.gx_token_kind = kind;
-    d.registers = cp_registers();
-    d.sh = t_regs.sh;
-    d.ctx = t_regs.ctx;
-    d.uconfig = t_regs.uconfig;
+    d.registers = false;
+    d.sh = d.ctx = d.uconfig = kNoRegisters;
     d.index_count = o->count;
     d.instance_count = o->instances ? o->instances : 1;
     d.index_va = o->indexed && o->index_known ? o->index_va : 0;
@@ -515,101 +376,16 @@ bool yebis_token_draw(std::uint64_t id) {
     d.gx_partial = !yin->complete;
     d.gx_token = true;
     d.gx_token_kind = "yebis";
-    d.registers = cp_registers();
-    d.sh = t_regs.sh;
-    d.ctx = t_regs.ctx;
-    d.uconfig = t_regs.uconfig;
+    d.registers = false;
+    d.sh = d.ctx = d.uconfig = kNoRegisters;
     d.index_count = yd.index_count;
     d.instance_count = 1;
     d.index_va = yd.index_va;
-    d.index_type = yd.state_built ? yd.index_type : (t_index_type & 1);
-    if (yd.state_built && !yin->complete && cp_registers()) {
-        hle_gx_wrapper_compare(*yin, yd.index_count, yd.index_va, d.index_type, 1, t_regs.uconfig[0x242], t_regs.sh, t_regs.ctx);
-    }
+    d.index_type = yd.state_built ? yd.index_type : 0;
     if (!host_gpu_draw(d)) g_draw_failed.fetch_add(1);
     return true;
 }
 
-void trace_draw(const char* kind, std::uint32_t count, std::uint64_t index_va, std::uint32_t instances = 0,
-                std::uint64_t indirect_va = 0) {
-    const std::uint64_t n = g_draws.fetch_add(1);
-    // BBHOST_TRACE_DRAWKIND=1: the draw opcode, count and index base for the
-    // first draws (tells DRAW_INDEX_2 from DRAW_INDEX_AUTO for a given draw).
-    static const bool trace_kind = [] {
-        const char* e = std::getenv("BBHOST_TRACE_DRAWKIND");
-        return e && e[0] == '1';
-    }();
-    if (trace_kind) {
-        static std::atomic<int> klogs{0};
-        // Only the indexed draws (AUTO draws are fine); dump their first indices.
-        // Gate to the menu frame (flip >= 600) so we sample the title, not boot.
-        if (index_va && hle_video_flip_count() >= 600 && (klogs.load(std::memory_order_relaxed) < 1500 && klogs.fetch_add(1) < 1500)) {
-            const std::uint16_t* p16 = hle_kernel_va_mapped(index_va, 24) ? reinterpret_cast<const std::uint16_t*>(static_cast<std::uintptr_t>(index_va)) : nullptr;
-            host_log("drawkind #%llu %s count=%u index_va=0x%llx itype=%u idx:%u %u %u %u %u %u %u %u %u", static_cast<unsigned long long>(n), kind, count,
-                     static_cast<unsigned long long>(index_va), t_index_type, p16 ? p16[0] : 0, p16 ? p16[1] : 0, p16 ? p16[2] : 0,
-                     p16 ? p16[3] : 0, p16 ? p16[4] : 0, p16 ? p16[5] : 0, p16 ? p16[6] : 0, p16 ? p16[7] : 0, p16 ? p16[8] : 0);
-        }
-    }
-    bool gx_render = false;
-    const GpuDrawInputs* gx = hle_gx_trace_draw(t_packet_op, t_packet_va, count, instances ? instances : t_num_instances,
-                                                t_index_base, t_index_type, t_regs.uconfig[0x242], t_regs.sh, t_regs.ctx,
-                                                &gx_render);
-    // A Scaleform draw token in shadow mode: the packet after it is the draw
-    // the token described; compare the two.
-    if (hle_gx_scaleform_pending()) {
-        hle_gx_scaleform_check(count, index_va, t_index_type & 1, instances ? instances : t_num_instances, t_regs.uconfig[0x242],
-                               t_regs.sh, t_regs.ctx);
-    }
-    if (count || indirect_va) {
-        GpuDraw d;
-        d.gx = gx;
-        d.gx_render = gx && gx_render;
-        d.gx_compare = gx != nullptr && !d.gx_render;  // compare mode only
-        d.gx_objects = hle_gx_trace_objects();
-        d.registers = cp_registers();
-        d.sh = t_regs.sh;
-        d.ctx = t_regs.ctx;
-        d.uconfig = t_regs.uconfig;
-        d.index_count = count;
-        d.instance_count = instances ? instances : (t_num_instances ? t_num_instances : 1);
-        d.index_va = index_va;
-        d.index_type = t_index_type & 1;
-        d.indirect_va = indirect_va;
-        note_gpu_args(indirect_va, 20);
-        // Rendering from GX takes the geometry from the call;
-        // an index buffer the call cannot place keeps the packet's address.
-        const GxDrawObjects* o = d.gx_render ? d.gx_objects : nullptr;
-        if (o && o->geometry && !indirect_va && o->indexed == (index_va != 0)) {
-            d.index_count = o->count;
-            d.instance_count = o->instances;
-            if (o->indexed && o->index_known) {
-                d.index_va = o->index_va;
-                d.index_type = o->index_type;
-            }
-        }
-        if (!host_gpu_draw(d)) g_draw_failed.fetch_add(1);
-    }
-    if (!g_trace_draws || n >= 400) return;
-    const std::uint32_t* sh = t_regs.sh;
-    const std::uint32_t* cx = t_regs.ctx;
-    const std::uint64_t vs = (static_cast<std::uint64_t>(sh[0x49] & 0xff) << 40) | (static_cast<std::uint64_t>(sh[0x48]) << 8);
-    const std::uint64_t ps = (static_cast<std::uint64_t>(sh[0x09] & 0xff) << 40) | (static_cast<std::uint64_t>(sh[0x08]) << 8);
-    host_log("draw #%llu %s count=%u idx=0x%llx type=%u inst=%u prim=%u vs=0x%llx rsrc=%08x/%08x ps=0x%llx rsrc=%08x/%08x",
-             static_cast<unsigned long long>(n), kind, count, static_cast<unsigned long long>(index_va), t_index_type,
-             t_num_instances, t_regs.uconfig[0x242], static_cast<unsigned long long>(vs), sh[0x4a], sh[0x4b],
-             static_cast<unsigned long long>(ps), sh[0x0a], sh[0x0b]);
-    // Render targets: CB_COLORn_* at 0xA318 + n*0x0F: BASE, PITCH, SLICE, VIEW, INFO, ATTRIB, ...
-    for (int t = 0; t < 8; ++t) {
-        const std::uint32_t* c = cx + 0x318 + t * 0x0F;
-        if (!c[0]) continue;
-        host_log("  mrt%d base=%08x pitch=%08x slice=%08x view=%08x info=%08x attrib=%08x", t, c[0], c[1], c[2], c[3], c[4], c[5]);
-    }
-    host_log("  db z_info=%08x stencil_info=%08x z_read=%08x depth_ctl=%08x depth_size=%08x depth_view=%08x render_ctl=%08x",
-             cx[0x10], cx[0x11], cx[0x12], cx[0x200], cx[0x0], cx[0x2], cx[0x0]);
-    host_log("  cb target_mask=%08x shader_mask=%08x blend0=%08x color_ctl=%08x; pa su_sc_mode=%08x cl_clip=%08x vport=%08x/%08x scissor=%08x/%08x; spi ps_in_ctl=%08x vs_out_cfg=%08x ps_input_ena=%08x",
-             cx[0x8E], cx[0x8F], cx[0x1E0], cx[0x202], cx[0x205], cx[0x204], cx[0x10F], cx[0x110], cx[0x0C], cx[0x0D],
-             cx[0x1B6], cx[0x1B1], cx[0x1B3]);
-}
 
 
 std::atomic<std::uint64_t> g_exec_packets{0};
@@ -618,9 +394,6 @@ const bool g_trace = [] {
     const char* e = std::getenv("BBHOST_TRACE_GNM");
     return e && e[0] == '1';
 }();
-// The YEBIS draw a token said was coming, until its DRAW_INDEX_2 is walked.
-thread_local bool t_yebis_pending = false;
-thread_local GxYebisDraw t_yebis_want{};
 std::atomic<std::uint64_t> g_op_hist[256];
 // BBHOST_GX_COST: nanoseconds per opcode. exec is the largest command-processor
 // bucket (3.9 ms a flip) and the ring is 61% register writes, so the question
@@ -1828,7 +1601,7 @@ void segment_give_back(std::uint64_t id) {
     const bool timed = (++t_seg_skip_seq & 15) == 0;
     const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool ok = hle_gx_native_skip(id);
-    if (!ok && hle_gx_native_token(id, t_regs.sh, t_regs.ctx)) hle_gx_native_release();
+    if (!ok && hle_gx_native_token(id, kNoRegisters, kNoRegisters)) hle_gx_native_release();
     g_draws.fetch_add(1);
     host_gpu_segment_skipped(
         timed ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()) + 1 : 0, !ok);
@@ -1953,10 +1726,8 @@ std::uint32_t run_following(const std::uint32_t* p, const GpuDrawInputs& first, 
                     d.gx_objects = o;
                     d.gx_token = true;
                     d.gx_token_kind = "native";
-                    d.registers = cp_registers();
-                    d.sh = t_regs.sh;
-                    d.ctx = t_regs.ctx;
-                    d.uconfig = t_regs.uconfig;
+                    d.registers = false;
+                    d.sh = d.ctx = d.uconfig = kNoRegisters;
                     d.index_count = o->count;
                     d.instance_count = o->instances ? o->instances : 1;
                     d.index_va = o->indexed && o->index_known ? o->index_va : 0;
@@ -2010,8 +1781,6 @@ void run_commit_after(const std::uint32_t* p, const GpuDrawInputs& first) {
 }
 
 void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int depth) {
-    t_packet_va = reinterpret_cast<std::uintptr_t>(b) - 4;
-    t_packet_op = op;
     t_next_packet = b + n;
     if (list_resolve::on()) note_list_packet(op, b, n);
     if (gxvk_lists::census()) gxvk_lists::cp_packet(list_split_of(op, b, n));
@@ -2410,151 +2179,19 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             }
             break;
         }
-        case kSetShReg:
-            // The SH registers stay while dispatch packets can run: a dispatch
-            // from its packet takes its program, thread counts and user data
-            // from them. With dispatch tokens those are only the fallbacks
-            // (gx-dispatch: fallbacks by reason). The graphics stages' are kept
-            // with them as they always were: the tessellation paths still read
-            // a few (render.cpp, d.sh) for a draw without records.
-            if (!cp_registers() && !cp_dispatch_packets()) {
-                g_register_dwords_skipped.fetch_add(n, std::memory_order_relaxed);
-                break;
-            }
-            if (n >= 2 && b[0] < 0x400) {
-                for (std::size_t k = 1; k < n && b[0] + k - 1 < 0x400; ++k) {
-                    t_regs.sh[b[0] + k - 1] = b[k];
-                    // Checks: which packet last wrote each compute user-data slot.
-                    const std::uint32_t slot = b[0] + static_cast<std::uint32_t>(k) - 1;
-                    if (slot >= 0x240 && slot < 0x250 && hle_gx_dispatch_shadow()) {
-                        const std::uint32_t i = slot - 0x240;
-                        t_cs_writers.header[i] = b[-1];
-                        t_cs_writers.marker[i] = t_packet_va >= 8 && hle_kernel_va_mapped(t_packet_va - 8, 8)
-                                                     ? reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(t_packet_va - 8))[1]
-                                                     : 0;
-                        t_cs_writers.packet[i] = t_packet_va;
-                        t_cs_writers.buffer[i] = t_cb_lo;
-                        t_cs_writers.ce[i] = false;  // (no constant engine runs)
-                    }
-                }
-            }
-            break;
-        case kSetContextReg:
-            if (!cp_registers()) {
-                g_register_dwords_skipped.fetch_add(n, std::memory_order_relaxed);
-                break;
-            }
-            if (n >= 2 && b[0] < 0x1000) {
-                for (std::size_t k = 1; k < n && b[0] + k - 1 < 0x1000; ++k) t_regs.ctx[b[0] + k - 1] = b[k];
-            }
-            break;
-        case kSetUconfigReg:
-            if (!cp_registers()) {
-                g_register_dwords_skipped.fetch_add(n, std::memory_order_relaxed);
-                break;
-            }
-            if (n >= 2 && b[0] < 0x400) {
-                for (std::size_t k = 1; k < n && b[0] + k - 1 < 0x400; ++k) t_regs.uconfig[b[0] + k - 1] = b[k];
-            }
-            break;
-        case kIndexType:
-            if (n >= 1) t_index_type = b[0];
-            break;
-        case kNumInstances:
-            if (n >= 1) t_num_instances = b[0];
-            break;
-        case kIndexBase:
-            if (n >= 2) t_index_base = gpu_va(b[0], b[1]);
-            break;
-        case kIndexBufferSize:
-            if (n >= 1) t_index_size = b[0];
-            break;
-        case kDrawIndex2:
-            // [0] max_size, [1] index_base_lo, [2] index_base_hi, [3] index_count, [4] draw_initiator
-            if (n >= 5) {
-                if (t_yebis_pending) {
-                    t_yebis_pending = false;
-                    hle_gx_yebis_drew(b[3], gpu_va(b[1], b[2]), t_yebis_want);
-                    hle_gx_yebis_check(t_regs.sh);
-                }
-                if (drop_draw_packet(kDropIndex2, b[3])) break;
-                trace_draw("DRAW_INDEX_2", b[3], gpu_va(b[1], b[2]));
-            }
-            break;
         case kDrawIndexAuto:
-            // [0] index_count, [1] draw_initiator
-            if (n >= 2 && !drop_draw_packet(kDropAuto, b[0])) trace_draw("DRAW_INDEX_AUTO", b[0], 0);
-            break;
+        case kDrawIndex2:
         case kDrawIndexOffset2:
-            // [0] max_size, [1] index_offset, [2] index_count, [3] draw_initiator
-            if (n >= 4) {
-                if (g_trace_draws) {
-                    static std::atomic<int> logs{0};
-                    if (logs.fetch_add(1) < 12) {
-                        const std::uint64_t base = t_index_base;
-                        const auto* p16 = reinterpret_cast<const std::uint16_t*>(static_cast<std::uintptr_t>(base));
-                        host_log("draw_index_offset_2: base=0x%llx size=%u offset=%u count=%u type=%u max=%u; u16 at base: %u %u %u %u %u %u %u %u %u %u %u %u",
-                                 static_cast<unsigned long long>(base), t_index_size, b[1], b[2], t_index_type, b[0],
-                                 p16[0], p16[1], p16[2], p16[3], p16[4], p16[5], p16[6], p16[7], p16[8], p16[9], p16[10], p16[11]);
-                    }
-                }
-                if (drop_draw_packet(kDropOffset2, b[2])) break;
-                trace_draw("DRAW_INDEX_OFFSET_2", b[2], t_index_base + static_cast<std::uint64_t>(b[1]) * ((t_index_type & 1) ? 4 : 2));
-            }
+        case kDrawIndirect:
+        case kDrawIndexIndirect:
+            // A draw packet: every GX draw is a token, and no register file is kept for a packet to draw from.
+            not_run_packet(op, b, n, "a draw packet");
             break;
-        case kDispatchDirect: {
-            // [0] dim_x, [1] dim_y, [2] dim_z, [3] dispatch_initiator
-            CpDispatchTimer timer(0);
-            if (n >= 3) run_dispatch("DISPATCH_DIRECT", b[0], b[1], b[2]);
+        case kDispatchDirect:
+        case kDispatchIndirect:
+            // A dispatch packet: dispatches are tokens (gx-dispatch: fallbacks by reason), and no register file is kept.
+            not_run_packet(op, b, n, "a dispatch packet");
             break;
-        }
-        case kSetBase:
-            // [0] base_index[3:0], [1] addr_lo, [2] addr_hi[15:0]. Index 1 is
-            // the indirect draw/dispatch argument table.
-            if (n >= 3) t_indirect_base = gpu_va(b[1], b[2]);
-            break;
-        case kDispatchIndirect: {
-            // [0] byte offset from the SET_BASE table, [1] dispatch_initiator.
-            // The dimensions come from memory: {x, y, z}.
-            CpDispatchTimer timer(0);
-            if (n < 1 || !t_indirect_base) break;
-            const std::uint64_t args = t_indirect_base + b[0];
-            if (!hle_kernel_va_mapped(args, 12)) break;
-            const auto* a = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(args));
-            indirect_log("DISPATCH_INDIRECT", args, a, 3);
-            run_dispatch("DISPATCH_INDIRECT", a[0], a[1], a[2], args);
-            break;
-        }
-        case kDrawIndirect: {
-            // [0] byte offset, [1] base_vtx SGPR, [2] start_inst SGPR, [3] initiator.
-            // Arguments in memory: {vertex_count, instances, start_vertex, start_instance}.
-            if (n < 4 || !t_indirect_base) break;
-            const std::uint64_t args = t_indirect_base + b[0];
-            if (!hle_kernel_va_mapped(args, 16)) break;
-            const auto* a = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(args));
-            indirect_log("DRAW_INDIRECT", args, a, 4);
-            if (drop_draw_packet(kDropIndirect, a[0])) break;
-            // The CP writes the two locations into the VS user data; a
-            // location of 0 means none (GX passes 0 for both).
-            if ((b[1] & 0xffff) && (b[1] & 0xffff) < 16) t_regs.sh[0x4C + (b[1] & 0xffff)] = a[2];
-            if ((b[2] & 0xffff) && (b[2] & 0xffff) < 16) t_regs.sh[0x4C + (b[2] & 0xffff)] = a[3];
-            trace_draw("DRAW_INDIRECT", a[0], 0, a[1], args);
-            break;
-        }
-        case kDrawIndexIndirect: {
-            // Arguments: {index_count, instances, start_index, base_vertex, start_instance}.
-            if (n < 4 || !t_indirect_base) break;
-            const std::uint64_t args = t_indirect_base + b[0];
-            if (!hle_kernel_va_mapped(args, 20)) break;
-            const auto* a = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(args));
-            indirect_log("DRAW_INDEX_INDIRECT", args, a, 5);
-            if (drop_draw_packet(kDropIndexIndirect, a[0])) break;
-            if ((b[1] & 0xffff) && (b[1] & 0xffff) < 16) t_regs.sh[0x4C + (b[1] & 0xffff)] = a[3];
-            if ((b[2] & 0xffff) && (b[2] & 0xffff) < 16) t_regs.sh[0x4C + (b[2] & 0xffff)] = a[4];
-            // firstIndex lives in the GPU args; bind the whole index buffer.
-            trace_draw("DRAW_INDEX_INDIRECT", a[0], t_index_base, a[1], args);
-            break;
-        }
         case kNop:
             note_token_shape(b, n);
             // A GX pipeline drain, as a barrier token: the wait it was.
@@ -2599,7 +2236,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 // Stage 4b.2: a spliced segment's member, or the first member of a segment spliced here.
                 if (gxvk_lists::segments() && fed && segment_token(b, n)) break;
                 lookahead_tokens(b + n);
-                const GpuDrawInputs* in = hle_gx_native_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), t_regs.sh, t_regs.ctx);
+                const GpuDrawInputs* in = hle_gx_native_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), kNoRegisters, kNoRegisters);
                 if (in && list_resolve::census()) {
                     if (const GxDrawObjects* o = hle_gx_trace_objects()) list_resolve::note_draw(*in, *o);
                 }
@@ -2674,18 +2311,13 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 }
                 if (yebis_token_draw(yid)) break;
             }
-            if (n >= 3 && b[0] == kGxYebisMagic) {
-                GxYebisDraw want{};
-                t_yebis_pending = hle_gx_yebis_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), &want) ? (t_yebis_want = want, true)
-                                                                                                            : false;
-            }
             // A GX buffer-copy pass's copy token.
             if (n >= 3 && b[0] == kGxCopyMagic) {
                 g_copy_nops.fetch_add(1, std::memory_order_relaxed);
                 hle_gx_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             }
             // A GX fill's token.
-            if (n >= 3 && b[0] == kGxFillMagic) hle_gx_fill_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), t_regs.ctx);
+            if (n >= 3 && b[0] == kGxFillMagic) hle_gx_fill_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), kNoRegisters);
             if (n >= 3 && b[0] == kGxUploadMagic) hle_gx_upload_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             if (n >= 3 && b[0] == kGxImageCopyMagic) hle_gx_image_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             if (n >= 3 && b[0] == kGxClearMagic) hle_gx_clear_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
@@ -4056,24 +3688,6 @@ void hle_gnm_cp_report() {
                  static_cast<unsigned long long>(g_cc_gpu.load()), static_cast<unsigned long long>(g_cc_cpu.load()),
                  static_cast<unsigned long long>(g_cc_lost.load()), static_cast<unsigned long long>(g_cc_same.load()),
                  static_cast<unsigned long long>(g_cc_differ.load()), static_cast<unsigned long long>(g_cc_no_packet.load()));
-    }
-    std::string dropped;
-    for (int k = 0; k < kDroppedDraws; ++k) {
-        if (const std::uint64_t n = g_draw_packets_dropped[k].load()) {
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), " %s %llu;", kDroppedDrawName[k], static_cast<unsigned long long>(n));
-            dropped += buf;
-        }
-    }
-    host_log("cp: register file %s (%llu dwords of SET_*_REG skipped); draw packets %s%s; dispatch packets %s DISPATCH_DIRECT %llu, "
-             "DISPATCH_INDIRECT %llu",
-             cp_registers() ? "kept" : cp_dispatch_packets() ? "not kept but for the SH registers" : "not kept",
-             static_cast<unsigned long long>(g_register_dwords_skipped.load()), cp_draw_packets() ? "drawn" : "not drawn:",
-             dropped.empty() ? (cp_draw_packets() ? "" : " none") : dropped.c_str(), cp_dispatch_packets() ? "run; dropped" : "not run:",
-             static_cast<unsigned long long>(g_dispatch_packets_dropped[0].load()), static_cast<unsigned long long>(g_dispatch_packets_dropped[1].load()));
-    if (hle_gx_dispatch_native()) {
-        host_log("cp: dispatches from tokens; dispatch packets run from the register file (fallbacks): DISPATCH_DIRECT %llu, DISPATCH_INDIRECT %llu",
-                 static_cast<unsigned long long>(g_dispatch_fallbacks[0].load()), static_cast<unsigned long long>(g_dispatch_fallbacks[1].load()));
     }
     std::size_t labels = 0;
     {

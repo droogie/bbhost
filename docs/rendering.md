@@ -41,9 +41,10 @@ for the particles, each UAV's hidden counter: its word and the initial count
 the game set, as D3D11's `pUAVInitialCounts` (`BBHOST_GX_TOKEN_COUNTERS`). YEBIS's
 passes are built from YEBIS's own state, as its draws are, and need no constant
 engine (`BBHOST_GX_YEBIS_DISPATCH`); GX's own resource passes take the user data
-their writers set. A dispatch the hooks did not take would still run from its
-packet and the register file (`BBHOST_GX_NATIVE_DISPATCH=0` runs them all that
-way), and the exit report counts those by reason.
+their writers set. The command processor keeps no register file and runs no
+dispatch or draw packet: a dispatch the hooks did not take is counted by
+reason on the exit report (none at the 12 places), and a packet a range still
+carries is counted as not run.
 
 **The command processor.** bbhost no longer walks the game's command
 buffers: it runs the packets it acts on in them, handed over as their host
