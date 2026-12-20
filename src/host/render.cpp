@@ -30504,7 +30504,7 @@ const char* const kRunRefusalName[kRefusals] = {"its state (recorder, capture, d
 bool run_draw_prepared(const RunJob& j, std::uint32_t i, GpuDraw& d) {
     static thread_local GpuDrawInputs in;
     static thread_local GxDrawObjects objects;
-    if (!hle_gx_native_copy(j.ids[i], j.draws[i].sh, in, objects)) return false;
+    if (!hle_gx_native_copy(j.ids[i], in, objects)) return false;
     d = j.draws[i];
     d.gx = &in;
     d.gx_objects = &objects;

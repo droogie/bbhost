@@ -302,9 +302,8 @@ void log_wait_context(const std::uint32_t* b, std::size_t n, int depth, std::uin
     host_log("  labels landed in the range, of the last %u: %d%s", label_landing::kRecent, found, line.c_str());
 }
 
-// BBHOST_GX_NATIVE=2: a draw its GX method left as a token.
-// Inputs, objects and geometry come from the call; the register file only
-// supplies what the draw's own packets never write.
+// A draw its GX method left as a token: inputs, objects and geometry come
+// from the call.
 void native_draw(const GpuDrawInputs* in, const char* kind) {
     const GxDrawObjects* o = hle_gx_trace_objects();
     if (!o || !o->geometry || (!o->count && !o->indirect_va)) return;
@@ -426,7 +425,7 @@ struct CpDispatchTimer {
         }
     }
 };
-std::atomic<std::uint64_t> g_token_nops{0};  // NOPs that were host-draw tokens (BBHOST_GX_NATIVE)
+std::atomic<std::uint64_t> g_token_nops{0};  // NOPs that were host-draw tokens
 // A token-shaped NOP (magic, id lo, id hi) with 0 or 1 where its magic belongs
 // and an id next to the last token's is a token whose magic was written over
 // in memory - a label's 1 landing on the game's next round of a command
@@ -1601,7 +1600,7 @@ void segment_give_back(std::uint64_t id) {
     const bool timed = (++t_seg_skip_seq & 15) == 0;
     const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool ok = hle_gx_native_skip(id);
-    if (!ok && hle_gx_native_token(id, kNoRegisters, kNoRegisters)) hle_gx_native_release();
+    if (!ok && hle_gx_native_token(id)) hle_gx_native_release();
     g_draws.fetch_add(1);
     host_gpu_segment_skipped(
         timed ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()) + 1 : 0, !ok);
@@ -2225,7 +2224,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     list_token::cp_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), n >= 4 ? b[3] : 0, n >= 5 ? b[4] : ~0u);
                 break;
             }
-            // BBHOST_GX_NATIVE: a GX draw's host-draw token.
+            // A GX draw's host-draw token.
             if (n >= 3 && b[0] == kGxNativeMagic) {
                 g_token_nops.fetch_add(1, std::memory_order_relaxed);
                 if (gxvk_lists::times() && gxvk_lists::splice()) host_gpu_lists_arrival(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
@@ -2236,7 +2235,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 // Stage 4b.2: a spliced segment's member, or the first member of a segment spliced here.
                 if (gxvk_lists::segments() && fed && segment_token(b, n)) break;
                 lookahead_tokens(b + n);
-                const GpuDrawInputs* in = hle_gx_native_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), kNoRegisters, kNoRegisters);
+                const GpuDrawInputs* in = hle_gx_native_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
                 if (in && list_resolve::census()) {
                     if (const GxDrawObjects* o = hle_gx_trace_objects()) list_resolve::note_draw(*in, *o);
                 }
@@ -2317,7 +2316,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 hle_gx_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             }
             // A GX fill's token.
-            if (n >= 3 && b[0] == kGxFillMagic) hle_gx_fill_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), kNoRegisters);
+            if (n >= 3 && b[0] == kGxFillMagic) hle_gx_fill_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             if (n >= 3 && b[0] == kGxUploadMagic) hle_gx_upload_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             if (n >= 3 && b[0] == kGxImageCopyMagic) hle_gx_image_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             if (n >= 3 && b[0] == kGxClearMagic) hle_gx_clear_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));

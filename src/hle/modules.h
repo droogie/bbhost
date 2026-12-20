@@ -213,28 +213,17 @@ void hle_watch_report();
 void hle_bp_arm(std::uint64_t va);
 void hle_bp_report();
 
-// BBHOST_GX_TRACE=<first>,<last>: hook the GX immediate draw
-// and dispatch methods and the Gnm packet emitters, match executed draw and
-// dispatch packets back to them, and log a coverage summary after flip <last>.
-// Diagnostic only.
+// Hooks GX's immediate draw and dispatch methods, its passes and the Gnm
+// wrapper's emitters: each draw and dispatch they take is recorded from the
+// engine's objects and leaves a token in the command buffer.
 struct GuestMemory;
 void hle_gx_trace_arm(GuestMemory* mem);
-// Command-processor side, for every executed draw / dispatch packet (no-op unless armed).
-// BBHOST_GX_BACKEND=1/2: returns the draw's inputs built from GX state (valid
-// until the next call on this thread) when the packet came from a GX draw the
-// backend takes; `render` says whether to draw from them or only compare.
 struct GpuDrawInputs;
-const GpuDrawInputs* hle_gx_trace_draw(std::uint32_t op, std::uint64_t packet_va, std::uint32_t count,
-                                       std::uint32_t instances, std::uint64_t index_base, std::uint32_t index_type,
-                                       std::uint32_t prim, const std::uint32_t* sh, const std::uint32_t* ctx,
-                                       bool* render);
-void hle_gx_trace_dispatch(std::uint32_t op, std::uint64_t packet_va, std::uint32_t x, std::uint32_t cs_lo);
-// BBHOST_GX_NATIVE: the CP walked a host-draw token, a NOP whose
-// payload is kGxNativeMagic and a 64-bit id; sh / ctx are its register file.
-// With BBHOST_GX_NATIVE=2 returns the draw's inputs (its GX objects through
-// hle_gx_trace_objects) for the CP to draw; null otherwise.
+// The CP met a host-draw token, a NOP whose payload is kGxNativeMagic and a
+// 64-bit id: the draw's inputs (its GX objects through hle_gx_trace_objects)
+// for the CP to draw; null when the token has no stored draw.
 constexpr std::uint32_t kGxNativeMagic = 0x42424e44u;  // "DNBB"
-const GpuDrawInputs* hle_gx_native_token(std::uint64_t id, const std::uint32_t* sh, const std::uint32_t* ctx);
+const GpuDrawInputs* hle_gx_native_token(std::uint64_t id);
 // The token's draw is read in place, from the slot the call
 // left it in; the command processor gives the slot back once it has drawn it.
 void hle_gx_native_release();
@@ -253,13 +242,12 @@ bool hle_gx_native_fed(std::uint64_t id);
 // Command-processor thread. They stay in place until the walk takes and
 // releases the token.
 const GpuDrawInputs* hle_gx_native_peek(std::uint64_t id, const struct GxDrawObjects** objects = nullptr);
-// BBHOST_RUN_COMMIT: a draw token's draw as the walk's take of it would give
-// it (hle_gx_native_token) - its inputs and objects copied out of its slot,
-// its records unpacked on the calling thread (valid until that thread's next
-// unpack), its user data as a token draw has it (`sh`: the register file at
-// the token) - without taking it. False when the slot is not stored or not
-// this token's.
-bool hle_gx_native_copy(std::uint64_t id, const std::uint32_t* sh, GpuDrawInputs& in, struct GxDrawObjects& objects);
+// BBHOST_RUN_COMMIT: a draw token's draw as the command processor's take of
+// it would give it (hle_gx_native_token) - its inputs and objects copied out of
+// its slot, its records unpacked on the calling thread (valid until that
+// thread's next unpack), its user data as a token draw has it - without taking
+// it. False when the slot is not stored or not this token's.
+bool hle_gx_native_copy(std::uint64_t id, GpuDrawInputs& in, struct GxDrawObjects& objects);
 // Stage 4b.1a's pool (host/gxvk_lists.h): a draw token's slot held for reading
 // on a pool thread while it is stored and not taken - its inputs, and its
 // objects copied into `objects` with their records (unpacked into the calling
@@ -289,7 +277,7 @@ constexpr std::uint32_t kGxCopyMagic = 0x50434242u;  // "BBCP"
 // (0x2ab4ef0) write a fill token, {kGxFillMagic, id low, id high}, in place of
 // their fill dispatch; the command processor runs the fills there.
 constexpr std::uint32_t kGxFillMagic = 0x4c464242u;  // "BBFL"
-void hle_gx_fill_token(std::uint64_t id, const std::uint32_t* ctx);
+void hle_gx_fill_token(std::uint64_t id);
 // The texture upload (0x2ab35e0) writes an upload token in place
 // of its dispatches; the command processor copies the rows into the image.
 constexpr std::uint32_t kGxUploadMagic = 0x50554242u;  // "BBUP"
@@ -438,7 +426,7 @@ const GpuDrawInputs* hle_gx_yebis_token_draw(std::uint64_t id, GxYebisDraw* out)
 // slot is (its objects the trace's for native_draw, released with
 // hle_gx_native_release); null when the draw took today's path.
 const GpuDrawInputs* hle_gx_yebis_take(std::uint64_t id);
-// With BBHOST_GX_BACKEND: the GX objects of the draw hle_gx_trace_draw last
-// matched on this thread (null when it did not come through a GX method).
+// The GX objects of the draw token or Scaleform record last taken on this
+// thread (null when none is).
 struct GxDrawObjects;
 const GxDrawObjects* hle_gx_trace_objects();

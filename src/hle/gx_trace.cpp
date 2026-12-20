@@ -1,14 +1,11 @@
-// BBHOST_GX_TRACE=<first>,<last>: coverage of the engine's GX layer, with
-// no behaviour change.
+// The engine's GX layer, drawn from its objects.
 //
 // Entry hooks on the GX immediate-context draw and dispatch methods snapshot
-// the pending state they are handed. Entry hooks on the Gnm draw and dispatch
-// packet emitters record where each packet is written and who called the
-// emitter. When the command processor executes a draw or dispatch packet it
-// looks the packet up by address, so the summary logged after flip <last> says
-// how many executed packets came through GX, through other emitter callers, or
-// from code without a hook, and checks the state-block layout against what the
-// packets did.
+// the pending state they are handed and record the draw from the GX objects;
+// the method then writes a host-draw token (a NOP) where its commit and draw
+// packets would go, and the command processor draws from the record at the
+// token. Hooks on GX's passes (copies, fills, clears, uploads), Scaleform's and
+// YEBIS's draws and the Gnm wrapper's emitters do the same for theirs.
 #include "guest_abi.h"
 #include "engine/yebis_bind.h"
 #include "hle/modules.h"
@@ -190,7 +187,6 @@ const char* const kKindName[kKinds] = {
     "set CS user data (1)", "set CS user data pointer", "set CS user data (8, compute ring)", "set CS (compute ring)", "depth decompress pass", "depth-stencil clear pass",
     "create shader (types 1, 5, 6)", "create shader (types 1, 5)", "create pixel shader", "create compute shader",
     "CopyStructureCount", "YEBIS dispatch"};
-const char* const kStageName[6] = {"VS", "HS", "DS", "GS", "PS", "CS"};
 bool is_dispatch(int k) { return k == kDispatch || k == kDispatchIndirect; }
 
 // Binary Ninja addresses (guest VA at the preferred slide) and the prologue
@@ -303,25 +299,9 @@ const Hook kHooks[kKinds] = {
 #undef BB_PUSH4_ECX
 #undef BB_PUSH2_ESI
 constexpr std::uint64_t kGxImmediateLo = 0x25695c0, kGxImmediateHi = 0x2569c30;
-constexpr std::uint64_t kReplayLo = 0x2aaad80, kReplayHi = 0x2aab800;
 
 std::uint64_t g_slide = kPreferredGuestSlide;
 std::uint64_t g_image_size = 0;
-std::uint64_t g_first = 1200, g_last = 1500;
-std::atomic<bool> g_active{false};
-std::atomic<bool> g_printed{false};
-std::atomic<std::int64_t> g_draw_scan_budget{2000};
-std::atomic<std::int64_t> g_dispatch_scan_budget{1000};
-bool g_trace = false;  // BBHOST_GX_TRACE: coverage statistics
-int g_backend = 0;     // BBHOST_GX_BACKEND: 1 draws from GX inputs, 2 compares them
-// BBHOST_GX_NATIVE=1 (shadow): with BBHOST_GX_BACKEND=1, each
-// immediate GX draw without HS/DS/GS writes a host-draw token (a NOP {magic,
-// id}) at the start of the method, which then runs as before. The CP
-// snapshots, at the token, the register fields render mode still takes from
-// the register file, and compares them at the draw packet: what changed is
-// what the draw's own packets write, which a draw without packets must take
-// from GX.
-int g_native = 0;
 // A draw that binds a geometry-shader object (the effects' GPU particles)
 // carries its GS - its stage registers, copy shader, PS linkage and records
 // (GpuDrawInputs::gs, kGxRecordGs) - for the renderer to draw it as one vertex
@@ -345,17 +325,11 @@ std::uint64_t next_native_id() {
     }
     return t_id_next++;
 }
-alignas(64) std::atomic<std::uint64_t> g_native_refills{0}, g_native_first_chunks{0}, g_native_failed{0}, g_native_seen{0}, g_native_matched{0},
+alignas(64) std::atomic<std::uint64_t> g_native_refills{0}, g_native_first_chunks{0}, g_native_failed{0}, g_native_seen{0},
     g_native_unmatched{0};
 Tally<> g_native_tokens;
-enum NativeField {
-    kNfPsInput, kNfRenderControl, kNfDepthClear, kNfStencilClear, kNfGenericScissor, kNfVportScissor, kNfModeCntl,
-    kNfUserNamed, kNfUserUnnamed, kNativeFields
-};
-std::atomic<std::uint64_t> g_native_changed[kNativeFields] = {};
-std::atomic<std::uint64_t> g_native_unnamed_slot[2][16] = {};  // VS / PS user-data slots no descriptor writes, changed
-// BBHOST_GX_NATIVE=2: draws the host ran from their tokens, draws that did not
-// qualify, and draws whose token could not be written after the flushes ran.
+// Draws the host ran from their tokens, draws that did not qualify, and draws
+// whose token could not be written after the flushes ran.
 std::atomic<std::uint64_t> g_native_drawn{0}, g_native_late{0};
 Tally<> g_native_ineligible;
 // Dwords each guest call of a native draw writes into its context's Gnm command
@@ -379,34 +353,6 @@ const bool g_native_all_flushes = [] {
     const char* e = std::getenv("BBHOST_GX_NATIVE_FLUSHES");
     return e && e[0] == '1';
 }();
-// What a *tessellated* draw's own packets set, which is what a
-// native one would have to carry from its GX objects instead. These draws are
-// the whole of what is left of the packet path (98.1% of the draws never
-// offered a token), and the state they need is not in GpuDrawInputs: the
-// stages enabled, the patch and domain configuration, the clamps, and the LS
-// and HS programs with their user data. Shadowed the way the rest was before
-// it moved: record at the token, compare at the draw packet, count what
-// differs.
-struct NativeTess {
-    std::uint32_t stages, ls_hs_config, tf_param, hos_max, hos_min;
-    std::uint32_t ls_pgm[4], hs_pgm[4];
-    std::uint32_t ls_user[16], hs_user[16];
-    std::uint32_t tess_cb[2];  // the V# of the tessellation constants, in VS user data 8-9
-};
-enum TessField { kTfStages, kTfConfig, kTfParam, kTfHos, kTfLsPgm, kTfHsPgm, kTfLsUser, kTfHsUser, kTfConstants, kTessFields };
-const char* const kTessFieldName[kTessFields] = {"VGT_SHADER_STAGES_EN", "VGT_LS_HS_CONFIG", "VGT_TF_PARAM",
-                                                 "VGT_HOS_MAX/MIN_TESS_LEVEL", "the LS program", "the HS program",
-                                                 "the LS user data", "the HS user data",
-                                                 "the tessellation constants' V#"};
-std::atomic<std::uint64_t> g_tess_shadowed{0}, g_tess_matched{0}, g_tess_unmatched{0};
-std::atomic<std::uint64_t> g_tess_changed[kTessFields] = {};
-enum BuiltField { kBfStages, kBfConfig, kBfTf, kBfHos, kBfLsPgm, kBfHsPgm, kBfVsPgm, kBfCount, kBuiltFields };
-const char* const kBuiltFieldName[kBuiltFields] = {"VGT_SHADER_STAGES_EN", "the control-point counts", "VGT_TF_PARAM",
-                                                   "the clamps", "the LS program", "the HS program",
-                                                   "the domain shader's program", "the patch count"};
-std::atomic<std::uint64_t> g_tess_built[kBuiltFields] = {}, g_tess_built_bad[kBuiltFields] = {};
-std::atomic<std::uint64_t> g_tess_have_inputs{0}, g_tess_in_ok{0};
-thread_local std::unordered_map<std::uint64_t, NativeTess> t_native_tess;
 // Native draws that ran the output-merger flush.
 Tally<> g_native_om_flushes;
 // BBHOST_GX_NATIVE_OM: what a native draw does about the
@@ -511,13 +457,12 @@ std::map<std::uint64_t, std::uint64_t> g_wd_taken_callers;  // under g_sf_mu: ot
 
 // Why a GX draw never reaches native_eligible() - the gate below it
 // returns before the tally there is touched, so these are the draws that are
-// not even asked. They are what is left of the packet path, and the register
-// file the output-merger commit keeps is kept for them.
-enum NativeSkip { kSkipKind, kSkipTess, kSkipGeometry, kSkipInputs, kNativeSkips };
+// not even asked. Such a draw is left to its packets, which no command
+// processor runs: it is not drawn (none in any run).
+enum NativeSkip { kSkipKind, kSkipInputs, kNativeSkips };
 std::atomic<std::uint64_t> g_gs_object_draws{0};
 Tally<kNativeSkips> g_native_skipped;
-const char* const kNativeSkipName[kNativeSkips] = {"indirect or an unsupported kind", "a hull or domain shader",
-                                                   "a geometry shader", "inputs that could not be built"};
+const char* const kNativeSkipName[kNativeSkips] = {"an unsupported kind", "inputs that could not be built"};
 // BBHOST_GX_NATIVE_REGS=1 (checks): decode what each guest call of a native
 // draw writes, counting SET_CONTEXT_REG writes by register and other type-3
 // packets by opcode (0xff for a packet that is not type 3).
@@ -586,7 +531,7 @@ const bool g_gx_cost_enabled = [] {
     const char* e = std::getenv("BBHOST_GX_COST");
     return e && e[0] == '1';
 }();
-// kCostNative: a native draw's work inside the call hook (BBHOST_GX_NATIVE=2);
+// kCostNative: a native draw's work inside the call hook;
 // kCostToken: the command processor turning its token into draw inputs.
 // The rest split kCostRecords, kCostNative and kCostToken into their parts.
 enum GxCost { kCostCall, kCostEmit, kCostRecords, kCostHandoff, kCostNative, kCostToken, kCostRecAlloc, kCostRecShader,
@@ -818,7 +763,6 @@ bool safe_read(std::uint64_t va, void* out, std::size_t n) {
                              std::memory_order_relaxed);
     return ok;
 }
-bool in_window(std::uint64_t flip) { return g_trace && flip >= g_first && flip < g_last; }
 int tid() {
     static thread_local int t = static_cast<int>(host_thread_id());
     return t;
@@ -826,7 +770,6 @@ int tid() {
 
 struct StageSnap {
     std::uint64_t shader = 0;
-    std::uint8_t samplers = 0, srvs = 0, cbs = 0;
 };
 struct alignas(16) GxRec {
     Kind kind = kKinds;
@@ -837,7 +780,6 @@ struct alignas(16) GxRec {
     std::uint64_t op1 = 0, ib = 0, blend = 0, ds = 0, rtv0 = 0, dsv = 0, pre = 0;
     std::uint64_t ib_base = 0;  // the index buffer's address, renamed ones included
     std::uint32_t topo = 0, ib_fmt = 0, ib_off = 0, stencil_ref = 0;
-    std::uint8_t vbs = 0, rtvs = 0;
     // The fetch shader's vertex table as the commit would build it at this
     // call (build_vertex_table): the VS user-data slot it is bound at (0xff:
     // none) and the 16-byte V# record per table slot.
@@ -850,8 +792,8 @@ struct alignas(16) GxRec {
     std::uint32_t vtx_handle[16] = {};
     std::uint32_t ib_handle = 0;
     StageSnap st[6];
-    // For the layout probes: viewport 0 (x y w h minz maxz), scissor 0 (l t r
-    // b), the rasterizer object and the first bound PS/VS resource slots.
+    // Viewport 0 (x y w h minz maxz), scissor 0 (l t r b) and the rasterizer
+    // object.
     float vp[6] = {};
     std::int32_t sc[4] = {};
     std::uint64_t raster = 0;
@@ -861,17 +803,10 @@ struct alignas(16) GxRec {
     // tessellated draw), the pixel shader's and the input layout's, as
     // engine/gx_resources.h ids.
     std::uint32_t vs_prog_id = 0, ps_prog_id = 0, il_id = 0;
-    struct Slot {
-        std::uint8_t slot = 0;
-        std::uint64_t obj = 0;
-    };
-    Slot srv[8], smp[4], cb[4], vcb[4];
-    std::uint8_t nsrv = 0, nsmp = 0, ncb = 0, nvcb = 0;
-    // BBHOST_GX_BACKEND: the draw's inputs as the GX objects give them.
+    // The draw's inputs as the GX objects give them.
     GpuDrawInputs in;
     bool in_ok = false;
-    std::uint64_t native_id = 0;  // BBHOST_GX_NATIVE: this call's host-draw token (0: none)
-    bool tess = false;            // shadowed as a tessellated draw (mode 1)
+    std::uint64_t native_id = 0;  // this call's host-draw token (0: none)
 };
 // Records sets (about 13 KB each) are made on the recording threads and freed
 // on the command processor's, so malloc took each from a recording thread's
@@ -969,21 +904,6 @@ void GxRecordsRelease::operator()(GxDrawRecords* p) const noexcept {
     t_records_cache[t_records_cached++] = p;
 }
 
-struct EmitRec {
-    Kind kind = kKinds;
-    std::uint64_t ret = 0, flip = 0;
-    bool gx = false;
-    GxRec rec;
-    GxRecordsPtr records;  // sampled GX draws
-};
-
-void count_stage(StageSnap& st, const std::uint64_t* q) {
-    st.samplers = st.srvs = st.cbs = 0;
-    for (int i = 0; i < 16; ++i) st.samplers += q[i] != 0;
-    for (int i = 16; i < 16 + 128; ++i) st.srvs += q[i] != 0;
-    for (int i = 144; i < 144 + 14; ++i) st.cbs += q[i] != 0;
-    st.shader = q[158];
-}
 
 // The address the input-assembly flush (0x2abba30) and the vertex builder
 // (0x2acfcf0) give a buffer whose byte +0x40 is set (0x2ad0ff0). The context
@@ -1127,13 +1047,6 @@ void snapshot(GxRec& r, std::uint64_t s) {
     r.ib = rd64(s + 0x10);
     r.ib_fmt = rd32(s + 0x18);
     r.ib_off = rd32(s + 0x1c);
-    // The slot counts and lists (vertex buffers, targets, the PS and VS
-    // resource slots) are the trace's statistics and probes; without the trace
-    // they were ~200 reads a draw nothing used.
-    r.vbs = 0;
-    if (g_trace) {
-        for (int i = 0; i < 32; ++i) r.vbs += rd64(s + 0x20 + 8 * i) != 0;
-    }
     // INDEX_BASE without the state offset, as the input-assembly flush takes it.
     const bool ib_renamed = r.ib && (rd32(r.ib + 0x40) & 0xff) != 0;
     r.ib_base = !r.ib ? 0 : ib_renamed ? vertex_buffer_address(r.ctx + 0xb6f8, r.ib + 0x18) : rd64(r.ib + 0x20);
@@ -1141,10 +1054,6 @@ void snapshot(GxRec& r, std::uint64_t s) {
     build_vertex_table(r, s);
     r.blend = rd64(s + 0x4d0);
     r.ds = rd64(s + 0x4d8);
-    r.rtvs = 0;
-    if (g_trace) {
-        for (int i = 0; i < 8; ++i) r.rtvs += rd64(s + 0x4e0 + 8 * i) != 0;
-    }
     r.rtv0 = rd64(s + 0x4e0);
     r.dsv = rd64(s + 0x520);
     r.stencil_ref = rd32(s + 0x584);
@@ -1158,46 +1067,19 @@ void snapshot(GxRec& r, std::uint64_t s) {
     r.ds_id = gx_depth_stencil_id(r.ds);
     r.raster_id = gx_raster_id(r.raster);
     r.gbuffer = gx_draw_gbuffer();
-    const auto slots = [](std::uint64_t base, int n, GxRec::Slot* out, std::uint8_t& count, int cap) {
-        count = 0;
-        for (int i = 0; i < n && count < cap; ++i) {
-            const std::uint64_t o = rd64(base + 8 * static_cast<std::uint64_t>(i));
-            if (o) out[count++] = {static_cast<std::uint8_t>(i), o};
-        }
-    };
-    const std::uint64_t vs_group = s + 0x598, ps_group = s + 0x598 + 0x4f8 * 4;
-    if (g_trace) {
-        slots(ps_group + 0x80, 128, r.srv, r.nsrv, 8);
-        slots(ps_group, 16, r.smp, r.nsmp, 4);
-        slots(ps_group + 0x480, 14, r.cb, r.ncb, 4);
-        slots(vs_group + 0x480, 14, r.vcb, r.nvcb, 4);
-    } else {
-        r.nsrv = r.nsmp = r.ncb = r.nvcb = 0;
-    }
     for (int k = 0; k < 6; ++k) {
-        std::uint64_t q[159];
+        // Only the shader: reading six 1272-byte groups a draw to count their
+        // slots was ~10% of the GX workers' time - which the main loop spends
+        // waiting for them.
         const std::uint64_t g = s + 0x598 + 0x4f8 * static_cast<std::uint64_t>(k);
-        if (!g_trace) {
-            // Only the shader: the slot counts are the trace's statistics, and
-            // reading six 1272-byte groups a draw to count them was ~10% of the
-            // GX workers' time - which the main loop spends waiting for them.
-            std::uint64_t shader = 0;
-            if (k < 5) {
-                std::memcpy(&shader, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(g + 158 * 8)), 8);
-            } else if (!safe_read(g + 158 * 8, &shader, 8)) {
-                shader = 0;
-            }
-            r.st[k] = StageSnap{};
-            r.st[k].shader = shader;
-            continue;
-        }
+        std::uint64_t shader = 0;
         if (k < 5) {
-            std::memcpy(q, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(g)), sizeof(q));
-        } else if (!safe_read(g, q, sizeof(q))) {  // the CS group may run past the block
-            r.st[k] = StageSnap{};
-            continue;
+            std::memcpy(&shader, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(g + 158 * 8)), 8);
+        } else if (!safe_read(g + 158 * 8, &shader, 8)) {
+            shader = 0;
         }
-        count_stage(r.st[k], q);
+        r.st[k] = StageSnap{};
+        r.st[k].shader = shader;
     }
     snapshot_ids(r);
 }
@@ -1206,13 +1088,8 @@ void snapshot(GxRec& r, std::uint64_t s) {
 // may be a smaller structure than the draw state.
 void snapshot_compute(GxRec& r, std::uint64_t s) {
     for (auto& st : r.st) st = StageSnap{};
-    if (!g_trace) {  // only the shader, as for draws
-        std::uint64_t shader = 0;
-        if (safe_read(s + 0x598 + 0x4f8 * 5 + 158 * 8, &shader, 8)) r.st[5].shader = shader;
-        return;
-    }
-    std::uint64_t q[159];
-    if (safe_read(s + 0x598 + 0x4f8 * 5, q, sizeof(q))) count_stage(r.st[5], q);
+    std::uint64_t shader = 0;  // only the shader, as for draws
+    if (safe_read(s + 0x598 + 0x4f8 * 5 + 158 * 8, &shader, 8)) r.st[5].shader = shader;
 }
 
 // A draw's inputs from the GX objects it was recorded with, as the flush
@@ -1268,12 +1145,11 @@ const bool g_link_check = [] {
 }();
 std::atomic<std::uint64_t> g_link_checked{0}, g_link_differ{0};
 
-bool build_inputs(const GxRec& r, GpuDrawInputs& in, bool allow_tess = false) {
+bool build_inputs(const GxRec& r, GpuDrawInputs& in) {
     // A bound geometry-shader object (st[3]) does not refuse the draw: the
     // register file never enabled a geometry stage in any run, so
     // GX draws these as VS/PS and so does the host.
     if (r.kind > kDrawIndexedIndirect || !r.st[0].shader) return false;
-    if (!allow_tess && (r.st[1].shader || r.st[2].shader)) return false;
     // A tessellated draw is GX's VS/HS/DS/PS, which is the
     // pipeline's vertex/control/evaluation/fragment. The domain shader is the
     // hardware's vertex stage, so it fills vs_*; GX's VS is the LS.
@@ -1548,45 +1424,6 @@ shaders_done:
     return true;
 }
 
-struct CpStats {
-    std::uint64_t total = 0, gx = 0, other = 0, none = 0, arg_ok = 0, arg_bad = 0, scans = 0;
-    std::map<std::uint32_t, std::uint64_t> ops, unmatched, unmatched_prog;
-    std::map<std::uint64_t, std::uint64_t> other_callers;
-};
-struct Stats {
-    // At the call.
-    std::uint64_t calls[kKinds] = {};
-    std::map<std::pair<int, std::uint64_t>, std::uint64_t> callers;  // (kind, return address) -> calls
-    std::map<std::pair<int, std::uint64_t>, std::uint64_t> ctxs;     // (thread, context) -> calls
-    std::uint64_t emit_gx[kKinds] = {};
-    std::uint64_t near_end = 0;
-    std::uint64_t gx_state = 0, dsv = 0, blend = 0, ds = 0, pre = 0;
-    std::map<std::uint32_t, std::uint64_t> topo, ib_fmt, vbs, rtvs, stencil;
-    std::uint64_t stage_set[6] = {}, stage_samplers[6] = {}, stage_srvs[6] = {}, stage_cbs[6] = {};
-    std::uint64_t cs_calls = 0, cs_set = 0, cs_samplers = 0, cs_srvs = 0, cs_cbs = 0;
-    std::map<std::uint64_t, std::uint64_t> op1;
-    // At execution: [0] draws, [1] dispatches.
-    CpStats cp[2];
-    std::uint64_t cp_gx_kind[kKinds] = {};
-    std::uint64_t inst_ok = 0, inst_bad = 0;
-    std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint64_t> fmt_pairs, topo_pairs;
-    std::map<int, std::uint64_t> ib_slot;
-    std::map<std::tuple<int, int, char>, std::uint64_t> stage_hits;
-    std::vector<std::string> bad_samples;
-};
-// One GX draw in BBHOST_GX_BIND_EVERY (default 16, 0 = none)
-// on each thread has its resource records copied at the emitter.
-// Rendering from GX (BBHOST_GX_BACKEND=1) resolves every draw's resources from
-// its records, so it takes them on every draw; comparing samples 1 in 16.
-bool sample_bindings() {
-    static const int every = [] {
-        const char* e = std::getenv("BBHOST_GX_BIND_EVERY");
-        return e ? std::atoi(e) : g_backend == 1 ? 1 : 16;
-    }();
-    thread_local unsigned n = 0;
-    return every > 0 && (n++ % static_cast<unsigned>(every)) == 0;
-}
-
 // The address the commit gives a buffer (0x2aae840): dynamic buffers are
 // renamed through a per-context map at ctx + 0xb3c0, keyed by the buffer's
 // +0x18 sub-object. The map's pages hold 128 16-byte {key, address} entries.
@@ -1790,10 +1627,6 @@ void prefetch_packed(const void* packed, std::uint32_t bytes) {
 // thread's own set, which is packed into a pooled one where the draw is
 // stored; the pointer's release leaves it alone.
 GxRecordsPtr snapshot_records(const GxRec& r, bool scratch = false) {
-    struct Arrays {
-        std::uint64_t tex, smp, cache, cb, ext;
-    };
-    constexpr Arrays kArrays[2] = {{0x2930, 0x8930, 0x9530, 0x9b30, 0xa8f0}, {0x6930, 0x9130, 0x9930, 0xa030, 0xa6f0}};
     // Not zeroed: readers check the per-slot bits and counts.
     GxRecordsPtr out;
     {
@@ -1859,7 +1692,7 @@ GxRecordsPtr snapshot_records(const GxRec& r, bool scratch = false) {
         GxStageRecords& s = out->stage[k];
         GxCostStamp stamp;
         ShaderInfo* info = nullptr;
-        if (g_backend == 1 && shaders[k] && shader_ids[k]) {
+        if (shaders[k] && shader_ids[k]) {
             info = &t_shader_infos[shader_ids[k] & (kShaderInfos - 1)];
             if (info->id == shader_ids[k] && info->shader == shaders[k]) {
                 g_shader_info.add(1, 0);
@@ -1908,12 +1741,8 @@ GxRecordsPtr snapshot_records(const GxRec& r, bool scratch = false) {
         // Render mode reads only the slots the shader can use: its resource
         // masks (textures 0-63; sampler caches in bits 0-15, constant buffers
         // 16-29, samplers 36-51 of the third) and every slot its user-data
-        // descriptors name. Compare mode checks every slot against the
-        // commit's arrays, so it keeps them all.
-        tex_needed[k] = ~0ull;
-        smp_needed[k] = 0xffff;
-        cb_needed[k] = 0x3fff;
-        if (g_backend == 1) {
+        // descriptors name.
+        {
             tex_needed[k] = s.mask[0];
             smp_needed[k] = static_cast<std::uint32_t>((s.mask[2] & 0xffff) | ((s.mask[2] >> 36) & 0xffff));
             cb_needed[k] = static_cast<std::uint32_t>((s.mask[2] >> 16) & 0x3fff);
@@ -2016,19 +1845,8 @@ GxRecordsPtr snapshot_records(const GxRec& r, bool scratch = false) {
     };
     for (int k = 0; k < nrec; ++k) {
         GxStageRecords& s = out->stage[k];
-        const Arrays& a = kArrays[k < 2 ? k : 0];
         const std::uint64_t group = groups[k];
         GxCostStamp stamp;
-        if (g_backend != 1 && k < 2) {
-            // The commit's records, which only compare mode reads. Only the
-            // two stages it was built for have them; the LS's slot is never
-            // compared.
-            safe_read(r.ctx + a.tex, s.tex, sizeof(s.tex));
-            safe_read(r.ctx + a.smp, s.smp, sizeof(s.smp));
-            safe_read(r.ctx + a.cache, s.smp_cache, sizeof(s.smp_cache));
-            safe_read(r.ctx + a.cb, s.cb, sizeof(s.cb));
-            if (a.ext) safe_read(r.ctx + a.ext, s.ext, sizeof(s.ext));
-        }
         for (std::uint64_t m = tex_needed[k]; m; m &= m - 1) {
             const int j = __builtin_ctzll(m);
             if (const std::uint64_t view = object(group + 0x80 + 8 * static_cast<std::uint64_t>(j), 0x30)) {
@@ -2202,17 +2020,6 @@ GxRecordsPtr snapshot_records(const GxRec& r, bool scratch = false) {
     return out;
 }
 
-std::mutex g_mu;
-Stats g;
-std::unordered_map<std::uint64_t, EmitRec> g_by_packet;  // by emitter write pointer
-// Every emit in order, (write pointer, flip), under g_mu: a record the command
-// processor has not taken kPacketMaxAge flips after its emit never will be - its
-// packet was not a draw or dispatch the CP looks up, or the CP walked past it (the
-// CP runs at most BBHOST_CP_BACKLOG submits, 10, behind). Without the age limit
-// those records stayed until the map passed 2^20 entries: ~2 KiB each, ~20 MiB a
-// minute at 60 FPS, ~2 GiB of the process before the clear.
-constexpr std::uint64_t kPacketMaxAge = 600;
-std::deque<std::pair<std::uint64_t, std::uint64_t>> g_packet_order;
 thread_local GxRec t_last;
 
 // GX UpdateSubresource (0x2568a20: rdi ctx, rsi ?, rdx resource, rcx subresource,
@@ -2299,7 +2106,7 @@ void note_update(const std::uint64_t* f) {
              static_cast<ull>(hle_video_flip_count()), tid(), v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
 }
 
-// BBHOST_GX_NATIVE: writes a host-draw token (or, with kGxCopyMagic, a copy
+// Writes a host-draw token (or, with kGxCopyMagic, a copy
 // token) into the context's Gnm command buffer (ctx + 0x10: +0x8 end, +0x10 write pointer, +0x18 the refill
 // callback the emitters call as (buffer, dwords, +0x20, dwords left)).
 // Returns its id, 0 when it could not be written.
@@ -2352,8 +2159,8 @@ std::uint64_t write_native_token(std::uint64_t ctx, std::uint32_t magic = kGxNat
     return id;
 }
 
-// BBHOST_GX_NATIVE=2: the calls whose methods the host ran, by token id,
-// until the CP walks the token.
+// The calls whose methods the host ran, by token id, until the CP meets the
+// token.
 struct NativeDraw {
     // What the command processor draws from, read in place: the inputs
     // build_inputs() made at the call, and the draw's GX objects
@@ -2604,8 +2411,7 @@ void count_native_packets(NativeCall call, std::uint64_t from, std::uint64_t to)
     }
 }
 
-// BBHOST_GX_NATIVE=2: a draw method's work without its commit and draw
-// packets. The three flushes are skipped (g_native_all_flushes runs them as
+// A draw method's work without its commit and draw packets. The three flushes are skipped (g_native_all_flushes runs them as
 // the method does) and so are the output-merger commit and flush
 // (g_native_om); the post-draw (0x2acbd50, which folds the flushes' dirty
 // bits into the flags the next commit reads) and the command-buffer
@@ -2780,114 +2586,6 @@ bool native_draw_call(GxRec& r) {
     return true;
 }
 
-// The user-data dwords a stage's descriptors write, as build_gx_user_data
-// does: records 4 dwords (8 for types 1 and 3), type 6 one, pointers two.
-std::uint32_t named_user_dwords(const GxStageRecords& st) {
-    std::uint32_t mask = 0;
-    for (std::uint32_t i = 0; i < st.ndesc && i < 64; ++i) {
-        const std::uint32_t type = st.desc[i] & 0xff, ud = (st.desc[i] >> 8) & 0xff;
-        if (ud >= 16) continue;
-        const std::uint32_t n = type == 0x1 || type == 0x3 ? 8 : type <= 0x5 ? 4 : type == 0x6 ? 1 : 2;
-        mask |= ((1u << n) - 1) << ud;
-    }
-    return mask & 0xffff;
-}
-
-// BBHOST_GX_NATIVE=1: a draw's records taken with its token, at the call,
-// for its draw packet's emitter (same thread) to compare with the records
-// after the commit: whether a native draw, which never runs the commit, can
-// take them at the call.
-thread_local GxRecordsPtr t_call_records;
-enum RecordKind { kRkDesc, kRkTex, kRkSmp, kRkCb, kRkKinds };
-std::atomic<std::uint64_t> g_native_records_compared{0};
-std::atomic<std::uint64_t> g_native_records_changed[kRkKinds] = {};
-
-void compare_call_records(const GxDrawRecords& call, const GxDrawRecords& emit, const GxRec& r) {
-    g_native_records_compared.fetch_add(1, std::memory_order_relaxed);
-    static std::atomic<int> logs{0};
-    const auto note = [&](RecordKind kind, int stage, int slot, const std::uint8_t* a, const std::uint8_t* b) {
-        g_native_records_changed[kind].fetch_add(1, std::memory_order_relaxed);
-        if (logs.fetch_add(1) >= 16) return;
-        std::uint32_t x[2] = {}, y[2] = {};
-        if (a) std::memcpy(x, a, 8);
-        if (b) std::memcpy(y, b, 8);
-        static const char* const kNames[kRkKinds] = {"descriptors or masks", "texture", "sampler", "constant buffer"};
-        host_log("gx-native: %s %s slot %d differs between %s from 0x%llx and its draw packet: %s%08x %08x -> %s%08x %08x",
-                 stage ? "PS" : "VS", kNames[kind], slot, kKindName[r.kind], static_cast<ull>(bn(r.ret)), a ? "" : "(none) ", x[0], x[1],
-                 b ? "" : "(none) ", y[0], y[1]);
-    };
-    for (int k = 0; k < 2; ++k) {
-        const GxStageRecords& a = call.stage[k];
-        const GxStageRecords& b = emit.stage[k];
-        if (a.ndesc != b.ndesc || std::memcmp(a.desc, b.desc, a.ndesc * 4u) != 0 || std::memcmp(a.mask, b.mask, sizeof(a.mask)) != 0) {
-            note(kRkDesc, k, -1, nullptr, nullptr);
-        }
-        for (int j = 0; j < 64; ++j) {
-            const bool sa = (a.obj_tex_set >> j) & 1, sb = (b.obj_tex_set >> j) & 1;
-            const std::uint8_t* ra = a.obj_tex + j * 32, *rb = b.obj_tex + j * 32;
-            if (sa != sb || (sa && std::memcmp(ra, rb, 32) != 0)) note(kRkTex, k, j, sa ? ra : nullptr, sb ? rb : nullptr);
-        }
-        for (int j = 0; j < 16; ++j) {
-            // An object's 32 bytes, or the 16-byte default cache record for an empty slot.
-            const bool oa = (a.obj_smp_set >> j) & 1, ob = (b.obj_smp_set >> j) & 1;
-            const std::uint8_t* ra = a.obj_smp + j * 32, *rb = b.obj_smp + j * 32;
-            if (oa != ob || std::memcmp(ra, rb, oa ? 32 : 16) != 0) note(kRkSmp, k, j, ra, rb);
-        }
-        for (int j = 0; j < 14; ++j) {
-            const bool sa = (a.obj_cb_set >> j) & 1, sb = (b.obj_cb_set >> j) & 1;
-            const std::uint8_t* ra = a.obj_cb + j * 16, *rb = b.obj_cb + j * 16;
-            if (sa != sb || (sa && std::memcmp(ra, rb, 16) != 0)) note(kRkCb, k, j, sa ? ra : nullptr, sb ? rb : nullptr);
-        }
-    }
-}
-
-void report_native() {
-    const auto v = [](const auto& a) { return static_cast<ull>(a.load()); };
-    if (g_tess_shadowed.load()) {
-        // What a tessellated draw's own packets set after its token,
-        // which is what a native one would have to carry from its GX objects.
-        const std::uint64_t n = std::max<std::uint64_t>(1, g_tess_matched.load());
-        std::string what;
-        for (int k = 0; k < kTessFields; ++k) {
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), " %s %.1f%%;", kTessFieldName[k],
-                          100.0 * static_cast<double>(g_tess_changed[k].load()) / static_cast<double>(n));
-            what += buf;
-        }
-        host_log("gx-native: %llu tessellated draws shadowed, %llu matched at their draw, %llu without one; what their own packets "
-                 "set after the token:%s",
-                 v(g_tess_shadowed), v(g_tess_matched), v(g_tess_unmatched), what.c_str());
-        host_log("gx-native: of the shadowed tessellated draws, %llu had inputs built from GX (%llu passed build_inputs)",
-                 v(g_tess_have_inputs), v(g_tess_in_ok));
-        if (g_tess_built[0].load()) {
-            std::string built;
-            for (int k = 0; k < kBuiltFields; ++k) {
-                char b[96];
-                std::snprintf(b, sizeof(b), " %s %llu of %llu;", kBuiltFieldName[k], static_cast<ull>(g_tess_built_bad[k].load()),
-                              static_cast<ull>(g_tess_built[k].load()));
-                built += b;
-            }
-            host_log("gx-native: built from the GX objects against the registers the draw wrote, differing:%s", built.c_str());
-        }
-    }
-    host_log("gx-native: tokens %llu (refills %llu, failed %llu), walked %llu, matched at the draw %llu, not matched %llu; "
-             "changed between token and draw: PS input %llu, DB_RENDER_CONTROL %llu, depth clear %llu, stencil clear %llu, "
-             "generic scissor %llu, viewport scissor %llu, PA_SC_MODE_CNTL_0 %llu, named user data %llu, unnamed user data %llu",
-             v(g_native_tokens), v(g_native_refills), v(g_native_failed), v(g_native_seen), v(g_native_matched), v(g_native_unmatched),
-             v(g_native_changed[kNfPsInput]), v(g_native_changed[kNfRenderControl]), v(g_native_changed[kNfDepthClear]),
-             v(g_native_changed[kNfStencilClear]), v(g_native_changed[kNfGenericScissor]), v(g_native_changed[kNfVportScissor]),
-             v(g_native_changed[kNfModeCntl]), v(g_native_changed[kNfUserNamed]), v(g_native_changed[kNfUserUnnamed]));
-    host_log("gx-native: records compared at the call and after the commit %llu; slots that differ: descriptors or masks %llu, "
-             "textures %llu, samplers %llu, constant buffers %llu",
-             v(g_native_records_compared), v(g_native_records_changed[kRkDesc]), v(g_native_records_changed[kRkTex]),
-             v(g_native_records_changed[kRkSmp]), v(g_native_records_changed[kRkCb]));
-    std::string slots[2];
-    for (int k = 0; k < 2; ++k) {
-        for (int j = 0; j < 16; ++j) slots[k] += " " + std::to_string(v(g_native_unnamed_slot[k][j]));
-    }
-    host_log("gx-native: unnamed user data changed by slot, VS:%s; PS:%s", slots[0].c_str(), slots[1].c_str());
-}
-
 // BBHOST_GX_NATIVE_COPIES=0 (checks): the GX buffer-copy passes dispatch their
 // compute copies as before. =2 (checks) writes the copy token and still runs
 // the pass, so the host copy lands just before the compute one. By default, with native draws on, a call of either
@@ -2979,7 +2677,7 @@ std::uint64_t native_copy(Kind kind, const std::uint64_t* f) {
     } else if (!gx_constant_buffer_at(f[4])) {
         host_gpu_shadow_gx_settled(f[2], f[0] & 0xffffffffull);
     }
-    if (!g_native_copies || g_native != 2 || g_backend != 1) return 0;
+    if (!g_native_copies) return 0;
     if (!(g_copy_kinds & (kind == kCopyBuffers ? 1 : 2))) return 0;
     const std::uint64_t cb = f[5];
     std::vector<GuestCopy> copies;
@@ -3094,7 +2792,7 @@ std::uint64_t fill_token(std::uint64_t ctx, std::vector<GuestFill>&& fills) {
 
 // f: rdi ctx, rsi resource, rdx offset, rcx bytes, r8 value*.
 std::uint64_t native_fill(const std::uint64_t* f) {
-    if (!g_native_fills || g_native != 2 || g_backend != 1) return 0;
+    if (!g_native_fills) return 0;
     const std::uint64_t ctx = f[5], res = f[4], value = f[1];
     const std::uint64_t memory = res ? rd64(res + 8) : 0;
     if (!memory || !value) return 0;
@@ -3287,7 +2985,7 @@ std::atomic<std::uint64_t> g_cc_calls{0}, g_cc_tokens{0}, g_cc_refused{0}, g_cc_
 // f: rdi ctx, rsi -, rdx the destination buffer's holder, rcx the byte offset,
 // r8 the UAV view (+0x08 its buffer's holder: memory +0x20, size +0x30).
 std::uint64_t native_count_copy(const std::uint64_t* f) {
-    if (!g_count_copies || g_native != 2 || g_backend != 1) return 0;
+    if (!g_count_copies) return 0;
     const std::uint64_t ctx = f[5], dst_holder = f[3], uav = f[1];
     const std::uint32_t offset = static_cast<std::uint32_t>(f[2]);
     g_cc_calls.fetch_add(1, std::memory_order_relaxed);
@@ -3323,8 +3021,8 @@ std::uint64_t native_count_copy(const std::uint64_t* f) {
 // resource (0x1486d60 nonzero) fills it through 0x2ab5380, which the hook
 // above takes; the per-slice path is taken here.
 std::uint64_t native_clear_rtv(const std::uint64_t* f) {
-    if (g_clear_views && g_native == 2 && g_backend == 1 && clear_rtv_view(f) && g_clear_views == 2) return 1;
-    if (!g_native_fills || g_native != 2 || g_backend != 1) return 0;
+    if (g_clear_views && clear_rtv_view(f) && g_clear_views == 2) return 1;
+    if (!g_native_fills) return 0;
     const std::uint64_t ctx = f[5], view = f[4], res = f[3], value = f[2];
     if (!view || !res || !value) return 0;
     if (hle_call_guest<std::int64_t>(guest_fn(0x1486d60), view) & 0xff) {
@@ -3395,7 +3093,7 @@ bool dxgi_bc(std::uint32_t fmt, std::uint32_t* bytes_per_block) {
 }
 
 std::uint64_t native_upload(const std::uint64_t* f) {
-    if (!g_native_uploads || g_native != 2 || g_backend != 1) return 0;
+    if (!g_native_uploads) return 0;
     // rdi is the command buffer (ctx + 0x10): the method's bookkeeping and
     // dirty flags address it as such (ctx + 0xb478 is its +0xb468).
     const std::uint64_t ctx = f[5] - 0x10, res = f[4], desc = f[3], box = f[1];
@@ -3520,7 +3218,7 @@ std::atomic<std::uint64_t> g_icopy_calls{0}, g_icopy_tokens{0}, g_icopy_not_2d{0
     g_icopy_unmatched{0}, g_icopy_unwritten{0};
 
 std::uint64_t native_copy_texture(const std::uint64_t* f) {
-    if (!g_native_image_copies || g_native != 2 || g_backend != 1) return 0;
+    if (!g_native_image_copies) return 0;
     const std::uint64_t ctx = f[5], dst = f[4], src = f[7], box = f[9];
     const std::uint32_t dst_sub = static_cast<std::uint32_t>(f[3]), src_sub = static_cast<std::uint32_t>(f[8]);
     const std::uint32_t dst_x = static_cast<std::uint32_t>(f[2]), dst_y = static_cast<std::uint32_t>(f[1]);
@@ -3606,8 +3304,7 @@ std::uint64_t native_copy_texture(const std::uint64_t* f) {
 // for. 0x15fbc40(ctx, index count, index VA, ...) runs a prep, the commit
 // 0x15f9720, the DRAW_INDEX_2 emitter 0x1474360 and a post-draw; its Gnm
 // command buffer is *(ctx + 8), the same struct GX contexts hold at +0x10.
-// Set with the other modes once the backend is known: 5 (draws from their
-// tokens) by default when the GX backend is on, as BBHOST_GX_NATIVE is.
+// Set with the other modes at the arm: 5 (draws from their tokens) by default.
 int g_native_yebis = 0;
 std::mutex g_yebis_mu;
 std::unordered_map<std::uint64_t, GxYebisDraw> g_yebis_draws;             // under g_yebis_mu
@@ -5713,8 +5410,7 @@ void report() {
 
 // f: rdi HAL, esi count, (instanced: ecx instances), r8 index offset.
 std::uint64_t native_scaleform_draw(Kind kind, const std::uint64_t* f) {
-    if (!g_native_scaleform || g_backend != 1) return 0;
-    if (g_native_scaleform == 2 && g_native != 2) return 0;
+    if (!g_native_scaleform) return 0;
     g_sf_calls[kind - kScaleformDraw].fetch_add(1, std::memory_order_relaxed);
     ScaleformDraw d;
     SfRefusal why = kSfRefNoBuilder;
@@ -5803,7 +5499,7 @@ bool wrapper_complete_inputs(std::uint64_t cb, GpuDrawInputs& in, std::uint32_t*
 // not taken, 1 a token was written and the packet still goes (shadow), 2 the
 // token replaces the packet.
 int wrapper_draw(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
-    if (!g_native_utility || g_backend != 1) return 0;
+    if (!g_native_utility) return 0;
     const bool gx_caller = caller >= kGxImmediateLo && caller < kGxImmediateHi;
     if (gx_caller) return 0;
     if (kind == kEmitDispatch || kind == kEmitDispatchIndirect || kind == kEmitDispatchQueue) return 0;  // compute keeps its packets
@@ -5818,7 +5514,6 @@ int wrapper_draw(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
         if (g_wd_other_callers.size() < 64 || g_wd_other_callers.count(caller)) ++g_wd_other_callers[caller];
         return 0;
     }
-    if (g_native_utility == 2 && g_native != 2) return 0;
     ScaleformDraw d;
     GpuDrawInputs& in = d.in;
     in = GpuDrawInputs{};
@@ -6214,9 +5909,8 @@ void write_cs_image(std::uint64_t cb, const ComputeWrapperState* w, bool indirec
 constexpr std::uint64_t kYebisDispatchSite = 0x15fbd4a;  // yebis_gnm_dispatch's call of the dispatch emitter returns here
 void check_yebis_dispatch(const std::uint32_t* user, std::uint32_t loaded);
 int wrapper_dispatch(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
-    if (!g_native_dispatch || g_backend != 1) return 0;
+    if (!g_native_dispatch) return 0;
     if (kind != kEmitDispatch && kind != kEmitDispatchQueue && kind != kEmitDispatchIndirect) return 0;
-    if (g_native_dispatch == 2 && g_native != 2) return 0;
     GxCostTimer hook_timer(kCostDispatchHook);
     const std::uint64_t cb = f[5];
     ComputeWrapperState w_copy;
@@ -6377,7 +6071,7 @@ thread_local std::uint32_t t_yd_user[16] = {};
 thread_local std::uint16_t t_yd_written = 0;
 
 std::uint64_t native_yebis_dispatch(const std::uint64_t* f) {
-    const int mode = (g_native_yebis == 5 && g_native_dispatch == 2 && g_native == 2 && g_backend == 1) ? g_yebis_dispatch : 0;
+    const int mode = (g_native_yebis == 5 && g_native_dispatch == 2) ? g_yebis_dispatch : 0;
     if (!mode) return 0;
     const std::uint64_t ctx = f[5];
     const std::uint64_t state = ctx ? rd64(ctx + 0x28) : 0, cb = ctx ? rd64(ctx + 8) : 0;
@@ -6785,8 +6479,8 @@ void report_dispatch_tokens() {
 // and the stencil; the host's HTILE clear applies both at the target's next
 // draw, so the draw is not needed.
 std::uint64_t native_clear_pass(const std::uint64_t* f) {
-    if (g_clear_views && g_native == 2 && g_backend == 1 && clear_dsv_view(f) && g_clear_views == 2) return 1;
-    if (!(g_native_passes & 4) || g_native != 2 || g_backend != 1 || !g_native_fills) return 0;
+    if (g_clear_views && clear_dsv_view(f) && g_clear_views == 2) return 1;
+    if (!(g_native_passes & 4) || !g_native_fills) return 0;
     const std::uint64_t ctx = f[5], view = f[4], res = f[3];
     if (!ctx || !view || !res) return 0;
     const std::uint32_t stencil = static_cast<std::uint32_t>(f[2]) & 0xff;
@@ -6908,7 +6602,7 @@ GUEST_ABI std::uint64_t gx_hook(std::uint64_t id, const std::uint64_t* f) {
     if (id == kCopyBuffers || id == kCopyBuffer) return native_copy(static_cast<Kind>(id), f);
     if (id == kYebisDraw) return native_yebis(f);
     if (id == kClearColour) {
-        if ((g_native_passes & 2) && g_native == 2 && g_backend == 1) {
+        if (g_native_passes & 2) {
             g_wd_skipped_colour.fetch_add(1, std::memory_order_relaxed);
             clear_colour_cost(f);
             return 1;
@@ -6922,7 +6616,7 @@ GUEST_ABI std::uint64_t gx_hook(std::uint64_t id, const std::uint64_t* f) {
     if (id >= kScaleformDraw && id <= kScaleformDrawAuto) return native_scaleform_draw(static_cast<Kind>(id), f);
     if (id >= kSetIndexBuffer && id <= kSetCsQueue) return wrapper_note(static_cast<Kind>(id), f);
     if (id == kDepthDecompress) {
-        if (!(g_native_passes & 1) || g_native != 2 || g_backend != 1) return 0;
+        if (!(g_native_passes & 1)) return 0;
         g_wd_skipped_depth.fetch_add(1, std::memory_order_relaxed);
         return 1;
     }
@@ -6936,7 +6630,6 @@ GUEST_ABI std::uint64_t gx_hook(std::uint64_t id, const std::uint64_t* f) {
         GxRec& r = t_last;
         r.kind = static_cast<Kind>(id);
         r.native_id = 0;
-        r.tess = false;  // the record is reused; a stale flag would count every draw as one
         r.tid = tid();
         r.ret = ret;
         r.ctx = f[5];
@@ -6956,87 +6649,22 @@ GUEST_ABI std::uint64_t gx_hook(std::uint64_t id, const std::uint64_t* f) {
         } else {
             GxCostTimer timer(kCostCall);
             snapshot(r, r.state);
-            // A tessellated draw builds its inputs from GX and takes
-            // a token, so it writes no packets - which leaves nothing but
-            // indirect draws building any. On by default: the state and the
-            // user data are checked field by field against the registers the
-            // draw would have written (0 differing over 379,602 draws,
-            // including the patch count), three soaks each way put main-loop
-            // work inside the run-to-run spread with fewer stalls and hitches,
-            // and no frame goes over the brightness mark.
-            // BBHOST_GX_TESS_NATIVE=0 puts them back on the packet path.
-            static const bool tess_native = [] {
-                const char* e = std::getenv("BBHOST_GX_TESS_NATIVE");
-                return !(e && e[0] == '0');
-            }();
-            r.in_ok = g_backend && build_inputs(r, r.in, tess_native);
+            // Every draw builds its inputs from GX and takes a token, a
+            // tessellated one included (its state and user data were checked
+            // field by field against the registers it would have written: 0
+            // differing over 379,602 draws, the patch count included).
+            r.in_ok = build_inputs(r, r.in);
             if (r.in_ok && !r.in.program_fp) r.in.program_fp = program_fingerprint(r.in);  // build_inputs' link entry may have it
-            if (g_native && g_backend == 1) {
-                if (r.kind > kDrawIndexedIndirect) g_native_skipped.add(1, kSkipKind);
-                else if (!tess_native && (r.st[1].shader || r.st[2].shader)) g_native_skipped.add(1, kSkipTess);
-                else if (!r.in_ok) g_native_skipped.add(1, kSkipInputs);
-                if (r.st[3].shader && g_gs_object_draws.fetch_add(1, std::memory_order_relaxed) < 6) {
-                    host_log("gx-native: %s from 0x%llx binds a geometry-shader object 0x%llx (VS 0x%llx, PS 0x%llx)%s%s",
-                             kKindName[r.kind], static_cast<ull>(bn(r.ret)), static_cast<ull>(r.st[3].shader), static_cast<ull>(r.st[0].shader),
-                             static_cast<ull>(r.st[4].shader), r.indirect_va ? ", indirect" : "",
-                             r.in.gs ? "; it carries the GS" : "; drawn as VS/PS");
-                }
+            if (r.kind > kDrawIndexedIndirect) g_native_skipped.add(1, kSkipKind);
+            else if (!r.in_ok) g_native_skipped.add(1, kSkipInputs);
+            if (r.st[3].shader && g_gs_object_draws.fetch_add(1, std::memory_order_relaxed) < 6) {
+                host_log("gx-native: %s from 0x%llx binds a geometry-shader object 0x%llx (VS 0x%llx, PS 0x%llx)%s%s",
+                         kKindName[r.kind], static_cast<ull>(bn(r.ret)), static_cast<ull>(r.st[3].shader), static_cast<ull>(r.st[0].shader),
+                         static_cast<ull>(r.st[4].shader), r.indirect_va ? ", indirect" : "",
+                         r.in.gs ? "; it carries the GS" : "; drawn as VS/PS");
             }
-            // The tessellated draws are the packet path. With
-            // BBHOST_GX_NATIVE=1 they get a token too - nothing is suppressed,
-            // it only records what the draw's own packets then set.
-            if (g_native == 1 && g_backend == 1 && !tess_native && r.kind <= kDrawIndexedInstanced && !r.st[3].shader &&
-                (r.st[1].shader || r.st[2].shader)) {
-                r.native_id = write_native_token(r.ctx);
-                if (r.native_id) {
-                    r.tess = true;
-                    g_tess_shadowed.fetch_add(1, std::memory_order_relaxed);
-                }
-            }
-            if (g_native && g_backend == 1 && r.in_ok && r.kind <= kDrawIndexedIndirect &&
-                (tess_native || (!r.st[1].shader && !r.st[2].shader))) {
-                if (g_native == 2) {
-                    if (native_draw_call(r)) return 1;
-                } else {
-                    r.native_id = write_native_token(r.ctx);
-                    t_call_records = r.native_id ? snapshot_records(r) : nullptr;
-                }
-            }
+            if (r.in_ok && native_draw_call(r)) return 1;
         }
-        if (!in_window(flip)) return 0;
-        std::lock_guard<std::mutex> lk(g_mu);
-        ++g.calls[id];
-        ++g.callers[{static_cast<int>(id), bn(ret)}];
-        ++g.ctxs[{r.tid, r.ctx}];
-        if (is_dispatch(static_cast<int>(id))) {
-            ++g.cs_calls;
-            if (r.st[5].shader) {
-                ++g.cs_set;
-                g.cs_samplers += r.st[5].samplers;
-                g.cs_srvs += r.st[5].srvs;
-                g.cs_cbs += r.st[5].cbs;
-            }
-            return 0;
-        }
-        if (id == kCommit) return 0;
-        ++g.gx_state;
-        ++g.topo[r.topo];
-        ++g.ib_fmt[r.ib_fmt];
-        ++g.vbs[r.vbs];
-        ++g.rtvs[r.rtvs];
-        ++g.stencil[r.stencil_ref];
-        g.dsv += r.dsv != 0;
-        g.blend += r.blend != 0;
-        g.ds += r.ds != 0;
-        g.pre += r.pre != 0;
-        for (int k = 0; k < 6; ++k) {
-            if (!r.st[k].shader) continue;
-            ++g.stage_set[k];
-            g.stage_samplers[k] += r.st[k].samplers;
-            g.stage_srvs[k] += r.st[k].srvs;
-            g.stage_cbs[k] += r.st[k].cbs;
-        }
-        if (g.op1.size() < 4096 || g.op1.count(r.op1)) ++g.op1[r.op1];
         return 0;
     }
     // Emitter: the first argument is the Gnm command buffer {+0x8 end, +0x10 write pointer}.
@@ -7048,113 +6676,20 @@ GUEST_ABI std::uint64_t gx_hook(std::uint64_t id, const std::uint64_t* f) {
     int wd = wrapper_draw(static_cast<Kind>(id), f, caller);
     if (!wd) wd = wrapper_dispatch(static_cast<Kind>(id), f, caller);
     if (g_gnm_sources) note_source(cb, cmd, end, wd == 2 ? kSourceWrapper : caller);
-    if (wd == 2) return 1;
-    // Dispatch records serve only the coverage trace, unlike draw records
-    // which also supply the renderer. Do not retain them outside its window.
-    const bool keep_record = id < kEmitDispatch || id > kEmitDispatchQueue || in_window(flip);
-    const bool from_gx = caller >= kGxImmediateLo && caller < kGxImmediateHi && t_last.kind < kEmitAuto;
-    GxRecordsPtr records;
-    if (keep_record && from_gx && g_backend && sample_bindings()) {
-        GxCostTimer records_timer(kCostRecords);
-        records = snapshot_records(t_last);  // after the commit, before the lock
-    }
-    if (from_gx && t_call_records) {
-        if (records && t_last.native_id) compare_call_records(*t_call_records, *records, t_last);
-        t_call_records.reset();
-    }
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (in_window(flip)) {
-        ++g.calls[id];
-        if (from_gx) {
-            ++g.emit_gx[id];
-        } else {
-            ++g.callers[{static_cast<int>(id), caller}];
-        }
-        if (end < cmd + 64) ++g.near_end;
-    }
-    if (!keep_record) return 0;
-    if (g_by_packet.size() > (1u << 20)) g_by_packet.clear();
-    EmitRec& e = g_by_packet[cmd];
-    e.kind = static_cast<Kind>(id);
-    e.ret = ret;
-    e.flip = flip;
-    e.gx = from_gx;
-    if (from_gx) e.rec = t_last;
-    e.records = std::move(records);
-    g_packet_order.emplace_back(cmd, flip);
-    while (g_packet_order.front().second + kPacketMaxAge < flip) {
-        // Unless the same write pointer was emitted again since (a newer flip).
-        const auto it = g_by_packet.find(g_packet_order.front().first);
-        if (it != g_by_packet.end() && it->second.flip == g_packet_order.front().second) g_by_packet.erase(it);
-        g_packet_order.pop_front();
-    }
-    return 0;
+    // Anything else is a draw or dispatch left to its packet (counted where it was left: the hooks' fallbacks by
+    // reason), which no command processor runs.
+    return wd == 2 ? 1 : 0;
 }
 
-// The GX objects of the draw hle_gx_trace_draw last matched on this (CP)
-// thread, for hle_gx_trace_objects.
+// The GX objects of the Scaleform draw last taken on this (CP) thread, for
+// hle_gx_trace_objects.
 thread_local GxDrawObjects t_objects;
 thread_local bool t_objects_valid = false;
-thread_local GxRecordsPtr t_records;  // keeps t_objects.records alive
 // The token draw being drawn, in its slot (or taken from the
 // overflow map), until hle_gx_native_release.
 thread_local NativeSlot* t_native_slot = nullptr;
 thread_local NativeDraw t_native_overflow;
 thread_local const GxDrawObjects* t_native_objects = nullptr;
-
-// Fills t_objects from a GX call record: context, state block, shaders and,
-// for the immediate draws, the geometry the call gives (count, instances; for
-// indexed draws the first index at INDEX_BASE, the index buffer's +0x20 plus
-// the state's u32 +0x1c, 0x2abba30, + start * index size; a set byte +0x40
-// renames the buffer through 0x2ad0ff0), the input layout's fetch shader and
-// the vertex table.
-void objects_from_call(const GxRec& r, GxRecordsPtr records) {
-    build_objects(r, t_objects);
-    t_records = std::move(records);
-    t_objects.records = t_records.get();
-    t_objects_valid = true;
-}
-
-// The emitter's write pointer is the packet, unless it wrote something first.
-bool take_record(std::uint64_t packet_va, EmitRec& e) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    for (std::uint64_t d = 0; d <= 64; d += 4) {
-        const auto it = g_by_packet.find(packet_va - d);
-        if (it == g_by_packet.end()) continue;
-        e = std::move(it->second);
-        g_by_packet.erase(it);
-        return true;
-    }
-    return false;
-}
-
-// Which stage holds the bound program: look for its program-address register
-// value (PGM_LO) in the structures each stage's shader object points at.
-void scan_program(const GxRec& r, int lo, int hi, std::uint32_t a, char ca, std::uint32_t b, char cb,
-                  std::vector<std::tuple<int, int, char>>& hits) {
-    for (int k = lo; k <= hi; ++k) {
-        std::uint64_t obj[48];
-        if (!r.st[k].shader || !safe_read(r.st[k].shader, obj, sizeof obj)) continue;
-        for (int i = 0; i < 48; ++i) {
-            std::uint32_t dw[64];
-            if (obj[i] < 0x10000 || !safe_read(obj[i], dw, sizeof dw)) continue;
-            for (int j = 0; j < 64; ++j) {
-                if (a >= 0x100 && dw[j] == a) hits.emplace_back(k, i, ca);
-                if (b >= 0x100 && dw[j] == b) hits.emplace_back(k, i, cb);
-            }
-        }
-    }
-}
-
-void print_summary();
-
-template <typename K>
-std::vector<std::pair<K, std::uint64_t>> top(const std::map<K, std::uint64_t>& m, std::size_t n) {
-    std::vector<std::pair<K, std::uint64_t>> v(m.begin(), m.end());
-    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
-    if (v.size() > n) v.resize(n);
-    return v;
-}
 
 void appendf(std::string& s, const char* fmt, ...) {
     char buf[256];
@@ -7163,389 +6698,6 @@ void appendf(std::string& s, const char* fmt, ...) {
     std::vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     s += buf;
-}
-
-std::string hist(const std::map<std::uint32_t, std::uint64_t>& m, std::size_t n) {
-    std::string s;
-    for (const auto& [k, v] : top(m, n)) appendf(s, " 0x%x:%llu", k, static_cast<ull>(v));
-    return s;
-}
-
-// Layout probes: where the command processor's register and user-data values
-// for a draw sit inside the GX objects the draw was recorded with.
-enum ObjKind { kObjRtv, kObjRtvRes, kObjDsv, kObjDsvRes, kObjBlend, kObjDs, kObjRaster, kObjLayout, kObjKinds };
-const char* const kObjName[kObjKinds] = {"RTV0",  "RTV0 resource", "DSV",        "DSV resource",
-                                         "blend", "depth-stencil", "rasterizer", "input layout"};
-struct RegProbe {
-    const char* name;
-    int reg;  // context register index
-};
-const RegProbe kRegProbes[] = {
-    {"CB_COLOR0_BASE", 0x318},        {"CB_COLOR0_PITCH", 0x319},        {"CB_COLOR0_SLICE", 0x31a},
-    {"CB_COLOR0_VIEW", 0x31b},        {"CB_COLOR0_INFO", 0x31c},         {"CB_COLOR0_ATTRIB", 0x31d},
-    {"CB_COLOR0_DIM", 0x31e},         {"DB_DEPTH_VIEW", 0x002},          {"DB_HTILE_DATA_BASE", 0x005},
-    {"DB_Z_INFO", 0x010},             {"DB_STENCIL_INFO", 0x011},        {"DB_Z_READ_BASE", 0x012},
-    {"DB_STENCIL_READ_BASE", 0x013},  {"DB_Z_WRITE_BASE", 0x014},        {"DB_STENCIL_WRITE_BASE", 0x015},
-    {"DB_DEPTH_SIZE", 0x016},         {"CB_COLOR_CONTROL", 0x202},       {"CB_BLEND0_CONTROL", 0x1e0},
-    {"CB_BLEND1_CONTROL", 0x1e1},     {"CB_TARGET_MASK", 0x08e},         {"CB_SHADER_MASK", 0x08f},
-    {"DB_DEPTH_CONTROL", 0x200},      {"DB_STENCILCONTROL", 0x10b},      {"DB_STENCILREFMASK", 0x10c},
-    {"DB_STENCILREFMASK_BF", 0x10d},  {"DB_SHADER_CONTROL", 0x203},      {"PA_CL_CLIP_CNTL", 0x204},
-    {"PA_SU_SC_MODE_CNTL", 0x205},    {"PA_SC_MODE_CNTL_0", 0x292},      {"PA_SC_MODE_CNTL_1", 0x293},
-    {"PA_SU_POLY_OFFSET_DB_FMT_CNTL", 0x2de}, {"PA_SU_POLY_OFFSET_CLAMP", 0x2df},
-    {"PA_SU_POLY_OFFSET_FRONT_SCALE", 0x2e0}, {"PA_SU_VTX_CNTL", 0x2f9},
-};
-constexpr int kRegProbeCount = static_cast<int>(sizeof(kRegProbes) / sizeof(kRegProbes[0]));
-std::atomic<std::int64_t> g_probe_budget{400};
-
-struct ProbeStats {
-    std::uint64_t draws = 0;
-    std::uint64_t samples[64] = {};                                // nonzero values per register probe
-    std::map<std::tuple<int, int, int>, std::uint64_t> reg_hits;   // (probe, object, byte offset)
-    std::uint64_t vp_ok = 0, vp_bad = 0, sc_generic = 0, sc_vport = 0, sc_neither = 0;
-    std::vector<std::string> vp_samples, sc_samples;
-    std::uint64_t layout_tested = 0;
-    std::map<int, std::uint64_t> layout_user;                      // VS user-data index = input layout +0x10
-    std::uint64_t srv_tested = 0, smp_tested = 0, cb_tested = 0, cb_size_ok = 0;
-    std::map<std::pair<int, char>, std::uint64_t> srv_user;        // (PS user-data index, table / direct)
-    std::map<std::tuple<int, int, char>, std::uint64_t> smp_user;  // (object offset, PS user-data index, t/d)
-    std::map<std::pair<int, int>, std::uint64_t> cb_user;          // (object offset, PS user-data index)
-    std::vector<std::uint64_t> ps_shaders;                         // a few PS shader objects to decode
-};
-ProbeStats g_probe;  // under g_mu
-
-float ctx_float(const std::uint32_t* ctx, int i) {
-    float v;
-    std::memcpy(&v, &ctx[i], 4);
-    return v;
-}
-std::uint64_t user_pair(const std::uint32_t* user, int k) {
-    return user[k] | static_cast<std::uint64_t>(user[k + 1]) << 32;
-}
-bool nonzero(const std::uint8_t* b, std::size_t n) {
-    for (std::size_t i = 0; i < n; ++i) {
-        if (b[i]) return true;
-    }
-    return false;
-}
-
-void probe_draw(const GxRec& r, const std::uint32_t* sh, const std::uint32_t* ctx) {
-    std::uint64_t ptrs[kObjKinds] = {r.rtv0, 0, r.dsv, 0, r.blend, r.ds, r.raster, r.op1};
-    if (r.rtv0) safe_read(r.rtv0 + 8, &ptrs[kObjRtvRes], 8);
-    if (r.dsv) safe_read(r.dsv + 8, &ptrs[kObjDsvRes], 8);
-    std::uint32_t mem[kObjKinds][96];
-    bool have[kObjKinds] = {};
-    for (int k = 0; k < kObjKinds; ++k) have[k] = ptrs[k] >= 0x10000 && safe_read(ptrs[k], mem[k], sizeof(mem[k]));
-    std::vector<std::tuple<int, int, int>> reg_hits;
-    std::vector<int> sampled;
-    for (int q = 0; q < kRegProbeCount; ++q) {
-        const std::uint32_t v = ctx[kRegProbes[q].reg];
-        if (v < 2) continue;
-        sampled.push_back(q);
-        for (int k = 0; k < kObjKinds; ++k) {
-            if (!have[k]) continue;
-            for (int j = 0; j < 96; ++j) {
-                if (mem[k][j] == v) reg_hits.emplace_back(q, k, j * 4);
-            }
-        }
-    }
-
-    // Viewport 0 (D3D x y w h minz maxz) against PA_CL_VPORT scale / offset.
-    const float xs = ctx_float(ctx, 0x10f), xo = ctx_float(ctx, 0x110), ys = ctx_float(ctx, 0x111),
-                yo = ctx_float(ctx, 0x112), zs = ctx_float(ctx, 0x113), zo = ctx_float(ctx, 0x114);
-    const auto close = [](float a, float b) { return std::fabs(a - b) < 0.01f; };
-    const bool vp_ok = close(xs, r.vp[2] * 0.5f) && close(xo, r.vp[0] + r.vp[2] * 0.5f) &&
-                       close(std::fabs(ys), r.vp[3] * 0.5f) && close(yo, r.vp[1] + r.vp[3] * 0.5f) &&
-                       close(zs, r.vp[5] - r.vp[4]) && close(zo, r.vp[4]);
-    // Scissor 0 (l t r b) against the generic and viewport-0 scissor registers.
-    const auto rect = [ctx](int tl, int br) {
-        return std::array<int, 4>{static_cast<int>(ctx[tl] & 0x7fff), static_cast<int>((ctx[tl] >> 16) & 0x7fff),
-                                  static_cast<int>(ctx[br] & 0x7fff), static_cast<int>((ctx[br] >> 16) & 0x7fff)};
-    };
-    const std::array<int, 4> gx_sc{r.sc[0], r.sc[1], r.sc[2], r.sc[3]};
-    const bool sc_generic = rect(0x90, 0x91) == gx_sc, sc_vport = rect(0x94, 0x95) == gx_sc;
-
-    // Input layout +0x10 in the VS user data.
-    const std::uint32_t* vs_user = &sh[0x4c];
-    const std::uint32_t* ps_user = &sh[0x0c];
-    std::uint64_t fetch = 0;
-    std::vector<int> layout_k;
-    const bool layout_tested = r.op1 && safe_read(r.op1 + 0x10, &fetch, 8) && fetch;
-    if (layout_tested) {
-        for (int k = 0; k < 15; ++k) {
-            if (user_pair(vs_user, k) == fetch) layout_k.push_back(k);
-        }
-    }
-
-    // PS SRVs: view +0x10 (32 bytes) as a table entry behind PS user data, or directly in it.
-    std::vector<std::pair<int, char>> srv_hits;
-    int srv_tested = 0;
-    for (int i = 0; i < r.nsrv; ++i) {
-        std::uint8_t b[32];
-        if (!safe_read(r.srv[i].obj + 0x10, b, sizeof(b)) || !nonzero(b, sizeof(b))) continue;
-        ++srv_tested;
-        for (int k = 0; k < 15; ++k) {
-            if (k < 13 && std::memcmp(&ps_user[k], b, 16) == 0) srv_hits.emplace_back(k, 'd');
-            const std::uint64_t t = user_pair(ps_user, k);
-            std::uint8_t e[32];
-            if (t >= 0x10000 && safe_read(t + 32ull * r.srv[i].slot, e, sizeof(e)) && std::memcmp(e, b, 32) == 0) {
-                srv_hits.emplace_back(k, 't');
-            }
-        }
-    }
-    // PS samplers: 32 bytes at some object offset, as a table entry or directly.
-    std::vector<std::tuple<int, int, char>> smp_hits;
-    int smp_tested = 0;
-    for (int i = 0; i < r.nsmp; ++i) {
-        std::uint8_t o[0x48];
-        if (!safe_read(r.smp[i].obj, o, sizeof(o))) continue;
-        ++smp_tested;
-        for (int k = 0; k < 15; ++k) {
-            const std::uint64_t t = user_pair(ps_user, k);
-            std::uint8_t e[32];
-            const bool te = t >= 0x10000 && safe_read(t + 32ull * r.smp[i].slot, e, sizeof(e));
-            for (int off = 0; off + 32 <= 0x48; off += 8) {
-                if (!nonzero(o + off, 32)) continue;
-                if (te && std::memcmp(o + off, e, 32) == 0) smp_hits.emplace_back(off, k, 't');
-                if (k < 13 && std::memcmp(o + off, &ps_user[k], 16) == 0) smp_hits.emplace_back(off, k, 'd');
-            }
-        }
-    }
-    // PS constant buffers: an object qword equal to a PS user-data address.
-    std::vector<std::pair<int, int>> cb_hits;
-    int cb_tested = 0, cb_size_ok = 0;
-    for (int i = 0; i < r.ncb; ++i) {
-        std::uint64_t q[16];
-        if (!safe_read(r.cb[i].obj, q, sizeof(q))) continue;
-        ++cb_tested;
-        const std::uint32_t size = static_cast<std::uint32_t>(q[5] >> 32);  // +0x2c
-        bool size_ok = false;
-        for (int k = 0; k < 15; ++k) {
-            const std::uint64_t u = user_pair(ps_user, k);
-            if (u < 0x10000) continue;
-            for (int j = 0; j < 16; ++j) {
-                if (q[j] != u) continue;
-                cb_hits.emplace_back(j * 8, k);
-                if (k < 14 && ps_user[k + 2] == size) size_ok = true;
-            }
-        }
-        cb_size_ok += size_ok;
-    }
-
-    std::lock_guard<std::mutex> lk(g_mu);
-    ProbeStats& p = g_probe;
-    ++p.draws;
-    for (int q : sampled) ++p.samples[q];
-    for (const auto& h : reg_hits) ++p.reg_hits[h];
-    (vp_ok ? p.vp_ok : p.vp_bad)++;
-    if (!vp_ok && p.vp_samples.size() < 4) {
-        std::string s;
-        appendf(s, "GX %.1f %.1f %.1f %.1f %.3f %.3f; PA_CL_VPORT scale/offset x %.1f %.1f y %.1f %.1f z %.3f %.3f", r.vp[0],
-                r.vp[1], r.vp[2], r.vp[3], r.vp[4], r.vp[5], xs, xo, ys, yo, zs, zo);
-        p.vp_samples.push_back(s);
-    }
-    p.sc_generic += sc_generic;
-    p.sc_vport += sc_vport;
-    if (!sc_generic && !sc_vport) {
-        ++p.sc_neither;
-        if (p.sc_samples.size() < 4) {
-            std::string s;
-            const auto g1 = rect(0x90, 0x91), g2 = rect(0x94, 0x95);
-            appendf(s, "GX %d %d %d %d; generic %d %d %d %d; vport0 %d %d %d %d", r.sc[0], r.sc[1], r.sc[2], r.sc[3], g1[0],
-                    g1[1], g1[2], g1[3], g2[0], g2[1], g2[2], g2[3]);
-            p.sc_samples.push_back(s);
-        }
-    }
-    p.layout_tested += layout_tested;
-    for (int k : layout_k) ++p.layout_user[k];
-    p.srv_tested += static_cast<std::uint64_t>(srv_tested);
-    for (const auto& h : srv_hits) ++p.srv_user[h];
-    p.smp_tested += static_cast<std::uint64_t>(smp_tested);
-    for (const auto& h : smp_hits) ++p.smp_user[h];
-    p.cb_tested += static_cast<std::uint64_t>(cb_tested);
-    p.cb_size_ok += static_cast<std::uint64_t>(cb_size_ok);
-    for (const auto& h : cb_hits) ++p.cb_user[h];
-    if (r.st[4].shader && p.ps_shaders.size() < 4 &&
-        std::find(p.ps_shaders.begin(), p.ps_shaders.end(), r.st[4].shader) == p.ps_shaders.end()) {
-        p.ps_shaders.push_back(r.st[4].shader);
-    }
-}
-
-void print_probes(std::string& s) {
-    const ProbeStats& p = g_probe;
-    host_log("gx: layout probes over %llu GX draws (command-processor values found inside the draw's GX objects)",
-             static_cast<ull>(p.draws));
-    for (int q = 0; q < kRegProbeCount; ++q) {
-        std::map<std::pair<int, int>, std::uint64_t> by;
-        for (const auto& [key, v] : p.reg_hits) {
-            if (std::get<0>(key) == q) by[{std::get<1>(key), std::get<2>(key)}] += v;
-        }
-        s.clear();
-        for (const auto& [ko, v] : top(by, 3)) appendf(s, " %s+0x%x:%llu", kObjName[ko.first], ko.second, static_cast<ull>(v));
-        host_log("gx:   %s (nonzero in %llu):%s", kRegProbes[q].name, static_cast<ull>(p.samples[q]), s.c_str());
-    }
-    host_log("gx:   viewport 0 -> PA_CL_VPORT: %llu ok / %llu bad", static_cast<ull>(p.vp_ok), static_cast<ull>(p.vp_bad));
-    for (const auto& v : p.vp_samples) host_log("gx:     %s", v.c_str());
-    host_log("gx:   scissor 0 = generic scissor in %llu, = viewport-0 scissor in %llu, neither in %llu",
-             static_cast<ull>(p.sc_generic), static_cast<ull>(p.sc_vport), static_cast<ull>(p.sc_neither));
-    for (const auto& v : p.sc_samples) host_log("gx:     %s", v.c_str());
-    s.clear();
-    for (const auto& [k, v] : top(p.layout_user, 4)) appendf(s, " %d:%llu", k, static_cast<ull>(v));
-    host_log("gx:   input layout +0x10 found at VS user data (of %llu):%s", static_cast<ull>(p.layout_tested), s.c_str());
-    s.clear();
-    for (const auto& [kt, v] : top(p.srv_user, 6)) {
-        appendf(s, " %s %d:%llu", kt.second == 't' ? "table at" : "direct at", kt.first, static_cast<ull>(v));
-    }
-    host_log("gx:   PS texture view +0x10, 32 bytes (%llu tested): PS user data%s", static_cast<ull>(p.srv_tested), s.c_str());
-    s.clear();
-    for (const auto& [h, v] : top(p.smp_user, 6)) {
-        appendf(s, " +0x%x %s %d:%llu", std::get<0>(h), std::get<2>(h) == 't' ? "table at" : "direct at", std::get<1>(h),
-                static_cast<ull>(v));
-    }
-    host_log("gx:   PS sampler object (%llu tested): PS user data%s", static_cast<ull>(p.smp_tested), s.c_str());
-    s.clear();
-    for (const auto& [h, v] : top(p.cb_user, 6)) appendf(s, " +0x%x = user data %d:%llu", h.first, h.second, static_cast<ull>(v));
-    host_log("gx:   PS constant buffer object (%llu tested, size +0x2c matched in %llu):%s", static_cast<ull>(p.cb_tested),
-             static_cast<ull>(p.cb_size_ok), s.c_str());
-    // The commit walks a shader object's user-data descriptors: pointer +0xe0,
-    // count +0xe8, 4-byte entries {type, user-data slot, resource slot, -}.
-    for (const std::uint64_t obj : p.ps_shaders) {
-        std::uint64_t head[2] = {};
-        s.clear();
-        if (safe_read(obj + 0xe0, head, sizeof(head))) {
-            const std::uint32_t n = std::min<std::uint32_t>(static_cast<std::uint32_t>(head[1]), 16);
-            std::uint32_t e[16] = {};
-            if (head[0] >= 0x10000 && safe_read(head[0], e, 4u * n)) {
-                for (std::uint32_t i = 0; i < n; ++i) {
-                    appendf(s, " [%u] type %u ud %u slot %u", i, e[i] & 0xff, (e[i] >> 8) & 0xff, (e[i] >> 16) & 0xff);
-                }
-            }
-            host_log("gx:   PS shader 0x%llx: %u user-data descriptors:%s", static_cast<ull>(obj),
-                     static_cast<std::uint32_t>(head[1]), s.c_str());
-        }
-    }
-}
-
-void print_summary() {
-    if (g_printed.exchange(true)) return;
-    std::lock_guard<std::mutex> lk(g_mu);
-    const double flips = static_cast<double>(g_last - g_first);
-    const auto per = [flips](std::uint64_t v) { return static_cast<double>(v) / flips; };
-    const auto pct = [](std::uint64_t v, std::uint64_t of) {
-        return of ? 100.0 * static_cast<double>(v) / static_cast<double>(of) : 0.0;
-    };
-    const auto avg = [](std::uint64_t v, std::uint64_t of) {
-        return of ? static_cast<double>(v) / static_cast<double>(of) : 0.0;
-    };
-    host_log("gx: coverage for flips %llu-%llu (calls counted by flip at the call, packets by flip at execution)",
-             static_cast<ull>(g_first), static_cast<ull>(g_last));
-    std::string s;
-    for (int k = kDraw; k < kEmitAuto; ++k) appendf(s, " %s=%.1f", kKindName[k], per(g.calls[k]));
-    host_log("gx: GX immediate calls per flip:%s", s.c_str());
-    for (int k = kDraw; k < kKinds; ++k) {
-        std::map<std::uint64_t, std::uint64_t> by;
-        for (const auto& [key, v] : g.callers) {
-            if (key.first == k) by[key.second] += v;
-        }
-        if (by.empty()) continue;
-        s.clear();
-        for (const auto& [ret, v] : top(by, 12)) {
-            appendf(s, " 0x%llx%s:%llu", static_cast<ull>(ret), ret >= kReplayLo && ret < kReplayHi ? "(replay)" : "",
-                    static_cast<ull>(v));
-        }
-        host_log("gx:   %s callers%s, %zu distinct return addresses:%s", kKindName[k], k >= kEmitAuto ? " outside GX" : "",
-                 by.size(), s.c_str());
-    }
-    s.clear();
-    for (int k = kEmitAuto; k < kKinds; ++k) appendf(s, " %s=%.1f (GX %.1f)", kKindName[k], per(g.calls[k]), per(g.emit_gx[k]));
-    host_log("gx: emitter calls per flip:%s; %llu with under 64 bytes left in the chunk", s.c_str(),
-             static_cast<ull>(g.near_end));
-
-    for (int c = 0; c < 2; ++c) {
-        const CpStats& p = g.cp[c];
-        const char* what = c ? "dispatch" : "draw";
-        host_log("gx: executed %s packets per flip: %.1f = through GX %.1f + other emitter callers %.1f + no emitter record %.1f",
-                 what, per(p.total), per(p.gx), per(p.other), per(p.none));
-        s.clear();
-        for (const auto& [op, v] : p.ops) {
-            const auto u = p.unmatched.find(op);
-            appendf(s, " 0x%02x:%llu (no record %llu)", op, static_cast<ull>(v),
-                    static_cast<ull>(u == p.unmatched.end() ? 0 : u->second));
-        }
-        host_log("gx:   %s packets by PM4 opcode:%s", what, s.c_str());
-        s.clear();
-        for (const auto& [ret, v] : top(p.other_callers, 12)) appendf(s, " 0x%llx:%llu", static_cast<ull>(ret), static_cast<ull>(v));
-        host_log("gx:   %s other emitter callers:%s", what, s.c_str());
-        s.clear();
-        for (const auto& [prog, v] : top(p.unmatched_prog, 12)) appendf(s, " %08x:%llu", prog, static_cast<ull>(v));
-        host_log("gx:   %s packets without an emitter record, by program PGM_LO:%s", what, s.c_str());
-    }
-    s.clear();
-    for (int k = kDraw; k < kEmitAuto; ++k) {
-        if (k != kCommit) appendf(s, " %s=%llu", kKindName[k], static_cast<ull>(g.cp_gx_kind[k]));
-    }
-    host_log("gx:   executed through GX, by method:%s", s.c_str());
-
-    host_log("gx: checks: draw count %llu ok / %llu bad, instances %llu ok / %llu bad; dispatch x %llu ok / %llu bad",
-             static_cast<ull>(g.cp[0].arg_ok), static_cast<ull>(g.cp[0].arg_bad), static_cast<ull>(g.inst_ok),
-             static_cast<ull>(g.inst_bad), static_cast<ull>(g.cp[1].arg_ok), static_cast<ull>(g.cp[1].arg_bad));
-    for (const auto& b : g.bad_samples) host_log("gx:   mismatch %s", b.c_str());
-    s.clear();
-    for (const auto& [p, v] : top(g.fmt_pairs, 8)) appendf(s, " 0x%x->%u:%llu", p.first, p.second, static_cast<ull>(v));
-    host_log("gx:   index format, state +0x18 -> INDEX_TYPE:%s", s.c_str());
-    s.clear();
-    for (const auto& [p, v] : top(g.topo_pairs, 10)) appendf(s, " 0x%x->%u:%llu", p.first, p.second, static_cast<ull>(v));
-    host_log("gx:   topology, state +0x8 -> VGT_PRIMITIVE_TYPE:%s", s.c_str());
-    s.clear();
-    for (const auto& [slot, v] : g.ib_slot) {
-        if (slot < 0) {
-            appendf(s, " none:%llu", static_cast<ull>(v));
-        } else if (slot >= 100) {
-            appendf(s, " +0x%x plus offset:%llu", 8 * (slot - 100), static_cast<ull>(v));
-        } else {
-            appendf(s, " +0x%x:%llu", 8 * slot, static_cast<ull>(v));
-        }
-    }
-    host_log("gx:   index buffer object field equal to INDEX_BASE:%s", s.c_str());
-
-    host_log("gx: state over %llu GX draw calls: vertex buffers%s; render targets%s; DSV %.0f%%, blend %.0f%%, depth-stencil %.0f%%, +0x590 %.0f%%",
-             static_cast<ull>(g.gx_state), hist(g.vbs, 8).c_str(), hist(g.rtvs, 9).c_str(), pct(g.dsv, g.gx_state),
-             pct(g.blend, g.gx_state), pct(g.ds, g.gx_state), pct(g.pre, g.gx_state));
-    host_log("gx:   topology +0x8:%s; index format +0x18:%s; stencil ref +0x584:%s", hist(g.topo, 8).c_str(),
-             hist(g.ib_fmt, 6).c_str(), hist(g.stencil, 6).c_str());
-    s.clear();
-    for (int k = 0; k < 6; ++k) {
-        appendf(s, " [%s +0x%x shader %.0f%%, per set: samplers %.1f srvs %.1f cbs %.1f]", kStageName[k], 0x598 + 0x4f8 * k,
-                pct(g.stage_set[k], g.gx_state), avg(g.stage_samplers[k], g.stage_set[k]),
-                avg(g.stage_srvs[k], g.stage_set[k]), avg(g.stage_cbs[k], g.stage_set[k]));
-    }
-    host_log("gx:   stage groups:%s", s.c_str());
-    host_log("gx:   GX dispatches: CS shader set in %llu of %llu; per set: samplers %.1f srvs %.1f cbs %.1f",
-             static_cast<ull>(g.cs_set), static_cast<ull>(g.cs_calls), avg(g.cs_samplers, g.cs_set),
-             avg(g.cs_srvs, g.cs_set), avg(g.cs_cbs, g.cs_set));
-    s.clear();
-    for (const auto& [h, v] : top(g.stage_hits, 12)) {
-        const char c = std::get<2>(h);
-        appendf(s, " %s register in %s shader via +0x%x:%llu", c == 'V' ? "VS" : c == 'P' ? "PS" : "CS",
-                kStageName[std::get<0>(h)], 8 * std::get<1>(h), static_cast<ull>(v));
-    }
-    host_log("gx:   bound program address found (%llu draws, %llu dispatches scanned):%s", static_cast<ull>(g.cp[0].scans),
-             static_cast<ull>(g.cp[1].scans), s.c_str());
-    host_log("gx:   state +0x0 pointer: %zu distinct%s", g.op1.size(), g.op1.size() >= 4096 ? " (capped)" : "");
-    for (const auto& [ptr, v] : top(g.op1, 4)) {
-        std::uint64_t q[6] = {};
-        const bool ok = ptr && safe_read(ptr, q, sizeof(q));
-        const bool in_image = ok && q[0] >= g_slide && q[0] < g_slide + g_image_size;
-        host_log("gx:     0x%llx x%llu:%s %016llx%s %016llx %016llx %016llx %016llx %016llx", static_cast<ull>(ptr),
-                 static_cast<ull>(v), ok ? "" : " (unreadable)", static_cast<ull>(q[0]), in_image ? " (in image)" : "",
-                 static_cast<ull>(q[1]), static_cast<ull>(q[2]), static_cast<ull>(q[3]), static_cast<ull>(q[4]),
-                 static_cast<ull>(q[5]));
-    }
-    s.clear();
-    for (const auto& [key, v] : top(g.ctxs, 12)) {
-        appendf(s, " tid %d ctx 0x%llx:%llu", key.first, static_cast<ull>(key.second), static_cast<ull>(v));
-    }
-    host_log("gx: contexts:%s", s.c_str());
-    print_probes(s);
 }
 
 // The stub: core/thunk.h's thunk_emit_prologue_stub, over this hook's
@@ -7557,24 +6709,10 @@ std::uint8_t* emit_stub(std::uint8_t* c, std::uint64_t id, void* host, std::uint
 }  // namespace
 
 void hle_gx_trace_arm(GuestMemory* mem) {
-    const char* e = std::getenv("BBHOST_GX_TRACE");
-    const char* b = std::getenv("BBHOST_GX_BACKEND");
-    g_trace = e && *e && !(e[0] == '0' && !e[1]);
-    // GX-native draws are the default: the backend renders from the GX
-    // objects, and immediate draws in its subset run from host-draw tokens
-    // without their Gnm packets. BBHOST_GX_BACKEND=0 or BBHOST_GX_NATIVE=0 goes
-    // back to the packet path.
-    g_backend = b ? std::atoi(b) : 1;
-    const char* n = std::getenv("BBHOST_GX_NATIVE");
-    g_native = n ? std::atoi(n) : g_backend == 1 ? 2 : 0;
+    // GX's draws and dispatches are drawn from the engine's objects: every draw
+    // the hooks take runs from its host-draw token, without its Gnm packets.
     const char* y = std::getenv("BBHOST_GX_NATIVE_YEBIS");
-    g_native_yebis = y ? std::atoi(y) : g_backend == 1 ? 5 : 0;
-    if (!g_trace && !g_backend) return;
-    if (const char* comma = g_trace ? std::strchr(e, ',') : nullptr) {
-        g_first = std::strtoull(e, nullptr, 10);
-        g_last = std::strtoull(comma + 1, nullptr, 10);
-    }
-    if (g_last <= g_first) g_last = g_first + 300;
+    g_native_yebis = y ? std::atoi(y) : 5;
     g_slide = mem->slide;
     g_image_size = mem->size;
     {
@@ -7604,7 +6742,7 @@ void hle_gx_trace_arm(GuestMemory* mem) {
     auto* c = static_cast<std::uint8_t*>(page);
     int hooked = 0;
     for (std::uint64_t id = 0; id < kKinds; ++id) {
-        if (id == kUpdateSubresource && !g_trace && !g_gx_cost_enabled && !g_watch_update && !g_upload_census && !gxvk::census() &&
+        if (id == kUpdateSubresource && !g_gx_cost_enabled && !g_watch_update && !g_upload_census && !gxvk::census() &&
             !gxvk::watch_writes() && !cb_capture::check_on())
             continue;
         if (id == kCopyStructureCount && !g_count_copies) continue;
@@ -7686,20 +6824,20 @@ void hle_gx_trace_arm(GuestMemory* mem) {
                  kCensusWriterCount + kDeadWriterCount);
     }
     // BBHOST_CP_DEAD_PACKETS: what the dead writers - ours, on the decomp list
-    // (decomp/gx/dead_packets.cpp) - write. Nothing only while every draw is a
-    // token (BBHOST_GX_BACKEND=1), and for the context registers only while
-    // the register file is not kept; the game's packets otherwise, and for the
-    // writers BBHOST_CP_DEAD_KEEP names and the ones the table keeps. With the
+    // (decomp/gx/dead_packets.cpp) - write. Nothing (every draw is a token),
+    // and for the context registers only while no check asks for them; the
+    // game's packets for the writers BBHOST_CP_DEAD_KEEP names and the ones the
+    // table keeps. With the
     // census or the hooks above the decomp left the game's versions in place.
     {
-        const bool on = g_dead_packets && g_backend == 1;
+        const bool on = g_dead_packets;
         const GnmDeadMode dead = g_dead_packets == 2 ? GnmDeadMode::kPoison : GnmDeadMode::kNothing;
         const bool context_dead = on && skip_state_packets();
         const std::uint64_t keep = gnm_dead_keep_mask(std::getenv("BBHOST_CP_DEAD_KEEP"));
         gnm_dead_writers_configure(on ? dead : GnmDeadMode::kWrite, context_dead ? dead : GnmDeadMode::kWrite, keep);
         // The compute stage's program, user data and indirect base: with
         // every dispatch a token, which carries them.
-        g_cs_packets_dead = context_dead && g_native_dispatch == 2 && g_native == 2;
+        g_cs_packets_dead = context_dead && g_native_dispatch == 2;
         host_log("gx: the compute stage's packets (its program, user data and indirect base) are %s",
                  g_cs_packets_dead ? "not written: every dispatch is a token, and a fallback writes their image before its packet"
                                    : "written");
@@ -7733,7 +6871,7 @@ void hle_gx_trace_arm(GuestMemory* mem) {
     // every compute-commit dispatch a token with its records (the defaults),
     // which is what carries them.
     {
-        const bool gds_dead = g_token_counters == 2 && g_native_dispatch == 2 && g_native == 2 && g_backend == 1 && g_ds_records_mode;
+        const bool gds_dead = g_token_counters == 2 && g_native_dispatch == 2 && g_ds_records_mode;
         gnm_dma_configure(gds_dead);
         g_gds_moves_nopped = gds_dead && gnm_dma_placed();
         if (gds_dead) {
@@ -7742,35 +6880,8 @@ void hle_gx_trace_arm(GuestMemory* mem) {
                      g_gds_moves_nopped ? "not written (the DMA writer is ours)" : "written: the DMA writer is the game's");
         }
     }
-    g_active = hooked > 0;
-    host_log("gx: %d of %d hooks armed; trace %s (flips %llu-%llu), backend mode %d", hooked, static_cast<int>(kKinds),
-             g_trace ? "on" : "off", static_cast<ull>(g_first), static_cast<ull>(g_last), g_backend);
+    host_log("gx: %d of %d hooks armed", hooked, static_cast<int>(kKinds));
 }
-
-// BBHOST_GX_NATIVE=1: the register fields render mode takes from the register
-// file, as the CP had them at each token (CP thread).
-struct NativeShadow {
-    std::uint32_t user[2][16];
-    std::uint32_t ps_input_cntl[32];
-    std::uint32_t render_control, depth_clear, stencil_clear, generic_scissor[2], vport_scissor[2], sc_mode_cntl_0;
-};
-thread_local std::unordered_map<std::uint64_t, NativeShadow> t_native_shadow;
-
-
-
-// Register-file fields a token draw takes (below): how often they hold
-// something a draw without them would not have. DB_RENDER_CONTROL set, with
-// clear bits, and a generic scissor narrower than the screen scissor GX builds.
-std::atomic<std::uint64_t> g_token_rc_set{0}, g_token_rc_clear{0}, g_token_generic_narrows{0};
-std::atomic<std::uint64_t> g_token_depth_clear_set{0}, g_token_stencil_clear_set{0};  // clear values not 0
-// BBHOST_GX_TOKEN_USER_DATA=register (checks): token draws take the register
-// file's user data in slots no descriptor names, as they did before, and the
-// renderer checks whether any shader variant reads it. By default those slots
-// are 0: no variant read a nonzero one over 2.74M token stages (native-regs-05).
-const bool g_token_user_data_register = [] {
-    const char* e = std::getenv("BBHOST_GX_TOKEN_USER_DATA");
-    return e && std::strcmp(e, "register") == 0;
-}();
 
 // BBHOST_GNM_SOURCES=1: the command-buffer pieces since the last call by
 // source, largest first; empty when the switch is off.
@@ -7973,7 +7084,7 @@ bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t
 void hle_gx_depth_clear_rect_next(std::uint32_t extent, std::uint16_t x, std::uint16_t y, std::uint16_t w, std::uint16_t h) {
     t_clear_rect = ClearRect{extent, x, y, w, h};
 }
-bool hle_gx_depth_clear_rects_work() { return g_clear_views == 2 && g_native == 2 && g_backend == 1; }
+bool hle_gx_depth_clear_rects_work() { return g_clear_views == 2; }
 std::uint64_t hle_gx_depth_clear_rects_refused() { return g_cv_rects_refused.load(std::memory_order_relaxed); }
 
 void hle_gx_clear_token(std::uint64_t id) {
@@ -8015,7 +7126,7 @@ void hle_gx_upload_token(std::uint64_t id) {
     host_gpu_upload_region(up.base, up.tsharp, up.gen, up.mip, up.layer, up.x, up.y, up.w, up.h, up.data.data(), up.data.size(), up.row_bytes);
 }
 
-void hle_gx_fill_token(std::uint64_t id, const std::uint32_t* ctx) {
+void hle_gx_fill_token(std::uint64_t id) {
     std::vector<GuestFill> fills;
     {
         std::lock_guard<std::mutex> lk(g_fills_mu);
@@ -8036,7 +7147,7 @@ void hle_gx_fill_token(std::uint64_t id, const std::uint32_t* ctx) {
             host_gpu_depth_clear(fl.va, word, fl.stencil_clear);
             continue;
         }
-        host_gpu_fill(fl.va, fl.bytes, fl.rgba, fl.clear_known ? fl.depth_clear : ctx[0x0b], fl.clear_known ? fl.stencil_clear : ctx[0x0a]);
+        host_gpu_fill(fl.va, fl.bytes, fl.rgba, fl.clear_known ? fl.depth_clear : 0, fl.clear_known ? fl.stencil_clear : 0);
     }
 }
 
@@ -8287,7 +7398,6 @@ const GpuDrawInputs* hle_gx_scaleform_token(std::uint64_t id) {
     }
     if (glitch) std::memcpy(t_sf_last.ps_user, d.in.ps_user, sizeof(t_sf_last.ps_user));
     t_objects = d.obj;
-    t_records.reset();
     t_objects.records = nullptr;
     t_objects_valid = true;
     g_sf_drawn.fetch_add(1, std::memory_order_relaxed);
@@ -8297,7 +7407,7 @@ const GpuDrawInputs* hle_gx_scaleform_token(std::uint64_t id) {
 bool hle_gx_scaleform_pending() { return t_sf_pending; }
 
 bool hle_gx_shadow_wanted() {
-    return g_native != 2 || g_backend != 1 || g_native_scaleform == 1 || g_native_utility == 1 || g_yebis_full == 1 ||
+    return g_native_scaleform == 1 || g_native_utility == 1 || g_yebis_full == 1 ||
            g_native_dispatch == 1 || (g_native_yebis != 5 && g_native_yebis != 0);
 }
 
@@ -8600,7 +7710,7 @@ void hle_gx_scaleform_report() {
 }
 // Whether dispatches are made into tokens at all: native dispatch tokens need
 // native draws and the GX backend (wrapper_dispatch).
-bool hle_gx_dispatch_native() { return g_native_dispatch == 2 && g_native == 2 && g_backend == 1; }
+bool hle_gx_dispatch_native() { return g_native_dispatch == 2; }
 bool hle_gx_dispatch_shadow() { return g_native_dispatch == 1; }
 const GpuDispatch* hle_gx_dispatch_token(std::uint64_t id) { return dispatch_token_impl(id); }
 bool hle_gx_dispatch_pending() { return dispatch_pending_impl(); }
@@ -8609,614 +7719,344 @@ void hle_gx_dispatch_check(const GpuDispatch& regs, const GpuDispatchWriters* wr
 }
 
 
-const GpuDrawInputs* hle_gx_native_token(std::uint64_t id, const std::uint32_t* sh, const std::uint32_t* ctx) {
+const GpuDrawInputs* hle_gx_native_token(std::uint64_t id) {
     g_native_seen.fetch_add(1, std::memory_order_relaxed);
-    if (g_native == 2) {
-        report_gx_costs();
-        GxCostTimer timer(kCostToken);
-        GxCostStamp stamp;
-        // The call's record: in its ring slot, or in the overflow map.
-        NativeSlot* slot = &native_slot(id);
-        NativeDraw overflow;
-        NativeDraw* draw = nullptr;
-        // With stage 4b.1a's pool on, the slot is taken (4) once a pool thread
-        // reading it has given it back: the pool reads it no more.
-        // A slot the pool was never given is read by none of its threads: taken
-        // as with the pool off.
-        const bool pooled = gxvk_lists::pool() && (!skip_unfed() || slot->fed || slot->id != id);
-        int expect = pooled ? native_unpinned(slot->state) : slot->state.load(std::memory_order_acquire);
-        // Stage 4b.1b: a draw the pool has committed is read by no pool thread
-        // again (each token is fed once, and its commit is published after the
-        // slot was given back): taken with the load above, no CAS.
-        if (expect == 2 && pooled && gxvk_lists::splice() && slot->id == id && host_gpu_list_committed(id)) {
-            g_native_plain_takes.fetch_add(1, std::memory_order_relaxed);
-        } else if (expect == 2 && pooled && slot->id == id) {
-            while (expect == 2 && !slot->state.compare_exchange_weak(expect, 4, std::memory_order_acquire, std::memory_order_acquire)) {
-                if (expect == 3) expect = native_unpinned(slot->state);
-            }
-        }
-        if ((expect == 2 || expect == 4) && slot->id == id) {
-            draw = &slot->draw;
-        } else {
-            slot = nullptr;
-            std::lock_guard<std::mutex> lk(g_native_mu);
-            const auto it = g_native_draws.find(id);
-            if (it == g_native_draws.end()) {
-                g_native_unmatched.fetch_add(1, std::memory_order_relaxed);
-                return nullptr;
-            }
-            overflow = std::move(it->second);
-            g_native_draws.erase(it);
-            draw = &overflow;
-        }
-        stamp.to(kCostTokenLookup);
-        // The draw's inputs and objects are read where the call
-        // left them - its slot, held until the draw is done
-        // (hle_gx_native_release) - instead of copied out of it.
-        if (!slot) {
-            t_native_overflow = std::move(*draw);
-            draw = &t_native_overflow;
-        }
-        // The slot was streamed past the caches, so every line of it is a
-        // miss: ask for all of them at once, so the misses overlap instead of
-        // coming one field at a time as the draw reads them (a copy used to
-        // do that by walking the record in order).
-        {
-            const auto* in_lines = reinterpret_cast<const char*>(&draw->in);
-            for (std::size_t off = 0; off < sizeof(GpuDrawInputs); off += 64) __builtin_prefetch(in_lines + off);
-            const auto* obj_lines = reinterpret_cast<const char*>(&draw->objects);
-            for (std::size_t off = 0; off < sizeof(GxDrawObjects); off += 64) __builtin_prefetch(obj_lines + off);
-            // And the lines of the draw's records it will read: each stage's
-            // header, descriptors and the view, sampler and constant-buffer
-            // slots that are set. They were written on the recording thread and
-            // are just as cold; whichever phase of the draw touched them first
-            // paid for them one at a time.
-            if (const GxDrawRecords* rec = draw->records.get()) {
-                if (g_packed_records == 1) {
-                    prefetch_packed(rec, draw->records_bytes);
-                } else {
-                    prefetch_records(*rec);
-                }
-            }
-        }
-        t_native_slot = slot;
-        // BBHOST_GX_PACKED_RECORDS: the readers read the records unpacked
-        // into this thread's own set (=2: and checked against the made ones).
-        if (g_packed_records == 1 && draw->records) {
-            draw->objects.records = unpack_records(draw->records.get());
-        } else if (g_packed_records == 2 && draw->records && draw->packed) {
-            const GxDrawRecords* unpacked = unpack_records(draw->packed.get());
-            compare_unpacked(*draw->records, *unpacked);
-            draw->objects.records = unpacked;
-        } else {
-            draw->objects.records = draw->records.get();
-        }
-        t_native_objects = &draw->objects;
-        GpuDrawInputs& t_native_in = draw->in;
-        // A token draw takes nothing from the register file.
-        // The draw's own packets never change these (the shadow run,
-        // gx-native-shadow-01). DB_RENDER_CONTROL was 0, the stencil clear 0
-        // and the generic scissor never narrower than the screen scissor at
-        // every token (native-regs-01, -02), so a token draw keeps GX's values
-        // for them (0, no generic scissor); the counters below keep watching
-        // the register file as a check. User data in slots no descriptor names
-        // is 0 (the renderer builds the named slots from the records). The
-        // depth clear, the last value a token read, is now captured at the
-        // HTILE fill that asks for the clear (render.cpp). The PS input table,
-        // viewport scissor and PA_SC_MODE_CNTL_0 stay as GX builds them.
-        if (ctx[0x000]) g_token_rc_set.fetch_add(1, std::memory_order_relaxed);
-        if (ctx[0x000] & 3) g_token_rc_clear.fetch_add(1, std::memory_order_relaxed);
-        if (ctx[0x00b]) g_token_depth_clear_set.fetch_add(1, std::memory_order_relaxed);
-        if (ctx[0x00a] & 0xff) g_token_stencil_clear_set.fetch_add(1, std::memory_order_relaxed);
-        {
-            const auto xy = [](std::uint32_t v) { return std::make_pair(v & 0x7fff, (v >> 16) & 0x7fff); };
-            const auto [sx0, sy0] = xy(t_native_in.screen_scissor[0]);
-            const auto [sx1, sy1] = xy(t_native_in.screen_scissor[1]);
-            const auto [gx0, gy0] = xy(ctx[0x090]);
-            const auto [gx1, gy1] = xy(ctx[0x091]);
-            if (gx0 > sx0 || gy0 > sy0 || (gx1 && sx1 && gx1 < sx1) || (gy1 && sy1 && gy1 < sy1)) {
-                g_token_generic_narrows.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
-        if (g_token_user_data_register) {
-            std::memcpy(t_native_in.vs_user, &sh[0x4c], sizeof(t_native_in.vs_user));
-            std::memcpy(t_native_in.ps_user, &sh[0x0c], sizeof(t_native_in.ps_user));
-        } else {
-            std::memset(t_native_in.vs_user, 0, sizeof(t_native_in.vs_user));
-            std::memset(t_native_in.ps_user, 0, sizeof(t_native_in.ps_user));
-        }
-        if (g_native_drawn.fetch_add(1, std::memory_order_relaxed) % 100000 == 99999 && host_tooling()) {
-            std::size_t pending = 0;
-            std::string stale;
-            {
-                // Calls whose token has not come back within 20,000 later tokens, by caller.
-                std::lock_guard<std::mutex> lk(g_native_mu);
-                pending = g_native_draws.size() + g_native_slot_pending.load();
-                std::map<std::tuple<std::uint64_t, int, std::uint64_t>, std::uint64_t> old;
-                for (const auto& [key, draw] : g_native_draws) {
-                    if (key + 20000 < id) ++old[{bn(draw.ret), draw.kind, draw.ctx}];
-                }
-                for (const auto& [k, n] : old) {
-                    if (stale.size() > 600) break;
-                    appendf(stale, " %s from 0x%llx ctx 0x%llx: %llu;", kKindName[std::get<1>(k)], static_cast<ull>(std::get<0>(k)),
-                            static_cast<ull>(std::get<2>(k)), static_cast<ull>(n));
-                }
-            }
-            if (!stale.empty()) host_log("gx-native: calls whose token did not come back:%s", stale.c_str());
-            if (g_native_yebis) {
-                host_log("yebis: draws %llu, tokens written %llu (not written %llu), walked %llu, the draw packet after the token was "
-                         "the one it named %llu, a different draw %llu, token without a recorded draw %llu",
-                         static_cast<ull>(g_yebis_calls.load()), static_cast<ull>(g_yebis_tokens.load()),
-                         static_cast<ull>(g_yebis_unwritten.load()), static_cast<ull>(g_yebis_walked.load()),
-                         static_cast<ull>(g_yebis_matched.load()), static_cast<ull>(g_yebis_mismatched.load()),
-                         static_cast<ull>(g_yebis_unmatched.load()));
-                if (const std::uint64_t n = g_yebis_checked.load()) {
-                    std::string fields;
-                    for (int k = 0; k < 6; ++k) {
-                        appendf(fields, " %s %llu", kYebisField[k], static_cast<ull>(g_yebis_field_bad[k].load()));
-                    }
-                    host_log("yebis: inputs built from YEBIS's state checked against the registers its commit wrote: %llu draws, "
-                             "differing by field:%s",
-                             static_cast<ull>(n), fields.c_str());
-                    for (int w = 0; w < 2; ++w) {
-                        std::string per;
-                        for (int i = 0; i < 16; ++i) {
-                            if (const std::uint64_t m = g_yebis_slot_bad[w][i].load()) {
-                                appendf(per, " s[%d]:%llu", i, static_cast<ull>(m));
-                            }
-                        }
-                        host_log("yebis:   %s user data differing by slot:%s", w ? "ps" : "vs", per.empty() ? " none" : per.c_str());
-                    }
-                }
-                if (const std::uint64_t n = g_yebis_ns_n.load()) {
-                    host_log("yebis: a flipped draw costs %llu ns reading the state and %llu ns building it, of which "
-                             "%llu ns is ours and %llu ns the guest's calls (sub_15f7840 itself %llu ns)",
-                             static_cast<ull>(g_yebis_ns_host.load() / n), static_cast<ull>(g_yebis_ns_builders.load() / n),
-                             static_cast<ull>(g_yebis_ns_native.load() / n), static_cast<ull>((g_yebis_ns_builders.load() - g_yebis_ns_native.load()) / n),
-                             static_cast<ull>(g_yebis_ns_build_only.load() / n));
-                    std::string per;
-                    for (int k = 0; k < 6; ++k) {
-                        appendf(per, " %s %llu;", kYebisCallName[k], static_cast<ull>(g_yebis_ns_call[k].load() / n));
-                    }
-                    host_log("yebis:   ns a draw by call:%s", per.c_str());
-                    yebis_bind::report();
-                }
-                if (g_yebis_flipped.load() || g_yebis_flip_failed.load()) {
-                    host_log("yebis: draws run from their token %llu, left to the method %llu",
-                             static_cast<ull>(g_yebis_flipped.load()), static_cast<ull>(g_yebis_flip_failed.load()));
-                }
-                yebis_obj::report();
-                if (g_native_yebis >= 2) {
-                    std::string stages;
-                    for (int k = 0; k < 8; ++k) {
-                        if (const std::uint64_t n = g_yebis_stage_seen[k].load()) {
-                            appendf(stages, " stage %d %llu", k, static_cast<ull>(n));
-                        }
-                    }
-                    host_log("yebis: stages bound:%s", stages.empty() ? " none" : stages.c_str());
-                    for (int w = 0; w < 2; ++w) {
-                        std::string types, slots;
-                        for (int k = 0; k < 32; ++k) {
-                            if (const std::uint64_t n = g_yebis_desc[w][k].load()) {
-                                appendf(types, " 0x%x:%llu", k, static_cast<ull>(n));
-                            }
-                        }
-                        for (int k = 0; k < 16; ++k) {
-                            if (const std::uint64_t n = g_yebis_slots[w][k].load()) {
-                                appendf(slots, " s[%d]:%llu", k, static_cast<ull>(n));
-                            }
-                        }
-                        if (!types.empty()) {
-                            host_log("yebis: %s descriptors by type:%s; by user-data slot:%s", w ? "PS" : "VS and the rest",
-                                     types.c_str(), slots.c_str());
-                        }
-                    }
-                }
-            }
-            if (const std::uint64_t n = g_clear_calls.load()) {
-                host_log("gx: deferred colour clears %llu, %llu slices", static_cast<ull>(n),
-                         static_cast<ull>(g_clear_slices.load()));
-            }
-            if (const std::uint64_t on_stack = g_safe_reads_stack.load()) {
-                host_log("gx: guest reads served from the reading thread's own stack %llu", static_cast<ull>(on_stack));
-            }
-            if (const std::uint64_t slow = g_safe_reads_slow.load()) {
-                host_log("gx: guest reads that needed host_read_safe %llu, %llu ms in them, %llu ns each, %.1f MiB",
-                         static_cast<ull>(slow), static_cast<ull>(g_safe_slow_ns.load() / 1000000),
-                         static_cast<ull>(g_safe_slow_ns.load() / slow), static_cast<double>(g_safe_slow_bytes.load()) / (1 << 20));
-                std::vector<std::pair<std::uint64_t, std::uint64_t>> where;
-                for (int i = 0; i < kSlowBuckets; ++i) {
-                    if (const std::uint64_t mb = g_slow_where[i].load()) {
-                        where.push_back({g_slow_count[i].load(), mb - 1});
-                    }
-                }
-                std::sort(where.rbegin(), where.rend());
-                std::string top;
-                for (std::size_t i = 0; i < where.size() && i < 12; ++i) {
-                    appendf(top, " 0x%llx:%llu", static_cast<ull>(where[i].second << 20), static_cast<ull>(where[i].first));
-                }
-                host_log("gx: those reads by megabyte (%zu distinct), most first:%s", where.size(), top.c_str());
-                std::vector<std::pair<std::uint64_t, std::uint64_t>> sites;
-                for (int i = 0; i < kSlowBuckets; ++i) {
-                    if (const std::uint64_t at = g_slow_from[i].load()) sites.push_back({g_slow_from_n[i].load(), at});
-                }
-                std::sort(sites.rbegin(), sites.rend());
-                // Offsets from safe_read itself, so addr2line can name them
-                // whatever the image was loaded at.
-                const std::uint64_t anchor = reinterpret_cast<std::uint64_t>(&safe_read);
-                std::string who;
-                for (std::size_t i = 0; i < sites.size() && i < 10; ++i) {
-                    appendf(who, " safe_read%+lld:%llu", static_cast<long long>(sites[i].second - anchor),
-                            static_cast<ull>(sites[i].first));
-                }
-                host_log("gx: those reads by caller (%zu sites, offsets from safe_read):%s", sites.size(), who.c_str());
-                // What those megabytes are, from the process's own map: the
-                // point is to name the region so the read can stop being a
-                // system call, not to guess from the address. Each megabyte
-                // once: this report runs on the command processor every
-                // 100,000 draws, and reading the whole map each time (~4,000
-                // lines, 5-12 ms, every ~1.2 s in the world) said the same
-                // lines again.
-#if !defined(_WIN32)
-                static std::mutex named_mu;
-                static std::set<std::uint64_t> named;  // megabytes already named (or in no mapping)
-                std::lock_guard<std::mutex> nl(named_mu);
-                std::vector<std::size_t> todo;
-                for (std::size_t i = 0; i < where.size() && i < 6; ++i) {
-                    if (!named.count(where[i].second)) todo.push_back(i);
-                }
-                if (!todo.empty()) {
-                    if (FILE* f = std::fopen("/proc/self/maps", "r")) {
-                        char line[512];
-                        while (std::fgets(line, sizeof(line), f)) {
-                            unsigned long long lo = 0, hi = 0;
-                            if (std::sscanf(line, "%llx-%llx", &lo, &hi) != 2) continue;
-                            for (const std::size_t i : todo) {
-                                const std::uint64_t at = where[i].second << 20;
-                                if (at >= lo && at < hi) {
-                                    std::string t(line);
-                                    while (!t.empty() && (t.back() == '\n' || t.back() == ' ')) t.pop_back();
-                                    host_log("gx:   0x%llx (%llu reads) is in %s", static_cast<ull>(at),
-                                             static_cast<ull>(where[i].first), t.c_str());
-                                }
-                            }
-                        }
-                        std::fclose(f);
-                    }
-                    for (const std::size_t i : todo) named.insert(where[i].second);
-                }
-#endif
-            }
-            host_log("gx-native: tokens %llu, drawn from tokens %llu, awaiting their token %llu, not qualified %llu, token not "
-                     "written after the flushes %llu, token without a draw %llu, tokens failed %llu, stored past the ring %llu",
-                     static_cast<ull>(g_native_tokens.load()), static_cast<ull>(g_native_drawn.load()), static_cast<ull>(pending),
-                     static_cast<ull>(g_native_ineligible.load()), static_cast<ull>(g_native_late.load()),
-                     static_cast<ull>(g_native_unmatched.load()), static_cast<ull>(g_native_failed.load()),
-                     static_cast<ull>(g_native_overflow.load()));
-            if (gxvk_lists::pool()) {
-                host_log("gx-native: slots the command processor waited for while the pool read them: %llu; taken without a CAS "
-                         "(committed by the pool) %llu",
-                         static_cast<ull>(g_native_pinned_waits.load()), static_cast<ull>(g_native_plain_takes.load()));
-            }
-            if (g_packed_records) {
-                const std::uint64_t n = g_packed_draws.load();
-                std::string differ;
-                for (int f = 0; f < kPackedFields; ++f) appendf(differ, " %s %llu;", kPackedFieldName[f], static_cast<ull>(g_packed_differ[f].load()));
-                host_log("gx-native: records packed at the call (BBHOST_GX_PACKED_RECORDS=%d): %llu draws, %.0f bytes a draw on average, "
-                         "%llu at most; compared with the records as made after unpacking: %llu draws, differing:%s",
-                         g_packed_records, static_cast<ull>(n), n ? static_cast<double>(g_packed_bytes.load()) / static_cast<double>(n) : 0.0,
-                         static_cast<ull>(g_packed_most.load()), static_cast<ull>(g_packed_compared.load()), differ.c_str());
-            }
-            host_log("gx-native: stage records' shader fields from the per-shader cache %llu, read from the object %llu; inputs' "
-                     "shader linkage from the per-thread cache %llu, worked out %llu (checked %llu, differing %llu)",
-                     static_cast<ull>(g_shader_info.load(0)), static_cast<ull>(g_shader_info.load(1)), static_cast<ull>(g_link_info.load(0)),
-                     static_cast<ull>(g_link_info.load(1)), static_cast<ull>(g_link_checked.load()), static_cast<ull>(g_link_differ.load()));
-            host_log("gx-native: register-file fields at tokens: DB_RENDER_CONTROL set %llu (clear bits %llu), depth clear not 0 "
-                     "%llu, stencil clear not 0 %llu, generic scissor narrower than the screen scissor %llu",
-                     static_cast<ull>(g_token_rc_set.load()),
-                     static_cast<ull>(g_token_rc_clear.load()), static_cast<ull>(g_token_depth_clear_set.load()),
-                     static_cast<ull>(g_token_stencil_clear_set.load()), static_cast<ull>(g_token_generic_narrows.load()));
-            {
-                std::string why;
-                for (int k = 0; k < kNativeSkips; ++k) {
-                    if (const std::uint64_t n = g_native_skipped.load(k)) appendf(why, " %s %llu;", kNativeSkipName[k], static_cast<ull>(n));
-                }
-                host_log("gx-native: GX draws never offered a token:%s", why.empty() ? " none" : why.c_str());
-                std::string not_qualified;
-                for (int k = 0; k < kWhyCount; ++k) {
-                    if (const std::uint64_t n = g_native_ineligible_why[k].load()) appendf(not_qualified, " %s %llu;", kIneligibleWhyName[k], static_cast<ull>(n));
-                }
-                host_log("gx-native: GX draws not qualified for a token:%s", not_qualified.empty() ? " none" : not_qualified.c_str());
-            }
-            const double tokens = static_cast<double>(std::max<std::uint64_t>(1, g_native_tokens.load()));
-            const auto per = [&](NativeCall c) { return static_cast<double>(g_native_call_dwords.load(c)) / tokens; };
-            host_log("gx-fill: fill calls %llu (colour clears by slice %llu, whole-resource %llu, layout refused %llu), tokens %llu, fills run %llu "
-                     "(%.1f MiB), tokens unmatched %llu, not written %llu%s",
-                     static_cast<ull>(g_fill_calls.load()), static_cast<ull>(g_fill_rtv_calls.load()), static_cast<ull>(g_fill_rtv_whole.load()),
-                     static_cast<ull>(g_fill_rtv_layout_failed.load()), static_cast<ull>(g_fill_tokens.load()), static_cast<ull>(g_fill_ranges.load()),
-                     static_cast<double>(g_fill_bytes.load()) / (1 << 20), static_cast<ull>(g_fill_unmatched.load()),
-                     static_cast<ull>(g_fill_unwritten.load()), g_native_fills ? "" : " (BBHOST_GX_NATIVE_FILLS=0)");
-            host_log("gx-upload: texture upload calls %llu, tokens %llu (%.1f MiB of rows), not 2D %llu, no T# in the registry %llu, refused %llu, "
-                     "unmatched %llu, not written %llu%s",
-                     static_cast<ull>(g_upload_calls.load()), static_cast<ull>(g_upload_tokens.load()), static_cast<double>(g_upload_bytes.load()) / (1 << 20),
-                     static_cast<ull>(g_upload_not_2d.load()), static_cast<ull>(g_upload_no_tsharp.load()), static_cast<ull>(g_upload_bad_args.load()),
-                     static_cast<ull>(g_upload_unmatched.load()), static_cast<ull>(g_upload_unwritten.load()), g_native_uploads ? "" : " (BBHOST_GX_NATIVE_UPLOADS=0)");
-            host_log("gx-copy-image: texture copy calls %llu, tokens %llu, not 1D/2D %llu, no T# %llu, formats differ %llu, refused %llu, "
-                     "unmatched %llu, not written %llu%s",
-                     static_cast<ull>(g_icopy_calls.load()), static_cast<ull>(g_icopy_tokens.load()), static_cast<ull>(g_icopy_not_2d.load()),
-                     static_cast<ull>(g_icopy_no_tsharp.load()), static_cast<ull>(g_icopy_format.load()), static_cast<ull>(g_icopy_bad.load()),
-                     static_cast<ull>(g_icopy_unmatched.load()), static_cast<ull>(g_icopy_unwritten.load()),
-                     g_native_image_copies ? "" : " (BBHOST_GX_NATIVE_IMAGE_COPIES=0)");
-            host_log("gx-upload: calls not taken by resource type: 1D %llu, 3D %llu, buffers %llu, other %llu", static_cast<ull>(g_upload_by_type[2].load()),
-                     static_cast<ull>(g_upload_by_type[4].load()), static_cast<ull>(g_upload_by_type[1].load()),
-                     static_cast<ull>(g_upload_by_type[0].load() + g_upload_by_type[5].load() + g_upload_by_type[6].load() + g_upload_by_type[7].load()));
-            host_log("gx-native: dwords a native draw writes to its command buffer: output-merger flush %.2f, input-assembly flush %.2f, "
-                     "rasterizer flush %.2f, bookkeeping %.2f, output-merger commit %.2f, token 4, post-draw %.2f, bookkeeping after %.2f; "
-                     "calls that moved to another chunk %llu; native draws that ran the output-merger flush %llu",
-                     per(kNcOmFlush), per(kNcIaFlush), per(kNcRsFlush), per(kNcBookkeeping), per(kNcOmCommit), per(kNcPostDraw),
-                     per(kNcBookkeepingAfter), static_cast<ull>(g_native_call_switches.load()),
-                     static_cast<ull>(g_native_om_flushes.load()));
-            if (g_native_regs) {
-                for (const NativeCall c : {kNcOmFlush, kNcOmCommit, kNcPostDraw}) {
-                    std::vector<std::pair<std::uint64_t, int>> top;
-                    for (int reg = 0; reg < 0x400; ++reg) {
-                        if (const std::uint64_t n = g_native_call_regs[c][reg].load()) top.emplace_back(n, reg);
-                    }
-                    std::sort(top.rbegin(), top.rend());
-                    std::string regs, ops;
-                    for (std::size_t i = 0; i < top.size() && i < 20; ++i) {
-                        appendf(regs, " 0x%03x %llu;", top[i].second, static_cast<ull>(top[i].first));
-                    }
-                    for (int op = 0; op < 0x100; ++op) {
-                        if (const std::uint64_t n = g_native_call_ops[c][op].load()) appendf(ops, " 0x%02x %llu;", op, static_cast<ull>(n));
-                    }
-                    host_log("gx-native: %s writes over %llu tokens, context registers:%s other packets:%s",
-                             c == kNcOmFlush ? "output-merger flush" : c == kNcOmCommit ? "output-merger commit" : "post-draw",
-                             static_cast<ull>(g_native_tokens.load()), regs.c_str(), ops.c_str());
-                }
-            }
-        }
-        if (draw_digest_on()) draw_digest_note(t_native_in, draw->objects);  // BBHOST_DRAW_DIGEST
-        return &t_native_in;
-    }
-    if (g_native != 1) return nullptr;
-    if (t_native_shadow.size() > 4096) t_native_shadow.clear();
-    NativeShadow& s = t_native_shadow[id];
-    std::memcpy(s.user[0], &sh[0x4c], sizeof(s.user[0]));
-    std::memcpy(s.user[1], &sh[0x0c], sizeof(s.user[1]));
-    std::memcpy(s.ps_input_cntl, &ctx[0x191], sizeof(s.ps_input_cntl));
-    s.render_control = ctx[0x000];
-    s.depth_clear = ctx[0x00b];
-    s.stencil_clear = ctx[0x00a];
-    s.generic_scissor[0] = ctx[0x090];
-    s.generic_scissor[1] = ctx[0x091];
-    s.vport_scissor[0] = ctx[0x094];
-    s.vport_scissor[1] = ctx[0x095];
-    s.sc_mode_cntl_0 = ctx[0x292];
-    {
-        NativeTess& t = t_native_tess[id];
-        t.stages = ctx[0x2d5];
-        t.ls_hs_config = ctx[0x2d6];
-        t.tf_param = ctx[0x2db];
-        t.hos_max = ctx[0x286];
-        t.hos_min = ctx[0x287];
-        std::memcpy(t.ls_pgm, &sh[0x148], sizeof(t.ls_pgm));
-        std::memcpy(t.hs_pgm, &sh[0x108], sizeof(t.hs_pgm));
-        std::memcpy(t.ls_user, &sh[0x14c], sizeof(t.ls_user));
-        std::memcpy(t.hs_user, &sh[0x10c], sizeof(t.hs_user));
-        t.tess_cb[0] = sh[0x54];
-        t.tess_cb[1] = sh[0x55];
-    }
-    return nullptr;
-}
-
-const GpuDrawInputs* hle_gx_trace_draw(std::uint32_t op, std::uint64_t packet_va, std::uint32_t count,
-                                       std::uint32_t instances, std::uint64_t index_base, std::uint32_t index_type,
-                                       std::uint32_t prim, const std::uint32_t* sh, const std::uint32_t* ctx,
-                                       bool* render) {
-    *render = false;
-    t_objects_valid = false;
-    if (!g_active.load(std::memory_order_relaxed)) return nullptr;
     report_gx_costs();
-    GxCostTimer timer(kCostHandoff);
-    const std::uint32_t vs_lo = sh[0x48], ps_lo = sh[0x08];
-    const std::uint64_t flip = hle_video_flip_count();
-    EmitRec e;
-    const bool found = take_record(packet_va, e);
-    if (g_native == 1 && found && e.gx && e.rec.native_id) {
-        // What this draw's own packets changed since its token.
-        const auto it = t_native_shadow.find(e.rec.native_id);
-        if (it == t_native_shadow.end()) {
+    GxCostTimer timer(kCostToken);
+    GxCostStamp stamp;
+    // The call's record: in its ring slot, or in the overflow map.
+    NativeSlot* slot = &native_slot(id);
+    NativeDraw overflow;
+    NativeDraw* draw = nullptr;
+    // With stage 4b.1a's pool on, the slot is taken (4) once a pool thread
+    // reading it has given it back: the pool reads it no more.
+    // A slot the pool was never given is read by none of its threads: taken
+    // as with the pool off.
+    const bool pooled = gxvk_lists::pool() && (!skip_unfed() || slot->fed || slot->id != id);
+    int expect = pooled ? native_unpinned(slot->state) : slot->state.load(std::memory_order_acquire);
+    // Stage 4b.1b: a draw the pool has committed is read by no pool thread
+    // again (each token is fed once, and its commit is published after the
+    // slot was given back): taken with the load above, no CAS.
+    if (expect == 2 && pooled && gxvk_lists::splice() && slot->id == id && host_gpu_list_committed(id)) {
+        g_native_plain_takes.fetch_add(1, std::memory_order_relaxed);
+    } else if (expect == 2 && pooled && slot->id == id) {
+        while (expect == 2 && !slot->state.compare_exchange_weak(expect, 4, std::memory_order_acquire, std::memory_order_acquire)) {
+            if (expect == 3) expect = native_unpinned(slot->state);
+        }
+    }
+    if ((expect == 2 || expect == 4) && slot->id == id) {
+        draw = &slot->draw;
+    } else {
+        slot = nullptr;
+        std::lock_guard<std::mutex> lk(g_native_mu);
+        const auto it = g_native_draws.find(id);
+        if (it == g_native_draws.end()) {
             g_native_unmatched.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            const NativeShadow& s = it->second;
-            const auto changed = [](NativeField field, bool c) {
-                if (c) g_native_changed[field].fetch_add(1, std::memory_order_relaxed);
-            };
-            changed(kNfPsInput, std::memcmp(s.ps_input_cntl, &ctx[0x191], sizeof(s.ps_input_cntl)) != 0);
-            changed(kNfRenderControl, s.render_control != ctx[0x000]);
-            changed(kNfDepthClear, s.depth_clear != ctx[0x00b]);
-            changed(kNfStencilClear, s.stencil_clear != ctx[0x00a]);
-            changed(kNfGenericScissor, s.generic_scissor[0] != ctx[0x090] || s.generic_scissor[1] != ctx[0x091]);
-            changed(kNfVportScissor, s.vport_scissor[0] != ctx[0x094] || s.vport_scissor[1] != ctx[0x095]);
-            changed(kNfModeCntl, s.sc_mode_cntl_0 != ctx[0x292]);
-            for (int k = 0; k < 2; ++k) {
-                const std::uint32_t* now = k == 0 ? &sh[0x4c] : &sh[0x0c];
-                // Slots the native draw builds itself: the descriptors' dwords,
-                // and for the VS the fetch shader (user data 0) and the vertex table.
-                std::uint32_t named = e.records ? named_user_dwords(e.records->stage[k]) : 0;
-                if (k == 0) {
-                    named |= 3u;
-                    if (e.rec.vtx_ud < 15) named |= 3u << e.rec.vtx_ud;
+            return nullptr;
+        }
+        overflow = std::move(it->second);
+        g_native_draws.erase(it);
+        draw = &overflow;
+    }
+    stamp.to(kCostTokenLookup);
+    // The draw's inputs and objects are read where the call
+    // left them - its slot, held until the draw is done
+    // (hle_gx_native_release) - instead of copied out of it.
+    if (!slot) {
+        t_native_overflow = std::move(*draw);
+        draw = &t_native_overflow;
+    }
+    // The slot was streamed past the caches, so every line of it is a
+    // miss: ask for all of them at once, so the misses overlap instead of
+    // coming one field at a time as the draw reads them (a copy used to
+    // do that by walking the record in order).
+    {
+        const auto* in_lines = reinterpret_cast<const char*>(&draw->in);
+        for (std::size_t off = 0; off < sizeof(GpuDrawInputs); off += 64) __builtin_prefetch(in_lines + off);
+        const auto* obj_lines = reinterpret_cast<const char*>(&draw->objects);
+        for (std::size_t off = 0; off < sizeof(GxDrawObjects); off += 64) __builtin_prefetch(obj_lines + off);
+        // And the lines of the draw's records it will read: each stage's
+        // header, descriptors and the view, sampler and constant-buffer
+        // slots that are set. They were written on the recording thread and
+        // are just as cold; whichever phase of the draw touched them first
+        // paid for them one at a time.
+        if (const GxDrawRecords* rec = draw->records.get()) {
+            if (g_packed_records == 1) {
+                prefetch_packed(rec, draw->records_bytes);
+            } else {
+                prefetch_records(*rec);
+            }
+        }
+    }
+    t_native_slot = slot;
+    // BBHOST_GX_PACKED_RECORDS: the readers read the records unpacked
+    // into this thread's own set (=2: and checked against the made ones).
+    if (g_packed_records == 1 && draw->records) {
+        draw->objects.records = unpack_records(draw->records.get());
+    } else if (g_packed_records == 2 && draw->records && draw->packed) {
+        const GxDrawRecords* unpacked = unpack_records(draw->packed.get());
+        compare_unpacked(*draw->records, *unpacked);
+        draw->objects.records = unpacked;
+    } else {
+        draw->objects.records = draw->records.get();
+    }
+    t_native_objects = &draw->objects;
+    GpuDrawInputs& t_native_in = draw->in;
+    // A token draw takes nothing from a register file: DB_RENDER_CONTROL 0, no
+    // generic scissor, the depth and stencil clears captured at the HTILE fill
+    // that asks for them (render.cpp); the PS input table, viewport scissor and
+    // PA_SC_MODE_CNTL_0 as GX builds them. User data in slots no descriptor
+    // names is 0 (the renderer builds the named slots from the records).
+    std::memset(t_native_in.vs_user, 0, sizeof(t_native_in.vs_user));
+    std::memset(t_native_in.ps_user, 0, sizeof(t_native_in.ps_user));
+    if (g_native_drawn.fetch_add(1, std::memory_order_relaxed) % 100000 == 99999 && host_tooling()) {
+        std::size_t pending = 0;
+        std::string stale;
+        {
+            // Calls whose token has not come back within 20,000 later tokens, by caller.
+            std::lock_guard<std::mutex> lk(g_native_mu);
+            pending = g_native_draws.size() + g_native_slot_pending.load();
+            std::map<std::tuple<std::uint64_t, int, std::uint64_t>, std::uint64_t> old;
+            for (const auto& [key, draw] : g_native_draws) {
+                if (key + 20000 < id) ++old[{bn(draw.ret), draw.kind, draw.ctx}];
+            }
+            for (const auto& [k, n] : old) {
+                if (stale.size() > 600) break;
+                appendf(stale, " %s from 0x%llx ctx 0x%llx: %llu;", kKindName[std::get<1>(k)], static_cast<ull>(std::get<0>(k)),
+                        static_cast<ull>(std::get<2>(k)), static_cast<ull>(n));
+            }
+        }
+        if (!stale.empty()) host_log("gx-native: calls whose token did not come back:%s", stale.c_str());
+        if (g_native_yebis) {
+            host_log("yebis: draws %llu, tokens written %llu (not written %llu), walked %llu, the draw packet after the token was "
+                     "the one it named %llu, a different draw %llu, token without a recorded draw %llu",
+                     static_cast<ull>(g_yebis_calls.load()), static_cast<ull>(g_yebis_tokens.load()),
+                     static_cast<ull>(g_yebis_unwritten.load()), static_cast<ull>(g_yebis_walked.load()),
+                     static_cast<ull>(g_yebis_matched.load()), static_cast<ull>(g_yebis_mismatched.load()),
+                     static_cast<ull>(g_yebis_unmatched.load()));
+            if (const std::uint64_t n = g_yebis_checked.load()) {
+                std::string fields;
+                for (int k = 0; k < 6; ++k) {
+                    appendf(fields, " %s %llu", kYebisField[k], static_cast<ull>(g_yebis_field_bad[k].load()));
                 }
-                bool named_changed = false, unnamed_changed = false;
-                for (int j = 0; j < 16; ++j) {
-                    if (s.user[k][j] == now[j]) continue;
-                    if ((named >> j) & 1) {
-                        named_changed = true;
-                    } else {
-                        unnamed_changed = true;
-                        g_native_unnamed_slot[k][j].fetch_add(1, std::memory_order_relaxed);
+                host_log("yebis: inputs built from YEBIS's state checked against the registers its commit wrote: %llu draws, "
+                         "differing by field:%s",
+                         static_cast<ull>(n), fields.c_str());
+                for (int w = 0; w < 2; ++w) {
+                    std::string per;
+                    for (int i = 0; i < 16; ++i) {
+                        if (const std::uint64_t m = g_yebis_slot_bad[w][i].load()) {
+                            appendf(per, " s[%d]:%llu", i, static_cast<ull>(m));
+                        }
+                    }
+                    host_log("yebis:   %s user data differing by slot:%s", w ? "ps" : "vs", per.empty() ? " none" : per.c_str());
+                }
+            }
+            if (const std::uint64_t n = g_yebis_ns_n.load()) {
+                host_log("yebis: a flipped draw costs %llu ns reading the state and %llu ns building it, of which "
+                         "%llu ns is ours and %llu ns the guest's calls (sub_15f7840 itself %llu ns)",
+                         static_cast<ull>(g_yebis_ns_host.load() / n), static_cast<ull>(g_yebis_ns_builders.load() / n),
+                         static_cast<ull>(g_yebis_ns_native.load() / n), static_cast<ull>((g_yebis_ns_builders.load() - g_yebis_ns_native.load()) / n),
+                         static_cast<ull>(g_yebis_ns_build_only.load() / n));
+                std::string per;
+                for (int k = 0; k < 6; ++k) {
+                    appendf(per, " %s %llu;", kYebisCallName[k], static_cast<ull>(g_yebis_ns_call[k].load() / n));
+                }
+                host_log("yebis:   ns a draw by call:%s", per.c_str());
+                yebis_bind::report();
+            }
+            if (g_yebis_flipped.load() || g_yebis_flip_failed.load()) {
+                host_log("yebis: draws run from their token %llu, left to the method %llu",
+                         static_cast<ull>(g_yebis_flipped.load()), static_cast<ull>(g_yebis_flip_failed.load()));
+            }
+            yebis_obj::report();
+            if (g_native_yebis >= 2) {
+                std::string stages;
+                for (int k = 0; k < 8; ++k) {
+                    if (const std::uint64_t n = g_yebis_stage_seen[k].load()) {
+                        appendf(stages, " stage %d %llu", k, static_cast<ull>(n));
                     }
                 }
-                changed(kNfUserNamed, named_changed);
-                changed(kNfUserUnnamed, unnamed_changed);
-            }
-            t_native_shadow.erase(it);
-            if (g_native_matched.fetch_add(1, std::memory_order_relaxed) % 100000 == 99999 && host_tooling()) report_native();
-        }
-    }
-    if (g_native == 1 && found && e.gx && e.rec.native_id && e.rec.tess) {
-        const auto it = t_native_tess.find(e.rec.native_id);
-        if (it == t_native_tess.end()) {
-            g_tess_unmatched.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            const NativeTess& t = it->second;
-            const auto changed = [](TessField f, bool c) {
-                if (c) g_tess_changed[f].fetch_add(1, std::memory_order_relaxed);
-            };
-            changed(kTfStages, t.stages != ctx[0x2d5]);
-            changed(kTfConfig, t.ls_hs_config != ctx[0x2d6]);
-            changed(kTfParam, t.tf_param != ctx[0x2db]);
-            changed(kTfHos, t.hos_max != ctx[0x286] || t.hos_min != ctx[0x287]);
-            changed(kTfLsPgm, std::memcmp(t.ls_pgm, &sh[0x148], sizeof(t.ls_pgm)) != 0);
-            changed(kTfHsPgm, std::memcmp(t.hs_pgm, &sh[0x108], sizeof(t.hs_pgm)) != 0);
-            changed(kTfLsUser, std::memcmp(t.ls_user, &sh[0x14c], sizeof(t.ls_user)) != 0);
-            changed(kTfHsUser, std::memcmp(t.hs_user, &sh[0x10c], sizeof(t.hs_user)) != 0);
-            changed(kTfConstants, t.tess_cb[0] != sh[0x54] || t.tess_cb[1] != sh[0x55]);
-            GpuDrawInputs shadow{};
-            const bool have = build_inputs(e.rec, shadow, true) && shadow.tess;
-            g_tess_have_inputs.fetch_add(have ? 1 : 0, std::memory_order_relaxed);
-            g_tess_in_ok.fetch_add(e.rec.in_ok ? 1 : 0, std::memory_order_relaxed);
-            if (have) {
-                // The differential: what the GX objects gave - carried in the
-                // record itself, not a thread-local map the command processor
-                // never sees - against the registers the draw's own packets
-                // wrote. The control-point counts are the only part of
-                // VGT_LS_HS_CONFIG anything reads.
-                const GpuDrawInputs& b = shadow;
-                const auto bad = [](BuiltField f, bool c) {
-                    g_tess_built[f].fetch_add(1, std::memory_order_relaxed);
-                    if (c) g_tess_built_bad[f].fetch_add(1, std::memory_order_relaxed);
-                };
-                bad(kBfStages, b.stages != ctx[0x2d5]);
-                bad(kBfConfig, (b.ls_hs_config & 0xfff00) != (ctx[0x2d6] & 0xfff00));
-                bad(kBfTf, b.tf_param != ctx[0x2db]);
-                bad(kBfHos, b.hos_max != ctx[0x286] || b.hos_min != ctx[0x287]);
-                // RSRC2's LDS_SIZE [15:7] aside: the commit works it out from
-                // the patches a group and the stride, and the register holds 7
-                // where the shader's own structure holds 0. It is the one
-                // field of the LS's that the host pipeline has no use for -
-                // the control point travels as a stage attribute, so there is
-                // no LDS - and the user SGPR count, which is what the
-                // translator reads, is 6 in both.
-                constexpr std::uint32_t kLdsSize = 0xff80u;
-                bad(kBfLsPgm, b.ls_pgm[0] != sh[0x148] || b.ls_pgm[1] != sh[0x149] || b.ls_pgm[2] != sh[0x14a] ||
-                                  (b.ls_pgm[3] & ~kLdsSize) != (sh[0x14b] & ~kLdsSize));
-                bad(kBfHsPgm, std::memcmp(b.hs_pgm, &sh[0x108], sizeof(b.hs_pgm)) != 0);
-                bad(kBfVsPgm, std::memcmp(b.vs_pgm, &sh[0x48], sizeof(b.vs_pgm)) != 0);
-                // How many patches the draw is: GX's own first argument
-                // against the count in the packet it wrote. A token draw takes
-                // GX's, so a disagreement here is patches that would go
-                // undrawn.
-                bad(kBfCount, static_cast<std::uint32_t>(e.rec.arg[0]) != count);
-            }
-            t_native_tess.erase(it);
-            g_tess_matched.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-    if (in_window(flip)) {
-        const bool gx = found && e.gx;
-        const GxRec& r = e.rec;
-        const bool indexed = r.kind == kDrawIndexed || r.kind == kDrawIndexedInstanced;
-        int ib_slot = -2;  // not checked
-        if (gx && indexed && r.ib) {
-            std::uint64_t q[16];
-            ib_slot = -1;
-            if (safe_read(r.ib, q, sizeof(q))) {
-                for (int i = 0; i < 16; ++i) {
-                    if (q[i] == index_base) {
-                        ib_slot = i;
-                        break;
+                host_log("yebis: stages bound:%s", stages.empty() ? " none" : stages.c_str());
+                for (int w = 0; w < 2; ++w) {
+                    std::string types, slots;
+                    for (int k = 0; k < 32; ++k) {
+                        if (const std::uint64_t n = g_yebis_desc[w][k].load()) {
+                            appendf(types, " 0x%x:%llu", k, static_cast<ull>(n));
+                        }
                     }
-                    if (q[i] + r.ib_off == index_base) {
-                        ib_slot = 100 + i;
-                        break;
+                    for (int k = 0; k < 16; ++k) {
+                        if (const std::uint64_t n = g_yebis_slots[w][k].load()) {
+                            appendf(slots, " s[%d]:%llu", k, static_cast<ull>(n));
+                        }
+                    }
+                    if (!types.empty()) {
+                        host_log("yebis: %s descriptors by type:%s; by user-data slot:%s", w ? "PS" : "VS and the rest",
+                                 types.c_str(), slots.c_str());
                     }
                 }
             }
         }
-        std::vector<std::tuple<int, int, char>> hits;
-        bool scanned = false;
-        if (gx && g_draw_scan_budget.fetch_sub(1) > 0) {
-            scan_program(r, 0, 5, vs_lo, 'V', ps_lo, 'P', hits);
-            scanned = true;
+        if (const std::uint64_t n = g_clear_calls.load()) {
+            host_log("gx: deferred colour clears %llu, %llu slices", static_cast<ull>(n),
+                     static_cast<ull>(g_clear_slices.load()));
         }
-        if (gx && r.kind <= kDrawIndexedInstanced && g_probe_budget.fetch_sub(1) > 0) probe_draw(r, sh, ctx);
-        std::lock_guard<std::mutex> lk(g_mu);
-        CpStats& p = g.cp[0];
-        ++p.total;
-        ++p.ops[op];
-        if (!found) {
-            ++p.none;
-            ++p.unmatched[op];
-            ++p.unmatched_prog[vs_lo];
-        } else if (!gx) {
-            ++p.other;
-            ++p.other_callers[bn(e.ret)];
-        } else {
-            ++p.gx;
-            ++g.cp_gx_kind[r.kind];
-            if (r.kind <= kDrawIndexedInstanced) {
-                const auto want_count = static_cast<std::uint32_t>(r.arg[0]);
-                const std::uint32_t want_inst =
-                    (r.kind == kDrawInstanced || r.kind == kDrawIndexedInstanced) ? static_cast<std::uint32_t>(r.arg[1]) : 1;
-                (want_count == count ? p.arg_ok : p.arg_bad)++;
-                (want_inst == instances ? g.inst_ok : g.inst_bad)++;
-                if ((want_count != count || want_inst != instances) && g.bad_samples.size() < 8) {
-                    std::string s;
-                    appendf(s, "%s from 0x%llx: args %llu %llu %llu %llu; packet 0x%02x at 0x%llx count %u instances %u",
-                            kKindName[r.kind], static_cast<ull>(bn(r.ret)), static_cast<ull>(r.arg[0]),
-                            static_cast<ull>(r.arg[1]), static_cast<ull>(r.arg[2]), static_cast<ull>(r.arg[3]), op,
-                            static_cast<ull>(packet_va), count, instances);
-                    g.bad_samples.push_back(s);
+        if (const std::uint64_t on_stack = g_safe_reads_stack.load()) {
+            host_log("gx: guest reads served from the reading thread's own stack %llu", static_cast<ull>(on_stack));
+        }
+        if (const std::uint64_t slow = g_safe_reads_slow.load()) {
+            host_log("gx: guest reads that needed host_read_safe %llu, %llu ms in them, %llu ns each, %.1f MiB",
+                     static_cast<ull>(slow), static_cast<ull>(g_safe_slow_ns.load() / 1000000),
+                     static_cast<ull>(g_safe_slow_ns.load() / slow), static_cast<double>(g_safe_slow_bytes.load()) / (1 << 20));
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> where;
+            for (int i = 0; i < kSlowBuckets; ++i) {
+                if (const std::uint64_t mb = g_slow_where[i].load()) {
+                    where.push_back({g_slow_count[i].load(), mb - 1});
                 }
             }
-            if (indexed || r.kind == kDrawIndexedIndirect) ++g.fmt_pairs[{r.ib_fmt, index_type & 1}];
-            ++g.topo_pairs[{r.topo, prim}];
-            if (ib_slot != -2) ++g.ib_slot[ib_slot];
-            if (scanned) {
-                ++p.scans;
-                for (const auto& h : hits) ++g.stage_hits[h];
+            std::sort(where.rbegin(), where.rend());
+            std::string top;
+            for (std::size_t i = 0; i < where.size() && i < 12; ++i) {
+                appendf(top, " 0x%llx:%llu", static_cast<ull>(where[i].second << 20), static_cast<ull>(where[i].first));
+            }
+            host_log("gx: those reads by megabyte (%zu distinct), most first:%s", where.size(), top.c_str());
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> sites;
+            for (int i = 0; i < kSlowBuckets; ++i) {
+                if (const std::uint64_t at = g_slow_from[i].load()) sites.push_back({g_slow_from_n[i].load(), at});
+            }
+            std::sort(sites.rbegin(), sites.rend());
+            // Offsets from safe_read itself, so addr2line can name them
+            // whatever the image was loaded at.
+            const std::uint64_t anchor = reinterpret_cast<std::uint64_t>(&safe_read);
+            std::string who;
+            for (std::size_t i = 0; i < sites.size() && i < 10; ++i) {
+                appendf(who, " safe_read%+lld:%llu", static_cast<long long>(sites[i].second - anchor),
+                        static_cast<ull>(sites[i].first));
+            }
+            host_log("gx: those reads by caller (%zu sites, offsets from safe_read):%s", sites.size(), who.c_str());
+            // What those megabytes are, from the process's own map: the
+            // point is to name the region so the read can stop being a
+            // system call, not to guess from the address. Each megabyte
+            // once: this report runs on the command processor every
+            // 100,000 draws, and reading the whole map each time (~4,000
+            // lines, 5-12 ms, every ~1.2 s in the world) said the same
+            // lines again.
+#if !defined(_WIN32)
+            static std::mutex named_mu;
+            static std::set<std::uint64_t> named;  // megabytes already named (or in no mapping)
+            std::lock_guard<std::mutex> nl(named_mu);
+            std::vector<std::size_t> todo;
+            for (std::size_t i = 0; i < where.size() && i < 6; ++i) {
+                if (!named.count(where[i].second)) todo.push_back(i);
+            }
+            if (!todo.empty()) {
+                if (FILE* f = std::fopen("/proc/self/maps", "r")) {
+                    char line[512];
+                    while (std::fgets(line, sizeof(line), f)) {
+                        unsigned long long lo = 0, hi = 0;
+                        if (std::sscanf(line, "%llx-%llx", &lo, &hi) != 2) continue;
+                        for (const std::size_t i : todo) {
+                            const std::uint64_t at = where[i].second << 20;
+                            if (at >= lo && at < hi) {
+                                std::string t(line);
+                                while (!t.empty() && (t.back() == '\n' || t.back() == ' ')) t.pop_back();
+                                host_log("gx:   0x%llx (%llu reads) is in %s", static_cast<ull>(at),
+                                         static_cast<ull>(where[i].first), t.c_str());
+                            }
+                        }
+                    }
+                    std::fclose(f);
+                }
+                for (const std::size_t i : todo) named.insert(where[i].second);
+            }
+#endif
+        }
+        host_log("gx-native: tokens %llu, drawn from tokens %llu, awaiting their token %llu, not qualified %llu, token not "
+                 "written after the flushes %llu, token without a draw %llu, tokens failed %llu, stored past the ring %llu",
+                 static_cast<ull>(g_native_tokens.load()), static_cast<ull>(g_native_drawn.load()), static_cast<ull>(pending),
+                 static_cast<ull>(g_native_ineligible.load()), static_cast<ull>(g_native_late.load()),
+                 static_cast<ull>(g_native_unmatched.load()), static_cast<ull>(g_native_failed.load()),
+                 static_cast<ull>(g_native_overflow.load()));
+        if (gxvk_lists::pool()) {
+            host_log("gx-native: slots the command processor waited for while the pool read them: %llu; taken without a CAS "
+                     "(committed by the pool) %llu",
+                     static_cast<ull>(g_native_pinned_waits.load()), static_cast<ull>(g_native_plain_takes.load()));
+        }
+        if (g_packed_records) {
+            const std::uint64_t n = g_packed_draws.load();
+            std::string differ;
+            for (int f = 0; f < kPackedFields; ++f) appendf(differ, " %s %llu;", kPackedFieldName[f], static_cast<ull>(g_packed_differ[f].load()));
+            host_log("gx-native: records packed at the call (BBHOST_GX_PACKED_RECORDS=%d): %llu draws, %.0f bytes a draw on average, "
+                     "%llu at most; compared with the records as made after unpacking: %llu draws, differing:%s",
+                     g_packed_records, static_cast<ull>(n), n ? static_cast<double>(g_packed_bytes.load()) / static_cast<double>(n) : 0.0,
+                     static_cast<ull>(g_packed_most.load()), static_cast<ull>(g_packed_compared.load()), differ.c_str());
+        }
+        host_log("gx-native: stage records' shader fields from the per-shader cache %llu, read from the object %llu; inputs' "
+                 "shader linkage from the per-thread cache %llu, worked out %llu (checked %llu, differing %llu)",
+                 static_cast<ull>(g_shader_info.load(0)), static_cast<ull>(g_shader_info.load(1)), static_cast<ull>(g_link_info.load(0)),
+                 static_cast<ull>(g_link_info.load(1)), static_cast<ull>(g_link_checked.load()), static_cast<ull>(g_link_differ.load()));
+        {
+            std::string why;
+            for (int k = 0; k < kNativeSkips; ++k) {
+                if (const std::uint64_t n = g_native_skipped.load(k)) appendf(why, " %s %llu;", kNativeSkipName[k], static_cast<ull>(n));
+            }
+            host_log("gx-native: GX draws never offered a token:%s", why.empty() ? " none" : why.c_str());
+            std::string not_qualified;
+            for (int k = 0; k < kWhyCount; ++k) {
+                if (const std::uint64_t n = g_native_ineligible_why[k].load()) appendf(not_qualified, " %s %llu;", kIneligibleWhyName[k], static_cast<ull>(n));
+            }
+            host_log("gx-native: GX draws not qualified for a token:%s", not_qualified.empty() ? " none" : not_qualified.c_str());
+        }
+        const double tokens = static_cast<double>(std::max<std::uint64_t>(1, g_native_tokens.load()));
+        const auto per = [&](NativeCall c) { return static_cast<double>(g_native_call_dwords.load(c)) / tokens; };
+        host_log("gx-fill: fill calls %llu (colour clears by slice %llu, whole-resource %llu, layout refused %llu), tokens %llu, fills run %llu "
+                 "(%.1f MiB), tokens unmatched %llu, not written %llu%s",
+                 static_cast<ull>(g_fill_calls.load()), static_cast<ull>(g_fill_rtv_calls.load()), static_cast<ull>(g_fill_rtv_whole.load()),
+                 static_cast<ull>(g_fill_rtv_layout_failed.load()), static_cast<ull>(g_fill_tokens.load()), static_cast<ull>(g_fill_ranges.load()),
+                 static_cast<double>(g_fill_bytes.load()) / (1 << 20), static_cast<ull>(g_fill_unmatched.load()),
+                 static_cast<ull>(g_fill_unwritten.load()), g_native_fills ? "" : " (BBHOST_GX_NATIVE_FILLS=0)");
+        host_log("gx-upload: texture upload calls %llu, tokens %llu (%.1f MiB of rows), not 2D %llu, no T# in the registry %llu, refused %llu, "
+                 "unmatched %llu, not written %llu%s",
+                 static_cast<ull>(g_upload_calls.load()), static_cast<ull>(g_upload_tokens.load()), static_cast<double>(g_upload_bytes.load()) / (1 << 20),
+                 static_cast<ull>(g_upload_not_2d.load()), static_cast<ull>(g_upload_no_tsharp.load()), static_cast<ull>(g_upload_bad_args.load()),
+                 static_cast<ull>(g_upload_unmatched.load()), static_cast<ull>(g_upload_unwritten.load()), g_native_uploads ? "" : " (BBHOST_GX_NATIVE_UPLOADS=0)");
+        host_log("gx-copy-image: texture copy calls %llu, tokens %llu, not 1D/2D %llu, no T# %llu, formats differ %llu, refused %llu, "
+                 "unmatched %llu, not written %llu%s",
+                 static_cast<ull>(g_icopy_calls.load()), static_cast<ull>(g_icopy_tokens.load()), static_cast<ull>(g_icopy_not_2d.load()),
+                 static_cast<ull>(g_icopy_no_tsharp.load()), static_cast<ull>(g_icopy_format.load()), static_cast<ull>(g_icopy_bad.load()),
+                 static_cast<ull>(g_icopy_unmatched.load()), static_cast<ull>(g_icopy_unwritten.load()),
+                 g_native_image_copies ? "" : " (BBHOST_GX_NATIVE_IMAGE_COPIES=0)");
+        host_log("gx-upload: calls not taken by resource type: 1D %llu, 3D %llu, buffers %llu, other %llu", static_cast<ull>(g_upload_by_type[2].load()),
+                 static_cast<ull>(g_upload_by_type[4].load()), static_cast<ull>(g_upload_by_type[1].load()),
+                 static_cast<ull>(g_upload_by_type[0].load() + g_upload_by_type[5].load() + g_upload_by_type[6].load() + g_upload_by_type[7].load()));
+        host_log("gx-native: dwords a native draw writes to its command buffer: output-merger flush %.2f, input-assembly flush %.2f, "
+                 "rasterizer flush %.2f, bookkeeping %.2f, output-merger commit %.2f, token 4, post-draw %.2f, bookkeeping after %.2f; "
+                 "calls that moved to another chunk %llu; native draws that ran the output-merger flush %llu",
+                 per(kNcOmFlush), per(kNcIaFlush), per(kNcRsFlush), per(kNcBookkeeping), per(kNcOmCommit), per(kNcPostDraw),
+                 per(kNcBookkeepingAfter), static_cast<ull>(g_native_call_switches.load()),
+                 static_cast<ull>(g_native_om_flushes.load()));
+        if (g_native_regs) {
+            for (const NativeCall c : {kNcOmFlush, kNcOmCommit, kNcPostDraw}) {
+                std::vector<std::pair<std::uint64_t, int>> top;
+                for (int reg = 0; reg < 0x400; ++reg) {
+                    if (const std::uint64_t n = g_native_call_regs[c][reg].load()) top.emplace_back(n, reg);
+                }
+                std::sort(top.rbegin(), top.rend());
+                std::string regs, ops;
+                for (std::size_t i = 0; i < top.size() && i < 20; ++i) {
+                    appendf(regs, " 0x%03x %llu;", top[i].second, static_cast<ull>(top[i].first));
+                }
+                for (int op = 0; op < 0x100; ++op) {
+                    if (const std::uint64_t n = g_native_call_ops[c][op].load()) appendf(ops, " 0x%02x %llu;", op, static_cast<ull>(n));
+                }
+                host_log("gx-native: %s writes over %llu tokens, context registers:%s other packets:%s",
+                         c == kNcOmFlush ? "output-merger flush" : c == kNcOmCommit ? "output-merger commit" : "post-draw",
+                         static_cast<ull>(g_native_tokens.load()), regs.c_str(), ops.c_str());
             }
         }
     }
-    if (g_trace && flip >= g_last + 30) print_summary();
-    if (g_backend && found && e.gx) objects_from_call(e.rec, std::move(e.records));
-    if (!g_backend || !found || !e.gx || !e.rec.in_ok) return nullptr;
-    // User data still comes from the register file (resources arrive through
-    // the command-buffer tables). Rendering also takes the state compare mode
-    // is still checking from it: the PS input table,
-    // DB_RENDER_CONTROL with its clear values, the scissors and
-    // PA_SC_MODE_CNTL_0.
-    static thread_local GpuDrawInputs t_in;
-    t_in = e.rec.in;
-    std::memcpy(t_in.vs_user, &sh[0x4c], sizeof(t_in.vs_user));
-    std::memcpy(t_in.ps_user, &sh[0x0c], sizeof(t_in.ps_user));
-    if (g_backend == 1) {
-        std::memcpy(t_in.ps_input_cntl, &ctx[0x191], sizeof(t_in.ps_input_cntl));
-        t_in.ps_input_count = 32;
-        t_in.render_control = ctx[0x000];
-        t_in.depth_clear = ctx[0x00b];
-        t_in.stencil_clear = ctx[0x00a];
-        t_in.generic_scissor[0] = ctx[0x090];
-        t_in.generic_scissor[1] = ctx[0x091];
-        t_in.vport_scissor[0] = ctx[0x094];
-        t_in.vport_scissor[1] = ctx[0x095];
-        t_in.sc_mode_cntl_0 = ctx[0x292];
-    }
-    *render = g_backend == 1;
-    return &t_in;
+    if (draw_digest_on()) draw_digest_note(t_native_in, draw->objects);  // BBHOST_DRAW_DIGEST
+    return &t_native_in;
 }
 
 const GxDrawObjects* hle_gx_trace_objects() {
@@ -9295,7 +8135,7 @@ const GpuDrawInputs* hle_gx_native_peek(std::uint64_t id, const GxDrawObjects** 
     return &slot.draw.in;
 }
 
-bool hle_gx_native_copy(std::uint64_t id, const std::uint32_t* sh, GpuDrawInputs& in, GxDrawObjects& objects) {
+bool hle_gx_native_copy(std::uint64_t id, GpuDrawInputs& in, GxDrawObjects& objects) {
     NativeSlot& slot = native_slot(id);
     if (!native_stored(slot, id)) return false;
     const NativeDraw& draw = slot.draw;
@@ -9309,13 +8149,8 @@ bool hle_gx_native_copy(std::uint64_t id, const std::uint32_t* sh, GpuDrawInputs
     } else {
         objects.records = draw.records.get();
     }
-    if (g_token_user_data_register) {
-        std::memcpy(in.vs_user, &sh[0x4c], sizeof(in.vs_user));
-        std::memcpy(in.ps_user, &sh[0x0c], sizeof(in.ps_user));
-    } else {
-        std::memset(in.vs_user, 0, sizeof(in.vs_user));
-        std::memset(in.ps_user, 0, sizeof(in.ps_user));
-    }
+    std::memset(in.vs_user, 0, sizeof(in.vs_user));
+    std::memset(in.ps_user, 0, sizeof(in.ps_user));
     return true;
 }
 
@@ -9348,11 +8183,8 @@ const GpuDrawInputs* hle_gx_native_pin(std::uint64_t id, GxDrawObjects* objects)
 // reading as hle_gx_native_pin holds it, its inputs copied into `in` with the
 // user data a token draw has at the take (hle_gx_native_copy's), its objects
 // into `objects` (records set as the take sets them). Null when it is not
-// stored, taken or another token's, or when the user data come from the
-// register file at the take (BBHOST_GX_TOKEN_USER_DATA=register: an answer of
-// the walk's place). Given back with hle_gx_native_unpin(id).
+// stored, taken or another token's. Given back with hle_gx_native_unpin(id).
 const GpuDrawInputs* hle_gx_native_pin_copy(std::uint64_t id, GpuDrawInputs& in, GxDrawObjects& objects, bool* own_records) {
-    if (g_token_user_data_register) return nullptr;
     const GpuDrawInputs* stored = hle_gx_native_pin(id, &objects);
     if (!stored) return nullptr;
     // The records unpacked into this thread's own set: nothing of the slot is read after the copy.
@@ -9392,40 +8224,4 @@ void hle_gx_native_release() {
         t_native_overflow.records.reset();
         t_native_overflow.packed.reset();
     }
-}
-void hle_gx_trace_dispatch(std::uint32_t op, std::uint64_t packet_va, std::uint32_t x, std::uint32_t cs_lo) {
-    if (!g_active.load(std::memory_order_relaxed)) return;
-    const std::uint64_t flip = hle_video_flip_count();
-    EmitRec e;
-    const bool found = take_record(packet_va, e);
-    if (in_window(flip)) {
-        const bool gx = found && e.gx;
-        std::vector<std::tuple<int, int, char>> hits;
-        bool scanned = false;
-        if (gx && g_dispatch_scan_budget.fetch_sub(1) > 0) {
-            scan_program(e.rec, 5, 5, cs_lo, 'C', 0, 'C', hits);
-            scanned = true;
-        }
-        std::lock_guard<std::mutex> lk(g_mu);
-        CpStats& p = g.cp[1];
-        ++p.total;
-        ++p.ops[op];
-        if (!found) {
-            ++p.none;
-            ++p.unmatched[op];
-            ++p.unmatched_prog[cs_lo];
-        } else if (!gx) {
-            ++p.other;
-            ++p.other_callers[bn(e.ret)];
-        } else {
-            ++p.gx;
-            ++g.cp_gx_kind[e.rec.kind];
-            if (e.rec.kind == kDispatch) (static_cast<std::uint32_t>(e.rec.arg[0]) == x ? p.arg_ok : p.arg_bad)++;
-            if (scanned) {
-                ++p.scans;
-                for (const auto& h : hits) ++g.stage_hits[h];
-            }
-        }
-    }
-    if (g_trace && flip >= g_last + 30) print_summary();
 }
