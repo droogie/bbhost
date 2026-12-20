@@ -890,7 +890,7 @@ void replay_block(const Block& b) {
             // submits them (enqueue's mutex would also drain them).
             write_combine_fence();
             g_last_serial.store(r->serial, std::memory_order_relaxed);
-            stream_submit_job(r->cmds, r->ncmds, r->wait, r->wait_stage, VK_NULL_HANDLE, r->fence, r->items, r->serial, 0);
+            stream_submit_job(r->cmds, r->ncmds, r->wait, r->wait_stage, VK_NULL_HANDLE, r->fence, r->items, r->serial, 0, r->xfer, r->ring_wait);
             break;
         }
         case Op::kForeignSubmit: {

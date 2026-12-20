@@ -471,6 +471,11 @@ struct Gpu {
     // fg_queues[2], frame generation's async work: that one's queue when it
     // was made, else `family` (host/framegen.h).
     std::uint32_t compute_family = UINT32_MAX, fg_async_family = 0;
+    // A transfer-only queue family (UINT32_MAX: none) and, where the staged rings' copies run on it
+    // (BBHOST_RINGS_STAGED=queue: rings_xfer), its queue - used by the submitting thread under xfer_mu.
+    std::uint32_t xfer_family = UINT32_MAX;
+    VkQueue xfer_queue = VK_NULL_HANDLE;
+    std::mutex xfer_mu;
     VkCommandPool pool = VK_NULL_HANDLE;
     // The command buffer being recorded and its fence/pool: aliases of
     // slots[slot] so the recording code does not care about slots. Recording
@@ -1216,7 +1221,18 @@ void staged_note_arena(std::uint64_t base, std::uint64_t seg_bytes, std::uint32_
 void staged_note_arena_read(std::uint64_t bytes);
 // submit_locked, the recording ended: its rings' copies recorded - into its upload commands when they are open, whose
 // last barrier then serves them (null returned), else into a command buffer of the slot's own, returned, to run first.
-VkCommandBuffer staged_rings_submit_locked();
+// With the copies on the transfer queue (rings_xfer) nothing is returned: `xfer` gets their command buffer and `wait` the
+// ring timeline's value the submission's work waits for (0 and null: no copies).
+VkCommandBuffer staged_rings_submit_locked(VkCommandBuffer* xfer = nullptr, std::uint64_t* wait = nullptr);
+// The staged rings' copies on a transfer-only queue (BBHOST_RINGS_STAGED=queue, where the device has one and timeline
+// semaphores): each submission's copies go to that queue just before it, signalling ring_timeline() with the value its
+// work waits for, so they run beside the graphics queue's work instead of in its way.
+bool rings_xfer_wanted();
+bool rings_xfer();
+VkSemaphore ring_timeline();
+// A submission's copies to the transfer queue (the submitting thread): true when they went in; false (a failed submission)
+// - its work must then not wait for them.
+bool rings_xfer_submit(const VkCommandBuffer* cmds, std::uint32_t n, std::uint64_t value);
 // A slot retired: compare mode's read-backs checked (BBHOST_RINGS_STAGED=compare).
 void staged_rings_retired_locked(int slot);
 std::string staged_rings_report();
@@ -3342,7 +3358,8 @@ std::string stream_last_op();  // for the device-loss and hang reports
 // queue's lock without it; `serial` (a game submission's Gpu::flushes, ~0
 // otherwise) and `foreign_id` (kForeignSubmit's) are published once it went.
 void stream_submit_job(const VkCommandBuffer* cmds, std::uint32_t ncmds, VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal,
-                       VkFence fence, std::uint32_t items, std::uint64_t serial, std::uint64_t foreign_id);
+                       VkFence fence, std::uint32_t items, std::uint64_t serial, std::uint64_t foreign_id, VkCommandBuffer xfer = VK_NULL_HANDLE,
+                       std::uint64_t ring_wait = 0);
 std::uint64_t stream_submitted_serial();  // the game submissions gone to the queue: the last one's serial + 1
 // What a submission costs on its way (recorder.cpp reports it): the command
 // buffers' begin and end, wherever they run; slot retirement and its fence

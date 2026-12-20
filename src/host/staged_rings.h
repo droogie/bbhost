@@ -167,13 +167,26 @@ enum class Placement {
     kDirect,         // an integrated GPU's placement (unchanged)
 };
 inline bool given(const char* s) { return s && *s; }
+inline bool says(const char* s, const char* word) {
+    if (!given(s)) return false;
+    for (const char* p = s; *p; ++p) {
+        const char* a = p;
+        const char* b = word;
+        while (*a && *b && *a == *b) ++a, ++b;
+        if (!*b) return true;
+    }
+    return false;
+}
 inline Placement decide(bool integrated, const char* staged_env, const char* in_vram_env) {
     if (given(in_vram_env)) return in_vram_env[0] == '1' ? Placement::kVramForced : Placement::kHost;
     if (integrated) return Placement::kDirect;
     if (given(staged_env) && staged_env[0] == '0') return Placement::kVramByBudget;
-    if (given(staged_env) && (staged_env[0] == 'c' || staged_env[0] == '2')) return Placement::kStagedCompare;
+    if (says(staged_env, "compare") || (given(staged_env) && staged_env[0] == '2')) return Placement::kStagedCompare;
     return Placement::kStaged;
 }
+// Whether the copies go on a transfer-only queue of their own (where the device has one), beside the graphics queue's
+// work: BBHOST_RINGS_STAGED=queue (or queue-compare).
+inline bool on_queue(const char* staged_env) { return says(staged_env, "queue"); }
 inline bool staged(Placement p) { return p == Placement::kStaged || p == Placement::kStagedCompare; }
 // The old placements' question (gpu.cpp rings_in_vram): whether a ring is offered to video memory the CPU writes.
 inline bool offered_to_bar(Placement p) { return p == Placement::kVramByBudget || p == Placement::kVramForced; }

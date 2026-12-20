@@ -279,6 +279,33 @@ struct SubmitJob {
     std::uint64_t serial = ~0ull;  // a game submission's Gpu::flushes, published once it went (stream_submitted_serial)
     std::uint64_t foreign = 0;     // a kForeignSubmit's id, published the same way (host_gpu_wait_submitted)
     std::uint64_t enqueued_ns = 0;  // BBHOST_TEST_GPU_DELAY_MS: when it was handed over
+    // The staged rings' copies on the transfer queue (rings_xfer): their command buffer, submitted just before this, and the
+    // ring timeline's value its work waits for (0: none).
+    VkCommandBuffer xfer = VK_NULL_HANDLE;
+    std::uint64_t ring_wait = 0;
+};
+
+// A submission's waits: the sparse binds' semaphore (`wait`, binary) and the staged rings' copies on the transfer queue
+// (`ring`, the ring timeline's value: 0 none), into `si` - their values set in `tl` (TimelineSignal::add keeps them).
+struct SubmitWaits {
+    VkSemaphore sems[2] = {};
+    VkPipelineStageFlags stages[2] = {};
+    void set(VkSubmitInfo& si, std::uint64_t* wait_values, VkSemaphore wait, VkPipelineStageFlags wait_stage, std::uint64_t ring) {
+        std::uint32_t n = 0;
+        if (wait) {
+            sems[n] = wait;
+            stages[n] = wait_stage;
+            wait_values[n++] = 0;
+        }
+        if (ring && ring_timeline()) {
+            sems[n] = ring_timeline();
+            stages[n] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;  // (the copies' readers: any stage of any command of it)
+            wait_values[n++] = ring;
+        }
+        si.waitSemaphoreCount = n;
+        si.pWaitSemaphores = n ? sems : nullptr;
+        si.pWaitDstStageMask = n ? stages : nullptr;
+    }
 };
 std::mutex g_sub_mu;
 std::condition_variable g_sub_cv, g_sub_idle;
@@ -337,16 +364,15 @@ void submit_job_now(const SubmitJob& job) {
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = job.ncmds;
     si.pCommandBuffers = job.cmds;
-    if (job.wait) {
-        si.waitSemaphoreCount = 1;
-        si.pWaitSemaphores = &job.wait;
-        si.pWaitDstStageMask = &job.wait_stage;
-    }
+    // Its staged rings' copies to the transfer queue first; their wait only once they went in.
+    const std::uint64_t ring = job.xfer && rings_xfer_submit(&job.xfer, 1, job.ring_wait) ? job.ring_wait : 0;
+    TimelineSignal tl;
+    SubmitWaits waits;
+    waits.set(si, tl.wait_values, job.wait, job.wait_stage, ring);
     if (job.signal) {
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &job.signal;
     }
-    TimelineSignal tl;
     tl.add(si, job.serial);
     VkResult r;
     {
@@ -424,12 +450,20 @@ void submit_jobs_merged(const SubmitJob* jobs, std::uint32_t n) {
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = ncmds;
     si.pCommandBuffers = cmds;
-    if (first.wait) {
-        si.waitSemaphoreCount = 1;
-        si.pWaitSemaphores = &first.wait;
-        si.pWaitDstStageMask = &first.wait_stage;
+    // The jobs' staged rings' copies to the transfer queue first, as one submission signalling the last one's value, which
+    // the merged work waits for (the timeline counts up: it covers the earlier ones).
+    VkCommandBuffer xfers[16];
+    std::uint32_t nx = 0;
+    std::uint64_t ring = 0;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        if (!jobs[i].xfer) continue;
+        xfers[nx++] = jobs[i].xfer;
+        ring = std::max(ring, jobs[i].ring_wait);
     }
+    if (nx && !rings_xfer_submit(xfers, nx, ring)) ring = 0;
     TimelineSignal tl;
+    SubmitWaits waits;
+    waits.set(si, tl.wait_values, first.wait, first.wait_stage, ring);
     tl.add(si, last.serial);
     VkResult r;
     std::uint32_t fences = 0;
@@ -1454,8 +1488,11 @@ void queue_drain() {
 }
 
 void stream_submit_job(const VkCommandBuffer* cmds, std::uint32_t ncmds, VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal,
-                       VkFence fence, std::uint32_t items, std::uint64_t serial, std::uint64_t foreign_id) {
+                       VkFence fence, std::uint32_t items, std::uint64_t serial, std::uint64_t foreign_id, VkCommandBuffer xfer,
+                       std::uint64_t ring_wait) {
     SubmitJob job;
+    job.xfer = xfer;
+    job.ring_wait = ring_wait;
     job.ncmds = ncmds;
     for (std::uint32_t k = 0; k < ncmds && k < 2; ++k) job.cmds[k] = cmds[k];
     job.wait = wait;
@@ -3256,6 +3293,7 @@ staged_rings::Placement rings_placement() {
     return placement;
 }
 bool rings_staged() { return staged_rings::staged(rings_placement()); }
+void staged_rings_queue_made(bool asked);  // (below: the transfer queue and the ring timeline, once the device is made)
 bool rings_in_vram() { return staged_rings::offered_to_bar(rings_placement()); }
 
 namespace {
@@ -3406,6 +3444,13 @@ std::uint64_t g_arena_bytes = 0, g_arena_read = 0;  // (under g.mu) gone across;
 // A slot's command buffer for the copies when no upload commands are open.
 VkCommandPool g_ring_pool = VK_NULL_HANDLE;
 VkCommandBuffer g_ring_cmd[kSlots] = {};
+// The copies on the transfer queue (rings_xfer): its pool and a slot's command buffer, the timeline each submission's
+// copies signal (its serial + 1) and its work waits for; the counts (the submitting thread's, relaxed).
+bool g_rs_xfer = false;
+VkCommandPool g_xfer_pool = VK_NULL_HANDLE;
+VkCommandBuffer g_xfer_cmd[kSlots] = {};
+VkSemaphore g_ring_tl = VK_NULL_HANDLE;
+std::atomic<std::uint64_t> g_rs_xfer_submits{0}, g_rs_xfer_failed{0};
 // The counts (under g.mu).
 std::uint64_t g_rs_subs = 0, g_rs_copied = 0, g_rs_uploads = 0, g_rs_own = 0, g_rs_regions = 0, g_rs_bytes = 0, g_rs_most = 0;
 std::uint64_t g_rs_no_cmd = 0;
@@ -3485,6 +3530,14 @@ bool make_ring_buffer(DevBuffer& b, std::uint64_t size, VkBufferUsageFlags usage
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = size;
     bci.usage = usage;
+    // With the copies on the transfer queue (rings_xfer) both queues' families use the buffer, the transfer queue writing
+    // it and the graphics queue reading it at once: concurrent sharing, no ownership to hand over.
+    const std::uint32_t families[2] = {g.family, g.xfer_family};
+    if (rings_xfer()) {
+        bci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bci.queueFamilyIndexCount = 2;
+        bci.pQueueFamilyIndices = families;
+    }
     if (vkCreateBuffer(g.device, &bci, nullptr, &b.buffer) != VK_SUCCESS) {
         b.buffer = VK_NULL_HANDLE;
         return false;
@@ -3570,6 +3623,70 @@ VkCommandBuffer ring_cmd_begin_locked() {
 }
 }  // namespace
 
+bool rings_xfer_wanted() {
+    static const bool wanted = rings_staged() && staged_rings::on_queue(std::getenv("BBHOST_RINGS_STAGED"));
+    return wanted;
+}
+bool rings_xfer() { return g_rs_xfer; }
+VkSemaphore ring_timeline() { return g_ring_tl; }
+
+// Once the device is made: the transfer queue asked for (`asked`: a transfer-only family's queue went into the device),
+// the ring timeline (with the device's timeline semaphores) and the queue's command pool - all of them, or the copies stay
+// on the graphics queue.
+void staged_rings_queue_made(bool asked) {
+    if (!rings_xfer_wanted()) return;
+    const char* why = nullptr;
+    if (!asked || g.xfer_family == UINT32_MAX) why = "the device has no transfer-only queue family";
+    else if (!g.timeline) why = "no timeline semaphores";
+    if (!why) {
+        vkGetDeviceQueue(g.device, g.xfer_family, 0, &g.xfer_queue);
+        VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        st.initialValue = 0;
+        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        sci.pNext = &st;
+        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pci.queueFamilyIndex = g.xfer_family;
+        if (!g.xfer_queue) why = "its queue was not made";
+        else if (vkCreateSemaphore(g.device, &sci, nullptr, &g_ring_tl) != VK_SUCCESS) why = "the ring timeline could not be made";
+        else if (vkCreateCommandPool(g.device, &pci, nullptr, &g_xfer_pool) != VK_SUCCESS) why = "its command pool could not be made";
+    }
+    if (why) {
+        host_log("gpu: the staged rings' copies on the graphics queue (BBHOST_RINGS_STAGED=queue asked for a queue of their own: %s)", why);
+        return;
+    }
+    g_rs_xfer = true;
+    host_log("gpu: the staged rings' copies on a queue of their own (BBHOST_RINGS_STAGED=queue): transfer family %u's, each submission's "
+             "copies going in just before it and its work waiting for them on a timeline - they run beside the graphics queue's work",
+             g.xfer_family);
+}
+
+bool rings_xfer_submit(const VkCommandBuffer* cmds, std::uint32_t n, std::uint64_t value) {
+    if (!g_rs_xfer || !n || !value) return false;
+    VkTimelineSemaphoreSubmitInfo ti{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    ti.signalSemaphoreValueCount = 1;
+    ti.pSignalSemaphoreValues = &value;
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.pNext = &ti;
+    si.commandBufferCount = n;
+    si.pCommandBuffers = cmds;
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores = &g_ring_tl;
+    VkResult r;
+    {
+        std::lock_guard<std::mutex> q(g.xfer_mu);
+        r = vkQueueSubmit(g.xfer_queue, 1, &si, VK_NULL_HANDLE);
+    }
+    if (r != VK_SUCCESS) {
+        if (g_rs_xfer_failed.fetch_add(1, std::memory_order_relaxed) < 4)
+            host_log("gpu: the staged rings' copies to the transfer queue failed (%d): the submission's work goes without them", r);
+        return false;
+    }
+    g_rs_xfer_submits.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 DrawCtx* draw_ctx_make() {
     DrawCtx* const c = new DrawCtx;
     const int k = g_nctx.fetch_add(1, std::memory_order_acq_rel);
@@ -3633,7 +3750,9 @@ void staged_note_arena(std::uint64_t base, std::uint64_t seg_bytes, std::uint32_
     g_staged[kStagedCb].spans.add(base + static_cast<std::uint64_t>(seg) * seg_bytes + s.at, s.bytes, s.exact);
 }
 
-VkCommandBuffer staged_rings_submit_locked() {
+VkCommandBuffer staged_rings_submit_locked(VkCommandBuffer* xfer, std::uint64_t* wait) {
+    if (xfer) *xfer = VK_NULL_HANDLE;
+    if (wait) *wait = 0;
     if (!g_staged_made.load(std::memory_order_relaxed)) return VK_NULL_HANDLE;
     ++g_rs_subs;
     // The params blocks this recording took (its slot's region, from its start), the draw contexts' spans.
@@ -3663,8 +3782,28 @@ VkCommandBuffer staged_rings_submit_locked() {
     bool any = false;
     for (const StagedRing& r : g_staged) any = any || !r.spans.empty();
     if (!any) return VK_NULL_HANDLE;
-    VkCommandBuffer cmd = shadow_upload_open_locked();
-    const bool joined = cmd != VK_NULL_HANDLE;
+    // On the transfer queue (rings_xfer): the slot's command buffer there, handed back with the timeline value the
+    // submission's work waits for; no barrier (the timeline's wait orders every read after the copies).
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    bool on_xfer = false;
+    if (g_rs_xfer && xfer && wait) {
+        VkCommandBuffer& xc = g_xfer_cmd[g.slot];
+        if (!xc) {
+            VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            cai.commandPool = g_xfer_pool;
+            cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cai.commandBufferCount = 1;
+            if (vkAllocateCommandBuffers(g.device, &cai, &xc) != VK_SUCCESS) xc = VK_NULL_HANDLE;
+        }
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (xc && vkBeginCommandBuffer(xc, &bi) == VK_SUCCESS) {
+            cmd = xc;
+            on_xfer = true;
+        }
+    }
+    const bool joined = !on_xfer && shadow_upload_open_locked() != VK_NULL_HANDLE;
+    if (!on_xfer && joined) cmd = shadow_upload_open_locked();
     bool own = false;
     if (!cmd) {
         cmd = ring_cmd_begin_locked();
@@ -3697,8 +3836,12 @@ VkCommandBuffer staged_rings_submit_locked() {
             bytes += n;
             if (compare && (g_rs_spans++ & 63) == 0) {
                 const std::uint64_t c = std::min(n, kRingCheckMost);
+                std::uint32_t rb_type = UINT32_MAX;
                 if (rb_used + c <= kRingReadbackBytes &&
-                    (g_ring_readback[g.slot].buffer || create_dev_buffer(g_ring_readback[g.slot], kRingReadbackBytes, true, true))) {
+                    (g_ring_readback[g.slot].buffer ||
+                     (g_rs_xfer ? make_ring_buffer(g_ring_readback[g.slot], kRingReadbackBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, staging_type, true,
+                                                   "staged rings compare read-backs", rb_type)
+                                : create_dev_buffer(g_ring_readback[g.slot], kRingReadbackBytes, true, true)))) {
                     checks.push_back(RingCheck{id, at, c, ring_hash(static_cast<const std::uint8_t*>(r.stage.map) + at, c), rb_used, g.flushes});
                     rb_used += c;
                 }
@@ -3724,6 +3867,12 @@ VkCommandBuffer staged_rings_submit_locked() {
     ++g_rs_copied;
     g_rs_bytes += bytes;
     g_rs_most = std::max(g_rs_most, bytes);
+    if (on_xfer) {
+        vkEndCommandBuffer(cmd);
+        *xfer = cmd;
+        *wait = g.flushes + 1;
+        return VK_NULL_HANDLE;
+    }
     if (joined) ++g_rs_uploads;
     if (!own) return VK_NULL_HANDLE;  // the uploads' last barrier orders them before every read (shadow_end_uploads_locked)
     ++g_rs_own;
@@ -3797,6 +3946,11 @@ std::string staged_rings_report() {
                   static_cast<ull>(g_staged[0].clamped + g_staged[1].clamped + g_staged[2].clamped + g_staged[3].clamped),
                   static_cast<ull>(g_rs_no_cmd));
     std::string out = b;
+    if (g_rs_xfer) {
+        std::snprintf(b, sizeof(b), "; on the transfer queue: %llu submissions of copies, %llu failed",
+                      static_cast<ull>(g_rs_xfer_submits.load(std::memory_order_relaxed)), static_cast<ull>(g_rs_xfer_failed.load(std::memory_order_relaxed)));
+        out += b;
+    }
     if (g_rs_time_n) {
         std::snprintf(b, sizeof(b), "; their own command buffers' copies on the GPU %.1f us on average (%llu timed, the longest %.1f us), %.1f us a flip",
                       static_cast<double>(g_rs_time_ns) / 1000.0 / static_cast<double>(g_rs_time_n), static_cast<ull>(g_rs_time_n),
@@ -4556,6 +4710,7 @@ struct Candidate {
     VkPhysicalDevice device = VK_NULL_HANDLE;
     std::uint32_t family = 0, queues = 0;
     std::uint32_t compute_family = UINT32_MAX;  // a family with compute and no graphics
+    std::uint32_t xfer_family = UINT32_MAX;     // a family with transfer and neither graphics nor compute
     bool sparse = false, maint8 = false, maint7 = false, swapchain = false, push = false, fault = false, checkpoints = false, buffer_marker = false;
     bool memory_fd = false, dma_buf = false;
     bool address_report = false;  // VK_EXT_device_address_binding_report (BBHOST_VA_TRACE=2)
@@ -4642,6 +4797,11 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             for (std::uint32_t i = 0; i < nq && c.compute_family == UINT32_MAX; ++i) {
                 if ((qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && qs[i].queueCount > 0)
                     c.compute_family = i;
+            }
+            for (std::uint32_t i = 0; i < nq && c.xfer_family == UINT32_MAX; ++i) {
+                if ((qs[i].queueFlags & VK_QUEUE_TRANSFER_BIT) && !(qs[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) &&
+                    qs[i].queueCount > 0)
+                    c.xfer_family = i;
             }
             for (std::uint32_t i = 0; i < nq; ++i) {
                 if ((qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && (qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
@@ -4997,6 +5157,7 @@ bool init_locked() {
         g.family = c.family;
         g.family_queues = c.queues;
         g.compute_family = c.compute_family;
+        g.xfer_family = c.xfer_family;
         g.has_sparse = c.sparse;
         g.has_maint8 = c.maint8;
         g.has_maint7 = c.maint7;  // (the feature asked below)
@@ -5863,14 +6024,22 @@ bool init_locked() {
         const char* e = std::getenv("BBHOST_FG_COMPUTE_QUEUE");
         return !(e && e[0] == '0');
     }();
-    VkDeviceQueueCreateInfo qcis[2] = {qci, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
+    VkDeviceQueueCreateInfo qcis[3] = {qci, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
     const bool fg_async_own = fg_compute && qci.queueCount == 5 && g.compute_family != UINT32_MAX;
+    std::uint32_t nqci = 1;
     if (fg_async_own) {
-        qcis[1].queueFamilyIndex = g.compute_family;
-        qcis[1].queueCount = 1;
-        qcis[1].pQueuePriorities = prio;
+        qcis[nqci].queueFamilyIndex = g.compute_family;
+        qcis[nqci].queueCount = 1;
+        qcis[nqci++].pQueuePriorities = prio;
     }
-    dci.queueCreateInfoCount = fg_async_own ? 2u : 1u;
+    // The staged rings' copies on a transfer-only family's queue (rings_xfer_wanted).
+    const bool xfer_own = rings_xfer_wanted() && g.xfer_family != UINT32_MAX;
+    if (xfer_own) {
+        qcis[nqci].queueFamilyIndex = g.xfer_family;
+        qcis[nqci].queueCount = 1;
+        qcis[nqci++].pQueuePriorities = prio;
+    }
+    dci.queueCreateInfoCount = nqci;
     dci.pQueueCreateInfos = qcis;
     dci.enabledExtensionCount = static_cast<std::uint32_t>(dext.size());
     dci.ppEnabledExtensionNames = dext.data();
@@ -5961,7 +6130,7 @@ bool init_locked() {
     if (g.family_queues >= 5) {
         for (std::uint32_t i = 0; i < 3; ++i) vkGetDeviceQueue(g.device, g.family, 2 + i, &g.fg_queues[i]);
         g.fg_async_family = g.family;
-        if (dci.queueCreateInfoCount == 2) {
+        if (fg_async_own) {
             vkGetDeviceQueue(g.device, g.compute_family, 0, &g.fg_queues[2]);
             g.fg_async_family = g.compute_family;
         }
@@ -5983,6 +6152,7 @@ bool init_locked() {
     g_timeline_on.store(g.timeline != VK_NULL_HANDLE, std::memory_order_release);
     host_log("gpu: submissions %s", g.timeline ? "signal a timeline semaphore: completion is read and waited for without the renderer's lock"
                                               : "are followed by their fences alone (no timeline semaphore, or BBHOST_TIMELINE=0)");
+    staged_rings_queue_made(xfer_own);
     start_label_landing();
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -10888,7 +11058,9 @@ void submit_locked() {
     g_submit_ending = true;  // until the next command buffer is current: nothing records (begin_recording_locked)
     // The rings' copies (staged_rings_submit_locked: into the uploads when they are open, else in a command buffer of
     // their own) and the vertex and index copies this recording's draws read go first.
-    const VkCommandBuffer rings_cmd = staged_rings_submit_locked();
+    VkCommandBuffer rings_xfer_cmd = VK_NULL_HANDLE;  // (on the transfer queue: rings_xfer)
+    std::uint64_t rings_wait = 0;
+    const VkCommandBuffer rings_cmd = staged_rings_submit_locked(&rings_xfer_cmd, &rings_wait);
     const VkCommandBuffer uploads = shadow_end_uploads_locked();
     const VkCommandBuffer cmds[2] = {uploads ? uploads : rings_cmd, g.cmd_};
     const VkSemaphore bind_sem = shadow_bind_sparse_locked();
@@ -10945,6 +11117,8 @@ void submit_locked() {
         es.wait_stage = bind_stage;
         es.fence = cur.fence;
         es.serial = cur.serial;
+        es.xfer = rings_xfer_cmd;
+        es.ring_wait = rings_wait;
         busy_submitted_locked(cur);  // before the recorder can hand it over
         rec().end_submit(es);        // published now: the recorder ends it, bb-submit submits it
         cur.in_flight = true;
@@ -10957,12 +11131,17 @@ void submit_locked() {
         job.fence = cur.fence;
         job.items = g.queued;
         job.serial = cur.serial;
+        job.xfer = rings_xfer_cmd;
+        job.ring_wait = rings_wait;
         busy_submitted_locked(cur);  // before the thread can submit it
         enqueue_submit(job);
         cur.in_flight = true;
     } else {
         busy_submitted_locked(cur);
         TimelineSignal tl;
+        SubmitWaits waits;
+        const std::uint64_t ring = rings_xfer_cmd && rings_xfer_submit(&rings_xfer_cmd, 1, rings_wait) ? rings_wait : 0;
+        waits.set(si, tl.wait_values, bind_sem, bind_stage, ring);
         tl.add(si, cur.serial);
         VkResult r;
         {

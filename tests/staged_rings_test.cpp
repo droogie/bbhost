@@ -130,6 +130,9 @@ void placement_cases() {
     check(decide(true, "1", nullptr) == Placement::kDirect, "an integrated GPU stays direct with BBHOST_RINGS_STAGED=1");
     check(decide(false, "0", nullptr) == Placement::kVramByBudget, "BBHOST_RINGS_STAGED=0: v0.2.40's");
     check(decide(false, "compare", nullptr) == Placement::kStagedCompare, "=compare");
+    check(decide(false, "queue", nullptr) == Placement::kStaged && staged_rings::on_queue("queue"), "=queue: staged, on its queue");
+    check(decide(false, "queue-compare", nullptr) == Placement::kStagedCompare && staged_rings::on_queue("queue-compare"), "=queue-compare");
+    check(!staged_rings::on_queue(nullptr) && !staged_rings::on_queue("1") && !staged_rings::on_queue("compare"), "the graphics queue's otherwise");
     check(decide(false, nullptr, "0") == Placement::kHost, "BBHOST_RINGS_IN_VRAM=0: host memory");
     check(decide(false, "1", "1") == Placement::kVramForced, "BBHOST_RINGS_IN_VRAM=1 over the new switch");
     check(decide(true, nullptr, "1") == Placement::kVramForced, "BBHOST_RINGS_IN_VRAM=1 on an integrated GPU, as before");
