@@ -1029,9 +1029,10 @@ where the command processor had been the limit.
 **On by default with a card with room (`BBHOST_GXVK_HOMES` unset).** The
 constant buffers' homes - and with them the segments and the copy-back
 captures they take - are on by default with a graphics card with room, or one
-with small video memory that has 5,000 MiB or more free at the start (the
-homes' own rule below: not an integrated GPU, no tight memory), at any frame
-rate since v0.2.36; before it, under Linux, only where the frame rate could
+with small video memory that has 5,000 MiB or more free at the start, and
+since v0.2.40 with less free too, the homes then in host memory
+(`BBHOST_GXVK_HOMES_SMALL`, below) - not on an integrated GPU, nor with tight
+memory unless `BBHOST_GXVK_HOMES_SMALL=1` - at any frame rate since v0.2.36; before it, under Linux, only where the frame rate could
 gain from them, above 60 (a fixed rate above 60, or Display-Limited on a
 display above 60 Hz), which `BBHOST_GXVK_HOMES_RATE=0` keeps. The pool takes its threads from the CPUs the process may run on
 (its CPU affinity, so a `taskset` counts): two from 16 hardware threads, one
@@ -1055,8 +1056,10 @@ Mensis, Cainhurst's courtyard, Central Yharnam and the sewers under it, the
 frame rate (59.7-59.8) and the slowest frames the same. On a card with
 small video memory the homes take the pool's budget (128 MiB, as on a card
 with room) and the game's memory is still imported a window at a time; under
-5,000 MiB free they stay off (on a 4 GB card the pool pushed images into host
-memory), unless `BBHOST_GXVK_HOMES_BUDGET_MB` gives a budget. A 6 GB card has
+5,000 MiB free they lie in host memory since v0.2.40 (in video memory, on a
+4 GB card the pool pushed images into host memory) and stay off with
+`BBHOST_GXVK_HOMES_SMALL=0`, unless `BBHOST_GXVK_HOMES_BUDGET_MB` gives a
+budget (video memory within it). A 6 GB card has
 more: acted out at 5,000 MiB free (`BBHOST_TEST_VRAM_MB=5000`, the
 device-local types held to it too) the homes ran Old Yharnam 36.5% faster
 than the run commit under Windows on an RTX 3070 Ti Laptop GPU (the other four
@@ -1066,14 +1069,15 @@ level, the GPU's time 2.6% longer), no image pushed to host memory.
 
 **The setups the rule left on the old path: one switch each
 (`BBHOST_GXVK_HOMES_RATE`, `_APU`, `_SMALL`).** Linux at 60 fps and below
-(until v0.2.36), an integrated GPU, and a card under 5,000 MiB free or with
-tight memory keep the path before the homes by default: each of their
+(until v0.2.36), a card under 5,000 MiB free (until v0.2.40), a card with
+tight memory and an integrated GPU keep the path before the homes by default: each of their
 constant buffers is resolved through copy versions, twins and pending GPU
 writes on the command processor (and under Windows the run commit is on
 there). Each has a switch: 0 the rule before, 1 its homes on by default
 there, 2 (or `compare`) its homes made there in compare mode - today's path
 bound, each binding checked against the home's mirror. Unset, the rate's is 1
-since v0.2.36 and the others' 0. Measured with alternating runs on an RTX 4070 (Linux) and the
+since v0.2.36, `_SMALL`'s 1 since v0.2.40 under 5,000 MiB free (0 with tight
+memory) and `_APU`'s 0. Measured with alternating runs on an RTX 4070 (Linux) and the
 laptop's RTX 3070 Ti and Radeon 680M (Windows):
 - `BBHOST_GXVK_HOMES_RATE=1` (the default since v0.2.36), Linux at 60 fps
   and below, the pool resting at the cap: at a true 60 at Old Yharnam, the Nightmare of Mensis, Cainhurst's
@@ -1091,13 +1095,25 @@ laptop's RTX 3070 Ti and Radeon 680M (Windows):
   - and at the APU's 15 W limit that power was the GPU's: 2-3% of the frame
   rate at Old Yharnam and the Nightmare of Mensis. The Deck keeps the old path.
 - `BBHOST_GXVK_HOMES_SMALL=1`, a discrete card under 5,000 MiB free or with
-  tight memory, its homes in host memory: with a 4 GB card acted out
-  (`BBHOST_TEST_VRAM_MB=2950`) the RTX 4070 under Linux ran as fast as the
-  old path or faster (the Hunter's Dream 5%), but the laptop's RTX 3070 Ti
-  under Windows lost 6-15% at a true 60 at Old Yharnam and Central Yharnam,
-  the GPU's time up by half or more (below), and as much with the homes
-  device-local (`BBHOST_GXVK_HOMES_MEMORY=device`), so it stays off by
-  default until the cause is found and a real 4 GB card is measured.
+  tight memory, its homes in host memory - unset, the same since v0.2.40 under
+  5,000 MiB free (`=0` the switch back), while a card with tight memory (all
+  its heaps under 12 GiB) keeps the path before the homes until it is
+  measured: there GX's buffers stay on today's path, and the pool's segments
+  with them, so under Windows the run commit would give way to the homes
+  alone. With a 4 GB card acted out (`BBHOST_TEST_VRAM_MB=2950`,
+  1080p) the RTX 4070 under Linux ran Old Yharnam, Central Yharnam and the
+  Nightmare of Mensis 1.9-2.7% faster than the old path uncapped and the same
+  at 60 (59.9, the slowest frames the same), and the laptop's RTX 3070 Ti
+  under Windows Old Yharnam and Central Yharnam 1.6% faster than the run
+  commit uncapped and the same at 60 (59.8, 4-6 points of CPU less); the
+  Nightmare of Mensis, past the acted-out card's memory, ran bimodal on both
+  paths there. Until v0.2.40 it stayed off by default: the laptop had lost
+  6-15% at a true 60 at Old Yharnam and Central Yharnam, the GPU's time up by
+  half or more (below), and as much with the homes device-local
+  (`BBHOST_GXVK_HOMES_MEMORY=device`) - a loss v0.2.40's path no longer
+  shows - and 15% at 60 at the Nightmare of Mensis, the pool resting there
+  while the command processor held the frame back, gone with the pool's duty
+  rule of v0.2.40 (`BBHOST_GXVK_LISTS_REST`, below).
 
 **Homes in host memory (`BBHOST_GXVK_HOMES_MEMORY`, `BBHOST_GXVK_HOMES_FLUSH`).**
 Where the pool would take the video memory the images need, the homes' blocks
@@ -1157,7 +1173,8 @@ segments without the run commit against the run commit:
 
 As shipped, the shared GPU memory stayed at 2.1 GB (whole imports, on the
 second row, pinned 4.95 GB). Where the rule does not hold - an integrated GPU,
-a card under 5,000 MiB free - the run commit
+a card with tight memory, and with `BBHOST_GXVK_HOMES_SMALL=0` a card under
+5,000 MiB free - the run commit
 stays on by Windows' default, and works by the pool's duty rule (below). The homes are made as
 their buffers are, so the choice is made once, with the device at start: a
 frame rate changed in play (it changes at once, 30 included) leaves the
@@ -1334,8 +1351,8 @@ they cost nothing: 1-5 points of CPU over the path before the homes, as the
 homes alone.
 
 **The run commit's duty (`BBHOST_RUN_COMMIT_REST`).** Where Windows' default
-keeps the run commit - an integrated GPU, tight memory, a card under 5,000 MiB
-free - the same rule decides when it forks a run's parts, without the
+keeps the run commit - an integrated GPU, tight memory, and with
+`BBHOST_GXVK_HOMES_SMALL=0` a card under 5,000 MiB free - the same rule decides when it forks a run's parts, without the
 frame-rate experiments: it rests while a cap holds the frame and while the
 frame is the GPU's, and works anywhere else, as it did. Resting, no run is
 forked: the command processor draws every draw in order and the run commit's
@@ -1568,8 +1585,8 @@ version with its source at its batch.
 
 **Constant buffers in device-local homes made at their creation, bound by
 handle (`BBHOST_GXVK_HOMES`, on by default with a card with room or 5,000
-MiB free, the run commit giving way on Windows: "On by default with a card
-with room" above).** A
+MiB free, and in host memory with less since v0.2.40, the run commit giving
+way on Windows: "On by default with a card with room" above).** A
 constant buffer's own memory is written only by GX's GPU copies: every
 UpdateSubresource of one, and every Map of a dynamic one, writes a renamed
 copy, and the map resolves copy the renames back. With `BBHOST_GXVK_HOMES=1`
@@ -1596,9 +1613,10 @@ instead - the homes touching each 4 KiB page as an immutable list swapped by
 pointer, freed once no reader can hold it, a run of changes seen whole or not
 at all - and change nothing. A home ends with its buffer, and a buffer made past the
 pool's budget (128 MiB, `BBHOST_GXVK_HOMES_BUDGET_MB`) takes today's path for
-its life. Off on an integrated GPU, and with small video memory under 5,000
-MiB free at the start unless a budget is given (on a 4 GB card the pool's ~80
-MiB pushed images into host memory); from 5,000 MiB free (a 6 GB card) the
+its life. Off on an integrated GPU; with small video memory under 5,000
+MiB free at the start, unless a budget is given, in host memory since v0.2.40
+(in video memory, on a 4 GB card the pool's ~80 MiB pushed images into host
+memory), off with `BBHOST_GXVK_HOMES_SMALL=0`; from 5,000 MiB free (a 6 GB card) the
 pool's budget is the same 128 MiB. `BBHOST_GXVK_HOMES=compare` keeps today's path bound, keeps
 the homes beside it with a CPU mirror of each, and checks each binding of a
 home against its mirror (and each capture against the bytes today's copy

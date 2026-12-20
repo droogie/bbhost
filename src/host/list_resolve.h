@@ -99,7 +99,8 @@ void commit_give_way();
 // The run commit's duty (host/gxvk_rest.h, the draw pool's rule, driven once a
 // frame by gxvk_lists::frame_paced): where it is on by the platform's default
 // and has not given way - Windows with the constant buffers' homes off, on an
-// integrated GPU, with tight memory or a card under 5,000 MiB free - it forks a
+// integrated GPU, with tight memory, or with BBHOST_GXVK_HOMES_SMALL=0 a card
+// under 5,000 MiB free - it forks a
 // run's parts only where that shortens the frame. Resting, no run is forked:
 // the command processor draws every draw in order and the workers sleep (a run
 // forked before the rest began is taken as it was). It rests while a frame cap

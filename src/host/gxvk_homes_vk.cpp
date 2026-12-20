@@ -479,9 +479,12 @@ void sync_one_locked(std::uint32_t index, Home& e) {
 
 namespace {
 
-// BBHOST_GXVK_HOMES_RATE, _APU and _SMALL (host/gxvk_homes.h rule_switch_value): unset kRuleSwitchesUnset's value
-// (RATE 1, the others 0), 0 the rule before them, 1 the setup's homes, 2 (or "compare") made in compare mode there.
-int rule_switch(const char* name, int unset) { return rule_switch_value(std::getenv(name), unset); }
+// BBHOST_GXVK_HOMES_RATE, _APU and _SMALL (host/gxvk_homes.h rule_switches): unset kRuleSwitchesUnset's values (RATE
+// 1, APU 0, SMALL 1 under 5,000 MiB free and 0 with tight memory), 0 the rule before them, 1 the setup's homes, 2 (or
+// "compare") made in compare mode there.
+RuleSwitches rule_switches_read() {
+    return rule_switches(std::getenv("BBHOST_GXVK_HOMES_RATE"), std::getenv("BBHOST_GXVK_HOMES_APU"), std::getenv("BBHOST_GXVK_HOMES_SMALL"));
+}
 
 // BBHOST_GXVK_HOMES_MEMORY=device|host (unset: by the device, memory_for).
 Memory memory_forced() {
@@ -581,10 +584,7 @@ void homes_decide(const DeviceInfo& d) {
     const char* budget_env = std::getenv("BBHOST_GXVK_HOMES_BUDGET_MB");
     const bool budget_given = budget_env && *budget_env;
     const ull free_mib = d.free_mib;
-    RuleSwitches sw;
-    sw.rate = rule_switch("BBHOST_GXVK_HOMES_RATE", kRuleSwitchesUnset.rate);
-    sw.apu = rule_switch("BBHOST_GXVK_HOMES_APU", kRuleSwitchesUnset.apu);
-    sw.small = rule_switch("BBHOST_GXVK_HOMES_SMALL", kRuleSwitchesUnset.small);
+    const RuleSwitches sw = rule_switches_read();
     const Memory forced = memory_forced();
     // Whether homes may be made here (the device rule of before, unless a setup's switch or a forced memory lets them
     // in) and the default's answer (host/gxvk_homes.h default_at). Wherever the homes end bound - by it, or by
@@ -610,9 +610,11 @@ void homes_decide(const DeviceInfo& d) {
     const bool gave_way = run_commit_gives_way(bound_at(m, def, allowed), list_resolve::commit_by_default());
     if (gave_way) list_resolve::commit_give_way();
     char switches[160] = "";
-    if (sw.rate != kRuleSwitchesUnset.rate || sw.apu != kRuleSwitchesUnset.apu || sw.small != kRuleSwitchesUnset.small || forced != Memory::kNone)
-        std::snprintf(switches, sizeof(switches), "; BBHOST_GXVK_HOMES_RATE=%d, _APU=%d, _SMALL=%d%s%s", sw.rate, sw.apu, sw.small,
-                      forced != Memory::kNone ? ", _MEMORY=" : "", forced == Memory::kHost ? "host" : forced == Memory::kDevice ? "device" : "");
+    if (sw.rate != kRuleSwitchesUnset.rate || sw.apu != kRuleSwitchesUnset.apu || sw.small != kRuleSwitchesUnset.small ||
+        sw.tight != kRuleSwitchesUnset.tight || forced != Memory::kNone)
+        std::snprintf(switches, sizeof(switches), "; BBHOST_GXVK_HOMES_RATE=%d, _APU=%d, _SMALL=%d%s%s%s", sw.rate, sw.apu, sw.small,
+                      sw.tight != sw.small ? " (unset: 0 with tight memory)" : "", forced != Memory::kNone ? ", _MEMORY=" : "",
+                      forced == Memory::kHost ? "host" : forced == Memory::kDevice ? "device" : "");
     // The default (BBHOST_GXVK_HOMES unset): on as 1 turns them on, in compare mode where a setup's switch at 2 lets them
     // in, or off with its reasons in one line.
     char by_default[512] = "";
@@ -625,7 +627,8 @@ void homes_decide(const DeviceInfo& d) {
                 why += w;
             };
             if (def.off & kDefaultOffIntegrated) add("an integrated GPU");
-            if (def.off & kDefaultOffTight) add("tight memory");
+            if (def.off & kDefaultOffTight)
+                add(d.integrated ? "tight memory" : "tight memory, kept on the old path until measured: BBHOST_GXVK_HOMES_SMALL=1 lets them in");
             if (def.off & kDefaultOffSmall) {
                 std::snprintf(b, sizeof(b), "small video memory, %llu MiB free at the start", free_mib);
                 add(b);
@@ -636,14 +639,15 @@ void homes_decide(const DeviceInfo& d) {
             }
             if (def.off & kDefaultOffRunCommit) add("the run commit on by BBHOST_RUN_COMMIT, which the pool's segments give way to");
             host_log("gxvk homes: off by default here (%s%s) - the constant buffers' homes, and with them the draw segments prepared on "
-                     "the pool's threads, are on by default only with a graphics card with room or %llu MiB of video memory free at the "
-                     "start, at any frame rate (with BBHOST_GXVK_HOMES_RATE=0 above %d fps only, where the run commit is not on by "
-                     "Windows' default; where it is, it gives way to them). Decided at start: a frame rate changed in play applies at "
-                     "the next start. BBHOST_GXVK_HOMES=1 turns them on%s",
+                     "the pool's threads, are on by default with a graphics card - with room, or %llu MiB of video memory free at the "
+                     "start, or in host memory with less (BBHOST_GXVK_HOMES_SMALL unset or 1) or with tight memory (=1) - at any frame rate "
+                     "(with BBHOST_GXVK_HOMES_RATE=0 above %d fps only, where the run commit is not on by Windows' default; where it is, "
+                     "it gives way to them). Decided at start: a frame rate changed in play applies at the next start. "
+                     "BBHOST_GXVK_HOMES=1 turns them on%s",
                      why.c_str(), switches, kSmallHomesFreeMiB, kDefaultAboveFps,
                      (def.off & (kDefaultOffIntegrated | kDefaultOffTight | kDefaultOffSmall))
                          ? " where the device takes them; BBHOST_GXVK_HOMES_APU=1 (an integrated GPU) and BBHOST_GXVK_HOMES_SMALL=1 (a card "
-                           "under 5,000 MiB free or with tight memory: homes in host memory) let them in"
+                           "with tight memory, or under 5,000 MiB free, where unset does too: homes in host memory) let them in"
                          : (def.off & kDefaultOffRate) ? "; BBHOST_GXVK_HOMES_RATE unset or 1 at any frame rate"
                                                        : "");
             return;
@@ -653,10 +657,10 @@ void homes_decide(const DeviceInfo& d) {
         if (d.integrated)
             std::snprintf(card, sizeof(card), "an integrated GPU%s (BBHOST_GXVK_HOMES_APU)", d.integrated_room ? " with 8 GiB of video memory or more" : "");
         else if (d.tight)
-            std::snprintf(card, sizeof(card), "a graphics card with tight memory (BBHOST_GXVK_HOMES_SMALL)");
+            std::snprintf(card, sizeof(card), "a graphics card with tight memory (BBHOST_GXVK_HOMES_SMALL=%d)", sw.tight);
         else if (d.small_vram)
             std::snprintf(card, sizeof(card), "a graphics card with %llu MiB of video memory free at the start%s", free_mib,
-                          free_mib < kSmallHomesFreeMiB && !budget_given ? " (BBHOST_GXVK_HOMES_SMALL)" : "");
+                          free_mib < kSmallHomesFreeMiB && !budget_given ? " (BBHOST_GXVK_HOMES_SMALL; =0 keeps the old path)" : "");
         else
             std::snprintf(card, sizeof(card), "a graphics card with room");
         std::snprintf(by_default, sizeof(by_default),
@@ -688,7 +692,8 @@ void homes_decide(const DeviceInfo& d) {
                  : d.tight    ? "tight memory"
                               : "small video memory under 5,000 MiB free at the start: their pool would take the room the images and the mirrors need",
                  d.integrated ? "BBHOST_GXVK_HOMES_APU=1 makes them there (in host memory under 8 GiB of video memory)"
-                              : "BBHOST_GXVK_HOMES_SMALL=1 makes them in host memory, BBHOST_GXVK_HOMES_BUDGET_MB=N in video memory with that budget");
+                 : d.tight    ? "BBHOST_GXVK_HOMES_SMALL=1 makes them in host memory"
+                              : "BBHOST_GXVK_HOMES_SMALL unset or 1 makes them in host memory, BBHOST_GXVK_HOMES_BUDGET_MB=N in video memory with that budget");
         return;
     }
     // The policy: the memory, and the constant buffers' line of the budget (host/gxvk_homes.h constant_line_mib). A

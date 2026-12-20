@@ -15,7 +15,11 @@
 // rule (default_off, BBHOST_GXVK_HOMES_RATE=0's: on only with a card with room
 // or 5,000 MiB of small video memory free and a frame rate above 60 - at any
 // frame rate where the run commit is on by the platform's default, and with
-// the rate's switch unset since v0.2.36 (kRuleSwitchesUnset); any number of threads;
+// the rate's switch unset since v0.2.36 (kRuleSwitchesUnset); a card under
+// 5,000 MiB free in host memory with _SMALL unset since v0.2.40,
+// BBHOST_GXVK_HOMES_SMALL=0 the switch back, while a card with tight memory
+// keeps the old path (and Windows' run commit) unless _SMALL is set - the
+// variables as read (rule_switches); any number of threads;
 // small_refused; homes_bound and run_commit_gives_way: Windows' run commit
 // gives way wherever the homes are bound, by the rule or BBHOST_GXVK_HOMES=1).
 #include "host/gxvk_homes.h"
@@ -814,9 +818,10 @@ int main() {
         };
         const DeviceInfo roomy = dev(false, false, false, false, 11000), six = dev(false, false, false, true, 5152),
                          four = dev(false, false, false, true, 2950), tight4 = dev(false, false, true, false, 3500),
+                         tight_four = dev(false, false, true, true, 2950),
                          deck = dev(true, false, true, false, 1024), apu_room = dev(true, true, false, false, 10833),
                          apu_small = dev(true, false, false, false, 512);
-        const DeviceInfo all[] = {roomy, six, four, tight4, deck, apu_room, apu_small};
+        const DeviceInfo all[] = {roomy, six, four, tight4, tight_four, deck, apu_room, apu_small};
         // Every switch 0: default_off_at is default_off, homes_allowed is homes_bound's device test, at every rate, with the
         // run commit set or on by the platform's default or neither, a budget given or not.
         for (const DeviceInfo& d : all) {
@@ -825,7 +830,8 @@ int main() {
                     for (bool budget : {false, true}) {
                         const bool set = rc & 1, by_default = rc & 2;
                         const bool sref = small_refused(d.small_vram, d.free_mib, budget);
-                        check(default_off_at(d, budget, fps, set, by_default, false, false, false) == default_off(d.integrated, d.tight, sref, fps, set, by_default),
+                        check(default_off_at(d, budget, fps, set, by_default, false, false, false, false) ==
+                                  default_off(d.integrated, d.tight, sref, fps, set, by_default),
                               "every switch 0: default_off_at is default_off", d.free_mib, static_cast<std::uint64_t>(fps));
                         const DefaultIs def = default_at(d, budget, fps, set, by_default, RuleSwitches{});
                         check(def.is != Default::kCompare, "every switch 0: never compare by default", d.free_mib, static_cast<std::uint64_t>(fps));
@@ -855,8 +861,8 @@ int main() {
         rate2.rate = 2;
         apu1.apu = 1;
         apu2.apu = 2;
-        small1.small = 1;
-        small2.small = 2;
+        small1.small = small1.tight = 1;  // the variable set says for both of its setups (rule_switches)
+        small2.small = small2.tight = 2;
         for (int fps : {30, 60}) {
             check(default_at(roomy, false, fps, false, false, RuleSwitches{}).is == Default::kOff &&
                       default_at(roomy, false, fps, false, false, RuleSwitches{}).off == kDefaultOffRate,
@@ -867,8 +873,8 @@ int main() {
                   static_cast<std::uint64_t>(fps));
             check(default_at(roomy, false, fps, false, false, apu1).is == Default::kOff && default_at(roomy, false, fps, false, false, small1).is == Default::kOff,
                   "the others' switches leave a discrete card's rate alone", 3, static_cast<std::uint64_t>(fps));
-            // The switches unset (kRuleSwitchesUnset, since v0.2.36: the rate's 1): a card with room, or 5,000 MiB free, bound under
-            // Linux at 60 and 30; an integrated GPU, a 4 GB card and tight memory off by their own reasons, the rate's not among them.
+            // The switches unset (kRuleSwitchesUnset: the rate's 1 since v0.2.36, _SMALL's 1 since v0.2.40): a card with room, or
+            // 5,000 MiB free, bound under Linux at 60 and 30; an integrated GPU off by its own reasons, the rate's not among them.
             check(default_at(roomy, false, fps, false, false, kRuleSwitchesUnset).is == Default::kBound &&
                       default_at(six, false, fps, false, false, kRuleSwitchesUnset).is == Default::kBound,
                   "unset: a card with room or 5,000 MiB free bound under Linux at 60 and 30", 5152, static_cast<std::uint64_t>(fps));
@@ -876,9 +882,41 @@ int main() {
                       default_at(apu_room, false, fps, false, false, kRuleSwitchesUnset).off == kDefaultOffIntegrated &&
                       default_at(apu_small, false, fps, false, false, kRuleSwitchesUnset).off == kDefaultOffIntegrated,
                   "unset: integrated GPUs off, not for the rate", 1024, static_cast<std::uint64_t>(fps));
-            check(default_at(four, false, fps, false, false, kRuleSwitchesUnset).off == kDefaultOffSmall &&
-                      default_at(tight4, false, fps, false, false, kRuleSwitchesUnset).off == kDefaultOffTight,
-                  "unset: a 4 GB card and tight memory off by their reasons", 2950, static_cast<std::uint64_t>(fps));
+            // A 4 GB card (small video memory alone): bound by default since v0.2.40 - in host memory (below) - under Linux at
+            // 60 and 30 and under Windows, where the run commit gives way to them.
+            const auto gives_way = [fps](const DeviceInfo& d, const RuleSwitches& s) {
+                return run_commit_gives_way(bound_at(Mode::kAuto, default_at(d, false, fps, false, true, s), homes_allowed(d, false, s, false)), true);
+            };
+            check(default_at(four, false, fps, false, false, kRuleSwitchesUnset).is == Default::kBound && homes_allowed(four, false, kRuleSwitchesUnset, false),
+                  "unset: a 4 GB card bound under Linux at 60 and 30", 2950, static_cast<std::uint64_t>(fps));
+            check(default_at(four, false, fps, false, true, kRuleSwitchesUnset).is == Default::kBound && gives_way(four, kRuleSwitchesUnset),
+                  "unset: a 4 GB card under Windows bound, the run commit gives way", 2950, static_cast<std::uint64_t>(fps));
+            // A discrete card with tight memory - a 4 GB one too - keeps the old path until it is measured: off by the tight
+            // reason alone (the small one let in), =1 not taken, and under Windows the run commit kept.
+            check(default_at(tight4, false, fps, false, false, kRuleSwitchesUnset).off == kDefaultOffTight &&
+                      default_at(tight_four, false, fps, false, false, kRuleSwitchesUnset).off == kDefaultOffTight &&
+                      !homes_allowed(tight4, false, kRuleSwitchesUnset, false) && !homes_allowed(tight_four, false, kRuleSwitchesUnset, false),
+                  "unset: tight memory off by its reason under Linux at 60 and 30", 3500, static_cast<std::uint64_t>(fps));
+            check(default_at(tight4, false, fps, false, true, kRuleSwitchesUnset).off == kDefaultOffTight && !gives_way(tight4, kRuleSwitchesUnset) &&
+                      default_at(tight_four, false, fps, false, true, kRuleSwitchesUnset).off == kDefaultOffTight && !gives_way(tight_four, kRuleSwitchesUnset),
+                  "unset: tight memory under Windows off, the run commit kept", 3500, static_cast<std::uint64_t>(fps));
+            // BBHOST_GXVK_HOMES_SMALL=1 set lets tight memory in too, in host memory (the rate's unset 1 beside it); =0 takes a
+            // 4 GB card back to the rule before - off by their reasons, the run commit kept - and leaves the rest alone.
+            const RuleSwitches small1_set = rule_switches(nullptr, nullptr, "1"), small0 = rule_switches(nullptr, nullptr, "0");
+            check(default_at(tight4, false, fps, false, false, small1_set).is == Default::kBound &&
+                      default_at(tight_four, false, fps, false, false, small1_set).is == Default::kBound &&
+                      default_at(four, false, fps, false, false, small1_set).is == Default::kBound && gives_way(tight4, small1_set) &&
+                      gives_way(tight_four, small1_set) && homes_allowed(tight4, false, small1_set, false),
+                  "BBHOST_GXVK_HOMES_SMALL=1: tight memory bound too, the run commit giving way under Windows", 3500,
+                  static_cast<std::uint64_t>(fps));
+            check(default_at(four, false, fps, false, false, small0).off == kDefaultOffSmall &&
+                      default_at(tight4, false, fps, false, false, small0).off == kDefaultOffTight &&
+                      default_at(tight_four, false, fps, false, false, small0).off == (kDefaultOffTight | kDefaultOffSmall) &&
+                      !homes_allowed(four, false, small0, false) && !homes_allowed(tight4, false, small0, false) && !gives_way(four, small0),
+                  "BBHOST_GXVK_HOMES_SMALL=0: a 4 GB card and tight memory off by their reasons, the run commit kept", 2950,
+                  static_cast<std::uint64_t>(fps));
+            check(default_at(six, false, fps, false, false, small0).is == Default::kBound && default_at(roomy, false, fps, false, false, small0).is == Default::kBound,
+                  "BBHOST_GXVK_HOMES_SMALL=0 leaves a card with room or 5,000 MiB free alone", 5152, static_cast<std::uint64_t>(fps));
             check(default_at(roomy, false, fps, false, true, kRuleSwitchesUnset).is == Default::kBound &&
                       default_at(roomy, false, fps, true, false, kRuleSwitchesUnset).off == kDefaultOffRunCommit,
                   "unset: Windows' run commit gives way as before, BBHOST_RUN_COMMIT set keeps them off", 0, static_cast<std::uint64_t>(fps));
@@ -913,18 +951,34 @@ int main() {
               "BBHOST_GXVK_HOMES_SMALL=2: compared", 2950, 2);
         check(default_at(six, false, 960, false, false, small2).is == Default::kBound && default_at(roomy, false, 960, false, false, small2).is == Default::kBound,
               "a switch at 2 changes nothing where its 0 binds already", 5152, 2);
-        // The switches as read (rule_switch_value): unset or empty, kRuleSwitchesUnset's value - the rate's 1, the others' 0;
-        // 0 the rule before them, 1, 2 or "compare"; anything else 0.
+        // The switches as read (rule_switch_value): unset or empty, kRuleSwitchesUnset's value - the rate's 1 and _SMALL's 1,
+        // _APU's 0; 0 the rule before them, 1, 2 or "compare"; anything else 0.
         check(rule_switch_value(nullptr, kRuleSwitchesUnset.rate) == 1 && rule_switch_value("", kRuleSwitchesUnset.rate) == 1 &&
-                  rule_switch_value(nullptr, kRuleSwitchesUnset.apu) == 0 && rule_switch_value(nullptr, kRuleSwitchesUnset.small) == 0,
-              "unset: BBHOST_GXVK_HOMES_RATE 1, _APU and _SMALL 0", 0, 0);
+                  rule_switch_value(nullptr, kRuleSwitchesUnset.apu) == 0 && rule_switch_value(nullptr, kRuleSwitchesUnset.small) == 1 &&
+                  rule_switch_value("", kRuleSwitchesUnset.small) == 1,
+              "unset: BBHOST_GXVK_HOMES_RATE 1, _SMALL 1, _APU 0", 0, 0);
+        check(rule_switch_value("0", kRuleSwitchesUnset.small) == 0 && rule_switch_value("2", kRuleSwitchesUnset.small) == 2,
+              "BBHOST_GXVK_HOMES_SMALL=0 is the switch back, =2 compares", 0, 0);
+        // The variables as read (rule_switches): unset (or empty), kRuleSwitchesUnset - _SMALL 1 for small video memory, 0
+        // for tight memory; set, _SMALL's value for both of its setups.
+        {
+            const auto is = [](const RuleSwitches& s, int rate, int apu, int small, int tight) {
+                return s.rate == rate && s.apu == apu && s.small == small && s.tight == tight;
+            };
+            check(is(kRuleSwitchesUnset, 1, 0, 1, 0) && is(rule_switches(nullptr, nullptr, nullptr), 1, 0, 1, 0) &&
+                      is(rule_switches("", "", ""), 1, 0, 1, 0),
+                  "unset: RATE 1, APU 0, SMALL 1 with small video memory and 0 with tight memory", 0, 0);
+            check(is(rule_switches(nullptr, nullptr, "1"), 1, 0, 1, 1) && is(rule_switches(nullptr, nullptr, "0"), 1, 0, 0, 0) &&
+                      is(rule_switches(nullptr, nullptr, "compare"), 1, 0, 2, 2) && is(rule_switches("0", "1", nullptr), 0, 1, 1, 0),
+                  "set: _SMALL's value for both its setups; each variable its own", 0, 1);
+        }
         check(rule_switch_value("0", 1) == 0 && rule_switch_value("1", 0) == 1 && rule_switch_value("2", 0) == 2 &&
                   rule_switch_value("compare", 1) == 2 && rule_switch_value("off", 1) == 0,
               "set: 0, 1, 2 or compare; anything else 0", 0, 1);
         // The run commit turned on by its setting keeps them off whatever the switches say.
         {
             RuleSwitches every;
-            every.rate = every.apu = every.small = 1;
+            every.rate = every.apu = every.small = every.tight = 1;
             for (const DeviceInfo& d : all)
                 check(default_at(d, false, 960, true, false, every).off == kDefaultOffRunCommit, "BBHOST_RUN_COMMIT set keeps them off", d.free_mib, 1);
         }
@@ -932,8 +986,9 @@ int main() {
         check(!homes_allowed(deck, false, RuleSwitches{}, false) && homes_allowed(deck, false, apu1, false) && homes_allowed(deck, false, apu2, false),
               "=1 on the Deck: with _APU", 1024, 1);
         check(!homes_allowed(four, false, RuleSwitches{}, false) && homes_allowed(four, false, small1, false) && homes_allowed(four, true, RuleSwitches{}, false) &&
-                  !homes_allowed(tight4, false, RuleSwitches{}, false) && homes_allowed(tight4, false, small1, false),
-              "=1 on a 4 GB or tight card: with _SMALL (or a budget, device-local)", 2950, 1);
+                  !homes_allowed(tight4, false, RuleSwitches{}, false) && homes_allowed(tight4, false, small1, false) &&
+                  homes_allowed(tight_four, false, small1, false) && !homes_allowed(tight_four, true, RuleSwitches{}, false),
+              "=1 on a 4 GB or tight card: with _SMALL (or a budget, device-local, where memory is not tight)", 2950, 1);
         check(homes_allowed(deck, false, RuleSwitches{}, true) && homes_allowed(four, false, RuleSwitches{}, true), "a forced memory takes any device", 0, 1);
         check(bound_at(Mode::kHandle, DefaultIs{}, true) && !bound_at(Mode::kHandle, DefaultIs{}, false) && !bound_at(Mode::kCompare, {Default::kBound, 0}, true) &&
                   !bound_at(Mode::kOff, {Default::kBound, 0}, true) && bound_at(Mode::kAuto, {Default::kBound, 0}, false) &&

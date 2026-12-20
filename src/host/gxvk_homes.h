@@ -66,7 +66,9 @@
 // against 114.3 / 119.0 / 123.2 without them, alternating, with more CPU, and
 // at a 60 cap the same) and with small
 // video memory under kSmallHomesFreeMiB free at the start (the pool's ~80 MiB
-// pushed a 4 GB card's images into host memory); elsewhere the pool has a
+// pushed a 4 GB card's images into host memory) - unless their homes lie in
+// host memory, as they do there by default since v0.2.40
+// (BBHOST_GXVK_HOMES_SMALL, below); elsewhere the pool has a
 // budget (128 MiB, or BBHOST_GXVK_HOMES_BUDGET_MB, which also turns the homes
 // on with less video memory free): a buffer made past it gets no home and
 // takes today's path for its life - decided at its creation, so no home is
@@ -95,10 +97,14 @@
 // processor); 2 makes them there in compare mode. BBHOST_GXVK_HOMES_SMALL
 // (0 / 1 / 2): the homes in host memory on a discrete card under
 // kSmallHomesFreeMiB free or with tight memory, by default; 2 the same in
-// compare mode. BBHOST_GXVK_HOMES_RATE (0 / 1 / 2): the default at 60 fps and
-// below where the run commit is not on by the platform's default (Linux) - 1,
-// on, unset since v0.2.36; 0 the rule before (above 60 only); 2 compare there.
-// _APU and _SMALL unset or 0 keep the rule before them.
+// compare mode; 0 the rule before (off there, Windows' run commit on). Unset
+// since v0.2.40 it is 1 under kSmallHomesFreeMiB free and 0 with tight memory
+// (RuleSwitches::tight): there GX's buffers stay on today's path and the pool's
+// segments with them, so under Windows the run commit would give way to the
+// homes alone - not measured yet. BBHOST_GXVK_HOMES_RATE (0 / 1 / 2): the default at 60
+// fps and below where the run commit is not on by the platform's default
+// (Linux) - 1, on, unset since v0.2.36; 0 the rule before (above 60 only); 2
+// compare there. _APU unset or 0 keeps the rule before it.
 // BBHOST_GXVK_HOMES_MEMORY=device|host picks the memory wherever homes are
 // made (a measurement: the bus's cost of constants in host memory).
 #pragma once
@@ -119,7 +125,9 @@ Mode env_mode();
 // the copy-back captures, as 1 turns them on - only where the frame rate can
 // gain from them: a graphics card with room, or with small video memory and
 // kSmallHomesFreeMiB or more free at the start (the device rule above: no
-// integrated GPU, no tight memory), with the pool's threads from the process's
+// integrated GPU, no tight memory) - and since v0.2.40 a discrete card with less
+// free, its homes in host memory (BBHOST_GXVK_HOMES_SMALL unset or 1; with tight
+// memory only at 1) - with the pool's threads from the process's
 // CPUs (host/gxvk_lists.h pool_threads_for: two from 16 hardware threads, one
 // from 8, none under 8 - the homes alone there), and a frame rate above 60 (a
 // fixed rate above 60, or Display-Limited on a display above 60 Hz) where the
@@ -220,19 +228,35 @@ struct DeviceInfo {
 
 // BBHOST_GXVK_HOMES_RATE, _APU and _SMALL as read: 0 the rule before them (v0.2.35's), 1 the setup's homes (on by
 // default there), 2 made in compare mode there (today's path bound, each binding checked against the home's mirror).
+// _SMALL says for two setups, `small` (a discrete card under kSmallHomesFreeMiB free) and `tight` (a discrete card with
+// tight memory): set, the same for both; unset, each its own (rule_switches).
 struct RuleSwitches {
-    int rate = 0, apu = 0, small = 0;
+    int rate = 0, apu = 0, small = 0, tight = 0;
 };
 // The switches unset: BBHOST_GXVK_HOMES_RATE 1 since v0.2.36 - with a card with room the homes are on by default at
 // 60 fps and below under Linux too (an RTX 4070 at a true 60 at six places and at 30 at three: the frame rate, the
-// slowest frames and the process's CPU within their run-to-run noise) - _APU and _SMALL 0.
-constexpr RuleSwitches kRuleSwitchesUnset{1, 0, 0};
+// slowest frames and the process's CPU within their run-to-run noise) - _SMALL 1 since v0.2.40 under
+// kSmallHomesFreeMiB free - a 4 GB card acted out (BBHOST_TEST_VRAM_MB=2950, 1080p) ran 1.9-2.7% faster uncapped on an
+// RTX 4070 under Linux and 1.6% faster on an RTX 3070 Ti Laptop GPU under Windows (against the run commit), level at 60
+// on both - and 0 with tight memory, which that act-out was not (BBHOST_TIGHT_MEMORY=1 acts it out) - and _APU 0.
+constexpr RuleSwitches kRuleSwitchesUnset{1, 0, 1, 0};
 // A switch's value from its variable's text: `unset` when unset or empty, 1 for "1", 2 for "2" or "compare", 0 for
 // anything else (0 itself: the rule before them).
 constexpr int rule_switch_value(const char* text, int unset) {
     if (!text || !*text) return unset;
     if (std::string_view(text) == "compare") return 2;
     return text[0] == '1' ? 1 : text[0] == '2' ? 2 : 0;
+}
+// The switches from their variables' texts (BBHOST_GXVK_HOMES_RATE, _APU, _SMALL; null when unset): each unset its
+// kRuleSwitchesUnset value, _SMALL's for both of its setups - so unset it lets in small video memory alone, and set it
+// says for tight memory too.
+constexpr RuleSwitches rule_switches(const char* rate, const char* apu, const char* small) {
+    RuleSwitches s;
+    s.rate = rule_switch_value(rate, kRuleSwitchesUnset.rate);
+    s.apu = rule_switch_value(apu, kRuleSwitchesUnset.apu);
+    s.small = rule_switch_value(small, kRuleSwitchesUnset.small);
+    s.tight = rule_switch_value(small, kRuleSwitchesUnset.tight);
+    return s;
 }
 
 // The memory homes take on a device: device-local on a discrete GPU with room, or with small video memory from
@@ -249,25 +273,27 @@ constexpr Memory memory_for(const DeviceInfo& d, bool budget_given, Memory force
 
 // Whether homes may be made on the device at all (BBHOST_GXVK_HOMES=1 or compare, or the default): the device rule
 // of before - none on an integrated GPU, with tight memory, or under kSmallHomesFreeMiB free without a budget -
-// unless the setup's switch lets them in there (_APU on an integrated GPU, _SMALL on a discrete card), or a memory is
-// forced. With every switch 0 it answers as homes_bound's device test did.
+// unless the setup's switch lets them in there (_APU on an integrated GPU, _SMALL's two on a discrete card: `tight`
+// with tight memory, `small` under kSmallHomesFreeMiB free - both where both hold), or a memory is forced. With every
+// switch 0 it answers as homes_bound's device test did.
 constexpr bool homes_allowed(const DeviceInfo& d, bool budget_given, const RuleSwitches& s, bool memory_forced) {
     if (memory_forced) return true;
     if (d.integrated) return s.apu != 0;
-    if (d.tight || small_refused(d.small_vram, d.free_mib, budget_given)) return s.small != 0;
+    if (d.tight && s.tight == 0) return false;
+    if (small_refused(d.small_vram, d.free_mib, budget_given)) return s.small != 0;
     return true;
 }
 
-// The default's reasons with each setup's homes let in (`rate`, `apu`, `small`) or not: default_off's reasons, less
-// those the switches take away. With all three false it is default_off. An integrated GPU with its homes let in has no
-// frame-rate reason: its command processor's CPU time is its GPU's power at any rate.
+// The default's reasons with each setup's homes let in (`rate`, `apu`, `small`, `tight`) or not: default_off's reasons,
+// less those the switches take away. With all four false it is default_off. An integrated GPU with its homes let in has
+// no frame-rate reason: its command processor's CPU time is its GPU's power at any rate.
 constexpr unsigned default_off_at(const DeviceInfo& d, bool budget_given, int fps, bool run_commit_set, bool run_commit_by_default, bool rate,
-                                  bool apu, bool small) {
+                                  bool apu, bool small, bool tight) {
     unsigned off = 0;
     if (d.integrated) {
         if (!apu) off |= kDefaultOffIntegrated | (d.tight ? kDefaultOffTight : 0u);
     } else {
-        if (d.tight && !small) off |= kDefaultOffTight;
+        if (d.tight && !tight) off |= kDefaultOffTight;
         if (small_refused(d.small_vram, d.free_mib, budget_given) && !small) off |= kDefaultOffSmall;
     }
     if (fps <= kDefaultAboveFps && !run_commit_by_default && !rate && !(d.integrated && apu)) off |= kDefaultOffRate;
@@ -289,9 +315,11 @@ struct DefaultIs {
 };
 constexpr DefaultIs default_at(const DeviceInfo& d, bool budget_given, int fps, bool run_commit_set, bool run_commit_by_default,
                                const RuleSwitches& s) {
-    const unsigned now = default_off_at(d, budget_given, fps, run_commit_set, run_commit_by_default, s.rate != 0, s.apu != 0, s.small != 0);
+    const unsigned now =
+        default_off_at(d, budget_given, fps, run_commit_set, run_commit_by_default, s.rate != 0, s.apu != 0, s.small != 0, s.tight != 0);
     if (now) return {Default::kOff, now};
-    const unsigned at1 = default_off_at(d, budget_given, fps, run_commit_set, run_commit_by_default, s.rate == 1, s.apu == 1, s.small == 1);
+    const unsigned at1 =
+        default_off_at(d, budget_given, fps, run_commit_set, run_commit_by_default, s.rate == 1, s.apu == 1, s.small == 1, s.tight == 1);
     return {at1 ? Default::kCompare : Default::kBound, 0u};
 }
 // Whether the homes end bound by handle: the default where it binds, BBHOST_GXVK_HOMES=1 wherever homes may be made.

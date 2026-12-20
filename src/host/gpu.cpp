@@ -4506,8 +4506,8 @@ bool init_locked() {
                               : hm == gxvk_homes::Mode::kCompare ? "the constant buffers' homes are compared, not bound (BBHOST_GXVK_HOMES=compare)"
                               : hm == gxvk_homes::Mode::kTwins   ? "the constant buffers' homes are twins (BBHOST_GXVK_HOMES=twins)"
                               : g.integrated                     ? "the homes are off on an integrated GPU"
-                              : g.tight                          ? "the homes are off with tight memory"
-                                                                 : "the homes are off with small video memory, under 5,000 MiB free";
+                              : g.tight                          ? "the homes are off with tight memory (BBHOST_GXVK_HOMES_SMALL=1 lets them in)"
+                                                                 : "the homes are off with small video memory, under 5,000 MiB free (BBHOST_GXVK_HOMES_SMALL=0)";
             // The pool is not started where this start's configuration has it refuse every draw it would commit
             // (bindless descriptors, decided below, or the heap in place: host/draw_path.h).
             gxvk_lists::settle(hb, why, list_config_refused_at_start(bindless_wanted() && bindless_device_ok(g.phys, g.has_push_descriptor)));
