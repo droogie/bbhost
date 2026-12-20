@@ -10480,7 +10480,7 @@ void submit_locked() {
 }
 
 // Submits and waits for everything in flight (frame dumps, resource
-// re-purposing, BBHOST_SYNC_GNM).
+// re-purposing).
 void flush_locked() {
     submit_locked();
     retire_through_locked(g.flushes - 1);

@@ -1248,8 +1248,8 @@ void execute(const std::uint32_t* cb, std::size_t dwords, int depth);
 void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int depth);
 
 // BBHOST_CP_PROGRAMS (host/host_lists.h) for the job the command processor is in, as its submission built it: 0 for
-// one walked as before (the programs off, or a job not handed over - BBHOST_SYNC_GNM, BBHOST_CP_COPY=0,
-// BBHOST_HOST_LISTS other than 1).
+// one walked as before (the programs off, or a job not handed over - BBHOST_CP_COPY=0, BBHOST_HOST_LISTS other than
+// 1).
 thread_local int t_job_programs = 0;
 
 // What the command processor still walks, counted where it happens - a range at the top (execute at depth 0), an
@@ -3967,35 +3967,6 @@ void hle_gnm_explain_table(std::uint64_t va, std::size_t bytes) {
 
 void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*, std::size_t>>& cbs,
                           std::function<void()> done, const std::vector<std::pair<const void*, std::size_t>>& ce_cbs) {
-    // BBHOST_SYNC_GNM=1 executes the graphics queue on the submitting thread
-    // (debugging aid: no backlog between the game and the command processor).
-    static const bool sync_gfx = [] {
-        const char* e = std::getenv("BBHOST_SYNC_GNM");
-        return e && e[0] == '1';
-    }();
-    if (sync_gfx && queue_id == 0) {
-        const int saved = t_queue_id;
-        t_queue_id = 0;
-        for (std::size_t i = 0; i < cbs.size(); ++i) {
-            t_ce_stack.clear();
-            t_ce_count = t_de_count = 0;
-            if (i < ce_cbs.size() && ce_cbs[i].first && ce_cbs[i].second >= 4 &&
-                hle_kernel_va_mapped(reinterpret_cast<std::uintptr_t>(ce_cbs[i].first), ce_cbs[i].second)) {
-                t_ce_stack.push_back({static_cast<const std::uint32_t*>(ce_cbs[i].first), ce_cbs[i].second / 4});
-            }
-            execute_one(cbs[i].first, cbs[i].second);
-            while (ce_step()) {
-            }
-            t_ce_stack.clear();
-        }
-        apply_arena_frees();
-        host_gpu_flush();
-        t_queue_id = saved;
-        if (done) {
-            done();
-        }
-        return;
-    }
     // The command buffers' rounds so far: the game has written all it submits
     // (Job::round_seq); and what of each chunk's round under way is submitted.
     const std::uint64_t round_seq = host_lists::round_seq_now();
