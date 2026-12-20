@@ -1322,16 +1322,33 @@ Mensis), and its 4-s phases could not tell - the work after a trial's rest
 came as unevenly as the rest (their 99th percentiles within 3% at Old Yharnam,
 where the runs' differed 14%). Elsewhere a rest an experiment's frame rate
 allows goes on only where its frames come as evenly as working's: a probe and
-an ask compare their resting phase's 99th-percentile frame with their working
-phase's (each window carries its frames' count and longest 16), and resting
-more than 6% and more than 0.4 ms longer, the pool works. The frame time is the
-main loop's, which a cap's limiter evens - at Central Yharnam at a 120 cap on
-an RTX 4070 the windows read 8.3 ms resting while the game's flips' 99th
-percentile was 11.6 against 9.2 working - so a rest at a cap is the cap's
-rule's alone. Rule 0 judges no evenness and rests GPU-bound as v0.2.38 did.
-`BBHOST_GXVK_REST_EVEN=0`: the frame rate alone; `=P,MS`: other tolerances.
-The duty's windows in the log (`BBHOST_GXVK_LISTS_REST_LOG=1`) carry their own
-99th percentile, and the verdicts both phases'.
+an ask compare their resting phase with their working one, and a rest at a cap
+is judged 5.5 s into it and again 4 s later against the 4 s of working windows
+at the cap before it (with the frames measured, a rest at a cap waits for
+them). A frame is the interval between two of the game's flips - those the
+frame statistics take their percentiles of: the main loop's own interval is
+the limiter's at a cap (at Central Yharnam at a 120 cap on an RTX 4070 it read
+8.3 ms resting while the flips' 99th percentile was 11.5 against 9.2 working
+at the same 119.9 fps). The phases' late frames are counted - longer than 1.3
+times their half-second window's mean interval: there 1.4-1.5% of the resting
+frames against 0.0-0.1% working. Where more of the rest's frames are late than
+working's share of them would bring by chance one time in twenty, and at
+least half a percent of its frames more, the pool works, and at a cap the next
+rest there waits the cap's backoff, doubled. Not the 99th percentile: with
+about 1% of the frames long anyway, a 4-s phase's 99th percentile jumps
+between the bulk and the long ones - on an RTX 3070 Ti Laptop GPU at a 60 cap
+two 4-s phases of one working run differed by up to 37%, and a rule of 6%
+longer would have woken 44% of such rests at that cap and a third of its real
+ones, whose frames came as evenly as working's; the count, replayed on both
+machines' recorded flips, wakes none of either and every one of the RTX
+4070's uneven rests at Central Yharnam. A rest at a cap carried across a
+loading screen (from the title's menus) works at the next place's first window
+with flips, and that place's frames judge its next rest there. Rule 0 judges
+no evenness and rests GPU-bound as v0.2.38 did. `BBHOST_GXVK_REST_EVEN=0`: the
+frame rate alone; `=L,C,S`: a frame late at L times its window's mean, the
+chance C and the share S. The duty's windows in the log
+(`BBHOST_GXVK_LISTS_REST_LOG=1`) carry their flips' 99th percentile and late
+ones, and the verdicts both phases'.
 `BBHOST_GXVK_REST_RULE=0` keeps v0.2.38's rule; `=2` runs the trial with
 v0.2.38's rule stepped beside it on the same windows, the places where the two
 would part logged and counted in the duty's report. Whether resting costs the
