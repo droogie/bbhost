@@ -3477,19 +3477,22 @@ static void remove_translation_cache_temporaries() {
     }
 }
 
-// The shader caches belong to the translator that made them. A translation is
-// keyed by the program, every option and switch it was translated with and the
-// translator's fingerprint - its sources and the cache's own key and entry
-// code - and a pipeline by the driver, by its shaders and state; so an update
-// that leaves the translator alone keeps both and starts with every shader
-// built. Another translator - <data root>/bbhost/shader-cache-build.txt names
-// the one that made them - starts both empty: its translations would not be
-// taken anyway, and the pipelines its shaders replace would stay in the
-// pipeline cache, which the driver keeps whole (one translator's are 25 MiB on
-// the Steam Deck to 100 MiB on NVIDIA; the file grew past 400 MiB over a few
-// weeks of builds). The stage manifest stays: it holds the guest's inputs,
-// which the running build translates again on the precompile workers.
-// BBHOST_KEEP_SHADER_CACHE=1 keeps them across translators.
+// The shader caches belong to the translator that made them, by the stamps of
+// what it and its HLSL printer make (gcn/stamp.h; translator_fingerprint():
+// "<translator>+<printer>"), which <data root>/bbhost/shader-cache-build.txt
+// names. An update that leaves both alone keeps every cache and starts with
+// every shader built - a comment, a refactor or a deletion in the translator
+// included. The translation cache sorts itself out by kind
+// (translation_cache_load): another translator's translations and lifts are
+// left out, DXC's modules - keyed on the lifts' own words - stay. The driver's
+// pipeline cache is kept whole by the driver (one printer's pipelines are
+// 25 MiB on the Steam Deck to 100 MiB on NVIDIA; the file grew past 400 MiB
+// over a few weeks of builds when every build cleared nothing), so another
+// printer - every DXC module and so every pipeline made again - clears it; so
+// does a stamp of the old kind (a hash of the sources, to v0.2.40). The stage
+// manifest stays: it holds the guest's inputs, which the running build
+// translates again on the precompile workers. BBHOST_KEEP_SHADER_CACHE=1
+// keeps the pipeline cache across printers too.
 static void shader_caches_check_build() {
     const std::string pipelines = pipeline_cache_path();
     if (pipelines.empty()) return;
@@ -3502,21 +3505,35 @@ static void shader_caches_check_build() {
         std::getline(in, theirs);
     }
     if (theirs == ours) return;
+    const std::size_t plus = theirs.find('+');
+    const std::string printer_theirs = plus == std::string::npos ? std::string() : theirs.substr(plus + 1);
+    const std::string printer_ours = ours.substr(ours.find('+') + 1);
     std::error_code ec;
-    if (const char* e = std::getenv("BBHOST_KEEP_SHADER_CACHE"); e && e[0] == '1') {
+    if (printer_theirs == printer_ours) {
+        host_log("gpu: shader caches made by translator %s kept for translator %s: the same HLSL printer, so DXC's modules and the "
+                 "pipelines stand; the translation cache leaves out the other translator's translations and lifts",
+                 theirs.c_str(), ours.c_str());
+    } else if (const char* e = std::getenv("BBHOST_KEEP_SHADER_CACHE"); e && e[0] == '1') {
         host_log("gpu: shader caches made by translator %s kept for translator %s (BBHOST_KEEP_SHADER_CACHE=1)",
                  theirs.empty() ? "of an earlier build" : theirs.c_str(), ours.c_str());
     } else {
         std::uintmax_t freed = 0;
         int removed = 0;
-        for (const std::string& path : {pipelines, translation_cache_path_for(false), translation_cache_path_for(true)}) {
+        // (A stamp of the old kind: the translation caches' layout is another one too - cleared with it.)
+        std::vector<std::string> paths{pipelines};
+        if (plus == std::string::npos) {
+            paths.push_back(translation_cache_path_for(false));
+            paths.push_back(translation_cache_path_for(true));
+        }
+        for (const std::string& path : paths) {
             const std::uintmax_t bytes = std::filesystem::file_size(path, ec);
             if (ec) continue;
             if (std::filesystem::remove(path, ec)) freed += bytes, ++removed;
         }
         if (removed)
-            host_log("gpu: shader caches made by translator %s, this is translator %s: cleared (%.1f MiB); the precompile builds them again",
-                     theirs.empty() ? "of an earlier build" : theirs.c_str(), ours.c_str(), freed / 1048576.0);
+            host_log("gpu: shader caches made by translator %s, this is translator %s: %s cleared (%.1f MiB); the precompile builds them again",
+                     theirs.empty() ? "of an earlier build" : theirs.c_str(), ours.c_str(),
+                     plus == std::string::npos ? "all" : "the pipeline cache", freed / 1048576.0);
     }
     std::filesystem::create_directories(dir, ec);
     std::ofstream(stamp, std::ios::trunc) << ours << '\n';

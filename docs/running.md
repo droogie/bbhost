@@ -132,9 +132,12 @@ file - and `vulkan-pipeline-cache.bin`)
 belong to the shader translator that made them,
 which `shader-cache-build.txt` names by the stamps of what the translator and
 its HLSL printer make (`src/gcn/stamp.h`). An update that leaves what they
-make alone keeps them, so it starts as fast as the build before it; one that
-changed it throws both away (`gpu: shader caches made by
-translator ..., this is translator ...: cleared`) and builds them again while
+make alone keeps them, so it starts as fast as the build before it. One
+that changed what the translator makes leaves out its translations and lifts
+and keeps DXC's modules, which are keyed on the lifts' own words; one that
+changed the printer throws away its modules and the pipeline cache with them
+(`gpu: shader caches made by translator ..., this is translator ...:
+cleared`). What is gone is built again while
 the title and the loading screens are up, from the two lists beside them,
 which are kept: `stage-manifest.bin`, the shaders the game's draws needed that
 it never creates itself, and `pipeline-manifest.bin`, every graphics pipeline

@@ -342,10 +342,11 @@ int main(int argc, char** argv) {
         r.u32();
         r.u32();
         r.str();
+        r.str();
         CHECK(r.u32() == kPartMagic);
         const std::uint32_t n = r.u32();
         r.u32();
-        const std::size_t data0 = static_cast<std::size_t>(r.p - bytes.data()) + std::size_t{n} * 24;
+        const std::size_t data0 = static_cast<std::size_t>(r.p - bytes.data()) + std::size_t{n} * kIndexEntry;
         r.u64();
         r.u64();
         r.u32();
@@ -407,6 +408,7 @@ int main(int argc, char** argv) {
             r.u32();
             r.u32();
             r.str();
+            r.str();
             counts.clear();
             while (r.ok && r.p < r.end) {
                 CHECK(r.u32() == kPartMagic);
@@ -418,6 +420,7 @@ int main(int argc, char** argv) {
                     r.u64();
                     r.u32();
                     data += r.u32();
+                    CHECK(r.u32() <= kKindPrinter);
                 }
                 CHECK(r.ok && data <= static_cast<std::uint64_t>(r.end - r.p));
                 r.p += data;
@@ -528,11 +531,61 @@ int main(int argc, char** argv) {
         CHECK(g_tc.loaded == entries);
     }
 
-    // 5. Another translator's file starts again.
+    // 4e. A stamp a kind: DXC's modules (keyed on the lifts' own words) are kept under another translator stamp, and
+    // left out under another printer stamp; translations and lifts the other way round.
+    {
+        reset_cache();
+        translation_cache_load(path);
+        Writer w;
+        w.u8(1);
+        w.words({0x07230203u, 0x00010000u});
+        w.str("");
+        const Key module{0x5151515151515151ull, 0x2626262626262626ull};
+        store(module, w, kKindPrinter);
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            g_tc.rewrite = true;
+        }
+        translation_cache_save(path, true);
+        const auto stamps_moved = [&](bool translator, bool printer) {
+            std::vector<std::uint8_t> bytes;
+            CHECK(gcn::read_file(path, bytes));
+            std::uint32_t len = 0;
+            std::memcpy(&len, bytes.data() + 8, 4);
+            if (translator) bytes[12] ^= 1;  // its first character, after magic, version and its length
+            if (printer) bytes[12 + len + 4] ^= 1;
+            std::ofstream(path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(bytes.data()),
+                                                                           static_cast<std::streamsize>(bytes.size()));
+            reset_cache();
+            translation_cache_load(path);
+        };
+        stamps_moved(true, false);
+        bool kept = false;
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            kept = g_tc.slots.count(module) == 1;
+        }
+        CHECK(kept && g_tc.loaded == 1);  // the module alone
+        // Written again: its stamps this build's, the module still there.
+        translation_cache_save(path, true);
+        stamps_moved(false, true);
+        CHECK(g_tc.loaded == 0);  // another printer's: none of its kind; the translations were gone already
+        run_start(cases, fresh, lifts);  // made again, for 5
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            g_tc.dirty = true;
+        }
+        translation_cache_save(path, true);
+        reset_cache();
+        translation_cache_load(path);
+        CHECK(g_tc.loaded == entries);
+    }
+
+    // 5. Another translator's file: its translations and lifts are translated again.
     {
         std::vector<std::uint8_t> bytes;
         CHECK(gcn::read_file(path, bytes));
-        bytes[12] ^= 1;  // the stamps' first character, after magic, version and their length
+        bytes[12] ^= 1;  // the translator stamp's first character, after magic, version and its length
         std::ofstream(path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(bytes.data()),
                                                                        static_cast<std::streamsize>(bytes.size()));
         reset_cache();

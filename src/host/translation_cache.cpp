@@ -79,6 +79,13 @@ constexpr std::uint32_t kVersion = 5;
 // kMaxParts parts, or the cap, or after an entry that did not read back, it
 // writes the file again as one part, what the start took first.
 constexpr std::uint32_t kPartMagic = 0x50544242;  // "BBTP"
+// An index entry: the key (two u64), the raw and compressed sizes, its kind (Kind). The file's header names the stamp
+// each kind was made under (gcn/stamp.h): a start keeps the kinds whose stamp is its own.
+constexpr std::size_t kIndexEntry = 28;
+enum Kind : std::uint32_t {
+    kKindTranslator = 0,  // translations and lifts: gcn::kTranslatorStamp
+    kKindPrinter = 1,     // DXC's modules, keyed on the lift's own words: gcn::kPrinterStamp
+};
 constexpr std::uint32_t kMaxParts = 32;
 // What the file may hold (compressed): past it, the entries this run did not
 // use go first. The game's memory holds the file's index - ~100 bytes an
@@ -464,6 +471,7 @@ struct Slot {
     std::uint64_t off = 0;  // ...or where it lies in the file (`Cache::file`)
     std::uint32_t size = 0, raw = 0;
     std::uint32_t seq = 0;  // the order this run first took or made it: the order the next write keeps
+    std::uint32_t kind = kKindTranslator;
     bool used = false;      // taken or made in this run: kept first when the file is full
     bool bad = false;       // did not read back: neither taken nor written again
 };
@@ -612,7 +620,7 @@ bool lookup(const Key& key, Parse&& parse) {
 
 thread_local bool t_bounded = false;  // translation_cache_bounded
 
-void store(const Key& key, const Writer& w) {
+void store(const Key& key, const Writer& w, Kind kind = kKindTranslator) {
     if (t_bounded) {
         std::lock_guard<std::mutex> lk(g_tc.mu);
         if (g_tc.bytes + w.out.size() / 4 > g_max_bytes) {  // a typical entry compresses to a third or less
@@ -635,6 +643,7 @@ void store(const Key& key, const Writer& w) {
         s.raw = static_cast<std::uint32_t>(w.out.size());
         s.used = true;
         s.seq = ++g_tc.next_seq;
+        s.kind = kind;
         auto [it, fresh] = g_tc.slots.try_emplace(key, s);
         if (!fresh && it->second.bad) {  // translated again because the entry did not read back: this one replaces it
             g_tc.bytes -= it->second.size;
@@ -1173,7 +1182,7 @@ void hlsl_behind_thread() {
         w.u8(spirv.empty() ? 0 : 1);
         w.words(spirv);
         w.str(why);
-        store(job->key, w);
+        store(job->key, w, kKindPrinter);
         g_hlsl_unsaved.fetch_add(1, std::memory_order_relaxed);
         g_hlsl_behind.done.fetch_add(1, std::memory_order_relaxed);
         g_hlsl_behind.lane_done[lane].fetch_add(1, std::memory_order_relaxed);
@@ -1880,7 +1889,7 @@ void hlsl_stage(gcn::LiftResult& l, const Key* lift_key, const gcn::TranslateOpt
             w.u8(spirv.empty() ? 0 : 1);
             w.words(spirv);
             w.str(why);
-            store(key, w);
+            store(key, w, kKindPrinter);
         }
     }
     if (spirv.empty()) {
@@ -2187,51 +2196,56 @@ void translation_cache_load(const std::string& path) {
         std::fclose(f);
         f = nullptr;
     }
+    // The header: magic, version, then the stamp each kind of entry was made under (Kind).
     bool header = false;
-    std::string theirs;
+    std::string theirs_translator, theirs_printer;
     std::uint64_t pos = 0;
     if (f) {
-        std::uint8_t h[12];
+        std::uint8_t h[8];
         header = std::fread(h, 1, sizeof(h), f) == sizeof(h);
-        std::uint32_t magic = 0, version = 0, fp_len = 0;
+        std::uint32_t magic = 0, version = 0;
         if (header) {
             std::memcpy(&magic, h, 4);
             std::memcpy(&version, h + 4, 4);
-            std::memcpy(&fp_len, h + 8, 4);
         }
-        header = header && magic == kMagic && version == kVersion && fp_len <= 256;
-        if (header) {
-            theirs.resize(fp_len);
-            header = std::fread(theirs.data(), 1, fp_len, f) == fp_len;
-            pos = 12 + std::uint64_t{fp_len};
+        header = header && magic == kMagic && version == kVersion;
+        pos = 8;
+        for (std::string* stamp : {&theirs_translator, &theirs_printer}) {
+            std::uint32_t len = 0;
+            header = header && std::fread(&len, 1, 4, f) == 4 && len <= 256;
+            if (!header) break;
+            stamp->resize(len);
+            header = std::fread(stamp->data(), 1, len, f) == len;
+            pos += 4 + std::uint64_t{len};
         }
     }
+    const bool same_translator = theirs_translator == gcn::kTranslatorStamp, same_printer = theirs_printer == gcn::kPrinterStamp;
     if (!f) {
         host_log("render: translation cache: none yet (%s); this run's translations are kept for the next start", path.c_str());
         g_tc.rewrite = true;
-    } else if (!header || theirs != fingerprint) {
+    } else if (!header || (!same_translator && !same_printer)) {
         host_log("render: translation cache: %s (%s), starting again with this build's translator (%s)",
-                 header ? "made by another build of the translator" : "not a file of this format", header ? theirs.c_str() : path.c_str(),
-                 fingerprint.c_str());
+                 header ? "made by another build of the translator" : "not a file of this format",
+                 header ? (theirs_translator + "+" + theirs_printer).c_str() : path.c_str(), fingerprint.c_str());
         std::fclose(f);
         f = nullptr;
         g_tc.dirty = true;  // written over at the first save, even if nothing new comes
         g_tc.rewrite = true;
     } else {
-        std::size_t dropped = 0, read = 0, promised = 0;
+        std::size_t dropped = 0, read = 0, promised = 0, other_kind[2] = {};
         bool whole = true;
         [[maybe_unused]] std::uint64_t used_end = 0, first_data = 0, later = 0;  // (the read-ahead's, where there is one)
         std::vector<std::uint8_t> index;
         while (pos < size) {
             std::uint32_t ph[3] = {};
             if (pos + sizeof(ph) > size || !read_at(f, pos, reinterpret_cast<std::uint8_t*>(ph), sizeof(ph)) || ph[0] != kPartMagic ||
-                ph[1] > kMaxEntries || ph[2] > ph[1] || pos + sizeof(ph) + std::uint64_t{ph[1]} * 24 > size) {
+                ph[1] > kMaxEntries || ph[2] > ph[1] || pos + sizeof(ph) + std::uint64_t{ph[1]} * kIndexEntry > size) {
                 whole = false;
                 break;
             }
             const std::uint32_t n = ph[1];
             promised += n;
-            index.resize(std::size_t{n} * 24);
+            index.resize(std::size_t{n} * kIndexEntry);
             if (!read_at(f, pos + sizeof(ph), index.data(), index.size())) {
                 whole = false;
                 break;
@@ -2240,13 +2254,14 @@ void translation_cache_load(const std::string& path) {
             if (g_tc.parts == 0) first_data = off;
             else if (!later) later = pos;
             for (std::uint32_t k = 0; k < n; ++k) {
-                const std::uint8_t* e = index.data() + std::size_t{k} * 24;
+                const std::uint8_t* e = index.data() + std::size_t{k} * kIndexEntry;
                 Key key;
                 Slot sl;
                 std::memcpy(&key.a, e, 8);
                 std::memcpy(&key.b, e + 8, 8);
                 std::memcpy(&sl.raw, e + 16, 4);
                 std::memcpy(&sl.size, e + 20, 4);
+                std::memcpy(&sl.kind, e + 24, 4);
                 if (off + sl.size > size) {  // past its end
                     whole = false;
                     break;
@@ -2256,6 +2271,12 @@ void translation_cache_load(const std::string& path) {
                 off += sl.size;
                 if (g_tc.parts == 0 && k < ph[2]) used_end = off;
                 ++read;
+                // A kind made under another stamp: not this build's (its translations and lifts after a translator
+                // change; DXC's modules stay, keyed on the lifts' own words).
+                if (sl.kind > kKindPrinter || (sl.kind == kKindTranslator ? !same_translator : !same_printer)) {
+                    ++other_kind[sl.kind == kKindPrinter ? 1 : 0];
+                    continue;
+                }
                 // A key in a later part is the entry made again: it replaces the earlier.
                 auto [it, fresh] = g_tc.slots.try_emplace(key, sl);
                 if (!fresh) {
@@ -2275,6 +2296,14 @@ void translation_cache_load(const std::string& path) {
             g_tc.rewrite = true;
         }
         if (dropped) g_tc.rewrite = true;  // the earlier copies written out
+        if (other_kind[0] || other_kind[1]) {
+            host_log("render: translation cache: %zu translations and lifts of translator %s and %zu DXC modules of printer %s left out; "
+                     "%s kept",
+                     other_kind[0], theirs_translator.c_str(), other_kind[1], theirs_printer.c_str(),
+                     same_printer ? "DXC's modules (keyed on the lifts' own words)" : "the translations and lifts");
+            g_tc.dirty = true;
+            g_tc.rewrite = true;
+        }
         g_tc.file = f;
         g_tc.file_gen = 1;
         g_tc.file_bytes = pos;
@@ -2310,6 +2339,7 @@ bool append_part(const std::string& path, const std::vector<std::pair<Key, Slot>
         w.u64(key.b);
         w.u32(sl.raw);
         w.u32(sl.size);
+        w.u32(sl.kind);
     }
     std::FILE* f = std::fopen(path.c_str(), "r+b");
     if (!f) return false;
@@ -2386,7 +2416,7 @@ void translation_cache_save(const std::string& path, bool force) {
             g_tc.rewrite = true;
             return;
         }
-        std::uint64_t off = at + 12 + made.size() * 24, part = 0;
+        std::uint64_t off = at + 12 + made.size() * kIndexEntry, part = 0;
         {
             std::lock_guard<std::mutex> lk(g_tc.mu);
             for (const auto& [key, sl] : made) {
@@ -2423,7 +2453,8 @@ void translation_cache_save(const std::string& path, bool force) {
     Writer head;
     head.u32(kMagic);
     head.u32(kVersion);
-    head.str(translator_fingerprint());
+    head.str(gcn::kTranslatorStamp);
+    head.str(gcn::kPrinterStamp);
     head.u32(kPartMagic);
     head.u32(static_cast<std::uint32_t>(keep));
     head.u32(static_cast<std::uint32_t>(used));
@@ -2432,6 +2463,7 @@ void translation_cache_save(const std::string& path, bool force) {
         head.u64(out[k].key.b);
         head.u32(out[k].slot.raw);
         head.u32(out[k].slot.size);
+        head.u32(out[k].slot.kind);
     }
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
