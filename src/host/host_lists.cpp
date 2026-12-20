@@ -26,11 +26,6 @@ extern int g_host_lists_mutant;
 
 namespace host_lists {
 
-const int g_mode = [] {
-    const char* e = std::getenv("BBHOST_HOST_LISTS");
-    return e && e[0] ? std::atoi(e) : 1;
-}();
-
 const int g_cp_programs = cp_programs_from_env(std::getenv("BBHOST_CP_PROGRAMS"));
 
 namespace {
@@ -93,12 +88,12 @@ struct Slot {
 };
 Slot g_slots[kSlots];
 
-// Every list's entries come out of one block, taken when the mode is on
-// (before any of the game's code runs): a chunk's list holds one entry per
-// four of its dwords (a token's size) - at least 4096 - and one that fills up
-// stops recording until the chunk starts over: its ranges are not covered.
+// Every list's entries come out of one block, taken before any of the game's
+// code runs: a chunk's list holds one entry per four of its dwords (a token's
+// size) - at least 4096 - and one that fills up stops recording until the
+// chunk starts over: its ranges are not covered.
 constexpr u64 kPoolEntries = 16ull << 20;  // 64 MiB
-u32* const g_pool = g_mode ? static_cast<u32*>(host_page_alloc(kPoolEntries * 4, false)) : nullptr;
+u32* const g_pool = static_cast<u32*>(host_page_alloc(kPoolEntries * 4, false));
 std::atomic<u64> g_pool_used{0};
 
 std::atomic<u64> g_unkeyed{0}, g_unrecorded{0}, g_overflowed{0}, g_stale{0};
@@ -234,44 +229,7 @@ bool carried(u32 op, const u32* body, std::size_t n) {
 
 bool acted_on(u32 op, const u32* body, std::size_t n) { return carried(op, body, n); }
 
-namespace {
-
-// What the shadow found (shadow_*), by opcode where it says.
-struct Counters {
-    std::atomic<u64> ranges{0}, covered{0}, covered_empty{0}, no_list{0}, overflowed{0}, differed{0}, bytes{0}, bytes_covered{0};
-    std::atomic<u64> nested{0}, nested_covered{0};
-    std::atomic<u64> matched[256] = {}, walked_not_listed[256] = {}, listed_not_walked[256] = {}, listed_not_carried[256] = {};
-};
-Counters g;
-std::atomic<int> g_logs{0};
-
-struct Frame {
-    std::vector<u32> own;  // a nested walk's entries, taken there
-    const u32* e = nullptr;
-    std::size_t count = 0, cursor = 0;
-    u64 base = 0, guest = 0;
-    u32 hi = 0;  // dwords
-    bool bad = false, nested = false, no_list = false;
-};
-constexpr int kFrames = 6;
-thread_local Frame t_frames[kFrames];
-thread_local int t_depth = -1;
-
-std::atomic<int> g_logs_no_list{0};
-void differ(Frame& f, const char* what, u32 op, u32 at) {
-    f.bad = true;
-    std::atomic<int>& logs = f.no_list ? g_logs_no_list : g_logs;
-    if (logs.fetch_add(1) < (f.no_list ? 12 : 24)) {
-        host_log("host-lists (shadow): %s: opcode 0x%02x at +0x%x of the %s range 0x%llx (%u bytes); %s", what, op, at * 4,
-                 f.nested ? "indirect" : "submitted", static_cast<ull>(f.guest), f.hi * 4,
-                 f.no_list ? "no list holds it" : (std::string("its list has ") + std::to_string(f.count) + " entries" +
-                                                   (f.cursor < f.count ? "" : ", none left")).c_str());
-    }
-}
-
-}  // namespace
-
-void note_slow(u64 cb, u64 va, u32 op) {
+void note(u64 cb, u64 va, u32 op) {
     u64 begin, end;
     std::memcpy(&begin, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(cb)), 8);
     std::memcpy(&end, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(cb + 8)), 8);
@@ -311,7 +269,7 @@ void note_slow(u64 cb, u64 va, u32 op) {
 }
 
 void note_arena(u64 base, u64 chunk_bytes, u64 chunks) {
-    if (!g_mode || !chunk_bytes || !chunks) return;
+    if (!chunk_bytes || !chunks) return;
     std::lock_guard<std::mutex> lk(g_arena_mu);
     const u32 n = g_arena_count.load(std::memory_order_relaxed);
     for (u32 i = 0; i < n; ++i)
@@ -322,7 +280,6 @@ void note_arena(u64 base, u64 chunk_bytes, u64 chunks) {
 }
 
 void chunk_handed_out(u64 chunk_va, std::size_t chunk_bytes) {
-    if (!g_mode) return;
     std::lock_guard<std::mutex> lk(g_index_mu);
     sync_index_locked();
     // The chunk's list: the region whose end lies inside the chunk.
@@ -338,7 +295,7 @@ void chunk_handed_out(u64 chunk_va, std::size_t chunk_bytes) {
 u64 round_seq_now() { return g_round_seq.load(std::memory_order_acquire); }
 
 void note_submitted(u64 va, std::size_t bytes) {
-    if (!g_mode || !bytes) return;
+    if (!bytes) return;
     Region* r = containing(va, bytes);
     if (!r) return;
     const u32 n = r->rounds.load(std::memory_order_acquire);
@@ -350,7 +307,7 @@ void note_submitted(u64 va, std::size_t bytes) {
 }
 
 int rounds_since(u64 va, std::size_t bytes, u64 seq, Reuse* out) {
-    if (!g_mode || !seq) return 0;
+    if (!seq) return 0;
     Region* r = containing(va, bytes);
     if (!r) return 0;
     const u32 n = r->rounds.load(std::memory_order_acquire);
@@ -562,108 +519,7 @@ bool ce_inert(const u32* p, std::size_t dwords) {
     return true;
 }
 
-void shadow_begin(const Taken* taken, u64 walk_va, std::size_t bytes, u64 guest_va) {
-    t_depth = 0;
-    Frame& f = t_frames[0];
-    f.own.clear();
-    f.e = taken && taken->state == Taken::kTaken ? taken->entries.data() : nullptr;
-    f.count = f.e ? taken->entries.size() : 0;
-    f.cursor = 0;
-    f.base = walk_va;
-    f.guest = guest_va ? guest_va : walk_va;
-    f.hi = static_cast<u32>(bytes >> 2);
-    f.bad = false;
-    f.nested = false;
-    f.no_list = !taken || taken->state == Taken::kNoList;
-    g.ranges.fetch_add(1, std::memory_order_relaxed);
-    g.bytes.fetch_add(bytes, std::memory_order_relaxed);
-    if (taken && taken->state == Taken::kOverflowed) {
-        g.overflowed.fetch_add(1, std::memory_order_relaxed);
-        t_depth = -1;  // not compared: counted
-    }
-    // With no list it is compared with an empty one: covered if the walk
-    // meets nothing it would have to carry.
-}
-
-void shadow_push(u64 va, std::size_t bytes) {
-    if (t_depth < 0) return;
-    if (t_depth + 1 >= kFrames) {
-        t_frames[t_depth].bad = true;
-        return;
-    }
-    Frame& f = t_frames[++t_depth];
-    Taken t;
-    take(va, bytes, &t);
-    f.own = std::move(t.entries);
-    f.e = f.own.data();
-    f.count = f.own.size();
-    f.cursor = 0;
-    f.base = va;
-    f.guest = va;
-    f.hi = static_cast<u32>(bytes >> 2);
-    f.bad = t.state == Taken::kOverflowed;
-    f.no_list = t.state == Taken::kNoList;
-    f.nested = true;
-    g.nested.fetch_add(1, std::memory_order_relaxed);
-}
-
-void shadow_packet(u64 va, u32 op, const u32* body, std::size_t n) {
-    if (t_depth < 0) return;
-    Frame& f = t_frames[t_depth];
-    const u32 at = static_cast<u32>((va - f.base) >> 2);
-    while (f.cursor < f.count && (f.e[f.cursor] >> 8) < at) {
-        g.listed_not_walked[f.e[f.cursor] & 0xff].fetch_add(1, std::memory_order_relaxed);
-        differ(f, "listed, but not where the walk found a packet", f.e[f.cursor] & 0xff, f.e[f.cursor] >> 8);
-        ++f.cursor;
-    }
-    const bool here = f.cursor < f.count && (f.e[f.cursor] >> 8) == at;
-    if (carried(op & 0xff, body, n)) {
-        if (here && (f.e[f.cursor] & 0xff) == (op & 0xff)) {
-            g.matched[op & 0xff].fetch_add(1, std::memory_order_relaxed);
-        } else {
-            g.walked_not_listed[op & 0xff].fetch_add(1, std::memory_order_relaxed);
-            differ(f, here ? "listed as another packet" : "walked, not listed", op & 0xff, at);
-        }
-    } else if (here) {
-        g.listed_not_carried[op & 0xff].fetch_add(1, std::memory_order_relaxed);
-        differ(f, "listed, but a packet nothing reads", op & 0xff, at);
-    }
-    if (here) ++f.cursor;
-}
-
-void shadow_pop() {
-    if (t_depth <= 0) return;
-    Frame& f = t_frames[t_depth];
-    for (; f.cursor < f.count && (f.e[f.cursor] >> 8) < f.hi; ++f.cursor) {
-        g.listed_not_walked[f.e[f.cursor] & 0xff].fetch_add(1, std::memory_order_relaxed);
-        differ(f, "listed past the walk", f.e[f.cursor] & 0xff, f.e[f.cursor] >> 8);
-    }
-    if (!f.bad) g.nested_covered.fetch_add(1, std::memory_order_relaxed);
-    const bool bad = f.bad;
-    --t_depth;
-    if (bad) t_frames[t_depth].bad = true;
-}
-
-void shadow_end() {
-    if (t_depth < 0) return;
-    while (t_depth > 0) shadow_pop();
-    Frame& f = t_frames[0];
-    for (; f.cursor < f.count && (f.e[f.cursor] >> 8) < f.hi; ++f.cursor) {
-        g.listed_not_walked[f.e[f.cursor] & 0xff].fetch_add(1, std::memory_order_relaxed);
-        differ(f, "listed past the walk", f.e[f.cursor] & 0xff, f.e[f.cursor] >> 8);
-    }
-    if (f.bad) {
-        (f.no_list ? g.no_list : g.differed).fetch_add(1, std::memory_order_relaxed);
-    } else {
-        g.covered.fetch_add(1, std::memory_order_relaxed);
-        if (f.no_list) g.covered_empty.fetch_add(1, std::memory_order_relaxed);
-        g.bytes_covered.fetch_add(static_cast<u64>(f.hi) * 4, std::memory_order_relaxed);
-    }
-    t_depth = -1;
-}
-
 void report() {
-    if (!g_mode) return;
     const u32 regions = std::min(g_region_count.load(), kRegions);
     {
         // The chunks begun again most often (each list's rounds): a ring of
@@ -691,9 +547,9 @@ void report() {
     }
     host_log("host-lists: %u chunks' lists (%.1f MiB of entries set aside); packets not recorded: %llu outside their command "
              "buffer's chunk, %llu with no room for another list, %llu lists filled up; %llu entries left from a chunk's earlier round "
-             "dropped when taken (BBHOST_HOST_LISTS=%d)",
+             "dropped when taken",
              regions, static_cast<double>(g_pool_used.load()) * 4 / (1 << 20), static_cast<ull>(g_unkeyed.load()),
-             static_cast<ull>(g_unrecorded.load()), static_cast<ull>(g_overflowed.load()), static_cast<ull>(g_stale.load()), g_mode);
+             static_cast<ull>(g_unrecorded.load()), static_cast<ull>(g_overflowed.load()), static_cast<ull>(g_stale.load()));
     const auto by_op = [](const std::atomic<u64>* v) {
         std::string s;
         for (int op = 0; op < 256; ++op) {
@@ -705,29 +561,15 @@ void report() {
         }
         return s.empty() ? std::string(" none") : s;
     };
-    if (g_mode == 1) {
-        std::string why;
-        for (int k = 0; k < kRefusals; ++k) {
-            if (const u64 v = g_hand_refused[k].load()) why += std::string(why.empty() ? " " : "; ") + kHrName[k] + " " + std::to_string(v);
-        }
-        host_log("host-lists (handoff): %llu submitted ranges went to the command processor as their lists' packets (%.1f MiB of command "
-                 "buffer as %.1f MiB); walked as before:%s%s%s",
-                 static_cast<ull>(g_hand_ranges.load()), static_cast<double>(g_hand_bytes_in.load()) / (1 << 20),
-                 static_cast<double>(g_hand_bytes_out.load()) / (1 << 20), why.empty() ? " none" : why.c_str(),
-                 g_prove ? "; the packets the proof refused ranges by:" : "", g_prove ? by_op(g_hand_proof_op).c_str() : "");
-        return;
+    std::string why;
+    for (int k = 0; k < kRefusals; ++k) {
+        if (const u64 v = g_hand_refused[k].load()) why += std::string(why.empty() ? " " : "; ") + kHrName[k] + " " + std::to_string(v);
     }
-    if (g_mode != 2) return;
-    host_log("host-lists (shadow): %llu submitted ranges (%.1f MiB) walked, %llu covered by their lists (%.1f MiB; %llu of them with no "
-             "list and nothing to carry); not: %llu with no list and something to carry, %llu over a full list, %llu where the list and the "
-             "walk differ; indirect buffers inside them %llu, %llu covered",
-             static_cast<ull>(g.ranges.load()), static_cast<double>(g.bytes.load()) / (1 << 20), static_cast<ull>(g.covered.load()),
-             static_cast<double>(g.bytes_covered.load()) / (1 << 20), static_cast<ull>(g.covered_empty.load()), static_cast<ull>(g.no_list.load()),
-             static_cast<ull>(g.overflowed.load()), static_cast<ull>(g.differed.load()), static_cast<ull>(g.nested.load()),
-             static_cast<ull>(g.nested_covered.load()));
-    host_log("host-lists (shadow): met in place and in order, by opcode:%s", by_op(g.matched).c_str());
-    host_log("host-lists (shadow): walked but not listed:%s; listed but not walked:%s; listed but nothing reads them:%s",
-             by_op(g.walked_not_listed).c_str(), by_op(g.listed_not_walked).c_str(), by_op(g.listed_not_carried).c_str());
+    host_log("host-lists (handoff): %llu submitted ranges went to the command processor as their lists' packets (%.1f MiB of command "
+             "buffer as %.1f MiB); walked as before:%s%s%s",
+             static_cast<ull>(g_hand_ranges.load()), static_cast<double>(g_hand_bytes_in.load()) / (1 << 20),
+             static_cast<double>(g_hand_bytes_out.load()) / (1 << 20), why.empty() ? " none" : why.c_str(),
+             g_prove ? "; the packets the proof refused ranges by:" : "", g_prove ? by_op(g_hand_proof_op).c_str() : "");
 }
 
 }  // namespace host_lists

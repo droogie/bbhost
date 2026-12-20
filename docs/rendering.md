@@ -66,11 +66,9 @@ transfer clear when something reads the image first.
 
 **Host command lists.** What the command processor acts on in those buffers -
 the tokens, labels and waits, which our versions of Gnm's packet writers write -
-can be recorded as it is written, a list per chunk of command buffer, so that a
+is recorded as it is written, a list per chunk of command buffer, so that a
 submitted range reaches the command processor as its list's packets instead
-of all its bytes (`BBHOST_HOST_LISTS=1`, the default; a range no list covers
-is walked, counted by reason; `=0` walks every range as before, `=2` records
-the lists and checks them against the walk, range by range).
+of all its bytes; a range no list covers is walked, counted by reason.
 
 **Programs.** With `BBHOST_CP_PROGRAMS=1` the command processor no longer
 walks what it is handed: a range handed over as its list's packets runs as a

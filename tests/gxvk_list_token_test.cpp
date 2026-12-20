@@ -10,8 +10,7 @@
 // span's range only; a take while an execution writes the slot finds nothing, one an execution overwrites midway gives
 // nothing and leaves the new one whole; a racing execution and submission never give a torn or a twice-taken one.
 // S6.1's run: the draws that head a segment ready to splice marked when the pool makes the program (the segments a fake
-// pool cut, the members following or not). Then the mutants, each of which must be caught. Runs with
-// BBHOST_HOST_LISTS=1.
+// pool cut, the members following or not). Then the mutants, each of which must be caught.
 #include "host/gxvk_list_token.cpp"
 
 #include "hle/modules.h"
@@ -604,10 +603,6 @@ int g_list_token_mutant = 0;
 void (*g_leaf_hook)(int) = nullptr;
 
 int main() {
-    if (host_lists::g_mode != 1) {
-        std::printf("gxvk_list_token_test: needs BBHOST_HOST_LISTS=1 (got %d)\n", host_lists::g_mode);
-        return 1;
-    }
     // BBHOST_GXVK_LIST_TOKEN: the run (1) by default - unset, empty, or anything but 0 (the walk) and 2 (the compare).
     CHECK(list_token::mode_from_env(nullptr) == 1);
     CHECK(list_token::mode_from_env("") == 1);

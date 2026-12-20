@@ -35,7 +35,7 @@
 // WRITE_DATA with a payload the write pointer after it; the refill's result
 // when it gives nothing). They write the game's packets always: the command
 // processor walks them. Each also notes its packet in its chunk's host list
-// (host/host_lists.h; nothing unless BBHOST_HOST_LISTS is on).
+// (host/host_lists.h).
 // tests/decomp/gx_labels_test.cpp checks them against the game's code on
 // generated inputs.
 //

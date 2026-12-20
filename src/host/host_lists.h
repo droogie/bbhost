@@ -10,14 +10,9 @@
 // ring's calls, data written inline. Data the shaders read in place, markers
 // and register packets nothing reads are not in it.
 //
-// BBHOST_HOST_LISTS: 1 (the default) is the handoff: a range goes to the
-// command processor as the packets its list holds, instead of all its bytes
-// (hand_over); a range no list covers is walked, counted by reason. 0 records
-// nothing and walks every range. 2 (shadow) records the lists, takes each
-// submitted range's part of its list on the submitting thread, and has the
-// command processor compare it with what its walk of the range meets - packet
-// for packet, in order - counting agreements and every disagreement by reason
-// (the exit report). 3 records only (the recording's own cost).
+// The handoff: a range goes to the command processor as the packets its list
+// holds, instead of all its bytes (hand_over); a range no list covers is
+// walked, counted by reason.
 //
 // The recording side is leaf-safe (decomp leaves call it on the game's
 // threads, with the game's FS): no locks, no allocation, no host
@@ -32,17 +27,10 @@
 
 namespace host_lists {
 
-// BBHOST_HOST_LISTS, read before any of the game's code runs.
-extern const int g_mode;
-
-void note_slow(std::uint64_t cb, std::uint64_t va, std::uint32_t op);
-
 // A packet with opcode `op` written at `va` through the Gnm command buffer
 // object `cb` ({+0x0 the chunk's start, +0x8 its end, +0x10 the write
 // pointer}). Leaf-safe.
-inline void note(std::uint64_t cb, std::uint64_t va, std::uint32_t op) {
-    if (g_mode) note_slow(cb, va, op);
-}
+void note(std::uint64_t cb, std::uint64_t va, std::uint32_t op);
 
 // Hosted: a GX command arena the arena's acquire met - `chunks` chunks of
 // `chunk_bytes` from `base` (hle_gx_arena_acquire, note_arena_extent).
@@ -94,7 +82,7 @@ struct Packet {
 enum Refusal : int { kRefNoList, kRefOverflowed, kRefPastEnd, kRefProof, kRefusals };
 const char* refusal_name(int why);
 
-// The handoff (BBHOST_HOST_LISTS=1), on the submitting thread: the range as
+// The handoff, on the submitting thread: the range as
 // the packets its list holds, each copied whole from its header, in order,
 // into `out` - what the command processor walks in place of the range, or
 // runs packet by packet (BBHOST_CP_PROGRAMS, with `packets`: each one's place
@@ -140,18 +128,6 @@ bool nop_only(const std::uint32_t* p, std::size_t dwords);
 bool ce_inert(const std::uint32_t* p, std::size_t dwords);
 // The packets ce_inert lets by.
 bool ce_inert_packet(std::uint32_t op, const std::uint32_t* body, std::size_t n);
-
-// Hosted, on a command-processor thread (shadow): a top-level range's walk
-// begins - `walk_va` where the walker reads it (its copy), `guest_va` where
-// the game wrote it (for the logs), `taken` what the list holds for it - and
-// ends; an indirect buffer's walk inside it begins and ends (taken from the
-// callee's list there and then); each packet the walk meets in between, at
-// `va` where the walker reads it.
-void shadow_begin(const Taken* taken, std::uint64_t walk_va, std::size_t bytes, std::uint64_t guest_va = 0);
-void shadow_push(std::uint64_t va, std::size_t bytes);
-void shadow_packet(std::uint64_t va, std::uint32_t op, const std::uint32_t* body, std::size_t n);
-void shadow_pop();
-void shadow_end();
 
 // Whether the command processor acts on a packet (opcode `op`, `n` dwords of
 // body from `body`): what a list records and the hand-over carries.

@@ -16,7 +16,6 @@
 #include "host/gxvk_lists.h"
 #include "host/gxvk_lists_internal.h"
 #include "host/gxvk_rest.h"
-#include "host/host_lists.h"
 
 #include "hle/modules.h"
 #include "host/cache_rw.h"
@@ -698,14 +697,13 @@ void settle(bool homes_bind, const char* homes_why, const char* refused) {
         g_list_token.store(token, std::memory_order_release);
         if (token) {
             const bool pool_builds = mode >= 5 && n;
-            host_log("gxvk-lists: stage 4b.5's list tokens (BBHOST_GXVK_LIST_TOKEN=%d%s): every list's program %s, %s%s", token,
+            host_log("gxvk-lists: stage 4b.5's list tokens (BBHOST_GXVK_LIST_TOKEN=%d%s): every list's program %s, %s", token,
                      e && e[0] ? "" : ", the default; =0: the walk of the spans",
                      pool_builds ? "the pool's when it has it ready (its segments' heads marked), else built by the submission that carries "
                                    "the list's spans"
                                  : "built by the submission that carries the list's spans (the pool cuts no segments here)",
                      token == 1 ? "run by the command processor in place of its walk of the spans"
-                                : "checked against the command processor's walk of the spans, nothing skipped",
-                     host_lists::g_mode == 1 ? "" : " - but with BBHOST_HOST_LISTS not 1 no program is made (no hand-over)");
+                                : "checked against the command processor's walk of the spans, nothing skipped");
         } else {
             host_log("gxvk-lists: stage 4b.5's list tokens off (BBHOST_GXVK_LIST_TOKEN=0): the command processor walks every list's spans");
         }

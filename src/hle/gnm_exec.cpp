@@ -1248,7 +1248,7 @@ void execute(const std::uint32_t* cb, std::size_t dwords, int depth);
 void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int depth);
 
 // BBHOST_CP_PROGRAMS (host/host_lists.h) for the job the command processor is in, as its submission built it: 0 for
-// one walked as before (the programs off, or a job not handed over - BBHOST_HOST_LISTS other than 1).
+// one walked as before (the programs off).
 thread_local int t_job_programs = 0;
 
 // What the command processor still walks, counted where it happens - a range at the top (execute at depth 0), an
@@ -2463,11 +2463,9 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     // (=1), or what its walk is compared with (=2).
                     Call call;
                     if (t_job_programs && call_program(va, dw, depth, &call)) break;
-                    if (host_lists::g_mode == 2) host_lists::shadow_push(va, dw * 4);
                     if (call.compare) cp_programs::expect_begin(depth + 1, call.items.data(), call.items.data() + call.items.size(), call.nops);
                     execute(reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(va)), dw, depth + 1);
                     if (call.compare) cp_programs::expect_end(depth + 1);
-                    if (host_lists::g_mode == 2) host_lists::shadow_pop();
                 }
             }
             break;
@@ -3086,7 +3084,6 @@ void execute(const std::uint32_t* cb, std::size_t dwords, int depth) {
             const std::uint32_t op = (hdr >> 8) & 0xff;
             const std::size_t n = ((hdr >> 16) & 0x3fff) + 1;
             t_cur_op = op;
-            if (host_lists::g_mode == 2) host_lists::shadow_packet(reinterpret_cast<std::uintptr_t>(cb + i), op, cb + i + 1, n);
             if (list_token::t_in_span && depth == 0) list_token::cp_packet(op, cb + i + 1, n);  // stage 4b.5's compare
             if (cp_programs::t_expect[depth].on) cp_programs::expect_packet(depth, cb + i, op, n);  // BBHOST_CP_PROGRAMS=2
             if (!g_exec_cost) {
@@ -3347,8 +3344,6 @@ struct Job {
     std::function<void()> done;
     std::uint64_t free_event = 0;  // g_arena_free_event when submitted (BBHOST_ARENA_MONITOR)
     std::uint64_t seq = 0;         // its place among every submission (hle_gnm_submitted_total once it was counted)
-    // BBHOST_HOST_LISTS=2: each range's part of its host list, taken at the submission.
-    std::vector<host_lists::Taken> lists{};
     // The ranges as the game submitted them, a handed-over one's too (`guest`
     // drops those): where a copy's packets came from, for the wait log.
     std::vector<std::pair<const void*, std::size_t>> origin{};
@@ -3699,12 +3694,6 @@ void cp_thread(Queue* q, int id) {
                 cp_programs::t_ce_watch = i < job.ce_inert.size() && job.ce_inert[i];
                 if (cp_programs::t_ce_watch) cp_programs::g.ce_watched.fetch_add(1, std::memory_order_relaxed);
             }
-            const bool shadow = host_lists::g_mode == 2 && job.cbs[i].first && job.cbs[i].second >= 4;
-            if (shadow) {
-                host_lists::shadow_begin(i < job.lists.size() ? &job.lists[i] : nullptr, reinterpret_cast<std::uintptr_t>(job.cbs[i].first),
-                                         job.cbs[i].second,
-                                         i < job.guest.size() ? reinterpret_cast<std::uintptr_t>(job.guest[i].first) : 0);
-            }
             // Where the walked bytes came from (the wait log): a copy's range,
             // whole at the same offsets, or handed over as its list's packets
             // (`guest` cleared for those).
@@ -3725,7 +3714,6 @@ void cp_thread(Queue* q, int id) {
             if (rp) cp_programs::expect_end(0);
             if (token_ranges) list_token::cp_range_end();
             t_top_from_kind = kTopInPlace;
-            if (shadow) host_lists::shadow_end();
             // With a snapshot, compare it against guest memory afterwards: if
             // they differ, something rewrote the buffer while we walked it.
             if (!job.owned.empty() && i < job.guest.size() && job.guest[i].first) {
@@ -3969,10 +3957,8 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
     // The command buffers' rounds so far: the game has written all it submits
     // (Job::round_seq); and what of each chunk's round under way is submitted.
     const std::uint64_t round_seq = host_lists::round_seq_now();
-    if (host_lists::g_mode) {
-        for (const auto& cb : cbs) {
-            if (cb.first && cb.second) host_lists::note_submitted(reinterpret_cast<std::uintptr_t>(cb.first), cb.second);
-        }
+    for (const auto& cb : cbs) {
+        if (cb.first && cb.second) host_lists::note_submitted(reinterpret_cast<std::uintptr_t>(cb.first), cb.second);
     }
     Queue* q = queue_for(queue_id);
     std::unique_lock<std::mutex> lk(q->mu);
@@ -3990,17 +3976,8 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
     // soaks. Copies: 0 of those in two soaks, 1 each in the live pair, the same
     // frames; with GX drawing natively the stream is ~1-2 MB/s, so the copy
     // costs nothing measurable.
-    // BBHOST_HOST_LISTS=2: each range's part of its host list, taken here,
-    // where the range is complete and its chunk cannot be written again yet.
-    std::vector<host_lists::Taken> lists{};
-    if (host_lists::g_mode == 2) {
-        lists.resize(cbs.size());
-        for (std::size_t k = 0; k < cbs.size(); ++k) {
-            if (cbs[k].first && cbs[k].second >= 4) host_lists::take(reinterpret_cast<std::uintptr_t>(cbs[k].first), cbs[k].second, &lists[k]);
-        }
-    }
-    if (host_lists::g_mode == 1) {
-        // BBHOST_HOST_LISTS=1 (the handoff): each range as the packets its
+    {
+        // The handoff: each range as the packets its
         // host list holds - our tokens, the labels, the waits, the calls -
         // copied out in order, instead of all its bytes; the data and markers
         // between them stay behind. A range without a list it can trust
@@ -4095,15 +4072,6 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
             job.ce_cbs = snapshot_cbs(ce_cbs, job.owned);
         }
         job.done = std::move(done);
-        q->jobs.push_back(std::move(job));
-    } else {
-        Job job;
-        job.cbs = snapshot_cbs(cbs, job.owned);
-        job.ce_cbs = snapshot_cbs(ce_cbs, job.owned);
-        job.guest = cbs;
-        job.origin = cbs;
-        job.done = std::move(done);
-        job.lists = std::move(lists);
         q->jobs.push_back(std::move(job));
     }
     q->jobs.back().free_event = g_arena_free_event.load(std::memory_order_relaxed);
