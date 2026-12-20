@@ -1248,8 +1248,7 @@ void execute(const std::uint32_t* cb, std::size_t dwords, int depth);
 void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int depth);
 
 // BBHOST_CP_PROGRAMS (host/host_lists.h) for the job the command processor is in, as its submission built it: 0 for
-// one walked as before (the programs off, or a job not handed over - BBHOST_CP_COPY=0, BBHOST_HOST_LISTS other than
-// 1).
+// one walked as before (the programs off, or a job not handed over - BBHOST_HOST_LISTS other than 1).
 thread_local int t_job_programs = 0;
 
 // What the command processor still walks, counted where it happens - a range at the top (execute at depth 0), an
@@ -3341,8 +3340,8 @@ struct RangeProgram {
 struct Job {
     std::vector<std::pair<const void*, std::size_t>> cbs;
     std::vector<std::pair<const void*, std::size_t>> ce_cbs;  // constant engine, paired by index
-    // BBHOST_CP_COPY=1: our copy of the buffers above, so the game rewriting
-    // them before the command processor gets there cannot desync the walk.
+    // Our copy of the buffers above, so the game rewriting them before the
+    // command processor gets there cannot desync the walk.
     std::deque<std::vector<std::uint8_t>> owned;  // deque: push_back must not move the earlier buffers
     std::vector<std::pair<const void*, std::size_t>> guest;  // the originals, for the snapshot comparison
     std::function<void()> done;
@@ -3981,21 +3980,16 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
         q->started = true;
         std::thread(cp_thread, q, queue_id).detach();
     }
-    // Walk a snapshot of the command buffers, not the guest's copy: the engine
-    // puts its fences *inside* them (a slot every few dozen packets) and the
-    // CP writes those as it goes; a fence recorded before a mid-walk submit
-    // lands in the live buffer while we are still reading it, and one ahead
-    // of the walk overwrote a packet header - an unparsable dword, a packet
-    // lost (an ACQUIRE_MEM's header became the fence's 1), sometimes a 200 ms
-    // wait on a label that never came, in most soaks.
-    // Snapshot walks: 0 of those in two soaks, 1 each in the live pair, the
-    // same frames; with GX drawing natively the stream is ~1-2 MB/s, so the
-    // copy costs nothing measurable (it was off when every draw went through
-    // PM4). BBHOST_CP_COPY=0 walks the guest memory directly.
-    static const bool copy_cbs = [] {
-        const char* e = std::getenv("BBHOST_CP_COPY");
-        return !(e && e[0] == '0');
-    }();
+    // The command processor reads a copy of the command buffers taken here,
+    // not the guest's: the engine puts its fences *inside* them (a slot every
+    // few dozen packets) and the CP writes those as it goes; a fence recorded
+    // before a mid-walk submit landed in the live buffer while it was still
+    // being read, and one ahead of the walk overwrote a packet header - an
+    // unparsable dword, a packet lost (an ACQUIRE_MEM's header became the
+    // fence's 1), sometimes a 200 ms wait on a label that never came, in most
+    // soaks. Copies: 0 of those in two soaks, 1 each in the live pair, the same
+    // frames; with GX drawing natively the stream is ~1-2 MB/s, so the copy
+    // costs nothing measurable.
     // BBHOST_HOST_LISTS=2: each range's part of its host list, taken here,
     // where the range is complete and its chunk cannot be written again yet.
     std::vector<host_lists::Taken> lists{};
@@ -4005,7 +3999,7 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
             if (cbs[k].first && cbs[k].second >= 4) host_lists::take(reinterpret_cast<std::uintptr_t>(cbs[k].first), cbs[k].second, &lists[k]);
         }
     }
-    if (copy_cbs && host_lists::g_mode == 1) {
+    if (host_lists::g_mode == 1) {
         // BBHOST_HOST_LISTS=1 (the handoff): each range as the packets its
         // host list holds - our tokens, the labels, the waits, the calls -
         // copied out in order, instead of all its bytes; the data and markers
@@ -4102,7 +4096,7 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
         }
         job.done = std::move(done);
         q->jobs.push_back(std::move(job));
-    } else if (copy_cbs) {
+    } else {
         Job job;
         job.cbs = snapshot_cbs(cbs, job.owned);
         job.ce_cbs = snapshot_cbs(ce_cbs, job.owned);
@@ -4111,9 +4105,6 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
         job.done = std::move(done);
         job.lists = std::move(lists);
         q->jobs.push_back(std::move(job));
-    } else {
-        q->jobs.push_back(Job{cbs, ce_cbs, {}, {}, std::move(done)});
-        q->jobs.back().lists = std::move(lists);
     }
     q->jobs.back().free_event = g_arena_free_event.load(std::memory_order_relaxed);
     q->jobs.back().round_seq = round_seq;

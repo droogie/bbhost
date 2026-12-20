@@ -7575,9 +7575,6 @@ void hle_gx_trace_arm(GuestMemory* mem) {
         g_last = std::strtoull(comma + 1, nullptr, 10);
     }
     if (g_last <= g_first) g_last = g_first + 300;
-    if (const char* c = std::getenv("BBHOST_CP_COPY"); c && c[0] == '1') {
-        host_log("gx: BBHOST_CP_COPY=1 walks snapshots, so executed packets will not match their emitters");
-    }
     g_slide = mem->slide;
     g_image_size = mem->size;
     {
