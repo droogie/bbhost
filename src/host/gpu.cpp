@@ -11057,9 +11057,6 @@ bool host_gpu_gds_subgroup() {
     return on;
 }
 
-thread_local std::uint32_t t_dispatch_user_reads = 0xffff;
-std::uint32_t host_gpu_dispatch_user_reads() { return t_dispatch_user_reads; }
-
 // Dispatch tokens from GX's compute commit (GpuDispatch::cs_records): user
 // data built from their records, and those whose records the builder did not
 // take (their user data stays the token's).
@@ -11067,7 +11064,6 @@ std::atomic<std::uint64_t> g_cs_records_built{0}, g_cs_records_failed{0};
 
 bool host_gpu_dispatch(const GpuDispatch& d_in) {
     BB_ZONE("dispatch");
-    t_dispatch_user_reads = 0xffff;
     const ResolveKind resolve_kind("dispatch");
     DispatchStamp stamp;
     GpuPhaseTimer timer(kPhaseLock);
@@ -11150,29 +11146,6 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
     if (g.oob.map && !pl.failed && !pl.oob_named) {  // BBHOST_OOB_COUNT: the slot's name, once
         pl.oob_named = true;
         note_oob_compute_slot(pl.meta.oob_slot, pl.name);
-    }
-    t_dispatch_user_reads = 0xffff;
-    if (d.want_user_reads && !pl.failed) {
-        if (!pl.user_reads_known) {
-            // What the program's translation touches, and what the host reads
-            // to bind its resources: each path's root - the descriptor's words
-            // when they sit in user data, the pointer when the path loads
-            // through memory.
-            std::uint32_t tables = 0, any = 0xffff;
-            std::uint32_t reads = table_slots_read(pl.meta, tables, &any) ? (any & 0xffff) : 0xffff;
-            const auto root = [&](const gcn::ResourcePath& p, int words) {
-                if (p.user_sgpr < 0 || p.user_sgpr >= 16) return;
-                const int n = p.immediate ? words : 2;
-                for (int k = 0; k < n && p.user_sgpr + k < 16; ++k) reads |= 1u << (p.user_sgpr + k);
-            };
-            for (const gcn::ImageBinding& b : pl.meta.images) root(b.path, b.r128 ? 4 : 8);
-            for (const gcn::SamplerBinding& b : pl.meta.samplers) root(b.path, 4);
-            for (const gcn::BufferBinding& b : pl.meta.buffers) root(b.path, b.pointer ? 2 : 4);
-            for (const gcn::ResourcePath& p : pl.meta.store_buffers) root(p, 4);
-            pl.user_reads = reads;
-            pl.user_reads_known = true;
-        }
-        t_dispatch_user_reads = pl.user_reads;
     }
     if (pl.failed) {
         g.failures.fetch_add(1);

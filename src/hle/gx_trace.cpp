@@ -408,11 +408,9 @@ const int g_native_om = [] {
 // A YEBIS draw is completed from the wrapper's context state - targets, blend,
 // depth-stencil, viewport, scissors, primitive and rasterizer words.
 bool wrapper_complete_inputs(std::uint64_t cb, GpuDrawInputs& in, std::uint32_t* index_type);
-// BBHOST_GX_NATIVE_DISPATCH: compute dispatches as tokens, at the dispatch
-// emitters (0x1474c50, 0x148a350 direct; 0x1474de0 indirect through
-// SET_BASE): 0 the packet path, 1 shadow (token and packet, compared at the
-// packet over the user data the program reads), 2 native (the default). A
-// dispatch through GX's compute commit takes its compute stage's records from
+// Compute dispatches as tokens, at the dispatch emitters (0x1474c50,
+// 0x148a350 direct; 0x1474de0 indirect through SET_BASE). A dispatch through
+// GX's compute commit takes its compute stage's records from
 // the engine's objects (snapshot_cs_records) and its user data is built from
 // them when it runs, as a draw's is; the others - YEBIS's, GX's own passes,
 // the compute ring's texture uploads - take the user data their writers set,
@@ -422,10 +420,6 @@ bool wrapper_complete_inputs(std::uint64_t cb, GpuDrawInputs& in, std::uint32_t*
 // soak: 0 of 38,363 dispatches differ in what the program reads; the
 // records' user data, tables included, 0 of 848,260 dwords and table entries
 // (2026-10-14).
-const int g_native_dispatch = [] {
-    const char* e = std::getenv("BBHOST_GX_NATIVE_DISPATCH");
-    return e && e[0] ? std::atoi(e) : 2;
-}();
 constexpr std::uint64_t kGammaPassDraw = 0x2ab70ff, kPresentDraw = 0x25d84a2;
 constexpr std::uint64_t kHtileSizeGetter = 0x1472630;
 
@@ -4258,22 +4252,8 @@ void ud_trace(const char* what, std::uint64_t cb, std::uint32_t stage, std::uint
 struct ComputeUserData {
     std::uint32_t user[16] = {};
     std::uint16_t set = 0;
-    // Shadow only (BBHOST_GX_NATIVE_DISPATCH=1): per slot, the command buffer
-    // its last write went to and that buffer's write pointer then - where the
-    // writer's packet starts (after a marker NOP for the 4-dword writers) - so
-    // the compare can tell which packet the register file's value came from.
-    std::uint64_t cb[16] = {};
-    std::uint64_t wp[16] = {};
 };
 thread_local ComputeUserData t_cs_user;
-void note_cs_writer(std::uint64_t cb, std::uint32_t sgpr, std::uint32_t count) {
-    if (g_native_dispatch != 1) return;
-    const std::uint64_t wp = rd64(cb + 0x10);
-    for (std::uint32_t k = 0; k < count && sgpr + k < 16; ++k) {
-        t_cs_user.cb[sgpr + k] = cb;
-        t_cs_user.wp[sgpr + k] = wp;
-    }
-}
 void note_user_data(std::uint64_t cb, std::uint32_t stage, std::uint32_t sgpr, std::uint64_t data, std::uint32_t count) {
     ud_trace("data", cb, stage, sgpr, count);
     if (stage >= 8 || sgpr >= 16 || !count || count > 16 || sgpr + count > 16 || !data) return;
@@ -4282,7 +4262,6 @@ void note_user_data(std::uint64_t cb, std::uint32_t stage, std::uint32_t sgpr, s
     if (stage == 0) {
         std::memcpy(t_cs_user.user + sgpr, words, static_cast<std::size_t>(count) * 4);
         t_cs_user.set |= static_cast<std::uint16_t>(((1u << count) - 1) << sgpr);
-        note_cs_writer(cb, sgpr, count);
     }
     std::lock_guard<std::mutex> lk(g_ws_mu);
     WrapperState& w = wrapper_state_locked(cb);
@@ -4297,7 +4276,6 @@ void note_user_value(std::uint64_t cb, std::uint32_t stage, std::uint32_t sgpr, 
         t_cs_user.user[sgpr] = static_cast<std::uint32_t>(value);
         if (count == 2) t_cs_user.user[sgpr + 1] = static_cast<std::uint32_t>(value >> 32);
         t_cs_user.set |= static_cast<std::uint16_t>(((1u << count) - 1) << sgpr);
-        note_cs_writer(cb, sgpr, count);
     }
     std::lock_guard<std::mutex> lk(g_ws_mu);
     WrapperState& w = wrapper_state_locked(cb);
@@ -4313,13 +4291,12 @@ void note_user_value(std::uint64_t cb, std::uint32_t stage, std::uint32_t sgpr, 
 // index and instance packets any more (every draw is a token carrying its own
 // state). The hooks record the state and then return without writing the
 // packet. What is *not* suppressed: the compute stage's user data (stage 0,
-// whichever writer sets it), the compute program and SET_BASE, which the
-// dispatches still take from the register file.
-// BBHOST_GX_SKIP_STATE_PACKETS=0 keeps them; 1 forces them off even when the
-// register file is kept (which would then be stale - checks only).
-const int g_skip_state_packets = [] {
+// whichever writer sets it), the compute program and SET_BASE, which go with
+// the compute stage's packets (g_cs_packets_dead).
+// BBHOST_GX_SKIP_STATE_PACKETS=0 writes them anyway (nothing reads them).
+const bool g_skip_state_packets = [] {
     const char* e = std::getenv("BBHOST_GX_SKIP_STATE_PACKETS");
-    return e && e[0] ? std::atoi(e) : -1;  // -1: whenever the register file is not kept
+    return !(e && e[0] == '0');
 }();
 std::atomic<std::uint64_t> g_state_packets_skipped[kKinds] = {};
 // The Gnm packet writers whose packets nothing reads any more - the command
@@ -4412,17 +4389,8 @@ std::uint8_t state_packet_dwords(Kind id) {
         default: return 3;
     }
 }
-// The state packets go when nothing reads the register file they write: no
-// shadow or packet-path mode, and the command processor not asked to keep it.
-bool skip_state_packets() {
-    static const bool v = [] {
-        if (g_skip_state_packets >= 0) return g_skip_state_packets == 1;
-        const char* keep = std::getenv("BBHOST_CP_REGISTER_FILE");
-        if (keep && keep[0] == '1') return false;
-        return !hle_gx_shadow_wanted();
-    }();
-    return v;
-}
+// The state packets go: nothing reads the register file they write.
+bool skip_state_packets() { return g_skip_state_packets; }
 
 // The compute stage's packets - its program, its user data and the indirect
 // arguments' base - go too when every dispatch is a token and the dead
@@ -5671,7 +5639,6 @@ bool take_cs_counters(std::uint64_t ctx, const GxStageRecords& s, GpuDispatch& d
 struct DispatchRecord {
     GpuDispatch d;
     std::uint64_t caller = 0;
-    bool shadow = false;
     // A dispatch through GX's compute commit: its compute stage's records
     // (snapshot_cs_records), which its user data is built from.
     std::shared_ptr<GxStageRecords> cs;
@@ -5679,59 +5646,22 @@ struct DispatchRecord {
     // windows its stage-0 build stashed, written on the GPU's timeline before
     // the dispatch, as the constant engine's dumps were.
     std::shared_ptr<yebis_bind::Work> yebis;
-    // Shadow diagnostics: the buffer the dispatch is emitted on, its write
-    // pointer at the token, the recording thread's image's set slots and their
-    // writers (ComputeUserData), and the per-buffer image's.
-    std::uint64_t cb = 0, token_wp = 0;
-    std::uint16_t thr_set = 0, buf_set = 0;
-    std::uint64_t slot_cb[16] = {}, slot_wp[16] = {};
-    std::uint32_t buf_user[16] = {};
-    int tid = 0;
 };
 std::mutex g_ds_mu;
 std::unordered_map<std::uint64_t, DispatchRecord> g_ds_records;
 std::map<std::uint64_t, std::uint64_t> g_ds_callers, g_ds_refused_callers;  // under g_ds_mu
-std::atomic<std::uint64_t> g_ds_tokens{0}, g_ds_refused{0}, g_ds_unmatched{0}, g_ds_run{0}, g_ds_compared{0}, g_ds_bad[6] = {};
-const char* const kDsFieldName[6] = {"the program", "RSRC1/2", "the thread counts", "the user data the program reads", "the workgroup counts",
-                                     "the indirect address"};
-// Shadow: dispatches that differ only in user-data registers the program
-// does not load (past COMPUTE_PGM_RSRC2's USER_SGPR), which hold what an
-// earlier program left; and, per caller, compares and loaded differences.
-std::atomic<std::uint64_t> g_ds_unloaded{0};
-struct DsCallerStats {
-    std::uint64_t compared = 0, loaded_bad = 0, unloaded_only = 0, other_bad = 0, buf_would_match = 0;
-};
-std::map<std::uint64_t, DsCallerStats> g_ds_by_caller;  // under g_ds_mu
-// Where a loaded register's value came from when the token's differs (the
-// writer packet the register file took against the one the image took).
-enum DsWhy {
-    kDsWhyNeverSet,      // the slot was never written on the recording thread
-    kDsWhySamePacket,    // the same packet: the token read other data than the packet carried
-    kDsWhyCe,            // the constant engine's stream wrote the register
-    kDsWhyLaterSameBuf,  // a later packet in the dispatch's own walked buffer the hooks did not see
-    kDsWhyOtherBuf,      // a packet in another walked buffer (submission order against call order)
-    kDsWhyNoWriter,      // the register was never written on this CP thread
-    kDsWhys
-};
-const char* const kDsWhyName[kDsWhys] = {"never written on the recording thread", "the same packet, other data",
-                                         "written by the constant engine", "a later packet in the dispatch's buffer the hooks missed",
-                                         "a packet in another walked buffer", "never written on the CP thread"};
-std::atomic<std::uint64_t> g_ds_why[kDsWhys] = {};
-// Of kDsWhyOtherBuf: the image's writer was on the dispatch's own command
-// buffer (the token has what this context wrote, the register file another
-// context's), or on another command buffer.
-std::atomic<std::uint64_t> g_ds_other_own{0}, g_ds_other_foreign{0};
-// Why a dispatch got no token and runs from its packet and the register
-// file (the fallback): no compute program seen on its command buffer, an
-// indirect dispatch whose arguments' base was not seen, no room for the token.
+std::atomic<std::uint64_t> g_ds_tokens{0}, g_ds_refused{0}, g_ds_unmatched{0}, g_ds_run{0};
+// Why a dispatch got no token and is left to its packet (the fallback, which
+// the command processor does not run: counted there, case a): no compute
+// program seen on its command buffer, an indirect dispatch whose arguments'
+// base was not seen, no room for the token.
 enum DsRefusal { kDsRefNoProgram, kDsRefNoBase, kDsRefNotWritten, kDsRefusals };
 const char* const kDsRefusalName[kDsRefusals] = {"no compute program seen on its command buffer", "no indirect-argument base seen",
                                                  "the token could not be written"};
 std::atomic<std::uint64_t> g_ds_refused_why[kDsRefusals] = {};
 // What a dispatch token takes of its command buffer's wrapper state: the
-// compute program, the indirect arguments' base and (shadow diagnostics)
-// the compute stage's user data written on it - not the ~1.6 KiB of graphics
-// state a copy of the whole WrapperState was.
+// compute program and the indirect arguments' base - not the ~1.6 KiB of
+// graphics state a copy of the whole WrapperState was.
 struct ComputeWrapperState {
     std::uint64_t cs_gnm = 0, indirect_base = 0;
     std::uint32_t user[16] = {};
@@ -5805,7 +5735,6 @@ void write_cs_image(std::uint64_t cb, const ComputeWrapperState* w, bool indirec
 constexpr std::uint64_t kYebisDispatchSite = 0x15fbd4a;  // yebis_gnm_dispatch's call of the dispatch emitter returns here
 void check_yebis_dispatch(const std::uint32_t* user, std::uint32_t loaded);
 int wrapper_dispatch(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
-    if (!g_native_dispatch) return 0;
     if (kind != kEmitDispatch && kind != kEmitDispatchQueue && kind != kEmitDispatchIndirect) return 0;
     GxCostTimer hook_timer(kCostDispatchHook);
     const std::uint64_t cb = f[5];
@@ -5852,17 +5781,6 @@ int wrapper_dispatch(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
         r.d.dim[2] = static_cast<std::uint32_t>(f[2]);
     }
     r.caller = caller;
-    r.shadow = g_native_dispatch != 2;
-    if (r.shadow) {
-        r.cb = cb;
-        r.token_wp = rd64(cb + 0x10);
-        r.thr_set = t_cs_user.set;
-        r.buf_set = w->set;
-        std::memcpy(r.slot_cb, t_cs_user.cb, sizeof(r.slot_cb));
-        std::memcpy(r.slot_wp, t_cs_user.wp, sizeof(r.slot_wp));
-        std::memcpy(r.buf_user, w->user, sizeof(r.buf_user));
-        r.tid = tid();
-    }
     // Through GX's compute commit: the compute stage's records, which the
     // user data is built from when the dispatch runs (as a draw's is).
     if (g_ds_records_mode && gx_cs_commit_caller(caller)) {
@@ -5904,11 +5822,9 @@ int wrapper_dispatch(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
         if (g_ds_callers.size() < 64 || g_ds_callers.count(caller)) ++g_ds_callers[caller];
     }
     g_ds_tokens.fetch_add(1, std::memory_order_relaxed);
-    return g_native_dispatch == 2 ? 2 : 1;
+    return 2;
 }
 
-thread_local bool t_ds_pending = false;
-thread_local DispatchRecord t_ds_rec;
 const GpuDispatch* dispatch_token_impl(std::uint64_t id) {
     DispatchRecord r;
     {
@@ -5920,11 +5836,6 @@ const GpuDispatch* dispatch_token_impl(std::uint64_t id) {
         }
         r = std::move(it->second);
         g_ds_records.erase(it);
-    }
-    if (r.shadow) {
-        t_ds_rec = std::move(r);
-        t_ds_pending = true;
-        return nullptr;
     }
     // YEBIS's windows, into their ring slots in stream order, before the
     // dispatch that reads them.
@@ -5939,7 +5850,6 @@ const GpuDispatch* dispatch_token_impl(std::uint64_t id) {
     g_ds_run.fetch_add(1, std::memory_order_relaxed);
     return &t_ds;
 }
-bool dispatch_pending_impl() { return t_ds_pending; }
 
 // YEBIS's compute pass (yebis_gnm_dispatch 0x15fbd10: ctx, x, y, z) as a
 // dispatch token from YEBIS's own state, as its draws are (native_yebis). The
@@ -5967,7 +5877,7 @@ thread_local std::uint32_t t_yd_user[16] = {};
 thread_local std::uint16_t t_yd_written = 0;
 
 std::uint64_t native_yebis_dispatch(const std::uint64_t* f) {
-    const int mode = g_native_dispatch == 2 ? g_yebis_dispatch : 0;
+    const int mode = g_yebis_dispatch;
     if (!mode) return 0;
     const std::uint64_t ctx = f[5];
     const std::uint64_t state = ctx ? rd64(ctx + 0x28) : 0, cb = ctx ? rd64(ctx + 8) : 0;
@@ -6059,166 +5969,6 @@ void check_yebis_dispatch(const std::uint32_t* user, std::uint32_t loaded) {
         }
     }
 }
-// Which packet the register file's value of a loaded slot came from, against
-// the one the token's image took it from (DsWhy).
-DsWhy classify_slot(const DispatchRecord& rec, int k, const GpuDispatchWriters& w) {
-    if (!((rec.thr_set >> k) & 1)) return kDsWhyNeverSet;
-    if (!w.packet[k]) return kDsWhyNoWriter;
-    if (w.ce[k]) return kDsWhyCe;
-    // The writer's packet starts at the write pointer the hook saw, or after
-    // the 4-dword writers' marker NOP (two dwords) - well inside 32 bytes.
-    const std::uint64_t wp = rec.slot_wp[k];
-    if (wp && w.packet[k] >= wp && w.packet[k] < wp + 32) return kDsWhySamePacket;
-    if (w.buffer[k] == w.dispatch_buffer && w.packet[k] < w.dispatch_packet) return kDsWhyLaterSameBuf;
-    return kDsWhyOtherBuf;
-}
-// Shadow: the user data a token's compute records build, against the
-// register file at its packet (host_gpu_compare_cs_user_data).
-std::atomic<std::uint64_t> g_csc_dispatches{0}, g_csc_built{0}, g_csc_not_built{0}, g_csc_dwords{0}, g_csc_dwords_differ{0}, g_csc_units{0},
-    g_csc_units_differ{0}, g_csc_unreadable{0}, g_csc_bad{0};
-void compare_cs_records(const DispatchRecord& rec, const GpuDispatch& regs, std::uint32_t read_mask) {
-    CsUserCompare c;
-    host_gpu_compare_cs_user_data(*rec.cs, regs.user_data, read_mask, c);
-    g_csc_dispatches.fetch_add(1, std::memory_order_relaxed);
-    if (!c.built) {
-        g_csc_not_built.fetch_add(1, std::memory_order_relaxed);
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1, std::memory_order_relaxed) < 6) {
-            host_log("gx-dispatch: records of a dispatch from 0x%llx (program %llx) were not built: result %d", static_cast<ull>(rec.caller),
-                     static_cast<ull>(regs.code_va), c.result);
-        }
-        return;
-    }
-    g_csc_built.fetch_add(1, std::memory_order_relaxed);
-    g_csc_dwords.fetch_add(c.dwords, std::memory_order_relaxed);
-    g_csc_dwords_differ.fetch_add(c.dwords_differ, std::memory_order_relaxed);
-    g_csc_units.fetch_add(c.units, std::memory_order_relaxed);
-    g_csc_units_differ.fetch_add(c.units_differ, std::memory_order_relaxed);
-    g_csc_unreadable.fetch_add(c.unreadable, std::memory_order_relaxed);
-    if (!c.dwords_differ && !c.units_differ) return;
-    g_csc_bad.fetch_add(1, std::memory_order_relaxed);
-    static std::atomic<int> logs{0};
-    if (logs.fetch_add(1, std::memory_order_relaxed) < 24) {
-        host_log("gx-dispatch: records of a dispatch from 0x%llx (program %llx, reads %04x) differ from the register file: %llu of %llu plain "
-                 "dwords (first s[%d] registers %08x built %08x), %llu of %llu table slots / block dwords (first through s[%d], entry %u: "
-                 "registers' %08x %08x built %08x %08x)",
-                 static_cast<ull>(rec.caller), static_cast<ull>(regs.code_va), read_mask, static_cast<ull>(c.dwords_differ), static_cast<ull>(c.dwords),
-                 c.first_bad, c.bad_reg, c.bad_built, static_cast<ull>(c.units_differ), static_cast<ull>(c.units), c.first_unit_ud,
-                 c.first_unit_index, c.unit_reg[0], c.unit_reg[1], c.unit_built[0], c.unit_built[1]);
-    }
-}
-// Shadow, per program: dispatches compared, those whose token differs in user
-// data the program reads, in user data it loads but never reads, and the
-// read mask (its translation's liveness) and registers loaded.
-struct DsProgramStats {
-    std::uint64_t compared = 0, read_bad = 0, loaded_bad = 0;
-    std::uint32_t reads = 0xffff;
-    unsigned loaded = 0;
-    std::uint64_t caller = 0;
-};
-std::map<std::uint64_t, DsProgramStats> g_ds_by_program;  // under g_ds_mu, by program address
-std::atomic<std::uint64_t> g_ds_loaded_unread{0};
-void dispatch_check_impl(const GpuDispatch& regs, const GpuDispatchWriters* writers, std::uint32_t user_reads) {
-    t_ds_pending = false;
-    const DispatchRecord& rec = t_ds_rec;
-    const GpuDispatch& d = rec.d;
-    bool bad[6] = {};
-    bad[0] = d.code_va != regs.code_va;
-    bad[1] = d.rsrc1 != regs.rsrc1 || d.rsrc2 != regs.rsrc2;
-    bad[2] = std::memcmp(d.threads, regs.threads, sizeof(d.threads)) != 0;
-    // The program loads COMPUTE_USER_DATA 0 .. USER_SGPR-1 (RSRC2 bits 1-5);
-    // the registers past them hold whatever an earlier program left. Of those
-    // it loads, it reads the ones its translation touches (user_reads): a
-    // register loaded and then overwritten before any read holds whatever the
-    // last program put there too.
-    const unsigned loaded = (regs.rsrc2 >> 1) & 0x1f;
-    const std::uint32_t read_mask = user_reads & ((1u << loaded) - 1);
-    bool unloaded = false, buf_match = true, loaded_unread = false;
-    std::uint16_t bad_slots = 0;
-    for (unsigned k = 0; k < 16; ++k) {
-        if (((read_mask >> k) & 1) && rec.buf_user[k] != regs.user_data[k]) buf_match = false;
-        if (d.user_data[k] == regs.user_data[k]) continue;
-        if ((read_mask >> k) & 1) {
-            bad[3] = true;
-            bad_slots = static_cast<std::uint16_t>(bad_slots | (1u << k));
-        } else if (k < loaded) {
-            loaded_unread = true;
-        } else {
-            unloaded = true;
-        }
-    }
-    if ((unloaded || loaded_unread) && !bad[3]) g_ds_unloaded.fetch_add(1, std::memory_order_relaxed);
-    if (loaded_unread && !bad[3]) g_ds_loaded_unread.fetch_add(1, std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> lk(g_ds_mu);
-        if (g_ds_by_program.size() < 256 || g_ds_by_program.count(regs.code_va)) {
-            DsProgramStats& p = g_ds_by_program[regs.code_va];
-            ++p.compared;
-            if (bad[3]) ++p.read_bad;
-            else if (loaded_unread) ++p.loaded_bad;
-            p.reads = user_reads;
-            p.loaded = loaded;
-            p.caller = rec.caller;
-        }
-    }
-    if (rec.cs) compare_cs_records(rec, regs, read_mask);
-    // An indirect dispatch's counts come from memory at the token, so the
-    // placeholder the call carries is not a difference.
-    bad[4] = !d.indirect_va && std::memcmp(d.dim, regs.dim, sizeof(d.dim)) != 0;
-    bad[5] = d.indirect_va != regs.indirect_va;
-    g_ds_compared.fetch_add(1, std::memory_order_relaxed);
-    bool any = false;
-    for (int k = 0; k < 6; ++k) {
-        if (!bad[k]) continue;
-        any = true;
-        g_ds_bad[k].fetch_add(1, std::memory_order_relaxed);
-    }
-    DsWhy why[16] = {};
-    if (writers) {
-        for (std::uint16_t m = bad_slots; m; m &= m - 1) {
-            const int k = __builtin_ctz(m);
-            why[k] = classify_slot(rec, k, *writers);
-            g_ds_why[why[k]].fetch_add(1, std::memory_order_relaxed);
-            if (why[k] == kDsWhyOtherBuf) (rec.slot_cb[k] == rec.cb ? g_ds_other_own : g_ds_other_foreign).fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_ds_mu);
-        if (g_ds_by_caller.size() < 64 || g_ds_by_caller.count(rec.caller)) {
-            DsCallerStats& s = g_ds_by_caller[rec.caller];
-            ++s.compared;
-            if (bad[3]) ++s.loaded_bad;
-            else if (unloaded) ++s.unloaded_only;
-            if (bad[0] || bad[1] || bad[2] || bad[4] || bad[5]) ++s.other_bad;
-            if (bad[3] && buf_match) ++s.buf_would_match;
-        }
-    }
-    static std::atomic<int> logs{0};
-    if (any && logs.fetch_add(1, std::memory_order_relaxed) < 40) {
-        std::string what;
-        for (int k = 0; k < 6; ++k) {
-            if (bad[k]) appendf(what, " %s;", kDsFieldName[k]);
-        }
-        std::string ud;
-        for (int k = 0; k < 16; ++k) {
-            if (d.user_data[k] == regs.user_data[k]) continue;
-            appendf(ud, " s[%d] %08x/%08x%s", k, d.user_data[k], regs.user_data[k],
-                    ((read_mask >> k) & 1) ? "" : k < static_cast<int>(loaded) ? " (loaded, not read)" : " (not loaded)");
-            if (writers && ((read_mask >> k) & 1)) {
-                const GpuDispatchWriters& w = *writers;
-                appendf(ud, " [%s; packet %08x marker %08x at 0x%llx in buffer 0x%llx; image's writer cb 0x%llx wp 0x%llx; buffer image %08x]",
-                        kDsWhyName[why[k]], w.header[k], w.marker[k], static_cast<ull>(w.packet[k]), static_cast<ull>(w.buffer[k]),
-                        static_cast<ull>(rec.slot_cb[k]), static_cast<ull>(rec.slot_wp[k]), rec.buf_user[k]);
-            }
-        }
-        host_log("gx-dispatch: token from 0x%llx (thread %d, cb 0x%llx, token at 0x%llx; dispatch packet at 0x%llx in buffer 0x%llx) differs "
-                 "from the packet:%s program %llx/%llx (loads %u user-data registers, reads %04x) dim %u,%u,%u/%u,%u,%u%s",
-                 static_cast<ull>(rec.caller), rec.tid, static_cast<ull>(rec.cb), static_cast<ull>(rec.token_wp),
-                 static_cast<ull>(writers ? writers->dispatch_packet : 0), static_cast<ull>(writers ? writers->dispatch_buffer : 0), what.c_str(),
-                 static_cast<ull>(d.code_va), static_cast<ull>(regs.code_va), loaded, user_reads, d.dim[0], d.dim[1], d.dim[2], regs.dim[0],
-                 regs.dim[1], regs.dim[2], ud.c_str());
-    }
-}
 void report_state_packets() {
     std::uint64_t calls = 0, dwords = 0;
     std::string by_kind;
@@ -6274,14 +6024,11 @@ void report_cp_writers() {
 
 void report_dispatch_tokens() {
     if (!g_ds_tokens.load() && !g_ds_refused.load()) return;
-    std::string callers, refused, fields;
+    std::string callers, refused;
     {
         std::lock_guard<std::mutex> lk(g_ds_mu);
         for (const auto& [c, n] : g_ds_callers) appendf(callers, " 0x%llx %llu;", static_cast<ull>(c), static_cast<ull>(n));
         for (const auto& [c, n] : g_ds_refused_callers) appendf(refused, " 0x%llx %llu;", static_cast<ull>(c), static_cast<ull>(n));
-    }
-    for (int k = 0; k < 6; ++k) {
-        if (const std::uint64_t n = g_ds_bad[k].load()) appendf(fields, " %s %llu;", kDsFieldName[k], static_cast<ull>(n));
     }
     {
         std::string missed;
@@ -6321,51 +6068,11 @@ void report_dispatch_tokens() {
         for (int k = 0; k < kDsRefusals; ++k) {
             if (const std::uint64_t m = g_ds_refused_why[k].load()) appendf(why, " %s %llu;", kDsRefusalName[k], static_cast<ull>(m));
         }
-        host_log("gx-dispatch: dispatches left to their packets and the register file (fallbacks) by reason:%s", why.empty() ? " none" : why.c_str());
+        host_log("gx-dispatch: dispatches left to their packets (fallbacks, not run) by reason:%s", why.empty() ? " none" : why.c_str());
     }
     host_log("gx-dispatch: tokens %llu (run %llu, unmatched %llu) by caller:%s refused %llu by caller:%s",
              static_cast<ull>(g_ds_tokens.load()), static_cast<ull>(g_ds_run.load()), static_cast<ull>(g_ds_unmatched.load()),
              callers.empty() ? " none;" : callers.c_str(), static_cast<ull>(g_ds_refused.load()), refused.empty() ? " none" : refused.c_str());
-    if (const std::uint64_t n = g_ds_compared.load()) {
-        host_log("gx-dispatch: shadow: %llu compared; fields differing:%s; %llu more differ only in user data the program does not read "
-                 "(%llu of them in registers it loads)",
-                 static_cast<ull>(n), fields.empty() ? " none" : fields.c_str(), static_cast<ull>(g_ds_unloaded.load()),
-                 static_cast<ull>(g_ds_loaded_unread.load()));
-        std::string by_program;
-        {
-            std::lock_guard<std::mutex> lk(g_ds_mu);
-            for (const auto& [va, p] : g_ds_by_program) {
-                appendf(by_program, " %llx (from 0x%llx, loads %u, reads %04x) %llu: read %llu, loaded only %llu;", static_cast<ull>(va),
-                        static_cast<ull>(p.caller), p.loaded, p.reads, static_cast<ull>(p.compared), static_cast<ull>(p.read_bad),
-                        static_cast<ull>(p.loaded_bad));
-            }
-        }
-        host_log("gx-dispatch: shadow by program:%s", by_program.empty() ? " none" : by_program.c_str());
-        std::string by_caller, why;
-        {
-            std::lock_guard<std::mutex> lk(g_ds_mu);
-            for (const auto& [c, s] : g_ds_by_caller) {
-                appendf(by_caller, " 0x%llx %llu (loaded %llu, unloaded only %llu, other fields %llu, buffer image right %llu);", static_cast<ull>(c),
-                        static_cast<ull>(s.compared), static_cast<ull>(s.loaded_bad), static_cast<ull>(s.unloaded_only),
-                        static_cast<ull>(s.other_bad), static_cast<ull>(s.buf_would_match));
-            }
-        }
-        for (int k = 0; k < kDsWhys; ++k) {
-            if (const std::uint64_t m = g_ds_why[k].load()) appendf(why, " %s %llu;", kDsWhyName[k], static_cast<ull>(m));
-        }
-        host_log("gx-dispatch: shadow by caller:%s", by_caller.empty() ? " none" : by_caller.c_str());
-        if (const std::uint64_t m = g_csc_dispatches.load()) {
-            host_log("gx-dispatch: shadow, user data built from the compute records: %llu dispatches, built %llu (not %llu); loaded plain "
-                     "dwords %llu, differing %llu; table slots and block dwords %llu, differing %llu, unreadable %llu; dispatches with a "
-                     "difference %llu",
-                     static_cast<ull>(m), static_cast<ull>(g_csc_built.load()), static_cast<ull>(g_csc_not_built.load()),
-                     static_cast<ull>(g_csc_dwords.load()), static_cast<ull>(g_csc_dwords_differ.load()), static_cast<ull>(g_csc_units.load()),
-                     static_cast<ull>(g_csc_units_differ.load()), static_cast<ull>(g_csc_unreadable.load()), static_cast<ull>(g_csc_bad.load()));
-        }
-        host_log("gx-dispatch: shadow, loaded registers that differ, by the register's writer:%s (of another buffer's: the image's writer on the "
-                 "dispatch's own command buffer %llu, on another %llu)",
-                 why.empty() ? " none" : why.c_str(), static_cast<ull>(g_ds_other_own.load()), static_cast<ull>(g_ds_other_foreign.load()));
-    }
 }
 
 // The depth-stencil clear pass (0x2ab5f50: ctx, depth view, resource,
@@ -6727,7 +6434,7 @@ void hle_gx_trace_arm(GuestMemory* mem) {
         gnm_dead_writers_configure(on ? dead : GnmDeadMode::kWrite, context_dead ? dead : GnmDeadMode::kWrite, keep);
         // The compute stage's program, user data and indirect base: with
         // every dispatch a token, which carries them.
-        g_cs_packets_dead = context_dead && g_native_dispatch == 2;
+        g_cs_packets_dead = context_dead;
         host_log("gx: the compute stage's packets (its program, user data and indirect base) are %s",
                  g_cs_packets_dead ? "not written: every dispatch is a token, and a fallback writes their image before its packet"
                                    : "written");
@@ -6761,7 +6468,7 @@ void hle_gx_trace_arm(GuestMemory* mem) {
     // every compute-commit dispatch a token with its records (the defaults),
     // which is what carries them.
     {
-        const bool gds_dead = g_token_counters == 2 && g_native_dispatch == 2 && g_ds_records_mode;
+        const bool gds_dead = g_token_counters == 2 && g_ds_records_mode;
         gnm_dma_configure(gds_dead);
         g_gds_moves_nopped = gds_dead && gnm_dma_placed();
         if (gds_dead) {
@@ -7170,7 +6877,6 @@ const GpuDrawInputs* hle_gx_scaleform_token(std::uint64_t id) {
     return &t_sf_in;
 }
 
-bool hle_gx_shadow_wanted() { return g_native_dispatch == 1; }
 
 // At exit (main.cpp's exit_reports), not in the periodic report.
 void report_scaleform() {
@@ -7272,15 +6978,7 @@ void hle_gx_scaleform_report() {
     report_cp_writers();
     report_clears_and_copies();
 }
-// Whether dispatches are made into tokens at all: native dispatch tokens need
-// native draws and the GX backend (wrapper_dispatch).
-bool hle_gx_dispatch_native() { return g_native_dispatch == 2; }
-bool hle_gx_dispatch_shadow() { return g_native_dispatch == 1; }
 const GpuDispatch* hle_gx_dispatch_token(std::uint64_t id) { return dispatch_token_impl(id); }
-bool hle_gx_dispatch_pending() { return dispatch_pending_impl(); }
-void hle_gx_dispatch_check(const GpuDispatch& regs, const GpuDispatchWriters* writers, std::uint32_t user_reads) {
-    dispatch_check_impl(regs, writers, user_reads);
-}
 
 
 const GpuDrawInputs* hle_gx_native_token(std::uint64_t id) {

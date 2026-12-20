@@ -324,43 +324,14 @@ const GpuDrawInputs* hle_gx_scaleform_take(std::uint64_t id);
 void hle_gx_scaleform_prefetch(std::uint64_t id);
 void hle_gx_scaleform_report();  // exit report (also on SIGTERM)
 std::string hle_gx_scaleform_last();  // the last Scaleform token this thread drew: its tables and slots (diagnostics)
-// The register file: true when a shadow or packet-path mode is
-// on, which needs the command processor to keep the context registers and
-// draw from draw packets; otherwise neither is done (BBHOST_CP_REGISTER_FILE=1
-// and BBHOST_CP_DRAW_PACKETS=1 keep them anyway).
-bool hle_gx_shadow_wanted();
-void hle_gnm_cp_report();  // the command processor's register-file and draw-packet counters, at exit
+void hle_gnm_cp_report();  // the command processor's counters (programs, what was not run, tokens), at exit
 // A compute dispatch emitted through the wrapper writes a dispatch token,
 // {kGxDispatchMagic, id low, id high}, instead of its packet: the compute
 // program, its user data (from GX's compute records, or as its writers set
-// it) and its group counts. BBHOST_GX_NATIVE_DISPATCH=2 (the default)
-// returns the dispatch for the CP to run; =1 (shadow) keeps it for the
-// dispatch packet that follows, which hle_gx_dispatch_check compares against
-// the register file; 0 leaves dispatches to their packets (gx_trace.cpp).
+// it) and its group counts, for the CP to run (gx_trace.cpp).
 constexpr std::uint32_t kGxDispatchMagic = 0x53444242u;  // "BBDS"
 struct GpuDispatch;
-// True when dispatches run from their tokens: a dispatch packet that still
-// arrives is one no token was made for, run from the register file (counted).
-bool hle_gx_dispatch_native();
-// True when dispatch tokens are shadowed (BBHOST_GX_NATIVE_DISPATCH=1): the
-// command processor notes which packet wrote each compute user-data slot.
-bool hle_gx_dispatch_shadow();
 const GpuDispatch* hle_gx_dispatch_token(std::uint64_t id);
-bool hle_gx_dispatch_pending();
-// The packets that last wrote each of the 16 compute user-data slots on this
-// command-processor thread, for the shadow's compare (checks): the SET_SH_REG
-// header and the dword before it (a marker NOP's payload), the packet's
-// address (0: never written), the walked buffer it was in and whether the
-// constant engine's stream walked it; and the dispatch packet's own.
-struct GpuDispatchWriters {
-    std::uint32_t header[16] = {}, marker[16] = {};
-    std::uint64_t packet[16] = {}, buffer[16] = {};
-    bool ce[16] = {};
-    std::uint64_t dispatch_packet = 0, dispatch_buffer = 0;
-};
-// user_reads: the user-data dwords the program reads (its translation's
-// liveness; 0xffff when not known).
-void hle_gx_dispatch_check(const GpuDispatch& regs, const GpuDispatchWriters* writers, std::uint32_t user_reads);
 void hle_gx_copy_token(std::uint64_t id);
 // YEBIS draws through its own D3D11-shaped context (0x15fbc40), whose commit
 // (0x15f9720) sets every stage's shader and resources on each draw - 392 dwords

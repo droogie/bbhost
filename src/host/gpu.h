@@ -53,9 +53,6 @@ struct GpuDispatch {
     // them when the dispatch runs (the rest stays user_data's); null for a
     // dispatch from its packet or from another caller.
     const GxStageRecords* cs_records = nullptr;
-    // The dispatch-token shadow: work out which user-data dwords the program
-    // reads (host_gpu_dispatch_user_reads), to compare only those.
-    bool want_user_reads = false;
 };
 
 // Everything a draw is decoded from, in register encodings. The PM4 path
@@ -350,26 +347,6 @@ const memory_policy::Policy& host_gpu_memory_policy();
 // translated or queued (the caller logs and continues). Queued work runs at
 // the next host_gpu_flush().
 bool host_gpu_dispatch(const GpuDispatch& d);
-// The user-data dwords (bit n: user SGPR n) the program of this thread's last
-// host_gpu_dispatch touches, when it asked (GpuDispatch::want_user_reads) and
-// its pipeline was found; 0xffff otherwise.
-std::uint32_t host_gpu_dispatch_user_reads();
-// Shadow (BBHOST_GX_NATIVE_DISPATCH=1): a dispatch token's compute records
-// (GpuDispatch::cs_records) built into user data, against the register
-// file's at the dispatch packet, over the registers its program reads
-// (read_mask, render.cpp). Plain dwords compare directly; a table, the context
-// block or the extended block by the contents its pointer reaches.
-struct CsUserCompare {
-    int result = 0;     // the builder's result (0: built)
-    bool built = false;
-    std::uint64_t dwords = 0, dwords_differ = 0, units = 0, units_differ = 0, unreadable = 0;
-    int first_bad = -1;  // the first differing plain dword
-    std::uint32_t bad_reg = 0, bad_built = 0;
-    int first_unit_ud = -1;  // the first differing table slot or block dword: its pointer's slot
-    std::uint32_t first_unit_index = 0;
-    std::uint32_t unit_reg[2] = {}, unit_built[2] = {};
-};
-void host_gpu_compare_cs_user_data(const GxStageRecords& st, const std::uint32_t* reg, std::uint32_t read_mask, CsUserCompare& out);
 // Queues one draw.
 bool host_gpu_draw(const GpuDraw& d);
 // BBHOST_RUN_COMMIT=on (host/list_resolve.h): a run's draws after its first,
