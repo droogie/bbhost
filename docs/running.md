@@ -145,7 +145,10 @@ again from them. A list `pipeline-list.bin` beside `bbhost` (or the one
 start has them too; such a list names the game's shaders, the player's own
 bundles supply them. `BBHOST_KEEP_SHADER_CACHE=1` keeps the caches anyway,
 `BBHOST_PIPELINE_MANIFEST=0` leaves the pipeline list out. The files are safe
-to delete: the next start builds them again.
+to delete: the next start builds them again. A translation cache's temporary
+(`translation-cache.bin.tmp<number>`) is what a write cut short left behind -
+the game ended from outside, a Steam stop for one, while it wrote the file -
+and the next start removes it.
 
 ## Controls
 

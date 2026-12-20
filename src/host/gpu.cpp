@@ -3406,6 +3406,18 @@ std::string translation_cache_path_for(bool bindless) {
 // This start's: its mode decided with the device, before the cache is loaded (init_locked).
 std::string translation_cache_path() { return translation_cache_path_for(g.bindless); }
 
+// The temporaries writes of either mode's translation cache cut short left behind (host/shader_cache_files.h): at the
+// start, before the load and any save.
+static void remove_translation_cache_temporaries() {
+    std::size_t count = 0;
+    std::uint64_t bytes = 0;
+    for (const bool bindless : {false, true}) count += shader_cache_files::remove_temporaries(translation_cache_path_for(bindless), bytes);
+    if (count) {
+        host_log("render: translation cache: %zu temporar%s a write cut short left behind removed (%.1f MiB)", count, count == 1 ? "y" : "ies",
+                 bytes / 1048576.0);
+    }
+}
+
 // The shader caches belong to the translator that made them. A translation is
 // keyed by the program, every option and switch it was translated with and the
 // translator's fingerprint - its sources and the cache's own key and entry
@@ -5683,6 +5695,13 @@ bool init_locked() {
     overrides_set_clock(&hle_video_flip_count);   // the exit report names a removed override's flip
     if (const char* root = hle_fs_data_root(); root && *root) hlsl_set_folders(std::string(root) + "/bbhost");
     hlsl_set_name_lookup(&shader_bundle_file_name);
+    {
+        static bool once = false;  // a second device start: the first's saves may be writing
+        if (!once) {
+            once = true;
+            remove_translation_cache_temporaries();
+        }
+    }
     translation_cache_load(translation_cache_path());
     g.ok = true;
     // The run workers (bb-run0..2) have cores of their own in the thread plan from twelve cores up; where no run is
