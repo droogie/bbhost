@@ -4786,6 +4786,7 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
                                                                                   : 0;
         static const char* const kType[5] = {"other", "CPU", "virtual", "integrated", "discrete"};
         const char* missing = nullptr;
+        std::string fams;  // the queue families, for the device's line (a copy engine's: transfer only)
         if (!host_import) missing = "no VK_EXT_external_memory_host";
         else if (dp.apiVersion < VK_API_VERSION_1_3) missing = "Vulkan below 1.3";
         if (!missing) {
@@ -4793,6 +4794,14 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             vkGetPhysicalDeviceQueueFamilyProperties(d, &nq, nullptr);
             std::vector<VkQueueFamilyProperties> qs(nq);
             vkGetPhysicalDeviceQueueFamilyProperties(d, &nq, qs.data());
+            for (std::uint32_t i = 0; i < nq; ++i) {
+                const VkQueueFlags f = qs[i].queueFlags;
+                std::string w;
+                if (f & VK_QUEUE_GRAPHICS_BIT) w += "graphics";
+                if (f & VK_QUEUE_COMPUTE_BIT) w += w.empty() ? "compute" : "+compute";
+                if (f & VK_QUEUE_TRANSFER_BIT) w += w.empty() ? "transfer" : "+transfer";
+                fams += (fams.empty() ? "" : ", ") + std::to_string(i) + " " + (w.empty() ? "other" : w) + " x" + std::to_string(qs[i].queueCount);
+            }
             missing = "no graphics+compute queue";
             for (std::uint32_t i = 0; i < nq && c.compute_family == UINT32_MAX; ++i) {
                 if ((qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && qs[i].queueCount > 0)
@@ -4814,8 +4823,9 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             }
         }
         if (say)
-            host_log("gpu: device %u: %s (%s, %llu MiB device-local)%s%s", index, dp.deviceName, kType[c.type_rank],
-                     static_cast<unsigned long long>(c.local >> 20), missing ? " - unusable: " : "", missing ? missing : "");
+            host_log("gpu: device %u: %s (%s, %llu MiB device-local)%s%s%s%s", index, dp.deviceName, kType[c.type_rank],
+                     static_cast<unsigned long long>(c.local >> 20), missing ? " - unusable: " : "", missing ? missing : "",
+                     fams.empty() ? "" : "; queue families: ", fams.c_str());
         if (missing) continue;
         if (want && *want) {
             char* end = nullptr;
