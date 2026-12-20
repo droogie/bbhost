@@ -335,50 +335,18 @@ Tally<> g_native_ineligible;
 // Dwords each guest call of a native draw writes into its context's Gnm command
 // buffer (the write pointer moving within a chunk), and calls that moved to
 // another chunk, which are not counted.
-enum NativeCall { kNcOmFlush, kNcIaFlush, kNcRsFlush, kNcBookkeeping, kNcOmCommit, kNcPostDraw, kNcBookkeepingAfter, kNativeCalls };
+enum NativeCall { kNcBookkeeping, kNcPostDraw, kNcBookkeepingAfter, kNativeCalls };
 Tally<kNativeCalls> g_native_call_dwords;
 Tally<> g_native_call_switches;
-// BBHOST_GX_NATIVE_FLUSHES=1 (checks): native draws run the method's
-// output-merger, input-assembly and rasterizer flushes as it does. By default
-// they skip the input-assembly and rasterizer flushes, and run the
-// output-merger flush only when it may run a deferred clear. Apart from those
-// clears the three only write register state against their own caches
-// (0x2abba30: primitive type, INDEX_BASE, INDEX_TYPE; 0x2ad3370: rasterizer
-// state, viewports, guard band, scissors; 0x2ad2230: blend state, blend
-// factor, depth-stencil state, stencil reference, depth bounds), and a native
-// draw renders from the GX objects instead. With neither the caches nor the CP
-// register file changed, the next packet-path draw's flushes still write
-// whatever differs.
-const bool g_native_all_flushes = [] {
-    const char* e = std::getenv("BBHOST_GX_NATIVE_FLUSHES");
-    return e && e[0] == '1';
-}();
-// Native draws that ran the output-merger flush.
-Tally<> g_native_om_flushes;
-// BBHOST_GX_NATIVE_OM: what a native draw does about the
-// output-merger commit (0x2ad2790) and flush (0x2ad2230).
-//   2 (default) neither runs. The commit emits target registers against its
-//     record of bound targets, which the renderer takes from the GX objects
-//     instead; the flush's state packets are likewise against caches the
-//     renderer does not read. What the pair was kept for is the
-//     deferred pass the flush runs when a recorded target the state no longer
-//     binds has +0x3b & 0x8b (colour) or & 8 (depth) set on its texture:
-//     0x2ab5a70 draws the target with CB_COLOR_CONTROL mode 2 (eliminate fast
-//     clear) and 0x2ab6810 with DB_RENDER_CONTROL bits 5 and 6 (stencil and
-//     depth compress disable) - the hardware's CMASK and HTILE decompression
-//     before the target is sampled, which has nothing to decompress here (the
-//     images are their own storage, and skipping the colour pass outright
-//     left frames unchanged). The guest's record then describes what
-//     the register file holds, as it did without the commit, so a packet-path
-//     draw's commit and flush still emit what differs.
-//   1 the guest's: the commit on every native draw (1.04 dwords) and the
-//     flush when om_flush_may_clear says it may run a pass (2.1 dwords a draw
-//     on average) - the state before draws became tokens, for A/B.
-//   0 the flush for passes, no commit (the 7.2 measurement).
-const int g_native_om = [] {
-    const char* e = std::getenv("BBHOST_GX_NATIVE_OM");
-    return e && e[0] ? std::atoi(e) : 2;
-}();
+// A native draw runs none of the method's output-merger, input-assembly and
+// rasterizer flushes, nor its output-merger commit: apart from the deferred
+// clears the output-merger flush may run (GX's decompress passes, which have
+// nothing to do here: the images are their own storage) they only write
+// register state against their own caches (0x2abba30: primitive type,
+// INDEX_BASE, INDEX_TYPE; 0x2ad3370: rasterizer state, viewports, guard band,
+// scissors; 0x2ad2230: blend state, blend factor, depth-stencil state, stencil
+// reference, depth bounds; 0x2ad2790: the targets), and a native draw renders
+// from the GX objects instead.
 // The GX utility passes and the once-a-flip present
 // draw as tokens.
 //
@@ -437,15 +405,6 @@ enum NativeSkip { kSkipKind, kSkipInputs, kNativeSkips };
 std::atomic<std::uint64_t> g_gs_object_draws{0};
 Tally<kNativeSkips> g_native_skipped;
 const char* const kNativeSkipName[kNativeSkips] = {"an unsupported kind", "inputs that could not be built"};
-// BBHOST_GX_NATIVE_REGS=1 (checks): decode what each guest call of a native
-// draw writes, counting SET_CONTEXT_REG writes by register and other type-3
-// packets by opcode (0xff for a packet that is not type 3).
-const bool g_native_regs = [] {
-    const char* e = std::getenv("BBHOST_GX_NATIVE_REGS");
-    return e && e[0] == '1';
-}();
-std::atomic<std::uint64_t> g_native_call_regs[kNativeCalls][0x400] = {};
-std::atomic<std::uint64_t> g_native_call_ops[kNativeCalls][0x100] = {};
 
 // BBHOST_GNM_SOURCES=1 (checks): cut each Gnm command buffer at its draw and
 // dispatch packets and add each piece's dwords to the source of the packet
@@ -2336,64 +2295,14 @@ bool native_eligible(const GxRec& r, const GxDrawRecords* records, IneligibleWhy
     return true;
 }
 
-// Whether the output-merger flush (0x2ad2230) may run a deferred clear. It
-// clears a target it recorded as bound (in the record set that bit 0 of +0x188
-// selects for colour, bit 1 for depth) that the state no longer binds, when the
-// target's texture has a clear pending: +0x3b & 0x8b for colour (then
-// 0x2ad1f80 and 0x2ab5a70), & 8 for depth (0x2ab6810). The flush checks a few
-// more of the target's fields before clearing; this errs towards running it.
-bool om_flush_may_clear(std::uint64_t om, std::uint64_t state) {
-    const std::uint32_t sets = rd32(om + 0x188);
-    const auto replaced = [](std::uint64_t recorded, std::uint64_t bound) {
-        return recorded != bound && recorded + 1 >= 2;
-    };
-    const std::uint32_t colour_targets = rd32(om + 0x146) & 0xff;
-    for (std::uint32_t i = 0; i < colour_targets; ++i) {
-        const std::uint64_t rt = rd64(om + (sets & 1) * 0x48 + 0x60 + i * 8);
-        if (!replaced(rt, rd64(state + 0x4e0 + i * 8))) continue;
-        const std::uint64_t tex = rd64(rt + 8);
-        if (tex && (rd32(tex + 0x3b) & 0x8b)) return true;
-    }
-    const std::uint64_t ds = rd64(om + ((sets >> 1) & 1) * 0x48 + 0xa0);
-    if (replaced(ds, rd64(state + 0x520))) {
-        const std::uint64_t tex = rd64(ds + 8);
-        if (tex && (rd32(tex + 0x3b) & 8)) return true;
-    }
-    return false;
-}
-
-// BBHOST_GX_NATIVE_REGS=1: count the packets a guest call wrote between two
-// write pointers in one chunk.
-void count_native_packets(NativeCall call, std::uint64_t from, std::uint64_t to) {
-    for (std::uint64_t p = from; p + 4 <= to;) {
-        const std::uint32_t h = rd32(p);
-        if ((h >> 30) != 3) {
-            g_native_call_ops[call][0xff].fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-        const std::uint32_t n = ((h >> 16) & 0x3fff) + 1;
-        const std::uint32_t op = (h >> 8) & 0xff;
-        if (op == 0x69 && n >= 2) {
-            const std::uint32_t reg = rd32(p + 4) & 0x3ff;
-            for (std::uint32_t k = 0; k + 1 < n && reg + k < 0x400; ++k) {
-                g_native_call_regs[call][reg + k].fetch_add(1, std::memory_order_relaxed);
-            }
-        } else {
-            g_native_call_ops[call][op].fetch_add(1, std::memory_order_relaxed);
-        }
-        p += 4 + 4ull * n;
-    }
-}
-
-// A draw method's work without its commit and draw packets. The three flushes are skipped (g_native_all_flushes runs them as
-// the method does) and so are the output-merger commit and flush
-// (g_native_om); the post-draw (0x2acbd50, which folds the flushes' dirty
-// bits into the flags the next commit reads) and the command-buffer
-// bookkeeping around them run as the method runs them. One token takes the
-// place of the commit, start vertex, instance count and draw packet. The
-// commit's caches then still describe what the register file holds, so the
-// next PM4-path draw emits what differs. False when the draw does not qualify
-// or no token could be written; the method then runs.
+// A draw method's work without its commit and draw packets. The three flushes
+// are skipped and so are the output-merger commit and flush; the post-draw
+// (0x2acbd50, which folds the flushes' dirty bits into the flags the next
+// commit reads) and the command-buffer bookkeeping around them run as the
+// method runs them. One token takes the place of the commit, start vertex,
+// instance count and draw packet. False when the draw does not qualify or no
+// token could be written; the method then runs (and its packets draw
+// nothing: counted).
 // BBHOST_GX_COST: how often a draw's records and inputs are what the previous
 // draw on its context built - what a per-context memo of them would save the
 // GX threads, which the game's job barrier waits for.
@@ -2451,7 +2360,6 @@ bool native_draw_call(GxRec& r) {
         t_memo_records = rh;
         t_memo_inputs = ih;
     }
-    const bool indexed = r.kind == kDrawIndexed || r.kind == kDrawIndexedInstanced || r.kind == kDrawIndexedIndirect;
     // What each guest call still writes into the Gnm stream: the command
     // buffer's write pointer (at ctx + 0x10 + 0x10) before and after it.
     const std::uint64_t write_ptr = r.ctx + 0x20;
@@ -2460,29 +2368,13 @@ bool native_draw_call(GxRec& r) {
         const std::uint64_t now = rd64(write_ptr);
         if (now >= wp && now - wp < (1u << 20)) {
             g_native_call_dwords.add((now - wp) / 4, call);
-            if (g_native_regs) count_native_packets(call, wp, now);
         } else {
             g_native_call_switches.add();
         }
         wp = now;
     };
-    if (g_native_all_flushes || (g_native_om < 2 && om_flush_may_clear(r.ctx + 0xb558, r.state))) {
-        g_native_om_flushes.add();
-        hle_call_guest(guest_fn(0x2ad2230), r.ctx + 0xb558, r.ctx, r.state);
-        written(kNcOmFlush);
-    }
-    if (g_native_all_flushes) {
-        hle_call_guest(guest_fn(0x2abba30), r.ctx + 0xb518, r.ctx, r.state, indexed ? 1 : 0);
-        written(kNcIaFlush);
-        hle_call_guest(guest_fn(0x2ad3370), r.ctx + 0xb528, r.ctx, r.state);
-        written(kNcRsFlush);
-    }
     hle_call_guest(guest_fn(0x2aaf700), r.ctx + 0x10);
     written(kNcBookkeeping);
-    if (g_native_om == 1) {
-        hle_call_guest(guest_fn(0x2ad2790), r.ctx + 0xb558, r.ctx, r.state, 0);
-        written(kNcOmCommit);
-    }
     stamp.to(kCostNativeGuest);
     if (g_gnm_sources) note_source(r.ctx + 0x10, rd64(write_ptr), rd64(r.ctx + 0x18), kSourceNative);
     std::uint64_t token_va = 0;
@@ -7272,31 +7164,9 @@ const GpuDrawInputs* hle_gx_native_token(std::uint64_t id) {
         host_log("gx-upload: calls not taken by resource type: 1D %llu, 3D %llu, buffers %llu, other %llu", static_cast<ull>(g_upload_by_type[2].load()),
                  static_cast<ull>(g_upload_by_type[4].load()), static_cast<ull>(g_upload_by_type[1].load()),
                  static_cast<ull>(g_upload_by_type[0].load() + g_upload_by_type[5].load() + g_upload_by_type[6].load() + g_upload_by_type[7].load()));
-        host_log("gx-native: dwords a native draw writes to its command buffer: output-merger flush %.2f, input-assembly flush %.2f, "
-                 "rasterizer flush %.2f, bookkeeping %.2f, output-merger commit %.2f, token 4, post-draw %.2f, bookkeeping after %.2f; "
-                 "calls that moved to another chunk %llu; native draws that ran the output-merger flush %llu",
-                 per(kNcOmFlush), per(kNcIaFlush), per(kNcRsFlush), per(kNcBookkeeping), per(kNcOmCommit), per(kNcPostDraw),
-                 per(kNcBookkeepingAfter), static_cast<ull>(g_native_call_switches.load()),
-                 static_cast<ull>(g_native_om_flushes.load()));
-        if (g_native_regs) {
-            for (const NativeCall c : {kNcOmFlush, kNcOmCommit, kNcPostDraw}) {
-                std::vector<std::pair<std::uint64_t, int>> top;
-                for (int reg = 0; reg < 0x400; ++reg) {
-                    if (const std::uint64_t n = g_native_call_regs[c][reg].load()) top.emplace_back(n, reg);
-                }
-                std::sort(top.rbegin(), top.rend());
-                std::string regs, ops;
-                for (std::size_t i = 0; i < top.size() && i < 20; ++i) {
-                    appendf(regs, " 0x%03x %llu;", top[i].second, static_cast<ull>(top[i].first));
-                }
-                for (int op = 0; op < 0x100; ++op) {
-                    if (const std::uint64_t n = g_native_call_ops[c][op].load()) appendf(ops, " 0x%02x %llu;", op, static_cast<ull>(n));
-                }
-                host_log("gx-native: %s writes over %llu tokens, context registers:%s other packets:%s",
-                         c == kNcOmFlush ? "output-merger flush" : c == kNcOmCommit ? "output-merger commit" : "post-draw",
-                         static_cast<ull>(g_native_tokens.load()), regs.c_str(), ops.c_str());
-            }
-        }
+        host_log("gx-native: dwords a native draw writes to its command buffer: bookkeeping %.2f, token 4, post-draw %.2f, bookkeeping "
+                 "after %.2f; calls that moved to another chunk %llu",
+                 per(kNcBookkeeping), per(kNcPostDraw), per(kNcBookkeepingAfter), static_cast<ull>(g_native_call_switches.load()));
     }
     if (draw_digest_on()) draw_digest_note(t_native_in, draw->objects);  // BBHOST_DRAW_DIGEST
     return &t_native_in;
