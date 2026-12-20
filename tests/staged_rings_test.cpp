@@ -132,7 +132,11 @@ void placement_cases() {
     check(decide(false, "compare", nullptr) == Placement::kStagedCompare, "=compare");
     check(decide(false, "queue", nullptr) == Placement::kStaged && staged_rings::on_queue("queue"), "=queue: staged, on its queue");
     check(decide(false, "queue-compare", nullptr) == Placement::kStagedCompare && staged_rings::on_queue("queue-compare"), "=queue-compare");
-    check(!staged_rings::on_queue(nullptr) && !staged_rings::on_queue("1") && !staged_rings::on_queue("compare"), "the graphics queue's otherwise");
+    check(staged_rings::on_queue(nullptr) && staged_rings::on_queue("") && staged_rings::on_queue("1") && staged_rings::on_queue("compare"),
+          "the copies' own queue by default");
+    check(decide(false, "graphics", nullptr) == Placement::kStaged && !staged_rings::on_queue("graphics"), "=graphics: the graphics queue's");
+    check(decide(false, "graphics-compare", nullptr) == Placement::kStagedCompare && !staged_rings::on_queue("graphics-compare"),
+          "=graphics-compare");
     check(decide(false, nullptr, "0") == Placement::kHost, "BBHOST_RINGS_IN_VRAM=0: host memory");
     check(decide(false, "1", "1") == Placement::kVramForced, "BBHOST_RINGS_IN_VRAM=1 over the new switch");
     check(decide(true, nullptr, "1") == Placement::kVramForced, "BBHOST_RINGS_IN_VRAM=1 on an integrated GPU, as before");

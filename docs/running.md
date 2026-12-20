@@ -292,8 +292,9 @@ kept out automatically on AMD cards (`[video] obs_capture` changes that), and
 OBS's Window Capture records bbhost without any hook. The buffers the CPU
 writes every frame (the constants and parameters every draw reads, the vertex
 data the game rewrites) live in video memory the CPU does not touch on a
-graphics card since v0.2.41: the CPU writes a copy in system memory, and each
-batch of the GPU's work first copies across what its draws read. Until then the
+graphics card since v0.2.41: the CPU writes a copy in system memory, and the
+card's copy engine moves what each batch of the GPU's work reads across while
+the batches before it are still drawing. Until then the
 CPU wrote them into video memory directly, and an RTX 3070 Ti Laptop GPU lost
 the device in loading screens 5 times in 1,484 that way in November (in none of
 1,870 with them in system memory, which cost it about 3% of the frame rate

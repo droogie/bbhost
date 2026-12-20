@@ -471,8 +471,8 @@ struct Gpu {
     // fg_queues[2], frame generation's async work: that one's queue when it
     // was made, else `family` (host/framegen.h).
     std::uint32_t compute_family = UINT32_MAX, fg_async_family = 0;
-    // A transfer-only queue family (UINT32_MAX: none) and, where the staged rings' copies run on it
-    // (BBHOST_RINGS_STAGED=queue: rings_xfer), its queue - used by the submitting thread under xfer_mu.
+    // A transfer-only queue family (UINT32_MAX: none) and, where the staged rings' copies run on it (rings_xfer: by
+    // default, BBHOST_RINGS_STAGED=graphics not), its queue - used by the submitting thread under xfer_mu.
     std::uint32_t xfer_family = UINT32_MAX;
     VkQueue xfer_queue = VK_NULL_HANDLE;
     std::mutex xfer_mu;
@@ -1224,9 +1224,9 @@ void staged_note_arena_read(std::uint64_t bytes);
 // With the copies on the transfer queue (rings_xfer) nothing is returned: `xfer` gets their command buffer and `wait` the
 // ring timeline's value the submission's work waits for (0 and null: no copies).
 VkCommandBuffer staged_rings_submit_locked(VkCommandBuffer* xfer = nullptr, std::uint64_t* wait = nullptr);
-// The staged rings' copies on a transfer-only queue (BBHOST_RINGS_STAGED=queue, where the device has one and timeline
-// semaphores): each submission's copies go to that queue just before it, signalling ring_timeline() with the value its
-// work waits for, so they run beside the graphics queue's work instead of in its way.
+// The staged rings' copies on a transfer-only queue (where the device has one and timeline semaphores, unless
+// BBHOST_RINGS_STAGED=graphics): each submission's copies go to that queue just before it, signalling ring_timeline()
+// with the value its work waits for, so they run beside the graphics queue's work instead of in its way.
 bool rings_xfer_wanted();
 bool rings_xfer();
 VkSemaphore ring_timeline();

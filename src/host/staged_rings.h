@@ -3,9 +3,12 @@
 // rewritten vertex data and the middleware's geometry - staged on a discrete
 // GPU (gpu.cpp staged_rings_submit_locked): each ring is device-local memory
 // nobody maps, the CPU writes a host-memory copy of it at the same offsets,
-// and each submission's first commands copy the ranges its recording wrote
-// across, before its draws, with one barrier between the copies and every
-// read. No shader reads memory the CPU maps, video memory or host memory.
+// and the ranges each submission's recording wrote are copied across before
+// its draws - on a transfer queue of their own where the device has one (its
+// copy engine, beside the graphics queue's work: the submission waits for
+// them on a timeline), else ahead of the submission's work on the graphics
+// queue with one barrier between the copies and every read. No shader reads
+// memory the CPU maps, video memory or host memory.
 //
 // Why: with the rings in video memory the CPU writes (the BAR), an RTX 3070
 // Ti Laptop GPU under Windows lost the device in 5 of 1,484 loading screens,
@@ -152,7 +155,8 @@ private:
 // Where the rings go, from the device's kind and the switches (null or empty:
 // unset). BBHOST_RINGS_STAGED=0 keeps v0.2.40's placement (video memory the
 // CPU writes, each ring while its heap's budget has room); =compare stages
-// and reads one copied span in 64 back to check it; BBHOST_RINGS_IN_VRAM, the
+// and reads one copied span in 64 back to check it (=graphics-compare on the
+// graphics queue, on_queue below); BBHOST_RINGS_IN_VRAM, the
 // older switch, keeps the placements it named: =0 host memory everywhere, =1
 // video memory the CPU writes whatever the budget says. An integrated GPU
 // keeps its direct placement: its video memory is the same RAM, which a copy
@@ -184,9 +188,12 @@ inline Placement decide(bool integrated, const char* staged_env, const char* in_
     if (says(staged_env, "compare") || (given(staged_env) && staged_env[0] == '2')) return Placement::kStagedCompare;
     return Placement::kStaged;
 }
-// Whether the copies go on a transfer-only queue of their own (where the device has one), beside the graphics queue's
-// work: BBHOST_RINGS_STAGED=queue (or queue-compare).
-inline bool on_queue(const char* staged_env) { return says(staged_env, "queue"); }
+// Whether the copies go on a transfer-only queue of their own (where the device has one and timeline semaphores), beside
+// the graphics queue's work: by default; BBHOST_RINGS_STAGED=graphics (or graphics-compare) keeps them on the graphics
+// queue, in a command buffer ahead of the submission's with one barrier after them - which cost an RTX 4070 2.4-4.3%
+// of its frame rate at 2560x1600 and an RTX 3070 Ti Laptop GPU ~3.5% at 1080p where the GPU sets the pace, for copies
+// of ~4 us: their place between the submissions, not their bytes.
+inline bool on_queue(const char* staged_env) { return !says(staged_env, "graphics"); }
 inline bool staged(Placement p) { return p == Placement::kStaged || p == Placement::kStagedCompare; }
 // The old placements' question (gpu.cpp rings_in_vram): whether a ring is offered to video memory the CPU writes.
 inline bool offered_to_bar(Placement p) { return p == Placement::kVramByBudget || p == Placement::kVramForced; }
