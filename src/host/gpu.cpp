@@ -28,6 +28,8 @@
 #include "host/import_table.h"
 #include "host/label_landing.h"
 #include "host/ring_budget.h"
+#include "host/shadow_copy_order.h"
+#include "host/staged_rings.h"
 #include "host/shader_patch.h"
 #include "host/shaders/gpu_stall.spv.h"
 #include "host/shader_bundles.h"
@@ -3193,58 +3195,68 @@ bool create_buffer_in_type(DevBuffer& b, std::uint64_t size, std::uint32_t type)
     return true;
 }
 
-// Whether the rings the CPU writes and every draw's shaders read - the
+// Where the rings the CPU writes and every draw's shaders read go - the
 // constant-buffer copies (render.cpp's scratch ring: 87% of the constant
-// buffers bound in an RTX 5090's log), the params ring, the copy-back
-// captures, the rewritten vertex data's ring and the middleware's geometry
-// copies - go in video memory the CPU can write, on a discrete GPU. In host
-// memory (as on the integrated GPU they were measured on, where it is the
-// same RAM) every shader's constant reads cross the bus.
-// On every discrete GPU by default (rings_in_vram_by_default, host/ring_budget.h),
-// NVIDIA's under Windows included, as in every release up to v0.2.39.
-// BBHOST_RINGS_IN_VRAM=0 keeps them in host memory, for the device losses this
-// placement was once taken out for: in November an RTX 3070 Ti Laptop GPU
-// under Windows (resizable BAR; two drivers) lost the device in loading
-// screens, every time in the depth-of-field mask's draw, one warp waiting on
+// buffers bound in an RTX 5090's log), the params ring, the rewritten vertex
+// data's ring and the middleware's geometry copies, with the copy-back
+// captures beside them - decided once for the device (host/staged_rings.h).
+// On a discrete GPU they are staged: in video memory nobody maps, the ranges
+// a recording wrote copied across from host memory at its submission, so no
+// shader reads memory the CPU maps (staged_rings_submit_locked); the
+// captures, only ever a copy's source, in host memory.
+// Until v0.2.41 they went in video memory the CPU writes (the BAR) while the
+// heap's budget had room. In November an RTX 3070 Ti Laptop GPU under Windows
+// (resizable BAR; two drivers) lost the device in loading screens with them
+// there, every time in the depth-of-field mask's draw, one warp waiting on
 // loads that never came back - the draw read its constants, params and
 // geometry from these buffers in video memory the CPU writes. With them in
 // host memory: 0 losses in 1,870 loading screens against 5 in 1,484 as they
 // were, same build, same tour; the cause never shown (players' RTX 2060s
 // under Windows, no resizable BAR, lost the device in the same
 // post-processing at loading screens: consistent with it, not shown either).
-// Host memory costs that laptop 3.2-3.3% of its frame rate where the GPU sets
+// Host memory cost that laptop 3.2-3.3% of its frame rate where the GPU sets
 // the pace (1080p uncapped, measured against v0.2.39 at three places; nothing
 // at 60), and an RTX 4070 without resizable BAR under Linux 5-17% uncapped at
-// 2560x1600 (Old Yharnam 17%, the Nightmare of Mensis 8%, Central Yharnam 5%).
-// Several releases since ran with them in video memory, the laptop's loading
-// screens in them with no such loss.
-// BBHOST_RINGS_IN_VRAM=1: video memory on any discrete GPU, whatever the
-// budget says (a measurement); =0: host memory everywhere. Each one goes there
-// only while the heap's budget leaves room for it (ring_fits_budget).
-bool rings_in_vram() {
-    static const bool on = [] {
-        const char* e = std::getenv("BBHOST_RINGS_IN_VRAM");
-        if (e && *e) {
-            const bool vram = e[0] == '1';
-            if (!vram)
-                host_log("gpu: the rings the CPU writes in host memory (BBHOST_RINGS_IN_VRAM=0): every shader's constant reads cross the "
-                         "bus - the placement for a GPU that stops responding in loading screens with them in video memory, a few "
-                         "percent of the frame rate where the GPU sets the pace");
-            return vram;
+// 2560x1600 (Old Yharnam 17%, the Nightmare of Mensis 8%, Central Yharnam
+// 5%): every shader's constant reads crossed the bus.
+// BBHOST_RINGS_STAGED=0: v0.2.40's placement, video memory the CPU writes for
+// each ring while the heap's budget leaves room for it (ring_fits_budget);
+// BBHOST_RINGS_IN_VRAM=1: there whatever the budget says (a measurement); =0:
+// host memory everywhere. An integrated GPU keeps its placement (its video
+// memory is the system's).
+staged_rings::Placement rings_placement() {
+    static const staged_rings::Placement placement = [] {
+        using staged_rings::Placement;
+        const Placement p = staged_rings::decide(g.integrated, std::getenv("BBHOST_RINGS_STAGED"), std::getenv("BBHOST_RINGS_IN_VRAM"));
+        switch (p) {
+        case Placement::kStaged:
+        case Placement::kStagedCompare:
+            host_log("gpu: the rings the CPU writes - the params, the constant-buffer copies, the rewritten vertex data, the "
+                     "middleware's geometry - staged: each in video memory the CPU does not map, the ranges a recording wrote copied "
+                     "across from host memory at its submission, before its draws; no shader reads memory the CPU maps%s "
+                     "(BBHOST_RINGS_STAGED=0: in video memory the CPU writes, as until v0.2.41; BBHOST_RINGS_IN_VRAM=0: in host memory)",
+                     p == Placement::kStagedCompare ? "; one copied span in 64 read back and compared (BBHOST_RINGS_STAGED=compare)" : "");
+            break;
+        case Placement::kVramByBudget:
+            host_log("gpu: the rings the CPU writes in video memory the CPU writes, each while the heap's budget leaves room for it, as "
+                     "until v0.2.41 (BBHOST_RINGS_STAGED=0)");
+            break;
+        case Placement::kVramForced:
+            host_log("gpu: the rings the CPU writes in video memory the CPU writes, the heap's budget not asked (BBHOST_RINGS_IN_VRAM=1)");
+            break;
+        case Placement::kHost:
+            host_log("gpu: the rings the CPU writes in host memory (BBHOST_RINGS_IN_VRAM=0): every shader's constant reads cross the "
+                     "bus - a few percent of the frame rate where the GPU sets the pace");
+            break;
+        case Placement::kDirect:
+            break;
         }
-#if defined(_WIN32)
-        constexpr bool kWindowsHost = true;
-#else
-        constexpr bool kWindowsHost = false;
-#endif
-        const bool vram = rings_in_vram_by_default(g.integrated);
-        if (vram && kWindowsHost && g.vendor_id == 0x10de)
-            host_log("gpu: the rings the CPU writes in video memory, by the heap's budget, as on every discrete GPU "
-                     "(BBHOST_RINGS_IN_VRAM=0: in host memory, if the GPU stops responding in loading screens)");
-        return vram;
+        return p;
     }();
-    return on;
+    return placement;
 }
+bool rings_staged() { return staged_rings::staged(rings_placement()); }
+bool rings_in_vram() { return staged_rings::offered_to_bar(rings_placement()); }
 
 namespace {
 const bool g_rings_forced = [] {
@@ -3296,9 +3308,11 @@ bool ring_fits_budget(std::uint32_t type, VkDeviceSize bytes, const char* what, 
     return false;
 }
 
+std::string staged_rings_placed();  // (below)
+
 std::string rings_placement_report() {
     const int v = g_rings_vram.load(std::memory_order_relaxed), h = g_rings_host.load(std::memory_order_relaxed);
-    if (!v && !h) return {};
+    if (!v && !h) return staged_rings_placed();
     char buf[200];
     std::snprintf(buf, sizeof(buf), "gpu: rings: %d in video memory the CPU writes (%llu MiB), %d in host memory by the heap's budget (%llu MiB)%s",
                   v, static_cast<unsigned long long>(g_rings_vram_bytes.load(std::memory_order_relaxed) >> 20), h,
@@ -3356,6 +3370,412 @@ bool create_upload_buffer(DevBuffer& b, std::uint64_t size, const char* what, Vk
     vkGetBufferMemoryRequirements(g.device, b.buffer, &req);
     note_upload_ring(b, what, find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
     return true;
+}
+
+// ---- The rings staged (host/staged_rings.h) ----
+//
+// Each staged ring is a device-local buffer the draws bind and a host buffer of
+// the same size the CPU writes (DevBuffer::map of the ring is the staging's),
+// so every writer stays as it was. What a recording wrote is noted where the
+// rings hand their ranges out (staged_note: the copies' rings' cursors, the
+// middleware's copies, the pool's splices, the params slots at the
+// submission; a draw context's into its own spans, folded here), and copied
+// across first thing in its submission - one vkCmdCopyBuffer a ring, a region
+// a contiguous run - with one barrier between the copies and every read after
+// them. Into the recording's upload commands when they are open (their last
+// barrier is that one); else a command buffer of the slot's own.
+namespace {
+struct StagedRing {
+    std::atomic<bool> on{false};
+    const char* what = nullptr;
+    VkBuffer dev = VK_NULL_HANDLE;
+    VkDeviceMemory dev_mem = VK_NULL_HANDLE;
+    DevBuffer stage;
+    std::uint64_t size = 0;
+    std::uint32_t dev_type = UINT32_MAX, stage_type = UINT32_MAX;
+    staged_rings::Spans spans;  // the open recording's (under g.mu)
+    std::uint64_t bytes = 0, regions = 0, clamped = 0;  // copied so far
+};
+StagedRing g_staged[kStagedRings];
+std::atomic<int> g_staged_made{0};
+const char* const kStagingOwner[kStagedRings] = {"params ring staging", "constant-buffer copies ring staging", "vertex copies ring staging",
+                                                 "middleware geometry copies staging"};
+// The pool arena's segments (render.cpp ListCbArena: 32 at most).
+staged_rings::Marks<64> g_arena_marks;
+std::uint64_t g_arena_bytes = 0;
+// A slot's command buffer for the copies when no upload commands are open.
+VkCommandPool g_ring_pool = VK_NULL_HANDLE;
+VkCommandBuffer g_ring_cmd[kSlots] = {};
+// The counts (under g.mu).
+std::uint64_t g_rs_subs = 0, g_rs_copied = 0, g_rs_uploads = 0, g_rs_own = 0, g_rs_regions = 0, g_rs_bytes = 0, g_rs_most = 0;
+std::uint64_t g_rs_no_cmd = 0;
+// BBHOST_RINGS_STAGED=compare: one copied span in 64 (its first 256 KiB) read back after its copy, by the slot that
+// made it, and hashed against the staging's bytes at the submission once the slot has run.
+struct RingCheck {
+    int id;
+    std::uint64_t at, bytes, hash, rb;
+    std::uint64_t serial;
+};
+std::vector<RingCheck> g_ring_checks[kSlots];
+DevBuffer g_ring_readback[kSlots];
+constexpr std::uint64_t kRingReadbackBytes = 1ull << 20, kRingCheckMost = 256ull << 10;
+std::uint64_t g_rs_spans = 0, g_rs_checked = 0, g_rs_checked_bytes = 0, g_rs_differ = 0;
+// Every draw context made (render.cpp's CtxDraw): never freed, so the submission may read any. Past kMaxCtxs (never
+// expected: a context is a drawing thread's - a run's workers, the command processor) the spans of the ones past it
+// cannot be folded, and the two rings the contexts write go across whole at every submission instead.
+constexpr int kMaxCtxs = 1024;
+std::atomic<DrawCtx*> g_ctxs[kMaxCtxs] = {};
+std::atomic<int> g_nctx{0};
+std::atomic<bool> g_ctx_overflow{false};
+
+std::uint64_t ring_hash(const void* p, std::uint64_t n) {
+    const auto* b = static_cast<const std::uint8_t*>(p);
+    std::uint64_t h = 0xcbf29ce484222325ull ^ n;
+    std::uint64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        std::uint64_t w;
+        std::memcpy(&w, b + i, 8);
+        h = (h ^ w) * 0x100000001b3ull;
+        h ^= h >> 31;
+    }
+    for (; i < n; ++i) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h ^ (h >> 29);
+}
+
+// Host memory the CPU writes and a copy reads: host-cached first (the CPU's writes are cache writes, no write-combining
+// to drain), in a heap that is not video memory; any host-visible type last (a device whose memory is all one).
+std::uint32_t staging_type(std::uint32_t bits) {
+    constexpr VkMemoryPropertyFlags kVis = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkMemoryPropertyFlags want[4] = {kVis | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, kVis, kVis | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, kVis};
+    for (int pass = 0; pass < 4; ++pass) {
+        for (std::uint32_t i = 0; i < g.mem_props.memoryTypeCount; ++i) {
+            if (!(bits & (1u << i))) continue;
+            const VkMemoryType& t = g.mem_props.memoryTypes[i];
+            const bool host_heap = !(g.mem_props.memoryHeaps[t.heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT);
+            if (pass < 2 && !host_heap) continue;
+            if ((t.propertyFlags & want[pass]) == want[pass]) return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+// Video memory the CPU does not map: a device-local type that is not host-visible, else any device-local one (a device
+// whose memory is all one, such as a CPU's Vulkan).
+std::uint32_t device_only_type(std::uint32_t bits) {
+    for (std::uint32_t i = 0; i < g.mem_props.memoryTypeCount; ++i) {
+        const VkMemoryPropertyFlags f = g.mem_props.memoryTypes[i].propertyFlags;
+        if ((bits & (1u << i)) && (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) return i;
+    }
+    return find_memory_type(bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+}
+
+// A buffer of `size` bytes, `usage`, in memory type `type` chosen from its requirements by `pick`; mapped when `map`.
+bool make_ring_buffer(DevBuffer& b, std::uint64_t size, VkBufferUsageFlags usage, std::uint32_t (*pick)(std::uint32_t), bool map,
+                      const char* owner, std::uint32_t& type) {
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = size;
+    bci.usage = usage;
+    if (vkCreateBuffer(g.device, &bci, nullptr, &b.buffer) != VK_SUCCESS) {
+        b.buffer = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(g.device, b.buffer, &req);
+    type = pick(req.memoryTypeBits);
+    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.pNext = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ? &flags : nullptr;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = type;
+    VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (type != UINT32_MAX) {
+        MemOwner own_mem(owner);
+        r = vkAllocateMemory(g.device, &mai, nullptr, &b.memory);
+    }
+    if (r != VK_SUCCESS) {
+        vkDestroyBuffer(g.device, b.buffer, nullptr);
+        b = DevBuffer{};
+        return false;
+    }
+    vkBindBufferMemory(g.device, b.buffer, b.memory, 0);
+    if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) {
+        VkBufferDeviceAddressInfo bai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        bai.buffer = b.buffer;
+        b.address = vkGetBufferDeviceAddress(g.device, &bai);
+    }
+    b.size = size;
+    if (map && vkMapMemory(g.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.map) != VK_SUCCESS) {
+        vkDestroyBuffer(g.device, b.buffer, nullptr);
+        vkFreeMemory(g.device, b.memory, nullptr);
+        b = DevBuffer{};
+        return false;
+    }
+    return true;
+}
+
+// The slot's own command buffer for the copies, begun; null when it cannot be made.
+VkCommandBuffer ring_cmd_begin_locked() {
+    if (!g_ring_pool) {
+        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pci.queueFamilyIndex = g.family;
+        if (vkCreateCommandPool(g.device, &pci, nullptr, &g_ring_pool) != VK_SUCCESS) {
+            g_ring_pool = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+    }
+    VkCommandBuffer& cmd = g_ring_cmd[g.slot];
+    if (!cmd) {
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = g_ring_pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(g.device, &cai, &cmd) != VK_SUCCESS) {
+            cmd = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+    }
+    // (The slot's last submission has retired: the command buffer is free to record again.)
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return VK_NULL_HANDLE;
+    gpu_checkpoint_cmd(cmd, kGpuMarkSubmission, g.flushes * 4 + 3);
+    busy_upload_begin_locked(g.slots[g.slot], cmd);  // the busy meter's span starts with the copies
+    return cmd;
+}
+}  // namespace
+
+DrawCtx* draw_ctx_make() {
+    DrawCtx* const c = new DrawCtx;
+    const int k = g_nctx.fetch_add(1, std::memory_order_acq_rel);
+    if (k < kMaxCtxs) {
+        g_ctxs[k].store(c, std::memory_order_release);
+    } else if (!g_ctx_overflow.exchange(true, std::memory_order_acq_rel)) {
+        host_log("gpu: more than %d draw contexts: the staged constant-buffer and vertex copies' rings go across whole at every "
+                 "submission from now on", kMaxCtxs);
+    }
+    return c;
+}
+
+bool staged_ring_on(int id) { return id >= 0 && id < kStagedRings && g_staged[id].on.load(std::memory_order_relaxed); }
+
+bool create_staged_ring(int id, DevBuffer& out, std::uint64_t size, VkBufferUsageFlags usage, const char* what, const char* owner) {
+    if (id < 0 || id >= kStagedRings || !rings_staged() || g_staged[id].on.load(std::memory_order_relaxed)) return false;
+    StagedRing& r = g_staged[id];
+    DevBuffer dev, st;
+    std::uint32_t dev_type = UINT32_MAX, st_type = UINT32_MAX;
+    if (!make_ring_buffer(dev, size, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, device_only_type, false, owner,
+                          dev_type)) {
+        host_log("gpu: %s: no device-local memory for it staged - placed as before", what);
+        return false;
+    }
+    if (!make_ring_buffer(st, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging_type, true, kStagingOwner[id], st_type)) {
+        vkDestroyBuffer(g.device, dev.buffer, nullptr);
+        vkFreeMemory(g.device, dev.memory, nullptr);
+        host_log("gpu: %s: no host memory for its staging - placed as before", what);
+        return false;
+    }
+    r.what = what;
+    r.dev = dev.buffer;
+    r.dev_mem = dev.memory;
+    r.stage = st;
+    r.size = size;
+    r.dev_type = dev_type;
+    r.stage_type = st_type;
+    out = dev;
+    out.map = st.map;  // the CPU writes the staging; the draws bind the device-local buffer
+    r.on.store(true, std::memory_order_release);
+    g_staged_made.fetch_add(1, std::memory_order_relaxed);
+    note_upload_ring(dev, what, dev_type);
+    host_log("gpu: %s staged: the CPU writes its copy in %s, the ranges a recording wrote go across at its submission", what,
+             memory_type_words(st_type).c_str());
+    return true;
+}
+
+void staged_note(int id, std::uint64_t at, std::uint64_t bytes, bool exact) {
+    StagedRing& r = g_staged[id];
+    if (!r.on.load(std::memory_order_relaxed)) return;
+    r.spans.add(at, bytes, exact);
+}
+
+void staged_note_arena(std::uint64_t base, std::uint64_t seg_bytes, std::uint32_t seg, std::uint64_t lap, std::uint64_t end) {
+    if (!g_staged[kStagedCb].on.load(std::memory_order_relaxed)) return;
+    const staged_rings::Span s = g_arena_marks.advance(seg, lap, std::min(end, seg_bytes));
+    if (!s.bytes) return;
+    g_arena_bytes += s.bytes;
+    g_staged[kStagedCb].spans.add(base + static_cast<std::uint64_t>(seg) * seg_bytes + s.at, s.bytes, s.exact);
+}
+
+VkCommandBuffer staged_rings_submit_locked() {
+    if (!g_staged_made.load(std::memory_order_relaxed)) return VK_NULL_HANDLE;
+    ++g_rs_subs;
+    // The params blocks this recording took (its slot's region, from its start), the draw contexts' spans.
+    StagedRing& pr = g_staged[kStagedParams];
+    if (pr.on.load(std::memory_order_relaxed) && g.queued)
+        pr.spans.add(static_cast<std::uint64_t>(g.slot) * kMaxQueued * kStageSlots * kParamsStride, static_cast<std::uint64_t>(g.queued) * kParamsStride);
+    if (g_ctx_overflow.load(std::memory_order_acquire)) {
+        for (const int id : {static_cast<int>(kStagedCb), static_cast<int>(kStagedSnap)}) {
+            if (g_staged[id].on.load(std::memory_order_relaxed)) g_staged[id].spans.add(0, g_staged[id].size);
+        }
+    }
+    const int nctx = std::min(g_nctx.load(std::memory_order_acquire), kMaxCtxs);
+    for (int k = 0; k < nctx; ++k) {
+        DrawCtx* const c = g_ctxs[k].load(std::memory_order_acquire);
+        if (!c) continue;
+        if (c->flushes == g.flushes) {
+            g_staged[kStagedCb].spans.append(c->cb_spans);
+            g_staged[kStagedSnap].spans.append(c->snap_spans);
+        } else {
+            c->cb_spans.clear();
+            c->snap_spans.clear();
+        }
+    }
+    bool any = false;
+    for (const StagedRing& r : g_staged) any = any || !r.spans.empty();
+    if (!any) return VK_NULL_HANDLE;
+    VkCommandBuffer cmd = shadow_upload_open_locked();
+    const bool joined = cmd != VK_NULL_HANDLE;
+    bool own = false;
+    if (!cmd) {
+        cmd = ring_cmd_begin_locked();
+        own = cmd != VK_NULL_HANDLE;
+    }
+    if (!cmd) cmd = shadow_upload_cmd_locked();  // (no command buffer of their own: the uploads', begun for them)
+    if (!cmd) {
+        // Nothing to record into: the device is gone (submit_locked drops the recording).
+        ++g_rs_no_cmd;
+        for (StagedRing& r : g_staged) r.spans.clear();
+        return VK_NULL_HANDLE;
+    }
+    const bool compare = rings_placement() == staged_rings::Placement::kStagedCompare;
+    std::vector<RingCheck>& checks = g_ring_checks[g.slot];
+    checks.clear();
+    std::uint64_t rb_used = 0, bytes = 0;
+    static std::vector<VkBufferCopy> regions;
+    for (int id = 0; id < kStagedRings; ++id) {
+        StagedRing& r = g_staged[id];
+        if (r.spans.empty()) continue;
+        regions.clear();
+        r.spans.take([&](const staged_rings::Span& sp) {
+            std::uint64_t at = sp.at, n = sp.bytes;
+            if (at >= r.size) return;
+            if (at + n > r.size) {
+                n = r.size - at;
+                ++r.clamped;
+            }
+            regions.push_back(VkBufferCopy{at, at, n});
+            bytes += n;
+            if (compare && (g_rs_spans++ & 63) == 0) {
+                const std::uint64_t c = std::min(n, kRingCheckMost);
+                if (rb_used + c <= kRingReadbackBytes &&
+                    (g_ring_readback[g.slot].buffer || create_dev_buffer(g_ring_readback[g.slot], kRingReadbackBytes, true, true))) {
+                    checks.push_back(RingCheck{id, at, c, ring_hash(static_cast<const std::uint8_t*>(r.stage.map) + at, c), rb_used, g.flushes});
+                    rb_used += c;
+                }
+            }
+        });
+        if (regions.empty()) continue;
+        vkCmdCopyBuffer(cmd, r.stage.buffer, r.dev, static_cast<std::uint32_t>(regions.size()), regions.data());
+        for (const VkBufferCopy& c : regions) r.bytes += c.size;
+        r.regions += regions.size();
+        g_rs_regions += regions.size();
+    }
+    if (!checks.empty()) {
+        // The read-backs after the copies they check.
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        for (const RingCheck& c : checks) {
+            const VkBufferCopy region{c.at, c.rb, c.bytes};
+            vkCmdCopyBuffer(cmd, g_staged[c.id].dev, g_ring_readback[g.slot].buffer, 1, &region);
+        }
+    }
+    ++g_rs_copied;
+    g_rs_bytes += bytes;
+    g_rs_most = std::max(g_rs_most, bytes);
+    if (joined) ++g_rs_uploads;
+    if (!own) return VK_NULL_HANDLE;  // the uploads' last barrier orders them before every read (shadow_end_uploads_locked)
+    ++g_rs_own;
+    // Every read after them - vertex input, any stage's loads of a binding, a copy - sees what they wrote.
+    const VkMemoryBarrier mb = shadow_copy_order::end_barrier();
+    vkCmdPipelineBarrier(cmd, shadow_copy_order::kEndSrc, shadow_copy_order::kEndDst, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    vkEndCommandBuffer(cmd);
+    return cmd;
+}
+
+void staged_rings_retired_locked(int slot) {
+    if (slot < 0 || slot >= kSlots) return;
+    std::vector<RingCheck>& checks = g_ring_checks[slot];
+    if (checks.empty()) return;
+    const auto* rb = static_cast<const std::uint8_t*>(g_ring_readback[slot].map);
+    for (const RingCheck& c : checks) {
+        if (!rb) break;
+        ++g_rs_checked;
+        g_rs_checked_bytes += c.bytes;
+        if (ring_hash(rb + c.rb, c.bytes) == c.hash) continue;
+        if (g_rs_differ++ < 8)
+            host_log("gpu: staged rings (BBHOST_RINGS_STAGED=compare): %s [%llu, +%llu) read back after its copy differs from its staging at "
+                     "submission %llu",
+                     g_staged[c.id].what, static_cast<unsigned long long>(c.at), static_cast<unsigned long long>(c.bytes),
+                     static_cast<unsigned long long>(c.serial));
+    }
+    checks.clear();
+}
+
+std::string staged_rings_placed() {
+    const int n = g_staged_made.load(std::memory_order_relaxed);
+    if (!n) return {};
+    std::uint64_t mib = 0;
+    for (const StagedRing& r : g_staged) mib += r.on.load(std::memory_order_relaxed) ? r.size >> 20 : 0;
+    char b[200];
+    std::snprintf(b, sizeof(b), "gpu: rings: %d staged (%llu MiB in video memory the CPU does not map, as much host memory the CPU writes)", n,
+                  static_cast<unsigned long long>(mib));
+    return b;
+}
+
+std::string staged_rings_report() {
+    if (!g_staged_made.load(std::memory_order_relaxed)) return {};
+    using ull = unsigned long long;
+    const std::uint64_t flips = std::max<std::uint64_t>(1, hle_video_flip_count());
+    char b[900];
+    std::snprintf(b, sizeof(b),
+                  "gpu: staged rings: %llu MiB copied across in %llu of %llu submissions (%.1f KiB a flip, %.1f KiB and %.2f regions a "
+                  "submission that copied, the most %llu KiB), %llu with the uploads' commands, %llu in their own; params %llu MiB, "
+                  "constant-buffer copies %llu MiB (the pool's arena %llu), vertex copies %llu MiB, middleware %llu KiB; spans past "
+                  "their ring %llu; no command buffer %llu",
+                  static_cast<ull>(g_rs_bytes >> 20), static_cast<ull>(g_rs_copied), static_cast<ull>(g_rs_subs),
+                  static_cast<double>(g_rs_bytes) / 1024.0 / static_cast<double>(flips),
+                  g_rs_copied ? static_cast<double>(g_rs_bytes) / 1024.0 / static_cast<double>(g_rs_copied) : 0.0,
+                  g_rs_copied ? static_cast<double>(g_rs_regions) / static_cast<double>(g_rs_copied) : 0.0, static_cast<ull>(g_rs_most >> 10),
+                  static_cast<ull>(g_rs_uploads), static_cast<ull>(g_rs_own), static_cast<ull>(g_staged[kStagedParams].bytes >> 20),
+                  static_cast<ull>(g_staged[kStagedCb].bytes >> 20), static_cast<ull>(g_arena_bytes >> 20),
+                  static_cast<ull>(g_staged[kStagedSnap].bytes >> 20), static_cast<ull>(g_staged[kStagedMw].bytes >> 10),
+                  static_cast<ull>(g_staged[0].clamped + g_staged[1].clamped + g_staged[2].clamped + g_staged[3].clamped),
+                  static_cast<ull>(g_rs_no_cmd));
+    std::string out = b;
+    if (rings_placement() == staged_rings::Placement::kStagedCompare) {
+        std::snprintf(b, sizeof(b), "; compare: %llu spans read back (%llu MiB), %llu differing", static_cast<ull>(g_rs_checked),
+                      static_cast<ull>(g_rs_checked_bytes >> 20), static_cast<ull>(g_rs_differ));
+        out += b;
+    }
+    return out;
+}
+
+const char* staged_ring_owner(VkBuffer b) {
+    static const char* const kDev[kStagedRings] = {"the params ring (staged: device-local)", "the constant-buffer copies' ring (staged: device-local)",
+                                                   "the vertex copies' ring (staged: device-local)",
+                                                   "the middleware's geometry copies (staged: device-local)"};
+    static const char* const kStage[kStagedRings] = {"the params ring's host staging", "the constant-buffer copies' ring's host staging",
+                                                     "the vertex copies' ring's host staging", "the middleware's geometry copies' host staging"};
+    if (!b) return nullptr;
+    for (int id = 0; id < kStagedRings; ++id) {
+        if (!g_staged[id].on.load(std::memory_order_relaxed)) continue;
+        if (g_staged[id].dev == b) return kDev[id];
+        if (g_staged[id].stage.buffer == b) return kStage[id];
+    }
+    return nullptr;
 }
 
 // ---- What a device-loss report says of a buffer's memory ----
@@ -5677,57 +6097,71 @@ bool init_locked() {
     // segments a region past them for the pool's secondary command buffers.
     g.ubo_list_base = kMaxQueued * kStageSlots * static_cast<std::uint32_t>(g.slot_count);
     g.ubo_list_blocks = gxvk_lists::segments() ? kListParamsBlocks : 0;
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bci.size = static_cast<VkDeviceSize>(kParamsStride) * (g.ubo_list_base + g.ubo_list_blocks);
-    bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-    vkCreateBuffer(g.device, &bci, nullptr, &g.ubo);
-    VkMemoryRequirements req{};
-    vkGetBufferMemoryRequirements(g.device, g.ubo, &req);
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mai.allocationSize = req.size;
-    // Host-cached where there is such a type: the draws write two params
-    // blocks each, and in write-combined memory the next locked instruction
-    // waited for them to drain (BBHOST_PARAMS_WC=1 keeps write-combined).
-    static const bool params_wc = [] {
-        const char* e = std::getenv("BBHOST_PARAMS_WC");
-        return e && e[0] == '1';
-    }();
-    mai.memoryTypeIndex = params_wc ? UINT32_MAX
-                                    : find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                                                                               VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-    if (mai.memoryTypeIndex == UINT32_MAX) {
-        mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    }
-    // A discrete GPU's shaders read every draw's params block: in its video
-    // memory rather than across the bus, where it has some the CPU can write
-    // (rings_in_vram); host memory if that is full.
-    bool params_allocated = false;
-    if (rings_in_vram()) {
-        const std::uint32_t vram = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        std::string note;
-        if (vram != UINT32_MAX && ring_fits_budget(vram, req.size, "the params ring", &note)) {
-            const std::uint32_t host_type = mai.memoryTypeIndex;
-            mai.memoryTypeIndex = vram;
-            MemOwner own_mem("params ring");
-            params_allocated = vkAllocateMemory(g.device, &mai, nullptr, &g.ubo_mem) == VK_SUCCESS;
-            if (!params_allocated) mai.memoryTypeIndex = host_type;
-            note_ring_placed(params_allocated, req.size);
-            if (params_allocated) host_log("gpu: the params ring in video memory the CPU writes (%s before it)", note.c_str());
+    const VkDeviceSize params_bytes = static_cast<VkDeviceSize>(kParamsStride) * (g.ubo_list_base + g.ubo_list_blocks);
+    // Staged (rings_staged): device-local, the CPU's blocks copied across at each submission.
+    bool params_staged = false;
+    if (rings_staged()) {
+        DevBuffer pb;
+        if (create_staged_ring(kStagedParams, pb, params_bytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "the params ring", "params ring")) {
+            g.ubo = pb.buffer;
+            g.ubo_mem = pb.memory;
+            g.ubo_map = pb.map;
+            params_staged = true;
         }
     }
-    host_log("gpu: params ring in memory type %u (flags 0x%x)", mai.memoryTypeIndex,
-             mai.memoryTypeIndex < g.mem_props.memoryTypeCount ? g.mem_props.memoryTypes[mai.memoryTypeIndex].propertyFlags : 0u);
-    if (!params_allocated) {
-        MemOwner own_mem("params ring");
-        params_allocated = vkAllocateMemory(g.device, &mai, nullptr, &g.ubo_mem) == VK_SUCCESS;
+    if (!params_staged) {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = params_bytes;
+        bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+        vkCreateBuffer(g.device, &bci, nullptr, &g.ubo);
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(g.device, g.ubo, &req);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        // Host-cached where there is such a type: the draws write two params
+        // blocks each, and in write-combined memory the next locked instruction
+        // waited for them to drain (BBHOST_PARAMS_WC=1 keeps write-combined).
+        static const bool params_wc = [] {
+            const char* e = std::getenv("BBHOST_PARAMS_WC");
+            return e && e[0] == '1';
+        }();
+        mai.memoryTypeIndex = params_wc ? UINT32_MAX
+                                        : find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                                                                   VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (mai.memoryTypeIndex == UINT32_MAX) {
+            mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        }
+        // A discrete GPU's shaders read every draw's params block: in its video
+        // memory rather than across the bus, where it has some the CPU can write
+        // (rings_in_vram); host memory if that is full.
+        bool params_allocated = false;
+        if (rings_in_vram()) {
+            const std::uint32_t vram = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            std::string note;
+            if (vram != UINT32_MAX && ring_fits_budget(vram, req.size, "the params ring", &note)) {
+                const std::uint32_t host_type = mai.memoryTypeIndex;
+                mai.memoryTypeIndex = vram;
+                MemOwner own_mem("params ring");
+                params_allocated = vkAllocateMemory(g.device, &mai, nullptr, &g.ubo_mem) == VK_SUCCESS;
+                if (!params_allocated) mai.memoryTypeIndex = host_type;
+                note_ring_placed(params_allocated, req.size);
+                if (params_allocated) host_log("gpu: the params ring in video memory the CPU writes (%s before it)", note.c_str());
+            }
+        }
+        host_log("gpu: params ring in memory type %u (flags 0x%x)", mai.memoryTypeIndex,
+                 mai.memoryTypeIndex < g.mem_props.memoryTypeCount ? g.mem_props.memoryTypes[mai.memoryTypeIndex].propertyFlags : 0u);
+        if (!params_allocated) {
+            MemOwner own_mem("params ring");
+            params_allocated = vkAllocateMemory(g.device, &mai, nullptr, &g.ubo_mem) == VK_SUCCESS;
+        }
+        if (!params_allocated) {
+            host_log("gpu: params buffer allocation failed");
+            return false;
+        }
+        vkBindBufferMemory(g.device, g.ubo, g.ubo_mem, 0);
+        vkMapMemory(g.device, g.ubo_mem, 0, VK_WHOLE_SIZE, 0, &g.ubo_map);
     }
-    if (!params_allocated) {
-        host_log("gpu: params buffer allocation failed");
-        return false;
-    }
-    vkBindBufferMemory(g.device, g.ubo, g.ubo_mem, 0);
-    vkMapMemory(g.device, g.ubo_mem, 0, VK_WHOLE_SIZE, 0, &g.ubo_map);
     g_params_desc = {g.ubo, 0, sizeof(gcn::StageParams)};
     if (!create_dummy_resources()) {
         host_log("gpu: dummy resources failed");
@@ -7572,7 +8006,7 @@ void gpu_checkpoint_cmd(VkCommandBuffer cmd, unsigned kind, std::uint64_t index)
 // A kGpuMarkSubmission mark's words: the submission and where in it.
 std::string submission_mark(std::uint64_t which) {
     static const char* const kWhere[4] = {"its vertex and index uploads (after its wait for their sparse binds)",
-                                          "its recording's start", "its recording's end", "?"};
+                                          "its recording's start", "its recording's end", "its staged rings' copies"};
     return "submission " + std::to_string(which >> 2) + ", " + kWhere[which & 3];
 }
 
@@ -8592,6 +9026,7 @@ void retire_slot_locked(int k) {
         sl.present_target = 0;
     }
     vkResetFences(g.device, 1, &sl.fence);
+    staged_rings_retired_locked(k);  // BBHOST_RINGS_STAGED=compare: its read-backs
     indirect_stats_retired_locked(sl.serial);
     indirect_clamp_retired_locked(sl.serial);
     particle_args_retired_locked(sl.serial);
@@ -10401,8 +10836,11 @@ void submit_locked() {
     g.recording = false;
     g_open_recording.store(0, std::memory_order_release);
     g_submit_ending = true;  // until the next command buffer is current: nothing records (begin_recording_locked)
-    // The vertex and index copies this recording's draws read go first.
-    const VkCommandBuffer cmds[2] = {shadow_end_uploads_locked(), g.cmd_};
+    // The rings' copies (staged_rings_submit_locked: into the uploads when they are open, else in a command buffer of
+    // their own) and the vertex and index copies this recording's draws read go first.
+    const VkCommandBuffer rings_cmd = staged_rings_submit_locked();
+    const VkCommandBuffer uploads = shadow_end_uploads_locked();
+    const VkCommandBuffer cmds[2] = {uploads ? uploads : rings_cmd, g.cmd_};
     const VkSemaphore bind_sem = shadow_bind_sparse_locked();
     const VkPipelineStageFlags bind_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -15007,6 +15445,7 @@ BufferMemory buffer_memory_for_report(VkBuffer b, bool offset_known, std::uint64
     else if (g.sink.buffer == b || g.sink_l2.buffer == b) own = "the page tables' sink page";
     else if (g.marker_buf.buffer == b) own = "the progress markers' buffer";
     else if (g.oob.buffer == b) own = "the out-of-bounds counters (BBHOST_OOB_COUNT)";
+    else if (const char* staged = staged_ring_owner(b)) own = staged;
     else if (g.ubo == b) own = "the params ring";
     else if (g.dummy_ssbo == b) own = "the stand-in storage buffer";
     for (const auto& [hi, l2] : g.l2) {
@@ -15789,6 +16228,7 @@ void host_gpu_report() {
              static_cast<unsigned long long>(g.gfx_pipelines.load()), static_cast<unsigned long long>(g.dummy_images.load()),
              static_cast<unsigned long long>(g.gpu_us.load() / 1000));
     if (const std::string busy = busy_exit_report(); !busy.empty()) host_log("%s", busy.c_str());
+    if (const std::string rs = staged_rings_report(); !rs.empty()) host_log("%s", rs.c_str());
     if (g.draw_failures.load()) {
         std::string line;
         for (int k = 0; k < kFailCount; ++k) {

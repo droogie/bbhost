@@ -14,6 +14,7 @@
 #include "host/cache_rw.h"
 #include "host/gxvk_homes.h"
 #include "host/gxvk_lists.h"
+#include "host/staged_rings.h"
 #include "host/stream_ops.h"
 
 #include <vulkan/vulkan.h>
@@ -1191,6 +1192,34 @@ void note_import_memory(std::uint32_t type, int how) noexcept;
 // (gxvk_homes_vk.cpp homes_block_make). False: no such type or no room.
 bool create_buffer_in_type(DevBuffer& b, std::uint64_t size, std::uint32_t type);
 bool rings_in_vram();
+// The rings the CPU writes and the shaders read, staged (host/staged_rings.h): each ring device-local memory nobody
+// maps, written by the CPU in a host-memory copy at the same offsets, the ranges a recording wrote copied across at its
+// submission before its draws. On a discrete GPU unless BBHOST_RINGS_STAGED=0 or BBHOST_RINGS_IN_VRAM is given.
+bool rings_staged();
+staged_rings::Placement rings_placement();
+enum StagedRingId : int { kStagedParams, kStagedCb, kStagedSnap, kStagedMw, kStagedRings };
+// Ring `id` made staged, `size` bytes: `out` its device-local buffer (`usage` and transfer usage) with `out.map` the host
+// staging the CPU writes. False, `out` untouched, when there is no device-local memory for it or no staging: the caller
+// places it as before. `what` names it in the log and in a device-loss report; `owner` tags its memory.
+bool create_staged_ring(int id, DevBuffer& out, std::uint64_t size, VkBufferUsageFlags usage, const char* what, const char* owner);
+// Whether ring `id` is staged (made so).
+bool staged_ring_on(int id);
+// [at, at + bytes) of ring `id` written for the open recording: copied across at its submission (nothing unless the
+// ring is staged). The command processor's, under g.mu; a draw context's writes go into its own spans instead.
+// `exact`: never joined to a span below it across a gap (staged_rings.h Span).
+void staged_note(int id, std::uint64_t at, std::uint64_t bytes, bool exact = false);
+// The pool arena's: a spliced commit read segment `seg` of the arena (at `base` in the constant-buffer copies' ring,
+// `seg_bytes` a segment) at lap `lap` up to `end` in it - what of that lap has not gone across yet goes with the open
+// recording (staged_rings.h Marks). Under g.mu.
+void staged_note_arena(std::uint64_t base, std::uint64_t seg_bytes, std::uint32_t seg, std::uint64_t lap, std::uint64_t end);
+// submit_locked, the recording ended: its rings' copies recorded - into its upload commands when they are open, whose
+// last barrier then serves them (null returned), else into a command buffer of the slot's own, returned, to run first.
+VkCommandBuffer staged_rings_submit_locked();
+// A slot retired: compare mode's read-backs checked (BBHOST_RINGS_STAGED=compare).
+void staged_rings_retired_locked(int slot);
+std::string staged_rings_report();
+// Whether ring `id` was staged, in a few words for a device-loss report's memory line (null: not one of them).
+const char* staged_ring_owner(VkBuffer b);
 // Whether a ring of `bytes` may go in memory type `type` (video memory the CPU
 // writes) by its heap's budget (host/ring_budget.h); logs and counts it as left
 // in host memory when not. `note` gets the heap's numbers for the caller's log.
@@ -1390,6 +1419,9 @@ std::string twins_report();
 // The buffer shadow's command buffer for this recording's uploads, run before
 // the recording's own work (buffer_shadow.cpp upload_cmd_locked).
 VkCommandBuffer shadow_upload_cmd_locked();
+// The recording's upload commands when they are open (begun by a copy into the mirrors, a twin's or a home's fill),
+// else null: staged_rings_submit_locked's copies join them.
+VkCommandBuffer shadow_upload_open_locked();
 // A PS4 tiled texture level untiled on the GPU into linear elements
 // (gpu_untile.cpp, shaders/untile.comp), recorded into the current command
 // buffer outside a render pass. `mode` 0 linear, 1 1D tiled thin, 2 2D tiled
@@ -1455,6 +1487,9 @@ struct DrawCtx {
     std::uint64_t gx_next = 0, gx_end = 0;     // the GX ring's chunk: addresses
     VkDeviceSize cb_next = 0, cb_end = 0;      // the constant-buffer copies' ring's chunk: offsets
     VkDeviceSize snap_next = 0, snap_end = 0;  // the vertex copies' ring's chunk
+    // Staged rings (host/staged_rings.h): what this context's draws wrote of the two rings in the recording, folded into
+    // the rings' own at its submission (staged_rings_submit_locked) - written by the context's thread alone.
+    staged_rings::Spans cb_spans, snap_spans;
     // The constant-buffer snapshots this context made in the recording: a
     // buffer snapshotted again binds its copy (resolve_stage_buffers' memo).
     struct CbMemo {
@@ -1472,6 +1507,9 @@ struct DrawCtx {
         snap_next = snap_end = 0;
     }
 };
+// A thread's context, made once and kept (never freed: the submission reads
+// every context's spans, whichever thread made it).
+DrawCtx* draw_ctx_make();
 // The context draw_impl allocates through (null outside one, and with the
 // switch off).
 extern thread_local constinit DrawCtx* t_draw_ctx;
@@ -1597,6 +1635,7 @@ struct ListNotes {
     std::uint32_t nsegs = 0;
     std::uint32_t seg[6] = {};        // the list arena's segments its constant-buffer (and S5: vertex) copies went into
     std::uint64_t seg_lap[6] = {};
+    std::uint64_t seg_end[6] = {};    // how far into each its copies (and the earlier ones it binds) reach (staged rings)
     std::uint32_t ngx = 0;
     std::uint32_t gx_seg[2] = {};     // the GX tables ring's pool-arena segments its tables went into (host/gx_tables_ring.h)
     std::uint64_t gx_lap[2] = {};
@@ -1646,6 +1685,22 @@ struct ListNotes {
             vbytes_len[nvbytes] = len;
             vbytes_hash[nvbytes++] = hash;
         }
+    }
+    // A copy in the list arena's segment `s` (lap `lap`) reaching `end` in it bound: the segment noted, its end kept.
+    void note_seg(std::uint32_t s, std::uint64_t lap, std::uint64_t end) {
+        for (std::uint32_t k = 0; k < nsegs; ++k) {
+            if (seg[k] == s && seg_lap[k] == lap) {
+                if (end > seg_end[k]) seg_end[k] = end;
+                return;
+            }
+        }
+        if (nsegs == 6) {
+            full = true;
+            return;
+        }
+        seg[nsegs] = s;
+        seg_lap[nsegs] = lap;
+        seg_end[nsegs++] = end;
     }
     void note_gx(std::uint32_t s, std::uint64_t lap) {
         for (std::uint32_t k = 0; k < ngx; ++k) {

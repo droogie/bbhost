@@ -21,12 +21,13 @@
 // drawn from its snapshot as before and never fills the buffer, while the
 // full-screen triangles every frame draws are copied at their second frame.
 //
-// The buffer is memory the CPU writes and the GPU only reads: video memory
-// on an integrated GPU or where the rings go there (rings_in_vram) while its
-// heap's budget leaves room, host memory otherwise - no GPU write into host
-// memory, no transfer: the per-draw snapshot (and, with its ring in host
-// memory, the staging copy of it into video memory) these records took
-// before is made once.
+// The buffer is memory the CPU writes and the GPU only reads: on a discrete
+// GPU staged (rings_staged: device-local, a copy going across with the
+// recording that made it); video memory on an integrated GPU, or where the
+// rings go in video memory the CPU writes (rings_in_vram) while its heap's
+// budget leaves room, host memory otherwise - the per-draw snapshot (and,
+// with its ring in host memory, the staging copy of it into video memory)
+// these records took before is made once.
 #include "hle/modules.h"
 #include "host/gpu_internal.h"
 #include "log.h"
@@ -66,6 +67,21 @@ std::uint32_t slot_of(const Key& k, std::uint32_t bytes) {
 }
 
 bool make_buffer_locked() {
+    // Staged (rings_staged): device-local, each copy going across with the recording that made it.
+    if (rings_staged()) {
+        DevBuffer mb;
+        if (create_staged_ring(kStagedMw, mb, kBytes,
+                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                               "the middleware's geometry copies", "middleware geometry copies")) {
+            g_memory = mb.memory;
+            g_map = static_cast<std::uint8_t*>(mb.map);
+            g_buffer.store(mb.buffer, std::memory_order_release);
+            host_log("render: the middleware's known geometry is copied once by its contents into a %llu MiB buffer staged into video "
+                     "memory (stage 7)",
+                     static_cast<unsigned long long>(kBytes >> 20));
+            return true;
+        }
+    }
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = kBytes;
     bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -164,6 +180,7 @@ bool make_locked(std::uint64_t va, std::uint32_t bytes, Located& out) {
     while (g_slots[s].h1.load(std::memory_order_relaxed)) s = (s + 1) & (kSlots - 1);
     const std::uint32_t at = static_cast<std::uint32_t>(g_used);
     std::memcpy(g_map + at, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), bytes);
+    staged_note(kStagedMw, at, bytes);  // (staged: across with this recording, before any draw reads it)
     g_used += need;
     ++g_slots_used;
     g_slots[s].h2 = key.h2;

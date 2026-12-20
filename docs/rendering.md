@@ -662,6 +662,7 @@ path at all:
 | Pipeline drains | native: barrier tokens from GX's calls |
 | Labels and fences the game waits on | emulated: recorded by the command processor, written by the host once their submission has run (GPU fills on Windows for now) |
 | Shaders | decompiled (lifted) to SPIR-V; a few refused programs translated (see below) |
+| The rings the CPU writes every draw (params, constant-buffer copies, rewritten vertex data, the middleware's geometry) | on a graphics card in video memory the CPU does not map, the ranges a submission's recording wrote copied across from host memory before its draws, one barrier after them (`BBHOST_RINGS_STAGED`; `=0` the CPU writes video memory directly, as until v0.2.41); an integrated GPU's in its own memory |
 | Resource identity | GX's, YEBIS's and Scaleform's textures by their objects and generations; vertex and index copies told by GX's Map calls; memory no call tells of (YEBIS's buffers, the engine's own rings) by address, with write tracking |
 
 ## Shader lifting
@@ -1467,8 +1468,9 @@ the GX call, handed out again only behind an end-of-pipe label after the
 draw's work. `BBHOST_GXVK_LISTS_VERTEX=1` has the pool copy them as it
 commits, into its list arena in the constant-buffer copies' ring (32 MiB of
 the ring's 64 then, the ring made with vertex and index usage), only where
-that ring is in video memory the CPU writes or on an integrated GPU (in a
-discrete card's host memory the GPU would read the copies across the bus). A
+that ring is in video memory (staged, or the CPU writing it there) or on an
+integrated GPU (in a discrete card's host memory the GPU would read the copies
+across the bus). A
 draw's records share its copies - a copy reaches back to the 256-byte line
 below its record and on a stride past it, where the heap holds that much - so
 a stream's elements read one copy laid out as guest memory, with the binding,

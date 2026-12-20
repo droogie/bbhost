@@ -2206,11 +2206,13 @@ bool shadow_stage_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
 // effects flickering whenever the GPU was behind, on an RTX 2060 as on the
 // 8060S, as the constants did before they were copied as recorded (render.cpp,
 // BBHOST_CB_SNAPSHOT). The bytes the draw reads are copied here on the CPU as
-// it records, into a ring the GPU reads (in video memory the CPU writes when
-// there is some: an integrated GPU's, or a discrete one's BAR), and staged
-// into device memory from there when the ring is in host memory. Memory a GPU
-// write is still to land on is left alone (gpu_writes_pending_locked): its
-// draws read it in the GPU's order. BBHOST_VERTEX_SNAPSHOT=0: as before.
+// it records, into a ring the GPU reads: on a discrete GPU staged (rings_staged:
+// device-local, the recording's copies going across at its submission), on an
+// integrated GPU its video memory; with the old placements video memory the
+// CPU writes where it has room, else host memory, from which each copy is
+// staged into device memory for its draw. Memory a GPU write is still to land
+// on is left alone (gpu_writes_pending_locked): its draws read it in the GPU's
+// order. BBHOST_VERTEX_SNAPSHOT=0: as before.
 namespace {
 const bool g_snapshot_on = [] {
     const char* e = std::getenv("BBHOST_VERTEX_SNAPSHOT");
@@ -2235,6 +2237,22 @@ std::atomic<std::uint64_t> g_snapshots{0}, g_snapshot_bytes{0}, g_snapshot_stage
 bool snap_copy_locked(std::uint64_t va, std::uint64_t bytes, Located& loc);  // below
 
 bool snap_ring_make() {
+    // Staged (rings_staged): device-local, what a recording copied in going across at its submission - its draws, the
+    // pool's among them, read video memory and nothing is staged per draw.
+    if (rings_staged()) {
+        DevBuffer sb;
+        if (create_staged_ring(kStagedSnap, sb, kSnapRing, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                               "the rewritten vertex data's ring", "vertex copies ring")) {
+            g_snap.buffer = sb.buffer;
+            g_snap.memory = sb.memory;
+            g_snap.map = static_cast<std::uint8_t*>(sb.map);
+            g_snap.device_local = true;
+            host_log("buffer shadow: vertex data the game rewrites is copied as its draws record, into a %llu MiB ring staged into "
+                     "video memory (BBHOST_VERTEX_SNAPSHOT=0: read as the GPU reaches it)",
+                     static_cast<unsigned long long>(kSnapRing >> 20));
+            return true;
+        }
+    }
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = kSnapRing;
     bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
@@ -2471,10 +2489,13 @@ bool snap_take_locked(std::uint64_t bytes, VkDeviceSize& at) {
             if (list_resolve::draw_ctx_compare()) list_resolve::check_chunk(2, g.flushes, at, at + n, 0, kSnapRing);
         }
         c->snap_next = at + bytes;
+        c->snap_spans.add(at, bytes);  // (staged rings: folded at the submission)
         list_resolve::count(list_resolve::kCtxSnapBytes, bytes);
         return true;
     }
-    return snap_ring_take_locked(bytes, at);
+    if (!snap_ring_take_locked(bytes, at)) return false;
+    staged_note(kStagedSnap, at, bytes);
+    return true;
 }
 
 bool snap_copy_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
@@ -2917,6 +2938,7 @@ void verify_batch_locked() {
 }  // namespace
 
 VkCommandBuffer shadow_upload_cmd_locked() { return upload_cmd_locked(); }
+VkCommandBuffer shadow_upload_open_locked() { return g_upload_slot == g.slot ? g_upload_cmd[g.slot] : VK_NULL_HANDLE; }
 
 // The copies this recording made, ended; submit_locked runs them first.
 VkCommandBuffer shadow_end_uploads_locked() {

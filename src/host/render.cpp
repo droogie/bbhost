@@ -7467,28 +7467,57 @@ VkBuffer quad_indices_locked(std::uint32_t key, std::uint64_t quads) {
     if (quads * uv > kQuadIndicesMax) return VK_NULL_HANDLE;
     std::uint64_t n = lists.empty() ? (1ull << 16) / uv : lists.back().quads * 2;
     while (n < quads) n *= 2;
+    // With the rings staged (rings_staged) a discrete GPU's lists lie in video memory the CPU does not map, their
+    // indices copied in by this recording's uploads, which run before its draws - made in order then (a run part's or a
+    // pool commit's draw stops here and is drawn in order).
+    const bool staged = rings_staged();
+    if (staged && run_part_stop(kRunStopMirror)) return VK_NULL_HANDLE;
     QuadIndices q;
     q.quads = n;
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = n * ui * sizeof(std::uint32_t);
-    bci.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    bci.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | (staged ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0);
     if (vkCreateBuffer(g.device, &bci, nullptr, &q.buffer) != VK_SUCCESS) return VK_NULL_HANDLE;
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(g.device, q.buffer, &req);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     mai.allocationSize = req.size;
-    mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    mai.memoryTypeIndex = staged ? find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                                 : find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (mai.memoryTypeIndex == UINT32_MAX)
         mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    // (A device-local type the CPU does not map where there is one: find_memory_type takes the first device-local.)
+    if (staged) {
+        for (std::uint32_t i = 0; i < g.mem_props.memoryTypeCount; ++i) {
+            const VkMemoryPropertyFlags f = g.mem_props.memoryTypes[i].propertyFlags;
+            if ((req.memoryTypeBits & (1u << i)) && (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+                mai.memoryTypeIndex = i;
+                break;
+            }
+        }
+    }
+    const bool mapped = (g.mem_props.memoryTypes[mai.memoryTypeIndex < g.mem_props.memoryTypeCount ? mai.memoryTypeIndex : 0].propertyFlags &
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+                        !staged;
     MemOwner own_mem("particle quad indices");
     void* map = nullptr;
+    DevBuffer sb;
+    VkDeviceSize so = 0;
+    VkCommandBuffer up = VK_NULL_HANDLE;
+    if (!mapped) {
+        begin_recording_locked();
+        up = shadow_upload_cmd_locked();
+    }
     if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &q.memory) != VK_SUCCESS ||
-        vkBindBufferMemory(g.device, q.buffer, q.memory, 0) != VK_SUCCESS || vkMapMemory(g.device, q.memory, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS) {
+        vkBindBufferMemory(g.device, q.buffer, q.memory, 0) != VK_SUCCESS ||
+        (mapped ? vkMapMemory(g.device, q.memory, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS
+                : !up || !acquire_staging_locked(sb, bci.size, so))) {
         if (q.memory) vkFreeMemory(g.device, q.memory, nullptr);
         vkDestroyBuffer(g.device, q.buffer, nullptr);
         return VK_NULL_HANDLE;
     }
+    if (!mapped) map = sb.map;
     auto* idx = static_cast<std::uint32_t*>(map);
     for (std::uint64_t j = 0; j < n; ++j) {
         const std::uint32_t v = static_cast<std::uint32_t>(uv * j);
@@ -7499,7 +7528,13 @@ VkBuffer quad_indices_locked(std::uint32_t key, std::uint64_t quads) {
             *out++ = v + i + 2 - i % 2;
         }
     }
-    vkUnmapMemory(g.device, q.memory);
+    if (mapped) {
+        vkUnmapMemory(g.device, q.memory);
+    } else {
+        // Into video memory with this recording's uploads (their last barrier orders it before the draws' index reads).
+        const VkBufferCopy region{so, 0, bci.size};
+        vkCmdCopyBuffer(up, sb.buffer, q.buffer, 1, &region);
+    }
     lists.push_back(q);
     host_log("render: the particles' index list for %s holds %llu of them (%llu KiB)",
              !key ? "quads"
@@ -18843,19 +18878,12 @@ inline void list_cb_used(std::uint32_t seg, std::uint64_t flip) {
 // the splice. False when it was taken again since. (No lock: the copy is of
 // this flip's call, so its segment was used within the flip and no take finds
 // it old.)
-bool list_cb_keep(std::uint32_t seg, std::uint64_t lap, ListNotes& notes) {
+// `end`: where the copy ends in the arena (staged rings: the splice takes the segment across that far).
+bool list_cb_keep(std::uint32_t seg, std::uint64_t lap, std::uint64_t end, ListNotes& notes) {
     ListCbArena& a = g_list_arena;
     if (a.lap[seg].load(std::memory_order_acquire) != lap) return false;
     list_cb_used(seg, hle_video_flip_count());
-    for (std::uint32_t k = 0; k < notes.nsegs; ++k) {
-        if (notes.seg[k] == seg && notes.seg_lap[k] == lap) return true;
-    }
-    if (notes.nsegs == 6) {
-        notes.full = true;
-        return true;
-    }
-    notes.seg[notes.nsegs] = seg;
-    notes.seg_lap[notes.nsegs++] = lap;
+    notes.note_seg(seg, lap, end - static_cast<std::uint64_t>(seg) * ListCbArena::kSegment);
     return true;
 }
 
@@ -18877,16 +18905,7 @@ bool list_cb_take(VkDeviceSize bytes, VkDeviceSize& at, ListNotes& notes) {
         return false;
     }
     at = static_cast<VkDeviceSize>(c.seg) * ListCbArena::kSegment + off;
-    bool noted = false;
-    for (std::uint32_t k = 0; k < notes.nsegs; ++k) noted |= notes.seg[k] == c.seg && notes.seg_lap[k] == c.lap;
-    if (!noted) {
-        if (notes.nsegs == 6) {
-            notes.full = true;
-        } else {
-            notes.seg[notes.nsegs] = c.seg;
-            notes.seg_lap[notes.nsegs++] = c.lap;
-        }
-    }
+    notes.note_seg(c.seg, c.lap, off + bytes);
     return true;
 }
 
@@ -19453,8 +19472,16 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     // (S5: the pool binds its vertex copies in it, with vertex and index usage then)
                     const bool vertex = g_lists_vertex && gxvk_lists::segments();
                     bool in_vram = false;
-                    create_upload_buffer(scratch, kScratch, "the constant-buffer copies' ring",
-                                         vertex ? VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT : 0, &in_vram);
+                    const VkBufferUsageFlags vertex_usage = vertex ? VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT : 0;
+                    // Staged (rings_staged): device-local, what a recording copied in going across at its submission.
+                    if (rings_staged() &&
+                        create_staged_ring(kStagedCb, scratch, kScratch,
+                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | vertex_usage,
+                                           "the constant-buffer copies' ring", "constant-buffer copies ring")) {
+                        in_vram = true;
+                    } else {
+                        create_upload_buffer(scratch, kScratch, "the constant-buffer copies' ring", vertex_usage, &in_vram);
+                    }
                     static_assert(kScratch == kCbRingBytes, "the run batching binds the ring by its size");
                     g_cb_ring = scratch.buffer;
                     g_cb_ring_made = scratch.map != nullptr;  // (stage 1d.1 takes the heap's answers only once there is a ring to copy into)
@@ -19468,6 +19495,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         if (vertex) {
                             host_log("gxvk-lists: the pool's copies of vertex records from GX's upload heap %s",
                                      !g_list_arena.vtx_ok ? "not made: the constant-buffer copies' ring is in host memory - their draws are drawn in order"
+                                     : in_vram && staged_ring_on(kStagedCb) ? "in the constant-buffer copies' ring's last 32 MiB, staged into video memory"
                                      : in_vram ? "in the constant-buffer copies' ring's last 32 MiB, in video memory the CPU writes"
                                                : "in the constant-buffer copies' ring's last 32 MiB, in an integrated GPU's memory");
                         }
@@ -19577,7 +19605,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                             list_cb_memo::shares(am, copy_from, bytes, copy_bytes, ln.call_flip,
                                                  [](std::uint32_t seg) { return g_list_arena.lap[seg].load(std::memory_order_acquire); });
                         if (share == list_cb_memo::Share::kChanged) bump(g_list_arena.changed);
-                        if (share == list_cb_memo::Share::kYes && list_cb_keep(am.seg, am.lap, ln)) {
+                        if (share == list_cb_memo::Share::kYes && list_cb_keep(am.seg, am.lap, am.at + am.bytes, ln)) {
                             at = am.at;
                             bump(g_list_arena.shared);  // (into the commit's sink: one locked add per draw no more)
                         } else {
@@ -19671,9 +19699,11 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                             if (list_resolve::draw_ctx_compare()) list_resolve::check_chunk(1, g.flushes, at, at + n, 0, kScratch);
                         }
                         c->cb_next = at + copy_bytes;
+                        c->cb_spans.add(at, copy_bytes);  // (staged rings: folded at the submission)
                         list_resolve::count(list_resolve::kCtxCbBytes, copy_bytes);
                     } else {
                         at = take(copy_bytes);
+                        staged_note(kStagedCb, at, copy_bytes);
                     }
                     std::memcpy(static_cast<std::uint8_t*>(scratch.map) + at,
                                 reinterpret_cast<const void*>(static_cast<std::uintptr_t>(copy_from)), copy_bytes);
@@ -26698,9 +26728,9 @@ static bool draw_impl(const GpuDraw& d) {
         DrawCtx* prev = nullptr;
         CtxDraw(bool b, bool census) : on(b) {
             if (!on) return;
-            static thread_local DrawCtx ctx;
+            static thread_local DrawCtx* const ctx = draw_ctx_make();  // (kept: the submission folds its spans)
             prev = t_draw_ctx;
-            t_draw_ctx = &ctx;
+            t_draw_ctx = ctx;
             if (census) list_resolve::count(list_resolve::kCtxDraws);
         }
         ~CtxDraw() {
@@ -30606,6 +30636,7 @@ static bool draw_impl(const GpuDraw& d) {
         const VkBuffer ib = quad_indices_locked(key, units);
         if (!ib) {
             if (!g.profile_passes) profile_end_locked();
+            if (run_part_stopped()) return false;  // (a run part's or a pool commit's draw: its list made in order)
             draw_failed(kFailIndexBuffer);
             return false;
         }
@@ -32738,6 +32769,8 @@ bool host_gpu_splice(std::uint64_t id) {
         std::atomic<std::uint64_t>& ms = g_list_arena.max_serial[n.seg[k]];
         std::uint64_t cur = ms.load(std::memory_order_relaxed);
         while (cur < g.flushes && !ms.compare_exchange_weak(cur, g.flushes, std::memory_order_acq_rel)) {}
+        // Staged rings: what of the segment's lap this draw reads and has not gone across goes with this recording.
+        staged_note_arena(g_list_arena.base, ListCbArena::kSegment, n.seg[k], n.seg_lap[k], n.seg_end[k]);
     }
     // What a run's join adds where the draws share it.
     for (std::uint32_t k = 0; k < n.nsampled; ++k) g_hazards.sampled.insert(n.sampled[k]);
@@ -33143,6 +33176,8 @@ struct Segment {
     std::vector<Set> sets;
     std::vector<std::uint32_t> homes;
     std::vector<std::pair<std::uint32_t, std::uint64_t>> cb_segs, pr_segs;  // the list arena's and the params region's segments, laps
+    std::vector<std::uint64_t> cb_ends;  // how far into each of cb_segs the members' copies reach (staged rings)
+    std::uint32_t pr_first = 0, pr_n = 0;  // its params blocks in the pool's region (staged rings)
     std::vector<std::pair<std::uint32_t, std::uint64_t>> gx_segs;           // the GX ring's pool arena's (host/gx_tables_ring.h)
     struct Pipe {
         GfxPipeline* p;
@@ -33391,8 +33426,11 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     std::uint32_t nparams = 0;
     for (std::uint32_t k = 0; k < n; ++k) nparams += all[r.id[m0 + k] & (kListCommits - 1)].notes.params.n;
     sg.pr_segs.clear();
+    sg.pr_n = 0;
     std::uint32_t first = 0;
     if (nparams && !list_params_take(nparams, first, sg)) return drop(kSnParams);
+    sg.pr_first = first;
+    sg.pr_n = nparams;
     std::uint32_t at = first;
     auto* const ubo = static_cast<std::uint8_t*>(g.ubo_map);
     for (std::uint32_t k = 0; k < n; ++k) {
@@ -33460,6 +33498,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     sg.sets.clear();
     sg.homes.clear();
     sg.cb_segs.clear();
+    sg.cb_ends.clear();
     sg.gx_segs.clear();
     sg.pipes.clear();
     sg.vs_other.clear();
@@ -33500,8 +33539,16 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         }
         for (std::uint32_t i = 0; i < ln.nsegs; ++i) {
             bool noted = false;
-            for (const auto& [s2, l2] : sg.cb_segs) noted |= s2 == ln.seg[i] && l2 == ln.seg_lap[i];
-            if (!noted) sg.cb_segs.emplace_back(ln.seg[i], ln.seg_lap[i]);
+            for (std::size_t j = 0; j < sg.cb_segs.size(); ++j) {
+                if (sg.cb_segs[j].first == ln.seg[i] && sg.cb_segs[j].second == ln.seg_lap[i]) {
+                    noted = true;
+                    sg.cb_ends[j] = std::max(sg.cb_ends[j], ln.seg_end[i]);
+                }
+            }
+            if (!noted) {
+                sg.cb_segs.emplace_back(ln.seg[i], ln.seg_lap[i]);
+                sg.cb_ends.push_back(ln.seg_end[i]);
+            }
         }
         for (std::uint32_t i = 0; i < ln.ngx; ++i) {
             bool noted = false;
@@ -33838,16 +33885,23 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
             pass_restart_locked(segments_mixed() ? kPassMixed : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
         recorder_splice_segment(sg.cmd);
     }
-    for (const auto& [s2, lap] : sg.cb_segs) {
+    for (std::size_t j = 0; j < sg.cb_segs.size(); ++j) {
+        const auto& [s2, lap] = sg.cb_segs[j];
         std::atomic<std::uint64_t>& ms = g_list_arena.max_serial[s2];
         std::uint64_t cur = ms.load(std::memory_order_relaxed);
         while (cur < g.flushes && !ms.compare_exchange_weak(cur, g.flushes, std::memory_order_acq_rel)) {}
+        // Staged rings: what of the segment's lap the members read and has not gone across goes with this recording.
+        staged_note_arena(g_list_arena.base, ListCbArena::kSegment, s2, lap, sg.cb_ends[j]);
     }
     for (const auto& [s2, lap] : sg.pr_segs) {
         std::atomic<std::uint64_t>& ms = g_list_params.max_serial[s2];
         std::uint64_t cur = ms.load(std::memory_order_relaxed);
         while (cur < g.flushes && !ms.compare_exchange_weak(cur, g.flushes, std::memory_order_acq_rel)) {}
     }
+    // ...and its members' params blocks in the pool's region.
+    if (sg.pr_n)
+        staged_note(kStagedParams, static_cast<std::uint64_t>(g.ubo_list_base + sg.pr_first) * kParamsStride,
+                    static_cast<std::uint64_t>(sg.pr_n) * kParamsStride);
     // What the members' joins add where the draws share it.
     for (const std::uint64_t b : sg.sampled) g_hazards.sampled.insert(b);
     for (const Segment::Pipe& p : sg.pipes) {

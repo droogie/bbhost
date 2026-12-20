@@ -1130,6 +1130,11 @@ if(UNIX)
   add_executable(ring_budget_test tests/ring_budget_test.cpp)
   target_include_directories(ring_budget_test PRIVATE src)
   add_test(NAME ring_budget_test COMMAND ring_budget_test)
+  # The staged rings' bookkeeping: what a recording's copies take across, against a model of the GPU, with mutants
+  # (host/staged_rings.h).
+  add_executable(staged_rings_test tests/staged_rings_test.cpp)
+  target_include_directories(staged_rings_test PRIVATE src)
+  add_test(NAME staged_rings_test COMMAND staged_rings_test)
   # The flip keeper replayed against recorded flip timelines (hle/flip_pacing.h).
   # Stage 4b.3a(i): the copy-back captures and their pieces' laps, without the game (tests/cb_capture_test.cpp).
   add_executable(cb_capture_test tests/cb_capture_test.cpp)

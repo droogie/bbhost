@@ -1,8 +1,8 @@
 // The rings the CPU writes and the GPU reads every draw go in video memory the
 // CPU can write only while that heap's budget leaves room (host/ring_budget.h):
 // on a GPU without resizable BAR the window is 256 MiB that every program
-// shares, and all three rings in it ran it over its budget. And they are
-// offered to it only on a discrete GPU other than NVIDIA's under Windows.
+// shares, and all three rings in it ran it over its budget. (Where the rings
+// are placed so at all: host/staged_rings.h, tests/staged_rings_test.cpp.)
 #include "host/ring_budget.h"
 
 #include <cstdint>
@@ -46,21 +46,10 @@ void test_ring_budget() {
     CHECK(ring_budget_fits(16384 * M, false, 0, 0, 64 * M).fits);
 }
 
-void test_rings_default() {
-    // Every discrete GPU, NVIDIA's under Windows included: video memory, by the
-    // heap's budget (the placement of every release up to v0.2.39; host memory
-    // cost an RTX 3070 Ti Laptop GPU 3.2-3.3% of its frame rate where the GPU
-    // sets the pace, BBHOST_RINGS_IN_VRAM=0 keeps it). An integrated GPU: host
-    // memory, its video memory being the same RAM.
-    CHECK(rings_in_vram_by_default(false));
-    CHECK(!rings_in_vram_by_default(true));
-}
-
 }  // namespace
 
 int main() {
     test_ring_budget();
-    test_rings_default();
     if (g_fail) {
         std::printf("ring_budget_test: %d failed\n", g_fail);
         return 1;
