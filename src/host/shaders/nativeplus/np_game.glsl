@@ -38,6 +38,7 @@ const uint NP_W_TONEMAPPER = 7u;   // gamut + 4 Vanilla+ or 16 PsychoV (+ blend 
 const uint NP_W_HUE = 8u;          // PsychoV's Hue Correction 0..1, bits + 1
 const uint NP_W_GRADE = 9u;        // Color Grade Strength 0..1, bits + 1 (0: the game's)
 const uint NP_W_GAME_LOOK = 10u;   // 1: the game's own SDR look (preset Off, Compare SDR)
+const uint NP_W_BOOST = 11u;       // Vanilla+'s Highlight Boost 1..3, bits + 1
 
 uint np_setting(uint word) {
     NpSettingsRef s = NpSettingsRef(uvec2(NP_SETTINGS_LO, NP_SETTINGS_HI));

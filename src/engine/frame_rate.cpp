@@ -240,6 +240,12 @@ constexpr Constant kConstants[] = {
     {0x2434883, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
     {0x24348b8, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
     {0x25df519, 0x3c888889, 0x3c088889},  // 0.0166667 -> 0.00833333
+    {0x4b349e4, 0x3d23d70a, 0x3ca3d70a},  // 0.04 -> 0.02
+    {0x4b349e8, 0x3d23d70a, 0x3ca3d70a},  // 0.04 -> 0.02
+    {0x4b349f0, 0x3d23d70a, 0x3ca3d70a},  // 0.04 -> 0.02
+    {0x4b349f4, 0x3d23d70a, 0x3ca3d70a},  // 0.04 -> 0.02
+    {0x4b349fc, 0x3cf5c28f, 0x3c75c28f},  // 0.03 -> 0.015
+    {0x4b34a00, 0x3cf5c28f, 0x3c75c28f},  // 0.03 -> 0.015
     {0x4befdcc, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
     {0x4c9f358, 0x41f00000, 0x42700000},  // 30 -> 60
     {0x4cad65c, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
@@ -300,6 +306,21 @@ constexpr Rated kRated[] = {
     // 0x4d2979c's value (0x25d6af0, kDtLoads), so it is the one the eye
     // adaptation and afterimage decays read; half a frame, at the rate's value.
     {0x25df519, Kind::Amount, false},
+    // Character creation's model preview (ChrMake_BG's update, sub_1f07870,
+    // also the Dream mirror's: engine/change_appearance.h): each frame the
+    // right stick is held (its axis past a threshold, 0x1ee4ef0) it turns the
+    // model by a step from this table - three per view at 0x4b349e0 (the zoom,
+    // the turn about one axis, about the other), the row the view's (+0xae8) -
+    // so at 60 the model turned twice as fast as at 30, at 120 four times. The
+    // lea at 0x1f079ef is the table's one reader. The zoom column (+0) keeps
+    // the game's value: L2/R2 are read through the button bindings
+    // (0x1391c60, 0x1ee5230), and scaled to the frame its pace went wrong.
+    {0x4b349e4, Kind::Amount, true},
+    {0x4b349e8, Kind::Amount, true},
+    {0x4b349f0, Kind::Amount, true},
+    {0x4b349f4, Kind::Amount, true},
+    {0x4b349fc, Kind::Amount, true},
+    {0x4b34a00, Kind::Amount, true},
     // A tenth of the change over 0x192c3ff's 10-frame interval, a frame: it
     // and the interval (kCounts) go together, 1/20 and 20 at 60, 1/30 and 30
     // at 90, 1/40 and 40 at 120.
@@ -2321,9 +2342,11 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
         perf_meter_limiter(waited_ns, static_cast<std::uint64_t>(clock.spun_us) * 1000, cap_fps);
         fg_pace_note(waited_t1, waited_ns, g_fast_target ? 0.0f : fg_cap_target());
         steady_pace_note(waited_t1, waited_ns, g_fast_target ? 0.0f : fg_cap_target());
-        // The rests take a waiting limiter for room in the frame; the steady pace's wait is not (engine/steady_pace.h).
-        const std::uint64_t rest_ns = g_steady.pace.holding() ? 0 : waited_ns;  // the run commit's and the draw pool's
-        gxvk_lists::frame_paced(rest_ns, cap_fps, loading_screen_up());  // the draw pool's duty (host/gxvk_lists.h resting)
+        // The rests take a waiting limiter for room in the frame; the steady pace's wait is not (engine/steady_pace.h),
+        // nor - to the draw pool's duty under its rule 1 - is its held rate a cap that holds the frame.
+        const bool paced = g_steady.pace.holding();
+        const std::uint64_t rest_ns = paced ? 0 : waited_ns;  // the run commit's and the draw pool's
+        gxvk_lists::frame_paced(rest_ns, cap_fps, loading_screen_up(), paced);  // the draw pool's duty (host/gxvk_lists.h resting)
         // The recorder's rest at a cap (host/recorder_rest.h) - under a held pace too (engine/steady_pace.h says why).
         static const bool steady_recorder_rest = [] {
             const char* e = std::getenv("BBHOST_STEADY_RECORDER_REST");
@@ -2332,6 +2355,7 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
         host_gpu_recorder_paced(steady_recorder_rest ? waited_ns : rest_ns, cap_fps, loading_screen_up());
         g_fast_target = false;
         host_fps_frame_start();  // the FPS counter: the frame starts as the limiter lets it go (host/window.h)
+        hle_gnm_tl_main_frame();  // BBHOST_FLIP_TIMELINE=2: when each frame began (hle/gnm.cpp)
         if (converted) each_frame(f);
         if (g_frames.fetch_add(1, std::memory_order_relaxed) == 0) {
             host_log("frame source: SprjFlipper::Update is ours (0x%llx, %s); the guest's no longer runs",

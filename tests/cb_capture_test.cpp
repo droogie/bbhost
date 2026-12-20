@@ -6,7 +6,8 @@
 // out, unmapped sources skipped, a piece not written again while a token holds
 // it or while the submission that read it runs, a piece held by a token never
 // walked taken back (its late release then does nothing, its handle no longer
-// live), a segment per GX thread. Runs with BBHOST_GXVK_HOMES=1.
+// live), a segment per GX thread and none past the ring's 8. Runs with
+// BBHOST_GXVK_HOMES=1.
 #include "host/cb_capture.cpp"
 
 #include <cstdio>
@@ -216,6 +217,34 @@ int main() {
         CHECK(mine != kNone && theirs != kNone);
         CHECK((mine & 0xffff) / kPieces != (theirs & 0xffff) / kPieces);
         release(mine);
+    }
+
+    // The game's 7 resolving threads and a spare take a segment each (a 32 MiB ring); a thread past them captures
+    // nothing, and its copy-backs go as today, counted.
+    {
+        CHECK(kSegments == 8 && kRingBytes == (32ull << 20));
+        int taken = 0, refused = 0;
+        const std::uint64_t skipped = g_skips[kSkipNoSegment].load();
+        for (std::uint32_t k = 0; k < kSegments; ++k) {
+            std::thread t([&] {
+                Batch b(2, 64, static_cast<std::uint8_t>(20 + k));
+                const std::uint32_t p = b.capture_now(6000 + k);
+                if (p == kNone) {
+                    ++refused;
+                    CHECK(b.at[0] == kNone && b.at[1] == kNone);
+                    return;
+                }
+                ++taken;
+                CHECK(b.same(0) && b.same(1));
+                CHECK((p & 0xffff) / kPieces < kSegments);
+                release(p);
+            });
+            t.join();
+        }
+        // (This thread's segment and one other thread's above, then the rest.)
+        CHECK(taken == static_cast<int>(kSegments) - 2);
+        CHECK(refused == 2);
+        CHECK(g_skips[kSkipNoSegment].load() == skipped + 4);  // (two copies each)
     }
 
     if (g_failed) {

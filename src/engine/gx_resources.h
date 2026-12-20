@@ -27,6 +27,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 struct ElfImage;
 
@@ -53,6 +54,10 @@ struct GxResourceInfo {
     // The submissions made when it was created (hle_gnm_submitted_total): a
     // host image something wrote in a later one is this resource's.
     std::uint64_t created_submit = 0;
+    // S7.4: a Scaleform plane's view - an id of its own (stage 2's entries by id) for its T# as Texture::Initialize
+    // wrote it (the words' hash): one T#, one id, never reused for other words.
+    std::uint32_t view_id = 0;
+    std::uint64_t view_words = 0;
 };
 // A guest address as Binary Ninja shows it (the preferred slide).
 std::uint64_t gx_guest_to_bn(std::uint64_t va);
@@ -67,6 +72,11 @@ void gx_resources_install_late(ElfImage* image);
 std::uint64_t gx_resources_create_failures();
 // The live resource whose memory covers [va, va + bytes), if any.
 bool gx_resource_at(std::uint64_t va, std::size_t bytes, GxResourceInfo* out);
+// S7.4: the view id of the Scaleform plane whose memory starts at `memory` when `words` (its 8-dword T#) are the ones
+// it was registered with; 0 otherwise (a wrapped plane, another T#, none).
+std::uint32_t gx_scaleform_view_id(std::uint64_t memory, const std::uint32_t* words);
+std::uint32_t gx_scaleform_view_id_locked(std::uint64_t memory, std::uint64_t words_hash);  // (the memo's miss)
+std::string gx_scaleform_view_report();  // what gx_scaleform_view_id answered, by why
 // Whether live GX buffers (type 1) cover every byte of [va, va + bytes): the
 // CPU writes such memory through GX's Map or a creation with data, which the
 // buffer shadow's mirrors are told of (host_gpu_shadow_gx_write).
@@ -125,6 +135,8 @@ struct GxTextureExtent {
     std::uint64_t gen = 0;
 };
 bool gx_texture_extent(std::uint64_t memory, GxTextureExtent* out);
+// gx_texture_extent for Scaleform's targets, remembered on the calling thread while the registry's shape stands.
+bool gx_scaleform_target_extent(std::uint64_t memory, GxTextureExtent* out);
 // The bytes of [va, va + bytes) that live resources hold, by kind, added to `out` (the import census, gpu.cpp,
 // BBHOST_IMPORT_CENSUS=1): [0] vertex or index buffers stage 1b can keep (immutable, or default made with data; no
 // constant, unordered-access or stream-output bind), [1] dynamic buffers, [2] buffers the GPU writes (unordered access,
@@ -163,6 +175,11 @@ std::uint64_t gx_view_gen(std::uint64_t view);
 std::uint64_t gx_view_gen_by_id(std::uint32_t id);
 // gx_view_extent and gx_view_gen in one lookup: a draw's targets take both.
 std::uint32_t gx_view_extent_gen(std::uint64_t view, std::uint64_t* gen);
+// Stage 7 (host/mw_native.h): a YEBIS view's id, size (gx_view_extent's form)
+// and resource generation, from the views YEBIS made (a table apart from GX's
+// objects; ids stable across re-creations of the same description). False:
+// not known (made before the hooks, or its slot taken by a newer view).
+bool gx_yebis_view(std::uint64_t view, std::uint32_t* id, std::uint32_t* extent, std::uint64_t* gen);
 // Shader-resource views (0x25669a0) and samplers (0x2565b40)
 // are registered too, with their T# (at +0x10) or S# (at +0x0) hashed at
 // creation (gx_words_hash of the 32 bytes). The id of `object` and that hash.

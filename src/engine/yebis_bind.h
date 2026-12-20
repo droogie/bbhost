@@ -100,6 +100,12 @@ void compare(int stage, const std::uint64_t* mine, const std::uint64_t* theirs, 
 void check_dump(std::uint32_t off, const void* ce, std::uint32_t bytes);
 bool verifying();
 
+// Stage 7 (BBHOST_YEBIS_OBJECTS): `bytes` of the constant-RAM mirror at byte
+// offset `ce` - a window as build_stage left it for the draw just built (what
+// its stash copied), null past the mirror. The caller's thread is the one that
+// built it.
+const std::uint8_t* mirror_at(std::uint32_t ce, std::uint32_t bytes);
+
 // The counters, for the 300-flip report.
 void report();
 

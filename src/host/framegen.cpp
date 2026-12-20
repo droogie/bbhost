@@ -51,6 +51,9 @@ int g_ready_in_a_row = 0;
 std::uint64_t g_switch_presents = 0;
 VkFormat g_sc_format = VK_FORMAT_UNDEFINED;
 VkExtent2D g_sc_extent{};
+// An HDR10 or scRGB swapchain (Native+ HDR): the HUD-less picture is then
+// drawn by Native+'s pass, not blitted (framegen_frame_begin).
+bool g_sc_hdr = false;
 // The largest render size the frame generation context was made for: the
 // prepare of a larger one is refused (the frame presented as it is).
 VkExtent2D g_max_render{};
@@ -141,6 +144,7 @@ Hudless g_hudless[4];  // under g_hudless_mu
 // flip being presented with whether everything for it is there.
 VkImage g_sc_hudless = VK_NULL_HANDLE;
 VkDeviceMemory g_sc_hudless_mem = VK_NULL_HANDLE;
+VkImageView g_sc_hudless_view = VK_NULL_HANDLE;  // an HDR swapchain's alone: the pass's attachment
 std::uint64_t g_present_id = 0;
 bool g_present_ready = false;
 
@@ -178,6 +182,12 @@ bool load() {
     return ok;
 }
 
+// What the swapchain-sized HUD-less image is made for: a blit's destination
+// and AMD's read, and for an HDR swapchain Native+'s pass's attachment.
+VkImageUsageFlags sc_hudless_usage() {
+    return VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | (g_sc_hdr ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u);
+}
+
 // The swapchain-sized HUD-less image, device-local, made with the swapchain.
 bool make_sc_hudless() {
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -187,7 +197,7 @@ bool make_sc_hudless() {
     ici.mipLevels = ici.arrayLayers = 1;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.usage = sc_hudless_usage();
     // Written on the game's queue, read by the generation on the async
     // queue: shared by both families when that is another one.
     if (g_families[1] != g_families[0]) {
@@ -214,6 +224,21 @@ bool make_sc_hudless() {
         if (g_sc_hudless_mem) vkFreeMemory(g_device, g_sc_hudless_mem, nullptr);
         g_sc_hudless_mem = VK_NULL_HANDLE;
         return false;
+    }
+    if (g_sc_hdr) {
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = g_sc_hudless;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = g_sc_format;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(g_device, &vci, nullptr, &g_sc_hudless_view) != VK_SUCCESS) {
+            g_sc_hudless_view = VK_NULL_HANDLE;
+            vkDestroyImage(g_device, g_sc_hudless, nullptr);
+            vkFreeMemory(g_device, g_sc_hudless_mem, nullptr);
+            g_sc_hudless = VK_NULL_HANDLE;
+            g_sc_hudless_mem = VK_NULL_HANDLE;
+            return false;
+        }
     }
     return true;
 }
@@ -299,6 +324,19 @@ void set_pacing() {
 bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkSwapchainCreateInfoKHR& sci, VkQueue game_queue,
                                std::uint32_t family, std::uint32_t async_family, void* const fg_queues[3], VkSwapchainKHR* out) {
     if (!framegen_wanted() || !game_queue || !fg_queues[0] || !fg_queues[1] || !fg_queues[2]) return false;
+    // A swapchain format AMD's API has no name for (an HDR10 surface that
+    // offers only A2R10G10B10): the presenter's own swapchain, every frame the
+    // game's, rather than contexts made for an unknown format.
+    if (ffxApiGetSurfaceFormatVK(sci.imageFormat) == FFX_API_SURFACE_FORMAT_UNKNOWN) {
+        static bool told = false;
+        if (!told)
+            host_log("framegen: AMD's frame generation has no back buffer format for the swapchain's (VkFormat %d): no frame generation; "
+                     "the presenter makes its own",
+                     static_cast<int>(sci.imageFormat));
+        told = true;
+        return false;
+    }
+    const bool hdr = sci.imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     ffxCreateContextDescFrameGenerationSwapChainVK sc{};
     sc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK;
     sc.physicalDevice = phys;
@@ -336,6 +374,11 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
     fg.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
     fg.header.pNext = &backend.header;
     fg.flags = FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT;
+    // An HDR10 or scRGB back buffer (Native+ HDR): the colours AMD interpolates
+    // are HDR ones - PQ or scRGB, which its swapchain tells the generation from
+    // the create info's colour space, with the luminances of the metadata
+    // (framegen_set_hdr_metadata).
+    if (hdr) fg.flags |= FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
     fg.displaySize = {sci.imageExtent.width, sci.imageExtent.height};
     // The render size can be above the display's: a Resolution larger than the
     // window (2560x1440 on a 1080p screen). With the display's size as the
@@ -365,6 +408,7 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
     g_families[1] = async_family;
     g_sc_format = sci.imageFormat;
     g_sc_extent = sci.imageExtent;
+    g_sc_hdr = hdr;
     if (g_fg_ctx && !make_sc_hudless()) host_log("framegen: no image for the HUD-less picture; frames are presented as they are");
     *out = made;
 #if defined(_WIN32)
@@ -372,9 +416,11 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
                              L"vulkan-1.dll", L"upscaler_bridge.dll", L"amd_fidelityfx_upscaler_vk.dll"})
         if (HMODULE h = GetModuleHandleW(m)) host_log("framegen: module %ls at %p", m, static_cast<void*>(h));
 #endif
-    host_log("framegen: AMD's swapchain %ux%u in place, presenting %s, render sizes up to %ux%u (queues 2-4 of family %u)%s",
-             sci.imageExtent.width, sci.imageExtent.height, present_mode_text(sci.presentMode), g_max_render.width, g_max_render.height,
-             family, g_fg_ctx ? ", frame generation on for the flips whose motion was prepared" : "");
+    host_log("framegen: AMD's swapchain %ux%u%s in place, presenting %s, render sizes up to %ux%u (queues 2-4 of family %u)%s",
+             sci.imageExtent.width, sci.imageExtent.height,
+             !hdr ? "" : sci.imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT ? ", HDR10" : ", scRGB", present_mode_text(sci.presentMode),
+             g_max_render.width, g_max_render.height, family,
+             g_fg_ctx ? ", frame generation on for the flips whose motion was prepared" : "");
     g_generating_now = false;
     g_ready_in_a_row = 0;
     g_switch_presents = 0;
@@ -407,6 +453,21 @@ VkResult framegen_acquire(VkDevice device, VkSwapchainKHR swapchain, std::uint64
     // presenter makes one rather than AMD's function reading a gone one.
     if (!g_swap_ctx || !swapchain || !g_fns.pOutAcquireNextImageKHR) return VK_ERROR_OUT_OF_DATE_KHR;
     return g_fns.pOutAcquireNextImageKHR(device, swapchain, timeout, sem, fence, index);
+}
+
+void framegen_set_hdr_metadata(VkDevice device, VkSwapchainKHR swapchain, const VkHdrMetadataEXT* metadata) {
+    if (!g_swap_ctx || !swapchain || swapchain != g_swapchain || !metadata) return;
+    if (!g_fns.pOutSetHdrMetadataEXT) {
+        static bool told = false;
+        if (!told) host_log("framegen: AMD's swapchain has no replacement of vkSetHdrMetadataEXT: no HDR metadata for it");
+        told = true;
+        return;
+    }
+    g_fns.pOutSetHdrMetadataEXT(device, 1, &swapchain, metadata);
+    static bool told = false;
+    if (!told)
+        host_log("framegen: HDR metadata through AMD's swapchain (a peak of %.0f nits)", static_cast<double>(metadata->maxLuminance));
+    told = true;
 }
 
 VkResult framegen_present(VkQueue queue, const VkPresentInfoKHR* info) {
@@ -466,8 +527,8 @@ VkResult framegen_present(VkQueue queue, const VkPresentInfoKHR* info) {
         cfg.frameGenerationCallback = dispatch_generation;
         cfg.frameGenerationCallbackUserContext = &g_fg_ctx;
         if (on)
-            cfg.HUDLessColor = resource(g_sc_hudless, g_sc_format, g_sc_extent.width, g_sc_extent.height,
-                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, FFX_API_RESOURCE_STATE_COMMON);
+            cfg.HUDLessColor = resource(g_sc_hudless, g_sc_format, g_sc_extent.width, g_sc_extent.height, sc_hudless_usage(),
+                                        FFX_API_RESOURCE_STATE_COMMON);
         cfg.generationRect = {0, 0, static_cast<std::int32_t>(g_sc_extent.width), static_cast<std::int32_t>(g_sc_extent.height)};
         cfg.frameID = g_present_id;
         static std::atomic<int> told{0};
@@ -640,11 +701,13 @@ void framegen_note_hudless(std::uint64_t display_va, std::uint64_t id, VkImage i
     told = true;
 }
 
-void framegen_frame(VkCommandBuffer cmd, std::uint64_t display_va, VkOffset2D dst, VkExtent2D dst_size, std::int32_t src_x,
-                    std::int32_t src_y, std::uint32_t src_w, std::uint32_t src_h, bool fsr) {
+namespace {
+// The HUD-less copy of the frame in `display_va`, for the flip being
+// presented: its frame the one presented from here on (g_present_id). False:
+// none, or one shown before - the flip goes without generation.
+bool take_hudless(std::uint64_t display_va, Hudless& h) {
     g_present_ready = false;
-    if (!g_fg_ctx || !g_sc_hudless) return;
-    Hudless h;
+    if (!g_fg_ctx || !g_sc_hudless) return false;
     {
         std::lock_guard<std::mutex> lk(g_hudless_mu);
         for (const Hudless& s : g_hudless) {
@@ -666,9 +729,17 @@ void framegen_frame(VkCommandBuffer cmd, std::uint64_t display_va, VkOffset2D ds
         if (told.fetch_add(1) < 3)
             host_log("framegen: no HUD-less copy to present display buffer 0x%llx with (%s)", static_cast<unsigned long long>(display_va),
                      h.image ? "shown before" : "none for it");
-        return;
+        return false;
     }
     g_present_id = h.id;
+    return true;
+}
+}  // namespace
+
+void framegen_frame(VkCommandBuffer cmd, std::uint64_t display_va, VkOffset2D dst, VkExtent2D dst_size, std::int32_t src_x,
+                    std::int32_t src_y, std::uint32_t src_w, std::uint32_t src_h, bool fsr) {
+    Hudless h;
+    if (!take_hudless(display_va, h)) return;
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = g_sc_hudless;
@@ -730,6 +801,75 @@ void framegen_frame(VkCommandBuffer cmd, std::uint64_t display_va, VkOffset2D ds
     g_present_ready = true;
 }
 
+bool framegen_frame_begin(VkCommandBuffer cmd, std::uint64_t display_va, std::uint32_t src_x, std::uint32_t src_y, std::uint32_t src_w,
+                          std::uint32_t src_h, FramegenHudless& out) {
+    g_present_ready = false;
+    if (!g_sc_hudless_view) return false;  // an SDR swapchain's picture is blitted (framegen_frame)
+    // BBHOST_FG_HDR=0: no HUD-less picture for an HDR frame, so none is one to
+    // generate after - every frame the game's, as before this was drawn (the
+    // A/B for a generated HDR frame that looks wrong).
+    static const bool off = [] {
+        const char* e = std::getenv("BBHOST_FG_HDR");
+        const bool o = e && e[0] == '0';
+        if (o) host_log("framegen: BBHOST_FG_HDR=0 - no frames generated in HDR: each presented as it is");
+        return o;
+    }();
+    if (off) return false;
+    Hudless h;
+    if (!take_hudless(display_va, h)) return false;
+    // The region as framegen_frame takes it: the rectangles are the display
+    // buffer's, the copy the HUD's target stretched over it.
+    const double kx = static_cast<double>(h.w) / h.display_w, ky = static_cast<double>(h.h) / h.display_h;
+    const auto x0 = std::min(static_cast<std::uint32_t>(src_x * kx), h.w), y0 = std::min(static_cast<std::uint32_t>(src_y * ky), h.h);
+    const auto x1 = std::min(static_cast<std::uint32_t>((static_cast<double>(src_x) + src_w) * kx), h.w);
+    const auto y1 = std::min(static_cast<std::uint32_t>((static_cast<double>(src_y) + src_h) * ky), h.h);
+    if (x1 <= x0 || y1 <= y0) return false;
+    out.copy = h.image;
+    out.copy_format = h.format;
+    out.copy_w = h.w;
+    out.copy_h = h.h;
+    out.x = x0;
+    out.y = y0;
+    out.w = x1 - x0;
+    out.h = y1 - y0;
+    out.target = g_sc_hudless;
+    out.target_view = g_sc_hudless_view;
+    out.extent = g_sc_extent;
+    // Every pixel is drawn (black around the picture, as the frame's): the
+    // image's old contents are not wanted.
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = g_sc_hudless;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                         &b);
+    static bool told = false;
+    if (!told)
+        host_log("framegen: an HDR frame's HUD-less picture is drawn by Native+'s pass, as the frame is (%ux%u of the %ux%u copy to %ux%u)",
+                 out.w, out.h, h.w, h.h, g_sc_extent.width, g_sc_extent.height);
+    told = true;
+    return true;
+}
+
+void framegen_frame_end(VkCommandBuffer cmd) {
+    if (!g_sc_hudless) return;
+    // To the layout AMD's backend reads it in (COMMON: GENERAL), as the blit leaves it.
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = g_sc_hudless;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    b.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+                         1, &b);
+    g_present_ready = true;
+}
+
 void framegen_destroy_swapchain(VkDevice device) {
     if (!g_swap_ctx) return;
     {
@@ -777,6 +917,8 @@ void framegen_destroy_swapchain(VkDevice device) {
         g_fns.pOutDestroySwapchainFFXAPI(device, g_swapchain, nullptr, nullptr);
     }
     g_swapchain = VK_NULL_HANDLE;
+    if (g_sc_hudless_view) vkDestroyImageView(device, g_sc_hudless_view, nullptr);
+    g_sc_hudless_view = VK_NULL_HANDLE;
     if (g_sc_hudless) vkDestroyImage(device, g_sc_hudless, nullptr);
     if (g_sc_hudless_mem) vkFreeMemory(device, g_sc_hudless_mem, nullptr);
     g_sc_hudless = VK_NULL_HANDLE;

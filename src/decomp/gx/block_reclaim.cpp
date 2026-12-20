@@ -32,10 +32,18 @@
 // From anywhere else (the flip's own reclaim) it is the game's walk alone.
 // The wait is bounded: a few milliseconds where there was a draw with its
 // textures and constants missing.
+// Every walk - all three of the game's callers come here - is preceded by the
+// host completions due (BBHOST_GX_HOST_COMPLETIONS=1, decomp/gx/block_release.cpp):
+// a node released by a token rather than a label gets its 4 stored here, once
+// the submission the work before its token was recorded into has run; and by
+// the pool's check (decomp/gx/pool_check.h, BBHOST_GX_POOL_CHECK=0: off): the
+// walk follows a release list until it ends, so one that runs into a cycle -
+// into the free list, which is circular - would keep the walk for good.
 #include "decomp/gx/block_reclaim.h"
 
 #include "decomp/decomp.h"
 #include "decomp/guest.h"
+#include "decomp/gx/pool_check.h"
 
 #include "core/portable.h"
 #include "core/thunk.h"
@@ -99,11 +107,37 @@ std::atomic<std::uint64_t> g_calls{0}, g_stuck{0}, g_freed_by_step{0}, g_steps_t
 thread_local std::uint64_t t_rename_walks = 0;
 std::atomic<std::uint64_t> g_rename_walks{0};
 std::atomic<std::uint64_t> g_waited_us{0}, g_longest_us{0};
+std::atomic<std::uint64_t> g_walks{0};  // every call of the game's walk through ours
 
 // The pool's count of blocks in use: the walk takes one off for each block
 // it frees, so an unchanged count after it is a walk that found nothing done.
 std::uint64_t in_use(std::uint64_t pool) {
     return *reinterpret_cast<const volatile std::uint64_t*>(static_cast<std::uintptr_t>(pool + 0xc8));
+}
+
+// The game's walk, after the 4 of every node whose release is a host
+// completion and whose submission has run is stored (host/host_completions.h;
+// decomp/gx/block_release.cpp): the walk is the one reader of a node's state,
+// and every call of it comes here.
+void walk(std::uint64_t pool, std::uint64_t cb) {
+    host_gpu_apply_completions();
+    g_walks.fetch_add(1, std::memory_order_relaxed);
+    if (decomp_gx::g_pool_check) {
+        // The pool's check (decomp/gx/pool_check.h): its release lists followed
+        // under the pool's lock - a recursive mutex (+0xd8: its vtable's +0x18
+        // locks, +0x28 unlocks), which the walk takes again - so nothing the
+        // walk would meet changes between the check and it; a list that runs
+        // into a cycle is set aside, and the walk returns.
+        const std::uint64_t lock = pool + 0xd8, vt = load<std::uint64_t>(lock);
+        void* const lock_fn = reinterpret_cast<void*>(static_cast<std::uintptr_t>(load<std::uint64_t>(vt + 0x18)));
+        void* const unlock_fn = reinterpret_cast<void*>(static_cast<std::uintptr_t>(load<std::uint64_t>(vt + 0x28)));
+        hle_call_guest<std::int64_t>(lock_fn, lock, 0xffffffffull);
+        decomp_gx_pool_check_lists(pool);
+        hle_call_guest<std::int64_t>(g_game, pool, cb);
+        hle_call_guest<std::int64_t>(unlock_fn, lock);
+        return;
+    }
+    hle_call_guest<std::int64_t>(g_game, pool, cb);
 }
 
 // sub_2aaa860(pool, command buffer): the pool's used blocks, walked. From the
@@ -134,7 +168,7 @@ GUEST_ABI void reclaim(std::uint64_t pool, std::uint64_t cb, std::uint64_t, std:
         g_rename_walks.fetch_add(1, std::memory_order_relaxed);
     }
     const std::uint64_t before = empty_pool ? in_use(pool) : 0;
-    hle_call_guest<std::int64_t>(g_game, pool, cb);
+    walk(pool, cb);
     if (!empty_pool) return;
     g_calls.fetch_add(1, std::memory_order_relaxed);
     if (in_use(pool) < before) return;
@@ -149,7 +183,7 @@ GUEST_ABI void reclaim(std::uint64_t pool, std::uint64_t cb, std::uint64_t, std:
     bool freed = false;
     while (g_steps && !freed && steps < kMaxSteps && std::chrono::steady_clock::now() - t0 < kStepBudget && decomp_gx_gpu_step()) {
         ++steps;
-        hle_call_guest<std::int64_t>(g_game, pool, cb);
+        walk(pool, cb);
         freed = in_use(pool) < before;
     }
     g_steps_taken.fetch_add(static_cast<std::uint64_t>(steps), std::memory_order_relaxed);
@@ -157,7 +191,7 @@ GUEST_ABI void reclaim(std::uint64_t pool, std::uint64_t cb, std::uint64_t, std:
         // 1. What is recorded: submitted and run, its labels written.
         stage = 1;
         host_gpu_catch_up(kCatchUpNs);
-        hle_call_guest<std::int64_t>(g_game, pool, cb);
+        walk(pool, cb);
         freed = in_use(pool) < before;
     }
     if (!freed) {
@@ -168,7 +202,7 @@ GUEST_ABI void reclaim(std::uint64_t pool, std::uint64_t cb, std::uint64_t, std:
             host_sleep_us(200);
         }
         host_gpu_catch_up(kCatchUpNs);
-        hle_call_guest<std::int64_t>(g_game, pool, cb);
+        walk(pool, cb);
         freed = in_use(pool) < before;
     }
     (!freed ? g_still : stage == 0 ? g_freed_by_step : stage == 1 ? g_freed_by_gpu : g_freed_by_cp).fetch_add(1, std::memory_order_relaxed);
@@ -207,10 +241,19 @@ void report() {
 
 std::uint64_t decomp_gx_rename_reclaims_here() { return t_rename_walks; }
 
+DecompGxReclaimCounts decomp_gx_reclaim_counts() {
+    DecompGxReclaimCounts c;
+    c.empty_walks = g_calls.load(std::memory_order_relaxed);
+    c.freed_nothing = g_stuck.load(std::memory_order_relaxed);
+    c.steps = g_steps_taken.load(std::memory_order_relaxed);
+    c.walks = g_walks.load(std::memory_order_relaxed);
+    return c;
+}
+
 bool decomp_gx_gpu_step() {
     const std::uint64_t done = host_gpu_submissions_completed();
     if (done + 1 >= host_gpu_work_needs()) return false;  // none handed over still running: what is left takes a flush
-    return host_gpu_wait_completed(done + 1, 50'000'000ull);
+    return host_gpu_wait_completed_at(kTimelineStep, done + 1, 50'000'000ull);
 }
 std::uint64_t decomp_gx_rename_reclaims() { return g_rename_walks.load(std::memory_order_relaxed); }
 

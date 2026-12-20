@@ -12,6 +12,7 @@
 #include "hle/hle.h"
 #include "core/imports.h"
 #include "hle/modules.h"
+#include "decomp/gx/block_reclaim.h"
 #include "host/draw_digest.h"
 #include "host/frame_stats.h"
 #include "host/gpu.h"
@@ -21,9 +22,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -391,13 +395,26 @@ std::vector<std::pair<const void*, std::size_t>> collect_ce(unsigned count, void
 // (its frame ready; the flip pacing's hold is the wait between). Two lines a
 // flip ("flip-tl" from the game's thread, "flip-tr" from the command
 // processor's), matched by number.
-const bool g_flip_tl = [] {
+// BBHOST_FLIP_TIMELINE=2 adds each frame's latency: on the flip-tl line, how
+// long before the call the frame's first and last submissions came, the game's
+// main loop began its last three frames (hle_gnm_tl_main_frame: the limiter
+// letting a frame go) and it last read the pad (hle_gnm_tl_pad_read); and a
+// third line a flip, "flip-tg", when the GPU had run the frame (a waiter of its
+// own on the timeline semaphore, which lands no labels, so the game sees them
+// when it would have). The frame can be shown once the command processor has
+// queued its flip (flip-tr) and the GPU has run it, whichever is later.
+const int g_flip_tl_level = [] {
     const char* e = std::getenv("BBHOST_FLIP_TIMELINE");
-    return e && e[0] == '1';
+    return e && (e[0] == '1' || e[0] == '2') ? e[0] - '0' : 0;
 }();
+const bool g_flip_tl = g_flip_tl_level >= 1;
+const bool g_flip_tl2 = g_flip_tl_level >= 2;
 std::mutex g_tl_mu;
 std::vector<std::uint64_t> g_tl_jobs;  // under g_tl_mu: the game's submission calls since the last flip
 std::uint64_t g_tl_last_call = 0, g_tl_flips = 0;
+std::uint64_t g_tl_main[3] = {};  // =2, under g_tl_mu: the main loop's last frame starts, newest first
+std::uint64_t g_tl_pad_last = 0;  // =2, under g_tl_mu: the game's last pad read
+unsigned g_tl_pads = 0;           // =2, under g_tl_mu: its pad reads since the last flip
 std::uint64_t tl_now() {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -406,6 +423,66 @@ double tl_phase_ms(std::uint64_t t) {
     const std::uint64_t tick = hle_video_last_tick_ns();
     if (!tick || t < tick) return -1.0;
     return static_cast<double>((t - tick) % 16666667ull) / 1e6;
+}
+// Signed ms from `t` to the call: before it positive; -1000 for none.
+double tl_before_ms(std::uint64_t call, std::uint64_t t) {
+    return t ? (static_cast<double>(call) - static_cast<double>(t)) / 1e6 : -1000.0;
+}
+
+// =2: the frames' GPU completion, timed by a waiter of its own in flip order.
+// Its queue lives for the whole run (never destroyed: the thread is detached).
+struct TlGpu {
+    std::uint64_t n, call, rec, need;
+};
+struct TlGpuQueue {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<TlGpu> q;
+};
+TlGpuQueue& tl_gpu_queue() {
+    static TlGpuQueue* q = new TlGpuQueue;
+    return *q;
+}
+void tl_gpu_waiter() {
+    host_thread_set_name("bb-flip-tg");
+    TlGpuQueue& tq = tl_gpu_queue();
+    for (;;) {
+        TlGpu w{};
+        {
+            std::unique_lock<std::mutex> lk(tq.mu);
+            tq.cv.wait(lk, [&] { return !tq.q.empty(); });
+            w = tq.q.front();
+            tq.q.pop_front();
+        }
+        bool done = false;
+        for (int i = 0; i < 400 && !done; ++i) done = host_gpu_wait_completed_quiet(w.need, 5000000ull);  // 5 ms at a time, 2 s
+        const std::uint64_t t = tl_now();
+        if (done) {
+            host_log("flip-tg #%llu the GPU ran its frame %.2f ms after the call, %.2f after the CP queued it",
+                     static_cast<unsigned long long>(w.n), static_cast<double>(t - w.call) / 1e6, static_cast<double>(t - w.rec) / 1e6);
+        } else {
+            host_log("flip-tg #%llu the GPU had not run its frame 2 s after the call", static_cast<unsigned long long>(w.n));
+        }
+    }
+}
+void tl_gpu_watch(std::uint64_t n, std::uint64_t call, std::uint64_t rec, std::uint64_t need) {
+    static std::once_flag started;
+    static bool timeline = false;
+    std::call_once(started, [] {
+        timeline = host_gpu_wait_completed_quiet(0, 0);  // at once with a timeline semaphore
+        if (timeline) {
+            std::thread(tl_gpu_waiter).detach();
+        } else {
+            host_log("flip-tg: no timeline semaphore - the frames' GPU completion is not timed");
+        }
+    });
+    if (!timeline) return;
+    TlGpuQueue& tq = tl_gpu_queue();
+    {
+        std::lock_guard<std::mutex> lk(tq.mu);
+        tq.q.push_back({n, call, rec, need});
+    }
+    tq.cv.notify_one();
 }
 
 GUEST_ABI int hle_gnm_submit(unsigned count, void** dcb, unsigned* dcb_bytes, void** ccb, unsigned* ccb_bytes) {
@@ -430,14 +507,17 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
     const std::uint64_t called_ns = host_clock_monotonic_ns();
     hle_gnm_submit_async(0, collect_submit(count, dcb, dcb_bytes),
                          [handle, buffer, arg, tl_call, tl_n, called_ns] {
+                             std::uint64_t t_rec = 0;
                              if (tl_call) {
-                                 const std::uint64_t t = tl_now();
+                                 t_rec = tl_now();
                                  host_log("flip-tr #%llu recorded %.2f ms after the call, at tick phase %.2f",
-                                          static_cast<unsigned long long>(tl_n), static_cast<double>(t - tl_call) / 1e6, tl_phase_ms(t));
+                                          static_cast<unsigned long long>(tl_n), static_cast<double>(t_rec - tl_call) / 1e6, tl_phase_ms(t_rec));
                              }
                              if (draw_digest_on()) draw_digest_frame();  // BBHOST_DRAW_DIGEST: the frame's draws are all made
                              pace_trace::note(pace_trace::kRecorded);
                              host_gpu_frame_recorded();  // the frame's end in command order (plugins' shader data latched)
+                             // =2: the submissions the frame is in, as the flip's own wait counts them
+                             if (t_rec && g_flip_tl2) tl_gpu_watch(tl_n, tl_call, t_rec, host_gpu_work_needs());
                              hle_video_finish_flip(handle, buffer, arg, true, called_ns);  // the job's commands are recorded
                              post_gnm_eop();
                          },
@@ -447,13 +527,23 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
         std::lock_guard<std::mutex> lk(g_tl_mu);
         unsigned late = 0;
         for (const std::uint64_t j : g_tl_jobs) late += tl_call - j <= 3000000ull ? 1 : 0;
+        char lat[256] = "";
+        if (g_flip_tl2) {
+            std::snprintf(lat, sizeof(lat),
+                          "; jobs first %.2f last %.2f ms before the call; main loop frames began %.2f %.2f %.2f ms before; %u pad reads "
+                          "since the last flip, the last %.2f ms before",
+                          g_tl_jobs.empty() ? -1000.0 : tl_before_ms(tl_call, g_tl_jobs.front()),
+                          g_tl_jobs.empty() ? -1000.0 : tl_before_ms(tl_call, g_tl_jobs.back()), tl_before_ms(tl_call, g_tl_main[0]),
+                          tl_before_ms(tl_call, g_tl_main[1]), tl_before_ms(tl_call, g_tl_main[2]), g_tl_pads, tl_before_ms(tl_call, g_tl_pad_last));
+            g_tl_pads = 0;
+        }
         host_log("flip-tl #%llu call +%.2f ms (tick phase %.2f), %zu jobs since the last flip (%u in the 3 ms before), waited %.2f ms to hand "
-                 "over, backlog %llu, looked %.2f ms before the call (tick phase %.2f)",
+                 "over, backlog %llu, looked %.2f ms before the call (tick phase %.2f)%s",
                  static_cast<unsigned long long>(tl_n), g_tl_last_call ? static_cast<double>(tl_call - g_tl_last_call) / 1e6 : 0.0,
                  tl_phase_ms(tl_call), g_tl_jobs.size(), late, static_cast<double>(t - tl_call) / 1e6,
                  static_cast<unsigned long long>(hle_gnm_cp_backlog()),
                  tl_looked && tl_looked <= tl_call ? static_cast<double>(tl_call - tl_looked) / 1e6 : -1.0,
-                 tl_looked ? tl_phase_ms(tl_looked) : -1.0);
+                 tl_looked ? tl_phase_ms(tl_looked) : -1.0, lat);
         g_tl_jobs.clear();
         g_tl_last_call = tl_call;
     }
@@ -565,6 +655,7 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
         prev_hash_us = hash_us;
         prev_repl = repl;
     }
+    host_gpu_transfer_census_flip(static_cast<std::uint64_t>(n));  // BBHOST_TRANSFER_CENSUS=1: a line every 120 flips
     // The video memory lines (host_gpu_log_video_memory) come from a census of
     // every image and mirror page that holds the GPU lock for 2-3 ms on an RTX
     // 4070 at 1080p and 1440p, so they go with every sixth 300-flip report -
@@ -619,6 +710,29 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
                  static_cast<unsigned long long>(now.pipelines - last.pipelines),
                  static_cast<unsigned long long>(now.transfers - last.transfers),
                  static_cast<unsigned long long>(now.transfer_batches - last.transfer_batches), hle_gnm_flush_reasons().c_str());
+        {
+            // The labels over the window: the GPU's fills into guest memory (BBHOST_LABEL_LANDING=0, Windows' default)
+            // by what they write, the writes the host landed, and the host completions stored in their place.
+            static GpuLabelCounts last_l{};
+            static DecompGxReclaimCounts last_r{};
+            const GpuLabelCounts l = host_gpu_label_counts();
+            const DecompGxReclaimCounts r = decomp_gx_reclaim_counts();
+            host_log("  labels: GPU fills into guest memory %llu in %llu batches (onto command-arena chunk markers %llu, 4-byte 4s %llu, "
+                     "others %llu); writes landed by the host %llu; host completions stored %llu (%llu timeline values read for them); "
+                     "GX's block pool: walks %llu, from an empty pool %llu (%llu freeing nothing at first, %llu steps a submission at a time)",
+                     static_cast<unsigned long long>((l.fills_marker + l.fills_four + l.fills_other) -
+                                                     (last_l.fills_marker + last_l.fills_four + last_l.fills_other)),
+                     static_cast<unsigned long long>(l.fill_batches - last_l.fill_batches),
+                     static_cast<unsigned long long>(l.fills_marker - last_l.fills_marker),
+                     static_cast<unsigned long long>(l.fills_four - last_l.fills_four),
+                     static_cast<unsigned long long>(l.fills_other - last_l.fills_other), static_cast<unsigned long long>(l.landed - last_l.landed),
+                     static_cast<unsigned long long>(l.completions - last_l.completions),
+                     static_cast<unsigned long long>(l.completion_reads - last_l.completion_reads),
+                     static_cast<unsigned long long>(r.walks - last_r.walks), static_cast<unsigned long long>(r.empty_walks - last_r.empty_walks),
+                     static_cast<unsigned long long>(r.freed_nothing - last_r.freed_nothing), static_cast<unsigned long long>(r.steps - last_r.steps));
+            last_l = l;
+            last_r = r;
+        }
         {
             // The window's draws by how their pixel shader ran: the share the
             // lifter (BBHOST_DECOMP) carries.
@@ -841,6 +955,23 @@ GUEST_ABI int hle_gnm_capture_busy() { return 0; }
 GUEST_ABI int hle_gnm_user_pa() { return 0; }
 
 }  // namespace
+
+// BBHOST_FLIP_TIMELINE=2: the game's main loop let a frame go (engine/frame_rate.cpp), the game read the pad.
+void hle_gnm_tl_main_frame() {
+    if (!g_flip_tl2) return;
+    const std::uint64_t t = tl_now();
+    std::lock_guard<std::mutex> lk(g_tl_mu);
+    g_tl_main[2] = g_tl_main[1];
+    g_tl_main[1] = g_tl_main[0];
+    g_tl_main[0] = t;
+}
+void hle_gnm_tl_pad_read() {
+    if (!g_flip_tl2) return;
+    const std::uint64_t t = tl_now();
+    std::lock_guard<std::mutex> lk(g_tl_mu);
+    g_tl_pad_last = t;
+    ++g_tl_pads;
+}
 
 void hle_register_gnm() {
 #define REG(name, fn) register_hle_fn(name, reinterpret_cast<void*>(fn))

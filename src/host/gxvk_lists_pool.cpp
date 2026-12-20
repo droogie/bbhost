@@ -12,9 +12,11 @@
 // while its slot is held and read by the command processor only after it took
 // the slot, and the next token of that index cannot be stored before the
 // command processor released this one: the slot's state orders every access.
+#include "host/gxvk_list_token.h"
 #include "host/gxvk_lists.h"
 #include "host/gxvk_lists_internal.h"
 #include "host/gxvk_rest.h"
+#include "host/host_lists.h"
 
 #include "hle/modules.h"
 #include "host/cache_rw.h"
@@ -174,6 +176,13 @@ struct DutyCounts {
     std::atomic<u64> by[gxvk_rest::kWhys] = {};
     std::atomic<u64> probes{0}, asks{0}, held_asks{0}, decided_rest{0}, decided_work{0}, load_wakes{0}, quiet_asks{0}, trials_rested{0};
     std::atomic<u64> gpu_costs{0};  // GPU-bound rests that ran clearly slower than the frame that began them (gxvk_rest.h)
+    // Rule 1's GPU trials: begun, kept (the rest the GPU's), keeping it working after their work phase, and kept rests a
+    // heavier place woke. With BBHOST_GXVK_REST_RULE=2: the windows v0.2.38's rule beside it would have had the pool in
+    // the other state, and the times the two parted.
+    std::atomic<u64> gpu_trials{0}, gpu_kept{0}, gpu_works{0}, gpu_heavier{0}, gpu_asks{0}, parted_windows{0}, partings{0};
+    // Rests the frame rate allowed that their frames' evenness did not (gxvk_rest.h kEven): trials, experiments.
+    std::atomic<u64> uneven_trials{0}, uneven_experiments{0};
+    std::atomic<u64> gpu_norest{0};  // rests woken for a GPU-bound frame with no cap (rule 1's default: no GPU-bound rest)
 };
 DutyCounts g_pool_duty, g_run_duty;
 // BBHOST_GXVK_LISTS_REST_LOG=1: every window of the duty's rule logged, with the state it left the pool in.
@@ -181,6 +190,44 @@ const bool g_rest_log = [] {
     const char* e = std::getenv("BBHOST_GXVK_LISTS_REST_LOG");
     return e && e[0] && e[0] != '0';
 }();
+// BBHOST_GXVK_REST_RULE (host/gxvk_rest.h State::rule): 1 (unset) a GPU-bound rest with no cap holding the frame is a
+// trial judged by the frame; 0 v0.2.38's rule (judged only once the GPU has room); 2 rule 1, with v0.2.38's stepped
+// beside it on the same windows - where the two would have the pool in different states, logged and counted.
+const int g_rest_rule = [] {
+    const char* e = std::getenv("BBHOST_GXVK_REST_RULE");
+    if (!e || !*e) return 1;
+    return e[0] == '0' ? 0 : e[0] == '2' ? 2 : 1;
+}();
+// BBHOST_GXVK_REST_EVEN (host/gxvk_rest.h kEven): unset, rule 1 keeps a rest only where its frames come as evenly as
+// working's; =0 the frame rate alone (the rule as v0.2.40's first build had it); =P[,MS] the tolerances P% and MS ms.
+struct EvenTol {
+    double even = gxvk_rest::kEven, ms = gxvk_rest::kEvenMs;
+};
+// BBHOST_GXVK_REST_GPU=1 (host/gxvk_rest.h State::gpu_rests): rule 1 rests the pool where the GPU is the limit with no
+// cap holding the frame - its GPU trial decides (off by default: the pool works there, its frames the most even).
+const bool g_rest_gpu = [] {
+    const char* e = std::getenv("BBHOST_GXVK_REST_GPU");
+    return e && e[0] == '1';
+}();
+const EvenTol g_even_tol = [] {
+    EvenTol t;
+    const char* e = std::getenv("BBHOST_GXVK_REST_EVEN");
+    if (!e || !*e) return t;
+    if (e[0] == '0' && (!e[1] || e[1] == ',')) {
+        t.even = -1;
+        return t;
+    }
+    t.even = std::max(0.0, std::atof(e)) / 100.0;
+    if (const char* c = std::strchr(e, ',')) t.ms = std::max(0.0, std::atof(c + 1));
+    return t;
+}();
+// A window's (or a phase's) 99th-percentile frame for the lines: "11.2 ms" - or "-" where not measured.
+std::string p99_text(double ms) {
+    char b[24];
+    if (ms > 0) std::snprintf(b, sizeof(b), "%.1f ms", ms);
+    else std::snprintf(b, sizeof(b), "-");
+    return b;
+}
 
 // ---- the answers -----------------------------------------------------------
 // One record per token slot (the slot ring's size and index).
@@ -328,7 +375,11 @@ void pool_main_loop(int index) {
         }
         if (kind == detail::kFeedList) {
             g_lists_fed.add();
+            // Stage 4b.5: the list's program - its packets copied before the record is cut into segments (which frees it),
+            // made ready once they are cut (its draws heading a segment marked).
+            list_token::Building* const program = list_token() ? list_token::build(static_cast<std::uint32_t>(id)) : nullptr;
             gpu::lists_segment(static_cast<std::uint32_t>(id));  // stage 4b.2: the list's segments
+            list_token::publish(program);
             continue;
         }
         if (splice()) {
@@ -479,17 +530,30 @@ static_assert(sizeof(Snap) % sizeof(u64) == 0, "a snapshot of counters");
 std::string duty_text(const DutyCounts& c, const char* who, bool resting_now) {
     const auto by = [&c](int k) { return static_cast<ull>(c.by[k].load(std::memory_order_relaxed)); };
     const auto n = [](const std::atomic<u64>& a) { return static_cast<ull>(a.load(std::memory_order_relaxed)); };
-    char buf[832];
-    std::snprintf(buf, sizeof(buf),
-                  "%s rested %llu times (at a frame cap %llu, GPU-bound %llu, an experiment's %llu, decided %llu, "
-                  "a trial near the cap %llu of which %llu rested on), "
-                  "%.1f s in the ended ones%s; experiments: %llu probes, %llu asks (%llu at a heavier place; %llu not made, the rest "
-                  "holding the game back under 10%%), %llu decided it rests, %llu that it works; %llu rests ended at a loading screen; "
-                  "%llu GPU-bound rests ran 8%% slower than the frame that began them",
-                  who, n(c.rests), by(gxvk_rest::kWhyCap), by(gxvk_rest::kWhyGpu), by(gxvk_rest::kWhyProbe), by(gxvk_rest::kWhyJudged),
-                  by(gxvk_rest::kWhyNear), n(c.trials_rested), static_cast<double>(c.rested_ns.load(std::memory_order_relaxed)) / 1e9,
-                  resting_now ? "; resting now" : "", n(c.probes), n(c.asks), n(c.held_asks), n(c.quiet_asks), n(c.decided_rest),
-                  n(c.decided_work), n(c.load_wakes), n(c.gpu_costs));
+    char buf[1152];
+    int len = std::snprintf(buf, sizeof(buf),
+                            "%s rested %llu times (at a frame cap %llu, GPU-bound %llu, an experiment's %llu, decided %llu, "
+                            "a trial near the cap %llu of which %llu rested on), "
+                            "%.1f s in the ended ones%s; experiments: %llu probes, %llu asks (%llu at a heavier place; %llu not made, the "
+                            "rest holding the game back under 10%%), %llu decided it rests, %llu that it works; %llu rests ended at a "
+                            "loading screen; %llu GPU-bound rests ran 8%% slower than the frame that began them",
+                            who, n(c.rests), by(gxvk_rest::kWhyCap), by(gxvk_rest::kWhyGpu), by(gxvk_rest::kWhyProbe), by(gxvk_rest::kWhyJudged),
+                            by(gxvk_rest::kWhyNear), n(c.trials_rested), static_cast<double>(c.rested_ns.load(std::memory_order_relaxed)) / 1e9,
+                            resting_now ? "; resting now" : "", n(c.probes), n(c.asks), n(c.held_asks), n(c.quiet_asks), n(c.decided_rest),
+                            n(c.decided_work), n(c.load_wakes), n(c.gpu_costs));
+    if (g_rest_rule && len > 0 && len < static_cast<int>(sizeof(buf)))
+        len += std::snprintf(buf + len, sizeof(buf) - static_cast<std::size_t>(len),
+                             "; GPU trials (BBHOST_GXVK_REST_RULE=%d): %llu begun, %llu kept the rest (within 2%%, its frames as even), "
+                             "%llu kept it working after their work (%llu of them for its frames' evenness alone); kept rests woken "
+                             "by a heavier place %llu, asked anew %llu; experiments that kept it working for evenness alone %llu "
+                             "(BBHOST_GXVK_REST_EVEN%s); rests woken by a GPU-bound frame with no cap %llu (GPU-bound rests %s)",
+                             g_rest_rule, n(c.gpu_trials), n(c.gpu_kept), n(c.gpu_works), n(c.uneven_trials), n(c.gpu_heavier),
+                             n(c.gpu_asks), n(c.uneven_experiments), g_even_tol.even < 0 ? "=0: not judged" : "",
+                             n(c.gpu_norest), g_rest_gpu ? "on: BBHOST_GXVK_REST_GPU=1" : "off, the default");
+    if (g_rest_rule == 2 && len > 0 && len < static_cast<int>(sizeof(buf)))
+        std::snprintf(buf + len, sizeof(buf) - static_cast<std::size_t>(len),
+                      "; v0.2.38's rule beside it parted from it %llu times, %llu windows (%.1f s)", n(c.partings), n(c.parted_windows),
+                      static_cast<double>(n(c.parted_windows)) / 2.0);
     return buf;
 }
 
@@ -517,12 +581,13 @@ void report_line(bool at_exit) {
     }
     if (splice()) {
         host_log("gxvk-lists (%s): stage 4b.1b: %s", what, host_gpu_splice_report(!at_exit).c_str());
+        if (const std::string cmp = host_gpu_splice_compare_report(); !cmp.empty()) host_log("gxvk-lists (%s): stage 4b.1b: %s", what, cmp.c_str());
         if (segments()) {
             host_log("gxvk-lists (%s): stage 4b.2: %s", what, host_gpu_segment_report(false).c_str());
             host_log("gxvk-lists (%s): stage 4b.2: %s", what, host_gpu_segment_report(true).c_str());
         }
         if (g_times) {
-            for (int part = 0; part < 4; ++part)
+            for (int part = 0; part < 5; ++part)
                 host_log("gxvk-lists (%s): %s%s", what, host_gpu_lists_times_report(part, g_parked_ticks.get(), g_parks.get()).c_str(),
                          part == 1 ? hw_line().c_str() : "");
         }
@@ -575,7 +640,7 @@ u32 slot_of(u64 key) { return static_cast<u32>((key * 0x9e3779b97f4a7c15ull) >> 
 
 }  // namespace
 
-void settle(bool homes_bind, const char* homes_why) {
+void settle(bool homes_bind, const char* homes_why, const char* refused) {
     static std::once_flag once;
     std::call_once(once, [&] {
         const int env = pool_mode_from_env();
@@ -600,8 +665,36 @@ void settle(bool homes_bind, const char* homes_why) {
             host_log("gxvk-lists: the homes are off (%s): most draws read a copy version and are not committed",
                      homes_why ? homes_why : "by their default here, as their line says");
         }
+        if (mode >= 3 && n && refused) {
+            // Its threads would take each stored draw, check it (list_config_ok_locked, about 1 us) and refuse it, from
+            // two cores kept for them: bindless or the heap in place turned on (host/draw_path.h). (BBHOST_GXVK_LISTS=1
+            // or 2, the lookups, commit nothing: they stay.)
+            host_log("gxvk-lists: the pool not started - %s here has it refuse every draw it would commit, so the command processor "
+                     "draws them all in order (its threads would only check each draw and refuse it)",
+                     refused);
+            mode = 0;
+        }
         if (mode && n) cache_rw::g_readers.store(true, std::memory_order_release);
         g_pool_mode.store(mode && n ? mode : 0, std::memory_order_release);
+        // Stage 4b.5's list tokens (host/gxvk_list_token.h): every list a program, the pool working or not - the pool's
+        // where it cuts segments (with the heads marked), else built by the submission that carries the list's spans.
+        // On by default (1, the run); 0 the command processor's walk of the spans, 2 the compare.
+        const char* e = std::getenv("BBHOST_GXVK_LIST_TOKEN");
+        const int token = list_token::mode_from_env(e);
+        g_list_token.store(token, std::memory_order_release);
+        if (token) {
+            const bool pool_builds = mode >= 5 && n;
+            host_log("gxvk-lists: stage 4b.5's list tokens (BBHOST_GXVK_LIST_TOKEN=%d%s): every list's program %s, %s%s", token,
+                     e && e[0] ? "" : ", the default; =0: the walk of the spans",
+                     pool_builds ? "the pool's when it has it ready (its segments' heads marked), else built by the submission that carries "
+                                   "the list's spans"
+                                 : "built by the submission that carries the list's spans (the pool cuts no segments here)",
+                     token == 1 ? "run by the command processor in place of its walk of the spans"
+                                : "checked against the command processor's walk of the spans, nothing skipped",
+                     host_lists::g_mode == 1 ? "" : " - but with BBHOST_HOST_LISTS not 1 no program is made (no hand-over)");
+        } else {
+            host_log("gxvk-lists: stage 4b.5's list tokens off (BBHOST_GXVK_LIST_TOKEN=0): the command processor walks every list's spans");
+        }
     });
 }
 
@@ -630,6 +723,8 @@ const char* duty_state(const gxvk_rest::State& st) {
     case kProbeWork: return "working (a probe's comparison)";
     case kAskWork: return "working (an ask)";
     case kAskRest: return "resting (an ask's comparison)";
+    case kGpuRest: return "resting (a GPU trial)";
+    case kGpuWork: return "working (a GPU trial's comparison)";
     default: break;
     }
     if (!st.resting) return "working";
@@ -643,7 +738,7 @@ const char* duty_state(const gxvk_rest::State& st) {
 }
 }  // namespace
 
-void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
+void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading, bool paced) {
     // Whose duty (host/gxvk_rest.h): the pool's where it runs, else the run commit's where Windows' default turned it on
     // and the homes did not take its place (list_resolve::duty_on) - one subject a run, but the device (and with it the
     // pool's mode and the run commit's give-way) can be chosen after the first frames: a change starts the rule anew.
@@ -659,17 +754,40 @@ void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
     const unsigned cycle = pool_duty ? g_rest_cycle : 0u;
     // The main thread's alone: windows of half a second (or 120 frames), each decided by host/gxvk_rest.h.
     static u64 last = 0, win_ns = 0, win_wait = 0, frames = 0, cp_at = 0, held_at = 0, gpu_at = 0, cycle_n = 0, since = 0;
+    static float win_top[gxvk_rest::kTopFrames] = {};  // the window's longest frames (ms, longest first): its evenness
     static bool win_loading = false, gpu_known = false;
     static gxvk_rest::State state;
-    static int logs = 0;
+    static gxvk_rest::State old_rule;  // BBHOST_GXVK_REST_RULE=2: v0.2.38's rule, stepped beside it on the same windows
+    static bool parted = false;
+    static u64 parted_at = 0;
+    static int logs = 0, part_logs = 0;
     static int subject = -1;
     if (subject != (pool_duty ? 0 : 1)) {
         if (subject == 1) list_resolve::g_run_resting.store(false, std::memory_order_relaxed);
         subject = pool_duty ? 0 : 1;
         state = gxvk_rest::State{};
         state.experiments = pool_duty;  // the run commit rests only at a cap or GPU-bound (list_resolve.h)
+        state.rule = g_rest_rule ? 1 : 0;
+        state.even = g_even_tol.even;
+        state.even_ms = g_even_tol.ms;
+        state.gpu_rests = g_rest_gpu;
+        old_rule = gxvk_rest::State{};
+        old_rule.experiments = pool_duty;
+        old_rule.rule = 0;
+        parted = false;
         last = win_ns = win_wait = frames = 0;
         win_loading = false;
+        if (!always && !cycle)
+            host_log("%s: %s's duty: %s (BBHOST_GXVK_REST_RULE=%d%s)%s", tag, who,
+                     !g_rest_rule  ? "v0.2.38's rule - a GPU-bound rest with no cap holding the frame is judged once the GPU has room"
+                     : g_rest_gpu ? "a GPU-bound rest with no cap holding the frame is a trial - its frame against the frame working on "
+                                    "either side of it decides, and its frames' evenness (BBHOST_GXVK_REST_GPU=1)"
+                                  : "where the GPU is the limit with no cap holding the frame the pool works (BBHOST_GXVK_REST_GPU=1: a "
+                                    "trial decides); a rest the frame rate allows goes on only with its frames as even as working's",
+                     g_rest_rule, g_rest_rule == 1 ? ", the default; =0: v0.2.38's rule, =2: both, where they part logged" : "",
+                     host_gpu_busy().on ? ""
+                                        : "; the GPU busy meter is off (BBHOST_GPU_BUSY=0, or the GPU writes no timestamps): no window is "
+                                          "GPU-bound - the cap's rule and the experiments decide alone");
     }
     if (always) {
         if (!flag.load(std::memory_order_relaxed)) {
@@ -702,10 +820,16 @@ void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
         gpu_at = b.busy_ns;
         return;
     }
+    const float frame_ms = static_cast<float>(static_cast<double>(now - last) / 1e6);
     win_ns += now - last;
     last = now;
     win_wait += wait_ns;
     win_loading = win_loading || loading;
+    if (frames < gxvk_rest::kTopFrames || frame_ms > win_top[gxvk_rest::kTopFrames - 1]) {
+        int k = static_cast<int>(frames < gxvk_rest::kTopFrames ? frames : gxvk_rest::kTopFrames - 1);
+        for (; k > 0 && win_top[k - 1] < frame_ms; --k) win_top[k] = win_top[k - 1];
+        win_top[k] = frame_ms;
+    }
     ++frames;
     if (win_ns < 500'000'000ull && frames < 120) return;
     gxvk_rest::Window w;
@@ -720,26 +844,57 @@ void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
     gpu_known = b.on;
     gpu_at = b.busy_ns;
     w.cap_fps = cap_fps;
+    w.paced = paced;  // (the window's last frame's, as its cap)
     w.loading = win_loading;
     const double fps = static_cast<double>(frames) * 1e9 / span;
     w.fps = fps;
+    w.frames = static_cast<int>(frames);
+    for (int k = 0; k < gxvk_rest::kTopFrames; ++k) w.top_ms[k] = win_top[k], win_top[k] = 0.0f;
+    gxvk_rest::Tops wt;
+    wt.add(w.top_ms, w.frames);
+    const double win_p99 = wt.p99();
     cp_at = cp_now;
     held_at = held_now;
     win_ns = win_wait = frames = 0;
     win_loading = false;
     if (cycle) {
-        host_log("%s: duty window: %.1f fps, the limiter %.0f%%, cp %.0f%%, held %.1f%%, gpu %.0f%%%s - %s, %llu frames since the switch",
-                 tag, fps, 100.0 * w.slack, 100.0 * w.cp, 100.0 * w.held, 100.0 * w.gpu, w.loading ? ", loading" : "",
-                 flag.load(std::memory_order_relaxed) ? "resting" : "working", static_cast<ull>(since));
+        host_log("%s: duty window: %.1f fps, p99 %s (%d frames), the limiter %.0f%%, cp %.0f%%, held %.1f%%, gpu %.0f%%%s - %s, %llu frames since the switch",
+                 tag, fps, p99_text(win_p99).c_str(), w.frames, 100.0 * w.slack, 100.0 * w.cp, 100.0 * w.held, 100.0 * w.gpu,
+                 w.loading ? ", loading" : "", flag.load(std::memory_order_relaxed) ? "resting" : "working", static_cast<ull>(since));
         return;
     }
     const u64 rest_at = state.rest_at;
     const bool was_probe = state.phase == gxvk_rest::kProbeRest || state.phase == gxvk_rest::kProbeWork;
     const gxvk_rest::Step step = gxvk_rest::step(state, w, now);
+    if (g_rest_rule == 2) {
+        // v0.2.38's rule on the same windows (fed the pool's state as rule 1 left it, so what it would decide from here):
+        // where the two would have it in different states, the line and the count.
+        gxvk_rest::step(old_rule, w, now);
+        const bool differ = old_rule.resting != state.resting;
+        if (differ) c.parted_windows.fetch_add(1, std::memory_order_relaxed);
+        if (differ != parted) {
+            if (differ) {
+                c.partings.fetch_add(1, std::memory_order_relaxed);
+                parted_at = now;
+            }
+            if (part_logs++ < 64) {
+                if (differ)
+                    host_log("%s: v0.2.38's rule would have %s %s here, rule 1 has it %s (%.1f fps, the GPU busy %.0f%%, the command "
+                             "processor %.0f%%, the game held back %.0f%%)",
+                             tag, who, old_rule.resting ? "resting" : "working", duty_state(state), fps, 100.0 * w.gpu, 100.0 * w.cp,
+                             100.0 * w.held);
+                else
+                    host_log("%s: v0.2.38's rule agrees with rule 1 again after %.1f s apart - %s %s", tag,
+                             static_cast<double>(now - parted_at) / 1e9, who, duty_state(state));
+            }
+            parted = differ;
+        }
+    }
     if (g_rest_log)
-        host_log("%s: duty window: %.1f fps, the limiter %.0f%% (cap %.0f), cp %.0f%%, held %.1f%%, gpu %.0f%%%s - %s",
-                 tag, fps, 100.0 * w.slack, static_cast<double>(cap_fps), 100.0 * w.cp, 100.0 * w.held, 100.0 * w.gpu,
-                 w.loading ? ", loading" : "", duty_state(state));
+        host_log("%s: duty window: %.1f fps, p99 %s (%d frames), the limiter %.0f%% (cap %.0f%s), cp %.0f%%, held %.1f%%, gpu %.0f%%%s - %s",
+                 tag, fps, p99_text(win_p99).c_str(), w.frames, 100.0 * w.slack, static_cast<double>(cap_fps),
+                 w.paced ? ", the steady pace's" : "", 100.0 * w.cp, 100.0 * w.held, 100.0 * w.gpu, w.loading ? ", loading" : "",
+                 duty_state(state));
     if (step == gxvk_rest::kRest) {
         flag.store(true, std::memory_order_relaxed);
         c.rests.fetch_add(1, std::memory_order_relaxed);
@@ -759,10 +914,62 @@ void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
                      tag, who, 100.0 * w.slack, fps, static_cast<double>(cap_fps), 100.0 * w.cp, sw);
         break;
     case gxvk_rest::kEvGpuRest:
-        if (log)
+        if (state.phase == gxvk_rest::kGpuRest) {
+            c.gpu_trials.fetch_add(1, std::memory_order_relaxed);
+            if (log)
+                host_log("%s: %s rests for a GPU trial - the frame is the GPU's (busy %.0f%% of the window, %.1f fps working, the "
+                         "median of the last three): whether resting costs the frame here (%s=0: never rests; "
+                         "BBHOST_GXVK_REST_RULE=0: v0.2.38's rule)",
+                         tag, who, 100.0 * w.gpu, state.before, sw);
+        } else if (log) {
             host_log("%s: %s rests - the frame is the GPU's (busy %.0f%% of the window, %.0f fps): its draws are drawn in "
                      "order (%s=0: never)",
                      tag, who, 100.0 * w.gpu, fps, sw);
+        }
+        break;
+    case gxvk_rest::kEvGpuBack:
+        if (log)
+            host_log("%s: the GPU trial's rest ran %.1f fps against %.1f working before it (the GPU busy %.0f%%, the game held back "
+                     "%.0f%%): within 8%%, %s works again to compare",
+                     tag, state.middle, state.before, 100.0 * w.gpu, 100.0 * w.held, who);
+        break;
+    case gxvk_rest::kEvGpuKept:
+        c.gpu_kept.fetch_add(1, std::memory_order_relaxed);
+        if (log)
+            host_log("%s: the GPU trial rests %s - %.1f fps resting against %.1f working (%.1f before the rest, %.1f after it), "
+                     "its frames as even (the 99th percentile %s resting, %s working): the frame is the GPU's either way; it rests "
+                     "until the GPU has room or the place grows heavier",
+                     tag, who, state.gpu_found, state.gpu_ref, state.before, state.after, p99_text(state.rest_p99).c_str(),
+                     p99_text(state.work_p99).c_str());
+        break;
+    case gxvk_rest::kEvGpuWorks: {
+        c.gpu_works.fetch_add(1, std::memory_order_relaxed);
+        const bool fps_ok = state.gpu_cost_rest >= state.gpu_cost_work * (1.0 - gxvk_rest::kGpuSame);
+        if (state.uneven && fps_ok) c.uneven_trials.fetch_add(1, std::memory_order_relaxed);
+        char why[96];
+        if (state.uneven && fps_ok) std::snprintf(why, sizeof(why), "resting holds the frame rate, but its frames come less evenly");
+        else std::snprintf(why, sizeof(why), "its work shortens the frame %.1f%%",
+                           state.gpu_cost_rest > 0 ? 100.0 * (state.gpu_cost_work / state.gpu_cost_rest - 1.0) : 0.0);
+        if (log)
+            host_log("%s: the GPU trial keeps %s working - %.1f fps resting against %.1f working (%.1f before the rest, %.1f after "
+                     "it), the 99th percentile %s resting against %s working: %s; no GPU-bound rest here and the next probe in %.0f s",
+                     tag, who, state.gpu_cost_rest, state.gpu_cost_work, state.before, state.after, p99_text(state.rest_p99).c_str(),
+                     p99_text(state.work_p99).c_str(), why, static_cast<double>(state.interval_ns) / 1e9);
+        break;
+    }
+    case gxvk_rest::kEvGpuAsk:
+        c.gpu_asks.fetch_add(1, std::memory_order_relaxed);
+        if (log)
+            host_log("%s: %s works again after %.1f s to ask anew - the rest its GPU trial kept (%.1f fps resting), the GPU busy "
+                     "%.0f%%: a GPU trial again once the frame is the GPU's; the next ask in %.0f s",
+                     tag, who, rested_s, state.gpu_found, 100.0 * w.gpu, static_cast<double>(state.interval_ns) / 1e9);
+        break;
+    case gxvk_rest::kEvGpuHeavier:
+        c.gpu_heavier.fetch_add(1, std::memory_order_relaxed);
+        if (log)
+            host_log("%s: %s works again after %.1f s - resting ran %.1f fps against the %.1f its GPU trial found, the game held "
+                     "back %.0f%% (the GPU busy %.0f%%): a heavier place, asked anew",
+                     tag, who, rested_s, state.gpu_cost_rest, state.gpu_cost_work, 100.0 * w.held, 100.0 * w.gpu);
         break;
     case gxvk_rest::kEvProbe:
         c.probes.fetch_add(1, std::memory_order_relaxed);
@@ -794,8 +1001,9 @@ void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
         const double r = was_probe ? state.middle : (state.before + state.after) / 2, k = was_probe ? (state.before + state.after) / 2 : state.middle;
         if (log)
             host_log("%s: the %s rests %s - %.1f fps resting against %.1f working (%.1f, %.1f, %.1f), the game held back "
-                     "%.0f%% resting: %s%s%s; asked anew in %.0f s",
+                     "%.0f%% resting, the 99th percentile %s resting against %s working: %s%s%s; asked anew in %.0f s",
                      tag, what, who, r, k, state.before, state.middle, state.after, 100.0 * state.rest_held,
+                     p99_text(state.rest_p99).c_str(), p99_text(state.work_p99).c_str(),
                      r >= k * (1.0 - gxvk_rest::kCost) ? "resting costs the frame nothing here" : "the command processor holds nothing back, ",
                      r >= k * (1.0 - gxvk_rest::kCost) ? "" : who, r >= k * (1.0 - gxvk_rest::kCost) ? "" : " cannot shorten the frame",
                      static_cast<double>(state.interval_ns) / 1e9);
@@ -808,13 +1016,25 @@ void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
         const double k = was_probe ? (early ? state.before : (state.before + state.after) / 2) : state.middle;
         char third[32] = ", decided at once";
         if (!early) std::snprintf(third, sizeof(third), ", %.1f", state.after);
+        const bool uneven = !early && state.uneven && gxvk_rest::detail::rest_free(r, k, state.rest_held);
+        if (uneven) c.uneven_experiments.fetch_add(1, std::memory_order_relaxed);
+        char why[96];
+        if (uneven) std::snprintf(why, sizeof(why), "resting holds the frame rate, but its frames come less evenly");
+        else std::snprintf(why, sizeof(why), "its work shortens the frame %.1f%%", r > 0 ? 100.0 * (k / r - 1.0) : 0.0);
         if (log)
-            host_log("%s: the %s keeps %s working - %.1f fps resting against %.1f working (%.1f, %.1f%s): its work "
-                     "shortens the frame %.1f%%; the next probe in %.0f s",
-                     tag, what, who, r, k, state.before, state.middle, third, r > 0 ? 100.0 * (k / r - 1.0) : 0.0,
-                     static_cast<double>(state.interval_ns) / 1e9);
+            host_log("%s: the %s keeps %s working - %.1f fps resting against %.1f working (%.1f, %.1f%s), the 99th percentile %s "
+                     "resting against %s working: %s; the next probe in %.0f s",
+                     tag, what, who, r, k, state.before, state.middle, third, p99_text(early ? -1 : state.rest_p99).c_str(),
+                     p99_text(early ? -1 : state.work_p99).c_str(), why, static_cast<double>(state.interval_ns) / 1e9);
         break;
     }
+    case gxvk_rest::kEvGpuNoRest:
+        c.gpu_norest.fetch_add(1, std::memory_order_relaxed);
+        if (log)
+            host_log("%s: %s works again after %.1f s - the frame is the GPU's (busy %.0f%% of the window, %.0f fps) with no cap "
+                     "holding it: no GPU-bound rest (BBHOST_GXVK_REST_GPU=1: a trial decides); the next probe in %.0f s",
+                     tag, who, rested_s, 100.0 * w.gpu, fps, static_cast<double>(state.interval_ns) / 1e9);
+        break;
     case gxvk_rest::kEvCapWake:
         if (log)
             host_log("%s: %s works again after %.1f s - the frame waits %.0f%% of its time (%.0f fps, cap %.0f), the "
@@ -875,6 +1095,11 @@ void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading) {
 }
 
 std::string run_duty_report() { return duty_text(g_run_duty, "the run commit", list_resolve::run_resting()); }
+
+bool duty_reads_gpu_load() {
+    if (pool_mode()) return g_rest_on && !g_rest_always && !g_rest_cycle;
+    return list_resolve::duty_on() && !list_resolve::duty_always();
+}
 
 void draw_stored(std::uint64_t id, std::uint64_t ctx, std::uint64_t token_va, bool feed) {
     if (!g_ready.load(std::memory_order_acquire)) std::call_once(g_started, start);
@@ -1013,7 +1238,14 @@ void cp_look_end() {
 }
 
 void pool_report(bool at_exit) {
-    if (!pool_mode()) return;
+    if (!pool_mode()) {
+        // Stage 4b.5's lists run where the pool does not (their programs built by the submissions).
+        if (at_exit && list_token()) {
+            host_log("%s", list_token::report().c_str());
+            host_log("%s", list_token::report_items().c_str());
+        }
+        return;
+    }
     if (at_exit) {
         // Stopped and joined first: an exit through std::exit must not race them.
         g_stop.store(true, std::memory_order_release);
@@ -1027,6 +1259,10 @@ void pool_report(bool at_exit) {
         g_threads.clear();
     }
     report_line(at_exit);
+    if (at_exit && list_token()) {
+        host_log("%s", list_token::report().c_str());
+        host_log("%s", list_token::report_items().c_str());
+    }
 }
 
 }  // namespace gxvk_lists

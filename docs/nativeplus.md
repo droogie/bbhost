@@ -44,9 +44,10 @@ Lantern player's HDR lines, presets included, can be pasted into it.
 | Preset | Off, #1 to #3 (#1) | Off is the game's own SDR look, shown in HDR, without HDR highlights. Each numbered preset keeps its own settings (`hdr_preset`, `hdr_preset1..3`). |
 | Settings Mode | Simple, Intermediate, Advanced (Simple) | How many settings the page shows, as in RenoDX's mods; a hidden setting keeps its value. |
 | Tone Mapper | Vanilla+, PsychoV (Vanilla+) | `hdr_tonemapper` 5 or 4. |
-| Peak Brightness | 400 to 4000 nits (the display's) | `hdr_peak` / `hdr_peak_auto`: the display's peak as Windows reports it, until the slider sets one; Reset goes back to the display's. |
-| Game Brightness | 80 to 500 nits (203) | `hdr_paper_white`. |
-| UI Brightness | 48 to 500 nits (203) | `hdr_ui_nits`: the HUD and menus' white, whatever Game Brightness. |
+| Peak Brightness | 200 to 4000 nits (the display's) | `hdr_peak` / `hdr_peak_auto`: the display's peak as Windows reports it, until the slider sets one; Reset goes back to the display's. Nothing is brighter; above the display's real peak nothing more shows. |
+| Game Brightness | 80 to 500 nits (203) | `hdr_paper_white`: where the game's white lands, the whole picture's brightness. |
+| HUD Brightness | 20 to 500 nits (203) | `hdr_ui_nits`: the game's HUD and menus' white, whatever Game Brightness. It dims the HUD's own light evenly; the scene behind see-through panels keeps its brightness. |
+| Highlight Boost *(Vanilla+)* | 1.00 to 3.00 (1.00) | `hdr_highlight_boost`: how fast the lights climb towards the peak. 1.00 is the scene's own light; darks and mid tones do not change. |
 | Exposure, Highlights, Shadows *(Intermediate)*; Contrast, Saturation | 1.00, 50, 50, 50, 50 | Vanilla+: RenoDX's user grading. PsychoV: PsychoV-30's own parameters. Neutral at these values. |
 | Vanilla+ Highlights *(PsychoV, Vanilla+ Blend, Intermediate)* | 0 to 100 % (0) | PsychoV's highlights from its own curve (0) to Vanilla+'s brightness (100). |
 | Vanilla+ Shadows *(PsychoV, Vanilla+ Blend, Intermediate)* | 0 to 100 % (0) | PsychoV's shadows from its own curve (0) to the game's (100: Vanilla+'s blacks). `hdr_vplus_shadows`. |
@@ -55,6 +56,7 @@ Lantern player's HDR lines, presets included, can be pasted into it.
 | Color Grade Strength *(Advanced)* | 0 to 100 % (100) | The game's own color table: 100 is the game's look, 0 the image before it. |
 | Black Floor *(Advanced)* | 0 to 2 nits (0) | Takes the game's darkest greys down to true black (OLED). |
 | Bloom | 0 to 100 (50) | 50 is the game's, 0 removes it. |
+| Reset all | button | The selected preset's settings back to their defaults (each slider has its own Reset too). |
 | Compare *(Advanced)* | HDR, SDR | The game's own SDR picture; **F8** with the menus closed. Not saved. |
 
 With Native+ on, the PC Settings page's Bloom and Saturation are left as the game
@@ -94,18 +96,55 @@ colour settings.
 - **Color table.** Applied exactly as the game does up to white. Above white,
   and for colors outside BT.709 (RenoDX's gamut bridge), the color is brought
   inside the table's range, graded, then taken back out.
-- **HUD.** Told apart from the scene by comparing the frame with a copy of the
-  chain target taken just before the game's first Scaleform draw of the frame
-  (a frame without a HUD is its own copy); shown at UI Brightness.
+- **HUD.** A copy of the chain target is taken just before the game's first
+  Scaleform draw of the frame. Beside the game's copy of the finished frame
+  into a display buffer, one pass (`np_hud_share.frag`) compares the frame
+  with it and writes the HUD's share of each pixel's light into an R8 image
+  that belongs to that display buffer: 0 where nothing changed, the text's
+  coverage for white text, 0 for a black see-through panel (the scene behind
+  it keeps its light, highlights included). A frame with no HUD, or with no
+  scene (a loading screen, the title), has 0 everywhere: the game's own
+  picture at Game Brightness. The presenter shows that share of the pixel at
+  HUD Brightness and the rest as it is, so a soft edge has no dark rim, and
+  with HUD Brightness at Game Brightness the frame is shown exactly as the
+  chain holds it.
+- **A frame's HUD data is its own.** The share is written in the same place of
+  the command stream as the picture, into an image of the same display buffer,
+  so the two a present reads are one frame's - however far the game has
+  recorded ahead of the frame shown. (To v0.2.39 the copy was kept a frame in a
+  ring of four and looked up by display buffer at the present. The game has two
+  display buffers, so that was the copy of the frame two later as soon as the
+  game had recorded it: above 60 fps, where a frame is shown once the GPU has
+  run it and the game goes on at that moment, on nearly every present. The HUD
+  was then told against another frame, and the lights' HDR part went missing
+  wherever the two differed - a highlight trailing or jumping off its lamp as
+  the camera moved, most with an upscaler's high frame rates.)
 - **Presenting.** With an HDR10 or scRGB swapchain (Windows HDR on), the
   presenter draws the F9 menu into a layer of their own, then one pass
   (`np_output.frag`, the Native+ part of Lantern's `hdr_output.frag`) shows
-  the chain's frame, the HUD at UI Brightness, the layer at Game Brightness,
+  the chain's frame, the HUD at HUD Brightness, the layer at Game Brightness,
   and encodes PQ (BT.2020) or scRGB. The overlay (pointer, FPS counter,
   performance overlay) is drawn over the picture in that same pass, encoded
   for it at Game Brightness (`shaders/overlay_hdr.frag`), as the SDR pass draws
-  it. HDR10 metadata (`VK_EXT_hdr_metadata`) gives the peak and Game
-  Brightness.
+  it. HDR10 metadata (`VK_EXT_hdr_metadata`) gives the peak (the maximum
+  luminance and MaxCLL) and Game Brightness (MaxFALL), with each new
+  swapchain, and again half a second after the Peak or Game Brightness slider
+  last moved: the picture follows a slider at once, but new metadata on every
+  frame of a drag made a television run its own tone mapping each time.
+
+## With Frame generation
+
+Frame generation (AMD's, `host/framegen.h`) runs with Native+ HDR. AMD's
+swapchain is made HDR10 or scRGB as the presenter's own would be, and takes its
+HDR metadata through AMD's replacement of `vkSetHdrMetadataEXT`: the handle
+the presenter holds is AMD's own object, and the driver's function, called with
+it, crashed the game (v0.2.39 and before, as soon as both were on). The picture
+AMD takes the HUD out of the frame with is drawn by the presenting pass too -
+the frame's copy from before its HUD, tone mapped and encoded as the frame -
+so what is generated is the scene, and the HUD, the menus and the overlay stay
+as they are. `BBHOST_FG_HDR=0` presents every HDR frame as it is, none
+generated. An HDR10 surface that offers only `A2R10G10B10` (no format of
+AMD's) keeps the presenter's own swapchain: no frame generation there.
 
 ## With BBsuite
 
@@ -127,10 +166,16 @@ tone mapping, and the HDR goes through. Tested with BBsuite 1.0.7.3:
 - `BBHOST_NATIVEPLUS=1` (checks): the chain and its passes whatever the
   swapchain, or without one (`BBHOST_HEADLESS`): F12 captures then hold the
   chain's RGBA16F targets.
-- `BBHOST_HDR_DEBUG=1`: the pixels taken as the HUD in red.
+- `BBHOST_HDR_DEBUG=1`: the HUD's share of each pixel in red.
+- `BBHOST_HDR_SHARE_VIEW=1` (checks): the display buffer holds the HUD's share
+  in red in place of the picture, for a capture without an HDR display.
 - `BBHOST_NATIVEPLUS_INI=<file>`: another settings file.
 - `Native+:` lines: whether it runs and why not, each game shader replaced or
-  left as the game's (and why), each target made RGBA16F, the display's peak.
+  left as the game's (and why), each target made RGBA16F, the display's peak,
+  each HDR metadata sent (one once a slider rests), and every ten seconds the
+  presents counted by the HUD share they drew with: the frame's own display
+  copy's, a newer frame's in the same display buffer (the game had recorded
+  it since the flip; picture and share are still one frame's), or none.
 
 ## Known issues
 
@@ -138,17 +183,25 @@ tone mapping, and the HDR goes through. Tested with BBsuite 1.0.7.3:
   1 is the SDR presenter's.
 - Native+ HDR's replacements of the composite and the chain's passes are
   built for the stage's own bindings: a set per draw, bbhost's default.
-  `BBHOST_BINDLESS=1` (a test switch) turns bindless descriptors on all the
-  same, and then keeps those passes as the game's (logged). HDR turned on in
+  Bindless descriptors at On (PC Settings) or `BBHOST_BINDLESS=1` turns
+  bindless descriptors on all the same, and then keeps those passes as the
+  game's (logged). HDR turned on in
   the menu takes effect at the next start.
-- The HUD over very bright areas (the sun, a lamp) is brighter than UI
+- The HUD over very bright areas (the sun, a lamp) is brighter than HUD
   Brightness: over highlights the HUD and the scene blend. RenoDX's mods show
   the same.
+- Highlight Boost is Vanilla+'s; PsychoV has its own Highlights and Vanilla+
+  Highlights.
+- Frame generation's HUD-less picture is still looked up by display buffer
+  when a frame is presented (`host/framegen.h`), as the HUD's copy was.
 
 ## Credits
 
 - **Native+ HDR** by LRF17.
 - **Vanilla+** by **souperman9** (RenoDX Bloodborne mod).
+- The HUD's share of a pixel's light (the compare, and a frame's HDR data
+  kept with its own picture), Highlight Boost and the metadata's rest follow
+  **BBsuite**'s HDR (Bloodborne NextGen Suite), from its authors' notes.
 - **RenoDX** by Carlos Lopez (ShortFuse) and contributors, MIT: PsychoV-30,
   the user color grading, the hue correction, `CInfinityRollOff`, the gamut
   and LUT bridge, ported to GLSL

@@ -124,8 +124,10 @@ the game writes a save (at most every five minutes) a copy goes to
 `<data>/save-backups/`, and the newest eight are kept. To restore one, quit and
 copy its files over `<data>/saves/SPRJ0005`.
 
-The shader caches in `<data>/bbhost` (`translation-cache.bin`,
-`vulkan-pipeline-cache.bin`) belong to the shader translator that made them,
+The shader caches in `<data>/bbhost` (`translation-cache.bin` and
+`translation-cache-bindless.bin`, one for each of Bindless descriptors' two
+modes - a start reads only its own mode's - and `vulkan-pipeline-cache.bin`)
+belong to the shader translator that made them,
 which `shader-cache-build.txt` names. An update that leaves the translator
 alone keeps them, so it starts as fast as the build before it; one that
 changed the translator throws both away (`gpu: shader caches made by
@@ -143,7 +145,10 @@ again from them. A list `pipeline-list.bin` beside `bbhost` (or the one
 start has them too; such a list names the game's shaders, the player's own
 bundles supply them. `BBHOST_KEEP_SHADER_CACHE=1` keeps the caches anyway,
 `BBHOST_PIPELINE_MANIFEST=0` leaves the pipeline list out. The files are safe
-to delete: the next start builds them again.
+to delete: the next start builds them again. A translation cache's temporary
+(`translation-cache.bin.tmp<number>`) is what a write cut short left behind -
+the game ended from outside, a Steam stop for one, while it wrote the file -
+and the next start removes it.
 
 ## Controls
 
@@ -239,8 +244,11 @@ The setup window's Settings page has **Tooling and logging** (`[debug] tooling`;
 `BBHOST_TOOLING=0` or `1` for one run), off by default since v0.2.38 - they
 cost frame rate - and on for a run started with `run-bbhost.bat`: the log itself, the
 periodic reports in it, the stall detector, the GPU busy meter beside the FPS
-counter, the bottleneck meter's `perf summary:` lines, which say what limits
-the frame rate ([docs/performance.md](performance.md)), and the history of
+counter (it runs anyway where the draw pool's duty or the recorder's rest
+decides by the GPU's load - by default everywhere:
+[docs/rendering.md](rendering.md)), the bottleneck meter's `perf summary:`
+lines, which say what limits the frame rate
+([docs/performance.md](performance.md)), and the history of
 recent draws. Off gives the game the time they take, and nothing is logged -
 not bbhost's lines, not the game's own prints - and on Windows no log window
 opens: bbhost.exe is a GUI program, whose log takes the file or pipe it was
@@ -270,11 +278,19 @@ without it: its title screen would otherwise be a flat green picture.
 resets it, nothing can be drawn again in that session; bbhost stops the sound,
 says so in a box and exits. Loading screens run with the GPU's progress
 markers, so the log of a hang in one names the draw that hung and how far past
-it the GPU had got - send that log. `set BBHOST_GPU_CHECKPOINTS=amd` in
-run-bbhost.bat (`BBHOST_GPU_CHECKPOINTS=amd` before the command on Linux)
-marks the whole game, at some cost to the frame rate. Overlays that hook Vulkan are a common cause: OBS's game capture is
+it the GPU had got - send that log. `set BBHOST_GPU_CHECKPOINTS=markers` in
+run-bbhost.bat (`BBHOST_GPU_CHECKPOINTS=markers` before the command on Linux)
+marks the whole game, at some cost to the frame rate (`amd`, its first name,
+does the same). Overlays that hook Vulkan are a common cause: OBS's game capture is
 kept out automatically on AMD cards (`[video] obs_capture` changes that), and
-OBS's Window Capture records bbhost without any hook.
+OBS's Window Capture records bbhost without any hook. If it happens in loading
+screens on an NVIDIA card under Windows, `set BBHOST_RINGS_IN_VRAM=0` keeps the
+buffers the CPU writes every frame (the constants and parameters every draw
+reads) in system memory instead of video memory: an RTX 3070 Ti Laptop GPU lost
+the device in loading screens 5 times in 1,484 with them in video memory in
+November and in none of 1,870 with them in system memory, which costs it about
+3% of the frame rate where the GPU sets the pace. Releases since run with them
+in video memory, as every release up to v0.2.39 did.
 
 **A crash just after arriving somewhere, with `fmod ring:` in the log.** FMOD,
 the game's sound library, lists every sound it has loaded, and it frees the one
@@ -347,7 +363,7 @@ the start, says which of these the GPU is and what decided each part:
 | One with less free | copies in video memory, within a budget | imported a 16 MB window at a time | given back in play (kept on NVIDIA's driver, whose free of each chunk stalls a frame) | let go (kept on NVIDIA's driver under Windows) |
 | One with under 12 GB in all its memory heaps | read where they are | imported whole | kept | (no windows) |
 | An integrated GPU with 8 GB of video memory or more | copies in video memory | a window at a time under Windows, whole under Linux | given back under Windows | let go |
-| A smaller integrated GPU (a Steam Deck too) | read where they are | a window at a time under Windows, whole under Linux | given back under Windows | let go |
+| A smaller integrated GPU (a Steam Deck too) | read where they are | a window at a time under Windows, whole under Linux | given back under Windows | let go (under Linux at loads) |
 
 `BBHOST_GXVK_BUFFERS`, `BBHOST_GXVK_BUFFERS_BUDGET_MB`,
 `BBHOST_IMPORT_WINDOWS` (or `import_windows` under `[gpu]`),
@@ -360,7 +376,23 @@ they are all kept: its import of a window wanted again took 23-57 ms, and
 the frame that wanted it waited. `BBHOST_IMPORT_RETIRE=0` keeps them all,
 `=1` lets them go on any GPU that imports by window, `=2` only counts in the
 log what `=1` would have let go; `BBHOST_IMPORT_RETIRE_S=<s>` sets the
-minute.
+minute. `BBHOST_IMPORT_RETIRE_AT=loads` lets them go at a load instead (by
+the same minute, once the loading screen has been up two seconds), and in play
+only while the heap they lie in holds more than 85% of the driver's budget
+for it, one 16 MiB window at most every four seconds - the default on a
+smaller integrated GPU under Linux (the Steam Deck kit), where a free in play
+was followed within a second or two by most of the submissions in play that
+took 100 ms or more; `anytime`, the default elsewhere, lets them go in play as
+they come.
+
+Since v0.2.40 a smaller integrated GPU under Linux (a Steam Deck) also gives
+the game's constant buffers homes of their own in system memory by default,
+bound by handle instead of looked up on the command processor at each draw:
+112 MiB with the ring their copy-backs are captured in ([rendering.md](rendering.md)).
+Under Windows an integrated GPU keeps them off by default until they are
+measured there, and under Linux so does one with 8 GB of video memory or
+more. `BBHOST_GXVK_HOMES_APU=0` turns them off, `=1` on; the log's
+`gxvk homes:` line says which.
 
 Every 1,800 flips (`BBHOST_VRAM_REPORT_FLIPS=<n>` changes it) the log also
 says where the video memory goes: `gpu: video memory (MiB)`
@@ -447,7 +479,34 @@ the copies leave the mirrors' cushion above the reserve alone, and when
 video memory falls under it the idle ones go first and an emptied block
 goes back to the driver. Without them the mirrors carried the meshes, and
 on a 4 GB card a mirror refused room made its draws read their vertices
-across the bus.
+across the bus. While the copies or the mirrors are refused room on a
+graphics card, the image heap gives its idle room back at once: after a
+load its blocks hold much free room that the copies cannot use, so the
+targets' drain empties the next nearly empty block two seconds after the
+last (30 s otherwise), passes over a block holding something it cannot move,
+and an emptied block goes back to the driver at once instead of after 10 s
+(`BBHOST_HEAP_DRAIN_FOR_COPIES=0` keeps the old pace). Held to a 4 GB card's
+budget at 2560x1600, an RTX 4070 drew Old Yharnam at 70 fps uncapped with
+the scene's geometry read across the bus for the whole visit; with this it
+was back to 102 within seconds of each arrival.
+
+In some arrivals the targets' blocks also hold the surfaces the GPU wrote
+while the area loaded, and there the drain used to stop short: the
+arrival's render targets made a new block beside the one being emptied, or
+took the other blocks' holes so the block's last few targets found none,
+or a block was passed over for the GPU-written surfaces in it. So while the
+copies are refused room the drain finishes the block it began: what the
+other blocks' holes cannot take of a block's last 64 MiB gets video memory
+of its own (the block goes back for its 256 MiB), the surfaces the GPU
+wrote move with the block however many there are, and a pause the drain
+began before the copies were refused is cut short; and the image heap puts
+an image in the block being emptied rather than make a new block beside
+it, and begins no drain in the first 3 s after a load, while the area makes
+its render targets (`BBHOST_HEAP_DRAIN_FINISH=0` keeps the drain as above).
+Held to a 4 GB card's budget at 2560x1600, the RTX 4070 was back to full
+speed within 2-18 s of every Old Yharnam arrival and 1-6 s at Central
+Yharnam; without it one Old Yharnam arrival in three stayed at 70-88 fps
+uncapped (the GPU 10-14 ms a flip against 7) for the whole visit.
 
 **Task Manager shows more GPU memory than shadPS4.** Task Manager's GPU
 columns for a process count two things: *dedicated GPU memory* is the card's
@@ -775,6 +834,22 @@ held every frame two refreshes behind (`BBHOST_PRESENT_ON_ARRIVAL=0` brings that
 back, to compare). Every 300 flips the log's `pacing:` line says how late the
 clock's ticks woke and how long flips took from queued to shown and to
 completed.
+After a load the game can come back with its frames ready just after the tick
+its wait for a flip would have met: the wait then never blocks, and its frames
+follow its own timing instead of the display's, unevenly against the refresh
+(at 30 it then hands over its whole frame just before each flip, which the
+command processor records 8-12 ms later). The flip keeper puts it back on the
+tick: once the game has asked for its flip late three frames in a row at its
+pace, one flip completes a tick or a few later, at most once in 300 ticks.
+`BBHOST_FLIP_KEEPER=2` (the default) runs it at every cap that is the display's
+rate or a half or a third of it (60 or 30 on a 60 Hz display, 30 on a 90 Hz one,
+40 on a 40 Hz one), `=1` only at 60 on a 60 Hz display, and `=0` turns it off.
+On the tick a finished frame waits for its flip; with a fast GPU, frames off the
+tick reached the screen up to ~18 ms sooner, at uneven frame times.
+`BBHOST_FLIP_TIMELINE=1` logs each flip's timeline: when the game called it
+against the clock, how much of its frame came just before, and when the command
+processor had it. `=2` adds each frame's latency: when its submissions came, when
+the game's main loop began it and last read the pad, and when the GPU had run it.
 A flip completes - and what the frame used goes back to the game - only once
 the GPU has rendered that frame: on the console a flip is the GPU reaching it,
 and the game writes the next frames' data over what a completed frame read. A

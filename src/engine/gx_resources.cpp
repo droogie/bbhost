@@ -49,6 +49,7 @@
 #include "host/gpu.h"
 #include "host/gxvk.h"
 #include "host/gxvk_homes.h"
+#include "host/mw_native.h"
 #include "host/rt_extent.h"
 #include "host/run_lookups.h"
 #include "log.h"
@@ -201,6 +202,20 @@ constexpr std::uint64_t kScaleformTexInit = 0x7a1d30, kScaleformUnmap = 0x7a3270
 constexpr std::uint8_t kScaleformUnmapPrologue[14] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x49, 0x89, 0xfe, 0x48, 0x8b, 0x5e, 0x50};
 // push rbp; mov rbp, rsp; push r15; push r14; push r12; push rbx; sub rsp, 0x60
 constexpr std::uint8_t kScaleformReleasePrologue[15] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x60};
+// Stage 7 (host/mw_native.h, BBHOST_YEBIS_OBJECTS / BBHOST_PPFX_OBJECTS):
+// YEBIS's view creators, each (device, resource, description, view** out) -
+// CreateShaderResourceView (device slot 7 -> 0x15dd890), CreateRenderTargetView
+// (slot 9 -> 0x15dc040), CreateDepthStencilView (slot 10 -> 0x15ed550): a
+// 0xf8-byte view, its resource at +0x80, a shader-resource view's T# at +0x94
+// (what YEBIS's binds copy into its stage arrays), a render-target view's mip
+// at +0x9c - and the wrapper YEBIS makes of a GX texture (0x15e0280(device, ?,
+// Gnm texture, ?, texture** out): the frame's colour and depth PPFX hands it):
+// a 0x1c0-byte YEBIS texture over the GX texture's memory (+0x98), with a view
+// of its own at +0x1b8 when it has one mip. A view is registered as GX's are
+// (register_object): an id, the T#'s hash, its resource's generation.
+constexpr std::uint64_t kYebisCreateSrv = 0x15dd890, kYebisCreateRtv = 0x15dc040, kYebisCreateDsv = 0x15ed550, kYebisWrapTexture = 0x15e0280;
+constexpr std::uint8_t kYebisSrvPrologue[17] = {BB_PUSH6, 0x48, 0x83, 0xec, 0x38};                    // sub rsp, 0x38
+constexpr std::uint8_t kYebisRtvPrologue[20] = {BB_PUSH6, 0x48, 0x81, 0xec, 0xa8, 0x00, 0x00, 0x00};  // sub rsp, 0xa8
 #undef BB_PUSH6
 // push rbp; mov rbp, rsp; push r15; push r14; push rbx; push rax; mov r14, rdi; mov rdi, [r14]
 constexpr std::uint8_t kBufferReleasePrologue[16] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56,
@@ -210,7 +225,7 @@ constexpr std::uint8_t kDtorHead[9] = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48,
 
 enum Kind : std::uint8_t {
     kBuffer = 1, kTexture = 2, kTexture3D = 3, kMapCall = 4, kTsharp = 5, kResource1D = 6, kObject = 7, kPoolCall = 8,
-    kYebisCreate = 9, kYebisMapCall = 10, kScaleformInit = 11, kYebisUpdateCall = 12, kScaleformUnmapCall = 13
+    kYebisCreate = 9, kYebisMapCall = 10, kScaleformInit = 11, kYebisUpdateCall = 12, kScaleformUnmapCall = 13, kYebisView = 14
 };
 
 struct Pending {
@@ -441,6 +456,69 @@ void register_object(std::uint64_t object, std::uint32_t extent = 0, std::uint64
         }
     }
     g_obj_full.fetch_add(1, std::memory_order_relaxed);  // its draws find no id and take the address path
+}
+
+// Stage 7 (host/mw_native.h): YEBIS's views by object, apart from GX's table
+// above. They come and go every frame - PPFX wraps the frame's colour and
+// depth anew each frame, a view of its own with each, and YEBIS's passes make
+// views over them - so in GX's table (never emptied: GX makes its views at
+// area loads) they filled it within minutes, and GX's own objects made after
+// went without ids. Here a view's slot is its address's, direct-mapped: the
+// newest view at a slot replaces the one before (a view found nowhere takes
+// the address path), and a lookup checks the slot still holds it after
+// reading it.
+//
+// A view's id is stable across those re-creations: the same kind of view of
+// the same resource (its generation) with the same T# (its words' hash) and
+// size is given the id it had - so stage 2's entry by id (the renderer's
+// texture_view_by_id, direct-mapped by id) is made once, not once a frame,
+// and the ids the views take stay few.
+struct YebisViewSlot {
+    std::atomic<std::uint64_t> object{0};  // stored last; 0 while it is written
+    std::atomic<std::uint32_t> id{0}, extent{0};
+    std::atomic<std::uint64_t> gen{0};
+};
+constexpr std::uint32_t kYebisViewSlots = 1u << 16;
+YebisViewSlot g_yebis_view[kYebisViewSlots];
+std::mutex g_yebis_ids_mu;
+std::unordered_map<std::uint64_t, std::uint32_t> g_yebis_ids;  // (kind, generation, T# hash, size) -> id, under g_yebis_ids_mu
+std::atomic<std::uint64_t> g_yebis_ids_new{0}, g_yebis_ids_reused{0}, g_yebis_ids_reset{0};
+std::uint32_t yebis_view_slot(std::uint64_t view) {
+    return static_cast<std::uint32_t>(((view >> 4) * 0x9e3779b97f4a7c15ull) >> 48) & (kYebisViewSlots - 1);
+}
+void register_yebis_view(std::uint32_t what, std::uint64_t view, std::uint32_t extent, std::uint64_t words, std::uint64_t gen) {
+    if (!view) return;
+    std::uint64_t key = 1469598103934665603ull;
+    for (const std::uint64_t v : {static_cast<std::uint64_t>(what), gen, words, static_cast<std::uint64_t>(extent)}) key = (key ^ v) * 1099511628211ull;
+    key |= 1;
+    std::uint32_t id = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_yebis_ids_mu);
+        if (const auto it = g_yebis_ids.find(key); it != g_yebis_ids.end()) {
+            id = it->second;
+            g_yebis_ids_reused.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            if (g_yebis_ids.size() >= 32768) {  // (descriptions that never come back: let go, their views get new ids)
+                g_yebis_ids.clear();
+                g_yebis_ids_reset.fetch_add(1, std::memory_order_relaxed);
+            }
+            id = g_obj_next.fetch_add(1, std::memory_order_relaxed);
+            g_yebis_ids.emplace(key, id);
+            g_yebis_ids_new.fetch_add(1, std::memory_order_relaxed);
+            if (gen) {
+                IdGen& ig = g_id_gen[id & (kIdGenSlots - 1)];
+                ig.id.store(0, std::memory_order_relaxed);
+                ig.gen.store(gen, std::memory_order_relaxed);
+                ig.id.store(id, std::memory_order_release);
+            }
+        }
+    }
+    YebisViewSlot& s = g_yebis_view[yebis_view_slot(view)];
+    s.object.store(0, std::memory_order_relaxed);
+    s.id.store(id, std::memory_order_relaxed);
+    s.extent.store(extent, std::memory_order_relaxed);
+    s.gen.store(gen, std::memory_order_relaxed);
+    s.object.store(view, std::memory_order_release);
 }
 
 bool g_trace = false;  // BBHOST_GX_MAP_TRACE
@@ -1178,6 +1256,18 @@ GUEST_ABI std::int64_t yebis_tex2d_dtor_hook(std::uint64_t, const std::uint64_t*
     return 0;
 }
 
+// Stage 7: YEBIS's view creators and its wrapper of a GX texture (above): the
+// object comes back through `out` (rcx; r8 for the wrapper).
+std::atomic<std::uint64_t> g_yebis_views[5] = {}, g_yebis_views_gen[5] = {}, g_yebis_views_extent[5] = {}, g_yebis_wrap_no_view{0};
+template <std::uint64_t What>  // 1 shader-resource view, 2 render-target view, 3 depth-stencil view, 4 a GX texture's wrapper
+GUEST_ABI std::int64_t yebis_view_hook(std::uint64_t, const std::uint64_t* saved) {
+    Pending p{saved[6], kYebisView, What == 4 ? saved[1] : saved[2], What == 4 ? 0 : saved[4], 0};
+    p.extra = What;
+    t_pending.push_back(p);
+    const_cast<std::uint64_t*>(saved)[6] = reinterpret_cast<std::uint64_t>(&gx_res_ret);
+    return 0;
+}
+
 GUEST_ABI std::int64_t scaleform_init_hook(std::uint64_t, const std::uint64_t* saved) {
     Pending p{saved[6], kScaleformInit, 0, saved[5], 0};
     t_pending.push_back(p);
@@ -1188,7 +1278,7 @@ GUEST_ABI std::int64_t scaleform_init_hook(std::uint64_t, const std::uint64_t* s
 // A Scaleform texture plane as a resource of the registry's
 // (BBHOST_RES_SCALEFORM): a 2D texture over [memory, +size) with its data in,
 // a new generation - unless a live GX resource holds that memory already.
-void register_scaleform_plane(std::uint64_t texture, unsigned plane, std::uint64_t memory, std::uint32_t size) {
+void register_scaleform_plane(std::uint64_t texture, unsigned plane, std::uint64_t memory, std::uint32_t size, const std::uint32_t* tsharp) {
     const std::uint64_t key = scaleform_key(texture, plane);
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -1212,6 +1302,15 @@ void register_scaleform_plane(std::uint64_t texture, unsigned plane, std::uint64
     e.info.created_submit = hle_gnm_submitted_total();
     e.info.initial_data = true;
     e.info.write_seq = g_write_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    // S7.4: its T#'s view by an id of its own, the id's generation the plane's (targets and views by generation).
+    if (tsharp) {
+        e.info.view_words = gx_words_hash(reinterpret_cast<const std::uint8_t*>(tsharp));
+        e.info.view_id = g_obj_next.fetch_add(1, std::memory_order_relaxed);
+        IdGen& ig = g_id_gen[e.info.view_id & (kIdGenSlots - 1)];
+        ig.id.store(0, std::memory_order_relaxed);
+        ig.gen.store(e.info.gen, std::memory_order_relaxed);
+        ig.id.store(e.info.view_id, std::memory_order_release);
+    }
     g_sf_registered.fetch_add(1, std::memory_order_relaxed);
     register_entry(e.holder, e);
 }
@@ -1236,7 +1335,7 @@ void note_scaleform_texture(std::uint64_t texture) {
                      i, (t[2] & 0x3fff) + 1, ((t[2] >> 14) & 0x3fff) + 1, (t[1] >> 20) & 0x3f, static_cast<unsigned long long>(memory), size);
         }
         if (!memory || memory == ~0ull || !size) continue;
-        if (g_res_scaleform) register_scaleform_plane(texture, i, memory, size);
+        if (g_res_scaleform) register_scaleform_plane(texture, i, memory, size, t);
         if (!g_census) continue;
         std::lock_guard<std::mutex> lk(g_mu);
         g_yebis_by_memory[memory] = YebisObject{texture, size, 8};
@@ -1605,6 +1704,42 @@ extern "C" GUEST_ABI std::uint64_t gx_res_after(std::uint64_t result) {
             if (!p.extra) gxvk::census_handout(p.holder, result, p.type);
             gxvk::arena_handout(p.holder, result, p.extra != 0);
         }
+    } else if (p.kind == kYebisView) {
+        // A YEBIS view made (or a GX texture wrapped): registered as GX's views
+        // are, by its resource's generation - a YEBIS 2D texture's own (the
+        // registry keeps them, BBHOST_RES_YEBIS), a wrapped GX texture's GX
+        // resource's - found by the resource's memory (+0x98).
+        const std::uint32_t what = static_cast<std::uint32_t>(p.extra);
+        std::uint64_t object = 0, view = 0, resource = 0, memory = 0;
+        if (static_cast<std::uint32_t>(result) == 0 && p.out && rd(p.out, &object) && object && what >= 1 && what <= 4) {
+            view = object;
+            if (what == 4 && (!rd(object + 0x1b8, &view) || !view)) {
+                g_yebis_wrap_no_view.fetch_add(1, std::memory_order_relaxed);  // more than one mip: no view of its own
+                view = 0;
+            }
+        }
+        if (view && rd(view + 0x80, &resource) && resource) rd(resource + 0x98, &memory);
+        if (view) {
+            GxResourceInfo info;
+            const std::uint64_t gen = memory && gx_resource_at(memory, 1, &info) && info.memory == memory ? info.gen : 0;
+            std::uint64_t words = 0;
+            if (what == 1 || what == 4) {  // its T#, as the binds copy it (a wrapper's own view is one too)
+                std::uint8_t w[32];
+                if (host_read_safe(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(view + 0x94)), w, sizeof(w))) words = gx_words_hash(w);
+            }
+            std::uint32_t extent = 0;
+            if (what == 2 || what == 3) {  // a target's size at its mip, as gx_view_extent gives GX's
+                GxTextureExtent t;
+                std::uint32_t mip = 0;
+                if (memory && gx_texture_extent(memory, &t) && t.width && t.height && (what == 3 || rd(view + 0x9c, &mip)) && mip < 16) {
+                    extent = std::max<std::uint32_t>(1, t.width >> mip) << 16 | std::max<std::uint32_t>(1, t.height >> mip);
+                }
+            }
+            register_yebis_view(what == 4 ? 1 : what, view, extent, words, gen);  // (a wrapper's own view is a shader-resource view)
+            g_yebis_views[what].fetch_add(1, std::memory_order_relaxed);
+            if (gen) g_yebis_views_gen[what].fetch_add(1, std::memory_order_relaxed);
+            if (extent) g_yebis_views_extent[what].fetch_add(1, std::memory_order_relaxed);
+        }
     } else if (p.kind == kObject) {
         std::uint64_t object = 0;
         if (p.type == 5) {
@@ -1771,6 +1906,17 @@ void gx_resources_install(ElfImage* image) {
         dtor_with(kYebisTex2DDelete, kYebisTex2DVtable, reinterpret_cast<void*>(&yebis_tex2d_dtor_hook));
         g_yebis_texture_vtable = at(kYebisTex2DVtable) + 0x10;  // (the vtable's address point, as the destructor stores it)
     }
+    // Stage 7: YEBIS's views by id (BBHOST_YEBIS_OBJECTS), the wrapped GX
+    // textures' views by the GX resource (BBHOST_PPFX_OBJECTS). Their ids come
+    // from the creators, as GX's do: a view made later at the same address
+    // gets a new one.
+    if (g_res_yebis && (mw_native::yebis_objects() || mw_native::ppfx_objects())) {
+        hook(kYebisCreateSrv, kYebisSrvPrologue, sizeof(kYebisSrvPrologue), reinterpret_cast<void*>(&yebis_view_hook<1>), 0);
+        hook(kYebisCreateRtv, kYebisRtvPrologue, sizeof(kYebisRtvPrologue), reinterpret_cast<void*>(&yebis_view_hook<2>), 0);
+        hook(kYebisCreateDsv, kYebisRtvPrologue, sizeof(kYebisRtvPrologue), reinterpret_cast<void*>(&yebis_view_hook<3>), 0);
+        if (mw_native::ppfx_objects())
+            hook(kYebisWrapTexture, kYebisSrvPrologue, sizeof(kYebisSrvPrologue), reinterpret_cast<void*>(&yebis_view_hook<4>), 0);
+    }
     g_res_scaleform = [] {
         const char* e = std::getenv("BBHOST_RES_SCALEFORM");
         return !(e && e[0] == '0');
@@ -1917,6 +2063,20 @@ std::uint32_t gx_object_lookup(std::uint64_t object, std::uint64_t* words) {
     return 0;
 }
 
+bool gx_yebis_view(std::uint64_t view, std::uint32_t* id, std::uint32_t* extent, std::uint64_t* gen) {
+    if (!view) return false;
+    const YebisViewSlot& s = g_yebis_view[yebis_view_slot(view)];
+    if (s.object.load(std::memory_order_acquire) != view) return false;
+    const std::uint32_t i = s.id.load(std::memory_order_relaxed), e = s.extent.load(std::memory_order_relaxed);
+    const std::uint64_t g = s.gen.load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (s.object.load(std::memory_order_relaxed) != view) return false;  // (another view took the slot meanwhile)
+    if (id) *id = i;
+    if (extent) *extent = e;
+    if (gen) *gen = g;
+    return true;
+}
+
 std::uint32_t gx_object_id(std::uint64_t object) {
     if (!object) return 0;
     const std::uint32_t h = obj_slot(object);
@@ -2052,6 +2212,134 @@ bool gx_resource_at(std::uint64_t va, std::size_t bytes, GxResourceInfo* out) {
     g_lookup_hits.fetch_add(1, std::memory_order_relaxed);
     if (out) *out = r;
     return true;
+}
+
+namespace {
+// Why a Scaleform texture binding found no plane's id: no plane starts at its memory (a GX resource's, a plane laid
+// over one, inside a plane), or one does with another T#.
+std::atomic<std::uint64_t> g_sfv_gx{0}, g_sfv_none{0}, g_sfv_words{0}, g_sfv_found{0};
+// The game's own textures Scaleform draws (a GX resource's memory: they never pass Texture::Initialize, so no plane
+// of Scaleform's is made over them): each T# over a live GX texture by an id of its own, made at its first binding
+// and good while the resource there is the one it was made over (its generation) - a later resource at that memory,
+// or another T# over it, has another id. Under g_mu; by memory and the T#'s words.
+struct GxTextureView {
+    std::uint64_t memory = 0, words = 0, gen = 0;
+    std::uint32_t id = 0;
+};
+std::unordered_map<std::uint64_t, GxTextureView> g_sf_gx_views;
+constexpr std::size_t kSfGxViewsMax = 8192;  // (T#s that never come back: let go, their next bindings get new ids)
+std::atomic<std::uint64_t> g_sfv_gx_id{0}, g_sfv_gx_made{0}, g_sfv_gx_reset{0}, g_sfv_gx_buffer{0};
+// S7.4: the render thread's answers for Scaleform's draws - a binding's view id and a target's generation and extent -
+// remembered while the registry's shape (g_shape_gen) stands, as gx_buffer_end's memo is (host/run_lookups.h: each
+// change of the shape moves it before the lock is let go): a binding or target met since the shape last moved takes
+// no lock and walks no map. Direct-mapped, each entry tagged with the shape it was answered at.
+struct SfViewMemo {
+    std::uint64_t shape = 0, memory = 0, words = 0;
+    std::uint32_t id = 0;
+};
+struct SfExtentMemo {
+    std::uint64_t shape = 0, memory = 0;
+    GxTextureExtent ext{};
+};
+thread_local SfViewMemo t_sf_view_memo[64];
+thread_local SfExtentMemo t_sf_extent_memo[16];
+std::atomic<std::uint64_t> g_sfv_memo{0}, g_sfe_memo{0}, g_sfe_looked{0};
+}  // namespace
+std::uint32_t gx_scaleform_view_id(std::uint64_t memory, const std::uint32_t* words) {
+    if (!memory || !words) return 0;
+    const std::uint64_t hash = gx_words_hash(reinterpret_cast<const std::uint8_t*>(words));
+    const std::uint64_t shape = g_shape_gen.load(std::memory_order_acquire);
+    SfViewMemo& memo = t_sf_view_memo[((memory ^ hash) * 0x9e3779b97f4a7c15ull) >> 58];
+    if (memo.shape == shape && memo.memory == memory && memo.words == hash) {
+        g_sfv_memo.fetch_add(1, std::memory_order_relaxed);
+        return memo.id;
+    }
+    const std::uint32_t id = gx_scaleform_view_id_locked(memory, hash);
+    memo.shape = shape;
+    memo.memory = memory;
+    memo.words = hash;
+    memo.id = id;
+    return id;
+}
+// A Scaleform target's generation and extent (gx_texture_extent), remembered as above while the shape stands; only
+// an answer with a generation is kept (a texture's extent never changes, its generation only with a new resource).
+bool gx_scaleform_target_extent(std::uint64_t memory, GxTextureExtent* out) {
+    const std::uint64_t shape = g_shape_gen.load(std::memory_order_acquire);
+    // (Targets lie on large alignments: their low bits say nothing. A draw asks for its colour and its depth target, so
+    // an index of the low bits alone put both in one entry, each evicting the other.)
+    SfExtentMemo& memo = t_sf_extent_memo[(memory * 0x9e3779b97f4a7c15ull) >> 60];
+    if (memo.shape == shape && memo.memory == memory) {
+        g_sfe_memo.fetch_add(1, std::memory_order_relaxed);
+        *out = memo.ext;
+        return true;
+    }
+    g_sfe_looked.fetch_add(1, std::memory_order_relaxed);
+    if (!gx_texture_extent(memory, out)) return false;
+    if (out->gen) {
+        memo.shape = shape;
+        memo.memory = memory;
+        memo.ext = *out;
+    }
+    return true;
+}
+std::uint32_t gx_scaleform_view_id_locked(std::uint64_t memory, std::uint64_t hash) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    const auto it = g_by_memory.find(memory);
+    if (it != g_by_memory.end() && !(it->second & kScaleformKey)) {
+        const auto h = g_by_holder.find(it->second);
+        if (h == g_by_holder.end() || !h->second.info.alive || h->second.info.type < 2) {
+            (h != g_by_holder.end() && h->second.info.alive ? g_sfv_gx_buffer : g_sfv_gx).fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
+        const std::uint64_t gen = h->second.info.gen;
+        const std::uint64_t key = memory ^ (hash * 0x9e3779b97f4a7c15ull);
+        auto v = g_sf_gx_views.find(key);
+        if (v == g_sf_gx_views.end()) {
+            if (g_sf_gx_views.size() >= kSfGxViewsMax) {
+                g_sf_gx_views.clear();
+                g_sfv_gx_reset.fetch_add(1, std::memory_order_relaxed);
+            }
+            v = g_sf_gx_views.emplace(key, GxTextureView{}).first;
+        }
+        GxTextureView& gv = v->second;
+        if (!gv.id || gv.memory != memory || gv.words != hash || gv.gen != gen) {
+            gv.memory = memory;
+            gv.words = hash;
+            gv.gen = gen;
+            gv.id = g_obj_next.fetch_add(1, std::memory_order_relaxed);
+            IdGen& ig = g_id_gen[gv.id & (kIdGenSlots - 1)];
+            ig.id.store(0, std::memory_order_relaxed);
+            ig.gen.store(gen, std::memory_order_relaxed);
+            ig.id.store(gv.id, std::memory_order_release);
+            g_sfv_gx_made.fetch_add(1, std::memory_order_relaxed);
+        }
+        g_sfv_gx_id.fetch_add(1, std::memory_order_relaxed);
+        return gv.id;
+    }
+    if (it == g_by_memory.end() || !(it->second & kScaleformKey)) {
+        (it != g_by_memory.end() ? g_sfv_gx : g_sfv_none).fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    const auto h = g_by_holder.find(it->second);
+    if (h == g_by_holder.end() || !h->second.info.alive || !h->second.info.view_id || h->second.info.view_words != hash) {
+        g_sfv_words.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    g_sfv_found.fetch_add(1, std::memory_order_relaxed);
+    return h->second.info.view_id;
+}
+std::string gx_scaleform_view_report() {
+    using ull = unsigned long long;
+    char b[480];
+    std::snprintf(b, sizeof(b),
+                  "answered by the render thread's memo %llu; looked up: by a plane's id %llu, by the id of a T# over a GX texture %llu "
+                  "(ids made %llu, let go %llu times); not: a GX resource's memory, no live texture there %llu (a buffer's %llu), no "
+                  "plane there %llu, the plane's T# another %llu; targets' generations: from the memo %llu, looked up %llu",
+                  static_cast<ull>(g_sfv_memo.load()), static_cast<ull>(g_sfv_found.load()), static_cast<ull>(g_sfv_gx_id.load()),
+                  static_cast<ull>(g_sfv_gx_made.load()), static_cast<ull>(g_sfv_gx_reset.load()), static_cast<ull>(g_sfv_gx.load()),
+                  static_cast<ull>(g_sfv_gx_buffer.load()), static_cast<ull>(g_sfv_none.load()), static_cast<ull>(g_sfv_words.load()),
+                  static_cast<ull>(g_sfe_memo.load()), static_cast<ull>(g_sfe_looked.load()));
+    return b;
 }
 
 namespace {
@@ -2387,6 +2675,19 @@ void gx_resources_report() {
                  static_cast<ull>(g_yebis_destroyed.load()), static_cast<ull>(g_yebis_destroyed_unknown.load()), live,
                  static_cast<ull>(live_bytes >> 20), maps.empty() ? " none;" : maps.c_str(), static_cast<ull>(g_yebis_map_own.load()),
                  static_cast<ull>(g_yebis_map_other.load()));
+    }
+    if (g_yebis_views[1].load() || g_yebis_views[2].load() || g_yebis_views[3].load() || g_yebis_views[4].load()) {
+        // Stage 7 (BBHOST_YEBIS_OBJECTS / BBHOST_PPFX_OBJECTS).
+        host_log("gx-resources: YEBIS's views registered (stage 7): shader-resource %llu (%llu by a resource's generation), render-target "
+                 "%llu (%llu, %llu with their size), depth-stencil %llu (%llu); GX textures wrapped %llu (%llu by the GX resource's "
+                 "generation; %llu without a view of their own)",
+                 static_cast<ull>(g_yebis_views[1].load()), static_cast<ull>(g_yebis_views_gen[1].load()),
+                 static_cast<ull>(g_yebis_views[2].load()), static_cast<ull>(g_yebis_views_gen[2].load()),
+                 static_cast<ull>(g_yebis_views_extent[2].load()), static_cast<ull>(g_yebis_views[3].load()),
+                 static_cast<ull>(g_yebis_views_gen[3].load()), static_cast<ull>(g_yebis_views[4].load()),
+                 static_cast<ull>(g_yebis_views_gen[4].load()), static_cast<ull>(g_yebis_wrap_no_view.load()));
+        host_log("gx-resources:   their ids: %llu made, %llu the same description's again (%llu times the descriptions were let go)",
+                 static_cast<ull>(g_yebis_ids_new.load()), static_cast<ull>(g_yebis_ids_reused.load()), static_cast<ull>(g_yebis_ids_reset.load()));
     }
     {
         std::string ov;

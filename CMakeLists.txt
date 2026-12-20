@@ -237,6 +237,8 @@ add_executable(bbhost
   src/hle/ajm.cpp
   src/hle/system.cpp
   src/host/label_landing.cpp
+  src/host/host_completions.cpp
+  src/host/gxvk_list_token.cpp
 )
 
 target_include_directories(bbhost PRIVATE src include ${CMAKE_BINARY_DIR}/gen third_party/upscaler_bridge third_party/fidelityfx)
@@ -404,9 +406,9 @@ if(Vulkan_FOUND)
   add_library(replay_common STATIC src/replay/json.cpp src/replay/compare.cpp)
   target_include_directories(replay_common PUBLIC src)
   target_link_libraries(replay_common PUBLIC Vulkan::Headers)
-  target_sources(bbhost PRIVATE src/host/gpu.cpp src/host/overlay_layers.cpp src/host/gpu_busy.cpp src/host/gpu_memtrack.cpp src/host/gpu_mutex.cpp src/host/buffer_shadow.cpp src/host/gxvk_vk.cpp src/host/gxvk_homes_vk.cpp src/host/recorder.cpp src/host/bindless.cpp src/host/render.cpp src/host/vertex_snap.cpp src/host/vertex_cutaway.cpp src/host/pixel_cutaway.cpp src/host/textures.cpp src/host/gpu_untile.cpp src/host/depth_copy.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/upscaler.cpp src/host/upscaler_ffx.cpp src/host/upscale_pass.cpp src/host/ssr_pass.cpp src/host/glitch.cpp src/host/occlusion.cpp src/host/draw_capture.cpp src/host/stream_selftest.cpp
+  target_sources(bbhost PRIVATE src/host/gpu.cpp src/host/overlay_layers.cpp src/host/gpu_busy.cpp src/host/gpu_memtrack.cpp src/host/transfer_census.cpp src/host/gpu_mutex.cpp src/host/buffer_shadow.cpp src/host/gxvk_vk.cpp src/host/gxvk_homes_vk.cpp src/host/recorder.cpp src/host/bindless.cpp src/host/render.cpp src/host/vertex_snap.cpp src/host/vertex_cutaway.cpp src/host/pixel_cutaway.cpp src/host/textures.cpp src/host/gpu_untile.cpp src/host/depth_copy.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/upscaler.cpp src/host/upscaler_ffx.cpp src/host/upscale_pass.cpp src/host/ssr_pass.cpp src/host/glitch.cpp src/host/occlusion.cpp src/host/draw_capture.cpp src/host/stream_selftest.cpp
                                 src/host/nativeplus.cpp
-                                src/host/copy_census.cpp src/host/copy_compare.cpp
+                                src/host/copy_census.cpp src/host/copy_compare.cpp src/host/mw_compare.cpp src/host/mw_copies.cpp
                                 src/host/shader_patch.cpp src/host/translation_cache.cpp src/host/dxc.cpp src/host/shader_bundles.cpp)
   target_link_libraries(bbhost PRIVATE Vulkan::Vulkan gcn replay_common)
   # FSR 4 on Linux through AMD's own Windows DLLs (host/pe_loader.h; experimental, off unless
@@ -514,7 +516,7 @@ if(SDL3_FOUND AND Vulkan_FOUND)
   set_source_files_properties(src/host/overlay.cpp src/host/present_pass.cpp src/host/nativeplus_present.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
   set_source_files_properties(src/host/ingame_menu.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
   set_source_files_properties(src/host/buffer_shadow.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
-  set_source_files_properties(src/host/gpu_untile.cpp src/host/depth_copy.cpp src/host/copy_compare.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/glitch.cpp src/host/occlusion.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
+  set_source_files_properties(src/host/gpu_untile.cpp src/host/depth_copy.cpp src/host/copy_compare.cpp src/host/mw_compare.cpp src/host/mw_copies.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/glitch.cpp src/host/occlusion.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
 else()
   message(STATUS "bbhost: SDL3/Vulkan not found; headless only")
 endif()
@@ -669,6 +671,9 @@ set(BBHOST_DECOMP_SOURCES
   src/decomp/camera/follow_camera.cpp
   src/decomp/gx/flush_wait.cpp
   src/decomp/gx/block_reclaim.cpp
+  src/decomp/gx/block_release.cpp
+  src/decomp/gx/pool_check.cpp
+  src/decomp/gx/arena_retire.cpp
   src/decomp/gx/rename_wait.cpp
   src/decomp/gx/drain_token.cpp
   src/decomp/gx/query_token.cpp
@@ -752,6 +757,20 @@ if(WIN32 AND CMAKE_CROSSCOMPILING AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
 endif()
 add_test(NAME np_signaling_identity_test COMMAND np_signaling_identity_test)
 set_tests_properties(np_signaling_identity_test PROPERTIES TIMEOUT 30)
+# A second activation of a live connection: answered like the first.
+add_executable(np_signaling_reactivate_test tests/np_signaling_reactivate_test.cpp
+  tests/np_signaling_session_fixture.cpp tests/np_signaling_matching2_fixture.cpp src/replay/json.cpp)
+target_include_directories(np_signaling_reactivate_test PRIVATE src include)
+target_compile_features(np_signaling_reactivate_test PRIVATE cxx_std_17)
+target_link_libraries(np_signaling_reactivate_test PRIVATE Threads::Threads)
+if(WIN32)
+  target_link_libraries(np_signaling_reactivate_test PRIVATE ws2_32)
+endif()
+if(WIN32 AND CMAKE_CROSSCOMPILING AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  set_property(TARGET np_signaling_reactivate_test PROPERTY CROSSCOMPILING_EMULATOR wine)
+endif()
+add_test(NAME np_signaling_reactivate_test COMMAND np_signaling_reactivate_test)
+set_tests_properties(np_signaling_reactivate_test PROPERTIES TIMEOUT 30)
 add_executable(libc_errno_test tests/libc_errno_test.cpp)
 target_include_directories(libc_errno_test PRIVATE src)
 target_compile_features(libc_errno_test PRIVATE cxx_std_17)
@@ -1016,6 +1035,12 @@ if(UNIX)
   add_executable(steady_pace_test tests/steady_pace_test.cpp)
   target_include_directories(steady_pace_test PRIVATE src)
   add_test(NAME steady_pace_test COMMAND steady_pace_test)
+  add_executable(draw_path_test tests/draw_path_test.cpp)
+  target_include_directories(draw_path_test PRIVATE src)
+  add_test(NAME draw_path_test COMMAND draw_path_test)
+  add_executable(shader_cache_files_test tests/shader_cache_files_test.cpp)
+  target_include_directories(shader_cache_files_test PRIVATE src)
+  add_test(NAME shader_cache_files_test COMMAND shader_cache_files_test)
   add_executable(frame_timing_test tests/frame_timing_test.cpp)
   target_include_directories(frame_timing_test PRIVATE src)
   add_test(NAME frame_timing_test COMMAND frame_timing_test)
@@ -1132,10 +1157,18 @@ if(UNIX)
   add_executable(recorder_rest_test tests/recorder_rest_test.cpp)
   target_include_directories(recorder_rest_test PRIVATE src include)
   add_test(NAME recorder_rest_test COMMAND recorder_rest_test)
+  # The recorder holds a replayed list packet from the pool while the next replay may compare against it (host/list_hold.h).
+  add_executable(list_hold_test tests/list_hold_test.cpp)
+  target_include_directories(list_hold_test PRIVATE src include)
+  add_test(NAME list_hold_test COMMAND list_hold_test)
   # Stage 4b.1b/4b.2: the list arena's memo binds a copy only while the guest's bytes are the ones it took (host/list_cb_memo.h).
   add_executable(list_cb_memo_test tests/list_cb_memo_test.cpp)
   target_include_directories(list_cb_memo_test PRIVATE src include)
   add_test(NAME list_cb_memo_test COMMAND list_cb_memo_test)
+  # The draw pool's segments: a thread back from a rest never writes in a segment another took meanwhile (host/list_segments.h).
+  add_executable(list_segments_test tests/list_segments_test.cpp)
+  target_include_directories(list_segments_test PRIVATE src include)
+  add_test(NAME list_segments_test COMMAND list_segments_test)
   # The markers between the draws a device-loss report reads (host/gpu_markers.h).
   add_executable(gpu_markers_test tests/gpu_markers_test.cpp)
   target_include_directories(gpu_markers_test PRIVATE src include)
@@ -1150,6 +1183,14 @@ if(UNIX)
   target_include_directories(cache_rw_test PRIVATE src)
   target_link_libraries(cache_rw_test PRIVATE Threads::Threads)
   add_test(NAME cache_rw_test COMMAND cache_rw_test)
+  # Stage 7: a Gnm shader's input-usage slots in GX's descriptor dialect (host/gnm_usage.h).
+  add_executable(gnm_usage_test tests/gnm_usage_test.cpp)
+  target_include_directories(gnm_usage_test PRIVATE src)
+  add_test(NAME gnm_usage_test COMMAND gnm_usage_test)
+  # Stage 7's switches and their defaults (host/mw_native.h).
+  add_executable(mw_native_test tests/mw_native_test.cpp)
+  target_include_directories(mw_native_test PRIVATE src)
+  add_test(NAME mw_native_test COMMAND mw_native_test)
   # The bottleneck meter's verdict (host/bottleneck.h).
   add_executable(bottleneck_test tests/bottleneck_test.cpp)
   target_include_directories(bottleneck_test PRIVATE src)
@@ -1157,10 +1198,26 @@ if(UNIX)
   add_executable(flip_pacing_test tests/flip_pacing_test.cpp)
   target_include_directories(flip_pacing_test PRIVATE src)
   add_test(NAME flip_pacing_test COMMAND flip_pacing_test)
+  # The display lock: the flip clock on the compositor's refreshes and each frame on its slot, in a model of a Steam
+  # Deck's screen and the game's flips, with its mistakes (host/display_lock.h, host/present_target.h).
+  add_executable(display_lock_test tests/display_lock_test.cpp)
+  target_include_directories(display_lock_test PRIVATE src)
+  add_test(NAME display_lock_test COMMAND display_lock_test)
+  add_executable(present_target_test tests/present_target_test.cpp)
+  target_include_directories(present_target_test PRIVATE src)
+  add_test(NAME present_target_test COMMAND present_target_test)
   # The vertex clamp's lookup, only where its result is used (host/vertex_clamp.h).
   add_executable(vertex_clamp_test tests/vertex_clamp_test.cpp)
   target_include_directories(vertex_clamp_test PRIVATE src)
   add_test(NAME vertex_clamp_test COMMAND vertex_clamp_test)
+  # A draw's highest 16-bit index, eight at once, against the plain loop, with its mistakes (host/index_max.h).
+  add_executable(index_max_test tests/index_max_test.cpp)
+  target_include_directories(index_max_test PRIVATE src)
+  add_test(NAME index_max_test COMMAND index_max_test)
+  # A recorder block's words kept across its growths, grown at most twice, with its mistakes (host/stream_words.h).
+  add_executable(stream_words_test tests/stream_words_test.cpp)
+  target_include_directories(stream_words_test PRIVATE src)
+  add_test(NAME stream_words_test COMMAND stream_words_test)
   # The run's lookups answered from the last one while what it was made of is unchanged, with their mistakes (host/run_lookups.h).
   add_executable(run_lookups_test tests/run_lookups_test.cpp)
   target_include_directories(run_lookups_test PRIVATE src)
@@ -1170,6 +1227,12 @@ if(UNIX)
   add_executable(gpu_catch_up_test tests/gpu_catch_up_test.cpp)
   target_include_directories(gpu_catch_up_test PRIVATE src)
   add_test(NAME gpu_catch_up_test COMMAND gpu_catch_up_test)
+  # Completions the host writes once their submission has run, a counter for the GPU, with mutants (host/host_completions.h).
+  add_executable(host_completions_test tests/host_completions_test.cpp)
+  target_include_directories(host_completions_test PRIVATE src)
+  target_compile_definitions(host_completions_test PRIVATE HOST_COMPLETIONS_MUTANTS)
+  target_link_libraries(host_completions_test PRIVATE pthread)
+  add_test(NAME host_completions_test COMMAND host_completions_test)
   # The render targets' sizes learned by their geometry, and the rule by the address alone failing (host/rt_extent.h).
   add_executable(rt_extent_test tests/rt_extent_test.cpp)
   target_include_directories(rt_extent_test PRIVATE src)
@@ -1243,6 +1306,10 @@ if(UNIX)
   add_executable(heap_compact_test tests/heap_compact_test.cpp)
   target_include_directories(heap_compact_test PRIVATE src)
   add_test(NAME heap_compact_test COMMAND heap_compact_test)
+  # The image heap's haste while the vertex copies are refused room: the pressure, the drain's quiet time and choice, the keeper.
+  add_executable(heap_drain_test tests/heap_drain_test.cpp)
+  target_include_directories(heap_drain_test PRIVATE src)
+  add_test(NAME heap_drain_test COMMAND heap_drain_test)
   # Where a plugin's read() reads: the image by Binary Ninja address, the rest at runtime - the slid Windows layout too.
   add_executable(plugin_address_test tests/plugin_address_test.cpp)
   target_include_directories(plugin_address_test PRIVATE src)
@@ -1403,10 +1470,18 @@ if(UNIX)
   bbhost_decomp_test(gx_drain_token SOURCES src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_dead_packets SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_labels SOURCES src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
+  bbhost_decomp_test(gx_block_release SOURCES src/decomp/gx/pool_check.cpp src/host/host_completions.cpp src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
+  target_compile_definitions(decomp_gx_block_release PRIVATE DECOMP_GX_BLOCK_RELEASE_MUTANTS)
+  # GX's block pool, the game's code with our releases and host completions: the routes to a release list
+  # that runs into the free list (the walk never returning), and the check that sets such a list aside.
+  bbhost_decomp_test(gx_pool_cycle SOURCES src/decomp/gx/pool_check.cpp src/host/host_lists.cpp src/host/host_completions.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
+  target_compile_definitions(decomp_gx_pool_cycle PRIVATE DECOMP_GX_POOL_CHECK_MUTANTS)
+  bbhost_decomp_test(gx_arena_retire SOURCES src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
+  target_compile_definitions(decomp_gx_arena_retire PRIVATE DECOMP_GX_ARENA_RETIRE_MUTANTS)
   bbhost_decomp_test(gx_dma SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_constant_engine SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_draw SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
-  bbhost_decomp_test(gx_command_list SOURCES src/host/gxvk_lists_leaf.cpp src/core/portable.cpp)
+  bbhost_decomp_test(gx_command_list SOURCES src/host/gxvk_lists_leaf.cpp src/host/host_lists.cpp src/core/portable.cpp)
   bbhost_decomp_test(gx_present)
   bbhost_decomp_test(gx_resources SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_upload_heap)
@@ -1425,10 +1500,20 @@ if(UNIX)
   bbhost_decomp_test(physics_ragdoll_drive SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(chr_replay_manipulator)
   bbhost_decomp_test(chr_sync)
-  # The host command lists without the game (tests/host_lists_test.cpp), in shadow mode.
+  # Stage 4b.5's list programs without the game, a walk compared with them, with mutants (tests/gxvk_list_token_test.cpp).
+  add_executable(gxvk_list_token_test tests/gxvk_list_token_test.cpp src/host/host_lists.cpp src/host/gxvk_lists_leaf.cpp src/core/portable.cpp)
+  target_include_directories(gxvk_list_token_test PRIVATE src include)
+  target_compile_options(gxvk_list_token_test PRIVATE -fno-stack-protector)
+  target_compile_definitions(gxvk_list_token_test PRIVATE GXVK_LIST_TOKEN_MUTANTS)
+  target_link_libraries(gxvk_list_token_test PRIVATE pthread)
+  add_test(NAME gxvk_list_token_test COMMAND gxvk_list_token_test)
+  set_tests_properties(gxvk_list_token_test PROPERTIES ENVIRONMENT "BBHOST_HOST_LISTS=1")
+  # The host command lists without the game (tests/host_lists_test.cpp), in shadow mode; the command processor's
+  # programs over them (BBHOST_CP_PROGRAMS), with mutants.
   add_executable(host_lists_test tests/host_lists_test.cpp src/core/portable.cpp)
   target_include_directories(host_lists_test PRIVATE src include)
   target_compile_options(host_lists_test PRIVATE -fno-stack-protector)
+  target_compile_definitions(host_lists_test PRIVATE HOST_LISTS_MUTANTS)
   target_link_libraries(host_lists_test PRIVATE pthread)
   add_test(NAME host_lists_test COMMAND host_lists_test)
   set_tests_properties(host_lists_test PROPERTIES ENVIRONMENT "BBHOST_HOST_LISTS=2")
@@ -1486,6 +1571,12 @@ if(UNIX)
     target_include_directories(vertex_plan_test PRIVATE src)
     target_link_libraries(vertex_plan_test PRIVATE Vulkan::Headers)
     add_test(NAME vertex_plan_test COMMAND vertex_plan_test)
+    # The buffer shadow's mirror-page copies: a page copied twice in one upload command buffer waits behind a barrier,
+    # and the upload commands' last barrier orders the copies before shaders' reads too (host/shadow_copy_order.h).
+    add_executable(shadow_copy_order_test tests/shadow_copy_order_test.cpp)
+    target_include_directories(shadow_copy_order_test PRIVATE src)
+    target_link_libraries(shadow_copy_order_test PRIVATE Vulkan::Headers)
+    add_test(NAME shadow_copy_order_test COMMAND shadow_copy_order_test)
     # The device memory tracker's owners and heap classes, with the driver's
     # allocation calls faked (host/gpu_memtrack.h; tests/gpu_memtrack_test.cpp).
     add_executable(gpu_memtrack_test tests/gpu_memtrack_test.cpp src/host/gpu_memtrack.cpp src/host/slow_calls.cpp src/core/host_clock.cpp)

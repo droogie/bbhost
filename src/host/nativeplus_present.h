@@ -5,8 +5,9 @@
 // HDR swapchain the presenter's one pass (host/present_pass.h) is this instead. The host's overlay
 // and the F9/F10 menus are drawn first into a layer of their own (8-bit, premultiplied, the
 // swapchain's size); then one triangle over the whole swapchain image shows the game's display
-// image - the 16-bit chain's frame - in its rectangle, tells its HUD from the scene against the
-// frame's pre-HUD snapshot, puts the layer over everything at Game Brightness and encodes HDR10
+// image - the 16-bit chain's frame - in its rectangle, the HUD's share of its light (the display
+// buffer's own image, host/nativeplus.h) at HUD Brightness, puts the layer over everything at Game
+// Brightness and encodes HDR10
 // (PQ, BT.2020) or scRGB. The picture is filtered linearly where it is magnified (FSR 1 is the
 // SDR path's).
 #pragma once
@@ -38,15 +39,35 @@ void present_layer_begin(VkCommandBuffer cmd);
 void present_layer_end(VkCommandBuffer cmd);
 
 // The frame: `dst` (a swapchain image, from UNDEFINED) is cleared to black and drawn whole, the
-// picture in `shown` from `src` (null: no picture), the layer over it when `layer` (it has
-// something). Leaves `dst` in PRESENT_SRC_KHR. Call after the presenter's fence (the last frame's
-// descriptors are reused).
+// picture in `shown` from `src` (null: no picture), its HUD at HUD Brightness by `share` (the
+// display buffer's, hud_share_for_display; null: the frame as it is), the layer over it when
+// `layer` (it has something). Leaves `dst` in PRESENT_SRC_KHR. Call after the presenter's fence
+// (the last frame's descriptors are reused).
 void present_frame(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, VkExtent2D extent, VkRect2D shown, const PresentSource* src,
-                   const Snapshot* snapshot, bool layer);
+                   const HudShare* share, bool layer);
+
+// Frame generation's HUD-less picture of the frame present_frame just drew (host/framegen.h
+// framegen_frame_begin): `src` - the frame's copy from before its HUD, the region of it the frame
+// showed - drawn over `dst_view` (an image of the swapchain's format and size, in
+// COLOR_ATTACHMENT_OPTIMAL, left there) as present_frame draws the picture, tone mapped and
+// encoded alike, black around it, with no HUD looked for and no layer: what differs from the frame
+// is then the HUD, the menus and the overlay, which AMD keeps out of its generated frames. In a
+// rendering of its own, after the frame's has ended. False: nothing drawn.
+bool present_hudless(VkCommandBuffer cmd, VkImageView dst_view, VkExtent2D extent, VkRect2D shown, const PresentSource& src);
 
 // HDR10 metadata for the swapchain (VK_EXT_hdr_metadata, when the device has it): the peak, Game
-// Brightness. Called with each new swapchain, and again when the settings change.
+// Brightness. Called with each new swapchain. AMD's frame generation swapchain takes it through
+// AMD's replacement of the call (framegen_set_hdr_metadata).
 void present_metadata(VkDevice device, VkSwapchainKHR swapchain);
+// Every present: the metadata again once the peak or Game Brightness has moved and then rested
+// for half a second - not on each frame of a slider's drag, where a television runs its own tone
+// mapping again each time (brightness jumps that look like flicker). The picture itself follows
+// the sliders at once.
+void present_metadata_follow(VkDevice device, VkSwapchainKHR swapchain);
+// Every present, for the log's line each ten seconds: whether the frame had a picture, the HUD
+// share it drew with (null: none) and the display copy its flip named (PresentFlip::display_copy,
+// 0: not known).
+void present_note(bool picture, const HudShare* share, std::uint64_t flip_display_copy);
 
 // The display the window is on: its peak in nits as Windows reports it (DXGI: the Windows HDR
 // Calibration app's value once it has run, else the display's EDID) into settings().

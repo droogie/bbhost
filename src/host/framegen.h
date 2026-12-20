@@ -50,6 +50,14 @@ VkResult framegen_acquire(VkDevice device, VkSwapchainKHR swapchain, std::uint64
 // The frame's settings first (frameID counting each presented game frame by
 // one), then AMD's present.
 VkResult framegen_present(VkQueue queue, const VkPresentInfoKHR* info);
+// VK_EXT_hdr_metadata for its swapchain (Native+ HDR, host/nativeplus_present.h):
+// AMD's replacement of vkSetHdrMetadataEXT, which gives the metadata to the
+// swapchain AMD made on the surface and keeps its luminances for the
+// generation. The handle the presenter holds is AMD's own object, not a
+// swapchain of the driver's, and only the replacements may be handed it: the
+// driver's vkSetHdrMetadataEXT read that object as its swapchain - the crash
+// with HDR output and frame generation both on (v0.2.39 and before).
+void framegen_set_hdr_metadata(VkDevice device, VkSwapchainKHR swapchain, const VkHdrMetadataEXT* metadata);
 // Frames shown for each of the game's, measured over the last 60 presents:
 // about 2 while generating, 1 otherwise (the FPS counter's factor).
 float framegen_shown_per_frame();
@@ -92,3 +100,26 @@ void framegen_note_hudless(std::uint64_t display_va, std::uint64_t id, VkImage i
 // wherever FSR 1 made an edge or sharpened, and AMD takes all of that for UI.
 void framegen_frame(VkCommandBuffer cmd, std::uint64_t display_va, VkOffset2D dst, VkExtent2D dst_size, std::int32_t src_x,
                     std::int32_t src_y, std::uint32_t src_w, std::uint32_t src_h, bool fsr);
+
+// The same for a frame Native+ HDR's pass showed (an HDR10 or scRGB swapchain):
+// a blit of the HUD-less copy - the 16-bit chain's values, the game's white at
+// 1 - into an image of the swapchain's would not be the frame's picture, which
+// that pass tone maps and encodes as PQ or scRGB. So the presenter draws it,
+// with the pass that drew the frame (nativeplus::present_hudless), between
+// these two: `begin` finds the copy of the frame in `display_va` and gives its
+// region for the frame's rectangle (the display buffer's `src_*`) and AMD's
+// image to draw into, in COLOR_ATTACHMENT_OPTIMAL; `end`, after that
+// rendering, hands the image to AMD. False from `begin`: no picture for this
+// frame (nothing to draw, no `end`), presented as it is.
+struct FramegenHudless {
+    VkImage copy = VK_NULL_HANDLE;  // the HUD-less copy, in GENERAL
+    VkFormat copy_format = VK_FORMAT_UNDEFINED;
+    std::uint32_t copy_w = 0, copy_h = 0;      // its size
+    std::uint32_t x = 0, y = 0, w = 0, h = 0;  // its region shown in the frame's rectangle
+    VkImage target = VK_NULL_HANDLE;           // AMD's HUD-less picture: the swapchain's format and size
+    VkImageView target_view = VK_NULL_HANDLE;
+    VkExtent2D extent{};
+};
+bool framegen_frame_begin(VkCommandBuffer cmd, std::uint64_t display_va, std::uint32_t src_x, std::uint32_t src_y, std::uint32_t src_w,
+                          std::uint32_t src_h, FramegenHudless& out);
+void framegen_frame_end(VkCommandBuffer cmd);

@@ -41,3 +41,14 @@ inline RingBudget ring_budget_fits(std::uint64_t heap_size, bool have_budget, st
     r.fits = r.room >= bytes + r.keep;
     return r;
 }
+
+// Whether the rings are offered to video memory the CPU writes at all, before
+// the budget is asked (host/gpu.cpp rings_in_vram, where the evidence is;
+// BBHOST_RINGS_IN_VRAM overrides it): on every discrete GPU, NVIDIA's under
+// Windows included - their placement in every release up to v0.2.39 - and
+// never on an integrated GPU, whose video memory is the same RAM. NVIDIA's
+// under Windows kept them in host memory for a while (an RTX 3070 Ti Laptop
+// GPU had lost the device in loading screens with them in video memory), at
+// 3.2-3.3% of its frame rate where the GPU sets the pace; that placement is
+// BBHOST_RINGS_IN_VRAM=0 now.
+inline bool rings_in_vram_by_default(bool integrated) { return !integrated; }

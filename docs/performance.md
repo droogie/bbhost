@@ -71,8 +71,9 @@ second's verdict under the FPS counter, in two lines:
 next; the second is the main loop's frame (its own work, the GX barrier, its
 waits) and the command processor's and the GPU's loads. With **Tooling and
 logging** off it starts the meter, and the GPU's load shows when the
-Performance meter was already on as the game started (`GPU -` otherwise: the
-GPU busy meter starts with the game).
+Performance meter was already on as the game started, or where the draw pool's
+duty or the recorder's rest started the GPU busy meter with the game (by
+default everywhere; `GPU -` with `BBHOST_GPU_BUSY=0`).
 
 Three graphs sit beside them, each a setting of its own on the Game page
 (F9 or the setup window), all off by default. They look like Agnosis's F10 graph:

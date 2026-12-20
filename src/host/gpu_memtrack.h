@@ -43,3 +43,30 @@ void bb_memory_set_heap_classes(std::uint32_t other_device_types);
 // The most our allocations have held in the video memory heap, and in every
 // device-local heap together.
 void bb_memory_peaks(std::uint64_t* local_peak, std::uint64_t* device_peak);
+
+// 1: `memory` (a VkDeviceMemory's handle) is host memory - a type outside the device-local heaps, or imported guest
+// memory; 0: device-local; -1: not one of ours (allocated where gpu_internal.h's macros do not reach).
+int bb_memory_host(std::uint64_t memory);
+
+// BBHOST_TRANSFER_CENSUS=1 (host/transfer_census.cpp, gpu_internal.h's macros): the transfers recorded, by whether
+// they read or write host memory. The counters, cumulative.
+enum TransferCount : int {
+    kTcOps,             // buffer copies, fills and updates
+    kTcImageOps,        // buffer-image copies (counted, their bytes not)
+    kTcBytes,           // the buffer transfers' bytes
+    kTcBatches,         // transfer batches: runs of transfer commands between two pipeline barriers
+    kTcHostReadOps,     // transfers reading host memory, and their bytes
+    kTcHostReadBytes,
+    kTcHostWriteOps,    // transfers writing host memory, and their bytes
+    kTcHostWriteBytes,
+    kTcHostBatches,     // batches holding any transfer that reads or writes host memory
+    kTcUnknown,         // buffer transfers whose buffers the census does not know
+    kTcCounts
+};
+bool bb_transfer_census_on();
+void bb_transfer_census(std::uint64_t out[kTcCounts]);
+// The difference of two readings over `flips` flips, as words.
+std::string bb_transfer_census_line(const std::uint64_t now[kTcCounts], const std::uint64_t before[kTcCounts], std::uint64_t flips);
+// The same by call site, counts since the start: entries "file:line ops host-read-ops host-write-ops host-read-bytes
+// host-write-bytes" apart by "; ", in lines of at most `most` characters.
+std::vector<std::string> bb_transfer_census_sites(std::size_t most);

@@ -167,6 +167,8 @@ enum SettingId {
     kCharMotion,
     kResolution,
     kShaders,
+    kBindless,
+    kHeapInPlace,
     kSkipLogos,
     kPerformanceMode,
     kDebugMenu,
@@ -739,6 +741,24 @@ Setting g_set[kSettingCount] = {
      "Requires a restart. HLSL (recommended) also builds an optimized version of each of the game's shaders in the background "
      "while you play, used from the next start. Lifted uses bbhost's direct translation only. The picture is the same either way.",
      true},
+    // How a draw names its textures and samplers, and where the GPU reads the
+    // game's per-draw data (host/draw_path.h): each decided at the start, a
+    // switch in the environment over the setting. On saves the command
+    // processor work on an integrated GPU where the CPU is the limit; on a
+    // graphics card either one makes the draw pool refuse every draw.
+    {"bindless", "Bindless descriptors", {"Off", "On"}, 0,
+     "Requires a restart. How each draw gives the GPU its textures and samplers. Off (the default): a table made for each "
+     "draw. On: one shared table every draw names its slots in - less CPU work a draw, which helps an integrated GPU where "
+     "the CPU is the limit (a Radeon 8060S uncapped). On a graphics card On stops the parallel draw commit (draws recorded "
+     "on several threads), so it runs slower there. On also leaves Native+ HDR's own passes out. The picture is the same.",
+     true},
+    {"heap_in_place", "Upload heap in place", {"Off", "On"}, 0,
+     "Requires a restart. Where the GPU reads the constants and vertex data the game writes for each draw. Off (the "
+     "default): copies made in the GPU's memory. On: straight from the game's memory - less CPU work a draw, which helps an "
+     "integrated GPU where the CPU is the limit (a Radeon 8060S uncapped). On a graphics card the GPU then reads it over "
+     "PCIe, and On stops the parallel draw commit (draws recorded on several threads), so it runs slower there. The "
+     "picture is the same.",
+     true},
     {"skip_logos", "Skip company logos", {"Off", "On"}, 1,
      "The three logos before the title screen, and the warning that the last session did not end with Exit Game.", true},
     // Kyo's Giga Performance Patch's post-effects (engine/patch_manifest.cpp's
@@ -886,6 +906,8 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kShadowDistance},
     {Row::Option, nullptr, kTextScale},
     {Row::Option, nullptr, kShaders},  // (F10's alone: the setup window's Shaders page has it)
+    {Row::Option, nullptr, kBindless},
+    {Row::Option, nullptr, kHeapInPlace},
     {Row::Section, "EFFECTS"},
     {Row::Option, nullptr, kSsr},
     {Row::Option, nullptr, kSsrQuality},  // (shown while Screen space reflections is on: row_hidden)
@@ -2329,6 +2351,18 @@ const char* const* value_tips(int id, bool dlss) {
         "Medium: textures at half their width and height (0.5x), a quarter of the video memory - a 1024x2048 texture is 512x1024.",
         "High: every texture at the size the game made it (1.0x).",
     };
+    static const char* const kBindlessTips[] = {
+        "Off (the default): a table of textures and samplers made for each draw - lets bbhost record draws on several "
+        "threads on a graphics card.",
+        "On: one shared table every draw names its slots in - less CPU work a draw on an integrated GPU, but on a graphics "
+        "card it stops the parallel draw commit.",
+    };
+    static const char* const kHeapTips[] = {
+        "Off (the default): each draw's data copied into the GPU's memory - lets bbhost record draws on several threads on "
+        "a graphics card.",
+        "On: the GPU reads each draw's data where the game wrote it - less CPU work a draw on an integrated GPU, but on a "
+        "graphics card it is read over PCIe and stops the parallel draw commit.",
+    };
     static const char* const kCharMotionTips[] = {
         "Precise (the default): each character drawn a second time into the motion - clean edges, no trail. About 1% of "
         "the frame rate at 4K.",
@@ -2343,6 +2377,8 @@ const char* const* value_tips(int id, bool dlss) {
         case kTextureQuality:
         case kSfxTextureQuality: return kTextureTips;
         case kCharMotion: return kCharMotionTips;
+        case kBindless: return kBindlessTips;
+        case kHeapInPlace: return kHeapTips;
         default: return nullptr;
     }
 }

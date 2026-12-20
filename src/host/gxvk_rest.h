@@ -132,6 +132,66 @@
 //    later, ten times in every 20 s, and the places ran 180-184 and 121-124
 //    fps against 216 and 167 with the pool never resting. A rest that ran as
 //    fast (an APU's, the frame the GPU's either way) is the GPU's as before.
+//    That judgement waited for the GPU's room, and where resting costs 10-18%
+//    the GPU's share resting lands on the 80% line itself: at Old Yharnam at
+//    2560x1600 on the RTX 4070 (127.7-130.0 fps working, the GPU 98% busy;
+//    105.6-111.4 resting, the command processor 95-100%, the GPU 83-88%) the
+//    rest was judged only when the arrival's first six windows happened to dip
+//    under it - 12 runs of 22 - and lasted to the next loading screen in the
+//    other ten; the Hunter's Dream at 1080p (184 resting, the GPU 81-82%,
+//    against 208-217 working) in two of six. So since 2026-12-19 (rule 1,
+//    BBHOST_GXVK_REST_RULE) a GPU-bound rest with no cap holding the frame is a
+//    trial judged by the frame alone, as an experiment is: it begins after
+//    three GPU-bound windows in a row past the place's first (a switch's three
+//    are not the place's, nor a loading screen's next 10 s: working there runs
+//    1-3% under its later rate where resting does not - kGpuFirstNs), their
+//    median frame rate its reference; resting 8% slower than that after the
+//    switch's windows and three counted is a clear answer at once (the pool
+//    works, the next experiment and trial four times as far); else, after eight
+//    counted, the pool works again as long, and the rest goes on as the GPU's
+//    where it ran within 2% of the work on either side of it (the frame the
+//    GPU's either way: the laptop's places, 96-98% busy resting, 0.2-1.0%
+//    slower; Central Yharnam at 2560x1600 on an RTX 4070, both the GPU's and the
+//    command processor's, 0.1-0.9% slower in the trials at 10 s) - else the pool
+//    works, the next trial no sooner than the next experiment. A rest so kept ends as any GPU
+//    rest, and also once its frame falls 5% under what its trial found with the
+//    game held back 20% (a heavier place), or - the GPU under 90% resting - when
+//    the next experiment comes due (an answer 2% from the line can be the
+//    windows' noise): the pool works, and a trial asks anew. At a cap nothing
+//    changes, and a probe's clear answer holds trials off as a trial's does.
+//    The GPU's share is the busy meter's (host/gpu_busy.cpp). With the meter off
+//    no window is GPU-bound: no GPU-bound rest and no trial begin, and the cap's
+//    rule and the experiments decide alone, the same under rule 0 and rule 1 (at
+//    Old Yharnam the probe's clear answer keeps the pool working). The trial's
+//    measure and verdict are frame rates; only its start, and a kept rest's end
+//    and asks, read the meter. In v0.2.38 and v0.2.39 the meter ran only with
+//    tooling (off by default there), the performance overlay or the GPU busy
+//    graph, so a player's pool decided one way and the same player's with the
+//    overlay on - or our gates, tooling on - another; since v0.2.40 it runs
+//    whenever a duty decides by it (meter_why below: the pool's, the run
+//    commit's, or the recorder's rest, host/recorder_rest.h), whatever Tooling
+//    says, and BBHOST_GPU_BUSY=0 still turns it off (the duty then as just said).
+//  - Evenness (rule 1, kEven): a rest an experiment's frame rate allows goes on
+//    only where its frames come as evenly as working's - each window carries its
+//    frames' count and longest 16 (Window::top_ms), a phase merges them (Tops)
+//    into its 99th-percentile frame. A probe, an ask and a GPU trial (with
+//    BBHOST_GXVK_REST_GPU=1) compare their resting phase's with their working
+//    one's: kEven and kEvenMs longer, the pool works. Windows without frames
+//    (frames 0), BBHOST_GXVK_REST_EVEN=0 (State::even < 0) and rule 0: the frame
+//    rate alone. A rest at a cap is the cap's rule's alone (kEven's note).
+//  - GPU-bound rests (rule 1, State::gpu_rests, BBHOST_GXVK_REST_GPU=1): off by
+//    default - where the GPU is the limit and no cap holds the frame the pool
+//    works: no trial, no probe while GPU-bound, and a rest the GPU takes over
+//    ends (kEvGpuNoRest). The trial's 4-s phases could not tell its rests' frames
+//    from working's on a laptop (the work after its rest as uneven as the rest).
+//  - The steady pace (engine/steady_pace.h) holds a frame a cap does not: a
+//    pace a little under what the frames manage, its wait its own (the caller
+//    passes none). Since v0.2.40 (rule 1) its rate is no cap either: a frame it
+//    holds is uncapped here (Window::paced). As a cap, a rest begun at a real
+//    one - a menu that met it - went on through the world: the pace followed
+//    the resting frames down, the frame never far under its rate and the game
+//    seldom held back 20% under it (on an RTX 3070 Ti Laptop GPU with V-Sync
+//    off, two runs of three rested every second in the world).
 //  - A loading screen: its windows are not the place's and count for nothing;
 //    an experiment under way is dropped. The next place is one no experiment
 //    has judged, so a rest an experiment decided or the GPU began ends with it
@@ -155,7 +215,9 @@ constexpr double kHeavier = 0.05;    // a rest an experiment decided, held back 
 constexpr double kQuiet = 0.10;      // resting holds the game back under this share (the median of an experiment's resting windows): the pool cannot shorten the frame
 constexpr double kGpuBound = 0.90;   // the GPU busy this share of a window: the frame is the GPU's
 constexpr double kGpuFree = 0.80;    // a rest the GPU began ends with the GPU busy under this (the median of six windows)
+constexpr double kGpuSame = 0.02;    // a GPU trial (rule 1): resting this much slower than working or less - the frame is the GPU's
 constexpr int kQuietWindows = 2;     // windows in a row with the cap holding the frame, or GPU-bound
+constexpr int kGpuRef = 3;           // a GPU trial (rule 1): GPU-bound working windows in a row past the place's first that begin it
 constexpr int kCapWindows = 3;       // resting at a cap: the command processor's busy share and the wait are the median of this many windows
 constexpr int kTrialWindows = 3;     // a trial rest near the cap: its counted windows, after the switch's kSkip
 constexpr int kHeldWindows = 6;      // resting: the held-back share is the median of this many windows
@@ -164,14 +226,57 @@ constexpr int kPhase = 8;            // ... then this many are counted: the phas
 constexpr int kEarly = 3;            // an experiment's middle phase decides at once after this many counted windows (kClear)
 constexpr std::uint64_t kBackoffFirstNs = 5'000'000'000ull, kBackoffMostNs = 160'000'000'000ull, kShortRestNs = 30'000'000'000ull;
 constexpr std::uint64_t kProbeFirstNs = 10'000'000'000ull, kProbeMostNs = 240'000'000'000ull;
+// A GPU trial (rule 1): none in a place's first this long after a loading screen - as the first probe - its frame not yet
+// the place's: the pool working at Central Yharnam at 2560x1600 (an RTX 4070) ran 135.9, 140.4, 142.1, 142.9 fps in the
+// 5 s bins after its arrival's trial, resting a flat 138.5 - a trial in those seconds compares the arrival, not the place.
+constexpr std::uint64_t kGpuFirstNs = kProbeFirstNs;
+// Frame-time evenness: a rest an experiment's frame rate allows goes on only where its frames come as evenly as
+// working's - its phase's 99th-percentile frame time (Tops) no more than kEven longer than working's, or kEvenMs (a fast
+// frame's 99th percentile moves more than kEven on a few frames). Resting, the command processor draws every draw in order,
+// and its long draws land on the frame as the pool's do not: on an RTX 3070 Ti Laptop GPU uncapped at 1080p the GPU-bound
+// rests held the frame rate (+0.3..+0.8%) with the 99th percentile at 13.2 / 11.6 / 13.9 ms against 11.6 / 10.7 / 11.5 with
+// the pool always working (Old Yharnam, Central Yharnam, the Nightmare of Mensis). The frame time is the main loop's
+// (gxvk_lists_pool.cpp frame_paced): at a cap the limiter evens it - at Central Yharnam at a 120 cap on an RTX 4070 the
+// windows read 8.3 ms resting while the game's flips' 99th percentile was 11.6 against 9.2 working - so a rest at a cap is
+// the cap's rule's alone. BBHOST_GXVK_REST_EVEN=0: not judged (the frame rate alone); =P[,MS]: kEven P%, kEvenMs MS.
+constexpr int kTopFrames = 16;       // a window's longest frames kept (Window::top_ms): a phase's 99th percentile exact to 1,600 frames
+constexpr double kEven = 0.06;
+constexpr double kEvenMs = 0.4;
 
 // Why the rest under way began (the lines and the counts say it). kWhyProbe: an experiment's rest (a probe's, or an
 // ask's second); kWhyJudged: a rest an experiment decided.
 enum Why : int { kWhyNone, kWhyCap, kWhyGpu, kWhyProbe, kWhyJudged, kWhyNear, kWhys };
 
-// The experiment under way, by its phase: a probe (from working: rest, then work again) or an ask (from a rest an
-// experiment decided: work, then rest again).
-enum Phase : int { kNoPhase, kProbeRest, kProbeWork, kAskWork, kAskRest };
+// Frames over some windows: how many, and the longest kTopFrames of them (ms, longest first; 0 past `frames`).
+struct Tops {
+    int frames = 0;
+    float ms[kTopFrames] = {};
+    // A window's frames (its Window::top_ms and frame count) - the merge keeps the longest kTopFrames of both.
+    void add(const float* top, int n) {
+        if (n <= 0) return;
+        float merged[kTopFrames];
+        int i = 0, j = 0;
+        const int in = frames < kTopFrames ? frames : kTopFrames, jn = n < kTopFrames ? n : kTopFrames;
+        for (int k = 0; k < kTopFrames; ++k) {
+            if (i < in && (j >= jn || ms[i] >= top[j])) merged[k] = ms[i++];
+            else if (j < jn) merged[k] = top[j++];
+            else merged[k] = 0.0f;
+        }
+        for (int k = 0; k < kTopFrames; ++k) ms[k] = merged[k];
+        frames += n;
+    }
+    // The 99th-percentile frame time (ms): the ceil(frames / 100)-th longest - -1 with no frames, or more than are kept.
+    double p99() const {
+        if (frames <= 0) return -1;
+        const int k = (frames + 99) / 100;
+        return k <= kTopFrames ? ms[k - 1] : -1;
+    }
+};
+
+// The experiment under way, by its phase: a probe (from working: rest, then work again), an ask (from a rest an
+// experiment decided: work, then rest again), or a GPU trial (rule 1: a GPU-bound rest with no cap holding the frame -
+// rest, then work again unless the rest decided at once).
+enum Phase : int { kNoPhase, kProbeRest, kProbeWork, kAskWork, kAskRest, kGpuRest, kGpuWork };
 
 // What the last step did, for the lines.
 enum Event : int {
@@ -191,6 +296,12 @@ enum Event : int {
     kEvNearRests, // the trial: the cap holds the frame without the pool - a cap's rest goes on
     kEvNearWorks, // the trial: without the pool the frame does not keep its cap - the pool works again
     kEvGpuCost,   // a GPU-bound rest ended 8% slower than the frame that began it: the pool works, judged clearly (no cap)
+    kEvGpuBack,   // a GPU trial's rest measured within 8% of the frame that began it: the pool works again to compare
+    kEvGpuKept,   // a GPU trial decided: resting within 2% of working - the rest goes on as the GPU's
+    kEvGpuWorks,  // a GPU trial decided: resting 2% or more slower than working - the pool works
+    kEvGpuHeavier, // a rest a GPU trial kept: the frame 5% slower than it found it, the game held back 20% - the pool works
+    kEvGpuAsk,     // a rest a GPU trial kept, the GPU under 90%: the next experiment's time - the pool works, a trial anew
+    kEvGpuNoRest,  // rule 1 without GPU-bound rests (the default): a rest with no cap holding the frame met a GPU-bound frame - the pool works
 };
 
 struct State {
@@ -233,14 +344,36 @@ struct State {
     // only a cap holding the frame or a GPU-bound frame rests it, and it works anywhere else, as it did before a duty.
     bool experiments = true;
     // A GPU-bound rest judged by the frame (no cap holding it): the GPU-bound windows' frame rates working, the last
-    // kQuietWindows; the frame rate working the rest under way began from (0: none to judge it by - one begun at a cap,
-    // or a rest that became the GPU's); and no GPU-bound rest begins before gpu_allowed_at where no cap holds the frame
-    // (one that cost the frame puts it at the next experiment's time). For the lines: the last costly rest's frame rates.
-    double gpu_work[kQuietWindows] = {};
+    // kQuietWindows (rule 1: kGpuRef, past the place's or a switch's first windows); the frame rate working the rest
+    // under way began from (0: none to judge it by - one begun at a cap, or a rest that became the GPU's; rule 1: a rest
+    // its trial kept, the work on either side of it); and no GPU-bound rest begins before gpu_allowed_at where no cap
+    // holds the frame (one that cost the frame puts it at the next experiment's time). For the lines: the last costly
+    // rest's frame rates.
+    double gpu_work[kGpuRef > kQuietWindows ? kGpuRef : kQuietWindows] = {};
     int gpu_work_n = 0;
     double gpu_ref = 0;
     std::uint64_t gpu_allowed_at = 0;
     double gpu_cost_rest = 0, gpu_cost_work = 0;
+    // The rule (BBHOST_GXVK_REST_RULE): 0 v0.2.38's - a GPU-bound rest with no cap holding the frame judged only once the
+    // GPU has room; 1 the GPU trial (the default). Set before the first window.
+    int rule = 1;
+    int gpu_settle = kSkip;  // rule 1: working windows still to come before GPU-bound ones count toward a trial (after a switch;
+                             // after a loading screen kGpuFirstNs keeps the place's first seconds out)
+    double gpu_found = 0;    // rule 1: a rest its trial kept - the frame rate the trial found resting (0: none)
+    // Frame-time evenness (kEven): an experiment's counted windows' frames (the phase under way), its resting phase's
+    // and its working phase's; the last verdict's 99th percentiles (ms, -1: not measured) and whether it found the rest
+    // uneven (for the lines). even < 0: evenness not judged.
+    Tops cur_tops, rest_tops, work_tops;
+    double rest_p99 = -1, work_p99 = -1;
+    bool uneven = false;
+    double even = kEven, even_ms = kEvenMs;
+    // Rule 1: GPU-bound rests with no cap holding the frame - the GPU trial, a probe begun while GPU-bound, an
+    // experiment's rest the GPU took over. Off by default (BBHOST_GXVK_REST_GPU=1: on): where the GPU is the limit the
+    // pool works, its frames the most even - on an RTX 3070 Ti Laptop GPU uncapped at 1080p the trials kept rests that held
+    // the frame rate with the 99th percentile 0.8-2.4 ms longer than the pool working (11.6 / 10.7 / 11.5 ms at Old
+    // Yharnam, Central Yharnam, the Nightmare of Mensis), and their 4-s phases could not tell (the work after a rest as
+    // uneven as the rest). At a cap the cap's rule as ever.
+    bool gpu_rests = false;
 };
 
 // A window: the limiter's wait, the command processor's busy time, the main
@@ -252,9 +385,31 @@ struct Window {
     double slack = 0, cp = 0, held = 0, gpu = -1, fps = 0;
     float cap_fps = 0;
     bool loading = false;
+    // The steady pace held the frame (engine/steady_pace.h: a cap the frames did not reach, replaced by a pace a little
+    // under what they manage) - `cap_fps` is then the pace's own rate. Rule 1: no cap holds such a frame (below).
+    bool paced = false;
+    // Its frames and the longest kTopFrames of them (ms, longest first; 0 past `frames`): the phases' evenness (Tops).
+    // frames 0: not measured - the frame rate alone decides.
+    int frames = 0;
+    float top_ms[kTopFrames] = {};
 };
 
 enum Step { kStay, kRest, kWake };
+
+// Why the GPU busy meter runs (host/gpu_busy.cpp busy_init_locked), from what asks for it: BBHOST_GPU_BUSY (`env`: -1
+// unset, 0 off whatever else asks, 1 on), tooling, a duty that decides by the GPU's load (`duty`: the pool's, or the run
+// commit's, deciding by this rule - not off, not resting always, not cycling: host/gxvk_lists.h duty_reads_gpu_load), and
+// the performance overlay or the GPU busy graph on at the start. kMeterOff and kMeterEnvOff: not running.
+enum MeterWhy : int { kMeterOff, kMeterEnvOff, kMeterEnv, kMeterTooling, kMeterDuty, kMeterOverlay };
+constexpr MeterWhy meter_why(int env, bool tooling, bool duty, bool overlay_or_graph) {
+    return env == 0           ? kMeterEnvOff
+           : env == 1         ? kMeterEnv
+           : tooling          ? kMeterTooling
+           : duty             ? kMeterDuty
+           : overlay_or_graph ? kMeterOverlay
+                              : kMeterOff;
+}
+constexpr bool meter_runs(MeterWhy why) { return why != kMeterOff && why != kMeterEnvOff; }
 
 namespace detail {
 constexpr int kMostValues = kHeldWindows > kPhase ? kHeldWindows : kPhase;
@@ -286,7 +441,7 @@ inline void keep(double* ring, int& n, int most, double v) {
         ring[n++] = v;
     }
 }
-// After a switch: the state's own windows start again past the switch's.
+// After a switch: the state's own windows start again past the switch's (rule 1: a GPU trial's reference too).
 inline void own_again(State& s) {
     s.own_n = 0;
     s.settle = kSkip;
@@ -294,6 +449,10 @@ inline void own_again(State& s) {
     s.quiet = 0;
     s.near = 0;
     s.cap_n = 0;
+    if (s.rule) {
+        s.gpu_settle = kSkip;
+        s.gpu_work_n = 0;
+    }
 }
 // A frame well under its cap - under kFar of it: no cap holds it, however the limiter waits (with uneven frames the
 // fast ones still meet the limiter). A frame rate not known (0), or no cap, is not.
@@ -308,6 +467,7 @@ inline void phase(State& s, Phase p) {
     s.phase = p;
     s.skip = kSkip;
     s.cur_n = 0;
+    s.cur_tops = Tops{};
 }
 inline void no_experiment(State& s) {
     s.phase = kNoPhase;
@@ -321,6 +481,7 @@ inline Step rest(State& s, Why why, std::uint64_t now) {
     s.rest_at = now;
     s.travelled = false;
     s.gpu_ref = 0;
+    s.gpu_found = 0;
     own_again(s);
     return kRest;
 }
@@ -392,8 +553,19 @@ inline bool count(State& s, const Window& w) {
     if (s.cur_n < kPhase) {
         s.cur_held[s.cur_n] = w.held;
         s.cur[s.cur_n++] = w.fps;
+        s.cur_tops.add(w.top_ms, w.frames);
     }
     return s.cur_n == kPhase;
+}
+// Whether a rest's frames come as evenly as working's: its 99th-percentile frame no more than s.even longer than
+// working's, or s.even_ms (kEven). Not known on either side (no frames measured, or more than kTopFrames' worth), or
+// rule 0 (v0.2.38's, by the frame rate alone): even. The verdict's percentiles are kept for the lines.
+inline bool even(State& s, const Tops& rest, const Tops& work) {
+    s.rest_p99 = rest.p99();
+    s.work_p99 = work.p99();
+    s.uneven = s.rule && s.even >= 0 && s.rest_p99 > 0 && s.work_p99 > 0 && s.rest_p99 > s.work_p99 * (1.0 + s.even) &&
+               s.rest_p99 > s.work_p99 + s.even_ms;
+    return !s.uneven;
 }
 // Whether resting at `rest` fps against working at `work` costs nothing (an unknown frame rate: not shown to) - or
 // resting held the game back under kQuiet (`held`, -1: not known) and the frame is less than kClear slower: the pool
@@ -403,12 +575,26 @@ inline bool rest_free(double rest, double work, double held = -1) {
     if (rest >= work * (1.0 - kCost)) return true;
     return held >= 0 && held < kQuiet && rest > work * (1.0 - kClear);
 }
+// A GPU-bound rest that cost the frame (`rested` fps against `working`): an experiment's clear answer - the pool works,
+// the next experiment four times as far, and no GPU-bound rest before it where no cap holds the frame.
+inline Step gpu_cost(State& s, std::uint64_t now, double rested, double working) {
+    judged(s, now, true);
+    s.gpu_allowed_at = s.next_at;
+    s.gpu_cost_rest = rested;
+    s.gpu_cost_work = working;
+    s.event = kEvGpuCost;
+    return work(s);
+}
 }  // namespace detail
 
 // One window's verdict at `now` (ns): the state moved on, and whether a rest began or ended (s.event says why).
-inline Step step(State& s, const Window& w, std::uint64_t now) {
+inline Step step(State& s, const Window& in, std::uint64_t now) {
     using namespace detail;
     s.event = kEvNone;
+    // Rule 1: a frame the steady pace holds is held by no cap (the comment's steady-pace paragraph): uncapped, the
+    // place's experiments and trials judge it.
+    Window w = in;
+    if (s.rule && w.paced) w.cap_fps = 0;  // (a wait counts for nothing without a cap)
     if (w.loading) {
         // Not the place's: nothing counts, an experiment under way is dropped, and the next place is one no experiment
         // has judged - a rest an experiment decided (or began) or the GPU began ends here; one at a cap goes on.
@@ -422,8 +608,9 @@ inline Step step(State& s, const Window& w, std::uint64_t now) {
         s.rest_ref = 0;
         s.interval_ns = kProbeFirstNs;
         s.next_at = 0;
-        s.gpu_allowed_at = 0;
+        s.gpu_allowed_at = s.rule ? now + kGpuFirstNs : 0;  // (rule 1: no trial in the next place's first seconds)
         s.gpu_work_n = 0;
+        s.gpu_found = 0;
         no_experiment(s);
         if (!s.resting) return kStay;
         s.travelled = true;
@@ -444,20 +631,70 @@ inline Step step(State& s, const Window& w, std::uint64_t now) {
     if (!s.resting) {
         s.quiet = capped ? s.quiet + 1 : 0;
         s.near = at_cap ? s.near + 1 : 0;
-        if (s.gpu_bound) keep(s.gpu_work, s.gpu_work_n, kQuietWindows, w.fps);
-        else s.gpu_work_n = 0;
+        if (!s.rule) {
+            if (s.gpu_bound) keep(s.gpu_work, s.gpu_work_n, kQuietWindows, w.fps);
+            else s.gpu_work_n = 0;
+        } else if (s.gpu_settle) {
+            --s.gpu_settle;  // (a run's or a switch's first windows: the switch's settling; a loading screen's next 10 s wait anyway)
+            s.gpu_work_n = 0;
+        } else if (w.gpu >= kGpuBound) {
+            keep(s.gpu_work, s.gpu_work_n, kGpuRef, w.fps);
+        } else {
+            s.gpu_work_n = 0;
+        }
         if (s.quiet >= kQuietWindows && now >= s.allowed_at) {
             no_experiment(s);
             s.event = kEvCapRest;
             return rest(s, kWhyCap, now);
         }
+        if (s.phase == kGpuWork && !at_cap) {
+            // A GPU trial's last phase: the pool's frame rate after the rest. The rest is the GPU's where it ran within
+            // kGpuSame of the work on either side of it (a b a, as a probe's) - it goes on as a GPU-bound rest; else the
+            // pool shortens the frame: it works, and no GPU-bound rest comes before the next experiment.
+            if (!count(s, w)) return kStay;
+            s.after = median(s.cur, s.cur_n);
+            const double work_fps = (s.before + s.after) / 2;
+            const double rested = s.middle;
+            // ... and only where its frames came as evenly as the work's after it (kEven).
+            const bool frames_even = even(s, s.rest_tops, s.cur_tops);
+            judged(s, now);
+            if (rested >= work_fps * (1.0 - kGpuSame) && frames_even) {
+                s.event = kEvGpuKept;
+                const Step r = rest(s, kWhyGpu, now);
+                s.gpu_ref = work_fps;
+                s.gpu_found = rested;
+                return r;
+            }
+            s.gpu_allowed_at = s.next_at;
+            s.gpu_cost_rest = rested;
+            s.gpu_cost_work = work_fps;
+            s.event = kEvGpuWorks;
+            return kStay;
+        }
         // GPU-bound: a rest - where no cap holds the frame, not before the time a costly one set (the place's experiments
-        // run meanwhile); at a cap as ever.
-        if (gpu_bound && (limited || now >= s.gpu_allowed_at)) {
+        // run meanwhile); at a cap as ever. Rule 1 with no cap holding it: a trial, from kGpuRef GPU-bound windows past the
+        // place's first, their median its reference.
+        if (!s.rule && gpu_bound && (limited || now >= s.gpu_allowed_at)) {
             no_experiment(s);
             s.event = kEvGpuRest;
             const Step r = rest(s, kWhyGpu, now);
             if (!limited) s.gpu_ref = median(s.gpu_work, s.gpu_work_n);
+            return r;
+        }
+        if (s.rule && gpu_bound && limited) {
+            no_experiment(s);
+            s.event = kEvGpuRest;
+            return rest(s, kWhyGpu, now);
+        }
+        if (s.rule && s.gpu_rests && !limited && s.gpu_work_n >= kGpuRef && now >= s.gpu_allowed_at) {
+            const double before = median(s.gpu_work, s.gpu_work_n);
+            no_experiment(s);
+            s.event = kEvGpuRest;
+            const Step r = rest(s, kWhyGpu, now);
+            s.gpu_ref = before;
+            phase(s, kGpuRest);
+            s.before = before;
+            s.middle = s.after = 0;
             return r;
         }
         if (at_cap) {  // the cap's rule decides there: no experiment, and its windows are not the place's uncapped ones
@@ -479,7 +716,7 @@ inline Step step(State& s, const Window& w, std::uint64_t now) {
             if (!count(s, w)) return kStay;
             s.after = median(s.cur, s.cur_n);
             const double work_fps = s.before > 0 ? (s.before + s.after) / 2 : s.after;
-            if (rest_free(s.middle, work_fps, s.rest_held)) {
+            if (rest_free(s.middle, work_fps, s.rest_held) && even(s, s.rest_tops, s.cur_tops)) {
                 s.rest_ref = s.middle;
                 judged(s, now);
                 s.event = kEvRests;
@@ -495,11 +732,13 @@ inline Step step(State& s, const Window& w, std::uint64_t now) {
                     s.middle = median(s.cur, s.cur_n);
                     s.after = 0;
                     judged(s, now, true);
+                    if (s.rule) s.gpu_allowed_at = s.next_at;  // (rule 1: nor a GPU trial to ask it again before then)
                     s.event = kEvWorks;  // the pool shortens the frame clearly: it works on
                 }
                 return kStay;
             }
             s.middle = median(s.cur, s.cur_n);
+            s.work_tops = s.cur_tops;
             phase(s, kAskRest);
             s.event = kEvAskBack;
             return rest(s, kWhyProbe, now);
@@ -508,6 +747,7 @@ inline Step step(State& s, const Window& w, std::uint64_t now) {
         own_window(s, w);
         if (!s.next_at) s.next_at = now + s.interval_ns;
         if (now < s.next_at || s.own_n < kPhase) return kStay;
+        if (s.rule && !s.gpu_rests && gpu_bound) return kStay;  // (no probe while the frame is the GPU's: the pool works there)
         // A probe: the pool's last windows, then a rest.
         s.before = median(s.own, s.own_n);
         s.middle = s.after = 0;
@@ -546,7 +786,41 @@ inline Step step(State& s, const Window& w, std::uint64_t now) {
         s.event = kEvNearWorks;
         return r;
     }
+    if (s.phase == kGpuRest) {
+        // A GPU trial's rest: past the switch's windows, its frame against the GPU-bound frame that began it, whatever
+        // the GPU's share now (resting at Old Yharnam at 2560x1600 it stays 83-88%). kClear slower after kEarly counted
+        // windows, or after kPhase, decides at once that the pool's work is what kept the frame the GPU's; else the pool
+        // works again to compare (a b a). A cap holding the frame now (the limiter waiting kWakeSlack or more): the cap's
+        // rule from here, as for any rest the GPU began at a cap.
+        if (limited) {
+            no_experiment(s);
+            s.gpu_ref = 0;
+        } else {
+            if (!count(s, w)) {
+                if (s.cur_n == kEarly && median(s.cur, s.cur_n) <= s.before * (1.0 - kClear)) {
+                    s.middle = median(s.cur, s.cur_n);
+                    s.after = 0;
+                    return gpu_cost(s, now, s.middle, s.before);
+                }
+                return kStay;
+            }
+            s.middle = median(s.cur, s.cur_n);
+            s.after = 0;
+            if (s.middle <= s.before * (1.0 - kClear)) return gpu_cost(s, now, s.middle, s.before);
+            s.rest_tops = s.cur_tops;
+            phase(s, kGpuWork);
+            s.event = kEvGpuBack;
+            return work(s);
+        }
+    }
     if (gpu_bound) {
+        if (s.rule && !s.gpu_rests && !limited && s.why != kWhyCap && s.why != kWhyNear) {
+            // Rule 1 without GPU-bound rests: the frame is the GPU's and no cap holds it - the pool works.
+            no_experiment(s);
+            s.next_at = now + s.interval_ns;
+            s.event = kEvGpuNoRest;
+            return work(s);
+        }
         if (s.phase != kNoPhase || s.why == kWhyJudged || s.why == kWhyProbe) {  // the frame is the GPU's now, whatever an experiment says
             no_experiment(s);
             s.why = kWhyGpu;
@@ -594,6 +868,9 @@ inline Step step(State& s, const Window& w, std::uint64_t now) {
                 s.middle = median(s.cur, s.cur_n);
                 s.after = 0;
                 judged(s, now, true);
+                // Rule 1: nor a GPU trial to ask it again before the next experiment - the Hunter's Dream's probe ran 18%
+                // slower resting at the arrival, and a GPU-bound rest 4 s later rested 3 s more of the window.
+                if (s.rule) s.gpu_allowed_at = s.next_at;
                 s.event = kEvWorks;  // the pool shortens the frame clearly
                 return work(s);
             }
@@ -601,6 +878,7 @@ inline Step step(State& s, const Window& w, std::uint64_t now) {
         }
         s.middle = median(s.cur, s.cur_n);
         s.rest_held = median(s.cur_held, s.cur_n);
+        s.rest_tops = s.cur_tops;
         phase(s, kProbeWork);
         s.event = kEvProbeBack;
         return work(s);
@@ -611,7 +889,7 @@ inline Step step(State& s, const Window& w, std::uint64_t now) {
         const double rest_fps = s.before > 0 ? (s.before + s.after) / 2 : s.after;
         const double after_held = median(s.cur_held, s.cur_n);
         if (s.rest_held < after_held) s.rest_held = after_held;  // (the higher of the two resting sides)
-        if (rest_free(rest_fps, s.middle, s.rest_held)) {
+        if (rest_free(rest_fps, s.middle, s.rest_held) && even(s, s.cur_tops, s.work_tops)) {
             s.rest_ref = rest_fps;
             s.why = kWhyJudged;
             judged(s, now);
@@ -655,19 +933,33 @@ inline Step step(State& s, const Window& w, std::uint64_t now) {
     // busy 88-97% from one window to the next, the pool rested and woke four times in 20 s at 90%): the place's
     // experiments decide from there.
     if (s.why == kWhyGpu) {
+        // A rest a GPU trial kept (rule 1) at a place grown heavier for the command processor: the game held back
+        // kWorkHeld or more with the frame kHeavier slower than the trial found it resting - the pool works, and asks anew
+        // (a trial again once the frame is the GPU's) however busy the GPU still is.
+        if (s.gpu_found > 0 && median(s.held, s.held_n) >= kWorkHeld && median(s.rest_fps, s.held_n) <= s.gpu_found * (1.0 - kHeavier)) {
+            s.gpu_cost_rest = median(s.rest_fps, s.held_n);  // (for the line)
+            s.gpu_cost_work = s.gpu_found;
+            s.next_at = now + s.interval_ns;
+            no_experiment(s);
+            s.event = kEvGpuHeavier;
+            return work(s);
+        }
+        // ... and with the GPU under kGpuBound (this branch: not GPU-bound) one asked anew when the next experiment comes
+        // due, as a rest an experiment decided is: a trial's answer 2% from the line can be the windows' noise (a place
+        // whose rest costs 5% kept it in one trial of about fifty, each window 2% off either way), and a kept rest lasts
+        // the visit. Resting GPU-bound (the laptop's places, 96-98% busy) it is never asked: the GPU is the limit.
+        if (s.gpu_found > 0 && s.next_at && now >= s.next_at) {
+            s.next_at = now + s.interval_ns;
+            no_experiment(s);
+            s.event = kEvGpuAsk;
+            return work(s);
+        }
         if (median(s.rest_gpu, s.held_n) >= kGpuFree) return kStay;
         // Judged by the frame (a rest begun with no cap holding the frame): resting kClear slower than the GPU-bound
         // windows that began it, the pool's work was what kept the frame the GPU's - an experiment's clear answer: the
         // pool works, the next experiment four times as far, and no GPU-bound rest before it. Else as ever.
         const double ref = s.gpu_ref, rested = median(s.rest_fps, s.held_n);
-        if (ref > 0 && rested > 0 && rested < ref * (1.0 - kClear)) {
-            judged(s, now, true);
-            s.gpu_allowed_at = s.next_at;
-            s.gpu_cost_rest = rested;
-            s.gpu_cost_work = ref;
-            s.event = kEvGpuCost;
-            return work(s);
-        }
+        if (ref > 0 && rested > 0 && rested < ref * (1.0 - kClear)) return gpu_cost(s, now, rested, ref);
         return cap_wake(s, now);
     }
     // A rest at a cap the frame no longer comes near - under 85% of it over the last six windows (the median): the cap

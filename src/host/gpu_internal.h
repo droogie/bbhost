@@ -12,6 +12,7 @@
 #include "host/copy_elide.h"
 #include "host/list_resolve.h"
 #include "host/cache_rw.h"
+#include "host/gxvk_homes.h"
 #include "host/gxvk_lists.h"
 #include "host/stream_ops.h"
 
@@ -54,6 +55,29 @@ bool bb_memory_test_limited(std::uint64_t* limit, std::uint64_t* used);
 #define vkFreeMemory(d, m, a) bb_free_memory((d), (m), (a), BB_SLOW_CALL_SITE(::slow_calls::kFreeMemory))
 #define vkMapMemory(dev, mem, off, size, flags, out) \
     bb_map_memory((dev), (mem), (off), (size), (flags), (out), BB_SLOW_CALL_SITE(::slow_calls::kMapMemory))
+// BBHOST_TRANSFER_CENSUS=1 (host/transfer_census.cpp): buffers by the memory they are bound to, and every transfer
+// command by whether it reads or writes host memory, in all and by its call site (`file`, `line`). Off, each wrapper
+// calls straight through.
+VkResult bb_bind_buffer_memory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset);
+void bb_destroy_buffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* cb);
+void bb_cmd_copy_buffer(VkCommandBuffer cmd, VkBuffer src, VkBuffer dst, std::uint32_t n, const VkBufferCopy* regions, const char* file, int line);
+void bb_cmd_fill_buffer(VkCommandBuffer cmd, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size, std::uint32_t data, const char* file, int line);
+void bb_cmd_update_buffer(VkCommandBuffer cmd, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size, const void* data, const char* file, int line);
+void bb_cmd_copy_buffer_to_image(VkCommandBuffer cmd, VkBuffer src, VkImage image, VkImageLayout layout, std::uint32_t n,
+                                 const VkBufferImageCopy* regions, const char* file, int line);
+void bb_cmd_copy_image_to_buffer(VkCommandBuffer cmd, VkImage image, VkImageLayout layout, VkBuffer dst, std::uint32_t n,
+                                 const VkBufferImageCopy* regions, const char* file, int line);
+void bb_cmd_pipeline_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags dep, std::uint32_t nm,
+                             const VkMemoryBarrier* m, std::uint32_t nb, const VkBufferMemoryBarrier* b, std::uint32_t ni,
+                             const VkImageMemoryBarrier* i);
+#define vkBindBufferMemory(d, b, m, o) bb_bind_buffer_memory((d), (b), (m), (o))
+#define vkDestroyBuffer(d, b, a) bb_destroy_buffer((d), (b), (a))
+#define vkCmdCopyBuffer(c, s, d, n, r) bb_cmd_copy_buffer((c), (s), (d), (n), (r), __FILE__, __LINE__)
+#define vkCmdFillBuffer(c, d, o, s, v) bb_cmd_fill_buffer((c), (d), (o), (s), (v), __FILE__, __LINE__)
+#define vkCmdUpdateBuffer(c, d, o, s, p) bb_cmd_update_buffer((c), (d), (o), (s), (p), __FILE__, __LINE__)
+#define vkCmdCopyBufferToImage(c, s, i, l, n, r) bb_cmd_copy_buffer_to_image((c), (s), (i), (l), (n), (r), __FILE__, __LINE__)
+#define vkCmdCopyImageToBuffer(c, i, l, d, n, r) bb_cmd_copy_image_to_buffer((c), (i), (l), (d), (n), (r), __FILE__, __LINE__)
+#define vkCmdPipelineBarrier(c, s, d, f, nm, m, nb, b, ni, i) bb_cmd_pipeline_barrier((c), (s), (d), (f), (nm), (m), (nb), (b), (ni), (i))
 
 #include <array>
 #include <atomic>
@@ -67,10 +91,8 @@ bool bb_memory_test_limited(std::uint64_t* limit, std::uint64_t* used);
 #include <vector>
 
 #include "host/heap_compact.h"  // the compaction's blocks and items (global namespace)
-
-namespace gpu_markers {
-struct Reach;  // host/gpu_markers.h
-}  // namespace gpu_markers
+#include "host/gpu_markers.h"   // the ops between the draws, for a device-loss report (OpWindow below)
+#include "host/heap_drain.h"    // the targets' drain and the keeper while the vertex copies are refused room
 
 namespace gpu {
 
@@ -608,6 +630,8 @@ struct Gpu {
     // feature on: the presenter may ask for FIFO_LATEST_READY (window.cpp).
     // The extension's name, or null.
     const char* fifo_latest_ready_ext = nullptr;
+    // VK_GOOGLE_display_timing (gamescope's WSI layer offers it): the display lock's refresh cycle and shown times (host/display_lock.h).
+    bool display_timing = false;
     // VK_EXT_full_screen_exclusive on (Windows, with the instance's
     // VK_KHR_get_surface_capabilities2): the presenter's swapchain may say
     // whether the driver can make the window exclusive fullscreen (window.cpp).
@@ -903,16 +927,21 @@ int image_heap_drain_candidate_locked(std::uint64_t* class_free, std::uint64_t* 
 // The textures' blocks drain (textures.cpp, BBHOST_HEAP_DRAIN): see there.
 void drain_texture_blocks_locked();
 // The targets' blocks drain (render.cpp drain_target_blocks_locked): the
-// targets' block that holds least when the class has two or more - its index,
-// the bytes it holds and the free room of the others' (-1: none); a block no
-// image goes in while it is emptied (-1: none); a block's bytes in use; and an
-// image's memory from room the heap's video memory blocks already have -
-// never a new block, never host memory (false when there is none).
-int image_heap_target_drain_candidate_locked(std::uint64_t* used, std::uint64_t* room_elsewhere);
+// targets' blocks in video memory, by index with the bytes each holds (the
+// drain's choice among them: host/heap_drain.h); a block no image goes in
+// while it is emptied (-1: none); a block's bytes in use; and an image's
+// memory from room the heap's video memory blocks already have - never a new
+// block, never host memory (false when there is none).
+void image_heap_target_blocks_locked(std::vector<heap_drain::Block>& out);
 void image_heap_avoid_block_locked(int block);
 int image_heap_avoided_block_locked();
 std::uint64_t image_heap_block_used_locked(int block);
 bool image_memory_place_existing_locked(const VkMemoryRequirements& req, ImageMemory& out, int cls);
+// BBHOST_HEAP_DRAIN_FINISH (host/heap_drain.h): an image a drain moves out of a block that no other block's hole takes,
+// in video memory of its own (false: none); and how many images went in the block being emptied for want of a new
+// block, so far (its drain then ends).
+bool image_memory_own_vram_locked(const VkMemoryRequirements& req, ImageMemory& out);
+std::uint64_t image_heap_avoid_taken_locked();
 // textures.cpp: whether the block holds a surface that cannot be made again
 // (a shader or a copy wrote it), and letting go of what it holds that can -
 // textures, copies of targets' regions, level aliases (made again at their
@@ -953,7 +982,11 @@ std::string textures_relocate_report();
 // The targets' drain (render.cpp) asking for block `block`'s pinned surfaces
 // to move at the next flush, as the textures' drain does: true when they will
 // (BBHOST_HEAP_RELOCATE on, none failed, 32 MiB at most, no other block named).
-bool textures_relocate_block_locked(int block);
+// Under pressure (BBHOST_HEAP_DRAIN_FINISH) however many there are, and one no hole takes may get video memory of its
+// own (host/heap_drain.h leftover_own).
+bool textures_relocate_block_locked(int block, bool pressed = false);
+// The surfaces the relocation moved so far (the drain's turns tell from it whether any moved since).
+std::uint64_t textures_relocated_count_locked();
 // The video memory this process may still take, in bytes (negative: over
 // budget): BBHOST_TEST_VRAM_MB's limit less what our allocations hold against
 // it, else the driver's budget for the heap less its usage
@@ -1078,7 +1111,7 @@ struct QueueGuard {
     QueueGuard& operator=(const QueueGuard&) = delete;
 };
 // bindless.cpp: the global descriptor arrays. Under g.mu.
-bool bindless_wanted();  // BBHOST_BINDLESS=1
+bool bindless_wanted();  // the Bindless descriptors setting or BBHOST_BINDLESS (host/draw_path.h)
 bool bindless_create_locked(std::uint32_t max_images, std::uint32_t max_samplers);
 void bindless_dummies_locked(VkImageView image, VkImageView storage, VkSampler sampler);  // slot 0 of each array
 std::uint32_t bindless_view_slot_locked(VkImageView view, bool storage);
@@ -1110,8 +1143,24 @@ std::vector<std::uint64_t> oob_totals();
 void note_oob_compute_slot(std::uint32_t slot, const std::string& name);
 // A host-visible buffer the CPU writes and shaders read every draw: in video
 // memory the CPU can write on a discrete GPU (rings_in_vram), else as
-// create_dev_buffer(b, size, true). `what` names it in the log.
-bool create_upload_buffer(DevBuffer& b, std::uint64_t size, const char* what);
+// create_dev_buffer(b, size, true). `what` names it in the log, with the
+// memory type it took, and in a device-loss report that names its buffer.
+// `usage`: more than a ring's own usage (a ring a draw also binds as its vertex or index data); `in_vram`: set to
+// whether it went to video memory the CPU writes.
+bool create_upload_buffer(DevBuffer& b, std::uint64_t size, const char* what, VkBufferUsageFlags usage = 0, bool* in_vram = nullptr);
+// That ring logged with its buffer and memory type, and kept for a device-loss report to name (read without a lock).
+// (noexcept, as note_import_memory: a call from code with cleanups to run keeps that code's shape - no unwind edge.)
+void note_upload_ring(const DevBuffer& b, const char* what, std::uint32_t type) noexcept;
+// A memory type as the log says it: its index, property flags and heap.
+std::string memory_type_words(std::uint32_t type);
+// Guest memory imported into memory type `type` `how` (0 as host pointers, 1 as dma-bufs, 2 as flexible mappings): logged
+// once a type and way - the first at the device's start, its probe of the direct memory - the first type kept for a
+// device-loss report.
+void note_import_memory(std::uint32_t type, int how) noexcept;
+// A buffer of create_dev_buffer's usages in memory type `type` (another type of the same properties where the buffer
+// cannot take that one), mapped when host-visible: the constant buffers' homes in host memory
+// (gxvk_homes_vk.cpp homes_block_make). False: no such type or no room.
+bool create_buffer_in_type(DevBuffer& b, std::uint64_t size, std::uint32_t type);
 bool rings_in_vram();
 // Whether a ring of `bytes` may go in memory type `type` (video memory the CPU
 // writes) by its heap's budget (host/ring_budget.h); logs and counts it as left
@@ -1156,6 +1205,12 @@ Located locate(std::uint64_t va, std::uint64_t bytes = 1);
 // past a lookup is good only while this has not moved: after, its buffer may
 // be one that is freed (the renderer's lock held).
 std::uint64_t imports_retired_locked();
+// locate() for a range only read (a vertex record) with the homes' answer for it (homes_read_locked; kHomesUnknown: asked
+// here; kHomesInside is the caller's own binding): across the edge of homes that hold their memory's bytes the guest's
+// bytes are read as they stand and the homes go on (counted); across one that may differ it is copied back and ended
+// first, as locate() does any.
+Located locate_read(std::uint64_t va, std::uint64_t bytes, int homes);
+extern std::atomic<std::uint64_t> g_reads_across_kept;  // reads across homes kept (render's vertex records line)
 // The import of direct-memory chunk `chunk` holding [in, in + bytes) (offsets
 // in the chunk), made now when that lies in the chunk's GPU-visible span;
 // nullptr when it does not, or the import failed.
@@ -1260,6 +1315,8 @@ void gxvk_disagree_locked(int kind, std::uint32_t handle);
 void gxvk_begin_recording_locked();
 void gxvk_slot_retired_locked(int slot);
 std::string gxvk_report();
+std::string gxvk_window_report();  // BBHOST_SLOW_DIAG=1: the GX buffers' counts since the last call (gxvk_vk.cpp)
+std::string slow_diag_report();    // BBHOST_SLOW_DIAG=1: the draws' placement census since the last call (render.cpp)
 bool twins_on();
 // BBHOST_RUN_COMMIT: at a run's fork, true when no twin is owed a drop (a
 // buffer gone or mapped by the CPU since the last lookup) - the twins' miss
@@ -1287,7 +1344,8 @@ bool twin_candidate_holds(std::uint64_t va, std::uint64_t bytes);  // a twin hol
 bool twin_holds_live_locked(std::uint64_t va, std::uint64_t bytes);  // inside a live twin: its stores leave guest memory as it was
 // Stage 4b.3a(i): the live twin holding [va, +bytes) whole, its place in `out` - none made, none let go.
 bool twin_live_holding_locked(std::uint64_t va, std::uint64_t bytes, Located& out);
-bool twin_candidate_straddles(std::uint64_t va, std::uint64_t bytes);  // runs across a candidate's edge
+// Runs across a candidate's edge - or a home's (`homes`: asked too; false, the caller asked them itself).
+bool twin_candidate_straddles(std::uint64_t va, std::uint64_t bytes, bool homes = true);
 void twin_note_import_near_locked(std::uint64_t va, std::uint64_t bytes, const char* site);  // logs a few imports over a candidate's kind
 // A GPU copy (a copy token, a copy version) about to write [dst, dst + bytes):
 // with BBHOST_GX_TWINS=2 the GX buffer it lies in becomes a candidate.
@@ -1411,6 +1469,14 @@ struct RunDigest {
     std::uint64_t vertex = 0;      // its vertex input: each binding's guest address and stride
     std::uint64_t params[2] = {};  // each stage's params block
     std::uint64_t buffers = 0;     // its constant buffers: each binding's guest base, size and outcome
+    // The splice compare's pipeline, vertex input and params, with where copies lie left out. A commit's copies of
+    // vertex records (BBHOST_GXVK_LISTS_VERTEX: the pool's arena) and its draw in order's (the snapshot ring, a staged
+    // copy) lie apart by construction, and where they lie decides which attributes share a binding at which offset
+    // (plan_vertex_input's bind) and which elements may arrive packed (pack_vertex_input: the address's alignment) - so
+    // the pipeline's key with the vertex input as its elements, unpacked, and each attribute's location and stride; each
+    // attribute's location, stride and the guest address its element reads, and where it reads it but in such a copy;
+    // the params with the vertex formats' packing left out. (The copies' bytes: BBHOST_GXVK_LISTS_VERTEX=2.)
+    std::uint64_t pipeline_unplaced = 0, vertex_unplaced = 0, params_unplaced[2] = {};
     std::uint64_t first[6][3] = {};  // the first bindings' (base, size, outcome), for the log
     std::uint32_t nbuffers = 0;
     std::uint32_t user[2][16] = {};  // each stage's user data as its params block had it, for the log
@@ -1425,6 +1491,7 @@ struct RunDigest {
     bool part_first = false;  // a part's draw whose part had bound nothing yet (t_part_recorded empty)
     std::uint64_t flip = 0;   // the flip it was committed at
     char name[48] = {};       // its pipeline's name (its programs' ids)
+    char vi[160] = {};        // its vertex input as text (bindings, attributes, served), for the log of a difference
     // The table and user-data read masks each stage built its user data with
     // (BBHOST_GX_SKIP_TABLES: its lean variant's, ~0 while that is not known):
     // the splice compare tells a mask that arrived between the pool's commit
@@ -1499,8 +1566,8 @@ struct ListNotes {
     std::uint32_t nhomes = 0;
     std::uint32_t home[kMost] = {};   // constant buffers' homes it binds by handle (none with a copy pending)
     std::uint32_t nsegs = 0;
-    std::uint32_t seg[4] = {};        // the list arena's segments its constant-buffer copies went into
-    std::uint64_t seg_lap[4] = {};
+    std::uint32_t seg[6] = {};        // the list arena's segments its constant-buffer (and S5: vertex) copies went into
+    std::uint64_t seg_lap[6] = {};
     std::uint32_t ngx = 0;
     std::uint32_t gx_seg[2] = {};     // the GX tables ring's pool-arena segments its tables went into (host/gx_tables_ring.h)
     std::uint64_t gx_lap[2] = {};
@@ -1517,6 +1584,16 @@ struct ListNotes {
     VkFormat color_fmt[8] = {};
     VkFormat depth_fmt = VK_FORMAT_UNDEFINED, stencil_fmt = VK_FORMAT_UNDEFINED;
     bool formats_ok = false;
+    // Stage 4's S4: a tessellated draw, which in order makes every clear owed
+    // before it (its other stages sample too): spliced only where none is owed.
+    bool all_clears = false;
+    // S5: vertex records copied from GX's upload heap, under 1d.1's guards
+    // (gxvk::heap_snap_known): spliced only while none has tripped. With a
+    // compare on, the copies' first ranges and their bytes' hashes, which the
+    // draw in order checks against the guest bytes it reads (vbytes_*).
+    bool heap = false;
+    std::uint32_t nvbytes = 0;
+    std::uint64_t vbytes_va[4] = {}, vbytes_len[4] = {}, vbytes_hash[4] = {};
     bool full = false;  // more to note than fits: not committed
     void clear() {
         params.n = 0;
@@ -1524,12 +1601,22 @@ struct ListNotes {
         ncolor = 0;
         depth_fmt = stencil_fmt = VK_FORMAT_UNDEFINED;
         formats_ok = false;
+        all_clears = false;
+        heap = false;
+        nvbytes = 0;
         nsampled = nviews = 0;
         view_target = 0;
         set_key[0] = set_key[1] = 0;
         set[0] = set[1] = VK_NULL_HANDLE;
         nhomes = nsegs = ngx = 0;
         full = false;
+    }
+    void note_vbytes(std::uint64_t va, std::uint64_t len, std::uint64_t hash) {
+        if (nvbytes < 4) {
+            vbytes_va[nvbytes] = va;
+            vbytes_len[nvbytes] = len;
+            vbytes_hash[nvbytes++] = hash;
+        }
     }
     void note_gx(std::uint32_t s, std::uint64_t lap) {
         for (std::uint32_t k = 0; k < ngx; ++k) {
@@ -1701,6 +1788,9 @@ bool shadow_stage_locked(std::uint64_t va, std::uint64_t bytes, Located& loc);
 // False, `loc` unchanged, for a range on no dynamic page, past 1 MiB, or one a
 // GPU write is still to land on (BBHOST_VERTEX_SNAPSHOT).
 bool shadow_snapshot_locked(std::uint64_t va, std::uint64_t bytes, Located& loc);
+// Stage 7 (host/mw_native.h): the same copy for memory whose answers are known (a middleware draw's bytes, final at
+// its call and kept until it has run): no question asked of the shadow, the twins or the GPU's pending writes.
+bool shadow_snapshot_known_locked(std::uint64_t va, std::uint64_t bytes, Located& loc);
 // `bytes` of host memory at `src` copied into the same ring now, for the draw
 // recording (a ring in host memory read in place); `loc` becomes the copy.
 // False, `loc` unchanged, past 1 MiB or with no room.
@@ -1807,6 +1897,20 @@ void shadow_vram_census_locked(ShadowCensus& c);
 // draws read from host memory while refused): a sign that video memory the
 // image heap's blocks hold idle would be better used by the mirrors.
 std::uint64_t shadow_room_refusals_locked();
+// BBHOST_HEAP_DRAIN_FOR_COPIES (on unless 0; host/heap_drain.h has the rule): while GX's buffer copies or the
+// mirrors are refused video memory, the targets' drain and the memory keeper give the image heap's idle room back at
+// once, block after block - on a discrete GPU with the reserve. Whether it is on (gpu.cpp).
+bool heap_drain_for_copies();
+// The GX buffers' copies refused video memory so far (gxvk_vk.cpp).
+std::uint64_t gxvk_room_refusals();
+// Under g.mu: whether the copies or the mirrors were refused video memory in the last two seconds, where the switch
+// applies (gpu.cpp; the drain's turns and the keeper's both ask).
+bool copies_pressed_locked();
+// BBHOST_HEAP_DRAIN_FINISH (on unless 0; host/heap_drain.h): where the rule above applies, a drain under pressure
+// finishes the block it began. Whether it applies here (gpu.cpp).
+bool heap_drain_finish();
+// Milliseconds since the latest loading screen ended (UINT64_MAX before the first one ended).
+std::uint64_t ms_since_load_end();
 std::uint64_t fnv1a(const void* data, std::size_t n, std::uint64_t h = 1469598103934665603ull);
 void bind_dummy_images(VkDescriptorSet set, const gcn::TranslateResult& meta, std::vector<VkWriteDescriptorSet>& writes,
                        std::vector<VkDescriptorImageInfo>& infos, VkDescriptorImageInfo& smp_info);
@@ -2175,6 +2279,51 @@ void textures_forget_target_memos_locked(std::uint64_t a, std::uint64_t b);
 // when the work has run; the counts by `why` for the report.
 void copy_compare_record_locked(RtImage& a, RtImage& b, const char* why);
 std::string copy_compare_report_locked();
+bool copy_compare_comparable(VkFormat f);  // a format whose texels a fetch converts the same way for two images
+// Stage 7's compare (host/mw_native.h, mw_compare.cpp): a middleware draw drawn
+// from its GX records and today's way from the same contents of its targets.
+// draw_impl calls mw_compare_at_pass_locked before it begins the pass of a draw
+// drawn in order while t_mw_compare is set: the records' draw keeps its colour
+// targets' contents aside first (false: a draw the compare cannot keep - it is
+// not drawn, today's is alone); today's notes the targets it bound. Each target
+// is then compared with the records' result (mw_compare_record_locked: as
+// copy_compare_record_locked, counted and logged apart by `why`, `tag` naming
+// the draw).
+struct StageImages;
+struct MwCompare {
+    int phase = 0;                // 1 the records' draw, 2 today's
+    int skip = -1;                // why the records' draw was not drawn (mw_compare.cpp's outcomes), -1: it was not refused
+    bool kept = false;            // its targets' contents are kept aside
+    bool drew = false, today_drew = false;  // each reached its pass
+    std::uint64_t tag = 0;        // what names the draw (its pixel shader's address)
+    RtImage* target[8] = {};      // the records' draw's colour targets
+    RtImage* today[8] = {};       // today's draw's
+    // S7.4: the depth-stencil target a draw writes (or the only one it has), kept and compared as the colour ones.
+    const RtImage* depth = nullptr;
+    const RtImage* today_depth = nullptr;
+    bool depth_kept = false;
+    // The images and samplers the records' draw bound, by stage and binding (the bound-state compare at today's).
+    std::uint8_t nimages[2] = {}, nsamplers[2] = {};
+    VkImageView images[2][16] = {};
+    VkSampler samplers[2][16] = {};
+};
+extern thread_local constinit MwCompare* t_mw_compare;
+bool mw_compare_at_pass_locked(MwCompare& c, RtImage* const* color, const RtImage* depth, std::uint32_t depth_control, std::uint64_t tag,
+                               const StageImages* stage_images);
+bool mw_compare_record_locked(RtImage& target, RtImage& kept, const char* why, std::uint64_t tag);
+// Stage 7 (mw_copies.cpp): the middleware's known vertex and index bytes copied once each into a buffer of their own,
+// found again by their contents (their length and two hashes), wherever they lie now - made by the command processor
+// (under g.mu), found by any thread (S7.2: the pool's commits).
+namespace mw_copies {
+struct Key {
+    std::uint64_t h1 = 0, h2 = 0;  // two hashes of the bytes
+};
+Key key_of(std::uint64_t va, std::uint32_t bytes);                 // the bytes [va, va + bytes) hold now
+bool find(std::uint32_t bytes, const Key& key, Located& out);      // any thread
+bool make_locked(std::uint64_t va, std::uint32_t bytes, Located& out);  // the command processor, under g.mu
+std::string report();
+}  // namespace mw_copies
+std::string mw_compare_texels_report_locked();
 // compare: a coverage canary for a draw proven to write all of target `t` (copy_elide_decide_locked) - `t` filled with the
 // canary before the draw, and after it the texels still holding it counted on the GPU (against an image of the canary
 // alone); the counts for the report.
@@ -2252,6 +2401,12 @@ bool gpu_wrote_since_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t
 std::uint64_t gpu_writes_dropped_locked();
 // g.completed_submits as last stored, for readers without the lock (gpu.cpp).
 extern std::atomic<std::uint64_t> g_completed_submits_seen;
+// The recording under way's submission + 1, 0 while none is open: set where
+// begin_recording_locked opens one and cleared where submit_locked ends it, for
+// the command processor's host completions (host_gpu_completion_token), which
+// read it without the lock.
+extern std::atomic<std::uint64_t> g_open_recording;
+extern thread_local std::uint64_t t_recorded_serial;  // the submission this thread last recorded into (the strict check)
 extern std::uint64_t g_draw_rec_next;
 
 // A compute shader's pipeline at its first use, with or without the driver's
@@ -2499,6 +2654,14 @@ void lists_look_draw(const GpuDrawInputs& in, const GxDrawObjects& o, gxvk_lists
 // record the command processor's splice reads (render.cpp host_gpu_splice).
 void lists_commit(std::uint64_t id);
 void lists_thread_end();  // a pool thread ending: its commits' statistics and times added to the totals
+// What in this start's configuration, fixed once the device is made, has the
+// pool's commits refuse every draw (render.cpp list_config_ok_locked, as the
+// run commit's run_config_refused): its words, or null for nothing - and for
+// what changes during the run (BBHOST_RUN_COMMIT_ARENA_AB's turns, which the
+// pool has to be there for). `bindless`: the device's descriptors, decided
+// after the pool (gpu.cpp init_locked). The pool is not started where it says
+// something (gxvk_lists settle).
+const char* list_config_refused_at_start(bool bindless);
 // Stage 4b.2 (BBHOST_GXVK_LISTS=segments): a pool thread cuts list record
 // `rec` (host/gxvk_lists_internal.h ListRec) into segments and builds each -
 // its draws' params blocks and merged notes, and with
@@ -2639,18 +2802,32 @@ struct CopyCapture {
     VkDeviceSize offset = 0;
     const void* map = nullptr;
 };
-bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const CopyCapture* cap = nullptr);
+// `home_settled` (=compare with settled homes): the copy-back's capture already set as its home's to settle - no copy into
+// the home beside the version.
+bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const CopyCapture* cap = nullptr,
+                              bool home_settled = false);
 // The pending versions' copies into place, recorded once no pass is open.
 void copy_versions_flush_locked();
 // Stage 4b.3a(i) (BBHOST_GXVK_HOMES=1): the twin homes' pending GPU copies from their captures, put in place as a batch of
 // their own - at the next pass's start, before a dispatch, transfer or submission, or a put-in-place (no pass open).
-void home_copies_flush_locked();
-// Stage 4b.3c (BBHOST_GXVK_HOMES=1, host/gxvk_homes.h): GX's constant buffers' device-local homes, the command
-// processor's side (gxvk_homes_vk.cpp), every one under g.mu.
-// At the device's choice: homes on (1, compare, or by the default) unless the GPU is integrated, its memory tight or its
-// small video memory under host/gxvk_homes.h kSmallHomesFreeMiB free (`free_at_start`, bytes, the memory policy's); the
-// pool's budget; and the run commit's Windows default given way where the default's rule holds.
-void homes_decide(bool integrated, bool small_vram, bool tight, std::uint64_t free_at_start);
+// `at_pass_start`: a pass is beginning (render.cpp begin_pass) - the homes' pending copies go in place there unless their
+// policy defers them (host/gxvk_homes.h Flush); the twin homes' always.
+void home_copies_flush_locked(bool at_pass_start = false);
+// Whether the homes' pending copies wait past a pass's start now (host/gxvk_homes.h Flush).
+bool homes_flush_deferred_now();
+// Stage 4b.3c (BBHOST_GXVK_HOMES=1, host/gxvk_homes.h): GX's constant buffers' homes, the command processor's side
+// (gxvk_homes_vk.cpp), every one under g.mu.
+// At the device's choice: homes on (1, compare, or by the default) where the device takes them (host/gxvk_homes.h
+// homes_allowed: not an integrated GPU, tight memory or small video memory under kSmallHomesFreeMiB free, unless a
+// setup's switch lets them in), the memory policy - their memory and budget - and the run commit's Windows default
+// given way wherever they end bound.
+void homes_decide(const gxvk_homes::DeviceInfo& d);
+// The homes' memory policy's two halves (host/gxvk_homes.h MemoryPolicy), for every kind of home: a block of `bytes`
+// in the policy's memory - device-local (one that fell into host memory refused) or host memory, mapped - false with
+// no policy or no room; and the room in the kind's line of the budget, taken and given back (false past the line).
+bool homes_block_make(gxvk_homes::Kind kind, DevBuffer& b, std::uint64_t bytes);
+bool homes_budget_take(gxvk_homes::Kind kind, std::uint64_t bytes);
+void homes_budget_give(gxvk_homes::Kind kind, std::uint64_t bytes);
 // A recording begins: the homes GX made and ended since are in the index by address, ended ones taken back once no
 // draw recorded before their end is still to come, their ranges freed once the work that read them has run.
 void homes_begin_recording_locked();
@@ -2664,11 +2841,29 @@ int homes_bind_locked(std::uint32_t handle, std::uint64_t base, std::uint64_t by
 // copy into it pending in this pass.
 bool homes_splice_ok(std::uint32_t handle);
 // By address (no handle): [va, +bytes) inside a live home - `out` the home (filled first), `address` its device
-// address. With =compare, false (today's path is bound).
-bool homes_holding_locked(std::uint64_t va, std::uint64_t bytes, Located* out, VkDeviceAddress* address = nullptr);
+// address. With =compare, false (today's path is bound). `reads`: the caller only reads what it binds (else the home
+// counts as written: homes_read_locked).
+bool homes_holding_locked(std::uint64_t va, std::uint64_t bytes, Located* out, VkDeviceAddress* address = nullptr, bool reads = false);
 // [va, +bytes) meets a live home (its guest bytes stale: no CPU copy of them), or runs across one's edge.
 bool homes_meet_locked(std::uint64_t va, std::uint64_t bytes);
 bool homes_straddle_locked(std::uint64_t va, std::uint64_t bytes);
+// The homes for a read of [va, +bytes) (a vertex record): kHomesNone (none meets it), kHomesInside (one holds it whole:
+// `out` the home, as homes_holding_locked binds it for a read), kHomesAcrossSame (it runs across the edge of homes that
+// hold their memory's bytes - nothing written into them since their fill: guest memory there reads as they would),
+// kHomesAcrossDiffers (across one whose bytes may differ, or one it cannot tell). One lookup (the homes' range memo)
+// for what locate() asked three times. [extent_lo, extent_hi): the vertex record's whole extent, where it holds the range
+// - the homes are collected over it once, its other elements' ranges answered by the memo (BBHOST_GXVK_HOMES_RECORDS);
+// `extent_clear_at`: the homes' stamp (homes_stamp_locked) at which no home met the extent, else kNoStamp
+// (gxvk_homes::ClearRecords keeps that for the draw's other elements).
+enum HomesRead : int { kHomesNone = 0, kHomesInside, kHomesAcrossSame, kHomesAcrossDiffers, kHomesUnknown };
+constexpr std::uint64_t kNoStamp = ~0ull;
+int homes_read_locked(std::uint64_t va, std::uint64_t bytes, Located* out, std::uint64_t extent_lo = 0, std::uint64_t extent_hi = 0,
+                      std::uint64_t* extent_clear_at = nullptr);
+// The homes' stamp: the index's version plus the homes' events made (both only grow) - an answer kept beside it stands
+// while it does (no home put into the index or taken out, none waiting to be).
+std::uint64_t homes_stamp_locked();
+// BBHOST_GXVK_HOMES_RECORDS as read (gxvk_homes_vk.cpp: 1 a record's extent, 2 a draw's clear records, 4 compare).
+int homes_records_switch();
 // The live homes meeting [va, +bytes) copied back to their memory at this point of the stream (a page-table walk,
 // `why` 0; a range across an edge, 1; a CPU read, 2): they stay the homes.
 void homes_sync_locked(std::uint64_t va, std::uint64_t bytes, int why);
@@ -2680,15 +2875,31 @@ void homes_end_meeting_locked(std::uint64_t va, std::uint64_t bytes);
 // there (the copy as today); kHomeCopyRefused: one across a home's edge (that home copied back and ended; the copy as
 // today).
 enum { kHomeCopyNotHome = 0, kHomeCopyTaken = 1, kHomeCopyRefused = 2 };
-int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, VkDeviceSize src_off, const void* src_map);
+int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, VkDeviceSize src_off, const void* src_map,
+                         bool into_open_batch = false);
 // ...from the CPU bytes at `from` (a copy the captures missed), staged now.
 int homes_copy_in_staged_locked(std::uint64_t dst, std::uint64_t bytes, const void* from);
+// Settled homes (BBHOST_GXVK_HOMES_FLUSH=cpu, host/gxvk_homes_settle.h): a copy-back captured at `at` in ring piece `piece`
+// taken as its home's capture to settle - kHomeCopyTaken; kHomeCopyNotHome where it is not settled (no home there, a
+// part of one, a GPU copy pending into it, the policy off): the caller goes on as before.
+int homes_settle_in_locked(std::uint64_t dst, std::uint64_t bytes, std::uint32_t at, std::uint32_t piece);
+// ...at a submission's retire, `completed` submissions done - before that is published to the GX threads, which reuse a
+// captures' piece once the newest submission that read it has completed: the ready homes' captures copied in by the CPU.
+void homes_retired_locked(std::uint64_t completed);
+// ...the captures' ring as gpu.cpp made it (a capture binds by its buffer and device address), and whether it is to lie
+// in host-cached memory (the homes settled: the CPU reads it).
+void homes_ring_made(VkBuffer buffer, VkDeviceAddress address);
+bool homes_ring_cached();
 // A binding by address against the copies into homes still to land (as copy_version_lookup_locked's answers).
 int homes_pending_lookup_locked(std::uint64_t base, std::uint64_t bytes, Located* out);
 bool homes_pending_locked();
 // BBHOST_RUN_COMMIT's fork: no event waits to be drained (a run part's draws read the index, and never change it).
 bool homes_settled_locked();
+// The pending copies into homes in a transfer batch of their own...
 void homes_flush_locked();
+// ...or recorded into the one the caller has open (the copy versions', copy_versions_flush_locked, where the homes'
+// policy defers them): false when none is pending.
+bool homes_flush_in_batch_locked();
 // A transfer about to read or write [off, +bytes) of `buffer`: pending copies into homes that meet it go first.
 bool homes_before_transfer_locked(VkBuffer buffer, VkDeviceSize off, VkDeviceSize bytes);
 // =compare: a binding today's path made of [base, +bytes) of the home `handle` names, its bytes `today` (null: not on
@@ -2802,15 +3013,77 @@ void gpu_write_markers(VkCommandBuffer cmd, std::uint32_t value);
 void gpu_write_op_marker(VkCommandBuffer cmd, std::uint32_t seq);
 // The recorder's note of op `seq` (host/gpu_markers.h), as one line: its
 // kind, its words and the draw or dispatch replayed before it; "" when the
-// ring has moved past it.
+// ring has moved past it, or its lock stayed busy (it is only tried).
 std::string recorder_op_note_text(std::uint32_t seq);
 // The last op number given to an op with the front end's word, 0 before any.
 std::uint32_t recorder_last_op_note();
-// What the GPU's front end had reached after the draw or dispatch `started`
-// (its marker value), the op word being `reached` (host/gpu_markers.h
-// reach_after), with the ops from the first after it to `reached` as lines
-// (at most `max`).
-gpu_markers::Reach recorder_reach_after(std::uint32_t started, std::uint32_t reached, std::vector<std::string>& lines, std::size_t max);
+// The ops around the front end's word as a device-loss report reads them,
+// copied out of the recorder's notes (whose lock is only tried, never waited
+// on): `started` the draw's or dispatch's marker the GPU had started (or a
+// submission's or a window's), `reached` the op word.
+//   reach, before: the ops after `started` up to the word, the word left out
+//     (host/gpu_markers.h reach_after: `reach.holds` the last barrier past
+//     which `started` had finished) - a draw's, a dispatch's or a window's
+//     beginning only;
+//   word: the word's own note (seq 0: the ring no longer holds it); `other`:
+//     another thread's (the presenter's), nothing inferred from it;
+//   past, after, stop: the ops after the word with no word of their own, at
+//     most `max_after` (gpu_markers::past_word) - what the GPU was in or had
+//     not started - and the op that ends them (seq 0: none noted).
+struct OpWindow {
+    bool read = false;  // the notes' lock was taken; nothing below otherwise
+    bool other = false;
+    gpu_markers::Reach reach;
+    std::vector<gpu_markers::Note> before;
+    gpu_markers::Note word;
+    gpu_markers::Past past;
+    std::vector<gpu_markers::Note> after;
+    gpu_markers::Note stop;
+};
+OpWindow recorder_op_window(std::uint32_t started, std::uint32_t reached, std::size_t max_after);
+// A note as one line, with the draw or dispatch before it ("; after draw N") or without.
+std::string recorder_note_text(const gpu_markers::Note& n, bool with_after);
+// What a barrier's op holds the front end until, as words ("everything before it has finished", "the copies and fills
+// before it have finished"); "" for an op that is no barrier.
+std::string recorder_note_waits_for(const gpu_markers::Note& n);
+// The buffers an op's note names (a copy's source and destination, a fill's destination, ...): how many, at most 2.
+struct NoteBuffer {
+    std::uint64_t buffer = 0, offset = 0, bytes = 0;
+    bool offset_known = false;  // the note has the offset into it (a fill's, an update's; not a copy's)
+    bool writes = false;        // the op writes it
+};
+int recorder_note_buffers(const gpu_markers::Note& n, NoteBuffer (&out)[2]);
+// A device-loss report of the words as they would read (host/gpu_markers.h): the started, finished and op words given,
+// not the marker buffer's - the loss report's own reading of them (report_checkpoints), or a test's.
+// `locked`: the caller holds the renderer's lock (every loss path does); otherwise it is only tried, for the
+// buffers' memory.
+void report_marker_words(std::uint32_t started, std::uint32_t finished, std::uint32_t reached, bool locked);
+void report_between_draws(std::uint32_t started, std::uint32_t reached, bool locked);
+// BBHOST_TEST_LOSS_REPORT=<flip> (gpu.cpp): the loss report made once from the ops the recorder noted
+// (BBHOST_GPU_CHECKPOINTS=markers-dry records them on lavapipe) and words made to fit them - no loss, no GPU hang.
+void test_loss_report();
+// For it (recorder.cpp): the newest transfer barrier out of the transfer stage noted after a draw with a transfer batch
+// of copies and fills before it (`out`, and that draw's marker `out_after` - or the window's, where no draw has one),
+// and the newest transfer barrier into the transfer stage (`in`); 0 when the notes hold none (or their lock stayed busy).
+// `noted`: the ops noted so far.
+struct TestWords {
+    std::uint32_t out = 0, out_after = 0, out_copies = 0, out_fills = 0, in = 0, noted = 0;
+};
+TestWords recorder_test_words();
+// What memory a buffer a noted op names is, read at report time from the registries that hold it - the guest memory
+// imports, the homes, the twins, GX's copies, the rings, upload staging, the scratch (`locked`: the caller holds the
+// renderer's lock; the homes' own lock is only tried). `tag`: a few words for the op's line; `detail`: the report's line
+// for the buffer. An offset into it (`offset_known`) names the guest address there.
+struct BufferMemory {
+    std::string tag, detail;
+    bool by_offset = false;  // many places in one buffer (an import, a home block, a twins' block): an offset's own tag says which
+};
+BufferMemory buffer_memory_for_report(VkBuffer b, bool offset_known, std::uint64_t offset, bool locked);
+// The homes' part of it (gxvk_homes_vk.cpp): 1 when `b` is a home block (`out` its words), 0 when it is not, -1 when
+// the homes' lock stayed busy (only tried) and it was not looked up.
+int homes_buffer_memory(VkBuffer b, bool offset_known, std::uint64_t offset, BufferMemory& out);
+// GX's buffer copies' part (gxvk_vk.cpp, under g.mu): whether `b` is one of their blocks.
+bool gxvk_copies_buffer_memory(VkBuffer b, BufferMemory& out);
 // A note of an op another thread recorded (the presenter's command buffer), its number for the markers.
 std::uint32_t recorder_note_op(std::uint16_t kind, std::uint64_t a, std::uint64_t b = 0, std::uint64_t c = 0);
 // Logs one recorded draw by index, if it is still in the ring.
@@ -3253,6 +3526,10 @@ private:
 // g.mu, nothing open), the first returned; a reserved packet's draw appended
 // to the stream in its order at the join; and the appended ops handed over.
 bool recorder_threaded();
+// Whether the recorder's rest decides by the GPU's load (host/recorder_rest.h: its GPU-bound rest, and its cap rest's
+// guard): the recorder's thread runs and BBHOST_RECORDER_REST is its rule (not 0 or always). The GPU busy meter starts
+// for it (gpu_busy.cpp busy_init_locked).
+bool recorder_rest_reads_gpu_load();
 std::uint64_t recorder_reserve_packets(std::uint32_t n);
 // The number the command processor's next packet takes (an in-order draw's,
 // before its packet starts): with a run's reserved numbers, the stream's order.

@@ -52,6 +52,7 @@
 #include "host/gxvk.h"
 #include "host/list_resolve.h"
 #include "host/shadow_place.h"
+#include "host/shadow_copy_order.h"
 #include "log.h"
 
 #include <chrono>
@@ -365,6 +366,11 @@ std::uint64_t g_second_chances = 0;    // dynamic pages given another try at a l
 std::uint64_t g_flush_refusals = 0, g_flush_held_back = 0, g_flush_gives = 0;  // the counts at the last flush
 VkCommandBuffer g_upload_cmd[kSlots] = {};
 int g_upload_slot = -1;  // the slot whose upload buffer is recording, or -1
+// The mirror pages the recording upload buffer has copied into since its last
+// barrier between copies (host/shadow_copy_order.h): a page copied again in
+// the same recording waits for its earlier copy. Under g.mu.
+shadow_copy_order::CopiedPages g_copied_pages;
+std::uint64_t g_copy_waits = 0;  // the barriers that made a copy wait for an earlier one into its page
 thread_local std::size_t g_last_map = 0;  // g.maps index of this thread's last hit (a run part's too)
 
 std::atomic<std::uint64_t> g_hits{0}, g_uploads{0}, g_upload_bytes{0}, g_dynamic{0}, g_imports{0}, g_gpu_written{0};
@@ -819,6 +825,7 @@ VkCommandBuffer upload_cmd_locked() {
     mb.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT;
     mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    g_copied_pages.reset();  // (that barrier orders this buffer's copies after every earlier one)
     g_upload_slot = g.slot;
     return cmd;
 }
@@ -2031,6 +2038,17 @@ void shadow_locate_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
         // Dream's meshes drew from the wrong bytes.
         const VkDeviceSize src = staged ? staged_at : at - source->lo;
         const VkDeviceSize dst = at - win_base;  // in the window's buffer, for a windowed mirror
+        // A copy into this page already recorded in these upload commands (it
+        // was told written since, in this recording): this one lands after it.
+        const std::uint64_t key = shadow_copy_order::page_key(chunk, p);
+        if (g_copied_pages.copied(key)) {
+            flush();
+            const VkMemoryBarrier wait = shadow_copy_order::copy_wait_barrier();
+            vkCmdPipelineBarrier(cmd, shadow_copy_order::kCopyWaitSrc, shadow_copy_order::kCopyWaitDst, 0, 1, &wait, 0, nullptr, 0, nullptr);
+            g_copied_pages.reset();
+            ++g_copy_waits;
+        }
+        g_copied_pages.note(key);
         if (n_regions && copy_run_extends(regions[n_regions - 1], src, dst, kPageBytes)) {
         } else {
             if (n_regions == 16) flush();
@@ -2354,6 +2372,21 @@ bool shadow_snapshot_locked(std::uint64_t va, std::uint64_t bytes, Located& loc)
         bump(g_snapshot_pending);
         return false;
     }
+    if (!g_snap.buffer && !g_snap.failed && run_part_stop(kRunStopRing)) return false;  // the ring made in order (BBHOST_RUN_COMMIT)
+    if (g_snap.failed || (!g_snap.buffer && !snap_ring_make())) {
+        g_snap.failed = true;
+        return false;
+    }
+    return snap_copy_locked(va, bytes, loc);
+}
+
+// Stage 7 (host/mw_native.h): [va, va + bytes) of memory whose answers are
+// known - a middleware library's bytes, final at its draw's call and kept until
+// the draw has run - copied into the snapshot ring for the open recording, with
+// none of shadow_snapshot_locked's questions (a page the game rewrites, a twin,
+// a GPU write still to land).
+bool shadow_snapshot_known_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
+    if (!bytes || bytes > kSnapMaxBytes) return false;
     if (!g_snap.buffer && !g_snap.failed && run_part_stop(kRunStopRing)) return false;  // the ring made in order (BBHOST_RUN_COMMIT)
     if (g_snap.failed || (!g_snap.buffer && !snap_ring_make())) {
         g_snap.failed = true;
@@ -2871,10 +2904,10 @@ VkCommandBuffer shadow_end_uploads_locked() {
     if (g_verify) verify_batch_locked();
     if (g_upload_slot != g.slot) return VK_NULL_HANDLE;
     const VkCommandBuffer cmd = g_upload_cmd[g.slot];
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    // Before every later read of the mirrors: vertex input, and the shaders'
+    // reads of data bound from them (host/shadow_copy_order.h).
+    const VkMemoryBarrier mb = shadow_copy_order::end_barrier();
+    vkCmdPipelineBarrier(cmd, shadow_copy_order::kEndSrc, shadow_copy_order::kEndDst, 0, 1, &mb, 0, nullptr, 0, nullptr);
     vkEndCommandBuffer(cmd);
     g_upload_slot = -1;
     return cmd;
@@ -3362,6 +3395,11 @@ std::string shadow_report() {
                       static_cast<unsigned long long>(g_verify_stale));
         std::strncat(buf, v, sizeof(buf) - std::strlen(buf) - 1);
     }
+    if (g_copy_waits) {
+        char v[96];
+        std::snprintf(v, sizeof(v), "; copies that waited for an earlier one into their page %llu", static_cast<unsigned long long>(g_copy_waits));
+        std::strncat(buf, v, sizeof(buf) - std::strlen(buf) - 1);
+    }
     if (const std::uint64_t staged = g_staged_pages.load()) {
         char v[256];
         const StagedCopies& sc = StagedCopies::get();
@@ -3557,7 +3595,26 @@ std::string shadow_report() {
 
 std::string host_gpu_shadow_report() {
     std::lock_guard<GpuMutex> lock(gpu::g.mu);
-    return gpu::shadow_report();
+    std::string r = gpu::shadow_report();
+    // BBHOST_SLOW_DIAG=1: the window's placement lines (render.cpp, gxvk_vk.cpp) and the mirrors' room refusals in it.
+    if (const std::string d = gpu::slow_diag_report(); !d.empty()) {
+        using namespace gpu;
+        static std::uint64_t last[5] = {};
+        const std::uint64_t now[5] = {g_room_refusals, g_room_skips, g_async_waits, g_window_crossings, g_hits.load() + g_imports.load()};
+        std::uint64_t dd[5];
+        for (int k = 0; k < 5; ++k) dd[k] = now[k] - last[k], last[k] = now[k];
+        char b[320];
+        std::snprintf(b, sizeof b,
+                      "\nslow diag: mirrors in the window: refused for room %llu, read from host memory while refused %llu, while made %llu, "
+                      "across windows %llu, binds %llu; room above the reserve %lld MiB (the mirrors' cushion %llu MiB)",
+                      static_cast<unsigned long long>(dd[0]), static_cast<unsigned long long>(dd[1]), static_cast<unsigned long long>(dd[2]),
+                      static_cast<unsigned long long>(dd[3]), static_cast<unsigned long long>(dd[4]),
+                      static_cast<long long>((vram_headroom() - static_cast<std::int64_t>(vram_reserve_bytes())) >> 20),
+                      static_cast<unsigned long long>(g_cushion >> 20));
+        r += "\n" + d + b;
+        if (const std::string gx = gxvk_window_report(); !gx.empty()) r += "\n" + gx;
+    }
+    return r;
 }
 
 void host_gpu_shadow_gx_write(std::uint64_t va, std::size_t bytes) {

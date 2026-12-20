@@ -4,8 +4,13 @@
 // the command processor's shadow compares them - with the chunk written again
 // from an earlier place, handed out by the arena, filled past its list's
 // room, ranges outside any chunk, packets nothing reads, and many threads
-// making and filling lists at once. Runs with BBHOST_HOST_LISTS=2
-// (CMakeLists.txt).
+// making and filling lists at once. Then the command processor's programs
+// (BBHOST_CP_PROGRAMS): each handed-over range's packets placed in its copy,
+// checked against a walk of the copy and of the range; an indirect buffer's
+// callee taken from its list where the call is met, uncounted; the ranges
+// with no list that hold only NOPs of no token; the constant-engine buffers
+// that do nothing outside constant RAM - with mutants, each of which must be
+// caught. Runs with BBHOST_HOST_LISTS=2 (CMakeLists.txt).
 #include "host/host_lists.cpp"
 
 #include <cstdio>
@@ -29,9 +34,10 @@ Region* region_at(u64 end) {
 }
 
 int g_failed = 0;
+bool g_quiet = false;  // (the mutants' passes)
 void check(bool ok, const char* what, int line) {
     if (ok) return;
-    if (++g_failed <= 40) std::printf("FAIL (line %d): %s\n", line, what);
+    if (++g_failed <= 40 && !g_quiet) std::printf("FAIL (line %d): %s\n", line, what);
 }
 #define CHECK(x) check((x), #x, __LINE__)
 
@@ -101,7 +107,198 @@ struct Seen {
 };
 Seen seen() { return {g.ranges.load(), g.covered.load(), g.differed.load(), g.no_list.load(), g.overflowed.load()}; }
 
+// ---- BBHOST_CP_PROGRAMS ----
+
+// A walk of `dwords` as the command processor's (gnm_exec.cpp execute): a type-3 header with its count when the
+// packet fits, any other dword alone; the packets met (where, in dwords, and how long, the header among them), only
+// those the command processor acts on when `acted`.
+std::vector<Packet> walk_of(const std::uint32_t* p, std::size_t dwords, bool acted) {
+    std::vector<Packet> out;
+    for (std::size_t k = 0; k < dwords;) {
+        const std::uint32_t hdr = p[k];
+        const std::size_t n = ((hdr >> 16) & 0x3fff) + 1;
+        if ((hdr >> 30) != 3 || k + 1 + n > dwords) {
+            ++k;
+            continue;
+        }
+        if (!acted || acted_on((hdr >> 8) & 0xff, p + k + 1, n)) out.push_back({static_cast<std::uint32_t>(k), static_cast<std::uint32_t>(n + 1)});
+        k += 1 + n;
+    }
+    return out;
+}
+
+// A program over a copy (`packets` placed in `copy`) against the walks: the walk of the copy meets exactly those
+// packets, in order; the walk of the game's range acts on the same packets, whole, in the same order.
+bool agrees(const std::vector<std::uint8_t>& copy, const std::vector<Packet>& packets, const std::uint32_t* range, std::size_t dwords) {
+    const auto* c = reinterpret_cast<const std::uint32_t*>(copy.data());
+    const std::vector<Packet> in_copy = walk_of(c, copy.size() / 4, false);
+    const std::vector<Packet> in_range = walk_of(range, dwords, true);
+    if (in_copy.size() != packets.size() || in_range.size() != packets.size()) return false;
+    std::size_t end = 0;
+    for (std::size_t k = 0; k < packets.size(); ++k) {
+        const Packet& p = packets[k];
+        if (p.at != in_copy[k].at || p.n != in_copy[k].n || p.at != end || p.n != in_range[k].n) return false;
+        if (std::memcmp(c + p.at, range + in_range[k].at, 4ull * p.n) != 0) return false;
+        end = p.at + p.n;
+    }
+    return end * 4 == copy.size();
+}
+
+// A packet's header: opcode `op`, `len` dwords (the header among them).
+constexpr std::uint32_t hdr3(std::uint32_t op, std::size_t len) { return 0xc0000000u | (static_cast<std::uint32_t>(len - 2) << 16) | (op << 8); }
+
+int check_programs() {
+    const int failed_before = g_failed;
+    // BBHOST_CP_PROGRAMS: 0 (the walk) unless 1 (programs) or 2 (the compare).
+    CHECK(cp_programs_from_env(nullptr) == 1 && cp_programs_from_env("") == 1 && cp_programs_from_env("0") == 0);
+    CHECK(cp_programs_from_env("1") == 1 && cp_programs_from_env("2") == 2 && cp_programs_from_env("on") == 1);
+
+    // A range handed over as a program: each listed packet placed in the copy, whole, in order - the first at the
+    // copy's start, each after the one before, the last ending at the copy's end; the walks agree. Split in two
+    // ranges, each its own packets from its own start. A range ending inside a packet is refused.
+    {
+        Buffer b(256);
+        b.put(0, 0x10, 4, kGxNativeMagic);   // token
+        b.put(4, 0x10, 6, 0x68750001u);      // marker (nothing reads it)
+        b.put(10, 0x47, 6);                  // label
+        b.put(16, 0x76, 3);                  // SET_SH_REG (nothing reads it)
+        b.put(19, 0x3c, 7);                  // wait
+        b.chunk[26] = 0x80000000u;           // a type-2 filler
+        b.put(27, 0x49, 7);                  // RELEASE_MEM
+        b.put(34, 0x3f, 4);                  // INDIRECT_BUFFER
+        for (const auto& [dw, op] : {std::pair{0, 0x10}, std::pair{10, 0x47}, std::pair{19, 0x3c}, std::pair{27, 0x49}, std::pair{34, 0x3f}})
+            b.note(static_cast<std::size_t>(dw), static_cast<std::uint32_t>(op));
+        Taken t;
+        std::vector<std::uint8_t> copy;
+        std::vector<Packet> packets;
+        int why = -2;
+        take(b.at(0), 38 * 4, &t);
+        CHECK(hand_over(b.at(0), 38 * 4, t, &copy, &packets, &why) && why == -1);
+        CHECK(packets.size() == 5 && agrees(copy, packets, b.chunk.data(), 38));
+        take(b.at(0), 10 * 4, &t);
+        CHECK(hand_over(b.at(0), 10 * 4, t, &copy, &packets, &why) && packets.size() == 1 && agrees(copy, packets, b.chunk.data(), 10));
+        take(b.at(10), 28 * 4, &t);
+        CHECK(hand_over(b.at(10), 28 * 4, t, &copy, &packets, &why) && packets.size() == 4 && agrees(copy, packets, b.chunk.data() + 10, 28));
+        take(b.at(0), 22 * 4, &t);  // (ends inside the wait at 19)
+        CHECK(!hand_over(b.at(0), 22 * 4, t, &copy, &packets, &why) && why == kRefPastEnd);
+        // The same copy without the handoff's counts, as the command processor takes a callee.
+        const u64 ranges = g_hand_ranges.load(), refused = g_hand_refused[kRefPastEnd].load();
+        take(b.at(0), 38 * 4, &t);
+        CHECK(copy_listed(b.at(0), 38 * 4, t, &copy, &packets) == -1 && agrees(copy, packets, b.chunk.data(), 38));
+        take(b.at(0), 22 * 4, &t);
+        CHECK(copy_listed(b.at(0), 22 * 4, t, &copy, &packets) == kRefPastEnd);
+        CHECK(g_hand_ranges.load() == ranges && g_hand_refused[kRefPastEnd].load() == refused);
+    }
+
+    // An indirect buffer's callee, taken from its list where the call is met: the compute ring's setup calls - a
+    // dispatch token and a label, then zeros - run as their two packets; one written again since its list was taken
+    // gives the new packets. A callee in a chunk whose list holds nothing there: nothing to run. A callee no list
+    // covers: none - walked, unless it holds only NOPs of no token (a padding NOP and zeros).
+    {
+        Buffer ring(256);
+        ring.put(0, 0x10, 4, kGxDispatchMagic);
+        ring.put(4, 0x49, 7);
+        ring.note(0, 0x10);
+        ring.note(4, 0x49);
+        ring.put(16, 0x10, 64, 0x68750777u);  // a marker alone further on: listed nowhere
+        Taken t;
+        std::vector<std::uint8_t> copy;
+        std::vector<Packet> packets;
+        take(ring.at(0), 14 * 4, &t);
+        CHECK(copy_listed(ring.at(0), 14 * 4, t, &copy, &packets) == -1 && packets.size() == 2 && agrees(copy, packets, ring.chunk.data(), 14));
+        take(ring.at(16), 64 * 4, &t);
+        CHECK(t.state == Taken::kTaken && copy_listed(ring.at(16), 64 * 4, t, &copy, &packets) == -1 && packets.empty() && copy.empty());
+        ring.object[2] = ring.at(0);  // the ring written again from its start: a label, then a token
+        ring.put(0, 0x47, 6);
+        ring.put(6, 0x10, 4, kGxNativeMagic);
+        ring.note(0, 0x47);
+        ring.note(6, 0x10);
+        take(ring.at(0), 10 * 4, &t);
+        CHECK(copy_listed(ring.at(0), 10 * 4, t, &copy, &packets) == -1 && packets.size() == 2 && agrees(copy, packets, ring.chunk.data(), 10) &&
+              ((reinterpret_cast<const std::uint32_t*>(copy.data())[0] >> 8) & 0xff) == 0x47);
+        static std::uint32_t loose[275];  // in no chunk
+        loose[0] = hdr3(0x10, 256);
+        Taken none;
+        take(reinterpret_cast<u64>(loose), sizeof(loose), &none);
+        CHECK(copy_listed(reinterpret_cast<u64>(loose), sizeof(loose), none, &copy, &packets) == kRefNoList);
+        CHECK(nop_only(loose, 275));
+        loose[256] = hdr3(0x10, 4);  // a dispatch token after the padding
+        loose[257] = kGxDispatchMagic;
+        CHECK(!nop_only(loose, 275));
+        loose[256] = loose[257] = 0;
+    }
+
+    // NOP-only: what a range with no list may hold to be handed over as nothing - NOPs of no token (Scaleform's
+    // 64-dword marker alone), type-2 and zero dwords, nothing at all; not a token, a packet that is not a NOP (a
+    // register write the walk would make), a NOP running past the range's end, a NOP of a token's three dwords (its
+    // magic written over), an unparsable dword.
+    {
+        std::uint32_t r[80] = {};
+        r[0] = hdr3(0x10, 64);
+        r[1] = 0x68750777u;
+        CHECK(nop_only(r, 64) && nop_only(r, 80) && nop_only(r, 0));
+        r[64] = 0x80000000u;  // type 2
+        r[65] = hdr3(0x10, 2);
+        CHECK(nop_only(r, 80));
+        r[65] = hdr3(0x10, 4);
+        r[66] = kGxNativeMagic;
+        CHECK(!nop_only(r, 80));  // a token
+        r[65] = hdr3(0x10, 6);
+        r[66] = kGxListMagic;
+        CHECK(!nop_only(r, 80));  // a list token
+        r[65] = hdr3(0x10, 2);
+        r[66] = kGxBarrierMagic;
+        CHECK(!nop_only(r, 80));  // a barrier token
+        r[65] = hdr3(0x10, 4);
+        r[66] = 0;
+        CHECK(!nop_only(r, 80));  // three dwords: a token's shape
+        r[65] = hdr3(0x69, 3);
+        CHECK(!nop_only(r, 80));  // SET_CONTEXT_REG
+        r[65] = hdr3(0x3c, 7);
+        CHECK(!nop_only(r, 80));  // a wait
+        r[65] = hdr3(0x10, 20);
+        CHECK(!nop_only(r, 80));  // past the end
+        r[65] = 0x12345678u;
+        CHECK(!nop_only(r, 80));  // unparsable
+    }
+
+    // A constant-engine buffer: inert when all it does stays in the constant engine - the game's own (five NOPs of one
+    // dword, then a constant-RAM write), loads, the counters - not with a constant-RAM dump, a call, a write to memory
+    // or a token in it. Read as ce_step reads it: a packet running past the end ends it, a type-0 header skips its count.
+    {
+        std::uint32_t c[64] = {};
+        for (int k = 0; k < 5; ++k) c[2 * k] = hdr3(0x10, 2);
+        c[10] = hdr3(0x81, 35);
+        c[11] = 0x3f80;
+        CHECK(ce_inert(c, 45) && ce_inert(c, 64));
+        const auto with = [&](std::uint32_t op, std::size_t len, std::uint32_t first) {
+            c[45] = hdr3(op, len);
+            c[46] = first;
+            const bool inert = ce_inert(c, 64);
+            for (int k = 45; k < 64; ++k) c[k] = 0;
+            return inert;
+        };
+        CHECK(with(0x80, 5, 0) && with(0x84, 2, 0) && with(0x88, 2, 1) && with(0x10, 8, 0x68750777u));
+        CHECK(!with(0x83, 5, 0));                 // DUMP_CONST_RAM
+        CHECK(!with(0x3f, 4, 0));                 // INDIRECT_BUFFER
+        CHECK(!with(0x33, 4, 0));                 // INDIRECT_BUFFER_CONST
+        CHECK(!with(0x37, 6, 0));                 // WRITE_DATA
+        CHECK(!with(0x10, 4, kGxNativeMagic));    // a token
+        CHECK(!with(0x47, 6, 0));                 // a label
+        c[45] = hdr3(0x83, 30);                   // a dump running past the end: never stepped
+        CHECK(ce_inert(c, 64));
+        c[45] = 0x00030000u;                      // a type-0 header with a count of 3: five dwords stepped over
+        c[46] = 0; c[47] = hdr3(0x83, 5);
+        CHECK(ce_inert(c, 64));
+        c[45] = 0x00000000u;                      // a count of 0: two dwords, the dump stepped
+        CHECK(!ce_inert(c, 64));
+    }
+    return g_failed - failed_before;
+}
+
 }  // namespace
+
+int g_host_lists_mutant = 0;
 
 int main() {
     if (g_mode != 2 || !g_pool) {
@@ -445,8 +642,8 @@ int main() {
         b.put(26, 0x10, 4, kGxCopyMagic);
         Taken t2;
         take(b.at(0), 30 * 4, &t2);
-        const u64 proof = g_hand_refused[kHrProof].load();
-        CHECK(!hand_over(b.at(0), 30 * 4, t2, &out) && g_hand_refused[kHrProof].load() == proof + 1);
+        const u64 proof = g_hand_refused[kRefProof].load();
+        CHECK(!hand_over(b.at(0), 30 * 4, t2, &out) && g_hand_refused[kRefProof].load() == proof + 1);
         // A list naming a marker (nothing reads it): refused too.
         Buffer c(256);
         c.put(0, 0x10, 6, 0x68750002u);
@@ -457,8 +654,8 @@ int main() {
         g_prove = false;
         // Without the proof, the list is trusted; a packet past the end is not.
         take(b.at(0), 22 * 4, &t2);  // ends inside the wait at 19
-        const u64 past = g_hand_refused[kHrPastEnd].load();
-        CHECK(!hand_over(b.at(0), 22 * 4, t2, &out) && g_hand_refused[kHrPastEnd].load() == past + 1);
+        const u64 past = g_hand_refused[kRefPastEnd].load();
+        CHECK(!hand_over(b.at(0), 22 * 4, t2, &out) && g_hand_refused[kRefPastEnd].load() == past + 1);
         Taken none;
         CHECK(!hand_over(b.at(0), 64, none, &out));
         Taken full;
@@ -519,6 +716,37 @@ int main() {
         for (const Slot& s : g_slots) regions_at += s.key.load() == key + 4096 * 4;
         CHECK(regions_at == 1);
     }
+
+    // BBHOST_CP_PROGRAMS, then its mutants.
+    if (check_programs()) std::printf("host_lists: the command processor's programs: %d failures\n", g_failed);
+    static const char* const kMistake[] = {"",
+                                           "a packet's dwords one short in its program",
+                                           "a range's last packet left out of its program",
+                                           "a packet placed a dword off in its copy",
+                                           "a token taken for a NOP of no token",
+                                           "any packet taken for a NOP",
+                                           "a NOP past the range's end taken whole",
+                                           "a NOP of a token's three dwords let by",
+                                           "a constant-RAM dump taken as inert",
+                                           "a call taken as inert",
+                                           "anything taken as inert",
+                                           "a callee's copy counted as a handoff"};
+    constexpr int kMutants = 11;
+    int missed = 0;
+    for (int m = 1; m <= kMutants; ++m) {
+        g_host_lists_mutant = m;
+        const int quiet = g_failed;
+        g_quiet = true;
+        const int bad = check_programs();
+        g_quiet = false;
+        g_host_lists_mutant = 0;
+        g_failed = quiet;
+        if (!bad) {
+            ++missed;
+            std::printf("FAIL: mutant %d (%s) not caught\n", m, kMistake[m]);
+        }
+    }
+    if (missed) ++g_failed;
 
     report();
     std::printf("host_lists: %s\n", g_failed ? "FAILED" : "ok");

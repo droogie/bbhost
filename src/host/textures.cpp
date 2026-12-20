@@ -1745,6 +1745,15 @@ struct ViewMemoEntry {
 constexpr std::size_t kViewMemoSlots = 4096;  // a world run keeps about a thousand descriptors live
 constexpr int kViewMemoProbes = 8;
 std::vector<ViewMemoEntry> g_view_memo(kViewMemoSlots);
+// Each entry's addresses beside it, written with it (textures_forget_target_memos_locked): the T#'s base, and its first
+// two words read as an address.
+struct ViewMemoBases {
+    std::uint64_t base = 0, vbase = 0;
+};
+std::vector<ViewMemoBases> g_view_memo_bases(kViewMemoSlots);
+inline std::uint64_t words_vbase(const std::uint32_t* w) {
+    return static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xff) << 32);
+}
 Surface* g_last_view_surface = nullptr;
 
 // Stage 2a's census (BBHOST_GXVK_CENSUS=1, gxvk::census()): what stage 2's view handles would take. Every image
@@ -3874,6 +3883,7 @@ VkImageView texture_view(const std::uint32_t* w, bool storage, bool& dims_ok, st
     free_slot->dims_ok = dims_ok;
     std::memcpy(free_slot->w, w, static_cast<std::size_t>(nw) * 4);
     if (nw < 8) std::memset(free_slot->w + nw, 0, (8 - nw) * 4);
+    g_view_memo_bases[static_cast<std::size_t>(free_slot - g_view_memo.data())] = {tsharp_base(free_slot->w), words_vbase(free_slot->w)};
     return view;
 }
 
@@ -3915,6 +3925,7 @@ struct alignas(64) IdViewEntry {
 static_assert(sizeof(IdViewEntry) == 64, "an entry is one line");
 constexpr std::size_t kIdViewSlots = 8192;
 IdViewEntry g_id_views[kIdViewSlots];
+std::uint64_t g_id_view_bases[kIdViewSlots];  // each entry's base, written with it (textures_forget_target_memos_locked)
 // Stage 4b.1a's readers' copy of each entry's key and view (texture_view_find), written with the entry under
 // cache_rw's lock and nowhere else: the command processor writes an entry's own line at every refresh (refreshed,
 // fast, static_epoch, recheck_ms, key_dim), and a reader on that line took it from the command processor's cache
@@ -4133,6 +4144,7 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
             if (g.bindless) e.slot = bindless_view_slot_locked(view, storage);
             e.base = tsharp_base(w);
         }
+        g_id_view_bases[id & (kIdViewSlots - 1)] = e.base;
         if (cache_rw::g_readers.load(std::memory_order_relaxed)) {
             IdViewPub pub;
             pub.id = e.id;
@@ -5905,7 +5917,9 @@ std::uint64_t g_drained_blocks = 0, g_drained_surfaces = 0, g_drained_bytes = 0,
 // BBHOST_HEAP_RELOCATE=0: such a block is left as it is.
 namespace {
 int g_relocate_block = -1;  // the textures' block whose pinned surfaces move at the next flush
-std::uint64_t g_relocate_named = 0, g_relocated = 0, g_relocated_bytes = 0, g_relocate_no_room = 0, g_relocate_busy = 0;
+// Named under the copies' pressure (BBHOST_HEAP_DRAIN_FINISH): a surface no hole takes may get video memory of its own.
+bool g_relocate_pressed = false;
+std::uint64_t g_relocate_named = 0, g_relocated = 0, g_relocated_bytes = 0, g_relocate_no_room = 0, g_relocate_busy = 0, g_relocated_own = 0;
 bool relocate_on() {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_HEAP_RELOCATE");
@@ -5919,7 +5933,7 @@ bool relocate_on() {
 // copies its own blocks, then the targets' holes), and its pixels copied there
 // in the open recording; the old image and views go behind the submissions
 // that may still read them.
-bool relocate_surface_locked(Surface& sf, int cls = kHeapTargets) {
+bool relocate_surface_locked(Surface& sf, int cls = kHeapTargets, bool own = false) {
     record_pending_locked(sf, ahead_defer::kAtMove);
     if (sf.failed) return false;
     VkImageCreateInfo ici = sf.info;
@@ -5930,7 +5944,8 @@ bool relocate_surface_locked(Surface& sf, int cls = kHeapTargets) {
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(g.device, img, &req);
     ImageMemory mem;
-    if (!image_memory_place_existing_locked(req, mem, cls)) {
+    // `own`: video memory of its own (a drained block's last few, BBHOST_HEAP_DRAIN_FINISH).
+    if (own ? !image_memory_own_vram_locked(req, mem) : !image_memory_place_existing_locked(req, mem, cls)) {
         vkDestroyImage(g.device, img, nullptr);
         return false;
     }
@@ -5985,7 +6000,9 @@ bool relocate_surface_locked(Surface& sf, int cls = kHeapTargets) {
 void textures_relocate_pinned_locked() {
     if (g_relocate_block < 0) return;
     const int block = g_relocate_block;
+    const bool pressed = g_relocate_pressed;
     g_relocate_block = -1;
+    g_relocate_pressed = false;
     std::uint64_t moved = 0, n = 0;
     for (auto& [base, sf] : g_surfaces) {
         if (!sf.image || sf.memory.block != block || surface_in_host(sf) || !(sf.gpu_written || sf.copied_mips)) continue;
@@ -5996,6 +6013,15 @@ void textures_relocate_pinned_locked() {
         if (moved >= (32ull << 20)) break;
         const std::uint64_t bytes = sf.memory.size;
         if (!relocate_surface_locked(sf)) {
+            // Under the copies' pressure (BBHOST_HEAP_DRAIN_FINISH) one of a
+            // block's last few that no hole takes: video memory of its own.
+            if (pressed && heap_drain::leftover_own(true, image_heap_block_used_locked(block), bytes, vram_headroom()) &&
+                relocate_surface_locked(sf, kHeapTargets, true)) {
+                ++g_relocated_own;
+                moved += bytes;
+                ++n;
+                continue;
+            }
             ++g_relocate_no_room;
             break;
         }
@@ -6119,7 +6145,7 @@ void drain_texture_blocks_locked() {
     }
 }
 
-bool textures_relocate_block_locked(int block) {
+bool textures_relocate_block_locked(int block, bool pressed) {
     if (!relocate_on() || block < 0 || (g_relocate_block >= 0 && g_relocate_block != block)) return false;
     std::uint64_t pinned = 0;
     for (const auto& [base, sf] : g_surfaces) {
@@ -6127,11 +6153,15 @@ bool textures_relocate_block_locked(int block) {
         if (sf.failed) return false;  // made by no copy: it cannot move
         pinned += sf.memory.size;
     }
-    if (pinned > (32ull << 20)) return false;
+    // (BBHOST_HEAP_DRAIN_FINISH: under the copies' pressure however many, a flush's 32 MiB at a time.)
+    if (pinned > heap_drain::relocate_most(pressed)) return false;
     if (g_relocate_block != block) ++g_relocate_named;
     g_relocate_block = block;
+    g_relocate_pressed = pressed;
     return true;
 }
+
+std::uint64_t textures_relocated_count_locked() { return g_relocated; }
 
 bool textures_block_pinned_locked(int block) {
     for (const auto& [base, sf] : g_surfaces) {
@@ -6292,13 +6322,13 @@ void textures_drain_counts(std::uint64_t out[4]) {
 
 std::string textures_relocate_report() {
     if (!g_relocate_named) return {};
-    char buf[256];
+    char buf[320];
     std::snprintf(buf, sizeof(buf),
-                  "; image heap blocks named for their GPU-written surfaces to move %llu: moved %llu (%llu KiB), no room for one %llu, one still "
-                  "uploading or failed %llu",
+                  "; image heap blocks named for their GPU-written surfaces to move %llu: moved %llu (%llu KiB; %llu of them into video "
+                  "memory of their own), no room for one %llu, one still uploading or failed %llu",
                   static_cast<unsigned long long>(g_relocate_named), static_cast<unsigned long long>(g_relocated),
-                  static_cast<unsigned long long>(g_relocated_bytes >> 10), static_cast<unsigned long long>(g_relocate_no_room),
-                  static_cast<unsigned long long>(g_relocate_busy));
+                  static_cast<unsigned long long>(g_relocated_bytes >> 10), static_cast<unsigned long long>(g_relocated_own),
+                  static_cast<unsigned long long>(g_relocate_no_room), static_cast<unsigned long long>(g_relocate_busy));
     return buf;
 }
 
@@ -6786,22 +6816,54 @@ void textures_swap_target_views_locked(std::uint64_t a, std::uint64_t b) {
     textures_forget_target_memos_locked(a, b);
 }
 
+// Each memo's entries a T# at either base made, found by the bases kept beside them (g_view_memo_bases,
+// g_id_view_bases), an entry read only where one matches: a copy left unmade exchanges two targets' images about three
+// times a flip on a Steam Deck at 30 fps with the constant buffers' homes on (half that on today's path), and each
+// exchange walked both memos whole - 830 KB, 0.19-0.25 ms of the command processor a flip there. BBHOST_TEX_FORGET (a
+// measurement's switch): unset the bases; "walk" both memos walked whole, as before; "compare" the walk, with each
+// entry it forgets checked against the bases (missed ones counted: textures_report).
+std::uint64_t g_forget_checked = 0, g_forget_missed = 0;
 void textures_forget_target_memos_locked(std::uint64_t a, std::uint64_t b) {
     if (!g_images_mode) {
         bump_view_epoch();  // the id memo's entries keep no base without stage 2
         return;
     }
+    static const int mode = [] {
+        const char* e = std::getenv("BBHOST_TEX_FORGET");
+        return !e || !*e ? 0 : std::strcmp(e, "walk") == 0 ? 1 : std::strcmp(e, "compare") == 0 ? 2 : 0;
+    }();
     const auto at = [a, b](std::uint64_t base) { return base && (base == a || base == b); };
-    for (ViewMemoEntry& e : g_view_memo) {
-        if (e.epoch != g_view_epoch || e.sf) continue;
-        const std::uint64_t base = tsharp_base(e.w);
-        const std::uint64_t vbase = static_cast<std::uint64_t>(e.w[0]) | (static_cast<std::uint64_t>(e.w[1] & 0xff) << 32);
-        if (at(base) || at(vbase)) e.epoch = 0;
+    if (mode == 0) {
+        for (std::size_t i = 0; i < kViewMemoSlots; ++i) {
+            const ViewMemoBases& m = g_view_memo_bases[i];
+            if (!at(m.base) && !at(m.vbase)) continue;
+            ViewMemoEntry& e = g_view_memo[i];  // (its own words decide, as the walk's)
+            if (e.epoch == g_view_epoch && !e.sf && (at(tsharp_base(e.w)) || at(words_vbase(e.w)))) e.epoch = 0;
+        }
+    } else {
+        for (std::size_t i = 0; i < kViewMemoSlots; ++i) {
+            ViewMemoEntry& e = g_view_memo[i];
+            if (e.epoch != g_view_epoch || e.sf) continue;
+            const std::uint64_t base = tsharp_base(e.w);
+            const std::uint64_t vbase = words_vbase(e.w);
+            if (at(base) || at(vbase)) {
+                if (mode == 2) {
+                    ++g_forget_checked;
+                    if (!at(g_view_memo_bases[i].base) && !at(g_view_memo_bases[i].vbase)) ++g_forget_missed;
+                }
+                e.epoch = 0;
+            }
+        }
     }
     cache_rw::Write cw(cache_rw::kViews);  // stage 4b.1a's readers see the entries go
     for (std::size_t i = 0; i < kIdViewSlots; ++i) {
+        if (mode == 0 && !at(g_id_view_bases[i])) continue;
         IdViewEntry& e = g_id_views[i];
         if (e.epoch == static_cast<std::uint32_t>(g_view_epoch) && !e.sf && at(e.base)) {
+            if (mode == 2) {
+                ++g_forget_checked;
+                if (!at(g_id_view_bases[i])) ++g_forget_missed;
+            }
             e.epoch = 0;
             if (cache_rw::g_readers.load(std::memory_order_relaxed)) {
                 for (IdViewPub& w : g_id_views_pub[i]) {
@@ -7150,6 +7212,10 @@ void textures_report() {
                                                                : " - agreed with every full resolve")
                                        : "");
     }
+    if (g_forget_checked)
+        host_log("texture: compare (BBHOST_TEX_FORGET=compare): %llu memo entries forgotten at an exchange of two targets' images, "
+                 "%llu of them missed by the bases kept beside them",
+                 static_cast<unsigned long long>(g_forget_checked), static_cast<unsigned long long>(g_forget_missed));
     host_log("texture: upload staging buffers %s", staging_pool_stats().c_str());
     if (g_untile_check) {
         host_log("texture: untile check: %llu slices compared, %llu differed", static_cast<unsigned long long>(g_untile_checked.load()),

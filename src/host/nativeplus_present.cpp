@@ -5,6 +5,7 @@
 
 #include "host/nativeplus_present.h"
 
+#include "host/framegen.h"
 #include "host/gpu_internal.h"
 #include "host/shaders/nativeplus/nativeplus_spv.h"
 #include "log.h"
@@ -12,6 +13,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -43,10 +45,12 @@ struct Present {
     VkSampler sampler = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
+    VkDescriptorSet hudless_set = VK_NULL_HANDLE;  // present_hudless's: the frame's is bound in the same command buffer
     Image layer;          // the overlay's and menus' layer, the swapchain's size
-    Image dummy;          // 1x1, bound where a frame has no picture or no snapshot
+    Image dummy;          // 1x1 of zeros, bound where a frame has no picture or no HUD share
     bool dummy_ready = false;
     VkImageView source_view = VK_NULL_HANDLE;  // the display image's, made each frame
+    VkImageView hudless_view = VK_NULL_HANDLE;  // frame generation's HUD-less copy's, made each frame it is drawn
     bool logged = false;
 } g_p;
 
@@ -57,7 +61,7 @@ struct Push {
     float paper_white, peak, ui_white, black_floor;
     std::uint32_t flags;
 };
-constexpr std::uint32_t kFlagScRgb = 1, kFlagOverlay = 2, kFlagDebug = 8, kFlagPicture = 64, kFlagEncoded = 128, kFlagSnapshot = 256,
+constexpr std::uint32_t kFlagScRgb = 1, kFlagOverlay = 2, kFlagDebug = 8, kFlagPicture = 64, kFlagEncoded = 128, kFlagShare = 256,
                         kFlagGameLook = 512;
 
 VkShaderModule module_of(const std::uint32_t* words, std::size_t bytes) {
@@ -124,17 +128,22 @@ bool build() {
     sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (vkCreateSampler(g_p.device, &sci, nullptr, &g_p.sampler) != VK_SUCCESS) return false;
-    const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1}};
+    // Two sets: the frame's, and the HUD-less picture's for frame generation (present_hudless).
+    const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpci.maxSets = 1;
+    dpci.maxSets = 2;
     dpci.poolSizeCount = 2;
     dpci.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(g_p.device, &dpci, nullptr, &g_p.pool) != VK_SUCCESS) return false;
+    const VkDescriptorSetLayout layouts[2] = {g_p.dsl, g_p.dsl};
+    VkDescriptorSet sets[2] = {};
     VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     dsai.descriptorPool = g_p.pool;
-    dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts = &g_p.dsl;
-    if (vkAllocateDescriptorSets(g_p.device, &dsai, &g_p.set) != VK_SUCCESS) return false;
+    dsai.descriptorSetCount = 2;
+    dsai.pSetLayouts = layouts;
+    if (vkAllocateDescriptorSets(g_p.device, &dsai, sets) != VK_SUCCESS) return false;
+    g_p.set = sets[0];
+    g_p.hudless_set = sets[1];
 
     VkShaderModule vs = module_of(nativeplus_spv::k_np_output_vert, sizeof(nativeplus_spv::k_np_output_vert));
     VkShaderModule fs = module_of(nativeplus_spv::k_np_output_frag, sizeof(nativeplus_spv::k_np_output_frag));
@@ -269,6 +278,7 @@ void present_shutdown(VkDevice device) {
     if (!device) return;
     g_p.device = device;
     if (g_p.source_view) vkDestroyImageView(device, g_p.source_view, nullptr);
+    if (g_p.hudless_view) vkDestroyImageView(device, g_p.hudless_view, nullptr);
     destroy_image(g_p.layer);
     destroy_image(g_p.dummy);
     if (g_p.pipeline) vkDestroyPipeline(device, g_p.pipeline, nullptr);
@@ -307,14 +317,14 @@ void present_layer_end(VkCommandBuffer cmd) {
             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 }
 
-void present_frame(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, VkExtent2D extent, VkRect2D shown, const PresentSource* src,
-                   const Snapshot* snapshot, bool layer) {
-    gpu_settings_update();
-    const Values& s = settings();
-    // Last frame's view of the display image: its commands are done (the presenter's fence).
-    if (g_p.source_view) {
-        vkDestroyImageView(g_p.device, g_p.source_view, nullptr);
-        g_p.source_view = VK_NULL_HANDLE;
+namespace {
+
+// A view of `src`'s image in `view` (the one there, last frame's, destroyed first: its commands
+// are done - the presenter's fence), null when it has no picture.
+void source_view(VkImageView& view, const PresentSource* src) {
+    if (view) {
+        vkDestroyImageView(g_p.device, view, nullptr);
+        view = VK_NULL_HANDLE;
     }
     if (src && src->image && src->width && src->height && src->w && src->h) {
         VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -322,29 +332,28 @@ void present_frame(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, VkExt
         vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
         vci.format = src->format;
         vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(g_p.device, &vci, nullptr, &g_p.source_view) != VK_SUCCESS) g_p.source_view = VK_NULL_HANDLE;
+        if (vkCreateImageView(g_p.device, &vci, nullptr, &view) != VK_SUCCESS) view = VK_NULL_HANDLE;
     }
-    if (!g_p.dummy_ready) {
-        barrier(cmd, g_p.dummy.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        const VkClearColorValue zero{};
-        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(cmd, g_p.dummy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
-        barrier(cmd, g_p.dummy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-        g_p.dummy_ready = true;
-    }
-    const bool picture = g_p.source_view != VK_NULL_HANDLE;
-    const bool snap = picture && snapshot && snapshot->view && snapshot->width == src->width && snapshot->height == src->height;
+}
+
+// np_output's one triangle over `dst_view` (in COLOR_ATTACHMENT_OPTIMAL), in a rendering begun
+// here and left open: the picture `view` shows (`src`'s image; null: none) in `shown`, its HUD's
+// share of the light in `share` (null: no HUD told apart), the layer over it when `layer`. `set`
+// is written here: one a drawing of a command buffer.
+void draw(VkCommandBuffer cmd, VkDescriptorSet set, VkImageView dst_view, VkExtent2D extent, VkRect2D shown, const PresentSource* src,
+          VkImageView view, VkImageView share, bool layer) {
+    const Values& s = settings();
+    const bool picture = view != VK_NULL_HANDLE;
+    const bool snap = picture && share;
     const VkDescriptorImageInfo infos[3] = {
-        {g_p.sampler, picture ? g_p.source_view : g_p.dummy.view, VK_IMAGE_LAYOUT_GENERAL},
-        {g_p.sampler, snap ? snapshot->view : g_p.dummy.view, VK_IMAGE_LAYOUT_GENERAL},
+        {g_p.sampler, picture ? view : g_p.dummy.view, VK_IMAGE_LAYOUT_GENERAL},
+        {g_p.sampler, snap ? share : g_p.dummy.view, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, g_p.layer.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
     };
     VkWriteDescriptorSet w[3]{};
     for (int i = 0; i < 3; ++i) {
         w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        w[i].dstSet = g_p.set;
+        w[i].dstSet = set;
         w[i].dstBinding = static_cast<std::uint32_t>(i);
         w[i].descriptorCount = 1;
         w[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
@@ -352,21 +361,6 @@ void present_frame(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, VkExt
     }
     vkUpdateDescriptorSets(g_p.device, 3, w, 0, nullptr);
 
-    // The renderer's writes to the display image and the snapshot are in earlier submissions on
-    // this queue (or waited for on its timeline); the swapchain image's old contents are not
-    // wanted.
-    VkMemoryBarrier written{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    written.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    written.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    VkImageMemoryBarrier to_colour{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    to_colour.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    to_colour.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    to_colour.srcQueueFamilyIndex = to_colour.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    to_colour.image = dst;
-    to_colour.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    to_colour.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                         0, 1, &written, 0, nullptr, 1, &to_colour);
     VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     att.imageView = dst_view;
     att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -379,7 +373,7 @@ void present_frame(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, VkExt
     ri.pColorAttachments = &att;
     vkCmdBeginRendering(cmd, &ri);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_p.pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_p.layout, 0, 1, &g_p.set, 0, nullptr);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_p.layout, 0, 1, &set, 0, nullptr);
     const VkViewport vp{0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f};
     const VkRect2D whole{{0, 0}, extent};
     vkCmdSetViewport(cmd, 0, 1, &vp);
@@ -405,12 +399,82 @@ void present_frame(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, VkExt
     // the game draws linear values into).
     const bool srgb = src && (src->guest == VK_FORMAT_R8G8B8A8_SRGB || src->guest == VK_FORMAT_B8G8R8A8_SRGB);
     pc.flags = (g_p.space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? kFlagScRgb : 0u) | (layer ? kFlagOverlay : 0u) |
-               (debug_on() ? kFlagDebug : 0u) | (picture ? kFlagPicture : 0u) | (srgb ? 0u : kFlagEncoded) | (snap ? kFlagSnapshot : 0u) |
+               (snap && debug_on() ? kFlagDebug : 0u) | (picture ? kFlagPicture : 0u) | (srgb ? 0u : kFlagEncoded) | (snap ? kFlagShare : 0u) |
                (game_look() ? kFlagGameLook : 0u);
     vkCmdPushConstants(cmd, g_p.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
     vkCmdDraw(cmd, 3, 1, 0, 0);
+}
+
+}  // namespace
+
+void present_frame(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, VkExtent2D extent, VkRect2D shown, const PresentSource* src,
+                   const HudShare* share, bool layer) {
+    gpu_settings_update();
+    source_view(g_p.source_view, src);
+    if (!g_p.dummy_ready) {
+        barrier(cmd, g_p.dummy.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        const VkClearColorValue zero{};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, g_p.dummy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+        barrier(cmd, g_p.dummy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        g_p.dummy_ready = true;
+    }
+    const bool picture = g_p.source_view != VK_NULL_HANDLE;
+    // The share is the display image's own, pixel for pixel (sampled with the picture's coordinates).
+    const bool snap = picture && share && share->view && share->width == src->width && share->height == src->height;
+
+    // The renderer's writes to the display image and its HUD share are in earlier submissions on
+    // this queue (or waited for on its timeline); the swapchain image's old contents are not
+    // wanted.
+    VkMemoryBarrier written{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    written.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    written.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    VkImageMemoryBarrier to_colour{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    to_colour.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    to_colour.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    to_colour.srcQueueFamilyIndex = to_colour.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_colour.image = dst;
+    to_colour.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    to_colour.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         0, 1, &written, 0, nullptr, 1, &to_colour);
+    draw(cmd, g_p.set, dst_view, extent, shown, src, g_p.source_view, snap ? share->view : VK_NULL_HANDLE, layer);
     settings().live.store(picture && src->format == kChainFormat, std::memory_order_relaxed);
 }
+
+bool present_hudless(VkCommandBuffer cmd, VkImageView dst_view, VkExtent2D extent, VkRect2D shown, const PresentSource& src) {
+    if (!g_p.pipeline || !g_p.hudless_set || !g_p.dummy_ready || !dst_view) return false;
+    source_view(g_p.hudless_view, &src);
+    if (!g_p.hudless_view) return false;
+    // The copy was written by the renderer, in earlier submissions on this queue.
+    VkMemoryBarrier written{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    written.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    written.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &written, 0, nullptr, 0,
+                         nullptr);
+    draw(cmd, g_p.hudless_set, dst_view, extent, shown, &src, g_p.hudless_view, VK_NULL_HANDLE, false);
+    vkCmdEndRendering(cmd);
+    return true;
+}
+
+namespace {
+// What the swapchain was last told, and the two values as the last present saw them.
+struct Metadata {
+    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+    float sent[2] = {};  // the peak and Game Brightness
+    float seen[2] = {};
+    std::chrono::steady_clock::time_point since{};  // when they last moved
+    std::uint64_t sends = 0;
+} g_md;
+
+// The presents of the last ten seconds (present_note).
+struct Pairing {
+    std::chrono::steady_clock::time_point since{};
+    std::uint32_t presents = 0, own = 0, hud = 0, newer = 0, none = 0, blank = 0;
+} g_pairing;
+}  // namespace
 
 void present_metadata(VkDevice device, VkSwapchainKHR swapchain) {
     static PFN_vkSetHdrMetadataEXT set = nullptr;
@@ -419,9 +483,17 @@ void present_metadata(VkDevice device, VkSwapchainKHR swapchain) {
         for_device = device;
         set = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(device, "vkSetHdrMetadataEXT"));
     }
-    if (!set || !swapchain) return;
+    // AMD's frame generation swapchain (host/framegen.h) is told through its own replacement of
+    // the call, whether or not the device has the extension: the handle is AMD's object, which the
+    // driver's vkSetHdrMetadataEXT would read as a swapchain of its own.
+    const bool amd = framegen_active();
     const Values& s = settings();
     const float peak = peak_nits(), paper = std::clamp(s.hdr_paper_white.load(), kPaperWhiteMin, kPaperWhiteMax);
+    // Told or not (no extension, no swapchain), these are the values this swapchain goes on with.
+    g_md.swapchain = swapchain;
+    g_md.sent[0] = g_md.seen[0] = peak;
+    g_md.sent[1] = g_md.seen[1] = paper;
+    if ((!set && !amd) || !swapchain) return;
     VkHdrMetadataEXT md{VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
     md.displayPrimaryRed = {0.708f, 0.292f};  // BT.2020
     md.displayPrimaryGreen = {0.170f, 0.797f};
@@ -429,9 +501,60 @@ void present_metadata(VkDevice device, VkSwapchainKHR swapchain) {
     md.whitePoint = {0.3127f, 0.3290f};
     md.maxLuminance = peak;
     md.minLuminance = 0.0f;
-    md.maxContentLightLevel = peak;        // Native+'s highlights reach the peak
-    md.maxFrameAverageLightLevel = paper;  // the game's white
-    set(device, 1, &swapchain, &md);
+    md.maxContentLightLevel = peak;                         // Native+'s highlights reach the peak
+    md.maxFrameAverageLightLevel = std::min(paper, peak);  // the game's white
+    if (amd) {
+        framegen_set_hdr_metadata(device, swapchain, &md);
+    } else {
+        set(device, 1, &swapchain, &md);
+    }
+    host_log("Native+: HDR metadata %llu: peak and MaxCLL %.0f nits, MaxFALL %.0f nits%s", static_cast<unsigned long long>(++g_md.sends), peak,
+             md.maxFrameAverageLightLevel, amd ? " (to AMD's frame generation swapchain)" : "");
+}
+
+void present_metadata_follow(VkDevice device, VkSwapchainKHR swapchain) {
+    const float now_v[2] = {peak_nits(), std::clamp(settings().hdr_paper_white.load(), kPaperWhiteMin, kPaperWhiteMax)};
+    const auto now = std::chrono::steady_clock::now();
+    if (now_v[0] != g_md.seen[0] || now_v[1] != g_md.seen[1]) {
+        g_md.seen[0] = now_v[0];
+        g_md.seen[1] = now_v[1];
+        g_md.since = now;
+    }
+    if (g_md.swapchain == swapchain && g_md.sent[0] == now_v[0] && g_md.sent[1] == now_v[1]) return;
+    // A slider still moving: the picture follows it at once, the display is told once it rests.
+    // Each new metadata makes a television run its own tone mapping again - on every frame of a
+    // drag, a jump of brightness a frame (BBsuite's flicker).
+    if (now - g_md.since < std::chrono::milliseconds(500)) return;
+    present_metadata(device, swapchain);
+}
+
+void present_note(bool picture, const HudShare* share, std::uint64_t flip_display_copy) {
+    Pairing& p = g_pairing;
+    const auto now = std::chrono::steady_clock::now();
+    if (p.since == std::chrono::steady_clock::time_point{}) p.since = now;
+    ++p.presents;
+    if (!picture) {
+        ++p.blank;
+    } else if (!share) {
+        ++p.none;
+    } else if (flip_display_copy && share->serial != flip_display_copy) {
+        ++p.newer;
+    } else {
+        ++p.own;
+        p.hud += share->hud;
+    }
+    if (now - p.since < std::chrono::seconds(10)) return;
+    // BBsuite's check (its handoff of 2026-12-20): whose HUD data each present drew with. The
+    // share is the display buffer's own, written where the picture is, so "another frame's" cannot
+    // be drawn; what is counted in its place is how often the game had already recorded a newer
+    // frame into the display buffer shown - where the copy kept a frame and looked up by display
+    // buffer was that newer frame's while the picture was still the flip's.
+    host_log("Native+: %u presents in %.0f s: the HUD's share from the frame's own display copy %u (%u of them with a HUD), from a newer "
+             "frame's in the same display buffer %u (the game had recorded it since the flip: picture and share are that buffer's as "
+             "the GPU has them, one frame's), none %u (the share not ready yet, or another size), no picture %u",
+             p.presents, std::chrono::duration<double>(now - p.since).count(), p.own, p.hud, p.newer, p.none, p.blank);
+    p = Pairing{};
+    p.since = now;
 }
 
 void update_display_peak(SDL_Window* window) {

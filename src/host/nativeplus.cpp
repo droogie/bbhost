@@ -79,6 +79,8 @@ void set_key(Values& v, const std::string& key, const std::string& value) {
         // when the same text has it, comes later and wins.
         const float ratio = clampf(f, 0.5f, 2.0f, 1.0f);
         v.hdr_ui_nits = std::clamp(std::round(ratio * v.hdr_paper_white.load()), kUiNitsMin, kUiNitsMax);
+    } else if (key == "hdr_highlight_boost") {
+        v.hdr_highlight_boost = clampf(f, kHighlightBoostMin, kHighlightBoostMax, kHighlightBoostMin);
     } else if (key == "hdr_exposure") {
         v.hdr_exposure = clampf(f, 0.0f, 2.0f, 1.0f);
     } else if (key == "hdr_contrast") {
@@ -130,6 +132,7 @@ std::string preset_text(const Values& v, char sep) {
     add("hdr_peak=%.0f", v.hdr_peak.load());
     add("hdr_peak_auto=%d", v.hdr_peak_auto.load() ? 1 : 0);
     add("hdr_ui_nits=%.0f", v.hdr_ui_nits.load());
+    add("hdr_highlight_boost=%.2f", v.hdr_highlight_boost.load());
     add("hdr_tonemapper=%d", v.hdr_tonemapper.load());
     add("hdr_exposure=%.2f", v.hdr_exposure.load());
     add("hdr_contrast=%.0f", v.hdr_contrast.load());
@@ -165,6 +168,7 @@ void reset_values(Values& v) {
     v.hdr_peak = default_peak_nits();
     v.hdr_peak_auto = true;
     v.hdr_ui_nits = kUiNitsDefault;
+    v.hdr_highlight_boost = kHighlightBoostMin;
     v.hdr_tonemapper = kToneMapperVanillaPlus;
     v.hdr_exposure = 1.0f;
     v.hdr_contrast = 50.0f;
@@ -880,8 +884,8 @@ void gpu_settings_update() {
     // np_game.glsl's words: the menu's Bloom, then Lantern's bb_hdr2 (the peak in units of Game
     // Brightness, PsychoV-30's or RenoDX's grading over 50, BT.2020 + the tone mapper and
     // PsychoV's Vanilla+ Blend, its Hue Correction), the Color Grade Strength (the game's in its
-    // own look) and the game's look.
-    const std::uint32_t words[11] = {
+    // own look), the game's look and Vanilla+'s Highlight Boost.
+    const std::uint32_t words[12] = {
         bits(half(s.hdr_bloom)),
         bits(std::clamp(peak_nits(), 200.0f, 10000.0f) / paper),
         bits(std::clamp(s.hdr_exposure.load(), 0.0f, 2.0f)),
@@ -893,9 +897,10 @@ void gpu_settings_update() {
         bits(psychov ? hue_correction_percent() / 100.0f : 0.0f),
         look ? 0u : bits(std::clamp(s.hdr_scene_grading.load(), 0.0f, 100.0f) / 100.0f),
         look ? 1u : 0u,
+        bits(std::clamp(s.hdr_highlight_boost.load(), kHighlightBoostMin, kHighlightBoostMax)),
     };
     auto* w = static_cast<volatile std::uint32_t*>(map);
-    for (std::size_t i = 0; i < 11; ++i) w[i] = words[i];
+    for (std::size_t i = 0; i < 12; ++i) w[i] = words[i];
 }
 
 }  // namespace nativeplus
