@@ -2393,6 +2393,12 @@ void vb_race_exit_report_locked();  // the counts at exit, by page class too (a 
 // land - recorded in a submission that has not retired. Caller holds the lock.
 void gpu_writes_note_locked(std::uint64_t va, std::uint64_t bytes);
 bool gpu_writes_pending_locked(std::uint64_t va, std::uint64_t bytes);
+// The submissions that must have run for every GPU write recorded over [va, va+bytes) that is still to land to have
+// landed (the newest one's recording, plus one); 0 when none is. Caller holds the lock.
+std::uint64_t gpu_writes_need_locked(std::uint64_t va, std::uint64_t bytes);
+// The same by 2 MiB region, without the lock: never less than gpu_writes_need_locked's answer for a write already
+// noted (often more: a write anywhere near counts), 0 when no GPU write was ever noted near the range.
+std::uint64_t gpu_writes_need_coarse(std::uint64_t va, std::uint64_t bytes);
 // Whether a GPU write over [va, va+bytes) was recorded in recording `serial` or later.
 bool gpu_wrote_since_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t serial);
 // The newest recording whose GPU writes the tables above have let go of

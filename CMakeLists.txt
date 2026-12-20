@@ -1227,6 +1227,11 @@ if(UNIX)
   add_executable(gpu_catch_up_test tests/gpu_catch_up_test.cpp)
   target_include_directories(gpu_catch_up_test PRIVATE src)
   add_test(NAME gpu_catch_up_test COMMAND gpu_catch_up_test)
+  # GX resource memory held past its release while a GPU write into it is still to run: the coarse table of GPU
+  # writes by region and the list of held memory, with mutants (host/held_memory.h).
+  add_executable(held_memory_test tests/held_memory_test.cpp)
+  target_include_directories(held_memory_test PRIVATE src)
+  add_test(NAME held_memory_test COMMAND held_memory_test)
   # Completions the host writes once their submission has run, a counter for the GPU, with mutants (host/host_completions.h).
   add_executable(host_completions_test tests/host_completions_test.cpp)
   target_include_directories(host_completions_test PRIVATE src)

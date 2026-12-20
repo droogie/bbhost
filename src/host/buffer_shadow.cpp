@@ -49,6 +49,7 @@
 #include "host/import_fallback.h"
 #include "host/copy_runs.h"
 #include "host/gpu_internal.h"
+#include "host/held_memory.h"
 #include "host/gxvk.h"
 #include "host/list_resolve.h"
 #include "host/shadow_place.h"
@@ -2743,10 +2744,16 @@ private:
 PageSerials g_gpu_write_pages{21 - kPageShift}, g_gpu_write_small{21 - kSmallShift};
 }  // namespace
 
+// Without the lock, coarse (host/held_memory.h): by 2 MiB region, the newest recording a GPU write went into - what a
+// GX resource's release asks first (gpu_writes_need_coarse), so that one with no GPU write near it still to run does
+// not wait for the renderer's lock. Noted under the lock by gpu_writes_note_locked; read by any thread.
+static held_memory::RegionSerials g_region_serials;
+
 void gpu_writes_note_locked(std::uint64_t va, std::uint64_t bytes) {
     if (!bytes) return;
     gxvk::heap_written(gxvk::kHeapGuardGpuWrite, va, bytes);  // GX's upload heap holds none (stage 1d.1 rests on it)
     const std::uint64_t serial = g.flushes;  // the recording under way
+    g_region_serials.note(va, bytes, serial);
     if (bytes <= kSmallWrite) {
         for (std::uint64_t p = va >> kSmallShift; p <= (va + bytes - 1) >> kSmallShift; ++p) g_gpu_write_small.note(p, serial);
         return;
@@ -2765,6 +2772,21 @@ bool gpu_writes_pending_locked(std::uint64_t va, std::uint64_t bytes) {
         if (g_gpu_write_small.pending(p)) return true;
     }
     return false;
+}
+
+std::uint64_t gpu_writes_need_coarse(std::uint64_t va, std::uint64_t bytes) { return g_region_serials.need(va, bytes); }
+
+std::uint64_t gpu_writes_need_locked(std::uint64_t va, std::uint64_t bytes) {
+    if (!bytes) return 0;
+    std::uint64_t need = 0;
+    const auto take = [&](const PageSerials& t, unsigned shift) {
+        for (std::uint64_t p = va >> shift; p <= (va + bytes - 1) >> shift; ++p) {
+            if (t.pending(p)) need = std::max(need, t.latest(p) + 1);
+        }
+    };
+    take(g_gpu_write_pages, kPageShift);
+    if (bytes <= (64u << 20)) take(g_gpu_write_small, kSmallShift);  // (a larger range's small writes are in its 64 KiB pages' too)
+    return need;
 }
 
 std::uint64_t gpu_writes_dropped_locked() { return std::max(g_gpu_write_pages.dropped(), g_gpu_write_small.dropped()); }

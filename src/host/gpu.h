@@ -508,6 +508,10 @@ bool host_gpu_mem_write_ordered(std::uint64_t va, const void* data, std::size_t 
 // that has not run yet covers any of it.
 void host_gpu_read_guest(std::uint64_t va, std::size_t bytes, void* out);
 bool host_gpu_writes_pending(std::uint64_t va, std::size_t bytes);
+// The submissions that must have run (host_gpu_submissions_completed) for every GPU write recorded into
+// [va, va+bytes) that is still to land to have landed - a shader's store, a copy, a fill, a CP write on the GPU's
+// timeline; 0 when none is. By the write tables' pages: a write beside the range in the same page counts too.
+std::uint64_t host_gpu_writes_need(std::uint64_t va, std::size_t bytes);
 // Submissions whose fence has retired, in order (trails the GPU: a write may be
 // in memory before this passes its serial).
 std::uint64_t host_gpu_completed_submits();

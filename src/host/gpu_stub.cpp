@@ -111,6 +111,7 @@ void host_gpu_glitch_watch(std::uint64_t, std::uint64_t) {}
 std::uint64_t host_gpu_draw_mark() { return 0; }
 std::uint64_t host_gpu_work_needs() { return 0; }
 std::uint64_t host_gpu_submissions_completed() { return ~0ull; }
+std::uint64_t host_gpu_writes_need(std::uint64_t, std::size_t) { return 0; }
 bool host_gpu_wait_completed(std::uint64_t, std::uint64_t) { return false; }
 bool host_gpu_wait_completed_at(int, std::uint64_t, std::uint64_t) { return false; }
 std::string host_gpu_timeline_sites_report() { return std::string(); }

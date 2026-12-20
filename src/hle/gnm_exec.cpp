@@ -10,6 +10,7 @@
 #include "engine/frame_rate.h"
 #include "core/host_clock.h"
 #include "host/frame_stats.h"
+#include "host/held_memory.h"
 #include "host/perf_meter.h"
 #include "hle/modules.h"
 #include "host/host_lists.h"
@@ -3474,6 +3475,8 @@ struct Queue {
     std::deque<Job> jobs;
     std::uint64_t submitted = 0;
     std::uint64_t retired = 0;
+    // The job the command processor is walking (Job::seq; 0 between jobs), for hle_gnm_walked_floor.
+    std::uint64_t walking_seq = 0;
     bool started = false;
     // `submitted` as last published, read without the lock (the idle census,
     // BBHOST_CP_IDLE_LOG).
@@ -3724,6 +3727,7 @@ void cp_thread(Queue* q, int id) {
             q->cv.wait(lk, [q] { return !q->jobs.empty(); });
             job = std::move(q->jobs.front());
             q->jobs.pop_front();
+            q->walking_seq = job.seq;
         }
         ++taken;
         BB_ZONE("cp: job");
@@ -3879,6 +3883,7 @@ void cp_thread(Queue* q, int id) {
         {
             std::lock_guard<std::mutex> lk(q->mu);
             ++q->retired;
+            q->walking_seq = 0;
             g_retired_total.fetch_add(1, std::memory_order_release);
         }
         q->cv.notify_all();
@@ -4338,6 +4343,19 @@ std::string hle_gnm_flush_reasons() {
 std::uint64_t hle_gnm_submitted_total() { return g_submitted_total.load(std::memory_order_acquire); }
 std::uint64_t hle_gnm_cp_job_seq() { return t_cp_job_seq; }
 std::uint64_t hle_gnm_retired_total() { return g_retired_total.load(std::memory_order_acquire); }
+
+std::uint64_t hle_gnm_walked_floor() {
+    // The total first: a job numbered up to it was in its queue (pushed and numbered under the queue's lock) before
+    // the queue is looked at below.
+    std::uint64_t floor = g_submitted_total.load(std::memory_order_acquire);
+    std::lock_guard<std::mutex> lk(g_queues_mu);
+    for (auto& kv : g_queues) {
+        Queue* q = kv.second;
+        std::lock_guard<std::mutex> ql(q->mu);
+        floor = held_memory::fold_walked(floor, q->walking_seq ? q->walking_seq : (q->jobs.empty() ? 0 : q->jobs.front().seq));
+    }
+    return floor;
+}
 
 std::uint64_t hle_gnm_cp_backlog() {
     std::uint64_t total = 0;

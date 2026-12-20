@@ -35,6 +35,7 @@
 
 #include "core/elf.h"
 #include "core/portable.h"
+#include "core/thunk.h"
 #include "core/write_watch.h"
 #include "decomp/decomp.h"
 #include "decomp/gx/resources.h"
@@ -49,6 +50,7 @@
 #include "host/gpu.h"
 #include "host/gxvk.h"
 #include "host/gxvk_homes.h"
+#include "host/held_memory.h"
 #include "host/mw_native.h"
 #include "host/rt_extent.h"
 #include "host/run_lookups.h"
@@ -564,6 +566,164 @@ void note_rate(std::uint32_t bytes) {
 
 void register_entry(std::uint64_t key, Entry& e);
 
+// The memory of a resource the game lets go while a GPU write recorded into it is still to run is not handed back to
+// GX's heap until that write has run (BBHOST_GX_HOLD_WRITTEN=0: handed back at once, as before). The game lets a
+// resource go on the console's schedule - a character's dynamic vertex buffers a few flips after their last update -
+// and GX gives its memory back to the heap at once (the buffer release 0x256d690 and the texture destructor 0x256d1e0
+// call holder +0x18's free, slot 0x70, on holder +0x20); on the console the GPU has run that update long before. Here
+// the GPU can be further behind (15 submissions, a few hundred ms in an area's load), and a write that lands after
+// the memory went to a new resource writes over it: at the Grand Cathedral the textures GX made next over those
+// vertex buffers took the vertex data 0.1-0.6 s after GX copied their texels in - in most loads of the area - and the
+// pillars' reflectance map (m24_00_ornament_025_r) was drawn as rainbow noise whenever the texture cache made its
+// image after the write had landed - an update recorded by the command processor only after the buffers' release.
+// Held, the holder's +0x20 is cleared as the release is entered, so GX frees nothing, and the heap's free is called
+// from the next creation or release on a game thread once the GPU has run the submissions that write there - and once
+// the command processor has walked every job the game had submitted before the release, when the memory is asked
+// about once more: a write such a job makes there, not yet recorded at the release, holds it on until it has run too.
+// A buffer the GPU can write (not immutable) is held at every release, and then waits for everything recorded by the
+// time the command processor has walked past its release: its write may not be in the tables at all (they go by page
+// and kind), so it waits for the GPU to have run every job the game submitted before it let the buffer go. A texture
+// with a GPU write pending beside it in a page is held too, for as long. Over 128 MiB held, the GPU is caught up with
+// (host_gpu_catch_up) first. Only memory GX frees through the heap router (holder +0x18 slot 0x70 = 0x23bebb0, which
+// finds the heap by address when it runs, on whichever thread) is held; it goes back through that free, and only when
+// the game's lookup by address (0x247b720, the router's own) names the heap it named at the release: a heap gone or
+// replaced in between keeps the memory (counted) rather than free it into another.
+// The list, the rules and the lock-free table the releases ask first are host/held_memory.h's
+// (tests/held_memory_test.cpp).
+const bool g_hold_written = [] {
+    const char* e = std::getenv("BBHOST_GX_HOLD_WRITTEN");
+    return !(e && e[0] == '0');
+}();
+constexpr std::uint64_t kHeldCatchUpBytes = 128ull << 20;
+constexpr std::uint64_t kHeldCatchUpNs = 2'000'000'000ull;
+std::mutex g_held_mu;
+held_memory::HeldList* const g_held = new held_memory::HeldList;  // under g_held_mu; never destroyed
+std::atomic<std::uint64_t> g_held_catch_ups{0}, g_held_bad_heap{0}, g_held_heap_changed{0}, g_held_no_heap{0}, g_held_own_allocator{0};
+// The game's heap lookup by address (0x247b720: the thread's temporary heap if the address is in it, else the heap
+// registry's entry over it under the registry's lock; 0 if none), slid; 0 when its prologue is not the one expected.
+constexpr std::uint64_t kHeapOf = 0x247b720;
+constexpr std::uint8_t kHeapOfPrologue[14] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x89, 0xfb};
+std::uint64_t g_heap_of = 0;
+// The heap router's free (0x23bebb0: the heap by address, 0x247b720, then its free, slot 0x70), slid: only a holder
+// whose allocator frees through it is held - a free that finds its heap when it runs, whichever thread runs it.
+constexpr std::uint64_t kRouterFree = 0x23bebb0;
+std::uint64_t g_router_free = 0;
+std::uint64_t heap_of(std::uint64_t memory) {
+    return hle_call_guest<std::uint64_t>(reinterpret_cast<void*>(static_cast<std::uintptr_t>(g_heap_of)), memory);
+}
+std::uint64_t now_ns() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// The held memory the GPU has caught up with given back to its heaps. A game thread only - the heap's free is the
+// game's, called as GX's own release would have called it: the hooks on GX's creators and releases, which game
+// threads run (each heap takes its own lock in its free).
+void free_held() {
+    if (!g_hold_written) return;
+    std::uint64_t held = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_held_mu);
+        if (!g_held->size()) return;
+        if (g_held->over(kHeldCatchUpBytes)) held = g_held->bytes();
+    }
+    if (held) {
+        // So much held that the GPU is caught up with now (the recording under way submitted, everything through it
+        // run), as GX's block reclaim does when its pool is empty.
+        if (g_held_catch_ups.fetch_add(1, std::memory_order_relaxed) < 16)
+            host_log("gx-resources: %llu MiB held for GPU writes still to run - catching the GPU up", static_cast<unsigned long long>(held >> 20));
+        host_gpu_catch_up(kHeldCatchUpNs);
+    }
+    std::vector<held_memory::Held> ready;
+    const std::uint64_t done = host_gpu_submissions_completed(), walked = hle_gnm_walked_floor();
+    {
+        std::lock_guard<std::mutex> lk(g_held_mu);
+        g_held->take_ready(done, walked, &ready);
+    }
+    for (held_memory::Held& h : ready) {
+        // Asked about once more, now that the command processor has walked every job submitted before the release: a
+        // GPU write such a job makes into it was not recorded at the release, and holds it on until it has run too.
+        const std::uint64_t asked =
+            h.asked_again ? 0 : held_memory::ask_need(h, host_gpu_writes_need(h.memory, h.bytes), h.drain ? host_gpu_work_needs() : 0);
+        if (!held_memory::give_back(&h, asked, done)) {
+            std::lock_guard<std::mutex> lk(g_held_mu);
+            g_held->keep(h);
+            continue;
+        }
+        std::uint64_t vtable = 0, free_fn = 0;
+        if (!rd(h.heap, &vtable) || !vtable || !rd(vtable + 0x70, &free_fn) || !free_fn) {
+            g_held_bad_heap.fetch_add(1, std::memory_order_relaxed);  // (not called: a heap that cannot be read)
+            continue;
+        }
+        if (const std::uint64_t owner = heap_of(h.memory); owner != h.owner) {
+            // The heap over it is not the one the game named at the release (gone, or another registered since): kept.
+            if (g_held_heap_changed.fetch_add(1, std::memory_order_relaxed) < 4)
+                host_log("gx-resources: held memory [0x%llx, +0x%x) not given back: its heap was 0x%llx at the release, 0x%llx now",
+                         static_cast<unsigned long long>(h.memory), h.bytes, static_cast<unsigned long long>(h.owner),
+                         static_cast<unsigned long long>(owner));
+            continue;
+        }
+        hle_call_guest<std::int64_t>(reinterpret_cast<void*>(static_cast<std::uintptr_t>(free_fn)), h.heap, h.memory);
+        std::lock_guard<std::mutex> lk(g_held_mu);
+        g_held->given_back(h, now_ns());
+    }
+}
+
+// As GX's release of `holder` (a 2D or 3D texture's, or a buffer's at holder + 0x18) is entered: its memory held
+// instead of freed - a buffer the GPU can write always, a texture when a GPU write recorded into it is still to run.
+// The release runs on: it frees nothing (its free is skipped for a cleared memory field, as when the memory was
+// never made).
+void hold_if_written(std::uint64_t holder) {
+    if (!g_hold_written || !g_heap_of || !holder) return;
+    std::uint64_t heap = 0, memory = 0;
+    std::uint32_t bytes = 0;
+    std::uint8_t type = 0, usage = 0;
+    if (!rd(holder + 0x18, &heap) || !rd(holder + 0x20, &memory) || !rd(holder + 0x2c, &bytes) || !heap || !memory || !bytes) return;
+    if (std::uint64_t vtable = 0, free_fn = 0; !rd(heap, &vtable) || !vtable || !rd(vtable + 0x70, &free_fn) || free_fn != g_router_free) {
+        g_held_own_allocator.fetch_add(1, std::memory_order_relaxed);  // (an allocator of its own: freed by GX as before)
+        return;
+    }
+    rd(holder + 0x38, &type);
+    rd(holder + 0x39, &usage);
+    const std::uint64_t submitted = hle_gnm_submitted_total();
+    const std::uint64_t need = host_gpu_writes_need(memory, bytes), done = host_gpu_submissions_completed();
+    const bool writable_buffer = type == 1 && usage != 1;  // (usage 1: immutable)
+    if (!held_memory::hold_at_release(need, done, writable_buffer)) return;
+    held_memory::Held h{heap, memory, need > done ? need : 0, now_ns(), bytes, submitted, false};
+    h.drain = writable_buffer;
+    // The heap GX's free would reach, named as it would name it - on this thread, so a thread's temporary heap is
+    // seen as the free would see it: memory no heap claims (the free would stop the game) is left to GX.
+    h.owner = heap_of(memory);
+    if (!h.owner) {
+        g_held_no_heap.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    bool held = false, first = false;
+    {
+        std::lock_guard<std::mutex> lk(g_held_mu);
+        first = !g_held->count();
+        held = g_held->hold(h);
+    }
+    // Cleared either way: GX's release frees nothing. Memory already held (another holder released over it, a
+    // mistake the list counts) is given back once, by us.
+    auto* field = reinterpret_cast<std::uint64_t*>(static_cast<std::uintptr_t>(holder + 0x20));
+    write_watch_release(field, sizeof(*field));
+    *field = 0;
+    if (held && first) {
+        std::uint64_t vtable = 0, free_fn = 0, owner_vtable = 0, owner_free = 0;
+        rd(heap, &vtable);
+        if (vtable) rd(vtable + 0x70, &free_fn);
+        rd(h.owner, &owner_vtable);
+        if (owner_vtable) rd(owner_vtable + 0x70, &owner_free);
+        host_log("gx-resources: the memory of a resource let go with a GPU write into it still to run is held until the GPU has run it "
+                 "(BBHOST_GX_HOLD_WRITTEN=0: given back at once); first: heap 0x%llx (vtable %#llx, free %#llx), [0x%llx, +0x%x) "
+                 "in heap 0x%llx (vtable %#llx, free %#llx)",
+                 static_cast<unsigned long long>(heap), static_cast<unsigned long long>(gx_guest_to_bn(vtable)),
+                 static_cast<unsigned long long>(gx_guest_to_bn(free_fn)), static_cast<unsigned long long>(memory), bytes,
+                 static_cast<unsigned long long>(h.owner), static_cast<unsigned long long>(gx_guest_to_bn(owner_vtable)),
+                 static_cast<unsigned long long>(gx_guest_to_bn(owner_free)));
+    }
+}
+
 void register_holder(std::uint64_t key, std::uint64_t holder, Kind kind, bool initial_data, std::uint64_t data = 0) {
     if (!holder) return;
     Entry e;
@@ -980,6 +1140,7 @@ void note_map(std::uint64_t holder, std::uint64_t type, std::uint64_t mapped_out
 
 // The creators: rsi = holder**, rcx = initial data. The holder exists at the return.
 GUEST_ABI std::int64_t create_hook(std::uint64_t id, const std::uint64_t* saved) {
+    free_held();
     t_pending.push_back({saved[6], static_cast<Kind>(id), saved[4], saved[3], saved[2]});
     const_cast<std::uint64_t*>(saved)[6] = reinterpret_cast<std::uint64_t>(&gx_res_ret);
     return 0;
@@ -1005,6 +1166,7 @@ GUEST_ABI void buffer_made_entry(std::uint64_t holder, std::uint64_t desc, std::
         return;
     }
     if (holder) register_holder(holder, holder, kBuffer, initial_data != 0);
+    free_held();
 }
 
 // A render-target or depth-stencil view just made: its 2D texture's extent at
@@ -1521,6 +1683,8 @@ GUEST_ABI std::int64_t ring_hook(std::uint64_t, const std::uint64_t* saved) {
 GUEST_ABI std::int64_t texture_dtor_hook(std::uint64_t, const std::uint64_t* saved) {
     gxvk::census_texture_gone(saved[5]);
     unregister_holder(saved[5]);
+    free_held();
+    hold_if_written(saved[5]);
     return 0;
 }
 
@@ -1542,6 +1706,8 @@ GUEST_ABI std::int64_t create1d_hook(std::uint64_t, const std::uint64_t* saved) 
 GUEST_ABI std::int64_t buffer_release_hook(std::uint64_t, const std::uint64_t* saved) {
     gxvk::census_buffer_gone(saved[5] - 0x18);
     unregister_holder(saved[5] - 0x18);
+    free_held();
+    hold_if_written(saved[5] - 0x18);
     return 0;
 }
 
@@ -1847,6 +2013,14 @@ void gx_resources_install(ElfImage* image) {
     hook(kMap, kPrologue58, sizeof(kPrologue58), reinterpret_cast<void*>(&map_hook), 0);
     if (g_tex_ahead) hook(kTsharpBuild, kTsharpBuildPrologue, sizeof(kTsharpBuildPrologue), reinterpret_cast<void*>(&tsharp_hook), 0);
     hook(kBufferRelease, kBufferReleasePrologue, sizeof(kBufferReleasePrologue), reinterpret_cast<void*>(&buffer_release_hook), 0);
+    if (const std::uint64_t f = at(kHeapOf); std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(f)), kHeapOfPrologue,
+                                                         sizeof(kHeapOfPrologue)) == 0) {
+        g_heap_of = f;
+        g_router_free = at(kRouterFree);
+    } else if (g_hold_written) {
+        host_log("gx-resources: 0x%llx is not the heap lookup expected; resources' memory is given back at once",
+                 static_cast<unsigned long long>(kHeapOf));
+    }
     // The texture destructors: the prologue's lea of the vtable is
     // rip-relative, so the stub runs a movabs of the slid vtable instead.
     const auto dtor_with = [&](std::uint64_t va, std::uint64_t vtable, void* handler) {
@@ -2701,6 +2875,21 @@ void gx_resources_report() {
             }
         }
         host_log("gx-resources: made over part of a live resource's memory:%s", ov.empty() ? " none" : ov.c_str());
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_held_mu);
+        const held_memory::HeldList& h = *g_held;
+        host_log("gx-resources: memory held past its release for GPU writes still to run: %llu resources (%.1f MiB at most at once), "
+                 "%llu given back after %.1f ms on average (%.1f ms at most), %zu still held (%llu KiB); held on at the give-back %llu, "
+                 "releases seen twice %llu, catch-ups over %llu MiB %llu, heaps not read %llu, kept for a heap changed %llu, "
+                 "left to GX for no heap %llu and for an allocator of their own %llu%s",
+                 static_cast<ull>(h.count()), static_cast<double>(h.most()) / (1 << 20), static_cast<ull>(h.freed()),
+                 h.freed() ? static_cast<double>(h.total_ns()) / static_cast<double>(h.freed()) / 1e6 : 0.0, static_cast<double>(h.longest_ns()) / 1e6,
+                 h.size(), static_cast<ull>(h.bytes() >> 10), static_cast<ull>(h.kept()), static_cast<ull>(h.twice()),
+                 static_cast<ull>(kHeldCatchUpBytes >> 20),
+                 static_cast<ull>(g_held_catch_ups.load()), static_cast<ull>(g_held_bad_heap.load()),
+                 static_cast<ull>(g_held_heap_changed.load()), static_cast<ull>(g_held_no_heap.load()), static_cast<ull>(g_held_own_allocator.load()),
+                 g_hold_written ? (g_heap_of ? "" : " (the heap lookup not found: off)") : " (BBHOST_GX_HOLD_WRITTEN=0)");
     }
     host_log("gx-resources: shader and input-layout objects created %llu (%llu at an address an earlier one had), not registered (table "
              "full) %llu",

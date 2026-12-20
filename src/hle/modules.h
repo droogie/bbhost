@@ -104,6 +104,10 @@ std::uint64_t hle_gnm_flip_calls();
 // `retired` reaches it.
 std::uint64_t hle_gnm_submitted_total();
 std::uint64_t hle_gnm_retired_total();
+// Every submission numbered up to this (as hle_gnm_submitted_total counts them) has been walked by its queue's
+// command processor - exact over several queues, where `retired` reaching a total is not (one queue's later jobs
+// count for another's earlier ones).
+std::uint64_t hle_gnm_walked_floor();
 // The submission the calling command-processor thread is walking, numbered as
 // hle_gnm_submitted_total counts them (1 the first); 0 on any other thread.
 std::uint64_t hle_gnm_cp_job_seq();

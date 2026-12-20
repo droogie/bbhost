@@ -13759,6 +13759,15 @@ bool host_gpu_writes_pending(std::uint64_t va, std::size_t bytes) {
     return gpu_writes_pending_locked(va, bytes);
 }
 
+std::uint64_t host_gpu_writes_need(std::uint64_t va, std::size_t bytes) {
+    // Most memory has had no GPU write near it lately: told without the renderer's lock (a release on a game thread
+    // would otherwise wait behind the command processor's recording).
+    const std::uint64_t coarse = gpu_writes_need_coarse(va, bytes);
+    if (!coarse || coarse <= host_gpu_submissions_completed()) return 0;
+    std::lock_guard<GpuMutex> lock(g.mu);
+    return g.ok ? gpu_writes_need_locked(va, bytes) : 0;
+}
+
 bool host_gpu_clear_target(std::uint64_t va, std::uint32_t value, std::size_t bytes) {
     std::lock_guard<GpuMutex> lock(g.mu);
     return g.ok && render_clear_by_fill_locked(va, bytes, value);
