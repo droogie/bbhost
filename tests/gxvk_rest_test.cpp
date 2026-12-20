@@ -1507,6 +1507,50 @@ int main() {
         step(z, openf(0.2, 117.0, 0.97), tt += kWin);
         check(step(z, openf(0.2, 117.0, 0.97), tt += kWin) == kRest && z.why == gxvk_rest::kWhyGpu, "rule 0 not resting GPU-bound", 4);
     }
+    // A rest the title's menus began at an uncapped game's 960 cap (the limiter waiting 60%), carried across the loading
+    // screen into a GPU-bound place (the laptop's Old Yharnam: 117 fps, the GPU 97% busy, the limiter waiting for
+    // nothing): rule 1 without GPU-bound rests wakes it at the place's second window, with the cap's backoff (from its
+    // start: a loading screen came into the rest), and the pool works on - v0.2.40 kept it for good. With the limiter still
+    // waiting (a frame far under its 60 cap, uneven) and at a 60 cap holding a GPU-bound frame (the limiter waiting 30%) a
+    // rest at the cap goes on, the cap's rule's; rule 0 rests on in the GPU-bound place as v0.2.38 did.
+    for (const int rule : {1, 0}) {
+        State d;
+        d.rule = rule;
+        std::uint64_t tt = 100 * kSec;
+        for (int k = 0; k < 4 && !d.resting; ++k) step(d, win(0.60, 960.0f, 0.12, 0.0, 0.22), tt += kWin);
+        check(d.resting && d.why == gxvk_rest::kWhyCap, "no rest at the title's 960 cap", rule);
+        for (int k = 0; k < 6; ++k) step(d, loading_window(), tt += kWin);
+        check(d.resting && d.why == gxvk_rest::kWhyCap, "the title's cap rest ended by the loading screen (the premise)", rule);
+        int k = 0;
+        for (; k < 40 && d.resting; ++k) step(d, openf(0.6, 117.0, 0.97), tt += kWin);
+        if (rule) {
+            check(!d.resting && k == 2 && d.event == gxvk_rest::kEvGpuNoRest && d.backoff_ns == gxvk_rest::kBackoffFirstNs &&
+                      d.allowed_at == tt + gxvk_rest::kBackoffFirstNs,
+                  "a title's cap rest carried into a GPU-bound place not woken", k);
+            int rested = 0;
+            for (int j = 0; j < 240; ++j) {
+                step(d, openf(d.resting ? 0.6 : 0.2, 117.0, 0.97), tt += kWin);
+                rested += d.resting;
+            }
+            check(rested == 0, "a rest in the GPU-bound place after the cap's", rested);
+        } else {
+            check(d.resting, "rule 0 woke the cap's rest in a GPU-bound place (the premise: v0.2.38's)", k);
+        }
+    }
+    {
+        State u;  // the limiter still waiting 10% at a 60 cap, the frame at 40 fps (under 85% of it), GPU-bound: the cap's
+                  // rule keeps it (its GPU guard: the pool's work buys no frame, and on an APU its CPU time is the GPU's power)
+        std::uint64_t tt = 100 * kSec;
+        for (int k = 0; k < 4 && !u.resting; ++k) step(u, win(0.30, 60.0f, 0.5, 0.0, 0.6), tt += kWin);
+        check(u.resting && u.why == gxvk_rest::kWhyCap, "no rest at the 60 cap", 0);
+        gxvk_rest::Window far = win(0.10, 60.0f, 0.5, 0.0, 0.95);
+        far.fps = 40.0;
+        for (int k = 0; k < 40; ++k) check(step(u, far, tt += kWin) == kStay && u.resting, "a rest at a cap with the limiter waiting woken GPU-bound", k);
+        State h;  // a 60 cap holding a GPU-bound frame: the cap's rest goes on
+        tt = 100 * kSec;
+        for (int j = 0; j < 4 && !h.resting; ++j) step(h, win(0.30, 60.0f, 0.5, 0.0, 0.95), tt += kWin);
+        for (int j = 0; j < 100; ++j) check(step(h, win(0.30, 60.0f, 0.5, 0.0, 0.95), tt += kWin) == kStay && h.resting, "a rest at a 60 cap holding a GPU-bound frame woken", j);
+    }
     // Frame-time evenness (kEven). The longest frames of windows merged (Tops): the 99th percentile is the
     // ceil(frames / 100)-th longest of them all.
     {

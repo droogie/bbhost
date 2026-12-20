@@ -1310,8 +1310,10 @@ Laptop GPU with V-Sync off two runs of three rested the pool for every second
 in the world.
 Where the GPU is the limit and no cap holds the frame the pool works: no GPU
 trial, no probe while the frame is the GPU's, and a rest the GPU takes over
-ends (`BBHOST_GXVK_REST_GPU=1`: the trial decides, as above). Resting, the
-command processor draws every draw in order, and its long draws land on the
+ends - one at a cap too, once the limiter no longer waits: a rest the title's
+menus began at an uncapped game's 960 cap went on through GPU-bound places
+for good in v0.2.40 (`BBHOST_GXVK_REST_GPU=1`: the trial decides, as above).
+Resting, the command processor draws every draw in order, and its long draws land on the
 frame where the pool's do not: on an RTX 3070 Ti Laptop GPU uncapped at 1080p
 the trial's GPU-bound rests held the frame rate (within 1%) with the
 99th-percentile frame at 13.2 / 11.6 / 13.9 ms against 11.6 / 10.7 / 11.5 with

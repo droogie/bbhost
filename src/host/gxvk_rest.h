@@ -814,8 +814,19 @@ inline Step step(State& s, const Window& in, std::uint64_t now) {
         }
     }
     if (gpu_bound) {
-        if (s.rule && !s.gpu_rests && !limited && s.why != kWhyCap && s.why != kWhyNear) {
-            // Rule 1 without GPU-bound rests: the frame is the GPU's and no cap holds it - the pool works.
+        if (s.rule && !s.gpu_rests && !limited) {
+            // Rule 1 without GPU-bound rests: the frame is the GPU's and no cap holds it (the limiter waits under
+            // kWakeSlack) - the pool works, whatever began the rest. A rest at a cap ends here too, with the cap's backoff:
+            // the cap's own wake for a frame far under it (below) is not reached while the frame is GPU-bound, and a rest
+            // the title's menus began at an uncapped game's 960 cap went on through GPU-bound places for good (on an RTX
+            // 3070 Ti Laptop GPU in 3 runs of 11, the frame rate the pool working's but its 1% low 75-77 fps against
+            // 86-87 at Old Yharnam). With the limiter still waiting the cap's rule keeps it (its GPU guard below).
+            if (s.why == kWhyCap || s.why == kWhyNear) {
+                s.why = kWhyCap;
+                const Step r = cap_wake(s, now);
+                s.event = kEvGpuNoRest;
+                return r;
+            }
             no_experiment(s);
             s.next_at = now + s.interval_ns;
             s.event = kEvGpuNoRest;
