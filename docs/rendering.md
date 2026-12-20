@@ -1215,17 +1215,21 @@ rest was judged only where the arrival's first seconds happened to dip under it
 the Hunter's Dream at 1080p (184 resting, the GPU 81-82%, against 208-217
 working) in two runs of six. So such a rest is now a trial judged by the frame
 alone (`BBHOST_GXVK_REST_RULE=1`, the default): it begins after three
-GPU-bound windows past the place's first three (an arrival's hitches and a
-switch's settling are not the place's), their frame rate its reference; 8%
-slower resting after the switch's 1.5 s and 1.5 s counted is a clear answer at
-once - the pool works, and no trial and no probe come for 40 s, then 160, then
-240; else, after 4 s counted, the pool works again as long, and the rest goes
-on as the GPU's where it ran within 3% of the work on either side of it (the
-laptop below, 96-98% busy resting), else the pool works and the next trial
-waits for the next experiment. A rest so kept ends as any GPU-bound rest, and
-also where its frame falls 5% under what its trial found with the game held
+GPU-bound windows in a row, their frame rate its reference - not in a switch's
+first three, and no sooner than 10 s after a loading screen, as the first
+probe: the pool working at Central Yharnam at 2560x1600 ran up to 5% under its
+later rate in those seconds while resting did not, so a trial there compared
+the arrival, not the place. 8% slower resting after the switch's 1.5 s and
+1.5 s counted is a clear answer at once - the pool works, and no trial and no
+probe come for 40 s, then 160, then 240; else, after 4 s counted, the pool
+works again as long, and the rest goes on as the GPU's where it ran within 2%
+of the work on either side of it (the laptop below, 96-98% busy resting and
+0.2-1.0% slower; Central Yharnam at 2560x1600 on an RTX 4070, 0.1-0.9% slower),
+else the pool works and the next trial waits for the next experiment. A rest
+so kept ends as any GPU-bound rest, and also where its frame falls 5% under
+what its trial found with the game held
 back 20% (a heavier place) or, the GPU under 90% resting, when the next
-experiment comes due - an answer 3% from the line can be the windows' noise -
+experiment comes due - an answer 2% from the line can be the windows' noise -
 and a trial asks anew; resting GPU-bound it is never asked. At a cap nothing
 changes, and a probe that found resting 8% slower holds trials off as a trial's
 own clear answer does. The GPU's share is the busy meter's. In v0.2.38 and

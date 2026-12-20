@@ -510,7 +510,7 @@ std::string duty_text(const DutyCounts& c, const char* who, bool resting_now) {
                             n(c.decided_work), n(c.load_wakes), n(c.gpu_costs));
     if (g_rest_rule && len > 0 && len < static_cast<int>(sizeof(buf)))
         len += std::snprintf(buf + len, sizeof(buf) - static_cast<std::size_t>(len),
-                             "; GPU trials (BBHOST_GXVK_REST_RULE=%d): %llu begun, %llu kept the rest (within 3%%), %llu kept it working "
+                             "; GPU trials (BBHOST_GXVK_REST_RULE=%d): %llu begun, %llu kept the rest (within 2%%), %llu kept it working "
                              "after their work; kept rests woken by a heavier place %llu, asked anew %llu",
                              g_rest_rule, n(c.gpu_trials), n(c.gpu_kept), n(c.gpu_works), n(c.gpu_heavier), n(c.gpu_asks));
     if (g_rest_rule == 2 && len > 0 && len < static_cast<int>(sizeof(buf)))

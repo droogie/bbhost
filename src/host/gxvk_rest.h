@@ -142,18 +142,21 @@
 //    against 208-217 working) in two of six. So since 2026-12-19 (rule 1,
 //    BBHOST_GXVK_REST_RULE) a GPU-bound rest with no cap holding the frame is a
 //    trial judged by the frame alone, as an experiment is: it begins after
-//    three GPU-bound windows in a row past the place's first (a loading
-//    screen's or a switch's three are not the place's), their median frame rate
-//    its reference; resting 8% slower than that after the switch's windows and
-//    three counted is a clear answer at once (the pool works, the next
-//    experiment and trial four times as far); else, after eight counted, the
-//    pool works again as long, and the rest goes on as the GPU's where it ran
-//    within 3% of the work on either side of it (the frame the GPU's either way:
-//    the laptop's places, 96-98% busy resting) - else the pool works, the next
-//    trial no sooner than the next experiment. A rest so kept ends as any GPU
+//    three GPU-bound windows in a row past the place's first (a switch's three
+//    are not the place's, nor a loading screen's next 10 s: working there runs
+//    1-3% under its later rate where resting does not - kGpuFirstNs), their
+//    median frame rate its reference; resting 8% slower than that after the
+//    switch's windows and three counted is a clear answer at once (the pool
+//    works, the next experiment and trial four times as far); else, after eight
+//    counted, the pool works again as long, and the rest goes on as the GPU's
+//    where it ran within 2% of the work on either side of it (the frame the
+//    GPU's either way: the laptop's places, 96-98% busy resting, 0.2-1.0%
+//    slower; Central Yharnam at 2560x1600 on an RTX 4070, both the GPU's and the
+//    command processor's, 0.1-0.9% slower in the trials at 10 s) - else the pool
+//    works, the next trial no sooner than the next experiment. A rest so kept ends as any GPU
 //    rest, and also once its frame falls 5% under what its trial found with the
 //    game held back 20% (a heavier place), or - the GPU under 90% resting - when
-//    the next experiment comes due (an answer 3% from the line can be the
+//    the next experiment comes due (an answer 2% from the line can be the
 //    windows' noise): the pool works, and a trial asks anew. At a cap nothing
 //    changes, and a probe's clear answer holds trials off as a trial's does.
 //    The GPU's share is the busy meter's (host/gpu_busy.cpp). With the meter off
@@ -198,7 +201,7 @@ constexpr double kHeavier = 0.05;    // a rest an experiment decided, held back 
 constexpr double kQuiet = 0.10;      // resting holds the game back under this share (the median of an experiment's resting windows): the pool cannot shorten the frame
 constexpr double kGpuBound = 0.90;   // the GPU busy this share of a window: the frame is the GPU's
 constexpr double kGpuFree = 0.80;    // a rest the GPU began ends with the GPU busy under this (the median of six windows)
-constexpr double kGpuSame = 0.03;    // a GPU trial (rule 1): resting this much slower than working or less - the frame is the GPU's
+constexpr double kGpuSame = 0.02;    // a GPU trial (rule 1): resting this much slower than working or less - the frame is the GPU's
 constexpr int kQuietWindows = 2;     // windows in a row with the cap holding the frame, or GPU-bound
 constexpr int kGpuRef = 3;           // a GPU trial (rule 1): GPU-bound working windows in a row past the place's first that begin it
 constexpr int kCapWindows = 3;       // resting at a cap: the command processor's busy share and the wait are the median of this many windows
@@ -209,6 +212,10 @@ constexpr int kPhase = 8;            // ... then this many are counted: the phas
 constexpr int kEarly = 3;            // an experiment's middle phase decides at once after this many counted windows (kClear)
 constexpr std::uint64_t kBackoffFirstNs = 5'000'000'000ull, kBackoffMostNs = 160'000'000'000ull, kShortRestNs = 30'000'000'000ull;
 constexpr std::uint64_t kProbeFirstNs = 10'000'000'000ull, kProbeMostNs = 240'000'000'000ull;
+// A GPU trial (rule 1): none in a place's first this long after a loading screen - as the first probe - its frame not yet
+// the place's: the pool working at Central Yharnam at 2560x1600 (an RTX 4070) ran 135.9, 140.4, 142.1, 142.9 fps in the
+// 5 s bins after its arrival's trial, resting a flat 138.5 - a trial in those seconds compares the arrival, not the place.
+constexpr std::uint64_t kGpuFirstNs = kProbeFirstNs;
 
 // Why the rest under way began (the lines and the counts say it). kWhyProbe: an experiment's rest (a probe's, or an
 // ask's second); kWhyJudged: a rest an experiment decided.
@@ -238,8 +245,8 @@ enum Event : int {
     kEvNearWorks, // the trial: without the pool the frame does not keep its cap - the pool works again
     kEvGpuCost,   // a GPU-bound rest ended 8% slower than the frame that began it: the pool works, judged clearly (no cap)
     kEvGpuBack,   // a GPU trial's rest measured within 8% of the frame that began it: the pool works again to compare
-    kEvGpuKept,   // a GPU trial decided: resting within 3% of working - the rest goes on as the GPU's
-    kEvGpuWorks,  // a GPU trial decided: resting 3% or more slower than working - the pool works
+    kEvGpuKept,   // a GPU trial decided: resting within 2% of working - the rest goes on as the GPU's
+    kEvGpuWorks,  // a GPU trial decided: resting 2% or more slower than working - the pool works
     kEvGpuHeavier, // a rest a GPU trial kept: the frame 5% slower than it found it, the game held back 20% - the pool works
     kEvGpuAsk,     // a rest a GPU trial kept, the GPU under 90%: the next experiment's time - the pool works, a trial anew
 };
@@ -297,7 +304,8 @@ struct State {
     // The rule (BBHOST_GXVK_REST_RULE): 0 v0.2.38's - a GPU-bound rest with no cap holding the frame judged only once the
     // GPU has room; 1 the GPU trial (the default). Set before the first window.
     int rule = 1;
-    int gpu_settle = kSkip;  // rule 1: working windows still to come before GPU-bound ones count toward a trial
+    int gpu_settle = kSkip;  // rule 1: working windows still to come before GPU-bound ones count toward a trial (after a switch;
+                             // after a loading screen kGpuFirstNs keeps the place's first seconds out)
     double gpu_found = 0;    // rule 1: a rest its trial kept - the frame rate the trial found resting (0: none)
 };
 
@@ -517,9 +525,8 @@ inline Step step(State& s, const Window& in, std::uint64_t now) {
         s.rest_ref = 0;
         s.interval_ns = kProbeFirstNs;
         s.next_at = 0;
-        s.gpu_allowed_at = 0;
+        s.gpu_allowed_at = s.rule ? now + kGpuFirstNs : 0;  // (rule 1: no trial in the next place's first seconds)
         s.gpu_work_n = 0;
-        s.gpu_settle = kSkip;
         s.gpu_found = 0;
         no_experiment(s);
         if (!s.resting) return kStay;
@@ -545,7 +552,7 @@ inline Step step(State& s, const Window& in, std::uint64_t now) {
             if (s.gpu_bound) keep(s.gpu_work, s.gpu_work_n, kQuietWindows, w.fps);
             else s.gpu_work_n = 0;
         } else if (s.gpu_settle) {
-            --s.gpu_settle;  // (a place's or a switch's first windows: the arrival's hitches, the switch's settling)
+            --s.gpu_settle;  // (a run's or a switch's first windows: the switch's settling; a loading screen's next 10 s wait anyway)
             s.gpu_work_n = 0;
         } else if (w.gpu >= kGpuBound) {
             keep(s.gpu_work, s.gpu_work_n, kGpuRef, w.fps);
@@ -842,7 +849,7 @@ inline Step step(State& s, const Window& in, std::uint64_t now) {
             return work(s);
         }
         // ... and with the GPU under kGpuBound (this branch: not GPU-bound) one asked anew when the next experiment comes
-        // due, as a rest an experiment decided is: a trial's answer 3% from the line can be the windows' noise (a place
+        // due, as a rest an experiment decided is: a trial's answer 2% from the line can be the windows' noise (a place
         // whose rest costs 5% kept it in one trial of about fifty, each window 2% off either way), and a kept rest lasts
         // the visit. Resting GPU-bound (the laptop's places, 96-98% busy) it is never asked: the GPU is the limit.
         if (s.gpu_found > 0 && s.next_at && now >= s.next_at) {

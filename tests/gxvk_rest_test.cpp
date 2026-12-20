@@ -121,6 +121,11 @@ struct GSim {
     void arrive(int n = 4) {
         for (int k = 0; k < n; ++k) gxvk_rest::step(s, loading_window(), t += kWin);
     }
+    // Rule 1: the place's first 10 s after its loading screen (kGpuFirstNs) at p, working - no trial begins in them; the
+    // next window may begin one.
+    void settle(const GpuPlace& p) {
+        for (int k = 0; t + kWin < s.gpu_allowed_at && k < 400; ++k) check(one(p) == gxvk_rest::kStay && !s.resting, "a trial in the place's first 10 s", k);
+    }
 };
 
 // Steps `w` until a rest begins, at most `most` windows (a rule that never rests fails, not hangs).
@@ -834,10 +839,11 @@ int main() {
     }
     // Rule 1: a GPU-bound rest with no cap holding the frame is a trial judged by the frame. Old Yharnam at 2560x1600 on an
     // RTX 4070: 128 fps working with the GPU 98% busy; resting, the command processor in order the wall - 109 fps with
-    // the GPU 84% (never under 80%: v0.2.38's rule rested there to the next loading screen), the game held back 70%. The
-    // trial begins at the third GPU-bound window past the place's first three, rests the switch's three windows and
-    // three counted - 15% slower, a clear answer at once: the pool works, and neither a trial nor a probe comes for 40 s,
-    // then 160, then 240. In 20 minutes there the pool rests under 3% of the time; v0.2.38's rule all but the first second.
+    // the GPU 84% (never under 80%: v0.2.38's rule rested there to the next loading screen), the game held back 70%. No
+    // trial in the place's first 10 s (the first probe's time); then the trial begins at once, rests the switch's three
+    // windows and three counted - 15% slower, a clear answer at once: the pool works, and neither a trial nor a probe comes
+    // for 40 s, then 160, then 240. In 20 minutes there the pool rests under 3% of the time; v0.2.38's rule all but the
+    // first second.
     {
         using gxvk_rest::kEvGpuCost;
         using gxvk_rest::kEvGpuRest;
@@ -847,8 +853,9 @@ int main() {
         const GpuPlace oy{128.0, 109.0, 0.98, 0.84, 0.24, 0.70};
         GSim g;
         g.arrive();
-        for (int k = 0; k < gxvk_rest::kSkip + gxvk_rest::kGpuRef - 1; ++k)
-            check(g.one(oy) == kStay && !g.s.resting, "a trial within the place's first windows and three GPU-bound ones", k);
+        check(g.s.gpu_allowed_at == g.t + gxvk_rest::kGpuFirstNs, "no wait for the place's first 10 s", 0);
+        g.settle(oy);
+        check(g.windows == 2 * static_cast<int>(gxvk_rest::kGpuFirstNs / kSec) - 1, "the place's first 10 s not 10 s", g.windows);
         check(g.one(oy) == kRest && g.s.why == kWhyGpu && g.s.phase == kGpuRest && g.s.event == kEvGpuRest && g.s.before == 128.0 &&
                   g.s.gpu_ref == 128.0,
               "no trial at Old Yharnam", 0);
@@ -881,7 +888,8 @@ int main() {
         for (const GpuPlace& p : places) {
             GSim g;
             g.arrive();
-            g.run(p, gxvk_rest::kSkip + gxvk_rest::kGpuRef);
+            g.settle(p);
+            g.one(p);
             check(g.s.resting && g.s.phase == gxvk_rest::kGpuRest, "no trial", static_cast<int>(p.work));
             for (int k = 0; k < gxvk_rest::kSkip; ++k) {  // the switch's: as fast as working, then half
                 const double fps = k ? p.rest * 0.5 : p.work;
@@ -895,16 +903,17 @@ int main() {
     }
     // The frame the GPU's either way (the laptop under Windows at Old Yharnam: 118-120 fps working and resting, the GPU
     // 96-98% busy resting; an APU): the trial's rest runs as fast, the pool works again as long to compare, and the rest
-    // goes on as the GPU's - three switches, then none in 20 minutes while the GPU stays the limit. 2% slower resting
-    // (within 3%) the same; 4% slower, the pool works, and the next trial waits for the next experiment (20 s, 40, ...).
+    // goes on as the GPU's - three switches, then none in 20 minutes while the GPU stays the limit. 1.5% slower resting
+    // (within 2%) the same; 3% slower, the pool works, and the next trial waits for the next experiment (20 s, 40, ...).
     {
         using gxvk_rest::kWhyGpu;
-        for (const double rest : {120.0, 117.6, 115.2}) {
+        for (const double rest : {120.0, 118.2, 116.4}) {
             const GpuPlace lap{120.0, rest, 0.97, 0.97 * rest / 120.0, 0.30, 0.60};
             const int at = static_cast<int>(rest * 10);
             GSim g;
             g.arrive();
-            g.run(lap, gxvk_rest::kSkip + gxvk_rest::kGpuRef);
+            g.settle(lap);
+            g.run(lap, 1);
             check(g.s.resting && g.s.phase == gxvk_rest::kGpuRest, "no trial (the laptop)", at);
             for (int k = 0; k < kPhaseWindows - 1; ++k) check(g.one(lap) == kStay && g.s.resting, "the trial's rest ended early (the laptop)", k);
             check(g.one(lap) == kWake && !g.s.resting && g.s.phase == gxvk_rest::kGpuWork && g.s.event == gxvk_rest::kEvGpuBack && g.s.middle == rest,
@@ -915,14 +924,14 @@ int main() {
             if (kept) {
                 check(v == kRest && g.s.resting && g.s.why == kWhyGpu && g.s.phase == gxvk_rest::kNoPhase && g.s.event == gxvk_rest::kEvGpuKept &&
                           g.s.gpu_ref == 120.0 && g.s.gpu_found == rest,
-                      "the trial did not keep the rest within 3% (the laptop)", at);
+                      "the trial did not keep the rest within 2% (the laptop)", at);
                 const int changes = g.changes;
                 g.run(lap, 2400);
                 check(g.s.resting && g.changes == changes, "a kept rest woken or asked while the GPU stays the limit", g.changes - changes);
             } else {
                 check(v == kStay && !g.s.resting && g.s.event == gxvk_rest::kEvGpuWorks && g.s.gpu_cost_rest == rest && g.s.gpu_cost_work == 120.0 &&
                           g.s.gpu_allowed_at == g.s.next_at && g.s.next_at == g.t + 2 * gxvk_rest::kProbeFirstNs,
-                      "the trial 4% slower resting did not keep the pool working", at);
+                      "the trial 3% slower resting did not keep the pool working", at);
                 const std::uint64_t until = g.s.gpu_allowed_at;
                 for (int k = 0; g.t + kWin < until && k < 4000; ++k) check(g.one(lap) == kStay && !g.s.resting, "a trial within the next 20 s", k);
                 check(g.one(lap) == kRest && g.s.phase == gxvk_rest::kGpuRest, "no trial at the next experiment's time", at);
@@ -937,18 +946,53 @@ int main() {
         GSim g;
         const GpuPlace cy{140.0, 134.0, 0.98, 0.94, 0.40, 0.75};
         g.arrive();
-        g.run(cy, gxvk_rest::kSkip + gxvk_rest::kGpuRef + kPhaseWindows);
+        g.settle(cy);
+        g.run(cy, 1 + kPhaseWindows);
         check(!g.s.resting && g.s.phase == gxvk_rest::kGpuWork, "the trial decided before its work (Central Yharnam)", 0);
         g.run(cy, kPhaseWindows);
         check(!g.s.resting && g.s.event == gxvk_rest::kEvGpuWorks && g.s.phase == gxvk_rest::kNoPhase, "the trial rested 4.3% slower", 1);
         GSim h;
         const GpuPlace same{120.0, 120.0, 0.97, 0.97, 0.30, 0.60};
         h.arrive();
-        h.run(same, gxvk_rest::kSkip + gxvk_rest::kGpuRef - 1);
+        h.settle(same);
         double d = 0.0;
         const double per_window = -0.06 / kPhaseWindows;
         for (int k = 0; k < 1 + 2 * kPhaseWindows; ++k) h.one(same, d += per_window);
         check(h.s.resting && h.s.event == gxvk_rest::kEvGpuKept, "a trial worked as the place grew heavier", 2);
+    }
+    // A place whose working frame is still rising in its first seconds (as Central Yharnam's at 2560x1600 on an RTX 4070
+    // did: working 135.9, 140.4, 142.1, 142.9 fps in the 5 s bins after its arrival, resting a flat 138.5, the GPU 97-98%
+    // either way): here working rises from 136 to 143 over 12 s and resting holds 138.8, 2.9% under the place's frame. A
+    // trial in the first seconds compares the arrival and keeps the rest; none comes in the first 10 s after the loading
+    // screen, so the trial reads the place's own frame - the pool works.
+    {
+        const auto ramp = [](std::uint64_t since) {  // working: 136 at the arrival, 143 from 12 s on
+            const double f = since >= 12 * kSec ? 1.0 : static_cast<double>(since) / static_cast<double>(12 * kSec);
+            return 136.0 + 7.0 * f;
+        };
+        for (const int rule : {1, 0}) {
+            GSim g;
+            g.s.rule = rule;
+            g.arrive();
+            const std::uint64_t t0 = g.t;
+            int trials = 0, kept = 0, works = 0, rested = 0, windows = 0;
+            for (int k = 0; k < 240; ++k) {  // two minutes there
+                const bool r = g.s.resting;
+                const double fps = r ? 138.8 : ramp(g.t + kWin - t0);
+                step(g.s, openf(r ? 0.72 : 0.62, fps, r ? 0.97 : 0.98), g.t += kWin);
+                trials += g.s.event == gxvk_rest::kEvGpuRest && g.s.phase == gxvk_rest::kGpuRest;
+                kept += g.s.event == gxvk_rest::kEvGpuKept;
+                works += g.s.event == gxvk_rest::kEvGpuWorks;
+                rested += g.s.resting;
+                ++windows;
+            }
+            if (rule) {
+                check(trials >= 1 && kept == 0 && works >= 1, "a trial on the arrival's rising frame kept the rest (Central Yharnam)", trials * 100 + kept * 10 + works);
+                check(rested * 5 < windows, "Central Yharnam resting a fifth of two minutes or more", rested);
+            } else {
+                check(g.s.resting, "v0.2.38's rule not resting at Central Yharnam at 2560x1600 (the case's premise)", rested);
+            }
+        }
     }
     // A cap holding the frame in the trial's rest (the limiter waiting 20% at 120): the cap's rule from there, as for any
     // rest the GPU began at a cap - nothing judged. A loading screen in the trial's rest ends the rest; in its work, the
@@ -957,7 +1001,8 @@ int main() {
         GSim g;
         const GpuPlace oy{128.0, 109.0, 0.98, 0.84, 0.24, 0.70};
         g.arrive();
-        g.run(oy, gxvk_rest::kSkip + gxvk_rest::kGpuRef);
+        g.settle(oy);
+        g.run(oy, 1);
         check(g.s.resting && g.s.phase == gxvk_rest::kGpuRest, "no trial", 0);
         for (int k = 0; k < 40; ++k) {
             check(step(g.s, win(0.20, 120.0f, 0.7, 0.0, 0.85), g.t += kWin) == kStay && g.s.resting && g.s.phase == gxvk_rest::kNoPhase &&
@@ -966,14 +1011,16 @@ int main() {
         }
         GSim l;
         l.arrive();
-        l.run(oy, gxvk_rest::kSkip + gxvk_rest::kGpuRef + 1);
+        l.settle(oy);
+        l.run(oy, 1 + 1);
         check(l.s.resting && l.s.phase == gxvk_rest::kGpuRest, "no trial", 1);
         check(step(l.s, loading_window(), l.t += kWin) == kWake && !l.s.resting && l.s.event == gxvk_rest::kEvLoadWake && l.s.phase == gxvk_rest::kNoPhase,
               "a trial's rest across a loading screen", 2);
         GSim w;
         const GpuPlace same{120.0, 120.0, 0.97, 0.97, 0.30, 0.60};
         w.arrive();
-        w.run(same, gxvk_rest::kSkip + gxvk_rest::kGpuRef + kPhaseWindows + 2);
+        w.settle(same);
+        w.run(same, 1 + kPhaseWindows + 2);
         check(!w.s.resting && w.s.phase == gxvk_rest::kGpuWork, "no trial's work", 3);
         check(step(w.s, loading_window(), w.t += kWin) == kStay && !w.s.resting && w.s.phase == gxvk_rest::kNoPhase, "a trial's work across a loading screen", 4);
         for (const bool laptop : {false, true}) {
@@ -981,7 +1028,8 @@ int main() {
             r.s.experiments = false;
             const GpuPlace p = laptop ? GpuPlace{120.0, 120.0, 0.97, 0.97, 0.3, 0.6} : GpuPlace{128.0, 109.0, 0.98, 0.84, 0.24, 0.70};
             r.arrive();
-            r.run(p, gxvk_rest::kSkip + gxvk_rest::kGpuRef);
+            r.settle(p);
+            r.run(p, 1);
             check(r.s.resting && r.s.phase == gxvk_rest::kGpuRest, "no trial without experiments", 5);
             if (!laptop) {
                 r.run(p, gxvk_rest::kSkip + gxvk_rest::kEarly);
@@ -995,12 +1043,14 @@ int main() {
             check(r.s.resting == laptop && r.changes == changes, "a trial's answer not held without experiments", 8);
         }
     }
-    // The place's first windows are not a trial's reference: three GPU-bound windows after a loading screen begin none,
-    // the next three do; one under 90% among them starts the count again. A switch's first windows the same.
+    // The place's first 10 s after a loading screen begin no trial (kGpuFirstNs, as the first probe: working there runs
+    // under the place's later rate); past them three GPU-bound windows in a row do, one under 90% among them starting the
+    // count again. A switch's first windows are not a reference either.
     {
+        // (The count with no loading screen before it - the first window of a run - where no probe is due yet: at a
+        // loading screen's 10 s the place's first probe comes due with the trial, and a window under 90% lets it begin.)
         GSim g;
         const GpuPlace oy{128.0, 109.0, 0.98, 0.84, 0.24, 0.70};
-        g.arrive();
         g.run(oy, gxvk_rest::kSkip + 2);
         check(!g.s.resting, "a trial within the place's first windows", 0);
         check(step(g.s, openf(0.24, 128.0, 0.85), g.t += kWin) == kStay && !g.s.resting, "a rest at 85%", 1);
@@ -1010,9 +1060,16 @@ int main() {
         // The arrival's first windows slower (100 fps, GPU-bound): not the reference - the trial's is the place's own.
         GSim a;
         a.arrive();
-        for (int k = 0; k < gxvk_rest::kSkip; ++k) step(a.s, openf(0.24, 100.0, 0.98), a.t += kWin);
-        a.run(oy, gxvk_rest::kGpuRef);
+        for (int k = 0; k < gxvk_rest::kSkip + gxvk_rest::kGpuRef; ++k) step(a.s, openf(0.24, 100.0, 0.98), a.t += kWin);
+        check(!a.s.resting, "a trial on the arrival's first windows", 4);
+        a.settle(oy);
+        a.one(oy);
         check(a.s.resting && a.s.phase == gxvk_rest::kGpuRest && a.s.before == 128.0, "the arrival's first windows a trial's reference", 4);
+        // Under rule 0 the place's first three are skipped alone, as before.
+        GSim z;
+        z.s.rule = 0;
+        z.arrive();
+        check(z.s.gpu_allowed_at == 0, "rule 0 waits after a loading screen", 5);
         // The next place, the pool working across the loading screen (no switch): its first windows are not a reference
         // either.
         GSim b;
@@ -1021,7 +1078,7 @@ int main() {
         b.run(light, 40);
         check(!b.s.resting, "a rest at a light place", 5);
         b.arrive();
-        b.run(oy, gxvk_rest::kSkip + gxvk_rest::kGpuRef - 1);
+        b.settle(oy);
         check(!b.s.resting, "a trial within the next place's first windows", 6);
         check(b.one(oy) == kRest && b.s.phase == gxvk_rest::kGpuRest, "no trial at the next place", 7);
     }
@@ -1051,7 +1108,8 @@ int main() {
         GSim g;
         const GpuPlace near{150.0, 147.0, 0.91, 0.91 * 147.0 / 150.0, 0.30, 0.50};
         g.arrive();
-        g.run(near, gxvk_rest::kSkip + gxvk_rest::kGpuRef + 2 * kPhaseWindows);
+        g.settle(near);
+        g.run(near, 1 + 2 * kPhaseWindows);
         check(g.s.resting && g.s.event == gxvk_rest::kEvGpuKept && g.s.next_at == g.t + 2 * gxvk_rest::kProbeFirstNs, "no rest kept at 89% busy", 0);
         int asks = 0, kept = 0, works = 0;
         for (int k = 0; k < 1200; ++k) {
@@ -1066,7 +1124,8 @@ int main() {
         // experiment's time either.
         GSim q;
         q.arrive();
-        q.run(near, gxvk_rest::kSkip + gxvk_rest::kGpuRef + 2 * kPhaseWindows);
+        q.settle(near);
+        q.run(near, 1 + 2 * kPhaseWindows);
         const std::uint64_t ask_at = q.s.next_at;
         while (q.t + kWin < ask_at) q.one(near);
         check(q.one(near) == kWake && q.s.event == gxvk_rest::kEvGpuAsk && q.s.next_at == q.t + q.s.interval_ns, "no ask, or its next one not set", 6);
@@ -1076,9 +1135,10 @@ int main() {
         GSim n;
         const GpuPlace costs{150.0, 142.5, 0.91, 0.91 * 0.95, 0.30, 0.50};
         n.arrive();
-        n.run(costs, gxvk_rest::kSkip + gxvk_rest::kGpuRef);
+        n.settle(costs);
+        n.run(costs, 1);
         check(n.s.resting && n.s.phase == gxvk_rest::kGpuRest, "no trial", 1);
-        for (int k = 0; k < kPhaseWindows; ++k) step(n.s, openf(0.5, 150.0 * 0.96, 0.91 * 0.96), n.t += kWin);  // (the noisy trial's rest)
+        for (int k = 0; k < kPhaseWindows; ++k) step(n.s, openf(0.5, 150.0 * 0.975, 0.91 * 0.975), n.t += kWin);  // (the noisy trial's rest)
         for (int k = 0; k < kPhaseWindows; ++k) step(n.s, openf(0.3, 150.0 * 0.97, 0.91), n.t += kWin);         // ... and work
         check(n.s.resting && n.s.event == gxvk_rest::kEvGpuKept, "the noisy trial did not keep the rest", 2);
         const std::uint64_t due = n.s.next_at;
@@ -1181,7 +1241,7 @@ int main() {
         else check(c.resting && c.why == gxvk_rest::kWhyCap, "v0.2.38's rule did not rest at the pace's rate (the premise)", 0);
     }
     // A paced frame the GPU's either way (the laptop under the steady pace, the meter on): rule 1's GPU trial as uncapped -
-    // the rest kept within 3%.
+    // the rest kept within 2%.
     {
         GSim g;
         g.arrive();
@@ -1204,7 +1264,8 @@ int main() {
         GSim g;
         const GpuPlace oy{128.0, 109.0, 0.98, 0.84, 0.24, 0.70};
         g.arrive();
-        g.run(oy, gxvk_rest::kSkip + gxvk_rest::kGpuRef);
+        g.settle(oy);
+        g.run(oy, 1);
         check(g.s.resting && g.s.phase == gxvk_rest::kGpuRest, "no trial", 0);
         g.run(oy, gxvk_rest::kSkip);
         for (int k = 0; k < gxvk_rest::kPhase; ++k) {
@@ -1224,7 +1285,8 @@ int main() {
             GSim g;
             const GpuPlace lap{120.0, 120.0, 0.97, 0.97, 0.30, 0.60};
             g.arrive();
-            g.run(lap, gxvk_rest::kSkip + gxvk_rest::kGpuRef + 2 * kPhaseWindows);
+            g.settle(lap);
+            g.run(lap, 1 + 2 * kPhaseWindows);
             check(g.s.resting && g.s.event == gxvk_rest::kEvGpuKept, "no rest kept", 0);
             const GpuPlace heavy{120.0, 110.0, 0.97, 0.85, 0.30, held};
             for (int k = 0; k < 5; ++k) check(g.one(heavy) == kStay && g.s.resting, "woken before six windows", k);

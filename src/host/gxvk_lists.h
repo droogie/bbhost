@@ -155,7 +155,7 @@ inline bool times() { return g_times; }
 // it commits nothing and the command processor draws every GX-native draw in
 // order, as with the pool off (the constant buffers' homes on as before). It
 // rests while a frame cap holds the frame, while the frame is the GPU's (with
-// no cap holding it, where a trial finds resting costs the frame under 3%:
+// no cap holding it, where a trial finds resting costs the frame under 2%:
 // BBHOST_GXVK_REST_RULE, 0 v0.2.38's rule), and wherever resting costs the
 // frame nothing - measured at the place by an experiment now and then (the
 // other state for 5.5 s and back, its frame rate against the windows on either
