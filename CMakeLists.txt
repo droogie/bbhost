@@ -1527,6 +1527,14 @@ if(UNIX)
   target_compile_definitions(host_lists_test PRIVATE HOST_LISTS_MUTANTS)
   target_link_libraries(host_lists_test PRIVATE pthread)
   add_test(NAME host_lists_test COMMAND host_lists_test)
+  # What the command processor is handed for each range: its program, nothing, or none - and none runs - with mutants
+  # (tests/cp_handover_test.cpp).
+  add_executable(cp_handover_test tests/cp_handover_test.cpp src/host/host_lists.cpp src/core/portable.cpp)
+  target_include_directories(cp_handover_test PRIVATE src include)
+  target_compile_options(cp_handover_test PRIVATE -fno-stack-protector)
+  target_compile_definitions(cp_handover_test PRIVATE CP_HANDOVER_MUTANTS)
+  target_link_libraries(cp_handover_test PRIVATE pthread)
+  add_test(NAME cp_handover_test COMMAND cp_handover_test)
   # The decomp's install report in parts a log line holds (tests/decomp_lines_test.cpp).
   add_executable(decomp_lines_test tests/decomp_lines_test.cpp)
   target_include_directories(decomp_lines_test PRIVATE src)

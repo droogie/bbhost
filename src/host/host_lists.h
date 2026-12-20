@@ -11,8 +11,9 @@
 // and register packets nothing reads are not in it.
 //
 // The handoff: a range goes to the command processor as the packets its list
-// holds, instead of all its bytes (hand_over); a range no list covers is
-// walked, counted by reason.
+// holds, instead of all its bytes (hand_over), which it runs as a program
+// (host/cp_handover.h); a range no list covers has none, and is counted by
+// reason and not run.
 //
 // The recording side is leaf-safe (decomp leaves call it on the game's
 // threads, with the game's FS): no locks, no allocation, no host
@@ -84,47 +85,28 @@ const char* refusal_name(int why);
 
 // The handoff, on the submitting thread: the range as
 // the packets its list holds, each copied whole from its header, in order,
-// into `out` - what the command processor walks in place of the range, or
-// runs packet by packet (BBHOST_CP_PROGRAMS, with `packets`: each one's place
-// in `out`). False, counted by reason (`*why`), when the range is to be walked
-// as before: no list, a list that filled up, a packet past the range's end,
-// or (the proof, BBHOST_HOST_LISTS_PROVE=1, a check: every header of the range
-// read and matched against the list) a packet the list does not account for.
+// into `out` - what the command processor runs packet by packet in place of
+// the range (with `packets`: each one's place in `out`). False, counted by
+// reason (`*why`), when the range has no list, a list that filled up, a packet
+// past the range's end, or (the proof, BBHOST_HOST_LISTS_PROVE=1, a check:
+// every header of the range read and matched against the list) a packet the
+// list does not account for.
 bool hand_over(std::uint64_t va, std::size_t bytes, const Taken& taken, std::vector<std::uint8_t>* out,
                std::vector<Packet>* packets = nullptr, int* why = nullptr);
 // The same copy, not counted (an indirect buffer's, taken by the command
 // processor as it meets the call): -1, or why not.
 int copy_listed(std::uint64_t va, std::size_t bytes, const Taken& taken, std::vector<std::uint8_t>* out, std::vector<Packet>* packets);
 
-// BBHOST_CP_PROGRAMS (`env`, null when unset): what the command processor
-// does with a range handed over as its list's packets. 1: runs them as a
-// program - each packet once, in order, through the walk's handlers, with no
-// walk of the copy's bytes; an indirect buffer's callee taken from its own
-// list where the call is met; a range with no list that holds nothing but
-// NOPs of no token handed over as nothing; and a constant-engine buffer that
-// does nothing outside the constant engine dropped (ce_inert). 0: the walk of
-// the copies, as before. 2: the walk, compared with the programs packet for
-// packet (and the indirect buffers', the NOP-only ranges' and the dropped
-// constant-engine buffers' with what their walks do); nothing skipped.
-// Unset, empty or anything else is 1, the default.
-constexpr int cp_programs_from_env(const char* env) {
-    if (!env || !env[0]) return 1;
-    return env[0] == '0' ? 0 : env[0] == '2' ? 2 : 1;
-}
-// Read before any of the game's code runs.
-extern const int g_cp_programs;
-
-// A range with no list (BBHOST_CP_PROGRAMS): whether its `dwords` hold
-// nothing the command processor acts on, read as its walk reads them - NOPs
-// of no token (none with a token's three dwords, none past the end), type-2
-// and zero dwords - and so can be handed over as nothing.
+// A range with no list: whether its `dwords` hold nothing the command
+// processor acts on, read as a walk reads them - NOPs of no token (none with a
+// token's three dwords, none past the end), type-2 and zero dwords - and so
+// can be handed over as nothing.
 bool nop_only(const std::uint32_t* p, std::size_t dwords);
 // A constant-engine buffer's `dwords`, read as the command processor steps
 // them: whether all it holds are writes into constant RAM, loads into it, the
 // engines' counters and waits, and NOPs of no token - nothing that reaches
 // memory (a constant-RAM dump), calls another buffer or does anything else.
-// Dropped then (BBHOST_CP_PROGRAMS=1): what it writes into constant RAM is
-// read by no dump.
+// Dropped then: what it writes into constant RAM is read by no dump.
 bool ce_inert(const std::uint32_t* p, std::size_t dwords);
 // The packets ce_inert lets by.
 bool ce_inert_packet(std::uint32_t op, const std::uint32_t* body, std::size_t n);

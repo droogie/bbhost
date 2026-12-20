@@ -45,8 +45,9 @@ their writers set. A dispatch the hooks did not take would still run from its
 packet and the register file (`BBHOST_GX_NATIVE_DISPATCH=0` runs them all that
 way), and the exit report counts those by reason.
 
-**The command processor.** bbhost still walks the game's command buffers,
-and mostly to take the tokens in their order. What else it does is the
+**The command processor.** bbhost no longer walks the game's command
+buffers: it runs the packets it acts on in them, handed over as their host
+lists hold them (below), mostly to take the tokens in their order. What else it does is the
 completions the game waits on - the labels GX's block pools, its command arena,
 Map and its queries' results, YEBIS's flush counter and Scaleform's fences are
 written with, which it records on the GPU's timeline - and a few waits and
@@ -68,23 +69,25 @@ transfer clear when something reads the image first.
 the tokens, labels and waits, which our versions of Gnm's packet writers write -
 is recorded as it is written, a list per chunk of command buffer, so that a
 submitted range reaches the command processor as its list's packets instead
-of all its bytes; a range no list covers is walked, counted by reason.
+of all its bytes.
 
-**Programs.** With `BBHOST_CP_PROGRAMS=1` the command processor no longer
-walks what it is handed: a range handed over as its list's packets runs as a
-program, each packet once and in order through the walk's own handlers, with
+**Programs.** A range handed over as its list's packets runs as a program,
+each packet once and in order through the command processor's handlers, with
 no header read - as a GX list's spans do (`BBHOST_GXVK_LIST_TOKEN`); an
 indirect buffer's callee is taken from its own list where the call is met; a
 range with no list that holds only NOPs of no token (Scaleform's once-a-frame
 marker, alone in its buffer) is handed over as nothing; and a constant-engine
 buffer that does nothing outside the constant engine (the game's: NOPs and a
-constant-RAM write no dump reads) is dropped - after one that does more, none
-is. Anything else is walked as before, counted by reason. The exit report's
-`cp programs` line counts the walk itself - ranges, callees, constant-engine
-packets stepped - and what ran in its place. `=1` is the default; `=0` walks
-the copies as before; `=2` walks them and compares each walk with its program
-packet for packet, the callees' and the NOP-only ranges' too, and watches the
-constant-engine buffers it would drop as they are stepped.
+constant-RAM write no dump reads) is dropped. What has no program - a range
+with no list and more than NOPs in it, a list that filled up, a packet past
+its range's end, memory not mapped; a callee the same; a constant-engine
+buffer that does more; a constant-RAM dump in the draw engine's stream - is
+counted by kind and why, the first of each kind is logged with its first
+dwords, and none of it runs: nothing else is left to run it. The exit
+report's `cp programs` line counts what ran and what did not; on every device
+in the v0.2.40 gate's runs the second was none (32 million ranges on an RTX
+4070, 15 million on a laptop's RTX 3070 Ti and Radeon 680M, 12 million on a
+Steam Deck).
 
 **Labels.** A submission carries its labels, and a thread of the host's,
 `bb-labels`, writes them into guest memory in the order the command processor

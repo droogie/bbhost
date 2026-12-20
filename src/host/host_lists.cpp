@@ -15,7 +15,7 @@
 #include <string>
 
 // tests/host_lists_test.cpp builds this file with mutants: small wrong turns
-// in the command processor's programs (BBHOST_CP_PROGRAMS) it switches on one
+// in the command processor's programs it switches on one
 // at a time and must catch.
 #ifdef HOST_LISTS_MUTANTS
 extern int g_host_lists_mutant;
@@ -25,8 +25,6 @@ extern int g_host_lists_mutant;
 #endif
 
 namespace host_lists {
-
-const int g_cp_programs = cp_programs_from_env(std::getenv("BBHOST_CP_PROGRAMS"));
 
 namespace {
 

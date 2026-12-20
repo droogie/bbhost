@@ -78,8 +78,6 @@ bool hle_kernel_write_watch(std::uint64_t va, std::size_t len, WriteWatch& w);  
 // The same over the range's GPU alias, when it has one (writes through it do
 // not touch the CPU view's pages): the alias address, or 0.
 std::uint64_t hle_kernel_write_watch_alias(std::uint64_t va, std::size_t len, WriteWatch& w);
-// Perform the CPU-visible writes of a PM4 stream (fences, labels, WRITE_DATA, DMA).
-void hle_gnm_execute(const void* cb, std::size_t bytes);
 // Queue command buffers for the command-processor thread; `done` runs after they execute.
 // queue_id 0 = graphics ring; compute rings use their sceGnmMapComputeQueue id.
 // `ce_cbs` are the constant-engine buffers (the CCBs) paired with `cbs` by

@@ -13,6 +13,7 @@
 #include "host/held_memory.h"
 #include "host/perf_meter.h"
 #include "hle/modules.h"
+#include "host/cp_handover.h"
 #include "host/host_lists.h"
 #include "host/gxvk_list_token.h"
 #include "host/host_completions.h"
@@ -186,7 +187,6 @@ const long g_test_wait_mask = [] {
 }();
 std::atomic<long> g_test_wait_seen{0};
 std::atomic<std::uint64_t> g_wait_pending{0};  // waits satisfied by a recorded GPU write
-std::atomic<std::uint64_t> g_resyncs{0};       // PM4 walk re-locks
 
 // The CP's own memory writes after a wait it passed on a recorded label.
 // WAIT_REG_MEM need not block for a label the GPU has yet to write: the GPU
@@ -284,15 +284,14 @@ struct CountCheck {
 thread_local CountCheck t_count_check;
 std::atomic<std::uint64_t> g_cc_gpu{0}, g_cc_cpu{0}, g_cc_lost{0}, g_cc_same{0}, g_cc_differ{0}, g_cc_no_packet{0};
 void cp_count_copy(std::uint64_t dst, std::uint64_t src);
-// Where the top-level buffer being walked came from (for the
-// wait log): the range the game submitted, when the walk reads a copy of it -
-// a snapshot at the same offsets, or the packets its host list holds, copied
-// out one after another (the handoff).
-enum TopFrom : int { kTopInPlace, kTopSnapshot, kTopHandedOver };
+// Where the top-level packets being run came from (for the wait log): the
+// range the game submitted, whose host list's packets were copied out one
+// after another at the submission (the handoff) - a range's program's, or a
+// GX list's span's.
+enum TopFrom : int { kTopInPlace, kTopHandedOver };
 thread_local int t_top_from_kind = kTopInPlace;
 thread_local std::uint64_t t_top_from_lo = 0, t_top_from_bytes = 0;
-// An indirect buffer's callee run from its list's packets (BBHOST_CP_PROGRAMS), copied out at the call: the range
-// the game wrote (0: none - a callee walked is read in place).
+// An indirect buffer's callee run from its list's packets, copied out at the call: the range the game wrote.
 thread_local std::uint64_t t_ib_from_lo = 0, t_ib_from_bytes = 0;
 
 // A WAIT_REG_MEM the command processor gives up on, logged where it sits:
@@ -332,33 +331,25 @@ void log_wait_context(const std::uint32_t* b, std::size_t n, int depth, std::uin
     if (hle_kernel_va_mapped(va, 32)) {
         host_log("  mem+00: %08x %08x %08x %08x %08x %08x %08x %08x", p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
     }
-    // Where the packet came from in the game's memory. An indirect buffer
-    // (depth > 0) walked and a range walked in place are read there; a
-    // top-level range walked or run as a copy came from the range the game
-    // submitted - at the same offsets for a snapshot, and for a handoff
-    // (host_lists) somewhere in it: looked for by its header, function,
-    // address and reference, then without the reference - and so did an
-    // indirect buffer run from its list's packets, from the callee.
+    // Where the packet came from in the game's memory: the range the game
+    // submitted, or the indirect buffer's callee, whose host list's packets
+    // were copied out - somewhere in it, looked for by its header, function,
+    // address and reference, then without the reference.
     if (!inside) return;
     std::uint64_t glo = t_cb_lo, ghi = t_cb_hi, gat = at;
-    const char* from = "the game's memory, walked in place";
+    const char* from = "the game's memory";
     if ((depth == 0 && t_top_from_kind != kTopInPlace) || (depth > 0 && t_ib_from_lo)) {
         glo = depth == 0 ? t_top_from_lo : t_ib_from_lo;
         ghi = glo + (depth == 0 ? t_top_from_bytes : t_ib_from_bytes);
-        if (depth == 0 && t_top_from_kind == kTopSnapshot) {
-            from = "a copy of the submitted range taken at the submission";
-            gat = glo + (at - t_cb_lo);
-        } else {
-            from = depth == 0 ? "the submitted range's host-list packets, copied out at the submission"
-                              : "the indirect buffer's host-list packets, copied out at its call";
-            gat = 0;
-            const std::uint32_t want[5] = {b[-1], b[0], b[1], b[2], b[3]};
-            const std::uint64_t scan_hi = std::min(ghi, glo + (std::uint64_t{4} << 20));
-            if (scan_hi >= glo + 28 && hle_kernel_va_mapped(glo, scan_hi - glo)) {
-                for (std::size_t words = 5; words >= 4 && !gat; --words) {
-                    for (std::uint64_t q = glo; q + 28 <= scan_hi && !gat; q += 4) {
-                        if (std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(q)), want, words * 4) == 0) gat = q;
-                    }
+        from = depth == 0 ? "the submitted range's host-list packets, copied out at the submission"
+                          : "the indirect buffer's host-list packets, copied out at its call";
+        gat = 0;
+        const std::uint32_t want[5] = {b[-1], b[0], b[1], b[2], b[3]};
+        const std::uint64_t scan_hi = std::min(ghi, glo + (std::uint64_t{4} << 20));
+        if (scan_hi >= glo + 28 && hle_kernel_va_mapped(glo, scan_hi - glo)) {
+            for (std::size_t words = 5; words >= 4 && !gat; --words) {
+                for (std::uint64_t q = glo; q + 28 <= scan_hi && !gat; q += 4) {
+                    if (std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(q)), want, words * 4) == 0) gat = q;
                 }
             }
         }
@@ -1244,101 +1235,46 @@ void write_sel(std::uint64_t va, unsigned data_sel, std::uint32_t lo, std::uint3
     }
 }
 
-void execute(const std::uint32_t* cb, std::size_t dwords, int depth);
 void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int depth);
 
-// BBHOST_CP_PROGRAMS (host/host_lists.h) for the job the command processor is in, as its submission built it: 0 for
-// one walked as before (the programs off).
-thread_local int t_job_programs = 0;
-
-// What the command processor still walks, counted where it happens - a range at the top (execute at depth 0), an
-// indirect buffer's callee (deeper), a constant-engine packet stepped (ce_step) - and the programs run in the walk's
-// place, by what each was and why a range or callee was walked instead: with BBHOST_CP_PROGRAMS=1 the proof that
-// nothing is walked. With =2 the compare's findings.
+// What the command processor runs in place of a walk of the game's command buffers (host/cp_handover.h): every range
+// handed over as its list's packets runs as a program, each packet once and in order through execute_packet; a
+// NOP-only range or one of no dword as nothing; an indirect buffer's callee taken from its own list where the call is
+// met; a constant-engine buffer that does nothing outside constant RAM dropped. What has no program - a range, a
+// callee, a constant-engine buffer that does more, a packet whose work needs what the command processor no longer
+// keeps - is counted by kind and why, the first of each kind logged with its first dwords, and not run (g_not_run).
+// The exit report's cp programs line counts both.
 namespace cp_programs {
-// Why a range or a callee has no program: host_lists::Refusal's reasons (no list read as one with more than NOPs of
-// no token), or memory not mapped.
-constexpr int kWhyUnmapped = host_lists::kRefusals, kWhys = host_lists::kRefusals + 1;
-const char* why_name(int why) {
-    return why == host_lists::kRefNoList ? "no list, and more than NOPs of no token" : why == kWhyUnmapped ? "not mapped" : host_lists::refusal_name(why);
-}
-enum Differ : int { kDfExtra, kDfPacket, kDfMissing, kDfConstantEngine, kDfKinds };
-const char* const kDfName[kDfKinds] = {"a packet acted on that the program does not hold", "a packet other than the program's",
-                                       "the program's packets left at the walk's end",
-                                       "a packet a dropped constant-engine buffer would not have done"};
 struct Counts {
-    std::atomic<std::uint64_t> walked_ranges{0}, walked_calls{0}, ce_stepped{0};
-    std::atomic<std::uint64_t> ranges{0}, items{0}, nops{0}, empty{0}, range_why[kWhys] = {};
-    std::atomic<std::uint64_t> calls{0}, call_items{0}, call_nops{0}, call_why[kWhys] = {};
-    std::atomic<std::uint64_t> ce_dropped{0}, ce_kept{0}, ce_kept_after{0}, de_dumps{0};
-    std::atomic<std::uint64_t> agree_ranges{0}, agree_items{0}, agree_nops{0}, agree_calls{0}, agree_call_items{0}, ce_watched{0};
-    std::atomic<std::uint64_t> differ[2][kDfKinds] = {};
+    std::atomic<std::uint64_t> ranges{0}, items{0}, nops{0}, empty{0};
+    std::atomic<std::uint64_t> calls{0}, call_items{0}, call_nops{0};
+    std::atomic<std::uint64_t> ce_dropped{0};
 };
 Counts g;
-std::atomic<int> g_said_walk{0}, g_said_call{0}, g_said_differ{0};
-// Once a constant-engine buffer is kept (it does more than write its constant RAM), or a constant-RAM dump is met in
-// the draw engine's stream, every later buffer is kept: what lands in constant RAM is then there for each later dump.
-std::atomic<bool> g_ce_keep_all{false};
-
-// The compare (=2): the program the walk at each depth is checked against - its packets from `at` to `end` (a NOP-only
-// range's: none) - and whether the constant-engine buffer stepped now is one its submission found inert.
-struct Expect {
-    const list_token::RunItem* begin = nullptr;
-    const list_token::RunItem* at = nullptr;
-    const list_token::RunItem* end = nullptr;
-    bool on = false, nops = false;
-};
-thread_local Expect t_expect[5];
-thread_local bool t_ce_watch = false;
-
-void differ(int depth, Differ why, std::uint32_t op) {
-    g.differ[depth ? 1 : 0][why].fetch_add(1, std::memory_order_relaxed);
-    if (g_said_differ.fetch_add(1, std::memory_order_relaxed) >= 16) return;
-    const Expect& e = t_expect[depth];
-    host_log("cp programs (compare): %s: %s (packet %lld of %lld, opcode 0x%02x), flip %llu",
-             why == kDfConstantEngine ? "a constant-engine buffer" : depth ? "an indirect buffer's callee" : "a range", kDfName[why],
-             static_cast<long long>(e.at - e.begin), static_cast<long long>(e.end - e.begin), op,
-             static_cast<unsigned long long>(hle_video_flip_count()));
-}
-void expect_begin(int depth, const list_token::RunItem* at, const list_token::RunItem* end, bool nops) {
-    t_expect[depth] = {at, at, end, true, nops};
-}
-// A packet the walk meets (`p`: its header, then `n` dwords of body): one it acts on is the program's next, whole.
-void expect_packet(int depth, const std::uint32_t* p, std::uint32_t op, std::size_t n) {
-    Expect& e = t_expect[depth];
-    if (!host_lists::acted_on(op, p + 1, n)) return;
-    if (e.at == e.end || e.at->n != n + 1 || std::memcmp(e.at->packet, p, 4 * (n + 1)) != 0) {
-        differ(depth, e.at == e.end ? kDfExtra : kDfPacket, op);
-        e.on = false;
-        return;
-    }
-    ++e.at;
-}
-void expect_end(int depth) {
-    Expect& e = t_expect[depth];
-    if (e.on && e.at != e.end) {
-        differ(depth, kDfMissing, 0);
-    } else if (e.on && depth) {
-        g.agree_calls.fetch_add(1, std::memory_order_relaxed);
-        g.agree_call_items.fetch_add(static_cast<std::uint64_t>(e.end - e.begin), std::memory_order_relaxed);
-    } else if (e.on && e.nops) {
-        g.agree_nops.fetch_add(1, std::memory_order_relaxed);
-    } else if (e.on) {
-        g.agree_ranges.fetch_add(1, std::memory_order_relaxed);
-        g.agree_items.fetch_add(static_cast<std::uint64_t>(e.end - e.begin), std::memory_order_relaxed);
-    }
-    e = {};
-}
+cp_handover::NotRun g_not_run;
 }  // namespace cp_programs
 
-// An indirect buffer's callee as its list's packets (BBHOST_CP_PROGRAMS), taken where the call is met: their copy and
-// the program over it - what its walk is compared with (=2); none when it has no list and holds only NOPs of no token.
-struct Call {
-    std::vector<std::uint8_t> copy;
-    std::vector<list_token::RunItem> items;
-    bool compare = false, nops = false;
-};
-bool call_program(std::uint64_t va, std::size_t dw, int depth, Call* call);
+// The first dwords at `p` (mapped), for a log line.
+std::string first_dwords(const void* p, std::size_t bytes, std::size_t most) {
+    std::string out;
+    const auto* w = static_cast<const std::uint32_t*>(p);
+    char b[12];
+    for (std::size_t k = 0; k < bytes / 4 && k < most; ++k) {
+        std::snprintf(b, sizeof(b), " %08x", w[k]);
+        out += b;
+    }
+    return out;
+}
+
+// A packet a program carries whose work needs what the command processor no longer keeps: counted, the first one
+// logged with its first dwords, not run.
+void not_run_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, const char* what) {
+    if (!cp_programs::g_not_run.packet(op)) return;
+    host_log("cp programs: a packet not run - %s (opcode 0x%02x, %zu dwords, flip %llu):%s; each one counted on the exit line", what, op, n + 1,
+             static_cast<unsigned long long>(hle_video_flip_count()), first_dwords(b - 1, (n + 1) * 4, 8).c_str());
+}
+
+void call_program(std::uint64_t va, std::size_t dw, int depth);
 
 // The constant engine is a second command stream (the CCB) that runs ahead of
 // the draw engine: it fills a ring of constant buffers and dumps them into
@@ -1421,11 +1357,6 @@ bool ce_step() {
         }
         f.cb += 1 + n;
         f.left -= 1 + n;
-        cp_programs::g.ce_stepped.fetch_add(1, std::memory_order_relaxed);
-        if (cp_programs::t_ce_watch && !host_lists::ce_inert_packet(op, b, n)) {
-            cp_programs::differ(0, cp_programs::kDfConstantEngine, op);
-            cp_programs::t_ce_watch = false;
-        }
         if (op == kIndirectBufferConst || op == kIndirectBuffer) {
             if (n >= 3) {
                 const std::uint64_t va = gpu_va(b[0], b[1]);
@@ -2262,6 +2193,11 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
         }
         case kDumpConstRam: {
             // [0] byte offset, [1] dwords, [2] addr_lo, [3] addr_hi
+            if (!t_in_ce) {
+                // In the draw engine's stream, where no constant engine has filled constant RAM for it.
+                not_run_packet(op, b, n, "a constant-RAM dump in the draw engine's stream");
+                break;
+            }
             if (n < 4) break;
             const std::uint32_t off = b[0] & 0xffff;
             const std::size_t bytes = static_cast<std::size_t>(b[1] & 0x7fff) * 4;
@@ -2455,18 +2391,23 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     host_log("gnm exec: IB lo=0x%08x hi=0x%08x size=0x%08x", b[0], n > 1 ? b[1] : 0u, n > 2 ? b[2] : 0u);
                 }
             }
-            if (n >= 3 && depth < 4) {
+            if (n >= 3) {
+                // The callee's packets from its list, taken here, run as a program (host/cp_handover.h); one with none
+                // is counted and not run.
                 const std::uint64_t va = gpu_va(b[0], b[1]);
                 const std::size_t dw = b[2] & 0xfffffu;
-                if (hle_kernel_va_mapped(va, dw * 4)) {
-                    // BBHOST_CP_PROGRAMS: the callee's packets from its list, taken here - run in place of its walk
-                    // (=1), or what its walk is compared with (=2).
-                    Call call;
-                    if (t_job_programs && call_program(va, dw, depth, &call)) break;
-                    if (call.compare) cp_programs::expect_begin(depth + 1, call.items.data(), call.items.data() + call.items.size(), call.nops);
-                    execute(reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(va)), dw, depth + 1);
-                    if (call.compare) cp_programs::expect_end(depth + 1);
+                if (!dw) break;
+                const int why = depth >= 4 ? cp_handover::kTooDeep : !hle_kernel_va_mapped(va, dw * 4) ? cp_handover::kUnmapped : -1;
+                if (why >= 0) {
+                    if (cp_programs::g_not_run.callee(why)) {
+                        host_log("cp programs: an indirect buffer's callee not run - %s (0x%llx, %zu dwords, at depth %d, flip %llu); "
+                                 "each one counted on the exit line",
+                                 cp_handover::why_name(why), static_cast<unsigned long long>(va), dw, depth + 1,
+                                 static_cast<unsigned long long>(hle_video_flip_count()));
+                    }
+                    break;
                 }
+                call_program(va, dw, depth);
             }
             break;
         case kWaitRegMem: {
@@ -2972,46 +2913,9 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
     }
 }
 
-// Is `op` a PM4 opcode this hardware defines? Used to re-lock the walk after a
-// desync, so one unreadable dword does not cost us the rest of the buffer.
-bool plausible_op(std::uint32_t op) {
-    switch (op) {
-        case 0x10: case 0x11: case 0x12: case 0x13: case 0x15: case 0x16: case 0x1e: case 0x20:
-        case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x28:
-        case 0x2a: case 0x2d: case 0x2f: case 0x33: case 0x34: case 0x35: case 0x37: case 0x3c:
-        case 0x3f: case 0x40: case 0x42: case 0x43: case 0x46: case 0x47: case 0x48: case 0x49:
-        case 0x50: case 0x58: case 0x60: case 0x68: case 0x69: case 0x6a: case 0x76: case 0x77:
-        case 0x78: case 0x79: case 0x80: case 0x81: case 0x83: case 0x84: case 0x85: case 0x86:
-        case 0x88:
-            return true;
-        default:
-            return false;
-    }
-}
-
-// The first offset at or after `from` where three type-3 packets chain cleanly.
-// Bloodborne's command buffers occasionally contain a dword we cannot parse;
-// dropping everything after it also drops the end-of-flush fence
-// the game waits on, which deadlocks it, so re-lock instead.
-std::size_t resync_from(const std::uint32_t* cb, std::size_t dwords, std::size_t from) {
-    for (std::size_t i = from; i < dwords; ++i) {
-        std::size_t j = i;
-        int good = 0;
-        while (good < 3 && j < dwords) {
-            const std::uint32_t h = cb[j];
-            if ((h >> 30) != 3 || !plausible_op((h >> 8) & 0xff)) break;
-            const std::size_t n = ((h >> 16) & 0x3fff) + 1;
-            if (j + 1 + n > dwords) break;
-            j += 1 + n;
-            ++good;
-        }
-        if (good >= 3 || (good >= 1 && j >= dwords)) return i;
-    }
-    return dwords;
-}
-
-// BBHOST_ARENA_MONITOR=1: a buffer the CP walks for a job, in a command-arena
-// chunk that early free released after that job was submitted.
+// BBHOST_ARENA_MONITOR=1: a callee the CP runs for a job, read where the game
+// wrote it, in a command-arena chunk that early free released after that job
+// was submitted.
 void note_stale_walk(std::uint64_t va, std::uint64_t bytes, int depth) {
     std::uint64_t chunk = 0;
     if (!bytes || !hle_gx_arena_overlap(va, bytes, &chunk)) return;
@@ -3024,7 +2928,7 @@ void note_stale_walk(std::uint64_t va, std::uint64_t bytes, int depth) {
     }
     if (freed_event <= t_job_free_event) return;
     if (g_arena_stale_walks.fetch_add(1) < 16) {
-        host_log("arena: CP walks 0x%llx (%llu bytes, depth %d) in chunk 0x%llx, early-freed (event %llu) after its job was "
+        host_log("arena: CP runs 0x%llx (%llu bytes, depth %d) in chunk 0x%llx, early-freed (event %llu) after its job was "
                  "submitted (event %llu)",
                  static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes), depth, static_cast<unsigned long long>(chunk),
                  static_cast<unsigned long long>(freed_event), static_cast<unsigned long long>(t_job_free_event));
@@ -3036,7 +2940,7 @@ void note_stale_walk(std::uint64_t va, std::uint64_t bytes, int depth) {
 // a frame) each waited for the stores before them to drain.
 thread_local std::uint32_t t_op_counts[256];
 thread_local std::uint64_t t_op_touched[4];
-// A top-level walk's counts to the shared histogram (execute's end, a list program's run).
+// A top-level run's counts to the shared histogram (a range's program, a list's).
 void flush_op_counts() {
     for (int w = 0; w < 4; ++w) {
         for (std::uint64_t m = t_op_touched[w]; m; m &= m - 1) {
@@ -3045,149 +2949,6 @@ void flush_op_counts() {
             t_op_counts[op] = 0;
         }
         t_op_touched[w] = 0;
-    }
-}
-
-void execute(const std::uint32_t* cb, std::size_t dwords, int depth) {
-    struct Counts {
-        int depth;
-        std::uint64_t packets = 0, dwords = 0;
-        ~Counts() {
-            if (packets) g_exec_packets.fetch_add(packets, std::memory_order_relaxed);
-            if (dwords) g_exec_dwords.fetch_add(dwords, std::memory_order_relaxed);
-            if (depth != 0) return;
-            flush_op_counts();
-        }
-    } counts{depth};
-    (depth ? cp_programs::g.walked_calls : cp_programs::g.walked_ranges).fetch_add(1, std::memory_order_relaxed);
-    const std::uint64_t saved_lo = t_cb_lo, saved_hi = t_cb_hi;
-    t_cb_lo = reinterpret_cast<std::uintptr_t>(cb);
-    t_cb_hi = t_cb_lo + dwords * 4;
-    struct Restore {
-        std::uint64_t lo, hi;
-        ~Restore() {
-            t_cb_lo = lo;
-            t_cb_hi = hi;
-        }
-    } restore{saved_lo, saved_hi};
-    if (t_job_free_event != ~0ull) note_stale_walk(reinterpret_cast<std::uintptr_t>(cb), static_cast<std::uint64_t>(dwords) * 4, depth);
-    std::size_t i = 0;
-    std::size_t packets = 0;
-    std::size_t resyncs = 0, resync_from_i = 0, resync_to_i = 0;
-    const char* stop = "end";
-    std::uint32_t last_hdr = 0;
-    std::size_t last_i = 0;
-    while (i < dwords) {
-        const std::uint32_t hdr = cb[i];
-        const unsigned type = hdr >> 30;
-        if (type == 3 && plausible_op((hdr >> 8) & 0xff) && i + 1 + (((hdr >> 16) & 0x3fff) + 1) <= dwords) {
-            const std::uint32_t op = (hdr >> 8) & 0xff;
-            const std::size_t n = ((hdr >> 16) & 0x3fff) + 1;
-            t_cur_op = op;
-            if (list_token::t_in_span && depth == 0) list_token::cp_packet(op, cb + i + 1, n);  // stage 4b.5's compare
-            if (cp_programs::t_expect[depth].on) cp_programs::expect_packet(depth, cb + i, op, n);  // BBHOST_CP_PROGRAMS=2
-            if (!g_exec_cost) {
-                execute_packet(op, cb + i + 1, n, depth);
-            } else {
-                const auto t0 = std::chrono::steady_clock::now();
-                execute_packet(op, cb + i + 1, n, depth);
-                g_op_ns[op].fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                          std::chrono::steady_clock::now() - t0).count()),
-                                      std::memory_order_relaxed);
-            }
-            ++counts.packets;
-            ++t_op_counts[op];
-            t_op_touched[op >> 6] |= 1ull << (op & 63);
-            counts.dwords += 1 + n;
-            ++packets;
-            last_hdr = hdr;
-            last_i = i;
-            i += 1 + n;
-        } else if (type == 2) {
-            i += 1;  // type-2 NOP
-        } else {
-            // Anything else - zero fill at the tail of a submission, or one of
-            // the fence slots the engine reserves *inside* its command buffers
-            // for the CP to write - is a single dword to step over. Guessing a
-            // longer skip is worse than useless: a wrong boundary invents
-            // packets, and an invented WAIT_REG_MEM costs two seconds each time
-            // it is polled. Only count the non-zero ones; zero fill is normal.
-            if (hdr) {
-                ++resyncs;
-                resync_from_i = i;
-                resync_to_i = i + 1;
-            }
-            ++i;
-        }
-    }
-    // A walk that ends anywhere but the end of the buffer means we misparsed a
-    // packet and dropped everything after it - including the end-of-flush fence
-    // the game waits on. Always say so.
-    if (resyncs) {
-        g_resyncs.fetch_add(resyncs);
-        // The first buffers we had to re-lock, for offline analysis.
-        static std::atomic<int> dumped_resync{0};
-        const int which = dumped_resync.fetch_add(1);
-        if (which < 3) {
-            char path[64];
-            std::snprintf(path, sizeof(path), "build/rs-%d.bin", which);
-            if (FILE* f = std::fopen(path, "wb")) {
-                std::fwrite(cb, 4, dwords, f);
-                std::fclose(f);
-                host_log("gnm exec: wrote %s (%zu dwords, guest 0x%llx, first re-lock %zu -> %zu)", path, dwords,
-                         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(cb)), resync_from_i, resync_to_i);
-            }
-        }
-        static std::atomic<int> rlogs{0};
-        if ((rlogs.load(std::memory_order_relaxed) < 8 && rlogs.fetch_add(1) < 8)) {
-            host_log("gnm exec: stepped over %zu unparsable dword(s) in a %zu-dword buffer (last at %zu: 0x%08x)",
-                     resyncs, dwords, resync_from_i, cb[resync_from_i]);
-        }
-    }
-    if (stop[0] != 'e' || i < dwords) {
-        static std::atomic<int> stops{0};
-        if (stops.fetch_add(1) < 12) {
-            host_log("gnm exec: walk stopped early (%s) at dword %zu of %zu, depth %d, last op 0x%02x at %zu, next 0x%08x",
-                     stop, i, dwords, depth, (last_hdr >> 8) & 0xff, last_i, i < dwords ? cb[i] : 0u);
-            // The whole buffer, so the desync can be found offline: the packet
-            // we stop on is rarely the one we mis-sized.
-            static std::atomic<int> dumped{0};
-            const int which = dumped.fetch_add(1);
-            if (which < 3) {
-                char path[64];
-                std::snprintf(path, sizeof(path), "build/cb-%d.bin", which);
-                if (FILE* f = std::fopen(path, "wb")) {
-                    std::fwrite(cb, 4, dwords, f);
-                    std::fclose(f);
-                    host_log("gnm exec: wrote %s (%zu dwords, guest 0x%llx)", path, dwords,
-                             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(cb)));
-                }
-            }
-            const std::size_t from = last_i > 4 ? last_i - 4 : 0;
-            for (std::size_t k = from; k < dwords && k < i + 12; k += 8) {
-                host_log("    cb[%zu]: %08x %08x %08x %08x %08x %08x %08x %08x", k, cb[k], k + 1 < dwords ? cb[k + 1] : 0u,
-                         k + 2 < dwords ? cb[k + 2] : 0u, k + 3 < dwords ? cb[k + 3] : 0u, k + 4 < dwords ? cb[k + 4] : 0u,
-                         k + 5 < dwords ? cb[k + 5] : 0u, k + 6 < dwords ? cb[k + 6] : 0u, k + 7 < dwords ? cb[k + 7] : 0u);
-            }
-        }
-    }
-    if (g_trace) {
-        static std::atomic<int> dumps{0};
-        if (depth == 1 && dumps.fetch_add(1) < 3) {
-            for (std::size_t k = 0; k < dwords && k < 160; k += 8) {
-                host_log("  cb+%03zx: %08x %08x %08x %08x %08x %08x %08x %08x", k * 4, cb[k],
-                         k + 1 < dwords ? cb[k + 1] : 0, k + 2 < dwords ? cb[k + 2] : 0, k + 3 < dwords ? cb[k + 3] : 0,
-                         k + 4 < dwords ? cb[k + 4] : 0, k + 5 < dwords ? cb[k + 5] : 0, k + 6 < dwords ? cb[k + 6] : 0,
-                         k + 7 < dwords ? cb[k + 7] : 0);
-            }
-        }
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 400) {
-            host_log("gnm exec: cb=%p depth=%d dwords=%zu consumed=%zu packets=%zu stop=%s hdr0=0x%08x last=0x%08x@%zu at=0x%08x 0x%08x 0x%08x 0x%08x",
-                     static_cast<const void*>(cb), depth, dwords, i, packets, stop, dwords ? cb[0] : 0u,
-                     last_hdr, last_i, i < dwords ? cb[i] : 0u, i + 1 < dwords ? cb[i + 1] : 0u,
-                     i + 2 < dwords ? cb[i + 2] : 0u, i + 3 < dwords ? cb[i + 3] : 0u);
-        }
     }
 }
 
@@ -3239,59 +3000,41 @@ std::size_t run_items(const list_token::RunItem* it, const list_token::RunItem* 
     return packets;
 }
 
-bool call_program(std::uint64_t va, std::size_t dw, int depth, Call* call) {
+void call_program(std::uint64_t va, std::size_t dw, int depth) {
     using namespace cp_programs;
     const std::size_t bytes = dw * 4;
-    host_lists::Taken taken;
-    host_lists::take(va, bytes, &taken);
+    std::vector<std::uint8_t> copy;
     std::vector<host_lists::Packet> packets;
-    int why = host_lists::copy_listed(va, bytes, taken, &call->copy, &packets);
-    const bool nops = why == host_lists::kRefNoList && host_lists::nop_only(reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(va)), dw);
-    if (why >= 0 && !nops) {
-        g.call_why[why].fetch_add(1, std::memory_order_relaxed);
-        if (t_job_programs == 1 && g_said_call.fetch_add(1, std::memory_order_relaxed) < 8) {
-            host_log("cp programs: an indirect buffer's callee walked - %s (0x%llx, %zu dwords, at depth %d, flip %llu)", why_name(why),
-                     static_cast<unsigned long long>(va), dw, depth + 1, static_cast<unsigned long long>(hle_video_flip_count()));
+    int why = -1;
+    // (Mapped: the call's case asked before.)
+    const cp_handover::What w = cp_handover::take_program(va, bytes, [](std::uint64_t, std::size_t) { return true; }, false, &copy, &packets, &why);
+    if (w == cp_handover::kNone) {
+        if (g_not_run.callee(why)) {
+            host_log("cp programs: an indirect buffer's callee not run - %s (0x%llx, %zu dwords, at depth %d, flip %llu):%s; each one counted "
+                     "on the exit line",
+                     cp_handover::why_name(why), static_cast<unsigned long long>(va), dw, depth + 1,
+                     static_cast<unsigned long long>(hle_video_flip_count()),
+                     first_dwords(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), bytes, 16).c_str());
         }
-        return false;
+        return;
     }
-    call->nops = nops;
-    if (!nops) {
-        call->items.reserve(packets.size());
-        const auto* const base = reinterpret_cast<const std::uint32_t*>(call->copy.data());
-        for (const host_lists::Packet& p : packets) call->items.push_back({base + p.at, p.n, 0, 0, nullptr});
-    }
-    if (t_job_programs == 2) {
-        call->compare = true;
-        return false;
-    }
-    if (nops) {
+    if (w == cp_handover::kNops) {
         g.call_nops.fetch_add(1, std::memory_order_relaxed);
-        return true;
+        return;
     }
+    std::vector<list_token::RunItem> items;
+    items.reserve(packets.size());
+    const auto* const base = reinterpret_cast<const std::uint32_t*>(copy.data());
+    for (const host_lists::Packet& p : packets) items.push_back({base + p.at, p.n, 0, 0, nullptr});
     if (t_job_free_event != ~0ull) note_stale_walk(va, bytes, depth + 1);
     const std::uint64_t saved_lo = t_ib_from_lo, saved_bytes = t_ib_from_bytes;
     t_ib_from_lo = va;
     t_ib_from_bytes = bytes;
-    const std::size_t ran = run_items(call->items.data(), call->items.data() + call->items.size(), depth + 1);
+    const std::size_t ran = run_items(items.data(), items.data() + items.size(), depth + 1);
     t_ib_from_lo = saved_lo;
     t_ib_from_bytes = saved_bytes;
     g.calls.fetch_add(1, std::memory_order_relaxed);
     g.call_items.fetch_add(ran, std::memory_order_relaxed);
-    return true;
-}
-
-// `trusted` buffers are our own snapshots, which hle_kernel_va_mapped() would
-// reject: it only knows guest mappings.
-void execute_one(const void* cb, std::size_t bytes, bool trusted = false) {
-    GpuPhaseTimer timer(kPhaseExec);
-    if (!cb || bytes < 4) {
-        return;
-    }
-    if (!trusted && !hle_kernel_va_mapped(reinterpret_cast<std::uintptr_t>(cb), bytes)) {
-        return;
-    }
-    execute(static_cast<const std::uint32_t*>(cb), bytes / 4, 0);
 }
 
 // The command processor: one host thread per hardware queue (graphics ring,
@@ -3327,55 +3070,26 @@ struct JobProgram {
     }
 };
 
-// BBHOST_CP_PROGRAMS: a handed-over range as a program - its packets, the job's range_items [lo, hi) - or as nothing:
-// a range with no list holding only NOPs of no token (`nops`), or a range of no dword.
-struct RangeProgram {
-    std::uint32_t range = 0, lo = 0, hi = 0;
-    bool nops = false;
-};
-
 struct Job {
+    // Per submitted range, what the command processor has of it: its program's copy (in `handed`), a list's span packets
+    // (a JobProgram's), or (nullptr, 0) - nothing to run, or no program.
     std::vector<std::pair<const void*, std::size_t>> cbs;
-    std::vector<std::pair<const void*, std::size_t>> ce_cbs;  // constant engine, paired by index
-    // Our copy of the buffers above, so the game rewriting them before the
-    // command processor gets there cannot desync the walk.
-    std::deque<std::vector<std::uint8_t>> owned;  // deque: push_back must not move the earlier buffers
-    std::vector<std::pair<const void*, std::size_t>> guest;  // the originals, for the snapshot comparison
+    // The ranges handed over as their programs, and their copies (host/cp_handover.h): a range with no program has no
+    // entry there, and nothing of it runs.
+    cp_handover::Handed handed;
     std::function<void()> done;
     std::uint64_t free_event = 0;  // g_arena_free_event when submitted (BBHOST_ARENA_MONITOR)
     std::uint64_t seq = 0;         // its place among every submission (hle_gnm_submitted_total once it was counted)
-    // The ranges as the game submitted them, a handed-over one's too (`guest`
-    // drops those): where a copy's packets came from, for the wait log.
+    // The ranges as the game submitted them: where a program's packets came from, for the wait log.
     std::vector<std::pair<const void*, std::size_t>> origin{};
     // The command buffers' round count when the game submitted it
-    // (host_lists.h round_seq_now): the writes walking it makes carry it, so
+    // (host_lists.h round_seq_now): the writes running it makes carry it, so
     // one that lands in a buffer the game has begun again since is told apart.
     std::uint64_t round_seq = 0;
     // Stage 4b.5: the programs of the GX lists whose spans it carries, in the order of their first ranges.
     std::vector<JobProgram> programs{};
-    // BBHOST_CP_PROGRAMS (host/host_lists.h) as the submission built the job (0: walked as before): the handed-over
-    // ranges' programs in range order, their packets' items (each in its range's copy in `owned`), and for the compare
-    // (=2) which constant-engine buffers the submission found inert.
-    int cp_programs = 0;
-    std::vector<RangeProgram> ranges{};
-    std::vector<list_token::RunItem> range_items{};
-    std::vector<std::uint8_t> ce_inert{};
 };
 
-std::vector<std::pair<const void*, std::size_t>> snapshot_cbs(const std::vector<std::pair<const void*, std::size_t>>& in,
-                                                              std::deque<std::vector<std::uint8_t>>& owned) {
-    std::vector<std::pair<const void*, std::size_t>> out;
-    out.reserve(in.size());
-    for (const auto& cb : in) {
-        if (!cb.first || cb.second < 4 || !hle_kernel_va_mapped(reinterpret_cast<std::uintptr_t>(cb.first), cb.second)) {
-            out.push_back(cb);
-            continue;
-        }
-        owned.emplace_back(static_cast<const std::uint8_t*>(cb.first), static_cast<const std::uint8_t*>(cb.first) + cb.second);
-        out.emplace_back(owned.back().data(), cb.second);
-    }
-    return out;
-}
 struct Queue {
     std::mutex mu;
     std::condition_variable cv;
@@ -3556,18 +3270,9 @@ std::size_t run_list_program(const Job& job, const JobProgram& jp) {
     return v.nspans;
 }
 
-// BBHOST_CP_PROGRAMS=1: the job's range `i` run from its program `rp` in place of the walk of its copy - its packets
-// through execute_packet (run_items), with what the walk of a range does around them: the constant-engine buffer beside
-// it armed and stepped to its end, where its packets came from (the wait log), and stage 4b.5's compare of a list's
-// spans (`jp`: the program met at this range).
-void run_range_program(const Job& job, std::size_t i, const RangeProgram& rp, const JobProgram* jp) {
-    t_ce_stack.clear();
-    t_ce_count = t_de_count = 0;
-    if (i < job.ce_cbs.size() && job.ce_cbs[i].first && job.ce_cbs[i].second >= 4 &&
-        (!job.owned.empty() ||
-         hle_kernel_va_mapped(reinterpret_cast<std::uintptr_t>(job.ce_cbs[i].first), job.ce_cbs[i].second))) {
-        t_ce_stack.push_back({static_cast<const std::uint32_t*>(job.ce_cbs[i].first), job.ce_cbs[i].second / 4});
-    }
+// The job's range `i` run from its program `rp` - its packets through execute_packet (run_items), with where they came
+// from (the wait log) and stage 4b.5's compare of a list's spans (`jp`: the program met at this range).
+void run_range_program(const Job& job, std::size_t i, const cp_handover::RangeProgram& rp, const JobProgram* jp) {
     const auto& og = i < job.origin.size() ? job.origin[i] : job.cbs[i];
     t_top_from_kind = kTopHandedOver;
     t_top_from_lo = reinterpret_cast<std::uintptr_t>(og.first);
@@ -3576,13 +3281,10 @@ void run_range_program(const Job& job, std::size_t i, const RangeProgram& rp, co
     if (token_ranges) list_token::cp_range_begin(reinterpret_cast<std::uintptr_t>(og.first), og.second, jp ? jp->p : nullptr);
     {
         GpuPhaseTimer timer(kPhaseExec);
-        run_items(job.range_items.data() + rp.lo, job.range_items.data() + rp.hi, 0);
+        run_items(job.handed.items.data() + rp.lo, job.handed.items.data() + rp.hi, 0);
     }
     if (token_ranges) list_token::cp_range_end();
     t_top_from_kind = kTopInPlace;
-    while (ce_step()) {
-    }
-    t_ce_stack.clear();
 }
 
 void cp_thread(Queue* q, int id) {
@@ -3658,12 +3360,10 @@ void cp_thread(Queue* q, int id) {
         t_cp_job_seq = job.seq;
         host_gpu_set_write_tag(job.round_seq, &t_cur_op);
         for (const auto& cb : job.cbs) note_command_buffer(reinterpret_cast<std::uintptr_t>(cb.first), cb.second);
-        for (const auto& cb : job.ce_cbs) note_command_buffer(reinterpret_cast<std::uintptr_t>(cb.first), cb.second);
         std::size_t next_program = 0, next_range = 0;
-        t_job_programs = job.cp_programs;
         for (std::size_t i = 0; i < job.cbs.size(); ++i) {
-            // Stage 4b.5: a GX list's spans from here, its program the job's - run in their place (S6.1), or checked
-            // against their walk (S6.0).
+            // Stage 4b.5: a GX list's spans from here, its program the job's - run in their place (S6.1); its spans are
+            // ranges of their own with the compare (S6.0).
             JobProgram* const jp =
                 next_program < job.programs.size() && job.programs[next_program].first == i ? &job.programs[next_program++] : nullptr;
             if (jp && gxvk_lists::list_token() == 1) {
@@ -3672,78 +3372,21 @@ void cp_thread(Queue* q, int id) {
                     i += ran - 1;
                     continue;
                 }
-            }
-            // BBHOST_CP_PROGRAMS: a handed-over range's program, run in place of the walk of its copy (=1) or checked
-            // against that walk (=2).
-            while (next_range < job.ranges.size() && job.ranges[next_range].range < i) ++next_range;
-            const RangeProgram* const rp = next_range < job.ranges.size() && job.ranges[next_range].range == i ? &job.ranges[next_range] : nullptr;
-            if (rp && job.cp_programs == 1) {
-                run_range_program(job, i, *rp, jp);
+                // (Never: the submission put it at its spans.) Its spans have no program: not run.
+                for (std::uint32_t j = 0; j < jp->nspans; ++j) {
+                    if (cp_programs::g_not_run.range(cp_handover::kNotAtSpans))
+                        host_log("cp programs: a GX list's %u spans not run - its program not at its spans (queue %d, range %zu of %zu); each "
+                                 "one counted on the exit line",
+                                 jp->nspans, id, i, job.cbs.size());
+                }
+                i += jp->nspans ? jp->nspans - 1 : 0;
+                jp->reset();
                 continue;
             }
-            // Arm the constant engine for this pair, then let the draw stream
-            // pull it forward; anything the draws never waited for runs at the
-            // end so its memory writes still land.
-            t_ce_stack.clear();
-            t_ce_count = t_de_count = 0;
-            if (i < job.ce_cbs.size() && job.ce_cbs[i].first && job.ce_cbs[i].second >= 4 &&
-                (!job.owned.empty() ||
-                 hle_kernel_va_mapped(reinterpret_cast<std::uintptr_t>(job.ce_cbs[i].first), job.ce_cbs[i].second))) {
-                t_ce_stack.push_back({static_cast<const std::uint32_t*>(job.ce_cbs[i].first), job.ce_cbs[i].second / 4});
-                // BBHOST_CP_PROGRAMS=2: one its submission found inert does nothing else as it is stepped.
-                cp_programs::t_ce_watch = i < job.ce_inert.size() && job.ce_inert[i];
-                if (cp_programs::t_ce_watch) cp_programs::g.ce_watched.fetch_add(1, std::memory_order_relaxed);
-            }
-            // Where the walked bytes came from (the wait log): a copy's range,
-            // whole at the same offsets, or handed over as its list's packets
-            // (`guest` cleared for those).
-            t_top_from_kind = kTopInPlace;
-            if (i < job.origin.size() && job.origin[i].first && job.origin[i].first != job.cbs[i].first) {
-                t_top_from_kind = i < job.guest.size() && job.guest[i].first ? kTopSnapshot : kTopHandedOver;
-                t_top_from_lo = reinterpret_cast<std::uintptr_t>(job.origin[i].first);
-                t_top_from_bytes = job.origin[i].second;
-            }
-            // Stage 4b.5's compare (S6.0): a list's span, by the range the game submitted (host/gxvk_list_token.h).
-            const bool token_ranges = gxvk_lists::list_token() == 2;
-            if (token_ranges) {
-                const auto& og = i < job.origin.size() && job.origin[i].first ? job.origin[i] : job.cbs[i];
-                list_token::cp_range_begin(reinterpret_cast<std::uintptr_t>(og.first), og.second, jp ? jp->p : nullptr);
-            }
-            if (rp) cp_programs::expect_begin(0, job.range_items.data() + rp->lo, job.range_items.data() + rp->hi, rp->nops);
-            execute_one(job.cbs[i].first, job.cbs[i].second, !job.owned.empty());
-            if (rp) cp_programs::expect_end(0);
-            if (token_ranges) list_token::cp_range_end();
-            t_top_from_kind = kTopInPlace;
-            // With a snapshot, compare it against guest memory afterwards: if
-            // they differ, something rewrote the buffer while we walked it.
-            if (!job.owned.empty() && i < job.guest.size() && job.guest[i].first) {
-                const auto* live = static_cast<const std::uint32_t*>(job.guest[i].first);
-                const auto* snap = static_cast<const std::uint32_t*>(job.cbs[i].first);
-                const std::size_t dw = job.cbs[i].second / 4;
-                if (hle_kernel_va_mapped(reinterpret_cast<std::uintptr_t>(live), job.cbs[i].second)) {
-                    std::size_t diffs = 0, first = 0;
-                    for (std::size_t k = 0; k < dw; ++k) {
-                        if (live[k] != snap[k]) {
-                            if (!diffs) first = k;
-                            ++diffs;
-                        }
-                    }
-                    if (diffs) {
-                        static std::atomic<int> logs{0};
-                        if (logs.fetch_add(1) < 8) {
-                            host_log("gnm exec: %zu dword(s) of the %zu-dword buffer changed while we walked it; first at %zu (snapshot %08x, now %08x)",
-                                     diffs, dw, first, snap[first], live[first]);
-                        }
-                    }
-                }
-            }
-            while (ce_step()) {
-            }
-            t_ce_stack.clear();
-            cp_programs::t_ce_watch = false;
+            // A handed-over range's program; a range with none has no entry - counted at its submission, nothing run.
+            if (const cp_handover::RangeProgram* const rp = job.handed.at(i, next_range)) run_range_program(job, i, *rp, jp);
         }
-        t_job_programs = 0;
-        apply_arena_frees();  // the job's buffers are all walked
+        apply_arena_frees();  // the job's ranges are all run
         t_job_free_event = ~0ull;
         if (list_resolve::on()) list_resolve::split(list_resolve::kSplitSubmission);
         if (gxvk_lists::census() && id == 0) gxvk_lists::cp_submission_end();
@@ -3787,101 +3430,37 @@ void cp_thread(Queue* q, int id) {
     }
 }
 
-// BBHOST_CP_PROGRAMS, at the submission: range `k` of the job as a program over its copy (the job's last range; its
-// packets `placed` in it), or as nothing (`placed` empty: a NOP-only range, or a range of no dword).
-void add_range_program(Job& job, std::size_t k, const std::vector<host_lists::Packet>& placed, bool nops) {
-    using namespace cp_programs;
-    RangeProgram rp;
-    rp.range = static_cast<std::uint32_t>(k);
-    rp.nops = nops;
-    rp.lo = rp.hi = static_cast<std::uint32_t>(job.range_items.size());
-    if (!placed.empty()) {
-        if (job.range_items.empty()) job.range_items.reserve(256);
-        const auto* const base = static_cast<const std::uint32_t*>(job.cbs.back().first);
-        for (const host_lists::Packet& p : placed) {
-            job.range_items.push_back({base + p.at, p.n, 0, 0, nullptr});
-            if (((base[p.at] >> 8) & 0xff) == kDumpConstRam) {
-                // (a constant-RAM dump in the draw engine's stream: constant RAM kept whole from here on)
-                g.de_dumps.fetch_add(1, std::memory_order_relaxed);
-                if (!g_ce_keep_all.exchange(true))
-                    host_log("cp programs: a constant-RAM dump in the draw engine's stream - every constant-engine buffer kept from here on");
-            }
-        }
-        rp.hi = static_cast<std::uint32_t>(job.range_items.size());
-        g.ranges.fetch_add(1, std::memory_order_relaxed);
-        g.items.fetch_add(placed.size(), std::memory_order_relaxed);
-    } else {
-        (nops ? g.nops : g.empty).fetch_add(1, std::memory_order_relaxed);
-    }
-    job.ranges.push_back(rp);
+// At the submission: range `k` of `ranges` (`cb`) has no program - counted by why, the first one logged with its first
+// dwords; nothing of it runs.
+void note_no_program(int queue_id, std::size_t k, std::size_t ranges, const std::pair<const void*, std::size_t>& cb, int why) {
+    if (!cp_programs::g_not_run.range(why)) return;
+    host_log("cp programs: a range not run - %s (queue %d, range %zu of %zu, 0x%llx, %zu bytes, flip %llu):%s; each one counted on the "
+             "exit line",
+             cp_handover::why_name(why), queue_id, k, ranges, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(cb.first)),
+             cb.second, static_cast<unsigned long long>(hle_video_flip_count()),
+             why != cp_handover::kUnmapped ? first_dwords(cb.first, cb.second, 16).c_str() : " (not mapped)");
 }
 
-// The first dwords at `p` (mapped), for a log line.
-std::string first_dwords(const void* p, std::size_t bytes, std::size_t most) {
-    std::string out;
-    const auto* w = static_cast<const std::uint32_t*>(p);
-    char b[12];
-    for (std::size_t k = 0; k < bytes / 4 && k < most; ++k) {
-        std::snprintf(b, sizeof(b), " %08x", w[k]);
-        out += b;
-    }
-    return out;
-}
-
-// BBHOST_CP_PROGRAMS, at the submission: a range with no program (walked as before), counted by why.
-void note_walked(int queue_id, std::size_t k, std::size_t ranges, const std::pair<const void*, std::size_t>& cb, int why) {
+// At the submission: the constant-engine buffers beside the job's ranges (by index). One that does nothing outside
+// constant RAM (host_lists::ce_inert) is dropped; any other is counted and not run, the first one logged with its
+// first dwords. One beside no range was never run.
+void hand_over_ce(int queue_id, const std::vector<std::pair<const void*, std::size_t>>& ce_cbs, std::size_t ranges) {
     using namespace cp_programs;
-    g.range_why[why].fetch_add(1, std::memory_order_relaxed);
-    if (host_lists::g_cp_programs != 1 || g_said_walk.fetch_add(1, std::memory_order_relaxed) >= 8) return;
-    const bool mapped = hle_kernel_va_mapped(reinterpret_cast<std::uintptr_t>(cb.first), cb.second);
-    host_log("cp programs: a range walked - %s (queue %d, range %zu of %zu, 0x%llx, %zu bytes, flip %llu):%s", why_name(why), queue_id, k,
-             ranges, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(cb.first)), cb.second,
-             static_cast<unsigned long long>(hle_video_flip_count()), mapped ? first_dwords(cb.first, cb.second, 16).c_str() : " (not mapped)");
-}
-
-// BBHOST_CP_PROGRAMS, at the submission: the constant-engine buffers beside the job's ranges (by index) - one that does
-// nothing outside constant RAM (host_lists::ce_inert) dropped (=1) or watched as it is stepped (=2); any other kept as
-// before, and from the first such one on every one (g_ce_keep_all). One beside no range is never stepped.
-void hand_over_ce(Job& job, int queue_id, const std::vector<std::pair<const void*, std::size_t>>& ce_cbs, std::size_t ranges) {
-    using namespace cp_programs;
-    job.ce_cbs.reserve(ce_cbs.size());
-    if (job.cp_programs == 2) job.ce_inert.assign(ce_cbs.size(), 0);
-    for (std::size_t k = 0; k < ce_cbs.size(); ++k) {
+    for (std::size_t k = 0; k < ce_cbs.size() && k < ranges; ++k) {
         const auto& ce = ce_cbs[k];
-        const std::vector<std::pair<const void*, std::size_t>> one{ce};
-        if (!ce.first || ce.second < 4) {
-            job.ce_cbs.push_back(ce);
-            continue;
-        }
+        if (!ce.first || ce.second < 4) continue;
         const std::uint64_t va = reinterpret_cast<std::uintptr_t>(ce.first);
         const bool mapped = hle_kernel_va_mapped(va, ce.second);
-        const bool inert = mapped && host_lists::ce_inert(static_cast<const std::uint32_t*>(ce.first), ce.second / 4);
-        if (job.cp_programs == 2) {
-            job.ce_inert[k] = inert ? 1 : 0;
-            job.ce_cbs.push_back(snapshot_cbs(one, job.owned)[0]);
-            continue;
-        }
-        if (k >= ranges) {
-            job.ce_cbs.emplace_back(nullptr, 0);
-            continue;
-        }
-        if (inert && !g_ce_keep_all.load(std::memory_order_relaxed)) {
-            job.ce_cbs.emplace_back(nullptr, 0);
+        if (mapped && host_lists::ce_inert(static_cast<const std::uint32_t*>(ce.first), ce.second / 4)) {
             g.ce_dropped.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        if (inert) {
-            g.ce_kept_after.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            g.ce_kept.fetch_add(1, std::memory_order_relaxed);
-            if (!g_ce_keep_all.exchange(true)) {
-                host_log("cp programs: a constant-engine buffer kept - it does more than write its constant RAM; every one kept from here on "
-                         "(queue %d, beside range %zu, 0x%llx, %zu bytes, flip %llu):%s",
-                         queue_id, k, static_cast<unsigned long long>(va), ce.second, static_cast<unsigned long long>(hle_video_flip_count()),
-                         mapped ? first_dwords(ce.first, ce.second, 24).c_str() : " (not mapped)");
-            }
+        if (g_not_run.ce_buffer()) {
+            host_log("cp programs: a constant-engine buffer not run - it does more than write its constant RAM (queue %d, beside range %zu, "
+                     "0x%llx, %zu bytes, flip %llu):%s; each one counted on the exit line",
+                     queue_id, k, static_cast<unsigned long long>(va), ce.second, static_cast<unsigned long long>(hle_video_flip_count()),
+                     mapped ? first_dwords(ce.first, ce.second, 24).c_str() : " (not mapped)");
         }
-        job.ce_cbs.push_back(snapshot_cbs(one, job.owned)[0]);
     }
 }
 
@@ -3966,47 +3545,35 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
         q->started = true;
         std::thread(cp_thread, q, queue_id).detach();
     }
-    // The command processor reads a copy of the command buffers taken here,
-    // not the guest's: the engine puts its fences *inside* them (a slot every
-    // few dozen packets) and the CP writes those as it goes; a fence recorded
-    // before a mid-walk submit landed in the live buffer while it was still
-    // being read, and one ahead of the walk overwrote a packet header - an
-    // unparsable dword, a packet lost (an ACQUIRE_MEM's header became the
-    // fence's 1), sometimes a 200 ms wait on a label that never came, in most
-    // soaks. Copies: 0 of those in two soaks, 1 each in the live pair, the same
-    // frames; with GX drawing natively the stream is ~1-2 MB/s, so the copy
-    // costs nothing measurable.
+    // The command processor runs a copy of what it acts on in the command
+    // buffers, taken here, not the guest's bytes: the engine puts its fences
+    // *inside* them (a slot every few dozen packets) and the CP writes those
+    // as it goes; read in place, a fence recorded before a mid-walk submit
+    // landed in the live buffer while it was still being read, and one ahead
+    // of the walk overwrote a packet header - an unparsable dword, a packet
+    // lost (an ACQUIRE_MEM's header became the fence's 1), sometimes a 200 ms
+    // wait on a label that never came, in most soaks. The handoff: each range
+    // as the packets its host list holds - our tokens, the labels, the waits,
+    // the calls - copied out in order, instead of all its bytes; the data and
+    // markers between them stay behind, and each range runs as its program
+    // (host/cp_handover.h). A range with none is counted by why and not run.
     {
-        // The handoff: each range as the packets its
-        // host list holds - our tokens, the labels, the waits, the calls -
-        // copied out in order, instead of all its bytes; the data and markers
-        // between them stay behind. A range without a list it can trust
-        // (host_lists::hand_over says why) is copied whole and walked as
-        // before.
+        static std::once_flag said;
+        std::call_once(said, [] {
+            host_log("cp programs: every handed-over range runs as its packets, an indirect buffer's from its list, a NOP-only range "
+                     "as nothing, an inert constant-engine buffer dropped - nothing walked; a range, callee or constant-engine buffer "
+                     "with no program is counted and not run");
+        });
         Job job;
-        job.guest = cbs;
         job.origin = cbs;
-        // BBHOST_CP_PROGRAMS: each handed-over range also a program over its copy (host/host_lists.h).
-        job.cp_programs = host_lists::g_cp_programs;
-        const int programs = job.cp_programs;
-        if (programs) {
-            static std::once_flag said;
-            std::call_once(said, [programs] {
-                host_log("cp programs (BBHOST_CP_PROGRAMS=%d): %s", programs,
-                         programs == 1 ? "every handed-over range runs as its packets, an indirect buffer's from its list, a NOP-only "
-                                         "range as nothing, an inert constant-engine buffer dropped - no walk"
-                                       : "the walk of every range compared with its program, nothing skipped");
-            });
-        }
-        std::vector<host_lists::Packet> placed;
-        host_lists::Taken taken;
         const int token_mode = gxvk_lists::list_token();
+        const auto mapped = [](std::uint64_t va, std::size_t bytes) { return hle_kernel_va_mapped(va, bytes); };
         for (std::size_t k = 0; k < cbs.size(); ++k) {
             const auto& cb = cbs[k];
             // Stage 4b.5: an executed GX list's spans from here (gxvk_lists::list_executed published them): its program,
             // the pool's or built here from the very host lists the hand-over takes (host/gxvk_list_token.h). With the
             // run (=1) the program's packets are its ranges' hand-over; with the compare (=2) the ranges are handed over
-            // as well, for the walk to check the program against.
+            // as well, for the run of their programs to check the list's program against.
             gxvk_lists::ExecSpans e;
             if (token_mode && cb.first && cb.second >= 4 && gxvk_lists::exec_spans_take(reinterpret_cast<std::uintptr_t>(cb.first), cb.second, &e)) {
                 int why = e.n > gxvk_lists::kExecSpans ? list_token::kSmMoreSpans : k + e.n > cbs.size() ? list_token::kSmRanges : -1;
@@ -4025,52 +3592,27 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
                             std::size_t bytes = 0;
                             const std::uint32_t* const packets = list_token::span_packets(prog, j, &bytes);
                             job.cbs.emplace_back(packets, bytes);
-                            job.guest[k + j].first = nullptr;  // handed over: the program's packets
                         }
                         k += e.n - 1;
                         continue;
                     }
                 }
             }
-            bool nops = false;  // (=2: a NOP-only range, walked and checked to act on nothing)
-            if (cb.first && cb.second >= 4) {
-                const std::uint64_t va = reinterpret_cast<std::uintptr_t>(cb.first);
-                std::vector<std::uint8_t> packets;
-                host_lists::take(va, cb.second, &taken);
-                int why = -1;
-                if (host_lists::hand_over(va, cb.second, taken, &packets, programs ? &placed : nullptr, &why)) {
-                    job.owned.push_back(std::move(packets));
-                    job.cbs.emplace_back(job.owned.back().data(), job.owned.back().size());
-                    job.guest[k].first = nullptr;  // not the game's bytes: nothing to compare after the walk
-                    if (programs) add_range_program(job, k, placed, false);
-                    continue;
-                }
-                if (programs) {
-                    // A range with no list holding nothing but NOPs of no token: handed over as nothing (=1).
-                    const bool mapped = hle_kernel_va_mapped(va, cb.second);
-                    nops = mapped && why == host_lists::kRefNoList && host_lists::nop_only(static_cast<const std::uint32_t*>(cb.first), cb.second / 4);
-                    if (!nops) note_walked(queue_id, k, cbs.size(), cb, mapped ? why : cp_programs::kWhyUnmapped);
-                    if (nops && programs == 1) {
-                        job.cbs.emplace_back(nullptr, 0);
-                        job.guest[k].first = nullptr;
-                        add_range_program(job, k, {}, true);
-                        continue;
-                    }
-                }
-            } else if (programs == 1) {
-                job.cbs.push_back(cb);  // (no dword: nothing to run)
-                add_range_program(job, k, {}, false);
-                continue;
+            std::pair<const void*, std::size_t> kept{nullptr, 0};
+            int why = -1;
+            const cp_handover::What w = job.handed.add(k, reinterpret_cast<std::uintptr_t>(cb.first), cb.second, mapped, &kept, &why);
+            job.cbs.push_back(kept);
+            if (w == cp_handover::kNone) {
+                note_no_program(queue_id, k, cbs.size(), cb, why);
+            } else if (w == cp_handover::kProgram) {
+                const cp_handover::RangeProgram& rp = job.handed.ranges.back();
+                cp_programs::g.ranges.fetch_add(1, std::memory_order_relaxed);
+                cp_programs::g.items.fetch_add(rp.hi - rp.lo, std::memory_order_relaxed);
+            } else {
+                (job.handed.ranges.back().nops ? cp_programs::g.nops : cp_programs::g.empty).fetch_add(1, std::memory_order_relaxed);
             }
-            const std::vector<std::pair<const void*, std::size_t>> one{cb};
-            job.cbs.push_back(snapshot_cbs(one, job.owned)[0]);
-            if (nops) add_range_program(job, k, {}, true);
         }
-        if (programs) {
-            hand_over_ce(job, queue_id, ce_cbs, cbs.size());
-        } else {
-            job.ce_cbs = snapshot_cbs(ce_cbs, job.owned);
-        }
+        hand_over_ce(queue_id, ce_cbs, cbs.size());
         job.done = std::move(done);
         q->jobs.push_back(std::move(job));
     }
@@ -4517,8 +4059,6 @@ GUEST_ABI int hle_gx_arena_acquire(std::uint64_t* allocator, std::uint64_t* out)
     return status;
 }
 
-void hle_gnm_execute(const void* cb, std::size_t bytes) { execute_one(cb, bytes); }
-
 // Async-signal-unsafe on purpose: only called from the crash handler.
 void hle_gnm_dump_recent_writes(std::uint64_t near_va, unsigned count) {
     const std::uint64_t total = g_rec_next.load();
@@ -4695,37 +4235,14 @@ void hle_gnm_cp_report() {
     {
         using namespace cp_programs;
         using ull = unsigned long long;
-        const auto whys = [](const std::atomic<std::uint64_t>* v) {
-            std::string out;
-            for (int k = 0; k < kWhys; ++k)
-                if (const std::uint64_t n = v[k].load()) out += std::string(out.empty() ? " " : "; ") + why_name(k) + " " + std::to_string(n);
-            return out.empty() ? std::string(" none") : out;
-        };
-        host_log("cp programs (BBHOST_CP_PROGRAMS=%d): the walk - ranges %llu, indirect buffers' callees %llu, constant-engine packets "
-                 "stepped %llu; ranges as programs %llu (%llu packets), as nothing: NOP-only %llu, of no dword %llu; ranges with none:%s; "
-                 "callees from their lists %llu (%llu packets), NOP-only %llu; callees with none:%s; constant-engine buffers dropped %llu, "
-                 "kept %llu (more than constant RAM), kept after one %llu; constant-RAM dumps in the draw engine's stream %llu",
-                 host_lists::g_cp_programs, static_cast<ull>(g.walked_ranges.load()), static_cast<ull>(g.walked_calls.load()),
-                 static_cast<ull>(g.ce_stepped.load()), static_cast<ull>(g.ranges.load()), static_cast<ull>(g.items.load()),
-                 static_cast<ull>(g.nops.load()), static_cast<ull>(g.empty.load()), whys(g.range_why).c_str(), static_cast<ull>(g.calls.load()),
-                 static_cast<ull>(g.call_items.load()), static_cast<ull>(g.call_nops.load()), whys(g.call_why).c_str(),
-                 static_cast<ull>(g.ce_dropped.load()), static_cast<ull>(g.ce_kept.load()), static_cast<ull>(g.ce_kept_after.load()),
-                 static_cast<ull>(g.de_dumps.load()));
-        if (host_lists::g_cp_programs == 2) {
-            const auto differs = [](const std::atomic<std::uint64_t>* v) {
-                std::string out;
-                for (int k = 0; k < kDfKinds; ++k)
-                    if (const std::uint64_t n = v[k].load()) out += std::string(out.empty() ? " " : "; ") + kDfName[k] + " " + std::to_string(n);
-                return out.empty() ? std::string(" none") : out;
-            };
-            host_log("cp programs (compare): ranges agreeing %llu (%llu packets), NOP-only ranges acting on nothing %llu, callees agreeing %llu "
-                     "(%llu packets), inert constant-engine buffers watched %llu; differing - ranges:%s; callees:%s",
-                     static_cast<ull>(g.agree_ranges.load()), static_cast<ull>(g.agree_items.load()), static_cast<ull>(g.agree_nops.load()),
-                     static_cast<ull>(g.agree_calls.load()), static_cast<ull>(g.agree_call_items.load()), static_cast<ull>(g.ce_watched.load()),
-                     differs(g.differ[0]).c_str(), differs(g.differ[1]).c_str());
-        }
+        // Nothing is walked: what ran, and what had no program and did not run (each must be none).
+        host_log("cp programs: ranges as programs %llu (%llu packets), as nothing: NOP-only %llu, of no dword %llu; callees from their "
+                 "lists %llu (%llu packets), NOP-only %llu; constant-engine buffers dropped %llu; not run (no program) - %s",
+                 static_cast<ull>(g.ranges.load()), static_cast<ull>(g.items.load()), static_cast<ull>(g.nops.load()),
+                 static_cast<ull>(g.empty.load()), static_cast<ull>(g.calls.load()), static_cast<ull>(g.call_items.load()),
+                 static_cast<ull>(g.call_nops.load()), static_cast<ull>(g.ce_dropped.load()), g_not_run.line().c_str());
     }
-    host_log("cp: what written-over packets cost the walk: waits no value could pass %llu (not waited for), tokens without their magic "
+    host_log("cp: what written-over packets cost: waits no value could pass %llu (not waited for), tokens without their magic "
              "%llu (skipped)",
              static_cast<unsigned long long>(g_wait_impossible.load()), static_cast<unsigned long long>(g_tokens_lost.load()));
     if (g_cc_gpu.load() || g_cc_cpu.load() || g_cc_lost.load() || g_cc_same.load() || g_cc_differ.load() || g_cc_no_packet.load()) {

@@ -5,7 +5,7 @@
 // written again from an earlier place, handed out by the arena, filled past
 // its list's room, ranges outside any chunk, packets nothing reads, and many
 // threads making and filling lists at once. Then the command processor's
-// programs (BBHOST_CP_PROGRAMS): each handed-over range's packets placed in
+// programs: each handed-over range's packets placed in
 // its copy, checked against a walk of the copy and of the range; an indirect
 // buffer's callee taken from its list where the call is met, uncounted; the
 // ranges with no list that hold only NOPs of no token; the constant-engine
@@ -86,7 +86,7 @@ struct Buffer {
 std::vector<std::uint32_t> entries(const Taken& t) { return t.entries; }
 std::uint32_t e(std::uint32_t dw, std::uint32_t op) { return (dw << 8) | op; }
 
-// ---- BBHOST_CP_PROGRAMS ----
+// ---- The command processor's programs ----
 
 // A walk of `dwords` as the command processor's (gnm_exec.cpp execute): a type-3 header with its count when the
 // packet fits, any other dword alone; the packets met (where, in dwords, and how long, the header among them), only
@@ -128,10 +128,6 @@ constexpr std::uint32_t hdr3(std::uint32_t op, std::size_t len) { return 0xc0000
 
 int check_programs() {
     const int failed_before = g_failed;
-    // BBHOST_CP_PROGRAMS: 0 (the walk) unless 1 (programs) or 2 (the compare).
-    CHECK(cp_programs_from_env(nullptr) == 1 && cp_programs_from_env("") == 1 && cp_programs_from_env("0") == 0);
-    CHECK(cp_programs_from_env("1") == 1 && cp_programs_from_env("2") == 2 && cp_programs_from_env("on") == 1);
-
     // A range handed over as a program: each listed packet placed in the copy, whole, in order - the first at the
     // copy's start, each after the one before, the last ending at the copy's end; the walks agree. Split in two
     // ranges, each its own packets from its own start. A range ending inside a packet is refused.
@@ -680,7 +676,7 @@ int main() {
         CHECK(regions_at == 1);
     }
 
-    // BBHOST_CP_PROGRAMS, then its mutants.
+    // The programs, then their mutants.
     if (check_programs()) std::printf("host_lists: the command processor's programs: %d failures\n", g_failed);
     static const char* const kMistake[] = {"",
                                            "a packet's dwords one short in its program",
