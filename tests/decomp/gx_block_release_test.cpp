@@ -16,7 +16,10 @@
 // - Mode 2 (compare): the token and then the game's very label after it, the
 //   room asked for both at once.
 // And the entries the decomp list places them at hold the instructions written
-// against. Then each mutant must be caught. Skips without the 1.09 eboot.
+// against. And in every mode ours stores the node's state before it pushes the
+// node: the moment it is on its list - where another thread's walk may take it -
+// its state is already the release's (the game's pushes first). Then each
+// mutant must be caught. Skips without the 1.09 eboot.
 #include "decomp/gx/block_release.cpp"
 
 #include "eboot_kit.h"
@@ -26,6 +29,7 @@
 #include <vector>
 
 int g_release_mutant = 0;
+void (*g_release_seam)(std::uint64_t pool, std::uint64_t list, std::uint64_t node) = nullptr;
 
 namespace {
 
@@ -150,12 +154,25 @@ void run_case(int f, int mode, int t) {
     g_game = g_mem;
     const std::vector<RefillCall> game_calls = g_calls;
 
-    // Ours, on the same memory.
+    // Ours, on the same memory - and the node's state the moment it is on its
+    // list, where another thread's walk may read it: the release's, never what
+    // its holder had there (random here).
     g_mem = g_saved;
     g_calls.clear();
     decomp_gx::g_release_mode = static_cast<u8>(mode);
+    static u64 s_seen_state, s_seen_node;
+    static int s_seen;
+    s_seen = 0;
+    g_release_seam = [](std::uint64_t, std::uint64_t, std::uint64_t at) {
+        s_seen_state = load<u64>(at);
+        s_seen_node = at;
+        ++s_seen;
+    };
     const u64 ours_ret = call(f, false, n, shared);
+    g_release_seam = nullptr;
     decomp_gx::g_release_mode = 0;
+    if (s_seen != 1 || s_seen_node != n || s_seen_state != (shared ? (shared | 1) : load<u64>(n)))
+        fail(f, mode, t, "the node on its list before its state was the release's");
 
     // The lists and the nodes: as the game's, whatever the mode.
     if (std::memcmp(g_mem.pool, g_game.pool, sizeof g_mem.pool) != 0) fail(f, mode, t, "the pool's lists");
@@ -245,9 +262,10 @@ int main(int argc, char** argv) {
                                            "the token's node, its high dword off by a bit",
                                            "the label written in mode 1 or 2",
                                            "the released state 4 at once",
-                                           "the release with no shared label returning 0"};
+                                           "the release with no shared label returning 0",
+                                           "the push before the state's store, the game's order"};
     int missed = 0;
-    for (int m = 1; m <= 5; ++m) {
+    for (int m = 1; m <= 6; ++m) {
         g_release_mutant = m;
         g_quiet = true;
         const int bad = check_all(cases / 10 + 50);

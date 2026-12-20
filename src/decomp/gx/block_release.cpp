@@ -38,7 +38,8 @@
 //
 // Each is the game's function otherwise: the same push (a node's +0x28 set to
 // the head read, then the head swapped from it to the node, again from a fresh
-// read until the swap takes), the same state, the same return value (0x2aaa5a0
+// read until the swap takes), the same state - stored before the push, where
+// the game's four store it after (list_node below) - the same return value (0x2aaa5a0
 // and 0x2aaa620 the packet's address - the token's, or the label's in =2 - or
 // the refill's result when it gave no room; 0x2aaa6a0 and 0x2aaa780 the node,
 // or the shared label). tests/decomp/gx_block_release_test.cpp runs the game's
@@ -68,8 +69,13 @@ using namespace decomp;
 #ifdef DECOMP_GX_BLOCK_RELEASE_MUTANTS
 extern int g_release_mutant;
 #define MUTANT(n) (g_release_mutant == (n))
+// The test's look at the node the moment it is on the list (another thread's
+// walk may take the list from then on).
+extern void (*g_release_seam)(std::uint64_t pool, std::uint64_t list, std::uint64_t node);
+#define RELEASE_SEAM(pool, list, node) (g_release_seam ? g_release_seam(pool, list, node) : void())
 #else
 #define MUTANT(n) false
+#define RELEASE_SEAM(pool, list, node) ((void)0)
 #endif
 
 std::uint8_t decomp_gx::g_release_mode = 0;
@@ -93,6 +99,23 @@ __attribute__((always_inline)) inline void push(u64 pool, u64 list, u64 node) {
         store<u64>(node + 0x28, MUTANT(1) ? 0 : seen);
         if (__atomic_compare_exchange_n(head, &seen, node, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
     }
+}
+
+// The node onto the pool's list at `list` with `state`: the state stored
+// first, then the push. From the push on, any thread's walk (0x2aaa860) may
+// take the list and read the node's state - so the state it finds is always
+// the release's, never what its holder kept there: the draw tables' bytes
+// used (0x2aaddc0), which a block holding a single 4-byte table reads as 4 -
+// done to the walk, which would free the block under the release and leave
+// the release's 2 in a node of the free list. The game's own four push first
+// and store after (MUTANT(6)); until the push the node is its holder's, on no
+// list, and a 2 there reads to the pool's merges as a block in use, as the
+// holder's own state does.
+__attribute__((always_inline)) inline void list_node(u64 pool, u64 list, u64 node, u64 state) {
+    if (!MUTANT(6)) store<u64>(node, state);
+    push(pool, list, node);
+    RELEASE_SEAM(pool, list, node);
+    if (MUTANT(6)) store<u64>(node, state);
 }
 
 // What the four write for the node, through the command buffer `cb`; what
@@ -125,8 +148,7 @@ __attribute__((always_inline)) inline u64 write_release(u64 cb, u64 node) {
 
 // 0x2aaa5a0 / 0x2aaa620: the node onto `list`, its state 2, its release written.
 __attribute__((always_inline)) inline u64 release(u64 pool, u64 cb_ref, u64 node, u64 list) {
-    push(pool, list, node);
-    store<u64>(node, MUTANT(4) ? 4 : 2);
+    list_node(pool, list, node, MUTANT(4) ? 4 : 2);
     return write_release(load<u64>(cb_ref), node);
 }
 
@@ -134,13 +156,11 @@ __attribute__((always_inline)) inline u64 release(u64 pool, u64 cb_ref, u64 node
 // label's address | 1 for its state and nothing written; else as above onto `list`.
 __attribute__((always_inline)) inline u64 release_or_share(u64 pool, u64 cb_ref, u64 node, u64 shared, u64 list, u64 shared_list) {
     if (shared) {
-        push(pool, shared_list, node);
-        store<u64>(node, shared | 1);
+        list_node(pool, shared_list, node, shared | 1);
         g_shared.fetch_add(1, std::memory_order_relaxed);
         return shared;
     }
-    push(pool, list, node);
-    store<u64>(node, 2);
+    list_node(pool, list, node, 2);
     write_release(load<u64>(cb_ref), node);
     return MUTANT(5) ? shared : node;
 }
