@@ -171,6 +171,19 @@
 //    whenever a duty decides by it (meter_why below: the pool's, the run
 //    commit's, or the recorder's rest, host/recorder_rest.h), whatever Tooling
 //    says, and BBHOST_GPU_BUSY=0 still turns it off (the duty then as just said).
+//  - Evenness (rule 1, kEven): a rest an experiment's frame rate allows goes on
+//    only where its frames come as evenly as working's - each window carries its
+//    frames' count and longest 16 (Window::top_ms), a phase merges them (Tops)
+//    into its 99th-percentile frame. A probe, an ask and a GPU trial (with
+//    BBHOST_GXVK_REST_GPU=1) compare their resting phase's with their working
+//    one's: kEven and kEvenMs longer, the pool works. Windows without frames
+//    (frames 0), BBHOST_GXVK_REST_EVEN=0 (State::even < 0) and rule 0: the frame
+//    rate alone. A rest at a cap is the cap's rule's alone (kEven's note).
+//  - GPU-bound rests (rule 1, State::gpu_rests, BBHOST_GXVK_REST_GPU=1): off by
+//    default - where the GPU is the limit and no cap holds the frame the pool
+//    works: no trial, no probe while GPU-bound, and a rest the GPU takes over
+//    ends (kEvGpuNoRest). The trial's 4-s phases could not tell its rests' frames
+//    from working's on a laptop (the work after its rest as uneven as the rest).
 //  - The steady pace (engine/steady_pace.h) holds a frame a cap does not: a
 //    pace a little under what the frames manage, its wait its own (the caller
 //    passes none). Since v0.2.40 (rule 1) its rate is no cap either: a frame it
@@ -217,10 +230,48 @@ constexpr std::uint64_t kProbeFirstNs = 10'000'000'000ull, kProbeMostNs = 240'00
 // the place's: the pool working at Central Yharnam at 2560x1600 (an RTX 4070) ran 135.9, 140.4, 142.1, 142.9 fps in the
 // 5 s bins after its arrival's trial, resting a flat 138.5 - a trial in those seconds compares the arrival, not the place.
 constexpr std::uint64_t kGpuFirstNs = kProbeFirstNs;
+// Frame-time evenness: a rest an experiment's frame rate allows goes on only where its frames come as evenly as
+// working's - its phase's 99th-percentile frame time (Tops) no more than kEven longer than working's, or kEvenMs (a fast
+// frame's 99th percentile moves more than kEven on a few frames). Resting, the command processor draws every draw in order,
+// and its long draws land on the frame as the pool's do not: on an RTX 3070 Ti Laptop GPU uncapped at 1080p the GPU-bound
+// rests held the frame rate (+0.3..+0.8%) with the 99th percentile at 13.2 / 11.6 / 13.9 ms against 11.6 / 10.7 / 11.5 with
+// the pool always working (Old Yharnam, Central Yharnam, the Nightmare of Mensis). The frame time is the main loop's
+// (gxvk_lists_pool.cpp frame_paced): at a cap the limiter evens it - at Central Yharnam at a 120 cap on an RTX 4070 the
+// windows read 8.3 ms resting while the game's flips' 99th percentile was 11.6 against 9.2 working - so a rest at a cap is
+// the cap's rule's alone. BBHOST_GXVK_REST_EVEN=0: not judged (the frame rate alone); =P[,MS]: kEven P%, kEvenMs MS.
+constexpr int kTopFrames = 16;       // a window's longest frames kept (Window::top_ms): a phase's 99th percentile exact to 1,600 frames
+constexpr double kEven = 0.06;
+constexpr double kEvenMs = 0.4;
 
 // Why the rest under way began (the lines and the counts say it). kWhyProbe: an experiment's rest (a probe's, or an
 // ask's second); kWhyJudged: a rest an experiment decided.
 enum Why : int { kWhyNone, kWhyCap, kWhyGpu, kWhyProbe, kWhyJudged, kWhyNear, kWhys };
+
+// Frames over some windows: how many, and the longest kTopFrames of them (ms, longest first; 0 past `frames`).
+struct Tops {
+    int frames = 0;
+    float ms[kTopFrames] = {};
+    // A window's frames (its Window::top_ms and frame count) - the merge keeps the longest kTopFrames of both.
+    void add(const float* top, int n) {
+        if (n <= 0) return;
+        float merged[kTopFrames];
+        int i = 0, j = 0;
+        const int in = frames < kTopFrames ? frames : kTopFrames, jn = n < kTopFrames ? n : kTopFrames;
+        for (int k = 0; k < kTopFrames; ++k) {
+            if (i < in && (j >= jn || ms[i] >= top[j])) merged[k] = ms[i++];
+            else if (j < jn) merged[k] = top[j++];
+            else merged[k] = 0.0f;
+        }
+        for (int k = 0; k < kTopFrames; ++k) ms[k] = merged[k];
+        frames += n;
+    }
+    // The 99th-percentile frame time (ms): the ceil(frames / 100)-th longest - -1 with no frames, or more than are kept.
+    double p99() const {
+        if (frames <= 0) return -1;
+        const int k = (frames + 99) / 100;
+        return k <= kTopFrames ? ms[k - 1] : -1;
+    }
+};
 
 // The experiment under way, by its phase: a probe (from working: rest, then work again), an ask (from a rest an
 // experiment decided: work, then rest again), or a GPU trial (rule 1: a GPU-bound rest with no cap holding the frame -
@@ -250,6 +301,7 @@ enum Event : int {
     kEvGpuWorks,  // a GPU trial decided: resting 2% or more slower than working - the pool works
     kEvGpuHeavier, // a rest a GPU trial kept: the frame 5% slower than it found it, the game held back 20% - the pool works
     kEvGpuAsk,     // a rest a GPU trial kept, the GPU under 90%: the next experiment's time - the pool works, a trial anew
+    kEvGpuNoRest,  // rule 1 without GPU-bound rests (the default): a rest with no cap holding the frame met a GPU-bound frame - the pool works
 };
 
 struct State {
@@ -308,6 +360,20 @@ struct State {
     int gpu_settle = kSkip;  // rule 1: working windows still to come before GPU-bound ones count toward a trial (after a switch;
                              // after a loading screen kGpuFirstNs keeps the place's first seconds out)
     double gpu_found = 0;    // rule 1: a rest its trial kept - the frame rate the trial found resting (0: none)
+    // Frame-time evenness (kEven): an experiment's counted windows' frames (the phase under way), its resting phase's
+    // and its working phase's; the last verdict's 99th percentiles (ms, -1: not measured) and whether it found the rest
+    // uneven (for the lines). even < 0: evenness not judged.
+    Tops cur_tops, rest_tops, work_tops;
+    double rest_p99 = -1, work_p99 = -1;
+    bool uneven = false;
+    double even = kEven, even_ms = kEvenMs;
+    // Rule 1: GPU-bound rests with no cap holding the frame - the GPU trial, a probe begun while GPU-bound, an
+    // experiment's rest the GPU took over. Off by default (BBHOST_GXVK_REST_GPU=1: on): where the GPU is the limit the
+    // pool works, its frames the most even - on an RTX 3070 Ti Laptop GPU uncapped at 1080p the trials kept rests that held
+    // the frame rate with the 99th percentile 0.8-2.4 ms longer than the pool working (11.6 / 10.7 / 11.5 ms at Old
+    // Yharnam, Central Yharnam, the Nightmare of Mensis), and their 4-s phases could not tell (the work after a rest as
+    // uneven as the rest). At a cap the cap's rule as ever.
+    bool gpu_rests = false;
 };
 
 // A window: the limiter's wait, the command processor's busy time, the main
@@ -322,6 +388,10 @@ struct Window {
     // The steady pace held the frame (engine/steady_pace.h: a cap the frames did not reach, replaced by a pace a little
     // under what they manage) - `cap_fps` is then the pace's own rate. Rule 1: no cap holds such a frame (below).
     bool paced = false;
+    // Its frames and the longest kTopFrames of them (ms, longest first; 0 past `frames`): the phases' evenness (Tops).
+    // frames 0: not measured - the frame rate alone decides.
+    int frames = 0;
+    float top_ms[kTopFrames] = {};
 };
 
 enum Step { kStay, kRest, kWake };
@@ -397,6 +467,7 @@ inline void phase(State& s, Phase p) {
     s.phase = p;
     s.skip = kSkip;
     s.cur_n = 0;
+    s.cur_tops = Tops{};
 }
 inline void no_experiment(State& s) {
     s.phase = kNoPhase;
@@ -482,8 +553,19 @@ inline bool count(State& s, const Window& w) {
     if (s.cur_n < kPhase) {
         s.cur_held[s.cur_n] = w.held;
         s.cur[s.cur_n++] = w.fps;
+        s.cur_tops.add(w.top_ms, w.frames);
     }
     return s.cur_n == kPhase;
+}
+// Whether a rest's frames come as evenly as working's: its 99th-percentile frame no more than s.even longer than
+// working's, or s.even_ms (kEven). Not known on either side (no frames measured, or more than kTopFrames' worth), or
+// rule 0 (v0.2.38's, by the frame rate alone): even. The verdict's percentiles are kept for the lines.
+inline bool even(State& s, const Tops& rest, const Tops& work) {
+    s.rest_p99 = rest.p99();
+    s.work_p99 = work.p99();
+    s.uneven = s.rule && s.even >= 0 && s.rest_p99 > 0 && s.work_p99 > 0 && s.rest_p99 > s.work_p99 * (1.0 + s.even) &&
+               s.rest_p99 > s.work_p99 + s.even_ms;
+    return !s.uneven;
 }
 // Whether resting at `rest` fps against working at `work` costs nothing (an unknown frame rate: not shown to) - or
 // resting held the game back under kQuiet (`held`, -1: not known) and the frame is less than kClear slower: the pool
@@ -573,8 +655,10 @@ inline Step step(State& s, const Window& in, std::uint64_t now) {
             s.after = median(s.cur, s.cur_n);
             const double work_fps = (s.before + s.after) / 2;
             const double rested = s.middle;
+            // ... and only where its frames came as evenly as the work's after it (kEven).
+            const bool frames_even = even(s, s.rest_tops, s.cur_tops);
             judged(s, now);
-            if (rested >= work_fps * (1.0 - kGpuSame)) {
+            if (rested >= work_fps * (1.0 - kGpuSame) && frames_even) {
                 s.event = kEvGpuKept;
                 const Step r = rest(s, kWhyGpu, now);
                 s.gpu_ref = work_fps;
@@ -602,7 +686,7 @@ inline Step step(State& s, const Window& in, std::uint64_t now) {
             s.event = kEvGpuRest;
             return rest(s, kWhyGpu, now);
         }
-        if (s.rule && !limited && s.gpu_work_n >= kGpuRef && now >= s.gpu_allowed_at) {
+        if (s.rule && s.gpu_rests && !limited && s.gpu_work_n >= kGpuRef && now >= s.gpu_allowed_at) {
             const double before = median(s.gpu_work, s.gpu_work_n);
             no_experiment(s);
             s.event = kEvGpuRest;
@@ -632,7 +716,7 @@ inline Step step(State& s, const Window& in, std::uint64_t now) {
             if (!count(s, w)) return kStay;
             s.after = median(s.cur, s.cur_n);
             const double work_fps = s.before > 0 ? (s.before + s.after) / 2 : s.after;
-            if (rest_free(s.middle, work_fps, s.rest_held)) {
+            if (rest_free(s.middle, work_fps, s.rest_held) && even(s, s.rest_tops, s.cur_tops)) {
                 s.rest_ref = s.middle;
                 judged(s, now);
                 s.event = kEvRests;
@@ -654,6 +738,7 @@ inline Step step(State& s, const Window& in, std::uint64_t now) {
                 return kStay;
             }
             s.middle = median(s.cur, s.cur_n);
+            s.work_tops = s.cur_tops;
             phase(s, kAskRest);
             s.event = kEvAskBack;
             return rest(s, kWhyProbe, now);
@@ -662,6 +747,7 @@ inline Step step(State& s, const Window& in, std::uint64_t now) {
         own_window(s, w);
         if (!s.next_at) s.next_at = now + s.interval_ns;
         if (now < s.next_at || s.own_n < kPhase) return kStay;
+        if (s.rule && !s.gpu_rests && gpu_bound) return kStay;  // (no probe while the frame is the GPU's: the pool works there)
         // A probe: the pool's last windows, then a rest.
         s.before = median(s.own, s.own_n);
         s.middle = s.after = 0;
@@ -721,12 +807,20 @@ inline Step step(State& s, const Window& in, std::uint64_t now) {
             s.middle = median(s.cur, s.cur_n);
             s.after = 0;
             if (s.middle <= s.before * (1.0 - kClear)) return gpu_cost(s, now, s.middle, s.before);
+            s.rest_tops = s.cur_tops;
             phase(s, kGpuWork);
             s.event = kEvGpuBack;
             return work(s);
         }
     }
     if (gpu_bound) {
+        if (s.rule && !s.gpu_rests && !limited && s.why != kWhyCap && s.why != kWhyNear) {
+            // Rule 1 without GPU-bound rests: the frame is the GPU's and no cap holds it - the pool works.
+            no_experiment(s);
+            s.next_at = now + s.interval_ns;
+            s.event = kEvGpuNoRest;
+            return work(s);
+        }
         if (s.phase != kNoPhase || s.why == kWhyJudged || s.why == kWhyProbe) {  // the frame is the GPU's now, whatever an experiment says
             no_experiment(s);
             s.why = kWhyGpu;
@@ -784,6 +878,7 @@ inline Step step(State& s, const Window& in, std::uint64_t now) {
         }
         s.middle = median(s.cur, s.cur_n);
         s.rest_held = median(s.cur_held, s.cur_n);
+        s.rest_tops = s.cur_tops;
         phase(s, kProbeWork);
         s.event = kEvProbeBack;
         return work(s);
@@ -794,7 +889,7 @@ inline Step step(State& s, const Window& in, std::uint64_t now) {
         const double rest_fps = s.before > 0 ? (s.before + s.after) / 2 : s.after;
         const double after_held = median(s.cur_held, s.cur_n);
         if (s.rest_held < after_held) s.rest_held = after_held;  // (the higher of the two resting sides)
-        if (rest_free(rest_fps, s.middle, s.rest_held)) {
+        if (rest_free(rest_fps, s.middle, s.rest_held) && even(s, s.cur_tops, s.work_tops)) {
             s.rest_ref = rest_fps;
             s.why = kWhyJudged;
             judged(s, now);

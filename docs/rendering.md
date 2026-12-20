@@ -1273,6 +1273,28 @@ that met the real one went on through the world - the pace followed the resting
 frames down, so the frame was never far under its rate - and on an RTX 3070 Ti
 Laptop GPU with V-Sync off two runs of three rested the pool for every second
 in the world.
+Where the GPU is the limit and no cap holds the frame the pool works: no GPU
+trial, no probe while the frame is the GPU's, and a rest the GPU takes over
+ends (`BBHOST_GXVK_REST_GPU=1`: the trial decides, as above). Resting, the
+command processor draws every draw in order, and its long draws land on the
+frame where the pool's do not: on an RTX 3070 Ti Laptop GPU uncapped at 1080p
+the trial's GPU-bound rests held the frame rate (within 1%) with the
+99th-percentile frame at 13.2 / 11.6 / 13.9 ms against 11.6 / 10.7 / 11.5 with
+the pool always working (Old Yharnam, Central Yharnam, the Nightmare of
+Mensis), and its 4-s phases could not tell - the work after a trial's rest
+came as unevenly as the rest (their 99th percentiles within 3% at Old Yharnam,
+where the runs' differed 14%). Elsewhere a rest an experiment's frame rate
+allows goes on only where its frames come as evenly as working's: a probe and
+an ask compare their resting phase's 99th-percentile frame with their working
+phase's (each window carries its frames' count and longest 16), and resting
+more than 6% and more than 0.4 ms longer, the pool works. The frame time is the
+main loop's, which a cap's limiter evens - at Central Yharnam at a 120 cap on
+an RTX 4070 the windows read 8.3 ms resting while the game's flips' 99th
+percentile was 11.6 against 9.2 working - so a rest at a cap is the cap's
+rule's alone. Rule 0 judges no evenness and rests GPU-bound as v0.2.38 did.
+`BBHOST_GXVK_REST_EVEN=0`: the frame rate alone; `=P,MS`: other tolerances.
+The duty's windows in the log (`BBHOST_GXVK_LISTS_REST_LOG=1`) carry their own
+99th percentile, and the verdicts both phases'.
 `BBHOST_GXVK_REST_RULE=0` keeps v0.2.38's rule; `=2` runs the trial with
 v0.2.38's rule stepped beside it on the same windows, the places where the two
 would part logged and counted in the duty's report. Whether resting costs the

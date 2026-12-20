@@ -60,6 +60,18 @@ gxvk_rest::Window openf(double held, double fps, double gpu = 0.5) {
     w.fps = fps;
     return w;
 }
+// A frame time from the windows' floats against the case's (to 0.01 ms).
+bool near(double a, double b) { return a > b - 0.01 && a < b + 0.01; }
+// The window's frames (half a second at its frame rate, or 120 frames, as frame_paced closes them): two of them
+// `spike_ms` long, the rest at the frame rate's - a phase of eight such windows has its 99th-percentile frame at spike_ms
+// (16 of ~480-960 frames).
+gxvk_rest::Window framed(gxvk_rest::Window w, double spike_ms) {
+    const int half = static_cast<int>(w.fps / 2 + 0.5);
+    w.frames = half < 120 ? half : 120;
+    const float base = static_cast<float>(1000.0 / w.fps);
+    for (int k = 0; k < gxvk_rest::kTopFrames; ++k) w.top_ms[k] = k < w.frames ? (k < 2 ? static_cast<float>(spike_ms) : base) : 0.0f;
+    return w;
+}
 
 // A place, uncapped: its frame rate working and resting, the game held back in each, and the switch's windows (the
 // first two after the pool's state changed) at `switch_fps`.
@@ -71,6 +83,7 @@ struct Place {
 struct Sim {
     gxvk_rest::State s;
     std::uint64_t t = 100 * kSec;
+    Sim() { s.gpu_rests = true; }  // (the GPU-bound rests' blocks; the default without them is tested on its own)
     bool was = false;
     int since = 0, changes = 0, rested = 0, windows = 0;
     // One window at place p in the state the pool is in (the switch's kSkip windows at p.switch_fps).
@@ -102,6 +115,7 @@ struct GpuPlace {
 struct GSim {
     gxvk_rest::State s;
     std::uint64_t t = 100 * kSec;
+    GSim() { s.gpu_rests = true; }  // (rule 1's GPU trial: BBHOST_GXVK_REST_GPU=1; the default without it is tested on its own)
     int changes = 0, rested = 0, windows = 0;
     // One window at place p in the state the pool is in, the frame `drift` off the place's (a place growing heavier
     // or lighter).
@@ -1452,6 +1466,171 @@ int main() {
                       jitter ? "woken GPU-bound (88-97%) under the 60 cap" : "woken GPU-bound (95%) under the 60 cap", k);
             }
         }
+    }
+    // Rule 1's default (no GPU-bound rests: BBHOST_GXVK_REST_GPU unset): where the GPU is the limit and no cap holds the
+    // frame, the pool works - no trial, no probe while GPU-bound (the laptop at Old Yharnam: 117 fps either way, the GPU
+    // 97% busy). An experiment's rest the GPU takes over (a probe begun with the GPU at 85%) wakes; at a cap the cap's rule
+    // rests as ever; rule 0 rests GPU-bound as v0.2.38 did.
+    {
+        State d;  // (gpu_rests false: the default)
+        std::uint64_t tt = 100 * kSec;
+        int rested = 0;
+        for (int k = 0; k < 240; ++k) {
+            step(d, openf(d.resting ? 0.6 : 0.2, 117.0, 0.97), tt += kWin);
+            rested += d.resting;
+        }
+        check(rested == 0 && d.phase == gxvk_rest::kNoPhase, "a rest GPU-bound with no cap (the default)", rested);
+        // ... the GPU at 85% until a probe rests (resting free), then GPU-bound: the probe's rest wakes, the pool works on.
+        State p;
+        tt = 100 * kSec;
+        for (int k = 0; k < 200 && !p.resting; ++k) step(p, openf(0.3, 117.0, 0.85), tt += kWin);
+        check(p.resting && p.phase == gxvk_rest::kProbeRest, "no probe with the GPU at 85%", 1);
+        step(p, openf(0.3, 117.0, 0.97), tt += kWin);
+        check(step(p, openf(0.3, 117.0, 0.97), tt += kWin) == kWake && !p.resting && p.event == gxvk_rest::kEvGpuNoRest &&
+                  p.next_at == tt + p.interval_ns,
+              "a probe's rest the GPU took over not woken (the default)", 2);
+        rested = 0;
+        for (int k = 0; k < 240; ++k) {
+            step(p, openf(p.resting ? 0.6 : 0.2, 117.0, 0.97), tt += kWin);
+            rested += p.resting;
+        }
+        check(rested == 0, "a rest after the GPU took the probe's over", rested);
+        // ... a cap holding the GPU-bound frame (the limiter waiting 30% at 60): the cap's rule rests the pool.
+        State c;
+        tt = 100 * kSec;
+        for (int k = 0; k < 6 && !c.resting; ++k) step(c, win(0.30, 60.0f, 0.5, 0.0, 0.95), tt += kWin);
+        check(c.resting, "no rest at the cap GPU-bound (the default)", 3);
+        // ... rule 0: GPU-bound, a rest at once.
+        State z;
+        z.rule = 0;
+        tt = 100 * kSec;
+        step(z, openf(0.2, 117.0, 0.97), tt += kWin);
+        check(step(z, openf(0.2, 117.0, 0.97), tt += kWin) == kRest && z.why == gxvk_rest::kWhyGpu, "rule 0 not resting GPU-bound", 4);
+    }
+    // Frame-time evenness (kEven). The longest frames of windows merged (Tops): the 99th percentile is the
+    // ceil(frames / 100)-th longest of them all.
+    {
+        gxvk_rest::Tops t;
+        check(t.p99() < 0, "a 99th percentile with no frames", 0);
+        float a[gxvk_rest::kTopFrames] = {9.0f, 8.0f, 7.0f, 1.0f}, b[gxvk_rest::kTopFrames] = {8.5f, 6.0f, 2.0f};
+        t.add(a, 4);
+        t.add(b, 3);
+        check(t.frames == 7 && t.ms[0] == 9.0f && t.ms[1] == 8.5f && t.ms[2] == 8.0f && t.ms[3] == 7.0f && t.ms[4] == 6.0f &&
+                  t.ms[5] == 2.0f && t.ms[6] == 1.0f && t.ms[7] == 0.0f,
+              "the merge of two windows' longest frames", 1);
+        check(t.p99() == 9.0, "7 frames' 99th percentile not the longest", 2);
+        gxvk_rest::Tops u;
+        for (int k = 0; k < 5; ++k) {
+            float w[gxvk_rest::kTopFrames] = {};
+            for (int j = 0; j < gxvk_rest::kTopFrames; ++j) w[j] = static_cast<float>(100 * (k + 1) - j);  // window k: 100(k+1) down
+            u.add(w, 100);
+        }
+        check(u.frames == 500 && u.p99() == 496.0, "500 frames' 99th percentile not the 5th longest", 3);
+        gxvk_rest::Tops v;
+        for (int k = 0; k < 18; ++k) {
+            float w[gxvk_rest::kTopFrames] = {10.0f};
+            v.add(w, 100);
+        }
+        check(v.p99() < 0, "a 99th percentile past the frames kept", 4);
+    }
+    // A GPU-bound trial whose rest holds the frame rate but not its evenness (the laptop at Old Yharnam: 117 fps either
+    // way, the 99th percentile 13.2 ms resting against 11.0 working) - the pool works; as even (11.3 against 11.0, within
+    // 6% / 0.4 ms) - the rest is kept; the tolerances off (BBHOST_GXVK_REST_EVEN=0), or rule 0, the frame rate alone.
+    {
+        struct Case {
+            double rest_p99, work_p99;
+            double even;
+            int rule;
+            bool kept;
+            const char* what;
+            double fps = 117.0;
+        };
+        const Case cases[] = {{13.2, 11.0, gxvk_rest::kEven, 1, false, "an uneven rest kept (the laptop at Old Yharnam)"},
+                              {11.3, 11.0, gxvk_rest::kEven, 1, true, "an even rest not kept"},
+                              {11.6, 11.0, gxvk_rest::kEven, 1, true, "a rest 0.6 ms (5.5%) longer not kept: kEven is 6%"},
+                              {13.2, 11.0, -1.0, 1, true, "evenness judged with it off"},
+                              {2.6, 2.3, gxvk_rest::kEven, 1, true, "a fast frame's rest 13% but 0.3 ms longer not kept (kEvenMs)", 480.0}};
+        int at = 0;
+        for (const Case& c : cases) {
+            GSim g;
+            g.s.even = c.even;
+            g.s.rule = c.rule;
+            const double fps = c.fps;
+            const auto one = [&](double spike) {
+                const bool r = g.s.resting;
+                return step(g.s, framed(openf(r ? 0.6 : 0.2, fps, 0.97), spike), g.t += kWin);
+            };
+            for (int k = 0; k < 40 && !g.s.resting; ++k) one(c.work_p99);  // the trial's start
+            check(g.s.resting && g.s.phase == gxvk_rest::kGpuRest, "no trial (evenness)", at);
+            for (int k = 0; k < kPhaseWindows && g.s.resting; ++k) one(c.rest_p99);
+            check(!g.s.resting && g.s.phase == gxvk_rest::kGpuWork, "the trial's rest not over (evenness)", at);
+            for (int k = 0; k < kPhaseWindows - 1; ++k) one(c.work_p99);
+            const gxvk_rest::Step v = one(c.work_p99);
+            if (c.kept) check(v == kRest && g.s.event == gxvk_rest::kEvGpuKept, c.what, at);
+            else check(v == kStay && !g.s.resting && g.s.event == gxvk_rest::kEvGpuWorks && g.s.uneven && near(g.s.rest_p99, c.rest_p99) &&
+                           near(g.s.work_p99, c.work_p99) && g.s.gpu_allowed_at == g.s.next_at,
+                       c.what, at);
+            ++at;
+        }
+        // Rule 0 (v0.2.38's) judges no evenness: an uneven GPU-bound rest goes on.
+        GSim z;
+        z.s.rule = 0;
+        for (int k = 0; k < 4; ++k) step(z.s, framed(openf(0.2, 117.0, 0.97), 11.0), z.t += kWin);
+        check(z.s.resting, "rule 0 not resting GPU-bound", 0);
+        for (int k = 0; k < 40; ++k) step(z.s, framed(openf(0.6, 117.0, 0.97), 13.2), z.t += kWin);
+        check(z.s.resting && !z.s.uneven, "rule 0 judged evenness", 1);
+    }
+    // A probe whose rest costs the frame nothing but its evenness (the frame rate within 0.5%, the 99th percentile 25%
+    // longer) keeps the pool working; an ask whose work comes more evenly than the rest around it the same.
+    {
+        Sim m;
+        const double fps = 100.0;
+        const auto one = [&](double rest_spike, double work_spike) {
+            const bool r = m.s.resting;
+            return step(m.s, framed(openf(r ? 0.3 : 0.3, fps), r ? rest_spike : work_spike), m.t += kWin);
+        };
+        for (int k = 0; k < 200 && !m.s.resting; ++k) one(12.5, 10.0);
+        check(m.s.resting && m.s.phase == gxvk_rest::kProbeRest, "no probe (evenness)", 0);
+        for (int k = 0; k < 2 * (gxvk_rest::kSkip + kPhaseWindows) + 2 && m.s.phase != gxvk_rest::kNoPhase; ++k) one(12.5, 10.0);
+        check(!m.s.resting && m.s.event == gxvk_rest::kEvWorks && m.s.uneven && near(m.s.rest_p99, 12.5) && near(m.s.work_p99, 10.0),
+              "an uneven probe's rest decided", 1);
+        Sim z;  // rule 0: the frame rate alone - the probe rests the pool
+        z.s.rule = 0;
+        for (int k = 0; k < 200 && !z.s.resting; ++k) step(z.s, framed(openf(0.3, fps), 10.0), z.t += kWin);
+        for (int k = 0; k < 2 * (gxvk_rest::kSkip + kPhaseWindows) + 2 && z.s.phase != gxvk_rest::kNoPhase; ++k) {
+            const bool r = z.s.resting;
+            step(z.s, framed(openf(0.3, fps), r ? 12.5 : 10.0), z.t += kWin);
+        }
+        check(z.s.resting && z.s.why == gxvk_rest::kWhyJudged && !z.s.uneven, "rule 0's probe judged evenness", 4);
+        Sim e;  // the same frames as even: the probe rests the pool
+        for (int k = 0; k < 200 && !e.s.resting; ++k) step(e.s, framed(openf(0.3, fps), 10.0), e.t += kWin);
+        for (int k = 0; k < 2 * (gxvk_rest::kSkip + kPhaseWindows) + 2 && e.s.phase != gxvk_rest::kNoPhase; ++k)
+            step(e.s, framed(openf(0.3, fps), 10.0), e.t += kWin);
+        check(e.s.resting && e.s.why == gxvk_rest::kWhyJudged && !e.s.uneven, "an even probe's rest not decided", 2);
+        // ... its ask: the work 25% more even than the rest around it - the pool works.
+        const std::uint64_t ask_at = e.s.next_at;
+        while (e.t + kWin < ask_at) step(e.s, framed(openf(0.3, fps), 10.0), e.t += kWin);
+        for (int k = 0; k < 4 * (gxvk_rest::kSkip + kPhaseWindows) && (e.s.resting || e.s.phase != gxvk_rest::kNoPhase); ++k) {
+            const bool r = e.s.resting;
+            step(e.s, framed(openf(0.3, fps), r ? 12.5 : 10.0), e.t += kWin);
+            if (e.s.event == gxvk_rest::kEvWorks || e.s.event == gxvk_rest::kEvRests) break;
+        }
+        check(!e.s.resting && e.s.event == gxvk_rest::kEvWorks && e.s.uneven, "an uneven ask's rest decided", 3);
+    }
+    // A rest at a cap is the cap's rule's alone: the main loop's frames at a cap are the limiter's (at Central Yharnam at a
+    // 120 cap the windows read 8.3 ms resting), so its frames' evenness is not judged - the rest begins at the second
+    // window at the cap and goes on with its frames measured either way.
+    {
+        const auto capped = [](float cap, double spike) {
+            gxvk_rest::Window w = win(0.30, cap, 0.6, 0.0, 0.55);
+            w.fps = cap;
+            return framed(w, spike);
+        };
+        State a;
+        std::uint64_t tt = 100 * kSec;
+        step(a, capped(120.0f, 9.2), tt += kWin);
+        check(step(a, capped(120.0f, 9.2), tt += kWin) == kRest && a.why == gxvk_rest::kWhyCap, "no rest at the 120 cap's second window", 0);
+        for (int k = 0; k < 100; ++k) check(step(a, capped(120.0f, 11.4), tt += kWin) == kStay && a.resting && !a.uneven, "a rest at the cap judged by its frames", k);
     }
     if (g_failures) {
         std::printf("gxvk_rest_test: %d failures\n", g_failures);
