@@ -168,8 +168,10 @@ void translation_cache_report();
 // Since the last call: "translations N cached (x ms), M translated (y ms)", or
 // empty when there were none (the 300-flip report).
 std::string translation_cache_window();
-// The translator's fingerprint (cmake/translator_fingerprint.cmake), which the
-// shader caches are stamped with: another one starts them all again.
+// The translator's and the HLSL printer's stamps (gcn/stamp.h), which the
+// shader caches are stamped with: another one starts them all again. They name
+// what the two make, not their sources: a comment, a refactor or the cache's
+// own file keeps every cache.
 const char* translator_fingerprint();
 // The calling thread's translations and lifts join the cache only while it
 // holds less than its byte limit, so they never push out what the game used:

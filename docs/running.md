@@ -128,9 +128,10 @@ The shader caches in `<data>/bbhost` (`translation-cache.bin` and
 `translation-cache-bindless.bin`, one for each of Bindless descriptors' two
 modes - a start reads only its own mode's - and `vulkan-pipeline-cache.bin`)
 belong to the shader translator that made them,
-which `shader-cache-build.txt` names. An update that leaves the translator
-alone keeps them, so it starts as fast as the build before it; one that
-changed the translator throws both away (`gpu: shader caches made by
+which `shader-cache-build.txt` names by the stamps of what the translator and
+its HLSL printer make (`src/gcn/stamp.h`). An update that leaves what they
+make alone keeps them, so it starts as fast as the build before it; one that
+changed it throws both away (`gpu: shader caches made by
 translator ..., this is translator ...: cleared`) and builds them again while
 the title and the loading screens are up, from the two lists beside them,
 which are kept: `stage-manifest.bin`, the shaders the game's draws needed that

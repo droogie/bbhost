@@ -84,6 +84,13 @@ Bring evidence from a run:
   `BBHOST_VK_VALIDATE=1` and no new validation messages, and a second area.
 - Where it makes sense, an environment switch that turns the change off, for
   A/B comparisons.
+- A change to what the translator, the lifts or the HLSL printer make (any
+  byte of a translation, a lift or its HLSL) moves its stamp in
+  `src/gcn/stamp.h`: players' shader caches are kept by those stamps, not by
+  the sources' text. `translator_stamp_test` (with `BBHOST_APP0`) fails when
+  what they make moved under the same stamp; after moving one, record the new
+  hashes with `BBHOST_STAMP_RECORD=1 ./translator_stamp_test`. Anything else -
+  comments, refactors, deletions, the cache's own file - keeps every cache.
 
 ## Performance changes
 

@@ -257,14 +257,6 @@ add_custom_target(bbhost_version
           -P ${CMAKE_SOURCE_DIR}/cmake/version.cmake
   BYPRODUCTS ${CMAKE_BINARY_DIR}/gen/bbhost_version.h)
 add_dependencies(bbhost bbhost_version)
-# The translator's fingerprint (build/gen/translator_fingerprint.h): the
-# translation cache's key for "the same translator" - its sources and the
-# cache's own key and entry code.
-add_custom_target(bbhost_translator_fingerprint
-  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${CMAKE_BINARY_DIR}/gen/translator_fingerprint.h
-          -P ${CMAKE_SOURCE_DIR}/cmake/translator_fingerprint.cmake
-  BYPRODUCTS ${CMAKE_BINARY_DIR}/gen/translator_fingerprint.h)
-add_dependencies(bbhost bbhost_translator_fingerprint)
 
 # The Windows exe's icon, manifest (UTF-8 as its code page) and version details.
 if(WIN32)
@@ -1677,16 +1669,22 @@ if(UNIX)
   add_executable(translation_cache_test tests/translation_cache_test.cpp src/core/paced_file.cpp src/host/dxc.cpp src/host/shader_overrides.cpp)
   target_include_directories(translation_cache_test PRIVATE src ${CMAKE_BINARY_DIR}/gen)
   target_link_libraries(translation_cache_test PRIVATE gcn ZLIB::ZLIB ${CMAKE_DL_LIBS})
-  add_dependencies(translation_cache_test bbhost_translator_fingerprint)
   add_test(NAME translation_cache_test COMMAND translation_cache_test)
   set_tests_properties(translation_cache_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # The translator's stamps (src/gcn/stamp.h) against what the translator, the lifts and the HLSL printer make of
+  # every program in the game's shader bundles, two device profiles (tests/golden/translator_stamp.txt).
+  add_executable(translator_stamp_test tests/translator_stamp_test.cpp src/core/paced_file.cpp src/host/dxc.cpp src/host/shader_overrides.cpp)
+  target_include_directories(translator_stamp_test PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+  target_compile_definitions(translator_stamp_test PRIVATE BBHOST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+  target_link_libraries(translator_stamp_test PRIVATE gcn ZLIB::ZLIB ${CMAKE_DL_LIBS})
+  add_test(NAME translator_stamp_test COMMAND translator_stamp_test)
+  set_tests_properties(translator_stamp_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
   # The HLSL default (translation_cache.cpp, which it includes): compiles
   # behind the game, their lanes, the dump and edited HLSL; synthetic shaders,
   # skipped without DXC.
   add_executable(hlsl_default_test tests/hlsl_default_test.cpp src/core/paced_file.cpp src/host/dxc.cpp src/host/shader_overrides.cpp)
   target_include_directories(hlsl_default_test PRIVATE src ${CMAKE_BINARY_DIR}/gen)
   target_link_libraries(hlsl_default_test PRIVATE gcn ZLIB::ZLIB ${CMAKE_DL_LIBS})
-  add_dependencies(hlsl_default_test bbhost_translator_fingerprint)
   add_test(NAME hlsl_default_test COMMAND hlsl_default_test)
   set_tests_properties(hlsl_default_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # Edited shaders as variants (host/shader_overrides.h, with translation_cache.cpp
@@ -1695,7 +1693,6 @@ if(UNIX)
   add_executable(shader_overrides_test tests/shader_overrides_test.cpp src/core/paced_file.cpp src/host/dxc.cpp src/host/shader_overrides.cpp)
   target_include_directories(shader_overrides_test PRIVATE src ${CMAKE_BINARY_DIR}/gen)
   target_link_libraries(shader_overrides_test PRIVATE gcn ZLIB::ZLIB ${CMAKE_DL_LIBS})
-  add_dependencies(shader_overrides_test bbhost_translator_fingerprint)
   if(SPIRV_TOOLS_LIB)  # an edited shader's module validated as the host validates it
     target_compile_definitions(shader_overrides_test PRIVATE BBHOST_HAVE_SPIRV_TOOLS=1)
     target_link_libraries(shader_overrides_test PRIVATE ${SPIRV_TOOLS_LIB})

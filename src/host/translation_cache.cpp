@@ -3,7 +3,7 @@
 #include "core/paced_file.h"
 #include "core/portable.h"
 #include "log.h"
-#include "translator_fingerprint.h"
+#include "gcn/stamp.h"
 #include "gcn/hlsl.h"
 #include "host/dxc.h"
 #include "host/options.h"
@@ -2084,7 +2084,7 @@ void translation_cache_load(const std::string& path) {
             g_tc.file.assign(1, 0);
         }
     }
-    const std::string fingerprint = BBHOST_TRANSLATOR_FINGERPRINT;
+    const std::string fingerprint = translator_fingerprint();
     Reader r{g_tc.file.data(), g_tc.file.data() + g_tc.file.size()};
     bool header = g_tc.file.size() >= 16 && r.u32() == kMagic && r.u32() == kVersion;
     const std::string theirs = header ? r.str() : std::string();
@@ -2162,7 +2162,7 @@ void translation_cache_save(const std::string& path, bool force) {
     Writer head;
     head.u32(kMagic);
     head.u32(kVersion);
-    head.str(BBHOST_TRANSLATOR_FINGERPRINT);
+    head.str(translator_fingerprint());
     head.u32(static_cast<std::uint32_t>(keep));
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
@@ -2286,7 +2286,11 @@ std::string translation_cache_window() {
     return buf;
 }
 
-const char* translator_fingerprint() { return BBHOST_TRANSLATOR_FINGERPRINT; }
+const char* translator_fingerprint() {
+    // Both stamps (gcn/stamp.h): what the translator and the HLSL printer make, not their sources' text.
+    static const std::string both = std::string(gcn::kTranslatorStamp) + "+" + gcn::kPrinterStamp;
+    return both.c_str();
+}
 
 void translation_cache_bounded(bool on) { t_bounded = on; }
 std::uint64_t translation_cache_bounded_left_out() { return g_tc.bounded_left_out.load(std::memory_order_relaxed); }

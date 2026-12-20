@@ -1,0 +1,5 @@
+# What tests/translator_stamp_test.cpp hashed under the stamps of src/gcn/stamp.h:
+# kind stamp hash (the game's 1.09 shader bundles, two device profiles). Recorded with
+# BBHOST_STAMP_RECORD=1 after a stamp moved; never edited by hand.
+translator t2026-12-20a a568eef07d67237351ed1857a2795bd9
+printer p2026-12-20a cf641885c825601903bf158f9a3bd7e0
