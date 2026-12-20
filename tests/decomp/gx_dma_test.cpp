@@ -145,6 +145,23 @@ int main(int argc, char** argv) {
     }
     std::printf("  gnm_dma_data  %d cases against the game's (%d with a refill, %d the refill refused)\n", cases, refilled, refused);
 
+    // Each of ours counted, under the one caller (this test's call): then the
+    // counts emptied for the moves below.
+    {
+        u64 slots = 0, counted = 0;
+        for (int k = 0; k < kCallers; ++k) {
+            slots += g_caller[k].load() != 0;
+            counted += g_written_by[k].load();
+        }
+        if (g_written.load() != static_cast<u64>(cases) || counted != g_written.load() || slots != 1) fail(-1, "the packets written, counted");
+        for (int k = 0; k < kCallers; ++k) {
+            g_caller[k].store(0);
+            g_written_by[k].store(0);
+        }
+        g_written.store(0);
+        g_written_other.store(0);
+    }
+
     // The two GDS moves write nothing - room asked for none, the write
     // pointer returned - and only for those two return addresses.
     g_gds_dead = 1;
@@ -164,6 +181,32 @@ int main(int argc, char** argv) {
         if (other != write_dma(cb(), 1, 2, 3, 4, 5, 0)) fail(t, "another caller's DMA did not write");
     }
     g_gds_dead = 0;
+    // Every packet written counted by its caller, the GDS moves not written
+    // not counted: 2000 from 0x3333 above, and kCallers + 3 more callers -
+    // the table's last three past it, in its other count.
+    {
+        u64 by_3333 = 0, slots = 0;
+        for (int k = 0; k < kCallers; ++k) {
+            if (g_caller[k].load() == 0x3333) by_3333 = g_written_by[k].load();
+            slots += g_caller[k].load() != 0;
+        }
+        if (g_written.load() != 2000 || by_3333 != 2000 || slots != 1) fail(-1, "the packets written, by caller");
+        for (int c = 0; c < kCallers + 3; ++c) {
+            random_buffer();
+            for (int i = 0; i <= c % 3; ++i) dma_from(0x10000 + 0x40 * static_cast<u64>(c), cb(), 1, 2, 3, 4, 5, 0);
+        }
+        u64 in_table = 0;
+        slots = 0;
+        for (int k = 0; k < kCallers; ++k) {
+            in_table += g_written_by[k].load();
+            slots += g_caller[k].load() != 0;
+        }
+        if (slots != static_cast<u64>(kCallers) || in_table + g_written_other.load() != g_written.load() || !g_written_other.load())
+            fail(-1, "the callers' table filled, the rest counted apart");
+        std::printf("  gnm_dma_data  packets written by caller: %llu in %llu slots, %llu past the table\n",
+                    static_cast<unsigned long long>(in_table), static_cast<unsigned long long>(slots),
+                    static_cast<unsigned long long>(g_written_other.load()));
+    }
 
     std::printf("gx_dma: %s\n", g_failed ? "FAILED" : "ok");
     return g_failed ? 1 : 0;

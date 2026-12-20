@@ -18,6 +18,12 @@
 // render/cporder wrote over those calls, the last byte patches of its dead
 // packets.
 //
+// Every packet it writes is counted by its caller's return address (a fixed
+// table, filled with compare-and-swaps: no lock, no allocation) for the exit
+// line: no command processor runs a DMA_DATA it was not handed in a token,
+// and the host lists do not carry these, so each counted packet is one the
+// GPU never sees - none in any run.
+//
 // A leaf: entered straight from the game's code, it touches only the game's
 // memory and its own globals. BBHOST_DECOMP_COMPARE=1 runs the game's version
 // in its place on every call and checks ours against it (hosted); with the
@@ -30,6 +36,7 @@
 #include "log.h"
 
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -52,6 +59,29 @@ constexpr GdsMove kGdsMoves[2] = {{0x2acc30f, {0xe8, 0x4c, 0x7b, 0x9a, 0xfe}}, {
 u8 g_gds_dead = 0;
 u64 g_gds_return[2] = {~0ull, ~0ull};
 std::atomic<u64> g_gds_skipped{0};
+
+// The packets written, by the caller's return address: kCallers slots, each
+// claimed once with a compare-and-swap (0: free), probed linearly from the
+// address's hash; a caller past a full table is counted in g_written_other.
+constexpr int kCallers = 32;
+std::atomic<u64> g_caller[kCallers] = {};
+std::atomic<u64> g_written_by[kCallers] = {};
+std::atomic<u64> g_written{0}, g_written_other{0};
+
+inline void count_written(u64 ret) {
+    g_written.fetch_add(1, std::memory_order_relaxed);
+    const int h = static_cast<int>((ret * 0x9e3779b97f4a7c15ull) >> 59);  // 0..31
+    for (int i = 0; i < kCallers; ++i) {
+        const int k = (h + i) & (kCallers - 1);
+        u64 have = g_caller[k].load(std::memory_order_relaxed);
+        if (have == 0 && g_caller[k].compare_exchange_strong(have, ret, std::memory_order_relaxed)) have = ret;
+        if (have == ret) {
+            g_written_by[k].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    g_written_other.fetch_add(1, std::memory_order_relaxed);
+}
 
 using Refill = GUEST_ABI u64 (*)(u64 cb, u32 dwords, u64 arg, u64 room);
 
@@ -84,6 +114,7 @@ inline u64 dma_from(u64 ret, u64 cb, u32 dst_sel, u64 dst, u32 src_sel, u64 src,
         g_gds_skipped.fetch_add(1, std::memory_order_relaxed);
         return load<u64>(cb + 0x10);
     }
+    count_written(ret);
     return write_dma(cb, dst_sel, dst, src_sel, src, bytes, blocking);
 }
 
@@ -148,7 +179,17 @@ GUEST_ABI u64 compare_dma(u64 cb, u64 dst_sel, u64 dst, u64 src_sel, u64 src, u6
 
 void report() {
     if (decomp_placed("gnm_dma_data") != 1) return;
-    host_log("decomp: the DMA_DATA writer: the two moves through GDS %s (%llu calls not written)",
+    char by[32 * 28 + 64] = "";
+    std::size_t at = 0;
+    for (int k = 0; k < kCallers; ++k) {
+        const u64 ret = g_caller[k].load(std::memory_order_relaxed);
+        if (!ret || at >= sizeof by - 32) continue;
+        at += static_cast<std::size_t>(std::snprintf(by + at, sizeof by - at, " 0x%llx %llu;", static_cast<ull>(ret - g_decomp_slide + 0x400000),
+                                                     static_cast<ull>(g_written_by[k].load(std::memory_order_relaxed))));
+    }
+    host_log("decomp: the DMA_DATA writer: %llu packets written (no command processor runs them), by caller:%s%s; the two moves "
+             "through GDS %s (%llu calls not written)",
+             static_cast<ull>(g_written.load()), at ? by : " none", g_written_other.load() ? " (and callers past the table's)" : "",
              g_gds_dead ? "write nothing: the counters ride in the dispatch tokens" : "write their packets",
              static_cast<ull>(g_gds_skipped.load()));
 }
