@@ -392,6 +392,7 @@ void write_result(Writer& w, const gcn::TranslateResult& r, bool with_spirv) {
     w.u32(r.oob_slot);  // gcn::set_oob_count
     w.u32(r.wave64_needs);  // what keeps a pixel program at 64 lanes (gcn/wave.h)
     w.u32(r.gds_counters);
+    w.u8(r.early_tests_matter ? 1 : 0);  // kept without the SPIR-V it is read from (TranslationUse::kPaths)
 }
 
 bool read_result(Reader& r, gcn::TranslateResult& t) {
@@ -460,6 +461,7 @@ bool read_result(Reader& r, gcn::TranslateResult& t) {
     t.oob_slot = r.u32();
     t.wave64_needs = r.u32();
     t.gds_counters = r.u32();
+    t.early_tests_matter = r.u8() != 0;
     return r.ok && r.p == r.end;
 }
 
@@ -2079,6 +2081,11 @@ gcn::LiftResult lift_compute_cached(const gcn::Program& prog, const gcn::Transla
 gcn::LiftResult lift_tess_cached(TranslationUse use, const gcn::Program& prog, const gcn::TranslateOptions& o, const gcn::TranslateResult& reference,
                                  const gcn::TessLift& tess) {
     const auto lift = [&] {
+        if (use == TranslationUse::kLiftDomain && reference.spirv.empty() && reference.ok()) {
+            // A domain lift reads its reference's outputs from the SPIR-V (lift.cpp module_outputs), which a reference
+            // kept as metadata (TranslationUse::kPaths, render.cpp translation_for) does not hold: made again here.
+            return gcn::lift_domain_shader(prog, o, gcn::translate(prog, o), tess);
+        }
         return use == TranslationUse::kLiftLs     ? gcn::lift_ls_shader(prog, o, reference, tess)
                : use == TranslationUse::kLiftHull ? gcn::lift_hull_shader(prog, o, reference, tess)
                                                   : gcn::lift_domain_shader(prog, o, reference, tess);

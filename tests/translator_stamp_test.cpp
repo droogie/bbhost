@@ -1,6 +1,9 @@
 // The translator's stamps (gcn/stamp.h) against what the translator and the
 // HLSL printer make: every vertex, pixel and compute program of the game's
 // shader bundles is translated, lifted and printed for two device profiles,
+// each lift made twice - against the translation, and against its metadata
+// alone, as a stage that is lifted takes it (render.cpp translation_for): the
+// two must be the same module, byte for byte -
 // the translations and lifts as the translation cache encodes them
 // (host/translation_cache.cpp, included), and hashed - one hash for what
 // kTranslatorStamp names, one for kPrinterStamp's HLSL. Fails when a hash
@@ -174,7 +177,7 @@ int main(int argc, char** argv) {
         return kTestSkip;
     }
     Hash translator, printer;
-    std::size_t translated = 0, lifted = 0, printed = 0;
+    std::size_t translated = 0, lifted = 0, printed = 0, meta_differs = 0;
     for (const Profile& p : kProfiles) {
         apply(p);
         translator.bytes(p.name, std::strlen(p.name));
@@ -194,6 +197,14 @@ int main(int argc, char** argv) {
             write_lift(lw, l);
             translator.u64(lw.out.size());
             translator.bytes(lw.out.data(), lw.out.size());
+            gcn::TranslateResult meta = t;
+            meta.spirv.clear();
+            const gcn::LiftResult m = c.o.stage == gcn::Stage::Pixel    ? gcn::lift_pixel_shader(c.prog, c.o, meta)
+                                      : c.o.stage == gcn::Stage::Vertex ? gcn::lift_vertex_shader(c.prog, c.o, meta)
+                                                                        : gcn::lift_compute_shader(c.prog, c.o, meta);
+            Writer mw;
+            write_lift(mw, m);
+            meta_differs += mw.out != lw.out;
             if (!l.ok()) continue;
             ++lifted;
             const gcn::HlslResult h = gcn::emit_hlsl(l.spirv);
@@ -205,8 +216,14 @@ int main(int argc, char** argv) {
             printed += !h.source.empty();
         }
     }
-    std::printf("%zu programs, %zu profiles: %zu translated, %zu lifted, %zu printed; translator %s, printer %s\n", cases.size(),
-                std::size(kProfiles), translated, lifted, printed, translator.hex().c_str(), printer.hex().c_str());
+    std::printf("%zu programs, %zu profiles: %zu translated, %zu lifted (%zu otherwise against the metadata alone), %zu printed; translator "
+                "%s, printer %s\n",
+                cases.size(), std::size(kProfiles), translated, lifted, meta_differs, printed, translator.hex().c_str(), printer.hex().c_str());
+    if (meta_differs) {
+        std::fprintf(stderr, "%zu lifts differ against their reference's metadata alone: a stage lifted from the cache's metadata would "
+                             "not be the module its translation makes\n", meta_differs);
+        return 1;
+    }
 
     const std::string path = std::string(BBHOST_SOURCE_DIR) + "/tests/golden/translator_stamp.txt";
     if (const char* e = std::getenv("BBHOST_STAMP_RECORD"); e && e[0] == '1') {

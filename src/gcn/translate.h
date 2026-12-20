@@ -597,6 +597,11 @@ struct TranslateResult {
     // TranslateOptions::gds_counters: the program's ds_append / ds_consume
     // sites with GDS set - a dispatch of it binds their words.
     std::uint32_t gds_counters = 0;
+    // A pixel stage whose module ends invocations (OpKill or
+    // OpTerminateInvocation) and does not replace depth: where early fragment
+    // tests change what is drawn (the renderer's ps_early_tests_matter). Kept
+    // with the bindings, so a translation kept without its SPIR-V still says it.
+    bool early_tests_matter = false;
     bool ok() const { return errors.empty(); }
 };
 
@@ -690,6 +695,9 @@ constexpr std::uint32_t kBindingStorageBuffer0 = 112;  // TranslateOptions::cb_b
 constexpr std::uint32_t kMaxBuffers = 16;  // indexed constant arrays take their own bindings
 
 TranslateResult translate(const Program& program, const TranslateOptions& options);
+// A pixel module that ends invocations (OpKill, OpTerminateInvocation) without
+// replacing depth: TranslateResult::early_tests_matter, for any module.
+bool spirv_early_tests_matter(const std::vector<std::uint32_t>& spirv);
 
 // Whether the device takes a sample's texel offset from a register - a
 // run-time Offset image operand, which Vulkan allows on sample instructions

@@ -5168,13 +5168,27 @@ TranslateResult translate(const Program& program, const TranslateOptions& option
     if (again.cb_ssbo_exclude.size() == options.cb_ssbo_exclude.size()) {
         for (const auto& [why, n] : exclusions) t.res.walks[why] += n;
         t.res.wave64_needs = wave64_needs;
+        t.res.early_tests_matter = options.stage == Stage::Pixel && spirv_early_tests_matter(t.res.spirv);
         return std::move(t.res);
     }
     Translator t2(program, again);
     t2.run();
     for (const auto& [why, n] : exclusions) t2.res.walks[why] += n;
     t2.res.wave64_needs = wave64_needs;
+    t2.res.early_tests_matter = options.stage == Stage::Pixel && spirv_early_tests_matter(t2.res.spirv);
     return std::move(t2.res);
+}
+
+bool spirv_early_tests_matter(const std::vector<std::uint32_t>& spirv) {
+    bool kill = false, depth = false;
+    for (std::size_t i = 5; i < spirv.size();) {
+        const std::uint32_t n = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (n == 0) break;
+        if (op == 252 || op == 4416) kill = true;                                             // OpKill, OpTerminateInvocation
+        if (op == 16 && n >= 3 && i + 2 < spirv.size() && spirv[i + 2] == 12) depth = true;  // OpExecutionMode DepthReplacing
+        i += n;
+    }
+    return kill && !depth;
 }
 
 // The vertex stage of a tessellated draw: the control points are already in

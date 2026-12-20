@@ -29,10 +29,11 @@
 
 namespace gpu {
 
-// What a translation is for. kPaths: read for its bindings only (paths_for and
-// the resource paths a compile at creation offers it), so its entry keeps no
-// SPIR-V and the result has none, taken from the cache or not. The lifts'
-// entries are kept under uses of their own (lift_cached).
+// What a translation is for. kPaths: read for its metadata only - its bindings
+// (paths_for, the resource paths a compile at creation offers it), and a
+// lift's reference where the stage is lifted (render.cpp translation_for) -
+// so its entry keeps no SPIR-V and the result has none, taken from the cache
+// or not. The lifts' entries are kept under uses of their own (lift_cached).
 enum class TranslationUse : std::uint8_t { kStage = 0, kPaths = 1, kLiftPixel = 2, kLiftVertex = 3, kLiftLs = 4, kLiftDomain = 5, kLiftHull = 6,
                                            kLiftCompute = 7, kHlsl = 8, kLiftEs = 9, kLiftGs = 10 };
 

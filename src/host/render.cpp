@@ -383,6 +383,21 @@ struct ShaderStage {
         lifted = hit->lifted;
     }
 };
+// A stage's translation as its lift's reference: the metadata alone where the
+// stage is to be lifted - the bindings, the inputs and the early-tests bit are
+// what a lifted stage takes of it, and a pixel, vertex, LS, hull or geometry
+// lift reads nothing else (gcn/lift.h; a domain lift made again reads the
+// SPIR-V, which lift_tess_cached translates for it) - so the cache keeps most
+// translations without their SPIR-V (TranslationUse::kPaths): about 160 of
+// 245 MiB after the tour's twelve places. A stage whose lift is refused runs
+// the translation, made in full then (translation_in_full).
+gcn::TranslateResult translation_for(const gcn::Program& prog, const gcn::TranslateOptions& o, bool lift) {
+    return translate_cached(prog, o, lift ? TranslationUse::kPaths : TranslationUse::kStage);
+}
+void translation_in_full(ShaderStage& st, const gcn::Program& prog, const gcn::TranslateOptions& o) {
+    if (!st.lifted && st.meta().ok() && st.meta().spirv.empty()) st.fresh() = translate_cached(prog, o);
+}
+
 struct GfxPipeline {
     // Once made, changed only by the command processor adopting an optimized relink (apply_relinks_locked), or
     // creating a deferred fallback under the readers' lock: stage 4b's pool reads it through handle_of().
@@ -5410,17 +5425,6 @@ struct PsDiscards {
     std::mutex mu;
     std::unordered_map<std::uint64_t, bool> by_program;  // program hash -> early tests matter, under mu
 } g_ps_discards;
-bool spirv_early_tests_matter(const std::vector<std::uint32_t>& spirv) {
-    bool kill = false, depth = false;
-    for (std::size_t i = 5; i < spirv.size();) {
-        const std::uint32_t n = spirv[i] >> 16, op = spirv[i] & 0xffff;
-        if (n == 0) break;
-        if (op == 252 || op == 4416) kill = true;                                             // OpKill, OpTerminateInvocation
-        if (op == 16 && n >= 3 && i + 2 < spirv.size() && spirv[i + 2] == 12) depth = true;  // OpExecutionMode DepthReplacing
-        i += n;
-    }
-    return kill && !depth;
-}
 // Whether a module declares OpExecutionMode EarlyFragmentTests: what a pixel
 // shader was translated with, which a capture records for gcnlift.
 bool spirv_has_early_fragment_tests(const std::vector<std::uint32_t>& spirv) {
@@ -5447,10 +5451,10 @@ bool spirv_drop_early_fragment_tests(std::vector<std::uint32_t>& spirv) {
     }
     return false;
 }
-void note_ps_early_tests(const std::vector<std::uint32_t>& words, const std::vector<std::uint32_t>& spirv) {
-    if (spirv.empty()) return;
+void note_ps_early_tests(const std::vector<std::uint32_t>& words, const gcn::TranslateResult& t) {
+    if (!t.ok()) return;
     const std::uint64_t program = fnv1a(words.data(), words.size() * 4);
-    const bool matter = spirv_early_tests_matter(spirv);
+    const bool matter = t.early_tests_matter;
     std::lock_guard<std::mutex> lk(g_ps_discards.mu);
     const auto [it, fresh] = g_ps_discards.by_program.emplace(program, matter);
     if (!fresh) it->second = it->second || matter;
@@ -6640,7 +6644,7 @@ bool build_gs_es_stage(GfxPipeline& pl, const DrawState& s, const VertexInputPla
     // A triangle GS's ES reads its mesh through its fetch shader: the draw's
     // elements as Vulkan vertex input, as a vertex shader's.
     if (vertex_input && s.prim != 1) o.vertex_input = vertex_input->elements;
-    const gcn::TranslateResult ref = translate_cached(prog, o);
+    const gcn::TranslateResult ref = translate_cached(prog, o, TranslationUse::kPaths);  // the lift's reference (translation_for)
     if (!ref.ok()) {
         why = "ES " + es->name + ": " + ref.errors[0];
         return false;
@@ -7570,7 +7574,7 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
         o.cb_descriptor_set = static_cast<int>(kTessNativeSet);
         o.cb_binding_base = kTessNativeLsBuffers;
         o.cb_bias_zero = false;  // a set of its own, not pushed: the biases stay
-        const gcn::TranslateResult ref = translate_cached(prog, o);
+        const gcn::TranslateResult ref = translate_cached(prog, o, TranslationUse::kPaths);  // the lift's reference (translation_for)
         if (!ref.ok()) {
             why = "LS " + ls->name + ": " + ref.errors[0];
             return false;
@@ -7630,7 +7634,7 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
         o.cb_descriptor_set = static_cast<int>(kTessNativeSet);
         o.cb_binding_base = kTessNativeHsBuffers;
         o.cb_bias_zero = false;  // a set of its own, not pushed: the biases stay
-        const gcn::TranslateResult ref = translate_cached(prog, o);
+        const gcn::TranslateResult ref = translate_cached(prog, o, TranslationUse::kPaths);  // the lift's reference (translation_for)
         if (!ref.ok()) {
             why = "hull shader " + hs->name + ": " + ref.errors[0];
             return false;
@@ -7912,8 +7916,8 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
             const gcn::Program ps_prog = gcn::decode(ps_words.data(), ps_words.size());
             if (!ps_prog.errors.empty()) return fail("PS decode: " + ps_prog.errors[0].what);
             const gcn::TranslateOptions po = ps_translate_options(ps_in_dbg);
-            pl.ps.fresh() = translate_cached(ps_prog, po);
-            note_ps_early_tests(ps_words, pl.ps.meta().spirv);
+            pl.ps.fresh() = translation_for(ps_prog, po, ps_lift);
+            note_ps_early_tests(ps_words, pl.ps.meta());
             if (ps_noted) note_sweep_hit(ps_key);
             if (ps_noted) {
                 note_stage_translation(1, ps_words, ps_key, stage_lean);
@@ -7996,6 +8000,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                     host_log("render: PS %s not lifted, translated shader kept: %s", ps_name.c_str(), lifted.rejections[0].c_str());
                 }
             }
+            translation_in_full(pl.ps, ps_prog, po);
         }
         if (g_dump_spirv) {
             table_slots_read(pl.ps.meta(), pl.table_reads[1], &pl.user_reads[1]);
@@ -8138,7 +8143,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
             if (!fetch_prog.errors.empty()) return fail("fetch decode: " + fetch_prog.errors[0].what);
         }
         const gcn::TranslateOptions vo = vs_translate_options(vs_in, fetch_words.empty() ? nullptr : &fetch_prog);
-        pl.vs.fresh() = translate_cached(vs_prog, vo);
+        pl.vs.fresh() = translation_for(vs_prog, vo, vs_decomp || ds_lift || ds_native || gs_lift);
         if (vs_noted) note_sweep_hit(vs_key);
         if (vs_noted) {
             note_stage_translation(0, vs_words, vs_key, stage_lean);
@@ -8249,6 +8254,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
             pl.vs.fresh().spirv = std::move(lifted.spirv);
             pl.vs.lifted = true;
         }
+        translation_in_full(pl.vs, vs_prog, vo);
     }
     if (ds_native && !pl.vs.lifted) return fail("native hull pipeline: its domain shader's cached stage is not a lift");
     if (gs_lift && !pl.vs.lifted) return fail("geometry-shader pipeline: its GS's cached stage is not a lift");
@@ -8372,7 +8378,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                 vo.vertex_input = vertex_input->elements;
                 vo.cb_ssbo = true;
                 vo.cb_no_fallback = true;
-                const gcn::TranslateResult ref = translate_cached(prog, vo);
+                const gcn::TranslateResult ref = translate_cached(prog, vo, TranslationUse::kPaths);  // the lift's reference
                 gcn::TessLift tl;
                 tl.attr_vec4s = s.tess_attr_vec4s;
                 hlsl_name_next(ls->name, ls_salt);
@@ -8406,7 +8412,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                     vo4.cb_descriptor_set = static_cast<int>(kTessNativeSet);
                     vo4.cb_binding_base = kTessNativeLsBuffers;
                     vo4.cb_bias_zero = true;
-                    const gcn::TranslateResult ref4 = translate_cached(prog, vo4);
+                    const gcn::TranslateResult ref4 = translate_cached(prog, vo4, TranslationUse::kPaths);  // the lift's reference
                     hlsl_name_next(ls->name, ls_salt);
                     gcn::LiftResult lifted4 = ref4.ok() ? lift_tess_cached(TranslationUse::kLiftLs, prog, vo4, ref4, tl) : gcn::LiftResult{};
                     if (lifted4.ok() && ref4.images.empty() && ref4.samplers.empty()) {
@@ -9574,7 +9580,7 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
             o.stage = gcn::Stage::Pixel;
             o.rsrc1 = r.s.ps_rsrc1;
             o.rsrc2 = r.s.ps_rsrc2;
-            note_ps_early_tests(r.ps_words, translate_cached(prog, o).spirv);
+            note_ps_early_tests(r.ps_words, translate_cached(prog, o, TranslationUse::kPaths));
         }
     }
     t_replaying = true;
@@ -9819,7 +9825,7 @@ void precompile_salted(const std::string& name, std::uint64_t key, bool vertex, 
     const std::uint64_t skey = salted_key(key, salt);
     if (!salt || cached_stage(skey)) return;
     ShaderStage st;
-    st.fresh() = translate_cached(prog, options);
+    st.fresh() = translate_cached(prog, options, TranslationUse::kPaths);  // only its lift is built (translation_for)
     if (!st.meta().ok()) return;
     hlsl_name_next(name, salt);
     gcn::LiftResult lifted = domain ? lift_tess_cached(TranslationUse::kLiftDomain, prog, options, st.meta(), *domain)
@@ -9880,8 +9886,8 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
     paths_options.stage = gcn::Stage::Pixel;
     paths_options.rsrc1 = regs[4];
     paths_options.rsrc2 = regs[5];
-    // Its SPIR-V is read too: whether the program can discard (note_ps_early_tests).
-    const gcn::TranslateResult paths = translate_cached(prog, paths_options);  // resource paths and the inputs read
+    // Its metadata alone: the resource paths, the inputs read and whether it can discard (note_ps_early_tests).
+    const gcn::TranslateResult paths = translate_cached(prog, paths_options, TranslationUse::kPaths);
     if (!job.sweep) offer_paths(code.words, paths);
     PrecompileRecord rec;
     rec.rsrc1 = regs[4];
@@ -9889,7 +9895,7 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
     rec.ps_input_ena = regs[8];
     // Early fragment tests only for a program that discards: the variant draws
     // without depth writes (lights) ask for.
-    note_ps_early_tests(code.words, paths.spirv);
+    note_ps_early_tests(code.words, paths);
     rec.early_fragment_tests = ps_early_tests_matter(code.words) == 1;
     for (const gcn::PredictedImage& p : gcn::predict_image_dims(prog, paths)) rec.dims.emplace_back(p.dim, p.arrayed);
     rec.modes.assign(paths.samplers.size(), false);
@@ -9922,9 +9928,9 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
         stage.module = hit->module;
     } else {
         const gcn::TranslateOptions options = ps_translate_options(in);
-        stage.fresh() = translate_cached(prog, options);
+        stage.fresh() = translation_for(prog, options, lift);
         if (!stage.meta().ok()) return give_up(translation_error_kind(stage.meta().errors[0]));
-        note_ps_early_tests(code.words, stage.meta().spirv);
+        note_ps_early_tests(code.words, stage.meta());
         if (lift) {
             hlsl_name_next(job.name);
             gcn::LiftResult lifted = lift_cached(false, prog, options, stage.meta());
@@ -9935,6 +9941,7 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
                 stage.lifted = true;
             }
         }
+        translation_in_full(stage, prog, options);
         if (!make_module(stage.meta().spirv, stage.module)) return give_up("shader module");
         if (cacheable) cache_stage(key, stage.meta(), stage.module, stage.lifted);
     }
@@ -10086,7 +10093,7 @@ void precompile_manifest(const ManifestStage& m) {
         if (m.lift) reflection_from_bundle(m.name);  // the names the draw's build gives the lift
         if (m.stage) {
             const gcn::TranslateOptions options = ps_translate_options(m.ps_inputs());
-            stage.fresh() = translate_cached(prog, options);
+            stage.fresh() = translation_for(prog, options, m.lift);
             if (stage.meta().ok() && m.lift) {
                 hlsl_name_next(m.name);
                 gcn::LiftResult lifted = lift_cached(false, prog, options, stage.meta());
@@ -10097,9 +10104,10 @@ void precompile_manifest(const ManifestStage& m) {
                     stage.lifted = true;
                 }
             }
+            translation_in_full(stage, prog, options);
         } else {
             const gcn::TranslateOptions options = vs_translate_options(m.vs_inputs(), m.fetch_words.empty() ? nullptr : &fetch_prog);
-            stage.fresh() = translate_cached(prog, options);
+            stage.fresh() = translation_for(prog, options, m.lift);
             if (stage.meta().ok() && m.lift) {
                 gcn::TessLift tl;
                 tl.attr_vec4s = m.tess_attr_vec4s;
@@ -10112,6 +10120,7 @@ void precompile_manifest(const ManifestStage& m) {
                     stage.lifted = true;
                 }
             }
+            translation_in_full(stage, prog, options);
         }
         ok = stage.meta().ok() && make_module(stage.meta().spirv, stage.module);
         if (ok && g_stage_cache_on) cache_stage(key, stage.meta(), stage.module, stage.lifted);
@@ -10270,7 +10279,7 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
             stage.module = hit->module;
         } else {
             const gcn::TranslateOptions options = vs_translate_options(in, nullptr);
-            stage.fresh() = translate_cached(prog, options);
+            stage.fresh() = translation_for(prog, options, lift);
             if (!stage.meta().ok()) {
                 why = translation_error_kind(stage.meta().errors[0]);
                 return false;
@@ -10286,6 +10295,7 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
                     stage.lifted = true;
                 }
             }
+            translation_in_full(stage, prog, options);
             dump_spirv("precompile-" + job.name + "-vs", stage.meta().spirv);
             if (!make_module(stage.meta().spirv, stage.module)) {
                 why = "shader module";
