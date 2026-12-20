@@ -3198,39 +3198,47 @@ bool create_buffer_in_type(DevBuffer& b, std::uint64_t size, std::uint32_t type)
 // copies - go in video memory the CPU can write, on a discrete GPU. In host
 // memory (as on the integrated GPU they were measured on, where it is the
 // same RAM) every shader's constant reads cross the bus.
-// Not on NVIDIA's GPUs under Windows: there they stay in host memory
-// (rings_in_vram_by_default, host/ring_budget.h). An RTX 3070 Ti Laptop GPU
+// On every discrete GPU by default (rings_in_vram_by_default, host/ring_budget.h),
+// NVIDIA's under Windows included, as in every release up to v0.2.39.
+// BBHOST_RINGS_IN_VRAM=0 keeps them in host memory, for the device losses this
+// placement was once taken out for: in November an RTX 3070 Ti Laptop GPU
 // under Windows (resizable BAR; two drivers) lost the device in loading
 // screens, every time in the depth-of-field mask's draw, one warp waiting on
 // loads that never came back - the draw read its constants, params and
 // geometry from these buffers in video memory the CPU writes. With them in
 // host memory: 0 losses in 1,870 loading screens against 5 in 1,484 as they
-// were, same build, same tour. Players' RTX 2060s under Windows (no resizable
-// BAR) lost the device in the same post-processing at loading screens:
-// consistent with it, not shown. Host memory cost the laptop 2.5-2.8% of its
-// frame rate uncapped (+0.24-0.27 ms a frame) and nothing at 60; a desktop
-// NVIDIA GPU's cost under Windows is not measured.
-// Under Linux NVIDIA's GPUs keep video memory, by the budget: no loss of this
-// kind was seen there, and host memory cost an RTX 4070 without resizable BAR
-// 5-17% of its frame rate uncapped at 2560x1600, where its GPU sets the pace
-// (Old Yharnam 17%, the Nightmare of Mensis 8%, Central Yharnam 5%; at
-// 1920x1080 its CPU does, and the frame rate held).
+// were, same build, same tour; the cause never shown (players' RTX 2060s
+// under Windows, no resizable BAR, lost the device in the same
+// post-processing at loading screens: consistent with it, not shown either).
+// Host memory costs that laptop 3.2-3.3% of its frame rate where the GPU sets
+// the pace (1080p uncapped, measured against v0.2.39 at three places; nothing
+// at 60), and an RTX 4070 without resizable BAR under Linux 5-17% uncapped at
+// 2560x1600 (Old Yharnam 17%, the Nightmare of Mensis 8%, Central Yharnam 5%).
+// Several releases since ran with them in video memory, the laptop's loading
+// screens in them with no such loss.
 // BBHOST_RINGS_IN_VRAM=1: video memory on any discrete GPU, whatever the
 // budget says (a measurement); =0: host memory everywhere. Each one goes there
 // only while the heap's budget leaves room for it (ring_fits_budget).
 bool rings_in_vram() {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_RINGS_IN_VRAM");
-        if (e && *e) return e[0] == '1';
+        if (e && *e) {
+            const bool vram = e[0] == '1';
+            if (!vram)
+                host_log("gpu: the rings the CPU writes in host memory (BBHOST_RINGS_IN_VRAM=0): every shader's constant reads cross the "
+                         "bus - the placement for a GPU that stops responding in loading screens with them in video memory, a few "
+                         "percent of the frame rate where the GPU sets the pace");
+            return vram;
+        }
 #if defined(_WIN32)
         constexpr bool kWindowsHost = true;
 #else
         constexpr bool kWindowsHost = false;
 #endif
-        const bool vram = rings_in_vram_by_default(g.integrated, g.vendor_id, kWindowsHost);
-        if (!vram && !g.integrated)
-            host_log("gpu: the rings the CPU writes in host memory, as on every NVIDIA GPU under Windows (BBHOST_RINGS_IN_VRAM=1: in "
-                     "video memory)");
+        const bool vram = rings_in_vram_by_default(g.integrated);
+        if (vram && kWindowsHost && g.vendor_id == 0x10de)
+            host_log("gpu: the rings the CPU writes in video memory, by the heap's budget, as on every discrete GPU "
+                     "(BBHOST_RINGS_IN_VRAM=0: in host memory, if the GPU stops responding in loading screens)");
         return vram;
     }();
     return on;

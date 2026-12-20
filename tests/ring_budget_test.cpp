@@ -47,19 +47,13 @@ void test_ring_budget() {
 }
 
 void test_rings_default() {
-    const std::uint32_t nvidia = 0x10de, amd = 0x1002;
-    // NVIDIA's GPUs: host memory under Windows (an RTX 3070 Ti Laptop GPU lost
-    // the device in loading screens with the rings in video memory), video
-    // memory under Linux (no such loss seen; host memory cost an RTX 4070
-    // 5-17% of its frame rate uncapped at 2560x1600).
-    CHECK(!rings_in_vram_by_default(false, nvidia, true));
-    CHECK(rings_in_vram_by_default(false, nvidia, false));
-    // AMD's discrete GPUs: video memory under both.
-    CHECK(rings_in_vram_by_default(false, amd, true));
-    CHECK(rings_in_vram_by_default(false, amd, false));
-    // An integrated GPU: host memory, its video memory being the same RAM.
-    CHECK(!rings_in_vram_by_default(true, amd, true));
-    CHECK(!rings_in_vram_by_default(true, amd, false));
+    // Every discrete GPU, NVIDIA's under Windows included: video memory, by the
+    // heap's budget (the placement of every release up to v0.2.39; host memory
+    // cost an RTX 3070 Ti Laptop GPU 3.2-3.3% of its frame rate where the GPU
+    // sets the pace, BBHOST_RINGS_IN_VRAM=0 keeps it). An integrated GPU: host
+    // memory, its video memory being the same RAM.
+    CHECK(rings_in_vram_by_default(false));
+    CHECK(!rings_in_vram_by_default(true));
 }
 
 }  // namespace

@@ -283,7 +283,14 @@ run-bbhost.bat (`BBHOST_GPU_CHECKPOINTS=markers` before the command on Linux)
 marks the whole game, at some cost to the frame rate (`amd`, its first name,
 does the same). Overlays that hook Vulkan are a common cause: OBS's game capture is
 kept out automatically on AMD cards (`[video] obs_capture` changes that), and
-OBS's Window Capture records bbhost without any hook.
+OBS's Window Capture records bbhost without any hook. If it happens in loading
+screens on an NVIDIA card under Windows, `set BBHOST_RINGS_IN_VRAM=0` keeps the
+buffers the CPU writes every frame (the constants and parameters every draw
+reads) in system memory instead of video memory: an RTX 3070 Ti Laptop GPU lost
+the device in loading screens 5 times in 1,484 with them in video memory in
+November and in none of 1,870 with them in system memory, which costs it about
+3% of the frame rate where the GPU sets the pace. Releases since run with them
+in video memory, as every release up to v0.2.39 did.
 
 **A crash just after arriving somewhere, with `fmod ring:` in the log.** FMOD,
 the game's sound library, lists every sound it has loaded, and it frees the one
