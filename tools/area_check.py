@@ -81,7 +81,6 @@ import hashlib
 import json
 import math
 import os
-os.environ.setdefault("BBHOST_TOOLING", "1")  # the log and reports these runs read (off by default since v0.2.38)
 from pathlib import Path
 import platform
 import re
@@ -1977,8 +1976,22 @@ def prepare_pass(pass_dir, kind, areas, opts, paths):
     return plan
 
 
-def game_env(settings):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("BBHOST_", "GCN2SPV_"))}
+# What every game these harnesses start has unless its run says otherwise: the
+# log and the reports they read (tooling is off by default since v0.2.38). The
+# caller's environment may set these (BBHOST_TOOLING=0 measures with it off),
+# and a run's own settings and its --env ones override both.
+HARNESS_DEFAULTS = {"BBHOST_TOOLING": "1"}
+
+
+def game_env(settings, environ=None):
+    """The game's environment for one run: the caller's (`environ`, the
+    process's by default) without its BBHOST_ and GCN2SPV_ variables - a run's
+    settings are its own, not whatever the shell that started the harness
+    carries - then the harness's defaults (HARNESS_DEFAULTS, which the caller's
+    environment may set), then the run's own settings, --env's among them."""
+    environ = os.environ if environ is None else environ
+    env = {k: v for k, v in environ.items() if not k.startswith(("BBHOST_", "GCN2SPV_"))}
+    env.update({k: environ.get(k, v) for k, v in HARNESS_DEFAULTS.items()})
     env.update(settings)
     env["SDL_AUDIO_DRIVER"] = "dummy"  # a test run makes no sound on the machine it runs on
     return env

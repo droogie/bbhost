@@ -1204,5 +1204,40 @@ class EndToEndTest(unittest.TestCase):
         self.assertTrue((self.d / "ab" / "ab.txt").is_file())
 
 
+class GameEnvTest(unittest.TestCase):
+    """The game's environment for a run (game_env): the harness's defaults -
+    the log and the reports these runs read - reach the game, the caller's
+    other BBHOST_ and GCN2SPV_ variables do not, and the run's own settings,
+    --env's among them, have the last word."""
+
+    OPTS = {"pipeline_cache": True, "fps": 60, "start": 8, "captures": 0, "env": []}
+
+    def test_the_defaults_reach_the_game(self):
+        settings = ac.pass_settings(Path("/tmp/pass"), ["central-yharnam"], dict(self.OPTS), "perf")
+        env = ac.game_env(settings, environ={"PATH": "/usr/bin", "BBHOST_STRAY": "1", "GCN2SPV_DUMP": "1"})
+        self.assertEqual(env["BBHOST_TOOLING"], "1")
+        self.assertEqual(env["BBHOST_TEST_WARP"], "1")
+        self.assertEqual(env["PATH"], "/usr/bin")
+        self.assertEqual(env["SDL_AUDIO_DRIVER"], "dummy")
+        self.assertNotIn("BBHOST_STRAY", env)
+        self.assertNotIn("GCN2SPV_DUMP", env)
+
+    def test_the_caller_may_set_a_default(self):
+        self.assertEqual(ac.game_env({}, environ={"BBHOST_TOOLING": "0"})["BBHOST_TOOLING"], "0")
+
+    def test_env_has_the_last_word(self):
+        opts = dict(self.OPTS, env=["BBHOST_TOOLING=0", "BBHOST_HOST_LISTS_PROVE=1"])
+        settings = ac.pass_settings(Path("/tmp/pass"), ["central-yharnam"], opts, "perf")
+        env = ac.game_env(settings, environ={"BBHOST_TOOLING": "1", "BBHOST_HOST_LISTS_PROVE": "0"})
+        self.assertEqual(env["BBHOST_TOOLING"], "0")
+        self.assertEqual(env["BBHOST_HOST_LISTS_PROVE"], "1")
+
+    def test_the_process_environment_by_default(self):
+        with mock.patch.dict(ac.os.environ, {"BBHOST_STRAY": "1"}, clear=False):
+            env = ac.game_env({})
+        self.assertEqual(env["BBHOST_TOOLING"], ac.os.environ.get("BBHOST_TOOLING", "1"))
+        self.assertNotIn("BBHOST_STRAY", env)
+
+
 if __name__ == "__main__":
     unittest.main()
