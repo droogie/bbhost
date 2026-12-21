@@ -3694,6 +3694,7 @@ std::uint64_t pipeline_key(const DrawState& s, std::uint64_t vs_hash, std::uint6
     return fnv1a(&k, bytes);
 }
 
+
 // Path-only translation cache: the resource paths of a program do not depend
 // on the draw state, so one default translation per code hash tells us which
 // T#s to resolve before the real (dimension-aware) translation.
@@ -5759,6 +5760,157 @@ const FetchProgram* tess_ls_fetch_program(const DrawState& s) {
     if (t_replaying || !s.ls_fetch_va) return nullptr;
     return fetch_program_at(s.ls_fetch_va);
 }
+
+// ---- The hull prebuild's shadow (BBHOST_LOG_TESS_CREATIONS=1, checks) --------
+// At each native hull pipeline's first draw, what a prebuild would have had:
+// (1) its fixed state (the state objects' ids or registers, colour masks,
+// formats, VTE, CB shader mask - pipeline_key's) against the pipelines its
+// pixel shader was drawn with earlier without tessellation (the material's
+// plain sibling: "_Gbuf.vpo" beside "_Gbuf_PN.vpo"), which would let a whole
+// pipeline be prebuilt with no link; (2) its tessellation state against what
+// the bundles' containers say (their Gnm structures after the Shdr header,
+// dwords as gx_hull_layout reads the objects'). One line a pipeline; nothing
+// is built.
+struct ShadowFixed {
+    std::uint32_t state[12] = {}, color_mask[8] = {}, formats[9] = {}, vte = 0, cb_shader_mask = 0;
+    bool operator==(const ShadowFixed& o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
+};
+ShadowFixed shadow_fixed_of(const DrawState& s) {
+    ShadowFixed f;
+    if (s.gx_blend) {
+        std::memcpy(f.state, s.gx_ids, sizeof(s.gx_ids));
+        if (g_clip_control) f.state[11] = s.clip_cntl & kDxRasterizationKill;
+    } else {
+        f.state[0] = s.depth_control;
+        f.state[1] = s.stencil_control;
+        std::memcpy(f.state + 2, s.blend, sizeof(s.blend));
+        f.state[10] = s.su_sc_mode;
+        f.state[11] = s.clip_cntl;
+    }
+    std::memcpy(f.color_mask, s.color_mask, sizeof(f.color_mask));
+    for (int t = 0; t < 8; ++t) f.formats[t] = s.color[t] ? static_cast<std::uint32_t>(s.color[t]->format) : 0u;
+    f.formats[8] = s.depth ? static_cast<std::uint32_t>(s.depth->format) : 0u;
+    f.vte = s.vte_cntl;
+    f.cb_shader_mask = s.cb_shader_mask;
+    return f;
+}
+struct ShadowSibling {
+    ShadowFixed fixed;
+    std::string vs;
+    std::uint64_t flip = 0;
+};
+std::mutex g_shadow_mu;
+std::unordered_map<std::string, std::vector<ShadowSibling>> g_shadow_siblings;  // by pixel shader; under g_shadow_mu
+std::atomic<std::uint64_t> g_shadow_n[3] = {};  // hull pipelines with a sibling of the same fixed state, with siblings but none the same, with none
+// A container's Gnm structure (the 16 dwords after its Shdr header) and its code, by program name; false when the
+// bundles do not hold it.
+bool shadow_container(const std::string& name, std::uint32_t regs[16], std::vector<std::uint32_t>* code) {
+    const std::shared_ptr<const std::vector<std::uint8_t>> c = shader_bundle_container(name);
+    if (!c) return false;
+    std::size_t shdr = 0;
+    while (shdr + 0x60 <= c->size() && shdr < 0x100 && std::memcmp(c->data() + shdr, "Shdr", 4) != 0) ++shdr;
+    if (shdr + 0x60 > c->size() || shdr >= 0x100) return false;
+    std::memcpy(regs, c->data() + shdr + 16, 64);
+    if (code) {
+        gcn::ShaderCode sc;
+        if (!gcn::shader_code(*c, sc)) return false;
+        *code = std::move(sc.words);
+    }
+    return true;
+}
+void hull_shadow(const DrawState& s, const std::string& vs_name, const std::string& ps_name, bool tess_native, const std::vector<std::uint32_t>& vs_words,
+                 const std::vector<std::uint32_t>& ps_words) {
+    const ShadowFixed f = shadow_fixed_of(s);
+    if (!tess_native) {
+        if (s.tess_hw || s.domain_level || s.gs || ps_name.empty()) return;
+        std::lock_guard<std::mutex> lk(g_shadow_mu);
+        std::vector<ShadowSibling>& v = g_shadow_siblings[ps_name];
+        for (const ShadowSibling& o : v) {
+            if (o.fixed == f) return;
+        }
+        if (v.size() < 32) v.push_back({f, vs_name, hle_video_flip_count()});
+        return;
+    }
+    // (1) the siblings
+    std::vector<ShadowSibling> sib;
+    {
+        std::lock_guard<std::mutex> lk(g_shadow_mu);
+        if (const auto it = g_shadow_siblings.find(ps_name); it != g_shadow_siblings.end()) sib = it->second;
+    }
+    std::string fixed_say;
+    int verdict = 2;
+    if (!sib.empty()) {
+        verdict = 1;
+        const ShadowSibling* best = nullptr;
+        int best_diff = 1 << 30;
+        for (const ShadowSibling& o : sib) {
+            int d = 0;
+            for (int k = 0; k < 12; ++k) d += o.fixed.state[k] != f.state[k];
+            for (int k = 0; k < 8; ++k) d += o.fixed.color_mask[k] != f.color_mask[k];
+            for (int k = 0; k < 9; ++k) d += o.fixed.formats[k] != f.formats[k];
+            d += (o.fixed.vte != f.vte) + (o.fixed.cb_shader_mask != f.cb_shader_mask);
+            if (d < best_diff) best_diff = d, best = &o;
+        }
+        if (best_diff == 0) {
+            verdict = 0;
+            fixed_say = "the same as its sibling VS " + best->vs + "'s (" + std::to_string(sib.size()) + " sibling states)";
+        } else {
+            std::string what;
+            for (int k = 0; k < 12; ++k) {
+                if (best->fixed.state[k] != f.state[k]) what += " state[" + std::to_string(k) + "]";
+            }
+            for (int k = 0; k < 8; ++k) {
+                if (best->fixed.color_mask[k] != f.color_mask[k]) what += " mask[" + std::to_string(k) + "]";
+            }
+            for (int k = 0; k < 9; ++k) {
+                if (best->fixed.formats[k] != f.formats[k]) what += " format[" + std::to_string(k) + "]";
+            }
+            if (best->fixed.vte != f.vte) what += " vte";
+            if (best->fixed.cb_shader_mask != f.cb_shader_mask) what += " cb-mask";
+            fixed_say = "none of " + std::to_string(sib.size()) + " sibling states the same; the closest (VS " + best->vs + ") differs in" + what;
+        }
+    } else {
+        fixed_say = "no draw of its pixel shader without tessellation before it";
+    }
+    g_shadow_n[verdict].fetch_add(1, std::memory_order_relaxed);
+    // (2) the tessellation state against the containers
+    const CachedProgram* ls = tess_program(s, 0);
+    const CachedProgram* hs = tess_program(s, 1);
+    std::uint32_t lr[16] = {}, hr[16] = {}, dr[16] = {}, pr[16] = {};
+    std::vector<std::uint32_t> lc, hc, dc, pc;
+    const bool have_ls = ls && shadow_container(ls->name, lr, &lc), have_hs = hs && shadow_container(hs->name, hr, &hc);
+    const bool have_ds = shadow_container(vs_name, dr, &dc), have_ps = shadow_container(ps_name, pr, &pc);
+    std::string tess_say;
+    if (!have_ls || !have_hs || !have_ds || !have_ps) {
+        tess_say = std::string("containers missing:") + (have_ls ? "" : " LS") + (have_hs ? "" : " hull") + (have_ds ? "" : " domain") + (have_ps ? "" : " pixel");
+    } else {
+        const std::uint32_t in_cp = hr[9], out_cp = hr[10], npc = hr[11], cp_stride = hr[12], ls_stride = lr[7];
+        const std::uint32_t inputs = in_cp * ls_stride, outputs = out_cp * cp_stride, consts = npc * 16;
+        const std::uint32_t tc[9] = {ls_stride, cp_stride, 1, inputs, consts, inputs + outputs, outputs, 0, hr[15]};
+        const std::uint32_t window = (inputs + outputs + consts + 15) & ~15u;
+        std::string diff;
+        if (std::memcmp(tc, s.tess_constants, sizeof(tc)) != 0) diff += " tess-constants";
+        if (window != s.tess_window) diff += " window";
+        if (in_cp != s.tess_control_points) diff += " control-points";
+        if (lc != ls->words) diff += " LS-code";
+        if (hc != hs->words) diff += " hull-code";
+        if (dc != vs_words) diff += " domain-code";
+        if (pc != ps_words) diff += " pixel-code";
+        char regs[600];
+        std::snprintf(regs, sizeof(regs),
+                      "; draw: ls_rsrc %08x %08x hs_rsrc %08x %08x vs_rsrc %08x %08x vs_out_cntl %08x ps_rsrc %08x %08x ps_input_ena %08x | "
+                      "LS dw0-8 %08x %08x %08x %08x %08x %08x %08x %08x %08x | hull dw0-8 %08x %08x %08x %08x %08x %08x %08x %08x %08x | "
+                      "domain dw0-8 %08x %08x %08x %08x %08x %08x %08x %08x %08x | pixel dw0-8 %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+                      s.ls_rsrc1, s.ls_rsrc2, s.hs_rsrc1, s.hs_rsrc2, s.vs_rsrc1, s.vs_rsrc2, s.vs_out_cntl, s.ps_rsrc1, s.ps_rsrc2, s.ps_input_ena,
+                      lr[0], lr[1], lr[2], lr[3], lr[4], lr[5], lr[6], lr[7], lr[8], hr[0], hr[1], hr[2], hr[3], hr[4], hr[5], hr[6], hr[7], hr[8],
+                      dr[0], dr[1], dr[2], dr[3], dr[4], dr[5], dr[6], dr[7], dr[8], pr[0], pr[1], pr[2], pr[3], pr[4], pr[5], pr[6], pr[7], pr[8]);
+        tess_say = (diff.empty() ? std::string("tessellation constants, window, control points and all four programs' code as the containers give them")
+                                 : "differs from the containers in" + diff) + regs;
+    }
+    host_log("render: hull prebuild shadow: %s+%s (LS %s, hull %s): fixed state %s; %s", vs_name.c_str(), ps_name.c_str(), ls ? ls->name.c_str() : "?",
+             hs ? hs->name.c_str() : "?", fixed_say.c_str(), tess_say.c_str());
+}
+
 std::uint64_t tess_hull_key(const DrawState& s, const CachedProgram& hs) {
     const std::uint32_t k[6] = {s.hs_rsrc1, s.hs_rsrc2, s.tess_window, s.tess_control_points,
                                 (s.tess_quads ? 1u : 0u) | (s.tess_cw ? 2u : 0u) | static_cast<std::uint32_t>(s.tess_spacing) << 2,
@@ -11889,6 +12041,11 @@ void precompile_report() {
     std::string reasons;
     for (const auto& [why, count] : w.fail_reasons) reasons += " " + why + " x" + std::to_string(count) + ";";
     if (!reasons.empty()) host_log("render: pixel shaders not compiled at creation, by reason:%s", reasons.c_str());
+    if (g_shadow_n[0].load() || g_shadow_n[1].load() || g_shadow_n[2].load()) {
+        host_log("render: hull prebuild shadow: native hull pipelines whose fixed state a sibling pipeline of their pixel shader had: %llu; "
+                 "with siblings, none the same: %llu; with no sibling drawn before: %llu", static_cast<unsigned long long>(g_shadow_n[0].load()),
+                 static_cast<unsigned long long>(g_shadow_n[1].load()), static_cast<unsigned long long>(g_shadow_n[2].load()));
+    }
     if (g_layout_copies_made.load() || g_layout_copies_failed.load()) {
         host_log("render: input layouts copied for the hull prebuild: %llu (%llu not readable); hull draws' LS checks: %llu match, %llu without a "
                  "copy, %llu with another fetch shader, %llu differ", static_cast<unsigned long long>(g_layout_copies_made.load()),
@@ -26046,6 +26203,7 @@ static bool draw_impl(const GpuDraw& d) {
     // A native hull pipeline is its own no-fallback variant, lifted, and is
     // built here: until it is, the draw has no other way to be drawn native.
     const bool tess_native = t_tess && t_tess->native;
+    if (g_log_tess_creations && !part && !gfx_lookup(key)) hull_shadow(s, vs_name, ps_name, tess_native, vs_words, ps_words);
     if (tess_native) {
         // Built here, in order (tess_native_async): the draw waits for it once. With BBHOST_TESS_NATIVE_ASYNC=1 a
         // worker builds it, its lifts and its compile off the command processor, and until then the draw goes
