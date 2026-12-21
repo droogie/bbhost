@@ -2985,7 +2985,7 @@ void gpu_writes_note_locked(std::uint64_t va, std::uint64_t bytes) {
     const std::uint64_t serial = g.flushes;  // the recording under way
     // (only a write the pages' tables hold: gpu_writes_exact_pending_locked asks them first)
     const bool tabled = bytes <= kSmallWrite || ((va + bytes - 1) >> kPageShift) - (va >> kPageShift) <= (1u << 16);
-    if (tabled && vertex_recorded_mode() == vtx_recorded::Mode::kOn) {
+    if (tabled && vertex_recorded_mode() != vtx_recorded::Mode::kOff) {  // (=compare asks them too: what the switch would)
         if (g_exact_writes.size() >= 1024) exact_writes_retire_locked();
         if (g_exact_writes.size() < 65536) g_exact_writes.push_back({va, va + bytes, serial});
     }

@@ -19648,7 +19648,7 @@ int vertex_owner(const GxDrawObjects& o, std::uint32_t slot, std::uint64_t va, i
 // the old path gives the draw - at once where those are on the CPU (a copy version's, a snapshot's, guest memory with
 // no GPU write over it still to land), else once the draw's submission has run, from guest memory then, unless a
 // copy-back or a Map of the buffer came after the draw.
-enum RecCmp : int { kRcSame, kRcDiffer, kRcSameLater, kRcDifferLater, kRcLong, kRcNoModel, kRcNotServed, kRcAfter, kRcOutcomes };
+enum RecCmp : int { kRcSame, kRcDiffer, kRcSameLater, kRcDifferLater, kRcLong, kRcNoModel, kRcNotServed, kRcAfter, kRcGpuWrite, kRcOutcomes };
 const char* const kRecCmpName[kRcOutcomes] = {"the same",
                                               "DIFFERING",
                                               "the same once their submission ran",
@@ -19656,13 +19656,15 @@ const char* const kRecCmpName[kRcOutcomes] = {"the same",
                                               "not compared: over 1 MiB",
                                               "not compared: a copy-back the old path left to the GPU still to land",
                                               "not compared: the old path's bytes are not guest memory's (a window)",
-                                              "not compared: a copy-back or a Map of the buffer after the draw"};
+                                              "not compared: a copy-back or a Map of the buffer after the draw",
+                                              "not compared: a GPU write over it still to land (the switch reads it in place)"};
 std::atomic<std::uint64_t> g_rcmp[2][vtx_recorded::kClasses][kRcOutcomes] = {};
 int g_rcmp_logged = 0;  // under g.mu
 struct RecCmpLater {
     std::uint64_t va, bytes, hash, serial, seq;
     int cls;
     bool index;
+    std::vector<std::uint8_t> mine;  // the copy the switch would make, as the draw recorded it
 };
 std::vector<RecCmpLater> g_rcmp_later;  // under g.mu
 std::uint64_t g_rcmp_seq = 0;           // under g.mu: copy-backs and Maps of a buffer's own memory, in stream order
@@ -19700,9 +19702,10 @@ void recorded_compare_retire_locked() {
     if (g_rcmp_later.empty()) return;
     std::size_t keep = 0;
     static std::vector<std::uint8_t> now;
-    for (const RecCmpLater& e : g_rcmp_later) {
+    for (RecCmpLater& e : g_rcmp_later) {
         if (e.serial >= g.completed_submits) {
-            g_rcmp_later[keep++] = e;
+            if (&g_rcmp_later[keep] != &e) g_rcmp_later[keep] = std::move(e);
+            ++keep;
             continue;
         }
         bool after = false;
@@ -19711,11 +19714,14 @@ void recorded_compare_retire_locked() {
             bump(g_rcmp[e.index][e.cls][kRcAfter]);
             continue;
         }
+        // Memory as it stands, taken once and compared from the copy (a writer racing the compare changes neither).
         now.resize(e.bytes);
         std::memcpy(now.data(), recorded_source(e.va, e.bytes), e.bytes);
-        const bool same = fnv1a(now.data(), e.bytes) == e.hash;
+        const bool same = e.mine.size() == e.bytes ? std::memcmp(now.data(), e.mine.data(), e.bytes) == 0 : fnv1a(now.data(), e.bytes) == e.hash;
         bump(g_rcmp[e.index][e.cls][same ? kRcSameLater : kRcDifferLater]);
-        if (!same) recorded_compare_log_locked("once its submission ran:", e.cls, e.index, e.va, e.bytes, nullptr, nullptr, kServedInPlace);
+        if (!same)
+            recorded_compare_log_locked("once its submission ran (the switch's copy at the draw against memory then):", e.cls, e.index, e.va,
+                                        e.bytes, e.mine.size() == e.bytes ? e.mine.data() : nullptr, now.data(), kServedInPlace);
     }
     g_rcmp_later.resize(keep);
     // The events no compare still waiting can meet: older than every one of them.
@@ -19754,8 +19760,15 @@ void recorded_compare_locked(int cls, bool index, std::uint64_t va, std::uint64_
         return;
     }
     if (!old_bytes) {
+        // A GPU write over the bytes still to land: the switch leaves such a dynamic buffer's record to the old path (it is
+        // read in place, after the write) - not a copy it would make.
+        if (cls == vtx_recorded::kClassDynamic && gpu_writes_exact_pending_locked(va, bytes)) {
+            bump(g_rcmp[index][cls][kRcGpuWrite]);
+            return;
+        }
         if (gpu_writes_pending_locked(va, bytes)) {  // what the GPU reads lands first: compared once it has
-            g_rcmp_later.push_back({va, bytes, fnv1a(mine.data(), bytes), g.flushes, g_rcmp_seq, cls, index});
+            g_rcmp_later.push_back({va, bytes, fnv1a(mine.data(), bytes), g.flushes, g_rcmp_seq, cls, index,
+                                    std::vector<std::uint8_t>(mine.begin(), mine.begin() + static_cast<std::ptrdiff_t>(bytes))});
             return;
         }
         theirs.resize(bytes);
