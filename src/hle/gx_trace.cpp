@@ -920,9 +920,13 @@ void build_vertex_table(GxRec& r, std::uint64_t s) {
         const std::uint64_t base = (renamed ? vertex_buffer_address(r.ctx + 0xb6f8, obj + 0x18) : rd64(obj + 0x20)) +
                                    rd32(s + 0x1a0 + 4 * static_cast<std::uint64_t>(j));
         const std::uint32_t handle = renamed ? 0 : buffer_handle(obj);
-        // D3D11's usage at +0x39 (2: dynamic): a dynamic buffer not renamed in this context is read at its own memory,
-        // which GX's map resolves copy its renamed copies back into (host/vertex_recorded.h).
-        const bool dynamic = !renamed && rd8(obj + 0x39) == 2;
+        // Where the records lie (host/vertex_recorded.h): in the buffer's own memory (+0x20, +0x2c bytes) - a rename
+        // table's entry can name it too - or in a renamed copy. A dynamic buffer (D3D11's usage 2 at +0x39) read at its
+        // own memory reads what GX's map resolves copied back into it.
+        const std::uint64_t home = rd64(obj + 0x20);
+        const bool at_home = base >= home && base - home < std::max<std::uint32_t>(rd32(obj + 0x2c), 1u);
+        const bool dynamic = at_home && rd8(obj + 0x39) == 2;
+        const bool renamed_copy = renamed && !at_home;
         const std::uint32_t count = rd32(obj + 0x2c) / stride;
         for (std::uint32_t e = range & 0xff, end = e + ((range >> 8) & 0xff); e < end; ++e) {
             const std::uint32_t slot = rd32(slot_va + 4 * static_cast<std::uint64_t>(e)) & 0xff;
@@ -944,7 +948,7 @@ void build_vertex_table(GxRec& r, std::uint64_t s) {
             r.vtx_handle[slot] = handle;
             r.vtx_valid = static_cast<std::uint16_t>(r.vtx_valid | (1u << slot));
             const std::uint16_t bit = static_cast<std::uint16_t>(1u << slot), keep = static_cast<std::uint16_t>(~bit);
-            r.vtx_renamed = static_cast<std::uint16_t>(renamed ? r.vtx_renamed | bit : r.vtx_renamed & keep);
+            r.vtx_renamed = static_cast<std::uint16_t>(renamed_copy ? r.vtx_renamed | bit : r.vtx_renamed & keep);
             r.vtx_dynamic = static_cast<std::uint16_t>(dynamic ? r.vtx_dynamic | bit : r.vtx_dynamic & keep);
         }
     }
@@ -1002,7 +1006,13 @@ void snapshot(GxRec& r, std::uint64_t s) {
     const bool ib_renamed = r.ib && (rd32(r.ib + 0x40) & 0xff) != 0;
     r.ib_base = !r.ib ? 0 : ib_renamed ? vertex_buffer_address(r.ctx + 0xb6f8, r.ib + 0x18) : rd64(r.ib + 0x20);
     r.ib_handle = r.ib && !ib_renamed ? buffer_handle(r.ib) : 0;
-    r.ib_kind = !r.ib ? 0 : ib_renamed ? vtx_recorded::kIbRenamed : rd8(r.ib + 0x39) == 2 ? vtx_recorded::kIbDynamic : 0;
+    if (r.ib) {  // (as the vertex records' above: its own memory, a rename table's entry naming it included, or a renamed copy)
+        const std::uint64_t home = rd64(r.ib + 0x20), at = r.ib_base + r.ib_off;
+        const bool at_home = at >= home && at - home < std::max<std::uint32_t>(rd32(r.ib + 0x2c), 1u);
+        r.ib_kind = at_home ? (rd8(r.ib + 0x39) == 2 ? vtx_recorded::kIbDynamic : 0) : ib_renamed ? vtx_recorded::kIbRenamed : 0;
+    } else {
+        r.ib_kind = 0;
+    }
     build_vertex_table(r, s);
     r.blend = rd64(s + 0x4d0);
     r.ds = rd64(s + 0x4d8);
