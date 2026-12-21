@@ -830,13 +830,28 @@ thread_local bool t_prep_pool_thread = false;
 void run_prep(TexturePrep& p) {
     auto t0 = std::chrono::steady_clock::now();
     bool untiled = true;
-    if (p.src_copy) std::memcpy(p.src_copy, p.src + p.src_skip, p.total_src - p.src_skip);
+    // BBHOST_TEX_DETILE=compare (from_copy): the bytes both detilers read are taken once into this thread's buffer,
+    // then copied to the staging the GPU's untile reads; the CPU's detile reads the buffer, not that staging - upload
+    // staging is often write-combined, memory the CPU reads back at a tenth of its speed or less.
+    thread_local std::vector<std::uint8_t> t_snapshot;
+    const std::uint8_t* snapshot = nullptr;
+    if (p.src_copy) {
+        const std::size_t n = p.total_src - p.src_skip;
+        if (p.from_copy && !p.hash_only) {
+            if (t_snapshot.size() < n) t_snapshot.resize(n);
+            std::memcpy(t_snapshot.data(), p.src + p.src_skip, n);
+            std::memcpy(p.src_copy, t_snapshot.data(), n);
+            snapshot = t_snapshot.data();
+        } else {
+            std::memcpy(p.src_copy, p.src + p.src_skip, n);
+        }
+    }
     if (p.hash_only) {
         if (!p.no_hash) upload_hashes(p);
         return;
     }
-    // A level's tiled bytes: from the guest memory, or from the copy (which starts at the first level untiled).
-    auto tiled = [&](std::size_t off) { return p.from_copy && p.src_copy ? p.src_copy + (off - p.src_skip) : p.src + off; };
+    // A level's tiled bytes: from the guest memory, or from the snapshot (which starts at the first level untiled).
+    auto tiled = [&](std::size_t off) { return snapshot ? snapshot + (off - p.src_skip) : p.src + off; };
     for (std::size_t l = p.drop; l < p.levels.size() && untiled; ++l) {
         const Surface::Level& lv = p.levels[l];
         for (std::uint32_t sl = 0; sl < p.slices && untiled; ++sl) {
@@ -848,6 +863,7 @@ void run_prep(TexturePrep& p) {
                                          lv.pitch_e, p.esize, p.bands, sl);
         }
     }
+    if (snapshot && t_snapshot.capacity() > (std::size_t{64} << 20)) std::vector<std::uint8_t>().swap(t_snapshot);  // not kept past 64 MiB
     const std::uint64_t us = us_since(t0);
     g_tex_untile_us.fetch_add(us, std::memory_order_relaxed);
     const int k = p.ahead ? 0 : 1;
@@ -1053,9 +1069,9 @@ void settle_prep(Surface& sf, int site = prep_census::kSettleOther) {
 //   (gpu_untile.cpp), under BBHOST_GPU_UNTILE - 1 (default) where it can, 0 on the CPU always (waited for by the
 //   submission), 2 both, the GPU's feeding the image and the CPU's compared with it once the command buffer retired.
 //   An explicit BBHOST_GPU_UNTILE=1 or 2 asks for this mode, 0 for the CPU's, when BBHOST_TEX_DETILE is not set.
-// compare - as cpu, and the GPU untiles the same tiled bytes beside it: the prep copies them into staging and detiles
-//   that copy, the GPU's untile reads it into a span of its own, and the two are compared byte for byte once the
-//   submission retired (untile_checks_run_locked); the CPU's feeds the image.
+// compare - as cpu, and the GPU untiles the same tiled bytes beside it: the prep takes them into a buffer of its
+//   thread's, copies that into staging for the GPU's untile (into a span of its own) and detiles the buffer, and the
+//   two are compared byte for byte once the submission retired (untile_checks_run_locked); the CPU's feeds the image.
 // Decided at the first upload, once the device is known (an integrated GPU's video memory is the system memory the
 // CPU's detile and copy would cross twice; the GPU's untile reads it once).
 detile::Mode detile_mode() {
