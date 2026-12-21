@@ -1151,7 +1151,7 @@ captures they take - are on by default with a graphics card with room, or one
 with small video memory that has 5,000 MiB or more free at the start, and
 since v0.2.40 with less free too, the homes then in host memory
 (`BBHOST_GXVK_HOMES_SMALL`, below) - not on an integrated GPU, nor with tight
-memory unless `BBHOST_GXVK_HOMES_SMALL=1` - at any frame rate since v0.2.36; before it, under Linux, only where the frame rate could
+memory unless `BBHOST_GXVK_HOMES_SMALL=1` - at any frame rate since v0.2.40; before it, under Linux, only where the frame rate could
 gain from them, above 60 (a fixed rate above 60, or Display-Limited on a
 display above 60 Hz), which `BBHOST_GXVK_HOMES_RATE=0` keeps. Since v0.2.40
 the homes are also on by default on a smaller integrated GPU under Linux (a
@@ -1190,7 +1190,7 @@ level, the GPU's time 2.6% longer), no image pushed to host memory.
 
 **The setups the rule left on the old path: one switch each
 (`BBHOST_GXVK_HOMES_RATE`, `_APU`, `_SMALL`).** Linux at 60 fps and below
-(until v0.2.36), a card under 5,000 MiB free (until v0.2.40), a card with
+(until v0.2.40), a card under 5,000 MiB free (until v0.2.40), a card with
 tight memory and an integrated GPU (but a smaller one under Linux, since
 v0.2.40) keep the path before the homes by default: each of their
 constant buffers is resolved through copy versions, twins and pending GPU
@@ -1198,11 +1198,11 @@ writes on the command processor (and under Windows the run commit is on
 there). Each has a switch: 0 the rule before, 1 its homes on by default
 there, 2 (or `compare`) its homes made there in compare mode - today's path
 bound, each binding checked against the home's mirror. Unset, the rate's is 1
-since v0.2.36, `_SMALL`'s 1 since v0.2.40 under 5,000 MiB free (0 with tight
+since v0.2.40, `_SMALL`'s 1 since v0.2.40 under 5,000 MiB free (0 with tight
 memory) and `_APU`'s 1 on a smaller integrated GPU under Linux (a Steam Deck)
 since v0.2.40, 0 elsewhere. Measured with alternating runs on an RTX 4070 (Linux) and the
 laptop's RTX 3070 Ti and Radeon 680M (Windows):
-- `BBHOST_GXVK_HOMES_RATE=1` (the default since v0.2.36), Linux at 60 fps
+- `BBHOST_GXVK_HOMES_RATE=1` (the default since v0.2.40), Linux at 60 fps
   and below, the pool resting at the cap: at a true 60 at Old Yharnam, the Nightmare of Mensis, Cainhurst's
   courtyard, Central Yharnam, the sewer pit and the Hunter's Dream the frame
   rate and the slowest frames stayed the same and the process's CPU within its

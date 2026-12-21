@@ -82,7 +82,7 @@ log line. Everything a plugin logs is prefixed with `plugin:`.
 
 The API only ever grows. A plugin checks that `api->version` is at least the
 version whose calls it makes, and `api->size` for fields a newer host
-appended. The current version is 29 (`BB_PLUGIN_API_VERSION`).
+appended. The current version is 30 (`BB_PLUGIN_API_VERSION`).
 
 ## Addresses
 
