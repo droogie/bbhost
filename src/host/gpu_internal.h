@@ -874,8 +874,10 @@ std::uint64_t precompile_load_seq();  // loading screens so far
 // The jobs the loading screen now up (or the last) queued: not done yet, and all of them.
 // `boot`: of the pending, the start's (BBHOST_LOAD_HOLD_BOOT).
 void precompile_own_work(std::size_t& pending, std::size_t& queued, std::size_t& boot);
-// The start's compiles were cold (precompile_start_cold): no translation cache, or the driver's cache missing them.
+// The start's compiles were cold (precompile_start_cold): no translation cache, or its pixel shader libraries built over twice as slowly as this device's fastest start yet (over 10 ms without a record).
 bool precompile_start_cold();
+// A start's first 256 pixel shader library builds' time, the record its cold gate compares the next start with.
+void start_pace_note(std::uint64_t n, std::uint64_t us);
 // An input layout GX made (gx_resources.cpp's input-layout creator, on its
 // return): its fetch shader and its vertex records' format words copied for
 // the vertex shader's program, while the objects are alive (render.cpp

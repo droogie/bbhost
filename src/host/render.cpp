@@ -10555,6 +10555,7 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
                                           : VK_NULL_HANDLE;
     t_library_owner = nullptr;
     if (!job.sweep) w.library_us.fetch_add(pl_us_since(t1), std::memory_order_relaxed);
+    if (!job.sweep) start_pace_note(w.done.load(std::memory_order_relaxed) + 1, w.library_us.load(std::memory_order_relaxed));
     // A sweep's module served its library build only.
     const auto drop_module = [&] {
         if (job.sweep && stage.module) vkDestroyShaderModule(g.device, stage.module, nullptr);
@@ -35273,12 +35274,74 @@ void precompile_own_work(std::size_t& pending, std::size_t& queued, std::size_t&
 // The start's compiles were cold: no translation cache, or the driver's
 // cache missing what they built - their pixel shaders' libraries took over
 // 10 ms each on average (from the driver's cache, a millisecond or two).
+// The start's pace (BBHOST_LOAD_HOLD_BOOT's gate): this device's mean pixel shader library build over a start's first
+// 256, kept beside the pipeline cache (precompile-start.txt, with the device, driver and pipeline cache UUID), so a
+// start is cold against the device's own starts: on the RTX a warm start's library builds take ~90 ms each at 16
+// workers - over any fixed bound - where the Deck's take a few. Without a record (a first start, another driver):
+// over 10 ms.
+struct StartPace {
+    std::mutex mu;
+    bool read = false, written = false;
+    std::uint64_t device = 0;
+    double recorded_us = 0;  // 0: none for this device and driver
+};
+StartPace g_start_pace;
+std::uint64_t start_pace_device() {
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(g.phys, &props);
+    const std::uint64_t id = static_cast<std::uint64_t>(props.vendorID) << 32 | props.deviceID;
+    return fnv1a(props.pipelineCacheUUID, VK_UUID_SIZE, id ^ (static_cast<std::uint64_t>(props.driverVersion) << 17));
+}
+std::string start_pace_path() {
+    const std::string m = pipeline_manifest_path();
+    return m.empty() ? m : m.substr(0, m.rfind('/') + 1) + "precompile-start.txt";
+}
+double start_pace_recorded() {
+    std::lock_guard<std::mutex> lk(g_start_pace.mu);
+    if (!g_start_pace.read && g.phys) {
+        g_start_pace.read = true;
+        g_start_pace.device = start_pace_device();
+        std::ifstream in(start_pace_path());
+        std::string dev;
+        double us = 0;
+        if (in >> dev >> us && std::strtoull(dev.c_str(), nullptr, 16) == g_start_pace.device && us > 0) g_start_pace.recorded_us = us;
+        host_log("render: the start's pace: %s", g_start_pace.recorded_us > 0
+                                                      ? ("this device's starts build a pixel shader library in " +
+                                                         std::to_string(static_cast<int>(g_start_pace.recorded_us / 1000)) + " ms")
+                                                            .c_str()
+                                                      : "no record for this device and driver");
+    }
+    return g_start_pace.recorded_us;
+}
+// Once a start has built 256 libraries: their mean, for the next start, where it is this device's fastest yet (a cold
+// start's slower pace never stands for its warm ones). Written once a start.
+std::atomic<bool> g_start_pace_noted{false};
+void start_pace_note(std::uint64_t n, std::uint64_t us) {
+    if (n < 256 || g_start_pace_noted.exchange(true)) return;
+    const double recorded = start_pace_recorded(), mean = static_cast<double>(us) / static_cast<double>(n);
+    if (recorded > 0 && recorded <= mean) return;
+    std::lock_guard<std::mutex> lk(g_start_pace.mu);
+    const std::string path = start_pace_path();
+    if (path.empty()) return;
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        char line[64];
+        std::snprintf(line, sizeof(line), "%016llx %.0f\n", static_cast<unsigned long long>(g_start_pace.device), mean);
+        f << line;
+        if (!f) return;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+}
 bool precompile_start_cold() {
     if (translation_cache_cold()) return true;
     Precompiler* w = g_precompiler.load();
     if (!w) return false;
     const std::uint64_t n = w->done.load(std::memory_order_relaxed), us = w->library_us.load(std::memory_order_relaxed);
-    return n >= 32 && us / n > 10000;
+    if (n < 32) return false;
+    const double mean = static_cast<double>(us) / static_cast<double>(n), recorded = start_pace_recorded();
+    return recorded > 0 ? mean > std::max(10000.0, 2.0 * recorded) : mean > 10000.0;
 }
 std::atomic<bool> g_precompile_quiet{false};  // a quiet time is set (precompile_quiet_tick has work)
 void precompile_quiet(double seconds) {
