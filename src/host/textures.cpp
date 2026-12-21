@@ -2074,13 +2074,16 @@ std::atomic<std::uint64_t> g_stale_newer{0};  // uploads over a GPU writer's mem
 // writer's, with data or mapped since. The writer's resource live: the texture's own resource not reaching into it
 // (our size of the writer overshoots its allocation). A GX texture made without data, or a writer of no known resource
 // (writer_gen 0), is always counted: such an upload reads the memory as the writer left it.
-bool stale_newer(std::uint64_t lo, std::uint64_t writer_base, std::uint64_t writer_gen) {
+bool stale_newer(std::uint64_t lo, std::uint64_t writer_base, std::uint64_t writer_gen, std::uint64_t writer_flip = 0) {
     if (!writer_gen) return false;
     GxResourceInfo mine, writer;
     const bool gx = gx_resource_at(lo, 1, &mine);  // the resource the texture starts in (its layout can reach past it)
     if (gx && !mine.initial_data && !mine.write_seq) return false;
     const bool live = gx_resource_at(writer_base, 1, &writer) && writer.gen == writer_gen;
     if (!live) return !gx || writer_gen < mine.gen;
+    // A GPU write from before the texture's resource was made (writer_flip, a GPU-written texture's last write): its
+    // bytes were an allocation's that the resource replaced - a heap laid out again, as YEBIS's is at every load.
+    if (gx && writer_flip && mine.created_flip > writer_flip) return true;
     return gx && (mine.memory + mine.bytes <= writer.memory || writer.memory + writer.bytes <= mine.memory);
 }
 // The texture's class and the writer's resource, for the STALE? lines.
@@ -2088,10 +2091,11 @@ std::string stale_classes(std::uint64_t lo, std::uint64_t writer_base, std::uint
     GxResourceInfo mine, writer;
     const bool gx = gx_resource_at(lo, 1, &mine);
     const bool live = writer_gen && gx_resource_at(writer_base, 1, &writer) && writer.gen == writer_gen;
-    char buf[192];
-    std::snprintf(buf, sizeof buf, "the texture %s, generation %llu; the writer's resource generation %llu, %s",
+    char buf[256];
+    std::snprintf(buf, sizeof buf, "the texture %s, generation %llu made at flip %llu; the writer's resource generation %llu, %s",
                   !gx ? "on no GX resource" : mine.initial_data ? "made with data" : mine.write_seq ? "made without data, mapped since" : "made without data",
-                  static_cast<unsigned long long>(gx ? mine.gen : 0), static_cast<unsigned long long>(writer_gen), live ? "live" : "gone or none");
+                  static_cast<unsigned long long>(gx ? mine.gen : 0), static_cast<unsigned long long>(gx ? mine.created_flip : 0),
+                  static_cast<unsigned long long>(writer_gen), live ? "live" : "gone or none");
     return buf;
 }
 void check_stale_upload(const Surface& sf) {
@@ -2131,7 +2135,7 @@ void check_stale_upload(const Surface& sf) {
     }
     if (!owner) return;
     const std::uint64_t owner_base = owner->gx_memory ? owner->gx_memory : owner->base;
-    if (stale_newer(lo, owner_base, owner->gx_registered ? owner->gx_gen : 0)) {
+    if (stale_newer(lo, owner_base, owner->gx_registered ? owner->gx_gen : 0, owner->written_flip)) {
         g_stale_newer.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -2140,10 +2144,21 @@ void check_stale_upload(const Surface& sf) {
               static_cast<unsigned long long>(lo), sf.width, sf.height, static_cast<int>(sf.format), static_cast<unsigned long long>(owner->base),
               owner->width, owner->height, static_cast<int>(owner->format));
     if (g_stale_logged.fetch_add(1, std::memory_order_relaxed) < g_stale_log) {
-        host_log("texture: STALE? 0x%llx %ux%u vkformat %d uploaded from memory GPU-written texture 0x%llx %ux%u vkformat %d holds (flip %llu; %s)",
+        // Where the writer's bytes fall in this texture's layout: the level and its range, and the two layouts.
+        int lvl = -1;
+        for (std::size_t l = 0; l < sf.levels.size(); ++l) {
+            const std::size_t a = sf.levels[l].src_off, b = a + sf.levels[l].src_slice_bytes * std::max<std::uint32_t>(1, sf.slices);
+            if (owner->base >= lo + a && owner->base < lo + b) lvl = static_cast<int>(l);
+        }
+        host_log("texture: STALE? 0x%llx %ux%u vkformat %d uploaded from memory GPU-written texture 0x%llx %ux%u vkformat %d holds (flip %llu; %s; "
+                 "the texture: tiling %u, %zu levels, pitch %u, %zu bytes, the writer's first byte in its level %d; the writer: tiling %u, "
+                 "%zu levels, %zu bytes, written at flip %llu (this texture's last write flip %llu, GPU-written %d); its resource [0x%llx, +0x%llx))",
                  static_cast<unsigned long long>(lo), sf.width, sf.height, static_cast<int>(sf.format), static_cast<unsigned long long>(owner->base),
                  owner->width, owner->height, static_cast<int>(owner->format), static_cast<unsigned long long>(hle_video_flip_count()),
-                 stale_classes(lo, owner_base, owner->gx_registered ? owner->gx_gen : 0).c_str());
+                 stale_classes(lo, owner_base, owner->gx_registered ? owner->gx_gen : 0).c_str(), sf.tiling, sf.levels.size(), sf.pitch_e,
+                 sf.total_src, lvl, owner->tiling, owner->levels.size(), owner->total_src, static_cast<unsigned long long>(owner->written_flip),
+                 static_cast<unsigned long long>(sf.written_flip), sf.gpu_written ? 1 : 0, static_cast<unsigned long long>(owner->gx_memory),
+                 static_cast<unsigned long long>(owner->gx_bytes));
     }
 }
 
