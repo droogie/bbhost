@@ -9779,8 +9779,8 @@ Precompiler& precompiler() {
     }();
     return *p;
 }
-// On by default on a discrete GPU, off on an integrated one until it is
-// measured there (the Steam Deck at 15 W): `name`=1 or =0 sets it anywhere.
+// On by default on a discrete GPU, off on an integrated one: `name`=1 or =0
+// sets it anywhere.
 // Asked once the device is known (a job's, a compile's), and kept.
 bool on_discrete_by_default(const char* name, std::atomic<int>& v) {
     int k = v.load(std::memory_order_relaxed);
@@ -9802,7 +9802,9 @@ bool on_discrete_by_default(const char* name, std::atomic<int>& v) {
 // The boot rule (BBHOST_LOAD_HOLD_BOOT: a cold start's first load also waits
 // for the start's queue, precompile_start_cold) is on by default on a
 // discrete GPU - the RTX 4090's exclusive rounds: a 10 s cap at the knee of
-// its curve, warm loads unchanged - and off on an integrated one for now.
+// its curve, warm loads unchanged - and off on an integrated one: on the
+// Steam Deck at 15 W its 10 s more of loading screen took only ~0.3 s of
+// hitches off the first two areas.
 bool load_hold_boot() {
     static std::atomic<int> v{-1};
     return on_discrete_by_default("BBHOST_LOAD_HOLD_BOOT", v);
@@ -10395,8 +10397,8 @@ void precompile_salted(const std::string& name, std::uint64_t key, bool vertex, 
 // The pixel shaders' clip twins (BBHOST_PREDICT_PS_CLIP; on by default on a
 // discrete GPU - the RTX 4090's exclusive rounds: Moonside Lake's first visit
 // 1668 ms of hitches to 580, with the hull prebuild - and off on an integrated
-// one until it is measured where compile headroom is short, the Steam Deck's
-// 901 more compiles at its first start): a
+// one: on the Steam Deck at 15 W, where compile headroom is short, its 901 more
+// compiles at the first start left the first frames no better): a
 // draw of a vertex shader with clip distances discards by them in its pixel
 // shader (ps_clip_discard_count), a variant only the pair decides - at Moonside
 // Lake four of them, each a library built on the command processor (~120 ms)
