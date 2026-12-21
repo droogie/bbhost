@@ -880,7 +880,8 @@ bool precompile_start_cold();
 // return): its fetch shader and its vertex records' format words copied for
 // the vertex shader's program, while the objects are alive (render.cpp
 // LayoutCopy) - for building a hull draw's LS ahead of the draw.
-void note_input_layout(std::uint64_t layout, std::uint64_t vs_object);
+// `elements`, `count`: the creator's element descriptions (7 dwords each: semantic, index, ..., stream at 3, offset at 4, format at 5).
+void note_input_layout(std::uint64_t layout, std::uint64_t vs_object, std::uint64_t elements, std::uint64_t count);
 // Fewer precompile workers for that long (a wait's end, BBHOST_LOAD_HOLD_QUIET_S); the tick gives them back after.
 void precompile_quiet(double seconds);
 void precompile_quiet_tick();

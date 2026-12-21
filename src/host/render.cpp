@@ -4980,13 +4980,17 @@ struct LayoutCopy {
     std::uint32_t w3[16] = {};
     std::uint32_t w1[16] = {};  // word 1 (its stride in bits 16-29, if the template carries one)
     std::uint32_t modifier = 0;  // +0x40: the fetch shader's rsrc1 bits, ORed into its LS's (build_inputs)
+    std::uint32_t w0[16] = {};   // word 0: the element's offset in its stream (Gnmx's generator puts it there)
+    // The creator's element descriptions, 7 dwords each (dword 3 the stream, 4 the offset, 5 the format): which
+    // records share a stream, so a binding.
+    std::vector<std::array<std::uint32_t, 7>> elements;
     std::uint64_t flip = 0;
 };
 std::mutex g_layout_copies_mu;
 std::unordered_map<std::string, std::vector<LayoutCopy>> g_layout_copies;  // under g_layout_copies_mu
 std::atomic<std::uint64_t> g_layout_copies_made{0}, g_layout_copies_failed{0};
 void queue_hull_prebuild(const std::string& ls);  // the hull prebuild (BBHOST_HULL_PREBUILD=1), defined with the recipe shadow
-void copy_input_layout(std::uint64_t layout, std::uint64_t vs_object) {
+void copy_input_layout(std::uint64_t layout, std::uint64_t vs_object, std::uint64_t elements, std::uint64_t count) {
     const auto rd64 = [](std::uint64_t va, std::uint64_t& v) {
         if (!va || !hle_kernel_va_mapped(va, 8)) return false;
         std::memcpy(&v, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), 8);
@@ -5025,17 +5029,22 @@ void copy_input_layout(std::uint64_t layout, std::uint64_t vs_object) {
     }
     c.fetch_hash = fnv1a(c.fetch.data(), c.fetch.size() * 4);
     for (std::uint32_t k = 0; k < 16 && records && hle_kernel_va_mapped(records + 16 * k, 16); ++k) {
+        std::memcpy(&c.w0[k], reinterpret_cast<const void*>(static_cast<std::uintptr_t>(records + 16 * k)), 4);
         std::memcpy(&c.w1[k], reinterpret_cast<const void*>(static_cast<std::uintptr_t>(records + 16 * k + 4)), 4);
         std::memcpy(&c.w3[k], reinterpret_cast<const void*>(static_cast<std::uintptr_t>(records + 16 * k + 12)), 4);
     }
     if (hle_kernel_va_mapped(layout + 0x40, 4)) std::memcpy(&c.modifier, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(layout + 0x40)), 4);
+    if (elements && count && count <= 32 && hle_kernel_va_mapped(elements, count * 28)) {
+        c.elements.resize(count);
+        std::memcpy(c.elements.data(), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(elements)), count * 28);
+    }
     c.flip = hle_video_flip_count();
     {
         std::lock_guard<std::mutex> lk(g_layout_copies_mu);
         std::vector<LayoutCopy>& v = g_layout_copies[name];
         for (const LayoutCopy& o : v) {
             if (o.fetch_hash == c.fetch_hash && std::memcmp(o.w3, c.w3, sizeof(c.w3)) == 0 && std::memcmp(o.w1, c.w1, sizeof(c.w1)) == 0 &&
-                o.modifier == c.modifier)
+                std::memcmp(o.w0, c.w0, sizeof(c.w0)) == 0 && o.modifier == c.modifier && o.elements == c.elements)
                 return;
         }
         v.push_back(std::move(c));
@@ -6592,7 +6601,9 @@ void recipe_note_created(GfxPipeline& pl, std::uint64_t key) {
     }
 }
 }  // namespace
-void note_input_layout(std::uint64_t layout, std::uint64_t vs_object) { copy_input_layout(layout, vs_object); }
+void note_input_layout(std::uint64_t layout, std::uint64_t vs_object, std::uint64_t elements, std::uint64_t count) {
+    copy_input_layout(layout, vs_object, elements, count);
+}
 // BBHOST_SLOW_DIAG=1: the window's lines of the draws' placement census (slow_diag::report).
 std::string slow_diag_report() { return slow_diag::report(); }
 // A dispatch's compute pipeline (gpu.cpp pipeline_for): one it built itself
@@ -22235,15 +22246,32 @@ std::uint32_t gnm32(const std::vector<std::uint8_t>& g, std::size_t at) {
 }
 std::uint32_t gnm8(const std::vector<std::uint8_t>& g, std::size_t at) { return at < g.size() ? g[at] : 0u; }
 // Where a stage's usage table reads the tessellation constants (constant
-// buffer 0x13), as tess_constants_where reads a GX object's descriptors,
-// from the usage entries at `table` (type, API slot, register, count).
+// buffer 0x13), as tess_constants_where reads a GX object's descriptors: the
+// Gnm usage entries at `table` ({usage type, API slot, start register,
+// flags}) turned into GX's own, as its shader creators do (sub_25754e0): a
+// constant buffer (Gnm 2) is GX 0x5 in the user SGPRs, 0x12 past them (the
+// extended block); the extended block's pointer (Gnm 0x1b) is GX 0x1a, its
+// first register the lowest of every entry past 16, less 16.
 std::uint32_t container_tess_cb(const std::vector<std::uint8_t>& g, std::size_t table, std::uint32_t n) {
     GxStageRecords st{};
     st.ndesc = 0;
+    int min_ext = 0x100, ptr = -1;
     for (std::uint32_t i = 0; i < n && i < 64 && table + 4 * i + 4 <= g.size(); ++i) {
-        const std::uint32_t type = g[table + 4 * i], slot = g[table + 4 * i + 1], reg = g[table + 4 * i + 2], count = g[table + 4 * i + 3];
-        st.desc[st.ndesc++] = type | reg << 8 | slot << 16 | count << 24;
+        const std::uint32_t reg = g[table + 4 * i + 2];
+        if (reg >= 0x10) min_ext = std::min(min_ext, static_cast<int>(reg));
     }
+    for (std::uint32_t i = 0; i < n && i < 64 && table + 4 * i + 4 <= g.size(); ++i) {
+        const std::uint32_t type = g[table + 4 * i], slot = g[table + 4 * i + 1], reg = g[table + 4 * i + 2];
+        std::uint32_t d = 0xff;
+        if (type == 2) {
+            d = (reg < 0x10 ? 0x5u : 0x12u) | reg << 8 | slot << 16;
+        } else if (type == 0x1b) {
+            d = 0x1a | reg << 8;
+            ptr = static_cast<int>(st.ndesc);
+        }
+        st.desc[st.ndesc++] = d;
+    }
+    if (ptr >= 0 && min_ext < 0x100) st.desc[ptr] |= static_cast<std::uint32_t>(min_ext - 0x10) << 16 | 0xffu << 24;  // the block as far as it goes
     return tess_constants_where(st);
 }
 // A hull set by its programs' names: the LS, hull, domain and pixel shaders
@@ -22328,9 +22356,9 @@ std::shared_ptr<PipelineRecipe> synth_hull_recipe(const HullNames& n, const Layo
     s.tess_hull = true;
     s.tess_native = true;
     s.tess_attrs = false;
-    s.tess_attr_vec4s = 0;
-    std::memset(s.tess_outer, 0, sizeof(s.tess_outer));
-    std::memset(s.tess_inner, 0, sizeof(s.tess_inner));
+    s.tess_attr_vec4s = 8;  // the draw's TessDraw defaults, which a hull draw keeps
+    for (float& v : s.tess_outer) v = 1.0f;
+    for (float& v : s.tess_inner) v = 1.0f;
     s.ls_va = 1;
     s.ls_fetch_va = 1;
     s.hs_va = 1;
@@ -22355,7 +22383,9 @@ std::shared_ptr<PipelineRecipe> synth_hull_recipe(const HullNames& n, const Layo
     // usage tables (the VS structure's at +0x28, the hull's after its 16
     // dwords of registers and counts).
     s.tess_cb[0] = container_tess_cb(dg, 0x28, gnm8(dg, 3));
+    // The hull's usage table after its registers and its counts (dwords 2-8, then 9-15 or 9-16: whichever reads a path).
     s.tess_cb[1] = container_tess_cb(hg, 0x40, gnm8(hg, 3));
+    if (!s.tess_cb[1]) s.tess_cb[1] = container_tess_cb(hg, 0x44, gnm8(hg, 3));
     std::memset(s.hlsl_salt, 0, sizeof(s.hlsl_salt));
     // The programs and the LS's fetch shader.
     r->vs_words = std::move(dc);
@@ -22406,9 +22436,31 @@ std::shared_ptr<PipelineRecipe> synth_hull_recipe(const HullNames& n, const Layo
     }
     VertexInputPlan& vi = r->vertex_input;
     r->has_vertex_input = true;
-    std::int32_t binding_of_slot[16];
-    std::fill(std::begin(binding_of_slot), std::end(binding_of_slot), -1);
+    // Each record's stream, in the order Gnmx's generator made the records
+    // (sub_256c5d0: the streams in turn, each one's elements in theirs): the
+    // records of one stream are one vertex buffer, so one binding, as the
+    // draw's plan finds them (one buffer, one stride); an element's place in
+    // it is its record's offset (word 0). The stride is the draw's (dynamic).
+    std::int32_t stream_of_slot[16];
+    std::fill(std::begin(stream_of_slot), std::end(stream_of_slot), -1);
+    std::uint32_t slots_used = 0;
+    for (const FetchElement& f : fe) slots_used |= 1u << f.slot;
+    // (Only an element the vertex shader reads has a record; where every one does, the descriptions name the records.)
+    if (static_cast<std::size_t>(__builtin_popcount(slots_used)) == lay.elements.size()) {
+        std::uint32_t streams = 0;
+        for (const auto& el : lay.elements) streams |= el[3] < 16 ? 1u << el[3] : 0u;
+        std::uint32_t slot = 0;
+        for (std::uint32_t st = 0; st < 16; ++st) {
+            if (!((streams >> st) & 1)) continue;
+            for (const auto& el : lay.elements) {
+                if (el[3] == st && slot < 16) stream_of_slot[slot++] = static_cast<std::int32_t>(st);
+            }
+        }
+    }
+    std::int32_t binding_of_stream[16];
+    std::fill(std::begin(binding_of_stream), std::end(binding_of_stream), -1);
     std::uint32_t lowest[16] = {};
+    std::uint32_t binding_of_element[16] = {};
     for (std::size_t e = 0; e < fe.size(); ++e) {
         gcn::VertexElement ve;
         ve.location = static_cast<std::uint32_t>(e);
@@ -22417,17 +22469,25 @@ std::shared_ptr<PipelineRecipe> synth_hull_recipe(const HullNames& n, const Layo
         ve.w3 = lay.w3[fe[e].slot];
         vi.elements.push_back(ve);
         const std::uint32_t slot = fe[e].slot;
-        if (binding_of_slot[slot] < 0) {
-            binding_of_slot[slot] = static_cast<std::int32_t>(vi.bindings.size());
-            vi.bindings.push_back({static_cast<std::uint32_t>(binding_of_slot[slot]), (lay.w1[slot] >> 16) & 0x3fff, VK_VERTEX_INPUT_RATE_VERTEX});
-            lowest[binding_of_slot[slot]] = fe[e].offset;
+        const std::int32_t st = stream_of_slot[slot] >= 0 ? stream_of_slot[slot] : static_cast<std::int32_t>(16 + slot);  // no description: its own
+        const std::uint32_t key = static_cast<std::uint32_t>(st) & 15;
+        const std::uint32_t at = lay.w0[slot] + fe[e].offset;
+        if (st >= 16 || binding_of_stream[key] < 0) {
+            const std::uint32_t b = static_cast<std::uint32_t>(vi.bindings.size());
+            if (st < 16) binding_of_stream[key] = static_cast<std::int32_t>(b);
+            vi.bindings.push_back({b, (lay.w1[slot] >> 16) & 0x3fff, VK_VERTEX_INPUT_RATE_VERTEX});
+            lowest[b] = at;
+            binding_of_element[e] = b;
         } else {
-            lowest[binding_of_slot[slot]] = std::min(lowest[binding_of_slot[slot]], fe[e].offset);
+            const std::uint32_t b = static_cast<std::uint32_t>(binding_of_stream[key]);
+            lowest[b] = std::min(lowest[b], at);
+            binding_of_element[e] = b;
         }
     }
     for (std::size_t e = 0; e < fe.size(); ++e) {
-        const std::uint32_t b = static_cast<std::uint32_t>(binding_of_slot[fe[e].slot]);
-        vi.attributes.push_back({static_cast<std::uint32_t>(e), b, vertex_format((lay.w3[fe[e].slot] >> 15) & 0xf), fe[e].offset - lowest[b]});
+        const std::uint32_t b = binding_of_element[e];
+        vi.attributes.push_back({static_cast<std::uint32_t>(e), b, vertex_format((lay.w3[fe[e].slot] >> 15) & 0xf),
+                                 lay.w0[fe[e].slot] + fe[e].offset - lowest[b]});
     }
     vi.hash = vertex_plan_hash(vi);
     return r;

@@ -1257,7 +1257,9 @@ void log_layout_creation(std::uint64_t vs_object, std::uint64_t elements) {
 GUEST_ABI std::int64_t object_create_hook(std::uint64_t, const std::uint64_t* saved) {
     if (g_log_layout_creations) log_layout_creation(saved[1], saved[2]);
     Pending p{saved[6], kObject, saved[4], 0, 0};
-    p.extra = saved[1];  // the vertex shader's object: the layout is copied for its program on the return (gpu::note_input_layout)
+    p.extra = saved[1];       // the vertex shader's object: the layout is copied for its program on the return (gpu::note_input_layout)
+    p.holder = saved[3];      // its element descriptions (7 dwords each) ...
+    p.ring_bytes = saved[2];  // ... and their count
     t_pending.push_back(p);
     const_cast<std::uint64_t*>(saved)[6] = reinterpret_cast<std::uint64_t>(&gx_res_ret);
     return 0;
@@ -1989,7 +1991,7 @@ extern "C" GUEST_ABI std::uint64_t gx_res_after(std::uint64_t result) {
             GxResourceInfo viewed;
             const std::uint64_t gen = p.type >= 1 && p.type <= 3 && gx_view_resource(object, &viewed) ? viewed.gen : 0;
             register_object(object, extent, words, gen);
-            if (p.type == 0 && p.extra && static_cast<std::uint32_t>(result) == 0) gpu::note_input_layout(object, p.extra);
+            if (p.type == 0 && p.extra && static_cast<std::uint32_t>(result) == 0) gpu::note_input_layout(object, p.extra, p.holder, p.ring_bytes);
         }
     } else if (p.kind == kTsharp) {
         t_tsharp_valid = p.out && rd(p.out, &t_tsharp);
