@@ -391,14 +391,6 @@ struct GfxPipeline {
     // creating a deferred fallback under the readers' lock: stage 4b's pool reads it through handle_of().
     VkPipeline pipeline = VK_NULL_HANDLE;
     ShaderStage vs, ps, gs;
-    // Its pushed set the uniform layout's (stage_cb_plan), and its vertex and pixel stages' constant buffers bound as
-    // uniform buffers there, by buffer (gcn::cb_uniform_plan): each pushed at its uniform slot from its first byte.
-    bool uniform_layout = false;
-    std::uint32_t cb_uniform[2] = {};
-    bool uniform_refused = false;  // refused: a stage reads uniform buffers beside one that does not fit the uniform layout
-    // Its vertex and pixel stages' buffers a lift may read as uniform buffers (gcn::cb_uniform_mask; the candidates its
-    // draws resolve uniform forms for), worked out at its first draw: -1 until then (std::atomic_ref).
-    std::int64_t cb_candidates[2] = {-1, -1};
     // A pass of the game's velocity map (the motion blur's) by its pixel
     // shader, for the upscaler's motion (upscale_pass.cpp): the scale its
     // velocity is written with is that shader's constant `velo_dw` (and the
@@ -478,6 +470,15 @@ struct GfxPipeline {
     // (lean_of()), and so is lean_building's change.
     GfxPipeline* lean_variant = nullptr;
     bool lean_building = false;  // a worker is building its no-fallback variant (queue_lean_variant)
+    // Its pushed set the uniform layout's (stage_cb_plan), and its vertex and pixel stages' constant buffers bound as
+    // uniform buffers there, by buffer (gcn::cb_uniform_plan): each pushed at its uniform slot from its first byte.
+    // (Beside the layouts and the variant: a draw's variant choice reads them all, at every draw.)
+    bool uniform_layout = false;
+    bool uniform_refused = false;  // refused: a stage reads uniform buffers beside one that does not fit the uniform layout
+    std::uint32_t cb_uniform[2] = {};
+    // Its vertex and pixel stages' buffers a lift may read as uniform buffers (gcn::cb_uniform_mask; the candidates its
+    // draws resolve uniform forms for), worked out at its first draw: -1 until then (std::atomic_ref).
+    std::int64_t cb_candidates[2] = {-1, -1};
     // Built (gfx_pipeline, a worker's handed over): stage 4b's pool, which
     // finds entries the command processor inserted, takes none before
     // (gfx_lookup; read and written through std::atomic_ref).
