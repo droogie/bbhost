@@ -208,6 +208,36 @@ std::string shader_bundle_program(const std::string& entry) {
     return it == g_bundles.program_of_entry.end() ? std::string() : it->second;
 }
 
+// The names a vertex entry's hull and domain shaders may go by: its own, then without its variant parts - the clip
+// variants' "@[..]", the instanced "_Ins" and the skinned "_Skin" - which GX draws with the plain mesh's hull and domain
+// shaders (the woods' instanced trees: LS cc0f4e5a, "_Gbuf_Ins_PN", with "_Gbuf_PN"'s; of the flver bundle's 500
+// tessellated vertex entries 220 have a hull of their own name, and every skinned one has its plain name's).
+static std::vector<std::string> hull_entry_bases(const std::string& base) {
+    std::vector<std::string> out{base};
+    std::string b = base;
+    const auto add = [&] {
+        if (std::find(out.begin(), out.end(), b) == out.end()) out.push_back(b);
+    };
+    if (const std::size_t at = b.find("@["); at != std::string::npos) {
+        const std::size_t close = b.find(']', at);
+        if (close != std::string::npos) {
+            b.erase(at, close - at + 1);
+            add();
+        }
+    }
+    for (const char* tok : {"_Ins_", "_Skin_"}) {
+        for (std::size_t at; (at = b.find(tok)) != std::string::npos;) b.replace(at, std::strlen(tok), "_");
+        add();
+    }
+    return out;
+}
+static const std::string* entry_program(const std::vector<std::string>& bases, const char* ext) {
+    for (const std::string& b : bases) {
+        if (const auto it = g_bundles.program_of_entry.find(b + ext); it != g_bundles.program_of_entry.end()) return &it->second;
+    }
+    return nullptr;
+}
+
 std::vector<BundleHullSet> shader_bundle_hull_sets(const std::string& ls) {
     std::vector<BundleHullSet> out;
     if (!shader_bundles_load()) return out;
@@ -215,11 +245,11 @@ std::vector<BundleHullSet> shader_bundle_hull_sets(const std::string& ls) {
     if (it == g_bundles.entries_of_program.end()) return out;
     for (const std::string& entry : it->second) {
         if (entry.size() < 4 || entry.compare(entry.size() - 4, 4, ".vpo") != 0) continue;
-        const std::string base = entry.substr(0, entry.size() - 4);
-        const auto hs = g_bundles.program_of_entry.find(base + ".hpo");
-        const auto ds = g_bundles.program_of_entry.find(base + ".dpo");
-        if (hs == g_bundles.program_of_entry.end() || ds == g_bundles.program_of_entry.end()) continue;
-        BundleHullSet set{hs->second, ds->second, {}};
+        const std::vector<std::string> bases = hull_entry_bases(entry.substr(0, entry.size() - 4));
+        const std::string* hs = entry_program(bases, ".hpo");
+        const std::string* ds = entry_program(bases, ".dpo");
+        if (!hs || !ds) continue;
+        BundleHullSet set{*hs, *ds, {}};
         pixel_entries_for(entry, set.ps);
         std::sort(set.ps.begin(), set.ps.end());
         set.ps.erase(std::unique(set.ps.begin(), set.ps.end()), set.ps.end());
@@ -237,8 +267,8 @@ bool shader_bundle_hull_sets_none(const std::string& ls) {
     if (it == g_bundles.entries_of_program.end()) return true;
     for (const std::string& entry : it->second) {
         if (entry.size() < 4 || entry.compare(entry.size() - 4, 4, ".vpo") != 0) continue;
-        const std::string base = entry.substr(0, entry.size() - 4);
-        if (g_bundles.program_of_entry.count(base + ".hpo") && g_bundles.program_of_entry.count(base + ".dpo")) return false;
+        const std::vector<std::string> bases = hull_entry_bases(entry.substr(0, entry.size() - 4));
+        if (entry_program(bases, ".hpo") && entry_program(bases, ".dpo")) return false;
     }
     return true;
 }
