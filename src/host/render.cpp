@@ -470,6 +470,14 @@ struct GfxPipeline {
     // (lean_of()), and so is lean_building's change.
     GfxPipeline* lean_variant = nullptr;
     bool lean_building = false;  // a worker is building its no-fallback variant (queue_lean_variant)
+    // Its storage lean variant: no-fallback too, its lifts reading every constant buffer as a storage buffer (cb_storage).
+    // A draw whose lean variant reads a buffer as a uniform buffer that cannot be bound as one there - its first byte off
+    // the device's uniform-offset step (resolve_uniform_forms) - draws with it instead of the translation, and its
+    // constant buffers bind as the storage layout binds them. Made at the first such draw, as lean_variant is
+    // (lean_storage_of()).
+    GfxPipeline* lean_storage_variant = nullptr;
+    bool lean_storage_building = false;
+    bool cb_storage = false;  // this pipeline is a storage lean variant (set before its build; its recipe keeps it)
     // Its pushed set the uniform layout's (stage_cb_plan), and its vertex and pixel stages' constant buffers bound as
     // uniform buffers there, by buffer (gcn::cb_uniform_plan): each pushed at its uniform slot from its first byte.
     // (Beside the layouts and the variant: a draw's variant choice reads them all, at every draw.)
@@ -589,6 +597,12 @@ std::unordered_map<std::uint64_t, GfxPipeline> g_gfx;  // never erased, so refer
 // queue_library_relink). On x86 each is a plain load or store, as before.
 inline GfxPipeline* lean_of(GfxPipeline& pl) { return std::atomic_ref<GfxPipeline*>(pl.lean_variant).load(std::memory_order_acquire); }
 inline bool lean_building_of(GfxPipeline& pl) { return std::atomic_ref<bool>(pl.lean_building).load(std::memory_order_acquire); }
+inline GfxPipeline* lean_storage_of(GfxPipeline& pl) {
+    return std::atomic_ref<GfxPipeline*>(pl.lean_storage_variant).load(std::memory_order_acquire);
+}
+inline bool lean_storage_building_of(GfxPipeline& pl) {
+    return std::atomic_ref<bool>(pl.lean_storage_building).load(std::memory_order_acquire);
+}
 inline VkPipeline handle_of(const GfxPipeline& pl) {
     return std::atomic_ref<VkPipeline>(const_cast<VkPipeline&>(pl.pipeline)).load(std::memory_order_acquire);
 }
@@ -5732,6 +5746,9 @@ struct VsStageInputs {
     bool tess_attrs = false;
     std::uint32_t tess_attr_vec4s = 8;
     std::uint32_t tess_window = 0;  // TranslateOptions::tess_window: the game's own hull runs
+    // Its constant buffers all storage buffers (TranslateOptions::cb_uniform_dwords 0): a storage lean variant's lift
+    // (GfxPipeline::cb_storage_lean).
+    bool cb_storage = false;
 };
 std::uint64_t vs_stage_key(const VsStageInputs& in) {
     std::uint64_t key = fnv1a(in.words->data(), in.words->size() * 4);
@@ -5752,6 +5769,7 @@ std::uint64_t vs_stage_key(const VsStageInputs& in) {
         }
     }
     key = fnv1a(&in.no_fallback, 1, key);
+    if (in.cb_storage && g.cb_uniform_dwords) key ^= 0xcb57024a6e00ull;  // (another lift: every constant buffer a storage buffer)
     bool vs_capture_on();
     if (vs_capture_on() && !in.tess_hw && !in.domain_level) key ^= 0xc4a7f0e5d3b2a191ull;  // TranslateOptions::capture_position
     if (in.domain_level) key = fnv1a(&in.domain_level, 4, key ^ 0x7e55u);
@@ -6093,9 +6111,12 @@ struct ManifestStage {
     std::vector<std::uint8_t> input_map;
     std::uint32_t domain_level = 0, tess_control_points = 1, tess_attr_vec4s = 8;
     bool tess_hw = false, tess_attrs = false;
+    bool cb_storage = false;  // its constant buffers all storage buffers (Vs/PsStageInputs::cb_storage)
     PsStageInputs ps_inputs() const {
         // A pixel stage keeps its clip_discard where a vertex stage keeps out_cntl.
-        return PsStageInputs{&words, rsrc1, rsrc2, ps_input_ena, flat_mask, early_fragment_tests, no_fallback, &dims, &modes, &input_map, out_cntl};
+        PsStageInputs in{&words, rsrc1, rsrc2, ps_input_ena, flat_mask, early_fragment_tests, no_fallback, &dims, &modes, &input_map, out_cntl};
+        in.cb_storage = cb_storage;
+        return in;
     }
     VsStageInputs vs_inputs() const {
         VsStageInputs in{&words, &fetch_words, rsrc1, rsrc2, out_cntl, has_elements ? &elements : nullptr, formats_from_params, no_fallback,
@@ -6104,6 +6125,7 @@ struct ManifestStage {
         in.tess_control_points = tess_control_points;
         in.tess_attrs = tess_attrs;
         in.tess_attr_vec4s = tess_attr_vec4s;
+        in.cb_storage = cb_storage;
         return in;
     }
     std::uint64_t key() const {
@@ -6155,6 +6177,7 @@ void manifest_note_ps(std::uint64_t key, const std::string& name, const PsStageI
     m->dims = *in.dims;
     m->modes = *in.modes;
     m->input_map = *in.input_map;
+    m->cb_storage = in.cb_storage;
     manifest_add(key, std::move(m));
 }
 void manifest_note_vs(std::uint64_t key, const std::string& name, const VsStageInputs& in, bool lift) {
@@ -6183,6 +6206,7 @@ void manifest_note_vs(std::uint64_t key, const std::string& name, const VsStageI
     m->tess_control_points = in.tess_control_points;
     m->tess_attrs = in.tess_attrs;
     m->tess_attr_vec4s = in.tess_attr_vec4s;
+    m->cb_storage = in.cb_storage;
     manifest_add(key, std::move(m));
 }
 // A program's resource paths that paths_for had to translate on the command
@@ -6263,6 +6287,7 @@ struct PipelineRecipe {
     std::vector<std::pair<std::uint32_t, bool>> vs_dims, ps_dims;
     std::vector<bool> vs_modes, ps_modes;
     bool cb_no_fallback = false, layout_only = false;
+    bool cb_storage = false;  // a storage lean variant (GfxPipeline::cb_storage)
     bool has_vertex_input = false;
     VertexInputPlan vertex_input;  // its elements, bindings, attributes and hash (no buffers)
     // A tessellated pipeline's LS and hull and the LS's fetch shader, as the
@@ -6623,6 +6648,7 @@ void recipe_note_build(GfxPipeline& pl, const DrawState& s, const std::vector<st
     r->ps_modes = ps_modes;
     r->cb_no_fallback = cb_no_fallback;
     r->layout_only = layout_only;
+    r->cb_storage = pl.cb_storage;
     if (vertex_input) {
         r->has_vertex_input = true;
         r->vertex_input.elements = vertex_input->elements;
@@ -6851,7 +6877,7 @@ gcn::TranslateOptions vs_translate_options(const VsStageInputs& in, const gcn::P
     vo.descriptor_set = 0;
     if (cb_push_on()) vo.cb_descriptor_set = 2;  // bindings from 112, the default
     vo.cb_bias_zero = cb_exact_bindings();          // pushed at their bases (resolve_stage_buffers)
-    if (cb_push_on()) vo.cb_uniform_dwords = g.cb_uniform_dwords;  // read only at constant offsets: uniform buffers
+    if (cb_push_on()) vo.cb_uniform_dwords = in.cb_storage ? 0 : g.cb_uniform_dwords;  // read only at constant offsets: uniform buffers
     vo.image_dims = *in.dims;
     vo.sampler_force_unnormalized = *in.modes;
     vo.bindless = g.bindless;
@@ -8381,6 +8407,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         if (g.cb_uniform_dwords && (s.gs || s.tess_hw || s.tess_native ||
                                     (nativeplus::on() && nativeplus::pass_of(nativeplus::hash_of_name(ps_name)) != nativeplus::Pass::None)))
             ps_in_dbg.cb_storage = true;
+        if (g.cb_uniform_dwords && pl.cb_storage) ps_in_dbg.cb_storage = true;  // a storage lean variant's lift
         const bool ps_lift = stage_lean && decomp_selects(ps_name) && ps_in_dbg.debug_ps < 0;
         std::uint64_t ps_key = lift_key(ps_stage_key(ps_in_dbg), ps_lift);
         if (ps_in_dbg.debug_ps >= 0) ps_key ^= 0xdeb6c0104full + static_cast<std::uint64_t>(ps_in_dbg.debug_ps);
@@ -8570,10 +8597,11 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         s.vs_out_cntl | (clip_discard ? gcn::TranslateOptions::kVsOutCntlClipVarying |
                                             ((clip_discard >> 8) & 31) << gcn::TranslateOptions::kVsOutCntlClipLocationShift
                                       : 0u);
-    const VsStageInputs vs_in{&vs_words, &fetch_words, s.vs_rsrc1, s.vs_rsrc2, vs_out_cntl, vs_input ? &vs_input->elements : nullptr,
-                              vs_formats_from_params, stage_lean, &vs_dims, &vs_sampler_modes, s.domain_level,
-                              s.tess_hw,    s.tess_control_points, s.tess_quads, s.tess_cw, s.tess_spacing, s.tess_attrs, s.tess_attr_vec4s,
-                              s.tess_window};
+    VsStageInputs vs_in{&vs_words, &fetch_words, s.vs_rsrc1, s.vs_rsrc2, vs_out_cntl, vs_input ? &vs_input->elements : nullptr,
+                        vs_formats_from_params, stage_lean, &vs_dims, &vs_sampler_modes, s.domain_level,
+                        s.tess_hw,    s.tess_control_points, s.tess_quads, s.tess_cw, s.tess_spacing, s.tess_attrs, s.tess_attr_vec4s,
+                        s.tess_window};
+    vs_in.cb_storage = pl.cb_storage && g.cb_uniform_dwords;  // a storage lean variant's lift
     // BBHOST_DECOMP: the no-fallback variant of a selected vertex shader on
     // vertex input runs its lift, under a key of its own - and so does one
     // that calls no fetch shader at all (its inputs are the vertex and
@@ -10333,6 +10361,13 @@ struct UniformCounts {
 std::atomic<UniformCounts*> g_uniform_counts{nullptr};
 thread_local UniformCounts* t_uniform_counts = nullptr;
 std::atomic<std::uint64_t> g_uniform_misfits{0};
+// BBHOST_CB_STORAGE_LEAN=0: a lean draw with a uniform buffer it cannot bind as one draws with its translation, as before
+// the storage lean variant (GfxPipeline::lean_storage_variant), which draws it otherwise.
+const bool g_cb_storage_lean = [] {
+    const char* e = std::getenv("BBHOST_CB_STORAGE_LEAN");
+    return !(e && e[0] == '0');
+}();
+std::atomic<std::uint64_t> g_storage_lean_draws{0};  // drawn with it (counted with BBHOST_TOOLING=1)
 __attribute__((noinline)) UniformCounts& uniform_counts_made() {
     UniformCounts* const c = new UniformCounts;  // kept to the exit: the report sums every thread's
     c->next = g_uniform_counts.load(std::memory_order_relaxed);
@@ -10441,6 +10476,7 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
     t_tess_ls_fetch = r.has_ls_fetch ? &r.ls_fetch : nullptr;
     t_gs_programs[0] = r.has_gs ? &r.gs_es : nullptr;
     t_gs_programs[1] = r.has_gs ? &r.gs_copy : nullptr;
+    pl->cb_storage = r.cb_storage;
     build_gfx_pipeline(*pl, s, r.vs_words, r.fetch_words, r.ps_words, r.vs_name, r.ps_name, r.vs_dims, r.ps_dims, r.vs_modes, r.ps_modes,
                        r.cb_no_fallback, vi, false, r.layout_only);
     bool ok = !pl->failed && create_gfx_pipeline(*pl, s, vi, r.fetch_words.size());
@@ -11827,7 +11863,7 @@ struct Reader {
 void write(Writer& w, const ManifestStage& m) {
     w.u8(m.stage);
     w.u8((m.lift ? 1 : 0) | (m.early_fragment_tests ? 2 : 0) | (m.no_fallback ? 4 : 0) | (m.has_elements ? 8 : 0) | (m.formats_from_params ? 16 : 0) |
-         (m.tess_hw ? 32 : 0) | (m.tess_attrs ? 64 : 0));
+         (m.tess_hw ? 32 : 0) | (m.tess_attrs ? 64 : 0) | (m.cb_storage ? 128 : 0));
     w.u32(static_cast<std::uint32_t>(m.name.size()));
     w.out.insert(w.out.end(), m.name.begin(), m.name.end());
     w.u32s(m.words);
@@ -11860,6 +11896,7 @@ bool read(Reader& r, ManifestStage& m) {
     m.formats_from_params = f & 16;
     m.tess_hw = f & 32;
     m.tess_attrs = f & 64;
+    m.cb_storage = f & 128;
     const std::uint32_t name = r.count(1);
     if (!r.ok) return false;
     m.name.assign(reinterpret_cast<const char*>(r.p), name);
@@ -11985,7 +12022,7 @@ void write(Writer& out, const PipelineRecipe& rc) {
     Writer w;
     const DrawState& s = rc.s;
     w.u32((rc.cb_no_fallback ? 1u : 0u) | (rc.layout_only ? 2u : 0u) | (rc.has_vertex_input ? 4u : 0u) | (rc.relink ? 8u : 0u) |
-          (s.gx_blend ? 16u : 0u) | (s.gx_depth ? 32u : 0u) | (s.gx_raster ? 64u : 0u) | (s.rect ? 128u : 0u));
+          (s.gx_blend ? 16u : 0u) | (s.gx_depth ? 32u : 0u) | (s.gx_raster ? 64u : 0u) | (s.rect ? 128u : 0u) | (rc.cb_storage ? 256u : 0u));
     pod(w, rc.key);
     w.u32(rc.uses);
     w.u32(rc.last_run);
@@ -12148,6 +12185,7 @@ bool read(Reader& in, PipelineRecipe& rc) {
     rc.has_vertex_input = f & 4;
     rc.relink = f & 8;
     s.rect = f & 128;
+    rc.cb_storage = f & 256;
     pod(r, rc.key);
     rc.uses = r.u32();
     rc.last_run = r.u32();
@@ -13254,7 +13292,7 @@ GfxPipeline& gfx_pipeline(const DrawState& s, std::uint64_t key, const std::vect
                           const std::vector<std::pair<std::uint32_t, bool>>& ps_dims,
                           const std::vector<bool>& vs_sampler_modes, const std::vector<bool>& ps_sampler_modes,
                           bool cb_no_fallback = false, const VertexInputPlan* vertex_input = nullptr, bool create = true,
-                          bool layout_only = false) {
+                          bool layout_only = false, bool cb_storage = false) {
     if (GfxPipeline* pl = gfx_lookup(key)) return *pl;
     if (run_part_stop(kRunStopPipeline)) {
         // Built in order (BBHOST_RUN_COMMIT): a run part's draw stops at a
@@ -13272,6 +13310,7 @@ GfxPipeline& gfx_pipeline(const DrawState& s, std::uint64_t key, const std::vect
         cache_rw::Write cw(cache_rw::kPipelines);  // stage 4b.1b's readers find it whole
         entry = &g_gfx[key];
     }
+    entry->cb_storage = cb_storage;
     GfxPipeline& built = build_gfx_pipeline(*entry, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes,
                                             ps_sampler_modes, cb_no_fallback, vertex_input, create, layout_only);
     std::atomic_ref<bool>(entry->made).store(true, std::memory_order_release);  // the pool's readers may take it now
@@ -13463,7 +13502,8 @@ void queue_pipeline_build(GfxPipeline& base, GfxPipeline& variant, const DrawSta
         job->has_vertex_input = true;
         job->vertex_input = *vertex_input;
     }
-    if (&base != &variant) std::atomic_ref<bool>(base.lean_building).store(true, std::memory_order_release);  // (lean_building_of)
+    if (&base != &variant)  // (lean_building_of, lean_storage_building_of)
+        std::atomic_ref<bool>(variant.cb_storage ? base.lean_storage_building : base.lean_building).store(true, std::memory_order_release);
     LeanBuilders& w = lean_builders();
     {
         std::lock_guard<std::mutex> lk(w.mu);
@@ -13479,12 +13519,13 @@ void queue_lean_variant(GfxPipeline& base, std::uint64_t lean_key, const DrawSta
                         const std::string& vs_name, const std::string& ps_name,
                         const std::vector<std::pair<std::uint32_t, bool>>& vs_dims,
                         const std::vector<std::pair<std::uint32_t, bool>>& ps_dims, const std::vector<bool>& vs_modes,
-                        const std::vector<bool>& ps_modes, const VertexInputPlan* vertex_input) {
+                        const std::vector<bool>& ps_modes, const VertexInputPlan* vertex_input, bool cb_storage = false) {
     GfxPipeline* lean_entry = nullptr;
     {
         cache_rw::Write cw(cache_rw::kPipelines);  // stage 4b.1b's readers find it whole
         lean_entry = &g_gfx[lean_key];
     }
+    lean_entry->cb_storage = cb_storage;  // the storage lean variant (GfxPipeline::lean_storage_variant)
     queue_pipeline_build(base, *lean_entry, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_modes, ps_modes,
                          vertex_input);
 }
@@ -13503,9 +13544,10 @@ void apply_lean_builds_locked() {
         variant->building = false;
         std::atomic_ref<bool>(variant->made).store(true, std::memory_order_release);
         if (base == variant) continue;  // a native hull pipeline (queue_native_pipeline): drawn by its own key
-        // Published after the variant is made, for stage 4b's pool (lean_of).
-        std::atomic_ref<GfxPipeline*>(base->lean_variant).store(variant, std::memory_order_release);
-        std::atomic_ref<bool>(base->lean_building).store(false, std::memory_order_release);
+        // Published after the variant is made, for stage 4b's pool (lean_of, lean_storage_of).
+        const bool storage = variant->cb_storage;
+        std::atomic_ref<GfxPipeline*>(storage ? base->lean_storage_variant : base->lean_variant).store(variant, std::memory_order_release);
+        std::atomic_ref<bool>(storage ? base->lean_storage_building : base->lean_building).store(false, std::memory_order_release);
     }
 }
 
@@ -16362,10 +16404,11 @@ void render_report() {
     if (g.cb_uniform_dwords) {
         const auto [uniform_draws, uniform_bindings] = uniform_counts_sum();
         host_log("render: constant buffers as uniform buffers: %llu draws pushed %llu of them; %llu copied onto the %llu-byte step from "
-                 "where they lay; %llu lean draws left to their translation for a first byte off it",
+                 "where they lay; %llu lean draws with a first byte off it, %llu of them drawn with their storage lean variant, the "
+                 "rest with their translation",
                  static_cast<unsigned long long>(uniform_draws), static_cast<unsigned long long>(uniform_bindings),
                  static_cast<unsigned long long>(g_uniform_realigned.load()), static_cast<unsigned long long>(g.ubo_align),
-                 static_cast<unsigned long long>(g_uniform_misfits.load()));
+                 static_cast<unsigned long long>(g_uniform_misfits.load()), static_cast<unsigned long long>(g_storage_lean_draws.load()));
         if (uniform_compare_on()) uniform_compare_report();
         uniform_refused_report();
     }
@@ -29977,17 +30020,44 @@ static bool draw_impl(const GpuDraw& d) {
                 std::atomic_ref<GfxPipeline*>(pl.lean_variant).store(&lean_made, std::memory_order_release);
             }
         }
+        // The sets fit a variant's layout - or, with a set 4 of its own (a particle
+        // LS's constant buffers), its sets 0 and 1 are laid out alike and
+        // set 4 was written for it above.
+        // (Its pushed set may be the uniform layout's: pushed after the bind, for the variant bound.)
+        const auto fits = [&](const GfxPipeline& v) {
+            return v.layout == pl.layout ||
+                   (v.tess_set_layout && !v.tess_native && v.set_layouts[0] == pl.set_layouts[0] && v.set_layouts[1] == pl.set_layouts[1]) ||
+                   (v.uniform_layout != pl.uniform_layout && !v.tess_set_layout && !pl.tess_set_layout && v.set_layouts[0] == pl.set_layouts[0] &&
+                    v.set_layouts[1] == pl.set_layouts[1]);
+        };
         if (GfxPipeline* const lean_now = lean_of(pl)) {
             GfxPipeline& lean = *lean_now;
-            // The sets fit its layout - or, with a set 4 of its own (a particle
-            // LS's constant buffers), its sets 0 and 1 are laid out alike and
-            // set 4 was written for it above.
-            // (Its pushed set may be the uniform layout's: pushed after the bind, for the variant bound.)
-            const bool fits = lean.layout == pl.layout || (lean.tess_set_layout && !lean.tess_native && lean.set_layouts[0] == pl.set_layouts[0] &&
-                                                           lean.set_layouts[1] == pl.set_layouts[1]) ||
-                              (lean.uniform_layout != pl.uniform_layout && !lean.tess_set_layout && !pl.tess_set_layout &&
-                               lean.set_layouts[0] == pl.set_layouts[0] && lean.set_layouts[1] == pl.set_layouts[1]);
-            if (!lean.failed && fits && uniform_fits(lean)) bind_pl = &lean;
+            if (!lean.failed && fits(lean)) {
+                if (uniform_fits(lean)) {
+                    bind_pl = &lean;
+                } else if (g_cb_storage_lean) {
+                    // A uniform buffer the variant cannot bind as one: its storage lean variant draws, its lifts reading
+                    // every constant buffer as a storage buffer - made at the first such draw, as the lean variant is -,
+                    // and the translation only until it is made.
+                    if (!lean_storage_of(pl) && !lean_storage_building_of(pl)) {
+                        if (run_part_stop(kRunStopPipeline)) return false;
+                        const std::uint64_t storage_key = fnv1a("cb-lean-storage", 15, key);
+                        if (g_async_pipelines && pl.pipeline && !g_dump_spirv) {
+                            queue_lean_variant(pl, storage_key, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims,
+                                               vs_sampler_modes, ps_sampler_modes, vertex_plan, true);
+                        } else {
+                            GfxPipeline& made = gfx_pipeline(s, storage_key, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims,
+                                                             vs_sampler_modes, ps_sampler_modes, true, vertex_plan, true, false, true);
+                            std::atomic_ref<GfxPipeline*>(pl.lean_storage_variant).store(&made, std::memory_order_release);
+                        }
+                    }
+                    if (GfxPipeline* const storage = lean_storage_of(pl);
+                        storage && !storage->failed && fits(*storage) && !(storage->cb_uniform[0] | storage->cb_uniform[1])) {
+                        bind_pl = storage;
+                        if (host_tooling()) bump(g_storage_lean_draws);
+                    }
+                }
+            }
         }
     }
     if (bind_pl == &pl && g.cb_uniform_dwords) {
