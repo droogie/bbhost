@@ -1895,7 +1895,19 @@ private:
             for (std::size_t i = 0; i < sd.buffers.size(); ++i) {
                 if (sd.buffer_written[i]) continue;  // an output: stored_buffers()
                 const auto& bytes = cap_.blob(sd.buffer_blobs[i]);
-                if (std::memcmp(sd.buffers[i].map, bytes.data(), bytes.size()) != 0) out.push_back("storage buffer " + sd.buffer_blobs[i]);
+                // --zero-past-range left 0 at and past the V#'s range in this copy (reset_inputs): compared as left.
+                std::size_t n = bytes.size();
+                if (zero_past_range && sd.uniform_cap[i] && i < 16 && sd.cb_stride[i] < sd.umax_dw[i]) {
+                    const std::size_t at = static_cast<std::size_t>(sd.ubias[i]) * 4 + std::size_t{sd.cb_stride[i]} * 4;
+                    if (at < n) {
+                        const auto* z = static_cast<const std::uint8_t*>(sd.buffers[i].map) + at;
+                        if (std::any_of(z, z + (n - at), [](std::uint8_t c) { return c != 0; })) {
+                            out.push_back("storage buffer " + sd.buffer_blobs[i] + " (past its range)");
+                        }
+                        n = at;
+                    }
+                }
+                if (std::memcmp(sd.buffers[i].map, bytes.data(), n) != 0) out.push_back("storage buffer " + sd.buffer_blobs[i]);
             }
         }
         return out;
