@@ -9804,7 +9804,7 @@ bool on_discrete_by_default(const char* name, std::atomic<int>& v) {
 // with the boot rule on, the next load's at the back; otherwise none.
 // The boot rule (BBHOST_LOAD_HOLD_BOOT: a cold start's first load also waits
 // for the start's queue, precompile_start_cold) is on by default on a
-// discrete GPU - the RTX 4090's exclusive rounds: a 10 s cap at the knee of
+// discrete GPU - the RTX 4070's exclusive rounds: a 10 s cap at the knee of
 // its curve, warm loads unchanged - and off on an integrated one: on the
 // Steam Deck at 15 W its 10 s more of loading screen took only ~0.3 s of
 // hitches off the first two areas.
@@ -10398,7 +10398,7 @@ void precompile_salted(const std::string& name, std::uint64_t key, bool vertex, 
 }
 
 // The pixel shaders' clip twins (BBHOST_PREDICT_PS_CLIP; on by default on a
-// discrete GPU - the RTX 4090's exclusive rounds: Moonside Lake's first visit
+// discrete GPU - the RTX 4070's exclusive rounds: Moonside Lake's first visit
 // 1668 ms of hitches to 580, with the hull prebuild - and off on an integrated
 // one: on the Steam Deck at 15 W, where compile headroom is short, its 901 more
 // compiles at the first start left the first frames no better): a

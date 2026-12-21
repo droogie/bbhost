@@ -275,10 +275,11 @@ it on elsewhere; integrated GPUs keep it off: on a Steam Deck at 15 W its
 10 s more of loading screen took only about 0.3 s of hitches off the first
 two areas) - a cold start: the translation cache empty, or
 the pixel shader libraries building at over twice this device's own warm
-pace (`precompile-start.txt` beside the pipeline cache): on an RTX 4090 a
-10 s wait took the first frames' hitches from 2.0 s to 0.9 s and the
-Forbidden Woods' from 1.2 s to 0.8 s (cold starts, three rounds each; a
-longer cap added under 0.1 s, as the start's queue drains by 11.5 s), and
+pace (`precompile-start.txt` beside the pipeline cache): on an RTX 4070 a
+10 s wait took the first frames' hitches from 2.2 s to 0.9 s and the
+Forbidden Woods' from 0.9 s to 0.8 s (cold starts, three rounds each, the
+first place the same length in every run; a longer cap added under 0.1 s,
+as the start's queue drains by 11.5 s), and
 warm starts load as before (4.82 s against 4.86 s). A load into another
 player's world never waits, nor one while the online state is in doubt (a
 join on its way, a room being left or hosted with others in it): a host's
@@ -286,14 +287,14 @@ game sends a visitor back if it is long on the way. The
 precompile workers run below normal priority (`BBHOST_PRECOMPILE_NICE=0`:
 normal), and on a discrete GPU fewer of them run for 10 s after a wait
 (`BBHOST_LOAD_HOLD_QUIET_S`), which took the first frames' hitches down by
-a further 29%. On a discrete GPU the start also builds the pixel shaders'
-clip twins (`BBHOST_PREDICT_PS_CLIP`, off on integrated GPUs, where
-they did not help a Steam Deck): a vertex shader with clip distances
-makes its pixel shader discard by them, a variant only the pair
-decides, so it was built where the pair was first drawn - four libraries
-of ~120 ms each as Moonside Lake came into view. With them and the hull
-prebuild, Moonside's first visit lost 580 ms to hitches against 1,668 ms
-(cold, three rounds).
+a further 36% (below normal priority or not, the same). On a discrete GPU
+the start also builds the pixel shaders' clip twins
+(`BBHOST_PREDICT_PS_CLIP`, off on integrated GPUs, where they did not help
+a Steam Deck): a vertex shader with clip distances makes its pixel shader
+discard by them, a variant only the pair decides, so it was built where
+the pair was first drawn - four libraries of ~120 ms each as Moonside Lake
+came into view. With them and the hull prebuild, Moonside's first visit
+lost 580 ms to hitches against 1,668 ms (cold, three rounds).
 
 **Tessellated meshes' pipelines ahead of their draws** (on by default
 on every device; `BBHOST_HULL_PREBUILD=0` turns it off, and so does

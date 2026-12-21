@@ -14202,7 +14202,7 @@ void host_gpu_set_load_hold(bool on) {
     if (gpu::g_load_hold.exchange(on) && !on) {
         gpu::precompile_note_hold_leftovers("wait's end");
         // Fewer precompile workers for 10 s after a wait's end on a discrete GPU, so the leftovers do not compete with
-        // the world's first frames (the RTX 4090's cold starts: their hitches' time down 29%, three rounds apart from
+        // the world's first frames (the RTX 4070's cold starts: their hitches' time down 36%, three rounds apart from
         // each other); an integrated GPU keeps every worker until its own numbers say otherwise.
         // BBHOST_LOAD_HOLD_QUIET_S=<s> sets the time anywhere (0: none).
         static const double quiet = [] {
