@@ -515,6 +515,9 @@ struct GfxPipeline {
     // BBHOST_HULL_PREBUILD_CHECK=1 (checks): its whole pipeline's create info, part by part (gfx_create_parts), as
     // made for the driver - the hull prebuild's against the in-order build of the draw that would have taken it.
     std::uint64_t create_parts[13] = {};
+    // ... and each stage's: its stage bit, then its SPIR-V (by its module's, 0 unknown: the handle), entry name,
+    // specialization data and pNext (the check names what differs).
+    std::uint64_t create_stage_parts[6][5] = {};
     // What of its pixel shader's outputs a coarse shading rate needs the driver's leave for (ps_coarse_outputs,
     // read once): kPsDepthStencil, kPsSampleMask; -1 not read yet. Such a draw keeps a 1x1 shading rate unless the
     // driver takes a coarser one with them (g.vrs_depth_writes, g.vrs_sample_mask).
@@ -3315,11 +3318,29 @@ void dump_buffers(const std::string& name, const gcn::TranslateResult& meta, std
     }
 }
 
+// BBHOST_HULL_PREBUILD_CHECK=1: each module's SPIR-V by its handle, so the check compares what the driver compiles,
+// not which module object holds it.
+std::mutex g_module_spirv_mu;
+std::unordered_map<VkShaderModule, std::uint64_t> g_module_spirv;  // under g_module_spirv_mu
+const bool g_module_spirv_on = [] {
+    const char* e = std::getenv("BBHOST_HULL_PREBUILD_CHECK");
+    return e && e[0] == '1';
+}();
+std::uint64_t module_spirv_hash(VkShaderModule m) {
+    std::lock_guard<std::mutex> lk(g_module_spirv_mu);
+    const auto it = g_module_spirv.find(m);
+    return it == g_module_spirv.end() ? 0 : it->second;
+}
 bool make_module(const std::vector<std::uint32_t>& spirv, VkShaderModule& out) {
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     smci.codeSize = spirv.size() * 4;
     smci.pCode = spirv.data();
-    return vkCreateShaderModule(g.device, &smci, nullptr, &out) == VK_SUCCESS;
+    const bool ok = vkCreateShaderModule(g.device, &smci, nullptr, &out) == VK_SUCCESS;
+    if (ok && g_module_spirv_on) {
+        std::lock_guard<std::mutex> lk(g_module_spirv_mu);
+        g_module_spirv[out] = fnv1a(spirv.data(), spirv.size() * 4, 0x5b1e7ull) | 1;
+    }
+    return ok;
 }
 
 // BBHOST_DECOMP: which shaders run as typed lifts (gcn/lift.h) in their
@@ -12411,7 +12432,7 @@ const bool g_hull_prebuild_check = [] {
 }();
 const char* const kCreatePartNames[13] = {"flags", "stages", "vertex input", "input assembly", "tessellation", "viewport", "rasterization",
                                           "multisample", "depth/stencil", "blend", "dynamic states", "rendering formats", "layout"};
-void gfx_create_parts(const VkGraphicsPipelineCreateInfo& c, bool dynamic_stride, std::uint64_t out[13]) {
+void gfx_create_parts(const VkGraphicsPipelineCreateInfo& c, bool dynamic_stride, std::uint64_t out[13], std::uint64_t stage_out[6][5]) {
     const auto h = [](const void* p, std::size_t n, std::uint64_t seed) { return p && n ? fnv1a(p, n, seed) : seed ^ 0x9e3779b97f4a7c15ull; };
     const auto chain = [&](const void* next, std::uint64_t v) {  // the pNext structures' types, and the fields of the ones made here
         for (const auto* b = static_cast<const VkBaseInStructure*>(next); b; b = b->pNext) {
@@ -12427,17 +12448,26 @@ void gfx_create_parts(const VkGraphicsPipelineCreateInfo& c, bool dynamic_stride
     std::uint64_t v = 0;
     out[0] = h(&c.flags, sizeof(c.flags), 1);
     v = h(&c.stageCount, 4, 2);
+    for (std::uint32_t i = 0; i < 6; ++i) {
+        for (std::uint32_t k = 0; k < 5; ++k) stage_out[i][k] = 0;
+    }
     for (std::uint32_t i = 0; i < c.stageCount; ++i) {
         const VkPipelineShaderStageCreateInfo& st = c.pStages[i];
-        v = h(&st.stage, sizeof(st.stage), v);
-        v = h(&st.flags, sizeof(st.flags), v);
-        v = h(&st.module, sizeof(st.module), v);
-        v = h(st.pName, st.pName ? std::strlen(st.pName) : 0, v);
+        std::uint64_t part[5];
+        part[0] = h(&st.stage, sizeof(st.stage), h(&st.flags, sizeof(st.flags), 21));
+        const std::uint64_t spv = module_spirv_hash(st.module);
+        part[1] = spv ? spv : h(&st.module, sizeof(st.module), 22);  // the same SPIR-V, whichever module holds it
+        part[2] = h(st.pName, st.pName ? std::strlen(st.pName) : 0, 23);
+        part[3] = 24;
         if (const VkSpecializationInfo* sp = st.pSpecializationInfo) {
-            v = h(sp->pMapEntries, sp->mapEntryCount * sizeof(VkSpecializationMapEntry), v);
-            v = h(sp->pData, sp->dataSize, v);
+            part[3] = h(sp->pMapEntries, sp->mapEntryCount * sizeof(VkSpecializationMapEntry), part[3]);
+            part[3] = h(sp->pData, sp->dataSize, part[3]);
         }
-        v = chain(st.pNext, v);
+        part[4] = chain(st.pNext, 25);
+        for (std::uint32_t k = 0; k < 5; ++k) v = h(&part[k], 8, v);
+        if (i < 6) {
+            for (std::uint32_t k = 0; k < 5; ++k) stage_out[i][k] = part[k];
+        }
     }
     out[1] = v;
     v = 3;
@@ -12676,7 +12706,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     const auto t0 = std::chrono::steady_clock::now();
     // A whole pipeline, without libraries: the driver compiles every stage.
     const auto create_whole = [&] {
-        if (g_hull_prebuild_check && pl.tess_native) gfx_create_parts(gpci, pl.dynamic_stride, pl.create_parts);
+        if (g_hull_prebuild_check && pl.tess_native) gfx_create_parts(gpci, pl.dynamic_stride, pl.create_parts, pl.create_stage_parts);
         const auto w0 = std::chrono::steady_clock::now();
         const bool ok = vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &gpci, nullptr, &pl.pipeline) == VK_SUCCESS;
         note_pipeline_work(kWorkWhole, work_us_since(w0));
@@ -12698,6 +12728,17 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
         std::string d;
         for (int k = 0; k < 13; ++k) {
             if (pl.create_parts[k] != check_pre->create_parts[k]) d += std::string(d.empty() ? "" : ", ") + kCreatePartNames[k];
+        }
+        static const char* const kStagePart[5] = {"stage", "SPIR-V", "entry name", "specialization", "pNext"};
+        for (int i = 0; i < 6; ++i) {
+            for (int k = 0; k < 5; ++k) {
+                if (pl.create_stage_parts[i][k] != check_pre->create_stage_parts[i][k]) {
+                    char w[96];
+                    std::snprintf(w, sizeof(w), " (stage %d's %s%s)", i, kStagePart[k],
+                                  k == 1 && (!pl.create_stage_parts[i][k] || !check_pre->create_stage_parts[i][k]) ? ", a module not seen made" : "");
+                    d += w;
+                }
+            }
         }
         static std::atomic<int> logs{0};
         if (logs.fetch_add(1, std::memory_order_relaxed) < 128) {
