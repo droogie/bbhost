@@ -14,6 +14,7 @@
 #include "engine/menu_pointer.h"
 #include "engine/mouse_camera_step.h"
 #include "engine/option_menu.h"
+#include "hle/fs.h"
 #include "hle/modules.h"
 #include "host/bindings.h"
 #include "host/framegen.h"
@@ -30,6 +31,7 @@
 #include "host/audio.h"
 #include "host/foreign_hooks.h"
 #include "core/trophies.h"
+#include "core/trophy_art.h"
 #include "host/gpu.h"
 #include "host/slow_calls.h"
 #include "log.h"
@@ -1824,6 +1826,7 @@ bool vk_present() {
     vkBeginCommandBuffer(g_vk.cmd, &bi);
     host_gpu_busy_present_begin(g_vk.cmd);  // the busy meter's first timestamp (host/gpu_busy.cpp)
     host_gpu_present_markers(g_vk.cmd, false);  // the device-loss markers, while they are on (host/gpu_markers.h)
+    host_overlay_prepare(g_vk.cmd);  // the trophies' pictures, once they are read
     // The picture's rectangle (fit_picture); what it does not cover is black.
     VkRect2D area{{0, 0}, g_vk.extent};
     if (display_w && display_h) {
@@ -3833,6 +3836,15 @@ bool host_window_pump() {
         static TrophyDef shown{};
         static bool showing = false;
         static std::chrono::steady_clock::time_point since{};
+        // Its picture is the game's own (core/trophy_art.h), read from the dump as the game
+        // starts and handed to the overlay when it is there.
+        static std::shared_ptr<const trophy_art::Atlas> art;
+        static const bool asked = [] {
+            trophy_art::set_source({hle_fs_map_path_base("/app0/sce_sys/trophy/trophy00.trp")});
+            return true;
+        }();
+        (void)asked;
+        if (!art && (art = trophy_art::atlas())) host_overlay_set_picture(art->width, art->height, art->rgba);
         const auto now = std::chrono::steady_clock::now();
         constexpr float kIn = 0.4f, kHold = 5.0f, kOut = 0.4f;
         float t = showing ? std::chrono::duration<float>(now - since).count() : 0.0f;
@@ -3892,7 +3904,8 @@ bool host_window_pump() {
             const float name_s = 1.05f * u, desc_s = 0.72f * u, head_s = 0.62f * u;
             const float text_w = std::max({host_overlay_text_width(name_s, name), host_overlay_text_width(desc_s, desc),
                                            host_overlay_text_width(head_s, "TROPHY UNLOCKED")});
-            const float gem = 46.0f * u, pad = 18.0f * u;
+            const trophy_art::Atlas::Cell* pic = art ? art->find(shown.id) : nullptr;
+            const float gem = (pic ? 64.0f : 46.0f) * u, pad = (pic ? 14.0f : 18.0f) * u;
             const float margin = 24.0f * u;
             const float box_w = std::min(dw - 2.0f * margin, gem + 4.5f * pad + text_w), box_h = 92.0f * u;
             // Top right, below the game's Blood Echoes and Insight counters
@@ -3913,9 +3926,17 @@ bool host_window_pump() {
             host_overlay_rect(bx + e, by + e, 3.0f * u, box_h * 0.5f - e, th(0x3d8bffffu));   // the accent: blue into violet
             host_overlay_rect(bx + e, by + box_h * 0.5f, 3.0f * u, box_h * 0.5f - e, th(0x7c4dffffu));
             const float cx = bx + pad + gem * 0.5f, cy = by + box_h * 0.5f, r = gem * 0.5f;
-            host_overlay_tri(cx, cy - r, cx + r * 0.72f, cy, cx, cy + r, a(face));             // the gem: a diamond,
-            host_overlay_tri(cx, cy - r, cx - r * 0.72f, cy, cx, cy + r, a(edge));             // lit from the left
-            host_overlay_tri(cx, cy - r * 0.45f, cx + r * 0.3f, cy, cx, cy + r * 0.45f, a(0xffffff30u));
+            if (pic && host_overlay_picture(cx - r, cy - r, gem, gem, pic->u0, pic->v0, pic->u1, pic->v1, a(0xffffffffu))) {
+                const float f = std::max(1.0f, 2.0f * u);                                      // the picture, framed in
+                host_overlay_rect(cx - r - f, cy - r - f, gem + 2.0f * f, f, a(edge));         // the grade's colour
+                host_overlay_rect(cx - r - f, cy + r, gem + 2.0f * f, f, a(face));
+                host_overlay_rect(cx - r - f, cy - r, f, gem, a(edge));
+                host_overlay_rect(cx + r, cy - r, f, gem, a(face));
+            } else {
+                host_overlay_tri(cx, cy - r, cx + r * 0.72f, cy, cx, cy + r, a(face));         // the gem: a diamond,
+                host_overlay_tri(cx, cy - r, cx - r * 0.72f, cy, cx, cy + r, a(edge));         // lit from the left
+                host_overlay_tri(cx, cy - r * 0.45f, cx + r * 0.3f, cy, cx, cy + r * 0.45f, a(0xffffff30u));
+            }
             const float tx = bx + 2.0f * pad + gem;
             host_overlay_text(tx, by + 12.0f * u, head_s, th(0xbfd8ffffu), "TROPHY UNLOCKED");  // ice
             host_overlay_text(tx, by + 32.0f * u, name_s, th(0xe8ecffffu), name);              // the launcher's text

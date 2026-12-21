@@ -102,6 +102,7 @@ add_executable(bbhost
   src/core/legacy_cpu_code.cpp
   src/core/config.cpp
   src/core/trophies.cpp
+  src/core/trophy_art.cpp
   src/core/mods.cpp
   src/core/config_move.cpp
   src/engine/image_text.cpp
@@ -1096,6 +1097,12 @@ if(UNIX)
   add_executable(trophies_test tests/trophies_test.cpp src/core/trophies.cpp)
   target_include_directories(trophies_test PRIVATE src)
   add_test(NAME trophies_test COMMAND trophies_test ${CMAKE_BINARY_DIR}/trophies_test_dir)
+  # The trophies' pictures (core/trophy_art.h) from a pack made here; with
+  # BBHOST_APP0, the dump's own.
+  add_executable(trophy_art_test tests/trophy_art_test.cpp src/core/trophy_art.cpp)
+  target_include_directories(trophy_art_test PRIVATE src)
+  target_link_libraries(trophy_art_test PRIVATE ZLIB::ZLIB Threads::Threads)
+  add_test(NAME trophy_art_test COMMAND trophy_art_test)
   add_executable(config_test tests/config_test.cpp src/core/config.cpp src/core/config_move.cpp src/core/sfo.cpp)
   target_include_directories(config_test PRIVATE src ${CMAKE_BINARY_DIR}/gen)
   target_compile_definitions(config_test PRIVATE CONFIG_MUTANTS)  # the play-log migration's mutants

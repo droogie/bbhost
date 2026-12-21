@@ -13,6 +13,7 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <vector>
 
 // Colours are 0xRRGGBBAA. The window's pump builds a frame's overlay from
 // host_overlay_reset() and hands it to the presenter whole with
@@ -24,6 +25,13 @@ void host_overlay_tri(float x0, float y0, float x1, float y1, float x2, float y2
 // A pointer with its tip at (x, y): a filled arrow with a dark outline, so it
 // reads against both a bright menu and a dark one.
 void host_overlay_cursor(float x, float y);
+// One RGBA picture (straight alpha) the overlay can draw parts of beside its
+// text and shapes: the trophies' (core/trophy_art.h). The next present uploads
+// it (host_overlay_prepare).
+void host_overlay_set_picture(int width, int height, std::vector<std::uint8_t> rgba);
+// The part (u0, v0)-(u1, v1) of it over a rectangle, its colours times `rgba`.
+// False, and nothing drawn, until it has been uploaded.
+bool host_overlay_picture(float x, float y, float w, float h, float u0, float v0, float u1, float v1, std::uint32_t rgba);
 // Nothing committed to draw: one atomic load, no lock.
 bool host_overlay_empty();
 
@@ -41,6 +49,10 @@ float host_overlay_text_width(float scale, const char* text);
 bool host_overlay_init(VkDevice device, VkPhysicalDevice phys, VkFormat colour_format, VkQueue queue,
                        std::uint32_t family, int hdr = 0);
 void host_overlay_set_hdr_white(float nits);
+// Once a present, in its command buffer before any rendering begins: records
+// the picture's upload when there is a new one. The frame carries it, so there
+// is no submission of its own and no wait for the queue.
+void host_overlay_prepare(VkCommandBuffer cmd);
 void host_overlay_shutdown(VkDevice device);
 // `area`: where the game's picture is in the image (the overlay's display
 // coordinates map onto it, as the picture's pixels do). Its own rendering
