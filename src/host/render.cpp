@@ -10319,7 +10319,31 @@ void uniform_compare_report() {
 
 // Constant buffers as uniform buffers (gcn::cb_uniform_mask): the draws that pushed some, and the lean variants a draw
 // could not bind because a uniform buffer's first byte was off the device's uniform-offset step (its translation drew).
-std::atomic<std::uint64_t> g_uniform_draws{0}, g_uniform_bindings{0}, g_uniform_misfits{0};
+// The pushes are counted by each drawing thread on its own (the command processor and the run workers draw at once:
+// one shared counter's cache line moving between them every draw lengthened their draws), summed for the report.
+struct UniformCounts {
+    std::atomic<std::uint64_t> draws{0}, bindings{0};  // written by their thread alone: a load and a store, no locked add
+    UniformCounts* next = nullptr;
+};
+std::atomic<UniformCounts*> g_uniform_counts{nullptr};
+thread_local UniformCounts* t_uniform_counts = nullptr;
+std::atomic<std::uint64_t> g_uniform_misfits{0};
+__attribute__((noinline)) UniformCounts& uniform_counts_made() {
+    UniformCounts* const c = new UniformCounts;  // kept to the exit: the report sums every thread's
+    c->next = g_uniform_counts.load(std::memory_order_relaxed);
+    while (!g_uniform_counts.compare_exchange_weak(c->next, c, std::memory_order_release, std::memory_order_relaxed)) {
+    }
+    t_uniform_counts = c;
+    return *c;
+}
+std::pair<std::uint64_t, std::uint64_t> uniform_counts_sum() {
+    std::uint64_t draws = 0, bindings = 0;
+    for (const UniformCounts* c = g_uniform_counts.load(std::memory_order_acquire); c; c = c->next) {
+        draws += c->draws.load(std::memory_order_relaxed);
+        bindings += c->bindings.load(std::memory_order_relaxed);
+    }
+    return {draws, bindings};
+}
 // The draws whose lean variant was refused for mixing a uniform-reading stage with one that does not fit the uniform
 // layout (their fallback drew): by pipeline, each named at its first such draw.
 std::mutex g_uniform_refused_mu;
@@ -10343,8 +10367,9 @@ void uniform_refused_report() {
              static_cast<unsigned long long>(draws), v.empty() ? "" : "; the most:", top.c_str());
 }
 void note_uniform_draw(std::uint32_t bits) {
-    g_uniform_draws.fetch_add(1, std::memory_order_relaxed);
-    g_uniform_bindings.fetch_add(static_cast<std::uint64_t>(__builtin_popcount(bits)), std::memory_order_relaxed);
+    UniformCounts& c = t_uniform_counts ? *t_uniform_counts : uniform_counts_made();
+    c.draws.store(c.draws.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    c.bindings.store(c.bindings.load(std::memory_order_relaxed) + static_cast<std::uint64_t>(__builtin_popcount(bits)), std::memory_order_relaxed);
 }
 __attribute__((noinline)) void note_uniform_misfit(const gpu::GfxPipeline& v, const std::uint32_t ok[2]) {
     if (g_uniform_misfits.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -16330,9 +16355,10 @@ void render_report() {
     cb_proof::report();
     cb_census::report();
     if (g.cb_uniform_dwords) {
+        const auto [uniform_draws, uniform_bindings] = uniform_counts_sum();
         host_log("render: constant buffers as uniform buffers: %llu draws pushed %llu of them; %llu lean draws left to their translation for "
                  "a first byte off the %llu-byte step",
-                 static_cast<unsigned long long>(g_uniform_draws.load()), static_cast<unsigned long long>(g_uniform_bindings.load()),
+                 static_cast<unsigned long long>(uniform_draws), static_cast<unsigned long long>(uniform_bindings),
                  static_cast<unsigned long long>(g_uniform_misfits.load()), static_cast<unsigned long long>(g.ubo_align));
         if (uniform_compare_on()) uniform_compare_report();
         uniform_refused_report();
