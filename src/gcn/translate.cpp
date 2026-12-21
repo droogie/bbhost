@@ -11,6 +11,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <unordered_map>
 
 namespace gcn {
 
@@ -5177,6 +5178,26 @@ TranslateResult translate(const Program& program, const TranslateOptions& option
     t2.res.wave64_needs = wave64_needs;
     t2.res.early_tests_matter = options.stage == Stage::Pixel && spirv_early_tests_matter(t2.res.spirv);
     return std::move(t2.res);
+}
+
+std::uint64_t spirv_uniform_cb_bindings(const std::vector<std::uint32_t>& spirv) {
+    if (spirv.size() < 5) return 0;
+    std::unordered_map<std::uint32_t, std::uint32_t> binding;  // id -> its Binding decoration
+    std::vector<std::uint32_t> uniforms;                       // Uniform variables
+    for (std::size_t i = 5; i < spirv.size();) {
+        const std::uint32_t n = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (!n || i + n > spirv.size()) break;
+        if (op == 71 /* OpDecorate */ && n >= 4 && spirv[i + 2] == 33 /* Binding */) binding[spirv[i + 1]] = spirv[i + 3];
+        if (op == 59 /* OpVariable */ && n >= 4 && spirv[i + 3] == 2 /* Uniform */) uniforms.push_back(spirv[i + 2]);
+        i += n;
+    }
+    std::uint64_t mask = 0;
+    for (std::uint32_t id : uniforms) {
+        const auto it = binding.find(id);
+        if (it != binding.end() && it->second >= kBindingStorageBuffer0 && it->second < kBindingStorageBuffer0 + 64)
+            mask |= std::uint64_t{1} << (it->second - kBindingStorageBuffer0);
+    }
+    return mask;
 }
 
 bool spirv_early_tests_matter(const std::vector<std::uint32_t>& spirv) {

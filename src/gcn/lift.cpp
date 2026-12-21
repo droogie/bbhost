@@ -396,6 +396,10 @@ private:
     std::uint32_t gds_member = 0;
     std::vector<Id> interface;
     std::vector<Id> image_vars, image_types, sampler_vars, buffer_vars;
+    // TranslateOptions::cb_uniform_dwords: the buffers declared as uniform
+    // blocks (gcn::cb_uniform_mask), and the loads read from them.
+    std::uint32_t cb_uniform = 0;
+    std::size_t uniform_loads = 0;
     std::map<int, Id> in_params, out_params, attr_loads;
     std::map<std::uint32_t, Id> in_location_vars;  // PS: location -> the Input vec4 there (attr)
     Id in_frag_coord = 0, in_front_facing = 0, in_vertex_index = 0, in_instance_index = 0, out_pos = 0, in_helper = 0;
@@ -3233,6 +3237,27 @@ private:
             }
             pending.push_back(std::move(p));
             ++constant_loads;
+            return;
+        }
+        if ((cb_uniform >> index) & 1) {
+            // A uniform block bound at the buffer's first byte: dword d is
+            // vec4 d / 4's component d % 4, at constant indices, and 0 at or
+            // past the V#'s range in dwords (StageParams::cb_stride), as GCN's
+            // range check returns - every dword the stage reads lies below the
+            // binding's max_dw, inside the declared block.
+            const Id range_dw = params_load(stride_loads, 5, index);
+            Pending p{in.sdst, {}};
+            for (int k = 0; k < count; ++k) {
+                const std::uint32_t dw = off_dw + static_cast<std::uint32_t>(k);
+                const Id in_range = m.emit(spv::OpULessThan, t_bool, {cu(dw), range_dw});
+                const Id w = m.load(t_u32, m.access_chain(p_uni_u32, buffer_vars[index], {cu(0), cu(dw / 4), cu(dw % 4)}));
+                const Val v = word(m.emit(spv::OpSelect, t_u32, {in_range, w, cu(0)}));
+                write_scalar(static_cast<std::uint16_t>(in.sdst + k), v);
+                p.values.push_back(v);
+            }
+            pending.push_back(std::move(p));
+            ++buffer_loads;
+            ++uniform_loads;
             return;
         }
         const Id bias = cb_bias(index);
@@ -8228,11 +8253,28 @@ private:
             m.member_decorate(t_block, 0, spv::DecOffset, {0});
             const Id p_block = m.type_pointer(spv::ScStorageBuffer, t_block);
             p_ssbo_u32 = m.type_pointer(spv::ScStorageBuffer, t_u32);
+            // A plain vertex or pixel stage's buffers read only at constant
+            // offsets: uniform blocks of uvec4s in the stage's uniform slots
+            // (gcn::cb_uniform_plan, cb_binding_in_layout), read by smrd below.
+            const bool plain = (opt.stage == Stage::Vertex || opt.stage == Stage::Pixel) && !tess && !gs &&
+                               opt.tess_role == TranslateOptions::TessRole::None && opt.gs_role == TranslateOptions::GsRole::None;
+            const CbUniformPlan plan = plain ? cb_uniform_plan(ref.buffers, opt.cb_uniform_dwords, opt.stage) : CbUniformPlan{};
+            cb_uniform = plan.mask;
+            Id p_ublock = 0;
+            if (cb_uniform) {
+                const Id t_vec4s = m.type_array(t_v4u, cu(kCbUniformDwords / 4));
+                m.decorate(t_vec4s, spv::DecArrayStride, {16});
+                const Id t_ublock = m.type_struct({t_vec4s});
+                m.decorate(t_ublock, spv::DecBlock);
+                m.member_decorate(t_ublock, 0, spv::DecOffset, {0});
+                p_ublock = m.type_pointer(spv::ScUniform, t_ublock);
+            }
             for (std::size_t k = 0; k < ref.buffers.size(); ++k) {
-                const Id var = m.global_variable(p_block, spv::ScStorageBuffer);
+                const bool uniform = (cb_uniform >> k) & 1;
+                const Id var = m.global_variable(uniform ? p_ublock : p_block, uniform ? spv::ScUniform : spv::ScStorageBuffer);
                 m.decorate(var, spv::DecDescriptorSet,
                            {opt.cb_descriptor_set < 0 ? opt.descriptor_set : static_cast<std::uint32_t>(opt.cb_descriptor_set)});
-                m.decorate(var, spv::DecBinding, {ref.buffers[k].binding});
+                m.decorate(var, spv::DecBinding, {plan.fits ? cb_binding_in_layout(ref.buffers, cb_uniform, k, opt.stage) : ref.buffers[k].binding});
                 m.name(var, "cb" + std::to_string(k));
                 interface.push_back(var);
                 buffer_vars.push_back(var);
@@ -8602,6 +8644,11 @@ private:
         }
         head.push_back(std::to_string(exports.size()) + " exports with EXEC set");
         if (image_loads) head.push_back(std::to_string(image_loads) + " image loads at integer coordinates, which take neither a sampler nor derivatives");
+        if (uniform_loads) {
+            head.push_back(std::to_string(uniform_loads) + " of the scalar loads from " + std::to_string(__builtin_popcount(cb_uniform)) +
+                           " constant buffers declared as uniform blocks (read only at constant offsets), each dword checked against the "
+                           "V#'s range as GCN checks it");
+        }
         head.push_back(std::to_string(buffer_loads) + " scalar loads, every one from a storage buffer the reference binds" +
                        (ranged_loads ? " (" + std::to_string(ranged_loads) + " at a run-time offset, each dword checked against the V#'s range "
                                        "as GCN checks it)"

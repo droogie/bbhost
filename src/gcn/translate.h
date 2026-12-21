@@ -311,6 +311,11 @@ struct TranslateOptions {
     // the driver loads several dwords at a time; added to a bias, AMD's
     // compiler loaded each dword with an address add of its own.
     bool cb_bias_zero = false;
+    // A vertex or pixel stage's lift (not the translation): a constant buffer
+    // read only at constant offsets, at most this many dwords, is a uniform
+    // buffer (cb_uniform_plan, cb_binding_in_layout); 0, none. The host passes its
+    // device's largest uniform binding, at most kCbUniformDwords.
+    std::uint32_t cb_uniform_dwords = 0;
     // Image dimensions per T# use site, filled by the host from the resolved
     // T#s (spv::Dim, arrayed). Missing entries default to 2D. Bits 8-9 of the
     // dim are the texel kind (ImageBinding::kind), 0 when not given.
@@ -693,6 +698,81 @@ constexpr std::uint32_t kBindingSampler0 = 48;
 constexpr std::uint32_t kBindingStorageImage0 = 80;
 constexpr std::uint32_t kBindingStorageBuffer0 = 112;  // TranslateOptions::cb_binding_base's default
 constexpr std::uint32_t kMaxBuffers = 16;  // indexed constant arrays take their own bindings
+
+// Constant buffers as uniform buffers (TranslateOptions::cb_uniform_dwords).
+// A vertex or pixel stage's lift declares each binding whose every read takes
+// a constant offset - no SGPR offset, no index, no store, no pointer or byte
+// table, at most cb_uniform_dwords - as a uniform block of uvec4s, read at
+// constant indices with no bias, each dword checked against the V#'s range in
+// dwords the host passes as cb_stride: a dword at or past it reads 0, as GCN's
+// range check returns. Such a lift's buffers take the uniform layout's
+// bindings (cb_binding_in_layout) - the pushed set of 32 of a pipeline whose
+// stages are such lifts: a vertex stage's storage buffers at 112 + s and its
+// uniform buffers at 122 + u, a pixel stage's storage buffers at 128 + s and
+// its uniform buffers at 138 + u, each kind numbered in the order of the
+// stage's buffers. Past a stage's uniform slots a candidate stays a storage
+// buffer; a stage whose storage buffers outnumber its storage slots keeps
+// every buffer a storage buffer at its own binding (base + k), the storage
+// layout's, as a translation does (cb_uniform_plan: fits false).
+constexpr std::uint32_t kCbStorageSlotsVs = 10, kCbUniformSlotsVs = 3, kCbStorageSlotsPs = 10, kCbUniformSlotsPs = 9;
+constexpr std::uint32_t kCbUniformFirstVs = kBindingStorageBuffer0 + kCbStorageSlotsVs;  // 122-124
+constexpr std::uint32_t kCbStorageFirstPs = kBindingStorageBuffer0 + kMaxBuffers;      // 128-137
+constexpr std::uint32_t kCbUniformFirstPs = kCbStorageFirstPs + kCbStorageSlotsPs;      // 138-146
+static_assert(kCbStorageSlotsVs + kCbUniformSlotsVs + kCbStorageSlotsPs + kCbUniformSlotsPs == 2 * kMaxBuffers,
+              "the uniform layout pushes as many descriptors as the storage layout");
+constexpr std::uint32_t kCbUniformDwords = 16384;  // the block a lift declares: 64 KiB
+inline bool cb_uniform_candidate(const BufferBinding& b, std::uint32_t max_dwords) {
+    return max_dwords && !b.pointer && !b.indexed && !b.ranged && !b.written && !b.bytes && b.max_dw && b.max_dw <= max_dwords &&
+           b.max_dw <= kCbUniformDwords;
+}
+// A plain vertex or pixel stage's place in the uniform layout: whether its buffers fit there, and which of them are
+// uniform buffers.
+struct CbUniformPlan {
+    bool fits = false;
+    std::uint32_t mask = 0;
+};
+inline CbUniformPlan cb_uniform_plan(const std::vector<BufferBinding>& buffers, std::uint32_t max_dwords, Stage stage) {
+    CbUniformPlan p;
+    if (!max_dwords || (stage != Stage::Vertex && stage != Stage::Pixel) || buffers.size() > 32) return p;
+    const bool vs = stage == Stage::Vertex;
+    const std::uint32_t uniform_slots = vs ? kCbUniformSlotsVs : kCbUniformSlotsPs, storage_slots = vs ? kCbStorageSlotsVs : kCbStorageSlotsPs;
+    std::uint32_t mask = 0, n = 0;
+    for (std::size_t k = 0; k < buffers.size() && n < uniform_slots; ++k) {
+        if (!cb_uniform_candidate(buffers[k], max_dwords)) continue;
+        mask |= 1u << k;
+        ++n;
+    }
+    if (buffers.size() - n > storage_slots) return p;
+    p.fits = true;
+    p.mask = mask;
+    return p;
+}
+inline std::uint32_t cb_uniform_mask(const std::vector<BufferBinding>& buffers, std::uint32_t max_dwords, Stage stage) {
+    return cb_uniform_plan(buffers, max_dwords, stage).mask;
+}
+// The binding buffers[k] takes in the uniform layout, in a stage that fits it with uniform buffers `mask`. (With no
+// uniform buffers it is the buffer's own.)
+inline std::uint32_t cb_binding_in_layout(const std::vector<BufferBinding>& buffers, std::uint32_t mask, std::size_t k, Stage stage) {
+    const bool vs = stage == Stage::Vertex;
+    const std::uint32_t before = static_cast<std::uint32_t>(__builtin_popcount(mask & ((1u << k) - 1u)));
+    if ((mask >> k) & 1) return (vs ? kCbUniformFirstVs : kCbUniformFirstPs) + before;
+    (void)buffers;
+    return (vs ? kBindingStorageBuffer0 : kCbStorageFirstPs) + static_cast<std::uint32_t>(k) - before;
+}
+// The uniform layout's slot types: binding 112 + n of its 32 a uniform buffer.
+inline bool cb_uniform_layout_slot(std::uint32_t binding) {
+    return (binding >= kCbUniformFirstVs && binding < kCbUniformFirstVs + kCbUniformSlotsVs) ||
+           (binding >= kCbUniformFirstPs && binding < kCbUniformFirstPs + kCbUniformSlotsPs);
+}
+// The uniform layout's bindings in order: 112-124 and 128-146.
+inline std::uint32_t cb_uniform_layout_binding(std::uint32_t n) {
+    return n < kCbStorageSlotsVs + kCbUniformSlotsVs ? kBindingStorageBuffer0 + n : kCbStorageFirstPs + (n - kCbStorageSlotsVs - kCbUniformSlotsVs);
+}
+
+// The constant-buffer bindings a module declares as uniform blocks: bit n for
+// binding kBindingStorageBuffer0 + n, n < 64, of a variable in the Uniform
+// storage class (a lift's, or DXC's module of its HLSL).
+std::uint64_t spirv_uniform_cb_bindings(const std::vector<std::uint32_t>& spirv);
 
 TranslateResult translate(const Program& program, const TranslateOptions& options);
 // A pixel module that ends invocations (OpKill, OpTerminateInvocation) without

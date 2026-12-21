@@ -877,7 +877,10 @@ private:
                 const std::uint32_t off = member_offset(pointee, m);
                 std::string mn;
                 if (const auto it = member_names.find({pointee, m}); it != member_names.end()) mn = it->second;
-                if (mn.empty() && params_member_name(off)) mn = params_member_name(off);
+                // The params block's members by their StageParams names; a constant buffer's one array of
+                // uint4 (a lift's uniform block, TranslateOptions::cb_uniform_dwords) as `c`.
+                if (mn.empty() && given == "params" && params_member_name(off)) mn = params_member_name(off);
+                if (mn.empty() && given != "params" && t.members.size() == 1 && type(t.members[0]).k == TK::Array) mn = "c";
                 if (mn.empty()) mn = "m" + std::to_string(m);
                 member_field[{pointee, m}] = mn;
                 std::uint32_t mt = t.members[m];

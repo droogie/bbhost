@@ -127,9 +127,11 @@ std::vector<Case> cases_of(const std::vector<std::string>& bundles) {
                 c.o.cb_ssbo = c.o.cb_no_fallback = true;
                 c.o.cb_descriptor_set = 1;
             } else {
-                // As the renderer's no-fallback variants: constant buffers on storage buffers, in the stage's own set.
+                // As the renderer's no-fallback variants: constant buffers on storage buffers, in the stage's own set, those
+                // read only at constant offsets uniform buffers in the lift (TranslateOptions::cb_uniform_dwords).
                 c.o.stage = code.type == 1 ? gcn::Stage::Vertex : gcn::Stage::Pixel;
                 c.o.cb_ssbo = c.o.cb_no_fallback = true;
+                c.o.cb_uniform_dwords = gcn::kCbUniformDwords;
                 if (code.type == 2) {
                     c.o.ps_input_ena = regs[8];
                     c.o.descriptor_set = 1;

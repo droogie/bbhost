@@ -219,6 +219,7 @@ void hash_options(KeyHasher& h, const gcn::TranslateOptions& o) {
     h.i32(o.cb_descriptor_set);
     h.u32(o.cb_binding_base);
     h.flag(o.cb_bias_zero);
+    if (o.cb_uniform_dwords) h.u32(0xcb000000u ^ o.cb_uniform_dwords);  // (0: the keys as they were)
     h.u32(static_cast<std::uint32_t>(o.image_dims.size()));
     for (const auto& d : o.image_dims) {
         h.u32(d.first);
