@@ -61,6 +61,9 @@ struct GxResourceInfo {
     // The census of BBHOST_TEX_NODATA=census: a texture made without data, its memory's hash (gx_memory_hash) as it
     // was made - what the texture cache compares at its first upload; 0 otherwise.
     std::uint64_t nodata_hash = 0;
+    // A texture made with data from a TPF: its entry's name and the pack it is in (texture_origin's names, by
+    // texture_name_of); 0 when not known.
+    std::uint32_t name = 0;
 };
 // A sampled hash of guest memory [va, va + bytes): whole up to 256 KiB, else 4096 runs of 64 bytes spread over it. Never
 // 0; 0 when not mapped.

@@ -775,7 +775,7 @@ void register_holder(std::uint64_t key, std::uint64_t holder, Kind kind, bool in
     e.info.initial_data = initial_data;
     // A texture's texels, from the first subresource's data (D3D11_SUBRESOURCE_DATA::pSysMem): the file they came from.
     std::uint64_t texels = 0;
-    if (kind == kTexture && data && rd(data, &texels)) e.info.origin = texture_origin_of(texels);
+    if (kind == kTexture && data && rd(data, &texels)) e.info.origin = texture_origin_of(texels, &e.info.name);
     if (kind == kTexture && !initial_data && gx_nodata_census()) e.info.nodata_hash = gx_memory_hash(e.info.memory, e.info.bytes);
     e.info.write_seq = initial_data ? g_write_seq.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
     const unsigned t = e.info.type < 5 ? e.info.type : 0;

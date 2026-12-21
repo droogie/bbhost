@@ -1575,6 +1575,10 @@ if(UNIX)
   add_executable(detile_test tests/detile_test.cpp)
   target_include_directories(detile_test PRIVATE src)
   add_test(NAME detile_test COMMAND detile_test)
+  # The texture dump's DDS files (tests/dds_test.cpp).
+  add_executable(dds_test tests/dds_test.cpp)
+  target_include_directories(dds_test PRIVATE src)
+  add_test(NAME dds_test COMMAND dds_test)
   # A YEBIS texture's update kept for the texture made for it (tests/tex_update_test.cpp).
   add_executable(tex_update_test tests/tex_update_test.cpp)
   target_include_directories(tex_update_test PRIVATE src)

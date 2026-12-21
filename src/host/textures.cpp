@@ -3,6 +3,7 @@
 // Render targets sampled as textures alias the render target image.
 #include "host/apu_memory.h"
 #include "host/copy_census.h"
+#include "host/dds.h"
 #include "host/detile.h"
 #include "host/gpu_internal.h"
 #include "host/heap_compact.h"
@@ -36,6 +37,7 @@
 #include <mutex>
 #include <functional>
 #include <condition_variable>
+#include <filesystem>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -316,6 +318,7 @@ struct Surface {
     VkImageCreateInfo info{};  // as created (draw capture describes views with it)
     ImageMemory memory;                      // gpu.cpp image heap
     VkFormat format = VK_FORMAT_UNDEFINED;   // storage-capable base format (UNORM for sRGB)
+    VkFormat tsharp_format = VK_FORMAT_UNDEFINED;  // the T#'s own (sRGB where it says): what the texture dump names
     std::uint32_t width = 0, height = 0, depth = 1, layers = 1;
     std::uint32_t type = 0;
     std::uint64_t base = 0;
@@ -660,6 +663,9 @@ struct TexturePrep {
     bool bands = true;
     bool ahead = false;         // made ahead, its copy recorded once this is done (PendingUpload::linear)
     bool identity = false;      // its surface is known by identity (by_identity): the hash census's class
+    // BBHOST_TEX_DUMP: written as a DDS file once detiled (dump_dds): its name, DXGI format, block edge, layers.
+    std::uint32_t dump_name = 0, dxgi = 0, block = 1, layers = 1;
+    bool cube = false;
     std::atomic<int> state{0};  // 0 queued, 1 running, 2 done; changed under PrepPool's mutex
     // Stage 2d's census (prep_census::tag): where the upload came from and what the prep does.
     std::uint8_t origin = 0, kind = 0;
@@ -697,6 +703,121 @@ void upload_hashes(TexturePrep& p) {
     if (p.total_src <= kSampledAbove) p.exact_hash = p.content_hash;
     else if (p.total_src <= kExactMaxBytes || watch_verify_on()) p.exact_hash = content_hash_of(p.base, p.total_src, true);
     else p.exact_hash = 0;
+}
+
+// The DXGI_FORMAT of a texture format the game's T#s name (host/textures.cpp image_format), 0 for one DDS has none.
+std::uint32_t dxgi_format(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R32G32B32A32_SFLOAT: return 2;
+    case VK_FORMAT_R32G32B32A32_UINT: return 3;
+    case VK_FORMAT_R32G32B32A32_SINT: return 4;
+    case VK_FORMAT_R32G32B32_SFLOAT: return 6;
+    case VK_FORMAT_R32G32B32_UINT: return 7;
+    case VK_FORMAT_R32G32B32_SINT: return 8;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return 10;
+    case VK_FORMAT_R16G16B16A16_UNORM: return 11;
+    case VK_FORMAT_R16G16B16A16_UINT: return 12;
+    case VK_FORMAT_R16G16B16A16_SNORM: return 13;
+    case VK_FORMAT_R16G16B16A16_SINT: return 14;
+    case VK_FORMAT_R32G32_SFLOAT: return 16;
+    case VK_FORMAT_R32G32_UINT: return 17;
+    case VK_FORMAT_R32G32_SINT: return 18;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return 24;  // R10G10B10A2_UNORM: the same bits
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return 26;   // R11G11B10_FLOAT: the same bits
+    case VK_FORMAT_R8G8B8A8_UNORM: return 28;
+    case VK_FORMAT_R8G8B8A8_SRGB: return 29;
+    case VK_FORMAT_R8G8B8A8_UINT: return 30;
+    case VK_FORMAT_R8G8B8A8_SNORM: return 31;
+    case VK_FORMAT_R8G8B8A8_SINT: return 32;
+    case VK_FORMAT_R16G16_SFLOAT: return 34;
+    case VK_FORMAT_R16G16_UNORM: return 35;
+    case VK_FORMAT_R16G16_UINT: return 36;
+    case VK_FORMAT_R16G16_SNORM: return 37;
+    case VK_FORMAT_R16G16_SINT: return 38;
+    case VK_FORMAT_R32_SFLOAT: return 41;
+    case VK_FORMAT_R32_UINT: return 42;
+    case VK_FORMAT_R32_SINT: return 43;
+    case VK_FORMAT_R8G8_UNORM: return 49;
+    case VK_FORMAT_R8G8_UINT: return 50;
+    case VK_FORMAT_R8G8_SNORM: return 51;
+    case VK_FORMAT_R8G8_SINT: return 52;
+    case VK_FORMAT_R16_SFLOAT: return 54;
+    case VK_FORMAT_R16_UNORM: return 56;
+    case VK_FORMAT_R16_UINT: return 57;
+    case VK_FORMAT_R16_SNORM: return 58;
+    case VK_FORMAT_R16_SINT: return 59;
+    case VK_FORMAT_R8_UNORM: return 61;
+    case VK_FORMAT_R8_UINT: return 62;
+    case VK_FORMAT_R8_SNORM: return 63;
+    case VK_FORMAT_R8_SINT: return 64;
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: return 71;
+    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: return 72;
+    case VK_FORMAT_BC2_UNORM_BLOCK: return 74;
+    case VK_FORMAT_BC2_SRGB_BLOCK: return 75;
+    case VK_FORMAT_BC3_UNORM_BLOCK: return 77;
+    case VK_FORMAT_BC3_SRGB_BLOCK: return 78;
+    case VK_FORMAT_BC4_UNORM_BLOCK: return 80;
+    case VK_FORMAT_BC4_SNORM_BLOCK: return 81;
+    case VK_FORMAT_BC5_UNORM_BLOCK: return 83;
+    case VK_FORMAT_BC5_SNORM_BLOCK: return 84;
+    case VK_FORMAT_BC6H_UFLOAT_BLOCK: return 95;
+    case VK_FORMAT_BC6H_SFLOAT_BLOCK: return 96;
+    case VK_FORMAT_BC7_UNORM_BLOCK: return 98;
+    case VK_FORMAT_BC7_SRGB_BLOCK: return 99;
+    default: return 0;
+    }
+}
+
+// BBHOST_TEX_DUMP=<folder>: every texture made with data that its TPF names, written once, as the CPU detiled
+// it, into <folder>/<pack>/<entry>.dds (host/dds.h) - an area's textures as the game loads them, by name. On the
+// thread that detiled it; the CPU's detile only (BBHOST_TEX_DETILE=cpu or compare). A debug tool, off by default.
+const std::string g_tex_dump_dir = [] {
+    const char* e = std::getenv("BBHOST_TEX_DUMP");
+    return e && *e ? std::string(e) : std::string();
+}();
+std::mutex g_tex_dump_mu;
+std::set<std::uint32_t> g_tex_dumped;  // the names written, under g_tex_dump_mu
+std::atomic<std::uint64_t> g_tex_dump_files{0}, g_tex_dump_bytes{0}, g_tex_dump_failed{0};
+std::string dump_path_part(std::string s) {
+    for (char& c : s) {
+        if (c == '\\' || c == ':') c = '/';
+        else if (static_cast<unsigned char>(c) < 0x20 || c == '"' || c == '*' || c == '?' || c == '<' || c == '>' || c == '|') c = '_';
+    }
+    std::string out;  // no "..", no empty parts
+    std::size_t at = 0;
+    while (at <= s.size()) {
+        const std::size_t end = std::min(s.find('/', at), s.size());
+        const std::string part = s.substr(at, end - at);
+        if (!part.empty() && part != "." && part != "..") out += (out.empty() ? "" : "/") + part;
+        at = end + 1;
+    }
+    return out;
+}
+void dump_dds(const TexturePrep& p) {
+    {
+        std::lock_guard<std::mutex> lk(g_tex_dump_mu);
+        if (!g_tex_dumped.insert(p.dump_name).second) return;
+    }
+    std::string pack, entry;
+    if (!texture_name_of(p.dump_name, &pack, &entry) || entry.empty()) return;
+    const std::uint32_t mips = static_cast<std::uint32_t>(p.levels.size()) - p.drop;
+    std::vector<dds::Level> levels;
+    for (std::uint32_t layer = 0; layer < p.layers; ++layer) {
+        for (std::size_t l = p.drop; l < p.levels.size(); ++l) {
+            const Surface::Level& lv = p.levels[l];
+            levels.push_back({p.dst + lv.dst_off + layer * lv.dst_slice_bytes, lv.dst_slice_bytes});
+        }
+    }
+    const std::vector<std::uint8_t> file = dds::file(p.dxgi, std::max(1u, p.width >> p.drop), std::max(1u, p.height >> p.drop), mips, p.layers,
+                                                     p.cube, p.esize, p.block, levels);
+    std::error_code ec;
+    const std::filesystem::path path = std::filesystem::path(g_tex_dump_dir) / dump_path_part(pack) / (dump_path_part(entry) + ".dds");
+    std::filesystem::create_directories(path.parent_path(), ec);
+    FILE* f = std::fopen(path.string().c_str(), "wb");
+    const bool ok = f && std::fwrite(file.data(), 1, file.size(), f) == file.size();
+    if (f) std::fclose(f);
+    (ok ? g_tex_dump_files : g_tex_dump_failed).fetch_add(1, std::memory_order_relaxed);
+    if (ok) g_tex_dump_bytes.fetch_add(file.size(), std::memory_order_relaxed);
 }
 
 // The CPU's detiles (BBHOST_TEX_DETILE=cpu or compare): by whether the upload was made ahead (its copy recorded once
@@ -741,6 +862,8 @@ void run_prep(TexturePrep& p) {
         if (logs.fetch_add(1) < 8) host_log("texture: tiling mode %u not supported yet (%ux%u); uploading zeros", p.tiling, p.width, p.height);
         g_unsupported.fetch_add(1);
         std::memset(p.dst, 0, p.total_dst);
+    } else if (p.dump_name) {
+        dump_dds(p);
     }
     if (!p.no_hash) upload_hashes(p);
 }
@@ -1216,6 +1339,16 @@ std::shared_ptr<TexturePrep> new_prep(const Surface& sf, const std::uint8_t* src
     prep->drop = sf.drop;
     prep->src_skip = sf.src_skip;
     prep->identity = by_identity(sf);
+    if (!g_tex_dump_dir.empty() && sf.type != 10) {
+        GxResourceInfo r;
+        prep->dxgi = dxgi_format(sf.tsharp_format);
+        if (prep->dxgi && gx_resource_at(sf.base, std::max<std::size_t>(sf.total_src, 1), &r) && r.memory == sf.base && r.initial_data && r.name) {
+            prep->dump_name = r.name;
+            prep->block = sf.block;
+            prep->layers = sf.type == 10 ? 1 : sf.layers;
+            prep->cube = sf.type == 11 && sf.layers % 6 == 0;
+        }
+    }
     return prep;
 }
 
@@ -3371,8 +3504,9 @@ void census_2d_locked(const Surface& sf) {
     if (!detile::is_2d_thin(l0.tiling) || (l0.pitch_e <= 8u * 8 * mm.aspect && l0.h_e <= 8 * mm.bank_height * mm.banks / mm.aspect)) return;
     g_2d_multi[k].fetch_add(1, std::memory_order_relaxed);
     if (k == 0 && g_2d_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-        host_log("texture: census: 2D thin over more than one macro tile, made with data: 0x%llx %ux%u x%u vkformat %d tiling %u pitch %u",
-                 static_cast<unsigned long long>(sf.base), sf.width, sf.height, sf.layers, static_cast<int>(sf.format), sf.tiling, l0.pitch_e);
+        host_log("texture: census: 2D thin over more than one macro tile, made with data: 0x%llx %ux%u x%u vkformat %d tiling %u pitch %u (%s)",
+                 static_cast<unsigned long long>(sf.base), sf.width, sf.height, sf.layers, static_cast<int>(sf.format), sf.tiling, l0.pitch_e,
+                 r.name ? texture_name_text(r.name).c_str() : "no name");
     }
 }
 
@@ -3733,6 +3867,7 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
         Surface sf;
         sf.base = base;
         sf.format = image_fmt;
+        sf.tsharp_format = fi.format;
         sf.width = width;
         sf.height = height;
         sf.depth = type == 10 ? depth : 1;
@@ -6852,7 +6987,11 @@ std::string texture_describe_locked(std::uint64_t base) {
                   sf.block, sf.total_src, sf.uploads, static_cast<unsigned long long>(now_ms() - sf.checked_at_ms),
                   sf.unchanged, sf.hot, sf.gpu_written ? 1 : 0, sf.watched ? 1 : 0, sf.nodata ? ", made without data" : "",
                   sf.failed ? ", FAILED" : "");
-    return line;
+    std::string out = line;
+    // The texture's name, as the game loaded it (its TPF entry and pack).
+    if (GxResourceInfo r; gx_resource_at(base, std::max<std::size_t>(sf.total_src, 1), &r) && r.memory == base && r.name)
+        out += "; name " + texture_name_text(r.name);
+    return out;
 }
 
 // Blits level 0 / layer 0 of the surface into an RGBA8 image and writes it
@@ -7605,10 +7744,16 @@ void textures_report() {
                      "write watch)",
                      n(6), n(1), n(8), n(9));
         }
+        host_log("texture: names kept: %llu distinct TPF entries", static_cast<ull>(texture_names_kept()));
         host_log("texture: census: new surfaces in a 2D thin tiling: made with data %llu (%llu over more than one macro tile), without %llu "
                  "(%llu), not a GX texture's %llu (%llu)",
                  static_cast<ull>(g_2d_new[0].load()), static_cast<ull>(g_2d_multi[0].load()), static_cast<ull>(g_2d_new[1].load()),
                  static_cast<ull>(g_2d_multi[1].load()), static_cast<ull>(g_2d_new[2].load()), static_cast<ull>(g_2d_multi[2].load()));
+        if (!g_tex_dump_dir.empty()) {
+            host_log("texture: dump (BBHOST_TEX_DUMP=%s): %llu DDS files (%llu MiB), %llu failed%s", g_tex_dump_dir.c_str(),
+                     static_cast<ull>(g_tex_dump_files.load()), static_cast<ull>(g_tex_dump_bytes.load() >> 20), static_cast<ull>(g_tex_dump_failed.load()),
+                     detile_on_cpu() ? "" : " - none: the dump writes what the CPU detiles, and the GPU untiles (BBHOST_TEX_DETILE=cpu)");
+        }
     }
     if (gpu_untile_level() || g_gpu_untiled.load()) {
         host_log("texture: untiled on the GPU (%s): %llu uploads (%llu MiB), %llu left to the CPU, %llu (%llu MiB) "
