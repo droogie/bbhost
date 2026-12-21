@@ -271,7 +271,8 @@ private:
 // for tiling modes that are not supported yet. `split`: a large slice's rows
 // split across the untile pool (an upload something waits for).
 bool untile_slice(std::uint8_t* dst, const std::uint8_t* src, std::size_t src_avail, std::uint32_t tiling,
-                  std::uint32_t width_e, std::uint32_t height_e, std::uint32_t pitch_e, std::uint32_t esize, bool split = true) {
+                  std::uint32_t width_e, std::uint32_t height_e, std::uint32_t pitch_e, std::uint32_t esize, bool split = true,
+                  std::uint32_t slice = 0) {
     const std::size_t bytes = static_cast<std::size_t>(width_e) * height_e * esize;
     // The check compares both implementations on one snapshot: guest memory
     // (render-target memory especially) can change between two passes.
@@ -288,15 +289,15 @@ bool untile_slice(std::uint8_t* dst, const std::uint8_t* src, std::size_t src_av
         std::atomic<bool> all_ok{true};
         pool.run(bands, [&](unsigned b) {
             const std::uint32_t y0 = std::min(height_e, b * rows), y1 = std::min(height_e, y0 + rows);
-            if (y0 < y1 && !untile_rows(dst, src, src_avail, tiling, width_e, pitch_e, esize, y0, y1)) all_ok = false;
+            if (y0 < y1 && !untile_rows(dst, src, src_avail, tiling, width_e, pitch_e, esize, y0, y1, slice)) all_ok = false;
         });
         ok = all_ok;
     } else {
-        ok = untile_rows(dst, src, src_avail, tiling, width_e, pitch_e, esize, 0, height_e);
+        ok = untile_rows(dst, src, src_avail, tiling, width_e, pitch_e, esize, 0, height_e, slice);
     }
     if (g_untile_check) {
         std::vector<std::uint8_t> ref(bytes);
-        const bool ref_ok = untile_slice_reference(ref.data(), src, src_avail, tiling, width_e, height_e, pitch_e, esize);
+        const bool ref_ok = untile_slice_reference(ref.data(), src, src_avail, tiling, width_e, height_e, pitch_e, esize, slice);
         g_untile_checked.fetch_add(1, std::memory_order_relaxed);
         if (ref_ok != ok || (ok && std::memcmp(ref.data(), dst, bytes) != 0)) {
             if (g_untile_mismatched.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -567,7 +568,7 @@ void compute_levels(Surface& sf, std::uint32_t count, std::uint32_t block) {
             lv.pitch_e = std::max(sf.pitch_e, pw_e);
         } else if (is2d) {
             lv.pitch_e = (pw_e + macro_pitch - 1) / macro_pitch * macro_pitch;
-        } else if (sf.tiling == 8 || sf.tiling == 9) {
+        } else if (sf.tiling == 8) {
             lv.pitch_e = (pw_e + 7) / 8 * 8;
         } else {
             lv.pitch_e = (pw_e + 7) / 8 * 8;
@@ -577,9 +578,9 @@ void compute_levels(Surface& sf, std::uint32_t count, std::uint32_t block) {
             lv.pitch_e = (pw_e + 7) / 8 * 8;
         }
         std::uint32_t ph;
-        if (lv.tiling == 8 || lv.tiling == 9) {
+        if (lv.tiling == 8) {
             ph = ph_e;
-        } else if (lv.tiling == 13 || lv.tiling == 19 || lv.tiling == 5 || lv.tiling == 0) {
+        } else if (lv.tiling == 13 || lv.tiling == 19 || lv.tiling == 5 || lv.tiling == 0 || lv.tiling == 9) {
             ph = (ph_e + 7) / 8 * 8;
         } else {
             lv.pitch_e = (lv.pitch_e + macro_pitch - 1) / macro_pitch * macro_pitch;
@@ -844,7 +845,7 @@ void run_prep(TexturePrep& p) {
                           ? untile_thick_slice(dst, tiled(lv.src_off + (sl / 4) * lv.src_slice_bytes * 4), lv.src_slice_bytes * 4, lv.w_e, lv.h_e,
                                                lv.pitch_e, sl & 3, p.esize)
                           : untile_slice(dst, tiled(lv.src_off + sl * lv.src_slice_bytes), lv.src_slice_bytes, lv.tiling, lv.w_e, lv.h_e,
-                                         lv.pitch_e, p.esize, p.bands);
+                                         lv.pitch_e, p.esize, p.bands, sl);
         }
     }
     const std::uint64_t us = us_since(t0);
@@ -859,7 +860,9 @@ void run_prep(TexturePrep& p) {
     if (t_prep_pool_thread) g_detile_on_pool_us.fetch_add(us, std::memory_order_relaxed);
     if (!untiled) {
         static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 8) host_log("texture: tiling mode %u not supported yet (%ux%u); uploading zeros", p.tiling, p.width, p.height);
+        if (logs.fetch_add(1) < 8)
+            host_log("texture: tiling mode %u (%ux%u) is not detiled exactly here (host/detile.h: the displayable element order, a depth "
+                     "mode's tile split, or a level past its memory); uploading zeros", p.tiling, p.width, p.height);
         g_unsupported.fetch_add(1);
         std::memset(p.dst, 0, p.total_dst);
     } else if (p.dump_name) {
@@ -1113,12 +1116,11 @@ bool gpu_untile_plan(const Surface& sf, VkDeviceAddress dst, std::vector<UntileG
     for (std::size_t l = sf.drop; l < sf.levels.size(); ++l) {
         const Surface::Level& lv = sf.levels[l];
         UntileGpuPass pass;
-        switch (lv.tiling) {
-        case 8: case 9: pass.mode = 0; break;
-        case 13: case 5: case 0: pass.mode = 1; break;
-        case 14: case 10: case 2: case 3: case 4: pass.mode = 2; break;
-        default: return false;
-        }
+        // (host/detile.h's modes: the other 2D modes, refused there, are not untiled here either)
+        if (detile::is_linear(lv.tiling)) pass.mode = 0;
+        else if (detile::is_1d_thin(lv.tiling)) pass.mode = 1;
+        else if (detile::is_2d_thin(lv.tiling)) pass.mode = 2;
+        else return false;
         const std::uint64_t es = sf.esize;
         if (pass.mode == 0 && lv.h_e && ((static_cast<std::uint64_t>(lv.h_e) - 1) * lv.pitch_e + lv.w_e) * es > lv.src_slice_bytes) return false;
         if (pass.mode == 1 && lv.h_e && lv.w_e) {
@@ -6801,7 +6803,7 @@ void textures_retired(int slot) {
             bool ok = true;
             for (std::uint32_t sl = 0; sl < sf.slices && ok; ++sl) {
                 ok = tile_slice(dst + sl * sf.slice_src_bytes, sf.slice_src_bytes, static_cast<const std::uint8_t*>(wb.staging.map) + sl * sf.slice_dst_bytes,
-                                sf.tiling, sf.width_e, sf.height_e, sf.pitch_e, sf.esize);
+                                sf.tiling, sf.width_e, sf.height_e, sf.pitch_e, sf.esize, sl);
             }
             if (ok) {
                 settle_prep(sf, prep_census::kSettleWriteback);

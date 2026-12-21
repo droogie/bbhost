@@ -41,6 +41,18 @@ inline constexpr std::uint8_t kThin[8][8] = {
 // P8_32x32_8x16 configuration, 256-byte pipe interleave, and the macro tile
 // mode picked from the micro tile size (tile split 1 KiB). Bank width is 1 in
 // every mode used, bank height/aspect/banks follow the macro tile table.
+//
+// The address, as the hardware's address library defines it: within one pipe
+// and bank a macro tile holds bank_height micro tiles, so macro tiles follow
+// one another micro_bytes * bank_height apart in that pipe-and-bank space;
+// the slice, the macro tile, the micro tile within the bank (its row of
+// micro tiles) and the element within the micro tile add up there, and the
+// sum is spread over the pipes and banks 256 bytes at a time: its low byte,
+// then the pipe (3 bits), the bank, and the rest above. The pipe and the
+// bank come from the element's coordinates in the slice, whole (only the
+// partially resident modes reduce them to the macro tile), and the bank is
+// rotated by (banks / 2 - 1) a slice.
+constexpr std::uint32_t kPipes = 8, kPipeBits = 3;
 struct MacroMode {
     std::uint32_t bank_height, aspect, banks;
 };
@@ -56,12 +68,32 @@ inline MacroMode macro_mode_for(std::uint32_t esize) {
     }
 }
 
-inline std::size_t tiled2d_offset(std::uint32_t x, std::uint32_t y, std::uint32_t pitch_e, std::uint32_t esize, const MacroMode& mm) {
-    const std::uint32_t num_pipes = 8;
+// The bank of the element at (x, y) of slice `slice` (before the rotation's mask), from its bank tile's coordinates.
+inline std::uint32_t bank_of(std::uint32_t x, std::uint32_t y, std::uint32_t slice, const MacroMode& mm) {
+    std::uint32_t bh_shift = 0;
+    while ((1u << bh_shift) < mm.bank_height) ++bh_shift;
+    const std::uint32_t bx = x >> (3 + kPipeBits);  // bank width 1, 8 pipes
+    const std::uint32_t by = y >> (3 + bh_shift);
+    const std::uint32_t bx3 = bx & 1, bx4 = (bx >> 1) & 1, bx5 = (bx >> 2) & 1, bx6 = (bx >> 3) & 1;
+    const std::uint32_t by3 = by & 1, by4 = (by >> 1) & 1, by5 = (by >> 2) & 1, by6 = (by >> 3) & 1;
+    std::uint32_t bank = 0;
+    switch (mm.banks) {
+    case 16: bank = (bx3 ^ by6) | ((bx4 ^ by5 ^ by6) << 1) | ((bx5 ^ by4) << 2) | ((bx6 ^ by3) << 3); break;
+    case 8: bank = (bx3 ^ by5) | ((bx4 ^ by4 ^ by5) << 1) | ((bx5 ^ by3) << 2); break;
+    case 4: bank = (bx3 ^ by4) | ((bx4 ^ by3) << 1); break;
+    default: bank = bx3 ^ by3; break;
+    }
+    return (bank ^ ((mm.banks / 2 - 1) * slice)) & (mm.banks - 1);
+}
+inline std::uint32_t bank_bits_of(const MacroMode& mm) { return mm.banks == 16 ? 4 : mm.banks == 8 ? 3 : mm.banks == 4 ? 2 : 1; }
+
+inline std::size_t tiled2d_offset(std::uint32_t x, std::uint32_t y, std::uint32_t pitch_e, std::uint32_t esize, const MacroMode& mm,
+                                  std::uint32_t slice = 0) {
     const std::uint32_t micro_bytes = 64 * esize;
-    const std::uint32_t macro_pitch = 8 * 1 * num_pipes * mm.aspect;               // elements
+    const std::uint32_t macro_pitch = 8 * 1 * kPipes * mm.aspect;                  // elements
     const std::uint32_t macro_height = 8 * mm.bank_height * mm.banks / mm.aspect;  // elements
-    const std::size_t macro_bytes = static_cast<std::size_t>(micro_bytes) * (macro_pitch / 8) * (macro_height / 8);
+    // A macro tile's share of one pipe and bank: bank_height micro tiles.
+    const std::size_t macro_bytes = static_cast<std::size_t>(micro_bytes) * mm.bank_height;
     const std::uint32_t macros_per_row = std::max(1u, (pitch_e + macro_pitch - 1) / macro_pitch);
     const std::size_t macro_offset = (static_cast<std::size_t>(y / macro_height) * macros_per_row + x / macro_pitch) * macro_bytes;
     // pipe from the micro tile coordinates
@@ -69,32 +101,23 @@ inline std::size_t tiled2d_offset(std::uint32_t x, std::uint32_t y, std::uint32_
     const std::uint32_t x3 = tx & 1, x4 = (tx >> 1) & 1, x5 = (tx >> 2) & 1;
     const std::uint32_t y3 = ty & 1, y4 = (ty >> 1) & 1, y5 = (ty >> 2) & 1;
     const std::uint32_t pipe = (x4 ^ y3 ^ x5) | ((x3 ^ y4) << 1) | ((x5 ^ y5) << 2);
-    // bank from the bank-tile coordinates
-    const std::uint32_t bx = x >> (3 + 3);                   // bank width 1, 8 pipes
-    std::uint32_t bh_shift = 0;
-    while ((1u << bh_shift) < mm.bank_height) ++bh_shift;
-    const std::uint32_t by = y >> (3 + bh_shift);
-    const std::uint32_t bx3 = bx & 1, bx4 = (bx >> 1) & 1, bx5 = (bx >> 2) & 1, bx6 = (bx >> 3) & 1;
-    const std::uint32_t by3 = by & 1, by4 = (by >> 1) & 1, by5 = (by >> 2) & 1, by6 = (by >> 3) & 1;
-    std::uint32_t bank = 0, bank_bits = 0;
-    switch (mm.banks) {
-    case 16: bank = (bx3 ^ by6) | ((bx4 ^ by5 ^ by6) << 1) | ((bx5 ^ by4) << 2) | ((bx6 ^ by3) << 3); bank_bits = 4; break;
-    case 8: bank = (bx3 ^ by5) | ((bx4 ^ by4 ^ by5) << 1) | ((bx5 ^ by3) << 2); bank_bits = 3; break;
-    case 4: bank = (bx3 ^ by4) | ((bx4 ^ by3 ^ by4) << 1); bank_bits = 2; break;
-    default: bank = bx3 ^ by3; bank_bits = 1; break;
-    }
+    const std::uint32_t bank = bank_of(x, y, slice, mm), bank_bits = bank_bits_of(mm);
     // element within the micro tile, plus the micro tile within the bank tile
     const std::size_t elem = static_cast<std::size_t>(thin_index(x & 7, y & 7)) * esize +
                              static_cast<std::size_t>(ty & (mm.bank_height - 1)) * micro_bytes;
     const std::size_t total = macro_offset + elem;
     const std::size_t low = total & 255;
-    const std::size_t high = (total >> 8) << (8 + 3 + bank_bits);
-    return high | (static_cast<std::size_t>(bank) << (8 + 3)) | (static_cast<std::size_t>(pipe) << 8) | low;
+    const std::size_t high = (total >> 8) << (8 + kPipeBits + bank_bits);
+    return high | (static_cast<std::size_t>(bank) << (8 + kPipeBits)) | (static_cast<std::size_t>(pipe) << 8) | low;
 }
 
-inline bool is_linear(std::uint32_t tiling) { return tiling == 8 || tiling == 9; }
-inline bool is_1d_thin(std::uint32_t tiling) { return tiling == 13 || tiling == 5 || tiling == 0; }
-inline bool is_2d_thin(std::uint32_t tiling) { return tiling == 14 || tiling == 10 || tiling == 2 || tiling == 3 || tiling == 4; }
+// The tiling modes detiled here, by their index in the game's tile mode table: 8 linear, 13 and 5 1D thin (the thin
+// element order; 5 the depth mode's, the same order), 14 2D thin. The others the game's surfaces could name - 9 and 10
+// (1D and 2D in the displayable element order, another order a micro tile), 0 and 2-4 (depth 2D, with tile splits of
+// 64 to 1024 bytes) - are refused (false): uploaded as zeros, counted and logged, never detiled by a guess.
+inline bool is_linear(std::uint32_t tiling) { return tiling == 8; }
+inline bool is_1d_thin(std::uint32_t tiling) { return tiling == 13 || tiling == 5; }
+inline bool is_2d_thin(std::uint32_t tiling) { return tiling == 14; }
 
 // 1D thick tiling: micro tiles of 8x8x4 elements; `src` points at the start
 // of the 4-slice group and `z` is the slice within it.
@@ -119,7 +142,8 @@ inline bool untile_thick_slice(std::uint8_t* dst, const std::uint8_t* src, std::
 // are left as they are (the row form writes zeros there, into a buffer the
 // callers zero first).
 inline bool untile_slice_reference(std::uint8_t* dst, const std::uint8_t* src, std::size_t src_avail, std::uint32_t tiling,
-                                   std::uint32_t width_e, std::uint32_t height_e, std::uint32_t pitch_e, std::uint32_t esize) {
+                                   std::uint32_t width_e, std::uint32_t height_e, std::uint32_t pitch_e, std::uint32_t esize,
+                                   std::uint32_t slice = 0) {
     if (is_linear(tiling)) {
         for (std::uint32_t y = 0; y < height_e; ++y) {
             const std::size_t off = static_cast<std::size_t>(y) * pitch_e * esize;
@@ -145,7 +169,7 @@ inline bool untile_slice_reference(std::uint8_t* dst, const std::uint8_t* src, s
         const MacroMode mm = macro_mode_for(esize);
         for (std::uint32_t y = 0; y < height_e; ++y) {
             for (std::uint32_t x = 0; x < width_e; ++x) {
-                const std::size_t off = tiled2d_offset(x, y, pitch_e, esize, mm);
+                const std::size_t off = tiled2d_offset(x, y, pitch_e, esize, mm, slice);
                 if (off + esize > src_avail) continue;  // outside the padded surface: leave black
                 std::memcpy(dst + (static_cast<std::size_t>(y) * width_e + x) * esize, src + off, esize);
             }
@@ -220,7 +244,7 @@ inline bool thin_rows(std::uint8_t* dst, const std::uint8_t* src, std::size_t sr
 // pairs, E == 0 (another size) goes element by element.
 template <std::uint32_t E>
 inline void thin2d_rows(std::uint8_t* dst, const std::uint8_t* src, std::size_t src_avail, std::uint32_t width_e, std::uint32_t pitch_e,
-                        std::uint32_t esize, std::uint32_t y0, std::uint32_t y1) {
+                        std::uint32_t esize, std::uint32_t y0, std::uint32_t y1, std::uint32_t slice) {
     if (E) esize = E;
     const std::size_t row_bytes = static_cast<std::size_t>(width_e) * esize;
     const std::uint32_t tiles_wide = (width_e + 7) / 8;
@@ -228,16 +252,12 @@ inline void thin2d_rows(std::uint8_t* dst, const std::uint8_t* src, std::size_t 
     const std::size_t micro_bytes = 64ull * esize;
     const std::uint32_t macro_pitch = 8 * 8 * mm.aspect;
     const std::uint32_t macro_height = 8 * mm.bank_height * mm.banks / mm.aspect;
-    const std::size_t macro_bytes = micro_bytes * (macro_pitch / 8) * (macro_height / 8);
+    const std::size_t macro_bytes = micro_bytes * mm.bank_height;  // a macro tile's share of one pipe and bank
     const std::size_t macros_per_row = std::max(1u, (pitch_e + macro_pitch - 1) / macro_pitch);
-    std::uint32_t bh_shift = 0;
-    while ((1u << bh_shift) < mm.bank_height) ++bh_shift;
-    const std::uint32_t bank_bits = mm.banks == 16 ? 4 : mm.banks == 8 ? 3 : mm.banks == 4 ? 2 : 1;
+    const std::uint32_t bank_bits = bank_bits_of(mm);
     for (std::uint32_t y = y0; y < y1; ++y) {
         const std::uint32_t ly = y & 7, ty = y >> 3;
         const std::uint32_t y3 = ty & 1, y4 = (ty >> 1) & 1, y5 = (ty >> 2) & 1;
-        const std::uint32_t by = y >> (3 + bh_shift);
-        const std::uint32_t by3 = by & 1, by4 = (by >> 1) & 1, by5 = (by >> 2) & 1, by6 = (by >> 3) & 1;
         const std::size_t macro_row = static_cast<std::size_t>(y / macro_height) * macros_per_row;
         const std::size_t tile_row_bytes = static_cast<std::size_t>(ty & (mm.bank_height - 1)) * micro_bytes;
         std::uint8_t* out = dst + static_cast<std::size_t>(y) * row_bytes;
@@ -245,20 +265,12 @@ inline void thin2d_rows(std::uint8_t* dst, const std::uint8_t* src, std::size_t 
             const std::uint32_t xs = tx * 8, xe = std::min(width_e, xs + 8);
             const std::uint32_t x3 = tx & 1, x4 = (tx >> 1) & 1, x5 = (tx >> 2) & 1;
             const std::size_t pipe = (x4 ^ y3 ^ x5) | ((x3 ^ y4) << 1) | ((x5 ^ y5) << 2);
-            const std::uint32_t bx = xs >> 6;
-            const std::uint32_t bx3 = bx & 1, bx4 = (bx >> 1) & 1, bx5 = (bx >> 2) & 1, bx6 = (bx >> 3) & 1;
-            std::size_t bank;
-            switch (mm.banks) {
-            case 16: bank = (bx3 ^ by6) | ((bx4 ^ by5 ^ by6) << 1) | ((bx5 ^ by4) << 2) | ((bx6 ^ by3) << 3); break;
-            case 8: bank = (bx3 ^ by5) | ((bx4 ^ by4 ^ by5) << 1) | ((bx5 ^ by3) << 2); break;
-            case 4: bank = (bx3 ^ by4) | ((bx4 ^ by3 ^ by4) << 1); break;
-            default: bank = bx3 ^ by3; break;
-            }
+            const std::size_t bank = bank_of(xs, y, slice, mm);
             const std::size_t macro_offset = (macro_row + xs / macro_pitch) * macro_bytes + tile_row_bytes;
-            const std::size_t fixed = (bank << (8 + 3)) | (pipe << 8);
+            const std::size_t fixed = (bank << (8 + kPipeBits)) | (pipe << 8);
             auto at = [&](std::uint32_t e) {
                 const std::size_t total = macro_offset + static_cast<std::size_t>(e) * esize;
-                return ((total >> 8) << (8 + 3 + bank_bits)) | fixed | (total & 255);
+                return ((total >> 8) << (8 + kPipeBits + bank_bits)) | fixed | (total & 255);
             };
             if (E && xe - xs == 8) {
                 for (std::uint32_t k = 0; k < 4; ++k) {
@@ -292,7 +304,7 @@ inline void thin2d_rows(std::uint8_t* dst, const std::uint8_t* src, std::size_t 
 // the padded surface are written as zeros. False for a mode it does not know
 // and for a linear or 1D level that reaches past `src_avail`.
 inline bool untile_rows(std::uint8_t* dst, const std::uint8_t* src, std::size_t src_avail, std::uint32_t tiling, std::uint32_t width_e,
-                        std::uint32_t pitch_e, std::uint32_t esize, std::uint32_t y0, std::uint32_t y1) {
+                        std::uint32_t pitch_e, std::uint32_t esize, std::uint32_t y0, std::uint32_t y1, std::uint32_t slice = 0) {
     const std::size_t row_bytes = static_cast<std::size_t>(width_e) * esize;
     if (is_linear(tiling)) {
         for (std::uint32_t y = y0; y < y1; ++y) {
@@ -327,12 +339,12 @@ inline bool untile_rows(std::uint8_t* dst, const std::uint8_t* src, std::size_t 
     }
     if (is_2d_thin(tiling)) {
         switch (esize) {
-        case 1: thin2d_rows<1>(dst, src, src_avail, width_e, pitch_e, esize, y0, y1); break;
-        case 2: thin2d_rows<2>(dst, src, src_avail, width_e, pitch_e, esize, y0, y1); break;
-        case 4: thin2d_rows<4>(dst, src, src_avail, width_e, pitch_e, esize, y0, y1); break;
-        case 8: thin2d_rows<8>(dst, src, src_avail, width_e, pitch_e, esize, y0, y1); break;
-        case 16: thin2d_rows<16>(dst, src, src_avail, width_e, pitch_e, esize, y0, y1); break;
-        default: thin2d_rows<0>(dst, src, src_avail, width_e, pitch_e, esize, y0, y1); break;
+        case 1: thin2d_rows<1>(dst, src, src_avail, width_e, pitch_e, esize, y0, y1, slice); break;
+        case 2: thin2d_rows<2>(dst, src, src_avail, width_e, pitch_e, esize, y0, y1, slice); break;
+        case 4: thin2d_rows<4>(dst, src, src_avail, width_e, pitch_e, esize, y0, y1, slice); break;
+        case 8: thin2d_rows<8>(dst, src, src_avail, width_e, pitch_e, esize, y0, y1, slice); break;
+        case 16: thin2d_rows<16>(dst, src, src_avail, width_e, pitch_e, esize, y0, y1, slice); break;
+        default: thin2d_rows<0>(dst, src, src_avail, width_e, pitch_e, esize, y0, y1, slice); break;
         }
         return true;
     }
@@ -341,7 +353,7 @@ inline bool untile_rows(std::uint8_t* dst, const std::uint8_t* src, std::size_t 
 
 // Tiles a linear slice back into guest memory (the inverse of the above).
 inline bool tile_slice(std::uint8_t* dst, std::size_t dst_avail, const std::uint8_t* src, std::uint32_t tiling, std::uint32_t width_e,
-                       std::uint32_t height_e, std::uint32_t pitch_e, std::uint32_t esize) {
+                       std::uint32_t height_e, std::uint32_t pitch_e, std::uint32_t esize, std::uint32_t slice = 0) {
     if (is_linear(tiling)) {
         for (std::uint32_t y = 0; y < height_e; ++y) {
             const std::size_t off = static_cast<std::size_t>(y) * pitch_e * esize;
@@ -367,7 +379,7 @@ inline bool tile_slice(std::uint8_t* dst, std::size_t dst_avail, const std::uint
         const MacroMode mm = macro_mode_for(esize);
         for (std::uint32_t y = 0; y < height_e; ++y) {
             for (std::uint32_t x = 0; x < width_e; ++x) {
-                const std::size_t off = tiled2d_offset(x, y, pitch_e, esize, mm);
+                const std::size_t off = tiled2d_offset(x, y, pitch_e, esize, mm, slice);
                 if (off + esize > dst_avail) continue;
                 std::memcpy(dst + off, src + (static_cast<std::size_t>(y) * width_e + x) * esize, esize);
             }

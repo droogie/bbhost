@@ -42,11 +42,12 @@ std::size_t slice_bytes(std::uint32_t tiling, std::uint32_t pitch_e, std::uint32
 }
 
 using RowsFn = bool (*)(std::uint8_t*, const std::uint8_t*, std::size_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
-                        std::uint32_t, std::uint32_t);
+                        std::uint32_t, std::uint32_t, std::uint32_t);
 
 struct Case {
     std::uint32_t tiling, width_e, height_e, pitch_e, esize;
     std::size_t avail;
+    std::uint32_t slice = 0;
 };
 
 // Rows by `rows` (whole, then in bands of `band`) against the reference; true when they agree. Both outputs start
@@ -54,13 +55,13 @@ struct Case {
 bool agrees(RowsFn rows, const Case& c, const std::vector<std::uint8_t>& src, std::uint32_t band) {
     const std::size_t out_bytes = static_cast<std::size_t>(c.width_e) * c.height_e * c.esize;
     std::vector<std::uint8_t> ref(out_bytes, 0), got(out_bytes, 0);
-    const bool ref_ok = untile_slice_reference(ref.data(), src.data(), c.avail, c.tiling, c.width_e, c.height_e, c.pitch_e, c.esize);
+    const bool ref_ok = untile_slice_reference(ref.data(), src.data(), c.avail, c.tiling, c.width_e, c.height_e, c.pitch_e, c.esize, c.slice);
     bool ok = true;
     if (!band) {
-        ok = rows(got.data(), src.data(), c.avail, c.tiling, c.width_e, c.pitch_e, c.esize, 0, c.height_e);
+        ok = rows(got.data(), src.data(), c.avail, c.tiling, c.width_e, c.pitch_e, c.esize, 0, c.height_e, c.slice);
     } else {
         for (std::uint32_t y = 0; y < c.height_e; y += band) {
-            if (!rows(got.data(), src.data(), c.avail, c.tiling, c.width_e, c.pitch_e, c.esize, y, std::min(c.height_e, y + band))) ok = false;
+            if (!rows(got.data(), src.data(), c.avail, c.tiling, c.width_e, c.pitch_e, c.esize, y, std::min(c.height_e, y + band), c.slice)) ok = false;
         }
     }
     if (ok != ref_ok) return false;
@@ -81,6 +82,7 @@ std::vector<Case> cases() {
                     for (std::uint32_t pitch : {w, (w + 7) / 8 * 8, (w + 7) / 8 * 8 + 64}) {
                         const std::size_t full = slice_bytes(t, pitch, h, e);
                         out.push_back({t, w, h, pitch, e, full});
+                        if (is_2d_thin(t)) out.push_back({t, w, h, pitch, e, full, 3});  // a later slice: its banks rotated
                         // Cut short: by one element, by half, to a third.
                         if (full > e) out.push_back({t, w, h, pitch, e, full - e});
                         out.push_back({t, w, h, pitch, e, full / 2});
@@ -95,8 +97,8 @@ std::vector<Case> cases() {
 
 // The row form, whole: the function under test.
 bool rows_real(std::uint8_t* d, const std::uint8_t* s, std::size_t a, std::uint32_t t, std::uint32_t w, std::uint32_t p, std::uint32_t e,
-               std::uint32_t y0, std::uint32_t y1) {
-    return untile_rows(d, s, a, t, w, p, e, y0, y1);
+               std::uint32_t y0, std::uint32_t y1, std::uint32_t sl) {
+    return untile_rows(d, s, a, t, w, p, e, y0, y1, sl);
 }
 
 // Mutants of the fast paths: each must be told apart from the reference by some case.
@@ -109,8 +111,8 @@ void bad_tile_row(std::uint8_t* out, const std::uint8_t* t) {
     std::memcpy(out + 6 * E, t + 20 * E, 2 * E);
 }
 bool rows_mutant_order(std::uint8_t* d, const std::uint8_t* s, std::size_t a, std::uint32_t t, std::uint32_t w, std::uint32_t p,
-                       std::uint32_t e, std::uint32_t y0, std::uint32_t y1) {
-    if (!is_1d_thin(t) || e != 8) return untile_rows(d, s, a, t, w, p, e, y0, y1);
+                       std::uint32_t e, std::uint32_t y0, std::uint32_t y1, std::uint32_t sl) {
+    if (!is_1d_thin(t) || e != 8) return untile_rows(d, s, a, t, w, p, e, y0, y1, sl);
     const std::size_t tiles_per_row = (p + 7) / 8;
     for (std::uint32_t y = y0; y < y1; ++y) {
         const std::size_t row_tiles = static_cast<std::size_t>(y >> 3) * tiles_per_row;
@@ -130,8 +132,8 @@ bool rows_mutant_order(std::uint8_t* d, const std::uint8_t* s, std::size_t a, st
 }
 // 2. The 1D fast path's bounds check one tile short (it reads the row's last whole tile unchecked).
 bool rows_mutant_bounds(std::uint8_t* d, const std::uint8_t* s, std::size_t a, std::uint32_t t, std::uint32_t w, std::uint32_t p,
-                        std::uint32_t e, std::uint32_t y0, std::uint32_t y1) {
-    if (!is_1d_thin(t) || e != 4) return untile_rows(d, s, a, t, w, p, e, y0, y1);
+                        std::uint32_t e, std::uint32_t y0, std::uint32_t y1, std::uint32_t sl) {
+    if (!is_1d_thin(t) || e != 4) return untile_rows(d, s, a, t, w, p, e, y0, y1, sl);
     const std::size_t tiles_per_row = (p + 7) / 8;
     for (std::uint32_t y = y0; y < y1; ++y) {
         const std::size_t row_tiles = static_cast<std::size_t>(y >> 3) * tiles_per_row;
@@ -158,13 +160,13 @@ bool rows_mutant_bounds(std::uint8_t* d, const std::uint8_t* s, std::size_t a, s
 }
 // 3. The 2D pair at the pipe interleave's edge taken as two whole elements even when the second is outside the surface.
 bool rows_mutant_2d_edge(std::uint8_t* d, const std::uint8_t* s, std::size_t a, std::uint32_t t, std::uint32_t w, std::uint32_t p,
-                         std::uint32_t e, std::uint32_t y0, std::uint32_t y1) {
-    if (!is_2d_thin(t) || e != 16) return untile_rows(d, s, a, t, w, p, e, y0, y1);
+                         std::uint32_t e, std::uint32_t y0, std::uint32_t y1, std::uint32_t sl) {
+    if (!is_2d_thin(t) || e != 16) return untile_rows(d, s, a, t, w, p, e, y0, y1, sl);
     // The reference's element order, but an element that starts inside the source is copied whole.
     const MacroMode mm = macro_mode_for(e);
     for (std::uint32_t y = y0; y < y1; ++y) {
         for (std::uint32_t x = 0; x < w; ++x) {
-            const std::size_t off = tiled2d_offset(x, y, p, e, mm);
+            const std::size_t off = tiled2d_offset(x, y, p, e, mm, sl);
             std::uint8_t* o = d + (static_cast<std::size_t>(y) * w + x) * e;
             if (off >= a) {
                 std::memset(o, 0, e);
@@ -178,12 +180,12 @@ bool rows_mutant_2d_edge(std::uint8_t* d, const std::uint8_t* s, std::size_t a, 
 }
 // 4. 2D thin with the bank bits' shift one short.
 bool rows_mutant_2d_bank(std::uint8_t* d, const std::uint8_t* s, std::size_t a, std::uint32_t t, std::uint32_t w, std::uint32_t p,
-                         std::uint32_t e, std::uint32_t y0, std::uint32_t y1) {
-    if (!is_2d_thin(t) || e != 8) return untile_rows(d, s, a, t, w, p, e, y0, y1);
+                         std::uint32_t e, std::uint32_t y0, std::uint32_t y1, std::uint32_t sl) {
+    if (!is_2d_thin(t) || e != 8) return untile_rows(d, s, a, t, w, p, e, y0, y1, sl);
     const MacroMode mm = macro_mode_for(e);
     for (std::uint32_t y = y0; y < y1; ++y) {
         for (std::uint32_t x = 0; x < w; ++x) {
-            std::size_t off = tiled2d_offset(x, y, p, e, mm);
+            std::size_t off = tiled2d_offset(x, y, p, e, mm, sl);
             off = ((off >> 11) << 10) | (off & 0x3ff);  // drops a bit of the bank field
             std::uint8_t* o = d + (static_cast<std::size_t>(y) * w + x) * e;
             if (off + e > a) {
@@ -215,30 +217,113 @@ int mismatches(RowsFn rows, const std::vector<Case>& all, std::mt19937& rng, boo
     return bad;
 }
 
-// Linear and 1D at any size; 2D within one macro tile (64x64 elements fit every element size's): past it the 2D
-// address keeps the whole macro tile's bytes as its stride where each pipe and bank hold their share only, and its
-// bank comes from the coordinates whole - what the GPU's untile computes too (shaders/untile.comp) - so elements of a
-// second macro tile land past the slice and a round trip through it is not lossless.
+// Round trips through the tiling back, at sizes over several macro tiles and later slices: every address inside the
+// padded slice, so nothing is lost.
 void round_trips(std::mt19937& rng) {
     int n = 0;
     for (std::uint32_t t : {8u, 13u, 14u}) {
         for (std::uint32_t e : {1u, 4u, 8u, 16u}) {
-            for (std::uint32_t w : {5u, 64u, 200u}) {
+            for (std::uint32_t w : {5u, 64u, 200u, 300u}) {
                 for (std::uint32_t h : {7u, 64u, 130u}) {
-                    if (is_2d_thin(t) && (w > 64 || h > 64)) continue;
-                    const std::uint32_t pitch = (w + 7) / 8 * 8;
-                    const std::size_t bytes = slice_bytes(t, pitch, h, e);
-                    std::vector<std::uint8_t> linear(static_cast<std::size_t>(w) * h * e), tiled(bytes, 0), back(linear.size(), 0);
-                    for (auto& b : linear) b = static_cast<std::uint8_t>(rng());
-                    CHECK(tile_slice(tiled.data(), tiled.size(), linear.data(), t, w, h, pitch, e));
-                    CHECK(untile_rows(back.data(), tiled.data(), tiled.size(), t, w, pitch, e, 0, h));
-                    CHECK(back == linear);
-                    ++n;
+                    for (std::uint32_t slice : {0u, 1u, 5u}) {
+                        if (slice && !is_2d_thin(t)) continue;
+                        const std::uint32_t pitch = (w + 7) / 8 * 8;
+                        const std::size_t bytes = slice_bytes(t, pitch, h, e);
+                        std::vector<std::uint8_t> linear(static_cast<std::size_t>(w) * h * e), tiled(bytes, 0), back(linear.size(), 0);
+                        for (auto& b : linear) b = static_cast<std::uint8_t>(rng());
+                        CHECK(tile_slice(tiled.data(), tiled.size(), linear.data(), t, w, h, pitch, e, slice));
+                        CHECK(untile_rows(back.data(), tiled.data(), tiled.size(), t, w, pitch, e, 0, h, slice));
+                        CHECK(back == linear);
+                        ++n;
+                    }
                 }
             }
         }
     }
     std::printf("round trips: %d\n", n);
+}
+
+// The 2D thin address by the address library's steps, written out one at a time and apart from host/detile.h's: the
+// macro tile's bytes in one pipe and bank (micro tile bytes x its micro tiles / (pipes x banks)), the macro tile's,
+// the slice's and the micro tile row's offsets there, the pipe from the micro tile's coordinates (P8_32x32_8x16), the
+// bank from the bank tile's (bank width 1), rotated (banks / 2 - 1) a slice, and the sum spread 256 bytes at a time.
+std::uint64_t addr_2d_by_steps(std::uint32_t x, std::uint32_t y, std::uint32_t slice, std::uint32_t pitch, std::uint32_t height,
+                               std::uint32_t bytes_per_element) {
+    const MacroMode mm = macro_mode_for(bytes_per_element);
+    const std::uint64_t micro_tile_bytes = 64ull * bytes_per_element;
+    const std::uint64_t macro_tile_pitch = 8ull * 1 * 8 * mm.aspect;
+    const std::uint64_t macro_tile_height = 8ull * mm.bank_height * mm.banks / mm.aspect;
+    const std::uint64_t macro_tile_bytes = micro_tile_bytes * (macro_tile_pitch / 8) * (macro_tile_height / 8) / (8ull * mm.banks);
+    const std::uint64_t padded_pitch = (pitch + macro_tile_pitch - 1) / macro_tile_pitch * macro_tile_pitch;
+    const std::uint64_t padded_height = (height + macro_tile_height - 1) / macro_tile_height * macro_tile_height;
+    const std::uint64_t macro_tiles_per_row = padded_pitch / macro_tile_pitch;
+    const std::uint64_t slice_bytes = macro_tiles_per_row * (padded_height / macro_tile_height) * macro_tile_bytes;
+    const std::uint64_t macro_tile_offset = ((y / macro_tile_height) * macro_tiles_per_row + x / macro_tile_pitch) * macro_tile_bytes;
+    const std::uint64_t tile_offset = ((y / 8) % mm.bank_height) * micro_tile_bytes;
+    const std::uint64_t element_offset = static_cast<std::uint64_t>(thin_index(x % 8, y % 8)) * bytes_per_element;
+    const std::uint64_t total = slice_bytes * slice + macro_tile_offset + tile_offset + element_offset;
+    auto bit = [](std::uint64_t v, int b) { return static_cast<std::uint32_t>((v >> b) & 1); };
+    const std::uint64_t tx = x / 8, ty = y / 8;
+    const std::uint32_t pipe = (bit(tx, 1) ^ bit(ty, 0) ^ bit(tx, 2)) | ((bit(tx, 0) ^ bit(ty, 1)) << 1) | ((bit(tx, 2) ^ bit(ty, 2)) << 2);
+    const std::uint64_t bx = x / 8 / 8, by = y / 8 / mm.bank_height;
+    std::uint32_t bank = 0, bank_bits = 0;
+    if (mm.banks == 16) {
+        bank = (bit(bx, 0) ^ bit(by, 3)) | ((bit(bx, 1) ^ bit(by, 2) ^ bit(by, 3)) << 1) | ((bit(bx, 2) ^ bit(by, 1)) << 2) |
+               ((bit(bx, 3) ^ bit(by, 0)) << 3);
+        bank_bits = 4;
+    } else {
+        bank = (bit(bx, 0) ^ bit(by, 2)) | ((bit(bx, 1) ^ bit(by, 1) ^ bit(by, 2)) << 1) | ((bit(bx, 2) ^ bit(by, 0)) << 2);
+        bank_bits = 3;
+    }
+    bank = (bank ^ (mm.banks / 2 - 1) * slice) & (mm.banks - 1);
+    return ((total >> 8) << (8 + 3 + bank_bits)) | (static_cast<std::uint64_t>(bank) << (8 + 3)) | (static_cast<std::uint64_t>(pipe) << 8) |
+           (total & 255);
+}
+
+void addresses_2d() {
+    // Known addresses, worked by hand from those steps. 16-byte elements (BC7's blocks): macro mode 1x1_8, 64x64
+    // elements a macro tile, 1 KiB of it in each of the 64 pipe-bank pairs; a 128-element pitch is two macro tiles.
+    const MacroMode m16 = macro_mode_for(16);
+    CHECK(m16.banks == 8 && m16.bank_height == 1 && m16.aspect == 1);
+    CHECK(tiled2d_offset(0, 0, 128, 16, m16) == 0);
+    CHECK(tiled2d_offset(1, 0, 128, 16, m16) == 16);       // the next element of the micro tile
+    CHECK(tiled2d_offset(8, 0, 128, 16, m16) == 0x200);    // the next micro tile: pipe 2
+    CHECK(tiled2d_offset(0, 8, 128, 16, m16) == 0x2100);   // the row of micro tiles below: pipe 1, bank 4
+    CHECK(tiled2d_offset(64, 0, 128, 16, m16) == 0x10800); // the second macro tile: 1 KiB on in each pipe and bank, bank 1
+    CHECK(tiled2d_offset(0, 64, 128, 16, m16) == 0x20000); // the macro tile below: 2 KiB on
+    CHECK(tiled2d_offset(0, 0, 128, 16, m16, 1) == 0x1800); // slice 1: the bank rotated by 3
+    // 4-byte elements (RGBA8): macro mode 1x1_16, 128x64 elements a macro tile, 16 banks.
+    const MacroMode m4 = macro_mode_for(4);
+    CHECK(m4.banks == 16 && m4.bank_height == 1 && m4.aspect == 2);
+    CHECK(tiled2d_offset(128, 0, 256, 4, m4) == ((256ull >> 8) << 15) + (2ull << 11)); // the second macro tile: 256 B on, bank 2
+    // Every address of a slice inside the padded slice, against the steps written out, over sizes of many macro tiles,
+    // every element size and four slices.
+    int n = 0, bad = 0;
+    for (std::uint32_t e : {1u, 2u, 4u, 8u, 16u}) {
+        const MacroMode mm = macro_mode_for(e);
+        for (std::uint32_t w : {64u, 200u, 513u}) {
+            for (std::uint32_t h : {64u, 130u, 300u}) {
+                const std::uint32_t mp = 8 * 8 * mm.aspect, mh = 8 * mm.bank_height * mm.banks / mm.aspect;
+                const std::uint32_t pitch = (w + mp - 1) / mp * mp;
+                const std::uint64_t slice_full = static_cast<std::uint64_t>(pitch) * ((h + mh - 1) / mh * mh) * e;
+                for (std::uint32_t sl = 0; sl < 4; ++sl) {
+                    for (std::uint32_t y = 0; y < h; y += 3) {
+                        for (std::uint32_t x = 0; x < w; x += 5) {
+                            const std::uint64_t want = addr_2d_by_steps(x, y, sl, pitch, h, e);
+                            const std::uint64_t got = slice_full * sl + tiled2d_offset(x, y, pitch, e, mm, sl);
+                            if (got != want || tiled2d_offset(x, y, pitch, e, mm, sl) + e > slice_full) ++bad;
+                            ++n;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("2D addresses: %d against the steps, %d differ or fall past the slice\n", n, bad);
+    CHECK(bad == 0);
+    // The modes not detiled here are refused, not guessed.
+    std::vector<std::uint8_t> src(4096, 1), dst(64 * 4, 0);
+    for (std::uint32_t t : {0u, 2u, 3u, 4u, 9u, 10u, 19u}) CHECK(!untile_rows(dst.data(), src.data(), src.size(), t, 8, 8, 4, 0, 8));
 }
 
 void modes() {
@@ -294,6 +379,7 @@ int main() {
     std::printf("%zu cases against the reference: %d differ\n", all.size(), bad);
     CHECK(bad == 0);
     round_trips(rng);
+    addresses_2d();
     modes();
     const RowsFn mutants[] = {rows_mutant_order, rows_mutant_bounds, rows_mutant_2d_edge, rows_mutant_2d_bank};
     for (int m = 0; m < 4; ++m) {
