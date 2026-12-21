@@ -732,6 +732,8 @@ Every shader the game creates goes through the lifter. One it refuses is transla
 
 A draw whose setup the lifter hasn't seen still falls back to the translator. The exit report counts those by reason, and `BBHOST_LIFT_TESS` and the other switches turn the lifted paths off for comparison.
 
+A lifted vertex or pixel shader reads each constant buffer it reads only at constant offsets (up to 64 KiB; at most 3 such buffers in a vertex stage and 9 in a pixel stage) as a uniform buffer, bound from its first byte; its other buffers, and every translated, geometry and tessellation stage, read storage buffers. A dword at or past the buffer's range reads 0, as GCN's buffer loads return there. A draw whose uniform buffer starts off the device's uniform-offset alignment draws the stage's translation instead (none did at the twelve places). Where the GPU is the limit this gives 4-7% more frames a second on an RTX 4070 at 2560x1600 and 6-8% on an RTX 3070 Ti Laptop GPU at 1080p; where the command processor is the limit it is level. `BBHOST_CB_UNIFORM=0` binds them all as storage buffers.
+
 | Step | State |
 |---|---|
 | Pixel and vertex shaders lifted | done |
