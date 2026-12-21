@@ -36,6 +36,17 @@ const std::vector<BundleShader>& shader_bundles_list();
 // The bundle entry's file name for the shader GX names `name` (its base name,
 // "GXFlver_Sword_Gbuf_[A].ppo"), or "" (also before the bundles are read).
 std::string shader_bundle_file_name(const std::string& name);
+// The material pairing the bundles' names give (thread-safe; empty before
+// the bundles are read, or when they could not be): the pixel shaders drawn
+// with a vertex shader - each entry of it, "GXFlver_X_Fwd_Skin@[cl].vpo",
+// pairs with "GXFlver_X_Fwd.ppo" and "GXFlver_X_Fwd_[A].ppo" - and the vertex
+// shaders a pixel shader is drawn with, by program name, sorted.
+const std::vector<std::string>& shader_bundle_pixel_partners(const std::string& vs);
+const std::vector<std::string>& shader_bundle_vertex_partners(const std::string& ps);
+// Every entry (base name) that holds the program `name`, and the program an
+// entry holds ("" when none).
+const std::vector<std::string>& shader_bundle_entries(const std::string& name);
+std::string shader_bundle_program(const std::string& entry);
 // For the report: "N shaders in M bundles (x MiB), read in y ms", or why not.
 std::string shader_bundles_summary();
 

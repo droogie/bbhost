@@ -9129,8 +9129,11 @@ struct PrecompileJob {
     // caches only, nothing kept in this run (precompile_ps, precompile_vs).
     bool sweep = false;
     // Type 1: the vertex shader's clip-varying twin alone, queued behind every
-    // other job by its own compile (Precompiler::later).
+    // other job by its own compile (Precompiler::later). Type 2 with
+    // clip_discard: the pixel shader's twin for a vertex shader with clip
+    // distances it is drawn with (queue_ps_clip_twins).
     bool twin = false;
+    std::uint32_t clip_discard = 0;
     // The load it was queued for (precompile_job_load): a loading screen's
     // number while one is up - the shaders that load made go ahead of the
     // older jobs, and so do their twins, and the loading screen's wait
@@ -9191,6 +9194,16 @@ struct Precompiler {
         bool failed = false;
     };
     std::unordered_map<std::string, VsRecord> vs_records;       // under mu
+    // Under mu: the vertex shaders with clip distances precompile_vs met, by
+    // name - how many distances and the last param they export - and the
+    // pixel shaders' clip twins queued, by name and clip_discard.
+    struct ClipVs {
+        std::uint32_t count = 0;
+        int used = -1;
+    };
+    std::unordered_map<std::string, ClipVs> clip_vs;
+    std::unordered_set<std::string> clip_twins;
+    std::atomic<std::uint64_t> clip_twins_queued{0}, clip_twins_built{0}, clip_twins_failed{0};
     std::unordered_set<std::uint64_t> vs_stage_keys;            // under mu
     std::atomic<std::uint64_t> vs_queued{0}, vs_done{0}, vs_failed{0}, vs_translate_us{0}, vs_library_us{0}, vs_stage_hits{0};
     std::uint64_t vs_miss_not_ready = 0, vs_miss_queued = 0, vs_miss_compiling = 0, vs_miss_failed = 0, vs_miss_path = 0, vs_miss_comp = 0, vs_miss_rsrc = 0, vs_miss_out_cntl = 0,
@@ -9990,6 +10003,101 @@ void precompile_salted(const std::string& name, std::uint64_t key, bool vertex, 
     t_library_owner = nullptr;
 }
 
+// The pixel shaders' clip twins (BBHOST_PREDICT_PS_CLIP, on unless 0): a
+// draw of a vertex shader with clip distances discards by them in its pixel
+// shader (ps_clip_discard_count), a variant only the pair decides - at Moonside
+// Lake four of them, each a library built on the command processor (~120 ms)
+// as the lake first came into view. The bundles' names give the pairs
+// (shader_bundle_pixel_partners: "GXFlver_X_Fwd_Skin.vpo" is drawn with
+// "GXFlver_X_Fwd.ppo" and "GXFlver_X_Fwd_[A].ppo"): when both of a pair were
+// compiled at creation, the pixel shader's twin for the pair's clip_discard
+// is queued behind the other jobs, as the vertex shaders' twins are.
+const bool g_predict_ps_clip = [] {
+    const char* e = std::getenv("BBHOST_PREDICT_PS_CLIP");
+    return !(e && e[0] == '0');
+}();
+// The pair's clip_discard, as ps_clip_discard_count gives it: the count, and
+// the location past every param the vertex shader exports and the pixel
+// shader reads; 0 past location 29.
+std::uint32_t pair_clip_discard(std::uint32_t count, int vs_used, const std::vector<std::uint8_t>& input_map) {
+    int used = vs_used;
+    for (std::uint8_t l : input_map) {
+        if (l < 32) used = std::max(used, static_cast<int>(l));
+    }
+    const int location = used + 1;
+    return location > 29 ? 0 : count | static_cast<std::uint32_t>(location) << 8;
+}
+// Queues the twins in `want` (pixel shader, clip_discard; already counted in
+// clip_twins), each with its container - `own` for the shader the job itself
+// compiled, the bundle's otherwise - behind the other jobs, or ahead of them
+// as the job's load's own work while its loading screen is up.
+void queue_ps_clip_twins(Precompiler& w, const PrecompileJob& from, const std::vector<std::pair<std::string, std::uint32_t>>& want,
+                         const std::vector<std::uint8_t>* own) {
+    for (const auto& [ps, clip] : want) {
+        PrecompileJob twin;
+        twin.name = ps;
+        if (own && ps == from.name) {
+            twin.container = *own;
+        } else {
+            const std::shared_ptr<const std::vector<std::uint8_t>> c = shader_bundle_container(ps);
+            if (!c) continue;
+            twin.container = *c;
+        }
+        twin.type = 2;
+        twin.flip = from.flip;
+        twin.twin = true;
+        twin.clip_discard = clip;
+        w.clip_twins_queued.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(w.mu);
+        if (from.load && from.front && precompile_loading_now()) {
+            twin.load = from.load;
+            twin.front = true;
+            ++w.own_pending[twin.load];
+            ++w.own_queued[twin.load];
+            w.jobs.push_front(std::move(twin));
+        } else {
+            w.later.push_back(std::move(twin));
+        }
+        w.cv.notify_one();
+    }
+}
+// A vertex shader with clip distances, compiled: its pixel shaders' twins,
+// for those compiled already (the others queue theirs as they are).
+void note_clip_vs(Precompiler& w, const PrecompileJob& job, std::uint32_t count, int used) {
+    if (!g_predict_ps_clip) return;
+    const std::vector<std::string>& partners = shader_bundle_pixel_partners(job.name);  // outside the lock: reads the bundles once
+    std::vector<std::pair<std::string, std::uint32_t>> want;
+    {
+        std::lock_guard<std::mutex> lk(w.mu);
+        w.clip_vs[job.name] = {count, used};
+        for (const std::string& ps : partners) {
+            const auto it = w.records.find(ps);
+            if (it == w.records.end() || it->second.failed) continue;
+            const std::uint32_t clip = pair_clip_discard(count, used, it->second.input_map);
+            if (clip && w.clip_twins.insert(ps + ":" + std::to_string(clip)).second) want.emplace_back(ps, clip);
+        }
+    }
+    queue_ps_clip_twins(w, job, want, nullptr);
+}
+// A pixel shader compiled: its twins for the vertex shaders with clip
+// distances it is drawn with that were compiled already.
+void note_clip_ps(Precompiler& w, const PrecompileJob& job) {
+    if (!g_predict_ps_clip) return;
+    const std::vector<std::string>& partners = shader_bundle_vertex_partners(job.name);
+    std::vector<std::pair<std::string, std::uint32_t>> want;
+    {
+        std::lock_guard<std::mutex> lk(w.mu);
+        const auto rec = w.records.find(job.name);
+        if (rec == w.records.end() || rec->second.failed) return;
+        for (const std::string& vs : partners) {
+            const auto it = w.clip_vs.find(vs);
+            if (it == w.clip_vs.end()) continue;
+            const std::uint32_t clip = pair_clip_discard(it->second.count, it->second.used, rec->second.input_map);
+            if (clip && w.clip_twins.insert(job.name + ":" + std::to_string(clip)).second) want.emplace_back(job.name, clip);
+        }
+    }
+    queue_ps_clip_twins(w, job, want, &job.container);
+}
 void precompile_ps(Precompiler& w, const PrecompileJob& job) {
     const auto t0 = std::chrono::steady_clock::now();
     const auto give_up = [&](const std::string& why) {
@@ -9997,6 +10105,12 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
             g_sweep_stats.failed.fetch_add(1, std::memory_order_relaxed);
             std::lock_guard<std::mutex> lk(g_sweep_stats.mu);
             g_sweep_stats.fail_reasons["PS " + why] += 1;
+            return;
+        }
+        if (job.clip_discard) {  // a clip twin's failure leaves the shader's own record as it was
+            w.clip_twins_failed.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(w.mu);
+            w.fail_reasons["clip twin: " + why] += 1;
             return;
         }
         w.failed.fetch_add(1, std::memory_order_relaxed);
@@ -10035,7 +10149,7 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
     paths_options.rsrc2 = regs[5];
     // Its metadata alone: the resource paths, the inputs read and whether it can discard (note_ps_early_tests).
     const gcn::TranslateResult paths = translate_cached(prog, paths_options, TranslationUse::kPaths);
-    if (!job.sweep) offer_paths(code.words, paths);
+    if (!job.sweep && !job.clip_discard) offer_paths(code.words, paths);
     PrecompileRecord rec;
     rec.rsrc1 = regs[4];
     rec.rsrc2 = regs[5];
@@ -10060,8 +10174,10 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
         registers[k] = semantic - 0xf;
     }
     rec.input_map = ps_input_locations(read_inputs, registers);
-    const PsStageInputs in{&code.words, rec.rsrc1, rec.rsrc2, rec.ps_input_ena, rec.flat_mask, rec.early_fragment_tests, true,
-                           &rec.dims, &rec.modes, &rec.input_map};
+    // A clip twin: what a draw with the pair asks for - the clip varying's
+    // discard, and so no early fragment tests (build_gfx_pipeline).
+    const PsStageInputs in{&code.words, rec.rsrc1, rec.rsrc2, rec.ps_input_ena, rec.flat_mask, rec.early_fragment_tests && !job.clip_discard, true,
+                           &rec.dims, &rec.modes, &rec.input_map, job.clip_discard};
     const bool lift = decomp_selects(job.name);
     const std::uint64_t key = lift_key(ps_stage_key(in), lift);
     if (job.sweep && g_stage_cache_on && cached_stage(key)) {  // built this run already
@@ -10111,6 +10227,12 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
     if (!library) {
         drop_module();
         return give_up("fragment-shader library");
+    }
+    if (job.clip_discard) {
+        w.clip_twins_built.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(w.mu);
+        w.stage_keys.insert(key);
+        return;
     }
     // BBHOST_EFT_TWINS (on unless 0): a program that discards is compiled for
     // early fragment tests, the variant the draws without depth writes (the
@@ -10177,6 +10299,7 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
         w.stage_keys.insert(key);
         if (twin_key) w.stage_keys.insert(twin_key);
     }
+    note_clip_ps(w, job);
     w.done.fetch_add(1, std::memory_order_relaxed);
 }
 // A stage from the manifest, as the draw that recorded it translated it; then
@@ -10513,6 +10636,12 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
                 }
             }
             w.cv.notify_one();
+            // Its pixel shaders' twins for the pair (note_clip_vs).
+            std::uint32_t count = 0;
+            for (std::uint32_t k = 0; k < 4; ++k) {
+                if ((oc >> k) & 1) count = k + 1;
+            }
+            note_clip_vs(w, job, count, used);
         } else if (location <= 29) {
             const std::uint32_t varying =
                 oc | gcn::TranslateOptions::kVsOutCntlClipVarying | location << gcn::TranslateOptions::kVsOutCntlClipLocationShift;
@@ -11655,6 +11784,12 @@ void precompile_report() {
     std::string reasons;
     for (const auto& [why, count] : w.fail_reasons) reasons += " " + why + " x" + std::to_string(count) + ";";
     if (!reasons.empty()) host_log("render: pixel shaders not compiled at creation, by reason:%s", reasons.c_str());
+    if (w.clip_twins_queued.load()) {
+        host_log("render: pixel shaders' clip twins for the pairs the bundles' names give (BBHOST_PREDICT_PS_CLIP): %llu queued, %llu built, %llu failed; "
+                 "%zu vertex shaders with clip distances",
+                 static_cast<unsigned long long>(w.clip_twins_queued.load()), static_cast<unsigned long long>(w.clip_twins_built.load()),
+                 static_cast<unsigned long long>(w.clip_twins_failed.load()), w.clip_vs.size());
+    }
     host_log("render: pixel shaders compiled at creation: %llu queued, %llu done (%llu early-fragment-tests twins beside them), %llu failed, %zu waiting (translate %.1f s, libraries %.1f s); "
              "draws that found the stage ready %llu; draw translations it did not serve: never queued %llu, still queued %llu, being compiled %llu, failed %llu, flat inputs %llu, input map %llu, "
              "early fragment tests (draw with %llu, without %llu), image dims %llu, sampler modes %llu, input enable %llu, resource registers %llu, "
