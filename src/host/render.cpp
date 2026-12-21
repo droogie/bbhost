@@ -22056,6 +22056,21 @@ namespace {
 // prebuild has them from the bundles' name pairing.
 std::mutex g_sibling_mu;
 std::unordered_map<std::string, std::shared_ptr<PipelineRecipe>> g_sibling_recipes;  // by pixel shader; under g_sibling_mu
+// ... and by pass (the pixel shader's entries' last part: "GXFlver_X_FwdSdw.ppo" is the FwdSdw pass's): the
+// latest plain pipeline of any pixel shader of that pass, for a hull pipeline with no sibling of its own.
+std::unordered_map<std::string, std::shared_ptr<PipelineRecipe>> g_pass_recipes;  // under g_sibling_mu
+std::vector<std::string> shader_passes(const std::string& ps) {
+    std::vector<std::string> out;
+    for (std::string e : shader_bundle_entries(ps)) {
+        if (e.size() > 4 && e.compare(e.size() - 4, 4, ".ppo") == 0) e.resize(e.size() - 4);
+        if (e.size() > 4 && e.compare(e.size() - 4, 4, "_[A]") == 0) e.resize(e.size() - 4);
+        const std::size_t us = e.rfind('_');
+        if (us == std::string::npos) continue;
+        const std::string pass = e.substr(us + 1);
+        if (std::find(out.begin(), out.end(), pass) == out.end()) out.push_back(pass);
+    }
+    return out;
+}
 struct ContentTess {
     std::uint32_t hw, control_points, attrs, attr_vec4s, ls_rsrc1, ls_rsrc2, hull, hs_rsrc1, hs_rsrc2, window, shape, native, domain_level;
     float outer[4], inner[2];
@@ -22401,26 +22416,42 @@ void recipe_shadow_note(const GfxPipeline& pl, const DrawState& s, const GfxFixe
     if (!g_log_tess_creations || t_replaying || !pl.recipe) return;
     if (!recipe_tessellated(s)) {
         if (s.gs || pl.recipe->ps_name.empty()) return;
+        const std::vector<std::string> passes = shader_passes(pl.recipe->ps_name);
         std::lock_guard<std::mutex> lk(g_sibling_mu);
         g_sibling_recipes[pl.recipe->ps_name] = pl.recipe;
+        for (const std::string& pass : passes) g_pass_recipes[pass] = pl.recipe;
         return;
     }
     if (!s.tess_native || override_gen()) return;
     std::shared_ptr<PipelineRecipe> sib;
+    std::string sib_say;
     {
+        const std::vector<std::string> passes = shader_passes(pl.recipe->ps_name);
         std::lock_guard<std::mutex> lk(g_sibling_mu);
-        if (const auto it = g_sibling_recipes.find(pl.recipe->ps_name); it != g_sibling_recipes.end()) sib = it->second;
+        if (const auto it = g_sibling_recipes.find(pl.recipe->ps_name); it != g_sibling_recipes.end()) {
+            sib = it->second;
+            sib_say = "its pixel shader's plain sibling (VS " + sib->vs_name + ")";
+        } else {
+            // None of its own: the latest plain pipeline of its pass, any pixel shader (taken only where the key compare says so).
+            for (const std::string& pass : passes) {
+                if (const auto p = g_pass_recipes.find(pass); p != g_pass_recipes.end()) {
+                    sib = p->second;
+                    sib_say = "a pass-level sibling (the " + pass + " pass's latest, " + sib->vs_name + "+" + sib->ps_name + ")";
+                    break;
+                }
+            }
+        }
     }
     std::string why;
     std::shared_ptr<PipelineRecipe> synth = sib ? synth_hull_recipe(*pl.recipe, *sib, why) : nullptr;
-    if (!sib) why = "no plain sibling of its pixel shader drawn before it";
+    if (!sib) why = "no plain sibling of its pixel shader, nor of its pass, drawn before it";
     if (!synth) {
         g_recipe_shadow_n[2].fetch_add(1, std::memory_order_relaxed);
         host_log("render: hull prebuild recipe shadow: %s: not synthesized: %s", pl.name.c_str(), why.c_str());
         return;
     }
     PrecompileJob job;
-    job.name = pl.name;
+    job.name = pl.name + " from " + sib_say;
     job.type = 10;
     job.recipe = synth;
     job.shadow_parts = std::make_shared<const ContentParts>(content_parts(pl, s, f, vi, linked));
