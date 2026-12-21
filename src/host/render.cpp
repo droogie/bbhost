@@ -19521,7 +19521,7 @@ bool list_dynamic_reserve(std::uint64_t va, std::uint64_t bytes, bool index, Loc
 // made now - no GPU write over its bytes still to land (the draw in order then reads what the old path gives it).
 bool list_fills_ok_locked(const ListNotes::Fill* f, std::uint32_t n) {
     for (std::uint32_t k = 0; k < n; ++k) {
-        if (gpu_writes_pending_locked(f[k].va, f[k].bytes) || !hle_kernel_va_mapped(f[k].va, f[k].bytes)) {
+        if (gpu_writes_exact_pending_locked(f[k].va, f[k].bytes) || !hle_kernel_va_mapped(f[k].va, f[k].bytes)) {
             bump(g_list_arena.dyn_fill_refused);
             return false;
         }

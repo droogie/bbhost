@@ -2533,6 +2533,9 @@ void vb_race_exit_report_locked();  // the counts at exit, by page class too (a 
 // land - recorded in a submission that has not retired. Caller holds the lock.
 void gpu_writes_note_locked(std::uint64_t va, std::uint64_t bytes);
 bool gpu_writes_pending_locked(std::uint64_t va, std::uint64_t bytes);
+// The same exactly, by each write's own range (vertex data as recorded, host/vertex_recorded.h, keeps them while it is
+// on): `lo`/`hi`, when given, one such write's range.
+bool gpu_writes_exact_pending_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t* lo = nullptr, std::uint64_t* hi = nullptr);
 // The submissions that must have run for every GPU write recorded over [va, va+bytes) that is still to land to have
 // landed (the newest one's recording, plus one); 0 when none is. Caller holds the lock.
 std::uint64_t gpu_writes_need_locked(std::uint64_t va, std::uint64_t bytes);

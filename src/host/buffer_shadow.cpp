@@ -2587,7 +2587,7 @@ bool shadow_copy_recorded_locked(int cls, bool index, std::uint64_t va, std::uin
     if (run_part_stop(kRunStopRing)) return fell(kRecRunPart);  // (a run part's draw: in order)
     if (!hle_kernel_va_mapped(va, bytes)) return fell(kRecUnmapped);
     if (cls == vtx_recorded::kClassDynamic) {
-        if (gpu_writes_pending_locked(va, bytes)) return fell(kRecGpuWrite);
+        if (gpu_writes_exact_pending_locked(va, bytes)) return fell(kRecGpuWrite);
         if (twin_covers_locked(va, bytes)) return fell(kRecTwin);
     }
     if (g_snap.failed || (!g_snap.buffer && !snap_ring_make())) {
@@ -2882,10 +2882,43 @@ PageSerials g_gpu_write_pages{21 - kPageShift}, g_gpu_write_small{21 - kSmallShi
 // not wait for the renderer's lock. Noted under the lock by gpu_writes_note_locked; read by any thread.
 static held_memory::RegionSerials g_region_serials;
 
+// Vertex data as recorded (host/vertex_recorded.h): each GPU write still to land, exactly - its range and recording - for
+// the questions a copy-back made early and a dynamic buffer's copy ask: the pages below answer for a write's neighbours
+// on its page too. Under the lock; let go once their recording has run.
+struct ExactWrite {
+    std::uint64_t lo, hi, serial;
+};
+std::vector<ExactWrite> g_exact_writes;
+void exact_writes_retire_locked() {
+    if (g_exact_writes.empty() || g_exact_writes.front().serial >= g.completed_submits) return;
+    std::size_t keep = 0;
+    for (const ExactWrite& w : g_exact_writes) {
+        if (w.serial >= g.completed_submits) g_exact_writes[keep++] = w;
+    }
+    g_exact_writes.resize(keep);
+}
+
+bool gpu_writes_exact_pending_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t* lo, std::uint64_t* hi) {
+    if (!bytes) return false;
+    exact_writes_retire_locked();
+    for (const ExactWrite& w : g_exact_writes) {
+        if (w.lo < va + bytes && va < w.hi && w.serial >= g.completed_submits) {
+            if (lo) *lo = w.lo;
+            if (hi) *hi = w.hi;
+            return true;
+        }
+    }
+    return false;
+}
+
 void gpu_writes_note_locked(std::uint64_t va, std::uint64_t bytes) {
     if (!bytes) return;
     gxvk::heap_written(gxvk::kHeapGuardGpuWrite, va, bytes);  // GX's upload heap holds none (stage 1d.1 rests on it)
     const std::uint64_t serial = g.flushes;  // the recording under way
+    if (vertex_recorded_mode() == vtx_recorded::Mode::kOn) {
+        if (g_exact_writes.size() >= 1024) exact_writes_retire_locked();
+        if (g_exact_writes.size() < 65536) g_exact_writes.push_back({va, va + bytes, serial});
+    }
     g_region_serials.note(va, bytes, serial);
     if (bytes <= kSmallWrite) {
         for (std::uint64_t p = va >> kSmallShift; p <= (va + bytes - 1) >> kSmallShift; ++p) g_gpu_write_small.note(p, serial);

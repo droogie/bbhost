@@ -15533,7 +15533,8 @@ bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
     c.bind = c.buffer ? info.bind : 0;
     c.overlap = dst < src + bytes && src < dst + bytes;
     c.unmapped = !hle_kernel_va_mapped(dst, bytes) || !hle_kernel_va_mapped(src, bytes);
-    c.gpu_write = gpu_writes_pending_locked(dst, bytes);
+    std::uint64_t wlo = 0, whi = 0;
+    c.gpu_write = mode == vtx_recorded::Mode::kOn ? gpu_writes_exact_pending_locked(dst, bytes, &wlo, &whi) : gpu_writes_pending_locked(dst, bytes);
     c.gpu_read = recorded_read_pending_locked(dst, bytes);
     c.covered = surfaces_may_cover_locked(dst, bytes) || find_render_target(dst) || twin_covers_locked(dst, bytes) ||
                 twin_candidate_straddles(dst, bytes) || (gxvk_homes::bind_on() && homes_meet_locked(dst, bytes));
@@ -15547,11 +15548,13 @@ bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
             GxResourceInfo near;
             const bool any = gx_resource_at(dst, 1, &near);
             host_log("vertex data as recorded: a copy-back 0x%llx -> 0x%llx (%llu bytes) left to the old path: %s; the GX resource at its "
-                     "start: %s 0x%llx +%u, usage %u, bind 0x%x, alive %d; GPU writes over it need %llu submissions run (%llu have)",
+                     "start: %s 0x%llx +%u, usage %u, bind 0x%x, alive %d; GPU writes over it need %llu submissions run (%llu have); a "
+                     "write over it still to land: 0x%llx-0x%llx",
                      static_cast<unsigned long long>(src), static_cast<unsigned long long>(dst), static_cast<unsigned long long>(bytes),
                      vtx_recorded::copyback_why_name(why), any ? "buffer" : "none", static_cast<unsigned long long>(any ? near.memory : 0),
                      any ? near.bytes : 0u, any ? near.usage : 0u, any ? near.bind : 0u, any && near.alive ? 1 : 0,
-                     static_cast<unsigned long long>(gpu_writes_need_locked(dst, bytes)), static_cast<unsigned long long>(g.completed_submits));
+                     static_cast<unsigned long long>(gpu_writes_need_locked(dst, bytes)), static_cast<unsigned long long>(g.completed_submits),
+                     static_cast<unsigned long long>(wlo), static_cast<unsigned long long>(whi));
         }
     }
     if (mode == vtx_recorded::Mode::kCompare) {
