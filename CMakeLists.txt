@@ -1571,6 +1571,10 @@ if(UNIX)
   add_executable(fill_pending_test tests/fill_pending_test.cpp)
   target_include_directories(fill_pending_test PRIVATE src)
   add_test(NAME fill_pending_test COMMAND fill_pending_test)
+  # The CPU's detile of the tiled textures against the per-element reference (tests/detile_test.cpp).
+  add_executable(detile_test tests/detile_test.cpp)
+  target_include_directories(detile_test PRIVATE src)
+  add_test(NAME detile_test COMMAND detile_test)
   # A YEBIS texture's update kept for the texture made for it (tests/tex_update_test.cpp).
   add_executable(tex_update_test tests/tex_update_test.cpp)
   target_include_directories(tex_update_test PRIVATE src)

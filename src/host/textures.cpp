@@ -3,6 +3,7 @@
 // Render targets sampled as textures alias the render target image.
 #include "host/apu_memory.h"
 #include "host/copy_census.h"
+#include "host/detile.h"
 #include "host/gpu_internal.h"
 #include "host/heap_compact.h"
 #include "host/nativeplus.h"
@@ -147,6 +148,14 @@ FormatInfo image_format(std::uint32_t dfmt, std::uint32_t nfmt) {
     }
 }
 
+// The tiling's address math and the CPU's detile (host/detile.h).
+using detile::macro_mode_for;
+using detile::MacroMode;
+using detile::tile_slice;
+using detile::untile_rows;
+using detile::untile_slice_reference;
+using detile::untile_thick_slice;
+
 VkComponentSwizzle swizzle(std::uint32_t sel) {
     switch (sel & 7) {
     case 0: return VK_COMPONENT_SWIZZLE_ZERO;
@@ -159,241 +168,22 @@ VkComponentSwizzle swizzle(std::uint32_t sel) {
     }
 }
 
-// Element index inside an 8x8 micro tile for the "thin" (non-displayable)
-// micro tile mode: x0 y0 x1 y1 x2 y2.
-inline std::uint32_t thin_index(std::uint32_t x, std::uint32_t y) {
-    return (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
-}
-
-inline std::uint32_t thick_index(std::uint32_t x, std::uint32_t y, std::uint32_t z) {
-    return (x & 1) | ((y & 1) << 1) | ((z & 1) << 2) | ((x & 2) << 2) | ((y & 2) << 3) | ((z & 2) << 4) | ((x & 4) << 4) |
-           ((y & 4) << 5);
-}
-
-// 2D tiled thin (ARRAY_2D_TILED_THIN1) on the PS4's GPU: 8 pipes in the
-// P8_32x32_8x16 configuration, 256-byte pipe interleave, and the macro tile
-// mode picked from the micro tile size (tile split 1 KiB). Bank width is 1 in
-// every mode used, bank height/aspect/banks follow the macro tile table.
-struct MacroMode {
-    std::uint32_t bank_height, aspect, banks;
-};
-MacroMode macro_mode_for(std::uint32_t esize) {
-    const std::uint32_t micro_bytes = 64 * esize;
-    const std::uint32_t split = std::min<std::uint32_t>(1024, micro_bytes);
-    switch (split / 64) {  // 1, 2, 4, 8, 16
-    case 1: return {4, 4, 16};   // 1x4_16
-    case 2: return {2, 2, 16};   // 1x2_16
-    case 4: return {1, 2, 16};   // 1x1_16
-    case 8: return {1, 2, 16};   // 1x1_16_dup
-    default: return {1, 1, 8};   // 1x1_8
-    }
-}
-
-std::size_t tiled2d_offset(std::uint32_t x, std::uint32_t y, std::uint32_t pitch_e, std::uint32_t esize, const MacroMode& mm) {
-    const std::uint32_t num_pipes = 8;
-    const std::uint32_t micro_bytes = 64 * esize;
-    const std::uint32_t macro_pitch = 8 * 1 * num_pipes * mm.aspect;               // elements
-    const std::uint32_t macro_height = 8 * mm.bank_height * mm.banks / mm.aspect;  // elements
-    const std::size_t macro_bytes = static_cast<std::size_t>(micro_bytes) * (macro_pitch / 8) * (macro_height / 8);
-    const std::uint32_t macros_per_row = std::max(1u, (pitch_e + macro_pitch - 1) / macro_pitch);
-    const std::size_t macro_offset = (static_cast<std::size_t>(y / macro_height) * macros_per_row + x / macro_pitch) * macro_bytes;
-    // pipe from the micro tile coordinates
-    const std::uint32_t tx = x >> 3, ty = y >> 3;
-    const std::uint32_t x3 = tx & 1, x4 = (tx >> 1) & 1, x5 = (tx >> 2) & 1;
-    const std::uint32_t y3 = ty & 1, y4 = (ty >> 1) & 1, y5 = (ty >> 2) & 1;
-    const std::uint32_t pipe = (x4 ^ y3 ^ x5) | ((x3 ^ y4) << 1) | ((x5 ^ y5) << 2);
-    // bank from the bank-tile coordinates
-    const std::uint32_t bx = x >> (3 + 3);                   // bank width 1, 8 pipes
-    std::uint32_t bh_shift = 0;
-    while ((1u << bh_shift) < mm.bank_height) ++bh_shift;
-    const std::uint32_t by = y >> (3 + bh_shift);
-    const std::uint32_t bx3 = bx & 1, bx4 = (bx >> 1) & 1, bx5 = (bx >> 2) & 1, bx6 = (bx >> 3) & 1;
-    const std::uint32_t by3 = by & 1, by4 = (by >> 1) & 1, by5 = (by >> 2) & 1, by6 = (by >> 3) & 1;
-    std::uint32_t bank = 0, bank_bits = 0;
-    switch (mm.banks) {
-    case 16: bank = (bx3 ^ by6) | ((bx4 ^ by5 ^ by6) << 1) | ((bx5 ^ by4) << 2) | ((bx6 ^ by3) << 3); bank_bits = 4; break;
-    case 8: bank = (bx3 ^ by5) | ((bx4 ^ by4 ^ by5) << 1) | ((bx5 ^ by3) << 2); bank_bits = 3; break;
-    case 4: bank = (bx3 ^ by4) | ((bx4 ^ by3 ^ by4) << 1); bank_bits = 2; break;
-    default: bank = bx3 ^ by3; bank_bits = 1; break;
-    }
-    // element within the micro tile, plus the micro tile within the bank tile
-    const std::size_t elem = static_cast<std::size_t>(thin_index(x & 7, y & 7)) * esize +
-                             static_cast<std::size_t>(ty & (mm.bank_height - 1)) * micro_bytes;
-    const std::size_t total = macro_offset + elem;
-    const std::size_t low = total & 255;
-    const std::size_t high = (total >> 8) << (8 + 3 + bank_bits);
-    return high | (static_cast<std::size_t>(bank) << (8 + 3)) | (static_cast<std::size_t>(pipe) << 8) | low;
-}
-
-// 1D thick tiling: micro tiles of 8x8x4 elements; `src` points at the start
-// of the 4-slice group and `z` is the slice within it.
-bool untile_thick_slice(std::uint8_t* dst, const std::uint8_t* src, std::size_t src_avail, std::uint32_t width_e,
-                        std::uint32_t height_e, std::uint32_t pitch_e, std::uint32_t z, std::uint32_t esize) {
-    const std::uint32_t tiles_per_row = (pitch_e + 7) / 8;
-    const std::size_t tile_bytes = 256ull * esize;
-    for (std::uint32_t y = 0; y < height_e; ++y) {
-        for (std::uint32_t x = 0; x < width_e; ++x) {
-            const std::size_t tile = static_cast<std::size_t>(y / 8) * tiles_per_row + (x / 8);
-            const std::size_t off = tile * tile_bytes + static_cast<std::size_t>(thick_index(x & 7, y & 7, z & 3)) * esize;
-            if (off + esize > src_avail) return false;
-            std::memcpy(dst + (static_cast<std::size_t>(y) * width_e + x) * esize, src + off, esize);
-        }
-    }
-    return true;
-}
-
-// The per-element untiling this file used before the row-band version below;
-// BBHOST_UNTILE_CHECK=1 compares every slice against it.
-bool untile_slice_reference(std::uint8_t* dst, const std::uint8_t* src, std::size_t src_avail, std::uint32_t tiling,
-                  std::uint32_t width_e, std::uint32_t height_e, std::uint32_t pitch_e, std::uint32_t esize) {
-    if (tiling == 8 || tiling == 9) {  // linear (aligned / general)
-        for (std::uint32_t y = 0; y < height_e; ++y) {
-            const std::size_t off = static_cast<std::size_t>(y) * pitch_e * esize;
-            if (off + static_cast<std::size_t>(width_e) * esize > src_avail) return false;
-            std::memcpy(dst + static_cast<std::size_t>(y) * width_e * esize, src + off, static_cast<std::size_t>(width_e) * esize);
-        }
-        return true;
-    }
-    if (tiling == 13 || tiling == 5 || tiling == 0) {  // 1D tiled thin (micro tiles only)
-        const std::uint32_t tiles_per_row = (pitch_e + 7) / 8;
-        const std::size_t tile_bytes = 64ull * esize;
-        for (std::uint32_t y = 0; y < height_e; ++y) {
-            for (std::uint32_t x = 0; x < width_e; ++x) {
-                const std::size_t tile = static_cast<std::size_t>(y / 8) * tiles_per_row + (x / 8);
-                const std::size_t off = tile * tile_bytes + static_cast<std::size_t>(thin_index(x & 7, y & 7)) * esize;
-                if (off + esize > src_avail) return false;
-                std::memcpy(dst + (static_cast<std::size_t>(y) * width_e + x) * esize, src + off, esize);
-            }
-        }
-        return true;
-    }
-    if (tiling == 14 || tiling == 10 || tiling == 2 || tiling == 3 || tiling == 4) {  // 2D tiled thin
-        const MacroMode mm = macro_mode_for(esize);
-        for (std::uint32_t y = 0; y < height_e; ++y) {
-            for (std::uint32_t x = 0; x < width_e; ++x) {
-                const std::size_t off = tiled2d_offset(x, y, pitch_e, esize, mm);
-                if (off + esize > src_avail) continue;  // outside the padded surface: leave black
-                std::memcpy(dst + (static_cast<std::size_t>(y) * width_e + x) * esize, src + off, esize);
-            }
-        }
-        return true;
-    }
-    return false;
-}
-
 // Untiling was per element on the command processor's thread: every element
 // recomputed the slice's macro tile geometry (a bank-height loop included) and
 // went through a variable-size memcpy, and large textures were 350-530 ms of a
 // world-load stall. Rows are now untiled in bands with the slice constants
 // hoisted, the micro tile's pipe, bank and macro offset computed once per tile,
-// the element order from a table and fixed-size copies. Large slices split
-// their bands across a small worker pool (BBHOST_UNTILE_THREADS, 0 = none);
-// the command processor runs a band itself and waits, so an upload still lands
-// when it did. BBHOST_UNTILE_CHECK=1 (checks) also runs the reference on the
-// same snapshot of the source and counts slices whose bytes differ.
+// and a whole tile row copied as four pairs of neighbouring elements
+// (host/detile.h). Large slices split their bands across a small worker pool
+// (BBHOST_UNTILE_THREADS, 0 = none); the command processor runs a band itself
+// and waits, so an upload still lands when it did. BBHOST_UNTILE_CHECK=1
+// (checks) also runs the reference on the same snapshot of the source and
+// counts slices whose bytes differ.
 const bool g_untile_check = [] {
     const char* e = std::getenv("BBHOST_UNTILE_CHECK");
     return e && e[0] == '1';
 }();
 std::atomic<std::uint64_t> g_untile_checked{0}, g_untile_mismatched{0};
-
-constexpr std::uint8_t kThin[8][8] = {
-    {0, 1, 4, 5, 16, 17, 20, 21},     {2, 3, 6, 7, 18, 19, 22, 23},     {8, 9, 12, 13, 24, 25, 28, 29},  {10, 11, 14, 15, 26, 27, 30, 31},
-    {32, 33, 36, 37, 48, 49, 52, 53}, {34, 35, 38, 39, 50, 51, 54, 55}, {40, 41, 44, 45, 56, 57, 60, 61}, {42, 43, 46, 47, 58, 59, 62, 63}};
-
-inline void copy_element(std::uint8_t* dst, const std::uint8_t* src, std::uint32_t esize) {
-    switch (esize) {
-    case 1: *dst = *src; break;
-    case 2: std::memcpy(dst, src, 2); break;
-    case 4: std::memcpy(dst, src, 4); break;
-    case 8: std::memcpy(dst, src, 8); break;
-    case 16: std::memcpy(dst, src, 16); break;
-    default: std::memcpy(dst, src, esize); break;
-    }
-}
-
-// Rows [y0, y1) of one slice. Same results as untile_slice_reference.
-bool untile_rows(std::uint8_t* dst, const std::uint8_t* src, std::size_t src_avail, std::uint32_t tiling, std::uint32_t width_e,
-                 std::uint32_t pitch_e, std::uint32_t esize, std::uint32_t y0, std::uint32_t y1) {
-    const std::size_t row_bytes = static_cast<std::size_t>(width_e) * esize;
-    if (tiling == 8 || tiling == 9) {
-        for (std::uint32_t y = y0; y < y1; ++y) {
-            const std::size_t off = static_cast<std::size_t>(y) * pitch_e * esize;
-            if (off + row_bytes > src_avail) return false;
-            std::memcpy(dst + static_cast<std::size_t>(y) * row_bytes, src + off, row_bytes);
-        }
-        return true;
-    }
-    const std::uint32_t tiles_wide = (width_e + 7) / 8;
-    if (tiling == 13 || tiling == 5 || tiling == 0) {
-        const std::size_t tiles_per_row = (pitch_e + 7) / 8;
-        const std::size_t tile_bytes = 64ull * esize;
-        for (std::uint32_t y = y0; y < y1; ++y) {
-            const std::uint32_t ly = y & 7;
-            const std::size_t row_tiles = static_cast<std::size_t>(y >> 3) * tiles_per_row;
-            std::uint8_t* out = dst + static_cast<std::size_t>(y) * row_bytes;
-            for (std::uint32_t tx = 0; tx < tiles_wide; ++tx) {
-                const std::size_t base = (row_tiles + tx) * tile_bytes;
-                const std::uint32_t xs = tx * 8, xe = std::min(width_e, xs + 8);
-                for (std::uint32_t x = xs; x < xe; ++x) {
-                    const std::size_t off = base + static_cast<std::size_t>(kThin[ly][x - xs]) * esize;
-                    if (off + esize > src_avail) return false;
-                    copy_element(out + static_cast<std::size_t>(x) * esize, src + off, esize);
-                }
-            }
-        }
-        return true;
-    }
-    if (tiling == 14 || tiling == 10 || tiling == 2 || tiling == 3 || tiling == 4) {
-        const MacroMode mm = macro_mode_for(esize);
-        const std::size_t micro_bytes = 64ull * esize;
-        const std::uint32_t macro_pitch = 8 * 8 * mm.aspect;
-        const std::uint32_t macro_height = 8 * mm.bank_height * mm.banks / mm.aspect;
-        const std::size_t macro_bytes = micro_bytes * (macro_pitch / 8) * (macro_height / 8);
-        const std::size_t macros_per_row = std::max(1u, (pitch_e + macro_pitch - 1) / macro_pitch);
-        std::uint32_t bh_shift = 0;
-        while ((1u << bh_shift) < mm.bank_height) ++bh_shift;
-        const std::uint32_t bank_bits = mm.banks == 16 ? 4 : mm.banks == 8 ? 3 : mm.banks == 4 ? 2 : 1;
-        for (std::uint32_t y = y0; y < y1; ++y) {
-            const std::uint32_t ly = y & 7, ty = y >> 3;
-            const std::uint32_t y3 = ty & 1, y4 = (ty >> 1) & 1, y5 = (ty >> 2) & 1;
-            const std::uint32_t by = y >> (3 + bh_shift);
-            const std::uint32_t by3 = by & 1, by4 = (by >> 1) & 1, by5 = (by >> 2) & 1, by6 = (by >> 3) & 1;
-            const std::size_t macro_row = static_cast<std::size_t>(y / macro_height) * macros_per_row;
-            const std::size_t tile_row_bytes = static_cast<std::size_t>(ty & (mm.bank_height - 1)) * micro_bytes;
-            std::uint8_t* out = dst + static_cast<std::size_t>(y) * row_bytes;
-            for (std::uint32_t tx = 0; tx < tiles_wide; ++tx) {
-                const std::uint32_t xs = tx * 8, xe = std::min(width_e, xs + 8);
-                const std::uint32_t x3 = tx & 1, x4 = (tx >> 1) & 1, x5 = (tx >> 2) & 1;
-                const std::size_t pipe = (x4 ^ y3 ^ x5) | ((x3 ^ y4) << 1) | ((x5 ^ y5) << 2);
-                const std::uint32_t bx = xs >> 6;
-                const std::uint32_t bx3 = bx & 1, bx4 = (bx >> 1) & 1, bx5 = (bx >> 2) & 1, bx6 = (bx >> 3) & 1;
-                std::size_t bank;
-                switch (mm.banks) {
-                case 16: bank = (bx3 ^ by6) | ((bx4 ^ by5 ^ by6) << 1) | ((bx5 ^ by4) << 2) | ((bx6 ^ by3) << 3); break;
-                case 8: bank = (bx3 ^ by5) | ((bx4 ^ by4 ^ by5) << 1) | ((bx5 ^ by3) << 2); break;
-                case 4: bank = (bx3 ^ by4) | ((bx4 ^ by3 ^ by4) << 1); break;
-                default: bank = bx3 ^ by3; break;
-                }
-                const std::size_t macro_offset = (macro_row + xs / macro_pitch) * macro_bytes + tile_row_bytes;
-                const std::size_t fixed = (bank << (8 + 3)) | (pipe << 8);
-                for (std::uint32_t x = xs; x < xe; ++x) {
-                    const std::size_t total = macro_offset + static_cast<std::size_t>(kThin[ly][x - xs]) * esize;
-                    const std::size_t off = ((total >> 8) << (8 + 3 + bank_bits)) | fixed | (total & 255);
-                    if (off + esize > src_avail) {
-                        // Outside the padded surface: black. Staging chunks are reused, so
-                        // write the zeros rather than leave another upload's bytes.
-                        std::memset(out + static_cast<std::size_t>(x) * esize, 0, esize);
-                        continue;
-                    }
-                    copy_element(out + static_cast<std::size_t>(x) * esize, src + off, esize);
-                }
-            }
-        }
-        return true;
-    }
-    return false;
-}
 
 // A fixed pool for untiling bands. run() hands out indices [0, count) to the
 // workers and the calling thread and returns once every one finished.
@@ -730,44 +520,6 @@ std::uint64_t content_hash_of(std::uint64_t base, std::size_t bytes, bool exact 
                             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
                         std::memory_order_relaxed);
     return h;
-}
-
-// Tiles a linear slice back into guest memory (inverse of untile_slice).
-bool tile_slice(std::uint8_t* dst, std::size_t dst_avail, const std::uint8_t* src, std::uint32_t tiling, std::uint32_t width_e,
-                std::uint32_t height_e, std::uint32_t pitch_e, std::uint32_t esize) {
-    if (tiling == 8 || tiling == 9) {
-        for (std::uint32_t y = 0; y < height_e; ++y) {
-            const std::size_t off = static_cast<std::size_t>(y) * pitch_e * esize;
-            if (off + static_cast<std::size_t>(width_e) * esize > dst_avail) return false;
-            std::memcpy(dst + off, src + static_cast<std::size_t>(y) * width_e * esize, static_cast<std::size_t>(width_e) * esize);
-        }
-        return true;
-    }
-    if (tiling == 13 || tiling == 5 || tiling == 0) {
-        const std::uint32_t tiles_per_row = (pitch_e + 7) / 8;
-        const std::size_t tile_bytes = 64ull * esize;
-        for (std::uint32_t y = 0; y < height_e; ++y) {
-            for (std::uint32_t x = 0; x < width_e; ++x) {
-                const std::size_t tile = static_cast<std::size_t>(y / 8) * tiles_per_row + (x / 8);
-                const std::size_t off = tile * tile_bytes + static_cast<std::size_t>(thin_index(x & 7, y & 7)) * esize;
-                if (off + esize > dst_avail) return false;
-                std::memcpy(dst + off, src + (static_cast<std::size_t>(y) * width_e + x) * esize, esize);
-            }
-        }
-        return true;
-    }
-    if (tiling == 14 || tiling == 10 || tiling == 2 || tiling == 3 || tiling == 4) {
-        const MacroMode mm = macro_mode_for(esize);
-        for (std::uint32_t y = 0; y < height_e; ++y) {
-            for (std::uint32_t x = 0; x < width_e; ++x) {
-                const std::size_t off = tiled2d_offset(x, y, pitch_e, esize, mm);
-                if (off + esize > dst_avail) continue;
-                std::memcpy(dst + off, src + (static_cast<std::size_t>(y) * width_e + x) * esize, esize);
-            }
-        }
-        return true;
-    }
-    return false;
 }
 
 struct WriteBack {
