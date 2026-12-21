@@ -448,7 +448,7 @@ def toml_str(s):
     return '"%s"' % s
 
 
-def run_toml(app0, eboot, data, p2p_port, width, height, old_hunters=False):
+def run_toml(app0, eboot, data, p2p_port, width, height, old_hunters=False, plugins=()):
     lines = [
         "# tools/area_check.py: this run's own configuration - offline, on a copy of the seed.",
         "[paths]", "app0 = %s" % toml_str(app0), "data = %s" % toml_str(data), "eboot = %s" % toml_str(eboot), "",
@@ -457,7 +457,11 @@ def run_toml(app0, eboot, data, p2p_port, width, height, old_hunters=False):
         "[video]", "width = %d" % width, "height = %d" % height, "resolution = %s" % toml_str("%dx%d" % (width, height)), "",
         "[startup]", "skip_intro = true", "",
         "# The developer sample and visitor plugins stay out of the measurement.",
-        "[plugins]", "hello = false", "join_modded_worlds = false", ""]
+        "[plugins]", "hello = false", "join_modded_worlds = false"]
+    if plugins:
+        lines.append("# The run's own (--plugin).")
+        lines += ["%s = true" % name for name in plugins]
+    lines.append("")
     if old_hunters:
         lines += ["# The Old Hunters' places are on the list.", "[patches]", "old-hunters = true", ""]
     return "\n".join(lines)
@@ -1962,7 +1966,7 @@ def prepare_pass(pass_dir, kind, areas, opts, paths):
     (pass_dir / "data" / "plugins").mkdir(exist_ok=True)
     shutil.copy2(opts["probe"], pass_dir / "data" / "plugins" / "mapval.so")
     toml = run_toml(paths["app0"], paths["eboot"], pass_dir / "data", opts["p2p_port"], opts["width"], opts["height"],
-                    old_hunters=any(a.dlc for a in areas))
+                    old_hunters=any(a.dlc for a in areas), plugins=opts.get("plugins", ()))
     (pass_dir / "cfg" / "bbhost.toml").write_text(toml)
     if opts.get("options_file"):
         shutil.copy2(opts["options_file"], pass_dir / "cfg" / "bbhost-options.toml")
@@ -2259,6 +2263,10 @@ def resolve_options(args):
                  "pipeline_cache": args.pipeline_cache == "seed", "p2p_port": args.p2p_port, "width": args.width,
                  "height": args.height, "env": args.env, "keep_data": args.keep_data, "keep_captures": args.keep_captures,
                  "numa_node": numa, "seed": str(seed), "f12_looks": args.f12_looks})
+    for name in args.plugin:
+        if not re.fullmatch(r"[a-z0-9_]+", name):
+            raise ValueError("--plugin takes a plugin's name (letters, digits, _): %r" % name)
+    opts["plugins"] = list(args.plugin)
     if args.display:
         if not re.fullmatch(r":[0-9]+", args.display) or args.display == ":0":
             raise ValueError("--display takes a private X display such as :91 (never :0)")
@@ -2503,6 +2511,9 @@ def add_run_options(p):
     p.add_argument("--options", metavar="FILE",
                    help="the game's settings to start from (a bbhost-options.toml, as the in-game PC menus write it), copied "
                         "into each pass's own config folder; default: none, the defaults")
+    p.add_argument("--plugin", action="append", default=[], metavar="NAME",
+                   help="a plugin turned on in the run's config (repeatable): one beside the build's bbhost (its plugins/) "
+                        "or in the seed's")
     p.add_argument("--keep-data", action="store_true", help="keep each pass's copy of the seed")
     p.add_argument("--f12-looks", action="store_true",
                    help="take an F12 at each extra view that asks for one (with --env BBHOST_F12_TEXTURES=1 for its textures)")

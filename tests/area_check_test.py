@@ -443,6 +443,10 @@ class TourTest(unittest.TestCase):
         self.assertNotIn("patches", t)
         dlc = tomllib.loads(ac.run_toml("/g", "/e", Path("/d"), 9446, 1920, 1080, old_hunters=True))
         self.assertIs(dlc["patches"]["old-hunters"], True)
+        # --plugin: turned on beside the harness's own switches.
+        self.assertNotIn("lohit", t["plugins"])
+        plug = tomllib.loads(ac.run_toml("/g", "/e", Path("/d"), 9446, 1920, 1080, plugins=["lohit", "debug_menu"]))
+        self.assertEqual(plug["plugins"], {"hello": False, "join_modded_worlds": False, "lohit": True, "debug_menu": True})
         # As bbhost reads it: what is between the quotes, as it is.
         self.assertEqual(ac.toml_str("/jeux/Bloodborne é"), '"/jeux/Bloodborne é"')
         for bad in ('/a"b', "C:\\game", "/a\nb"):
