@@ -10107,6 +10107,12 @@ static void run_compare_log();
 namespace {
 void replan_recorded_vertex_input(gpu::VertexInputPlan& p, bool tess_native);  // defined with pack_vertex_input
 }  // namespace
+namespace {
+namespace cb_census {
+void report();  // (BBHOST_CB_CENSUS, below resolve_stage_buffers)
+}  // namespace cb_census
+}  // namespace
+
 namespace gpu {
 namespace {
 void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& recipe) {
@@ -16068,6 +16074,7 @@ void render_report() {
         }
     }
     cb_proof::report();
+    cb_census::report();
     if (const std::string b = bindless_report(); !b.empty()) host_log("render: %s", b.c_str());
     if (g_binding_plans) {
         host_log("render: GX stages whose user data was not built (the no-fallback variant touches none, every binding from the "
@@ -18999,6 +19006,145 @@ __attribute__((noinline)) void note_cb_lookups(int why, std::uint64_t base, VkDe
                  t_draw_pipeline ? t_draw_pipeline : "?");
 }
 
+// BBHOST_CB_CENSUS=1 (with BBHOST_TOOLING=1): what binding the constants as uniform buffers would meet. Every
+// constant-buffer binding a stage resolves (resolve_stage_buffers) is counted by its stage, by what reads it
+// (constant offsets only, an SGPR offset, a VGPR index, stores, a pointer table, a byte table), by its size, by
+// where it is bound from (the run's copy, a home, the copies' ring, the guest memory in place, GX's upload heap, a
+// copy-back's version, a YEBIS window, the null V#'s sink, the page-table dummy) and by its first byte's alignment in
+// what it is bound to; a binding read at constant offsets alone also by whether those pass the V#'s own range.
+// Reported every 120 s and at exit (render_report). It changes nothing it counts.
+namespace cb_census {
+enum Stage : int { kVs, kPs, kCs, kOther, kStages };
+const char* const kStageName[kStages] = {"vertex", "pixel", "compute", "other"};
+enum Class : int { kImm, kRanged, kIndexed, kWritten, kPointer, kByteTable, kClasses };
+const char* const kClassName[kClasses] = {"constant offsets", "an SGPR offset", "a VGPR index", "stored to", "a pointer table", "a byte table"};
+enum Source : int { kRunShare, kHome, kRingCopy, kInPlace, kInPlacePending, kHeap, kVersion, kWindow, kSink, kDummy, kSources };
+const char* const kSourceName[kSources] = {"the run's copy",    "a home",          "the copies' ring", "in place",
+                                           "in place, a GPU write pending",      "GX's upload heap", "a copy-back's version",
+                                           "a YEBIS window",    "the null sink",   "the page-table dummy"};
+enum Size : int { k256, k1K, k4K, k16K, k64K, kOver, kSizes };
+const char* const kSizeName[kSizes] = {"<=256 B", "<=1 KiB", "<=4 KiB", "<=16 KiB", "<=64 KiB", "over 64 KiB"};
+thread_local int t_stage = kOther;  // the stage being resolved, set by the callers
+std::atomic<std::uint64_t> g_n[kStages][kClasses][kSources] = {};
+std::atomic<std::uint64_t> g_size[kStages][kClasses][kSizes] = {};
+std::atomic<std::uint64_t> g_align[kStages][kClasses][3] = {};  // the first byte on 64, on 16 (not 64), on 4 (not 16) bytes
+std::atomic<std::uint64_t> g_imm_past[kStages] = {};            // constant offsets past the V#'s range
+std::atomic<std::uint64_t> g_imm_checked[kStages] = {};
+std::mutex g_mu;
+struct Unique {
+    std::uint64_t reads = 0;  // access instructions through it
+    std::uint64_t most = 0;   // its largest size
+    int stage = kOther, cls = kImm;
+};
+std::unordered_map<std::uint64_t, Unique> g_unique;  // (stage translation, binding) -> what it was, under g_mu
+std::unordered_map<const void*, std::vector<std::uint32_t>> g_reads;  // a stage's access instructions by binding, under g_mu
+std::unordered_set<const void*> g_stages[kStages];                      // the stages (translations) seen, under g_mu
+int g_over_said = 0;  // under g_mu
+std::atomic<std::int64_t> g_next_report{0};
+bool on() {
+    static const bool v = [] {
+        const char* e = std::getenv("BBHOST_CB_CENSUS");
+        return e && e[0] == '1' && host_tooling();
+    }();
+    return v;
+}
+int class_of(const gcn::BufferBinding& b) {
+    return b.pointer ? kPointer : b.written ? kWritten : b.bytes ? kByteTable : b.indexed ? kIndexed : b.ranged ? kRanged : kImm;
+}
+int size_of(std::uint64_t bytes) {
+    return bytes <= 256 ? k256 : bytes <= 1024 ? k1K : bytes <= 4096 ? k4K : bytes <= 16384 ? k16K : bytes <= 65536 ? k64K : kOver;
+}
+void report();
+__attribute__((noinline)) void note(const gcn::TranslateResult& meta, std::size_t i, const gcn::BufferBinding& b, std::uint64_t bytes,
+                                    const VkDescriptorBufferInfo& info, std::uint32_t bias_dw, int source, const std::uint32_t* words) {
+    const int st = t_stage, cls = class_of(b);
+    g_n[st][cls][source].fetch_add(1, std::memory_order_relaxed);
+    g_size[st][cls][size_of(bytes)].fetch_add(1, std::memory_order_relaxed);
+    if (source != kDummy && source != kSink) {
+        const std::uint64_t first = info.offset + std::uint64_t{bias_dw} * 4;
+        g_align[st][cls][(first & 63) == 0 ? 0 : (first & 15) == 0 ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (cls == kImm && words && (words[0] | words[1])) {  // the V#'s own range (its 4 words resolved, with the census on)
+        g_imm_checked[st].fetch_add(1, std::memory_order_relaxed);
+        if (std::uint64_t{b.max_dw} > gcn::vsharp_range_dwords(words[1], words[2])) g_imm_past[st].fetch_add(1, std::memory_order_relaxed);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        auto r = g_reads.find(&meta);
+        if (r == g_reads.end()) {
+            std::vector<std::uint32_t> per(meta.buffers.size(), 0);
+            for (const auto& kv : meta.buffer_at)
+                if (kv.second < per.size()) ++per[kv.second];
+            r = g_reads.emplace(&meta, std::move(per)).first;
+        }
+        g_stages[st].insert(&meta);
+        Unique& u = g_unique[(reinterpret_cast<std::uint64_t>(&meta) << 6) ^ i];
+        u.reads = i < r->second.size() ? r->second[i] : 0;
+        u.stage = st;
+        u.cls = cls;
+        if (bytes > u.most) {
+            if (bytes > 65536 && u.most <= 65536 && (cls == kImm || cls == kRanged) && g_over_said < 16) {
+                ++g_over_said;
+                host_log("cb-census: a %s stage's binding %zu (%s) of %llu bytes, over 64 KiB - pipeline %s", kStageName[st], i, kClassName[cls],
+                         static_cast<unsigned long long>(bytes), t_draw_pipeline ? t_draw_pipeline : "?");
+            }
+            u.most = bytes;
+        }
+    }
+    const std::int64_t now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::int64_t due = g_next_report.load(std::memory_order_relaxed);
+    if (!due) g_next_report.compare_exchange_strong(due, now + 120);
+    else if (now >= due && g_next_report.compare_exchange_strong(due, now + 120)) report();
+}
+void report() {
+    if (!on()) return;
+    const auto u64 = [](const std::atomic<std::uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
+    std::lock_guard<std::mutex> lk(g_mu);
+    std::uint64_t uniq[kStages][kClasses] = {}, uniq_over[kStages][kClasses] = {}, uniq_reads[kStages][kClasses] = {};
+    for (const auto& kv : g_unique) {
+        ++uniq[kv.second.stage][kv.second.cls];
+        uniq_reads[kv.second.stage][kv.second.cls] += kv.second.reads;
+        if (kv.second.most > 65536) ++uniq_over[kv.second.stage][kv.second.cls];
+    }
+    for (int st = 0; st < kStages; ++st) {
+        std::uint64_t all = 0;
+        for (int c = 0; c < kClasses; ++c)
+            for (int so = 0; so < kSources; ++so) all += g_n[st][c][so].load(std::memory_order_relaxed);
+        if (!all) continue;
+        host_log("cb-census: %s stages: %zu of them, %llu bindings resolved; constant reads past the V#'s range in %llu of %llu read at "
+                 "constant offsets",
+                 kStageName[st], g_stages[st].size(), static_cast<unsigned long long>(all), u64(g_imm_past[st]), u64(g_imm_checked[st]));
+        for (int c = 0; c < kClasses; ++c) {
+            std::uint64_t n = 0;
+            for (int so = 0; so < kSources; ++so) n += g_n[st][c][so].load(std::memory_order_relaxed);
+            if (!n) continue;
+            std::string line;
+            char b[160];
+            std::snprintf(b, sizeof b, "cb-census:   %s %s: %llu (%.1f%%), %llu bindings of stages (%llu reads in them), %llu of them over 64 KiB; sizes",
+                          kStageName[st], kClassName[c], static_cast<unsigned long long>(n), 100.0 * static_cast<double>(n) / static_cast<double>(all),
+                          static_cast<unsigned long long>(uniq[st][c]), static_cast<unsigned long long>(uniq_reads[st][c]),
+                          static_cast<unsigned long long>(uniq_over[st][c]));
+            line = b;
+            for (int z = 0; z < kSizes; ++z)
+                if (const unsigned long long v = u64(g_size[st][c][z])) {
+                    std::snprintf(b, sizeof b, " %s %llu", kSizeName[z], v);
+                    line += b;
+                }
+            line += "; from";
+            for (int so = 0; so < kSources; ++so)
+                if (const unsigned long long v = u64(g_n[st][c][so])) {
+                    std::snprintf(b, sizeof b, " %s %llu,", kSourceName[so], v);
+                    line += b;
+                }
+            std::snprintf(b, sizeof b, " first byte on 64 B %llu, on 16 %llu, on 4 %llu", u64(g_align[st][c][0]), u64(g_align[st][c][1]),
+                          u64(g_align[st][c][2]));
+            line += b;
+            host_log("%s", line.c_str());
+        }
+    }
+}
+}  // namespace cb_census
+
 void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t* user, gcn::StageParams& params,
                            std::vector<VkDescriptorBufferInfo>& infos, const GxStageRecords* gx = nullptr, bool exact = false,
                            std::uint32_t* records = nullptr, std::uint64_t* bases = nullptr) {
@@ -19032,7 +19178,8 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         std::uint32_t words[4] = {};
         // A pointer buffer reads a whole table, which only the commit builds.
         const bool resolved = b.pointer ? resolve_resource_impl(b.path, user, 2, words)
-                                        : resolve_via_plan(plan ? &plan->buffers[i] : nullptr, b.path, user, gx, b.indexed || b.ranged ? 4 : 2, words);
+                                        : resolve_via_plan(plan ? &plan->buffers[i] : nullptr, b.path, user, gx,
+                                                           b.indexed || b.ranged || cb_census::on() ? 4 : 2, words);
         // A V# read by index is read anywhere in its records (count x stride),
         // in dwords; its stride and word 3 go into the params block.
         VkDeviceSize bytes = static_cast<VkDeviceSize>(b.max_dw) * 4;
@@ -19098,6 +19245,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     }
                     list_resolve::count(list_resolve::kBatchCbShared);
                     ++outcomes[kBound];
+                    if (cb_census::on()) cb_census::note(meta, i, b, bytes, info, params.cb_bias_dw[i], cb_census::kRunShare, words);
                     infos.push_back(info);
                     if (host_tooling() && ++resolves % 200000 == 0) log_outcomes();
                     continue;
@@ -19159,6 +19307,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     params.cb_valid |= 1u << i;
                     params.cb_bias_dw[i] = static_cast<std::uint32_t>(hl.offset / 4);
                     if (!run_part()) ++outcomes[kBound];
+                    if (cb_census::on()) cb_census::note(meta, i, b, bytes, info, params.cb_bias_dw[i], cb_census::kHome, words);
                     infos.push_back(info);
                     return true;
                 }
@@ -19171,6 +19320,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         params.cb_valid |= 1u << i;
                         params.cb_bias_dw[i] = static_cast<std::uint32_t>(bias / 4);
                         if (!run_part()) ++outcomes[kBound];
+                        if (cb_census::on()) cb_census::note(meta, i, b, bytes, info, params.cb_bias_dw[i], cb_census::kHome, words);
                         infos.push_back(info);
                         return true;
                     }
@@ -19852,6 +20002,17 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                              static_cast<unsigned long long>(hle_video_flip_count()));
                 }
             }
+        }
+        if (cb_census::on()) {
+            const int source = info.buffer == g.dummy_ssbo                ? cb_census::kDummy
+                               : info.buffer == g.sink.buffer              ? cb_census::kSink
+                               : info.buffer == g_cb_ring && g_cb_ring     ? cb_census::kRingCopy
+                               : in_heap                                   ? cb_census::kHeap
+                               : version != kCopyVersionNone               ? cb_census::kVersion
+                               : in_window                                 ? cb_census::kWindow
+                               : pending_known == 1                        ? cb_census::kInPlacePending
+                                                                           : cb_census::kInPlace;
+            cb_census::note(meta, i, b, bytes, info, params.cb_bias_dw[i], source, words);
         }
         infos.push_back(info);
         if (host_tooling() && !run_part() && ++resolves % 200000 == 0) log_outcomes();
@@ -21274,7 +21435,9 @@ void gpu::resolve_dispatch_buffers(const gcn::TranslateResult& meta, const char*
     windows.swap(t_draw_windows);
     const char* const was = t_draw_pipeline;
     t_draw_pipeline = name;
+    cb_census::t_stage = cb_census::kCs;
     resolve_stage_buffers(meta, user, params, infos, nullptr, cb_exact_bindings());
+    cb_census::t_stage = cb_census::kOther;
     t_draw_pipeline = was;
     windows.swap(t_draw_windows);
 }
@@ -28778,8 +28941,10 @@ static bool draw_impl(const GpuDraw& d) {
             }
         }
         const bool census_cb = g_draw_census == 2 && st < 2 && meta.buffers.size() <= 16;
+        cb_census::t_stage = st == 0 ? cb_census::kVs : cb_census::kPs;
         resolve_stage_buffers(meta, params.user_sgpr, params, buffer_infos, onepass_given ? nullptr : gx_stage[st], cb_exact_bindings(), nullptr,
                               gate || camera || velo || census_cb ? gate_bases : nullptr);
+        cb_census::t_stage = cb_census::kOther;
         if (census_cb) {
             t_census_cbs[st] = static_cast<std::uint32_t>(std::min<std::size_t>(meta.buffers.size(), 8));
             for (std::uint32_t i = 0; i < t_census_cbs[st]; ++i) {
