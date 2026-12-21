@@ -395,6 +395,7 @@ struct GfxPipeline {
     // uniform buffers there, by buffer (gcn::cb_uniform_plan): each pushed at its uniform slot from its first byte.
     bool uniform_layout = false;
     std::uint32_t cb_uniform[2] = {};
+    bool uniform_refused = false;  // refused: a stage reads uniform buffers beside one that does not fit the uniform layout
     // A pass of the game's velocity map (the motion blur's) by its pixel
     // shader, for the upscaler's motion (upscale_pass.cpp): the scale its
     // velocity is written with is that shader's constant `velo_dw` (and the
@@ -9024,6 +9025,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
             pl.cb_uniform[0] = vp.mask;
             pl.cb_uniform[1] = pp.mask;
         } else if (vp.mask || pp.mask) {
+            pl.uniform_refused = true;
             return fail("a stage that reads uniform buffers with one that does not fit the uniform layout");
         }
     }
@@ -10199,6 +10201,28 @@ void uniform_compare_report() {
 // Constant buffers as uniform buffers (gcn::cb_uniform_mask): the draws that pushed some, and the lean variants a draw
 // could not bind because a uniform buffer's first byte was off the device's uniform-offset step (its translation drew).
 std::atomic<std::uint64_t> g_uniform_draws{0}, g_uniform_bindings{0}, g_uniform_misfits{0};
+// The draws whose lean variant was refused for mixing a uniform-reading stage with one that does not fit the uniform
+// layout (their fallback drew): by pipeline, each named at its first such draw.
+std::mutex g_uniform_refused_mu;
+std::map<std::string, std::uint64_t> g_uniform_refused;  // under g_uniform_refused_mu
+__attribute__((noinline)) void note_uniform_refused_draw(const std::string& name) {
+    std::lock_guard<std::mutex> lk(g_uniform_refused_mu);
+    if (g_uniform_refused[name]++ == 0)
+        host_log("render: pipeline %s draws its fallback: its lean variant mixes a stage that reads uniform buffers with one that does not fit "
+                 "the uniform layout (flip %llu; %zu such pipelines so far)",
+                 name.c_str(), static_cast<unsigned long long>(hle_video_flip_count()), g_uniform_refused.size());
+}
+void uniform_refused_report() {
+    std::lock_guard<std::mutex> lk(g_uniform_refused_mu);
+    std::vector<std::pair<std::uint64_t, std::string>> v;
+    std::uint64_t draws = 0;
+    for (const auto& [n, c] : g_uniform_refused) v.emplace_back(c, n), draws += c;
+    std::sort(v.rbegin(), v.rend());
+    std::string top;
+    for (std::size_t k = 0; k < v.size() && k < 10; ++k) top += " " + v[k].second + "=" + std::to_string(v[k].first);
+    host_log("render: lean variants refused for the uniform layout: %zu pipelines, their fallbacks drew %llu draws%s%s", v.size(),
+             static_cast<unsigned long long>(draws), v.empty() ? "" : "; the most:", top.c_str());
+}
 void note_uniform_draw(std::uint32_t bits) {
     g_uniform_draws.fetch_add(1, std::memory_order_relaxed);
     g_uniform_bindings.fetch_add(static_cast<std::uint64_t>(__builtin_popcount(bits)), std::memory_order_relaxed);
@@ -16192,6 +16216,7 @@ void render_report() {
                  static_cast<unsigned long long>(g_uniform_draws.load()), static_cast<unsigned long long>(g_uniform_bindings.load()),
                  static_cast<unsigned long long>(g_uniform_misfits.load()), static_cast<unsigned long long>(g.ubo_align));
         if (uniform_compare_on()) uniform_compare_report();
+        uniform_refused_report();
     }
     if (const std::string b = bindless_report(); !b.empty()) host_log("render: %s", b.c_str());
     if (g_binding_plans) {
@@ -29759,6 +29784,9 @@ static bool draw_impl(const GpuDraw& d) {
                                lean.set_layouts[0] == pl.set_layouts[0] && lean.set_layouts[1] == pl.set_layouts[1]);
             if (!lean.failed && fits && uniform_fits(lean)) bind_pl = &lean;
         }
+    }
+    if (bind_pl == &pl && g.cb_uniform_dwords) {
+        if (const GfxPipeline* const v = lean_of(pl); v && v->uniform_refused) note_uniform_refused_draw(pl.name);
     }
     // BBHOST_RUN_COMMIT: why a run part's draw binds a pipeline's fallback variant (the census).
     if (part && bind_pl == &pl && g.cb_lean && !pl.tess_native && !pl.gs_native) {
