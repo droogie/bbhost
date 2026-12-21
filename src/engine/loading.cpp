@@ -6,6 +6,7 @@
 #include "engine/addr.h"
 #include "engine/frame_rate.h"
 #include "hle/modules.h"
+#include "hle/np.h"
 #include "host/gpu.h"
 #include "host/settings.h"
 #include "log.h"
@@ -104,6 +105,12 @@ bool hold_wanted() {
     if (g_hold.load != seq) {
         g_hold = LoadHold{};
         g_hold.load = seq;
+        // A load into another player's world never waits (nor one while the online state is in doubt): the host's game
+        // sends a visitor back if it is long on the way. The trip home and solo loads keep the rule.
+        if (const char* why = hle_np_load_must_not_wait()) {
+            host_log("loading: not held - online: %s", why);
+            return false;
+        }
         const HostLoadBacklog b = host_gpu_load_backlog();
         g_hold.test = g_hold_test_s > 0.0;
         if (g_hold.test || (host_settings_ref().finish_shaders && b.cold && b.own > 0)) {
@@ -209,6 +216,7 @@ void loading_tick(std::uint64_t flip) {
         began_unshown = hle_video_loading_unshown();
         if (seen_world) host_log("loading: begins, flip %llu", static_cast<unsigned long long>(flip));  // a death or a warp
     } else if (!loading && was) {
+        hle_np_load_ended();  // an arrival's load is over: the next load is judged as any other
         host_log("loading: %.2f s (flips %llu-%llu, %llu of them not shown)", std::chrono::duration<double>(now - began).count(),
                  static_cast<unsigned long long>(began_flip), static_cast<unsigned long long>(flip),
                  static_cast<unsigned long long>(hle_video_loading_unshown() - began_unshown));

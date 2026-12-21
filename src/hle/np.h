@@ -19,6 +19,14 @@ bool hle_np_context_started();
 // on the way in counts from the server's member-joined event, before the game
 // has made anything of them (plugin API 29's world_state).
 std::uint32_t hle_np_room_others();
+// Why the coming load must not wait for its shaders (engine/loading.cpp), or null: it brings this player into another
+// player's world - from a guest invite or a JoinRoom until that load ends (hle_np_load_ended), or while in a room it
+// does not own - or the online state is in doubt (a join on its way, a room being left, a room of ours with other
+// members or a guest on the way in). A host's waits for its
+// visitors are short: in a test a host sent an invader back some 27 s after it joined, 18 s into a 20 s wait.
+const char* hle_np_load_must_not_wait();
+// A loading screen ended: an arrival's load is over.
+void hle_np_load_ended();
 void hle_register_np_signaling();
 
 // NpSignaling learns a peer's address: fires ESTABLISHED/ACTIVE for a

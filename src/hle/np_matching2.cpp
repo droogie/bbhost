@@ -597,9 +597,13 @@ bool defer_for_join_locked(const json::Value& ev) {
     return true;
 }
 
+// A guest invite or a JoinRoom: the load that follows brings us into another world (hle_np_load_must_not_wait).
+std::atomic<bool> g_arrival{false};
+
 void on_server_event(const json::Value& ev) {
     const std::string name = net::str_of(ev, "Name");
     if (name == "guest_invite") {
+        g_arrival.store(true, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lk(g.mu);
         const std::uint64_t room = static_cast<std::uint64_t>(net::int_of(ev, "RoomId", 0));
         net::Peer host;
@@ -963,6 +967,7 @@ GUEST_ABI int m2_join_room(unsigned ctx, const std::uint8_t* reqp, const Request
     const RequestOptParam o = opt_or_default(opt);
     host_log("sceNpMatching2JoinRoom req %u room %llu", req, static_cast<unsigned long long>(room));
     g.joining_room = room;
+    g_arrival.store(true, std::memory_order_relaxed);
     net::dispatch_after(0, net::Prio::Request, [req, o, room] {
         json::Value reply;
         std::string err;
@@ -1221,6 +1226,28 @@ void hle_register_np_matching2() {
     REG("sceNpMatching2SetRoomMemberDataInternal", m2_set_room_member_data_internal);
     REG("sceNpMatching2SignalingGetPingInfo", m2_signaling_get_ping_info);
 }
+
+const char* hle_np_load_must_not_wait() {
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.joining_room) return "a room join is on its way";
+    if (g.leave_pending) return "a room is being left";
+    if (g.in_room && !g.is_host) return "this load brings the player into another player's world";
+    // A host whose bell is ringing may travel while a guest is on the way in: the game can make that guest wait on the
+    // host's load. Members of our room, or a peer on its way in (a provisional entry: signaling before its join).
+    if (g.in_room && g.is_host) {
+        bool members = false, pending = false;
+        for (const net::Peer& p : net::peers_all()) {
+            if (p.member_id == g.member_id) continue;
+            (p.member_id < 0xff00 ? members : pending) = true;
+        }
+        if (members) return "the player hosts a room with other members";
+        if (pending) return "a join into the player's room is on its way";
+    }
+    if (g_arrival.load(std::memory_order_relaxed)) return "an invitation into another player's world";
+    return nullptr;
+}
+
+void hle_np_load_ended() { g_arrival.store(false, std::memory_order_relaxed); }
 
 std::uint32_t hle_np_room_others() {
     std::lock_guard<std::mutex> lk(g.mu);
