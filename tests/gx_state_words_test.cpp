@@ -8,7 +8,8 @@
 // the state the words give through its register branch (both forms' enums
 // from host/state_vk.h; the two branches' few lines restated below). Then
 // mutants of the conversion, each of which a check here must catch. And the
-// registry (engine/gx_state.cpp): words interned.
+// registry (engine/gx_state.cpp): words interned, and the colour write masks a
+// draw is written through - none for a plugin's depth-only style.
 #include "engine/gx_state_words.h"
 #include "host/clip_control.h"
 #include "host/state_vk.h"
@@ -319,7 +320,9 @@ void m_zbits(const GxStateWords& w, bool decode, GxRasterDesc& d) {  // depth cl
     d.depth_clip = (w.clip_cntl >> 16) & 1 ? 0 : 1;
 }
 
-// ---- the registry (engine/gx_state.cpp): words interned as descriptions.
+// ---- the registry (engine/gx_state.cpp): words interned as descriptions, and
+// the colour write masks a draw is written through, a plugin's depth-only
+// style's included.
 void check_registry() {
     // Words: their descriptions, the same ids for the same words, others for others.
     GxStateWords w;
@@ -341,6 +344,34 @@ void check_registry() {
     const GxBlendDesc* b = gx_blend_desc(ids[0]);
     CHECK(r && r->gl_clip_space == 1 && r->cull == 2 && r->front_ccw == 1);
     CHECK(b && b->rt[0].enable == 1 && b->rt[0].src == 4 && b->rt[0].dst == 5 && b->rt[0].mask == 0xf && b->rt[1].mask == 0);
+    std::uint32_t mask = 0;
+    CHECK(gx_blend_target_mask(ids[0], &mask) && mask == 0xf);
+    CHECK(!gx_blend_target_mask(0, &mask));
+    // A blend object as GX's builder leaves it (+0x24 the description: alpha to
+    // coverage, independent, then eight 0x20-byte targets), not independent:
+    // target 0's state, its write mask included, for every target.
+    alignas(16) static std::uint8_t object[0x128] = {};
+    std::uint8_t* t0 = object + 0x24 + 4;
+    t0[0] = 1;
+    const std::uint32_t f[6] = {4, 5, 0, 1, 0, 0};
+    std::memcpy(t0 + 4, f, sizeof(f));
+    t0[0x1c] = 0xf;
+    const std::uint64_t at = reinterpret_cast<std::uint64_t>(object);
+    const std::uint32_t plain = gx_blend_id(at);
+    CHECK(plain != 0);
+    CHECK(gx_blend_target_mask(plain, &mask) && mask == 0xffffffffu);
+    // A plugin's depth-only style: no colour written to any target.
+    gx_draw_style(kGxDrawDepthOnly);
+    const std::uint32_t depth_only = gx_blend_id(at);
+    CHECK(depth_only != 0 && depth_only != plain);
+    CHECK(gx_blend_target_mask(depth_only, &mask) && mask == 0);
+    // Black: zero written, every channel still written.
+    gx_draw_style(kGxDrawBlack);
+    const std::uint32_t black = gx_blend_id(at);
+    CHECK(gx_blend_target_mask(black, &mask) && mask == 0xffffffffu);
+    gx_draw_style(0);
+    CHECK(gx_blend_id(at) == plain);
+    CHECK(gx_draw_style_now() == 0);
 }
 
 }  // namespace

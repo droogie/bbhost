@@ -4166,6 +4166,7 @@ std::uint64_t g_gs_draws = 0, g_gs_unknown[3] = {}, g_gs_diff[kGsFields] = {}, g
 std::uint64_t g_gs_compared_from[kGxFromKinds] = {};  // mode 2: the draws compared, by where their descriptions came from
 std::uint64_t g_gs_from_objects = 0, g_gs_from_registers = 0;  // mode 1: GX draws by where their state came from
 std::uint64_t g_gs_from_kind[kGxFromKinds] = {};                // mode 1: the described ones by the descriptions' source
+std::uint64_t g_gs_depth_only = 0, g_gs_depth_only_colour = 0;  // mode 1: a plugin's draws restyled depth-only, and those writing colour
 std::uint64_t g_gs_raster_draws[64] = {}, g_gs_raster_depth_only[64] = {};  // mode 1: draws by rasterizer description
 
 const char* gx_state_from_name(std::uint8_t from) {
@@ -4227,7 +4228,20 @@ void compare_gx_state(const DrawState& s, const GpuDrawInputs& in, const GxDrawO
                     a.dstAlphaBlendFactor != c.dstAlphaBlendFactor || a.alphaBlendOp != c.alphaBlendOp)) {
             diff[kGsBlendFactors] = true;
         }
-        if (a.colorWriteMask != c.colorWriteMask) diff[kGsWriteMask] = true;
+    }
+    // The write masks: the registers' (CB_TARGET_MASK cut to CB_SHADER_MASK) against the description's.
+    int mask_at = -1;
+    for (int t = 0; t < 8; ++t) {
+        if (!s.color[t] || s.host_gbuffer) continue;
+        if ((s.color_mask[t] & 0xf) != (b->rt[t].mask & ((s.cb_shader_mask >> (4 * t)) & 0xf))) {
+            diff[kGsWriteMask] = true;
+            if (mask_at < 0) mask_at = t;
+        }
+    }
+    if (mask_at >= 0 && g_gs_diff[kGsWriteMask] < 4) {
+        host_log("render:   the write masks of target %d: the registers' %x (CB_TARGET_MASK %08x, CB_SHADER_MASK %08x), the description's "
+                 "%x (independent %u)",
+                 mask_at, s.color_mask[mask_at], in.target_mask, s.cb_shader_mask, b->rt[mask_at].mask, b->independent);
     }
     for (int k = 0; k < kGsFields; ++k) {
         if (!diff[k]) continue;
@@ -4264,6 +4278,10 @@ void report_gx_state_compare() {
             per += one;
         }
         host_log("render: GX draws by rasterizer description:%s", per.c_str());
+        if (g_gs_depth_only) {
+            host_log("render: a plugin's draws restyled depth-only %llu, with a colour channel written %llu", ull(g_gs_depth_only),
+                     ull(g_gs_depth_only_colour));
+        }
     }
     if (gx_state_mode() != 2) return;
     std::string diffs;
@@ -26923,6 +26941,12 @@ static bool draw_impl(const GpuDraw& d) {
             if (!part) {  // the census leaves out a run part's draws (BBHOST_RUN_COMMIT)
                 ++g_gs_from_objects;
                 if (o.state_from < kGxFromKinds) ++g_gs_from_kind[o.state_from];
+                if (o.style & kGxDrawDepthOnly) {
+                    ++g_gs_depth_only;
+                    bool colour = false;
+                    for (int t = 0; t < 8; ++t) colour |= s.color[t] && (s.color_mask[t] & 0xf);
+                    if (colour) ++g_gs_depth_only_colour;
+                }
                 if (const std::uint32_t i = o.raster_id & 0x3fffffff; i < 64) {
                     ++g_gs_raster_draws[i];
                     if (!any_color) ++g_gs_raster_depth_only[i];

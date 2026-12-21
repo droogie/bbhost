@@ -107,6 +107,8 @@ std::uint32_t gx_raster_id(std::uint64_t object);
 constexpr int kGxDrawLines = 1, kGxDrawBlack = 2, kGxDrawSubtract = 4, kGxDrawDepthOnly = 8, kGxDrawDepthEqual = 16, kGxDrawGbuffer = 32;
 constexpr int kGxDrawAll = kGxDrawLines | kGxDrawBlack | kGxDrawSubtract | kGxDrawDepthOnly | kGxDrawDepthEqual | kGxDrawGbuffer;
 void gx_draw_style(int style);
+// The style this thread's draws are restyled with now (read at the call).
+int gx_draw_style_now();
 // Whether this thread's draws are restyled kGxDrawGbuffer (read at the call).
 bool gx_draw_gbuffer();
 // The depth-stencil description `depth_id` with `stencil_id`'s stencil test
@@ -135,6 +137,12 @@ bool gx_state_words_on();
 // on the recording thread: the last descriptions each thread interned are
 // kept, so a run of draws with the same state costs a compare.
 void gx_state_ids_from_words(const GxStateWords& w, GxStateFrom from, std::uint32_t ids[3]);
+
+// The colour write masks of the blend description `id` in CB_TARGET_MASK's
+// form (target t's in bits 4t..4t+3) into *mask; false for an unknown id. A
+// draw's colour targets are written through these (gx_trace.cpp build_inputs):
+// the description GX encoded the word from, or a plugin's restyled copy of it.
+bool gx_blend_target_mask(std::uint32_t id, std::uint32_t* mask);
 
 // The description behind an id; null for 0 or an unknown id. Stable for the run.
 const GxBlendDesc* gx_blend_desc(std::uint32_t id);

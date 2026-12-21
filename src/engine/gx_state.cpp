@@ -419,6 +419,7 @@ std::uint32_t gx_raster_id(std::uint64_t object) {
     });
 }
 void gx_draw_style(int style) { t_style = style; }
+int gx_draw_style_now() { return t_style; }
 bool gx_draw_gbuffer() { return (t_style & kGxDrawGbuffer) != 0; }
 std::atomic<float> g_gbuffer_ambient{-1.0f};  // < 0: not set (the host's default)
 void gx_gbuffer_ambient(float level) { g_gbuffer_ambient.store(level < 0.0f ? 0.0f : level, std::memory_order_relaxed); }
@@ -439,6 +440,14 @@ std::uint32_t gx_depth_stencil_merged(std::uint32_t depth_id, std::uint32_t sten
     return id;
 }
 const GxBlendDesc* gx_blend_desc(std::uint32_t id) { return static_cast<const GxBlendDesc*>(desc_of(kBlend, id)); }
+bool gx_blend_target_mask(std::uint32_t id, std::uint32_t* mask) {
+    const GxBlendDesc* d = gx_blend_desc(id);
+    if (!d) return false;
+    std::uint32_t m = 0;
+    for (int t = 0; t < 8; ++t) m |= static_cast<std::uint32_t>(d->rt[t].mask & 0xf) << (4 * t);
+    *mask = m;
+    return true;
+}
 const GxDepthStencilDesc* gx_depth_stencil_desc(std::uint32_t id) {
     return static_cast<const GxDepthStencilDesc*>(desc_of(kDepthStencil, id));
 }

@@ -169,6 +169,8 @@ struct GxDrawObjects {
     // GxStateFrom): GX's objects, or the register words of YEBIS's, Scaleform's
     // or the wrapper's draw, or of a GX object the registry refused.
     std::uint8_t state_from = 0;
+    // A plugin's style for its own draws at the call (engine/gx_state.h kGxDraw*; 0: as the game draws it).
+    std::uint8_t style = 0;
     // The vertex-stage program's object (the domain shader's in a
     // tessellated draw), the pixel shader's and the input layout's, as
     // engine/gx_resources.h ids (0: not known); the renderer finds programs

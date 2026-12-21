@@ -599,7 +599,10 @@ descriptions, read exactly as the register path read them (a test holds the
 two readings to each other for every value of every field), so the command
 processor makes every pipeline's state one way. Where the words say what
 Direct3D 11 cannot - the constant-alpha blend factors, both faces culled,
-GL's clip space - the description has a value of the host's for it.
+GL's clip space - the description has a value of the host's for it. A
+draw's colour targets are written through its blend description's write
+masks: those GX encoded CB_TARGET_MASK from, or a plugin's restyled copy of
+them, so a plugin's depth-only style writes no colour.
 `BBHOST_GX_STATE_WORDS=0` leaves those draws on the register path, as before
 v0.2.41; `BBHOST_GX_STATE=2` draws every draw from its registers and
 compares the state its descriptions give, field by field, the exit report

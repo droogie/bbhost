@@ -738,6 +738,7 @@ struct alignas(16) GxRec {
     std::uint64_t raster = 0;
     std::uint32_t blend_id = 0, ds_id = 0, raster_id = 0;  // engine/gx_state.h, at the call
     bool gbuffer = false;  // restyled kGxDrawGbuffer at the call
+    std::uint8_t style = 0;  // the plugin's style at the call (gx_draw_style_now)
     // The vertex-stage program's object (the domain shader's in a
     // tessellated draw), the pixel shader's and the input layout's, as
     // engine/gx_resources.h ids.
@@ -1006,6 +1007,7 @@ void snapshot(GxRec& r, std::uint64_t s) {
     r.ds_id = gx_depth_stencil_id(r.ds);
     r.raster_id = gx_raster_id(r.raster);
     r.gbuffer = gx_draw_gbuffer();
+    r.style = static_cast<std::uint8_t>(gx_draw_style_now());
     for (int k = 0; k < 6; ++k) {
         // Only the shader: reading six 1272-byte groups a draw to count their
         // slots was ~10% of the GX workers' time - which the main loop spends
@@ -1282,6 +1284,15 @@ shaders_done:
     // Output merger (0x2ad2230): blend [0] CB_TARGET_MASK, [1..8] CB_BLENDn_CONTROL.
     const std::uint64_t blend = r.blend ? r.blend : guest(kDefaultBlend);
     in.target_mask = rd32(blend);
+    // The colour targets' write masks from the blend state's description
+    // (engine/gx_state.h): what GX encoded the word from - and a plugin's
+    // restyled copy of it (kGxDrawDepthOnly writes no colour), which the
+    // word knows nothing of. The compare mode keeps the word and checks the
+    // two against each other (render.cpp compare_gx_state).
+    if (gx_state_mode() == 1) {
+        std::uint32_t m = 0;
+        if (gx_blend_target_mask(r.blend_id, &m)) in.target_mask = m;
+    }
     for (int t = 0; t < 8; ++t) in.blend[t] = rd32(blend + 4 + 4 * static_cast<std::uint64_t>(t));
     std::memcpy(in.blend_const, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(s + 0x568)), sizeof(in.blend_const));
     for (int t = 0; t < 8; ++t) {
@@ -2181,6 +2192,7 @@ void build_objects(const GxRec& r, GxDrawObjects& o) {
     o.depth_stencil_id = r.ds_id;
     o.raster_id = r.raster_id;
     o.gbuffer = r.gbuffer;
+    o.style = r.style;
     o.vs_prog_id = r.vs_prog_id;
     o.ps_prog_id = r.ps_prog_id;
     o.il_id = r.il_id;
