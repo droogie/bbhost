@@ -2611,12 +2611,15 @@ std::uint64_t native_copy(Kind kind, const std::uint64_t* f) {
     // source): the CPU is done with them, which the buffer shadow's mirrors
     // over them wait for (host_gpu_shadow_gx_settled) - but for a constant
     // buffer's, which the shadow never heard of.
+    std::uint64_t cb_dst[4] = {};  // the first 256 copies': whether a constant buffer is their destination (asked once)
     if (kind == kCopyBuffers) {
         const std::uint64_t entries = f[2];
         const std::uint32_t count = static_cast<std::uint32_t>(f[1]);
         for (std::uint32_t i = 0; entries && i < count; ++i) {
             const std::uint64_t e = entries + 0x18ull * i;
-            if (!gx_constant_buffer_at(rd64(e))) host_gpu_shadow_gx_settled(rd64(e + 8), rd32(e + 0x10));
+            const bool cbuf = gx_constant_buffer_at(rd64(e));
+            if (cbuf && i < 256) cb_dst[i >> 6] |= std::uint64_t{1} << (i & 63);
+            if (!cbuf) host_gpu_shadow_gx_settled(rd64(e + 8), rd32(e + 0x10));
         }
     } else if (!gx_constant_buffer_at(f[4])) {
         host_gpu_shadow_gx_settled(f[2], f[0] & 0xffffffffull);
@@ -2638,9 +2641,10 @@ std::uint64_t native_copy(Kind kind, const std::uint64_t* f) {
             copies.back().seq = seq;
             if (classes) {
                 GuestCopy& c = copies.back();
+                const bool cbuf = i < 256 ? ((cb_dst[i >> 6] >> (i & 63)) & 1) != 0 : gx_constant_buffer_at(c.dst);
                 GxResourceInfo info;
-                const bool dyn_vi = c.bytes && gx_resource_at(c.dst, c.bytes, &info) && info.type == 1 && info.alive && c.dst >= info.memory &&
-                                    info.usage == 2 && (info.bind & 3) && !(info.bind & ~3);
+                const bool dyn_vi = !cbuf && c.bytes && gx_resource_at(c.dst, c.bytes, &info) && info.type == 1 && info.alive &&
+                                    c.dst >= info.memory && info.usage == 2 && (info.bind & 3) && !(info.bind & ~3);
                 c.dst_class = dyn_vi ? 1 : 2;
             }
         }

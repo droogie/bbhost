@@ -15548,15 +15548,20 @@ bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
         c.usage = c.buffer ? info.usage : 0;
         c.bind = c.buffer ? info.bind : 0;
     }
-    c.overlap = dst < src + bytes && src < dst + bytes;
-    c.unmapped = !hle_kernel_va_mapped(dst, bytes) || !hle_kernel_va_mapped(src, bytes);
+    // The destination's kind decides first, its questions unasked: most copy-backs go into constant buffers.
+    int why = vtx_recorded::copyback_decide(c);
     std::uint64_t wlo = 0, whi = 0;
-    c.gpu_write = mode == vtx_recorded::Mode::kOn ? gpu_writes_exact_pending_locked(dst, bytes, &wlo, &whi) : gpu_writes_pending_locked(dst, bytes);
-    c.gpu_read = recorded_read_pending_locked(dst, bytes);
-    c.covered = surfaces_may_cover_locked(dst, bytes) || find_render_target(dst) || twin_covers_locked(dst, bytes) ||
-                twin_candidate_straddles(dst, bytes) || (gxvk_homes::bind_on() && homes_meet_locked(dst, bytes));
-    c.touched = c.buffer && access_watch_touched(info.memory);
-    const int why = vtx_recorded::copyback_decide(c);
+    if (why == vtx_recorded::kCbApply) {
+        c.overlap = dst < src + bytes && src < dst + bytes;
+        c.unmapped = !hle_kernel_va_mapped(dst, bytes) || !hle_kernel_va_mapped(src, bytes);
+        c.gpu_write =
+            mode == vtx_recorded::Mode::kOn ? gpu_writes_exact_pending_locked(dst, bytes, &wlo, &whi) : gpu_writes_pending_locked(dst, bytes);
+        c.gpu_read = recorded_read_pending_locked(dst, bytes);
+        c.covered = surfaces_may_cover_locked(dst, bytes) || find_render_target(dst) || twin_covers_locked(dst, bytes) ||
+                    twin_candidate_straddles(dst, bytes) || (gxvk_homes::bind_on() && homes_meet_locked(dst, bytes));
+        c.touched = c.buffer && access_watch_touched(info.memory);
+        why = vtx_recorded::copyback_decide(c);
+    }
     bump(g_cbr_why[why]);
     // The first few left to the old path for want of a buffer or under a GPU write, named: what starts a run of GPU copies.
     if (why == vtx_recorded::kCbNoBuffer || why == vtx_recorded::kCbGpuWrite || why == vtx_recorded::kCbGpuRead) {

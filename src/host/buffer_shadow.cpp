@@ -2931,6 +2931,8 @@ void exact_writes_retire_locked() {
 
 bool gpu_writes_exact_pending_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t* lo, std::uint64_t* hi) {
     if (!bytes) return false;
+    // (a write is in the pages' tables as well: with none over the range's pages, none over the range)
+    if (!gpu_writes_pending_locked(va, bytes)) return false;
     exact_writes_retire_locked();
     for (const ExactWrite& w : g_exact_writes) {
         if (w.lo < va + bytes && va < w.hi && w.serial >= g.completed_submits) {
@@ -2946,7 +2948,9 @@ void gpu_writes_note_locked(std::uint64_t va, std::uint64_t bytes) {
     if (!bytes) return;
     gxvk::heap_written(gxvk::kHeapGuardGpuWrite, va, bytes);  // GX's upload heap holds none (stage 1d.1 rests on it)
     const std::uint64_t serial = g.flushes;  // the recording under way
-    if (vertex_recorded_mode() == vtx_recorded::Mode::kOn) {
+    // (only a write the pages' tables hold: gpu_writes_exact_pending_locked asks them first)
+    const bool tabled = bytes <= kSmallWrite || ((va + bytes - 1) >> kPageShift) - (va >> kPageShift) <= (1u << 16);
+    if (tabled && vertex_recorded_mode() == vtx_recorded::Mode::kOn) {
         if (g_exact_writes.size() >= 1024) exact_writes_retire_locked();
         if (g_exact_writes.size() < 65536) g_exact_writes.push_back({va, va + bytes, serial});
     }
