@@ -3266,7 +3266,23 @@ void dump_buffers(const std::string& name, const gcn::TranslateResult& meta, std
 }
 
 // BBHOST_HULL_PREBUILD_CHECK=1: each module's SPIR-V by its handle, so the check compares what the driver compiles,
-// not which module object holds it.
+// not which module object holds it - by its words without the debug instructions (OpSource*, OpName, OpMemberName,
+// OpString, OpLine, OpNoLine, OpModuleProcessed: the engine's names go on a module after the translation cache gives
+// it out), and a DXC module (BBHOST_HLSL) as the lift it was compiled from: the cache gives a stage DXC's module once
+// bb-hlsl has made it, so a pipeline built in order long after the prebuild's - the chalice's water, a place after
+// Moonside Lake's prebuild - differed from it only in which compiler made the same lift's module.
+std::uint64_t spirv_identity(const std::vector<std::uint32_t>& spirv) {
+    const std::size_t n = spirv.size();
+    std::uint64_t h = fnv1a(spirv.data(), (n < 5 ? n : 5) * 4, 0x5b1e7ull);
+    for (std::size_t i = 5; i < n;) {
+        const std::uint32_t len = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (!len || i + len > n) return fnv1a(spirv.data() + i, (n - i) * 4, h);  // malformed: every word counts
+        const bool debug = (op >= 2 && op <= 8) || op == 317 || op == 330;
+        if (!debug) h = fnv1a(spirv.data() + i, len * 4, h);
+        i += len;
+    }
+    return h;
+}
 std::mutex g_module_spirv_mu;
 std::unordered_map<VkShaderModule, std::uint64_t> g_module_spirv;  // under g_module_spirv_mu
 const bool g_module_spirv_on = [] {
@@ -3284,8 +3300,10 @@ bool make_module(const std::vector<std::uint32_t>& spirv, VkShaderModule& out) {
     smci.pCode = spirv.data();
     const bool ok = vkCreateShaderModule(g.device, &smci, nullptr, &out) == VK_SUCCESS;
     if (ok && g_module_spirv_on) {
+        std::vector<std::uint32_t> lift;
+        const std::uint64_t id = spirv_identity(hlsl_lift_of(spirv, lift) ? lift : spirv);
         std::lock_guard<std::mutex> lk(g_module_spirv_mu);
-        g_module_spirv[out] = fnv1a(spirv.data(), spirv.size() * 4, 0x5b1e7ull) | 1;
+        g_module_spirv[out] = id | 1;
     }
     return ok;
 }
