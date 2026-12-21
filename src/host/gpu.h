@@ -165,6 +165,10 @@ struct GxDrawObjects {
     // Stage 7 (host/mw_native.h): a middleware draw's objects - its library's
     // own, not GX's (1: YEBIS's) - drawn from GX records built from them.
     std::uint8_t middleware = 0;
+    // Where the three ids' descriptions came from (engine/gx_state.h
+    // GxStateFrom): GX's objects, or the register words of YEBIS's, Scaleform's
+    // or the wrapper's draw, or of a GX object the registry refused.
+    std::uint8_t state_from = 0;
     // The vertex-stage program's object (the domain shader's in a
     // tessellated draw), the pixel shader's and the input layout's, as
     // engine/gx_resources.h ids (0: not known); the renderer finds programs

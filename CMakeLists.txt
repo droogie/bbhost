@@ -1563,6 +1563,10 @@ if(UNIX)
   add_executable(clip_control_test tests/clip_control_test.cpp)
   target_include_directories(clip_control_test PRIVATE src)
   add_test(NAME clip_control_test COMMAND clip_control_test)
+  # GX's state descriptions made from register words against the register path (tests/gx_state_words_test.cpp).
+  add_executable(gx_state_words_test tests/gx_state_words_test.cpp src/engine/gx_state.cpp)
+  target_include_directories(gx_state_words_test PRIVATE src)
+  add_test(NAME gx_state_words_test COMMAND gx_state_words_test)
   # A texture made after the fill its resource was cleared with, which met no image (tests/fill_pending_test.cpp).
   add_executable(fill_pending_test tests/fill_pending_test.cpp)
   target_include_directories(fill_pending_test PRIVATE src)

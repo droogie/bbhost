@@ -2230,6 +2230,33 @@ void build_objects(const GxRec& r, GxDrawObjects& o) {
     o.call_seq = gxvk::handout_seq();
 }
 
+// A draw's blend, depth-stencil and rasterizer state as descriptions made from
+// the register words in `in` (engine/gx_state.h gx_state_ids_from_words):
+// YEBIS's, Scaleform's and the wrapper's own draws, whose state GX did not
+// build, and the state of a GX draw whose object the registry refused. Each id
+// still 0 in `o` is filled; all stay 0 when the words are off or refused.
+void ids_from_words(const GpuDrawInputs& in, GxStateFrom from, GxDrawObjects& o) {
+    if (o.blend_id && o.depth_stencil_id && o.raster_id) return;
+    GxStateWords w;
+    for (int t = 0; t < 8; ++t) {
+        w.blend[t] = in.blend[t];
+        w.color_info[t] = in.color[t][4];
+    }
+    w.target_mask = in.target_mask;
+    w.depth_control = in.depth_control;
+    w.stencil_control = in.stencil_control;
+    w.stencil_ref = in.stencil_ref;
+    w.su_sc_mode = in.su_sc_mode;
+    w.clip_cntl = in.clip_cntl;
+    std::uint32_t ids[3];
+    gx_state_ids_from_words(w, from, ids);
+    if (!ids[0]) return;
+    if (!o.blend_id) o.blend_id = ids[0];
+    if (!o.depth_stencil_id) o.depth_stencil_id = ids[1];
+    if (!o.raster_id) o.raster_id = ids[2];
+    o.state_from = from;
+}
+
 // A slot comes round again only after the whole ring (16,384 draws, ~0.2 s),
 // so its lines are long out of the recording thread's cache, and a plain copy
 // of the 1.5 KB record stalled the recording thread on a read for ownership
@@ -2395,6 +2422,7 @@ bool native_draw_call(GxRec& r) {
     int free_state = 0;
     GxDrawObjects objects;
     build_objects(r, objects);
+    if (!objects.blend_id || !objects.depth_stencil_id || !objects.raster_id) ids_from_words(r.in, kGxFromGxWords, objects);
     if (gxvk_lists::census()) objects.list_seq = gxvk_lists::draw_recorded(r.ctx);
     // BBHOST_GX_PACKED_RECORDS: the records packed into a pooled set, after
     // everything on this thread that reads them; =1 hands the command
@@ -3959,6 +3987,8 @@ std::uint64_t native_yebis(const std::uint64_t* f) {
     if (built_here && state_built) {
         ob_records = new_records();
         ob_why = yebis_obj::build(ctx, state, index_count, index_va, index_type, flip, ob, *ob_records);
+        // Its state as descriptions, from the words the wrapper's setters wrote.
+        if (ob_why == yebis_obj::kBuilt) ids_from_words(flip, kGxFromYebis, ob);
     }
     if (ob_why == yebis_obj::kBuilt) {
         const std::uint64_t fid = write_native_token(cb - 0x10, kGxYebisMagic);
@@ -5044,6 +5074,8 @@ bool build_scaleform_draw(Kind kind, const std::uint64_t* f, ScaleformDraw& d, S
         d.obj.index_va = (base & ~1ull) + static_cast<std::uint64_t>(index_offset) * 2;
         d.obj.index_known = true;
     }
+    // Its state as descriptions, from the words its modes made above.
+    ids_from_words(in, kGxFromScaleform, d.obj);
     return true;
 }
 
@@ -5332,6 +5364,8 @@ int wrapper_draw(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
         d.obj.index_known = true;
     }
     if (!d.obj.count) return 0;
+    // Its state as descriptions, from the wrapper's words.
+    ids_from_words(in, kGxFromWrapper, d.obj);
     if (!sf_record_then_token(cb - 0x10, std::move(d))) return 0;
     g_wd_taken[caller == kPresentDraw ? 1 : caller == kGammaPassDraw ? 0 : 2].fetch_add(1, std::memory_order_relaxed);
     if (caller != kPresentDraw && caller != kGammaPassDraw) {

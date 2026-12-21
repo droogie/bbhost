@@ -580,16 +580,32 @@ waiting (`BBHOST_LVP_BLEND_SPLIT=0` records it like any other); other drivers
 draw it correctly. A draw of a run committed in parts (`BBHOST_RUN_COMMIT`)
 that would split, or mark the command buffer, stops, and the command processor
 commits it and the rest of the run in order.
-A draw whose rasterizer state comes from the registers rather than a GX
-description takes its depth clamp from PA_CL_CLIP_CNTL: with CLIP_DISABLE,
-ZCLIP_NEAR_DISABLE or ZCLIP_FAR_DISABLE set z is not clipped, and the depth
-block clamps depth to the viewport's range, which is Vulkan's depth clamp.
-GX's rasterizer builder sets both z bits from D3D11's DepthClipEnable, so this
-is exact for its states; Vulkan has no switch per plane, and a register with one
-alone clamps the other plane's geometry onto it instead of clipping it.
-DX_RASTERIZATION_KILL is rasterizer discard, a dynamic state only the pipelines
-of such draws take (`BBHOST_CLIP_CONTROL=0` keeps depth clamp from CLIP_DISABLE
-alone and rasterizes every draw).
+**One state path.** Every draw's blend, depth-stencil and rasterizer state
+is a description in GX's terms - Direct3D 11's - interned under an id the
+draw carries (`engine/gx_state.h`). GX's own draws take theirs from the state
+objects the engine binds, which keep a copy of the description they were
+built from. The draws GX did not build - YEBIS's post-processing,
+Scaleform's menus and HUD, the gamma pass and the present - have only the
+register words their builders and the Gnm wrapper's setters wrote; at the
+draw's call, on the thread that records it, those words become the same
+descriptions, read exactly as the register path read them (a test holds the
+two readings to each other for every value of every field), so the command
+processor makes every pipeline's state one way. Where the words say what
+Direct3D 11 cannot - the constant-alpha blend factors, both faces culled,
+GL's clip space - the description has a value of the host's for it.
+`BBHOST_GX_STATE_WORDS=0` leaves those draws on the register path, as before
+v0.2.41; `BBHOST_GX_STATE=2` draws every draw from its registers and
+compares the state its descriptions give, field by field, the exit report
+counting the differences by field and by where the descriptions came from.
+Where z is not clipped - CLIP_DISABLE, ZCLIP_NEAR_DISABLE or
+ZCLIP_FAR_DISABLE in PA_CL_CLIP_CNTL, a description's depth clip off - the
+depth block clamps depth to the viewport's range, which is Vulkan's depth
+clamp. GX's rasterizer builder sets both z bits from D3D11's
+DepthClipEnable, so this is exact for its states; Vulkan has no switch per
+plane, and a register with one alone clamps the other plane's geometry onto
+it instead of clipping it. DX_RASTERIZATION_KILL is rasterizer discard, a
+dynamic state only the pipelines of such draws take (`BBHOST_CLIP_CONTROL=0`
+keeps depth clamp from CLIP_DISABLE alone and rasterizes every draw).
 
 **Native passes.** Several parts of the frame no longer run the game's GPU
 path at all:

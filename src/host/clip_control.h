@@ -27,6 +27,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace gpu {
 
@@ -40,6 +41,17 @@ struct ClipControlState {
     bool depth_clamp = false;         // depthClampEnable
     bool rasterizer_discard = false;  // rasterizerDiscardEnable
 };
+
+// BBHOST_CLIP_CONTROL, on unless 0, read once: the `decode` both readers of
+// the register pass - render.cpp's draws and the descriptions made from a
+// draw's register words (engine/gx_state_words.h).
+inline bool clip_control_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_CLIP_CONTROL");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
 
 // The pipeline state a PA_CL_CLIP_CNTL value asks for; `decode` false gives
 // the old reading (BBHOST_CLIP_CONTROL=0).

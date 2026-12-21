@@ -30,9 +30,22 @@
 // (gx_trace.cpp's snapshot) and travels with the draw. Ids name interned
 // descriptions: identical states share one, and none is ever reused.
 //
+// The draws GX does not build - YEBIS's, Scaleform's and the Gnm wrapper's
+// own (the gamma pass, the present) - have no such objects: their state is
+// the Gnm register words their builders and the wrapper's setters wrote. Those
+// words are turned into the same descriptions at the draw's call, on the
+// recording thread (gx_state_ids_from_words, the reading in
+// engine/gx_state_words.h), so every draw carries ids and the command
+// processor makes a pipeline's state one way. A few things the words can say
+// and D3D11's enums cannot are host values past GX's: blend factors 17 and 18
+// (CONSTANT_ALPHA, ONE_MINUS_CONSTANT_ALPHA), cull 3 (both faces), and GL's
+// clip space (GxRasterDesc::gl_clip_space).
+//
 // BBHOST_GX_STATE=0 leaves it off; =2 (compare) checks, at every draw that
 // carries ids, the Vulkan state the descriptions give against what the
 // register path gives (render.cpp) and reports the differences at exit.
+// BBHOST_GX_STATE_WORDS=0 leaves the register words' draws without ids: their
+// state from the registers, as before v0.2.41.
 #pragma once
 
 #include <cstdint>
@@ -57,10 +70,18 @@ struct GxDepthStencilDesc {
     GxStencilFace front, back;
 };
 struct GxRasterDesc {
-    std::uint8_t fill = 0, cull = 0, front_ccw = 0, depth_clip = 0, scissor = 0, multisample = 0, pad[2] = {};
+    std::uint8_t fill = 0, cull = 0, front_ccw = 0, depth_clip = 0, scissor = 0, multisample = 0;
+    // GL's clip space (z from -w to w: PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF
+    // clear), which no description of GX's asks for: Scaleform's and the
+    // wrapper's draws, from their register words. It was a padding byte, 0 in
+    // every description and pipeline recipe written before it, which read as
+    // D3D's space.
+    std::uint8_t gl_clip_space = 0, pad = 0;
     std::int32_t depth_bias = 0;
     float bias_clamp = 0.0f, slope_bias = 0.0f;
 };
+static_assert(sizeof(GxBlendDesc) == 66 && sizeof(GxDepthStencilDesc) == 16 && sizeof(GxRasterDesc) == 20,
+              "the pipeline manifest stores these as bytes (render.cpp recipe_file, tools/pipeline_list.py)");
 
 void gx_state_install(ElfImage* image);
 // 0 off, 1 on, 2 compare (BBHOST_GX_STATE).
@@ -96,6 +117,25 @@ std::uint32_t gx_depth_stencil_merged(std::uint32_t depth_id, std::uint32_t sten
 // BBHOST_GBUFFER_SPEC's first value at the start).
 void gx_gbuffer_ambient(float level);
 float gx_gbuffer_ambient_level();
+// A draw's state as the Gnm register words that make it (the register
+// path's inputs: GpuDrawInputs's fields of the same names).
+struct GxStateWords {
+    std::uint32_t blend[8] = {};       // CB_BLENDn_CONTROL
+    std::uint32_t color_info[8] = {};  // CB_COLORn_INFO: BLEND_BYPASS (bit 16) turns the target's blending off
+    std::uint32_t target_mask = 0;     // CB_TARGET_MASK
+    std::uint32_t depth_control = 0, stencil_control = 0, stencil_ref = 0;  // DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK
+    std::uint32_t su_sc_mode = 0, clip_cntl = 0;                           // PA_SU_SC_MODE_CNTL, PA_CL_CLIP_CNTL
+};
+// Where a draw's description came from, for the exit report (GxDrawObjects::state_from).
+enum GxStateFrom : std::uint8_t { kGxFromObjects, kGxFromYebis, kGxFromScaleform, kGxFromWrapper, kGxFromGxWords, kGxFromKinds };
+// Whether register words become descriptions (BBHOST_GX_STATE on and BBHOST_GX_STATE_WORDS not 0).
+bool gx_state_words_on();
+// The ids of the descriptions `w` makes, into ids[3] (blend, depth-stencil,
+// rasterizer); all 0 when off, or when a table is full. At the draw's call,
+// on the recording thread: the last descriptions each thread interned are
+// kept, so a run of draws with the same state costs a compare.
+void gx_state_ids_from_words(const GxStateWords& w, GxStateFrom from, std::uint32_t ids[3]);
+
 // The description behind an id; null for 0 or an unknown id. Stable for the run.
 const GxBlendDesc* gx_blend_desc(std::uint32_t id);
 const GxDepthStencilDesc* gx_depth_stencil_desc(std::uint32_t id);

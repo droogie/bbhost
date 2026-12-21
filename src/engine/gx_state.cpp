@@ -3,6 +3,8 @@
 
 #include "core/elf.h"
 #include "engine/addr.h"
+#include "engine/gx_state_words.h"
+#include "host/clip_control.h"
 #include "log.h"
 
 #include <atomic>
@@ -32,6 +34,11 @@ constexpr std::size_t kFingerprintBytes[4] = {0, 0x26, 0x10, 0x24};
 const int g_mode = [] {
     const char* e = std::getenv("BBHOST_GX_STATE");
     return e ? std::atoi(e) : 1;
+}();
+// BBHOST_GX_STATE_WORDS, on unless 0: register words made into descriptions (gx_state_ids_from_words).
+const bool g_words = [] {
+    const char* e = std::getenv("BBHOST_GX_STATE_WORDS");
+    return !(e && e[0] == '0');
 }();
 
 // Ids: the kind in the top two bits, an index into the kind's descriptions
@@ -254,7 +261,59 @@ const void* desc_of(Kind kind, std::uint32_t id) {
     return index < kMaxDescs ? g_descs[kind][index].load(std::memory_order_acquire) : nullptr;
 }
 
+// Register words' descriptions (gx_state_ids_from_words): the last four each
+// thread interned of each kind, by their bytes (the descriptions have no
+// padding a compare could trip on), so a draw in a run of the same state
+// takes no lock.
+template <typename D>
+struct WordsMemo {
+    D desc[4];
+    std::uint32_t id[4] = {};
+    unsigned next = 0;
+};
+thread_local WordsMemo<GxBlendDesc> t_words_blend;
+thread_local WordsMemo<GxDepthStencilDesc> t_words_ds;
+thread_local WordsMemo<GxRasterDesc> t_words_raster;
+std::atomic<std::uint64_t> g_words_draws[kGxFromKinds] = {}, g_words_made[4] = {}, g_words_refused{0};
+template <typename D>
+std::uint32_t intern_words(Kind kind, const D& d, WordsMemo<D>& m) {
+    for (int i = 0; i < 4; ++i) {
+        if (m.id[i] && std::memcmp(&m.desc[i], &d, sizeof(D)) == 0) return m.id[i];
+    }
+    bool made = false;
+    const std::uint32_t id = intern(kind, d, &made);
+    if (made) g_words_made[kind].fetch_add(1, std::memory_order_relaxed);
+    if (id) {
+        m.desc[m.next] = d;
+        m.id[m.next] = id;
+        m.next = (m.next + 1) & 3;
+    }
+    return id;
+}
+
 }  // namespace
+
+bool gx_state_words_on() { return g_mode != 0 && g_words; }
+
+void gx_state_ids_from_words(const GxStateWords& w, GxStateFrom from, std::uint32_t ids[3]) {
+    ids[0] = ids[1] = ids[2] = 0;
+    if (!gx_state_words_on()) return;
+    GxBlendDesc b;
+    GxDepthStencilDesc ds;
+    GxRasterDesc r;
+    gx_words::blend(w, b);
+    gx_words::depth_stencil(w, ds);
+    gx_words::raster(w, gpu::clip_control_on(), r);
+    ids[0] = intern_words(kBlend, b, t_words_blend);
+    ids[1] = intern_words(kDepthStencil, ds, t_words_ds);
+    ids[2] = intern_words(kRaster, r, t_words_raster);
+    if (!ids[0] || !ids[1] || !ids[2]) {  // a table full: the registers, as before
+        ids[0] = ids[1] = ids[2] = 0;
+        g_words_refused.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (from < kGxFromKinds) g_words_draws[from].fetch_add(1, std::memory_order_relaxed);
+}
 
 void gx_state_install(ElfImage* image) {
     if (!g_mode) {
@@ -386,15 +445,17 @@ const GxDepthStencilDesc* gx_depth_stencil_desc(std::uint32_t id) {
 const GxRasterDesc* gx_raster_desc(std::uint32_t id) { return static_cast<const GxRasterDesc*>(desc_of(kRaster, id)); }
 
 std::string gx_state_report() {
-    // Each rasterizer description, for the depth bias it asks for.
+    // Each rasterizer description, for the depth bias it asks for: eight a line (the log's lines hold 1,024 bytes).
     std::string rasters;
+    int on_line = 0;
     for (std::uint64_t i = 1; i <= g_distinct[kRaster].load(std::memory_order_relaxed) && i < kMaxDescs; ++i) {
         const auto* d = static_cast<const GxRasterDesc*>(g_descs[kRaster][i].load(std::memory_order_acquire));
         if (!d) continue;
+        if (on_line++ % 8 == 0) rasters += "\ngx-state: rasterizer descriptions";
         char one[160];
-        std::snprintf(one, sizeof(one), "; %08x cull %u front-ccw %u fill %u clip %u bias %d clamp %g slope %g",
+        std::snprintf(one, sizeof(one), "; %08x cull %u front-ccw %u fill %u clip %u%s bias %d clamp %g slope %g",
                       (static_cast<std::uint32_t>(kRaster) << kIndexBits) | static_cast<std::uint32_t>(i), d->cull, d->front_ccw,
-                      d->fill, d->depth_clip, d->depth_bias, d->bias_clamp, d->slope_bias);
+                      d->fill, d->depth_clip, d->gl_clip_space ? " GL" : "", d->depth_bias, d->bias_clamp, d->slope_bias);
         rasters += one;
     }
     char buf[400];
@@ -405,5 +466,19 @@ std::string gx_state_report() {
                   u(g_parsed[kBlend]), u(g_distinct[kBlend]), u(g_refused[kBlend]), u(g_parsed[kDepthStencil]),
                   u(g_distinct[kDepthStencil]), u(g_refused[kDepthStencil]), u(g_parsed[kRaster]), u(g_distinct[kRaster]),
                   u(g_refused[kRaster]), u(g_biased), u(g_table_full));
-    return std::string(buf) + "\ngx-state: rasterizer descriptions" + rasters;
+    std::string words;
+    if (!gx_state_words_on()) {
+        words = "\ngx-state: register words made into descriptions: off (BBHOST_GX_STATE_WORDS=0 or BBHOST_GX_STATE=0)";
+    } else {
+        char line[400];
+        std::snprintf(line, sizeof(line),
+                      "\ngx-state: draws given descriptions from their register words: YEBIS %llu, Scaleform %llu, the wrapper's own %llu, "
+                      "GX objects the registry refused %llu; descriptions they made: blend %llu, depth-stencil %llu, rasterizer %llu; "
+                      "refused (a table full) %llu",
+                      u(g_words_draws[kGxFromYebis]), u(g_words_draws[kGxFromScaleform]), u(g_words_draws[kGxFromWrapper]),
+                      u(g_words_draws[kGxFromGxWords]), u(g_words_made[kBlend]), u(g_words_made[kDepthStencil]),
+                      u(g_words_made[kRaster]), u(g_words_refused));
+        words = line;
+    }
+    return std::string(buf) + rasters + words;
 }
