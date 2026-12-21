@@ -10034,7 +10034,9 @@ void precompile_salted(const std::string& name, std::uint64_t key, bool vertex, 
     t_library_owner = nullptr;
 }
 
-// The pixel shaders' clip twins (BBHOST_PREDICT_PS_CLIP, on unless 0): a
+// The pixel shaders' clip twins (BBHOST_PREDICT_PS_CLIP=1; off by default
+// until it is measured where compile headroom is short - the Steam Deck's
+// 901 more compiles at its first start): a
 // draw of a vertex shader with clip distances discards by them in its pixel
 // shader (ps_clip_discard_count), a variant only the pair decides - at Moonside
 // Lake four of them, each a library built on the command processor (~120 ms)
@@ -10045,7 +10047,7 @@ void precompile_salted(const std::string& name, std::uint64_t key, bool vertex, 
 // is queued behind the other jobs, as the vertex shaders' twins are.
 const bool g_predict_ps_clip = [] {
     const char* e = std::getenv("BBHOST_PREDICT_PS_CLIP");
-    return !(e && e[0] == '0');
+    return e && e[0] == '1';
 }();
 // The pair's clip_discard, as ps_clip_discard_count gives it: the count, and
 // the location past every param the vertex shader exports and the pixel
