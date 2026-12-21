@@ -22499,6 +22499,101 @@ void recipe_shadow_note(const GfxPipeline& pl, const DrawState& s, const GfxFixe
         host_log("render: hull prebuild recipe shadow: %s: not synthesized: %s", pl.name.c_str(), why.c_str());
         return;
     }
+    // The synthesized draw state against the draw's, field by field: what the key compare's parts come from.
+    {
+        const DrawState& a = synth->s;
+        const DrawState& b = pl.recipe->s;
+        std::string d;
+        char v[160];
+        const auto u32 = [&](const char* what, std::uint32_t x, std::uint32_t y) {
+            if (x == y) return;
+            std::snprintf(v, sizeof(v), " %s %08x/%08x", what, x, y);
+            d += v;
+        };
+        u32("vs_rsrc1", a.vs_rsrc1, b.vs_rsrc1);
+        u32("vs_rsrc2", a.vs_rsrc2, b.vs_rsrc2);
+        u32("vs_out_cntl", a.vs_out_cntl, b.vs_out_cntl);
+        u32("ps_rsrc1", a.ps_rsrc1, b.ps_rsrc1);
+        u32("ps_rsrc2", a.ps_rsrc2, b.ps_rsrc2);
+        u32("ps_input_ena", a.ps_input_ena, b.ps_input_ena);
+        u32("ps_in_control", a.ps_in_control, b.ps_in_control);
+        u32("cb_shader_mask", a.cb_shader_mask, b.cb_shader_mask);
+        u32("ps_col_format", a.ps_col_format, b.ps_col_format);
+        u32("vte", a.vte_cntl, b.vte_cntl);
+        for (int k = 0; k < 32; ++k) {
+            if (a.ps_input_cntl[k] != b.ps_input_cntl[k]) {
+                std::snprintf(v, sizeof(v), " ps_input_cntl[%d] %x/%x", k, a.ps_input_cntl[k], b.ps_input_cntl[k]);
+                d += v;
+            }
+        }
+        if ((a.program_fp != 0) != (b.program_fp != 0) || (a.program_fp && a.program_fp != b.program_fp)) d += " program_fp";
+        u32("prim", a.prim, b.prim);
+        u32("topo", static_cast<std::uint32_t>(a.topo), static_cast<std::uint32_t>(b.topo));
+        u32("tess_hw", a.tess_hw, b.tess_hw);
+        u32("tess_hull", a.tess_hull, b.tess_hull);
+        u32("tess_attrs", a.tess_attrs, b.tess_attrs);
+        u32("attr_vec4s", a.tess_attr_vec4s, b.tess_attr_vec4s);
+        u32("control_points", a.tess_control_points, b.tess_control_points);
+        u32("ls_rsrc1", a.ls_rsrc1, b.ls_rsrc1);
+        u32("ls_rsrc2", a.ls_rsrc2, b.ls_rsrc2);
+        u32("hs_rsrc1", a.hs_rsrc1, b.hs_rsrc1);
+        u32("hs_rsrc2", a.hs_rsrc2, b.hs_rsrc2);
+        u32("window", a.tess_window, b.tess_window);
+        u32("quads", a.tess_quads, b.tess_quads);
+        u32("cw", a.tess_cw, b.tess_cw);
+        u32("spacing", static_cast<std::uint32_t>(a.tess_spacing), static_cast<std::uint32_t>(b.tess_spacing));
+        for (int k = 0; k < 12; ++k) {
+            if (a.tess_constants[k] != b.tess_constants[k]) {
+                std::snprintf(v, sizeof(v), " tess_constants[%d] %x/%x", k, a.tess_constants[k], b.tess_constants[k]);
+                d += v;
+            }
+        }
+        u32("tess_cb0", a.tess_cb[0], b.tess_cb[0]);
+        u32("tess_cb1", a.tess_cb[1], b.tess_cb[1]);
+        if (a.tess_cb[0] != b.tess_cb[0] || a.tess_cb[1] != b.tess_cb[1]) {  // the containers' usage tables as they stand, for the mapping
+            for (const auto& [name, at] : {std::pair<std::string, std::size_t>{synth->vs_name, 0x28}, std::pair<std::string, std::size_t>{pl.recipe->hs.name, 0x40}}) {
+                std::vector<std::uint8_t> g;
+                std::vector<std::uint32_t> code;
+                if (!recipe_container(name, g, code)) continue;
+                std::snprintf(v, sizeof(v), " | %s count %u dw0-3 %08x %08x %08x %08x:", name.c_str(), gnm8(g, 3), gnm32(g, 0), gnm32(g, 4), gnm32(g, 8), gnm32(g, 12));
+                d += v;
+                for (std::size_t k = 0; k < 10 && at + 4 * k + 4 <= g.size(); ++k) {
+                    std::snprintf(v, sizeof(v), " %08x", gnm32(g, at + 4 * k));
+                    d += v;
+                }
+            }
+        }
+        if (std::memcmp(a.tess_outer, b.tess_outer, sizeof(a.tess_outer)) || std::memcmp(a.tess_inner, b.tess_inner, sizeof(a.tess_inner))) d += " factors";
+        if (std::memcmp(a.vs_user, b.vs_user, sizeof(a.vs_user))) d += " vs_user";
+        if (std::memcmp(a.ls_user, b.ls_user, sizeof(a.ls_user))) d += " ls_user";
+        if (std::memcmp(a.ps_user, b.ps_user, sizeof(a.ps_user))) d += " ps_user";
+        if (synth->vs_dims != pl.recipe->vs_dims) d += " vs_dims";
+        if (synth->vs_modes != pl.recipe->vs_modes) d += " vs_modes";
+        if (synth->ps_dims != pl.recipe->ps_dims) d += " ps_dims";
+        if (synth->ps_modes != pl.recipe->ps_modes) d += " ps_modes";
+        if (synth->vs_words != pl.recipe->vs_words) d += " vs_words";
+        if (synth->ps_words != pl.recipe->ps_words) d += " ps_words";
+        if (synth->fetch_words != pl.recipe->fetch_words) d += " fetch_words";
+        if (synth->vertex_input.elements.size() != pl.recipe->vertex_input.elements.size()) d += " vi_elements";
+        if (synth->vertex_input.attributes.size() != pl.recipe->vertex_input.attributes.size()) d += " vi_attributes";
+        else {
+            for (std::size_t k = 0; k < synth->vertex_input.attributes.size(); ++k) {
+                const auto &x = synth->vertex_input.attributes[k], &y = pl.recipe->vertex_input.attributes[k];
+                if (x.location != y.location || x.binding != y.binding || x.format != y.format || x.offset != y.offset) {
+                    std::snprintf(v, sizeof(v), " attribute[%zu] %u/%u/%d/%u against %u/%u/%d/%u", k, x.location, x.binding, x.format, x.offset,
+                                  y.location, y.binding, y.format, y.offset);
+                    d += v;
+                    break;
+                }
+            }
+        }
+        if (synth->vertex_input.bindings.size() != pl.recipe->vertex_input.bindings.size()) {
+            std::snprintf(v, sizeof(v), " vi_bindings %zu/%zu", synth->vertex_input.bindings.size(), pl.recipe->vertex_input.bindings.size());
+            d += v;
+        }
+        host_log("render: hull prebuild recipe shadow: %s: the synthesized draw state against the draw's (synthesized/draw's):%s", pl.name.c_str(),
+                 d.empty() ? " the same" : d.c_str());
+    }
     PrecompileJob job;
     job.name = pl.name + " from " + sib_say;
     job.type = 10;
