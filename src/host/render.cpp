@@ -4985,6 +4985,7 @@ struct LayoutCopy {
 std::mutex g_layout_copies_mu;
 std::unordered_map<std::string, std::vector<LayoutCopy>> g_layout_copies;  // under g_layout_copies_mu
 std::atomic<std::uint64_t> g_layout_copies_made{0}, g_layout_copies_failed{0};
+void queue_hull_prebuild(const std::string& ls);  // the hull prebuild (BBHOST_HULL_PREBUILD=1), defined with the recipe shadow
 void copy_input_layout(std::uint64_t layout, std::uint64_t vs_object) {
     const auto rd64 = [](std::uint64_t va, std::uint64_t& v) {
         if (!va || !hle_kernel_va_mapped(va, 8)) return false;
@@ -5029,21 +5030,26 @@ void copy_input_layout(std::uint64_t layout, std::uint64_t vs_object) {
     }
     if (hle_kernel_va_mapped(layout + 0x40, 4)) std::memcpy(&c.modifier, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(layout + 0x40)), 4);
     c.flip = hle_video_flip_count();
-    std::lock_guard<std::mutex> lk(g_layout_copies_mu);
-    std::vector<LayoutCopy>& v = g_layout_copies[name];
-    for (const LayoutCopy& o : v) {
-        if (o.fetch_hash == c.fetch_hash && std::memcmp(o.w3, c.w3, sizeof(c.w3)) == 0 && std::memcmp(o.w1, c.w1, sizeof(c.w1)) == 0 &&
-            o.modifier == c.modifier)
-            return;
+    {
+        std::lock_guard<std::mutex> lk(g_layout_copies_mu);
+        std::vector<LayoutCopy>& v = g_layout_copies[name];
+        for (const LayoutCopy& o : v) {
+            if (o.fetch_hash == c.fetch_hash && std::memcmp(o.w3, c.w3, sizeof(c.w3)) == 0 && std::memcmp(o.w1, c.w1, sizeof(c.w1)) == 0 &&
+                o.modifier == c.modifier)
+                return;
+        }
+        v.push_back(std::move(c));
+        g_layout_copies_made.fetch_add(1, std::memory_order_relaxed);
     }
-    v.push_back(std::move(c));
-    g_layout_copies_made.fetch_add(1, std::memory_order_relaxed);
+    queue_hull_prebuild(name);  // the LS's hull sets, now that its layout is here (the last of each set to arrive)
 }
 // The hull draws' checks of those copies (check_layout_copy): matched, no copy,
 // copies of another fetch shader, formats or shape differ.
 std::atomic<std::uint64_t> g_layout_check_n[4] = {};
 // The hull prebuild's recipe shadow (shadow_recipe): content keys the same, keys differ, not synthesized.
 std::atomic<std::uint64_t> g_recipe_shadow_n[3] = {};
+// The hull prebuild's report line (set where the prebuild is defined).
+void (*g_prebuild_report)() = nullptr;
 
 // BBHOST_LOG_TESS_CREATIONS=1 (checks): each tessellation stage GX creates -
 // its hull shaders (creator 4, 0x2566e10), LS (type 6) and domain shaders -
@@ -9511,6 +9517,7 @@ void precompile_manifest(const ManifestStage& m);
 void relink_pipeline(Precompiler& w, const PrecompileJob& job);
 void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& recipe);
 void shadow_recipe(const PrecompileJob& job);  // the hull prebuild's recipe shadow (job type 10)
+void hull_prebuild_job(Precompiler& w, const PrecompileJob& job);  // the hull prebuild (job type 11)
 // A plugin's look made ahead (look_prewarm): its generation, and its twins
 // built, failed and skipped (a newer look's took over), with their worker time.
 std::atomic<std::uint32_t> g_look_gen{0};
@@ -9659,6 +9666,8 @@ Precompiler& precompiler() {
                         replay_recipe(*w, job.recipe);
                     } else if (job.type == 10) {
                         shadow_recipe(job);
+                    } else if (job.type == 11) {
+                        hull_prebuild_job(*w, job);
                     } else if (job.type == 9) {
                         const ComputeRecipe& c = *job.compute;
                         (precompile_compute_recorded(c.name, c.words, c.rsrc1, c.rsrc2, c.threads, c.dims, c.modes) ? g_pmanifest.compute_built
@@ -12080,6 +12089,7 @@ void precompile_report() {
     std::string reasons;
     for (const auto& [why, count] : w.fail_reasons) reasons += " " + why + " x" + std::to_string(count) + ";";
     if (!reasons.empty()) host_log("render: pixel shaders not compiled at creation, by reason:%s", reasons.c_str());
+    if (g_prebuild_report) g_prebuild_report();
     if (g_recipe_shadow_n[0].load() || g_recipe_shadow_n[1].load() || g_recipe_shadow_n[2].load()) {
         host_log("render: hull prebuild recipe shadow: synthesized recipes whose content key was the draw's: %llu; whose keys differ: %llu; "
                  "not synthesized: %llu", static_cast<unsigned long long>(g_recipe_shadow_n[0].load()),
@@ -22422,20 +22432,143 @@ std::shared_ptr<PipelineRecipe> synth_hull_recipe(const HullNames& n, const Layo
     vi.hash = vertex_plan_hash(vi);
     return r;
 }
+// ---- The hull prebuild (BBHOST_HULL_PREBUILD=1; off until the recipe shadow's keys are the draws') ----
+// When the last of a hull set's parts is here - GX creates the programs at the
+// start, the LS's input layout comes in a loading screen - each set the
+// bundles' names give the LS is synthesized as the shadow does it and built
+// whole on a worker as a derived recipe (replay_recipe), so its first draw
+// takes the pipeline by its content key (take_prebuilt). Queued while a
+// loading screen is up, it is that load's own work, which the loading
+// screen's wait waits for. A set whose pixel shader has no sibling yet waits
+// for one (hull_prebuild_sibling_arrived).
+const bool g_hull_prebuild = [] {
+    const char* e = std::getenv("BBHOST_HULL_PREBUILD");
+    return e && e[0] == '1';
+}();
+std::mutex g_prebuild_mu;
+std::unordered_set<std::string> g_prebuild_done;                              // under g_prebuild_mu: the sets built or queued
+std::unordered_map<std::string, std::vector<std::string>> g_prebuild_waiting;  // under g_prebuild_mu: by pixel shader, LS names
+std::atomic<std::uint64_t> g_prebuild_n[4] = {};                               // queued, synthesized and built, waiting for a sibling, not synthesized
+std::shared_ptr<PipelineRecipe> sibling_for(const std::string& ps, std::string* say) {
+    const std::vector<std::string> passes = shader_passes(ps);
+    std::lock_guard<std::mutex> lk(g_sibling_mu);
+    if (const auto it = g_sibling_recipes.find(ps); it != g_sibling_recipes.end()) {
+        if (say) *say = "its pixel shader's plain sibling";
+        return it->second;
+    }
+    for (const std::string& pass : passes) {
+        if (const auto p = g_pass_recipes.find(pass); p != g_pass_recipes.end()) {
+            if (say) *say = "a pass-level sibling (" + pass + ")";
+            return p->second;
+        }
+    }
+    return nullptr;
+}
+void queue_hull_prebuild(const std::string& ls) {
+    if (!g_hull_prebuild || !g.device) return;
+    PrecompileJob job;
+    job.name = ls;
+    job.type = 11;
+    Precompiler& w = precompiler();
+    {
+        std::lock_guard<std::mutex> lk(w.mu);
+        if (precompile_loading_now()) {  // the load's own work while its loading screen is up
+            job.load = precompile_load_seq();
+            job.front = true;
+            ++w.own_pending[job.load];
+            ++w.own_queued[job.load];
+            w.jobs.push_front(std::move(job));
+        } else {
+            w.jobs.push_back(std::move(job));
+        }
+    }
+    g_prebuild_n[0].fetch_add(1, std::memory_order_relaxed);
+    w.cv.notify_one();
+}
+const bool g_prebuild_report_set = [] {
+    g_prebuild_report = [] {
+        if (!g_hull_prebuild) return;
+        host_log("render: hull prebuild: %llu LS layouts queued, %llu sets built, %llu waiting for a sibling, %llu not synthesized",
+                 static_cast<unsigned long long>(g_prebuild_n[0].load()), static_cast<unsigned long long>(g_prebuild_n[1].load()),
+                 static_cast<unsigned long long>(g_prebuild_n[2].load()), static_cast<unsigned long long>(g_prebuild_n[3].load()));
+    };
+    return true;
+}();
+void hull_prebuild_sibling_arrived(const std::string& ps) {
+    if (!g_hull_prebuild) return;
+    std::vector<std::string> waiting;
+    {
+        std::lock_guard<std::mutex> lk(g_prebuild_mu);
+        const auto it = g_prebuild_waiting.find(ps);
+        if (it == g_prebuild_waiting.end()) return;
+        waiting = std::move(it->second);
+        g_prebuild_waiting.erase(it);
+    }
+    std::sort(waiting.begin(), waiting.end());
+    waiting.erase(std::unique(waiting.begin(), waiting.end()), waiting.end());
+    for (const std::string& ls : waiting) queue_hull_prebuild(ls);
+}
+// The worker's half (job type 11): each of the LS's copies and hull sets.
+void hull_prebuild_job(Precompiler& w, const PrecompileJob& job) {
+    const std::string& ls = job.name;
+    std::vector<LayoutCopy> copies;
+    {
+        std::lock_guard<std::mutex> lk(g_layout_copies_mu);
+        if (const auto it = g_layout_copies.find(ls); it != g_layout_copies.end()) copies = it->second;
+    }
+    for (const BundleHullSet& set : shader_bundle_hull_sets(ls)) {
+        for (const std::string& ps : set.ps) {
+            std::string say;
+            const std::shared_ptr<PipelineRecipe> sib = sibling_for(ps, &say);
+            if (!sib) {
+                std::lock_guard<std::mutex> lk(g_prebuild_mu);
+                g_prebuild_waiting[ps].push_back(ls);
+                g_prebuild_n[2].fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            for (const LayoutCopy& lay : copies) {
+                char key[128];
+                std::snprintf(key, sizeof(key), "%s:%016llx:%s:%s:%s", ls.c_str(), static_cast<unsigned long long>(lay.fetch_hash), set.hs.c_str(),
+                              set.ds.c_str(), ps.c_str());
+                {
+                    std::lock_guard<std::mutex> lk(g_prebuild_mu);
+                    if (!g_prebuild_done.insert(key).second) continue;
+                }
+                std::string why;
+                std::shared_ptr<PipelineRecipe> r = synth_hull_recipe({ls, set.hs, set.ds, ps}, lay, *sib, why);
+                if (!r) {
+                    g_prebuild_n[3].fetch_add(1, std::memory_order_relaxed);
+                    host_log("render: hull prebuild: %s+%s (LS %s, hull %s) not synthesized: %s", set.ds.c_str(), ps.c_str(), ls.c_str(), set.hs.c_str(),
+                             why.c_str());
+                    continue;
+                }
+                r->derived = true;
+                r->look_gen = g_look_gen.load(std::memory_order_relaxed);
+                replay_recipe(w, r);
+                g_prebuild_n[1].fetch_add(1, std::memory_order_relaxed);
+                host_log("render: hull prebuild: %s+%s (LS %s, hull %s) built from %s at flip %llu", set.ds.c_str(), ps.c_str(), ls.c_str(), set.hs.c_str(),
+                         say.c_str(), static_cast<unsigned long long>(hle_video_flip_count()));
+            }
+        }
+    }
+}
 // A pipeline's first build by a draw (create_gfx_pipeline): a plain one is
 // kept as its pixel shader's sibling; a native hull pipeline's recipe is
 // synthesized and laid out on a worker against the draw's content key.
 void recipe_shadow_note(const GfxPipeline& pl, const DrawState& s, const GfxFixedState& f, const VertexInputPlan* vi, bool linked) {
-    if (!g_log_tess_creations || t_replaying || !pl.recipe) return;
+    if (!(g_log_tess_creations || g_hull_prebuild) || t_replaying || !pl.recipe) return;
     if (!recipe_tessellated(s)) {
         if (s.gs || pl.recipe->ps_name.empty()) return;
         const std::vector<std::string> passes = shader_passes(pl.recipe->ps_name);
-        std::lock_guard<std::mutex> lk(g_sibling_mu);
-        g_sibling_recipes[pl.recipe->ps_name] = pl.recipe;
-        for (const std::string& pass : passes) g_pass_recipes[pass] = pl.recipe;
+        {
+            std::lock_guard<std::mutex> lk(g_sibling_mu);
+            g_sibling_recipes[pl.recipe->ps_name] = pl.recipe;
+            for (const std::string& pass : passes) g_pass_recipes[pass] = pl.recipe;
+        }
+        hull_prebuild_sibling_arrived(pl.recipe->ps_name);
         return;
     }
-    if (!s.tess_native || override_gen()) return;
+    if (!g_log_tess_creations || !s.tess_native || override_gen()) return;
     std::shared_ptr<PipelineRecipe> sib;
     std::string sib_say;
     {
