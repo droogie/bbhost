@@ -1059,31 +1059,29 @@ void settle_prep(Surface& sf, int site = prep_census::kSettleOther) {
 }
 
 // BBHOST_TEX_DETILE: how an upload's tiled bytes become its image's (host/detile.h, detile::mode_from).
-// cpu - the default on a discrete GPU: the prep pool detiles the guest's tiled bytes straight into the upload's
+// cpu - the default: the prep pool detiles the guest's tiled bytes straight into the upload's
 //   staging span, and the image is copied from there; a texture made ahead records that copy once the detile is done
 //   (PendingUpload::linear), anything else is waited for by the submission that copies it. Every tiling mode and
 //   element size goes this way: no untile scratch in video memory, no tiled bytes fetched by the GPU, no import of a
 //   texture's memory to read them through. A source with a GPU write still to land on it is untiled by the GPU
 //   through its import, as before (the CPU would read it too early; counted).
-// gpu - the default on an integrated GPU, and up to v0.2.40 everywhere: the GPU untiles every upload it can
+// gpu - as up to v0.2.40: the GPU untiles every upload it can
 //   (gpu_untile.cpp), under BBHOST_GPU_UNTILE - 1 (default) where it can, 0 on the CPU always (waited for by the
 //   submission), 2 both, the GPU's feeding the image and the CPU's compared with it once the command buffer retired.
 //   An explicit BBHOST_GPU_UNTILE=1 or 2 asks for this mode, 0 for the CPU's, when BBHOST_TEX_DETILE is not set.
 // compare - as cpu, and the GPU untiles the same tiled bytes beside it: the prep takes them into a buffer of its
 //   thread's, copies that into staging for the GPU's untile (into a span of its own) and detiles the buffer, and the
 //   two are compared byte for byte once the submission retired (untile_checks_run_locked); the CPU's feeds the image.
-// Decided at the first upload, once the device is known (an integrated GPU's video memory is the system memory the
-// CPU's detile and copy would cross twice; the GPU's untile reads it once).
+// Decided at the first upload.
 detile::Mode detile_mode() {
     static const detile::Mode m = [] {
         const char* d = std::getenv("BBHOST_TEX_DETILE");
         const char* u = std::getenv("BBHOST_GPU_UNTILE");
-        const detile::Mode v = detile::mode_from(d, u, g.integrated);
+        const detile::Mode v = detile::mode_from(d, u);
         host_log("texture: detile on the %s (%s)", v == detile::Mode::kGpu ? "GPU" : v == detile::Mode::kCompare ? "CPU, compared with the GPU's" : "CPU",
                  d && *d ? "BBHOST_TEX_DETILE"
                  : u && *u ? "BBHOST_GPU_UNTILE"
-                 : g.integrated ? "an integrated GPU's default; BBHOST_TEX_DETILE=cpu detiles on the CPU"
-                                : "the default; BBHOST_TEX_DETILE=gpu untiles on the GPU as up to v0.2.40");
+                           : "the default; BBHOST_TEX_DETILE=gpu untiles on the GPU as up to v0.2.40");
         return v;
     }();
     return m;

@@ -397,17 +397,17 @@ enum class Mode : int {
     kCompare,  // the CPU's feeds the image, the GPU untiles the same bytes beside it, both compared
 };
 // `detile`: BBHOST_TEX_DETILE (cpu, gpu, compare; null or empty: unset), `gpu_untile`: BBHOST_GPU_UNTILE (an explicit
-// 1 or 2 asks for the GPU's untile, 0 for the CPU's), `integrated`: the device is an integrated GPU, whose video memory
-// is the system memory the CPU detile would write too - the GPU's untile reads guest memory once and writes the image,
-// the CPU's detile and the copy cross the same memory twice; it stays on the GPU there until measured otherwise.
-inline Mode mode_from(const char* detile, const char* gpu_untile, bool integrated) {
+// 1 or 2 asks for the GPU's untile, 0 for the CPU's). The CPU's is the default on every device: against the GPU's on a
+// discrete and on an integrated GPU (whose video memory is the system memory a detile and a copy cross twice) it
+// loaded no slower, lost less time to long frames after a load and held less video memory.
+inline Mode mode_from(const char* detile, const char* gpu_untile) {
     if (detile && *detile) {
         if (!std::strcmp(detile, "gpu") || !std::strcmp(detile, "0")) return Mode::kGpu;
         if (!std::strcmp(detile, "compare") || !std::strcmp(detile, "2")) return Mode::kCompare;
         if (!std::strcmp(detile, "cpu") || !std::strcmp(detile, "1")) return Mode::kCpu;
     }
     if (gpu_untile && *gpu_untile) return gpu_untile[0] == '0' ? Mode::kCpu : Mode::kGpu;
-    return integrated ? Mode::kGpu : Mode::kCpu;
+    return Mode::kCpu;
 }
 inline const char* mode_name(Mode m) { return m == Mode::kGpu ? "gpu" : m == Mode::kCompare ? "compare" : "cpu"; }
 

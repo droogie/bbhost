@@ -327,17 +327,16 @@ void addresses_2d() {
 }
 
 void modes() {
-    CHECK(mode_from(nullptr, nullptr, false) == Mode::kCpu);
-    CHECK(mode_from(nullptr, nullptr, true) == Mode::kGpu);  // integrated: the GPU's untile until measured otherwise
-    CHECK(mode_from("", "", true) == Mode::kGpu);
-    CHECK(mode_from("cpu", nullptr, true) == Mode::kCpu);
-    CHECK(mode_from("gpu", nullptr, false) == Mode::kGpu);
-    CHECK(mode_from("compare", nullptr, false) == Mode::kCompare);
-    CHECK(mode_from("compare", "1", true) == Mode::kCompare);  // BBHOST_TEX_DETILE first
-    CHECK(mode_from(nullptr, "1", false) == Mode::kGpu);  // an explicit BBHOST_GPU_UNTILE=1 or 2: the GPU's, as before
-    CHECK(mode_from(nullptr, "2", false) == Mode::kGpu);
-    CHECK(mode_from(nullptr, "0", true) == Mode::kCpu);
-    CHECK(mode_from("bogus", nullptr, false) == Mode::kCpu);
+    CHECK(mode_from(nullptr, nullptr) == Mode::kCpu);  // the default, on every device
+    CHECK(mode_from("", "") == Mode::kCpu);
+    CHECK(mode_from("cpu", nullptr) == Mode::kCpu);
+    CHECK(mode_from("gpu", nullptr) == Mode::kGpu);
+    CHECK(mode_from("compare", nullptr) == Mode::kCompare);
+    CHECK(mode_from("compare", "1") == Mode::kCompare);  // BBHOST_TEX_DETILE first
+    CHECK(mode_from(nullptr, "1") == Mode::kGpu);  // an explicit BBHOST_GPU_UNTILE=1 or 2: the GPU's, as before
+    CHECK(mode_from(nullptr, "2") == Mode::kGpu);
+    CHECK(mode_from(nullptr, "0") == Mode::kCpu);
+    CHECK(mode_from("bogus", nullptr) == Mode::kCpu);
     CHECK(std::strcmp(mode_name(Mode::kCompare), "compare") == 0);
 }
 
