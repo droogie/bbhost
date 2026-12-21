@@ -2558,6 +2558,13 @@ RecShare g_rec_share[kRecShares];
 std::uint64_t g_rec_epoch = 1;  // under g.mu: the copy-backs the command processor has made, + 1
 std::atomic<std::uint64_t> g_rec_map_epoch{0};  // Maps that handed out a dynamic buffer's own memory (the game's thread)
 std::atomic<std::uint64_t> g_rec_shared[2] = {}, g_rec_shared_bytes{0};
+// BBHOST_VERTEX_SHARE_CHECK=1 (a test aid): each copy bound again checked against the memory it was copied from, at the
+// later draw - the bytes the draw would have taken in a copy of its own.
+const bool g_rec_share_check = [] {
+    const char* e = std::getenv("BBHOST_VERTEX_SHARE_CHECK");
+    return e && e[0] == '1';
+}();
+std::atomic<std::uint64_t> g_rec_share_same{0}, g_rec_share_differ{0};
 std::uint64_t g_rec_reads_noted = 0;   // under g.mu
 const char* const kRecWhyName[kRecWhys] = {"over 1 MiB", "the ring full of the open recording's copies", "a GPU write over it still to land",
                                            "a twin over it", "not mapped", "a run part's (in order)", "outside the heap or its guards tripped"};
@@ -2613,6 +2620,23 @@ bool shadow_copy_recorded_locked(int cls, bool index, std::uint64_t va, std::uin
         cls == vtx_recorded::kClassDynamic ? g_rec_epoch + (g_rec_map_epoch.load(std::memory_order_acquire) << 40) : 0;
     RecShare& sh = g_rec_share[static_cast<std::size_t>((va * 0x9e3779b97f4a7c15ull) >> 52) % kRecShares];
     if (sh.va == va && sh.bytes >= bytes && sh.serial == g.flushes && sh.epoch == epoch && !run_part()) {
+        if (g_rec_share_check) {
+            const auto* now = recorded_source(va, bytes);
+            if (std::memcmp(g_snap.map + sh.at, now, bytes) == 0) {
+                bump(g_rec_share_same);
+            } else {
+                bump(g_rec_share_differ);
+                static int said = 0;
+                if (said++ < 4) {
+                    std::uint64_t k = 0;
+                    while (k < bytes && g_snap.map[sh.at + k] == now[k]) ++k;
+                    host_log("vertex data as recorded: a copy bound again DIFFERS from its memory at the later draw: %s at 0x%llx, %llu "
+                             "bytes, first differing byte +%llu",
+                             cls == vtx_recorded::kClassDynamic ? "a dynamic buffer's" : "the heap's", static_cast<unsigned long long>(va),
+                             static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(k));
+                }
+            }
+        }
         bump(g_rec_shared[index ? 1 : 0]);
         bump(g_rec_shared_bytes, bytes);
         loc.buffer = g_snap.buffer;
@@ -2664,6 +2688,11 @@ std::string recorded_report_locked() {
                   static_cast<ull>(g_rec_reads_noted), g_rec_reads.size(), static_cast<ull>(g_rec_shared[0].load()),
                   static_cast<ull>(g_rec_shared[1].load()), g_rec_shared_bytes.load() / 1048576.0);
     std::string out = b;
+    if (g_rec_share_check) {
+        std::snprintf(b, sizeof(b), "; the copies bound again against their memory at the later draw (BBHOST_VERTEX_SHARE_CHECK): the same %llu, "
+                      "DIFFERING %llu", static_cast<ull>(g_rec_share_same.load()), static_cast<ull>(g_rec_share_differ.load()));
+        out += b;
+    }
     for (int c = 0; c < kClasses; ++c) {
         std::string f;
         for (int w = 0; w < kRecWhys; ++w) {
