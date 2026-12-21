@@ -46,6 +46,14 @@ const std::vector<std::string>& shader_bundle_vertex_partners(const std::string&
 // Every entry (base name) that holds the program `name`, and the program an
 // entry holds ("" when none).
 const std::vector<std::string>& shader_bundle_entries(const std::string& name);
+// The hull sets an LS is drawn in, by the bundles' names: for each of its
+// entries "<base>.vpo" with "<base>.hpo" and "<base>.dpo", the hull and domain
+// shaders and the pixel shaders pixel_partners gives "<base>" (by program name).
+struct BundleHullSet {
+    std::string hs, ds;
+    std::vector<std::string> ps;
+};
+std::vector<BundleHullSet> shader_bundle_hull_sets(const std::string& ls);
 std::string shader_bundle_program(const std::string& entry);
 // For the report: "N shaders in M bundles (x MiB), read in y ms", or why not.
 std::string shader_bundles_summary();

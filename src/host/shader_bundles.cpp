@@ -205,6 +205,29 @@ std::string shader_bundle_program(const std::string& entry) {
     return it == g_bundles.program_of_entry.end() ? std::string() : it->second;
 }
 
+std::vector<BundleHullSet> shader_bundle_hull_sets(const std::string& ls) {
+    std::vector<BundleHullSet> out;
+    if (!shader_bundles_load()) return out;
+    const auto it = g_bundles.entries_of_program.find(ls);
+    if (it == g_bundles.entries_of_program.end()) return out;
+    for (const std::string& entry : it->second) {
+        if (entry.size() < 4 || entry.compare(entry.size() - 4, 4, ".vpo") != 0) continue;
+        const std::string base = entry.substr(0, entry.size() - 4);
+        const auto hs = g_bundles.program_of_entry.find(base + ".hpo");
+        const auto ds = g_bundles.program_of_entry.find(base + ".dpo");
+        if (hs == g_bundles.program_of_entry.end() || ds == g_bundles.program_of_entry.end()) continue;
+        BundleHullSet set{hs->second, ds->second, {}};
+        pixel_entries_for(entry, set.ps);
+        std::sort(set.ps.begin(), set.ps.end());
+        set.ps.erase(std::unique(set.ps.begin(), set.ps.end()), set.ps.end());
+        if (set.ps.empty()) continue;
+        bool seen = false;
+        for (const BundleHullSet& o : out) seen = seen || (o.hs == set.hs && o.ds == set.ds && o.ps == set.ps);
+        if (!seen) out.push_back(std::move(set));
+    }
+    return out;
+}
+
 std::string shader_bundle_file_name(const std::string& name) {
     if (!shader_bundles_load()) return {};
     const auto it = g_bundles.by_name.find(name);

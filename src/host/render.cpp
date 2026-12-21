@@ -22207,32 +22207,17 @@ std::uint32_t container_tess_cb(const std::vector<std::uint8_t>& g, std::size_t 
     }
     return tess_constants_where(st);
 }
-std::shared_ptr<PipelineRecipe> synth_hull_recipe(const PipelineRecipe& real, const PipelineRecipe& sib, std::string& why) {
+// A hull set by its programs' names: the LS, hull, domain and pixel shaders
+// (the bundles' name pairing gives them; the shadow takes the draw's).
+struct HullNames {
+    std::string ls, hs, ds, ps;
+};
+std::shared_ptr<PipelineRecipe> synth_hull_recipe(const HullNames& n, const LayoutCopy& lay, const PipelineRecipe& sib, std::string& why) {
     std::vector<std::uint8_t> lg, hg, dg, pg;
     std::vector<std::uint32_t> lc, hc, dc, pc;
-    if (!recipe_container(real.ls.name, lg, lc) || !recipe_container(real.hs.name, hg, hc) || !recipe_container(real.vs_name, dg, dc) ||
-        !recipe_container(real.ps_name, pg, pc)) {
+    if (!recipe_container(n.ls, lg, lc) || !recipe_container(n.hs, hg, hc) || !recipe_container(n.ds, dg, dc) || !recipe_container(n.ps, pg, pc)) {
         why = "a program the bundles do not hold";
         return nullptr;
-    }
-    LayoutCopy lay;
-    {
-        std::lock_guard<std::mutex> lk(g_layout_copies_mu);
-        const auto it = g_layout_copies.find(real.ls.name);
-        bool found = false;
-        if (it != g_layout_copies.end()) {
-            for (const LayoutCopy& c : it->second) {  // a prebuild builds each; this compares the one the draw took
-                if (c.fetch_hash == real.ls_fetch.hash) {
-                    lay = c;
-                    found = true;
-                    break;
-                }
-            }
-        }
-        if (!found) {
-            why = "no copy of the LS's input layout with the draw's fetch shader";
-            return nullptr;
-        }
     }
     auto r = std::make_shared<PipelineRecipe>();
     // The fixed state and the pixel shader's side from its sibling ...
@@ -22337,8 +22322,8 @@ std::shared_ptr<PipelineRecipe> synth_hull_recipe(const PipelineRecipe& real, co
     r->vs_words = std::move(dc);
     r->ps_words = std::move(pc);
     r->fetch_words.clear();
-    r->vs_name = real.vs_name;
-    r->ps_name = real.ps_name;
+    r->vs_name = n.ds;
+    r->ps_name = n.ps;
     {  // the domain shader's image dims, predicted from its program (its draw would resolve its T#s)
         const gcn::Program prog = gcn::decode(r->vs_words.data(), r->vs_words.size());
         gcn::TranslateOptions o;
@@ -22353,17 +22338,16 @@ std::shared_ptr<PipelineRecipe> synth_hull_recipe(const PipelineRecipe& real, co
     r->layout_only = false;
     r->has_ls = true;
     r->ls.words = std::move(lc);
-    r->ls.name = real.ls.name;
+    r->ls.name = n.ls;
     r->ls.hash = fnv1a(r->ls.words.data(), r->ls.words.size() * 4);
     std::memcpy(r->ls.head, r->ls.words.data(), std::min<std::size_t>(64, r->ls.words.size() * 4));
     r->has_hs = true;
     r->hs.words = std::move(hc);
-    r->hs.name = real.hs.name;
+    r->hs.name = n.hs;
     r->hs.hash = fnv1a(r->hs.words.data(), r->hs.words.size() * 4);
     std::memcpy(r->hs.head, r->hs.words.data(), std::min<std::size_t>(64, r->hs.words.size() * 4));
-    r->has_ls_fetch = true;
-    r->ls_fetch.words = lay.fetch;
-    r->ls_fetch.hash = lay.fetch_hash;
+    // (No fetch shader: a native hull pipeline's LS lift takes the elements, and its recipe keeps none - tess_ls_fetch_safe.)
+    r->has_ls_fetch = false;
     // The LS's vertex input: the copy's fetch shader's elements with the
     // templates' formats and strides, elements of one record in one binding.
     std::vector<FetchElement> fe;
@@ -22443,8 +22427,44 @@ void recipe_shadow_note(const GfxPipeline& pl, const DrawState& s, const GfxFixe
         }
     }
     std::string why;
-    std::shared_ptr<PipelineRecipe> synth = sib ? synth_hull_recipe(*pl.recipe, *sib, why) : nullptr;
-    if (!sib) why = "no plain sibling of its pixel shader, nor of its pass, drawn before it";
+    std::shared_ptr<PipelineRecipe> synth;
+    if (sib) {
+        // The layout copy whose elements are the draw's (a prebuild builds each; a native hull pipeline's recipe keeps no
+        // fetch shader - its LS lift takes the elements).
+        LayoutCopy lay;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(g_layout_copies_mu);
+            if (const auto it = g_layout_copies.find(pl.recipe->ls.name); it != g_layout_copies.end()) {
+                for (const LayoutCopy& c : it->second) {
+                    std::vector<FetchElement> fe;
+                    std::uint32_t table_ud = ~0u;
+                    const gcn::Program fp = gcn::decode(c.fetch.data(), c.fetch.size());
+                    for (const gcn::Inst& in : fp.insts) {
+                        if (in.enc == gcn::Enc::SMRD) {
+                            table_ud = in.src0;
+                            break;
+                        }
+                    }
+                    const std::vector<gcn::VertexElement>& want = pl.recipe->vertex_input.elements;
+                    if (table_ud == ~0u || !parse_fetch_elements(c.fetch, table_ud, fe) || fe.size() != want.size()) continue;
+                    bool same = true;
+                    for (std::size_t e = 0; same && e < fe.size(); ++e) {
+                        same = want[e].vdata == fe[e].vdata && want[e].count == fe[e].count && want[e].w3 == c.w3[fe[e].slot];
+                    }
+                    if (same) {
+                        lay = c;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (found) synth = synth_hull_recipe({pl.recipe->ls.name, pl.recipe->hs.name, pl.recipe->vs_name, pl.recipe->ps_name}, lay, *sib, why);
+        else why = "no copy of the LS's input layout with the draw's vertex elements";
+    } else {
+        why = "no plain sibling of its pixel shader, nor of its pass, drawn before it";
+    }
     if (!synth) {
         g_recipe_shadow_n[2].fetch_add(1, std::memory_order_relaxed);
         host_log("render: hull prebuild recipe shadow: %s: not synthesized: %s", pl.name.c_str(), why.c_str());
