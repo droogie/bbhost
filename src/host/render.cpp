@@ -19473,6 +19473,26 @@ void report() {
 // its cb_stride, given its uniform binding in `uniform_infos[i]` too: the same bytes from their first, `bytes` of them,
 // where that first byte lies on the device's uniform-offset step (bit i of `*uniform_ok`). A buffer without one leaves the
 // draw to the stage's translation (the draw path's lean choice).
+// A uniform candidate left without its uniform form (the lean variant then gives way to the translation): why, for the
+// first ones - the first byte's place on the step, the binding's buffer (where it lies: guest memory imported, the
+// sink, or a copy - the ring, a version, the pool's arena) and its range against the stage's dwords.
+__attribute__((noinline)) void note_uniform_misfit_binding(const gcn::TranslateResult& meta, std::uint32_t i, const VkDescriptorBufferInfo& in,
+                                                           std::uint32_t bias_dw, VkDeviceSize first, VkDeviceSize bytes, VkDeviceSize end) {
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) >= 12) return;
+    std::uint64_t va = 0;
+    const bool imported = imported_bytes_locked(in.buffer, in.offset, std::min<VkDeviceSize>(in.range == VK_WHOLE_SIZE ? bytes : in.range, bytes), &va) != nullptr;
+    const char* where = in.buffer == g.sink.buffer ? "the sink" : imported ? "guest memory, imported, at guest" : "a copy (no guest address here)";
+    char range[24] = "whole", at[24] = "";
+    if (in.range != VK_WHOLE_SIZE) std::snprintf(range, sizeof(range), "%llu", static_cast<unsigned long long>(in.range));
+    if (imported) std::snprintf(at, sizeof(at), " 0x%llx", static_cast<unsigned long long>(va));
+    host_log("render: a uniform candidate without its uniform form: buffer %u (binding %u, max_dw %u) at 0x%llx + bias %u dwords = first "
+             "byte 0x%llx (%llu off the %llu-byte step), range %s, %llu bytes wanted, %llu to the range's end; %s%s",
+             i, meta.buffers[i].binding, meta.buffers[i].max_dw, static_cast<unsigned long long>(in.offset), bias_dw,
+             static_cast<unsigned long long>(first), static_cast<unsigned long long>(first & (g.ubo_align - 1)),
+             static_cast<unsigned long long>(g.ubo_align), range, static_cast<unsigned long long>(bytes),
+             static_cast<unsigned long long>(end > first ? end - first : 0), where, at);
+}
 void resolve_uniform_forms(const gcn::TranslateResult& meta, const gcn::StageParams& params, const VkDescriptorBufferInfo* infos,
                            std::uint32_t uniform, VkDescriptorBufferInfo* uniform_infos, std::uint32_t* uniform_ok) {
     const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>(meta.buffers.size(), gcn::kMaxBuffers));  // the params' arrays
@@ -19483,7 +19503,10 @@ void resolve_uniform_forms(const gcn::TranslateResult& meta, const gcn::StagePar
         const VkDeviceSize first = in.offset + VkDeviceSize{params.cb_bias_dw[i]} * 4;
         const VkDeviceSize bytes = VkDeviceSize{meta.buffers[i].max_dw} * 4;
         const VkDeviceSize end = in.range == VK_WHOLE_SIZE ? first + bytes : in.offset + in.range;
-        if ((first & (g.ubo_align - 1)) || bytes > g.ubo_max_range || first + bytes > end) continue;
+        if ((first & (g.ubo_align - 1)) || bytes > g.ubo_max_range || first + bytes > end) {
+            note_uniform_misfit_binding(meta, i, in, params.cb_bias_dw[i], first, bytes, end);
+            continue;
+        }
         uniform_infos[i] = {in.buffer, first, bytes};
         *uniform_ok |= 1u << i;
     }
