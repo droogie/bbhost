@@ -1199,7 +1199,9 @@ bool create_buffer_in_type(DevBuffer& b, std::uint64_t size, std::uint32_t type)
 bool rings_in_vram();
 // The rings the CPU writes and the shaders read, staged (host/staged_rings.h): each ring device-local memory nobody
 // maps, written by the CPU in a host-memory copy at the same offsets, the ranges a recording wrote copied across at its
-// submission before its draws. On a discrete GPU unless BBHOST_RINGS_STAGED=0 or BBHOST_RINGS_IN_VRAM is given.
+// submission before its draws. On a discrete GPU with a transfer queue for the copies (BBHOST_RINGS_STAGED=graphics:
+// without one too) unless BBHOST_RINGS_STAGED=0 or BBHOST_RINGS_IN_VRAM is given; where the rings go is settled once
+// the device is made (staged_rings_queue_made).
 bool rings_staged();
 staged_rings::Placement rings_placement();
 enum StagedRingId : int { kStagedParams, kStagedCb, kStagedSnap, kStagedMw, kStagedRings };
@@ -1225,8 +1227,9 @@ void staged_note_arena_read(std::uint64_t bytes);
 // ring timeline's value the submission's work waits for (0 and null: no copies).
 VkCommandBuffer staged_rings_submit_locked(VkCommandBuffer* xfer = nullptr, std::uint64_t* wait = nullptr);
 // The staged rings' copies on a transfer-only queue (where the device has one and timeline semaphores, unless
-// BBHOST_RINGS_STAGED=graphics): each submission's copies go to that queue just before it, signalling ring_timeline()
-// with the value its work waits for, so they run beside the graphics queue's work instead of in its way.
+// BBHOST_RINGS_STAGED=graphics; without them the rings are not staged): each submission's copies go to that queue just
+// before it, signalling ring_timeline() with the value its work waits for, so they run beside the graphics queue's work
+// instead of in its way. rings_xfer_wanted: what the device is made for, before it is.
 bool rings_xfer_wanted();
 bool rings_xfer();
 VkSemaphore ring_timeline();

@@ -3237,12 +3237,15 @@ bool create_buffer_in_type(DevBuffer& b, std::uint64_t size, std::uint32_t type)
 // buffers bound in an RTX 5090's log), the params ring, the rewritten vertex
 // data's ring and the middleware's geometry copies, with the copy-back
 // captures beside them - decided once for the device (host/staged_rings.h).
-// On a discrete GPU they are staged: in video memory nobody maps, the ranges
-// a recording wrote copied across from host memory before its draws - on a
-// transfer queue of their own where the device has one (rings_xfer), else
-// ahead of the submission's work on the graphics queue - so no shader reads
-// memory the CPU maps (staged_rings_submit_locked); the captures, only ever a
-// copy's source, in host memory.
+// On a discrete GPU with a transfer queue they are staged: in video memory
+// nobody maps, the ranges a recording wrote copied across from host memory
+// before its draws on that queue (rings_xfer), so no shader reads memory the
+// CPU maps (staged_rings_submit_locked); the captures, only ever a copy's
+// source, in host memory. A card without the queue (or timeline semaphores)
+// keeps v0.2.40's placement below: staged copies on the graphics queue cost a
+// few percent of the frame rate where the GPU sets the pace, and the losses
+// were only ever seen on NVIDIA cards under Windows, which have the queue
+// (BBHOST_RINGS_STAGED=graphics stages them on the graphics queue anyway).
 // Until v0.2.41 they went in video memory the CPU writes (the BAR) while the
 // heap's budget had room. In November an RTX 3070 Ti Laptop GPU under Windows
 // (resizable BAR; two drivers) lost the device in loading screens with them
@@ -3263,39 +3266,26 @@ bool create_buffer_in_type(DevBuffer& b, std::uint64_t size, std::uint32_t type)
 // BBHOST_RINGS_IN_VRAM=1: there whatever the budget says (a measurement); =0:
 // host memory everywhere. An integrated GPU keeps its placement (its video
 // memory is the system's).
+namespace {
+// What the device's kind and the switches ask for (staged_rings::decide) - what the device is made for: the transfer
+// queue goes into it when the rings are to be staged on one - and, once it is made, where the rings go
+// (staged_rings_queue_made: staged_rings::settle). Nothing places a ring before then.
+staged_rings::Placement rings_wanted() {
+    static const staged_rings::Placement wanted =
+        staged_rings::decide(g.integrated, std::getenv("BBHOST_RINGS_STAGED"), std::getenv("BBHOST_RINGS_IN_VRAM"));
+    return wanted;
+}
+std::atomic<bool> g_rings_settled{false};
+std::atomic<int> g_rings_final{0};
+}  // namespace
 staged_rings::Placement rings_placement() {
-    static const staged_rings::Placement placement = [] {
-        using staged_rings::Placement;
-        const Placement p = staged_rings::decide(g.integrated, std::getenv("BBHOST_RINGS_STAGED"), std::getenv("BBHOST_RINGS_IN_VRAM"));
-        switch (p) {
-        case Placement::kStaged:
-        case Placement::kStagedCompare:
-            host_log("gpu: the rings the CPU writes - the params, the constant-buffer copies, the rewritten vertex data, the "
-                     "middleware's geometry - staged: each in video memory the CPU does not map, the ranges a recording wrote copied "
-                     "across from host memory before its draws; no shader reads memory the CPU maps%s "
-                     "(BBHOST_RINGS_STAGED=0: in video memory the CPU writes, as until v0.2.41; BBHOST_RINGS_IN_VRAM=0: in host memory)",
-                     p == Placement::kStagedCompare ? "; one copied span in 64 read back and compared (BBHOST_RINGS_STAGED=compare)" : "");
-            break;
-        case Placement::kVramByBudget:
-            host_log("gpu: the rings the CPU writes in video memory the CPU writes, each while the heap's budget leaves room for it, as "
-                     "until v0.2.41 (BBHOST_RINGS_STAGED=0)");
-            break;
-        case Placement::kVramForced:
-            host_log("gpu: the rings the CPU writes in video memory the CPU writes, the heap's budget not asked (BBHOST_RINGS_IN_VRAM=1)");
-            break;
-        case Placement::kHost:
-            host_log("gpu: the rings the CPU writes in host memory (BBHOST_RINGS_IN_VRAM=0): every shader's constant reads cross the "
-                     "bus - a few percent of the frame rate where the GPU sets the pace");
-            break;
-        case Placement::kDirect:
-            break;
-        }
-        return p;
-    }();
-    return placement;
+    if (g_rings_settled.load(std::memory_order_acquire))
+        return static_cast<staged_rings::Placement>(g_rings_final.load(std::memory_order_relaxed));
+    return rings_wanted();
 }
 bool rings_staged() { return staged_rings::staged(rings_placement()); }
-void staged_rings_queue_made(bool asked);  // (below: the transfer queue and the ring timeline, once the device is made)
+// (below: the transfer queue and the ring timeline once the device is made, and with them where the rings go)
+void staged_rings_queue_made(bool asked);
 bool rings_in_vram() { return staged_rings::offered_to_bar(rings_placement()); }
 
 namespace {
@@ -3626,44 +3616,78 @@ VkCommandBuffer ring_cmd_begin_locked() {
 }  // namespace
 
 bool rings_xfer_wanted() {
-    static const bool wanted = rings_staged() && staged_rings::on_queue(std::getenv("BBHOST_RINGS_STAGED"));
+    static const bool wanted = staged_rings::staged(rings_wanted()) && staged_rings::on_queue(std::getenv("BBHOST_RINGS_STAGED"));
     return wanted;
 }
 bool rings_xfer() { return g_rs_xfer; }
 VkSemaphore ring_timeline() { return g_ring_tl; }
 
 // Once the device is made: the transfer queue asked for (`asked`: a transfer-only family's queue went into the device),
-// the ring timeline (with the device's timeline semaphores) and the queue's command pool - all of them, or the copies stay
-// on the graphics queue.
+// the ring timeline (with the device's timeline semaphores) and the queue's command pool - all of them, or the rings keep
+// v0.2.40's placement (staged_rings::settle) - and with them where the rings go, logged.
 void staged_rings_queue_made(bool asked) {
-    if (!rings_xfer_wanted()) return;
+    using staged_rings::Placement;
     const char* why = nullptr;
-    if (!asked || g.xfer_family == UINT32_MAX) why = "the device has no transfer-only queue family";
-    else if (!g.timeline) why = "no timeline semaphores (or BBHOST_TIMELINE=0)";
-    if (!why) {
-        vkGetDeviceQueue(g.device, g.xfer_family, 0, &g.xfer_queue);
-        VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
-        st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-        st.initialValue = 0;
-        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        sci.pNext = &st;
-        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        pci.queueFamilyIndex = g.xfer_family;
-        if (!g.xfer_queue) why = "its queue was not made";
-        else if (vkCreateSemaphore(g.device, &sci, nullptr, &g_ring_tl) != VK_SUCCESS) why = "the ring timeline could not be made";
-        else if (vkCreateCommandPool(g.device, &pci, nullptr, &g_xfer_pool) != VK_SUCCESS) why = "its command pool could not be made";
+    if (rings_xfer_wanted()) {
+        if (!asked || g.xfer_family == UINT32_MAX) why = "the device has no transfer-only queue family";
+        else if (!g.timeline) why = "no timeline semaphores (or BBHOST_TIMELINE=0)";
+        if (!why) {
+            vkGetDeviceQueue(g.device, g.xfer_family, 0, &g.xfer_queue);
+            VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+            st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            st.initialValue = 0;
+            VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+            sci.pNext = &st;
+            VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+            pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            pci.queueFamilyIndex = g.xfer_family;
+            if (!g.xfer_queue) why = "its queue was not made";
+            else if (vkCreateSemaphore(g.device, &sci, nullptr, &g_ring_tl) != VK_SUCCESS) why = "the ring timeline could not be made";
+            else if (vkCreateCommandPool(g.device, &pci, nullptr, &g_xfer_pool) != VK_SUCCESS) why = "its command pool could not be made";
+        }
+        if (!why) g_rs_xfer = true;
     }
-    if (why) {
-        host_log("gpu: the staged rings' copies on the graphics queue, ahead of each submission's work with a barrier after them "
-                 "(a queue of their own needs what this device lacks: %s)", why);
-        return;
+    const Placement wanted = rings_wanted();
+    const Placement p = staged_rings::settle(wanted, std::getenv("BBHOST_RINGS_STAGED"), g_rs_xfer);
+    g_rings_final.store(static_cast<int>(p), std::memory_order_relaxed);
+    g_rings_settled.store(true, std::memory_order_release);
+    switch (p) {
+    case Placement::kStaged:
+    case Placement::kStagedCompare:
+        host_log("gpu: the rings the CPU writes - the params, the constant-buffer copies, the rewritten vertex data, the "
+                 "middleware's geometry - staged: each in video memory the CPU does not map, the ranges a recording wrote copied "
+                 "across from host memory before its draws; no shader reads memory the CPU maps%s "
+                 "(BBHOST_RINGS_STAGED=0: in video memory the CPU writes, as until v0.2.41; BBHOST_RINGS_IN_VRAM=0: in host memory)",
+                 p == Placement::kStagedCompare ? "; one copied span in 64 read back and compared (BBHOST_RINGS_STAGED=compare)" : "");
+        if (g_rs_xfer)
+            host_log("gpu: the staged rings' copies on a queue of their own: transfer family %u's, each submission's copies going in "
+                     "just before it and its work waiting for them on a timeline - they run beside the graphics queue's work "
+                     "(BBHOST_RINGS_STAGED=graphics: on the graphics queue)",
+                     g.xfer_family);
+        else
+            host_log("gpu: the staged rings' copies on the graphics queue, ahead of each submission's work with a barrier after them "
+                     "(BBHOST_RINGS_STAGED=graphics) - a few percent of the frame rate where the GPU sets the pace");
+        break;
+    case Placement::kVramByBudget:
+        if (staged_rings::staged(wanted))
+            host_log("gpu: no transfer queue: rings placed as before - the rings the CPU writes in video memory the CPU writes, each "
+                     "while the heap's budget leaves room for it, as until v0.2.41 (%s; staged, their copies would go on the graphics "
+                     "queue at a few percent of the frame rate where the GPU sets the pace: BBHOST_RINGS_STAGED=graphics does so)",
+                     why ? why : "no queue for the copies");
+        else
+            host_log("gpu: the rings the CPU writes in video memory the CPU writes, each while the heap's budget leaves room for it, "
+                     "as until v0.2.41 (BBHOST_RINGS_STAGED=0)");
+        break;
+    case Placement::kVramForced:
+        host_log("gpu: the rings the CPU writes in video memory the CPU writes, the heap's budget not asked (BBHOST_RINGS_IN_VRAM=1)");
+        break;
+    case Placement::kHost:
+        host_log("gpu: the rings the CPU writes in host memory (BBHOST_RINGS_IN_VRAM=0): every shader's constant reads cross the "
+                 "bus - a few percent of the frame rate where the GPU sets the pace");
+        break;
+    case Placement::kDirect:
+        break;
     }
-    g_rs_xfer = true;
-    host_log("gpu: the staged rings' copies on a queue of their own: transfer family %u's, each submission's copies going in just before "
-             "it and its work waiting for them on a timeline - they run beside the graphics queue's work (BBHOST_RINGS_STAGED=graphics: "
-             "on the graphics queue)",
-             g.xfer_family);
 }
 
 bool rings_xfer_submit(const VkCommandBuffer* cmds, std::uint32_t n, std::uint64_t value) {

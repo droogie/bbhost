@@ -12,13 +12,15 @@
 // Checked: every byte a draw reads holds what the CPU wrote for it; a copy
 // writes no byte of a piece twice in one lap (a reader may still be on it);
 // a submission's copies never overlap one another; a recording's bump pieces
-// go across as one copy a lap; the placement by device and switch.
+// go across as one copy a lap; the placement by device and switch, and once
+// the device is made by whether the copies got their transfer queue.
 //
 // The mistakes, each caught: a join across a gap that can hold another
 // piece; spans apart by padding not joined; overlapping spans not made one;
 // spans kept past their submission; a segment's mark kept into a new
 // lap; a mark read as 0; a mark not moved; a span past a mark joined to the
-// one below it across a gap.
+// one below it across a gap; the rings staged on a card without a transfer
+// queue; such a card's rings put in host memory, not v0.2.40's placement.
 #define STAGED_RINGS_MUTANTS
 #include "host/staged_rings.h"
 
@@ -144,6 +146,30 @@ void placement_cases() {
     check(staged_rings::offered_to_bar(Placement::kVramByBudget) && !staged_rings::offered_to_bar(Placement::kStaged) &&
               !staged_rings::offered_to_bar(Placement::kHost),
           "offered_to_bar()");
+
+    // Once the device is made: staged only with the copies' own queue, unless the graphics queue's was asked for.
+    using staged_rings::settle;
+    const auto final_of = [](bool integrated, const char* staged_env, const char* in_vram_env, bool own_queue) {
+        return settle(decide(integrated, staged_env, in_vram_env), staged_env, own_queue);
+    };
+    check(final_of(false, nullptr, nullptr, true) == Placement::kStaged, "a card with a transfer queue: staged");
+    check(final_of(false, nullptr, nullptr, false) == Placement::kVramByBudget, "a card without one: v0.2.40's placement");
+    check(staged_rings::offered_to_bar(final_of(false, nullptr, nullptr, false)), "without one: offered to video memory the CPU writes");
+    check(final_of(false, "compare", nullptr, true) == Placement::kStagedCompare, "=compare with the queue");
+    check(final_of(false, "compare", nullptr, false) == Placement::kVramByBudget, "=compare without it: placed as before");
+    check(final_of(false, "queue", nullptr, false) == Placement::kVramByBudget, "=queue without it: placed as before");
+    check(final_of(false, "queue-compare", nullptr, false) == Placement::kVramByBudget, "=queue-compare without it: placed as before");
+    check(final_of(false, "graphics", nullptr, false) == Placement::kStaged, "=graphics: staged without the queue");
+    check(final_of(false, "graphics-compare", nullptr, false) == Placement::kStagedCompare, "=graphics-compare: staged and compared");
+    check(final_of(false, "graphics", nullptr, true) == Placement::kStaged, "=graphics on a card with the queue: staged");
+    check(final_of(false, "0", nullptr, true) == Placement::kVramByBudget && final_of(false, "0", nullptr, false) == Placement::kVramByBudget,
+          "=0: v0.2.40's either way");
+    check(final_of(true, nullptr, nullptr, false) == Placement::kDirect && final_of(true, nullptr, nullptr, true) == Placement::kDirect,
+          "an integrated GPU: direct either way");
+    check(final_of(true, "graphics", nullptr, false) == Placement::kDirect, "an integrated GPU: =graphics changes nothing");
+    check(final_of(false, nullptr, "0", false) == Placement::kHost && final_of(false, "graphics", "0", true) == Placement::kHost,
+          "BBHOST_RINGS_IN_VRAM=0: host memory either way");
+    check(final_of(false, nullptr, "1", false) == Placement::kVramForced, "BBHOST_RINGS_IN_VRAM=1: forced either way");
 }
 
 // ---- The GPU model -----------------------------------------------------------
@@ -468,7 +494,7 @@ void cases() {
 int main() {
     cases();
     int failed = g_failed;
-    static const char* const kMistakes[8] = {
+    static const char* const kMistakes[10] = {
         "spans joined across a gap that can hold another recording's piece",
         "spans apart by padding only not joined at the submission",
         "overlapping spans not made one at the submission",
@@ -477,8 +503,10 @@ int main() {
         "a pool segment's mark read as 0",
         "a pool segment's mark not moved",
         "a span past a mark joined to the span below it across a gap",
+        "the rings staged on a card without a transfer queue",
+        "a card without a transfer queue given host memory, not v0.2.40's placement",
     };
-    for (int m = 1; m <= 8; ++m) {
+    for (int m = 1; m <= 10; ++m) {
         g_failed = 0;
         g_staged_rings_mutant = m;
         cases();
