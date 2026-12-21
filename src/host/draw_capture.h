@@ -46,6 +46,10 @@ struct CaptureStage {
     gcn::StageParams params{};                             // as written to the params ring
     const StageImages* images = nullptr;                   // what bind_stage_images wrote
     std::vector<VkDescriptorBufferInfo> buffers;           // parallel to meta->buffers
+    // The bound variant's pushed set the uniform layout's (gcn::cb_binding_in_layout), and its buffers read as
+    // uniform buffers there (by buffer): each is captured with the binding it took and its kind.
+    bool uniform_layout = false;
+    std::uint32_t cb_uniform = 0;
 };
 
 // A draw's Vulkan vertex input (BBHOST_VERTEX_INPUT): the elements its vertex

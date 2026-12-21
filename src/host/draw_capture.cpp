@@ -741,6 +741,13 @@ CapturePtr capture_begin_locked(CaptureDraw&& in) {
             if (b.written) bj.set("written", true);  // the shaders store to it: drawreplay compares it after the draw
             bj.set("bias_dw", cs.params.cb_bias_dw[i]);
             bj.set("bytes", info.range);
+            if (cs.uniform_layout) {
+                // The binding the bound variant's module declares it at, and whether as a uniform buffer: its stage's
+                // max_dw dwords from the binding's first byte (bias_dw in), each checked against cb_stride's range.
+                const gcn::Stage stage = st == 0 ? gcn::Stage::Vertex : gcn::Stage::Pixel;
+                bj.set("layout_binding", gcn::cb_binding_in_layout(meta.buffers, cs.cb_uniform, i, stage));
+                if ((cs.cb_uniform >> i) & 1) bj.set("uniform", true);
+            }
             if (info.buffer == g.sink.buffer) {
                 // A null table: the page table's sink page, never written.
                 bj.set("kind", "sink");
@@ -770,6 +777,7 @@ CapturePtr capture_begin_locked(CaptureDraw&& in) {
             bufj.push(bj);
         }
         sj.set("buffers", bufj);
+        if (cs.uniform_layout) sj.set("uniform_layout", true);
         program_ranges(cs.gcn_words, user, ranges);
         if (st == 0) program_ranges(d.fetch_words, user, ranges);
         stages.push(sj);

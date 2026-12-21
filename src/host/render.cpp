@@ -28278,13 +28278,23 @@ static bool draw_impl(const GpuDraw& d) {
     // BBHOST_CAPTURE_DRAW (draw_capture.h): run everything recorded so far
     // before this draw's sets exist, so memory and images hold its inputs.
     const GfxPipeline* const capture_lean = lean_of(pl);
+    // (test) BBHOST_CAPTURE_PAST_RANGE=1: a matching draw is a candidate only after one of its pipeline's draws read
+    // constant dwords past a V#'s range (armed below): a candidate settles the GPU, which every draw of a hot pipeline
+    // must not.
+    static const bool capture_past_range = [] {
+        const char* e = std::getenv("BBHOST_CAPTURE_PAST_RANGE");
+        return e && e[0] == '1';
+    }();
+    static std::atomic<bool> capture_armed{false};
     std::string capture_variant;  // BBHOST_CAPTURE_ONCE=1: a tessellated draw's LS and hull
     if (t_tess && capture_draw_configured()) {
         if (const CachedProgram* p = program_at(t_tess->ls_va)) capture_variant += " LS " + p->name;
         if (const CachedProgram* p = program_at(t_tess->hs_va)) capture_variant += " hull " + p->name;
     }
-    const bool capture =
-        capture_candidate(pl.name, d.index_count, hle_video_flip_count(), capture_lean && !capture_lean->failed, d.indirect_va, capture_variant);
+    const bool capture = (!capture_past_range || capture_armed.load(std::memory_order_relaxed)) &&
+                         capture_candidate(pl.name, d.index_count, hle_video_flip_count(), capture_lean && !capture_lean->failed, d.indirect_va,
+                                           capture_variant);
+    if (capture && capture_past_range) capture_armed.store(false, std::memory_order_relaxed);
     if (capture) capture_settle_locked();
     // Lavapipe only (host/lvp_split.h): after a depth-only pipeline, a draw
     // whose colour slots differ where lavapipe would draw them all with slot
@@ -30015,7 +30025,26 @@ static bool draw_impl(const GpuDraw& d) {
     }
     if (d.gx_token && !part) ++bind_pl->token_draws;
     CapturePtr capture_session;
-    if (capture) {
+    // (test) BBHOST_CAPTURE_PAST_RANGE=1: of the matching draws, only one whose uniform buffers' constant offsets pass a
+    // V#'s range (what reads 0 there), for drawreplay's storage-against-uniform compare; such a draw that was no
+    // candidate arms the next of its pipeline (above).
+    bool past = false;
+    if (capture_past_range) {
+        static const std::string want = [] {
+            const char* e = std::getenv("BBHOST_CAPTURE_DRAW");
+            return std::string(e ? e : "");
+        }();
+        if (!want.empty() && pl.name.compare(0, want.size(), want) == 0) {
+            for (int st = 0; st < 2 && !past; ++st) {
+                const gcn::TranslateResult& meta = st == 0 ? pl.vs.meta() : pl.ps.meta();
+                for (std::size_t i = 0; i < meta.buffers.size() && i < 32 && !past; ++i)
+                    if (((bind_pl->cb_uniform[st] >> i) & 1) && stage_params[st].cb_stride[i] < meta.buffers[i].max_dw) past = true;
+            }
+            if (past && !capture) capture_armed.store(true, std::memory_order_relaxed);
+        }
+    }
+    const bool capture_this = capture && (!capture_past_range || past);
+    if (capture_this) {
         CaptureDraw cd;
         cd.pipeline = pl.name;
         cd.lean = bind_pl != &pl;
@@ -30034,6 +30063,8 @@ static bool draw_impl(const GpuDraw& d) {
             cs.images = &stage_images[st];
             const auto first = buffer_infos.begin() + static_cast<std::ptrdiff_t>(stage_first_buffer[st]);
             cs.buffers.assign(first, first + static_cast<std::ptrdiff_t>(cs.meta->buffers.size()));
+            cs.uniform_layout = bind_pl->uniform_layout;
+            cs.cb_uniform = bind_pl->cb_uniform[st];
         }
         cd.gs_spirv = bind_pl->gs.module ? &bind_pl->gs.meta().spirv : nullptr;
         cd.fetch_words = fetch_words.empty() ? nullptr : &fetch_words;
