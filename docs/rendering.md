@@ -519,7 +519,26 @@ both and counts any answer that differs in the exit report). With window imports
 copied through upload staging, as copy versions' bytes are, rather than read
 through an import. The exit report lists what still reads or writes guest
 memory in place, by the path that asked.
-Textures are detiled on the GPU. A texture's image, a render target's and a
+Textures are detiled on the CPU as they are made: the texture prep threads put
+each one's tiled texels in order straight into upload staging - for most
+textures a fixed reorder of 8- or 16-byte compressed blocks inside 8x8 tiles
+(`host/detile.h`) - and the image is copied from there. A texture made at its
+resource's creation has that copy recorded once its detile is done, so
+nothing waits for it, and no texture needs untile scratch in video memory or
+an import of its memory to be read through (`BBHOST_TEX_DETILE`: `gpu`
+untiles each upload on the GPU through untile scratch, as up to v0.2.40;
+`compare` has the GPU untile the same bytes beside the CPU's and compares the
+two once the submission has run). A texture made without data is not uploaded from the memory under it,
+which holds nothing of its own - often an older target's pixels: its image is
+cleared to zero, or takes a target drawn there at its size and format
+(`BBHOST_TEX_NODATA=upload` reads the memory as before, `census` counts what
+not reading it would change). A texture known by its GX resource is not
+hashed: only GX's calls change it (`BBHOST_TEX_IDENTITY_HASH=1` hashes it, with
+the check one refresh in 64 makes that its memory has not changed otherwise).
+The textures the game loads keep the name of their entry in the texture pack
+and the pack's, which F12's texture list shows; `BBHOST_TEX_DUMP=<folder>`
+writes each as a DDS file there as it is detiled, by those names.
+A texture's image, a render target's and a
 copy's belong to the GX resource they were made for, by that resource's
 generation: GX's own calls change them - the resource's creation, upload and
 copy tokens, the shaders that write it - and they are retired when the
