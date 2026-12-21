@@ -822,6 +822,7 @@ const int g_vertex_input = [] {
     return e[0] == '1' ? 1 : e[0] == '2' ? 2 : 0;
 }();
 std::atomic<std::uint64_t> g_vertex_input_draws{0}, g_vertex_input_kept{0}, g_vertex_tables_read{0};
+std::atomic<std::uint64_t> g_vertex_version_records{0};  // records a copy version held, bound there (not the mirrors' stale page)
 std::atomic<std::uint64_t> g_vertex_tables_with_input{0};  // vertex-input draws whose vertex shader still reads the table
 std::atomic<std::uint64_t> g_vertex_staged_records{0};  // plan_vertex_input: records copied into device memory for their draw
 // plan_vertex_input: records in host memory whose extent stopped at the end of
@@ -17002,12 +17003,13 @@ void render_report() {
                  "records the game rewrites, copied as their draw recorded %llu; records whose V# runs past their GX buffer, stopped at "
                  "its end %llu (mirrored then %llu)%s; records running on into a twin or a constant buffer's home whose bytes may "
                  "differ from its memory's, read up to the draw's last vertex %llu; reads across a home holding its memory's bytes, "
-                 "the home kept %llu",
+                 "the home kept %llu; records a copy version held, bound there %llu",
                  static_cast<unsigned long long>(g_vertex_staged_records.load()),
                  static_cast<unsigned long long>(g_vertex_snapshot_records.load()),
                  static_cast<unsigned long long>(g_vertex_records_clamped.load()),
                  static_cast<unsigned long long>(g_vertex_clamped_mirrored.load()), g_vertex_clamp ? "" : " (BBHOST_VERTEX_CLAMP=0)",
-                 static_cast<unsigned long long>(g_vertex_records_cut.load()), static_cast<unsigned long long>(g_reads_across_kept.load()));
+                 static_cast<unsigned long long>(g_vertex_records_cut.load()), static_cast<unsigned long long>(g_reads_across_kept.load()),
+                 static_cast<unsigned long long>(g_vertex_version_records.load()));
         if (g_homes_clear_same.load() || g_homes_clear_diff.load())
             host_log("render: homes compare: elements of a draw's records whose extent met no home, looked up anyway: %llu met none, %llu met one",
                      static_cast<unsigned long long>(g_homes_clear_same.load()), static_cast<unsigned long long>(g_homes_clear_diff.load()));
@@ -19673,14 +19675,19 @@ void recorded_compare_log_locked(const char* what, int cls, bool index, std::uin
     std::vector<std::uint8_t> probe(bytes, 0);
     bool unmodelled = false;
     const bool modelled = cls == vtx_recorded::kClassDynamic && copyback_model_locked(va, bytes, probe.data(), &unmodelled);
+    // A copy version holding the whole range: whether this side's bytes are that version's (the old path's own copy of the
+    // copy-back) - then the old path bound something other than its version.
+    const auto* version = static_cast<const std::uint8_t*>(copy_version_bytes_locked(va, bytes));
+    const int same_as_version = !version || !a ? -1 : std::memcmp(a, version, bytes) == 0 ? 1 : 0;
     host_log("vertex data as recorded: compare: %s %s %s at 0x%llx, %llu bytes (the old path's: %s), first differing byte +%llu, %llu differ; "
              "the model covers it %d (a copy-back left to the GPU over it %d), a copy version over it %d, GPU writes over it need %llu "
-             "(%llu run), the mirrors' page class %d%s%s",
+             "(%llu run), the mirrors' page class %d, this side's bytes those of a copy version holding the whole range %d%s%s",
              what, cls == vtx_recorded::kClassHeap ? "an upload-heap" : "a dynamic buffer's", index ? "index range" : "vertex record",
              static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes), vertex_served_name(served),
              static_cast<unsigned long long>(at), static_cast<unsigned long long>(differ), modelled ? 1 : 0, unmodelled ? 1 : 0,
              copy_versions_overlap_locked(va, va + bytes) ? 1 : 0, static_cast<unsigned long long>(gpu_writes_need_locked(va, bytes)),
-             static_cast<unsigned long long>(g.completed_submits), shadow_place_class_locked(va, bytes), t_draw_pipeline ? "; pipeline " : "",
+             static_cast<unsigned long long>(g.completed_submits), shadow_place_class_locked(va, bytes), same_as_version,
+             t_draw_pipeline ? "; pipeline " : "",
              t_draw_pipeline ? t_draw_pipeline : "");
 }
 // The compares whose submission has run, against guest memory now.
@@ -21785,6 +21792,13 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
             } else if (windowed) {
                 bump(g_vertex_window_records);
                 ns.served = kServedWindow;
+            } else if (version == kCopyVersionInside) {
+                // A copy version holds the element - a copy-back's bytes, not in guest memory until the version is put in
+                // place: its location is the binding. (The mirrors' page or a staging copy of guest memory would hold the
+                // buffer's bytes from before the copy-back: what the draws between a copy-back and its version's flush
+                // were bound to, wherever the buffer's pages were mirrored or staged.)
+                ns.served = kServedVersion;
+                bump(g_vertex_version_records);
             } else if (loc.offset >= fe.offset && loc.avail + fe.offset >= record_bytes) {
                 ns.whole = {loc.buffer, loc.offset - fe.offset, record_bytes};
                 // Placed in place when this draw asked the mirrors about the
