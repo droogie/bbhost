@@ -512,6 +512,9 @@ struct GfxPipeline {
     // the draw binds its records' strides (vkCmdBindVertexBuffers2), and its content key leaves them out, so one
     // pipeline - a prebuilt one too - serves meshes of any stride.
     bool dynamic_stride = false;
+    // BBHOST_HULL_PREBUILD_CHECK=1 (checks): its whole pipeline's create info, part by part (gfx_create_parts), as
+    // made for the driver - the hull prebuild's against the in-order build of the draw that would have taken it.
+    std::uint64_t create_parts[13] = {};
     // What of its pixel shader's outputs a coarse shading rate needs the driver's leave for (ps_coarse_outputs,
     // read once): kPsDepthStencil, kPsSampleMask; -1 not read yet. Such a draw keeps a 1x1 shading rate unless the
     // driver takes a coarser one with them (g.vrs_depth_writes, g.vrs_sample_mask).
@@ -12387,6 +12390,110 @@ bool hlsl_test_refused(const GfxPipeline& pl) {
 void recipe_shadow_note(const GfxPipeline& pl, const DrawState& s, const GfxFixedState& f, const VertexInputPlan* vi, bool linked);
 // A native hull pipeline's first draw under the hull prebuild: whether it took the prebuild's pipeline (logged, counted).
 void hull_prebuild_note_draw(const GfxPipeline& pl, std::uint64_t key, bool taken);
+// BBHOST_HULL_PREBUILD_CHECK=1 (checks, with BBHOST_HULL_PREBUILD=1): a native hull pipeline's first draw that would take
+// the hull prebuild's pipeline builds its own in order instead, and the two create infos are compared part by part -
+// every field the driver reads, the stages' modules by handle (the stage cache's: the same translation is the same
+// module), their entry names and specialization data, and the strides left out where they are dynamic.
+const bool g_hull_prebuild_check = [] {
+    const char* e = std::getenv("BBHOST_HULL_PREBUILD_CHECK");
+    return e && e[0] == '1';
+}();
+const char* const kCreatePartNames[13] = {"flags", "stages", "vertex input", "input assembly", "tessellation", "viewport", "rasterization",
+                                          "multisample", "depth/stencil", "blend", "dynamic states", "rendering formats", "layout"};
+void gfx_create_parts(const VkGraphicsPipelineCreateInfo& c, bool dynamic_stride, std::uint64_t out[13]) {
+    const auto h = [](const void* p, std::size_t n, std::uint64_t seed) { return p && n ? fnv1a(p, n, seed) : seed ^ 0x9e3779b97f4a7c15ull; };
+    const auto chain = [&](const void* next, std::uint64_t v) {  // the pNext structures' types, and the fields of the ones made here
+        for (const auto* b = static_cast<const VkBaseInStructure*>(next); b; b = b->pNext) {
+            v = h(&b->sType, sizeof(b->sType), v);
+            if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO) {
+                v = h(&reinterpret_cast<const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo*>(b)->requiredSubgroupSize, 4, v);
+            } else if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT) {
+                v = h(&reinterpret_cast<const VkPipelineViewportDepthClipControlCreateInfoEXT*>(b)->negativeOneToOne, 4, v);
+            }
+        }
+        return v;
+    };
+    std::uint64_t v = 0;
+    out[0] = h(&c.flags, sizeof(c.flags), 1);
+    v = h(&c.stageCount, 4, 2);
+    for (std::uint32_t i = 0; i < c.stageCount; ++i) {
+        const VkPipelineShaderStageCreateInfo& st = c.pStages[i];
+        v = h(&st.stage, sizeof(st.stage), v);
+        v = h(&st.flags, sizeof(st.flags), v);
+        v = h(&st.module, sizeof(st.module), v);
+        v = h(st.pName, st.pName ? std::strlen(st.pName) : 0, v);
+        if (const VkSpecializationInfo* sp = st.pSpecializationInfo) {
+            v = h(sp->pMapEntries, sp->mapEntryCount * sizeof(VkSpecializationMapEntry), v);
+            v = h(sp->pData, sp->dataSize, v);
+        }
+        v = chain(st.pNext, v);
+    }
+    out[1] = v;
+    v = 3;
+    if (const VkPipelineVertexInputStateCreateInfo* vi = c.pVertexInputState) {
+        for (std::uint32_t i = 0; i < vi->vertexBindingDescriptionCount; ++i) {
+            VkVertexInputBindingDescription b = vi->pVertexBindingDescriptions[i];
+            if (dynamic_stride) b.stride = 0;  // the draw's (VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE)
+            v = h(&b, sizeof(b), v);
+        }
+        v = h(vi->pVertexAttributeDescriptions, vi->vertexAttributeDescriptionCount * sizeof(VkVertexInputAttributeDescription), v);
+        v = chain(vi->pNext, v);
+    }
+    out[2] = v;
+    out[3] = c.pInputAssemblyState ? h(&c.pInputAssemblyState->topology, 8, 4) : 4;
+    out[4] = c.pTessellationState ? h(&c.pTessellationState->patchControlPoints, 4, chain(c.pTessellationState->pNext, 5)) : 5;
+    out[5] = c.pViewportState ? chain(c.pViewportState->pNext, h(&c.pViewportState->viewportCount, 4, h(&c.pViewportState->scissorCount, 4, 6))) : 6;
+    if (const VkPipelineRasterizationStateCreateInfo* r = c.pRasterizationState) {
+        v = h(&r->depthClampEnable, sizeof(*r) - offsetof(VkPipelineRasterizationStateCreateInfo, depthClampEnable), 7);
+        out[6] = chain(r->pNext, v);
+    } else {
+        out[6] = 7;
+    }
+    if (const VkPipelineMultisampleStateCreateInfo* m = c.pMultisampleState) {
+        v = h(&m->rasterizationSamples, 4, 8);
+        v = h(&m->sampleShadingEnable, 4, v);
+        v = h(&m->minSampleShading, 4, v);
+        v = h(m->pSampleMask, m->pSampleMask ? 4 : 0, v);
+        v = h(&m->alphaToCoverageEnable, 8, v);
+        out[7] = chain(m->pNext, v);
+    } else {
+        out[7] = 8;
+    }
+    out[8] = c.pDepthStencilState ? h(&c.pDepthStencilState->depthTestEnable,
+                                       sizeof(VkPipelineDepthStencilStateCreateInfo) - offsetof(VkPipelineDepthStencilStateCreateInfo, depthTestEnable), 9)
+                                  : 9;
+    if (const VkPipelineColorBlendStateCreateInfo* b = c.pColorBlendState) {
+        v = h(&b->logicOpEnable, 8, 10);
+        v = h(b->pAttachments, b->attachmentCount * sizeof(VkPipelineColorBlendAttachmentState), v);
+        v = h(b->blendConstants, sizeof(b->blendConstants), v);
+        out[9] = chain(b->pNext, v);
+    } else {
+        out[9] = 10;
+    }
+    if (const VkPipelineDynamicStateCreateInfo* d = c.pDynamicState) {
+        std::vector<VkDynamicState> dyn(d->pDynamicStates, d->pDynamicStates + d->dynamicStateCount);
+        std::sort(dyn.begin(), dyn.end());
+        out[10] = h(dyn.data(), dyn.size() * sizeof(VkDynamicState), 11);
+    } else {
+        out[10] = 11;
+    }
+    v = 12;
+    for (const auto* b = static_cast<const VkBaseInStructure*>(c.pNext); b; b = b->pNext) {
+        v = h(&b->sType, sizeof(b->sType), v);
+        if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+            const auto* ri = reinterpret_cast<const VkPipelineRenderingCreateInfo*>(b);
+            v = h(&ri->viewMask, 4, v);
+            v = h(ri->pColorAttachmentFormats, ri->colorAttachmentCount * sizeof(VkFormat), v);
+            v = h(&ri->depthAttachmentFormat, 4, v);
+            v = h(&ri->stencilAttachmentFormat, 4, v);
+        }
+    }
+    out[11] = v;
+    out[12] = h(&c.layout, sizeof(c.layout), 13);
+}
+// The hull prebuild's pipeline under `key`, for the check (null when the key is not one it built); the check's result.
+const GfxPipeline* hull_prebuilt_for_check(std::uint64_t key);
+void hull_prebuild_check_result(bool same);
 bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputPlan* vertex_input, std::size_t fetch_dwords) {
     const PipelineBuildScope build_scope(pl, "created");
     const RunOnlyCache run_only(pl.hlsl_salted);  // an edited shader's: its libraries and pipeline the run's own
@@ -12473,7 +12580,10 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
                                           : 0;
     t_replay_key = t_replaying ? content_key : 0;
     if (content_key && !t_replaying) recipe_shadow_note(pl, s, f, vertex_input, linked);  // BBHOST_LOG_TESS_CREATIONS=1 (checks)
-    if (content_key && !t_replaying && take_prebuilt(pl, content_key)) {
+    // BBHOST_HULL_PREBUILD_CHECK=1: built here instead, against the prebuild's.
+    const GfxPipeline* const check_pre =
+        g_hull_prebuild_check && content_key && !t_replaying && pl.tess_native ? hull_prebuilt_for_check(content_key) : nullptr;
+    if (content_key && !t_replaying && !check_pre && take_prebuilt(pl, content_key)) {
         if (pl.tess_native) hull_prebuild_note_draw(pl, content_key, true);
         t_library_owner = owner;
         g.gfx_pipelines.fetch_add(1);
@@ -12555,6 +12665,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     const auto t0 = std::chrono::steady_clock::now();
     // A whole pipeline, without libraries: the driver compiles every stage.
     const auto create_whole = [&] {
+        if (g_hull_prebuild_check && pl.tess_native) gfx_create_parts(gpci, pl.dynamic_stride, pl.create_parts);
         const auto w0 = std::chrono::steady_clock::now();
         const bool ok = vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &gpci, nullptr, &pl.pipeline) == VK_SUCCESS;
         note_pipeline_work(kWorkWhole, work_us_since(w0));
@@ -12571,6 +12682,18 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
         fragment_stage_unsized(stages.back());
         created = create_whole();
         fragment_stage_wave_refused(created);
+    }
+    if (check_pre && created) {
+        std::string d;
+        for (int k = 0; k < 13; ++k) {
+            if (pl.create_parts[k] != check_pre->create_parts[k]) d += std::string(d.empty() ? "" : ", ") + kCreatePartNames[k];
+        }
+        static std::atomic<int> logs{0};
+        if (logs.fetch_add(1, std::memory_order_relaxed) < 128) {
+            host_log("render: hull prebuild check: %s (key %016llx): the draw's create info against the prebuild's: %s", pl.name.c_str(),
+                     static_cast<unsigned long long>(content_key), d.empty() ? "the same in every part" : ("differs in " + d).c_str());
+        }
+        hull_prebuild_check_result(d.empty());
     }
     if (created && hlsl_test_refused(pl)) {
         vkDestroyPipeline(g.device, pl.pipeline, nullptr);
@@ -22586,6 +22709,7 @@ std::atomic<std::uint64_t> g_prebuild_n[8] = {};
 std::atomic<std::uint64_t> g_prebuild_us{0};
 // First draws of native hull pipelines: took the prebuild's, took the start's (the manifest), built in order.
 std::atomic<std::uint64_t> g_prebuild_draws[3] = {};
+std::atomic<std::uint64_t> g_prebuild_checks[2] = {};  // BBHOST_HULL_PREBUILD_CHECK=1: create infos the same, different
 std::shared_ptr<PipelineRecipe> sibling_for(const std::string& ps, std::string* say, bool pass_level) {
     std::lock_guard<std::mutex> lk(g_sibling_mu);
     if (const auto it = g_sibling_recipes.find(ps); it != g_sibling_recipes.end()) {
@@ -22628,10 +22752,14 @@ const bool g_prebuild_report_set = [] {
         auto n = [](const std::atomic<std::uint64_t>& a) { return static_cast<unsigned long long>(a.load()); };
         host_log("render: hull prebuild: %llu LS layouts queued; sets %llu built (%.1f s of worker time), %llu waiting for a sibling, %llu not "
                  "synthesized, %llu not laid out, %llu there already, %llu not listed, %llu failed; first draws of native hull pipelines: %llu "
-                 "took the prebuild's, %llu the start's, %llu built in order; %llu waited for one in flight (%.1f ms, %llu gave up after 3 s)",
+                 "took the prebuild's, %llu the start's, %llu built in order; %llu waited for one in flight (%.1f ms, %llu gave up after 3 s)%s",
                  n(g_prebuild_n[0]), n(g_prebuild_n[1]), g_prebuild_us.load() / 1e6, n(g_prebuild_n[2]), n(g_prebuild_n[3]), n(g_prebuild_n[4]),
                  n(g_prebuild_n[5]), n(g_prebuild_n[6]), n(g_prebuild_n[7]), n(g_prebuild_draws[0]), n(g_prebuild_draws[1]), n(g_prebuild_draws[2]),
-                 n(g_pmanifest.hull_waits), g_pmanifest.hull_wait_us.load() / 1e3, n(g_pmanifest.hull_wait_timeouts));
+                 n(g_pmanifest.hull_waits), g_pmanifest.hull_wait_us.load() / 1e3, n(g_pmanifest.hull_wait_timeouts),
+                 g_hull_prebuild_check ? ("; the check: " + std::to_string(g_prebuild_checks[0].load()) + " create infos the same as the in-order build's, " +
+                                          std::to_string(g_prebuild_checks[1].load()) + " different")
+                                             .c_str()
+                                       : "");
     };
     return true;
 }();
@@ -22753,6 +22881,16 @@ void hull_prebuild_job(Precompiler& w, const PrecompileJob& job) {
         }
     }
 }
+const GfxPipeline* hull_prebuilt_for_check(std::uint64_t key) {
+    std::unique_lock<std::mutex> lk(g_pmanifest.mu);
+    if (g_pmanifest.hull_inflight.count(key)) {  // as a draw would wait for it
+        g_pmanifest.hull_cv.wait_for(lk, std::chrono::seconds(3), [&] { return !g_pmanifest.hull_inflight.count(key); });
+    }
+    if (!g_pmanifest.hull_built.count(key)) return nullptr;
+    const auto it = g_pmanifest.built.find(key);
+    return it == g_pmanifest.built.end() || !it->second->pipeline ? nullptr : it->second;
+}
+void hull_prebuild_check_result(bool same) { g_prebuild_checks[same ? 0 : 1].fetch_add(1, std::memory_order_relaxed); }
 void hull_prebuild_note_draw(const GfxPipeline& pl, std::uint64_t key, bool taken) {
     if (!g_hull_prebuild) return;
     bool ours = false;
