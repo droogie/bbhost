@@ -19620,7 +19620,19 @@ int vertex_owner(const GxDrawObjects& o, std::uint32_t slot, std::uint64_t va, i
     if (t_mw_draw || !o.vtx_obj[slot]) return kOwnNone;
     if (o.vtx_renamed & bit) return recorded_in_heap(va, 1) ? kOwnHeap : kOwnStatic;
     if (o.vtx_dynamic & bit) return kOwnDynamic;
-    return o.vtx_handle[slot] && handle_result != gxvk::kFalls ? kOwnHandleFell : kOwnStatic;
+    if (o.vtx_handle[slot] && handle_result != gxvk::kFalls) return kOwnHandleFell;
+    // The first few of the rest named: what GX's registry says of their buffer (the census's "other GX buffers not kept").
+    static std::atomic<int> said{0};
+    if (said.load(std::memory_order_relaxed) < 8 && said.fetch_add(1, std::memory_order_relaxed) < 8) {
+        GxResourceInfo info;
+        const bool known = gx_resource_at(va, 1, &info);
+        host_log("vertex data as recorded: a record of another GX buffer not kept at 0x%llx (holder 0x%llx, handle %u, result %d): %s buffer "
+                 "0x%llx +%u, usage %u, bind 0x%x, initial data %d",
+                 static_cast<unsigned long long>(va), static_cast<unsigned long long>(o.vtx_obj[slot]), o.vtx_handle[slot], handle_result,
+                 known ? "in" : "in no", static_cast<unsigned long long>(known ? info.memory : 0), known ? info.bytes : 0u, known ? info.usage : 0u,
+                 known ? info.bind : 0u, known && info.initial_data ? 1 : 0);
+    }
+    return kOwnStatic;
 }
 
 // BBHOST_VERTEX_RECORDED=compare: each record or index range the switch would copy, its bytes as the switch would have
