@@ -876,6 +876,11 @@ std::uint64_t precompile_load_seq();  // loading screens so far
 void precompile_own_work(std::size_t& pending, std::size_t& queued, std::size_t& boot);
 // The start's compiles were cold (precompile_start_cold): no translation cache, or the driver's cache missing them.
 bool precompile_start_cold();
+// An input layout GX made (gx_resources.cpp's input-layout creator, on its
+// return): its fetch shader and its vertex records' format words copied for
+// the vertex shader's program, while the objects are alive (render.cpp
+// LayoutCopy) - for building a hull draw's LS ahead of the draw.
+void note_input_layout(std::uint64_t layout, std::uint64_t vs_object);
 // Fewer precompile workers for that long (a wait's end, BBHOST_LOAD_HOLD_QUIET_S); the tick gives them back after.
 void precompile_quiet(double seconds);
 void precompile_quiet_tick();

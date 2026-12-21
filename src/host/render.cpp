@@ -4944,6 +4944,76 @@ void name_stage(gcn::LiftResult& lifted, const gcn::TranslateResult& reference, 
     g_named_bindings.fetch_add(lifted.names.named, std::memory_order_relaxed);
     g_all_bindings.fetch_add(lifted.names.bindings, std::memory_order_relaxed);
 }
+// Input layouts as GX made them, for building a hull draw's LS ahead of the
+// draw: the 0x58-byte layout object holds its fetch shader's address at +0x10
+// (Gnmx's generator wrote it, sub_256c5d0) and its vertex records' templates
+// at +0x20, 16 bytes a table slot, whose word 3 is the format a draw's record
+// carries (the commit, 0x2acfcf0, fills in the address and stride). Copied at
+// the creator's return, by the vertex shader's program name - GX frees and
+// reuses that memory at once - one copy per distinct fetch shader and formats.
+struct LayoutCopy {
+    std::vector<std::uint32_t> fetch;
+    std::uint64_t fetch_hash = 0;
+    std::uint32_t w3[16] = {};
+    std::uint64_t flip = 0;
+};
+std::mutex g_layout_copies_mu;
+std::unordered_map<std::string, std::vector<LayoutCopy>> g_layout_copies;  // under g_layout_copies_mu
+std::atomic<std::uint64_t> g_layout_copies_made{0}, g_layout_copies_failed{0};
+void copy_input_layout(std::uint64_t layout, std::uint64_t vs_object) {
+    const auto rd64 = [](std::uint64_t va, std::uint64_t& v) {
+        if (!va || !hle_kernel_va_mapped(va, 8)) return false;
+        std::memcpy(&v, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), 8);
+        return true;
+    };
+    std::uint64_t gnm = 0, fetch_va = 0, records = 0;
+    std::uint32_t pgm[2] = {};
+    if (!rd64(vs_object + 0x100, gnm) || !gnm || !hle_kernel_va_mapped(gnm + 8, 8) || !rd64(layout + 0x10, fetch_va) || !rd64(layout + 0x20, records)) {
+        g_layout_copies_failed.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    std::memcpy(pgm, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(gnm + 8)), 8);
+    const std::uint64_t code = (static_cast<std::uint64_t>(pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(pgm[0]) << 8);
+    std::vector<std::uint32_t> words;
+    std::string name;
+    if (!code || !extract_program(code, words, name) || name.empty() || !fetch_va || !hle_kernel_va_mapped(fetch_va, 4)) {
+        g_layout_copies_failed.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    LayoutCopy c;
+    // The fetch shader up to its return, as fetch_program_at reads one.
+    const auto* fp = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(fetch_va));
+    std::size_t limit = 0;
+    while (limit < 1024 && hle_kernel_va_mapped(fetch_va + limit * 4, 4)) limit += 256;
+    gcn::Inst in;
+    for (std::size_t i = 0; i < limit && gcn::decode_one(fp, limit, i, in); i += in.size) {
+        if (in.enc == gcn::Enc::SOP1 && in.op == 32) {  // s_setpc_b64
+            c.fetch.assign(fp, fp + i + in.size);
+            break;
+        }
+        if (in.enc == gcn::Enc::SOPP && in.op == 1) break;
+    }
+    if (c.fetch.empty()) {
+        g_layout_copies_failed.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    c.fetch_hash = fnv1a(c.fetch.data(), c.fetch.size() * 4);
+    for (std::uint32_t k = 0; k < 16 && records && hle_kernel_va_mapped(records + 16 * k + 12, 4); ++k) {
+        std::memcpy(&c.w3[k], reinterpret_cast<const void*>(static_cast<std::uintptr_t>(records + 16 * k + 12)), 4);
+    }
+    c.flip = hle_video_flip_count();
+    std::lock_guard<std::mutex> lk(g_layout_copies_mu);
+    std::vector<LayoutCopy>& v = g_layout_copies[name];
+    for (const LayoutCopy& o : v) {
+        if (o.fetch_hash == c.fetch_hash && std::memcmp(o.w3, c.w3, sizeof(c.w3)) == 0) return;
+    }
+    v.push_back(std::move(c));
+    g_layout_copies_made.fetch_add(1, std::memory_order_relaxed);
+}
+// The hull draws' checks of those copies (check_layout_copy): matched, no copy,
+// copies of another fetch shader, formats or shape differ.
+std::atomic<std::uint64_t> g_layout_check_n[4] = {};
+
 // BBHOST_LOG_TESS_CREATIONS=1 (checks): each tessellation stage GX creates -
 // its hull shaders (creator 4, 0x2566e10), LS (type 6) and domain shaders -
 // with the flip and its bundle entry, for when a place's hull draws can be
@@ -6330,6 +6400,7 @@ void recipe_note_created(GfxPipeline& pl, std::uint64_t key) {
     }
 }
 }  // namespace
+void note_input_layout(std::uint64_t layout, std::uint64_t vs_object) { copy_input_layout(layout, vs_object); }
 // BBHOST_SLOW_DIAG=1: the window's lines of the draws' placement census (slow_diag::report).
 std::string slow_diag_report() { return slow_diag::report(); }
 // A dispatch's compute pipeline (gpu.cpp pipeline_for): one it built itself
@@ -11818,6 +11889,13 @@ void precompile_report() {
     std::string reasons;
     for (const auto& [why, count] : w.fail_reasons) reasons += " " + why + " x" + std::to_string(count) + ";";
     if (!reasons.empty()) host_log("render: pixel shaders not compiled at creation, by reason:%s", reasons.c_str());
+    if (g_layout_copies_made.load() || g_layout_copies_failed.load()) {
+        host_log("render: input layouts copied for the hull prebuild: %llu (%llu not readable); hull draws' LS checks: %llu match, %llu without a "
+                 "copy, %llu with another fetch shader, %llu differ", static_cast<unsigned long long>(g_layout_copies_made.load()),
+                 static_cast<unsigned long long>(g_layout_copies_failed.load()), static_cast<unsigned long long>(g_layout_check_n[0].load()),
+                 static_cast<unsigned long long>(g_layout_check_n[1].load()), static_cast<unsigned long long>(g_layout_check_n[2].load()),
+                 static_cast<unsigned long long>(g_layout_check_n[3].load()));
+    }
     if (w.clip_twins_queued.load()) {
         host_log("render: pixel shaders' clip twins for the pairs the bundles' names give (BBHOST_PREDICT_PS_CLIP): %llu queued, %llu built, %llu failed; "
                  "%zu vertex shaders with clip distances",
@@ -19518,6 +19596,61 @@ bool parse_fetch_elements(const std::vector<std::uint32_t>& words, std::uint32_t
     return true;
 }
 
+std::mutex g_layout_check_mu;
+std::unordered_set<std::uint64_t> g_layout_checked;  // under g_layout_check_mu: (program, fetch shader) pairs checked
+// A hull draw's LS vertex input against the copies of its layout (a check of
+// what the prebuild would build from, once a (program, fetch shader) pair):
+// the copy's fetch shader the same words, and the elements it parses with the
+// copy's formats the draw's.
+void check_layout_copy(const std::string& ls, const FetchProgram& fetch, std::uint32_t table_ud, const std::vector<gcn::VertexElement>& elements) {
+    {
+        std::lock_guard<std::mutex> lk(g_layout_check_mu);
+        if (!g_layout_checked.insert(fnv1a(ls.data(), ls.size(), fetch.hash)).second) return;
+    }
+    std::vector<LayoutCopy> copies;
+    {
+        std::lock_guard<std::mutex> lk(g_layout_copies_mu);
+        if (const auto it = g_layout_copies.find(ls); it != g_layout_copies.end()) copies = it->second;
+    }
+    int verdict = 1;
+    std::string detail;
+    std::uint64_t flip = 0;
+    for (const LayoutCopy& c : copies) {
+        if (c.fetch_hash != fetch.hash) {
+            verdict = std::min(verdict == 0 ? 0 : 2, 2);
+            continue;
+        }
+        std::vector<FetchElement> fe;
+        if (!parse_fetch_elements(c.fetch, table_ud, fe)) {
+            verdict = 3;
+            detail = "its fetch shader does not parse";
+            continue;
+        }
+        bool same = fe.size() == elements.size();
+        for (std::size_t e = 0; same && e < fe.size(); ++e) {
+            same = elements[e].vdata == fe[e].vdata && elements[e].count == fe[e].count && elements[e].w3 == c.w3[fe[e].slot];
+            if (!same) {
+                char b[160];
+                std::snprintf(b, sizeof(b), "element %zu: the draw's v%u x%u w3 %08x, the copy's v%u x%u w3 %08x (slot %u)", e, elements[e].vdata,
+                              elements[e].count, elements[e].w3, fe[e].vdata, fe[e].count, c.w3[fe[e].slot], fe[e].slot);
+                detail = b;
+            }
+        }
+        if (same) {
+            verdict = 0;
+            flip = c.flip;
+            break;
+        }
+        verdict = 3;
+        if (detail.empty()) detail = "another element count";
+    }
+    g_layout_check_n[verdict].fetch_add(1, std::memory_order_relaxed);
+    static const char* const kVerdict[4] = {"matches", "no copy of its layout", "copies of another fetch shader", "differs"};
+    host_log("render: hull prebuild check: LS %s's input layout copy (%zu kept%s) against its draw: %s (fetch shader %016llx, %zu elements)%s%s",
+             ls.c_str(), copies.size(), verdict == 0 ? (", made at flip " + std::to_string(flip)).c_str() : "", kVerdict[verdict],
+             static_cast<unsigned long long>(fetch.hash), elements.size(), detail.empty() ? "" : ": ", detail.c_str());
+}
+
 bool vertex_format_usable(VkFormat f) {
     static std::int8_t core[256];  // under g.mu: 0 not asked yet, 1 usable, -1 not
     static std::unordered_map<int, bool> usable;
@@ -25596,6 +25729,9 @@ static bool draw_impl(const GpuDraw& d) {
             t_vertex_span.index_type = d.index_type;
             t_vertex_span.base = std::max<std::int64_t>({0, in.base_vertex, t_tess->base_vertex});
             use_vertex_input = plan_vertex_input(lf->words, lf->hash, *gx_geometry, vertex_input);
+            if (use_vertex_input && t_tess->native) {
+                if (const CachedProgram* lsp = program_at(t_tess->ls_va)) check_layout_copy(lsp->name, *lf, gx_geometry->vtx_ud, vertex_input.elements);
+            }
         }
     }
     if (t_tess && t_tess->native && !use_vertex_input) return tess_native_refuse("no vertex input for its LS");
