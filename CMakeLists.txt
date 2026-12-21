@@ -1135,6 +1135,9 @@ if(UNIX)
   add_executable(staged_rings_test tests/staged_rings_test.cpp)
   target_include_directories(staged_rings_test PRIVATE src)
   add_test(NAME staged_rings_test COMMAND staged_rings_test)
+  add_executable(vertex_recorded_test tests/vertex_recorded_test.cpp)
+  target_include_directories(vertex_recorded_test PRIVATE src)
+  add_test(NAME vertex_recorded_test COMMAND vertex_recorded_test)
   # The flip keeper replayed against recorded flip timelines (hle/flip_pacing.h).
   # Stage 4b.3a(i): the copy-back captures and their pieces' laps, without the game (tests/cb_capture_test.cpp).
   add_executable(cb_capture_test tests/cb_capture_test.cpp)

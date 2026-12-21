@@ -30,6 +30,7 @@
 #include "host/gnm_usage.h"
 #include "host/gxvk_lists.h"
 #include "host/mw_native.h"
+#include "host/vertex_recorded.h"
 #include "engine/gx_resources.h"
 #include "engine/gx_state.h"
 #include "log.h"
@@ -730,6 +731,9 @@ struct alignas(16) GxRec {
     // the index buffer's (0: none, or a renamed copy).
     std::uint32_t vtx_handle[16] = {};
     std::uint32_t ib_handle = 0;
+    // Where each slot's record lies (GxDrawObjects::vtx_renamed / vtx_dynamic / ib_kind).
+    std::uint16_t vtx_renamed = 0, vtx_dynamic = 0;
+    std::uint8_t ib_kind = 0;
     StageSnap st[6];
     // Viewport 0 (x y w h minz maxz), scissor 0 (l t r b) and the rasterizer
     // object.
@@ -895,6 +899,7 @@ void build_vertex_table(GxRec& r, std::uint64_t s) {
     r.vtx_valid = 0;
     std::memset(r.vtx_obj, 0, sizeof(r.vtx_obj));
     std::memset(r.vtx_handle, 0, sizeof(r.vtx_handle));
+    r.vtx_renamed = r.vtx_dynamic = 0;
     const std::uint64_t layout = r.op1;
     if (!layout) return;
     const std::uint32_t table_mask = rd32(layout + 0x50);
@@ -915,6 +920,9 @@ void build_vertex_table(GxRec& r, std::uint64_t s) {
         const std::uint64_t base = (renamed ? vertex_buffer_address(r.ctx + 0xb6f8, obj + 0x18) : rd64(obj + 0x20)) +
                                    rd32(s + 0x1a0 + 4 * static_cast<std::uint64_t>(j));
         const std::uint32_t handle = renamed ? 0 : buffer_handle(obj);
+        // D3D11's usage at +0x39 (2: dynamic): a dynamic buffer not renamed in this context is read at its own memory,
+        // which GX's map resolves copy its renamed copies back into (host/vertex_recorded.h).
+        const bool dynamic = !renamed && rd8(obj + 0x39) == 2;
         const std::uint32_t count = rd32(obj + 0x2c) / stride;
         for (std::uint32_t e = range & 0xff, end = e + ((range >> 8) & 0xff); e < end; ++e) {
             const std::uint32_t slot = rd32(slot_va + 4 * static_cast<std::uint64_t>(e)) & 0xff;
@@ -935,6 +943,9 @@ void build_vertex_table(GxRec& r, std::uint64_t s) {
             r.vtx_obj[slot] = obj;
             r.vtx_handle[slot] = handle;
             r.vtx_valid = static_cast<std::uint16_t>(r.vtx_valid | (1u << slot));
+            const std::uint16_t bit = static_cast<std::uint16_t>(1u << slot), keep = static_cast<std::uint16_t>(~bit);
+            r.vtx_renamed = static_cast<std::uint16_t>(renamed ? r.vtx_renamed | bit : r.vtx_renamed & keep);
+            r.vtx_dynamic = static_cast<std::uint16_t>(dynamic ? r.vtx_dynamic | bit : r.vtx_dynamic & keep);
         }
     }
 }
@@ -991,6 +1002,7 @@ void snapshot(GxRec& r, std::uint64_t s) {
     const bool ib_renamed = r.ib && (rd32(r.ib + 0x40) & 0xff) != 0;
     r.ib_base = !r.ib ? 0 : ib_renamed ? vertex_buffer_address(r.ctx + 0xb6f8, r.ib + 0x18) : rd64(r.ib + 0x20);
     r.ib_handle = r.ib && !ib_renamed ? buffer_handle(r.ib) : 0;
+    r.ib_kind = !r.ib ? 0 : ib_renamed ? vtx_recorded::kIbRenamed : rd8(r.ib + 0x39) == 2 ? vtx_recorded::kIbDynamic : 0;
     build_vertex_table(r, s);
     r.blend = rd64(s + 0x4d0);
     r.ds = rd64(s + 0x4d8);
@@ -2209,6 +2221,7 @@ void build_objects(const GxRec& r, GxDrawObjects& o) {
             o.index_known = true;
             o.ib_obj = r.ib;
             o.ib_handle = r.ib_handle;
+            o.ib_kind = r.ib_kind;
         }
         o.fetch_va = r.op1 ? rd64(r.op1 + 0x10) : 0;
         o.vtx_ud = r.vtx_ud;
@@ -2216,6 +2229,8 @@ void build_objects(const GxRec& r, GxDrawObjects& o) {
         std::memcpy(o.vtx_rec, r.vtx_rec, sizeof(r.vtx_rec));
         std::memcpy(o.vtx_obj, r.vtx_obj, sizeof(r.vtx_obj));
         std::memcpy(o.vtx_handle, r.vtx_handle, sizeof(r.vtx_handle));
+        o.vtx_renamed = r.vtx_renamed;
+        o.vtx_dynamic = r.vtx_dynamic;
     } else if (r.kind == kDrawIndirect || r.kind == kDrawIndexedIndirect) {
         // 0x25699d0 / 0x2569ab0 (ctx, state, args buffer holder,
         // byte offset): SET_BASE to the holder's memory, then DRAW_INDIRECT at
@@ -2229,6 +2244,7 @@ void build_objects(const GxRec& r, GxDrawObjects& o) {
             o.index_known = true;
             o.ib_obj = r.ib;
             o.ib_handle = r.ib_handle;
+            o.ib_kind = r.ib_kind;
         }
         o.fetch_va = r.op1 ? rd64(r.op1 + 0x10) : 0;
         o.vtx_ud = r.vtx_ud;
@@ -2236,6 +2252,8 @@ void build_objects(const GxRec& r, GxDrawObjects& o) {
         std::memcpy(o.vtx_rec, r.vtx_rec, sizeof(r.vtx_rec));
         std::memcpy(o.vtx_obj, r.vtx_obj, sizeof(r.vtx_obj));
         std::memcpy(o.vtx_handle, r.vtx_handle, sizeof(r.vtx_handle));
+        o.vtx_renamed = r.vtx_renamed;
+        o.vtx_dynamic = r.vtx_dynamic;
     }
     // The GX upload heap's hand-outs so far (BBHOST_GXVK_CENSUS: what the
     // command processor checks the draw's renamed copies against; 0 without it).

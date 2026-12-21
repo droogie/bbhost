@@ -203,6 +203,11 @@ struct GxDrawObjects {
     // of the index buffer, as their holders carried it at the call (0: none).
     std::uint32_t vtx_handle[16] = {};
     std::uint32_t ib_handle = 0;
+    // Vertex and index data as recorded (BBHOST_VERTEX_RECORDED, host/vertex_recorded.h): where each vertex slot's
+    // record lay at the call - its buffer's renamed copy (vtx_renamed: in GX's upload heap) or a dynamic buffer's own
+    // memory (vtx_dynamic: D3D11 usage 2, not renamed) - and the index buffer's the same (ib_kind).
+    std::uint16_t vtx_renamed = 0, vtx_dynamic = 0;
+    std::uint8_t ib_kind = 0;  // kIbRenamed, kIbDynamic (host/vertex_recorded.h); 0 anything else
     // BBHOST_GXVK_LISTS=census (host/gxvk_lists.h): the list of its context
     // the draw went into (1 the context's first), 0 without the census.
     std::uint32_t list_seq = 0;
@@ -528,6 +533,9 @@ void host_gpu_gx_buffer_made(std::uint64_t memory, std::uint64_t bytes, std::uin
 // A Map of that buffer handed out its own memory: the CPU writes it in place
 // (gx twins keep no device-local copy of it).
 void host_gpu_gx_buffer_mapped_own(std::uint64_t memory, std::uint64_t bytes, std::uint64_t gen);
+// The same Map, for vertex data as recorded (host/vertex_recorded.h): the copy-back watch's check of it, and the compare's
+// model of the buffer's bytes let go (the CPU writes them in place from here on).
+void host_gpu_recorded_mapped_own(std::uint64_t memory, std::uint64_t bytes);
 // That buffer was destroyed (gx twins drop its device-local copy).
 void host_gpu_gx_buffer_gone(std::uint64_t memory, std::uint64_t gen);
 // Stage 4b.3c (BBHOST_GXVK_HOMES=1, host/gxvk_homes.h), on the thread that made or ended the buffer: GX made a buffer
