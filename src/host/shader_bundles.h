@@ -54,6 +54,9 @@ struct BundleHullSet {
     std::vector<std::string> ps;
 };
 std::vector<BundleHullSet> shader_bundle_hull_sets(const std::string& ls);
+// Known to have no hull set: the index read (without waiting for it) and none of the program's vertex entries has a
+// hull and a domain shader beside it. False when the index is not read yet.
+bool shader_bundle_hull_sets_none(const std::string& ls);
 std::string shader_bundle_program(const std::string& entry);
 // For the report: "N shaders in M bundles (x MiB), read in y ms", or why not.
 std::string shader_bundles_summary();

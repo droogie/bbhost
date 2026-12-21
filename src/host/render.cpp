@@ -22748,7 +22748,7 @@ std::atomic<std::uint64_t> g_prebuild_us{0};
 std::atomic<std::uint64_t> g_prebuild_draws[3] = {};
 std::atomic<std::uint64_t> g_prebuild_checks[2] = {};  // BBHOST_HULL_PREBUILD_CHECK=1: create infos the same, different
 void queue_hull_prebuild(const std::string& ls) {
-    if (!g_hull_prebuild || !g.device) return;
+    if (!g_hull_prebuild || !g.device || shader_bundle_hull_sets_none(ls)) return;  // most LS layouts have no hull set
     PrecompileJob job;
     job.name = ls;
     job.type = 11;

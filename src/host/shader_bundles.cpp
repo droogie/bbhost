@@ -5,6 +5,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -25,6 +26,7 @@ constexpr const char* kBundles[] = {
 struct Bundles {
     std::once_flag once;
     bool ok = false;
+    std::atomic<bool> ready{false};  // read (shader_bundle_hull_sets_none asks without waiting for the read)
     std::vector<BundleShader> list;
     std::unordered_map<std::string, std::size_t> by_name;  // index into list
     std::string summary;
@@ -130,6 +132,7 @@ void read_bundles() {
         }
     }
     g_bundles.ok = !g_bundles.list.empty();
+    g_bundles.ready.store(true, std::memory_order_release);
     const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     std::size_t by_type[8] = {};
     for (const BundleShader& s : g_bundles.list) by_type[s.type >= 0 && s.type < 8 ? s.type : 7] += 1;
@@ -226,6 +229,18 @@ std::vector<BundleHullSet> shader_bundle_hull_sets(const std::string& ls) {
         if (!seen) out.push_back(std::move(set));
     }
     return out;
+}
+
+bool shader_bundle_hull_sets_none(const std::string& ls) {
+    if (!g_bundles.ready.load(std::memory_order_acquire) || !g_bundles.ok) return false;
+    const auto it = g_bundles.entries_of_program.find(ls);
+    if (it == g_bundles.entries_of_program.end()) return true;
+    for (const std::string& entry : it->second) {
+        if (entry.size() < 4 || entry.compare(entry.size() - 4, 4, ".vpo") != 0) continue;
+        const std::string base = entry.substr(0, entry.size() - 4);
+        if (g_bundles.program_of_entry.count(base + ".hpo") && g_bundles.program_of_entry.count(base + ".dpo")) return false;
+    }
+    return true;
 }
 
 std::string shader_bundle_file_name(const std::string& name) {
