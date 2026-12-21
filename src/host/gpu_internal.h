@@ -1955,7 +1955,8 @@ std::string recorded_report_locked();
 std::string copyback_report_locked();
 // A copy-back (GX's map resolve) as the command processor walks its token: true when made here (host/vertex_recorded.h),
 // from `captured` (the bytes captured at the resolve) or else the source; false: the old path's copy version or GPU copy.
-bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const void* captured);
+// `dst_class`: host_gpu_copy_back's (0: GX's registry asked now).
+bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const void* captured, std::uint8_t dst_class = 0);
 // BBHOST_VERTEX_RECORDED=compare: the copy-backs' model over [va, va+bytes) laid on `out` (the guest's bytes there);
 // *unmodelled: a copy-back it left to the GPU over them still to land.
 bool copyback_model_locked(std::uint64_t va, std::uint64_t bytes, std::uint8_t* out, bool* unmodelled);

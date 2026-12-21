@@ -19600,6 +19600,7 @@ const char* const kVtxOwnerName[kOwners] = {"GX's upload heap", "dynamic buffers
                                             "no GX object"};
 std::atomic<std::uint64_t> g_vtx_owner[2][kOwners][kServedKinds] = {};  // [vertex record, index range]
 std::atomic<std::uint64_t> g_vtx_by_handle[2] = {};
+std::atomic<std::uint64_t> g_pool_mirror_stops[kOwners] = {};  // the pool's 'mirrors' stops, by what held the record
 
 // Whether [va, va + bytes) lies in GX's upload heap with its answers known (host/gxvk_heapsnap.cpp's guards watched
 // and untripped: no GPU write, copy version or twin over it, its memory mapped).
@@ -21490,6 +21491,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
                     : rec_bytes < fe.offset + bytes || !list_vertex_record(rec_va, draw_read_bytes(w, stride, rec_bytes), stride, list_copies,
                                                                            n_list_copies, 8, snap, *t_run_draw->list, dynamic)) {
                 if (gxvk_lists::times()) list_mirror_note(handle_result, rec_va);
+                bump(g_pool_mirror_stops[vertex_owner(o, fe.slot, rec_va, handle_result)]);
                 run_part_stop(kRunStopMirror);
                 return false;
             }
@@ -22426,7 +22428,13 @@ std::string recorded_compare_report_locked() {
 
 std::string vertex_owner_report_locked() {
     if (!buffer_shadow_on() && vertex_recorded_mode() == vtx_recorded::Mode::kOff) return {};
-    std::string out = "vertex data not bound by handle, by what holds it and how it reached the GPU:";
+    std::string out = "vertex data not bound by handle, by what holds it and how it reached the GPU (the pool's 'mirrors' stops by it:";
+    for (int w = 0; w < kOwners; ++w) {
+        char t[80];
+        std::snprintf(t, sizeof(t), "%s %s %llu", w ? "," : "", kVtxOwnerName[w], static_cast<unsigned long long>(g_pool_mirror_stops[w].load()));
+        out += t;
+    }
+    out += "):";
     for (int i = 0; i < 2; ++i) {
         char h[96];
         std::snprintf(h, sizeof(h), "%s %s (by handle %llu):", i ? ";" : "", i ? "index ranges" : "vertex records",

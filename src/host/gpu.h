@@ -567,19 +567,24 @@ bool host_gpu_copy_guest(std::uint64_t dst, std::uint64_t src, std::size_t bytes
 // token's batched copies): inside a render pass, the draws after it read a
 // copy of the bytes taken now and the copy into place waits for the pass's
 // end (BBHOST_COPY_VERSIONS=0: as host_gpu_copy_guest, which it falls back to).
-bool host_gpu_copy_back(std::uint64_t dst, std::uint64_t src, std::size_t bytes);
+// `dst_class` (vertex data as recorded, host/vertex_recorded.h): what the destination was at the resolve - 1 a dynamic
+// buffer bound only as vertex and index data, 2 anything else, 0 not known (GX's registry is asked at the token).
+bool host_gpu_copy_back(std::uint64_t dst, std::uint64_t src, std::size_t bytes, std::uint8_t dst_class = 0);
+// Whether vertex data is copied as recorded (BBHOST_VERTEX_RECORDED on; false until the device is made).
+bool host_gpu_vertex_recorded_on();
 // Copy-backs [0, n) (dst[i] <- src[i], bytes[i]), in order, under one hold of
 // the renderer's lock, as long as each becomes a copy version (a zero-length
 // one is passed over); how many it took. The caller copies the one it stops at
 // on the GPU (host_gpu_copy_guest, as host_gpu_copy_back would). One lock for
 // a token's copies: each release waited for the copy just made to leave the
 // write-combining buffers of the staging memory.
-std::size_t host_gpu_copy_backs(const std::uint64_t* dst, const std::uint64_t* src, const std::uint64_t* bytes, std::size_t n);
+std::size_t host_gpu_copy_backs(const std::uint64_t* dst, const std::uint64_t* src, const std::uint64_t* bytes, std::size_t n,
+                                const std::uint8_t* dst_class = nullptr);
 // The same, stage 4b.3a(i) (BBHOST_GXVK_HOMES, host/cb_capture.h): the copy-backs' bytes captured at the GX resolve, at[i]
 // each one's place in the captures' ring (cb_capture::kNone: not captured, today's copy) in `piece`. A home kept as a
 // device-local twin takes a GPU copy from its capture in stream order; any other a copy version of its capture.
 std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::uint64_t* src, const std::uint64_t* bytes, const std::uint32_t* at,
-                                         std::uint32_t piece, std::size_t n);
+                                         std::uint32_t piece, std::size_t n, const std::uint8_t* dst_class = nullptr);
 // A constant window a YEBIS draw reads, given at its token on the command
 // processor's thread (engine/yebis_bind.cpp): written into guest memory by
 // the CPU, and the next draw binds a copy of it taken as it records, so no

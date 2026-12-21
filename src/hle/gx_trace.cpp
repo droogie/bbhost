@@ -2559,6 +2559,10 @@ struct GuestCopy {
     // Stage 4b.3a(i) (BBHOST_GXVK_HOMES, host/cb_capture.h): the copy-back's bytes captured at the resolve - its place in
     // the captures' ring and the piece the batch's captures are in (cb_capture::kNone: not captured).
     std::uint32_t cap = 0xffffffffu, piece = 0xffffffffu;
+    // Vertex data as recorded (host/vertex_recorded.h): what the destination was at the resolve, while its buffer lived -
+    // 1 a dynamic buffer bound only as vertex and index data, 2 anything else, 0 not asked (the command processor asks
+    // GX's registry at the token then, by when a buffer GX let go is gone from it).
+    std::uint8_t dst_class = 0;
 };
 // The live GX texture whose memory starts at `va` and covers `bytes`: its generation, or 0.
 std::uint64_t whole_texture_gen(std::uint64_t va, std::uint64_t bytes) {
@@ -2627,10 +2631,18 @@ std::uint64_t native_copy(Kind kind, const std::uint64_t* f) {
         if (!entries || !count) return 0;
         copies.reserve(count);
         const std::uint64_t seq = gxvk::copyback_check_wanted() ? gxvk::arena_handout_seq() : 0;
+        const bool classes = host_gpu_vertex_recorded_on();
         for (std::uint32_t i = 0; i < count; ++i) {
             const std::uint64_t e = entries + 0x18ull * i;
             copies.push_back({rd64(e), rd64(e + 8), (rd32(e + 0x10) >> 2) * 4ull, true});
             copies.back().seq = seq;
+            if (classes) {
+                GuestCopy& c = copies.back();
+                GxResourceInfo info;
+                const bool dyn_vi = c.bytes && gx_resource_at(c.dst, c.bytes, &info) && info.type == 1 && info.alive && c.dst >= info.memory &&
+                                    info.usage == 2 && (info.bind & 3) && !(info.bind & ~3);
+                c.dst_class = dyn_vi ? 1 : 2;
+            }
         }
     } else {
         GuestCopy one{f[4], f[2], ((f[0] >> 2) & 0xffffffffull) * 4};
@@ -6666,6 +6678,7 @@ void hle_gx_copy_token(std::uint64_t id) {
     std::uint64_t ranges = 0, bytes = 0;
     static thread_local std::vector<std::uint64_t> run_dst, run_src, run_bytes;
     static thread_local std::vector<std::uint32_t> run_at;
+    static thread_local std::vector<std::uint8_t> run_class;
     // Stage 4b.3a(i): the batch's captures (one piece for the token), released once the token is walked.
     const std::uint32_t piece = !copies.empty() ? copies[0].piece : 0xffffffffu;
     for (std::size_t i = 0; i < copies.size();) {
@@ -6675,17 +6688,20 @@ void hle_gx_copy_token(std::uint64_t id) {
             run_src.clear();
             run_bytes.clear();
             run_at.clear();
+            run_class.clear();
             static const bool check = gxvk::copyback_check_wanted();
             for (std::size_t j = i; j < copies.size() && copies[j].back; ++j) {
                 run_dst.push_back(copies[j].dst);
                 run_src.push_back(copies[j].src);
                 run_bytes.push_back(copies[j].bytes);
                 run_at.push_back(copies[j].cap);
+                run_class.push_back(copies[j].dst_class);
                 if (check) gxvk::copyback_check(copies[j].src, copies[j].bytes, copies[j].seq);
             }
             const std::size_t took = cb_capture::on() ? host_gpu_copy_backs_captured(run_dst.data(), run_src.data(), run_bytes.data(), run_at.data(),
-                                                                                    piece, run_dst.size())
-                                                      : host_gpu_copy_backs(run_dst.data(), run_src.data(), run_bytes.data(), run_dst.size());
+                                                                                    piece, run_dst.size(), run_class.data())
+                                                      : host_gpu_copy_backs(run_dst.data(), run_src.data(), run_bytes.data(), run_dst.size(),
+                                                                            run_class.data());
             for (std::size_t k = 0; k < took; ++k) bytes += copies[i + k].bytes;
             ranges += took;
             i += took;
@@ -6696,7 +6712,7 @@ void hle_gx_copy_token(std::uint64_t id) {
         ++ranges;
         bytes += c.bytes;
         if (!c.bytes ||
-            (c.back && !refused ? host_gpu_copy_back(c.dst, c.src, c.bytes)
+            (c.back && !refused ? host_gpu_copy_back(c.dst, c.src, c.bytes, c.dst_class)
                                 : host_gpu_copy_guest(c.dst, c.src, c.bytes, c.src_gen, c.dst_gen,
                                                       cb_capture::mode() == cb_capture::Mode::kOn ? c.cap : cb_capture::kNone, c.piece)))
             continue;

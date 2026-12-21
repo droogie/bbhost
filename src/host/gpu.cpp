@@ -15521,16 +15521,25 @@ void copyback_windows_before_land(std::uint64_t completed) {
 // makes it all the same and the model takes its bytes. `captured`: the bytes GX handed over, captured at the resolve
 // on its thread (host/cb_capture.h) - the source itself otherwise, read at the token as the old path's copy version or
 // GPU copy reads it (its block not yet retired at the token in every copy-back classed: BBHOST_GXVK_COPYBACK_CHECK).
-bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const void* captured) {
+bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const void* captured, std::uint8_t dst_class) {
     const vtx_recorded::Mode mode = vertex_recorded_mode();
     if (mode == vtx_recorded::Mode::kOff || !bytes) return false;
     if (mode == vtx_recorded::Mode::kCompare) recorded_compare_event_locked(dst, bytes);  // (a compare waiting on its range: after the draw)
     vtx_recorded::CopyBack c;
     c.on = true;
+    // What the destination is: as the resolve found it (its buffer may be gone from GX's registry by the token: let go
+    // after the resolve, its memory held until the GPU is done), else as the registry says now.
     GxResourceInfo info;
-    c.buffer = gx_resource_at(dst, bytes, &info) && info.type == 1 && info.alive && dst >= info.memory && dst + bytes <= info.memory + info.bytes;
-    c.usage = c.buffer ? info.usage : 0;
-    c.bind = c.buffer ? info.bind : 0;
+    if (dst_class) {
+        c.buffer = true;
+        c.usage = dst_class == 1 ? vtx_recorded::kUsageDynamic : 0;
+        c.bind = dst_class == 1 ? vtx_recorded::kBindVertex : 0;
+        info.memory = dst;
+    } else {
+        c.buffer = gx_resource_at(dst, bytes, &info) && info.type == 1 && info.alive && dst >= info.memory && dst + bytes <= info.memory + info.bytes;
+        c.usage = c.buffer ? info.usage : 0;
+        c.bind = c.buffer ? info.bind : 0;
+    }
     c.overlap = dst < src + bytes && src < dst + bytes;
     c.unmapped = !hle_kernel_va_mapped(dst, bytes) || !hle_kernel_va_mapped(src, bytes);
     std::uint64_t wlo = 0, whi = 0;
@@ -15632,29 +15641,34 @@ void host_gpu_recorded_mapped_own(std::uint64_t memory, std::uint64_t bytes) {
     gpu::recorded_compare_event_locked(memory, bytes);
 }
 
-bool host_gpu_copy_back(std::uint64_t dst, std::uint64_t src, std::size_t bytes) {
+bool host_gpu_vertex_recorded_on() { return gpu::vertex_recorded_on(); }
+
+bool host_gpu_copy_back(std::uint64_t dst, std::uint64_t src, std::size_t bytes, std::uint8_t dst_class) {
     {
         std::lock_guard<GpuMutex> lock(g.mu);
         if (!g.ok) return false;
         if (!bytes) return true;
-        if (copyback_recorded_locked(dst, src, bytes, nullptr)) return true;  // made by the command processor (host/vertex_recorded.h)
+        if (copyback_recorded_locked(dst, src, bytes, nullptr, dst_class)) return true;  // made by the command processor (host/vertex_recorded.h)
         if (copy_version_make_locked(dst, src, bytes)) return true;
     }
     return host_gpu_copy_guest(dst, src, bytes);
 }
 
-std::size_t host_gpu_copy_backs(const std::uint64_t* dst, const std::uint64_t* src, const std::uint64_t* bytes, std::size_t n) {
+std::size_t host_gpu_copy_backs(const std::uint64_t* dst, const std::uint64_t* src, const std::uint64_t* bytes, std::size_t n,
+                                const std::uint8_t* dst_class) {
     std::lock_guard<GpuMutex> lock(g.mu);
     if (!g.ok) return 0;
     std::size_t i = 0;
     for (; i < n; ++i) {
-        if (bytes[i] && !copyback_recorded_locked(dst[i], src[i], bytes[i], nullptr) && !copy_version_make_locked(dst[i], src[i], bytes[i])) break;
+        if (bytes[i] && !copyback_recorded_locked(dst[i], src[i], bytes[i], nullptr, dst_class ? dst_class[i] : 0) &&
+            !copy_version_make_locked(dst[i], src[i], bytes[i]))
+            break;
     }
     return i;
 }
 
 std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::uint64_t* src, const std::uint64_t* bytes, const std::uint32_t* at,
-                                         std::uint32_t piece, std::size_t n) {
+                                         std::uint32_t piece, std::size_t n, const std::uint8_t* dst_class) {
     std::lock_guard<GpuMutex> lock(g.mu);
     if (!g.ok) return 0;
     if (!g_capture_ring.buffer && !g_capture_ring_tried) {
@@ -15683,7 +15697,8 @@ std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::ui
     for (; i < n; ++i) {
         if (!bytes[i]) continue;
         // Made by the command processor (host/vertex_recorded.h), from the capture where there is a live one.
-        if (copyback_recorded_locked(dst[i], src[i], bytes[i], at[i] != cb_capture::kNone && live ? cb_capture::bytes_at(at[i]) : nullptr))
+        if (copyback_recorded_locked(dst[i], src[i], bytes[i], at[i] != cb_capture::kNone && live ? cb_capture::bytes_at(at[i]) : nullptr,
+                                     dst_class ? dst_class[i] : 0))
             continue;
         if (at[i] == cb_capture::kNone || !live) {
             cb_capture::count(at[i] == cb_capture::kNone ? cb_capture::kUseNotCaptured : cb_capture::kUseStale);
