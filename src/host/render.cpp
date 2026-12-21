@@ -21548,6 +21548,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
                 }
                 if (!recorded && rec_cls == vtx_recorded::kClassDynamic) recorded_read_in_place_locked(rec_va, read);
             } else if (rec_cls == vtx_recorded::kClassDynamic) {
+                if (run_part_stop(kRunStopMirror)) return false;  // (in order, where the read is noted)
                 recorded_read_in_place_locked(rec_va, rec_bytes);
             }
             // (avail: the draw reads no further than the copy holds)
@@ -28322,6 +28323,19 @@ static bool draw_impl(const GpuDraw& d) {
                 if (geometry->vtx_ud == 0xff && g_vertex_table_from_memory &&
                     vertex_table_from_memory(fetch->words, fetch_hash, s.vs_user, *geometry, own_table)) {
                     geometry = &own_table;
+                    // Vertex data as recorded (host/vertex_recorded.h): records from a table the game wrote name no GX
+                    // buffer, and are read where they lie (or through the mirrors) when the GPU runs the draw - should one
+                    // be a dynamic buffer's, a copy-back into it is left to the GPU until this recording has run.
+                    if (vertex_recorded_on()) {
+                        if (run_part_stop(kRunStopMirror)) return false;  // (a committed draw: in order, where its reads are noted)
+                        for (std::uint32_t slot = 0; slot < 16; ++slot) {
+                            if (!((own_table.vtx_valid >> slot) & 1)) continue;
+                            const std::uint32_t* w = own_table.vtx_rec[slot];
+                            const std::uint64_t va = static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xff) << 32);
+                            const std::uint64_t extent = static_cast<std::uint64_t>(w[2]) * ((w[1] >> 16) & 0x3fff);
+                            if (va && extent) recorded_read_in_place_locked(va, std::min<std::uint64_t>(extent, 64ull << 20));
+                        }
+                    }
                 }
                 use_vertex_input = plan_vertex_input(fetch->words, fetch_hash, *geometry, vertex_input, layout);
                 bump(use_vertex_input ? g_vertex_input_draws : g_vertex_input_kept);
@@ -28394,7 +28408,8 @@ static bool draw_impl(const GpuDraw& d) {
     // Vertex data as recorded (host/vertex_recorded.h): a draw whose vertex shader fetches its records itself (no vertex
     // input), or whose tessellation's LS pass does, reads a dynamic buffer's in place when the GPU runs it - a copy-back
     // into them is then left to the GPU until this recording has run.
-    if (gx_geometry && gx_geometry->vtx_dynamic && (!use_vertex_input || (t_tess && !t_tess->native)) && vertex_recorded_on() && !part) {
+    if (gx_geometry && gx_geometry->vtx_dynamic && (!use_vertex_input || (t_tess && !t_tess->native)) && vertex_recorded_on()) {
+        if (run_part_stop(kRunStopMirror)) return false;  // (a committed draw: in order, where its reads are noted)
         for (std::uint32_t slot = 0; slot < 16; ++slot) {
             if (!((gx_geometry->vtx_dynamic & gx_geometry->vtx_valid) >> slot & 1)) continue;
             const std::uint32_t* w = gx_geometry->vtx_rec[slot];
