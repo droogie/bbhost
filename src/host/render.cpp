@@ -22264,6 +22264,31 @@ std::unordered_map<std::string, std::shared_ptr<PipelineRecipe>> g_sibling_recip
 // ... and by pass (the pixel shader's entries' last part: "GXFlver_X_FwdSdw.ppo" is the FwdSdw pass's): the
 // latest plain pipeline of any pixel shader of that pass, for a hull pipeline with no sibling of its own.
 std::unordered_map<std::string, std::shared_ptr<PipelineRecipe>> g_pass_recipes;  // under g_sibling_mu
+// ... and each pixel shader's plain pipelines of other fixed state (raster, depth/stencil and blend descriptions,
+// formats), up to 4, the latest of each: the woods' trees draw without the depth bias of the latest plain pipeline of
+// their pixel shader (the recipe shadow's key compare), so a hull set is built from each, and its draw takes the one that is its own.
+std::unordered_map<std::string, std::vector<std::shared_ptr<PipelineRecipe>>> g_sibling_variants;  // under g_sibling_mu
+std::uint64_t sibling_variant_key(const PipelineRecipe& r) {
+    std::uint64_t h = fnv1a(&r.raster, sizeof(r.raster), 0x51b1f1ull);
+    h = fnv1a(&r.depth, sizeof(r.depth), h);
+    h = fnv1a(&r.blend, sizeof(r.blend), h);
+    h = fnv1a(r.color_format, sizeof(r.color_format), h);
+    return fnv1a(&r.depth_format, sizeof(r.depth_format), h);
+}
+// A plain pipeline as its pixel shader's variant: true when it is a fixed state not kept before (under g_sibling_mu).
+bool note_sibling_variant_locked(const std::shared_ptr<PipelineRecipe>& r) {
+    std::vector<std::shared_ptr<PipelineRecipe>>& v = g_sibling_variants[r->ps_name];
+    const std::uint64_t k = sibling_variant_key(*r);
+    for (std::shared_ptr<PipelineRecipe>& o : v) {
+        if (sibling_variant_key(*o) == k) {
+            o = r;
+            return false;
+        }
+    }
+    if (v.size() >= 4) return false;
+    v.push_back(r);
+    return true;
+}
 std::vector<std::string> shader_passes(const std::string& ps) {
     std::vector<std::string> out;
     for (std::string e : shader_bundle_entries(ps)) {
@@ -22722,21 +22747,6 @@ std::atomic<std::uint64_t> g_prebuild_us{0};
 // First draws of native hull pipelines: took the prebuild's, took the start's (the manifest), built in order.
 std::atomic<std::uint64_t> g_prebuild_draws[3] = {};
 std::atomic<std::uint64_t> g_prebuild_checks[2] = {};  // BBHOST_HULL_PREBUILD_CHECK=1: create infos the same, different
-std::shared_ptr<PipelineRecipe> sibling_for(const std::string& ps, std::string* say, bool pass_level) {
-    std::lock_guard<std::mutex> lk(g_sibling_mu);
-    if (const auto it = g_sibling_recipes.find(ps); it != g_sibling_recipes.end()) {
-        if (say) *say = "its pixel shader's plain sibling (VS " + it->second->vs_name + ")";
-        return it->second;
-    }
-    if (!pass_level) return nullptr;
-    for (const std::string& pass : shader_passes(ps)) {
-        if (const auto p = g_pass_recipes.find(pass); p != g_pass_recipes.end()) {
-            if (say) *say = "a pass-level sibling (the " + pass + " pass's latest, " + p->second->vs_name + "+" + p->second->ps_name + ")";
-            return p->second;
-        }
-    }
-    return nullptr;
-}
 void queue_hull_prebuild(const std::string& ls) {
     if (!g_hull_prebuild || !g.device) return;
     PrecompileJob job;
@@ -22777,15 +22787,21 @@ const bool g_prebuild_report_set = [] {
     };
     return true;
 }();
-void hull_prebuild_sibling_arrived(const std::string& ps) {
+std::unordered_map<std::string, std::vector<std::string>> g_prebuild_ls_of_ps;  // under g_prebuild_mu: the LS names whose sets have it
+void hull_prebuild_sibling_arrived(const std::string& ps, bool new_variant) {
     if (!g_hull_prebuild) return;
     std::vector<std::string> waiting;
     {
         std::lock_guard<std::mutex> lk(g_prebuild_mu);
-        const auto it = g_prebuild_waiting.find(ps);
-        if (it == g_prebuild_waiting.end()) return;
-        waiting = std::move(it->second);
-        g_prebuild_waiting.erase(it);
+        if (const auto it = g_prebuild_waiting.find(ps); it != g_prebuild_waiting.end()) {
+            waiting = std::move(it->second);
+            g_prebuild_waiting.erase(it);
+        }
+        // Another fixed state of a pixel shader whose sets were built: those sets again, from it.
+        if (new_variant) {
+            if (const auto it = g_prebuild_ls_of_ps.find(ps); it != g_prebuild_ls_of_ps.end()) waiting.insert(waiting.end(), it->second.begin(), it->second.end());
+        }
+        if (waiting.empty()) return;
     }
     std::sort(waiting.begin(), waiting.end());
     waiting.erase(std::unique(waiting.begin(), waiting.end()), waiting.end());
@@ -22834,18 +22850,29 @@ void hull_prebuild_job(Precompiler& w, const PrecompileJob& job) {
                 g_prebuild_n[6].fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
-            std::string say;
-            const std::shared_ptr<PipelineRecipe> sib = sibling_for(ps, &say, false);
-            if (!sib) {
-                std::lock_guard<std::mutex> lk(g_prebuild_mu);
-                g_prebuild_waiting[ps].push_back(ls);
-                g_prebuild_n[2].fetch_add(1, std::memory_order_relaxed);
-                continue;
+            std::vector<std::shared_ptr<PipelineRecipe>> sibs;
+            {
+                std::lock_guard<std::mutex> lk(g_sibling_mu);
+                if (const auto it = g_sibling_variants.find(ps); it != g_sibling_variants.end()) sibs = it->second;
             }
+            {
+                std::lock_guard<std::mutex> lk(g_prebuild_mu);
+                if (sibs.empty()) {
+                    g_prebuild_waiting[ps].push_back(ls);
+                    g_prebuild_n[2].fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                std::vector<std::string>& of = g_prebuild_ls_of_ps[ps];
+                if (std::find(of.begin(), of.end(), ls) == of.end()) of.push_back(ls);
+            }
+            for (std::size_t vi = 0; vi < sibs.size(); ++vi)
             for (const LayoutCopy& lay : copies) {
-                char key[160];
-                std::snprintf(key, sizeof(key), "%s:%016llx:%s:%s:%s", ls.c_str(), static_cast<unsigned long long>(lay.fetch_hash), set.hs.c_str(),
-                              set.ds.c_str(), ps.c_str());
+                const std::shared_ptr<PipelineRecipe> sib = sibs[vi];
+                const std::string say = "its pixel shader's plain sibling " + std::to_string(vi + 1) + " of " + std::to_string(sibs.size()) + " (VS " +
+                                        sib->vs_name + ")";
+                char key[192];
+                std::snprintf(key, sizeof(key), "%s:%016llx:%s:%s:%s:%016llx", ls.c_str(), static_cast<unsigned long long>(lay.fetch_hash),
+                              set.hs.c_str(), set.ds.c_str(), ps.c_str(), static_cast<unsigned long long>(sibling_variant_key(*sib)));
                 {
                     std::lock_guard<std::mutex> lk(g_prebuild_mu);
                     if (!g_prebuild_done.insert(key).second) continue;
@@ -22930,12 +22957,14 @@ void recipe_shadow_note(const GfxPipeline& pl, const DrawState& s, const GfxFixe
     if (!recipe_tessellated(s)) {
         if (s.gs || pl.recipe->ps_name.empty()) return;
         const std::vector<std::string> passes = shader_passes(pl.recipe->ps_name);
+        bool new_variant = false;
         {
             std::lock_guard<std::mutex> lk(g_sibling_mu);
             g_sibling_recipes[pl.recipe->ps_name] = pl.recipe;
             for (const std::string& pass : passes) g_pass_recipes[pass] = pl.recipe;
+            new_variant = note_sibling_variant_locked(pl.recipe);
         }
-        hull_prebuild_sibling_arrived(pl.recipe->ps_name);
+        hull_prebuild_sibling_arrived(pl.recipe->ps_name, new_variant);
         return;
     }
     if (!g_log_tess_creations || !s.tess_native || override_gen()) return;
@@ -22960,6 +22989,7 @@ void recipe_shadow_note(const GfxPipeline& pl, const DrawState& s, const GfxFixe
     }
     std::string why;
     std::shared_ptr<PipelineRecipe> synth;
+    std::vector<std::pair<std::string, std::shared_ptr<PipelineRecipe>>> extra;  // the other plain fixed states' synthesized recipes
     if (sib) {
         // The layout copy whose elements are the draw's (a prebuild builds each; a native hull pipeline's recipe keeps no
         // fetch shader - its LS lift takes the elements).
@@ -22992,8 +23022,26 @@ void recipe_shadow_note(const GfxPipeline& pl, const DrawState& s, const GfxFixe
                 }
             }
         }
-        if (found) synth = synth_hull_recipe({pl.recipe->ls.name, pl.recipe->hs.name, pl.recipe->vs_name, pl.recipe->ps_name}, lay, *sib, why);
-        else why = "no copy of the LS's input layout with the draw's vertex elements";
+        if (found) {
+            synth = synth_hull_recipe({pl.recipe->ls.name, pl.recipe->hs.name, pl.recipe->vs_name, pl.recipe->ps_name}, lay, *sib, why);
+            // The pixel shader's other plain fixed states, each against the draw too (which one is the draw's).
+            std::vector<std::shared_ptr<PipelineRecipe>> sibs;
+            {
+                std::lock_guard<std::mutex> lk(g_sibling_mu);
+                if (const auto it = g_sibling_variants.find(pl.recipe->ps_name); it != g_sibling_variants.end()) sibs = it->second;
+            }
+            for (std::size_t k = 0; k < sibs.size(); ++k) {
+                if (sibs[k] == sib) continue;
+                std::string w;
+                if (auto r = synth_hull_recipe({pl.recipe->ls.name, pl.recipe->hs.name, pl.recipe->vs_name, pl.recipe->ps_name}, lay, *sibs[k], w)) {
+                    extra.emplace_back("its pixel shader's plain sibling " + std::to_string(k + 1) + " of " + std::to_string(sibs.size()) + " (VS " +
+                                           sibs[k]->vs_name + ")",
+                                       std::move(r));
+                }
+            }
+        } else {
+            why = "no copy of the LS's input layout with the draw's vertex elements";
+        }
     } else {
         why = "no plain sibling of its pixel shader, nor of its pass, drawn before it";
     }
@@ -23105,9 +23153,17 @@ void recipe_shadow_note(const GfxPipeline& pl, const DrawState& s, const GfxFixe
     Precompiler& w = precompiler();
     {
         std::lock_guard<std::mutex> lk(w.mu);
+        for (auto& [say, r] : extra) {
+            PrecompileJob x;
+            x.name = pl.name + " from " + say;
+            x.type = 10;
+            x.recipe = r;
+            x.shadow_parts = job.shadow_parts;
+            w.jobs.push_back(std::move(x));
+        }
         w.jobs.push_back(std::move(job));
     }
-    w.cv.notify_one();
+    w.cv.notify_all();
 }
 // The worker's half: the synthesized recipe laid out as replay_recipe builds
 // one (no Vulkan pipeline), its content key's parts against the draw's.
