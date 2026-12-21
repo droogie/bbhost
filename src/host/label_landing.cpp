@@ -122,7 +122,8 @@ bool g_idle = false;       // under g_mu: the thread waits for a batch (only the
 std::atomic<std::uint64_t> g_landed{0};
 std::atomic<std::uint64_t> g_landing{0};  // landing(): raised before the writes are stored
 std::atomic<bool> g_started{false};
-std::atomic<void (*)(std::uint64_t)> g_before_land{nullptr};  // set_before_land
+constexpr int kBeforeLand = 4;
+std::atomic<void (*)(std::uint64_t)> g_before_land[kBeforeLand] = {};  // set_before_land
 bool g_on_thread = false;  // under g_mu: the thread is landing (for the counts)
 
 // Counts, under g_mu unless atomic.
@@ -254,7 +255,11 @@ void store(const Entry& w, const Batch& b) {
 
 // Lands every batch of a submission before `completed`, in order.
 void land_locked(std::uint64_t completed) {
-    if (auto* f = g_before_land.load(std::memory_order_acquire); f && completed > g_landed.load(std::memory_order_relaxed)) f(completed);
+    if (completed > g_landed.load(std::memory_order_relaxed)) {
+        for (auto& h : g_before_land) {
+            if (auto* f = h.load(std::memory_order_acquire)) f(completed);
+        }
+    }
     bool any = false;
     const std::uint64_t t = g_batches.empty() ? 0 : now_ns();
     if (completed > g_landing.load(std::memory_order_relaxed)) g_landing.store(completed, std::memory_order_release);
@@ -317,7 +322,12 @@ void thread_main() {
 
 bool on() { return g_on; }
 bool waits_block() { return g_block; }
-void set_before_land(void (*f)(std::uint64_t completed)) { g_before_land.store(f, std::memory_order_release); }
+void set_before_land(void (*f)(std::uint64_t completed)) {
+    for (auto& h : g_before_land) {
+        void (*none)(std::uint64_t) = nullptr;
+        if (h.load(std::memory_order_acquire) == f || h.compare_exchange_strong(none, f, std::memory_order_acq_rel)) return;
+    }
+}
 
 void start(const Hooks& hooks) {
     if (g_started.exchange(true)) return;

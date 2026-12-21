@@ -101,8 +101,9 @@ std::uint64_t landed();
 std::uint64_t writes_landed();
 // A diagnostic's look at memory just before the labels of every submission
 // before `completed` land, while nothing has been told they have run (the
-// renderer's race census, BBHOST_VB_RACE): called with the landing's lock
-// held, from whichever thread lands them; it must take no lock but its own.
+// renderer's race census, BBHOST_VB_RACE; the copy-backs made early,
+// host/vertex_recorded.h): called with the landing's lock held, from whichever
+// thread lands them; it must take no lock but its own. Up to four, each once.
 void set_before_land(void (*f)(std::uint64_t completed));
 // Until landed() > seen or the timeout; true when it is.
 bool wait_landed_past(std::uint64_t seen, std::chrono::microseconds timeout);

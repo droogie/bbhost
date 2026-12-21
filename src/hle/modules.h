@@ -78,6 +78,9 @@ bool hle_kernel_write_watch(std::uint64_t va, std::size_t len, WriteWatch& w);  
 // The same over the range's GPU alias, when it has one (writes through it do
 // not touch the CPU view's pages): the alias address, or 0.
 std::uint64_t hle_kernel_write_watch_alias(std::uint64_t va, std::size_t len, WriteWatch& w);
+// Every guest view (CPU mappings read/write, GPU aliases) of the bytes behind [va, va+len), up to `max` into `out`;
+// 0 when they are not direct memory or a CPU view is not plain read/write (core/access_watch.h).
+int hle_kernel_dmem_views(std::uint64_t va, std::uint64_t len, std::uint64_t* out, int max);
 // Queue command buffers for the command-processor thread; `done` runs after they execute.
 // queue_id 0 = graphics ring; compute rings use their sceGnmMapComputeQueue id.
 // `ce_cbs` are the constant-engine buffers (the CCBs) paired with `cbs` by

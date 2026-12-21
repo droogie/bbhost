@@ -82,6 +82,7 @@ add_executable(bbhost
   src/main.cpp
   src/core/memory.cpp
   src/core/write_watch.cpp
+  src/core/access_watch.cpp
   src/core/elf.cpp
   src/core/imports.cpp
   src/core/thunk.cpp

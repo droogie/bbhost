@@ -228,6 +228,11 @@ __attribute__((no_stack_protector, always_inline)) inline std::uint32_t next_seq
 
 bool write_watch_enabled() { return g_enabled && !g_arming_off.load(std::memory_order_relaxed); }
 
+bool write_watch_page_armed(std::uint64_t va) {
+    const Entry* e = entry_of(va >> kPageShift);
+    return e && e->load(std::memory_order_acquire) != 0;
+}
+
 bool write_watch_arm_locked(std::uint64_t va, std::size_t len, WriteWatch& w) {
     w.armed = 0;
     if (!write_watch_enabled() || !len) return false;

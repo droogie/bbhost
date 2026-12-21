@@ -120,6 +120,10 @@ std::size_t write_watch_fread(void* p, std::size_t size, std::size_t n, std::FIL
 // every watched page in it counts as written.
 void write_watch_forget(std::uint64_t va, std::size_t len);
 
+// Whether the 4 KiB page at `va` was ever armed (its entry is the watch's):
+// another protection of it would fight the watch's (core/access_watch.h).
+bool write_watch_page_armed(std::uint64_t va);
+
 // Diagnostics: the watch's arming, and each page's entry, as text.
 void write_watch_describe(std::uint64_t va, std::size_t len, const WriteWatch& w, char* out, std::size_t cap);
 

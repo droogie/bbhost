@@ -7,6 +7,7 @@
 #include "host/frame_stats.h"
 #include "engine/gx_resources.h"
 #include "core/write_watch.h"
+#include "core/access_watch.h"
 #include "hle/modules.h"
 #include "hle/common.h"
 #include "hle/platform.h"
@@ -517,6 +518,7 @@ std::vector<MappedRegion> maps_cut_locked(std::uintptr_t lo, std::uintptr_t hi) 
     // longer what it uploaded, and the GX resources whose memory it was are
     // dead as far as their memory goes (engine/gx_resources.h).
     write_watch_forget(lo, hi - lo);
+    access_watch_forget(lo, hi - lo);
     gx_resources_memory_released(lo, hi - lo);
     return removed;
 }
@@ -607,6 +609,7 @@ int protect_range(std::uintptr_t addr, std::uint64_t len, int prot) {
     // Again, now the protection is the guest's: a watch armed between the
     // records changing and the mprotect above has just been undone by it.
     write_watch_forget(addr, len);
+    access_watch_forget(addr, len);
     gx_resources_memory_protected(addr, len, prot);
     return ok ? 0 : sce_err(EACCES);
 }
@@ -656,6 +659,30 @@ std::uint64_t hle_kernel_write_watch_alias(std::uint64_t va, std::size_t len, Wr
         }
     }
     return 0;
+}
+
+// Every guest view of the bytes behind [va, va+len): the CPU mappings of its
+// physical memory (read/write, not execute, or none is given) and their GPU
+// aliases. For core/access_watch.h, which closes them all over a window.
+int hle_kernel_dmem_views(std::uint64_t va, std::uint64_t len, std::uint64_t* out, int max) {
+    if (!len || max <= 0) return 0;
+    std::lock_guard<std::mutex> lock(g_dmem_mu);
+    std::int64_t phys = -1;
+    for (const auto& r : g_maps) {
+        if (r.dmem && r.phys >= 0 && va >= r.start && va + len <= r.start + r.len) {
+            phys = r.phys + static_cast<std::int64_t>(va - r.start);
+            break;
+        }
+    }
+    if (phys < 0) return 0;
+    int n = 0;
+    for (const auto& r : g_maps) {
+        if (!r.dmem || r.phys < 0 || phys < r.phys || static_cast<std::uint64_t>(phys) + len > static_cast<std::uint64_t>(r.phys) + r.len) continue;
+        if (!r.alias_of && (r.prot & (kProtCpuRead | kProtCpuWrite | kProtCpuExec)) != (kProtCpuRead | kProtCpuWrite)) return 0;
+        if (n == max) return 0;
+        out[n++] = r.start + static_cast<std::uint64_t>(phys - r.phys);
+    }
+    return n;
 }
 
 std::uint64_t hle_kernel_dmem_high() {

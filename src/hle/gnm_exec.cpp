@@ -5,6 +5,7 @@
 // skipped. Draw/dispatch state is ignored here (the renderer owns it).
 #include "hle/common.h"
 #include "core/profile.h"
+#include "core/access_watch.h"
 #include "core/portable.h"
 #include "engine/frame_rate.h"
 #include "core/host_clock.h"
@@ -2706,6 +2707,7 @@ void cp_thread(Queue* q, int id) {
         std::snprintf(name, sizeof(name), "bb-cp%d", id);
         host_thread_set_name(name);
         if (id == 0) gxvk_lists::cp_thread_note(host_thread_cpu_clock());  // its CPU time, for the recorder's rest
+        if (id == 0) access_watch_host_thread();  // its accesses are the host's own (core/access_watch.h)
         // Above the guest's threads on Windows: the game's frame waits on
         // this one, and a GX worker that took its core delayed every draw
         // behind it (core/host_clock.h, BBHOST_THREAD_PRIO=0).

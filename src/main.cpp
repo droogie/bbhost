@@ -12,6 +12,7 @@
 #include "core/legacy_cpu.h"
 #include "core/win_watch.h"
 #include "core/write_watch.h"
+#include "core/access_watch.h"
 #include "engine/addr.h"
 #include "engine/guest.h"
 #include "engine/np_test.h"
@@ -762,6 +763,7 @@ void hle_watch_report() {
 
 // SIGTRAP: single-step landing after we allowed an out-of-range write; re-arm.
 void on_trap(int sig, siginfo_t*, void* ctx) {
+    if (access_watch_on_trap(ctx)) return;  // a watched page's single step (core/access_watch.h)
     if (legacy_cpu_on_sigtrap(ctx)) return;  // a branch into a rewritten site's int3s (core/legacy_cpu.h)
     auto* uc = static_cast<ucontext_t*>(ctx);
     const std::uint64_t bp = g_bp_va.load();
@@ -1041,6 +1043,10 @@ __attribute__((no_stack_protector)) void on_segv_entry(int sig, siginfo_t* info,
         if (page_ok(rbp + 8) && ((rbp + 8) >> 12) == (rsp >> 12)) frame[7] = *reinterpret_cast<const std::uint64_t*>(rbp + 8);
     }
     if (sig == SIGSEGV && write_watch_on_fault(reinterpret_cast<std::uint64_t>(info->si_addr), is_write, frame)) {
+        return;
+    }
+    // BBHOST_COPYBACK_WATCH=1 (checks): a CPU access to memory a copy-back was made into early (core/access_watch.h).
+    if (sig == SIGSEGV && access_watch_on_fault(reinterpret_cast<std::uint64_t>(info->si_addr), is_write, ctx)) {
         return;
     }
     on_segv(sig, info, ctx);
