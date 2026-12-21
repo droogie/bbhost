@@ -252,7 +252,42 @@ about 80). Every pipeline a draw creates is recorded in
 all again on the precompile workers, its optimized link included, so what
 an earlier run has drawn is not compiled again when it comes into view
 (`tools/pipeline_list.py` makes a list of them that names the programs
-instead of holding them). There are two compilers:
+instead of holding them).
+
+**Loading screens wait for their shaders.** While a loading screen is up,
+the shaders that load queued - the pipeline libraries, pixel shaders and
+twins its new objects asked for - are that load's own work, and the
+loading screen stays until they are built: the game's own load state is
+held, its minimum-time countdown kept from running out, so the world's
+first frames do not build what the load could have. Only a load that
+queued work waits (a warm load does not), 10 s at most
+(`BBHOST_LOAD_HOLD_S`); `BBHOST_LOAD_HOLD=0` turns it off.
+`BBHOST_LOAD_HOLD_BOOT=1` (off by default) also counts the start's queue
+as the first load's work on a cold start - the translation cache empty, or
+the pixel shader libraries building at over twice this device's own warm
+pace (`precompile-start.txt` beside the pipeline cache): on an RTX 4090 a
+10 s wait took the first frames' hitches from 2.0 s to 0.9 s and the
+Forbidden Woods' from 1.2 s to 0.8 s (cold starts, three rounds each). The
+precompile workers run below normal priority (`BBHOST_PRECOMPILE_NICE=0`:
+normal), and on a discrete GPU fewer of them run for 10 s after a wait
+(`BBHOST_LOAD_HOLD_QUIET_S`), which took the first frames' hitches down by
+a further 29%.
+
+**Tessellated meshes' pipelines ahead of their draws**
+(`BBHOST_HULL_PREBUILD=1` with `BBHOST_TESS_DYNAMIC_STRIDE=1`; off by
+default). GX creates every hull, domain and LS program at the start, but a
+native hull pipeline also needs its mesh's input layout, which comes with
+the place's load. When the layout arrives, the bundles' names give the LS
+its hull, domain and pixel shaders (an instanced, skinned or clip variant
+takes the plain entry's hull and domain shaders), the fixed state comes
+from a plain pipeline of the same pixel shader, and the pipeline is built
+on a worker as that load's own work; its first draw takes it by its
+content key. The mesh's vertex stride is only known at the draw, so the
+pipeline takes it as dynamic state. `BBHOST_HULL_PREBUILD_CHECK=1` has each
+first draw that would take one build its own instead and compare the two
+create infos part by part (the stages by their SPIR-V).
+
+There are two compilers:
 
 - the *translator* (`src/gcn/translate.cpp`) reproduces the GCN program's
   execution faithfully - one invocation per lane, with the execution mask as
