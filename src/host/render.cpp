@@ -396,6 +396,9 @@ struct GfxPipeline {
     bool uniform_layout = false;
     std::uint32_t cb_uniform[2] = {};
     bool uniform_refused = false;  // refused: a stage reads uniform buffers beside one that does not fit the uniform layout
+    // Its vertex and pixel stages' buffers a lift may read as uniform buffers (gcn::cb_uniform_mask; the candidates its
+    // draws resolve uniform forms for), worked out at its first draw: -1 until then (std::atomic_ref).
+    std::int64_t cb_candidates[2] = {-1, -1};
     // A pass of the game's velocity map (the motion blur's) by its pixel
     // shader, for the upscaler's motion (upscale_pass.cpp): the scale its
     // velocity is written with is that shader's constant `velo_dw` (and the
@@ -19469,8 +19472,9 @@ void report() {
 // draw to the stage's translation (the draw path's lean choice).
 void resolve_uniform_forms(const gcn::TranslateResult& meta, const gcn::StageParams& params, const VkDescriptorBufferInfo* infos,
                            std::uint32_t uniform, VkDescriptorBufferInfo* uniform_infos, std::uint32_t* uniform_ok) {
-    for (std::size_t i = 0; i < meta.buffers.size() && i < 32; ++i) {
-        if (!((uniform >> i) & 1) || !((params.cb_valid >> i) & 1)) continue;
+    const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>(meta.buffers.size(), gcn::kMaxBuffers));  // the params' arrays
+    for (std::uint32_t m = uniform & params.cb_valid & ((1u << n) - 1u); m; m &= m - 1) {
+        const std::uint32_t i = static_cast<std::uint32_t>(__builtin_ctz(m));
         const VkDescriptorBufferInfo& in = infos[i];
         if (!in.buffer || in.buffer == g.dummy_ssbo) continue;
         const VkDeviceSize first = in.offset + VkDeviceSize{params.cb_bias_dw[i]} * 4;
@@ -29367,9 +29371,17 @@ static bool draw_impl(const GpuDraw& d) {
         }
         const bool census_cb = g_draw_census == 2 && st < 2 && meta.buffers.size() <= 16;
         cb_census::t_stage = st == 0 ? cb_census::kVs : cb_census::kPs;
-        cb_uniform_cand[st] = g.cb_uniform_dwords && cb_push_on()
-                                  ? gcn::cb_uniform_mask(meta.buffers, g.cb_uniform_dwords, st == 0 ? gcn::Stage::Vertex : gcn::Stage::Pixel)
-                                  : 0;
+        {
+            std::atomic_ref<std::int64_t> cached(pl.cb_candidates[st]);  // the stage's buffers are the pipeline's: once
+            std::int64_t cand = cached.load(std::memory_order_relaxed);
+            if (cand < 0) {
+                cand = g.cb_uniform_dwords && cb_push_on()
+                           ? gcn::cb_uniform_mask(meta.buffers, g.cb_uniform_dwords, st == 0 ? gcn::Stage::Vertex : gcn::Stage::Pixel)
+                           : 0;
+                cached.store(cand, std::memory_order_relaxed);
+            }
+            cb_uniform_cand[st] = static_cast<std::uint32_t>(cand);
+        }
         resolve_stage_buffers(meta, params.user_sgpr, params, buffer_infos, onepass_given ? nullptr : gx_stage[st], cb_exact_bindings(), nullptr,
                               gate || camera || velo || census_cb ? gate_bases : nullptr, cb_uniform_cand[st], cb_uniform_infos[st],
                               &cb_uniform_ok[st], cb_uniform_bases[st]);
