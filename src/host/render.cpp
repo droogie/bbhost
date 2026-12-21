@@ -9775,18 +9775,39 @@ Precompiler& precompiler() {
     }();
     return *p;
 }
+// On by default on a discrete GPU, off on an integrated one until it is
+// measured there (the Steam Deck at 15 W): `name`=1 or =0 sets it anywhere.
+// Asked once the device is known (a job's, a compile's), and kept.
+bool on_discrete_by_default(const char* name, std::atomic<int>& v) {
+    int k = v.load(std::memory_order_relaxed);
+    if (k >= 0) return k != 0;
+    if (const char* e = std::getenv(name); e && *e) {
+        k = e[0] == '1' ? 1 : 0;
+    } else {
+        if (!g.phys) return false;  // no device yet: asked again
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(g.phys, &props);
+        k = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1 : 0;
+    }
+    v.store(k, std::memory_order_relaxed);
+    return k != 0;
+}
 // A job's load (PrecompileJob::load) and where it goes: while a loading screen
-// is up, that load's number and the front; before the first in-game frame with
-// BBHOST_LOAD_HOLD_BOOT=1, the next load's at the back; otherwise none.
-const bool g_load_hold_boot = [] {
-    const char* e = std::getenv("BBHOST_LOAD_HOLD_BOOT");
-    return e && e[0] == '1';
-}();
+// is up, that load's number and the front; before the first in-game frame,
+// with the boot rule on, the next load's at the back; otherwise none.
+// The boot rule (BBHOST_LOAD_HOLD_BOOT: a cold start's first load also waits
+// for the start's queue, precompile_start_cold) is on by default on a
+// discrete GPU - the RTX 4090's exclusive rounds: a 10 s cap at the knee of
+// its curve, warm loads unchanged - and off on an integrated one for now.
+bool load_hold_boot() {
+    static std::atomic<int> v{-1};
+    return on_discrete_by_default("BBHOST_LOAD_HOLD_BOOT", v);
+}
 void precompile_queue_own(Precompiler& w, PrecompileJob job) {  // under w.mu
     if (precompile_loading_now()) {
         job.load = precompile_load_seq();
         job.front = true;
-    } else if (g_load_hold_boot && !world_reached()) {
+    } else if (load_hold_boot() && !world_reached()) {
         job.load = precompile_load_seq() + 1;  // the next loading screen's: the first in-game load's
         job.boot = true;
         ++w.boot_pending[job.load];
@@ -10367,8 +10388,10 @@ void precompile_salted(const std::string& name, std::uint64_t key, bool vertex, 
     t_library_owner = nullptr;
 }
 
-// The pixel shaders' clip twins (BBHOST_PREDICT_PS_CLIP=1; off by default
-// until it is measured where compile headroom is short - the Steam Deck's
+// The pixel shaders' clip twins (BBHOST_PREDICT_PS_CLIP; on by default on a
+// discrete GPU - the RTX 4090's exclusive rounds: Moonside Lake's first visit
+// 1668 ms of hitches to 580, with the hull prebuild - and off on an integrated
+// one until it is measured where compile headroom is short, the Steam Deck's
 // 901 more compiles at its first start): a
 // draw of a vertex shader with clip distances discards by them in its pixel
 // shader (ps_clip_discard_count), a variant only the pair decides - at Moonside
@@ -10378,10 +10401,10 @@ void precompile_salted(const std::string& name, std::uint64_t key, bool vertex, 
 // "GXFlver_X_Fwd.ppo" and "GXFlver_X_Fwd_[A].ppo"): when both of a pair were
 // compiled at creation, the pixel shader's twin for the pair's clip_discard
 // is queued behind the other jobs, as the vertex shaders' twins are.
-const bool g_predict_ps_clip = [] {
-    const char* e = std::getenv("BBHOST_PREDICT_PS_CLIP");
-    return e && e[0] == '1';
-}();
+bool predict_ps_clip() {
+    static std::atomic<int> v{-1};
+    return on_discrete_by_default("BBHOST_PREDICT_PS_CLIP", v);
+}
 // The pair's clip_discard, as ps_clip_discard_count gives it: the count, and
 // the location past every param the vertex shader exports and the pixel
 // shader reads; 0 past location 29.
@@ -10430,7 +10453,7 @@ void queue_ps_clip_twins(Precompiler& w, const PrecompileJob& from, const std::v
 // A vertex shader with clip distances, compiled: its pixel shaders' twins,
 // for those compiled already (the others queue theirs as they are).
 void note_clip_vs(Precompiler& w, const PrecompileJob& job, std::uint32_t count, int used) {
-    if (!g_predict_ps_clip) return;
+    if (!predict_ps_clip()) return;
     const std::vector<std::string>& partners = shader_bundle_pixel_partners(job.name);  // outside the lock: reads the bundles once
     std::vector<std::pair<std::string, std::uint32_t>> want;
     {
@@ -10448,7 +10471,7 @@ void note_clip_vs(Precompiler& w, const PrecompileJob& job, std::uint32_t count,
 // A pixel shader compiled: its twins for the vertex shaders with clip
 // distances it is drawn with that were compiled already.
 void note_clip_ps(Precompiler& w, const PrecompileJob& job) {
-    if (!g_predict_ps_clip) return;
+    if (!predict_ps_clip()) return;
     const std::vector<std::string>& partners = shader_bundle_vertex_partners(job.name);
     std::vector<std::pair<std::string, std::uint32_t>> want;
     {

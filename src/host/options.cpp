@@ -336,9 +336,11 @@ Setting g_set[kSettingCount] = {
     // read at each load's end, so a change applies at the next.
     {"finish_shaders", "Finish shaders at loading screens", {"Off", "On"}, 1,
      "On: on a first visit after an update or a graphics driver change, the loading screen can stay up to 10 seconds "
-     "longer while the area's shaders are built, so the area does not stutter as it appears. Loads whose shaders are "
-     "already built never wait. Off: the area appears as soon as it is loaded and builds its shaders as it is drawn. "
-     "Applies at the next loading screen.",
+     "longer while the area's shaders are built, so the area does not stutter as it appears. With a dedicated graphics "
+     "card the first loading screen after such a start also waits for the shaders the start is still building, and the "
+     "start builds more of the variants areas need (integrated graphics do neither yet). Loads whose shaders are already "
+     "built never wait, nor does joining another player's world. Off: the area appears as soon as it is loaded and "
+     "builds its shaders as it is drawn. Applies at the next loading screen.",
      false},
     // The game's frames a second, counted as they start (host/window.cpp,
     // host_fps_frame_start), with how busy the GPU is beside it.

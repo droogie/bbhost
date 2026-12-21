@@ -262,16 +262,29 @@ held, its minimum-time countdown kept from running out, so the world's
 first frames do not build what the load could have. Only a load that
 queued work waits (a warm load does not), 10 s at most
 (`BBHOST_LOAD_HOLD_S`); `BBHOST_LOAD_HOLD=0` turns it off.
-`BBHOST_LOAD_HOLD_BOOT=1` (off by default) also counts the start's queue
-as the first load's work on a cold start - the translation cache empty, or
+On a discrete GPU the first load of a cold start also counts the start's
+queue as its own work (`BBHOST_LOAD_HOLD_BOOT=0` turns that off, `=1` turns
+it on elsewhere; integrated GPUs keep it off until they are measured) - a
+cold start: the translation cache empty, or
 the pixel shader libraries building at over twice this device's own warm
 pace (`precompile-start.txt` beside the pipeline cache): on an RTX 4090 a
 10 s wait took the first frames' hitches from 2.0 s to 0.9 s and the
-Forbidden Woods' from 1.2 s to 0.8 s (cold starts, three rounds each). The
+Forbidden Woods' from 1.2 s to 0.8 s (cold starts, three rounds each; a
+longer cap added under 0.1 s, as the start's queue drains by 11.5 s), and
+warm starts load as before (4.82 s against 4.86 s). A load into another
+player's world never waits, nor one while the online state is in doubt (a
+join on its way, a room being left or hosted with others in it): a host's
+game sends a visitor back if it is long on the way. The
 precompile workers run below normal priority (`BBHOST_PRECOMPILE_NICE=0`:
 normal), and on a discrete GPU fewer of them run for 10 s after a wait
 (`BBHOST_LOAD_HOLD_QUIET_S`), which took the first frames' hitches down by
-a further 29%.
+a further 29%. On a discrete GPU the start also builds the pixel shaders'
+clip twins (`BBHOST_PREDICT_PS_CLIP`, off on integrated GPUs until
+measured): a vertex shader with clip distances makes its pixel shader
+discard by them, a variant only the pair decides, so it was built where
+the pair was first drawn - four libraries of ~120 ms each as Moonside Lake
+came into view. With them and the hull prebuild, Moonside's first visit
+lost 580 ms to hitches against 1,668 ms (cold, three rounds).
 
 **Tessellated meshes' pipelines ahead of their draws**
 (`BBHOST_HULL_PREBUILD=1` with `BBHOST_TESS_DYNAMIC_STRIDE=1`; off by
@@ -1776,6 +1789,9 @@ another thread before the capture read it.
 | `BBHOST_CAPTURE_DRAW` + `drawreplay` | captures one draw with its inputs and replays it outside the game; `BBHOST_CAPTURE_DISPATCH` does the same for a compute dispatch |
 | `tools/area_check.py` | twelve places in the game measured the same way every time - frame times, GPU time, draws by how their pixel shader ran, compiles, frames and lift checks - and two builds compared against their own noise ([area-check.md](area-check.md)) |
 | `BBHOST_VK_VALIDATE=1` | runs with the Vulkan validation layer |
+| `BBHOST_LOAD_HOLD=0`, `BBHOST_LOAD_HOLD_S`, `BBHOST_LOAD_HOLD_BOOT`, `BBHOST_LOAD_HOLD_QUIET_S` | the loading screens' wait for their shaders: off; its cap (10 s); a cold start's queue counted as its first load's (on on discrete GPUs, off on integrated ones until measured; `0`/`1`); fewer precompile workers that long after a wait (10 s on discrete GPUs) - see **Loading screens wait for their shaders** above |
+| `BBHOST_PREDICT_PS_CLIP` | the pixel shaders' clip twins built at the start (on on discrete GPUs, off on integrated ones until measured; `0`/`1`) |
+| `BBHOST_HULL_PREBUILD=1`, `BBHOST_TESS_DYNAMIC_STRIDE=1`, `BBHOST_HULL_PREBUILD_CHECK=1`, `BBHOST_HULL_PREBUILD_ONLY` | tessellated meshes' pipelines built ahead of their draws (off by default); the check against the in-order build; the sets to keep it to - see **Tessellated meshes' pipelines ahead of their draws** above |
 | `BBHOST_VA_TRACE=1` | logs every guest-memory import made, put in place, retired and freed, every window whose page-table entries move, every device buffer made through `create_dev_buffer` with its owner and every staging or scratch chunk freed (`va:` lines, the wall clock in seconds and microseconds, to match `journalctl -k -o short-unix`); a device fault report then looks its addresses up in them. `=2` adds the driver's own binds and unbinds where it reports them (VK_EXT_device_address_binding_report) |
 | `BBHOST_VA_KEEP` | without the trace, the same events of ours (imports and buffers let go and freed) kept in a ring of 65,536, not logged, where the device reports its faults and is not NVIDIA's; a device fault's report then lists what last lived at its address and how long ago it went. `=2` keeps the driver's unbinds too (images and buffers freed, by type and handle; the newest names the kind of read that faulted), at 4% of the frame rate uncapped on a Radeon 8060S, so only when asked; `=0` keeps nothing. Added after a page fault after long play (2026-12-18) that the report could only place outside every import |
 | `BBHOST_GPU_PROFILE=1` | per-pass GPU timings |
