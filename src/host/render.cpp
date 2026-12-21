@@ -22132,6 +22132,9 @@ struct ContentParts {
     std::uint32_t head[11] = {};  // linked, gs, topology, polygon, clamp, lean, layout only, formats from params, clip discard, raster discard, GL clip
     ContentTess tess{};
     std::uint32_t vi_elements = 0, vi_bindings = 0, vi_attributes = 0;
+    std::uint32_t rest_fields[8] = {};  // cull, front face, depth test, depth write, bounds, stencil, compare, bias (a whole pipeline's)
+    float rest_bias[3] = {};
+    VkStencilOpState rest_front{}, rest_back{};
 };
 ContentParts content_parts(const GfxPipeline& pl, const DrawState& s, const GfxFixedState& f, const VertexInputPlan* vi, bool linked) {
     ContentParts p;
@@ -22155,6 +22158,12 @@ ContentParts content_parts(const GfxPipeline& pl, const DrawState& s, const GfxF
         const std::uint32_t r[8] = {static_cast<std::uint32_t>(f.cull_mode), static_cast<std::uint32_t>(f.front_face), f.depth_test, f.depth_write,
                                     f.depth_bounds_test, f.stencil_test, static_cast<std::uint32_t>(f.depth_compare), f.depth_bias};
         p.rest = fnv1a(r, sizeof(r));
+        std::memcpy(p.rest_fields, r, sizeof(r));
+        p.rest_bias[0] = f.bias_constant;
+        p.rest_bias[1] = f.bias_clamp;
+        p.rest_bias[2] = f.bias_slope;
+        p.rest_front = f.front;
+        p.rest_back = f.back;
         const float b[3] = {f.bias_constant, f.bias_clamp, f.bias_slope};
         p.rest = fnv1a(b, sizeof(b), p.rest);
         p.rest = fnv1a(&f.front, sizeof(f.front), p.rest);
@@ -22202,7 +22211,16 @@ std::string content_parts_diff(const ContentParts& a, const ContentParts& b) {
     for (int k = 0; k < 11; ++k) add(a.head[k] != b.head[k], kHead[k]);
     add(a.blends != b.blends, "blends");
     add(a.formats != b.formats, "formats");
-    add(a.rest != b.rest, "depth/stencil/cull");
+    if (a.rest != b.rest) {
+        static const char* const kRest[8] = {"cull", "front face", "depth test", "depth write", "depth bounds", "stencil", "depth compare", "depth bias"};
+        std::string what;
+        for (int k = 0; k < 8; ++k) {
+            if (a.rest_fields[k] != b.rest_fields[k]) what += std::string(what.empty() ? "" : " ") + kRest[k] + " " + std::to_string(a.rest_fields[k]) + "/" + std::to_string(b.rest_fields[k]);
+        }
+        if (std::memcmp(a.rest_bias, b.rest_bias, sizeof(a.rest_bias))) what += " bias values";
+        if (std::memcmp(&a.rest_front, &b.rest_front, sizeof(a.rest_front)) || std::memcmp(&a.rest_back, &b.rest_back, sizeof(a.rest_back))) what += " stencil ops";
+        d += std::string(d.empty() ? "" : ", ") + "depth/stencil/cull (" + what + ")";
+    }
     const ContentTess &x = a.tess, &y = b.tess;
     add(x.hw != y.hw || x.native != y.native || x.hull != y.hull || x.domain_level != y.domain_level || x.attrs != y.attrs, "tess flags");
     add(x.control_points != y.control_points, "control points");
