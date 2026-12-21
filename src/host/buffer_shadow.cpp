@@ -2489,7 +2489,7 @@ bool snap_take_locked(std::uint64_t bytes, VkDeviceSize& at) {
             if (list_resolve::draw_ctx_compare()) list_resolve::check_chunk(2, g.flushes, at, at + n, 0, kSnapRing);
         }
         c->snap_next = at + bytes;
-        c->snap_spans.add(at, bytes);  // (staged rings: folded at the submission)
+        if (staged_ring_on(kStagedSnap)) c->snap_spans.add(at, bytes);  // (staged rings: folded at the submission)
         list_resolve::count(list_resolve::kCtxSnapBytes, bytes);
         return true;
     }

@@ -289,19 +289,14 @@ run-bbhost.bat (`BBHOST_GPU_CHECKPOINTS=markers` before the command on Linux)
 marks the whole game, at some cost to the frame rate (`amd`, its first name,
 does the same). Overlays that hook Vulkan are a common cause: OBS's game capture is
 kept out automatically on AMD cards (`[video] obs_capture` changes that), and
-OBS's Window Capture records bbhost without any hook. The buffers the CPU
-writes every frame (the constants and parameters every draw reads, the vertex
-data the game rewrites) live in video memory the CPU does not touch on a
-graphics card since v0.2.41: the CPU writes a copy in system memory, and the
-card's copy engine moves what each batch of the GPU's work reads across while
-the batches before it are still drawing (a card whose driver offers no copy
-queue keeps them where v0.2.40 did). Until then the
-CPU wrote them into video memory directly, and an RTX 3070 Ti Laptop GPU lost
-the device in loading screens 5 times in 1,484 that way in November (in none of
-1,870 with them in system memory, which cost it about 3% of the frame rate
-where the GPU sets the pace). `set BBHOST_RINGS_STAGED=0` writes them into
-video memory directly again, as until v0.2.41; `set BBHOST_RINGS_IN_VRAM=0`
-keeps them in system memory, read across the bus.
+OBS's Window Capture records bbhost without any hook. If it happens in loading
+screens on an NVIDIA card under Windows, `set BBHOST_RINGS_IN_VRAM=0` keeps the
+buffers the CPU writes every frame (the constants and parameters every draw
+reads) in system memory instead of video memory: an RTX 3070 Ti Laptop GPU lost
+the device in loading screens 5 times in 1,484 with them in video memory in
+November and in none of 1,870 with them in system memory, which costs it about
+3% of the frame rate where the GPU sets the pace. Releases since run with them
+in video memory, as every release up to v0.2.39 did.
 
 **A crash just after arriving somewhere, with `fmod ring:` in the log.** FMOD,
 the game's sound library, lists every sound it has loaded, and it frees the one

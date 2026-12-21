@@ -1,7 +1,8 @@
 // The rings the CPU writes and the shaders read every draw - the params
 // blocks, the constant-buffer copies (with the draw pool's arena), the
 // rewritten vertex data and the middleware's geometry - staged on a discrete
-// GPU (gpu.cpp staged_rings_submit_locked): each ring is device-local memory
+// GPU when BBHOST_RINGS_STAGED asks (gpu.cpp staged_rings_submit_locked; by
+// default they keep v0.2.40's placement, see below): each ring is device-local memory
 // nobody maps, the CPU writes a host-memory copy of it at the same offsets,
 // and the ranges each submission's recording wrote are copied across before
 // its draws, on a transfer queue of their own (the card's copy engine, beside
@@ -12,12 +13,15 @@
 // ahead of each submission's work on the graphics queue with one barrier
 // between them and every read.
 //
-// Why: with the rings in video memory the CPU writes (the BAR), an RTX 3070
-// Ti Laptop GPU under Windows lost the device in 5 of 1,484 loading screens,
-// each in a draw reading these rings; in host memory 0 in 1,870, at 3.2-3.3%
-// of its frame rate where the GPU sets the pace, since every constant read
-// then crosses the bus. Staged, a byte crosses once, as a copy, and the
-// shaders read video memory.
+// Why it was made: with the rings in video memory the CPU writes (the BAR),
+// an RTX 3070 Ti Laptop GPU under Windows lost the device in 5 of 1,484
+// loading screens, each in a draw reading these rings; in host memory 0 in
+// 1,870, at 3.2-3.3% of its frame rate where the GPU sets the pace, since
+// every constant read then crosses the bus. Staged, a byte crosses once, as a
+// copy, and the shaders read video memory. Staged, the same laptop lost the
+// device in December at its second loading screen, in the same draw: the
+// CPU's writes into video memory were not the cause. So staging is a switch,
+// off by default, until that loss is understood.
 //
 // No barrier comes before the copies: a range is written again only in a
 // later lap of its ring, after the recordings that read it in the lap before
@@ -155,21 +159,22 @@ private:
 };
 
 // Where the rings go, from the device's kind and the switches (null or empty:
-// unset) - staged on a discrete GPU, which settle below makes v0.2.40's
-// placement where the card has no transfer queue for the copies.
-// BBHOST_RINGS_STAGED=0 keeps v0.2.40's placement (video memory the CPU
-// writes, each ring while its heap's budget has room); =compare stages and
-// reads one copied span in 64 back to check it (=graphics-compare on the
-// graphics queue, on_queue below); BBHOST_RINGS_IN_VRAM, the
+// unset). By default, or with BBHOST_RINGS_STAGED=0, v0.2.40's placement
+// (video memory the CPU writes, each ring while its heap's budget has room).
+// BBHOST_RINGS_STAGED=1 (any other value) stages them on a discrete GPU,
+// which settle below turns back into v0.2.40's placement where the card has
+// no transfer queue for the copies; =compare stages and reads one copied span
+// in 64 back to check it (=graphics-compare on the graphics queue, on_queue
+// below); BBHOST_RINGS_IN_VRAM, the
 // older switch, keeps the placements it named: =0 host memory everywhere, =1
 // video memory the CPU writes whatever the budget says. An integrated GPU
 // keeps its direct placement: its video memory is the same RAM, which a copy
 // would read and write again for nothing, and no integrated GPU lost the
 // device this way.
 enum class Placement {
-    kStaged,         // staged (a discrete GPU with a transfer queue, by default)
+    kStaged,         // staged (BBHOST_RINGS_STAGED=1 on a discrete GPU with a transfer queue)
     kStagedCompare,  // staged, and one copied span in 64 read back and compared (BBHOST_RINGS_STAGED=compare)
-    kVramByBudget,   // v0.2.40's: video memory the CPU writes while the budget has room (BBHOST_RINGS_STAGED=0)
+    kVramByBudget,   // v0.2.40's: video memory the CPU writes while the budget has room (a discrete GPU's default)
     kVramForced,     // video memory the CPU writes, the budget not asked (BBHOST_RINGS_IN_VRAM=1)
     kHost,           // host memory, read across the bus (BBHOST_RINGS_IN_VRAM=0)
     kDirect,         // an integrated GPU's placement (unchanged)
@@ -188,12 +193,12 @@ inline bool says(const char* s, const char* word) {
 inline Placement decide(bool integrated, const char* staged_env, const char* in_vram_env) {
     if (given(in_vram_env)) return in_vram_env[0] == '1' ? Placement::kVramForced : Placement::kHost;
     if (integrated) return Placement::kDirect;
-    if (given(staged_env) && staged_env[0] == '0') return Placement::kVramByBudget;
+    if (!STAGED_RINGS_MUTANT(11) && (!given(staged_env) || staged_env[0] == '0')) return Placement::kVramByBudget;
     if (says(staged_env, "compare") || (given(staged_env) && staged_env[0] == '2')) return Placement::kStagedCompare;
     return Placement::kStaged;
 }
-// Whether the copies go on a transfer-only queue of their own (where the device has one and timeline semaphores), beside
-// the graphics queue's work: by default; BBHOST_RINGS_STAGED=graphics (or graphics-compare) puts them on the graphics
+// Whether staged rings' copies go on a transfer-only queue of their own (where the device has one and timeline semaphores),
+// beside the graphics queue's work: by default; BBHOST_RINGS_STAGED=graphics (or graphics-compare) puts them on the graphics
 // queue, in a command buffer ahead of the submission's with one barrier after them - which cost an RTX 4070 2.4-4.3%
 // of its frame rate at 2560x1600 and an RTX 3070 Ti Laptop GPU ~3.5% at 1080p where the GPU sets the pace, for copies
 // of ~4 us: their place between the submissions, not their bytes.

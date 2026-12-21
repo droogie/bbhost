@@ -3237,14 +3237,14 @@ bool create_buffer_in_type(DevBuffer& b, std::uint64_t size, std::uint32_t type)
 // buffers bound in an RTX 5090's log), the params ring, the rewritten vertex
 // data's ring and the middleware's geometry copies, with the copy-back
 // captures beside them - decided once for the device (host/staged_rings.h).
-// On a discrete GPU with a transfer queue they are staged: in video memory
-// nobody maps, the ranges a recording wrote copied across from host memory
-// before its draws on that queue (rings_xfer), so no shader reads memory the
-// CPU maps (staged_rings_submit_locked); the captures, only ever a copy's
-// source, in host memory. A card without the queue (or timeline semaphores)
-// keeps v0.2.40's placement below: staged copies on the graphics queue cost a
-// few percent of the frame rate where the GPU sets the pace, and the losses
-// were only ever seen on NVIDIA cards under Windows, which have the queue
+// By default they keep v0.2.40's placement below. With BBHOST_RINGS_STAGED=1
+// a discrete GPU with a transfer queue stages them: in video memory nobody
+// maps, the ranges a recording wrote copied across from host memory before
+// its draws on that queue (rings_xfer), so no shader reads memory the CPU
+// maps (staged_rings_submit_locked); the captures, only ever a copy's source,
+// in host memory. A card without the queue (or timeline semaphores) keeps
+// v0.2.40's placement even then: staged copies on the graphics queue cost a
+// few percent of the frame rate where the GPU sets the pace
 // (BBHOST_RINGS_STAGED=graphics stages them on the graphics queue anyway).
 // Until v0.2.41 they went in video memory the CPU writes (the BAR) while the
 // heap's budget had room. In November an RTX 3070 Ti Laptop GPU under Windows
@@ -3253,7 +3253,9 @@ bool create_buffer_in_type(DevBuffer& b, std::uint64_t size, std::uint32_t type)
 // loads that never came back - the draw read its constants, params and
 // geometry from these buffers in video memory the CPU writes. With them in
 // host memory: 0 losses in 1,870 loading screens against 5 in 1,484 as they
-// were, same build, same tour; the cause never shown (players' RTX 2060s
+// were, same build, same tour; the cause never shown. Staged, in video memory
+// the CPU does not map, the same laptop lost the device in December at its
+// second loading screen, in the same draw: not the CPU's writes, then (players' RTX 2060s
 // under Windows, no resizable BAR, lost the device in the same
 // post-processing at loading screens: consistent with it, not shown either).
 // Host memory cost that laptop 3.2-3.3% of its frame rate where the GPU sets
@@ -3657,7 +3659,7 @@ void staged_rings_queue_made(bool asked) {
         host_log("gpu: the rings the CPU writes - the params, the constant-buffer copies, the rewritten vertex data, the "
                  "middleware's geometry - staged: each in video memory the CPU does not map, the ranges a recording wrote copied "
                  "across from host memory before its draws; no shader reads memory the CPU maps%s "
-                 "(BBHOST_RINGS_STAGED=0: in video memory the CPU writes, as until v0.2.41; BBHOST_RINGS_IN_VRAM=0: in host memory)",
+                 "(without BBHOST_RINGS_STAGED: in video memory the CPU writes, as in v0.2.40; BBHOST_RINGS_IN_VRAM=0: in host memory)",
                  p == Placement::kStagedCompare ? "; one copied span in 64 read back and compared (BBHOST_RINGS_STAGED=compare)" : "");
         if (g_rs_xfer)
             host_log("gpu: the staged rings' copies on a queue of their own: transfer family %u's, each submission's copies going in "
@@ -3671,12 +3673,13 @@ void staged_rings_queue_made(bool asked) {
     case Placement::kVramByBudget:
         if (staged_rings::staged(wanted))
             host_log("gpu: no transfer queue: rings placed as before - the rings the CPU writes in video memory the CPU writes, each "
-                     "while the heap's budget leaves room for it, as until v0.2.41 (%s; staged, their copies would go on the graphics "
+                     "while the heap's budget leaves room for it, as in v0.2.40 (%s; staged, their copies would go on the graphics "
                      "queue at a few percent of the frame rate where the GPU sets the pace: BBHOST_RINGS_STAGED=graphics does so)",
                      why ? why : "no queue for the copies");
         else
             host_log("gpu: the rings the CPU writes in video memory the CPU writes, each while the heap's budget leaves room for it, "
-                     "as until v0.2.41 (BBHOST_RINGS_STAGED=0)");
+                     "as in v0.2.40 (BBHOST_RINGS_STAGED=1 stages them in video memory the CPU does not map, their copies on a "
+                     "transfer queue)");
         break;
     case Placement::kVramForced:
         host_log("gpu: the rings the CPU writes in video memory the CPU writes, the heap's budget not asked (BBHOST_RINGS_IN_VRAM=1)");

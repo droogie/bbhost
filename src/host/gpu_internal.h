@@ -1199,9 +1199,9 @@ bool create_buffer_in_type(DevBuffer& b, std::uint64_t size, std::uint32_t type)
 bool rings_in_vram();
 // The rings the CPU writes and the shaders read, staged (host/staged_rings.h): each ring device-local memory nobody
 // maps, written by the CPU in a host-memory copy at the same offsets, the ranges a recording wrote copied across at its
-// submission before its draws. On a discrete GPU with a transfer queue for the copies (BBHOST_RINGS_STAGED=graphics:
-// without one too) unless BBHOST_RINGS_STAGED=0 or BBHOST_RINGS_IN_VRAM is given; where the rings go is settled once
-// the device is made (staged_rings_queue_made).
+// submission before its draws. Off by default: with BBHOST_RINGS_STAGED=1 on a discrete GPU with a transfer queue for
+// the copies (=graphics: without one too), BBHOST_RINGS_IN_VRAM not given; where the rings go is settled once the
+// device is made (staged_rings_queue_made).
 bool rings_staged();
 staged_rings::Placement rings_placement();
 enum StagedRingId : int { kStagedParams, kStagedCb, kStagedSnap, kStagedMw, kStagedRings };

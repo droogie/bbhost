@@ -19700,7 +19700,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                             if (list_resolve::draw_ctx_compare()) list_resolve::check_chunk(1, g.flushes, at, at + n, 0, kScratch);
                         }
                         c->cb_next = at + copy_bytes;
-                        c->cb_spans.add(at, copy_bytes);  // (staged rings: folded at the submission)
+                        if (staged_ring_on(kStagedCb)) c->cb_spans.add(at, copy_bytes);  // (staged rings: folded at the submission)
                         list_resolve::count(list_resolve::kCtxCbBytes, copy_bytes);
                     } else {
                         at = take(copy_bytes);
