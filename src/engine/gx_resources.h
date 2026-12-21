@@ -58,7 +58,15 @@ struct GxResourceInfo {
     // wrote it (the words' hash): one T#, one id, never reused for other words.
     std::uint32_t view_id = 0;
     std::uint64_t view_words = 0;
+    // The census of BBHOST_TEX_NODATA=census: a texture made without data, its memory's hash (gx_memory_hash) as it
+    // was made - what the texture cache compares at its first upload; 0 otherwise.
+    std::uint64_t nodata_hash = 0;
 };
+// A sampled hash of guest memory [va, va + bytes): whole up to 256 KiB, else 4096 runs of 64 bytes spread over it. Never
+// 0; 0 when not mapped.
+std::uint64_t gx_memory_hash(std::uint64_t va, std::uint64_t bytes);
+// BBHOST_TEX_NODATA=census: the registry hashes textures made without data as they are made.
+bool gx_nodata_census();
 // A guest address as Binary Ninja shows it (the preferred slide).
 std::uint64_t gx_guest_to_bn(std::uint64_t va);
 

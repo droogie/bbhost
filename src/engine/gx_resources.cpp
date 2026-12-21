@@ -776,6 +776,7 @@ void register_holder(std::uint64_t key, std::uint64_t holder, Kind kind, bool in
     // A texture's texels, from the first subresource's data (D3D11_SUBRESOURCE_DATA::pSysMem): the file they came from.
     std::uint64_t texels = 0;
     if (kind == kTexture && data && rd(data, &texels)) e.info.origin = texture_origin_of(texels);
+    if (kind == kTexture && !initial_data && gx_nodata_census()) e.info.nodata_hash = gx_memory_hash(e.info.memory, e.info.bytes);
     e.info.write_seq = initial_data ? g_write_seq.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
     const unsigned t = e.info.type < 5 ? e.info.type : 0;
     g_created[t].fetch_add(1, std::memory_order_relaxed);
@@ -1646,6 +1647,7 @@ void register_yebis_2d(std::uint64_t object, bool initial_data) {
     e.info.created_submit = hle_gnm_submitted_total();
     e.info.initial_data = initial_data;
     e.info.write_seq = initial_data ? g_write_seq.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+    if (!initial_data && gx_nodata_census()) e.info.nodata_hash = gx_memory_hash(e.info.memory, e.info.bytes);
     g_yebis_registered.fetch_add(1, std::memory_order_relaxed);
     {
         // Two live textures of YEBIS's on one memory: the registry keeps the
@@ -2749,6 +2751,36 @@ void gx_resources_bytes_by_kind(std::uint64_t va, std::uint64_t bytes, std::uint
         }
         out[k] += hi - lo;
     }
+}
+
+std::uint64_t gx_memory_hash(std::uint64_t va, std::uint64_t bytes) {
+    if (!va || !bytes || !hle_kernel_va_mapped(va, bytes)) return 0;
+    const auto* p = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(va));
+    std::uint64_t h = 1469598103934665603ull ^ bytes;
+    auto mix = [&](const std::uint8_t* q, std::size_t n) {
+        std::size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            std::uint64_t v;
+            std::memcpy(&v, q + i, 8);
+            h = (h ^ v) * 1099511628211ull;
+        }
+        for (; i < n; ++i) h = (h ^ q[i]) * 1099511628211ull;
+    };
+    if (bytes <= (256u << 10)) {
+        mix(p, bytes);
+    } else {
+        const std::uint64_t step = bytes / 4096;
+        for (std::uint64_t off = 0; off + 64 <= bytes; off += step) mix(p + off, 64);
+    }
+    return h ? h : 1;
+}
+
+bool gx_nodata_census() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_TEX_NODATA");
+        return e && std::strcmp(e, "census") == 0;
+    }();
+    return on;
 }
 
 std::uint64_t gx_write_seq_now() { return g_write_seq.load(std::memory_order_relaxed); }
