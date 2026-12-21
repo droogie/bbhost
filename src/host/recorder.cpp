@@ -252,6 +252,8 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
     std::uint32_t vertex_buffers = 0;
     VkBuffer vb[kMaxVertexBindings] = {};
     VkDeviceSize vb_offset[kMaxVertexBindings] = {};
+    bool vb_strides = false;  // the bindings' strides are dynamic (render.cpp GfxPipeline::dynamic_stride)
+    VkDeviceSize vb_stride[kMaxVertexBindings] = {};
     DrawCall call{};
     bool draw = false;
     // Native+: the draw again with this pipeline, then second_restore bound back (DrawCmds::second_draw).
@@ -309,6 +311,7 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
         nregions = 0;
         pushes = 0;
         vertex_buffers = 0;
+        vb_strides = false;
     }
 };
 
@@ -797,8 +800,12 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
     else if (p.index) ++skipped;
     const bool same_vb = prev && p.vertex_buffers && prev->vertex_buffers == p.vertex_buffers &&
                          std::memcmp(prev->vb, p.vb, sizeof(VkBuffer) * p.vertex_buffers) == 0 &&
-                         std::memcmp(prev->vb_offset, p.vb_offset, sizeof(VkDeviceSize) * p.vertex_buffers) == 0;
-    if (p.vertex_buffers && !same_vb) vkCmdBindVertexBuffers(cmd, 0, p.vertex_buffers, p.vb, p.vb_offset);
+                         std::memcmp(prev->vb_offset, p.vb_offset, sizeof(VkDeviceSize) * p.vertex_buffers) == 0 && prev->vb_strides == p.vb_strides &&
+                         (!p.vb_strides || std::memcmp(prev->vb_stride, p.vb_stride, sizeof(VkDeviceSize) * p.vertex_buffers) == 0);
+    if (p.vertex_buffers && !same_vb) {
+        if (p.vb_strides) vkCmdBindVertexBuffers2(cmd, 0, p.vertex_buffers, p.vb, p.vb_offset, nullptr, p.vb_stride);
+        else vkCmdBindVertexBuffers(cmd, 0, p.vertex_buffers, p.vb, p.vb_offset);
+    }
     else if (p.vertex_buffers) ++skipped;
     if (prev) {
         g_list_chained.fetch_add(1, std::memory_order_relaxed);
@@ -2812,19 +2819,22 @@ void DrawCmds::marker(std::uint32_t value) {
     p.marker_value = value;
 }
 
-void DrawCmds::vertex_buffers(std::uint32_t n, const VkBuffer* buffers, const VkDeviceSize* offsets) {
+void DrawCmds::vertex_buffers(std::uint32_t n, const VkBuffer* buffers, const VkDeviceSize* offsets, const VkDeviceSize* strides) {
     if (!n) return;
     if (!packet_ || n > kMaxVertexBindings) {
         if (packet_) {
             publish();  // too many to pack: this draw records the rest in place
         }
-        vkCmdBindVertexBuffers(g_cmd(), 0, n, buffers, offsets);
+        if (strides) vkCmdBindVertexBuffers2(g_cmd(), 0, n, buffers, offsets, nullptr, strides);
+        else vkCmdBindVertexBuffers(g_cmd(), 0, n, buffers, offsets);
         return;
     }
     DrawPacket& p = *static_cast<DrawPacket*>(packet_);
     p.vertex_buffers = n;
     std::memcpy(p.vb, buffers, n * sizeof(VkBuffer));
     std::memcpy(p.vb_offset, offsets, n * sizeof(VkDeviceSize));
+    p.vb_strides = strides != nullptr;
+    if (strides) std::memcpy(p.vb_stride, strides, n * sizeof(VkDeviceSize));
 }
 
 void DrawCmds::draw(const DrawCall& call) {

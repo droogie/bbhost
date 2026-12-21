@@ -3482,7 +3482,8 @@ public:
     void stencil(const std::uint32_t words[6]);
     void blend_constants(const float c[4]);
     void index_buffer(VkBuffer buffer, VkDeviceSize offset, VkIndexType type);
-    void vertex_buffers(std::uint32_t n, const VkBuffer* buffers, const VkDeviceSize* offsets);
+    // `strides`, or null: the bindings' strides for a pipeline whose strides are dynamic (vkCmdBindVertexBuffers2).
+    void vertex_buffers(std::uint32_t n, const VkBuffer* buffers, const VkDeviceSize* offsets, const VkDeviceSize* strides = nullptr);
     void marker(std::uint32_t value);  // AMD's buffer markers before the draw (gpu_write_markers)
     void draw(const DrawCall& call);
     // Native+ HDR: after the draw, the same draw with `second` bound, then `restore` bound again

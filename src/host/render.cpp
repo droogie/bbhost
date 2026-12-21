@@ -508,6 +508,10 @@ struct GfxPipeline {
     bool lean = false;         // translated without the page-table fallback (cb_no_fallback)
     bool layout_only = false;  // a fallback pipeline whose stages are its no-fallback ones, until a draw creates it
     bool library = false;      // linked from pipeline libraries: cull, front face, depth and stencil state are set per draw
+    // A native hull pipeline made whole with its vertex bindings' strides dynamic (BBHOST_TESS_DYNAMIC_STRIDE=1):
+    // the draw binds its records' strides (vkCmdBindVertexBuffers2), and its content key leaves them out, so one
+    // pipeline - a prebuilt one too - serves meshes of any stride.
+    bool dynamic_stride = false;
     // What of its pixel shader's outputs a coarse shading rate needs the driver's leave for (ps_coarse_outputs,
     // read once): kPsDepthStencil, kPsSampleMask; -1 not read yet. Such a draw keeps a 1x1 shading rate unless the
     // driver takes a coarser one with them (g.vrs_depth_writes, g.vrs_sample_mask).
@@ -4463,6 +4467,24 @@ std::uint64_t vertex_plan_hash(const VertexInputPlan& p) {
     h = fnv1a(p.bindings.data(), p.bindings.size() * sizeof(VkVertexInputBindingDescription), h);
     return fnv1a(p.attributes.data(), p.attributes.size() * sizeof(VkVertexInputAttributeDescription), h);
 }
+// The same without the bindings' strides: what a pipeline whose strides are dynamic is made from (GfxPipeline::dynamic_stride).
+std::uint64_t vertex_plan_hash_strideless(const VertexInputPlan& p) {
+    std::uint64_t h = fnv1a("vertex input, dynamic strides", 29);
+    h = fnv1a(p.elements.data(), p.elements.size() * sizeof(gcn::VertexElement), h);
+    for (const VkVertexInputBindingDescription& b : p.bindings) {
+        const std::uint32_t v[2] = {b.binding, static_cast<std::uint32_t>(b.inputRate)};
+        h = fnv1a(v, sizeof(v), h);
+    }
+    return fnv1a(p.attributes.data(), p.attributes.size() * sizeof(VkVertexInputAttributeDescription), h);
+}
+// BBHOST_TESS_DYNAMIC_STRIDE=1 (off until its output compare and the devices' records say otherwise): native hull
+// pipelines made whole take their vertex bindings' strides from the draw (VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE,
+// core in Vulkan 1.3, which the device needs anyway), so a pipeline built ahead of its draw - the hull prebuild - need
+// not know the mesh's stride, which no GX object holds before the draw binds its vertex buffers.
+const bool g_tess_dynamic_stride = [] {
+    const char* e = std::getenv("BBHOST_TESS_DYNAMIC_STRIDE");
+    return e && e[0] == '1';
+}();
 // The same plan as its elements, unpacked, and each attribute's location and the stride it reads with: what a
 // pipeline takes from it but which attributes share a binding at which offset and which elements arrive packed - both
 // decided by where the elements' bytes lie (RunDigest::pipeline_unplaced).
@@ -6323,7 +6345,7 @@ std::uint64_t pipeline_content_key(const GfxPipeline& pl, const DrawState& s, co
     } h{};
     h.vs = pl.vs_key;
     h.ps = pl.ps.module ? pl.ps_key : 0;
-    h.vi = vertex_input ? vertex_input->hash : 0;
+    h.vi = vertex_input ? (pl.dynamic_stride ? vertex_plan_hash_strideless(*vertex_input) : vertex_input->hash) : 0;
     h.linked = linked ? 1u : 0u;
     h.gs = pl.gs.module ? 1u : 0u;
     h.topology = static_cast<std::uint32_t>(f.topology);
@@ -6338,6 +6360,10 @@ std::uint64_t pipeline_content_key(const GfxPipeline& pl, const DrawState& s, co
     if (f.gl_clip_space) {  // (mixed in only when set: every other pipeline's key as before)
         const std::uint32_t one = 1;
         k = fnv1a(&one, sizeof(one), k ^ 0x61c1000000000000ull);
+    }
+    if (pl.dynamic_stride) {  // (the same: mixed in only when set)
+        const std::uint32_t one = 1;
+        k = fnv1a(&one, sizeof(one), k ^ 0xd57d000000000000ull);
     }
     k = fnv1a(f.blends.data(), f.blends.size() * sizeof(VkPipelineColorBlendAttachmentState), k);
     k = fnv1a(f.color_formats.data(), f.color_formats.size() * sizeof(VkFormat), k);
@@ -12378,6 +12404,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     // for it): built while its place loads, they leave the draw only the link
     // (BBHOST_TESS_NATIVE_LINKED=1; whole otherwise).
     const bool linked = use_pipeline_library() && pl.layout && (!pl.tess_set_layout || (pl.tess_native && tess_native_linked())) && !pl.gs_native;
+    pl.dynamic_stride = g_tess_dynamic_stride && pl.tess_native && !linked && vertex_input && !vertex_input->bindings.empty();
     const char* const owner = t_library_owner;
     t_library_owner = pl.name.c_str();
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo ps_wave{};
@@ -12451,9 +12478,11 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     cb.pAttachments = f.blends.data();
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
                             VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-                            VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BOUNDS, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE};
+                            VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BOUNDS, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
+                            VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE};
     std::uint32_t ndyn = g.has_depth_bounds ? 7 : 6;
     if (f.rasterizer_discard) dyn[ndyn++] = VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE;  // the draw sets it on
+    if (pl.dynamic_stride) dyn[ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;  // the draw binds its strides
     VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dsi.dynamicStateCount = ndyn;
     dsi.pDynamicStates = dyn;
@@ -22087,7 +22116,7 @@ ContentParts content_parts(const GfxPipeline& pl, const DrawState& s, const GfxF
     ContentParts p;
     p.vs = pl.vs_key;
     p.ps = pl.ps.module ? pl.ps_key : 0;
-    p.vi = vi ? vi->hash : 0;
+    p.vi = vi ? (pl.dynamic_stride ? vertex_plan_hash_strideless(*vi) : vi->hash) : 0;
     if (vi) {
         p.vi_elements = static_cast<std::uint32_t>(vi->elements.size());
         p.vi_bindings = static_cast<std::uint32_t>(vi->bindings.size());
@@ -22504,6 +22533,7 @@ void shadow_recipe(const PrecompileJob& job) {
                        r.cb_no_fallback, &planned, false, r.layout_only);
     const GfxFixedState f = fixed_state(s);
     const bool linked = use_pipeline_library() && pl.layout && (!pl.tess_set_layout || (pl.tess_native && tess_native_linked())) && !pl.gs_native;
+    pl.dynamic_stride = g_tess_dynamic_stride && pl.tess_native && !linked && !planned.bindings.empty();  // as create_gfx_pipeline decides it
     const ContentParts got = pl.failed ? ContentParts{} : content_parts(pl, s, f, &planned, linked);
     t_tess_native_programs[0] = t_tess_native_programs[1] = nullptr;
     t_tess_ls_fetch = nullptr;
@@ -29786,7 +29816,12 @@ static bool draw_impl(const GpuDraw& d) {
         }
     }
     if (use_vertex_input) {
-        cmds.vertex_buffers(static_cast<std::uint32_t>(vertex_input.bindings.size()), vertex_input.buffer, vertex_input.offset);
+        VkDeviceSize strides[16] = {};
+        if (pl.dynamic_stride) {
+            for (std::size_t k = 0; k < vertex_input.bindings.size() && k < 16; ++k) strides[k] = vertex_input.bindings[k].stride;
+        }
+        cmds.vertex_buffers(static_cast<std::uint32_t>(vertex_input.bindings.size()), vertex_input.buffer, vertex_input.offset,
+                            pl.dynamic_stride ? strides : nullptr);
     }
     if (slow_diag::on()) slow_diag::note(&pl, pl.name, use_vertex_input ? &vertex_input : nullptr, slow_idx_where);
     draw_stamp.to(kRenderCostGeometry);
