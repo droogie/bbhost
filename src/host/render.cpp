@@ -2020,6 +2020,7 @@ void keep_params(const std::string& name, const gcn::StageParams& params, int st
     kv.text += "\n";
 }
 std::atomic<std::uint64_t> g_cb_realigned{0}, g_cb_realigned_bytes{0};
+std::atomic<std::uint64_t> g_uniform_realigned{0};  // a lift's uniform buffer copied onto the uniform-offset step (BBHOST_TOOLING=1)
 std::atomic<std::uint64_t> g_cb_snapshots{0};  // of them, memory the game writes on the CPU (BBHOST_CB_SNAPSHOT)
 bool g_cb_ring_made = false;  // the constant-buffer copies' ring is made (resolve_stage_buffers), under g.mu
 std::atomic<std::uint64_t> g_cb_snapshots_shared{0};  // bindings that took an earlier snapshot of the recording (BBHOST_CB_SNAPSHOT_DEDUPE)
@@ -16360,10 +16361,11 @@ void render_report() {
     cb_census::report();
     if (g.cb_uniform_dwords) {
         const auto [uniform_draws, uniform_bindings] = uniform_counts_sum();
-        host_log("render: constant buffers as uniform buffers: %llu draws pushed %llu of them; %llu lean draws left to their translation for "
-                 "a first byte off the %llu-byte step",
+        host_log("render: constant buffers as uniform buffers: %llu draws pushed %llu of them; %llu copied onto the %llu-byte step from "
+                 "where they lay; %llu lean draws left to their translation for a first byte off it",
                  static_cast<unsigned long long>(uniform_draws), static_cast<unsigned long long>(uniform_bindings),
-                 static_cast<unsigned long long>(g_uniform_misfits.load()), static_cast<unsigned long long>(g.ubo_align));
+                 static_cast<unsigned long long>(g_uniform_realigned.load()), static_cast<unsigned long long>(g.ubo_align),
+                 static_cast<unsigned long long>(g_uniform_misfits.load()));
         if (uniform_compare_on()) uniform_compare_report();
         uniform_refused_report();
     }
@@ -19964,6 +19966,19 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                                          static_cast<unsigned long long>(bias), realign ? ", realigned" : "",
                                          b.pointer ? ", a pointer" : "");
                 realign = realign || glitch_snapshot_draw();  // BBHOST_GLITCH_SNAPSHOT: the bytes as recorded
+            }
+            // A lift's uniform buffer binds from its first byte, on the device's uniform-offset step (resolve_uniform_forms).
+            // One whose first byte would be off that step where it lies - in place in guest memory or in GX's upload heap
+            // (whose renamed copy holds its bytes until the GPU is done with it), which is what the homes leave on an
+            // integrated GPU - is copied into the ring as a realigned one is (the bytes as the draw records them, bound at
+            // bias 0 on the ring's 256-byte step), where a copy may be taken: not a YEBIS window, no GPU write pending, not
+            // a GPU-written version. Otherwise the draw's lean variant would give way to the translation, which rebuilds
+            // the GX tables it skipped (8% of Old Yharnam's draws on an RTX 4070 with the homes off: one pipeline's pixel
+            // buffer 7, off the 64-byte step).
+            if (!realign && uniform_one && g.ubo_align > 4 && (binding_off & (g.ubo_align - 1)) != 0 && !in_window &&
+                version == kCopyVersionNone && (in_heap || !gpu_pending())) {
+                realign = true;
+                if (host_tooling()) bump(g_uniform_realigned);
             }
             if (b.written || twin) realign = false;  // stores go to the guest memory (or its twin), never to a copy
             static DevBuffer scratch;
@@ -30978,22 +30993,28 @@ static bool draw_impl(const GpuDraw& d) {
         std::uint32_t bindings[2 * gcn::kMaxBuffers];
         VkDescriptorBufferInfo ranges[2 * gcn::kMaxBuffers];
         std::uint32_t n = 0, uniform_bits = 0;
+        const bool uniform_layout = bind_pl->uniform_layout;
         for (int st = 0; st < 2; ++st) {
             const gcn::TranslateResult& meta = st == 0 ? pl.vs.meta() : pl.ps.meta();
             const std::uint32_t uniform = bind_pl->cb_uniform[st];
-            const gcn::Stage stage = st == 0 ? gcn::Stage::Vertex : gcn::Stage::Pixel;
+            // The uniform layout numbers each kind on its own (gcn::cb_binding_in_layout): the stage's uniform buffers from
+            // its first uniform slot, its storage buffers from its first storage slot, both in buffer order.
+            std::uint32_t next_uniform = st == 0 ? gcn::kCbUniformFirstVs : gcn::kCbUniformFirstPs;
+            std::uint32_t next_storage = st == 0 ? gcn::kBindingStorageBuffer0 : gcn::kCbStorageFirstPs;
+            const VkDescriptorBufferInfo* const storage_infos = buffer_infos.data() + stage_first_buffer[st];
             for (std::size_t i = 0; i < meta.buffers.size() && n < 2 * gcn::kMaxBuffers; ++i, ++n) {
-                bindings[n] = bind_pl->uniform_layout ? gcn::cb_binding_in_layout(meta.buffers, uniform, i, stage) : meta.buffers[i].binding;
                 if ((uniform >> i) & 1) {
+                    bindings[n] = next_uniform++;
                     ranges[n] = cb_uniform_infos[st][i];
                     uniform_bits |= 1u << n;
                 } else {
-                    ranges[n] = buffer_infos[stage_first_buffer[st] + i];
+                    bindings[n] = uniform_layout ? next_storage++ : meta.buffers[i].binding;
+                    ranges[n] = storage_infos[i];
                 }
             }
         }
         if (uniform_bits) {
-            note_uniform_draw(uniform_bits);
+            if (host_tooling()) note_uniform_draw(uniform_bits);  // the exit report's count (with BBHOST_TOOLING=1)
             if (uniform_compare_on()) {
                 for (int st = 0; st < 2; ++st) {
                     const std::uint32_t u = bind_pl->cb_uniform[st];
