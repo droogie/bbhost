@@ -4957,6 +4957,7 @@ struct LayoutCopy {
     std::uint64_t fetch_hash = 0;
     std::uint32_t w3[16] = {};
     std::uint32_t w1[16] = {};  // word 1 (its stride in bits 16-29, if the template carries one)
+    std::uint32_t modifier = 0;  // +0x40: the fetch shader's rsrc1 bits, ORed into its LS's (build_inputs)
     std::uint64_t flip = 0;
 };
 std::mutex g_layout_copies_mu;
@@ -5004,11 +5005,14 @@ void copy_input_layout(std::uint64_t layout, std::uint64_t vs_object) {
         std::memcpy(&c.w1[k], reinterpret_cast<const void*>(static_cast<std::uintptr_t>(records + 16 * k + 4)), 4);
         std::memcpy(&c.w3[k], reinterpret_cast<const void*>(static_cast<std::uintptr_t>(records + 16 * k + 12)), 4);
     }
+    if (hle_kernel_va_mapped(layout + 0x40, 4)) std::memcpy(&c.modifier, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(layout + 0x40)), 4);
     c.flip = hle_video_flip_count();
     std::lock_guard<std::mutex> lk(g_layout_copies_mu);
     std::vector<LayoutCopy>& v = g_layout_copies[name];
     for (const LayoutCopy& o : v) {
-        if (o.fetch_hash == c.fetch_hash && std::memcmp(o.w3, c.w3, sizeof(c.w3)) == 0) return;
+        if (o.fetch_hash == c.fetch_hash && std::memcmp(o.w3, c.w3, sizeof(c.w3)) == 0 && std::memcmp(o.w1, c.w1, sizeof(c.w1)) == 0 &&
+            o.modifier == c.modifier)
+            return;
     }
     v.push_back(std::move(c));
     g_layout_copies_made.fetch_add(1, std::memory_order_relaxed);
@@ -5016,6 +5020,8 @@ void copy_input_layout(std::uint64_t layout, std::uint64_t vs_object) {
 // The hull draws' checks of those copies (check_layout_copy): matched, no copy,
 // copies of another fetch shader, formats or shape differ.
 std::atomic<std::uint64_t> g_layout_check_n[4] = {};
+// The hull prebuild's recipe shadow (shadow_recipe): content keys the same, keys differ, not synthesized.
+std::atomic<std::uint64_t> g_recipe_shadow_n[3] = {};
 
 // BBHOST_LOG_TESS_CREATIONS=1 (checks): each tessellation stage GX creates -
 // its hull shaders (creator 4, 0x2566e10), LS (type 6) and domain shaders -
@@ -9371,6 +9377,8 @@ struct PrecompileJob {
     // distances it is drawn with (queue_ps_clip_twins).
     bool twin = false;
     std::uint32_t clip_discard = 0;
+    // Type 10 (the hull prebuild's recipe shadow, shadow_recipe): the draw's content key's parts (ContentParts).
+    std::shared_ptr<const void> shadow_parts;
     // The load it was queued for (precompile_job_load): a loading screen's
     // number while one is up - the shaders that load made go ahead of the
     // older jobs, and so do their twins, and the loading screen's wait
@@ -9476,6 +9484,7 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job);
 void precompile_manifest(const ManifestStage& m);
 void relink_pipeline(Precompiler& w, const PrecompileJob& job);
 void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& recipe);
+void shadow_recipe(const PrecompileJob& job);  // the hull prebuild's recipe shadow (job type 10)
 // A plugin's look made ahead (look_prewarm): its generation, and its twins
 // built, failed and skipped (a newer look's took over), with their worker time.
 std::atomic<std::uint32_t> g_look_gen{0};
@@ -9622,6 +9631,8 @@ Precompiler& precompiler() {
                         precompile_manifest(*job.manifest);
                     } else if (job.type == 8) {
                         replay_recipe(*w, job.recipe);
+                    } else if (job.type == 10) {
+                        shadow_recipe(job);
                     } else if (job.type == 9) {
                         const ComputeRecipe& c = *job.compute;
                         (precompile_compute_recorded(c.name, c.words, c.rsrc1, c.rsrc2, c.threads, c.dims, c.modes) ? g_pmanifest.compute_built
@@ -12043,6 +12054,11 @@ void precompile_report() {
     std::string reasons;
     for (const auto& [why, count] : w.fail_reasons) reasons += " " + why + " x" + std::to_string(count) + ";";
     if (!reasons.empty()) host_log("render: pixel shaders not compiled at creation, by reason:%s", reasons.c_str());
+    if (g_recipe_shadow_n[0].load() || g_recipe_shadow_n[1].load() || g_recipe_shadow_n[2].load()) {
+        host_log("render: hull prebuild recipe shadow: synthesized recipes whose content key was the draw's: %llu; whose keys differ: %llu; "
+                 "not synthesized: %llu", static_cast<unsigned long long>(g_recipe_shadow_n[0].load()),
+                 static_cast<unsigned long long>(g_recipe_shadow_n[1].load()), static_cast<unsigned long long>(g_recipe_shadow_n[2].load()));
+    }
     if (g_shadow_n[0].load() || g_shadow_n[1].load() || g_shadow_n[2].load()) {
         host_log("render: hull prebuild shadow: native hull pipelines whose fixed state a sibling pipeline of their pixel shader had: %llu; "
                  "with siblings, none the same: %llu; with no sibling drawn before: %llu", static_cast<unsigned long long>(g_shadow_n[0].load()),
@@ -12304,6 +12320,7 @@ bool hlsl_test_refused(const GfxPipeline& pl) {
 
 // The Vulkan pipeline of a translated and laid-out GfxPipeline, from any draw
 // state with its key (the key covers the fixed state and vertex input).
+void recipe_shadow_note(const GfxPipeline& pl, const DrawState& s, const GfxFixedState& f, const VertexInputPlan* vi, bool linked);
 bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputPlan* vertex_input, std::size_t fetch_dwords) {
     const PipelineBuildScope build_scope(pl, "created");
     const RunOnlyCache run_only(pl.hlsl_salted);  // an edited shader's: its libraries and pipeline the run's own
@@ -12388,6 +12405,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
                                           ? pipeline_content_key(pl, s, f, vertex_input, linked)
                                           : 0;
     t_replay_key = t_replaying ? content_key : 0;
+    if (content_key && !t_replaying) recipe_shadow_note(pl, s, f, vertex_input, linked);  // BBHOST_LOG_TESS_CREATIONS=1 (checks)
     if (content_key && !t_replaying && take_prebuilt(pl, content_key)) {
         t_library_owner = owner;
         g.gfx_pipelines.fetch_add(1);
@@ -22022,6 +22040,434 @@ std::uint32_t tess_constants_where(const GxStageRecords& st) {
     }
     return 0;
 }
+
+}  // namespace (the file's own; reopened after the shadow)
+namespace gpu {
+namespace {
+// ---- The hull prebuild's recipe shadow (BBHOST_LOG_TESS_CREATIONS=1, checks) ----
+// A native hull pipeline's recipe as a prebuild would synthesize it before any
+// draw - its four programs and their registers from the bundles' containers,
+// its LS's vertex input and fetch shader from the input layout's copy, its
+// fixed state and its pixel shader's image dims from the pixel shader's plain
+// sibling (the latest pipeline of that pixel shader drawn without
+// tessellation) - laid out on a worker as far as its stages (no Vulkan
+// pipeline) and its content key compared with the one the draw's own build
+// made, part by part (shadow_recipe). Only the names come from the draw: a
+// prebuild has them from the bundles' name pairing.
+std::mutex g_sibling_mu;
+std::unordered_map<std::string, std::shared_ptr<PipelineRecipe>> g_sibling_recipes;  // by pixel shader; under g_sibling_mu
+struct ContentTess {
+    std::uint32_t hw, control_points, attrs, attr_vec4s, ls_rsrc1, ls_rsrc2, hull, hs_rsrc1, hs_rsrc2, window, shape, native, domain_level;
+    float outer[4], inner[2];
+    std::uint32_t constants[12], cb[2];
+    std::uint64_t ls, hs, fetch;
+};
+struct ContentParts {
+    std::uint64_t vs = 0, ps = 0, vi = 0, blends = 0, formats = 0, rest = 0, total = 0;
+    std::uint32_t head[11] = {};  // linked, gs, topology, polygon, clamp, lean, layout only, formats from params, clip discard, raster discard, GL clip
+    ContentTess tess{};
+    std::uint32_t vi_elements = 0, vi_bindings = 0, vi_attributes = 0;
+};
+ContentParts content_parts(const GfxPipeline& pl, const DrawState& s, const GfxFixedState& f, const VertexInputPlan* vi, bool linked) {
+    ContentParts p;
+    p.vs = pl.vs_key;
+    p.ps = pl.ps.module ? pl.ps_key : 0;
+    p.vi = vi ? vi->hash : 0;
+    if (vi) {
+        p.vi_elements = static_cast<std::uint32_t>(vi->elements.size());
+        p.vi_bindings = static_cast<std::uint32_t>(vi->bindings.size());
+        p.vi_attributes = static_cast<std::uint32_t>(vi->attributes.size());
+    }
+    const std::uint32_t head[11] = {linked ? 1u : 0u, pl.gs.module ? 1u : 0u, static_cast<std::uint32_t>(f.topology), static_cast<std::uint32_t>(f.polygon_mode),
+                                    f.depth_clamp && !(linked && g.dynamic_depth_clamp) ? 1u : 0u, pl.lean ? 1u : 0u, pl.layout_only ? 1u : 0u,
+                                    pl.vs_formats_from_params ? 1u : 0u, pl.clip_discard, f.rasterizer_discard ? 1u : 0u, f.gl_clip_space ? 1u : 0u};
+    std::memcpy(p.head, head, sizeof(head));
+    p.blends = fnv1a(f.blends.data(), f.blends.size() * sizeof(VkPipelineColorBlendAttachmentState));
+    p.formats = fnv1a(f.color_formats.data(), f.color_formats.size() * sizeof(VkFormat));
+    const VkFormat ds[2] = {f.depth_format, f.stencil_format};
+    p.formats = fnv1a(ds, sizeof(ds), p.formats);
+    if (!linked) {
+        const std::uint32_t r[8] = {static_cast<std::uint32_t>(f.cull_mode), static_cast<std::uint32_t>(f.front_face), f.depth_test, f.depth_write,
+                                    f.depth_bounds_test, f.stencil_test, static_cast<std::uint32_t>(f.depth_compare), f.depth_bias};
+        p.rest = fnv1a(r, sizeof(r));
+        const float b[3] = {f.bias_constant, f.bias_clamp, f.bias_slope};
+        p.rest = fnv1a(b, sizeof(b), p.rest);
+        p.rest = fnv1a(&f.front, sizeof(f.front), p.rest);
+        p.rest = fnv1a(&f.back, sizeof(f.back), p.rest);
+    }
+    ContentTess& t = p.tess;
+    t.hw = s.tess_hw;
+    t.control_points = s.tess_control_points;
+    t.attrs = s.tess_attrs;
+    t.attr_vec4s = s.tess_attr_vec4s;
+    t.ls_rsrc1 = s.ls_rsrc1;
+    t.ls_rsrc2 = s.ls_rsrc2;
+    t.hull = s.tess_hull;
+    t.hs_rsrc1 = s.hs_rsrc1;
+    t.hs_rsrc2 = s.hs_rsrc2;
+    t.window = s.tess_window;
+    t.shape = (s.tess_quads ? 1u : 0u) | (s.tess_cw ? 2u : 0u) | static_cast<std::uint32_t>(s.tess_spacing) << 2;
+    t.native = s.tess_native;
+    t.domain_level = s.domain_level;
+    std::memcpy(t.outer, s.tess_outer, sizeof(t.outer));
+    std::memcpy(t.inner, s.tess_inner, sizeof(t.inner));
+    std::memcpy(t.constants, s.tess_constants, sizeof(t.constants));
+    std::memcpy(t.cb, s.tess_cb, sizeof(t.cb));
+    if (const CachedProgram* ls = s.ls_va || t_tess_native_programs[0] ? tess_program(s, 0) : nullptr) t.ls = ls->hash;
+    if (const CachedProgram* hs = s.hs_va || t_tess_native_programs[1] ? tess_program(s, 1) : nullptr) t.hs = hs->hash;
+    if (const FetchProgram* fp = tess_ls_fetch_safe(s)) t.fetch = fp->hash;
+    p.total = pipeline_content_key(pl, s, f, vi, linked);
+    return p;
+}
+std::string content_parts_diff(const ContentParts& a, const ContentParts& b) {
+    std::string d;
+    const auto add = [&](bool differs, const char* what) {
+        if (differs) d += std::string(d.empty() ? "" : ", ") + what;
+    };
+    add(a.vs != b.vs, "the domain shader's stage");
+    add(a.ps != b.ps, "the pixel shader's stage");
+    if (a.vi != b.vi) {
+        char v[96];
+        std::snprintf(v, sizeof(v), "the vertex input (%u/%u/%u elements/bindings/attributes against %u/%u/%u)", a.vi_elements, a.vi_bindings,
+                      a.vi_attributes, b.vi_elements, b.vi_bindings, b.vi_attributes);
+        d += std::string(d.empty() ? "" : ", ") + v;
+    }
+    static const char* const kHead[11] = {"linked", "gs", "topology", "polygon", "depth clamp", "lean", "layout only", "formats from params",
+                                          "clip discard", "rasterizer discard", "GL clip"};
+    for (int k = 0; k < 11; ++k) add(a.head[k] != b.head[k], kHead[k]);
+    add(a.blends != b.blends, "blends");
+    add(a.formats != b.formats, "formats");
+    add(a.rest != b.rest, "depth/stencil/cull");
+    const ContentTess &x = a.tess, &y = b.tess;
+    add(x.hw != y.hw || x.native != y.native || x.hull != y.hull || x.domain_level != y.domain_level || x.attrs != y.attrs, "tess flags");
+    add(x.control_points != y.control_points, "control points");
+    add(x.attr_vec4s != y.attr_vec4s, "attr vec4s");
+    add(x.ls_rsrc1 != y.ls_rsrc1 || x.ls_rsrc2 != y.ls_rsrc2, "LS rsrc");
+    add(x.hs_rsrc1 != y.hs_rsrc1 || x.hs_rsrc2 != y.hs_rsrc2, "hull rsrc");
+    add(x.window != y.window, "window");
+    add(x.shape != y.shape, "shape");
+    add(std::memcmp(x.outer, y.outer, sizeof(x.outer)) || std::memcmp(x.inner, y.inner, sizeof(x.inner)), "factors");
+    add(std::memcmp(x.constants, y.constants, sizeof(x.constants)) != 0, "tess constants");
+    if (x.cb[0] != y.cb[0] || x.cb[1] != y.cb[1]) {
+        char v[80];
+        std::snprintf(v, sizeof(v), "tess cb (%08x %08x against %08x %08x)", x.cb[0], x.cb[1], y.cb[0], y.cb[1]);
+        d += std::string(d.empty() ? "" : ", ") + v;
+    }
+    add(x.ls != y.ls, "LS program");
+    add(x.hs != y.hs, "hull program");
+    add(x.fetch != y.fetch, "LS fetch shader");
+    return d;
+}
+// A stage's Gnm structure in a bundle container (the dwords after its Shdr
+// header) and its code as a program read from memory has it (shader patches
+// applied); false when the bundles do not hold it.
+bool recipe_container(const std::string& name, std::vector<std::uint8_t>& gnm, std::vector<std::uint32_t>& code) {
+    const std::shared_ptr<const std::vector<std::uint8_t>> c = shader_bundle_container(name);
+    if (!c) return false;
+    std::size_t shdr = 0;
+    while (shdr + 0x60 <= c->size() && shdr < 0x100 && std::memcmp(c->data() + shdr, "Shdr", 4) != 0) ++shdr;
+    if (shdr + 0x60 > c->size() || shdr >= 0x100) return false;
+    gcn::ShaderCode sc;
+    if (!gcn::shader_code(*c, sc)) return false;
+    gnm.assign(c->begin() + static_cast<std::ptrdiff_t>(shdr + 16), c->begin() + static_cast<std::ptrdiff_t>(std::min(c->size(), sc.offset)));
+    code = std::move(sc.words);
+    shader_patch_apply(name, code);
+    return gnm.size() >= 0x40;
+}
+std::uint32_t gnm32(const std::vector<std::uint8_t>& g, std::size_t at) {
+    std::uint32_t v = 0;
+    if (at + 4 <= g.size()) std::memcpy(&v, g.data() + at, 4);
+    return v;
+}
+std::uint32_t gnm8(const std::vector<std::uint8_t>& g, std::size_t at) { return at < g.size() ? g[at] : 0u; }
+// Where a stage's usage table reads the tessellation constants (constant
+// buffer 0x13), as tess_constants_where reads a GX object's descriptors,
+// from the usage entries at `table` (type, API slot, register, count).
+std::uint32_t container_tess_cb(const std::vector<std::uint8_t>& g, std::size_t table, std::uint32_t n) {
+    GxStageRecords st{};
+    st.ndesc = 0;
+    for (std::uint32_t i = 0; i < n && i < 64 && table + 4 * i + 4 <= g.size(); ++i) {
+        const std::uint32_t type = g[table + 4 * i], slot = g[table + 4 * i + 1], reg = g[table + 4 * i + 2], count = g[table + 4 * i + 3];
+        st.desc[st.ndesc++] = type | reg << 8 | slot << 16 | count << 24;
+    }
+    return tess_constants_where(st);
+}
+std::shared_ptr<PipelineRecipe> synth_hull_recipe(const PipelineRecipe& real, const PipelineRecipe& sib, std::string& why) {
+    std::vector<std::uint8_t> lg, hg, dg, pg;
+    std::vector<std::uint32_t> lc, hc, dc, pc;
+    if (!recipe_container(real.ls.name, lg, lc) || !recipe_container(real.hs.name, hg, hc) || !recipe_container(real.vs_name, dg, dc) ||
+        !recipe_container(real.ps_name, pg, pc)) {
+        why = "a program the bundles do not hold";
+        return nullptr;
+    }
+    LayoutCopy lay;
+    {
+        std::lock_guard<std::mutex> lk(g_layout_copies_mu);
+        const auto it = g_layout_copies.find(real.ls.name);
+        bool found = false;
+        if (it != g_layout_copies.end()) {
+            for (const LayoutCopy& c : it->second) {  // a prebuild builds each; this compares the one the draw took
+                if (c.fetch_hash == real.ls_fetch.hash) {
+                    lay = c;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            why = "no copy of the LS's input layout with the draw's fetch shader";
+            return nullptr;
+        }
+    }
+    auto r = std::make_shared<PipelineRecipe>();
+    // The fixed state and the pixel shader's side from its sibling ...
+    r->s = sib.s;
+    std::memcpy(r->color_format, sib.color_format, sizeof(r->color_format));
+    r->depth_format = sib.depth_format;
+    r->blend = sib.blend;
+    r->depth = sib.depth;
+    r->raster = sib.raster;
+    r->ps_dims = sib.ps_dims;
+    r->ps_modes = sib.ps_modes;
+    DrawState& s = r->s;
+    // ... the vertex slot's: the domain shader's registers (the Gnm structure's
+    // dwords as the trace's build_inputs reads them: program at +8, rsrc at
+    // +0x10, PA_CL_VS_OUT_CNTL at +0x20) ...
+    s.vs_va = 1;  // the programs come from the recipe (t_tess_native_programs), never from memory
+    s.vs_rsrc1 = gnm32(dg, 0x10);
+    s.vs_rsrc2 = gnm32(dg, 0x14);
+    s.vs_out_cntl = gnm32(dg, 0x20);
+    std::memset(s.vs_user, 0, sizeof(s.vs_user));
+    // ... the pixel shader's registers and its inputs' linkage to the domain
+    // shader's outputs, as the trace's build_inputs works them out ...
+    s.ps_rsrc1 = gnm32(pg, 0x10);
+    s.ps_rsrc2 = gnm32(pg, 0x14);
+    s.ps_input_ena = gnm32(pg, 0x20);
+    s.ps_in_control = gnm32(pg, 0x28);
+    s.cb_shader_mask = gnm32(pg, 0x34);
+    s.ps_col_format = gnm32(pg, 0x1c);
+    s.vte_cntl = 0x43f;
+    std::memset(s.ps_input_cntl, 0, sizeof(s.ps_input_cntl));
+    {
+        const std::size_t vs_out = ((static_cast<std::size_t>(gnm8(dg, 0x24)) + gnm8(dg, 3)) << 2) + 0x28;
+        const std::uint32_t vs_outs = gnm8(dg, 0x25);
+        const std::size_t ps_in = (static_cast<std::size_t>(gnm8(pg, 3)) << 2) + 0x3c;
+        const std::uint32_t inputs = std::min<std::uint32_t>(gnm8(pg, 0x38), 32);
+        for (std::uint32_t i = 0; i < inputs; ++i) {
+            const std::uint32_t word = gnm8(pg, ps_in + 2 * i) | gnm8(pg, ps_in + 2 * i + 1) << 8;
+            std::uint32_t reg = 0x20;
+            for (std::uint32_t j = 0; j < vs_outs; ++j) {
+                if (gnm8(dg, vs_out + 2 * j) == (word & 0xff)) {
+                    reg = gnm8(dg, vs_out + 2 * j + 1);
+                    break;
+                }
+            }
+            s.ps_input_cntl[i] = (((word >> 7) & 0x1e0) | reg) & 0x3f;
+            s.ps_input_cntl[i] |= ((word >> 8) & 3) << 8;
+            s.ps_input_cntl[i] |= (((word >> 12) | (word >> 10)) & 1) << 10;
+        }
+        if (s.program_fp) {  // the trace's program_fingerprint of the same inputs
+            std::uint32_t k[36];
+            k[0] = s.vte_cntl;
+            k[1] = s.ps_input_ena;
+            k[2] = s.vs_out_cntl;
+            k[3] = s.cb_shader_mask;
+            std::memcpy(k + 4, s.ps_input_cntl, sizeof(s.ps_input_cntl));
+            std::uint64_t h = 1469598103934665603ull;
+            for (const std::uint32_t w : k) h = (h ^ w) * 1099511628211ull;
+            s.program_fp = h | 1;
+        }
+    }
+    // ... and the tessellation's, from the LS's and the hull's structures as
+    // gx_hull_layout and build_inputs read the objects' (LS: rsrc at +0x10,
+    // its stride dword 7; hull: VGT_TF_PARAM at +0x18, the clamps after it,
+    // then the control points, patch constants, stride and first edge factor).
+    s.prim = 9;
+    primitive_topology(s.prim, s.topo, s.rect);
+    s.domain_level = 0;
+    s.tess_hw = true;
+    s.tess_hull = true;
+    s.tess_native = true;
+    s.tess_attrs = false;
+    s.tess_attr_vec4s = 0;
+    std::memset(s.tess_outer, 0, sizeof(s.tess_outer));
+    std::memset(s.tess_inner, 0, sizeof(s.tess_inner));
+    s.ls_va = 1;
+    s.ls_fetch_va = 1;
+    s.hs_va = 1;
+    s.ls_rsrc1 = gnm32(lg, 0x10) | lay.modifier;
+    s.ls_rsrc2 = gnm32(lg, 0x14);
+    std::memset(s.ls_user, 0, sizeof(s.ls_user));
+    s.hs_rsrc1 = gnm32(hg, 0x10);
+    s.hs_rsrc2 = gnm32(hg, 0x14);
+    const std::uint32_t tf = gnm32(hg, 0x18), in_cp = gnm32(hg, 0x24), out_cp = gnm32(hg, 0x28), npc = gnm32(hg, 0x2c), cp_stride = gnm32(hg, 0x30);
+    const std::uint32_t ls_stride = gnm32(lg, 0x1c);
+    const std::uint32_t ins = in_cp * ls_stride, outs = out_cp * cp_stride, consts = npc * 16;
+    const std::uint32_t tc[9] = {ls_stride, cp_stride, 1, ins, consts, ins + outs, outs, 0, gnm32(hg, 0x3c)};
+    std::memset(s.tess_constants, 0, sizeof(s.tess_constants));
+    std::memcpy(s.tess_constants, tc, sizeof(tc));
+    s.tess_window = (ins + outs + consts + 15) & ~15u;
+    s.tess_control_points = std::max<std::uint32_t>(1, in_cp);
+    const std::uint32_t part = (tf >> 2) & 7, topo = (tf >> 5) & 7;
+    s.tess_quads = (tf & 3) == 2;
+    s.tess_spacing = part == 2 ? 1 : part == 3 ? 2 : 0;
+    s.tess_cw = topo != 3;
+    // The tessellation constants' path in the domain shader's and the hull's
+    // usage tables (the VS structure's at +0x28, the hull's after its 16
+    // dwords of registers and counts).
+    s.tess_cb[0] = container_tess_cb(dg, 0x28, gnm8(dg, 3));
+    s.tess_cb[1] = container_tess_cb(hg, 0x40, gnm8(hg, 3));
+    std::memset(s.hlsl_salt, 0, sizeof(s.hlsl_salt));
+    // The programs and the LS's fetch shader.
+    r->vs_words = std::move(dc);
+    r->ps_words = std::move(pc);
+    r->fetch_words.clear();
+    r->vs_name = real.vs_name;
+    r->ps_name = real.ps_name;
+    {  // the domain shader's image dims, predicted from its program (its draw would resolve its T#s)
+        const gcn::Program prog = gcn::decode(r->vs_words.data(), r->vs_words.size());
+        gcn::TranslateOptions o;
+        o.stage = gcn::Stage::Vertex;
+        o.rsrc1 = s.vs_rsrc1;
+        o.rsrc2 = s.vs_rsrc2;
+        const gcn::TranslateResult paths = translate_cached(prog, o, TranslationUse::kPaths);
+        for (const gcn::PredictedImage& p : gcn::predict_image_dims(prog, paths)) r->vs_dims.emplace_back(p.dim, p.arrayed);
+        r->vs_modes.assign(paths.samplers.size(), false);
+    }
+    r->cb_no_fallback = true;
+    r->layout_only = false;
+    r->has_ls = true;
+    r->ls.words = std::move(lc);
+    r->ls.name = real.ls.name;
+    r->ls.hash = fnv1a(r->ls.words.data(), r->ls.words.size() * 4);
+    std::memcpy(r->ls.head, r->ls.words.data(), std::min<std::size_t>(64, r->ls.words.size() * 4));
+    r->has_hs = true;
+    r->hs.words = std::move(hc);
+    r->hs.name = real.hs.name;
+    r->hs.hash = fnv1a(r->hs.words.data(), r->hs.words.size() * 4);
+    std::memcpy(r->hs.head, r->hs.words.data(), std::min<std::size_t>(64, r->hs.words.size() * 4));
+    r->has_ls_fetch = true;
+    r->ls_fetch.words = lay.fetch;
+    r->ls_fetch.hash = lay.fetch_hash;
+    // The LS's vertex input: the copy's fetch shader's elements with the
+    // templates' formats and strides, elements of one record in one binding.
+    std::vector<FetchElement> fe;
+    std::uint32_t table_ud = ~0u;
+    {
+        const gcn::Program fp = gcn::decode(lay.fetch.data(), lay.fetch.size());
+        for (const gcn::Inst& in : fp.insts) {
+            if (in.enc == gcn::Enc::SMRD) {
+                table_ud = in.src0;
+                break;
+            }
+        }
+    }
+    if (table_ud == ~0u || !parse_fetch_elements(lay.fetch, table_ud, fe)) {
+        why = "the layout copy's fetch shader does not parse";
+        return nullptr;
+    }
+    VertexInputPlan& vi = r->vertex_input;
+    r->has_vertex_input = true;
+    std::int32_t binding_of_slot[16];
+    std::fill(std::begin(binding_of_slot), std::end(binding_of_slot), -1);
+    std::uint32_t lowest[16] = {};
+    for (std::size_t e = 0; e < fe.size(); ++e) {
+        gcn::VertexElement ve;
+        ve.location = static_cast<std::uint32_t>(e);
+        ve.vdata = fe[e].vdata;
+        ve.count = fe[e].count;
+        ve.w3 = lay.w3[fe[e].slot];
+        vi.elements.push_back(ve);
+        const std::uint32_t slot = fe[e].slot;
+        if (binding_of_slot[slot] < 0) {
+            binding_of_slot[slot] = static_cast<std::int32_t>(vi.bindings.size());
+            vi.bindings.push_back({static_cast<std::uint32_t>(binding_of_slot[slot]), (lay.w1[slot] >> 16) & 0x3fff, VK_VERTEX_INPUT_RATE_VERTEX});
+            lowest[binding_of_slot[slot]] = fe[e].offset;
+        } else {
+            lowest[binding_of_slot[slot]] = std::min(lowest[binding_of_slot[slot]], fe[e].offset);
+        }
+    }
+    for (std::size_t e = 0; e < fe.size(); ++e) {
+        const std::uint32_t b = static_cast<std::uint32_t>(binding_of_slot[fe[e].slot]);
+        vi.attributes.push_back({static_cast<std::uint32_t>(e), b, vertex_format((lay.w3[fe[e].slot] >> 15) & 0xf), fe[e].offset - lowest[b]});
+    }
+    vi.hash = vertex_plan_hash(vi);
+    return r;
+}
+// A pipeline's first build by a draw (create_gfx_pipeline): a plain one is
+// kept as its pixel shader's sibling; a native hull pipeline's recipe is
+// synthesized and laid out on a worker against the draw's content key.
+void recipe_shadow_note(const GfxPipeline& pl, const DrawState& s, const GfxFixedState& f, const VertexInputPlan* vi, bool linked) {
+    if (!g_log_tess_creations || t_replaying || !pl.recipe) return;
+    if (!recipe_tessellated(s)) {
+        if (s.gs || pl.recipe->ps_name.empty()) return;
+        std::lock_guard<std::mutex> lk(g_sibling_mu);
+        g_sibling_recipes[pl.recipe->ps_name] = pl.recipe;
+        return;
+    }
+    if (!s.tess_native || override_gen()) return;
+    std::shared_ptr<PipelineRecipe> sib;
+    {
+        std::lock_guard<std::mutex> lk(g_sibling_mu);
+        if (const auto it = g_sibling_recipes.find(pl.recipe->ps_name); it != g_sibling_recipes.end()) sib = it->second;
+    }
+    std::string why;
+    std::shared_ptr<PipelineRecipe> synth = sib ? synth_hull_recipe(*pl.recipe, *sib, why) : nullptr;
+    if (!sib) why = "no plain sibling of its pixel shader drawn before it";
+    if (!synth) {
+        g_recipe_shadow_n[2].fetch_add(1, std::memory_order_relaxed);
+        host_log("render: hull prebuild recipe shadow: %s: not synthesized: %s", pl.name.c_str(), why.c_str());
+        return;
+    }
+    PrecompileJob job;
+    job.name = pl.name;
+    job.type = 10;
+    job.recipe = synth;
+    job.shadow_parts = std::make_shared<const ContentParts>(content_parts(pl, s, f, vi, linked));
+    Precompiler& w = precompiler();
+    {
+        std::lock_guard<std::mutex> lk(w.mu);
+        w.jobs.push_back(std::move(job));
+    }
+    w.cv.notify_one();
+}
+// The worker's half: the synthesized recipe laid out as replay_recipe builds
+// one (no Vulkan pipeline), its content key's parts against the draw's.
+void shadow_recipe(const PrecompileJob& job) {
+    const PipelineRecipe& r = *job.recipe;
+    const ContentParts& want = *std::static_pointer_cast<const ContentParts>(job.shadow_parts);
+    GfxPipeline pl;
+    RtImage formats[9];
+    const DrawState s = recipe_draw_state(r, formats);
+    VertexInputPlan planned = r.vertex_input;
+    replan_recorded_vertex_input(planned, true);
+    reflection_from_bundle(r.vs_name);
+    reflection_from_bundle(r.ps_name);
+    reflection_from_bundle(r.ls.name);
+    reflection_from_bundle(r.hs.name);
+    t_replaying = true;
+    t_tess_native_programs[0] = &r.ls;
+    t_tess_native_programs[1] = &r.hs;
+    t_tess_ls_fetch = &r.ls_fetch;
+    build_gfx_pipeline(pl, s, r.vs_words, r.fetch_words, r.ps_words, r.vs_name, r.ps_name, r.vs_dims, r.ps_dims, r.vs_modes, r.ps_modes,
+                       r.cb_no_fallback, &planned, false, r.layout_only);
+    const GfxFixedState f = fixed_state(s);
+    const bool linked = use_pipeline_library() && pl.layout && (!pl.tess_set_layout || (pl.tess_native && tess_native_linked())) && !pl.gs_native;
+    const ContentParts got = pl.failed ? ContentParts{} : content_parts(pl, s, f, &planned, linked);
+    t_tess_native_programs[0] = t_tess_native_programs[1] = nullptr;
+    t_tess_ls_fetch = nullptr;
+    t_replaying = false;
+    const bool same = !pl.failed && got.total == want.total;
+    g_recipe_shadow_n[same ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+    host_log("render: hull prebuild recipe shadow: %s: %s", job.name.c_str(),
+             pl.failed ? "the synthesized recipe did not lay out"
+             : same    ? "the synthesized recipe's content key is the draw's"
+                       : ("the content keys differ in: " + content_parts_diff(got, want)).c_str());
+}
+}  // namespace
+}  // namespace gpu
+namespace {
+
 
 // Vertices a patch: one quad at level 1, and above it a fan of 4L triangles
 // from the patch's centre to the points around its edge (gcn/translate.cpp).
