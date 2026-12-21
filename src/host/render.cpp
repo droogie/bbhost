@@ -19493,9 +19493,12 @@ bool list_vertex_snapshot(std::uint64_t va, std::uint64_t bytes, std::uint32_t s
         lo = va;
         hi = va + bytes;
     }
+    // (placed at an offset whose low byte is lo's - the record's where lo is the line below it, and where the copy starts
+    // at the record itself: a binding's alignment, which the vertex plan packs by, is the record's in guest memory)
+    const VkDeviceSize pad = lo & 255;
     VkDeviceSize at = 0;
-    if (!list_cb_take(hi - lo, at, notes)) return false;
-    const VkDeviceSize in_ring = a.base + at;  // (the arena lies in the ring's buffer)
+    if (!list_cb_take(hi - lo + pad, at, notes)) return false;
+    const VkDeviceSize in_ring = a.base + at + pad;  // (the arena lies in the ring's buffer, its takes on 256-byte lines)
     std::memcpy(static_cast<std::uint8_t*>(a.ring->map) + in_ring, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(lo)), hi - lo);
     loc = {a.ring->buffer, in_ring, hi - lo};
     notes.heap = true;
@@ -19511,9 +19514,11 @@ bool list_dynamic_reserve(std::uint64_t va, std::uint64_t bytes, bool index, Loc
     ListCbArena& a = g_list_arena;
     if (!g_lists_vertex || !vertex_recorded_on() || !a.made.load(std::memory_order_acquire) || !a.vtx_ok || !bytes) return false;
     if (notes.nfills == ListNotes::kFills) return false;
+    // (at an offset whose low byte is va's: the vertex plan packs by a binding's alignment - the record's in guest memory)
+    const VkDeviceSize pad = index ? 0 : va & 255;
     VkDeviceSize at = 0;
-    if (!list_cb_take(bytes, at, notes)) return false;
-    const VkDeviceSize in_ring = a.base + at;
+    if (!list_cb_take(bytes + pad, at, notes)) return false;
+    const VkDeviceSize in_ring = a.base + at + pad;
     notes.note_fill(va, bytes, in_ring);
     loc = {a.ring->buffer, in_ring, bytes};
     bump(a.dyn_reserved[index ? 1 : 0]);
@@ -21359,6 +21364,11 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         std::uint32_t stride;
         VkFormat format;
         std::uint64_t va;
+        // Vertex data as recorded: the record whose copy this element is in (1 + its RecordShadow), 0 elsewhere. Elements
+        // share a binding only within one record's copy - the copies of a draw's records lie in one ring wherever it put
+        // them, so a binding across two would take attribute offsets from the ring's placement: a vertex plan, and a
+        // pipeline, for each placement, and the pool's copies (laid out alike) never meeting the command processor's.
+        std::uint64_t group = 0;
     } placed[16];
     std::uint64_t ends[16] = {};  // each element's last byte's end, in guest memory
     p.elements.clear();
@@ -21922,6 +21932,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         // A copy version's bytes stand where the record shadow kept the version's location.
         p.served[e] = version == kCopyVersionInside && rs->served == kServedInPlace ? kServedVersion : rs->served;
         placed[e] = {loc.buffer, loc.offset, stride, fmt, va};
+        if (rec_mode == vtx_recorded::Mode::kOn && (recorded || listed)) placed[e].group = 1 + static_cast<std::uint64_t>(rs - shadows);
         p.el_va[e] = va;
     }
     // Every element reads address + v0 * stride, so elements in one buffer
@@ -21930,17 +21941,19 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
     // AlignedByteOffset. Offsets past what every device allows (2047) get
     // their own bindings.
     std::uint32_t binding_of[16];
+    std::uint64_t group_of[16];  // each binding's record copy (Placed::group)
     auto bind = [&](VertexInputPlan& q, const Placed* pl, bool per_element) {
         q.bindings.clear();
         q.attributes.clear();
         for (std::size_t e = 0; e < n; ++e) {
             binding_of[e] = UINT32_MAX;
             for (std::uint32_t k = 0; !per_element && k < q.bindings.size(); ++k) {
-                if (q.buffer[k] == pl[e].buffer && q.bindings[k].stride == pl[e].stride) binding_of[e] = k;
+                if (q.buffer[k] == pl[e].buffer && group_of[k] == pl[e].group && q.bindings[k].stride == pl[e].stride) binding_of[e] = k;
             }
             if (binding_of[e] == UINT32_MAX) {
                 binding_of[e] = static_cast<std::uint32_t>(q.bindings.size());
                 q.bindings.push_back({binding_of[e], pl[e].stride, VK_VERTEX_INPUT_RATE_VERTEX});
+                group_of[binding_of[e]] = pl[e].group;
                 q.buffer[binding_of[e]] = pl[e].buffer;
                 q.offset[binding_of[e]] = pl[e].offset;
                 q.va[binding_of[e]] = pl[e].va;

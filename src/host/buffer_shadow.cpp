@@ -2552,6 +2552,7 @@ vtx_recorded::ReadLedger g_rec_reads;  // under g.mu: in-place reads of dynamic 
 struct RecShare {
     std::uint64_t va = 0, bytes = 0, serial = ~0ull, epoch = 0;
     VkDeviceSize at = 0;
+    bool index = false;  // an index range's copy (placed on a 256-byte line) or a vertex record's (on its own low byte)
 };
 constexpr std::size_t kRecShares = 4096;
 RecShare g_rec_share[kRecShares];
@@ -2619,7 +2620,7 @@ bool shadow_copy_recorded_locked(int cls, bool index, std::uint64_t va, std::uin
     const std::uint64_t epoch =
         cls == vtx_recorded::kClassDynamic ? g_rec_epoch + (g_rec_map_epoch.load(std::memory_order_acquire) << 40) : 0;
     RecShare& sh = g_rec_share[static_cast<std::size_t>((va * 0x9e3779b97f4a7c15ull) >> 52) % kRecShares];
-    if (sh.va == va && sh.bytes >= bytes && sh.serial == g.flushes && sh.epoch == epoch && !run_part()) {
+    if (sh.va == va && sh.bytes >= bytes && sh.serial == g.flushes && sh.epoch == epoch && sh.index == index && !run_part()) {
         if (g_rec_share_check) {
             const auto* now = recorded_source(va, bytes);
             if (std::memcmp(g_snap.map + sh.at, now, bytes) == 0) {
@@ -2644,10 +2645,15 @@ bool shadow_copy_recorded_locked(int cls, bool index, std::uint64_t va, std::uin
         loc.avail = bytes;
         return true;
     }
+    // A vertex record at an offset whose low byte is its own (the ring's takes are on 256-byte lines): the vertex plan
+    // packs elements by their binding's alignment, which is then the record's in guest memory - as the old path's
+    // mirror or import and the pool's copy place it, so a draw's plan and pipeline are the same whichever made it.
+    const VkDeviceSize pad = index ? 0 : va & 255;
     VkDeviceSize at = 0;
-    if (!snap_take_locked(bytes, at)) return fell(kRecRingFull);
+    if (!snap_take_locked(bytes + pad, at)) return fell(kRecRingFull);
+    at += pad;
     std::memcpy(g_snap.map + at, recorded_source(va, bytes), bytes);
-    if (!run_part()) sh = RecShare{va, bytes, g.flushes, epoch, at};
+    if (!run_part()) sh = RecShare{va, bytes, g.flushes, epoch, at, index};
     bump(g_rec_copies[cls][index ? 1 : 0]);
     bump(g_rec_bytes[cls][index ? 1 : 0], bytes);  // not a locked add: it would wait for the copy to drain
     if (!g_snap.device_local) bump(g_rec_host);  // read across the bus: never staged per draw
