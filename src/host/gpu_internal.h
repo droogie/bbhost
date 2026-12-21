@@ -862,9 +862,10 @@ void precompile_set_world_reached();
 std::size_t precompile_backlog();
 // The same with the predicted variants behind them (the loading screen's wait).
 std::size_t precompile_backlog_all();
-// The loading screen's wait's end (host_gpu_set_load_hold): the names still
-// queued, and the minute after it (render.cpp HoldLeftovers).
-void precompile_note_hold_leftovers();
+// The loading screen's wait's end (host_gpu_set_load_hold), or the end of a
+// loading screen that did not wait ("wait's end", "loading screen's end"): the
+// names still queued, and the minute after it (render.cpp HoldLeftovers).
+void precompile_note_hold_leftovers(const char* at);
 void precompile_hold_leftovers_report();
 void note_hold_leftover_use(const std::string& name);  // a draw's first translation of a program
 // A loading screen is up (render.cpp precompile_set_loading): new jobs go ahead of the older ones.

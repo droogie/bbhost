@@ -13439,11 +13439,18 @@ VkDeviceAddress guest_device_address(std::uint64_t va, std::size_t bytes) {
 
 }  // namespace gpu
 
+namespace gpu {
+std::atomic<bool> g_load_held{false};  // the loading screen now up (or the last) waited (host_gpu_set_load_hold)
+}
 void host_gpu_set_loading(bool loading) {
     if (const bool was = gpu::g_loading_screen.exchange(loading); was != loading) {
         if (loading) {
             gpu::g_loading_began_ms.store(static_cast<std::uint64_t>(std::max<std::int64_t>(gpu::steady_ms(), 1)), std::memory_order_relaxed);
             gpu::g_loading_began_misses.store(gpu::translation_cache_miss_count(), std::memory_order_relaxed);
+            gpu::g_load_held.store(false);
+        } else if (!gpu::g_load_held.load()) {
+            // A loading screen that did not wait: what its end left, for what it was worth all the same.
+            gpu::precompile_note_hold_leftovers("loading screen's end");
         }
         gpu::g_loading_ended_ms.store(apu_memory::latest_load_end(gpu::g_loading_ended_ms.load(std::memory_order_relaxed), was, loading,
                                                                   static_cast<std::uint64_t>(gpu::steady_ms())),
@@ -13483,8 +13490,9 @@ namespace gpu {
 std::atomic<bool> g_load_hold{false};
 }
 void host_gpu_set_load_hold(bool on) {
+    if (on) gpu::g_load_held.store(true);
     if (gpu::g_load_hold.exchange(on) && !on) {
-        gpu::precompile_note_hold_leftovers();
+        gpu::precompile_note_hold_leftovers("wait's end");
         // BBHOST_LOAD_HOLD_QUIET_S=<s>: fewer precompile workers that long after a wait's end.
         static const double quiet = [] {
             const char* e = std::getenv("BBHOST_LOAD_HOLD_QUIET_S");

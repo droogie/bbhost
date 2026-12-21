@@ -5049,11 +5049,13 @@ void record_shader_created(int creator, const std::uint8_t* container, std::size
 // A program's first translation at a draw: was GX's creation of it seen, and
 // how many flips earlier?
 // What the builds a loading screen's wait left were worth (host_gpu_load_hold_report):
-// at the release, the names still queued; the draws' first translations of
-// them in the minute after it, and whether their jobs were still queued then.
+// at the release - or at a loading screen's end that did not wait - the names
+// still queued; the draws' first translations of them in the minute after it,
+// and whether their jobs were still queued then.
 struct HoldLeftovers {
     std::mutex mu;
     std::unordered_set<std::string> names;  // under mu
+    const char* at = "wait's end";          // under mu
     bool active = false;
     std::chrono::steady_clock::time_point since{};
     std::size_t total = 0, used = 0, used_queued = 0;
@@ -33701,7 +33703,7 @@ void precompile_quiet_tick() {
     if (woke) w->park_cv.notify_all();
 }
 
-void precompile_note_hold_leftovers() {
+void precompile_note_hold_leftovers(const char* at) {
     Precompiler* w = g_precompiler.load();
     std::unordered_set<std::string> names;
     if (w) {
@@ -33711,12 +33713,13 @@ void precompile_note_hold_leftovers() {
         for (const auto& [name, k] : w->running) if (!name.empty()) names.insert(name);
     }
     std::lock_guard<std::mutex> lk(g_hold_left.mu);
-    if (g_hold_left.active) {  // a wait's end within a minute of the last one's: the last one's count so far
+    if (g_hold_left.active) {  // within a minute of the last one: the last one's count so far
         const auto s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - g_hold_left.since).count();
-        host_log("loading: of the %zu shaders still to build at the wait's end, the draws of the next %lld s wanted %zu (%zu of them "
-                 "before their builds were done) - another wait ended", g_hold_left.total, static_cast<long long>(s), g_hold_left.used,
-                 g_hold_left.used_queued);
+        host_log("loading: of the %zu shaders still to build at the %s, the draws of the next %lld s wanted %zu (%zu of them "
+                 "before their builds were done) - another loading screen ended", g_hold_left.total, g_hold_left.at, static_cast<long long>(s),
+                 g_hold_left.used, g_hold_left.used_queued);
     }
+    g_hold_left.at = at;
     g_hold_left.names = std::move(names);
     g_hold_left.total = g_hold_left.names.size();
     g_hold_left.used = g_hold_left.used_queued = 0;
@@ -33746,8 +33749,8 @@ void precompile_hold_leftovers_report() {
     std::lock_guard<std::mutex> lk(g_hold_left.mu);
     if (!g_hold_left.active || std::chrono::steady_clock::now() - g_hold_left.since < std::chrono::seconds(60)) return;
     g_hold_left.active = false;
-    host_log("loading: of the %zu shaders still to build at the wait's end, the draws of the next 60 s wanted %zu (%zu of them before "
-             "their builds were done)", g_hold_left.total, g_hold_left.used, g_hold_left.used_queued);
+    host_log("loading: of the %zu shaders still to build at the %s, the draws of the next 60 s wanted %zu (%zu of them before "
+             "their builds were done)", g_hold_left.total, g_hold_left.at, g_hold_left.used, g_hold_left.used_queued);
 }
 
 std::size_t precompile_backlog() {
