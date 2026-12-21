@@ -2053,36 +2053,50 @@ const int g_stale_log = [] {
 }();
 std::atomic<int> g_stale_logged{0};
 
-std::atomic<std::uint64_t> g_stale_newer{0};  // uploads over a target's memory that hold newer bytes than it drew: not stale
+std::atomic<std::uint64_t> g_stale_newer{0};  // uploads over a GPU writer's memory that hold newer bytes than it wrote: not stale
+// Whether an upload over memory a GPU writer (a drawn target, a GPU-written texture) holds bits for reads bytes put
+// there after that writer's - not a stale read. The writer's GX resource gone (freed before this upload): the texture
+// on no GX resource (whatever owns the memory now wrote it after the free) or a GX resource made later than the
+// writer's, with data or mapped since. The writer's resource live: the texture's own resource not reaching into it
+// (our size of the writer overshoots its allocation). A GX texture made without data, or a writer of no known resource
+// (writer_gen 0), is always counted: such an upload reads the memory as the writer left it.
+bool stale_newer(std::uint64_t lo, std::uint64_t writer_base, std::uint64_t writer_gen) {
+    if (!writer_gen) return false;
+    GxResourceInfo mine, writer;
+    const bool gx = gx_resource_at(lo, 1, &mine);  // the resource the texture starts in (its layout can reach past it)
+    if (gx && !mine.initial_data && !mine.write_seq) return false;
+    const bool live = gx_resource_at(writer_base, 1, &writer) && writer.gen == writer_gen;
+    if (!live) return !gx || writer_gen < mine.gen;
+    return gx && (mine.memory + mine.bytes <= writer.memory || writer.memory + writer.bytes <= mine.memory);
+}
+// The texture's class and the writer's resource, for the STALE? lines.
+std::string stale_classes(std::uint64_t lo, std::uint64_t writer_base, std::uint64_t writer_gen) {
+    GxResourceInfo mine, writer;
+    const bool gx = gx_resource_at(lo, 1, &mine);
+    const bool live = writer_gen && gx_resource_at(writer_base, 1, &writer) && writer.gen == writer_gen;
+    char buf[192];
+    std::snprintf(buf, sizeof buf, "the texture %s, generation %llu; the writer's resource generation %llu, %s",
+                  !gx ? "on no GX resource" : mine.initial_data ? "made with data" : mine.write_seq ? "made without data, mapped since" : "made without data",
+                  static_cast<unsigned long long>(gx ? mine.gen : 0), static_cast<unsigned long long>(writer_gen), live ? "live" : "gone or none");
+    return buf;
+}
 void check_stale_upload(const Surface& sf) {
     if (!sf.total_src) return;
     const std::uint64_t lo = sf.base, hi = sf.base + sf.total_src;
     if (const RtImage* r = rt_overlapping_locked(lo, sf.total_src)) {
-        // A GX texture made with data, or mapped since, over memory a target of a resource now gone drew into: what
-        // its creator (or its Map) wrote there is newer than anything that target drew - not a stale read.
-        if (by_identity(sf) && r->gx_gen) {
-            GxResourceInfo mine, target;
-            if (gx_resource_at(lo, sf.total_src, &mine) && (mine.initial_data || mine.write_seq) && r->gx_gen < mine.gen &&
-                !(gx_resource_at(r->base, 1, &target) && target.gen == r->gx_gen)) {
-                g_stale_newer.fetch_add(1, std::memory_order_relaxed);
-                return;
-            }
+        if (stale_newer(lo, r->base, r->gx_gen)) {
+            g_stale_newer.fetch_add(1, std::memory_order_relaxed);
+            return;
         }
         g_stale_over_rt.fetch_add(1, std::memory_order_relaxed);
         tex_event(lo, sf.total_src, "STALE? upload 0x%llx %ux%u vkformat %d from memory render target 0x%llx %ux%u format %d holds (drawn, never written back)",
                   static_cast<unsigned long long>(lo), sf.width, sf.height, static_cast<int>(sf.format), static_cast<unsigned long long>(r->base),
                   r->width, r->height, static_cast<int>(r->format));
         if (g_stale_logged.fetch_add(1, std::memory_order_relaxed) < g_stale_log) {
-            // What the texture is: its GX resource (made with data, mapped since, or neither) and the target's.
-            GxResourceInfo mine, target;
-            const bool gx = gx_resource_at(lo, sf.total_src, &mine);
-            const bool target_live = r->gx_gen && gx_resource_at(r->base, 1, &target) && target.gen == r->gx_gen;
-            host_log("texture: STALE? 0x%llx %ux%u vkformat %d uploaded from memory render target 0x%llx %ux%u format %d was drawn into (flip %llu; "
-                     "the texture %s, generation %llu; the target's resource generation %llu, %s)",
+            host_log("texture: STALE? 0x%llx %ux%u vkformat %d uploaded from memory render target 0x%llx %ux%u format %d was drawn into (flip %llu; %s)",
                      static_cast<unsigned long long>(lo), sf.width, sf.height, static_cast<int>(sf.format), static_cast<unsigned long long>(r->base),
                      r->width, r->height, static_cast<int>(r->format), static_cast<unsigned long long>(hle_video_flip_count()),
-                     !gx ? "on no GX resource" : mine.initial_data ? "made with data" : mine.write_seq ? "made without data, mapped since" : "made without data",
-                     static_cast<unsigned long long>(gx ? mine.gen : 0), static_cast<unsigned long long>(r->gx_gen), target_live ? "live" : "gone or none");
+                     stale_classes(lo, r->base, r->gx_gen).c_str());
         }
         return;
     }
@@ -2102,14 +2116,20 @@ void check_stale_upload(const Surface& sf) {
         consider(*it->second);
     }
     if (!owner) return;
+    const std::uint64_t owner_base = owner->gx_memory ? owner->gx_memory : owner->base;
+    if (stale_newer(lo, owner_base, owner->gx_registered ? owner->gx_gen : 0)) {
+        g_stale_newer.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     g_stale_over_surface.fetch_add(1, std::memory_order_relaxed);
     tex_event(lo, sf.total_src, "STALE? upload 0x%llx %ux%u vkformat %d from memory GPU-written texture 0x%llx %ux%u vkformat %d holds",
               static_cast<unsigned long long>(lo), sf.width, sf.height, static_cast<int>(sf.format), static_cast<unsigned long long>(owner->base),
               owner->width, owner->height, static_cast<int>(owner->format));
     if (g_stale_logged.fetch_add(1, std::memory_order_relaxed) < g_stale_log) {
-        host_log("texture: STALE? 0x%llx %ux%u vkformat %d uploaded from memory GPU-written texture 0x%llx %ux%u vkformat %d holds (flip %llu)",
+        host_log("texture: STALE? 0x%llx %ux%u vkformat %d uploaded from memory GPU-written texture 0x%llx %ux%u vkformat %d holds (flip %llu; %s)",
                  static_cast<unsigned long long>(lo), sf.width, sf.height, static_cast<int>(sf.format), static_cast<unsigned long long>(owner->base),
-                 owner->width, owner->height, static_cast<int>(owner->format), static_cast<unsigned long long>(hle_video_flip_count()));
+                 owner->width, owner->height, static_cast<int>(owner->format), static_cast<unsigned long long>(hle_video_flip_count()),
+                 stale_classes(lo, owner_base, owner->gx_registered ? owner->gx_gen : 0).c_str());
     }
 }
 
@@ -7625,7 +7645,7 @@ void textures_report() {
              static_cast<unsigned long long>(g_rt_smaller_than_tsharp.load()), static_cast<unsigned long long>(g_rt_reused_as_texture.load()),
              static_cast<unsigned long long>(g_rt_from_surface.load()), static_cast<unsigned long long>(g_rt_unlisted_reads.load()));
     host_log("texture: uploads from memory the GPU holds newer bits for (stale reads): %llu over drawn render targets, %llu over GPU-written "
-             "textures (and %llu textures made with data over a gone target's memory, newer than its pixels: not counted); T#s at a "
+             "textures (and %llu over a writer's memory holding newer bytes - its resource gone first, or theirs apart: not counted); T#s at a "
              "shader-written level read from the GPU image instead: %zu, %llu copies",
              static_cast<unsigned long long>(g_stale_over_rt.load()), static_cast<unsigned long long>(g_stale_over_surface.load()),
              static_cast<unsigned long long>(g_stale_newer.load()),
