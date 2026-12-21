@@ -6343,8 +6343,10 @@ struct PipelineManifest {
     std::atomic<bool> recording{false};  // a manifest file to keep: set when it is read (pipeline_manifest_load)
     // The hull prebuild's (BBHOST_HULL_PREBUILD=1): content keys a worker is
     // building now, which a draw waits for (take_prebuilt), and those it built.
-    std::unordered_set<std::uint64_t> hull_inflight, hull_built;  // under mu
-    std::condition_variable hull_cv;                               // with mu: a key left hull_inflight
+    // hull_drawn: native hull pipelines' keys whose first draw came (took one, or built its own in order then): a
+    // prebuild still queued for one is the draw's, and its worker passes it over.
+    std::unordered_set<std::uint64_t> hull_inflight, hull_built, hull_drawn;  // under mu
+    std::condition_variable hull_cv;                                          // with mu: a key left hull_inflight
     std::atomic<std::uint64_t> hull_waits{0}, hull_wait_us{0}, hull_wait_timeouts{0};
 };
 PipelineManifest g_pmanifest;
@@ -6680,15 +6682,23 @@ bool take_prebuilt(GfxPipeline& pl, std::uint64_t key) {
     std::shared_ptr<PipelineRecipe> recipe;
     {
         std::unique_lock<std::mutex> lk(g_pmanifest.mu);
-        // A hull prebuild a worker is compiling now: waited for, as long as a
-        // build takes at most (its first draw would compile it again).
+        // A hull prebuild a worker is compiling now - only then: it ends no
+        // later than a build started here would - is waited for; 3 s at most,
+        // against a stuck worker. One still queued is the draw's (hull_drawn):
+        // built here at once, and its worker passes it over.
         if (g_pmanifest.hull_inflight.count(key)) {
             const auto t0 = std::chrono::steady_clock::now();
             const bool left = g_pmanifest.hull_cv.wait_for(lk, std::chrono::seconds(3), [&] { return !g_pmanifest.hull_inflight.count(key); });
+            const std::uint64_t us = pl_us_since(t0);
             g_pmanifest.hull_waits.fetch_add(1, std::memory_order_relaxed);
-            g_pmanifest.hull_wait_us.fetch_add(pl_us_since(t0), std::memory_order_relaxed);
+            g_pmanifest.hull_wait_us.fetch_add(us, std::memory_order_relaxed);
             if (!left) g_pmanifest.hull_wait_timeouts.fetch_add(1, std::memory_order_relaxed);
+            if (us > 500000) {
+                host_log("render: hull prebuild: the first draw of %s waited %.0f ms for its pipeline's compile on a worker%s", pl.name.c_str(), us / 1e3,
+                         left ? "" : " - gave up after 3 s, built here");
+            }
         }
+        if (pl.tess_native) g_pmanifest.hull_drawn.insert(key);
         if (g_pmanifest.built.empty()) return false;
         const auto it = g_pmanifest.built.find(key);
         if (it == g_pmanifest.built.end()) {
@@ -22705,8 +22715,9 @@ bool hull_prebuild_listed(const std::string& ls, const std::string& hs, const st
 std::mutex g_prebuild_mu;
 std::unordered_set<std::string> g_prebuild_done;                              // under g_prebuild_mu: the sets built or queued
 std::unordered_map<std::string, std::vector<std::string>> g_prebuild_waiting;  // under g_prebuild_mu: by pixel shader, LS names
-// queued, built, waiting for a sibling, not synthesized, not laid out, there already, not listed, failed to build
-std::atomic<std::uint64_t> g_prebuild_n[8] = {};
+// queued, built, waiting for a sibling, not synthesized, not laid out, there already, not listed, failed to build,
+// passed over for a draw that came first (hull_drawn)
+std::atomic<std::uint64_t> g_prebuild_n[9] = {};
 std::atomic<std::uint64_t> g_prebuild_us{0};
 // First draws of native hull pipelines: took the prebuild's, took the start's (the manifest), built in order.
 std::atomic<std::uint64_t> g_prebuild_draws[3] = {};
@@ -22752,10 +22763,12 @@ const bool g_prebuild_report_set = [] {
         if (!g_hull_prebuild) return;
         auto n = [](const std::atomic<std::uint64_t>& a) { return static_cast<unsigned long long>(a.load()); };
         host_log("render: hull prebuild: %llu LS layouts queued; sets %llu built (%.1f s of worker time), %llu waiting for a sibling, %llu not "
-                 "synthesized, %llu not laid out, %llu there already, %llu not listed, %llu failed; first draws of native hull pipelines: %llu "
+                 "synthesized, %llu not laid out, %llu there already, %llu not listed, %llu failed, %llu passed over for a draw that came first; "
+                 "first draws of native hull pipelines: %llu "
                  "took the prebuild's, %llu the start's, %llu built in order; %llu waited for one in flight (%.1f ms, %llu gave up after 3 s)%s",
                  n(g_prebuild_n[0]), n(g_prebuild_n[1]), g_prebuild_us.load() / 1e6, n(g_prebuild_n[2]), n(g_prebuild_n[3]), n(g_prebuild_n[4]),
-                 n(g_prebuild_n[5]), n(g_prebuild_n[6]), n(g_prebuild_n[7]), n(g_prebuild_draws[0]), n(g_prebuild_draws[1]), n(g_prebuild_draws[2]),
+                 n(g_prebuild_n[5]), n(g_prebuild_n[6]), n(g_prebuild_n[7]), n(g_prebuild_n[8]), n(g_prebuild_draws[0]), n(g_prebuild_draws[1]),
+                 n(g_prebuild_draws[2]),
                  n(g_pmanifest.hull_waits), g_pmanifest.hull_wait_us.load() / 1e3, n(g_pmanifest.hull_wait_timeouts),
                  g_hull_prebuild_check ? ("; the check: " + std::to_string(g_prebuild_checks[0].load()) + " create infos the same as the in-order build's, " +
                                           std::to_string(g_prebuild_checks[1].load()) + " different")
@@ -22855,8 +22868,9 @@ void hull_prebuild_job(Precompiler& w, const PrecompileJob& job) {
                 }
                 {
                     std::lock_guard<std::mutex> lk(g_pmanifest.mu);
-                    if (g_pmanifest.built.count(ck) || g_pmanifest.by_key.count(ck) || g_pmanifest.hull_inflight.count(ck)) {
-                        g_prebuild_n[5].fetch_add(1, std::memory_order_relaxed);
+                    if (g_pmanifest.built.count(ck) || g_pmanifest.by_key.count(ck) || g_pmanifest.hull_inflight.count(ck) ||
+                        g_pmanifest.hull_drawn.count(ck)) {
+                        g_prebuild_n[g_pmanifest.hull_drawn.count(ck) ? 8 : 5].fetch_add(1, std::memory_order_relaxed);
                         continue;
                     }
                     g_pmanifest.hull_inflight.insert(ck);
