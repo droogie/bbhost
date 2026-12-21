@@ -13493,10 +13493,16 @@ void host_gpu_set_load_hold(bool on) {
     if (on) gpu::g_load_held.store(true);
     if (gpu::g_load_hold.exchange(on) && !on) {
         gpu::precompile_note_hold_leftovers("wait's end");
-        // BBHOST_LOAD_HOLD_QUIET_S=<s>: fewer precompile workers that long after a wait's end.
+        // Fewer precompile workers for 10 s after a wait's end on a discrete GPU, so the leftovers do not compete with
+        // the world's first frames (the RTX 4090's cold starts: their hitches' time down 29%, three rounds apart from
+        // each other); an integrated GPU keeps every worker until its own numbers say otherwise.
+        // BBHOST_LOAD_HOLD_QUIET_S=<s> sets the time anywhere (0: none).
         static const double quiet = [] {
             const char* e = std::getenv("BBHOST_LOAD_HOLD_QUIET_S");
-            return e && *e ? std::atof(e) : 0.0;
+            if (e && *e) return std::atof(e);
+            VkPhysicalDeviceProperties props{};
+            if (g.phys) vkGetPhysicalDeviceProperties(g.phys, &props);
+            return props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 10.0 : 0.0;
         }();
         gpu::precompile_quiet(quiet);
     }
