@@ -4956,6 +4956,7 @@ struct LayoutCopy {
     std::vector<std::uint32_t> fetch;
     std::uint64_t fetch_hash = 0;
     std::uint32_t w3[16] = {};
+    std::uint32_t w1[16] = {};  // word 1 (its stride in bits 16-29, if the template carries one)
     std::uint64_t flip = 0;
 };
 std::mutex g_layout_copies_mu;
@@ -4999,7 +5000,8 @@ void copy_input_layout(std::uint64_t layout, std::uint64_t vs_object) {
         return;
     }
     c.fetch_hash = fnv1a(c.fetch.data(), c.fetch.size() * 4);
-    for (std::uint32_t k = 0; k < 16 && records && hle_kernel_va_mapped(records + 16 * k + 12, 4); ++k) {
+    for (std::uint32_t k = 0; k < 16 && records && hle_kernel_va_mapped(records + 16 * k, 16); ++k) {
+        std::memcpy(&c.w1[k], reinterpret_cast<const void*>(static_cast<std::uintptr_t>(records + 16 * k + 4)), 4);
         std::memcpy(&c.w3[k], reinterpret_cast<const void*>(static_cast<std::uintptr_t>(records + 16 * k + 12)), 4);
     }
     c.flip = hle_video_flip_count();
@@ -19759,7 +19761,8 @@ std::unordered_set<std::uint64_t> g_layout_checked;  // under g_layout_check_mu:
 // what the prebuild would build from, once a (program, fetch shader) pair):
 // the copy's fetch shader the same words, and the elements it parses with the
 // copy's formats the draw's.
-void check_layout_copy(const std::string& ls, const FetchProgram& fetch, std::uint32_t table_ud, const std::vector<gcn::VertexElement>& elements) {
+void check_layout_copy(const std::string& ls, const FetchProgram& fetch, std::uint32_t table_ud, const std::vector<gcn::VertexElement>& elements,
+                       const std::uint32_t (*rec)[4]) {
     {
         std::lock_guard<std::mutex> lk(g_layout_check_mu);
         if (!g_layout_checked.insert(fnv1a(ls.data(), ls.size(), fetch.hash)).second) return;
@@ -19796,6 +19799,19 @@ void check_layout_copy(const std::string& ls, const FetchProgram& fetch, std::ui
         if (same) {
             verdict = 0;
             flip = c.flip;
+            // The strides: the copy's templates against the draw's records (a whole pipeline's vertex input needs them).
+            int strides_same = 0, strides_n = 0;
+            std::uint32_t seen = 0;
+            for (const FetchElement& e : fe) {
+                if ((seen >> e.slot) & 1) continue;
+                seen |= 1u << e.slot;
+                ++strides_n;
+                strides_same += ((c.w1[e.slot] >> 16) & 0x3fff) == ((rec[e.slot][1] >> 16) & 0x3fff);
+            }
+            char b[96];
+            std::snprintf(b, sizeof(b), "strides in the templates: %d of %d slots the draw's (first: %u against %u)", strides_same, strides_n,
+                          fe.empty() ? 0u : (c.w1[fe[0].slot] >> 16) & 0x3fff, fe.empty() ? 0u : (rec[fe[0].slot][1] >> 16) & 0x3fff);
+            detail = b;
             break;
         }
         verdict = 3;
@@ -25887,7 +25903,8 @@ static bool draw_impl(const GpuDraw& d) {
             t_vertex_span.base = std::max<std::int64_t>({0, in.base_vertex, t_tess->base_vertex});
             use_vertex_input = plan_vertex_input(lf->words, lf->hash, *gx_geometry, vertex_input);
             if (use_vertex_input && t_tess->native) {
-                if (const CachedProgram* lsp = program_at(t_tess->ls_va)) check_layout_copy(lsp->name, *lf, gx_geometry->vtx_ud, vertex_input.elements);
+                if (const CachedProgram* lsp = program_at(t_tess->ls_va))
+                    check_layout_copy(lsp->name, *lf, gx_geometry->vtx_ud, vertex_input.elements, gx_geometry->vtx_rec);
             }
         }
     }
