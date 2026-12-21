@@ -2595,7 +2595,8 @@ inline std::atomic<std::uint64_t> g_watch_cb_lo{0}, g_watch_cb_hi{0};
 // elimination. False, with every bit set, when that cannot be told.
 // `any`, when given: bit n set when the module touches user_sgpr[n] at all,
 // as an address or as data (every bit when that cannot be told).
-bool table_slots_read(const gcn::TranslateResult& meta, std::uint32_t& mask, std::uint32_t* any = nullptr);
+// stage: 0 vertex, 1 pixel (a lift in the uniform layout declares its buffers where that layout numbers them).
+bool table_slots_read(const gcn::TranslateResult& meta, std::uint32_t& mask, std::uint32_t* any = nullptr, int stage = -1);
 // Rewrites a params slot alloc_params_slot_locked handed out, before the
 // draw's sets are bound.
 void rewrite_params_slot_locked(const gcn::StageParams& params, const VkDescriptorBufferInfo& slot);

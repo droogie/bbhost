@@ -4615,7 +4615,7 @@ TableMaskWorkers& table_mask_workers() {
                         w->jobs.pop_front();
                     }
                     std::uint32_t mask = ~0u, any = ~0u;
-                    table_slots_read(*job.meta, mask, &any);
+                    table_slots_read(*job.meta, mask, &any, job.stage);
                     // BBHOST_TABLE_MASK_LOG=1: each answer by its module's hash, for comparing builds and platforms.
                     static const bool mask_log = [] {
                         const char* e = std::getenv("BBHOST_TABLE_MASK_LOG");
@@ -8523,7 +8523,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
             translation_in_full(pl.ps, ps_prog, po);
         }
         if (g_dump_spirv) {
-            table_slots_read(pl.ps.meta(), pl.table_reads[1], &pl.user_reads[1]);
+            table_slots_read(pl.ps.meta(), pl.table_reads[1], &pl.user_reads[1], 1);
         } else if (cb_no_fallback && g_skip_tables && !t_replaying) {
             queue_table_mask(pl, 1, pl.ps);
         }
@@ -8780,7 +8780,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     if (ds_native && !pl.vs.lifted) return fail("native hull pipeline: its domain shader's cached stage is not a lift");
     if (gs_lift && !pl.vs.lifted) return fail("geometry-shader pipeline: its GS's cached stage is not a lift");
     if (g_dump_spirv) {
-        table_slots_read(pl.vs.meta(), pl.table_reads[0], &pl.user_reads[0]);
+        table_slots_read(pl.vs.meta(), pl.table_reads[0], &pl.user_reads[0], 0);
     } else if (cb_no_fallback && g_skip_tables && !t_replaying) {
         queue_table_mask(pl, 0, pl.vs);
     }
