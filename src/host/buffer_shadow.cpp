@@ -2545,6 +2545,19 @@ std::atomic<std::uint64_t> g_rec_copies[kClasses][2] = {}, g_rec_bytes[kClasses]
 std::atomic<std::uint64_t> g_rec_host{0};                                                   // into a ring in host memory
 std::atomic<std::uint64_t> g_rec_fell[kClasses][kRecWhys] = {};
 vtx_recorded::ReadLedger g_rec_reads;  // under g.mu: in-place reads of dynamic buffers still to run
+// A copy made earlier in the recording under way of the same range, bound again: the heap's bytes are final from the call
+// until the GPU is done with them, and a dynamic buffer's change only by a copy-back the command processor makes (the
+// epoch counts those), so within one recording - and for a dynamic buffer one epoch - they are the same bytes; the ring
+// keeps a recording's copies until it has run. Direct-mapped by range, under g.mu.
+struct RecShare {
+    std::uint64_t va = 0, bytes = 0, serial = ~0ull, epoch = 0;
+    VkDeviceSize at = 0;
+};
+constexpr std::size_t kRecShares = 4096;
+RecShare g_rec_share[kRecShares];
+std::uint64_t g_rec_epoch = 1;  // under g.mu: the copy-backs the command processor has made, + 1
+std::atomic<std::uint64_t> g_rec_map_epoch{0};  // Maps that handed out a dynamic buffer's own memory (the game's thread)
+std::atomic<std::uint64_t> g_rec_shared[2] = {}, g_rec_shared_bytes{0};
 std::uint64_t g_rec_reads_noted = 0;   // under g.mu
 const char* const kRecWhyName[kRecWhys] = {"over 1 MiB", "the ring full of the open recording's copies", "a GPU write over it still to land",
                                            "a twin over it", "not mapped", "a run part's (in order)", "outside the heap or its guards tripped"};
@@ -2594,9 +2607,23 @@ bool shadow_copy_recorded_locked(int cls, bool index, std::uint64_t va, std::uin
         g_snap.failed = true;
         return fell(kRecRingFull);
     }
+    // (a Map of a dynamic buffer's own memory lets the game write it in place from then on: copies made before it are not
+    // bound again)
+    const std::uint64_t epoch =
+        cls == vtx_recorded::kClassDynamic ? g_rec_epoch + (g_rec_map_epoch.load(std::memory_order_acquire) << 40) : 0;
+    RecShare& sh = g_rec_share[static_cast<std::size_t>((va * 0x9e3779b97f4a7c15ull) >> 52) % kRecShares];
+    if (sh.va == va && sh.bytes >= bytes && sh.serial == g.flushes && sh.epoch == epoch && !run_part()) {
+        bump(g_rec_shared[index ? 1 : 0]);
+        bump(g_rec_shared_bytes, bytes);
+        loc.buffer = g_snap.buffer;
+        loc.offset = sh.at;
+        loc.avail = bytes;
+        return true;
+    }
     VkDeviceSize at = 0;
     if (!snap_take_locked(bytes, at)) return fell(kRecRingFull);
     std::memcpy(g_snap.map + at, recorded_source(va, bytes), bytes);
+    if (!run_part()) sh = RecShare{va, bytes, g.flushes, epoch, at};
     bump(g_rec_copies[cls][index ? 1 : 0]);
     bump(g_rec_bytes[cls][index ? 1 : 0], bytes);  // not a locked add: it would wait for the copy to drain
     if (!g_snap.device_local) bump(g_rec_host);  // read across the bus: never staged per draw
@@ -2618,20 +2645,24 @@ bool recorded_read_pending_locked(std::uint64_t va, std::uint64_t bytes) {
     return g_rec_reads.pending(va, va + bytes, g.completed_submits);
 }
 bool shadow_snap_in_host_memory() { return g_snap.buffer && !g_snap.device_local; }
+void recorded_copyback_made_locked() { ++g_rec_epoch; }
+void recorded_own_mapped() { g_rec_map_epoch.fetch_add(1, std::memory_order_release); }
 const std::uint8_t* shadow_snap_map() { return g_snap.map; }
 
 std::string recorded_report_locked() {
     using ull = unsigned long long;
-    char b[900];
+    char b[1024];
     std::snprintf(b, sizeof(b),
                   "vertex data as recorded (BBHOST_VERTEX_RECORDED=%s): copied as their draws recorded: GX's upload heap's vertex records %llu "
                   "(%.1f MiB), index ranges %llu (%.1f MiB); dynamic buffers' vertex records %llu (%.1f MiB), index ranges %llu (%.1f MiB); of "
-                  "them into a ring in host memory (read across the bus) %llu; in-place reads of dynamic buffers noted %llu (%zu pending)",
+                  "them into a ring in host memory (read across the bus) %llu; in-place reads of dynamic buffers noted %llu (%zu pending); "
+                  "copies bound again within their recording: vertex records %llu, index ranges %llu (%.1f MiB not copied)",
                   vertex_recorded_mode() == vtx_recorded::Mode::kOn ? "1" : vertex_recorded_mode() == vtx_recorded::Mode::kCompare ? "compare" : "0",
                   static_cast<ull>(g_rec_copies[0][0].load()), g_rec_bytes[0][0].load() / 1048576.0, static_cast<ull>(g_rec_copies[0][1].load()),
                   g_rec_bytes[0][1].load() / 1048576.0, static_cast<ull>(g_rec_copies[1][0].load()), g_rec_bytes[1][0].load() / 1048576.0,
                   static_cast<ull>(g_rec_copies[1][1].load()), g_rec_bytes[1][1].load() / 1048576.0, static_cast<ull>(g_rec_host.load()),
-                  static_cast<ull>(g_rec_reads_noted), g_rec_reads.size());
+                  static_cast<ull>(g_rec_reads_noted), g_rec_reads.size(), static_cast<ull>(g_rec_shared[0].load()),
+                  static_cast<ull>(g_rec_shared[1].load()), g_rec_shared_bytes.load() / 1048576.0);
     std::string out = b;
     for (int c = 0; c < kClasses; ++c) {
         std::string f;

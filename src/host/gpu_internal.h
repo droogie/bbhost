@@ -1949,6 +1949,10 @@ const std::uint8_t* recorded_source(std::uint64_t va, std::uint64_t bytes);
 void recorded_read_in_place_locked(std::uint64_t va, std::uint64_t bytes);
 bool recorded_read_pending_locked(std::uint64_t va, std::uint64_t bytes);
 bool shadow_snap_in_host_memory();
+// A copy-back the command processor made: copies of dynamic buffers made before it are not bound again (buffer_shadow.cpp).
+void recorded_copyback_made_locked();
+// A Map handed out a dynamic buffer's own memory (any thread, no lock): the same.
+void recorded_own_mapped();
 std::string recorded_report_locked();
 // The copy-backs by what made them (gpu.cpp), the old path's vertex records and index ranges by what holds their bytes
 // and how they were served (render.cpp), and the compare (BBHOST_VERTEX_RECORDED=compare, render.cpp): report lines.

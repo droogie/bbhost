@@ -15587,6 +15587,7 @@ bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
     // The source's bytes into the buffer's memory, in stream order: every draw recorded from here on copies them as it
     // records (vertex_recorded.h), every one before it took the bytes before.
     std::memcpy(const_cast<std::uint8_t*>(recorded_source(dst, bytes)), captured ? captured : recorded_source(src, bytes), bytes);
+    recorded_copyback_made_locked();
     bump(g_cbr_bytes, bytes);
     shadow_written_locked(dst, bytes, false);  // a write the command processor made (the mirrors, should any hold it)
     if (access_watch_on()) {
@@ -15643,6 +15644,7 @@ std::string copyback_report_locked() {
 
 void host_gpu_recorded_mapped_own(std::uint64_t memory, std::uint64_t bytes) {
     access_watch_map_own(memory, bytes);
+    if (gpu::vertex_recorded_on()) gpu::recorded_own_mapped();
     if (!gpu::vertex_recorded_compare()) return;
     std::lock_guard<GpuMutex> lock(gpu::g.mu);
     gpu::copyback_model_forget_locked(memory, bytes);  // the CPU writes it in place from here on: its memory is the model again
