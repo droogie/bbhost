@@ -22465,18 +22465,31 @@ std::string content_parts_diff(const ContentParts& a, const ContentParts& b) {
 // A stage's Gnm structure in a bundle container (the dwords after its Shdr
 // header) and its code as a program read from memory has it (shader patches
 // applied); false when the bundles do not hold it.
-bool recipe_container(const std::string& name, std::vector<std::uint8_t>& gnm, std::vector<std::uint32_t>& code) {
+bool recipe_container(const std::string& name, std::vector<std::uint8_t>& gnm, std::vector<std::uint32_t>& code, std::string* why = nullptr) {
+    const auto no = [&](const char* w) {
+        if (why) *why = name + ": " + w;
+        return false;
+    };
     const std::shared_ptr<const std::vector<std::uint8_t>> c = shader_bundle_container(name);
-    if (!c) return false;
+    if (!c) return no("not in the bundles");
     std::size_t shdr = 0;
     while (shdr + 0x60 <= c->size() && shdr < 0x100 && std::memcmp(c->data() + shdr, "Shdr", 4) != 0) ++shdr;
-    if (shdr + 0x60 > c->size() || shdr >= 0x100) return false;
+    if (shdr + 0x60 > c->size() || shdr >= 0x100) return no("no Shdr header in its container");
     gcn::ShaderCode sc;
-    if (!gcn::shader_code(*c, sc)) return false;
+    if (!gcn::shader_code(*c, sc)) return no("its container's code not found");
     gnm.assign(c->begin() + static_cast<std::ptrdiff_t>(shdr + 16), c->begin() + static_cast<std::ptrdiff_t>(std::min(c->size(), sc.offset)));
     code = std::move(sc.words);
     shader_patch_apply(name, code);
-    return gnm.size() >= 0x40;
+    // The register block's fixed part (every read past it is bounded: gnm32, gnm8): the depth passes' domain shaders
+    // have 14 or 15 dwords (87 of the flver bundle's), which an earlier 16-dword floor turned away - every tessellated
+    // material's depth pass.
+    if (gnm.size() < 0x28) {
+        char w[96];
+        std::snprintf(w, sizeof(w), "its register block %zu bytes (container %zu, code at %zu)", gnm.size(), c->size(), sc.offset);
+        if (why) *why = name + ": " + w;
+        return false;
+    }
+    return true;
 }
 std::uint32_t gnm32(const std::vector<std::uint8_t>& g, std::size_t at) {
     std::uint32_t v = 0;
@@ -22521,8 +22534,10 @@ struct HullNames {
 std::shared_ptr<PipelineRecipe> synth_hull_recipe(const HullNames& n, const LayoutCopy& lay, const PipelineRecipe& sib, std::string& why) {
     std::vector<std::uint8_t> lg, hg, dg, pg;
     std::vector<std::uint32_t> lc, hc, dc, pc;
-    if (!recipe_container(n.ls, lg, lc) || !recipe_container(n.hs, hg, hc) || !recipe_container(n.ds, dg, dc) || !recipe_container(n.ps, pg, pc)) {
-        why = "a program the bundles do not hold";
+    std::string no;
+    if (!recipe_container(n.ls, lg, lc, &no) || !recipe_container(n.hs, hg, hc, &no) || !recipe_container(n.ds, dg, dc, &no) ||
+        !recipe_container(n.ps, pg, pc, &no)) {
+        why = "a program's container not read (" + no + ")";
         return nullptr;
     }
     auto r = std::make_shared<PipelineRecipe>();
