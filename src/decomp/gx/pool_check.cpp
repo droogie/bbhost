@@ -48,6 +48,8 @@ extern int g_pool_check_mutant;
 __attribute__((weak)) std::uint64_t hle_video_flip_count();
 __attribute__((weak)) bool engine_prologue_hook(ElfImage* image, std::uint64_t at, const std::uint8_t* prologue, std::size_t n, void* host,
                                                 std::uint64_t id);
+__attribute__((weak)) bool engine_site_hook_rax(ElfImage* image, std::uint64_t at, const std::uint8_t* bytes, std::size_t n, void* host,
+                                                std::uint64_t id);
 
 namespace {
 unsigned long long flips() { return &hle_video_flip_count ? static_cast<unsigned long long>(hle_video_flip_count()) : 0ull; }
@@ -431,7 +433,60 @@ void decomp_gx_pool_sizes_install(ElfImage* image) {
              g_sizes ? "the sub-allocator 0x2aaddc0 hooked" : "0x2aaddc0 is not the prologue expected; not hooked");
 }
 
+namespace {
+
+// BBHOST_GX_POOL_HELD: the hook in sub_2aaddc0's fresh-block path, after
+// `mov esi, ebx; mov [rdx], rsi` (the bytes handed out into the new block's
+// state word) at 0x2aadf1d. There rdx is the block's node, rcx its size class
+// - 16, the full list at +0x88, for a request of 0 bytes - and rax the
+// address the function returns (the stub keeps it).
+std::atomic<u64> g_held_fresh{0}, g_held_zero{0};
+std::atomic<int> g_held_said{0};
+bool g_held = false;
+
+// The caller of sub_2aaddc0, from the hook's saved registers: the stub (site,
+// rax kept) leaves `saved` 56 bytes below the body's rsp, and the body's
+// prologue (push rbp, r15, r14, rbx, rax) puts the return address 40 above it.
+u64 held_caller(const std::uint64_t* saved) { return saved[12] - (game_address(0x400000) - 0x400000); }
+
+GUEST_ABI std::int64_t held_hook(std::uint64_t, const std::uint64_t* saved) {
+    const u64 node = saved[3];  // rdx
+    const u64 n = g_held_fresh.fetch_add(1, std::memory_order_relaxed);
+    if (n == 0) {
+        host_log("gx pool held: the first fresh block of the draw tables, node 0x%llx, from 0x%llx (flip %llu)", static_cast<ull>(node),
+                 static_cast<ull>(held_caller(saved)), flips());
+    }
+    if (load<u64>(node) != 0) return 0;
+    store<u64>(node, 2);  // held, as the pool's hand-out left it
+    g_held_zero.fetch_add(1, std::memory_order_relaxed);
+    if (g_held_said.fetch_add(1, std::memory_order_relaxed) < 8) {
+        host_log("gx pool held: a 0-byte table request from 0x%llx took a fresh block (node 0x%llx): its state set back to 2 from 0 "
+                 "(flip %llu)",
+                 static_cast<ull>(held_caller(saved)), static_cast<ull>(node), flips());
+    }
+    return 0;
+}
+
+}  // namespace
+
+void decomp_gx_pool_held_install(ElfImage* image) {
+    if (const char* e = std::getenv("BBHOST_GX_POOL_HELD"); e && e[0] == '0') {
+        host_log("gx pool held: off (BBHOST_GX_POOL_HELD=0): a fresh block a 0-byte table request takes reads 0");
+        return;
+    }
+    // mov rsi, [r14+rcx*8+0x8]; mov [rdx+0x28], rsi; mov [r14+rcx*8+0x8], rdx - the block pushed on its class's list
+    static const std::uint8_t kSite[14] = {0x49, 0x8b, 0x74, 0xce, 0x08, 0x48, 0x89, 0x72, 0x28, 0x49, 0x89, 0x54, 0xce, 0x08};
+    g_held = &engine_site_hook_rax &&
+             engine_site_hook_rax(image, game_address(0x2aadf22), kSite, sizeof kSite, reinterpret_cast<void*>(&held_hook), 0);
+    if (!g_held) host_log("gx pool held: 0x2aadf22 is not the draw tables' fresh-block push expected; not hooked");
+}
+
 void decomp_gx_pool_check_report() {
+    if (g_held) {
+        host_log("gx pool held: the draw tables took %llu fresh blocks; %llu of them for a 0-byte request, their state set back to 2 "
+                 "from 0",
+                 static_cast<ull>(g_held_fresh.load()), static_cast<ull>(g_held_zero.load()));
+    }
     if (g_sizes) {
         host_log("gx pool sizes: %llu requests; 0 bytes %llu (%llu took a fresh block), 4 bytes %llu (%llu took a fresh block)",
                  static_cast<ull>(g_req_all.load()), static_cast<ull>(g_req_zero.load() + g_req_zero_fresh.load()),

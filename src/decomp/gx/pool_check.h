@@ -53,6 +53,14 @@ void decomp_gx_pool_check_settle();
 // 4 in its state word.
 struct ElfImage;
 void decomp_gx_pool_sizes_install(ElfImage* image);
+// The draw tables' fresh block held (on unless BBHOST_GX_POOL_HELD=0): the
+// sub-allocator (0x2aaddc0) keeps the bytes it has handed out of a block in
+// the block's state word, so a request of 0 bytes that takes a fresh block
+// leaves it reading 0 - free, to the walk's merges, while the tables hold it
+// and it sits on their full list. A site hook after that store
+// (0x2aadf22) sets such a state back to 2, what the pool's hand-out gave it,
+// and counts them: the exit report says whether the game ever asks for one.
+void decomp_gx_pool_held_install(ElfImage* image);
 // Hosted, with the pool's lock held: its four release lists followed. False
 // when one ran into a cycle and was set aside (logged).
 bool decomp_gx_pool_check_lists(std::uint64_t pool);

@@ -2452,6 +2452,11 @@ bool engine_site_hook(ElfImage* image, std::uint64_t at, const std::uint8_t* byt
     return install_prologue_hook(image, at, bytes, n, host, id, nullptr, 0, false, true);
 }
 
+bool engine_site_hook_rax(ElfImage* image, std::uint64_t at, const std::uint8_t* bytes, std::size_t n, void* host,
+                          std::uint64_t id) {
+    return install_prologue_hook(image, at, bytes, n, host, id, nullptr, 0, true, true);
+}
+
 void* engine_exec_page_near(std::uint64_t at) { return alloc_exec_near(at); }
 
 bool engine_call_site_hook(ElfImage* image, std::uint64_t at, std::uint64_t target, void* host) {

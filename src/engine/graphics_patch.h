@@ -107,6 +107,10 @@ bool engine_prologue_hook_exec(ElfImage* image, std::uint64_t at, const std::uin
 // with the argument registers as they are there and must return 0.
 bool engine_site_hook(ElfImage* image, std::uint64_t at, const std::uint8_t* bytes, std::size_t n, void* host,
                       std::uint64_t id = 0);
+// The same where rax is live across the site (a value the function goes on
+// to return): the stub keeps rax, and with it no xmm register (none may be live).
+bool engine_site_hook_rax(ElfImage* image, std::uint64_t at, const std::uint8_t* bytes, std::size_t n, void* host,
+                          std::uint64_t id = 0);
 // A `call rel32` (or `jmp rel32`) at `at`, whose destination must be
 // `target`, sent through a stub: `host` runs with the argument registers and,
 // returning nonzero, stands for the call (it made the call itself, around

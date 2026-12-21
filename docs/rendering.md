@@ -164,6 +164,13 @@ runs into the free list, each record's last events from a ring of the last
 65,536 releases, release tokens and stores - and set aside: its blocks are
 lost to the heap, the game goes on. The exit report counts the lists, the
 records on them by state and the check's time.
+One way a record comes to read free while it is held: the draw tables'
+sub-allocator keeps the bytes it has handed out of a block in the block's
+state word, so a request for 0 bytes that takes a fresh block would leave it
+reading 0 - free, to the walk's merges - while the tables hold it. A hook
+after that store sets such a state back to the hand-out's, and the exit
+report's `gx pool held` line counts them: whether the game ever makes such a
+request (`BBHOST_GX_POOL_HELD=0` leaves the state as the game writes it).
 
 **Timeline waits by site (`BBHOST_TIMELINE_SITES`, off by default while it
 is measured).** Two of the host's waits for a submission - stage 0's
