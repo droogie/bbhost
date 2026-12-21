@@ -716,6 +716,7 @@ path at all:
 | Labels and fences the game waits on | emulated: recorded by the command processor, written by the host once their submission has run (GPU fills on Windows for now) |
 | Shaders | decompiled (lifted) to SPIR-V; a few refused programs translated (see below) |
 | The rings the CPU writes every draw (params, constant-buffer copies, rewritten vertex data, the middleware's geometry) | on a graphics card in video memory the CPU writes, each while its heap's budget has room (`BBHOST_RINGS_IN_VRAM=0`: host memory); `BBHOST_RINGS_STAGED=1` stages them instead - in video memory the CPU does not map, the ranges a submission's recording wrote copied across from host memory before its draws on a transfer queue of their own, its work waiting for them on a timeline (a card without a transfer-only queue family or timeline semaphores keeps them where they were; `=graphics` stages them with their copies on the graphics queue, a barrier after them, which cost an RTX 4070 2.4-4.3% of its frame rate at 2560x1600 where the GPU sets the pace); an integrated GPU's in its own memory |
+| Vertex and index data GX rewrites (its upload heap's renamed copies and ring, dynamic buffers) | on a graphics card copied once, as each draw records, into the vertex stream (`BBHOST_VERTEX_RECORDED`, below); a dynamic vertex or index buffer's copy-back made by the command processor in stream order; an integrated GPU reads them in place |
 | Resource identity | GX's, YEBIS's and Scaleform's textures by their objects and generations; vertex and index copies told by GX's Map calls; memory no call tells of (YEBIS's buffers, the engine's own rings) by address, with write tracking |
 
 ## Shader lifting
@@ -1554,6 +1555,45 @@ first draw opens its run in order at Old Yharnam. At 60 the pool rests and
 they cost nothing: 1-5 points of CPU over the path before the homes, as the
 homes alone.
 
+**Vertex and index data copied as recorded (`BBHOST_VERTEX_RECORDED`).** The
+vertex records and index ranges GX rewrites are of two kinds: those in its
+upload heap - a dynamic buffer's renamed copy from a Map discard, the ring of
+the user-primitive draws - which the game writes on the CPU before the GX call
+that records the draw, and which GX hands out again only behind an
+end-of-pipe label after the draw's work; and a dynamic buffer's own memory,
+into which GX's map resolves copy a renamed copy back, in command order.
+Before, a discrete card read both where they lay (host memory, across the
+bus), or the buffer shadow mirrored their 64 KiB pages into video memory
+behind a write watch, staged them per draw, and made a copy version for each
+copy-back. Now the bytes a draw reads of such a record or range (up to its last
+vertex) are copied once, as it records, into the vertex stream - the ring the
+rewritten vertex data already used, which `BBHOST_RINGS_STAGED=1` places in
+video memory the CPU does not map, its spans copied across once a submission -
+by the command processor for a draw in order and by the draw pool for a
+committed one from the upload heap (into its arena: `BBHOST_GXVK_LISTS_VERTEX`
+is on with it); a record's elements share its copy. A dynamic buffer's own
+memory depends on the copy-backs before the draw in stream order, which only
+the command processor has, so a committed draw reading one is drawn in order.
+A copy-back into a dynamic buffer bound only as vertex or index data is made by
+the command processor as it walks the copy's token - the bytes GX captured at
+the resolve, else the renamed copy's, into the buffer's memory - with no copy
+version, staging copy or GPU copy, and no render pass ended for it (the
+user-primitive ring's 256 KiB copy-backs were GPU copies that ended the pass).
+Every draw after it copies those bytes as it records; every draw before it took
+the bytes before. A copy-back is left to the GPU as before when a draw that
+could not be copied (over 1 MiB, the ring full of the recording's copies, a
+vertex shader fetching its records itself) reads the buffer in place and has
+not run yet, when a GPU write over it is still to land, or when the buffer is
+also bound another way. The write comes before the GPU's would have; the CPU
+reaches a dynamic buffer's own memory only through a Map that waits for the
+GPU, and `BBHOST_COPYBACK_WATCH=1` checks that: each such range is closed to
+the CPU until its copy's submission has run, and every access to it and every
+Map of it in that time is counted. Unset, it is on for a graphics card that is
+not short of memory and off on an integrated GPU, which reads its own memory in
+place; `=0` the old path; `=compare` the old path with each copy the switch
+would make checked against the bytes the old path gives the draw (at the draw
+where those are on the CPU, else once its submission has run).
+
 **The run commit's duty (`BBHOST_RUN_COMMIT_REST`).** Where Windows' default
 keeps the run commit - an integrated GPU, tight memory, and with
 `BBHOST_GXVK_HOMES_SMALL=0` a card under 5,000 MiB free - the same rule decides when it forks a run's parts, without the
@@ -1862,6 +1902,8 @@ another thread before the capture read it.
 | `BBHOST_TEST_LOSS_REPORT=<flip>` | with the markers on (`BBHOST_GPU_CHECKPOINTS=markers-dry` on lavapipe), once, at the first 300-flip report when that many flips have been shown: the report a lost device would make from the ops recorded and words made to fit them - the GPU stopped at the newest transfer barrier out of a batch of copies and fills after a draw, then at a submission's start - with nothing lost or hung |
 | `BBHOST_TRANSFER_CENSUS=1` | counts every buffer copy, fill and update and every buffer-image copy by whether it reads or writes host memory (a buffer outside the device-local heaps, or the game's own memory imported), with their bytes and the transfer batches holding any: a line every 120 flips, the same by call site every 1,200 flips, the whole run's at the exit (`gpu: transfer census ...`) |
 | `BBHOST_RINGS_STAGED=compare` | the rings the CPU writes staged as with `=1` (on a graphics card with a transfer queue; `=graphics-compare` staged with their copies on the graphics queue, on any card), and one copied span in 64 (its first 256 KiB) read back after its copy, by the submission that made it, and hashed against the bytes its staging held at the submission once that submission has run; the differing ones logged, the counts in the `gpu: staged rings:` line (the 300-flip report and the exit) |
+| `BBHOST_VERTEX_RECORDED=compare` | the old path for the vertex and index data GX rewrites, and each copy as recorded the switch would make checked against the bytes the old path gives the draw: at the draw where they are on the CPU (a copy version's, a snapshot's, guest memory with no GPU write over it still to land), else from guest memory once the draw's submission has run (not where a copy-back or a Map of the buffer came after the draw); the copy-backs it would make kept on the side as their model; the counts in the `vertex data as recorded, compare` line, the first differing ones logged |
+| `BBHOST_COPYBACK_WATCH=1` | (Linux) each copy-back the command processor makes into a dynamic buffer closed to the CPU - every 4 KiB page of it in every view, inaccessible - until the copy's submission has run: a CPU access to it is counted (in the range or beside it, read or write, by which thread, the first few named) and let through one instruction at a time; a Map handing the buffer's memory out in that time is counted; a buffer the CPU reached keeps its later copy-backs on the old path; the counts in the `access watch` line |
 | `BBHOST_RINGS_STAGED_TIME=1` | the staged rings' copies timed on the GPU where they run in a command buffer of their own on the graphics queue (`BBHOST_RINGS_STAGED=graphics`: a timestamp before and one after them); the average, the longest and the time a flip in the `gpu: staged rings:` line |
 | `BBHOST_UPSCALE_CHECK=4` + `tools/upscale_check.py` | the upscalers' reprojection check, with an upscaler on and `BBHOST_UPSCALE_JITTER=0`: in place of the upscaler's picture, green where the motion explains how the scene changed since the last frame, red where it does not, blue where a surface came from off the screen; every 30 frames the log has red's share of what changed, over the picture and in sixteen bands of its width, and the tool sums it over the windows where the picture moved |
 | `bbhost --stream-selftest[=N]` | checks the command stream headless against a CPU model, N rounds (16 by default), and exits with 0 when it matched; run it with `BBHOST_VK_VALIDATE=1` too |
