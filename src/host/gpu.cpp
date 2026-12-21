@@ -5378,6 +5378,17 @@ bool init_locked() {
     g.ssbo_align = props.limits.minStorageBufferOffsetAlignment ? props.limits.minStorageBufferOffsetAlignment : 1;
     g.ssbo_max_range = props.limits.maxStorageBufferRange;
     g.ubo_align = props.limits.minUniformBufferOffsetAlignment ? props.limits.minUniformBufferOffsetAlignment : 1;
+    // BBHOST_UBO_ALIGN=<bytes> (a test switch): a larger uniform-offset step than the device's, a power of two up to 256 -
+    // the draws whose uniform buffers start off it on another GPU (64 bytes on NVIDIA's) start off it here too, and take
+    // what they take there (resolve_uniform_forms).
+    if (const char* e = std::getenv("BBHOST_UBO_ALIGN")) {
+        const unsigned long long v = std::strtoull(e, nullptr, 10);
+        if (v > g.ubo_align && v <= 256 && (v & (v - 1)) == 0) {
+            host_log("gpu: the uniform-offset step taken as %llu bytes (BBHOST_UBO_ALIGN; the device's %llu)", v,
+                     static_cast<unsigned long long>(g.ubo_align));
+            g.ubo_align = v;
+        }
+    }
     g.ubo_max_range = props.limits.maxUniformBufferRange;
     g.ubo_per_stage = props.limits.maxPerStageDescriptorUniformBuffers;
     // BBHOST_CB_SSBO=0: constant buffers stay on the page-table path. =1: they
