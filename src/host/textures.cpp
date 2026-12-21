@@ -344,6 +344,7 @@ struct Surface {
     std::size_t src_skip = 0;
     std::uint64_t content_hash = 0;   // the sampled hash, checked on every bind
     std::uint64_t exact_hash = 0;     // the whole surface; the slow catch-up
+    bool hashed = true;               // its last upload took the two hashes (not one known by identity: no_identity_hash)
     std::uint64_t exact_at_ms = 0;
     std::uint64_t checked_at_ms = 0;
     // The command buffer (Gpu::record_serial) this surface was last brought
@@ -643,6 +644,9 @@ struct TexturePrep {
     std::size_t src_skip = 0;   // ... nor copied into src_copy, which starts at the first level untiled
     std::uint64_t content_hash = 0, exact_hash = 0;
     bool hash_only = false;     // the GPU untiles this upload; the prep only hashes the source
+    // A texture known by its GX resource's identity (by_identity): nothing compares a hash of its memory, so none is
+    // taken (BBHOST_TEX_IDENTITY_HASH=1 takes them, with the 1-in-64 check that reads them).
+    bool no_hash = false;
     // Window imports (BBHOST_IMPORT_WINDOWS=1): the tiled bytes copied here as
     // well, the GPU untile's source in place of an import of guest memory.
     // BBHOST_TEX_DETILE=compare: the copy the GPU's untile reads, and the CPU's detile reads it too (from_copy) - one
@@ -653,6 +657,7 @@ struct TexturePrep {
     // has frames of lead: the prep pool's threads each detile a texture of their own.
     bool bands = true;
     bool ahead = false;         // made ahead, its copy recorded once this is done (PendingUpload::linear)
+    bool identity = false;      // its surface is known by identity (by_identity): the hash census's class
     std::atomic<int> state{0};  // 0 queued, 1 running, 2 done; changed under PrepPool's mutex
     // Stage 2d's census (prep_census::tag): where the upload came from and what the prep does.
     std::uint8_t origin = 0, kind = 0;
@@ -682,7 +687,10 @@ bool watch_verify_on() {
     }();
     return on;
 }
+// Uploads that took their hashes, by whether their surface is known by identity (none of those by default).
+std::atomic<std::uint64_t> g_upload_hashed[2] = {};
 void upload_hashes(TexturePrep& p) {
+    g_upload_hashed[p.identity ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
     p.content_hash = content_hash_of(p.base, p.total_src);
     if (p.total_src <= kSampledAbove) p.exact_hash = p.content_hash;
     else if (p.total_src <= kExactMaxBytes || watch_verify_on()) p.exact_hash = content_hash_of(p.base, p.total_src, true);
@@ -700,7 +708,7 @@ void run_prep(TexturePrep& p) {
     bool untiled = true;
     if (p.src_copy) std::memcpy(p.src_copy, p.src + p.src_skip, p.total_src - p.src_skip);
     if (p.hash_only) {
-        upload_hashes(p);
+        if (!p.no_hash) upload_hashes(p);
         return;
     }
     // A level's tiled bytes: from the guest memory, or from the copy (which starts at the first level untiled).
@@ -732,7 +740,7 @@ void run_prep(TexturePrep& p) {
         g_unsupported.fetch_add(1);
         std::memset(p.dst, 0, p.total_dst);
     }
-    upload_hashes(p);
+    if (!p.no_hash) upload_hashes(p);
 }
 
 class PrepPool {
@@ -899,8 +907,10 @@ void settle_prep(Surface& sf, int site = prep_census::kSettleOther) {
                              : sf.uploads > 1 ? prep_census::kGxAgain
                                               : prep_census::kGxFirst);
     prep_census::timed_wait(*sf.prep, 1);
-    sf.content_hash = sf.prep->content_hash;
-    sf.exact_hash = sf.prep->exact_hash;
+    if (!sf.prep->no_hash) {
+        sf.content_hash = sf.prep->content_hash;
+        sf.exact_hash = sf.prep->exact_hash;
+    }
     sf.prep.reset();
 }
 
@@ -1015,6 +1025,16 @@ std::atomic<std::uint64_t> g_unwatched_uploads{0};  // uploads of a GX resource'
 // texture (not a buffer a T# reads as an image - the CPU writes those after
 // every Map, and they keep the watch), with identity on.
 bool by_identity(const Surface& sf) { return res_identity_on() && sf.gx_registered && sf.gx_type >= 2; }
+// BBHOST_TEX_IDENTITY_HASH=1 (BBHOST_TEX_HASH_REGISTERED=1 too): a texture known by identity is hashed at its
+// upload, and one in 64 of its refreshes compares its memory with that hash - the check that whatever changes such a
+// texture comes through GX, which found no change in any gate run (2,015-5,375 checks a run). Off by default: nothing
+// else reads those hashes, and they were 20-57 thousand hashes a run, 0.5-2.5 s of the prep pool's time.
+const bool g_identity_hash = [] {
+    const char* e = std::getenv("BBHOST_TEX_IDENTITY_HASH");
+    const char* r = std::getenv("BBHOST_TEX_HASH_REGISTERED");
+    return (e && e[0] == '1') || (r && r[0] == '1');
+}();
+bool no_identity_hash(const Surface& sf) { return by_identity(sf) && !g_identity_hash; }
 // Stage 2, BBHOST_GXVK_IMAGES: 1 (the default) a GX view bound by its id takes the pipeline key's dims from its
 // entry (texture_key_dims_by_id), and a GX texture's image that nothing has written since its upload binds without
 // its surface's refresh while nothing could have changed it (images_static, static_changed); 0 (or census, which adds
@@ -1193,6 +1213,7 @@ std::shared_ptr<TexturePrep> new_prep(const Surface& sf, const std::uint8_t* src
     prep->total_dst = sf.total_dst;
     prep->drop = sf.drop;
     prep->src_skip = sf.src_skip;
+    prep->identity = by_identity(sf);
     return prep;
 }
 
@@ -1343,6 +1364,7 @@ bool defer_upload_locked(Surface& sf, const std::uint8_t* src) {
     std::shared_ptr<TexturePrep> prep = new_prep(sf, src);
     prep->src_copy = static_cast<std::uint8_t*>(span.map);
     prep->hash_only = true;
+    prep->no_hash = !sf.hashed;
     prep_census::tag(*prep, prep_census::kOrAhead, sf.total_src);
     PrepPool::get().submit(prep);
     sf.prep = prep;
@@ -1365,6 +1387,7 @@ bool defer_upload_locked(Surface& sf, const std::uint8_t* src) {
 std::atomic<std::uint64_t> g_detile_deferred{0}, g_detile_deferred_bytes{0}, g_detile_pending_gpu{0}, g_detile_at_once{0};
 std::atomic<std::uint64_t> g_detile_pending_gpu_ahead{0};
 std::atomic<int> g_detile_pending_logged{0};
+bool no_identity_hash(const Surface& sf);
 bool defer_detile_locked(Surface& sf, const std::uint8_t* src, bool compare) {
     const std::size_t linear = (sf.total_dst + 255) & ~std::size_t{255};
     const std::size_t tiled = compare ? sf.total_src - sf.src_skip : 0;
@@ -1385,6 +1408,7 @@ bool defer_detile_locked(Surface& sf, const std::uint8_t* src, bool compare) {
         prep->src_copy = static_cast<std::uint8_t*>(span.map) + linear;
         prep->from_copy = true;
     }
+    prep->no_hash = no_identity_hash(sf);
     prep->bands = false;
     prep->ahead = true;
     prep_census::tag(*prep, prep_census::kOrAhead, sf.total_src);
@@ -1452,6 +1476,7 @@ bool seed_from_target_locked(Surface& sf, bool first) {
     vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     sf.content_hash = content_hash_of(sf.base, sf.total_src);
     sf.exact_hash = content_hash_of(sf.base, sf.total_src, true);
+    sf.hashed = true;
     sf.gpu_written = true;
     surface_written(sf);
     uploaded(sf);
@@ -1489,6 +1514,7 @@ bool detile_upload_locked(Surface& sf, const std::uint8_t* src, VkImageAspectFla
         prep->src_copy = static_cast<std::uint8_t*>(staging.map) + linear;
         prep->from_copy = true;
     }
+    prep->no_hash = !sf.hashed;
     if (g_tex_async || t_force_async) {
         prep_census::tag(*prep, t_force_async ? prep_census::kOrAhead : first ? prep_census::kOrBind : prep_census::kOrAgain, sf.total_src);
         PrepPool::get().submit(prep, !t_force_async);
@@ -1561,6 +1587,8 @@ bool upload_surface(Surface& sf, VkImageAspectFlags aspect, bool first, bool def
     // the CPU sees now, counted.
     if (twins_on() && twin_covers_locked(sf.base, sf.total_src)) twins_release_locked(sf.base, sf.total_src, 1);
     const auto* src = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(sf.base));
+    // A texture known by identity takes no hashes (no_identity_hash); every path below keeps to it.
+    sf.hashed = !no_identity_hash(sf);
     // BBHOST_TEX_DETILE=cpu or compare (detile_mode): detiled on the CPU, straight into staging. A source with a GPU
     // write still to land on it - a copy-back the GPU has not run yet, which the CPU would read too early - is untiled
     // by the GPU through its import below, as up to v0.2.40 (counted). The checks (BBHOST_UNTILE_CHECK) and the probe
@@ -1653,8 +1681,10 @@ bool upload_surface(Surface& sf, VkImageAspectFlags aspect, bool first, bool def
             cpu_copy = DevBuffer{};
         }
     }
+    prep->no_hash = !sf.hashed;
     if (on_gpu) {
-        if (!cpu_copy.map) {
+        // Only hashing, and no hash to take: nothing for the prep to do.
+        if (!cpu_copy.map && !(prep->no_hash && !prep->src_copy)) {
             prep->hash_only = true;
             prep_census::tag(*prep, t_force_async ? prep_census::kOrAhead : first ? prep_census::kOrBind : prep_census::kOrAgain, sf.total_src);
             PrepPool::get().submit(prep);
@@ -2272,6 +2302,9 @@ const bool g_hash_registered = [] {
 }();
 std::atomic<std::uint64_t> g_census_hash_skipped{0}, g_census_check_hashed{0}, g_census_check_missed{0}, g_census_hash_skipped_written{0},
     g_cp_dirty_settled{0};
+// Refreshes of a texture known by identity with no hashes skipped without a check, and those the command processor
+// wrote since (cp_dirty), uploaded again with no hash to compare.
+std::atomic<std::uint64_t> g_census_hash_skipped_identity{0}, g_unhashed_cp_uploads{0}, g_identity_hashed_at_mark{0};
 std::atomic<std::uint64_t> g_ahead_used{0}, g_ahead_replaced{0}, g_ahead_bind_before_prep{0};
 
 // Textures a bind made itself - on the binding thread, the command processor's
@@ -2448,7 +2481,9 @@ void refresh_surface_locked(Surface& sf) {
         return;
     }
     if (!g_hash_registered && sf.gx_registered && (sf.watched || by_identity(sf)) && !sf.gpu_written && !sf.cp_dirty) {
-        if (g_census_hash_skipped.fetch_add(1, std::memory_order_relaxed) % 64 != 63) {
+        // Known by identity without its hashes (no_identity_hash): skipped every time, the 1-in-64 check with them.
+        if (!sf.hashed || g_census_hash_skipped.fetch_add(1, std::memory_order_relaxed) % 64 != 63) {
+            if (!sf.hashed) g_census_hash_skipped_identity.fetch_add(1, std::memory_order_relaxed);
             img_census::refreshed(img_census::kRefIdentitySkipped);
             sf.checked_at_ms = now_ms();
             ++sf.unchanged;
@@ -2489,7 +2524,9 @@ void refresh_surface_locked(Surface& sf) {
                            : !sf.watched       ? 3
                                                : 0;
     const auto t_hash = std::chrono::steady_clock::now();
-    bool changed = content_hash_of(sf.base, sf.total_src) != sf.content_hash;
+    // No hash taken at its upload (known by identity, no_identity_hash): the command processor's write is uploaded.
+    bool changed = !sf.hashed || content_hash_of(sf.base, sf.total_src) != sf.content_hash;
+    if (!sf.hashed) g_unhashed_cp_uploads.fetch_add(1, std::memory_order_relaxed);
     // What the sampled hash cannot see: a change small enough to fall between
     // its samples (see content_hash_of). Nothing else would ever notice it, so
     // the whole surface is hashed on a slow cadence and compared against its
@@ -2645,6 +2682,7 @@ bool carry_surface_locked(Surface& dst, const Surface& src) {
     }
     dst.content_hash = content_hash_of(dst.base, dst.total_src);
     dst.exact_hash = content_hash_of(dst.base, dst.total_src, true);
+    dst.hashed = true;
     dst.exact_at_ms = now_ms();
     dst.checked_at_ms = now_ms();
     dst.gpu_written = true;
@@ -6957,6 +6995,16 @@ int mark_surfaces_dirty_locked(std::uint64_t va, std::size_t bytes, bool memory_
         // Only lift the throttle - the content hash still decides whether the
         // surface really changed. Forcing the upload instead made a single
         // 16 MiB copy re-upload every texture it covered, every frame.
+        // A texture known by identity took no hash at its upload (no_identity_hash): its memory now, before the GPU
+        // runs this write, is what its refreshes compare with until the write lands, as the upload's hash was.
+        if (!sf.hashed && hle_kernel_va_mapped(sf.base, sf.total_src)) {
+            sf.content_hash = content_hash_of(sf.base, sf.total_src);
+            sf.exact_hash = sf.total_src <= kSampledAbove ? sf.content_hash
+                            : sf.total_src <= kExactMaxBytes ? content_hash_of(sf.base, sf.total_src, true)
+                                                             : 0;
+            sf.hashed = true;
+            g_identity_hashed_at_mark.fetch_add(1, std::memory_order_relaxed);
+        }
         sf.checked_at_ms = 0;
         sf.refreshed_serial = 0;
         sf.unchanged = 0;
@@ -7405,6 +7453,12 @@ void textures_report() {
                  static_cast<ull>(g_detile_pending_gpu.load()), static_cast<ull>(g_detile_pending_gpu_ahead.load()),
                  static_cast<ull>(g_detile_compared.load()), untile_gpu_report().c_str(),
                  static_cast<ull>(g_detile_not_compared.load()));
+        host_log("texture: hashes taken at uploads: of textures known by identity %llu, of the rest %llu (BBHOST_TEX_IDENTITY_HASH%s); refreshes "
+                 "of an identity texture with no hashes skipped %llu; hashed when the command processor wrote it %llu, uploaded again with no "
+                 "hash to compare %llu",
+                 static_cast<ull>(g_upload_hashed[1].load()), static_cast<ull>(g_upload_hashed[0].load()), g_identity_hash ? "=1: taken, with the "
+                 "1-in-64 check" : " unset: none", static_cast<ull>(g_census_hash_skipped_identity.load()),
+                 static_cast<ull>(g_identity_hashed_at_mark.load()), static_cast<ull>(g_unhashed_cp_uploads.load()));
     }
     {
         using ull = unsigned long long;
