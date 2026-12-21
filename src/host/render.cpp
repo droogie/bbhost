@@ -22983,6 +22983,28 @@ void hull_prebuild_note_draw(const GfxPipeline& pl, std::uint64_t key, bool take
     }
     const int k = taken ? (ours ? 0 : 1) : 2;
     g_prebuild_draws[k].fetch_add(1, std::memory_order_relaxed);
+    // Built in order: what the bundles give its LS, once an LS (why no prebuild had it).
+    if (!taken && pl.recipe && pl.recipe->has_ls) {
+        static std::mutex mu;
+        static std::unordered_set<std::string> told;
+        const std::string& ls = pl.recipe->ls.name;
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            first = told.insert(ls).second;
+        }
+        if (first) {
+            std::string ents, sets;
+            for (const std::string& e : shader_bundle_entries(ls)) ents += (ents.empty() ? "" : ", ") + e;
+            for (const BundleHullSet& st : shader_bundle_hull_sets(ls)) {
+                sets += (sets.empty() ? "" : "; ") + std::string("hull ") + st.hs + " domain " + st.ds + " pixel";
+                for (const std::string& ps : st.ps) sets += " " + ps;
+            }
+            host_log("render: hull prebuild: the draw's LS %s (hull %s, pixel %s): bundle entries %s; hull sets %s", ls.c_str(),
+                     pl.recipe->has_hs ? pl.recipe->hs.name.c_str() : "-", pl.recipe->ps_name.c_str(), ents.empty() ? "none" : ents.c_str(),
+                     sets.empty() ? "none" : sets.c_str());
+        }
+    }
     static std::atomic<int> logs{0};
     if (logs.fetch_add(1, std::memory_order_relaxed) < 256) {
         static const char* const kSay[3] = {"took the hull prebuild's pipeline", "took the start's pipeline", "built in order"};
