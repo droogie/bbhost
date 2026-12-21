@@ -904,6 +904,8 @@ std::atomic<int> g_retire_mode{0};
 std::atomic<int> g_retire_when{import_retire::kAnytime};
 // When the loading screen now up came (steady ms; host_gpu_set_loading).
 std::atomic<std::uint64_t> g_loading_began_ms{0};
+// The translation cache's misses when the loading screen now up came (host_gpu_load_backlog).
+std::atomic<std::uint64_t> g_loading_began_misses{0};
 // With kLoads: the imports let go at loads and in play over the line (their MiB), and the checks in play that read the
 // driver's budget.
 std::uint64_t g_retire_load_n = 0, g_retire_load_bytes = 0, g_retire_play_n = 0, g_retire_play_bytes = 0, g_retire_budget_reads = 0;
@@ -13439,7 +13441,10 @@ VkDeviceAddress guest_device_address(std::uint64_t va, std::size_t bytes) {
 
 void host_gpu_set_loading(bool loading) {
     if (const bool was = gpu::g_loading_screen.exchange(loading); was != loading) {
-        if (loading) gpu::g_loading_began_ms.store(static_cast<std::uint64_t>(std::max<std::int64_t>(gpu::steady_ms(), 1)), std::memory_order_relaxed);
+        if (loading) {
+            gpu::g_loading_began_ms.store(static_cast<std::uint64_t>(std::max<std::int64_t>(gpu::steady_ms(), 1)), std::memory_order_relaxed);
+            gpu::g_loading_began_misses.store(gpu::translation_cache_miss_count(), std::memory_order_relaxed);
+        }
         gpu::g_loading_ended_ms.store(apu_memory::latest_load_end(gpu::g_loading_ended_ms.load(std::memory_order_relaxed), was, loading,
                                                                   static_cast<std::uint64_t>(gpu::steady_ms())),
                                       std::memory_order_relaxed);
@@ -13472,6 +13477,35 @@ std::string host_gpu_device_identity() {
 }
 std::size_t host_gpu_shader_backlog() {
     return (gpu::translation_cache_cold() ? gpu::precompile_backlog() : 0) + gpu::shader_sweep_left();
+}
+
+namespace gpu {
+std::atomic<bool> g_load_hold{false};
+}
+void host_gpu_set_load_hold(bool on) {
+    if (gpu::g_load_hold.exchange(on) && !on) {
+        gpu::precompile_note_hold_leftovers();
+        // BBHOST_LOAD_HOLD_QUIET_S=<s>: fewer precompile workers that long after a wait's end.
+        static const double quiet = [] {
+            const char* e = std::getenv("BBHOST_LOAD_HOLD_QUIET_S");
+            return e && *e ? std::atof(e) : 0.0;
+        }();
+        gpu::precompile_quiet(quiet);
+    }
+}
+bool host_gpu_load_hold_active() { return gpu::g_load_hold.load(std::memory_order_relaxed); }
+void host_gpu_load_hold_report() {
+    gpu::precompile_hold_leftovers_report();
+    gpu::precompile_quiet_tick();
+}
+
+HostLoadBacklog host_gpu_load_backlog() {
+    HostLoadBacklog b;
+    b.jobs = gpu::precompile_backlog_all();
+    gpu::precompile_own_work(b.own, b.own_queued);
+    b.cold = gpu::translation_cache_cold() ||
+             gpu::translation_cache_miss_count() > gpu::g_loading_began_misses.load(std::memory_order_relaxed);
+    return b;
 }
 
 void host_gpu_resources_report() {

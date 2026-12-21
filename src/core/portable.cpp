@@ -311,6 +311,14 @@ void host_thread_background() {
 #endif
 }
 
+void host_thread_below_normal() {
+#if defined(_WIN32)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#else
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
+#endif
+}
+
 unsigned host_cpu_threads() {
 #if defined(_WIN32)
     // (A process whose threads span processor groups gets no mask: then the system's count.)

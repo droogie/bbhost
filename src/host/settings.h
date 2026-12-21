@@ -46,6 +46,9 @@ struct HostSettings {
     // Effects shading: Half - the effects' billboards at a 2x2 shading rate
     // (render.cpp, VK_KHR_fragment_shading_rate where the GPU has it).
     bool effects_half = false;
+    // Finish shaders at loading screens: a cold load's loading screen waits
+    // for the shaders it made, up to a cap (engine/loading.cpp).
+    bool finish_shaders = true;
     bool fps_counter = false;
     bool memory_counter = false;  // video memory and shared GPU memory, under the FPS counter (host/window.cpp)
     bool perf_overlay = false;    // the bottleneck meter's verdict under them (host/window.cpp, host/perf_meter.h)

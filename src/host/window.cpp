@@ -3931,22 +3931,30 @@ bool host_window_pump() {
         // counters. A backlog gone within two seconds - most PCs' - never
         // shows, and the line does not start over in the short lulls between
         // GX's bursts of creations.
-        static std::chrono::steady_clock::time_point busy_from{}, busy_last{};
-        const std::size_t left = host_gpu_shader_backlog();
+        static std::chrono::steady_clock::time_point busy_from{}, busy_last{}, hold_from{};
+        // A loading screen that waits for its area's shaders (engine/loading.cpp)
+        // says so once it has waited two seconds, with what it waits for: the
+        // builds its load queued.
+        const bool holding = host_gpu_load_hold_active();
+        const std::size_t left = holding ? host_gpu_load_backlog().own : host_gpu_shader_backlog();
         const auto now = std::chrono::steady_clock::now();
+        if (!holding) hold_from = {};
+        else if (hold_from == std::chrono::steady_clock::time_point{}) hold_from = now;
         if (left >= 32) {
             if (busy_from == std::chrono::steady_clock::time_point{} || now - busy_last > std::chrono::seconds(3)) busy_from = now;
             busy_last = now;
         }
-        if (left > 0 && busy_from != std::chrono::steady_clock::time_point{} && now - busy_from >= std::chrono::seconds(2) &&
-            now - busy_last <= std::chrono::seconds(3)) {
+        const bool show = holding ? left > 0 && now - hold_from >= std::chrono::seconds(2)
+                                  : left > 0 && busy_from != std::chrono::steady_clock::time_point{} && now - busy_from >= std::chrono::seconds(2) &&
+                                        now - busy_last <= std::chrono::seconds(3);
+        if (show) {
             float dw = 0.0f;
             {
                 std::lock_guard<std::mutex> ml(g_mouse_mu);
                 dw = g_display_w ? static_cast<float>(g_display_w) : 1920.0f;
             }
             char text[64];
-            std::snprintf(text, sizeof(text), "Building shaders: %zu left", left);
+            std::snprintf(text, sizeof(text), holding ? "Preparing shaders: %zu left" : "Building shaders: %zu left", left);
             const float scale = 0.8f, w = host_overlay_text_width(scale, text);
             const float x = dw - w - 20.0f, y = corner_y;
             host_overlay_rect(x - 8.0f, y - 4.0f, w + 16.0f, 24.0f * scale + 8.0f, 0x000000a0u);

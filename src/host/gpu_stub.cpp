@@ -152,6 +152,10 @@ void host_gpu_transfer_census_flip(std::uint64_t) {}
 void host_gpu_set_loading(bool) {}
 void host_gpu_world_reached() {}
 std::size_t host_gpu_shader_backlog() { return 0; }
+HostLoadBacklog host_gpu_load_backlog() { return {}; }
+void host_gpu_set_load_hold(bool) {}
+bool host_gpu_load_hold_active() { return false; }
+void host_gpu_load_hold_report() {}
 void host_gpu_set_compile_session(bool) {}
 HostShaderCompileProgress host_gpu_compile_progress() { return {}; }
 void host_gpu_compile_cancel() {}

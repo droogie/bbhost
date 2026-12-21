@@ -3101,6 +3101,7 @@ void frame_rate_install(ElfImage* image) {
     const std::uint64_t at = image->mem.slide + (kFrameManager - kPreferredGuestSlide);
     g_slide = image->mem.slide;
     loading_bind(image->mem.slide);
+    loading_install(image);
     // BBHOST_FRAME_SOURCE: 1 (default) SprjFlipper::Update is ours; 0 the
     // guest's runs with the mode hook; 2 compare, the guest's runs and ours
     // replays each frame beside it.

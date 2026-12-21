@@ -867,6 +867,26 @@ void host_gpu_world_reached();
 // queued or running on the precompile workers; 0 otherwise (the window's
 // notice, host/window.cpp).
 std::size_t host_gpu_shader_backlog();
+// What a loading screen's wait for the shaders reads (engine/loading.cpp):
+// the precompile's jobs left - queued, compiling, and the predicted variants
+// behind them - and whether the load's shader work is cold: translations or
+// lifts the cache did not have were made since the loading screen came up, or
+// the start found the translation cache empty. A warm load makes none.
+struct HostLoadBacklog {
+    std::size_t jobs = 0;
+    bool cold = false;
+    // The loading screen's own: the jobs it queued (and their predicted
+    // variants) not done yet, and all it queued.
+    std::size_t own = 0, own_queued = 0;
+};
+HostLoadBacklog host_gpu_load_backlog();
+// The wait is on (engine/loading.cpp): the window's notice says the shaders
+// are being prepared. Its end notes the builds still queued, and the next
+// minute counts how many of them draws wanted (the log's line, from the
+// loading tick: host_gpu_load_hold_report).
+void host_gpu_set_load_hold(bool on);
+bool host_gpu_load_hold_active();
+void host_gpu_load_hold_report();
 // The setup window's "Compile shaders now" (host/shader_compile.h): a run
 // with no game that starts the device and compiles every shader the game's
 // bundles hold and the manifests name - translations, lifts, DXC's modules

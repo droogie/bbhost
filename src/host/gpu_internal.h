@@ -860,6 +860,21 @@ void precompile_set_loading(bool loading);
 void precompile_set_world_reached();
 // The jobs queued and compiling on the precompile workers.
 std::size_t precompile_backlog();
+// The same with the predicted variants behind them (the loading screen's wait).
+std::size_t precompile_backlog_all();
+// The loading screen's wait's end (host_gpu_set_load_hold): the names still
+// queued, and the minute after it (render.cpp HoldLeftovers).
+void precompile_note_hold_leftovers();
+void precompile_hold_leftovers_report();
+void note_hold_leftover_use(const std::string& name);  // a draw's first translation of a program
+// A loading screen is up (render.cpp precompile_set_loading): new jobs go ahead of the older ones.
+bool precompile_loading_now();
+std::uint64_t precompile_load_seq();  // loading screens so far
+// The jobs the loading screen now up (or the last) queued: not done yet, and all of them.
+void precompile_own_work(std::size_t& pending, std::size_t& queued);
+// Fewer precompile workers for that long (a wait's end, BBHOST_LOAD_HOLD_QUIET_S); the tick gives them back after.
+void precompile_quiet(double seconds);
+void precompile_quiet_tick();
 
 // gpu.cpp
 bool init_locked();

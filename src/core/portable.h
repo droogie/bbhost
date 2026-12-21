@@ -59,6 +59,8 @@ bool host_thread_name(char* out, std::size_t n);
 // Puts the calling thread at the lowest priority there is (idle on Windows,
 // nice 19 on Linux), for good: work that must never take a core the game wants.
 void host_thread_background();
+// Below the normal priority, above the idle one (Linux: nice 10; Windows: BELOW_NORMAL).
+void host_thread_below_normal();
 // The hardware threads this process may run on: its CPU affinity (a taskset,
 // numactl, `start /affinity`, a job object's), else every one the system has.
 unsigned host_cpu_threads();

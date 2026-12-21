@@ -2685,5 +2685,8 @@ void translation_cache_bounded(bool on) { t_bounded = on; }
 std::uint64_t translation_cache_bounded_left_out() { return g_tc.bounded_left_out.load(std::memory_order_relaxed); }
 
 bool translation_cache_cold() { return g_tc.ready.load(std::memory_order_acquire) && g_tc.on && g_tc.loaded == 0; }
+std::uint64_t translation_cache_miss_count() {
+    return g_tc.misses.load(std::memory_order_relaxed) + g_tc.lift_misses.load(std::memory_order_relaxed);
+}
 
 }  // namespace gpu

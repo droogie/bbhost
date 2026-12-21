@@ -111,6 +111,7 @@ enum SettingId {
     kFrameClock,
     kEffectTiming,
     kEffectsShading,
+    kFinishShaders,
     kFpsCounter,
     kMemoryCounter,
     kPerfOverlay,
@@ -330,6 +331,14 @@ Setting g_set[kSettingCount] = {
      "Half shades the effects' smoke, dust, glow and fire once for each 2x2 block of pixels instead of every pixel - about a "
      "quarter of their cost, which is most of what heavy effects (boss attacks) add on older GPUs - with their edges still "
      "sharp. Needs variable-rate shading support in the GPU and its driver; elsewhere it stays Full. Changes at once.",
+     false},
+    // The loading screen's wait for the shaders a load made (engine/loading.cpp):
+    // read at each load's end, so a change applies at the next.
+    {"finish_shaders", "Finish shaders at loading screens", {"Off", "On"}, 1,
+     "On: on a first visit after an update or a graphics driver change, the loading screen can stay up to 10 seconds "
+     "longer while the area's shaders are built, so the area does not stutter as it appears. Loads whose shaders are "
+     "already built never wait. Off: the area appears as soon as it is loaded and builds its shaders as it is drawn. "
+     "Applies at the next loading screen.",
      false},
     // The game's frames a second, counted as they start (host/window.cpp,
     // host_fps_frame_start), with how busy the GPU is beside it.
@@ -882,6 +891,7 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kFrameClock},
     {Row::Option, nullptr, kEffectTiming},
     {Row::Option, nullptr, kEffectsShading},
+    {Row::Option, nullptr, kFinishShaders},
 #if defined(_WIN32)
     {Row::Option, nullptr, kFrameGeneration},  // AMD's frame generation, Windows' alone: no row elsewhere
 #endif
@@ -1656,6 +1666,7 @@ void rebuild_settings() {
     h.effect_timing = kEffectTimingValues[std::clamp(index_of(kEffectTiming), 0, kEffectTimingCount - 1)];
     h.fixed_timestep = index_of(kFrameTiming) == 1;
     h.effects_half = index_of(kEffectsShading) == 1;
+    h.finish_shaders = on_of(kFinishShaders);
     h.fps_counter = on_of(kFpsCounter);
     h.memory_counter = on_of(kMemoryCounter);
     h.perf_overlay = on_of(kPerfOverlay);

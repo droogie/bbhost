@@ -180,6 +180,9 @@ const char* translator_fingerprint();
 // the shader sweep). Their count left out, for its report.
 void translation_cache_bounded(bool on);
 std::uint64_t translation_cache_bounded_left_out();
+// Translations and lifts the cache did not have so far (made and stored): the
+// loading screen's wait asks whether a load's shader work was cold.
+std::uint64_t translation_cache_miss_count();
 // This start had no translations to take: the cache was empty, unreadable or
 // another translator's, so every shader is translated again. False with the
 // cache off, and before it is loaded.
