@@ -455,7 +455,7 @@ struct GfxPipeline {
     bool lean = false;         // translated without the page-table fallback (cb_no_fallback)
     bool layout_only = false;  // a fallback pipeline whose stages are its no-fallback ones, until a draw creates it
     bool library = false;      // linked from pipeline libraries: cull, front face, depth and stencil state are set per draw
-    // A native hull pipeline made whole with its vertex bindings' strides dynamic (BBHOST_TESS_DYNAMIC_STRIDE=1):
+    // A native hull pipeline made whole with its vertex bindings' strides dynamic (BBHOST_TESS_DYNAMIC_STRIDE, on unless 0):
     // the draw binds its records' strides (vkCmdBindVertexBuffers2), and its content key leaves them out, so one
     // pipeline - a prebuilt one too - serves meshes of any stride.
     bool dynamic_stride = false;
@@ -4470,13 +4470,16 @@ std::uint64_t vertex_plan_hash_strideless(const VertexInputPlan& p) {
     }
     return fnv1a(p.attributes.data(), p.attributes.size() * sizeof(VkVertexInputAttributeDescription), h);
 }
-// BBHOST_TESS_DYNAMIC_STRIDE=1 (off until its output compare and the devices' records say otherwise): native hull
-// pipelines made whole take their vertex bindings' strides from the draw (VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE,
-// core in Vulkan 1.3, which the device needs anyway), so a pipeline built ahead of its draw - the hull prebuild - need
-// not know the mesh's stride, which no GX object holds before the draw binds its vertex buffers.
+// BBHOST_TESS_DYNAMIC_STRIDE (on unless 0; native hull pipelines only): native hull pipelines made whole take their
+// vertex bindings' strides from the draw (VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE, core in Vulkan 1.3, which the
+// device needs anyway), so a pipeline built ahead of its draw - the hull prebuild - need not know the mesh's stride,
+// which no GX object holds before the draw binds its vertex buffers. On by default since the output compare and the
+// devices' records: the woods' captured draws replayed the same with static and dynamic strides (27 of 27), and the
+// prebuild's create infos were the same in every part as the in-order builds' on an RTX 4070, an RTX 3070 Ti Laptop
+// (Windows) and a Steam Deck; lavapipe builds them.
 const bool g_tess_dynamic_stride = [] {
     const char* e = std::getenv("BBHOST_TESS_DYNAMIC_STRIDE");
-    return e && e[0] == '1';
+    return !(e && e[0] == '0');
 }();
 // The same plan as its elements, unpacked, and each attribute's location and the stride it reads with: what a
 // pipeline takes from it but which attributes share a binding at which offset and which elements arrive packed - both
@@ -4982,7 +4985,7 @@ struct LayoutCopy {
 std::mutex g_layout_copies_mu;
 std::unordered_map<std::string, std::vector<LayoutCopy>> g_layout_copies;  // under g_layout_copies_mu
 std::atomic<std::uint64_t> g_layout_copies_made{0}, g_layout_copies_failed{0};
-void queue_hull_prebuild(const std::string& ls);  // the hull prebuild (BBHOST_HULL_PREBUILD=1), defined with the recipe shadow
+void queue_hull_prebuild(const std::string& ls);  // the hull prebuild (BBHOST_HULL_PREBUILD, on unless 0), defined with the recipe shadow
 void copy_input_layout(std::uint64_t layout, std::uint64_t vs_object, std::uint64_t elements, std::uint64_t count) {
     const auto rd64 = [](std::uint64_t va, std::uint64_t& v) {
         if (!va || !hle_kernel_va_mapped(va, 8)) return false;
@@ -6331,7 +6334,7 @@ struct PipelineManifest {
     std::chrono::steady_clock::time_point loaded_at{};
     std::atomic<bool> done_logged{false};
     std::atomic<bool> recording{false};  // a manifest file to keep: set when it is read (pipeline_manifest_load)
-    // The hull prebuild's (BBHOST_HULL_PREBUILD=1): content keys a worker is
+    // The hull prebuild's (BBHOST_HULL_PREBUILD, on unless 0): content keys a worker is
     // building now, which a draw waits for (take_prebuilt), and those it built.
     // hull_drawn: native hull pipelines' keys whose first draw came (took one, or built its own in order then): a
     // prebuild still queued for one is the draw's, and its worker passes it over.
@@ -12451,7 +12454,7 @@ bool hlsl_test_refused(const GfxPipeline& pl) {
 void recipe_shadow_note(const GfxPipeline& pl, const DrawState& s, const GfxFixedState& f, const VertexInputPlan* vi, bool linked);
 // A native hull pipeline's first draw under the hull prebuild: whether it took the prebuild's pipeline (logged, counted).
 void hull_prebuild_note_draw(const GfxPipeline& pl, std::uint64_t key, bool taken);
-// BBHOST_HULL_PREBUILD_CHECK=1 (checks, with BBHOST_HULL_PREBUILD=1): a native hull pipeline's first draw that would take
+// BBHOST_HULL_PREBUILD_CHECK=1 (checks, with the hull prebuild on): a native hull pipeline's first draw that would take
 // the hull prebuild's pipeline builds its own in order instead, and the two create infos are compared part by part -
 // every field the driver reads, the stages' modules by handle (the stage cache's: the same translation is the same
 // module), their entry names and specialization data, and the strides left out where they are dynamic.
@@ -22780,7 +22783,7 @@ std::shared_ptr<PipelineRecipe> synth_hull_recipe(const HullNames& n, const Layo
     vi.hash = vertex_plan_hash(vi);
     return r;
 }
-// ---- The hull prebuild (BBHOST_HULL_PREBUILD=1; off until the recipe shadow's keys are the draws') ----
+// ---- The hull prebuild (BBHOST_HULL_PREBUILD, on unless 0) ----
 // When the last of a hull set's parts is here - GX creates the programs at the
 // start, the LS's input layout comes in a loading screen - each set the
 // bundles' names give the LS is synthesized as the shadow does it and built
@@ -22790,16 +22793,19 @@ std::shared_ptr<PipelineRecipe> synth_hull_recipe(const HullNames& n, const Layo
 // that load's own work, which the loading screen's wait waits for. A set
 // whose pixel shader has no sibling yet waits for one
 // (hull_prebuild_sibling_arrived). Only with dynamic vertex strides
-// (BBHOST_TESS_DYNAMIC_STRIDE=1: no GX object holds the mesh's stride before
-// the draw) and only from a plain sibling of the set's own pixel shader (a
-// pass-level one is not the draw's: the shadow's key compare);
+// (BBHOST_TESS_DYNAMIC_STRIDE, on unless 0: no GX object holds the mesh's
+// stride before the draw) and only from a plain sibling of the set's own pixel
+// shader (a pass-level one is not the draw's: the shadow's key compare);
 // BBHOST_HULL_PREBUILD_ONLY=<names> keeps it to the sets one of whose LS,
 // hull, domain or pixel shader names is listed.
+// On by default on every device since its record: the create infos the same in every part as the in-order builds' on
+// an RTX 4070, an RTX 3070 Ti Laptop (Windows) and a Steam Deck, lavapipe builds them, and Moonside Lake's first visit
+// lost 241 ms less to hitches on the RTX (cold, three rounds).
 const bool g_hull_prebuild = [] {
     const char* e = std::getenv("BBHOST_HULL_PREBUILD");
-    if (!(e && e[0] == '1')) return false;
+    if (e && e[0] == '0') return false;
     if (!g_tess_dynamic_stride) {
-        host_log("render: hull prebuild: off (BBHOST_HULL_PREBUILD=1 needs BBHOST_TESS_DYNAMIC_STRIDE=1: the draws' strides are not known before them)");
+        host_log("render: hull prebuild: off (it needs the dynamic vertex strides BBHOST_TESS_DYNAMIC_STRIDE=0 turned off: the draws' strides are not known before them)");
         return false;
     }
     return true;
