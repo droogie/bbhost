@@ -4883,7 +4883,7 @@ struct ShaderCreations {
     std::uint64_t calls[2] = {}, unnamed[2] = {};
     std::uint64_t first_translations[2] = {}, created_before[2] = {};
     std::vector<std::uint64_t> flips_ahead[2];
-    std::uint64_t types[4][16] = {};      // per creator (0x2566d00, 0x2566f20, 0x25672d0, 0x25673e0): containers by Shdr type byte
+    std::uint64_t types[5][16] = {};      // per creator (0x2566d00, 0x2566f20, 0x25672d0, 0x25673e0, 0x2566e10): containers by Shdr type byte
     std::uint64_t other_stage_hits[2] = {};  // first translations found only in the other hook's names
     std::vector<std::string> misses[2];      // first translations never seen created (the first few)
 };
@@ -4944,8 +4944,16 @@ void name_stage(gcn::LiftResult& lifted, const gcn::TranslateResult& reference, 
     g_named_bindings.fetch_add(lifted.names.named, std::memory_order_relaxed);
     g_all_bindings.fetch_add(lifted.names.bindings, std::memory_order_relaxed);
 }
+// BBHOST_LOG_TESS_CREATIONS=1 (checks): each tessellation stage GX creates -
+// its hull shaders (creator 4, 0x2566e10), LS (type 6) and domain shaders -
+// with the flip and its bundle entry, for when a place's hull draws can be
+// known ahead of them.
+const bool g_log_tess_creations = [] {
+    const char* e = std::getenv("BBHOST_LOG_TESS_CREATIONS");
+    return e && e[0] == '1';
+}();
 void record_shader_created(int creator, const std::uint8_t* container, std::size_t size, std::uint64_t flip) {
-    if (creator < 0 || creator > 3) return;
+    if (creator < 0 || creator > 4) return;
     std::string name;
     for (std::size_t i = size >= 20 ? size - 20 : 0;; --i) {  // the 28-byte footer sits at the end
         if (i + 20 <= size && std::memcmp(container + i, "OrbShdr", 7) == 0) {
@@ -4958,6 +4966,8 @@ void record_shader_created(int creator, const std::uint8_t* container, std::size
         }
         if (i == 0) break;
     }
+    // The bundle entry's name, read before the lock (the first call reads the bundles).
+    const std::string tess_file = g_log_tess_creations && !name.empty() && (creator == 4 || creator <= 1) ? shader_bundle_file_name(name) : std::string();
     std::lock_guard<std::mutex> lk(g_creations.mu);
     // The container's stage from its Shdr type byte (1 vertex, 2 pixel; the
     // creators also build types 5 and 6), counted per creator.
@@ -4971,6 +4981,11 @@ void record_shader_created(int creator, const std::uint8_t* container, std::size
         }
     }
     if (type >= 0) g_creations.types[creator][type] += 1;
+    if (g_log_tess_creations && (creator == 4 || creator == 1 || (creator == 0 && type == 6))) {
+        host_log("render: GX created %s %s at flip %llu (%s)", creator == 4 ? "hull shader" : creator == 1 ? "domain shader" : "LS",
+                 name.empty() ? "?" : name.c_str(), static_cast<unsigned long long>(flip), tess_file.c_str());
+    }
+    if (creator == 4) return;  // known now; the prebuild (to come) reads it
     if (type == 4) {  // compute shaders: compiled when created (gpu.cpp), unless BBHOST_PRECOMPILE=0
         if (!name.empty() && compute_precompile_enabled() && note_compute_created(name, flip)) {
             queue_compute_precompile(name, std::vector<std::uint8_t>(container, container + size), flip);
@@ -5235,7 +5250,7 @@ std::string stage_variant_report() {
                      static_cast<unsigned long long>(g_creations.created_before[st]), static_cast<unsigned long long>(zero), pct(0.5), pct(0.1),
                      pct(0.9), static_cast<unsigned long long>(g_creations.other_stage_hits[st]), misses.c_str());
             if (st == 1) {
-                static const char* const kCreator[4] = {"0x2566d00", "0x2566f20", "0x25672d0", "0x25673e0"};
+                static const char* const kCreator[5] = {"0x2566d00", "0x2566f20", "0x25672d0", "0x25673e0", "0x2566e10"};
                 std::string types;
                 for (int h = 0; h < 4; ++h) {
                     types += std::string(" ") + kCreator[h] + ":";

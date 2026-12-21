@@ -170,6 +170,10 @@ enum Kind : std::uint8_t {
     // YEBIS's compute pass (yebis_gnm_dispatch 0x15fbd10: ctx, x, y, z): a
     // dispatch token from YEBIS's own state (BBHOST_GX_YEBIS_DISPATCH).
     kYebisDispatch,
+    // GX's hull-shader creator (0x2566e10: ctx, object** out, container,
+    // size - the domain creator's shape): the native hull pipelines' prebuild
+    // learns the game's hull shaders when the game creates them.
+    kCreateHullShader,
     kKinds
 };
 const char* const kKindName[kKinds] = {
@@ -186,7 +190,7 @@ const char* const kKindName[kKinds] = {
     "set viewport scissor", "set index offset", "set CS", "set base", "set CS user data (n)", "set CS user data (8)", "set CS user data (4)",
     "set CS user data (1)", "set CS user data pointer", "set CS user data (8, compute ring)", "set CS (compute ring)", "depth decompress pass", "depth-stencil clear pass",
     "create shader (types 1, 5, 6)", "create shader (types 1, 5)", "create pixel shader", "create compute shader",
-    "CopyStructureCount", "YEBIS dispatch"};
+    "CopyStructureCount", "YEBIS dispatch", "CreateHullShader"};
 bool is_dispatch(int k) { return k == kDispatch || k == kDispatchIndirect; }
 
 // Binary Ninja addresses (guest VA at the preferred slide) and the prologue
@@ -294,6 +298,8 @@ const Hook kHooks[kKinds] = {
     {0x25673e0, 16, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x81, 0xec, 0x28, 0x01, 0x00, 0x00}},
     {0x2568be0, 17, {BB_PUSH6, 0x48, 0x83, 0xec, 0x18}},  // CopyStructureCount (sub rsp, 0x18)
     {0x15fbd10, 14, {BB_PUSH4_ECX}},                      // yebis_gnm_dispatch (..., mov r14d, ecx)
+    // push rbp; mov rbp, rsp; push r15; push r14; push rbx; sub rsp, 0x128
+    {0x2566e10, 16, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x81, 0xec, 0x28, 0x01, 0x00, 0x00}},
 };
 #undef BB_PUSH6
 #undef BB_PUSH4_ECX
@@ -6081,6 +6087,11 @@ GUEST_ABI std::uint64_t gx_hook(std::uint64_t id, const std::uint64_t* f) {
         std::lock_guard<std::mutex> lk(g_cp_writers_mu);
         std::map<std::uint64_t, std::uint64_t>& m = g_cp_writer_callers[w];
         if (m.size() < 1024 || m.count(caller)) ++m[caller];
+        return 0;
+    }
+    if (id == kCreateHullShader) {
+        note_shader_created(4, f[3], static_cast<std::uint32_t>(f[2]));
+        gx_objects_watch_creator(const_cast<std::uint64_t*>(f));  // the object gets an id at the return
         return 0;
     }
     if (id >= kCreateShader156 && id <= kCreateComputeShader) {
