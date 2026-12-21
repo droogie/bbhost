@@ -15540,6 +15540,20 @@ bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
     c.touched = c.buffer && access_watch_touched(info.memory);
     const int why = vtx_recorded::copyback_decide(c);
     bump(g_cbr_why[why]);
+    // The first few left to the old path for want of a buffer or under a GPU write, named: what starts a run of GPU copies.
+    if (why == vtx_recorded::kCbNoBuffer || why == vtx_recorded::kCbGpuWrite || why == vtx_recorded::kCbGpuRead) {
+        static int said[vtx_recorded::kCbWhys] = {};
+        if (said[why]++ < 6) {
+            GxResourceInfo near;
+            const bool any = gx_resource_at(dst, 1, &near);
+            host_log("vertex data as recorded: a copy-back 0x%llx -> 0x%llx (%llu bytes) left to the old path: %s; the GX resource at its "
+                     "start: %s 0x%llx +%u, usage %u, bind 0x%x, alive %d; GPU writes over it need %llu submissions run (%llu have)",
+                     static_cast<unsigned long long>(src), static_cast<unsigned long long>(dst), static_cast<unsigned long long>(bytes),
+                     vtx_recorded::copyback_why_name(why), any ? "buffer" : "none", static_cast<unsigned long long>(any ? near.memory : 0),
+                     any ? near.bytes : 0u, any ? near.usage : 0u, any ? near.bind : 0u, any && near.alive ? 1 : 0,
+                     static_cast<unsigned long long>(gpu_writes_need_locked(dst, bytes)), static_cast<unsigned long long>(g.completed_submits));
+        }
+    }
     if (mode == vtx_recorded::Mode::kCompare) {
         if (why == vtx_recorded::kCbApply) {
             g_cbr_model.apply(dst, captured ? captured : recorded_source(src, bytes), bytes);
