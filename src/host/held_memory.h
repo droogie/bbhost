@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #ifdef HELD_MEMORY_MUTANTS
@@ -110,6 +111,54 @@ inline std::uint64_t fold_walked(std::uint64_t floor, std::uint64_t oldest) {
     if (HELD_MEMORY_MUTANT(17)) return oldest && oldest < floor ? oldest : floor;  // (17: the unwalked job counted as walked)
     if (HELD_MEMORY_MUTANT(18)) return oldest ? oldest - 1 : floor;                 // (18: a queue's newer job raises the floor)
     return oldest && oldest - 1 < floor ? oldest - 1 : floor;
+}
+
+// The heap router's code: a free that finds the heap by address when it runs and calls that heap's free (slot 0x70),
+// so it may run on any game thread - GX's default allocator's (0x23bebb0) and the constant buffers' (0x25b34f0) are
+// two of the eboot's four copies of it. `code` holds kRouterBytes of the function at `at`; `tls_var` is the TLS offset
+// variable its next-free hint is read through and `lookup` the heap lookup by address it calls (0x57e44a8 and
+// 0x247b720, at their addresses in the same image). Its thread block is read with the eboot's `mov rax, fs:[0]` or,
+// once the loader has moved the TLS reads to GS (core/tls_rewrite.h), `mov rax, gs:[gs_disp]` (gs_disp < 0: not
+// moved). Its panic's operands (rip-relative) are not compared.
+constexpr std::size_t kRouterBytes = 0x74;
+inline bool is_heap_router(const std::uint8_t* code, std::uint64_t at, std::uint64_t tls_var, std::uint64_t lookup,
+                           std::int64_t gs_disp) {
+    struct Run {
+        std::size_t off, n;
+        std::uint8_t b[24];
+    };
+    static constexpr Run kRuns[] = {
+        // push rbp; mov rbp, rsp; push r14; push rbx; mov r14, rsi; test r14, r14; je
+        {0x00, 15, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x49, 0x89, 0xf6, 0x4d, 0x85, 0xf6, 0x74, 0x60}},
+        // add rax, [rip+...]
+        {0x18, 3, {0x48, 0x03, 0x05}},
+        // mov rbx, [rax+0x10]; mov qword [rax+0x10], 0; test rbx, rbx; jne; mov rdi, r14; call ...
+        {0x1f, 21, {0x48, 0x8b, 0x58, 0x10, 0x48, 0xc7, 0x40, 0x10, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xdb, 0x75, 0x2c, 0x4c, 0x89, 0xf7, 0xe8}},
+        // mov rbx, rax; test rbx, rbx; jne
+        {0x38, 8, {0x48, 0x89, 0xc3, 0x48, 0x85, 0xdb, 0x75, 0x1c}},
+        // mov rax, [rbx]; mov rax, [rax+0x70]; mov rdi, rbx; mov rsi, r14; pop rbx; pop r14; pop rbp; jmp rax;
+        // then the null pointer's return: pop rbx; pop r14; pop rbp; ret
+        {0x5c, 24, {0x48, 0x8b, 0x03, 0x48, 0x8b, 0x40, 0x70, 0x48, 0x89, 0xdf, 0x4c, 0x89, 0xf6, 0x5b, 0x41, 0x5e, 0x5d, 0xff, 0xe0,
+                    0x5b, 0x41, 0x5e, 0x5d, 0xc3}},
+    };
+    for (const Run& r : kRuns) {
+        if (HELD_MEMORY_MUTANT(20) && r.off == 0x5c) continue;  // (20: the jump to the heap's slot 0x70 not compared)
+        if (std::memcmp(code + r.off, r.b, r.n) != 0) return false;
+    }
+    // mov rax, fs:[0] (the eboot's), or mov rax, gs:[gs_disp] (the loader's rewrite)
+    static constexpr std::uint8_t kFs[9] = {0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+    if (!HELD_MEMORY_MUTANT(21) && std::memcmp(code + 0x0f, kFs, 9) != 0) {  // (21: the thread block's read not compared)
+        std::int32_t disp;
+        std::memcpy(&disp, code + 0x14, 4);
+        if (gs_disp < 0 || code[0x0f] != 0x65 || std::memcmp(code + 0x10, kFs + 1, 4) != 0 || disp != gs_disp) return false;
+    }
+    const auto target = [&](std::size_t rel_at) {  // a rip-relative operand's target: its instruction ends past the rel32
+        std::int32_t rel;
+        std::memcpy(&rel, code + rel_at, 4);
+        return at + rel_at + 4 + static_cast<std::uint64_t>(static_cast<std::int64_t>(rel));
+    };
+    if (target(0x1b) != tls_var) return false;
+    return HELD_MEMORY_MUTANT(19) || target(0x34) == lookup;  // (19: the call's target not compared)
 }
 
 // As held memory comes out ready: whether it goes back to its heap (true), or is held on (false, `h` updated). It is

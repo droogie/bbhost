@@ -2,12 +2,13 @@
 // region, checked against a model that knows every write's exact range, and the list of held memory - given back
 // once, only once the GPU has run what writes it, its bytes and its longest hold counted.
 //
-// Then eighteen deliberate mistakes, each of which must be caught.
+// Then twenty-one deliberate mistakes, each of which must be caught.
 #define HELD_MEMORY_MUTANTS
 #include "host/held_memory.h"
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <random>
 #include <vector>
@@ -183,10 +184,64 @@ void check_list() {
     check(c.over(100), "past the limit is over it");
 }
 
+// The heap router's code at `at`, as the eboot has it four times: its hint read through `tls_var`, its call to
+// `lookup` (the panic's operands left as zeros: not compared).
+void make_router(std::uint8_t* code, std::uint64_t at, std::uint64_t tls_var, std::uint64_t lookup) {
+    static const std::uint8_t kBody[held_memory::kRouterBytes] = {
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x49, 0x89, 0xf6, 0x4d, 0x85, 0xf6, 0x74, 0x60, 0x64, 0x48, 0x8b, 0x04, 0x25,
+        0x00, 0x00, 0x00, 0x00, 0x48, 0x03, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x58, 0x10, 0x48, 0xc7, 0x40, 0x10, 0x00,
+        0x00, 0x00, 0x00, 0x48, 0x85, 0xdb, 0x75, 0x2c, 0x4c, 0x89, 0xf7, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xc3, 0x48,
+        0x85, 0xdb, 0x75, 0x1c, 0x48, 0x8d, 0x3d, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x15, 0x00, 0x00, 0x00, 0x00, 0x31, 0xdb,
+        0xbe, 0x64, 0x00, 0x00, 0x00, 0x31, 0xc0, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x03, 0x48, 0x8b, 0x40, 0x70, 0x48,
+        0x89, 0xdf, 0x4c, 0x89, 0xf6, 0x5b, 0x41, 0x5e, 0x5d, 0xff, 0xe0, 0x5b, 0x41, 0x5e, 0x5d, 0xc3};
+    std::memcpy(code, kBody, sizeof(kBody));
+    const std::int32_t hint = static_cast<std::int32_t>(static_cast<std::int64_t>(tls_var - (at + 0x1f)));
+    const std::int32_t call = static_cast<std::int32_t>(static_cast<std::int64_t>(lookup - (at + 0x38)));
+    std::memcpy(code + 0x1b, &hint, 4);
+    std::memcpy(code + 0x34, &call, 4);
+}
+
+void check_router() {
+    constexpr std::uint64_t kTls = 0x57e44a8, kLookup = 0x247b720;
+    constexpr std::int64_t kGs = 0x1480 + 8 * 60;  // the loader's GS slot on Linux (core/tls_rewrite.h)
+    std::uint8_t code[held_memory::kRouterBytes];
+    const auto router = [&](std::uint64_t at, std::int64_t gs) { return held_memory::is_heap_router(code, at, kTls, kLookup, gs); };
+    // GX's default allocator's and the constant buffers' frees: the same code at two places.
+    for (const std::uint64_t at : {0x23bebb0ull, 0x25b34f0ull}) {
+        make_router(code, at, kTls, kLookup);
+        check(router(at, -1) && router(at, kGs), "the router's code is recognized", static_cast<long long>(at));
+        check(!router(at + 0x40, kGs), "its bytes elsewhere reach elsewhere: not a router");
+    }
+    // As loaded: its thread block read through GS (65 48 8b 04 25 disp32).
+    make_router(code, 0x25b34f0, kTls, kLookup);
+    code[0x0f] = 0x65;
+    std::memcpy(code + 0x14, &kGs, 4);
+    check(router(0x25b34f0, kGs), "the router as the loader leaves it (its TLS read moved to GS) is recognized");
+    check(!router(0x25b34f0, -1), "a GS read where none was moved: not a router");
+    check(!router(0x25b34f0, kGs + 8), "a GS read through another slot: not a router");
+    make_router(code, 0x25b34f0, kTls, kLookup);
+    code[0x14] = 0x08;  // mov rax, fs:[8]
+    check(!router(0x25b34f0, kGs), "another word of the thread block: not a router");
+    make_router(code, 0x25b34f0, kTls, kLookup + 0x10);
+    check(!router(0x25b34f0, kGs), "a call to another function: not a router");
+    make_router(code, 0x25b34f0, kTls + 8, kLookup);
+    check(!router(0x25b34f0, kGs), "a hint read through another variable: not a router");
+    make_router(code, 0x25b34f0, kTls, kLookup);
+    code[0x62] = 0x78;  // mov rax, [rax+0x78]: another slot of the heap's
+    check(!router(0x25b34f0, kGs), "a jump to another slot: not a router");
+    make_router(code, 0x25b34f0, kTls, kLookup);
+    code[0x2b] = 0x90;  // the hint not cleared
+    check(!router(0x25b34f0, kGs), "the hint not cleared: not a router");
+    make_router(code, 0x25b34f0, kTls, kLookup);
+    code[0x44] ^= 0xff;  // the panic's operands are not compared
+    check(router(0x25b34f0, kGs), "the panic's operands differ: still the router");
+}
+
 int check_all() {
     const int before = g_failed;
     check_regions();
     check_list();
+    check_router();
     return g_failed - before;
 }
 
@@ -216,9 +271,12 @@ int main() {
                                            "a GPU-writable buffer with nothing recorded given back",
                                            "a GPU-writable buffer asked about the write tables only",
                                            "the job a queue is on counted as walked",
-                                           "a queue's newer unwalked job raising the floor"};
+                                           "a queue's newer unwalked job raising the floor",
+                                           "a free calling another function taken for the router",
+                                           "a free jumping to another slot taken for the router",
+                                           "a free reading another thread-block word taken for the router"};
     int missed = 0;
-    for (int m = 1; m <= 18; ++m) {
+    for (int m = 1; m <= 21; ++m) {
         g_held_memory_mutant = m;
         g_quiet = true;
         const int bad = check_all();

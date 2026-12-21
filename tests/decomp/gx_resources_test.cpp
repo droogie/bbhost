@@ -8,9 +8,11 @@
 // sides of each limit, initial data or none, allocator overrides, a device
 // half made - ours must make the game's calls with the game's arguments in
 // the game's order, leave the holder and the out pointer as the game's
-// leaves them and return what the game's returns, and tell the host once
-// what it made. Five deliberate mistakes must be caught, and the entry
-// holds the instructions written against. Skips without the 1.09 eboot.
+// leaves them and return what the game's returns, call the host's entry once
+// before anything else (where the host gives back memory it held) and tell
+// the host once what it made. Seven deliberate mistakes must be caught, and
+// the entry holds the instructions written against. Skips without the 1.09
+// eboot.
 #define DECOMP_GX_RESOURCES_MUTANTS
 int g_resources_mutant = 0;
 #include "decomp/gx/resources.cpp"
@@ -62,6 +64,13 @@ GUEST_ABI void fake_free(u64 allocator, u64 memory) { g_rec.push_back({kFreeId, 
 GUEST_ABI void fake_free_slot(u64 at, u64 slot) { g_rec.push_back({kFreeSlotId, {at, slot & 0xffffffffull}}); }
 GUEST_ABI void fake_told(u64 holder, u64 desc, u64 initial_data, u64 result) {
     g_told.push_back({kToldId, {holder, desc, initial_data, result & 0xffffffffull}});
+}
+// The host's entry: how often it was called, and how many of the game's calls came before it.
+int g_entered = 0;
+std::size_t g_entered_after = 0;
+GUEST_ABI void fake_entry() {
+    ++g_entered;
+    g_entered_after = g_rec.size();
 }
 
 // Four allocators sharing one vtable (+0x58 allocate, +0x70 free).
@@ -198,6 +207,7 @@ long run(int cases) {
         g_out = out_before;
         g_rec.clear();
         decomp_gx::g_buffer_made_entry = nullptr;
+        decomp_gx::g_buffer_entry = nullptr;
         const u32 game_ret = eboot_kit::fn<CreateFn>(kCreateBuffer)(device, out, desc, c.init, c.object_override, c.memory_override, c.placement);
         const std::vector<Call> game = g_rec;
         const u64 game_out = g_out;
@@ -207,7 +217,10 @@ long run(int cases) {
         g_out = out_before;
         g_rec.clear();
         g_told.clear();
+        g_entered = 0;
+        g_entered_after = ~std::size_t{0};
         decomp_gx::g_buffer_made_entry = reinterpret_cast<void*>(&fake_told);
+        decomp_gx::g_buffer_entry = reinterpret_cast<void*>(&fake_entry);
         const u32 our_ret = reinterpret_cast<CreateFn>(&gx_create_buffer)(device, out, desc, c.init, c.object_override, c.memory_override, c.placement);
 
         if (our_ret != game_ret) fail(t, "the return value");
@@ -221,6 +234,7 @@ long run(int cases) {
         }
         const Call told{kToldId, {game_ret == 0 ? game_out : 0, desc, c.init ? 1ull : 0ull, game_ret}};
         if (g_told.size() != 1 || !(g_told[0] == told)) fail(t, "what the host was told");
+        if (g_entered != 1 || g_entered_after != 0) fail(t, "the host's entry, once and before anything else");
         bool made_resource = false, allocated = false;
         for (const Call& k : game) made_resource |= k.who == kMakeId, allocated |= k.who == kAllocId;
         if (!g_quiet) ++g_paths[game_ret == 0 ? 3 : allocated ? 2 : made_resource ? 1 : 0];
@@ -254,7 +268,7 @@ int main(int argc, char** argv) {
     const u8* at = eboot_kit::file_at("gx_resources_test", kCreateBuffer);
     if (!at || std::memcmp(at, kEntryCreateBuffer, sizeof kEntryCreateBuffer) != 0) fail(-1, "the entry's instructions");
     const long total = run(cases);
-    for (const int mutant : {1, 2, 3, 4, 5}) {
+    for (const int mutant : {1, 2, 3, 4, 5, 6, 7}) {
         if (!caught(mutant)) {
             ++g_failed;
             std::printf("FAIL: mutant %d not caught\n", mutant);
@@ -265,7 +279,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("gx_resources_test: ok - %ld cases (%ld refused at the description, %ld by the resource, %ld for the "
-                "holder, %ld made), 5 mutants caught\n",
+                "holder, %ld made), 7 mutants caught\n",
                 total, g_paths[0], g_paths[1], g_paths[2], g_paths[3]);
     return 0;
 }

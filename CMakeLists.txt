@@ -1447,6 +1447,13 @@ if(UNIX)
   target_include_directories(legacy_cpu_sites_test PRIVATE src tests)
   add_test(NAME legacy_cpu_sites_test COMMAND legacy_cpu_sites_test)
   set_tests_properties(legacy_cpu_sites_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+  # The heap router's code recognized as bbhost loads the eboot (host/held_memory.h is_heap_router): its four copies,
+  # the frees of GX's two buffer allocators among them, and nothing else in the text. Skips without the eboot.
+  add_executable(heap_router_test tests/heap_router_test.cpp)
+  target_link_libraries(heap_router_test PRIVATE eboot_kit pthread)
+  target_include_directories(heap_router_test PRIVATE src tests)
+  add_test(NAME heap_router_test COMMAND heap_router_test)
+  set_tests_properties(heap_router_test PROPERTIES SKIP_RETURN_CODE 77)
   if(QEMU_X86_64)
     add_test(NAME legacy_cpu_sites_test_ivybridge COMMAND ${QEMU_X86_64} -cpu IvyBridge $<TARGET_FILE:legacy_cpu_sites_test>)
     set_tests_properties(legacy_cpu_sites_test_ivybridge PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600

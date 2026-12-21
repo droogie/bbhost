@@ -36,6 +36,7 @@
 #include "core/elf.h"
 #include "core/portable.h"
 #include "core/thunk.h"
+#include "core/tls_rewrite.h"
 #include "core/write_watch.h"
 #include "decomp/decomp.h"
 #include "decomp/gx/resources.h"
@@ -584,10 +585,11 @@ void register_entry(std::uint64_t key, Entry& e);
 // time the command processor has walked past its release: its write may not be in the tables at all (they go by page
 // and kind), so it waits for the GPU to have run every job the game submitted before it let the buffer go. A texture
 // with a GPU write pending beside it in a page is held too, for as long. Over 128 MiB held, the GPU is caught up with
-// (host_gpu_catch_up) first. Only memory GX frees through the heap router (holder +0x18 slot 0x70 = 0x23bebb0, which
-// finds the heap by address when it runs, on whichever thread) is held; it goes back through that free, and only when
-// the game's lookup by address (0x247b720, the router's own) names the heap it named at the release: a heap gone or
-// replaced in between keeps the memory (counted) rather than free it into another.
+// (host_gpu_catch_up) first. Only memory GX frees through the heap router (holder +0x18 slot 0x70 a copy of the
+// router's code - 0x23bebb0 for GX's default allocator, 0x25b34f0 for the constant buffers' - which finds the heap by
+// address when it runs, on whichever thread) is held; it goes back through that free, and only when the game's lookup
+// by address (0x247b720, the router's own) names the heap it named at the release: a heap gone or replaced in between
+// keeps the memory (counted) rather than free it into another.
 // The list, the rules and the lock-free table the releases ask first are host/held_memory.h's
 // (tests/held_memory_test.cpp).
 const bool g_hold_written = [] {
@@ -604,10 +606,39 @@ std::atomic<std::uint64_t> g_held_catch_ups{0}, g_held_bad_heap{0}, g_held_heap_
 constexpr std::uint64_t kHeapOf = 0x247b720;
 constexpr std::uint8_t kHeapOfPrologue[14] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x89, 0xfb};
 std::uint64_t g_heap_of = 0;
-// The heap router's free (0x23bebb0: the heap by address, 0x247b720, then its free, slot 0x70), slid: only a holder
-// whose allocator frees through it is held - a free that finds its heap when it runs, whichever thread runs it.
-constexpr std::uint64_t kRouterFree = 0x23bebb0;
-std::uint64_t g_router_free = 0;
+// Only a holder whose allocator frees through the heap router is held: a free that finds its heap by address when
+// it runs (0x247b720), whichever thread runs it, and calls that heap's free (slot 0x70). The eboot has four copies of
+// it - GX's default allocator's (0x23bebb0) and the constant buffers' (0x25b34f0) among them - so an allocator's free
+// is recognized by its code as loaded (held_memory::is_heap_router: the TLS hint read through 0x57e44a8 - the thread
+// block's read moved to GS as the loader leaves it - the call to the lookup, the jump to the heap's slot 0x70), each
+// one once; the answers are kept by address.
+constexpr std::uint64_t kRouterTlsVar = 0x57e44a8;
+std::uint64_t g_router_tls_var = 0;  // slid
+constexpr int kFreeFns = 8;
+std::atomic<std::uint64_t> g_free_fns[kFreeFns];  // a free function's address, | 1 when it is a router; 0 free
+std::mutex g_free_fns_mu;                          // to add one
+bool frees_by_address(std::uint64_t free_fn) {
+    for (const auto& f : g_free_fns) {
+        const std::uint64_t v = f.load(std::memory_order_acquire);
+        if (!v) break;
+        if ((v & ~1ull) == free_fn) return v & 1;
+    }
+    std::uint8_t code[held_memory::kRouterBytes];
+    const bool router = host_read_safe(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(free_fn)), code, sizeof(code)) &&
+                        held_memory::is_heap_router(code, free_fn, g_router_tls_var, g_heap_of,
+                                                    tls_gs_mode() ? static_cast<std::int64_t>(tls_gs_disp()) : -1);
+    std::lock_guard<std::mutex> lk(g_free_fns_mu);
+    for (auto& f : g_free_fns) {
+        const std::uint64_t v = f.load(std::memory_order_relaxed);
+        if ((v & ~1ull) == free_fn) break;
+        if (v) continue;
+        f.store(free_fn | (router ? 1 : 0), std::memory_order_release);
+        host_log("gx-resources: an allocator's free at %#llx %s", static_cast<unsigned long long>(gx_guest_to_bn(free_fn)),
+                 router ? "finds its heap by address (the heap router's code): the memory it frees may be held" : "is not the heap router's: left to GX");
+        break;
+    }
+    return router;
+}
 std::uint64_t heap_of(std::uint64_t memory) {
     return hle_call_guest<std::uint64_t>(reinterpret_cast<void*>(static_cast<std::uintptr_t>(g_heap_of)), memory);
 }
@@ -678,7 +709,7 @@ void hold_if_written(std::uint64_t holder) {
     std::uint32_t bytes = 0;
     std::uint8_t type = 0, usage = 0;
     if (!rd(holder + 0x18, &heap) || !rd(holder + 0x20, &memory) || !rd(holder + 0x2c, &bytes) || !heap || !memory || !bytes) return;
-    if (std::uint64_t vtable = 0, free_fn = 0; !rd(heap, &vtable) || !vtable || !rd(vtable + 0x70, &free_fn) || free_fn != g_router_free) {
+    if (std::uint64_t vtable = 0, free_fn = 0; !rd(heap, &vtable) || !vtable || !rd(vtable + 0x70, &free_fn) || !free_fn || !frees_by_address(free_fn)) {
         g_held_own_allocator.fetch_add(1, std::memory_order_relaxed);  // (an allocator of its own: freed by GX as before)
         return;
     }
@@ -1166,8 +1197,11 @@ GUEST_ABI void buffer_made_entry(std::uint64_t holder, std::uint64_t desc, std::
         return;
     }
     if (holder) register_holder(holder, holder, kBuffer, initial_data != 0);
-    free_held();
 }
+
+// GX's CreateBuffer as ours calls this first (decomp/gx/resources.h): the memory held past its release that the GPU
+// has caught up with goes back to its heap before the creator allocates, as the hooked creators' entry gives it back.
+GUEST_ABI void buffer_entry() { free_held(); }
 
 // A render-target or depth-stencil view just made: its 2D texture's extent at
 // the view's mip (0 for anything else).
@@ -2016,7 +2050,7 @@ void gx_resources_install(ElfImage* image) {
     if (const std::uint64_t f = at(kHeapOf); std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(f)), kHeapOfPrologue,
                                                          sizeof(kHeapOfPrologue)) == 0) {
         g_heap_of = f;
-        g_router_free = at(kRouterFree);
+        g_router_tls_var = at(kRouterTlsVar);
     } else if (g_hold_written) {
         host_log("gx-resources: 0x%llx is not the heap lookup expected; resources' memory is given back at once",
                  static_cast<unsigned long long>(kHeapOf));
@@ -2148,6 +2182,8 @@ void gx_resources_install_late(ElfImage* image) {
     if (placed) {
         decomp_gx::g_buffer_made_host = reinterpret_cast<void*>(&buffer_made_entry);
         decomp_gx::g_buffer_made_entry = hle_wrap_fn(reinterpret_cast<void*>(&buffer_made_entry));
+        decomp_gx::g_buffer_entry_host = reinterpret_cast<void*>(&buffer_entry);
+        decomp_gx::g_buffer_entry = hle_wrap_fn(reinterpret_cast<void*>(&buffer_entry));
         return;
     }
     const std::uint64_t at = image->mem.slide + (kCreateBuffer - kPreferredGuestSlide);
