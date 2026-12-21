@@ -5747,7 +5747,7 @@ struct VsStageInputs {
     std::uint32_t tess_attr_vec4s = 8;
     std::uint32_t tess_window = 0;  // TranslateOptions::tess_window: the game's own hull runs
     // Its constant buffers all storage buffers (TranslateOptions::cb_uniform_dwords 0): a storage lean variant's lift
-    // (GfxPipeline::cb_storage_lean).
+    // (GfxPipeline::cb_storage).
     bool cb_storage = false;
 };
 std::uint64_t vs_stage_key(const VsStageInputs& in) {
@@ -20038,9 +20038,8 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             // (whose renamed copy holds its bytes until the GPU is done with it), which is what the homes leave on an
             // integrated GPU - is copied into the ring as a realigned one is (the bytes as the draw records them, bound at
             // bias 0 on the ring's 256-byte step), where a copy may be taken: not a YEBIS window, no GPU write pending, not
-            // a GPU-written version. Otherwise the draw's lean variant would give way to the translation, which rebuilds
-            // the GX tables it skipped (8% of Old Yharnam's draws on an RTX 4070 with the homes off: one pipeline's pixel
-            // buffer 7, off the 64-byte step).
+            // a GPU-written version. The rest - memory a GPU write is still to land on, a window, a version - keep their
+            // place, and their draw takes the pipeline's storage lean variant (GfxPipeline::lean_storage_variant).
             if (!realign && uniform_one && g.ubo_align > 4 && (binding_off & (g.ubo_align - 1)) != 0 && !in_window &&
                 version == kCopyVersionNone && (in_heap || !gpu_pending())) {
                 realign = true;
