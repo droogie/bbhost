@@ -12,6 +12,12 @@
 // the stamp, as a descheduled command processor would be) and a GPU thread
 // runs the recordings in order, checking every spliced commit's tag is still
 // in its bytes when its recording runs - no take handed them out before.
+// The flips advance only as fast as the command processor thread keeps up
+// with the commits, and the test runs until it has spliced, run and taken
+// segments again enough to say so: a flip on a clock outran that thread on a
+// loaded machine (a build beside it), aged every commit out before its splice
+// and left the arena full with nothing to run or take again - a test that
+// measured the machine, not the arena (3 runs of 20 failed so).
 #include "host/gx_tables_ring.h"
 
 #include <algorithm>
@@ -129,7 +135,7 @@ void arena_test() {
     std::mutex qmu;
     std::deque<Commit> queue;
     std::atomic<std::uint32_t> next_tag{1};
-    std::atomic<std::uint64_t> placed{0}, refused{0};
+    std::atomic<std::uint64_t> placed{0}, refused{0}, flips_held{0};
     const auto pool = [&](int seed) {
         std::mt19937_64 r(seed);
         Arena::Cursor c;
@@ -218,24 +224,50 @@ void arena_test() {
             completed.fetch_add(1);
         }
     });
+    // A flip every 50 us while the command processor thread keeps up: not when
+    // the oldest commit it has not looked at would be too old to splice after
+    // it (as a frame waits for the command processor). No commit waiting goes
+    // too old, so it cannot happen that none is left to splice - which, with
+    // the arena full, left nothing to run or take again: no segment came free.
+    // Only one popped as a flip comes can miss by that flip (refused, late, as
+    // before); the third thread's commits, never spliced, still leave segments
+    // unstamped for the takes.
     std::thread flipper([&] {
         while (!stop.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(std::chrono::microseconds(50));
-            flip.fetch_add(1);
+            bool keeps_up;
+            {
+                std::lock_guard<std::mutex> lk(qmu);
+                keeps_up = queue.empty() || queue.front().flip + kMaxAge > flip.load();
+            }
+            if (keeps_up) {
+                flip.fetch_add(1);
+            } else {
+                flips_held.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     });
     std::vector<std::thread> pools;
     for (int t = 0; t < 3; ++t) pools.emplace_back(pool, 300 + t);  // (seeds 300, 301, 302: the last one's never spliced)
-    std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+    // As long as the arena needs to have spliced, run and taken segments again enough - at least 2 s, at most 60 (then it
+    // fails below: no progress).
+    const auto progressed = [&] { return spliced.load() > 1000 && checked.load() > 1000 && a.takes.load() > 16; };
+    const auto start = std::chrono::steady_clock::now();
+    const auto ran_for = [&] { return std::chrono::steady_clock::now() - start; };
+    while (ran_for() < std::chrono::seconds(60) && (ran_for() < std::chrono::seconds(2) || !progressed())) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const double seconds = std::chrono::duration<double>(ran_for()).count();
     stop.store(true);
     for (std::thread& t : pools) t.join();
     cp.join();
     gpu.join();
     flipper.join();
-    check(spliced.load() > 1000 && checked.load() > 1000 && a.takes.load() > 16, "the arena test spliced, ran and took segments again",
-          spliced.load(), a.takes.load());
-    std::printf("gx_tables_ring_test: arena: %llu placed (%llu refused: no segment free), %llu segments taken, %llu spliced (%llu too old, "
-                "%llu taken again first), %llu checked as their recordings ran\n",
+    check(progressed(), "the arena test spliced, ran and took segments again", spliced.load(), a.takes.load());
+    std::printf("gx_tables_ring_test: arena: %.1f s, %llu flips (%llu held for the command processor), %llu placed (%llu refused: no "
+                "segment free), %llu segments taken, %llu spliced (%llu too old, %llu taken again first), %llu checked as their "
+                "recordings ran\n",
+                seconds, static_cast<unsigned long long>(flip.load()), static_cast<unsigned long long>(flips_held.load()),
                 static_cast<unsigned long long>(placed.load()), static_cast<unsigned long long>(refused.load()),
                 static_cast<unsigned long long>(a.takes.load()), static_cast<unsigned long long>(spliced.load()),
                 static_cast<unsigned long long>(old.load()), static_cast<unsigned long long>(moved.load()),
