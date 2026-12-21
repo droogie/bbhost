@@ -27517,7 +27517,13 @@ static bool draw_impl(const GpuDraw& d) {
     // BBHOST_CAPTURE_DRAW (draw_capture.h): run everything recorded so far
     // before this draw's sets exist, so memory and images hold its inputs.
     const GfxPipeline* const capture_lean = lean_of(pl);
-    const bool capture = capture_candidate(pl.name, d.index_count, hle_video_flip_count(), capture_lean && !capture_lean->failed, d.indirect_va);
+    std::string capture_variant;  // BBHOST_CAPTURE_ONCE=1: a tessellated draw's LS and hull
+    if (t_tess && capture_draw_configured()) {
+        if (const CachedProgram* p = program_at(t_tess->ls_va)) capture_variant += " LS " + p->name;
+        if (const CachedProgram* p = program_at(t_tess->hs_va)) capture_variant += " hull " + p->name;
+    }
+    const bool capture =
+        capture_candidate(pl.name, d.index_count, hle_video_flip_count(), capture_lean && !capture_lean->failed, d.indirect_va, capture_variant);
     if (capture) capture_settle_locked();
     // Lavapipe only (host/lvp_split.h): after a depth-only pipeline, a draw
     // whose colour slots differ where lavapipe would draw them all with slot

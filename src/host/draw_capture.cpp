@@ -47,6 +47,7 @@ struct Config {
     int every = 1;  // capture one of every n matching draws (distinct light instances)
     bool each = false;  // '*': the first draw of each pipeline whose no-fallback variant is ready (tools/lift_verify.py)
     bool each_ps = false;  // '*ps': the same, one draw for each pixel shader
+    bool once = false;     // BBHOST_CAPTURE_ONCE=1: each matching pipeline (and tessellated draw's LS and hull) once
     bool armed = false;    // BBHOST_CAPTURE_ARMED=1: only while armed (host_gpu_capture_arm)
 };
 
@@ -71,6 +72,7 @@ const Config& config() {
         if (const char* a = std::getenv("BBHOST_CAPTURE_ARMED")) c.armed = a[0] == '1';
         if (const char* n = std::getenv("BBHOST_CAPTURE_COUNT")) c.count = std::max(1, std::atoi(n));
         if (const char* n = std::getenv("BBHOST_CAPTURE_EVERY")) c.every = std::max(1, std::atoi(n));
+        if (const char* o = std::getenv("BBHOST_CAPTURE_ONCE")) c.once = o[0] == '1';
         return c;
     }();
     return c;
@@ -473,7 +475,10 @@ bool capture_wanted() {
     return g_captured < c.count && g_rejected < kMaxRejections;
 }
 
-bool capture_candidate(const std::string& pipeline, std::uint32_t count, std::uint64_t flip, bool lean_ready, std::uint64_t indirect_va) {
+bool capture_draw_configured() { return config().enabled; }
+
+bool capture_candidate(const std::string& pipeline, std::uint32_t count, std::uint64_t flip, bool lean_ready, std::uint64_t indirect_va,
+                       const std::string& variant) {
     const Config& c = config();
     if (!(c.enabled && g_captured < c.count && g_rejected < kMaxRejections && flip >= c.min_flip && count >= c.min_count)) {
         return false;
@@ -503,7 +508,10 @@ bool capture_candidate(const std::string& pipeline, std::uint32_t count, std::ui
         at = comma + 1;
     }
     if (!any) return false;
-    return g_matches++ % static_cast<std::uint64_t>(c.every) == 0;
+    if (c.once && g_each_seen.count(pipeline + variant)) return false;
+    if (g_matches++ % static_cast<std::uint64_t>(c.every) != 0) return false;
+    if (c.once) g_each_seen.insert(pipeline + variant);
+    return true;
 }
 
 void capture_settle_locked() { flush_locked(); }

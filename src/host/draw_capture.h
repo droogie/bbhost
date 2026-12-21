@@ -16,6 +16,8 @@
 //   BBHOST_CAPTURE_DIR=<dir>                              parent directory (default tmp/captures)
 //   BBHOST_CAPTURE_COUNT=<n>                              draws to capture (default 1)
 //   BBHOST_CAPTURE_EVERY=<n>                              one of every n matching draws (default 1)
+//   BBHOST_CAPTURE_ONCE=1                                 each matching pipeline once - a tessellated draw's once for
+//                                                         each LS and hull shader it is drawn with
 //
 // BBHOST_CAPTURE_DISPATCH=<program prefix>[,<prefix>...]: a compute dispatch
 // the same way, for drawreplay's dispatch mode - its module, params block
@@ -157,7 +159,9 @@ bool capture_wanted();
 // True when BBHOST_CAPTURE_DRAW selects this draw and captures remain.
 // `lean_ready`: the pipeline's no-fallback variant is built, so the draw will most likely bind it (the `*` mode needs it).
 // `indirect_va`: an indirect draw's arguments; one whose arguments count nothing now is not a candidate.
-bool capture_candidate(const std::string& pipeline, std::uint32_t count, std::uint64_t flip, bool lean_ready, std::uint64_t indirect_va = 0);
+bool capture_candidate(const std::string& pipeline, std::uint32_t count, std::uint64_t flip, bool lean_ready, std::uint64_t indirect_va = 0, const std::string& variant = {});
+// BBHOST_CAPTURE_DRAW is set (no lock: the draw path asks before it names a tessellated draw's variant).
+bool capture_draw_configured();
 // For a candidate, before its descriptor sets exist: runs everything recorded
 // so far, so guest memory and images hold what this draw will consume.
 void capture_settle_locked();
