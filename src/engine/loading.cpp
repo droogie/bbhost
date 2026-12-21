@@ -93,7 +93,7 @@ struct LoadHold {
     std::uint64_t load = ~0ull;  // the loading screen it was decided for (g_load_seq)
     bool holding = false, forced = false, test = false;
     std::chrono::steady_clock::time_point since{};
-    std::size_t jobs_at_start = 0, own_at_start = 0;
+    std::size_t jobs_at_start = 0, own_at_start = 0, boot_at_start = 0;
 };
 LoadHold g_hold;
 std::atomic<std::uint64_t> g_holds{0}, g_holds_capped{0}, g_held_ms{0};
@@ -111,6 +111,7 @@ bool hold_wanted() {
             g_hold.since = now;
             g_hold.jobs_at_start = b.jobs;
             g_hold.own_at_start = b.own;
+            g_hold.boot_at_start = b.start_cold ? b.boot : 0;
             g_holds.fetch_add(1, std::memory_order_relaxed);
             host_gpu_set_load_hold(true);
         }
@@ -126,9 +127,10 @@ bool hold_wanted() {
         const std::uint64_t ms = static_cast<std::uint64_t>(s * 1000.0);
         g_held_ms.fetch_add(ms, std::memory_order_relaxed);
         if (capped) g_holds_capped.fetch_add(1, std::memory_order_relaxed);
-        host_log("loading: held %llu ms for the shaders, the load's %zu builds (of %zu it queued) done but %zu, %zu older ones left - "
-                 "released %s (flip %llu)", static_cast<unsigned long long>(ms), g_hold.own_at_start, b.own_queued, b.own, b.jobs - std::min(b.jobs, b.own),
-                 drained ? "as the load's were done" : capped ? "at the cap" : "at BBHOST_LOAD_HOLD_TEST_S", static_cast<unsigned long long>(hle_video_flip_count()));
+        host_log("loading: held %llu ms for the shaders, the load's %zu builds (%zu of them the start's; of %zu it queued) done but %zu, %zu older "
+                 "ones left - released %s (flip %llu)", static_cast<unsigned long long>(ms), g_hold.own_at_start, g_hold.boot_at_start, b.own_queued, b.own,
+                 b.jobs - std::min(b.jobs, b.own), drained ? "as the load's were done" : capped ? "at the cap" : "at BBHOST_LOAD_HOLD_TEST_S",
+                 static_cast<unsigned long long>(hle_video_flip_count()));
     }
     return g_hold.holding;
 }

@@ -5061,6 +5061,18 @@ struct HoldLeftovers {
     std::size_t total = 0, used = 0, used_queued = 0;
 };
 HoldLeftovers g_hold_left;
+// The start's backlog over ten minutes (what it is worth beyond the next
+// loading screen): at the first in-game frame the names still queued, and
+// the draws' own translations of them, reported at 60 s, 300 s and 600 s.
+struct StartLeftovers {
+    std::mutex mu;
+    std::unordered_set<std::string> names;  // under mu
+    std::size_t total = 0, used = 0, used_queued = 0;
+    std::chrono::steady_clock::time_point since{};
+    int reported = 0;
+    std::atomic<bool> active{false};
+};
+StartLeftovers g_start_left;
 void note_first_translation(int stage, const std::string& name) {
     note_hold_leftover_use(name);
     const std::uint64_t flip = hle_video_flip_count();
@@ -9142,6 +9154,7 @@ struct PrecompileJob {
     // before it. 0: none.
     std::uint64_t load = 0;
     bool front = false;  // queued ahead of the older jobs (while its loading screen was up)
+    bool boot = false;   // the start's, counted as the first load's (BBHOST_LOAD_HOLD_BOOT)
     // An optimized relink (queue_library_relink): the pipeline, its libraries and layout.
     GfxPipeline* relink = nullptr;
     VkPipeline libraries[4] = {};
@@ -9221,6 +9234,8 @@ struct Precompiler {
     // Under mu: by load (PrecompileJob::load), the jobs it queued that are not
     // done yet, and all it queued - what the loading screen's wait waits for.
     std::unordered_map<std::uint64_t, std::size_t> own_pending, own_queued;
+    // Under mu: of them, the start's (PrecompileJob::boot), not done yet.
+    std::unordered_map<std::uint64_t, std::size_t> boot_pending;
     // Under mu: fewer workers until then (BBHOST_LOAD_HOLD_QUIET_S, after a
     // wait's end), so the jobs it left do not take the first frames' CPU.
     std::chrono::steady_clock::time_point quiet_until{};
@@ -9259,16 +9274,17 @@ std::atomic<bool> g_precompile_boost{true};
 // The workers to run (under mu): a quarter of the steady count for the quiet
 // time after a loading screen's wait (precompile_quiet), else the start's and
 // the loading screens' boost or the steady count.
-// BBHOST_PRECOMPILE_WORLD=0 (a test switch): none in the world - what is
-// queued waits for the next loading screen, as bb-hlsl's compiles do on an
-// integrated GPU (whose power budget the CPU shares); a draw that needs a
-// shader still queued translates it itself.
-const bool g_precompile_world_pause = [] {
+// BBHOST_PRECOMPILE_WORLD=<n> (a test switch): n workers in the world (the
+// loading screens and the start keep theirs) - 0: none, what is queued waits
+// for the next loading screen, as bb-hlsl's compiles do on an integrated GPU
+// (whose power budget the CPU shares); a draw that needs a shader still
+// queued translates it itself.
+const int g_precompile_world_threads = [] {
     const char* e = std::getenv("BBHOST_PRECOMPILE_WORLD");
-    return e && e[0] == '0';
+    return e && *e ? std::max(0, std::atoi(e)) : -1;
 }();
 int precompile_limit_locked(const Precompiler& w) {
-    if (g_precompile_world_pause && !g_precompile_boost.load()) return 0;
+    if (g_precompile_world_threads >= 0 && !g_precompile_boost.load()) return std::min(g_precompile_world_threads, w.boot);
     if (w.quiet_until != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() < w.quiet_until)
         return std::max(1, w.steady / 4);
     return g_precompile_boost.load() ? w.boot : w.steady;
@@ -9395,6 +9411,10 @@ Precompiler& precompiler() {
                     if (job.load) {
                         auto own = w->own_pending.find(job.load);
                         if (own != w->own_pending.end() && own->second) --own->second;
+                        if (job.boot) {
+                            auto boot = w->boot_pending.find(job.load);
+                            if (boot != w->boot_pending.end() && boot->second) --boot->second;
+                        }
                     }
                     ++w->burst_jobs;
                     ++w->burst_type[job.type == 9 ? 4 : job.type >= 0 && job.type <= 8 ? job.type : 2];
@@ -9437,6 +9457,8 @@ void precompile_queue_own(Precompiler& w, PrecompileJob job) {  // under w.mu
         job.front = true;
     } else if (g_load_hold_boot && !world_reached()) {
         job.load = precompile_load_seq() + 1;  // the next loading screen's: the first in-game load's
+        job.boot = true;
+        ++w.boot_pending[job.load];
     }
     if (job.load) {
         ++w.own_pending[job.load];
@@ -10946,6 +10968,7 @@ void compile_session_cancel() {
         w->jobs.clear();
         w->later.clear();
         w->own_pending.clear();  // a loading screen's wait no longer waits for them
+        w->boot_pending.clear();
     }
     std::lock_guard<std::mutex> lk(g_sweeper.mu);
     g_sweeper.jobs.clear();
@@ -33799,7 +33822,21 @@ std::atomic<std::uint64_t> g_world_first_flip{0};  // world_first_flip()
 }  // namespace
 void precompile_set_world_reached() {
     std::uint64_t none = 0;
-    g_world_first_flip.compare_exchange_strong(none, hle_video_flip_count());
+    if (g_world_first_flip.compare_exchange_strong(none, hle_video_flip_count())) {
+        Precompiler* w = g_precompiler.load();
+        std::unordered_set<std::string> names;
+        if (w) {
+            std::lock_guard<std::mutex> lk(w->mu);
+            for (const PrecompileJob& j : w->jobs) if (!j.name.empty()) names.insert(j.name);
+            for (const PrecompileJob& j : w->later) if (!j.name.empty()) names.insert(j.name);
+            for (const auto& [name, k] : w->running) if (!name.empty()) names.insert(name);
+        }
+        std::lock_guard<std::mutex> lk(g_start_left.mu);
+        g_start_left.names = std::move(names);
+        g_start_left.total = g_start_left.names.size();
+        g_start_left.since = std::chrono::steady_clock::now();
+        g_start_left.active.store(g_start_left.total > 0);
+    }
     g_world_seen.store(true);
     precompile_boost_update("the first in-game frame");
 }
@@ -33808,14 +33845,25 @@ std::uint64_t world_first_flip() { return g_world_first_flip.load(std::memory_or
 
 bool precompile_loading_now() { return g_loading_now.load(std::memory_order_relaxed); }
 std::uint64_t precompile_load_seq() { return g_precompile_load.load(std::memory_order_relaxed); }
-void precompile_own_work(std::size_t& pending, std::size_t& queued) {
-    pending = queued = 0;
+void precompile_own_work(std::size_t& pending, std::size_t& queued, std::size_t& boot) {
+    pending = queued = boot = 0;
     Precompiler* w = g_precompiler.load();
     if (!w) return;
     const std::uint64_t seq = precompile_load_seq();
     std::lock_guard<std::mutex> lk(w->mu);
     if (auto it = w->own_pending.find(seq); it != w->own_pending.end()) pending = it->second;
     if (auto it = w->own_queued.find(seq); it != w->own_queued.end()) queued = it->second;
+    if (auto it = w->boot_pending.find(seq); it != w->boot_pending.end()) boot = it->second;
+}
+// The start's compiles were cold: no translation cache, or the driver's
+// cache missing what they built - their pixel shaders' libraries took over
+// 10 ms each on average (from the driver's cache, a millisecond or two).
+bool precompile_start_cold() {
+    if (translation_cache_cold()) return true;
+    Precompiler* w = g_precompiler.load();
+    if (!w) return false;
+    const std::uint64_t n = w->done.load(std::memory_order_relaxed), us = w->library_us.load(std::memory_order_relaxed);
+    return n >= 32 && us / n > 10000;
 }
 std::atomic<bool> g_precompile_quiet{false};  // a quiet time is set (precompile_quiet_tick has work)
 void precompile_quiet(double seconds) {
@@ -33871,12 +33919,22 @@ void precompile_note_hold_leftovers(const char* at) {
     g_hold_left.active = g_hold_left.total > 0;
 }
 void note_hold_leftover_use(const std::string& name) {
-    if (!g_hold_left.active) return;
-    {
+    bool hold = false, start = false;
+    if (g_hold_left.active) {
         std::lock_guard<std::mutex> lk(g_hold_left.mu);
-        if (!g_hold_left.active || std::chrono::steady_clock::now() - g_hold_left.since > std::chrono::seconds(60) || !g_hold_left.names.erase(name)) return;
-        ++g_hold_left.used;
+        if (g_hold_left.active && std::chrono::steady_clock::now() - g_hold_left.since <= std::chrono::seconds(60) && g_hold_left.names.erase(name)) {
+            ++g_hold_left.used;
+            hold = true;
+        }
     }
+    if (g_start_left.active.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lk(g_start_left.mu);
+        if (std::chrono::steady_clock::now() - g_start_left.since <= std::chrono::seconds(600) && g_start_left.names.erase(name)) {
+            ++g_start_left.used;
+            start = true;
+        }
+    }
+    if (!hold && !start) return;
     bool queued = false;
     if (Precompiler* w = g_precompiler.load()) {
         std::lock_guard<std::mutex> lk(w->mu);
@@ -33884,12 +33942,28 @@ void note_hold_leftover_use(const std::string& name) {
         for (const PrecompileJob& j : w->later) queued = queued || j.name == name;
         queued = queued || w->running.count(name) != 0;
     }
-    if (queued) {
+    if (!queued) return;
+    if (hold) {
         std::lock_guard<std::mutex> lk(g_hold_left.mu);
         ++g_hold_left.used_queued;
     }
+    if (start) {
+        std::lock_guard<std::mutex> lk(g_start_left.mu);
+        ++g_start_left.used_queued;
+    }
 }
 void precompile_hold_leftovers_report() {
+    if (g_start_left.active.load(std::memory_order_relaxed)) {
+        static const int kAt[3] = {60, 300, 600};
+        std::lock_guard<std::mutex> lk(g_start_left.mu);
+        const auto s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - g_start_left.since).count();
+        if (g_start_left.reported < 3 && s >= kAt[g_start_left.reported]) {
+            host_log("render: of the %zu shaders still to build at the first in-game frame, the draws of the first %d s translated %zu "
+                     "themselves (%zu of them while their builds were still queued)", g_start_left.total, kAt[g_start_left.reported],
+                     g_start_left.used, g_start_left.used_queued);
+            if (++g_start_left.reported == 3) g_start_left.active.store(false);
+        }
+    }
     std::lock_guard<std::mutex> lk(g_hold_left.mu);
     if (!g_hold_left.active || std::chrono::steady_clock::now() - g_hold_left.since < std::chrono::seconds(60)) return;
     g_hold_left.active = false;

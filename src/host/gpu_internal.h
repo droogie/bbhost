@@ -872,7 +872,10 @@ void note_hold_leftover_use(const std::string& name);  // a draw's first transla
 bool precompile_loading_now();
 std::uint64_t precompile_load_seq();  // loading screens so far
 // The jobs the loading screen now up (or the last) queued: not done yet, and all of them.
-void precompile_own_work(std::size_t& pending, std::size_t& queued);
+// `boot`: of the pending, the start's (BBHOST_LOAD_HOLD_BOOT).
+void precompile_own_work(std::size_t& pending, std::size_t& queued, std::size_t& boot);
+// The start's compiles were cold (precompile_start_cold): no translation cache, or the driver's cache missing them.
+bool precompile_start_cold();
 // Fewer precompile workers for that long (a wait's end, BBHOST_LOAD_HOLD_QUIET_S); the tick gives them back after.
 void precompile_quiet(double seconds);
 void precompile_quiet_tick();

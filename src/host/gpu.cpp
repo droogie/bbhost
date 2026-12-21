@@ -13510,7 +13510,9 @@ void host_gpu_load_hold_report() {
 HostLoadBacklog host_gpu_load_backlog() {
     HostLoadBacklog b;
     b.jobs = gpu::precompile_backlog_all();
-    gpu::precompile_own_work(b.own, b.own_queued);
+    gpu::precompile_own_work(b.own, b.own_queued, b.boot);
+    b.start_cold = gpu::precompile_start_cold();
+    if (!b.start_cold) b.own -= std::min(b.own, b.boot);  // a warm start's queue keeps no loading screen up
     b.cold = gpu::translation_cache_cold() ||
              gpu::translation_cache_miss_count() > gpu::g_loading_began_misses.load(std::memory_order_relaxed);
     return b;

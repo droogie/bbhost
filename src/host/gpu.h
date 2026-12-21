@@ -876,8 +876,12 @@ struct HostLoadBacklog {
     std::size_t jobs = 0;
     bool cold = false;
     // The loading screen's own: the jobs it queued (and their predicted
-    // variants) not done yet, and all it queued.
-    std::size_t own = 0, own_queued = 0;
+    // variants) not done yet, and all it queued. With BBHOST_LOAD_HOLD_BOOT=1
+    // the first load's include the start's (`boot` of them) when the start
+    // was cold (`start_cold`: no translation cache, or the driver's cache
+    // missing what it built); a warm start's are left out of `own`.
+    std::size_t own = 0, own_queued = 0, boot = 0;
+    bool start_cold = false;
 };
 HostLoadBacklog host_gpu_load_backlog();
 // The wait is on (engine/loading.cpp): the window's notice says the shaders
