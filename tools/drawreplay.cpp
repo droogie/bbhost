@@ -915,7 +915,13 @@ public:
 
         // An LS variant takes the LS's elements as vertex input (gcnlift --ls).
         const bool ls_input = tess && ls_override && !ls_vertex_bindings_.empty();
-        const auto& vbind = ls_input ? ls_vertex_bindings_ : vertex_bindings_;
+        // DRAWREPLAY_DYNAMIC_STRIDE=1 (a check of bbhost's BBHOST_TESS_DYNAMIC_STRIDE): the strides dynamic, the
+        // pipeline's own zeroed - only the bind's (vkCmdBindVertexBuffers2) can draw the capture right.
+        std::vector<VkVertexInputBindingDescription> zeroed = ls_input ? ls_vertex_bindings_ : vertex_bindings_;
+        if (dynamic_stride_) {
+            for (VkVertexInputBindingDescription& b : zeroed) b.stride = 0;
+        }
+        const auto& vbind = dynamic_stride_ ? zeroed : ls_input ? ls_vertex_bindings_ : vertex_bindings_;
         const auto& vattr = ls_input ? ls_vertex_attributes_ : vertex_attributes_;
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         vi.vertexBindingDescriptionCount = static_cast<std::uint32_t>(vbind.size());
@@ -986,6 +992,7 @@ public:
         std::vector<VkDynamicState> dyn = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
                                            VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
                                            VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+        if (dynamic_stride_) dyn.push_back(VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE);
         if (!is_null(json::member(m, "dynamic"), "depth_bounds")) {
             if (!dev_.depth_bounds) fail("the capture sets depth bounds, which this device lacks");
             dyn.push_back(VK_DYNAMIC_STATE_DEPTH_BOUNDS);
@@ -1382,12 +1389,22 @@ public:
             const std::uint32_t count = json::u32(draw, "vertex_count"), instances = json::u32(draw, "instance_count");
             const std::int32_t base_vertex = static_cast<std::int32_t>(integer(json::member(draw, "base_vertex"), "base_vertex"));
             const bool indexed = json::flag(draw, "indexed");
-            const std::vector<Buffer>& vbufs = ls_input_pipelines_.count(ro.pipeline) ? ls_vertex_buffers_ : vertex_buffers_;
+            const bool ls_bound = ls_input_pipelines_.count(ro.pipeline) != 0;
+            const std::vector<Buffer>& vbufs = ls_bound ? ls_vertex_buffers_ : vertex_buffers_;
             if (!vbufs.empty()) {
                 std::vector<VkBuffer> vbs;
                 for (const Buffer& b : vbufs) vbs.push_back(b.buffer);
                 const std::vector<VkDeviceSize> offsets(vbs.size(), 0);
-                vkCmdBindVertexBuffers(cmd, 0, static_cast<std::uint32_t>(vbs.size()), vbs.data(), offsets.data());
+                if (dynamic_stride_) {
+                    const auto& binds = ls_bound ? ls_vertex_bindings_ : vertex_bindings_;
+                    std::vector<VkDeviceSize> strides(vbs.size(), 0);
+                    for (const VkVertexInputBindingDescription& b : binds) {
+                        if (b.binding < strides.size()) strides[b.binding] = b.stride;
+                    }
+                    vkCmdBindVertexBuffers2(cmd, 0, static_cast<std::uint32_t>(vbs.size()), vbs.data(), offsets.data(), nullptr, strides.data());
+                } else {
+                    vkCmdBindVertexBuffers(cmd, 0, static_cast<std::uint32_t>(vbs.size()), vbs.data(), offsets.data());
+                }
             }
             if (indexed) {
                 const VkIndexType type = json::str(draw, "index_type") == "uint32" ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
@@ -1833,6 +1850,7 @@ private:
     }
     std::vector<Buffer> vertex_buffers_;  // a vertex-input draw's bindings, in binding order
     std::vector<VkVertexInputBindingDescription> vertex_bindings_;
+    const bool dynamic_stride_ = std::getenv("DRAWREPLAY_DYNAMIC_STRIDE") && std::getenv("DRAWREPLAY_DYNAMIC_STRIDE")[0] == '1';
     std::vector<VkVertexInputAttributeDescription> vertex_attributes_;
     // The LS's elements as vertex input (tessellation.ls_vertex_input), and the
     // pipelines built to take them (an --ls variant).
