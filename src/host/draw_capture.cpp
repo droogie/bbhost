@@ -468,11 +468,15 @@ bool vertex_input_json(CaptureSession& s, const CaptureVertexInput& vi, std::uin
 
 }  // namespace
 
-bool capture_wanted() {
+bool capture_wanted_locked() {
     const Config& c = config();
-    if (!c.enabled) return false;
+    return c.enabled && g_captured < c.count && g_rejected < kMaxRejections;
+}
+
+bool capture_wanted() {
+    if (!config().enabled) return false;
     std::lock_guard<GpuMutex> lock(g.mu);  // the counts are the capturing draws'
-    return g_captured < c.count && g_rejected < kMaxRejections;
+    return capture_wanted_locked();
 }
 
 bool capture_draw_configured() { return config().enabled; }

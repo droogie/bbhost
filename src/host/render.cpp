@@ -31664,7 +31664,7 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
         return 0;
     };
     if (!g.ok || !recorder_threaded() || g.profile || g.profile_passes || (g.has_checkpoints && !g.cmd_buffer_marker) || !set_cache_on() ||
-        capture_wanted() || g_trace || glitch_on() || g_render_cost_enabled || !g.recording || run_diagnostics_on())
+        capture_wanted_locked() || g_trace || glitch_on() || g_render_cost_enabled || !g.recording || run_diagnostics_on())
         return refuse(kRefuseState);
     // The paths a part's draw takes were checked for an integrated GPU's
     // configuration and a discrete one's: the lite shadow or the mirrors
@@ -32230,7 +32230,7 @@ const std::uint32_t* run_names_of(const RunTargets& m) {
 // host_gpu_run_commit's refusals): read under g.mu.
 bool list_config_ok_locked() {
     if (!g.ok || !recorder_threaded() || g.profile || g.profile_passes || (g.has_checkpoints && !g.cmd_buffer_marker) || !set_cache_on() || !cb_push_on() ||
-        capture_wanted() || g_trace || glitch_on() || g_render_cost_enabled || run_diagnostics_on())
+        capture_wanted_locked() || g_trace || glitch_on() || g_render_cost_enabled || run_diagnostics_on())
         return false;
     if (g.bindless || (gxvk::buffers_on() && !gxvk_buffers_bind_mode()) || (gxvk::arena_wanted() && !run_commit_with_arena()) || shadow_in_place_on()) return false;
     return true;

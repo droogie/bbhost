@@ -156,6 +156,9 @@ using CapturePtr = std::unique_ptr<CaptureSession, CaptureSessionDeleter>;
 // draws then take the LS pass, which a capture describes, instead of native
 // pipelines (render.cpp).
 bool capture_wanted();
+// The same, for a caller that holds g.mu (the run commit and the list mode ask under it: capture_wanted's own lock
+// there left the command processor waiting on itself with BBHOST_CAPTURE_DRAW set).
+bool capture_wanted_locked();
 // True when BBHOST_CAPTURE_DRAW selects this draw and captures remain.
 // `lean_ready`: the pipeline's no-fallback variant is built, so the draw will most likely bind it (the `*` mode needs it).
 // `indirect_va`: an indirect draw's arguments; one whose arguments count nothing now is not a candidate.
