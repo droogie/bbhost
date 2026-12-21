@@ -457,6 +457,11 @@ struct GfxPipeline {
     // a pipeline the driver refuses finds the hull's lift by (DXC's module
     // then, hlsl_stages_from_lifts); empty with the switch off.
     std::vector<std::uint32_t> tess_hull_spirv;
+    // A native hull pipeline's LS and hull stages as their modules' words and
+    // set 4's layout, hashed: what its pre-rasterization library is keyed by
+    // (TessLibraryStages::content) - the modules themselves are made by each
+    // build, so a library one build made is found by the next (a load's).
+    std::uint64_t tess_native_content = 0;
     // A geometry-shader pipeline (DrawState::gs, gs_draw): `vs` the GS's lift
     // as the geometry stage, this the ES's as the vertex stage, its params
     // and buffers in set 4 (tess_set_layout); built whole, never a library.
@@ -6157,6 +6162,15 @@ bool tess_native_async() {
     }();
     return on;
 }
+// A native hull pipeline linked from libraries (create_gfx_pipeline), where the
+// driver has them, with BBHOST_TESS_NATIVE_LINKED=1; built whole otherwise.
+bool tess_native_linked() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_TESS_NATIVE_LINKED");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
 // The LS passes' compute pipelines for the exit report: built from recipes at
 // the start (failed), taken by draws, built by the command processor.
 std::string ls_pass_report();
@@ -7696,6 +7710,8 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
             why = "hull module";
             return false;
         }
+        pl.tess_native_content = fnv1a(lifted.spirv.data(), lifted.spirv.size() * 4,
+                                       fnv1a(pl.tess_ls.meta().spirv.data(), pl.tess_ls.meta().spirv.size() * 4));
         if (hlsl_on()) pl.tess_hull_spirv = lifted.spirv;
         pl.tess_hs = ref;
         pl.tess_hs.spirv.clear();  // the bindings are what the draws read
@@ -7707,6 +7723,7 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
         why = "set 4's layout";
         return false;
     }
+    pl.tess_native_content = fnv1a(&pl.tess_set_layout, sizeof(pl.tess_set_layout), pl.tess_native_content);  // layouts are made once each
     return true;
 }
 
@@ -8782,6 +8799,9 @@ struct PreRasterStates {
 struct TessLibraryStages {
     VkShaderModule vertex = VK_NULL_HANDLE, control = VK_NULL_HANDLE;
     std::uint32_t control_points = 1;
+    // Nonzero: the two stages' content (GfxPipeline::tess_native_content), the
+    // key in place of their modules' handles.
+    std::uint64_t content = 0;
 };
 
 // `vertex_formats`: 48 specialization words for the vertex shader, for an
@@ -8815,7 +8835,11 @@ VkPipeline pre_raster_library(const ShaderStage& vs, const ShaderStage& gs, VkPo
     const std::uint32_t state[2] = {static_cast<std::uint32_t>(polygon_mode), depth_clamp ? 1u : 0u};
     key = fnv1a(state, sizeof(state), key);
     key = fnv1a(set_layouts, 2 * sizeof(VkDescriptorSetLayout), key);  // every library of a pipeline uses its full layout
-    if (tess) {
+    if (tess && tess->content) {
+        // A native hull pipeline's: by what its stages are, and its layout's set 4.
+        const std::uint64_t t[2] = {tess->content, tess->control_points};
+        key = fnv1a(t, sizeof(t), key ^ 0x7e56000000000000ull);
+    } else if (tess) {
         // The generated modules are made once each and never destroyed
         // (tess_tcs_module, tess_passthrough_module, the stage cache's LS), so
         // their handles name them for this process's library map.
@@ -9001,6 +9025,7 @@ VkPipeline fragment_library(const gcn::TranslateResult& meta, VkShaderModule mod
                             const std::uint32_t* w3 = nullptr, bool keep = true) {
     std::uint64_t fs_key = fnv1a(meta.spirv.data(), meta.spirv.size() * 4, module ? 1 : 2);
     fs_key = fnv1a(&ps_set, sizeof(ps_set), fs_key);
+    fs_key = fnv1a(&layout, sizeof(layout), fs_key);  // a native hull pipeline's has set 4 (layouts are made once each)
     if (w3) fs_key = fnv1a(w3, 32 * sizeof(std::uint32_t), fs_key ^ 0x3bec000000000000ull);
     return pipeline_library(kLibFragment, fs_key, "fragment shader", meta.spirv.size(), [&] {
         VkPipelineShaderStageCreateInfo si{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
@@ -9459,7 +9484,7 @@ VkPipeline relink_build(Precompiler& w, const PrecompileJob& job) {
     // graphics shader modules are never destroyed.
     const GfxPipeline& pl = *job.relink;
     const RunOnlyCache run_only(pl.hlsl_salted);
-    if (job.specialize_formats || job.w3_mask[0]) {
+    if ((job.specialize_formats || job.w3_mask[0]) && !pl.tess_hw) {
         std::uint32_t words[48] = {};
         if (job.specialize_formats) std::copy(job.vertex_formats, job.vertex_formats + 16, words);
         std::copy(job.w3[0], job.w3[0] + 16, words + 16);
@@ -11579,9 +11604,10 @@ bool link_gfx_pipeline(GfxPipeline& pl, const GfxFixedState& f, const VertexInpu
 
     TessLibraryStages tess;
     if (pl.tess_hw) {
-        tess.vertex = pl.tess_attrs ? pl.tess_ls.module : pl.tess_vs;
+        tess.vertex = pl.tess_attrs || pl.tess_native ? pl.tess_ls.module : pl.tess_vs;
         tess.control = pl.tess_tcs;
         tess.control_points = pl.tess_control_points;
+        tess.content = pl.tess_native ? pl.tess_native_content : 0;
     }
     const VkPipeline pr = pre_raster_library(pl.vs, pl.gs, f.polygon_mode, f.depth_clamp, pl.layout, pl.set_layouts, pl.tess_hw ? &tess : nullptr,
                                              nullptr, true, f.rasterizer_discard, f.gl_clip_space);
@@ -11821,10 +11847,13 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     collect_stages();
     // Pixel shaders at wave32: built whole, the fragment stage is given its
     // subgroup size here (linked, in its library: fragment_library).
-    // A pipeline with set 4 (a native hull pipeline, a particle LS's constant
-    // buffers) is built whole: its layout has a set past the shared ones,
-    // which the fragment library a pixel shader shares does not.
-    const bool linked = use_pipeline_library() && pl.layout && !pl.tess_set_layout && !pl.gs_native;
+    // A pipeline with set 4 (a particle LS's constant buffers) is built whole:
+    // its layout has a set past the shared ones, which the fragment library a
+    // pixel shader shares does not. A native hull pipeline links from
+    // libraries of its own layout (its pixel shader's fragment library made
+    // for it): built while its place loads, they leave the draw only the link
+    // (BBHOST_TESS_NATIVE_LINKED=1; whole otherwise).
+    const bool linked = use_pipeline_library() && pl.layout && (!pl.tess_set_layout || (pl.tess_native && tess_native_linked())) && !pl.gs_native;
     const char* const owner = t_library_owner;
     t_library_owner = pl.name.c_str();
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo ps_wave{};
