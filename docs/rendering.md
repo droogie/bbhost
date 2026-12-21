@@ -275,7 +275,9 @@ own hull draws (the Forbidden Woods' meshes, every hull in the bundles), whose
 local, hull and domain shaders become one native pipeline - the LDS they pass
 patches through turned into stage inputs and outputs, the game's patch list
 drawn as it is, with no compute pass in front. `BBHOST_LIFT_TESS=0` keeps every
-tessellation stage translated.
+tessellation stage translated. While a worker builds a game hull draw's native
+pipeline (`BBHOST_TESS_NATIVE_ASYNC=1`), its draws go through the LS pass
+instead, which leaves the Moonside Lake's water undrawn - a known gap.
 
 The GPU particles - the effects' standard particles, their sparks and the
 wandering visions - draw a point a particle through an export shader, a
