@@ -28310,8 +28310,8 @@ static bool draw_impl(const GpuDraw& d) {
     // before this draw's sets exist, so memory and images hold its inputs.
     const GfxPipeline* const capture_lean = lean_of(pl);
     // (test) BBHOST_CAPTURE_PAST_RANGE=1: a matching draw is a candidate only after one of its pipeline's draws read
-    // constant dwords past a V#'s range (armed below): a candidate settles the GPU, which every draw of a hot pipeline
-    // must not.
+    // constant dwords past a V#'s range (armed below), and each of its draws is one until such a draw is captured: a
+    // candidate settles the GPU, which every draw of a hot pipeline must not.
     static const bool capture_past_range = [] {
         const char* e = std::getenv("BBHOST_CAPTURE_PAST_RANGE");
         return e && e[0] == '1';
@@ -28325,7 +28325,6 @@ static bool draw_impl(const GpuDraw& d) {
     const bool capture = (!capture_past_range || capture_armed.load(std::memory_order_relaxed)) &&
                          capture_candidate(pl.name, d.index_count, hle_video_flip_count(), capture_lean && !capture_lean->failed, d.indirect_va,
                                            capture_variant);
-    if (capture && capture_past_range) capture_armed.store(false, std::memory_order_relaxed);
     if (capture) capture_settle_locked();
     // Lavapipe only (host/lvp_split.h): after a depth-only pipeline, a draw
     // whose colour slots differ where lavapipe would draw them all with slot
@@ -30083,6 +30082,7 @@ static bool draw_impl(const GpuDraw& d) {
         }
     }
     const bool capture_this = capture && (!capture_past_range || past);
+    if (capture_this && capture_past_range) capture_armed.store(false, std::memory_order_relaxed);
     if (capture_this) {
         CaptureDraw cd;
         cd.pipeline = pl.name;
