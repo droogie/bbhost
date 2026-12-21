@@ -1,16 +1,55 @@
 #include "host/trophy_card.h"
 
 #include "core/trophies.h"
+#include "core/trophy_art.h"
 #include "host/launcher_ui.h"
 
 #include "imgui.h"
+#include "imgui_internal.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
+#include <memory>
 #include <vector>
 
 namespace ui = launcher_ui;
+
+namespace {
+
+// The pictures as a texture of the current ImGui context - the setup window's
+// or the in-game menu's, one after the other in a run that has both - made
+// again when another game folder's are read. Null while there are none.
+ImTextureData* art_texture(const std::shared_ptr<const trophy_art::Atlas>& art) {
+    static ImTextureData* tex = nullptr;
+    static std::shared_ptr<const trophy_art::Atlas> in_tex;
+    if (!art) return nullptr;
+    const bool changed = in_tex != art;
+    if (!tex) {
+        tex = IM_NEW(ImTextureData)();
+        tex->Create(ImTextureFormat_RGBA32, art->width, art->height);
+        tex->UseColors = true;
+    }
+    if (changed) {
+        std::memcpy(tex->GetPixels(), art->rgba.data(), art->rgba.size());
+        in_tex = art;
+    }
+    if (!ImGui::GetCurrentContext()->UserTextures.contains(tex)) {
+        tex->RefCount = 0;
+        tex->SetStatus(ImTextureStatus_WantCreate);
+        ImGui::RegisterUserTexture(tex);
+    } else if (changed && tex->Status == ImTextureStatus_OK) {
+        const ImTextureRect all{0, 0, static_cast<unsigned short>(tex->Width), static_cast<unsigned short>(tex->Height)};
+        tex->UpdateRect = all;
+        tex->Updates.resize(0);
+        tex->Updates.push_back(all);
+        tex->SetStatus(ImTextureStatus_WantUpdates);
+    }
+    return tex;
+}
+
+}  // namespace
 
 void trophy_card_draw(float w, bool in_game, bool shot) {
     const float scale = ui::scale();
@@ -45,17 +84,31 @@ void trophy_card_draw(float w, bool in_game, bool shot) {
     if (!in_game) ui::disclosure("Every trophy", &open);
     if (open || in_game) {
         const std::vector<TrophyState> all = trophy_states();
+        const std::shared_ptr<const trophy_art::Atlas> art = trophy_art::atlas();
+        ImTextureData* const pictures = art_texture(art);
         if (in_game) ImGui::Dummy(ImVec2(0, 4 * scale));
         else ImGui::BeginChild("##trophy_list", ImVec2(0, std::min(320.0f * scale, ImGui::GetTextLineHeightWithSpacing() * 2.2f * all.size())), false);
         for (const TrophyState& t : all) {
             const int g = static_cast<int>(t.def->grade);
             const ImVec2 at = ImGui::GetCursorScreenPos();
             const float r = 5.5f * scale, lh = ImGui::GetTextLineHeight();
-            const ImVec2 c0(at.x + r + 2 * scale, at.y + lh * 0.55f);
             ImDrawList* dl = ImGui::GetWindowDrawList();
             const ImU32 col = t.unlocked ? kGradeCol[g] : ui::alpha(kGradeCol[g], 70);
-            dl->AddQuadFilled(ImVec2(c0.x, c0.y - r), ImVec2(c0.x + r * 0.75f, c0.y), ImVec2(c0.x, c0.y + r), ImVec2(c0.x - r * 0.75f, c0.y), col);
-            ImGui::Dummy(ImVec2(2 * r + 6 * scale, lh));
+            // The game's picture framed in the grade's colour, dim while it is
+            // locked; without one, the grade's gem.
+            const trophy_art::Atlas::Cell* pic = pictures ? art->find(t.def->id) : nullptr;
+            const float side = 2 * lh + ImGui::GetStyle().ItemSpacing.y;  // the name's line and the description's
+            const float mark = pic ? side + 4 * scale : 2 * r + 6 * scale;
+            if (pic) {
+                const ImVec2 to(at.x + side, at.y + side);
+                dl->AddImage(pictures->GetTexRef(), at, to, ImVec2(pic->u0, pic->v0), ImVec2(pic->u1, pic->v1),
+                             ui::alpha(IM_COL32_WHITE, t.unlocked ? 255 : 80));
+                dl->AddRect(at, to, col, 0.0f, 0, std::max(1.0f, 1.5f * scale));
+            } else {
+                const ImVec2 c0(at.x + r + 2 * scale, at.y + lh * 0.55f);
+                dl->AddQuadFilled(ImVec2(c0.x, c0.y - r), ImVec2(c0.x + r * 0.75f, c0.y), ImVec2(c0.x, c0.y + r), ImVec2(c0.x - r * 0.75f, c0.y), col);
+            }
+            ImGui::Dummy(ImVec2(mark, lh));
             ImGui::SameLine();
             ImGui::PushStyleColor(ImGuiCol_Text, t.unlocked ? ui::kText : ui::kTextFaint);
             ImGui::TextUnformatted(t.def->name);
@@ -75,13 +128,14 @@ void trophy_card_draw(float w, bool in_game, bool shot) {
                 ImGui::TextUnformatted(date);
                 ImGui::PopStyleColor();
             }
-            ImGui::Indent(2 * r + 6 * scale + ImGui::GetStyle().ItemSpacing.x);
+            ImGui::Indent(mark + ImGui::GetStyle().ItemSpacing.x);
             ImGui::PushStyleColor(ImGuiCol_Text, ui::kTextDim);
             ImGui::PushTextWrapPos(0.0f);
             ImGui::TextUnformatted(t.def->description);
             ImGui::PopTextWrapPos();
             ImGui::PopStyleColor();
-            ImGui::Unindent(2 * r + 6 * scale + ImGui::GetStyle().ItemSpacing.x);
+            ImGui::Unindent(mark + ImGui::GetStyle().ItemSpacing.x);
+            if (pic) ImGui::Dummy(ImVec2(0, 3 * scale));  // the pictures apart
         }
         if (!in_game) ImGui::EndChild();
     }

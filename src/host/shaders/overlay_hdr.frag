@@ -30,8 +30,10 @@ vec3 PqEncode(vec3 y) {
 }
 
 void main() {
-    float a = v_colour.a * texture(atlas, v_uv).r;
-    vec3 linear = pow(clamp(v_colour.rgb, 0.0, 1.0), vec3(2.2));
+    // The font atlas reads as white with its coverage as alpha; a picture has its own colours.
+    vec4 colour = v_colour * texture(atlas, v_uv);
+    float a = colour.a;
+    vec3 linear = pow(clamp(colour.rgb, 0.0, 1.0), vec3(2.2));
     if (pc.scrgb != 0u) {
         out_colour = vec4(linear * pc.white / 80.0, a);
     } else {

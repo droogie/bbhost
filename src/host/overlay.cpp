@@ -34,6 +34,10 @@ std::mutex g_mu;
 std::vector<Vertex> g_verts;  // being built by the pump (under g_mu)
 std::vector<Vertex> g_shown;  // what presents draw (under g_mu)
 std::atomic<std::size_t> g_shown_count{0};
+// Where in each list a picture's quad starts (six vertices): those are drawn
+// with the picture's descriptor, the rest with the font atlas's.
+std::vector<std::uint32_t> g_verts_pictures, g_shown_pictures;  // under g_mu
+constexpr std::uint32_t kQuad = 6;
 // The presenter's own geometry (host_overlay_set_late): built at each present,
 // after the frame was taken, into a list of its own - the primitives write
 // there, unlocked, while t_late is set on that thread.
@@ -54,6 +58,22 @@ VkSampler g_sampler = VK_NULL_HANDLE;
 VkDescriptorSetLayout g_dsl = VK_NULL_HANDLE;
 VkDescriptorPool g_dpool = VK_NULL_HANDLE;
 VkDescriptorSet g_dset = VK_NULL_HANDLE;
+// The picture (host_overlay_set_picture). Its pixels are kept: a pipeline made
+// again for another swapchain format uploads them again.
+struct Picture {
+    int width = 0, height = 0;
+    std::vector<std::uint8_t> rgba;
+};
+Picture g_picture;                         // under g_mu
+bool g_picture_new = false;                // under g_mu: to upload
+std::atomic<bool> g_picture_ready{false};  // on the GPU: it can be drawn
+VkImage g_picture_image = VK_NULL_HANDLE;
+VkDeviceMemory g_picture_mem = VK_NULL_HANDLE;
+VkImageView g_picture_view = VK_NULL_HANDLE;
+VkDescriptorSet g_picture_dset = VK_NULL_HANDLE;
+VkBuffer g_picture_staging = VK_NULL_HANDLE;  // until the present after the upload's
+VkDeviceMemory g_picture_staging_mem = VK_NULL_HANDLE;
+VkPhysicalDevice g_phys = VK_NULL_HANDLE;
 VkDeviceMemory g_vbo_mem = VK_NULL_HANDLE;
 void* g_vbo_map = nullptr;
 VkDeviceSize g_vbo_bytes = 0;
@@ -103,11 +123,13 @@ VkShaderModule make_module(VkDevice device, const std::uint32_t* words, std::siz
 void host_overlay_reset() {
     std::lock_guard<std::mutex> lk(g_mu);
     g_verts.clear();
+    g_verts_pictures.clear();
 }
 
 void host_overlay_commit() {
     std::lock_guard<std::mutex> lk(g_mu);
     g_shown.swap(g_verts);
+    g_shown_pictures.swap(g_verts_pictures);
     g_shown_count.store(g_shown.size(), std::memory_order_release);
 }
 
@@ -131,6 +153,27 @@ void host_overlay_rect(float x, float y, float w, float h, std::uint32_t rgba) {
     push(x + w, y, rgba);
     push(x + w, y + h, rgba);
     push(x, y + h, rgba);
+}
+
+void host_overlay_set_picture(int width, int height, std::vector<std::uint8_t> rgba) {
+    if (width <= 0 || height <= 0 || rgba.size() != static_cast<std::size_t>(width) * height * 4) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_picture = Picture{width, height, std::move(rgba)};
+    g_picture_new = true;
+}
+
+bool host_overlay_picture(float x, float y, float w, float h, float u0, float v0, float u1, float v1, std::uint32_t rgba) {
+    // The pump's list alone: the late one is drawn whole with the font atlas.
+    if (t_late || !g_picture_ready.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_verts_pictures.push_back(static_cast<std::uint32_t>(g_verts.size()));
+    push(x, y, rgba, u0, v0);
+    push(x + w, y, rgba, u1, v0);
+    push(x, y + h, rgba, u0, v1);
+    push(x + w, y, rgba, u1, v0);
+    push(x + w, y + h, rgba, u1, v1);
+    push(x, y + h, rgba, u0, v1);
+    return true;
 }
 
 void host_overlay_cursor(float x, float y) {
@@ -237,6 +280,9 @@ bool upload_atlas(VkDevice device, VkPhysicalDevice phys, VkQueue queue, std::ui
     ivci.image = g_atlas;
     ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
     ivci.format = VK_FORMAT_R8_UNORM;
+    // White with the coverage as its alpha, so the one shader draws the font
+    // atlas and the picture alike.
+    ivci.components = {VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R};
     ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     if (vkCreateImageView(device, &ivci, nullptr, &g_atlas_view) != VK_SUCCESS) return false;
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -244,9 +290,9 @@ bool upload_atlas(VkDevice device, VkPhysicalDevice phys, VkQueue queue, std::ui
     sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (vkCreateSampler(device, &sci, nullptr, &g_sampler) != VK_SUCCESS) return false;
 
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};  // the atlas, the picture
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpci.maxSets = 1;
+    dpci.maxSets = 2;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &ps;
     if (vkCreateDescriptorPool(device, &dpci, nullptr, &g_dpool) != VK_SUCCESS) return false;
@@ -263,6 +309,122 @@ bool upload_atlas(VkDevice device, VkPhysicalDevice phys, VkQueue queue, std::ui
     w.pImageInfo = &dii;
     vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
     return true;
+}
+
+namespace {
+
+void free_picture_staging(VkDevice device) {
+    if (g_picture_staging) vkDestroyBuffer(device, g_picture_staging, nullptr);
+    if (g_picture_staging_mem) vkFreeMemory(device, g_picture_staging_mem, nullptr);
+    g_picture_staging = VK_NULL_HANDLE;
+    g_picture_staging_mem = VK_NULL_HANDLE;
+}
+
+void free_picture(VkDevice device) {
+    g_picture_ready.store(false, std::memory_order_release);
+    free_picture_staging(device);
+    if (g_picture_view) vkDestroyImageView(device, g_picture_view, nullptr);
+    if (g_picture_image) vkDestroyImage(device, g_picture_image, nullptr);
+    if (g_picture_mem) vkFreeMemory(device, g_picture_mem, nullptr);
+    g_picture_view = VK_NULL_HANDLE;
+    g_picture_image = VK_NULL_HANDLE;
+    g_picture_mem = VK_NULL_HANDLE;
+}
+
+// The picture's image, staging buffer and descriptor, and the copy recorded
+// into `cmd`; false when something could not be made (the caller frees it).
+bool record_picture(VkCommandBuffer cmd, const Picture& p) {
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {static_cast<std::uint32_t>(p.width), static_cast<std::uint32_t>(p.height), 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(g_device, &ici, nullptr, &g_picture_image) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(g_device, g_picture_image, &req);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = memory_type(g_phys, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g_device, &mai, nullptr, &g_picture_mem) != VK_SUCCESS) return false;
+    if (vkBindImageMemory(g_device, g_picture_image, g_picture_mem, 0) != VK_SUCCESS) return false;
+
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = p.rgba.size();
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (vkCreateBuffer(g_device, &bci, nullptr, &g_picture_staging) != VK_SUCCESS) return false;
+    vkGetBufferMemoryRequirements(g_device, g_picture_staging, &req);
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex =
+        memory_type(g_phys, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g_device, &mai, nullptr, &g_picture_staging_mem) != VK_SUCCESS) return false;
+    if (vkBindBufferMemory(g_device, g_picture_staging, g_picture_staging_mem, 0) != VK_SUCCESS) return false;
+    void* map = nullptr;
+    if (vkMapMemory(g_device, g_picture_staging_mem, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS) return false;
+    std::memcpy(map, p.rgba.data(), p.rgba.size());
+    vkUnmapMemory(g_device, g_picture_staging_mem);
+
+    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    ivci.image = g_picture_image;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = ici.format;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(g_device, &ivci, nullptr, &g_picture_view) != VK_SUCCESS) return false;
+    if (!g_picture_dset) {
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dsai.descriptorPool = g_dpool;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &g_dsl;
+        if (vkAllocateDescriptorSets(g_device, &dsai, &g_picture_dset) != VK_SUCCESS) return false;
+    }
+    VkDescriptorImageInfo dii{g_sampler, g_picture_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = g_picture_dset;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &dii;
+    vkUpdateDescriptorSets(g_device, 1, &w, 0, nullptr);
+
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = g_picture_image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = ici.extent;
+    vkCmdCopyBufferToImage(cmd, g_picture_staging, g_picture_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    return true;
+}
+
+}  // namespace
+
+void host_overlay_prepare(VkCommandBuffer cmd) {
+    // The presenter's fence says the GPU is done with the last present, so with
+    // the upload it carried and with the picture this one replaces.
+    if (g_picture_staging) free_picture_staging(g_device);
+    if (!g_pipeline || !g_dset) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_picture_new) return;
+    g_picture_new = false;
+    free_picture(g_device);
+    if (record_picture(cmd, g_picture)) {
+        g_picture_ready.store(true, std::memory_order_release);
+    } else {
+        free_picture(g_device);
+    }
 }
 
 float host_overlay_text_width(float scale, const char* text) {
@@ -306,6 +468,7 @@ bool host_overlay_init(VkDevice device, VkPhysicalDevice phys, VkFormat colour_f
     if (g_pipeline != VK_NULL_HANDLE && g_format == colour_format && g_device == device && g_hdr == hdr) return true;
     host_overlay_shutdown(g_device ? g_device : device);
     g_device = device;
+    g_phys = phys;
     g_format = colour_format;
     g_hdr = hdr;
 
@@ -429,6 +592,12 @@ void host_overlay_shutdown(VkDevice device) {
     if (g_vbo_map) vkUnmapMemory(device, g_vbo_mem);
     if (g_vbo) vkDestroyBuffer(device, g_vbo, nullptr);
     if (g_vbo_mem) vkFreeMemory(device, g_vbo_mem, nullptr);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        free_picture(device);
+        g_picture_new = !g_picture.rgba.empty();
+    }
+    g_picture_dset = VK_NULL_HANDLE;  // the pool's
     if (g_dpool) vkDestroyDescriptorPool(device, g_dpool, nullptr);
     if (g_dsl) vkDestroyDescriptorSetLayout(device, g_dsl, nullptr);
     if (g_sampler) vkDestroySampler(device, g_sampler, nullptr);
@@ -467,6 +636,7 @@ std::uint32_t host_overlay_record(VkCommandBuffer cmd, VkRect2D area, float disp
         t_late = nullptr;
     }
     std::uint32_t count = 0;
+    static std::vector<std::uint32_t> pictures;
     {
         // Straight into the vertex buffer: the presenter's fence says the GPU
         // is done with what the last frame drew from it.
@@ -475,6 +645,7 @@ std::uint32_t host_overlay_record(VkCommandBuffer cmd, VkRect2D area, float disp
         if ((g_shown.empty() && late_verts.empty()) || bytes > g_vbo_bytes) return 0;
         std::memcpy(g_vbo_map, g_shown.data(), bytes);
         count = static_cast<std::uint32_t>(g_shown.size());
+        pictures = g_shown_pictures;
     }
     // The late list over the pump's (what does not fit is left off).
     const std::size_t room = static_cast<std::size_t>(g_vbo_bytes / sizeof(Vertex)) - count;
@@ -483,7 +654,6 @@ std::uint32_t host_overlay_record(VkCommandBuffer cmd, VkRect2D area, float disp
     count += static_cast<std::uint32_t>(extra);
     if (!count) return 0;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 1, &g_dset, 0, nullptr);
     VkViewport vp{static_cast<float>(area.offset.x), static_cast<float>(area.offset.y), static_cast<float>(area.extent.width),
                   static_cast<float>(area.extent.height), 0.0f, 1.0f};
     VkRect2D sc = area;
@@ -500,7 +670,20 @@ std::uint32_t host_overlay_record(VkCommandBuffer cmd, VkRect2D area, float disp
     }
     const VkDeviceSize off = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &g_vbo, &off);
-    vkCmdDraw(cmd, count, 1, 0, 0);
+    // In the order they were built: what lies between two pictures, then the
+    // picture, each with its own descriptor.
+    const auto draw = [&](VkDescriptorSet set, std::uint32_t first, std::uint32_t end) {
+        if (first >= end) return;
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 1, &set, 0, nullptr);
+        vkCmdDraw(cmd, end - first, 1, first, 0);
+    };
+    std::uint32_t at = 0;
+    for (const std::uint32_t p : pictures) {
+        draw(g_dset, at, p);
+        if (g_picture_ready.load(std::memory_order_acquire)) draw(g_picture_dset, p, p + kQuad);
+        at = p + kQuad;
+    }
+    draw(g_dset, at, count);
     return count;
 }
 

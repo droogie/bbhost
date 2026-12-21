@@ -7,6 +7,7 @@
 #include "core/mods.h"
 #include "core/sha256.h"
 #include "core/trophies.h"
+#include "core/trophy_art.h"
 #include "engine/addr.h"
 #include "engine/patch_manifest.h"
 #include "host/controls_page.h"
@@ -1965,6 +1966,16 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             }
         } else if (page == kPageTrophies) {
             trophies_set_data_dir(cfg.data.empty() ? config_default_data_dir() : cfg.data);
+            // The pictures from the game folder picked on the Game page, its update's pack first.
+            static std::string art_app0;
+            if (art_app0 != app0) {
+                art_app0 = app0;
+                const GameFolders game = config_game_folders(app0);
+                std::vector<std::string> packs;
+                for (const std::string& dir : {game.update, game.base})
+                    if (!dir.empty()) packs.push_back(dir + "/sce_sys/trophy/trophy00.trp");
+                trophy_art::set_source(packs);
+            }
             trophy_card_draw(ImGui::GetContentRegionAvail().x, false, g_trophy_shot);
         } else if (page == kPageGraphics) {
             // F10's PC Settings page in the game, card for card (host/options.h):

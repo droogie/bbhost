@@ -177,6 +177,10 @@ moved through with the mouse, the arrow keys or a controller (the d-pad and A,
 L1 and R1 for the pages, B, Escape or F9 to close). F10 turns the FPS counter
 on and off. (Until 2026-12-18 F9 opened the menu at its Patches page and F10
 opened it where it was last.)
+A trophy that unlocks shows a card at the top right with the game's own picture
+of it, read from the dump's `sce_sys/trophy/trophy00.trp`, and so do the
+trophies' lists in the setup window and the F9 menu. Without that file, or with
+`BBHOST_TROPHY_ART=0`, the grade's gem stands in for the picture.
 In the menu's Patches page most patches turn on or off at once; the rest (render
 targets sized as the game starts, code bbhost itself rewrites) at the next
 start, and the page says which.
