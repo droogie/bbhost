@@ -11350,6 +11350,14 @@ using namespace gpu;
 
 void host_gpu_gx_buffer_made(std::uint64_t memory, std::uint64_t bytes, std::uint8_t usage, std::uint8_t bind, std::uint64_t gen) {
     twins_buffer_made(memory, bytes, usage, bind, gen);
+    // BBHOST_VERTEX_RECORDED=compare: a buffer made over memory an earlier one's copy-backs were modelled in starts from
+    // its own bytes (its initial data, written now), not that buffer's last copy-back's. (The earlier buffer's draws
+    // have all been recorded by now: GX gives its memory back only once the GPU has run them.)
+    if (gpu::vertex_recorded_compare() && memory && bytes) {
+        std::lock_guard<GpuMutex> lock(g.mu);
+        gpu::copyback_model_forget_locked(memory, bytes);
+        gpu::recorded_compare_event_locked(memory, bytes);
+    }
 }
 
 void host_gpu_gx_buffer_mapped_own(std::uint64_t memory, std::uint64_t, std::uint64_t gen) { twins_buffer_mapped_own(memory, gen); }

@@ -19666,12 +19666,22 @@ std::vector<RecCmpEvent> g_rcmp_events;  // under g.mu: those of them a later co
 void recorded_compare_log_locked(const char* what, int cls, bool index, std::uint64_t va, std::uint64_t bytes, const std::uint8_t* a,
                                  const std::uint8_t* b, int served) {
     if (g_rcmp_logged++ >= 12) return;
-    std::uint64_t at = 0;
+    std::uint64_t at = 0, differ = 0;
     while (a && b && at < bytes && a[at] == b[at]) ++at;
-    host_log("vertex data as recorded: compare: %s %s %s at 0x%llx, %llu bytes (the old path's: %s), first differing byte +%llu%s%s", what,
-             cls == vtx_recorded::kClassHeap ? "an upload-heap" : "a dynamic buffer's", index ? "index range" : "vertex record",
+    for (std::uint64_t k = at; a && b && k < bytes; ++k) differ += a[k] != b[k];
+    // What stood over the range then: the copy-backs' model, a copy version, GPU writes still to land, the mirrors' page class.
+    std::vector<std::uint8_t> probe(bytes, 0);
+    bool unmodelled = false;
+    const bool modelled = cls == vtx_recorded::kClassDynamic && copyback_model_locked(va, bytes, probe.data(), &unmodelled);
+    host_log("vertex data as recorded: compare: %s %s %s at 0x%llx, %llu bytes (the old path's: %s), first differing byte +%llu, %llu differ; "
+             "the model covers it %d (a copy-back left to the GPU over it %d), a copy version over it %d, GPU writes over it need %llu "
+             "(%llu run), the mirrors' page class %d%s%s",
+             what, cls == vtx_recorded::kClassHeap ? "an upload-heap" : "a dynamic buffer's", index ? "index range" : "vertex record",
              static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes), vertex_served_name(served),
-             static_cast<unsigned long long>(at), t_draw_pipeline ? "; pipeline " : "", t_draw_pipeline ? t_draw_pipeline : "");
+             static_cast<unsigned long long>(at), static_cast<unsigned long long>(differ), modelled ? 1 : 0, unmodelled ? 1 : 0,
+             copy_versions_overlap_locked(va, va + bytes) ? 1 : 0, static_cast<unsigned long long>(gpu_writes_need_locked(va, bytes)),
+             static_cast<unsigned long long>(g.completed_submits), shadow_place_class_locked(va, bytes), t_draw_pipeline ? "; pipeline " : "",
+             t_draw_pipeline ? t_draw_pipeline : "");
 }
 // The compares whose submission has run, against guest memory now.
 void recorded_compare_retire_locked() {
