@@ -583,7 +583,7 @@ void start_submit_thread() {
 
 // What a direct-memory import's buffer is used for: bindings, copies, and
 // device addresses for the page tables.
-constexpr VkBufferUsageFlags kImportUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+constexpr VkBufferUsageFlags kImportUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                                             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
@@ -2636,7 +2636,7 @@ const Chunk* import_anon(std::uint64_t va, std::uint64_t len) {
     // Transfer-destination usage too, as a direct-memory import's (kImportUsage): locate() hands this buffer out for any
     // range in the mapping, so a fill or a copy whose destination lies there (a label, a WRITE_DATA, a DMA, a GDS
     // counter's start) is recorded into it - legal only with the usage.
-    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                 VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     if (vkCreateBuffer(g.device, &bci, nullptr, &c.buffer) != VK_SUCCESS) return nullptr;
@@ -3011,7 +3011,7 @@ bool create_dummy_resources() {
     // does not read it then, but every declared binding needs a buffer.
     VkBufferCreateInfo sbi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     sbi.size = 64;
-    sbi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    sbi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
     if (vkCreateBuffer(g.device, &sbi, nullptr, &g.dummy_ssbo) != VK_SUCCESS) return false;
     vkGetBufferMemoryRequirements(g.device, g.dummy_ssbo, &req);
     mai.allocationSize = req.size;
@@ -3126,7 +3126,7 @@ bool create_dev_buffer(DevBuffer& b, std::uint64_t size, bool host_visible, bool
     // (VUID-vkCmdBindVertexBuffers-pBuffers-00627, seen on lavapipe with
     // window imports); indirect usage for a GX buffer's device-local twin
     // that holds a dispatch's or a draw's arguments.
-    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     if (vkCreateBuffer(g.device, &bci, nullptr, &b.buffer) != VK_SUCCESS) return false;
@@ -3185,7 +3185,7 @@ bool create_buffer_in_type(DevBuffer& b, std::uint64_t size, std::uint32_t type)
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = size;
-    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                 VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     if (vkCreateBuffer(g.device, &bci, nullptr, &b.buffer) != VK_SUCCESS) return false;
@@ -3358,7 +3358,7 @@ bool create_upload_buffer(DevBuffer& b, std::uint64_t size, const char* what, Vk
     if (rings_in_vram()) {
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bci.size = size;
-        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | usage;
         if (vkCreateBuffer(g.device, &bci, nullptr, &b.buffer) == VK_SUCCESS) {
             VkMemoryRequirements req{};
@@ -5377,6 +5377,9 @@ bool init_locked() {
     g.max_lod_bias = props.limits.maxSamplerLodBias;
     g.ssbo_align = props.limits.minStorageBufferOffsetAlignment ? props.limits.minStorageBufferOffsetAlignment : 1;
     g.ssbo_max_range = props.limits.maxStorageBufferRange;
+    g.ubo_align = props.limits.minUniformBufferOffsetAlignment ? props.limits.minUniformBufferOffsetAlignment : 1;
+    g.ubo_max_range = props.limits.maxUniformBufferRange;
+    g.ubo_per_stage = props.limits.maxPerStageDescriptorUniformBuffers;
     // BBHOST_CB_SSBO=0: constant buffers stay on the page-table path. =1: they
     // are bound, but every shader keeps the page-table fallback (no lean
     // variant for draws whose buffers all bind).
@@ -6281,19 +6284,47 @@ bool init_locked() {
         return false;
     }
     if (cb_push_on()) {
-        std::vector<VkDescriptorSetLayoutBinding> cbs;
-        for (std::uint32_t k = 0; k < 2 * gcn::kMaxBuffers; ++k) {
-            cbs.push_back({gcn::kBindingStorageBuffer0 + k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr});
-        }
-        VkDescriptorSetLayoutCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        pci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-        pci.bindingCount = static_cast<std::uint32_t>(cbs.size());
-        pci.pBindings = cbs.data();
-        if (vkCreateDescriptorSetLayout(g.device, &pci, nullptr, &g.cb_push_layout) != VK_SUCCESS) {
+        // BBHOST_CB_UNIFORM=0: every constant buffer a storage buffer. Otherwise a
+        // vertex or pixel stage's lift declares those read only at constant offsets
+        // as uniform buffers, and a pipeline whose stages are such lifts pushes its
+        // buffers into the uniform layout (gcn::cb_uniform_layout_binding: its 32
+        // bindings, uniform at gcn::cb_uniform_layout_slot); every other pipeline,
+        // a translation's, and the dispatches keep the storage layout (112-143, all
+        // storage, each buffer at its own binding).
+        static const bool cb_uniform_env = [] {
+            const char* e = std::getenv("BBHOST_CB_UNIFORM");
+            return !(e && e[0] == '0');
+        }();
+        const std::uint32_t fit = std::min<std::uint32_t>(g.ubo_max_range / 4, gcn::kCbUniformDwords);
+        g.cb_uniform_dwords = cb_uniform_env && g.ubo_per_stage >= 2 + gcn::kCbUniformSlotsPs && fit >= 1024 ? fit : 0;
+        const auto make_push = [&](bool uniform, VkDescriptorSetLayout& out) {
+            std::vector<VkDescriptorSetLayoutBinding> cbs;
+            for (std::uint32_t k = 0; k < 2 * gcn::kMaxBuffers; ++k) {
+                const std::uint32_t binding = uniform ? gcn::cb_uniform_layout_binding(k) : gcn::kBindingStorageBuffer0 + k;
+                const bool u = uniform && gcn::cb_uniform_layout_slot(binding);
+                cbs.push_back({binding, u ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr});
+            }
+            VkDescriptorSetLayoutCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            pci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+            pci.bindingCount = static_cast<std::uint32_t>(cbs.size());
+            pci.pBindings = cbs.data();
+            return vkCreateDescriptorSetLayout(g.device, &pci, nullptr, &out) == VK_SUCCESS;
+        };
+        if (!make_push(false, g.cb_push_layout) || (g.cb_uniform_dwords && !make_push(true, g.cb_push_uniform_layout))) {
             host_log("gpu: constant-buffer push descriptor layout failed");
             return false;
         }
         host_log("gpu: constant buffers are pushed per draw (set 2); descriptor sets cached by content");
+        if (g.cb_uniform_dwords) {
+            host_log("gpu: a vertex or pixel shader's constant buffers read only at constant offsets are uniform buffers in its lift (up to %u "
+                     "KiB, %u a vertex stage and %u a pixel stage, each bound at its first byte; uniform offsets on %llu bytes; "
+                     "BBHOST_CB_UNIFORM=0: storage buffers)",
+                     g.cb_uniform_dwords / 256, gcn::kCbUniformSlotsVs, gcn::kCbUniformSlotsPs, static_cast<unsigned long long>(g.ubo_align));
+        } else {
+            host_log("gpu: constant buffers are storage buffers (%s)", !cb_uniform_env ? "BBHOST_CB_UNIFORM=0"
+                                                                       : fit < 1024     ? "the device's uniform buffers are too small"
+                                                                                        : "too few uniform buffers a stage");
+        }
     }
     // Stage 2's GX views (textures.cpp texture_view_by_id): their entries, or today's lookup and refresh.
     switch (textures_images_mode()) {

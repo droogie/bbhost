@@ -344,6 +344,36 @@ gcn::TranslateResult translation_for(const gcn::Program& prog, const gcn::Transl
 void translation_in_full(ShaderStage& st, const gcn::Program& prog, const gcn::TranslateOptions& o) {
     if (!st.lifted && st.meta().ok() && st.meta().spirv.empty()) st.fresh() = translate_cached(prog, o);
 }
+// A vertex or pixel stage's place in the uniform layout (gcn::cb_uniform_plan), from the uniform blocks its module
+// declares (a lift's, or DXC's module of its HLSL): `able` - it can be pushed into the uniform layout (a lift made with
+// cb_uniform_dwords whose buffers fit there, or one without uniform buffers whose buffers' own bindings do) -, its
+// uniform buffers, and `bad` where the module declares others than the rule names (the pipeline is refused).
+struct StagePlan {
+    bool able = false, bad = false;
+    std::uint32_t mask = 0;
+};
+StagePlan stage_cb_plan(const ShaderStage& st, gcn::Stage stage) {
+    StagePlan p;
+    const std::vector<gcn::BufferBinding>& b = st.meta().buffers;
+    const std::size_t storage_slots = stage == gcn::Stage::Vertex ? gcn::kCbStorageSlotsVs : gcn::kCbStorageSlotsPs;
+    if (!g.cb_uniform_dwords || !st.lifted) return p;  // a translation: the storage layout's
+    const std::uint64_t declared = gcn::spirv_uniform_cb_bindings(st.meta().spirv);
+    const gcn::CbUniformPlan rule = gcn::cb_uniform_plan(b, g.cb_uniform_dwords, stage);
+    std::uint64_t expect = 0;
+    if (rule.fits) {
+        for (std::size_t k = 0; k < b.size() && k < 32; ++k)
+            if ((rule.mask >> k) & 1) expect |= std::uint64_t{1} << (gcn::cb_binding_in_layout(b, rule.mask, k, stage) - gcn::kBindingStorageBuffer0);
+    }
+    if (rule.fits && declared == expect) {
+        p.able = true;
+        p.mask = rule.mask;
+    } else if (!declared) {
+        p.able = b.size() <= storage_slots;  // a lift with every buffer at its own binding (made without uniform buffers)
+    } else {
+        p.bad = true;
+    }
+    return p;
+}
 // The page-table walks of the module a stage runs: its translation's where the
 // translation runs, none where its lift does - a graphics lift takes no other
 // vector memory access (lift.cpp), and the particles' spliced stage reads its
@@ -361,6 +391,10 @@ struct GfxPipeline {
     // creating a deferred fallback under the readers' lock: stage 4b's pool reads it through handle_of().
     VkPipeline pipeline = VK_NULL_HANDLE;
     ShaderStage vs, ps, gs;
+    // Its pushed set the uniform layout's (stage_cb_plan), and its vertex and pixel stages' constant buffers bound as
+    // uniform buffers there, by buffer (gcn::cb_uniform_plan): each pushed at its uniform slot from its first byte.
+    bool uniform_layout = false;
+    std::uint32_t cb_uniform[2] = {};
     // A pass of the game's velocity map (the motion blur's) by its pixel
     // shader, for the upscaler's motion (upscale_pass.cpp): the scale its
     // velocity is written with is that shader's constant `velo_dw` (and the
@@ -4789,10 +4823,13 @@ VkDescriptorSetLayout stage_set_layout(const gcn::TranslateResult& meta) {
     return layout;
 }
 
-VkPipelineLayout stage_pipeline_layout(VkDescriptorSetLayout vs, VkDescriptorSetLayout ps) {
+// `uniform`: the uniform layout's pushed set (a pipeline whose stages are lifts that read uniform buffers; gpu.cpp),
+// else the storage layout's.
+VkPipelineLayout stage_pipeline_layout(VkDescriptorSetLayout vs, VkDescriptorSetLayout ps, bool uniform = false) {
     std::lock_guard<std::mutex> lk(g_stage_layout_mu);
-    const VkDescriptorSetLayout sets[4] = {vs, ps, g.cb_push_layout, g.bindless_layout};
-    const std::uint64_t key = fnv1a(sets, 2 * sizeof(VkDescriptorSetLayout));
+    const VkDescriptorSetLayout sets[4] = {vs, ps, uniform && g.cb_push_uniform_layout ? g.cb_push_uniform_layout : g.cb_push_layout,
+                                           g.bindless_layout};
+    const std::uint64_t key = fnv1a(sets, 3 * sizeof(VkDescriptorSetLayout));
     auto it = g_stage_pipe_layouts.find(key);
     if (it != g_stage_pipe_layouts.end()) return it->second;
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -5525,6 +5562,9 @@ struct PsStageInputs {
     const std::vector<std::uint8_t>* input_map;  // ps_input_locations
     std::uint32_t clip_discard = 0;              // TranslateOptions::ps_clip_discard
     int debug_ps = -1;                           // BBHOST_DEBUG_PS_ONLY's pick; -1: BBHOST_DEBUG_PS_COLOR
+    // Its constant buffers all storage buffers (TranslateOptions::cb_uniform_dwords 0): a pass Native+ draws with
+    // shaders of its own on the stage's interface, which read the game's buffers as storage buffers.
+    bool cb_storage = false;
 };
 std::uint64_t ps_stage_key(const PsStageInputs& in) {
     std::uint64_t key = fnv1a(in.words->data(), in.words->size() * 4, 0x9e3779b97f4a7c15ull);
@@ -5535,6 +5575,7 @@ std::uint64_t ps_stage_key(const PsStageInputs& in) {
     key = fnv1a(in.input_map->data(), in.input_map->size(), key);
     if (in.clip_discard) key = fnv1a(&in.clip_discard, sizeof(in.clip_discard), key ^ 0xc11bd15cull);
     if (g.bindless) key ^= 0xb1d1e55b1d1e55ull;  // another translation
+    if (in.cb_storage && g.cb_uniform_dwords) key ^= 0xcb57024a6eull;  // (another lift)
     return dims_modes_key(key, *in.dims, *in.modes);
 }
 gcn::TranslateOptions ps_translate_options(const PsStageInputs& in) {
@@ -5548,6 +5589,7 @@ gcn::TranslateOptions ps_translate_options(const PsStageInputs& in) {
         po.cb_descriptor_set = 2;
         po.cb_binding_base = gcn::kBindingStorageBuffer0 + gcn::kMaxBuffers;
         po.cb_bias_zero = cb_exact_bindings();  // pushed at their bases (resolve_stage_buffers)
+        po.cb_uniform_dwords = in.cb_storage ? 0 : g.cb_uniform_dwords;  // read only at constant offsets: uniform buffers
     }
     po.image_dims = *in.dims;
     po.sampler_force_unnormalized = *in.modes;
@@ -6803,6 +6845,7 @@ gcn::TranslateOptions vs_translate_options(const VsStageInputs& in, const gcn::P
     vo.descriptor_set = 0;
     if (cb_push_on()) vo.cb_descriptor_set = 2;  // bindings from 112, the default
     vo.cb_bias_zero = cb_exact_bindings();          // pushed at their bases (resolve_stage_buffers)
+    if (cb_push_on()) vo.cb_uniform_dwords = g.cb_uniform_dwords;  // read only at constant offsets: uniform buffers
     vo.image_dims = *in.dims;
     vo.sampler_force_unnormalized = *in.modes;
     vo.bindless = g.bindless;
@@ -8326,6 +8369,12 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         }();
         PsStageInputs ps_in_dbg = ps_in;
         if (!debug_only.first.empty() && debug_only.first.find("," + ps_name + ",") != std::string::npos) ps_in_dbg.debug_ps = debug_only.second;
+        // A pass Native+ draws with its own shaders reads the game's constant buffers as storage buffers (nativeplus.cpp),
+        // and a geometry-shader or tessellation pipeline keeps the storage layout (its own sets past the shared ones): their
+        // pixel stages' lifts keep storage buffers.
+        if (g.cb_uniform_dwords && (s.gs || s.tess_hw || s.tess_native ||
+                                    (nativeplus::on() && nativeplus::pass_of(nativeplus::hash_of_name(ps_name)) != nativeplus::Pass::None)))
+            ps_in_dbg.cb_storage = true;
         const bool ps_lift = stage_lean && decomp_selects(ps_name) && ps_in_dbg.debug_ps < 0;
         std::uint64_t ps_key = lift_key(ps_stage_key(ps_in_dbg), ps_lift);
         if (ps_in_dbg.debug_ps >= 0) ps_key ^= 0xdeb6c0104full + static_cast<std::uint64_t>(ps_in_dbg.debug_ps);
@@ -8961,6 +9010,23 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         if (!make_module(gs, pl.gs.module)) return fail("GS module");
     }
 
+    // Its pushed set's layout: the uniform layout where its stages are lifts that fit it (stage_cb_plan), each stage's
+    // uniform buffers pushed at their slots; else the storage layout's, where no stage may read a uniform buffer.
+    pl.uniform_layout = false;
+    pl.cb_uniform[0] = pl.cb_uniform[1] = 0;
+    if (cb_push_on() && g.cb_uniform_dwords) {
+        const StagePlan vp = stage_cb_plan(pl.vs, gcn::Stage::Vertex);
+        const bool has_ps = !pl.ps.meta().buffers.empty() || pl.ps.lifted;
+        const StagePlan pp = has_ps ? stage_cb_plan(pl.ps, gcn::Stage::Pixel) : StagePlan{true, false, 0};
+        if (vp.bad || pp.bad) return fail("a stage declares uniform buffers its constant buffers' rule does not name");
+        if (vp.able && pp.able && !pl.tess_set_layout) {
+            pl.uniform_layout = true;
+            pl.cb_uniform[0] = vp.mask;
+            pl.cb_uniform[1] = pp.mask;
+        } else if (vp.mask || pp.mask) {
+            return fail("a stage that reads uniform buffers with one that does not fit the uniform layout");
+        }
+    }
     if (g_set_layouts) {
         // Pipeline libraries: every vertex shader's set has the shared layout, so a
         // pixel shader's fragment-shader library is laid out the same whatever
@@ -8971,7 +9037,8 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         // Under libraries both sets take the shared layout, so a vertex shader's
         // pre-rasterization library does not depend on its pixel shader (step 6b).
         pl.set_layouts[1] = use_pipeline_library() ? g.gfx_set_layout : stage_set_layout(pl.ps.meta());  // params only without a PS
-        pl.layout = pl.set_layouts[0] && pl.set_layouts[1] ? stage_pipeline_layout(pl.set_layouts[0], pl.set_layouts[1]) : VK_NULL_HANDLE;
+        pl.layout = pl.set_layouts[0] && pl.set_layouts[1] ? stage_pipeline_layout(pl.set_layouts[0], pl.set_layouts[1], pl.uniform_layout)
+                                                           : VK_NULL_HANDLE;
         if (pl.tess_set_layout) {  // a native hull pipeline's, or a particle LS's constant buffers
             pl.layout = pl.set_layouts[0] && pl.set_layouts[1] ? tess_native_pipeline_layout(pl.set_layouts[0], pl.set_layouts[1], pl.tess_set_layout)
                                                                : VK_NULL_HANDLE;
@@ -9224,6 +9291,7 @@ VkPipeline pre_raster_library(const ShaderStage& vs, const ShaderStage& gs, VkPo
     const std::uint32_t state[2] = {static_cast<std::uint32_t>(polygon_mode), depth_clamp ? 1u : 0u};
     key = fnv1a(state, sizeof(state), key);
     key = fnv1a(set_layouts, 2 * sizeof(VkDescriptorSetLayout), key);  // every library of a pipeline uses its full layout
+    key = fnv1a(&layout, sizeof(layout), key);                          // (its pushed set's too: the uniform or the storage layout)
     if (tess && tess->content) {
         // A native hull pipeline's: by what its stages are, and its layout's set 4.
         const std::uint64_t t[2] = {tess->content, tess->control_points};
@@ -9414,7 +9482,7 @@ VkPipeline fragment_library(const gcn::TranslateResult& meta, VkShaderModule mod
                             const std::uint32_t* w3 = nullptr, bool keep = true) {
     std::uint64_t fs_key = fnv1a(meta.spirv.data(), meta.spirv.size() * 4, module ? 1 : 2);
     fs_key = fnv1a(&ps_set, sizeof(ps_set), fs_key);
-    fs_key = fnv1a(&layout, sizeof(layout), fs_key);  // a native hull pipeline's has set 4 (layouts are made once each)
+    fs_key = fnv1a(&layout, sizeof(layout), fs_key);  // its pipeline layout: the uniform or the storage layout's pushed set; a native hull pipeline's has set 4
     if (w3) fs_key = fnv1a(w3, 32 * sizeof(std::uint32_t), fs_key ^ 0x3bec000000000000ull);
     return pipeline_library(kLibFragment, fs_key, "fragment shader", meta.spirv.size(), [&] {
         VkPipelineShaderStageCreateInfo si{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
@@ -10111,6 +10179,39 @@ namespace {
 namespace cb_census {
 void report();  // (BBHOST_CB_CENSUS, below resolve_stage_buffers)
 }  // namespace cb_census
+bool uniform_compare_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("BBHOST_CB_UNIFORM");
+        return e && std::strcmp(e, "compare") == 0;
+    }();
+    return v;
+}
+std::atomic<std::uint64_t> g_ucmp_draws{0}, g_ucmp_bindings{0}, g_ucmp_same{0}, g_ucmp_differ{0}, g_ucmp_shape{0}, g_ucmp_not{0}, g_ucmp_past{0};
+void uniform_compare_report() {
+    const auto u = [](const std::atomic<std::uint64_t>& a) { return static_cast<unsigned long long>(a.load()); };
+    host_log("render: uniform compare (BBHOST_CB_UNIFORM=compare): %llu of %llu draws checked, %llu uniform bindings: their storage "
+             "binding's bytes from its first %llu (%llu not), in the copies' ring the guest's bytes %llu, differing %llu, not compared %llu "
+             "(not in the ring, or a GPU write or copy-back over them); constant offsets past the V#'s range %llu times",
+             u(g_ucmp_draws) / 16 + (u(g_ucmp_draws) % 16 ? 1 : 0), u(g_ucmp_draws), u(g_ucmp_bindings), u(g_ucmp_bindings) - u(g_ucmp_shape),
+             u(g_ucmp_shape), u(g_ucmp_same), u(g_ucmp_differ), u(g_ucmp_not), u(g_ucmp_past));
+}
+
+// Constant buffers as uniform buffers (gcn::cb_uniform_mask): the draws that pushed some, and the lean variants a draw
+// could not bind because a uniform buffer's first byte was off the device's uniform-offset step (its translation drew).
+std::atomic<std::uint64_t> g_uniform_draws{0}, g_uniform_bindings{0}, g_uniform_misfits{0};
+void note_uniform_draw(std::uint32_t bits) {
+    g_uniform_draws.fetch_add(1, std::memory_order_relaxed);
+    g_uniform_bindings.fetch_add(static_cast<std::uint64_t>(__builtin_popcount(bits)), std::memory_order_relaxed);
+}
+__attribute__((noinline)) void note_uniform_misfit(const gpu::GfxPipeline& v, const std::uint32_t ok[2]) {
+    if (g_uniform_misfits.fetch_add(1, std::memory_order_relaxed) < 8) {
+        host_log("render: pipeline %s: a uniform buffer's first byte is off the %llu-byte step (uniform VS 0x%x of 0x%x, PS 0x%x of 0x%x): "
+                 "its translation draws",
+                 v.name.c_str(), static_cast<unsigned long long>(gpu::g.ubo_align), ok[0] & v.cb_uniform[0], v.cb_uniform[0],
+                 ok[1] & v.cb_uniform[1], v.cb_uniform[1]);
+    }
+}
+
 }  // namespace
 
 namespace gpu {
@@ -10634,7 +10735,9 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
     const auto t1 = std::chrono::steady_clock::now();
     const bool libraries = use_pipeline_library();  // without them the stage alone (precompile_enabled)
     const VkDescriptorSetLayout set = g.gfx_set_layout;  // both sets take the shared layout under libraries (build_gfx_pipeline)
-    const VkPipelineLayout layout = set && libraries ? stage_pipeline_layout(g.gfx_set_layout, set) : VK_NULL_HANDLE;
+    // (The uniform layout's pushed set where the lift fits it: the layout of the pipelines it will be linked into.)
+    const VkPipelineLayout layout =
+        set && libraries ? stage_pipeline_layout(g.gfx_set_layout, set, stage_cb_plan(stage, gcn::Stage::Pixel).able) : VK_NULL_HANDLE;
     dump_spirv("precompile-" + job.name, stage.meta().spirv);
     t_library_owner = job.name.c_str();
     const VkPipeline library = !libraries ? kLibraryWarmed
@@ -10821,7 +10924,8 @@ void precompile_manifest(const ManifestStage& m) {
     if (ok && !m.tess_hw && !m.domain_level && use_pipeline_library()) {
         const VkDescriptorSetLayout set = g.gfx_set_layout;  // both sets take the shared layout under libraries
         const VkDescriptorSetLayout sets[2] = {set, set};
-        const VkPipelineLayout layout = set ? stage_pipeline_layout(set, set) : VK_NULL_HANDLE;
+        const VkPipelineLayout layout =
+            set ? stage_pipeline_layout(set, set, stage_cb_plan(stage, m.stage ? gcn::Stage::Pixel : gcn::Stage::Vertex).able) : VK_NULL_HANDLE;
         t_library_owner = m.name.c_str();
         if (m.stage) {
             ok = layout && fragment_library(stage.meta(), stage.module, set, layout) != VK_NULL_HANDLE;
@@ -10835,10 +10939,13 @@ void precompile_manifest(const ManifestStage& m) {
     if (ok && m.lift && !m.domain_level) {
         const VkDescriptorSetLayout set = g.gfx_set_layout;
         const VkDescriptorSetLayout sets[2] = {set, set};
-        const VkPipelineLayout layout = set ? stage_pipeline_layout(set, set) : VK_NULL_HANDLE;
+        const auto layout_for = [&](const ShaderStage& st, gcn::Stage kind) {
+            return set ? stage_pipeline_layout(set, set, stage_cb_plan(st, kind).able) : VK_NULL_HANDLE;
+        };
         const ShaderStage no_gs;
         if (m.stage) {
             precompile_salted(m.name, key, false, prog, ps_translate_options(m.ps_inputs()), nullptr, [&](const ShaderStage& st) {
+                const VkPipelineLayout layout = layout_for(st, gcn::Stage::Pixel);
                 return layout && fragment_library(st.meta(), st.module, set, layout) != VK_NULL_HANDLE;
             });
         } else if (m.tess_hw) {  // a domain shader on the host's tessellator: no library of its own
@@ -10849,6 +10956,7 @@ void precompile_manifest(const ManifestStage& m) {
         } else {
             precompile_salted(m.name, key, true, prog, vs_translate_options(m.vs_inputs(), m.fetch_words.empty() ? nullptr : &fetch_prog), nullptr,
                               [&](const ShaderStage& st) {
+                                  const VkPipelineLayout layout = layout_for(st, gcn::Stage::Vertex);
                                   return layout && pre_raster_library(st, no_gs, VK_POLYGON_MODE_FILL, false, layout, sets) != VK_NULL_HANDLE;
                               });
         }
@@ -11000,7 +11108,8 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
         const auto t1 = std::chrono::steady_clock::now();
         const bool libraries = use_pipeline_library();  // without them the stage alone (precompile_enabled)
         const VkDescriptorSetLayout sets[2] = {g.gfx_set_layout, g.gfx_set_layout};  // both sets take the shared layout under libraries
-        const VkPipelineLayout layout = libraries ? stage_pipeline_layout(g.gfx_set_layout, g.gfx_set_layout) : VK_NULL_HANDLE;
+        const VkPipelineLayout layout =
+            libraries ? stage_pipeline_layout(g.gfx_set_layout, g.gfx_set_layout, stage_cb_plan(stage, gcn::Stage::Vertex).able) : VK_NULL_HANDLE;
         const ShaderStage no_gs;
         t_library_owner = job.name.c_str();
         const VkPipeline library =
@@ -11017,7 +11126,9 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
         // The program's edited shaders: its variant beside it.
         if (lift && cacheable) {
             precompile_salted(job.name, key, true, prog, vs_translate_options(in, nullptr), nullptr, [&](const ShaderStage& st) {
-                return layout && pre_raster_library(st, no_gs, VK_POLYGON_MODE_FILL, false, layout, sets) != VK_NULL_HANDLE;
+                const VkPipelineLayout salted_layout =
+                    libraries ? stage_pipeline_layout(g.gfx_set_layout, g.gfx_set_layout, stage_cb_plan(st, gcn::Stage::Vertex).able) : VK_NULL_HANDLE;
+                return salted_layout && pre_raster_library(st, no_gs, VK_POLYGON_MODE_FILL, false, salted_layout, sets) != VK_NULL_HANDLE;
             });
         }
         return true;
@@ -16075,6 +16186,13 @@ void render_report() {
     }
     cb_proof::report();
     cb_census::report();
+    if (g.cb_uniform_dwords) {
+        host_log("render: constant buffers as uniform buffers: %llu draws pushed %llu of them; %llu lean draws left to their translation for "
+                 "a first byte off the %llu-byte step",
+                 static_cast<unsigned long long>(g_uniform_draws.load()), static_cast<unsigned long long>(g_uniform_bindings.load()),
+                 static_cast<unsigned long long>(g_uniform_misfits.load()), static_cast<unsigned long long>(g.ubo_align));
+        if (uniform_compare_on()) uniform_compare_report();
+    }
     if (const std::string b = bindless_report(); !b.empty()) host_log("render: %s", b.c_str());
     if (g_binding_plans) {
         host_log("render: GX stages whose user data was not built (the no-fallback variant touches none, every binding from the "
@@ -18747,6 +18865,7 @@ thread_local bool t_cb_run = false;                // the draw t_cb_run_draw nam
 thread_local std::uint64_t t_cb_run_draw = 0;      // that draw's number (g.draw_calls when it asked)
 inline CbRunEntry& cb_run_for(std::uint64_t base) { return g_cb_run[((base >> 4) ^ (base >> 14)) & 1023]; }
 VkBuffer g_cb_ring = VK_NULL_HANDLE;               // the copies' ring (resolve_stage_buffers' scratch, made at the first copy)
+const std::uint8_t* g_cb_ring_map = nullptr;      // (its mapping: BBHOST_CB_UNIFORM=compare reads the uniform windows there)
 constexpr VkDeviceSize kCbRingBytes = 64ull << 20;
 
 // A draw of the command processor's own, in order and batched, with its GPU
@@ -19066,7 +19185,16 @@ __attribute__((noinline)) void note(const gcn::TranslateResult& meta, std::size_
     }
     if (cls == kImm && words && (words[0] | words[1])) {  // the V#'s own range (its 4 words resolved, with the census on)
         g_imm_checked[st].fetch_add(1, std::memory_order_relaxed);
-        if (std::uint64_t{b.max_dw} > gcn::vsharp_range_dwords(words[1], words[2])) g_imm_past[st].fetch_add(1, std::memory_order_relaxed);
+        const std::uint64_t range_dw = gcn::vsharp_range_dwords(words[1], words[2]);
+        if (std::uint64_t{b.max_dw} > range_dw) {
+            g_imm_past[st].fetch_add(1, std::memory_order_relaxed);
+            static std::atomic<int> said{0};
+            if (said.fetch_add(1, std::memory_order_relaxed) < 24)
+                host_log("cb-census: a %s stage reads binding %zu at constant offsets up to dword %u, past its V#'s range of %llu dwords "
+                         "(words %08x %08x %08x %08x) - pipeline %s, flip %llu",
+                         kStageName[st], i, b.max_dw, static_cast<unsigned long long>(range_dw), words[0], words[1], words[2], words[3],
+                         t_draw_pipeline ? t_draw_pipeline : "?", static_cast<unsigned long long>(hle_video_flip_count()));
+        }
     }
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -19105,6 +19233,25 @@ void report() {
         ++uniq[kv.second.stage][kv.second.cls];
         uniq_reads[kv.second.stage][kv.second.cls] += kv.second.reads;
         if (kv.second.most > 65536) ++uniq_over[kv.second.stage][kv.second.cls];
+    }
+    // The stages' buffer counts: how many stages had n buffers, and how many of those were read only at constant offsets.
+    {
+        std::map<std::size_t, std::uint64_t> sizes[kStages];
+        std::size_t most[kStages] = {};
+        for (const auto& kv : g_reads) {
+            int st = -1;
+            for (int k = 0; k < kStages && st < 0; ++k)
+                if (g_stages[k].count(kv.first)) st = k;
+            if (st < 0) continue;
+            ++sizes[st][kv.second.size()];
+            most[st] = std::max(most[st], kv.second.size());
+        }
+        for (int st = 0; st < kStages; ++st) {
+            if (sizes[st].empty()) continue;
+            std::string line;
+            for (const auto& [n, c] : sizes[st]) line += " " + std::to_string(n) + ":" + std::to_string(c);
+            host_log("cb-census: %s stages by their buffer count (count:stages):%s; the most %zu", kStageName[st], line.c_str(), most[st]);
+        }
     }
     for (int st = 0; st < kStages; ++st) {
         std::uint64_t all = 0;
@@ -19145,9 +19292,44 @@ void report() {
 }
 }  // namespace cb_census
 
+// `uniform` (gcn::cb_uniform_mask): the buffers a lift of the stage reads as uniform buffers. Each is resolved and bound
+// as before - for the stage's translation, and the storage buffers of its lift - and, with its V#'s range in dwords as
+// its cb_stride, given its uniform binding in `uniform_infos[i]` too: the same bytes from their first, `bytes` of them,
+// where that first byte lies on the device's uniform-offset step (bit i of `*uniform_ok`). A buffer without one leaves the
+// draw to the stage's translation (the draw path's lean choice).
+void resolve_uniform_forms(const gcn::TranslateResult& meta, const gcn::StageParams& params, const VkDescriptorBufferInfo* infos,
+                           std::uint32_t uniform, VkDescriptorBufferInfo* uniform_infos, std::uint32_t* uniform_ok) {
+    for (std::size_t i = 0; i < meta.buffers.size() && i < 32; ++i) {
+        if (!((uniform >> i) & 1) || !((params.cb_valid >> i) & 1)) continue;
+        const VkDescriptorBufferInfo& in = infos[i];
+        if (!in.buffer || in.buffer == g.dummy_ssbo) continue;
+        const VkDeviceSize first = in.offset + VkDeviceSize{params.cb_bias_dw[i]} * 4;
+        const VkDeviceSize bytes = VkDeviceSize{meta.buffers[i].max_dw} * 4;
+        const VkDeviceSize end = in.range == VK_WHOLE_SIZE ? first + bytes : in.offset + in.range;
+        if ((first & (g.ubo_align - 1)) || bytes > g.ubo_max_range || first + bytes > end) continue;
+        uniform_infos[i] = {in.buffer, first, bytes};
+        *uniform_ok |= 1u << i;
+    }
+}
 void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t* user, gcn::StageParams& params,
                            std::vector<VkDescriptorBufferInfo>& infos, const GxStageRecords* gx = nullptr, bool exact = false,
-                           std::uint32_t* records = nullptr, std::uint64_t* bases = nullptr) {
+                           std::uint32_t* records = nullptr, std::uint64_t* bases = nullptr, std::uint32_t uniform = 0,
+                           VkDescriptorBufferInfo* uniform_infos = nullptr, std::uint32_t* uniform_ok = nullptr,
+                           std::uint64_t* uniform_bases = nullptr) {
+    const std::size_t infos_first = infos.size();
+    struct UniformForms {  // (filled once the loop is done - also past a `continue`)
+        const gcn::TranslateResult& meta;
+        const gcn::StageParams& params;
+        std::vector<VkDescriptorBufferInfo>& infos;
+        std::size_t first;
+        std::uint32_t uniform;
+        VkDescriptorBufferInfo* out;
+        std::uint32_t* ok;
+        ~UniformForms() {
+            if (uniform && out && ok && infos.size() == first + meta.buffers.size()) resolve_uniform_forms(meta, params, infos.data() + first, uniform, out, ok);
+        }
+    } uniform_forms{meta, params, infos, infos_first, uniform, uniform_infos, uniform_ok};
+    if (uniform_ok) *uniform_ok = 0;
     // Why V#s end up on the page-table path, logged every 200,000 resolves.
     enum { kBound, kNoBase, kUnaligned, kUnmapped, kTooLong, kOutcomes };
     static std::uint64_t outcomes[kOutcomes] = {};
@@ -19177,9 +19359,12 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         VkDescriptorBufferInfo info{g.dummy_ssbo, 0, VK_WHOLE_SIZE};
         std::uint32_t words[4] = {};
         // A pointer buffer reads a whole table, which only the commit builds.
+        const bool uniform_one = (uniform >> i) & 1;
         const bool resolved = b.pointer ? resolve_resource_impl(b.path, user, 2, words)
                                         : resolve_via_plan(plan ? &plan->buffers[i] : nullptr, b.path, user, gx,
-                                                           b.indexed || b.ranged || cb_census::on() ? 4 : 2, words);
+                                                           b.indexed || b.ranged || uniform_one || cb_census::on() ? 4 : 2, words);
+        // A lift's uniform buffer checks each dword against the V#'s range (gcn::cb_uniform_mask).
+        if (uniform_one) params.cb_stride[i] = resolved ? static_cast<std::uint32_t>(std::min<std::uint64_t>(gcn::vsharp_range_dwords(words[1], words[2]), 0xffffffffu)) : 0;
         // A V# read by index is read anywhere in its records (count x stride),
         // in dwords; its stride and word 3 go into the params block.
         VkDeviceSize bytes = static_cast<VkDeviceSize>(b.max_dw) * 4;
@@ -19220,6 +19405,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         const std::uint64_t hi = b.pointer ? words[1] : (words[1] & 0xff);
         const std::uint64_t base = resolved ? static_cast<std::uint64_t>(words[0]) | (hi << 32) : 0;
         if (bases) bases[i] = base;
+        if (uniform_one && uniform_bases) uniform_bases[i] = base;
         // The run batching: the copy an earlier draw of this run took of the buffer (CbRunEntry). Its compare mode
         // resolves the binding as before and checks it against that copy (`run_at`).
         std::uint64_t run_at = ~0ull;
@@ -19636,6 +19822,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     }
                     static_assert(kScratch == kCbRingBytes, "the run batching binds the ring by its size");
                     g_cb_ring = scratch.buffer;
+                    g_cb_ring_map = static_cast<const std::uint8_t*>(scratch.map);
                     g_cb_ring_made = scratch.map != nullptr;  // (stage 1d.1 takes the heap's answers only once there is a ring to copy into)
                     if (g_cb_ring_made) gxvk::heap_copy_ring_made();  // (and 1d.2a's versions from the heap need it for their homes' bindings)
                     if (g_cb_ring_made && gxvk_lists::splice()) {  // stage 4b.1b/4b.2: the pool's copies in its last 16 MiB (S5: 32)
@@ -21425,6 +21612,59 @@ GxUserResult build_gx_user_data(const GxStageRecords& st, GxUserData& out, std::
 }
 
 }  // namespace
+
+
+// BBHOST_CB_UNIFORM=compare: every 16th draw that binds uniform buffers, each of them checked as it is pushed - its
+// binding the storage binding's bytes from their first (the same buffer, the first byte at the storage binding's dword
+// bias, the stage's bytes), and, in the copies' ring, those bytes the guest's at its V#'s base where nothing the GPU
+// writes lies over them; and every binding whose constant offsets pass its V#'s range named once with its pipeline
+// (the dwords there read 0, as GCN's range check returns, where the storage buffer read what lay past it).
+__attribute__((noinline)) void uniform_compare(const gcn::TranslateResult& meta, std::uint32_t mask, const gcn::StageParams& params,
+                                               const VkDescriptorBufferInfo* uniform_infos, const VkDescriptorBufferInfo* storage_infos,
+                                               const std::uint64_t* bases) {
+    static std::mutex mu;
+    static std::set<std::string> past_named;
+    for (std::size_t i = 0; i < meta.buffers.size() && i < 32; ++i) {
+        if (!((mask >> i) & 1) || params.cb_stride[i] >= meta.buffers[i].max_dw) continue;
+        g_ucmp_past.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(mu);
+        const std::string name = std::string(t_draw_pipeline ? t_draw_pipeline : "?") + " buffer " + std::to_string(i);
+        if (past_named.size() < 64 && past_named.insert(name).second) {
+            host_log("render: uniform compare: %s reads constant dwords up to %u, past its V#'s range of %u (0 there, as GCN returns)",
+                     name.c_str(), meta.buffers[i].max_dw, params.cb_stride[i]);
+        }
+    }
+    if (g_ucmp_draws.fetch_add(1, std::memory_order_relaxed) % 16) return;
+    for (std::size_t i = 0; i < meta.buffers.size() && i < 32; ++i) {
+        if (!((mask >> i) & 1)) continue;
+        g_ucmp_bindings.fetch_add(1, std::memory_order_relaxed);
+        const VkDescriptorBufferInfo& u = uniform_infos[i];
+        const VkDescriptorBufferInfo& st = storage_infos[i];
+        const VkDeviceSize bytes = VkDeviceSize{meta.buffers[i].max_dw} * 4;
+        if (u.buffer != st.buffer || u.offset != st.offset + VkDeviceSize{params.cb_bias_dw[i]} * 4 || u.range != bytes) {
+            if (g_ucmp_shape.fetch_add(1, std::memory_order_relaxed) < 8)
+                host_log("render: uniform compare: %s buffer %zu bound %p +0x%llx (%llu bytes) for storage %p +0x%llx bias %u (%llu bytes)",
+                         t_draw_pipeline ? t_draw_pipeline : "?", i, static_cast<void*>(u.buffer), static_cast<unsigned long long>(u.offset),
+                         static_cast<unsigned long long>(u.range), static_cast<void*>(st.buffer), static_cast<unsigned long long>(st.offset),
+                         params.cb_bias_dw[i], static_cast<unsigned long long>(bytes));
+            continue;
+        }
+        const std::uint64_t base = bases[i];
+        const VkDeviceSize n = std::min<VkDeviceSize>(bytes, VkDeviceSize{params.cb_stride[i]} * 4);
+        if (u.buffer != g_cb_ring || !g_cb_ring_map || !base || !n || !hle_kernel_va_mapped(base, n) || gpu_writes_pending_locked(base, n) ||
+            copy_version_lookup_locked(base, n, nullptr) != kCopyVersionNone) {
+            g_ucmp_not.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        if (std::memcmp(g_cb_ring_map + u.offset, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), n) == 0) {
+            g_ucmp_same.fetch_add(1, std::memory_order_relaxed);
+        } else if (g_ucmp_differ.fetch_add(1, std::memory_order_relaxed) < 8) {
+            host_log("render: uniform compare: %s buffer %zu at 0x%llx: the ring's copy differs from the guest's bytes (flip %llu)",
+                     t_draw_pipeline ? t_draw_pipeline : "?", i, static_cast<unsigned long long>(base),
+                     static_cast<unsigned long long>(hle_video_flip_count()));
+        }
+    }
+}
 
 // gpu_internal.h. The windows are the draw before's (a YEBIS slot is never a
 // dispatch's to read), and the name goes where a draw's pipeline would, for
@@ -28573,6 +28813,11 @@ static bool draw_impl(const GpuDraw& d) {
     bool all_bound = true, any_buffers = false;  // every constant buffer of both stages bound
     gcn::StageParams stage_params[2]{};
     std::size_t stage_first_buffer[2] = {};
+    // A lift's uniform buffers (gcn::cb_uniform_mask): the stage's candidates, their uniform bindings and which of them
+    // have one (resolve_stage_buffers) - the lean variant draws only where its uniform buffers all do.
+    std::uint32_t cb_uniform_cand[2] = {}, cb_uniform_ok[2] = {};
+    VkDescriptorBufferInfo cb_uniform_infos[2][gcn::kMaxBuffers];
+    std::uint64_t cb_uniform_bases[2][gcn::kMaxBuffers] = {};  // their V#s' bases (BBHOST_CB_UNIFORM=compare)
     // BBHOST_GX_SKIP_TABLES: the tables the draw's no-fallback variant reads,
     // when that variant exists (the only one that can skip any).
     std::uint32_t table_masks[2] = {~0u, ~0u};
@@ -28942,8 +29187,12 @@ static bool draw_impl(const GpuDraw& d) {
         }
         const bool census_cb = g_draw_census == 2 && st < 2 && meta.buffers.size() <= 16;
         cb_census::t_stage = st == 0 ? cb_census::kVs : cb_census::kPs;
+        cb_uniform_cand[st] = g.cb_uniform_dwords && cb_push_on()
+                                  ? gcn::cb_uniform_mask(meta.buffers, g.cb_uniform_dwords, st == 0 ? gcn::Stage::Vertex : gcn::Stage::Pixel)
+                                  : 0;
         resolve_stage_buffers(meta, params.user_sgpr, params, buffer_infos, onepass_given ? nullptr : gx_stage[st], cb_exact_bindings(), nullptr,
-                              gate || camera || velo || census_cb ? gate_bases : nullptr);
+                              gate || camera || velo || census_cb ? gate_bases : nullptr, cb_uniform_cand[st], cb_uniform_infos[st],
+                              &cb_uniform_ok[st], cb_uniform_bases[st]);
         cb_census::t_stage = cb_census::kOther;
         if (census_cb) {
             t_census_cbs[st] = static_cast<std::uint32_t>(std::min<std::size_t>(meta.buffers.size(), 8));
@@ -29474,6 +29723,13 @@ static bool draw_impl(const GpuDraw& d) {
     // page-table fallback, where the driver can drop the walks and the V#
     // loads that only fed them. Same bindings, so the sets written above fit.
     GfxPipeline* bind_pl = &pl;
+    // A lean variant whose lifts read uniform buffers draws where each of them has its uniform binding (the first byte on
+    // the device's uniform-offset step: resolve_uniform_forms); elsewhere the stage's translation draws.
+    const auto uniform_fits = [&](const GfxPipeline& v) {
+        if (!((v.cb_uniform[0] & ~cb_uniform_ok[0]) | (v.cb_uniform[1] & ~cb_uniform_ok[1]))) return true;
+        note_uniform_misfit(v, cb_uniform_ok);
+        return false;
+    };
     if (g.cb_lean && any_buffers && all_bound && !pl.tess_native && !pl.gs_native) {  // a native hull or geometry-shader pipeline is its own
         if (!lean_of(pl) && !lean_building_of(pl)) {
             if (run_part_stop(kRunStopPipeline)) return false;
@@ -29496,9 +29752,12 @@ static bool draw_impl(const GpuDraw& d) {
             // The sets fit its layout - or, with a set 4 of its own (a particle
             // LS's constant buffers), its sets 0 and 1 are laid out alike and
             // set 4 was written for it above.
+            // (Its pushed set may be the uniform layout's: pushed after the bind, for the variant bound.)
             const bool fits = lean.layout == pl.layout || (lean.tess_set_layout && !lean.tess_native && lean.set_layouts[0] == pl.set_layouts[0] &&
-                                                           lean.set_layouts[1] == pl.set_layouts[1]);
-            if (!lean.failed && fits) bind_pl = &lean;
+                                                           lean.set_layouts[1] == pl.set_layouts[1]) ||
+                              (lean.uniform_layout != pl.uniform_layout && !lean.tess_set_layout && !pl.tess_set_layout &&
+                               lean.set_layouts[0] == pl.set_layouts[0] && lean.set_layouts[1] == pl.set_layouts[1]);
+            if (!lean.failed && fits && uniform_fits(lean)) bind_pl = &lean;
         }
     }
     // BBHOST_RUN_COMMIT: why a run part's draw binds a pipeline's fallback variant (the census).
@@ -29540,7 +29799,8 @@ static bool draw_impl(const GpuDraw& d) {
             const gcn::TranslateResult& meta = st == 0 ? pl.vs.meta() : pl.ps.meta();
             std::vector<VkDescriptorBufferInfo> again;
             params.cb_valid = 0;
-            resolve_stage_buffers(meta, params.user_sgpr, params, again, gx_stage[st], cb_exact_bindings());
+            resolve_stage_buffers(meta, params.user_sgpr, params, again, gx_stage[st], cb_exact_bindings(), nullptr, nullptr, cb_uniform_cand[st],
+                                  cb_uniform_infos[st], &cb_uniform_ok[st], cb_uniform_bases[st]);
             std::copy(again.begin(), again.end(), buffer_infos.begin() + static_cast<std::ptrdiff_t>(stage_first_buffer[st]));
             if (stage_reused[st] && !cb_push_on()) {
                 // This stage took the previous draw's set and params slot, and
@@ -29591,7 +29851,9 @@ static bool draw_impl(const GpuDraw& d) {
             if (!meta.buffers.empty()) bound = bound && stage_params[st].cb_valid == (1u << meta.buffers.size()) - 1;
         }
         GfxPipeline* const lean = lean_of(pl);
-        if (bound && any_buffers && g.cb_lean && lean && !lean->failed && handle_of(*lean) && lean->layout == pl.layout) {
+        if (bound && any_buffers && g.cb_lean && lean && !lean->failed && handle_of(*lean) && uniform_fits(*lean) &&
+            (lean->layout == pl.layout || (lean->uniform_layout != pl.uniform_layout && !lean->tess_set_layout && !pl.tess_set_layout &&
+                                           lean->set_layouts[0] == pl.set_layouts[0] && lean->set_layouts[1] == pl.set_layouts[1]))) {
             bind_pl = lean;
             g_skip_rebuilds_lean.fetch_add(1, std::memory_order_relaxed);
         }
@@ -30494,18 +30756,36 @@ static bool draw_impl(const GpuDraw& d) {
     cmds.bind_sets(draw_layout, sets, set_cache_on() ? params_offsets : nullptr, bind_pl->vs.meta().bindless);
     if (tess_set && bind_pl == set4_pl) cmds.bind_stage_set(draw_layout, kTessNativeSet, tess_set, tess_set_dynamic, tess_set_offsets);
     if (cb_push_on() && any_buffers) {
-        // The draw's constant buffers, each bound over its own range.
+        // The draw's constant buffers, each bound over its own range - a lift's uniform buffers (the bound variant's
+        // cb_uniform) at their uniform slots, from their first byte.
         std::uint32_t bindings[2 * gcn::kMaxBuffers];
         VkDescriptorBufferInfo ranges[2 * gcn::kMaxBuffers];
-        std::uint32_t n = 0;
+        std::uint32_t n = 0, uniform_bits = 0;
         for (int st = 0; st < 2; ++st) {
             const gcn::TranslateResult& meta = st == 0 ? pl.vs.meta() : pl.ps.meta();
+            const std::uint32_t uniform = bind_pl->cb_uniform[st];
+            const gcn::Stage stage = st == 0 ? gcn::Stage::Vertex : gcn::Stage::Pixel;
             for (std::size_t i = 0; i < meta.buffers.size() && n < 2 * gcn::kMaxBuffers; ++i, ++n) {
-                bindings[n] = meta.buffers[i].binding;
-                ranges[n] = buffer_infos[stage_first_buffer[st] + i];
+                bindings[n] = bind_pl->uniform_layout ? gcn::cb_binding_in_layout(meta.buffers, uniform, i, stage) : meta.buffers[i].binding;
+                if ((uniform >> i) & 1) {
+                    ranges[n] = cb_uniform_infos[st][i];
+                    uniform_bits |= 1u << n;
+                } else {
+                    ranges[n] = buffer_infos[stage_first_buffer[st] + i];
+                }
             }
         }
-        cmds.push_buffers(draw_layout, bindings, ranges, n);
+        if (uniform_bits) {
+            note_uniform_draw(uniform_bits);
+            if (uniform_compare_on()) {
+                for (int st = 0; st < 2; ++st) {
+                    const std::uint32_t u = bind_pl->cb_uniform[st];
+                    if (u) uniform_compare(st == 0 ? pl.vs.meta() : pl.ps.meta(), u, stage_params[st], cb_uniform_infos[st],
+                                           buffer_infos.data() + stage_first_buffer[st], cb_uniform_bases[st]);
+                }
+            }
+        }
+        cmds.push_buffers(draw_layout, bindings, ranges, n, uniform_bits);
     }
     draw_stamp.to(kRenderCostBindCmds);
     // Viewport: screen = offset + ndc * scale (y scale is negative on GCN for a y-down framebuffer).
@@ -31518,6 +31798,8 @@ static bool draw_impl(const GpuDraw& d) {
         r.inst = d.instance_count;
         r.prim = s.prim;
         r.cut = pl.pixel_cut_on;
+        r.cb_uniform[0] = static_cast<std::uint16_t>(bind_pl->cb_uniform[0]);
+        r.cb_uniform[1] = static_cast<std::uint16_t>(bind_pl->cb_uniform[1]);
         r.vp[0] = vp.x; r.vp[1] = vp.y; r.vp[2] = vp.width; r.vp[3] = vp.height;
         r.sc[0] = sc.offset.x; r.sc[1] = sc.offset.y; r.sc[2] = static_cast<std::int32_t>(sc.extent.width); r.sc[3] = static_cast<std::int32_t>(sc.extent.height);
         r.rt0 = s.color[0] ? s.color[0]->base : 0;
@@ -34294,6 +34576,12 @@ void describe_draw_record(std::uint64_t index) {
              r.sc[1], r.sc[2], r.sc[3], static_cast<unsigned long long>(r.rt0), static_cast<unsigned long long>(r.depth),
              static_cast<unsigned long long>(r.tex[0]), static_cast<unsigned long long>(r.tex[1]),
              static_cast<unsigned long long>(r.tex[2]), static_cast<unsigned long long>(r.tex[3]), r.indexed ? " idx" : "");
+    if (g.cb_uniform_dwords) {
+        if (r.cb_uniform[0] | r.cb_uniform[1])
+            host_log("      its constants: uniform buffers (vertex 0x%x, pixel 0x%x by buffer), the rest storage buffers", r.cb_uniform[0], r.cb_uniform[1]);
+        else
+            host_log("      its constants: storage buffers");
+    }
 }
 // The pipeline name of recorded draw `index`, or null once the ring has moved past it (BBHOST_MARKER_TRACE).
 const char* draw_record_name(std::uint64_t index) {

@@ -624,6 +624,8 @@ struct Gpu {
     // Graphics constant buffers, pushed per draw into set 2 (cb_push_on()):
     // the vertex stage's at bindings 112-127, the pixel stage's at 128-143.
     VkDescriptorSetLayout cb_push_layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout cb_push_uniform_layout = VK_NULL_HANDLE;  // the uniform layout's (g.cb_uniform_dwords): a lifted pipeline's
+    std::uint32_t ubo_per_stage = 0;                                  // maxPerStageDescriptorUniformBuffers
     // BBHOST_BINDLESS=1 (bindless.cpp): graphics stages read
     // images and samplers from one global set (set 3); their own sets hold the
     // params block alone. gfx_set_layout is the graphics stage sets' layout:
@@ -690,6 +692,13 @@ struct Gpu {
     VkDeviceMemory dummy_ssbo_mem = VK_NULL_HANDLE;
     VkDeviceSize ssbo_align = 1;
     VkDeviceSize ssbo_max_range = 0;
+    // Constant buffers as uniform buffers (BBHOST_CB_UNIFORM; gcn::cb_uniform_mask):
+    // the device's uniform-buffer alignment and largest binding, and the largest
+    // buffer in dwords a vertex or pixel stage's lift declares as one (0: none -
+    // no push descriptors, too few uniform buffers a stage, or switched off).
+    VkDeviceSize ubo_align = 256;
+    std::uint32_t ubo_max_range = 0;
+    std::uint32_t cb_uniform_dwords = 0;
     // Guest memory.
     void* mirror = nullptr;
     std::uint64_t mirror_size = 0;
@@ -2440,6 +2449,7 @@ struct DrawRec {
     std::uint64_t vb[2];
     std::uint32_t vb_stride[2];
     std::uint32_t dummies;  // images it read that resolved to nothing (a dummy bound instead)
+    std::uint16_t cb_uniform[2];  // its vertex and pixel stages' constant buffers read as uniform buffers (by buffer; 0: storage)
 };
 // Dummy images bound since the draw being recorded began (render.cpp).
 extern thread_local constinit std::uint32_t g_draw_dummies;  // the drawing thread's
@@ -3552,8 +3562,10 @@ public:
     // `dynamic`: the params blocks' offsets (set_cache_on()), else null.
     // `bindless`: the pipeline's stages read the global set, bound as set 3.
     void bind_sets(VkPipelineLayout layout, const VkDescriptorSet sets[2], const std::uint32_t* dynamic = nullptr, bool bindless = false);
-    // Constant buffers into set 2 (cb_push_on()): `n` bindings and their ranges.
-    void push_buffers(VkPipelineLayout layout, const std::uint32_t* bindings, const VkDescriptorBufferInfo* infos, std::uint32_t n);
+    // Constant buffers into set 2 (cb_push_on()): `n` bindings and their ranges; bit k of `uniform`, binding k a uniform
+    // buffer (a lift's, gcn::cb_uniform_mask), else a storage buffer.
+    void push_buffers(VkPipelineLayout layout, const std::uint32_t* bindings, const VkDescriptorBufferInfo* infos, std::uint32_t n,
+                      std::uint32_t uniform = 0);
     // One more set at `index`, after bind_sets' (a pipeline's own, past the
     // shared layout's sets), with up to two dynamic offsets.
     void bind_stage_set(VkPipelineLayout layout, std::uint32_t index, VkDescriptorSet set, std::uint32_t dynamic_count = 0,

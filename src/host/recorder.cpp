@@ -237,6 +237,7 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
     VkDescriptorSet stage_set = VK_NULL_HANDLE;
     std::uint32_t stage_set_dynamic_count = 0, stage_set_dynamic[2] = {};
     std::uint32_t pushes = 0;  // constant buffers pushed into set 2 after the binds: binding and range
+    std::uint32_t push_uniform = 0;  // bit k: push k a uniform buffer (DrawCmds::push_buffers)
     std::uint32_t push_binding[2 * gcn::kMaxBuffers];
     VkDescriptorBufferInfo push_infos[2 * gcn::kMaxBuffers];
     bool viewport = false, scissor = false, bounds = false, stencil = false, blend = false;
@@ -775,7 +776,7 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
             writes[k] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             writes[k].dstBinding = p.push_binding[k];
             writes[k].descriptorCount = 1;
-            writes[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[k].descriptorType = (p.push_uniform >> k) & 1 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[k].pBufferInfo = &p.push_infos[k];
         }
         g.cmd_push_descriptor_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 2, p.pushes, writes);
@@ -2726,7 +2727,8 @@ void DrawCmds::bind_stage_set(VkPipelineLayout layout, std::uint32_t index, VkDe
     for (std::uint32_t k = 0; k < dynamic_count; ++k) p.stage_set_dynamic[k] = dynamic[k];
 }
 
-void DrawCmds::push_buffers(VkPipelineLayout layout, const std::uint32_t* bindings, const VkDescriptorBufferInfo* infos, std::uint32_t n) {
+void DrawCmds::push_buffers(VkPipelineLayout layout, const std::uint32_t* bindings, const VkDescriptorBufferInfo* infos, std::uint32_t n,
+                            std::uint32_t uniform) {
     if (!n) return;
     if (!packet_) {
         VkWriteDescriptorSet writes[2 * gcn::kMaxBuffers];
@@ -2734,7 +2736,7 @@ void DrawCmds::push_buffers(VkPipelineLayout layout, const std::uint32_t* bindin
             writes[k] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             writes[k].dstBinding = bindings[k];
             writes[k].descriptorCount = 1;
-            writes[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[k].descriptorType = (uniform >> k) & 1 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[k].pBufferInfo = &infos[k];
         }
         g.cmd_push_descriptor_set(g_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, n, writes);
@@ -2743,6 +2745,7 @@ void DrawCmds::push_buffers(VkPipelineLayout layout, const std::uint32_t* bindin
     DrawPacket& p = *static_cast<DrawPacket*>(packet_);
     p.layout = layout;
     p.pushes = n;
+    p.push_uniform = uniform;
     std::memcpy(p.push_binding, bindings, n * sizeof(std::uint32_t));
     std::memcpy(p.push_infos, infos, n * sizeof(VkDescriptorBufferInfo));
 }
