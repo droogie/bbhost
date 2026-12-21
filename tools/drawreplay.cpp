@@ -721,6 +721,9 @@ public:
         if (native_layout_) vkDestroyPipelineLayout(dev_.device, native_layout_, nullptr);
         if (tess_set_layout_) vkDestroyDescriptorSetLayout(dev_.device, tess_set_layout_, nullptr);
         if (empty_set_layout_) vkDestroyDescriptorSetLayout(dev_.device, empty_set_layout_, nullptr);
+        for (VkPipelineLayout l : {pre_layout_, frag_layout_, indep_layout_}) {
+            if (l) vkDestroyPipelineLayout(dev_.device, l, nullptr);
+        }
         if (set_layout_) vkDestroyDescriptorSetLayout(dev_.device, set_layout_, nullptr);
         if (cb_set_layout_) vkDestroyDescriptorSetLayout(dev_.device, cb_set_layout_, nullptr);
         for (auto& st : stages_) {
@@ -1052,7 +1055,7 @@ public:
         pri.pViewportState = &vp;
         pri.pRasterizationState = &prs;
         pri.pDynamicState = &pr_dsi;
-        pri.layout = layout_;
+        pri.layout = pre_layout_ ? pre_layout_ : layout_;
         // Like the fragment shader, pre-rasterization takes no target formats:
         // bbhost compiles vertex shaders before any draw names its targets.
         VkPipelineRenderingCreateInfo pr_no_formats{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
@@ -1074,7 +1077,7 @@ public:
         fsi.pMultisampleState = &ms;
         fsi.pDepthStencilState = &fds;
         fsi.pDynamicState = &fs_dsi;
-        fsi.layout = layout_;
+        fsi.layout = frag_layout_ ? frag_layout_ : layout_;
         // No target formats: bbhost compiles the fragment-shader library before a draw knows them.
         VkPipelineRenderingCreateInfo fs_no_formats{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
         const VkPipeline l_fs = make(fsi, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT, &fs_no_formats);
@@ -1093,7 +1096,7 @@ public:
         lci.pLibraries = libs;
         VkGraphicsPipelineCreateInfo link{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         link.pNext = &lci;
-        link.layout = layout_;
+        link.layout = indep_layout_ ? indep_layout_ : layout_;
         if (lto) link.flags = VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT;
         check(vkCreateGraphicsPipelines(dev_.device, VK_NULL_HANDLE, 1, &link, nullptr, &pipeline), "vkCreateGraphicsPipelines (link)");
         pipelines_.push_back(pipeline);
@@ -1328,7 +1331,8 @@ public:
             vkCmdBeginRendering(cmd, &ri);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ro.pipeline);
             const bool set4 = ro.native || ro.ls_set4;
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, set4 ? native_layout_ : layout_, 0, 3, sets, 0, nullptr);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, set4 ? native_layout_ : indep_layout_ && ro.library ? indep_layout_ : layout_, 0, 3,
+                                    sets, 0, nullptr);
             if (set4) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, native_layout_, kNativeSet, 1, &sets[3], 0, nullptr);
             if (ro.library) {  // the state bbhost sets per draw for a pipeline linked from libraries
                 const json::Value& pj = json::member(m, "pipeline");
@@ -1610,6 +1614,26 @@ private:
         plci.setLayoutCount = 5;
         plci.pSetLayouts = five;
         check(vkCreatePipelineLayout(dev_.device, &plci, nullptr, &native_layout_), "vkCreatePipelineLayout (native)");
+        // DRAWREPLAY_LIB_PARTIAL=null|empty (a diagnostic, with --library, on lavapipe only): the libraries laid out
+        // as per-shader compiles' step 3 first did (2026-09-15) - each stage library with its own set only, the other
+        // stage's set null or an empty layout, independent sets - which fast-linked into pipelines that lost the
+        // device on the RTX 4070 with no validation message. Replayed here for the validation layers' view of it.
+        if (const char* e = std::getenv("DRAWREPLAY_LIB_PARTIAL")) {
+            if (dev_.name.find("llvmpipe") == std::string::npos) fail("DRAWREPLAY_LIB_PARTIAL runs on lavapipe only (it lost the device on the RTX 4070)");
+            const VkDescriptorSetLayout other = std::strcmp(e, "empty") == 0 ? empty_set_layout_ : VK_NULL_HANDLE;
+            VkPipelineLayoutCreateInfo ici{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            ici.flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
+            ici.setLayoutCount = 3;
+            VkDescriptorSetLayout pre[3] = {set_layout_, other, cb_set_layout_}, frag[3] = {other, set_layout_, cb_set_layout_};
+            ici.pSetLayouts = pre;
+            check(vkCreatePipelineLayout(dev_.device, &ici, nullptr, &pre_layout_), "vkCreatePipelineLayout (partial, pre-rasterization)");
+            ici.pSetLayouts = frag;
+            check(vkCreatePipelineLayout(dev_.device, &ici, nullptr, &frag_layout_), "vkCreatePipelineLayout (partial, fragment)");
+            ici.pSetLayouts = three;
+            check(vkCreatePipelineLayout(dev_.device, &ici, nullptr, &indep_layout_), "vkCreatePipelineLayout (independent sets)");
+            std::fprintf(stderr, "drawreplay: DRAWREPLAY_LIB_PARTIAL=%s: own-set library layouts, the other set %s, independent sets\n", e,
+                         other ? "an empty layout" : "null");
+        }
         const VkDescriptorPoolSize sizes[] = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6},  {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 64}, {VK_DESCRIPTOR_TYPE_SAMPLER, 64},
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64},  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8 * gcn::kMaxBuffers},
@@ -1826,6 +1850,8 @@ private:
     VkDescriptorSetLayout cb_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout tess_set_layout_ = VK_NULL_HANDLE, empty_set_layout_ = VK_NULL_HANDLE;
+    // DRAWREPLAY_LIB_PARTIAL (lavapipe only): the libraries' own-set layouts and the linked pipeline's, independent sets.
+    VkPipelineLayout pre_layout_ = VK_NULL_HANDLE, frag_layout_ = VK_NULL_HANDLE, indep_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout native_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     std::vector<VkShaderModule> modules_;
