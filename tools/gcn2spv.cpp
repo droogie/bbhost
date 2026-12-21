@@ -237,6 +237,52 @@ int main(int argc, char** argv) {
         }
         return r.ok() && v.empty() && lift_ok ? 0 : 1;
     }
+    // --cb-census <bundle.dcx>...: every vertex and pixel program's constant-buffer bindings as the renderer translates
+    // them (constant buffers through storage buffers, no page-table fallback): how many a program has that are read
+    // only at constant offsets (uniform-buffer candidates) and how many that are not, by stage - the most of each, and
+    // how many programs have more than n of either.
+    if (std::string(argv[1]) == "--cb-census") {
+        std::map<std::pair<int, int>, std::size_t> hist[2];  // (uniform, other) -> programs, VS and PS
+        std::size_t programs[2] = {}, most_u[2] = {}, most_o[2] = {}, most_all[2] = {};
+        std::string most_u_name[2], most_o_name[2];
+        for (int a = 2; a < argc; ++a) {
+            std::vector<gcn::BundleEntry> entries;
+            if (!load_bundle(argv[a], entries)) return 1;
+            for (const gcn::BundleEntry& e : entries) {
+                gcn::ShaderCode code;
+                Header h;
+                if (!gcn::shader_code(e.data, code) || !read_header(e, code, h) || h.stage == gcn::Stage::Compute) continue;
+                const gcn::Program p = gcn::decode(code.words.data(), code.words.size());
+                gcn::TranslateOptions o = options_for(h);
+                o.cb_ssbo = o.cb_no_fallback = true;
+                const gcn::TranslateResult r = gcn::translate(p, o);
+                if (!r.ok()) continue;
+                const int st = h.stage == gcn::Stage::Vertex ? 0 : 1;
+                int u = 0, other = 0;
+                for (const gcn::BufferBinding& b : r.buffers) {
+                    const bool q = !b.pointer && !b.indexed && !b.ranged && !b.written && !b.bytes && b.max_dw && b.max_dw <= 16384;
+                    (q ? u : other) += 1;
+                }
+                ++programs[st];
+                ++hist[st][{u, other}];
+                if (static_cast<std::size_t>(u) > most_u[st]) most_u[st] = static_cast<std::size_t>(u), most_u_name[st] = e.name;
+                if (static_cast<std::size_t>(other) > most_o[st]) most_o[st] = static_cast<std::size_t>(other), most_o_name[st] = e.name;
+                most_all[st] = std::max(most_all[st], static_cast<std::size_t>(u + other));
+            }
+        }
+        for (int st = 0; st < 2; ++st) {
+            std::printf("%s: %zu programs; uniform candidates at most %zu (%s), others at most %zu (%s), all at most %zu\n", st ? "pixel" : "vertex",
+                        programs[st], most_u[st], most_u_name[st].c_str(), most_o[st], most_o_name[st].c_str(), most_all[st]);
+            std::map<int, std::size_t> by_u, by_o;
+            for (const auto& [k, n] : hist[st]) by_u[k.first] += n, by_o[k.second] += n;
+            std::printf("  by uniform candidates:");
+            for (const auto& [k, n] : by_u) std::printf(" %d:%zu", k, n);
+            std::printf("\n  by others:");
+            for (const auto& [k, n] : by_o) std::printf(" %d:%zu", k, n);
+            std::printf("\n");
+        }
+        return 0;
+    }
     if (std::string(argv[1]) == "--check") {
         std::size_t shaders = 0, translated = 0, valid = 0;
         std::size_t cs = 0, cs_lifted = 0, cs_lift_valid = 0;
