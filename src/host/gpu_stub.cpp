@@ -74,6 +74,7 @@ void host_gpu_home_end(std::uint64_t, int) {}
 void host_gpu_home_covered(std::uint64_t, std::uint64_t, int) {}
 bool host_gpu_copy_guest(std::uint64_t, std::uint64_t, std::size_t, std::uint64_t, std::uint64_t) { return false; }
 bool host_gpu_copy_back(std::uint64_t, std::uint64_t, std::size_t) { return false; }
+void host_gpu_recorded_mapped_own(std::uint64_t, std::uint64_t) {}
 std::size_t host_gpu_copy_backs(const std::uint64_t*, const std::uint64_t*, const std::uint64_t*, std::size_t) { return 0; }
 bool host_gpu_draw_window(std::uint64_t, const void*, std::uint32_t) { return false; }
 std::uint64_t host_gpu_guest_copy_targets() { return 0; }

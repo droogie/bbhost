@@ -3,6 +3,7 @@
 #include "core/host_clock.h"
 #include "core/paced_file.h"
 #include "core/portable.h"
+#include "core/access_watch.h"
 #include "engine/gx_resources.h"
 #include "engine/live_resolution.h"
 #include "host/apu_memory.h"
@@ -15490,13 +15491,136 @@ std::string copy_versions_report() {
     return b;
 }
 
+// ---- Copy-backs into dynamic vertex and index buffers made by the command processor (host/vertex_recorded.h) ----
+namespace {
+std::atomic<std::uint64_t> g_cbr_why[vtx_recorded::kCbWhys] = {}, g_cbr_bytes{0};
+// BBHOST_VERTEX_RECORDED=compare: what the copy-backs this would have made put in the buffers (the model each copy is
+// checked against), and the copy-backs it would not have made, whose ranges have no model until they land.
+vtx_recorded::ShadowStore g_cbr_model;  // under g.mu
+vtx_recorded::ReadLedger g_cbr_unmodelled;  // under g.mu
+// BBHOST_COPYBACK_WATCH=1: each made copy-back's watch window (core/access_watch.h), closed just before the labels of
+// the submission it was recorded into land.
+struct CbWindow {
+    std::uint64_t token, serial;
+};
+std::mutex g_cbw_mu;
+std::vector<CbWindow> g_cbw;  // under g_cbw_mu
+void copyback_windows_before_land(std::uint64_t completed) {
+    std::lock_guard<std::mutex> lk(g_cbw_mu);
+    std::size_t keep = 0;
+    for (const CbWindow& w : g_cbw) {
+        if (w.serial < completed) access_watch_close(w.token);
+        else g_cbw[keep++] = w;
+    }
+    g_cbw.resize(keep);
+}
+}  // namespace
+
+// The copy-back [src, src + bytes) -> [dst, dst + bytes) as the command processor walks its token: made here, now,
+// when vtx_recorded::copyback_decide says so (true), else left to the old path (false). In compare mode the old path
+// makes it all the same and the model takes its bytes. `captured`: the bytes GX handed over, captured at the resolve
+// on its thread (host/cb_capture.h) - the source itself otherwise, read at the token as the old path's copy version or
+// GPU copy reads it (its block not yet retired at the token in every copy-back classed: BBHOST_GXVK_COPYBACK_CHECK).
+bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const void* captured) {
+    const vtx_recorded::Mode mode = vertex_recorded_mode();
+    if (mode == vtx_recorded::Mode::kOff || !bytes) return false;
+    if (mode == vtx_recorded::Mode::kCompare) recorded_compare_event_locked(dst, bytes);  // (a compare waiting on its range: after the draw)
+    vtx_recorded::CopyBack c;
+    c.on = true;
+    GxResourceInfo info;
+    c.buffer = gx_resource_at(dst, bytes, &info) && info.type == 1 && info.alive && dst >= info.memory && dst + bytes <= info.memory + info.bytes;
+    c.usage = c.buffer ? info.usage : 0;
+    c.bind = c.buffer ? info.bind : 0;
+    c.overlap = dst < src + bytes && src < dst + bytes;
+    c.unmapped = !hle_kernel_va_mapped(dst, bytes) || !hle_kernel_va_mapped(src, bytes);
+    c.gpu_write = gpu_writes_pending_locked(dst, bytes);
+    c.gpu_read = recorded_read_pending_locked(dst, bytes);
+    c.covered = surfaces_may_cover_locked(dst, bytes) || find_render_target(dst) || twin_covers_locked(dst, bytes) ||
+                twin_candidate_straddles(dst, bytes) || (gxvk_homes::bind_on() && homes_meet_locked(dst, bytes));
+    c.touched = c.buffer && access_watch_touched(info.memory);
+    const int why = vtx_recorded::copyback_decide(c);
+    bump(g_cbr_why[why]);
+    if (mode == vtx_recorded::Mode::kCompare) {
+        if (why == vtx_recorded::kCbApply) {
+            g_cbr_model.apply(dst, captured ? captured : recorded_source(src, bytes), bytes);
+        } else {
+            g_cbr_model.forget(dst, dst + bytes);
+            g_cbr_unmodelled.note(dst, dst + bytes, g.flushes);
+        }
+        return false;
+    }
+    if (why != vtx_recorded::kCbApply) return false;
+    // The source's bytes into the buffer's memory, in stream order: every draw recorded from here on copies them as it
+    // records (vertex_recorded.h), every one before it took the bytes before.
+    std::memcpy(const_cast<std::uint8_t*>(recorded_source(dst, bytes)), captured ? captured : recorded_source(src, bytes), bytes);
+    bump(g_cbr_bytes, bytes);
+    shadow_written_locked(dst, bytes, false);  // a write the command processor made (the mirrors, should any hold it)
+    if (access_watch_on()) {
+        static const bool hooked = [] {
+            label_landing::set_before_land(&copyback_windows_before_land);
+            return true;
+        }();
+        (void)hooked;
+        std::uint64_t views[4];
+        const int n = hle_kernel_dmem_views(dst, bytes, views, 4);
+        if (const std::uint64_t token = access_watch_open(views, n, bytes, info.memory)) {
+            std::lock_guard<std::mutex> lk(g_cbw_mu);
+            g_cbw.push_back({token, g.flushes});
+        }
+    }
+    return true;
+}
+
+// Compare mode: the model's bytes of [va, va + bytes) into `out` (which holds the guest's) - true when a copy-back it
+// made covers some of them - and whether a copy-back it left to the GPU over them is still to land (no model then).
+bool copyback_model_locked(std::uint64_t va, std::uint64_t bytes, std::uint8_t* out, bool* unmodelled) {
+    g_cbr_unmodelled.retire(g.completed_submits);
+    if (unmodelled) *unmodelled = g_cbr_unmodelled.pending(va, va + bytes, g.completed_submits);
+    return g_cbr_model.overlay(va, bytes, out);
+}
+void copyback_model_forget_locked(std::uint64_t va, std::uint64_t bytes) { g_cbr_model.forget(va, va + bytes); }
+
+std::string copyback_report_locked() {
+    if (vertex_recorded_mode() == vtx_recorded::Mode::kOff) return {};
+    using ull = unsigned long long;
+    std::string out = vertex_recorded_compare() ? "copy-backs into dynamic buffers, as the command processor would make them (compare: the "
+                                                  "old path makes them):"
+                                                : "copy-backs into dynamic buffers:";
+    for (int w = 0; w < vtx_recorded::kCbWhys; ++w) {
+        if (const std::uint64_t n = g_cbr_why[w].load()) {
+            char t[128];
+            std::snprintf(t, sizeof(t), " %s %llu%s", vtx_recorded::copyback_why_name(w), static_cast<ull>(n), w == 0 ? "" : ";");
+            out += t;
+            if (w == 0) {
+                std::snprintf(t, sizeof(t), " (%.1f MiB);", g_cbr_bytes.load() / 1048576.0);
+                out += t;
+            }
+        }
+    }
+    if (vertex_recorded_compare()) {
+        char t[96];
+        std::snprintf(t, sizeof(t), " model: %zu ranges, %.1f KiB", g_cbr_model.pieces(), g_cbr_model.bytes() / 1024.0);
+        out += t;
+    }
+    return out;
+}
+
 }  // namespace gpu
+
+void host_gpu_recorded_mapped_own(std::uint64_t memory, std::uint64_t bytes) {
+    access_watch_map_own(memory, bytes);
+    if (!gpu::vertex_recorded_compare()) return;
+    std::lock_guard<GpuMutex> lock(gpu::g.mu);
+    gpu::copyback_model_forget_locked(memory, bytes);  // the CPU writes it in place from here on: its memory is the model again
+    gpu::recorded_compare_event_locked(memory, bytes);
+}
 
 bool host_gpu_copy_back(std::uint64_t dst, std::uint64_t src, std::size_t bytes) {
     {
         std::lock_guard<GpuMutex> lock(g.mu);
         if (!g.ok) return false;
         if (!bytes) return true;
+        if (copyback_recorded_locked(dst, src, bytes, nullptr)) return true;  // made by the command processor (host/vertex_recorded.h)
         if (copy_version_make_locked(dst, src, bytes)) return true;
     }
     return host_gpu_copy_guest(dst, src, bytes);
@@ -15507,7 +15631,7 @@ std::size_t host_gpu_copy_backs(const std::uint64_t* dst, const std::uint64_t* s
     if (!g.ok) return 0;
     std::size_t i = 0;
     for (; i < n; ++i) {
-        if (bytes[i] && !copy_version_make_locked(dst[i], src[i], bytes[i])) break;
+        if (bytes[i] && !copyback_recorded_locked(dst[i], src[i], bytes[i], nullptr) && !copy_version_make_locked(dst[i], src[i], bytes[i])) break;
     }
     return i;
 }
@@ -15541,6 +15665,9 @@ std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::ui
     std::size_t i = 0;
     for (; i < n; ++i) {
         if (!bytes[i]) continue;
+        // Made by the command processor (host/vertex_recorded.h), from the capture where there is a live one.
+        if (copyback_recorded_locked(dst[i], src[i], bytes[i], at[i] != cb_capture::kNone && live ? cb_capture::bytes_at(at[i]) : nullptr))
+            continue;
         if (at[i] == cb_capture::kNone || !live) {
             cb_capture::count(at[i] == cb_capture::kNone ? cb_capture::kUseNotCaptured : cb_capture::kUseStale);
             if (!copy_version_make_locked(dst[i], src[i], bytes[i])) break;

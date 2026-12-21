@@ -1159,6 +1159,7 @@ void note_map(std::uint64_t holder, std::uint64_t type, std::uint64_t mapped_out
     if (moved_from && moved_bytes) host_gpu_shadow_gx_write(moved_from, moved_bytes);
     // The CPU writes the buffer in place: gx twins keep no device-local copy of it.
     if (own_memory) host_gpu_gx_buffer_mapped_own(own_memory, own_bytes, own_gen);
+    if (own_memory) host_gpu_recorded_mapped_own(own_memory, own_bytes);  // (host/vertex_recorded.h)
     // ...nor a home (stage 4b.3c): it is copied back there, and the buffer takes today's path from now on.
     if (own_memory) host_gpu_home_end(holder, gxvk_homes::kEndCpuMapped);
     // A texture mapped (none is, in any run so far): the CPU writes it next,
