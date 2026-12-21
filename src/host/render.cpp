@@ -9073,6 +9073,9 @@ const bool g_library_trace = [] {
     return e && e[0] == '1';
 }();
 thread_local const char* t_library_owner = nullptr;
+// (test) BBHOST_PIPELINE_BLOB: while set, pipeline_library builds without its
+// map and create_library into this cache - an empty one the blob is read from.
+thread_local VkPipelineCache t_blob_cache = VK_NULL_HANDLE;
 
 // What pipeline_library returns for a library it built for the driver's cache
 // only (`keep` false: the shader sweep): not a pipeline, only "it was made".
@@ -9080,6 +9083,7 @@ const VkPipeline kLibraryWarmed = reinterpret_cast<VkPipeline>(static_cast<std::
 template <typename Build>
 VkPipeline pipeline_library(LibraryKind kind, std::uint64_t key, const char* what, std::size_t words, Build build, bool keep = true) {
     key = fnv1a(&kind, sizeof(kind), key);
+    if (t_blob_cache != VK_NULL_HANDLE) return build();  // (test) BBHOST_PIPELINE_BLOB: the caller's, into its empty cache
     if (!keep) {
         // Into the driver's cache and gone: one this run has (or is building)
         // is there already.
@@ -9227,6 +9231,61 @@ void write_pipeline_stats(VkPipeline p, const std::string& name) {
     host_log("render: pipeline %s: statistics and disassembly in build/pipeline-stats", name.c_str());
 }
 
+// (test) BBHOST_PIPELINE_BLOB=<name>[,<name>...]: each optimized relink of a
+// graphics pipeline, and each optimized build of a compute shader, whose name
+// holds one of them ("e9986d45+88414cd6", a shader's hash alone, "*") is built
+// once more into an EMPTY pipeline cache, and that cache's data
+// (vkGetPipelineCacheData) is written to build/pipeline-blob/ - the driver's
+// own code of that pipeline, for reading it offline. Nothing built for it is
+// kept or used.
+bool pipeline_blob_wanted(const std::string& name) {
+    static const std::vector<std::string> wanted = [] {
+        std::vector<std::string> v;
+        std::string cur;
+        for (const char* c = std::getenv("BBHOST_PIPELINE_BLOB"); c && *c; ++c) {
+            if (*c == ',') {
+                if (!cur.empty()) v.push_back(cur);
+                cur.clear();
+            } else {
+                cur += *c;
+            }
+        }
+        if (!cur.empty()) v.push_back(cur);
+        return v;
+    }();
+    for (const std::string& w : wanted) {
+        if (w == "*" || name.find(w) != std::string::npos) return true;
+    }
+    return false;
+}
+VkPipelineCache blob_cache_new() {
+    VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    VkPipelineCache c = VK_NULL_HANDLE;
+    return vkCreatePipelineCache(g.device, &ci, nullptr, &c) == VK_SUCCESS ? c : VK_NULL_HANDLE;
+}
+// The cache's data to build/pipeline-blob/<file>.bin; its size, 0 when none.
+std::size_t blob_cache_write(VkPipelineCache c, const std::string& file) {
+    std::size_t size = 0;
+    if (!c || vkGetPipelineCacheData(g.device, c, &size, nullptr) != VK_SUCCESS || !size) return 0;
+    std::vector<std::uint8_t> data(size);
+    if (vkGetPipelineCacheData(g.device, c, &size, data.data()) != VK_SUCCESS) return 0;
+    std::error_code ec;
+    std::filesystem::create_directories("build/pipeline-blob", ec);
+    FILE* f = std::fopen(("build/pipeline-blob/" + file + ".bin").c_str(), "wb");
+    if (!f) return 0;
+    std::fwrite(data.data(), 1, size, f);
+    std::fclose(f);
+    return size;
+}
+void blob_words_write(const std::vector<std::uint32_t>& words, const std::string& file) {
+    std::error_code ec;
+    std::filesystem::create_directories("build/pipeline-blob", ec);
+    if (FILE* f = std::fopen(("build/pipeline-blob/" + file).c_str(), "wb")) {
+        std::fwrite(words.data(), 4, words.size(), f);
+        std::fclose(f);
+    }
+}
+
 VkPipeline create_library(VkGraphicsPipelineCreateInfo& gpci, VkGraphicsPipelineLibraryFlagsEXT flags, void* next) {
     VkGraphicsPipelineLibraryCreateInfoEXT li{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
     li.flags = flags;
@@ -9235,6 +9294,8 @@ VkPipeline create_library(VkGraphicsPipelineCreateInfo& gpci, VkGraphicsPipeline
     gpci.flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
     if (g_library_relink) gpci.flags |= VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;  // what the relink optimizes from
     VkPipeline p = VK_NULL_HANDLE;
+    if (t_blob_cache != VK_NULL_HANDLE)  // (test) BBHOST_PIPELINE_BLOB
+        return vkCreateGraphicsPipelines(g.device, t_blob_cache, 1, &gpci, nullptr, &p) == VK_SUCCESS ? p : VK_NULL_HANDLE;
     return vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &gpci, nullptr, &p) == VK_SUCCESS ? p : VK_NULL_HANDLE;
 }
 
@@ -10058,6 +10119,62 @@ void queue_library_relink(GfxPipeline& pl, const gcn::StageParams params[2]) {
     w.relinks_queued.fetch_add(1, std::memory_order_relaxed);
     w.cv.notify_one();
 }
+// (test) BBHOST_PIPELINE_BLOB for a relink: its pre-rasterization library
+// built again with the relink's specialization into an empty cache
+// (<pipeline>-<n>-prerast.bin), then the optimized link of the same libraries
+// with that one into the same cache (<pipeline>-<n>-link.bin); the vertex
+// stage's SPIR-V (-vs.spv) and the specialization words (.txt) beside them.
+void write_relink_blobs(const PrecompileJob& job, const VkPipeline libraries[4], const std::uint32_t* words) {
+    static std::atomic<int> seq{0};
+    const GfxPipeline& pl = *job.relink;
+    const std::string base = pl.name + (pl.lean ? "-lean-" : "-") + std::to_string(seq.fetch_add(1));
+    blob_words_write(pl.vs.meta().spirv, base + "-vs.spv");
+    if (pl.ps.module) blob_words_write(pl.ps.meta().spirv, base + "-ps.spv");
+    const VkPipelineCache c = blob_cache_new();
+    if (!c) return;
+    VkPipeline lib = VK_NULL_HANDLE;
+    {
+        t_blob_cache = c;
+        lib = pre_raster_library(pl.vs, pl.gs, job.polygon_mode, job.depth_clamp, job.layout, pl.set_layouts, nullptr, words, true, job.raster_discard,
+                                 job.gl_clip);
+        t_blob_cache = VK_NULL_HANDLE;
+    }
+    const std::size_t prerast = lib ? blob_cache_write(c, base + "-prerast") : 0;
+    std::size_t link = 0;
+    if (lib) {
+        VkPipeline libs[4] = {libraries[0], lib, libraries[2], libraries[3]};
+        VkPipelineLibraryCreateInfoKHR lci{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
+        lci.libraryCount = 4;
+        lci.pLibraries = libs;
+        VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gpci.pNext = &lci;
+        gpci.flags = VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT;
+        gpci.layout = job.layout;
+        VkPipeline p = VK_NULL_HANDLE;
+        if (vkCreateGraphicsPipelines(g.device, c, 1, &gpci, nullptr, &p) == VK_SUCCESS) {
+            link = blob_cache_write(c, base + "-link");
+            vkDestroyPipeline(g.device, p, nullptr);
+        }
+        vkDestroyPipeline(g.device, lib, nullptr);
+    }
+    vkDestroyPipelineCache(g.device, c, nullptr);
+    std::string spec;
+    for (int k = 0; k < 48 && words; ++k) {
+        char b[16];
+        std::snprintf(b, sizeof(b), "%s%08x", k % 16 ? " " : k ? " | " : "", words[k]);
+        spec += b;
+    }
+    if (FILE* f = std::fopen(("build/pipeline-blob/" + base + ".txt").c_str(), "w")) {
+        std::fprintf(f, "%s%s: prerast %zu bytes, link %zu bytes; formats %d, w3 masks %04x %04x, polygon %d clamp %d discard %d gl_clip %d, "
+                     "vs spirv %zu words, gs %d\nspec (formats | words 3 | strides): %s\n",
+                     pl.name.c_str(), pl.lean ? " (no-fallback)" : "", prerast, link, job.specialize_formats ? 1 : 0, job.w3_mask[0], job.w3_mask[1],
+                     static_cast<int>(job.polygon_mode), job.depth_clamp ? 1 : 0, job.raster_discard ? 1 : 0, job.gl_clip ? 1 : 0,
+                     pl.vs.meta().spirv.size(), pl.gs.module ? 1 : 0, words ? spec.c_str() : "(none)");
+        std::fclose(f);
+    }
+    host_log("render: pipeline %s%s: its code from an empty pipeline cache in build/pipeline-blob/%s-*.bin (prerast %zu, link %zu bytes)",
+             pl.name.c_str(), pl.lean ? " (no-fallback)" : "", base.c_str(), prerast, link);
+}
 // The optimized relink a job describes, built here; null when it failed.
 VkPipeline relink_build(Precompiler& w, const PrecompileJob& job) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -10067,8 +10184,9 @@ VkPipeline relink_build(Precompiler& w, const PrecompileJob& job) {
     // graphics shader modules are never destroyed.
     const GfxPipeline& pl = *job.relink;
     const RunOnlyCache run_only(pl.hlsl_salted);
-    if ((job.specialize_formats || job.w3_mask[0]) && !pl.tess_hw) {
-        std::uint32_t words[48] = {};
+    std::uint32_t words[48] = {};  // (test) kept for BBHOST_PIPELINE_BLOB
+    const bool vs_spec = (job.specialize_formats || job.w3_mask[0]) && !pl.tess_hw;
+    if (vs_spec) {
         if (job.specialize_formats) std::copy(job.vertex_formats, job.vertex_formats + 16, words);
         std::copy(job.w3[0], job.w3[0] + 16, words + 16);
         std::copy(job.stride[0], job.stride[0] + 16, words + 32);
@@ -10113,6 +10231,7 @@ VkPipeline relink_build(Precompiler& w, const PrecompileJob& job) {
         w.relinks_failed.fetch_add(1, std::memory_order_relaxed);
         return VK_NULL_HANDLE;
     }
+    if (pipeline_blob_wanted(job.relink->name)) write_relink_blobs(job, libraries, vs_spec ? words : nullptr);  // (test)
     return p;
 }
 void relink_pipeline(Precompiler& w, const PrecompileJob& job) {
@@ -35947,6 +36066,22 @@ namespace gpu {
 // BBHOST_PIPELINE_STATS for a compute shader (gpu.cpp first_compute_pipeline).
 bool compute_pipeline_stats_wanted(const std::string& name) { return pipeline_stats_wanted(name); }
 void write_compute_pipeline_stats(VkPipeline p, const std::string& name) { write_pipeline_stats(p, name); }
+// (test) BBHOST_PIPELINE_BLOB for a compute shader: its optimized build once
+// more into an empty cache (build/pipeline-blob/<file>.bin, its SPIR-V beside).
+void compute_pipeline_blob(const VkComputePipelineCreateInfo& cpci, const std::string& file, const std::vector<std::uint32_t>& spirv) {
+    blob_words_write(spirv, file + ".spv");
+    const VkPipelineCache c = blob_cache_new();
+    if (!c) return;
+    VkPipeline p = VK_NULL_HANDLE;
+    std::size_t size = 0;
+    if (vkCreateComputePipelines(g.device, c, 1, &cpci, nullptr, &p) == VK_SUCCESS) {
+        size = blob_cache_write(c, file);
+        vkDestroyPipeline(g.device, p, nullptr);
+    }
+    vkDestroyPipelineCache(g.device, c, nullptr);
+    host_log("render: compute pipeline %s: its code from an empty pipeline cache in build/pipeline-blob/%s.bin (%zu bytes)", file.c_str(), file.c_str(), size);
+}
+bool compute_pipeline_blob_wanted(const std::string& name) { return pipeline_blob_wanted(name); }
 
 // A loading screen up or down, and the first in-game frame (engine/loading.cpp
 // through gpu.cpp): the precompile workers' number (g_precompile_boost).

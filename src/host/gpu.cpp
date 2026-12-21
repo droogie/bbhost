@@ -7571,6 +7571,27 @@ VkPipeline first_compute_pipeline(VkShaderModule module, std::uint64_t opt_key, 
             }
         }
     }
+    // (test) BBHOST_PIPELINE_BLOB=<name>: its optimized build once more into an
+    // empty pipeline cache, the cache's data written and the pipeline let go.
+    if (compute_pipeline_blob_wanted(name)) {
+        static std::mutex mu;
+        static std::set<std::string> done;
+        const std::string file = name + (layout ? "-cs-buffers" : "-cs");
+        bool first;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            first = done.insert(file).second;
+        }
+        if (first) {
+            VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            cpci.stage.module = module;
+            cpci.stage.pName = "main";
+            cpci.layout = layout ? layout : g.pipe_layout;
+            compute_pipeline_blob(cpci, file, spirv);
+        }
+    }
     switch (cs_optimize_mode()) {
     case CsOptimize::kNever:
         return create_compute(module, CsBuild::kUnoptimized, watch, &spirv, VK_NULL_HANDLE, layout);

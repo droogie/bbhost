@@ -3700,6 +3700,11 @@ void resolve_dispatch_buffers(const gcn::TranslateResult& meta, const char* name
 // pipeline's statistics and disassembly to build/pipeline-stats (render.cpp).
 bool compute_pipeline_stats_wanted(const std::string& name);
 void write_compute_pipeline_stats(VkPipeline p, const std::string& name);
+// (test) BBHOST_PIPELINE_BLOB=<name>: whether a compute shader is named, and its
+// optimized build again into an empty pipeline cache, the cache's data written
+// to build/pipeline-blob (render.cpp).
+bool compute_pipeline_blob_wanted(const std::string& name);
+void compute_pipeline_blob(const VkComputePipelineCreateInfo& cpci, const std::string& file, const std::vector<std::uint32_t>& spirv);
 VkDescriptorType params_descriptor_type();
 // The params descriptor with the cache on (set up with the ring).
 extern VkDescriptorBufferInfo g_params_desc;
