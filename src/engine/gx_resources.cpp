@@ -49,6 +49,7 @@
 #include "hle/modules.h"
 #include "host/cb_capture.h"
 #include "host/gpu.h"
+#include "host/gpu_internal.h"
 #include "host/gxvk.h"
 #include "host/gxvk_homes.h"
 #include "host/held_memory.h"
@@ -1230,9 +1231,31 @@ std::uint32_t view_extent(std::uint64_t view, bool depth) {
     return two_d && mw && mh ? (mw << 16) | mh : 0;
 }
 
-// The input-layout creator: rsi = object**. (The shader creators come through
+// BBHOST_LOG_TESS_CREATIONS=1 (checks): each input layout GX makes, with its
+// vertex shader's name and the flip - when a hull draw's LS can first be
+// built, beside the shaders' creations (render.cpp record_shader_created).
+const bool g_log_layout_creations = [] {
+    const char* e = std::getenv("BBHOST_LOG_TESS_CREATIONS");
+    return e && e[0] == '1';
+}();
+void log_layout_creation(std::uint64_t vs_object, std::uint64_t elements) {
+    std::uint64_t gnm = 0;
+    std::uint32_t pgm[2] = {};
+    if (vs_object && hle_kernel_va_mapped(vs_object + 0x100, 8)) std::memcpy(&gnm, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(vs_object + 0x100)), 8);
+    if (gnm && hle_kernel_va_mapped(gnm + 8, 8)) std::memcpy(pgm, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(gnm + 8)), 8);
+    const std::uint64_t code = (static_cast<std::uint64_t>(pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(pgm[0]) << 8);
+    std::vector<std::uint32_t> words;
+    std::string name;
+    if (code) gpu::extract_program(code, words, name);
+    host_log("render: GX created an input layout for VS %s (%llu elements) at flip %llu", name.empty() ? "?" : name.c_str(),
+             static_cast<unsigned long long>(elements), static_cast<unsigned long long>(hle_video_flip_count()));
+}
+
+// The input-layout creator: rsi = object**, r8 the vertex shader's object,
+// rcx its element count. (The shader creators come through
 // gx_objects_watch_creator.)
 GUEST_ABI std::int64_t object_create_hook(std::uint64_t, const std::uint64_t* saved) {
+    if (g_log_layout_creations) log_layout_creation(saved[1], saved[2]);
     t_pending.push_back({saved[6], kObject, saved[4], 0, 0});
     const_cast<std::uint64_t*>(saved)[6] = reinterpret_cast<std::uint64_t>(&gx_res_ret);
     return 0;
