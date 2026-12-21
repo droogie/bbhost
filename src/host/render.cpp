@@ -9259,7 +9259,16 @@ std::atomic<bool> g_precompile_boost{true};
 // The workers to run (under mu): a quarter of the steady count for the quiet
 // time after a loading screen's wait (precompile_quiet), else the start's and
 // the loading screens' boost or the steady count.
+// BBHOST_PRECOMPILE_WORLD=0 (a test switch): none in the world - what is
+// queued waits for the next loading screen, as bb-hlsl's compiles do on an
+// integrated GPU (whose power budget the CPU shares); a draw that needs a
+// shader still queued translates it itself.
+const bool g_precompile_world_pause = [] {
+    const char* e = std::getenv("BBHOST_PRECOMPILE_WORLD");
+    return e && e[0] == '0';
+}();
 int precompile_limit_locked(const Precompiler& w) {
+    if (g_precompile_world_pause && !g_precompile_boost.load()) return 0;
     if (w.quiet_until != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() < w.quiet_until)
         return std::max(1, w.steady / 4);
     return g_precompile_boost.load() ? w.boot : w.steady;
