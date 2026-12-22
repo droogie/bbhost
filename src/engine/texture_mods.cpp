@@ -28,6 +28,14 @@ namespace fs = std::filesystem;
 // The walk's bounds: folders inside a textures folder (a pack's own folders, parts/WP_A_0400.tpf/), and files looked at.
 constexpr int kMaxDepth = 8;
 constexpr std::size_t kMaxFiles = 200000;
+// A file whose read failed is read again this long after (read_again); BBHOST_TEX_MODS_RETRY_MS=<ms> sets it (the unit test's).
+std::int64_t retry_read_ms() {
+    static const std::int64_t ms = [] {
+        const char* e = std::getenv("BBHOST_TEX_MODS_RETRY_MS");
+        return e && std::atoll(e) > 0 ? static_cast<std::int64_t>(std::atoll(e)) : std::int64_t{30000};
+    }();
+    return ms;
+}
 
 struct Index {
     std::unordered_map<std::string, std::shared_ptr<const Source>> by_name;   // "pack/entry", lower-case
@@ -88,6 +96,16 @@ std::int64_t mtime_of(const fs::directory_entry& e) {
     return ec ? 0 : static_cast<std::int64_t>(t.time_since_epoch().count());
 }
 
+// A file whose read failed when its texture was made (note_failed), retry_read_ms() ago or more: read again (a new Source,
+// which the next publish hands the texture) - not one left out for what the game does with its texture (exclude).
+std::int64_t steady_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+bool read_again(const Source& s) {
+    const std::int64_t at = s.read_failed_ms.load(std::memory_order_relaxed);
+    return at && steady_ms() - at >= retry_read_ms();
+}
+
 // One textures folder (`dir`, shown as `label`): its DDS files into `ix`, a name already there kept (the folders are
 // walked in the order that wins first). A file `known` holds unchanged (its length and time) keeps its Source - the
 // same object, which the images made from it keep - and its header is not read again. False: the walk stopped part
@@ -136,7 +154,8 @@ bool walk(const fs::path& dir, const std::string& label, Index& ix, std::uint32_
             const std::int64_t mtime = mtime_of(e);
             std::shared_ptr<const Source> src;
             if (known && !zec) {
-                if (auto k = known->by_path.find(p.string()); k != known->by_path.end() && k->second->size == size && k->second->mtime == mtime)
+                if (auto k = known->by_path.find(p.string()); k != known->by_path.end() && k->second->size == size && k->second->mtime == mtime &&
+                                                              !read_again(*k->second))
                     src = k->second;
             }
             if (!src) {
@@ -402,13 +421,20 @@ void note_made(const Source& s, std::uint64_t bytes, std::uint64_t game_bytes, b
 void note_failed(const Source& s) {
     g_failed_reads.fetch_add(1, std::memory_order_relaxed);
     s.failed.store(true, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (!g_failed.insert(s.id).second) return;
-    for (auto& kv : g_by_id) {
-        if (kv.second && kv.second->id == s.id) kv.second.reset();
+    s.read_failed_ms.store(steady_ms(), std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_failed.insert(s.id).second) return;
+        for (auto& kv : g_by_id) {
+            if (kv.second && kv.second->id == s.id) kv.second.reset();
+        }
     }
-    host_log("texture mods: %s could not be read when its texture was made (changed or gone since the start): the game's texture from now on",
-             s.shown.c_str());
+    // The image made from it holds zeros: the epoch makes it again from the game's data at its next bind
+    // (textures_follow_mods_locked, current() false for a failed file) - the views remembered for it go with it.
+    g_epoch.fetch_add(1, std::memory_order_release);
+    host_log("texture mods: %s could not be read when its texture was made (changed, gone or held by another program): the game's "
+             "texture until the file can be read - tried again in %lld s, or as soon as it changes",
+             s.shown.c_str(), static_cast<long long>(retry_read_ms() / 1000));
 }
 
 void exclude(const Source& s, const char* why) {

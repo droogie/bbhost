@@ -1,11 +1,14 @@
-// The mods folder's texture index (engine/texture_mods.cpp) with its watcher running, on a folder of its own: a walk
-// cut short by an error (the textures folder briefly a file, as a share or a drive gone for a moment lists) keeps the
-// index - the files are not taken for removed, the epoch does not move. The watcher's pause is shortened
-// (BBHOST_TEX_MODS_PAUSE_MS).
+// The mods folder's texture index (engine/texture_mods.cpp) with its watcher running, on a folder of its own:
+// - a walk cut short by an error (the textures folder briefly a file, as a share or a drive gone for a moment lists)
+//   keeps the index - the files are not taken for removed, the epoch does not move;
+// - a file that cannot be read when its texture is made moves the epoch at once (so the image made from it, zeros, is
+//   made again from the game's data) and is read again a while later: once it can be, it replaces the texture again.
+// The watcher's pause and the retry's delay are shortened (BBHOST_TEX_MODS_PAUSE_MS, BBHOST_TEX_MODS_RETRY_MS).
 #include "engine/texture_mods.h"
 #include "engine/texture_origin.h"
 #include "host/dds.h"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -59,6 +62,7 @@ bool wait_until(F&& ok, int ms) {
 
 int main() {
     setenv("BBHOST_TEX_MODS_PAUSE_MS", "40", 1);
+    setenv("BBHOST_TEX_MODS_RETRY_MS", "300", 1);
     const fs::path root = fs::temp_directory_path() / ("texture_mods_test-" + std::to_string(getpid()));
     fs::remove_all(root);
     fs::create_directories(root / "textures" / "pack.tpf");
@@ -89,6 +93,28 @@ int main() {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     CHECK(texture_mods::epoch() == e0);           // the same files: no change either
     CHECK(texture_mods::source_for(2) == b);
+
+    // A file that cannot be read as its texture is made (another program holds it): the game's texture at once, the
+    // file read again a while later and used again.
+    if (geteuid() != 0) {  // (root reads a file whatever its mode)
+        const fs::path fa = root / "textures" / "pack.tpf" / "a.dds";
+        chmod(fa.c_str(), 0);
+        std::vector<std::uint8_t> buf(8);
+        CHECK(!texture_mods::read_levels(*a, 0, buf.data(), {0}, {8}));
+        const std::uint64_t e1 = texture_mods::epoch();
+        texture_mods::note_failed(*a);                // as the texture cache's read does
+        CHECK(texture_mods::epoch() > e1);            // the image of zeros goes at the next submission
+        CHECK(!texture_mods::current(*a));
+        CHECK(texture_mods::source_for(1) == nullptr);
+        chmod(fa.c_str(), 0644);                      // free again, its length and time as they were
+        CHECK(wait_until([&] { auto s = texture_mods::source_for(1); return s && s != a; }, 3000));
+        const auto again = texture_mods::source_for(1);
+        CHECK(again && texture_mods::current(*again));
+        CHECK(again && texture_mods::read_levels(*again, 0, buf.data(), {0}, {8}) && buf[0] == 0x11);
+        CHECK(texture_mods::source_for(2) == b);      // the other file untouched
+    } else {
+        std::printf("texture_mods_test: the unreadable file's case skipped (running as root)\n");
+    }
 
     fs::remove_all(root);
     std::printf(g_fail ? "%d checks failed\n" : "texture_mods_test: ok\n", g_fail);

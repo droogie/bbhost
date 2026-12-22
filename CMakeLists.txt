@@ -1628,7 +1628,8 @@ if(UNIX)
   add_executable(dds_read_test tests/dds_read_test.cpp)
   target_include_directories(dds_read_test PRIVATE src)
   add_test(NAME dds_read_test COMMAND dds_read_test)
-  # The mods folder's texture index with its watcher: a walk cut short keeps the index (tests/texture_mods_test.cpp).
+  # The mods folder's texture index with its watcher: a walk cut short keeps the index; a file that cannot be read gives
+  # the texture back to the game's at once and is read again later (tests/texture_mods_test.cpp).
   add_executable(texture_mods_test tests/texture_mods_test.cpp src/engine/texture_mods.cpp)
   target_include_directories(texture_mods_test PRIVATE src)
   target_link_libraries(texture_mods_test PRIVATE Threads::Threads)

@@ -34,8 +34,12 @@ struct Source {
     std::int64_t mtime = 0;  // its time then (a re-walk reads the header again only when one of the two changed)
     gpu::dds::Info info;   // its header, checked
     std::uint32_t id = 0;  // 1-based, for the log
-    // Not read when its texture was made (note_failed): the surfaces made from it are made again from the game's data.
+    // Not read when its texture was made (note_failed), or left out (exclude): the surfaces made from it are made again
+    // from the game's data.
     mutable std::atomic<bool> failed{false};
+    // When its read failed (steady clock, ms; 0: never): a walk 30 s later reads it again as a new Source, which
+    // replaces the texture again if the file can be read by then (a file an editor or a scanner held for a moment).
+    mutable std::atomic<std::int64_t> read_failed_ms{0};
 };
 
 // Starts building the index: `root` the mods folder (its loose files win), `mod_dirs` the enabled mods' folders, the one
