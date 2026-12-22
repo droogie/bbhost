@@ -380,7 +380,7 @@ void arena_region(std::uint64_t pool, std::uint64_t region, std::uint64_t bytes)
         g_heap_hi.store(hi, std::memory_order_relaxed);
         g_heap_lo.store(lo, std::memory_order_release);
     }
-    heap_snap_region(lo, hi);  // stage 1d.1's snapshots with the lookups' answers known (host/gxvk_heapsnap.cpp), when on
+    heap_snap_region(lo, hi);  // stage 1d.1's snapshots with the lookups' answers known (host/gxvk_heapsnap.cpp)
     if (!proof_wanted() && !census()) return;  // the census counts today's path over the heap
     {
         std::lock_guard<std::mutex> lk(g_mu);

@@ -1989,8 +1989,8 @@ heap too - bbhost's copies of GX's renamed buffers and the game's main
 thread - and the CPU reads video memory at about 30 MB/s. The heap stays in
 host memory, where `=1` binds it.
 
-**The heap's constant buffers, snapshotted with no lookups (on by default;
-`BBHOST_GXVK_HEAP_SNAP=0` keeps today's path).** On a discrete GPU, binding
+**The heap's constant buffers, snapshotted with no lookups (always, since
+v0.2.42).** On a discrete GPU, binding
 the heap in place has the shaders read those constant buffers from host
 memory across the bus, where today's copies sit in video memory, so the GPU
 took 0.2-0.3 ms a flip more uncapped at Old Yharnam and the Nightmare of
@@ -2012,14 +2012,13 @@ binding: a GPU write noted over the heap, a copy version made into it, a twin
 made over it, its memory unmapped. The first such event is said in the log,
 and from it on every binding of the heap asks the lookups again; in the
 command processor's order it comes before any binding that could see it.
-`BBHOST_GXVK_HEAP_SNAP=compare` keeps today's path and checks each binding's
-lookups against the answers. The exit report counts the bindings that took
-the answers, the ones that did not by reason (stored to, empty or over 1 MiB,
-past the heap's end, a draw with CPU-written windows, snapshots off, a check
-that needs the lookups, no ring yet, after a trip), each guard, and with
-compare each disagreement. On an RTX 4070, uncapped, the command processor
-takes 0.46-0.49 ms a flip less at Old Yharnam, the Nightmare of Mensis and
-Central Yharnam, and Old Yharnam goes from 90.6 to 95.1 fps; at 60 it takes
+The exit report counts the bindings that took the answers, the ones that did
+not by reason (stored to, empty or over 1 MiB, past the heap's end, a draw
+with CPU-written windows, snapshots off, a check that needs the lookups, no
+ring yet, after a trip), and each guard. On an RTX 4070, uncapped, the
+command processor takes 0.46-0.49 ms a flip less at Old Yharnam, the
+Nightmare of Mensis and Central Yharnam, and Old Yharnam goes from 90.6 to
+95.1 fps; at 60 it takes
 up to 0.55 ms a flip less, with the GPU's time, the frames and the frame
 pacing unchanged.
 

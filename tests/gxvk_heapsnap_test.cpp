@@ -11,12 +11,11 @@
 // The guards must trip on any range that meets the heap - inside it, over
 // either edge, a byte in - and on nothing else, nor before the heap is known;
 // a trip must hold for the rest of the run, so that every binding of the heap
-// takes the lookups after it. With the switch off nothing may trip or count;
-// with compare the choice is the same and only the binding differs (render.cpp).
+// takes the lookups after it.
 // Stage 4's S5 asks the same answers for the draw pool's vertex copies
-// (heap_snap_known): known inside the heap at 1 alone, never past its end,
-// after a trip or before the heap is known.
-// Then fourteen deliberate mistakes, each of which must be caught.
+// (heap_snap_known): known inside the heap, never past its end, after a trip
+// or before the heap is known.
+// Then thirteen deliberate mistakes, each of which must be caught.
 // Built with GXVK_HEAPSNAP_TESTING and GXVK_HEAPSNAP_MUTANTS (CMakeLists.txt).
 #include "host/gxvk.h"
 
@@ -29,7 +28,6 @@ int g_heapsnap_mutant = 0;
 namespace {
 
 using u64 = std::uint64_t;
-using gxvk::HeapSnap;
 using gxvk::HeapSnapCase;
 
 int g_failed = 0;
@@ -136,14 +134,12 @@ void generated(u64 lo, u64 hi, std::mt19937_64& rng, long& step) {
     }
 }
 
-// The bindings' counts, the guards and the trip, in one mode.
-void counted(HeapSnap mode, long& step) {
+// The bindings' counts, the guards and the trip.
+void counted(long& step) {
     const u64 lo = 0x143400040, hi = lo + (160u << 20);
-    gxvk::heap_snap_test_reset(mode, lo, hi);
-    const bool on = mode != HeapSnap::kOff;
+    gxvk::heap_snap_test_reset(lo, hi);
     // Before anything: bindings in, out, and refused.
-    const bool in = gxvk::heap_snap_binding(lo + 0x1000, 256, false, false, true, false, true);
-    if (in != on) fail("a binding in the heap: the answers known with the switch on, nothing with it off", ++step);
+    if (!gxvk::heap_snap_binding(lo + 0x1000, 256, false, false, true, false, true)) fail("a binding in the heap: the answers not known", ++step);
     if (gxvk::heap_snap_binding(lo - 0x1000, 256, false, false, true, false, true)) fail("a binding below the heap took the answers", ++step);
     if (gxvk::heap_snap_binding(hi, 256, false, false, true, false, true)) fail("a binding at the heap's end took the answers", ++step);
     if (gxvk::heap_snap_binding(lo + 0x2000, 256, true, false, true, false, true)) fail("a stored-to binding took the answers", ++step);
@@ -151,22 +147,21 @@ void counted(HeapSnap mode, long& step) {
     auto k = gxvk::heap_snap_test_counts();
     u64 fell = 0;
     for (u64 f : k.fell) fell += f;
-    if (k.fast != (on ? 1u : 0u) || fell != (on ? 2u : 0u)) fail("the bindings' counts: one with the answers, two refused, none outside", ++step);
-    // Stage 4's S5 (the draw pool's vertex copies): the answers known for a range in the heap with the switch at 1 alone
-    // (compare keeps today's path), nothing outside it, past its end, empty or over 1 MiB; and nothing counted.
-    const bool known_on = mode == HeapSnap::kOn;
-    if (gxvk::heap_snap_known(lo + 0x1000, 256) != known_on) fail("the pool's answer for a range in the heap: known at 1 alone", ++step);
-    if (gxvk::heap_snap_known(lo, 1u << 20) != known_on) fail("the pool's answer for the heap's first MiB: known at 1 alone", ++step);
+    if (k.fast != 1u || fell != 2u) fail("the bindings' counts: one with the answers, two refused, none outside", ++step);
+    // Stage 4's S5 (the draw pool's vertex copies): the answers known for a range in the heap, nothing outside it, past
+    // its end, empty or over 1 MiB; and nothing counted.
+    if (!gxvk::heap_snap_known(lo + 0x1000, 256)) fail("the pool's answer for a range in the heap: not known", ++step);
+    if (!gxvk::heap_snap_known(lo, 1u << 20)) fail("the pool's answer for the heap's first MiB: not known", ++step);
     if (gxvk::heap_snap_known(lo - 4, 256)) fail("the pool's answer for a range starting below the heap", ++step);
     if (gxvk::heap_snap_known(hi, 16)) fail("the pool's answer for a range at the heap's end", ++step);
     if (gxvk::heap_snap_known(hi - 16, 32)) fail("the pool's answer for a range past the heap's end", ++step);
-    if (gxvk::heap_snap_known(hi - 16, 16) != known_on) fail("the pool's answer for the heap's last bytes: known at 1 alone", ++step);
+    if (!gxvk::heap_snap_known(hi - 16, 16)) fail("the pool's answer for the heap's last bytes: not known", ++step);
     if (gxvk::heap_snap_known(lo + 0x1000, 0)) fail("the pool's answer for an empty range", ++step);
     if (gxvk::heap_snap_known(lo + 0x1000, (1u << 20) + 4)) fail("the pool's answer for a range over 1 MiB", ++step);
     if (gxvk::heap_snap_tripped()) fail("tripped before any guard", ++step);
     const auto k2 = gxvk::heap_snap_test_counts();
     if (k2.fast != k.fast) fail("the pool's answers counted as bindings", ++step);
-    if (on && (k.fell[gxvk::kHeapSnapStored] != 1 || k.fell[gxvk::kHeapSnapPastEnd] != 1)) fail("each refusal counted by its reason", ++step);
+    if (k.fell[gxvk::kHeapSnapStored] != 1 || k.fell[gxvk::kHeapSnapPastEnd] != 1) fail("each refusal counted by its reason", ++step);
     // Guards that must not trip: below, ending at the start, at the end, after.
     gxvk::heap_written(gxvk::kHeapGuardGpuWrite, lo - 0x2000, 0x1000);
     gxvk::heap_written(gxvk::kHeapGuardGpuWrite, lo - 0x40, 0x40);
@@ -175,14 +170,7 @@ void counted(HeapSnap mode, long& step) {
     gxvk::heap_written(gxvk::kHeapGuardUnmap, lo + 0x1000, 0);
     k = gxvk::heap_snap_test_counts();
     if (k.tripped || k.guards[0] + k.guards[1] + k.guards[2] + k.guards[3]) fail("a guard tripped on a range that does not meet the heap", ++step);
-    if (on && !gxvk::heap_snap_binding(lo + 0x3000, 64, false, false, true, false, true))
-        fail("the answers lost without a trip", ++step);
-    if (!on) {
-        gxvk::heap_written(gxvk::kHeapGuardGpuWrite, lo + 0x1000, 64);
-        k = gxvk::heap_snap_test_counts();
-        if (k.tripped || k.guards[0]) fail("the switch off: a guard counted or tripped", ++step);
-        return;
-    }
+    if (!gxvk::heap_snap_binding(lo + 0x3000, 64, false, false, true, false, true)) fail("the answers lost without a trip", ++step);
     // A write one byte into the heap trips it, and the trip holds.
     gxvk::heap_written(gxvk::kHeapGuardGpuWrite, lo - 0x10, 0x11);
     k = gxvk::heap_snap_test_counts();
@@ -199,14 +187,14 @@ void counted(HeapSnap mode, long& step) {
         fail("the heap's last byte, a range over its start and the whole heap: each counted, and the trip held", ++step);
     // Each kind trips by itself.
     for (int what = 0; what < gxvk::kHeapGuards; ++what) {
-        gxvk::heap_snap_test_reset(mode, lo, hi);
+        gxvk::heap_snap_test_reset(lo, hi);
         gxvk::heap_written(static_cast<gxvk::HeapGuard>(what), lo + 0x8000 + static_cast<u64>(what) * 64, 64);
         k = gxvk::heap_snap_test_counts();
         if (!k.tripped || k.guards[what] != 1) fail("a guard kind did not trip on a range inside the heap", ++step);
         if (gxvk::heap_snap_binding(lo + 0x100, 64, false, false, true, false, true)) fail("the answers taken after a guard of its kind", ++step);
     }
     // Before the heap is known nothing trips, and a binding counts nothing.
-    gxvk::heap_snap_test_reset(mode, 0, 0);
+    gxvk::heap_snap_test_reset(0, 0);
     gxvk::heap_written(gxvk::kHeapGuardGpuWrite, lo + 0x1000, 64);
     if (gxvk::heap_snap_binding(lo + 0x1000, 64, false, false, true, false, true)) fail("the answers taken before the heap was known", ++step);
     if (gxvk::heap_snap_known(lo + 0x1000, 64)) fail("the pool's answer taken before the heap was known", ++step);
@@ -224,9 +212,7 @@ long run_all(std::mt19937_64& rng) {
         edges(h[0], h[1], step);
         generated(h[0], h[1], rng, step);
     }
-    counted(HeapSnap::kOff, step);
-    counted(HeapSnap::kOn, step);
-    counted(HeapSnap::kCompare, step);
+    counted(step);
     return step;
 }
 
@@ -254,8 +240,7 @@ int main() {
                                     "no ring ignored",
                                     "a guard that counts but does not trip",
                                     "the pool's answer known for a range past the heap's end",
-                                    "the pool's answer known after a trip",
-                                    "the pool's answer known with the switch at compare"};
+                                    "the pool's answer known after a trip"};
     int caught = 0;
     const int mutants = static_cast<int>(sizeof kMutants / sizeof kMutants[0]) - 1;
     g_quiet = true;

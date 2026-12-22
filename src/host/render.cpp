@@ -19658,8 +19658,7 @@ std::atomic<std::uint64_t> g_pool_mirror_stops[kOwners] = {};  // the pool's 'mi
 // and untripped: no GPU write, copy version or twin over it, its memory mapped).
 bool recorded_in_heap(std::uint64_t va, std::uint64_t bytes) {
     std::uint64_t lo = 0, hi = 0;
-    return gxvk::heap_snap_mode() != gxvk::HeapSnap::kOff && gxvk::upload_heap(&lo, &hi) && va >= lo && va < hi && bytes <= hi - va &&
-           !gxvk::heap_snap_tripped();
+    return gxvk::upload_heap(&lo, &hi) && va >= lo && va < hi && bytes <= hi - va && !gxvk::heap_snap_tripped();
 }
 // A GX draw's vertex slot `slot` whose record starts at `va`: vtx_recorded::Class, -1 when it is not GX's changing data.
 int recorded_class(const GxDrawObjects& o, std::uint32_t slot, std::uint64_t va) {
@@ -20392,25 +20391,18 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         bool in_heap = false;
         if (outcome == kUnmapped && arena_here() && gxvk::arena_bind(base, bytes, g.flushes, gxvk::kUseConstant, b.written))
             in_heap = heap_located_locked(base, bytes, loc);  // (one it does not bind is counted there)
-        // The rest of GX's upload heap (stage 1d.1, BBHOST_GXVK_HEAP_SNAP=1): a
-        // renamed copy is snapshotted below with the lookups' answers known - no
-        // copy version (the heap is a copy-back's source, never its
-        // destination), no twin, no GPU write still to land, mapped - which
-        // host/gxvk_heapsnap.cpp watches at the writers instead. `known`: those
-        // answers taken; `check` (=compare): the lookups asked, and checked
-        // against them.
+        // The rest of GX's upload heap (stage 1d.1): a renamed copy is
+        // snapshotted below with the lookups' answers known - no copy version
+        // (the heap is a copy-back's source, never its destination), no twin,
+        // no GPU write still to land, mapped - which host/gxvk_heapsnap.cpp
+        // watches at the writers instead. `known`: those answers taken.
         static const bool snapshots_on = [] {
             const char* e = std::getenv("BBHOST_CB_SNAPSHOT");
             return !(e && e[0] == '0');
         }();
-        static const bool heap_snap = gxvk::heap_snap_wanted();
-        bool known = false, check = false;
-        if (!in_heap && outcome == kUnmapped && heap_snap &&
-            gxvk::heap_snap_binding(base, bytes, b.written, !t_draw_windows.empty(), snapshots_on, cb_proof::g_on || glitch_watching_draw(),
-                                    g_cb_ring_made)) {
-            known = gxvk::heap_snap_mode() == gxvk::HeapSnap::kOn;
-            check = !known;
-        }
+        bool known = !in_heap && outcome == kUnmapped &&
+                     gxvk::heap_snap_binding(base, bytes, b.written, !t_draw_windows.empty(), snapshots_on,
+                                             cb_proof::g_on || glitch_watching_draw(), g_cb_ring_made);
         // A table in GX's ring (gx_ring_place) - read through a pointer pair
         // when the pipeline's lean variant is not built yet and the draw builds
         // all of its user data's tables - holds bytes this draw's own build
@@ -20452,7 +20444,6 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             loc = Located{};
         } else if (!in_heap && outcome == kUnmapped && !known) {
             version = copy_version_lookup_locked(base, bytes, &loc);
-            if (check && version != kCopyVersionNone) gxvk::heap_snap_disagree(gxvk::kHeapDiffCopyVersion, base, bytes);
             if (version != kCopyVersionNone) gxvk_lists::note_order(gxvk_lists::kOrderCbVersion);
         }
         if (version == kCopyVersionStraddles) {
@@ -20476,11 +20467,6 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             }
             return pending_known == 1;
         };
-        if (check) {  // =compare: today's lookups, against the heap's answers
-            if (gpu_pending()) gxvk::heap_snap_disagree(gxvk::kHeapDiffGpuWrite, base, bytes);
-            if (!hle_kernel_va_mapped(base, bytes)) gxvk::heap_snap_disagree(gxvk::kHeapDiffUnmapped, base, bytes);
-            if (twin_covers_locked(base, bytes)) gxvk::heap_snap_disagree(gxvk::kHeapDiffTwin, base, bytes);
-        }
         // BBHOST_GXVK_HOMES=compare: the bytes today's path binds - a copy version's, else guest memory's when nothing is
         // still to land on it - against what the home would hold here.
         if (home_handle && !gxvk_homes::bind_on() && gxvk_homes::made_on() && outcome == kUnmapped && !b.written && !in_window) {

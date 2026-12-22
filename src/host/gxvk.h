@@ -291,13 +291,9 @@ bool upload_heap(std::uint64_t* lo, std::uint64_t* hi);
 // the heap, a copy version made into it, a twin made over it, its memory
 // unmapped (heap_written). The first such event is said once and counted, and
 // from it on every binding of the heap asks again - in the command processor's
-// order, so before any binding that could see what it did.
-// BBHOST_GXVK_HEAP_SNAP: unset or 1 (the default) the answers known; 0
-// today's path; compare: today's path, with each binding's lookups checked
-// against the known answers (counted by kind, the first few said).
-enum class HeapSnap : int { kOff = 0, kOn = 1, kCompare = 2 };
-HeapSnap heap_snap_mode();
-inline bool heap_snap_wanted() { return heap_snap_mode() != HeapSnap::kOff; }
+// order, so before any binding that could see what it did. Always on since
+// v0.2.42 (BBHOST_GXVK_HEAP_SNAP=0, today's path, and =compare, its check
+// against the lookups, are gone).
 // A constant-buffer binding as the command processor has it, for the choice.
 struct HeapSnapCase {
     std::uint64_t lo = 0, hi = 0;       // the heap's bounds (lo 0: not known yet)
@@ -318,32 +314,28 @@ enum HeapSnapWhy : int {
 };
 int heap_snap_class(const HeapSnapCase& c);
 // At a constant buffer's binding (resolve_stage_buffers, the renderer's lock
-// held), with BBHOST_GXVK_HEAP_SNAP set: the choice for [base, +bytes), counted.
-// True: the binding takes the snapshot with the answers known (=1), or has its
-// lookups checked against them (compare).
+// held): the choice for [base, +bytes), counted. True: the binding takes the
+// snapshot with the answers known.
 bool heap_snap_binding(std::uint64_t base, std::uint64_t bytes, bool stored, bool windows, bool snapshots, bool check, bool ring);
 // Stage 4's S5 (render.cpp list_vertex_snapshot, any thread): whether the
 // heap's answers are known for [base, +bytes) - the heap's whole, at most the
-// snapshot's 1 MiB, the answers taken (=1) and no guard tripped - and whether a
-// guard has tripped (from then on for the run).
+// snapshot's 1 MiB, and no guard tripped - and whether a guard has tripped
+// (from then on for the run).
 bool heap_snap_known(std::uint64_t base, std::uint64_t bytes);
 bool heap_snap_tripped();
 // The writers': what would make an answer wrong for the heap's bindings. A
 // range that meets the heap trips the guard; anything else returns at once.
 enum HeapGuard : int { kHeapGuardGpuWrite, kHeapGuardCopyVersion, kHeapGuardTwin, kHeapGuardUnmap, kHeapGuards };
 void heap_written(HeapGuard what, std::uint64_t va, std::uint64_t bytes);
-// Compare: a lookup's answer, for a binding the choice took, that is not the known one.
-enum HeapSnapDiff : int { kHeapDiffCopyVersion, kHeapDiffTwin, kHeapDiffGpuWrite, kHeapDiffUnmapped, kHeapDiffs };
-void heap_snap_disagree(HeapSnapDiff what, std::uint64_t va, std::uint64_t bytes);
 // The heap's bounds are known (the pool's init, through arena_region): its first line.
 void heap_snap_region(std::uint64_t lo, std::uint64_t hi);
 // The exit report (gx_resources_report calls it).
 void heap_snap_report();
 #ifdef GXVK_HEAPSNAP_TESTING
-// tests/gxvk_heapsnap_test.cpp: everything forgotten, the mode and the heap set.
-void heap_snap_test_reset(HeapSnap mode, std::uint64_t lo, std::uint64_t hi);
+// tests/gxvk_heapsnap_test.cpp: everything forgotten, and the heap set.
+void heap_snap_test_reset(std::uint64_t lo, std::uint64_t hi);
 struct HeapSnapTestCounts {
-    std::uint64_t fast = 0, fell[kHeapSnapWhys] = {}, guards[kHeapGuards] = {}, diffs[kHeapDiffs] = {};
+    std::uint64_t fast = 0, fell[kHeapSnapWhys] = {}, guards[kHeapGuards] = {};
     bool tripped = false;
 };
 HeapSnapTestCounts heap_snap_test_counts();

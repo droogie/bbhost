@@ -2478,17 +2478,16 @@ void gx_resources_install(ElfImage* image) {
 void gx_resources_install_late(ElfImage* image) {
     if (!g_gx_res_after_thunk) return;
     texture_origin_prepare();  // the map folders' texture names, before the first texture is made
-    // The upload heap's pool, for the census and GX on Vulkan's arena: ours of
-    // its init tells the host of it (the entry above); the game's is hooked at
-    // its prologue for the census (the arena then has no heap: today's path).
-    if (gxvk::census() || gxvk::arena_proof_wanted() || gxvk::heap_snap_wanted()) {
-        if (decomp_placed("gx_upload_pool_init") == 1) {
-            decomp_gx::g_upload_region_entry = hle_wrap_fn(reinterpret_cast<void*>(&upload_region_entry));
-        } else if (gxvk::census()) {
-            const std::uint64_t at = image->mem.slide + (kPoolInit - kPreferredGuestSlide);
-            if (!engine_prologue_hook(image, at, kPoolInitPrologue, sizeof(kPoolInitPrologue), reinterpret_cast<void*>(&pool_init_hook), 0))
-                host_log("gx-resources: 0x%llx is not the prologue expected; not hooked", static_cast<unsigned long long>(kPoolInit));
-        }
+    // The upload heap's pool, for the heap's snapshots, the census and GX on
+    // Vulkan's arena: ours of its init tells the host of it (the entry above);
+    // the game's is hooked at its prologue for the census (the arena then has
+    // no heap: today's path).
+    if (decomp_placed("gx_upload_pool_init") == 1) {
+        decomp_gx::g_upload_region_entry = hle_wrap_fn(reinterpret_cast<void*>(&upload_region_entry));
+    } else if (gxvk::census()) {
+        const std::uint64_t at = image->mem.slide + (kPoolInit - kPreferredGuestSlide);
+        if (!engine_prologue_hook(image, at, kPoolInitPrologue, sizeof(kPoolInitPrologue), reinterpret_cast<void*>(&pool_init_hook), 0))
+            host_log("gx-resources: 0x%llx is not the prologue expected; not hooked", static_cast<unsigned long long>(kPoolInit));
     }
     const int placed = decomp_placed("gx_create_buffer");
     if (placed) {
