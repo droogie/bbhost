@@ -20,8 +20,6 @@
 // first: a range its library rewrites every frame (a sprite that moves) is
 // drawn from its snapshot as before and never fills the buffer, while the
 // full-screen triangles every frame draws are copied at their second frame.
-// BBHOST_MW_COPIES=0: none made - every such range is copied as its draw
-// records (the snapshot ring), as one seen for the first time is.
 //
 // The buffer is memory the CPU writes and the GPU only reads: on a discrete
 // GPU staged (rings_staged: device-local, a copy going across with the
@@ -157,16 +155,8 @@ bool find(std::uint32_t bytes, const Key& key, Located& out) {
     return false;
 }
 
-bool on() {
-    static const bool v = [] {
-        const char* e = std::getenv("BBHOST_MW_COPIES");
-        return !(e && e[0] == '0');
-    }();
-    return v;
-}
-
 bool make_locked(std::uint64_t va, std::uint32_t bytes, Located& out, bool index) {
-    if (!on() || !va || !bytes || bytes > (1u << 20) || !hle_kernel_va_mapped(va, bytes)) return false;
+    if (!va || !bytes || bytes > (1u << 20) || !hle_kernel_va_mapped(va, bytes)) return false;
     // A vertex record's copy lies on its own low byte (host/vertex_plan.h vertex_copy_pad): the same bytes at
     // another low byte are another copy.
     Key key = key_of(va, bytes);

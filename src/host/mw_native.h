@@ -22,36 +22,14 @@
 
 namespace mw_native {
 
-// A switch's mode: 0, 1 or 2 as set; unset, empty or anything else, its default.
-inline int mode_of(const char* value, int fallback) {
-    if (!value || !*value || value[1] || value[0] < '0' || value[0] > '2') return fallback;
-    return value[0] - '0';
-}
-inline int env_mode(const char* name, int fallback) { return mode_of(std::getenv(name), fallback); }
-
 // The library a middleware draw's objects are (GxDrawObjects::middleware); kWrapper: the wrapper's own draws (the
 // gamma pass, the present draw), whose objects are no library's.
 enum : std::uint8_t { kYebis = 1, kScaleform = 2, kWrapper = 3 };
 
-// BBHOST_SF_KNOWN_VERTEX: Scaleform's vertex records as memory whose bytes are known - written into its mesh cache on
-// the CPU before the draw's call, the memory used again only after the draw's fence - each copied as its draw
-// records, the bytes it reads (1, the default), as YEBIS's geometry is; 0: bound as before, through the buffer
-// shadow's mirror of the mesh cache and its write watch; 2 (compare): as before, each copy 1 would make checked at
-// the draw against the bytes the old way binds and against the draw's indices read again (render.cpp
-// mw_known_compare_locked).
-inline int sf_known_vertex() {
-    static const int mode = env_mode("BBHOST_SF_KNOWN_VERTEX", 1);
-    return mode;
-}
-
-// BBHOST_WRAPPER_KNOWN: the wrapper's own draws' vertex records (from the vertex table the wrapper wrote) and index
-// data as memory whose bytes are known - the full-screen geometry of the gamma pass and the present draw, written once
-// and never again - each copied as its draw records (1, the default), as Scaleform's; 0: read in place as before;
-// 2 (compare): as before, each vertex copy 1 would make checked as BBHOST_SF_KNOWN_VERTEX=2 checks Scaleform's.
-inline int wrapper_known() {
-    static const int mode = env_mode("BBHOST_WRAPPER_KNOWN", 1);
-    return mode;
-}
+// Scaleform's vertex records are memory whose bytes are known - written into its mesh cache on the CPU before the
+// draw's call, the memory used again only after the draw's fence - each copied as its draw records, the bytes it reads,
+// as YEBIS's geometry is. So are the wrapper's own draws' vertex records (from the vertex table the wrapper wrote) and
+// index data: the full-screen geometry of the gamma pass and the present draw, written once and never again.
 
 // A binding a middleware draw's records name as memory whose answers are
 // known - the bytes its library wrote on the CPU before the draw and keeps

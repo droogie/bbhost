@@ -2538,10 +2538,8 @@ struct Key {
 Key key_of(std::uint64_t va, std::uint32_t bytes);                 // the bytes [va, va + bytes) hold now
 bool find(std::uint32_t bytes, const Key& key, Located& out);      // any thread
 // The command processor, under g.mu: the copy of [va, va + bytes) by its bytes (`index`: an index range's, on a
-// 256-byte line; a vertex record's on its own low byte). BBHOST_MW_COPIES=0: none made (the caller copies the range
-// as its draw records).
+// 256-byte line; a vertex record's on its own low byte).
 bool make_locked(std::uint64_t va, std::uint32_t bytes, Located& out, bool index);
-bool on();  // BBHOST_MW_COPIES (on unless 0)
 std::string report();
 }  // namespace mw_copies
 // compare: a coverage canary for a draw proven to write all of target `t` (copy_elide_decide_locked) - `t` filled with the

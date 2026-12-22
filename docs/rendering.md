@@ -795,14 +795,13 @@ path at all:
   the bytes it reads: Scaleform writes a mesh into its mesh cache on the CPU
   before the draw's call and uses that memory again only after the draw's
   fence, so the bytes at the call are the draw's, with no mirror of the mesh
-  cache and no write watch over it (`BBHOST_SF_KNOWN_VERTEX=0`: through the
-  mirror, as before; `=2`: that, with each copy checked). The bytes go into
-  the buffer YEBIS's go into, once by their contents. On an RTX 4070 at
-  1080p, uncapped, the menus ran level with the mirror path (221.6 against
-  222.3 fps, each side's runs inside the other's range) with the command
+  cache and no write watch over it. The bytes go into the buffer YEBIS's go
+  into, once by their contents. On an RTX 4070 at 1080p, uncapped, the menus
+  ran level with the mirror path of v0.2.41 and before (221.6 against 222.3
+  fps, each side's runs inside the other's range) with the command
   processor's two threads 4 to 5 points of a core less busy; copying the
-  bytes at each draw instead (`BBHOST_MW_COPIES=0`) cost those threads 4 to
-  5.5 points more, for frame rates within 1% either way. A draw the records
+  bytes at each draw instead cost those threads 4 to 5.5 points more, for
+  frame rates within 1% either way. A draw the records
   cannot express is drawn from the inputs built
   at its call, as the utility draws through the Gnm wrapper (the gamma pass,
   the present draw) are, counted by reason on the `gx-scaleform: by
@@ -810,8 +809,7 @@ path at all:
   (the `gx-scaleform census` lines). The wrapper's own draws' full-screen
   geometry - the vertex records of the table the wrapper wrote, and its
   indices - is written once and never again, and is copied as the draw
-  records too, not read in place (`BBHOST_WRAPPER_KNOWN=0`: read in place,
-  as before; `=2`: that, with each copy checked).
+  records too, not read in place.
   Every menu's stage is 1920x1080 and is shown whole and centred, so on a
   screen that is not 16:9 the layers made as large as the stage - the dark
   behind the Start menu, a menu's wall, the gradients under dialogue and an
@@ -2133,12 +2131,10 @@ another thread before the capture read it.
 | `BBHOST_VERTEX_SHARE_CHECK=1` | each copy as recorded that a later draw of the same recording binds again checked against the memory it was copied from, at that draw: the counts at the end of the `vertex data as recorded` line, the first differing ones logged |
 | `BBHOST_COPYBACK_WATCH=1` | (Linux) each copy-back the command processor makes into a dynamic buffer closed to the CPU - every 4 KiB page of it in every view, inaccessible - until the copy's submission has run: a CPU access to it is counted (in the range or beside it, read or write, by which thread, the first few named) and let through one instruction at a time; a Map handing the buffer's memory out in that time is counted; a buffer the CPU reached keeps its later copy-backs on the old path; the counts in the `access watch` line |
 | `BBHOST_KNOWN_WATCH=1` | (Linux) the same watch over each vertex record of a middleware draw copied as known memory (YEBIS's, Scaleform's), from the copy until the draw's submission has run: an access in the range is the library touching bytes it keeps for the draw; the counts in the `access watch` line |
-| `BBHOST_SF_KNOWN_VERTEX=2`, `BBHOST_WRAPPER_KNOWN=2` | Scaleform's vertex records through the mirror of its mesh cache as before (the wrapper's own draws': read in place as before), each checked against the copy the default makes: its bytes against what the old way binds (a snapshot's copy, else guest memory), and its range against the draw's highest vertex read again from every index; the counts on the `render:` line after the middleware's, the first differences logged; with it, a vertex record bound from a copy version or a window is an error on the exit report's line |
 | `BBHOST_COPY_ELIDE=compare` | the copies left unmade are made as well, and at each one's end its source is compared with its destination on the GPU: a difference is a write that reached the source unnoticed (counted and logged; `=0` makes every copy where the game asks for it) |
 | `BBHOST_TEX_FORGET=compare` | with copies left unmade: at each exchange of two targets' images the tables of views are walked whole, each entry of either target looked up in the lists the exchange goes by, and each view given the other image's is resolved again at its next binding; both counts of differences belong at 0 |
 | `BBHOST_FP_CONTRACT=1` (`ps`, `cs`) | the game's pixel and compute shaders (or one of them) reach the driver without their `NoContraction` decorations, so it may fuse a multiply and the add after it (`src/host/fp_contract.h`): what the lifts' exact arithmetic costs a GPU whose only fast multiply-add is a fused one. A pixel shader that writes its depth and the stages that make positions keep theirs |
 | `BBHOST_CB_RANGE_CHECK=1` | a lifted shader checks each dword it reads from a uniform buffer against the buffer's range (0 at or past it), and a buffer shorter than what the shader reads is bound as a uniform buffer too. By default there is no check and such a buffer is left a storage buffer (each such pipeline named once in the log, and counted in the exit report). Translations and lifts made with it are kept apart in the cache |
-| `BBHOST_MW_COPIES=0` | the middleware's known vertex and index bytes copied at each draw that reads them, not once by their contents |
 | `BBHOST_RINGS_STAGED_TIME=1` | the staged rings' copies timed on the GPU where they run in a command buffer of their own on the graphics queue (`BBHOST_RINGS_STAGED=graphics`: a timestamp before and one after them); the average, the longest and the time a flip in the `gpu: staged rings:` line |
 | `BBHOST_UPSCALE_CHECK=4` + `tools/upscale_check.py` | the upscalers' reprojection check, with an upscaler on and `BBHOST_UPSCALE_JITTER=0`: in place of the upscaler's picture, green where the motion explains how the scene changed since the last frame, red where it does not, blue where a surface came from off the screen; every 30 frames the log has red's share of what changed, over the picture and in sixteen bands of its width, and the tool sums it over the windows where the picture moved |
 | `bbhost --stream-selftest[=N]` | checks the command stream headless against a CPU model, N rounds (16 by default), and exits with 0 when it matched; run it with `BBHOST_VK_VALIDATE=1` too |
