@@ -112,6 +112,11 @@ Known issues:
 - About one in four first summons fail and have to be repeated.
 - The cause of a GPU hang reported on an AMD RX 580 (Polaris) under Windows is
   not yet known.
+- With frame generation on, on an NVIDIA card under Windows, a frame handed to
+  the graphics driver can, rarely, never come back, a few seconds after a
+  loading screen: the game freezes, and Windows ends that bbhost only when it
+  restarts (the next start says so). Seen over Remote Desktop so far; the cause
+  is not yet known.
 
 See [docs/rendering.md](docs/rendering.md) for the graphics in detail and
 [docs/decomp.md](docs/decomp.md) for which game functions have been rewritten.
