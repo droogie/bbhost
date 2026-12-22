@@ -17,6 +17,7 @@
 #include "engine/np_test.h"
 #include "engine/gx_resources.h"
 #include "engine/params.h"
+#include "engine/facegen_jobs.h"
 #include "engine/fmod_ring.h"
 #include "engine/sf_text_layout.h"
 #include "engine/sf_heap_probe.h"
@@ -542,6 +543,7 @@ void exit_reports() {
     mouse_camera_report();
     exit_step("fmod_ring_report");
     fmod_ring_report();
+    facegen_jobs_report();
     exit_step("sf_text_layout_report");
     sf_text_layout_report();
     exit_step("the reports written");
