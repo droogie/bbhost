@@ -2425,6 +2425,9 @@ VkImageViewType view_type(std::uint32_t type, bool& arrayed, bool& cube) {
 }
 
 }  // namespace
+// (In BBHOST_TEX_DETILE=gpu's mode an upload is untiled by the GPU from its import, a read nothing notes: no copy is made
+// on the command processor under it.)
+bool tex_write_wait_on() { return g_tex_write_wait && detile_on_cpu(); }
 
 std::uint32_t tsharp_dim(std::uint32_t type, bool& arrayed) {
     bool cube;
@@ -5648,6 +5651,31 @@ bool float_clearable(VkFormat f) {
             return false;
     }
 }
+int textures_wait_preps_over_locked(std::uint64_t va, std::uint64_t bytes) {
+    if (!bytes || !surface_pages(va, va + bytes)) return 0;
+    int waited = 0;
+    const auto settle = [&](const std::shared_ptr<TexturePrep>& p) {
+        if (!p || prep_done(*p)) return;
+        prep_census::timed_wait(*p, 0);
+        ++waited;
+    };
+    const std::uint64_t end = va + bytes;
+    const std::uint64_t first = va > kLargeSurfaceSrc ? va - kLargeSurfaceSrc : 0;
+    for (auto kv = g_surfaces.lower_bound(first); kv != g_surfaces.end() && kv->first < end; ++kv) {
+        Surface& sf = kv->second;
+        if (sf.total_src > kLargeSurfaceSrc || !sf.total_src || sf.base + sf.total_src <= va) continue;  // (the large ones below)
+        settle(sf.prep);
+        if (sf.pending) settle(sf.pending->prep);
+    }
+    const std::uint64_t large_first = va > g_max_large_src ? va - g_max_large_src : 0;
+    for (auto kv = g_large_surfaces.lower_bound(large_first); kv != g_large_surfaces.end() && kv->first < end; ++kv) {
+        Surface& sf = *kv->second;
+        if (sf.base + sf.total_src <= va) continue;
+        settle(sf.prep);
+        if (sf.pending) settle(sf.pending->prep);
+    }
+    return waited;
+}
 int textures_fill_surfaces_locked(std::uint64_t va, std::size_t bytes, const float rgba[4]) {
     if (!bytes || !surface_pages(va, va + bytes)) return 0;
     int cleared = 0;
@@ -7860,9 +7888,9 @@ std::atomic<std::uint64_t> g_marks_outside_resource{0};  // GX textures a write 
 // ones logged (surface, write range, resource range).
 std::map<const char*, std::uint64_t> g_identity_marks;  // under g.mu; the sources are literals
 int g_identity_marks_logged = 0;
-int mark_surfaces_dirty_locked(std::uint64_t va, std::size_t bytes, bool memory_written, const char* source) {
+int mark_surfaces_dirty_locked(std::uint64_t va, std::size_t bytes, bool memory_written, const char* source, bool by_gpu) {
     if (!bytes) return 0;
-    shadow_written_locked(va, bytes, true);  // GPU copies and fills land here too
+    shadow_written_locked(va, bytes, by_gpu);  // GPU copies and fills land here too (and the command processor's own)
     // A copy into a GX texture's memory writes that texture as a Map does: its write sequence moves (engine/gx_written.h)
     // - also for one with no image yet, whose first content is then its memory's (nodata_first_content_locked).
     if (memory_written) gx_note_memory_written(va, bytes);

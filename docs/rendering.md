@@ -597,16 +597,19 @@ nothing waits for it, and no texture needs untile scratch in video memory or
 an import of its memory to be read through (`BBHOST_TEX_DETILE`: `gpu`
 untiles each upload on the GPU through untile scratch, as up to v0.2.40;
 `compare` has the GPU untile the same bytes beside the CPU's and compares the
-two once the submission has run). Where a copy into a texture's own bytes has
-yet to run on the GPU - a target copied into a texture made without data at a
-load, every frame of a movie copied into its luma and chroma textures just
-before it is drawn - the upload waits for that copy's submission (submitted
-first if it is the one being recorded) and detiles on the CPU, and such a
-texture is not made ahead; the exit report counts those waits at loading
-screens and in play, with the longest of each, and the log names the first
-few. A write on the texture's pages alone - a neighbour's - is not waited for
+two once the submission has run). A copy into a texture's whole memory from
+memory the CPU wrote - every frame of a movie, copied into its luma and chroma
+textures just before it is drawn - is made by the command processor itself,
+in stream order, as the dynamic buffers' copy-backs are, so the texture's
+upload reads it at once. Where another copy into a texture's own bytes has yet
+to run on the GPU - a target copied into a texture made without data, at a
+load - the upload waits for that copy's submission (submitted first if it is
+the one being recorded) and detiles on the CPU, and such a texture is not made
+ahead; the exit report counts those waits at loading screens and in play,
+with the longest of each, and the log names the first few. A write on the
+texture's pages alone - a neighbour's - is not waited for
 (`BBHOST_TEX_WRITE_WAIT=0`: the GPU reads the memory after the copy, through
-its import, as up to v0.2.41). A texture made without data is not uploaded from the memory under it,
+its import, and copies the movie's frames itself, as up to v0.2.41). A texture made without data is not uploaded from the memory under it,
 which holds nothing of its own - often an older target's pixels: its image is
 cleared to zero, takes the colour of the fill its resource was cleared with
 before it had an image, or takes a target drawn there at its size and format

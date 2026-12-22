@@ -3029,7 +3029,17 @@ bool tsharp_sample_as_2d(std::uint32_t type, std::uint32_t base_array, std::uint
 // image to image: the surfaces under it are not marked, so nothing hashes
 // their memory for a change that is not there.
 // `source` names the writer for the census of what marks GX textures.
-int mark_surfaces_dirty_locked(std::uint64_t va, std::size_t bytes, bool memory_written = true, const char* source = "other");
+// `by_gpu`: false for a write the command processor made itself (no GPU write
+// to land on the range: an upload reads it at once).
+int mark_surfaces_dirty_locked(std::uint64_t va, std::size_t bytes, bool memory_written = true, const char* source = "other",
+                               bool by_gpu = true);
+// BBHOST_TEX_WRITE_WAIT (textures.cpp): an upload with a GPU write over its own bytes waits for it and is detiled on the
+// CPU (true, the default), or the GPU untiles it after the write (false; also in BBHOST_TEX_DETILE=gpu's mode).
+bool tex_write_wait_on();
+// Before the command processor writes guest memory a texture's upload may still be reading on the prep pool (its
+// detile reads the memory there; only the submission waits for it): the preps of the surfaces over [va, va+bytes)
+// not done yet - a bind's or a refresh's (Surface::prep) and a made-ahead one's - are waited for. How many were.
+int textures_wait_preps_over_locked(std::uint64_t va, std::uint64_t bytes);
 // Whether a cached surface overlaps the range. Caller holds the GPU lock.
 bool surfaces_may_cover_locked(std::uint64_t va, std::size_t bytes);
 // GX's dynamic-buffer copy-backs as copy versions (gpu.cpp): the bytes
