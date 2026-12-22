@@ -605,6 +605,7 @@ const bool g_hold_written = [] {
 }();
 constexpr std::uint64_t kHeldCatchUpBytes = 128ull << 20;
 constexpr std::uint64_t kHeldCatchUpNs = 2'000'000'000ull;
+constexpr std::uint64_t kHeldWalkNs = 500'000'000ull;  // give_back_for_room
 std::mutex g_held_mu;
 held_memory::HeldList* const g_held = new held_memory::HeldList;  // under g_held_mu; never destroyed
 std::atomic<std::uint64_t> g_held_catch_ups{0}, g_held_catch_ups_left{0}, g_held_bad_heap{0}, g_held_heap_changed{0}, g_held_no_heap{0},
@@ -740,22 +741,28 @@ std::uint64_t give_back_ready(std::uint64_t done, std::uint64_t walked) {
     return given;
 }
 
-// A creation that failed for room with memory held: what a GPU catch-up can give back given back - the GPU caught up
-// with first when that can give some of it back (catch_up_first, any amount held), then what is ready. The bytes held
-// before (`held`; 0: nothing held, the heap's own failure) and the bytes given back. Where the creator's own entry
-// gives back - its return, or ours of CreateBuffer between its two calls of the resource maker - holding no lock of
-// the creator's (it has let its device lock go) nor of ours: the catch-up waits for the GPU as the entry's does, with
-// nothing the command processor needs to walk on held.
+// A creation that failed for room with memory held: all of it that can go back given back - the command processor
+// waited for until it has walked past every release (what it has not walked past cannot go back, and the creator is
+// called once more only once; kHeldWalkNs at most, as it may wait for a label this thread has yet to write), the GPU
+// caught up with when that can give some of it back (catch_up_first, any amount held), then what is ready. The bytes
+// held before (`held`; 0: nothing held, the heap's own failure) and the bytes given back. Where the creator's own
+// entry gives back - its return, or ours of CreateBuffer between its two calls of the resource maker - holding no lock
+// of the creator's (it has let its device lock go) nor of ours: both waits are for threads that need nothing held here.
 std::uint64_t give_back_for_room(std::uint64_t* held, bool* caught_up) {
     *held = 0;
     *caught_up = false;
     if (!g_hold_written) return 0;
+    std::uint64_t need = 0;
     {
         std::lock_guard<std::mutex> lk(g_held_mu);
         *held = g_held->bytes();
+        need = g_held->walk_of_all();
     }
     if (!*held) return 0;
-    std::uint64_t done = host_gpu_submissions_completed(), walked = hle_gnm_walked_floor();
+    std::uint64_t walked = hle_gnm_walked_floor();
+    for (const std::uint64_t t0 = now_ns(); walked < need && now_ns() - t0 < kHeldWalkNs; walked = hle_gnm_walked_floor())
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::uint64_t done = host_gpu_submissions_completed();
     {
         std::lock_guard<std::mutex> lk(g_held_mu);
         *caught_up = g_held->catch_up_first(0, done, walked);

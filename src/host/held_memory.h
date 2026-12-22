@@ -251,6 +251,15 @@ public:
         return false;
     }
 
+    // The submission the command processor must have walked for all that is held to be asked about (0: nothing held):
+    // what a creation that failed for room waits for, as none of what it has not walked past can go back.
+    std::uint64_t walk_of_all() const {
+        std::uint64_t most = 0;
+        for (const Held& h : held_)
+            if (HELD_MEMORY_MUTANT(25) ? !most || h.walk_need < most : h.walk_need > most) most = h.walk_need;  // (25: the first only)
+        return most;
+    }
+
     std::size_t size() const { return held_.size(); }
     std::uint64_t bytes() const { return bytes_; }
     std::uint64_t most() const { return most_; }

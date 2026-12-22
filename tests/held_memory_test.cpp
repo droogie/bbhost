@@ -222,6 +222,15 @@ void check_catch_up() {
     c.hold(more);
     check(!c.catch_up_first(0xff, 7, 59), "no second catch-up while the walk has not passed a release");
     check(c.catch_up_first(0xff, 7, 60), "the walk past a release: a catch-up again");
+
+    // A creation that failed for room: the walk past every release waited for, then the catch-up gives it all back.
+    check(c.walk_of_all() == 70, "the walk past the last release held", static_cast<long long>(c.walk_of_all()));
+    check(!c.catch_up_first(0, 7, 59), "before it: nothing a catch-up gives back");
+    check(c.catch_up_first(0, 7, c.walk_of_all()), "after it: a catch-up, however little is held");
+    out.clear();
+    c.take_ready(9, c.walk_of_all(), &out);
+    check(out.size() == 2 && c.size() == 0, "and all of it goes back");
+    check(HeldList{}.walk_of_all() == 0, "nothing held: no walk to wait for");
 }
 
 // The heap router's code at `at`, as the eboot has it four times: its hint read through `tls_var`, its call to
@@ -318,9 +327,10 @@ int main() {
                                            "a free reading another thread-block word taken for the router",
                                            "a catch-up at every give-back over the limit, walked past or not",
                                            "memory walked through the last job before its release taken for not walked past",
-                                           "memory walked past and run but not asked about taken for ready"};
+                                           "memory walked past and run but not asked about taken for ready",
+                                           "a creation without room waiting for the walk past the first release only"};
     int missed = 0;
-    for (int m = 1; m <= 24; ++m) {
+    for (int m = 1; m <= 25; ++m) {
         g_held_memory_mutant = m;
         g_quiet = true;
         const int bad = check_all();
