@@ -5,6 +5,7 @@
 #include "core/portable.h"
 #include "core/memory.h"
 #include "core/thunk.h"
+#include "decomp/sfx/camera_quad.h"
 #include "engine/addr.h"
 #include "engine/graphics_patch.h"
 #include "engine/gx_resources.h"
@@ -443,6 +444,7 @@ void apply_aspect(std::uint32_t w, std::uint32_t h) {
     const float aspect = static_cast<float>(w) / static_cast<float>(h);
     const float rx = std::max(1.0f, aspect / kAspect169), ry = std::max(1.0f, kAspect169 / aspect);
     const bool wide = rx > 1.0005f, tall = ry > 1.0005f;
+    decomp_sfx_camera_quad_shape(wide ? rx : 1.0f);  // the effects that fill the view from the camera
     g_aspect_given.store(g_aspect.load());
     g_aspect.store(wide || tall ? aspect : kAspect169);
     const float scale[2] = {0.5f * (wide ? rx : 1.0f), -0.5f * (tall ? ry : 1.0f)};
