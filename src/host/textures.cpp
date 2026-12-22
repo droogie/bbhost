@@ -5558,6 +5558,9 @@ std::atomic<std::uint64_t> g_region_uploads{0}, g_region_bytes{0}, g_region_crea
 bool textures_upload_region_locked(std::uint64_t base, const std::uint32_t* tsharp, std::uint64_t gen, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
                                    std::uint32_t y, std::uint32_t w, std::uint32_t h, const void* data, std::size_t bytes, std::uint32_t row_bytes) {
     const ResolveKind resolve_kind("upload token");
+    // Rows into a texture a file replaces are the game's texture's, in its format and size: the game's texture is
+    // made again and takes them (and the file is left out from now on), as a copy into it does.
+    if (texture_mods::on()) unreplace_locked(base, "an update writes that texture");
     auto it = g_surfaces.find(base);
     // The surface is another resource's image (a dead one's, not yet retired,
     // or one made before this resource over the same memory): writing the
