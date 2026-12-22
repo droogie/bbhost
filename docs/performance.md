@@ -270,9 +270,10 @@ in all against 95 and 36) - probably other programs' threads on its two
 logical processors, which the placement cannot keep off; not looked into.
 
 The run-commit workers' cores go back where no run is ever forked: with
-GX's upload heap bound in place (the default) the run commit is refused for
-the configuration, as it is with a bindless set, the mirrors read in place
-or `BBHOST_RUN_COMMIT=0`, and bb-run0..2 never start - yet from twelve cores
+GX's upload heap bound in place (Upload heap in place at On; the default in
+v0.2.38 only) the run commit is refused for the configuration, as it is with
+a bindless set (Bindless descriptors at On), the mirrors read in place or
+`BBHOST_RUN_COMMIT=0`, and bb-run0..2 never start - yet from twelve cores
 they held three cores of their own, every other GPU-feeding thread kept off
 them. Once the device is made (`host_gpu_run_commit_never`), the plan is
 made again without them (the same cores for everyone else: the workers'
