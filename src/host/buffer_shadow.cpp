@@ -2578,7 +2578,13 @@ const bool g_rec_share_check = [] {
 std::atomic<std::uint64_t> g_rec_share_same{0}, g_rec_share_differ{0};
 std::uint64_t g_rec_reads_noted = 0;   // under g.mu
 const char* const kRecWhyName[kRecWhys] = {"over 1 MiB", "the ring full of the open recording's copies", "a GPU write over it still to land",
-                                           "a twin over it", "not mapped", "a run part's (in order)", "outside the heap or its guards tripped"};
+                                           "a twin over it", "not mapped", "a run part's (in order)", "outside the heap or its guards tripped",
+                                           "a copy version over it still to be put in place"};
+// In-place reads of dynamic buffers noted, by why (vtx_recorded::InPlaceWhy); the first few of each named.
+std::uint64_t g_rec_reads_why[vtx_recorded::kInPlaceWhys] = {};
+// GPU writes the exact table had no room for (gpu_writes_note_locked), and the newest recording one went into: until it
+// has run, gpu_writes_exact_pending_locked answers as the pages do.
+std::uint64_t g_exact_dropped = 0, g_exact_dropped_serial = 0;
 }  // namespace
 
 vtx_recorded::Mode vertex_recorded_mode() {
@@ -2618,8 +2624,17 @@ bool shadow_copy_recorded_locked(int cls, bool index, std::uint64_t va, std::uin
     if (run_part_stop(kRunStopRing)) return fell(kRecRunPart);  // (a run part's draw: in order)
     if (!hle_kernel_va_mapped(va, bytes)) return fell(kRecUnmapped);
     if (cls == vtx_recorded::kClassDynamic) {
-        if (gpu_writes_exact_pending_locked(va, bytes)) return fell(kRecGpuWrite);
-        if (twin_covers_locked(va, bytes)) return fell(kRecTwin);
+        // (the range's memory holds what the stream has there unless a GPU write or a copy version is still to land on it)
+        vtx_recorded::DynRange r;
+        r.gpu_write = gpu_writes_exact_pending_locked(va, bytes);
+        r.version = copy_versions_overlap_locked(va, va + bytes);
+        r.twin = twin_covers_locked(va, bytes);
+        switch (vtx_recorded::dynamic_copy_decide(r)) {
+            case vtx_recorded::kDynGpuWrite: return fell(kRecGpuWrite);
+            case vtx_recorded::kDynVersion: return fell(kRecVersion);
+            case vtx_recorded::kDynTwin: return fell(kRecTwin);
+            default: break;
+        }
     }
     if (g_snap.failed || (!g_snap.buffer && !snap_ring_make())) {
         g_snap.failed = true;
@@ -2675,9 +2690,20 @@ bool shadow_copy_recorded_locked(int cls, bool index, std::uint64_t va, std::uin
 
 void shadow_recorded_fell_locked(int cls, int why) { bump(g_rec_fell[cls][why]); }
 
-void recorded_read_in_place_locked(std::uint64_t va, std::uint64_t bytes) {
+void recorded_read_in_place_locked(std::uint64_t va, std::uint64_t bytes, int why) {
     g_rec_reads.note(va, va + bytes, g.flushes);
     ++g_rec_reads_noted;
+    if (why < 0 || why >= vtx_recorded::kInPlaceWhys) return;
+    if (g_rec_reads_why[why]++ < 3) {
+        GxResourceInfo info;
+        const bool gx = gx_resource_at(va, 1, &info);
+        host_log("vertex data as recorded: an in-place read noted (%s): 0x%llx, %llu bytes; the GX resource at it: %s 0x%llx +%u, usage %u, "
+                 "bind 0x%x; pipeline %s, flip %llu",
+                 vtx_recorded::in_place_why_name(why), static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes),
+                 gx ? (info.type == 1 ? "a buffer" : "a texture") : "none", static_cast<unsigned long long>(gx ? info.memory : 0),
+                 gx ? info.bytes : 0u, gx ? info.usage : 0u, gx ? info.bind : 0u, t_draw_pipeline ? t_draw_pipeline : "-",
+                 static_cast<unsigned long long>(hle_video_flip_count()));
+    }
 }
 bool recorded_read_pending_locked(std::uint64_t va, std::uint64_t bytes) {
     if (!g_rec_reads.size()) return false;
@@ -2720,6 +2746,19 @@ std::string recorded_report_locked() {
         }
         out += c == 0 ? "; left to the old path: the heap's:" : "; dynamic buffers':";
         out += f.empty() ? " none" : f;
+    }
+    std::string r;
+    for (int w = 0; w < vtx_recorded::kInPlaceWhys; ++w) {
+        if (!g_rec_reads_why[w]) continue;
+        char t[96];
+        std::snprintf(t, sizeof(t), "%s %s %llu", r.empty() ? "" : ",", vtx_recorded::in_place_why_name(w), static_cast<ull>(g_rec_reads_why[w]));
+        r += t;
+    }
+    if (!r.empty()) out += "; in-place reads noted by why:" + r;
+    if (g_exact_dropped) {
+        std::snprintf(b, sizeof(b), "; GPU writes the exact table had no room for %llu (answered by their pages until they ran)",
+                      static_cast<ull>(g_exact_dropped));
+        out += b;
     }
     return out;
 }
@@ -2978,6 +3017,12 @@ bool gpu_writes_exact_pending_locked(std::uint64_t va, std::uint64_t bytes, std:
     if (!bytes) return false;
     // (a write is in the pages' tables as well: with none over the range's pages, none over the range)
     if (!gpu_writes_pending_locked(va, bytes)) return false;
+    // A write the table had no room for: the pages' answer stands until its recording has run.
+    if (g_exact_dropped_serial && g_exact_dropped_serial >= g.completed_submits) {
+        if (lo) *lo = va;
+        if (hi) *hi = va + bytes;
+        return true;
+    }
     exact_writes_retire_locked();
     for (const ExactWrite& w : g_exact_writes) {
         if (w.lo < va + bytes && va < w.hi && w.serial >= g.completed_submits) {
@@ -2997,7 +3042,12 @@ void gpu_writes_note_locked(std::uint64_t va, std::uint64_t bytes) {
     const bool tabled = bytes <= kSmallWrite || ((va + bytes - 1) >> kPageShift) - (va >> kPageShift) <= (1u << 16);
     if (tabled && vertex_recorded_mode() != vtx_recorded::Mode::kOff) {  // (=compare asks them too: what the switch would)
         if (g_exact_writes.size() >= 1024) exact_writes_retire_locked();
-        if (g_exact_writes.size() < 65536) g_exact_writes.push_back({va, va + bytes, serial});
+        if (g_exact_writes.size() < 65536) {
+            g_exact_writes.push_back({va, va + bytes, serial});
+        } else {
+            ++g_exact_dropped;
+            g_exact_dropped_serial = std::max(g_exact_dropped_serial, serial);
+        }
     }
     g_region_serials.note(va, bytes, serial);
     if (bytes <= kSmallWrite) {

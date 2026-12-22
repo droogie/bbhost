@@ -83,6 +83,7 @@ struct CopyBack {
     bool unmapped = false;        // either is not mapped memory
     bool gpu_write = false;       // a GPU write over the destination is still to land
     bool gpu_read = false;        // a GPU read of the destination in place is still to run (an earlier fallback)
+    bool version = false;         // a copy version over the destination is still to be put in place (an earlier fallback's)
     bool covered = false;         // a texture surface, render target or twin covers the destination
     bool touched = false;         // the CPU reached this buffer while an earlier copy-back's write was early (access watch)
 };
@@ -98,6 +99,7 @@ enum CopyBackWhy : int {
     kCbGpuRead,     // a GPU read of it in place still to run
     kCbCovered,     // a texture, target or twin over it
     kCbTouched,     // the CPU reached it while an earlier copy-back's write was early
+    kCbVersion,     // an earlier copy-back's copy version over it still to be put in place
     kCbWhys
 };
 inline const char* copyback_why_name(int why) {
@@ -105,7 +107,8 @@ inline const char* copyback_why_name(int why) {
                                                "not a dynamic buffer", "bound as more than vertex and index data",
                                                "its source overlaps it", "not mapped", "a GPU write over it still to land",
                                                "a GPU read of it in place still to run", "a texture, target or twin over it",
-                                               "the CPU reached the buffer in an earlier one's window"};
+                                               "the CPU reached the buffer in an earlier one's window",
+                                               "an earlier one's copy version over it still to be put in place"};
     return why >= 0 && why < kCbWhys ? kName[why] : "?";
 }
 // Whether the command processor makes the copy-back itself (kCbApply), else
@@ -118,10 +121,52 @@ inline int copyback_decide(const CopyBack& c) {
     if (c.overlap && !VTX_REC_MUTANT(5)) return kCbOverlap;
     if (c.unmapped) return kCbUnmapped;
     if (c.gpu_write && !VTX_REC_MUTANT(6)) return kCbGpuWrite;
+    // A copy version is a GPU write the stream has not made yet: put in place at its flush, it would write its older bytes
+    // over this one's. The copy-back takes the old path, a copy version after it, in order.
+    if (c.version && !VTX_REC_MUTANT(12)) return kCbVersion;
     if (c.gpu_read && !VTX_REC_MUTANT(7)) return kCbGpuRead;
     if (c.covered) return kCbCovered;
     if (c.touched && !VTX_REC_MUTANT(8)) return kCbTouched;
     return kCbApply;
+}
+
+// A dynamic buffer's range a draw reads, copied as the draw records (shadow_copy_recorded_locked) or filled into the
+// draw pool's arena at a commit's splice (list_fills_ok_locked): its memory holds what the stream has there at this
+// draw unless a GPU write over it is still to land, or a copy version over it - a copy-back the old path kept - is still
+// to be put in place (its bytes are the version's until its flush: the old path binds the version). kDynOk, or why the
+// range is left to the old path.
+enum DynWhy : int { kDynOk, kDynUnmapped, kDynGpuWrite, kDynVersion, kDynTwin, kDynWhys };
+struct DynRange {
+    bool mapped = true;     // the range is mapped memory
+    bool gpu_write = false;  // a GPU write over it still to land
+    bool version = false;    // a copy version over it still to be put in place
+    bool twin = false;       // a GX buffer's device-local twin covers it
+};
+inline int dynamic_copy_decide(const DynRange& r) {
+    if (!r.mapped) return kDynUnmapped;
+    if (r.gpu_write) return kDynGpuWrite;
+    if (r.version && !VTX_REC_MUTANT(13)) return kDynVersion;
+    if (r.twin) return kDynTwin;
+    return kDynOk;
+}
+// The pool's fill of the same (its twins are not asked: the arena holds the copy, never the buffer).
+inline int dynamic_fill_decide(const DynRange& r) {
+    if (!r.mapped) return kDynUnmapped;
+    if (r.gpu_write) return kDynGpuWrite;
+    if (r.version && !VTX_REC_MUTANT(14)) return kDynVersion;
+    return kDynOk;
+}
+
+// What a noted in-place read of a dynamic buffer is (recorded_read_in_place_locked), for its counts: a record or index
+// range whose copy fell to the old path, a record shorter than its element, a vertex table the game wrote (its records
+// name no GX buffer), a vertex shader or tessellation pass that fetches its records itself, an indirect draw's indices
+// (their count not known here), a copy token's source read in place by the GPU.
+enum InPlaceWhy : int { kInPlaceFell, kInPlaceShort, kInPlaceTable, kInPlaceSelfFetch, kInPlaceIndirect, kInPlaceCopySource, kInPlaceWhys };
+inline const char* in_place_why_name(int why) {
+    static const char* const kName[kInPlaceWhys] = {"a copy fell to the old path", "a record shorter than its element",
+                                                    "a vertex table the game wrote", "a vertex shader fetching its records",
+                                                    "an indirect draw's indices", "a copy token's source"};
+    return why >= 0 && why < kInPlaceWhys ? kName[why] : "?";
 }
 
 // The GPU reads of a dynamic buffer's memory in place that are still to run:

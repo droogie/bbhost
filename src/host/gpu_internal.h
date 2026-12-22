@@ -1943,19 +1943,23 @@ vtx_recorded::Mode vertex_recorded_mode();
 inline bool vertex_recorded_on() { return vertex_recorded_mode() == vtx_recorded::Mode::kOn; }
 inline bool vertex_recorded_compare() { return vertex_recorded_mode() == vtx_recorded::Mode::kCompare; }
 // Why a range the switch would copy was left to the old path.
-enum : int { kRecTooLong, kRecRingFull, kRecGpuWrite, kRecTwin, kRecUnmapped, kRecRunPart, kRecHeap, kRecWhys };
+enum : int { kRecTooLong, kRecRingFull, kRecGpuWrite, kRecTwin, kRecUnmapped, kRecRunPart, kRecHeap, kRecVersion, kRecWhys };
 // [va, va+bytes) of class `cls` (vtx_recorded::Class) - a vertex record's or (`index`) an index range's bytes the draw
 // reads - copied into the snapshot ring for the draw recording now: no page question, never staged per draw (a ring in
 // host memory is read across the bus). `loc` becomes the copy. False (counted by why) past 1 MiB, with the ring full of
-// the open recording's copies, a dynamic buffer's range a GPU write over it is still to land on, or a run part's.
+// the open recording's copies, a dynamic buffer's range a GPU write or a copy version over it is still to land on, or a
+// run part's.
 bool shadow_copy_recorded_locked(int cls, bool index, std::uint64_t va, std::uint64_t bytes, Located& loc);
 void shadow_recorded_fell_locked(int cls, int why);
 // The host's pointer for guest [va, va+bytes): the direct memory's mirror mapping while the copy-back watch may hold the
 // guest's views closed (core/access_watch.h), else the address.
 const std::uint8_t* recorded_source(std::uint64_t va, std::uint64_t bytes);
+extern thread_local const char* t_draw_pipeline;  // the draw being resolved (render.cpp), for lines that name it
 // A dynamic buffer's [va, va+bytes) left to a draw that reads it in place (its copy refused): a copy-back into it waits
 // for the GPU (the old path's copy) until the recording's submission has run.
-void recorded_read_in_place_locked(std::uint64_t va, std::uint64_t bytes);
+// A dynamic buffer's [va, va+bytes) the GPU reads in place in the recording under way: copy-backs into it are left to the
+// GPU until that recording has run. `why`: vtx_recorded::InPlaceWhy, for the counts and the first few named.
+void recorded_read_in_place_locked(std::uint64_t va, std::uint64_t bytes, int why);
 bool recorded_read_pending_locked(std::uint64_t va, std::uint64_t bytes);
 bool shadow_snap_in_host_memory();
 // A copy-back the command processor made: copies of dynamic buffers made before it are not bound again (buffer_shadow.cpp).

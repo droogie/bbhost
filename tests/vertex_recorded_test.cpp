@@ -102,6 +102,30 @@ void copyback_cases() {
     c = good();
     c.touched = true;
     check(copyback_decide(c) == kCbTouched, "the CPU reached the buffer in an earlier window: the old path");
+    c = good();
+    c.version = true;
+    check(copyback_decide(c) == kCbVersion, "an earlier copy-back's copy version over it, not yet put in place: the old path");
+}
+
+// A dynamic buffer's range copied as recorded or filled at a pool splice: its memory is the stream's at this draw
+// unless a GPU write or a copy version is still to land on it.
+void dynamic_cases() {
+    using namespace vtx_recorded;
+    DynRange r;
+    check(dynamic_copy_decide(r) == kDynOk && dynamic_fill_decide(r) == kDynOk, "a quiet range is copied and filled");
+    r.mapped = false;
+    check(dynamic_copy_decide(r) == kDynUnmapped && dynamic_fill_decide(r) == kDynUnmapped, "not mapped: neither");
+    r = DynRange{};
+    r.gpu_write = true;
+    check(dynamic_copy_decide(r) == kDynGpuWrite && dynamic_fill_decide(r) == kDynGpuWrite, "a GPU write still to land: neither");
+    r = DynRange{};
+    r.version = true;
+    check(dynamic_copy_decide(r) == kDynVersion, "a copy version still to be put in place: not copied (the old path binds the version)");
+    check(dynamic_fill_decide(r) == kDynVersion, "a copy version still to be put in place: not filled (the draw goes in order)");
+    r = DynRange{};
+    r.twin = true;
+    check(dynamic_copy_decide(r) == kDynTwin, "a twin over it: not copied");
+    check(dynamic_fill_decide(r) == kDynOk, "a twin over it: filled (the arena holds the copy)");
 }
 
 void ledger_cases() {
@@ -247,6 +271,7 @@ void stream_case(u64 seed) {
 void cases() {
     decide_cases();
     copyback_cases();
+    dynamic_cases();
     ledger_cases();
     for (u64 seed = 1; seed <= 4; ++seed) shadow_store_case(seed);
     for (u64 seed = 21; seed <= 28; ++seed) stream_case(seed);
@@ -257,7 +282,7 @@ void cases() {
 int main() {
     cases();
     int failed = g_failed;
-    static const char* const kMistakes[11] = {
+    static const char* const kMistakes[14] = {
         "the switch off by default",
         "a copy-back made early with no live buffer holding its destination",
         "a copy-back made early into a buffer that is not dynamic",
@@ -269,8 +294,11 @@ int main() {
         "the ledger forgetting a read of the submission that runs next",
         "the ledger missing a range that meets a read's first byte only",
         "the model dropping the part of a range below a cut",
+        "a copy-back made early under an earlier one's copy version still to be put in place",
+        "a dynamic buffer's range copied under a copy version still to be put in place",
+        "a dynamic buffer's range filled at a splice under a copy version still to be put in place",
     };
-    for (int m = 1; m <= 11; ++m) {
+    for (int m = 1; m <= 14; ++m) {
         g_failed = 0;
         g_vertex_recorded_mutant = m;
         cases();

@@ -19434,7 +19434,7 @@ struct ListCbArena {
     std::atomic<std::uint64_t> vtx_copies{0}, vtx_bytes{0}, vtx_shared{0};  // S5's (shared: records another's copy held)
     std::atomic<std::uint64_t> idx_copies{0}, idx_bytes{0};  // vertex data as recorded: index ranges of GX's upload heap
     // ... and dynamic buffers' ranges reserved at the commit (vertex records, index ranges), filled at the splice
-    std::atomic<std::uint64_t> dyn_reserved[2] = {}, dyn_filled{0}, dyn_fill_bytes{0}, dyn_fill_refused{0};
+    std::atomic<std::uint64_t> dyn_reserved[2] = {}, dyn_filled{0}, dyn_fill_bytes{0}, dyn_fill_refused{0}, dyn_fill_version{0};
 };
 ListCbArena g_list_arena;
 // Its ring's buffer once made (RunDigest's vertex input: the pool's vertex copies lie in it), else none.
@@ -19554,8 +19554,13 @@ bool list_dynamic_reserve(std::uint64_t va, std::uint64_t bytes, bool index, Loc
 // made now - no GPU write over its bytes still to land (the draw in order then reads what the old path gives it).
 bool list_fills_ok_locked(const ListNotes::Fill* f, std::uint32_t n) {
     for (std::uint32_t k = 0; k < n; ++k) {
-        if (gpu_writes_exact_pending_locked(f[k].va, f[k].bytes) || !hle_kernel_va_mapped(f[k].va, f[k].bytes)) {
-            bump(g_list_arena.dyn_fill_refused);
+        // (as a copy as recorded: the memory holds the stream's bytes unless a GPU write or a copy version is still to land)
+        vtx_recorded::DynRange r;
+        r.mapped = hle_kernel_va_mapped(f[k].va, f[k].bytes);
+        r.gpu_write = r.mapped && gpu_writes_exact_pending_locked(f[k].va, f[k].bytes);
+        r.version = copy_versions_overlap_locked(f[k].va, f[k].va + f[k].bytes);
+        if (const int why = vtx_recorded::dynamic_fill_decide(r); why != vtx_recorded::kDynOk) {
+            bump(why == vtx_recorded::kDynVersion ? g_list_arena.dyn_fill_version : g_list_arena.dyn_fill_refused);
             return false;
         }
     }
@@ -21633,10 +21638,10 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
                 } else if (run_part_stopped()) {
                     return false;  // (a run part's draw: in order)
                 }
-                if (!recorded && rec_cls == vtx_recorded::kClassDynamic) recorded_read_in_place_locked(rec_va, read);
+                if (!recorded && rec_cls == vtx_recorded::kClassDynamic) recorded_read_in_place_locked(rec_va, read, vtx_recorded::kInPlaceFell);
             } else if (rec_cls == vtx_recorded::kClassDynamic) {
                 if (run_part_stop(kRunStopMirror)) return false;  // (in order, where the read is noted)
-                recorded_read_in_place_locked(rec_va, rec_bytes);
+                recorded_read_in_place_locked(rec_va, rec_bytes, vtx_recorded::kInPlaceShort);
             }
             // (avail: the draw reads no further than the copy holds)
             if (recorded) loc = {snap.buffer, snap.offset + fe.offset, need};
@@ -28438,7 +28443,8 @@ static bool draw_impl(const GpuDraw& d) {
                             const std::uint32_t* w = own_table.vtx_rec[slot];
                             const std::uint64_t va = static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xff) << 32);
                             const std::uint64_t extent = static_cast<std::uint64_t>(w[2]) * ((w[1] >> 16) & 0x3fff);
-                            if (va && extent) recorded_read_in_place_locked(va, std::min<std::uint64_t>(extent, 64ull << 20));
+                            if (va && extent)
+                                recorded_read_in_place_locked(va, std::min<std::uint64_t>(extent, 64ull << 20), vtx_recorded::kInPlaceTable);
                         }
                     }
                 }
@@ -28520,7 +28526,7 @@ static bool draw_impl(const GpuDraw& d) {
             const std::uint32_t* w = gx_geometry->vtx_rec[slot];
             const std::uint64_t va = static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xff) << 32);
             const std::uint64_t extent = static_cast<std::uint64_t>(w[2]) * ((w[1] >> 16) & 0x3fff);
-            if (va && extent) recorded_read_in_place_locked(va, extent);
+            if (va && extent) recorded_read_in_place_locked(va, extent, vtx_recorded::kInPlaceSelfFetch);
         }
     }
     // Elements a vertex shader reading its formats from its params can take
@@ -32038,7 +32044,7 @@ static bool draw_impl(const GpuDraw& d) {
         // copy-back into the buffer is left to the GPU until this recording has run.
         if (d.indirect_va && idx_owner == kOwnDynamic && vertex_recorded_on() && !run_part()) {
             const std::uint64_t end = gx_buffer_end(d.index_va);
-            recorded_read_in_place_locked(d.index_va, end > d.index_va ? end - d.index_va : 4096);
+            recorded_read_in_place_locked(d.index_va, end > d.index_va ? end - d.index_va : 4096, vtx_recorded::kInPlaceIndirect);
         }
         if (!by_handle && idx_cls >= 0 && vertex_recorded_on()) {
             Located c;
@@ -32049,7 +32055,8 @@ static bool draw_impl(const GpuDraw& d) {
             } else {
                 idx_recorded = shadow_copy_recorded_locked(idx_cls, true, d.index_va, index_bytes, c);
                 if (!idx_recorded && run_part_stopped()) return false;  // (a run part's draw: in order)
-                if (!idx_recorded && idx_cls == vtx_recorded::kClassDynamic) recorded_read_in_place_locked(d.index_va, index_bytes);
+                if (!idx_recorded && idx_cls == vtx_recorded::kClassDynamic)
+                    recorded_read_in_place_locked(d.index_va, index_bytes, vtx_recorded::kInPlaceFell);
             }
             if (idx_recorded) {
                 loc = c;
@@ -34637,11 +34644,12 @@ std::string host_gpu_splice_report(bool window) {
             char rb[400];
             std::snprintf(rb, sizeof(rb),
                           "index ranges copied from it %llu (%llu KiB); dynamic buffers' vertex records reserved %llu, filled at their splice "
-                          "%llu (%llu KiB), splices refused for a GPU write over one %llu; ",
+                          "%llu (%llu KiB), splices refused for a GPU write over one %llu, for a copy version over one %llu; ",
                           static_cast<unsigned long long>(g_list_arena.idx_copies.load()), static_cast<unsigned long long>(g_list_arena.idx_bytes.load() >> 10),
                           static_cast<unsigned long long>(g_list_arena.dyn_reserved[0].load()), static_cast<unsigned long long>(g_list_arena.dyn_filled.load()),
                           static_cast<unsigned long long>(g_list_arena.dyn_fill_bytes.load() >> 10),
-                          static_cast<unsigned long long>(g_list_arena.dyn_fill_refused.load()));
+                          static_cast<unsigned long long>(g_list_arena.dyn_fill_refused.load()),
+                          static_cast<unsigned long long>(g_list_arena.dyn_fill_version.load()));
             out += rb;
         }
     }

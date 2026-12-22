@@ -15073,6 +15073,9 @@ bool host_gpu_copy_guest(std::uint64_t dst, std::uint64_t src, std::size_t bytes
             g_copy_src_staged_bytes.fetch_add(bytes, std::memory_order_relaxed);
         }
     }
+    // Vertex data as recorded: a source the GPU reads in place when the copy runs - should it be a dynamic buffer's, a
+    // copy-back into it made early would change what this copy reads - is noted as such a read (recorded_read_pending).
+    if (!staged.buffer && vertex_recorded_on()) recorded_read_in_place_locked(src, bytes, vtx_recorded::kInPlaceCopySource);
     for (std::size_t done = 0; done < bytes;) {
         Located d, s;
         {
@@ -15683,6 +15686,7 @@ bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
         c.gpu_write =
             mode == vtx_recorded::Mode::kOn ? gpu_writes_exact_pending_locked(dst, bytes, &wlo, &whi) : gpu_writes_pending_locked(dst, bytes);
         c.gpu_read = recorded_read_pending_locked(dst, bytes);
+        c.version = copy_versions_overlap_locked(dst, dst + bytes);
         c.covered = surfaces_may_cover_locked(dst, bytes) || find_render_target(dst) || twin_covers_locked(dst, bytes) ||
                     twin_candidate_straddles(dst, bytes) || (gxvk_homes::bind_on() && homes_meet_locked(dst, bytes));
         c.touched = c.buffer && access_watch_touched(info.memory);
@@ -15690,7 +15694,7 @@ bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
     }
     bump(g_cbr_why[why]);
     // The first few left to the old path for want of a buffer or under a GPU write, named: what starts a run of GPU copies.
-    if (why == vtx_recorded::kCbNoBuffer || why == vtx_recorded::kCbGpuWrite || why == vtx_recorded::kCbGpuRead) {
+    if (why == vtx_recorded::kCbNoBuffer || why == vtx_recorded::kCbGpuWrite || why == vtx_recorded::kCbGpuRead || why == vtx_recorded::kCbVersion) {
         static int said[vtx_recorded::kCbWhys] = {};
         if (said[why]++ < 6) {
             GxResourceInfo near;

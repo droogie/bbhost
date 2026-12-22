@@ -1607,8 +1607,10 @@ Every draw after it copies those bytes as it records; every draw before it took
 the bytes before. A copy-back is left to the GPU as before when a draw that
 could not be copied (over 1 MiB, the ring full of the recording's copies, a
 vertex shader fetching its records itself) reads the buffer in place and has
-not run yet, when a GPU write over it is still to land, or when the buffer is
-also bound another way. The write comes before the GPU's would have; the CPU
+not run yet, when a GPU write over it is still to land, when an earlier
+copy-back's copy version over it is still to be put in place, or when the
+buffer is also bound another way; a draw's copy of a range under such a copy
+version is left to the old path too, which binds the version. The write comes before the GPU's would have; the CPU
 reaches a dynamic buffer's own memory only through a Map that waits for the
 GPU, and `BBHOST_COPYBACK_WATCH=1` checks that: each such range is closed to
 the CPU until its copy's submission has run, and every access to it and every
