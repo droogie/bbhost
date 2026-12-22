@@ -15689,10 +15689,13 @@ std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::ui
     if (!g_capture_ring.buffer && !g_capture_ring_tried) {
         g_capture_ring_tried = true;
         // Where the homes are settled by the CPU (BBHOST_GXVK_HOMES_FLUSH=cpu) the CPU reads the captures: host-cached
-        // memory, as the homes'.
+        // memory, as the homes'. So does the command processor with vertex data as recorded, which makes a dynamic
+        // buffer's copy-backs from them (copyback_recorded_locked): read from video memory the CPU writes across a
+        // resizable BAR they held an RTX 3070 Ti Laptop GPU's command processor at 99% in the Forbidden Woods (6% of the
+        // frame rate), and write-combined host memory reads at a fraction of a cached read's speed.
         // Vertex, index and indirect usage as create_dev_buffer gives: a draw whose vertices a copy-back wrote binds
         // them in this ring while the copy into the home is still pending (home_copy_lookup_locked).
-        const bool cached = homes_ring_cached();
+        const bool cached = homes_ring_cached() || vertex_recorded_on();
         if ((cached ? create_dev_buffer(g_capture_ring, cb_capture::kRingBytes, true, true)
                     : create_upload_buffer(g_capture_ring, cb_capture::kRingBytes, "the copy-back captures (BBHOST_GXVK_HOMES)",
                                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
@@ -15701,7 +15704,9 @@ std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::ui
             cb_capture::set_ring(g_capture_ring.map);
             homes_ring_made(g_capture_ring.buffer, g_capture_ring.address);
             host_log("gxvk homes: the copy-back captures' ring made (%llu MiB%s)", static_cast<unsigned long long>(cb_capture::kRingBytes >> 20),
-                     cached ? ", in host-cached memory: the CPU settles the homes from it" : "");
+                     !cached                ? ""
+                     : homes_ring_cached() ? ", in host-cached memory: the CPU settles the homes from it"
+                                           : ", in host-cached memory: the command processor makes dynamic buffers' copy-backs from it");
         } else {
             host_log("gxvk homes: the copy-back captures' ring could not be made: copy-backs as today");
         }
