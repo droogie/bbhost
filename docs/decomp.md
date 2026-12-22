@@ -524,6 +524,7 @@ Switches for a run:
 | `BBHOST_DECOMP=0` | the game's code throughout, but for the packet writers bbhost draws from (the labels', waits' and occlusion queries' writers), which stay ours |
 | `BBHOST_DECOMP_OFF=name,...` | these functions stay the game's; a packet writer bbhost draws from stays ours, and the log says so |
 | `BBHOST_DECOMP_COMPARE=1` | functions with a compare mode run it instead |
+| `BBHOST_GUEST_FALLBACK=1` | the game's image loaded at its fallback address (0x300000000) as if its own were taken - it always is under wine, and can be on any PC: code that uses a Binary Ninja address without the image's slide reads somewhere else then |
 
 The log says at start how many are ours ("decomp: 203 of 204 functions ours,
 1 the game's"), then names them in parts a log line holds: "decomp: the
