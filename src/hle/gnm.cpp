@@ -13,6 +13,7 @@
 #include "hle/hle.h"
 #include "core/imports.h"
 #include "hle/modules.h"
+#include "decomp/decomp.h"
 #include "decomp/gx/block_reclaim.h"
 #include "host/draw_digest.h"
 #include "host/frame_stats.h"
@@ -124,7 +125,10 @@ gx_frames::Numbers g_frames;
 thread_local char t_frame_self = 0;
 template <class T>
 T gx_field(std::uintptr_t va) { return *reinterpret_cast<const volatile T*>(va); }
-std::uintptr_t gx_device() { return static_cast<std::uintptr_t>(gx_field<std::uint64_t>(gx_frames::kDevice)); }
+// GX's device, through the pointer in the game's image, wherever that is loaded (under wine never where it asks to be).
+std::uintptr_t gx_device() {
+    return static_cast<std::uintptr_t>(gx_field<std::uint64_t>(static_cast<std::uintptr_t>(decomp_leaf_guest(gx_frames::kDevice))));
+}
 }  // namespace
 
 std::uint64_t hle_gnm_flip_calls() { return static_cast<std::uint64_t>(g_flip_calls.load(std::memory_order_relaxed)); }

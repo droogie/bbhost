@@ -7,7 +7,7 @@
 // room among the submissions, or for the flip it may not overtake - which is
 // whenever the command processor or the GPU is what holds the game back.
 //
-// GX numbers its frames itself. Its device (guest 0x59406c8) has, at +0x600,
+// GX numbers its frames itself. Its device (*0x59406c8) has, at +0x600,
 // the number of the frame being recorded: one more at each frame's begin
 // (sub_25982f0, the main thread), and the frame's end waits for the jobs that
 // record. At +0x608 is the number of the one being played: a play sets it to
@@ -27,7 +27,7 @@
 
 namespace gx_frames {
 
-constexpr std::uintptr_t kDevice = 0x59406c8;  // a pointer to it
+constexpr std::uint64_t kDevice = 0x59406c8;  // the pointer to it, a Binary Ninja address: read at the image's slide
 constexpr std::uintptr_t kQueued = 0x84, kRecorded = 0x600, kPlayed = 0x608;
 
 class Numbers {
