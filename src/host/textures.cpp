@@ -6581,15 +6581,20 @@ void textures_follow_mods_locked() {
     host_log("texture mods: %zu textures made again at their next bind (their files changed, or were indexed after they were made)", gone);
 }
 
-void textures_before_submit() {
+void textures_before_submit(bool in_draw) {
     g_coarse_ms = now_ms();
-    textures_follow_quality_locked();
-    textures_follow_mods_locked();
+    if (!in_draw) {
+        textures_follow_quality_locked();
+        textures_follow_mods_locked();
+    }
     for (const std::shared_ptr<TexturePrep>& p : g_batch_preps) {
         if (prep_census::on() && !prep_done(*p)) prep_census::blocked(prep_census::kBatch);
         prep_census::timed_wait(*p, 0);
     }
     g_batch_preps.clear();
+    // In the middle of a draw (submit_in_draw_locked) nothing more: the draw holds views it resolved, and the surfaces
+    // under them may be the very ones a retirement, sweep, eviction or drain would take.
+    if (in_draw) return;
     retire_surfaces_locked();
     image_reuse_sweep_locked();
     evict_cold_surfaces_locked();

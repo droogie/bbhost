@@ -936,6 +936,10 @@ void retire_through_locked(std::uint64_t serial);
 // after that goes to the GPU (submit_locked).
 void wait_submission_locked(std::uint64_t serial);
 std::uint64_t render_tess_draws();  // the tessellated draws so far (render.cpp)
+// submit_locked in the middle of a draw that holds views, buffers or targets it resolved: the recording ended and handed
+// over, the staging its uploads read waited for, and every sweep, drain, relocation, compaction, return and
+// quality/mods follow-up left to the next ordinary submission (gpu.cpp). Caller holds the lock.
+void submit_in_draw_locked();
 // Copies guest memory as the work being recorded now will see it: the CP writes
 // still queued in unfinished submissions applied on top (Gpu::pending_writes).
 void read_guest_locked(std::uint64_t va, std::size_t bytes, void* out);
@@ -3396,7 +3400,7 @@ void tex_events_write(std::FILE* f);
 // The guest bytes a cached surface covers (0 when there is none).
 std::size_t texture_src_bytes_locked(std::uint64_t base);
 void textures_record_ahead_locked();                // the made-ahead uploads whose copy is done, recorded into this submission
-void textures_before_submit();                      // the uploads this submission copies are untiled (their prep pool jobs done)
+void textures_before_submit(bool in_draw = false);  // the uploads this submission copies are untiled (their prep pool jobs done); in the middle of a draw (submit_in_draw_locked), that alone
 void textures_prewait_for_submit();                 // without g.mu: the same wait for the jobs queued so far, so the one under it is short
 // Creation-time upload and destruction (see gpu.h's entry points).
 // `deferrable`: the creating thread's job (host_gpu_texture_create_ahead), whose upload may be recorded once its

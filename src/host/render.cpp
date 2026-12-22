@@ -28084,7 +28084,7 @@ static bool draw_impl(const GpuDraw& d) {
         if (lvp == kLvpMark) {
             g_lvp_depth_only_serial = g.record_serial;
         } else {
-            submit_locked();
+            submit_in_draw_locked();  // (its views are resolved: nothing swept under them)
             g_lvp_splits.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -28714,7 +28714,7 @@ static bool draw_impl(const GpuDraw& d) {
                      static_cast<unsigned long long>(g_draw_rec_next), static_cast<unsigned long long>(hle_video_flip_count()),
                      g.queued);
         }
-        submit_locked();
+        submit_in_draw_locked();  // (the draw's images are resolved by now: nothing swept under them)
     }
     if (!(run && run->list)) begin_recording_locked();  // (stage 4b.1b: the splice's, on the command processor)
     // Descriptor sets: VS (set 0) and PS (set 1). The write lists are reused

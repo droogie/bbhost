@@ -11195,10 +11195,15 @@ void collect_profile_locked(Gpu::Slot& sl) {
 
 // Submits the recorded work and moves on to the next command buffer,
 // waiting only if that one is still executing.
+// submit_in_draw_locked's: set while submit_locked runs for a draw under way.
+bool g_submit_in_draw = false;
+std::uint64_t g_submits_in_draw = 0;  // (under g.mu)
+
 void submit_locked() {
     if (!g.recording) {
         return;
     }
+    const bool in_draw = g_submit_in_draw;
     // The occlusion counters this recording dumped land before its labels,
     // as the PS4's DBs write them before the end-of-pipe event that follows.
     occlusion_submit_locked();
@@ -11214,11 +11219,14 @@ void submit_locked() {
     // memory once there is room: its copy recorded here, after everything
     // this recording wrote it with (vram_return_on; one at most, once a
     // second).
-    render_return_targets_locked();
-    drain_target_blocks_locked();  // a targets' block holding little, emptied into room elsewhere (one turn a second)
-    compact_image_heap_locked();  // in place of the drains where on: the emptiest block of either class, copies a turn a second
-    textures_relocate_pinned_locked();  // a textures' block's few GPU-written surfaces, moved so it can drain (lean thresholds)
-    textures_record_ahead_locked();  // made-ahead uploads whose copy into staging is done (BBHOST_GXVK_AHEAD_DEFER)
+    // (In the middle of a draw - submit_in_draw_locked - none of these: what they move or free, the draw may hold.)
+    if (!in_draw) {
+        render_return_targets_locked();
+        drain_target_blocks_locked();  // a targets' block holding little, emptied into room elsewhere (one turn a second)
+        compact_image_heap_locked();  // in place of the drains where on: the emptiest block of either class, copies a turn a second
+        textures_relocate_pinned_locked();  // a textures' block's few GPU-written surfaces, moved so it can drain (lean thresholds)
+        textures_record_ahead_locked();  // made-ahead uploads whose copy into staging is done (BBHOST_GXVK_AHEAD_DEFER)
+    }
     // The staging spans this recording's uploads read are filled, and the
     // images the game is done with go: retired textures, targets and
     // snapshots (the reuse sweep), evictions, drains. Here, while the
@@ -11230,7 +11238,8 @@ void submit_locked() {
     // on with the recording still open, and the next submission ended a
     // command buffer never begun: RADV's vkEndCommandBuffer dereferenced a
     // null IB (Steam Deck, copy elision in compare mode, Central Yharnam).
-    textures_before_submit();
+    // In the middle of a draw only the staging its uploads read is waited for: the sweeps wait for the next one.
+    textures_before_submit(in_draw);
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -11365,14 +11374,33 @@ void submit_locked() {
     // An image found video memory full since the last submission: the
     // mirrors are a cache and the images are not, so they go - freed once
     // this submission, the last that reads them, retires.
-    if (g.vram_short.exchange(false, std::memory_order_relaxed)) shadow_give_back_locked(cur);
-    else shadow_return_locked();
-    shadow_flush_at_load_locked(cur);
+    if (!in_draw) {  // (in the middle of a draw: at the next ordinary submission, the flag still set)
+        if (g.vram_short.exchange(false, std::memory_order_relaxed)) shadow_give_back_locked(cur);
+        else shadow_return_locked();
+        shadow_flush_at_load_locked(cur);
+    }
     textures_submitted(g.slot);
     g.queued = 0;
     ++g.flushes;
     g.slot = (g.slot + 1) % g.slot_count;
     retire_slot_locked(g.slot);
+    if (in_draw) {
+        // What the recording just submitted queued to go - a replaced surface's image and views, an alias, a descriptor
+        // set - goes behind the next one as well: the draw under way may hold it (a view an earlier slot of it resolved)
+        // and is recorded there. Not the window imports a merged one replaced (dead_imports): a draw resolves its
+        // buffers after either of its mid-draw submissions, and the imports this one lets go are published after the
+        // slot has moved (publish_import_tables_locked), behind the next recording anyway.
+        Gpu::Slot& next = g.slots[g.slot];
+        const auto carry = [](auto& from, auto& to) {
+            to.insert(to.end(), from.begin(), from.end());
+            from.clear();
+        };
+        carry(cur.dead_views, next.dead_views);
+        carry(cur.dead_images, next.dead_images);
+        carry(cur.dead_memory, next.dead_memory);
+        carry(cur.dead_ranges, next.dead_ranges);
+        carry(cur.dead_sets, next.dead_sets);
+    }
     // The slot's command buffer is current as soon as its last submission has
     // retired: what follows would begin that one, not the one just ended.
     g.cmd_ = g.slots[g.slot].cmd;
@@ -11380,8 +11408,21 @@ void submit_locked() {
     g.desc_pool = g.slots[g.slot].pool;
     g_submit_ending = false;
     publish_import_tables_locked();  // window imports the queue sees now take over their windows' entries
-    retire_idle_imports_locked();    // idle window imports let go (BBHOST_IMPORT_RETIRE)
+    if (!in_draw) retire_idle_imports_locked();  // idle window imports let go (BBHOST_IMPORT_RETIRE; not under a draw)
     stall_test_wait_locked();  // BBHOST_TEST_GPU_STALL
+}
+
+// A submission in the middle of a draw - one that has resolved some of its views, buffers and targets already (a
+// texture's upload waiting for a GPU write over its bytes, a full params ring, lavapipe's blend split): the recording
+// is ended and handed over as submit_locked does - the pass ended, the transfers flushed, the staging its uploads read
+// waited for - but none of the sweeps, drains, relocations, compactions, returns, imports let go or quality and mods
+// follow-ups that may free or move what the draw holds: the next ordinary submission makes them. What the submitted
+// recording queued to destroy goes behind the next recording too, where the rest of the draw is.
+void submit_in_draw_locked() {
+    g_submit_in_draw = true;
+    submit_locked();
+    g_submit_in_draw = false;
+    ++g_submits_in_draw;
 }
 
 // Submits and waits for everything in flight (frame dumps, resource
@@ -16801,6 +16842,10 @@ void host_gpu_report() {
         if (!imports_whole()) {
             host_log("gpu: copy tokens' sources copied into upload staging (window imports): %llu (%llu MiB)",
                      static_cast<ull>(g_copy_src_staged.load()), static_cast<ull>(g_copy_src_staged_bytes.load() >> 20));
+        }
+        if (g_submits_in_draw) {
+            host_log("gpu: submissions in the middle of a draw %llu (their sweeps, drains and returns left to the next)",
+                     static_cast<ull>(g_submits_in_draw));
         }
         if (const std::string tw = twins_report(); !tw.empty()) host_log("%s", tw.c_str());
         // Stage 4b.3c's homes (host/gxvk_homes.h): one line each.
