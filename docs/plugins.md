@@ -1035,7 +1035,10 @@ to GX's draws (the middleware's are listed, dropped, restyled and given other
 state only). What a
 hook asks for that does not apply is counted, and the first of each kind a
 plugin asks for is logged; the exit report has a `plugin draws:` line with the
-draws offered (tagged and not), dropped, restyled and so on.
+draws offered (tagged and not), dropped, restyled and so on, and one for each
+kind of edit met with what bbhost's draw pool did with those draws: how many it
+read and prepared ahead of the frame, and why it left the others to be drawn in
+order.
 
 ```c
 static void on_draw(const BbDraw* d, BbDrawEdit* e, void* user) {
@@ -1054,13 +1057,12 @@ With no hook of a plugin that is on, a draw and a chunk of the render queue
 cost a load and a branch each. A hook costs its own time on the recording
 threads for every draw of every frame - the game's frame time where those
 threads are what the frame waits for - plus the host's filling of `BbDraw`.
-A restyled draw, one with other state and one with a shader variant is
-prepared ahead of the frame by bbhost's draw pool like any other, so it costs
-what it would unedited - except the first draw with a new style, state or
-variant, which is drawn in order while its pipeline is made, once, as a draw
-the game had never drawn before would be. A draw with a texture swapped is,
-for now, mostly drawn in order instead, on the thread that submits the frame:
-swap a few draws' textures, not a whole pass's. A dropped draw costs nothing.
+A restyled draw, one with other state, one with a shader variant and one
+with a texture swapped is prepared ahead of the frame by bbhost's draw pool
+like any other, so it costs what it would unedited - except the first draw
+with a new style, state, variant or texture, which is drawn in order while
+what it needs is made, once, as a draw the game had never drawn before would
+be. A dropped draw costs nothing.
 Not yet: a hook per pass, at the present, per post-processing parameter, for
 dispatches, and changes to a draw's geometry.
 

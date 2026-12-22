@@ -120,7 +120,8 @@ enum : std::uint8_t { kEditedStyle = 1, kEditedState = 2, kEditedVariant = 4, kE
 constexpr int kPoolWhys = 32;
 void pool_answer(std::uint8_t edited, int why);
 // An edited draw's token at the command processor (gnm_exec.cpp): `unfed`, stored while the pool rested (never the
-// pool's); `spliced`, the pool's commit spliced in or a run's fork's draw taken - not drawn in order.
+// pool's); `spliced`, the pool's commit spliced in or a run's fork's draw taken - not drawn in order. A segment's
+// members after its first, spliced with it whole (BBHOST_GXVK_LISTS=segments), are not counted here.
 void cp_token(std::uint8_t edited, bool unfed, bool spliced);
 // A texture slot swapped (a draw with four swaps counts four).
 void count_swapped(Source s);
