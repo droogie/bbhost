@@ -26860,6 +26860,39 @@ std::string run_params_fields_differing(const RunDigest& a, const RunDigest& b, 
     return out;
 }
 
+// The owed clears' targets as g_rts holds them (g_view_clear_list's, entry by entry; null: a target gone), each found
+// once while no target is made, dropped or replaced (g_rt_gen, which target_image's memo relies on too): a map lookup for
+// every entry at every draw was 2.7% of the command processor at the Central Yharnam lamp. Under g.mu.
+std::vector<RtImage*> g_owed_rts;
+std::uint64_t g_owed_rts_gen = 0, g_owed_rts_list = 0;
+const std::vector<RtImage*>& owed_clear_targets_locked() {
+    if (g_owed_rts_gen != g_rt_gen || g_owed_rts_list != g_view_clear_list_gen || g_owed_rts.size() > g_view_clear_list.size()) {
+        g_owed_rts.clear();
+        g_owed_rts_gen = g_rt_gen;
+        g_owed_rts_list = g_view_clear_list_gen;
+    }
+    for (std::size_t i = g_owed_rts.size(); i < g_view_clear_list.size(); ++i) {
+        const auto it = g_rts.find(g_view_clear_list[i]);
+        g_owed_rts.push_back(it == g_rts.end() ? nullptr : &it->second);
+    }
+    return g_owed_rts;
+}
+
+// A draw committed ahead, at its splice: whether an image it samples (a T#'s base inside the target) owes a clear, which
+// the draw in order makes before it; `all`: any owed clear, which a tessellated one makes. Under g.mu.
+bool samples_owed_clear_locked(const std::uint64_t* sampled, std::size_t n, bool all) {
+    if (g_view_clear_list.empty() || (!n && !all)) return false;
+    for (const RtImage* const r : owed_clear_targets_locked()) {
+        if (!r || !r->view_clear || r->view_clear_load) continue;
+        if (all) return true;
+        const std::uint64_t end = r->base + std::max<std::size_t>(rt_size_bytes(*r), 1);
+        for (std::size_t k = 0; k < n; ++k) {
+            if (sampled[k] >= r->base && sampled[k] < end) return true;
+        }
+    }
+    return false;
+}
+
 // BBHOST_RUN_COMMIT: a run part's draw against the owed view clears, read
 // only: false when one of its attachments owes one (the pass would take it as
 // its load op) or it samples an image whose clear is owed (made now, in
@@ -31194,18 +31227,25 @@ static bool draw_impl(const GpuDraw& d) {
         if (run_part_stop(kRunStopOrder)) return false;
         copy_versions_put_in_place_locked(kCvStraddle);
     }
+    // Stage 4b.1b's list mode: what it samples, noted for its splice in every
+    // mode - an image that owes a clear by then is cleared before the draw,
+    // which is drawn in order for it (samples_owed_clear_locked) - with the
+    // lazy barriers' hazards, asked at that place too.
+    if (run && run->list) {
+        for (int st = 0; st < 2; ++st) {
+            for (const StageImages::Image& im : stage_images[st].images) {
+                if (im.resolved) run->list->note_sampled(image_base(im));
+            }
+        }
+    }
     // Lazy pass barriers: what this draw samples against the targets written
     // since the last barrier, and noted for the passes after it.
     bool sample_hazard = false;
-    if (g_lazy_barriers) {
+    if (g_lazy_barriers && !(run && run->list)) {
         for (int st = 0; st < 2; ++st) {
             for (const StageImages::Image& im : stage_images[st].images) {
                 if (!im.resolved) continue;
                 const std::uint64_t base = image_base(im);
-                if (run && run->list) {  // stage 4b.1b: the hazards at its splice's place, not this one's
-                    run->list->note_sampled(base);
-                    continue;
-                }
                 if (g_hazards.owed && g_hazards.written.count(base)) sample_hazard = true;
                 // A run part's draw notes it for its join (BBHOST_RUN_COMMIT).
                 if (part) run_note_sampled(*run, base);
@@ -31272,25 +31312,10 @@ static bool draw_impl(const GpuDraw& d) {
             }
             sampled_all = nsampled < 64;  // else (more than fit): the scan below as it was
         };
-        // The list's targets as g_rts holds them, found once for each entry
-        // while no target is made, dropped or replaced (g_rt_gen, which
-        // target_image's memo relies on too): a map lookup for every entry at
-        // every draw was 2.7% of the command processor at the Central Yharnam
-        // lamp.
-        static std::vector<RtImage*> rts;
-        static std::uint64_t rts_gen = 0, rts_list = 0;
-        if (rts_gen != g_rt_gen || rts_list != g_view_clear_list_gen || rts.size() > g_view_clear_list.size()) {
-            rts.clear();
-            rts_gen = g_rt_gen;
-            rts_list = g_view_clear_list_gen;
-        }
-        for (std::size_t i = rts.size(); i < g_view_clear_list.size(); ++i) {
-            auto it = g_rts.find(g_view_clear_list[i]);
-            rts.push_back(it == g_rts.end() ? nullptr : &it->second);
-        }
+        const std::vector<RtImage*>& rts = owed_clear_targets_locked();
         for (std::size_t i = 0; i < g_view_clear_list.size(); ++i) {
-            RtImage* rp = rts_gen == g_rt_gen ? rts[i] : nullptr;
-            if (rts_gen != g_rt_gen) {  // a clear made below changed the targets: look the rest up
+            RtImage* rp = g_owed_rts_gen == g_rt_gen ? rts[i] : nullptr;
+            if (g_owed_rts_gen != g_rt_gen) {  // a clear made below changed the targets: look the rest up
                 auto it = g_rts.find(g_view_clear_list[i]);
                 rp = it == g_rts.end() ? nullptr : &it->second;
             }
@@ -34477,19 +34502,7 @@ bool host_gpu_splice(std::uint64_t id) {
             if (g_hazards.written.count(n.sampled[k])) return fall(kSwHazard);
         }
     }
-    if (!g_view_clear_list.empty()) {
-        for (const std::uint64_t base : g_view_clear_list) {
-            const auto it = g_rts.find(base);
-            if (it == g_rts.end()) continue;
-            const RtImage& r = it->second;
-            if (!r.view_clear || r.view_clear_load) continue;
-            if (n.all_clears) return fall(kSwClear);  // (S4: a tessellated draw would make it, whatever it samples)
-            const std::uint64_t end = r.base + std::max<std::size_t>(rt_size_bytes(r), 1);
-            for (std::uint32_t k = 0; k < n.nsampled; ++k) {
-                if (n.sampled[k] >= r.base && n.sampled[k] < end) return fall(kSwClear);
-            }
-        }
-    }
+    if (samples_owed_clear_locked(n.sampled, n.nsampled, n.all_clears)) return fall(kSwClear);
     if (n.view_target && !g_managed_views.empty()) {
         for (std::uint32_t k = 0; k < n.nviews; ++k) {
             // A depth target's view in the managed layouts: its layout before the pass is set in order.
@@ -34557,7 +34570,9 @@ bool host_gpu_splice(std::uint64_t id) {
     }
     staged_note_arena_read(n.arena_bytes);
     // What a run's join adds where the draws share it.
-    for (std::uint32_t k = 0; k < n.nsampled; ++k) g_hazards.sampled.insert(n.sampled[k]);
+    if (g_lazy_barriers) {
+        for (std::uint32_t k = 0; k < n.nsampled; ++k) g_hazards.sampled.insert(n.sampled[k]);
+    }
     if (GfxPipeline* const p = static_cast<GfxPipeline*>(c.drew)) {
         ++p->draws;
         if (c.drew_gx) ++p->gx_draws;
@@ -35621,19 +35636,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
             if (g_hazards.written.count(b)) return fall(kSfHazard);
         }
     }
-    if (!g_view_clear_list.empty()) {
-        for (const std::uint64_t base : g_view_clear_list) {
-            const auto it = g_rts.find(base);
-            if (it == g_rts.end()) continue;
-            const RtImage& r = it->second;
-            if (!r.view_clear || r.view_clear_load) continue;
-            if (sg.all_clears) return fall(kSfClear);  // (S4: its tessellated member would make it, whatever it samples)
-            const std::uint64_t end = r.base + std::max<std::size_t>(rt_size_bytes(r), 1);
-            for (const std::uint64_t b : sg.sampled) {
-                if (b >= r.base && b < end) return fall(kSfClear);
-            }
-        }
-    }
+    if (samples_owed_clear_locked(sg.sampled.data(), sg.sampled.size(), sg.all_clears)) return fall(kSfClear);
     if (!g_managed_views.empty()) {
         for (const Segment::View& v : sg.views) {
             if (v.target && g_managed_views.count(v.view)) return fall(kSfView);
@@ -35711,7 +35714,9 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
         staged_note(kStagedParams, static_cast<std::uint64_t>(g.ubo_list_base + sg.pr_first) * kParamsStride,
                     static_cast<std::uint64_t>(sg.pr_n) * kParamsStride);
     // What the members' joins add where the draws share it.
-    for (const std::uint64_t b : sg.sampled) g_hazards.sampled.insert(b);
+    if (g_lazy_barriers) {
+        for (const std::uint64_t b : sg.sampled) g_hazards.sampled.insert(b);
+    }
     for (const Segment::Pipe& p : sg.pipes) {
         p.p->draws += p.draws;
         p.p->gx_draws += p.gx;

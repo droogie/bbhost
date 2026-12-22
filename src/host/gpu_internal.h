@@ -1658,7 +1658,7 @@ struct ListParams {
 };
 // Stage 4b.1b: what a list-mode draw notes for its splice - what in order it
 // would have read at its place in the walk: the pass it draws in (its key),
-// the images it samples (the lazy barriers' hazards, the owed clears), the
+// the images it samples (the owed clears, the lazy barriers' hazards), the
 // texture views it binds by id (their refresh in the recording it lands in),
 // and the cached sets it binds (still the cache's at the splice).
 struct ListNotes {
