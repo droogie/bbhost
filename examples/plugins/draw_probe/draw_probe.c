@@ -7,7 +7,10 @@
  *   - hides the draws of some passes (drops them);
  *   - draws the draws of some passes as lines (BB_DRAW_LINES);
  *   - gives the draws of some passes a rasterizer state of its own (their
- *     own with no face culled, made once a state with draw_state_make);
+ *     own with no face culled, or filled as a wireframe, made once a state
+ *     with draw_state_make) - a wireframe that writes the depth, which a
+ *     G-buffer pass needs: the lighting reads the depth, so BB_DRAW_LINES's
+ *     lines (the depth not written) vanish there;
  *   - gives one pixel shader an edited source - its own, its first output
  *     tinted red - for the draws of some passes alone (a shader variant: the
  *     source named "<shader>#1", the draws given variant 1);
@@ -25,6 +28,7 @@
  *   hide = "3e/05"       # passes whose draws are dropped: category/sub-category in hex, comma-separated
  *   lines = "3e/0c"      # passes drawn as lines
  *   no_cull = "3e/06"    # passes drawn with no face culled (a state of the plugin's own)
+ *   wire = "3e/04"       # passes drawn as a wireframe that writes the depth (a state of the plugin's own)
  *   churn_ms = 0         # a thread of its own takes the hook away and back every this many ms, and checks
  *                        # that no call runs once a removal returned (a test of the host's removal)
  *   edit = "3e/0c"       # passes whose draws take the edited pixel shader below (variant 1)
@@ -64,7 +68,7 @@ BB_PLUGIN_EXPORT const BbPluginInfo bb_plugin_info = {
 typedef struct Passes {
     uint64_t bits[64];
 } Passes;
-static Passes g_hide, g_lines, g_edit, g_no_cull;
+static Passes g_hide, g_lines, g_edit, g_no_cull, g_wire;
 static atomic_ulong g_stated;
 static char g_edit_shader[256];
 static char* g_edit_text;      /* the edited source, once made ("" when it could not be) */
@@ -168,20 +172,25 @@ static int view_kind(const BbDrawView* v) {
 enum { kStates = 256 };
 static atomic_uint g_state_from[kStates], g_state_to[kStates];
 
-static uint32_t no_cull_of(uint32_t raster) {
-    unsigned i = (raster * 2654435761u) >> 24, n;
+/* The plugin's rasterizer description for the game's `raster`: with no face culled (wire 0), or a wireframe with no
+ * face culled (wire 1). The key: the id's index (its low bits; the kind is bits 30-31, every one a rasterizer's here)
+ * with bit 29 for the wireframe and bit 28 for the other, so it is never 0. */
+static uint32_t restate(uint32_t raster, int wire) {
+    const uint32_t key = (raster & 0x0fffffffu) | (wire ? 0x20000000u : 0x10000000u);
+    unsigned i = (key * 2654435761u) >> 24, n;
     for (n = 0; n < 32; ++n, i = (i + 1) & (kStates - 1)) {
         unsigned held = atomic_load_explicit(&g_state_from[i], memory_order_acquire);
-        if (held == raster) return atomic_load_explicit(&g_state_to[i], memory_order_acquire);
+        if (held == key) return atomic_load_explicit(&g_state_to[i], memory_order_acquire);
         if (!held) {
-            if (!atomic_compare_exchange_strong(&g_state_from[i], &held, raster)) {
-                if (held == raster) return atomic_load_explicit(&g_state_to[i], memory_order_acquire);
+            if (!atomic_compare_exchange_strong(&g_state_from[i], &held, key)) {
+                if (held == key) return atomic_load_explicit(&g_state_to[i], memory_order_acquire);
                 continue;
             }
             BbRasterState rs;
             uint32_t made = 0;
             if (g_api->draw_state(raster, &rs, sizeof rs) == BB_STATE_RASTER) {
                 rs.cull = 0;
+                if (wire) rs.fill = 1;
                 made = g_api->draw_state_make(BB_STATE_RASTER, &rs, sizeof rs);
             }
             atomic_store_explicit(&g_state_to[i], made, memory_order_release);
@@ -263,8 +272,8 @@ static void on_draw(const BbDraw* d, BbDrawEdit* e, void* user) {
     } else if (in_passes(&g_lines, d)) {
         e->style = BB_DRAW_LINES;
         atomic_fetch_add_explicit(&g_lined, 1, memory_order_relaxed);
-    } else if (in_passes(&g_no_cull, d) && d->raster) {
-        if ((e->raster = no_cull_of(d->raster)) != 0) atomic_fetch_add_explicit(&g_stated, 1, memory_order_relaxed);
+    } else if ((in_passes(&g_no_cull, d) || in_passes(&g_wire, d)) && d->raster) {
+        if ((e->raster = restate(d->raster, in_passes(&g_wire, d))) != 0) atomic_fetch_add_explicit(&g_stated, 1, memory_order_relaxed);
     }
     if (atomic_load_explicit(&g_edit_on, memory_order_relaxed) && in_passes(&g_edit, d) && d->shader[BB_STAGE_PS] &&
         strcmp(d->shader[BB_STAGE_PS], g_edit_shader) == 0) {
@@ -448,7 +457,7 @@ static void on_frame(void* user) {
         log_list();
     }
     if (g_frames % 600 == 0) {
-        g_api->log("draw_probe: %lu draws seen, %lu dropped, %lu drawn as lines, %lu with no face culled, %lu given the edited shader, "
+        g_api->log("draw_probe: %lu draws seen, %lu dropped, %lu drawn as lines, %lu with a rasterizer state of its own, %lu given the edited shader, "
                    "%lu textures swapped (frame %u)",
                    (unsigned long)atomic_load(&g_seen), (unsigned long)atomic_load(&g_dropped), (unsigned long)atomic_load(&g_lined),
                    (unsigned long)atomic_load(&g_stated), (unsigned long)atomic_load(&g_edited), (unsigned long)atomic_load(&g_swapped), g_frames);
@@ -493,6 +502,7 @@ BB_PLUGIN_EXPORT int bb_plugin_image(const BbHostApi* api) {
     if ((v = api->config("draw_probe.hide")) && v[0]) parse_passes(v, &g_hide, "hide");
     if ((v = api->config("draw_probe.lines")) && v[0]) parse_passes(v, &g_lines, "lines");
     if ((v = api->config("draw_probe.no_cull")) && v[0]) parse_passes(v, &g_no_cull, "no_cull");
+    if ((v = api->config("draw_probe.wire")) && v[0]) parse_passes(v, &g_wire, "wire");
     if ((v = api->config("draw_probe.churn_ms")) && v[0]) g_churn_ms = (unsigned)atoi(v);
     if ((v = api->config("draw_probe.edit")) && v[0]) parse_passes(v, &g_edit, "edit");
     if ((v = api->config("draw_probe.edit_shader")) && v[0]) snprintf(g_edit_shader, sizeof g_edit_shader, "%s", v);

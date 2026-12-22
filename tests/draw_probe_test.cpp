@@ -48,7 +48,7 @@ struct Host {
                                                  {"draw_probe.lines", "3e0c"},         {"draw_probe.edit", "3e/04"},
                                                  {"draw_probe.edit_shader", kShader},  {"draw_probe.swap_from", "wall"},
                                                  {"draw_probe.swap_to", "floor"},      {"draw_probe.no_cull", "3e/07"},
-                                                 {"draw_probe.swap_all", "3e/08"}};
+                                                 {"draw_probe.swap_all", "3e/08"},     {"draw_probe.wire", "3e/09"}};
     void (*frame_fn)(void*) = nullptr;
     BbDrawFn draw_fn = nullptr;
     void* draw_user = nullptr;
@@ -95,8 +95,9 @@ int fake_draw_state(std::uint32_t id, void* out, std::size_t size) {
 }
 std::uint32_t fake_draw_state_make(std::uint32_t kind, const void* desc, std::size_t size) {
     ++H.states_made;
-    CHECK(kind == BB_STATE_RASTER && size == sizeof(BbRasterState) && static_cast<const BbRasterState*>(desc)->cull == 0);
-    return BB_STATE_RASTER << 30 | 77;
+    const auto* rs = static_cast<const BbRasterState*>(desc);
+    CHECK(kind == BB_STATE_RASTER && size == sizeof(BbRasterState) && rs->cull == 0);
+    return BB_STATE_RASTER << 30 | (rs->fill ? 78u : 77u);  // the wireframe's own id
 }
 int fake_shader_source(const char* shader, const char** hlsl, std::size_t* size) {
     CHECK(std::strcmp(shader, kShader) == 0);
@@ -207,6 +208,9 @@ int main(int argc, char** argv) {
     const BbDrawEdit nc = offer(draw(0x3e, 7, 100, kShader)), nc2 = offer(draw(0x3e, 7, 100, kShader));
     CHECK(nc.raster == (BB_STATE_RASTER << 30 | 77) && nc2.raster == nc.raster && H.states_made == 1 && !nc.blend);
     CHECK(offer(draw(0x3e, 6, 100, kShader)).raster == 0);
+    // A wireframe that writes the depth: another description, made once too.
+    const BbDrawEdit wf = offer(draw(0x3e, 9, 100, kShader)), wf2 = offer(draw(0x3e, 9, 100, kShader));
+    CHECK(wf.raster == (BB_STATE_RASTER << 30 | 78) && wf2.raster == wf.raster && H.states_made == 2 && !wf.style);
 
     // The edit: no variant until its source is handed over (on_frame, once the shader is met).
     CHECK(offer(draw(0x3e, 4, 100, kShader)).variant == 0);
