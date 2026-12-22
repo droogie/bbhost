@@ -1520,7 +1520,8 @@ void record_pending_locked(Surface& sf, int site) {
     p->done = true;
     if (!recorded) {
         // No staging for the untile's result: the image would stay UNDEFINED, so the surface fails, as an upload with
-        // no staging does.
+        // no staging does (a replacement's file is left out: the game's texture next, texture_view_uncached).
+        if (sf.repl) texture_mods::exclude(*sf.repl, "no staging for its upload");
         sf.failed = true;
         if (ahead_defer::g_failed.fetch_add(1, std::memory_order_relaxed) < 4)
             host_log("texture: made ahead 0x%llx %ux%u: no upload staging to record its upload in; the surface fails",
@@ -4178,8 +4179,12 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
         if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ici.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         const auto t_image = std::chrono::steady_clock::now();
+        // A replacement whose image cannot be made (here, or for no memory or staging below): its file is left out, and
+        // the failed surface goes at the next submission (textures_follow_mods_locked) - the game's texture is made at
+        // the bind after, not a texture missing for good.
         if (vkCreateImage(g.device, &ici, nullptr, &sf.image) != VK_SUCCESS) {
             host_log("texture: image creation failed (format %d %ux%u)", make_fmt, sf.width, sf.height);
+            if (sf.repl) texture_mods::exclude(*sf.repl, "its image could not be made");
             sf.failed = true;
             note_surface_added(g_surfaces[base] = sf);
             return VK_NULL_HANDLE;
@@ -4201,6 +4206,7 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
         if (!image_memory_alloc(req, sf.memory, true, cls)) {
             vkDestroyImage(g.device, sf.image, nullptr);
             sf.image = VK_NULL_HANDLE;
+            if (sf.repl) texture_mods::exclude(*sf.repl, "no video memory for its image");
             sf.failed = true;
             note_surface_added(g_surfaces[base] = sf);
             return VK_NULL_HANDLE;
@@ -4220,6 +4226,7 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
         census_2d_locked(sf);
         // A GX texture made without data gets no upload (nodata_first_content_locked).
         if (!carried && !nodata_first_content_locked(sf) && !upload_surface(sf, VK_IMAGE_ASPECT_COLOR_BIT, true, t_defer_ok)) {
+            if (sf.repl) texture_mods::exclude(*sf.repl, "no staging for its upload");
             sf.failed = true;
             note_surface_added(g_surfaces[base] = sf);
             return VK_NULL_HANDLE;
@@ -5280,12 +5287,30 @@ std::atomic<std::uint64_t> g_ahead_surfaces{0}, g_ahead_already{0}, g_ahead_fail
 // makes its textures ahead as ever. The first bind makes it, as before ahead
 // creation.
 // BBHOST_AHEAD_HOLD=0: always made.
+// Replacements from the mods folder made ahead each hold a staging span of their whole size until a prep thread has read
+// the file (TexturePrep::repl, in g_pending_uploads until recorded): past this many bytes of them held, no more is made
+// ahead - a pack of 4K textures entering an area held hundreds at ~22 MB each, on a slow disk long enough to matter.
+constexpr std::uint64_t kReplAheadHeldMax = 512ull << 20;
+std::atomic<std::uint64_t> g_repl_ahead_held{0}, g_repl_ahead_held_most{0};
+std::uint64_t repl_ahead_staging_locked() {
+    std::uint64_t n = 0;
+    for (const std::shared_ptr<PendingUpload>& p : g_pending_uploads)
+        if (!p->done && !p->dropped && p->prep && p->prep->repl) n += p->prep->total_dst;
+    if (n > g_repl_ahead_held_most.load(std::memory_order_relaxed)) g_repl_ahead_held_most.store(n, std::memory_order_relaxed);
+    return n;
+}
 bool ahead_held_back() {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_AHEAD_HOLD");
         return !(e && e[0] == '0');
     }();
-    return on && (vram_within_reserve(256ull << 20) || cache_budget_pressing(256ull << 20));
+    if (!on) return false;
+    if (vram_within_reserve(256ull << 20) || cache_budget_pressing(256ull << 20)) return true;
+    if (texture_mods::on() && repl_ahead_staging_locked() > kReplAheadHeldMax) {
+        g_repl_ahead_held.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
 }
 
 std::atomic<std::uint64_t> g_ahead_replaced_gen{0}, g_ahead_adopted{0};
@@ -5325,7 +5350,9 @@ bool textures_create_ahead_locked(const std::uint32_t* w, std::uint64_t gen, boo
     if (ahead_held_back()) {
         if (g_ahead_held.fetch_add(1, std::memory_order_relaxed) == 0)
             host_log("texture: %s: textures are made at their first bind, not ahead, until there is room",
-                     vram_within_reserve(256ull << 20) ? "video memory is down to the reserve" : "the video memory we hold is over the caches' budget");
+                     vram_within_reserve(256ull << 20)          ? "video memory is down to the reserve"
+                     : cache_budget_pressing(256ull << 20)      ? "the video memory we hold is over the caches' budget"
+                                                                : "the replacement files made ahead hold 512 MiB of staging still to read");
         note_bind_reason_locked(base, kBindHeld);
         return false;
     }
@@ -8091,10 +8118,12 @@ void textures_report() {
         if (const std::string mods = texture_mods::report(); !mods.empty()) {
             host_log("%s", mods.c_str());
             host_log("texture mods: %llu images made from files, %llu files not used for their texture (logged by name), %llu dropped back to "
-                     "the game's; their levels read %llu times (%llu MiB, %llu ms on the prep pool)",
+                     "the game's; their levels read %llu times (%llu MiB, %llu ms on the prep pool); textures made at their bind instead of "
+                     "ahead while the files made ahead held 512 MiB of staging %llu (%llu MiB held at the most)",
                      static_cast<ull>(g_repl_made.load()), static_cast<ull>(g_repl_refused.load()), static_cast<ull>(g_repl_dropped.load()),
                      static_cast<ull>(g_repl_reads.load()), static_cast<ull>(g_repl_read_bytes.load() >> 20),
-                     static_cast<ull>(g_repl_read_us.load() / 1000));
+                     static_cast<ull>(g_repl_read_us.load() / 1000), static_cast<ull>(g_repl_ahead_held.load()),
+                     static_cast<ull>(g_repl_ahead_held_most.load() >> 20));
         }
         if (!g_tex_dump_dir.empty()) {
             host_log("texture: dump (BBHOST_TEX_DUMP=%s): %llu DDS files (%llu MiB), %llu failed%s", g_tex_dump_dir.c_str(),

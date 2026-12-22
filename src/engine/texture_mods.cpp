@@ -438,12 +438,17 @@ void note_failed(const Source& s) {
 }
 
 void exclude(const Source& s, const char* why) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    s.failed.store(true, std::memory_order_relaxed);
-    if (!g_failed.insert(s.id).second) return;
-    for (auto& kv : g_by_id) {
-        if (kv.second && kv.second->id == s.id) kv.second.reset();
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        s.failed.store(true, std::memory_order_relaxed);
+        if (!g_failed.insert(s.id).second) return;
+        for (auto& kv : g_by_id) {
+            if (kv.second && kv.second->id == s.id) kv.second.reset();
+        }
     }
+    // An image made from it that is still there (one whose making failed, kept as failed) goes at the next submission
+    // (textures_follow_mods_locked: current() false), and the game's texture is made at its next bind.
+    g_epoch.fetch_add(1, std::memory_order_release);
     host_log("texture mods: %s left out from now on: %s, so the game's texture is used", s.shown.c_str(), why);
 }
 
