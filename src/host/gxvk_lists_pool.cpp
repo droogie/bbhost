@@ -265,9 +265,8 @@ void pool_main_loop(int index) {
                 g_sleepers.fetch_add(1, std::memory_order_seq_cst);
                 if (g_feed_next.load(std::memory_order_seq_cst) >= g_feed_pos.load(std::memory_order_seq_cst) &&
                     !g_stop.load(std::memory_order_acquire))
-                    g_park_cv.wait_for(lk, resting()   ? std::chrono::microseconds(100000)  // (nothing is fed meanwhile)
-                                           : segments() ? std::chrono::microseconds(500)
-                                                        : std::chrono::microseconds(2000));
+                    g_park_cv.wait_for(lk, resting() ? std::chrono::microseconds(100000)  // (nothing is fed meanwhile)
+                                                     : std::chrono::microseconds(500));
                 g_sleepers.fetch_sub(1, std::memory_order_seq_cst);
                 idle = 0;
                 if (p0) {
@@ -380,15 +379,9 @@ bool choose_pool_cpus(int n) {
 
 void start() {
     const int n = pool_threads();
-    if (segments()) {
-        host_log("gxvk-lists: stage 4b.2's pool: %d thread%s commit each stored GX-native draw ahead of the command processor and build "
-                 "each list's segments, which it splices with one op each (BBHOST_GXVK_LISTS=%s)",
-                 n, n == 1 ? "" : "s", segments_compare() ? "segments-compare: drawn in order too, and compared" : "segments");
-    } else {
-        host_log("gxvk-lists: stage 4b.1b's pool: %d thread%s commit each stored GX-native draw ahead of the command processor, which "
-                 "splices them (BBHOST_GXVK_LISTS=%s)",
-                 n, n == 1 ? "" : "s", splice_compare() ? "splice-compare: drawn in order too, and compared" : "splice");
-    }
+    host_log("gxvk-lists: stage 4b.2's pool: %d thread%s commit each stored GX-native draw ahead of the command processor and build "
+             "each list's segments, which it splices with one op each (BBHOST_GXVK_LISTS=%s)",
+             n, n == 1 ? "" : "s", segments_compare() ? "segments-compare: drawn in order too, and compared" : "segments");
 #if !defined(_WIN32)
     const bool pinned = choose_pool_cpus(n < 4 ? n : 4);
 #endif
@@ -482,10 +475,8 @@ void report_line(bool at_exit) {
     host_log("gxvk-lists (%s): stage 4b.1b: %s", what, host_gpu_splice_report(!at_exit).c_str());
     if (const std::string cmp = host_gpu_splice_compare_report(); !cmp.empty()) host_log("gxvk-lists (%s): stage 4b.1b: %s", what, cmp.c_str());
     if (const std::string frames = host_gpu_call_frames_report(); !frames.empty()) host_log("gxvk-lists (%s): frames: %s", what, frames.c_str());
-    if (segments()) {
-        host_log("gxvk-lists (%s): stage 4b.2: %s", what, host_gpu_segment_report(false).c_str());
-        host_log("gxvk-lists (%s): stage 4b.2: %s", what, host_gpu_segment_report(true).c_str());
-    }
+    host_log("gxvk-lists (%s): stage 4b.2: %s", what, host_gpu_segment_report(false).c_str());
+    host_log("gxvk-lists (%s): stage 4b.2: %s", what, host_gpu_segment_report(true).c_str());
     host_log("gxvk-lists (%s): the feed: %llu draws fed (lapped %llu, skipped %llu); cache_rw: writes %llu (%llu waited for a reader), "
              "reads %llu (%llu waited for the writer)",
              what, static_cast<ull>(d.fed), static_cast<ull>(d.lapped), static_cast<ull>(d.skipped), static_cast<ull>(d.writes),
@@ -522,7 +513,7 @@ void settle(bool homes_bind, const char* homes_why, const char* refused) {
         } else if (env > 0 && !n) {
             host_log("gxvk-lists: BBHOST_GXVK_LISTS asks for the pool, which has no threads here (%u hardware threads): off", hw);
             mode = 0;
-        } else if (env >= 3 && !homes_bind) {
+        } else if (env > 0 && !homes_bind) {
             host_log("gxvk-lists: the homes are off (%s): most draws read a copy version and are not committed",
                      homes_why ? homes_why : "by their default here, as their line says");
         }
@@ -539,7 +530,7 @@ void settle(bool homes_bind, const char* homes_why, const char* refused) {
         // Stage 4b.5's list tokens (host/gxvk_list_token.h): every list a program, the pool working or not - the pool's
         // where it cuts segments (with the heads marked), else built by the submission that carries the list's spans.
         g_list_token.store(1, std::memory_order_release);
-        const bool pool_builds = mode >= 5 && n;
+        const bool pool_builds = mode && n;
         host_log("gxvk-lists: stage 4b.5's list tokens: every list's program %s, run by the command processor in place of the list's spans",
                  pool_builds ? "the pool's when it has it ready (its segments' heads marked), else built by the submission that carries the "
                                "list's spans"
@@ -992,7 +983,7 @@ void draw_stored(std::uint64_t id, std::uint64_t ctx, std::uint64_t token_va, bo
     } else {
         detail::feed_push(id, detail::kFeedDraw);
     }
-    if (segments() && ctx && ctx != detail::g_immediate.load(std::memory_order_relaxed)) {
+    if (ctx && ctx != detail::g_immediate.load(std::memory_order_relaxed)) {  // (fed: the pool is on, so are its segments)
         // Stage 4b.2: into its context's open list record (this thread's while it records the context).
         if (detail::CtxSlot* s = detail::ctx_slot(ctx)) {
             std::uint32_t open = s->open.load(std::memory_order_relaxed);

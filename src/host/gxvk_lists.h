@@ -41,8 +41,8 @@ inline bool census() { return g_census; }
 // BBHOST_GXVK_LIST_THREADS, else pool_threads_for the hardware threads the
 // process may run on (host_cpu_threads: its affinity) - 2 on 16 or more, 1 on
 // 8-15, none below (the pool off). Read before any of the game's code runs.
-// 0 off, 3 splice, 4 splice-compare, 5 segments, 6 segments-compare. Settled
-// once the device is chosen (settle): 0 until then.
+// 0 off, 5 segments, 6 segments-compare. Settled once the device is chosen
+// (settle): 0 until then.
 extern std::atomic<int> g_pool_mode;
 inline int pool_mode() { return g_pool_mode.load(std::memory_order_relaxed); }
 int pool_threads();             // 0 when the pool is off (or may not run: no switch, fewer than 8 hardware threads)
@@ -54,19 +54,19 @@ int pool_threads();             // 0 when the pool is off (or may not run: no sw
 constexpr int pool_threads_for(unsigned threads) { return threads >= 16 ? 2 : threads >= 8 ? 1 : 0; }
 inline bool pool() { return pool_mode() != 0; }
 
-// Stage 4b.1b (BBHOST_GXVK_LISTS=splice): the pool commits each stored
-// GX-native draw ahead of the command processor - through draw_impl in its
+// Stage 4b.1b, which the segments are built on (on whenever the pool is): the
+// pool commits each stored GX-native draw ahead of the command processor - through draw_impl in its
 // list mode (render.cpp lists_commit: a run part's commit with its own
 // packet, its params kept as contents, and what only the walk's place
 // answers noted for the splice instead of read) - and the command processor,
 // at a token whose draw falls in the run it has open (the run's first draw
 // drawn in order: its targets looked up, its pass begun), checks the commit
 // and splices its packet (host_gpu_splice). A draw not committed, not yet
-// committed, or whose checks fail is drawn in order, counted by why.
-// splice-compare: every draw drawn in order (its packet submitted), each
+// committed, or whose checks fail is drawn in order, counted by why. With
+// segments-compare every draw is drawn in order (its packet submitted), each
 // committed one compared with it field by field (RunDigest) and dropped.
-inline bool splice() { return pool_mode() >= 3; }
-inline bool splice_compare() { return pool_mode() == 4 || pool_mode() == 6; }
+inline bool splice() { return pool_mode() >= 5; }
+inline bool splice_compare() { return pool_mode() == 6; }
 
 // Stage 4b.2 (BBHOST_GXVK_LISTS=segments): the pool also cuts each list a GX
 // context finished into segments - the draws after a run's first, of one
