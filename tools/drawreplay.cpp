@@ -1102,6 +1102,7 @@ public:
                 if (library) fail("--library: a module reads uniform constant buffers");
                 const auto made = cb_layout_for(cbs.decl[0], cbs.decl[1]);
                 cbs.set2 = made.first;
+                cbs.layout = made.second;
                 gpci.layout = made.second;
             }
         }
@@ -1446,8 +1447,13 @@ public:
             vkCmdBeginRendering(cmd, &ri);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ro.pipeline);
             const bool set4 = ro.native || ro.ls_set4;
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, set4 ? native_layout_ : indep_layout_ && ro.library ? indep_layout_ : layout_, 0, 3,
-                                    sets, 0, nullptr);
+            // Through the layout the pipeline was made with: its own where its set 2 is laid out as its modules declare
+            // their constant buffers (cb_layout_for) - the general layout's set 2 is not compatible with that one.
+            const VkPipelineLayout bind_layout = set4                       ? native_layout_
+                                                 : cbs && cbs->layout       ? cbs->layout
+                                                 : indep_layout_ && ro.library ? indep_layout_
+                                                                              : layout_;
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, bind_layout, 0, 3, sets, 0, nullptr);
             if (set4) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, native_layout_, kNativeSet, 1, &sets[3], 0, nullptr);
             if (ro.library) {  // the state bbhost sets per draw for a pipeline linked from libraries
                 const json::Value& pj = json::member(m, "pipeline");
@@ -2040,6 +2046,7 @@ private:
     struct PipelineCbs {
         std::vector<CbDecl> decl[2];
         VkDescriptorSetLayout set2 = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;  // the pipeline's own, with set2 as its set 2: what its sets bind through
     };
     std::map<VkPipeline, PipelineCbs> pipeline_cbs_;
     std::map<std::string, std::pair<VkDescriptorSetLayout, VkPipelineLayout>> cb_layouts_;
