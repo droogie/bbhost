@@ -27872,7 +27872,7 @@ bool np_before_copy_locked(RtImage& src) {
         host_log("Native+: the copy from before the HUD %ux%u", n.w, n.h);
     }
     NpImage& s = n.before;
-    if (src.view_clear) view_clear_apply_locked(src, kVcwCopy);
+    target_direct_locked(src, false);
     begin_recording_locked();
     render_end_pass_locked();
     if (!s.initialised) {
@@ -28039,7 +28039,7 @@ void np_share_record_locked(RtImage& display, std::uint64_t serial) {
     const VkDescriptorSet set = hud ? alloc_set_locked(n.set_layout) : VK_NULL_HANDLE;
     const bool draw = hud && set;
     begin_recording_locked();
-    if (draw && target->view_clear) view_clear_apply_locked(*target, kVcwCopy);
+    if (draw) target_direct_locked(*target, false);
     render_end_pass_locked();
     VkCommandBuffer cb = g_cmd();
     const VkAccessFlags write = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;

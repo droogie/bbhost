@@ -2378,6 +2378,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
             target_direct_locked(*map, false);
             render_end_pass_locked();
             if (map->managed_layout) rt_set_layout_locked(*map, VK_IMAGE_LAYOUT_GENERAL);
+            cb = g_cmd();  // (after what those recorded)
             barrier(cb, map->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_ACCESS_SHADER_READ_BIT);
