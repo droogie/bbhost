@@ -5110,8 +5110,11 @@ bool init_locked() {
         if (surface_caps2 && !asked) iext.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
     }
 #endif
-    // Native+ HDR: HDR10 and scRGB swapchains (VK_EXT_swapchain_colorspace), where the loader has it.
-    {
+    // Native+ HDR: HDR10 and scRGB swapchains (VK_EXT_swapchain_colorspace), where the loader has it - for a window only:
+    // the extension needs VK_KHR_surface, which a run with no window doesn't ask for.
+    bool has_surface = false;
+    for (const char* e : iext) has_surface |= std::strcmp(e, VK_KHR_SURFACE_EXTENSION_NAME) == 0;
+    if (has_surface) {
         std::uint32_t n = 0;
         vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
         std::vector<VkExtensionProperties> ie(n);
@@ -15503,9 +15506,13 @@ std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::ui
         g_capture_ring_tried = true;
         // Where the homes are settled by the CPU (BBHOST_GXVK_HOMES_FLUSH=cpu) the CPU reads the captures: host-cached
         // memory, as the homes'.
+        // Vertex, index and indirect usage as create_dev_buffer gives: a draw whose vertices a copy-back wrote binds
+        // them in this ring while the copy into the home is still pending (home_copy_lookup_locked).
         const bool cached = homes_ring_cached();
         if ((cached ? create_dev_buffer(g_capture_ring, cb_capture::kRingBytes, true, true)
-                    : create_upload_buffer(g_capture_ring, cb_capture::kRingBytes, "the copy-back captures (BBHOST_GXVK_HOMES)")) &&
+                    : create_upload_buffer(g_capture_ring, cb_capture::kRingBytes, "the copy-back captures (BBHOST_GXVK_HOMES)",
+                                           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                               VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)) &&
             g_capture_ring.map) {
             cb_capture::set_ring(g_capture_ring.map);
             homes_ring_made(g_capture_ring.buffer, g_capture_ring.address);
