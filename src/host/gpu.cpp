@@ -5991,10 +5991,10 @@ bool init_locked() {
     // feature the bias still applies, unclamped.
     g.has_depth_bias_clamp = supported.depthBiasClamp == VK_TRUE;
     f2.features.depthBiasClamp = supported.depthBiasClamp;
-    // The game's particles are patches through LS/HS/domain-VS. We emulate the
-    // tessellator today; the host's own stages take them, so the
-    // hull shader becomes a tessellation control shader and the domain shader
-    // an evaluation shader. Optional: without it the emulation stays.
+    // The game's particles are patches through LS/HS/domain-VS: the host's own
+    // tessellation stages take them, the hull shader a tessellation control
+    // shader and the domain shader an evaluation shader. Without the feature
+    // tessellated draws are refused.
     g.has_tessellation = supported.tessellationShader == VK_TRUE;
     f2.features.tessellationShader = supported.tessellationShader;
     // f16 rounded toward zero by the device itself: GCN's v_cvt_pkrtz_f16_f32
@@ -11662,7 +11662,7 @@ const char* host_gpu_draw_fail_name(int reason) {
     return reason >= 0 && reason < kFailCount ? why[reason] : nullptr;
 }
 const char* host_gpu_vs_why_name(int why) {
-    static const char* const names[kVsWhyCount] = {"tessellation (host)", "tessellation (emulated domain)", "no fetch shader",
+    static const char* const names[kVsWhyCount] = {"tessellation (host)", "no fetch shader",
                                                     "no GX geometry",      "vertex input off",               "the game's own vertex table",
                                                     "another fetch shape", "a missing record",               "no vertex format",
                                                     "a short stride",      "data outside one buffer"};

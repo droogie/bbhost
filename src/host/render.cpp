@@ -3449,14 +3449,10 @@ struct DrawState {
     std::uint64_t vs_va = 0, ps_va = 0, fetch_va = 0;
     std::uint32_t vs_rsrc1 = 0, vs_rsrc2 = 0, ps_rsrc1 = 0, ps_rsrc2 = 0;
     std::uint32_t prim = 0;
-    // A tessellated draw's second pass (draw_tessellated): the vertex shader is
-    // the domain shader, each patch a domain_level x domain_level grid of quads.
-    std::uint32_t domain_level = 0;
-    // The same patches through the host's own tessellator instead -
-    // a patch list, a generated vertex and control stage, and the domain
-    // shader as the evaluation stage. The factors are the hull shader's, read
-    // out of it; the level above is then only what the emulated path would
-    // have drawn, and is not used.
+    // A tessellated draw's patches through the host's own tessellator - a
+    // patch list, a generated vertex and control stage, and the domain shader
+    // as the evaluation stage. The factors are the hull shader's, read out of
+    // it.
     bool tess_hw = false;
     std::uint32_t tess_control_points = 1;
     float tess_outer[4] = {1, 1, 1, 1}, tess_inner[2] = {1, 1};
@@ -3681,7 +3677,7 @@ std::uint64_t pipeline_key(const DrawState& s, std::uint64_t vs_hash, std::uint6
     k.fetch = fetch_hash;
     k.ps = ps_hash;
     k.prim = s.prim;
-    k.domain_level = s.domain_level;
+    k.domain_level = 0;  // (the grid domain's, gone: the key's layout kept)
     k.tess_hw = s.tess_hw;
     k.tess_control_points = s.tess_control_points;
     std::memcpy(k.tess_outer, s.tess_outer, sizeof(k.tess_outer));
@@ -5721,7 +5717,6 @@ struct VsStageInputs {
     bool formats_from_params, no_fallback;
     const std::vector<std::pair<std::uint32_t, bool>>* dims;
     const std::vector<bool>* modes;
-    std::uint32_t domain_level = 0;  // DrawState::domain_level: the domain shader of a tessellated draw
     // The same draw through the host's tessellator.
     bool tess_hw = false;
     std::uint32_t tess_control_points = 1;
@@ -5755,8 +5750,7 @@ std::uint64_t vs_stage_key(const VsStageInputs& in) {
     key = fnv1a(&in.no_fallback, 1, key);
     if (in.cb_storage && g.cb_uniform_dwords) key ^= 0xcb57024a6e00ull;  // (another lift: every constant buffer a storage buffer)
     bool vs_capture_on();
-    if (vs_capture_on() && !in.tess_hw && !in.domain_level) key ^= 0xc4a7f0e5d3b2a191ull;  // TranslateOptions::capture_position
-    if (in.domain_level) key = fnv1a(&in.domain_level, 4, key ^ 0x7e55u);
+    if (vs_capture_on() && !in.tess_hw) key ^= 0xc4a7f0e5d3b2a191ull;  // TranslateOptions::capture_position
     if (in.tess_hw) {
         key = fnv1a(&in.tess_control_points, 4, key ^ 0x7e56u);
         key = fnv1a(&in.tess_attrs, 1, key);
@@ -5931,7 +5925,7 @@ void hull_shadow(const DrawState& s, const std::string& vs_name, const std::stri
                  const std::vector<std::uint32_t>& ps_words) {
     const ShadowFixed f = shadow_fixed_of(s);
     if (!tess_native) {
-        if (s.tess_hw || s.domain_level || s.gs || ps_name.empty()) return;
+        if (s.tess_hw || s.gs || ps_name.empty()) return;
         std::lock_guard<std::mutex> lk(g_shadow_mu);
         std::vector<ShadowSibling>& v = g_shadow_siblings[ps_name];
         for (const ShadowSibling& o : v) {
@@ -6104,7 +6098,7 @@ struct ManifestStage {
     }
     VsStageInputs vs_inputs() const {
         VsStageInputs in{&words, &fetch_words, rsrc1, rsrc2, out_cntl, has_elements ? &elements : nullptr, formats_from_params, no_fallback,
-                         &dims, &modes, domain_level};
+                         &dims, &modes};
         in.tess_hw = tess_hw;
         in.tess_control_points = tess_control_points;
         in.tess_attrs = tess_attrs;
@@ -6185,7 +6179,6 @@ void manifest_note_vs(std::uint64_t key, const std::string& name, const VsStageI
     m->no_fallback = in.no_fallback;
     m->dims = *in.dims;
     m->modes = *in.modes;
-    m->domain_level = in.domain_level;
     m->tess_hw = in.tess_hw;
     m->tess_control_points = in.tess_control_points;
     m->tess_attrs = in.tess_attrs;
@@ -6348,7 +6341,7 @@ bool pipeline_manifest_on() {
     }();
     return on;
 }
-bool recipe_tessellated(const DrawState& s) { return s.tess_hw || s.domain_level || s.tess_native || s.tess_attrs || s.tess_hull; }
+bool recipe_tessellated(const DrawState& s) { return s.tess_hw || s.tess_native || s.tess_attrs || s.tess_hull; }
 // A tessellated pipeline's LS fetch shader, where it may be asked for: the
 // recipe's copy, else on the command processor (fetch_program_at is its own).
 const FetchProgram* tess_ls_fetch_safe(const DrawState& s) {
@@ -6513,8 +6506,7 @@ std::uint64_t pipeline_content_key(const GfxPipeline& pl, const DrawState& s, co
         t.hs_rsrc2 = s.hs_rsrc2;
         t.window = s.tess_window;
         t.shape = (s.tess_quads ? 1u : 0u) | (s.tess_cw ? 2u : 0u) | static_cast<std::uint32_t>(s.tess_spacing) << 2;
-        t.native = s.tess_native;
-        t.domain_level = s.domain_level;
+        t.native = s.tess_native;  // (t.domain_level: 0, the grid domain gone; the hashed layout kept)
         std::memcpy(t.outer, s.tess_outer, sizeof(t.outer));
         std::memcpy(t.inner, s.tess_inner, sizeof(t.inner));
         std::memcpy(t.constants, s.tess_constants, sizeof(t.constants));
@@ -6824,18 +6816,6 @@ bool take_prebuilt(GfxPipeline& pl, std::uint64_t key) {
     return true;
 }
 
-// BBHOST_TESS_PATCH_CULL=<clip w>: a patch whose centre is nearer the camera
-// plane than this is not drawn. A camera-facing quad beside or behind the eye
-// has no projection - the clipper turns it into a wedge across the frame, and
-// with the particles' additive blending the frame washes out. 0 turns it off.
-float tess_patch_cull_near() {
-    static const float w = [] {
-        const char* e = std::getenv("BBHOST_TESS_PATCH_CULL");
-        return e ? static_cast<float>(std::atof(e)) : 0.0f;  // off: it does not stop the wash-out
-    }();
-    return w;
-}
-
 // The characters' capture (upscale_pass.cpp): every plain vertex shader can
 // store its clip positions, at the address a skinned G-buffer draw is given
 // (0 for every other draw, which stores nothing). BBHOST_CHAR_CAPTURE=0: not.
@@ -6858,7 +6838,7 @@ gcn::TranslateOptions vs_translate_options(const VsStageInputs& in, const gcn::P
     vo.vertex_formats_from_params = in.formats_from_params;
     vo.force_dispatcher = in.elements && g_vs_dispatcher;
     vo.invariant_position = g_vs_invariant;
-    vo.capture_position = vs_capture_on() && !in.tess_hw && !in.domain_level;
+    vo.capture_position = vs_capture_on() && !in.tess_hw;
     vo.link_outputs = true;
     vo.output_links = register_links();
     vo.descriptor_set = 0;
@@ -6872,7 +6852,7 @@ gcn::TranslateOptions vs_translate_options(const VsStageInputs& in, const gcn::P
     vo.cb_ssbo = g.cb_ssbo;
     vo.cb_no_fallback = in.no_fallback;
     vo.exec_known = g.exec_known;
-    if (in.tess_hw || in.domain_level) {
+    if (in.tess_hw) {
         // A domain shader has no vertex input: its control points come from
         // the buffer the LS compute pass wrote. Carrying the vertex path's
         // options into it makes the shader read a params member that only a
@@ -6897,17 +6877,6 @@ gcn::TranslateOptions vs_translate_options(const VsStageInputs& in, const gcn::P
         // buffer, so the stage reads its own patch and nothing else.
         vo.tess_lds_attributes = in.tess_attrs;
         vo.tess_attr_vec4s = in.tess_attr_vec4s;
-    } else if (in.domain_level) {
-        vo.tess_role = gcn::TranslateOptions::TessRole::Domain;
-        vo.domain_level = in.domain_level;
-        vo.tess_lds_bound = tess_lds_bound();
-        static const float near_cull = [] {
-            const char* e = std::getenv("BBHOST_TESS_NEAR_CULL");
-            return e ? static_cast<float>(std::atof(e)) : 0.0f;
-        }();
-        vo.tess_near_cull = near_cull;
-        vo.tess_patch_cull = tess_patch_cull_near() != 0.0f;
-        vo.tess_patch_cull_all = tess_patch_cull_near() < 0.0f;
     }
     return vo;
 }
@@ -8616,7 +8585,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                                             ((clip_discard >> 8) & 31) << gcn::TranslateOptions::kVsOutCntlClipLocationShift
                                       : 0u);
     VsStageInputs vs_in{&vs_words, &fetch_words, s.vs_rsrc1, s.vs_rsrc2, vs_out_cntl, vs_input ? &vs_input->elements : nullptr,
-                        vs_formats_from_params, stage_lean, &vs_dims, &vs_sampler_modes, s.domain_level,
+                        vs_formats_from_params, stage_lean, &vs_dims, &vs_sampler_modes,
                         s.tess_hw,    s.tess_control_points, s.tess_quads, s.tess_cw, s.tess_spacing, s.tess_attrs, s.tess_attr_vec4s,
                         s.tess_window};
     vs_in.cb_storage = pl.cb_storage && g.cb_uniform_dwords;  // a storage lean variant's lift
@@ -8624,8 +8593,8 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     // vertex input runs its lift, under a key of its own - and so does one
     // that calls no fetch shader at all (its inputs are the vertex and
     // instance indices), outside tessellation.
-    const bool vs_fetchless = fetch_words.empty() && !s.tess_hw && !s.domain_level;
-    const bool vs_decomp = stage_lean && (vertex_input || vs_fetchless) && !s.tess_hw && !s.domain_level && !s.gs && !g_vs_dispatcher &&
+    const bool vs_fetchless = fetch_words.empty() && !s.tess_hw;
+    const bool vs_decomp = stage_lean && (vertex_input || vs_fetchless) && !s.tess_hw && !s.gs && !g_vs_dispatcher &&
                            decomp_selects(vs_name);
     // A domain shader on the host's tessellator, its control point as stage
     // attributes: lifted as the evaluation stage (gcn::lift_domain_shader).
@@ -12168,7 +12137,9 @@ bool read(Reader& r, ManifestStage& m) {
     for (std::size_t k = 0; k < m.modes.size(); ++k) m.modes[k] = r.u8() != 0;
     m.input_map.resize(r.count(1));
     for (std::uint8_t& x : m.input_map) x = r.u8();
-    return r.ok && m.stage <= 3 && (m.stage != 2 || m.domain_level <= static_cast<std::uint32_t>(gcn::Stage::TessEval)) && !m.words.empty();
+    // (A vertex stage's record with a domain level is the grid domain's, gone: not replayed.)
+    return r.ok && m.stage <= 3 && (m.stage != 2 || m.domain_level <= static_cast<std::uint32_t>(gcn::Stage::TessEval)) &&
+           (m.stage == 2 || m.domain_level == 0) && !m.words.empty();
 }
 }  // namespace manifest_file
 
@@ -12325,7 +12296,7 @@ void write(Writer& out, const PipelineRecipe& rc) {
           (s.tess_native ? 32u : 0u) | (rc.has_ls ? 64u : 0u) | (rc.has_hs ? 128u : 0u) | (rc.has_ls_fetch ? 256u : 0u) |
           (!rc.ls_passes.empty() ? 1024u : 0u) | (rc.has_gs ? 4096u : 0u) | (look_twin(s.snap_cells) || s.pixel_cut_on ? 8192u : 0u));
     for (std::uint32_t v : {s.tess_control_points, s.tess_attr_vec4s, s.ls_rsrc1, s.ls_rsrc2, s.hs_rsrc1, s.hs_rsrc2, s.tess_window,
-                            static_cast<std::uint32_t>(s.tess_spacing), s.domain_level}) {
+                            static_cast<std::uint32_t>(s.tess_spacing), 0u /* the grid domain's level, gone */}) {
         w.u32(v);
     }
     pod(w, s.tess_outer);
@@ -12524,9 +12495,9 @@ bool read(Reader& in, PipelineRecipe& rc) {
     rc.has_ls = tf & 64;
     rc.has_hs = tf & 128;
     rc.has_ls_fetch = tf & 256;
-    std::uint32_t spacing = 0;
+    std::uint32_t spacing = 0, domain_level = 0;  // (the grid domain's level: read and dropped)
     for (std::uint32_t* v : {&s.tess_control_points, &s.tess_attr_vec4s, &s.ls_rsrc1, &s.ls_rsrc2, &s.hs_rsrc1, &s.hs_rsrc2, &s.tess_window, &spacing,
-                             &s.domain_level}) {
+                             &domain_level}) {
         *v = r.u32();
     }
     s.tess_spacing = static_cast<int>(spacing);
@@ -14174,7 +14145,7 @@ full_write::Input full_write_input(const DrawState& s, int t, const GfxPipeline&
     in.sc_w = s.scissor.extent.width;
     in.sc_h = s.scissor.extent.height;
     // The viewport transform as Vulkan's: x and y scaled and offset, z too, and divided by w (PA_CL_VTE_CNTL 0x43f).
-    in.known_vs = known_quad_vs(name) && vi && s.vte_cntl == 0x43f && !s.gs && !s.tess_hw && !s.domain_level;
+    in.known_vs = known_quad_vs(name) && vi && s.vte_cntl == 0x43f && !s.gs && !s.tess_hw;
     if (known_quad_vs(name) && !in.known_vs) {
         note_quad_unknown(name, !vi ? "no vertex input" : s.vte_cntl != 0x43f ? "PA_CL_VTE_CNTL" : "geometry or tessellation stage", s.vte_cntl);
     }
@@ -14425,7 +14396,7 @@ void census_draw_locked(const DrawState& s, const StageImages* stage_images, con
 std::atomic<std::uint64_t> g_raster_census[2] = {};
 void note_raster_census(const DrawState& s, const GfxPipeline& pl) {
     const bool kill = ((s.clip_cntl >> 22) & 1) != 0;
-    const bool unsized = s.topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && !s.gs && !s.tess_hw && !s.domain_level && !pl.vs.meta().vs_point_size;
+    const bool unsized = s.topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && !s.gs && !s.tess_hw && !pl.vs.meta().vs_point_size;
     if (kill) g_raster_census[0].fetch_add(1, std::memory_order_relaxed);
     if (unsized) g_raster_census[1].fetch_add(1, std::memory_order_relaxed);
     static std::atomic<int> logs{0};
@@ -23523,20 +23494,19 @@ static void log_draw_state(const GpuDraw& d, const GpuDrawInputs& in) {
 namespace {
 }  // namespace
 
-// Tessellated draws. The game's
-// particles - fire, item glints, the lamp's travel light, blood mist - are
-// patches of one control point: the LS writes the particle to LDS, the HS
-// writes constant tessellation factors, and the domain shader reads the
-// particle back and places one corner of a camera-facing quad per domain
-// coordinate. Vulkan's tessellation stages would need the LDS traffic turned
-// into patch variables; the shape is simple enough to emulate instead:
-//   1. the LS runs as a compute pass over the control points, its LDS a
-//      buffer (TessRole::LsCompute), and
-//   2. the draw runs as a triangle list of domain_level x domain_level quads a
-//      patch, the domain shader its vertex shader (TessRole::Domain) reading
-//      that buffer; the HS is not run - its factors are VGT_HOS_MAX_TESS_LEVEL.
-// Other shapes (several control points, other domains, indirect draws) still
-// fail, logged once each.
+// Tessellated draws, on the host's tessellator (Vulkan's tessellation stages).
+// The game's particles - fire, item glints, the lamp's travel light, blood
+// mist - are patches of one control point: the LS writes the particle to LDS,
+// the HS writes constant tessellation factors, and the domain shader reads
+// the particle back and places one corner of a camera-facing quad per domain
+// coordinate. The LS is the pipeline's vertex stage and its control point
+// travels as stage attributes, the control stage is made for the hull
+// shader's constant factors, the domain shader is the evaluation stage. The
+// game's own hull draws (several control points: the Forbidden Woods' meshes)
+// run its hull shader as the control stage (tess_ls_pass_locked, the native
+// hull pipelines). Other shapes (other domains, indirect draws), a device
+// without a tessellator and factors that are not constants are refused,
+// logged once each.
 namespace {
 // The LDS ring the tessellation LS pass writes (tess_ls_pass_locked): a
 // region for each recording with tessellated draws in it, 16 regions of
@@ -23573,8 +23543,8 @@ struct TessDraw {
     bool hw = false;
     std::uint32_t control_points = 1;
     float outer[4] = {1, 1, 1, 1}, inner[2] = {1, 1};
-    // BBHOST_TESS_HW=2: and the LS is the pipeline's own vertex stage, so
-    // there is no compute pass and no buffer between them.
+    // The LS is the pipeline's own vertex stage, so there is no compute pass
+    // and no buffer between them (the particles: not the game's own hull).
     bool attrs = false;
     std::uint32_t attr_vec4s = 8;
     std::uint64_t ls_va = 0, ls_fetch_va = 0;
@@ -23787,7 +23757,7 @@ std::vector<std::string> shader_passes(const std::string& ps) {
     return out;
 }
 struct ContentTess {
-    std::uint32_t hw, control_points, attrs, attr_vec4s, ls_rsrc1, ls_rsrc2, hull, hs_rsrc1, hs_rsrc2, window, shape, native, domain_level;
+    std::uint32_t hw, control_points, attrs, attr_vec4s, ls_rsrc1, ls_rsrc2, hull, hs_rsrc1, hs_rsrc2, window, shape, native;
     float outer[4], inner[2];
     std::uint32_t constants[12], cb[2];
     std::uint64_t ls, hs, fetch;
@@ -23847,7 +23817,6 @@ ContentParts content_parts(const GfxPipeline& pl, const DrawState& s, const GfxF
     t.window = s.tess_window;
     t.shape = (s.tess_quads ? 1u : 0u) | (s.tess_cw ? 2u : 0u) | static_cast<std::uint32_t>(s.tess_spacing) << 2;
     t.native = s.tess_native;
-    t.domain_level = s.domain_level;
     std::memcpy(t.outer, s.tess_outer, sizeof(t.outer));
     std::memcpy(t.inner, s.tess_inner, sizeof(t.inner));
     std::memcpy(t.constants, s.tess_constants, sizeof(t.constants));
@@ -23887,7 +23856,7 @@ std::string content_parts_diff(const ContentParts& a, const ContentParts& b) {
         d += std::string(d.empty() ? "" : ", ") + "depth/stencil/cull (" + what + ")";
     }
     const ContentTess &x = a.tess, &y = b.tess;
-    add(x.hw != y.hw || x.native != y.native || x.hull != y.hull || x.domain_level != y.domain_level || x.attrs != y.attrs, "tess flags");
+    add(x.hw != y.hw || x.native != y.native || x.hull != y.hull || x.attrs != y.attrs, "tess flags");
     add(x.control_points != y.control_points, "control points");
     add(x.attr_vec4s != y.attr_vec4s, "attr vec4s");
     add(x.ls_rsrc1 != y.ls_rsrc1 || x.ls_rsrc2 != y.ls_rsrc2, "LS rsrc");
@@ -24048,7 +24017,6 @@ std::shared_ptr<PipelineRecipe> synth_hull_recipe(const HullNames& n, const Layo
     // then the control points, patch constants, stride and first edge factor).
     s.prim = 9;
     primitive_topology(s.prim, s.topo, s.rect);
-    s.domain_level = 0;
     s.tess_hw = true;
     s.tess_hull = true;
     s.tess_native = true;
@@ -24713,14 +24681,6 @@ namespace {
 // from the patch's centre to the points around its edge (gcn/translate.cpp).
 std::uint32_t tess_vertices_a_patch(std::uint32_t level) { return level <= 1 ? 6u : 12u * level; }
 
-// How fine a patch may be drawn: one quad, which is what a hull shader that
-// writes factors of 1 asks for exactly. BBHOST_TESS_LEVEL raises it, to work
-// on the freeze the finer levels bring.
-const std::uint32_t kTessLevelCap = [] {
-    const char* e = std::getenv("BBHOST_TESS_LEVEL");
-    return e ? static_cast<std::uint32_t>(std::clamp(std::atoi(e), 1, 8)) : 1u;
-}();
-
 // How finely a patch is tessellated is the hull shader's business: it writes
 // the factors to the tessellation-factor ring, and VGT_HOS_MAX/MIN_TESS_LEVEL
 // only clamp them. The hull shaders behind these patches write one constant
@@ -25017,8 +24977,8 @@ bool tess_plan(const GpuDraw& d, TessDraw& t) {
 
 // The host tessellator's answers by hull shader (its program's hash): the
 // factors it writes as constants (hs_constant_factors: tess_hw_locked; all 0
-// where they are not constants) and the outer and inner factor the emulation
-// draws by (hs_constant_factor: tess_level_locked). Made by the command
+// where they are not constants) and the outer and inner factor
+// (hs_constant_factor: tess_level_locked, for the counts). Made by the command
 // processor's draws, each part once (the command processor's alone: the draw
 // pool commits no tessellated draw).
 struct TessHsAnswers {
@@ -25038,7 +24998,7 @@ std::uint32_t tess_level_of(const TessDraw& t, const std::pair<float, float>& f)
     return static_cast<std::uint32_t>(std::clamp(std::ceil(c), 1.0f, 8.0f));
 }
 // The host tessellator's factors `f` for `t` (tess_hw_locked): false where they
-// are not constants (the emulated path).
+// are not constants (the draw refused).
 bool tess_hw_of(TessDraw& t, const std::array<float, 6>& f) {
     if (f[0] <= 0.0f) return false;
     // The hardware clamps what the hull shader asks for.
@@ -25047,25 +25007,11 @@ bool tess_hw_of(TessDraw& t, const std::array<float, 6>& f) {
     for (int k = 0; k < 2; ++k) t.inner[k] = std::clamp(f[4 + k], lo, hi);
     return true;
 }
-// BBHOST_TESS_HW (tess_hw_locked): 0 the emulation, 1 the LS in its own
-// compute pass, 2 (the default) the LS as the pipeline's vertex stage.
-int tess_hw_want() {
-    static const int want = [] {
-        const char* e = std::getenv("BBHOST_TESS_HW");
-        return e ? std::atoi(e) : 2;
-    }();
-    return want;
-}
 
 // Pass 1: the LS over the draw's control points, into a region of the LDS ring.
 // Cells a side for this draw's patches: the hull shader's constant factor,
-// clamped as the hardware clamps it. BBHOST_TESS_LEVEL=<n> overrides it.
+// clamped as the hardware clamps it (the counts' and logs').
 std::uint32_t tess_level_locked(const TessDraw& t) {
-    static const std::uint32_t level_env = [] {
-        const char* e = std::getenv("BBHOST_TESS_LEVEL");
-        return e ? static_cast<std::uint32_t>(std::clamp(std::atoi(e), 1, 8)) : 0u;
-    }();
-    if (level_env) return level_env;
     CachedProgram* hs = program_at(t.hs_va);
     if (!hs) return 1;
     TessHsAnswers* a = nullptr;
@@ -25083,22 +25029,16 @@ std::uint32_t tess_level_locked(const TessDraw& t) {
     return tess_level_of(t, a->level);
 }
 
-// BBHOST_TESS_HW=1 draws these patches with the host's own
-// tessellator instead of the topology the domain prologue invents. It needs
-// the device to support tessellation and the hull shader's factors to be
-// constants in it, which is what these hull shaders write; anything else keeps
-// the emulated path.
+// These patches drawn with the host's own tessellator. It needs the device to
+// support tessellation and the hull shader's factors to be constants in it,
+// which is what these hull shaders write; anything else is refused.
 bool tess_hw_locked(TessDraw& t) {
-    // On by default where the device has a tessellator: it draws the patches
-    // the emulation had to refuse (90% of them), it ends the frames that
-    // washed out, and with the LS as the pipeline's vertex stage it costs
-    // nothing measurable - 11.99 ms of main-loop work a frame against 12.14
-    // for the emulation, which is inside the run-to-run spread.
-    // BBHOST_TESS_HW=0 goes back to the emulation, 1 keeps the LS in its own
-    // compute pass (which costs 8 ms), 2 is the default.
-    const int want = tess_hw_want();
-    if (want <= 0 || !g.has_tessellation) return false;
-    t.attrs = want >= 2;
+    // A device with a tessellator: it draws the patches the grid domain (gone)
+    // had to refuse - 90% of them - and with the LS as the pipeline's vertex
+    // stage costs nothing measurable. Without one, or with factors that are
+    // not constants, the draw is refused (tess_ls_pass_locked).
+    if (!g.has_tessellation) return false;
+    t.attrs = true;
     if (t.hull) {
         // The game's own hull: its factors are its business, and its LDS is
         // a buffer the LS pass writes.
@@ -25120,7 +25060,7 @@ bool tess_hw_locked(TessDraw& t) {
         }
         host_log("render: host tessellation for %s at 0x%llx: factors %g %g %g %g outer, %g %g inner%s", hs->name.c_str(),
                  static_cast<unsigned long long>(t.hs_va), f[0], f[1], f[2], f[3], f[4], f[5],
-                 ok ? "" : " (not constant: the emulated path)");
+                 ok ? "" : " (not constant: its draws are refused)");
     }
     return tess_hw_of(t, a->hw);
 }
@@ -25321,26 +25261,13 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
     const GpuDrawInputs* plan_gx = tess_gx(d);
     t.hw = tess_hw_locked(t);
     t.level = tess_level_locked(t);
-    if (t.hull && !t.hw) {
-        // Nothing but the host's tessellator can run the game's hull.
-        g_tess_refused.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    // A patch whose hull shader asks for a finer mesh than we draw is left
-    // out rather than drawn as one quad: its domain shader bends the patch
-    // around its middle (a ribbon), and the corners alone put the wrong shape
-    // on the screen - a flare that washes the frame out near a fire. Drawing
-    // the fan it asks for freezes the game a few seconds in, with the guest's
-    // own loop still running while it stops asking for frames and the
-    // renderer, the GPU and the presenting thread all idle, so the
-    // finer levels wait for that (BBHOST_TESS_LEVEL forces one).
-    if (t.level > kTessLevelCap && !t.hw) {
+    if (!t.hw) {
+        // Nothing but the host's tessellator draws a tessellated draw: no device we know lacks one, and every hull
+        // shader the game's particles run writes constant factors.
         g_tess_refused.fetch_add(1, std::memory_order_relaxed);
         static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) == 0) {
-            host_log("render: patches asking for %u cells a side are not drawn (BBHOST_TESS_LEVEL=%u draws them)", t.level, t.level);
-        }
-        t.level = kTessLevelCap;
+        if (logs.fetch_add(1, std::memory_order_relaxed) < 4)
+            host_log("render: a tessellated draw refused: %s", g.has_tessellation ? "its hull shader's factors are not constants" : "no tessellator on this device");
         return false;
     }
     // BBHOST_TESS_SKIP=<hash>[,<hash>]: leave those domain shaders' patches
@@ -26017,18 +25944,13 @@ static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
     if (tess_debug == 2) return true;
     GpuDraw dd = d;
     // The host's tessellator takes a patch list: one vertex a control point,
-    // and it decides the rest. The emulated path has to hand over every vertex
-    // of the topology it invents, and its LS pass has already resolved the
-    // index buffer into the ring, so it draws without one. With the LS as the
-    // vertex stage the draw is the draw the game asked for, index buffer and
-    // all.
+    // and it decides the rest. With the LS as the vertex stage the draw is the
+    // draw the game asked for, index buffer and all; after the LS pass, which
+    // has resolved the index buffer into the ring, it draws without one.
     // A native hull pipeline draws the game's patch list as it is: its index
     // buffer, base vertex and instances.
     if (!t.attrs && !t.native) dd.index_va = 0;
-    dd.index_count = t.native ? t.count
-                     : t.hull ? t.count * t.instances
-                     : t.hw   ? t.count * t.control_points
-                              : t.count * tess_vertices_a_patch(t.level);
+    dd.index_count = t.native ? t.count : t.hull ? t.count * t.instances : t.count * t.control_points;
     // BBHOST_TESS_DEBUG=7: record the draw with nothing to draw. Everything
     // it does apart from running vertices - its pipeline, its sets, its
     // parameters, its state - still happens.
@@ -28225,10 +28147,8 @@ static bool draw_impl(const GpuDraw& d) {
         s.gs_es_dwords = in.gs_es_dwords;
         std::memset(s.vs_user, 0, sizeof(s.vs_user));  // the GS's, from its records
     }
-    // A tessellated draw's patches become triangles (draw_tessellated), unless
-    // the host's own tessellator draws them, when they stay a patch list.
-    s.prim = t_tess ? (t_tess->hw ? 9u : 4u) : in.prim;
-    s.domain_level = t_tess && !t_tess->hw ? t_tess->level : 0;
+    // A tessellated draw's patches stay a patch list: the host's tessellator draws them.
+    s.prim = t_tess ? 9u : in.prim;
     if (t_tess && t_tess->hw) {
         s.tess_hw = true;
         s.tess_control_points = t_tess->control_points;
@@ -28262,12 +28182,9 @@ static bool draw_impl(const GpuDraw& d) {
         // A tessellated draw whose pipeline is built without the domain role
         // would run its domain shader as a plain vertex shader: garbage
         // geometry. Count both ways round.
-        static std::atomic<std::uint64_t> tess_without{0}, plain_with{0};
-        if (t_tess && !s.domain_level && !s.tess_hw) {
-            if (tess_without.fetch_add(1) == 0) host_log("render: a tessellated draw with no domain level");
-        }
-        if (!t_tess && s.domain_level) {
-            if (plain_with.fetch_add(1) == 0) host_log("render: a plain draw with a domain level");
+        static std::atomic<std::uint64_t> tess_without{0};
+        if (t_tess && !s.tess_hw) {
+            if (tess_without.fetch_add(1) == 0) host_log("render: a tessellated draw not on the host's tessellator");
         }
     }
     if (!primitive_topology(s.prim, s.topo, s.rect)) {
@@ -28568,7 +28485,7 @@ static bool draw_impl(const GpuDraw& d) {
             // The vertices it reads, for a snapshot of a vertex record the
             // game rewrites (plan_vertex_input): as it records them below.
             t_vertex_span = DrawVertexSpan{};
-            t_vertex_span.known = !d.indirect_va && !t_tess && !s.tess_hw && !s.domain_level;
+            t_vertex_span.known = !d.indirect_va && !t_tess && !s.tess_hw;
             t_vertex_span.index_va = d.index_va;
             t_vertex_span.count = d.index_count;
             t_vertex_span.index_type = d.index_type;
@@ -28604,7 +28521,7 @@ static bool draw_impl(const GpuDraw& d) {
                 }
                 use_vertex_input = plan_vertex_input(fetch->words, fetch_hash, *geometry, vertex_input, layout);
                 bump(use_vertex_input ? g_vertex_input_draws : g_vertex_input_kept);
-            } else if (g_vertex_input && g_vertex_input_no_gx && !s.tess_hw && !s.domain_level) {
+            } else if (g_vertex_input && g_vertex_input_no_gx && !s.tess_hw) {
                 // No GX geometry (YEBIS, Scaleform, gamma, present): the records
                 // come from the table the fetch shader loads them from, as for
                 // a GX draw whose table the game binds itself.
@@ -29968,7 +29885,6 @@ static bool draw_impl(const GpuDraw& d) {
             std::memcpy(params.patch_cull_w, t_tess->cull_w, sizeof(params.patch_cull_w));
             params.patch_stride = t_tess->patch_stride;
             params.patch_base = t_tess->patch_base;
-            params.patch_cull_near = tess_patch_cull_near();
         }
         std::uint32_t named_user = 0;  // user-data dwords built from GX below
         if (gx_stage[st] && !t_tess && g_skip_user_data && g_binding_plans) {
@@ -31242,7 +31158,7 @@ static bool draw_impl(const GpuDraw& d) {
         // stage samples (a T# whose memory lies in the image's); a
         // tessellated draw, whose other stages sample too, makes them all.
         // The rest stay owed past this pass.
-        const bool all = s.tess_hw || s.domain_level;
+        const bool all = s.tess_hw;
         bool made = false;
         // The draw's sampled images' bases, worked out once - for the first
         // owed clear that is not an attachment - rather than for each.
@@ -32616,7 +32532,7 @@ static bool draw_impl(const GpuDraw& d) {
     bump(g.draws_ps[draw_ps_kind(*bind_pl)]);
     if (bind_pl->clip_discard) bump(g.draws_clip_discard);
     if (((s.clip_cntl >> 22) & 1) || s.topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) note_raster_census(s, *bind_pl);
-    const int vs_kind = draw_vs_kind(*bind_pl, use_vertex_input, fetch_words.empty() && !s.tess_hw && !s.domain_level);
+    const int vs_kind = draw_vs_kind(*bind_pl, use_vertex_input, fetch_words.empty() && !s.tess_hw);
     bump(g.draws_vs[vs_kind]);
     if (bind_pl->tess_hw) {
         bump(g.draws_tess[kDrawTess]);
@@ -32628,7 +32544,6 @@ static bool draw_impl(const GpuDraw& d) {
     }
     if (vs_kind == kDrawVsOther) {
         const int why = s.tess_hw                          ? kVsWhyTessHw
-                        : s.domain_level                   ? kVsWhyDomain
                         : fetch_words.empty()              ? kVsWhyNoFetch
                         : !g_vertex_input                  ? kVsWhyInputOff
                         : !(gx_geometry) && !no_gx_attempt ? kVsWhyNoGx

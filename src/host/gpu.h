@@ -790,15 +790,15 @@ enum DrawPs { kDrawPsLifted, kDrawPsTranslated, kDrawPsFallback, kDrawPsNone, kD
 // tessellation stage), or the page-table fallback pipeline's translation.
 enum DrawVs { kDrawVsLifted, kDrawVsTranslated, kDrawVsOther, kDrawVsFallback, kDrawVsCount };
 // Why a draw's vertex shader is one the lifter does not take (kDrawVsOther): a
-// tessellation stage - the host tessellator's evaluation stage, or the
-// emulated domain shader - or a vertex shader whose fetch shader stays inlined
+// tessellation stage - the host tessellator's evaluation stage - or a vertex
+// shader whose fetch shader stays inlined
 // because the draw has no vertex input: it calls none, the draw carries no GX
 // geometry (packets), vertex input is off, the game binds the vertex table
 // itself (no slot in the draw's user data), the fetch shader has another shape
 // than the GX input layouts', or an element has no record, no Vulkan vertex
 // format, a stride shorter than itself, or data outside one imported buffer.
 enum DrawVsWhy {
-    kVsWhyTessHw, kVsWhyDomain, kVsWhyNoFetch, kVsWhyNoGx, kVsWhyInputOff, kVsWhyOwnTable,
+    kVsWhyTessHw, kVsWhyNoFetch, kVsWhyNoGx, kVsWhyInputOff, kVsWhyOwnTable,
     kVsWhyShape, kVsWhyRecord, kVsWhyFormat, kVsWhyStride, kVsWhyPlacement, kVsWhyCount
 };
 const char* host_gpu_vs_why_name(int why);
