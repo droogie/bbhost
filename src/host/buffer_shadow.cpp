@@ -389,7 +389,10 @@ std::atomic<std::uint64_t> g_staged_pages{0};  // window imports: page copies ta
 // memcpy to these threads, which run it while it records on;
 // shadow_end_uploads_locked, which ends the recording's upload commands
 // before their submission, takes whatever no thread has yet and waits for
-// the rest. BBHOST_SHADOW_COPY_THREADS=N (default 3); 0 copies inline.
+// the rest. A GX buffer's copy in video memory is filled the same way
+// (shadow_staged_copy_locked: gxvk_vk.cpp fill_locked) - 140-400 MiB in the
+// first world frames of an area. BBHOST_SHADOW_COPY_THREADS=N (default 3); 0
+// copies inline.
 class StagedCopies {
 public:
     static StagedCopies& get() {
@@ -408,6 +411,11 @@ public:
     // Every copy handed over so far is done (the command processor, before a
     // submission reads the staging).
     void finish() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!pending_) return;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
         std::uint64_t ran = 0;
         for (;;) {
             Job j;
@@ -422,12 +430,20 @@ public:
             done_one();
         }
         if (ran) inline_runs_.fetch_add(ran, std::memory_order_relaxed);
-        std::unique_lock<std::mutex> lk(mu_);
-        if (pending_) waits_.fetch_add(1, std::memory_order_relaxed);
-        done_cv_.wait(lk, [this] { return pending_ == 0; });
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            if (pending_) waits_.fetch_add(1, std::memory_order_relaxed);
+            done_cv_.wait(lk, [this] { return pending_ == 0; });
+        }
+        const auto us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+        finish_us_.fetch_add(us, std::memory_order_relaxed);
+        if (us > finish_us_max_.load(std::memory_order_relaxed)) finish_us_max_.store(us, std::memory_order_relaxed);  // (one thread's)
     }
     std::uint64_t inline_runs() const { return inline_runs_.load(std::memory_order_relaxed); }
     std::uint64_t waits() const { return waits_.load(std::memory_order_relaxed); }
+    std::uint64_t finish_us() const { return finish_us_.load(std::memory_order_relaxed); }
+    std::uint64_t finish_us_max() const { return finish_us_max_.load(std::memory_order_relaxed); }
     unsigned threads() const { return threads_; }
 
 private:
@@ -468,8 +484,10 @@ private:
     std::size_t pending_ = 0;
     unsigned threads_ = 0;
     std::atomic<std::uint64_t> inline_runs_{0}, waits_{0};
+    std::atomic<std::uint64_t> finish_us_{0}, finish_us_max_{0};  // the command processor's time in finish()
 };
 std::atomic<std::uint64_t> g_staged_pending{0};  // ... and pages left in host memory for a GPU write still to land
+std::atomic<std::uint64_t> g_staged_others{0};   // ... and the bytes shadow_staged_copy_locked copied
 std::uint64_t g_page_checks = 0, g_invalid_cp = 0, g_invalid_gpu = 0;
 std::uint64_t g_span_hist[6] = {};  // calls by pages spanned: 1, 2-4, 5-16, 17-64, 65-256, more
 
@@ -2604,13 +2622,23 @@ vtx_recorded::Mode vertex_recorded_mode() {
     return m;
 }
 
+namespace {
+// The host's own mapping of the direct memory at guest [va, va + bytes): no watch protects it and no remap of the
+// game's takes it away. Null outside one direct mapping.
+const std::uint8_t* mirror_source(std::uint64_t va, std::uint64_t bytes) {
+    if (!g.mirror) return nullptr;
+    for (const GuestMapInfo& mi : g.maps) {
+        if (!mi.dmem || mi.phys < 0 || va < mi.va || va + bytes > mi.va + mi.len) continue;
+        const std::uint64_t phys = static_cast<std::uint64_t>(mi.phys) + (va - mi.va);
+        if (phys + bytes <= g.mirror_size) return static_cast<const std::uint8_t*>(g.mirror) + phys;
+    }
+    return nullptr;
+}
+}  // namespace
+
 const std::uint8_t* recorded_source(std::uint64_t va, std::uint64_t bytes) {
-    if (access_watch_on() && g.mirror) {
-        for (const GuestMapInfo& mi : g.maps) {
-            if (!mi.dmem || mi.phys < 0 || va < mi.va || va + bytes > mi.va + mi.len) continue;
-            const std::uint64_t phys = static_cast<std::uint64_t>(mi.phys) + (va - mi.va);
-            if (phys + bytes <= g.mirror_size) return static_cast<const std::uint8_t*>(g.mirror) + phys;
-        }
+    if (access_watch_on()) {
+        if (const std::uint8_t* m = mirror_source(va, bytes)) return m;
     }
     return reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(va));
 }
@@ -3213,6 +3241,20 @@ void verify_batch_locked() {
 }  // namespace
 
 VkCommandBuffer shadow_upload_cmd_locked() { return upload_cmd_locked(); }
+
+void shadow_staged_copy_locked(void* dst, std::uint64_t va, std::size_t bytes) {
+    // (The host's mapping: a copy on another thread is not to meet a remap of the game's.)
+    const std::uint8_t* src = mirror_source(va, bytes);
+    if (!src) src = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(va));
+    bump(g_staged_others, bytes);
+    StagedCopies& sc = StagedCopies::get();
+    if (!sc.on()) {
+        std::memcpy(dst, src, bytes);
+        return;
+    }
+    constexpr std::size_t kPiece = 512u << 10;  // the threads share a large one
+    for (std::size_t at = 0; at < bytes; at += kPiece) sc.push(static_cast<std::uint8_t*>(dst) + at, src + at, std::min(kPiece, bytes - at));
+}
 VkCommandBuffer shadow_upload_open_locked() { return g_upload_slot == g.slot ? g_upload_cmd[g.slot] : VK_NULL_HANDLE; }
 
 // The copies this recording made, ended; submit_locked runs them first.
@@ -3699,7 +3741,7 @@ void shadow_keeper_work() {
 std::string shadow_report() {
     std::uint64_t resident = 0;
     for (std::uint32_t c = 0; c < gcn::kDmemChunks; ++c) resident += g_mirrors[c].resident_pages;
-    char buf[768];
+    char buf[1024];
     std::snprintf(buf, sizeof(buf),
                   "buffer shadow: %llu binds from device memory, %llu page copies (%.1f MiB), %llu from host memory; %llu pages "
                   "dynamic, %llu GPU writes over them; %llu page checks; invalidations %llu by the CP and %llu by the GPU",
@@ -3719,14 +3761,17 @@ std::string shadow_report() {
         std::snprintf(v, sizeof(v), "; copies that waited for an earlier one into their page %llu", static_cast<unsigned long long>(g_copy_waits));
         std::strncat(buf, v, sizeof(buf) - std::strlen(buf) - 1);
     }
-    if (const std::uint64_t staged = g_staged_pages.load()) {
-        char v[256];
+    if (const std::uint64_t staged = g_staged_pages.load(), others = g_staged_others.load(); staged || others) {
+        char v[384];
         const StagedCopies& sc = StagedCopies::get();
         std::snprintf(v, sizeof(v),
-                      "; %llu page copies through staging (window imports; %u copy threads, %llu copied by the command processor at a "
-                      "submission, %llu submissions waited), %llu pages waiting for a GPU write",
-                      static_cast<unsigned long long>(staged), sc.threads(), static_cast<unsigned long long>(sc.inline_runs()),
-                      static_cast<unsigned long long>(sc.waits()), static_cast<unsigned long long>(g_staged_pending.load()));
+                      "; %llu page copies through staging and %llu MiB of GX buffers' own (window imports; %u copy threads, %llu copied by the "
+                      "command processor at a submission, %llu submissions waited: %.1f ms there in all, the longest %.1f ms), %llu pages waiting "
+                      "for a GPU write",
+                      static_cast<unsigned long long>(staged), static_cast<unsigned long long>(others >> 20), sc.threads(),
+                      static_cast<unsigned long long>(sc.inline_runs()), static_cast<unsigned long long>(sc.waits()),
+                      static_cast<double>(sc.finish_us()) / 1000.0, static_cast<double>(sc.finish_us_max()) / 1000.0,
+                      static_cast<unsigned long long>(g_staged_pending.load()));
         std::strncat(buf, v, sizeof(buf) - std::strlen(buf) - 1);
     }
     char h[160];

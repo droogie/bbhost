@@ -1459,6 +1459,12 @@ std::string twins_report();
 // The buffer shadow's command buffer for this recording's uploads, run before
 // the recording's own work (buffer_shadow.cpp upload_cmd_locked).
 VkCommandBuffer shadow_upload_cmd_locked();
+// The `bytes` of guest memory at `va` into upload staging at `dst`, which this
+// recording's upload commands copy from: in pieces on the page copies' threads
+// while the command processor records on, all of it there before the recording
+// is submitted (shadow_end_uploads_locked). The memory keeps its bytes until
+// then.
+void shadow_staged_copy_locked(void* dst, std::uint64_t va, std::size_t bytes);
 // The recording's upload commands when they are open (begun by a copy into the mirrors, a twin's or a home's fill),
 // else null: staged_rings_submit_locked's copies join them.
 VkCommandBuffer shadow_upload_open_locked();

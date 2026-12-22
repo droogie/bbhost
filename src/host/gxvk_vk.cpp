@@ -290,7 +290,9 @@ bool fill_locked(BufferEntry& e, std::uint32_t handle) {
         if (!hle_kernel_va_mapped(e.memory, e.bytes)) return false;
         DevBuffer sb;
         if (!acquire_staging_locked(sb, e.bytes, so)) return false;
-        std::memcpy(sb.map, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e.memory)), e.bytes);  // sb.map: the placement's own
+        // Not on the command processor: an area's first frames fill hundreds of MiB (130 ms there at Moonside Lake's
+        // arrival). The buffer's bytes stand until its draw has run, as the GPU's copy from an import needs too.
+        shadow_staged_copy_locked(sb.map, e.memory, e.bytes);  // sb.map: the placement's own
         src = sb.buffer;
         g_staged.fetch_add(1, std::memory_order_relaxed);
     } else {
