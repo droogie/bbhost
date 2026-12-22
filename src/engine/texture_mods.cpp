@@ -28,7 +28,8 @@ namespace fs = std::filesystem;
 // The walk's bounds: folders inside a textures folder (a pack's own folders, parts/WP_A_0400.tpf/), and files looked at.
 constexpr int kMaxDepth = 8;
 constexpr std::size_t kMaxFiles = 200000;
-// A file whose read failed is read again this long after (read_again); BBHOST_TEX_MODS_RETRY_MS=<ms> sets it (the unit test's).
+// A file whose read failed is read again this long after, then twice as long after each failure more (retry_after_ms);
+// BBHOST_TEX_MODS_RETRY_MS=<ms> sets it (the unit test's).
 std::int64_t retry_read_ms() {
     static const std::int64_t ms = [] {
         const char* e = std::getenv("BBHOST_TEX_MODS_RETRY_MS");
@@ -96,14 +97,18 @@ std::int64_t mtime_of(const fs::directory_entry& e) {
     return ec ? 0 : static_cast<std::int64_t>(t.time_since_epoch().count());
 }
 
-// A file whose read failed when its texture was made (note_failed), retry_read_ms() ago or more: read again (a new Source,
+// How long after its failed read `s` is read again: retry_read_ms(), twice as long for each read of the unchanged file that
+// failed before it, up to 64 times (32 minutes) - its texture is made of zeros for a frame or two each time, which a file
+// that never reads (its header right, its data not) showed every 30 s.
+std::int64_t retry_after_ms(const Source& s) { return retry_read_ms() << std::min<std::uint32_t>(s.failed_before, 6); }
+// A file whose read failed when its texture was made (note_failed), retry_after_ms() ago or more: read again (a new Source,
 // which the next publish hands the texture) - not one left out for what the game does with its texture (exclude).
 std::int64_t steady_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 bool read_again(const Source& s) {
     const std::int64_t at = s.read_failed_ms.load(std::memory_order_relaxed);
-    return at && steady_ms() - at >= retry_read_ms();
+    return at && steady_ms() - at >= retry_after_ms(s);
 }
 
 // One textures folder (`dir`, shown as `label`): its DDS files into `ix`, a name already there kept (the folders are
@@ -154,10 +159,12 @@ bool walk(const fs::path& dir, const std::string& label, Index& ix, std::uint32_
             const std::uint64_t size = size_of(e, zec);
             const std::int64_t mtime = mtime_of(e);
             std::shared_ptr<const Source> src;
+            std::uint32_t failed_before = 0;
             if (known && !zec) {
-                if (auto k = known->by_path.find(p.string()); k != known->by_path.end() && k->second->size == size && k->second->mtime == mtime &&
-                                                              !read_again(*k->second))
-                    src = k->second;
+                if (auto k = known->by_path.find(p.string()); k != known->by_path.end() && k->second->size == size && k->second->mtime == mtime) {
+                    if (!read_again(*k->second)) src = k->second;
+                    else failed_before = k->second->failed_before + 1;
+                }
             }
             if (!src) {
                 std::uint8_t head[gpu::dds::kHeaderBytes + gpu::dds::kDx10Bytes] = {};
@@ -183,6 +190,7 @@ bool walk(const fs::path& dir, const std::string& label, Index& ix, std::uint32_
                 made->shown = shown;
                 made->size = size;
                 made->mtime = mtime;
+                made->failed_before = failed_before;
                 made->id = next_id++;
                 src = std::move(made);
             }
@@ -441,7 +449,7 @@ void note_failed(const Source& s) {
     g_epoch.fetch_add(1, std::memory_order_release);
     host_log("texture mods: %s could not be read when its texture was made (changed, gone or held by another program): the game's "
              "texture until the file can be read - tried again in %lld s, or as soon as it changes",
-             s.shown.c_str(), static_cast<long long>(retry_read_ms() / 1000));
+             s.shown.c_str(), static_cast<long long>(retry_after_ms(s) / 1000));
 }
 
 void exclude(const Source& s, const char* why) {

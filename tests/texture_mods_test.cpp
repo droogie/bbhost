@@ -4,7 +4,8 @@
 //   lists) or part way (no file descriptor left to go down into the pack's folder: the failed step ends the listing's
 //   loop), and the next walk goes on;
 // - a file that cannot be read when its texture is made moves the epoch at once (so the image made from it, zeros, is
-//   made again from the game's data) and is read again a while later: once it can be, it replaces the texture again.
+//   made again from the game's data) and is read again a while later: once it can be, it replaces the texture again;
+//   failed once more, it waits twice as long.
 // The watcher's pause and the retry's delay are shortened (BBHOST_TEX_MODS_PAUSE_MS, BBHOST_TEX_MODS_RETRY_MS).
 #include "engine/texture_mods.h"
 #include "engine/texture_origin.h"
@@ -136,6 +137,17 @@ int main() {
         CHECK(again && texture_mods::current(*again));
         CHECK(again && texture_mods::read_levels(*again, 0, buf.data(), {0}, {8}) && buf[0] == 0x11);
         CHECK(texture_mods::source_for(2) == b);      // the other file untouched
+        // Failed again: twice as long until the next read, so a file that never reads is not tried every 30 s.
+        const auto failed_at = std::chrono::steady_clock::now();
+        texture_mods::note_failed(*again);
+        CHECK(texture_mods::source_for(1) == nullptr);
+        CHECK(wait_until([&] { auto s = texture_mods::source_for(1); return s && s != again; }, 5000));
+        const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - failed_at).count();
+        CHECK(waited >= 600);
+        CHECK(texture_mods::source_for(1)->failed_before == 2);
+        // Changed on disk: another file, its count its own.
+        write_dds(fa, 0x44);
+        CHECK(wait_until([&] { auto s = texture_mods::source_for(1); return s && s->failed_before == 0; }, 3000));
     } else {
         std::printf("texture_mods_test: the unreadable file's case skipped (running as root)\n");
     }

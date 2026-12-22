@@ -40,6 +40,7 @@ struct Source {
     // When its read failed (steady clock, ms; 0: never): a walk 30 s later reads it again as a new Source, which
     // replaces the texture again if the file can be read by then (a file an editor or a scanner held for a moment).
     mutable std::atomic<std::int64_t> read_failed_ms{0};
+    std::uint32_t failed_before = 0;  // the reads of this same file that failed before this Source: each doubles the wait
 };
 
 // Starts building the index: `root` the mods folder (its loose files win), `mod_dirs` the enabled mods' folders, the one
