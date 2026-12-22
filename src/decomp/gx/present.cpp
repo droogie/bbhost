@@ -5,12 +5,12 @@
 // end on the render thread:
 //
 //   - the pacing: the swap chain counts its flips (+0x2e0) and keeps as many
-//     display buffers as it lets flips be in flight (+0x328, two here); it
-//     asks VideoOut for the flip status and, while the flip that many back
-//     has not completed (the status's flip argument is the count of the last
-//     one done), waits on its flip event queue (+0x2f8). That is why the game
-//     runs at most two frames ahead of the display (hle/video.cpp holds a
-//     flip to the tick for the same wait);
+//     display buffers as it lets flips be in flight (+0x328, three here); it
+//     asks VideoOut for the flip status and, while the flip one fewer than
+//     that back - two - has not completed (the status's flip argument is the
+//     count of the last one done), waits on its flip event queue (+0x2f8).
+//     That is why the game runs at most three frames ahead of the display
+//     (hle/video.cpp holds a flip to the tick for the same wait);
 //   - the display buffer's address noted (+0x350, from the buffer's Gnm
 //     render target, the swap chain's buffers at +0, 0x2c bytes each);
 //   - the output merger's end of frame and the copy to the display buffer

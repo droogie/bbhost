@@ -5,7 +5,8 @@
 // them. Whatever order the threads run in, a draw's number is the command
 // processor's own at the draw's place - with the play held for room, which is
 // where the flips so far are one short (checked too: the model has the case),
-// without the render thread, and across the change from one to the other.
+// without the render thread, and across the change from one to the other
+// (and, by hand, back: a path of GX's the game never takes).
 #include "hle/gx_frames.h"
 
 #include <cstdio>
@@ -165,6 +166,12 @@ int main() {
         }
     }
     CHECK(held > 1000);  // the model has the case at all
+    // From the queued mode back to the direct one: the render thread's mark goes with the queued mode.
+    gx_frames::Numbers back;
+    const char thread = 0;
+    back.flipped(&thread, true, 10, 9);
+    back.flipped(&thread, false, 11, 9);  // the frame after: 12
+    CHECK(back.at_call(&thread, 13) == 13);
     if (g_failures) {
         std::printf("gx_frames_test: %d failures\n", g_failures);
         return 1;

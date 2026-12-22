@@ -746,7 +746,7 @@ struct alignas(16) GxRec {
     std::int32_t sc[4] = {};
     std::uint64_t raster = 0;
     std::uint32_t blend_id = 0, ds_id = 0, raster_id = 0;  // engine/gx_state.h, at the call
-    std::uint32_t frame = 0;  // hle_gnm_flip_calls at the call
+    std::uint32_t frame = 0;  // hle_gnm_call_frame at the call
     bool gbuffer = false;  // restyled kGxDrawGbuffer at the call
     std::uint8_t style = 0;  // the plugin's style at the call (gx_draw_style_now)
     // The vertex-stage program's object (the domain shader's in a
