@@ -397,8 +397,9 @@ private:
     std::vector<Id> interface;
     std::vector<Id> image_vars, image_types, sampler_vars, buffer_vars;
     // TranslateOptions::cb_uniform_dwords: the buffers declared as uniform
-    // blocks (gcn::cb_uniform_mask), and the loads read from them.
-    std::uint32_t cb_uniform = 0;
+    // blocks (gcn::cb_uniform_mask), and the loads read from them; and
+    // cb_ranged_dwords': the storage buffers whose reads check the range.
+    std::uint32_t cb_uniform = 0, cb_ranged = 0;
     std::size_t uniform_loads = 0;
     Id wide_targets = 0;  // kWideTargetSpecId's constant, once an export rounds a packed pair
     std::map<int, Id> in_params, out_params, attr_loads;
@@ -3242,12 +3243,12 @@ private:
         }
         if ((cb_uniform >> index) & 1) {
             // A uniform block bound at the buffer's first byte: dword d is
-            // vec4 d / 4's component d % 4, at constant indices, and 0 at or
-            // past the V#'s range in dwords (StageParams::cb_stride), as GCN's
-            // range check returns - every dword the stage reads lies below the
-            // binding's max_dw, inside the declared block. With no check here
-            // (cb_uniform_range_check) the host binds it only where the V#
-            // holds them all.
+            // vec4 d / 4's component d % 4, at constant indices. Every dword
+            // the stage reads lies below the binding's max_dw, inside the
+            // declared block, and the host binds it only where the V#'s range
+            // holds them all; with cb_uniform_range_check it binds any, and a
+            // dword at or past the range (StageParams::cb_stride) reads 0
+            // here, as GCN's range check returns.
             const bool check = cb_uniform_range_check();
             const Id range_dw = check ? params_load(stride_loads, 5, index) : 0;
             Pending p{in.sdst, {}};
@@ -3265,10 +3266,13 @@ private:
             return;
         }
         const Id bias = cb_bias(index);
+        const Id range_dw = (cb_ranged >> index) & 1 ? params_load(stride_loads, 5, index) : 0;  // TranslateOptions::cb_ranged_dwords
         Pending p{in.sdst, {}};
         for (int k = 0; k < count; ++k) {
-            const Id at = m.emit(spv::OpIAdd, t_u32, {bias, cu(off_dw + static_cast<std::uint32_t>(k))});
-            const Val v = word(m.load(t_u32, m.access_chain(p_ssbo_u32, buffer_vars[index], {cu(0), at})));
+            const std::uint32_t dw = off_dw + static_cast<std::uint32_t>(k);
+            const Id at = m.emit(spv::OpIAdd, t_u32, {bias, cu(dw)});
+            const Id w = m.load(t_u32, m.access_chain(p_ssbo_u32, buffer_vars[index], {cu(0), at}));
+            const Val v = word(range_dw ? m.emit(spv::OpSelect, t_u32, {m.emit(spv::OpULessThan, t_bool, {cu(dw), range_dw}), w, cu(0)}) : w);
             write_scalar(static_cast<std::uint16_t>(in.sdst + k), v);
             p.values.push_back(v);
         }
@@ -8272,6 +8276,7 @@ private:
                                opt.tess_role == TranslateOptions::TessRole::None && opt.gs_role == TranslateOptions::GsRole::None;
             const CbUniformPlan plan = plain ? cb_uniform_plan(ref.buffers, opt.cb_uniform_dwords, opt.stage) : CbUniformPlan{};
             cb_uniform = plan.mask;
+            if (plain && !cb_uniform) cb_ranged = cb_uniform_mask(ref.buffers, opt.cb_ranged_dwords, opt.stage);  // those cb_stride is given for
             Id p_ublock = 0;
             if (cb_uniform) {
                 const Id t_vec4s = m.type_array(t_v4u, cu(kCbUniformDwords / 4));

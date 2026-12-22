@@ -327,6 +327,13 @@ struct TranslateOptions {
     // buffer (cb_uniform_plan, cb_binding_in_layout); 0, none. The host passes its
     // device's largest uniform binding, at most kCbUniformDwords.
     std::uint32_t cb_uniform_dwords = 0;
+    // The lift of such a stage with every buffer a storage buffer (a storage
+    // lean variant: a draw one of whose buffers could not be bound as a uniform
+    // buffer), given the cb_uniform_dwords the other lift had: the buffers that
+    // one reads as uniform buffers are read here with each dword checked
+    // against the V#'s range (StageParams::cb_stride), 0 at or past it, as GCN
+    // reads; 0, no check.
+    std::uint32_t cb_ranged_dwords = 0;
     // Image dimensions per T# use site, filled by the host from the resolved
     // T#s (spv::Dim, arrayed). Missing entries default to 2D. Bits 8-9 of the
     // dim are the texel kind (ImageBinding::kind), 0 when not given.
@@ -493,10 +500,12 @@ inline bool indexed_typed_load(const Inst& in) { return in.enc == Enc::MTBUF && 
 // Whether a lift reading a constant buffer as a uniform block
 // (TranslateOptions::cb_uniform_dwords) checks each dword in the shader against
 // the V#'s range the host passes as cb_stride and reads 0 at or past it, as GCN
-// does. Off, it writes no check: the host then binds a uniform buffer only
+// does. By default it writes no check: the host binds a uniform buffer only
 // where the V# holds every dword the stage reads (render.cpp
 // resolve_uniform_forms), where the check - a compare and a select a dword -
-// always passes. BBHOST_CB_RANGE_CHECK decides, once.
+// always passes, and a draw with a shorter one takes the storage lean variant,
+// whose reads check (cb_ranged_dwords). BBHOST_CB_RANGE_CHECK=1 writes it, and
+// binds a shorter one as a uniform buffer too.
 bool cb_uniform_range_check();
 // An image store (image_store, image_store_mip) whose coordinates fall outside
 // the image writes nothing on GCN; Vulkan leaves such a write undefined unless
@@ -722,9 +731,9 @@ constexpr std::uint32_t kMaxBuffers = 16;  // indexed constant arrays take their
 // A vertex or pixel stage's lift declares each binding whose every read takes
 // a constant offset - no SGPR offset, no index, no store, no pointer or byte
 // table, at most cb_uniform_dwords - as a uniform block of uvec4s, read at
-// constant indices with no bias, each dword checked against the V#'s range in
-// dwords the host passes as cb_stride: a dword at or past it reads 0, as GCN's
-// range check returns. Such a lift's buffers take the uniform layout's
+// constant indices with no bias, bound only where the V#'s range holds every
+// dword the stage reads (cb_uniform_range_check: GCN reads 0 past it, which
+// the storage lean variant's lift does). Such a lift's buffers take the uniform layout's
 // bindings (cb_binding_in_layout) - the pushed set of 32 of a pipeline whose
 // stages are such lifts: a vertex stage's storage buffers at 112 + s and its
 // uniform buffers at 122 + u, a pixel stage's storage buffers at 128 + s and

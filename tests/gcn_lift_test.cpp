@@ -2944,7 +2944,7 @@ constexpr std::uint32_t kSampleLz = 39;                                        /
 // interpolation at the centre) and lifts against that reference.
 // `exclude`: resource paths left to the page table (cb_ssbo_exclude).
 gcn::LiftResult lift_words(const std::vector<std::uint32_t>& words, gcn::Program* out = nullptr, gcn::TranslateResult* reference = nullptr,
-                           const std::vector<std::string>& exclude = {}) {
+                           const std::vector<std::string>& exclude = {}, const std::function<void(gcn::TranslateOptions&)>& options = {}) {
     const gcn::Program p = gcn::decode(words.data(), words.size());
     CHECK(p.errors.empty());
     if (out) *out = p;
@@ -2956,6 +2956,7 @@ gcn::LiftResult lift_words(const std::vector<std::uint32_t>& words, gcn::Program
     o.cb_ssbo = true;
     o.cb_no_fallback = true;
     o.cb_ssbo_exclude = exclude;
+    if (options) options(o);
     const gcn::TranslateResult ref = gcn::translate(p, o);
     if (!ref.ok()) std::fprintf(stderr, "reference failed: %s\n", ref.errors[0].c_str());
     CHECK(ref.ok());
@@ -3272,7 +3273,13 @@ ScalarRun run_scalar_ps(const std::vector<std::uint32_t>& spv, const std::array<
             if (c == chains.end()) return fail("a load of something other than the params or a storage buffer");
             const std::uint32_t base = c->second.base;
             const auto& idx = c->second.idx;
-            if (storage[base] == 2) {  // Uniform: the params block
+            if (storage[base] == 2 && binding[base] != gcn::kBindingParams) {  // Uniform: a constant buffer's block of uvec4s
+                const auto b = buffers.find(binding[base]);
+                if (b == buffers.end() || idx.size() != 3 || idx[0] != 0) return fail("a uniform buffer the test does not give");
+                const std::uint32_t at = idx[1] * 4 + idx[2];
+                if (idx[2] > 3 || at >= b->second.size()) return fail("a uniform-buffer read past the binding (dword " + std::to_string(at) + ")");
+                set(a[1], b->second[at]);
+            } else if (storage[base] == 2) {  // Uniform: the params block
                 if (idx.size() != 3) return fail("a params load of another shape");
                 const std::uint32_t k = idx[1] * 4 + idx[2];
                 if (k >= 16) return fail("a params entry past 16");
@@ -3367,6 +3374,61 @@ void ranged_loads() {
     // words are data the lift does not have.
     CHECK(rejected_with(lift_words(program(), nullptr, nullptr, {"user_sgpr[2]->load(+16)"}),
                         "data from a scalar load the reference walks the page table for"));
+}
+
+// s_buffer_load_dwordx4 at a constant offset, read in the three ways a draw
+// may have it: from a uniform buffer, with no check of the V#'s range - the
+// host binds one only where the range holds every dword the stage reads - and
+// so with none in the module; from a storage buffer in the lift a draw takes
+// where it could not be bound as a uniform buffer (cb_ranged_dwords), each
+// dword past the range 0, as GCN reads; and from a storage buffer with neither
+// option, unchecked.
+void constant_loads() {
+    constexpr std::uint32_t kBufferLoadX4 = 10;  // SMRD s_buffer_load_dwordx4
+    Asm a;
+    a.smrd(kLoadX4, 8, 2, 4);         // s_load_dwordx4 s[8:11], s[2:3], 0x4: the V#
+    a.sopp(kWaitcnt, 0);
+    a.smrd(kBufferLoadX4, 12, 8, 6);  // s_buffer_load_dwordx4 s[12:15], s[8:11], 0x6
+    a.sopp(kWaitcnt, 0);
+    for (std::uint32_t k = 0; k < 4; ++k) a.vop1(kVMov, k, 12 + k);
+    a.exp_mrt0(0, 1, 2, 3);
+    a.endpgm();
+    std::vector<std::uint32_t> data(64);
+    for (std::uint32_t k = 0; k < 64; ++k) data[k] = 0x1000u + k;
+    enum { kUniform, kRanged, kPlain };
+    for (const int form : {kUniform, kRanged, kPlain}) {
+        gcn::TranslateResult ref;
+        const gcn::LiftResult l = lift_words(a.w, nullptr, &ref, {}, [&](gcn::TranslateOptions& o) {
+            if (form == kUniform) o.cb_uniform_dwords = gcn::kCbUniformDwords;
+            if (form == kRanged) o.cb_ranged_dwords = gcn::kCbUniformDwords;
+        });
+        CHECK(lifted_valid(l));
+        CHECK(ref.buffers.size() == 2 && ref.buffers[1].max_dw == 10 && !ref.buffers[1].ranged && !ref.buffers[1].indexed);
+        if (!l.ok() || ref.buffers.size() != 2) return;
+        CHECK(count_op(l.spirv, 176) == (form == kRanged ? 4u : 0u));  // OpULessThan
+        const std::uint32_t mask = form == kUniform ? gcn::cb_uniform_mask(ref.buffers, gcn::kCbUniformDwords, gcn::Stage::Pixel) : 0;
+        CHECK(form != kUniform || (mask & 2));
+        std::uint32_t at[2];  // the table's binding and the buffer's
+        for (std::size_t k = 0; k < 2; ++k) at[k] = form == kUniform ? gcn::cb_binding_in_layout(ref.buffers, mask, k, gcn::Stage::Pixel) : ref.buffers[k].binding;
+        for (const auto& [range, bias] : {std::array<std::uint32_t, 2>{10, 0}, {64, 0}, {8, 0}, {6, 0}, {0, 0}, {9, 5}, {10, 5}}) {
+            if (form == kUniform && range < ref.buffers[1].max_dw) continue;  // the host binds no uniform buffer there
+            std::array<std::uint32_t, 16> user{}, biases{}, ranges{};
+            biases[1] = bias;
+            ranges[1] = range;
+            const ScalarRun r = run_scalar_ps(l.spirv, user, biases, ranges, {{at[0], std::vector<std::uint32_t>(16, 0)}, {at[1], data}});
+            if (!r.ok) std::fprintf(stderr, "constant load, form %d: %s\n", form, r.error.c_str());
+            CHECK(r.ok);
+            for (std::uint32_t k = 0; k < 4 && r.ok; ++k) {
+                const std::uint32_t dw = 6 + k;
+                const std::uint32_t want = form == kRanged && dw >= range ? 0 : data[(form == kUniform ? 0 : bias) + dw];
+                if (r.mrt0[k] != want) {
+                    std::fprintf(stderr, "constant load of dword %u, form %d (range %u, bias %u): read %08x, expected %08x\n", dw, form, range, bias,
+                                 r.mrt0[k], want);
+                    ++g_failures;
+                }
+            }
+        }
+    }
 }
 
 // tbuffer_load_format_* by index from a V# in a table: the instruction's
@@ -3782,6 +3844,7 @@ void run() {
     spills();
     descriptor_loads();
     ranged_loads();
+    constant_loads();
     typed_loads();
     index_bounds();
     oob_counting();

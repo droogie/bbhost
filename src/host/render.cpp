@@ -5651,7 +5651,8 @@ gcn::TranslateOptions ps_translate_options(const PsStageInputs& in) {
         po.cb_descriptor_set = 2;
         po.cb_binding_base = gcn::kBindingStorageBuffer0 + gcn::kMaxBuffers;
         po.cb_bias_zero = cb_exact_bindings();  // pushed at their bases (resolve_stage_buffers)
-        po.cb_uniform_dwords = in.cb_storage ? 0 : g.cb_uniform_dwords;  // read only at constant offsets: uniform buffers
+        // Read only at constant offsets: uniform buffers, or storage buffers read with their range checked.
+        (in.cb_storage ? po.cb_ranged_dwords : po.cb_uniform_dwords) = g.cb_uniform_dwords;
     }
     po.image_dims = *in.dims;
     po.sampler_force_unnormalized = *in.modes;
@@ -6920,7 +6921,8 @@ gcn::TranslateOptions vs_translate_options(const VsStageInputs& in, const gcn::P
     vo.descriptor_set = 0;
     if (cb_push_on()) vo.cb_descriptor_set = 2;  // bindings from 112, the default
     vo.cb_bias_zero = cb_exact_bindings();          // pushed at their bases (resolve_stage_buffers)
-    if (cb_push_on()) vo.cb_uniform_dwords = in.cb_storage ? 0 : g.cb_uniform_dwords;  // read only at constant offsets: uniform buffers
+    // Read only at constant offsets: uniform buffers, or storage buffers read with their range checked.
+    if (cb_push_on()) (in.cb_storage ? vo.cb_ranged_dwords : vo.cb_uniform_dwords) = g.cb_uniform_dwords;
     vo.image_dims = *in.dims;
     vo.sampler_force_unnormalized = *in.modes;
     vo.bindless = g.bindless;
@@ -16731,7 +16733,7 @@ void render_report() {
                  static_cast<unsigned long long>(g_uniform_realigned.load()), static_cast<unsigned long long>(g.ubo_align),
                  static_cast<unsigned long long>(g_uniform_misfits.load()), static_cast<unsigned long long>(g_storage_lean_draws.load()));
         if (!gcn::cb_uniform_range_check())
-            host_log("render: %llu bindings whose V# is shorter than what their stage reads, left storage buffers (BBHOST_CB_RANGE_CHECK=0)",
+            host_log("render: %llu bindings whose V# is shorter than what their stage reads, left storage buffers",
                      static_cast<unsigned long long>(g_uniform_short.load()));
         if (uniform_compare_on()) uniform_compare_report();
         uniform_refused_report();
@@ -20316,7 +20318,8 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         const bool resolved = b.pointer ? resolve_resource_impl(b.path, user, 2, words)
                                         : resolve_via_plan(plan ? &plan->buffers[i] : nullptr, b.path, user, gx,
                                                            b.indexed || b.ranged || uniform_one || cb_census::on() ? 4 : 2, words);
-        // A lift's uniform buffer checks each dword against the V#'s range (gcn::cb_uniform_mask).
+        // The V#'s range in dwords: whether a uniform buffer may be bound there, and what the storage lean variant's lift
+        // checks each dword against (gcn::cb_uniform_mask, TranslateOptions::cb_ranged_dwords).
         if (uniform_one) params.cb_stride[i] = resolved ? static_cast<std::uint32_t>(std::min<std::uint64_t>(gcn::vsharp_range_dwords(words[1], words[2]), 0xffffffffu)) : 0;
         // A V# read by index is read anywhere in its records (count x stride),
         // in dwords; its stride and word 3 go into the params block.
@@ -31030,9 +31033,9 @@ static bool draw_impl(const GpuDraw& d) {
     }
     if (d.gx_token && !part) ++bind_pl->token_draws;
     CapturePtr capture_session;
-    // (test) BBHOST_CAPTURE_PAST_RANGE=1: of the matching draws, only one whose uniform buffers' constant offsets pass a
-    // V#'s range (what reads 0 there), for drawreplay's storage-against-uniform compare; such a draw that was no
-    // candidate arms the next of its pipeline (above).
+    // (test) BBHOST_CAPTURE_PAST_RANGE=1: of the matching draws, only one whose constant offsets into a buffer the lifts read
+    // as a uniform buffer pass its V#'s range (what reads 0 there: the storage lean variant's lift, or, with
+    // BBHOST_CB_RANGE_CHECK=1, the uniform one's); such a draw that was no candidate arms the next of its pipeline (above).
     bool past = false;
     if (capture_past_range) {
         static const std::string want = [] {
@@ -31043,7 +31046,7 @@ static bool draw_impl(const GpuDraw& d) {
             for (int st = 0; st < 2 && !past; ++st) {
                 const gcn::TranslateResult& meta = st == 0 ? pl.vs.meta() : pl.ps.meta();
                 for (std::size_t i = 0; i < meta.buffers.size() && i < 32 && !past; ++i)
-                    if (((bind_pl->cb_uniform[st] >> i) & 1) && stage_params[st].cb_stride[i] < meta.buffers[i].max_dw) past = true;
+                    if (((cb_uniform_cand[st] >> i) & 1) && stage_params[st].cb_stride[i] < meta.buffers[i].max_dw) past = true;
             }
             if (past && !capture) capture_armed.store(true, std::memory_order_relaxed);
         }

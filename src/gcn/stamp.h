@@ -21,7 +21,7 @@
 
 namespace gcn {
 
-inline constexpr const char* kTranslatorStamp = "t2026-12-22a";
-inline constexpr const char* kPrinterStamp = "p2026-12-22a";
+inline constexpr const char* kTranslatorStamp = "t2026-12-22b";
+inline constexpr const char* kPrinterStamp = "p2026-12-22b";
 
 }  // namespace gcn
