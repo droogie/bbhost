@@ -82,6 +82,19 @@ class PgoFitTest(unittest.TestCase):
         _, out = run(warning("D:\\w\\src\\host\\a.cpp", "_ZL5localv"))
         self.assertIn("30.0% of what it counted", out)
 
+    def test_the_tests_and_the_tools_are_left_out(self):
+        def built(target, source, *names):
+            return "[7/9] Building CXX object CMakeFiles/%s.dir/%s.o\n" % (target, source) + "".join(
+                warning("/w/" + source, name) for name in names)
+        # A stand-in in the test's own source, and the source it shares with bbhost built before that.
+        _, out = run(built("a_test", "src/host/a.cpp", "_Z5twicev") + built("a_test", "tests/a_test.cpp", "_Z4hot1v") +
+                     built("a_tool", "tools/a_tool.cpp", "_Z4hot1v") + built("bbhost", "src/host/b.cpp", "_ZL5localv"))
+        self.assertIn("1 of the profile's 5 functions", out)
+        self.assertIn("9.0% of what it counted", out)
+        # A link after a test's object is not the test's.
+        _, out = run(built("a_test", "tests/a_test.cpp") + "[8/9] Linking CXX executable bbhost\n" + warning("/w/src/host/a.cpp", "_Z4hot1v"))
+        self.assertIn("60.0% of what it counted", out)
+
     def test_the_share_that_warns(self):
         log = warning("/w/src/host/a.cpp", "_Z5twicev") + warning("/w/src/host/a.cpp", "_Z5neverv")
         _, out = run(log)

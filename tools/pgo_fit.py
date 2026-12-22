@@ -9,7 +9,8 @@ they had when it was recorded, and builds the function as without one: a new
 of all. The build says so, in one warning a function, among hundreds for
 functions that hardly ever run. This adds up what the dropped functions had
 counted, as a share of everything the profile holds, and names the largest.
-From PERCENT on (3) it says that the profile should be recorded again
+The test programs and the tools are left out: their stand-ins have the names of
+bbhost's functions, and no recording fits them. From PERCENT on (3) it says that the profile should be recorded again
 (docs/building.md), in GitHub's workflows as a warning of the run's. It never
 fails a build: one whose profile has aged is slower, not wrong.
 """
@@ -21,6 +22,9 @@ import subprocess
 import sys
 
 DROPPED = re.compile(r"warning: (\S+): function control flow change detected \(hash mismatch\) (\S+) Hash = ")
+# Ninja's line in front of what a command wrote; an object's names its target and its source.
+COMMAND = re.compile(r"\[\d+/\d+\] ")
+OBJECT = re.compile(r"\[\d+/\d+\] Building \S+ object (?:\S*/)?CMakeFiles/([^/]+)\.dir/(\S+)")
 
 
 def counts(text):
@@ -39,6 +43,21 @@ def counts(text):
         first = lines.index("# Counter Values:") + 1
         out[name] = out.get(name, 0) + sum(int(v) for v in lines[first:first + n])
     return out
+
+
+def of_bbhost(log):
+    """LOG without what was written for the test programs' and the tools'
+    objects: the targets that build a source in tests/ or tools/, the sources
+    they share with bbhost included."""
+    parts, others = [(None, [])], set()
+    for line in log.split("\n"):
+        if COMMAND.match(line):
+            m = OBJECT.match(line)
+            parts.append((m.group(1) if m else None, []))
+            if m and m.group(2).split("/", 1)[0] in ("tests", "tools"):
+                others.add(m.group(1))
+        parts[-1][1].append(line)
+    return "\n".join("\n".join(lines) for target, lines in parts if target not in others)
 
 
 def dropped(log, held):
@@ -75,7 +94,7 @@ def main():
     with open(args.profile, encoding="utf-8", errors="replace") as f:
         held = counts(f.read())
     with open(args.log, encoding="utf-8", errors="replace") as f:
-        lost = dropped(f.read(), held)
+        lost = dropped(of_bbhost(f.read()), held)
     whole = max(sum(held.values()), 1)
     share = 100.0 * sum(held[k] for k in lost) / whole
     print("pgo_fit: %d of the profile's %d functions changed since it was recorded and are built without it: %.1f%% of what it counted"
