@@ -32,6 +32,7 @@
 //             the stub as a movabs), and a buffer's resource release
 //             0x256d690 (rdi = holder + 0x18).
 #include "engine/gx_resources.h"
+#include "engine/gx_written.h"
 
 #include "core/elf.h"
 #include "core/portable.h"
@@ -2843,6 +2844,31 @@ std::uint64_t gx_write_seq_overlapping(std::uint64_t va, std::size_t bytes, bool
     if (it != g_by_memory.begin()) take(std::prev(it));
     for (; it != g_by_memory.end() && it->first < va + bytes; ++it) take(it);
     return seq;
+}
+
+std::atomic<std::uint64_t> g_cp_written_textures{0}, g_cp_written_writes{0};
+int gx_note_memory_written(std::uint64_t va, std::size_t bytes) {
+    if (!bytes) return 0;
+    int n = 0;
+    std::lock_guard<std::mutex> lk(g_mu);
+    gx_written::each_candidate(g_by_memory, va, bytes, [&](std::uint64_t key) {
+        auto h = g_by_holder.find(key);
+        if (h == g_by_holder.end()) return;
+        GxResourceInfo& r = h->second.info;
+        if (!gx_written::reaches_texture(r.alive, r.type, r.memory, r.bytes, va, bytes)) return;
+        r.write_seq = g_write_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+        ++n;
+    });
+    if (n) {
+        g_cp_written_textures.fetch_add(static_cast<std::uint64_t>(n), std::memory_order_relaxed);
+        g_cp_written_writes.fetch_add(1, std::memory_order_relaxed);
+    }
+    return n;
+}
+
+void gx_memory_written_counts(std::uint64_t* textures, std::uint64_t* writes) {
+    *textures = g_cp_written_textures.load(std::memory_order_relaxed);
+    *writes = g_cp_written_writes.load(std::memory_order_relaxed);
 }
 
 bool gx_resource_newer_overlapping(std::uint64_t va, std::size_t bytes, std::uint64_t after_flip) {

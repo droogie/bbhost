@@ -118,6 +118,13 @@ bool gx_constant_buffer_at(std::uint64_t memory);
 // (the buffer shadow's census of what its write watch catches).
 std::uint64_t gx_write_seq_now();
 std::uint64_t gx_write_seq_overlapping(std::uint64_t va, std::size_t bytes, bool* any_resource);
+// A write the command processor or the GPU makes into [va, va + bytes) (a copy
+// token, a copy dispatch): every live GX texture whose memory it reaches is
+// written, as by a Map - its write sequence moves (engine/gx_written.h). The
+// number of textures it reached.
+int gx_note_memory_written(std::uint64_t va, std::size_t bytes);
+// Those textures noted since the start, and the writes that reached any.
+void gx_memory_written_counts(std::uint64_t* textures, std::uint64_t* writes);
 // The live resource a GX holder (the object GX's methods take: CopyResource's,
 // a view's +0x08) stands for, if the registry has it - by identity, not by
 // address. A 1D texture's holder is found by its memory (+0x20).

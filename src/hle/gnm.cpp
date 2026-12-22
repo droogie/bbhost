@@ -781,9 +781,10 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
         if (const std::string c = host_gpu_compile_report(); !c.empty()) host_log("  compile: %s", c.c_str());
         static std::uint64_t last_hashes = 0, last_hash_us = 0;
         const std::uint64_t hashes = host_gpu_texture_hashes(), hash_us = host_gpu_texture_hash_us();
-        host_log("  media:%s%s texture-uploads=%llu texture-hashes=%llu in %llu ms",
+        host_log("  media:%s%s texture-uploads=%llu texture-uploads-copied=%llu texture-hashes=%llu in %llu ms",
                  hle_av_stats().c_str(), hle_audio_stats().c_str(),
                  static_cast<unsigned long long>(host_gpu_texture_uploads()),
+                 static_cast<unsigned long long>(host_gpu_texture_uploads_copied()),
                  static_cast<unsigned long long>(hashes - last_hashes),
                  static_cast<unsigned long long>((hash_us - last_hash_us) / 1000));
         static std::uint64_t last_repl = 0;

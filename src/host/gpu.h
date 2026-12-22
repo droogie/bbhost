@@ -1144,6 +1144,9 @@ void host_gpu_hang_report();
 // Total texture uploads so far: the delta per flip window says whether a
 // streamed surface (a movie frame) is reaching the GPU at the rate it changes.
 std::uint64_t host_gpu_texture_uploads();
+// Of them, the uploads of what a copy (a copy token, a copy dispatch) wrote into a GX texture's memory - the movies'
+// planes, two for each frame the player gives the game (tools/movie_check.py).
+std::uint64_t host_gpu_texture_uploads_copied();
 // Content-hash work (the streamed-texture re-check), cumulative.
 std::uint64_t host_gpu_texture_hashes();
 std::uint64_t host_gpu_texture_hash_us();

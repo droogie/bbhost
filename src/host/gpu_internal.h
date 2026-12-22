@@ -2961,6 +2961,7 @@ void render_targets_changed_locked();
 std::string view_epoch_sites_report();  // BBHOST_EPOCH_SITES=1
 std::uint64_t view_epoch();  // moves whenever a view or image is let go (textures.cpp)
 std::uint64_t textures_upload_count();
+std::uint64_t textures_copied_in_uploads();  // uploads of what a copy wrote into a GX texture's memory
 void textures_time_us(std::uint64_t out[5]);  // image+memory, staging, untile, record, views
 std::uint64_t textures_hash_count();
 std::uint64_t textures_hash_us();

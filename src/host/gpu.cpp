@@ -14660,6 +14660,7 @@ std::string host_gpu_memory_budget_report() {
     return out;
 }
 std::uint64_t host_gpu_texture_uploads() { return textures_upload_count(); }
+std::uint64_t host_gpu_texture_uploads_copied() { return textures_copied_in_uploads(); }
 std::uint64_t host_gpu_texture_hashes() { return textures_hash_count(); }
 std::uint64_t host_gpu_texture_hash_us() { return textures_hash_us(); }
 void host_gpu_texture_time_us(std::uint64_t out[5]) { textures_time_us(out); }

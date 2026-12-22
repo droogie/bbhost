@@ -1313,6 +1313,10 @@ if(UNIX)
   add_executable(texture_quality_test tests/texture_quality_test.cpp)
   target_include_directories(texture_quality_test PRIVATE src)
   add_test(NAME texture_quality_test COMMAND texture_quality_test)
+  # A copy into a GX texture's memory as a write of it: what it reaches, the first content, the movie's every frame.
+  add_executable(gx_written_test tests/gx_written_test.cpp)
+  target_include_directories(gx_written_test PRIVATE src)
+  add_test(NAME gx_written_test COMMAND gx_written_test)
   # The buffer shadow's choices for pages an integrated GPU reads in place.
   add_executable(shadow_place_test tests/shadow_place_test.cpp)
   target_include_directories(shadow_place_test PRIVATE src)

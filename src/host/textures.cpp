@@ -17,6 +17,7 @@
 #include "core/image_file.h"
 #include "core/portable.h"
 #include "engine/gx_resources.h"
+#include "engine/gx_written.h"
 #include "engine/texture_mods.h"
 #include "engine/texture_origin.h"
 #include "host/fill_pending.h"
@@ -398,7 +399,8 @@ struct Surface {
     std::uint64_t written_gen = 0;
     std::uint64_t gx_memory = 0, gx_bytes = 0;  // that resource's own memory: the surface's layout can reach past it
     std::uint8_t gx_type = 0;  // that resource's type (GxResourceInfo::type): 1 a buffer, 2-4 a texture
-    bool gx_dirty = false;  // GX mapped it since its upload (textures_gx_written): upload it again
+    bool gx_dirty = false;  // GX mapped it since its upload (textures_gx_written), or a copy wrote its memory: upload it again
+    bool copied_in = false;  // ... a copy (mark_surfaces_dirty_locked): its next upload is counted as the copy's
     // Stage 2 (BBHOST_GXVK_IMAGES): a view entry binds it without refreshing it (IdViewEntry::fast). Whatever changes
     // it then moves g_static_epoch (static_changed), and every such entry refreshes once at its next binding.
     bool static_fast = false;
@@ -1406,6 +1408,7 @@ std::shared_ptr<TexturePrep> new_prep(const Surface& sf, const std::uint8_t* src
 }
 
 // What every upload leaves on its surface, recorded now or later.
+std::atomic<std::uint64_t> g_copied_in_uploads{0};  // uploads of what a copy wrote into a texture's memory (Surface::copied_in)
 void uploaded(Surface& sf) {
     sf.exact_at_ms = now_ms();
     sf.checked_at_ms = now_ms();
@@ -1413,6 +1416,10 @@ void uploaded(Surface& sf) {
     static_changed(sf);
     g_uploads.fetch_add(1);
     g_upload_bytes.fetch_add(sf.total_dst);
+    if (sf.copied_in) {
+        sf.copied_in = false;
+        g_copied_in_uploads.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 // Stage 2d, BBHOST_GXVK_AHEAD_DEFER: 1 (the default) a texture made ahead at its GX resource's creation whose tiled
@@ -2624,7 +2631,7 @@ std::atomic<std::uint64_t> g_census_hash_skipped{0}, g_census_check_hashed{0}, g
     g_cp_dirty_settled{0};
 // Refreshes of a texture known by identity with no hashes skipped without a check, and those the command processor
 // wrote since (cp_dirty), uploaded again with no hash to compare.
-std::atomic<std::uint64_t> g_census_hash_skipped_identity{0}, g_unhashed_cp_uploads{0}, g_identity_hashed_at_mark{0};
+std::atomic<std::uint64_t> g_census_hash_skipped_identity{0}, g_unhashed_cp_uploads{0}, g_copied_in_marks{0};
 std::atomic<std::uint64_t> g_ahead_used{0}, g_ahead_replaced{0}, g_ahead_bind_before_prep{0};
 
 // Textures a bind made itself - on the binding thread, the command processor's
@@ -2721,7 +2728,7 @@ void refresh_surface_locked(Surface& sf) {
     if (sf.gx_dirty) {
         sf.gx_dirty = false;
         img_census::refreshed(img_census::kRefGxDirty);
-        census_upload(sf, "GX map");
+        census_upload(sf, "GX write");  // a Map, or a copy into its memory (mark_surfaces_dirty_locked)
         upload_surface(sf, VK_IMAGE_ASPECT_COLOR_BIT, false);
         return;
     }
@@ -3692,7 +3699,8 @@ bool nodata_first_content_locked(Surface& sf) {
     g_nodata_n[0].fetch_add(1, std::memory_order_relaxed);
     const RtImage* over = rt_overlapping_locked(sf.base, sf.total_src);
     if (over) g_nodata_n[5].fetch_add(1, std::memory_order_relaxed);
-    if (r.write_seq) {  // a Map wrote its memory since: that is its content
+    // A Map or a copy wrote its memory since, or a copy is still to land on it: that is its content.
+    if (gx_written::first_content_from_memory(r.write_seq, gpu_writes_pending_locked(sf.base, sf.total_src))) {
         g_nodata_n[1].fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -7536,6 +7544,9 @@ int g_identity_marks_logged = 0;
 int mark_surfaces_dirty_locked(std::uint64_t va, std::size_t bytes, bool memory_written, const char* source) {
     if (!bytes) return 0;
     shadow_written_locked(va, bytes, true);  // GPU copies and fills land here too
+    // A copy into a GX texture's memory writes that texture as a Map does: its write sequence moves (engine/gx_written.h)
+    // - also for one with no image yet, whose first content is then its memory's (nodata_first_content_locked).
+    if (memory_written) gx_note_memory_written(va, bytes);
     if (!surface_pages(va, va + bytes)) {
         ++g_dirty_walks_skipped;
         return 0;
@@ -7588,15 +7599,14 @@ int mark_surfaces_dirty_locked(std::uint64_t va, std::size_t bytes, bool memory_
         // Only lift the throttle - the content hash still decides whether the
         // surface really changed. Forcing the upload instead made a single
         // 16 MiB copy re-upload every texture it covered, every frame.
-        // A texture known by identity took no hash at its upload (no_identity_hash): its memory now, before the GPU
-        // runs this write, is what its refreshes compare with until the write lands, as the upload's hash was.
-        if (!sf.hashed && hle_kernel_va_mapped(sf.base, sf.total_src)) {
-            sf.content_hash = content_hash_of(sf.base, sf.total_src);
-            sf.exact_hash = sf.total_src <= kSampledAbove ? sf.content_hash
-                            : sf.total_src <= kExactMaxBytes ? content_hash_of(sf.base, sf.total_src, true)
-                                                             : 0;
-            sf.hashed = true;
-            g_identity_hashed_at_mark.fetch_add(1, std::memory_order_relaxed);
+        // A texture known by identity: the copy wrote its resource's memory (the write sequence moved above), and the
+        // write is uploaded at its next bind, as a Map's is (gx_dirty) - through the GPU's untile after the copy, which
+        // the upload finds still to land. Its hashes, which it no longer takes (no_identity_hash), cannot tell: one taken
+        // here would see the frame before, and the movies' planes uploaded every second frame.
+        if (by_identity(sf)) {
+            sf.gx_dirty = true;
+            sf.copied_in = true;
+            g_copied_in_marks.fetch_add(1, std::memory_order_relaxed);
         }
         sf.checked_at_ms = 0;
         sf.refreshed_serial = 0;
@@ -7676,6 +7686,7 @@ bool host_image_by_resource_locked(std::uint64_t memory, std::uint64_t gen, Host
 }
 
 std::uint64_t textures_upload_count() { return g_uploads.load(); }
+std::uint64_t textures_copied_in_uploads() { return g_copied_in_uploads.load(std::memory_order_relaxed); }
 void textures_time_us(std::uint64_t out[5]) {
     out[0] = g_tex_image_us.load();
     out[1] = g_tex_staging_us.load();
@@ -8048,18 +8059,22 @@ void textures_report() {
                  static_cast<ull>(g_detile_pending_gpu.load()), static_cast<ull>(g_detile_pending_gpu_ahead.load()),
                  static_cast<ull>(g_detile_compared.load()), untile_gpu_report().c_str(),
                  static_cast<ull>(g_detile_not_compared.load()));
+        std::uint64_t cp_textures = 0, cp_writes = 0;
+        gx_memory_written_counts(&cp_textures, &cp_writes);
         host_log("texture: hashes taken at uploads: of textures known by identity %llu, of the rest %llu (BBHOST_TEX_IDENTITY_HASH%s); refreshes "
-                 "of an identity texture with no hashes skipped %llu; hashed when the command processor wrote it %llu, uploaded again with no "
-                 "hash to compare %llu",
+                 "of an identity texture with no hashes skipped %llu; copies into a GX texture's memory %llu (%llu textures written, %llu "
+                 "of them with an image then, uploaded at their next bind: %llu uploads), uploaded again with no hash to compare %llu",
                  static_cast<ull>(g_upload_hashed[1].load()), static_cast<ull>(g_upload_hashed[0].load()), g_identity_hash ? "=1: taken, with the "
-                 "1-in-64 check" : " unset: none", static_cast<ull>(g_census_hash_skipped_identity.load()),
-                 static_cast<ull>(g_identity_hashed_at_mark.load()), static_cast<ull>(g_unhashed_cp_uploads.load()));
+                 "1-in-64 check" : " unset: none", static_cast<ull>(g_census_hash_skipped_identity.load()), static_cast<ull>(cp_writes),
+                 static_cast<ull>(cp_textures), static_cast<ull>(g_copied_in_marks.load()), static_cast<ull>(g_copied_in_uploads.load()),
+                 static_cast<ull>(g_unhashed_cp_uploads.load()));
     }
     {
         using ull = unsigned long long;
         auto n = [](int k) { return static_cast<ull>(g_nodata_n[k].load()); };
-        host_log("texture: made without data (BBHOST_TEX_NODATA=%s): new surfaces %llu - mapped since, uploaded %llu; seeded from a target drawn "
-                 "there %llu; images cleared to zero instead of uploaded %llu, zeros copied in (compressed) %llu; over a drawn target's memory %llu%s",
+        host_log("texture: made without data (BBHOST_TEX_NODATA=%s): new surfaces %llu - written since (a Map or a copy), uploaded %llu; "
+                 "seeded from a target drawn there %llu; images cleared to zero instead of uploaded %llu, zeros copied in (compressed) %llu; "
+                 "over a drawn target's memory %llu%s",
                  g_nodata == kNodataSkip ? "skip" : g_nodata == kNodataUpload ? "upload" : "census", n(0), n(1), n(2), n(3), n(4), n(5),
                  g_nodata == kNodataCensus ? "" : " (census: BBHOST_TEX_NODATA=census)");
         if (g_nodata == kNodataCensus) {
