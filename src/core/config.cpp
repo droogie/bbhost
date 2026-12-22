@@ -986,8 +986,9 @@ std::string config_eboot_help(const HostConfig& c, const std::string& sha256, co
         line("to the update's decrypted eboot.bin.");
     }
     line("");
-    line("BBHOST_ANY_EBOOT=1 starts this eboot anyway, without any of bbhost's patches;");
-    line("a different version is expected to crash.");
+    line("bbhost draws every frame through hooks at addresses in the 1.09 build, so no other");
+    line("eboot can run - an eboot with a patch baked into it neither: bbhost's own patches and");
+    line("mods change the game instead.");
     return out;
 }
 

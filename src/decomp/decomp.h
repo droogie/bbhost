@@ -16,6 +16,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 struct ElfImage;
 
@@ -60,15 +62,27 @@ struct DecompFunction {
     // still the one it was written against (patches it knows of aside), or
     // it is refused like a changed entry.
     bool (*body_ok)(const std::uint8_t* entry) = nullptr;
+    // A packet writer bbhost draws from: ours notes its packet for the
+    // command processor (host/host_lists.h), which runs nothing else of the
+    // game's command buffers, so with the game's version nothing is drawn and
+    // the game waits for ever. BBHOST_DECOMP=0 and BBHOST_DECOMP_OFF leave it
+    // in place, and a start without it stops (core/start_hooks.h).
+    bool required = false;
 };
 
 void decomp_add(const DecompFunction& fn);
 
 // Places every function added, once the eboot's SHA-256 is 1.09's:
-//   BBHOST_DECOMP=0              none: the game's code throughout
-//   BBHOST_DECOMP_OFF=name,...   these stay the game's
+//   BBHOST_DECOMP=0              none but the required ones: the game's code throughout
+//   BBHOST_DECOMP_OFF=name,...   these stay the game's (a required one stays ours)
 //   BBHOST_DECOMP_COMPARE=1      those with a compare run it instead of ours
 void decomp_install(ElfImage* image);
+// The required functions added (DecompFunction::required), and the names of
+// those placed, for the start's check (core/start_hooks.h). After decomp_install.
+std::vector<std::string> decomp_required_names();
+std::vector<std::string> decomp_placed_names();
+// Whether a function placed starts at `bn` (a Binary Ninja address).
+bool decomp_placed_at(std::uint64_t bn);
 bool decomp_comparing();
 // Whether a function on the list took the game's place, by its name: 0 not,
 // 1 ours, 2 its compare stand-in. After decomp_install.

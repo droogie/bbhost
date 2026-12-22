@@ -6555,6 +6555,18 @@ std::uint8_t* emit_stub(std::uint8_t* c, std::uint64_t id, void* host, std::uint
 
 }  // namespace
 
+namespace {
+// What the arm placed (hle_gx_trace_hooks): its stub page, the methods it needs a token hook on, and those it has one on.
+bool g_arm_page = false;
+std::vector<std::string> g_hooks_wanted, g_hooks_placed;
+}  // namespace
+
+void hle_gx_trace_hooks(bool* page, std::vector<std::string>* wanted, std::vector<std::string>* placed) {
+    if (page) *page = g_arm_page;
+    if (wanted) *wanted = g_hooks_wanted;
+    if (placed) *placed = g_hooks_placed;
+}
+
 void hle_gx_trace_arm(GuestMemory* mem) {
     // GX's draws and dispatches are drawn from the engine's objects: every draw
     // the hooks take runs from its host-draw token, without its Gnm packets.
@@ -6584,6 +6596,7 @@ void hle_gx_trace_arm(GuestMemory* mem) {
         draw_hooks::set_offered(false, "the GX trace is off (its stub page could not be allocated)");
         return;
     }
+    g_arm_page = true;
     // Plugin API 31's on_draw: the game's draws are offered while their state is descriptions.
     if (gx_state_mode() == 0) {
         draw_hooks::set_offered(false, "GX's draws carry their state as register words here (BBHOST_GX_STATE=0)");
@@ -6605,9 +6618,15 @@ void hle_gx_trace_arm(GuestMemory* mem) {
             continue;
         if (id == kCopyStructureCount && !g_count_copies) continue;
         if (id == kYebisDispatch && !g_yebis_dispatch) continue;
-        if (id <= kDispatchIndirect && decomp_placed(decomp_gx::kMethodNames[id]) == 1) continue;  // ours, which calls gx_hook
-        if (id == kYebisDraw && decomp_placed("yebis_gnm_draw_index") == 1) continue;
-        if (id == kYebisDispatch && decomp_placed("yebis_gnm_dispatch") == 1) continue;
+        // Every hook the loop arms is one a draw or a dispatch is drawn through: needed (the start's check). Ours on the
+        // decomp list stands for it (1, which calls gx_hook; 2, its compare stand-in).
+        g_hooks_wanted.emplace_back(kKindName[id]);
+        const int ours = id <= kDispatchIndirect ? decomp_placed(decomp_gx::kMethodNames[id])
+                         : id == kYebisDraw     ? decomp_placed("yebis_gnm_draw_index")
+                         : id == kYebisDispatch ? decomp_placed("yebis_gnm_dispatch")
+                                                : 0;
+        if (ours) g_hooks_placed.emplace_back(kKindName[id]);
+        if (ours == 1) continue;
         const Hook& h = kHooks[id];
         const std::uint64_t va = g_slide + (h.va - kPreferredGuestSlide);
         if (va < mem->slide || va + h.n > mem->slide + mem->size) continue;
@@ -6632,6 +6651,7 @@ void hle_gx_trace_arm(GuestMemory* mem) {
         std::memset(p + 14, 0xcc, h.n - 14u);
         guest_protect_rx(mem, lo, hi - lo);
         ++hooked;
+        if (!ours) g_hooks_placed.emplace_back(kKindName[id]);
     }
     // A prologue hook on one of the writers below (the dead writers, the
     // census writers): its stub, then a jump to it over the prologue.
@@ -6667,19 +6687,24 @@ void hle_gx_trace_arm(GuestMemory* mem) {
         if (hook_writer(w.bn, w.n, w.bytes, kKinds + i, w.what)) ++dead;
     }
     if (g_dead_writers) host_log("gx: %d of %zu dead packet writers hooked; their packets are not written", dead, kDeadWriterCount);
-    // BBHOST_CP_WRITERS: the census writers, and the dead writers unless hooked above.
-    int census = 0;
+    // BBHOST_CP_WRITERS: the census writers, and the dead writers unless hooked above - not the ones the decomp list
+    // keeps ours whatever it is asked (the packet writers bbhost draws from: DecompFunction::required).
+    int census = 0, ours = 0;
     for (std::size_t i = 0; g_cp_writers && i < kCensusWriterCount + kDeadWriterCount; ++i) {
         const bool is_dead = i >= kCensusWriterCount;
         if (is_dead && g_dead_writers) continue;
         const std::uint8_t* bytes = is_dead ? gnm_dead_writer(i - kCensusWriterCount).bytes : kCensusWriters[i].bytes;
         const std::uint64_t bn_va = is_dead ? gnm_dead_writer(i - kCensusWriterCount).bn : kCensusWriters[i].va;
         const std::uint8_t n = is_dead ? gnm_dead_writer(i - kCensusWriterCount).n : kCensusWriters[i].n;
+        if (decomp_placed_at(bn_va)) {
+            ++ours;
+            continue;
+        }
         if (hook_writer(bn_va, n, bytes, kCensusIdBase + i, cp_writer_name(i))) ++census;
     }
     if (g_cp_writers) {
-        host_log("gx: BBHOST_CP_WRITERS: %d of %zu packet writers hooked for the census (callers in the exit report)", census,
-                 kCensusWriterCount + kDeadWriterCount);
+        host_log("gx: BBHOST_CP_WRITERS: %d of %zu packet writers hooked for the census (callers in the exit report); %d stay ours", census,
+                 kCensusWriterCount + kDeadWriterCount, ours);
     }
     // BBHOST_CP_DEAD_PACKETS: what the dead writers - ours, on the decomp list
     // (decomp/gx/dead_packets.cpp) - write. Nothing (every draw is a token),

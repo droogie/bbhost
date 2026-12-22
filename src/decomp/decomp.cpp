@@ -223,19 +223,27 @@ std::uint64_t decomp_guest(std::uint64_t bn) { return g_decomp_slide + (bn - kPr
 void decomp_install(ElfImage* image) {
     if (!image || image->sha256 != kEboot109Sha256 || g_added.empty()) return;
     g_decomp_slide = image->mem.slide;
-    if (const char* e = std::getenv("BBHOST_DECOMP"); e && e[0] == '0') {
-        host_log("decomp: off (BBHOST_DECOMP=0): the game's own code for all %zu functions", g_added.size());
-        return;
+    // The packet writers bbhost draws from (DecompFunction::required) are
+    // placed whatever the switches say: with the game's, nothing is drawn.
+    const char* e = std::getenv("BBHOST_DECOMP");
+    const bool all_off = e && e[0] == '0';
+    std::size_t required = 0;
+    for (const DecompFunction& fn : g_added) required += fn.required;
+    if (all_off) {
+        host_log("decomp: off (BBHOST_DECOMP=0): the game's own code for %zu of %zu functions - the %zu packet writers bbhost "
+                 "draws from stay ours",
+                 g_added.size() - required, g_added.size(), required);
     }
     const char* off = std::getenv("BBHOST_DECOMP_OFF");
     const char* cmp = std::getenv("BBHOST_DECOMP_COMPARE");
     g_comparing = cmp && cmp[0] == '1';
-    std::vector<std::string> ours, kept;
+    std::vector<std::string> ours, kept, kept_required;
     for (const DecompFunction& fn : g_added) {
-        if (listed(off, fn.name)) {
+        if (!fn.required && (all_off || listed(off, fn.name))) {
             kept.emplace_back(fn.name);
             continue;
         }
+        if (fn.required && !all_off && listed(off, fn.name)) kept_required.emplace_back(fn.name);
         const bool compare = g_comparing && fn.compare && fn.counts;
         if (!place(image, fn, compare)) {
             kept.emplace_back(fn.name);
@@ -246,8 +254,29 @@ void decomp_install(ElfImage* image) {
     }
     // The count first, then the names in parts: the game's (switched off or not placed), then ours.
     host_log("decomp: %zu of %zu functions ours, %zu the game's", g_placed.size(), g_added.size(), kept.size());
+    if (!kept_required.empty())
+        log_names("BBHOST_DECOMP_OFF names packet writers bbhost draws from - they stay ours", kept_required);
     log_names("the game's", kept);
     log_names("ours", ours);
+}
+
+std::vector<std::string> decomp_required_names() {
+    std::vector<std::string> out;
+    for (const DecompFunction& fn : g_added)
+        if (fn.required) out.emplace_back(fn.name);
+    return out;
+}
+
+std::vector<std::string> decomp_placed_names() {
+    std::vector<std::string> out;
+    for (const Placed& p : g_placed) out.emplace_back(p.fn->name);
+    return out;
+}
+
+bool decomp_placed_at(std::uint64_t bn) {
+    for (const Placed& p : g_placed)
+        if (p.fn->bn == bn) return true;
+    return false;
 }
 
 void decomp_report() {

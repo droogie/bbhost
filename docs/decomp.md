@@ -521,14 +521,21 @@ Switches for a run:
 
 | | |
 |---|---|
-| `BBHOST_DECOMP=0` | the game's code throughout |
-| `BBHOST_DECOMP_OFF=name,...` | these functions stay the game's |
+| `BBHOST_DECOMP=0` | the game's code throughout, but for the packet writers bbhost draws from (the labels', waits' and occlusion queries' writers), which stay ours |
+| `BBHOST_DECOMP_OFF=name,...` | these functions stay the game's; a packet writer bbhost draws from stays ours, and the log says so |
 | `BBHOST_DECOMP_COMPARE=1` | functions with a compare mode run it instead |
 
 The log says at start how many are ours ("decomp: 203 of 204 functions ours,
 1 the game's"), then names them in parts a log line holds: "decomp: the
 game's (1/1): ..." for those switched off or not placed, then "decomp: ours
 (1/3): ...".
+
+The command processor runs only the packets the recording side notes as they
+are written (nothing walks the game's command buffers), so the writers that
+note them - the labels', the waits', the occlusion queries' - are required:
+the switches above leave them in place, and a start where one could not be
+placed (or one of the GX trace's token hooks) stops before the game runs and
+says what is missing.
 
 ## How one is checked
 

@@ -221,6 +221,10 @@ void hle_bp_report();
 // engine's objects and leaves a token in the command buffer.
 struct GuestMemory;
 void hle_gx_trace_arm(GuestMemory* mem);
+// After the arm: whether its stub page was made, the GX methods it needs a
+// token hook on, and those with one in place (its stub, or ours on the decomp
+// list) - for the start's check (core/start_hooks.h).
+void hle_gx_trace_hooks(bool* page, std::vector<std::string>* wanted, std::vector<std::string>* placed);
 struct GpuDrawInputs;
 // The CP met a host-draw token, a NOP whose payload is kGxNativeMagic and a
 // 64-bit id: the draw's inputs (its GX objects through hle_gx_trace_objects)

@@ -11,6 +11,7 @@
 #include "core/elf.h"
 #include "core/imports.h"
 #include "core/legacy_cpu.h"
+#include "core/start_hooks.h"
 #include "core/win_watch.h"
 #include "core/write_watch.h"
 #include "core/access_watch.h"
@@ -649,6 +650,24 @@ void decide_log(bool tooling) {
     log_console(on);
 #endif
     host_log_decide(on);
+}
+
+// A start that cannot go on (a wrong eboot, a hook not in place): its text in
+// the log whatever the setting, and on Windows in a message box, as the
+// processor check shows its own (core/legacy_cpu.cpp) - a player who started
+// bbhost from its icon has no console to read it in. Not for a headless run
+// (a harness), which a box would hold.
+void start_failure(const std::string& text, bool headless) {
+    decide_log(true);
+    host_log_detail::write_raw(text.data(), text.size());  // as the log goes: UTF-16 to a console
+    std::fflush(nullptr);
+#if defined(_WIN32)
+    if (headless) return;
+    const int n = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    std::wstring w(static_cast<std::size_t>(n > 0 ? n : 0), L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), w.data(), n);
+    MessageBoxW(nullptr, w.c_str(), L"bbhost", MB_OK | MB_ICONERROR);
+#endif
 }
 }  // namespace
 
@@ -1458,19 +1477,13 @@ int main(int argc, char** argv) {
         return 1;
     }
     // Only the 1.09 build runs: every patch, hook and engine layout is an
-    // address in it, and another version fails far from the cause. A tester's
-    // eboot of another version (2026-09-29) died before its first frame, on a
-    // path pointer of 0xffffffff in the file layer. BBHOST_ANY_EBOOT=1 starts one
-    // anyway, without the patches.
+    // address in it, and every frame is drawn through hooks in its code
+    // (core/start_hooks.h) - another version draws nothing. A tester's eboot of
+    // another version (2026-09-29) died before its first frame, on a path
+    // pointer of 0xffffffff in the file layer.
     if (image.sha256 != kEboot109Sha256) {
-        const char* any = std::getenv("BBHOST_ANY_EBOOT");
-        if (!(any && any[0] == '1')) {
-            const std::string help = config_eboot_help(cfg, image.sha256, kEboot109Sha256);
-            host_log_detail::write_raw(help.data(), help.size());  // as the log goes: UTF-16 to a console
-            std::fflush(stderr);
-            return 3;
-        }
-        host_log("BBHOST_ANY_EBOOT=1: starting an eboot that is not 1.09");
+        start_failure(config_eboot_help(cfg, image.sha256, kEboot109Sha256), cfg.headless);
+        return 3;
     }
     // A processor without BMI1, LZCNT or MOVBE: the game's instructions that
     // use them rewritten now, after the relocations and before any patch,
@@ -1492,6 +1505,18 @@ int main(int argc, char** argv) {
 
     host_set_headless(cfg.headless);  // the display buffers' size asks the desktop only with a window to come
     hle_patch_guest(&image);
+    // The hooks every frame is drawn through, all in place before the game runs (core/start_hooks.h).
+    {
+        start_hooks::Start st;
+        st.eboot_109 = image.sha256 == kEboot109Sha256;
+        st.required = decomp_required_names();
+        st.placed = decomp_placed_names();
+        hle_gx_trace_hooks(&st.trace_page, &st.hooks_wanted, &st.hooks_placed);
+        if (const std::string text = start_hooks::message(st); !text.empty()) {
+            start_failure(text + "\n", cfg.headless);
+            return 4;
+        }
+    }
     plugins_image(&image);  // the plugins' patches and hooks, after the host's own
     // The developers' debug menu, when the Debug Menu plugin is on: after the
     // plugins' image phase, which writes its font (engine/debug_menu.h).

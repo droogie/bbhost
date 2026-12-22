@@ -117,5 +117,7 @@ void decomp_gx_query_token_add() {
     DecompFunction fn{"gnm_write_occlusion_query", "gx", 0x1477660, kEntry, sizeof(kEntry), reinterpret_cast<void*>(&gx_query_token),
                       DecompKind::Leaf};
     fn.report = &report;
+    // Required: the game's version waits on a fill and counts through packets no host list holds.
+    fn.required = true;
     decomp_add(fn);
 }
