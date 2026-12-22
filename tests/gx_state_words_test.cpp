@@ -10,8 +10,9 @@
 // register branch, restated below with its enums; the descriptions' enums
 // from host/state_vk.h). Then
 // mutants of the conversion, each of which a check here must catch. And the
-// registry (engine/gx_state.cpp): words interned, and the colour write masks a
-// draw is written through - none for a plugin's depth-only style.
+// registry (engine/gx_state.cpp): words interned, the colour write masks a
+// draw is written through - none for a plugin's depth-only style - and the
+// plugins' share of a kind, past which the game's own states still get ids.
 #include "engine/gx_state_words.h"
 #include "host/clip_control.h"
 #include "host/state_vk.h"
@@ -379,6 +380,37 @@ void m_zbits(const GxStateWords& w, bool decode, GxRasterDesc& d) {  // depth cl
     d.depth_clip = (w.clip_cntl >> 16) & 1 ? 0 : 1;
 }
 
+// ---- the plugins' share (engine/gx_state.cpp kPluginDescs): what plugins make -
+// draw_state_make's descriptions, a style's copies - stops at 12,288 of a kind;
+// the game's own states keep the rest of the 16,384.
+void check_plugin_share() {
+    GxRasterDesc r{};
+    r.cull = 2;
+    std::uint32_t last = 0;
+    for (int i = 1; i < 20000; ++i) {
+        r.depth_bias = 100000 + i;  // a bias a plugin animates: a new description each time
+        const std::uint32_t id = gx_state_make(3, &r, sizeof r);
+        if (!id) break;
+        last = id;
+    }
+    CHECK(last != 0 && (last & 0x3fffffff) == 12287);  // the last index the share allows
+    r.depth_bias = -7;
+    CHECK(gx_state_make(3, &r, sizeof r) == 0);  // a new one past it: refused
+    r.depth_bias = 100001;
+    CHECK(gx_state_make(3, &r, sizeof r) != 0);  // one made before: still its id
+    // The game's own: a new rasterizer state from its words still gets an id, past the plugins' share.
+    GxStateWords w;
+    w.su_sc_mode = 1;                                         // front faces culled
+    w.clip_cntl = gpu::kDxClipSpaceDef | gpu::kClipDisable;  // z not clipped
+    std::uint32_t ids[3] = {};
+    gx_state_ids_from_words(w, kGxFromWrapper, ids);
+    CHECK(ids[0] && ids[1] && ids[2] && (ids[2] & 0x3fffffff) >= 12288);
+    // A plugin's style that would need a new description past the share leaves the draw's own state.
+    std::uint32_t styled[3] = {ids[0], ids[1], ids[2]};
+    gx_state_restyle(kGxDrawLines, styled);
+    CHECK(styled[2] == ids[2]);
+}
+
 // ---- the registry (engine/gx_state.cpp): words interned as descriptions, and
 // the colour write masks a draw is written through, a plugin's depth-only
 // style's included.
@@ -439,6 +471,7 @@ int main() {
     check_registry();
     std::printf("gx_state_words_test: the registry: %d failures\n", g_failures);
     run_all(kReal);
+    check_plugin_share();  // (after the registry's other checks: it fills the plugins' share of the rasterizer descriptions)
     const int real = g_failures;
     std::printf("gx_state_words_test: the conversion: %d failures\n", real);
     struct Mutant {

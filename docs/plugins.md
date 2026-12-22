@@ -1020,6 +1020,12 @@ The host zeroes it before each call and applies it to that draw alone:
   carried or one `draw_state_make(kind, desc, size)` made from a description
   of the plugin's own. Making one may take a lock: make them once, never per
   draw. An id stays valid for the run, after the plugin is unloaded too.
+  What plugins make of a kind - `draw_state_make`'s descriptions and the
+  styles' copies of a draw's - stops at 12,288 of the 16,384 descriptions a
+  kind holds: from there `draw_state_make` returns 0, as for a description it
+  refuses, and a style leaves the draw's own state (logged once), so the
+  game's own states always have room. A description animated each frame - a
+  depth bias, say - reaches that in minutes: keep the set of them small.
 - `variant` (1-65535): the plugin's sources named `<shader>#<variant>` take
   the shader's place in this draw - "this shader, edited, for these draws".
   A draw with no such source for its shaders keeps its own and builds nothing;
