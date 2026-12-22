@@ -15812,6 +15812,22 @@ const RtImage* rt_overlapping_locked(std::uint64_t va, std::size_t bytes) {
     return hit;
 }
 
+bool render_owed_clear_over_locked(std::uint64_t va, std::size_t bytes) {
+    if (!bytes) return false;
+    for (auto it = g_pending_clears.lower_bound(va > g_pending_clear_max ? va - g_pending_clear_max : 0);
+         it != g_pending_clears.end() && it->first < va + bytes; ++it) {
+        if (it->first + it->second.bytes > va) return true;
+    }
+    auto it = g_rts.lower_bound(va + bytes);
+    while (it != g_rts.begin()) {
+        --it;
+        const RtImage& r = it->second;
+        if (r.base + g_max_rt_bytes <= va) break;
+        if (r.view_clear && ranges_overlap(va, bytes, r.base, rt_size_bytes(r))) return true;
+    }
+    return false;
+}
+
 RtImage* find_rt_for_fill_walk(std::uint64_t va, std::size_t bytes) {
     if (RtImage* r = pick_rt(va)) return r;
     if (va && va < (1ull << 40) && (va << 8) > va) {

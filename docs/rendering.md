@@ -601,7 +601,11 @@ two once the submission has run). A copy into a texture's whole memory from
 memory the CPU wrote - every frame of a movie, copied into its luma and chroma
 textures just before it is drawn - is made by the command processor itself,
 in stream order, as the dynamic buffers' copy-backs are, so the texture's
-upload reads it at once. Where another copy into a texture's own bytes has yet
+upload reads it at once; so is one from a texture no shader, copy or fill has
+written, whose memory is its content (a loading screen copies a texture the
+game has yet to draw, every frame). One into the memory of a target the game
+draws stays a GPU copy: draws read the target's image, and no upload waits
+for it. Where another copy into a texture's own bytes has yet
 to run on the GPU - a target copied into a texture made without data, at a
 load - the upload waits for that copy's submission (submitted first if it is
 the one being recorded) and detiles on the CPU, and such a texture is not made
@@ -860,7 +864,7 @@ path at all:
 | Geometry-shader draws (the GPU particles) | native: one vertex stage, or on RDNA under RADV the host's geometry stage, the game's two rings as stage inputs and outputs |
 | Post-processing (YEBIS) | native resource building; the game's shaders |
 | Menus (Scaleform) | native draw building from the HAL |
-| Fills and copies without a shader | recognised and performed directly |
+| Fills and copies without a shader | recognised and performed directly; a copy into a texture's whole memory from memory the CPU wrote or from a texture the GPU never wrote is made by the command processor in stream order, and one into the memory of a target the game draws stays on the GPU (draws read the target's image, so no upload waits for it) |
 | Other compute dispatches | native: built at a token from the engine's objects (GX's compute stage, the particles' counters with it; YEBIS's state) or the user data its writers set (GX's own passes); the game's shaders |
 | Clears and target copies | native: tokens from GX's calls, in the view's terms; a whole copy is left unmade while its source keeps the picture |
 | Occlusion queries | native: tokens from GX's calls, measured by the renderer's own queries |

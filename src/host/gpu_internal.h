@@ -2560,6 +2560,10 @@ extern std::atomic<std::uint64_t> g_layout_fixed[4];
 // delta colour compression (render.cpp).
 std::uint32_t rt_view_formats(VkFormat format, VkFormat* out);
 const RtImage* rt_overlapping_locked(std::uint64_t va, std::size_t bytes);  // a drawn target over the range, or null
+// Whether a clear or a fill is still owed over the range: a fill that met no image yet, left for the target or the
+// texture made there next (g_pending_clears), or a target's clear left for its next use (RtImage::view_clear). What
+// the range holds is then not its memory's.
+bool render_owed_clear_over_locked(std::uint64_t va, std::size_t bytes);
 
 // Ring of recent draws (render.cpp writes one per draw, under g.mu): printed
 // with a frame dump and a hang, and read by the glitch hunt (glitch.cpp).
@@ -3045,6 +3049,9 @@ bool surfaces_may_cover_locked(std::uint64_t va, std::size_t bytes);
 // The same, leaving out a surface known by its GX resource whose resource is no longer the live one at its memory - a
 // texture destroyed, its memory reused, its surface not retired yet. How many such it left out, in `stale`.
 bool live_surfaces_may_cover_locked(std::uint64_t va, std::size_t bytes, int* stale = nullptr);
+// Whether a surface over the range holds what its memory does not - a shader, a copy or a fill wrote its image (or it
+// was made with a fill's colour): where none does, the memory is the content, as a copy of it reads it.
+bool surfaces_hold_gpu_content_locked(std::uint64_t va, std::size_t bytes);
 // GX's dynamic-buffer copy-backs as copy versions (gpu.cpp): the bytes
 // go into a staging copy at the token, the draws after it bind that copy, and
 // the copies into place wait for the next transfer batch, dispatch or

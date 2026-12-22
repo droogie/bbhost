@@ -7913,6 +7913,21 @@ bool surfaces_may_cover_locked(std::uint64_t va, std::size_t bytes) {
     return false;
 }
 
+bool surfaces_hold_gpu_content_locked(std::uint64_t va, std::size_t bytes) {
+    if (!bytes || !surface_pages(va, va + bytes)) return false;
+    const std::uint64_t end = va + bytes;
+    const std::uint64_t first = va > kLargeSurfaceSrc ? va - kLargeSurfaceSrc : 0;
+    for (auto kv = g_surfaces.lower_bound(first); kv != g_surfaces.end() && kv->first < end; ++kv) {
+        const Surface& sf = kv->second;
+        if (sf.total_src <= kLargeSurfaceSrc && sf.total_src && sf.base + sf.total_src > va && sf.gpu_written) return true;
+    }
+    const std::uint64_t large_first = va > g_max_large_src ? va - g_max_large_src : 0;
+    for (auto kv = g_large_surfaces.lower_bound(large_first); kv != g_large_surfaces.end() && kv->first < end; ++kv) {
+        if (kv->second->base + kv->second->total_src > va && kv->second->gpu_written) return true;
+    }
+    return false;
+}
+
 std::atomic<std::uint64_t> g_fill_marks_skipped{0};  // surfaces under a fill, not marked dirty (the fill wrote no memory)
 std::atomic<std::uint64_t> g_marks_outside_resource{0};  // GX textures a write reached only past their resource's memory
 // The census of what marks GX textures written: by source, with the first

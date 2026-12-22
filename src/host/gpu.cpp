@@ -15080,6 +15080,7 @@ constexpr std::size_t kStagedCopyMax = 4u << 20;
 std::atomic<std::uint64_t> g_copy_src_staged{0}, g_copy_src_staged_bytes{0};
 // Copy tokens into a texture's whole memory made by the command processor (copy_into_texture_locked).
 std::atomic<std::uint64_t> g_copy_tex_cp{0}, g_copy_tex_cp_bytes{0}, g_copy_tex_cp_prep_waits{0};
+std::atomic<std::uint64_t> g_copy_tex_cp_from_tex{0};  // of them, from a texture's memory (its surface never written by the GPU)
 
 namespace {
 // Stage 4b.3a(i): the copy-back captures' ring (host/cb_capture.h), made at the first copy token with the captures on.
@@ -15090,9 +15091,14 @@ bool g_capture_ring_tried = false;
 // A copy token into a texture's whole memory from memory the CPU wrote - a movie's frames, copied into its luma and
 // chroma textures just before the draw that samples them - made here, in stream order, as the dynamic buffers'
 // copy-backs are (copyback_recorded_locked): the texture's upload then finds no GPU write over its bytes and detiles on
-// the CPU at once, where it would wait for the copy's submission. Not where the GPU still writes the source or the
-// destination (a copy after a fill, say, lands after it on the GPU) or reads the destination in place, nor over a twin
-// or a target, nor with the GPU's untile kept (BBHOST_TEX_WRITE_WAIT=0): false, and the copy goes to the GPU as before.
+// the CPU at once, where it would wait for the copy's submission. The same from another texture whose image holds
+// nothing its memory does not - one no shader, copy or fill wrote, which the image-to-image copy leaves to memory: a
+// loading screen's copy of a texture the game has not drawn yet, every frame, whose destination waited for each
+// (Surface::gpu_written says the GPU wrote an image: surfaces_hold_gpu_content_locked). Not where the GPU still writes
+// the source or the destination (a copy after a fill, say, lands after it on the GPU) or reads the destination in place,
+// nor over a twin or a target (a drawn one overlapping the source too), nor where a clear or a fill is still owed over
+// the source, nor from a texture the GPU wrote, nor with the GPU's untile kept (BBHOST_TEX_WRITE_WAIT=0): false, and the
+// copy goes to the GPU as before.
 bool copy_into_texture_locked(std::uint64_t dst, std::uint64_t src, std::size_t bytes, std::uint32_t cap_at, std::uint32_t cap_piece) {
     if (!tex_write_wait_on()) return false;
     GxResourceInfo info;
@@ -15101,9 +15107,11 @@ bool copy_into_texture_locked(std::uint64_t dst, std::uint64_t src, std::size_t 
     if (gpu_writes_exact_pending_locked(src, bytes) || gpu_writes_exact_pending_locked(dst, bytes) || recorded_read_pending_locked(dst, bytes))
         return false;
     if (twin_covers_locked(src, bytes) || twin_covers_locked(dst, bytes) || twin_candidate_straddles(dst, bytes) || find_render_target(src) ||
-        find_render_target(dst) || surfaces_may_cover_locked(src, bytes))
+        find_render_target(dst) || rt_overlapping_locked(src, bytes) || render_owed_clear_over_locked(src, bytes) ||
+        surfaces_hold_gpu_content_locked(src, bytes))
         return false;
     const bool captured = cap_at != cb_capture::kNone && g_capture_ring.buffer && cb_capture::piece_live(cap_piece);
+    const bool from_texture = surfaces_may_cover_locked(src, bytes);
     // An upload of the texture in this recording may still be reading its memory on the prep pool (the submission is
     // what waits for it): a second copy into it in one recording would change those bytes under it, where the GPU's
     // copy was ordered after the untile. Waited for first.
@@ -15118,6 +15126,7 @@ bool copy_into_texture_locked(std::uint64_t dst, std::uint64_t src, std::size_t 
     mark_surfaces_dirty_locked(dst, bytes, true, "copy token (the command processor's)", false);
     g_copy_tex_cp.fetch_add(1, std::memory_order_relaxed);
     g_copy_tex_cp_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    if (from_texture) g_copy_tex_cp_from_tex.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -16895,9 +16904,11 @@ void host_gpu_report() {
             host_log("gpu: submissions in the middle of a draw %llu (their sweeps, drains and returns left to the next)",
                      static_cast<ull>(g_submits_in_draw));
         }
-        host_log("gpu: copy tokens into a texture's whole memory made by the command processor (a movie's planes): %llu (%.1f MiB); "
-                 "an upload's prep still reading the memory waited for first %llu",
-                 static_cast<ull>(g_copy_tex_cp.load()), g_copy_tex_cp_bytes.load() / 1048576.0, static_cast<ull>(g_copy_tex_cp_prep_waits.load()));
+        host_log("gpu: copy tokens into a texture's whole memory made by the command processor (a movie's planes): %llu (%.1f MiB), "
+                 "%llu of them from a texture (source: memory, its surface never written by the GPU); an upload's prep still reading the "
+                 "memory waited for first %llu",
+                 static_cast<ull>(g_copy_tex_cp.load()), g_copy_tex_cp_bytes.load() / 1048576.0, static_cast<ull>(g_copy_tex_cp_from_tex.load()),
+                 static_cast<ull>(g_copy_tex_cp_prep_waits.load()));
         if (const std::string tw = twins_report(); !tw.empty()) host_log("%s", tw.c_str());
         // Stage 4b.3c's homes (host/gxvk_homes.h): one line each.
         for (std::string hz = homes_hoist_report(); !hz.empty();) {
