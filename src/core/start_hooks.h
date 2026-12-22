@@ -55,7 +55,7 @@ inline std::string missing(const Start& s) {
     }
     if (START_HOOKS_MUTANT(1)) writers.clear();  // a writer the decomp refused taken as in place
     std::string out;
-    if (!writers.empty()) out = "the packet writers " + join(writers);
+    if (!writers.empty()) out = (writers.size() == 1 ? "the packet writer " : "the packet writers ") + join(writers);
     const auto add = [&out](const std::string& part) { out += (out.empty() ? "" : "; ") + part; };
     if (!s.trace_page) {
         add("the GX trace's token hooks (the trace was not armed: its stub page could not be made, or the image was not patched)");
@@ -73,7 +73,8 @@ inline std::string message(const Start& s) {
            " could not be put in place in the game's code, and every frame is drawn through them.\n\n"
            "bbhost runs the unmodified eboot.bin of Bloodborne's 1.09 update (CUSA00900, APP_VER 01.09), decrypted to an ELF. "
            "Use that eboot, with no patch baked into it, and turn off any mod whose patch file changes the game's code; then "
-           "start again. If it still stops here, the log names what was refused.";
+           "start again. If it still stops here, turn on Tooling and logging (or set BBHOST_LOG=1): the log then says why each "
+           "was refused.";
 }
 
 }  // namespace start_hooks

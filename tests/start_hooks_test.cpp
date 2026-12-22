@@ -53,9 +53,15 @@ void cases() {
         s.placed.erase(s.placed.begin() + 2);  // gnm_wait_reg_mem refused
         const std::string m = start_hooks::message(s);
         check(!m.empty(), "a required writer not placed: no start");
-        check(has(m, "gnm_wait_reg_mem"), "... and the message names it");
+        check(has(m, "the packet writer gnm_wait_reg_mem "), "... and the message names it, as one writer");
         check(!has(m, "gnm_write_end_of_pipe_event"), "... and not the ones in place");
         check(has(m, "APP_VER 01.09"), "... and says what a player can do");
+    }
+    {
+        start_hooks::Start s = complete();
+        s.placed = {"gnm_write_end_of_pipe_event"};  // two required writers refused
+        const std::string m = start_hooks::message(s);
+        check(has(m, "the packet writers gnm_wait_reg_mem, gnm_write_occlusion_query "), "two writers not placed: the message names both");
     }
     {
         start_hooks::Start s = complete();
