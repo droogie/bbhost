@@ -6349,7 +6349,10 @@ bool init_locked() {
             return !(e && e[0] == '0');
         }();
         const std::uint32_t fit = std::min<std::uint32_t>(g.ubo_max_range / 4, gcn::kCbUniformDwords);
-        g.cb_uniform_dwords = cb_uniform_env && g.ubo_per_stage >= 2 + gcn::kCbUniformSlotsPs && fit >= 1024 ? fit : 0;
+        // (Its bindings are every stage's, so a stage counts both stages' slots, beside the draw's own uniform buffers.)
+        std::uint32_t slots = 2;
+        for (std::uint32_t k = 0; k < 2 * gcn::kMaxBuffers; ++k) slots += gcn::cb_uniform_layout_slot(gcn::cb_uniform_layout_binding(k)) ? 1 : 0;
+        g.cb_uniform_dwords = cb_uniform_env && g.ubo_per_stage >= slots && fit >= 1024 ? fit : 0;
         const auto make_push = [&](bool uniform, VkDescriptorSetLayout& out) {
             std::vector<VkDescriptorSetLayoutBinding> cbs;
             for (std::uint32_t k = 0; k < 2 * gcn::kMaxBuffers; ++k) {
