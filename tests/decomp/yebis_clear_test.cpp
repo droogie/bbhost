@@ -21,7 +21,7 @@
 // flag of a run of dispatches off in the command buffer, the texture's flush
 // count and the compute mode, as the game's leaves them; and where the refill
 // refuses the token its room, where the target has no memory or format, and
-// with the switch off (BBHOST_YEBIS_CLEAR_TOKEN=0), the game's calls as ever.
+// with the token turned off (g_by_token, a case in four), the game's calls as ever.
 //
 // The other: the compute clear's wait for the compute
 // shaders is a barrier token where the game's embeds a label in the command
