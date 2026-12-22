@@ -60,7 +60,7 @@ constexpr u64 kMaxChunkBytes = 64ull << 20;
 constexpr u32 kOverflow = 1, kReady = 2, kDead = 4;
 struct Region {
     u64 end = 0;                 // the key
-    std::atomic<u64> lo{~0ull};  // the lowest segment start seen: as far down as the chunk is known
+    std::atomic<u64> lo{~0ull};  // the lowest segment start seen in the round under way: as far down as the chunk is known
     u32* entry = nullptr;
     u32 cap = 0;
     std::atomic<u32> count{0};
@@ -249,6 +249,7 @@ Region* containing(u64 va, std::size_t bytes) {
         Region& r = g_regions[it->second];
         if (r.lo.load(std::memory_order_relaxed) > va || va < base_of(r.end)) continue;
         const u64 seq = latest_round(r);
+        if (r.lo.load(std::memory_order_relaxed) > va) continue;  // (begun again meanwhile, further up: note)
         if (!best || seq > best_seq) {
             best = &r;
             best_seq = seq;
@@ -326,6 +327,10 @@ void note(u64 cb, u64 va, u32 op) {
     if (n && (r->entry[n - 1] >> 8) >= at) {
         n = 0;
         r->flags.fetch_and(~kOverflow, std::memory_order_relaxed);
+        // The chunk starts over where this command buffer does. An older, longer one with the same end reached further
+        // down, into memory that may be another's by now - a live one's that ends where this one starts, whose ranges
+        // this list, the newer, would claim. (Before the round counts: a lookup that sees the round sees this, asked again.)
+        if (!MUTANT(16)) r->lo.store(lo, std::memory_order_relaxed);
         new_round(*r);
     }
     if (n >= r->cap) {

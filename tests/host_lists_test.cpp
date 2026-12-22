@@ -12,7 +12,8 @@
 // buffers that do nothing outside constant RAM - with mutants, each of which
 // must be caught. And the lookups and the lists' making: command buffers
 // begun inside a freed one's place (over it, inside it, three generations,
-// the old one written again), a range only the outer one holds, an arena's
+// the old one written again, a shorter one at its end with another live below
+// that), a range only the outer one holds, an arena's
 // chunks; two lists made at once, one of them still being made when a range
 // of the other is taken; a list with no packet for a range that holds one -
 // with mutants too.
@@ -365,6 +366,22 @@ int check_lookups() {
         g3.labels({10300});
         CHECK((places(reinterpret_cast<u64>(mem + 30000), 400) == std::vector<std::uint32_t>{300}));
         CHECK((places(reinterpret_cast<u64>(mem + 5000), 16) == std::vector<std::uint32_t>{0}));  // g1's alone holds it
+    }
+    // A longer one freed, and two in its place: one up to the middle, one from there to the same end. The second's list
+    // is the longer one's, begun again: what lies below its start is the first one's, though the second is the newer.
+    {
+        std::uint32_t* mem = carve(kChunk);
+        Over longer(mem, kChunk);
+        longer.labels({10, 50000});
+        Over below(mem, 40000);
+        below.labels({100, 20000});
+        Over shorter(mem + 40000, kChunk - 40000);
+        shorter.labels({5, 300});
+        CHECK((places(below.at(20000), 16) == std::vector<std::uint32_t>{0}));
+        CHECK((places(shorter.at(300), 16) == std::vector<std::uint32_t>{0}));
+        // The longer one back in its place: all of it is its again.
+        longer.labels({8, 20100});
+        CHECK((places(longer.at(20100), 16) == std::vector<std::uint32_t>{0}));
     }
     // An arena's chunks: found by their geometry, as before (once: the arenas are few, and stay).
     static bool arena_done = false;
@@ -881,8 +898,9 @@ int main() {
                                            "a range outside the arenas taken from the first list by end (an old buffer's)",
                                            "a list with no packet for a range that holds one run as nothing",
                                            "a list's entries taken from the block's count read again (another list's)",
-                                           "the index stopped at a list still being made"};
-    constexpr int kMutants = 15;
+                                           "the index stopped at a list still being made",
+                                           "a list begun again still reaching as far down as an older buffer with its end"};
+    constexpr int kMutants = 16;
     int missed = 0;
     for (int m = 1; m <= kMutants; ++m) {
         g_host_lists_mutant = m;
