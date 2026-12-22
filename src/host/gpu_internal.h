@@ -1711,9 +1711,6 @@ struct ListNotes {
     VkFormat color_fmt[8] = {};
     VkFormat depth_fmt = VK_FORMAT_UNDEFINED, stencil_fmt = VK_FORMAT_UNDEFINED;
     bool formats_ok = false;
-    // Stage 4's S4: a tessellated draw, which in order makes every clear owed
-    // before it (its other stages sample too): spliced only where none is owed.
-    bool all_clears = false;
     // S5: vertex records copied from GX's upload heap, under 1d.1's guards
     // (gxvk::heap_snap_known): spliced only while none has tripped. With a
     // compare on, the copies' first ranges and their bytes' hashes, which the
@@ -1759,7 +1756,6 @@ struct ListNotes {
         ncolor = 0;
         depth_fmt = stencil_fmt = VK_FORMAT_UNDEFINED;
         formats_ok = false;
-        all_clears = false;
         heap = false;
         nvbytes = 0;
         nfills = 0;

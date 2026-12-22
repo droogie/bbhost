@@ -116,15 +116,6 @@ std::string mw_known_compare_report();  // BBHOST_SF_KNOWN_VERTEX=2's counts (be
 const char* list_why_name(int why);  // the draw pool's reason `why` by name (below, with them)
 
 namespace gpu {
-// Stage 4's S4 (BBHOST_GXVK_LISTS_TESS): whether the draw pool commits the
-// host tessellator's particle draws (lists_commit, tess_list_prepare) - 0
-// refuses them ('kind') as before, 1 commits them, 2 commits them and draws each
-// one that would be spliced (alone or in its segment) in order too, compared
-// with its commit as segments-compare compares every draw.
-const int g_lists_tess = [] {
-    const char* e = std::getenv("BBHOST_GXVK_LISTS_TESS");
-    return e && *e ? std::clamp(std::atoi(e), 0, 2) : 0;
-}();
 // Stage 4's S5, its first part (BBHOST_GXVK_LISTS_VERTEX): whether the draw
 // pool copies the vertex records its draws read from GX's upload heap into its
 // arena in the constant-buffer copies' ring (list_vertex_snapshot) - the bytes
@@ -149,7 +140,7 @@ struct ListsVertex {
 const ListsVertex g_lists_vertex;
 // What a draw resolved, as its digest (RunDigest) keeps it: the run commit's
 // compare mode, and the pool's (BBHOST_GXVK_LISTS=segments-compare).
-inline bool run_digest_on() { return list_resolve::commit_compare() || gxvk_lists::splice_compare() || g_lists_tess == 2 || g_lists_vertex == 2; }
+inline bool run_digest_on() { return list_resolve::commit_compare() || gxvk_lists::splice_compare() || g_lists_vertex == 2; }
 // Stage 4b.1b: a pool thread's draw in list mode, beside the command processor
 // (render.cpp lists_commit): its lookups take the caches' reader paths
 // (host/cache_rw.h, under the shared lock the commit holds), never the command
@@ -1235,23 +1226,20 @@ std::atomic<std::uint64_t> g_par_stages{0}, g_par_same_as_last{0}, g_par_seen_in
 std::atomic<bool> g_dump_patches{false};
 std::uint64_t g_frames_watched = 0, g_frames_bright = 0;  // BBHOST_DUMP_ON_BRIGHT
 std::atomic<std::uint64_t> g_tess_draws{0}, g_tess_patches{0}, g_tess_refused{0}, g_tess_vertices{0};
-// S4: the particle draws the draw pool committed (lists_commit; BBHOST_GXVK_LISTS_TESS), and their patches.
-std::atomic<std::uint64_t> g_tess_list_commits{0}, g_tess_list_patches{0};
 // BBHOST_GXVK_LISTS_TIMES: the list-mode draws' vertex records the mirrors would answer (a 'mirrors' stop), by what
 // holds the record - no GX object, a GX buffer the host keeps no copy of (dynamic, staging), a kept one whose handle fell
 // (retired by a write, ended, past its range) - each in GX's upload heap (a rename, its bytes final at the call) or not
-// (a buffer's own memory, an engine ring); [1] the tessellated draws' (S4).
+// (a buffer's own memory, an engine ring).
 enum MirrorWhy : int { kMwNoObjectHeap, kMwNoObject, kMwNoHandleHeap, kMwNoHandle, kMwFellHeap, kMwFell, kMirrorWhys };
 const char* const kMirrorWhyName[kMirrorWhys] = {"no GX object, in the upload heap", "no GX object",
                                                  "a GX buffer not kept, in the upload heap", "a GX buffer not kept",
                                                  "a kept buffer's handle fell, in the upload heap", "a kept buffer's handle fell"};
-std::atomic<std::uint64_t> g_mirror_why[2][kMirrorWhys] = {};
-thread_local bool t_list_tess = false;  // a pool thread's commit of a tessellated draw under way (lists_commit)
+std::atomic<std::uint64_t> g_mirror_why[kMirrorWhys] = {};
 void list_mirror_note(int handle_result, std::uint64_t record_va) {
     std::uint64_t lo = 0, hi = 0;
     const bool heap = gxvk::upload_heap(&lo, &hi) && record_va >= lo && record_va < hi;
     const int why = handle_result == gxvk::kFallNoObject ? kMwNoObjectHeap : handle_result == gxvk::kFallNoHandle ? kMwNoHandleHeap : kMwFellHeap;
-    g_mirror_why[t_list_tess ? 1 : 0][why + (heap ? 0 : 1)].fetch_add(1, std::memory_order_relaxed);
+    g_mirror_why[why + (heap ? 0 : 1)].fetch_add(1, std::memory_order_relaxed);
 }
 std::atomic<std::uint32_t> g_tess_max_patches{0}, g_tess_max_level{0};
 // The draws the game's own hull shader ran for (tess_draw_one), and their patches.
@@ -16916,11 +16904,10 @@ void render_report() {
                  static_cast<unsigned long long>(g_tess_ls_table.load()), slots.empty() ? " none" : slots.c_str());
     }
     host_log("render: tessellated draws %llu (%llu patches, %llu vertices; at most %u patches and %u cells a side in a draw), "
-                 "refused %llu; committed by the draw pool %llu (%llu patches)",
+                 "refused %llu",
                  static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_tess_patches.load()),
                  static_cast<unsigned long long>(g_tess_vertices.load()), g_tess_max_patches.load(), g_tess_max_level.load(),
-                 static_cast<unsigned long long>(g_tess_refused.load()), static_cast<unsigned long long>(g_tess_list_commits.load()),
-                 static_cast<unsigned long long>(g_tess_list_patches.load()));
+                 static_cast<unsigned long long>(g_tess_refused.load()));
         host_log("render: tessellated draws on the host's tessellator %llu: domain shader lifted %llu, LS lifted %llu, hull lifted %llu, "
                  "all three %llu; the game's hull as native pipelines %llu, refused %llu, through the LS pass while theirs was built %llu "
                  "(BBHOST_LIFT_TESS=%u)",
@@ -24968,7 +24955,7 @@ bool gx_hull_layout(const GpuDraw& d, const GpuDrawInputs& gi, TessDraw& t) {
 // tess_plan's checks and the fields they give, nothing counted or logged: null
 // when the draw is planned, else why not (kTessNoPoints: no whole patch, which
 // is refused without a word). `hull`: the game's own hull may be planned
-// (gx_hull_layout) - the draw pool's commits plan none (tess_list_prepare).
+// (gx_hull_layout).
 const char kTessNoPoints[] = "no control points";
 const char* tess_plan_why(const GpuDraw& d, TessDraw& t, bool hull) {
     const GpuDrawInputs* gi = tess_gx(d);
@@ -25033,9 +25020,8 @@ bool tess_plan(const GpuDraw& d, TessDraw& t) {
 // factors it writes as constants (hs_constant_factors: tess_hw_locked; all 0
 // where they are not constants) and the outer and inner factor the emulation
 // draws by (hs_constant_factor: tess_level_locked). Made by the command
-// processor's draws, each part once, under the programs' write lock; the draw
-// pool's commits read them under the readers' lock (tess_list_prepare), and a
-// part not made yet stops the commit - the draw in order makes it.
+// processor's draws, each part once (the command processor's alone: the draw
+// pool commits no tessellated draw).
 struct TessHsAnswers {
     std::array<float, 6> hw{};
     std::pair<float, float> level{};
@@ -25088,7 +25074,6 @@ std::uint32_t tess_level_locked(const TessDraw& t) {
     if (!a) {
         const std::pair<float, float> f = hs_constant_factor(gcn::decode(hs->words.data(), hs->words.size()));
         {
-            cache_rw::Write cw(cache_rw::kPrograms);  // the pool's commits read it whole (tess_list_prepare)
             a = &g_tess_hs[hs->hash];
             a->level = f;
             a->has_level = true;
@@ -25130,7 +25115,6 @@ bool tess_hw_locked(TessDraw& t) {
         const bool ok = hs_constant_factors(gcn::decode(hs->words.data(), hs->words.size()), f.data());
         if (!ok) f.fill(0.0f);
         {
-            cache_rw::Write cw(cache_rw::kPrograms);  // the pool's commits read it whole (tess_list_prepare)
             a = &g_tess_hs[hs->hash];
             a->hw = f;
             a->has_hw = true;
@@ -25906,75 +25890,6 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
     }
     return true;
 }
-
-// The tessellation diagnostics that act on a draw in order (logs, scans, skips,
-// a forced level, no tessellated draws at all): with any of them set the draw
-// pool commits none (tess_list_prepare).
-bool tess_diagnostics_on() {
-    static const bool on = [] {
-        for (const char* v : {"BBHOST_TESS_SKIP", "BBHOST_TESS_ONLY", "BBHOST_TESS_PROBE", "BBHOST_TESS_DEBUG", "BBHOST_TESS_LEVEL",
-                              "BBHOST_TESS_WATCH", "BBHOST_ZPASS_TRACE", "BBHOST_TESS_HULL_TRACE"}) {
-            const char* e = std::getenv(v);
-            if (e && *e) return true;
-        }
-        const char* t = std::getenv("BBHOST_TESS");
-        return t && t[0] == '0';
-    }();
-    return on;
-}
-
-// Stage 4's S4: the TessDraw a draw pool thread's commit draws a tessellated
-// draw with (lists_commit) - what tess_plan and tess_ls_pass_locked give its
-// draw in order, for the one kind the pool takes: a particle draw on the host's
-// tessellator whose LS is the pipeline's vertex stage (TessDraw::attrs), for
-// which the draw in order records and makes nothing before draw_impl. The hull
-// shader's factors, the programs and the fetch shader are the command
-// processor's (read under the readers' lock the commit holds); one not made yet
-// stops the commit (kRunStopProgram, local: the draw in order makes it). False,
-// with no stop, for every other kind: the game's own hull, the LS pass
-// (BBHOST_TESS_HW under 2, a device with no tessellator), factors that are not
-// constants (the emulation), a diagnostic on - the draw is the command
-// processor's.
-bool tess_list_prepare(const GpuDraw& d, TessDraw& t) {
-    t = TessDraw{};
-    const GpuDrawInputs* gi = tess_gx(d);
-    if (!gi || !d.gx_objects || tess_diagnostics_on() || tess_hw_want() < 2 || !g.has_tessellation) return false;
-    if (tess_plan_why(d, t, false)) return false;  // (the game's hull is never planned here)
-    const CachedProgram* hs = program_at(t.hs_va);
-    if (!hs) return false;  // (stopped where it is not made yet)
-    const auto it = g_tess_hs.find(hs->hash);
-    if (it == g_tess_hs.end() || !it->second.has_hw || !it->second.has_level) {
-        run_part_stop(kRunStopProgram);
-        return false;
-    }
-    t.attrs = true;
-    t.hw = tess_hw_of(t, it->second.hw);
-    if (!t.hw) return false;  // the emulated path: the LS pass
-    t.level = tess_level_of(t, it->second.level);
-    const std::uint64_t ls_va = (static_cast<std::uint64_t>(gi->ls_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(gi->ls_pgm[0]) << 8);
-    const CachedProgram* ls = program_at(ls_va);
-    if (!ls) return false;
-    if (ls->fetch_sgpr == -2) {  // a lazy field the draw in order fills
-        run_part_stop(kRunStopProgram);
-        return false;
-    }
-    if (ls->fetch_sgpr >= 0 && ls->fetch_sgpr + 1 < 16 && !fetch_program_at(d.gx_objects->fetch_va)) return false;
-    t.index_va = d.index_va;
-    t.index_type = d.index_type;
-    t.base_vertex = static_cast<std::int32_t>(gi->base_vertex);
-    t.attr_vec4s = 16;
-    t.ls_va = ls_va;
-    t.ls_fetch_va = d.gx_objects->fetch_va;
-    t.ls_rsrc1 = gi->ls_pgm[2];
-    t.ls_rsrc2 = gi->ls_pgm[3];
-    // t.ls_user stays 0: the draw in order's is SPI_SHADER_USER_DATA_LS from the
-    // register file, which no token draw's packets write (0 in every slot but
-    // those draw_impl builds from the GX records, in each of 1.7 M particle draws
-    // of a 16-place tour); draw_impl builds the LS's user data from its GX records
-    // over it.
-    return true;
-}
-
 
 // The LS's input (BBHOST_TESS_PROBE=1, once per domain shader): the V#s its
 // fetch shader loads from the vertex table (s_load_dwordx4 from a user-SGPR
@@ -26822,12 +26737,11 @@ const std::vector<RtImage*>& owed_clear_targets_locked() {
 }
 
 // A draw committed ahead, at its splice: whether an image it samples (a T#'s base inside the target) owes a clear, which
-// the draw in order makes before it; `all`: any owed clear, which a tessellated one makes. Under g.mu.
-bool samples_owed_clear_locked(const std::uint64_t* sampled, std::size_t n, bool all) {
-    if (g_view_clear_list.empty() || (!n && !all)) return false;
+// the draw in order makes before it. Under g.mu.
+bool samples_owed_clear_locked(const std::uint64_t* sampled, std::size_t n) {
+    if (g_view_clear_list.empty() || !n) return false;
     for (const RtImage* const r : owed_clear_targets_locked()) {
         if (!r || !r->view_clear || r->view_clear_load) continue;
-        if (all) return true;
         const std::uint64_t end = r->base + std::max<std::size_t>(rt_size_bytes(*r), 1);
         for (std::size_t k = 0; k < n; ++k) {
             if (sampled[k] >= r->base && sampled[k] < end) return true;
@@ -31292,10 +31206,7 @@ static bool draw_impl(const GpuDraw& d) {
     }
     if (run && run->list) {
         // Stage 4b.1b's list mode: the owed clears at its splice's place
-        // (host_gpu_splice checks the images it samples against them). A
-        // tessellated draw makes every one in order (below): its splice takes
-        // none owed (S4).
-        if (s.tess_hw || s.domain_level) run->list->all_clears = true;
+        // (host_gpu_splice checks the images it samples against them).
     } else if (!g_view_clear_list.empty() && part) {
         // A run part's draw (BBHOST_RUN_COMMIT): the owed clears read, none
         // taken or made - its attachments are the run's first draw's, which
@@ -33892,7 +33803,6 @@ struct ListCommit {
     // ready (written by the builder before the draw's state says segment).
     Segment* seg = nullptr;
     std::uint64_t seg_word = 0;
-    bool tess = false;  // S4: a tessellated draw (BBHOST_GXVK_LISTS_TESS=2 compares it)
     // BBHOST_GXVK_LISTS_TIMES: when the commit began and ended (rdtsc).
     std::atomic<std::uint64_t> t0{0}, t1{0};
 };
@@ -34268,7 +34178,6 @@ void lists_commit(std::uint64_t id) {
     c.id = id;
     c.seg = nullptr;
     c.why = -1;
-    c.tess = false;
     c.flip = hle_video_flip_count();
     // BBHOST_GXVK_LISTS_TIMES: the commit's parts, timed.
     const bool timed = gxvk_lists::times();
@@ -34320,9 +34229,7 @@ void lists_commit(std::uint64_t id) {
         hle_gx_native_unpin(id);
         pinned = false;
     }
-    // S4 (BBHOST_GXVK_LISTS_TESS): a tessellated draw goes on to its plan (tess_list_prepare, below).
-    const bool tess = g_lists_tess && in.tess && (in.stages & 0x7);
-    if (!o.geometry || !o.count || o.indirect_va || ((in.stages & 0x7) && !tess) || in.gs || (in.tess && !tess)) {
+    if (!o.geometry || !o.count || o.indirect_va || (in.stages & 0x7) || in.gs || in.tess) {
         if (timed) {
             ++t_commit_times.kind_why[in.tess ? kKwTess : in.gs ? kKwGs : o.indirect_va ? kKwIndirect : (in.stages & 0x7) ? kKwStages
                                       : !o.count ? kKwCount : kKwGeometry];
@@ -34394,23 +34301,7 @@ void lists_commit(std::uint64_t id) {
     t_list_targets = &targets;
     std::memcpy(t_list_names, c.names, sizeof(c.names));
     t_run_draw = &r;
-    // S4: a tessellated draw drawn as its draw in order draws it (tess_draw_one): its plan, its index count a vertex a
-    // control point, one instance - or refused ('kind') where the plan is not the pool's to make.
-    static thread_local TessDraw tess_draw;
-    bool ok = false, tess_refused = false;
-    if (!tess) {
-        ok = draw_impl(d);
-    } else if (tess_list_prepare(d, tess_draw)) {
-        d.index_count = tess_draw.count * tess_draw.control_points;
-        d.instance_count = 1;
-        t_tess = &tess_draw;
-        t_list_tess = true;
-        ok = draw_impl(d);
-        t_list_tess = false;
-        t_tess = nullptr;
-    } else {
-        tess_refused = r.stop < 0;
-    }
+    const bool ok = draw_impl(d);
     lap(kCpDraw);
     t_run_draw = nullptr;
     t_list_targets = nullptr;
@@ -34421,10 +34312,6 @@ void lists_commit(std::uint64_t id) {
     if (run_digest_on()) c.digest = t_run_digest;
     __builtin_ia32_sfence();  // its copies into write-combined memory leave this core first
     if (r.stop >= 0) return finish(r.stop);
-    if (tess_refused) {
-        if (timed) ++t_commit_times.kind_why[kKwTess];
-        return finish(kLwKind);
-    }
     if (c.notes.full) return finish(kLwNotes);
     if (!ok) return finish(kLwFailed);
     if (!r.started) return finish(kLwNothing);
@@ -34432,11 +34319,6 @@ void lists_commit(std::uint64_t id) {
     c.drew_gx = r.drew_gx;
     c.vs_other = r.vs_other;
     c.vs_other_why = r.vs_other_why;
-    c.tess = tess;
-    if (tess) {
-        g_tess_list_commits.fetch_add(1, std::memory_order_relaxed);
-        g_tess_list_patches.fetch_add(tess_draw.count, std::memory_order_relaxed);
-    }
     finish(-1);
 }
 }  // namespace gpu
@@ -34603,7 +34485,7 @@ bool host_gpu_splice(std::uint64_t id) {
     if (!g_pass.active || g_pass.key != c.notes.pass_key) return fall(kSwPass);
     // What it samples: no owed clear.
     const ListNotes& n = c.notes;
-    if (samples_owed_clear_locked(n.sampled, n.nsampled, n.all_clears)) return fall(kSwClear);
+    if (samples_owed_clear_locked(n.sampled, n.nsampled)) return fall(kSwClear);
     if (n.view_target && !g_managed_views.empty()) {
         for (std::uint32_t k = 0; k < n.nviews; ++k) {
             // A depth target's view in the managed layouts: its layout before the pass is set in order.
@@ -34637,8 +34519,8 @@ bool host_gpu_splice(std::uint64_t id) {
     if (n.place.any && !frame_place_ok_locked(n.place)) return fall(kSwFrame);
     if (!occlusion_draw_plain()) return fall(kSwOcclusion);
     if (g.queued + 2 >= kMaxQueued * kStageSlots) return fall(kSwOther);  // (a mid-frame submit: in order)
-    // (BBHOST_GXVK_LISTS_TESS=2: a tessellated commit too; BBHOST_GXVK_LISTS_VERTEX=2: one with copies from GX's upload heap.)
-    if (gxvk_lists::splice_compare() || (g_lists_tess == 2 && c.tess) || (g_lists_vertex == 2 && n.heap)) {  // drawn in order, and compared with this commit after (host_gpu_splice_compare)
+    // (BBHOST_GXVK_LISTS_VERTEX=2: a commit with copies from GX's upload heap too.)
+    if (gxvk_lists::splice_compare() || (g_lists_vertex == 2 && n.heap)) {  // drawn in order, and compared with this commit after (host_gpu_splice_compare)
         t_splice_would = id;
         return fall(kSwCompare);
     }
@@ -34817,12 +34699,9 @@ std::string host_gpu_lists_times_report(int part, std::uint64_t parked_ticks, st
         return out;
     }
     if (part == 4) {
-        out = "times (5): vertex records the mirrors would answer ('mirrors'), by what holds them - plain draws:";
-        for (int t = 0; t < 2; ++t) {
-            if (t) out += " | tessellated draws:";
-            for (int k = 0; k < kMirrorWhys; ++k)
-                out += " " + std::string(kMirrorWhyName[k]) + " " + std::to_string(g_mirror_why[t][k].load(std::memory_order_relaxed)) + ";";
-        }
+        out = "times (5): vertex records the mirrors would answer ('mirrors'), by what holds them:";
+        for (int k = 0; k < kMirrorWhys; ++k)
+            out += " " + std::string(kMirrorWhyName[k]) + " " + std::to_string(g_mirror_why[k].load(std::memory_order_relaxed)) + ";";
         return out;
     }
     if (part == 2) {
@@ -34878,7 +34757,7 @@ void host_gpu_splice_compare_begin(std::uint64_t id) {
     if (lc_id(w) != id || (lc_state(w) != kLcCommitted && lc_state(w) != kLcSegment)) return;
     t_compare_commit = &c.digest;
 }
-bool host_gpu_splice_compares() { return g_lists_tess == 2 || g_lists_vertex == 2; }
+bool host_gpu_splice_compares() { return g_lists_vertex == 2; }
 void host_gpu_splice_compare(std::uint64_t id) {
     t_compare_commit = nullptr;
     ListCommit* const all = g_list_commits;
@@ -34990,10 +34869,10 @@ std::string host_gpu_call_frames_report() {
     return buf;
 }
 
-// The compares' line (segments-compare, BBHOST_GXVK_LISTS_TESS=2 or BBHOST_GXVK_LISTS_VERTEX=2; empty otherwise), a line of
+// The compares' line (segments-compare or BBHOST_GXVK_LISTS_VERTEX=2; empty otherwise), a line of
 // its own: with every part of the report's line in it, that one runs past a log line's 1 KiB and its end is cut.
 std::string host_gpu_splice_compare_report() {
-    if (!(gxvk_lists::splice_compare() || g_lists_tess == 2 || g_lists_vertex == 2)) return {};
+    if (!(gxvk_lists::splice_compare() || g_lists_vertex == 2)) return {};
     char buf[256];
     std::string fields;
     for (int f = 0; f < kCmpFields; ++f) fields += std::string(f ? ", " : "") + kRunFieldName[f] + " " + std::to_string(g_sp_field_diff[f].load());
@@ -35110,8 +34989,6 @@ struct Segment {
     std::vector<VsOther> vs_other;
     std::uint64_t serial = 0;  // spliced into this recording
     std::uint32_t dyn[kSegMost][2] = {};  // each member's dynamic offsets, for its replay
-    bool all_clears = false;  // S4: a tessellated member (ListNotes::all_clears): spliced only where no clear is owed
-    bool tess = false;        // S4: a tessellated member (BBHOST_GXVK_LISTS_TESS=2 compares the segment)
     bool heap = false;        // S5: a member's vertex records copied from GX's upload heap (ListNotes::heap)
     // What the members' frame has to say to them and takes from them: one for all, their frame being one (`mixed`: two of
     // them were moved by different offsets, the settings changed between their commits, or are the camera's and the
@@ -35407,8 +35284,6 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     sg.gx_segs.clear();
     sg.pipes.clear();
     sg.vs_other.clear();
-    sg.all_clears = false;
-    sg.tess = false;
     sg.heap = false;
     sg.arena_bytes = 0;
     sg.fills.clear();
@@ -35426,8 +35301,6 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         const ListNotes& ln = c.notes;
         sg.ids[k] = r.id[m0 + k];
         sg.flip = std::min(sg.flip, c.flip);
-        sg.all_clears = sg.all_clears || ln.all_clears;
-        sg.tess = sg.tess || c.tess;
         sg.heap = sg.heap || ln.heap;
         sg.arena_bytes += ln.arena_bytes;
         for (std::uint32_t i = 0; i < ln.nfills; ++i) sg.fills.push_back(ln.fill[i]);
@@ -35668,10 +35541,10 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
             return false;
         }
     }
-    // Compared (segments-compare; BBHOST_GXVK_LISTS_TESS=2: a segment with a tessellated member; BBHOST_GXVK_LISTS_VERTEX=2: one
-    // with a member's copies from GX's upload heap): its members stay
+    // Compared (segments-compare; BBHOST_GXVK_LISTS_VERTEX=2: one with a member's copies from GX's upload heap): its
+    // members stay
     // its own, each drawn in order and compared with its commit.
-    const bool compared = gxvk_lists::segments_compare() || (g_lists_tess == 2 && sg.tess) || (g_lists_vertex == 2 && sg.heap);
+    const bool compared = gxvk_lists::segments_compare() || (g_lists_vertex == 2 && sg.heap);
     const auto fall = [&](SegFall why) {
         g_sg_fall[why].fetch_add(1, std::memory_order_relaxed);
         g_sg_fall_draws.fetch_add(sg.count, std::memory_order_relaxed);
@@ -35692,7 +35565,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     if (m.out.reached != sg.reached || std::memcmp(m.out.looked, sg.looked, sizeof(sg.looked)) != 0) return fall(kSfOtherTargets);
     if (!g_pass.active || g_pass.key != sg.pass_key) return fall(kSfPass);
     // What its members sample: no owed clear; their views as in order; their sets, homes, arenas.
-    if (samples_owed_clear_locked(sg.sampled.data(), sg.sampled.size(), sg.all_clears)) return fall(kSfClear);
+    if (samples_owed_clear_locked(sg.sampled.data(), sg.sampled.size())) return fall(kSfClear);
     if (!g_managed_views.empty()) {
         for (const Segment::View& v : sg.views) {
             if (v.target && g_managed_views.count(v.view)) return fall(kSfView);

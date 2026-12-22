@@ -388,7 +388,7 @@ void host_gpu_splice_compare(std::uint64_t id);
 // commit built its user data with, so a mask that arrived between the two changes nothing the digests compare.
 void host_gpu_splice_compare_begin(std::uint64_t id);
 // Whether the draws in order are to be compared with their commits beside
-// segments-compare's: BBHOST_GXVK_LISTS_TESS=2 compares the tessellated ones.
+// segments-compare's: BBHOST_GXVK_LISTS_VERTEX=2 compares those with copies from GX's upload heap.
 bool host_gpu_splice_compares();
 std::string host_gpu_splice_report(bool window = false);
 std::string host_gpu_splice_compare_report();  // its compares' line (empty with no compare on)

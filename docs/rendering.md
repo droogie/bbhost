@@ -1707,19 +1707,14 @@ for 3 s (the title's menus meet an uncapped game's 960 cap).
 each in turn (a check); `BBHOST_GXVK_LISTS_REST_LOG=1`: every window of the
 rule in the log.
 
-**Tessellated draws and the upload heap's vertex records
-(`BBHOST_GXVK_LISTS_TESS`, `BBHOST_GXVK_LISTS_VERTEX`, off by default while
-they are measured).** The pool refused every tessellated draw - 10% of Old
-Yharnam's draws, 7-9% at Cainhurst's courtyard and the sewer pit - and the
-command processor drew them in order. Nearly all of them are the particles on
-the host's tessellator with the LS as the pipeline's vertex stage: nothing is
-recorded or made before their draw, so `BBHOST_GXVK_LISTS_TESS=1` has the pool
-commit them as it commits a plain draw, with the hull factors and the programs
-the command processor made (one not made yet stops the commit: the draw in
-order makes it). The game's own hull draws and the LS pass stay the command
-processor's, and a tessellated draw in order makes every clear owed before
-it, so its splice falls where one is owed. Their vertex records - and 52% of
-the plain draws' the pool left to the command processor ('mirrors') - lie in
+**The upload heap's vertex records (`BBHOST_GXVK_LISTS_VERTEX`, off by
+default while it is measured).** The pool refuses every tessellated draw -
+10% of Old Yharnam's draws, 7-9% at Cainhurst's courtyard and the sewer pit -
+and the command processor draws them in order: committed too, the particles on
+the host's tessellator, with the hull factors and the programs the command
+processor made, gained nothing on an RTX 4070 (uncapped, four places: within
+1.2% either way, no gain in any), so that switch is gone. 52% of the plain draws' vertex
+records the pool left to the command processor ('mirrors') lie in
 GX's upload heap: renamed copies and ring allocations the game wrote before
 the GX call, handed out again only behind an end-of-pipe label after the
 draw's work. `BBHOST_GXVK_LISTS_VERTEX=1` has the pool copy them as it
@@ -1734,9 +1729,8 @@ a stream's elements read one copy laid out as guest memory, with the binding,
 the attribute offsets and the packing the draw in order has: the commits take
 the pipelines the draws in order build. Any other writer of the heap - a GPU
 write, a copy version, a twin, its unmap - trips stage 1d.1's guard, and a
-commit copied before a trip falls at its splice. `=2` for either draws every
-commit or segment that holds such a draw or copy in order too and compares
-it, and checks each record's bytes in the copy against the guest bytes its
+commit copied before a trip falls at its splice. `=2` draws every commit or
+segment that holds such a copy in order too and compares it, and checks each record's bytes in the copy against the guest bytes its
 draw in order reads; the splice compare leaves out where copies lie (which
 attributes share a binding at which offset, which elements arrive packed, a
 copy's or an import's buffer and offset), counts the draws that differ only
@@ -1744,10 +1738,11 @@ there apart and logs the first few. On an RTX 4070 (segments-compare, the
 pool never resting, Old Yharnam, Laurence's staircase and Central Yharnam)
 2,263,704 commits compared with 0 differences, 0 of 2,100,988 records' bytes
 different, 731,000 copies for 4.61 million records; on lavapipe 202,807 and
-0. With both on, 'kind' is left to the geometry-shader draws (0.1-1.2% of the
-draws) and 'mirrors' to the dynamic buffers' own memory (33-50 draws a flip),
-and the pool commits 76-93% of the draws at the census places (the Hunter's
-Dream 64 -> 84%, Laurence's staircase 53 -> 83%). The draws they free still
+0. With it and the tessellated commits on, 'kind' was left to the
+geometry-shader draws (0.1-1.2% of the draws) and 'mirrors' to the dynamic
+buffers' own memory (33-50 draws a flip), and the pool committed 76-93% of the
+draws at the census places (the Hunter's Dream 64 -> 84%, Laurence's
+staircase 53 -> 83%). The draws they free still
 wait: with the pool's duty rule (uncapped, alternating runs, the copies still
 made an element at a time) the frame rate stayed within -0.8% and +1.0% of the defaults and the command processor's time
 a flip within -0.07 and +0.22 ms - the freed draws arrive late at Central
