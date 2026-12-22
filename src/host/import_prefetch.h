@@ -10,7 +10,7 @@ namespace import_prefetch {
 
 // D3D11's usage and bind flags as GX keeps them in a buffer's holder (+0x39, +0x3b).
 constexpr std::uint8_t kUsageDefault = 0, kUsageImmutable = 1, kUsageDynamic = 2, kUsageStaging = 3;
-constexpr std::uint8_t kBindVertex = 0x1, kBindIndex = 0x2, kBindUnordered = 0x80;
+constexpr std::uint8_t kBindVertex = 0x1, kBindIndex = 0x2, kBindConstant = 0x4, kBindUnordered = 0x80;
 
 enum class Ask {
     kNone,     // nothing ahead: no import needed, or the first binding makes it
@@ -21,8 +21,12 @@ enum class Ask {
 
 // `shadow_on`: the buffer shadow is on (its mirrors serve meshes; without it
 // every mesh is read in place). `twins_level`: BBHOST_GX_TWINS. `meshes_on`:
-// BBHOST_IMPORT_PREFETCH_MESHES (on unless 0).
-inline Ask ask(std::uint8_t usage, std::uint8_t bind, bool shadow_on, int twins_level, bool meshes_on) {
+// BBHOST_IMPORT_PREFETCH_MESHES (on unless 0). `recorded_on`: vertex and index
+// data GX rewrites is copied as its draws record (host/vertex_recorded.h).
+// `homes_on`: GX's constant buffers are bound from homes of their own
+// (host/gxvk_homes.h).
+inline Ask ask(std::uint8_t usage, std::uint8_t bind, bool shadow_on, int twins_level, bool meshes_on, bool recorded_on = false,
+               bool homes_on = false) {
     if (usage == kUsageStaging) return Ask::kNone;
     const bool uav = (bind & kBindUnordered) != 0, dynamic = usage == kUsageDynamic;
     const bool mesh = (bind & (kBindVertex | kBindIndex)) != 0;
@@ -35,6 +39,11 @@ inline Ask ask(std::uint8_t usage, std::uint8_t bind, bool shadow_on, int twins_
         // the draws read its renamed copies.
         if ((twins_level == 1 || twins_level == 2) && usage == kUsageDefault && uav) return Ask::kNone;
         if (twins_level == 2 && dynamic) return Ask::kNone;
+        // A dynamic buffer of vertex or index data alone, its draws' bytes copied as they record and its copy-backs made
+        // by the CPU: the GPU never reads its memory. Nor a dynamic constant buffer's with the homes on: its copy-backs
+        // go into its home. One bound as anything more is read in place as before.
+        if (dynamic && recorded_on && mesh && !(bind & ~(kBindVertex | kBindIndex))) return Ask::kNone;
+        if (dynamic && homes_on && bind == kBindConstant) return Ask::kNone;
         return Ask::kInPlace;
     }
     // A default or immutable mesh with the shadow on: its mirror copies it

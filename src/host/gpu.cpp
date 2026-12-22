@@ -11386,7 +11386,9 @@ void host_gpu_import_prefetch(std::uint64_t va, std::uint64_t bytes, std::uint8_
     // reads in place. Textures never: their uploads go through staging.
     // (Not the meshes while GX on Vulkan binds GX's buffers by handle,
     // BBHOST_GXVK_BUFFERS: its own copies serve them, and nothing reads them in place.)
-    const import_prefetch::Ask ask = import_prefetch::ask(usage, bind, buffer_shadow_on(), twins_level(), g_prefetch_meshes && !gxvk::buffers_on());
+    // (Nor the dynamic buffers whose vertex and index data is copied as recorded, or whose constants have homes.)
+    const import_prefetch::Ask ask = import_prefetch::ask(usage, bind, buffer_shadow_on(), twins_level(), g_prefetch_meshes && !gxvk::buffers_on(),
+                                                          vertex_recorded_on(), gxvk_homes::bind_on());
     if (ask == import_prefetch::Ask::kNone) return;
     const bool meshes = ask == import_prefetch::Ask::kMeshes;
     // The meshes only while the shadow reads told ones in place, which is

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 
 namespace {
 
@@ -22,7 +23,7 @@ using import_prefetch::Ask;
 using namespace import_prefetch;
 
 constexpr std::uint8_t kVb = kBindVertex, kIb = kBindIndex, kUav = kBindUnordered;
-constexpr std::uint8_t kCb = 0x4, kSrv = 0x8;  // constant buffer, shader resource
+constexpr std::uint8_t kCb = kBindConstant, kSrv = 0x8;  // constant buffer, shader resource
 
 Ask ask_plain(std::uint8_t usage, std::uint8_t bind, bool shadow_on, bool meshes_on) { return ask(usage, bind, shadow_on, 0, meshes_on); }
 
@@ -87,6 +88,39 @@ void test_twins() {
     CHECK(ask(kUsageDynamic, kVb, true, 3, false) == Ask::kInPlace);
 }
 
+void test_recorded() {
+    // Vertex data copied as recorded: a dynamic buffer of vertex or index data alone is never read in place...
+    for (int shadow = 0; shadow < 2; ++shadow) {
+        for (const int level : {0, 1, 3}) {
+            for (const std::uint8_t bind : {kVb, kIb, static_cast<std::uint8_t>(kVb | kIb)}) {
+                CHECK(ask(kUsageDynamic, bind, shadow, level, true, true, false) == Ask::kNone);
+                CHECK(ask(kUsageDynamic, bind, shadow, level, true, false, true) == Ask::kInPlace);  // (the homes hold constants only)
+            }
+            // ... one bound as more is, ...
+            CHECK(ask(kUsageDynamic, kVb | kSrv, shadow, level, true, true, true) == Ask::kInPlace);
+            CHECK(ask(kUsageDynamic, kIb | kUav, shadow, level, true, true, true) == Ask::kInPlace);
+            CHECK(ask(kUsageDynamic, kVb | kCb, shadow, level, true, true, true) == Ask::kInPlace);
+            CHECK(ask(kUsageDynamic, kSrv, shadow, level, true, true, true) == Ask::kInPlace);
+            CHECK(ask(kUsageDynamic, 0, shadow, level, true, true, true) == Ask::kInPlace);
+        }
+    }
+    // ... and the meshes GX does not rewrite, and what the GPU writes, are asked as before.
+    CHECK(ask(kUsageDefault, kVb, true, 1, true, true, true) == Ask::kMeshes);
+    CHECK(ask(kUsageImmutable, kIb, false, 1, true, true, true) == Ask::kInPlace);
+    CHECK(ask(kUsageDefault, kUav, true, 0, true, true, true) == Ask::kInPlace);
+    CHECK(ask(kUsageDefault, kUav, true, 1, true, true, true) == Ask::kNone);
+}
+
+void test_homes() {
+    // A dynamic constant buffer with a home: its copy-backs go into the home.
+    CHECK(ask(kUsageDynamic, kCb, true, 1, true, false, true) == Ask::kNone);
+    CHECK(ask(kUsageDynamic, kCb, false, 0, false, false, true) == Ask::kNone);
+    CHECK(ask(kUsageDynamic, kCb, true, 1, true, true, false) == Ask::kInPlace);
+    // One bound as more has none.
+    CHECK(ask(kUsageDynamic, kCb | kSrv, true, 1, true, false, true) == Ask::kInPlace);
+    CHECK(ask(kUsageDefault, kCb, true, 1, true, false, true) == Ask::kNone);  // (as without: its uploads bring its bytes)
+}
+
 }  // namespace
 
 int main() {
@@ -94,6 +128,8 @@ int main() {
     test_meshes();
     test_staging();
     test_twins();
+    test_recorded();
+    test_homes();
     if (g_fail) {
         std::printf("import_prefetch_test: %d failure(s)\n", g_fail);
         return 1;
