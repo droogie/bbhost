@@ -2781,6 +2781,8 @@ VkImageView rt_copied_view(RtImage& rt, const std::uint32_t* w, std::uint32_t wi
         ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         if (vkCreateImage(g.device, &ici, nullptr, &nr.img.image) != VK_SUCCESS) return VK_NULL_HANDLE;
+        vk_name_image(nr.img.image, "region copy %ux%u of target 0x%llx %ux%u format %d", width, height, static_cast<unsigned long long>(rt.base), rt.width,
+                      rt.height, static_cast<int>(rt.format));
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(g.device, nr.img.image, &req);
         if (!image_memory_alloc(req, nr.img.memory, true)) {
@@ -2910,6 +2912,7 @@ VkImageView level_alias_view(std::uint64_t base, const std::uint32_t* w, VkForma
         ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         if (vkCreateImage(g.device, &ici, nullptr, &na.img.image) != VK_SUCCESS) return VK_NULL_HANDLE;
+        vk_name_image(na.img.image, "layers copy %ux%u x%u format %d", ici.extent.width, ici.extent.height, ici.arrayLayers, static_cast<int>(ici.format));
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(g.device, na.img.image, &req);
         if (!image_memory_alloc(req, na.img.memory, true)) {
@@ -3041,6 +3044,7 @@ VkImageView rt_mip_chain_view(RtImage& rt, const std::uint32_t* w, std::uint32_t
         ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         if (vkCreateImage(g.device, &ici, nullptr, &nc.img.image) != VK_SUCCESS) return VK_NULL_HANDLE;
+        vk_name_image(nc.img.image, "mips copy %ux%u levels %u format %d", ici.extent.width, ici.extent.height, ici.mipLevels, static_cast<int>(ici.format));
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(g.device, nc.img.image, &req);
         if (!image_memory_alloc(req, nc.img.memory, true)) {
@@ -3639,6 +3643,8 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
             note_surface_added(g_surfaces[base] = sf);
             return VK_NULL_HANDLE;
         }
+        vk_name_image(sf.image, "texture 0x%llx %ux%u levels %u layers %u format %d", static_cast<unsigned long long>(base), ici.extent.width, ici.extent.height,
+                      ici.mipLevels, ici.arrayLayers, static_cast<int>(image_fmt));
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(g.device, sf.image, &req);
         // A texture the GPU writes - its resource bound as a render target,
@@ -5968,6 +5974,8 @@ bool relocate_surface_locked(Surface& sf, int cls = kHeapTargets, bool own = fal
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImage img = VK_NULL_HANDLE;
     if (vkCreateImage(g.device, &ici, nullptr, &img) != VK_SUCCESS) return false;
+    vk_name_image(img, "texture 0x%llx %ux%u levels %u layers %u format %d (moved)", static_cast<unsigned long long>(sf.base), ici.extent.width, ici.extent.height,
+                  ici.mipLevels, ici.arrayLayers, static_cast<int>(ici.format));
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(g.device, img, &req);
     ImageMemory mem;

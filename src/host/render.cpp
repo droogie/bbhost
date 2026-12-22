@@ -2614,6 +2614,8 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
         if (grow || carry) destroy_rt_image(grown_from);
         return nullptr;
     }
+    vk_name_image(r.image, "%s target 0x%llx %ux%u x%u format %d", depth ? "depth" : "colour", static_cast<unsigned long long>(base), width, height,
+                  r.layers, static_cast<int>(format));
     // A depth target in layouts of its own (rt_set_layout_locked) on a driver that wants them.
     r.managed_layout = depth && g.depth_layouts;
     r.layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -14200,6 +14202,8 @@ bool rt_remake_locked(RtImage& r, bool existing_room, bool own = false) {
     ici.usage = r.usage;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(g.device, &ici, nullptr, &n.image) != VK_SUCCESS) return false;
+    vk_name_image(n.image, "%s target 0x%llx %ux%u x%u format %d (moved)", r.depth ? "depth" : "colour", static_cast<unsigned long long>(r.base), r.width,
+                  r.height, r.layers, static_cast<int>(r.format));
     bool placed = false;
     if (own) {
         VkMemoryRequirements req{};
@@ -25298,6 +25302,7 @@ bool np_image_make(NpImage& s, VkFormat format, std::uint32_t w, std::uint32_t h
     ici.usage = usage;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(g.device, &ici, nullptr, &s.image) != VK_SUCCESS) return false;
+    vk_name_image(s.image, "Native+ image %ux%u format %d", w, h, static_cast<int>(format));
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(g.device, s.image, &req);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};

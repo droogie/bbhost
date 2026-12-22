@@ -54,6 +54,7 @@
 #include <sys/stat.h>
 #include <cctype>
 #include <chrono>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1392,6 +1393,15 @@ void vk_debug_name(VkObjectType type, std::uint64_t handle, const char* name) {
     ni.objectHandle = handle;
     ni.pObjectName = name;
     g_set_object_name(g.device, &ni);
+}
+void vk_name_image(VkImage image, const char* fmt, ...) {
+    if (!g_validate || !g_set_object_name || !image) return;
+    char name[160];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(name, sizeof(name), fmt, ap);
+    va_end(ap);
+    vk_debug_name(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<std::uint64_t>(image), name);
 }
 
 // The census's lines in the exit report, the most frequent id first: its

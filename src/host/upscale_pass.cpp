@@ -90,6 +90,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <source_location>
 #include <utility>
 
 void run_forget_recorded_locked();  // render.cpp: the command buffer's cached graphics state forgotten
@@ -413,7 +414,7 @@ void drop(OwnImage& o) {
 }
 
 bool make(OwnImage& o, VkFormat format, VkImageUsageFlags usage, std::uint32_t w, std::uint32_t h,
-          VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) {
+          VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT, const std::source_location at = std::source_location::current()) {
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = format;
@@ -425,6 +426,7 @@ bool make(OwnImage& o, VkFormat format, VkImageUsageFlags usage, std::uint32_t w
     ici.usage = usage;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(g.device, &ici, nullptr, &o.image) != VK_SUCCESS) return false;
+    vk_name_image(o.image, "upscaler's image %ux%u format %d, made at line %u", w, h, static_cast<int>(format), static_cast<unsigned>(at.line()));
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(g.device, o.image, &req);
     if (!image_memory_alloc(req, o.memory, true)) {
@@ -1221,7 +1223,11 @@ bool record_taa(VkCommandBuffer cb, const RtImage& scene, VkImageView depth, VkI
                 VK_ACCESS_SHADER_WRITE_BIT);
         barrier(cb, g_depth_r32.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT,
                 VK_ACCESS_SHADER_WRITE_BIT);  // (every texel written again)
+    } else if (!g_depth_r32.initialised) {
+        // Bound and not written this frame (size.w bit 1): in the layout its descriptor names all the same.
+        barrier(cb, g_depth_r32.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
     }
+    g_depth_r32.initialised = true;
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_taa_pipeline);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_taa_layout, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cb, g_taa_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
