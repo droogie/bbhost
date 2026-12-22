@@ -373,10 +373,10 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
 // made; the thread plan then gives the run workers' cores back
 // (core/host_clock.h host_thread_drop_run_workers).
 const char* host_gpu_run_commit_never();
-// Stage 4b.1b (BBHOST_GXVK_LISTS=splice, host/gxvk_lists.h): at GX-native
-// draw token `id`, its slot taken - true when the pool's commit of its draw
-// was spliced into the stream (the draw is done), false when it is to be
-// drawn in order. splice-compare: false, and after the draw in order
+// Stage 4b.1b (the pool's commits, host/gxvk_lists.h): at GX-native draw
+// token `id`, its slot taken - true when the pool's commit of its draw was
+// spliced into the stream (the draw is done), false when it is to be drawn in
+// order. segments-compare: false, and after the draw in order
 // host_gpu_splice_compare(id) compares the commit with it. The lines.
 bool host_gpu_splice(std::uint64_t id);
 // `n` more draw tokens the pool was never given (stored while it rested), drawn in order with none of its checks
@@ -388,7 +388,7 @@ void host_gpu_splice_compare(std::uint64_t id);
 // commit built its user data with, so a mask that arrived between the two changes nothing the digests compare.
 void host_gpu_splice_compare_begin(std::uint64_t id);
 // Whether the draws in order are to be compared with their commits beside
-// splice-compare's: BBHOST_GXVK_LISTS_TESS=2 compares the tessellated ones.
+// segments-compare's: BBHOST_GXVK_LISTS_TESS=2 compares the tessellated ones.
 bool host_gpu_splice_compares();
 std::string host_gpu_splice_report(bool window = false);
 std::string host_gpu_splice_compare_report();  // its compares' line (empty with no compare on)

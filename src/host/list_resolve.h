@@ -131,8 +131,7 @@ constexpr bool duty_wanted(bool by_default, bool forking, int rest_mode) { retur
 bool duty_always();
 // Whether draws are committed off the order at all: a run's parts (the
 // commit on or compare) or stage 4b.1b's pool committing draws ahead of the
-// command processor (BBHOST_GXVK_LISTS=splice or splice-compare,
-// host/gxvk_lists.h). The part machinery (render.cpp RunDraw, run_part_stop,
+// command processor (the segments, host/gxvk_lists.h). The part machinery (render.cpp RunDraw, run_part_stop,
 // the draw contexts, the counters' sinks) reads it; the run commit's own
 // fork and join read commit_draws().
 extern std::atomic<bool> g_parts;

@@ -148,7 +148,7 @@ struct ListsVertex {
 };
 const ListsVertex g_lists_vertex;
 // What a draw resolved, as its digest (RunDigest) keeps it: the run commit's
-// compare mode, and stage 4b.1b's (BBHOST_GXVK_LISTS=splice-compare).
+// compare mode, and the pool's (BBHOST_GXVK_LISTS=segments-compare).
 inline bool run_digest_on() { return list_resolve::commit_compare() || gxvk_lists::splice_compare() || g_lists_tess == 2 || g_lists_vertex == 2; }
 // Stage 4b.1b: a pool thread's draw in list mode, beside the command processor
 // (render.cpp lists_commit): its lookups take the caches' reader paths
@@ -3180,7 +3180,6 @@ FetchById g_fetch_by_id[kById];
 std::uint64_t g_by_id_hits = 0, g_by_id_misses = 0, g_by_id_disagree = 0, g_by_id_none = 0, g_by_id_unseen = 0;  // under g.mu
 
 CachedProgram* program_for_impl(std::uint32_t id, std::uint64_t va);
-// Stage 4b.1a's compare (BBHOST_GXVK_LISTS=2): the command processor's answer noted for the pool's.
 CachedProgram* program_for(std::uint32_t id, std::uint64_t va) {
     if (list_draw()) [[unlikely]] {  // stage 4b.1b: by address, through the reader path (out of line)
         return [id, va]() __attribute__((noinline)) {
@@ -19450,7 +19449,7 @@ void run_digest_ring_cb(std::size_t slot, std::uint64_t at, std::uint64_t base, 
 }
 }  // namespace
 
-// Stage 4b.1b (BBHOST_GXVK_LISTS=splice): the constant-buffer copies of
+// Stage 4b.1b (the pool's commits, host/gxvk_lists.h): the constant-buffer copies of
 // list-mode draws (lists_commit), apart from the command processor's ones,
 // whose segments are stamped with the recording that copies into them - which
 // a commit ahead of its splice does not know. The last kBytes of the
@@ -28212,7 +28211,7 @@ static bool draw_impl(const GpuDraw& d) {
     if (!run) lock.lock();
     timer.next(kPhaseDraw);
     RecordedState& rs = part ? t_part_recorded : g_recorded;  // what the recording has bound
-    const bool digest = run_digest_on();  // BBHOST_RUN_COMMIT=compare, BBHOST_GXVK_LISTS=splice-compare: what it resolved (RunDigest)
+    const bool digest = run_digest_on();  // BBHOST_RUN_COMMIT=compare, BBHOST_GXVK_LISTS=segments-compare: what it resolved (RunDigest)
     if (digest) {
         t_run_digest = RunDigest{};
         t_ring_cb[0] = t_ring_cb[1] = RingCbNote{};
@@ -30434,7 +30433,7 @@ static bool draw_impl(const GpuDraw& d) {
                 // next the command processor takes: the frame's draws are put
                 // in that order before each key's n-th is counted, whichever
                 // worker took a run part's place first.
-                // (A list-mode draw - stage 4b.1b, BBHOST_GXVK_LISTS=splice - has
+                // (A list-mode draw - stage 4b.1b, the pool's commit - has
                 // no packet number of its own: it goes again in order.)
                 // A run part's draw goes again in order too (as 2f1995fb had
                 // it): a place taken in a part stays in the frame's list even
@@ -33796,7 +33795,7 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
 }
 
 
-// ---- Stage 4b.1b (BBHOST_GXVK_LISTS=splice): draws committed ahead, spliced ----
+// ---- Stage 4b.1b (the pool's commits, host/gxvk_lists.h): draws committed ahead, spliced ----
 //
 // (host/gxvk_lists.h.) A pool thread commits each GX-native draw a GX thread
 // stored (lists_commit) through draw_impl in its list mode: a run part's draw
@@ -34001,7 +34000,7 @@ std::atomic<std::uint64_t> g_sp_placed{0}, g_sp_placed_field[3] = {};
 // none, since the draw in order takes the commit's (host_gpu_splice_compare_begin): a check of that.
 std::atomic<std::uint64_t> g_sp_masks_moved{0};
 std::atomic<int> g_sp_diff_logs{0};
-thread_local std::uint64_t t_splice_would = 0;  // splice-compare: the token whose commit passed every check
+thread_local std::uint64_t t_splice_would = 0;  // segments-compare: the token whose commit passed every check
 // segments-compare (stage 4b.2): the would-be segment's members, compared as they are drawn in order
 // (host_gpu_splice_compare).
 constexpr std::uint32_t kSegWouldMost = 256;
@@ -34539,8 +34538,8 @@ bool segment_release_member(std::uint64_t id);  // (stage 4b.2, below)
 // The command processor at GX-native draw token `id` (gnm_exec.cpp), its slot
 // taken: true when the pool's commit of its draw was spliced into the stream -
 // the draw is done; false when it is to be drawn in order (counted by why).
-// splice-compare: always false, and host_gpu_splice_compare compares the draw
-// in order with the commit.
+// segments-compare: always false, and host_gpu_splice_compare compares the
+// draw in order with the commit.
 void host_gpu_splice_unfed(std::uint32_t n) { g_sp_why[kSwRested].fetch_add(n, std::memory_order_relaxed); }
 
 bool host_gpu_splice(std::uint64_t id) {
@@ -34867,7 +34866,7 @@ std::string host_gpu_lists_times_report(int part, std::uint64_t parked_ticks, st
     return out;
 }
 
-// splice-compare: after the draw of token `id` drawn in order (its digest in
+// segments-compare: after the draw of token `id` drawn in order (its digest in
 // t_run_digest), the pool's commit of it compared with that.
 void host_gpu_splice_compare_begin(std::uint64_t id) {
     t_compare_commit = nullptr;
@@ -34991,7 +34990,7 @@ std::string host_gpu_call_frames_report() {
     return buf;
 }
 
-// The compares' line (splice-compare, BBHOST_GXVK_LISTS_TESS=2 or BBHOST_GXVK_LISTS_VERTEX=2; empty otherwise), a line of
+// The compares' line (segments-compare, BBHOST_GXVK_LISTS_TESS=2 or BBHOST_GXVK_LISTS_VERTEX=2; empty otherwise), a line of
 // its own: with every part of the report's line in it, that one runs past a log line's 1 KiB and its end is cut.
 std::string host_gpu_splice_compare_report() {
     if (!(gxvk_lists::splice_compare() || g_lists_tess == 2 || g_lists_vertex == 2)) return {};

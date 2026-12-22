@@ -2150,7 +2150,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                         list_resolve::run_fork(following, stop, static_cast<std::uint64_t>(ns));
                     }
                 }
-                // Stage 4b.1b (BBHOST_GXVK_LISTS=splice): the pool's commit of the
+                // Stage 4b.1b (the pool's commits, host/gxvk_lists.h): the pool's commit of the
                 // draw spliced in, where it falls in the run open here.
                 const std::uint64_t token_id = b[1] | (static_cast<std::uint64_t>(b[2]) << 32);
                 if (in && !committed && fed && gxvk_lists::splice() && !list_resolve::commit_draws() && host_gpu_splice(token_id)) {
