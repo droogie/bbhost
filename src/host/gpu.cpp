@@ -17,6 +17,7 @@
 #include "host/foreign_hooks.h"
 #include "host/fp_contract.h"
 #include "host/draw_capture.h"
+#include "host/fill_pending.h"
 #include "host/gpu_catch_up.h"
 #include "host/gpu_internal.h"
 #include "host/gpu_markers.h"
@@ -15073,6 +15074,8 @@ std::atomic<std::uint64_t> g_copy_src_staged{0}, g_copy_src_staged_bytes{0};
 // Copy tokens into a texture's whole memory made by the command processor (copy_into_texture_locked).
 std::atomic<std::uint64_t> g_copy_tex_cp{0}, g_copy_tex_cp_bytes{0}, g_copy_tex_cp_prep_waits{0};
 std::atomic<std::uint64_t> g_copy_tex_cp_from_tex{0};  // of them, from a texture's memory (its surface never written by the GPU)
+// Copy tokens from a texture with a fill still owed to it, by what they did (host/fill_pending.h, owed_copy_decide).
+std::atomic<std::uint64_t> g_copy_owed[kOwedWhys] = {}, g_copy_owed_bytes{0};
 
 namespace {
 // Stage 4b.3a(i): the copy-back captures' ring (host/cb_capture.h), made at the first copy token with the captures on.
@@ -15119,6 +15122,33 @@ bool copy_into_texture_locked(std::uint64_t dst, std::uint64_t src, std::size_t 
     g_copy_tex_cp.fetch_add(1, std::memory_order_relaxed);
     g_copy_tex_cp_bytes.fetch_add(bytes, std::memory_order_relaxed);
     if (from_texture) g_copy_tex_cp_from_tex.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// A copy token from a texture GX cleared before it had an image: that clear is still owed (a pending fill,
+// render_pending_fill_for_locked - the texture made there next takes it), so the source's memory holds none of it, and a
+// copy of that memory gave the destination stale bytes - on the GPU, its upload waiting for it: a pair of 640x360
+// textures at most loading screens. Where host/fill_pending.h's owed_copy_decide says so - zeros, into a texture's whole
+// memory no target or twin holds, with no GPU write over it to land nor a read of it in place to run - the destination
+// takes the same clear instead, as a fill token would give it (its surfaces' images filled, or the fill left for the
+// image made there next), and nothing is copied. Every copy from such a source is counted by what it did.
+bool copy_of_owed_zero_fill_locked(std::uint64_t dst, std::uint64_t src, std::size_t bytes) {
+    GxResourceInfo si, di;
+    if (!gx_resource_at(src, bytes, &si) || !si.alive || si.type < 2 || si.type > 4 || si.memory != src || si.bytes < bytes) return false;
+    OwedCopyAt c;
+    if (!render_pending_fill_for_locked(src, bytes, si.gen, si.write_seq, c.rgba)) return false;
+    c.whole_texture = gx_resource_at(dst, bytes, &di) && di.alive && di.type >= 2 && di.type <= 4 && di.memory == dst && di.bytes == bytes;
+    c.target = find_render_target(dst) || rt_overlapping_locked(dst, bytes);
+    c.twin = twin_covers_locked(dst, bytes) || twin_candidate_straddles(dst, bytes);
+    c.gpu_write = gpu_writes_exact_pending_locked(dst, bytes);
+    c.gpu_read = recorded_read_pending_locked(dst, bytes);
+    int why = owed_copy_decide(c);
+    // As a fill token's clear: the destination's surfaces take it, or the image made there next does; its memory is not
+    // written (nor is a GPU write over it noted: nothing will land there).
+    if (why == kOwedClear && !render_handle_fill_locked(dst, bytes, c.rgba, 0, 0)) why = kOwedTarget;  // (a fill finds no place)
+    g_copy_owed[why].fetch_add(1, std::memory_order_relaxed);
+    if (why != kOwedClear) return false;
+    g_copy_owed_bytes.fetch_add(bytes, std::memory_order_relaxed);
     return true;
 }
 
@@ -15184,6 +15214,7 @@ bool host_gpu_copy_guest(std::uint64_t dst, std::uint64_t src, std::size_t bytes
     // write guest memory past a live twin) - the pass ends here, as the copy's
     // transfer would end it anyway.
     if (!as_image && twin_candidate_straddles(dst, bytes)) render_end_pass_locked();
+    if (!as_image && cap_at == cb_capture::kNone && copy_of_owed_zero_fill_locked(dst, src, bytes)) return true;
     if (!as_image && copy_into_texture_locked(dst, src, bytes, cap_at, cap_piece)) return true;
     const int on_surfaces = !as_image && twin_candidate_holds(dst, bytes) ? 0 : mark_surfaces_dirty_locked(dst, bytes, !as_image, "copy token");
     if (as_image) {
@@ -16864,6 +16895,16 @@ void host_gpu_report() {
                  "memory waited for first %llu",
                  static_cast<ull>(g_copy_tex_cp.load()), g_copy_tex_cp_bytes.load() / 1048576.0, static_cast<ull>(g_copy_tex_cp_from_tex.load()),
                  static_cast<ull>(g_copy_tex_cp_prep_waits.load()));
+        {
+            std::string owed;
+            for (int w = 0; w < kOwedWhys; ++w) {
+                char t[128];
+                std::snprintf(t, sizeof t, "%s%s %llu", w ? "; " : "", owed_copy_why_name(w), static_cast<ull>(g_copy_owed[w].load()));
+                owed += t;
+            }
+            host_log("gpu: copy tokens from a texture with a fill still owed to it (cleared before it had an image): %s (%.1f MiB "
+                     "cleared)", owed.c_str(), g_copy_owed_bytes.load() / 1048576.0);
+        }
         if (const std::string tw = twins_report(); !tw.empty()) host_log("%s", tw.c_str());
         // Stage 4b.3c's homes (host/gxvk_homes.h): one line each.
         for (std::string hz = homes_hoist_report(); !hz.empty();) {

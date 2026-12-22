@@ -618,7 +618,10 @@ which holds nothing of its own - often an older target's pixels: its image is
 cleared to zero, takes the colour of the fill its resource was cleared with
 before it had an image, or takes a target drawn there at its size and format
 (`BBHOST_TEX_NODATA=upload` reads the memory as before, `census` counts what
-not reading it would change). A texture known by its GX resource is not
+not reading it would change). A copy of a texture whose fill is still owed so -
+none of it in its memory - clears its destination the same way instead, where
+the fill is zeros and no target, twin or GPU work holds or reads the
+destination's memory; the exit report counts such copies by what they did. A texture known by its GX resource is not
 hashed: only GX's calls change it (`BBHOST_TEX_IDENTITY_HASH=1` hashes it, with
 the check one refresh in 64 makes that its memory has not changed otherwise).
 The textures the game loads keep the name of their entry in the texture pack
@@ -862,7 +865,7 @@ path at all:
 | Geometry-shader draws (the GPU particles) | native: one vertex stage, or on RDNA under RADV the host's geometry stage, the game's two rings as stage inputs and outputs |
 | Post-processing (YEBIS) | native resource building; the game's shaders |
 | Menus (Scaleform) | native draw building from the HAL |
-| Fills and copies without a shader | recognised and performed directly; a copy into a texture's whole memory from memory the CPU wrote or from a texture the GPU never wrote is made by the command processor in stream order, and one into the memory of a target the game draws stays on the GPU (draws read the target's image, so no upload waits for it) |
+| Fills and copies without a shader | recognised and performed directly; a copy into a texture's whole memory from memory the CPU wrote or from a texture the GPU never wrote is made by the command processor in stream order, one from a texture cleared to zero before it had an image clears its destination instead, and one into the memory of a target the game draws stays on the GPU (draws read the target's image, so no upload waits for it) |
 | Other compute dispatches | native: built at a token from the engine's objects (GX's compute stage, the particles' counters with it; YEBIS's state) or the user data its writers set (GX's own passes); the game's shaders |
 | Clears and target copies | native: tokens from GX's calls, in the view's terms; a whole copy is left unmade while its source keeps the picture |
 | Occlusion queries | native: tokens from GX's calls, measured by the renderer's own queries |
