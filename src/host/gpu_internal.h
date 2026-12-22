@@ -2829,9 +2829,9 @@ bool texture_key_dims_by_id(std::uint32_t id, std::uint8_t flags, bool depth, st
 void texture_key_dims_note(std::uint32_t id, std::uint8_t flags, std::uint32_t dim, bool arrayed);
 // BBHOST_GXVK_IMAGES as a number: 1 (the default) stage 2's handles, 0 (or census) today's path, 2 both, compared.
 int textures_images_mode();
-// The command processor recorded a frame's last command: the publications it makes from here are the next one's.
-void textures_frame_recorded();
-// The frame it is in: the frames recorded before it, as GxDrawObjects::call_frame counts them.
+// The command processor recorded a frame's last command: the publications it makes from here are those of frame `next`.
+void textures_frame_recorded(std::uint32_t next);
+// The frame it is in, by the number its draws carry (GxDrawObjects::call_frame).
 std::uint32_t textures_frame();
 // Asks for the entry texture_view_by_id will read for `id` (the table is
 // larger than the caches; a draw asks for its views' entries together).

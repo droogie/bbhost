@@ -1190,12 +1190,19 @@ into the commit's notes (`ListNotes::Place`) and the splice does it - the
 upscaler's notes of the camera and of the velocity map's scales, the
 characters' capture's viewport, whether bbhost's own reflections are due before
 the draw. The upscaler's sub-pixel offset is one of them. Each frame has its
-own, by the number of the flip call it ends in (`src/host/frame_offsets.h`):
-the command processor sets those of the next three frames where the upscaler
-runs, a commit takes the one of the frame its draw was called in, and the
-splice asks whether that is the one a draw made there would take - after a
-change of the upscaler or of the render size it may not be, and the draw is
-made in order ("another frame's offset" among the reasons). Up to v0.2.40
+own, by the frame's number (`src/host/frame_offsets.h`): the command processor
+sets those of the next six frames where the upscaler runs, a commit takes the
+one of the frame its draw was called in, and the splice asks whether that is
+the one a draw made there would take - after a change of the upscaler or of
+the render size it may not be, and the draw is made in order ("another frame's
+offset" among the reasons). The number is the game's own (`src/hle/gx_frames.h`):
+GX counts the frames it begins and those its render thread has played, and the
+flip carries the next one's to the command processor. The flips so far would
+not do: the play of a frame, with its flip, goes on while the next is recorded,
+so a frame's draws would carry the number before theirs whenever the play
+waits - whenever the command processor or the GPU is what holds the game back -
+and all of them would be made in order. The report's line "frames:" counts the
+draws whose number is not their place's. Up to v0.2.40
 there was one offset, moved on where the upscaler ran. Above a frame cap the
 pool committed a good part of a frame before that, so those draws had the
 offset of the frame before and the rest of the frame its own, and the upscaler

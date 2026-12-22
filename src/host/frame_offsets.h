@@ -30,9 +30,10 @@ struct Offset {
     friend bool operator==(const Offset&, const Offset&) = default;
 };
 
-// The frames after the one the upscaler runs in whose offsets are set there: the game is at most two frames ahead of
-// the submitting thread, so a draw recorded for any frame it has called finds its own.
-constexpr std::uint32_t kAhead = 3;
+// The frames after the one the upscaler runs in whose offsets are set there, so that a draw recorded for any frame the game
+// has called finds its own. The game records a frame while the one before waits to be handed over, for room among ten
+// submissions: about four a frame in the world - its draws are up to four frames ahead - and fewer in a small scene.
+constexpr std::uint32_t kAhead = 6;
 
 class Table {
 public:

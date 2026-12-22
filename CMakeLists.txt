@@ -1201,6 +1201,10 @@ if(UNIX)
   target_include_directories(frame_offsets_test PRIVATE src include)
   target_link_libraries(frame_offsets_test PRIVATE Threads::Threads)
   add_test(NAME frame_offsets_test COMMAND frame_offsets_test)
+  # The number of the game's frame a GX call belongs to, by GX's own counts (hle/gx_frames.h).
+  add_executable(gx_frames_test tests/gx_frames_test.cpp)
+  target_include_directories(gx_frames_test PRIVATE src include)
+  add_test(NAME gx_frames_test COMMAND gx_frames_test)
   # Where the views kept by their GX id lie: two places an id (host/id_view_table.h).
   add_executable(id_view_table_test tests/id_view_table_test.cpp)
   target_include_directories(id_view_table_test PRIVATE src include)

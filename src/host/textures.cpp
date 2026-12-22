@@ -4539,7 +4539,7 @@ constexpr std::size_t kIdViewWays = 2;
 constexpr std::size_t kIdViewSets = id_views::kPlaces / kIdViewWays;
 IdViewPub g_id_views_pub[kIdViewSets][kIdViewWays];
 std::uint64_t g_id_views_pub_made = 0;  // (the command processor's)
-std::atomic<std::uint32_t> g_cp_frame{0};  // the frames the command processor has recorded: the one it is in, as GxDrawObjects::call_frame counts them
+std::atomic<std::uint32_t> g_cp_frame{0};  // the frame the command processor is in, by the number its draws carry (GxDrawObjects::call_frame)
 std::atomic<std::uint64_t> g_id_views_alt{0};  // a pool's draws that took the view before
 // The way that holds `id`'s publication, or null.
 inline const IdViewPub* id_view_pub(std::uint32_t id) {
@@ -4886,7 +4886,7 @@ void texture_key_dims_note(std::uint32_t id, std::uint8_t flags, std::uint32_t d
 
 int textures_images_mode() { return g_images_mode; }
 
-void textures_frame_recorded() { g_cp_frame.store(g_cp_frame.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
+void textures_frame_recorded(std::uint32_t next) { g_cp_frame.store(next, std::memory_order_relaxed); }
 std::uint32_t textures_frame() { return g_cp_frame.load(std::memory_order_relaxed); }
 
 void texture_view_by_id_prefetch(std::uint32_t id) { __builtin_prefetch(&g_id_views[id_views::own_place(id)]); }

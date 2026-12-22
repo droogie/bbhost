@@ -9,6 +9,7 @@
 #include "engine/frame_rate.h"
 #include "hle/equeue.h"
 #include "hle/fs.h"
+#include "hle/gx_frames.h"
 #include "hle/hle.h"
 #include "core/imports.h"
 #include "hle/modules.h"
@@ -118,9 +119,20 @@ GUEST_ABI void hle_razor_capture(const char*) {}
 namespace {
 // The game's flips so far: the `stall:` line's flip numbers (hle_gnm_flip_calls).
 std::atomic<int> g_flip_calls{0};
+// The frames by GX's own numbers (hle/gx_frames.h), and what names a thread to them.
+gx_frames::Numbers g_frames;
+thread_local char t_frame_self = 0;
+template <class T>
+T gx_field(std::uintptr_t va) { return *reinterpret_cast<const volatile T*>(va); }
+std::uintptr_t gx_device() { return static_cast<std::uintptr_t>(gx_field<std::uint64_t>(gx_frames::kDevice)); }
 }  // namespace
 
 std::uint64_t hle_gnm_flip_calls() { return static_cast<std::uint64_t>(g_flip_calls.load(std::memory_order_relaxed)); }
+
+std::uint32_t hle_gnm_call_frame() {
+    const std::uintptr_t dev = gx_device();
+    return g_frames.at_call(&t_frame_self, dev ? gx_field<std::uint64_t>(dev + gx_frames::kRecorded) : 0);
+}
 
 void hle_gnm_detach_equeue(HostEqueue* eq) {
     std::lock_guard<std::mutex> lock(g_gnm_mu);
@@ -505,8 +517,15 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
         tl_n = ++g_tl_flips;
     }
     const std::uint64_t called_ns = host_clock_monotonic_ns();
+    // The frame after this one: the draws called from here on this thread are its, and the command processor's once it has
+    // recorded the flip.
+    const std::uintptr_t dev = gx_device();
+    const std::uint32_t next_frame =
+        g_frames.flipped(&t_frame_self, dev && gx_field<std::uint8_t>(dev + gx_frames::kQueued),
+                         dev ? gx_field<std::uint64_t>(dev + gx_frames::kRecorded) : hle_gnm_flip_calls(),
+                         dev ? gx_field<std::uint64_t>(dev + gx_frames::kPlayed) : 0);
     hle_gnm_submit_async(0, collect_submit(count, dcb, dcb_bytes),
-                         [handle, buffer, arg, tl_call, tl_n, called_ns] {
+                         [handle, buffer, arg, tl_call, tl_n, called_ns, next_frame] {
                              std::uint64_t t_rec = 0;
                              if (tl_call) {
                                  t_rec = tl_now();
@@ -515,7 +534,7 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
                              }
                              if (draw_digest_on()) draw_digest_frame();  // BBHOST_DRAW_DIGEST: the frame's draws are all made
                              pace_trace::note(pace_trace::kRecorded);
-                             host_gpu_frame_recorded();  // the frame's end in command order (plugins' shader data latched)
+                             host_gpu_frame_recorded(next_frame);  // the frame's end in command order (plugins' shader data latched)
                              // =2: the submissions the frame is in, as the flip's own wait counts them
                              if (t_rec && g_flip_tl2) tl_gpu_watch(tl_n, tl_call, t_rec, host_gpu_work_needs());
                              hle_video_finish_flip(handle, buffer, arg, true, called_ns);  // the job's commands are recorded

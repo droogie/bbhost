@@ -597,6 +597,7 @@ void report_line(bool at_exit) {
     if (splice()) {
         host_log("gxvk-lists (%s): stage 4b.1b: %s", what, host_gpu_splice_report(!at_exit).c_str());
         if (const std::string cmp = host_gpu_splice_compare_report(); !cmp.empty()) host_log("gxvk-lists (%s): stage 4b.1b: %s", what, cmp.c_str());
+        if (const std::string frames = host_gpu_call_frames_report(); !frames.empty()) host_log("gxvk-lists (%s): frames: %s", what, frames.c_str());
         if (segments()) {
             host_log("gxvk-lists (%s): stage 4b.2: %s", what, host_gpu_segment_report(false).c_str());
             host_log("gxvk-lists (%s): stage 4b.2: %s", what, host_gpu_segment_report(true).c_str());

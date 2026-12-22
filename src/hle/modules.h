@@ -98,6 +98,9 @@ void hle_gnm_tl_pad_read();
 // The game's flips (sceGnmSubmitAndFlip) so far: the next one is `stall:`'s
 // "flip #N" with this N.
 std::uint64_t hle_gnm_flip_calls();
+// The number of the game's frame a GX call made now belongs to, by GX's own count (hle/gx_frames.h): the one the command
+// processor is in where it draws it (textures_frame, host_gpu_frame_recorded's `next`).
+std::uint32_t hle_gnm_call_frame();
 // Command buffers submitted by the game and retired by the command processor,
 // summed over the queues: work submitted before `submitted` is done once
 // `retired` reaches it.

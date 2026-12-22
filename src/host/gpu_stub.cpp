@@ -25,7 +25,7 @@ void host_gpu_busy_present_done() {}
 std::string host_gpu_busy_report() { return {}; }
 void host_gpu_queue_lock_only() {}
 bool host_gpu_submit_for_flip(std::uint64_t) { return false; }
-void host_gpu_frame_recorded() {}
+void host_gpu_frame_recorded(std::uint32_t) {}
 // Edited shaders (host/shader_overrides.h) without the HLSL path: none apply.
 namespace gpu {
 std::string hlsl_file_name(const std::string& program) { return program; }

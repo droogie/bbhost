@@ -160,7 +160,7 @@ struct GxDrawObjects {
     // engine/gx_state.h ids, taken at the call while the objects were alive;
     // 0 where the registry did not know the object.
     std::uint32_t blend_id = 0, depth_stencil_id = 0, raster_id = 0;
-    std::uint32_t call_frame = 0;  // the game's frame the GX method was called in (hle_gnm_flip_calls: the frames handed over before)
+    std::uint32_t call_frame = 0;  // the number of the game's frame the GX method was called in (hle_gnm_call_frame)
     // A plugin's draw restyled into the G-buffer (kGxDrawGbuffer, API 19).
     bool gbuffer = false;
     // Stage 7 (host/mw_native.h): a middleware draw's objects - its library's
@@ -392,6 +392,7 @@ void host_gpu_splice_compare_begin(std::uint64_t id);
 bool host_gpu_splice_compares();
 std::string host_gpu_splice_report(bool window = false);
 std::string host_gpu_splice_compare_report();  // its compares' line (empty with no compare on)
+std::string host_gpu_call_frames_report();     // the draws' frame numbers against their places' (with tooling)
 // BBHOST_GXVK_LISTS_TIMES (host/gxvk_lists.h times): the command processor
 // arrives at GX-native draw token `id`, before anything takes it; the line,
 // in three parts, with the pool's time parked (rdtsc ticks) and its parks.
@@ -1019,7 +1020,9 @@ bool host_gpu_submit_for_flip(std::uint64_t need);
 // The command processor recorded a frame's commands in full (its flip's job is
 // done, before the flip is queued): what ends a frame's view of host-side
 // state - the plugins' shader data latched here is what the next frame reads.
-void host_gpu_frame_recorded();
+// `next`: that frame's number, as the draws called in it carry it
+// (GxDrawObjects::call_frame).
+void host_gpu_frame_recorded(std::uint32_t next);
 // Until the game's submissions a flip needs (host_gpu_work_needs() as it
 // arrived) have been handed to the driver's queue - not run: the presenter's
 // copy on its own queue then waits on the GPU for a value already on its way.

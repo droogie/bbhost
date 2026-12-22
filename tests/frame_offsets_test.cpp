@@ -6,9 +6,9 @@
 //  - The frames after the upscaler's are set there, one asked for a frame
 //    while nothing changes, all again when it does.
 //  - The case it was made for, by a model of the two threads: draws recorded
-//    up to two frames ahead of the submitting thread have the offset their
-//    frame's upscaler call is told, and none is left to be made in order for
-//    want of one. With one offset for all, moved on at the call, they have not
+//    up to kAhead - 1 frames ahead of the submitting thread have the offset
+//    their frame's upscaler call is told, and none is left to be made in order
+//    for want of one. With one offset for all, moved on at the call, they have not
 //    (checked too: the model shows the defect).
 //  - Beside a thread that sets them, a reader never gets one that was not
 //    set for the frame it asked for.
@@ -156,7 +156,7 @@ int differing(bool by_frame, std::uint32_t lead, std::uint32_t seed, int& unknow
 void two_threads() {
     int before = 0, unknown = 0, unused = 0;
     for (std::uint32_t seed = 1; seed <= 20; ++seed) {
-        for (std::uint32_t lead = 0; lead <= 2; ++lead) CHECK(differing(true, lead, seed, unknown) == 0);
+        for (std::uint32_t lead = 0; lead < frame_offsets::kAhead; ++lead) CHECK(differing(true, lead, seed, unknown) == 0);
         before += differing(false, 1, seed, unused);
     }
     CHECK(unknown == 0);

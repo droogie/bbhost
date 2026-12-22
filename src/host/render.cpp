@@ -27567,6 +27567,14 @@ bool upscale_jitter_on() { return upscale_jitter_sign() != 0.0f; }
 bool upscale_offset_due() {
     return upscale_jitter_on() && g_upscale.ran_flip && hle_video_flip_count() + 1 - g_upscale.ran_flip <= 8 && upscaler_method();
 }
+// With tooling: the draws at their places in the stream, `n` of them called in frame `call_frame`, and those of another
+// frame than the one the command processor is in there - none, while the numbers agree (hle/gx_frames.h).
+std::atomic<std::uint64_t> g_numbered_draws{0}, g_numbered_other{0};
+void call_frame_note(std::uint32_t call_frame, std::uint32_t n) {
+    if (!host_tooling()) return;
+    count_own(g_numbered_draws, n);
+    if (call_frame != textures_frame()) count_own(g_numbered_other, n);
+}
 // The offset of the frame the command processor is in: its draws' in order, and what the upscaler is told of it.
 frame_offsets::Offset upscale_offset_now() {
     frame_offsets::Offset o = g_upscale.last_offset;
@@ -28332,7 +28340,10 @@ static bool draw_impl(const GpuDraw& d) {
     // (A pool thread's draw is counted where the command processor splices its commit: one the pool refuses, or whose
     // splice falls back, is drawn in order and counted there - counted here too, it was counted twice.)
     // (A run part's draw likewise where its run's join keeps it: one it stopped at is drawn in order and counted there.)
-    if (!list_draw() && !run_part()) count_own(g.draw_calls);
+    if (!list_draw() && !run_part()) {
+        count_own(g.draw_calls);
+        if (d.gx_token && d.gx_objects) call_frame_note(d.gx_objects->call_frame, 1);
+    }
     // BBHOST_PASS_BREAK=<n>: end the render pass before every n-th draw, the
     // way a tessellated draw's compute pass has to. A check on whether that
     // churn is what washes a frame out.
@@ -34829,6 +34840,7 @@ bool host_gpu_splice(std::uint64_t id) {
     }
     recorder_splice_list_packet(n.packet_index, id, offsets, n.params.n);
     if (n.place.any) frame_place_note_locked(n.place);
+    call_frame_note(n.call_frame, 1);
     for (std::uint32_t k = 0; k < n.nsegs; ++k) {
         std::atomic<std::uint64_t>& ms = g_list_arena.max_serial[n.seg[k]];
         std::uint64_t cur = ms.load(std::memory_order_relaxed);
@@ -35151,6 +35163,15 @@ std::string host_gpu_splice_report(bool window) {
     return out;
 }
 
+std::string host_gpu_call_frames_report() {
+    if (!host_tooling()) return {};
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "of %llu draws at their places, %llu were called in a frame of another number",
+                  static_cast<unsigned long long>(g_numbered_draws.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_numbered_other.load(std::memory_order_relaxed)));
+    return buf;
+}
+
 // The compares' line (splice-compare, BBHOST_GXVK_LISTS_TESS=2 or BBHOST_GXVK_LISTS_VERTEX=2; empty otherwise), a line of
 // its own: with every part of the report's line in it, that one runs past a log line's 1 KiB and its end is cut.
 std::string host_gpu_splice_compare_report() {
@@ -35282,6 +35303,7 @@ struct Segment {
     // meshes' pass of the velocity map - not spliced as one).
     ListNotes::Place place;
     bool mixed = false;
+    std::uint32_t call_frame = 0;  // the members' (ListNotes::call_frame)
     void place_add(const ListNotes::Place& p) {
         if (p.offset) {
             mixed = mixed || (place.offset && (place.dx != p.dx || place.dy != p.dy));
@@ -35626,6 +35648,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     std::memcpy(sg.looked, head.looked, sizeof(sg.looked));
     sg.reached = head.reached;
     sg.pass_key = head.notes.pass_key;
+    sg.call_frame = head.notes.call_frame;
     sg.flip = head.flip;
     for (std::uint32_t k = 0; k < n; ++k) {
         const ListCommit& c = all[r.id[m0 + k] & (kListCommits - 1)];
@@ -36019,6 +36042,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
                     static_cast<std::uint64_t>(sg.pr_n) * kParamsStride);
     // What the members' joins add where the draws share it.
     if (sg.place.any) frame_place_note_locked(sg.place);
+    call_frame_note(sg.call_frame, sg.count);
     if (g_lazy_barriers) {
         for (const std::uint64_t b : sg.sampled) g_hazards.sampled.insert(b);
     }
