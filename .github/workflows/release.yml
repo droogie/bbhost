@@ -110,7 +110,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: build/win-deps/prefix
-          key: win-deps-${{ hashFiles('tools/win_deps.sh') }}
+          key: win-deps-${{ hashFiles('tools/win_deps.sh', 'tools/fetch_clang.sh') }}
       - name: build and package
         env:
           RELEASE_SIGNING_KEY: ${{ github.event_name != 'pull_request' && secrets.RELEASE_SIGNING_KEY || '' }}

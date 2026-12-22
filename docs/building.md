@@ -96,7 +96,12 @@ The release's builds are built with the repository's profiles:
 workflow), `pgo/bbhost-linux.proftext` for Linux and the Steam Deck kit
 (`CI_PGO=1 tools/ci_build.sh`). Each is recorded with the Clang that builds its
 release, since a profile names a function's branches by the shape that Clang
-gave it: MSYS2's or Arch's for Windows, Ubuntu 24.04's Clang 18 for Linux.
+gave it: Clang 22.1.6 for Windows, Ubuntu 24.04's Clang 18 for Linux. Where
+another Clang is installed - the release workflow's Arch Linux container has
+the newest - `tools/ci_windows.sh` takes the profile's from Arch's archive
+(`tools/fetch_clang.sh`, which pins it): the newest, 23.1.7, could not use the
+profile of about twice as many functions. A profile recorded with another
+Clang goes in together with that version there.
 They are LLVM's text form, which any later `llvm-profdata` reads, with the source tree
 it was recorded in written `@SRC@` - a file-local function's name carries its
 source's absolute path (about 40% of them), so a profile used from another
