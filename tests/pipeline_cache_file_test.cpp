@@ -64,8 +64,12 @@ int main() {
     check(!worth_writing(3 * kMib, 0), "the first 3 MiB wait");
     check(worth_writing(4 * kMib, 0), "the first 4 MiB are written");
     // The driver dropped the file's 211 MiB (another process's, a driver's that says nothing): what it has built since is written.
-    check(worth_writing(104 * kMib, 211 * kMib), "a cache smaller than the file is all new");
+    check(worth_writing(104 * kMib, 211 * kMib), "a cache under half the file is all new");
     check(!worth_writing(2 * kMib, 211 * kMib), "2 MiB in place of the file's wait, as the first 2 MiB would");
+    // AMD's Windows driver took the file and gave back 9 KiB less (41,797 KiB read, 41,788 at the save): not written again.
+    check(!worth_writing(41788 * 1024, 41797 * 1024), "a little smaller than the file is the file taken: not written");
+    check(!worth_writing(150 * kMib, 211 * kMib), "smaller, but over half the file: the file taken, not written");
+    check(worth_writing(105 * kMib, 211 * kMib), "under half the file is written");
 
     if (g_failed) {
         std::printf("%d checks failed\n", g_failed);

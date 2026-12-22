@@ -32,9 +32,10 @@ inline bool is_ours(const char* data, std::size_t size, const Id& ours) {
 }
 
 // Whether a save while the game runs writes the file: only for 4 MiB or 2% more than it holds, as it is written whole. A cache
-// smaller than the file holds none of it (the driver did not take it): what is there is all new.
+// under half the file holds none of it (the driver did not take it): what is there is all new. One a little smaller is the
+// file taken (AMD's Windows driver can give back a few KiB less than it read: 41,797 KiB in, 41,788 out).
 inline bool worth_writing(std::size_t size, std::size_t saved) {
-    if (size < saved) saved = 0;
+    if (size < saved / 2) saved = 0;
     return size >= saved + std::max<std::size_t>(std::size_t{4} << 20, saved / 50);
 }
 
