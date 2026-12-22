@@ -2,6 +2,7 @@
 and written back byte for byte, merge keeping the newest of a key, and a list
 naming its programs instead of holding them."""
 
+import re
 import struct
 import sys
 import tempfile
@@ -153,6 +154,31 @@ class PipelineListTest(unittest.TestCase):
                          (None, (3, pl.fnv1a(es)), None, (2, pl.fnv1a(copy))))
         out, left, _plain, _patched = pl.make_list([pl.Recipe().parse(body)], progs)
         self.assertEqual((len(out), sum(left.values())), (0, 1))  # a copy shader no container holds
+
+    def test_flags_are_bbhosts(self):
+        """Each flag of a record is a bit of its own, and the tool's are
+        bbhost's (src/host/recipe_flags.h)."""
+        src = (ROOT / "src" / "host" / "recipe_flags.h").read_text()
+        flags = {n: 1 << int(bit) for n, bit in re.findall(r"constexpr std::uint32_t (k\w+) = 1u << (\d+);", src)}
+        self.assertEqual(len(flags), src.count("constexpr"))
+        self.assertEqual(len(set(flags.values())), len(flags))
+        tool = {"kVertexInput": pl.HAS_VERTEX_INPUT, "kRelink": pl.RELINK, "kVsNamed": pl.VS_REF, "kPsNamed": pl.PS_REF, "kLsNamed": pl.LS_REF,
+                "kHsNamed": pl.HS_REF, "kStorageLean": pl.STORAGE_LEAN, "kCompute": pl.COMPUTE_RECORD}
+        self.assertEqual({n: flags[n] for n in tool}, tool)
+
+    def test_storage_lean_record(self):
+        """A storage lean variant's record holds its words in a manifest and
+        names them in a list, its flag beside theirs in both."""
+        vs, ps = struct.pack("<3I", 1, 2, 3), struct.pack("<2I", 7, 8)
+        rc = recipe(12, 1, vs, ps)
+        rc.flags |= pl.STORAGE_LEAN
+        rc = pl.Recipe().parse(rc.body())
+        self.assertEqual((rc.vs, rc.ps, rc.vs_ref), (vs, ps, None))
+        out, left, _plain, _patched = pl.make_list([rc, recipe(13, 1, vs, ps)], {"0000aaaa": vs, "0000bbbb": ps})
+        self.assertEqual((len(out), sum(left.values())), (2, 0))
+        listed = [pl.Recipe().parse(o.body()) for o in out]
+        self.assertEqual([(r.vs, bool(r.flags & pl.VS_REF), bool(r.flags & pl.STORAGE_LEAN)) for r in listed],
+                         [(None, True, True), (None, True, False)])
 
     def test_versions_agree(self):
         """The record format pipeline_list.py writes is the one bbhost writes

@@ -28,6 +28,7 @@
 #include "host/settings.h"
 #include "host/upscaler.h"
 #include "host/pixel_cutaway.h"
+#include "host/recipe_flags.h"
 #include "host/vertex_cutaway.h"
 #include "host/vertex_snap.h"
 #include "host/gs_emit_gate.h"
@@ -6476,6 +6477,7 @@ struct PipelineManifest {
     std::deque<GfxPipeline> pipelines;                      // under mu: the built ones' objects
     std::atomic<std::uint64_t> loaded{0}, queued{0}, done{0}, failed{0}, relinked{0}, build_us{0}, recorded{0};
     std::atomic<std::uint64_t> taken{0}, not_ready{0}, layout_differs{0}, unrecordable{0}, dropped{0};
+    std::atomic<std::uint64_t> taken_listed{0};  // the shipped list's pipelines draws took
     std::atomic<std::uint64_t> wait_us{0};
     std::atomic<std::uint64_t> compute_loaded{0}, compute_built{0}, compute_failed{0}, compute_recorded{0};
     std::atomic<std::uint32_t> next_order{0};
@@ -6889,6 +6891,7 @@ bool take_prebuilt(GfxPipeline& pl, std::uint64_t key) {
             recipe->order = g_pmanifest.next_order.fetch_add(1, std::memory_order_relaxed);
             ++recipe->uses;
             g_pmanifest.dirty = true;
+            if (recipe->listed) g_pmanifest.taken_listed.fetch_add(1, std::memory_order_relaxed);
         }
     }
     g_pmanifest.taken.fetch_add(1, std::memory_order_relaxed);
@@ -12226,8 +12229,6 @@ namespace recipe_file {
 constexpr std::uint32_t kMagic = 0x4d504242;  // "BBPM"
 constexpr std::uint32_t kVersion = 6;  // 2: tessellated pipelines; 3: the host tessellator's LS passes; 4: compute records; 5: geometry-shader
                                        // pipelines (flag 4096: their ES and copy shader); 6: a plugin's look (flag 8192); 2-5 read as well
-// A record's flags: a compute record (ComputeRecipe) rather than a pipeline's.
-constexpr std::uint32_t kComputeRecord = 1u << 30;
 using manifest_file::Reader;
 using manifest_file::Writer;
 // What made the file: the translator and the device, for the report (the
@@ -12315,8 +12316,10 @@ void modes(Reader& r, std::vector<bool>& v) {
 void write(Writer& out, const PipelineRecipe& rc) {
     Writer w;
     const DrawState& s = rc.s;
-    w.u32((rc.cb_no_fallback ? 1u : 0u) | (rc.layout_only ? 2u : 0u) | (rc.has_vertex_input ? 4u : 0u) | (rc.relink ? 8u : 0u) |
-          (s.gx_blend ? 16u : 0u) | (s.gx_depth ? 32u : 0u) | (s.gx_raster ? 64u : 0u) | (s.rect ? 128u : 0u) | (rc.cb_storage ? 256u : 0u));
+    using namespace recipe_flags;
+    w.u32((rc.cb_no_fallback ? kNoFallback : 0u) | (rc.layout_only ? kLayoutOnly : 0u) | (rc.has_vertex_input ? kVertexInput : 0u) |
+          (rc.relink ? kRelink : 0u) | (s.gx_blend ? kGxBlend : 0u) | (s.gx_depth ? kGxDepth : 0u) | (s.gx_raster ? kGxRaster : 0u) |
+          (s.rect ? kRect : 0u) | (rc.cb_storage ? kStorageLean : 0u));
     pod(w, rc.key);
     w.u32(rc.uses);
     w.u32(rc.last_run);
@@ -12370,7 +12373,7 @@ void write(Writer& out, const PipelineRecipe& rc) {
     pod(w, rc.spec_stride);
     pod(w, rc.spec_w3_mask);
     // Tessellation: the draw state for it, then the programs (a list names the
-    // LS and the hull as it names the others: flags 1024 and 2048).
+    // LS and the hull as it names the others: kLsNamed, kHsNamed).
     w.u32((s.tess_hw ? 1u : 0u) | (s.tess_attrs ? 2u : 0u) | (s.tess_hull ? 4u : 0u) | (s.tess_quads ? 8u : 0u) | (s.tess_cw ? 16u : 0u) |
           (s.tess_native ? 32u : 0u) | (rc.has_ls ? 64u : 0u) | (rc.has_hs ? 128u : 0u) | (rc.has_ls_fetch ? 256u : 0u) |
           (!rc.ls_passes.empty() ? 1024u : 0u) | (rc.has_gs ? 4096u : 0u) | (look_twin(s.snap_cells) || s.pixel_cut_on ? 8192u : 0u));
@@ -12472,13 +12475,14 @@ bool read(Reader& in, PipelineRecipe& rc) {
     Reader r{in.p, in.p + n};
     in.p += n;
     DrawState& s = rc.s;
+    using namespace recipe_flags;
     const std::uint32_t f = r.u32();
-    rc.cb_no_fallback = f & 1;
-    rc.layout_only = f & 2;
-    rc.has_vertex_input = f & 4;
-    rc.relink = f & 8;
-    s.rect = f & 128;
-    rc.cb_storage = f & 256;
+    rc.cb_no_fallback = f & kNoFallback;
+    rc.layout_only = f & kLayoutOnly;
+    rc.has_vertex_input = f & kVertexInput;
+    rc.relink = f & kRelink;
+    s.rect = f & kRect;
+    rc.cb_storage = f & kStorageLean;
     pod(r, rc.key);
     rc.uses = r.u32();
     rc.last_run = r.u32();
@@ -12500,13 +12504,13 @@ bool read(Reader& in, PipelineRecipe& rc) {
     pod(r, rc.depth);
     pod(r, rc.raster);
     // Only whether they are set is read (recipe_draw_state aims them at the copies).
-    s.gx_blend = (f & 16) ? &rc.blend : nullptr;
-    s.gx_depth = (f & 32) ? &rc.depth : nullptr;
-    s.gx_raster = (f & 64) ? &rc.raster : nullptr;
+    s.gx_blend = (f & kGxBlend) ? &rc.blend : nullptr;
+    s.gx_depth = (f & kGxDepth) ? &rc.depth : nullptr;
+    s.gx_raster = (f & kGxRaster) ? &rc.raster : nullptr;
     // A list (tools/pipeline_list.py) gives a program by its name, word count
     // and hash instead of its words: the words come from the game's own files
     // (its bundles, or the eboot for the eboot's own), and must hash the same.
-    const bool vs_ref = f & 256, ps_ref = f & 512;
+    const bool vs_ref = f & kVsNamed, ps_ref = f & kPsNamed;
     std::uint32_t vs_count = 0, ps_count = 0;
     std::uint64_t vs_hash = 0, ps_hash = 0;
     if (vs_ref) {
@@ -12583,7 +12587,7 @@ bool read(Reader& in, PipelineRecipe& rc) {
     pod(r, s.tess_inner);
     pod(r, s.tess_constants);
     pod(r, s.tess_cb);
-    const bool ls_ref = f & 1024, hs_ref = f & 2048;
+    const bool ls_ref = f & kLsNamed, hs_ref = f & kHsNamed;
     for (CachedProgram* cp : {rc.has_ls ? &rc.ls : nullptr, rc.has_hs ? &rc.hs : nullptr}) {
         if (!cp) continue;
         const bool ref = cp == &rc.ls ? ls_ref : hs_ref;
@@ -12676,13 +12680,13 @@ bool read(Reader& in, PipelineRecipe& rc) {
     if (!rc.has_ls_fetch) s.ls_fetch_va = 0;
     return r.ok && r.p == r.end && !rc.vs_words.empty() && rc.key != 0;
 }
-// A compute record: the flags (kComputeRecord; 256 when a list names the
+// A compute record: the flags (kCompute; kVsNamed when a list names the
 // program), key and use as a pipeline's record has them, the program, the
 // resource registers, the thread counts and the images and samplers its key
 // was made from.
 void write(Writer& out, const ComputeRecipe& c) {
     Writer w;
-    w.u32(kComputeRecord);
+    w.u32(recipe_flags::kCompute);
     pod(w, c.key);
     w.u32(c.uses);
     w.u32(c.last_run);
@@ -12701,14 +12705,15 @@ bool read(Reader& in, ComputeRecipe& c) {
     Reader r{in.p, in.p + n};
     in.p += n;
     const std::uint32_t f = r.u32();
-    if (!(f & kComputeRecord)) return false;
+    if (!(f & recipe_flags::kCompute)) return false;
     pod(r, c.key);
     c.uses = r.u32();
     c.last_run = r.u32();
     c.order = r.u32();
     std::uint32_t count = 0;
     std::uint64_t hash = 0;
-    if (f & 256) {
+    const bool named = f & recipe_flags::kVsNamed;
+    if (named) {
         count = r.u32();
         pod(r, hash);
     } else {
@@ -12718,7 +12723,7 @@ bool read(Reader& in, ComputeRecipe& c) {
     for (std::uint32_t* v : {&c.rsrc1, &c.rsrc2, &c.threads[0], &c.threads[1], &c.threads[2]}) *v = r.u32();
     dims(r, c.dims);
     modes(r, c.modes);
-    if ((f & 256) && !program_from_game(c.name, count, hash, c.words)) return false;
+    if (named && !program_from_game(c.name, count, hash, c.words)) return false;
     return r.ok && !c.words.empty();
 }
 // Whether the record at the reader is a compute record (its flags, past its length).
@@ -12726,7 +12731,7 @@ bool next_is_compute(const Reader& r) {
     std::uint32_t f = 0;
     if (r.end - r.p < 8) return false;
     std::memcpy(&f, r.p + 4, 4);
-    return (f & kComputeRecord) != 0;
+    return (f & recipe_flags::kCompute) != 0;
 }
 }  // namespace recipe_file
 
@@ -12743,13 +12748,15 @@ void precompile_report() {
             kept = g_pmanifest.by_key.size();
         }
         host_log("render: pipeline manifest: %llu pipelines from earlier runs, %llu built at start (%.1f s of worker time, %llu relinked), "
-                 "%llu failed and dropped; pipeline builds that took one %llu (one recorded but not built yet %llu, another layout %llu); "
+                 "%llu failed and dropped; pipeline builds that took one %llu (%llu of the shipped list's; one recorded but not built yet %llu, "
+                 "another layout %llu); "
                  "%llu recorded in this run, %zu kept, %llu left out for the size limit; compute pipelines: %llu from records built at the start "
                  "(%llu not: failed, or built first by another), %llu recorded in this run; %s",
                  static_cast<unsigned long long>(g_pmanifest.loaded.load()), static_cast<unsigned long long>(g_pmanifest.done.load()),
                  g_pmanifest.build_us.load() / 1e6, static_cast<unsigned long long>(g_pmanifest.relinked.load()),
                  static_cast<unsigned long long>(g_pmanifest.failed.load()), static_cast<unsigned long long>(g_pmanifest.taken.load()),
-                 static_cast<unsigned long long>(g_pmanifest.not_ready.load()), static_cast<unsigned long long>(g_pmanifest.layout_differs.load()),
+                 static_cast<unsigned long long>(g_pmanifest.taken_listed.load()), static_cast<unsigned long long>(g_pmanifest.not_ready.load()),
+                 static_cast<unsigned long long>(g_pmanifest.layout_differs.load()),
                  static_cast<unsigned long long>(g_pmanifest.recorded.load()), kept,
                  static_cast<unsigned long long>(g_pmanifest.dropped.load()), static_cast<unsigned long long>(g_pmanifest.compute_built.load()),
                  static_cast<unsigned long long>(g_pmanifest.compute_failed.load()),

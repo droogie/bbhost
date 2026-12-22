@@ -52,8 +52,11 @@ VERSION = 6  # 2: tessellated pipelines (their LS and hull programs, the LS's fe
 #             4: compute records (ComputeRecipe); 5: geometry-shader pipelines (their ES and copy shader);
 #             6: a plugin's look (the PS1's snap, the Isometric's cutaway: flag 8192)
 READS = (2, 3, 4, 5, 6)
-COMPUTE_RECORD = 1 << 30  # a record's flags: a compute record
+# A record's flags (src/host/recipe_flags.h): a compute record, the programs a list names, and a storage lean variant
+# (its constant buffers all storage buffers), which keeps its flag in a list.
+COMPUTE_RECORD = 1 << 30
 VS_REF, PS_REF, LS_REF, HS_REF = 256, 512, 1024, 2048
+STORAGE_LEAN = 1 << 12
 TESS_HAS_LS, TESS_HAS_HS, TESS_HAS_FETCH, TESS_LS_PASSES, TESS_GS, TESS_LOOK = 64, 128, 256, 1024, 4096, 8192
 LOOK_CELLS, LOOK_PIXEL_CUT = 6 * 4, 16 * 4  # render.cpp DrawState::snap_cells, host/pixel_cutaway.h PixelCut
 GS_ES_REF, GS_COPY_REF = 1, 2  # a geometry-shader section's own flags
