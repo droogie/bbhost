@@ -519,7 +519,8 @@ bool g_lod_bias_env = false;     // BBHOST_LOD_BIAS set: the setting does not mo
 // immediate (`mov byte [rbx+0x78b4], 1` at 0x2695ce6) and the live manager's
 // byte, once when the setting changes - the debug menu's "Enable VeloMap
 // Dilation" is the same byte and keeps it in between. The velocity map itself
-// is still drawn: leaving it out whites out the frame.
+// is still drawn; Performance mode leaves it out too, by the renderer's own
+// flag (patch_manifest.cpp's motion-blur site).
 constexpr std::uint64_t kVelocityCtor = 0x2695ce6;
 const std::uint8_t kVelocityCtorBytes[] = {0xc6, 0x83, 0xb4, 0x78, 0x00, 0x00, 0x01};
 constexpr std::size_t kVelocitySwitch = 0x78b4;
