@@ -5303,7 +5303,6 @@ bool init_locked() {
                               : hm == gxvk_homes::Mode::kAuto    ? nullptr
                               : hm == gxvk_homes::Mode::kOff     ? "the constant buffers' homes are off (BBHOST_GXVK_HOMES=0)"
                               : hm == gxvk_homes::Mode::kCompare ? "the constant buffers' homes are compared, not bound (BBHOST_GXVK_HOMES=compare)"
-                              : hm == gxvk_homes::Mode::kTwins   ? "the constant buffers' homes are twins (BBHOST_GXVK_HOMES=twins)"
                               : g.integrated                     ? "the homes are off on an integrated GPU"
                               : g.tight                          ? "the homes are off with tight memory (BBHOST_GXVK_HOMES_SMALL=1 lets them in)"
                                                                  : "the homes are off with small video memory, under 5,000 MiB free (BBHOST_GXVK_HOMES_SMALL=0)";
@@ -13563,11 +13562,7 @@ void twins_decide(bool discrete) {
     const char* cap_w = std::getenv("BBHOST_CAPTURE_DRAW");
     const bool capture = (cap_d && cap_d[0]) || (cap_w && cap_w[0]);
     const bool on = !capture && (p && p[0] == '1' ? true : discrete);
-    // Stage 4b.3a(i) (BBHOST_GXVK_HOMES=1, host/cb_capture.h): the copy-backs' homes device-local too - level 2 - on a
-    // discrete GPU, unless BBHOST_GX_TWINS says otherwise.
-    const bool homes = on && discrete && gxvk_homes::env_mode() == gxvk_homes::Mode::kTwins;
-    if (!g_twins.compare_exchange_strong(undecided, homes ? 2 : on ? (g_counter_twins ? 1 : 3) : 0)) return;  // set already (BBHOST_GX_TWINS, or =0)
-    if (homes) host_log("gpu: GX buffers the GPU writes, and the copy-backs' homes, as device-local twins (BBHOST_GX_TWINS=2: BBHOST_GXVK_HOMES=twins)");
+    if (!g_twins.compare_exchange_strong(undecided, on ? (g_counter_twins ? 1 : 3) : 0)) return;  // set already (BBHOST_GX_TWINS, or =0)
     host_log("gpu: the GX buffers shaders write (the GPU particles' records, their counters and the arguments counted into) %s (BBHOST_PARTICLE_TWINS%s)",
              !on               ? "in guest memory"
              : g_counter_twins ? "in video memory, from each one's first GPU use"

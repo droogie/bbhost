@@ -2098,8 +2098,7 @@ memory), off with `BBHOST_GXVK_HOMES_SMALL=0`; from 5,000 MiB free (a 6 GB card)
 pool's budget is the same 128 MiB. `BBHOST_GXVK_HOMES=compare` keeps today's path bound, keeps
 the homes beside it with a CPU mirror of each, and checks each binding of a
 home against its mirror (and each capture against the bytes today's copy
-takes at the token); `=twins` keeps the homes as device-local twins
-(`BBHOST_GX_TWINS=2`), as measured before. With
+takes at the token). With
 `BBHOST_GXVK_COPYBACK_CHECK=1` each dynamic constant buffer's
 UpdateSubresource notes a hash of the bytes the rename gets, and each capture
 is compared with it and its source's block classed: the update's own block, a

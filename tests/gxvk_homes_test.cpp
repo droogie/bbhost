@@ -1225,9 +1225,8 @@ int main() {
                   !homes_bound(Mode::kHandle, kDefaultOffTight, false, true, false) &&
                   !homes_bound(Mode::kHandle, kDefaultOffSmall, false, false, true),
               "BBHOST_GXVK_HOMES=1 binds none on an integrated GPU, with tight memory or small video memory refused", 0, 1);
-        check(!homes_bound(Mode::kOff, 0, false, false, false) && !homes_bound(Mode::kCompare, 0, false, false, false) &&
-                  !homes_bound(Mode::kTwins, 0, false, false, false),
-              "BBHOST_GXVK_HOMES=0, compare and twins bind none", 0, 2);
+        check(!homes_bound(Mode::kOff, 0, false, false, false) && !homes_bound(Mode::kCompare, 0, false, false, false),
+              "BBHOST_GXVK_HOMES=0 and compare bind none", 0, 2);
         // Windows' run commit (on by its default alone) gives way wherever the homes are bound - the default's rule or
         // BBHOST_GXVK_HOMES=1 at 60 fps alike - and is kept where they are not, or where BBHOST_RUN_COMMIT is set.
         check(run_commit_gives_way(homes_bound(Mode::kAuto, 0, false, false, false), true) &&
@@ -1246,9 +1245,8 @@ int main() {
         check(!run_commit_gives_way(homes_bound(Mode::kHandle, kDefaultOffIntegrated, true, false, false), true),
               "BBHOST_GXVK_HOMES=1 on an integrated GPU keeps the run commit", 0, 3);
         check(!run_commit_gives_way(homes_bound(Mode::kOff, 0, false, false, false), true) &&
-                  !run_commit_gives_way(homes_bound(Mode::kCompare, 0, false, false, false), true) &&
-                  !run_commit_gives_way(homes_bound(Mode::kTwins, 0, false, false, false), true),
-              "BBHOST_GXVK_HOMES=0, compare and twins keep the run commit", 0, 2);
+                  !run_commit_gives_way(homes_bound(Mode::kCompare, 0, false, false, false), true),
+              "BBHOST_GXVK_HOMES=0 and compare keep the run commit", 0, 2);
         // Where Windows' default keeps the run commit (the homes not bound), its duty decides when it forks
         // (host/list_resolve.h duty_wanted: on by the platform's default alone, still forking, BBHOST_RUN_COMMIT_REST not 0);
         // where it gave way, with BBHOST_RUN_COMMIT set (or Linux's default) and with BBHOST_RUN_COMMIT_REST=0 there is none.

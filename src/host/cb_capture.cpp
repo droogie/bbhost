@@ -22,12 +22,11 @@
 
 namespace cb_capture {
 
-// (1 and twins capture and put the captures in place; compare captures beside today's path: host/gxvk_homes.h.)
+// (1 captures and puts the captures in place; compare captures beside today's path: host/gxvk_homes.h.)
 std::atomic<Mode> g_mode = [] {
     const char* e = std::getenv("BBHOST_GXVK_HOMES");
     if (!e || !*e) return Mode::kOff;
     if (std::strcmp(e, "compare") == 0) return Mode::kCompare;
-    if (std::strcmp(e, "twins") == 0) return Mode::kOn;
     return e[0] == '1' ? Mode::kOn : Mode::kOff;
 }();
 std::atomic<bool> g_by_default{false};
@@ -387,7 +386,6 @@ Mode env_mode() {
         const char* e = std::getenv("BBHOST_GXVK_HOMES");
         if (!e || !*e) return Mode::kAuto;  // the default (host/gxvk_homes.h default_off)
         if (std::strcmp(e, "compare") == 0) return Mode::kCompare;
-        if (std::strcmp(e, "twins") == 0) return Mode::kTwins;
         return e[0] == '1' ? Mode::kHandle : Mode::kOff;
     }();
     return m;

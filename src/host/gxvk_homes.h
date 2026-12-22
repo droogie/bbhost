@@ -59,7 +59,8 @@
 // keeps them - made, filled, written by the copy-backs on the GPU, with a CPU
 // mirror of what each holds - and each binding today's path makes of a home is
 // checked against its mirror, a sample of homes read back from the GPU after
-// their copies; twins: stage 4b.3a(i) as it was (the homes as level-2 twins).
+// their copies. (twins, stage 4b.3a(i)'s homes as level-2 twins, is gone; the
+// level-2 twins themselves are BBHOST_GX_TWINS=2's.)
 // Off on an integrated GPU (its video memory is the system's; one with room is
 // no exception: a Radeon 8060S with a 32 GiB carve-out, the homes and the
 // segments let on, ran Central Yharnam uncapped at 112.3 / 111.3 / 120.2 fps
@@ -118,7 +119,7 @@
 
 namespace gxvk_homes {
 
-enum class Mode : int { kOff = 0, kHandle = 1, kCompare = 2, kTwins = 3, kAuto = 4 };
+enum class Mode : int { kOff = 0, kHandle = 1, kCompare = 2, kAuto = 4 };
 // BBHOST_GXVK_HOMES as given (the device's decision aside): kAuto when unset.
 Mode env_mode();
 
@@ -196,7 +197,7 @@ constexpr unsigned default_off(bool integrated, bool tight, bool small_refused, 
 // BBHOST_GXVK_HOMES=1 wherever the device takes them - not on an integrated
 // GPU or with tight memory, nor with small video memory under
 // kSmallHomesFreeMiB free unless a budget is given (small_refused); the rule's
-// other reasons (the frame rate, the run commit's setting) do not stop 1. BBHOST_GXVK_HOMES=0, compare and twins bind none.
+// other reasons (the frame rate, the run commit's setting) do not stop 1. BBHOST_GXVK_HOMES=0 and compare bind none.
 constexpr bool homes_bound(Mode homes, unsigned off, bool integrated, bool tight, bool small_refused) {
     if (homes == Mode::kAuto) return off == 0;
     return homes == Mode::kHandle && !integrated && !tight && !small_refused;
