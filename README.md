@@ -62,11 +62,11 @@ to run on a PC - it needs a place to live. bbhost provides that place:
   from storage as Blood Vials do.
 - **Online play** through a private server: co-op, invasions, messages,
   bloodstains and summon signs between bbhost players.
-- **Mods** without touching the game files: replacement files, param tables
-  edited by field name, byte patches as data (the community's among them, each
-  with a switch in the setup window), and native plugins - a
-  randomizer (items, shops and enemies), a boss rush, gameplay mutators and
-  the developers' own debug menu ship with it.
+- **Mods** without touching the game files: replacement files, texture packs
+  of plain DDS files, param tables edited by field name, byte patches as data
+  (the community's among them, each with a switch in the setup window), and
+  native plugins - a randomizer (items, shops and enemies), a boss rush,
+  gameplay mutators and the developers' own debug menu ship with it.
 - **A setup window** that finds and checks your game files, and the Steam Deck
   as a supported device.
 
@@ -90,7 +90,7 @@ sessions. What runs on native code and what is still emulated:
 | Frame pacing | native: the game's frame-time manager runs as bbhost source; 30, 60, 90, 120 or uncapped, with the game's per-frame steps following real time |
 | Compute dispatches, clears, copies | native: built from the engine's calls, like the draws; the command processor puts them in order from host command lists recorded per command buffer |
 | Labels and fences | still emulated: recorded by the command processor and written by the host once their submission has run (GPU fills on Windows for now); GPU particle counters are kept natively, as per-buffer counters |
-| Textures and buffers | the game's tiled textures are detiled on the GPU; textures belong to the engine's own objects (GX's, YEBIS's, Scaleform's), and vertex and index data is told by GX's calls; only memory no call tells of is tracked by watching the game's writes |
+| Textures and buffers | the game's tiled textures are detiled as they are made, on the CPU; textures belong to the engine's own objects (GX's, YEBIS's, Scaleform's), and vertex and index data is told by GX's calls; only memory no call tells of is tracked by watching the game's writes |
 
 Known issues:
 
