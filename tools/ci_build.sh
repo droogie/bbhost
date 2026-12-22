@@ -15,6 +15,9 @@
 #   CI_PORTABLE=1                     link libstdc++ and libgcc statically, as
 #                                     tools/linux_portable_build.sh does: the
 #                                     binary tools/package_linux.sh packages
+#   CI_PGO=1                          with pgo/bbhost-linux.proftext, the
+#                                     profile recorded with this compiler
+#                                     (Ubuntu 24.04's Clang 18, docs/building.md)
 #
 # The prefix (CI_WORK/prefix) is what the workflow caches between runs.
 set -eu
@@ -112,6 +115,12 @@ export FFX_CACHE=${FFX_CACHE:-$P/ffx-cache} DXC_CACHE=${DXC_CACHE:-$P/dxc-cache}
 export PKG_CONFIG_PATH=$P/lib/pkgconfig
 static=""
 [ "${CI_PORTABLE:-0}" = 1 ] && static="-static-libstdc++ -static-libgcc"
+# CI_PGO=1 (the release workflow): bbhost built with the repository's profile
+# for this compiler when there is one.
+if [ "${CI_PGO:-0}" = 1 ] && [ -f "$SRC/pgo/bbhost-linux.proftext" ]; then
+    tools/pgo_use.sh "$W/bbhost.profdata" "$SRC" linux
+    CI_CMAKE_ARGS="${CI_CMAKE_ARGS:-} -DBBHOST_PGO=$W/bbhost.profdata"
+fi
 cmake -S "$SRC" -B "$W/build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PATH="$P" \
     -DVulkan_INCLUDE_DIR="$P/include" -DCMAKE_EXE_LINKER_FLAGS="$static -fuse-ld=lld" \
     -DCMAKE_MODULE_LINKER_FLAGS="${static#-static-libstdc++ } -fuse-ld=lld" ${CI_CMAKE_ARGS:-} > "$W/bbhost-configure.log" \

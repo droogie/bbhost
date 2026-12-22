@@ -86,14 +86,18 @@ command processor is the limit on a Radeon 8060S: 148 and 136 fps against 134
 and 124 for the same build without it, alternating (+10%). A profile outlives
 small changes: a function it no longer matches is built as without one.
 
-The release's Windows build is built with the repository's profile,
-`pgo/bbhost.proftext` (`CI_PGO=1 tools/ci_windows.sh`, the release workflow):
-LLVM's text form, which any later `llvm-profdata` reads, with the source tree
+The release's builds are built with the repository's profiles:
+`pgo/bbhost.proftext` for Windows (`CI_PGO=1 tools/ci_windows.sh`, the release
+workflow), `pgo/bbhost-linux.proftext` for Linux and the Steam Deck kit
+(`CI_PGO=1 tools/ci_build.sh`). Each is recorded with the Clang that builds its
+release, since a profile names a function's branches by the shape that Clang
+gave it: MSYS2's or Arch's for Windows, Ubuntu 24.04's Clang 18 for Linux.
+They are LLVM's text form, which any later `llvm-profdata` reads, with the source tree
 it was recorded in written `@SRC@` - a file-local function's name carries its
 source's absolute path (about 40% of them), so a profile used from another
 checkout would miss those. `tools/pgo_store.sh <profdata> <tree it was built
-from>` stores a new one; `tools/pgo_use.sh <out.profdata> [tree]` makes the
-`.profdata` for a tree. Record it again before a release (an instrumented
+from> [linux]` stores a new one; `tools/pgo_use.sh <out.profdata> [tree
+[linux]]` makes the `.profdata` for a tree. Record it again before a release (an instrumented
 build from a clean tree, headless runs in the places that limit the frame -
 Kyo's Central Yharnam house, the clinic, the burning Hunter's Dream - with
 `BBHOST_RUN_COMMIT=0 BBHOST_GXVK_BUFFERS=0`: a profile with the run commit's
@@ -112,8 +116,14 @@ window runs stays unrecorded headless: the presenter's pacing, the window's
 events and keys, and frame generation, which needs a window's swapchain. A
 profiling build
 (`BBHOST_TRACY`) is never the one to check: its zones change the functions)
-and check it against the build without it. The
-Linux builds stay without: Ubuntu 24.04's Clang 18 is not the profile's.
+and check it against the build without it.
+
+The Linux profile is recorded in an Ubuntu 24.04 container or root with
+`libclang-rt-18-dev` beside `tools/ci_build.sh`'s packages, LTO off as for
+Windows, from headless runs at the players' defaults in the places above, on a
+graphics card and on a Steam Deck. The instrumented Linux build counts no
+values (`-disable-vp`): that counting may allocate, and the decompiled leaves
+run on the game's FS, where the host's allocator must not be called.
 
 A ThreadSanitizer build (`-DCMAKE_CXX_FLAGS=-fsanitize=thread`, the same in
 `CMAKE_C_FLAGS` and the linker flags) runs with the write watch off unless

@@ -34,9 +34,20 @@ if(BBHOST_PGO STREQUAL "generate")
   add_compile_options(-fprofile-generate)
   add_link_options(-fprofile-generate)
   add_compile_definitions(BBHOST_PGO_GENERATE=1)
+  if(NOT WIN32)
+    # No value profiling under Linux: its runtime call may allocate, and the
+    # decompiled leaves run on the game's FS, where the host's allocator would
+    # read the game's thread block as its own.
+    add_compile_options("SHELL:-mllvm -disable-vp=true")
+  endif()
 elseif(BBHOST_PGO)
   add_compile_options(-fprofile-use=${BBHOST_PGO} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
   add_link_options(-fprofile-use=${BBHOST_PGO})
+  if(NOT WIN32)
+    # Recorded without values (above): none looked for either, or each source
+    # warns that its functions' value sites are missing.
+    add_compile_options("SHELL:-mllvm -disable-vp=true")
+  endif()
 endif()
 
 # LibAtrac9 (MIT, https://github.com/Thealexbarney/LibAtrac9): ATRAC9 decoding for sceAjm.
