@@ -5949,6 +5949,15 @@ bool init_locked() {
     f2.features.pipelineStatisticsQuery = g.profile_stats ? VK_TRUE : VK_FALSE;
     glitch_device_features(f2.features);  // BBHOST_GLITCH=1 only: precise occlusion queries
     occlusion_device_features(f2.features, dext, &f13.pNext);  // precise queries, conditional rendering
+    // The culling proxies counted by their fragments (host/occlusion.cpp) take
+    // a pipeline-statistics query each, and a command buffer cannot have two of
+    // one type active (VUID-vkCmdBeginQuery-queryPool-01922): the profiler's,
+    // open around whole passes, give way.
+    if (g.profile_stats && occlusion_by_fragments()) {
+        g.profile_stats = false;
+        host_log("gpu: the profiler's pipeline statistics are off - the culling proxies are counted with queries of that type "
+                 "(BBHOST_OCCLUSION_FRAGMENTS=0 gives them to the profiler)");
+    }
     // DB_DEPTH_CONTROL bit 3: the deferred lights cull by depth range.
     VkPhysicalDeviceFeatures supported{};
     vkGetPhysicalDeviceFeatures(g.phys, &supported);

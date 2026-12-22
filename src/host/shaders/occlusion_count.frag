@@ -10,7 +10,7 @@
 // The depth test comes first (early_fragment_tests), so a fragment is shaded
 // only when it passed; the store is there so that every such fragment is - a
 // stage with no output and no side effect need not run at all. Where it goes
-// is a word nothing reads (occlusion.cpp's State::pad), its device address the
+// is a word nothing reads (occlusion.cpp's g_sink), its device address the
 // stage's specialization constants.
 //
 // Compiled offline (tools/build_shaders.sh) into occlusion_count_frag.spv.h.

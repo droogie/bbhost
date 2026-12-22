@@ -157,6 +157,11 @@ PFN_vkCmdEndConditionalRenderingEXT g_end_cond = nullptr;
 VkPipelineLayout g_layout = VK_NULL_HANDLE;
 VkPipeline g_pipeline = VK_NULL_HANDLE;
 DevBuffer g_state;  // State, host-visible: the report reads its counters
+// g_fragments: the word every fragment of the counting stage writes and nothing
+// reads (shaders/occlusion_count.frag), in the GPU's own memory. Not a word of
+// State: that lies in cached host memory, and a discrete GPU would write it
+// across the bus for each fragment of each proxy.
+DevBuffer g_sink;
 DevBuffer g_preds;  // kPreds x {draw, seen}
 std::uint32_t g_pred_next = 0;
 
@@ -344,9 +349,8 @@ bool occlusion_on() { return g_on; }
 bool occlusion_by_fragments() { return g_on && g_fragments; }
 
 VkShaderModule occlusion_count_stage(std::uint32_t sink[2]) {
-    const VkDeviceAddress at = g_state.address + offsetof(State, pad);
-    sink[0] = static_cast<std::uint32_t>(at);
-    sink[1] = static_cast<std::uint32_t>(at >> 32);
+    sink[0] = static_cast<std::uint32_t>(g_sink.address);
+    sink[1] = static_cast<std::uint32_t>(g_sink.address >> 32);
     return g_count_module;
 }
 
@@ -429,6 +433,7 @@ void occlusion_device_ready_locked() {
         smi.codeSize = sizeof(k_occlusion_count_frag_spv);
         smi.pCode = k_occlusion_count_frag_spv;
         if (vkCreateShaderModule(g.device, &smi, nullptr, &g_count_module) != VK_SUCCESS) failed = "the counting stage";
+        else if (!create_dev_buffer(g_sink, 16, false)) failed = "the counting stage's word";
     }
     if (failed) {
         host_log("occlusion: off - %s could not be made; every query reads visible, as before", failed);
