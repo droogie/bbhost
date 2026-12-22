@@ -124,6 +124,9 @@ Windows, from headless runs at the players' defaults in the places above, on a
 graphics card and on a Steam Deck. The instrumented Linux build counts no
 values (`-disable-vp`): that counting may allocate, and the decompiled leaves
 run on the game's FS, where the host's allocator must not be called.
+Its first one gave a Steam Deck 2-6% more frames than the same build without it
+(1280x800, headless, uncapped, alternating: Old Yharnam +6.1%, Central Yharnam
++2.2%, Vicar Amelia's room +2.8%, the Nightmare of Mensis +2.9%).
 
 A ThreadSanitizer build (`-DCMAKE_CXX_FLAGS=-fsanitize=thread`, the same in
 `CMAKE_C_FLAGS` and the linker flags) runs with the write watch off unless
