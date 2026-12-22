@@ -61,6 +61,7 @@ struct Region {
     // round it was, and the end of the highest range submitted in it.
     std::atomic<u32> submitted_round{0};
     std::atomic<u64> submitted_to{0};
+    bool arena = false;  // a chunk of one of GX's command arenas, found by their geometry (written before kReady)
 };
 constexpr u32 kRoundSeqs = 4;
 // Every chunk round begun, counted (round_seq_now).
@@ -111,13 +112,14 @@ std::mutex g_arena_mu;
 u32 slot_of(u64 key) { return static_cast<u32>(((key >> 3) * 0x9E3779B97F4A7C15ull) >> 50) & (kSlots - 1); }
 
 // Leaf-safe: a new chunk's region, or kNoRegion when there is no room left.
-u32 make_region(u64 end, u64 begin) {
+u32 make_region(u64 end, u64 begin, bool arena) {
     const u32 i = g_region_count.fetch_add(1, std::memory_order_acq_rel);
     if (i >= kRegions) return kNoRegion;
     Region& r = g_regions[i];
     const u64 cap = std::min<u64>(std::max<u64>((end - begin) / 16 + 64, 4096), 1u << 20);
     const u64 at = g_pool ? g_pool_used.load(std::memory_order_relaxed) : kPoolEntries;
     r.end = end;
+    r.arena = arena;
     r.lo.store(begin, std::memory_order_relaxed);
     if (at + cap > kPoolEntries || g_pool_used.fetch_add(cap, std::memory_order_relaxed) + cap > kPoolEntries) {
         r.flags.store(kReady | kDead, std::memory_order_release);
@@ -131,14 +133,14 @@ u32 make_region(u64 end, u64 begin) {
 }
 
 // Leaf-safe: the region of the chunk ending at `end`, made on its first packet.
-Region* region_of(u64 end, u64 begin) {
+Region* region_of(u64 end, u64 begin, bool arena) {
     const u32 h = slot_of(end);
     for (u32 p = 0; p < kProbes; ++p) {
         Slot& s = g_slots[(h + p) & (kSlots - 1)];
         u64 k = s.key.load(std::memory_order_acquire);
         if (k == 0) {
             if (s.key.compare_exchange_strong(k, end, std::memory_order_acq_rel)) {
-                const u32 r = make_region(end, begin);
+                const u32 r = make_region(end, begin, arena);
                 s.region.store(r, std::memory_order_release);
                 return r == kNoRegion ? nullptr : &g_regions[r - 1];
             }
@@ -159,9 +161,12 @@ Region* region_of(u64 end, u64 begin) {
     return nullptr;
 }
 
-// The submitting side's index of the regions by their end (hosted).
+// The submitting side's index of the regions by their end (hosted): every one (g_index), and those of no GX arena
+// alone (g_index_other) - a command buffer freed and another begun inside its place leave two lists over one range
+// there, while an arena's chunks never overlap.
 std::mutex g_index_mu;
 std::map<u64, u32> g_index;
+std::map<u64, u32> g_index_other;
 u32 g_indexed = 0;
 
 void sync_index_locked() {
@@ -170,22 +175,54 @@ void sync_index_locked() {
         Region& r = g_regions[g_indexed];
         const u32 f = r.flags.load(std::memory_order_acquire);
         if (!(f & kReady)) break;  // still being made; the next take indexes it
-        if (!(f & kDead)) g_index[r.end] = g_indexed;
+        if (!(f & kDead)) {
+            g_index[r.end] = g_indexed;
+            if (!r.arena) g_index_other[r.end] = g_indexed;
+        }
         ++g_indexed;
     }
 }
 
-// The region whose chunk holds [va, va + bytes): the first ends at or past
-// its end, the innermost that reaches down to va.
+// The newest round a region began (0: none).
+u64 latest_round(const Region& r) {
+    const u32 n = r.rounds.load(std::memory_order_acquire);
+    return n ? r.round_seq[(n - 1) % kRoundSeqs].load(std::memory_order_acquire) : 0;
+}
+
+bool in_arena(u64 va) {
+    for (u32 i = 0, n = g_arena_count.load(std::memory_order_acquire); i < n; ++i)
+        if (va >= g_arenas[i].base && va < g_arenas[i].end) return true;
+    return false;
+}
+
+// The region whose chunk holds [va, va + bytes). In a GX arena, whose chunks never overlap: the first that ends at or
+// past the range's end and reaches down to va. Anywhere else, of every list that holds the range - a chunk's end lies
+// at most kMaxChunkBytes past its start - the one whose latest round began last: a command buffer begun inside a freed
+// one's place has the newer list.
 Region* containing(u64 va, std::size_t bytes) {
     std::lock_guard<std::mutex> lk(g_index_mu);
     sync_index_locked();
-    auto it = g_index.lower_bound(va + bytes);
-    for (int k = 0; k < 4 && it != g_index.end(); ++k, ++it) {
-        Region& r = g_regions[it->second];
-        if (r.lo.load(std::memory_order_relaxed) <= va && va >= base_of(r.end)) return &r;
+    const u64 hi = va + bytes;
+    if (in_arena(va) || MUTANT(12)) {
+        auto it = g_index.lower_bound(hi);
+        for (int k = 0; k < 4 && it != g_index.end(); ++k, ++it) {
+            Region& r = g_regions[it->second];
+            if (r.lo.load(std::memory_order_relaxed) <= va && va >= base_of(r.end)) return &r;
+        }
+        return nullptr;
     }
-    return nullptr;
+    Region* best = nullptr;
+    u64 best_seq = 0;
+    for (auto it = g_index_other.lower_bound(hi); it != g_index_other.end() && it->first <= va + kMaxChunkBytes; ++it) {
+        Region& r = g_regions[it->second];
+        if (r.lo.load(std::memory_order_relaxed) > va || va < base_of(r.end)) continue;
+        const u64 seq = latest_round(r);
+        if (!best || seq > best_seq) {
+            best = &r;
+            best_seq = seq;
+        }
+    }
+    return best;
 }
 
 // What the command processor acts on (gnm_exec.cpp execute_packet), with
@@ -237,15 +274,17 @@ void note(u64 cb, u64 va, u32 op) {
     }
     // The chunk: an arena's by its geometry, any other by its end.
     u64 key = end, lo = begin;
+    bool arena = false;
     for (u32 i = 0, n = g_arena_count.load(std::memory_order_acquire); i < n; ++i) {
         const Arena& a = g_arenas[i];
         if (va >= a.base && va < a.end) {
             lo = a.base + (va - a.base) / a.chunk * a.chunk;
             key = lo + a.chunk;
+            arena = true;
             break;
         }
     }
-    Region* r = region_of(key, lo);
+    Region* r = region_of(key, lo, arena);
     if (!r) {
         g_unrecorded.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -370,7 +409,8 @@ namespace {
 // The handoff's counts (hand_over), and why a range had no list to hand over
 // (it is then NOP-only, or not run: host/cp_handover.h).
 const char* const kHrName[kRefusals] = {"no list (a chunk with no packet recorded)", "a list that filled up", "a packet past the range's end",
-                                        "the proof found a packet the list does not account for"};
+                                        "the proof found a packet the list does not account for",
+                                        "a list with no packet for a range that holds one"};
 std::atomic<u64> g_hand_ranges{0}, g_hand_bytes_in{0}, g_hand_bytes_out{0}, g_hand_refused[kRefusals] = {}, g_hand_proof_op[256] = {};
 
 bool g_prove = [] {
@@ -383,6 +423,26 @@ u32 dword_at(u64 va) {
     std::memcpy(&v, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), 4);
     return v;
 }
+
+// Whether [va, va + bytes) holds a packet the command processor acts on, its headers walked as proven walks them: a
+// list with none for it is not the range's (kRefEmpty).
+bool holds_carried(u64 va, std::size_t bytes) {
+    const std::size_t dwords = bytes / 4;
+    for (std::size_t k = 0; k < dwords;) {
+        const u32 hdr = dword_at(va + k * 4);
+        if ((hdr >> 30) != 3) {
+            ++k;
+            continue;
+        }
+        const std::size_t len = 2 + ((hdr >> 16) & 0x3fff);
+        if (k + len > dwords) return false;
+        const u32 body[1] = {dword_at(va + k * 4 + 4)};
+        if (carried((hdr >> 8) & 0xff, body, len - 1)) return true;
+        k += len;
+    }
+    return false;
+}
+std::atomic<bool> g_empty_said{false};
 
 // The proof: the range's headers, walked as the command processor walks them
 // (type-3 packets by their counts, anything else a dword), against the list:
@@ -424,6 +484,20 @@ int copy_listed(u64 va, std::size_t bytes, const Taken& t, std::vector<std::uint
     if (packets) packets->clear();
     if (t.state == Taken::kNoList) return kRefNoList;
     if (t.state == Taken::kOverflowed) return kRefOverflowed;
+    if (t.entries.empty() && !MUTANT(13) && holds_carried(va, bytes)) {
+        if (!g_empty_said.exchange(true, std::memory_order_relaxed)) {
+            std::string dw;
+            for (std::size_t k = 0; k < 16 && k < bytes / 4; ++k) {
+                char b[16];
+                std::snprintf(b, sizeof b, " %08x", dword_at(va + k * 4));
+                dw += b;
+            }
+            host_log("host-lists: a range whose list gives no packet though it holds one the command processor acts on (0x%llx, %zu "
+                     "bytes), not run - first dwords:%s; each one counted on the exit line",
+                     static_cast<ull>(va), bytes, dw.c_str());
+        }
+        return kRefEmpty;
+    }
     if (g_prove && !proven(va, bytes, t)) return kRefProof;
     out->clear();
     const u64 end = va + bytes;

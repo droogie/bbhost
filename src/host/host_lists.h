@@ -78,8 +78,9 @@ void take(std::uint64_t va, std::size_t bytes, Taken* out);
 struct Packet {
     std::uint32_t at, n;
 };
-// Why a range is not handed over.
-enum Refusal : int { kRefNoList, kRefOverflowed, kRefPastEnd, kRefProof, kRefusals };
+// Why a range is not handed over. kRefEmpty: its list gives no packet, though the range holds one the command
+// processor acts on (a list that is not the range's: never expected, counted and its first logged).
+enum Refusal : int { kRefNoList, kRefOverflowed, kRefPastEnd, kRefProof, kRefEmpty, kRefusals };
 const char* refusal_name(int why);
 
 // The handoff, on the submitting thread: the range as
@@ -87,7 +88,8 @@ const char* refusal_name(int why);
 // into `out` - what the command processor runs packet by packet in place of
 // the range (with `packets`: each one's place in `out`). False, counted by
 // reason (`*why`), when the range has no list, a list that filled up, a packet
-// past the range's end, or (the proof, BBHOST_HOST_LISTS_PROVE=1, a check:
+// past the range's end, a list with no packet for a range that holds one the
+// command processor acts on, or (the proof, BBHOST_HOST_LISTS_PROVE=1, a check:
 // every header of the range read and matched against the list) a packet the
 // list does not account for.
 bool hand_over(std::uint64_t va, std::size_t bytes, const Taken& taken, std::vector<std::uint8_t>* out,

@@ -10,7 +10,10 @@
 // buffer's callee taken from its list where the call is met, uncounted; the
 // ranges with no list that hold only NOPs of no token; the constant-engine
 // buffers that do nothing outside constant RAM - with mutants, each of which
-// must be caught.
+// must be caught. And the lookups: command buffers begun inside a freed one's
+// place (over it, inside it, three generations, the old one written again), a
+// range only the outer one holds, an arena's chunks; a list with no packet for
+// a range that holds one - with mutants too.
 #include "host/host_lists.cpp"
 
 #include <cstdio>
@@ -44,7 +47,7 @@ void check(bool ok, const char* what, int line) {
 // The chunks, carved from one block with gaps between them, so that no two
 // tests' chunks share an address (the lists outlive them) and an address in
 // a gap is in no chunk.
-alignas(4096) std::uint32_t g_block[4u << 20];
+alignas(4096) std::uint32_t g_block[12u << 20];
 std::size_t g_block_used = 0;
 std::uint32_t* carve(std::size_t dwords) {
     std::uint32_t* p = g_block + g_block_used;
@@ -268,6 +271,124 @@ int check_programs() {
         CHECK(ce_inert(c, 64));
         c[45] = 0x00000000u;                      // a count of 0: two dwords, the dump stepped
         CHECK(!ce_inert(c, 64));
+    }
+    return g_failed - failed_before;
+}
+
+// A Gnm command buffer object over [lo, lo + dwords) of memory the test owns - chunks that overlap.
+struct Over {
+    alignas(16) std::uint64_t object[6] = {};
+    std::uint32_t* p;
+    std::size_t n;
+    Over(std::uint32_t* at, std::size_t dwords) : p(at), n(dwords) {
+        object[0] = reinterpret_cast<u64>(p);
+        object[1] = reinterpret_cast<u64>(p + n);
+        object[2] = object[0];
+    }
+    u64 at(std::size_t dw) const { return reinterpret_cast<u64>(p + dw); }
+    void put(std::size_t dw, std::uint32_t op, std::size_t len, std::uint32_t first = 0) {
+        p[dw] = hdr3(op, len);
+        for (std::size_t k = 1; k < len; ++k) p[dw + k] = 0;
+        if (len > 1) p[dw + 1] = first;
+    }
+    void note(std::size_t dw, std::uint32_t op) { host_lists::note(reinterpret_cast<u64>(object), at(dw), op); }
+    // A label at each of `places` (dwords from the start), written and noted in order.
+    void labels(std::initializer_list<std::size_t> places) {
+        for (std::size_t dw : places) {
+            put(dw, 0x47, 6);
+            note(dw, 0x47);
+        }
+    }
+};
+
+// The entries a take gives for [va, va + dwords * 4), as dword places from va.
+std::vector<std::uint32_t> places(u64 va, std::size_t dwords) {
+    Taken t;
+    take(va, dwords * 4, &t);
+    std::vector<std::uint32_t> out;
+    if (t.state != Taken::kTaken) return {0xffffffffu};
+    for (std::uint32_t x : t.entries) out.push_back(x >> 8);
+    return out;
+}
+
+// The lookups over chunks that overlap, and a list with no packet for a range that holds one. Fresh memory each call
+// (the lists outlive their chunks).
+int check_lookups() {
+    const int failed_before = g_failed;
+    constexpr std::size_t kChunk = 64 * 1024;  // dwords: 256 KiB chunks
+    // A command buffer begun over a freed one's place, ending past it (two YEBIS buffers placed again after a live
+    // change): a range in both is the new one's, as is one past the old one's end; the old one's own part is its.
+    {
+        std::uint32_t* mem = carve(kChunk * 2);
+        Over old(mem, kChunk);
+        old.labels({16, 20000, 40000, 60000});
+        CHECK((places(old.at(20000), 16) == std::vector<std::uint32_t>{0}));
+        Over fresh(mem + 39000, kChunk);  // starts inside the old one, ends past it
+        fresh.labels({100, 1000, 30000});
+        CHECK((places(fresh.at(1000), 16) == std::vector<std::uint32_t>{0}));           // (old dword 40000: the old list had a label there)
+        CHECK((places(fresh.at(0), 1100) == std::vector<std::uint32_t>{100, 1000}));
+        CHECK((places(fresh.at(30000), 16) == std::vector<std::uint32_t>{0}));          // past the old end
+        CHECK((places(old.at(16), 16) == std::vector<std::uint32_t>{0}));               // the old one's own part, below the new one
+        // The old one written again in its place (the old command buffer back at its first address): newest again.
+        old.object[2] = old.at(0);
+        old.labels({8, 39500});
+        CHECK((places(old.at(39500), 16) == std::vector<std::uint32_t>{0}));
+        CHECK((places(old.at(39000), 1100) == std::vector<std::uint32_t>{500}));
+    }
+    // One begun inside another, ending before it: a range in it is its; a range in the outer one only, or one crossing
+    // the inner one's end, the outer one's.
+    {
+        std::uint32_t* mem = carve(kChunk);
+        Over outer(mem, kChunk);
+        outer.labels({10, 30000, 50000});
+        Over inner(mem + 20000, 16000);
+        inner.labels({5, 9000});
+        CHECK((places(inner.at(9000), 16) == std::vector<std::uint32_t>{0}));
+        CHECK((places(outer.at(50000), 16) == std::vector<std::uint32_t>{0}));
+        CHECK((places(outer.at(35990), 20) == std::vector<std::uint32_t>{}));  // across the inner one's end (35990 + 20 > 36000)
+        // Inside the inner one, the outer one's label at 30000 is a freed buffer's: the inner list, which has none there.
+        CHECK((places(outer.at(29990), 20) == std::vector<std::uint32_t>{}));
+    }
+    // Three generations, each begun inside the one before and ending past it: the newest's - each wrote a label of its
+    // own at another place of [30000, 30400), all three still there.
+    {
+        std::uint32_t* mem = carve(kChunk + 20000);
+        Over g1(mem, kChunk), g2(mem + 10000, kChunk), g3(mem + 20000, kChunk);
+        g1.labels({5000, 30100});
+        g2.labels({20200});
+        g3.labels({10300});
+        CHECK((places(reinterpret_cast<u64>(mem + 30000), 400) == std::vector<std::uint32_t>{300}));
+        CHECK((places(reinterpret_cast<u64>(mem + 5000), 16) == std::vector<std::uint32_t>{0}));  // g1's alone holds it
+    }
+    // An arena's chunks: found by their geometry, as before (once: the arenas are few, and stay).
+    static bool arena_done = false;
+    if (!arena_done) {
+        arena_done = true;
+        std::uint32_t* mem = carve(4 * 4096);
+        const u64 base = reinterpret_cast<u64>(mem) + 64;
+        note_arena(base, 16384, 3);
+        Over c1(reinterpret_cast<std::uint32_t*>(base + 16384), 4096);
+        c1.labels({0, 100});
+        CHECK((places(base + 16384, 200) == std::vector<std::uint32_t>{0, 100}));
+    }
+    // A list with no packet for a range that holds one the command processor acts on: refused and counted, not run as
+    // nothing; a range of packets nothing reads, with its list's no packet, runs as nothing.
+    {
+        Buffer b(256);
+        b.put(0, 0x47, 6);
+        b.note(0, 0x47);
+        b.put(10, 0x3c, 7);  // a wait nobody noted
+        b.put(20, 0x76, 3);  // SET_SH_REG: nothing reads it
+        Taken t;
+        std::vector<std::uint8_t> copy;
+        std::vector<Packet> packets;
+        int why = -2;
+        const u64 refused = g_hand_refused[kRefEmpty].load();
+        take(b.at(10), 7 * 4, &t);
+        CHECK(t.state == Taken::kTaken && t.entries.empty());
+        CHECK(!hand_over(b.at(10), 7 * 4, t, &copy, &packets, &why) && why == kRefEmpty && g_hand_refused[kRefEmpty].load() == refused + 1);
+        take(b.at(20), 3 * 4, &t);
+        CHECK(hand_over(b.at(20), 3 * 4, t, &copy, &packets, &why) && packets.empty());
     }
     return g_failed - failed_before;
 }
@@ -657,8 +778,8 @@ int main() {
         }
         // Two threads making one new chunk's region at once: one region.
         const u64 key = reinterpret_cast<u64>(carve(4096));
-        std::thread a([key] { (void)region_of(key + 4096 * 4, key); });
-        std::thread b2([key] { (void)region_of(key + 4096 * 4, key); });
+        std::thread a([key] { (void)region_of(key + 4096 * 4, key, false); });
+        std::thread b2([key] { (void)region_of(key + 4096 * 4, key, false); });
         Taken t;
         for (int round = 0; round < 200; ++round) take(bufs[round % kChunks].at(0), 64, &t);
         for (auto& th : threads) th.join();
@@ -677,8 +798,9 @@ int main() {
         CHECK(regions_at == 1);
     }
 
-    // The programs, then their mutants.
+    // The programs and the lookups, then their mutants.
     if (check_programs()) std::printf("host_lists: the command processor's programs: %d failures\n", g_failed);
+    if (check_lookups()) std::printf("host_lists: the lookups and the lists' making: %d failures\n", g_failed);
     static const char* const kMistake[] = {"",
                                            "a packet's dwords one short in its program",
                                            "a range's last packet left out of its program",
@@ -690,14 +812,16 @@ int main() {
                                            "a constant-RAM dump taken as inert",
                                            "a call taken as inert",
                                            "anything taken as inert",
-                                           "a callee's copy counted as a handoff"};
-    constexpr int kMutants = 11;
+                                           "a callee's copy counted as a handoff",
+                                           "a range outside the arenas taken from the first list by end (an old buffer's)",
+                                           "a list with no packet for a range that holds one run as nothing"};
+    constexpr int kMutants = 13;
     int missed = 0;
     for (int m = 1; m <= kMutants; ++m) {
         g_host_lists_mutant = m;
         const int quiet = g_failed;
         g_quiet = true;
-        const int bad = check_programs();
+        const int bad = check_programs() + check_lookups();
         g_quiet = false;
         g_host_lists_mutant = 0;
         g_failed = quiet;
