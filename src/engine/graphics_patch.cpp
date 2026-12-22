@@ -840,7 +840,11 @@ void settings_changed(const HostSettings& hs) {
     g_fog.store(hs.fog);
     g_ao_strength.store(hs.ao_strength);
     g_vignette.store(hs.vignette);
-    g_dof.store(hs.depth_of_field);
+    // Performance mode's too: its patch jumps past the flip pass's depth of
+    // field parameters (0x25d7bbc) but not past the enable before them
+    // (0x25d7a98), so with it switched on while the game runs YEBIS kept
+    // drawing depth of field with the last view's focus.
+    g_dof.store(hs.depth_of_field && !hs.performance_mode);
     if (!g_lod_bias_env) g_lod_bias.store(hs.lod_bias);
     g_shadow_scale.store(hs.shadow_scale > 1.0f ? hs.shadow_scale
                                                 : g_shadow_scale_env > 0.0f ? g_shadow_scale_env : 1.0f);

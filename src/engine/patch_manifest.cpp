@@ -241,11 +241,12 @@ std::string old_hunters_missing() {
 // (engine/graphics_patch.cpp settings_changed), which follow a change while
 // the game runs; the motion blur's stays here (the velocity map's, kept for an
 // upscaler). The directional shadow (+0x296c, the sun's and the moon's: the
-// buildings' shadows) stays. YEBIS's apply (sub_25d5f80) jumps past every
-// depth-of-field pass (0x25d7bbc) and reads GlareShape as 0, no bloom
-// (0x25d72f0) - code read each frame, so put in and taken out while the game
-// runs (host/options.cpp, patch_manifest_refresh_live). The map's fog is left
-// as the game draws it (the Fog setting still scales it). Chromatic
+// buildings' shadows) stays. YEBIS's apply (sub_25d5f80) jumps past depth of
+// field's parameters (0x25d7bbc; its switch, read before them, is cleared each
+// view by the settings, engine/graphics_patch.cpp) and reads GlareShape as 0,
+// no bloom (0x25d72f0) - code read each frame, so put in and taken out while
+// the game runs (host/options.cpp, patch_manifest_refresh_live). The map's fog
+// is left as the game draws it (the Fog setting still scales it). Chromatic
 // aberration is its own setting's mask (engine/graphics_patch.cpp), cleared
 // while this is on.
 Manifest performance_mode_manifest() {

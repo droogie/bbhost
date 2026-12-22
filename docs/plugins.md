@@ -324,10 +324,9 @@ over the game.
   the area's own from the next frame. One look for all plugins - the last
   call's - and turning its plugin off takes it away. Depth of field and motion
   blur show while the look sets them on whatever the Graphics settings say,
-  and are left out while it sets them off; Performance mode jumps past every
-  depth of field pass and leaves the scene's motion blur off, so `available`
-  (may be `NULL`) leaves those two out then. Values outside what the post
-  effect takes are clamped.
+  and are left out while it sets them off; Performance mode draws neither, so
+  `available` (may be `NULL`) leaves those two out then. Values outside what
+  the post effect takes are clamped.
 - `panel_show(name, &panel)`: the plugin's panel up (`BbPanel`) or down
   (`NULL`). Its pages are the plugin's own options table: a `BB_OPT_HEADING`
   with `BB_OPT_PANEL` or-ed in starts a page, the rows under it up to the next
