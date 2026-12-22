@@ -400,6 +400,7 @@ private:
     // blocks (gcn::cb_uniform_mask), and the loads read from them.
     std::uint32_t cb_uniform = 0;
     std::size_t uniform_loads = 0;
+    Id wide_targets = 0;  // kWideTargetSpecId's constant, once an export rounds a packed pair
     std::map<int, Id> in_params, out_params, attr_loads;
     std::map<std::uint32_t, Id> in_location_vars;  // PS: location -> the Input vec4 there (attr)
     Id in_frag_coord = 0, in_front_facing = 0, in_vertex_index = 0, in_instance_index = 0, out_pos = 0, in_helper = 0;
@@ -4547,6 +4548,14 @@ private:
         }
         std::vector<Id> comps(4, cf(0.0f));
         if (in.compr) {
+            Id wide = 0;  // whether the target holds more than a half does, once a component asks
+            const auto rtz = [&](Id x) {
+                if (!wide && !vertex && in.tgt < 8 && export_rtz_mode() == ExportRtz::kByTarget) {
+                    if (!wide_targets) wide_targets = m.spec_const_u32(0xff, kWideTargetSpecId);
+                    wide = m.emit(spv::OpINotEqual, t_bool, {ibin(spv::OpBitwiseAnd, wide_targets, cu(1u << in.tgt)), cu(0)});
+                }
+                return emit_rtz_half(m, {t_bool, t_u32, t_i32, t_f32}, x, wide);
+            };
             for (std::uint32_t pair = 0; pair < 2; ++pair) {
                 if (!((in.dmask >> (pair * 2)) & 3)) continue;
                 if (const auto pk = packed_pairs.find(value(256 + in.vsrc[pair]).id); pk != packed_pairs.end() && pk->second.block == m.blocks()) {
@@ -4556,8 +4565,8 @@ private:
                         comps[pair * 2] = m.emit(spv::OpCompositeExtract, t_f32, {r, 0u});
                         comps[pair * 2 + 1] = m.emit(spv::OpCompositeExtract, t_f32, {r, 1u});
                     } else {
-                        comps[pair * 2] = emit_rtz_half(m, {t_bool, t_u32, t_i32, t_f32}, pk->second.lo);
-                        comps[pair * 2 + 1] = emit_rtz_half(m, {t_bool, t_u32, t_i32, t_f32}, pk->second.hi);
+                        comps[pair * 2] = rtz(pk->second.lo);
+                        comps[pair * 2 + 1] = rtz(pk->second.hi);
                     }
                     continue;
                 }
@@ -4576,8 +4585,8 @@ private:
                         d0 = m.emit(spv::OpCompositeExtract, t_f32, {d, 0u});
                         d1 = m.emit(spv::OpCompositeExtract, t_f32, {d, 1u});
                     } else {
-                        r0 = emit_rtz_half(m, {t_bool, t_u32, t_i32, t_f32}, mp->second.pair.lo);
-                        r1 = emit_rtz_half(m, {t_bool, t_u32, t_i32, t_f32}, mp->second.pair.hi);
+                        r0 = rtz(mp->second.pair.lo);
+                        r1 = rtz(mp->second.pair.hi);
                         d0 = unpack_half(ibin(spv::OpBitwiseAnd, w, cu(0xffff)));
                         d1 = unpack_half(ibin(spv::OpShiftRightLogical, w, cu(16)));
                     }

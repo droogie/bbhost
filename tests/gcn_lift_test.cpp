@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -174,11 +175,12 @@ struct QuadRun {
 // its quad neighbours' quad operations read), OpDemoteToHelperInvocation
 // making it a helper that runs on and writes nothing.
 QuadRun run_quad(const std::vector<std::uint32_t>& spv, float x0, float y0, const std::array<float, 4>& attr0,
-                 const std::array<float, 4>* clip = nullptr, std::uint32_t clip_location = 0) {
+                 const std::array<float, 4>* clip = nullptr, std::uint32_t clip_location = 0,
+                 const std::map<std::uint32_t, std::uint32_t>& specialization = {}) {
     QuadRun run;
     using Vec = std::array<std::uint32_t, 4>;
     std::map<std::uint32_t, std::array<Vec, 4>> val;  // id -> per-invocation value
-    std::map<std::uint32_t, std::uint32_t> constants, builtin, location, storage;
+    std::map<std::uint32_t, std::uint32_t> constants, builtin, location, storage, spec_id;
     std::map<std::uint32_t, Vec> composites;  // OpConstantComposite of up to four scalar constants
     std::map<std::uint32_t, std::array<float, 4>> outputs;
     const auto fail = [&](const std::string& why) {
@@ -201,9 +203,15 @@ QuadRun run_quad(const std::vector<std::uint32_t>& spv, float x0, float y0, cons
         case 71:  // OpDecorate
             if (a[1] == 11) builtin[a[0]] = a[2];
             if (a[1] == 30) location[a[0]] = a[2];
+            if (a[1] == 1) spec_id[a[0]] = a[2];
             continue;
         case 59: storage[a[1]] = a[2]; continue;  // OpVariable
         case 43: constants[a[1]] = a[2]; continue;  // OpConstant (low word)
+        case 50: {                                  // OpSpecConstant: the pipeline's value or its default
+            const auto s = spec_id.count(a[1]) ? specialization.find(spec_id[a[1]]) : specialization.end();
+            constants[a[1]] = s != specialization.end() ? s->second : a[2];
+            continue;
+        }
         case 44: {                                  // OpConstantComposite
             Vec v{};
             for (std::uint32_t k = 2; k < n - 1 && k < 6; ++k) v[k - 2] = constants.count(a[k]) ? constants[a[k]] : 0;
@@ -296,6 +304,18 @@ QuadRun run_quad(const std::vector<std::uint32_t>& spv, float x0, float y0, cons
                 val[a[1]][static_cast<std::size_t>(l)] = {(op == 186 ? x > y : x < y) ? 1u : 0u, 0, 0, 0};
             }
             break;
+        case 171:  // OpINotEqual
+            for (int l = 0; l < 4; ++l) val[a[1]][static_cast<std::size_t>(l)] = {get(a[2], l)[0] != get(a[3], l)[0] ? 1u : 0u, 0, 0, 0};
+            break;
+        case 12:  // OpExtInst: GLSL.std.450 FAbs, NMin, NMax (a NaN gives the other operand)
+            if (a[3] == 58) break;  // PackHalf2x16: the packed word itself, 0 here - an export that reads it is wrong
+            if (a[3] != 4 && a[3] != 79 && a[3] != 80) return fail("unsupported extended instruction " + std::to_string(a[3]));
+            for (int l = 0; l < 4; ++l) {
+                const float x = f(get(a[4], l)[0]), y = a[3] == 4 ? 0.0f : f(get(a[5], l)[0]);
+                const float r = a[3] == 4 ? std::fabs(x) : a[3] == 79 ? std::fmin(x, y) : std::fmax(x, y);
+                val[a[1]][static_cast<std::size_t>(l)] = {std::bit_cast<std::uint32_t>(r), 0, 0, 0};
+            }
+            break;
         case 156:  // OpIsNan
             for (int l = 0; l < 4; ++l) val[a[1]][static_cast<std::size_t>(l)] = {f(get(a[2], l)[0]) != f(get(a[2], l)[0]) ? 1u : 0u, 0, 0, 0};
             break;
@@ -325,7 +345,7 @@ QuadRun run_quad(const std::vector<std::uint32_t>& spv, float x0, float y0, cons
         default: return fail("unsupported opcode " + std::to_string(op));
         }
         // An ended invocation computes nothing more: whatever its registers held.
-        const bool has_result = op == 61 || op == 80 || op == 81 || op == 124 || op == 129 || op == 131 || op == 133 || op == 156 ||
+        const bool has_result = op == 12 || op == 171 || op == 61 || op == 80 || op == 81 || op == 124 || op == 129 || op == 131 || op == 133 || op == 156 ||
                                 op == 166 || op == 167 || op == 168 || op == 169 || op == 184 || op == 186 || op == 197 || op == 198 ||
                                 op == 199 || op == 365 || op == 366;
         if (has_result) {
@@ -618,7 +638,10 @@ void cndmask_modifiers() {
 // v_cvt_pkrtz_f16_f32 and a compressed export of its result: the export
 // rounds the pair toward zero itself (gcn/half.h emit_rtz_half, whose clamp
 // constant is 0x477fe000), as GCN's pack does, also where the pack was
-// written under a varying EXEC - in the lift and the reference alike.
+// written under a varying EXEC - in the lift and the reference alike. And what
+// it writes, run: the half's own value for every target by default, and for one
+// that clamps to [-1, 1] itself (gcn::kWideTargetSpecId without its bit) the
+// same up to half's largest, and nothing nearer to 1 past it.
 bool has_u32_constant(const std::vector<std::uint32_t>& spv, std::uint32_t value) {
     for (std::size_t i = 5; i < spv.size() && (spv[i] >> 16);) {
         if ((spv[i] & 0xffff) == 43 && (spv[i] >> 16) == 4 && spv[i + 3] == value) return true;
@@ -750,6 +773,31 @@ void packed_exports() {
                          varying ? "under a varying EXEC" : "with EXEC set", has_u32_constant(l.lift.spirv, 0x477fe000u),
                          has_u32_constant(l.ref.spirv, 0x477fe000u));
             ++g_failures;
+        }
+        if (varying || !l.lift.ok()) continue;
+        const auto bits = [](float v) { return std::bit_cast<std::uint32_t>(v); };
+        const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+        const float values[] = {0.0f,     -0.0f,    1.0f,     -1.0f,     0.1f,     -0.3333333f, 0.99999994f, 1.0009766f, 2047.9999f, 65503.0f, 65504.0f,  -65504.0f,
+                                65519.9f, 65535.99f, 65536.0f, -65536.0f, 1.0e6f,   -1.0e6f,     3.0e38f,     -3.0e38f,   inf,        -inf,     nan,        6.1035156e-5f,
+                                6.2e-5f,  3.0e-5f,  1.0e-7f,  -1.0e-7f};
+        for (const float x : values) {
+            const QuadRun every = run_quad(l.lift.spirv, 0.0f, 0.0f, {x, x, x, x});
+            const QuadRun fixed_point = run_quad(l.lift.spirv, 0.0f, 0.0f, {x, x, x, x}, nullptr, 0, {{gcn::kWideTargetSpecId, 0xfeu}});
+            const QuadRun another = run_quad(l.lift.spirv, 0.0f, 0.0f, {x, x, x, x}, nullptr, 0, {{gcn::kWideTargetSpecId, 0xfdu}});
+            if (!every.ok || !fixed_point.ok || !another.ok) {
+                std::fprintf(stderr, "a packed export of %g does not run: %s\n", x, (every.ok ? fixed_point.ok ? another : fixed_point : every).error.c_str());
+                ++g_failures;
+                break;
+            }
+            // GCN's pack: ten bits of mantissa, the rest cut off; a finite magnitude past 65504 is 65504.
+            const float half = std::isfinite(x) && std::fabs(x) > 65504.0f ? std::copysign(65504.0f, x)
+                               : std::isfinite(x)                          ? std::bit_cast<float>(bits(x) & 0xffffe000u)
+                                                                           : x;
+            const auto clamped = [](float v) { return std::isnan(v) ? 0.0f : std::fmin(std::fmax(v, -1.0f), 1.0f); };
+            CHECK(std::isnan(x) ? std::isnan(every.out[0]) : bits(every.out[0]) == bits(half));
+            CHECK(std::isnan(x) ? std::isnan(another.out[0]) : bits(another.out[0]) == bits(half));  // another target's bit
+            CHECK(std::isnan(x) ? std::isnan(fixed_point.out[0]) : bits(clamped(fixed_point.out[0])) == bits(clamped(half)));
+            CHECK(!(std::fabs(x) <= 65504.0f) || bits(fixed_point.out[0]) == bits(half));
         }
     }
 }

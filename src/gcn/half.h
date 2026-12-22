@@ -32,10 +32,20 @@ spv::Id emit_unpack_half16(spv::Module& m, const SpvScalarTypes& t, spv::Id h);
 // NaNs; a finite magnitude past half's largest becomes it. Below 2^-14, where
 // the half is denormal, the result keeps ten bits of mantissa instead: it
 // differs by less than 2^-24, and the target's own conversion follows.
-spv::Id emit_rtz_half(spv::Module& m, const SpvScalarTypes& t, spv::Id x);
-// Whether compressed exports of a pair the program packed round it with
-// emit_rtz_half (BBHOST_EXPORT_RTZ=0: they decode the pack, as before).
-bool export_rtz_on();
+// `wide`: a bool, whether the export's target can hold a magnitude past
+// half's largest, 65504 (kWideTargetSpecId, translate.h). Where it cannot, a
+// finite value past it and 65504 itself reach the target as the same value, so
+// clearing the low 13 bits is the whole rounding: one operation where the
+// clamp makes it five. 0: any target.
+spv::Id emit_rtz_half(spv::Module& m, const SpvScalarTypes& t, spv::Id x, spv::Id wide = 0);
+// How compressed exports of a pair the program packed round it: emit_rtz_half,
+// by the target (the default); the same for every target, in the integer
+// operations of before (BBHOST_EXPORT_RTZ=old) or as if none were wide (=mask,
+// a measurement: wrong past 65504 in a wide target); or by decoding the pack
+// (=0).
+enum class ExportRtz { kDecode, kOld, kByTarget, kMask };
+ExportRtz export_rtz_mode();
+inline bool export_rtz_on() { return export_rtz_mode() != ExportRtz::kDecode; }
 // Half rounding by the device itself (set by the host, off until it is): the
 // device converts f32 to f16 rounding toward zero under the module's
 // RoundingModeRTZ 16 and keeps f16 denormals (DenormPreserve 16), so

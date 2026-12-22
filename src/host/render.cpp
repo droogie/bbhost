@@ -561,6 +561,7 @@ struct GfxPipeline {
     bool relink_clamp = false;
     bool relink_gl_clip = false;
     bool relink_discard = false;
+    std::uint32_t relink_wide = 0xff;  // its colour targets that hold more than a half does (wide_targets)
     // Made with rasterizer discard dynamic (GfxFixedState::rasterizer_discard):
     // a draw sets it on after binding the pipeline.
     bool raster_discard = false;
@@ -6860,6 +6861,7 @@ bool take_prebuilt(GfxPipeline& pl, std::uint64_t key) {
     pl.relink_clamp = pre->relink_clamp;
     pl.relink_gl_clip = pre->relink_gl_clip;
     pl.relink_discard = pre->relink_discard;
+    pl.relink_wide = pre->relink_wide;
     pl.raster_discard = pre->raster_discard;
     pl.relink_pending = pre->relink_pending;
     pl.prebuilt = true;
@@ -9421,6 +9423,53 @@ struct TessLibraryStages {
     std::uint64_t content = 0;
 };
 
+// Whether a module has specialization constant `id`: its decorations, which
+// come before its types.
+bool has_spec_constant(const std::vector<std::uint32_t>& spirv, std::uint32_t id) {
+    for (std::size_t i = 5; i < spirv.size() && (spirv[i] >> 16); i += spirv[i] >> 16) {
+        const std::uint32_t op = spirv[i] & 0xffff;
+        if (op == spv::OpDecorate && (spirv[i] >> 16) == 4 && spirv[i + 2] == spv::DecSpecId && spirv[i + 3] == id) return true;
+        if (op == spv::OpTypeVoid) return false;
+    }
+    return false;
+}
+// gcn::kWideTargetSpecId for a pipeline with these colour targets: all but the
+// fixed-point ones. Those clamp what a pixel shader writes to [-1, 1] before
+// they blend or store it (VkBlendOp), so a value past half's largest, 65504,
+// reaches them as 65504 does. A location without a target keeps its bit: it
+// costs nothing, the driver drops what is written there.
+std::uint32_t wide_targets(const std::vector<VkFormat>& formats) {
+    std::uint32_t wide = 0xff;
+    for (std::size_t t = 0; t < formats.size() && t < 8; ++t) {
+        switch (formats[t]) {
+        case VK_FORMAT_R8_UNORM:
+        case VK_FORMAT_R8_SNORM:
+        case VK_FORMAT_R8_SRGB:
+        case VK_FORMAT_R8G8_UNORM:
+        case VK_FORMAT_R8G8_SNORM:
+        case VK_FORMAT_R8G8_SRGB:
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_R8G8B8A8_SNORM:
+        case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_B8G8R8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_SNORM:
+        case VK_FORMAT_B8G8R8A8_SRGB:
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        case VK_FORMAT_R5G6B5_UNORM_PACK16:
+        case VK_FORMAT_B5G6R5_UNORM_PACK16:
+        case VK_FORMAT_R16_UNORM:
+        case VK_FORMAT_R16_SNORM:
+        case VK_FORMAT_R16G16_UNORM:
+        case VK_FORMAT_R16G16_SNORM:
+        case VK_FORMAT_R16G16B16A16_UNORM:
+        case VK_FORMAT_R16G16B16A16_SNORM: wide &= ~(1u << t); break;
+        default: break;
+        }
+    }
+    return wide;
+}
+
 // `vertex_formats`: 48 specialization words for the vertex shader, for an
 // optimized relink (relink_pipeline) - 16 vertex-format descriptors
 // (gcn::kVertexFormatSpecId), 16 indexed loads' words 3 (gcn::kCbW3SpecId),
@@ -9636,15 +9685,16 @@ std::string ps_wave_census(bool changed_only) {
 // fragment output library has them), so it is keyed by the shader and its set
 // layout alone, and can be compiled before any draw uses it (step 4). `layout`
 // is the pipeline layout: the shared vertex-shader set layout and `ps_set`.
-// `w3`: 16 indexed loads' words 3 then their 16 strides as the pixel shader's
-// specialization constants (gcn::kCbW3SpecId, gcn::kCbStrideSpecId), for an
-// optimized relink; null keeps the defaults.
+// `w3`: 16 indexed loads' words 3, their 16 strides and the wide colour targets
+// as the pixel shader's specialization constants (gcn::kCbW3SpecId,
+// gcn::kCbStrideSpecId, gcn::kWideTargetSpecId), for an optimized relink; null
+// keeps the defaults.
 VkPipeline fragment_library(const gcn::TranslateResult& meta, VkShaderModule module, VkDescriptorSetLayout ps_set, VkPipelineLayout layout,
                             const std::uint32_t* w3 = nullptr, bool keep = true) {
     std::uint64_t fs_key = fnv1a(meta.spirv.data(), meta.spirv.size() * 4, module ? 1 : 2);
     fs_key = fnv1a(&ps_set, sizeof(ps_set), fs_key);
     fs_key = fnv1a(&layout, sizeof(layout), fs_key);  // its pipeline layout: the uniform or the storage layout's pushed set; a native hull pipeline's has set 4
-    if (w3) fs_key = fnv1a(w3, 32 * sizeof(std::uint32_t), fs_key ^ 0x3bec000000000000ull);
+    if (w3) fs_key = fnv1a(w3, 33 * sizeof(std::uint32_t), fs_key ^ 0x3bec000000000000ull);
     return pipeline_library(kLibFragment, fs_key, "fragment shader", meta.spirv.size(), [&] {
         VkPipelineShaderStageCreateInfo si{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         si.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -9653,12 +9703,13 @@ VkPipeline fragment_library(const gcn::TranslateResult& meta, VkShaderModule mod
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave{};
         const bool sized = module && fragment_stage_wave(meta, si, wave);
         static const auto w3_entries = [] {
-            std::array<VkSpecializationMapEntry, 32> e{};
+            std::array<VkSpecializationMapEntry, 33> e{};
             for (std::uint32_t k = 0; k < 16; ++k) e[k] = {gcn::kCbW3SpecId + k, k * 4, 4};
             for (std::uint32_t k = 0; k < 16; ++k) e[16 + k] = {gcn::kCbStrideSpecId + k, (16 + k) * 4, 4};
+            e[32] = {gcn::kWideTargetSpecId, 32 * 4, 4};
             return e;
         }();
-        const VkSpecializationInfo spec{32, w3_entries.data(), 32 * sizeof(std::uint32_t), w3};
+        const VkSpecializationInfo spec{33, w3_entries.data(), 33 * sizeof(std::uint32_t), w3};
         if (w3) si.pSpecializationInfo = &spec;
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -9794,6 +9845,7 @@ struct PrecompileJob {
     std::uint32_t w3[2][16] = {};
     std::uint32_t stride[2][16] = {};
     std::uint16_t w3_mask[2] = {};
+    std::uint32_t wide_targets = 0xff;  // and its pixel shader's wide colour targets (gcn::kWideTargetSpecId)
 };
 struct PrecompileRecord {  // what a pixel shader was compiled with
     std::uint32_t rsrc1 = 0, rsrc2 = 0, ps_input_ena = 0, flat_mask = 0;
@@ -9818,7 +9870,7 @@ struct Precompiler {
     // Optimized relinks, for the command processor to swap in (apply_relinks_locked).
     std::vector<std::pair<GfxPipeline*, VkPipeline>> relinked;  // under mu
     std::atomic<std::uint64_t> relinks_queued{0}, relinks_done{0}, relinks_failed{0}, relink_us{0}, relinks_adopted{0};
-    std::atomic<std::uint64_t> relinks_specialized{0}, relink_spec_failed{0}, relinks_w3{0};
+    std::atomic<std::uint64_t> relinks_specialized{0}, relink_spec_failed{0}, relinks_w3{0}, relinks_narrow{0};
     // Vertex shaders (step 6d), by name: what each was compiled with.
     struct VsRecord {
         std::uint32_t rsrc1 = 0, rsrc2 = 0, out_cntl = 0;
@@ -10215,6 +10267,7 @@ void queue_library_relink(GfxPipeline& pl, const gcn::StageParams params[2]) {
     job.depth_clamp = pl.relink_clamp;
     job.gl_clip = pl.relink_gl_clip;
     job.raster_discard = pl.relink_discard;
+    job.wide_targets = pl.relink_wide;
     if (g_relink_w3 && !pl.tess_hw && pl.lean) {
         for (int st = 0; st < 2; ++st) {
             const gcn::TranslateResult& meta = st ? pl.ps.meta() : pl.vs.meta();
@@ -10338,10 +10391,12 @@ VkPipeline relink_build(Precompiler& w, const PrecompileJob& job) {
             w.relink_spec_failed.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    if (job.w3_mask[1]) {
-        std::uint32_t words[32] = {};
+    if (job.w3_mask[1] || job.wide_targets != 0xff) {
+        std::uint32_t words[33] = {};
         std::copy(job.w3[1], job.w3[1] + 16, words);
         std::copy(job.stride[1], job.stride[1] + 16, words + 16);
+        words[32] = job.wide_targets;
+        if (job.wide_targets != 0xff) w.relinks_narrow.fetch_add(1, std::memory_order_relaxed);
         if (const VkPipeline fs = fragment_library(pl.ps.meta(), pl.ps.module, pl.set_layouts[1], job.layout, words)) {
             libraries[2] = fs;
         } else {
@@ -10612,6 +10667,7 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
         job.depth_clamp = pl->relink_clamp;
         job.gl_clip = pl->relink_gl_clip;
         job.raster_discard = pl->relink_discard;
+        job.wide_targets = pl->relink_wide;
         std::memcpy(job.w3, r.spec_w3, sizeof(job.w3));
         std::memcpy(job.stride, r.spec_stride, sizeof(job.stride));
         std::memcpy(job.w3_mask, r.spec_w3_mask, sizeof(job.w3_mask));
@@ -12689,12 +12745,14 @@ void precompile_report() {
     if (g_library_relink) {
         host_log("render: optimized relinks: %llu queued, %llu linked (%.1f s), %llu failed, %llu swapped in; %llu with the vertex "
                  "formats as constants, %llu with indexed loads' words 3 and strides (%llu of those libraries failed; %llu of %llu draws "
-                 "on such a pipeline had other words or strides and drew with the fast-linked one)",
+                 "on such a pipeline had other words or strides and drew with the fast-linked one), %llu with their fixed-point colour targets "
+                 "named (halves rounded without the clamp)",
                  static_cast<unsigned long long>(w.relinks_queued.load()), static_cast<unsigned long long>(w.relinks_done.load()),
                  w.relink_us.load() / 1e6, static_cast<unsigned long long>(w.relinks_failed.load()),
                  static_cast<unsigned long long>(w.relinks_adopted.load()), static_cast<unsigned long long>(w.relinks_specialized.load()),
                  static_cast<unsigned long long>(w.relinks_w3.load()), static_cast<unsigned long long>(w.relink_spec_failed.load()),
-                 static_cast<unsigned long long>(g_spec_w3_misses.load()), static_cast<unsigned long long>(g_spec_w3_draws.load()));
+                 static_cast<unsigned long long>(g_spec_w3_misses.load()), static_cast<unsigned long long>(g_spec_w3_draws.load()),
+                 static_cast<unsigned long long>(w.relinks_narrow.load()));
     }
     host_log("render: vertex shaders compiled at creation: %llu clip-varying twins and %llu without vertex inputs among them "
              "(BBHOST_PREDICT_VARIANTS)", static_cast<unsigned long long>(g_vs_clip_twins.load()),
@@ -12914,6 +12972,7 @@ bool link_gfx_pipeline(GfxPipeline& pl, const GfxFixedState& f, const VertexInpu
         pl.relink_clamp = f.depth_clamp;
         pl.relink_gl_clip = f.gl_clip_space;
         pl.relink_discard = f.rasterizer_discard;
+        pl.relink_wide = pl.ps.module && has_spec_constant(pl.ps.meta().spirv, gcn::kWideTargetSpecId) ? wide_targets(f.color_formats) : 0xff;
         pl.relink_pending = true;
     }
     return ok;
@@ -13223,6 +13282,16 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     t_library_owner = pl.name.c_str();
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo ps_wave{};
     const bool ps_sized = !linked && pl.ps.module && fragment_stage_wave(pl.ps.meta(), stages.back(), ps_wave);
+    // Built whole, the pixel shader has its targets' formats at once (linked,
+    // its optimized relink names them: relink_build).
+    static constexpr VkSpecializationMapEntry kWideEntry{gcn::kWideTargetSpecId, 0, 4};
+    std::uint32_t ps_wide = 0xff;
+    const VkSpecializationInfo ps_wide_spec{1, &kWideEntry, sizeof(ps_wide), &ps_wide};
+    const auto name_targets = [&](const std::vector<VkFormat>& formats) {
+        if (!pl.ps.module || !has_spec_constant(pl.ps.meta().spirv, gcn::kWideTargetSpecId)) return;
+        ps_wide = wide_targets(formats);
+        if (ps_wide != 0xff) stages.back().pSpecializationInfo = &ps_wide_spec;
+    };
 
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     if (vertex_input && (!pl.gs_native || pl.gs_es_input)) {  // Vulkan vertex input (a particle GS's ES reads its buffers itself)
@@ -13233,6 +13302,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     }
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     GfxFixedState f = fixed_state(s);
+    if (!linked) name_targets(f.color_formats);
     // Native+: the glow's addition takes the menu's Bloom as its blend constant (Lantern's scaled
     // glow; the draw sets the constant, draw_impl).
     pl.np_scaled_glow = pl.np_pass == nativeplus::Pass::GlowAdd && !f.blends.empty() && nativeplus::glow_add_blend(f.blends[0]);
@@ -13387,6 +13457,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
                 created = link_gfx_pipeline(pl, f, vertex_input);
             } else {
                 collect_stages();
+                name_targets(f.color_formats);
                 gpci.stageCount = static_cast<std::uint32_t>(stages.size());
                 gpci.pStages = stages.data();
                 ps_wave = {};

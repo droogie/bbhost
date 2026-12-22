@@ -200,6 +200,11 @@ constexpr std::uint32_t kCbW3SpecId = 80;
 // element index's multiply by a run-time stride (v_mul_lo_u32, a quarter-rate
 // instruction on AMD) becomes one by a constant.
 constexpr std::uint32_t kCbStrideSpecId = 96;
+// A pixel shader's colour targets that can hold a magnitude past half's
+// largest value (bit n: mrt n), for the rounding of the halves it packs itself
+// (gcn/half.h emit_rtz_half): every target by default, a pipeline's optimized
+// relink gives its own formats' (render.cpp wide_targets).
+constexpr std::uint32_t kWideTargetSpecId = 112;
 // Whether TranslateOptions::vertex_formats_from_params can serve these elements.
 inline bool vertex_formats_from_params_supported(const std::vector<VertexElement>& elements) {
     for (const VertexElement& el : elements) {
