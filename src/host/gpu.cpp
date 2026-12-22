@@ -16471,20 +16471,13 @@ bool timeline_poll(std::uint64_t need, std::uint64_t timeout_ns, const slow_call
 }
 
 // The waits for the timeline at the sites host_gpu_wait_completed_at names, by site: the waits, those whose value
-// bb-submit had not handed to the driver yet when the wait began, those the rule polled, those that ran out, and their
-// time (all, the longest). BBHOST_TIMELINE_SITES: 1 the catch-up's rule at stage 0's step and a CP write's wait (in the
-// driver where that is sound, else the value read and the thread asleep between reads); 0 (unset) the driver's wait
-// at every site, as before. The vblank's wait for its frame keeps the driver's either way: counted.
+// bb-submit had not handed to the driver yet when the wait began, those that ran out, and their time (all, the
+// longest). Each waits in the driver.
 const char* const kTimelineSiteName[kTimelineSites] = {"stage 0's catch-up step", "a CP write behind a label", "the vblank's frame"};
 struct TimelineSiteWaits {
-    std::atomic<std::uint64_t> n{0}, unsubmitted{0}, polled{0}, timeouts{0}, us{0}, longest_us{0};
+    std::atomic<std::uint64_t> n{0}, unsubmitted{0}, timeouts{0}, us{0}, longest_us{0};
 };
 TimelineSiteWaits g_site_waits[kTimelineSites];
-const int g_timeline_sites = [] {
-    const char* e = std::getenv("BBHOST_TIMELINE_SITES");
-    return e && *e ? std::atoi(e) : 0;
-}();
-constexpr slow_calls::Site kSiteValueSite{slow_calls::kSemaphoreValue, "a site's polled wait"};
 
 // BBHOST_GX_CATCH_UP=0: the GX layer's catch-ups are flushes, as before (the measurement's baseline).
 bool catch_up_on() {
@@ -16620,14 +16613,11 @@ bool host_gpu_wait_completed_at(int site, std::uint64_t need, std::uint64_t time
     if (site < 0 || site >= kTimelineSites || !g_timeline_on.load(std::memory_order_acquire)) return host_gpu_wait_completed(need, timeout_ns);
     TimelineSiteWaits& w = g_site_waits[site];
     const bool unsubmitted = stream_submitted_serial() < need;  // (submission need - 1 not handed to the driver yet)
-    const bool polled = g_timeline_sites && site != kTimelineVblank && !label_landing::waits_block() &&
-                        !g_device_lost.load(std::memory_order_relaxed);
     const std::uint64_t t0 = host_clock_monotonic_ns();
-    const bool done = polled ? timeline_poll(need, timeout_ns, kSiteValueSite) : host_gpu_wait_completed(need, timeout_ns);
+    const bool done = host_gpu_wait_completed(need, timeout_ns);
     const std::uint64_t us = (host_clock_monotonic_ns() - t0) / 1000;
     w.n.fetch_add(1, std::memory_order_relaxed);
     if (unsubmitted) w.unsubmitted.fetch_add(1, std::memory_order_relaxed);
-    if (polled) w.polled.fetch_add(1, std::memory_order_relaxed);
     if (!done) w.timeouts.fetch_add(1, std::memory_order_relaxed);
     w.us.fetch_add(us, std::memory_order_relaxed);
     for (std::uint64_t m = w.longest_us.load(std::memory_order_relaxed); us > m && !w.longest_us.compare_exchange_weak(m, us, std::memory_order_relaxed);) {
@@ -16636,14 +16626,14 @@ bool host_gpu_wait_completed_at(int site, std::uint64_t need, std::uint64_t time
 }
 
 std::string host_gpu_timeline_sites_report() {
-    std::string out = std::string("timeline waits by site (BBHOST_TIMELINE_SITES=") + (g_timeline_sites ? "1" : "0") + ", the driver's waits " +
-                      (label_landing::waits_block() ? "block" : "poll") + " here):";
+    std::string out = std::string("timeline waits by site (the driver's label waits ") + (label_landing::waits_block() ? "block" : "poll") +
+                      " here):";
     for (int k = 0; k < kTimelineSites; ++k) {
         const TimelineSiteWaits& w = g_site_waits[k];
         char b[256];
-        std::snprintf(b, sizeof(b), " %s %llu (the value not handed to the driver yet %llu, polled %llu, ran out %llu; %llu ms in all, the longest %llu us);",
+        std::snprintf(b, sizeof(b), " %s %llu (the value not handed to the driver yet %llu, ran out %llu; %llu ms in all, the longest %llu us);",
                       kTimelineSiteName[k], static_cast<unsigned long long>(w.n.load()), static_cast<unsigned long long>(w.unsubmitted.load()),
-                      static_cast<unsigned long long>(w.polled.load()), static_cast<unsigned long long>(w.timeouts.load()),
+                      static_cast<unsigned long long>(w.timeouts.load()),
                       static_cast<unsigned long long>(w.us.load() / 1000), static_cast<unsigned long long>(w.longest_us.load()));
         out += b;
     }
