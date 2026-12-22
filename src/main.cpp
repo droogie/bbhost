@@ -1126,7 +1126,7 @@ void hle_watch_arm_reads(std::uint64_t lo, std::uint64_t hi) {
 void hle_watch_report() {}
 #endif
 
-// --log: the log on, written to logsbhost-<date>-<time>.log beside the
+// --log: the log on, written to logs\bbhost-<date>-<time>.log beside the
 // exe, as run-bbhost.bat writes it - for a launch that cannot set
 // BBHOST_LOG=1 or redirect the output (a Steam shortcut's launch options).
 // The newest ten logs are kept. Before anything is logged, so the file has
