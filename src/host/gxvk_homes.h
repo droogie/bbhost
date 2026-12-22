@@ -66,15 +66,55 @@
 // against 114.3 / 119.0 / 123.2 without them, alternating, with more CPU, and
 // at a 60 cap the same) and with small
 // video memory under kSmallHomesFreeMiB free at the start (the pool's ~80 MiB
-// pushed a 4 GB card's images into host memory); elsewhere the pool has a
+// pushed a 4 GB card's images into host memory) - unless their homes lie in
+// host memory, as they do there by default since v0.2.40
+// (BBHOST_GXVK_HOMES_SMALL, below); elsewhere the pool has a
 // budget (128 MiB, or BBHOST_GXVK_HOMES_BUDGET_MB, which also turns the homes
 // on with less video memory free): a buffer made past it gets no home and
 // takes today's path for its life - decided at its creation, so no home is
 // ever taken from a buffer that has one.
+//
+// Homes in host memory (memory_for): where video memory is the system's (a
+// smaller integrated GPU: the Steam Deck's 1 GiB carve-out is full of images
+// and targets) or too small for the pool (a discrete card under
+// kSmallHomesFreeMiB free, or with tight memory), the pool's blocks can lie in
+// host memory instead - a host-visible, host-coherent memory type of a heap
+// that is not device-local, write-combined where the device has one - which
+// the GPU reads across its link (on an integrated GPU, the same DRAM). Nothing
+// else changes but a home's fill: its first bytes are written by the CPU into
+// the home itself at its first use, no staging copy and no transfer (the range
+// is new, or freed only once the work that read it had run). The copy-backs
+// stay GPU copies from the captures' ring in stream order: a home's place must
+// not move while the pool's commits, made 1-2 flips ahead, bind it - unless
+// they are settled (host/gxvk_homes_settle.h; BBHOST_GXVK_HOMES_FLUSH=cpu, and
+// unset on an integrated GPU): where the pool's segments are off, a copy-back
+// captured whole is bound from its capture until the CPU copies it into the
+// home, once nothing in flight reads the home's old bytes - no GPU copy,
+// transfer batch or barrier for it.
+// BBHOST_GXVK_HOMES_APU (0 / 1 / 2): the homes on an integrated GPU -
+// device-local where it has 8 GiB of video memory or more, else in host memory
+// - and on by default there at any frame rate (its CPU time is its GPU's
+// power, and the homes take the copy-version lookups off the command
+// processor); 2 makes them there in compare mode. BBHOST_GXVK_HOMES_SMALL
+// (0 / 1 / 2): the homes in host memory on a discrete card under
+// kSmallHomesFreeMiB free or with tight memory, by default; 2 the same in
+// compare mode; 0 the rule before (off there, Windows' run commit on). Unset
+// since v0.2.40 it is 1 under kSmallHomesFreeMiB free and 0 with tight memory
+// (RuleSwitches::tight): there GX's buffers stay on today's path and the pool's
+// segments with them, so under Windows the run commit would give way to the
+// homes alone - not measured yet. BBHOST_GXVK_HOMES_RATE (0 / 1 / 2): the default at 60
+// fps and below where the run commit is not on by the platform's default
+// (Linux) - 1, on, unset since v0.2.36; 0 the rule before (above 60 only); 2
+// compare there. _APU unset is 1 on a smaller integrated GPU under Linux (the
+// Steam Deck; unset_for), 0 under Windows and on one with 8 GiB of video memory
+// or more; 0 keeps the rule before it.
+// BBHOST_GXVK_HOMES_MEMORY=device|host picks the memory wherever homes are
+// made (a measurement: the bus's cost of constants in host memory).
 #pragma once
 
 #include <atomic>
 #include <cstdint>
+#include <string_view>
 
 namespace gxvk_homes {
 
@@ -88,7 +128,9 @@ Mode env_mode();
 // the copy-back captures, as 1 turns them on - only where the frame rate can
 // gain from them: a graphics card with room, or with small video memory and
 // kSmallHomesFreeMiB or more free at the start (the device rule above: no
-// integrated GPU, no tight memory), with the pool's threads from the process's
+// integrated GPU, no tight memory) - and since v0.2.40 a discrete card with less
+// free, its homes in host memory (BBHOST_GXVK_HOMES_SMALL unset or 1; with tight
+// memory only at 1) - with the pool's threads from the process's
 // CPUs (host/gxvk_lists.h pool_threads_for: two from 16 hardware threads, one
 // from 8, none under 8 - the homes alone there), and a frame rate above 60 (a
 // fixed rate above 60, or Display-Limited on a display above 60 Hz) where the
@@ -171,6 +213,191 @@ constexpr bool run_commit_gives_way(bool bound, bool run_commit_by_default) {
     return bound && run_commit_by_default;
 }
 
+// ---- The setups the rule above keeps off, and where their homes lie (BBHOST_GXVK_HOMES_RATE, _APU, _SMALL, _MEMORY) ----
+
+// Where a home's memory lies (kNone: no homes made).
+enum class Memory : int { kNone = 0, kDevice = 1, kHost = 2 };
+
+// The device as the homes see it: the memory policy's classes (host/memory_policy.h device_of; gpu.cpp
+// memory_tight, small_vram) and the video memory free at the start (BBHOST_TEST_VRAM_MB's limit when a smaller card
+// is acted out).
+struct DeviceInfo {
+    bool integrated = false;       // an integrated GPU
+    bool integrated_room = false;  // ... with 8 GiB of video memory or more, and not tight (kIntegratedRoomy)
+    bool tight = false;            // all heaps under 12 GiB
+    bool small_vram = false;       // a discrete GPU under 7,680 MiB free at the start
+    unsigned long long free_mib = 0;
+};
+
+// BBHOST_GXVK_HOMES_RATE, _APU and _SMALL as read: 0 the rule before them (v0.2.35's), 1 the setup's homes (on by
+// default there), 2 made in compare mode there (today's path bound, each binding checked against the home's mirror).
+// _SMALL says for two setups, `small` (a discrete card under kSmallHomesFreeMiB free) and `tight` (a discrete card with
+// tight memory): set, the same for both; unset, each its own (rule_switches).
+struct RuleSwitches {
+    int rate = 0, apu = 0, small = 0, tight = 0;
+};
+// The switches unset: BBHOST_GXVK_HOMES_RATE 1 since v0.2.36 - with a card with room the homes are on by default at
+// 60 fps and below under Linux too (an RTX 4070 at a true 60 at six places and at 30 at three: the frame rate, the
+// slowest frames and the process's CPU within their run-to-run noise) - _SMALL 1 since v0.2.40 under
+// kSmallHomesFreeMiB free - a 4 GB card acted out (BBHOST_TEST_VRAM_MB=2950, 1080p) ran 1.9-2.7% faster uncapped on an
+// RTX 4070 under Linux and 1.6% faster on an RTX 3070 Ti Laptop GPU under Windows (against the run commit), level at 60
+// on both - and 0 with tight memory, which that act-out was not (BBHOST_TIGHT_MEMORY=1 acts it out) - and _APU 0 but on
+// a smaller integrated GPU under Linux (unset_for).
+constexpr RuleSwitches kRuleSwitchesUnset{1, 0, 1, 0};
+// The switches unset on a device and platform: kRuleSwitchesUnset, with _APU 1 on a smaller integrated GPU under Linux -
+// under 8 GiB of video memory, or tight: its homes in host memory, settled by the CPU (BBHOST_GXVK_HOMES_FLUSH unset) -
+// since v0.2.40.
+// On a Steam Deck (alternating runs at its 30 and 60 fps profiles, Old Yharnam, the Nightmare of Mensis and Central
+// Yharnam, both orders of the runs at 30) they took 0.1-0.4 ms of GPU time a frame off, the frame rate, the slowest
+// frames and the APU's power the same, and the command processor's time the same but at Central Yharnam at 60
+// (+0.15-0.25 ms), for 112 MiB of host memory (the homes' blocks and the captures' ring).
+// Under Windows a smaller integrated GPU keeps 0 until measured there (the run commit on by default, which the homes
+// make give way), and so does an integrated GPU with room on either platform until measured with today's code (the
+// Radeon 680M under Windows: +0.3-0.6% at v0.2.35). `windows_host`: the build's platform (homes_decide).
+constexpr bool smaller_integrated(const DeviceInfo& d) { return d.integrated && !(d.integrated_room && !d.tight); }
+constexpr RuleSwitches unset_for(const DeviceInfo& d, bool windows_host) {
+    RuleSwitches s = kRuleSwitchesUnset;
+    if (smaller_integrated(d) && !windows_host) s.apu = 1;
+    return s;
+}
+// A switch's value from its variable's text: `unset` when unset or empty, 1 for "1", 2 for "2" or "compare", 0 for
+// anything else (0 itself: the rule before them).
+constexpr int rule_switch_value(const char* text, int unset) {
+    if (!text || !*text) return unset;
+    if (std::string_view(text) == "compare") return 2;
+    return text[0] == '1' ? 1 : text[0] == '2' ? 2 : 0;
+}
+// The switches from their variables' texts (BBHOST_GXVK_HOMES_RATE, _APU, _SMALL; null when unset): each unset its
+// `unset` value (kRuleSwitchesUnset, or the device's: unset_for), _SMALL's for both of its setups - so unset it lets in
+// small video memory alone, and set it says for tight memory too.
+constexpr RuleSwitches rule_switches(const char* rate, const char* apu, const char* small, const RuleSwitches& unset = kRuleSwitchesUnset) {
+    RuleSwitches s;
+    s.rate = rule_switch_value(rate, unset.rate);
+    s.apu = rule_switch_value(apu, unset.apu);
+    s.small = rule_switch_value(small, unset.small);
+    s.tight = rule_switch_value(small, unset.tight);
+    return s;
+}
+
+// The memory homes take on a device: device-local on a discrete GPU with room, or with small video memory from
+// kSmallHomesFreeMiB free (or under it with BBHOST_GXVK_HOMES_BUDGET_MB, as before), and on an integrated GPU with
+// 8 GiB of video memory or more (as GX's buffer copies already are there); host memory on a smaller integrated GPU,
+// with tight memory, and on a discrete card under kSmallHomesFreeMiB free without a budget. BBHOST_GXVK_HOMES_MEMORY
+// (`forced`) wins.
+constexpr Memory memory_for(const DeviceInfo& d, bool budget_given, Memory forced = Memory::kNone) {
+    if (forced != Memory::kNone) return forced;
+    if (d.integrated) return d.integrated_room && !d.tight ? Memory::kDevice : Memory::kHost;
+    if (d.tight) return Memory::kHost;
+    return small_refused(d.small_vram, d.free_mib, budget_given) ? Memory::kHost : Memory::kDevice;
+}
+
+// Whether homes may be made on the device at all (BBHOST_GXVK_HOMES=1 or compare, or the default): the device rule
+// of before - none on an integrated GPU, with tight memory, or under kSmallHomesFreeMiB free without a budget -
+// unless the setup's switch lets them in there (_APU on an integrated GPU, _SMALL's two on a discrete card: `tight`
+// with tight memory, `small` under kSmallHomesFreeMiB free - both where both hold), or a memory is forced. With every
+// switch 0 it answers as homes_bound's device test did.
+constexpr bool homes_allowed(const DeviceInfo& d, bool budget_given, const RuleSwitches& s, bool memory_forced) {
+    if (memory_forced) return true;
+    if (d.integrated) return s.apu != 0;
+    if (d.tight && s.tight == 0) return false;
+    if (small_refused(d.small_vram, d.free_mib, budget_given)) return s.small != 0;
+    return true;
+}
+
+// The default's reasons with each setup's homes let in (`rate`, `apu`, `small`, `tight`) or not: default_off's reasons,
+// less those the switches take away. With all four false it is default_off. An integrated GPU with its homes let in has
+// no frame-rate reason: its command processor's CPU time is its GPU's power at any rate.
+constexpr unsigned default_off_at(const DeviceInfo& d, bool budget_given, int fps, bool run_commit_set, bool run_commit_by_default, bool rate,
+                                  bool apu, bool small, bool tight) {
+    unsigned off = 0;
+    if (d.integrated) {
+        if (!apu) off |= kDefaultOffIntegrated | (d.tight ? kDefaultOffTight : 0u);
+    } else {
+        if (d.tight && !tight) off |= kDefaultOffTight;
+        if (small_refused(d.small_vram, d.free_mib, budget_given) && !small) off |= kDefaultOffSmall;
+    }
+    if (fps <= kDefaultAboveFps && !run_commit_by_default && !rate && !(d.integrated && apu)) off |= kDefaultOffRate;
+    if (run_commit_set) off |= kDefaultOffRunCommit;
+    return off;
+}
+
+// Whether the device keeps GX's buffers on today's path by its own default (host/memory_policy.h: a smaller
+// integrated GPU, tight memory): there the pool's segments stay off with the homes on - its list mode stops at every
+// vertex record no GX buffer's handle binds - and so does the part machinery they need (gpu.cpp, homes_decide).
+constexpr bool device_keeps_buffers(const DeviceInfo& d) { return (d.integrated && !d.integrated_room) || d.tight; }
+
+// The default (BBHOST_GXVK_HOMES unset): off with its reasons, bound by handle, or - where a switch at 2 lets in what
+// it keeps off at 0 - made in compare mode.
+enum class Default : int { kOff, kBound, kCompare };
+struct DefaultIs {
+    Default is = Default::kOff;
+    unsigned off = 0;  // its reasons when off
+};
+constexpr DefaultIs default_at(const DeviceInfo& d, bool budget_given, int fps, bool run_commit_set, bool run_commit_by_default,
+                               const RuleSwitches& s) {
+    const unsigned now =
+        default_off_at(d, budget_given, fps, run_commit_set, run_commit_by_default, s.rate != 0, s.apu != 0, s.small != 0, s.tight != 0);
+    if (now) return {Default::kOff, now};
+    const unsigned at1 =
+        default_off_at(d, budget_given, fps, run_commit_set, run_commit_by_default, s.rate == 1, s.apu == 1, s.small == 1, s.tight == 1);
+    return {at1 ? Default::kCompare : Default::kBound, 0u};
+}
+// Whether the homes end bound by handle: the default where it binds, BBHOST_GXVK_HOMES=1 wherever homes may be made.
+constexpr bool bound_at(Mode homes, const DefaultIs& def, bool allowed) {
+    if (homes == Mode::kAuto) return def.is == Default::kBound;
+    return homes == Mode::kHandle && allowed;
+}
+
+// The homes' memory policy: decided once with the device (gpu homes_decide), before any home is made, and fixed for
+// the run, so it is read without a lock after it. Every kind of home GX's buffers get takes its blocks from it - the
+// memory (gpu homes_block_make) - and its room from its kind's line of the budget (gpu homes_budget_take/_give): the
+// constant buffers' homes here, stage 4b's S5 homes for GX's dynamic vertex and index buffers next, which add their
+// own line, not a second policy.
+enum class Kind : int { kConstant = 0, kVertex = 1, kKinds = 2 };
+// When the copy-backs pending into homes are put in place (BBHOST_GXVK_HOMES_FLUSH): at the next pass's start - so the
+// draws of the passes after it bind the home itself, which the pool's commits need (a home with a copy pending stops
+// them) - or deferred, as the copy versions are, to the next transfer batch, dispatch or submission (or a binding across
+// a pending copy's edge), the draws meanwhile binding the copy's source (the capture): about a third of the transfer
+// batches (an RTX 4070 at a true 60: 14.6 batches of the homes' copies a flip against the copy versions' 4.7 on the
+// old path). kAuto defers while the pool commits nothing (resting, or off). Homes in host memory on a discrete GPU
+// defer: each of their batches reads and writes host memory across the link, which an RTX 2060's device losses fell in.
+// kCpu (settled homes, host/gxvk_homes_settle.h; unset, an integrated GPU's homes in host memory): homes in host
+// memory, where the pool's segments are off, take no GPU copy for a copy-back captured whole - the bindings take its
+// capture until the CPU copies it into the home at the retire of the last submission that read the home's own bytes;
+// the copies the captures miss defer as kDefer's. The captures' ring then lies in host-cached memory (the CPU reads it
+// to settle) and so do the homes, as the copy versions' and the imports' constant buffers do where homes are off.
+enum class Flush : int { kPass = 0, kDefer = 1, kAuto = 2, kCpu = 3 };
+struct MemoryPolicy {
+    Memory memory = Memory::kNone;           // where every home's blocks lie
+    std::uint32_t memory_type = 0xffffffffu;  // host memory: the Vulkan memory type its blocks take (device-local: create_dev_buffer's)
+    std::uint64_t line[static_cast<int>(Kind::kKinds)] = {};  // bytes each kind's homes may hold in ranges taken (0: none)
+    Flush flush = Flush::kPass;              // when the pending copy-backs into homes are put in place
+};
+// The flush by the switch's value (null or empty: unset), the homes' memory and the GPU (`integrated`): unset, homes in
+// host memory on an integrated GPU are settled by the CPU (kCpu: the GPU reads the DRAM the CPU writes, so a copy-back
+// takes no GPU copy or transfer batch), on a discrete GPU they defer (the CPU would write across its link), and
+// device-local memory flushes at each pass's start (as before). "cpu" only with homes in host memory (the CPU writes
+// them): with device-local ones it defers.
+constexpr Flush flush_for(const char* env, Memory memory, bool integrated) {
+    if (env && *env) {
+        if (env[0] == 'd') return Flush::kDefer;  // "defer"
+        if (env[0] == 'a') return Flush::kAuto;   // "auto"
+        if (env[0] == 'p') return Flush::kPass;   // "pass"
+        if (env[0] == 'c') return memory == Memory::kHost ? Flush::kCpu : Flush::kDefer;  // "cpu"
+    }
+    if (memory == Memory::kHost) return integrated ? Flush::kCpu : Flush::kDefer;
+    return Flush::kPass;
+}
+// The policy once the homes are made (made_on: 1, compare, or the default's); before, or with no homes, Memory::kNone
+// and no lines.
+const MemoryPolicy& memory_policy();
+// The constant buffers' line: 128 MiB, 96 on a smaller integrated GPU (host memory the system shares), or
+// BBHOST_GXVK_HOMES_BUDGET_MB.
+constexpr std::uint64_t constant_line_mib(const DeviceInfo& d, Memory m, bool budget_given, std::uint64_t budget_mib) {
+    if (budget_given) return budget_mib;
+    return d.integrated && m == Memory::kHost ? 96 : 128;
+}
+
 // The handle in a holder's +0x14: the tag, the entry's generation (8 bits) and
 // its index (20 bits). Stage 1b's handles have tag 0xa.
 constexpr std::uint32_t kTag = 0xb0000000u, kTagMask = 0xf0000000u;
@@ -179,6 +406,29 @@ inline bool is_handle(std::uint32_t w) { return (w & kTagMask) == kTag; }
 inline std::uint32_t handle_of(std::uint32_t index, std::uint32_t gen) { return kTag | ((gen & 0xff) << kIndexBits) | index; }
 inline std::uint32_t handle_index(std::uint32_t h) { return h & kIndexMask; }
 inline std::uint32_t handle_gen(std::uint32_t h) { return (h >> kIndexBits) & 0xff; }
+
+// The splice's second look at a home a pool thread's list-mode draw read (stage 4b.1b). The draw is committed beside
+// the command processor, which may put a copy into the home, end it, or take it back and make it again before it
+// reaches the draw's token; the splice asks each home the draw noted, as it stands there (render.cpp, both splices).
+// A home bound by handle (homes_bind_locked: a constant buffer GX's records name) is noted by its handle, and holds
+// while it has the generation it was bound at, live or ended (a draw recorded before its buffer's end still binds it),
+// filled, with no copy pending into it. A home a range is read inside by address (the pool's homes_holding_locked) is
+// noted with kAddrTag, and holds only while it is still the home the command processor's own lookup would find there:
+// the same generation, live, filled, no copy pending, and none of the homes' events waiting (`events_waiting`: that
+// lookup would take them first, and a newer home made over the range ends this one; the splice takes none itself - an
+// end can copy a home back, which ends the pass) - until 2026-11-16 such a home was noted nowhere, and a copy put into
+// it between the pool's look and the splice left the spliced draw reading the bytes from before it, where the draw in
+// order read the copy's.
+constexpr std::uint32_t kAddrTag = 0xc0000000u;
+constexpr std::uint32_t addr_note(std::uint32_t index, std::uint32_t gen) { return kAddrTag | ((gen & 0xff) << kIndexBits) | (index & kIndexMask); }
+constexpr bool noted_by_address(std::uint32_t note) { return (note & kTagMask) == kAddrTag; }
+// A home's word: its generation << 8 | its state (gxvk_homes_vk.cpp Home::word).
+enum HomeState : std::uint32_t { kHomeFree = 0, kHomeLive = 1, kHomeEnded = 2, kHomeMapped = 3 };
+constexpr bool splice_holds(std::uint32_t note, std::uint32_t word, bool filled, std::uint32_t pending, bool events_waiting) {
+    const std::uint32_t state = word & 0xff;
+    if (((word >> 8) & 0xff) != ((note >> kIndexBits) & 0xff) || !filled || pending) return false;
+    return noted_by_address(note) ? state == kHomeLive && !events_waiting : state == kHomeLive || state == kHomeEnded;
+}
 
 // The pool's blocks: a home is a range of one. A binding by handle binds its
 // block whole, the home's place in the dwords' bias (one descriptor for every
@@ -193,6 +443,9 @@ inline bool made_on() { return g_made.load(std::memory_order_relaxed); }
 // Whether bindings take the homes (1), rather than only check them (compare).
 extern std::atomic<bool> g_bind;
 inline bool bind_on() { return g_bind.load(std::memory_order_relaxed); }
+// Whether the homes are kept beside today's path and checked against it: BBHOST_GXVK_HOMES=compare, or a setup's
+// switch (BBHOST_GXVK_HOMES_RATE, _APU, _SMALL) at 2 where the default lets them in.
+inline bool compare_on() { return made_on() && !bind_on(); }
 
 // Why a buffer got no home, and why a binding with a handle took today's path.
 enum NoHome : int {

@@ -21,6 +21,8 @@
 #include "host/import_mode.h"
 #include "host/import_prefetch.h"
 #include "host/memory_policy.h"
+#include "host/host_completions.h"
+#include "decomp/gx/pool_check.h"
 #include "host/host_lists.h"
 #include "host/import_retire.h"
 #include "host/import_table.h"
@@ -29,6 +31,7 @@
 #include "host/shader_patch.h"
 #include "host/shaders/gpu_stall.spv.h"
 #include "host/shader_bundles.h"
+#include "host/shader_cache_files.h"
 #include "host/shader_overrides.h"
 #include "host/translation_cache.h"
 #include "host/twin_filter.h"
@@ -242,6 +245,7 @@ constexpr slow_calls::Site kLandingValueSite{slow_calls::kSemaphoreValue, "the l
 constexpr slow_calls::Site kLandingWaitSite{slow_calls::kWaitSemaphores, "the label landing"};
 constexpr slow_calls::Site kPresentReadsSite{slow_calls::kSemaphoreValue, "the presenter's copy"};
 constexpr slow_calls::Site kTimelineValueSite{slow_calls::kSemaphoreValue, "the timeline"};
+constexpr slow_calls::Site kCompletionsValueSite{slow_calls::kSemaphoreValue, "the host completions"};
 constexpr slow_calls::Site kTimelineWaitSite{slow_calls::kWaitSemaphores, "the timeline"};
 constexpr slow_calls::Site kPresenterTicketSite{slow_calls::kSubmitted, "the presenter's copy"};
 constexpr slow_calls::Site kFrameSubmittedSite{slow_calls::kSubmitted, "the frame's submissions"};
@@ -548,6 +552,10 @@ constexpr VkBufferUsageFlags kImportUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                                             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 
+// The heap the guest memory's imports lie in: the first import's memory type's (-1 before any); the retire's budget
+// line in play reads the driver's numbers for it (BBHOST_IMPORT_RETIRE_AT=loads).
+std::atomic<int> g_import_heap{-1};
+
 void free_import(Chunk& c) {
     if (c.buffer) vkDestroyBuffer(g.device, c.buffer, nullptr);
     if (c.memory) vkFreeMemory(g.device, c.memory, nullptr);
@@ -588,7 +596,10 @@ VkResult host_span(Chunk& c, void* ptr, std::uint64_t size) {
     mai.allocationSize = size;
     mai.memoryTypeIndex = type;
     MemOwner own_mem("guest memory imports");
+    if (g_import_heap.load(std::memory_order_relaxed) < 0)
+        g_import_heap.store(static_cast<int>(g.mem_props.memoryTypes[type].heapIndex), std::memory_order_relaxed);
     if (const VkResult r = vkAllocateMemory(g.device, &mai, nullptr, &c.memory); r != VK_SUCCESS) return r;
+    note_import_memory(type, 0);  // (as host pointers)
     return vkBindBufferMemory(g.device, c.buffer, c.memory, 0);
 }
 
@@ -662,12 +673,15 @@ VkDeviceMemory dmabuf_memory(std::uint64_t offset, std::uint64_t size, std::uint
     mai.memoryTypeIndex = type;
     VkDeviceMemory m = VK_NULL_HANDLE;
     MemOwner own_mem("guest memory imports");
+    if (g_import_heap.load(std::memory_order_relaxed) < 0)
+        g_import_heap.store(static_cast<int>(g.mem_props.memoryTypes[type].heapIndex), std::memory_order_relaxed);
     if (const VkResult r = vkAllocateMemory(g.device, &mai, nullptr, &m); r != VK_SUCCESS) {
         host_log("gpu: importing a dma-buf of %llu MiB at +%llu MiB of direct memory failed: %d", static_cast<unsigned long long>(size >> 20),
                  static_cast<unsigned long long>(offset >> 20), r);
         close(fd);
         return VK_NULL_HANDLE;
     }
+    note_import_memory(type, 1);  // (as dma-bufs)
     return m;
 }
 
@@ -884,6 +898,15 @@ VKAPI_ATTR VkBool32 VKAPI_CALL va_binding_callback(VkDebugUtilsMessageSeverityFl
 const import_retire::Switch g_retire =
     import_retire::parse(nullptr, std::getenv("BBHOST_IMPORT_RETIRE_S"), std::getenv("BBHOST_IMPORT_RETIRE_MB"));
 std::atomic<int> g_retire_mode{0};
+// When they go (host/import_retire.h When; the memory policy decides it with the device, host/memory_policy.h, and
+// BBHOST_IMPORT_RETIRE_AT wins): kLoads at a load, and in play only over the driver's budget line - by default on a
+// smaller integrated GPU under Linux; kAnytime at any check. kAnytime until the policy is decided.
+std::atomic<int> g_retire_when{import_retire::kAnytime};
+// When the loading screen now up came (steady ms; host_gpu_set_loading).
+std::atomic<std::uint64_t> g_loading_began_ms{0};
+// With kLoads: the imports let go at loads and in play over the line (their MiB), and the checks in play that read the
+// driver's budget.
+std::uint64_t g_retire_load_n = 0, g_retire_load_bytes = 0, g_retire_play_n = 0, g_retire_play_bytes = 0, g_retire_budget_reads = 0;
 // The command processor's clock at its last submission (steady ms): what a use
 // stamps on its windows, without a clock read of its own.
 std::atomic<std::uint64_t> g_import_now_ms{0};
@@ -1675,12 +1698,28 @@ void let_go_idle_import_locked(std::uint32_t index, Chunk* c, std::uint64_t now)
     g_import_retire_gen.fetch_add(1, std::memory_order_relaxed);
 }
 
+// The driver's numbers for the imports' heap (BBHOST_IMPORT_RETIRE_AT=loads in play): its usage and budget, 0 and 0
+// where the driver tells neither (VK_EXT_memory_budget) or before any import.
+void import_heap_budget(std::uint64_t& used, std::uint64_t& budget) {
+    used = budget = 0;
+    const int h = g_import_heap.load(std::memory_order_relaxed);
+    if (h < 0 || !g.has_memory_budget || !g.phys) return;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT mb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    mp.pNext = &mb;
+    vkGetPhysicalDeviceMemoryProperties2(g.phys, &mp);
+    used = mb.heapUsage[h];
+    budget = mb.heapBudget[h];
+}
+
 // After every submission (submit_locked) - no recording and no run open, and
 // the dead imports go to the slot the next recording fills: the clock the
 // uses stamp, and once a second the window imports none of whose windows was
-// used for BBHOST_IMPORT_RETIRE_S let go (=1) or counted (=2). One a merge's
-// page-table view still moves over, or a copy version names, waits for a later
-// check.
+// used for BBHOST_IMPORT_RETIRE_S let go (=1) or counted (=2) - with
+// BBHOST_IMPORT_RETIRE_AT=loads, at a load those the area left behind, and in
+// play only over the driver's budget line (host/import_retire.h plan_at). One a
+// merge's page-table view still moves over, or a copy version names, waits for
+// a later check.
 void retire_idle_imports_locked() {
     if (!g_retire_mode.load(std::memory_order_relaxed) || imports_whole()) return;
     const std::uint64_t now = static_cast<std::uint64_t>(std::max<std::int64_t>(steady_ms(), 1));
@@ -1688,6 +1727,20 @@ void retire_idle_imports_locked() {
     static std::uint64_t last = 0;
     if (now - last < 1000) return;
     last = now;
+    const bool loading = loading_screen_now();
+    std::uint64_t heap_used = 0, heap_budget = 0;
+    const int when = g_retire_when.load(std::memory_order_relaxed);
+    if (when == import_retire::kLoads && !loading) {
+        import_heap_budget(heap_used, heap_budget);
+        ++g_retire_budget_reads;
+    }
+    static std::uint64_t last_play_let_go = 0;
+    const import_retire::Plan plan = import_retire::plan_at(g_retire, when, loading, now, g_loading_began_ms.load(std::memory_order_relaxed),
+                                                            heap_used, heap_budget, last_play_let_go);
+    if (!plan.check) {
+        if (g_retire_mode.load(std::memory_order_relaxed) == 1) count_lagging_tables_locked();  // (the census, once a second as before)
+        return;
+    }
     ++g_retire_checks;
     std::uint64_t idle_now = 0, let_go = 0;
     std::vector<Chunk*> idle;
@@ -1698,7 +1751,7 @@ void retire_idle_imports_locked() {
             Chunk* c = up.get();
             std::uint32_t a = 0, b = 0;
             if (!import_windows_of(*c, a, b)) continue;
-            if (!import_retire::idle(d.window, d.table, d.used_ms, a, b, c, now, g_retire.after_ms)) continue;
+            if (!import_retire::idle(d.window, d.table, d.used_ms, a, b, c, now, plan.after_ms)) continue;
             if (copy_versions_name_buffer_locked(c->buffer)) {
                 ++g_retire_skipped;
                 continue;
@@ -1708,8 +1761,11 @@ void retire_idle_imports_locked() {
         for (Chunk* c : idle) {
             idle_now += c->size;
             if (g_retire_mode.load(std::memory_order_relaxed) == 1) {
-                if (!import_retire::fits(let_go, g_retire.per_check)) continue;  // the next check's
+                if (!import_retire::fits(let_go, plan.per_check)) continue;  // the next check's
                 let_go += c->size;
+                (plan.at_load ? g_retire_load_n : g_retire_play_n) += 1;
+                (plan.at_load ? g_retire_load_bytes : g_retire_play_bytes) += c->size;
+                if (!plan.at_load && when == import_retire::kLoads) last_play_let_go = now;
                 let_go_idle_import_locked(k, c, now);
                 continue;
             }
@@ -2536,9 +2592,12 @@ const Chunk* import_anon(std::uint64_t va, std::uint64_t len) {
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.pNext = &ext;
     bci.size = len;
+    // Transfer-destination usage too, as a direct-memory import's (kImportUsage): locate() hands this buffer out for any
+    // range in the mapping, so a fill or a copy whose destination lies there (a label, a WRITE_DATA, a DMA, a GDS
+    // counter's start) is recorded into it - legal only with the usage.
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+                VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     if (vkCreateBuffer(g.device, &bci, nullptr, &c.buffer) != VK_SUCCESS) return nullptr;
     VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
     imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
@@ -2567,6 +2626,7 @@ const Chunk* import_anon(std::uint64_t va, std::uint64_t len) {
         }
         return nullptr;
     }
+    note_import_memory(type, 2);  // (as flexible mappings)
     vkBindBufferMemory(g.device, c.buffer, c.memory, 0);
     VkBufferDeviceAddressInfo bai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     bai.buffer = c.buffer;
@@ -3075,20 +3135,111 @@ bool create_dev_buffer(DevBuffer& b, std::uint64_t size, bool host_visible, bool
     return true;
 }
 
+bool create_buffer_in_type(DevBuffer& b, std::uint64_t size, std::uint32_t type) {
+    // (The physical device's own memory properties: a GX thread may make a home's block while the device's are still
+    // being read into g.mem_props, init_locked having decided the homes first.)
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(g.phys, &mp);
+    if (type >= mp.memoryTypeCount) return false;
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    if (vkCreateBuffer(g.device, &bci, nullptr, &b.buffer) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(g.device, b.buffer, &req);
+    std::uint32_t t = type;
+    if (!((req.memoryTypeBits >> t) & 1)) {
+        // Another type with the same properties in a heap of the same kind.
+        const VkMemoryType& want = mp.memoryTypes[type];
+        const VkMemoryHeapFlags heap = mp.memoryHeaps[want.heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+        t = UINT32_MAX;
+        for (std::uint32_t i = 0; i < mp.memoryTypeCount && t == UINT32_MAX; ++i) {
+            const VkMemoryType& m = mp.memoryTypes[i];
+            if (((req.memoryTypeBits >> i) & 1) && m.propertyFlags == want.propertyFlags &&
+                (mp.memoryHeaps[m.heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == heap)
+                t = i;
+        }
+    }
+    VkMemoryAllocateFlagsInfo flags{};
+    flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &flags;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = t;
+    if (t == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &b.memory) != VK_SUCCESS) {
+        vkDestroyBuffer(g.device, b.buffer, nullptr);
+        b.buffer = VK_NULL_HANDLE;
+        return false;
+    }
+    vkBindBufferMemory(g.device, b.buffer, b.memory, 0);
+    VkBufferDeviceAddressInfo bai{};
+    bai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    bai.buffer = b.buffer;
+    b.address = vkGetBufferDeviceAddress(g.device, &bai);
+    b.size = size;
+    b.in_host = !(mp.memoryHeaps[mp.memoryTypes[t].heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT);
+    if (mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) vkMapMemory(g.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.map);
+    if (g_va_trace) {
+        const char* owner = bb_memory_owner_now();
+        va_note("buffer made", b.address, b.size, b.map ? 1 : 0, b.in_host ? 1 : 0, owner ? owner : "(no owner)");
+    }
+    return true;
+}
+
 // Whether the rings the CPU writes and every draw's shaders read - the
 // constant-buffer copies (render.cpp's scratch ring: 87% of the constant
-// buffers bound in an RTX 5090's log) and the params ring - go in video
-// memory the CPU can write, on a discrete GPU. In host memory (as on the
-// integrated GPU they were measured on, where it is the same RAM) every
-// shader's constant reads crossed the bus. BBHOST_RINGS_IN_VRAM=0: host memory.
-// Each one goes there only while the heap's budget leaves room for it
-// (ring_fits_budget); =1 puts them there whatever the budget says (a
-// measurement).
+// buffers bound in an RTX 5090's log), the params ring, the copy-back
+// captures, the rewritten vertex data's ring and the middleware's geometry
+// copies - go in video memory the CPU can write, on a discrete GPU. In host
+// memory (as on the integrated GPU they were measured on, where it is the
+// same RAM) every shader's constant reads cross the bus.
+// On every discrete GPU by default (rings_in_vram_by_default, host/ring_budget.h),
+// NVIDIA's under Windows included, as in every release up to v0.2.39.
+// BBHOST_RINGS_IN_VRAM=0 keeps them in host memory, for the device losses this
+// placement was once taken out for: in November an RTX 3070 Ti Laptop GPU
+// under Windows (resizable BAR; two drivers) lost the device in loading
+// screens, every time in the depth-of-field mask's draw, one warp waiting on
+// loads that never came back - the draw read its constants, params and
+// geometry from these buffers in video memory the CPU writes. With them in
+// host memory: 0 losses in 1,870 loading screens against 5 in 1,484 as they
+// were, same build, same tour; the cause never shown (players' RTX 2060s
+// under Windows, no resizable BAR, lost the device in the same
+// post-processing at loading screens: consistent with it, not shown either).
+// Host memory costs that laptop 3.2-3.3% of its frame rate where the GPU sets
+// the pace (1080p uncapped, measured against v0.2.39 at three places; nothing
+// at 60), and an RTX 4070 without resizable BAR under Linux 5-17% uncapped at
+// 2560x1600 (Old Yharnam 17%, the Nightmare of Mensis 8%, Central Yharnam 5%).
+// Several releases since ran with them in video memory, the laptop's loading
+// screens in them with no such loss.
+// BBHOST_RINGS_IN_VRAM=1: video memory on any discrete GPU, whatever the
+// budget says (a measurement); =0: host memory everywhere. Each one goes there
+// only while the heap's budget leaves room for it (ring_fits_budget).
 bool rings_in_vram() {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_RINGS_IN_VRAM");
-        if (e && *e) return e[0] == '1';
-        return !g.integrated;
+        if (e && *e) {
+            const bool vram = e[0] == '1';
+            if (!vram)
+                host_log("gpu: the rings the CPU writes in host memory (BBHOST_RINGS_IN_VRAM=0): every shader's constant reads cross the "
+                         "bus - the placement for a GPU that stops responding in loading screens with them in video memory, a few "
+                         "percent of the frame rate where the GPU sets the pace");
+            return vram;
+        }
+#if defined(_WIN32)
+        constexpr bool kWindowsHost = true;
+#else
+        constexpr bool kWindowsHost = false;
+#endif
+        const bool vram = rings_in_vram_by_default(g.integrated);
+        if (vram && kWindowsHost && g.vendor_id == 0x10de)
+            host_log("gpu: the rings the CPU writes in video memory, by the heap's budget, as on every discrete GPU "
+                     "(BBHOST_RINGS_IN_VRAM=0: in host memory, if the GPU stops responding in loading screens)");
+        return vram;
     }();
     return on;
 }
@@ -3154,12 +3305,13 @@ std::string rings_placement_report() {
     return buf;
 }
 
-bool create_upload_buffer(DevBuffer& b, std::uint64_t size, const char* what) {
+bool create_upload_buffer(DevBuffer& b, std::uint64_t size, const char* what, VkBufferUsageFlags usage, bool* in_vram) {
+    if (in_vram) *in_vram = false;
     if (rings_in_vram()) {
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bci.size = size;
         bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | usage;
         if (vkCreateBuffer(g.device, &bci, nullptr, &b.buffer) == VK_SUCCESS) {
             VkMemoryRequirements req{};
             vkGetBufferMemoryRequirements(g.device, b.buffer, &req);
@@ -3183,6 +3335,8 @@ bool create_upload_buffer(DevBuffer& b, std::uint64_t size, const char* what) {
                 note_ring_placed(true, req.size);
                 host_log("gpu: %s in video memory the CPU writes (memory type %u, %s before it; BBHOST_RINGS_IN_VRAM=0: host memory)", what,
                          mai.memoryTypeIndex, note.c_str());
+                note_upload_ring(b, what, mai.memoryTypeIndex);
+                if (in_vram) *in_vram = true;
                 return true;
             }
             vkDestroyBuffer(g.device, b.buffer, nullptr);
@@ -3194,7 +3348,79 @@ bool create_upload_buffer(DevBuffer& b, std::uint64_t size, const char* what) {
             }
         }
     }
-    return create_dev_buffer(b, size, true);
+    if (!create_dev_buffer(b, size, true)) return false;
+    // The type create_dev_buffer takes for a host-visible buffer, worked out again for the log.
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(g.device, b.buffer, &req);
+    note_upload_ring(b, what, find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+    return true;
+}
+
+// ---- What a device-loss report says of a buffer's memory ----
+
+namespace {
+// The rings create_upload_buffer made (the constant-buffer copies', the copy-back captures'), each with the memory type
+// it took: written once as it is made, read without a lock (the buffer last, with release).
+struct UploadRing {
+    std::atomic<VkBuffer> buffer{VK_NULL_HANDLE};
+    const char* what = nullptr;
+    std::uint64_t size = 0;
+    std::uint32_t type = UINT32_MAX;
+};
+UploadRing g_upload_rings[8];
+std::atomic<int> g_upload_ring_n{0};
+// The memory types guest memory was imported into, a bit each for each way (note_import_memory: host pointers, dma-bufs,
+// flexible mappings), and the first of them, for the report.
+std::atomic<std::uint32_t> g_import_said[3] = {};
+std::atomic<std::uint32_t> g_import_type{UINT32_MAX};
+}  // namespace
+
+std::string memory_type_words(std::uint32_t type) {
+    char b[240];
+    if (type >= g.mem_props.memoryTypeCount) {
+        std::snprintf(b, sizeof(b), "memory type %u (not one of the device's)", type);
+        return b;
+    }
+    const VkMemoryType& t = g.mem_props.memoryTypes[type];
+    std::string f;
+    const auto flag = [&f, &t](VkMemoryPropertyFlags bit, const char* word) {
+        if (t.propertyFlags & bit) f += (f.empty() ? "" : ", ") + std::string(word);
+    };
+    flag(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "device-local");
+    flag(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, "host-visible");
+    flag(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, "host-coherent");
+    flag(VK_MEMORY_PROPERTY_HOST_CACHED_BIT, "host-cached");
+    flag(VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, "lazily allocated");
+    flag(VK_MEMORY_PROPERTY_PROTECTED_BIT, "protected");
+    flag(VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD, "device-coherent");
+    flag(VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD, "device-uncached");
+    const VkMemoryHeap& h = g.mem_props.memoryHeaps[t.heapIndex];
+    std::snprintf(b, sizeof(b), "memory type %u (flags 0x%x: %s; heap %u of %llu MiB, %s)", type, t.propertyFlags,
+                  f.empty() ? "none" : f.c_str(), t.heapIndex, static_cast<unsigned long long>(h.size >> 20),
+                  (h.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? "device-local" : "not device-local: host memory");
+    return b;
+}
+
+void note_upload_ring(const DevBuffer& b, const char* what, std::uint32_t type) noexcept {
+    host_log("gpu: %s: buffer 0x%llx, %llu MiB in %s", what, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(b.buffer)),
+             static_cast<unsigned long long>(b.size >> 20), memory_type_words(type).c_str());
+    const int k = g_upload_ring_n.fetch_add(1, std::memory_order_relaxed);
+    if (k >= static_cast<int>(sizeof(g_upload_rings) / sizeof(g_upload_rings[0]))) return;
+    UploadRing& r = g_upload_rings[k];
+    r.what = what;
+    r.size = b.size;
+    r.type = type;
+    r.buffer.store(b.buffer, std::memory_order_release);
+}
+
+void note_import_memory(std::uint32_t type, int how) noexcept {
+    static const char* const kHow[3] = {"as host pointers", "as dma-bufs", "as flexible mappings"};
+    if (how < 0 || how > 2 || type >= 32) return;
+    std::uint32_t none = UINT32_MAX;
+    g_import_type.compare_exchange_strong(none, type, std::memory_order_relaxed);
+    if (g_import_said[how].fetch_or(1u << type, std::memory_order_relaxed) & (1u << type)) return;
+    host_log("gpu: guest memory imported %s: %s - the game's own RAM, which the GPU reads and writes in place", kHow[how],
+             memory_type_words(type).c_str());
 }
 
 std::atomic<std::size_t> g_pipeline_cache_bytes{0};  // the cache's size when last loaded or saved
@@ -3229,11 +3455,26 @@ std::string pipeline_manifest_path() {
     return path.substr(0, path.rfind('/') + 1) + "pipeline-manifest.bin";
 }
 
-// <data root>/bbhost/translation-cache.bin (host/translation_cache.h), the same.
-std::string translation_cache_path() {
+// <data root>/bbhost/translation-cache.bin (host/translation_cache.h), the same - one file per descriptor mode
+// (host/shader_cache_files.h): a set per draw's translation-cache.bin, bindless's translation-cache-bindless.bin.
+std::string translation_cache_path_for(bool bindless) {
     std::string path = pipeline_cache_path();
     if (path.empty()) return path;
-    return path.substr(0, path.rfind('/') + 1) + "translation-cache.bin";
+    return path.substr(0, path.rfind('/') + 1) + shader_cache_files::translation(bindless);
+}
+// This start's: its mode decided with the device, before the cache is loaded (init_locked).
+std::string translation_cache_path() { return translation_cache_path_for(g.bindless); }
+
+// The temporaries writes of either mode's translation cache cut short left behind (host/shader_cache_files.h): at the
+// start, before the load and any save.
+static void remove_translation_cache_temporaries() {
+    std::size_t count = 0;
+    std::uint64_t bytes = 0;
+    for (const bool bindless : {false, true}) count += shader_cache_files::remove_temporaries(translation_cache_path_for(bindless), bytes);
+    if (count) {
+        host_log("render: translation cache: %zu temporar%s a write cut short left behind removed (%.1f MiB)", count, count == 1 ? "y" : "ies",
+                 bytes / 1048576.0);
+    }
 }
 
 // The shader caches belong to the translator that made them. A translation is
@@ -3268,7 +3509,7 @@ static void shader_caches_check_build() {
     } else {
         std::uintmax_t freed = 0;
         int removed = 0;
-        for (const std::string& path : {pipelines, translation_cache_path()}) {
+        for (const std::string& path : {pipelines, translation_cache_path_for(false), translation_cache_path_for(true)}) {
             const std::uintmax_t bytes = std::filesystem::file_size(path, ec);
             if (ec) continue;
             if (std::filesystem::remove(path, ec)) freed += bytes, ++removed;
@@ -3683,6 +3924,11 @@ Located located_in(const GuestMapInfo& mi, std::uint64_t va, std::uint64_t bytes
 }
 }  // namespace
 
+std::atomic<std::uint64_t> g_reads_across_kept{0};
+namespace {
+extern std::atomic<int> g_twins;  // (BBHOST_GX_TWINS, below)
+}  // namespace
+
 Located locate(std::uint64_t va, std::uint64_t bytes) {
     // A constant buffer's device-local home (stage 4b.3c, host/gxvk_homes.h): made at the buffer's creation, so no
     // answer of the order (the census notes none). A range across a home's edge reads guest memory: the home copied
@@ -3692,11 +3938,30 @@ Located locate(std::uint64_t va, std::uint64_t bytes) {
         if (homes_holding_locked(va, bytes, &h)) return h;
         if (homes_straddle_locked(va, bytes)) homes_end_meeting_locked(va, bytes);
     }
-    // A GX buffer the GPU writes, kept as a device-local twin (BBHOST_GX_TWINS=1).
-    if (twins_on()) {
+    // A GX buffer the GPU writes, kept as a device-local twin (BBHOST_GX_TWINS=1) - none without it (twins_on() is the
+    // homes' too: their lookups are above).
+    if (g_twins.load(std::memory_order_relaxed)) {
         Located t;
         if (twin_locate_locked(va, bytes, t)) {
             gxvk_lists::note_order(gxvk_lists::kOrderTwin);  // stage 4's census (host/gxvk_lists.h)
+            return t;
+        }
+    }
+    return locate_guest(va, bytes);
+}
+
+Located locate_read(std::uint64_t va, std::uint64_t bytes, int homes) {
+    if (homes == kHomesUnknown) {
+        Located h;
+        homes = homes_read_locked(va, bytes, &h);
+        if (homes == kHomesInside) return h;
+    }
+    if (homes == kHomesAcrossDiffers) homes_end_meeting_locked(va, bytes);
+    else if (homes == kHomesAcrossSame) bump(g_reads_across_kept);
+    if (g_twins.load(std::memory_order_relaxed)) {
+        Located t;
+        if (twin_locate_locked(va, bytes, t)) {
+            gxvk_lists::note_order(gxvk_lists::kOrderTwin);
             return t;
         }
     }
@@ -3782,7 +4047,7 @@ void start_memory_reserve();  // below, beside the image heap
 void vram_reserve_init();     // the same
 
 bool g_use_buffer_marker = false;  // VK_AMD_buffer_marker checkpoints (gpu_checkpoint)
-bool g_dry_buffer_marker = false;  // BBHOST_GPU_CHECKPOINTS=amd-dry or loading-dry on a device without them: recorded, not written
+bool g_dry_buffer_marker = false;  // BBHOST_GPU_CHECKPOINTS=markers-dry or loading-dry on a device without them: recorded, not written
 // When they are written (host/gpu_markers.h): while a loading screen is up by
 // default; the window as the command processor records it (markers_live), and
 // where it stands, under g.mu.
@@ -4099,6 +4364,20 @@ void obs_capture_policy_once() {
 #endif
 }
 
+// Whether the device can take bindless descriptors (bindless.cpp): descriptor indexing's features and pushed
+// constant buffers (set 2), so the global set can be set 3 of every layout.
+static bool bindless_device_ok(VkPhysicalDevice phys, bool push, VkPhysicalDeviceVulkan12Features* q12_out = nullptr) {
+    VkPhysicalDeviceVulkan12Features q12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 q2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    q2.pNext = &q12;
+    vkGetPhysicalDeviceFeatures2(phys, &q2);
+    q12.pNext = nullptr;
+    if (q12_out) *q12_out = q12;
+    return push && q12.runtimeDescriptorArray && q12.descriptorBindingPartiallyBound && q12.descriptorBindingSampledImageUpdateAfterBind &&
+           q12.descriptorBindingStorageImageUpdateAfterBind && q12.descriptorBindingUpdateUnusedWhilePending &&
+           q2.features.shaderSampledImageArrayDynamicIndexing && q2.features.shaderStorageImageArrayDynamicIndexing;
+}
+
 bool init_locked() {
     if (g.tried) {
         return g.ok;
@@ -4279,22 +4558,42 @@ bool init_locked() {
             g_imports_whole.compare_exchange_strong(undecided, mp.windows ? 0 : 1, std::memory_order_relaxed);
         }
         twins_decide(c.type_rank == 4);
-        homes_decide(g.integrated, host_gpu_memory_policy().device == memory_policy::Device::kSmallVram, g.tight,
-                     host_gpu_memory_policy().free_at_start);
+        gxvk_homes::DeviceInfo hd;
+        {
+            const memory_policy::Policy& mp = host_gpu_memory_policy();
+            hd.integrated = g.integrated;
+            hd.integrated_room = mp.device == memory_policy::Device::kIntegratedRoomy;
+            hd.tight = g.tight;
+            hd.small_vram = mp.device == memory_policy::Device::kSmallVram;
+            hd.free_mib = mp.free_at_start >> 20;
+            homes_decide(hd);
+        }
         {
             // Stage 4b.2's switch follows the homes when it is unset (host/gxvk_lists.h settle). Off by their default,
             // the homes' own line said why (null: no second line).
-            const bool hb = gxvk_homes::made_on() && gxvk_homes::bind_on();
+            // Nor where GX's buffers are on today's path (a smaller integrated GPU, tight memory: host/memory_policy.h): the
+            // pool's list mode stops at a vertex record no GX buffer's handle binds, which is nearly every draw's there - on a
+            // Steam Deck with the segments forced it committed none ('mirrors' 90-98% of the draws looked at) and cost 2-3%
+            // of the frame rate through the APU's power.
+            // (Only where the device keeps them there - a discrete card's BBHOST_GXVK_BUFFERS=0 leaves the segments as they were.)
+            const bool homes_bind = gxvk_homes::made_on() && gxvk_homes::bind_on();
+            const bool hb = homes_bind && (gxvk::buffers_on() || !gxvk_homes::device_keeps_buffers(hd));
             const gxvk_homes::Mode hm = gxvk_homes::env_mode();
-            const char* why = hb                                  ? ""
+            const char* why = hb ? ""
+                              : homes_bind ? "GX's buffers are on today's path here (read where they lie): the pool's commits would stop at nearly every "
+                                             "draw's vertex records"
+                              : gxvk_homes::compare_on() && hm == gxvk_homes::Mode::kAuto
+                                  ? "the constant buffers' homes are compared, not bound (a setup's switch at 2)"
                               : hm == gxvk_homes::Mode::kAuto    ? nullptr
                               : hm == gxvk_homes::Mode::kOff     ? "the constant buffers' homes are off (BBHOST_GXVK_HOMES=0)"
                               : hm == gxvk_homes::Mode::kCompare ? "the constant buffers' homes are compared, not bound (BBHOST_GXVK_HOMES=compare)"
                               : hm == gxvk_homes::Mode::kTwins   ? "the constant buffers' homes are twins (BBHOST_GXVK_HOMES=twins)"
                               : g.integrated                     ? "the homes are off on an integrated GPU"
-                              : g.tight                          ? "the homes are off with tight memory"
-                                                                 : "the homes are off with small video memory, under 5,000 MiB free";
-            gxvk_lists::settle(hb, why);
+                              : g.tight                          ? "the homes are off with tight memory (BBHOST_GXVK_HOMES_SMALL=1 lets them in)"
+                                                                 : "the homes are off with small video memory, under 5,000 MiB free (BBHOST_GXVK_HOMES_SMALL=0)";
+            // The pool is not started where this start's configuration has it refuse every draw it would commit
+            // (bindless descriptors, decided below, or the heap in place: host/draw_path.h).
+            gxvk_lists::settle(hb, why, list_config_refused_at_start(bindless_wanted() && bindless_device_ok(g.phys, g.has_push_descriptor)));
         }
 #if !defined(_WIN32)
         g.can_dmabuf = c.memory_fd && c.dma_buf;
@@ -4330,7 +4629,7 @@ bool init_locked() {
         // said nothing through VK_EXT_device_fault): AMD's buffer markers
         // (NVIDIA's drivers have them too) while a loading screen is up -
         // where the losses come - and nothing of them in the world, where they
-        // cost frames: two marker writes a draw. BBHOST_GPU_CHECKPOINTS=amd
+        // cost frames: two marker writes a draw. BBHOST_GPU_CHECKPOINTS=markers
         // writes them everywhere and =0 never; =1 puts NVIDIA's checkpoints
         // before every draw and dispatch instead (vkCmdSetCheckpointNV was
         // ~160 ns of each draw's ~11 us on the command processor, and they are
@@ -4339,11 +4638,11 @@ bool init_locked() {
         // with whichever this driver has - buffer markers first: they land in
         // host memory, readable after the loss, and NVIDIA's Linux driver
         // returned no checkpoints at all at three losses (an RTX 2060,
-        // 615.71); =amd-dry and =loading-dry record them where the device has
+        // 615.71); =markers-dry and =loading-dry record them where the device has
         // none (lavapipe; with BBHOST_MARKER_TRACE), the writes left out.
         const char* e = std::getenv("BBHOST_GPU_CHECKPOINTS");
         gpu_markers::Arming arm = gpu_markers::arming(e, c.buffer_marker, c.checkpoints);
-        if (arm.unknown) host_log("gpu: BBHOST_GPU_CHECKPOINTS=%s is not understood: as unset (amd, 0, 1, after-loss)", e);
+        if (arm.unknown) host_log("gpu: BBHOST_GPU_CHECKPOINTS=%s is not understood: as unset (markers, 0, 1, after-loss)", e);
         std::string why;
         if (arm.after_loss && take_marked_start(why)) {
             gpu_markers::after_loss_start(arm, c.buffer_marker);
@@ -4581,6 +4880,14 @@ bool init_locked() {
             }
         }
 #endif
+        // VK_GOOGLE_display_timing (gamescope's WSI layer offers it; window.cpp's
+        // display lock, host/display_lock.h): the compositor's refresh cycle
+        // and the times it showed each present. BBHOST_DISPLAY_LOCK=0 leaves it
+        // off.
+        if (g_want_present && has(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) {
+            const char* e = std::getenv("BBHOST_DISPLAY_LOCK");
+            g.display_timing = !(e && e[0] == '0');
+        }
 #if defined(_WIN32)
         // VK_EXT_full_screen_exclusive, with the instance's
         // VK_KHR_get_surface_capabilities2 (above): the swapchain can say
@@ -4657,9 +4964,11 @@ bool init_locked() {
         if (g.has_hdr_metadata) dext.push_back("VK_EXT_hdr_metadata");
         if (g.fifo_latest_ready_ext) dext.push_back(g.fifo_latest_ready_ext);
         if (g.full_screen_exclusive) dext.push_back("VK_EXT_full_screen_exclusive");
+        if (g.display_timing) dext.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
     } else {
         g.fifo_latest_ready_ext = nullptr;
         g.full_screen_exclusive = false;
+        g.display_timing = false;
     }
     VkPhysicalDeviceFaultFeaturesEXT ffault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
     ffault.deviceFault = VK_TRUE;
@@ -5037,13 +5346,7 @@ bool init_locked() {
     // pushed (set 2), so the global set can be set 3 of every layout.
     if (bindless_wanted()) {
         VkPhysicalDeviceVulkan12Features q12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-        VkPhysicalDeviceFeatures2 q2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-        q2.pNext = &q12;
-        vkGetPhysicalDeviceFeatures2(g.phys, &q2);
-        g.bindless = g.has_push_descriptor && q12.runtimeDescriptorArray && q12.descriptorBindingPartiallyBound &&
-                     q12.descriptorBindingSampledImageUpdateAfterBind && q12.descriptorBindingStorageImageUpdateAfterBind &&
-                     q12.descriptorBindingUpdateUnusedWhilePending && q2.features.shaderSampledImageArrayDynamicIndexing &&
-                     q2.features.shaderStorageImageArrayDynamicIndexing;
+        g.bindless = bindless_device_ok(g.phys, g.has_push_descriptor, &q12);
         if (g.bindless) {
             f12.descriptorIndexing = q12.descriptorIndexing;
             f12.runtimeDescriptorArray = VK_TRUE;
@@ -5125,12 +5428,12 @@ bool init_locked() {
             g.has_checkpoints = false;
         } else {
             std::memset(g.marker_buf.map, 0, 256);
-            host_log("gpu: AMD buffer markers on each draw and dispatch, and the front end's word before the ops between them where "
+            host_log("gpu: buffer markers on each draw and dispatch, and the front end's word before the ops between them where "
                      "it stops or the pass changes, %s (a device loss names the work; BBHOST_GPU_MARKER_OPS=all: before every op)%s",
                      g_marker_mode == gpu_markers::Mode::kAlways
-                         ? "everywhere (BBHOST_GPU_CHECKPOINTS=amd)"
-                         : "while a loading screen is up - none in the world (BBHOST_GPU_CHECKPOINTS=amd: everywhere, =0: never)",
-                     g_dry_buffer_marker ? " - recorded only, the device has no buffer markers (BBHOST_GPU_CHECKPOINTS=amd-dry, loading-dry)" : "");
+                         ? "everywhere (BBHOST_GPU_CHECKPOINTS=markers)"
+                         : "while a loading screen is up - none in the world (BBHOST_GPU_CHECKPOINTS=markers: everywhere, =0: never)",
+                     g_dry_buffer_marker ? " - recorded only, the device has no buffer markers (BBHOST_GPU_CHECKPOINTS=markers-dry, loading-dry)" : "");
         }
     }
     if (g.device && g.has_checkpoints && !g_use_buffer_marker) {
@@ -5485,6 +5788,13 @@ bool init_locked() {
     overrides_set_clock(&hle_video_flip_count);   // the exit report names a removed override's flip
     if (const char* root = hle_fs_data_root(); root && *root) hlsl_set_folders(std::string(root) + "/bbhost");
     hlsl_set_name_lookup(&shader_bundle_file_name);
+    {
+        static bool once = false;  // a second device start: the first's saves may be writing
+        if (!once) {
+            once = true;
+            remove_translation_cache_temporaries();
+        }
+    }
     translation_cache_load(translation_cache_path());
     g.ok = true;
     // The run workers (bb-run0..2) have cores of their own in the thread plan from twelve cores up; where no run is
@@ -5596,6 +5906,7 @@ void begin_recording_locked() {
         }
         ++g.record_serial;  // dynamic state recorded so far is gone
         g.recording = true;
+        g_open_recording.store(g.flushes + 1, std::memory_order_release);  // its submission, for the host completions
         twins_arm_wanted_locked();  // BBHOST_PARTICLE_TWINS: from this recording's first use of each
         gxvk_begin_recording_locked();  // GX buffers by handle: retired entries taken back
         homes_begin_recording_locked();  // stage 4b.3c: the homes made and ended since, ended ones taken back
@@ -5613,6 +5924,7 @@ void begin_recording_locked() {
         }
         shader_data_upload_locked();  // the plugins' shader data a frame's end latched (host/shader_overrides.h)
     }
+    t_recorded_serial = g.flushes;  // what this thread records next goes into this submission
 }
 
 // A params block into its slot in the ring, which is write-combined memory,
@@ -7246,121 +7558,301 @@ std::string marker_text(std::uint32_t v) {
     return std::string(kind == 1 ? "draw " : "dispatch ") + std::to_string(which);
 }
 
+namespace {
+// The memory of the buffers the ops of a report name (buffer_memory_for_report), each looked up once: a few words on
+// each op's line, and a line of its own for each buffer after the ops. A fill's offset into imported memory names the
+// guest address it writes; into a home or a twin, whose buffer holds many, it is looked up for that op.
+class ReportBuffers {
+public:
+    explicit ReportBuffers(bool locked) : locked_(locked) {}
+    std::string tags(const gpu_markers::Note& n) {
+        NoteBuffer nb[2];
+        const int count = recorder_note_buffers(n, nb);
+        std::string s;
+        for (int i = 0; i < count; ++i) {
+            if (!nb[i].buffer) continue;
+            const Seen& e = of(nb[i].buffer);
+            std::string words = e.m.tag;
+            if (nb[i].offset_known && e.m.by_offset)
+                words = buffer_memory_for_report(reinterpret_cast<VkBuffer>(nb[i].buffer), true, nb[i].offset, locked_).tag;
+            s += s.empty() ? " [" : "; ";
+            if (count == 2) s += nb[i].writes ? "to: " : "from: ";
+            s += words;
+        }
+        return s.empty() ? s : s + "]";
+    }
+    // The buffers of ops not listed line by line: their memory is said all the same.
+    void name_all(const std::vector<gpu_markers::Note>& notes) {
+        for (const gpu_markers::Note& n : notes) {
+            NoteBuffer nb[2];
+            const int count = recorder_note_buffers(n, nb);
+            for (int i = 0; i < count; ++i)
+                if (nb[i].buffer) of(nb[i].buffer);
+        }
+    }
+    void log_all() const {
+        if (seen_.empty()) return;
+        host_log("gpu: buffer marker: the memory of the buffers these ops name (read now from the host's own registries%s):",
+                 locked_ ? "" : "; the renderer's lock was busy");
+        for (const Seen& e : seen_) {
+            host_log("gpu: buffer marker:   buffer 0x%llx: %s", static_cast<unsigned long long>(e.buffer), e.m.detail.c_str());
+        }
+    }
+
+private:
+    struct Seen {
+        std::uint64_t buffer = 0;
+        BufferMemory m;
+    };
+    Seen& of(std::uint64_t buffer) {
+        for (Seen& e : seen_)
+            if (e.buffer == buffer) return e;
+        seen_.push_back(Seen{buffer, buffer_memory_for_report(reinterpret_cast<VkBuffer>(buffer), false, 0, locked_)});
+        return seen_.back();
+    }
+    bool locked_;
+    std::deque<Seen> seen_;  // (a deque: a reference stays good while more are added)
+};
+
+// The renderer's lock for a report's lookups when the caller does not hold it: taken if it is free within ~5 ms, never
+// waited for longer - a report must not stop behind a thread stuck with it.
+class ReportLock {
+public:
+    explicit ReportLock(bool held) : have_(held) {
+        for (int k = 0; !have_ && k < 50; ++k) {
+            if (g.mu.try_lock()) {
+                have_ = took_ = true;
+            } else {
+                host_sleep_us(100);
+            }
+        }
+    }
+    ~ReportLock() {
+        if (took_) g.mu.unlock();
+    }
+    ReportLock(const ReportLock&) = delete;
+    ReportLock& operator=(const ReportLock&) = delete;
+    bool have() const { return have_; }
+
+private:
+    bool have_ = false, took_ = false;
+};
+}  // namespace
+
 // The word the recorder writes before each op between the draws (host/gpu_markers.h): the last op the GPU's front end
 // had reached, and what it says of the draw or dispatch the GPU had started - the ops after it up to that one, and
 // whether a barrier among them, which the front end does not pass before the work before it has finished, says the
-// draw had finished. That rests on barriers holding the front end: NVIDIA's and AMD's GPUs do; the specification
-// does not promise it.
-void report_between_draws(std::uint32_t started) {
-    std::uint32_t reached = 0;
-    std::memcpy(&reached, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kOpReached, 4);
+// draw had finished - then the ops after the word up to the next that would have written one, which the GPU was in or
+// had not started, and the memory every buffer they name is in. What is inferred rests on barriers holding the front
+// end: NVIDIA's and AMD's GPUs do; the specification does not promise it.
+void report_between_draws(std::uint32_t started, std::uint32_t reached, bool locked) {
     if (!reached) return;
-    const std::string s = recorder_op_note_text(reached);
-    host_log("gpu: AMD marker: of the ops between draws, the GPU's front end had reached op %u%s%s", reached, s.empty() ? "" : ": ",
+    const OpWindow w = recorder_op_window(started, reached, 24);
+    if (!w.read) {
+        host_log("gpu: buffer marker: of the ops between draws, the GPU's front end had reached op %u (the recorder's notes were busy: "
+                 "not read)",
+                 reached);
+        return;
+    }
+    const std::string s = w.word.seq ? recorder_note_text(w.word, true) : std::string();
+    host_log("gpu: buffer marker: of the ops between draws, the GPU's front end had reached op %u%s%s", reached, s.empty() ? "" : ": ",
              s.c_str());
     const unsigned kind = started >> 30;
     // (A window's beginning, its ops noted as after it: the ops listed, nothing inferred of a draw.)
     const bool window = kind == 0 && (started & 1);
-    if (kind != 1 && kind != 2 && !window) return;
-    std::vector<std::string> lines;
-    const gpu_markers::Reach r = recorder_reach_after(started, reached, lines, 24);
+    const bool inferable = kind == 1 || kind == 2 || window;
     const std::string what = marker_text(started);
-    if (r.other) {
-        host_log("gpu: AMD marker: that is the presenter's command buffer, whose place among the stream's ops its number does not "
+    if (w.other) {
+        host_log("gpu: buffer marker: that is the presenter's command buffer, whose place among the stream's ops its number does not "
                  "give: nothing said of %s from it",
                  what.c_str());
         return;
     }
-    if (!r.ops) {
-        host_log("gpu: AMD marker: no op after %s: the front end had not got past it - the GPU stopped in it, or before the next "
-                 "marker",
+    if (!w.word.seq) {
+        host_log("gpu: buffer marker: the recorder's notes no longer hold op %u (they keep the last 4096): nothing more said from it", reached);
+        return;
+    }
+    ReportLock lock(locked);
+    ReportBuffers buffers(lock.have());
+    // A line an op: which side of the word, its number, what it waits for when it is a barrier (the front end does not go
+    // past it before that), its words, and the memory of the buffers it names.
+    const auto op_line = [&buffers](char side, const gpu_markers::Note& n) {
+        const std::string waits = recorder_note_waits_for(n);
+        host_log("gpu: buffer marker:   %c op %u%s%s%s: %s%s", side, n.seq, waits.empty() ? "" : " (a barrier: the front end waits there until ",
+                 waits.c_str(), waits.empty() ? "" : ")", recorder_note_text(n, false).c_str(), buffers.tags(n).c_str());
+    };
+    // The ops after the draw up to the word: all of them when they are few, else the first and the last ones (the
+    // memory of every buffer they name is listed below all the same).
+    const bool listed = inferable && w.reach.ops;
+    if (listed) {
+        constexpr std::size_t kAll = 40, kFirst = 10, kLast = 30;
+        const std::size_t n = w.before.size();
+        host_log("gpu: buffer marker: the ops after %s up to that word, which the front end had reached (%zu; '<' before the word, '=' "
+                 "the word%s):",
+                 what.c_str(), n + 1, w.reach.known ? "" : "; the ring has moved past the first of them");
+        for (std::size_t k = 0; k < n; ++k) {
+            if (n > kAll && k == kFirst) {
+                host_log("gpu: buffer marker:   (ops %u to %u not listed: %zu)", w.before[k].seq, w.before[n - kLast - 1].seq, n - kFirst - kLast);
+                k = n - kLast - 1;
+                continue;
+            }
+            op_line('<', w.before[k]);
+        }
+        buffers.name_all(w.before);
+        if (w.word.seq) op_line('=', w.word);
+    }
+    // What the word's op holds the front end until, when it is a barrier: held there, or past it.
+    const std::string waits = w.word.seq ? recorder_note_waits_for(w.word) : std::string();
+    // The ops after the word with no word of their own, up to the next that has one: what the GPU was in, or had not
+    // started. (When the word was noted before the draw the GPU had started, those after that draw.)
+    const bool skipped = inferable && !w.reach.ops;
+    const std::string after_what = skipped ? "after " + what : "after the word";
+    std::string next;
+    if (w.stop.seq && w.past.stop_word) {
+        next = "op " + std::to_string(w.stop.seq) + " (" + recorder_note_text(w.stop, false) +
+               "), which has a word of its own: the front end had not come to it";
+    } else if (w.stop.seq) {
+        const unsigned sk = w.stop.after >> 30;
+        next = "op " + std::to_string(w.stop.seq) + ", after " +
+               (sk == 1 || sk == 2 ? marker_text(w.stop.after) : std::string("another draw")) + ", whose marker the front end had not come to";
+    }
+    if (!w.after.empty()) {
+        const std::string then = w.past.more ? "; more after them, not listed" : next.empty() ? "; nothing noted after them" : "; then " + next;
+        host_log("gpu: buffer marker: the ops %s with no word of their own - the GPU was in these, or had not started them (%zu, '>')%s:",
+                 after_what.c_str(), w.after.size(), then.c_str());
+        for (const gpu_markers::Note& n : w.after) op_line('>', n);
+        buffers.name_all(w.after);
+    } else {
+        host_log("gpu: buffer marker: no op without a word of its own %s: %s", after_what.c_str(),
+                 next.empty() ? "nothing noted after it" : ("the next is " + next).c_str());
+    }
+    if (!listed && w.word.seq) {  // (the word's own buffers, a dispatch's arguments say, in the list too)
+        const std::vector<gpu_markers::Note> one{w.word};
+        buffers.name_all(one);
+    }
+    buffers.log_all();
+    // What the words say, by the barriers' rule. The word is written before its op: the front end had come to that
+    // op, which says nothing of whether it went past it.
+    const char* const rule = "(barriers hold the front end on NVIDIA's and AMD's GPUs; the specification does not promise it)";
+    const std::string at_word =
+        "op " + std::to_string(reached) + (waits.empty() ? ", which holds nothing back" : ", a barrier that holds the front end until " + waits);
+    if (window) return;
+    if (!inferable) {
+        if (waits.empty()) {
+            host_log("gpu: buffer marker: the front end had come to %s: the GPU stopped in it, in work before it that had not finished, or in "
+                     "the ops after it listed above %s",
+                     at_word.c_str(), rule);
+        } else {
+            host_log("gpu: buffer marker: the front end had come to %s: the GPU stopped there, in that work (whatever of it had not "
+                     "finished), or past it, in the ops after it listed above %s",
+                     at_word.c_str(), rule);
+        }
+        return;
+    }
+    if (!w.reach.ops) {
+        host_log("gpu: buffer marker: the word was noted before %s: the front end had come to no op after it with a word of its own - "
+                 "the GPU stopped in it, or in the ops after it listed above",
                  what.c_str());
         return;
     }
-    host_log("gpu: AMD marker: the ops after %s the front end had reached (%u%s):", what.c_str(), r.ops,
-             r.known ? "" : "; the ring has moved past the first of them");
-    for (const std::string& l : lines) host_log("gpu: AMD marker:   %s", l.c_str());
-    if (r.ops > lines.size()) host_log("gpu: AMD marker:   (and %zu more)", static_cast<std::size_t>(r.ops - lines.size()));
-    if (window) return;
-    if (r.holds) {
-        host_log("gpu: AMD marker: past op %u, a barrier that holds the front end until the work before it has finished: %s had "
-                 "finished, and the GPU stopped in the ops after that barrier up to op %u, or before the next marker (barriers hold "
-                 "the front end on NVIDIA's and AMD's GPUs; the specification does not promise it)",
-                 r.holds, what.c_str(), reached);
+    if (w.reach.holds) {
+        // What the barrier passed waits for, by its own source stages: past it, that had finished - the draw among it.
+        std::string held = "the work before it has finished";
+        for (const gpu_markers::Note& n : w.before)
+            if (n.seq == w.reach.holds && !recorder_note_waits_for(n).empty()) held = recorder_note_waits_for(n);
+        if (waits.empty()) {
+            host_log("gpu: buffer marker: past op %u, a barrier that holds the front end until %s: %s had finished. The GPU stopped "
+                     "after that barrier: in the ops from op %u on, %s among them, or in the ops after the word listed above %s",
+                     w.reach.holds, held.c_str(), what.c_str(), w.reach.holds + 1, at_word.c_str(), rule);
+        } else {
+            host_log("gpu: buffer marker: past op %u, a barrier that holds the front end until %s: %s had finished. The GPU stopped "
+                     "after that barrier: held at %s - in what of that, from op %u on, had not finished - or past it, in the ops "
+                     "after the word listed above %s",
+                     w.reach.holds, held.c_str(), what.c_str(), at_word.c_str(), w.reach.holds + 1, rule);
+        }
     } else {
-        host_log("gpu: AMD marker: no barrier that holds the front end before op %u: %s may not have finished - the GPU stopped in "
-                 "it or in the ops above",
-                 reached, what.c_str());
+        host_log("gpu: buffer marker: no barrier that holds the front end between %s and the word: %s may not have finished - the GPU "
+                 "stopped in it, in the ops after it up to %s, or in the ops after the word listed above %s",
+                 what.c_str(), what.c_str(), at_word.c_str(), rule);
+    }
+}
+
+// The words read as a device loss reads them (host/gpu_markers.h): where the markers' window was, what the GPU had
+// started and finished, and the ops around the front end's word. `locked`: the caller holds the renderer's lock.
+void report_marker_words(std::uint32_t started, std::uint32_t finished, std::uint32_t reached, bool locked) {
+    const auto say = [](const char* what, std::uint32_t v) {
+        const unsigned kind = v >> 30;
+        const std::uint64_t which = v & 0x3fffffff;
+        host_log("gpu: buffer marker: the GPU had %s %s", what, marker_text(v).c_str());
+        if (kind == 1) describe_draw_record(which);
+        if (kind == 2) {
+            const char* n = g_dispatch_names[which % 256];
+            host_log("    dispatch[%llu] %s", static_cast<unsigned long long>(which), n ? n : "?");
+        }
+    };
+    // Where the window was, as the words have it (host/gpu_markers.h read_words): a window's beginning and end
+    // write all three, so a loss after its end reads as such and never as the last op before it.
+    const bool loading_only = g_marker_mode == gpu_markers::Mode::kLoading;
+    const gpu_markers::Reading at = gpu_markers::read_words(started, finished);
+    switch (at.where) {
+    case gpu_markers::Where::kNothing:
+        if (loading_only) {
+            host_log("gpu: buffer markers: the GPU had reached none - they are written only while a loading screen is up, and this "
+                     "run's GPU work had not reached one's: the device was lost in the world or at the title, where the markers "
+                     "are off. BBHOST_GPU_CHECKPOINTS=markers writes them there too, at some cost to the frame rate");
+        } else {
+            host_log("gpu: buffer markers: the GPU had reached none yet");
+        }
+        return;
+    case gpu_markers::Where::kEnded:
+        host_log("gpu: buffer markers: the GPU's front end had passed %s: the device was lost in work recorded after that loading "
+                 "screen, in the world, where the markers are off - BBHOST_GPU_CHECKPOINTS=markers writes them there too, at some cost to "
+                 "the frame rate",
+                 marker_text(started).c_str());
+        if (at.finished_all) {
+            host_log("gpu: buffer markers: everything recorded before that end had finished");
+        } else {
+            say("finished everything before", finished);
+            host_log("gpu: buffer markers: not everything before that end had finished: the GPU may have stopped in the loading "
+                     "screen's last work from there on");
+        }
+        return;
+    case gpu_markers::Where::kBegun:
+        host_log("gpu: buffer markers: the GPU's front end had reached %s%s, and none of its draws or dispatches", marker_text(started).c_str(),
+                 loading_only ? " (a loading screen's)" : "");
+        if (!at.finished_all) say("finished everything before", finished);
+        report_between_draws(started, reached, locked);
+        return;
+    case gpu_markers::Where::kInside:
+        if (loading_only) {
+            host_log("gpu: buffer markers: the device was lost inside a loading screen's markers' window (the loading screen and the "
+                     "%llu ms after it)",
+                     static_cast<unsigned long long>(gpu_markers::kWindowGraceMs));
+        }
+        say("finished everything before", finished);
+        say("started", started);
+        report_between_draws(started, reached, locked);
+        return;
     }
 }
 
 // Where the GPU actually got to, when VK_NV_device_diagnostic_checkpoints is
 // there: the recorded draw list is recording order, this is execution order.
+// Under the renderer's lock, as every loss path holds it (device_lost_locked,
+// say_stuck_locked).
 void report_checkpoints() {
     if (!g.has_checkpoints) return;
     if (g.cmd_buffer_marker && g.marker_buf.map) {
-        std::uint32_t started = 0, finished = 0;
+        if (g_dry_buffer_marker) {
+            host_log("gpu: buffer markers: recorded only, the device has none to write - nothing to read (BBHOST_GPU_CHECKPOINTS=markers-dry, "
+                     "loading-dry; BBHOST_TEST_LOSS_REPORT reads the recorded ops as a loss would)");
+            return;
+        }
+        std::uint32_t started = 0, finished = 0, reached = 0;
         std::memcpy(&started, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kStarted, 4);
         std::memcpy(&finished, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kFinishedBefore, 4);
-        if (g_dry_buffer_marker) {
-            host_log("gpu: AMD markers: recorded only, the device has none to write - nothing to read (BBHOST_GPU_CHECKPOINTS=amd-dry, "
-                     "loading-dry)");
-            return;
-        }
-        const auto say = [](const char* what, std::uint32_t v) {
-            const unsigned kind = v >> 30;
-            const std::uint64_t which = v & 0x3fffffff;
-            host_log("gpu: AMD marker: the GPU had %s %s", what, marker_text(v).c_str());
-            if (kind == 1) describe_draw_record(which);
-            if (kind == 2) {
-                const char* n = g_dispatch_names[which % 256];
-                host_log("    dispatch[%llu] %s", static_cast<unsigned long long>(which), n ? n : "?");
-            }
-        };
-        // Where the window was, as the words have it (host/gpu_markers.h read_words): a window's beginning and end
-        // write all three, so a loss after its end reads as such and never as the last op before it.
-        const bool loading_only = g_marker_mode == gpu_markers::Mode::kLoading;
-        const gpu_markers::Reading at = gpu_markers::read_words(started, finished);
-        switch (at.where) {
-        case gpu_markers::Where::kNothing:
-            if (loading_only) {
-                host_log("gpu: AMD markers: the GPU had reached none - they are written only while a loading screen is up, and this "
-                         "run's GPU work had not reached one's: the device was lost in the world or at the title, where the markers "
-                         "are off. BBHOST_GPU_CHECKPOINTS=amd writes them there too, at some cost to the frame rate");
-            } else {
-                host_log("gpu: AMD markers: the GPU had reached none yet");
-            }
-            return;
-        case gpu_markers::Where::kEnded:
-            host_log("gpu: AMD markers: the GPU's front end had passed %s: the device was lost in work recorded after that loading "
-                     "screen, in the world, where the markers are off - BBHOST_GPU_CHECKPOINTS=amd writes them there too, at some cost to "
-                     "the frame rate",
-                     marker_text(started).c_str());
-            if (at.finished_all) {
-                host_log("gpu: AMD markers: everything recorded before that end had finished");
-            } else {
-                say("finished everything before", finished);
-                host_log("gpu: AMD markers: not everything before that end had finished: the GPU may have stopped in the loading "
-                         "screen's last work from there on");
-            }
-            return;
-        case gpu_markers::Where::kBegun:
-            host_log("gpu: AMD markers: the GPU's front end had reached %s%s, and none of its draws or dispatches", marker_text(started).c_str(),
-                     loading_only ? " (a loading screen's)" : "");
-            if (!at.finished_all) say("finished everything before", finished);
-            report_between_draws(started);
-            return;
-        case gpu_markers::Where::kInside:
-            if (loading_only) {
-                host_log("gpu: AMD markers: the device was lost inside a loading screen's markers' window (the loading screen and the "
-                         "%llu ms after it)",
-                         static_cast<unsigned long long>(gpu_markers::kWindowGraceMs));
-            }
-            say("finished everything before", finished);
-            say("started", started);
-            report_between_draws(started);
-            return;
-        }
+        std::memcpy(&reached, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kOpReached, 4);
+        report_marker_words(started, finished, reached, true);
         return;
     }
     auto get_data = reinterpret_cast<PFN_vkGetQueueCheckpointDataNV>(vkGetDeviceProcAddr(g.device, "vkGetQueueCheckpointDataNV"));
@@ -7369,7 +7861,7 @@ void report_checkpoints() {
     get_data(g.queue, &n, nullptr);
     if (!n) {
         host_log("gpu: the driver kept no checkpoints for the device loss (NVIDIA's Linux driver has given none at three); "
-                 "BBHOST_GPU_CHECKPOINTS=amd names the draw through buffer markers instead");
+                 "BBHOST_GPU_CHECKPOINTS=markers names the draw through buffer markers instead");
         return;
     }
     std::vector<VkCheckpointDataNV> data(n, {VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
@@ -8114,6 +8606,9 @@ void retire_slot_locked(int k) {
     if (landing_on()) label_landing::land_through(sl.serial + 1);
     if (!sl.fill_checks.empty()) fills_retired_locked(sl);
     g.completed_submits = std::max(g.completed_submits, sl.serial + 1);
+    // Settled homes' captures copied in (host/gxvk_homes_settle.h) before the completion is published: a GX thread
+    // reuses a captures' piece once the newest submission that read it has completed (cb_capture::bound).
+    homes_retired_locked(g.completed_submits);
     g_completed_submits_seen.store(g.completed_submits, std::memory_order_relaxed);
     for (auto it = g.pending_writes.begin(); it != g.pending_writes.end();) {
         it = it->second.serial < g.completed_submits ? g.pending_writes.erase(it) : std::next(it);
@@ -8312,6 +8807,8 @@ std::uint64_t g_heap_cp_play = 0, g_heap_cp_play_us = 0, g_heap_cp_play_max_us =
 // what moves out of it and whatever comes next fill room elsewhere, and it can
 // empty for the keeper to give back.
 int g_heap_avoid = -1;
+// Images that went in the block being emptied for want of a new block (BBHOST_HEAP_DRAIN_FINISH), ending its drain.
+std::uint64_t g_heap_avoid_taken = 0;
 
 // A new block's slot: a released one if any, so the indices live images
 // hold never move.
@@ -8474,6 +8971,25 @@ bool heap_place_locked(const VkMemoryRequirements& req, std::uint32_t type, bool
                 return true;
             }
             if (pass || !grow) break;
+            // (BBHOST_HEAP_DRAIN_FINISH, host/heap_drain.h) Before a new
+            // block, the one being emptied, if it has a hole for the image:
+            // its drain ends rather than the heap growing beside it.
+            if (g_heap_avoid >= 0 && static_cast<std::size_t>(g_heap_avoid) < g_heap.size() && heap_drain_finish()) {
+                HeapBlock& b = g_heap[static_cast<std::size_t>(g_heap_avoid)];
+                std::uint64_t at = 0;
+                const bool fits = b.memory != VK_NULL_HANDLE && b.type == type && kHeapBlock - b.used >= req.size && heap_class_fits(b.cls, cls) &&
+                                  heap_place::first_fit(b.free, req.size, align, at);
+                if (heap_drain::into_avoided(false, grow, fits)) {
+                    heap_place::take(b.free, at, req.size);
+                    b.used += req.size;
+                    if (b.cls < 0) b.cls = static_cast<std::int8_t>(cls);
+                    out = {b.memory, at, req.size, g_heap_avoid, type};
+                    ++g_heap_allocs;
+                    g_heap_avoid = -1;
+                    ++g_heap_avoid_taken;
+                    return true;
+                }
+            }
             // No room: another block, made here on the command processor
             // (5-10 ms) because the keeper's spare ran out (memory_keeper).
             VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -8552,22 +9068,13 @@ int image_heap_drain_candidate_locked(std::uint64_t* class_free, std::uint64_t* 
     return blocks >= 2 ? best : -1;  // the last texture block is never drained into nothing
 }
 
-int image_heap_target_drain_candidate_locked(std::uint64_t* used, std::uint64_t* room_elsewhere) {
-    int best = -1;
-    std::size_t blocks = 0;
-    std::uint64_t room = 0;
+void image_heap_target_blocks_locked(std::vector<heap_drain::Block>& out) {
+    out.clear();
     for (std::size_t k = 0; k < g_heap.size(); ++k) {
         const HeapBlock& b = g_heap[k];
         if (b.memory == VK_NULL_HANDLE || b.cls != kHeapTargets || g.mem_props.memoryTypes[b.type].heapIndex != g.local_heap) continue;
-        ++blocks;
-        room += kHeapBlock - b.used;
-        if (best < 0 || b.used < g_heap[static_cast<std::size_t>(best)].used) best = static_cast<int>(k);
+        out.push_back({static_cast<int>(k), b.used});
     }
-    if (best < 0 || blocks < 2) return -1;
-    const HeapBlock& b = g_heap[static_cast<std::size_t>(best)];
-    if (used) *used = b.used;
-    if (room_elsewhere) *room_elsewhere = room - (kHeapBlock - b.used);
-    return best;
 }
 
 void image_heap_avoid_block_locked(int block) { g_heap_avoid = block; }
@@ -8604,6 +9111,26 @@ bool image_memory_place_existing_locked(const VkMemoryRequirements& req, ImageMe
     if (local == UINT32_MAX || req.size > kHeapLargest) return false;
     return heap_place_locked(req, local, false, out, cls);
 }
+
+bool image_memory_own_vram_locked(const VkMemoryRequirements& req, ImageMemory& out) {
+    out = ImageMemory{};
+    const std::uint32_t local = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (local == UINT32_MAX) return false;
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = local;
+    MemOwner own_mem("images of their own");
+    if (vkAllocateMemory(g.device, &mai, nullptr, &out.memory) != VK_SUCCESS) {
+        out.memory = VK_NULL_HANDLE;
+        return false;
+    }
+    out.size = req.size;
+    out.type = local;
+    ++g_heap_own;
+    return true;
+}
+
+std::uint64_t image_heap_avoid_taken_locked() { return g_heap_avoid_taken; }
 
 int image_memory_class_locked(const ImageMemory& m) {
     if (m.block < 0 || static_cast<std::size_t>(m.block) >= g_heap.size()) return -2;
@@ -8721,6 +9248,35 @@ bool world_settled() {
                                settle_ms);
 }
 bool cache_budget_pressing(std::uint64_t more) { return world_settled() && cache_over_budget(more); }
+
+// BBHOST_HEAP_DRAIN_FOR_COPIES (on unless 0): the rule and its reasons are
+// host/heap_drain.h's. Read once.
+bool heap_drain_for_copies() {
+    static const bool on = heap_drain::on(std::getenv("BBHOST_HEAP_DRAIN_FOR_COPIES"));
+    return on;
+}
+
+// BBHOST_HEAP_DRAIN_FINISH (on unless 0): where the rule above applies - a
+// discrete GPU with the reserve (copies_pressed_locked).
+bool heap_drain_finish() {
+    static const bool on = heap_drain::finish_on(std::getenv("BBHOST_HEAP_DRAIN_FINISH"));
+    return on && heap_drain_for_copies() && !g.integrated && g_vram_reserve;
+}
+
+std::uint64_t ms_since_load_end() {
+    const std::uint64_t end = g_loading_ended_ms.load(std::memory_order_relaxed);
+    const std::uint64_t now = static_cast<std::uint64_t>(steady_ms());
+    return end && now >= end ? now - end : UINT64_MAX;
+}
+
+bool copies_pressed_locked() {
+    // Where it was measured: a discrete GPU, with the reserve (an integrated
+    // one keeps none, a spare block in play and its own drains, and its
+    // vertex data reads the same memory wherever it lies).
+    if (!heap_drain_for_copies() || g.integrated || !g_vram_reserve) return false;
+    static heap_drain::Pressure pressure;  // (the drain's turns and the keeper's both ask, under g.mu)
+    return pressure.update(shadow_room_refusals_locked() + gxvk_room_refusals(), static_cast<std::uint64_t>(steady_ms()));
+}
 std::uint64_t cache_budget_excess() { return apu_memory::excess(g_cache_budget.load(std::memory_order_relaxed), bb_memory_local_bytes()); }
 bool heap_lean_on() { return g_heap_lean.load(std::memory_order_relaxed); }
 
@@ -9408,15 +9964,20 @@ void start_memory_reserve() {
             const bool may_give_paced = reserve_short || now - last_given >= std::chrono::seconds(2);
             {
                 std::lock_guard<GpuMutex> lk(g.mu);
-                if (type != UINT32_MAX && may_give) {
+                // While the GX buffers' copies or the mirrors are refused room
+                // (BBHOST_HEAP_DRAIN_FOR_COPIES): as when short.
+                const bool pressed = copies_pressed_locked();
+                if (type != UINT32_MAX && (may_give || pressed)) {
                     const VkDeviceSize free = heap_spare_room_locked(type);
                     for (HeapBlock& b : g_heap) {
                         if (b.memory == VK_NULL_HANDLE || b.used != 0) continue;
-                        if (!short_now && now - b.empty_since < std::chrono::seconds(10)) continue;
                         // A block of host memory, made while video memory was
                         // full, goes back once empty; one of video memory only
-                        // above the spare.
-                        if (b.type == type && !short_now && free < (spare_now + 1) * kHeapBlock) continue;
+                        // above the spare (host/heap_drain.h).
+                        const auto empty_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - b.empty_since).count();
+                        if (!heap_drain::give_back(short_now, pressed, static_cast<std::uint64_t>(std::max<std::int64_t>(empty_ms, 0)),
+                                                   b.type == type, free, (spare_now + 1) * kHeapBlock))
+                            continue;
                         gone.push_back(b.memory);
                         b.memory = VK_NULL_HANDLE;
                         b.free.clear();
@@ -9803,6 +10364,7 @@ void submit_locked() {
         bump(g_stream_stats.endbegin_n);
     }
     g.recording = false;
+    g_open_recording.store(0, std::memory_order_release);
     g_submit_ending = true;  // until the next command buffer is current: nothing records (begin_recording_locked)
     // The vertex and index copies this recording's draws read go first.
     const VkCommandBuffer cmds[2] = {shadow_end_uploads_locked(), g.cmd_};
@@ -10112,8 +10674,10 @@ const memory_policy::Policy& host_gpu_memory_policy() {
         const std::int64_t free = g_start_free.load();
         const bool nvidia = g_vendor.load() == 0x10de;
         sw.retire = std::getenv("BBHOST_IMPORT_RETIRE");
+        sw.retire_at = std::getenv("BBHOST_IMPORT_RETIRE_AT");
         const memory_policy::Policy p = memory_policy::decide(d, kWindowsHost, free > 0 ? static_cast<std::uint64_t>(free) : 0, nvidia, sw);
         host_log("gpu: memory: %s", memory_policy::describe(p, sw).c_str());
+        g_retire_when.store(p.retire_at, std::memory_order_relaxed);
         g_retire_mode.store(p.retire, std::memory_order_relaxed);
         return p;
     }();
@@ -10208,6 +10772,7 @@ GpuHandles host_gpu_handles() {
     h.family = g.family;
     h.fg_async_family = g.fg_async_family;
     h.fifo_latest_ready = g.fifo_latest_ready_ext != nullptr;
+    h.display_timing = g.display_timing;
     h.full_screen_exclusive = g.full_screen_exclusive;
     return h;
 }
@@ -12316,8 +12881,8 @@ bool twin_live_holding_locked(std::uint64_t va, std::uint64_t bytes, Located& ou
     return true;
 }
 
-bool twin_candidate_straddles(std::uint64_t va, std::uint64_t bytes) {
-    if (gxvk_homes::bind_on() && homes_straddle_locked(va, bytes)) return true;
+bool twin_candidate_straddles(std::uint64_t va, std::uint64_t bytes, bool homes) {
+    if (homes && gxvk_homes::bind_on() && homes_straddle_locked(va, bytes)) return true;
     if (!g_twins || !bytes || !g_twin_cand_n.load(std::memory_order_relaxed)) return false;
     if (g_twins.load(std::memory_order_relaxed) == 3 && (twin_filter_misses_locked(va, bytes) || !twin_armed_meets_locked(va, bytes)))
         return false;  // (callers hold g.mu)
@@ -12559,6 +13124,23 @@ std::atomic<std::uint64_t> g_arena_retires_ordered{0};
 // had already written again when the fill was recorded (host_lists.h
 // rounds_since), and those of them within what its new round had written.
 std::atomic<std::uint64_t> g_fills_reused{0}, g_fills_reused_over{0}, g_fills_landed_over{0}, g_fills_landed_unsubmitted{0}, g_fills_dropped{0};
+// The labels and CP writes filled by the GPU into guest memory (BBHOST_LABEL_LANDING=0, Windows' default), by what
+// they write: [0] a command-arena chunk's marker (8 bytes onto it), [1] a 4-byte 4 (what GX's block-pool releases
+// write), [2] anything else; and the batches they came in (a submission's that filled any).
+std::atomic<std::uint64_t> g_label_fills[3] = {}, g_label_fill_batches{0};
+// The others (class [2]) by the command processor's opcode that made them - EVENT_WRITE_EOP, _EOS, RELEASE_MEM,
+// WRITE_DATA, DMA_DATA, anything else - and their size (4 or 8 bytes).
+std::atomic<std::uint64_t> g_label_fills_other[6][2] = {};
+int fill_op_class(std::uint32_t op) {
+    switch (op) {
+        case 0x47: return 0;
+        case 0x48: return 1;
+        case 0x49: return 2;
+        case 0x37: return 3;
+        case 0x50: return 4;
+        default: return 5;
+    }
+}
 // Whether `w` goes into memory the game has written again (counted, the first
 // logged) and is to be left out (`drop`, but never in a GX arena chunk: see
 // label_landing.cpp); one that does not is kept to be looked at again once it
@@ -12674,6 +13256,7 @@ void flush_deferred_writes_locked() {
         }
         return false;
     };
+    bool filled_any = false;
     // The command-arena chunks filled into since the last barrier.
     std::uint64_t filled_chunks[8];
     int nfilled_chunks = 0;
@@ -12736,6 +13319,10 @@ void flush_deferred_writes_locked() {
         } else {
             for (std::uint32_t k = 0; k < w.bytes; k += 4) rec().fill_buffer(loc.buffer, loc.offset + k, 4, d[k / 4]);
         }
+        const int fill_class = in_arena && w.bytes == 8 && hle_gx_arena_marker(w.va) ? 0 : w.bytes == 4 && d[0] == 4 ? 1 : 2;
+        bump(g_label_fills[fill_class]);
+        if (fill_class == 2) bump(g_label_fills_other[fill_op_class(w.op)][w.bytes == 8 ? 1 : 0]);
+        filled_any = true;
         for (std::uint32_t k = 0; k < w.bytes; k += 4) {
             if (small) {
                 filled_small[nfilled++] = w.va + k;  // at most two dwords a write, kSmall writes
@@ -12755,6 +13342,7 @@ void flush_deferred_writes_locked() {
             }
         }
     }
+    if (filled_any) bump(g_label_fill_batches);
     g.deferred_writes.clear();
 }
 
@@ -12843,6 +13431,7 @@ VkDeviceAddress guest_device_address(std::uint64_t va, std::size_t bytes) {
 
 void host_gpu_set_loading(bool loading) {
     if (const bool was = gpu::g_loading_screen.exchange(loading); was != loading) {
+        if (loading) gpu::g_loading_began_ms.store(static_cast<std::uint64_t>(std::max<std::int64_t>(gpu::steady_ms(), 1)), std::memory_order_relaxed);
         gpu::g_loading_ended_ms.store(apu_memory::latest_load_end(gpu::g_loading_ended_ms.load(std::memory_order_relaxed), was, loading,
                                                                   static_cast<std::uint64_t>(gpu::steady_ms())),
                                       std::memory_order_relaxed);
@@ -12898,13 +13487,25 @@ void host_gpu_resources_report() {
         return e && *e;
     }();
     if (snapshot && g.cmd_buffer_marker && g.marker_buf.map && !g_dry_buffer_marker) {
-        std::uint32_t started = 0, finished = 0;
+        std::uint32_t started = 0, finished = 0, reached = 0;
         std::memcpy(&started, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kStarted, 4);
         std::memcpy(&finished, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kFinishedBefore, 4);
+        std::memcpy(&reached, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kOpReached, 4);
         host_log("gpu: marker snapshot (as a device loss now would read the words; the GPU runs on): last started %s, everything "
                  "finished before %s",
                  gpu::marker_text(started).c_str(), gpu::marker_text(finished).c_str());
-        gpu::report_between_draws(started);
+        gpu::report_between_draws(started, reached, false);
+    }
+    // BBHOST_TEST_LOSS_REPORT=<flip>: once, at the first of these reports when that many flips have been shown, the loss
+    // report from the ops the recorder noted (gpu.cpp test_loss_report).
+    static const std::uint64_t test_at = [] {
+        const char* e = std::getenv("BBHOST_TEST_LOSS_REPORT");
+        return e && *e ? std::strtoull(e, nullptr, 10) : 0ull;
+    }();
+    static bool tested = false;
+    if (test_at && !tested && hle_video_flip_count() >= test_at) {
+        tested = true;
+        gpu::test_loss_report();
     }
 }
 
@@ -13031,6 +13632,11 @@ std::uint64_t host_gpu_completed_submits() {
 
 std::atomic<std::uint64_t> gpu::g_completed_submits_seen{0};
 std::uint64_t host_gpu_completed_submits_seen() { return gpu::g_completed_submits_seen.load(std::memory_order_relaxed); }
+std::atomic<std::uint64_t> gpu::g_open_recording{0};
+// The submission this thread last recorded into (begin_recording_locked: every recording path's door - the command
+// processor's draws, its splices of the pool's work, its copies, the deferred writes that land at the submission's end):
+// the host completions' strict check (host_completions::check_due). ~0: none yet.
+thread_local std::uint64_t gpu::t_recorded_serial = ~0ull;
 
 
 // A host-GPU write whose destination covers a command-arena chunk's marker
@@ -13368,7 +13974,7 @@ bool host_gpu_copy_guest(std::uint64_t dst, std::uint64_t src, std::size_t bytes
     if (dst < src + bytes && src < dst + bytes) return false;
     // BBHOST_GXVK_HOMES=compare (stage 4b.3c): a home this copy writes takes its bytes too (=1 finds the home by
     // locate below, and the copy lands there on the GPU).
-    if (gxvk_homes::env_mode() == gxvk_homes::Mode::kCompare && gxvk_homes::made_on() && hle_kernel_va_mapped(src, bytes)) {
+    if (gxvk_homes::compare_on() && hle_kernel_va_mapped(src, bytes)) {
         const bool captured = cap_at != cb_capture::kNone && g_capture_ring.buffer && cb_capture::piece_live(cap_piece);
         homes_copy_in_staged_locked(dst, bytes, captured ? cb_capture::bytes_at(cap_at) : reinterpret_cast<const void*>(static_cast<std::uintptr_t>(src)));
     }
@@ -13618,10 +14224,10 @@ bool home_copies_write_locked(VkBuffer buffer, VkDeviceSize off, VkDeviceSize by
 }
 }  // namespace
 
+namespace {
 // The pending twin-home copies into their twins: a batch of their own, as the versions' (no pass is open; the callers
 // see to it). Newest first, each byte from the newest copy that has it: copies in one batch run in any order.
-void home_copies_flush_locked() {
-    homes_flush_locked();  // stage 4b.3c's copies into homes: a batch of their own, at the same points
+void twin_copies_flush_locked() {
     if (g_home_copies.empty()) return;
     begin_recording_locked();  // made between recordings, their copies go in the next
     std::vector<HomeCopy> pending;
@@ -13673,6 +14279,14 @@ void home_copies_flush_locked() {
     g_hc_batches.fetch_add(1, std::memory_order_relaxed);
     g_hc_copies.fetch_add(copies, std::memory_order_relaxed);
 }
+}  // namespace
+
+void home_copies_flush_locked(bool at_pass_start) {
+    // Stage 4b.3c's copies into homes: a batch of their own, at the same points - at a pass's start only where their
+    // policy does not defer them past it (host/gxvk_homes.h Flush) - then the twins'.
+    if (!at_pass_start || !homes_flush_deferred_now()) homes_flush_locked();
+    twin_copies_flush_locked();
+}
 
 bool home_copies_before_transfer_locked(VkBuffer dst, VkDeviceSize off, VkDeviceSize bytes) {
     if (g_home_copies.empty() || !home_copies_write_locked(dst, off, bytes)) return false;
@@ -13716,8 +14330,7 @@ void copy_versions_put_in_place_locked(int why) {
     if (g_copy_versions.empty() && g_home_copies.empty() && !homes_pending_locked()) return;
     g_cv_put[why].fetch_add(1, std::memory_order_relaxed);
     render_end_pass_locked();
-    home_copies_flush_locked();
-    copy_versions_flush_locked();
+    copy_versions_flush_locked();  // (the homes' and twins' copies with them: copy_versions_flush_locked)
 }
 
 bool copy_versions_overlap_locked(std::uint64_t lo, std::uint64_t hi) {
@@ -13789,7 +14402,7 @@ void copy_versions_overlay_locked(std::uint64_t base, std::uint64_t bytes, std::
     }
 }
 
-bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const CopyCapture* cap) {
+bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const CopyCapture* cap, bool home_settled) {
     // Outside a pass the copy ends nothing; inside an open transfer batch it
     // costs nothing more, and a later transfer of the batch could read it.
     if (!g_copy_versions_mode || (g_copy_versions_mode == 1 && !render_pass_open_locked()) || g.in_transfer) return false;
@@ -13905,8 +14518,7 @@ bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
     note_gpu_write_over_marker("guest copy", dst, src, bytes);
     gxvk::heap_written(gxvk::kHeapGuardCopyVersion, dst, bytes);  // a copy-back's destination is never GX's upload heap (stage 1d.1)
     // BBHOST_GXVK_HOMES=compare: the home takes the version's bytes too, on the GPU and in its mirror (stage 4b.3c).
-    if (gxvk_homes::env_mode() == gxvk_homes::Mode::kCompare && gxvk_homes::made_on())
-        homes_copy_in_locked(dst, bytes, v.copy.buffer, v.offset, v.copy.map);
+    if (gxvk_homes::compare_on() && !home_settled) homes_copy_in_locked(dst, bytes, v.copy.buffer, v.offset, v.copy.map);
     copy_version_add(v);
     bump(g_cv_made);  // not a locked add: that waits for the copy to leave the write-combining buffers
     return true;
@@ -13915,7 +14527,18 @@ bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
 // A batch of its own, closed here: the callers that end a pass go on to
 // record other work without looking for an open transfer batch.
 void copy_versions_flush_locked() {
-    home_copies_flush_locked();  // (stage 4b.3a(i): none pending outside a pass; a batch of their own if one is)
+    // Stage 4b.3c's copies into homes, where their policy defers them past passes (homes in host memory: host/gxvk_homes.h
+    // Flush), go in the versions' batch rather than one of their own before it - one transfer batch where there were
+    // two. No version is made over a home, and neither set reads what the other writes (a version reads staging, the
+    // captures' ring or GX's upload heap and writes guest memory; a home's copy reads the ring or staging and writes the
+    // home), so the batch holds both in any order. Elsewhere, and the twins' (stage 4b.3a(i): none pending outside a
+    // pass), a batch of their own each.
+    const bool homes_here = !g_copy_versions.empty() && homes_pending_locked() && homes_flush_deferred_now();
+    if (homes_here) {
+        twin_copies_flush_locked();
+    } else {
+        home_copies_flush_locked();
+    }
     if (g_copy_versions.empty()) return;
     begin_recording_locked();  // made between recordings, their copies go in the next
     std::vector<CopyVersion> pending;
@@ -13932,6 +14555,7 @@ void copy_versions_flush_locked() {
     std::optional<DrawCmds> own;
     if (!DrawCmds::open() && !stream_on()) own.emplace(!g.profile && !g.has_checkpoints);  // with the stream, ops of their own
     if (DrawCmds* c = DrawCmds::open(); !c || !c->transfer_begin()) rec().transfer_barrier(true);
+    if (homes_here) homes_flush_in_batch_locked();
     // Newest first, each byte from the newest version that has it: copies in
     // one batch run in any order, and a range GX copied back twice since the
     // last batch (most of them, a constant buffer a draw) was two writes of
@@ -14030,9 +14654,16 @@ std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::ui
     if (!g.ok) return 0;
     if (!g_capture_ring.buffer && !g_capture_ring_tried) {
         g_capture_ring_tried = true;
-        if (create_upload_buffer(g_capture_ring, cb_capture::kRingBytes, "the copy-back captures (BBHOST_GXVK_HOMES)") && g_capture_ring.map) {
+        // Where the homes are settled by the CPU (BBHOST_GXVK_HOMES_FLUSH=cpu) the CPU reads the captures: host-cached
+        // memory, as the homes'.
+        const bool cached = homes_ring_cached();
+        if ((cached ? create_dev_buffer(g_capture_ring, cb_capture::kRingBytes, true, true)
+                    : create_upload_buffer(g_capture_ring, cb_capture::kRingBytes, "the copy-back captures (BBHOST_GXVK_HOMES)")) &&
+            g_capture_ring.map) {
             cb_capture::set_ring(g_capture_ring.map);
-            host_log("gxvk homes: the copy-back captures' ring made (%llu MiB)", static_cast<unsigned long long>(cb_capture::kRingBytes >> 20));
+            homes_ring_made(g_capture_ring.buffer, g_capture_ring.address);
+            host_log("gxvk homes: the copy-back captures' ring made (%llu MiB%s)", static_cast<unsigned long long>(cb_capture::kRingBytes >> 20),
+                     cached ? ", in host-cached memory: the CPU settles the homes from it" : "");
         } else {
             host_log("gxvk homes: the copy-back captures' ring could not be made: copy-backs as today");
         }
@@ -14051,15 +14682,25 @@ std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::ui
             cb_capture::compared(std::memcmp(cb_capture::bytes_at(at[i]), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(src[i])),
                                              bytes[i]) == 0,
                                  dst[i], src[i], bytes[i]);
-            if (!copy_version_make_locked(dst[i], src[i], bytes[i])) break;
+            // Settled homes compared (BBHOST_GXVK_HOMES_FLUSH=cpu): the capture set as the home's to settle - the mirror its
+            // bytes - and today's version without a copy of its own into the home.
+            const bool settled = homes_settle_in_locked(dst[i], bytes[i], at[i], piece) == kHomeCopyTaken;
+            if (!copy_version_make_locked(dst[i], src[i], bytes[i], nullptr, settled)) break;
             continue;
         }
         const VkDeviceSize ring_off = cb_capture::offset(at[i]);
         // A constant buffer's home made at its creation (stage 4b.3c, BBHOST_GXVK_HOMES=1): the copy goes ring -> home,
-        // pending until the next pass starts (or a dispatch, transfer or submission comes first). One across a home's
-        // edge ended that home: a version, as below.
+        // pending until the next pass starts (or a dispatch, transfer or submission comes first) - where the homes'
+        // copies defer, into the transfer batch open now if one is. One across a home's edge ended that home: a version,
+        // as below.
         if (gxvk_homes::bind_on()) {
-            const int r = homes_copy_in_locked(dst[i], bytes[i], g_capture_ring.buffer, ring_off, cb_capture::bytes_at(at[i]));
+            // Settled homes (BBHOST_GXVK_HOMES_FLUSH=cpu): the capture is the home's until the CPU copies it in - no GPU copy.
+            if (homes_settle_in_locked(dst[i], bytes[i], at[i], piece) == kHomeCopyTaken) {
+                cb_capture::count(cb_capture::kUseHomeSettled);
+                continue;
+            }
+            const int r = homes_copy_in_locked(dst[i], bytes[i], g_capture_ring.buffer, ring_off, cb_capture::bytes_at(at[i]),
+                                               g.in_transfer && homes_flush_deferred_now());
             if (r == kHomeCopyTaken) {
                 cb_capture::bound(piece, g.flushes);
                 cb_capture::count(cb_capture::kUseHomeNow);
@@ -14110,6 +14751,265 @@ std::string gpu::home_copies_report() {
     return b;
 }
 
+namespace gpu {
+
+namespace {
+// Where a memory type puts what is in it, in a few words: host memory (a heap that is not device-local), video memory
+// the CPU writes (a device-local heap's host-visible type: a BAR window), or device-local.
+const char* memory_place(std::uint32_t type) {
+    if (type >= g.mem_props.memoryTypeCount) return "its memory type not known";
+    const VkMemoryType& t = g.mem_props.memoryTypes[type];
+    if (!(g.mem_props.memoryHeaps[t.heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) return "host memory";
+    return (t.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? "video memory the CPU writes" : "device-local";
+}
+// The guest address direct memory `phys` is mapped at - the first mapping that holds it - or 0. Under g.mu.
+std::uint64_t dmem_va_locked(std::uint64_t phys) {
+    for (const GuestMapInfo& mi : g.maps) {
+        if (!mi.dmem || mi.phys < 0) continue;
+        const std::uint64_t lo = static_cast<std::uint64_t>(mi.phys);
+        if (phys >= lo && phys - lo < mi.len) return mi.va + (phys - lo);
+    }
+    return 0;
+}
+// An import of guest memory as the report says it: `chunk` its direct-memory chunk (~0u: unknown - a retired import
+// does not keep it), `flex_va` a flexible mapping's address (0: direct memory), `state` live or retired.
+BufferMemory import_memory_locked(const Chunk& c, std::uint32_t chunk, std::uint64_t flex_va, const std::string& state, bool offset_known,
+                                  std::uint64_t offset) {
+    using ull = unsigned long long;
+    BufferMemory m;
+    std::uint64_t va = flex_va;
+    if (!flex_va && chunk != ~0u) va = dmem_va_locked(static_cast<std::uint64_t>(chunk) * kChunkBytes + c.lo);
+    char where[160];
+    if (flex_va) {
+        std::snprintf(where, sizeof(where), "a flexible mapping, guest 0x%llx-0x%llx (%llu KiB)", static_cast<ull>(va),
+                      static_cast<ull>(va + c.size), static_cast<ull>(c.size >> 10));
+    } else if (chunk != ~0u) {
+        std::snprintf(where, sizeof(where), "direct memory chunk %u +0x%llx, %llu KiB, guest 0x%llx-0x%llx%s", chunk,
+                      static_cast<ull>(c.lo), static_cast<ull>(c.size >> 10), static_cast<ull>(va), static_cast<ull>(va ? va + c.size : 0),
+                      va ? "" : " (no mapping holds it now)");
+    } else {
+        std::snprintf(where, sizeof(where), "direct memory +0x%llx of its chunk, %llu KiB", static_cast<ull>(c.lo),
+                      static_cast<ull>(c.size >> 10));
+    }
+    const std::uint32_t type = g_import_type.load(std::memory_order_relaxed);
+    m.detail = std::string("an import of guest memory - host memory, the game's own RAM: ") + where + "; " + state + "; imported into " +
+               (type == UINT32_MAX ? std::string("a memory type not known") : memory_type_words(type));
+    char t[96];
+    if (offset_known && va) {
+        std::snprintf(t, sizeof(t), "guest 0x%llx, imported: host memory", static_cast<ull>(va + offset));
+    } else {
+        std::snprintf(t, sizeof(t), "imported guest memory: host memory%s", state == "live" ? "" : ", retired");
+    }
+    m.tag = t;
+    m.by_offset = true;
+    return m;
+}
+}  // namespace
+
+BufferMemory buffer_memory_for_report(VkBuffer b, bool offset_known, std::uint64_t offset, bool locked) {
+    using ull = unsigned long long;
+    BufferMemory m;
+    if (!b) {
+        m.tag = m.detail = "no buffer";
+        return m;
+    }
+    char t[160], d[400];
+    // The rings: read without a lock.
+    const int rings =
+        std::min<int>(g_upload_ring_n.load(std::memory_order_acquire), static_cast<int>(sizeof(g_upload_rings) / sizeof(g_upload_rings[0])));
+    for (int k = 0; k < rings; ++k) {
+        const UploadRing& r = g_upload_rings[k];
+        if (r.buffer.load(std::memory_order_acquire) != b) continue;
+        std::string what = r.what ? r.what : "a ring";
+        const std::size_t paren = what.find(" (");
+        std::snprintf(t, sizeof(t), "%s, %s", what.substr(0, paren).c_str(), memory_place(r.type));
+        std::snprintf(d, sizeof(d), "%s, a ring of %llu MiB - %s, %s", what.c_str(), static_cast<ull>(r.size >> 20), memory_place(r.type),
+                      memory_type_words(r.type).c_str());
+        m.tag = t;
+        m.detail = d;
+        return m;
+    }
+    // The homes: their own lock, tried.
+    const int home = homes_buffer_memory(b, offset_known, offset, m);
+    if (home > 0) return m;
+    if (!locked) {
+        m.tag = "not looked up";
+        m.detail = std::string("not looked up: the renderer's lock was busy (the guest memory imports, the twins, GX's buffer copies, "
+                               "upload staging and the scratch are read under it)") +
+                   (home < 0 ? "; the homes' lock too" : "");
+        return m;
+    }
+    // Under g.mu from here: the guest memory imports, live and retired.
+    for (std::uint32_t c = 0; c < gcn::kDmemChunks; ++c) {
+        for (const auto& p : g.dmem[c].imports) {
+            if (p && p->buffer == b) return import_memory_locked(*p, c, 0, "live", offset_known, offset);
+        }
+    }
+    for (const auto& [va, c] : g.anon_imports) {
+        if (c.buffer == b) return import_memory_locked(c, ~0u, va, "live", offset_known, offset);
+    }
+    for (int k = 0; k < kSlots; ++k) {
+        for (const Chunk& c : g.slots[k].dead_imports) {
+            if (c.buffer != b) continue;
+            return import_memory_locked(c, ~0u, 0,
+                                        "retired: a merged import holds its pages now, and it is freed once submission " +
+                                            std::to_string(g.slots[k].serial) + " has run",
+                                        offset_known, offset);
+        }
+    }
+    // The GPU particles' twins: a block's slices, or a twin's own buffer.
+    for (std::size_t k = 0; k < g_twin_blocks.size(); ++k) {
+        if (g_twin_blocks[k].buf.buffer != b) continue;
+        const char* place = g_twin_blocks[k].buf.in_host ? "host memory (video memory was full)" : "device-local";
+        std::snprintf(d, sizeof(d), "a block of the GPU particles' twins (block %zu of %zu, %llu KiB) - %s", k + 1, g_twin_blocks.size(),
+                      static_cast<ull>(g_twin_blocks[k].buf.size >> 10), place);
+        m.detail = d;
+        std::snprintf(t, sizeof(t), "a twins' block, %s", place);
+        if (offset_known) {
+            for (const auto& [memory, tw] : g_twin_live) {
+                if (tw.buffer != b || offset < tw.offset || offset - tw.offset >= tw.size) continue;
+                std::snprintf(t, sizeof(t), "the twin of guest 0x%llx (+%llu), %s", static_cast<ull>(memory),
+                              static_cast<ull>(offset - tw.offset), place);
+                break;
+            }
+        }
+        m.tag = t;
+        m.by_offset = true;
+        return m;
+    }
+    for (const auto& [memory, tw] : g_twin_live) {
+        if (tw.block >= 0 || tw.own.buffer != b) continue;
+        const char* place = tw.own.in_host ? "host memory (video memory was full)" : "device-local";
+        std::snprintf(d, sizeof(d), "a twin of its own, of guest 0x%llx (%llu bytes) - %s", static_cast<ull>(memory),
+                      static_cast<ull>(tw.bytes), place);
+        std::snprintf(t, sizeof(t), "the twin of guest 0x%llx, %s", static_cast<ull>(memory), place);
+        m.tag = t;
+        m.detail = d;
+        return m;
+    }
+    // GX's buffer copies.
+    if (gxvk_copies_buffer_memory(b, m)) return m;
+    // Upload staging and the untile scratch: the chunk in use, the free ones, those the slots' submissions hold.
+    // (Upload staging is host-visible memory - host memory on a discrete GPU, as create_dev_buffer gives it; the scratch
+    // device-local unless video memory was full.)
+    const auto chunk = [&](const char* name, const DevBuffer& c, std::size_t users, const char* state, bool host_visible) {
+        const char* place = host_visible ? "host-visible memory" : c.in_host ? "host memory (video memory was full)" : "device-local";
+        std::snprintf(t, sizeof(t), "%s, %s", name, place);
+        std::snprintf(d, sizeof(d), "a chunk of %s (%llu MiB) - %s; %s (%zu submissions hold it)", name, static_cast<ull>(c.size >> 20), place,
+                      state, users);
+        m.tag = t;
+        m.detail = d;
+    };
+    const auto users_of = [](const std::map<VkBuffer, std::uint32_t>& users, VkBuffer x) -> std::size_t {
+        const auto it = users.find(x);
+        return it == users.end() ? 0 : it->second;
+    };
+    if (g.staging_cur.buffer == b) {
+        chunk("upload staging", g.staging_cur, users_of(g.staging_users, b), "the one uploads go into now", true);
+        return m;
+    }
+    if (g.scratch_cur.buffer == b) {
+        chunk("the untile scratch", g.scratch_cur, users_of(g.scratch_users, b), "the one the untile works in now", false);
+        return m;
+    }
+    for (int k = 0; k < kSlots; ++k) {
+        for (const DevBuffer& c : g.slots[k].staging_chunks) {
+            if (c.buffer != b) continue;
+            chunk("upload staging", c, users_of(g.staging_users, b), "an earlier one", true);
+            return m;
+        }
+        for (const DevBuffer& c : g.slots[k].scratch_chunks) {
+            if (c.buffer != b) continue;
+            chunk("the untile scratch", c, users_of(g.scratch_users, b), "an earlier one", false);
+            return m;
+        }
+    }
+    for (const DevBuffer& c : g.staging_free) {
+        if (c.buffer != b) continue;
+        chunk("upload staging", c, 0, "free (kept for reuse)", true);
+        return m;
+    }
+    for (const DevBuffer& c : g.scratch_free) {
+        if (c.buffer != b) continue;
+        chunk("the untile scratch", c, 0, "free (kept for reuse)", false);
+        return m;
+    }
+    // The host's own few: page tables, the sink page, the markers, the params ring.
+    const char* own = nullptr;
+    if (g.l1.buffer == b) own = "the page tables' first level";
+    else if (g.sink.buffer == b || g.sink_l2.buffer == b) own = "the page tables' sink page";
+    else if (g.marker_buf.buffer == b) own = "the progress markers' buffer";
+    else if (g.oob.buffer == b) own = "the out-of-bounds counters (BBHOST_OOB_COUNT)";
+    else if (g.ubo == b) own = "the params ring";
+    else if (g.dummy_ssbo == b) own = "the stand-in storage buffer";
+    for (const auto& [hi, l2] : g.l2) {
+        if (!own && l2.buffer == b) own = "a page table's second level";
+    }
+    if (own) {
+        m.tag = own;
+        m.detail = own;
+        return m;
+    }
+    for (int k = 0; k < kSlots; ++k) {
+        for (const DevBuffer& c : g.slots[k].garbage) {
+            if (c.buffer != b) continue;
+            std::snprintf(t, sizeof(t), "a buffer let go");
+            std::snprintf(d, sizeof(d), "a buffer let go (%llu KiB%s), destroyed once submission %llu has run", static_cast<ull>(c.size >> 10),
+                          c.in_host ? ", in host memory: video memory was full" : "", static_cast<ull>(g.slots[k].serial));
+            m.tag = t;
+            m.detail = d;
+            return m;
+        }
+    }
+    m.tag = "unknown";
+    m.detail = std::string("unknown - none of the registries the report reads holds it (the guest memory imports, live and retired; the "
+                           "homes; the twins; GX's buffer copies; the rings; upload staging; the untile scratch; the page tables; the "
+                           "buffers let go): another of the host's own buffers, or one destroyed since its op was recorded") +
+               (home < 0 ? "; the homes' lock was busy, not looked up" : "");
+    return m;
+}
+
+// BBHOST_TEST_LOSS_REPORT=<flip> (host_gpu_resources_report: at the first 300-flip report once that many flips have
+// been shown): the report a device loss would make, from the ops the recorder noted (BBHOST_GPU_CHECKPOINTS=markers-dry
+// records them on lavapipe; amd on a GPU that has buffer markers) and words made to fit them - nothing lost or hung:
+//   - the newest transfer barrier out of the transfer stage after a draw whose batch holds copies and fills (as an
+//     RTX 2060's loss after the light composite read): started and finished that draw's marker, the word the barrier's
+//     number;
+//   - the newest transfer barrier into the transfer stage as the word, the GPU at a submission's start (as another of its
+//     losses read): started and finished that submission's mark (the next submission's number: made up);
+// both under the renderer's lock as a loss's report is, then the first with the lock only tried, as the snapshot's.
+void test_loss_report() {
+    const TestWords tw = recorder_test_words();
+    if (!tw.out && !tw.in) {
+        host_log("gpu: loss report test: no transfer barrier among the last of the %u ops noted - the "
+                 "markers note them (BBHOST_GPU_CHECKPOINTS=markers-dry on a device without them)",
+                 tw.noted);
+        return;
+    }
+    if (tw.out) {
+        host_log("gpu: loss report test (flip %llu): as if the GPU had stopped at op %u, the transfer barrier "
+                 "out after %s (%u copies and %u fills in its batch) - words made up, ops as recorded, under the renderer's lock:",
+                 static_cast<unsigned long long>(hle_video_flip_count()), tw.out, marker_text(tw.out_after).c_str(), tw.out_copies, tw.out_fills);
+        std::lock_guard<GpuMutex> lock(g.mu);
+        report_marker_words(tw.out_after, tw.out_after, tw.out, true);
+    }
+    if (tw.in) {
+        std::lock_guard<GpuMutex> lock(g.mu);
+        const std::uint32_t mark = gpu_marker_value(kGpuMarkSubmission, (g.flushes + 1) * 4 + 1);
+        host_log("gpu: loss report test: as if the GPU had started %s and its front end had come to op %u, a transfer barrier into "
+                 "the transfer stage - words made up, ops as recorded:",
+                 marker_text(mark).c_str(), tw.in);
+        report_marker_words(mark, mark, tw.in, true);
+    }
+    if (tw.out) {
+        host_log("gpu: loss report test: the first again, the renderer's lock only tried (as the marker snapshot's):");
+        report_marker_words(tw.out_after, tw.out_after, tw.out, false);
+    }
+    host_log("gpu: loss report test: done");
+}
+
+}  // namespace gpu
+
 std::uint64_t host_gpu_work_needs() {
     std::lock_guard<GpuMutex> lock(g.mu);
     // Submissions are numbered from 0 in `flushes`; the recording under way
@@ -14145,6 +15045,16 @@ std::uint64_t host_gpu_submissions_completed() {
 void* host_gpu_timeline() { return g_timeline_on.load(std::memory_order_acquire) ? g.timeline : VK_NULL_HANDLE; }
 void* host_gpu_present_timeline() { return g_timeline_on.load(std::memory_order_acquire) ? g.present_timeline : VK_NULL_HANDLE; }
 std::uint32_t host_gpu_vendor_id() { return g.vendor_id; }
+bool host_gpu_wait_completed_quiet(std::uint64_t need, std::uint64_t timeout_ns) {
+    if (!g_timeline_on.load(std::memory_order_acquire)) return false;
+    if (g_device_lost.load(std::memory_order_relaxed)) return true;
+    VkSemaphoreWaitInfo wi{};
+    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    wi.semaphoreCount = 1;
+    wi.pSemaphores = &g.timeline;
+    wi.pValues = &need;
+    return vkWaitSemaphores(g.device, &wi, timeout_ns) == VK_SUCCESS;
+}
 void host_gpu_present_reads_locked(std::uint64_t target) {
     if (!g.slot_count) return;
     Gpu::Slot& sl = g.slots[g.slot];
@@ -14170,7 +15080,123 @@ bool host_gpu_wait_completed(std::uint64_t need, std::uint64_t timeout_ns) {
     return done;
 }
 
+// ---- Host completions (host/host_completions.h): GX's block-pool releases with no label recorded ----
 namespace {
+// Recordings opened for a release token (no recording was open, so one is, as
+// today's label opens one), and the timeline's values read to apply them.
+std::atomic<std::uint64_t> g_hc_opened{0}, g_hc_reads{0};
+}  // namespace
+
+void host_gpu_completion_token(int kind_in, std::uint64_t va) {
+    const auto kind = kind_in == 1 ? host_completions::kArenaRetire : host_completions::kPoolRelease;
+    const std::uint64_t recorded = t_recorded_serial;  // (before the token opens a recording of its own)
+    // A release stores 4 bytes of 4 into the node's state, a retirement 8 bytes of 0 onto the chunk's marker.
+    const std::uint64_t value = kind == host_completions::kArenaRetire ? 0 : 4;
+    const std::uint32_t bytes = kind == host_completions::kArenaRetire ? 8 : 4;
+    const bool compare = host_completions::requested_mode(kind) == 2;
+    // The submission the work before the token is recorded into: the recording
+    // under way's (published without the lock: the work was recorded under it
+    // into this recording or an earlier one, and serials only grow), or, with
+    // none open, the one opened for it - a submission then carries it, as
+    // today's label opens one (host_gpu_mem_write_serial). No GPU: stored at
+    // once, as cp_write stores a label at once then.
+    std::uint64_t due;
+    const std::uint64_t open = g_open_recording.load(std::memory_order_acquire);
+    if (open) {
+        due = open - 1;
+    } else {
+        std::lock_guard<GpuMutex> lock(g.mu);
+        if (!g.ok) {
+            if (!compare) host_completions::stored_at_once(kind, va, value, bytes);
+            return;
+        }
+        begin_recording_locked();
+        g_hc_opened.fetch_add(1, std::memory_order_relaxed);
+        due = g.flushes;
+    }
+    host_completions::check_due(kind, va, due, recorded);  // the strict check: never before the work recorded ahead of it
+    if (compare) {
+        // Compare: the label after the token stores it; the token's submission is checked against the label's.
+        host_completions::compare_token(kind, va, due);
+        return;
+    }
+    if (kind == host_completions::kPoolRelease) {
+        gxvk::arena_label(va, 4, due);  // BBHOST_GXVK_COPYBACK_CHECK: a block's retire, as its label told it
+        decomp_gx_pool_check_token(va, due);  // the pool's check: the node's state as its token finds it (its last events)
+    }
+    host_completions::add(kind, due, va, value, bytes);
+}
+
+GpuLabelCounts host_gpu_label_counts() {
+    GpuLabelCounts c;
+    c.fills_marker = g_label_fills[0].load(std::memory_order_relaxed);
+    c.fills_four = g_label_fills[1].load(std::memory_order_relaxed);
+    c.fills_other = g_label_fills[2].load(std::memory_order_relaxed);
+    c.fill_batches = g_label_fill_batches.load(std::memory_order_relaxed);
+    c.landed = label_landing::writes_landed();
+    c.completions = host_completions::stored();
+    c.completion_reads = g_hc_reads.load(std::memory_order_relaxed);
+    return c;
+}
+
+void host_gpu_apply_completions() {
+    if (!host_completions::queued()) return;
+    // How many submissions have run: the timeline's value, read - never a wait,
+    // so no driver lock is held for a value bb-submit has still to hand over -
+    // and nothing landed with it (the labels are the landing's); without a
+    // timeline the fences' count; with the device lost, everything.
+    std::uint64_t v = ~0ull;
+    if (!g_timeline_on.load(std::memory_order_acquire)) {
+        v = host_gpu_submissions_completed();
+    } else if (!g_device_lost.load(std::memory_order_relaxed)) {
+        g_hc_reads.fetch_add(1, std::memory_order_relaxed);
+        slow_calls::Scope timed(kCompletionsValueSite);
+        if (vkGetSemaphoreCounterValue(g.device, g.timeline, &v) != VK_SUCCESS) v = ~0ull;
+    }
+    // The labels of those submissions in memory first (on the host's landing),
+    // as for any completion asked of the GPU: what was written into memory
+    // behind the same work is there before anything is handed out again.
+    if (landing_on()) label_landing::land_through(v);
+    host_completions::apply(v);
+}
+
+namespace {
+
+// The timeline read until `need` submissions have run or `timeout_ns` passed, the thread asleep between reads (a GX
+// catch-up's wait where the driver's own would hold its lock: label_landing::waits_block), their labels landed after.
+bool timeline_poll(std::uint64_t need, std::uint64_t timeout_ns, const slow_calls::Site& site) {
+    const bool done = gpu_catch_up::poll_until(
+        need, timeout_ns,
+        [&site] {
+            if (g_device_lost.load(std::memory_order_relaxed)) return ~0ull;  // nothing more will run
+            std::uint64_t v = 0;
+            slow_calls::Scope timed(site);
+            return vkGetSemaphoreCounterValue(g.device, g.timeline, &v) == VK_SUCCESS ? v : ~0ull;
+        },
+        [] { return host_clock_monotonic_ns(); },
+        [](int k) {
+            if (k < 32) std::this_thread::yield();
+            else host_sleep_us(50);
+        });
+    if (done && landing_on()) label_landing::land_through(g_device_lost.load(std::memory_order_relaxed) ? ~0ull : need);
+    return done;
+}
+
+// The waits for the timeline at the sites host_gpu_wait_completed_at names, by site: the waits, those whose value
+// bb-submit had not handed to the driver yet when the wait began, those the rule polled, those that ran out, and their
+// time (all, the longest). BBHOST_TIMELINE_SITES: 1 the catch-up's rule at stage 0's step and a CP write's wait (in the
+// driver where that is sound, else the value read and the thread asleep between reads); 0 (unset) the driver's wait
+// at every site, as before. The vblank's wait for its frame keeps the driver's either way: counted.
+const char* const kTimelineSiteName[kTimelineSites] = {"stage 0's catch-up step", "a CP write behind a label", "the vblank's frame"};
+struct TimelineSiteWaits {
+    std::atomic<std::uint64_t> n{0}, unsubmitted{0}, polled{0}, timeouts{0}, us{0}, longest_us{0};
+};
+TimelineSiteWaits g_site_waits[kTimelineSites];
+const int g_timeline_sites = [] {
+    const char* e = std::getenv("BBHOST_TIMELINE_SITES");
+    return e && *e ? std::atoi(e) : 0;
+}();
+constexpr slow_calls::Site kSiteValueSite{slow_calls::kSemaphoreValue, "a site's polled wait"};
 
 // BBHOST_GX_CATCH_UP=0: the GX layer's catch-ups are flushes, as before (the measurement's baseline).
 bool catch_up_on() {
@@ -14295,26 +15321,46 @@ struct CatchUpOps {
     // the submission's own too: there the value is read, the thread asleep between reads (label_landing::waits_block).
     bool wait(std::uint64_t need, std::uint64_t timeout_ns) {
         if (label_landing::waits_block() || g_device_lost.load(std::memory_order_relaxed)) return host_gpu_wait_completed(need, timeout_ns);
-        const bool done = gpu_catch_up::poll_until(
-            need, timeout_ns,
-            [] {
-                if (g_device_lost.load(std::memory_order_relaxed)) return ~0ull;  // nothing more will run
-                std::uint64_t v = 0;
-                slow_calls::Scope timed(kCatchUpValueSite);
-                return vkGetSemaphoreCounterValue(g.device, g.timeline, &v) == VK_SUCCESS ? v : ~0ull;
-            },
-            [] { return host_clock_monotonic_ns(); },
-            [](int k) {
-                if (k < 32) std::this_thread::yield();
-                else host_sleep_us(50);
-            });
-        if (done && landing_on()) label_landing::land_through(g_device_lost.load(std::memory_order_relaxed) ? ~0ull : need);
-        return done;
+        return timeline_poll(need, timeout_ns, kCatchUpValueSite);
     }
     void retire_through_locked(std::uint64_t serial) { gpu::retire_through_locked(serial); }
 };
 
 }  // namespace
+
+bool host_gpu_wait_completed_at(int site, std::uint64_t need, std::uint64_t timeout_ns) {
+    if (site < 0 || site >= kTimelineSites || !g_timeline_on.load(std::memory_order_acquire)) return host_gpu_wait_completed(need, timeout_ns);
+    TimelineSiteWaits& w = g_site_waits[site];
+    const bool unsubmitted = stream_submitted_serial() < need;  // (submission need - 1 not handed to the driver yet)
+    const bool polled = g_timeline_sites && site != kTimelineVblank && !label_landing::waits_block() &&
+                        !g_device_lost.load(std::memory_order_relaxed);
+    const std::uint64_t t0 = host_clock_monotonic_ns();
+    const bool done = polled ? timeline_poll(need, timeout_ns, kSiteValueSite) : host_gpu_wait_completed(need, timeout_ns);
+    const std::uint64_t us = (host_clock_monotonic_ns() - t0) / 1000;
+    w.n.fetch_add(1, std::memory_order_relaxed);
+    if (unsubmitted) w.unsubmitted.fetch_add(1, std::memory_order_relaxed);
+    if (polled) w.polled.fetch_add(1, std::memory_order_relaxed);
+    if (!done) w.timeouts.fetch_add(1, std::memory_order_relaxed);
+    w.us.fetch_add(us, std::memory_order_relaxed);
+    for (std::uint64_t m = w.longest_us.load(std::memory_order_relaxed); us > m && !w.longest_us.compare_exchange_weak(m, us, std::memory_order_relaxed);) {
+    }
+    return done;
+}
+
+std::string host_gpu_timeline_sites_report() {
+    std::string out = std::string("timeline waits by site (BBHOST_TIMELINE_SITES=") + (g_timeline_sites ? "1" : "0") + ", the driver's waits " +
+                      (label_landing::waits_block() ? "block" : "poll") + " here):";
+    for (int k = 0; k < kTimelineSites; ++k) {
+        const TimelineSiteWaits& w = g_site_waits[k];
+        char b[256];
+        std::snprintf(b, sizeof(b), " %s %llu (the value not handed to the driver yet %llu, polled %llu, ran out %llu; %llu ms in all, the longest %llu us);",
+                      kTimelineSiteName[k], static_cast<unsigned long long>(w.n.load()), static_cast<unsigned long long>(w.unsubmitted.load()),
+                      static_cast<unsigned long long>(w.polled.load()), static_cast<unsigned long long>(w.timeouts.load()),
+                      static_cast<unsigned long long>(w.us.load() / 1000), static_cast<unsigned long long>(w.longest_us.load()));
+        out += b;
+    }
+    return out;
+}
 
 void host_gpu_catch_up(std::uint64_t timeout_ns) {
     const std::uint64_t t0 = host_clock_monotonic_ns();
@@ -14337,6 +15383,30 @@ void host_gpu_catch_up(std::uint64_t timeout_ns) {
     }
 }
 
+void host_gpu_transfer_census_flip(std::uint64_t flip) {
+    if (!bb_transfer_census_on() || !flip || flip % 120 != 0) return;
+    static std::uint64_t last[kTcCounts] = {}, last_flip = 0;
+    std::uint64_t now[kTcCounts];
+    bb_transfer_census(now);
+    host_log("gpu: transfer census at flip %llu, over the last %llu flips: %s | so far: %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+             static_cast<unsigned long long>(flip), static_cast<unsigned long long>(flip - last_flip),
+             bb_transfer_census_line(now, last, flip - last_flip).c_str(), static_cast<unsigned long long>(now[kTcOps]),
+             static_cast<unsigned long long>(now[kTcImageOps]), static_cast<unsigned long long>(now[kTcBytes]),
+             static_cast<unsigned long long>(now[kTcBatches]), static_cast<unsigned long long>(now[kTcHostReadOps]),
+             static_cast<unsigned long long>(now[kTcHostReadBytes]), static_cast<unsigned long long>(now[kTcHostWriteOps]),
+             static_cast<unsigned long long>(now[kTcHostWriteBytes]), static_cast<unsigned long long>(now[kTcHostBatches]),
+             static_cast<unsigned long long>(now[kTcUnknown]));
+    std::copy(now, now + kTcCounts, last);
+    last_flip = flip;
+    // By call site every 1,200 flips, counts since the start (a place's window is the difference of two).
+    if (flip % 1200 == 0) {
+        const std::vector<std::string> lines = bb_transfer_census_sites(820);
+        for (std::size_t i = 0; i < lines.size(); ++i)
+            host_log("gpu: transfer census by call site at flip %llu (%zu/%zu; ops, reading host memory, writing it, their bytes): %s",
+                     static_cast<unsigned long long>(flip), i + 1, lines.size(), lines[i].c_str());
+    }
+}
+
 void host_gpu_report() {
     dispatch_cost_report();
 
@@ -14344,6 +15414,7 @@ void host_gpu_report() {
         return;
     }
     log_validation_census();
+    host_log("gpu: %s", host_gpu_timeline_sites_report().c_str());
     {
         // Guest memory the GPU reaches as imports: how much, made by what, and
         // with window imports what replaced what and what the prefetch did.
@@ -14382,12 +15453,23 @@ void host_gpu_report() {
         if (g_retire_mode.load(std::memory_order_relaxed) && !imports_whole()) {
             std::lock_guard<GpuMutex> lock(g.mu);
             if (g_retire_mode.load(std::memory_order_relaxed) == 1)
-                host_log("gpu: idle window imports let go (BBHOST_IMPORT_RETIRE=1, after %.0f s without a use): %llu (%llu MiB) in %llu checks, "
+                host_log("gpu: idle window imports let go (BBHOST_IMPORT_RETIRE=1, after %.0f s without a use%s): %llu (%llu MiB) in %llu checks, "
                          "%llu put off while a copy version named them; windows wanted again and imported again by the paths that asked %llu "
-                         "(%llu MiB) in %.1f ms of the driver's time, the longest %.1f ms; by the import thread %llu",
-                         g_retire.after_ms / 1e3, static_cast<ull>(g_retire_n), static_cast<ull>(g_retire_bytes >> 20),
+                         "(%llu MiB) in %.1f ms of the driver's time, the longest %.1f ms; by the import thread %llu%s",
+                         g_retire.after_ms / 1e3,
+                         g_retire_when.load(std::memory_order_relaxed) == import_retire::kLoads
+                             ? "; at loads, as BBHOST_IMPORT_RETIRE_AT=loads: at a load, in play only over 85% of the driver's budget for their "
+                               "heap, 16 MiB at most every 4 s"
+                             : "",
+                         static_cast<ull>(g_retire_n), static_cast<ull>(g_retire_bytes >> 20),
                          static_cast<ull>(g_retire_checks), static_cast<ull>(g_retire_skipped), static_cast<ull>(g_again_n),
-                         static_cast<ull>(g_again_bytes >> 20), g_again_us / 1e3, g_again_max_us / 1e3, static_cast<ull>(g_again_prefetch));
+                         static_cast<ull>(g_again_bytes >> 20), g_again_us / 1e3, g_again_max_us / 1e3, static_cast<ull>(g_again_prefetch),
+                         g_retire_when.load(std::memory_order_relaxed) == import_retire::kLoads
+                             ? (std::string("; at loads ") + std::to_string(g_retire_load_n) + " (" + std::to_string(g_retire_load_bytes >> 20) +
+                                " MiB), in play over the line " + std::to_string(g_retire_play_n) + " (" + std::to_string(g_retire_play_bytes >> 20) +
+                                " MiB), the budget read in play " + std::to_string(g_retire_budget_reads) + " times")
+                                   .c_str()
+                             : "");
             else
                 host_log("gpu: idle window imports counted (BBHOST_IMPORT_RETIRE=2, after %.0f s without a use; none let go): would have let go "
                          "%llu (%llu MiB) in %llu checks, at most %llu MiB idle at once, %llu put off while a copy version named them; would have "
@@ -14548,6 +15630,23 @@ void host_gpu_report() {
                  static_cast<unsigned long long>(g_arena_retires_ordered.load()));
         host_log("gpu: %s", landing.c_str());
         if (!landing_reused.empty()) host_log("gpu: %s", landing_reused.c_str());
+        if (host_completions::requested_mode() || host_completions::stored() || host_completions::queued()) {
+            host_log("gpu: %s; recordings opened for a release token %llu; timeline values read to apply them %llu", host_completions::report().c_str(),
+                     static_cast<unsigned long long>(g_hc_opened.load()), static_cast<unsigned long long>(g_hc_reads.load()));
+        }
+        if (const std::uint64_t fills = g_label_fills[0].load() + g_label_fills[1].load() + g_label_fills[2].load()) {
+            static const char* const kOp[6] = {"EVENT_WRITE_EOP", "EVENT_WRITE_EOS", "RELEASE_MEM", "WRITE_DATA", "DMA_DATA", "other"};
+            std::string others;
+            for (int o = 0; o < 6; ++o)
+                for (int b = 0; b < 2; ++b)
+                    if (const std::uint64_t n = g_label_fills_other[o][b].load())
+                        others += std::string(others.empty() ? "" : ", ") + kOp[o] + (b ? " 8-byte " : " 4-byte ") + std::to_string(n);
+            host_log("gpu: labels and command-processor writes filled by the GPU into guest memory: %llu in %llu batches - onto command-arena "
+                     "chunk markers %llu, 4-byte 4s (GX's block-pool releases) %llu, others %llu%s%s%s",
+                     static_cast<unsigned long long>(fills), static_cast<unsigned long long>(g_label_fill_batches.load()),
+                     static_cast<unsigned long long>(g_label_fills[0].load()), static_cast<unsigned long long>(g_label_fills[1].load()),
+                     static_cast<unsigned long long>(g_label_fills[2].load()), others.empty() ? "" : " (", others.c_str(), others.empty() ? "" : ")");
+        }
         if (const std::uint64_t n = g_cu_n[0].load() + g_cu_n[1].load() + g_cu_n[2].load() + g_cu_n[3].load()) {
             using gpu_catch_up::Way;
             const auto at = [](Way w) { return static_cast<int>(w); };
@@ -14611,7 +15710,7 @@ void host_gpu_report() {
         std::memcpy(&started, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kStarted, 4);
         std::memcpy(&finished, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kFinishedBefore, 4);
         std::memcpy(&reached, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kOpReached, 4);
-        host_log("gpu: AMD markers at exit (%s, %u window%s, the last %s): last started %s, everything finished before %s; ops between "
+        host_log("gpu: buffer markers at exit (%s, %u window%s, the last %s): last started %s, everything finished before %s; ops between "
                  "draws: the last the front end reached %u (the last noted with a word %u)",
                  g_marker_mode == gpu_markers::Mode::kAlways ? "everywhere" : "in loading screens", windows, windows == 1 ? "" : "s",
                  open ? "open" : "closed", marker_text(started).c_str(), marker_text(finished).c_str(), reached, recorder_last_op_note());
@@ -14634,6 +15733,17 @@ void host_gpu_report() {
     }
     if (glitch_on()) host_log("%s", glitch_report().c_str());
     if (occlusion_on()) host_log("%s", occlusion_report(true).c_str());
+    if (bb_transfer_census_on()) {
+        std::uint64_t now[kTcCounts], zero[kTcCounts] = {};
+        bb_transfer_census(now);
+        const std::uint64_t flips = hle_video_flip_count();
+        host_log("gpu: transfer census, the whole run (%llu flips; BBHOST_TRANSFER_CENSUS=1): %s", static_cast<unsigned long long>(flips),
+                 bb_transfer_census_line(now, zero, flips).c_str());
+        const std::vector<std::string> lines = bb_transfer_census_sites(820);
+        for (std::size_t i = 0; i < lines.size(); ++i)
+            host_log("gpu: transfer census by call site, the whole run (%zu/%zu; ops, reading host memory, writing it, their bytes): %s", i + 1,
+                     lines.size(), lines[i].c_str());
+    }
     host_gpu_log_video_memory(true);
     if (vb_race_on()) {
         std::lock_guard<GpuMutex> lock(g.mu);

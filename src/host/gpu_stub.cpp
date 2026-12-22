@@ -34,6 +34,7 @@ int hlsl_override_source(const std::string&, std::string&) { return 2; }
 }  // namespace gpu
 bool host_gpu_display_image(std::uint64_t, void**, std::uint32_t*, std::uint32_t*, std::uint32_t*) { return false; }
 std::uint32_t host_gpu_display_guest_format(std::uint64_t) { return 0; }
+std::uint64_t host_gpu_display_copy_serial() { return 0; }
 // Native+ HDR needs the GPU: never on without it.
 namespace nativeplus {
 bool on() { return false; }
@@ -111,10 +112,19 @@ std::uint64_t host_gpu_draw_mark() { return 0; }
 std::uint64_t host_gpu_work_needs() { return 0; }
 std::uint64_t host_gpu_submissions_completed() { return ~0ull; }
 bool host_gpu_wait_completed(std::uint64_t, std::uint64_t) { return false; }
+bool host_gpu_wait_completed_at(int, std::uint64_t, std::uint64_t) { return false; }
+std::string host_gpu_timeline_sites_report() { return std::string(); }
 void host_gpu_catch_up(std::uint64_t) {}
+void host_gpu_completion_token(int kind, std::uint64_t va) {  // no GPU: at once
+    if (kind == 1) *reinterpret_cast<std::uint64_t*>(static_cast<std::uintptr_t>(va)) = 0;
+    else *reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(va)) = 4;
+}
+void host_gpu_apply_completions() {}
+GpuLabelCounts host_gpu_label_counts() { return {}; }
 void* host_gpu_timeline() { return nullptr; }
 void* host_gpu_present_timeline() { return nullptr; }
 void host_gpu_present_reads_locked(std::uint64_t) {}
+bool host_gpu_wait_completed_quiet(std::uint64_t, std::uint64_t) { return false; }
 void host_gpu_note_shader_created(int, const std::uint8_t*, std::size_t, std::uint64_t) {}
 
 void host_gpu_shadow_cp_write(std::uint64_t, std::size_t) {}
@@ -141,6 +151,7 @@ std::string host_gpu_ps_wave_report() { return {}; }
 std::string host_gpu_memory_budget_report() { return {}; }
 std::string host_gpu_video_memory_report(bool) { return {}; }
 void host_gpu_log_video_memory(bool) {}
+void host_gpu_transfer_census_flip(std::uint64_t) {}
 void host_gpu_set_loading(bool) {}
 void host_gpu_world_reached() {}
 std::size_t host_gpu_shader_backlog() { return 0; }

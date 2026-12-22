@@ -6,6 +6,7 @@
 #include "core/portable.h"
 #include "engine/gx_resources.h"
 #include "host/gpu.h"
+#include "host/host_completions.h"
 #include "host/label_landing.h"
 #include "host/memory_policy.h"
 #include "log.h"
@@ -135,12 +136,14 @@ bool in_heap(std::uint64_t va, std::uint64_t bytes) {
            bytes <= g_heap.base + g_heap.bytes - va;
 }
 
-// The submissions whose work is done: the landing's count or the retirements',
-// whichever is further. The landing's count raised before their labels are in
-// memory (landing(), not landed()): GX hands a range out again as soon as it
-// reads its release label, which can be before landed() counts the submission.
+// The submissions whose work is done: the landing's count, the retirements'
+// or the host completions', whichever is further. The landing's count raised
+// before their labels are in memory (landing(), not landed()): GX hands a range
+// out again as soon as it reads its release label, which can be before landed()
+// counts the submission; the host completions' raised before their 4s are
+// stored (host/host_completions.h), for a release written as a token.
 std::uint64_t done_submissions() {
-    return std::max<std::uint64_t>(label_landing::landing(), host_gpu_completed_submits_seen());
+    return std::max({label_landing::landing(), host_gpu_completed_submits_seen(), host_completions::applied()});
 }
 
 // The class of a binding at `va` of a holder's buffer, from its class word.

@@ -66,7 +66,10 @@
 // commit's and the draw pool's (host/gxvk_rest.h) are told of no wait while
 // this pace holds the frame: the wait is the pace's own, the pipeline is as
 // full as it goes, and resting them with the recorder took the frames from
-// ~172 a second to ~150 with the pace swinging after them. The recorder's own
+// ~172 a second to ~150 with the pace swinging after them. Nor, under the duty's
+// rule 1 (since v0.2.40), is the held rate a cap (gxvk_rest::Window::paced): it
+// follows the frames, and as a cap a rest begun at a real one - a menu that met
+// it - went on through the world, the pace following the resting frames down. The recorder's own
 // (host/recorder_rest.h) is told the wait: by turns in one run it spun 75-78%
 // of its core without the rest and 0-1% with it (replaying 17-21% for 13%),
 // for 1-5% of the frames and the same pacing - a core at 90% doing nothing,

@@ -48,8 +48,14 @@ inline Mode mode() { return g_mode.load(std::memory_order_relaxed); }
 inline bool on() { return mode() != Mode::kOff; }
 // The homes on by default (BBHOST_GXVK_HOMES unset): captures as =1's.
 void set_on();
+// ...made in compare mode by a setup's switch at 2 (host/gxvk_homes.h default_at): captures as =compare's.
+void set_compare();
 
-constexpr std::uint32_t kSegments = 16;                 // GX threads with a segment
+// A segment for each GX thread that resolves copy-backs: the game resolves them on 7 threads on every setup measured (a
+// Steam Deck, an RTX 4070 machine, lavapipe), and one more is spare; a thread past them captures nothing, its
+// copy-backs going as today (counted). Until 2026-11-16 the ring had 16: 36 of its 64 MiB, host memory the GPU reads,
+// were never written.
+constexpr std::uint32_t kSegments = 8;
 constexpr std::uint64_t kSegmentBytes = 4ull << 20;     // each
 constexpr std::uint64_t kPieceBytes = 512ull << 10;
 constexpr std::uint32_t kPieces = static_cast<std::uint32_t>(kSegmentBytes / kPieceBytes);
@@ -96,6 +102,7 @@ enum Use : int {
     kUseGuestCopy,    // ...from the capture (host_gpu_copy_guest)
     kUseStale,        // the piece was taken back: as today
     kUseNotCaptured,  // not captured (no ring, no segment, busy, too long): as today
+    kUseHomeSettled,  // a home's capture to settle by the CPU (BBHOST_GXVK_HOMES_FLUSH=cpu, host/gxvk_homes_settle.h)
     kUses
 };
 void count(Use u, std::uint64_t n = 1);

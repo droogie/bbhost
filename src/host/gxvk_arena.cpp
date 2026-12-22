@@ -24,12 +24,18 @@
 // too: its records are dropped, and it records no more hand-outs and looks up
 // no more bindings, so the run costs what today's path costs.
 //
-// BBHOST_GXVK_ARENA=1 (the default since v0.2.38) binds in place; =compare
-// keeps the old path and checks every binding of the heap as 1 would bind it
-// (the records and the bytes, every one). =0: the old path, nothing here runs.
+// BBHOST_GXVK_ARENA=1 binds in place (the default in v0.2.38 only: off by
+// default since v0.2.39, in place it refuses the draw pool); =compare keeps
+// the old path and checks every binding of the heap as 1 would bind it (the
+// records and the bytes, every one). =0: the old path, nothing here runs.
+// Unset, the Upload heap in place setting decides (Off, the old path, by
+// default; host/draw_path.h).
 #include "host/gxvk.h"
 
+#include "host/draw_path.h"
+#include "host/options.h"
 #include "host/gpu.h"
+#include "host/host_completions.h"
 #include "host/label_landing.h"
 #include "log.h"
 
@@ -61,16 +67,21 @@ using ull = unsigned long long;
 
 #ifdef GXVK_ARENA_TESTING
 Arena g_mode = Arena::kOff;  // tests/gxvk_arena_test.cpp sets it (arena_test_reset)
+Arena mode() { return g_mode; }
 #else
-const Arena g_mode = [] {
-    const char* e = std::getenv("BBHOST_GXVK_ARENA");
-    // Off by default (=1 binds in place): in place it refuses the draw pool (render.cpp run_config_refused,
-    // list_config_ok_locked) and, on a discrete GPU, has the GPU read the heap from host memory over PCIe - 1.0-1.45 ms
-    // of GPU a frame on an RTX 3070 Ti Laptop; with bindless also on, 14-44% slower at 1080p on NVIDIA (2026-12-19).
-    if (!e || !*e) return Arena::kOff;
-    if (std::strcmp(e, "compare") == 0) return Arena::kCompare;
-    return e[0] == '1' ? Arena::kInPlace : Arena::kOff;  // (2 is gone: arena_region says so)
-}();
+// Off by default: in place it refuses the draw pool (render.cpp run_config_refused, list_config_ok_locked) and, on a
+// discrete GPU, has the GPU read the heap from host memory over PCIe - 1.0-1.45 ms of GPU a frame on an RTX 3070 Ti
+// Laptop; with bindless also on, 14-44% slower at 1080p on NVIDIA (2026-12-19). Decided at the first ask, the GX
+// hooks' install (after the options are read): BBHOST_GXVK_ARENA (1 in place, compare, 0 or anything else off - 2 is
+// gone: arena_region says so) over the Upload heap in place setting (host/draw_path.h).
+Arena mode() {
+    static const Arena m = [] {
+        const draw_path::Answer a = draw_path::decide(std::getenv("BBHOST_GXVK_ARENA"), host_opt_index("heap_in_place"), true);
+        if (a.mode == 1 && a.by == draw_path::kBySetting) host_log("gxvk-arena: the upload heap in place asked for (the Upload heap in place setting)");
+        return a.mode == 2 ? Arena::kCompare : a.mode == 1 ? Arena::kInPlace : Arena::kOff;
+    }();
+    return m;
+}
 #endif
 
 // One in-place binding in this many has its bytes hashed (compare: all).
@@ -173,14 +184,17 @@ std::atomic<std::int64_t> g_wait_minute{0};       // the steady clock's minute t
 std::atomic<std::uint64_t> g_waits_in_minute{0};
 
 // The records are kept for in-place bindings (BBHOST_GXVK_ARENA) or copy-backs from the heap (BBHOST_GXVK_HEAP_COPY).
-bool proof_wanted() { return g_mode != Arena::kOff || heap_copy_wanted() || g_check; }
+bool proof_wanted() { return mode() != Arena::kOff || heap_copy_wanted() || g_check; }
 
-// The submissions whose work is done: the landing's count or the retirements',
-// whichever is further. The landing's count raised before their labels are in
-// memory (landing(), not landed()): GX hands a range out again as soon as it
-// reads its release label, which can be before landed() counts the submission.
+// The submissions whose work is done: the landing's count, the retirements'
+// or the host completions', whichever is further. The landing's count raised
+// before their labels are in memory (landing(), not landed()): GX hands a range
+// out again as soon as it reads its release label, which can be before landed()
+// counts the submission; the host completions' raised before their 4s are
+// stored (host/host_completions.h), for a release written as a token.
 std::uint64_t done_submissions() {
-    return std::max<std::uint64_t>(MUTANT(7) ? label_landing::landed() : label_landing::landing(), host_gpu_completed_submits_seen());
+    return std::max({MUTANT(7) ? label_landing::landed() : label_landing::landing(), host_gpu_completed_submits_seen(),
+                     host_completions::applied()});
 }
 
 // A hand-out over a record that looks still in flight, by the counts above: the GPU's own timeline read, and read
@@ -288,7 +302,7 @@ void check_samples_locked(std::uint64_t done) {
 
 }  // namespace
 
-Arena arena_mode() { return g_mode; }
+Arena arena_mode() { return mode(); }
 
 bool arena_proof_wanted() { return proof_wanted(); }
 
@@ -390,10 +404,10 @@ void arena_region(std::uint64_t pool, std::uint64_t region, std::uint64_t bytes)
         g_hi.store(hi, std::memory_order_relaxed);
         g_lo.store(lo, std::memory_order_release);
     }
-    if (g_mode != Arena::kOff)
+    if (mode() != Arena::kOff)
         host_log("gxvk arena: GX's upload heap is 0x%llx, %llu MiB: its bindings %s, under the release proof (BBHOST_GXVK_ARENA=0: today's path)",
                  static_cast<ull>(lo), static_cast<ull>((hi - lo) >> 20),
-                 g_mode == Arena::kCompare ? "checked as they would be bound in place, and bound as today" : "in place");
+                 mode() == Arena::kCompare ? "checked as they would be bound in place, and bound as today" : "in place");
     else if (heap_copy_wanted())
         host_log("gxvk arena: GX's upload heap is 0x%llx, %llu MiB: its hand-outs recorded for the copy-backs' release proof "
                  "(BBHOST_GXVK_HEAP_COPY), its bindings as today", static_cast<ull>(lo), static_cast<ull>((hi - lo) >> 20));
@@ -558,7 +572,7 @@ void arena_handout(std::uint64_t pool, std::uint64_t node, bool top) {
 }
 
 bool arena_bind(std::uint64_t va, std::uint64_t bytes, std::uint64_t serial, Use use, bool stored) {
-    if (g_mode == Arena::kOff) return false;
+    if (mode() == Arena::kOff) return false;
     const std::uint64_t lo = g_lo.load(std::memory_order_acquire), hi = g_hi.load(std::memory_order_relaxed);
     if (!lo || va < lo || (va >= hi && !MUTANT(5))) return false;  // not the heap's: nothing to count
     if (!g_in_place.load(std::memory_order_relaxed) && !MUTANT(6)) {  // the proof failed: today's path, no lookup
@@ -591,7 +605,7 @@ bool arena_bind(std::uint64_t va, std::uint64_t bytes, std::uint64_t serial, Use
                 rec.stamp = std::max(rec.stamp, MUTANT(1) ? serial : serial + 1);
                 found = true;
                 // The bytes, sampled (compare: every one).
-                if (g_mode == Arena::kCompare || ++g_sample_tick % kSampleEvery == 0) {
+                if (mode() == Arena::kCompare || ++g_sample_tick % kSampleEvery == 0) {
                     const std::uint64_t done = done_submissions();
                     check_samples_locked(done);
                     if (g_sample_n == kSamples) {  // full: the oldest goes unchecked
@@ -657,7 +671,7 @@ bool arena_bind(std::uint64_t va, std::uint64_t bytes, std::uint64_t serial, Use
     }
     g_bound[use].fetch_add(1, std::memory_order_relaxed);
     g_bound_bytes[use].fetch_add(bytes, std::memory_order_relaxed);
-    return g_mode == Arena::kInPlace;
+    return mode() == Arena::kInPlace;
 }
 
 bool arena_hold(std::uint64_t va, std::uint64_t bytes, std::uint64_t serial) {
@@ -847,8 +861,8 @@ void arena_report() {
         std::snprintf(b, sizeof b, "%s%s %llu", w ? ", " : "", kWhyName[w], v(g_fell[w]));
         fell += b;
     }
-    const bool placing = g_mode == Arena::kInPlace;
-    if (g_mode != Arena::kOff)
+    const bool placing = mode() == Arena::kInPlace;
+    if (mode() != Arena::kOff)
         host_log("gxvk arena: %s; the heap's bindings %s: %s; today's path because %s", placing ? "bound in place" : "compared",
                  placing ? "in place" : "that would be in place", bound.c_str(), fell.c_str());
     if (heap_copy_wanted())
@@ -874,7 +888,7 @@ void arena_report() {
         std::snprintf(b, sizeof b, "%s%s %llu (%llu MiB)", n ? ", " : "", kNoteName[n], v(g_noted[n]), v(g_noted_bytes[n]) >> 20);
         notes += b;
     }
-    if (g_mode != Arena::kOff) host_log("gxvk arena: today's path over the heap: %s", notes.c_str());
+    if (mode() != Arena::kOff) host_log("gxvk arena: today's path over the heap: %s", notes.c_str());
 }
 
 }  // namespace gxvk

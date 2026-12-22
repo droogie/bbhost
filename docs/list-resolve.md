@@ -701,7 +701,15 @@ or drop - which may end the pass - stops it, not locally. Still refused:
 bindless sets, `BBHOST_GXVK_BUFFERS=2`, `BBHOST_GXVK_ARENA` (but for the test
 `BBHOST_RUN_COMMIT_ARENA=1`, in the switches below), the mirrors read
 in place (an integrated GPU's with the mirrors forced on), and
-`BBHOST_SHADOW_VERIFY` and the GX census as diagnostics.
+`BBHOST_SHADOW_VERIFY` and the GX census as diagnostics. The draw pool's
+commits refuse the same configurations (`list_config_ok_locked`); where one
+of them holds for the whole run - Bindless descriptors or Upload heap in
+place at On (or their switches) where the pool would commit, but not under
+`BBHOST_RUN_COMMIT_ARENA_AB`'s turns - the pool is not started at all
+(`gxvk-lists: the pool not started`): its two threads only checked each draw
+and refused it, about 1 us a draw, from two cores kept for them; with them
+off (`BBHOST_GXVK_LISTS=0`) such a start ran 0.3-1.8% faster at 1080p
+uncapped on an RTX 4070 (2026-12-19).
 
 The compare mode's digest now holds each vertex binding's buffer and offset
 too (but in the ring vertex copies go to, whose places differ), so a mirror
@@ -786,13 +794,14 @@ on the live save), 182.4 and 177.4 off against 182.0 and 184.5, and 200.9 on.
   2026-11-04 Windows' default gives way where the constant buffers' homes and the
   pool's segments are on by their rule - a card with room or 5,000 MiB of
   video memory free, above 60 fps (rendering.md, "On by
-  default above 60 fps, and on Windows at any rate"): there they ran Old
+  default with a card with room"): there they ran Old
   Yharnam 27-29% faster than the run commit on an RTX 3070 Ti Laptop GPU, and
   three other places 2.2-4.0%; since 2026-11-09 wherever `BBHOST_GXVK_HOMES=1`
   binds the homes too, and by default at 60 and below as well (at a true 60
   they took 15-33 points of CPU less than the run commit, the frame the same).
-  It stays on everywhere else (an integrated GPU such as the Radeon 8060S,
-  a card under 5,000 MiB free). `BBHOST_RUN_COMMIT=on` turns it on anywhere, `=0`
+  It stays on everywhere else (an integrated GPU such as the Radeon 8060S; a
+  card with tight memory; a card under 5,000 MiB free until v0.2.40, and since
+  with `BBHOST_GXVK_HOMES_SMALL=0`). `BBHOST_RUN_COMMIT=on` turns it on anywhere, `=0`
   (or `off`) commits every draw in order, the draw path then taking the same
   branches as before; `BBHOST_TEST_RUN_COMMIT_DEFAULT=on` takes Windows' default
   on Linux (`=off` Linux's on Windows), to test the default and its give-way. On
@@ -817,8 +826,9 @@ on the live save), 182.4 and 177.4 off against 182.0 and 184.5, and 200.9 on.
   memory. A smaller integrated GPU keeps today's path.
 - `BBHOST_RUN_COMMIT_ARENA=1` (a test; `BBHOST_RUN_COMMIT_ARENA_AB=<seconds>`
   turns it on and off by turns in one run, each turn logged): the run commit
-  where GX's upload heap is bound in place (`BBHOST_GXVK_ARENA=1`, off by
-  default since 2026-12-19), which refuses it otherwise - so with the arena on
+  where GX's upload heap is bound in place (Upload heap in place at On, or
+  `BBHOST_GXVK_ARENA=1`; off by default since 2026-12-19), which refuses it
+  otherwise - so with the arena on
   the command processor commits every draw in order and `bb-run0..2` sleep. With the
   switch the heap's import is found before the fork (`heap_prime_locked`) and
   a part only reads it, and a list-mode draw, committed without the
@@ -848,3 +858,48 @@ and 286.3 - the census costs nothing there, which says nothing about the
 command processor. A clean alternating series at the 18:11 save is still to
 run: another session's test games, which take no GPU lock, overlapped every
 run tried that evening.
+
+## A list as one token (stage 4b.5, `BBHOST_GXVK_LIST_TOKEN`)
+
+The command processor walks every packet of every GX list's spans - handed
+over as their host lists' packets - and meets a spliced segment's members one
+token at a time. The step that takes that walk away gives every list a
+program, whether the draw pool works or rests or is off: the packets the
+command processor acts on in the list's spans, in order, copied from the
+spans' host lists as the hand-over copies them.
+
+Ours of ExecuteCommandList(s) writes a list token where each list's spans
+begin - the list, its recording (its FinishCommandList's sequence) and its
+count of spans - and publishes the execution: the list, the recording and its
+spans as they are about to be submitted, in a table keyed by the first span's
+address (a slot's version odd while the execution writes it, so a reader never
+takes half of one). The submission that carries the spans takes it at the
+range of the first span and gives the list its program there. Where the pool
+cuts segments it made one once the list closed - with each draw that heads a
+segment ready to splice marked, its members the very draws that follow it in
+its span with nothing between them done in order - and the submission claims
+it when it is ready and for that recording; otherwise the submission builds
+the program right there from the spans' host lists, in place of the
+hand-over's copy of those ranges: one copy, not two. The program is the job's,
+at the range of its first span, until the command processor is done with it;
+none is left in a table for a later list to meet.
+
+`BBHOST_GXVK_LIST_TOKEN=2` checks: at a program's first range the command
+processor checks the program against its walk of the ranges - each the list's
+next span, each packet it acts on the program's next, the program ending with
+the last span. Nothing is skipped. `BBHOST_GXVK_LIST_TOKEN=1` runs the
+programs: at a program's first range the command processor runs its packets
+in place of the ranges' walk, each acted on as the walk would act on it - the
+walk's bounds on the span's packets in the program, as on a hand-over's copy -
+except that a marked draw is spliced without the walk's segment look-up and
+look-ahead, and a spliced segment's members are given back without a pass over
+each of their tokens. Both check the list token met last against each program
+met - its list, its recording, its count of spans, the range it begins at - so
+the programs run in the order the lists were executed. The exit report counts
+the executions published and taken, the programs claimed from the pool and
+built at the submissions, why a list's spans went without one (the job's
+ranges not its spans, a constant-engine buffer beside one, a span no host list
+holds, more spans than kept), the tokens met in order and out of it by why,
+the tokens whose spans came with no program, and the lists run or compared.
+On by default (`1`); `0` gives the command processor back its walk of every
+list's spans, and `0` and `2` are kept for a release after the default.

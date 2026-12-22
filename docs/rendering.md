@@ -72,6 +72,22 @@ of all its bytes (`BBHOST_HOST_LISTS=1`, the default; a range no list covers
 is walked, counted by reason; `=0` walks every range as before, `=2` records
 the lists and checks them against the walk, range by range).
 
+**Programs.** With `BBHOST_CP_PROGRAMS=1` the command processor no longer
+walks what it is handed: a range handed over as its list's packets runs as a
+program, each packet once and in order through the walk's own handlers, with
+no header read - as a GX list's spans do (`BBHOST_GXVK_LIST_TOKEN`); an
+indirect buffer's callee is taken from its own list where the call is met; a
+range with no list that holds only NOPs of no token (Scaleform's once-a-frame
+marker, alone in its buffer) is handed over as nothing; and a constant-engine
+buffer that does nothing outside the constant engine (the game's: NOPs and a
+constant-RAM write no dump reads) is dropped - after one that does more, none
+is. Anything else is walked as before, counted by reason. The exit report's
+`cp programs` line counts the walk itself - ranges, callees, constant-engine
+packets stepped - and what ran in its place. `=1` is the default; `=0` walks
+the copies as before; `=2` walks them and compares each walk with its program
+packet for packet, the callees' and the NOP-only ranges' too, and watches the
+constant-engine buffers it would drop as they are stepped.
+
 **Labels.** A submission carries its labels, and a thread of the host's,
 `bb-labels`, writes them into guest memory in the order the command processor
 made them once the timeline semaphore says the submission has run: the
@@ -97,6 +113,70 @@ anyway). As GPU fills, only those found reused when the fill is recorded can
 be left out. The chunk rounds this needs come from the host command lists, and
 the exit report counts what was found (and the CP what it lost: a wait no
 value could pass, a token without its magic).
+
+**Host completions** (`BBHOST_GX_HOST_COMPLETIONS`, on by default; `=0`
+writes the game's labels as before). GX's upload heap hands a block out again
+only once the work that used it has run: its four release writers push the
+block's record on a list and had the GPU write a label of 4 into the record
+behind that work -
+2.5 million of a 12-place tour's 4.4 million labels. Nothing on the GPU reads
+it, and on the CPU only the heap's reclaim walk, which is ours and which all
+three of the game's callers reach. With `=1` the release writes a token in the
+label's place; the command processor queues the record with the submission the
+work before the token is recorded into, and the reclaim, before each walk,
+stores the 4 of every record whose submission has run - reading the timeline's
+value, never waiting on it. No label is recorded, landed or, on Windows, filled
+into the game's memory by the GPU for them. `=2` writes both, and the command
+processor checks release by release that the token's submission is the label's
+(a label lands one submission later when another thread submits the recording
+between the token and the label). In every mode each token's submission is
+also checked against the one the command processor recorded its last work
+before the token into - its draws, its splices of the pool's work, its copies
+and the deferred writes that land at that submission's end: a token due before
+that would store a completion ahead of the work it stands behind. The exit
+report counts both; the second must stay 0.
+GX's command arena frees its chunks the same way (`BBHOST_GX_ARENA_COMPLETIONS`,
+on by default too):
+a retirement marks the chunk's last qword 2 and had the GPU write 0 onto it
+behind the work before; with `=1` it writes a token, and the arena's acquire -
+ours - stores the 0 of every chunk whose submission has run before it scans,
+once that submission's labels are in memory, so no label into a chunk lands
+after the chunk is handed out again.
+Every host completion is guarded: it is stored only into a word that still
+holds 2 - a block's record released and waiting for its 4, a chunk's marker
+retired and waiting for its 0. One that finds anything else (a record the
+heap has freed and handed out again, a chunk in use again) leaves the word
+alone; the exit report counts them beside the strict check's (they must stay
+0), and the first few are logged with the record's last events (the block pool's check below).
+
+**The block pool's check** (on by default; `BBHOST_GX_POOL_CHECK=0` turns it
+off). The heap's reclaim walk follows each of its four release lists until it
+ends, and the heap's free list - circular, round a sentinel - shares the link
+the release lists use: a record that is on a release list and in the free
+list at once turns the list into a path round the free list, and the walk
+never returns (the game's frame loop stops on a loading screen). Before every
+walk the reclaim takes the heap's lock and follows the four lists itself; a
+list that runs into a cycle is logged once in full - its records, whether it
+runs into the free list, each record's last events from a ring of the last
+65,536 releases, release tokens and stores - and set aside: its blocks are
+lost to the heap, the game goes on. The exit report counts the lists, the
+records on them by state and the check's time.
+
+**Timeline waits by site (`BBHOST_TIMELINE_SITES`, off by default while it
+is measured).** Two of the host's waits for a submission - stage 0's
+catch-up step (the block reclaim's and the discard rename's, a submission at
+a time) and a command processor write that waits for a label - wait in the
+driver for a value the command processor has handed over, which the thread
+that submits may not have handed to the driver yet; NVIDIA's Windows driver
+holds its lock through such a wait, and the submit for that very value waits
+behind it until the wait runs out (50 ms, 2 s). `=1` gives both the GX
+catch-up's rule - read the value and sleep between reads where label waits
+poll (Windows) - and the driver's wait elsewhere. The exit report counts each
+site's waits whatever the switch says (`gpu: timeline waits by site`): how
+many, how many began before their value was with the driver, polled, ran out,
+their time and the longest. On an RTX 4070 under Linux (five places, 4.8 min)
+stage 0's step waited 6,356 times, 496 of them for a value not yet with the
+driver, 4.8 s in all, 28 ms at most; no command processor write waited.
 
 **Recording.** The command processor leaves the Vulkan calls to a thread of
 its own, `bb-record`. Each draw goes into a packet, and most of its other
@@ -459,8 +539,39 @@ path at all:
   level the offset now scales with the picture's height over 1080, which
   keeps the 1080-line look at every Resolution; with an upscaler the height
   is the picture's, the one YEBIS works at.
+  A YEBIS draw is drawn from YEBIS's own objects, as GX's draws are: its
+  shaders' resource tables in GX's form, the views it bound by their ids,
+  its targets by their resources' generations, and the constant and vertex
+  buffers it bound as the bytes its Map calls wrote, which YEBIS keeps until
+  the draw has run - nothing of it is looked up by address. Its vertex and
+  index bytes are copied once, by their contents, into a buffer of their own
+  (YEBIS's full-screen geometry is the same few hundred bytes at every
+  draw), not at each draw - from the second frame they are seen in, so bytes
+  rewritten every frame keep the per-draw copy and never fill that buffer. A
+  draw it cannot express that way keeps the path above, counted by reason in
+  the exit report's `yebis: by identity` line. `BBHOST_YEBIS_OBJECTS=2`
+  draws each YEBIS draw both ways from the same contents of its targets and
+  compares the pixels, the targets and the bound images and samplers (the
+  `yebis:   compared` line); the picture stays the first path's. The frame's
+  colour and depth that the game hands YEBIS are named by their GX resources
+  too, so the passes that read the scene bind GX's own views of it
+  (`BBHOST_PPFX_OBJECTS`, which follows `BBHOST_YEBIS_OBJECTS` unless set).
+  `BBHOST_YEBIS_OBJECTS=0` draws YEBIS the way before this for one more
+  release.
 - Scaleform, the menu renderer: its draws are taken from its hardware
-  abstraction layer.
+  abstraction layer. Each Scaleform draw is built at its call as GX's
+  records - its shaders' resource tables in GX's form, the textures (by
+  their views' ids), samplers and uniform block its layout names, its
+  targets by their resources' generations - and the uniform block, copied
+  at the call beside the draw's token, is placed where the draw reads it
+  when the draw is drawn. Its vertex buffers bind through the mirror of
+  Scaleform's mesh cache (`BBHOST_SF_KNOWN_VERTEX=1`: copied by their
+  bytes). `BBHOST_SF_OBJECTS=0` draws Scaleform the way before this for one
+  more release. `BBHOST_SF_OBJECTS=2` draws each Scaleform draw both
+  ways and compares the colour targets and, for the masks and anything else
+  that writes them, the depth and stencil (the `gx-scaleform:   compared`
+  line). `BBHOST_SF_CENSUS=1` counts what Scaleform's draws carry (the
+  `gx-scaleform census` lines).
 - Depth snapshots, the on-screen overlay and FSR 1 upscaling are bbhost's
   own. The depth snapshot's compute pass goes into the recorder's stream
   (`BBHOST_STREAM_DEPTH_COPY=0` records it in place, draining the recorder).
@@ -565,12 +676,16 @@ the default, and nothing waits on DXC:
   reason and the HLSL counts show as it runs, and it ends when every job has;
   Cancel keeps what is done; the window stays live and Play waits for it.
   It runs once, in the descriptor mode the game plays in: a set per draw, or
-  bindless under `BBHOST_BINDLESS=1` (`src/host/bindless.cpp`), whose
+  bindless with the Bindless descriptors setting at On or `BBHOST_BINDLESS=1`
+  (`src/host/bindless.cpp`, `src/host/draw_path.h`), whose
   translations and pipelines differ. Bindless was the default and the compile
   ran twice, once per mode, until bindless was turned off by default
-  (2026-12-19); the translation cache could not hold both modes (about 230 and
+  (2026-12-19); one translation cache could not hold both modes (about 230 and
   245 MiB of its 256 for three places), so a start in the other mode
-  recompiled about 3,200 DXC modules behind the game.
+  recompiled about 3,200 DXC modules behind the game. Each mode now keeps a
+  file of its own (`translation-cache.bin` for a set per draw,
+  `translation-cache-bindless.bin`: `src/host/shader_cache_files.h`), and a
+  start loads only its own mode's.
   When the caches are missing, or were made by another bbhost's translator or
   for another GPU or driver, the window recommends it - on the Shaders tab and
   in a line on the main tab, each with its button and the time it is likely
@@ -870,7 +985,9 @@ paths under a lock their writers take exclusive (`src/host/cache_rw.h`).
 Whatever only the command processor's place in the walk answers - the pass,
 the barriers owed for what the draw samples, owed clears, a texture's refresh in
 the recording it lands in, occlusion queries and predicates, a cached set
-still being the cache's, a home with a copy pending - is noted, not read. At
+still being the cache's, a home with a copy pending (one bound by its handle,
+or one a range is read inside by address, which must still be the home the
+command processor's own lookup would find there) - is noted, not read. At
 the draw's token the command processor checks those notes against the run it
 has open (the run's first draw drawn as before: its targets looked up, its
 pass begun), makes the refreshes as it would, copies the params into the
@@ -930,13 +1047,17 @@ each draw of a segment that would have been spliced with its commit. On an RTX
 0.35-0.5 us a spliced draw, and the frame rate rose 5-11% at Old Yharnam,
 where the command processor had been the limit.
 
-**On by default above 60 fps, and on Windows at any rate (`BBHOST_GXVK_HOMES`
-unset).** The constant buffers' homes - and with them the segments and the
-copy-back captures they take - are on by default only where the frame rate can gain from them: a graphics card with
-room, or one with small video memory that has 5,000 MiB or more free at the
-start (the homes' own rule below: not an integrated GPU, no tight memory), and
-a frame rate above 60 (a fixed rate above 60, or Display-Limited on a display
-above 60 Hz). The pool takes its threads from the CPUs the process may run on
+**On by default with a card with room (`BBHOST_GXVK_HOMES` unset).** The
+constant buffers' homes - and with them the segments and the copy-back
+captures they take - are on by default with a graphics card with room, or one
+with small video memory that has 5,000 MiB or more free at the start, and
+since v0.2.40 with less free too, the homes then in host memory
+(`BBHOST_GXVK_HOMES_SMALL`, below) - not on an integrated GPU, nor with tight
+memory unless `BBHOST_GXVK_HOMES_SMALL=1` - at any frame rate since v0.2.36; before it, under Linux, only where the frame rate could
+gain from them, above 60 (a fixed rate above 60, or Display-Limited on a
+display above 60 Hz), which `BBHOST_GXVK_HOMES_RATE=0` keeps. Since v0.2.40
+the homes are also on by default on a smaller integrated GPU under Linux (a
+Steam Deck), without the segments (`BBHOST_GXVK_HOMES_APU`, below). The pool takes its threads from the CPUs the process may run on
 (its CPU affinity, so a `taskset` counts): two from 16 hardware threads, one
 from 8, none under 8, where the homes go on alone. With fewer threads the old
 path's command processor competes with the game's own, and the homes win
@@ -948,8 +1069,8 @@ Windows on an RTX 3070 Ti Laptop GPU with the game on 8 hardware threads
 (`start /affinity FF`) the default ran Old Yharnam 42% faster than the run
 commit and the other four places 3.2-6.3%, the process 19-51 points of CPU
 lower but at Old Yharnam. On Linux at 60 and below the frame
-waits for its limit anyway, and the command processor draws in order as it
-did before them. On Windows, where the run commit is on by default, the
+waits for its limit anyway: the pool rests at the cap, and the homes cost
+nothing measured there (`BBHOST_GXVK_HOMES_RATE`, below). On Windows, where the run commit is on by default, the
 homes take its place at any frame rate: the run commit gives way to them and
 the pool rests while a cap holds the frame (its duty rule, below). At a true
 60 on an RTX 3070 Ti Laptop GPU (1080p, alternating runs) they took 15-33
@@ -958,14 +1079,119 @@ Mensis, Cainhurst's courtyard, Central Yharnam and the sewers under it, the
 frame rate (59.7-59.8) and the slowest frames the same. On a card with
 small video memory the homes take the pool's budget (128 MiB, as on a card
 with room) and the game's memory is still imported a window at a time; under
-5,000 MiB free they stay off (on a 4 GB card the pool pushed images into host
-memory), unless `BBHOST_GXVK_HOMES_BUDGET_MB` gives a budget. A 6 GB card has
+5,000 MiB free they lie in host memory since v0.2.40 (in video memory, on a
+4 GB card the pool pushed images into host memory) and stay off with
+`BBHOST_GXVK_HOMES_SMALL=0`, unless `BBHOST_GXVK_HOMES_BUDGET_MB` gives a
+budget (video memory within it). A 6 GB card has
 more: acted out at 5,000 MiB free (`BBHOST_TEST_VRAM_MB=5000`, the
 device-local types held to it too) the homes ran Old Yharnam 36.5% faster
 than the run commit under Windows on an RTX 3070 Ti Laptop GPU (the other four
 places 2.6-4.7%, the GPU's time no longer) and 24% faster than the old path
 on an RTX 4070 under Linux (the Nightmare of Mensis 6.3%, Central Yharnam
 level, the GPU's time 2.6% longer), no image pushed to host memory.
+
+**The setups the rule left on the old path: one switch each
+(`BBHOST_GXVK_HOMES_RATE`, `_APU`, `_SMALL`).** Linux at 60 fps and below
+(until v0.2.36), a card under 5,000 MiB free (until v0.2.40), a card with
+tight memory and an integrated GPU (but a smaller one under Linux, since
+v0.2.40) keep the path before the homes by default: each of their
+constant buffers is resolved through copy versions, twins and pending GPU
+writes on the command processor (and under Windows the run commit is on
+there). Each has a switch: 0 the rule before, 1 its homes on by default
+there, 2 (or `compare`) its homes made there in compare mode - today's path
+bound, each binding checked against the home's mirror. Unset, the rate's is 1
+since v0.2.36, `_SMALL`'s 1 since v0.2.40 under 5,000 MiB free (0 with tight
+memory) and `_APU`'s 1 on a smaller integrated GPU under Linux (a Steam Deck)
+since v0.2.40, 0 elsewhere. Measured with alternating runs on an RTX 4070 (Linux) and the
+laptop's RTX 3070 Ti and Radeon 680M (Windows):
+- `BBHOST_GXVK_HOMES_RATE=1` (the default since v0.2.36), Linux at 60 fps
+  and below, the pool resting at the cap: at a true 60 at Old Yharnam, the Nightmare of Mensis, Cainhurst's
+  courtyard, Central Yharnam, the sewer pit and the Hunter's Dream the frame
+  rate and the slowest frames stayed the same and the process's CPU within its
+  run-to-run noise, and at 30 fps the same at three of them. The one cost
+  found is the copy-back captures on the GX threads, 0.09-0.15 ms a flip.
+- `BBHOST_GXVK_HOMES_APU=1`, an integrated GPU at any rate, its homes
+  device-local where it has 8 GiB of video memory or more and in host memory
+  on a smaller one: the Radeon 680M (the run commit giving way, GPU-bound at
+  40-44 fps) ran 0.3-0.6% faster, the slowest frames the same or better. On a
+  Steam Deck the homes in host memory first cost the command processor
+  0.5-0.9 ms a flip at its 60 fps profile and 1.3-3.2 ms at 30 - the old path
+  reads GX's buffers in place there - and at the APU's 15 W limit that power
+  was the GPU's. With their copy-backs settled by the CPU (below) and the
+  captures' ring at 8 segments, the homes took 0.1-0.4 ms of GPU time a frame
+  off at both profiles (Old Yharnam, the Nightmare of Mensis, Central Yharnam;
+  the runs at 30 in both orders), the frame rate, the slowest frames and the
+  APU's power the same, the command processor's time the same but at Central
+  Yharnam at 60 (+0.15-0.25 ms), for 112 MiB of host memory: on by default on
+  a smaller integrated GPU under Linux since v0.2.40. Under Windows an
+  integrated GPU keeps them off by default until they are measured there, and
+  under Linux so does one with 8 GiB of video memory or more;
+  `BBHOST_GXVK_HOMES_APU=1` turns them on, `=0` off.
+- `BBHOST_GXVK_HOMES_SMALL=1`, a discrete card under 5,000 MiB free or with
+  tight memory, its homes in host memory - unset, the same since v0.2.40 under
+  5,000 MiB free (`=0` the switch back), while a card with tight memory (all
+  its heaps under 12 GiB) keeps the path before the homes until it is
+  measured: there GX's buffers stay on today's path, and the pool's segments
+  with them, so under Windows the run commit would give way to the homes
+  alone. With a 4 GB card acted out (`BBHOST_TEST_VRAM_MB=2950`,
+  1080p) the RTX 4070 under Linux ran Old Yharnam, Central Yharnam and the
+  Nightmare of Mensis 1.9-2.7% faster than the old path uncapped and the same
+  at 60 (59.9, the slowest frames the same), and the laptop's RTX 3070 Ti
+  under Windows Old Yharnam and Central Yharnam 1.6% faster than the run
+  commit uncapped and the same at 60 (59.8, 4-6 points of CPU less); the
+  Nightmare of Mensis, past the acted-out card's memory, ran bimodal on both
+  paths there. Until v0.2.40 it stayed off by default: the laptop had lost
+  6-15% at a true 60 at Old Yharnam and Central Yharnam, the GPU's time up by
+  half or more (below), and as much with the homes device-local
+  (`BBHOST_GXVK_HOMES_MEMORY=device`) - a loss v0.2.40's path no longer
+  shows - and 15% at 60 at the Nightmare of Mensis, the pool resting there
+  while the command processor held the frame back, gone with the pool's duty
+  rule of v0.2.40 (`BBHOST_GXVK_LISTS_REST`, below).
+
+**Homes in host memory (`BBHOST_GXVK_HOMES_MEMORY`, `BBHOST_GXVK_HOMES_FLUSH`).**
+Where the pool would take the video memory the images need, the homes' blocks
+lie in host memory instead: a host-visible, host-coherent memory type outside
+the device-local heaps, write-combined where the device has one, which the GPU
+reads across its link (on an integrated GPU, the same DRAM). A home's first
+bytes are written there by the CPU at its first use - no staging copy, no
+transfer - and its copy-backs are put in place as the copy versions' are: in
+a transfer batch open when they come, else in the copy versions' own batch at
+the next transfer batch, dispatch or submission, the draws meanwhile binding
+the copy's source, the capture. Put in place at every pass's start, as
+device-local homes are, they added transfer batches that read and write host
+memory - the batches an RTX 2060's device losses fell in: with a 4 GB card
+acted out on the RTX 4070 (`BBHOST_TEST_VRAM_MB=2950`), 54 a flip at Old
+Yharnam against the old path's 38, 40 at the Hunter's Dream against 26 -
+though the pool's segments then spliced and Old Yharnam ran 69% faster.
+Deferred, the batches are the old path's within one or two a flip, and the
+transfers' count and bytes the same or fewer. What reading constants across
+the link costs depends on the machine: on the RTX 4070 under Linux the GPU's
+time did not move, on the laptop's RTX 3070 Ti under Windows it more than
+doubled at Central Yharnam. `BBHOST_GXVK_HOMES_MEMORY=device|host` picks the
+memory wherever homes are made; `BBHOST_GXVK_HOMES_FLUSH=pass|defer|auto|cpu`
+when their copy-backs go in place (auto: deferred while the pool commits
+nothing; unset: settled, below, on an integrated GPU, deferred on a discrete
+one). The homes' memory, their budget's lines and the flush are one
+decision with the device (host/gxvk_homes.h `MemoryPolicy`) that every kind of
+home takes its blocks and room from.
+
+**Settled homes (`BBHOST_GXVK_HOMES_FLUSH=cpu`, unset on an integrated GPU).**
+Where the homes lie in host memory and the GPU reads the same memory the CPU
+writes - an integrated GPU - a GPU copy of a copy-back into its home moves
+bytes the CPU could have put there, in a transfer batch with its barrier. With
+`cpu`, the default there, and the pool's
+segments off (as on a Steam Deck), a copy-back captured whole takes no GPU
+copy: the home's slot points at the capture, and every binding of the home -
+by handle or by address - binds the capture, until the command processor
+copies it into the home (a memcpy of about a kilobyte) at the retire of the
+last submission that read the home's old bytes, before the GX threads may
+write that capture's ring piece again (host/gxvk_homes_settle.h). The captures'
+ring and the homes then lie in host-cached memory, where the copy versions'
+and the imports' constant buffers lie with the homes off. A copy the captures
+miss, a binding past a capture's bytes and a copy back to guest memory put the
+capture in place on the GPU as before. With a setup's switch at 2 (compare),
+each binding today's path makes of a home is checked against what the settled
+home would bind, its capture or its own bytes, besides its mirror.
 
 The pool's splices give way to the run commit (`BBHOST_RUN_COMMIT`). Turned
 on by its setting, it keeps the homes off by default. On by Windows' default
@@ -982,7 +1208,8 @@ segments without the run commit against the run commit:
 
 As shipped, the shared GPU memory stayed at 2.1 GB (whole imports, on the
 second row, pinned 4.95 GB). Where the rule does not hold - an integrated GPU,
-a card under 5,000 MiB free - the run commit
+a card with tight memory, and with `BBHOST_GXVK_HOMES_SMALL=0` a card under
+5,000 MiB free - the run commit
 stays on by Windows' default, and works by the pool's duty rule (below). The homes are made as
 their buffers are, so the choice is made once, with the device at start: a
 frame rate changed in play (it changes at once, 30 included) leaves the
@@ -1035,9 +1262,80 @@ back 70%), and Cainhurst's courtyard 166-170 and 106-113: the GPU's rest began
 after two windows, ended after six and began again two later, ten times in
 every 20 s, and the places ran 180-184 and 121-124 fps against 216 and 167 with
 the pool never resting. A rest that runs as fast - an APU's frame, the GPU's
-either way - is the GPU's as before. That last is
-measured at each place, both ways: 10 s after the pool began to work there, an
-experiment rests it for 5.5 s and lets it work for 5.5 s more, and compares the
+either way - is the GPU's as before. That judgement waited for the GPU's room,
+and where resting costs 10-18% the GPU's share resting lands on the 80% line
+itself: at Old Yharnam at 2560x1600 on the RTX 4070 below (127.7-130.0 fps
+working with the GPU 98% busy; 105.6-111.4 resting with the GPU 83-88%) the
+rest was judged only where the arrival's first seconds happened to dip under it
+- 12 runs of 22 - and in the other ten it lasted to the next loading screen;
+the Hunter's Dream at 1080p (184 resting, the GPU 81-82%, against 208-217
+working) in two runs of six. So such a rest is now a trial judged by the frame
+alone (`BBHOST_GXVK_REST_RULE=1`, the default): it begins after three
+GPU-bound windows in a row, their frame rate its reference - not in a switch's
+first three, and no sooner than 10 s after a loading screen, as the first
+probe: the pool working at Central Yharnam at 2560x1600 ran up to 5% under its
+later rate in those seconds while resting did not, so a trial there compared
+the arrival, not the place. 8% slower resting after the switch's 1.5 s and
+1.5 s counted is a clear answer at once - the pool works, and no trial and no
+probe come for 40 s, then 160, then 240; else, after 4 s counted, the pool
+works again as long, and the rest goes on as the GPU's where it ran within 2%
+of the work on either side of it (the laptop below, 96-98% busy resting and
+0.2-1.0% slower; Central Yharnam at 2560x1600 on an RTX 4070, 0.1-0.9% slower),
+else the pool works and the next trial waits for the next experiment. A rest
+so kept ends as any GPU-bound rest, and also where its frame falls 5% under
+what its trial found with the game held
+back 20% (a heavier place) or, the GPU under 90% resting, when the next
+experiment comes due - an answer 2% from the line can be the windows' noise -
+and a trial asks anew; resting GPU-bound it is never asked. At a cap nothing
+changes, and a probe that found resting 8% slower holds trials off as a trial's
+own clear answer does. The GPU's share is the busy meter's. In v0.2.38 and
+v0.2.39 it ran only with tooling (off by default there), the performance overlay
+or the GPU busy graph, so a player's pool decided by the cap's rule and the
+experiments alone and the same player's with the overlay on - or our tests,
+tooling on - by the GPU-bound rest too; since v0.2.40 the meter runs whenever a
+duty decides by it, whatever Tooling says (the log's `gpu: busy meter on`
+line says why): the pool's, the run commit's, or the recorder's rest - its
+GPU-bound rest and its rest at a cap, which begins only with the GPU busy under
+85% of the frame (`host/recorder_rest.h`), so on every setup that records on
+the recorder's thread (the default). `BBHOST_GPU_BUSY=0` still turns it off: no window is then
+GPU-bound, no GPU-bound rest or trial begins, and the cap's rule and the
+experiments decide alone, under either rule (the trial's measure and verdict
+are frame rates; its start and a kept rest's end read the meter).
+The steady pace's held rate (V-Sync off or Variable, a cap the frames do not
+reach: [docs/performance.md](performance.md)) is no cap under rule 1 either:
+a frame it holds is judged as uncapped. Taken for a cap, a rest begun in a menu
+that met the real one went on through the world - the pace followed the resting
+frames down, so the frame was never far under its rate - and on an RTX 3070 Ti
+Laptop GPU with V-Sync off two runs of three rested the pool for every second
+in the world.
+Where the GPU is the limit and no cap holds the frame the pool works: no GPU
+trial, no probe while the frame is the GPU's, and a rest the GPU takes over
+ends (`BBHOST_GXVK_REST_GPU=1`: the trial decides, as above). Resting, the
+command processor draws every draw in order, and its long draws land on the
+frame where the pool's do not: on an RTX 3070 Ti Laptop GPU uncapped at 1080p
+the trial's GPU-bound rests held the frame rate (within 1%) with the
+99th-percentile frame at 13.2 / 11.6 / 13.9 ms against 11.6 / 10.7 / 11.5 with
+the pool always working (Old Yharnam, Central Yharnam, the Nightmare of
+Mensis), and its 4-s phases could not tell - the work after a trial's rest
+came as unevenly as the rest (their 99th percentiles within 3% at Old Yharnam,
+where the runs' differed 14%). Elsewhere a rest an experiment's frame rate
+allows goes on only where its frames come as evenly as working's: a probe and
+an ask compare their resting phase's 99th-percentile frame with their working
+phase's (each window carries its frames' count and longest 16), and resting
+more than 6% and more than 0.4 ms longer, the pool works. The frame time is the
+main loop's, which a cap's limiter evens - at Central Yharnam at a 120 cap on
+an RTX 4070 the windows read 8.3 ms resting while the game's flips' 99th
+percentile was 11.6 against 9.2 working - so a rest at a cap is the cap's
+rule's alone. Rule 0 judges no evenness and rests GPU-bound as v0.2.38 did.
+`BBHOST_GXVK_REST_EVEN=0`: the frame rate alone; `=P,MS`: other tolerances.
+The duty's windows in the log (`BBHOST_GXVK_LISTS_REST_LOG=1`) carry their own
+99th percentile, and the verdicts both phases'.
+`BBHOST_GXVK_REST_RULE=0` keeps v0.2.38's rule; `=2` runs the trial with
+v0.2.38's rule stepped beside it on the same windows, the places where the two
+would part logged and counted in the duty's report. Whether resting costs the
+frame nothing is measured at each place, both ways: 10 s after the pool began
+to work there, an experiment rests it for 5.5 s and lets it work for 5.5 s
+more, and compares the
 frame rate resting with the windows on either side of it; under 0.5% slower
 resting, the pool rests, and an ask now and then (work, then rest again,
 compared the same way) looks again, twice as far apart each time (to 4
@@ -1061,9 +1359,57 @@ for 3 s (the title's menus meet an uncapped game's 960 cap).
 each in turn (a check); `BBHOST_GXVK_LISTS_REST_LOG=1`: every window of the
 rule in the log.
 
+**Tessellated draws and the upload heap's vertex records
+(`BBHOST_GXVK_LISTS_TESS`, `BBHOST_GXVK_LISTS_VERTEX`, off by default while
+they are measured).** The pool refused every tessellated draw - 10% of Old
+Yharnam's draws, 7-9% at Cainhurst's courtyard and the sewer pit - and the
+command processor drew them in order. Nearly all of them are the particles on
+the host's tessellator with the LS as the pipeline's vertex stage: nothing is
+recorded or made before their draw, so `BBHOST_GXVK_LISTS_TESS=1` has the pool
+commit them as it commits a plain draw, with the hull factors and the programs
+the command processor made (one not made yet stops the commit: the draw in
+order makes it). The game's own hull draws and the LS pass stay the command
+processor's, and a tessellated draw in order makes every clear owed before
+it, so its splice falls where one is owed. Their vertex records - and 52% of
+the plain draws' the pool left to the command processor ('mirrors') - lie in
+GX's upload heap: renamed copies and ring allocations the game wrote before
+the GX call, handed out again only behind an end-of-pipe label after the
+draw's work. `BBHOST_GXVK_LISTS_VERTEX=1` has the pool copy them as it
+commits, into its list arena in the constant-buffer copies' ring (32 MiB of
+the ring's 64 then, the ring made with vertex and index usage), only where
+that ring is in video memory the CPU writes or on an integrated GPU (in a
+discrete card's host memory the GPU would read the copies across the bus). A
+draw's records share its copies - a copy reaches back to the 256-byte line
+below its record and on a stride past it, where the heap holds that much - so
+a stream's elements read one copy laid out as guest memory, with the binding,
+the attribute offsets and the packing the draw in order has: the commits take
+the pipelines the draws in order build. Any other writer of the heap - a GPU
+write, a copy version, a twin, its unmap - trips stage 1d.1's guard, and a
+commit copied before a trip falls at its splice. `=2` for either draws every
+commit or segment that holds such a draw or copy in order too and compares
+it, and checks each record's bytes in the copy against the guest bytes its
+draw in order reads; the splice compare leaves out where copies lie (which
+attributes share a binding at which offset, which elements arrive packed, a
+copy's or an import's buffer and offset), counts the draws that differ only
+there apart and logs the first few. On an RTX 4070 (segments-compare, the
+pool never resting, Old Yharnam, Laurence's staircase and Central Yharnam)
+2,263,704 commits compared with 0 differences, 0 of 2,100,988 records' bytes
+different, 731,000 copies for 4.61 million records; on lavapipe 202,807 and
+0. With both on, 'kind' is left to the geometry-shader draws (0.1-1.2% of the
+draws) and 'mirrors' to the dynamic buffers' own memory (33-50 draws a flip),
+and the pool commits 76-93% of the draws at the census places (the Hunter's
+Dream 64 -> 84%, Laurence's staircase 53 -> 83%). The draws they free still
+wait: with the pool's duty rule (uncapped, alternating runs, the copies still
+made an element at a time) the frame rate stayed within -0.8% and +1.0% of the defaults and the command processor's time
+a flip within -0.07 and +0.22 ms - the freed draws arrive late at Central
+Yharnam, the sewer pit and the Nightmare of Mensis, and a tessellated run's
+first draw opens its run in order at Old Yharnam. At 60 the pool rests and
+they cost nothing: 1-5 points of CPU over the path before the homes, as the
+homes alone.
+
 **The run commit's duty (`BBHOST_RUN_COMMIT_REST`).** Where Windows' default
-keeps the run commit - an integrated GPU, tight memory, a card under 5,000 MiB
-free - the same rule decides when it forks a run's parts, without the
+keeps the run commit - an integrated GPU, tight memory, and with
+`BBHOST_GXVK_HOMES_SMALL=0` a card under 5,000 MiB free - the same rule decides when it forks a run's parts, without the
 frame-rate experiments: it rests while a cap holds the frame and while the
 frame is the GPU's, and works anywhere else, as it did. Resting, no run is
 forked: the command processor draws every draw in order and the run commit's
@@ -1185,8 +1531,9 @@ hands a range out again only after an end-of-pipe label behind the work that
 used it has landed, and a label lands only once the host's submission has
 completed, so a renamed copy holds what its draws read until the GPU has
 done with them: in the census, 70% of constant-buffer bindings and 10% of
-vertex records lie in the heap. `BBHOST_GXVK_ARENA=1` (off by default: it
-was the default in v0.2.38's previews) binds those where they
+vertex records lie in the heap. The Upload heap in place setting at On, or
+`BBHOST_GXVK_ARENA=1` over it (off by default: it was the default in
+v0.2.38's previews), binds those where they
 are, in the heap's import - a vertex record as far as its draw reads -
 without the snapshot copy or the lookups. Every run it is used
 proves the rule again: each hand-out is a record, each binding stamps the
@@ -1210,7 +1557,11 @@ recording thread records every draw itself. With bindless descriptors also on
 (`BBHOST_BINDLESS=1`, likewise off by default), the preview builds ran 14-44%
 slower than v0.2.37 at 1080p on an RTX 3070 Ti Laptop and an RTX 4070;
 with both off, within 2% (2026-12-19). On an integrated GPU the two did
-save recording time.
+save recording time. Both are PC Settings, Bindless descriptors and Upload
+heap in place (Off by default, or On; each applied at the next start, its
+environment switch over it: `src/host/draw_path.h`), whose help says where On
+helps - an integrated GPU where the CPU is the limit, a Radeon 8060S uncapped -
+and that on a graphics card On stops the parallel draw commit.
 Moving the heap into video memory the CPU writes was tried and dropped
 (`BBHOST_GXVK_ARENA=2`, removed): GX's device is made before bbhost's, so its
 pool was given a host mapping of bbhost's, whose bytes were copied into video
@@ -1290,9 +1641,9 @@ as today, runs the proof over the sources as 1 would, and compares each
 version with its source at its batch.
 
 **Constant buffers in device-local homes made at their creation, bound by
-handle (`BBHOST_GXVK_HOMES`, on by default above 60 fps - on Windows at any
-rate - with a card with room or 5,000 MiB free, the run commit giving way on
-Windows: "On by default above 60 fps, and on Windows at any rate" above).** A
+handle (`BBHOST_GXVK_HOMES`, on by default with a card with room or 5,000
+MiB free, and in host memory with less since v0.2.40, the run commit giving
+way on Windows: "On by default with a card with room" above).** A
 constant buffer's own memory is written only by GX's GPU copies: every
 UpdateSubresource of one, and every Map of a dynamic one, writes a renamed
 copy, and the map resolves copy the renames back. With `BBHOST_GXVK_HOMES=1`
@@ -1319,9 +1670,11 @@ instead - the homes touching each 4 KiB page as an immutable list swapped by
 pointer, freed once no reader can hold it, a run of changes seen whole or not
 at all - and change nothing. A home ends with its buffer, and a buffer made past the
 pool's budget (128 MiB, `BBHOST_GXVK_HOMES_BUDGET_MB`) takes today's path for
-its life. Off on an integrated GPU, and with small video memory under 5,000
-MiB free at the start unless a budget is given (on a 4 GB card the pool's ~80
-MiB pushed images into host memory); from 5,000 MiB free (a 6 GB card) the
+its life. Off on an integrated GPU (but a smaller one under Linux, since
+v0.2.40: `BBHOST_GXVK_HOMES_APU`); with small video memory under 5,000
+MiB free at the start, unless a budget is given, in host memory since v0.2.40
+(in video memory, on a 4 GB card the pool's ~80 MiB pushed images into host
+memory), off with `BBHOST_GXVK_HOMES_SMALL=0`; from 5,000 MiB free (a 6 GB card) the
 pool's budget is the same 128 MiB. `BBHOST_GXVK_HOMES=compare` keeps today's path bound, keeps
 the homes beside it with a CPU mirror of each, and checks each binding of a
 home against its mirror (and each capture against the bytes today's copy
@@ -1349,9 +1702,11 @@ another thread before the capture read it.
 | `BBHOST_VA_TRACE=1` | logs every guest-memory import made, put in place, retired and freed, every window whose page-table entries move, every device buffer made through `create_dev_buffer` with its owner and every staging or scratch chunk freed (`va:` lines, the wall clock in seconds and microseconds, to match `journalctl -k -o short-unix`); a device fault report then looks its addresses up in them. `=2` adds the driver's own binds and unbinds where it reports them (VK_EXT_device_address_binding_report) |
 | `BBHOST_VA_KEEP` | without the trace, the same events of ours (imports and buffers let go and freed) kept in a ring of 65,536, not logged, where the device reports its faults and is not NVIDIA's; a device fault's report then lists what last lived at its address and how long ago it went. `=2` keeps the driver's unbinds too (images and buffers freed, by type and handle; the newest names the kind of read that faulted), at 4% of the frame rate uncapped on a Radeon 8060S, so only when asked; `=0` keeps nothing. Added after a page fault after long play (2026-12-18) that the report could only place outside every import |
 | `BBHOST_GPU_PROFILE=1` | per-pass GPU timings |
-| `BBHOST_GPU_CHECKPOINTS=amd` | the GPU's progress markers (VK_AMD_buffer_marker, which NVIDIA's drivers have too) everywhere, not only while a loading screen is up, as they are by default: two words before each draw and dispatch, and the front end's word before the ops between them where it stops or the pass changes - barriers, pass ends and begins - with every op noted. A lost device then names the draw or dispatch the GPU had started, the op its front end had reached, the ops between the two, and whether a barrier among them says the draw had finished (barriers hold the front end on NVIDIA's and AMD's GPUs; the specification does not promise it); a loss after a loading screen's markers ended says so, and that they were off there. The default's window opens at the first submission recorded once a loading screen is up and closes at the first one 200 ms after it has gone, and nothing of them is written or done in between - in the world they cost frames. `=0` keeps them off in loading screens too; `=after-loss` also marks everything for the three starts after a loss; `=amd-dry` and `=loading-dry` record them, everywhere or in loading screens, on a device without the extension (lavapipe) |
+| `BBHOST_GPU_CHECKPOINTS=markers` | the GPU's progress markers (VK_AMD_buffer_marker, which NVIDIA's drivers have too) everywhere (`amd`, the value's first name, does the same), not only while a loading screen is up, as they are by default: two words before each draw and dispatch, and the front end's word before the ops between them where it stops or the pass changes - barriers, pass ends and begins - with every op noted. A lost device then names the draw or dispatch the GPU had started, the op its front end had reached, the ops between the two, and whether a barrier among them says the draw had finished (barriers hold the front end on NVIDIA's and AMD's GPUs; the specification does not promise it); the ops after the reached one up to the next that would have written a word of its own, which the GPU was in or had not started; and for every buffer those ops name, the memory it is in - an import of the game's memory (host memory, with its guest address), a home, a twin, GX's buffer copies, a ring, upload staging (the memory types the imports and the rings take are logged as they are made); a loss after a loading screen's markers ended says so, and that they were off there. The default's window opens at the first submission recorded once a loading screen is up and closes at the first one 200 ms after it has gone, and nothing of them is written or done in between - in the world they cost frames. `=0` keeps them off in loading screens too; `=after-loss` also marks everything for the three starts after a loss; `=amd-dry` and `=loading-dry` record them, everywhere or in loading screens, on a device without the extension (lavapipe) |
 | `BBHOST_GPU_MARKER_OPS=all` | with the markers on, the front end's word before every op between draws: where the front end was held between two barriers shows too, at a cost on NVIDIA's GPUs, where a word between two copies holds them apart |
 | `BBHOST_MARKER_TRACE=<prefix or *>[:n]` | with the markers on, the ops noted after the first n (4) draws of the pipelines whose name starts with the prefix, and every 300 flips what a lost device would say from the words as they stand |
+| `BBHOST_TEST_LOSS_REPORT=<flip>` | with the markers on (`BBHOST_GPU_CHECKPOINTS=markers-dry` on lavapipe), once, at the first 300-flip report when that many flips have been shown: the report a lost device would make from the ops recorded and words made to fit them - the GPU stopped at the newest transfer barrier out of a batch of copies and fills after a draw, then at a submission's start - with nothing lost or hung |
+| `BBHOST_TRANSFER_CENSUS=1` | counts every buffer copy, fill and update and every buffer-image copy by whether it reads or writes host memory (a buffer outside the device-local heaps, or the game's own memory imported), with their bytes and the transfer batches holding any: a line every 120 flips, the same by call site every 1,200 flips, the whole run's at the exit (`gpu: transfer census ...`) |
 | `BBHOST_UPSCALE_CHECK=4` + `tools/upscale_check.py` | the upscalers' reprojection check, with an upscaler on and `BBHOST_UPSCALE_JITTER=0`: in place of the upscaler's picture, green where the motion explains how the scene changed since the last frame, red where it does not, blue where a surface came from off the screen; every 30 frames the log has red's share of what changed, over the picture and in sixteen bands of its width, and the tool sums it over the windows where the picture moved |
 | `bbhost --stream-selftest[=N]` | checks the command stream headless against a CPU model, N rounds (16 by default), and exits with 0 when it matched; run it with `BBHOST_VK_VALIDATE=1` too |
 

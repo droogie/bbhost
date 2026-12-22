@@ -36,6 +36,11 @@ void set_on() {
     g_mode.store(Mode::kOn, std::memory_order_relaxed);
 }
 
+void set_compare() {
+    g_by_default.store(true, std::memory_order_relaxed);
+    g_mode.store(Mode::kCompare, std::memory_order_relaxed);
+}
+
 namespace {
 
 using u8 = std::uint8_t;
@@ -74,7 +79,7 @@ std::atomic<u64> g_batches{0}, g_copies{0}, g_bytes{0}, g_cycles{0}, g_laps{0}, 
 std::atomic<u64> g_uses[kUses] = {};
 const char* const kUseName[kUses] = {"a twin home's GPU copy (token outside a pass)", "a twin home's GPU copy (token in a pass)",
                                      "a copy version of the capture", "the version refused", "a GPU copy from the capture",
-                                     "the piece taken back (as today)", "not captured (as today)"};
+                                     "the piece taken back (as today)", "not captured (as today)", "a home's capture settled by the CPU"};
 std::atomic<u64> g_cmp_same{0}, g_cmp_diff{0};
 
 u64 rdtsc() {

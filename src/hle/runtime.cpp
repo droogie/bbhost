@@ -26,6 +26,9 @@
 #include "engine/guest.h"
 #include "decomp/decomp.h"
 #include "decomp/events/flag_store.h"
+#include "decomp/gx/arena_retire.h"
+#include "decomp/gx/block_release.h"
+#include "decomp/gx/pool_check.h"
 #include "engine/event_flags.h"
 #include "engine/player_data.h"
 #include "engine/world_chr.h"
@@ -38,6 +41,7 @@
 #include "engine/lua_events.h"
 #include "engine/params.h"
 #include "engine/patch_manifest.h"
+#include "host/host_completions.h"
 #include "host/plugins.h"
 #include "log.h"
 
@@ -429,6 +433,13 @@ void hle_patch_guest(ElfImage* image) {
     // The game's functions as our source, in its place (decomp/, docs/decomp.md).
     decomp_add_areas();
     decomp_install(image);
+    // After the list: GX's block-pool releases as host completions only where
+    // the reclaim that stores their 4 is ours (decomp/gx/block_release.cpp).
+    decomp_gx_block_release_settle(host_completions::requested_mode(), decomp_placed("sub_2aaa860") == 1);
+    // The block pool's check (decomp/gx/pool_check.h), on unless BBHOST_GX_POOL_CHECK=0;
+    // BBHOST_GX_POOL_SIZES=1 counts the draw tables' requests of 0 and 4 bytes (a measurement).
+    decomp_gx_pool_check_settle();
+    decomp_gx_pool_sizes_install(image);
     // After the list: with the frame clock on, the frame rate's values a decomp
     // converts every frame keep the game's only where that decomp is in place
     // (engine/frame_rate.h).
@@ -444,6 +455,7 @@ void hle_patch_guest(ElfImage* image) {
     // (gnm_exec.cpp): the same scan, but when no chunk is free it waits for the
     // GPU to free one instead of failing, since the refill that crashes at
     // 0x2ab0a98 cannot handle a failure. BBHOST_ARENA_WAIT=0 keeps the original.
+    bool acquire_ours = false;
     if (const char* e = std::getenv("BBHOST_ARENA_WAIT"); !(e && e[0] == '0')) {
         constexpr std::uint64_t kArenaAcquire = 0x2ad3b80;  // guest VA
         constexpr std::uint8_t kPrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
@@ -464,8 +476,14 @@ void hle_patch_guest(ElfImage* image) {
             q[11] = 0xe0;
             guest_protect_rx(&image->mem, at & ~0xfffull, 0x1000);
             host_log("patched the command-arena acquire at 0x%llx -> host (waits for a free chunk)", static_cast<unsigned long long>(at));
+            acquire_ours = true;
         }
     }
+    // After the acquire's patch: GX's command-arena chunk retirements as host
+    // completions only where that acquire, which stores their 0, is ours
+    // (decomp/gx/arena_retire.cpp).
+    decomp_gx_arena_retire_settle(host_completions::requested_mode(host_completions::kArenaRetire), acquire_ours,
+                                  hle_gnm_arena_early_free());
 
     // BBHOST_BP_TESS=1: int3 at the Scaleform shape tessellator (guest VA
     // 0x4b71b0) so we can read arg3, the mesh packing Matrix2x4.

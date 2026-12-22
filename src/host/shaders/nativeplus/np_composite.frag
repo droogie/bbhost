@@ -295,8 +295,24 @@ vec3 bb_renodx_user_grade(vec3 c, float exposure, float highlights, float shadow
                 dot(bt2020, vec3(-0.0240033568, -0.1289689761, 1.1529723430)));
 }
 
-// Vanilla+ after the game's color matrix (rows in RGB order): the menu's grading, then the
-// roll-off to the display's peak (in units of the game's white).
+// The menu's Highlight Boost (1..3, 1: the scene's own light): how fast the lights climb towards
+// the peak. Per channel, above the level an SDR signal of 0.6 shows (0.325 of the game's white),
+// what a value holds beyond it grows towards `boost` times as much, from a slope of 1 at that
+// level - the darks and the mid tones are the game's, and nothing bends where it starts. The
+// roll-off after it still ends at the display's peak: on a display at its limit a higher Peak
+// shows nothing more, a higher boost brings more of the lights up to it.
+vec3 bb_highlight_boost(vec3 c) {
+    float boost = clamp(bb_bits(np_setting(NP_W_BOOST), 1.0), 1.0, 3.0);
+    if (boost <= 1.0) {
+        return c;
+    }
+    const float knee = 0.325;
+    vec3 d = max(c - knee, 0.0);
+    return c + (boost - 1.0) * d * d / (d + knee);
+}
+
+// Vanilla+ after the game's color matrix (rows in RGB order): the menu's grading, the Highlight
+// Boost, then the roll-off to the display's peak (in units of the game's white).
 vec3 bb_vanilla_plus_rows(vec3 rows) {
     rows = max(rows, 0.0);
     float exposure = bb_bits(push_data.bb_hdr2a.y, 1.0);
@@ -308,7 +324,7 @@ vec3 bb_vanilla_plus_rows(vec3 rows) {
         saturation != 1.0) {
         rows = bb_renodx_user_grade(rows, exposure, highlights, shadows, contrast, saturation);
     }
-    return bb_c_infinity_rolloff(rows, bb_peak());
+    return bb_c_infinity_rolloff(bb_highlight_boost(rows), bb_peak());
 }
 
 // RenoDX's hue correction (colorcorrect.hlsl, HueOKLab): the color's lightness, its (a, b) moved

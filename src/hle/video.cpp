@@ -131,10 +131,14 @@ std::atomic<int> g_fps_cap{30};  // video.fps_cap: upper bound on presented fram
 // late, once.
 // It reads the game's first look at the flip status after each flip call
 // (hle_video_status, on the thread that calls its flips) and acts on the
-// vblank. BBHOST_FLIP_KEEPER=0 turns it off.
-const bool g_flip_keeper = [] {
+// vblank. BBHOST_FLIP_KEEPER=2 (the default) runs it at every cap that is the
+// clock's rate or a half or a third of it (60 or 30 on a 60 Hz display, 30 on
+// a 90 Hz one, 40 on a 40 Hz one); 1 keeps it to 60 on a 60 Hz flip clock; 0
+// turns it off.
+const int g_flip_keeper = [] {
     const char* e = std::getenv("BBHOST_FLIP_KEEPER");
-    return !(e && e[0] == '0');
+    if (!e || !*e) return 2;
+    return e[0] == '0' ? 0 : e[0] == '1' ? 1 : 2;
 }();
 flip_pacing::TickKeeper g_keeper;           // under g_vo_mu
 std::int64_t g_last_called_arg = -1;        // under g_vo_mu: the game's last flip call's argument (its flip count)
@@ -146,7 +150,7 @@ std::uint64_t g_first_look_ns = 0;          // under g_vo_mu: when that look was
 // ready - in either keeper arm, so the looks are followed for it too.
 const bool g_flip_looks_timeline = [] {
     const char* e = std::getenv("BBHOST_FLIP_TIMELINE");
-    return e && e[0] == '1';
+    return e && (e[0] == '1' || e[0] == '2');
 }();
 std::uint64_t g_keeper_said = 0;            // under g_vo_mu: kicks logged
 std::atomic<std::int64_t> g_tick_period_ns{16666667};  // the flip clock's period
@@ -616,10 +620,14 @@ void wake_flip_waiter() {
     g_flip_wait_cv.notify_one();
 }
 
-// The keeper runs for this port now: flips paced to the vblank at 60 on a 60 Hz flip clock.
-bool keeper_on_locked(const VideoPort& p) {
-    return g_flip_keeper && !g_flip_uncapped.load(std::memory_order_relaxed) && !g_flip_loading.load(std::memory_order_relaxed) &&
-           flip_pacing::keeper_paced(p.flip_rate, g_fps_cap.load(std::memory_order_relaxed), g_tick_period_ns.load(std::memory_order_relaxed));
+// The keeper runs for this port now: flips paced to the vblank at 60 on a 60
+// Hz flip clock, or at BBHOST_FLIP_KEEPER=2 (the default) at a cap that is
+// the clock's rate or a half or a third of it. The ticks one flip period
+// takes; 0 when it does not run.
+int keeper_ticks_locked(const VideoPort& p) {
+    if (!g_flip_keeper || g_flip_uncapped.load(std::memory_order_relaxed) || g_flip_loading.load(std::memory_order_relaxed)) return 0;
+    return flip_pacing::keeper_ticks(p.flip_rate, g_fps_cap.load(std::memory_order_relaxed), g_tick_period_ns.load(std::memory_order_relaxed),
+                                     g_flip_keeper >= 2);
 }
 
 void vblank_tick(std::uint64_t vcount) {
@@ -658,7 +666,8 @@ void vblank_tick(std::uint64_t vcount) {
                 g_flip_holds.fetch_add(1, std::memory_order_relaxed);
                 continue;  // queued less than two flip periods ago
             }
-            if (keeper_on_locked(p) && g_keeper.take_kick(vcount)) {
+            const int kept = keeper_ticks_locked(p);
+            if (kept == 1 && g_keeper.take_kick(vcount)) {
                 continue;  // the keeper's kick (hle/flip_pacing.h): this flip waits one tick more
             }
             // Also honour video.fps_cap: Bloodborne asks for flip_rate 0 (60)
@@ -672,21 +681,36 @@ void vblank_tick(std::uint64_t vcount) {
                 if (p.last_complete.time_since_epoch().count() != 0 && now - p.last_complete < min_gap) {
                     continue;
                 }
+                // A flip period of several ticks (30 on a 60 Hz clock): the
+                // kick holds a flip at the ticks it would complete on.
+                if (kept > 1 && g_keeper.take_kick(vcount)) continue;
                 // On a grid: the completion is stamped with its due time
                 // (the last one's plus the period) while it is no more than a
                 // period late, so a tick that came early or late is made up
                 // at the next one rather than carried into every later gap -
                 // gaps measured from the tick itself alternated long and short
                 // where the display's refresh is not a multiple of the cap.
-                // BBHOST_FLIP_CAP_GRID=0: from the tick, as before.
+                // Where the cap is the clock's rate or a half or a third of
+                // it the completions are whole ticks apart already and the
+                // stamp is the tick's own (flip_pacing::cap_stamp_ns): the
+                // keeper times the game's asks from it.
+                // BBHOST_FLIP_CAP_GRID=0: from the tick everywhere, as before.
+                // Where the display lock holds frames to slots (host/display_lock.h)
+                // the completions are whole ticks of a clock on the screen's own
+                // refreshes: the stamp is the tick's own there too.
                 static const bool cap_grid = [] {
                     const char* e = std::getenv("BBHOST_FLIP_CAP_GRID");
                     return !(e && e[0] == '0');
                 }();
-                const auto due = p.last_complete + period;
-                p.last_complete = cap_grid && p.last_complete.time_since_epoch().count() != 0 && now - due < period
-                                      ? due
-                                      : now;
+                const auto ns_of = [](std::chrono::steady_clock::time_point t) {
+                    return static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+                };
+                const int whole = flip_pacing::keeper_ticks(p.flip_rate, cap, g_tick_period_ns.load(std::memory_order_relaxed), true);
+                const std::int64_t stamp = flip_pacing::cap_stamp_ns(ns_of(p.last_complete), ns_of(now), cap, whole,
+                                                                   cap_grid && host_window_display_lock_refreshes() == 0);
+                p.last_complete = stamp == ns_of(now) ? now
+                                                      : std::chrono::steady_clock::time_point(std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                                            std::chrono::nanoseconds(stamp)));
             }
             const VideoPort::FlipReq req = p.flip_queue.front();
             p.flip_queue.pop_front();
@@ -783,7 +807,7 @@ void flip_waiter() {
         if (still) {
             const bool timeline = host_gpu_wait_completed(0, 0);  // true at once when there is one
             if (timeline && need != ~0ull) {
-                host_gpu_wait_completed(need, 2'000'000);
+                host_gpu_wait_completed_at(kTimelineVblank, need, 2'000'000);
             } else {
                 std::this_thread::sleep_for(std::chrono::microseconds(500));
             }
@@ -799,7 +823,9 @@ void start_vsync() {
         if (const char* e = std::getenv("BBHOST_UNCAP"); e && e[0] == '1') g_flip_uncapped.store(true);
         if (g_flip_keeper) {
             host_log("video: a game back from a pause of its own off the vblank tick is put back on it with one flip a tick late "
-                     "(the flip keeper; BBHOST_FLIP_KEEPER=0 leaves it)");
+                     "(the flip keeper; %s; BBHOST_FLIP_KEEPER=0 leaves it)",
+                     g_flip_keeper >= 2 ? "at every cap the display's rate or a half or a third of it; BBHOST_FLIP_KEEPER=1 keeps it to 60 on a 60 Hz display"
+                                        : "at 60 on a 60 Hz display only, BBHOST_FLIP_KEEPER=1");
         }
         host_log("video: %s", g_present_on_arrival
                                   ? "a frame is shown when the command processor has it, its flip completes on the vblank "
@@ -872,7 +898,9 @@ void start_vsync() {
                     const auto want = hz >= 20.0f && hz <= 1000.0f ? period_for(hz) : kDefaultPeriod;
                     period = want;
                     g_tick_period_ns.store(period.count(), std::memory_order_relaxed);
-                    if (hz != announced_hz) {
+                    // Said again only on a change of 0.01 Hz or more: under the display
+                    // lock the fitted rate moves in its last digits at every re-read.
+                    if (std::fabs(hz - announced_hz) >= 0.01f) {
                         announced_hz = hz;
                         if (hz >= 20.0f && hz <= 1000.0f) {
                             host_log("video: flip clock at %.2f Hz, the display's own", static_cast<double>(hz));
@@ -882,6 +910,11 @@ void start_vsync() {
                     }
                 }
                 next += period;
+                // The display lock's phase (host/display_lock.h): where the
+                // compositor reports its refreshes, the ticks move - at most
+                // 20 us a tick - so the frames come a small margin before
+                // their slots. 0 elsewhere.
+                if (!forced_rate) next += std::chrono::nanoseconds(host_window_flip_clock_steer_ns());
                 // On the high-resolution waitable timer (host_sleep_until ->
                 // host_sleep_us), to an absolute deadline, so a late tick does
                 // not move the ones after it.
@@ -1169,17 +1202,30 @@ GUEST_ABI int hle_video_status(int handle, void* st) {
     if ((g_flip_keeper || g_flip_looks_timeline) && !g_flip_asked && std::this_thread::get_id() == g_flip_thread) {
         g_flip_asked = true;
         g_first_look_ns = steady_ns();
-        if (g_flip_keeper && keeper_on_locked(*p)) {
+        if (const int kept = g_flip_keeper ? keeper_ticks_locked(*p) : 0) {
             const auto now = static_cast<std::int64_t>(g_first_look_ns);
-            const auto tick = static_cast<std::int64_t>(g_last_tick_ns.load(std::memory_order_relaxed));
-            g_keeper.note_ask(now, now - tick, g_last_called_arg - p->flip_arg >= 2, g_vcount.load(std::memory_order_relaxed));
+            g_keeper.set_pace(kept, g_tick_period_ns.load(std::memory_order_relaxed));
+            // Timed from the last tick; with a flip period of several ticks,
+            // from the flip that completed last (none yet: not late).
+            std::int64_t from = static_cast<std::int64_t>(g_last_tick_ns.load(std::memory_order_relaxed));
+            if (kept > 1) {
+                from = p->last_complete.time_since_epoch().count() != 0
+                           ? static_cast<std::int64_t>(
+                                 std::chrono::duration_cast<std::chrono::nanoseconds>(p->last_complete.time_since_epoch()).count())
+                           : now + 1;
+            }
+            const std::int64_t in_flight = g_last_called_arg - p->flip_arg;  // its flips called and not completed
+            g_keeper.note_ask(now, now - from, in_flight >= 2, g_vcount.load(std::memory_order_relaxed),
+                              static_cast<int>(in_flight < 0 ? 0 : in_flight > 2 ? 2 : in_flight));
             if (g_keeper.kicks() > g_keeper_said) {  // every kick: one in 300 ticks at most
                 g_keeper_said = g_keeper.kicks();
+                const int k = g_keeper.last_kick_ticks();
                 host_log("video: the flip keeper's kick %llu (vblank %llu): the game's flips came after the tick without waiting; one "
-                         "waited a tick more to put it back on the tick (%llu of its %llu looks late, %llu held)",
+                         "waited %s more to put it back on the tick (%llu of its %llu looks late, %llu held%s)",
                          static_cast<unsigned long long>(g_keeper.kicks()), static_cast<unsigned long long>(g_vcount.load()),
+                         k > 1 ? (k == 2 ? "two ticks" : k == 3 ? "three ticks" : "four ticks or more") : "a tick",
                          static_cast<unsigned long long>(g_keeper.late_asks()), static_cast<unsigned long long>(g_keeper.asks()),
-                         static_cast<unsigned long long>(g_keeper.held_asks()));
+                         static_cast<unsigned long long>(g_keeper.held_asks()), kept > 1 ? (kept == 2 ? "; a flip every other tick" : "; a flip every third tick") : "");
             }
         }
     }
@@ -1357,6 +1403,7 @@ void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool record
     const std::uint64_t gpu_need = g_flip_after_gpu ? work : 0;
     PresentFlip flip;
     flip.submit_need = recorded ? work : ~0ull;
+    flip.display_copy = recorded ? host_gpu_display_copy_serial() : 0;
     flip.arrived_ns = steady_ns();
     flip.called_ns = called_ns;
     if (!g_flip_uncapped.load() && !g_flip_loading.load(std::memory_order_relaxed)) {

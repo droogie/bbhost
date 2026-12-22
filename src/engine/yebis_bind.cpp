@@ -484,6 +484,10 @@ void run_ordered(const Work& work) {
     g_copies.fetch_add(static_cast<std::uint64_t>(work.n), std::memory_order_relaxed);
 }
 
+const std::uint8_t* mirror_at(std::uint32_t ce, std::uint32_t bytes) {
+    return ce <= kMirrorBytes && bytes <= kMirrorBytes - ce ? g_mirror + ce : nullptr;
+}
+
 void compare(int stage, const std::uint64_t* mine, const std::uint64_t* theirs, std::uint32_t count) {
     for (std::uint32_t i = 0; i < count; ++i) {
         g_cmp_checked.fetch_add(1, std::memory_order_relaxed);

@@ -41,6 +41,10 @@ DevBuffer g_counts;  // kCompareSlots uints, host-visible
 bool g_tried = false, g_ready = false;
 std::uint32_t g_next = 0;
 
+// What a compare is: a copy's (the destination against its source), a coverage
+// canary's, or stage 7's (a middleware draw's result from its GX records
+// against today's: mw_compare.cpp).
+enum : int { kCompareCopy, kCompareCanary, kCompareMiddleware };
 struct Pending {
     std::uint32_t slot;
     std::uint64_t serial;  // g.flushes of the recording the compare is in
@@ -48,13 +52,16 @@ struct Pending {
     std::uint32_t width, height;
     VkFormat format;
     const char* why;
-    bool canary = false;  // a coverage canary's count: the texels left are width * height less those differing
+    int kind = kCompareCopy;  // kCompareCanary: a coverage canary's count (the texels left are width * height less those differing)
+    std::uint64_t tag = 0;    // kCompareMiddleware: what names the draw in the log
 };
 std::deque<Pending> g_pending;  // oldest first
 struct Tally {
     std::uint64_t compares = 0, differing = 0, texels = 0;
 };
 std::map<std::string, Tally> g_by_why;
+std::map<std::string, Tally> g_mw_by_why;  // stage 7's
+std::uint64_t g_mw_logged = 0, g_mw_skipped = 0;
 std::uint64_t g_skipped_format = 0, g_skipped_full = 0, g_skipped_setup = 0, g_logged = 0;
 // The canaries: checks counted, draws that left texels, the texels left; the canary images by format and size.
 std::uint64_t g_canary_checks = 0, g_canary_bad = 0, g_canary_left = 0, g_canary_skipped = 0;
@@ -100,7 +107,9 @@ bool make_locked() {
 }
 
 // A float format whose texels a texelFetch converts the same way for two images.
-bool comparable(VkFormat f) {
+}  // namespace
+
+bool copy_compare_comparable(VkFormat f) {
     switch (f) {
         case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB:
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32: case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
@@ -114,13 +123,31 @@ bool comparable(VkFormat f) {
     }
 }
 
+namespace {
+bool comparable(VkFormat f) { return copy_compare_comparable(f); }
+
 // Compares whose submissions have run: their counts added up.
 void harvest_locked() {
     while (!g_pending.empty() && g_pending.front().serial < g.completed_submits) {
         const Pending p = g_pending.front();
         g_pending.pop_front();
         const std::uint32_t n = static_cast<const std::uint32_t*>(g_counts.map)[p.slot];
-        if (p.canary) {
+        if (p.kind == kCompareMiddleware) {
+            Tally& t = g_mw_by_why[p.why];
+            ++t.compares;
+            if (n) {
+                ++t.differing;
+                t.texels += n;
+                if (g_mw_logged++ < 24) {
+                    host_log("render: stage 7 compare: a %s draw (0x%llx): from its records and today's way, target 0x%llx (%ux%u format %d) "
+                             "differs in %u texels",
+                             p.why, static_cast<unsigned long long>(p.tag), static_cast<unsigned long long>(p.a), p.width, p.height,
+                             static_cast<int>(p.format), n);
+                }
+            }
+            continue;
+        }
+        if (p.kind == kCompareCanary) {
             const std::uint64_t left = static_cast<std::uint64_t>(p.width) * p.height - std::min<std::uint64_t>(n, static_cast<std::uint64_t>(p.width) * p.height);
             ++g_canary_checks;
             if (left) {
@@ -152,13 +179,35 @@ void harvest_locked() {
 }  // namespace
 
 namespace {
-bool record_compare_locked(RtImage& a, RtImage& b, const char* why, bool canary);
+bool record_compare_locked(RtImage& a, RtImage& b, const char* why, int kind, std::uint64_t tag = 0);
 }  // namespace
 
-void copy_compare_record_locked(RtImage& a, RtImage& b, const char* why) { record_compare_locked(a, b, why, false); }
+void copy_compare_record_locked(RtImage& a, RtImage& b, const char* why) { record_compare_locked(a, b, why, kCompareCopy); }
+
+bool mw_compare_record_locked(RtImage& target, RtImage& kept, const char* why, std::uint64_t tag) {
+    if (record_compare_locked(target, kept, why, kCompareMiddleware, tag)) return true;
+    ++g_mw_skipped;
+    return false;
+}
+
+std::string mw_compare_texels_report_locked() {
+    harvest_locked();
+    std::string out;
+    for (const auto& [why, t] : g_mw_by_why) {
+        char b[200];
+        std::snprintf(b, sizeof(b), "%s%s %llu compared (%llu differing, %llu texels)", out.empty() ? "" : "; ", why.c_str(),
+                      static_cast<unsigned long long>(t.compares), static_cast<unsigned long long>(t.differing),
+                      static_cast<unsigned long long>(t.texels));
+        out += b;
+    }
+    char b[160];
+    std::snprintf(b, sizeof(b), "%s%zu waiting, %llu not compared (format, size, slots)", out.empty() ? "" : "; ", g_pending.size(),
+                  static_cast<unsigned long long>(g_mw_skipped));
+    return out + b;
+}
 
 namespace {
-bool record_compare_locked(RtImage& a, RtImage& b, const char* why, bool canary) {
+bool record_compare_locked(RtImage& a, RtImage& b, const char* why, int kind, std::uint64_t tag) {
     if (!g_tried) {
         g_tried = true;
         g_ready = make_locked();
@@ -227,7 +276,7 @@ bool record_compare_locked(RtImage& a, RtImage& b, const char* why, bool canary)
     mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0,
                          nullptr, 0, nullptr);
-    g_pending.push_back({slot, g.flushes, a.base, b.base, a.width, a.height, a.format, why, canary});
+    g_pending.push_back({slot, g.flushes, a.base, b.base, a.width, a.height, a.format, why, kind, tag});
     return true;
 }
 
@@ -310,7 +359,7 @@ void copy_canary_fill_locked(RtImage& t) {
 
 void copy_canary_check_locked(RtImage& t, const char* who) {
     RtImage* c = comparable(t.format) && !t.depth && t.layers == 1 && !t.managed_layout ? canary_image_locked(t.format, t.width, t.height) : nullptr;
-    if (!c || !record_compare_locked(t, *c, who, true)) ++g_canary_skipped;
+    if (!c || !record_compare_locked(t, *c, who, kCompareCanary)) ++g_canary_skipped;
 }
 
 std::string copy_compare_report_locked() {

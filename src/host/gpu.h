@@ -180,6 +180,9 @@ struct GxDrawObjects {
     std::uint32_t blend_id = 0, depth_stencil_id = 0, raster_id = 0;
     // A plugin's draw restyled into the G-buffer (kGxDrawGbuffer, API 19).
     bool gbuffer = false;
+    // Stage 7 (host/mw_native.h): a middleware draw's objects - its library's
+    // own, not GX's (1: YEBIS's) - drawn from GX records built from them.
+    std::uint8_t middleware = 0;
     // The vertex-stage program's object (the domain shader's in a
     // tessellated draw), the pixel shader's and the input layout's, as
     // engine/gx_resources.h ids (0: not known); the renderer finds programs
@@ -410,7 +413,11 @@ void host_gpu_splice_compare(std::uint64_t id);
 // Before that draw in order (gnm_exec.cpp): a token whose commit will be compared is drawn with the read masks its
 // commit built its user data with, so a mask that arrived between the two changes nothing the digests compare.
 void host_gpu_splice_compare_begin(std::uint64_t id);
+// Whether the draws in order are to be compared with their commits beside
+// splice-compare's: BBHOST_GXVK_LISTS_TESS=2 compares the tessellated ones.
+bool host_gpu_splice_compares();
 std::string host_gpu_splice_report(bool window = false);
+std::string host_gpu_splice_compare_report();  // its compares' line (empty with no compare on)
 // BBHOST_GXVK_LISTS_TIMES (host/gxvk_lists.h times): the command processor
 // arrives at GX-native draw token `id`, before anything takes it; the line,
 // in three parts, with the pool's time parked (rdtsc ticks) and its parks.
@@ -432,6 +439,15 @@ void host_gpu_segment_skipped(std::uint64_t ns, bool lost);
 void host_gpu_segment_follows(bool follows);  // BBHOST_GXVK_SEGMENTS_FLAGS=needed: a ready segment follows this draw
 bool host_gpu_segment_flags_needed();
 std::string host_gpu_segment_report(bool spliced_part);  // the builder's line (false), the splices' (true)
+// Stage 7's compare (host/mw_native.h: BBHOST_YEBIS_OBJECTS=2): a middleware
+// draw from its GX records, then today's way into its targets as they were
+// before it - the records' draw's result kept aside, the targets put back -
+// and the two compared texel by texel on the GPU (mw_compare.cpp; its report
+// line says what differed). Begin before the records' draw, between before
+// today's, end after it, on the command processor's thread.
+enum : int { kMwCompareBegin, kMwCompareBetween, kMwCompareEnd };
+void host_gpu_mw_compare(int step);
+std::string host_gpu_mw_compare_report();
 // Runs queued work and waits for it; call before the command processor
 // reads or writes memory the shaders may touch.
 void host_gpu_flush();
@@ -859,6 +875,7 @@ struct GpuHandles {
     std::uint32_t family = 0;
     std::uint32_t fg_async_family = 0;  // fg_queues[2]'s family: a compute-only one, or `family`
     bool fifo_latest_ready = false;  // the device may present in VK_PRESENT_MODE_FIFO_LATEST_READY_KHR
+    bool display_timing = false;     // VK_GOOGLE_display_timing is on (the display lock, host/display_lock.h)
     // VK_EXT_full_screen_exclusive is on (Windows): a swapchain may chain
     // VkSurfaceFullScreenExclusiveInfoEXT, and its present modes are asked with
     // vkGetPhysicalDeviceSurfacePresentModes2EXT.
@@ -925,6 +942,9 @@ std::string host_gpu_memory_budget_report();
 // Empty with BBHOST_VRAM_REPORT=0 or no GPU.
 std::string host_gpu_video_memory_report(bool at_exit);
 void host_gpu_log_video_memory(bool at_exit);  // the same, logged a line a call (indented but the exit's first)
+// BBHOST_TRANSFER_CENSUS=1 (host/transfer_census.cpp): every 120 flips, the transfers since the last line by whether
+// they read or write host memory, and the counters so far (cumulative, for a place's window); nothing when off.
+void host_gpu_transfer_census_flip(std::uint64_t flip);
 // Serialises queue use between the presenter and the executor.
 void host_gpu_lock();
 void host_gpu_unlock();
@@ -1010,6 +1030,11 @@ bool host_gpu_display_image(std::uint64_t display_va, void** image, std::uint32_
 // Native+ HDR: the game's own format (VkFormat) of a display buffer drawn as a 16-bit chain image
 // (RtImage::guest), 0 for any other. Caller holds the renderer's lock.
 std::uint32_t host_gpu_display_guest_format(std::uint64_t display_va);
+// Native+ HDR: the display copies the command processor has recorded so far - the last one's
+// number, 0 before the first (or with Native+ off). Any thread. A flip takes it when its frame
+// has just been recorded (PresentFlip::display_copy), and the presenter counts the presents whose
+// display buffer the game has recorded a newer frame into since (host/nativeplus_present.h).
+std::uint64_t host_gpu_display_copy_serial();
 // Records a blit of the render target the game displays (its VA from
 // sceVideoOutRegisterBuffers) - src_width x src_height of it from (src_x,
 // src_y) - into the rectangle (dst_x, dst_y, dst_w x dst_h) of `dst_image`
@@ -1065,12 +1090,24 @@ std::uint64_t host_gpu_draw_mark();
 // and how many have (~0 with no GPU to wait for).
 std::uint64_t host_gpu_work_needs();
 std::uint64_t host_gpu_submissions_completed();
+// host_gpu_wait_completed (below) without landing the labels it reaches: a diagnostic's
+// (BBHOST_FLIP_TIMELINE=2 times each frame's GPU completion without moving
+// when the game sees its labels). False without a timeline semaphore.
+bool host_gpu_wait_completed_quiet(std::uint64_t need, std::uint64_t timeout_ns);
 // The GPU's PCI vendor (0x10de NVIDIA, 0x1002 AMD, 0x8086 Intel); 0 before the device is made.
 std::uint32_t host_gpu_vendor_id();
 // Sleeps until `need` submissions have finished (the timeline semaphore) or
 // `timeout_ns` passed: true when they have. False at once without a timeline
 // (the caller polls host_gpu_submissions_completed as before).
 bool host_gpu_wait_completed(std::uint64_t need, std::uint64_t timeout_ns);
+// The same wait at a named site, counted by site - the waits, those whose value bb-submit had not handed to the driver
+// yet when they began, those that ran out, their time (host_gpu_timeline_sites_report). With BBHOST_TIMELINE_SITES=1,
+// stage 0's catch-up step and a CP write's wait for a label take a GX catch-up's rule: in the driver where that is sound,
+// else (NVIDIA's Windows driver, which holds its own lock through a wait for a value still to be submitted - the
+// submission's own call queued behind it) the value read and the thread asleep between reads (label_landing::waits_block).
+enum TimelineWaitSite : int { kTimelineStep, kTimelineCpWrite, kTimelineVblank, kTimelineSites };
+bool host_gpu_wait_completed_at(int site, std::uint64_t need, std::uint64_t timeout_ns);
+std::string host_gpu_timeline_sites_report();
 // The GX layer's catch-up (host/gpu_catch_up.h), for the block reclaim and the
 // discard rename: what host_gpu_flush gives them - the recording under way
 // submitted, every submission through it run, its labels in memory, its slot
@@ -1078,6 +1115,26 @@ bool host_gpu_wait_completed(std::uint64_t need, std::uint64_t timeout_ns);
 // that runs out (`timeout_ns`) waits for the same submissions under the lock,
 // as the flush does. No timeline, or BBHOST_GX_CATCH_UP=0: host_gpu_flush.
 void host_gpu_catch_up(std::uint64_t timeout_ns);
+// The command processor met a host-completion token for `va`: kind 0 GX's
+// block-pool release (decomp/gx/block_release.cpp, the node's 4), 1 a
+// command-arena chunk's retirement (decomp/gx/arena_retire.cpp, the marker's
+// 0) - queued with the submission the work before it is recorded into
+// (host/host_completions.h), or in its compare mode checked against the label
+// that follows it.
+void host_gpu_completion_token(int kind, std::uint64_t va);
+// Before the block pool's reclaim walk (decomp/gx/block_reclaim.cpp) and the
+// command arena's acquire scan (hle/gnm_exec.cpp): every queued completion
+// whose submission has run stored - the timeline's value read, never waited
+// on, and those submissions' labels landed first.
+void host_gpu_apply_completions();
+// The labels' counts so far, for the 300-flip lines: GPU fills into guest
+// memory by what they write - onto command-arena chunk markers, 4-byte 4s (GX's
+// block-pool releases), others - and the batches they came in; writes the host
+// landed; host completions stored, and the timeline values read for them.
+struct GpuLabelCounts {
+    std::uint64_t fills_marker = 0, fills_four = 0, fills_other = 0, fill_batches = 0, landed = 0, completions = 0, completion_reads = 0;
+};
+GpuLabelCounts host_gpu_label_counts();
 const char* host_present_step(double& seconds);  // window.cpp: what the presenting thread is doing  // BBHOST_STALL_TEST: hold the renderer, as a frame dump does
 // Last few recorded draws, read without the renderer lock: for the watchdog,
 // which runs precisely when some thread is stuck holding it.

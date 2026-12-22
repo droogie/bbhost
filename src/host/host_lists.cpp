@@ -14,12 +14,24 @@
 #include <mutex>
 #include <string>
 
+// tests/host_lists_test.cpp builds this file with mutants: small wrong turns
+// in the command processor's programs (BBHOST_CP_PROGRAMS) it switches on one
+// at a time and must catch.
+#ifdef HOST_LISTS_MUTANTS
+extern int g_host_lists_mutant;
+#define MUTANT(n) (g_host_lists_mutant == (n))
+#else
+#define MUTANT(n) false
+#endif
+
 namespace host_lists {
 
 const int g_mode = [] {
     const char* e = std::getenv("BBHOST_HOST_LISTS");
     return e && e[0] ? std::atoi(e) : 1;
 }();
+
+const int g_cp_programs = cp_programs_from_env(std::getenv("BBHOST_CP_PROGRAMS"));
 
 namespace {
 
@@ -198,7 +210,7 @@ bool carried(u32 op, const u32* body, std::size_t n) {
             switch (body[0]) {
                 case kGxNativeMagic: case kGxCopyMagic: case kGxFillMagic: case kGxUploadMagic: case kGxImageCopyMagic:
                 case kGxClearMagic: case kGxCountCopyMagic: case kGxScaleformMagic: case kGxDispatchMagic: case kGxYebisMagic:
-                case kGxBarrierMagic: case kGxQueryMagic:
+                case kGxBarrierMagic: case kGxQueryMagic: case kGxReleaseMagic: case kGxArenaRetireMagic: case kGxListMagic:
                     return true;
                 default: return false;
             }
@@ -217,6 +229,12 @@ bool carried(u32 op, const u32* body, std::size_t n) {
         default: return false;
     }
 }
+
+}  // namespace
+
+bool acted_on(u32 op, const u32* body, std::size_t n) { return carried(op, body, n); }
+
+namespace {
 
 // What the shadow found (shadow_*), by opcode where it says.
 struct Counters {
@@ -395,10 +413,9 @@ void take(u64 va, std::size_t bytes, Taken* out) {
 namespace {
 
 // The handoff's counts (hand_over), and why a range was walked instead.
-enum HandRefusal { kHrNoList, kHrOverflowed, kHrPastEnd, kHrProof, kHrRefusals };
-const char* const kHrName[kHrRefusals] = {"no list (a chunk with no packet recorded)", "a list that filled up", "a packet past the range's end",
-                                          "the proof found a packet the list does not account for"};
-std::atomic<u64> g_hand_ranges{0}, g_hand_bytes_in{0}, g_hand_bytes_out{0}, g_hand_refused[kHrRefusals] = {}, g_hand_proof_op[256] = {};
+const char* const kHrName[kRefusals] = {"no list (a chunk with no packet recorded)", "a list that filled up", "a packet past the range's end",
+                                        "the proof found a packet the list does not account for"};
+std::atomic<u64> g_hand_ranges{0}, g_hand_bytes_in{0}, g_hand_bytes_out{0}, g_hand_refused[kRefusals] = {}, g_hand_proof_op[256] = {};
 
 bool g_prove = [] {
     const char* e = std::getenv("BBHOST_HOST_LISTS_PROVE");
@@ -445,27 +462,103 @@ bool proven(u64 va, std::size_t bytes, const Taken& t) {
 
 }  // namespace
 
-bool hand_over(u64 va, std::size_t bytes, const Taken& t, std::vector<std::uint8_t>* out) {
-    const auto refuse = [](HandRefusal why) {
-        g_hand_refused[why].fetch_add(1, std::memory_order_relaxed);
-        return false;
-    };
-    if (t.state == Taken::kNoList) return refuse(kHrNoList);
-    if (t.state == Taken::kOverflowed) return refuse(kHrOverflowed);
-    if (g_prove && !proven(va, bytes, t)) return refuse(kHrProof);
+const char* refusal_name(int why) { return why >= 0 && why < kRefusals ? kHrName[why] : "?"; }
+
+int copy_listed(u64 va, std::size_t bytes, const Taken& t, std::vector<std::uint8_t>* out, std::vector<Packet>* packets) {
+    if (packets) packets->clear();
+    if (t.state == Taken::kNoList) return kRefNoList;
+    if (t.state == Taken::kOverflowed) return kRefOverflowed;
+    if (g_prove && !proven(va, bytes, t)) return kRefProof;
     out->clear();
     const u64 end = va + bytes;
-    for (const u32 e : t.entries) {
+    for (std::size_t i = 0; i < t.entries.size(); ++i) {
+        const u32 e = t.entries[i];
         const u64 at = va + static_cast<u64>(e >> 8) * 4;
         const u32 hdr = dword_at(at);
         const std::size_t len = 4 * (2 + ((hdr >> 16) & 0x3fff));
-        if (at + len > end) return refuse(kHrPastEnd);
+        if (at + len > end) return kRefPastEnd;
+        if (packets && !(MUTANT(2) && i + 1 == t.entries.size())) {
+            packets->push_back({static_cast<u32>(out->size() / 4) + (MUTANT(3) ? 1u : 0u), static_cast<u32>(len / 4) - (MUTANT(1) ? 1u : 0u)});
+        }
         const auto* p = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(at));
         out->insert(out->end(), p, p + len);
+    }
+    if (MUTANT(11)) {
+        g_hand_ranges.fetch_add(1, std::memory_order_relaxed);  // (the handoff's count bumped by a call's copy)
+    }
+    return -1;
+}
+
+bool hand_over(u64 va, std::size_t bytes, const Taken& t, std::vector<std::uint8_t>* out, std::vector<Packet>* packets, int* why) {
+    const int refused = copy_listed(va, bytes, t, out, packets);
+    if (why) *why = refused;
+    if (refused >= 0) {
+        g_hand_refused[refused].fetch_add(1, std::memory_order_relaxed);
+        return false;
     }
     g_hand_ranges.fetch_add(1, std::memory_order_relaxed);
     g_hand_bytes_in.fetch_add(bytes, std::memory_order_relaxed);
     g_hand_bytes_out.fetch_add(out->size(), std::memory_order_relaxed);
+    return true;
+}
+
+bool nop_only(const u32* p, std::size_t dwords) {
+    for (std::size_t k = 0; k < dwords;) {
+        const u32 hdr = p[k];
+        const u32 type = hdr >> 30;
+        if (type == 3) {
+            const std::size_t n = ((hdr >> 16) & 0x3fff) + 1;
+            const u32 op = (hdr >> 8) & 0xff;
+            if (op != 0x10 && !MUTANT(5)) return false;
+            if (k + 1 + n > dwords && !MUTANT(6)) return false;  // (the walk steps a dword at a time into its body)
+            if (k + 1 + n > dwords) return true;
+            // A token's three dwords, its magic written over, the walk says so (gnm_exec.cpp note_token_shape).
+            if (n == 3 && !MUTANT(7)) return false;
+            if (carried(op, p + k + 1, n) && !MUTANT(4)) return false;
+            k += 1 + n;
+            continue;
+        }
+        if (type == 2 || hdr == 0) {
+            ++k;
+            continue;
+        }
+        return false;  // a dword the walk would step over as unparsable
+    }
+    return true;
+}
+
+bool ce_inert_packet(u32 op, const u32* body, std::size_t n) {
+    if (MUTANT(10)) return true;
+    switch (op) {
+        case 0x10: return !carried(op, body, n);  // a NOP of no token
+        case 0x80:                                // LOAD_CONST_RAM (memory into constant RAM)
+        case 0x81:                                // WRITE_CONST_RAM
+        case 0x84:                                // INCREMENT_CE_COUNTER
+        case 0x88:                                // WAIT_ON_DE_COUNTER_DIFF
+            return true;
+        case 0x83: return MUTANT(8);              // DUMP_CONST_RAM: constant RAM into memory
+        case 0x33: case 0x3f: return MUTANT(9);   // INDIRECT_BUFFER_CONST, INDIRECT_BUFFER
+        default: return false;
+    }
+}
+
+bool ce_inert(const u32* p, std::size_t dwords) {
+    // As gnm_exec.cpp ce_step reads the buffer: a type-3 packet by its count (one that runs past the end ends the
+    // buffer), a type-2 dword alone, any other header with its count.
+    for (std::size_t k = 0; k < dwords;) {
+        const u32 hdr = p[k];
+        const u32 type = hdr >> 30;
+        if (type != 3) {
+            const std::size_t adv = type == 2 ? 1u : 2u + ((hdr >> 16) & 0x3fff);
+            if (adv > dwords - k) return true;
+            k += adv;
+            continue;
+        }
+        const std::size_t n = ((hdr >> 16) & 0x3fff) + 1;
+        if (1 + n > dwords - k) return true;
+        if (!ce_inert_packet((hdr >> 8) & 0xff, p + k + 1, n)) return false;
+        k += 1 + n;
+    }
     return true;
 }
 
@@ -614,7 +707,7 @@ void report() {
     };
     if (g_mode == 1) {
         std::string why;
-        for (int k = 0; k < kHrRefusals; ++k) {
+        for (int k = 0; k < kRefusals; ++k) {
             if (const u64 v = g_hand_refused[k].load()) why += std::string(why.empty() ? " " : "; ") + kHrName[k] + " " + std::to_string(v);
         }
         host_log("host-lists (handoff): %llu submitted ranges went to the command processor as their lists' packets (%.1f MiB of command "

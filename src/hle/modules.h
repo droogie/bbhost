@@ -92,6 +92,10 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
 void hle_gnm_explain_table(std::uint64_t va, std::size_t bytes);
 void hle_gnm_cp_drain();
 std::uint64_t hle_gnm_cp_backlog();
+// BBHOST_FLIP_TIMELINE=2 (hle/gnm.cpp): the game's main loop let a frame go (engine/frame_rate.cpp), and
+// the game read the pad - each frame's latency on the flip timeline. Nothing without it.
+void hle_gnm_tl_main_frame();
+void hle_gnm_tl_pad_read();
 // The game's flips (sceGnmSubmitAndFlip) so far: the next one is `stall:`'s
 // "flip #N" with this N.
 std::uint64_t hle_gnm_flip_calls();
@@ -118,6 +122,7 @@ bool hle_gx_arena_overlap(std::uint64_t va, std::uint64_t bytes, std::uint64_t* 
 bool hle_gx_arena_marker(std::uint64_t va);  // the last word of a chunk in a known arena
 bool hle_gx_arena_covers_marker(std::uint64_t va, std::uint64_t bytes);  // a range covering any chunk's marker
 bool hle_gnm_arena_monitor();  // BBHOST_ARENA_MONITOR=1
+bool hle_gnm_arena_early_free();  // BBHOST_ARENA_EARLY_FREE=1
 // The buttons the last scePadRead handed the game (system.cpp).
 std::uint32_t hle_pad_delivered_buttons();
 // How long ago (seconds) Cross or Circle last went down in what the game was
@@ -327,6 +332,12 @@ bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t
 // hle_gx_scaleform_check compares against the register file.
 constexpr std::uint32_t kGxScaleformMagic = 0x46534242u;  // "BBSF"
 const GpuDrawInputs* hle_gx_scaleform_token(std::uint64_t id);
+// S7.4 (BBHOST_SF_OBJECTS): a Scaleform draw's GX records from its token's slot,
+// its uniform blocks placed in GX's ring (nullptr: today's way); the slot goes
+// back with hle_gx_native_release.
+const GpuDrawInputs* hle_gx_scaleform_take(std::uint64_t id);
+// Its uniform blocks' lines (beside the token slot), asked for ahead of the take.
+void hle_gx_scaleform_prefetch(std::uint64_t id);
 bool hle_gx_scaleform_pending();
 void hle_gx_scaleform_report();  // exit report (also on SIGTERM)
 std::string hle_gx_scaleform_last();  // the last Scaleform token this thread drew: its tables and slots (diagnostics)
@@ -393,6 +404,22 @@ constexpr std::uint32_t kGxBarrierMagic = 0x52424242u;  // "BBBR"
 // the counters dumped at it), 1 an end (dumped at block + 8), 2 a dump at the
 // block alone.
 constexpr std::uint32_t kGxQueryMagic = 0x514f4242u;  // "BBOQ"
+// A block-pool node's release as a host completion (decomp/gx/block_release.cpp):
+// {kGxReleaseMagic, node low, node high} where GX's release wrote an
+// end-of-pipe label of 4 aimed at the node. The command processor queues it
+// with the submission the work before it is recorded into, and the node's 4 is
+// stored once that submission has run (host/host_completions.h).
+constexpr std::uint32_t kGxReleaseMagic = 0x4c524242u;  // "BBRL"
+// A command-arena chunk's retirement as a host completion (decomp/gx/arena_retire.cpp):
+// {kGxArenaRetireMagic, marker low, marker high} where the retirement wrote an
+// end-of-pipe label of 0 onto the chunk's marker; the marker's 0 is stored once
+// the submission the work before it is recorded into has run.
+constexpr std::uint32_t kGxArenaRetireMagic = 0x52414242u;  // "BBAR"
+// Stage 4b.5: a GX list's execution as one token (host/gxvk_list_token.h):
+// {kGxListMagic, list low, list high, the recording's identity, its spans'
+// count} where ExecuteCommandList(s) begins the list's spans in the immediate
+// context's stream.
+constexpr std::uint32_t kGxListMagic = 0x544c4242u;  // "BBLT"
 struct GxYebisDraw {
     std::uint32_t index_count;
     std::uint64_t index_va;
@@ -409,6 +436,11 @@ void hle_gx_yebis_check(const std::uint32_t* sh);
 // With BBHOST_GX_NATIVE_YEBIS=5 the method wrote no draw packet, so the CP
 // draws at the token from these inputs; null when the flip is off.
 const GpuDrawInputs* hle_gx_yebis_token_draw(std::uint64_t id, GxYebisDraw* out);
+// Stage 7 (BBHOST_YEBIS_OBJECTS=1, host/mw_native.h): the draw a YEBIS token
+// stands for, stored by its call as GX records - taken as a GX-native token's
+// slot is (its objects the trace's for native_draw, released with
+// hle_gx_native_release); null when the draw took today's path.
+const GpuDrawInputs* hle_gx_yebis_take(std::uint64_t id);
 // With BBHOST_GX_BACKEND: the GX objects of the draw hle_gx_trace_draw last
 // matched on this thread (null when it did not come through a GX method).
 struct GxDrawObjects;

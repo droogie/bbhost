@@ -29,6 +29,7 @@ struct Block {
     std::uint32_t type = 0;
     bool limited = false;  // counted against BBHOST_TEST_VRAM_MB
     bool local = false;    // counted in g_local_bytes
+    bool imported = false;  // guest memory imported: host memory whatever its type says (bb_memory_host)
     int heap_class = 2;    // bb_memory_heap_class of its type when it was made
     std::string site;
     const char* owner = nullptr;  // MemOwner's name when it was made (nullptr: none, the site stands for it)
@@ -164,6 +165,7 @@ VkResult bb_alloc_memory(VkDevice device, const VkMemoryAllocateInfo* info, cons
         b.bytes = info->allocationSize;
         b.type = info->memoryTypeIndex;
         b.limited = limited;
+        b.imported = imported(info);
         b.site = site_name(file, line);
         b.owner = t_owner;
         b.heap_class = heap_class_locked(b.type);
@@ -289,4 +291,11 @@ std::string bb_memory_sites_report() {
         out += buf;
     }
     return out;
+}
+
+int bb_memory_host(std::uint64_t memory) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    const auto it = g_blocks.find(memory);
+    if (it == g_blocks.end()) return -1;
+    return it->second.imported || it->second.heap_class == 2 ? 1 : 0;
 }

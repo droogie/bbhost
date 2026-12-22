@@ -42,6 +42,14 @@
 // (the median of six windows), the command processor 92% or a cap holds the
 // frame, and both at a loading screen. BBHOST_RECORDER_REST=0: it never rests;
 // =always: it always does.
+// The GPU's busy share is the GPU busy meter's (host/gpu_busy.cpp), which runs
+// for this rule wherever it decides (the recorder's thread and the rule), since
+// v0.2.40 whatever Tooling says. In v0.2.38 and v0.2.39 it ran only with
+// tooling (off by default there), the performance overlay or the GPU busy
+// graph: a player's recorder never rested for the GPU - it spun at the
+// GPU-bound places, 64-90% of a core against 35-42% with its rest (an RTX 4070
+// uncapped at the Hunter's Dream at 1080p and the Nightmare of Mensis at
+// 2560x1600) - and rested at a cap whatever the GPU's load.
 #pragma once
 
 #include <algorithm>

@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cstdint>
 
+#include "host/gxvk_lists.h"  // kExecSpans
+
 namespace gxvk_lists {
 // BBHOST_GXVK_LISTS as given: the pool mode it asks for, -1 unset.
 int pool_mode_from_env();
@@ -20,6 +22,10 @@ struct CtxSlot {
     std::atomic<std::uint32_t> finishes{0};
     std::atomic<std::uint32_t> tokens{0};
     std::atomic<std::uint32_t> open{0};
+    // 4b.5: a record of the list under way filled and was closed as it was (its draws go on in another record).
+    std::atomic<std::uint32_t> partial{0};
+    // 4b.5: the finish sequence of the list this context finished last (token_seq_next), for its record.
+    std::atomic<std::uint32_t> token_seq{0};
 };
 CtxSlot* ctx_slot(std::uint64_t ctx);
 constexpr std::uint32_t kCtxSlots = 1024;
@@ -34,6 +40,16 @@ struct ListSlot {
 };
 constexpr std::uint32_t kListSlots = 4096;
 extern ListSlot g_list_map[kListSlots];
+
+// 4b.5: each list object's latest recording, by its finish's sequence (a count over every finish; 0 none known): what
+// its execution's list token names, so a program built from an earlier recording of the same object is never taken
+// for a later one. Written at every FinishCommandList (a failed one too: 0), read at the execution. Leaf-safe.
+struct TokenSlot {
+    std::atomic<std::uint64_t> list{0};
+    std::atomic<std::uint32_t> seq{0};
+};
+extern TokenSlot g_token_map[kListSlots];
+extern std::atomic<std::uint32_t> g_token_seq;
 
 // The rings the leaves write: a record is written once `done` is its place
 // plus one.
@@ -90,12 +106,21 @@ extern DrawTime g_draw_times[kTimeSlots];
 enum RecState : std::uint32_t { kRecFree, kRecOpen, kRecClosed, kRecPool };
 constexpr std::uint32_t kRecMost = 256;   // draws a record holds
 constexpr std::uint32_t kRecs = 1024;     // records in the ring (~30 lists a flip)
+constexpr std::uint32_t kRecSpans = 16;   // a list's spans a record keeps (4b.5)
 struct ListRec {
     std::atomic<std::uint32_t> state{kRecFree};
     std::uint32_t n = 0;
     std::uint64_t ctx = 0, list = 0;     // list: 0 while open, or for a record closed full
     std::uint64_t id[kRecMost];          // the draws' token ids
     std::uint64_t va[kRecMost];          // and where each token lies in the context's command buffer
+    // 4b.5 (BBHOST_GXVK_LIST_TOKEN): at the list's FinishCommandList, its spans as its execution submits them - each
+    // [va, va + bytes), the empty ones left out - and whether every draw of the list is in this record (no record of
+    // it filled before). nspans kRecSpans + 1: more than kept.
+    std::uint32_t nspans = 0;
+    std::uint32_t seq = 0;  // the finish's sequence (TokenSlot)
+    bool whole = false;
+    std::uint64_t span_va[kRecSpans];
+    std::uint32_t span_bytes[kRecSpans];
 };
 extern ListRec g_recs[kRecs];
 extern std::atomic<std::uint64_t> g_rec_pos;      // where the next record is looked for
@@ -103,5 +128,23 @@ extern std::atomic<std::uint64_t> g_rec_none;     // draws that found no free re
 extern std::atomic<std::uint64_t> g_immediate;    // the immediate context (its draws go into no record)
 // The context's open record closed and fed (its list `list`, 0 when it filled).
 void list_closed(CtxSlot& s, std::uint64_t list);
+// 4b.5 (list_executed): the executed lists by their first span's address, open to the submission that carries their
+// spans. A slot's version is odd while a leaf fills it and even once it is published (a seqlock: the reader checks it
+// before and after); `key` is the first span's address, 0 when none is there (taken, or never written). The fields are
+// relaxed atomics, so a read that races a write is a stale or torn read the version tells, not a data race.
+constexpr std::uint32_t kExecSlots = 1024;  // ~42 lists a flip, each taken within its submission (microseconds)
+struct ExecSlot {
+    std::atomic<std::uint32_t> ver{0};
+    std::atomic<std::uint64_t> key{0};
+    std::atomic<std::uint64_t> list{0};
+    std::atomic<std::uint32_t> seq{0}, n{0};
+    std::atomic<std::uint64_t> span_va[kExecSpans] = {};
+    std::atomic<std::uint32_t> span_bytes[kExecSpans] = {};
+};
+extern ExecSlot g_exec_spans[kExecSlots];
+inline ExecSlot& exec_slot(std::uint64_t va) { return g_exec_spans[((va >> 2) * 0x9e3779b97f4a7c15ull) >> 54 & (kExecSlots - 1)]; }
+// A list object's spans as its execution submits them (0x2abb730), the empty ones left out: up to `most` into va/bytes;
+// the count (more than `most`: all of them counted).
+std::uint32_t list_spans(std::uint64_t list, std::uint64_t* va, std::uint32_t* bytes, std::uint32_t most);
 
 }  // namespace gxvk_lists::detail

@@ -201,10 +201,12 @@ bool kept_at(std::uint64_t va, std::uint64_t bytes);
 // snapshot, no lookup. The release order is proven for every binding and
 // the bytes for a sample of them, every run; a violation sends every
 // binding of the heap back to today's path.
-// BBHOST_GXVK_ARENA: 1 (the default since v0.2.38) in place, where the
-// heap is; 0 today's path; compare: today's path, with every binding of the heap checked as
-// 1 would bind it. (2, the heap moved into video memory the CPU writes, was
-// measured slower and is gone: docs/rendering.md.)
+// BBHOST_GXVK_ARENA: 1 in place, where the heap is (the default in v0.2.38
+// only); 0 today's path; compare: today's path, with every binding of the heap
+// checked as 1 would bind it. Unset, the Upload heap in place setting decides
+// (Off, the default since v0.2.39, or On: host/draw_path.h). (2, the heap moved
+// into video memory the CPU writes, was measured slower and is gone:
+// docs/rendering.md.)
 enum class Arena : int { kOff = 0, kInPlace = 1, kCompare = 2 };
 Arena arena_mode();
 inline bool arena_wanted() { return arena_mode() != Arena::kOff; }
@@ -327,6 +329,12 @@ int heap_snap_class(const HeapSnapCase& c);
 // True: the binding takes the snapshot with the answers known (=1), or has its
 // lookups checked against them (compare).
 bool heap_snap_binding(std::uint64_t base, std::uint64_t bytes, bool stored, bool windows, bool snapshots, bool check, bool ring);
+// Stage 4's S5 (render.cpp list_vertex_snapshot, any thread): whether the
+// heap's answers are known for [base, +bytes) - the heap's whole, at most the
+// snapshot's 1 MiB, the answers taken (=1) and no guard tripped - and whether a
+// guard has tripped (from then on for the run).
+bool heap_snap_known(std::uint64_t base, std::uint64_t bytes);
+bool heap_snap_tripped();
 // The writers': what would make an answer wrong for the heap's bindings. A
 // range that meets the heap trips the guard; anything else returns at once.
 enum HeapGuard : int { kHeapGuardGpuWrite, kHeapGuardCopyVersion, kHeapGuardTwin, kHeapGuardUnmap, kHeapGuards };

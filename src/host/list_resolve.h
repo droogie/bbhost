@@ -99,7 +99,8 @@ void commit_give_way();
 // The run commit's duty (host/gxvk_rest.h, the draw pool's rule, driven once a
 // frame by gxvk_lists::frame_paced): where it is on by the platform's default
 // and has not given way - Windows with the constant buffers' homes off, on an
-// integrated GPU, with tight memory or a card under 5,000 MiB free - it forks a
+// integrated GPU, with tight memory, or with BBHOST_GXVK_HOMES_SMALL=0 a card
+// under 5,000 MiB free - it forks a
 // run's parts only where that shortens the frame. Resting, no run is forked:
 // the command processor draws every draw in order and the workers sleep (a run
 // forked before the rest began is taken as it was). It rests while a frame cap
@@ -111,6 +112,8 @@ void commit_give_way();
 // cap either way, and ran the GPU-bound Nightmare of Mensis 12.6% slower (29.3
 // against 33.0 fps), while at Old Yharnam - the command processor 99% busy and
 // the game held back by it 60% of the time - it held 53.5 fps against 49.3.
+// With no cap holding the frame a GPU-bound rest is a trial (gxvk_rest.h,
+// BBHOST_GXVK_REST_RULE): it rests on where it ran within 2% of the work around it.
 // BBHOST_RUN_COMMIT set keeps its own answer (no duty); BBHOST_RUN_COMMIT_REST=0:
 // it never rests (as before 2026-11-11), =always: it rests from the first frame;
 // BBHOST_GXVK_LISTS_REST_LOG=1 logs every window of the rule.

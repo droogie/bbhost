@@ -30,7 +30,9 @@
 #include "host/gpu.h"
 #include "host/gxvk.h"
 #include "host/gxvk_homes.h"
+#include "host/gnm_usage.h"
 #include "host/gxvk_lists.h"
+#include "host/mw_native.h"
 #include "engine/gx_resources.h"
 #include "engine/gx_state.h"
 #include "log.h"
@@ -4003,6 +4005,359 @@ bool yebis_run_builders(std::uint64_t state, std::uint64_t cb, std::uint64_t arg
 }
 
 
+// Stage 7 (host/mw_native.h, BBHOST_YEBIS_OBJECTS): a YEBIS draw as a GX-native
+// draw built from YEBIS's own objects - its shaders' input-usage tables in GX's
+// dialect (host/gnm_usage.h), its stage arrays' records as GX's records, the
+// views it bound by their ids (registered at their creation:
+// engine/gx_resources.cpp), its targets by their resources' generations, and
+// the constant and vertex buffers it bound as memory whose answers are known.
+// The command processor then draws it through GX's records path (render.cpp:
+// binding plans, user data and tables built from the records, views by id),
+// not from user data and guest memory: no window written into YEBIS's rings,
+// no address resolved.
+//
+// YEBIS's D3D11-shaped context embeds its Gnm context at +0xa98 (its state
+// at +0xac0 is the Gnm context's +0x28) and keeps every object it bound, by
+// D3D11 stage (VS 0, PS 4): shader-resource views at +0xe38 + stage * 0x400 +
+// slot * 8 (128), samplers +0x28d8 + stage * 0x80 (16), constant buffers
+// +0x2bd8 + stage * 0x70 (14), the input assembler's vertex buffers +0xc38
+// (32), render-target views +0x2e80 (8), the depth-stencil view +0x2ec8, and
+// at +0x3190 + stage * 4 the Gnm stage whose arrays its binds wrote (BN, the
+// context's Set calls at 0x2e406d0-0x2e40d70 and 0x15d79c0).
+void appendf(std::string& s, const char* fmt, ...);  // (below)
+namespace yebis_obj {
+constexpr std::uint64_t kGnmInContext = 0xa98;
+constexpr std::uint64_t kSrvs = 0xe38, kSamplers = 0x28d8, kCbs = 0x2bd8, kVbs = 0xc38, kRtvs = 0x2e80, kDsv = 0x2ec8, kStageMap = 0x3190;
+// A view's T# (+0x94); a resource's memory (+0x98, as Map renames it) and a
+// buffer's own V# over it (+0xdc: Map's WRITE_DISCARD sets its base and asks
+// it for the size, 0x14711b0).
+constexpr std::uint64_t kViewTsharp = 0x94, kMemory = 0x98, kBufferVsharp = 0xdc;
+// The per-stage arrays (state + 8, 0x641 dwords a Gnm stage): T#s at dword 0
+// (8 a slot), read-write resources 0x400, samplers 0x480 (4), vertex buffers
+// 0x4c0 (4), constant buffers 0x540 (4) - the regions the pointer tables'
+// windows are dumps of (yebis_bind.cpp extended_of).
+constexpr std::uint32_t kStageDwords = 0x641, kTexDw = 0x000, kSmpDw = 0x480, kVbDw = 0x4c0, kCbDw = 0x540;
+
+enum Why : int { kBuilt, kNoState, kWrongStages, kOtherStages, kTable, kTableSlot, kTexSlot, kCbSlot, kRw, kIncomplete, kMirror, kSlotBusy, kWhys };
+const char* const kWhyName[kWhys] = {"built", "no state", "a stage's arrays not the expected ones", "a hull, domain or geometry stage",
+                                     "a usage type GX's dialect cannot carry", "a table at a slot past 0", "a texture slot past 63",
+                                     "a constant-buffer slot past 13", "a read-write resource", "the wrapper's state incomplete",
+                                     "a window not in the mirror", "its token's slot busy"};
+std::atomic<std::uint64_t> g_why[kWhys] = {};
+std::atomic<std::uint64_t> g_tex_by_id{0}, g_tex_by_words{0}, g_buf_known{0}, g_buf_unknown{0}, g_vtx_known{0}, g_vtx_unknown{0};
+std::atomic<std::uint64_t> g_rt_by_gen{0}, g_rt_no_gen{0}, g_ctx_blocks{0}, g_taken{0}, g_tex_differs{0};
+
+// A YEBIS shader object's table in GX's dialect, converted once: YEBIS's
+// shader objects are made at its start and kept, so a thread's few dozen
+// entries hold them; an entry is checked against the table it was made from.
+struct Xlat {
+    std::uint64_t obj = 0;
+    std::uint32_t count = 0;
+    std::uint32_t usage[64] = {};
+    gnm_usage::Converted c;
+    std::uint64_t fp = 0;
+    bool ok = false;
+};
+thread_local Xlat* t_xlat = nullptr;  // [256], by the object's address
+const Xlat& xlat(std::uint64_t obj, std::uint64_t table, std::uint32_t count) {
+    if (!t_xlat) t_xlat = new Xlat[256];
+    Xlat& x = t_xlat[(obj >> 4) & 255];
+    if (x.obj == obj && x.count == count && count <= 64 &&
+        std::memcmp(x.usage, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(table)), 4ull * count) == 0)
+        return x;
+    x.obj = obj;
+    x.count = std::min<std::uint32_t>(count, 64);
+    std::memcpy(x.usage, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(table)), 4ull * x.count);
+    x.ok = count <= 64 && gnm_usage::convert(x.usage, x.count, x.c);
+    x.fp = gnm_usage::fingerprint(x.c);
+    return x;
+}
+
+// The last internal global table YEBIS wrote (its 0x30 dwords, written at a
+// draw whose state +0x260 says so, then read by every draw after): what the
+// type 0x1a descriptor's memory holds for a draw - GX's 0xc0-byte context
+// block. Kept per YEBIS state.
+std::mutex g_global_mu;
+std::uint64_t g_global_state = 0;
+std::uint8_t g_global[0xc0] = {};
+bool g_global_valid = false;
+void note_global(std::uint64_t state) {
+    if (!rd32(state + 0x260)) return;
+    std::lock_guard<std::mutex> lk(g_global_mu);
+    g_global_state = state;
+    std::memcpy(g_global, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(state + 0x1a0)), sizeof(g_global));
+    g_global_valid = true;
+}
+
+// A V#'s range, whole in the buffer object's current memory - the range its
+// own V# names, which Map's WRITE_DISCARD moves with the memory: bytes YEBIS's
+// Map contract keeps until the draw's flush has completed.
+std::uint64_t vsharp_base(const std::uint32_t* v) { return static_cast<std::uint64_t>(v[0]) | (static_cast<std::uint64_t>(v[1] & 0xfff) << 32); }
+std::uint64_t vsharp_bytes(const std::uint32_t* v) {
+    const std::uint32_t stride = (v[1] >> 16) & 0x3fff;
+    return stride ? static_cast<std::uint64_t>(v[2]) * stride : v[2];
+}
+bool known(std::uint64_t object, const std::uint32_t* v) {
+    if (!object) return false;
+    const std::uint64_t base = vsharp_base(v), bytes = vsharp_bytes(v);
+    const std::uint64_t mem = rd64(object + kMemory);
+    std::uint32_t own[4];
+    std::memcpy(own, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(object + kBufferVsharp)), sizeof(own));
+    const std::uint64_t size = vsharp_bytes(own);
+    // An input element's V# starts at its offset into the vertex (YEBIS's
+    // binder adds it to the buffer's base) and keeps the buffer's record
+    // count: its range runs past the buffer's end by that offset, which no
+    // read of it reaches (the element ends inside its record). Less than one
+    // stride is allowed past the end.
+    const std::uint32_t stride = (v[1] >> 16) & 0x3fff;
+    const std::uint64_t over = stride ? stride - 1 : 0;
+    return base && mem && bytes && vsharp_base(own) == mem && base >= mem && base - mem < size && bytes <= size - (base - mem) + over;
+}
+
+// One stage's records: `k` the GX record slot (0 the vertex stage, 1 the pixel
+// stage), `gnm` the Gnm stage of YEBIS's arrays, `d3d` the context's D3D11
+// stage, `obj` the stage's Gnm shader object and `off` its table's offset.
+Why stage(std::uint64_t ctx, std::uint64_t state, int k, int gnm, int d3d, std::uint64_t obj, std::uint32_t off, GxStageRecords& s,
+          GxDrawObjects& o) {
+    const std::uint32_t count = (rd32(obj) >> 24) & 0xff;
+    const Xlat& x = xlat(obj, obj + off, count);
+    if (!x.ok) return kTable;
+    if (x.c.tables & gnm_usage::kTableRw) return kRw;
+    for (std::uint32_t i = 0; i < x.c.ndesc; ++i) {
+        const std::uint32_t type = x.c.desc[i] & 0xff, slot = (x.c.desc[i] >> 16) & 0xff;
+        if ((type == 0x2 || type == 0x3 || type == 0xf || type == 0x10)) return kRw;
+        if (((type >= 0x8 && type <= 0xc) || (type >= 0x15 && type <= 0x19)) && slot) return kTableSlot;
+    }
+    const std::uint64_t res = rd64(state + 8);
+    if (!res) return kNoState;
+    const std::uint64_t arr = res + 4ull * static_cast<std::uint64_t>(gnm) * kStageDwords;  // this stage's array
+    const std::uint32_t stage_ce = 4u * static_cast<std::uint32_t>(gnm) * kStageDwords;      // and its windows' place in the mirror
+    s.ndesc = x.c.ndesc;
+    std::memcpy(s.desc, x.c.desc, 4ull * x.c.ndesc);
+    s.desc_fp = x.fp;
+    s.mask[0] = x.c.mask[0];
+    s.mask[1] = x.c.mask[1];
+    s.mask[2] = x.c.mask[2];
+    s.cb_hashed = s.cb_proofed = 0;
+    s.obj_tex_set = 0;
+    s.obj_smp_set = s.obj_cb_set = s.obj_smp_default = 0;
+    s.has_ctx_block = false;
+    s.compute = false;
+    s.cs_smp_set = 0;
+    // The slots: what the immediates name, and with a table every slot the
+    // context has an object bound at (a superset of what the shader reads;
+    // the table's other slots are zero, as GX builds its own).
+    std::uint64_t tex = x.c.mask[0];
+    std::uint32_t smp = static_cast<std::uint32_t>(x.c.mask[2] & 0xffff), cbs = static_cast<std::uint32_t>((x.c.mask[2] >> 16) & 0xfffff);
+    const std::uint64_t srvs = ctx + kSrvs + static_cast<std::uint64_t>(d3d) * 0x400;
+    const std::uint64_t samplers = ctx + kSamplers + static_cast<std::uint64_t>(d3d) * 0x80;
+    const std::uint64_t buffers = ctx + kCbs + static_cast<std::uint64_t>(d3d) * 0x70;
+    if (x.c.tables & gnm_usage::kTableResource) {
+        for (int t = 0; t < 128; ++t)
+            if (rd64(srvs + 8ull * t)) {
+                if (t >= 64) return kTexSlot;
+                tex |= 1ull << t;
+            }
+    }
+    if (x.c.mask[1]) return kTexSlot;
+    if (x.c.tables & gnm_usage::kTableSampler)
+        for (int t = 0; t < 16; ++t)
+            if (rd64(samplers + 8ull * t)) smp |= 1u << t;
+    if (x.c.tables & gnm_usage::kTableConstBuffer)
+        for (int t = 0; t < 14; ++t)
+            if (rd64(buffers + 8ull * t)) cbs |= 1u << t;
+    if (cbs >> 14) return kCbSlot;
+    s.mask[0] = tex;
+    s.mask[2] = (s.mask[2] & ~0xfffff0000ull & ~0xffffull) | smp | static_cast<std::uint64_t>(cbs) << 16;
+    // A table's records are its window as build_stage left it in the mirror
+    // (what today's path dumps); an immediate's, the array's (what today's
+    // copies into user data).
+    const std::uint8_t* tex_win = nullptr;
+    const std::uint8_t* smp_win = nullptr;
+    const std::uint8_t* cb_win = nullptr;
+    if (x.c.tables & gnm_usage::kTableResource) tex_win = yebis_bind::mirror_at(stage_ce + 4u * kTexDw, 0x80 * 32);
+    if (x.c.tables & gnm_usage::kTableSampler) smp_win = yebis_bind::mirror_at(stage_ce + 4u * kSmpDw, 0x10 * 16);
+    if (x.c.tables & gnm_usage::kTableConstBuffer) cb_win = yebis_bind::mirror_at(stage_ce + 4u * kCbDw, 0x14 * 16);
+    if (((x.c.tables & gnm_usage::kTableResource) && !tex_win) || ((x.c.tables & gnm_usage::kTableSampler) && !smp_win) ||
+        ((x.c.tables & gnm_usage::kTableConstBuffer) && !cb_win))
+        return kMirror;
+    for (std::uint64_t m = tex; m; m &= m - 1) {
+        const int t = __builtin_ctzll(m);
+        const std::uint8_t* rec = tex_win ? tex_win + 32 * t : reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(arr + 4ull * (kTexDw + 8u * t)));
+        std::memcpy(s.obj_tex + 32 * t, rec, 32);
+        s.obj_tex_set |= 1ull << t;
+        // The view's id where the view bound there still holds this T#: stage 2's entry by id (texture_view_by_id).
+        std::uint32_t id = 0;
+        if (const std::uint64_t view = rd64(srvs + 8ull * t)) {
+            if (std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(view + kViewTsharp)), rec, 32) == 0) {
+                gx_yebis_view(view, &id, nullptr, nullptr);
+            } else {
+                g_tex_differs.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        s.obj_tex_id[t] = id;
+        (id ? g_tex_by_id : g_tex_by_words).fetch_add(1, std::memory_order_relaxed);
+    }
+    for (std::uint32_t m = smp; m; m &= m - 1) {
+        const int t = __builtin_ctz(m);
+        const std::uint8_t* rec = smp_win ? smp_win + 16 * t : reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(arr + 4ull * (kSmpDw + 4u * t)));
+        std::memcpy(s.obj_smp + 32 * t, rec, 16);
+        std::memset(s.obj_smp + 32 * t + 16, 0, 16);
+        s.obj_smp_set |= 1u << t;
+    }
+    for (std::uint32_t m = cbs; m; m &= m - 1) {
+        const int t = __builtin_ctz(m);
+        const std::uint8_t* rec = cb_win ? cb_win + 16 * t : reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(arr + 4ull * (kCbDw + 4u * t)));
+        std::memcpy(s.obj_cb + 16 * t, rec, 16);
+        s.obj_cb_set |= 1u << t;
+        std::uint32_t v[4];
+        std::memcpy(v, rec, 16);
+        const bool k_known = known(rd64(buffers + 8ull * t), v);
+        s.cb_home[t] = k_known ? mw_native::kKnownHandle : 0;
+        (k_known ? g_buf_known : g_buf_unknown).fetch_add(1, std::memory_order_relaxed);
+    }
+    if (x.c.ctx_block) {
+        std::lock_guard<std::mutex> lk(g_global_mu);
+        if (g_global_valid && g_global_state == state) {
+            std::memcpy(s.ctx_block, g_global, sizeof(s.ctx_block));
+            s.has_ctx_block = true;
+            g_ctx_blocks.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (k == 0) {
+        // The vertex stage's table of vertex buffers: one V# an input element,
+        // as YEBIS's binder writes them into the stage array's vertex region
+        // (an element's buffer slot and offset made into a V#; not one an
+        // input-assembler slot) - every entry the window holds, as the fetch
+        // shader reads the dump. Each is known memory when it lies in the
+        // current memory of a buffer the input assembler has bound.
+        o.vtx_ud = x.c.vtx_ud < 15 ? x.c.vtx_ud : 0xff;
+        o.vtx_valid = 0;
+        if (o.vtx_ud != 0xff) {
+            const std::uint8_t* vb_win = yebis_bind::mirror_at(stage_ce + 4u * kVbDw, 0x20 * 16);
+            std::uint64_t vbs[16];
+            for (int t = 0; t < 16; ++t) vbs[t] = rd64(ctx + kVbs + 8ull * t);
+            for (int e = 0; e < 16; ++e) {
+                const std::uint8_t* rec = vb_win ? vb_win + 16 * e : reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(arr + 4ull * (kVbDw + 4u * e)));
+                std::uint32_t v[4];
+                std::memcpy(v, rec, 16);
+                if (!(v[0] | v[1] | v[2] | v[3])) continue;
+                std::memcpy(o.vtx_rec[e], v, 16);
+                o.vtx_valid |= static_cast<std::uint16_t>(1u << e);
+                std::uint64_t holder = 0;
+                for (int t = 0; t < 16 && !holder; ++t) {
+                    if (vbs[t] && known(vbs[t], v)) holder = vbs[t];
+                }
+                o.vtx_obj[e] = holder;
+                o.vtx_handle[e] = holder ? mw_native::kKnownHandle : 0;
+                (holder ? g_vtx_known : g_vtx_unknown).fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        o.fetch_va = rd64(state + 0x120);
+    }
+    return kBuilt;
+}
+
+// The draw's objects and records, its targets' generations in `in`. `gnm_ctx`
+// the YEBIS Gnm context the draw came through, `state` its state.
+Why build(std::uint64_t gnm_ctx, std::uint64_t state, std::uint32_t index_count, std::uint64_t index_va, std::uint32_t index_type,
+          GpuDrawInputs& in, GxDrawObjects& o, GxDrawRecords& rec) {
+    if (!gnm_ctx || !state) return kNoState;
+    const std::uint64_t ctx = gnm_ctx - kGnmInContext;
+    // The vertex stage's arrays are Gnm's VS (2), the pixel stage's its PS (1).
+    if (static_cast<std::int32_t>(rd32(ctx + kStageMap)) != 2 || static_cast<std::int32_t>(rd32(ctx + kStageMap + 16)) != 1) return kWrongStages;
+    if (rd64(state + 0x160) || rd64(state + 0x168) || rd64(state + 0x170) || rd64(state + 0x178)) return kOtherStages;
+    const std::uint64_t vs = rd64(state + 0x148), ps = rd64(state + 0x150);
+    if (!vs || !ps) return kNoState;
+    o = GxDrawObjects{};
+    o.ctx = gnm_ctx;
+    o.state = state;
+    o.caller = 0x15fbc40;  // yebis_gnm_draw_index, as the trace names the draw's site
+    o.middleware = 1;
+    o.call_flip = hle_video_flip_count();
+    o.shader[0] = vs;
+    o.shader[4] = ps;
+    o.geometry = true;
+    o.count = index_count;
+    o.instances = 1;
+    o.indexed = index_va != 0;
+    o.index_known = o.indexed;
+    o.index_va = index_va;
+    o.index_type = index_type;
+    Why why = stage(ctx, state, 0, 2, 0, vs, 0x28, rec.stage[kGxRecordSet0], o);
+    if (why == kBuilt) why = stage(ctx, state, 1, 1, 4, ps, 0x3c, rec.stage[kGxRecordPixel], o);
+    if (why != kBuilt) return why;
+    // The targets by their views' resources' generations (as a GX draw's: gx_view_extent_gen).
+    for (int t = 0; t < 8; ++t) {
+        const std::uint64_t rtv = rd64(ctx + kRtvs + 8ull * t);
+        if (!rtv || !(in.color[t][0] || in.color[t][4])) continue;
+        std::uint64_t gen = 0;
+        std::uint32_t extent = 0;
+        gx_yebis_view(rtv, nullptr, &extent, &gen);
+        if (gen) {
+            in.color_gen[t] = static_cast<std::uint32_t>(gen);
+            if (extent) in.color_extent[t] = extent;
+            g_rt_by_gen.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_rt_no_gen.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (const std::uint64_t dsv = rd64(ctx + kDsv)) {
+        std::uint64_t gen = 0;
+        std::uint32_t extent = 0;
+        gx_yebis_view(dsv, nullptr, &extent, &gen);
+        if (gen) {
+            in.depth_gen = static_cast<std::uint32_t>(gen);
+            if (extent) in.depth_extent = extent;
+        }
+    }
+    return kBuilt;
+}
+
+void report() {
+    std::uint64_t total = 0;
+    for (int w = 0; w < kWhys; ++w) total += g_why[w].load();
+    if (!total) return;
+    std::string why;
+    for (int w = 1; w < kWhys; ++w)
+        if (const std::uint64_t n = g_why[w].load()) appendf(why, " %s %llu;", kWhyName[w], static_cast<ull>(n));
+    host_log("yebis: by identity (stage 7, BBHOST_YEBIS_OBJECTS=%d): %llu of %llu draws built as GX records (%llu drawn from them); "
+             "today's path for the rest:%s",
+             mw_native::yebis_objects(), static_cast<ull>(g_why[kBuilt].load()), static_cast<ull>(total), static_cast<ull>(g_taken.load()),
+             why.empty() ? " none" : why.c_str());
+    host_log("yebis:   texture bindings by a view's id %llu, by their T#'s words %llu (a view's T# not its record's %llu); constant buffers "
+             "as known memory %llu, not %llu; vertex records known %llu, not %llu; targets by generation %llu, without one %llu; context "
+             "blocks %llu",
+             static_cast<ull>(g_tex_by_id.load()), static_cast<ull>(g_tex_by_words.load()), static_cast<ull>(g_tex_differs.load()),
+             static_cast<ull>(g_buf_known.load()), static_cast<ull>(g_buf_unknown.load()), static_cast<ull>(g_vtx_known.load()),
+             static_cast<ull>(g_vtx_unknown.load()), static_cast<ull>(g_rt_by_gen.load()), static_cast<ull>(g_rt_no_gen.load()),
+             static_cast<ull>(g_ctx_blocks.load()));
+    if (mw_native::yebis_objects() == 2) {
+        const std::string cmp = host_gpu_mw_compare_report();
+        host_log("yebis:   compared (BBHOST_YEBIS_OBJECTS=2): %s", cmp.empty() ? "nothing yet" : cmp.c_str());
+    }
+}
+}  // namespace yebis_obj
+
+// Stores a built YEBIS draw in the token slot at `id` (state 2, never fed to
+// the pool), for the command processor's take (hle_gx_yebis_take). False when
+// the slot is busy: the caller keeps today's path for the draw.
+bool yebis_store(std::uint64_t id, const GpuDrawInputs& in, const GxDrawObjects& o, GxRecordsPtr records) {
+    NativeSlot& slot = native_slot(id);
+    int free_state = 0;
+    if (!slot.state.compare_exchange_strong(free_state, 1, std::memory_order_acquire)) return false;
+    slot.id = id;
+    slot.fed = false;
+    slot.draw.in = in;
+    slot.draw.objects = o;
+    slot.draw.records = std::move(records);
+    slot.draw.records_bytes = 0;
+    slot.draw.packed.reset();
+    slot.state.store(2, std::memory_order_release);
+    g_native_slot_pending.add();
+    return true;
+}
+
 // What one of GX's clear passes costs, before deciding whether the family is
 // worth migrating: it draws a full-screen triangle a slice with a full state
 // save and restore, and the ring accounting puts the clear and copy passes at
@@ -4045,6 +4400,8 @@ std::uint64_t native_yebis(const std::uint64_t* f) {
     if (g_native_yebis == 5) {
         // The method's own work, minus its packets, then the token in their place.
         if (!state) return 0;
+        // Stage 7: the internal global table this draw writes, before the builders clear its flag.
+        if (mw_native::yebis_objects()) yebis_obj::note_global(state);
         const std::uint64_t t0 = ns_now();
         GpuDrawInputs flip{};
         const bool ok_a = build_yebis_inputs(state, flip, static_cast<std::uint32_t>(f[2]), static_cast<std::uint32_t>(f[1]), false);
@@ -4072,12 +4429,33 @@ std::uint64_t native_yebis(const std::uint64_t* f) {
         } else if (g_yebis_full) {
             g_yebis_state_missing.fetch_add(1, std::memory_order_relaxed);
         }
+        // Stage 7 (BBHOST_YEBIS_OBJECTS=1): the draw as GX's records from
+        // YEBIS's own objects, in the token's slot; the command processor
+        // draws it through GX's records path (hle_gx_yebis_take). A draw it
+        // cannot express stays on today's path, counted by why. =2: today's
+        // inputs are kept for it too, and the command processor draws and
+        // compares both.
+        const int objects = mw_native::yebis_objects();
+        GxDrawObjects ob{};
+        GxRecordsPtr ob_records;
+        yebis_obj::Why ob_why = yebis_obj::kWhys;
+        GpuDrawInputs ob_in;  // (today's inputs stay as they are for the draws that keep its path)
+        if (objects) {
+            ob_why = yebis_obj::kIncomplete;
+            if (built_here && record.state_built && flip.complete) {
+                ob_in = flip;
+                ob_records = new_records();
+                ob_why = yebis_obj::build(ctx, state, index_count, index_va, record.index_type, ob_in, ob, *ob_records);
+            }
+        }
         const std::uint64_t fid = write_native_token(cb - 0x10, kGxYebisMagic);
         if (!fid) {
             g_yebis_unwritten.fetch_add(1, std::memory_order_relaxed);
             return 0;
         }
-        {
+        if (ob_why == yebis_obj::kBuilt && !yebis_store(fid, ob_in, ob, std::move(ob_records))) ob_why = yebis_obj::kSlotBusy;
+        if (ob_why != yebis_obj::kWhys) yebis_obj::g_why[ob_why].fetch_add(1, std::memory_order_relaxed);
+        if (ob_why != yebis_obj::kBuilt || objects == 2) {
             std::lock_guard<std::mutex> lk(g_yebis_mu);
             if (g_yebis_draws.size() > 65536) {
                 g_yebis_draws.clear();
@@ -4220,6 +4598,7 @@ struct ScaleformDraw {
     std::uint32_t hal_flags = 0, vp_flags = 0;
     std::int32_t rect[4] = {};
     bool shadow = false;  // the method's packet follows: compare, do not draw
+    std::int8_t uniform_slot[2] = {-1, -1};  // S7.4: the record slot of each stage's uniform block (-1: none)
 };
 // The wrapper's context state on a command buffer this thread writes, as its
 // setters were called.
@@ -4628,20 +5007,248 @@ std::atomic<std::uint64_t> g_sf_calls[3] = {}, g_sf_tokens{0}, g_sf_unwritten{0}
     g_sf_placed_failed{0}, g_sf_direct_layouts{0}, g_sf_no_viewport{0};
 std::set<std::uint64_t> g_sf_layouts_seen;  // under g_sf_mu
 
+// Stage 7's S7.4 (host/mw_native.h, BBHOST_SF_OBJECTS): a Scaleform HAL draw as
+// GX's records, built at the call on the render thread from what
+// build_scaleform_draw read - its shaders' input-usage tables in GX's dialect
+// (Gnm shader objects as YEBIS's: S7.1's conversion), each slot's words from
+// the layout's place in the builder's stage array or the SGPRs the wrapper
+// wrote, the shader's own uniform block (Gnm's constant-buffer slot 15, kept
+// in record slot 13: GX's records hold 14) placed in GX's tables ring when the
+// command processor takes it, the vertex buffers by their words through the
+// buffer shadow's mirror of Scaleform's mesh cache as before (or, with
+// BBHOST_SF_KNOWN_VERTEX=1, as memory whose bytes are known: written on the CPU
+// before the draw, reused after its fence). Nothing of Scaleform's is touched:
+// no hook beyond the HAL draw's own, nothing on another thread.
+namespace sf_obj {
+enum Why : int { kBuilt, kNoPair, kVsTable, kPsTable, kRw, kCbTable, kCbSlot, kUniform, kCbOther, kSlotBusy, kWhys };
+const char* const kWhyName[kWhys] = {"built", "no shader pair", "the VS's table refused", "the PS's table refused",
+                                     "a read-write resource", "a constant-buffer table holding slot 15",
+                                     "a constant-buffer slot 13 or 14 in use", "the uniform block not taken",
+                                     "a constant buffer other than the uniform block", "its token's slot busy"};
+std::atomic<std::uint64_t> g_why[kWhys] = {}, g_taken{0}, g_placed{0}, g_place_failed{0}, g_unmatched{0};
+std::atomic<std::uint64_t> g_tex_by_id{0}, g_tex_by_words{0}, g_rt_by_gen{0}, g_rt_no_gen{0}, g_ds_by_gen{0}, g_ds_no_gen{0};
+constexpr int kUniformSlot = 13;  // Gnm's slot 15 (a shader's embedded block) in GX's 14-slot records
+
+Why stage(ScaleformDraw& d, int k, std::uint64_t obj, std::uint64_t layout, GxStageRecords& s, GxDrawObjects& o) {
+    const yebis_obj::Xlat& x = yebis_obj::xlat(obj, obj + (k ? 0x3c : 0x28), (rd32(obj) >> 24) & 0xff);
+    if (!x.ok) return k ? kPsTable : kVsTable;
+    if (x.c.tables & gnm_usage::kTableRw) return kRw;
+    gnm_usage::Converted c = x.c;
+    for (std::uint32_t i = 0; i < c.ndesc; ++i) {
+        const std::uint32_t type = c.desc[i] & 0xff, slot = (c.desc[i] >> 16) & 0xff;
+        if (type == 0x2 || type == 0x3 || type == 0xf || type == 0x10) return kRw;
+        if ((type == 0x5 || type == 0x12) && slot == 15)  // the embedded block: record slot 13
+            c.desc[i] = (c.desc[i] & 0xff00ffffu) | static_cast<std::uint32_t>(kUniformSlot) << 16;
+    }
+    if ((c.tables & gnm_usage::kTableConstBuffer) && ((c.mask[2] >> (16 + 15)) & 1)) return kCbTable;
+    if ((c.mask[2] >> (16 + 15)) & 1) c.mask[2] = (c.mask[2] & ~(1ull << (16 + 15))) | 1ull << (16 + kUniformSlot);
+    const auto u16 = [&](int off) { return rd32(layout + static_cast<std::uint64_t>(off)) & 0xffff; };
+    const std::vector<std::uint32_t>& table = d.stage[k].table;
+    const std::uint32_t* user = k ? d.in.ps_user : d.in.vs_user;
+    // A slot's words: the layout's dword in the stage array, or (bit 15) its SGPRs.
+    const auto words = [&](std::uint32_t e, std::uint32_t n) -> const std::uint32_t* {
+        if (e == 0xffff) return nullptr;
+        const std::uint32_t at = e & 0x3fff;
+        if (e & 0x8000) return at + n <= 16 ? user + at : nullptr;
+        return at + n <= table.size() ? table.data() + at : nullptr;
+    };
+    s.ndesc = c.ndesc;
+    std::memcpy(s.desc, c.desc, 4ull * c.ndesc);
+    s.desc_fp = gnm_usage::fingerprint(c);
+    s.mask[0] = c.mask[0];
+    s.mask[1] = c.mask[1];
+    s.mask[2] = c.mask[2];
+    s.cb_hashed = s.cb_proofed = 0;
+    s.obj_tex_set = 0;
+    s.obj_smp_set = s.obj_cb_set = s.obj_smp_default = 0;
+    s.has_ctx_block = false;
+    s.compute = false;
+    s.cs_smp_set = 0;
+    for (int t = 0; t < 32; ++t) {
+        if (const std::uint32_t* w = words(u16(0x22 + 2 * t), 8)) {
+            std::memcpy(s.obj_tex + 32 * t, w, 32);
+            s.obj_tex_set |= 1ull << t;
+            // A plane Scaleform made (Texture::Initialize) by its view's id while the T# is the one it was made with;
+            // a T# over a live GX texture (the game's own) by the id its first binding made; others by their words.
+            const std::uint64_t base = (static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xff) << 32)) << 8;
+            s.obj_tex_id[t] = gx_scaleform_view_id(base, w);
+            (s.obj_tex_id[t] ? g_tex_by_id : g_tex_by_words).fetch_add(1, std::memory_order_relaxed);
+            s.mask[0] |= 1ull << t;
+        }
+    }
+    for (int t = 0; t < 16; ++t) {
+        if (const std::uint32_t* w = words(u16(0x62 + 2 * t), 4)) {
+            std::memcpy(s.obj_smp + 32 * t, w, 16);
+            std::memset(s.obj_smp + 32 * t + 16, 0, 16);
+            s.obj_smp_set |= 1u << t;
+            s.mask[2] |= 1ull << t;
+        }
+    }
+    const SfStage& st = d.stage[k];
+    for (int t = 0; t < 15; ++t) {
+        const std::uint32_t e = u16(0x82 + 2 * t);
+        const std::uint32_t* w = words(e, 4);
+        if (!w) continue;
+        if (t >= kUniformSlot) return kCbSlot;
+        std::memcpy(s.obj_cb + 16 * t, w, 16);
+        s.obj_cb_set |= 1u << t;
+        s.cb_home[t] = 0;
+        s.mask[2] |= 1ull << (16 + t);
+        // The uniform block (the census: Scaleform's constant buffers are its shaders' uniform blocks, routed to
+        // SGPRs): its bytes as they were at the call, placed in GX's ring by the CP (hle_gx_scaleform_take).
+        if (!st.uniforms.empty() && st.uniform_ud >= 0 && static_cast<std::uint32_t>(st.uniform_ud) == (e & 0x3fff) &&
+            st.uniform_direct == ((e & 0x8000) != 0))
+            d.uniform_slot[k] = static_cast<std::int8_t>(t);
+        else
+            return kCbOther;  // (a constant buffer that is not the uniform block: none in the census)
+    }
+    if ((s.mask[2] >> (16 + kUniformSlot)) & 1) {
+        // The uniform block's V# as sf_user_data set it; its base is pointed at GX's ring when the CP takes the draw.
+        const SfStage& st = d.stage[k];
+        if (st.uniforms.empty() || st.uniform_ud < 0) return kUniform;
+        const std::uint32_t* w = st.uniform_direct ? (st.uniform_ud + 4 <= 16 ? user + st.uniform_ud : nullptr)
+                                                   : (static_cast<std::size_t>(st.uniform_ud) + 4 <= table.size() ? table.data() + st.uniform_ud : nullptr);
+        if (!w) return kUniform;
+        std::memcpy(s.obj_cb + 16 * kUniformSlot, w, 16);
+        s.obj_cb_set |= 1u << kUniformSlot;
+        s.cb_home[kUniformSlot] = 0;  // (GX's ring holds it: known at the draw)
+        d.uniform_slot[k] = kUniformSlot;
+    }
+    if (k == 0) {
+        o.vtx_ud = x.c.vtx_ud < 15 ? x.c.vtx_ud : 0xff;
+        o.vtx_valid = 0;
+        for (int e = 0; o.vtx_ud != 0xff && e < 16; ++e) {
+            const std::uint32_t* w = words(u16(0xaa + 2 * e), 4);
+            if (!w || !(w[0] | w[1] | w[2] | w[3])) continue;
+            std::memcpy(o.vtx_rec[e], w, 16);
+            o.vtx_valid |= static_cast<std::uint16_t>(1u << e);
+            o.vtx_obj[e] = 0;
+            o.vtx_handle[e] = mw_native::sf_known_vertex() ? mw_native::kKnownHandle : 0;  // (0: the mirror's way)
+        }
+    }
+    return kBuilt;
+}
+
+// `rin`: the inputs the records' draw takes - today's, with its targets named by their resources' generations.
+Why build(ScaleformDraw& d, GxDrawObjects& o, GxDrawRecords& rec, GpuDrawInputs& rin) {
+    const std::uint64_t si = d.hal + 0x2b828;
+    const std::uint64_t vs_pair = rd64(si + 0x1158), ps_pair = rd64(si + 0x1168);
+    const std::uint64_t vs = vs_pair ? rd64(vs_pair + 8) : 0, ps = ps_pair ? rd64(ps_pair + 8) : 0;
+    if (!vs || !ps) return kNoPair;
+    o = d.obj;
+    o.middleware = 1;
+    o.shader[0] = vs;
+    o.shader[4] = ps;
+    Why why = stage(d, 0, vs, vs_pair + 0x2a, rec.stage[kGxRecordSet0], o);
+    if (why == kBuilt) why = stage(d, 1, ps, ps_pair + 0x2a, rec.stage[kGxRecordPixel], o);
+    if (why != kBuilt) return why;
+    // The HAL's colour target and its depth-stencil by their GX textures' generations (as a GX draw's), their extents
+    // the textures' own: the registry's answer at the call, not the register words' base looked up at the draw.
+    rin = d.in;
+    GxTextureExtent te;
+    const std::uint64_t cbase = static_cast<std::uint64_t>(d.in.color[0][0]) << 8;
+    if (cbase && gx_scaleform_target_extent(cbase, &te) && te.gen) {
+        rin.color_gen[0] = static_cast<std::uint32_t>(te.gen);
+        if (te.width && te.height) rin.color_extent[0] = (te.width << 16) | te.height;
+        g_rt_by_gen.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_rt_no_gen.fetch_add(1, std::memory_order_relaxed);
+    }
+    const std::uint64_t zbase = static_cast<std::uint64_t>(d.in.z_read_base) << 8;
+    if (zbase && gx_scaleform_target_extent(zbase, &te) && te.gen) {
+        rin.depth_gen = static_cast<std::uint32_t>(te.gen);
+        if (te.width && te.height) rin.depth_extent = (te.width << 16) | te.height;
+        g_ds_by_gen.fetch_add(1, std::memory_order_relaxed);
+    } else if (zbase) {
+        g_ds_no_gen.fetch_add(1, std::memory_order_relaxed);
+    }
+    return kBuilt;
+}
+
+// Each token slot's uniform blocks (2c), in an array beside the slots (the same index): a stage's block of up to
+// 256 B inline, a larger one (2% of them in the census, up to 4 KiB) in a vector. Written before the slot reads
+// ready (store), read by the command processor that took the slot (hle_gx_scaleform_take): the slot's own protocol
+// orders them, so neither side takes a lock and no draw is kept in g_sf_draws' map for its uniforms.
+constexpr std::size_t kUniformInline = 64;  // dwords
+struct UniformSlot {
+    std::uint16_t dwords[2] = {0, 0};  // each stage's block, in dwords (0: none)
+    std::int8_t rec_slot[2] = {-1, -1};  // its constant-buffer slot in the stage's records
+    std::uint32_t inl[2][kUniformInline];
+    std::vector<std::uint32_t> big[2];
+    const std::uint32_t* data(int k) const { return dwords[k] <= kUniformInline ? inl[k] : big[k].data(); }
+};
+UniformSlot& uniform_slot(std::uint64_t id) {
+    static UniformSlot* const slots = new UniformSlot[kNativeSlots];
+    return slots[id & (kNativeSlots - 1)];
+}
+
+// `d`'s uniform blocks go with the slot: copied, or taken from `d` when `take_uniforms` (no map entry needs them).
+bool store(std::uint64_t id, const GpuDrawInputs& in, const GxDrawObjects& o, GxRecordsPtr records, ScaleformDraw& d, bool take_uniforms) {
+    NativeSlot& slot = native_slot(id);
+    int free_state = 0;
+    if (!slot.state.compare_exchange_strong(free_state, 1, std::memory_order_acquire)) return false;
+    slot.id = id;
+    slot.fed = false;
+    slot.draw.in = in;
+    slot.draw.objects = o;
+    slot.draw.records = std::move(records);
+    slot.draw.records_bytes = 0;
+    slot.draw.packed.reset();
+    UniformSlot& u = uniform_slot(id);
+    for (int k = 0; k < 2; ++k) {
+        std::vector<std::uint32_t>& b = d.stage[k].uniforms;
+        u.rec_slot[k] = d.uniform_slot[k];
+        u.dwords[k] = d.uniform_slot[k] >= 0 ? static_cast<std::uint16_t>(b.size()) : 0;
+        if (u.dwords[k] <= kUniformInline) {
+            if (u.dwords[k]) std::memcpy(u.inl[k], b.data(), 4ull * u.dwords[k]);
+        } else if (take_uniforms) {
+            u.big[k].swap(b);
+        } else {
+            u.big[k].assign(b.begin(), b.end());
+        }
+    }
+    slot.state.store(2, std::memory_order_release);
+    g_native_slot_pending.add();
+    return true;
+}
+// A stored slot whose token was never written (write_native_token failed): nothing will take it.
+void unstore(std::uint64_t id) {
+    NativeSlot& slot = native_slot(id);
+    if (slot.state.load(std::memory_order_acquire) != 2 || slot.id != id) return;
+    slot.draw.records.reset();
+    slot.draw.packed.reset();
+    slot.state.store(0, std::memory_order_release);
+    g_native_slot_pending.add(~0ull);
+}
+}  // namespace sf_obj
+
 // A Scaleform or wrapper draw: its record goes in the map, then its token in
 // the command buffer - so the command processor finds the record whenever it
 // walks the token - without g_sf_mu held over the write (write_native_token).
-bool sf_record_then_token(std::uint64_t ctx, ScaleformDraw&& d) {
+// S7.4: a draw whose records went into its token's slot (with its uniform
+// blocks) needs no map entry at BBHOST_SF_OBJECTS=1; =2 keeps it for today's draw.
+bool sf_record_then_token(std::uint64_t ctx, ScaleformDraw&& d, GxRecordsPtr records = {}, const GxDrawObjects* objects = nullptr,
+                          const GpuDrawInputs* records_in = nullptr) {
     const std::uint64_t id = next_native_id();
-    {
+    bool stored = false;
+    const bool map_too = mw_native::sf_objects() != 1;
+    if (records && objects) {  // S7.4: its records in the token's slot (the CP takes them: hle_gx_scaleform_take)
+        stored = sf_obj::store(id, records_in ? *records_in : d.in, *objects, std::move(records), d, !map_too);
+        sf_obj::g_why[stored ? sf_obj::kBuilt : sf_obj::kSlotBusy].fetch_add(1, std::memory_order_relaxed);
+    }
+    const bool mapped = !stored || map_too;
+    if (mapped) {
         std::lock_guard<std::mutex> lk(g_sf_mu);
         if (g_sf_draws.size() > 16384) g_sf_draws.clear();
         g_sf_draws[id] = std::move(d);
     }
     if (write_native_token(ctx, kGxScaleformMagic, id)) return true;
     g_sf_unwritten.fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lk(g_sf_mu);
-    g_sf_draws.erase(id);
+    if (stored) sf_obj::unstore(id);
+    if (mapped) {
+        std::lock_guard<std::mutex> lk(g_sf_mu);
+        g_sf_draws.erase(id);
+    }
     return false;
 }
 
@@ -4993,6 +5600,135 @@ bool build_scaleform_draw(Kind kind, const std::uint64_t* f, ScaleformDraw& d, S
     return true;
 }
 
+// Stage 7's S7.4 step 0 (BBHOST_SF_CENSUS=1, counters only): what Scaleform's
+// HAL draws would carry as GX's records - their shaders' input-usage tables in
+// GX's dialect (Gnm shader objects as YEBIS's: VS table +0x28, PS +0x3c), the
+// layout's slots and what their words name, the uniform block's size, the
+// geometry's bytes. Taken on the render thread inside the HAL-draw hook from
+// what build_scaleform_draw already read (no hook of its own, nothing of
+// Scaleform's touched).
+namespace sf_census {
+const bool g_on = [] {
+    const char* e = std::getenv("BBHOST_SF_CENSUS");
+    return e && e[0] == '1';
+}();
+enum Conv : int { kConvOk, kConvVsRefused, kConvPsRefused, kConvRw, kConvTableSlot, kConvTexSlot, kConvCbSlot, kConvs };
+const char* const kConvName[kConvs] = {"both converted", "the VS's table refused", "the PS's table refused", "a read-write resource",
+                                       "a table at a slot past 0", "a texture slot past 63", "a constant-buffer slot past 13"};
+std::atomic<std::uint64_t> g_draws{0}, g_conv[kConvs] = {}, g_types[32] = {};
+std::atomic<std::uint64_t> g_tex{0}, g_tex_direct{0}, g_tex_known{0}, g_tex_unknown{0}, g_smp{0}, g_cb_other{0}, g_uniform[5] = {};
+std::atomic<std::uint64_t> g_vb{0}, g_vb_known{0}, g_vb_bytes[5] = {}, g_ib{0}, g_ib_known{0}, g_ib_bytes[5] = {};
+std::mutex g_mu;
+std::set<std::pair<std::uint64_t, std::uint64_t>> g_pairs;  // under g_mu
+int bucket(std::uint64_t bytes) { return bytes <= 256 ? 0 : bytes <= 4096 ? 1 : bytes <= 65536 ? 2 : bytes <= (1u << 20) ? 3 : 4; }
+const char* const kBucket[5] = {"<=256 B", "<=4 KiB", "<=64 KiB", "<=1 MiB", "more"};
+
+Conv check(const yebis_obj::Xlat& x) {
+    if (x.c.tables & gnm_usage::kTableRw) return kConvRw;
+    for (std::uint32_t i = 0; i < x.c.ndesc; ++i) {
+        const std::uint32_t type = x.c.desc[i] & 0xff, slot = (x.c.desc[i] >> 16) & 0xff;
+        g_types[type & 31].fetch_add(1, std::memory_order_relaxed);
+        if (type == 0x2 || type == 0x3 || type == 0xf || type == 0x10) return kConvRw;
+        if (((type >= 0x8 && type <= 0xc) || (type >= 0x15 && type <= 0x19)) && slot) return kConvTableSlot;
+    }
+    return kConvOk;
+}
+
+void note(const ScaleformDraw& d) {
+    if (!g_on) return;
+    g_draws.fetch_add(1, std::memory_order_relaxed);
+    const std::uint64_t si = d.hal + 0x2b828;
+    const std::uint64_t vs_pair = rd64(si + 0x1158), ps_pair = rd64(si + 0x1168);
+    const std::uint64_t vs = vs_pair ? rd64(vs_pair + 8) : 0, ps = ps_pair ? rd64(ps_pair + 8) : 0;
+    if (!vs || !ps) return;
+    const yebis_obj::Xlat& xv = yebis_obj::xlat(vs, vs + 0x28, (rd32(vs) >> 24) & 0xff);
+    const bool vs_ok = xv.ok;
+    const std::uint64_t vs_fp = xv.fp;
+    Conv c = vs_ok ? check(xv) : kConvVsRefused;
+    const yebis_obj::Xlat& xp = yebis_obj::xlat(ps, ps + 0x3c, (rd32(ps) >> 24) & 0xff);
+    if (c == kConvOk) c = xp.ok ? check(xp) : kConvPsRefused;
+    g_conv[c].fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g_pairs.size() < 4096) g_pairs.insert({vs_fp, xp.fp});
+    }
+    // The layout's slots (Gnmx's InputResourceOffsets at the pair + 0x2a): the PS's textures (+0x22, 32 slots of 8
+    // dwords), samplers (+0x62), constant buffers (+0x82; +0xa0 is the shader's own block); the VS's vertex buffers
+    // (+0xaa).
+    const std::uint64_t pl = ps_pair + 0x2a, vl = vs_pair + 0x2a;
+    const auto u16 = [](std::uint64_t layout, int k) { return rd32(layout + static_cast<std::uint64_t>(k)) & 0xffff; };
+    const std::vector<std::uint32_t>& pt = d.stage[1].table;
+    for (int i = 0; i < 32; ++i) {
+        const std::uint32_t e = u16(pl, 0x22 + 2 * i);
+        if (e == 0xffff) continue;
+        g_tex.fetch_add(1, std::memory_order_relaxed);
+        if (e & 0x8000) {
+            g_tex_direct.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        if (e + 8 > pt.size()) continue;
+        const std::uint64_t base = (static_cast<std::uint64_t>(pt[e]) | (static_cast<std::uint64_t>(pt[e + 1] & 0xff) << 32)) << 8;
+        GxResourceInfo info;
+        (base && gx_resource_at(base, 1, &info) ? g_tex_known : g_tex_unknown).fetch_add(1, std::memory_order_relaxed);
+    }
+    for (int i = 0; i < 16; ++i)
+        if (u16(pl, 0x62 + 2 * i) != 0xffff) g_smp.fetch_add(1, std::memory_order_relaxed);
+    for (int st = 0; st < 2; ++st) {
+        const std::uint64_t l = st ? pl : vl;
+        for (int i = 0; i < 15; ++i)
+            if (u16(l, 0x82 + 2 * i) != 0xffff) g_cb_other.fetch_add(1, std::memory_order_relaxed);
+        const std::size_t ub = d.stage[st].uniforms.size() * 4;
+        g_uniform[ub == 0 ? 0 : ub <= 256 ? 1 : ub <= 1024 ? 2 : ub <= 4096 ? 3 : 4].fetch_add(1, std::memory_order_relaxed);
+    }
+    const std::vector<std::uint32_t>& vt = d.stage[0].table;
+    for (int i = 0; i < 16; ++i) {
+        const std::uint32_t e = u16(vl, 0xaa + 2 * i);
+        if (e == 0xffff || (e & 0x8000) || e + 4 > vt.size()) continue;
+        const std::uint32_t* v = vt.data() + e;
+        const std::uint64_t base = static_cast<std::uint64_t>(v[0]) | (static_cast<std::uint64_t>(v[1] & 0xfff) << 32);
+        const std::uint32_t stride = (v[1] >> 16) & 0x3fff;
+        const std::uint64_t bytes = stride ? static_cast<std::uint64_t>(v[2]) * stride : v[2];
+        g_vb.fetch_add(1, std::memory_order_relaxed);
+        g_vb_bytes[bucket(bytes)].fetch_add(1, std::memory_order_relaxed);
+        GxResourceInfo info;
+        if (base && gx_resource_at(base, 1, &info)) g_vb_known.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (d.obj.indexed && d.obj.index_va) {
+        g_ib.fetch_add(1, std::memory_order_relaxed);
+        g_ib_bytes[bucket(static_cast<std::uint64_t>(d.obj.count) * 2)].fetch_add(1, std::memory_order_relaxed);
+        GxResourceInfo info;
+        if (gx_resource_at(d.obj.index_va, 1, &info)) g_ib_known.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void report() {
+    if (!g_on || !g_draws.load()) return;
+    std::string conv, types, ub, vb, ib;
+    for (int k = 0; k < kConvs; ++k)
+        if (const std::uint64_t n = g_conv[k].load()) appendf(conv, " %s %llu;", kConvName[k], static_cast<ull>(n));
+    for (int t = 0; t < 32; ++t)
+        if (const std::uint64_t n = g_types[t].load()) appendf(types, " 0x%x %llu;", t, static_cast<ull>(n));
+    const char* const ubn[5] = {"none", "<=256 B", "<=1 KiB", "<=4 KiB", "more"};
+    for (int k = 0; k < 5; ++k) appendf(ub, " %s %llu;", ubn[k], static_cast<ull>(g_uniform[k].load()));
+    for (int k = 0; k < 5; ++k) appendf(vb, " %s %llu;", kBucket[k], static_cast<ull>(g_vb_bytes[k].load()));
+    for (int k = 0; k < 5; ++k) appendf(ib, " %s %llu;", kBucket[k], static_cast<ull>(g_ib_bytes[k].load()));
+    std::size_t pairs;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        pairs = g_pairs.size();
+    }
+    host_log("gx-scaleform census (S7.4 step 0): %llu draws, %zu shader pairs; tables:%s descriptor types:%s", static_cast<ull>(g_draws.load()), pairs,
+             conv.c_str(), types.c_str());
+    host_log("gx-scaleform census: textures %llu (in SGPRs %llu; named by the registry %llu, not %llu), samplers %llu, other constant buffers %llu; "
+             "uniform blocks a stage:%s vertex buffers %llu (a GX resource's %llu; bytes:%s) indices %llu (a GX resource's %llu; bytes:%s)",
+             static_cast<ull>(g_tex.load()), static_cast<ull>(g_tex_direct.load()), static_cast<ull>(g_tex_known.load()),
+             static_cast<ull>(g_tex_unknown.load()), static_cast<ull>(g_smp.load()), static_cast<ull>(g_cb_other.load()), ub.c_str(),
+             static_cast<ull>(g_vb.load()), static_cast<ull>(g_vb_known.load()), vb.c_str(), static_cast<ull>(g_ib.load()),
+             static_cast<ull>(g_ib_known.load()), ib.c_str());
+}
+}  // namespace sf_census
+
+
 // f: rdi HAL, esi count, (instanced: ecx instances), r8 index offset.
 std::uint64_t native_scaleform_draw(Kind kind, const std::uint64_t* f) {
     if (!g_native_scaleform || g_backend != 1) return 0;
@@ -5004,6 +5740,7 @@ std::uint64_t native_scaleform_draw(Kind kind, const std::uint64_t* f) {
         g_sf_refused[why].fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
+    sf_census::note(d);
     if (d.stage[0].direct || d.stage[1].direct) {
         if (g_sf_direct_layouts.fetch_add(1, std::memory_order_relaxed) < 2) {
             host_log("gx-scaleform: layout routes slots to SGPRs directly (VS slots %08x, PS slots %08x); taken from the wrapper's writes",
@@ -5017,7 +5754,20 @@ std::uint64_t native_scaleform_draw(Kind kind, const std::uint64_t* f) {
     // wait for the command processor, which takes the lock to look the id up
     // (a Steam Deck run froze that way at a load, the backlog full).
     d.shadow = g_native_scaleform != 2;
-    if (!sf_record_then_token(ctx, std::move(d))) return 0;
+    // S7.4 (BBHOST_SF_OBJECTS): the draw as GX's records too, in its token's slot.
+    GxRecordsPtr records;
+    GxDrawObjects ob{};
+    GpuDrawInputs rin;
+    if (mw_native::sf_objects() && !d.shadow) {
+        records = new_records();
+        const sf_obj::Why why = sf_obj::build(d, ob, *records, rin);
+        if (why != sf_obj::kBuilt) {
+            sf_obj::g_why[why].fetch_add(1, std::memory_order_relaxed);
+            records.reset();
+        }
+    }
+    const GxDrawObjects* const obp = records ? &ob : nullptr;
+    if (!sf_record_then_token(ctx, std::move(d), std::move(records), obp, &rin)) return 0;
     g_sf_tokens.fetch_add(1, std::memory_order_relaxed);
     return g_native_scaleform == 2 ? 1 : 0;
 }
@@ -7131,6 +7881,31 @@ const GpuDrawInputs* hle_gx_yebis_token_draw(std::uint64_t id, GxYebisDraw* out)
     return &t_yebis_built;
 }
 
+// Stage 7 (BBHOST_YEBIS_OBJECTS=1): the command processor at a YEBIS token
+// whose draw its call stored as GX records (yebis_store): the slot taken as a
+// GX-native draw's is (its records unpacked: YEBIS's never are packed), its
+// objects the trace's for native_draw, released with hle_gx_native_release.
+// Its user data are kept: the prep's two values and the fetch shader's slot,
+// which no descriptor names; the named ones are built from the records. Null:
+// the draw took today's path (or a GX draw's slot is at that index).
+const GpuDrawInputs* hle_gx_yebis_take(std::uint64_t id) {
+    NativeSlot& slot = native_slot(id);
+    int expect = slot.state.load(std::memory_order_acquire);
+    if (expect != 2 || slot.id != id || slot.fed) return nullptr;
+    if (!slot.state.compare_exchange_strong(expect, 4, std::memory_order_acquire, std::memory_order_relaxed)) return nullptr;
+    if (slot.id != id) {
+        slot.state.store(2, std::memory_order_release);
+        return nullptr;
+    }
+    NativeDraw& draw = slot.draw;
+    draw.objects.records = draw.records.get();
+    t_native_slot = &slot;
+    t_native_objects = &draw.objects;
+    yebis_obj::g_taken.fetch_add(1, std::memory_order_relaxed);
+    g_yebis_walked.fetch_add(1, std::memory_order_relaxed);
+    return &draw.in;
+}
+
 bool hle_gx_yebis_token(std::uint64_t id, GxYebisDraw* out) {
     g_yebis_walked.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(g_yebis_mu);
@@ -7455,6 +8230,59 @@ struct SfLast {
 };
 thread_local SfLast t_sf_last;
 
+// S7.4: the command processor takes a Scaleform draw's records from its token's
+// slot. Its uniform blocks - kept at the call beside the slot (sf_obj::
+// UniformSlot) - go into GX's tables ring here, as sf_place_tables puts them,
+// and the records' slot-13 V#s point there (memory GX's ring holds: known at
+// the draw). With BBHOST_SF_OBJECTS=2 today's record is in the map too, for the
+// compare's draw (hle_gx_scaleform_token takes it).
+void hle_gx_scaleform_prefetch(std::uint64_t id) {
+    const sf_obj::UniformSlot& u = sf_obj::uniform_slot(id);
+    const auto* lines = reinterpret_cast<const char*>(&u);
+    for (std::size_t off = 0; off < sizeof(sf_obj::UniformSlot); off += 64) __builtin_prefetch(lines + off);
+}
+
+const GpuDrawInputs* hle_gx_scaleform_take(std::uint64_t id) {
+    NativeSlot& slot = native_slot(id);
+    int expect = slot.state.load(std::memory_order_acquire);
+    if (expect != 2 || slot.id != id || slot.fed) return nullptr;
+    if (!slot.state.compare_exchange_strong(expect, 4, std::memory_order_acquire, std::memory_order_relaxed)) return nullptr;
+    if (slot.id != id) {
+        slot.state.store(2, std::memory_order_release);
+        return nullptr;
+    }
+    NativeDraw& draw = slot.draw;
+    t_native_slot = &slot;  // (released by hle_gx_native_release, also on the way out below)
+    const sf_obj::UniformSlot& u = sf_obj::uniform_slot(id);  // (the slot's: stored before it read ready)
+    GxDrawRecords* const rec = draw.records.get();
+    if (!rec) {
+        sf_obj::g_unmatched.fetch_add(1, std::memory_order_relaxed);
+        hle_gx_native_release();
+        return nullptr;
+    }
+    for (int k = 0; k < 2; ++k) {
+        GxStageRecords& s = rec->stage[k ? kGxRecordPixel : kGxRecordSet0];
+        const int us = u.rec_slot[k];
+        if (us < 0 || !((s.obj_cb_set >> us) & 1)) continue;
+        const std::uint64_t va = u.dwords[k] ? host_gpu_ring_place(u.data(k), 4ull * u.dwords[k], 256) : 0;
+        if (!va) {
+            sf_obj::g_place_failed.fetch_add(1, std::memory_order_relaxed);
+            hle_gx_native_release();
+            return nullptr;
+        }
+        std::uint32_t v[4];
+        std::memcpy(v, s.obj_cb + 16 * us, 16);
+        v[0] = static_cast<std::uint32_t>(va);
+        v[1] = (v[1] & ~0xfffu) | (static_cast<std::uint32_t>(va >> 32) & 0xfff);
+        std::memcpy(s.obj_cb + 16 * us, v, 16);
+        sf_obj::g_placed.fetch_add(1, std::memory_order_relaxed);
+    }
+    draw.objects.records = rec;
+    t_native_objects = &draw.objects;
+    sf_obj::g_taken.fetch_add(1, std::memory_order_relaxed);
+    return &draw.in;
+}
+
 const GpuDrawInputs* hle_gx_scaleform_token(std::uint64_t id) {
     ScaleformDraw d;
     {
@@ -7686,6 +8514,23 @@ state:
 
 // At exit (main.cpp's exit_reports), not in the periodic report.
 void report_scaleform() {
+    sf_census::report();
+    if (const int objects = mw_native::sf_objects()) {
+        std::string why;
+        for (int k = 0; k < sf_obj::kWhys; ++k)
+            if (const std::uint64_t n = sf_obj::g_why[k].load()) appendf(why, " %s %llu;", sf_obj::kWhyName[k], static_cast<ull>(n));
+        host_log("gx-scaleform: by identity (S7.4, BBHOST_SF_OBJECTS=%d):%s taken by the CP %llu (uniform blocks placed %llu, not %llu; "
+                 "no record in the map %llu); textures by an id %llu (a plane's or a GX texture's), by their words %llu; "
+                 "colour targets by generation %llu, "
+                 "not %llu; depth-stencil by generation %llu, not %llu", objects, why.empty() ? " none;" : why.c_str(),
+                 static_cast<ull>(sf_obj::g_taken.load()), static_cast<ull>(sf_obj::g_placed.load()), static_cast<ull>(sf_obj::g_place_failed.load()),
+                 static_cast<ull>(sf_obj::g_unmatched.load()), static_cast<ull>(sf_obj::g_tex_by_id.load()),
+                 static_cast<ull>(sf_obj::g_tex_by_words.load()), static_cast<ull>(sf_obj::g_rt_by_gen.load()),
+                 static_cast<ull>(sf_obj::g_rt_no_gen.load()), static_cast<ull>(sf_obj::g_ds_by_gen.load()),
+                 static_cast<ull>(sf_obj::g_ds_no_gen.load()));
+        host_log("gx-scaleform:   textures %s", gx_scaleform_view_report().c_str());
+        if (objects == 2) host_log("gx-scaleform:   compared (BBHOST_SF_OBJECTS=2): %s", host_gpu_mw_compare_report().c_str());
+    }
     std::uint64_t calls = 0;
     for (const auto& c : g_sf_calls) calls += c.load();
     if (!calls && !g_sf_tokens.load()) return;
@@ -7988,6 +8833,7 @@ const GpuDrawInputs* hle_gx_native_token(std::uint64_t id, const std::uint32_t* 
                     host_log("yebis: draws run from their token %llu, left to the method %llu",
                              static_cast<ull>(g_yebis_flipped.load()), static_cast<ull>(g_yebis_flip_failed.load()));
                 }
+                yebis_obj::report();
                 if (g_native_yebis >= 2) {
                     std::string stages;
                     for (int k = 0; k < 8; ++k) {

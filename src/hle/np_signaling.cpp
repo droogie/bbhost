@@ -20,7 +20,9 @@
 //   handshake  Offer, Accept, Check, CheckAck
 //
 // activate          ActivationRequest, and Offer (resent every 500 ms; 30 s
-//                   without getting to Established: DEAD, timeout)
+//                   without getting to Established: DEAD, timeout). On a
+//                   transport already up: ESTABLISHED (and MUTUAL_ACTIVATED)
+//                   at once, again for each activation of a live connection
 // ActivationRequest the peer's game activated: its transport made (or kept),
 //                   a connection for it if the game has none (PEER_ACTIVATED
 //                   once established), answered ActivationAck. Establishes
@@ -526,7 +528,10 @@ GUEST_ABI int sig_delete_ctx(unsigned ctx) {
 // (ctxId, const SceNpId* peer, connId*), as shadPS4's ActivateSig1: one live
 // connection per context and player; a new or re-activated one sends
 // ActivationRequest and starts the handshake, unless its transport is
-// already up (then ESTABLISHED at once).
+// already up (then ESTABLISHED at once, to every activation: the game can
+// hold two objects for one player for a moment, its own connect and the one
+// the peer's hello made, and the later one waits for ESTABLISHED with no
+// timeout - the same connection, told again, and nothing sent).
 GUEST_ABI int sig_activate(unsigned ctx, const void* npid, unsigned* conn_out) {
     if (!conn_out) return kErrInvalidArg;
     const std::string peer = hle_np_npid_text(npid);
@@ -556,6 +561,9 @@ GUEST_ABI int sig_activate(unsigned ctx, const void* npid, unsigned* conn_out) {
             if (t.state != State::Established) {
                 if (t.state == State::Inactive || t.state == State::WaitOffer) t.state = State::SendingOffer;
                 c.start_handshake = true;
+            } else {
+                c.established_fired = false;
+                c.mutual_fired = false;
             }
             queue = !was_local;
         }

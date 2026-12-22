@@ -19,6 +19,7 @@ np_display_copy_frag np_display_copy.frag
 np_display_copy_2d_frag np_display_copy.frag -DNP_TABLE_2D
 np_output_vert np_output.vert
 np_output_frag np_output.frag
+np_hud_share_frag np_hud_share.frag
 "
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

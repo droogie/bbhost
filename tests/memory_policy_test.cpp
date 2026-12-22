@@ -180,6 +180,49 @@ void test_retire() {
         s.retire = "1";  // NVIDIA's under Windows, asked for
         CHECK(decide(Device::kSmallVram, win, kSmallFree, true, s).retire == import_retire::kOn);
     }
+    // When they go (BBHOST_IMPORT_RETIRE_AT): at loads on a smaller integrated GPU under Linux (the Steam Deck's kit),
+    // elsewhere at any check; the switch wins anywhere.
+    {
+        Switches deck;
+        deck.imports_cfg = "true";
+        CHECK(decide(Device::kIntegrated, false, 2048 * kMiB, false, deck).retire_at == import_retire::kLoads);
+        CHECK(decide(Device::kIntegrated, true, 2048 * kMiB, false, deck).retire_at == import_retire::kAnytime);
+        CHECK(decide(Device::kIntegrated, true, 2048 * kMiB, false, none).retire_at == import_retire::kAnytime);
+        CHECK(decide(Device::kIntegratedRoomy, false, 8192 * kMiB, false, deck).retire_at == import_retire::kAnytime);
+        CHECK(decide(Device::kIntegratedRoomy, true, 8192 * kMiB, false, none).retire_at == import_retire::kAnytime);
+        for (int host = 0; host < 2; ++host) {
+            CHECK(decide(Device::kSmallVram, host == 1, kSmallFree, false, none).retire_at == import_retire::kAnytime);
+            CHECK(decide(Device::kRoomy, host == 1, 10800 * kMiB, false, none).retire_at == import_retire::kAnytime);
+            CHECK(decide(Device::kTight, host == 1, kSmallFree, false, none).retire_at == import_retire::kAnytime);
+        }
+        deck.retire_at = "anytime";
+        CHECK(decide(Device::kIntegrated, false, 2048 * kMiB, false, deck).retire_at == import_retire::kAnytime);
+        deck.retire_at = "something";
+        CHECK(decide(Device::kIntegrated, false, 2048 * kMiB, false, deck).retire_at == import_retire::kLoads);
+        Switches small;
+        small.retire_at = "loads";
+        CHECK(decide(Device::kSmallVram, true, kSmallFree, false, small).retire_at == import_retire::kLoads);
+        // The log says it where windows are let go, and what decided it.
+        deck.retire_at = nullptr;
+        std::string w = memory_policy::describe(decide(Device::kIntegrated, false, 2048 * kMiB, false, deck), deck);
+        CHECK(has(w, "a window import a minute without a use let go, at a load (in play only over 85% of the driver's budget for them, a "
+                     "window every 4 s) - ") &&
+              !has(w, "(BBHOST_IMPORT_RETIRE_AT)"));
+        deck.retire_at = "anytime";
+        w = memory_policy::describe(decide(Device::kIntegrated, false, 2048 * kMiB, false, deck), deck);
+        CHECK(has(w, "a window import a minute without a use let go, at any check (BBHOST_IMPORT_RETIRE_AT)") && !has(w, "at a load"));
+        w = memory_policy::describe(decide(Device::kSmallVram, true, kSmallFree, false, small), small);
+        CHECK(has(w, "let go, at a load (in play only over 85% of the driver's budget for them, a window every 4 s) (BBHOST_IMPORT_RETIRE_AT)"));
+        w = memory_policy::describe(decide(Device::kIntegrated, true, 2048 * kMiB, false, none), none);
+        CHECK(!has(w, "at a load") && !has(w, "at any check"));
+        Switches kept = deck;
+        kept.retire = "0";
+        kept.retire_at = nullptr;
+        w = memory_policy::describe(decide(Device::kIntegrated, false, 2048 * kMiB, false, kept), kept);
+        CHECK(has(w, "every window import kept (BBHOST_IMPORT_RETIRE)") && !has(w, "at a load"));
+        w = memory_policy::describe(decide(Device::kIntegrated, false, 1024 * kMiB, false, none), none);
+        CHECK(!has(w, "at a load") && has(w, "BBHOST_IMPORT_RETIRE_AT change a part"));  // whole imports: nothing said
+    }
     // The log's words.
     std::string d = memory_policy::describe(decide(Device::kSmallVram, true, kSmallFree, false, none), none);
     CHECK(has(d, "a window import a minute without a use let go") && !has(d, "(BBHOST_IMPORT_RETIRE)"));

@@ -17,9 +17,10 @@
 // - The color table, the display copy and the glow's source copy are Native+'s own shaders on
 //   the game's interface (replacement_stage); the glow's addition takes the menu's Bloom as its
 //   blend constant (glow_add).
-// - The HUD: the presenter tells it from the scene against a copy of the frame taken just before
-//   the game's first Scaleform draw (note_ui_draw, publish_snapshot), and shows it at UI
-//   Brightness (host/nativeplus_present.h).
+// - The HUD: its share of each pixel's light is told against a copy of the frame taken just
+//   before the game's first Scaleform draw, in a pass beside the display copy, into an image of
+//   the display buffer's own (render.cpp, np_share_record_locked); the presenter reads it with
+//   the picture and shows that share at HUD Brightness (host/nativeplus_present.h).
 // - The settings are Lantern Native+'s, with the same keys and presets (nativeplus.ini beside
 //   the options file); the shaders read the live ones from a buffer of the host's
 //   (gpu_settings_address).
@@ -48,7 +49,9 @@ inline constexpr int kToneMapperVanillaPlus = 5;
 inline constexpr int kToneMapperPsychoVPlus = 7;
 inline constexpr float kPaperWhiteDefault = 203.0f, kPaperWhiteMin = 10.0f, kPaperWhiteMax = 500.0f;
 inline constexpr float kPeakDefault = 1000.0f, kPeakMin = 10.0f, kPeakMax = 4000.0f;
-inline constexpr float kUiNitsDefault = 203.0f, kUiNitsMin = 48.0f, kUiNitsMax = 500.0f;
+inline constexpr float kPeakSliderMin = 200.0f;  // the menu's lowest Peak Brightness
+inline constexpr float kUiNitsDefault = 203.0f, kUiNitsMin = 20.0f, kUiNitsMax = 500.0f;
+inline constexpr float kHighlightBoostMin = 1.0f, kHighlightBoostMax = 3.0f;
 inline constexpr int kPresetCount = 4;  // Off and three of the player's
 enum Output : int { OutputHdr10 = 1, OutputScRgb = 2 };
 enum Compare : int { CompareHdr = 0, CompareSdr = 1 };
@@ -62,6 +65,7 @@ struct Values {
     std::atomic<bool> hdr_peak_auto{true};       // the display's peak when it reports one
     std::atomic<float> hdr_display_peak{0.0f};   // what the display reports (DXGI), 0: nothing
     std::atomic<float> hdr_ui_nits{kUiNitsDefault};
+    std::atomic<float> hdr_highlight_boost{kHighlightBoostMin};  // Vanilla+: 1 the scene's own light, to 3
     std::atomic<int> hdr_tonemapper{kToneMapperVanillaPlus};
     std::atomic<float> hdr_exposure{1.0f};
     std::atomic<float> hdr_contrast{50.0f};
@@ -167,18 +171,36 @@ VkDeviceAddress gpu_settings_address();
 // Writes the current settings into it (the presenter, every frame: a few words).
 void gpu_settings_update();
 
-// ---- The pre-HUD snapshot (render.cpp) ----
+// ---- The HUD's share (render.cpp) ----
 
-// The renderer copies a chain target just before the frame's first Scaleform draw into it (the
-// HUD, menus, subtitles), and at the display copy hands that copy - or, in a frame without any,
-// the copy's source itself - to the display buffer it writes. The presenter takes the one of the
-// display buffer it shows: false when it has none (a frame the chain did not draw).
-struct Snapshot {
+// The renderer copies a chain target just before the frame's first Scaleform draw (the HUD,
+// menus, subtitles), and beside the display copy draws the HUD's share of each pixel's light -
+// what the frame holds beyond that copy (shaders/nativeplus/np_hud_share.frag) - into an R8 image
+// that belongs to the display buffer the copy writes: 0 everywhere for a frame with no HUD or no
+// scene (a loading screen, the title: the game's own picture at Game Brightness). The share is
+// written in the same place of the command stream as the picture, so the two a present reads are
+// always one frame's, however far the command processor has recorded ahead of the frame shown
+// and whichever of that display buffer's frames the GPU has reached. (Before, a copy was kept a
+// frame in a ring and looked up by display buffer when the frame was presented: with the game's
+// two display buffers that was the copy of the frame two later as soon as the game had recorded
+// it - above 60 fps, where a frame is shown once the GPU has run it and the game goes on at that
+// moment, nearly every present - and the HUD was then told against another frame: the lights'
+// HDR part went missing wherever the two frames differed, a highlight trailing or jumping off its
+// object as the camera moved.)
+struct HudShare {
     VkImage image = VK_NULL_HANDLE;
-    VkImageView view = VK_NULL_HANDLE;  // kChainFormat, in GENERAL
+    VkImageView view = VK_NULL_HANDLE;  // R8_UNORM, in GENERAL, the display image's size
     std::uint32_t width = 0, height = 0;
+    // The display copy the share was last recorded with (host_gpu_display_copy_serial), and whether that
+    // frame had a HUD told (else the share is 0 everywhere: no scene, or no HUD drawn).
+    std::uint64_t serial = 0;
+    bool hud = false;
 };
-bool snapshot_for_display(std::uint64_t display_va, Snapshot& out);
+// The share of the display buffer at `display_va`, for the image the buffer is now: false when it
+// has none yet (before its first display copy as a chain target, or just made again in another
+// size - a frame or two shown without the HUD told apart, as the game's picture). Caller holds
+// the renderer's lock.
+bool hud_share_for_display(std::uint64_t display_va, HudShare& out);
 
 // ---- The HDR page of F10 and of the setup window (host/nativeplus_menu.cpp) ----
 

@@ -62,6 +62,9 @@ bool on() { return !g_gpu_labels; }
 std::uint64_t landing() { return g_gpu_labels ? trailing() : g_completed; }
 std::uint64_t landed() { return trailing(); }
 }  // namespace label_landing
+namespace host_completions {
+std::uint64_t applied() { return 0; }  // no release written as a token here (host/host_completions.h)
+}  // namespace host_completions
 // Copy-backs from the heap (stage 1d.2a): its mode, which keeps the records for the holds with the bindings off.
 gxvk::HeapCopy g_copy_mode = gxvk::HeapCopy::kOff;
 namespace gxvk {
