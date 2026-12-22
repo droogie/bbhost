@@ -228,10 +228,13 @@ bool load() {
     return ok;
 }
 
-// What the swapchain-sized HUD-less image is made for: a blit's destination
-// and AMD's read, and for an HDR swapchain Native+'s pass's attachment.
+// What the swapchain-sized HUD-less image is made for: a blit's destination,
+// AMD's read and its copy (each generation ends by keeping this frame's
+// picture as the next one's previous), and for an HDR swapchain Native+'s
+// pass's attachment.
 VkImageUsageFlags sc_hudless_usage() {
-    return VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | (g_sc_hdr ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u);
+    return VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+           (g_sc_hdr ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u);
 }
 
 // One swapchain-sized HUD-less image, device-local, into g_sc_hudless and its
