@@ -3046,7 +3046,8 @@ void exact_writes_retire_locked() {
     g_exact_writes.resize(keep);
 }
 
-bool gpu_writes_exact_pending_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t* lo, std::uint64_t* hi) {
+bool gpu_writes_exact_pending_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t* lo, std::uint64_t* hi, std::uint64_t* serial) {
+    if (serial) *serial = 0;
     if (!bytes) return false;
     // (a write is in the pages' tables as well: with none over the range's pages, none over the range)
     if (!gpu_writes_pending_locked(va, bytes)) return false;
@@ -3054,17 +3055,26 @@ bool gpu_writes_exact_pending_locked(std::uint64_t va, std::uint64_t bytes, std:
     if (g_exact_dropped_serial && g_exact_dropped_serial >= g.completed_submits) {
         if (lo) *lo = va;
         if (hi) *hi = va + bytes;
+        if (serial) {
+            const std::uint64_t need = gpu_writes_need_locked(va, bytes);  // (the pages' newest write, + 1)
+            *serial = std::max(g_exact_dropped_serial, need ? need - 1 : 0);
+        }
         return true;
     }
     exact_writes_retire_locked();
+    bool found = false;
     for (const ExactWrite& w : g_exact_writes) {
         if (w.lo < va + bytes && va < w.hi && w.serial >= g.completed_submits) {
-            if (lo) *lo = w.lo;
-            if (hi) *hi = w.hi;
-            return true;
+            if (!found) {
+                if (lo) *lo = w.lo;
+                if (hi) *hi = w.hi;
+            }
+            found = true;
+            if (!serial) break;
+            *serial = std::max(*serial, w.serial);  // (the newest: the caller waits for all of them)
         }
     }
-    return false;
+    return found;
 }
 
 void gpu_writes_note_locked(std::uint64_t va, std::uint64_t bytes) {

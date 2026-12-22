@@ -597,10 +597,16 @@ nothing waits for it, and no texture needs untile scratch in video memory or
 an import of its memory to be read through (`BBHOST_TEX_DETILE`: `gpu`
 untiles each upload on the GPU through untile scratch, as up to v0.2.40;
 `compare` has the GPU untile the same bytes beside the CPU's and compares the
-two once the submission has run). Where a copy into a texture's memory has yet
-to run on the GPU - every frame of a movie, copied into its luma and chroma
-textures just before it is drawn - the GPU reads the memory after that copy,
-through its import. A texture made without data is not uploaded from the memory under it,
+two once the submission has run). Where a copy into a texture's own bytes has
+yet to run on the GPU - a target copied into a texture made without data at a
+load, every frame of a movie copied into its luma and chroma textures just
+before it is drawn - the upload waits for that copy's submission (submitted
+first if it is the one being recorded) and detiles on the CPU, and such a
+texture is not made ahead; the exit report counts those waits at loading
+screens and in play, with the longest of each, and the log names the first
+few. A write on the texture's pages alone - a neighbour's - is not waited for
+(`BBHOST_TEX_WRITE_WAIT=0`: the GPU reads the memory after the copy, through
+its import, as up to v0.2.41). A texture made without data is not uploaded from the memory under it,
 which holds nothing of its own - often an older target's pixels: its image is
 cleared to zero, takes the colour of the fill its resource was cleared with
 before it had an image, or takes a target drawn there at its size and format
@@ -2100,6 +2106,7 @@ another thread before the capture read it.
 | `BBHOST_PREDICT_PS_CLIP` | the pixel shaders' clip twins built at the start (on on discrete GPUs, off on integrated ones, where the Steam Deck showed no gain; `0`/`1`) |
 | `BBHOST_HULL_PREBUILD=0`, `BBHOST_TESS_DYNAMIC_STRIDE=0`, `BBHOST_HULL_PREBUILD_CHECK=1`, `BBHOST_HULL_PREBUILD_ONLY` | tessellated meshes' pipelines built ahead of their draws: off (on by default); native hull pipelines with their meshes' strides fixed (dynamic by default), which turns the prebuild off too; the check against the in-order build; the sets to keep it to - see **Tessellated meshes' pipelines ahead of their draws** above. `BBHOST_TESS_NATIVE_LINKED=1` links a native hull pipeline from libraries where the driver has them (built whole by default); `BBHOST_LOG_TESS_CREATIONS=1` logs each tessellation stage GX creates, with its flip and its bundle entry |
 | `BBHOST_GX_HOLD_WRITTEN=0` | a buffer's or texture's memory goes back to the game's heap as soon as the game lets it go, even with a GPU write into it still to run (held until that write has run by default: a late one landed in whatever the game put there next) |
+| `BBHOST_TEST_UPLOAD_WAIT=<n>` | every n-th texture upload a bind makes waits as if a GPU write were still to land on its bytes in the recording being made: submitted in the middle of its draw, waited for, then detiled - the path a pending write takes, run where none asks for it (counted apart in the exit report) |
 | `BBHOST_TEX_MODS_DELAY_S=<s>` | the first walk of the texture replacement folders waits that long, as on a slow disk: for a check of the textures made before it |
 | `BBHOST_TEX_MODS_PAUSE_MS=<ms>`, `BBHOST_TEX_MODS_RETRY_MS=<ms>` | the texture replacement folders' watcher: its pause between walks fixed at that (50 times the last walk's time otherwise, 2 to 30 s); how long after a failed read a file is read again (30 s, twice as long after each failure more, up to 32 minutes) - the unit test's |
 | `BBHOST_VA_TRACE=1` | logs every guest-memory import made, put in place, retired and freed, every window whose page-table entries move, every device buffer made through `create_dev_buffer` with its owner and every staging or scratch chunk freed (`va:` lines, the wall clock in seconds and microseconds, to match `journalctl -k -o short-unix`); a device fault report then looks its addresses up in them. `=2` adds the driver's own binds and unbinds where it reports them (VK_EXT_device_address_binding_report) |

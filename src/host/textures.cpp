@@ -1600,9 +1600,31 @@ bool defer_upload_locked(Surface& sf, const std::uint8_t* src) {
 // Compare mode: the span holds the tiled bytes' copy after the image's levels, the prep detiles that copy, and the
 // record has the GPU untile it beside. False: no staging for it (upload_surface goes on, waited for at the submission).
 std::atomic<std::uint64_t> g_detile_deferred{0}, g_detile_deferred_bytes{0}, g_detile_pending_gpu{0}, g_detile_at_once{0};
-std::atomic<std::uint64_t> g_detile_pending_gpu_ahead{0};
 std::atomic<std::uint64_t> g_detile_read_early{0};  // ... of them read by the CPU all the same, before the write: uploaded again
 std::atomic<int> g_detile_pending_logged{0};
+// BBHOST_TEX_WRITE_WAIT (on unless 0): an upload with a GPU write still to land on its own bytes waits for that write's
+// submission and is detiled on the CPU, and such a texture is not made ahead (upload_surface, textures_create_ahead_locked);
+// 0: the GPU untiles it through its import after the write, as up to v0.2.41 (the pages' answer, not the exact one).
+const bool g_tex_write_wait = [] {
+    const char* e = std::getenv("BBHOST_TEX_WRITE_WAIT");
+    return !(e && e[0] == '0');
+}();
+// Uploads that waited for a GPU write over their own bytes to land before the CPU detiled them (upload_surface), by
+// whether a loading screen was up (1) or not (0): how many, the time waited in all and the longest.
+std::atomic<std::uint64_t> g_detile_waited[2] = {}, g_detile_wait_us[2] = {}, g_detile_wait_us_max[2] = {};
+std::atomic<std::uint64_t> g_detile_page_only{0};  // ... and those whose pages alone had a write (a neighbour's): not waited for
+std::atomic<int> g_detile_wait_logged{0};
+// BBHOST_TEST_UPLOAD_WAIT=<n> (a test): every n-th upload a bind makes takes the wait above as if a GPU write were
+// still to land on it in the recording under way - submitted in the middle of its draw, waited for, then detiled -
+// so that path runs where no write ever asks for it. Counted apart.
+const std::uint64_t g_test_upload_wait = [] {
+    const char* e = std::getenv("BBHOST_TEST_UPLOAD_WAIT");
+    return e ? std::strtoull(e, nullptr, 10) : 0ull;
+}();
+std::atomic<std::uint64_t> g_test_uploads_seen{0}, g_test_upload_waits{0}, g_test_upload_waits_carried{0};
+// A carried surface's upload (carry_surface_locked, its levels the old image had not) under way on this thread: with
+// BBHOST_TEST_UPLOAD_WAIT it always takes the test's wait, the path where an old image is copied from after it.
+thread_local bool t_carry_upload = false;
 bool no_identity_hash(const Surface& sf);
 bool defer_detile_locked(Surface& sf, const std::uint8_t* src, bool compare) {
     const std::size_t linear = (sf.total_dst + 255) & ~std::size_t{255};
@@ -1814,23 +1836,80 @@ bool upload_surface(Surface& sf, VkImageAspectFlags aspect, bool first, bool def
     // A texture known by identity takes no hashes (no_identity_hash); every path below keeps to it.
     sf.hashed = !no_identity_hash(sf);
     // BBHOST_TEX_DETILE=cpu or compare (detile_mode): detiled on the CPU, straight into staging. A source with a GPU
-    // write still to land on it - a copy-back the GPU has not run yet, which the CPU would read too early - is untiled
-    // by the GPU through its import below, as up to v0.2.40 (counted). The checks (BBHOST_UNTILE_CHECK) and the probe
-    // (BBHOST_TEX_PROBE) keep their own way below, on the CPU.
-    // That untile reads the source through its import straight into upload staging: no untile scratch in the CPU's mode.
+    // write still to land on its own bytes - a copy into its memory the GPU has not run yet (a target copied into a
+    // texture made without data, at a load), which the CPU would read too early - first waits for that write's
+    // submission, submitted now if it is the recording under way; one whose pages alone hold a write (a neighbour's:
+    // the exact table, host/vertex_recorded.h) waits for nothing. Counted and timed by whether a loading screen was up.
+    // BBHOST_TEX_WRITE_WAIT=0: the GPU untiles such a source through its import, after the write, as up to v0.2.41.
+    // The checks (BBHOST_UNTILE_CHECK) and the probe (BBHOST_TEX_PROBE) keep their own way below, on the CPU.
     int gpu_untile = gpu_untile_level();
     const bool untile_vram = g_untile_vram && !detile_on_cpu();
     const bool writes_pending = gpu_writes_pending_locked(sf.base, sf.total_src);
-    if (detile_on_cpu() && !g_untile_check && sf.base != tex_probe_base()) {
+    if (detile_on_cpu() && !g_untile_check && sf.base != tex_probe_base() && g_tex_write_wait) {
+        if (!writes_pending) {
+            if (g_test_upload_wait && !t_force_async &&
+                (t_carry_upload || g_test_uploads_seen.fetch_add(1, std::memory_order_relaxed) % g_test_upload_wait == 0)) {
+                const std::uint64_t serial = g.flushes;  // as if a write were still to land in the recording under way
+                submit_in_draw_locked();
+                wait_submission_locked(serial);
+                g_test_upload_waits.fetch_add(1, std::memory_order_relaxed);
+                if (t_carry_upload && g_test_upload_waits_carried.fetch_add(1, std::memory_order_relaxed) < 4) {
+                    host_log("texture: BBHOST_TEST_UPLOAD_WAIT: carried surface 0x%llx %ux%u (%zu levels) took the wait in its upload, its old "
+                             "image copied from after it in the next recording (flip %llu)", static_cast<unsigned long long>(sf.base), sf.width,
+                             sf.height, sf.levels.size(), static_cast<unsigned long long>(hle_video_flip_count()));
+                }
+            }
+            return detile_upload_locked(sf, src, aspect, undefined, first, deferrable);
+        }
+        std::uint64_t serial = 0;
+        if (!gpu_writes_exact_pending_locked(sf.base, sf.total_src, nullptr, nullptr, &serial)) {
+            g_detile_page_only.fetch_add(1, std::memory_order_relaxed);
+            return detile_upload_locked(sf, src, aspect, undefined, first, deferrable);
+        }
+        if (t_force_async) {
+            // Made ahead anyway (a region's upload made it): read now, and uploaded again at its next bind in another
+            // recording, until one finds the write landed (as the GPU's untile's refusals were).
+            sf.gx_dirty = true;
+            sf.cp_dirty = true;  // (the next upload is that write's: census_upload)
+            sf.cp_dirty_serial = g.flushes;
+            g_detile_read_early.fetch_add(1, std::memory_order_relaxed);
+            return detile_upload_locked(sf, src, aspect, undefined, first, deferrable);
+        }
+        const bool loading = loading_screen_now();
+        const std::uint64_t behind = serial >= g.completed_submits ? serial + 1 - g.completed_submits : 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        // The write is in the recording under way: submitted now, in the middle of the draw whose bind asked for the
+        // upload - none of the sweeps that might take what it has resolved (submit_in_draw_locked).
+        if (serial >= g.flushes) submit_in_draw_locked();
+        wait_submission_locked(serial);
+        const std::uint64_t us = us_since(t0);
+        g_detile_pending_gpu.fetch_add(1, std::memory_order_relaxed);
+        g_detile_waited[loading].fetch_add(1, std::memory_order_relaxed);
+        g_detile_wait_us[loading].fetch_add(us, std::memory_order_relaxed);
+        for (std::uint64_t m = g_detile_wait_us_max[loading].load(std::memory_order_relaxed);
+             us > m && !g_detile_wait_us_max[loading].compare_exchange_weak(m, us, std::memory_order_relaxed);) {
+        }
+        if (g_detile_wait_logged.fetch_add(1, std::memory_order_relaxed) < (loading ? 8 : 24)) {
+            GxResourceInfo r;
+            const bool gx = gx_resource_at(sf.base, std::max<std::size_t>(sf.total_src, 1), &r);
+            host_log("texture: 0x%llx %ux%u vkformat %d (%zu KiB, %s, %s) had a GPU write still to land on its bytes (%llu submissions "
+                     "behind): detiled on the CPU after %.2f ms waiting for it, %s (flip %llu)",
+                     static_cast<unsigned long long>(sf.base), sf.width, sf.height, static_cast<int>(sf.format), sf.total_src >> 10,
+                     first ? "a bind's first upload" : "uploaded again",
+                     !gx ? "no GX resource" : r.initial_data ? "made with data" : "made without data", static_cast<unsigned long long>(behind),
+                     us / 1000.0, loading ? "at a loading screen" : "IN PLAY", static_cast<unsigned long long>(hle_video_flip_count()));
+        }
+        return detile_upload_locked(sf, src, aspect, undefined, first, deferrable);
+    }
+    if (detile_on_cpu() && !g_untile_check && sf.base != tex_probe_base()) {  // BBHOST_TEX_WRITE_WAIT=0
         if (!writes_pending) return detile_upload_locked(sf, src, aspect, undefined, first, deferrable);
         g_detile_pending_gpu.fetch_add(1, std::memory_order_relaxed);
-        if (t_force_async) g_detile_pending_gpu_ahead.fetch_add(1, std::memory_order_relaxed);
         if (g_detile_pending_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
             GxResourceInfo r;
             const bool gx = gx_resource_at(sf.base, std::max<std::size_t>(sf.total_src, 1), &r);
             host_log("texture: 0x%llx %ux%u vkformat %d (%zu KiB, %s, %s) has a GPU write still to land on its memory: the GPU reads it "
-                     "after that, through its import", static_cast<unsigned long long>(sf.base), sf.width, sf.height, static_cast<int>(sf.format),
-                     sf.total_src >> 10, t_force_async ? "made ahead" : first ? "a bind's first upload" : "uploaded again",
+                     "after that, through its import (BBHOST_TEX_WRITE_WAIT=0)", static_cast<unsigned long long>(sf.base), sf.width,
+                     sf.height, static_cast<int>(sf.format), sf.total_src >> 10, t_force_async ? "made ahead" : first ? "a bind's first upload" : "uploaded again",
                      !gx ? "no GX resource" : r.initial_data ? "made with data" : "made without data");
         }
         gpu_untile = 1;
@@ -2970,7 +3049,12 @@ bool carry_surface_locked(Surface& dst, const Surface& src) {
     const bool partial = dst.levels.size() > nlevels;
     static const bool no_partial = [] { const char* e = std::getenv("BBHOST_CARRY_LEVELS"); return e && *e == '0'; }();
     if (partial && no_partial) return false;
-    if (partial && !upload_surface(dst, VK_IMAGE_ASPECT_COLOR_BIT, true)) return false;
+    if (partial) {
+        t_carry_upload = true;
+        const bool uploaded = upload_surface(dst, VK_IMAGE_ASPECT_COLOR_BIT, true);
+        t_carry_upload = false;
+        if (!uploaded) return false;
+    }
     begin_recording_locked();
     render_end_pass_locked();
     auto barrier = [](VkImage img, VkImageLayout from, VkAccessFlags src_access, VkAccessFlags dst_access) {
@@ -4144,6 +4228,18 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
     }
     auto it = g_surfaces.find(base);
     Surface replaced;  // what this lookup replaces, for carry_surface_locked
+    // The replaced image and its views go behind the recording that last reads them: queued as this lookup ends - after
+    // the new surface is made and a carry has copied from it - however it ends. An upload in between may submit in the
+    // middle of its draw (upload_surface, a GPU write waited for), and the destruction queued before it would have gone
+    // out with that recording while the carry's copy from the old image is in the next.
+    struct DeferReplaced {
+        Surface* s = nullptr;
+        ~DeferReplaced() {
+            if (!s) return;
+            for (auto& v : s->views) defer_destroy_view(v.second);
+            if (s->image) defer_destroy_image(s->image, s->memory);
+        }
+    } defer_replaced;
     bool have_replaced = false;
     bool replaced_other_gen = false;  // ... and it was another resource's image: nothing of it is carried
     if (it != g_surfaces.end()) {
@@ -4214,12 +4310,11 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
                       static_cast<unsigned long long>(base), static_cast<int>(sf.format), sf.width, sf.height, sf.levels.size(),
                       sf.gpu_written ? " gpu-written" : "", static_cast<int>(image_fmt), width, height, want_levels, dfmt, type,
                       base_level, last_level, storage ? " storage" : "", sf.drop != want_drop ? ", texture quality" : "");
-            replaced = sf;  // its image lives until this submission retires
+            replaced = sf;  // its image lives until the recording that last reads it retires (defer_replaced)
             have_replaced = true;
             replaced_other_gen = other_gen;
+            defer_replaced.s = &replaced;
             bump_view_epoch();
-            for (auto& v : sf.views) defer_destroy_view(v.second);
-            defer_destroy_image(sf.image, sf.memory);
             note_surface_erased(it->second);
             g_surfaces.erase(it);
             it = g_surfaces.end();
@@ -5421,6 +5516,7 @@ void surface_queue_writeback(std::uint64_t base) {
 // built for it. Resolved the way a bind resolves it (so the first bind finds
 // the surface, its upload already queued to the prep pool).
 std::atomic<std::uint64_t> g_ahead_surfaces{0}, g_ahead_already{0}, g_ahead_failed{0}, g_ahead_held{0};
+std::atomic<std::uint64_t> g_ahead_write_pending{0};  // not made ahead: a GPU write still to land on the resource's bytes
 
 // While video memory is down to the reserve and a block (where the image heap
 // may no longer grow for textures, and the eviction looks for room), none is
@@ -5461,6 +5557,14 @@ std::atomic<std::uint64_t> g_ahead_replaced_gen{0}, g_ahead_adopted{0};
 
 bool textures_create_ahead_locked(const std::uint32_t* w, std::uint64_t gen, bool deferrable) {
     const std::uint64_t base = tsharp_base(w);
+    // A GPU write still to land on the resource's own bytes (a copy into its memory the GPU has not run): the thread
+    // that makes textures ahead does not wait for it with the renderer's lock held - its first bind makes it, by when
+    // the write has most likely landed (else that bind's upload waits for it: upload_surface).
+    if (GxResourceInfo r; g_tex_write_wait && gx_resource_at(base, 1, &r) && r.memory == base &&
+                          gpu_writes_exact_pending_locked(base, std::max<std::uint64_t>(r.bytes, 1))) {
+        g_ahead_write_pending.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     if (auto old = g_surfaces.find(base); old != g_surfaces.end()) {
         // Another resource's image (the memory's previous owner, whose
         // destruction may not have retired it yet): this resource gets its
@@ -8186,11 +8290,13 @@ void textures_report() {
              g_level_aliases.size(), static_cast<unsigned long long>(g_level_alias_copies.load()));
     host_log("texture: untiles on the binding thread %llu in %llu ms (the rest on the prep pool)",
              static_cast<unsigned long long>(g_tex_untile_inline.load()), static_cast<unsigned long long>(g_tex_untile_inline_us.load() / 1000));
-    host_log("texture: ahead: surfaces created at their resource's creation %llu (%llu the cache already had, %llu failed); "
+    host_log("texture: ahead: surfaces created at their resource's creation %llu (%llu the cache already had, %llu failed, %llu left to "
+             "their first bind for a GPU write still to land on them); "
              "found by their first bind %llu (%llu before their untile was done), replaced at it %llu; surfaces retired with their resource %llu "
              "(%llu MiB), kept for a live resource %llu",
              static_cast<unsigned long long>(g_ahead_surfaces.load()), static_cast<unsigned long long>(g_ahead_already.load()),
-             static_cast<unsigned long long>(g_ahead_failed.load()), static_cast<unsigned long long>(g_ahead_used.load()),
+             static_cast<unsigned long long>(g_ahead_failed.load()), static_cast<unsigned long long>(g_ahead_write_pending.load()),
+             static_cast<unsigned long long>(g_ahead_used.load()),
              static_cast<unsigned long long>(g_ahead_bind_before_prep.load()), static_cast<unsigned long long>(g_ahead_replaced.load()),
              static_cast<unsigned long long>(g_retired_surfaces.load()), static_cast<unsigned long long>(g_retired_bytes.load() >> 20),
              static_cast<unsigned long long>(g_retire_kept_live.load()));
@@ -8271,13 +8377,20 @@ void textures_report() {
         host_log("texture: detiled on the CPU (BBHOST_TEX_DETILE=%s): made ahead %llu (%llu MiB), each copied into its image once detiled; at "
                  "once %llu, waited for by the submission that copies it; %llu MiB in all, %.1f ms of detiling (made ahead %.1f ms, the longest "
                  "%.1f; at once %.1f ms, the longest %.1f), %.1f ms of it on the prep pool's threads; with a GPU write still to land on "
-                 "their memory, read by the GPU after it %llu (%llu of them made ahead), but %llu of them by the CPU before it and uploaded "
-                 "again; compared with the GPU's untile of the same bytes %llu (%s), not comparable %llu",
+                 "their bytes %llu (%s): waited for at a loading screen %llu (%.1f ms in all, the longest "
+                 "%.1f), in play %llu (%.1f ms, the longest %.1f); with one on their pages alone (not waited for) %llu; made to wait by "
+                 "BBHOST_TEST_UPLOAD_WAIT %llu (%llu of them a carried surface's); read by the CPU "
+                 "before a write and uploaded again %llu; compared with the GPU's untile of the same bytes %llu (%s), not comparable %llu",
                  detile::mode_name(detile_mode()), static_cast<ull>(g_detile_deferred.load()), static_cast<ull>(g_detile_deferred_bytes.load() >> 20),
                  static_cast<ull>(g_detile_at_once.load()), static_cast<ull>((g_detiled_bytes[0].load() + g_detiled_bytes[1].load()) >> 20),
                  (g_detile_us[0].load() + g_detile_us[1].load()) / 1000.0, g_detile_us[0].load() / 1000.0, g_detile_us_max[0].load() / 1000.0,
                  g_detile_us[1].load() / 1000.0, g_detile_us_max[1].load() / 1000.0, g_detile_on_pool_us.load() / 1000.0,
-                 static_cast<ull>(g_detile_pending_gpu.load()), static_cast<ull>(g_detile_pending_gpu_ahead.load()),
+                 static_cast<ull>(g_detile_pending_gpu.load()),
+                 g_tex_write_wait ? "detiled on the CPU once it landed" : "untiled by the GPU after it: BBHOST_TEX_WRITE_WAIT=0",
+                 static_cast<ull>(g_detile_waited[1].load()), g_detile_wait_us[1].load() / 1000.0, g_detile_wait_us_max[1].load() / 1000.0,
+                 static_cast<ull>(g_detile_waited[0].load()), g_detile_wait_us[0].load() / 1000.0, g_detile_wait_us_max[0].load() / 1000.0,
+                 static_cast<ull>(g_detile_page_only.load()), static_cast<ull>(g_test_upload_waits.load()),
+                 static_cast<ull>(g_test_upload_waits_carried.load()),
                  static_cast<ull>(g_detile_read_early.load()), static_cast<ull>(g_detile_compared.load()), untile_gpu_report().c_str(),
                  static_cast<ull>(g_detile_not_compared.load()));
         std::uint64_t cp_textures = 0, cp_writes = 0;
