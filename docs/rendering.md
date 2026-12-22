@@ -361,8 +361,10 @@ integer to read the instance's constants, its light among them: 775 of the
 number, and GCN interpolates that exactly. A GPU that interpolates over w does
 not: 2 can arrive as 1.9999999, and the conversion, which truncates, then reads
 the instance before - crates, pots and coffins flickering between their light
-and a neighbour's as the camera moves, on NVIDIA's GPUs. Both compilers add
-1/16 before those conversions (`gcn/wave.h` `interp_indices`: an unsigned
+and a neighbour's as the camera moves, on NVIDIA's GPUs (of 75.8 million
+pixels of small triangles that each carried one number, an RTX 4070 returned
+it inexact in 59%, and truncated it was another in 47%; with the bias in
+none). Both compilers add 1/16 before those conversions (`gcn/wave.h` `interp_indices`: an unsigned
 conversion of an interpolated input as it came, in the block that interpolated
 it), which leaves a number that arrives exact as it was
 (`BBHOST_INTERP_INDEX=0`: no bias). `BBHOST_TEST_INTERP_ERROR=2` has every

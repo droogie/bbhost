@@ -246,6 +246,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "%s: the stamp is %s, the golden file has %s's hash: record it (BBHOST_STAMP_RECORD=1)\n", what, stamp,
                          rec_stamp.empty() ? "no" : rec_stamp.c_str());
             ++failures;
+        } else if (rec_hash != hash && g.translator_stamp != gcn::kTranslatorStamp) {  // (the printer's: its lifts moved under it)
+            std::fprintf(stderr,
+                         "%s: the lifts moved with the translator's stamp, and what it makes of them too (%s, recorded %s): record it "
+                         "(BBHOST_STAMP_RECORD=1). Move %s only if the printer writes other HLSL for the same lift - DXC's modules are "
+                         "keyed on the lift's words, so the others of a player's cache stay good\n",
+                         what, hash.c_str(), rec_hash.c_str(), where);
+            ++failures;
         } else if (rec_hash != hash) {
             std::fprintf(stderr,
                          "%s: what it makes moved (%s, recorded %s) and its stamp %s did not: move %s in src/gcn/stamp.h, then record "
