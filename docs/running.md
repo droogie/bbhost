@@ -590,7 +590,11 @@ old one's, that file included.
 
 The picture keeps its aspect ratio. The settings offer 16:9 sizes from
 640x360 to 3840x2160, 16:10 and 4:3 ones and ultrawide resolutions (21:9,
-32:9), and the resolution can be changed while playing.
+32:9), and the resolution can be changed while playing. On a screen that is
+not 16:9 the menus keep their 16:9 place in the middle, and their backgrounds
+reach the screen's edges. The game's movies keep their shape, black beside
+them.
+
 bbhost paces the game to the refresh rate of the display its window is on;
 `[video] vblank_hz` overrides a display that reports the wrong rate.
 

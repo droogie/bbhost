@@ -24,6 +24,7 @@
 #include "host/perf_graphs.h"
 #include "host/perf_meter.h"
 #include "host/present_pass.h"
+#include "host/stage_bars.h"
 #include "host/nativeplus.h"
 #include "host/nativeplus_present.h"
 #include "host/ingame_menu.h"
@@ -676,25 +677,20 @@ bool present_gpu_wait_default(VkDriverId driver) {
     return !present_legacy() && driver == VK_DRIVER_ID_AMD_PROPRIETARY;
 }
 
-// Whether the picture is the game's 16:9 stage alone (no scene drawn: the title, a load, a
-// movie), its bars black, on a display of another shape. Held both ways: no scene for 3 flips
-// before the bars go black, and a scene in every one of 10 flips before they show the picture
-// again. A scene drawn now and then - a load's fade, a menu's change, the title's first world
-// frames - otherwise switched the bars between black and the frame's grey clear every few
-// frames: the flashing above and below the picture on a Steam Deck (#207).
+// Whether the picture is the game's 16:9 stage alone, black around it, on a display of another
+// shape (host/stage_bars.h): no scene drawn, nor a menu's layer that reaches the screen's edges.
 bool stage_only_now() {
-    static bool stage = false;
-    static std::uint64_t scene_since = 0;  // the first flip of the scene's current run, 0: none
-    const std::uint64_t now = hle_video_flip_count(), last = engine_scene_view_flip();
-    const bool scene = last + 3 >= now;
-    if (!scene) {
-        scene_since = 0;
-        stage = true;
-    } else if (stage) {
-        if (!scene_since) scene_since = now;
-        if (now - scene_since >= 10) stage = false;
+    static StageBars bars;
+    static int logged = 0;
+    const bool was = bars.black;
+    const std::uint64_t now = hle_video_flip_count();
+    const bool black = bars.update(now, engine_scene_view_flip(), hle_menu_cover_flip());
+    if (black != was && logged < 40) {
+        ++logged;
+        host_log("present: flip %llu: %s", static_cast<unsigned long long>(now),
+                 black ? "neither a scene nor a menu reaches the edges: the 16:9 stage alone, black around it" : "the whole picture");
     }
-    return stage;
+    return black;
 }
 
 // Whether an overlay that draws inside the present (host_foreign_hooks_present_overlay) is in
