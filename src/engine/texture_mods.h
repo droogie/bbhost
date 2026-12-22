@@ -12,7 +12,9 @@
 // every file's header is read and checked there (host/dds.h's read: the files
 // are untrusted input), so a texture's creation only looks a name up. With no
 // textures folder anywhere it costs one stat a folder at start and one relaxed
-// load a texture made after.
+// load a texture made after. The same thread walks the folders again every 2 s:
+// a file changed, added or removed moves epoch(), and the GPU side makes again
+// the images concerned (host/textures.cpp's textures_follow_mods_locked).
 #include "host/dds.h"
 
 #include <atomic>
@@ -29,6 +31,7 @@ struct Source {
     std::filesystem::path file;  // the file
     std::string shown;     // "<mod>/textures/<relative path>" for the log and F12
     std::uint64_t size = 0;  // its length when indexed
+    std::int64_t mtime = 0;  // its time then (a re-walk reads the header again only when one of the two changed)
     gpu::dds::Info info;   // its header, checked
     std::uint32_t id = 0;  // 1-based, for the log
     // Not read when its texture was made (note_failed): the surfaces made from it are made again from the game's data.
@@ -40,6 +43,10 @@ struct Source {
 void start(const std::string& root, const std::vector<std::string>& mod_dirs);
 // Whether a textures folder with a file to use was found (a relaxed load): false, nothing else here is asked a texture.
 bool on();
+// Moved by every change of the folders the watcher found (0 until one): the GPU side compares it once a submission.
+std::uint64_t epoch();
+// Whether `s` is still the file the index has at its path (not changed, removed or left out since).
+bool current(const Source& s);
 // The file replacing the texture named `name` (texture_origin's id), or null: by "pack/entry", then by "entry". Answered
 // once a name, then from its cache.
 std::shared_ptr<const Source> source_for(std::uint32_t name);

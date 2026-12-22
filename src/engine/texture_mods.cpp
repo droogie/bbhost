@@ -30,6 +30,7 @@ constexpr std::size_t kMaxFiles = 200000;
 struct Index {
     std::unordered_map<std::string, std::shared_ptr<const Source>> by_name;   // "pack/entry", lower-case
     std::unordered_map<std::string, std::shared_ptr<const Source>> by_entry;  // "entry", lower-case: straight under textures/
+    std::unordered_map<std::string, std::shared_ptr<const Source>> by_path;   // every taken file by its path: a re-walk's
 };
 // What one walk found: the first walk's are the report's.
 struct Counts {
@@ -40,6 +41,7 @@ struct Counts {
 
 std::atomic<bool> g_on{false};
 std::atomic<bool> g_ready{false};
+std::atomic<std::uint64_t> g_epoch{0};  // moved by every change the watcher publishes
 std::mutex g_mu;
 std::shared_ptr<const Index> g_index;                                       // under g_mu
 std::unordered_map<std::uint32_t, std::shared_ptr<const Source>> g_by_id;   // under g_mu: the answer a name had
@@ -47,7 +49,7 @@ std::set<std::uint32_t> g_failed;                                           // u
 Counts g_first;           // the first walk's (written before g_ready)
 std::uint64_t g_walk_ms = 0;
 // The replacements made into images: live counts and bytes (note_made).
-std::atomic<std::uint64_t> g_made{0}, g_live{0}, g_bytes{0}, g_game_bytes{0}, g_failed_reads{0};
+std::atomic<std::uint64_t> g_made{0}, g_live{0}, g_bytes{0}, g_game_bytes{0}, g_failed_reads{0}, g_changes{0};
 std::atomic<std::int64_t> g_most_over{0};
 
 std::string lower(std::string s) {
@@ -74,9 +76,16 @@ std::string path_part(const std::string& s0) {
     return out;
 }
 
+std::int64_t mtime_of(const fs::path& p) {
+    std::error_code ec;
+    const auto t = fs::last_write_time(p, ec);
+    return ec ? 0 : static_cast<std::int64_t>(t.time_since_epoch().count());
+}
+
 // One textures folder (`dir`, shown as `label`): its DDS files into `ix`, a name already there kept (the folders are
-// walked in the order that wins first).
-void walk(const fs::path& dir, const std::string& label, Index& ix, std::uint32_t& next_id, Counts& c) {
+// walked in the order that wins first). A file `known` holds unchanged (its length and time) keeps its Source - the
+// same object, which the images made from it keep - and its header is not read again.
+void walk(const fs::path& dir, const std::string& label, Index& ix, std::uint32_t& next_id, const Index* known, Counts& c) {
     std::error_code ec;
     fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
     if (ec) return;
@@ -107,8 +116,13 @@ void walk(const fs::path& dir, const std::string& label, Index& ix, std::uint32_
         const std::string shown = label + "/" + rel.generic_string();
         std::error_code zec;
         const std::uint64_t size = static_cast<std::uint64_t>(fs::file_size(p, zec));
+        const std::int64_t mtime = mtime_of(p);
         std::shared_ptr<const Source> src;
-        {
+        if (known && !zec) {
+            if (auto k = known->by_path.find(p.string()); k != known->by_path.end() && k->second->size == size && k->second->mtime == mtime)
+                src = k->second;
+        }
+        if (!src) {
             std::uint8_t head[gpu::dds::kHeaderBytes + gpu::dds::kDx10Bytes] = {};
             std::size_t got = 0;
             {
@@ -131,6 +145,7 @@ void walk(const fs::path& dir, const std::string& label, Index& ix, std::uint32_
             made->file = p;
             made->shown = shown;
             made->size = size;
+            made->mtime = mtime;
             made->id = next_id++;
             src = std::move(made);
         }
@@ -138,6 +153,7 @@ void walk(const fs::path& dir, const std::string& label, Index& ix, std::uint32_
         auto& map = key.empty() ? ix.by_entry : ix.by_name;
         if (map.emplace(name, src).second) {
             ++(key.empty() ? c.entries : c.named);
+            ix.by_path.emplace(p.string(), src);
         } else {
             ++c.shadowed;
         }
@@ -167,21 +183,64 @@ std::string counts_text(const Counts& c) {
     return out;
 }
 
-// The index's thread: one walk of the textures folders, then the index published.
+// The names whose file differs between two indexes (another Source, or none on one side).
+std::size_t differences(const Index& a, const Index& b, std::size_t* added, std::size_t* removed) {
+    std::size_t changed = 0;
+    *added = *removed = 0;
+    for (auto m : {&Index::by_name, &Index::by_entry}) {
+        for (const auto& kv : a.*m) {
+            auto o = (b.*m).find(kv.first);
+            if (o == (b.*m).end()) ++*removed;
+            else if (o->second != kv.second) ++changed;
+        }
+        for (const auto& kv : b.*m) {
+            if (!(a.*m).count(kv.first)) ++*added;
+        }
+    }
+    return changed;
+}
+
+// The index's thread: the first walk, then every 2 s another (the change watcher). A walk that finds another file for
+// any name - changed, added or removed - publishes its index and moves the epoch: the GPU side then makes again every
+// image whose file is no longer the index's and every texture of a name that has a file now (textures_follow_mods_locked).
 void build(std::vector<std::pair<fs::path, std::string>> dirs) {
     const auto t0 = std::chrono::steady_clock::now();
     auto ix = std::make_shared<Index>();
     std::uint32_t next_id = 1;
-    for (const auto& d : dirs) walk(d.first, d.second, *ix, next_id, g_first);
+    for (const auto& d : dirs) walk(d.first, d.second, *ix, next_id, nullptr, g_first);
     g_walk_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
-    host_log("texture mods: %s; %llu ms", counts_text(g_first).c_str(), static_cast<unsigned long long>(g_walk_ms));
-    const bool any = !ix->by_name.empty() || !ix->by_entry.empty();
+    host_log("texture mods: %s; %llu ms; files changed while the game runs are picked up every 2 s", counts_text(g_first).c_str(),
+             static_cast<unsigned long long>(g_walk_ms));
+    bool any = !ix->by_name.empty() || !ix->by_entry.empty();
+    std::shared_ptr<const Index> cur = ix;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        g_index = std::move(ix);
+        g_index = cur;
     }
     g_ready.store(true, std::memory_order_release);
     if (!any) g_on.store(false, std::memory_order_relaxed);  // nothing to replace: as with no folder, one load a texture
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        auto next = std::make_shared<Index>();
+        Counts c;
+        for (const auto& d : dirs) walk(d.first, d.second, *next, next_id, cur.get(), c);
+        std::size_t added = 0, removed = 0;
+        const std::size_t changed = differences(*cur, *next, &added, &removed);
+        if (!changed && !added && !removed) continue;
+        any = !next->by_name.empty() || !next->by_entry.empty();
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_index = next;
+            g_by_id.clear();  // every name answered again
+        }
+        cur = next;
+        if (any) g_on.store(true, std::memory_order_relaxed);
+        g_changes.fetch_add(changed + added + removed, std::memory_order_relaxed);
+        g_epoch.fetch_add(1, std::memory_order_release);
+        host_log("texture mods: files changed while the game runs - %zu changed, %zu added, %zu removed (now %s): the textures they "
+                 "replace are made again", changed, added, removed, counts_text(c).c_str());
+        if (!any) g_on.store(false, std::memory_order_relaxed);  // after the epoch: the images made from files still go
+    }
 }
 
 }  // namespace
@@ -204,6 +263,16 @@ void start(const std::string& root, const std::vector<std::string>& mod_dirs) {
 }
 
 bool on() { return g_on.load(std::memory_order_relaxed); }
+
+std::uint64_t epoch() { return g_epoch.load(std::memory_order_acquire); }
+
+bool current(const Source& s) {
+    if (s.failed.load(std::memory_order_relaxed)) return false;
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_index) return false;
+    auto it = g_index->by_path.find(s.file.string());
+    return it != g_index->by_path.end() && it->second.get() == &s;
+}
 
 std::shared_ptr<const Source> source_for(std::uint32_t name) {
     if (!name || !g_on.load(std::memory_order_relaxed) || !g_ready.load(std::memory_order_acquire)) return nullptr;
@@ -298,10 +367,11 @@ std::string memory_line() {
 std::string report() {
     if (!g_ready.load(std::memory_order_acquire)) return std::string();
     char buf[400];
-    std::snprintf(buf, sizeof(buf), "texture mods: %llu files indexed at the start (%llu by pack/entry, %llu by entry); %llu textures "
-                  "replaced in all, %llu files unreadable when their texture was made",
+    std::snprintf(buf, sizeof(buf), "texture mods: %llu files indexed at the start (%llu by pack/entry, %llu by entry), %llu file changes "
+                  "picked up while the game ran; %llu textures replaced in all, %llu files unreadable when their texture was made",
                   static_cast<unsigned long long>(g_first.named + g_first.entries), static_cast<unsigned long long>(g_first.named),
-                  static_cast<unsigned long long>(g_first.entries), static_cast<unsigned long long>(g_made.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_first.entries), static_cast<unsigned long long>(g_changes.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_made.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(g_failed_reads.load(std::memory_order_relaxed)));
     std::string out = buf;
     const std::string m = memory_line();

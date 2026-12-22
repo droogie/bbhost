@@ -6352,9 +6352,46 @@ void textures_record_ahead_locked() {
                             g_pending_uploads.end());
 }
 
+// The mods folder's files changed while the game runs (texture_mods::epoch, its watcher): every image made from a file the
+// index no longer has as it was - changed, removed, left out - and every texture of a name that has a file now goes, and
+// the next bind makes it again, from the new file or from the game's data. One relaxed load while nothing changed.
+std::atomic<std::uint64_t> g_mods_followed{0};
+void textures_follow_mods_locked() {
+    static std::uint64_t seen = 0;
+    const std::uint64_t e = texture_mods::epoch();
+    if (e == seen) return;
+    seen = e;
+    std::size_t gone = 0;
+    for (auto it = g_surfaces.begin(); it != g_surfaces.end();) {
+        Surface& sf = it->second;
+        bool go = false;
+        if (sf.repl) {
+            go = !texture_mods::current(*sf.repl);
+        } else if (texture_mods::on() && sf.image && !sf.gpu_written && !sf.failed) {
+            GxResourceInfo r;
+            go = gx_resource_at(sf.base, std::max<std::size_t>(sf.total_src, 1), &r) && r.memory == sf.base && r.initial_data && r.name &&
+                 (r.bind & 0xe0) == 0 && texture_mods::source_for(r.name) != nullptr;
+        }
+        if (!go) {
+            ++it;
+            continue;
+        }
+        for (auto& v : sf.views) defer_destroy_view(v.second);
+        if (sf.image) defer_destroy_image(sf.image, sf.memory);
+        if (g_last_view_surface == &sf) g_last_view_surface = nullptr;
+        note_surface_erased(sf);
+        it = g_surfaces.erase(it);
+        ++gone;
+    }
+    if (gone) bump_view_epoch();
+    g_mods_followed.fetch_add(gone, std::memory_order_relaxed);
+    host_log("texture mods: the folders changed: %zu textures made again at their next bind", gone);
+}
+
 void textures_before_submit() {
     g_coarse_ms = now_ms();
     textures_follow_quality_locked();
+    textures_follow_mods_locked();
     for (const std::shared_ptr<TexturePrep>& p : g_batch_preps) {
         if (prep_census::on() && !prep_done(*p)) prep_census::blocked(prep_census::kBatch);
         prep_census::timed_wait(*p, 0);
