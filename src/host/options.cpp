@@ -1832,6 +1832,32 @@ void host_options_apply() {
     }
 }
 
+namespace {
+// Patches that became settings: a bbhost.toml that had one on reads as its
+// setting, once, whether or not there is an options file yet.
+void retired_patches_read(int file_version, bool text_scale_saved) {
+    bool any = false;
+    // Until version 10 "Disable Camera Auto Rotation via Movement" was a
+    // patch file (the same four stores Camera auto-rotate's Off holds,
+    // engine/mouse_camera_step.h). The save's version stops a second time.
+    if (file_version < 10 && config_value("patches.disable-camera-auto-rotation") == "true" && g_set[kCamAutoRotate].index != 0) {
+        g_set[kCamAutoRotate].index = 0;
+        any = true;
+        host_log("options: the patch disable-camera-auto-rotation was on; Camera auto-rotate reads as Off");
+    }
+    // Text scale was the patch text-scale-50 until 2026-11-13: a player who
+    // had it on keeps 50%. The save writes text_scale, which wins from then on.
+    if (!text_scale_saved && config_value("patches.text-scale-50") == "true") {
+        g_set[kTextScale].index = 0;
+        any = true;
+        host_log("options: the patch text-scale-50 was on; Text scale reads as %s", "50%");
+    }
+    if (!any) return;
+    g_dirty = true;
+    save();
+}
+}  // namespace
+
 void host_options_load() {
     // Once: the setup window (host/launcher.h) loads them before it shows them.
     static bool loaded = false;
@@ -1915,7 +1941,8 @@ void host_options_load() {
                          static_cast<int>(kSkillIssue), static_cast<int>(kFullPhantomHp), static_cast<int>(kAutoReplenish)})
         g_default_index[static_cast<std::size_t>(id)] = g_set[id].index;
     const std::string path = options_path();
-    bool text_scale_saved = false;  // the file has a text_scale (below)
+    bool text_scale_saved = false;  // the file has a text_scale (retired_patches_read)
+    int file_version = 1;           // no file yet: the oldest's, whose settings the config's patches may still hold
     FILE* f = std::fopen(path.c_str(), "r");
     if (f) {
         char line[512];
@@ -1924,7 +1951,6 @@ void host_options_load() {
         bool account = false;  // in [account]: the name and token
         bool graphs = false;   // in [graphs]: where the graphs are (host/perf_graphs.h)
         std::string acct_name, acct_token;
-        int file_version = 1;
         std::string frame_cap_val;
         std::string window_mode_val;
         bool vrr_on = false;  // the old vrr key's On (V-Sync's Variable now)  // its label as saved (Fullscreen was Borderless before version 7)
@@ -2076,15 +2102,6 @@ void host_options_load() {
             g_dirty = true;
             host_log("options: Overlays Auto from an older file reads as None, the default since 2026-12-18");
         }
-        // Until version 10 "Disable Camera Auto Rotation via Movement" was a
-        // patch file too (the same four stores Camera auto-rotate's Off holds,
-        // engine/mouse_camera_step.h): a bbhost.toml that had it on reads as
-        // Off, once - the save's version is what stops a second time.
-        if (file_version < 10 && config_value("patches.disable-camera-auto-rotation") == "true" && g_set[kCamAutoRotate].index != 0) {
-            g_set[kCamAutoRotate].index = 0;
-            g_dirty = true;
-            host_log("options: the patch disable-camera-auto-rotation was on; Camera auto-rotate reads as Off");
-        }
         // Before version 7 Window mode's Fullscreen was borderless: it is
         // Borderless now, and Fullscreen the exclusive mode.
         if (file_version < 7 && window_mode_val == "Fullscreen") {
@@ -2123,14 +2140,7 @@ void host_options_load() {
         }
         host_log("options: read %s", path.c_str());
     }
-    // Text scale was the patch text-scale-50 until 2026-11-13: a player who
-    // had it on keeps 50% (once: the save writes text_scale, which wins from then on).
-    if (!text_scale_saved && config_value("patches.text-scale-50") == "true") {
-        g_set[kTextScale].index = 0;
-        g_dirty = true;
-        save();
-        host_log("options: the patch text-scale-50 was on; Text scale reads as %s", "50%");
-    }
+    retired_patches_read(file_version, text_scale_saved);
     // BBHOST_ACCOUNT=name:token, for a scripted run that must not touch the file.
     if (const char* e = std::getenv("BBHOST_ACCOUNT"); e && e[0]) {
         const std::string v = e;
@@ -3565,6 +3575,14 @@ int host_options_selftest(const std::string& dir) {
     check(text.find("Velocity map") == std::string::npos, "with no Velocity map left in the file");
     check(text.find("\nssr_quality = \"Half\"\n") != std::string::npos, "and ssr_quality = \"Half\" kept");
     check(text.find("debug_camera") == std::string::npos, "and the Debug camera's line, a setting that is gone, left out");
+    // A patch that became a setting: read once, by a file (or none) from before the version that made it one.
+    config_value_set("patches.disable-camera-auto-rotation", "true");
+    g_set[kCamAutoRotate].index = 1;
+    retired_patches_read(10, true);
+    check(g_set[kCamAutoRotate].index == 1, "the retired camera patch leaves a version 10 file's Camera auto-rotate");
+    retired_patches_read(1, true);
+    check(g_set[kCamAutoRotate].index == 0 && std::strcmp(g_set[kCamAutoRotate].values[0], "Off") == 0,
+          "with no options file (or an older one) it reads as Camera auto-rotate Off");
     std::printf("options selftest: %s (%s)\n", failed ? "FAILED" : "passed", path.c_str());
     return failed ? 1 : 0;
 }
