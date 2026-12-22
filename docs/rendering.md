@@ -602,7 +602,8 @@ to run on the GPU - every frame of a movie, copied into its luma and chroma
 textures just before it is drawn - the GPU reads the memory after that copy,
 through its import. A texture made without data is not uploaded from the memory under it,
 which holds nothing of its own - often an older target's pixels: its image is
-cleared to zero, or takes a target drawn there at its size and format
+cleared to zero, takes the colour of the fill its resource was cleared with
+before it had an image, or takes a target drawn there at its size and format
 (`BBHOST_TEX_NODATA=upload` reads the memory as before, `census` counts what
 not reading it would change). A texture known by its GX resource is not
 hashed: only GX's calls change it (`BBHOST_TEX_IDENTITY_HASH=1` hashes it, with

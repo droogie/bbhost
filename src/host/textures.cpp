@@ -357,6 +357,7 @@ struct Surface {
     bool hashed = true;               // its last upload took the two hashes (not one known by identity: no_identity_hash)
     // A GX texture made without data and not mapped since, when this surface was made for it.
     bool nodata = false;
+    bool made_with_fill = false;  // its image made with its resource's pending fill's colour (nodata_first_content_locked)
     std::uint64_t exact_at_ms = 0;
     std::uint64_t checked_at_ms = 0;
     // The command buffer (Gpu::record_serial) this surface was last brought
@@ -3671,8 +3672,36 @@ const int g_nodata = [] {
 // New surfaces of textures made without data: [0] in all, [1] mapped since (uploaded), [2] seeded from a target drawn
 // there, [3] cleared, [4] zeros copied in (compressed), [5] over a drawn target's memory (an upload would have been
 // "STALE?"); the census's: [6] memory as made, [7] written through GX since, [8] written otherwise, [9] not hashed as made.
-std::atomic<std::uint64_t> g_nodata_n[10] = {};
+std::atomic<std::uint64_t> g_nodata_n[11] = {};  // [10]: made with their resource's pending fill's colour
 std::atomic<int> g_nodata_logged{0};
+
+// A new surface's image cleared to `rgba` (zero_new_surface_locked's zero, or its resource's pending fill's colour): a
+// format a clear takes (float_clearable).
+void clear_new_surface_locked(Surface& sf, const float rgba[4]) {
+    begin_recording_locked();
+    render_end_pass_locked();
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = sf.image;
+    b.subresourceRange = range;
+    b.srcAccessMask = 0;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    VkClearColorValue v{};
+    const bool bgra = sf.format == VK_FORMAT_B8G8R8A8_UNORM;
+    v.float32[0] = bgra ? rgba[2] : rgba[0];
+    v.float32[1] = rgba[1];
+    v.float32[2] = bgra ? rgba[0] : rgba[2];
+    v.float32[3] = rgba[3];
+    rec().clear_color_image(sf.image, VK_IMAGE_LAYOUT_GENERAL, v, 1, &range);
+    b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
 
 void zero_new_surface_locked(Surface& sf) {
     begin_recording_locked();
@@ -3735,6 +3764,8 @@ void census_2d_locked(const Surface& sf) {
     }
 }
 
+bool fill_at_make_on();  // (BBHOST_FILL_AT_MAKE, beside take_pending_fill_locked below)
+bool float_clearable(VkFormat f);  // (below, beside textures_fill_surfaces_locked)
 // True: the surface's first content is made here (no upload); false: upload_surface uploads it.
 bool nodata_first_content_locked(Surface& sf) {
     if (!by_identity(sf) || g_nodata == kNodataUpload || !sf.total_src) return false;
@@ -3743,6 +3774,31 @@ bool nodata_first_content_locked(Surface& sf) {
     g_nodata_n[0].fetch_add(1, std::memory_order_relaxed);
     const RtImage* over = rt_overlapping_locked(sf.base, sf.total_src);
     if (over) g_nodata_n[5].fetch_add(1, std::memory_order_relaxed);
+    // The fill its resource was cleared with, which met no image (host/fill_pending.h), its last write: the image is made
+    // with the fill's colour. Not uploaded from the memory the fill never wrote - noted as a GPU write over it all the
+    // same, so the upload would have waited for it - nor cleared again by take_pending_fill_locked once it is in the
+    // cache. A format a clear does not take keeps the upload and that clear after it.
+    float rgba[4];
+    if (g_nodata != kNodataCensus && fill_at_make_on() && sf.block == 1 && float_clearable(sf.format) && sf.image &&
+        render_pending_fill_for_locked(sf.base, sf.total_src, r.gen, r.write_seq, rgba)) {
+        clear_new_surface_locked(sf, rgba);
+        sf.nodata = true;
+        sf.made_with_fill = true;
+        sf.gpu_written = true;  // the image is the storage from here, as a fill over a texture makes it (textures_fill_surfaces_locked)
+        sf.watched = false;
+        sf.hashed = false;
+        sf.exact_at_ms = sf.checked_at_ms = now_ms();
+        g_nodata_n[10].fetch_add(1, std::memory_order_relaxed);
+        tex_event(sf.base, sf.total_src, "made without data 0x%llx %ux%u vkformat %d: made with its pending fill's colour %g %g %g %g, not uploaded",
+                  static_cast<unsigned long long>(sf.base), sf.width, sf.height, static_cast<int>(sf.format), rgba[0], rgba[1], rgba[2], rgba[3]);
+        static std::atomic<int> logs{0};
+        if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            host_log("texture: 0x%llx %ux%u vkformat %d made without data after the fill its GX resource was cleared with: made with the "
+                     "fill's colour %g %g %g %g, not uploaded", static_cast<unsigned long long>(sf.base), sf.width, sf.height,
+                     static_cast<int>(sf.format), rgba[0], rgba[1], rgba[2], rgba[3]);
+        }
+        return true;
+    }
     // A Map or a copy wrote its memory since, or a copy is still to land on it: that is its content.
     if (gx_written::first_content_from_memory(r.write_seq, gpu_writes_pending_locked(sf.base, sf.total_src))) {
         g_nodata_n[1].fetch_add(1, std::memory_order_relaxed);
@@ -5546,8 +5602,9 @@ const bool g_fill_at_make = [] {
     const char* e = std::getenv("BBHOST_FILL_AT_MAKE");
     return !(e && e[0] == '0');
 }();
+bool fill_at_make_on() { return g_fill_at_make; }
 void take_pending_fill_locked(const Surface& sf) {
-    if (!g_fill_at_make || !sf.total_src) return;
+    if (!g_fill_at_make || !sf.total_src || sf.made_with_fill) return;  // (one made with the fill's colour has it)
     GxResourceInfo r;
     if (!gx_resource_at(sf.base, 1, &r) || r.memory != sf.base || r.type < 2) return;
     float rgba[4];
@@ -8232,9 +8289,9 @@ void textures_report() {
         using ull = unsigned long long;
         auto n = [](int k) { return static_cast<ull>(g_nodata_n[k].load()); };
         host_log("texture: made without data (BBHOST_TEX_NODATA=%s): new surfaces %llu - written since (a Map or a copy), uploaded %llu; "
-                 "seeded from a target drawn there %llu; images cleared to zero instead of uploaded %llu, zeros copied in (compressed) %llu; "
-                 "over a drawn target's memory %llu%s",
-                 g_nodata == kNodataSkip ? "skip" : g_nodata == kNodataUpload ? "upload" : "census", n(0), n(1), n(2), n(3), n(4), n(5),
+                 "seeded from a target drawn there %llu; made with their resource's pending fill's colour %llu; images cleared to zero "
+                 "instead of uploaded %llu, zeros copied in (compressed) %llu; over a drawn target's memory %llu%s",
+                 g_nodata == kNodataSkip ? "skip" : g_nodata == kNodataUpload ? "upload" : "census", n(0), n(1), n(2), n(10), n(3), n(4), n(5),
                  g_nodata == kNodataCensus ? "" : " (census: BBHOST_TEX_NODATA=census)");
         if (g_nodata == kNodataCensus) {
             host_log("texture: census: made without data, at the first upload: memory as made %llu, written through GX's Map since %llu, written with "
