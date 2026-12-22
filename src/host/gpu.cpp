@@ -12403,6 +12403,10 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
             g_cs_lean_dispatches.fetch_add(1, std::memory_order_relaxed);
         }
     }
+    if (!lean && pl.walking_failed) {
+        g.failures.fetch_add(1);
+        return false;
+    }
     if (!lean && pl.walking_deferred) {
         // Its walking variant, at the first dispatch that needs it (walking_compute_make): on the command processor,
         // once.
@@ -12414,7 +12418,8 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
         if (!failed.empty() || !pl.pipeline) {
             host_log("gpu: shader %s: its walking variant's %s failed; the dispatches that need it are skipped", pl.name.c_str(),
                      failed.empty() ? "pipeline" : failed.c_str());
-            pl.failed = true;
+            pl.walking_failed = true;
+            g.failures.fetch_add(1);
             return false;
         }
         static std::atomic<int> said{0};

@@ -301,6 +301,7 @@ struct ComputePipeline {
     // when there is a lean one (gpu.cpp walking_compute_make): its program and
     // options for that, `meta` holding its module's words already.
     bool walking_deferred = false;
+    bool walking_failed = false;  // it could not be made: the dispatches that need it are skipped, the lean one's go on
     std::vector<std::uint32_t> walk_words;
     gcn::TranslateOptions walk_options;
     std::string name;
