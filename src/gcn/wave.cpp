@@ -483,6 +483,47 @@ SpillCells spill_cells(const Program& program) {
     return out;
 }
 
+bool interp_index_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_INTERP_INDEX");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
+float test_interp_scale() {
+    static const float scale = [] {
+        const char* e = std::getenv("BBHOST_TEST_INTERP_ERROR");
+        return 1.0f - static_cast<float>(e ? std::atoi(e) : 0) / 16777216.0f;
+    }();
+    return scale;
+}
+
+std::set<std::uint32_t> interp_indices(const Program& program) {
+    std::set<std::uint32_t> out;
+    const auto branch = [](const Inst& in) { return in.enc == Enc::SOPP && (in.op == 2 || (in.op >= 4 && in.op <= 9)); };
+    std::set<std::uint32_t> starts;  // blocks: where a branch lands, and past one
+    for (const Inst& in : program.insts) {
+        if (!branch(in)) continue;
+        starts.insert(in.offset + 4 + static_cast<std::uint32_t>(in.imm) * 4);
+        starts.insert(in.offset + in.size * 4u);
+    }
+    std::bitset<256> input;  // the VGPRs that hold an input as it was interpolated
+    for (const Inst& in : program.insts) {
+        if (starts.count(in.offset)) input.reset();
+        if (in.enc == Enc::VINTRP) {
+            input[in.dst & 0xff] = in.op != 0;  // v_interp_p1_f32 leaves half the sum
+            continue;
+        }
+        const bool plain = in.enc == Enc::VOP1 || (in.enc == Enc::VOP3 && !in.abs && !in.neg && !in.omod && !in.clamp);
+        if (plain && (in.enc == Enc::VOP1 ? in.op : in.op - 0x180) == 7 && in.src0 >= 256 && input[in.src0 - 256]) out.insert(in.offset);
+        const VgprWrite w = vgpr_write(in);
+        if (w.all) input.reset();
+        for (int v = w.first; v < w.first + w.count && v < 256; ++v) input.reset(static_cast<std::size_t>(v));
+    }
+    return out;
+}
+
 std::uint32_t pixel_wave64_needs(const Program& program, const std::set<std::uint32_t>& cell_reads) {
     const std::vector<Inst>& insts = program.insts;
     const std::size_t n = insts.size();

@@ -35,6 +35,8 @@ constexpr std::uint32_t kExec = 126, kM1 = 193;                     // EXEC, the
 std::uint32_t writelane(std::uint32_t v, std::uint32_t s, std::uint32_t lane) { return vop2(2, v, 128 + lane, s); }
 std::uint32_t readlane(std::uint32_t s, std::uint32_t v, std::uint32_t lane) { return vop2(1, s, 128 + lane, 256 + v); }
 
+std::uint32_t vintrp(std::uint32_t op, std::uint32_t vdst) { return 0xc8000000u | vdst << 18 | op << 16 | (op ? 1u : 0u); }  // v_interp_p1/p2/mov vdst, attr0.x
+
 gcn::Program program(const std::vector<std::uint32_t>& words) { return gcn::decode(words.data(), words.size()); }
 std::uint32_t needs(const gcn::Program& p, bool cells) {
     return gcn::pixel_wave64_needs(p, cells ? gcn::spill_cells(p).reads : std::set<std::uint32_t>{});
@@ -93,10 +95,29 @@ void synthetic() {
 
 }  // namespace
 
+// The conversions of an interpolated input to an integer (interp_indices): only
+// of the input as it came, in the block that interpolated it.
+void instance_numbers() {
+    const std::uint32_t cvt = vop1(7, 3, 256 + 2), p1 = vintrp(0, 2), p2 = vintrp(1, 2);  // v_cvt_u32_f32 v3, v2; attr0.x into v2
+    const auto found = [](const std::vector<std::uint32_t>& w) { return gcn::interp_indices(program(w)); };
+    expect(found({p1, p2, cvt, kEndpgm}) == std::set<std::uint32_t>{8}, "an input converted as it came");
+    expect(found({p1, p2, sopp(12, 0x0f70), vop1(1, 5, 128), cvt, kEndpgm}).size() == 1, "a wait and another register's write between");
+    expect(found({vintrp(2, 2), cvt, kEndpgm}).size() == 1, "v_interp_mov_f32");
+    expect(found({p1, p2, cvt, cvt, kEndpgm}).size() == 2, "converted twice");
+    expect(found({p1, cvt, kEndpgm}).empty(), "v_interp_p1_f32 alone is not the input");
+    expect(found({p1, p2, vop1(1, 2, 128), cvt, kEndpgm}).empty(), "a register written since");
+    expect(found({p1, p2, vop2(8, 2, 2, 256 + 2), cvt, kEndpgm}).empty(), "the input squared");
+    expect(found({p1, p2, sopp(4, 1), vop1(1, 2, 128), cvt, kEndpgm}).empty(), "past a branch");
+    expect(found({p1, p2, 0xd3000000u | 0x187u << 17 | 3u, 256u + 2, kEndpgm}).size() == 1, "the VOP3 form");
+    expect(found({p1, p2, 0xd3000000u | 0x187u << 17 | 1u << 8 | 3u, 256u + 2, kEndpgm}).empty(), "its magnitude");
+    expect(found({p1, p2, vop1(8, 3, 256 + 2), kEndpgm}).empty(), "a signed conversion");
+}
+
 int main(int argc, char** argv) {
     synthetic();
+    instance_numbers();
     // The game's pixel shaders, when the dump is there.
-    std::size_t programs = 0, readlanes = 0, cell_reads = 0;
+    std::size_t programs = 0, readlanes = 0, cell_reads = 0, index_programs = 0;
     const char* bundles[] = {"gxdecal", "gxffxshader", "gxflvershader", "gxgui", "gxposteffect", "gxrenderershader", "gxshader"};
     std::set<std::vector<std::uint32_t>> seen;
     for (const char* name : bundles) {
@@ -121,12 +142,15 @@ int main(int argc, char** argv) {
             failures += n != 0;
             for (const gcn::Inst& in : p.insts) readlanes += (in.enc == gcn::Enc::VOP2 && in.op == 1) || (in.enc == gcn::Enc::VOP3 && in.op == 0x101);
             cell_reads += cells.reads.size();
+            index_programs += !gcn::interp_indices(p).empty();
             ++programs;
         }
     }
     if (programs) {
         expect(cell_reads == readlanes, "every v_readlane_b32 of the game reads a cell");
-        std::printf("gcn_wave_test: %zu pixel programs of the game at wave32, %zu of %zu readlanes from cells\n", programs, cell_reads, readlanes);
+        expect(index_programs > 0, "the game's instanced models read their instance's number");
+        std::printf("gcn_wave_test: %zu pixel programs of the game at wave32, %zu of %zu readlanes from cells, %zu read an instance's number\n", programs, cell_reads,
+                    readlanes, index_programs);
     }
     if (failures) return 1;
     std::printf("gcn_wave_test ok\n");

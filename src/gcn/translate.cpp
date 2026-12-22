@@ -84,7 +84,7 @@ std::string translation_switches() {
     std::string s = std::string("offsets=") + (runtime_sample_offsets() ? "1" : "0") + ";half_rtz=" + (native_half_rtz() ? "1" : "0") +
                     ";export_rtz=" + (export_rtz_mode() == ExportRtz::kByTarget ? "1" : export_rtz_mode() == ExportRtz::kDecode ? "0" : export_rtz_mode() == ExportRtz::kOld ? "old" : "mask") + ";legacy_mul=" + (legacy_mul_plain() ? "plain" : legacy_mul_min_form() ? "min" : "select") + ";";
     for (const char* name : {"BBHOST_DST_SEL_BRANCH", "BBHOST_LOOP_BLOCKS", "BBHOST_LOOP_REACH", "BBHOST_SPILL_CELLS", "BBHOST_COPY_DEFS", "BBHOST_CB_RANGED", "BBHOST_BOUND_STORES",
-                             "BBHOST_TBUFFER_DST_SEL", "BBHOST_LIFT_BRANCH", "BBHOST_GS_DEBUG"}) {
+                             "BBHOST_TBUFFER_DST_SEL", "BBHOST_LIFT_BRANCH", "BBHOST_GS_DEBUG", "BBHOST_INTERP_INDEX", "BBHOST_TEST_INTERP_ERROR"}) {
         s += env(name);
     }
     if (cb_uniform_range_check()) s += "cb_range=1;";
@@ -652,6 +652,7 @@ struct Translator {
     // - which holds it only where lane L has a pixel. BBHOST_SPILL_CELLS=0:
     // every read is a shuffle, as before.
     SpillCells spill;
+    std::set<std::uint32_t> index_inputs;  // a pixel shader's conversions of an instance's number (gcn/wave.h interp_indices)
     std::map<std::pair<int, int>, Id> cell_vars;
     Id spill_cell(int vgpr, int lane) {
         auto [it, fresh] = cell_vars.try_emplace({vgpr, lane}, 0);
@@ -1744,7 +1745,8 @@ struct Translator {
         case 5: return done_f(i2f(s0));
         case 6: return done_f(u2f(s0));
         case 7: {  // v_cvt_u32_f32 (saturating, NaN -> 0)
-            const Id x = F0();
+            Id x = F0();
+            if (index_inputs.count(in.offset)) x = fadd(x, cf(kInterpIndexBias));  // an instance's number (gcn/wave.h interp_indices)
             const Id c = m.ext_inst(t_f32, spv::GlslFClamp, {x, cf(0.0f), cf(4294967040.0f)});
             return done_u(sel(isnan(x), c_zero_u, f2u(c)));
         }
@@ -3802,8 +3804,9 @@ struct Translator {
 
     // ---- interpolation and export
     void vintrp(const Inst& in) {
-        const Id v = in_value(in.attr);
-        write_v(in.dst, u(extract(t_f32, v, in.attr_chan)));
+        Id v = extract(t_f32, in_value(in.attr), in.attr_chan);
+        if (test_interp_scale() != 1.0f && !((opt.ps_flat_mask >> in.attr) & 1)) v = fmul(v, cf(test_interp_scale()));
+        write_v(in.dst, u(v));
     }
     void exp(const Inst& in) {
         std::vector<Id> comps(4, cf(0.0f));
@@ -4106,6 +4109,7 @@ struct Translator {
         m.memory_model(5348 /* PhysicalStorageBuffer64 */, 1 /* GLSL450 */);
         setup_types();
         if (spill_cells_on()) spill = spill_cells(prog);
+        if (opt.stage == Stage::Pixel && interp_index_on()) index_inputs = interp_indices(prog);
         native_rtz = native_half_rtz() && program_allows_native_half_rtz(prog);
         if (native_rtz) {
             m.capability(spv::CapFloat16);
