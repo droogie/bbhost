@@ -509,27 +509,32 @@ windows are then only the fallback for what is not moved yet. The Steam Deck
 kit turns it on: there the
 memory shared with the GPU stays under the driver's budget and the start is
 about 3 s sooner, at the same frame rate (its device-local twins, below, stay
-off: on an APU they are the same memory plus copies). One such move,
-off while it is measured: `BBHOST_GX_TWINS=1` keeps the GX buffers the GPU
-writes - particle state, append buffers and their counters, arguments a
-dispatch fills - in device memory, as a copy made at the buffer's first GPU
-use that every GPU use reads and writes from then on; nothing copies their
-guest bytes on the CPU after that, and anything that would read them from
-guest memory (a page-table walk, a texture over one) has the copy written
-back first. `BBHOST_GX_TWINS=2` adds the buffers GX writes with GPU copies:
-a dynamic buffer's renamed bytes written back to its own address, a constant
-buffer's update (a world has about 3,800 of them, 4 MB, kept in shared
-device-memory blocks). The GPU particles' buffers alone are kept that way by
-default on a discrete GPU (`BBHOST_PARTICLE_TWINS`: `0` keeps them in guest
-memory, `1` makes them twins on any GPU): a buffer becomes one once a
-dispatch that counts in GDS binds it - its records, and whatever else that
-dispatch reads and stores - from the next command buffer on; the counter
-words, past the records, stay in guest memory. In guest memory the particle
-update read and wrote its 176-byte records across the bus at about 0.2 µs a
-particle: 7.4 ms of an RTX 4070 a frame in Vicar Amelia's room (73 fps
-uncapped at 1080p), against 0.14 ms as twins (161 fps). An integrated GPU's
-device memory is the host's own, so there they stay in guest memory, as they
-do under a capture. Every buffer binding asks the twins first; one that meets
+off: on an APU they are the same memory plus copies). One such move
+keeps the GX buffers shaders write - the GPU particles' records, the append
+counters GX puts past them, the arguments a count is copied into - in device
+memory, as a copy (a twin) made at each buffer's first GPU use that every GPU
+use reads and writes from then on. Nothing copies their guest bytes on the
+CPU after that, and anything that would read them from guest memory (a
+page-table walk, a texture over one) has the twin written back first. It is
+on for a discrete GPU (`BBHOST_PARTICLE_TWINS`: `0` keeps them in guest
+memory, `1` makes them on any GPU). In guest memory the particle update read
+and wrote its 176-byte records across the bus at about 0.2 µs a particle:
+7.4 ms of an RTX 4070 a frame in Vicar Amelia's room (73 fps uncapped at
+1080p), against 0.14 ms as twins (161 fps). An integrated GPU's device memory
+is the host's own, so there they stay in guest memory, as they do under a
+capture. A buffer's twin holds what GX allocated for it, so the counter word
+past its records too, and serves a binding of a whole 16 bytes over a
+dispatch's 12 argument bytes; a buffer only counts are copied into gets one
+from the command buffer after its first count on. `BBHOST_COUNTER_TWINS=0` is
+v0.2.40's version: a buffer becomes a twin once a dispatch that counts in GDS
+binds it, and the counters and arguments stay in guest memory. The particles'
+draws read nothing else there: their first stage's ring to the geometry
+shader, which GX binds at 4 MB, is written by nothing once that stage is
+lifted (its stores are its outputs), so it is neither looked up nor imported.
+`BBHOST_GX_TWINS=2` adds the buffers GX writes with GPU copies: a dynamic
+buffer's renamed bytes written back to its own address, a constant buffer's
+update (a world has about 3,800 of them, 4 MB, kept in shared device-memory
+blocks). Every buffer binding asks the twins first; one that meets
 no twin and no armed buffer - nearly all of a frame's - is answered from a
 sorted list of their ranges' union instead of two map walks
 (`BBHOST_TWIN_FAST_MISS`: `0` walks the maps for every lookup, `check` does

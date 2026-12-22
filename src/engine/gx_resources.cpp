@@ -792,8 +792,11 @@ void register_holder(std::uint64_t key, std::uint64_t holder, Kind kind, bool in
         std::uint8_t bind = 0;
         rd(holder + 0x3b, &bind);
         host_gpu_import_prefetch(e.info.memory, e.info.bytes, e.info.usage, bind);
-        // BBHOST_GX_TWINS=1: one the GPU writes gets a device-local twin at its first use.
-        host_gpu_gx_buffer_made(e.info.memory, e.info.bytes, e.info.usage, bind, e.info.gen);
+        // BBHOST_GX_TWINS=1: one the GPU writes gets a device-local twin at its first use. +0x30: what its allocation
+        // took (0x256d420), its append counter's word in the last 8 bytes of it.
+        std::uint32_t allocated = 0;
+        rd(holder + 0x30, &allocated);
+        host_gpu_gx_buffer_made(e.info.memory, e.info.bytes, e.info.usage, bind, e.info.gen, allocated);
     }
     // Stage 4b.3c (host/gxvk_homes.h): its memory is this resource's now - a home over it (its buffer's end unseen)
     // ends, before this resource's own home, if it gets one, is made.

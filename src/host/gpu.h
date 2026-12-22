@@ -528,8 +528,10 @@ void host_gpu_recorder_test_rest(int rest);
 // A GX buffer was made over [memory, memory + bytes) with this usage, these
 // bind flags and the registry's generation: with BBHOST_GX_TWINS=1 one the
 // GPU writes (usage default, unordered-access bind) gets a device-local twin
-// at its first GPU use (gpu.cpp, gx twins). Any thread, any lock.
-void host_gpu_gx_buffer_made(std::uint64_t memory, std::uint64_t bytes, std::uint8_t usage, std::uint8_t bind, std::uint64_t gen);
+// at its first GPU use (gpu.cpp, gx twins). `allocated`: the bytes its
+// allocation took - GX keeps an append buffer's counter word at its end.
+// Any thread, any lock.
+void host_gpu_gx_buffer_made(std::uint64_t memory, std::uint64_t bytes, std::uint8_t usage, std::uint8_t bind, std::uint64_t gen, std::uint64_t allocated);
 // A Map of that buffer handed out its own memory: the CPU writes it in place
 // (gx twins keep no device-local copy of it).
 void host_gpu_gx_buffer_mapped_own(std::uint64_t memory, std::uint64_t bytes, std::uint64_t gen);

@@ -92,6 +92,12 @@ struct BufferBinding {
     // element at a byte offset (Translator::bound_compute_access): the host
     // binds it with a stride that is not whole dwords too (a byte table).
     bool bytes = false;
+    // The module the host draws with reaches nothing through it (its functions
+    // never name the binding: spirv_named_buffers), so what it stands for is
+    // not looked up and the stand-in is bound. Set by the host on a pipeline's
+    // own copy, never by a translation: a geometry-shader draw's ES, whose
+    // lift makes its ring's stores outputs, still lists the ring.
+    bool unread = false;
 };
 // A V#'s range in dwords as GCN checks a buffer load against it, from its
 // words 1 (stride in [29:16]) and 2 (num_records): num_records bytes, times the
@@ -773,6 +779,12 @@ inline std::uint32_t cb_uniform_layout_binding(std::uint32_t n) {
 // binding kBindingStorageBuffer0 + n, n < 64, of a variable in the Uniform
 // storage class (a lift's, or DXC's module of its HLSL).
 std::uint64_t spirv_uniform_cb_bindings(const std::vector<std::uint32_t>& spirv);
+// The Binding numbers of descriptor set `set`'s storage buffers that an
+// instruction of the module's functions names, ascending. One that is declared
+// and only listed in the entry point's interface is not among them. (A literal
+// that happens to equal a variable's id counts as naming it: the answer may
+// hold a binding nothing reads, never miss one something does.)
+std::vector<std::uint32_t> spirv_named_buffers(const std::vector<std::uint32_t>& spirv, std::uint32_t set);
 
 TranslateResult translate(const Program& program, const TranslateOptions& options);
 // A pixel module that ends invocations (OpKill, OpTerminateInvocation) without

@@ -25,6 +25,33 @@
 
 namespace twins {
 
+// What a buffer's twin holds: a buffer of `bytes` whose allocation took
+// `allocated` (0: not known).
+//   own    the memory that is the buffer's - filled from, copied back to and
+//          looked up by address: its bytes, and for one shaders write what GX
+//          allocates past them. An unordered-access buffer's allocation is 16
+//          bytes longer, zeroed at creation (0x256d420), and its append
+//          counter is the allocation's last 8 (0x256e1c0).
+//   reach  what a binding may ask of it: `own` up to a whole 16 bytes. A
+//          shader binds a dispatch's three argument dwords as 16 bytes; where
+//          the next buffer was allocated right after them, the last 4 are
+//          that one's, so nothing is looked up by them.
+struct Extent {
+    std::uint64_t own = 0, reach = 0;
+};
+constexpr std::uint64_t kCounterTail = 16;  // the least an unordered-access buffer's allocation is longer by
+constexpr std::uint64_t kTailMost = 4096;   // more than this past its bytes is not understood: the bytes alone
+inline Extent extent_of(std::uint64_t bytes, std::uint64_t allocated) {
+    const bool tail = allocated >= bytes + kCounterTail && allocated <= bytes + kTailMost;
+    const std::uint64_t own = tail ? allocated : bytes;
+    return {own, (own + 15) & ~std::uint64_t{15}};
+}
+// [va, va + bytes) asked of the buffer at `memory`: from an address of its
+// own, no further than its reach.
+inline bool serves(std::uint64_t memory, std::uint64_t own, std::uint64_t reach, std::uint64_t va, std::uint64_t bytes) {
+    return va >= memory && va < memory + own && va + bytes <= memory + reach;
+}
+
 // A map by guest address whose inserts and erases count in shape(): what a
 // filter built from it must be rebuilt for. A value may change through an
 // iterator, never the range it stands for (the key, and a twin's bytes).
@@ -67,20 +94,20 @@ private:
 };
 
 // [va, va + bytes) inside the live twin at or below va (each value has its
-// guest range's .bytes): the twin that serves it, else end().
+// guest range's .own and .bytes, its reach): the twin that serves it, else end().
 template <class LiveMap>
 typename LiveMap::const_iterator live_holding(const LiveMap& live, std::uint64_t va, std::uint64_t bytes) {
     auto lt = live.upper_bound(va);
     if (lt == live.begin()) return live.end();
     --lt;
-    return va >= lt->first && va + bytes <= lt->first + lt->second.bytes ? lt : live.end();
+    return serves(lt->first, lt->second.own, lt->second.bytes, va, bytes) ? lt : live.end();
 }
 
-// [va, va + bytes) meets a live twin's range.
+// [va, va + bytes) meets a live twin's buffer.
 template <class LiveMap>
 bool live_meets(const LiveMap& live, std::uint64_t va, std::uint64_t bytes) {
     auto it = live.upper_bound(va);
-    return (it != live.begin() && va < std::prev(it)->first + std::prev(it)->second.bytes) || (it != live.end() && it->first < va + bytes);
+    return (it != live.begin() && va < std::prev(it)->first + std::prev(it)->second.own) || (it != live.end() && it->first < va + bytes);
 }
 
 // [va, va + bytes) meets one of the ranges (start -> end): the armed filter.

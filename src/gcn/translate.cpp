@@ -5200,6 +5200,34 @@ std::uint64_t spirv_uniform_cb_bindings(const std::vector<std::uint32_t>& spirv)
     return mask;
 }
 
+std::vector<std::uint32_t> spirv_named_buffers(const std::vector<std::uint32_t>& spirv, std::uint32_t set) {
+    std::unordered_map<std::uint32_t, std::uint32_t> binding, in_set;  // id -> its decoration
+    std::vector<std::uint32_t> vars;                                   // StorageBuffer variables
+    std::vector<std::uint32_t> named;
+    bool in_function = false;
+    for (std::size_t i = 5; i < spirv.size();) {
+        const std::uint32_t n = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (!n || i + n > spirv.size()) break;
+        if (op == 54 /* OpFunction */) in_function = true;
+        if (!in_function) {
+            if (op == 71 /* OpDecorate */ && n >= 4 && spirv[i + 2] == 33 /* Binding */) binding[spirv[i + 1]] = spirv[i + 3];
+            if (op == 71 && n >= 4 && spirv[i + 2] == 34 /* DescriptorSet */) in_set[spirv[i + 1]] = spirv[i + 3];
+            if (op == 59 /* OpVariable */ && n >= 4 && spirv[i + 3] == 12 /* StorageBuffer */) vars.push_back(spirv[i + 2]);
+        } else {
+            for (std::uint32_t k = 1; k < n; ++k) {
+                if (std::find(vars.begin(), vars.end(), spirv[i + k]) == vars.end()) continue;
+                const auto b = binding.find(spirv[i + k]), s = in_set.find(spirv[i + k]);
+                if (b != binding.end() && (s == in_set.end() ? 0 : s->second) == set) named.push_back(b->second);
+            }
+        }
+        if (op == 56 /* OpFunctionEnd */) in_function = false;
+        i += n;
+    }
+    std::sort(named.begin(), named.end());
+    named.erase(std::unique(named.begin(), named.end()), named.end());
+    return named;
+}
+
 bool spirv_early_tests_matter(const std::vector<std::uint32_t>& spirv) {
     bool kill = false, depth = false;
     for (std::size_t i = 5; i < spirv.size();) {

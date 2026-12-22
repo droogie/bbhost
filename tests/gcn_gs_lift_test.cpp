@@ -207,6 +207,7 @@ void report_reference(const char* what, const Shader& s, const gcn::TranslateRes
 }
 
 void splice(const Shader& gs, const gcn::LiftResult& el, const gcn::LiftResult& glr, bool particle);
+void ring_unread(const Shader& es, const gcn::GsLift& gl);
 
 // ---- the particle systems: an ES and a GS each ----
 void particles(const std::vector<Shader>& all) {
@@ -254,6 +255,7 @@ void particles(const std::vector<Shader>& all) {
             for (const std::string& line : el.proof) std::printf("    %s\n", line.c_str());
         }
         CHECK(el.ok());
+        ring_unread(*es, gl);
         through_hlsl(el, "ES " + es->name);
         const gcn::LiftResult glr = gcn::lift_gs_shader(gs->program, go, gref, gl);
         if (lifted(glr, "GS " + gs->name)) {
@@ -268,6 +270,39 @@ void particles(const std::vector<Shader>& all) {
         const bool particle = std::strstr(p.gs, "StandardParticle") || std::strstr(p.gs, "SparkParticle");
         if (el.ok() && glr.ok()) splice(*gs, el, glr, particle);
     }
+}
+
+// The ES as the renderer binds it (its buffers in set 4, all of them storage buffers): its lift names every buffer it
+// loads vertices or constants from and none it stores to - the ring, whose stores are its outputs -, which the renderer
+// then does not look up (gcn::spirv_named_buffers, render.cpp gs_es_unread_ring).
+void ring_unread(const Shader& es, const gcn::GsLift& gl) {
+    gcn::TranslateOptions o = stage_options(es, gcn::TranslateOptions::GsRole::None);
+    o.descriptor_set = 4;
+    o.cb_ssbo = true;
+    o.cb_no_fallback = true;
+    o.cb_descriptor_set = 4;
+    o.cb_binding_base = 2;
+    o.cb_bias_zero = false;
+    const gcn::TranslateResult ref = gcn::translate(es.program, o);
+    CHECK(ref.ok());
+    gcn::TranslateOptions eo = o;
+    eo.gs_role = gcn::TranslateOptions::GsRole::EsVertex;
+    const gcn::LiftResult el = gcn::lift_es_shader(es.program, eo, ref, gl);
+    CHECK(el.ok());
+    if (!ref.ok() || !el.ok()) return;
+    const std::vector<std::uint32_t> in_lift = gcn::spirv_named_buffers(el.spirv, 4), in_ref = gcn::spirv_named_buffers(ref.spirv, 4);
+    std::size_t rings = 0, read = 0;
+    for (const gcn::BufferBinding& b : ref.buffers) {
+        const bool named = std::binary_search(in_lift.begin(), in_lift.end(), b.binding);
+        CHECK(std::binary_search(in_ref.begin(), in_ref.end(), b.binding));  // the reference reaches every buffer it lists
+        // (The user-data table may go unnamed too, where the ring's V# is all it was read for.)
+        CHECK(b.written ? !named : named || b.pointer);
+        rings += b.written ? 1 : 0;
+        read += named ? 1 : 0;
+    }
+    CHECK(in_lift.size() == read);  // and nothing it does not list
+    CHECK(gcn::spirv_named_buffers(el.spirv, 0).empty());
+    std::printf("  its buffers: %zu, %zu read, %zu stored to and never named by the lift\n", ref.buffers.size(), read, rings);
 }
 
 void dump_words(const std::vector<std::uint32_t>& w, const std::string& name) {

@@ -1309,6 +1309,7 @@ std::atomic<std::uint64_t> g_gs_drawn{0};
 // vertices each) and the most particles one had room for.
 std::atomic<std::uint64_t> g_gs_vs_draws{0}, g_gs_vs_vertices{0};
 std::atomic<std::uint32_t> g_gs_vs_capacity_max{0};
+std::atomic<std::uint64_t> g_unread_buffers{0};  // bindings nothing is reached through (gs_es_unread_ring): the stand-in bound
 // Of them, those of a strip GS with an emit gate (GfxPipeline::gs_gate): with
 // the gate shut (each particle's first gs_gate.vertices drawn), open, or its
 // dword not read (both drawn whole).
@@ -7105,6 +7106,28 @@ VkDescriptorSetLayout gs_es_set_layout(const gcn::TranslateResult& es) {
     return layout;
 }
 
+// The buffers a geometry-shader pipeline's ES stores to and its module (`spirv`) never names: its ring to the GS. The
+// reference translation stores through the ring's V#; the lift makes those stores outputs (the GS's inputs, or the one
+// vertex stage's own array), so nothing is written there - and each draw imported the ring's 4 MiB of guest memory for
+// it and marked its 1,024 pages written by the GPU. `first`: the module just lifted; else the one spliced from it, which
+// may only take one back.
+void gs_es_unread_ring(GfxPipeline& pl, const std::vector<std::uint32_t>& spirv, bool first) {
+    const std::vector<std::uint32_t> named = gcn::spirv_named_buffers(spirv, kTessNativeSet);
+    // The module numbers its buffers as the translation does, or nothing is known of it.
+    for (const std::uint32_t n : named) {
+        bool known = false;
+        for (const gcn::BufferBinding& b : pl.gs_es.meta().buffers) known |= b.binding == n;
+        if (!known) {
+            for (gcn::BufferBinding& b : pl.gs_es.fresh().buffers) b.unread = false;
+            return;
+        }
+    }
+    for (gcn::BufferBinding& b : pl.gs_es.fresh().buffers) {
+        const bool unread = b.written && !std::binary_search(named.begin(), named.end(), b.binding);
+        b.unread = first ? unread : b.unread && unread;
+    }
+}
+
 // A geometry-shader pipeline's ES: lifted as the vertex stage with its own
 // params and buffers in set 4, or the pipeline is not built (`why`).
 bool build_gs_es_stage(GfxPipeline& pl, const DrawState& s, const VertexInputPlan* vertex_input, std::string& why) {
@@ -7157,6 +7180,7 @@ bool build_gs_es_stage(GfxPipeline& pl, const DrawState& s, const VertexInputPla
     pl.gs_es.fresh() = ref;
     pl.gs_es.fresh().spirv = std::move(lifted.spirv);
     pl.gs_es.lifted = true;
+    gs_es_unread_ring(pl, pl.gs_es.meta().spirv, true);
     dump_spirv(pl.name + "-gs-es", pl.gs_es.meta().spirv);
     if (!make_module(pl.gs_es.meta().spirv, pl.gs_es.module)) {
         why = "ES module";
@@ -7503,6 +7527,7 @@ bool build_gs_vertex_stage(GfxPipeline& pl, std::string& why) {
         why = "its vertex stage's module";
         return false;
     }
+    gs_es_unread_ring(pl, st.spirv, false);
     pl.gs_vertices = st.vertices;
     pl.gs_strip = st.strip;
     pl.gs_as_vs = true;
@@ -16800,10 +16825,11 @@ void render_report() {
             host_log("render: of them as one vertex stage (the GPU particles' default; BBHOST_GX_PARTICLES=gs draws them with the geometry "
                      "shader): %llu, their emitters' room %llu vertices, the most room %u particles; of a GS with an emit gate %llu with "
                      "it shut (a particle's first vertices drawn), %llu open, %llu whose gate was not read (BBHOST_GX_PARTICLE_GATE=0: "
-                     "every one whole)",
+                     "every one whole); ring bindings not looked up, as the stage stores nothing there: %llu",
                      static_cast<unsigned long long>(g_gs_vs_draws.load()), static_cast<unsigned long long>(g_gs_vs_vertices.load()),
                      g_gs_vs_capacity_max.load(), static_cast<unsigned long long>(g_gs_gate_shut.load()),
-                     static_cast<unsigned long long>(g_gs_gate_open.load()), static_cast<unsigned long long>(g_gs_gate_unread.load()));
+                     static_cast<unsigned long long>(g_gs_gate_open.load()), static_cast<unsigned long long>(g_gs_gate_unread.load()),
+                     static_cast<unsigned long long>(g_unread_buffers.load()));
         }
     }
     {
@@ -20057,6 +20083,13 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
     for (std::size_t i = 0; i < meta.buffers.size(); ++i) {
         const gcn::BufferBinding& b = meta.buffers[i];
         VkDescriptorBufferInfo info{g.dummy_ssbo, 0, VK_WHOLE_SIZE};
+        if (b.unread) {  // nothing is reached through it (gs_es_unread_ring): the stand-in, which the layout asks for
+            infos.push_back(info);
+            params.cb_valid |= 1u << i;
+            if (bases) bases[i] = 0;
+            bump(g_unread_buffers);
+            continue;
+        }
         std::uint32_t words[4] = {};
         // A pointer buffer reads a whole table, which only the commit builds.
         const bool uniform_one = (uniform >> i) & 1;

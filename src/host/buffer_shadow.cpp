@@ -3964,5 +3964,6 @@ void host_gpu_shadow_gx_settled(std::uint64_t va, std::size_t bytes) {
 void host_gpu_shadow_cp_write(std::uint64_t va, std::size_t bytes) {
     using namespace gpu;
     std::lock_guard<GpuMutex> lock(g.mu);
+    twin_missed_write_locked(va, bytes, "a write made on the CPU");
     shadow_written_locked(va, bytes, false);
 }

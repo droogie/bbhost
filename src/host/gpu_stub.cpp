@@ -66,7 +66,7 @@ void host_gpu_import_waits(std::uint64_t* n, std::uint64_t* us) {
     if (n) *n = 0;
     if (us) *us = 0;
 }
-void host_gpu_gx_buffer_made(std::uint64_t, std::uint64_t, std::uint8_t, std::uint8_t, std::uint64_t) {}
+void host_gpu_gx_buffer_made(std::uint64_t, std::uint64_t, std::uint8_t, std::uint8_t, std::uint64_t, std::uint64_t) {}
 void host_gpu_gx_buffer_mapped_own(std::uint64_t, std::uint64_t, std::uint64_t) {}
 void host_gpu_gx_buffer_gone(std::uint64_t, std::uint64_t) {}
 void host_gpu_home_made(std::uint64_t, std::uint64_t, std::uint32_t, std::uint8_t, std::uint8_t, std::uint8_t, std::uint32_t) {}

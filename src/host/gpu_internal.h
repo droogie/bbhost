@@ -1433,17 +1433,26 @@ bool twin_candidate_holds(std::uint64_t va, std::uint64_t bytes);  // a twin hol
 bool twin_holds_live_locked(std::uint64_t va, std::uint64_t bytes);  // inside a live twin: its stores leave guest memory as it was
 // Stage 4b.3a(i): the live twin holding [va, +bytes) whole, its place in `out` - none made, none let go.
 bool twin_live_holding_locked(std::uint64_t va, std::uint64_t bytes, Located& out);
+// The CPU writes [va, +bytes) in guest memory (`what`: how): where a live twin stands for it, the GPU reads the twin's
+// older bytes. The game does this to no buffer known to have a twin; counted in the twins' report, the first 16 logged.
+void twin_missed_write_locked(std::uint64_t va, std::uint64_t bytes, const char* what);
 // Runs across a candidate's edge - or a home's (`homes`: asked too; false, the caller asked them itself).
 bool twin_candidate_straddles(std::uint64_t va, std::uint64_t bytes, bool homes = true);
 void twin_note_import_near_locked(std::uint64_t va, std::uint64_t bytes, const char* site);  // logs a few imports over a candidate's kind
 // A GPU copy (a copy token, a copy version) about to write [dst, dst + bytes):
 // with BBHOST_GX_TWINS=2 the GX buffer it lies in becomes a candidate.
 void twin_note_copy_target_locked(std::uint64_t dst, std::uint64_t bytes);
+// A counter about to be copied into [dst, dst + bytes), or a count written
+// there (indirect arguments: CopyStructureCount, a reset), at levels 1 and 3:
+// the GX buffer it lies in has a twin from the next recording on, if it is
+// one GX's CPU side never maps (usage default).
+void twin_want_count_target_locked(std::uint64_t dst, std::uint64_t bytes);
 void twins_release_locked(std::uint64_t va, std::uint64_t bytes, int why);
 // [va, va + bytes) is read by the CPU (an occlusion block): twins over it are
 // copied back and let go, and candidates over it let go before they are made.
 void twins_keep_in_guest_locked(std::uint64_t va, std::uint64_t bytes);
-void twins_buffer_made(std::uint64_t memory, std::uint64_t bytes, std::uint8_t usage, std::uint8_t bind, std::uint64_t gen);
+// `allocated`: what the buffer's allocation took (0: not known), which holds the counter word past a buffer's records.
+void twins_buffer_made(std::uint64_t memory, std::uint64_t bytes, std::uint8_t usage, std::uint8_t bind, std::uint64_t gen, std::uint64_t allocated);
 void twins_buffer_mapped_own(std::uint64_t memory, std::uint64_t gen);
 void twins_buffer_gone(std::uint64_t memory, std::uint64_t gen);
 std::string twins_report();
@@ -1997,6 +2006,8 @@ void shadow_written_locked(std::uint64_t va, std::uint64_t bytes, bool by_gpu);
 // a second the log says what they held. `counting`: a dispatch whose program
 // counts in GDS.
 void note_indirect_locked(std::uint64_t args_va, int kind, bool counting);
+// ... at a submission's end: those a device-local twin holds copied back into guest memory, for that read.
+void indirect_stats_submit_locked();
 // indirect_clamp.cpp: an indirect dispatch's arguments (src at src_offset,
 // guest `va`) copied into a ring slot and checked on the GPU in stream order,
 // a count past 65,535 groups a dimension zeroed; the dispatch then reads

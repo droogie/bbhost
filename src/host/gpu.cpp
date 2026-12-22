@@ -1003,6 +1003,18 @@ thread_local int t_import_who = kIwBinding;
 // resource there: no GX object, a buffer by its usage and bind flags, a
 // texture - counted when a window import is made).
 thread_local std::uint64_t t_import_va = 0;
+// BBHOST_COUNTER_TWINS (on unless 0): the twins hold the GPU's counts too -
+// the counter words GX keeps past the records of a buffer shaders write, and
+// the indirect arguments a counter is copied into (CopyStructureCount) - and
+// every buffer shaders write is one from its first GPU use (level 1), so no
+// dispatch that counts, no counter's start or copy and no dispatch or draw
+// that reads its arguments goes through guest memory. =0: the counter words
+// and the arguments in guest memory, a counting dispatch's buffers alone in
+// video memory, as up to v0.2.40.
+const bool g_counter_twins = [] {
+    const char* e = std::getenv("BBHOST_COUNTER_TWINS");
+    return !(e && e[0] == '0');
+}();
 // The census of guest memory imported, read and written in place (the exit
 // report's window imports by the path that asked and what lies there, the
 // in-place users by path, the GX buffers GPU copies write):
@@ -11139,6 +11151,7 @@ void submit_locked() {
     view_clears_flush_locked(kVcwSubmit);  // the presenter and the next submission's readers see every clear made so far
     stall_test_record_locked();  // BBHOST_TEST_GPU_STALL
     copy_versions_flush_locked();
+    indirect_stats_submit_locked();  // BBHOST_INDIRECT_STATS
     // A render target a shortage put in host memory goes back into video
     // memory once there is room: its copy recorded here, after everything
     // this recording wrote it with (vram_return_on; one at most, once a
@@ -11348,8 +11361,8 @@ void retire_through_locked(std::uint64_t serial) {
 
 using namespace gpu;
 
-void host_gpu_gx_buffer_made(std::uint64_t memory, std::uint64_t bytes, std::uint8_t usage, std::uint8_t bind, std::uint64_t gen) {
-    twins_buffer_made(memory, bytes, usage, bind, gen);
+void host_gpu_gx_buffer_made(std::uint64_t memory, std::uint64_t bytes, std::uint8_t usage, std::uint8_t bind, std::uint64_t gen, std::uint64_t allocated) {
+    twins_buffer_made(memory, bytes, usage, bind, gen, allocated);
     // BBHOST_VERTEX_RECORDED=compare: a buffer made over memory an earlier one's copy-backs were modelled in starts from
     // its own bytes (its initial data, written now), not that buffer's last copy-back's. (The earlier buffer's draws
     // have all been recorded by now: GX gives its memory back only once the GPU has run them.)
@@ -12298,11 +12311,13 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
             if (!resolve_resource(path, d.user_data, 4, v)) continue;
             const std::uint64_t base = v[0] | (static_cast<std::uint64_t>(v[1] & 0xff) << 32);
             const std::uint32_t stride = (v[1] >> 16) & 0x3fff;
-            if (base) gpu_writes_note_locked(base, stride ? std::uint64_t{v[2]} * stride : v[2]);
+            const std::uint64_t bytes = stride ? std::uint64_t{v[2]} * stride : v[2];
+            // (Not into a live twin: guest memory is not written, and the pages around it stay the CPU's to copy.)
+            if (base && !(g_counter_twins && twin_holds_live_locked(base, bytes))) gpu_writes_note_locked(base, bytes);
         }
         if (gds_bound) {
             for (const GpuDispatch::GdsCounter& c : d.gds) {
-                if (c.word) gpu_writes_note_locked(c.word, 4);
+                if (c.word && !twin_holds_live_locked(c.word, 4)) gpu_writes_note_locked(c.word, 4);
             }
         }
         lean_infos.clear();
@@ -12581,7 +12596,7 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
     }
     if (gds_bound) {
         for (const GpuDispatch::GdsCounter& c : d.gds) {
-            if (c.word) shadow_written_locked(c.word, 4, true);
+            if (c.word && !twin_holds_live_locked(c.word, 4)) shadow_written_locked(c.word, 4, true);
         }
     }
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -13048,8 +13063,16 @@ namespace gpu {
 // shadow's mirrors, snapshots and stages, copy versions' sources, the index
 // scan). What cannot use the twin lets it go after copying it back: a range
 // across its edge, a page-table walk over it. A twin whose resource died
-// (the registry no longer has that generation there) is dropped. Off by
-// default while it is measured; the exit report counts all of it.
+// (the registry no longer has that generation there) is dropped. The exit
+// report counts all of it.
+//
+// What a twin holds is what GX allocated for the buffer (twins::Extent): an
+// unordered-access buffer's append counter lies in the last 8 bytes of an
+// allocation 16 bytes longer than its records, and a dispatch's 12 argument
+// bytes are bound as 16. A buffer without the unordered-access bind that a
+// count is copied into (CopyStructureCount's indirect arguments) has one from
+// the recording after its first count (twin_want_count_target_locked).
+// BBHOST_COUNTER_TWINS=0: the records alone, as before.
 //
 // BBHOST_GX_TWINS=2 adds the buffers GX's GPU copies write: a dynamic buffer's
 // renamed bytes written back to its own address when a context's map
@@ -13067,6 +13090,7 @@ namespace {
 // buffer, as before twins); -1 until the device is known (twins_decide).
 //
 // BBHOST_PARTICLE_TWINS (unset: on for a discrete GPU; 1 on any; 0 off):
+// level 1, and with BBHOST_COUNTER_TWINS=0 level 3 -
 // the buffers a dispatch that counts in GDS binds - the GPU particles'
 // records, append and consume buffers with their counter words at the end,
 // and whatever else it reads and stores - become device-local twins. In
@@ -13090,10 +13114,16 @@ std::atomic<int> g_twins{[] {
     return -1;
 }()};
 struct TwinCandidate {
-    std::uint64_t bytes = 0, gen = 0;
+    std::uint64_t bytes = 0, gen = 0;  // bytes: what its twin serves (twins::Extent's reach)
     bool let_go = false;  // copied back and let go: guest memory serves it from then on
     bool armed = true;    // a twin may be made (level 3: once a counting dispatch has wanted it)
+    std::uint64_t own = 0;    // of them, the buffer's memory (twins::Extent)
+    std::uint64_t asked = 0;  // the buffer's size as the registry has it
 };
+TwinCandidate twin_candidate_of(std::uint64_t bytes, std::uint64_t allocated, std::uint64_t gen, bool armed) {
+    const twins::Extent e = g_counter_twins ? twins::extent_of(bytes, allocated) : twins::Extent{bytes, bytes};
+    return {e.reach, gen, false, armed, e.own, bytes};
+}
 std::vector<std::uint64_t> g_twin_want;  // level 3: candidates' memory to arm when the next recording begins, under g.mu
 std::atomic<std::uint64_t> g_twin_armed{0};
 // Level 3: the armed candidates' ranges (memory -> end), under g.mu - a filter
@@ -13122,12 +13152,13 @@ std::unordered_set<std::uint64_t> g_twin_cpu_mapped;  // generations a Map hande
 std::atomic<std::size_t> g_twin_cand_n{0};
 // A twin's place: a slice of a pool block (block >= 0), or a buffer of its own.
 struct Twin {
-    std::uint64_t bytes = 0, gen = 0;
+    std::uint64_t bytes = 0, gen = 0;  // bytes: what it serves; own: the buffer's memory of them (twins::Extent)
+    std::uint64_t own = 0;
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceSize offset = 0, size = 0;
     VkDeviceAddress address = 0;
     int block = -1;
-    DevBuffer own;
+    DevBuffer alone;
 };
 twins::ShapedMap<Twin> g_twin_live;  // by memory, under g.mu (inserts and erases move its shape: twin_filter.h)
 // The live map's answer for an address - the twin holding it (its memory and entry) and the next twin's memory - kept
@@ -13152,7 +13183,7 @@ const TwinAt& twin_live_at_locked(std::uint64_t va) {
     a.next = it != g_twin_live.end() ? it->first : ~0ull;
     if (it != g_twin_live.begin()) {
         --it;
-        if (va < it->first + it->second.bytes) {
+        if (va < it->first + it->second.own) {
             a.twin = &it->second;
             a.memory = it->first;
         }
@@ -13162,7 +13193,7 @@ const TwinAt& twin_live_at_locked(std::uint64_t va) {
 enum { kTwinGoneWalk, kTwinGoneEdge, kTwinGoneDead, kTwinGoneFill, kTwinGoneTexture, kTwinGoneCpuMapped, kTwinGoneWhys };
 std::atomic<std::uint64_t> g_twin_cands{0}, g_twin_made{0}, g_twin_made_bytes{0}, g_twin_served{0}, g_twin_addresses{0},
     g_twin_refused{0}, g_twin_partial{0}, g_twin_edge_in_pass{0}, g_twin_edge_ended_pass{0}, g_twin_gone[kTwinGoneWhys], g_twin_copy_cands{0},
-    g_twin_cpu_mapped_n{0};
+    g_twin_cpu_mapped_n{0}, g_twin_overlaid{0}, g_twin_missed{0};
 std::uint64_t g_twin_live_bytes = 0;  // under g.mu
 
 // Twins are placed in pool blocks - device-local buffers of kTwinBlockBytes,
@@ -13202,8 +13233,8 @@ bool twin_place_locked(VkDeviceSize bytes, Twin& t) {
     const VkDeviceSize need = (bytes + kTwinAlign - 1) & ~(kTwinAlign - 1);
     if (need > kTwinOwnBytes) {
         MemOwner own_mem("particle twins");
-        if (!create_dev_buffer(t.own, need, false)) return false;
-        t.buffer = t.own.buffer, t.offset = 0, t.size = t.own.size, t.address = t.own.address, t.block = -1;
+        if (!create_dev_buffer(t.alone, need, false)) return false;
+        t.buffer = t.alone.buffer, t.offset = 0, t.size = t.alone.size, t.address = t.alone.address, t.block = -1;
         return true;
     }
     while (!g_twin_dead.empty() && g_twin_dead.front().serial < g.completed_submits) {
@@ -13236,12 +13267,33 @@ bool twin_place_locked(VkDeviceSize bytes, Twin& t) {
 
 void twin_unplace_locked(Twin& t) {
     if (t.block < 0) {
-        defer_destroy(t.own);  // after the work recorded with it has run
+        defer_destroy(t.alone);  // after the work recorded with it has run
     } else {
         g_twin_dead.push_back({g.flushes, t.block, t.offset, t.size});
     }
     t.buffer = VK_NULL_HANDLE;
 }
+
+// BBHOST_INDIRECT_STATS=1, for arguments a twin holds: this submission's
+// copied back into guest memory at its end, where indirect_stats_retired_locked
+// reads them (a diagnostic's copy: nothing of the game reads them there).
+bool twin_copy_locked(VkBuffer src, VkDeviceSize so, VkBuffer dst, VkDeviceSize dso, VkDeviceSize bytes);
+}  // namespace
+void indirect_stats_submit_locked() {
+    if (!g_indirect_stats || g_twin_live.empty()) return;
+    std::set<std::uint64_t> done;
+    for (const IndirectRec& r : g_indirect_recs) {
+        if (r.serial != g.flushes || !done.insert(r.va).second) continue;
+        const std::uint64_t n = r.kind == 2 ? 20 : r.kind == 1 ? 16 : 12;
+        Located held;
+        if (!twin_live_holding_locked(r.va, n, held)) continue;
+        import_windows(r.va, n);
+        const Located guest = locate_guest(r.va, n);
+        if (guest.buffer && guest.avail >= n) twin_copy_locked(held.buffer, held.offset, guest.buffer, guest.offset, n);
+    }
+    transfer_flush_locked();
+}
+namespace {
 
 // The copy of `bytes` from (src, so) to (dst, do) at this point in the
 // stream, as the copy tokens' transfers go (the batch's barriers order it).
@@ -13293,6 +13345,16 @@ bool twin_fill_locked(std::uint64_t memory, std::uint64_t bytes, VkBuffer twin, 
     return true;
 }
 
+// With the import census on (BBHOST_IMPORT_CENSUS=1): which buffer a twin was
+// made for, and the path that asked first.
+void twin_made_say(std::uint64_t memory, const TwinCandidate& c, const GxResourceInfo& info) {
+    static std::atomic<int> logs{0};
+    if (!g_census || logs.fetch_add(1, std::memory_order_relaxed) >= 200) return;
+    host_log("gpu: twins: made for a GX buffer of %llu bytes at 0x%llx (usage %d, bind 0x%x; %llu bytes held, %llu served), asked for by %s",
+             static_cast<unsigned long long>(c.asked), static_cast<unsigned long long>(memory), info.usage, info.bind,
+             static_cast<unsigned long long>(c.own), static_cast<unsigned long long>(c.bytes), t_import_site ? t_import_site : "a path");
+}
+
 // Drops the twin at `memory` (copied back into guest memory first when
 // `copy_back`), and marks its candidate let go (a later use reads guest
 // memory) - or, its resource dead (`why` kTwinGoneDead, generation `gen`),
@@ -13304,9 +13366,9 @@ void twin_drop_locked(std::uint64_t memory, bool copy_back, int why, std::uint64
         // Copy versions still to be put into it go first (their copies name its slice).
         if (copy_versions_into_locked(t.buffer, t.offset, t.offset + t.size)) copy_versions_put_in_place_locked(kCvPutTwin);
         if (copy_back) {
-            const Located guest = locate_guest(memory, t.bytes);
-            if (guest.buffer && guest.avail >= t.bytes && twin_copy_locked(t.buffer, t.offset, guest.buffer, guest.offset, t.bytes)) {
-                shadow_written_locked(memory, t.bytes, true);  // lands on the GPU's timeline
+            const Located guest = locate_guest(memory, t.own);
+            if (guest.buffer && guest.avail >= t.own && twin_copy_locked(t.buffer, t.offset, guest.buffer, guest.offset, t.own)) {
+                shadow_written_locked(memory, t.own, true);  // lands on the GPU's timeline
             }
         }
         g_twin_live_bytes -= t.size;
@@ -13444,10 +13506,12 @@ void twins_decide(bool discrete) {
     // Stage 4b.3a(i) (BBHOST_GXVK_HOMES=1, host/cb_capture.h): the copy-backs' homes device-local too - level 2 - on a
     // discrete GPU, unless BBHOST_GX_TWINS says otherwise.
     const bool homes = on && discrete && gxvk_homes::env_mode() == gxvk_homes::Mode::kTwins;
-    if (!g_twins.compare_exchange_strong(undecided, homes ? 2 : on ? 3 : 0)) return;  // set already (BBHOST_GX_TWINS, or =0)
+    if (!g_twins.compare_exchange_strong(undecided, homes ? 2 : on ? (g_counter_twins ? 1 : 3) : 0)) return;  // set already (BBHOST_GX_TWINS, or =0)
     if (homes) host_log("gpu: GX buffers the GPU writes, and the copy-backs' homes, as device-local twins (BBHOST_GX_TWINS=2: BBHOST_GXVK_HOMES=twins)");
-    host_log("gpu: the GPU particles' buffers %s (BBHOST_PARTICLE_TWINS%s)",
-             on ? "as device-local twins once a dispatch that counts binds them" : "in guest memory",
+    host_log("gpu: the GX buffers shaders write (the GPU particles' records, their counters and the arguments counted into) %s (BBHOST_PARTICLE_TWINS%s)",
+             !on               ? "in guest memory"
+             : g_counter_twins ? "in video memory, from each one's first GPU use"
+                               : "in video memory once a dispatch that counts binds them, the counters and arguments in guest memory (BBHOST_COUNTER_TWINS=0)",
              p && p[0] ? (p[0] == '1' ? "=1" : "=0") : capture ? ": off under a capture" : discrete ? ": on for a discrete GPU" : ": off on this GPU");
 }
 
@@ -13459,7 +13523,7 @@ void twins_want_locked(std::uint64_t va) {
         auto it = g_twin_cand.upper_bound(va);
         if (it == g_twin_cand.begin()) return;
         --it;
-        if (va >= it->first + it->second.bytes || it->second.armed || it->second.let_go) return;
+        if (va >= it->first + it->second.own || it->second.armed || it->second.let_go) return;
         memory = it->first;
     }
     if (std::find(g_twin_want.begin(), g_twin_want.end(), memory) == g_twin_want.end()) g_twin_want.push_back(memory);
@@ -13523,28 +13587,33 @@ bool twin_locate_locked(std::uint64_t va, std::uint64_t bytes, Located& out, VkD
     if (g_twins.load(std::memory_order_relaxed) == 3 && !twin_armed_meets_locked(va, bytes)) return false;
     // A candidate's twin made, let go or dropped, a pass ended: in order.
     if (run_part_stop_buffers(kBsTwin)) return false;
-    std::uint64_t memory = 0, cbytes = 0, gen = 0;
+    std::uint64_t memory = 0, gen = 0;
+    TwinCandidate held;              // the candidate that serves the range (`inside`)
     std::uint64_t edge[2] = {0, 0};  // twins a range across their edge must let go first
     int n_edge = 0;
     bool inside = false;
     {
         std::lock_guard<std::mutex> lk(g_twin_cand_mu);
-        // The candidate holding va, and any starting inside the range after it.
+        // The candidate holding va, and any starting inside the range after it
+        // (one that starts in the reach of the candidate serving the range is
+        // the next buffer, not asked for: twins::Extent).
         auto it = g_twin_cand.upper_bound(va);
+        std::uint64_t end = va + bytes;
         if (it != g_twin_cand.begin()) {
             auto prev = std::prev(it);
-            if (va < prev->first + prev->second.bytes && !prev->second.let_go && prev->second.armed) {
+            if (va < prev->first + prev->second.own && !prev->second.let_go && prev->second.armed) {
                 if (va + bytes <= prev->first + prev->second.bytes) {
                     inside = true;
                     memory = prev->first;
-                    cbytes = prev->second.bytes;
-                    gen = prev->second.gen;
+                    held = prev->second;
+                    gen = held.gen;
+                    end = std::min(end, memory + held.own);
                 } else {
                     edge[n_edge++] = prev->first;
                 }
             }
         }
-        for (; it != g_twin_cand.end() && it->first < va + bytes && n_edge < 2; ++it) {
+        for (; it != g_twin_cand.end() && it->first < end && n_edge < 2; ++it) {
             if (!it->second.let_go && it->second.armed) edge[n_edge++] = it->first;
         }
     }
@@ -13562,18 +13631,18 @@ bool twin_locate_locked(std::uint64_t va, std::uint64_t bytes, Located& out, VkD
             const auto c = g_twin_cand.find(edge[0]);
             if (c != g_twin_cand.end()) {
                 memory = edge[0];
-                cbytes = c->second.bytes;
-                gen = c->second.gen;
+                held = c->second;
+                gen = held.gen;
                 inside = true;
                 g_twin_partial.fetch_add(1, std::memory_order_relaxed);
                 static std::atomic<int> logs{0};
                 if (logs.fetch_add(1, std::memory_order_relaxed) < 12) {
                     GxResourceInfo info;
-                    const bool gx = gx_resource_at(memory, static_cast<std::size_t>(cbytes), &info);
+                    const bool gx = gx_resource_at(memory, static_cast<std::size_t>(held.asked), &info);
                     host_log("gpu: twins: %s asks for 0x%llx + 0x%llx, past the end of a twin at 0x%llx + 0x%llx (usage %d, bind 0x%x) inside a "
                              "render pass: the twin serves what it holds",
                              t_import_site ? t_import_site : "a path", static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes),
-                             static_cast<unsigned long long>(memory), static_cast<unsigned long long>(cbytes), gx ? info.usage : -1, gx ? info.bind : 0);
+                             static_cast<unsigned long long>(memory), static_cast<unsigned long long>(held.bytes), gx ? info.usage : -1, gx ? info.bind : 0);
                 }
             }
         }
@@ -13616,7 +13685,7 @@ bool twin_locate_locked(std::uint64_t va, std::uint64_t bytes, Located& out, VkD
     if (!inside) return false;
     // Still the resource the candidate was made for?
     GxResourceInfo info;
-    if (!gx_resource_at(memory, static_cast<std::size_t>(cbytes), &info) || info.memory != memory || info.gen != gen) {
+    if (!gx_resource_at(memory, static_cast<std::size_t>(held.asked), &info) || info.memory != memory || info.gen != gen) {
         twin_drop_locked(memory, false, kTwinGoneDead, gen);
         return false;
     }
@@ -13629,10 +13698,11 @@ bool twin_locate_locked(std::uint64_t va, std::uint64_t bytes, Located& out, VkD
     if (t == g_twin_live.end()) {
         // Made and filled from guest memory here, before the binding that asked.
         Twin nt;
-        nt.bytes = cbytes;
+        nt.bytes = held.bytes;
+        nt.own = held.own;
         nt.gen = gen;
-        const bool placed = twin_place_locked(cbytes, nt);
-        if (!placed || !twin_fill_locked(memory, cbytes, nt.buffer, nt.offset)) {
+        const bool placed = twin_place_locked(held.bytes, nt);
+        if (!placed || !twin_fill_locked(memory, held.own, nt.buffer, nt.offset)) {
             if (placed) twin_unplace_locked(nt);
             g_twin_gone[kTwinGoneFill].fetch_add(1, std::memory_order_relaxed);
             std::lock_guard<std::mutex> lk(g_twin_cand_mu);
@@ -13642,12 +13712,13 @@ bool twin_locate_locked(std::uint64_t va, std::uint64_t bytes, Located& out, VkD
         g_twin_made.fetch_add(1, std::memory_order_relaxed);
         g_twin_made_bytes.fetch_add(nt.size, std::memory_order_relaxed);
         g_twin_live_bytes += nt.size;
-        gxvk::heap_written(gxvk::kHeapGuardTwin, memory, cbytes);  // GX's upload heap is no GX buffer's own memory (stage 1d.1)
+        gxvk::heap_written(gxvk::kHeapGuardTwin, memory, held.own);  // GX's upload heap is no GX buffer's own memory (stage 1d.1)
         t = g_twin_live.emplace(memory, nt).first;
+        twin_made_say(memory, held, info);
     }
     out.buffer = t->second.buffer;
     out.offset = t->second.offset + (va - memory);
-    out.avail = cbytes - (va - memory);
+    out.avail = held.bytes - (va - memory);
     if (address) {
         *address = t->second.address + (va - memory);
         g_twin_addresses.fetch_add(1, std::memory_order_relaxed);
@@ -13684,6 +13755,17 @@ bool twin_holds_live_locked(std::uint64_t va, std::uint64_t bytes) {
     return a.twin && va + bytes <= a.memory + a.twin->bytes;
 }
 
+void twin_missed_write_locked(std::uint64_t va, std::uint64_t bytes, const char* what) {
+    if (!g_twins || g_twin_live.empty() || !bytes || !twins::live_meets(g_twin_live, va, bytes)) return;
+    g_twin_missed.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<int> logs{0};
+    if (logs.fetch_add(1, std::memory_order_relaxed) >= 16) return;
+    const auto it = std::prev(g_twin_live.upper_bound(va + bytes - 1));
+    host_log("gpu: twins: %s of 0x%llx + %llu goes into guest memory a twin stands for (0x%llx + %llu): the GPU keeps reading the twin's bytes",
+             what, static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(it->first),
+             static_cast<unsigned long long>(it->second.own));
+}
+
 bool twin_live_holding_locked(std::uint64_t va, std::uint64_t bytes, Located& out) {
     if (!g_twins || g_twin_live.empty() || !bytes) return false;
     // (A twin whose buffer died, or that the CPU now maps in place, is dropped first, as twin_locate_locked does.)
@@ -13700,17 +13782,19 @@ bool twin_live_holding_locked(std::uint64_t va, std::uint64_t bytes, Located& ou
 bool twin_candidate_straddles(std::uint64_t va, std::uint64_t bytes, bool homes) {
     if (homes && gxvk_homes::bind_on() && homes_straddle_locked(va, bytes)) return true;
     if (!g_twins || !bytes || !g_twin_cand_n.load(std::memory_order_relaxed)) return false;
-    if (g_twins.load(std::memory_order_relaxed) == 3 && (twin_filter_misses_locked(va, bytes) || !twin_armed_meets_locked(va, bytes)))
+    if ((g_twins.load(std::memory_order_relaxed) == 3 || g_twin_fast_miss12) && (twin_filter_misses_locked(va, bytes) || !twin_armed_meets_locked(va, bytes)))
         return false;  // (callers hold g.mu)
     std::lock_guard<std::mutex> lk(g_twin_cand_mu);
     auto it = g_twin_cand.upper_bound(va);
+    std::uint64_t end = va + bytes;
     if (it != g_twin_cand.begin()) {
         const auto prev = std::prev(it);
-        if (!prev->second.let_go && prev->second.armed && va < prev->first + prev->second.bytes && va + bytes > prev->first + prev->second.bytes) {
-            return true;
+        if (!prev->second.let_go && prev->second.armed && va < prev->first + prev->second.own) {
+            if (va + bytes > prev->first + prev->second.bytes) return true;
+            end = std::min(end, prev->first + prev->second.own);  // (its reach past its own memory: twin_locate_locked)
         }
     }
-    for (; it != g_twin_cand.end() && it->first < va + bytes; ++it) {
+    for (; it != g_twin_cand.end() && it->first < end; ++it) {
         if (!it->second.let_go && it->second.armed) return true;
     }
     return false;
@@ -13723,8 +13807,9 @@ void twin_note_copy_target_locked(std::uint64_t dst, std::uint64_t bytes) {
     if (dst < info.memory || dst + bytes > info.memory + info.bytes) return;
     // Not one smaller than a binding (16 bytes): a counter copy's 12-byte
     // indirect arguments are bound as 16 by the shaders that read them, which
-    // runs across the twin's edge at every use (let go after a few).
-    if (info.bytes < 16) return;
+    // runs across the twin's edge at every use (let go after a few) - without
+    // a reach of a whole binding (twins::Extent, BBHOST_COUNTER_TWINS).
+    if (info.bytes < 16 && !g_counter_twins) return;
     // A new twin is filled before the recording's own work (twin_fill_locked):
     // not while this recording has a GPU write on its pages still to come
     // before this copy (a later copy makes it one).
@@ -13734,10 +13819,37 @@ void twin_note_copy_target_locked(std::uint64_t dst, std::uint64_t bytes) {
     std::lock_guard<std::mutex> lk(g_twin_cand_mu);
     if (const auto it = g_twin_cand.find(info.memory); it != g_twin_cand.end() && it->second.gen == info.gen) return;  // one already (or let go)
     if (g_twin_cpu_mapped.count(info.gen)) return;
-    g_twin_cand[info.memory] = TwinCandidate{info.bytes, info.gen, false};
+    const TwinCandidate made = twin_candidate_of(info.bytes, 0, info.gen, true);
+    g_twin_cand[info.memory] = made;
     g_twin_cand_n.store(g_twin_cand.size(), std::memory_order_relaxed);
-    if (g_twin_fast_miss12) g_twin_armed_ranges.assign(info.memory, info.memory + info.bytes);  // (the miss filter's: levels 1-2)
+    if (g_twin_fast_miss12) g_twin_armed_ranges.assign(info.memory, info.memory + made.bytes);  // (the miss filter's: levels 1-2)
     g_twin_copy_cands.fetch_add(1, std::memory_order_relaxed);
+}
+
+void twin_want_count_target_locked(std::uint64_t dst, std::uint64_t bytes) {
+    const int level = g_twins.load(std::memory_order_relaxed);
+    if (!g_counter_twins || (level != 1 && level != 3) || !bytes || twin_holds_live_locked(dst, bytes)) return;
+    const auto want = [](std::uint64_t memory) {
+        if (std::find(g_twin_want.begin(), g_twin_want.end(), memory) == g_twin_want.end()) g_twin_want.push_back(memory);
+    };
+    {
+        std::lock_guard<std::mutex> lk(g_twin_cand_mu);
+        if (auto it = g_twin_cand.upper_bound(dst); it != g_twin_cand.begin()) {
+            --it;
+            if (dst < it->first + it->second.own) {  // one already: a buffer shaders write, or by an earlier count
+                if (!it->second.armed && !it->second.let_go) want(it->first);
+                return;
+            }
+        }
+    }
+    GxResourceInfo info;
+    if (!gx_resource_at(dst, static_cast<std::size_t>(bytes), &info) || info.type != 1 || info.usage != 0) return;
+    std::lock_guard<std::mutex> lk(g_twin_cand_mu);
+    if (g_twin_cpu_mapped.count(info.gen)) return;
+    g_twin_cand[info.memory] = twin_candidate_of(info.bytes, 0, info.gen, false);
+    g_twin_cand_n.store(g_twin_cand.size(), std::memory_order_relaxed);
+    g_twin_copy_cands.fetch_add(1, std::memory_order_relaxed);
+    want(info.memory);
 }
 
 void twins_buffer_mapped_own(std::uint64_t memory, std::uint64_t gen) {
@@ -13781,13 +13893,13 @@ void twin_note_import_near_locked(std::uint64_t va, std::uint64_t bytes, const c
 bool twin_candidate_holds(std::uint64_t va, std::uint64_t bytes) {
     if (gxvk_homes::bind_on() && homes_holding_locked(va, bytes, nullptr)) return true;
     if (!g_twins || !bytes || !g_twin_cand_n.load(std::memory_order_relaxed)) return false;
-    if (g_twins.load(std::memory_order_relaxed) == 3 && (twin_filter_misses_locked(va, bytes) || !twin_armed_meets_locked(va, bytes)))
+    if ((g_twins.load(std::memory_order_relaxed) == 3 || g_twin_fast_miss12) && (twin_filter_misses_locked(va, bytes) || !twin_armed_meets_locked(va, bytes)))
         return false;  // (callers hold g.mu)
     std::lock_guard<std::mutex> lk(g_twin_cand_mu);
     auto it = g_twin_cand.upper_bound(va);
     if (it == g_twin_cand.begin()) return false;
     --it;
-    return !it->second.let_go && it->second.armed && va + bytes <= it->first + it->second.bytes;
+    return !it->second.let_go && it->second.armed && twins::serves(it->first, it->second.own, it->second.bytes, va, bytes);
 }
 
 void twins_release_locked(std::uint64_t va, std::uint64_t bytes, int why) {
@@ -13802,7 +13914,7 @@ void twins_release_locked(std::uint64_t va, std::uint64_t bytes, int why) {
     std::uint64_t hit[8];
     int n = 0;
     auto it = g_twin_live.upper_bound(va);
-    if (it != g_twin_live.begin() && va < std::prev(it)->first + std::prev(it)->second.bytes) hit[n++] = std::prev(it)->first;
+    if (it != g_twin_live.begin() && va < std::prev(it)->first + std::prev(it)->second.own) hit[n++] = std::prev(it)->first;
     for (; it != g_twin_live.end() && it->first < va + bytes && n < 8; ++it) hit[n++] = it->first;
     for (int k = 0; k < n; ++k) twin_drop_locked(hit[k], true, why == 1 ? kTwinGoneTexture : kTwinGoneWalk);
 }
@@ -13813,7 +13925,7 @@ void twins_keep_in_guest_locked(std::uint64_t va, std::uint64_t bytes) {
     twins_release_locked(va, bytes, 0);
     std::lock_guard<std::mutex> lk(g_twin_cand_mu);
     auto it = g_twin_cand.upper_bound(va);
-    if (it != g_twin_cand.begin() && va < std::prev(it)->first + std::prev(it)->second.bytes) --it;
+    if (it != g_twin_cand.begin() && va < std::prev(it)->first + std::prev(it)->second.own) --it;
     for (; it != g_twin_cand.end() && it->first < va + bytes; ++it) it->second.let_go = true;
 }
 
@@ -13838,12 +13950,14 @@ std::string twins_report() {
         filter_builds = g_twin_filter.builds(), filter_spans = g_twin_filter.spans();
     }
     using ull = unsigned long long;
-    char mode[96];
+    char mode[200];
     if (level == 3) {
         std::snprintf(mode, sizeof(mode), "the GPU particles' alone, BBHOST_PARTICLE_TWINS: %llu candidates armed by a counting dispatch",
                       static_cast<ull>(g_twin_armed.load()));
     } else {
-        std::snprintf(mode, sizeof(mode), "BBHOST_GX_TWINS=%d", level);
+        std::snprintf(mode, sizeof(mode), "level %d%s; %llu let go for a newer buffer over them, %llu CPU writes missed", level,
+                      g_counter_twins ? ", counters and arguments too" : "", static_cast<ull>(g_twin_overlaid.load()),
+                      static_cast<ull>(g_twin_missed.load()));
     }
     char b[1000];
     std::snprintf(b, sizeof(b),
@@ -13887,16 +14001,24 @@ void twins_buffer_gone(std::uint64_t memory, std::uint64_t gen) {
     g_twin_gone_n.fetch_add(1, std::memory_order_release);
 }
 
-void twins_buffer_made(std::uint64_t memory, std::uint64_t bytes, std::uint8_t usage, std::uint8_t bind, std::uint64_t gen) {
+void twins_buffer_made(std::uint64_t memory, std::uint64_t bytes, std::uint8_t usage, std::uint8_t bind, std::uint64_t gen, std::uint64_t allocated) {
     if (!g_twins || !memory || !bytes) return;
     {
-        // A candidate of an older resource at this memory (its destructor
-        // unseen): that resource is gone.
+        // Candidates of older resources in this memory (their destructors
+        // unseen): those resources are gone.
+        const std::uint64_t end = memory + twin_candidate_of(bytes, allocated, gen, false).own;
         std::lock_guard<std::mutex> lk(g_twin_cand_mu);
-        if (const auto it = g_twin_cand.find(memory); it != g_twin_cand.end() && it->second.gen != gen) {
-            g_twin_gone_q.emplace_back(memory, it->second.gen);
+        auto it = g_twin_cand.upper_bound(memory);
+        if (it != g_twin_cand.begin() && memory < std::prev(it)->first + std::prev(it)->second.own) --it;
+        for (std::size_t n = 0; it != g_twin_cand.end() && it->first < end;) {
+            if (it->second.gen == gen) {
+                ++it;
+                continue;
+            }
+            if (it->first != memory && !n++) g_twin_overlaid.fetch_add(1, std::memory_order_relaxed);
+            g_twin_gone_q.emplace_back(it->first, it->second.gen);
             g_twin_gone_n.fetch_add(1, std::memory_order_release);
-            g_twin_cand.erase(it);
+            it = g_twin_cand.erase(it);
             g_twin_cand_n.store(g_twin_cand.size(), std::memory_order_relaxed);
         }
     }
@@ -13905,7 +14027,7 @@ void twins_buffer_made(std::uint64_t memory, std::uint64_t bytes, std::uint8_t u
     g_twin_cands.fetch_add(1, std::memory_order_relaxed);
     const int level = g_twins.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(g_twin_cand_mu);
-    g_twin_cand[memory] = TwinCandidate{bytes, gen, false, level == 1 || level == 2};
+    g_twin_cand[memory] = twin_candidate_of(bytes, allocated, gen, level == 1 || level == 2);
     g_twin_cand_n.store(g_twin_cand.size(), std::memory_order_relaxed);
     if ((level == 1 || level == 2) && g_twin_fast_miss12) {  // its range for the miss filter at the next recording's start
         g_twin_arm_q.push_back(memory);
@@ -14543,6 +14665,7 @@ bool host_gpu_mem_write_serial(std::uint64_t va, const void* data, std::size_t b
     // it as behind this submission, as it did a GPU fill's.
     if (bytes <= 8 && landing_on()) {
         if ((va & 3) || (bytes & 3) || !hle_kernel_va_mapped(va, bytes)) return false;
+        twin_missed_write_locked(va, bytes, "a label or small write");
         Gpu::SmallWrite w{va, static_cast<std::uint32_t>(bytes), {}, t_write_epoch, t_write_op ? *t_write_op : 0u};
         std::memcpy(w.data, data, bytes);
         g.deferred_writes.push_back(w);
@@ -14773,7 +14896,7 @@ bool counter_start_locked(const GpuDispatch::GdsCounter& c) {
         rec().copy_buffer(src.buffer, dst.buffer, 1, &region);
     }
     transfer_end_locked();
-    shadow_written_locked(c.word, 4, true);
+    if (!twin_holds_live_locked(c.word, 4)) shadow_written_locked(c.word, 4, true);  // (a twin's write leaves guest memory)
     return true;
 }
 
@@ -14794,6 +14917,7 @@ bool host_gpu_counter_copy(std::uint64_t dst, std::uint64_t src, std::size_t byt
     {
         const ImportSite site("a counter copy's destination");
         twin_note_copy_target_locked(dst, bytes);  // a GX buffer the GPU writes (BBHOST_GX_TWINS=2)
+        twin_want_count_target_locked(dst, bytes);
         if (!twin_candidate_holds(dst, bytes)) import_windows(dst, bytes);
         if (!locate_range(dst, bytes, d)) return false;
     }
@@ -14813,6 +14937,7 @@ bool host_gpu_counter_fill(std::uint64_t dst, std::uint32_t value, std::size_t b
     const ImportSite site("a counter fill");
     if (!g.ok || !bytes) return false;
     twin_note_copy_target_locked(dst, bytes);  // a GX buffer the GPU writes (BBHOST_GX_TWINS=2)
+    twin_want_count_target_locked(dst, bytes);
     if (!twin_candidate_holds(dst, bytes)) import_windows(dst, bytes);
     Located d;
     if (!locate_range(dst, bytes, d)) return false;
@@ -15926,8 +16051,8 @@ BufferMemory buffer_memory_for_report(VkBuffer b, bool offset_known, std::uint64
         return m;
     }
     for (const auto& [memory, tw] : g_twin_live) {
-        if (tw.block >= 0 || tw.own.buffer != b) continue;
-        const char* place = tw.own.in_host ? "host memory (video memory was full)" : "device-local";
+        if (tw.block >= 0 || tw.alone.buffer != b) continue;
+        const char* place = tw.alone.in_host ? "host memory (video memory was full)" : "device-local";
         std::snprintf(d, sizeof(d), "a twin of its own, of guest 0x%llx (%llu bytes) - %s", static_cast<ull>(memory),
                       static_cast<ull>(tw.bytes), place);
         std::snprintf(t, sizeof(t), "the twin of guest 0x%llx, %s", static_cast<ull>(memory), place);
