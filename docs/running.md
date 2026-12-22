@@ -350,22 +350,18 @@ once there is room. Every
 five seconds the log says `video memory: headroom ...`; look there, and for
 `video memory is full`, before anything else. Other programs holding video
 memory (browsers, OBS, a second game) shrink the budget. On a GPU with under
-7.5 GB free bbhost also holds less memory ahead, and imports the game's
-memory a 16 MB window at a time and (but on NVIDIA's driver) gives its
-upload staging back in play, as on an integrated GPU: a whole import pins
-4-5 GB of system memory beside the card, which Windows counts as shared GPU
-memory. Its copies of the
-game's buffers have a budget (below). `BBHOST_VRAM_RESERVE_MB=0` goes back
+7.5 GB free bbhost also holds less memory ahead and (but on NVIDIA's driver)
+gives its upload staging back in play, as on an integrated GPU. Its copies of
+the game's buffers have a budget (below). `BBHOST_VRAM_RESERVE_MB=0` goes back
 to placing everything until an allocation fails, `BBHOST_SMALL_VRAM=0`
-turns the small mode off, `BBHOST_IMPORT_WINDOWS=0` imports whole and
-`BBHOST_STAGING_RETURN=0` keeps the staging.
+turns the small mode off and `BBHOST_STAGING_RETURN=0` keeps the staging.
 
 **How bbhost holds memory on your GPU.** The log's `gpu: memory:` line, near
 the start, says which of these the GPU is and what decided each part:
 
 | The GPU | The game's vertex and index buffers | The game's memory | Upload staging | A window unused for a minute |
 |---|---|---|---|---|
-| A graphics card with 7.5 GB or more of video memory free | copies in video memory | imported whole | kept | (no windows) |
+| A graphics card with 7.5 GB or more of video memory free | copies in video memory | imported a 16 MB window at a time | kept | let go (kept on NVIDIA's driver under Windows) |
 | One with less free | copies in video memory, within a budget | imported a 16 MB window at a time | given back in play (kept on NVIDIA's driver, whose free of each chunk stalls a frame) | let go (kept on NVIDIA's driver under Windows) |
 | One with under 12 GB in all its memory heaps | read where they are | imported whole | kept | (no windows) |
 | An integrated GPU with 8 GB of video memory or more | copies in video memory | a window at a time under Windows, whole under Linux | given back under Windows | let go |
@@ -425,9 +421,9 @@ meshes in the game's own vertex and index buffers are read where they are,
 with no copy (`BBHOST_SHADOW_IN_PLACE=0` copies them as before; `=1` reads
 them in place on any GPU), and vertex data left in host memory is not copied
 for each draw either (`BBHOST_VERTEX_STAGE=1` copies it as on a discrete GPU).
-With window imports (the default on an integrated GPU under Windows and on
-a graphics card with under 7.5 GB of video memory free at the start;
-`BBHOST_IMPORT_WINDOWS` or `import_windows` under `[gpu]` decide it; see
+With window imports (the default on a graphics card, and on an integrated GPU
+under Windows; `BBHOST_IMPORT_WINDOWS` or `import_windows` under `[gpu]` decide
+it; see
 [rendering.md](rendering.md)) an integrated GPU's meshes are read in place
 too, from their windows, which a thread of their own imports as the game
 makes its buffers
@@ -533,9 +529,8 @@ To compare the two, read the dedicated column on a card of its own, or turn
 on the Memory counter (F9), which shows bbhost's own count under the FPS
 counter: the video memory in use, how much of it is cache that bbhost gives
 back when memory runs short, and the shared memory. With window imports
-(`import_windows = true` under `[gpu]`, the default on an integrated GPU
-under Windows and on a graphics card with under 7.5 GB of video memory free
-at the start) only the memory the GPU uses is imported: on that laptop the
+(`import_windows = true` under `[gpu]`, the default on a graphics card and on
+an integrated GPU under Windows) only the memory the GPU uses is imported: on that laptop the
 shared column fell by about 2.7 GB on the RTX and 2.1 GB on the 680M, at the
 cost of waits when a place is first drawn (the log's `imports waited for`).
 With them and the rest of an integrated GPU's defaults under Windows (the

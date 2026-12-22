@@ -94,11 +94,11 @@ sessions. What runs on native code and what is still emulated:
 
 Known issues:
 
-- On a GPU of its own and under Linux, the game's GPU-visible memory (about
-  4 GB in the world) is still imported into Vulkan whole, because some shaders
-  read it through a page table; an integrated GPU under Windows and the Steam
-  Deck kit import it a window at a time. Windows counts the imported memory as
-  the process's shared GPU memory (see [docs/running.md](docs/running.md)).
+- On an integrated GPU under Linux the game's GPU-visible memory (about 4 GB
+  in the world) is still imported into Vulkan whole by default; the Steam Deck
+  kit, graphics cards and Windows import only what is used, a window at a time.
+  Windows counts the imported memory as the process's shared GPU memory (see
+  [docs/running.md](docs/running.md)).
 - A new GPU particle system's counter can start uninitialized; bbhost clamps
   such a dispatch to nothing rather than hang.
 - Status effects with a 0.1 s tick run slightly slow above 30 fps, never fast;
@@ -185,9 +185,8 @@ third_party/     LibAtrac9, Dear ImGui, Monocypher, and the licences of the DXC 
 
 - **Graphics, native throughout**: the completions the game waits on taken
   from the host's own submission timeline rather than labels, so the PM4
-  command processor only orders work; and the game's memory off the GPU -
-  copy sources through staging, the buffers the GPU writes held by the host -
-  so it no longer has to be imported whole.
+  command processor only orders work; and the last uses of the game's own
+  memory taken off the GPU, so that none of it has to be imported.
 - **Decompilation**: more of the engine rewritten as source, starting with the
   systems mods and fixes need most.
 - **Performance**: a steady 60 fps everywhere on mid-range hardware, and

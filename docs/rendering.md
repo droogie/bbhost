@@ -464,14 +464,15 @@ the first frame after the Forbidden Woods' and Moonside Lake's loading
 screens, the worst of which took 1.45-1.85 s against 0.7-0.95 s in order;
 with the driver's cache from v0.2.40, 97-173 ms against 89-143 ms.
 
-**Textures and memory.** The game's memory is shared with the GPU, as on the
-PS4: its GPU-visible parts (about 5 GB) are imported into Vulkan, because
-shaders that cannot be fully resolved read memory through a page table. Over
-the 12-place tour the GPU touches about half of that, and only a few hundred
-MB in place; the rest it reads only as the source of a copy (texture
-detiling, the buffer shadow's mirrors). `BBHOST_IMPORT_WINDOWS=1` imports
-only what is used, a 16 MB window at a time when something first needs it or
-when the engine makes a resource there (on a thread of its own); an import
+**Textures and memory.** On a graphics card the GPU works from copies in its
+own memory: textures detiled as they are made, the game's vertex, index and
+constant buffers, the buffers shaders write. What it still reads where the
+game has it - a shader that walks the page table, a buffer made empty and
+filled later, a label written in order - needs that memory imported into
+Vulkan. bbhost imports only what is used, a 16 MB window at a time when
+something first needs it or when the engine makes a resource there that will
+(on a thread of its own): 64-80 MB at the end of the 12-place tour on an RTX
+4070, against 5,288 MB imported whole (`BBHOST_IMPORT_WINDOWS=0`). An import
 over several windows replaces the ones it covers, so no page stays imported
 twice, and a dispatch imports what its shader reads and stores (an import a
 draw waits for is counted in the log's `frames:` and `stall:` lines, `imports
@@ -495,21 +496,19 @@ import - let go, or replaced by a merge - is freed on a thread of its own, in
 the background and
 50 ms apart (`BBHOST_IMPORT_FREE_THREAD=0` frees it on the command processor,
 `BBHOST_IMPORT_FREE_GAP_MS` sets the gap): the driver's free took up to 14 ms
-there. Window imports are on by
-default on an integrated GPU under Windows,
-where whole spans kept about 1.5 GB more of the game's memory resident for the
-GPU, and on a graphics card with small video memory (under 7.5 GiB free at
-the start), whose whole spans pin 4-5 GiB of system memory beside a 4-6 GB
-card. It is off on a graphics card with room, and on an integrated GPU under
-Linux, where window imports have not been measured yet (AMD's imports go
-through udmabuf there). `gpu.import_windows`, true or false, decides it either
-way. The log's `gpu: memory:` line gives the decision with the others made
-for the device (host/memory_policy.h). The work under way moves each of those uses off guest memory, and
-windows are then only the fallback for what is not moved yet. The Steam Deck
-kit turns it on: there the
+there. Window imports are on by default on a graphics card and on an
+integrated GPU under Windows, where whole spans kept about 1.5 GB more of the
+game's memory resident for the GPU. The memory is imported whole on a card
+with under 12 GB in all its memory heaps, which reads the game's buffers where
+they lie, and on an integrated GPU under Linux, where window imports have not
+been measured as a default yet (AMD's imports go through udmabuf there).
+`gpu.import_windows`, true or false, decides it either way. The log's `gpu:
+memory:` line gives the decision with the others made for the device
+(host/memory_policy.h). The Steam Deck kit turns it on: there the
 memory shared with the GPU stays under the driver's budget and the start is
 about 3 s sooner, at the same frame rate (its device-local twins, below, stay
-off: on an APU they are the same memory plus copies). One such move
+off: on an APU they are the same memory plus copies). One of the moves that
+took the GPU's uses off the game's memory
 keeps the GX buffers shaders write - the GPU particles' records, the append
 counters GX puts past them, the arguments a count is copied into - in device
 memory, as a copy (a twin) made at each buffer's first GPU use that every GPU
@@ -999,55 +998,49 @@ the default, and nothing waits on DXC:
   query results) from the host's own submission timeline rather than labels,
   after which the PM4 command processor only orders work.
 - Guest memory off the GPU, the way the PC engine's resources are API objects
-  filled by copies: copy sources through staging, constants and rewritten
-  vertex data copied as recorded, compute shaders' buffers bound, the buffers
-  the GPU writes held by the host; the whole import then goes.
+  filled by copies: a default buffer filled after its creation copied at each
+  fill, the labels landed by the host everywhere; the imports then go, the
+  windows with them.
 - Edited shaders with textures or samplers of their own (a descriptor set
   kept for them in every pipeline layout), and an edited shader for some draws
   of a program and not others.
 
 ### Window imports and the textures' sources (a design note)
 
-The game's GPU-visible memory can be imported a 16 MB window at a time
-(`BBHOST_IMPORT_WINDOWS=1`, or `import_windows = true` under `[gpu]`) instead
-of whole. About 1.0-1.3 GB stays imported instead of 5 GB, the driver spends
-0.27 s importing instead of 1.27 s (RTX 4070), and the command processor's
-time in play is the same. The Steam Deck kit uses it. On the desktop it waits
-on the area arrivals, measured at Central Yharnam, Cathedral Ward, the Hunter's
-Nightmare, Laurence's staircase, Lumenwood and Astral:
+The game's GPU-visible memory is imported a 16 MB window at a time on a
+graphics card (above), not whole. When windows were first tried there, 1.0-1.3
+GB stayed imported and every arrival in an area had a longer first frame: what
+the GPU had copied from the whole import became copies on the CPU, into upload
+staging, and many of them ran on the command processor or had it wait. Each is
+gone from there now, or gone altogether:
 
-- With windows, three copies the GPU made from the whole import became CPU
-  copies into upload staging: the buffer shadow's mirror pages (8,552 pages,
-  534 MB at Nightmare of Mensis' arrival), copy tokens' sources (about 2 GB a
-  run), and texture uploads' tiled bytes (copied by the prep pool besides being
-  hashed).
-- The first hitch after a load (130-160 ms) was the mirror pages, copied on
-  the command processor. On threads of their own (`bb-pagecopy`,
-  `BBHOST_SHADOW_COPY_THREADS`) that first frame came back to whole imports'
-  42-62 ms.
-- What is left are copies a submission needs at once. The command processor
-  waits for the texture preps whose staged sources the next submission reads:
-  350-450 waits and 150-180 ms a run, against about 45 and 4 ms with whole
-  imports; more prep threads do not shorten it. It also waits for copy
-  tokens' sources copied just before a submission. Window mode then counts
-  one to three more arrival stalls a place than whole imports, and 32-36 a
-  12-place tour against 25.
-- Most of those waits were for textures made ahead of their first bind, and
-  most of those are never bound. Such a texture's upload is now recorded at
-  the first submission after the prep pool has copied its tiled bytes into
-  staging, with no wait (`BBHOST_GXVK_AHEAD_DEFER=0` records it at the
-  creation, as before). Whatever uses the image before then records it first,
-  and waits for the copy only if it is still running: a binding, an upload
-  token, a fill, a move in the image heap. A carry of a mip chain no longer
-  waits for the upload it has just queued, whose hashes it takes again at
-  once. On lavapipe at Laurence's staircase the waits fall from 227-236 to 11
-  a run.
-- The rest of the remedy is to let the GPU read those sources again: windows
-  imported ahead of the upload, off the command processor, at the GX
-  resource's creation (as the import prefetch does for buffers), and retired
-  once idle so that the imports stay near a gigabyte, with staging only where
-  no window is there yet. It belongs to the step that makes GX textures Vulkan
-  images at their creation, which removes most of these imports anyway.
+- The buffer shadow's mirror pages (8,552 pages, 534 MB at Nightmare of
+  Mensis' arrival, 130-160 ms of its first frame) are copied by threads of
+  their own (`bb-pagecopy`, `BBHOST_SHADOW_COPY_THREADS`). The game's vertex
+  and index buffers are bound by handle now, and the whole 12-place tour takes
+  697 pages.
+- Those buffers' own copies in video memory (140-400 MB in an area's first
+  frames, 48-130 ms there) are filled by the same threads, while the command
+  processor records on.
+- Copy tokens' sources, about 2 GB a run then, are captured where GX writes
+  them: one is left in the tour.
+- Texture uploads read the texels detiled on the prep pool as each texture is
+  made, not its tiled bytes, and a texture made ahead of its first bind is
+  uploaded at the first submission after its texels are ready, with no wait
+  (`BBHOST_GXVK_AHEAD_DEFER=0`: at its creation). The command processor waited
+  18 times in the tour, for 0 ms in all, against 350-450 times and 150-180 ms.
+- The records and counters of the GPU's particles, and the arguments a count
+  is copied into, have video memory of their own (`BBHOST_PARTICLE_TWINS`,
+  `BBHOST_COUNTER_TWINS`), and the vertex data GX rewrites is copied as each
+  draw records (`BBHOST_VERTEX_RECORDED`): nothing imports a window for them.
+
+Over the tour an RTX 4070 then imports 22 windows, 59 ms of the driver's time
+in all, against 1.4 s at the start for the whole; 14 idle ones were let go and
+7 of those wanted again. What still reads the game's memory where it lies, by
+the census (`BBHOST_IMPORT_CENSUS=1`): default buffers made empty and filled
+later, bound as vertex or index data, a few hundred constant-buffer and
+structured-buffer reads, the labels written in the GPU's order, and the copies
+whose source a GPU write is still to land on.
 
 ### Resolving draws where their command lists are finished (a design note)
 
