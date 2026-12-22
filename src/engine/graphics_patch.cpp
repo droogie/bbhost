@@ -12,6 +12,7 @@
 #include "engine/camera.h"
 #include "host/nativeplus.h"
 #include "engine/fmod_probe.h"
+#include "engine/facegen_jobs.h"
 #include "engine/fmod_ring.h"
 #include "engine/sf_text_layout.h"
 #include "engine/frame_rate.h"
@@ -2582,6 +2583,7 @@ void graphics_patch_install(ElfImage* image) {
     fmod_ring_install(image);
     sf_text_layout_install(image);
     sf_heap_probe_install(image);
+    facegen_jobs_install(image);
     probe_patch(image);
     live_install(image);
     shadow_cadence_install(image);
