@@ -1,6 +1,8 @@
 // The mods folder's texture index (engine/texture_mods.cpp) with its watcher running, on a folder of its own:
-// - a walk cut short by an error (the textures folder briefly a file, as a share or a drive gone for a moment lists)
-//   keeps the index - the files are not taken for removed, the epoch does not move;
+// - a walk cut short by an error keeps the index - the files are not taken for removed, the epoch does not move -
+//   whether it fails at its opening (the textures folder briefly a file, as a share or a drive gone for a moment
+//   lists) or part way (no file descriptor left to go down into the pack's folder: the failed step ends the listing's
+//   loop), and the next walk goes on;
 // - a file that cannot be read when its texture is made moves the epoch at once (so the image made from it, zeros, is
 //   made again from the game's data) and is read again a while later: once it can be, it replaces the texture again.
 // The watcher's pause and the retry's delay are shortened (BBHOST_TEX_MODS_PAUSE_MS, BBHOST_TEX_MODS_RETRY_MS).
@@ -8,8 +10,13 @@
 #include "engine/texture_origin.h"
 #include "host/dds.h"
 
+#include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
 
 #include <chrono>
 #include <cstdio>
@@ -47,6 +54,23 @@ void write_dds(const fs::path& p, std::uint8_t fill) {
     std::vector<std::uint8_t> block(8, fill);  // one BC1 block: a 4x4 texture, one level
     const std::vector<std::uint8_t> f = gpu::dds::file(71, 4, 4, 1, 1, false, 8, 4, {{block.data(), block.size()}});
     std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(f.data()), static_cast<std::streamsize>(f.size()));
+}
+
+// The walks the index counted as stopped part way (its report's).
+std::uint64_t walks_cut() {
+    const std::string r = texture_mods::report();
+    const std::size_t at = r.find(" walks stopped part way");
+    if (at == std::string::npos) return 0;
+    std::size_t from = at;
+    while (from > 0 && r[from - 1] >= '0' && r[from - 1] <= '9') --from;
+    return std::strtoull(r.c_str() + from, nullptr, 10);
+}
+
+// The lowest descriptor not open from `from` on (no descriptor is used to find it).
+int free_fd(int from) {
+    for (int fd = from; fd < (1 << 20); ++fd)
+        if (fcntl(fd, F_GETFD) == -1 && errno == EBADF) return fd;
+    return -1;
 }
 
 template <class F>
@@ -114,6 +138,29 @@ int main() {
         CHECK(texture_mods::source_for(2) == b);      // the other file untouched
     } else {
         std::printf("texture_mods_test: the unreadable file's case skipped (running as root)\n");
+    }
+
+    // A walk that fails part way: the process may open one descriptor more, so the textures folder opens and its pack's
+    // folder does not - the step down fails, which makes the listing's iterator its end and ends the loop. The index
+    // stays, and once descriptors are there again the next walk sees a change.
+    {
+        const std::uint64_t cut0 = walks_cut(), e2 = texture_mods::epoch();
+        const auto b_now = texture_mods::source_for(2);
+        rlimit was{};
+        getrlimit(RLIMIT_NOFILE, &was);
+        const int first = free_fd(0), second = free_fd(first + 1);
+        rlimit low = was;
+        low.rlim_cur = static_cast<rlim_t>(second);
+        CHECK(first >= 0 && second > first && setrlimit(RLIMIT_NOFILE, &low) == 0);
+        const bool cut = wait_until([&] { return walks_cut() > cut0; }, 2000);
+        setrlimit(RLIMIT_NOFILE, &was);
+        CHECK(cut);                                   // a walk stopped part way was counted
+        CHECK(texture_mods::epoch() == e2);           // and nothing published
+        CHECK(b_now && texture_mods::source_for(2) == b_now && texture_mods::current(*b_now));
+        write_dds(root / "textures" / "pack.tpf" / "b.dds", 0x33);  // the same length, another time
+        CHECK(wait_until([&] { return texture_mods::epoch() > e2; }, 3000));
+        const auto b2 = texture_mods::source_for(2);
+        CHECK(b2 && b2 != b_now && texture_mods::current(*b2));
     }
 
     fs::remove_all(root);

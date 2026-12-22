@@ -109,8 +109,9 @@ bool read_again(const Source& s) {
 // One textures folder (`dir`, shown as `label`): its DDS files into `ix`, a name already there kept (the folders are
 // walked in the order that wins first). A file `known` holds unchanged (its length and time) keeps its Source - the
 // same object, which the images made from it keep - and its header is not read again. False: the walk stopped part
-// way, on an error listing the folder (a share or a drive gone for a moment) - what it found is not the folder's, and
-// the watcher keeps the index it has. A folder that is not there has no files (a pack removed, or none made).
+// way, on an error listing the folder (a share or a drive gone for a moment, a folder gone between its parent's listing
+// and the walk into it, no file descriptor left) - what it found is not the folder's, and the watcher keeps the index it
+// has. Only the textures folder itself not being there is no error: it has no files (a pack removed, or none made).
 bool walk(const fs::path& dir, const std::string& label, Index& ix, std::uint32_t& next_id, const Index* known, Counts& c) {
     std::error_code ec;
     fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
@@ -196,6 +197,12 @@ bool walk(const fs::path& dir, const std::string& label, Index& ix, std::uint32_
         } catch (const std::exception&) {
             ++c.unreadable;
         }
+    }
+    // A step that fails makes the iterator the end one (the standard's rule): the loop has left on it, and its error is
+    // the increment's own (the calls in the body keep theirs).
+    if (ec) {
+        c.error = label + ": " + ec.message();
+        return false;
     }
     return true;
 }
