@@ -1981,11 +1981,9 @@ bool shadow_snapshot_known_locked(std::uint64_t va, std::uint64_t bytes, Located
 // at `va` once, placed on its low byte; `loc` becomes the copy. False, `loc`
 // unchanged, past 1 MiB or with no room.
 bool shadow_copy_bytes_locked(const void* src, std::uint64_t bytes, Located& loc, std::uint64_t va);
-// Vertex and index data copied as recorded (host/vertex_recorded.h, BBHOST_VERTEX_RECORDED): the switch's answer for
-// this device (decided at the first ask, after the device is made).
-vtx_recorded::Mode vertex_recorded_mode();
-inline bool vertex_recorded_on() { return vertex_recorded_mode() == vtx_recorded::Mode::kOn; }
-inline bool vertex_recorded_compare() { return vertex_recorded_mode() == vtx_recorded::Mode::kCompare; }
+// Vertex and index data copied as recorded (host/vertex_recorded.h): on every device once the device is made (the
+// rings it copies into are the device's).
+bool vertex_recorded_on();
 // Why a range the switch would copy was left to the old path.
 enum : int { kRecTooLong, kRecRingFull, kRecGpuWrite, kRecTwin, kRecUnmapped, kRecRunPart, kRecHeap, kRecVersion, kRecWhys };
 // [va, va+bytes) of class `cls` (vtx_recorded::Class) - a vertex record's or (`index`) an index range's bytes the draw
@@ -2011,8 +2009,8 @@ void recorded_copyback_made_locked();
 // A Map handed out a dynamic buffer's own memory (any thread, no lock): the same.
 void recorded_own_mapped();
 std::string recorded_report_locked();
-// The copy-backs by what made them (gpu.cpp), the old path's vertex records and index ranges by what holds their bytes
-// and how they were served (render.cpp), and the compare (BBHOST_VERTEX_RECORDED=compare, render.cpp): report lines.
+// The copy-backs by what made them (gpu.cpp), and the old path's vertex records and index ranges by what holds their
+// bytes and how they were served (render.cpp): report lines.
 std::string copyback_report_locked();
 // A copy-back (GX's map resolve) as the command processor walks its token: true when made here (host/vertex_recorded.h),
 // from `captured` (the bytes captured at the resolve) or else the source; false: the old path's copy version or GPU copy.
@@ -2021,16 +2019,8 @@ bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
 // An access watch window (core/access_watch.h) over [va, va+bytes) in every view of the direct memory, from now until
 // the labels of the submission recording now are about to land; `key` names the buffer (0: none to name).
 void watch_window_open_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t key);
-// BBHOST_VERTEX_RECORDED=compare: the copy-backs' model over [va, va+bytes) laid on `out` (the guest's bytes there);
-// *unmodelled: a copy-back it left to the GPU over them still to land.
-bool copyback_model_locked(std::uint64_t va, std::uint64_t bytes, std::uint8_t* out, bool* unmodelled);
-void copyback_model_forget_locked(std::uint64_t va, std::uint64_t bytes);
-// The compare's events (render.cpp): a copy-back or a Map of a buffer's own memory over [va, va+bytes), in stream order
-// - a compare waiting for its submission that meets one made after its draw is not compared.
-void recorded_compare_event_locked(std::uint64_t va, std::uint64_t bytes);
 const std::uint8_t* shadow_snap_map();
 std::string vertex_owner_report_locked();
-std::string recorded_compare_report_locked();
 // Whether shadow_snapshot_locked may copy any of [va, va+bytes) - a page of it
 // the game rewrites, or a range this cannot tell cheaply - before the caller
 // works out how much of it a draw reads.

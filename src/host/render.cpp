@@ -16504,14 +16504,11 @@ void render_report() {
         if (const std::string mc = mw_copies::report(); !mc.empty()) host_log("render:   the middleware's geometry by its bytes: %s", mc.c_str());
     }
     {
-        // A vertex record bound from a copy off its own low byte: planned by where that copy lies. An error wherever a
-        // compare runs (BBHOST_VERTEX_RECORDED=compare).
+        // A vertex record bound from a copy off its own low byte: planned by where that copy lies.
         const std::uint64_t v = g_vtx_off_low[0].load(), w = g_vtx_off_low[1].load();
-        const bool compare = vertex_recorded_compare();
-        if (v || w || compare)
-            host_log("render: vertex records bound from a copy off their own low byte: copy versions %llu, windows %llu%s",
-                     static_cast<unsigned long long>(v), static_cast<unsigned long long>(w),
-                     (v || w) && compare ? " - ERROR: a compare run holds none" : "");
+        if (v || w)
+            host_log("render: vertex records bound from a copy off their own low byte: copy versions %llu, windows %llu",
+                     static_cast<unsigned long long>(v), static_cast<unsigned long long>(w));
     }
     if (g_frames_watched) {
         host_log("render: %llu of %llu frames watched went over the brightness mark (%.1f%%)",
@@ -19343,95 +19340,6 @@ int vertex_owner(const GxDrawObjects& o, std::uint32_t slot, std::uint64_t va, i
     return kOwnStatic;
 }
 
-// BBHOST_VERTEX_RECORDED=compare: each record or index range the switch would copy, its bytes as the switch would have
-// copied them (guest memory, with the copy-backs the switch makes laid over it: their model, gpu.cpp) against the bytes
-// the old path gives the draw - at once where those are on the CPU (a copy version's, a snapshot's, guest memory with
-// no GPU write over it still to land), else once the draw's submission has run, from guest memory then, unless a
-// copy-back or a Map of the buffer came after the draw.
-enum RecCmp : int { kRcSame, kRcDiffer, kRcSameLater, kRcDifferLater, kRcLong, kRcNoModel, kRcNotServed, kRcAfter, kRcGpuWrite, kRcOutcomes };
-const char* const kRecCmpName[kRcOutcomes] = {"the same",
-                                              "DIFFERING",
-                                              "the same once their submission ran",
-                                              "DIFFERING once their submission ran",
-                                              "not compared: over 1 MiB",
-                                              "not compared: a copy-back the old path left to the GPU still to land",
-                                              "not compared: the old path's bytes are not guest memory's (a window)",
-                                              "not compared: a copy-back or a Map of the buffer after the draw",
-                                              "not compared: a GPU write over it still to land (the switch reads it in place)"};
-std::atomic<std::uint64_t> g_rcmp[2][vtx_recorded::kClasses][kRcOutcomes] = {};
-int g_rcmp_logged = 0;  // under g.mu
-struct RecCmpLater {
-    std::uint64_t va, bytes, hash, serial, seq;
-    int cls;
-    bool index;
-    std::vector<std::uint8_t> mine;  // the copy the switch would make, as the draw recorded it
-};
-std::vector<RecCmpLater> g_rcmp_later;  // under g.mu
-std::uint64_t g_rcmp_seq = 0;           // under g.mu: copy-backs and Maps of a buffer's own memory, in stream order
-struct RecCmpEvent {
-    std::uint64_t lo, hi, seq;
-};
-std::vector<RecCmpEvent> g_rcmp_events;  // under g.mu: those of them a later compare may meet
-void recorded_compare_log_locked(const char* what, int cls, bool index, std::uint64_t va, std::uint64_t bytes, const std::uint8_t* a,
-                                 const std::uint8_t* b, int served) {
-    if (g_rcmp_logged++ >= 12) return;
-    std::uint64_t at = 0, differ = 0;
-    while (a && b && at < bytes && a[at] == b[at]) ++at;
-    for (std::uint64_t k = at; a && b && k < bytes; ++k) differ += a[k] != b[k];
-    // What stood over the range then: the copy-backs' model, a copy version, GPU writes still to land, the mirrors' page class.
-    std::vector<std::uint8_t> probe(bytes, 0);
-    bool unmodelled = false;
-    const bool modelled = cls == vtx_recorded::kClassDynamic && copyback_model_locked(va, bytes, probe.data(), &unmodelled);
-    // A copy version holding the whole range: whether this side's bytes are that version's (the old path's own copy of the
-    // copy-back) - then the old path bound something other than its version.
-    const auto* version = static_cast<const std::uint8_t*>(copy_version_bytes_locked(va, bytes));
-    const int same_as_version = !version || !a ? -1 : std::memcmp(a, version, bytes) == 0 ? 1 : 0;
-    host_log("vertex data as recorded: compare: %s %s %s at 0x%llx, %llu bytes (the old path's: %s), first differing byte +%llu, %llu differ; "
-             "the model covers it %d (a copy-back left to the GPU over it %d), a copy version over it %d, GPU writes over it need %llu "
-             "(%llu run), the mirrors' page class %d, this side's bytes those of a copy version holding the whole range %d%s%s",
-             what, cls == vtx_recorded::kClassHeap ? "an upload-heap" : "a dynamic buffer's", index ? "index range" : "vertex record",
-             static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes), vertex_served_name(served),
-             static_cast<unsigned long long>(at), static_cast<unsigned long long>(differ), modelled ? 1 : 0, unmodelled ? 1 : 0,
-             copy_versions_overlap_locked(va, va + bytes) ? 1 : 0, static_cast<unsigned long long>(gpu_writes_need_locked(va, bytes)),
-             static_cast<unsigned long long>(g.completed_submits), shadow_place_class_locked(va, bytes), same_as_version,
-             t_draw_pipeline ? "; pipeline " : "",
-             t_draw_pipeline ? t_draw_pipeline : "");
-}
-// The compares whose submission has run, against guest memory now.
-void recorded_compare_retire_locked() {
-    if (g_rcmp_later.empty()) return;
-    std::size_t keep = 0;
-    static std::vector<std::uint8_t> now;
-    for (RecCmpLater& e : g_rcmp_later) {
-        if (e.serial >= g.completed_submits) {
-            if (&g_rcmp_later[keep] != &e) g_rcmp_later[keep] = std::move(e);
-            ++keep;
-            continue;
-        }
-        bool after = false;
-        for (const RecCmpEvent& v : g_rcmp_events) after |= v.seq > e.seq && v.lo < e.va + e.bytes && e.va < v.hi;
-        if (after) {
-            bump(g_rcmp[e.index][e.cls][kRcAfter]);
-            continue;
-        }
-        // Memory as it stands, taken once and compared from the copy (a writer racing the compare changes neither).
-        now.resize(e.bytes);
-        std::memcpy(now.data(), recorded_source(e.va, e.bytes), e.bytes);
-        const bool same = e.mine.size() == e.bytes ? std::memcmp(now.data(), e.mine.data(), e.bytes) == 0 : fnv1a(now.data(), e.bytes) == e.hash;
-        bump(g_rcmp[e.index][e.cls][same ? kRcSameLater : kRcDifferLater]);
-        if (!same)
-            recorded_compare_log_locked("once its submission ran (the switch's copy at the draw against memory then):", e.cls, e.index, e.va,
-                                        e.bytes, e.mine.size() == e.bytes ? e.mine.data() : nullptr, now.data(), kServedInPlace);
-    }
-    g_rcmp_later.resize(keep);
-    // The events no compare still waiting can meet: older than every one of them.
-    std::uint64_t oldest = g_rcmp_seq;
-    for (const RecCmpLater& e : g_rcmp_later) oldest = std::min(oldest, e.seq);
-    g_rcmp_events.erase(std::remove_if(g_rcmp_events.begin(), g_rcmp_events.end(), [&](const RecCmpEvent& v) { return v.seq <= oldest; }),
-                        g_rcmp_events.end());
-}
-// [va, va + bytes) of class `cls`, which the old path served as `served` at `old` (its location's bytes on the CPU where
-// they are: a snapshot's, a copy version's).
 // A middleware's vertex record copied as known memory (host/mw_native.h): the library's promise - its bytes final at
 // the draw's call, kept until the draw has run - checked where a run asks. BBHOST_VB_RACE: the range hashed again just
 // before its submission's labels land (a change: the library wrote over bytes a queued draw's copy was taken from);
@@ -19440,56 +19348,6 @@ void mw_known_watch_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t 
     if (vb_race_on() && t_vb_race_n < 8) t_vb_race_ranges[t_vb_race_n++] = {va, bytes, false, kLocKnown, holder};
     if (access_watch_known_on()) watch_window_open_locked(va, bytes, 0);
 }
-
-void recorded_compare_locked(int cls, bool index, std::uint64_t va, std::uint64_t bytes, int served, const Located& old) {
-    recorded_compare_retire_locked();
-    if (!bytes) return;
-    if (bytes > (1u << 20)) {
-        bump(g_rcmp[index][cls][kRcLong]);
-        return;
-    }
-    static std::vector<std::uint8_t> mine, theirs;
-    mine.resize(bytes);
-    std::memcpy(mine.data(), recorded_source(va, bytes), bytes);
-    if (cls == vtx_recorded::kClassDynamic) {
-        bool unmodelled = false;
-        copyback_model_locked(va, bytes, mine.data(), &unmodelled);
-        if (unmodelled) {
-            bump(g_rcmp[index][cls][kRcNoModel]);
-            return;
-        }
-    }
-    const std::uint8_t* old_bytes = nullptr;
-    if (served == kServedSnapshot && old.buffer == shadow_snap_buffer() && shadow_snap_map()) {
-        old_bytes = shadow_snap_map() + old.offset;
-    } else if (served == kServedVersion) {
-        old_bytes = static_cast<const std::uint8_t*>(copy_version_bytes_locked(va, bytes));
-    } else if (served == kServedWindow || served == kServedHandle) {
-        bump(g_rcmp[index][cls][kRcNotServed]);
-        return;
-    }
-    if (!old_bytes) {
-        // A GPU write over the bytes still to land: the switch leaves such a dynamic buffer's record to the old path (it is
-        // read in place, after the write) - not a copy it would make.
-        if (cls == vtx_recorded::kClassDynamic && gpu_writes_exact_pending_locked(va, bytes)) {
-            bump(g_rcmp[index][cls][kRcGpuWrite]);
-            return;
-        }
-        if (gpu_writes_pending_locked(va, bytes)) {  // what the GPU reads lands first: compared once it has
-            g_rcmp_later.push_back({va, bytes, fnv1a(mine.data(), bytes), g.flushes, g_rcmp_seq, cls, index,
-                                    std::vector<std::uint8_t>(mine.begin(), mine.begin() + static_cast<std::ptrdiff_t>(bytes))});
-            return;
-        }
-        theirs.resize(bytes);
-        std::memcpy(theirs.data(), recorded_source(va, bytes), bytes);
-        old_bytes = theirs.data();
-    }
-    const bool same = std::memcmp(mine.data(), old_bytes, bytes) == 0;
-    bump(g_rcmp[index][cls][same ? kRcSame : kRcDiffer]);
-    if (!same) recorded_compare_log_locked("as recorded:", cls, index, va, bytes, mine.data(), old_bytes, served);
-}
-
-
 
 // BBHOST_GXVK_LISTS_TIMES: a list-mode draw's constant buffer that stopped it for its lookups ('a constant
 // buffer's lookups'), by why it took no home: no GX records, no binding plan, a pointer pair, a binding that is no
@@ -21100,7 +20958,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         std::uint8_t served = kServedUnknown;  // how its bytes reach the GPU (VertexServed)
     } shadows[16];
     // Vertex data as recorded (host/vertex_recorded.h): on, compare or off for this draw.
-    const vtx_recorded::Mode rec_mode = vertex_recorded_mode();
+    const bool rec_on = vertex_recorded_on();
     std::size_t n_shadows = 0;
     // Stage 4b.1b's list mode (S5): the copies of GX's upload heap this draw's records were given (list_vertex_record).
     ListVertexCopy list_copies[8];
@@ -21264,15 +21122,15 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         } else if (!listed && known_copies_draw()) {
             bump(g_mw_vertex_unknown[mw_lib_index()]);
         }
-        // Vertex data as recorded (host/vertex_recorded.h, BBHOST_VERTEX_RECORDED): a record of GX's data that changes -
+        // Vertex data as recorded (host/vertex_recorded.h): a record of GX's data that changes -
         // its buffer's renamed copy in the upload heap, or a dynamic buffer's own memory - copied into the vertex stream
         // as the draw records, the bytes it reads, the record's other elements sharing the copy: no copy version,
         // mirror, staging or import. One the copy refuses goes the old way (counted); a dynamic buffer's then keeps
         // a copy-back into it to the GPU until this recording has run (it is read in place).
         int rec_cls = -1;
         bool recorded = false;
-        if (!listed && !snapped && rec_mode != vtx_recorded::Mode::kOff) rec_cls = recorded_class(o, fe.slot, va - fe.offset);
-        if (rec_cls >= 0 && rec_mode == vtx_recorded::Mode::kOn) {
+        if (!listed && !snapped && rec_on) rec_cls = recorded_class(o, fe.slot, va - fe.offset);
+        if (rec_cls >= 0) {
             const std::uint64_t rec_va = va - fe.offset, rec_bytes = w[2] ? static_cast<std::uint64_t>(w[2]) * stride : fe.offset + bytes;
             const RecordShadow* had = nullptr;
             for (std::size_t k = 0; k < n_shadows; ++k) {
@@ -21606,9 +21464,6 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
             // The census of what holds the record and how it was served (vertex_owner_report_locked).
             const std::uint8_t served_now = version == kCopyVersionInside && ns.served == kServedInPlace ? kServedVersion : ns.served;
             if (!run_part()) bump(g_vtx_owner[0][vertex_owner(o, fe.slot, record_va, handle_result)][served_now]);
-            // BBHOST_VERTEX_RECORDED=compare: the bytes the switch would copy against the old path's (recorded_compare_locked).
-            if (rec_mode == vtx_recorded::Mode::kCompare && rec_cls >= 0 && !run_part() && !listed && record_bytes >= fe.offset + bytes)
-                recorded_compare_locked(rec_cls, false, record_va, read_bytes(), served_now, ns.whole.buffer ? ns.whole : loc);
             rs = &ns;
         }
         if (rs->whole.buffer) {
@@ -22097,38 +21952,8 @@ __attribute__((noinline)) void uniform_compare(const gcn::TranslateResult& meta,
 }
 
 namespace gpu {
-// Vertex data as recorded (host/vertex_recorded.h): the compare's events and the report lines (gpu_internal.h).
-void recorded_compare_event_locked(std::uint64_t va, std::uint64_t bytes) {
-    if (!vertex_recorded_compare()) return;
-    g_rcmp_events.push_back({va, va + bytes, ++g_rcmp_seq});
-}
-
-std::string recorded_compare_report_locked() {
-    if (!vertex_recorded_compare()) return {};
-    recorded_compare_retire_locked();
-    std::string out = "vertex data as recorded, compare (each copy the switch would make against the old path's bytes at the draw):";
-    for (int i = 0; i < 2; ++i) {
-        for (int c = 0; c < vtx_recorded::kClasses; ++c) {
-            out += i == 0 ? (c == 0 ? " heap vertex records:" : "; dynamic vertex records:") : (c == 0 ? "; heap index ranges:" : "; dynamic index ranges:");
-            bool any = false;
-            for (int k = 0; k < kRcOutcomes; ++k) {
-                if (const std::uint64_t n = g_rcmp[i][c][k].load()) {
-                    char t[128];
-                    std::snprintf(t, sizeof(t), "%s %s %llu", any ? "," : "", kRecCmpName[k], static_cast<unsigned long long>(n));
-                    out += t;
-                    any = true;
-                }
-            }
-            if (!any) out += " none";
-        }
-    }
-    char t[64];
-    std::snprintf(t, sizeof(t), "; waiting for their submission %zu", g_rcmp_later.size());
-    return out + t;
-}
-
 std::string vertex_owner_report_locked() {
-    if (!buffer_shadow_on() && vertex_recorded_mode() == vtx_recorded::Mode::kOff) return {};
+    if (!buffer_shadow_on() && !vertex_recorded_on()) return {};
     std::string out = "vertex data not bound by handle, by what holds it and how it reached the GPU (the pool's 'mirrors' stops by it:";
     for (int w = 0; w < kOwners; ++w) {
         char t[80];
@@ -31061,7 +30886,7 @@ static bool draw_impl(const GpuDraw& d) {
                               : igo->ib_kind == vtx_recorded::kIbDynamic          ? kOwnDynamic
                               : igo->ib_handle && index_result != gxvk::kFalls     ? kOwnHandleFell
                                                                                    : kOwnStatic;
-        const int idx_cls = d.indirect_va || !index_bytes || vertex_recorded_mode() == vtx_recorded::Mode::kOff ? -1
+        const int idx_cls = d.indirect_va || !index_bytes || !vertex_recorded_on() ? -1
                             : idx_owner == kOwnHeap                                                         ? vtx_recorded::kClassHeap
                             : idx_owner == kOwnDynamic                                                      ? vtx_recorded::kClassDynamic
                                                                                                             : -1;
@@ -31141,8 +30966,6 @@ static bool draw_impl(const GpuDraw& d) {
                                                                                            : kServedInPlace;
             if (idx_served == kServedHandle) bump(g_vtx_by_handle[1]);
             else bump(g_vtx_owner[1][idx_owner][idx_served]);
-            if (idx_cls >= 0 && vertex_recorded_compare() && !(run && run->list))
-                recorded_compare_locked(idx_cls, true, d.index_va, index_bytes, idx_served, loc);
         }
         if (slow_diag::on())
             slow_idx_where = by_handle                                           ? slow_diag::kIdxHandle

@@ -11463,14 +11463,6 @@ using namespace gpu;
 
 void host_gpu_gx_buffer_made(std::uint64_t memory, std::uint64_t bytes, std::uint8_t usage, std::uint8_t bind, std::uint64_t gen, std::uint64_t allocated) {
     twins_buffer_made(memory, bytes, usage, bind, gen, allocated);
-    // BBHOST_VERTEX_RECORDED=compare: a buffer made over memory an earlier one's copy-backs were modelled in starts from
-    // its own bytes (its initial data, written now), not that buffer's last copy-back's. (The earlier buffer's draws
-    // have all been recorded by now: GX gives its memory back only once the GPU has run them.)
-    if (gpu::vertex_recorded_compare() && memory && bytes) {
-        std::lock_guard<GpuMutex> lock(g.mu);
-        gpu::copyback_model_forget_locked(memory, bytes);
-        gpu::recorded_compare_event_locked(memory, bytes);
-    }
 }
 
 void host_gpu_gx_buffer_mapped_own(std::uint64_t memory, std::uint64_t, std::uint64_t gen) { twins_buffer_mapped_own(memory, gen); }
@@ -15754,10 +15746,6 @@ std::string copy_versions_report() {
 namespace {
 std::atomic<std::uint64_t> g_cbr_why[vtx_recorded::kCbWhys] = {}, g_cbr_bytes{0};
 std::atomic<std::uint64_t> g_cbr_stale_surface{0};  // a stale texture surface over it, left out of the 'covered' test
-// BBHOST_VERTEX_RECORDED=compare: what the copy-backs this would have made put in the buffers (the model each copy is
-// checked against), and the copy-backs it would not have made, whose ranges have no model until they land.
-vtx_recorded::ShadowStore g_cbr_model;  // under g.mu
-vtx_recorded::ReadLedger g_cbr_unmodelled;  // under g.mu
 // BBHOST_COPYBACK_WATCH=1: each made copy-back's watch window (core/access_watch.h), closed just before the labels of
 // the submission it was recorded into land.
 struct CbWindow {
@@ -15777,16 +15765,13 @@ void copyback_windows_before_land(std::uint64_t completed) {
 }  // namespace
 
 // The copy-back [src, src + bytes) -> [dst, dst + bytes) as the command processor walks its token: made here, now,
-// when vtx_recorded::copyback_decide says so (true), else left to the old path (false). In compare mode the old path
-// makes it all the same and the model takes its bytes. `captured`: the bytes GX handed over, captured at the resolve
+// when vtx_recorded::copyback_decide says so (true), else left to the old path (false). `captured`: the bytes GX handed
+// over, captured at the resolve
 // on its thread (host/cb_capture.h) - the source itself otherwise, read at the token as the old path's copy version or
 // GPU copy reads it (its block not yet retired at the token in every copy-back classed: BBHOST_GXVK_COPYBACK_CHECK).
 bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const void* captured, std::uint8_t dst_class) {
-    const vtx_recorded::Mode mode = vertex_recorded_mode();
-    if (mode == vtx_recorded::Mode::kOff || !bytes) return false;
-    if (mode == vtx_recorded::Mode::kCompare) recorded_compare_event_locked(dst, bytes);  // (a compare waiting on its range: after the draw)
+    if (!vertex_recorded_on() || !bytes) return false;
     vtx_recorded::CopyBack c;
-    c.on = true;
     // What the destination is: as the resolve found it (its buffer may be gone from GX's registry by the token: let go
     // after the resolve, its memory held until the GPU is done), else as the registry says now.
     GxResourceInfo info;
@@ -15806,8 +15791,7 @@ bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
     if (why == vtx_recorded::kCbApply) {
         c.overlap = dst < src + bytes && src < dst + bytes;
         c.unmapped = !hle_kernel_va_mapped(dst, bytes) || !hle_kernel_va_mapped(src, bytes);
-        c.gpu_write =
-            mode == vtx_recorded::Mode::kOn ? gpu_writes_exact_pending_locked(dst, bytes, &wlo, &whi) : gpu_writes_pending_locked(dst, bytes);
+        c.gpu_write = gpu_writes_exact_pending_locked(dst, bytes, &wlo, &whi);
         c.gpu_read = recorded_read_pending_locked(dst, bytes);
         c.version = copy_versions_overlap_locked(dst, dst + bytes);
         // A texture surface counts only while its GX resource is the live one there: a stale surface over memory GX
@@ -15837,15 +15821,6 @@ bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
                      static_cast<unsigned long long>(wlo), static_cast<unsigned long long>(whi));
         }
     }
-    if (mode == vtx_recorded::Mode::kCompare) {
-        if (why == vtx_recorded::kCbApply) {
-            g_cbr_model.apply(dst, captured ? captured : recorded_source(src, bytes), bytes);
-        } else {
-            g_cbr_model.forget(dst, dst + bytes);
-            g_cbr_unmodelled.note(dst, dst + bytes, g.flushes);
-        }
-        return false;
-    }
     if (why != vtx_recorded::kCbApply) return false;
     // The source's bytes into the buffer's memory, in stream order: every draw recorded from here on copies them as it
     // records (vertex_recorded.h), every one before it took the bytes before.
@@ -15871,21 +15846,10 @@ void watch_window_open_locked(std::uint64_t va, std::uint64_t bytes, std::uint64
     }
 }
 
-// Compare mode: the model's bytes of [va, va + bytes) into `out` (which holds the guest's) - true when a copy-back it
-// made covers some of them - and whether a copy-back it left to the GPU over them is still to land (no model then).
-bool copyback_model_locked(std::uint64_t va, std::uint64_t bytes, std::uint8_t* out, bool* unmodelled) {
-    g_cbr_unmodelled.retire(g.completed_submits);
-    if (unmodelled) *unmodelled = g_cbr_unmodelled.pending(va, va + bytes, g.completed_submits);
-    return g_cbr_model.overlay(va, bytes, out);
-}
-void copyback_model_forget_locked(std::uint64_t va, std::uint64_t bytes) { g_cbr_model.forget(va, va + bytes); }
-
 std::string copyback_report_locked() {
-    if (vertex_recorded_mode() == vtx_recorded::Mode::kOff) return {};
+    if (!vertex_recorded_on()) return {};
     using ull = unsigned long long;
-    std::string out = vertex_recorded_compare() ? "copy-backs into dynamic buffers, as the command processor would make them (compare: the "
-                                                  "old path makes them):"
-                                                : "copy-backs into dynamic buffers:";
+    std::string out = "copy-backs into dynamic buffers:";
     for (int w = 0; w < vtx_recorded::kCbWhys; ++w) {
         if (const std::uint64_t n = g_cbr_why[w].load()) {
             char t[128];
@@ -15902,11 +15866,6 @@ std::string copyback_report_locked() {
         std::snprintf(t, sizeof(t), " a stale texture surface over it left out of the test (its resource gone, the memory reused) %llu;", static_cast<ull>(n));
         out += t;
     }
-    if (vertex_recorded_compare()) {
-        char t[96];
-        std::snprintf(t, sizeof(t), " model: %zu ranges, %.1f KiB", g_cbr_model.pieces(), g_cbr_model.bytes() / 1024.0);
-        out += t;
-    }
     return out;
 }
 
@@ -15915,10 +15874,6 @@ std::string copyback_report_locked() {
 void host_gpu_recorded_mapped_own(std::uint64_t memory, std::uint64_t bytes) {
     access_watch_map_own(memory, bytes);
     if (gpu::vertex_recorded_on()) gpu::recorded_own_mapped();
-    if (!gpu::vertex_recorded_compare()) return;
-    std::lock_guard<GpuMutex> lock(gpu::g.mu);
-    gpu::copyback_model_forget_locked(memory, bytes);  // the CPU writes it in place from here on: its memory is the model again
-    gpu::recorded_compare_event_locked(memory, bytes);
 }
 
 bool host_gpu_vertex_recorded_on() { return gpu::vertex_recorded_on(); }

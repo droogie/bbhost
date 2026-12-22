@@ -1,6 +1,7 @@
-// Vertex data as recorded (host/vertex_recorded.h), without a GPU: the switch's
-// answer by device, the copy-back decision, the ledger of reads left in place
-// and the compare's model of the copy-backs, each against a plain model.
+// Vertex data as recorded (host/vertex_recorded.h), without a GPU: the copy-back
+// decision and its test of the texture surfaces over the destination, the
+// dynamic ranges' copy and fill, and the ledger of reads left in place, each
+// against a plain model.
 //
 // The stream check drives one dynamic buffer through recordings: copy-backs
 // (GX's map resolve: new bytes into the buffer's own memory), draws that copy
@@ -10,16 +11,15 @@
 // last copy-back before it - whether the copy-back was made by the command
 // processor at once (the early write) or by the GPU as it ran.
 //
-// The mistakes, each caught: the switch on by default on an integrated GPU or
-// tight memory; a copy-back made early for a destination no live buffer holds,
+// The mistakes, each caught: a copy-back made early for a destination no live buffer holds,
 // one not dynamic, one bound as more than vertex and index data, one its source
 // overlaps, one a GPU write over it is still to land on, one a draw reads in
 // place still to run, one in a buffer the CPU reached in an earlier window; the
 // ledger forgetting a read of the submission that runs next, or missing a range
-// that meets a read's first byte only; the model dropping the part of a range
-// below a cut; a stale texture surface (its resource destroyed, its memory
-// reused) counted as covering a copy-back's destination, a live surface met
-// after a stale one missed, a surface known by no resource counted as stale.
+// that meets a read's first byte only; a stale texture surface (its resource
+// destroyed, its memory reused) counted as covering a copy-back's destination,
+// a live surface met after a stale one missed, a surface known by no resource
+// counted as stale.
 #define VERTEX_RECORDED_MUTANTS
 #include "host/vertex_recorded.h"
 
@@ -44,19 +44,9 @@ void check(bool ok, const char* what) {
 using u64 = std::uint64_t;
 using u8 = std::uint8_t;
 using vtx_recorded::CopyBack;
-using vtx_recorded::Mode;
-
-void decide_cases() {
-    check(vtx_recorded::decide("0") == Mode::kOff, "BBHOST_VERTEX_RECORDED=0 is off");
-    check(vtx_recorded::decide("1") == Mode::kOn, "=1 is on");
-    check(vtx_recorded::decide("compare") == Mode::kCompare, "=compare");
-    check(vtx_recorded::decide(nullptr) == Mode::kOn, "unset: on, on every device");
-    check(vtx_recorded::decide("") == Mode::kOn, "empty: as unset");
-}
 
 CopyBack good() {
     CopyBack c;
-    c.on = true;
     c.buffer = true;
     c.usage = vtx_recorded::kUsageDynamic;
     c.bind = vtx_recorded::kBindVertex | vtx_recorded::kBindIndex;
@@ -69,8 +59,6 @@ void copyback_cases() {
     CopyBack c = good();
     c.bind = kBindVertex;
     check(copyback_decide(c) == kCbApply, "a dynamic vertex buffer's too");
-    c.on = false;
-    check(copyback_decide(c) == kCbOff, "switched off: the old path");
     c = good();
     c.buffer = false;
     check(copyback_decide(c) == kCbNoBuffer, "no live buffer holds it: the old path");
@@ -146,37 +134,6 @@ void ledger_cases() {
     check(l.size() == 1 && l.pending(350, 360, 6), "retire keeps the reads still to run");
     l.retire(8);
     check(l.size() == 0, "and drops the rest");
-}
-
-// The model against a byte array: random applies and forgets, and the overlay.
-void shadow_store_case(u64 seed) {
-    std::mt19937_64 rng(seed);
-    constexpr u64 kBase = 0x10000, kBytes = 4096;
-    std::vector<int> ref(kBytes, -1);  // -1: no model byte (guest memory's)
-    vtx_recorded::ShadowStore s;
-    for (int step = 0; step < 400; ++step) {
-        const u64 lo = rng() % kBytes, len = 1 + rng() % 600, hi = std::min(kBytes, lo + len);
-        if (rng() % 3) {
-            std::vector<u8> src(hi - lo);
-            for (u8& b : src) b = static_cast<u8>(rng());
-            s.apply(kBase + lo, src.data(), hi - lo);
-            for (u64 k = lo; k < hi; ++k) ref[k] = src[k - lo];
-        } else {
-            s.forget(kBase + lo, kBase + hi);
-            for (u64 k = lo; k < hi; ++k) ref[k] = -1;
-        }
-        const u64 qlo = rng() % kBytes, qhi = std::min(kBytes, qlo + 1 + rng() % 800);
-        std::vector<u8> out(qhi - qlo, 0xee);
-        const bool any = s.overlay(kBase + qlo, qhi - qlo, out.data());
-        bool want_any = false, same = true;
-        for (u64 k = qlo; k < qhi; ++k) {
-            const int want = ref[k] < 0 ? 0xee : ref[k];
-            want_any |= ref[k] >= 0;
-            same &= out[k - qlo] == want;
-        }
-        check(same, "the model's bytes over a range are the newest copy-back's, guest memory's elsewhere");
-        check(any == want_any, "the overlay says whether it laid any");
-    }
 }
 
 // The stream: one dynamic buffer, copy-backs and draws recorded into submissions the GPU runs later, in order.
@@ -306,12 +263,10 @@ void cover_cases() {
 }
 
 void cases() {
-    decide_cases();
     cover_cases();
     copyback_cases();
     dynamic_cases();
     ledger_cases();
-    for (u64 seed = 1; seed <= 4; ++seed) shadow_store_case(seed);
     for (u64 seed = 21; seed <= 28; ++seed) stream_case(seed);
 }
 
@@ -320,8 +275,9 @@ void cases() {
 int main() {
     cases();
     int failed = g_failed;
+    // (Mistakes 1 and 11 were the switch's default and the compare's model, both gone.)
     static const char* const kMistakes[17] = {
-        "the switch off by default",
+        nullptr,
         "a copy-back made early with no live buffer holding its destination",
         "a copy-back made early into a buffer that is not dynamic",
         "a copy-back made early into a buffer bound as more than vertex and index data",
@@ -331,7 +287,7 @@ int main() {
         "a copy-back made early into a buffer the CPU reached in an earlier window",
         "the ledger forgetting a read of the submission that runs next",
         "the ledger missing a range that meets a read's first byte only",
-        "the model dropping the part of a range below a cut",
+        nullptr,
         "a copy-back made early under an earlier one's copy version still to be put in place",
         "a dynamic buffer's range copied under a copy version still to be put in place",
         "a dynamic buffer's range filled at a splice under a copy version still to be put in place",
@@ -340,6 +296,7 @@ int main() {
         "a surface known by no resource counted as stale",
     };
     for (int m = 1; m <= 17; ++m) {
+        if (!kMistakes[m - 1]) continue;
         g_failed = 0;
         g_vertex_recorded_mutant = m;
         cases();

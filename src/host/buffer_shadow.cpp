@@ -2573,7 +2573,7 @@ bool shadow_copy_bytes_locked(const void* src, std::uint64_t bytes, Located& loc
     return true;
 }
 
-// ---- Vertex and index data copied as recorded (host/vertex_recorded.h, BBHOST_VERTEX_RECORDED) ----
+// ---- Vertex and index data copied as recorded (host/vertex_recorded.h) ----
 namespace {
 using vtx_recorded::kClasses;
 std::atomic<std::uint64_t> g_rec_copies[kClasses][2] = {}, g_rec_bytes[kClasses][2] = {};  // [class][vertex record, index range]
@@ -2614,22 +2614,7 @@ std::uint64_t g_rec_reads_why[vtx_recorded::kInPlaceWhys] = {};
 std::uint64_t g_exact_dropped = 0, g_exact_dropped_serial = 0;
 }  // namespace
 
-vtx_recorded::Mode vertex_recorded_mode() {
-    // Settled once the device is made (the rings it copies into are the device's): off until then.
-    if (!g.ok) return vtx_recorded::Mode::kOff;
-    static const vtx_recorded::Mode m = [] {
-        const char* e = std::getenv("BBHOST_VERTEX_RECORDED");
-        const vtx_recorded::Mode d = vtx_recorded::decide(e);
-        host_log("buffer shadow: vertex and index data GX rewrites (its upload heap, dynamic buffers) %s%s",
-                 d == vtx_recorded::Mode::kOn        ? "copied as their draws record, and copy-backs into dynamic vertex and index buffers "
-                                                       "made by the command processor"
-                 : d == vtx_recorded::Mode::kCompare ? "read as before, each copy as recorded checked against it"
-                                                     : "read as before",
-                 e && *e ? " (BBHOST_VERTEX_RECORDED)" : " (the default on every device)");
-        return d;
-    }();
-    return m;
-}
+bool vertex_recorded_on() { return g.ok; }
 
 namespace {
 // The host's own mapping of the direct memory at guest [va, va + bytes): no watch protects it and no remap of the
@@ -2752,11 +2737,10 @@ std::string recorded_report_locked() {
     using ull = unsigned long long;
     char b[1024];
     std::snprintf(b, sizeof(b),
-                  "vertex data as recorded (BBHOST_VERTEX_RECORDED=%s): copied as their draws recorded: GX's upload heap's vertex records %llu "
+                  "vertex data as recorded: copied as their draws recorded: GX's upload heap's vertex records %llu "
                   "(%.1f MiB), index ranges %llu (%.1f MiB); dynamic buffers' vertex records %llu (%.1f MiB), index ranges %llu (%.1f MiB); of "
                   "them into a ring in host memory (read across the bus) %llu; in-place reads of dynamic buffers noted %llu (%zu pending); "
                   "copies bound again within their recording: vertex records %llu, index ranges %llu (%.1f MiB not copied)",
-                  vertex_recorded_mode() == vtx_recorded::Mode::kOn ? "1" : vertex_recorded_mode() == vtx_recorded::Mode::kCompare ? "compare" : "0",
                   static_cast<ull>(g_rec_copies[0][0].load()), g_rec_bytes[0][0].load() / 1048576.0, static_cast<ull>(g_rec_copies[0][1].load()),
                   g_rec_bytes[0][1].load() / 1048576.0, static_cast<ull>(g_rec_copies[1][0].load()), g_rec_bytes[1][0].load() / 1048576.0,
                   static_cast<ull>(g_rec_copies[1][1].load()), g_rec_bytes[1][1].load() / 1048576.0, static_cast<ull>(g_rec_host.load()),
@@ -3083,7 +3067,7 @@ void gpu_writes_note_locked(std::uint64_t va, std::uint64_t bytes) {
     const std::uint64_t serial = g.flushes;  // the recording under way
     // (only a write the pages' tables hold: gpu_writes_exact_pending_locked asks them first)
     const bool tabled = bytes <= kSmallWrite || ((va + bytes - 1) >> kPageShift) - (va >> kPageShift) <= (1u << 16);
-    if (tabled && vertex_recorded_mode() != vtx_recorded::Mode::kOff) {  // (=compare asks them too: what the switch would)
+    if (tabled) {
         if (g_exact_writes.size() >= 1024) exact_writes_retire_locked();
         if (g_exact_writes.size() < 65536) {
             g_exact_writes.push_back({va, va + bytes, serial});
@@ -3975,10 +3959,10 @@ std::string shadow_report() {
 std::string host_gpu_shadow_report() {
     std::lock_guard<GpuMutex> lock(gpu::g.mu);
     std::string r = gpu::shadow_report();
-    // Vertex data as recorded (host/vertex_recorded.h): its copies, the copy-backs, the old path's records by owner, the
-    // compare and the access watch, a line each.
+    // Vertex data as recorded (host/vertex_recorded.h): its copies, the copy-backs, the old path's records by owner and
+    // the access watch, a line each.
     for (const std::string& l : {gpu::recorded_report_locked(), gpu::copyback_report_locked(), gpu::vertex_owner_report_locked(),
-                                 gpu::recorded_compare_report_locked(), access_watch_report()}) {
+                                 access_watch_report()}) {
         if (!l.empty()) r += "\n" + l;
     }
     // BBHOST_SLOW_DIAG=1: the window's placement lines (render.cpp, gxvk_vk.cpp) and the mirrors' room refusals in it.

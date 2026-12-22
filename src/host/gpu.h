@@ -213,7 +213,7 @@ struct GxDrawObjects {
     // of the index buffer, as their holders carried it at the call (0: none).
     std::uint32_t vtx_handle[16] = {};
     std::uint32_t ib_handle = 0;
-    // Vertex and index data as recorded (BBHOST_VERTEX_RECORDED, host/vertex_recorded.h): where each vertex slot's
+    // Vertex and index data as recorded (host/vertex_recorded.h): where each vertex slot's
     // record lay at the call - its buffer's renamed copy (vtx_renamed: in GX's upload heap) or a dynamic buffer's own
     // memory (vtx_dynamic: D3D11 usage 2, not renamed) - and the index buffer's the same (ib_kind).
     std::uint16_t vtx_renamed = 0, vtx_dynamic = 0;
@@ -578,7 +578,7 @@ bool host_gpu_copy_guest(std::uint64_t dst, std::uint64_t src, std::size_t bytes
 // `dst_class` (vertex data as recorded, host/vertex_recorded.h): what the destination was at the resolve - 1 a dynamic
 // buffer bound only as vertex and index data, 2 anything else, 0 not known (GX's registry is asked at the token).
 bool host_gpu_copy_back(std::uint64_t dst, std::uint64_t src, std::size_t bytes, std::uint8_t dst_class = 0);
-// Whether vertex data is copied as recorded (BBHOST_VERTEX_RECORDED on; false until the device is made).
+// Whether vertex data is copied as recorded (on every device; false until the device is made).
 bool host_gpu_vertex_recorded_on();
 // Copy-backs [0, n) (dst[i] <- src[i], bytes[i]), in order, under one hold of
 // the renderer's lock, as long as each becomes a copy version (a zero-length

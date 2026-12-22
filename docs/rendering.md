@@ -870,7 +870,7 @@ path at all:
 | Labels and fences the game waits on | emulated: recorded by the command processor, written by the host once their submission has run (GPU fills on Windows for now) |
 | Shaders | decompiled (lifted) to SPIR-V; a few refused programs translated (see below) |
 | The rings the CPU writes every draw (params, constant-buffer copies, rewritten vertex data, the middleware's geometry) | on a graphics card in video memory the CPU writes, each while its heap's budget has room (`BBHOST_RINGS_IN_VRAM=0`: host memory); `BBHOST_RINGS_STAGED=1` stages them instead - in video memory the CPU does not map, the ranges a submission's recording wrote copied across from host memory before its draws on a transfer queue of their own, its work waiting for them on a timeline (a card without a transfer-only queue family or timeline semaphores keeps them where they were; `=graphics` stages them with their copies on the graphics queue, a barrier after them, which cost an RTX 4070 2.4-4.3% of its frame rate at 2560x1600 where the GPU sets the pace); an integrated GPU's in its own memory |
-| Vertex and index data GX rewrites (its upload heap's renamed copies and ring, dynamic buffers) | copied once, as each draw records, into the vertex stream (`BBHOST_VERTEX_RECORDED`, below); a dynamic vertex or index buffer's copy-back made by the command processor in stream order |
+| Vertex and index data GX rewrites (its upload heap's renamed copies and ring, dynamic buffers) | copied once, as each draw records, into the vertex stream (below); a dynamic vertex or index buffer's copy-back made by the command processor in stream order |
 | Resource identity | GX's, YEBIS's and Scaleform's textures by their objects and generations; vertex and index copies told by GX's Map calls; memory no call tells of (YEBIS's buffers, the engine's own rings) by address, with write tracking |
 
 ## Shader lifting
@@ -1170,7 +1170,7 @@ gone from there now, or gone altogether:
 - The records and counters of the GPU's particles, and the arguments a count
   is copied into, have video memory of their own (`BBHOST_PARTICLE_TWINS`,
   `BBHOST_COUNTER_TWINS`), and the vertex data GX rewrites is copied as each
-  draw records (`BBHOST_VERTEX_RECORDED`): nothing imports a window for them.
+  draw records: nothing imports a window for them.
 
 Over the tour an RTX 4070 then imports 22 windows, 59 ms of the driver's time
 in all, against 1.4 s at the start for the whole; 14 idle ones were let go and
@@ -1763,7 +1763,7 @@ first draw opens its run in order at Old Yharnam. At 60 the pool rests and
 they cost nothing: 1-5 points of CPU over the path before the homes, as the
 homes alone.
 
-**Vertex and index data copied as recorded (`BBHOST_VERTEX_RECORDED`).** The
+**Vertex and index data copied as recorded.** The
 vertex records and index ranges GX rewrites are of two kinds: those in its
 upload heap - a dynamic buffer's renamed copy from a Map discard, the ring of
 the user-primitive draws - which the game writes on the CPU before the GX call
@@ -1821,11 +1821,10 @@ the CPU until its copy's submission has run, and every access to it and every
 Map of it in that time is counted. With it on the copy-back captures' ring lies
 in host-cached memory, since the command processor makes those copy-backs from
 it: on an RTX 3070 Ti Laptop GPU its reads of the ring in video memory across a
-resizable BAR held the command processor at 99% in the Forbidden Woods. Unset,
-it is on, on every device; `=0` the old path; `=compare` the old path with each
-copy the switch would make checked against the bytes the old path gives the
-draw (at the draw where those are on the CPU, else once its submission has
-run). Measured uncapped, three rounds of each, against the old path: on the RTX
+resizable BAR held the command processor at 99% in the Forbidden Woods. It is
+on, on every device; a compare of each copy against the old path's bytes at
+the draw (`BBHOST_VERTEX_RECORDED=compare` up to v0.2.41) found none differing
+on the RTX (2.69 million). Measured uncapped, three rounds of each, against the old path: on the RTX
 3070 Ti Laptop GPU (resizable BAR) at 1920x1080 the Forbidden Woods at 131.8 fps
 against 130.0, Old Yharnam at 117.9 against 118.2 and Central Yharnam at 125.9
 against 125.8, the command processor's time a draw 10-14% lower at all three
@@ -2127,7 +2126,6 @@ another thread before the capture read it.
 | `BBHOST_TEST_LOSS_REPORT=<flip>` | with the markers on (`BBHOST_GPU_CHECKPOINTS=markers-dry` on lavapipe), once, at the first 300-flip report when that many flips have been shown: the report a lost device would make from the ops recorded and words made to fit them - the GPU stopped at the newest transfer barrier out of a batch of copies and fills after a draw, then at a submission's start - with nothing lost or hung |
 | `BBHOST_TRANSFER_CENSUS=1` | counts every buffer copy, fill and update and every buffer-image copy by whether it reads or writes host memory (a buffer outside the device-local heaps, or the game's own memory imported), with their bytes and the transfer batches holding any: a line every 120 flips, the same by call site every 1,200 flips, the whole run's at the exit (`gpu: transfer census ...`) |
 | `BBHOST_RINGS_STAGED=compare` | the rings the CPU writes staged as with `=1` (on a graphics card with a transfer queue; `=graphics-compare` staged with their copies on the graphics queue, on any card), and one copied span in 64 (its first 256 KiB) read back after its copy, by the submission that made it, and hashed against the bytes its staging held at the submission once that submission has run; the differing ones logged, the counts in the `gpu: staged rings:` line (the 300-flip report and the exit) |
-| `BBHOST_VERTEX_RECORDED=compare` | the old path for the vertex and index data GX rewrites, and each copy as recorded the switch would make checked against the bytes the old path gives the draw: at the draw where they are on the CPU (a copy version's, a snapshot's, guest memory with no GPU write over it still to land), else the copy kept and checked against guest memory once the draw's submission has run (not where a copy-back or a Map of the buffer came after the draw); a dynamic buffer's record under a GPU write still to land, which the switch reads in place, is not compared; the copy-backs it would make kept on the side as their model; the counts in the `vertex data as recorded, compare` line, the first differing ones logged |
 | `BBHOST_VERTEX_SHARE_CHECK=1` | each copy as recorded that a later draw of the same recording binds again checked against the memory it was copied from, at that draw: the counts at the end of the `vertex data as recorded` line, the first differing ones logged |
 | `BBHOST_COPYBACK_WATCH=1` | (Linux) each copy-back the command processor makes into a dynamic buffer closed to the CPU - every 4 KiB page of it in every view, inaccessible - until the copy's submission has run: a CPU access to it is counted (in the range or beside it, read or write, by which thread, the first few named) and let through one instruction at a time; a Map handing the buffer's memory out in that time is counted; a buffer the CPU reached keeps its later copy-backs on the old path; the counts in the `access watch` line |
 | `BBHOST_KNOWN_WATCH=1` | (Linux) the same watch over each vertex record of a middleware draw copied as known memory (YEBIS's, Scaleform's), from the copy until the draw's submission has run: an access in the range is the library touching bytes it keeps for the draw; the counts in the `access watch` line |
