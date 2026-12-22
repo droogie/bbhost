@@ -13069,7 +13069,8 @@ namespace gpu {
 // allocation 16 bytes longer than its records, and a dispatch's 12 argument
 // bytes are bound as 16. A buffer without the unordered-access bind that a
 // count is copied into (CopyStructureCount's indirect arguments) has one from
-// the recording after its first count (twin_want_count_target_locked).
+// its first count, or from the next recording where this one's work has
+// written the buffer already (twin_want_count_target_locked).
 // BBHOST_COUNTER_TWINS=0: the records alone, as before.
 //
 // BBHOST_GX_TWINS=2 adds the buffers GX's GPU copies write: a dynamic buffer's
@@ -13827,15 +13828,27 @@ void twin_note_copy_target_locked(std::uint64_t dst, std::uint64_t bytes) {
 void twin_want_count_target_locked(std::uint64_t dst, std::uint64_t bytes) {
     const int level = g_twins.load(std::memory_order_relaxed);
     if (!g_counter_twins || (level != 1 && level != 3) || !bytes || twin_holds_live_locked(dst, bytes)) return;
-    const auto want = [](std::uint64_t memory) {
-        if (std::find(g_twin_want.begin(), g_twin_want.end(), memory) == g_twin_want.end()) g_twin_want.push_back(memory);
+    // Armed at once - this count is the twin's first use, and guest memory is
+    // not asked for it (window imports: no import for a buffer's first count)
+    // - unless the GPU's work before it writes the buffer's own memory in this
+    // recording, or a copy version still to be put in place does: the twin is
+    // filled before the recording's work and would miss it. Then from the next
+    // recording.
+    const auto want = [](std::uint64_t memory, TwinCandidate& c) {
+        if (!gpu_wrote_since_locked(memory, c.own, g.flushes) && !copy_versions_overlap_locked(memory, memory + c.own)) {
+            c.armed = true;
+            g_twin_armed_ranges.assign(memory, memory + c.bytes);
+            g_twin_armed.fetch_add(1, std::memory_order_relaxed);
+        } else if (std::find(g_twin_want.begin(), g_twin_want.end(), memory) == g_twin_want.end()) {
+            g_twin_want.push_back(memory);
+        }
     };
     {
         std::lock_guard<std::mutex> lk(g_twin_cand_mu);
         if (auto it = g_twin_cand.upper_bound(dst); it != g_twin_cand.begin()) {
             --it;
             if (dst < it->first + it->second.own) {  // one already: a buffer shaders write, or by an earlier count
-                if (!it->second.armed && !it->second.let_go) want(it->first);
+                if (!it->second.armed && !it->second.let_go) want(it->first, it->second);
                 return;
             }
         }
@@ -13844,10 +13857,10 @@ void twin_want_count_target_locked(std::uint64_t dst, std::uint64_t bytes) {
     if (!gx_resource_at(dst, static_cast<std::size_t>(bytes), &info) || info.type != 1 || info.usage != 0) return;
     std::lock_guard<std::mutex> lk(g_twin_cand_mu);
     if (g_twin_cpu_mapped.count(info.gen)) return;
-    g_twin_cand[info.memory] = twin_candidate_of(info.bytes, 0, info.gen, false);
+    TwinCandidate& c = g_twin_cand[info.memory] = twin_candidate_of(info.bytes, 0, info.gen, false);
     g_twin_cand_n.store(g_twin_cand.size(), std::memory_order_relaxed);
     g_twin_copy_cands.fetch_add(1, std::memory_order_relaxed);
-    want(info.memory);
+    want(info.memory, c);
 }
 
 void twins_buffer_mapped_own(std::uint64_t memory, std::uint64_t gen) {
