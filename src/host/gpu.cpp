@@ -15744,6 +15744,7 @@ std::string copy_versions_report() {
 // ---- Copy-backs into dynamic vertex and index buffers made by the command processor (host/vertex_recorded.h) ----
 namespace {
 std::atomic<std::uint64_t> g_cbr_why[vtx_recorded::kCbWhys] = {}, g_cbr_bytes{0};
+std::atomic<std::uint64_t> g_cbr_stale_surface{0};  // a stale texture surface over it, left out of the 'covered' test
 // BBHOST_VERTEX_RECORDED=compare: what the copy-backs this would have made put in the buffers (the model each copy is
 // checked against), and the copy-backs it would not have made, whose ranges have no model until they land.
 vtx_recorded::ShadowStore g_cbr_model;  // under g.mu
@@ -15800,8 +15801,13 @@ bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
             mode == vtx_recorded::Mode::kOn ? gpu_writes_exact_pending_locked(dst, bytes, &wlo, &whi) : gpu_writes_pending_locked(dst, bytes);
         c.gpu_read = recorded_read_pending_locked(dst, bytes);
         c.version = copy_versions_overlap_locked(dst, dst + bytes);
-        c.covered = surfaces_may_cover_locked(dst, bytes) || find_render_target(dst) || twin_covers_locked(dst, bytes) ||
+        // A texture surface counts only while its GX resource is the live one there: a stale surface over memory GX
+        // reused for this buffer (the texture destroyed, its surface not retired yet) sent the buffer's first copy-back
+        // after a load to the GPU, and each one after it waited on the one before (Central Yharnam at 960 fps: 496).
+        int stale = 0;
+        c.covered = live_surfaces_may_cover_locked(dst, bytes, &stale) || find_render_target(dst) || twin_covers_locked(dst, bytes) ||
                     twin_candidate_straddles(dst, bytes) || (gxvk_homes::bind_on() && homes_meet_locked(dst, bytes));
+        if (stale && !c.covered) bump(g_cbr_stale_surface);
         c.touched = c.buffer && access_watch_touched(info.memory);
         why = vtx_recorded::copyback_decide(c);
     }
@@ -15881,6 +15887,11 @@ std::string copyback_report_locked() {
                 out += t;
             }
         }
+    }
+    if (const std::uint64_t n = g_cbr_stale_surface.load()) {
+        char t[128];
+        std::snprintf(t, sizeof(t), " a stale texture surface over it left out of the test (its resource gone, the memory reused) %llu;", static_cast<ull>(n));
+        out += t;
     }
     if (vertex_recorded_compare()) {
         char t[96];

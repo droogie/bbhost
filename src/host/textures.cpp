@@ -7865,6 +7865,37 @@ void textures_swap_target_views_locked(std::uint64_t a, std::uint64_t b) {
     exchange_target_memos_locked(a, b);
 }
 
+bool live_surfaces_may_cover_locked(std::uint64_t va, std::size_t bytes, int* stale) {
+    if (stale) *stale = 0;
+    if (!bytes || !surface_pages(va, va + bytes)) return false;
+    // Each surface over [va, end), as surfaces_may_cover_locked finds them - the ordinary ones within kLargeSurfaceSrc,
+    // then the large ones - told live or stale by host/vertex_recorded.h's surfaces_cover.
+    const std::uint64_t end = va + bytes;
+    const std::uint64_t first = va > kLargeSurfaceSrc ? va - kLargeSurfaceSrc : 0;
+    const std::uint64_t large_first = va > g_max_large_src ? va - g_max_large_src : 0;
+    auto kv = g_surfaces.lower_bound(first);
+    auto lk = g_large_surfaces.lower_bound(large_first);
+    const auto next = [&](vtx_recorded::SurfaceOver& out) {
+        const Surface* sf = nullptr;
+        for (; !sf && kv != g_surfaces.end() && kv->first < end; ++kv) {
+            const Surface& s = kv->second;
+            if (s.total_src <= kLargeSurfaceSrc && s.total_src && s.base + s.total_src > va) sf = &s;
+        }
+        for (; !sf && lk != g_large_surfaces.end() && lk->first < end; ++lk) {
+            if (lk->second->base + lk->second->total_src > va) sf = lk->second;
+        }
+        if (!sf) return false;
+        out = vtx_recorded::SurfaceOver{};
+        out.by_identity = by_identity(*sf);
+        out.gen = sf->gx_gen;
+        GxResourceInfo r;
+        out.resource_live = out.by_identity && out.gen && gx_resource_at(sf->gx_memory ? sf->gx_memory : sf->base, 1, &r) && r.alive &&
+                            r.gen == sf->gx_gen;
+        return true;
+    };
+    return vtx_recorded::surfaces_cover(next, stale);
+}
+
 bool surfaces_may_cover_locked(std::uint64_t va, std::size_t bytes) {
     if (!bytes || !surface_pages(va, va + bytes)) return false;
     // The pages hold a surface: whether one overlaps these bytes themselves,

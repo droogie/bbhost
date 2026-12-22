@@ -3042,6 +3042,9 @@ bool tex_write_wait_on();
 int textures_wait_preps_over_locked(std::uint64_t va, std::uint64_t bytes);
 // Whether a cached surface overlaps the range. Caller holds the GPU lock.
 bool surfaces_may_cover_locked(std::uint64_t va, std::size_t bytes);
+// The same, leaving out a surface known by its GX resource whose resource is no longer the live one at its memory - a
+// texture destroyed, its memory reused, its surface not retired yet. How many such it left out, in `stale`.
+bool live_surfaces_may_cover_locked(std::uint64_t va, std::size_t bytes, int* stale = nullptr);
 // GX's dynamic-buffer copy-backs as copy versions (gpu.cpp): the bytes
 // go into a staging copy at the token, the draws after it bind that copy, and
 // the copies into place wait for the next transfer batch, dispatch or

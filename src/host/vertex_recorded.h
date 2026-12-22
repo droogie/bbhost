@@ -130,6 +130,32 @@ inline int copyback_decide(const CopyBack& c) {
     return kCbApply;
 }
 
+// A texture surface over a copy-back's destination, for its 'covered' test (copyback_recorded_locked, through
+// live_surfaces_may_cover_locked). One known by its GX resource whose resource is no longer the live one at its memory
+// - the texture destroyed, its memory reused for the buffer, its surface not retired yet - holds nothing of the
+// buffer's and does not cover it: such a surface over two dynamic buffers sent their first copy-backs after a load to
+// the GPU, and each one after them waited on the one before. Any other surface covers it.
+struct SurfaceOver {
+    bool by_identity = false;    // known by its GX resource, of generation `gen` (0: none to ask)
+    std::uint64_t gen = 0;
+    bool resource_live = false;  // the GX resource alive at its memory now is of that generation
+};
+inline bool surface_over_live(const SurfaceOver& s) {
+    return (!s.by_identity && !VTX_REC_MUTANT(17)) || !s.gen || s.resource_live || VTX_REC_MUTANT(15);
+}
+// The surfaces over the range in the order met (`next` fills each, false past the last): covered at the first live
+// one; the stale ones met before it counted in `stale` - all of them where none is live.
+template <class Next>
+bool surfaces_cover(Next&& next, int* stale) {
+    SurfaceOver s;
+    while (next(s)) {
+        if (surface_over_live(s)) return true;
+        if (stale) ++*stale;
+        if (VTX_REC_MUTANT(16)) return false;
+    }
+    return false;
+}
+
 // A dynamic buffer's range a draw reads, copied as the draw records (shadow_copy_recorded_locked) or filled into the
 // draw pool's arena at a commit's splice (list_fills_ok_locked): its memory holds what the stream has there at this
 // draw unless a GPU write over it is still to land, or a copy version over it - a copy-back the old path kept - is still

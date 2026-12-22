@@ -17,7 +17,9 @@
 // place still to run, one in a buffer the CPU reached in an earlier window; the
 // ledger forgetting a read of the submission that runs next, or missing a range
 // that meets a read's first byte only; the model dropping the part of a range
-// below a cut.
+// below a cut; a stale texture surface (its resource destroyed, its memory
+// reused) counted as covering a copy-back's destination, a live surface met
+// after a stale one missed, a surface known by no resource counted as stale.
 #define VERTEX_RECORDED_MUTANTS
 #include "host/vertex_recorded.h"
 
@@ -268,8 +270,44 @@ void stream_case(u64 seed) {
     while (!queued.empty()) run_one();
 }
 
+// The copy-back's 'covered' test over the surfaces met (live_surfaces_may_cover_locked's decision): a stale surface
+// does not cover the range, a live one does, one of each does in either order, a surface with no resource or no
+// generation to ask does, and the stale ones are counted where nothing covers.
+bool cover(const std::vector<vtx_recorded::SurfaceOver>& over, int* stale) {
+    std::size_t i = 0;
+    return vtx_recorded::surfaces_cover(
+        [&](vtx_recorded::SurfaceOver& s) {
+            if (i == over.size()) return false;
+            s = over[i++];
+            return true;
+        },
+        stale);
+}
+void cover_cases() {
+    vtx_recorded::SurfaceOver stale_one, live_one, unknown, no_gen;
+    stale_one.by_identity = live_one.by_identity = no_gen.by_identity = true;
+    stale_one.gen = live_one.gen = unknown.gen = 7;  // another resource is alive at stale_one's memory now
+    live_one.resource_live = true;
+    int stale = 0;
+    check(!cover({}, &stale) && stale == 0, "no surface over the range: not covered");
+    stale = 0;
+    check(!cover({stale_one}, &stale) && stale == 1, "a stale surface alone: not covered, and counted");
+    stale = 0;
+    check(cover({live_one}, &stale) && stale == 0, "a live surface: covered");
+    stale = 0;
+    check(cover({stale_one, live_one}, &stale), "a stale surface, then a live one: covered");
+    stale = 0;
+    check(cover({live_one, stale_one}, &stale), "a live surface, then a stale one: covered");
+    stale = 0;
+    check(!cover({stale_one, stale_one}, &stale) && stale == 2, "two stale surfaces: not covered, both counted");
+    check(cover({unknown}, nullptr), "a surface known by no resource: covered (nothing to ask)");
+    check(cover({no_gen}, nullptr), "a surface with no generation to ask: covered");
+    check(cover({stale_one, unknown}, nullptr), "a stale surface, then one known by no resource: covered");
+}
+
 void cases() {
     decide_cases();
+    cover_cases();
     copyback_cases();
     dynamic_cases();
     ledger_cases();
@@ -282,7 +320,7 @@ void cases() {
 int main() {
     cases();
     int failed = g_failed;
-    static const char* const kMistakes[14] = {
+    static const char* const kMistakes[17] = {
         "the switch off by default",
         "a copy-back made early with no live buffer holding its destination",
         "a copy-back made early into a buffer that is not dynamic",
@@ -297,8 +335,11 @@ int main() {
         "a copy-back made early under an earlier one's copy version still to be put in place",
         "a dynamic buffer's range copied under a copy version still to be put in place",
         "a dynamic buffer's range filled at a splice under a copy version still to be put in place",
+        "a stale texture surface counted as covering a copy-back's destination",
+        "a live surface over a copy-back's destination missed after a stale one",
+        "a surface known by no resource counted as stale",
     };
-    for (int m = 1; m <= 14; ++m) {
+    for (int m = 1; m <= 17; ++m) {
         g_failed = 0;
         g_vertex_recorded_mutant = m;
         cases();
