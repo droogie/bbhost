@@ -18,7 +18,7 @@
 // Each part's switch wins on any device. Unset, the device decides:
 //
 //   the device                                  GX's buffers         imports          upload staging   idle windows
-//   a discrete GPU with room (7.5 GiB+ free)    by handle            whole            kept             (no windows)
+//   a discrete GPU with room (7.5 GiB+ free)    by handle            by window        kept             let go (***)
 //   one with small video memory                 by handle, budgeted  by window        given back (**)  let go (***)
 //   one with tight memory (heaps under 12 GiB)  today's path         whole            kept             (no windows)
 //   an integrated GPU with 8 GiB or more        by handle            by platform (*)  by platform (*)  let go
@@ -34,8 +34,8 @@
 //   65 ms. An integrated GPU's driver (AMD's under Windows, RADV) imported
 //   them again on the import thread inside the load, 13 ms the longest, at
 //   the same frame rate, with 0.6-1.45 GB less pinned at a place's end.
-//   Window imports asked for on any GPU (BBHOST_IMPORT_WINDOWS,
-//   gpu.import_windows) let idle windows go too, but NVIDIA's under Windows.
+//   Window imports asked for on any other GPU (BBHOST_IMPORT_WINDOWS,
+//   gpu.import_windows) let idle windows go too.
 //   A smaller integrated GPU under Linux (the Steam Deck's kit) lets them go
 //   at a load, and in play only over 85% of the driver's budget for their
 //   heap, a window every 4 s (host/import_retire.h kLoads): on a Steam Deck
@@ -44,8 +44,11 @@
 //   frees fall behind its screen. Elsewhere at any check, as before
 //   (unmeasured there).
 //
-// Why: a card with room has the video memory for the copies and the PCIe
-// link for whole imports, and its staging is kept: each 64 MiB chunk's
+// Why: a card with room has the video memory for the copies, and with them,
+// the twins of what the GPU writes and the copies of the vertex data GX
+// rewrites it reads next to nothing where the game has it: its imports are a
+// window at a time, not the 5 GiB of system memory whole ones pinned (1.5 s
+// of an RTX 4070's start). Its staging is kept: each 64 MiB chunk's
 // vkFreeMemory took 22-29 ms on an RTX 4070, and the frame it fell in ran
 // 29-47 ms against 14-17 around it, one every two seconds for the 16 s after
 // every load (gpu.cpp start_memory_reserve) - on NVIDIA's driver a small card
@@ -132,7 +135,8 @@ inline Policy decide(Device d, bool windows_host, std::uint64_t free_at_start, b
     // A budget only where the copies are made, and never on an integrated GPU (its video memory is the system's: no
     // reserve trims it, and BBHOST_GXVK_BUFFERS_BUDGET_MB is for a discrete GPU).
     p.budget = p.buffers != gxvk::Buffers::kOff && !integrated ? gxvk_budget::budget_bytes(s.budget, small == 1, free_at_start) : 0;
-    p.windows = import_mode::decide(s.imports_env, s.imports_cfg, integrated, windows_host, small) == import_mode::Mode::kWindows;
+    const int own_copies = d == Device::kRoomy || small ? 1 : 0;
+    p.windows = import_mode::decide(s.imports_env, s.imports_cfg, integrated, windows_host, own_copies) == import_mode::Mode::kWindows;
     // The staging's return on a small card only where the driver frees a chunk without stalling a frame.
     p.staging_return = apu_memory::staging_return(s.staging_env, s.staging_cfg, integrated, windows_host, small && !nvidia ? 1 : 0);
     // Idle windows let go wherever windows are imported, but on NVIDIA's driver under Windows, whose import of a

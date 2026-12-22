@@ -2426,7 +2426,7 @@ std::atomic<bool> g_policy_known{false};  // host_gpu_memory_policy decided
 // The memory policy's (host/memory_policy.h): BBHOST_IMPORT_WINDOWS (1
 // windows, 0 whole spans), else gpu.import_windows (true, false), else by the
 // device and the platform - windows on an integrated GPU under Windows and on
-// a graphics card with small video memory, whole spans elsewhere. Asked
+// a graphics card (but one with tight memory), whole spans elsewhere. Asked
 // before the policy is decided, the switches alone answer; with neither set,
 // whole spans without deciding (nothing is imported before the device is
 // made, whose choice decides the policy at the latest).
