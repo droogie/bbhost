@@ -401,7 +401,10 @@ the dispatches - the simulation's run outside any render pass - the next draw
 runs one more pass, once for the run of them, that writes every emitter's
 indexed-draw arguments from the game's, its live count times a particle's
 indices, and the draw reads those (`BBHOST_GX_PARTICLE_ARGS=each`: a pass
-after each dispatch). An emitter's first
+after each dispatch). That pass is made at the device's start, before the
+pipeline workers run: made at the first particle draw, it waited there for a
+lock NVIDIA's driver holds through a pipeline build, 0.1 to 0.8 s of a first
+start's first frame of the world. An emitter's first
 draws, before such a pass has written its arguments, run its room, the most
 records a buffer its export shader reads by index holds;
 `BBHOST_GX_PARTICLE_ARGS=0` always runs the room. The pipeline is built on the

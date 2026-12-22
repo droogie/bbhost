@@ -8019,6 +8019,8 @@ void particle_args_pass_locked(std::uint64_t flip) {
 
 }  // namespace
 
+void particle_args_at_start_locked() { particle_args_ready_locked(); }
+
 void particle_args_after_dispatch_locked() {
     ParticleArgs& a = g_pargs;
     if (a.entries.empty() || !a.pipeline) return;
@@ -8047,7 +8049,7 @@ void particle_args_before_draw_locked() {
 
 std::string particle_args_report_locked() {
     const ParticleArgs& a = g_pargs;
-    if (!a.tried || !a.pipeline) return std::string();
+    if (!a.pipeline || a.entries.empty()) return std::string();  // no particle draw in this run
     char b[560];
     std::snprintf(b, sizeof(b),
                   "render: the particles' draw arguments: %zu emitters' shapes, %llu passes wrote %llu slots (%llu passes with no room "

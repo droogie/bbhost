@@ -2076,6 +2076,9 @@ ParticlePath particle_path();
 // render.cpp: the submission `serial` is done: the particles' argument lists
 // its passes read may be written again.
 void particle_args_retired_locked(std::uint64_t serial);
+// render.cpp: makes that pass's pipeline, layout and buffers (init_locked,
+// before a pipeline worker runs).
+void particle_args_at_start_locked();
 // render.cpp: after a dispatch (and its barrier) or a fill, the particles'
 // draws' arguments are stale: the next draw writes them from the game's for
 // their live counts (particle_args_before_draw_locked; with
