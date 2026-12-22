@@ -8,6 +8,7 @@
 #include "core/portable.h"
 #include "core/host_clock.h"
 #include "core/access_watch.h"
+#include "core/tally.h"
 #include "engine/gx_resources.h"
 #include "engine/gx_state.h"
 #include "engine/loading.h"
@@ -7291,11 +7292,14 @@ void gbuffer_stencil_count(std::uint32_t id, std::uint32_t ref, std::uint32_t re
         if (!k && sl.key.compare_exchange_strong(k, key, std::memory_order_relaxed)) k = key;
         if (k != key) continue;
         sl.ref_bf.store(ref_bf, std::memory_order_relaxed);
-        sl.count.fetch_add(1, std::memory_order_relaxed);
+        // (No locked adds: the counts are compared, not added up, and one lost to another thread's changes nothing. A
+        // locked one waits for the draw's stores to drain.)
+        sl.count.store(sl.count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         break;
     }
     // Every 256 draws the most counted is taken; every 4096 the counts halve.
-    const std::uint64_t n = g_gb_seen.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::uint64_t n = g_gb_seen.load(std::memory_order_relaxed) + 1;
+    g_gb_seen.store(n, std::memory_order_relaxed);
     if (n % 256 && n != 1) return;
     std::uint64_t best = 0;
     std::uint32_t best_n = 0, best_bf = 0;
@@ -19737,7 +19741,7 @@ bool list_vertex_snapshot(std::uint64_t va, std::uint64_t bytes, std::uint32_t s
     if (!list_cb_take(hi - lo + pad, at, notes)) return false;
     const VkDeviceSize in_ring = a.base + at + pad;  // (the arena lies in the ring's buffer, its takes on 256-byte lines)
     std::memcpy(static_cast<std::uint8_t*>(a.ring->map) + in_ring, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(lo)), hi - lo);
-    loc = {a.ring->buffer, in_ring, hi - lo};
+    put_place(loc, a.ring->buffer, in_ring, hi - lo);
     notes.heap = true;
     bump(a.vtx_copies);
     bump(a.vtx_bytes, hi - lo);
@@ -19757,7 +19761,7 @@ bool list_dynamic_reserve(std::uint64_t va, std::uint64_t bytes, bool index, Loc
     if (!list_cb_take(bytes + pad, at, notes)) return false;
     const VkDeviceSize in_ring = a.base + at + pad;
     notes.note_fill(va, bytes, in_ring);
-    loc = {a.ring->buffer, in_ring, bytes};
+    put_place(loc, a.ring->buffer, in_ring, bytes);
     bump(a.dyn_reserved[index ? 1 : 0]);
     return true;
 }
@@ -19816,7 +19820,7 @@ bool list_vertex_record(std::uint64_t va, std::uint64_t bytes, std::uint32_t str
         bump(g_list_arena.vtx_shared);
     }
     const ListVertexCopy& c = copies[k];
-    at = {c.where.buffer, c.where.offset + (va - c.lo), c.hi - va};
+    put_place(at, c.where.buffer, c.where.offset + (va - c.lo), c.hi - va);
     if (g_lists_vertex == 2 && run_digest_on() && !dynamic)
         notes.note_vbytes(va, bytes, fnv1a(static_cast<std::uint8_t*>(g_list_arena.ring->map) + at.offset, bytes));
     return true;
@@ -19833,7 +19837,7 @@ bool list_index_snapshot(std::uint64_t va, std::uint64_t bytes, Located& loc, Li
     if (!list_cb_take(bytes, at, notes)) return false;
     const VkDeviceSize in_ring = a.base + at;
     std::memcpy(static_cast<std::uint8_t*>(a.ring->map) + in_ring, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), bytes);
-    loc = {a.ring->buffer, in_ring, bytes};
+    put_place(loc, a.ring->buffer, in_ring, bytes);
     notes.heap = true;
     bump(a.idx_copies);
     bump(a.idx_bytes, bytes);
@@ -20320,7 +20324,15 @@ __attribute__((noinline)) void note_uniform_misfit_binding(const gcn::TranslateR
 // A uniform candidate whose V# is shorter than what the stage reads, which a lift without the range check cannot bind as a
 // uniform buffer (gcn::cb_uniform_range_check): counted, and each pipeline's named once.
 __attribute__((noinline)) void note_uniform_short(const gcn::TranslateResult& meta, std::uint32_t i, std::uint32_t range_dw) {
-    g_uniform_short.fetch_add(1, std::memory_order_relaxed);
+    bump(g_uniform_short);
+    // Most draws of some places come here with a buffer or two: those named before are known by the pipeline's name's
+    // place and the buffer, with no string made and no lock taken.
+    static std::atomic<std::uint64_t> seen[1024] = {};
+    static std::atomic<bool> all{false};
+    const std::uint64_t key = (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(t_draw_pipeline)) << 6 | (i & 63)) + 1;
+    std::atomic<std::uint64_t>& at = seen[(key * 0x9e3779b97f4a7c15ull) >> 54];
+    if (all.load(std::memory_order_relaxed) || at.load(std::memory_order_relaxed) == key) return;
+    at.store(key, std::memory_order_relaxed);
     static std::mutex mu;
     static std::set<std::string> named;
     const std::string name = std::string(t_draw_pipeline ? t_draw_pipeline : "?") + " buffer " + std::to_string(i);
@@ -20328,6 +20340,7 @@ __attribute__((noinline)) void note_uniform_short(const gcn::TranslateResult& me
     if (named.size() < 32 && named.insert(name).second)
         host_log("render: %s reads constant dwords up to %u, past its V#'s range of %u: not bound as a uniform buffer", name.c_str(),
                  meta.buffers[i].max_dw, range_dw);
+    if (named.size() >= 32) all.store(true, std::memory_order_relaxed);
 }
 void resolve_uniform_forms(const gcn::TranslateResult& meta, const gcn::StageParams& params, const VkDescriptorBufferInfo* infos,
                            std::uint32_t uniform, VkDescriptorBufferInfo* uniform_infos, std::uint32_t* uniform_ok) {
@@ -20538,7 +20551,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                 // snapshots bind their ring (each at its own offset, every draw would want a set of its own).
                 if (r == kHomeBound && !exact && bytes <= hl.avail && g.ssbo_max_range >= gxvk_homes::kBlockBytes && !(hl.offset & 3) &&
                     hl.offset + bytes <= gxvk_homes::kBlockBytes) {
-                    info = {hl.buffer, 0, gxvk_homes::kBlockBytes};
+                    put_place(info, hl.buffer, 0, gxvk_homes::kBlockBytes);
                     params.cb_valid |= 1u << i;
                     params.cb_bias_dw[i] = static_cast<std::uint32_t>(hl.offset / 4);
                     if (!run_part()) ++outcomes[kBound];
@@ -20551,7 +20564,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     const VkDeviceSize start = exact ? hl.offset : hl.offset & ~(g.ssbo_align - 1);
                     const VkDeviceSize bias = hl.offset - start;
                     if (bytes <= hl.avail && bias + bytes <= g.ssbo_max_range && !(exact && (start & (g.ssbo_align - 1)))) {
-                        info = {hl.buffer, start, bias + bytes};
+                        put_place(info, hl.buffer, start, bias + bytes);
                         params.cb_valid |= 1u << i;
                         params.cb_bias_dw[i] = static_cast<std::uint32_t>(bias / 4);
                         if (!run_part()) ++outcomes[kBound];
@@ -20729,7 +20742,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             // buffer, which vertex shaders without an inlined fetch shader now
             // bind) reads the sink page through the page table, so reading the
             // sink buffer is the same.
-            info = {g.sink.buffer, 0, bytes};
+            put_place(info, g.sink.buffer, 0, bytes);
             params.cb_valid |= 1u << i;
             params.cb_bias_dw[i] = 0;
             outcome = kBound;
@@ -21019,8 +21032,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         }
                         const bool whole = whole_ring;
                         const VkDeviceSize in_ring = g_list_arena.base + at;  // (the arena lies in the ring's buffer)
-                        info = whole ? VkDescriptorBufferInfo{g_list_arena.ring->buffer, 0, kScratch}
-                                     : VkDescriptorBufferInfo{g_list_arena.ring->buffer, in_ring, bytes};
+                        put_place(info, g_list_arena.ring->buffer, whole ? 0 : in_ring, whole ? kScratch : bytes);
                         params.cb_valid |= 1u << i;
                         params.cb_bias_dw[i] = whole ? static_cast<std::uint32_t>(in_ring / 4) : 0;
                         if (whole && run_digest_on()) run_digest_ring_cb(i, in_ring, base, bytes);
@@ -21116,7 +21128,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     // rate GPU-bound.
                     const bool whole = whole_ring;
                     if (memo) *memo = SnapMemo{copy_from, bytes, at, g.record_serial, scratch_lap};
-                    info = whole ? VkDescriptorBufferInfo{scratch.buffer, 0, kScratch} : VkDescriptorBufferInfo{scratch.buffer, at, bytes};
+                    put_place(info, scratch.buffer, whole ? 0 : at, whole ? kScratch : bytes);
                     params.cb_valid |= 1u << i;
                     params.cb_bias_dw[i] = whole ? static_cast<std::uint32_t>(at / 4) : 0;
                     if (whole && run_digest_on()) run_digest_ring_cb(i, at, base, bytes);
@@ -21146,7 +21158,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             } else if (off_step || (align16 && (bias % 16) != 0)) {
                 outcome = kUnaligned;
             } else if (bytes <= loc.avail && bias + bytes <= g.ssbo_max_range) {
-                info = {loc.buffer, start, bias + bytes};
+                put_place(info, loc.buffer, start, bias + bytes);
                 params.cb_valid |= 1u << i;
                 params.cb_bias_dw[i] = static_cast<std::uint32_t>(bias / 4);
                 outcome = kBound;
@@ -21399,7 +21411,7 @@ std::uint64_t place_vertex_table(const GxDrawObjects& o) {
         if ((o.vtx_valid >> k) & 1) std::memcpy(table + 16 * k, o.vtx_rec[k], 16);
     }
     const std::uint64_t va = ring_place(table, static_cast<std::uint64_t>(slots) * 16);
-    if (va) g_vertex_tables.fetch_add(1, std::memory_order_relaxed);
+    if (va) bump(g_vertex_tables);
     return va;
 }
 
@@ -21653,7 +21665,7 @@ bool vertex_table_from_memory(const std::vector<std::uint32_t>& fetch_words, std
         read_guest_locked(at, 16, out.vtx_rec[slot]);
         out.vtx_valid |= static_cast<std::uint16_t>(1u << slot);
     }
-    g_vertex_tables_read.fetch_add(1, std::memory_order_relaxed);
+    bump(g_vertex_tables_read);
     return true;
 }
 
@@ -26278,7 +26290,7 @@ static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
     if (t.native && t_tess_native_refusal) {
         // Not drawn native, and nothing of it recorded: host_gpu_draw draws it
         // through the LS pass.
-        g.draw_calls.fetch_sub(1, std::memory_order_relaxed);  // draw_impl counted it
+        count_own(g.draw_calls, ~std::uint64_t{0});  // draw_impl counted it
         return false;
     }
     if (hull_trace && t.hull) {
@@ -26290,7 +26302,7 @@ static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
                  d.gx ? static_cast<int>(d.gx->base_vertex) : 0, static_cast<unsigned long long>(t.lds_address),
                  ok ? "drawn" : "draw failed", t.native ? " (native pipeline)" : "");
     }
-    g.draw_calls.fetch_sub(1, std::memory_order_relaxed);  // draw_impl counted it again
+    count_own(g.draw_calls, ~std::uint64_t{0});  // draw_impl counted it again
     g_tess_draws.fetch_add(1, std::memory_order_relaxed);
     g_tess_patches.fetch_add(t.hull ? t.count * t.instances / t.control_points : t.count, std::memory_order_relaxed);
     if (t.hull) {
@@ -26331,7 +26343,7 @@ bool host_gpu_draw(const GpuDraw& d) {
             if (!on) return;
             t_mw_draw = true;
             t_mw_lib = lib;
-            g_mw_draws.fetch_add(1, std::memory_order_relaxed);
+            bump(g_mw_draws);
         }
         ~MwDraw() {
             if (!on) return;
@@ -26361,9 +26373,9 @@ bool host_gpu_draw(const GpuDraw& d) {
     {
         const GpuDrawInputs* gi = tess_gx(d);
         if (d.gx_token) {
-            g_token_draws_seen.fetch_add(1, std::memory_order_relaxed);
-            if (d.gx) g_token_with_gx.fetch_add(1, std::memory_order_relaxed);
-            if (d.gx && d.gx->tess) g_token_tess.fetch_add(1, std::memory_order_relaxed);
+            bump(g_token_draws_seen);
+            if (d.gx) bump(g_token_with_gx);
+            if (d.gx && d.gx->tess) bump(g_token_tess);
         }
         if (!(gi && (gi->stages & 0x7))) {
             // A draw that binds a geometry shader (GX carries its GS): as a
@@ -26391,7 +26403,7 @@ bool host_gpu_draw(const GpuDraw& d) {
             return draw_impl(d);
         }
     }
-    g.draw_calls.fetch_add(1, std::memory_order_relaxed);
+    count_own(g.draw_calls);
     static const bool tess_on = [] {  // BBHOST_TESS=0: tessellated draws are skipped, as before 2026-09-19
         const char* e = std::getenv("BBHOST_TESS");
         return !(e && e[0] == '0');
@@ -28262,7 +28274,7 @@ static bool draw_impl(const GpuDraw& d) {
     // (A pool thread's draw is counted where the command processor splices its commit: one the pool refuses, or whose
     // splice falls back, is drawn in order and counted there - counted here too, it was counted twice.)
     // (A run part's draw likewise where its run's join keeps it: one it stopped at is drawn in order and counted there.)
-    if (!list_draw() && !run_part()) g.draw_calls.fetch_add(1, std::memory_order_relaxed);
+    if (!list_draw() && !run_part()) count_own(g.draw_calls);
     // BBHOST_PASS_BREAK=<n>: end the render pass before every n-th draw, the
     // way a tessellated draw's compute pass has to. A check on whether that
     // churn is what washes a frame out.
@@ -30024,7 +30036,7 @@ static bool draw_impl(const GpuDraw& d) {
         const std::uint32_t reads = lean && !lean->failed ? lean->table_reads[0] : ~0u;
         if ((reads >> gx_geometry->vtx_ud) & 1) {
             vertex_table = place_vertex_table(*gx_geometry);
-            if (vertex_table) g_vertex_tables_with_input.fetch_add(1, std::memory_order_relaxed);
+            if (vertex_table) bump(g_vertex_tables_with_input);
         }
     }
     // A native hull pipeline's LS and hull take a params block each too.
@@ -30594,7 +30606,7 @@ static bool draw_impl(const GpuDraw& d) {
                         if (const std::uint64_t table = place_vertex_table(*d.gx_objects)) {
                             params.vertex_formats[d.gx_objects->vtx_ud] = static_cast<std::uint32_t>(table);
                             params.vertex_formats[d.gx_objects->vtx_ud + 1] = static_cast<std::uint32_t>(table >> 32);
-                            g_tess_ls_table.fetch_add(1, std::memory_order_relaxed);
+                            bump(g_tess_ls_table);
                         }
                     }
                     // While these draws still come through packets the command
@@ -30610,16 +30622,16 @@ static bool draw_impl(const GpuDraw& d) {
                     for (int k = 0; k < 16; ++k) {
                         if (k == tbl || k == tbl + 1) continue;
                         if (!params.vertex_formats[k] && !s.ls_user[k]) continue;
-                        g_tess_ls_slot[k].fetch_add(1, std::memory_order_relaxed);
+                        bump(g_tess_ls_slot[k]);
                         if (params.vertex_formats[k] != s.ls_user[k]) {
-                            g_tess_ls_slot_bad[k].fetch_add(1, std::memory_order_relaxed);
+                            bump(g_tess_ls_slot_bad[k]);
                         }
                     }
                     {
                         // What the LS's user data is made of: its descriptors,
                         // what GX named, and what the command stream holds.
                         static std::atomic<int> logs{0};
-                        if (logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+                        if (logs.load(std::memory_order_relaxed) < 4 && logs.fetch_add(1, std::memory_order_relaxed) < 4) {
                             std::string desc, reg, got;
                             for (std::uint32_t i = 0; i < ls_rec->ndesc && i < 16; ++i) {
                                 char b[24];
@@ -30641,9 +30653,9 @@ static bool draw_impl(const GpuDraw& d) {
                                      d.gx_objects->vtx_valid);
                         }
                     }
-                    g_tess_ls_user_gx.fetch_add(1, std::memory_order_relaxed);
+                    bump(g_tess_ls_user_gx);
                 } else {
-                    g_tess_ls_user_fallback.fetch_add(1, std::memory_order_relaxed);
+                    bump(g_tess_ls_user_fallback);
                 }
             }
         }
@@ -33725,7 +33737,7 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
             }
             if (r.vs_other) ++g_vs_other[*r.vs_other][static_cast<std::size_t>(r.vs_other_why)];
         }
-        g.draw_calls.fetch_add(hi - lo, std::memory_order_relaxed);  // its draws, drawn (draw_impl leaves a part's to this)
+        count_own(g.draw_calls, hi - lo);  // its draws, drawn (draw_impl leaves a part's to this)
         kept_parts += hi - lo;
     };
     const auto commit_in_order = [&](std::uint32_t i) -> std::uint32_t {
@@ -34611,7 +34623,8 @@ bool host_gpu_splice(std::uint64_t id) {
     }
     // Its views' refreshes in this recording, as in order (an upload goes into
     // the recording's uploads, ahead of its draws; a pass a refresh ended is
-    // begun again by the draw in order).
+    // begun again by the draw in order). Their surfaces first, together: each check reads one, a cache miss.
+    for (std::uint32_t k = 0; k < n.nviews; ++k) texture_view_splice_prefetch(n.view_id[k]);
     for (std::uint32_t k = 0; k < n.nviews; ++k) {
         if (!texture_view_splice_ok(n.view_id[k], n.view_flags[k], n.view[k]) &&
             !texture_view_splice_again(n.view_id[k], n.view_flags[k], n.view[k], n.view_words[k]))
@@ -34686,8 +34699,8 @@ bool host_gpu_splice(std::uint64_t id) {
         run_targets_written_locked();
     }
     run_forget_recorded_locked();  // its packet bound what the next draw finds bound
-    g_sp_spliced.fetch_add(1, std::memory_order_relaxed);
-    g.draw_calls.fetch_add(1, std::memory_order_relaxed);  // the pool's draw, drawn (draw_impl leaves list draws to this)
+    bump(g_sp_spliced);
+    count_own(g.draw_calls);  // the pool's draw, drawn (draw_impl leaves list draws to this)
     if (weight) {
         g_sp_ns.fetch_add(weight * static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                           std::memory_order_relaxed);
@@ -35742,6 +35755,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
             if (v.target && g_managed_views.count(v.view)) return fall(kSfView);
         }
     }
+    for (const Segment::View& v : sg.views) texture_view_splice_prefetch(v.id);  // (as host_gpu_splice)
     for (const Segment::View& v : sg.views) {
         // (An entry gone stale - the view epoch moves with every view or image let go anywhere - resolved again here
         // as the draw in order would.)
@@ -35832,9 +35846,9 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     run_forget_recorded_locked();  // a secondary leaves what the primary had bound undefined
     sg.serial = g.flushes;
     sg.word.store(sg_word(sg.gen, kSgSpliced), std::memory_order_release);
-    g_sg_spliced.fetch_add(1, std::memory_order_relaxed);
-    g_sg_spliced_draws.fetch_add(sg.count, std::memory_order_relaxed);
-    g.draw_calls.fetch_add(sg.count, std::memory_order_relaxed);  // its members, drawn (draw_impl leaves list draws to this)
+    bump(g_sg_spliced);
+    bump(g_sg_spliced_draws, sg.count);
+    count_own(g.draw_calls, sg.count);  // its members, drawn (draw_impl leaves list draws to this)
     if (timed) {
         g_sg_splice_ns.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                                  std::memory_order_relaxed);
@@ -35853,7 +35867,7 @@ bool host_gpu_segment_flags_needed() { return gxvk_lists::segments() && !g_seg_f
 // The walk gave back a spliced segment's member token without its take (`ns`:
 // its time, 0 untimed; `lost`: its slot was not as stored).
 void host_gpu_segment_skipped(std::uint64_t ns, bool lost) {
-    g_sg_skipped.fetch_add(1, std::memory_order_relaxed);
+    bump(g_sg_skipped);
     if (ns) {
         g_sg_skip_ns.fetch_add(ns, std::memory_order_relaxed);
         g_sg_skip_timed.fetch_add(1, std::memory_order_relaxed);

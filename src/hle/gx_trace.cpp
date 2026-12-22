@@ -1480,7 +1480,8 @@ static_assert(sizeof(PackedHead) == 16);
 static_assert(offsetof(GxStageRecords, desc) == 64, "a stage's first line is what the bits and counts are");
 constexpr std::size_t kPackedMax = sizeof(PackedHead) + kGxRecords * (64 + 64 * 4 + 64 * 36 + 16 * 32 + 14 * 20 + 0xc0 + 2 * 14 * 8);
 static_assert(kPackedMax <= sizeof(GxDrawRecords));
-std::atomic<std::uint64_t> g_packed_draws{0}, g_packed_bytes{0}, g_packed_most{0};
+Tally<2> g_packed_sum;  // draws, bytes
+std::atomic<std::uint64_t> g_packed_most{0};
 
 std::uint32_t pack_records(const GxDrawRecords& src, int stages, void* dst) {
     auto* const base = static_cast<std::uint8_t*>(dst);
@@ -2688,8 +2689,8 @@ bool native_draw_call(GxRec& r) {
     if (g_packed_records && records) {
         GxRecordsPtr block(pooled_records_raw());
         records_bytes = pack_records(*records, (r.st[1].shader || r.st[2].shader || r.st[3].shader) ? 4 : 2, block.get());
-        g_packed_draws.fetch_add(1, std::memory_order_relaxed);
-        g_packed_bytes.fetch_add(records_bytes, std::memory_order_relaxed);
+        g_packed_sum.add(1, 0);
+        g_packed_sum.add(records_bytes, 1);
         for (std::uint64_t most = g_packed_most.load(std::memory_order_relaxed);
              records_bytes > most && !g_packed_most.compare_exchange_weak(most, records_bytes, std::memory_order_relaxed);) {
         }
@@ -7294,7 +7295,7 @@ const GpuDispatch* hle_gx_dispatch_token(std::uint64_t id) { return dispatch_tok
 
 
 const GpuDrawInputs* hle_gx_native_token(std::uint64_t id) {
-    g_native_seen.fetch_add(1, std::memory_order_relaxed);
+    count_own(g_native_seen);
     report_gx_costs();
     GxCostTimer timer(kCostToken);
     GxCostStamp stamp;
@@ -7312,7 +7313,7 @@ const GpuDrawInputs* hle_gx_native_token(std::uint64_t id) {
     // again (each token is fed once, and its commit is published after the
     // slot was given back): taken with the load above, no CAS.
     if (expect == 2 && pooled && gxvk_lists::splice() && slot->id == id && host_gpu_list_committed(id)) {
-        g_native_plain_takes.fetch_add(1, std::memory_order_relaxed);
+        count_own(g_native_plain_takes);
     } else if (expect == 2 && pooled && slot->id == id) {
         while (expect == 2 && !slot->state.compare_exchange_weak(expect, 4, std::memory_order_acquire, std::memory_order_acquire)) {
             if (expect == 3) expect = native_unpinned(slot->state);
@@ -7383,7 +7384,9 @@ const GpuDrawInputs* hle_gx_native_token(std::uint64_t id) {
     // names is 0 (the renderer builds the named slots from the records).
     std::memset(t_native_in.vs_user, 0, sizeof(t_native_in.vs_user));
     std::memset(t_native_in.ps_user, 0, sizeof(t_native_in.ps_user));
-    if (g_native_drawn.fetch_add(1, std::memory_order_relaxed) % 100000 == 99999 && host_tooling()) {
+    const std::uint64_t drawn = g_native_drawn.load(std::memory_order_relaxed);  // (this thread's alone)
+    g_native_drawn.store(drawn + 1, std::memory_order_relaxed);
+    if (drawn % 100000 == 99999 && host_tooling()) {
         std::size_t pending = 0;
         std::string stale;
         {
@@ -7538,12 +7541,12 @@ const GpuDrawInputs* hle_gx_native_token(std::uint64_t id) {
                      static_cast<ull>(g_native_pinned_waits.load()), static_cast<ull>(g_native_plain_takes.load()));
         }
         if (g_packed_records) {
-            const std::uint64_t n = g_packed_draws.load();
+            const std::uint64_t n = g_packed_sum.load(0);
             std::string differ;
             for (int f = 0; f < kPackedFields; ++f) appendf(differ, " %s %llu;", kPackedFieldName[f], static_cast<ull>(g_packed_differ[f].load()));
             host_log("gx-native: records packed at the call (BBHOST_GX_PACKED_RECORDS=%d): %llu draws, %.0f bytes a draw on average, "
                      "%llu at most; compared with the records as made after unpacking: %llu draws, differing:%s",
-                     g_packed_records, static_cast<ull>(n), n ? static_cast<double>(g_packed_bytes.load()) / static_cast<double>(n) : 0.0,
+                     g_packed_records, static_cast<ull>(n), n ? static_cast<double>(g_packed_sum.load(1)) / static_cast<double>(n) : 0.0,
                      static_cast<ull>(g_packed_most.load()), static_cast<ull>(g_packed_compared.load()), differ.c_str());
         }
         host_log("gx-native: stage records' shader fields from the per-shader cache %llu, read from the object %llu; inputs' "
@@ -7737,7 +7740,7 @@ bool hle_gx_native_skip(std::uint64_t id) {
     // (A segment's member: committed, so no pool thread holds or reads its slot - as the take's plain load.)
     NativeSlot& slot = native_slot(id);
     if (slot.state.load(std::memory_order_acquire) != 2 || slot.id != id) return false;
-    g_native_seen.fetch_add(1, std::memory_order_relaxed);
+    count_own(g_native_seen);
     slot.draw.records.reset();  // back to the pool here, as the release does
     slot.draw.packed.reset();
     slot.state.store(0, std::memory_order_release);

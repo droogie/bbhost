@@ -148,7 +148,7 @@ bool find(std::uint32_t bytes, const Key& key, Located& out) {
         const std::uint64_t h1 = g_slots[s].h1.load(std::memory_order_acquire);
         if (!h1) break;
         if (h1 == key.h1 && g_slots[s].h2 == key.h2 && g_slots[s].bytes == bytes) {
-            out = {buffer, g_slots[s].at, bytes};
+            put_place(out, buffer, g_slots[s].at, bytes);
             g_found.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
@@ -204,7 +204,7 @@ bool make_locked(std::uint64_t va, std::uint32_t bytes, Located& out, bool index
     g_slots[s].at = at;
     g_slots[s].h1.store(key.h1, std::memory_order_release);
     g_made.fetch_add(1, std::memory_order_relaxed);
-    out = {g_buffer.load(std::memory_order_relaxed), at, bytes};
+    put_place(out, g_buffer.load(std::memory_order_relaxed), at, bytes);
     return true;
 }
 

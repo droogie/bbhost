@@ -2546,9 +2546,7 @@ bool snap_copy_locked(std::uint64_t va, std::uint64_t bytes, Located& loc, bool 
     std::memcpy(g_snap.map + at, recorded_source(va, bytes), bytes);  // (through the mirror mapping while a watch is on)
     bump(g_snapshots);
     bump(g_snapshot_bytes, bytes);  // not a locked add: it would wait for the copy to drain
-    loc.buffer = g_snap.buffer;
-    loc.offset = at;
-    loc.avail = bytes;
+    put_place(loc, g_snap.buffer, at, bytes);
     // A ring in host memory: the copy staged into device memory for the draw,
     // from the ring - what the draw read when it recorded.
     if (!g_snap.device_local && shadow_stage_locked(va, bytes, loc)) bump(g_snapshot_staged);
@@ -2571,9 +2569,7 @@ bool shadow_copy_bytes_locked(const void* src, std::uint64_t bytes, Located& loc
     if (!snap_take_locked(bytes + pad, at)) return false;
     at += pad;
     std::memcpy(g_snap.map + at, src, bytes);
-    loc.buffer = g_snap.buffer;
-    loc.offset = at;
-    loc.avail = bytes;
+    put_place(loc, g_snap.buffer, at, bytes);
     return true;
 }
 
@@ -2588,12 +2584,14 @@ vtx_recorded::ReadLedger g_rec_reads;  // under g.mu: in-place reads of dynamic 
 // until the GPU is done with them, and a dynamic buffer's change only by a copy-back the command processor makes (the
 // epoch counts those), so within one recording - and for a dynamic buffer one epoch - they are the same bytes; the ring
 // keeps a recording's copies until it has run. Direct-mapped by range, under g.mu.
-struct RecShare {
+struct alignas(64) RecShare {
     std::uint64_t va = 0, bytes = 0, serial = ~0ull, epoch = 0;
     VkDeviceSize at = 0;
     bool index = false;  // an index range's copy (placed on a 256-byte line) or a vertex record's (on its own low byte)
 };
-constexpr std::size_t kRecShares = 4096;
+// (Few are found again - 6 in 1,000, passes over the same mesh close behind each other - and every copy looks: the table is
+// small enough to stay in the core's own cache. At 4,096 entries the look was a cache miss, 1.2% of the command processor.)
+constexpr std::size_t kRecShares = 256;
 RecShare g_rec_share[kRecShares];
 std::uint64_t g_rec_epoch = 1;  // under g.mu: the copy-backs the command processor has made, + 1
 std::atomic<std::uint64_t> g_rec_map_epoch{0};  // Maps that handed out a dynamic buffer's own memory (the game's thread)
@@ -2683,7 +2681,7 @@ bool shadow_copy_recorded_locked(int cls, bool index, std::uint64_t va, std::uin
     // bound again)
     const std::uint64_t epoch =
         cls == vtx_recorded::kClassDynamic ? g_rec_epoch + (g_rec_map_epoch.load(std::memory_order_acquire) << 40) : 0;
-    RecShare& sh = g_rec_share[static_cast<std::size_t>((va * 0x9e3779b97f4a7c15ull) >> 52) % kRecShares];
+    RecShare& sh = g_rec_share[static_cast<std::size_t>((va * 0x9e3779b97f4a7c15ull) >> 56) % kRecShares];
     if (sh.va == va && sh.bytes >= bytes && sh.serial == g.flushes && sh.epoch == epoch && sh.index == index && !run_part()) {
         if (g_rec_share_check) {
             const auto* now = recorded_source(va, bytes);
@@ -2704,9 +2702,7 @@ bool shadow_copy_recorded_locked(int cls, bool index, std::uint64_t va, std::uin
         }
         bump(g_rec_shared[index ? 1 : 0]);
         bump(g_rec_shared_bytes, bytes);
-        loc.buffer = g_snap.buffer;
-        loc.offset = sh.at;
-        loc.avail = bytes;
+        put_place(loc, g_snap.buffer, sh.at, bytes);
         return true;
     }
     // A vertex record at an offset whose low byte is its own (the ring's takes are on 256-byte lines): the vertex plan
@@ -2721,9 +2717,7 @@ bool shadow_copy_recorded_locked(int cls, bool index, std::uint64_t va, std::uin
     bump(g_rec_copies[cls][index ? 1 : 0]);
     bump(g_rec_bytes[cls][index ? 1 : 0], bytes);  // not a locked add: it would wait for the copy to drain
     if (!g_snap.device_local) bump(g_rec_host);  // read across the bus: never staged per draw
-    loc.buffer = g_snap.buffer;
-    loc.offset = at;
-    loc.avail = bytes;
+    put_place(loc, g_snap.buffer, at, bytes);
     return true;
 }
 
@@ -3162,7 +3156,7 @@ void shadow_written_locked(std::uint64_t va, std::uint64_t bytes, bool by_gpu) {
             ++gpu_pages;
         }
     }
-    if (gpu_pages) g_gpu_written.fetch_add(gpu_pages, std::memory_order_relaxed);
+    if (gpu_pages) bump(g_gpu_written, gpu_pages);
 }
 
 namespace {

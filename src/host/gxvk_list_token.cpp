@@ -2,6 +2,7 @@
 #include "host/gxvk_list_token.h"
 
 #include "core/portable.h"
+#include "core/tally.h"
 #include "hle/modules.h"
 #include "host/gpu.h"
 #include "host/gxvk_lists.h"
@@ -84,15 +85,17 @@ const u32 kTokenMagic[kTokenKinds] = {kGxNativeMagic, kGxCopyMagic,   kGxFillMag
                                       kGxReleaseMagic,  kGxArenaRetireMagic, kGxListMagic,   0};
 const char* const kTokenName[kTokenKinds] = {"draw", "copy", "fill", "upload", "image copy", "clear", "count copy", "Scaleform", "dispatch",
                                               "YEBIS", "barrier", "query", "release", "arena retirement", "list", "other NOP"};
-std::atomic<u64> g_items_token[kTokenKinds] = {}, g_items_op[256] = {};
+// (Counted once a packet, on the pool's threads and the submitting one: each its own slots.)
+Tally<kTokenKinds> g_items_token;
+Tally<256> g_items_op;
 void count_item(const u32* packet, u32 n) {
     const u32 op = (packet[0] >> 8) & 0xff;
     if (op == 0x10 && n >= 2) {
         u32 k = 0;
         while (k + 1 < kTokenKinds && kTokenMagic[k] != packet[1]) ++k;
-        g_items_token[k].fetch_add(1, std::memory_order_relaxed);
+        g_items_token.add(1, k);
     } else {
-        g_items_op[op].fetch_add(1, std::memory_order_relaxed);
+        g_items_op.add(1, op);
     }
 }
 
@@ -444,9 +447,9 @@ std::string report_items() {
     if (!gxvk_lists::list_token()) return {};
     std::string items;
     for (u32 k = 0; k < kTokenKinds; ++k)
-        if (const u64 n = g_items_token[k].load()) items += std::string(items.empty() ? "" : ", ") + kTokenName[k] + " " + std::to_string(n);
+        if (const u64 n = g_items_token.load(k)) items += std::string(items.empty() ? "" : ", ") + kTokenName[k] + " " + std::to_string(n);
     for (u32 op = 0; op < 256; ++op)
-        if (const u64 n = g_items_op[op].load()) {
+        if (const u64 n = g_items_op.load(op)) {
             char o[32];
             std::snprintf(o, sizeof(o), "op 0x%02x %llu", op, static_cast<ull>(n));
             items += std::string(items.empty() ? "" : ", ") + o;

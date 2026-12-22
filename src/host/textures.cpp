@@ -4730,6 +4730,11 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
     return view;
 }
 
+void texture_view_splice_prefetch(std::uint32_t id) {
+    const IdViewEntry& e = g_id_views[id & (kIdViewSlots - 1)];
+    if (e.sf) __builtin_prefetch(&e.sf->pending);
+}
+
 std::atomic<std::uint64_t> g_splice_view_why[kSpliceViewWhys] = {};
 std::atomic<std::uint64_t> g_splice_view_again[2] = {};
 bool texture_view_splice_ok(std::uint32_t id, std::uint8_t flags, VkImageView view) {

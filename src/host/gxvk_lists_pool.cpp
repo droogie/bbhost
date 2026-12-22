@@ -24,6 +24,7 @@
 #include "host/list_resolve.h"
 #include "core/portable.h"
 #include "core/host_clock.h"
+#include "core/tally.h"
 #include "log.h"
 
 #include <algorithm>
@@ -97,7 +98,8 @@ using detail::g_feed;
 using detail::g_feed_next;
 using detail::g_feed_pos;
 using detail::kFeed;
-Shared g_fed, g_feed_lapped, g_feed_skipped, g_lists_fed;
+Tally<> g_fed;  // (each GX thread adds its own, a draw)
+Shared g_feed_lapped, g_feed_skipped, g_lists_fed;
 Shared g_parked_ticks, g_parks;  // BBHOST_GXVK_LISTS_TIMES: the threads' time parked (rdtsc ticks)
 
 // BBHOST_GXVK_LISTS_TIMES on Linux: each pool thread's own hardware counters (user space only) - cycles, instructions,
@@ -507,7 +509,7 @@ Snap snap_now() {
     Snap n;
     n.looked = g_looked.get();
     n.look_ns = g_look_ns.get();
-    n.fed = g_fed.get();
+    n.fed = g_fed.load();
     n.late = g_late.get();
     n.lapped = g_feed_lapped.get();
     n.skipped = g_feed_skipped.get();

@@ -519,7 +519,7 @@ std::atomic<std::uint64_t> g_hz[kHzCounts] = {};
 std::atomic<std::uint64_t> g_hz_burst{0}, g_hz_burst_flip{0}, g_hz_carried_max{0};
 std::atomic<int> g_hz_diff_logged{0};
 inline std::uint64_t hz_ser_now() { return g.flushes + 1; }
-inline void hz_bump(int k, std::uint64_t n = 1) { g_hz[k].fetch_add(n, std::memory_order_relaxed); }
+inline void hz_bump(int k, std::uint64_t n = 1) { bump(g_hz[k], n); }  // (under g.mu, as all of the walk and the copies)
 // =check: the model's bytes for home `e` - made at its first copy or fill.
 void hz_model(Home& e) {
     if (e.hz_cp && e.hz_mem == e.memory && e.hz_bytes == e.bytes) return;

@@ -1,5 +1,6 @@
 // Stage 4b.3a(i): copy-backs captured at the GX resolve (host/cb_capture.h).
 #include "host/cb_capture.h"
+#include "core/tally.h"
 #include "host/gxvk_homes.h"
 
 #include "hle/modules.h"
@@ -311,7 +312,7 @@ void note_update(std::uint64_t cb, std::uint64_t dst, const void* data, std::uin
     g_chk_updates.fetch_add(1, std::memory_order_relaxed);
 }
 
-void count(Use u, std::uint64_t n) { g_uses[u].fetch_add(n, std::memory_order_relaxed); }
+void count(Use u, std::uint64_t n) { count_own(g_uses[u], n); }  // (at the copy tokens: the submitting thread's)
 
 void compared(bool same, std::uint64_t dst, std::uint64_t src, std::uint64_t bytes) {
     (same ? g_cmp_same : g_cmp_diff).fetch_add(1, std::memory_order_relaxed);

@@ -82,6 +82,8 @@ void bb_cmd_pipeline_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPi
 #define vkCmdPipelineBarrier(c, s, d, f, nm, m, nb, b, ni, i) bb_cmd_pipeline_barrier((c), (s), (d), (f), (nm), (m), (nb), (b), (ni), (i))
 
 #include <array>
+#include <emmintrin.h>
+
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -357,6 +359,16 @@ struct Located {
     VkDeviceSize offset = 0;
     VkDeviceSize avail = 0;
 };
+// A Located, or a VkDescriptorBufferInfo (the same three words), written whole: its buffer and its offset with one
+// 16-byte store. Both are copied on with 16-byte loads right after they are made, and such a load is served from the
+// store buffer only when one store wrote all of it: after two it waits until both have left the buffer, behind the copy
+// of the draw's data made just before (2.4% of the command processor's time in Old Yharnam, at one line).
+template <class T>
+inline void put_place(T& to, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize length) {
+    static_assert(sizeof(T) == 24 && std::is_trivially_copyable_v<T> && sizeof(VkBuffer) == 8);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(&to), _mm_set_epi64x(static_cast<long long>(offset), reinterpret_cast<long long>(buffer)));
+    std::memcpy(reinterpret_cast<char*>(&to) + 16, &length, 8);
+}
 
 struct Gpu {
     std::uint32_t max_lds_bytes = 32 * 1024;  // maxComputeSharedMemorySize
@@ -2811,6 +2823,8 @@ VkImageView texture_view_find(std::uint32_t id, std::uint8_t flags);
 // recording already, no made-ahead upload owed - as texture_view_by_id would
 // answer it in order.
 bool texture_view_splice_ok(std::uint32_t id, std::uint8_t flags, VkImageView view);
+// The surface behind `id`'s view, which that check reads, asked for ahead of it (the submitting thread's).
+void texture_view_splice_prefetch(std::uint32_t id);
 // Stage 4b.2: a view whose entry texture_view_splice_ok found stale resolved again
 // at the splice's place as the draw in order would (texture_view_by_id with its
 // T# words `w`): true when that gives the commit's view.

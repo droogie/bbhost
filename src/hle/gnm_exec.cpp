@@ -9,6 +9,7 @@
 #include "core/portable.h"
 #include "engine/frame_rate.h"
 #include "core/host_clock.h"
+#include "core/tally.h"
 #include "host/frame_stats.h"
 #include "host/held_memory.h"
 #include "host/perf_meter.h"
@@ -307,7 +308,7 @@ void log_wait_context(const std::uint32_t* b, std::size_t n, int depth, std::uin
 void native_draw(const GpuDrawInputs* in, const char* kind) {
     const GxDrawObjects* o = hle_gx_trace_objects();
     if (!o || !o->geometry || (!o->count && !o->indirect_va)) return;
-    g_draws.fetch_add(1);
+    count_own(g_draws);
     GpuDraw d;
     d.gx = in;
     d.gx_objects = o;
@@ -1564,7 +1565,7 @@ void segment_give_back(std::uint64_t id) {
     const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool ok = hle_gx_native_skip(id);
     if (!ok && hle_gx_native_token(id)) hle_gx_native_release();
-    g_draws.fetch_add(1);
+    count_own(g_draws);
     host_gpu_segment_skipped(
         timed ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()) + 1 : 0, !ok);
 }
@@ -1730,7 +1731,7 @@ void run_commit_after(const std::uint32_t* p, const GpuDrawInputs& first) {
         list_resolve::report_commit();
         return;
     }
-    g_draws.fetch_add(draws.size());
+    count_own(g_draws, draws.size());
     if (failed) g_draw_failed.fetch_add(failed);
     list_resolve::run_set(following);
     list_resolve::note_commit(following + 1,
@@ -2189,7 +2190,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             }
             // A GX draw's host-draw token.
             if (n >= 3 && b[0] == kGxNativeMagic) {
-                g_token_nops.fetch_add(1, std::memory_order_relaxed);
+                count_own(g_token_nops);
                 if (gxvk_lists::times() && gxvk_lists::splice()) host_gpu_lists_arrival(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
                 // A draw stored while the pool rested was never the pool's - no segment, no commit, no pool thread
                 // on its slot - so none of the pool's checks (a spliced segment's members were all fed).
@@ -2222,7 +2223,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 const std::uint64_t token_id = b[1] | (static_cast<std::uint64_t>(b[2]) << 32);
                 if (in && !committed && fed && gxvk_lists::splice() && !list_resolve::commit_draws() && host_gpu_splice(token_id)) {
                     committed = true;
-                    g_draws.fetch_add(1);
+                    count_own(g_draws);
                 }
                 // A plugin's edited draw (host/draw_hooks.h): the census by edit - its token, the pool's or not.
                 if (in && draw_hooks::on()) [[unlikely]] {
@@ -2652,7 +2653,7 @@ std::size_t run_list_program(const Job& job, const JobProgram& jp) {
                 // A spliced segment's member: given back, as segment_token gives it back.
                 const std::uint64_t id = body[1] | (static_cast<std::uint64_t>(body[2]) << 32);
                 if (id == t_seg_ids[t_seg_at]) {
-                    g_token_nops.fetch_add(1, std::memory_order_relaxed);
+                    count_own(g_token_nops);
                     if (times_arrival) host_gpu_lists_arrival(id);
                     ++t_seg_at;
                     --t_seg_left;
@@ -2667,7 +2668,7 @@ std::size_t run_list_program(const Job& job, const JobProgram& jp) {
                 if (hle_gx_native_fed(id)) {
                     std::memcpy(t_seg_ids, it->members, sizeof(std::uint64_t) * (it->head - 1));
                     if (host_gpu_splice_segment(id, it->word)) {
-                        g_token_nops.fetch_add(1, std::memory_order_relaxed);
+                        count_own(g_token_nops);
                         if (times_arrival) host_gpu_lists_arrival(id);
                         t_seg_left = it->head - 1;
                         t_seg_at = 0;
