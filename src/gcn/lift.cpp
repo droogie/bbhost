@@ -494,6 +494,9 @@ private:
 
     // The reference's spill cells (the same analysis translate.cpp runs).
     const SpillCells spill = spill_cells_on() ? spill_cells(prog) : SpillCells{};
+    // The pixel shader's conversions of an instance's number, as there (gcn/wave.h interp_indices).
+    const std::set<std::uint32_t> index_inputs =
+        opt.stage == Stage::Pixel && interp_index_on() ? interp_indices(prog) : std::set<std::uint32_t>{};
     std::size_t cell_reads = 0;
     // Words of scalar loads the reference walks the page table for, by the
     // OpUndef that stands for them: only descriptors may come from there.
@@ -1729,7 +1732,8 @@ private:
         case 5: return out_f(m.emit(spv::OpConvertSToF, t_f32, {to_i(as_u(s0))}));  // v_cvt_f32_i32
         case 6: return out_f(m.emit(spv::OpConvertUToF, t_f32, {as_u(s0)}));        // v_cvt_f32_u32
         case 7: {  // v_cvt_u32_f32 (saturating, NaN -> 0)
-            const Id x = F0();
+            Id x = F0();
+            if (index_inputs.count(in.offset)) x = fadd(x, cf(kInterpIndexBias));  // an instance's number (gcn/wave.h interp_indices)
             const Id c = ext(spv::GlslFClamp, {x, cf(0.0f), cf(4294967040.0f)});
             const Id nan = is_nan(x);
             return out_u(m.emit(spv::OpSelect, t_u32, {nan, cu(0), m.emit(spv::OpConvertFToU, t_u32, {c})}));
@@ -4417,7 +4421,9 @@ private:
             reject("interpolation outside a pixel shader");
             return;
         }
-        write_v(in.dst, flt(extract(t_f32, attr(in.attr), in.attr_chan)));
+        Id v = extract(t_f32, attr(in.attr), in.attr_chan);
+        if (test_interp_scale() != 1.0f && !((opt.ps_flat_mask >> in.attr) & 1)) v = fmul(v, cf(test_interp_scale()));
+        write_v(in.dst, flt(v));
     }
 
     // A vertex shader's pos1-3, as translate.cpp exp writes them:

@@ -274,6 +274,21 @@ patches through turned into stage inputs and outputs, the game's patch list
 drawn as it is, with no compute pass in front. `BBHOST_LIFT_TESS=0` keeps every
 tessellation stage translated.
 
+An instanced model's vertex shader hands its instance's number to the pixel
+shader as a float, in a parameter's w, and the pixel shader takes it back as an
+integer to read the instance's constants, its light among them: 775 of the
+1,243 distinct pixel programs in the bundles. A triangle's corners hold one
+number, and GCN interpolates that exactly. A GPU that interpolates over w does
+not: 2 can arrive as 1.9999999, and the conversion, which truncates, then reads
+the instance before - crates, pots and coffins flickering between their light
+and a neighbour's as the camera moves, on NVIDIA's GPUs. Both compilers add
+1/16 before those conversions (`gcn/wave.h` `interp_indices`: an unsigned
+conversion of an interpolated input as it came, in the block that interpolated
+it), which leaves a number that arrives exact as it was
+(`BBHOST_INTERP_INDEX=0`: no bias). `BBHOST_TEST_INTERP_ERROR=2` has every
+interpolated input arrive two units of 2^-24 short, to see the error, and the
+bias, on a GPU that has none.
+
 The GPU particles - the effects' standard particles, their sparks and the
 wandering visions - draw a point a particle through an export shader, a
 geometry shader and the copy shader the geometry shader's container carries.

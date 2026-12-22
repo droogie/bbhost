@@ -321,11 +321,24 @@ QuadRun run_quad(const std::vector<std::uint32_t>& spv, float x0, float y0, cons
             }
             break;
         }
+        case 12:  // OpExtInst: FClamp alone
+            if (a[3] != 43) return fail("an extended instruction other than FClamp");
+            for (int l = 0; l < 4; ++l) {
+                const float x = f(get(a[4], l)[0]), lo = f(get(a[5], l)[0]), hi = f(get(a[6], l)[0]);
+                val[a[1]][static_cast<std::size_t>(l)] = {std::bit_cast<std::uint32_t>(std::min(std::max(x, lo), hi)), 0, 0, 0};
+            }
+            break;
+        case 109: case 112:  // OpConvertFToU, OpConvertUToF
+            for (int l = 0; l < 4; ++l) {
+                const std::uint32_t x = get(a[2], l)[0];
+                val[a[1]][static_cast<std::size_t>(l)] = {op == 109 ? static_cast<std::uint32_t>(f(x)) : std::bit_cast<std::uint32_t>(static_cast<float>(x)), 0, 0, 0};
+            }
+            break;
         case 253: case 56: break;  // OpReturn, OpFunctionEnd
         default: return fail("unsupported opcode " + std::to_string(op));
         }
         // An ended invocation computes nothing more: whatever its registers held.
-        const bool has_result = op == 61 || op == 80 || op == 81 || op == 124 || op == 129 || op == 131 || op == 133 || op == 156 ||
+        const bool has_result = op == 12 || op == 109 || op == 112 || op == 61 || op == 80 || op == 81 || op == 124 || op == 129 || op == 131 || op == 133 || op == 156 ||
                                 op == 166 || op == 167 || op == 168 || op == 169 || op == 184 || op == 186 || op == 197 || op == 198 ||
                                 op == 199 || op == 365 || op == 366;
         if (has_result) {
@@ -687,6 +700,41 @@ void default_inputs() {
         if (chan == 0 && l.lift.ok()) {
             const QuadRun r = run_quad(l.lift.spirv, 0.0f, 0.0f, attr);
             CHECK(r.ok && r.out[0] == attr[0] && r.out[3] == attr[3]);
+        }
+    }
+}
+
+// An instance's number handed to the pixel shader as a float and taken back
+// with v_cvt_u32_f32 (gcn/wave.h interp_indices). A GPU that interpolates over
+// w leaves 2 as 1.9999999 at some pixels: still instance 2, in the lift and
+// (the same one add more) in its reference. A value between two numbers
+// truncates as on the PS4, and so does a conversion of anything else - here
+// the same input through a v_mul first.
+void instance_numbers() {
+    if (!gcn::interp_index_on()) return;
+    constexpr std::uint32_t kCvtF32U32 = 6, kCvtU32F32 = 7, kVMul = 8;
+    const std::array<float, 4> attr = {1.9999999f, 2.0f, 136.99998f, 10.5f};
+    for (const bool direct : {true, false}) {
+        std::vector<std::uint32_t> w = {vintrp(0, 2, 0, 0, 0), vintrp(1, 2, 0, 0, 1), sopp(12, 0xc07f)};
+        if (!direct) w.push_back(vop2(kVMul, 2, 2, kOne));  // v2 = 1.0 * v2
+        push(w, {vop1(kCvtU32F32, 3, kV + 2), vop1(kCvtF32U32, 4, kV + 3)});
+        export_mrt0(w, 4, 4, 4, 4);
+        w.push_back(kEndpgm);
+        const Lifted l = lift_words(w);
+        for (const std::string& why : l.lift.rejections) std::fprintf(stderr, "instance number: rejected: %s\n", why.c_str());
+        CHECK(l.ref.ok() && l.lift.ok());
+        if (!l.ref.ok() || !l.lift.ok()) continue;
+        CHECK(spirv_valid(l.ref.spirv) && spirv_valid(l.lift.spirv));
+        CHECK(count_op(l.lift.spirv, 129) == (direct ? 1u : 0u) && count_op(l.ref.spirv, 129) == (direct ? 1u : 0u));  // OpFAdd
+        const QuadRun r = run_quad(l.lift.spirv, 0.0f, 0.0f, attr);
+        if (!r.ok) std::fprintf(stderr, "instance number: %s\n", r.error.c_str());
+        CHECK(r.ok);
+        const std::array<float, 4> want = direct ? std::array<float, 4>{2.0f, 2.0f, 137.0f, 10.0f} : std::array<float, 4>{1.0f, 2.0f, 136.0f, 10.0f};
+        for (std::size_t k = 0; k < 4 && r.ok; ++k) {
+            if (r.out[k] != want[k]) {
+                std::fprintf(stderr, "instance number, %s: %.9g read %g, expected %g\n", direct ? "as interpolated" : "through a v_mul", attr[k], r.out[k], want[k]);
+                ++g_failures;
+            }
         }
     }
 }
@@ -5199,6 +5247,7 @@ int main(int argc, char** argv) {
     cndmask_modifiers();
     packed_exports();
     default_inputs();
+    instance_numbers();
     clip_demote();
     synthetic_swizzles();
     swizzles_in_blocks();
