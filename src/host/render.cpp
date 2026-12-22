@@ -27909,7 +27909,8 @@ static bool draw_impl(const GpuDraw& d) {
     t_draw_pipeline = nullptr;
     // (A pool thread's draw is counted where the command processor splices its commit: one the pool refuses, or whose
     // splice falls back, is drawn in order and counted there - counted here too, it was counted twice.)
-    if (!list_draw()) g.draw_calls.fetch_add(1, std::memory_order_relaxed);
+    // (A run part's draw likewise where its run's join keeps it: one it stopped at is drawn in order and counted there.)
+    if (!list_draw() && !run_part()) g.draw_calls.fetch_add(1, std::memory_order_relaxed);
     // BBHOST_PASS_BREAK=<n>: end the render pass before every n-th draw, the
     // way a tessellated draw's compute pass has to. A check on whether that
     // churn is what washes a frame out.
@@ -33357,6 +33358,7 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
             }
             if (r.vs_other) ++g_vs_other[*r.vs_other][static_cast<std::size_t>(r.vs_other_why)];
         }
+        g.draw_calls.fetch_add(hi - lo, std::memory_order_relaxed);  // its draws, drawn (draw_impl leaves a part's to this)
         kept_parts += hi - lo;
     };
     const auto commit_in_order = [&](std::uint32_t i) -> std::uint32_t {
