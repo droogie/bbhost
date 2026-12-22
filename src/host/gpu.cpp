@@ -11616,7 +11616,7 @@ GpuStats host_gpu_stats() {
     for (int i = 0; i < kDrawVsCount; ++i) st.draws_vs[i] = g.draws_vs[i].load(std::memory_order_relaxed);
     for (int i = 0; i < kVsWhyCount; ++i) st.draws_vs_why[i] = g.draws_vs_why[i].load(std::memory_order_relaxed);
     for (int i = 0; i < kDrawTessCount; ++i) st.draws_tess[i] = g.draws_tess[i].load(std::memory_order_relaxed);
-    for (int i = 0; i < 16; ++i) st.draw_fail_why[i] = g.draw_fail_why[i].load(std::memory_order_relaxed);
+    for (int i = 0; i < kDrawFailSlots; ++i) st.draw_fail_why[i] = g.draw_fail_why[i].load(std::memory_order_relaxed);
     st.shader_dispatches = g.shader_dispatches.load(std::memory_order_relaxed);
     st.lifted_dispatches = g.lifted_dispatches.load(std::memory_order_relaxed);
     st.draws_clip_discard = g.draws_clip_discard.load(std::memory_order_relaxed);
@@ -11662,7 +11662,7 @@ const char* host_gpu_draw_fail_name(int reason) {
                                                 "pixel shader",      "fetch shader",       "pipeline build",
                                                 "descriptor set",    "set allocation",     "fallback bindings",
                                                 "pipeline creation", "index buffer",       "indirect arguments",
-                                                "no GPU (device lost)"};
+                                                "no GPU (device lost)", "state descriptions"};
     return reason >= 0 && reason < kFailCount ? why[reason] : nullptr;
 }
 const char* host_gpu_vs_why_name(int why) {

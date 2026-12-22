@@ -32,16 +32,6 @@ std::uint64_t g_default[4] = {};  // the same, slid
 constexpr std::size_t kObjectBytes[4] = {0, 0x128, 0x38, 0x24};
 constexpr std::size_t kFingerprintBytes[4] = {0, 0x26, 0x10, 0x24};
 
-const int g_mode = [] {
-    const char* e = std::getenv("BBHOST_GX_STATE");
-    return e ? std::atoi(e) : 1;
-}();
-// BBHOST_GX_STATE_WORDS, on unless 0: register words made into descriptions (gx_state_ids_from_words).
-const bool g_words = [] {
-    const char* e = std::getenv("BBHOST_GX_STATE_WORDS");
-    return !(e && e[0] == '0');
-}();
-
 // Ids: the kind in the top two bits, an index into the kind's descriptions
 // below it. Descriptions are never freed, so an id's pointer stays good.
 constexpr std::uint32_t kIndexBits = 30, kIndexMask = (1u << kIndexBits) - 1;
@@ -234,7 +224,6 @@ std::uint32_t parse_object(Kind kind, const std::uint8_t* o) {
 // At the draw call: the object is alive and bound, so it is read directly,
 // as the draw's own inputs are (gx_trace.cpp).
 std::uint32_t lookup(Kind kind, std::uint64_t object) {
-    if (!g_mode) return 0;
     if (!object) object = g_default[kind];
     if (!object) return 0;
     const auto* o = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(object));
@@ -294,11 +283,9 @@ std::uint32_t intern_words(Kind kind, const D& d, WordsMemo<D>& m) {
 
 }  // namespace
 
-bool gx_state_words_on() { return g_mode != 0 && g_words; }
 
 void gx_state_ids_from_words(const GxStateWords& w, GxStateFrom from, std::uint32_t ids[3]) {
     ids[0] = ids[1] = ids[2] = 0;
-    if (!gx_state_words_on()) return;
     GxBlendDesc b;
     GxDepthStencilDesc ds;
     GxRasterDesc r;
@@ -308,7 +295,7 @@ void gx_state_ids_from_words(const GxStateWords& w, GxStateFrom from, std::uint3
     ids[0] = intern_words(kBlend, b, t_words_blend);
     ids[1] = intern_words(kDepthStencil, ds, t_words_ds);
     ids[2] = intern_words(kRaster, r, t_words_raster);
-    if (!ids[0] || !ids[1] || !ids[2]) {  // a table full: the registers, as before
+    if (!ids[0] || !ids[1] || !ids[2]) {  // a table full: the draw is not drawn (render.cpp)
         ids[0] = ids[1] = ids[2] = 0;
         g_words_refused.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -317,15 +304,8 @@ void gx_state_ids_from_words(const GxStateWords& w, GxStateFrom from, std::uint3
 }
 
 void gx_state_install(ElfImage* image) {
-    if (!g_mode) {
-        host_log("gx-state: off (BBHOST_GX_STATE=0)");
-        return;
-    }
     for (int k = kBlend; k <= kRaster; ++k) g_default[k] = image->mem.slide + (kDefaults[k] - kPreferredGuestSlide);
-    host_log("gx-state: on%s", g_mode == 2 ? "; compare mode (render.cpp checks every draw)" : "");
 }
-
-int gx_state_mode() { return g_mode; }
 
 namespace {
 // A plugin's own draws restyled (gx_draw_style): each state's copy, made once
@@ -447,7 +427,7 @@ int gx_state_copy(std::uint32_t id, void* out, std::size_t size) {
 }
 
 std::uint32_t gx_state_make(int kind, const void* desc, std::size_t size) {
-    if (!desc || !g_mode) return 0;
+    if (!desc) return 0;
     bool made = false;
     std::uint32_t id = 0;
     if (kind == kBlend && size == sizeof(GxBlendDesc)) {
@@ -525,9 +505,7 @@ std::string gx_state_report() {
                   u(g_distinct[kDepthStencil]), u(g_refused[kDepthStencil]), u(g_parsed[kRaster]), u(g_distinct[kRaster]),
                   u(g_refused[kRaster]), u(g_biased), u(g_table_full));
     std::string words;
-    if (!gx_state_words_on()) {
-        words = "\ngx-state: register words made into descriptions: off (BBHOST_GX_STATE_WORDS=0 or BBHOST_GX_STATE=0)";
-    } else {
+    {
         char line[400];
         std::snprintf(line, sizeof(line),
                       "\ngx-state: draws given descriptions from their register words: YEBIS %llu, Scaleform %llu, the wrapper's own %llu, "

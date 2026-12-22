@@ -708,18 +708,17 @@ built from. The draws GX did not build - YEBIS's post-processing,
 Scaleform's menus and HUD, the gamma pass and the present - have only the
 register words their builders and the Gnm wrapper's setters wrote; at the
 draw's call, on the thread that records it, those words become the same
-descriptions, read exactly as the register path read them (a test holds the
-two readings to each other for every value of every field), so the command
-processor makes every pipeline's state one way. Where the words say what
+descriptions, read exactly as the command processor read the registers
+before (a test holds the two readings to each other for every value of every
+field), so it makes every pipeline's state one way. Where the words say what
 Direct3D 11 cannot - the constant-alpha blend factors, both faces culled,
 GL's clip space - the description has a value of the host's for it. A
 draw's colour targets are written through its blend description's write
 masks: those GX encoded CB_TARGET_MASK from, or a plugin's restyled copy of
-them, so a plugin's depth-only style writes no colour.
-`BBHOST_GX_STATE_WORDS=0` leaves those draws on the register path, as before
-v0.2.41; `BBHOST_GX_STATE=2` draws every draw from its registers and
-compares the state its descriptions give, field by field, the exit report
-counting the differences by field and by where the descriptions came from.
+them, so a plugin's depth-only style writes no colour. A draw without the
+three descriptions - an object the registry never saw whose words it could
+not take either, its tables full - is not drawn; the exit report counts the
+draws by where their descriptions came from, and those.
 Where z is not clipped - CLIP_DISABLE, ZCLIP_NEAR_DISABLE or
 ZCLIP_FAR_DISABLE in PA_CL_CLIP_CNTL, a description's depth clip off - the
 depth block clamps depth to the viewport's range, which is Vulkan's depth

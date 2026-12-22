@@ -740,7 +740,7 @@ struct Gpu {
     std::atomic<std::uint64_t> draws_vs_why[16] = {};  // kDrawVsOther by why (DrawVsWhy)
     std::atomic<std::uint64_t> draws_tess[6] = {};     // the host tessellator's draws by lifted stages (DrawTess)
     // Why each failed draw failed (DrawFail), reported at exit beside the total.
-    std::atomic<std::uint64_t> draw_fail_why[16] = {};
+    std::atomic<std::uint64_t> draw_fail_why[kDrawFailSlots] = {};
     // host_gpu_draw calls, and those that returned without drawing (no target, or no colour and no depth write).
     std::atomic<std::uint64_t> draw_calls{0}, draws_empty{0};
     std::atomic<std::uint64_t> gpu_us{0};
@@ -792,9 +792,10 @@ enum DrawFail : int {
     kFailIndexBuffer,       // the index buffer is not in imported memory
     kFailIndirectArgs,      // the indirect arguments are not in imported memory
     kFailGpuGone,           // no GPU to draw with: the device is lost (or never came up)
+    kFailState,             // its blend, depth-stencil or rasterizer description unknown (engine/gx_state.h)
     kFailCount
 };
-static_assert(kFailCount <= 16, "Gpu::draw_fail_why has 16 slots");
+static_assert(kFailCount <= kDrawFailSlots, "Gpu::draw_fail_why's slots");
 inline void draw_failed(DrawFail why) {
     g.draw_failures.fetch_add(1, std::memory_order_relaxed);
     g.draw_fail_why[why].fetch_add(1, std::memory_order_relaxed);

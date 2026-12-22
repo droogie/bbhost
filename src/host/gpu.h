@@ -743,6 +743,8 @@ bool host_gpu_clear_view_resolvable(const GpuClearView& c, const char** why);
 void host_gpu_clear_view_check_begin(const GpuClearView& c, const GpuClearViewResult& expect);
 void host_gpu_clear_view_check_end();
 std::string host_gpu_clear_view_report();
+// Why host_gpu_draw returned without drawing: the reasons' slots (gpu_internal.h DrawFail).
+constexpr int kDrawFailSlots = 17;
 // Cumulative counters for per-frame deltas in the flip log.
 struct GpuStats {
     std::uint64_t draws, dispatches, flushes, gpu_us, pipelines, transfers, transfer_batches;
@@ -753,7 +755,7 @@ struct GpuStats {
     // The draws by how their pixel shader ran (DrawPs), and the failures by
     // reason (host_gpu_draw_fail_name).
     std::uint64_t draws_ps[4];
-    std::uint64_t draw_fail_why[16];
+    std::uint64_t draw_fail_why[kDrawFailSlots];
     // The same draws by how their vertex shader ran (DrawVs), and those the
     // lifter does not take (kDrawVsOther) by why (DrawVsWhy).
     std::uint64_t draws_vs[4];

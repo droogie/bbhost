@@ -963,9 +963,8 @@ pass, the flip's). `BbDraw::from` says which. A later call with the same `fn`
 and `user` changes nothing; `fn` `NULL` takes the hook with that `user` away,
 and once that returns `fn` is not running anywhere and is not called again.
 The hook is not called while the plugin is off. It returns 2, logged, where
-the game's draws are not offered at all - their state as register words
-(`BBHOST_GX_STATE=0`), or another eboot - rather than being kept and never
-called.
+the game's draws are not offered at all - another eboot, or the draw trace
+off - rather than being kept and never called.
 
 `fn` runs on the thread that records the draw - GX's worker threads, several
 at once, and the main thread - before bbhost takes the draw, so it must be

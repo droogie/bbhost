@@ -1315,12 +1315,8 @@ shaders_done:
     // The colour targets' write masks from the blend state's description
     // (engine/gx_state.h): what GX encoded the word from - and a plugin's
     // restyled copy of it (kGxDrawDepthOnly writes no colour), which the
-    // word knows nothing of. The compare mode keeps the word and checks the
-    // two against each other (render.cpp compare_gx_state).
-    if (gx_state_mode() == 1) {
-        std::uint32_t m = 0;
-        if (gx_blend_target_mask(r.blend_id, &m)) in.target_mask = m;
-    }
+    // word knows nothing of.
+    if (std::uint32_t m = 0; gx_blend_target_mask(r.blend_id, &m)) in.target_mask = m;
     for (int t = 0; t < 8; ++t) in.blend[t] = rd32(blend + 4 + 4 * static_cast<std::uint64_t>(t));
     std::memcpy(in.blend_const, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(s + 0x568)), sizeof(in.blend_const));
     for (int t = 0; t < 8; ++t) {
@@ -2547,10 +2543,7 @@ void apply_draw_edits(const draw_hooks::Edits& e, draw_hooks::Source src, GxDraw
     o.blend_id = ids[0];
     o.depth_stencil_id = ids[1];
     o.raster_id = ids[2];
-    if (gx_state_mode() == 1) {
-        std::uint32_t m = 0;
-        if (gx_blend_target_mask(o.blend_id, &m)) in.target_mask = m;
-    }
+    if (std::uint32_t m = 0; gx_blend_target_mask(o.blend_id, &m)) in.target_mask = m;
 }
 
 // The hooks' texture swaps on a GX draw's records, before they are packed:
@@ -6516,12 +6509,8 @@ void hle_gx_trace_arm(GuestMemory* mem) {
         return;
     }
     g_arm_page = true;
-    // Plugin API 31's on_draw: the game's draws are offered while their state is descriptions.
-    if (gx_state_mode() == 0) {
-        draw_hooks::set_offered(false, "GX's draws carry their state as register words here (BBHOST_GX_STATE=0)");
-    } else {
-        draw_hooks::set_offered(true, nullptr);
-    }
+    // Plugin API 31's on_draw: the game's draws are offered (their state is descriptions).
+    draw_hooks::set_offered(true, nullptr);
     // GX's immediate methods and YEBIS's Gnm wrappers on the decomp list call
     // it themselves (decomp/gx/draw.cpp, decomp/yebis/gnm.cpp); no stub goes
     // over one that is placed.

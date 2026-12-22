@@ -3507,9 +3507,9 @@ struct DrawState {
     float vport[6] = {};
     VkRect2D scissor{};
     std::uint32_t render_control = 0, depth_clear = 0, stencil_clear = 0;
-    // The draw's blend, depth-stencil and rasterizer state as
-    // the game described them (engine/gx_state.h), when its GX objects had
-    // ids. Set, they - not the registers above - make the pipeline.
+    // The draw's blend, depth-stencil and rasterizer state as the game
+    // described them (engine/gx_state.h), from its GX objects' ids: what makes
+    // the pipeline's state (draw_impl draws no draw without the three).
     const GxBlendDesc* gx_blend = nullptr;
     const GxDepthStencilDesc* gx_depth = nullptr;
     const GxRasterDesc* gx_raster = nullptr;
@@ -3555,25 +3555,18 @@ constexpr std::uint64_t kHlslOverrideSalt = 0x0ed17edc0de5a17ull;
 std::uint64_t salted_key(std::uint64_t key, std::uint64_t salt) { return salt ? fnv1a(&salt, sizeof(salt), key ^ kHlslOverrideSalt) : key; }
 
 // BBHOST_CLIP_CONTROL (host/clip_control.h), on unless 0: PA_CL_CLIP_CNTL's
-// CLIP_DISABLE, ZCLIP_NEAR_DISABLE and ZCLIP_FAR_DISABLE as depth clamp on the
-// register path and DX_RASTERIZATION_KILL as rasterizer discard on both; 0
-// keeps depth clamp from CLIP_DISABLE alone and rasterizes every draw.
+// DX_RASTERIZATION_KILL as rasterizer discard (and the z bits as depth clamp
+// in the descriptions made from register words); 0 rasterizes every draw.
 const bool g_clip_control = clip_control_on();
-// The draws the decode touches, for the exit report. On the register path (no
-// GX rasterizer description): those with CLIP_DISABLE, ZCLIP_NEAR_DISABLE or
-// ZCLIP_FAR_DISABLE, those whose depth clamp the decode changes (a z bit
-// without CLIP_DISABLE), and those with GL's clip space (DX_CLIP_SPACE_DEF
-// clear) or user clip planes (UCP_ENA_0-5), which nothing reads. Described:
-// those with depth clip off (depth clamp) and those in GL's clip space. On
-// both paths: those with DX_RASTERIZATION_KILL. The first pipelines of the
-// changed, the killed and the GL ones by name. A draw with none of these
-// counts nothing.
+// The draws the decode touches, for the exit report: those with depth clip
+// off (depth clamp), those in GL's clip space and those with
+// DX_RASTERIZATION_KILL, the first pipelines of the killed and the GL ones by
+// name. A draw with none of these counts nothing.
 struct ClipCensus {
-    std::atomic<std::uint64_t> clip_disable{0}, near_off{0}, far_off{0}, clamp_changed{0}, gl_space{0}, ucp{0}, kill{0}, gx_kill{0};
-    std::atomic<std::uint64_t> gx_clamp{0}, gx_gl{0};
+    std::atomic<std::uint64_t> gx_kill{0}, gx_clamp{0}, gx_gl{0};
     std::atomic<bool> names_full{false};
     std::mutex mu;
-    std::set<std::string> clamp_names, kill_names, gl_names;  // under mu
+    std::set<std::string> kill_names, gl_names;  // under mu
 } g_clip_census;
 void clip_control_census(const DrawState& s, const std::string& name) {
     const std::uint32_t c = s.clip_cntl;
@@ -3581,62 +3574,35 @@ void clip_control_census(const DrawState& s, const std::string& name) {
         if (g_clip_census.names_full.load(std::memory_order_relaxed)) return;
         std::lock_guard<std::mutex> lk(g_clip_census.mu);
         if (names.size() < 12) names.insert(name);
-        if (g_clip_census.clamp_names.size() >= 12 && g_clip_census.kill_names.size() >= 12 && g_clip_census.gl_names.size() >= 12)
-            g_clip_census.names_full = true;
+        if (g_clip_census.kill_names.size() >= 12 && g_clip_census.gl_names.size() >= 12) g_clip_census.names_full = true;
     };
-    if (s.gx_raster && s.gx_depth) {
-        if (c & kDxRasterizationKill) {
-            g_clip_census.gx_kill.fetch_add(1, std::memory_order_relaxed);
-            note(g_clip_census.kill_names);
-        }
-        if (!s.gx_raster->depth_clip) g_clip_census.gx_clamp.fetch_add(1, std::memory_order_relaxed);
-        if (s.gx_raster->gl_clip_space) {
-            g_clip_census.gx_gl.fetch_add(1, std::memory_order_relaxed);
-            note(g_clip_census.gl_names);
-        }
-        return;
-    }
-    if (!(c & (kClipDisable | kZclipNearDisable | kZclipFarDisable | kDxRasterizationKill | 0x3fu)) && (c & kDxClipSpaceDef)) return;
-    if (c & kClipDisable) g_clip_census.clip_disable.fetch_add(1, std::memory_order_relaxed);
-    if (c & kZclipNearDisable) g_clip_census.near_off.fetch_add(1, std::memory_order_relaxed);
-    if (c & kZclipFarDisable) g_clip_census.far_off.fetch_add(1, std::memory_order_relaxed);
-    if (!(c & kDxClipSpaceDef)) {
-        g_clip_census.gl_space.fetch_add(1, std::memory_order_relaxed);
-        note(g_clip_census.gl_names);
-    }
-    if (c & 0x3fu) g_clip_census.ucp.fetch_add(1, std::memory_order_relaxed);
+    if (!s.gx_raster) return;
     if (c & kDxRasterizationKill) {
-        g_clip_census.kill.fetch_add(1, std::memory_order_relaxed);
+        g_clip_census.gx_kill.fetch_add(1, std::memory_order_relaxed);
         note(g_clip_census.kill_names);
     }
-    if ((c & (kZclipNearDisable | kZclipFarDisable)) && !(c & kClipDisable)) {
-        g_clip_census.clamp_changed.fetch_add(1, std::memory_order_relaxed);
-        note(g_clip_census.clamp_names);
+    if (!s.gx_raster->depth_clip) g_clip_census.gx_clamp.fetch_add(1, std::memory_order_relaxed);
+    if (s.gx_raster->gl_clip_space) {
+        g_clip_census.gx_gl.fetch_add(1, std::memory_order_relaxed);
+        note(g_clip_census.gl_names);
     }
 }
 std::string clip_control_report() {
     const ClipCensus& c = g_clip_census;
     const auto n = [](const std::atomic<std::uint64_t>& v) { return static_cast<unsigned long long>(v.load()); };
-    if (!n(c.clip_disable) && !n(c.near_off) && !n(c.far_off) && !n(c.gl_space) && !n(c.ucp) && !n(c.kill) && !n(c.gx_kill) &&
-        !n(c.gx_clamp) && !n(c.gx_gl))
-        return {};
-    std::string clamp, kill, gl;
+    if (!n(c.gx_kill) && !n(c.gx_clamp) && !n(c.gx_gl)) return {};
+    std::string kill, gl;
     {
         std::lock_guard<std::mutex> lk(g_clip_census.mu);
-        for (const std::string& name : g_clip_census.clamp_names) clamp += " " + name;
         for (const std::string& name : g_clip_census.kill_names) kill += " " + name;
         for (const std::string& name : g_clip_census.gl_names) gl += " " + name;
     }
     char buf[2048];
     std::snprintf(buf, sizeof(buf),
-                  "clip control (PA_CL_CLIP_CNTL; BBHOST_CLIP_CONTROL %s): register-path draws with CLIP_DISABLE %llu, ZCLIP_NEAR_DISABLE %llu, "
-                  "ZCLIP_FAR_DISABLE %llu, DX_RASTERIZATION_KILL %llu, GL clip space %llu (%s), user clip planes %llu (not read); depth clamp "
-                  "changed by the z bits %llu; described draws with depth clip off %llu, in GL's clip space %llu, with "
-                  "DX_RASTERIZATION_KILL %llu. Clamp changed for:%s; killed:%s; GL clip space:%s",
-                  g_clip_control ? "on" : "off", n(c.clip_disable), n(c.near_off), n(c.far_off), n(c.kill), n(c.gl_space),
-                  g.has_depth_clip_control ? "clipped at -w" : "clipped at 0, as D3D's", n(c.ucp), n(c.clamp_changed), n(c.gx_clamp),
-                  n(c.gx_gl), n(c.gx_kill), clamp.empty() ? " none" : clamp.c_str(), kill.empty() ? " none" : kill.c_str(),
-                  gl.empty() ? " none" : gl.c_str());
+                  "clip control (PA_CL_CLIP_CNTL; BBHOST_CLIP_CONTROL %s): draws with depth clip off %llu, in GL's clip space %llu (%s), "
+                  "with DX_RASTERIZATION_KILL %llu. Killed:%s; GL clip space:%s",
+                  g_clip_control ? "on" : "off", n(c.gx_clamp), n(c.gx_gl), g.has_depth_clip_control ? "clipped at -w" : "clipped at 0, as D3D's",
+                  n(c.gx_kill), kill.empty() ? " none" : kill.c_str(), gl.empty() ? " none" : gl.c_str());
     return buf;
 }
 
@@ -3652,7 +3618,7 @@ std::uint64_t pipeline_key(const DrawState& s, std::uint64_t vs_hash, std::uint6
         std::uint64_t hs_va;
         std::uint32_t hs_rsrc1, hs_rsrc2, tess_window, tess_shape;
         std::uint32_t tess_constants[12], tess_cb[2];
-        // The state objects' ids, or the registers they stand for.
+        // The state descriptions' ids (and DX_RASTERIZATION_KILL's bit).
         std::uint32_t state[12];
         std::uint32_t color_mask[8];
         std::uint32_t formats[9];
@@ -3702,17 +3668,9 @@ std::uint64_t pipeline_key(const DrawState& s, std::uint64_t vs_hash, std::uint6
         k.tess_window = s.gs_max_vertices;
         k.tess_shape = s.gs_out_prim | s.gs_vertex_dwords << 8 | s.gs_es_dwords << 16;
     }
-    if (s.gx_blend) {
-        std::memcpy(k.state, s.gx_ids, sizeof(s.gx_ids));  // the state objects stand for the registers they were encoded into
-        // ...except DX_RASTERIZATION_KILL, which fixed_raster_depth reads from the register on both paths (0 where clear: the key as before).
-        if (g_clip_control) k.state[11] = s.clip_cntl & kDxRasterizationKill;
-    } else {
-        k.state[0] = s.depth_control;
-        k.state[1] = s.stencil_control;
-        std::memcpy(k.state + 2, s.blend, sizeof(s.blend));
-        k.state[10] = s.su_sc_mode;
-        k.state[11] = s.clip_cntl;
-    }
+    std::memcpy(k.state, s.gx_ids, sizeof(s.gx_ids));  // the state objects stand for the registers they were encoded into
+    // ...except DX_RASTERIZATION_KILL, which fixed_raster_depth reads from the register (0 where clear: the key as before).
+    if (g_clip_control) k.state[11] = s.clip_cntl & kDxRasterizationKill;
     std::memcpy(k.color_mask, s.color_mask, sizeof(k.color_mask));
     for (int t = 0; t < 8; ++t) k.formats[t] = s.color[t] ? static_cast<std::uint32_t>(s.color[t]->format) : 0u;
     k.formats[8] = s.depth ? static_cast<std::uint32_t>(s.depth->format) : 0u;
@@ -3960,9 +3918,7 @@ bool format_blends(VkFormat format) {
 // takes [-1, 1] (gl_clip_space) and the draw its viewport's depth range from
 // both ends (draw_impl).
 bool gl_clip_space_draw(const DrawState& s) {
-    if (!g.has_depth_clip_control) return false;
-    if (s.gx_raster && s.gx_depth) return s.gx_raster->gl_clip_space != 0;
-    return !(s.clip_cntl & kDxClipSpaceDef);
+    return g.has_depth_clip_control && s.gx_raster && s.gx_raster->gl_clip_space;
 }
 
 // What a pipeline's pixel shader uses that a coarse shading rate needs the
@@ -4000,76 +3956,46 @@ void fixed_raster_depth(const DrawState& s, GfxFixedState& f) {
     static const bool no_cull = [] { const char* e = std::getenv("BBHOST_DEBUG_NO_CULL"); return e && e[0] == '1'; }();
     static const bool no_depth = [] { const char* e = std::getenv("BBHOST_DEBUG_NO_DEPTH"); return e && e[0] == '1'; }();
     const bool stencil_aspect = s.depth && s.depth->format != VK_FORMAT_D32_SFLOAT && s.depth->format != VK_FORMAT_D16_UNORM;
-    if (s.gx_raster && s.gx_depth) {
-        const GxRasterDesc& r = *s.gx_raster;
-        const GxDepthStencilDesc& ds = *s.gx_depth;
-        f.cull_mode = no_cull ? 0u : gx_cull_mode(r.cull);
-        f.front_face = r.front_ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
-        // A OnePass cube shadow's triangle GS (onepass_faces): drawn with no
-        // culling. With the game's culling its faces came out empty, the
-        // winding turned either way; with none each face holds what the
-        // six-pass draws put there (Kyo's clinic: coverage within 2%, mean
-        // |dM1| under 0.01 - the nearest surface wins the depth test either
-        // way). BBHOST_ONEPASS_CULL=keep: the game's culling (a test).
-        if (s.gs && s.prim != 1 && s.color[0] && s.color[0]->layers == 6) {
-            static const bool keep = [] {
-                const char* e = std::getenv("BBHOST_ONEPASS_CULL");
-                return e && std::strcmp(e, "keep") == 0;
-            }();
-            if (!keep) f.cull_mode = 0;
-        }
-        f.polygon_mode = r.fill ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
-        f.depth_clamp = !r.depth_clip;
-        f.gl_clip_space = gl_clip_space_draw(s);
-        f.depth_test = ds.depth_enable && s.depth && !no_depth;
-        f.depth_write = ds.depth_write && s.depth;
-        f.depth_compare = static_cast<VkCompareOp>(ds.depth_func);
-        f.stencil_test = ds.stencil_enable && stencil_aspect;
-        f.depth_bounds_test = ds.bounds && s.depth && !no_depth && g.has_depth_bounds;
-        f.front = gx_stencil_face(ds.front);
-        f.back = gx_stencil_face(ds.back);
-        // The depth bias the register path never read (PA_SU_POLY_OFFSET_*,
-        // programmed by the rasterizer flush 0x2ad3370 with D3D11's meaning).
-        // BBHOST_DEPTH_BIAS=0 leaves it off, as before.
-        static const bool depth_bias = [] {
-            const char* e = std::getenv("BBHOST_DEPTH_BIAS");
-            return !(e && e[0] == '0');
+    if (!s.gx_raster || !s.gx_depth) return;  // (none drawn: draw_impl draws no draw without its descriptions)
+    const GxRasterDesc& r = *s.gx_raster;
+    const GxDepthStencilDesc& ds = *s.gx_depth;
+    f.cull_mode = no_cull ? 0u : gx_cull_mode(r.cull);
+    f.front_face = r.front_ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+    // A OnePass cube shadow's triangle GS (onepass_faces): drawn with no
+    // culling. With the game's culling its faces came out empty, the
+    // winding turned either way; with none each face holds what the
+    // six-pass draws put there (Kyo's clinic: coverage within 2%, mean
+    // |dM1| under 0.01 - the nearest surface wins the depth test either
+    // way). BBHOST_ONEPASS_CULL=keep: the game's culling (a test).
+    if (s.gs && s.prim != 1 && s.color[0] && s.color[0]->layers == 6) {
+        static const bool keep = [] {
+            const char* e = std::getenv("BBHOST_ONEPASS_CULL");
+            return e && std::strcmp(e, "keep") == 0;
         }();
-        if (depth_bias && (r.depth_bias || r.slope_bias != 0.0f)) {
-            f.depth_bias = true;
-            f.bias_constant = static_cast<float>(r.depth_bias);
-            f.bias_clamp = g.has_depth_bias_clamp ? r.bias_clamp : 0.0f;
-            f.bias_slope = r.slope_bias;
-        }
-        return;
+        if (!keep) f.cull_mode = 0;
     }
-    const std::uint32_t mode = s.su_sc_mode;
-    f.cull_mode = no_cull ? 0u : ((mode & 1) ? VK_CULL_MODE_FRONT_BIT : 0) | ((mode & 2) ? VK_CULL_MODE_BACK_BIT : 0);
-    f.front_face = (mode & 4) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    if ((mode & 0x10) && ((mode >> 5) & 7) == 1) f.polygon_mode = VK_POLYGON_MODE_LINE;  // POLY_MODE with LINES
-    // PA_CL_CLIP_CNTL: z not clipped (CLIP_DISABLE, ZCLIP_NEAR_DISABLE or
-    // ZCLIP_FAR_DISABLE) is depth clamp (host/clip_control.h).
-    f.depth_clamp = clip.depth_clamp;
+    f.polygon_mode = r.fill ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+    f.depth_clamp = !r.depth_clip;
     f.gl_clip_space = gl_clip_space_draw(s);
-    const std::uint32_t dc = s.depth_control;
-    f.depth_test = (dc & 2) && s.depth && !no_depth;
-    f.depth_write = (dc & 4) && s.depth;
-    f.depth_compare = compare_op((dc >> 4) & 7);
-    f.stencil_test = (dc & 1) && stencil_aspect;
-    // DB_DEPTH_CONTROL bit 3. The deferred lights are full-screen quads that
-    // cull by the light's depth range; the bounds themselves are dynamic.
-    f.depth_bounds_test = (dc & 8) && s.depth && !no_depth && g.has_depth_bounds;
-    const std::uint32_t sc = s.stencil_control;
-    f.front.failOp = stencil_op(sc & 0xf);
-    f.front.passOp = stencil_op((sc >> 4) & 0xf);
-    f.front.depthFailOp = stencil_op((sc >> 8) & 0xf);
-    f.front.compareOp = compare_op((dc >> 8) & 7);
-    f.back = f.front;
-    if (dc & (1u << 7)) {  // BACKFACE_ENABLE
-        f.back.failOp = stencil_op((sc >> 12) & 0xf);
-        f.back.passOp = stencil_op((sc >> 16) & 0xf);
-        f.back.depthFailOp = stencil_op((sc >> 20) & 0xf);
-        f.back.compareOp = compare_op((dc >> 20) & 7);
+    f.depth_test = ds.depth_enable && s.depth && !no_depth;
+    f.depth_write = ds.depth_write && s.depth;
+    f.depth_compare = static_cast<VkCompareOp>(ds.depth_func);
+    f.stencil_test = ds.stencil_enable && stencil_aspect;
+    f.depth_bounds_test = ds.bounds && s.depth && !no_depth && g.has_depth_bounds;
+    f.front = gx_stencil_face(ds.front);
+    f.back = gx_stencil_face(ds.back);
+    // The description's depth bias (D3D11's meaning: the rasterizer flush
+    // 0x2ad3370 programs PA_SU_POLY_OFFSET_* from it). BBHOST_DEPTH_BIAS=0
+    // leaves it off.
+    static const bool depth_bias = [] {
+        const char* e = std::getenv("BBHOST_DEPTH_BIAS");
+        return !(e && e[0] == '0');
+    }();
+    if (depth_bias && (r.depth_bias || r.slope_bias != 0.0f)) {
+        f.depth_bias = true;
+        f.bias_constant = static_cast<float>(r.depth_bias);
+        f.bias_clamp = g.has_depth_bias_clamp ? r.bias_clamp : 0.0f;
+        f.bias_slope = r.slope_bias;
     }
 }
 
@@ -4116,11 +4042,6 @@ LvpBlend lvp_blend_split(const DrawState& s) {
             const GxBlendTarget& rt = s.gx_blend->rt[t];
             o.blend = rt.enable && format_blends(s.color[t]->format);
             o.eq = rt.src | rt.dst << 5 | rt.op << 10 | rt.src_alpha << 13 | rt.dst_alpha << 18 | rt.op_alpha << 23;
-        } else {
-            const std::uint32_t bc = s.blend[t];
-            o.blend = (bc & (1u << 30)) && format_blends(s.color[t]->format);
-            // CB_BLENDn_CONTROL's factors and operations; without SEPARATE_ALPHA_BLEND alpha takes colour's.
-            o.eq = (bc & (1u << 29)) ? (bc & 0x1fff1fffu) : ((bc & 0x1fffu) | (bc & 0x1fffu) << 16);
         }
         if (!o.blend) o.eq = 0;
     }
@@ -4160,24 +4081,9 @@ GfxFixedState fixed_state(const DrawState& s) {
             b.srcAlphaBlendFactor = gx_blend_factor(rt.src_alpha);
             b.dstAlphaBlendFactor = gx_blend_factor(rt.dst_alpha);
             b.alphaBlendOp = static_cast<VkBlendOp>(rt.op_alpha);
-        } else {
-            const std::uint32_t bc = s.blend[t];
-            b.blendEnable = (bc & (1u << 30)) ? VK_TRUE : VK_FALSE;
-            b.srcColorBlendFactor = blend_factor(bc & 0x1f);
-            b.colorBlendOp = blend_op((bc >> 5) & 7);
-            b.dstColorBlendFactor = blend_factor((bc >> 8) & 0x1f);
-            if (bc & (1u << 29)) {  // SEPARATE_ALPHA_BLEND
-                b.srcAlphaBlendFactor = blend_factor((bc >> 16) & 0x1f);
-                b.alphaBlendOp = blend_op((bc >> 21) & 7);
-                b.dstAlphaBlendFactor = blend_factor((bc >> 24) & 0x1f);
-            } else {
-                b.srcAlphaBlendFactor = b.srcColorBlendFactor;
-                b.alphaBlendOp = b.colorBlendOp;
-                b.dstAlphaBlendFactor = b.dstColorBlendFactor;
-            }
         }
         // The target's write mask where the pixel shader exports (draw_impl
-        // makes it from either source; they agree on every draw compared).
+        // makes it from the blend description's masks).
         b.colorWriteMask = s.color_mask[t] & 0xf;
         // A G-buffer draw (host_gbuffer): its shader writes six targets whole,
         // unblended (0-5, or where gbuffer_slots puts them); the rest it leaves
@@ -4205,122 +4111,21 @@ GfxFixedState fixed_state(const DrawState& s) {
     return f;
 }
 
-// BBHOST_GX_STATE=2: at every draw with the three ids, the state the
-// descriptions give against the register path's, field by field (the report
-// at exit). BLEND_BYPASS (a target format that cannot blend) turns blending
-// off on the register path only, so it is counted apart.
-enum GxStateField { kGsCull, kGsFront, kGsFill, kGsClamp, kGsClipSpace, kGsDepthTest, kGsDepthWrite, kGsDepthFunc, kGsBounds,
-                    kGsStencilTest, kGsStencilOps, kGsStencilMasks, kGsBlendEnable, kGsBlendFactors, kGsWriteMask, kGsFields };
-const char* const kGsFieldNames[kGsFields] = {"cull", "front face", "fill", "depth clamp", "clip space", "depth test", "depth write",
-                                              "depth func", "depth bounds", "stencil test", "stencil ops", "stencil masks",
-                                              "blend enable", "blend factors", "write mask"};
-std::uint64_t g_gs_draws = 0, g_gs_unknown[3] = {}, g_gs_diff[kGsFields] = {}, g_gs_bypass = 0, g_gs_biased = 0;
-std::uint64_t g_gs_compared_from[kGxFromKinds] = {};  // mode 2: the draws compared, by where their descriptions came from
-std::uint64_t g_gs_from_objects = 0, g_gs_from_registers = 0;  // mode 1: GX draws by where their state came from
-std::uint64_t g_gs_from_kind[kGxFromKinds] = {};                // mode 1: the described ones by the descriptions' source
-std::uint64_t g_gs_depth_only = 0, g_gs_depth_only_colour = 0;  // mode 1: a plugin's draws restyled depth-only, and those writing colour
-std::uint64_t g_gs_raster_draws[64] = {}, g_gs_raster_depth_only[64] = {};  // mode 1: draws by rasterizer description
+// The draws by where their descriptions came from, and those without them (not drawn), for the exit report.
+std::uint64_t g_gs_from_objects = 0, g_gs_no_state = 0;
+std::uint64_t g_gs_from_kind[kGxFromKinds] = {};                // the described ones by the descriptions' source
+std::uint64_t g_gs_depth_only = 0, g_gs_depth_only_colour = 0;  // a plugin's draws restyled depth-only, and those writing colour
+std::uint64_t g_gs_raster_draws[64] = {}, g_gs_raster_depth_only[64] = {};  // draws by rasterizer description
 
-const char* gx_state_from_name(std::uint8_t from) {
-    static const char* const k[kGxFromKinds] = {"GX's objects", "YEBIS's words", "Scaleform's words", "the wrapper's words",
-                                                "a GX object's words"};
-    return from < kGxFromKinds ? k[from] : "?";
-}
-
-void compare_gx_state(const DrawState& s, const GpuDrawInputs& in, const GxDrawObjects& o) {
-    const GxBlendDesc* b = gx_blend_desc(o.blend_id);
-    const GxDepthStencilDesc* ds = gx_depth_stencil_desc(o.depth_stencil_id);
-    const GxRasterDesc* r = gx_raster_desc(o.raster_id);
-    if (!b || !ds || !r) {
-        if (!b) ++g_gs_unknown[0];
-        if (!ds) ++g_gs_unknown[1];
-        if (!r) ++g_gs_unknown[2];
-        return;
-    }
-    ++g_gs_draws;
-    if (o.state_from < kGxFromKinds) ++g_gs_compared_from[o.state_from];
-    if (r->depth_bias || r->slope_bias != 0.0f) ++g_gs_biased;
-    // The register side as drawn (compare mode keeps the descriptions off the
-    // draw), and the object side exactly as mode 1 would build it.
-    const GfxFixedState reg = fixed_state(s);
-    DrawState with = s;
-    with.gx_blend = b;
-    with.gx_depth = ds;
-    with.gx_raster = r;
-    const GfxFixedState obj = fixed_state(with);
-    bool diff[kGsFields] = {};
-    diff[kGsCull] = reg.cull_mode != obj.cull_mode;
-    diff[kGsFront] = reg.front_face != obj.front_face;
-    diff[kGsFill] = reg.polygon_mode != obj.polygon_mode;
-    diff[kGsClamp] = reg.depth_clamp != obj.depth_clamp;
-    diff[kGsClipSpace] = reg.gl_clip_space != obj.gl_clip_space;
-    diff[kGsDepthTest] = reg.depth_test != obj.depth_test;
-    diff[kGsDepthWrite] = reg.depth_write != obj.depth_write;
-    diff[kGsDepthFunc] = reg.depth_test && reg.depth_compare != obj.depth_compare;
-    diff[kGsBounds] = reg.depth_bounds_test != obj.depth_bounds_test;
-    diff[kGsStencilTest] = reg.stencil_test != obj.stencil_test;
-    if (reg.stencil_test && obj.stencil_test) {
-        diff[kGsStencilOps] = std::memcmp(&reg.front, &obj.front, sizeof(reg.front)) != 0 ||
-                              std::memcmp(&reg.back, &obj.back, sizeof(reg.back)) != 0;
-        diff[kGsStencilMasks] = ((s.stencil_ref >> 8) & 0xff) != ds->read_mask || ((s.stencil_ref >> 16) & 0xff) != ds->write_mask;
-    }
-    for (std::size_t k = 0; k < reg.blends.size() && k < obj.blends.size(); ++k) {
-        const VkPipelineColorBlendAttachmentState& a = reg.blends[k];
-        const VkPipelineColorBlendAttachmentState& c = obj.blends[k];
-        const int t = reg.color_slots[k];
-        if (a.blendEnable != c.blendEnable) {
-            if (!a.blendEnable && ((in.color[t][4] >> 16) & 1)) {
-                ++g_gs_bypass;
-            } else {
-                diff[kGsBlendEnable] = true;
-            }
-        } else if (a.blendEnable &&
-                   (a.srcColorBlendFactor != c.srcColorBlendFactor || a.dstColorBlendFactor != c.dstColorBlendFactor ||
-                    a.colorBlendOp != c.colorBlendOp || a.srcAlphaBlendFactor != c.srcAlphaBlendFactor ||
-                    a.dstAlphaBlendFactor != c.dstAlphaBlendFactor || a.alphaBlendOp != c.alphaBlendOp)) {
-            diff[kGsBlendFactors] = true;
-        }
-    }
-    // The write masks: the registers' (CB_TARGET_MASK cut to CB_SHADER_MASK) against the description's.
-    int mask_at = -1;
-    for (int t = 0; t < 8; ++t) {
-        if (!s.color[t] || s.host_gbuffer) continue;
-        if ((s.color_mask[t] & 0xf) != (b->rt[t].mask & ((s.cb_shader_mask >> (4 * t)) & 0xf))) {
-            diff[kGsWriteMask] = true;
-            if (mask_at < 0) mask_at = t;
-        }
-    }
-    if (mask_at >= 0 && g_gs_diff[kGsWriteMask] < 4) {
-        host_log("render:   the write masks of target %d: the registers' %x (CB_TARGET_MASK %08x, CB_SHADER_MASK %08x), the description's "
-                 "%x (independent %u)",
-                 mask_at, s.color_mask[mask_at], in.target_mask, s.cb_shader_mask, b->rt[mask_at].mask, b->independent);
-    }
-    for (int k = 0; k < kGsFields; ++k) {
-        if (!diff[k]) continue;
-        if (g_gs_diff[k]++ < 4) {
-            host_log("render: GX state differs from the registers in %s (ids %08x %08x %08x from %s, caller 0x%llx): DB_DEPTH_CONTROL %08x "
-                     "DB_STENCIL_CONTROL %08x STENCILREFMASK %08x PA_SU_SC_MODE_CNTL %08x PA_CL_CLIP_CNTL %08x CB_BLEND0 %08x "
-                     "mask %x; description: depth %u write %u func %u bounds %u stencil %u masks %02x/%02x, cull %u front-ccw %u "
-                     "fill %u clip %u gl %u, target 0 blend %u %u/%u/%u %u/%u/%u mask %x (independent %u)",
-                     kGsFieldNames[k], o.blend_id, o.depth_stencil_id, o.raster_id, gx_state_from_name(o.state_from),
-                     static_cast<unsigned long long>(o.caller), s.depth_control, s.stencil_control, s.stencil_ref, s.su_sc_mode,
-                     s.clip_cntl, s.blend[0], s.color_mask[0], ds->depth_enable, ds->depth_write, ds->depth_func, ds->bounds,
-                     ds->stencil_enable, ds->read_mask, ds->write_mask, r->cull, r->front_ccw, r->fill, r->depth_clip,
-                     r->gl_clip_space, b->rt[0].enable, b->rt[0].src, b->rt[0].op, b->rt[0].dst, b->rt[0].src_alpha,
-                     b->rt[0].op_alpha, b->rt[0].dst_alpha, b->rt[0].mask, b->independent);
-        }
-    }
-}
-
-void report_gx_state_compare() {
+void report_gx_state() {
     const auto ull = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
-    if (gx_state_mode() == 1) {
+    {
         host_log("render: GX draws with their blend, depth-stencil and rasterizer state from the game's descriptions %llu (GX's objects "
-                 "%llu; made from register words: YEBIS's %llu, Scaleform's %llu, the wrapper's own %llu, GX objects' %llu), from the "
-                 "registers %llu (objects without ids)",
+                 "%llu; made from register words: YEBIS's %llu, Scaleform's %llu, the wrapper's own %llu, GX objects' %llu); without "
+                 "them, not drawn %llu",
                  ull(g_gs_from_objects), ull(g_gs_from_kind[kGxFromObjects]), ull(g_gs_from_kind[kGxFromYebis]),
                  ull(g_gs_from_kind[kGxFromScaleform]), ull(g_gs_from_kind[kGxFromWrapper]), ull(g_gs_from_kind[kGxFromGxWords]),
-                 ull(g_gs_from_registers));
+                 ull(g_gs_no_state));
         std::string per;
         for (int i = 1; i < 64; ++i) {
             if (!g_gs_raster_draws[i]) continue;
@@ -4335,20 +4140,6 @@ void report_gx_state_compare() {
                      ull(g_gs_depth_only_colour));
         }
     }
-    if (gx_state_mode() != 2) return;
-    std::string diffs;
-    for (int k = 0; k < kGsFields; ++k) {
-        char one[64];
-        std::snprintf(one, sizeof(one), " %s %llu;", kGsFieldNames[k], static_cast<unsigned long long>(g_gs_diff[k]));
-        diffs += one;
-    }
-    host_log("render: GX state against the registers: %llu draws compared (GX's objects %llu; made from register words: YEBIS's "
-             "%llu, Scaleform's %llu, the wrapper's own %llu, GX objects' %llu; ids unknown: blend %llu, depth-stencil %llu, "
-             "rasterizer %llu); differing:%s blending off for BLEND_BYPASS %llu; draws with a depth bias the register path "
-             "ignores %llu",
-             ull(g_gs_draws), ull(g_gs_compared_from[kGxFromObjects]), ull(g_gs_compared_from[kGxFromYebis]),
-             ull(g_gs_compared_from[kGxFromScaleform]), ull(g_gs_compared_from[kGxFromWrapper]), ull(g_gs_compared_from[kGxFromGxWords]),
-             ull(g_gs_unknown[0]), ull(g_gs_unknown[1]), ull(g_gs_unknown[2]), diffs.c_str(), ull(g_gs_bypass), ull(g_gs_biased));
 }
 
 // vertex_format and vertex_format_bytes: host/vertex_plan.h.
@@ -5845,16 +5636,8 @@ struct ShadowFixed {
 };
 ShadowFixed shadow_fixed_of(const DrawState& s) {
     ShadowFixed f;
-    if (s.gx_blend) {
-        std::memcpy(f.state, s.gx_ids, sizeof(s.gx_ids));
-        if (g_clip_control) f.state[11] = s.clip_cntl & kDxRasterizationKill;
-    } else {
-        f.state[0] = s.depth_control;
-        f.state[1] = s.stencil_control;
-        std::memcpy(f.state + 2, s.blend, sizeof(s.blend));
-        f.state[10] = s.su_sc_mode;
-        f.state[11] = s.clip_cntl;
-    }
+    std::memcpy(f.state, s.gx_ids, sizeof(s.gx_ids));
+    if (g_clip_control) f.state[11] = s.clip_cntl & kDxRasterizationKill;
     std::memcpy(f.color_mask, s.color_mask, sizeof(f.color_mask));
     for (int t = 0; t < 8; ++t) f.formats[t] = s.color[t] ? static_cast<std::uint32_t>(s.color[t]->format) : 0u;
     f.formats[8] = s.depth ? static_cast<std::uint32_t>(s.depth->format) : 0u;
@@ -13987,7 +13770,7 @@ full_write::Input full_write_input(const DrawState& s, int t, const GfxPipeline&
     in.layers = r.layers;
     in.mask = s.color_mask[t];
     in.channels = format_channels(r.format);
-    in.blend = s.gx_blend ? s.gx_blend->rt[t].enable != 0 : ((s.blend[t] >> 30) & 1) != 0;
+    in.blend = s.gx_blend && s.gx_blend->rt[t].enable;
     GfxFixedState f = fixed_state(s);
     in.depth_rejects = s.depth && f.depth_test && f.depth_compare != VK_COMPARE_OP_ALWAYS;
     in.stencil = s.depth && f.stencil_test;
@@ -14077,7 +13860,7 @@ void note_writer_locked(const DrawState& s, int t, const std::string& name, int 
         std::snprintf(blend, sizeof(blend), "blend (GX) %u: colour src %u dst %u op %u, alpha src %u dst %u op %u", b.enable, b.src, b.dst, b.op,
                       b.src_alpha, b.dst_alpha, b.op_alpha);
     } else {
-        std::snprintf(blend, sizeof(blend), "CB_BLEND%d_CONTROL %08x", t, s.blend[t]);
+        std::snprintf(blend, sizeof(blend), "no blend description");
     }
     host_log("copy census: writer %s, %s: target %d 0x%llx %ux%u f%d x%u, mask %x of %x, %s; depth test %d stencil %d bounds %d a2c %d; "
              "PS discard %d branches %d; raster kill %d cull %d solid %d; viewport %g,%g %gx%g, scissor %d,%d %ux%u; VTE %x quad VS %d; "
@@ -14162,7 +13945,7 @@ void census_draw_locked(const DrawState& s, const StageImages* stage_images, con
     const float vw = 2 * s.vport[0], vh = 2 * std::fabs(s.vport[2]);
     const auto may_write_all = [&](int t) {
         const RtImage& r = *s.color[t];
-        const bool blend = s.gx_blend ? s.gx_blend->rt[t].enable != 0 : ((s.blend[t] >> 30) & 1) != 0;
+        const bool blend = s.gx_blend && s.gx_blend->rt[t].enable;
         return s.color_mask[t] == 0xf && !blend && vx0 <= 0.5f && vy0 <= 0.5f && vx0 + vw >= r.width - 0.5f && vy0 + vh >= r.height - 0.5f &&
                s.scissor.offset.x <= 0 && s.scissor.offset.y <= 0 &&
                s.scissor.offset.x + static_cast<std::int64_t>(s.scissor.extent.width) >= r.width &&
@@ -14224,7 +14007,7 @@ void census_draw_locked(const DrawState& s, const StageImages* stage_images, con
     b.format = static_cast<int>(d.format);
     if (a.w == b.w && a.h == b.h) flags |= copy_census::kSameSize;
     if (a.format == b.format) flags |= copy_census::kSameFormat;
-    const bool blend = s.gx_blend ? s.gx_blend->rt[0].enable != 0 : ((s.blend[0] >> 30) & 1) != 0;
+    const bool blend = s.gx_blend && s.gx_blend->rt[0].enable;
     if (!blend) flags |= copy_census::kBlendOff;
     if (s.color_mask[0] == 0xf) flags |= copy_census::kMaskFull;
     const float x0 = vx0, y0 = vy0;
@@ -16578,7 +16361,7 @@ void render_report() {
                  static_cast<unsigned long long>(g_plans_built), static_cast<unsigned long long>(g_plans_evicted),
                  static_cast<unsigned long long>(g_plans_used), checked.c_str());
     }
-    report_gx_state_compare();
+    report_gx_state();
     if (g_shader_names) {
         host_log("render: engine names on %llu lifted stages: %llu of their %llu bindings named (%zu programs' reflections kept)",
                  static_cast<unsigned long long>(g_named_stages.load()), static_cast<unsigned long long>(g_named_bindings.load()),
@@ -27456,38 +27239,37 @@ static bool draw_impl(const GpuDraw& d) {
         g.draws_empty.fetch_add(1, std::memory_order_relaxed);
         return true;  // no colour, no depth write: nothing observable
     }
-    if (d.gx_objects && gx_state_mode() == 2) {
-        compare_gx_state(s, in, *d.gx_objects);
-    } else if (d.gx_objects && gx_state_mode() == 1) {
-        // The pipeline's state from the game's descriptions.
-        const GxDrawObjects& o = *d.gx_objects;
-        s.gx_blend = gx_blend_desc(o.blend_id);
-        s.gx_depth = gx_depth_stencil_desc(o.depth_stencil_id);
-        s.gx_raster = gx_raster_desc(o.raster_id);
-        if (s.gx_blend && s.gx_depth && s.gx_raster) {
-            s.gx_ids[0] = o.blend_id;
-            s.gx_ids[1] = o.depth_stencil_id;
-            s.gx_ids[2] = o.raster_id;
-            gbuffer_stencil(s, o);
-            if (!part) {  // the census leaves out a run part's draws (BBHOST_RUN_COMMIT)
-                ++g_gs_from_objects;
-                if (o.state_from < kGxFromKinds) ++g_gs_from_kind[o.state_from];
-                if (o.style & kGxDrawDepthOnly) {
-                    ++g_gs_depth_only;
-                    bool colour = false;
-                    for (int t = 0; t < 8; ++t) colour |= s.color[t] && (s.color_mask[t] & 0xf);
-                    if (colour) ++g_gs_depth_only_colour;
-                }
-                if (const std::uint32_t i = o.raster_id & 0x3fffffff; i < 64) {
-                    ++g_gs_raster_draws[i];
-                    if (!any_color) ++g_gs_raster_depth_only[i];
-                }
+    // The pipeline's state from the game's descriptions (engine/gx_state.h): a draw without all three - its GX objects'
+    // unknown and their register words refused, the registry's tables full - is not drawn, counted.
+    {
+        const GxDrawObjects* so = d.gx_objects;
+        s.gx_blend = so ? gx_blend_desc(so->blend_id) : nullptr;
+        s.gx_depth = so ? gx_depth_stencil_desc(so->depth_stencil_id) : nullptr;
+        s.gx_raster = so ? gx_raster_desc(so->raster_id) : nullptr;
+        if (!s.gx_blend || !s.gx_depth || !s.gx_raster) {
+            if (run_part_stop(kRunStopRare)) return false;  // (refused in order)
+            ++g_gs_no_state;
+            draw_failed(kFailState);
+            return false;
+        }
+        const GxDrawObjects& o = *so;
+        s.gx_ids[0] = o.blend_id;
+        s.gx_ids[1] = o.depth_stencil_id;
+        s.gx_ids[2] = o.raster_id;
+        gbuffer_stencil(s, o);
+        if (!part) {  // the census leaves out a run part's draws (BBHOST_RUN_COMMIT)
+            ++g_gs_from_objects;
+            if (o.state_from < kGxFromKinds) ++g_gs_from_kind[o.state_from];
+            if (o.style & kGxDrawDepthOnly) {
+                ++g_gs_depth_only;
+                bool colour = false;
+                for (int t = 0; t < 8; ++t) colour |= s.color[t] && (s.color_mask[t] & 0xf);
+                if (colour) ++g_gs_depth_only_colour;
             }
-        } else {
-            s.gx_blend = nullptr;
-            s.gx_depth = nullptr;
-            s.gx_raster = nullptr;
-            if (!part) ++g_gs_from_registers;
+            if (const std::uint32_t i = o.raster_id & 0x3fffffff; i < 64) {
+                ++g_gs_raster_draws[i];
+                if (!any_color) ++g_gs_raster_depth_only[i];
+            }
         }
     }
 

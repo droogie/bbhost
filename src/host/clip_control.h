@@ -1,5 +1,6 @@
-// PA_CL_CLIP_CNTL as Vulkan pipeline state, for a draw whose rasterizer
-// state comes from the registers rather than a GX description.
+// PA_CL_CLIP_CNTL as Vulkan pipeline state: the rasterizer discard every draw
+// takes from the register, and the depth clip of the descriptions made from a
+// draw's register words (engine/gx_state_words.h).
 //
 // The bits read (GFX7; Gnm's setClipControl 0x1476b30 keeps the register's
 // mask 0x0f7fe03f):

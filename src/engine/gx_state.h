@@ -41,11 +41,9 @@
 // (CONSTANT_ALPHA, ONE_MINUS_CONSTANT_ALPHA), cull 3 (both faces), and GL's
 // clip space (GxRasterDesc::gl_clip_space).
 //
-// BBHOST_GX_STATE=0 leaves it off; =2 (compare) checks, at every draw that
-// carries ids, the Vulkan state the descriptions give against what the
-// register path gives (render.cpp) and reports the differences at exit.
-// BBHOST_GX_STATE_WORDS=0 leaves the register words' draws without ids: their
-// state from the registers, as before v0.2.41.
+// A draw without the three descriptions - an object the registry never saw
+// and words it refused, its tables full - is not drawn (render.cpp counts
+// them at exit).
 #pragma once
 
 #include <cstddef>
@@ -85,8 +83,6 @@ static_assert(sizeof(GxBlendDesc) == 66 && sizeof(GxDepthStencilDesc) == 16 && s
               "the pipeline manifest stores these as bytes (render.cpp recipe_file, tools/pipeline_list.py)");
 
 void gx_state_install(ElfImage* image);
-// 0 off, 1 on, 2 compare (BBHOST_GX_STATE).
-int gx_state_mode();
 // A state object's id at the draw call, where the object is known to be
 // alive; 0 when the registry never saw it created.
 std::uint32_t gx_blend_id(std::uint64_t object);
@@ -131,10 +127,8 @@ struct GxStateWords {
 };
 // Where a draw's description came from, for the exit report (GxDrawObjects::state_from).
 enum GxStateFrom : std::uint8_t { kGxFromObjects, kGxFromYebis, kGxFromScaleform, kGxFromWrapper, kGxFromGxWords, kGxFromKinds };
-// Whether register words become descriptions (BBHOST_GX_STATE on and BBHOST_GX_STATE_WORDS not 0).
-bool gx_state_words_on();
 // The ids of the descriptions `w` makes, into ids[3] (blend, depth-stencil,
-// rasterizer); all 0 when off, or when a table is full. At the draw's call,
+// rasterizer); all 0 when a table is full. At the draw's call,
 // on the recording thread: the last descriptions each thread interned are
 // kept, so a run of draws with the same state costs a compare.
 void gx_state_ids_from_words(const GxStateWords& w, GxStateFrom from, std::uint32_t ids[3]);
