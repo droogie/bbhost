@@ -1054,11 +1054,13 @@ With no hook of a plugin that is on, a draw and a chunk of the render queue
 cost a load and a branch each. A hook costs its own time on the recording
 threads for every draw of every frame - the game's frame time where those
 threads are what the frame waits for - plus the host's filling of `BbDraw`.
-An edited draw is prepared ahead of the frame by bbhost's draw pool like any
-other, so it costs what it would unedited - except the first draw with a new
-style, state or shader variant, which is drawn in order while its pipeline is
-made, once, as a draw the game had never drawn before would be; a dropped
-draw costs nothing.
+A restyled draw, one with other state and one with a shader variant is
+prepared ahead of the frame by bbhost's draw pool like any other, so it costs
+what it would unedited - except the first draw with a new style, state or
+variant, which is drawn in order while its pipeline is made, once, as a draw
+the game had never drawn before would be. A draw with a texture swapped is,
+for now, mostly drawn in order instead, on the thread that submits the frame:
+swap a few draws' textures, not a whole pass's. A dropped draw costs nothing.
 Not yet: a hook per pass, at the present, per post-processing parameter, for
 dispatches, and changes to a draw's geometry.
 
