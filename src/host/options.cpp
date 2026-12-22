@@ -470,13 +470,15 @@ Setting g_set[kSettingCount] = {
      "How far out the right stick counts as pushed all the way: lower turns the camera at full speed sooner. "
      "100% is the stick's own edge.", false},
     // The post-processing switches. They follow their settings live
-    // (engine/graphics_patch.cpp, host/shader_patch.h).
+    // (engine/graphics_patch.cpp).
     {"ssao", "Ambient occlusion", {"Off", "On"}, 1,
      "Screen-space ambient occlusion. Off is faster.", false},
-    // Not a byte patch: the blur shader passes every pixel through
-    // (host/shader_patch.h).
+    // Off is YEBIS's own switch, cleared each view (engine/graphics_patch.cpp):
+    // none of the blur's passes run.
     {"motion_blur", "Motion blur", {"Off", "On"}, 1,
-     "The blur on fast camera and character movement.", false},
+     "The blur on fast camera and character movement. Off leaves it out everywhere, cutscenes included, and its passes "
+     "are not drawn: a little faster.",
+     false},
     {"anti_alias", "Anti-aliasing", {"Off", "On"}, 1,
      "The game's own anti-aliasing pass, over the finished picture. With TAA, FSR or DLSS it runs after them and softens "
      "their picture a little: Off is the crispest there. Off while a plugin's own anti-aliasing takes its place.",

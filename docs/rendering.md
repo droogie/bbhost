@@ -682,7 +682,9 @@ path at all:
   faded out below 1080 lines and grew above them. On a side drawn with one
   level the offset now scales with the picture's height over 1080, which
   keeps the 1080-line look at every Resolution; with an upscaler the height
-  is the picture's, the one YEBIS works at.
+  is the picture's, the one YEBIS works at. Depth of field and motion blur
+  turned off in the settings are off at YEBIS's own switches, so none of
+  their passes are drawn.
   A YEBIS draw is drawn from YEBIS's own objects, as GX's draws are: its
   shaders' resource tables in GX's form, the views it bound by their ids,
   its targets by their resources' generations, and the constant and vertex

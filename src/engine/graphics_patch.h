@@ -20,14 +20,13 @@
 // the eboot's SHA-256 and refuses on an unexpected byte, like the rest.
 //
 // Motion blur is the exception: its bool is left alone, because clearing it
-// blows the frame out here, and the blur shader is neutralised instead
-// (host/shader_patch.h).
+// blows the frame out here, and YEBIS's own switch is cleared instead.
 //
 // All five follow their settings live now (graphics_patch.cpp, "Live"): the
 // bools are given to each renderer at its next view after a change (and to a
 // renderer made since), chromatic aberration's 1.0 is rewritten in place, and
-// motion blur and depth of field are shader patches. The render resolution
-// changes live too (engine/live_resolution.h).
+// motion blur and depth of field are cleared in each view's post-process
+// block. The render resolution changes live too (engine/live_resolution.h).
 
 #include <cstddef>
 #include <cstdint>

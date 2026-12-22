@@ -26,7 +26,6 @@
 #include "host/plugins.h"
 #include "host/scene_look.h"
 #include "host/settings.h"
-#include "host/shader_patch.h"
 #include "host/upscaler.h"
 #include "host/window.h"
 #include "log.h"
@@ -89,8 +88,8 @@ namespace {
 //     a jump to a stub that does the same copy with the amount ANDed with a
 //     mask the host owns: all ones for on, 0 for off. The code is written
 //     once, at load; turning it on or off is one store to the mask.
-//   - Motion blur is a shader patch (host/shader_patch.h); depth of field is
-//     YEBIS's own switch, cleared in the block each view (kDofEnable below).
+//   - Motion blur and depth of field are YEBIS's own switches, cleared in the
+//     block each view (kBlurOn and kDofEnable below).
 //   - Bloom and vignette are two of the area's draw parameters, changed in the
 //     block the game hands YEBIS each frame - "Draw parameters" below.
 constexpr std::uint64_t kRenderView = 0x269e990;
@@ -228,6 +227,18 @@ constexpr std::size_t kYebisHeld = 0x2710;  // on the YEBIS object: the block wa
 // a smaller picture, the cutscenes, a strong blur). A 1 the next view copies
 // in turns it back on, with its parameters fed again from that view.
 constexpr std::size_t kDofEnable = 0x1ac;
+// Motion blur's switch: the block's +0x1dc, the area's
+// "Yebis-MotionBlur-Enable", copied in every view (0x26a0222). The flip pass
+// hands it to YEBIS's SetMotionBlurEnable (0x25d7d42, its one caller) for a
+// view with a velocity map. With it 0 the effect chain draws none of the
+// blur: not the pass that packs its velocity (d3c8bb21), not its two passes,
+// nor the scene's depth into its alpha for them. That is so whichever build
+// of the blur the area's sample count picks ("Yebis-NumBaseSamples": 3 the
+// 2-sample one, e0305cef; 4 and 5, in half the areas and most cutscenes, the
+// 4-sample one, 29e06868; 6 samples, 157a299c, HD motion blur's). Until
+// 2026-12-22 the setting's Off patched the shaders of two of the three to
+// pass every pixel through, and the third blurred on.
+constexpr std::size_t kBlurOn = 0x1dc;
 std::uint8_t* g_post_block = nullptr;
 std::atomic<float> g_bloom{1.0f}, g_saturation{1.0f};
 std::atomic<bool> g_vignette{true}, g_dof{true};
@@ -311,8 +322,7 @@ constexpr std::size_t kAberration = 0xac, kAberrationDispersion = 0xb4;
 // setting's Off has cleared it, so the look's depth of field wins either way.
 constexpr std::size_t kDofAuto = 0x188, kDofOn = kDofEnable, kDofFocus = 0x1b0, kDofAperture = 0x1b4, kDofNear = 0x1d0,
                       kDofFar = 0x1d4;
-constexpr std::size_t kBlurOn = 0x1dc, kBlurTime = 0x1e4, kBlurLength = 0x1e8, kBlurSamples = 0x1ec, kBlurInterleaved = 0x204,
-                      kBlurScale = 0x350;
+constexpr std::size_t kBlurTime = 0x1e4, kBlurLength = 0x1e8, kBlurSamples = 0x1ec, kBlurInterleaved = 0x204, kBlurScale = 0x350;
 std::mutex g_look_mu;
 GraphicsLook g_look;                       // under g_look_mu
 std::atomic<std::uint32_t> g_look_set{0};  // its groups: one load a view while there is none
@@ -492,7 +502,6 @@ bool install_ca_stub(ElfImage* image, std::uint64_t at) {
     return true;
 }
 
-std::atomic<bool> g_motion_blur{true};
 std::atomic<int> g_lod_bias{0};  // the model detail bias to keep (lod_bias_tick, below)
 bool g_lod_bias_env = false;     // BBHOST_LOD_BIAS set: the setting does not move it
 
@@ -500,9 +509,9 @@ bool g_lod_bias_env = false;     // BBHOST_LOD_BIAS set: the setting does not mo
 // runs sub_1264430 (its only caller, 0x26ab381) when the graphics manager's
 // +0x78b4 is set (`cmp byte [r12+0x78b4], 0; je` at 0x26ab345): two
 // ping-pong passes over the velocity map into a half-res pair (+0xcf8/+0xd50)
-// that only the motion blur reads. With the Motion Blur setting off the
-// blur's shader is patched away (host/shader_patch.cpp), so the pass is work
-// nobody looks at. The switch is written at its source instead of the pass
+// that only the motion blur reads. With the Motion Blur setting off YEBIS
+// draws no blur (kBlurOn, yebis_record_hook), so the pass is work nobody
+// looks at. The switch is written at its source instead of the pass
 // being skipped by a hook on every call: the manager's constructor's
 // immediate (`mov byte [rbx+0x78b4], 1` at 0x2695ce6) and the live manager's
 // byte, once when the setting changes - the debug menu's "Enable VeloMap
@@ -756,16 +765,19 @@ GUEST_ABI std::int64_t font_set_remove_hook(std::uint64_t, const std::uint64_t* 
 
 namespace {
 
-// Motion blur's velocity switch (motion_blur_apply): the setting's, unless a
-// plugin's look sets motion blur on or off (graphics_look_set). Called from
-// the settings' thread and the look's, one at a time.
+// Motion blur as the settings have it: what the views' records clear YEBIS's
+// own switch by (yebis_record_hook, kBlurOn), a plugin's look over it
+// (apply_look). And the blur's velocity switch (motion_blur_apply): the
+// setting's, unless a look that can show sets motion blur on or off
+// (graphics_look_set). Called from the settings' thread and the look's, one
+// at a time.
 std::atomic<bool> g_blur_setting{true};
 std::atomic<int> g_blur_look{-1};
 void blur_update() {
     static std::mutex mu;
     std::lock_guard<std::mutex> lk(mu);
     static bool was = true;  // the constructor's own
-    const int look = g_blur_look.load(std::memory_order_relaxed);
+    const int look = graphics_look_available() & kLookMotionBlur ? g_blur_look.load(std::memory_order_relaxed) : -1;
     const bool want = look >= 0 ? look != 0 : g_blur_setting.load(std::memory_order_relaxed);
     if (want != was) {
         was = want;
@@ -829,7 +841,6 @@ void settings_changed(const HostSettings& hs) {
     g_ao_strength.store(hs.ao_strength);
     g_vignette.store(hs.vignette);
     g_dof.store(hs.depth_of_field);
-    g_motion_blur.store(hs.motion_blur);
     if (!g_lod_bias_env) g_lod_bias.store(hs.lod_bias);
     g_shadow_scale.store(hs.shadow_scale > 1.0f ? hs.shadow_scale
                                                 : g_shadow_scale_env > 0.0f ? g_shadow_scale_env : 1.0f);
@@ -987,6 +998,7 @@ void apply_look(std::uint8_t* b) {
         std::lock_guard<std::mutex> lk(g_look_mu);
         l = g_look;
     }
+    l.set &= graphics_look_available();  // as the settings are now: what Performance mode leaves out stays off
     const auto getf = [b](std::size_t at) {
         float v = 0;
         std::memcpy(&v, b + at, 4);
@@ -1325,11 +1337,10 @@ GUEST_ABI std::int64_t yebis_record_hook(std::uint64_t, const std::uint64_t* sav
         power = 0.0f;
         std::memcpy(g_post_block + kVignettePower, &power, 4);
     }
-    // Depth of field off: YEBIS's own switch, every view (kDofEnable).
-    if (!g_dof.load(std::memory_order_relaxed)) {
-        const std::int32_t off = 0;
-        std::memcpy(g_post_block + kDofEnable, &off, 4);
-    }
+    // Depth of field and motion blur off: YEBIS's own switches, every view (kDofEnable, kBlurOn).
+    const std::int32_t off = 0;
+    if (!g_dof.load(std::memory_order_relaxed)) std::memcpy(g_post_block + kDofEnable, &off, 4);
+    if (!g_blur_setting.load(std::memory_order_relaxed)) std::memcpy(g_post_block + kBlurOn, &off, 4);
     for (int i = 0; i < g_post_poke.n; ++i) {
         std::memcpy(g_post_block + g_post_poke.off[i], &g_post_poke.value[i], 4);
     }
@@ -2201,7 +2212,7 @@ void live_install(ElfImage* image) {
     if (!install_prologue_hook(image, at(kYebisRecord), kYebisRecordPrologue, sizeof(kYebisRecordPrologue),
                                reinterpret_cast<void*>(&yebis_record_hook))) {
         host_log("graphics: refused, 0x%llx is not the YEBIS record's prologue (or no room for its hook); "
-                 "bloom, vignette and depth of field stay as the area has them",
+                 "bloom, vignette, depth of field and motion blur stay as the area has them",
                  static_cast<unsigned long long>(kYebisRecord));
     } else {
         g_post_block = static_cast<std::uint8_t*>(guest_ptr(image->mem, at(kPostBlock)));
@@ -2499,7 +2510,6 @@ std::uint32_t graphics_look_available() {
 }
 
 void graphics_look_set(const GraphicsLook& look) {
-    const std::uint32_t avail = graphics_look_available();
     GraphicsLook l = look;
     l.set &= kLookAll;
     {
@@ -2508,13 +2518,10 @@ void graphics_look_set(const GraphicsLook& look) {
     }
     g_look_logged.store(l.set == 0);
     g_look_set.store(l.set, std::memory_order_release);
-    // Motion blur on or off whatever its setting says: its shader patches
-    // (host/shader_patch.h) and the blur's velocity switch, where it can show
-    // at all. Depth of field needs nothing here: apply_look writes the
-    // block's enable after the setting's Off has cleared it (kDofOn).
-    const int blur = (l.set & kLookMotionBlur) && (avail & kLookMotionBlur) ? (l.motion_blur ? 1 : 0) : -1;
-    shader_patch_look(blur);
-    g_blur_look.store(blur, std::memory_order_relaxed);
+    // Motion blur and depth of field on or off whatever their settings say:
+    // apply_look writes the block's switches after the settings' Off has
+    // cleared them (kBlurOn, kDofOn). The blur's velocity switch follows here.
+    g_blur_look.store(l.set & kLookMotionBlur ? (l.motion_blur ? 1 : 0) : -1, std::memory_order_relaxed);
     blur_update();
 }
 

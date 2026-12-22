@@ -418,7 +418,7 @@ if(Vulkan_FOUND)
   target_sources(bbhost PRIVATE src/host/gpu.cpp src/host/overlay_layers.cpp src/host/gpu_busy.cpp src/host/gpu_memtrack.cpp src/host/transfer_census.cpp src/host/gpu_mutex.cpp src/host/buffer_shadow.cpp src/host/gxvk_vk.cpp src/host/gxvk_homes_vk.cpp src/host/recorder.cpp src/host/bindless.cpp src/host/render.cpp src/host/vertex_snap.cpp src/host/vertex_cutaway.cpp src/host/pixel_cutaway.cpp src/host/textures.cpp src/host/gpu_untile.cpp src/host/depth_copy.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/upscaler.cpp src/host/upscaler_ffx.cpp src/host/upscale_pass.cpp src/host/ssr_pass.cpp src/host/glitch.cpp src/host/occlusion.cpp src/host/draw_capture.cpp src/host/stream_selftest.cpp
                                 src/host/nativeplus.cpp
                                 src/host/copy_census.cpp src/host/copy_compare.cpp src/host/mw_copies.cpp
-                                src/host/shader_patch.cpp src/host/translation_cache.cpp src/host/dxc.cpp src/host/shader_bundles.cpp)
+                                src/host/translation_cache.cpp src/host/dxc.cpp src/host/shader_bundles.cpp)
   target_link_libraries(bbhost PRIVATE Vulkan::Vulkan gcn replay_common)
   # FSR 4 on Linux through AMD's own Windows DLLs (host/pe_loader.h; experimental, off unless
   # linux_fsr4 is on): x86-64 only, the DLLs' architecture.
@@ -1372,9 +1372,9 @@ if(UNIX)
     target_link_libraries(menu_keys_test PRIVATE SDL3::SDL3)
   endif()
   add_test(NAME menu_keys_test COMMAND menu_keys_test)
-  # The settings' publication and two of its listeners: applied on a change,
-  # never asked for per frame (host/settings_store.h).
-  add_executable(settings_store_test tests/settings_store_test.cpp src/host/shader_patch.cpp)
+  # The settings' publication: its listeners are told of a change once, never
+  # asked per frame (host/settings_store.h).
+  add_executable(settings_store_test tests/settings_store_test.cpp)
   target_include_directories(settings_store_test PRIVATE src)
   target_link_libraries(settings_store_test PRIVATE Threads::Threads)
   add_test(NAME settings_store_test COMMAND settings_store_test)

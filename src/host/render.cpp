@@ -43,7 +43,6 @@
 #include "host/shader_bundles.h"
 #include "host/vertex_clamp.h"
 #include "host/shader_overrides.h"
-#include "host/shader_patch.h"
 #include "host/tess_lds.h"
 #include "host/translation_cache.h"
 #include "host/vertex_plan.h"
@@ -3017,9 +3016,6 @@ struct CachedProgram {
     std::uint64_t hash = 0;
     int fetch_sgpr = -2;  // -2 unknown, -1 none
     std::uint32_t head[16];
-    // A program a setting patches (host/shader_patch.h) is read again when the
-    // settings change what it should be; -1 for every other program.
-    std::int64_t patch_mask = -1;
     // Its edited shaders (host/shader_overrides.h): their salt as of the
     // overrides' generation `hlsl_gen` - made again on the command processor
     // once the generation moves (program_salt), never by stage 4's readers.
@@ -3056,13 +3052,12 @@ CachedProgram* program_at(std::uint64_t va) {
         auto it = g_programs.find(va);
         if (it != g_programs.end()) hit = &it->second;
     }
-    if (hit && std::memcmp(hit->head, p, 64) == 0 && (hit->patch_mask < 0 || hit->patch_mask == shader_patch_mask())) {
+    if (hit && std::memcmp(hit->head, p, 64) == 0) {
         if (!part) m = {va, hit};
         return hit;
     }
     if (run_part_stop(kRunStopProgram)) return nullptr;
     CachedProgram cp;
-    const std::uint32_t mask = shader_patch_mask();
     if (!extract_program(va, cp.words, cp.name)) return nullptr;
     // BBHOST_DUMP_PROGRAM=<name>[,<name>..] or all (a test): those programs' code to build/prog-<name>-<va>.bin.
     if (const char* e = std::getenv("BBHOST_DUMP_PROGRAM"); e && (std::strstr(e, cp.name.c_str()) || std::strcmp(e, "all") == 0)) {
@@ -3074,7 +3069,6 @@ CachedProgram* program_at(std::uint64_t va) {
             std::fclose(f);
         }
     }
-    if (shader_patch_touches(cp.name)) cp.patch_mask = mask;
     cp.hash = fnv1a(cp.words.data(), cp.words.size() * 4);
     std::memcpy(cp.head, p, 64);
     CachedProgram* made = nullptr;
@@ -3095,7 +3089,6 @@ const CachedProgram* program_find(std::uint64_t va) {
     if (it == g_programs.end()) return nullptr;
     const CachedProgram& cp = it->second;
     if (std::memcmp(cp.head, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), 64) != 0) return nullptr;
-    if (cp.patch_mask >= 0 && cp.patch_mask != shader_patch_mask()) return nullptr;
     if (cp.hlsl_gen != override_gen()) return nullptr;  // its edited shaders' salt to make again (program_salt)
     return &cp;
 }
@@ -3224,7 +3217,6 @@ struct ProgramById {
     std::uint32_t id = 0;
     std::uint64_t va = 0;
     CachedProgram* cp = nullptr;
-    std::int64_t patch_mask = -1;  // the program's, when a setting patches it: a change re-reads it
 };
 struct FetchById {
     std::uint32_t id = 0;
@@ -3254,8 +3246,7 @@ CachedProgram* program_for(std::uint32_t id, std::uint64_t va) {
             static thread_local PoolById by_id[kById];
             const std::uint64_t gen = cache_rw::gen(cache_rw::kPrograms);
             PoolById* const e = id && g_program_ids == 1 ? &by_id[id & (kById - 1)] : nullptr;
-            if (e && e->id == id && e->va == va && e->gen == gen && e->cp &&
-                (e->cp->patch_mask < 0 || e->cp->patch_mask == shader_patch_mask()) && e->cp->hlsl_gen == override_gen())
+            if (e && e->id == id && e->va == va && e->gen == gen && e->cp && e->cp->hlsl_gen == override_gen())
                 return const_cast<CachedProgram*>(e->cp);
             const CachedProgram* const found = program_find(va);
             if (!found) run_part_stop(kRunStopProgram);
@@ -3272,14 +3263,14 @@ CachedProgram* program_for_impl(std::uint32_t id, std::uint64_t va) {
     ProgramById& e = g_program_by_id[id & (kById - 1)];
     CachedProgram* cp = nullptr;
     const bool part = run_part();  // BBHOST_RUN_COMMIT: a run part's draw writes no entry and no count
-    if (e.id == id && e.va == va && (e.patch_mask < 0 || e.patch_mask == shader_patch_mask())) {
+    if (e.id == id && e.va == va) {
         if (!part) ++g_by_id_hits;
         cp = e.cp;
     } else {
         if (part) return program_at(va);
         ++g_by_id_misses;
         cp = program_at(va);
-        if (cp) e = {id, va, cp, cp->patch_mask};
+        if (cp) e = {id, va, cp};
         return cp;
     }
     if (g_program_ids == 2 && program_at(va) != cp) {
@@ -11161,7 +11152,6 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
     std::size_t shdr = 0;
     while (shdr + 0x60 <= c.size() && shdr < 0x100 && std::memcmp(c.data() + shdr, "Shdr", 4) != 0) ++shdr;
     if (shdr + 0x60 > c.size() || shdr >= 0x100 || !gcn::shader_code(c, code) || code.type != 2) return give_up("not a pixel-shader container");
-    shader_patch_apply(job.name, code.words);  // the same program the draw will read (host/shader_patch.h)
     std::uint32_t regs[16];
     std::memcpy(regs, c.data() + shdr + 16, sizeof(regs));
     // The Gnm structure at Shdr + 0x10: usage entries at +0x3c, then the input
@@ -12432,19 +12422,18 @@ void write(Writer& out, const PipelineRecipe& rc) {
 }
 // A program a list names (tools/pipeline_list.py: name, word count, hash):
 // its words from the game's own files - its bundles, or the eboot for the
-// eboot's own - patched as the game's draws read them; they must hash the same.
+// eboot's own; they must hash the same.
 bool program_from_game(const std::string& name, std::uint32_t count, std::uint64_t hash, std::vector<std::uint32_t>& out) {
     const std::shared_ptr<const std::vector<std::uint8_t>> c = shader_program_container(name);
     gcn::ShaderCode code;
     if (!c || !gcn::shader_code(*c, code)) return false;
-    shader_patch_apply(name, code.words);
     if (code.words.size() != count || fnv1a(code.words.data(), code.words.size() * 4) != hash) return false;
     out = std::move(code.words);
     return true;
 }
 // A geometry shader's copy shader a list names (by its container's name, as
 // its footer names it): the program after the container's first footer, as
-// long as its own footer says, patched as the GS's would be.
+// long as its own footer says.
 bool copy_program_from_game(const std::string& name, std::uint32_t count, std::uint64_t hash, std::vector<std::uint32_t>& out) {
     const std::shared_ptr<const std::vector<std::uint8_t>> c = shader_program_container(name);
     gcn::ShaderCode code;
@@ -12508,8 +12497,7 @@ bool read(Reader& in, PipelineRecipe& rc) {
     s.gx_raster = (f & 64) ? &rc.raster : nullptr;
     // A list (tools/pipeline_list.py) gives a program by its name, word count
     // and hash instead of its words: the words come from the game's own files
-    // (its bundles, or the eboot for the eboot's own), patched as the game's
-    // draws read them, and must hash the same.
+    // (its bundles, or the eboot for the eboot's own), and must hash the same.
     const bool vs_ref = f & 256, ps_ref = f & 512;
     std::uint32_t vs_count = 0, ps_count = 0;
     std::uint64_t vs_hash = 0, ps_hash = 0;
@@ -24079,8 +24067,8 @@ std::string content_parts_diff(const ContentParts& a, const ContentParts& b) {
     return d;
 }
 // A stage's Gnm structure in a bundle container (the dwords after its Shdr
-// header) and its code as a program read from memory has it (shader patches
-// applied); false when the bundles do not hold it.
+// header) and its code as a program read from memory has it; false when the
+// bundles do not hold it.
 bool recipe_container(const std::string& name, std::vector<std::uint8_t>& gnm, std::vector<std::uint32_t>& code, std::string* why = nullptr) {
     const auto no = [&](const char* w) {
         if (why) *why = name + ": " + w;
@@ -24095,7 +24083,6 @@ bool recipe_container(const std::string& name, std::vector<std::uint8_t>& gnm, s
     if (!gcn::shader_code(*c, sc)) return no("its container's code not found");
     gnm.assign(c->begin() + static_cast<std::ptrdiff_t>(shdr + 16), c->begin() + static_cast<std::ptrdiff_t>(std::min(c->size(), sc.offset)));
     code = std::move(sc.words);
-    shader_patch_apply(name, code);
     // The register block's fixed part (every read past it is bounded: gnm32, gnm8): the depth passes' domain shaders
     // have 14 or 15 dwords (87 of the flver bundle's), which an earlier 16-dword floor turned away - every tessellated
     // material's depth pass.

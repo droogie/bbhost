@@ -1,9 +1,7 @@
 // The settings object's publication (host/settings_store.h): a change is a
 // new snapshot, never edited after, told once to every listener; readers take
-// the newest without a lock. And a consumer built on it, the shader patches'
-// mask (host/shader_patch.cpp), follows a change at once without asking.
+// the newest without a lock.
 #include "host/settings_store.h"
-#include "host/shader_patch.h"
 
 #include <atomic>
 #include <cstdio>
@@ -46,11 +44,6 @@ void listener_count(const HostSettings& h) {
 }
 }  // namespace
 
-// What the shader patches link against (host/settings.h), served by this store.
-void host_settings_listen(HostSettingsListener fn) { store().listen(fn); }
-// Motion vectors as the settings have them (host/options.cpp): not rebuilt.
-int host_opt_motion_rebuilt_bits() { return 0; }
-
 int main() {
     // The first snapshot: the defaults, numbered 1.
     CHECK(store().now().serial == 1);
@@ -73,33 +66,6 @@ int main() {
     // A snapshot already handed out is never edited: the reference still
     // reads the settings as they were.
     CHECK(before.serial == 1 && before.mouse_sens == 5 && before.fov_scale == 1.0f);
-
-    // The shader patches' mask: listening from the first ask, and following
-    // a change made after that at once - nothing polls for it.
-    // (Motion blur is two patches - YEBIS's blur and the camera blur's build
-    // of it: bits 0 and 1. Depth of field is none: its setting clears YEBIS's
-    // own enable each view, engine/graphics_patch.cpp.)
-    CHECK(shader_patch_mask() == 0);
-    HostSettings blur_off = store().now();
-    blur_off.motion_blur = false;
-    store().publish(blur_off);
-    CHECK(shader_patch_mask() == 3);
-    blur_off.depth_of_field = false;
-    store().publish(blur_off);
-    CHECK(shader_patch_mask() == 3);
-    store().publish(HostSettings{});
-    CHECK(shader_patch_mask() == 0);
-    // A plugin's look over them (post_look): motion blur shown or left out
-    // whatever the setting says, and back to it after.
-    shader_patch_look(0);
-    CHECK(shader_patch_mask() == 3);
-    store().publish(blur_off);
-    shader_patch_look(1);
-    CHECK(shader_patch_mask() == 0);
-    shader_patch_look(-1);
-    CHECK(shader_patch_mask() == 3);
-    store().publish(HostSettings{});
-    CHECK(shader_patch_mask() == 0);
 
     // A full table refuses the next listener rather than dropping one.
     int added = 0;

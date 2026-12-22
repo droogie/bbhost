@@ -1455,7 +1455,7 @@ def do_list(args):
     size = Path(args.out).stat().st_size
     fetch_bytes = sum(len(rc.fetch or b"") + len(rc.ls_fetch or b"") + sum(len(e["fetch"] or b"") for e in rc.lsps) for rc in out if not rc.compute)
     computes = sum(1 for rc in out if rc.compute)
-    print("%s: %d of %d pipelines, %d of them compute (%.1f KiB; programs named, %d as the game's files have them, %d as bbhost patches them; "
+    print("%s: %d of %d pipelines, %d of them compute (%.1f KiB; programs named, %d as the game's files have them, %d as an older bbhost patched them; "
           "%.1f KiB of fetch shaders' words); order %s%s" % (args.out, len(out), len(recipes), computes, size / 1024.0, plain, patched,
                                                            fetch_bytes / 1024.0, args.order,
                                                            " (%d not found in the logs, last)" % unknown if unknown else ""))

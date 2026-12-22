@@ -94,8 +94,8 @@ struct HostSettings {
     float stick_inner[2] = {0.0f, 0.0f};
     float stick_outer[2] = {1.0f, 1.0f};
 
-    // Graphics (the CSGraphicsConfig-shaped part; engine/graphics_patch.cpp,
-    // host/shader_patch.cpp apply them)
+    // Graphics (the CSGraphicsConfig-shaped part; engine/graphics_patch.cpp
+    // applies them)
     bool ssao = true;
     bool motion_blur = true;
     bool anti_alias = true;

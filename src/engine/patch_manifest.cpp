@@ -261,9 +261,9 @@ Manifest performance_mode_manifest() {
     // Motion blur's flag also draws the velocity map, which an upscaler's or
     // frame generation's motion takes the player's and the enemies' own
     // movement from (host/upscale_pass.cpp): with either the flag stays and
-    // the blur is taken off the Motion blur setting's way (its shader patched
-    // away, the dilation skipped - host/shader_patch.cpp,
-    // engine/graphics_patch.cpp, which also follows a later change of either).
+    // the blur is taken off the Motion blur setting's way (YEBIS's own switch
+    // cleared, the dilation skipped - engine/graphics_patch.cpp, which also
+    // follows a later change of either).
     if (!host_opt_motion_wanted()) m.sites.push_back(Site{"motion-blur", 0x026c2549, one, zero, true, {}});
     m.sites.push_back(Site{"dof", 0x025d7bbc, {0x0f, 0x84, 0xde, 0x00, 0x00, 0x00}, {0xe9, 0xdf, 0x00, 0x00, 0x00, 0x90}, true, {}});
     m.sites.push_back(Site{"bloom", 0x025d72f0, {0x8b, 0xb3, 0xd8, 0x00, 0x00, 0x00}, {0x31, 0xf6, 0x0f, 0x1f, 0x40, 0x00}, true, {}});

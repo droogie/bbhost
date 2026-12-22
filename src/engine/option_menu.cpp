@@ -256,7 +256,7 @@ constexpr std::uint32_t kCtlMouseMenu = 116002, kCtlDrawCursor = 116003;
 constexpr std::uint32_t kKeysPageRow = 119000, kKeysFirstRow = 119001;
 // The graphics section's own block. All apply live - the resolution too,
 // with the host's keep-or-revert box (host/options.h)
-// (engine/graphics_patch.cpp, host/shader_patch.h). Motion blur, depth of
+// (engine/graphics_patch.cpp). Motion blur, depth of
 // field and chromatic aberration keep their 117000 ids in PC Effects, whose
 // own block is 120000.
 constexpr std::uint32_t kGfxSsao = 117000, kGfxAntiAlias = 117001, kGfxDof = 117002;
@@ -595,9 +595,9 @@ std::uint64_t g_gfx_vtable = 0;
 std::uint64_t g_gfx_base_depth = 0;  // its popup stack with nothing open on it
 
 
-// PC Effects: motion blur (a shader patch, host/shader_patch.h), depth of
-// field (YEBIS's own switch, engine/graphics_patch.cpp), chromatic aberration
-// and vignette, and two sliders -
+// PC Effects: motion blur and depth of field (YEBIS's own switches,
+// engine/graphics_patch.cpp), chromatic aberration and vignette, and two
+// sliders -
 // bloom (10 the area's own glare, 0 none) and saturation (5 the area's own,
 // 0 black and white).
 Toggle g_effects[] = {

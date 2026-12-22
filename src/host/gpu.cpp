@@ -34,7 +34,6 @@
 #include "host/ring_budget.h"
 #include "host/shadow_copy_order.h"
 #include "host/staged_rings.h"
-#include "host/shader_patch.h"
 #include "host/shaders/gpu_stall.spv.h"
 #include "host/shader_bundles.h"
 #include "host/shader_cache_files.h"
@@ -6657,7 +6656,6 @@ bool extract_program(std::uint64_t code_va, std::vector<std::uint32_t>& words, s
                 char buf[32];
                 std::snprintf(buf, sizeof(buf), "%08x", h0);
                 name = buf;
-                shader_patch_apply(name, words);  // host/shader_patch.h
                 return true;
             }
             break;
