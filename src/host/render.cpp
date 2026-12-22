@@ -27907,8 +27907,9 @@ void draw_repeat_census(const GpuDraw& d, const GpuDrawInputs& in, const DrawSta
 static bool draw_impl(const GpuDraw& d) {
     g_draw_dummies = 0;  // the draw record takes the count of this draw's
     t_draw_pipeline = nullptr;
-    if (list_draw()) bump(g.draw_calls);  // (a pool thread's: into its commit's sink, not a locked add on the command processor's line)
-    else g.draw_calls.fetch_add(1, std::memory_order_relaxed);
+    // (A pool thread's draw is counted where the command processor splices its commit: one the pool refuses, or whose
+    // splice falls back, is drawn in order and counted there - counted here too, it was counted twice.)
+    if (!list_draw()) g.draw_calls.fetch_add(1, std::memory_order_relaxed);
     // BBHOST_PASS_BREAK=<n>: end the render pass before every n-th draw, the
     // way a tessellated draw's compute pass has to. A check on whether that
     // churn is what washes a frame out.
@@ -34318,6 +34319,7 @@ bool host_gpu_splice(std::uint64_t id) {
     }
     run_forget_recorded_locked();  // its packet bound what the next draw finds bound
     g_sp_spliced.fetch_add(1, std::memory_order_relaxed);
+    g.draw_calls.fetch_add(1, std::memory_order_relaxed);  // the pool's draw, drawn (draw_impl leaves list draws to this)
     if (weight) {
         g_sp_ns.fetch_add(weight * static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                           std::memory_order_relaxed);
@@ -35474,6 +35476,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     sg.word.store(sg_word(sg.gen, kSgSpliced), std::memory_order_release);
     g_sg_spliced.fetch_add(1, std::memory_order_relaxed);
     g_sg_spliced_draws.fetch_add(sg.count, std::memory_order_relaxed);
+    g.draw_calls.fetch_add(sg.count, std::memory_order_relaxed);  // its members, drawn (draw_impl leaves list draws to this)
     if (timed) {
         g_sg_splice_ns.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                                  std::memory_order_relaxed);
