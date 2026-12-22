@@ -1321,22 +1321,27 @@ void tick() {
         // Each test step once, as the world's time passes its second.
         const auto passes = [&](double at) { return fought < at && g_fight_time >= at; };
         if (g_test_kill) {
-            const auto find_boss = [](std::size_t* among) -> BbChr {
-                const std::vector<BbChr> chrs = g.characters();
-                if (among) *among = chrs.size();
-                for (const BbChr& c : chrs) {
+            if (!g_skip_intro && passes(10.0)) {
+                // Wake it the way a player does: walk up to it. The nearest of
+                // the characters with its name, and only one in the arena: The
+                // One Reborn's parts wait 1,500 m under theirs until the fight
+                // calls them, and next to one of those the player falls.
+                float at[3] = {};
+                g.api->player_position(at, nullptr);
+                BbChr boss{};
+                float nearest = 150.0f;
+                for (const BbChr& c : g.characters()) {
                     const auto* npc =
                         c.npc_param > 0 ? g.param<bb::params::NpcParam>(static_cast<std::uint32_t>(c.npc_param)) : nullptr;
-                    if (npc && npc->nameId == g_run[g_round]->name_id && c.hp > 0) return c;
+                    if (!npc || npc->nameId != g_run[g_round]->name_id || c.hp <= 0) continue;
+                    const float d = std::hypot(c.pos[0] - at[0], c.pos[1] - at[1], c.pos[2] - at[2]);
+                    if (d < nearest) nearest = d, boss = c;
                 }
-                return BbChr{};
-            };
-            if (!g_skip_intro && passes(10.0)) {
-                // Wake it the way a player does: walk up to it.
-                const BbChr boss = find_boss(nullptr);
                 if (boss.ins) {
                     const float near[3] = {boss.pos[0] + 4.0f, boss.pos[1] + 0.5f, boss.pos[2]};
                     g.api->player_warp(0, near, 0.0f);
+                } else {
+                    g.log("boss_rush: test: nobody with %s's name within 150 m: stays at the fog wall", g_run[g_round]->name);
                 }
             }
             if (passes(static_cast<double>(g_test_kill))) {
