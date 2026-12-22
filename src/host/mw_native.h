@@ -34,12 +34,12 @@ enum : std::uint8_t { kYebis = 1, kScaleform = 2 };
 
 // BBHOST_SF_KNOWN_VERTEX: Scaleform's vertex records as memory whose bytes are known - written into its mesh cache on
 // the CPU before the draw's call, the memory used again only after the draw's fence - each copied as its draw
-// records, the bytes it reads (1), as YEBIS's geometry is; 0 (the default): bound as before S7.4, through the buffer
+// records, the bytes it reads (1, the default), as YEBIS's geometry is; 0: bound as before, through the buffer
 // shadow's mirror of the mesh cache and its write watch; 2 (compare): as before, each copy 1 would make checked at
 // the draw against the bytes the old way binds and against the draw's indices read again (render.cpp
 // mw_known_compare_locked).
 inline int sf_known_vertex() {
-    static const int mode = env_mode("BBHOST_SF_KNOWN_VERTEX", 0);
+    static const int mode = env_mode("BBHOST_SF_KNOWN_VERTEX", 1);
     return mode;
 }
 

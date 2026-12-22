@@ -1,6 +1,7 @@
 // Stage 7's switches (host/mw_native.h): a mode is 0, 1 or 2 as set and the
 // switch's default otherwise - unset, empty, out of range or not one digit.
-// BBHOST_SF_KNOWN_VERTEX defaults to 0.
+// BBHOST_SF_KNOWN_VERTEX defaults to 1 (Scaleform's vertex records copied as
+// known memory).
 #include "host/mw_native.h"
 
 #include <cstdio>
@@ -37,7 +38,7 @@ int main() {
     check(mw_native::env_mode("BBHOST_MW_NATIVE_TEST_B", 1) == 1, "env: unset keeps the default");
     // The process's own switch, as the run reads it: unset here.
     unsetenv("BBHOST_SF_KNOWN_VERTEX");
-    check(mw_native::sf_known_vertex() == 0, "BBHOST_SF_KNOWN_VERTEX defaults to 0");
+    check(mw_native::sf_known_vertex() == 1, "BBHOST_SF_KNOWN_VERTEX defaults to 1");
     if (g_failed) return 1;
     std::printf("mw_native_test: ok\n");
     return 0;

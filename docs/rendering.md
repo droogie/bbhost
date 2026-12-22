@@ -694,9 +694,13 @@ path at all:
   their views' ids), samplers and uniform block its layout names, its
   targets by their resources' generations - and the uniform block, copied
   at the call beside the draw's token, is placed where the draw reads it
-  when the draw is drawn. Its vertex buffers bind through the mirror of
-  Scaleform's mesh cache (`BBHOST_SF_KNOWN_VERTEX=1`: copied by their
-  bytes). A draw the records cannot express is drawn from the inputs built
+  when the draw is drawn. Its vertex records are copied as the draw records,
+  the bytes it reads: Scaleform writes a mesh into its mesh cache on the CPU
+  before the draw's call and uses that memory again only after the draw's
+  fence, so the bytes at the call are the draw's, with no mirror of the mesh
+  cache and no write watch over it (`BBHOST_SF_KNOWN_VERTEX=0`: through the
+  mirror, as before; `=2`: that, with each copy checked). A draw the records
+  cannot express is drawn from the inputs built
   at its call, as the utility draws through the Gnm wrapper (the gamma pass,
   the present draw) are, counted by reason on the `gx-scaleform: by
   identity` line. `BBHOST_SF_CENSUS=1` counts what Scaleform's draws carry
