@@ -2242,6 +2242,13 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
                 VK_ACCESS_SHADER_READ_BIT);
         g_motion.initialised = true;
     }
+    if (!g_depth_r32.initialised) {
+        // In its layout from the start: TAA's pass binds it on every frame and writes it only for frame generation and
+        // the motion tests (record_taa). Whoever writes it writes every texel.
+        barrier(cb, g_depth_r32.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        g_depth_r32.initialised = true;
+    }
     // The camera's motion, from this frame's view block and the last's; with no
     // block this frame, none (and no history: the motion would be wrong).
     // BBHOST_UPSCALE_MOTION=0: none (a test); =neg: the upscaler told the
