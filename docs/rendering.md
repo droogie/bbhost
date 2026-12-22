@@ -733,7 +733,13 @@ path at all:
   before the draw's call and uses that memory again only after the draw's
   fence, so the bytes at the call are the draw's, with no mirror of the mesh
   cache and no write watch over it (`BBHOST_SF_KNOWN_VERTEX=0`: through the
-  mirror, as before; `=2`: that, with each copy checked). A draw the records
+  mirror, as before; `=2`: that, with each copy checked). The bytes go into
+  the buffer YEBIS's go into, once by their contents. On an RTX 4070 at
+  1080p, uncapped, the menus ran level with the mirror path (221.6 against
+  222.3 fps, each side's runs inside the other's range) with the command
+  processor's two threads 4 to 5 points of a core less busy; copying the
+  bytes at each draw instead (`BBHOST_MW_COPIES=0`) cost those threads 4 to
+  5.5 points more, for frame rates within 1% either way. A draw the records
   cannot express is drawn from the inputs built
   at its call, as the utility draws through the Gnm wrapper (the gamma pass,
   the present draw) are, counted by reason on the `gx-scaleform: by
