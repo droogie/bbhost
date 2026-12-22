@@ -2633,6 +2633,7 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
         if (grow || carry) destroy_rt_image(grown_from);
         return nullptr;
     }
+    vk_name_image(r.image, depth ? "depth target" : "target", base, ici);
     // A depth target in layouts of its own (rt_set_layout_locked) on a driver that wants them.
     r.managed_layout = depth && g.depth_layouts;
     r.layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -15401,6 +15402,7 @@ bool rt_remake_locked(RtImage& r, bool existing_room, bool own = false) {
     ici.usage = r.usage;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(g.device, &ici, nullptr, &n.image) != VK_SUCCESS) return false;
+    vk_name_image(n.image, "moved target", r.base, ici);
     bool placed = false;
     if (own) {
         VkMemoryRequirements req{};
@@ -17133,6 +17135,7 @@ RtImage* make_copy_snapshot_locked(std::uint64_t src_base, std::uint64_t dst_bas
     r.create_flags = ici.flags;
     r.usage = ici.usage;
     if (vkCreateImage(g.device, &ici, nullptr, &r.image) != VK_SUCCESS) return nullptr;
+    vk_name_image(r.image, from_depth ? "depth snapshot" : "snapshot", r.base, ici);
     if (!rt_image_memory(r.image, r.memory)) {
         vkDestroyImage(g.device, r.image, nullptr);
         if (r.memory.memory) defer_destroy_image(VK_NULL_HANDLE, r.memory);
@@ -27033,6 +27036,7 @@ bool np_image_make(NpImage& s, VkFormat format, std::uint32_t w, std::uint32_t h
     ici.usage = usage;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(g.device, &ici, nullptr, &s.image) != VK_SUCCESS) return false;
+    vk_name_image(s.image, "Native+ scene", 0, ici);
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(g.device, s.image, &req);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};

@@ -3405,6 +3405,9 @@ extern std::atomic<std::uint64_t> g_validation_messages;  // gpu.cpp: what BBHOS
 // ValidationScope lives. Both cost a branch with the layer off.
 bool validation_on();
 void vk_debug_name(VkObjectType type, std::uint64_t handle, const char* name);
+// The layer's messages name an image by its handle alone: with it on, what the image is, its guest address (0: none),
+// size and format.
+void vk_name_image(VkImage image, const char* what, std::uint64_t base, const VkImageCreateInfo& ici);
 extern thread_local constinit const char* t_validation_scope;
 struct ValidationScope {
     const char* prev;

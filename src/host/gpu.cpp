@@ -1431,6 +1431,13 @@ void vk_debug_name(VkObjectType type, std::uint64_t handle, const char* name) {
     ni.pObjectName = name;
     g_set_object_name(g.device, &ni);
 }
+void vk_name_image(VkImage image, const char* what, std::uint64_t base, const VkImageCreateInfo& ici) {
+    if (!g_validate) return;
+    char b[160];
+    std::snprintf(b, sizeof(b), "%s 0x%llx %ux%u x%u m%u l%u format %d", what, static_cast<unsigned long long>(base), ici.extent.width,
+                  ici.extent.height, ici.extent.depth, ici.mipLevels, ici.arrayLayers, static_cast<int>(ici.format));
+    vk_debug_name(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<std::uint64_t>(image), b);
+}
 
 // The census's lines in the exit report, the most frequent id first: its
 // count, when it came, the first message without the spec's quotation, and
@@ -2980,6 +2987,7 @@ bool create_dummy_resources() {
                 (g_test_dummies ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u);
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(g.device, &ici, nullptr, &g.dummy_image) != VK_SUCCESS) return false;
+    vk_name_image(g.dummy_image, "dummy", 0, ici);
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(g.device, g.dummy_image, &req);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -2996,6 +3004,7 @@ bool create_dummy_resources() {
     vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     if (vkCreateImageView(g.device, &vci, nullptr, &g.dummy_view) != VK_SUCCESS) return false;
     if (vkCreateImage(g.device, &ici, nullptr, &g.dummy_zero_image) != VK_SUCCESS) return false;
+    vk_name_image(g.dummy_zero_image, "zero dummy", 0, ici);
     vkGetImageMemoryRequirements(g.device, g.dummy_zero_image, &req);
     mai.allocationSize = req.size;
     if (vkAllocateMemory(g.device, &mai, nullptr, &g.dummy_zero_mem) != VK_SUCCESS) return false;

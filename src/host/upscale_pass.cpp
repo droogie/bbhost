@@ -425,6 +425,7 @@ bool make(OwnImage& o, VkFormat format, VkImageUsageFlags usage, std::uint32_t w
     ici.usage = usage;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(g.device, &ici, nullptr, &o.image) != VK_SUCCESS) return false;
+    vk_name_image(o.image, "upscaler", 0, ici);
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(g.device, o.image, &req);
     if (!image_memory_alloc(req, o.memory, true)) {
