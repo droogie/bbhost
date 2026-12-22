@@ -18,6 +18,7 @@
 #include "core/portable.h"
 #include "engine/gx_resources.h"
 #include "engine/gx_written.h"
+#include "host/tex_formats.h"
 #include "engine/texture_mods.h"
 #include "engine/texture_origin.h"
 #include "host/fill_pending.h"
@@ -50,6 +51,8 @@
 namespace gpu {
 
 namespace {
+using tex_formats::srgb_sibling;  // (host/tex_formats.h)
+using tex_formats::unorm_sibling;
 
 struct FormatInfo {
     VkFormat format = VK_FORMAT_UNDEFINED;
@@ -1631,7 +1634,6 @@ bool defer_detile_locked(Surface& sf, const std::uint8_t* src, bool compare) {
 // two flips). Such a texture is seeded by a copy of the target's image on
 // the GPU instead, and counts as GPU-written from then on (its memory is not
 // what it holds). BBHOST_SEED_FROM_TARGET=0: uploaded from memory as before.
-VkFormat unorm_sibling(VkFormat f);
 void surface_written(Surface& sf);
 std::atomic<std::uint64_t> g_seeded_from_target{0};
 bool seed_from_target_locked(Surface& sf, bool first) {
@@ -2216,23 +2218,6 @@ void check_stale_upload(const Surface& sf) {
 }
 
 
-VkFormat unorm_sibling(VkFormat f) {
-    switch (f) {
-    case VK_FORMAT_R8_SRGB: return VK_FORMAT_R8_UNORM;
-    case VK_FORMAT_R8G8_SRGB: return VK_FORMAT_R8G8_UNORM;
-    case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
-    case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
-    // The compressed formats too: a GX texture is created UNORM (typeless)
-    // and viewed sRGB, and a surface created at the resource's creation
-    // must be the one the sRGB view then finds.
-    case VK_FORMAT_BC1_RGB_SRGB_BLOCK: return VK_FORMAT_BC1_RGB_UNORM_BLOCK;
-    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
-    case VK_FORMAT_BC2_SRGB_BLOCK: return VK_FORMAT_BC2_UNORM_BLOCK;
-    case VK_FORMAT_BC3_SRGB_BLOCK: return VK_FORMAT_BC3_UNORM_BLOCK;
-    case VK_FORMAT_BC7_SRGB_BLOCK: return VK_FORMAT_BC7_UNORM_BLOCK;
-    default: return f;
-    }
-}
 // Whether an image of this (UNORM) format may be viewed as sRGB later, so it
 // is created mutable whichever view asks first.
 bool has_srgb_sibling(VkFormat f) {
@@ -2261,17 +2246,6 @@ VkFormat repl_vk_format(std::uint32_t dxgi) {
     case 28: case 29: return VK_FORMAT_R8G8B8A8_UNORM;
     case 87: case 91: return VK_FORMAT_B8G8R8A8_UNORM;
     default: return VK_FORMAT_UNDEFINED;
-    }
-}
-VkFormat srgb_sibling(VkFormat f) {
-    switch (f) {
-    case VK_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_SRGB;
-    case VK_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_SRGB;
-    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
-    case VK_FORMAT_BC2_UNORM_BLOCK: return VK_FORMAT_BC2_SRGB_BLOCK;
-    case VK_FORMAT_BC3_UNORM_BLOCK: return VK_FORMAT_BC3_SRGB_BLOCK;
-    case VK_FORMAT_BC7_UNORM_BLOCK: return VK_FORMAT_BC7_SRGB_BLOCK;
-    default: return f;
     }
 }
 std::atomic<std::uint64_t> g_repl_made{0}, g_repl_refused{0}, g_repl_dropped{0};
@@ -3753,7 +3727,7 @@ void make_replacement(Surface& sf, std::shared_ptr<const texture_mods::Source> s
     sf.repl_game_bytes = sf.total_dst;  // the game's image: its levels after the quality drop
     const VkFormat f = repl_vk_format(i.dxgi);
     sf.format = f;
-    sf.tsharp_format = tsharp_fmt != unorm_sibling(tsharp_fmt) ? srgb_sibling(f) : f;  // sRGB where the T# is
+    sf.tsharp_format = tex_formats::repl_view_format(tsharp_fmt, f);  // sRGB where the making T# is (each bind views its own)
     sf.width = i.width;
     sf.height = i.height;
     sf.depth = 1;
@@ -4301,8 +4275,8 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
         g_ahead_used.fetch_add(1, std::memory_order_relaxed);
         if (sf.prep && !prep_done(*sf.prep)) g_ahead_bind_before_prep.fetch_add(1, std::memory_order_relaxed);
     }
-    // A replacement's views: its own format, sRGB as the T# asks (Surface::tsharp_format).
-    const VkFormat vfmt = sf.repl && !storage ? sf.tsharp_format : view_fmt;
+    // A replacement's views: its own format, sRGB as this bind's T# asks (one texture viewed both ways gets both views).
+    const VkFormat vfmt = sf.repl && !storage ? tex_formats::repl_view_format(fi.format, sf.format) : view_fmt;
     // Array views start at BASE_ARRAY; the surface holds every slice.
     const std::uint32_t view_first = (type == 12 || type == 13) ? std::min(base_array, sf.layers - 1) : 0;
     const std::uint32_t view_layers = flat_2d ? 1u : type == 10 ? 1u : (type == 12 || type == 13) ? std::max(1u, std::min(sf.layers - view_first, last_array >= base_array ? last_array - base_array + 1 : 1u)) : sf.layers;

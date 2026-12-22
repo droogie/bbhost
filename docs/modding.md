@@ -88,9 +88,10 @@ What a replacement may be:
 - **Kind:** a 2D texture for a 2D texture, a cube for a cube, an array for an
   array.
 - **Colour:** whether the texture is sRGB or linear follows the game's
-  texture, whatever the file says, and so do the channels: a normal map keeps
-  its X and Y where the game's had them (red and green for the game's BC5
-  normal maps), whether you save it as BC5 or BC7.
+  texture, whatever the file says (each time the game uses it, if it uses it
+  both ways), and so do the channels: a normal map keeps its X and Y where the
+  game's had them (red and green for the game's BC5 normal maps), whether you
+  save it as BC5 or BC7.
 
 Textures the game draws into or copies over (render targets, the screen's
 own textures) are never replaced; the log names any file that was not used

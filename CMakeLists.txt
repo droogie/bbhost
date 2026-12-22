@@ -1317,6 +1317,13 @@ if(UNIX)
   add_executable(gx_written_test tests/gx_written_test.cpp)
   target_include_directories(gx_written_test PRIVATE src)
   add_test(NAME gx_written_test COMMAND gx_written_test)
+  # The sRGB twins of the texture formats; a replacement's view sRGB as each bind's T# asks.
+  if(TARGET Vulkan::Headers)
+    add_executable(tex_formats_test tests/tex_formats_test.cpp)
+    target_include_directories(tex_formats_test PRIVATE src)
+    target_link_libraries(tex_formats_test PRIVATE Vulkan::Headers)
+    add_test(NAME tex_formats_test COMMAND tex_formats_test)
+  endif()
   # The buffer shadow's choices for pages an integrated GPU reads in place.
   add_executable(shadow_place_test tests/shadow_place_test.cpp)
   target_include_directories(shadow_place_test PRIVATE src)
