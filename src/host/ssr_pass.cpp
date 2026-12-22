@@ -180,6 +180,7 @@ bool make(Pyramid& p, VkFormat format, std::uint32_t w, std::uint32_t h, std::ui
     ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(g.device, &ici, nullptr, &p.image) != VK_SUCCESS) return false;
+    vk_name_image(p.image, "reflections", 0, ici);
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(g.device, p.image, &req);
     if (!image_memory_alloc(req, p.memory, true)) {
