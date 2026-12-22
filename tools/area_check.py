@@ -448,7 +448,22 @@ def toml_str(s):
     return '"%s"' % s
 
 
-def run_toml(app0, eboot, data, p2p_port, width, height, old_hunters=False, plugins=()):
+# The sections the run's config writes itself: a plugin's settings (--plugin-set) never go in one.
+RUN_TOML_SECTIONS = ("paths", "online", "video", "startup", "plugins", "patches")
+
+
+def plugin_setting(text):
+    """--plugin-set's NAME.KEY=VALUE as (name, key, value as the config holds it): true, false and numbers bare,
+    anything else a quoted string."""
+    m = re.fullmatch(r"([a-z0-9_]+)\.([a-z0-9_]+)=(.*)", text, re.S)
+    if not m or m.group(1) in RUN_TOML_SECTIONS:
+        raise ValueError("--plugin-set takes PLUGIN.KEY=VALUE (letters, digits, _; not a section of the run's own): %r" % text)
+    value = m.group(3)
+    bare = value in ("true", "false") or re.fullmatch(r"-?[0-9]+(\.[0-9]+)?", value)
+    return m.group(1), m.group(2), value if bare else toml_str(value)
+
+
+def run_toml(app0, eboot, data, p2p_port, width, height, old_hunters=False, plugins=(), plugin_settings=()):
     lines = [
         "# tools/area_check.py: this run's own configuration - offline, on a copy of the seed.",
         "[paths]", "app0 = %s" % toml_str(app0), "data = %s" % toml_str(data), "eboot = %s" % toml_str(eboot), "",
@@ -464,6 +479,11 @@ def run_toml(app0, eboot, data, p2p_port, width, height, old_hunters=False, plug
     lines.append("")
     if old_hunters:
         lines += ["# The Old Hunters' places are on the list.", "[patches]", "old-hunters = true", ""]
+    sections = {}
+    for name, key, value in plugin_settings:
+        sections.setdefault(name, []).append("%s = %s" % (key, value))
+    for name, keys in sections.items():
+        lines += ["# The run's own (--plugin-set).", "[%s]" % name] + keys + [""]
     return "\n".join(lines)
 
 
@@ -1966,7 +1986,8 @@ def prepare_pass(pass_dir, kind, areas, opts, paths):
     (pass_dir / "data" / "plugins").mkdir(exist_ok=True)
     shutil.copy2(opts["probe"], pass_dir / "data" / "plugins" / "mapval.so")
     toml = run_toml(paths["app0"], paths["eboot"], pass_dir / "data", opts["p2p_port"], opts["width"], opts["height"],
-                    old_hunters=any(a.dlc for a in areas), plugins=opts.get("plugins", ()))
+                    old_hunters=any(a.dlc for a in areas), plugins=opts.get("plugins", ()),
+                    plugin_settings=opts.get("plugin_settings", ()))
     (pass_dir / "cfg" / "bbhost.toml").write_text(toml)
     if opts.get("options_file"):
         shutil.copy2(opts["options_file"], pass_dir / "cfg" / "bbhost-options.toml")
@@ -2267,6 +2288,7 @@ def resolve_options(args):
         if not re.fullmatch(r"[a-z0-9_]+", name):
             raise ValueError("--plugin takes a plugin's name (letters, digits, _): %r" % name)
     opts["plugins"] = list(args.plugin)
+    opts["plugin_settings"] = [plugin_setting(t) for t in args.plugin_set]
     if args.display:
         if not re.fullmatch(r":[0-9]+", args.display) or args.display == ":0":
             raise ValueError("--display takes a private X display such as :91 (never :0)")
@@ -2514,6 +2536,9 @@ def add_run_options(p):
     p.add_argument("--plugin", action="append", default=[], metavar="NAME",
                    help="a plugin turned on in the run's config (repeatable): one beside the build's bbhost (its plugins/) "
                         "or in the seed's")
+    p.add_argument("--plugin-set", action="append", default=[], metavar="PLUGIN.KEY=VALUE",
+                   help="a plugin's setting in the run's config (repeatable): [PLUGIN] KEY = VALUE, as the plugin reads it "
+                        "with config(\"PLUGIN.KEY\")")
     p.add_argument("--keep-data", action="store_true", help="keep each pass's copy of the seed")
     p.add_argument("--f12-looks", action="store_true",
                    help="take an F12 at each extra view that asks for one (with --env BBHOST_F12_TEXTURES=1 for its textures)")

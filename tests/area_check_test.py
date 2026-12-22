@@ -447,6 +447,13 @@ class TourTest(unittest.TestCase):
         self.assertNotIn("lohit", t["plugins"])
         plug = tomllib.loads(ac.run_toml("/g", "/e", Path("/d"), 9446, 1920, 1080, plugins=["lohit", "debug_menu"]))
         self.assertEqual(plug["plugins"], {"hello": False, "join_modded_worlds": False, "lohit": True, "debug_menu": True})
+        # --plugin-set: a section of the plugin's own, numbers and true/false bare, the rest quoted.
+        sets = [ac.plugin_setting(t) for t in ("draw_probe.list_frame=120", "draw_probe.hide=3e/05", "draw_probe.on=true")]
+        conf = tomllib.loads(ac.run_toml("/g", "/e", Path("/d"), 9446, 1920, 1080, plugins=["draw_probe"], plugin_settings=sets))
+        self.assertEqual(conf["draw_probe"], {"list_frame": 120, "hide": "3e/05", "on": True})
+        for bad in ("paths.app0=/x", "draw_probe=1", "Draw.x=1", "draw_probe.x=a\"b"):
+            with self.assertRaises(ValueError):
+                ac.plugin_setting(bad)
         # As bbhost reads it: what is between the quotes, as it is.
         self.assertEqual(ac.toml_str("/jeux/Bloodborne é"), '"/jeux/Bloodborne é"')
         for bad in ('/a"b', "C:\\game", "/a\nb"):
