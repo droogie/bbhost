@@ -30953,10 +30953,35 @@ static bool draw_impl(const GpuDraw& d) {
         // The target's last write (RtImage::last_write) as the display
         // buffer's pass read it: a write since is the next frame's.
         static std::uint64_t shown_write = 0;
-        static bool target_written = false, hud_begun = false;
+        // (Read by a run part's draws too, on the run's workers: below.)
+        static std::atomic<bool> target_written{false}, hud_begun{false};
         const std::uint64_t dst = s.color[0]->base;
+        // All of this is one frame's story told in order - the picture written,
+        // the HUD's first draw, the display buffer's pass - and a forked run's
+        // parts are recorded side by side: the HUD's first draw on one worker
+        // while the post chain's last pass into the same target was still
+        // another's to record took the target for unwritten, went by without
+        // its copy, and the frame's HUD-less picture was then the target as the
+        // display buffer's pass read it, the HUD in it - one frame AMD took the
+        // HUD out of, the next one not (v0.2.40 made YEBIS's and Scaleform's
+        // draws GX's records, which the runs take; Kyo, 2026-12-21: black
+        // flashes with Frame generation on). So in a part the display buffer's
+        // pass, and every draw into the HUD's target until the HUD has begun,
+        // stop the part and are made in their order; the HUD's own draws after
+        // its first go on in their parts. Only while one of the four above is
+        // wanted (BBHOST_FG_HUD_ORDER=0: as before).
+        static const bool hud_order = [] {
+            const char* e = std::getenv("BBHOST_FG_HUD_ORDER");
+            const bool off = e && e[0] == '0';
+            if (off) host_log("framegen: BBHOST_FG_HUD_ORDER=0 - a run part's draws into the HUD's target judged as they are recorded, as before");
+            return !off;
+        }();
         if (hle_video_is_display_buffer(dst)) {
             if (s.rect) {
+                if (part && hud_order) {
+                    run_part_stop(kRunStopOrder);
+                    return false;
+                }
                 RtImage* shown = nullptr;
                 for (const StageImages::Image& im : stage_images[1].images) {
                     if (!im.resolved) continue;
@@ -31000,7 +31025,19 @@ static bool draw_impl(const GpuDraw& d) {
                     if (RtImage* t = hud_target ? find_render_target(hud_target) : nullptr) hud_hide_restore_locked(*t);
                 }
                 if (!hud_hidden) hud_hide_release_locked();  // shown again: the copy given back
-                if (upscale_pass_hudless_due_locked()) upscale_pass_hudless_bind_locked(dst, s.color[0]->width, s.color[0]->height);
+                if (upscale_pass_hudless_due_locked()) {
+                    // Where the frames' HUD-less pictures came from, every 600 of them.
+                    static std::uint64_t at_hud = 0, at_pass = 0, none = 0;
+                    ++(!upscale_pass_hudless_copied_locked() ? none : hud_begun.load(std::memory_order_relaxed) ? at_hud : at_pass);
+                    if ((at_hud + at_pass + none) % 600 == 0) {
+                        host_log("framegen: the last 600 frames' HUD-less pictures: %llu taken at the HUD's first draw, %llu as the display buffer's "
+                                 "pass read the target (no HUD draw seen), %llu not taken",
+                                 static_cast<unsigned long long>(at_hud), static_cast<unsigned long long>(at_pass),
+                                 static_cast<unsigned long long>(none));
+                        at_hud = at_pass = none = 0;
+                    }
+                    upscale_pass_hudless_bind_locked(dst, s.color[0]->width, s.color[0]->height);
+                }
             }
             target_written = false;
             hud_begun = false;
@@ -31014,6 +31051,10 @@ static bool draw_impl(const GpuDraw& d) {
             // copy, which no draw here sees: only the HUD's triangles were,
             // so no HUD-less picture was ever taken and frame generation never
             // generated. So any write since the display buffer's pass counts.
+            if (part && hud_order && !hud_begun.load(std::memory_order_relaxed)) {
+                run_part_stop(kRunStopOrder);
+                return false;
+            }
             if (s.prim != 4 || s.color[0]->last_write != shown_write) target_written = true;
             if (s.prim == 4 && target_written && !hud_begun) {
                 if (part) {
