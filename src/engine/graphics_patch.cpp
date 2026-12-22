@@ -232,7 +232,9 @@ constexpr std::size_t kDofEnable = 0x1ac;
 // hands it to YEBIS's SetMotionBlurEnable (0x25d7d42, its one caller) for a
 // view with a velocity map. With it 0 the effect chain draws none of the
 // blur: not the pass that packs its velocity (d3c8bb21), not its two passes,
-// nor the scene's depth into its alpha for them. That is so whichever build
+// nor the scene's depth into its alpha for them (bf368417) - unless light
+// shafts are on, which read that depth too: YEBIS keeps one flag for all who
+// do (worked out at 0xfe08d5, read at 0xfec16c). That is so whichever build
 // of the blur the area's sample count picks ("Yebis-NumBaseSamples": 3 the
 // 2-sample one, e0305cef; 4 and 5, in half the areas and most cutscenes, the
 // 4-sample one, 29e06868; 6 samples, 157a299c, HD motion blur's). Until
