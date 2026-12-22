@@ -507,6 +507,7 @@ struct Cache {
     // again. Order: file_mu, then mu.
     std::mutex file_mu;
     std::FILE* file = nullptr;      // under file_mu
+    std::string reopen;             // under file_mu: the file could not be opened again after a write: its path (file_locked)
     std::uint64_t file_gen = 0;     // under file_mu and mu
     std::uint64_t file_bytes = 0;   // under mu: its size, where the next part goes
     std::uint32_t parts = 0;        // under mu: its parts
@@ -566,14 +567,25 @@ bool read_at(std::FILE* f, std::uint64_t off, std::uint8_t* out, std::size_t n) 
 #endif
     return std::fread(out, 1, n, f) == n;
 }
-// Of the open file. Under file_mu.
-bool read_at_locked(std::uint64_t off, std::uint8_t* out, std::size_t n) { return g_tc.file && read_at(g_tc.file, off, out, n); }
 // The file opened for the lookups: unbuffered - each read is a whole entry, and
 // a part added later is read where it was written.
 std::FILE* open_for_reads(const std::string& path) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f) std::setvbuf(f, nullptr, _IONBF, 0);
     return f;
+}
+// The open file, or it opened again where a whole write could not (Windows
+// closes it for its rename, and another program may hold the new one a
+// moment: a virus scanner). Null when it still cannot be opened. Under file_mu.
+std::FILE* file_locked() {
+    if (!g_tc.file && !g_tc.reopen.empty()) g_tc.file = open_for_reads(g_tc.reopen);
+    if (g_tc.file) g_tc.reopen.clear();
+    return g_tc.file;
+}
+// Of the open file. Under file_mu.
+bool read_at_locked(std::uint64_t off, std::uint8_t* out, std::size_t n) {
+    std::FILE* const f = file_locked();
+    return f && read_at(f, off, out, n);
 }
 
 // The entry under `key`, uncompressed and given to `parse`: false when there
@@ -609,6 +621,7 @@ bool lookup(const Key& key, Parse&& parse) {
         {
             std::lock_guard<std::mutex> fl(g_tc.file_mu);
             if (g_tc.file_gen == gen) {
+                if (!file_locked()) return false;  // not open now: a miss, the entry kept for later
                 bytes.resize(found.size);
                 read = read_at_locked(found.off, bytes.data(), found.size);
                 if (!read) break;
@@ -2334,6 +2347,9 @@ void translation_cache_load(const std::string& path) {
             g_tc.dirty = true;
             g_tc.rewrite = true;
         }
+        // Another build's stamps in the header, where the file holds no entry of that kind: written again whole at the
+        // next save all the same - a part added to it would be read under the old stamp.
+        if (!same_translator || !same_printer || !same_tess_gs) g_tc.rewrite = true;
         g_tc.file = f;
         g_tc.file_gen = 1;
         g_tc.file_bytes = pos;
@@ -2404,7 +2420,11 @@ void translation_cache_save(const std::string& path, bool force) {
     std::vector<Out> out;
     std::vector<std::pair<Key, Slot>> made;
     std::uint64_t fresh = 0, at = 0;
-    bool whole = false;
+    bool whole = false, have_file = false;
+    {
+        std::lock_guard<std::mutex> fl(g_tc.file_mu);
+        have_file = file_locked() != nullptr;
+    }
     {
         std::lock_guard<std::mutex> lk(g_tc.mu);
         if (!save_due_locked(force)) return;
@@ -2424,7 +2444,7 @@ void translation_cache_save(const std::string& path, bool force) {
         // A part of its own for what is new, unless the file is to be written again whole: it is not there or not
         // whole, an entry did not read back, it has its parts' fill, or the new part would take it past the cap.
         at = g_tc.file_bytes;
-        whole = g_tc.rewrite || !g_tc.file || g_tc.parts >= kMaxParts || g_tc.file_bytes + made_bytes + 12 > g_max_bytes;
+        whole = g_tc.rewrite || !have_file || g_tc.parts >= kMaxParts || g_tc.file_bytes + made_bytes + 12 > g_max_bytes;
         if (whole) {
             out.reserve(g_tc.slots.size());
             for (const auto& [key, sl] : g_tc.slots) {
@@ -2532,8 +2552,13 @@ void translation_cache_save(const std::string& path, bool force) {
             if (g_tc.file) std::fclose(g_tc.file);
             committed = f.commit();
             g_tc.file = open_for_reads(path);  // the new file, or the old one when the rename failed
+            if (!g_tc.file) {
+                g_tc.reopen = path;
+                host_log("render: the translation cache at %s could not be opened again after it was written; tried again at the next read",
+                         path.c_str());
+            }
         }
-        std::FILE* now = committed ? g_tc.file : nullptr;
+        const bool now = committed;  // open or not, the slots' places are the new file's
 #else
         committed = ok && f.commit();
         std::FILE* now = committed ? open_for_reads(path) : nullptr;

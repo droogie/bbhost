@@ -103,6 +103,7 @@ void reset_cache() {
     g_tc.slots.clear();
     if (g_tc.file) std::fclose(g_tc.file);
     g_tc.file = nullptr;
+    g_tc.reopen.clear();
     g_tc.file_gen = 0;
     g_tc.file_bytes = 0;
     g_tc.parts = 0;
@@ -587,10 +588,57 @@ int main(int argc, char** argv) {
         translation_cache_save(path, true);
         stamps_moved(false, true);
         CHECK(g_tc.loaded == 0);  // another printer's: none of its kind; the translations were gone already
-        run_start(cases, fresh, lifts);  // made again, for 5
+        // A file with no entry of a kind whose stamp moved: a module made now is there at the next start (the file is
+        // written again under this build's stamps; added as a part it would be read under the old one).
+        run_start(cases, fresh, lifts);
+        translation_cache_save(path, true);  // translations and lifts alone
+        stamps_moved(false, true);
+        CHECK(g_tc.loaded == entries);
+        store(module, w, kKindPrinter);
+        translation_cache_save(path, true);
+        reset_cache();
+        translation_cache_load(path);
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            CHECK(g_tc.slots.count(module) == 1 && g_tc.loaded == entries + 1);
+            g_tc.slots.erase(module);
+            g_tc.rewrite = true;
+        }
+        run_start(cases, fresh, lifts);  // as before, for 5
         {
             std::lock_guard<std::mutex> lk(g_tc.mu);
             g_tc.dirty = true;
+        }
+        translation_cache_save(path, true);
+        reset_cache();
+        translation_cache_load(path);
+        CHECK(g_tc.loaded == entries);
+    }
+
+    // 4f. The file not open (Windows, where another program held the new one as a whole write ended): a lookup opens it
+    // again; where it still cannot, the entry is a miss for now, kept and not marked.
+    {
+        reset_cache();
+        translation_cache_load(path);
+        const auto shut = [&](const std::string& reopen) {
+            std::lock_guard<std::mutex> fl(g_tc.file_mu);
+            if (g_tc.file) std::fclose(g_tc.file);
+            g_tc.file = nullptr;
+            g_tc.reopen = reopen;
+        };
+        const Case& c = cases[0];
+        shut(path + ".gone");
+        CHECK(same(translate_cached(c.prog, c.o), fresh[0]));
+        CHECK(g_tc.hits.load() == 0 && g_tc.misses.load() == 1 && g_tc.bad.load() == 0 && !g_tc.file);
+        shut(path);
+        CHECK(same(translate_cached(c.prog, c.o), fresh[0]));
+        CHECK(g_tc.hits.load() == 1 && g_tc.bad.load() == 0 && g_tc.file && g_tc.reopen.empty());
+        // A whole write opens it first too: what is in it is read from it.
+        shut(path);
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            g_tc.dirty = true;
+            g_tc.rewrite = true;
         }
         translation_cache_save(path, true);
         reset_cache();
