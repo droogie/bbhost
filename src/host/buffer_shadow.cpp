@@ -55,6 +55,7 @@
 #include "host/list_resolve.h"
 #include "host/shadow_place.h"
 #include "host/shadow_copy_order.h"
+#include "host/vertex_plan.h"
 #include "host/vertex_recorded.h"
 #include "log.h"
 
@@ -2171,7 +2172,9 @@ bool shadow_stage_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
             }
         }
     }
-    const VkDeviceSize need = (bytes + 255) & ~VkDeviceSize{255};
+    // The copy keeps its source's low byte - a mirror's page, an import or a ring's copy, each the record's own
+    // (host/vertex_plan.h vertex_copy_pad): the chunks' takes are on 256-byte lines.
+    const VkDeviceSize pad = vertex_copy_pad(0, loc.offset), need = (pad + bytes + 255) & ~VkDeviceSize{255};
     if (g_stage_held[slot].empty() || g_stage_fill[slot] + need > kStageChunkBytes) {
         StageChunk c;
         if (!g_stage_free.empty()) {
@@ -2185,7 +2188,8 @@ bool shadow_stage_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
         g_stage_fill[slot] = 0;
     }
     const StageChunk& c = g_stage_held[slot].back();
-    const VkBufferCopy region{loc.offset, g_stage_fill[slot], bytes};
+    const VkDeviceSize at = g_stage_fill[slot] + pad;
+    const VkBufferCopy region{loc.offset, at, bytes};
     vkCmdCopyBuffer(cmd, loc.buffer, c.buffer, 1, &region);
     if (g_stage_census) {
         StageStat& st = g_stage_stats[va];
@@ -2204,10 +2208,10 @@ bool shadow_stage_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
     }
     if (g_stage_dedup) {
         StagedRange& seen = g_stage_seen[slot][StageKey{loc.buffer, loc.offset}];
-        if (bytes >= seen.bytes) seen = StagedRange{c.buffer, g_stage_fill[slot], bytes};
+        if (bytes >= seen.bytes) seen = StagedRange{c.buffer, at, bytes};
     }
     loc.buffer = c.buffer;
-    loc.offset = g_stage_fill[slot];
+    loc.offset = at;
     loc.avail = bytes;
     g_stage_fill[slot] += need;
     bump(g_staged);
@@ -2254,7 +2258,7 @@ struct SnapRing {
 SnapRing g_snap;
 std::atomic<std::uint64_t> g_snapshots{0}, g_snapshot_bytes{0}, g_snapshot_staged{0}, g_snapshot_pending{0};
 
-bool snap_copy_locked(std::uint64_t va, std::uint64_t bytes, Located& loc);  // below
+bool snap_copy_locked(std::uint64_t va, std::uint64_t bytes, Located& loc, bool index = false);  // below
 
 bool snap_ring_make() {
     // Staged (rings_staged): device-local, what a recording copied in going across at its submission - its draws, the
@@ -2434,14 +2438,14 @@ bool shadow_snapshot_locked(std::uint64_t va, std::uint64_t bytes, Located& loc)
 // the draw has run - copied into the snapshot ring for the open recording, with
 // none of shadow_snapshot_locked's questions (a page the game rewrites, a twin,
 // a GPU write still to land).
-bool shadow_snapshot_known_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
+bool shadow_snapshot_known_locked(std::uint64_t va, std::uint64_t bytes, Located& loc, bool index) {
     if (!bytes || bytes > kSnapMaxBytes) return false;
     if (!g_snap.buffer && !g_snap.failed && run_part_stop(kRunStopRing)) return false;  // the ring made in order (BBHOST_RUN_COMMIT)
     if (g_snap.failed || (!g_snap.buffer && !snap_ring_make())) {
         g_snap.failed = true;
         return false;
     }
-    return snap_copy_locked(va, bytes, loc);
+    return snap_copy_locked(va, bytes, loc, index);
 }
 
 namespace {
@@ -2528,13 +2532,18 @@ bool snap_take_locked(std::uint64_t bytes, VkDeviceSize& at) {
     return true;
 }
 
-bool snap_copy_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
+bool snap_copy_locked(std::uint64_t va, std::uint64_t bytes, Located& loc, bool index) {
     // A ring in host memory stages each copy into device memory (below):
     // in order, for a run part's draw (BBHOST_RUN_COMMIT).
     if (!g_snap.device_local && run_part_stop_buffers(kBsSnapRing)) return false;
+    // A vertex record's copy at an offset whose low byte is its own (the ring's takes are on 256-byte lines:
+    // host/vertex_plan.h vertex_copy_pad), so its draw is planned as guest memory's layout plans it; an index range's
+    // on the line.
+    const VkDeviceSize pad = index ? 0 : vertex_copy_pad(0, va);
     VkDeviceSize at = 0;
-    if (!snap_take_locked(bytes, at)) return false;
-    std::memcpy(g_snap.map + at, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), bytes);
+    if (!snap_take_locked(bytes + pad, at)) return false;
+    at += pad;
+    std::memcpy(g_snap.map + at, recorded_source(va, bytes), bytes);  // (through the mirror mapping while a watch is on)
     bump(g_snapshots);
     bump(g_snapshot_bytes, bytes);  // not a locked add: it would wait for the copy to drain
     loc.buffer = g_snap.buffer;
@@ -2550,15 +2559,17 @@ std::atomic<std::uint64_t> g_fallback[import_fallback::kChoices], g_fallback_byt
 std::atomic<std::uint64_t> g_fallback_mirror_why[kLocWhys];  // why the mirrors did not serve a range in no import
 }  // namespace
 
-bool shadow_copy_bytes_locked(const void* src, std::uint64_t bytes, Located& loc) {
+bool shadow_copy_bytes_locked(const void* src, std::uint64_t bytes, Located& loc, std::uint64_t va) {
     if (!bytes || bytes > kSnapMaxBytes) return false;
     if (!g_snap.buffer && !g_snap.failed && run_part_stop(kRunStopRing)) return false;  // the ring made in order (BBHOST_RUN_COMMIT)
     if (g_snap.failed || (!g_snap.buffer && !snap_ring_make())) {
         g_snap.failed = true;
         return false;
     }
+    const VkDeviceSize pad = vertex_copy_pad(0, va);  // (on the record's own low byte, as snap_copy_locked's)
     VkDeviceSize at = 0;
-    if (!snap_take_locked(bytes, at)) return false;
+    if (!snap_take_locked(bytes + pad, at)) return false;
+    at += pad;
     std::memcpy(g_snap.map + at, src, bytes);
     loc.buffer = g_snap.buffer;
     loc.offset = at;
@@ -2701,7 +2712,7 @@ bool shadow_copy_recorded_locked(int cls, bool index, std::uint64_t va, std::uin
     // A vertex record at an offset whose low byte is its own (the ring's takes are on 256-byte lines): the vertex plan
     // packs elements by their binding's alignment, which is then the record's in guest memory - as the old path's
     // mirror or import and the pool's copy place it, so a draw's plan and pipeline are the same whichever made it.
-    const VkDeviceSize pad = index ? 0 : va & 255;
+    const VkDeviceSize pad = index ? 0 : vertex_copy_pad(0, va);
     VkDeviceSize at = 0;
     if (!snap_take_locked(bytes + pad, at)) return fell(kRecRingFull);
     at += pad;
@@ -2791,7 +2802,7 @@ std::string recorded_report_locked() {
     return out;
 }
 
-int shadow_import_fallback_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t read_bytes, Located& out) {
+int shadow_import_fallback_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t read_bytes, Located& out, bool index) {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_IMPORT_COPY");
         return !(e && e[0] == '0');
@@ -2817,7 +2828,7 @@ int shadow_import_fallback_locked(std::uint64_t va, std::uint64_t bytes, std::ui
     if (need_ring && !ring_ok) g_snap.failed = true;
     import_fallback::Choice c = import_fallback::choose(on, mirror, n, kSnapMaxBytes, pending, ring_ok);
     if (c == import_fallback::kCopy) {
-        if (snap_copy_locked(va, n, out))
+        if (snap_copy_locked(va, n, out, index))
             bump(g_fallback_bytes, n);
         else
             c = import_fallback::kNoRing;  // full with the open recording's copies (g_snap_full)
@@ -2832,7 +2843,7 @@ std::string shadow_import_fallback_report() {
     for (const auto& v : g_fallback) any += v.load();
     if (!any) return {};
     static const char* const kWhy[kLocWhys] = {"not asked", "a twin", "no mirror", "in place", "across windows", "served", "host memory",
-                                               "no room", "no window", "no import", "a GPU write pending", "no copy"};
+                                               "no room", "no window", "no import", "a GPU write pending", "no copy", "known memory"};
     std::string why;
     for (int k = 0; k < kLocWhys; ++k) {
         if (const std::uint64_t n = g_fallback_mirror_why[k].load()) why += std::string(why.empty() ? "" : ", ") + kWhy[k] + " " + std::to_string(n);

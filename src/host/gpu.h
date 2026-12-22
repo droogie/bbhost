@@ -163,7 +163,8 @@ struct GxDrawObjects {
     // A plugin's draw restyled into the G-buffer (kGxDrawGbuffer, API 19).
     bool gbuffer = false;
     // Stage 7 (host/mw_native.h): a middleware draw's objects - its library's
-    // own, not GX's (1: YEBIS's) - drawn from GX records built from them.
+    // own, not GX's (mw_native::kYebis, kScaleform) - drawn from GX records
+    // built from them.
     std::uint8_t middleware = 0;
     // Where the three ids' descriptions came from (engine/gx_state.h
     // GxStateFrom): GX's objects, or the register words of YEBIS's, Scaleform's

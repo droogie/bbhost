@@ -20,6 +20,8 @@
 // first: a range its library rewrites every frame (a sprite that moves) is
 // drawn from its snapshot as before and never fills the buffer, while the
 // full-screen triangles every frame draws are copied at their second frame.
+// BBHOST_MW_COPIES=0: none made - every such range is copied as its draw
+// records (the snapshot ring), as one seen for the first time is.
 //
 // The buffer is memory the CPU writes and the GPU only reads: on a discrete
 // GPU staged (rings_staged: device-local, a copy going across with the
@@ -30,9 +32,11 @@
 // these records took before is made once.
 #include "hle/modules.h"
 #include "host/gpu_internal.h"
+#include "host/vertex_plan.h"
 #include "log.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 
 namespace gpu {
@@ -153,9 +157,21 @@ bool find(std::uint32_t bytes, const Key& key, Located& out) {
     return false;
 }
 
-bool make_locked(std::uint64_t va, std::uint32_t bytes, Located& out) {
-    if (!va || !bytes || bytes > (1u << 20) || !hle_kernel_va_mapped(va, bytes)) return false;
-    const Key key = key_of(va, bytes);
+bool on() {
+    static const bool v = [] {
+        const char* e = std::getenv("BBHOST_MW_COPIES");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
+
+bool make_locked(std::uint64_t va, std::uint32_t bytes, Located& out, bool index) {
+    if (!on() || !va || !bytes || bytes > (1u << 20) || !hle_kernel_va_mapped(va, bytes)) return false;
+    // A vertex record's copy lies on its own low byte (host/vertex_plan.h vertex_copy_pad): the same bytes at
+    // another low byte are another copy.
+    Key key = key_of(va, bytes);
+    const VkDeviceSize pad = index ? 0 : vertex_copy_pad(0, va);
+    if (!index) key.h2 ^= (pad + 1) * 0x9e3779b97f4a7c15ull;
     if (find(bytes, key, out)) return true;
     if (g_failed) return false;
     {
@@ -171,14 +187,14 @@ bool make_locked(std::uint64_t va, std::uint32_t bytes, Located& out) {
         g_failed = true;
         return false;
     }
-    const VkDeviceSize need = (static_cast<VkDeviceSize>(bytes) + kAlign - 1) & ~(kAlign - 1);
+    const VkDeviceSize need = (pad + static_cast<VkDeviceSize>(bytes) + kAlign - 1) & ~(kAlign - 1);
     if (g_used + need > kBytes || g_slots_used >= kSlots / 2) {  // (full: its draws take the snapshot as they record)
         g_full.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     std::uint32_t s = slot_of(key, bytes);
     while (g_slots[s].h1.load(std::memory_order_relaxed)) s = (s + 1) & (kSlots - 1);
-    const std::uint32_t at = static_cast<std::uint32_t>(g_used);
+    const std::uint32_t at = static_cast<std::uint32_t>(g_used + pad);
     std::memcpy(g_map + at, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), bytes);
     staged_note(kStagedMw, at, bytes);  // (staged: across with this recording, before any draw reads it)
     g_used += need;

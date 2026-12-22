@@ -3891,7 +3891,7 @@ Why build(std::uint64_t gnm_ctx, std::uint64_t state, std::uint32_t index_count,
     o.ctx = gnm_ctx;
     o.state = state;
     o.caller = 0x15fbc40;  // yebis_gnm_draw_index, as the trace names the draw's site
-    o.middleware = 1;
+    o.middleware = mw_native::kYebis;
     o.call_flip = hle_video_flip_count();
     o.shader[0] = vs;
     o.shader[4] = ps;
@@ -4659,7 +4659,7 @@ Why stage(ScaleformDraw& d, int k, std::uint64_t obj, std::uint64_t layout, GxSt
             std::memcpy(o.vtx_rec[e], w, 16);
             o.vtx_valid |= static_cast<std::uint16_t>(1u << e);
             o.vtx_obj[e] = 0;
-            o.vtx_handle[e] = mw_native::sf_known_vertex() ? mw_native::kKnownHandle : 0;  // (0: the mirror's way)
+            o.vtx_handle[e] = mw_native::sf_known_vertex() == 1 ? mw_native::kKnownHandle : 0;  // (0: the mirror's way)
         }
     }
     return kBuilt;
@@ -4672,7 +4672,7 @@ Why build(ScaleformDraw& d, GxDrawObjects& o, GxDrawRecords& rec, GpuDrawInputs&
     const std::uint64_t vs = vs_pair ? rd64(vs_pair + 8) : 0, ps = ps_pair ? rd64(ps_pair + 8) : 0;
     if (!vs || !ps) return kNoPair;
     o = d.obj;
-    o.middleware = 1;
+    o.middleware = mw_native::kScaleform;
     o.shader[0] = vs;
     o.shader[4] = ps;
     Why why = stage(d, 0, vs, vs_pair + 0x2a, rec.stage[kGxRecordSet0], o);

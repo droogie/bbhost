@@ -1588,7 +1588,16 @@ processor makes or a Map of its own memory). Each copy lies at an offset whose
 low byte is the record's own - the alignment the vertex plan packs elements by -
 and a binding takes elements from one record's copy only, so a draw's vertex
 plan, and its pipeline, is the same wherever the ring put the copies, and the
-same for the draw pool's copies as for the command processor's. A dynamic buffer's own
+same for the draw pool's copies as for the command processor's. That holds for
+every copy of vertex data a ring or an arena keeps, whichever way made it -
+snapshots, staging copies, the middleware's copies, a copy where an import
+failed: only an element that lies where guest memory's layout puts it (a GX
+buffer by handle, the upload heap in place, a mirror, an import) shares a
+binding with another record's (`tests/vertex_plan_test.cpp` places two records'
+copies at hundreds of places in one ring and checks the plan is guest memory's
+at each). A copy version's and a YEBIS window's copies keep their own
+placement, and a vertex record bound from either is counted - an error in a
+compare run; none has been in any run. A dynamic buffer's own
 memory depends on the copy-backs before the draw in stream order, which only
 the command processor has, so a committed draw reading one is drawn in order.
 A copy-back into a dynamic buffer bound only as vertex or index data is made by
@@ -1938,6 +1947,9 @@ another thread before the capture read it.
 | `BBHOST_VERTEX_RECORDED=compare` | the old path for the vertex and index data GX rewrites, and each copy as recorded the switch would make checked against the bytes the old path gives the draw: at the draw where they are on the CPU (a copy version's, a snapshot's, guest memory with no GPU write over it still to land), else the copy kept and checked against guest memory once the draw's submission has run (not where a copy-back or a Map of the buffer came after the draw); a dynamic buffer's record under a GPU write still to land, which the switch reads in place, is not compared; the copy-backs it would make kept on the side as their model; the counts in the `vertex data as recorded, compare` line, the first differing ones logged |
 | `BBHOST_VERTEX_SHARE_CHECK=1` | each copy as recorded that a later draw of the same recording binds again checked against the memory it was copied from, at that draw: the counts at the end of the `vertex data as recorded` line, the first differing ones logged |
 | `BBHOST_COPYBACK_WATCH=1` | (Linux) each copy-back the command processor makes into a dynamic buffer closed to the CPU - every 4 KiB page of it in every view, inaccessible - until the copy's submission has run: a CPU access to it is counted (in the range or beside it, read or write, by which thread, the first few named) and let through one instruction at a time; a Map handing the buffer's memory out in that time is counted; a buffer the CPU reached keeps its later copy-backs on the old path; the counts in the `access watch` line |
+| `BBHOST_KNOWN_WATCH=1` | (Linux) the same watch over each vertex record of a middleware draw copied as known memory (YEBIS's, Scaleform's), from the copy until the draw's submission has run: an access in the range is the library touching bytes it keeps for the draw; the counts in the `access watch` line |
+| `BBHOST_SF_KNOWN_VERTEX=2` | Scaleform's vertex records through the mirror of its mesh cache as before, each checked against the copy the default makes: its bytes against what the old way binds (a snapshot's copy, else guest memory), and its range against the draw's highest vertex read again from every index; the counts on the `render:` line after the middleware's, the first differences logged; with it, a vertex record bound from a copy version or a window is an error on the exit report's line |
+| `BBHOST_MW_COPIES=0` | the middleware's known vertex and index bytes copied at each draw that reads them, not once by their contents |
 | `BBHOST_RINGS_STAGED_TIME=1` | the staged rings' copies timed on the GPU where they run in a command buffer of their own on the graphics queue (`BBHOST_RINGS_STAGED=graphics`: a timestamp before and one after them); the average, the longest and the time a flip in the `gpu: staged rings:` line |
 | `BBHOST_UPSCALE_CHECK=4` + `tools/upscale_check.py` | the upscalers' reprojection check, with an upscaler on and `BBHOST_UPSCALE_JITTER=0`: in place of the upscaler's picture, green where the motion explains how the scene changed since the last frame, red where it does not, blue where a surface came from off the screen; every 30 frames the log has red's share of what changed, over the picture and in sixteen bands of its width, and the tool sums it over the windows where the picture moved |
 | `bbhost --stream-selftest[=N]` | checks the command stream headless against a CPU model, N rounds (16 by default), and exits with 0 when it matched; run it with `BBHOST_VK_VALIDATE=1` too |

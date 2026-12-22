@@ -15736,20 +15736,22 @@ bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
     recorded_copyback_made_locked();
     bump(g_cbr_bytes, bytes);
     shadow_written_locked(dst, bytes, false);  // a write the command processor made (the mirrors, should any hold it)
-    if (access_watch_on()) {
-        static const bool hooked = [] {
-            label_landing::set_before_land(&copyback_windows_before_land);
-            return true;
-        }();
-        (void)hooked;
-        std::uint64_t views[4];
-        const int n = hle_kernel_dmem_views(dst, bytes, views, 4);
-        if (const std::uint64_t token = access_watch_open(views, n, bytes, info.memory)) {
-            std::lock_guard<std::mutex> lk(g_cbw_mu);
-            g_cbw.push_back({token, g.flushes});
-        }
-    }
+    if (access_watch_copybacks_on()) watch_window_open_locked(dst, bytes, info.memory);
     return true;
+}
+
+void watch_window_open_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t key) {
+    static const bool hooked = [] {
+        label_landing::set_before_land(&copyback_windows_before_land);
+        return true;
+    }();
+    (void)hooked;
+    std::uint64_t views[4];
+    const int n = hle_kernel_dmem_views(va, bytes, views, 4);
+    if (const std::uint64_t token = access_watch_open(views, n, bytes, key)) {
+        std::lock_guard<std::mutex> lk(g_cbw_mu);
+        g_cbw.push_back({token, g.flushes});
+    }
 }
 
 // Compare mode: the model's bytes of [va, va + bytes) into `out` (which holds the guest's) - true when a copy-back it

@@ -1909,6 +1909,7 @@ enum : std::uint8_t {
     kLocNoImport,      // no import to copy it from (whole imports)
     kLocGpuPending,    // a GPU write still to land on a page to copy (window imports)
     kLocNoCopy,        // no upload commands or staging for the copy
+    kLocKnown,         // not the mirrors' to say: a middleware's bytes copied as known memory (BBHOST_VB_RACE's census)
     kLocWhys
 };
 std::uint8_t shadow_locate_why();
@@ -1938,11 +1939,13 @@ bool shadow_stage_locked(std::uint64_t va, std::uint64_t bytes, Located& loc);
 bool shadow_snapshot_locked(std::uint64_t va, std::uint64_t bytes, Located& loc);
 // Stage 7 (host/mw_native.h): the same copy for memory whose answers are known (a middleware draw's bytes, final at
 // its call and kept until it has run): no question asked of the shadow, the twins or the GPU's pending writes.
-bool shadow_snapshot_known_locked(std::uint64_t va, std::uint64_t bytes, Located& loc);
+// `index`: an index range's, on a 256-byte line (a vertex record's on its own low byte).
+bool shadow_snapshot_known_locked(std::uint64_t va, std::uint64_t bytes, Located& loc, bool index = false);
 // `bytes` of host memory at `src` copied into the same ring now, for the draw
-// recording (a ring in host memory read in place); `loc` becomes the copy.
-// False, `loc` unchanged, past 1 MiB or with no room.
-bool shadow_copy_bytes_locked(const void* src, std::uint64_t bytes, Located& loc);
+// recording (a ring in host memory read in place) - the bytes of guest memory
+// at `va` once, placed on its low byte; `loc` becomes the copy. False, `loc`
+// unchanged, past 1 MiB or with no room.
+bool shadow_copy_bytes_locked(const void* src, std::uint64_t bytes, Located& loc, std::uint64_t va);
 // Vertex and index data copied as recorded (host/vertex_recorded.h, BBHOST_VERTEX_RECORDED): the switch's answer for
 // this device (decided at the first ask, after the device is made).
 vtx_recorded::Mode vertex_recorded_mode();
@@ -1980,6 +1983,9 @@ std::string copyback_report_locked();
 // from `captured` (the bytes captured at the resolve) or else the source; false: the old path's copy version or GPU copy.
 // `dst_class`: host_gpu_copy_back's (0: GX's registry asked now).
 bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const void* captured, std::uint8_t dst_class = 0);
+// An access watch window (core/access_watch.h) over [va, va+bytes) in every view of the direct memory, from now until
+// the labels of the submission recording now are about to land; `key` names the buffer (0: none to name).
+void watch_window_open_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t key);
 // BBHOST_VERTEX_RECORDED=compare: the copy-backs' model over [va, va+bytes) laid on `out` (the guest's bytes there);
 // *unmodelled: a copy-back it left to the GPU over them still to land.
 bool copyback_model_locked(std::uint64_t va, std::uint64_t bytes, std::uint8_t* out, bool* unmodelled);
@@ -2001,7 +2007,7 @@ bool shadow_snapshot_maybe_locked(std::uint64_t va, std::uint64_t bytes);
 // picture (host/import_fallback.h; BBHOST_IMPORT_COPY=0 leaves such a range).
 // Returns the import_fallback::Choice made; import_fallback::served says
 // whether `out` holds the range. And its counts, for the imports' exit line.
-int shadow_import_fallback_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t read_bytes, Located& out);
+int shadow_import_fallback_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t read_bytes, Located& out, bool index);
 std::string shadow_import_fallback_report();
 // What the pages of [va, va+bytes) are to the buffer shadow now, the least
 // placeable page deciding (BBHOST_VB_RACE=2's census): read in place, told
@@ -2486,7 +2492,11 @@ struct Key {
 };
 Key key_of(std::uint64_t va, std::uint32_t bytes);                 // the bytes [va, va + bytes) hold now
 bool find(std::uint32_t bytes, const Key& key, Located& out);      // any thread
-bool make_locked(std::uint64_t va, std::uint32_t bytes, Located& out);  // the command processor, under g.mu
+// The command processor, under g.mu: the copy of [va, va + bytes) by its bytes (`index`: an index range's, on a
+// 256-byte line; a vertex record's on its own low byte). BBHOST_MW_COPIES=0: none made (the caller copies the range
+// as its draw records).
+bool make_locked(std::uint64_t va, std::uint32_t bytes, Located& out, bool index);
+bool on();  // BBHOST_MW_COPIES (on unless 0)
 std::string report();
 }  // namespace mw_copies
 // compare: a coverage canary for a draw proven to write all of target `t` (copy_elide_decide_locked) - `t` filled with the

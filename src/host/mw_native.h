@@ -29,10 +29,15 @@ inline int mode_of(const char* value, int fallback) {
 }
 inline int env_mode(const char* name, int fallback) { return mode_of(std::getenv(name), fallback); }
 
-// BBHOST_SF_KNOWN_VERTEX: Scaleform's vertex records as memory whose bytes are known (1: copied by their bytes, as
-// YEBIS's geometry is - what the draw pool's list mode will need), or (0, the default) bound as before S7.4: through
-// the buffer shadow's mirror of Scaleform's mesh cache. In order the mirror is the cheaper: hundreds of small meshes
-// a flip in a menu, most of them new bytes, against YEBIS's few repeated quads.
+// The library a middleware draw's objects are (GxDrawObjects::middleware).
+enum : std::uint8_t { kYebis = 1, kScaleform = 2 };
+
+// BBHOST_SF_KNOWN_VERTEX: Scaleform's vertex records as memory whose bytes are known - written into its mesh cache on
+// the CPU before the draw's call, the memory used again only after the draw's fence - each copied as its draw
+// records, the bytes it reads (1), as YEBIS's geometry is; 0 (the default): bound as before S7.4, through the buffer
+// shadow's mirror of the mesh cache and its write watch; 2 (compare): as before, each copy 1 would make checked at
+// the draw against the bytes the old way binds and against the draw's indices read again (render.cpp
+// mw_known_compare_locked).
 inline int sf_known_vertex() {
     static const int mode = env_mode("BBHOST_SF_KNOWN_VERTEX", 0);
     return mode;

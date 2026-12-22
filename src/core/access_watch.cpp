@@ -15,6 +15,8 @@
 #if defined(_WIN32)
 
 bool access_watch_on() { return false; }
+bool access_watch_copybacks_on() { return false; }
+bool access_watch_known_on() { return false; }
 std::uint64_t access_watch_open(const std::uint64_t*, int, std::uint64_t, std::uint64_t) { return 0; }
 void access_watch_close(std::uint64_t) {}
 void access_watch_forget(std::uint64_t, std::uint64_t) {}
@@ -37,10 +39,15 @@ namespace {
 
 using ull = unsigned long long;
 
-const bool g_on = [] {
+const bool g_copybacks = [] {
     const char* e = std::getenv("BBHOST_COPYBACK_WATCH");
     return e && e[0] == '1';
 }();
+const bool g_known = [] {
+    const char* e = std::getenv("BBHOST_KNOWN_WATCH");
+    return e && e[0] == '1';
+}();
+const bool g_on = g_copybacks || g_known;
 
 constexpr unsigned kPageShift = 12;
 constexpr unsigned kChunkShift = 16;  // 64 Ki pages a chunk
@@ -201,6 +208,8 @@ void pages_drop_locked(std::uint64_t lo, std::uint64_t hi, bool reprotect) {
 }  // namespace
 
 bool access_watch_on() { return g_on; }
+bool access_watch_copybacks_on() { return g_copybacks; }
+bool access_watch_known_on() { return g_known; }
 
 void access_watch_host_thread() { g_host_tid.store(raw_gettid(), std::memory_order_release); }
 
@@ -416,13 +425,19 @@ std::string access_watch_report() {
     const auto f = [](int in, int wr, int host) { return static_cast<ull>(g_faults[in][wr][host].load()); };
     char b[1200];
     std::snprintf(b, sizeof(b),
-                  "access watch (BBHOST_COPYBACK_WATCH): copy-backs the command processor made early, watched until their copy's "
-                  "submission had run: %llu windows (%llu MiB), %llu closed, %llu forgotten (the guest remapped them), pages watched at "
-                  "once at most %llu; CPU accesses in a watched range: guest/other threads reads %llu, writes %llu; the command "
-                  "processor's reads %llu, writes %llu; beside a range on a watched page: guest/other reads %llu, writes %llu, the "
-                  "command processor's %llu; buffers reached %llu; Maps of a buffer's own memory checked %llu, handed out while a "
-                  "window was open %llu; late re-protections %llu, steps without a slot %llu; not watched: %s %llu, %s %llu, %s %llu, "
-                  "%s %llu",
+                  "access watch (%s): %s, watched until their submission had run: %llu windows (%llu MiB), %llu closed, %llu "
+                  "forgotten (the guest remapped them), pages watched at once at most %llu; CPU accesses in a watched range: "
+                  "guest/other threads reads %llu, writes %llu; the command processor's reads %llu, writes %llu; beside a range on a "
+                  "watched page: guest/other reads %llu, writes %llu, the command processor's %llu; buffers reached %llu; Maps of a "
+                  "buffer's own memory checked %llu, handed out while a window was open %llu; late re-protections %llu, steps "
+                  "without a slot %llu; not watched: %s %llu, %s %llu, %s %llu, %s %llu",
+                  g_copybacks && g_known ? "BBHOST_COPYBACK_WATCH, BBHOST_KNOWN_WATCH"
+                  : g_copybacks          ? "BBHOST_COPYBACK_WATCH"
+                                         : "BBHOST_KNOWN_WATCH",
+                  g_copybacks && g_known ? "copy-backs the command processor made early and the middleware's vertex records copied as "
+                                           "known memory"
+                  : g_copybacks          ? "copy-backs the command processor made early"
+                                         : "the middleware's vertex records copied as known memory",
                   static_cast<ull>(g_opened.load()), static_cast<ull>(g_bytes.load() >> 20), static_cast<ull>(g_closed.load()),
                   static_cast<ull>(g_forgot.load()), static_cast<ull>(g_pages_max.load()), f(0, 0, 0), f(0, 1, 0), f(0, 0, 1), f(0, 1, 1),
                   f(1, 0, 0), f(1, 1, 0), f(1, 0, 1) + f(1, 1, 1), static_cast<ull>(g_touched_n.load()), static_cast<ull>(g_maps_checked.load()),

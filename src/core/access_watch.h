@@ -1,7 +1,8 @@
 #pragma once
 
 // A census of the CPU's accesses to memory the host wrote early
-// (BBHOST_COPYBACK_WATCH=1, Linux; a check, never for play).
+// (BBHOST_COPYBACK_WATCH=1, Linux; a check, never for play) - or read early
+// (BBHOST_KNOWN_WATCH=1, below).
 //
 // With vertex data copied as recorded (host/vertex_recorded.h) the command
 // processor makes a dynamic buffer's copy-back itself, as it walks the copy's
@@ -22,14 +23,23 @@
 // renderer makes its later copy-backs the old way (vertex_recorded's
 // kCbTouched).
 //
+// BBHOST_KNOWN_WATCH=1 watches the other way round: a middleware's vertex
+// record copied as known memory (host/mw_native.h) - its library's bytes, final
+// at the draw's call and kept until the draw has run, its library's promise -
+// from the copy until the draw's submission has run. An access in the range
+// then is the library touching bytes it promised to keep.
+//
 // The fault and trap handlers take no lock and no thread-local: they run on
 // guest threads, whose FS is the guest's.
 
 #include <cstdint>
 #include <string>
 
-// BBHOST_COPYBACK_WATCH=1 on a platform that has it (Linux).
+// BBHOST_COPYBACK_WATCH=1 or BBHOST_KNOWN_WATCH=1 on a platform that has it (Linux).
 bool access_watch_on();
+// Which: the command processor's early copy-backs, the middleware's known copies.
+bool access_watch_copybacks_on();
+bool access_watch_known_on();
 // Watches the `n` guest views `views` (each the address of the same `len`
 // bytes) until access_watch_close(token); `key` names what the bytes are (a
 // buffer's memory: access_watch_touched). Returns the window's token, 0 when it
