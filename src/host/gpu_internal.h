@@ -3157,14 +3157,11 @@ bool copy_in_stream_locked(VkBuffer src, VkDeviceSize so, VkBuffer dst, VkDevice
 bool home_copies_before_transfer_locked(VkBuffer dst, VkDeviceSize off, VkDeviceSize bytes);
 // The copies into place now, the pass ended for them if one is open: a
 // binding across a version's edge, a page-table read over one, a pipeline
-// that walks the page table; a shader's buffer over 1 MiB inside a version
-// that is its source in GX's upload heap (stage 1d.2a: one the snapshots do
-// not take).
-enum { kCvStraddle, kCvPageTable, kCvWalks, kCvRetired, kCvPutTwin, kCvHeapWide, kCvPutReasons };
+// that walks the page table, a retired import, a twin let go.
+enum { kCvStraddle, kCvPageTable, kCvWalks, kCvRetired, kCvPutTwin, kCvPutReasons };
 void copy_versions_put_in_place_locked(int why);
 // Whether a pending version's copy into place writes `buffer` (a window import
-// about to retire: its copies go into place first) - or, for a version that is
-// its source in GX's upload heap (stage 1d.2a), reads it.
+// about to retire: its copies go into place first).
 bool copy_versions_name_buffer_locked(VkBuffer buffer);
 // The same for [lo, hi) of `buffer` (a GX twin's slice about to be let go).
 bool copy_versions_into_locked(VkBuffer buffer, VkDeviceSize lo, VkDeviceSize hi);
@@ -3173,12 +3170,8 @@ bool copy_versions_overlap_locked(std::uint64_t lo, std::uint64_t hi);
 // A binding of [base, base + bytes) against the pending versions:
 // kCopyVersionInside (`out` is the copy to bind), kCopyVersionStraddles (it
 // covers part of one: put them in place first), or kCopyVersionNone.
-// `heap_src` (stage 1d.2a): with kCopyVersionInside, the guest address in GX's
-// upload heap the version's bytes for `base` are read from, when the version
-// is that range itself (no CPU copy) - or, with BBHOST_GXVK_HEAP_COPY=compare,
-// would be (its copy is today's) - else 0.
 enum { kCopyVersionNone, kCopyVersionInside, kCopyVersionStraddles };
-int copy_version_lookup_locked(std::uint64_t base, std::uint64_t bytes, Located* out, std::uint64_t* heap_src = nullptr);
+int copy_version_lookup_locked(std::uint64_t base, std::uint64_t bytes, Located* out);
 // The CPU bytes of the newest pending version holding [base, +bytes) whole, else null (stage 4b.3c's compare).
 const void* copy_version_bytes_locked(std::uint64_t base, std::uint64_t bytes);
 // Draw captures take a binding's bytes from the guest memory it imports. A

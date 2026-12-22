@@ -7,9 +7,8 @@
 // block GX retires when UpdateSubresource kicks the context's command buffer
 // (sub_2aaf700) - before the copy-back is resolved, in a later submission - and
 // takes back once the retire's end-of-pipe label has landed. Today the command
-// processor reads the rename when it reaches the copy token; that read and a
-// GPU copy of the rename (stage 1d.2a) can come after GX has taken the block
-// back. Here the bytes are copied at the resolve, before the block's label can
+// processor reads the rename when it reaches the copy token; that read can
+// come after GX has taken the block back. Here the bytes are copied at the resolve, before the block's label can
 // have landed behind work the command processor has not yet walked, into a
 // ring the GPU reads: the command processor never reads the rename.
 //

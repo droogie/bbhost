@@ -2450,7 +2450,7 @@ void gx_resources_install(ElfImage* image) {
     // The block pool's hand-outs: for the census, and for GX on Vulkan's arena's
     // release proof (host/gxvk_arena.cpp).
     // (The arena's records are wanted for its in-place bindings or for the
-    // copy-backs from the heap, stage 1d.2a: gxvk::arena_proof_wanted.)
+    // copy-backs' check: gxvk::arena_proof_wanted.)
     if (g_census || gxvk::census() || gxvk::arena_proof_wanted())
         hook(kPoolBlock, kPoolBlockPrologue, sizeof(kPoolBlockPrologue), reinterpret_cast<void*>(&pool_hook), 0);
     if (gxvk::census() || gxvk::arena_proof_wanted())
@@ -3364,6 +3364,5 @@ void gx_resources_report() {
     gxvk::buffers_report();
     gxvk::arena_report();
     gxvk::heap_snap_report();
-    gxvk::heap_copy_report();
     cb_capture::report();
 }
