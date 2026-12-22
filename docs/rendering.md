@@ -271,7 +271,10 @@ about 80). Every pipeline a draw creates is recorded in
 all again on the precompile workers, its optimized link included, so what
 an earlier run has drawn is not compiled again when it comes into view
 (`tools/pipeline_list.py` makes a list of them that names the programs
-instead of holding them).
+instead of holding them). A record without its draw's three state
+descriptions - one made where the state came from register words, as
+YEBIS's, Scaleform's and the wrapper's draws did before v0.2.41 - is
+dropped at the start, the log counting them.
 
 **Loading screens wait for their shaders.** While a loading screen is up,
 the shaders that load queued - the pipeline libraries, pixel shaders and

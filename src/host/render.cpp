@@ -36554,10 +36554,12 @@ void stage_manifest_save(const std::string& path) {
 // what GX creates. Without pipeline libraries too: there the whole pipelines
 // it builds are what a draw would compile.
 // One recipe file: this player's manifest or a shipped list. False when it is
-// not one this build reads.
+// not one this build reads. A recipe without the three state descriptions
+// (recorded from a draw whose state came from its register words, before
+// v0.2.41) is left out, counted in `stateless`.
 bool read_recipe_file(const std::string& path, std::uint32_t& run, recipe_file::Origin& origin,
                       std::vector<std::shared_ptr<PipelineRecipe>>& recipes, std::vector<std::shared_ptr<ComputeRecipe>>& computes,
-                      std::uint32_t& unread) {
+                      std::uint32_t& unread, std::uint32_t& stateless) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
     const std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -36581,11 +36583,13 @@ bool read_recipe_file(const std::string& path, std::uint32_t& run, recipe_file::
             continue;
         }
         auto rc = std::make_shared<PipelineRecipe>();
-        if (recipe_file::read(r, *rc)) {
+        if (!recipe_file::read(r, *rc)) {
+            ++unread;
+        } else if (!rc->s.gx_blend || !rc->s.gx_depth || !rc->s.gx_raster) {
+            ++stateless;
+        } else {
             rc->loaded = true;
             recipes.push_back(std::move(rc));
-        } else {
-            ++unread;
         }
     }
     return true;
@@ -36611,17 +36615,17 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
     ours.driver = props.driverVersion;
     std::memcpy(ours.uuid, props.pipelineCacheUUID, VK_UUID_SIZE);
     ours.libraries = use_pipeline_library();
-    std::uint32_t run = 0, unread = 0;
+    std::uint32_t run = 0, unread = 0, stateless = 0;
     recipe_file::Origin theirs = ours;
     std::vector<std::shared_ptr<PipelineRecipe>> recipes;
     std::vector<std::shared_ptr<ComputeRecipe>> computes;
-    const bool have_own = read_recipe_file(path, run, theirs, recipes, computes, unread);
+    const bool have_own = read_recipe_file(path, run, theirs, recipes, computes, unread, stateless);
     // The last start's in the order its draws first took them, which this
     // start's draws likely follow, then the older ones, the most recent first.
     std::stable_sort(recipes.begin(), recipes.end(), [](const auto& a, const auto& b) {
         return a->last_run != b->last_run ? a->last_run > b->last_run : a->order < b->order;
     });
-    std::size_t own = 0, listed = 0, list_unread = 0;
+    std::size_t own = 0, listed = 0, list_unread = 0, list_stateless = 0;
     std::vector<std::shared_ptr<PipelineRecipe>> queue;
     std::vector<std::shared_ptr<ComputeRecipe>> compute_queue;
     {
@@ -36634,15 +36638,15 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
         for (const auto& c : computes) {
             if (g_pmanifest.compute.emplace(c->key, c).second) compute_queue.push_back(c);
         }
-        if (unread) g_pmanifest.dirty = true;
+        if (unread || stateless) g_pmanifest.dirty = true;
         own = queue.size();
     }
     if (!list_path.empty()) {
-        std::uint32_t list_run = 0, bad = 0;
+        std::uint32_t list_run = 0, bad = 0, no_state = 0;
         recipe_file::Origin list_origin;
         std::vector<std::shared_ptr<PipelineRecipe>> list;
         std::vector<std::shared_ptr<ComputeRecipe>> list_computes;
-        if (read_recipe_file(list_path, list_run, list_origin, list, list_computes, bad)) {
+        if (read_recipe_file(list_path, list_run, list_origin, list, list_computes, bad, no_state)) {
             std::lock_guard<std::mutex> lk(g_pmanifest.mu);
             std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a->order < b->order; });
             for (auto& rc : list) {
@@ -36660,6 +36664,7 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
             }
             listed = queue.size() - own;
             list_unread = bad;
+            list_stateless = no_state;
         }
     }
     g_pmanifest.loaded.store(queue.size());
@@ -36699,13 +36704,15 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
     const bool same_device = theirs.vendor == ours.vendor && theirs.device == ours.device && theirs.driver == ours.driver &&
                              !std::memcmp(theirs.uuid, ours.uuid, VK_UUID_SIZE);
     std::string list_note;
-    if (listed || list_unread) {
+    if (listed || list_unread || list_stateless) {
         list_note = "; " + std::to_string(listed) + " more from the list " + list_path +
-                    (list_unread ? " (" + std::to_string(list_unread) + " of its entries not in this game's bundles or unreadable)" : "");
+                    (list_unread ? " (" + std::to_string(list_unread) + " of its entries not in this game's bundles or unreadable)" : "") +
+                    (list_stateless ? " (" + std::to_string(list_stateless) + " recorded with their state from register words dropped)" : "");
     }
     if (!compute_queue.empty()) list_note += "; " + std::to_string(compute_queue.size()) + " compute pipelines ahead of them (their records)";
-    host_log("render: pipeline manifest: %zu pipelines from earlier runs (run %u)%s queued for their build%s%s%s%s", own, g_pmanifest.run,
+    host_log("render: pipeline manifest: %zu pipelines from earlier runs (run %u)%s queued for their build%s%s%s%s%s", own, g_pmanifest.run,
              list_note.c_str(), unread ? (", " + std::to_string(unread) + " unreadable dropped").c_str() : "",
+             stateless ? (", " + std::to_string(stateless) + " recorded with their state from register words dropped").c_str() : "",
              !have_own || same_translator ? "" : "; recorded with another translator: every stage is translated again",
              !have_own || same_device ? "" : "; recorded on another device or driver: the driver compiles them all again",
              !have_own || theirs.libraries == ours.libraries ? "" : ours.libraries ? "; recorded without pipeline libraries" : "; recorded with pipeline libraries");
