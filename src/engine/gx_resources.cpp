@@ -585,7 +585,10 @@ void register_entry(std::uint64_t key, Entry& e);
 // time the command processor has walked past its release: its write may not be in the tables at all (they go by page
 // and kind), so it waits for the GPU to have run every job the game submitted before it let the buffer go. A texture
 // with a GPU write pending beside it in a page is held too, for as long. Over 128 MiB held, the GPU is caught up with
-// (host_gpu_catch_up) first. Only memory GX frees through the heap router (holder +0x18 slot 0x70 a copy of the
+// (host_gpu_catch_up) first; that much the heap can spare: the stock one leaves about 750 MiB at 1080p, and one grown
+// for a larger picture has 256 MiB over at the largest size it is grown for (live_resolution.cpp gfx_heap_more_mib).
+// Runs through twelve places held 26 to 102 MiB at most.
+// Only memory GX frees through the heap router (holder +0x18 slot 0x70 a copy of the
 // router's code - 0x23bebb0 for GX's default allocator, 0x25b34f0 for the constant buffers' - which finds the heap by
 // address when it runs, on whichever thread) is held; it goes back through that free, and only when the game's lookup
 // by address (0x247b720, the router's own) names the heap it named at the release: a heap gone or replaced in between
