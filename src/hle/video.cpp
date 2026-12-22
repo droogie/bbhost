@@ -278,6 +278,8 @@ const bool g_present_on_arrival = [] {
 //                         and on: consecutive frames, which a `dump` request a frame cannot
 //                         give - the folder is read ten times a second, so two requests can
 //                         land on one flip and the flip between them goes without
+//   dumpseq <dir> <n> movie  the same from the moment the game opens its next movie, whose first
+//                         frame a request made then would come too late for
 //   f12 [<name>]          an F12 capture (frame, render targets, draw list) on the next
 //                         flip, into the folder the log names
 //   capture <n> [<dir>]   with BBHOST_CAPTURE_ARMED=1, BBHOST_CAPTURE_DRAW may take up to n
@@ -305,15 +307,18 @@ const bool g_present_on_arrival = [] {
 // NFS, a listing queued behind a shader cache's write-back stopped every flip
 // for 1.5 s, the harness runs' freeze every ~90 s.
 struct TestRequest {
-    std::string name, verb, arg, arg2;
+    std::string name, verb, arg, arg2, arg3;
 };
 // A `dumpseq` in progress: its folder, the flips still to dump, the next file's
 // number and the last flip dumped (the two flip threads may come with one flip).
+// at_movie: it waits for a movie beyond the `movies` opened when it was asked for.
 struct DumpSequence {
     std::mutex mu;
     std::string dir;
     int left = 0, index = 0;
     std::uint64_t last = ~0ull;
+    bool at_movie = false;
+    std::uint64_t movies = 0;
 };
 DumpSequence g_dump_seq;
 std::mutex g_test_req_mu;
@@ -336,6 +341,7 @@ void test_requests_read(const std::string& dir) {
             {
                 std::ifstream f(p);
                 f >> r.verb >> r.arg >> r.arg2;
+                if (r.verb == "dumpseq") f >> r.arg3;
                 // A plugin option's value may hold spaces ("240 lines"): the rest of the line.
                 if (r.verb == "plugin") {
                     std::string rest;
@@ -367,7 +373,11 @@ void test_requests(std::uint64_t display_va, std::uint64_t count) {
     // A sequence asked for earlier dumps this flip, whichever thread brings it.
     {
         std::lock_guard<std::mutex> lk(g_dump_seq.mu);
-        if (g_dump_seq.left > 0 && count != g_dump_seq.last && display_va) {
+        if (g_dump_seq.at_movie && hle_av_movies_opened() != g_dump_seq.movies) {
+            g_dump_seq.at_movie = false;
+            host_log("test: frame sequence begins at flip %llu, a movie opened", static_cast<unsigned long long>(count));
+        }
+        if (g_dump_seq.left > 0 && !g_dump_seq.at_movie && count != g_dump_seq.last && display_va) {
             char path[1100];
             std::snprintf(path, sizeof(path), "%s/seq-%04d.ppm", g_dump_seq.dir.c_str(), g_dump_seq.index);
             const bool ok = host_gpu_dump_display(display_va, path);
@@ -402,8 +412,10 @@ void test_requests(std::uint64_t display_va, std::uint64_t count) {
             g_dump_seq.left = n > 0 ? n : 0;
             g_dump_seq.index = 0;
             g_dump_seq.last = count;  // from the next flip
-            host_log("test: frame sequence of %d asked for at flip %llu into %s", g_dump_seq.left, static_cast<unsigned long long>(count),
-                     arg.c_str());
+            g_dump_seq.at_movie = r.arg3 == "movie";
+            g_dump_seq.movies = hle_av_movies_opened();
+            host_log("test: frame sequence of %d asked for at flip %llu%s into %s", g_dump_seq.left, static_cast<unsigned long long>(count),
+                     g_dump_seq.at_movie ? ", from the next movie's opening," : "", arg.c_str());
         } else if (verb == "f12") {
             host_log("test: F12 capture %s asked for at flip %llu", arg.empty() ? "-" : arg.c_str(), static_cast<unsigned long long>(count));
             host_gpu_request_dump();

@@ -158,6 +158,7 @@ bool anchor_clock(Player& p, std::uint64_t pts_us) {
 // First calls of every AvPlayer entry point (the game's sequence matters).
 std::atomic<int> g_av_calls{0};
 std::atomic<std::uint64_t> g_video_frames_delivered{0}, g_audio_chunks_delivered{0};
+std::atomic<std::uint64_t> g_movies_opened{0};  // their buffers made: the first frame is still to be given
 // Movie health: how often the game asks for a frame, how often we have none
 // queued for it, and how many we skip to catch up. A healthy movie has
 // get-video == movie-frames and zero of the other two.
@@ -496,6 +497,7 @@ Player* ensure_buffers(std::unique_lock<std::mutex>& lk, std::uintptr_t h, Playe
     }
     p->video_buffers = std::move(video);
     p->audio_buffers = std::move(audio);
+    g_movies_opened.fetch_add(1);
     // Without audio buffers no audio is delivered, the audio queue fills and
     // the decoder stops: the picture freezes. Said here, by the movie.
     host_log("avplayer: %ux%u pitch %u, %u fps, %u Hz audio, %zu video and %zu of 4 audio buffers from the game's allocator%s",
@@ -876,6 +878,8 @@ void hle_register_avplayer() {
     REG("sceAvPlayerClose", hle_av_close);
 #undef REG
 }
+
+std::uint64_t hle_av_movies_opened() { return g_movies_opened.load(); }
 
 std::string hle_av_stats() {
     char buf[200];

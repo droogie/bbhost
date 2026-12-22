@@ -132,6 +132,7 @@ std::uint32_t hle_pad_delivered_buttons();
 // handed; a large value when neither has been pressed (system.cpp).
 double hle_pad_confirm_press_age();
 std::string hle_av_stats();     // " movie-frames=N movie-audio-chunks=N"
+std::uint64_t hle_av_movies_opened();  // the movies opened so far, each counted before its first frame is given
 std::string hle_audio_stats();  // " audio-port<h>=<writes>" per open port  // " op:count" per CP packet that forced a flush
 void hle_gnm_exec_stats(std::uint64_t* packets, std::uint64_t* writes);
 std::uint64_t hle_gnm_draw_count();  // draws the command processor has walked

@@ -1157,11 +1157,11 @@ std::atomic<std::uint64_t> g_gpu_untiled{0}, g_gpu_untiled_bytes{0}, g_gpu_until
 
 // The passes that untile `sf` on the GPU into `dst`, or false when a level
 // cannot be: thick or unknown tiling (and 3D surfaces), an element size the
-// shader does not copy, source bytes outside one imported mapping, or a
-// linear or 1D level whose elements would reach past its slice (the CPU makes
-// that surface zeros; it keeps those).
+// shader does not copy (detile::gpu_elements_together), source bytes outside
+// one imported mapping, or a linear or 1D level whose elements would reach
+// past its slice (the CPU makes that surface zeros; it keeps those).
 bool gpu_untile_plan(const Surface& sf, VkDeviceAddress dst, std::vector<UntileGpuPass>& passes, VkDeviceAddress src_copy = 0) {
-    if (sf.type == 10 || sf.thick || (sf.esize != 4 && sf.esize != 8 && sf.esize != 16) || (sf.base & 3)) return false;
+    if (sf.type == 10 || sf.thick || (sf.base & 3)) return false;
     // src_copy: the surface's bytes copied whole to device-local memory, the
     // same layout from there (from its first level untiled: src_skip); else
     // read in place through the import.
@@ -1171,6 +1171,9 @@ bool gpu_untile_plan(const Surface& sf, VkDeviceAddress dst, std::vector<UntileG
     const MacroMode mm = macro_mode_for(sf.esize);
     for (std::size_t l = sf.drop; l < sf.levels.size(); ++l) {
         const Surface::Level& lv = sf.levels[l];
+        const std::uint32_t together = detile::gpu_elements_together(lv.tiling, sf.esize, lv.w_e, lv.pitch_e, lv.src_off - skip, lv.dst_off,
+                                                                     lv.src_slice_bytes, lv.dst_slice_bytes, sf.slices);
+        if (!together) return false;
         UntileGpuPass pass;
         // (host/detile.h's modes: the other 2D modes, refused there, are not untiled here either)
         if (detile::is_linear(lv.tiling)) pass.mode = 0;
@@ -1188,10 +1191,10 @@ bool gpu_untile_plan(const Surface& sf, VkDeviceAddress dst, std::vector<UntileG
         pass.dst = dst + lv.dst_off;
         pass.src_slice_bytes = lv.src_slice_bytes;
         pass.dst_slice_bytes = lv.dst_slice_bytes;
-        pass.width_e = lv.w_e;
+        pass.width_e = lv.w_e / together;
         pass.height_e = lv.h_e;
-        pass.pitch_e = lv.pitch_e;
-        pass.esize = sf.esize;
+        pass.pitch_e = lv.pitch_e / together;
+        pass.esize = sf.esize * together;
         pass.slices = sf.slices;
         pass.bank_height = mm.bank_height;
         pass.aspect = mm.aspect;
@@ -1302,6 +1305,16 @@ void record_upload_locked(Surface& sf, const UploadRecord& u, VkImageAspectFlags
         vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fb, 0, nullptr, 0, nullptr);
         g_untiled_vram.fetch_add(1, std::memory_order_relaxed);
         g_untiled_vram_bytes.fetch_add(sf.total_src - sf.src_skip, std::memory_order_relaxed);
+    }
+    if (u.on_gpu && !u.in_vram) {
+        // Read where it is, through the import: whatever wrote the guest bytes on the GPU before this is done first - a
+        // copy token's copy is in a batch of transfers still open, which this closes, so that a later copy into the same
+        // memory waits for the read as well.
+        transfer_flush_locked();
+        VkMemoryBarrier rb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        rb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        rb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &rb, 0, nullptr, 0, nullptr);
     }
     if (u.on_gpu) {
         if (u.cpu_copy.map) {
@@ -1586,6 +1599,7 @@ bool defer_upload_locked(Surface& sf, const std::uint8_t* src) {
 // record has the GPU untile it beside. False: no staging for it (upload_surface goes on, waited for at the submission).
 std::atomic<std::uint64_t> g_detile_deferred{0}, g_detile_deferred_bytes{0}, g_detile_pending_gpu{0}, g_detile_at_once{0};
 std::atomic<std::uint64_t> g_detile_pending_gpu_ahead{0};
+std::atomic<std::uint64_t> g_detile_read_early{0};  // ... of them read by the CPU all the same, before the write: uploaded again
 std::atomic<int> g_detile_pending_logged{0};
 bool no_identity_hash(const Surface& sf);
 bool defer_detile_locked(Surface& sf, const std::uint8_t* src, bool compare) {
@@ -1812,8 +1826,8 @@ bool upload_surface(Surface& sf, VkImageAspectFlags aspect, bool first, bool def
         if (g_detile_pending_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
             GxResourceInfo r;
             const bool gx = gx_resource_at(sf.base, std::max<std::size_t>(sf.total_src, 1), &r);
-            host_log("texture: 0x%llx %ux%u vkformat %d (%zu KiB, %s, %s) has a GPU write still to land on its memory: untiled by the GPU "
-                     "through its import", static_cast<unsigned long long>(sf.base), sf.width, sf.height, static_cast<int>(sf.format),
+            host_log("texture: 0x%llx %ux%u vkformat %d (%zu KiB, %s, %s) has a GPU write still to land on its memory: the GPU reads it "
+                     "after that, through its import", static_cast<unsigned long long>(sf.base), sf.width, sf.height, static_cast<int>(sf.format),
                      sf.total_src >> 10, t_force_async ? "made ahead" : first ? "a bind's first upload" : "uploaded again",
                      !gx ? "no GX resource" : r.initial_data ? "made with data" : "made without data");
         }
@@ -1876,6 +1890,13 @@ bool upload_surface(Surface& sf, VkImageAspectFlags aspect, bool first, bool def
     const bool on_gpu = in_vram || (!staged_src && gpu_untile && !g_untile_check && sf.base != tex_probe_base() &&
                                     untile_gpu_available_locked() && gpu_untile_plan(sf, staging.address + staging_offset, passes));
     if (gpu_untile && !on_gpu) g_gpu_untile_declined.fetch_add(1, std::memory_order_relaxed);
+    // A write still to land that the GPU's untile cannot follow (a tiling or an element size it does not take): the CPU reads
+    // the memory now, as it was before the write. It is uploaded again at its next bind in another recording, until one
+    // finds the write landed.
+    if (writes_pending && !on_gpu) {
+        sf.gx_dirty = true;
+        g_detile_read_early.fetch_add(1, std::memory_order_relaxed);
+    }
     DevBuffer cpu_copy;  // BBHOST_GPU_UNTILE=2: the CPU's untile of the same upload, compared later
     if (on_gpu && gpu_untile == 2) {
         VkDeviceSize cpu_offset = 0;
@@ -8149,15 +8170,15 @@ void textures_report() {
         using ull = unsigned long long;
         host_log("texture: detiled on the CPU (BBHOST_TEX_DETILE=%s): made ahead %llu (%llu MiB), each copied into its image once detiled; at "
                  "once %llu, waited for by the submission that copies it; %llu MiB in all, %.1f ms of detiling (made ahead %.1f ms, the longest "
-                 "%.1f; at once %.1f ms, the longest %.1f), %.1f ms of it on the prep pool's threads; untiled by the GPU instead, its source "
-                 "with a GPU write still to land %llu (%llu of them made ahead); compared with the GPU's untile of the same bytes %llu (%s), "
-                 "not comparable %llu",
+                 "%.1f; at once %.1f ms, the longest %.1f), %.1f ms of it on the prep pool's threads; with a GPU write still to land on "
+                 "their memory, read by the GPU after it %llu (%llu of them made ahead), but %llu of them by the CPU before it and uploaded "
+                 "again; compared with the GPU's untile of the same bytes %llu (%s), not comparable %llu",
                  detile::mode_name(detile_mode()), static_cast<ull>(g_detile_deferred.load()), static_cast<ull>(g_detile_deferred_bytes.load() >> 20),
                  static_cast<ull>(g_detile_at_once.load()), static_cast<ull>((g_detiled_bytes[0].load() + g_detiled_bytes[1].load()) >> 20),
                  (g_detile_us[0].load() + g_detile_us[1].load()) / 1000.0, g_detile_us[0].load() / 1000.0, g_detile_us_max[0].load() / 1000.0,
                  g_detile_us[1].load() / 1000.0, g_detile_us_max[1].load() / 1000.0, g_detile_on_pool_us.load() / 1000.0,
                  static_cast<ull>(g_detile_pending_gpu.load()), static_cast<ull>(g_detile_pending_gpu_ahead.load()),
-                 static_cast<ull>(g_detile_compared.load()), untile_gpu_report().c_str(),
+                 static_cast<ull>(g_detile_read_early.load()), static_cast<ull>(g_detile_compared.load()), untile_gpu_report().c_str(),
                  static_cast<ull>(g_detile_not_compared.load()));
         std::uint64_t cp_textures = 0, cp_writes = 0;
         gx_memory_written_counts(&cp_textures, &cp_writes);

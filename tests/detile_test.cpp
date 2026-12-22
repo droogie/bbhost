@@ -4,7 +4,8 @@
 // 8, 12, 16 bytes), widths and heights that are and are not whole tiles,
 // pitches wider than the level, sources cut short (a level that reaches past
 // its slice), and rows split into bands as the untile pool splits them. Then
-// tile and detile round trips, the mode switch, and four mutants of the row
+// tile and detile round trips, linear levels of small elements as the GPU's
+// untile takes them (whole words), the mode switch, and four mutants of the row
 // form's fast paths, each of which a case here must catch. Last, the speed of
 // the row form against the reference on a 2048x2048 BC7 level, 1D thin
 // (printed, not checked: a slow machine must not fail it).
@@ -326,6 +327,60 @@ void addresses_2d() {
     for (std::uint32_t t : {0u, 2u, 3u, 4u, 9u, 10u, 19u}) CHECK(!untile_rows(dst.data(), src.data(), src.size(), t, 8, 8, 4, 0, 8));
 }
 
+// Linear levels as the GPU's untile takes them (gpu_elements_together): the shader's mode 0 written out here
+// (host/shaders/untile.comp: whole words, an element at a time, nothing past the slice), with the pass
+// host/textures.cpp makes of the level - width and pitch divided, element size multiplied - against the reference; and
+// the levels it must refuse, whose rows are not whole words.
+bool words_agree(std::uint32_t esize, std::uint32_t w, std::uint32_t pitch, std::uint32_t h, std::uint32_t together, const std::vector<std::uint8_t>& src) {
+    const std::uint32_t we = w / together, pe = pitch / together, ee = esize * together;
+    std::vector<std::uint8_t> ref(static_cast<std::size_t>(w) * h * esize, 0), got(ref.size(), 0);
+    if (!untile_slice_reference(ref.data(), src.data(), src.size(), 8, w, h, pitch, esize)) return false;
+    for (std::uint32_t y = 0; y < h; ++y) {
+        for (std::uint32_t x = 0; x < we; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * pe + x) * ee;
+            if (off + ee > src.size()) continue;
+            const std::size_t to = (static_cast<std::size_t>(y) * we + x) * ee;
+            for (std::uint32_t k = 0; k < (ee >> 2); ++k) {
+                if (to + k * 4 + 4 <= got.size()) std::memcpy(got.data() + to + k * 4, src.data() + off + k * 4, 4);
+            }
+        }
+    }
+    return got == ref;
+}
+void words(std::mt19937& rng) {
+    int taken = 0, refused = 0, wrong = 0;
+    for (std::uint32_t e : {1u, 2u, 4u, 8u, 16u}) {
+        for (std::uint32_t w : {2u, 4u, 6u, 7u, 64u, 962u, 1920u}) {
+            for (std::uint32_t wider : {0u, 2u, 4u, 61u, 64u}) {
+                const std::uint32_t pitch = w + wider, h = 9;
+                std::vector<std::uint8_t> src(slice_bytes(8, pitch, h, e));
+                for (auto& b : src) b = static_cast<std::uint8_t>(rng());
+                const std::uint32_t n = gpu_elements_together(8, e, w, pitch, 0, 0, src.size(), static_cast<std::uint64_t>(w) * h * e, 1);
+                CHECK((n != 0) == (w * e % 4 == 0 && pitch * e % 4 == 0));
+                if (!n) {
+                    ++refused;
+                    // Taken all the same, it would come out wrong: the refusal is needed.
+                    if (!words_agree(e, w, pitch, h, 4 / e, src)) ++wrong;
+                    continue;
+                }
+                ++taken;
+                CHECK(words_agree(e, w, pitch, h, n, src));
+            }
+        }
+    }
+    CHECK(wrong == refused);
+    // The movies' planes: luma R8, chroma R8G8, 1920 bytes a row each.
+    CHECK(gpu_elements_together(8, 1, 1920, 1920, 0, 0, 1920 * 1080, 1920 * 1080, 1) == 4);
+    CHECK(gpu_elements_together(8, 2, 960, 960, 0, 0, 960 * 540 * 2, 960 * 540 * 2, 1) == 2);
+    // Tiled small elements, places that are not whole words, slices whose sizes are not, an element size nothing takes.
+    CHECK(gpu_elements_together(13, 1, 64, 64, 0, 0, 4096, 4096, 1) == 0 && gpu_elements_together(14, 2, 64, 64, 0, 0, 8192, 8192, 1) == 0);
+    CHECK(gpu_elements_together(8, 1, 64, 64, 2, 0, 4096, 4096, 1) == 0 && gpu_elements_together(8, 1, 64, 64, 0, 2, 4096, 4096, 1) == 0);
+    CHECK(gpu_elements_together(8, 1, 64, 64, 0, 0, 4098, 4096, 2) == 0 && gpu_elements_together(8, 1, 64, 64, 0, 0, 4098, 4096, 1) == 4);
+    CHECK(gpu_elements_together(8, 12, 64, 64, 0, 0, 49152, 49152, 1) == 0);
+    CHECK(gpu_elements_together(13, 8, 5, 8, 0, 0, 512, 320, 1) == 1 && gpu_elements_together(14, 16, 64, 64, 0, 0, 65536, 65536, 6) == 1);
+    std::printf("linear levels as words: %d taken, %d refused\n", taken, refused);
+}
+
 void modes() {
     CHECK(mode_from(nullptr, nullptr) == Mode::kCpu);  // the default, on every device
     CHECK(mode_from("", "") == Mode::kCpu);
@@ -379,6 +434,7 @@ int main() {
     CHECK(bad == 0);
     round_trips(rng);
     addresses_2d();
+    words(rng);
     modes();
     const RowsFn mutants[] = {rows_mutant_order, rows_mutant_bounds, rows_mutant_2d_edge, rows_mutant_2d_bank};
     for (int m = 0; m < 4; ++m) {

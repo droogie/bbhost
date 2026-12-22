@@ -15,8 +15,12 @@ Read from the run:
   frame (both planes) when every frame is shown, one when every second is. On a build older than that counter, the
   same from texture-uploads (every upload; the title's own are few).
 - the first frames: from the player's opening of the movie, the next --frames flips dumped one by one (the game's
-  "dumpseq" request); none may be green - a plane cleared to zero (Y = U = V = 0) shows green, the image's colour
-  where it should be the movie's fade-in from black.
+  "dumpseq <dir> <n> movie" request, made before the movie opens: the flips that show its very first frame are among
+  them); none may be green - a plane cleared to zero (Y = U = V = 0), or read before the first frame's copy has reached
+  its memory, shows green, the image's colour where it should be the movie's fade-in from black. A build older than that
+  request is asked once the opening is seen in its log, which misses the first two frames or so.
+- the planes read by the CPU before their frame's copy had landed (the exit report's count: such a plane shows the frame
+  before until it is uploaded again): none. Not said by a build older than that count.
 
 Writes OUT/report.json and OUT/frames/seq-*.png (the frame's corner at the run's size; the dumps themselves are
 removed once read). Exit 0: both held; 1: one did not; 2: the run could not say (no movie, no media lines).
@@ -38,6 +42,8 @@ import world_baseline  # noqa: E402  (launch_argv)
 MEDIA = re.compile(r"\bmedia: movie-frames=(\d+) .*?texture-uploads=(\d+)(?: texture-uploads-copied=(\d+))?")
 OPENED = re.compile(r"avplayer: (\d+)x(\d+) pitch \d+, ([\d.]+) fps")
 FIRST_FRAME = "avplayer: video frame "
+SEQ_ASKED = re.compile(r"test: frame sequence of \d+ asked for at flip \d+(, from the next movie's opening,)? into ")
+READ_EARLY = re.compile(r"read by the GPU after it (\d+) \(\d+ of them made ahead\), but (\d+) of them by the CPU before it")
 SEQ_DONE = re.compile(r"test: frame sequence (done|stopped, a dump failed) at flip (\d+) \((\d+) frames\)")
 
 
@@ -131,9 +137,10 @@ def main(argv=None):
     with open(log_path, "wb") as logf:
         proc = subprocess.Popen(argv, cwd=str(out), env=env, stdout=logf, stderr=subprocess.STDOUT)
     say("started (%s)" % " ".join(argv))
+    ask(out / "requests", "seq", "dumpseq %s %d movie" % (out / "frames", a.frames))
     opened_at = first_at = None
-    asked_seq = asked_exit = False
-    seen = 0
+    asked_exit = False
+    from_opening = None  # whether this build takes the request ahead of the movie
     text = ""
     while proc.poll() is None:
         time.sleep(0.25)
@@ -142,10 +149,14 @@ def main(argv=None):
         except OSError:
             continue
         now = time.time() - t0
+        if from_opening is None and SEQ_ASKED.search(text):
+            from_opening = SEQ_ASKED.search(text).group(1) is not None
+            if not from_opening:
+                say("an older build: the flips it dumps now are the title's; asked again once the movie opens")
         if opened_at is None and OPENED.search(text):
             opened_at = now
-            ask(out / "requests", "seq", "dumpseq %s %d" % (out / "frames", a.frames))
-            asked_seq = True
+            if not from_opening:
+                ask(out / "requests", "seq", "dumpseq %s %d" % (out / "frames", a.frames))
             say("the movie opened (%s): %d flips dumped from here" % (OPENED.search(text).group(0), a.frames))
         if first_at is None and FIRST_FRAME in text:
             first_at = now
@@ -158,12 +169,12 @@ def main(argv=None):
             say("the game has not exited 120 s after it was asked; stopping it")
             proc.terminate()
             break
-        seen = len(text)
     proc.wait(timeout=60)
     text = log_path.read_text(errors="replace")
     say("ended (exit %s)" % proc.returncode)
 
-    report = {"bbhost": str(Path(a.bbhost).resolve()), "exit": proc.returncode, "movie_opened_s": opened_at, "first_frame_s": first_at}
+    report = {"bbhost": str(Path(a.bbhost).resolve()), "exit": proc.returncode, "movie_opened_s": opened_at, "first_frame_s": first_at,
+              "flips_from_the_opening": bool(from_opening)}
     # Frames given against uploads, from the media lines after the movie's first frame.
     lines = [(m.start(), int(m.group(1)), int(m.group(2)), int(m.group(3)) if m.group(3) is not None else None) for m in MEDIA.finditer(text)]
     start = text.find(FIRST_FRAME)
@@ -183,6 +194,12 @@ def main(argv=None):
             (frames, "%.2f" % per if per is not None else "n/a (an older build)", per_all or 0))
     else:
         say("fewer than two media lines after the movie's first frame: no count")
+    # The planes read too early, from the exit report.
+    verdict_early = None
+    if early := READ_EARLY.search(text):
+        report.update({"planes_with_a_copy_to_land": int(early.group(1)), "planes_read_before_it": int(early.group(2))})
+        verdict_early = int(early.group(2)) == 0
+        say("uploads whose memory a copy had still to reach: %s, read before it by the CPU %s" % (early.group(1), early.group(2)))
     # The first frames: the dumped flips, none green.
     seqs = sorted((out / "frames").glob("seq-*.ppm"))
     shots = []
@@ -199,13 +216,14 @@ def main(argv=None):
         say("%d flips dumped from the opening: %d green (more than a quarter of the frame), the first %s; mean luma %s" %
             (len(shots), len(greens), greens[0]["file"] if greens else "none",
              " ".join("%.0f" % s["luma"] for s in shots[:16])))
-    report["held"] = {"every_frame_uploaded": verdict_upload, "first_frames_not_green": verdict_green}
+    report["held"] = {"every_frame_uploaded": verdict_upload, "first_frames_not_green": verdict_green, "no_plane_read_early": verdict_early}
     (out / "report.json").write_text(json.dumps(report, indent=1) + "\n")
     if verdict_upload is None or verdict_green is None:
         say("NOT SAID: %s" % ("no movie" if first_at is None else "no count" if verdict_upload is None else "no frames"))
         return 2
-    ok = verdict_upload and verdict_green
-    say("%s: every frame uploaded %s, first frames not green %s" % ("HELD" if ok else "FAILED", verdict_upload, verdict_green))
+    ok = verdict_upload and verdict_green and verdict_early is not False
+    say("%s: every frame uploaded %s, first frames not green %s, no plane read early %s" %
+        ("HELD" if ok else "FAILED", verdict_upload, verdict_green, "not said" if verdict_early is None else verdict_early))
     return 0 if ok else 1
 
 

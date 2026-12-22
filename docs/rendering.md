@@ -559,7 +559,10 @@ nothing waits for it, and no texture needs untile scratch in video memory or
 an import of its memory to be read through (`BBHOST_TEX_DETILE`: `gpu`
 untiles each upload on the GPU through untile scratch, as up to v0.2.40;
 `compare` has the GPU untile the same bytes beside the CPU's and compares the
-two once the submission has run). A texture made without data is not uploaded from the memory under it,
+two once the submission has run). Where a copy into a texture's memory has yet
+to run on the GPU - every frame of a movie, copied into its luma and chroma
+textures just before it is drawn - the GPU reads the memory after that copy,
+through its import. A texture made without data is not uploaded from the memory under it,
 which holds nothing of its own - often an older target's pixels: its image is
 cleared to zero, or takes a target drawn there at its size and format
 (`BBHOST_TEX_NODATA=upload` reads the memory as before, `census` counts what
