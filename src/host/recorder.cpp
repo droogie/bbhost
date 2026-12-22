@@ -88,7 +88,7 @@ const char* stream::op_name(stream::Op op) {
                                         "copy to image",  "copy to buffer", "clear",        "reset queries", "begin query", "end query",
                                         "copy queries",   "timestamp",    "bind pipeline",  "bind sets",     "push constants", "update sets",
                                         "dispatch",       "clear depth",  "copy image",     "dispatch indirect", "marker",
-                                        "push buffers",   "list draw",    "execute commands", "list run",      "update buffer",
+                                        "push buffers",   "list draw",    "list run",       "update buffer",
                                         "marker window"};
     static_assert(sizeof(names) / sizeof(names[0]) == static_cast<std::size_t>(stream::Op::kCount), "a name for every op");
     const auto k = static_cast<std::size_t>(op);
@@ -541,9 +541,7 @@ const int g_recorder_spin = [] {
 std::atomic<std::uint64_t> g_list_binds_skipped{0}, g_list_chained{0};
 // The ops between the draws, for a device-loss report (host/gpu_markers.h):
 // while the markers are on, each op the replay records between two draws gets
-// a note and the top-of-pipe marker with its number. Not inside a pass begun
-// for secondary command buffers alone, where the primary records nothing but
-// their execution.
+// a note and the top-of-pipe marker with its number.
 gpu_markers::Ring<4096> g_op_notes;  // under g_op_notes_mu
 std::mutex g_op_notes_mu;
 // The markers' window as the replay has met it (host/gpu_markers.h Window):
@@ -554,7 +552,6 @@ std::mutex g_op_notes_mu;
 std::atomic<bool> g_ops_live{false};
 thread_local std::uint32_t t_after = 0;            // the last draw or dispatch marker replayed on this thread
 thread_local std::uint32_t t_dispatch_marker = 0;  // a dispatch's marker, waiting for its dispatch (the notes' "after")
-thread_local bool t_secondary_pass = false;        // in a pass of secondary command buffers alone
 // BBHOST_MARKER_TRACE=<pipeline prefix>[:<n>] (a check of the marks, with the
 // markers on): after the first n (4) draws of pipelines whose name starts with
 // the prefix ("*": any draw), the ops the replay marks up to the next draw or
@@ -597,7 +594,7 @@ void trace_mark(std::uint32_t value) {  // a draw or dispatch with its marker, r
     }
 }
 // Which ops between draws get the front end's word (host/gpu_markers.h): those where the front end stops or the pass
-// changes - barriers, pass ends and begins, the host's own dispatches, secondaries executed, the presenter's command
+// changes - barriers, pass ends and begins, the host's own dispatches, the presenter's command
 // buffer. Every op is noted all the same. The front end runs on past the others until such an op, so the word it
 // leaves at a loss is one of these as a rule, and the loss report lists the ops after it that had none. What that
 // gives up: where the front end itself was held between two of them (a full queue ahead of it), which a word on every
@@ -619,14 +616,13 @@ bool word_on(Op kind) {
     case Op::kBeginRendering:
     case Op::kDispatch:
     case Op::kDispatchIndirect:
-    case Op::kExecuteCommands:
     case Op::kForeignSubmit:
     case Op::kMarkerWindow: return true;
     default: return false;
     }
 }
 void op_marker(VkCommandBuffer cmd, Op kind, std::uint64_t a = 0, std::uint64_t b = 0, std::uint64_t c = 0) {
-    if (!g_ops_live.load(std::memory_order_relaxed) || t_secondary_pass) return;
+    if (!g_ops_live.load(std::memory_order_relaxed)) return;
     std::uint32_t seq;
     std::string traced;
     {
@@ -676,16 +672,13 @@ void record_marker_window(VkCommandBuffer cmd, std::uint32_t value) {
         t_tracing = false;
     }
 }
-bool secondary_only(VkRenderingFlags flags) {
-    return (flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) && !(flags & VK_RENDERING_CONTENTS_INLINE_BIT_KHR);
-}
 std::uint64_t extent_word(const VkRect2D& r) { return static_cast<std::uint64_t>(r.extent.width) << 32 | r.extent.height; }
 
-// Stage 4b.2: a segment's list packets replayed into a pool thread's secondary
-// command buffer - `dyn` and `prev_dyn` the dynamic offsets of this packet and
-// the one before, its params blocks' places in the pool's region (the packets
-// keep their block indices: one that falls back is spliced as before). Nothing
-// in the packet is written: it may be replayed again.
+// A draw packet replayed into `cmd`. A segment's (stage 4b.2, kListRun): `dyn`
+// and `prev_dyn` the dynamic offsets of this packet and the one before, its
+// params blocks' places in the pool's region (the packets keep their block
+// indices: one that falls back is spliced as before). Nothing in the packet is
+// written: it may be replayed again.
 void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev = nullptr, const std::uint32_t* dyn = nullptr,
                    const std::uint32_t* prev_dyn = nullptr);
 void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, const std::uint32_t* dyn, const std::uint32_t* prev_dyn) {
@@ -703,9 +696,7 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
         vkUpdateDescriptorSets(g.device, static_cast<std::uint32_t>(p.writes.size()), p.writes.data(), 0, nullptr);
     }
     if (p.end_pass) {
-        const bool secondary = t_secondary_pass;
-        t_secondary_pass = false;  // (its end is the primary's again)
-        if (!secondary) op_marker(cmd, Op::kEndRendering, p.end_pass_barrier);
+        op_marker(cmd, Op::kEndRendering, p.end_pass_barrier);
         record_end_rendering(cmd, p.end_pass_barrier);
     }
     if (p.pass_barrier) {
@@ -741,7 +732,6 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
         p.rendering.pStencilAttachment = p.has_stencil ? &p.stencil_att : nullptr;
         op_marker(cmd, Op::kBeginRendering, p.rendering.colorAttachmentCount, p.has_depth, extent_word(p.rendering.renderArea));
         vkCmdBeginRendering(cmd, &p.rendering);
-        t_secondary_pass = secondary_only(p.rendering.flags);
     }
     // (A packet with a pass change, copies or a transfer is never chained: its own work comes between.)
     const bool same_pl = prev && p.pipeline && prev->pipeline == p.pipeline && prev->raster_discard == p.raster_discard && !p.end_pass &&
@@ -915,12 +905,6 @@ void replay_block(const Block& b) {
             t_list_prev_kept = true;
             break;
         }
-        case Op::kExecuteCommands: {
-            const auto* r = reinterpret_cast<const stream::ExecuteCommands*>(p);
-            op_marker(cmd, Op::kExecuteCommands, reinterpret_cast<std::uint64_t>(r->cmd));  // (none in a pass of secondaries alone)
-            vkCmdExecuteCommands(cmd, 1, &r->cmd);
-            break;
-        }
         case Op::kListRun: {
             const auto* r = reinterpret_cast<const stream::ListRun*>(p);
             op_marker(cmd, Op::kListRun, r->n);
@@ -966,9 +950,7 @@ void replay_block(const Block& b) {
             break;
         case Op::kEndRendering: {
             const bool barrier = reinterpret_cast<const stream::Flag*>(p)->value != 0;
-            const bool secondary = t_secondary_pass;
-            t_secondary_pass = false;  // (its end is the primary's again)
-            if (!secondary) op_marker(cmd, Op::kEndRendering, barrier);
+            op_marker(cmd, Op::kEndRendering, barrier);
             record_end_rendering(cmd, barrier);
             break;
         }
@@ -988,7 +970,6 @@ void replay_block(const Block& b) {
             ri.pStencilAttachment = r->has_stencil ? att + r->ncolor + r->has_depth : nullptr;
             op_marker(cmd, Op::kBeginRendering, r->ncolor, r->has_depth, extent_word(r->area));
             vkCmdBeginRendering(cmd, &ri);
-            t_secondary_pass = secondary_only(r->flags);
             break;
         }
         case Op::kFill: {
@@ -1518,8 +1499,8 @@ void recorder_splice_list_packet(std::uint64_t index, std::uint64_t id, const st
 
 // ---- Stage 4b.2: segments (render.cpp lists_segment / host_gpu_splice_segment) ----
 
-// Whether list packet `index` holds a draw a segment's secondary can take as it
-// is: nothing a pass or the stream around it must do - no descriptor writes, no
+// Whether list packet `index` holds a draw a segment can take as it is:
+// nothing a pass or the stream around it must do - no descriptor writes, no
 // pass change, no transfer or copies, no markers - and its draw.
 bool recorder_list_packet_plain(std::uint64_t index) {
     list_packets_make();
@@ -1530,7 +1511,7 @@ bool recorder_list_packet_plain(std::uint64_t index) {
 
 // The dynamic offsets list packet `index` binds its sets with: its params
 // blocks' indices (0, 1) where it binds them (recorder_splice_list_packet's
-// patch, here into `out` for a secondary's own blocks).
+// patch, here into `out` for a segment's own blocks).
 std::uint32_t recorder_list_packet_dynamic(std::uint64_t index, std::uint32_t (&out)[2]) {
     const DrawPacket& p = g_list_packets[index % kListPackets];
     out[0] = p.dynamic[0];
@@ -1538,31 +1519,8 @@ std::uint32_t recorder_list_packet_dynamic(std::uint64_t index, std::uint32_t (&
     return p.dynamic_count;
 }
 
-// A pool thread: a segment's list packet `index` replayed into its secondary
-// command buffer `cmd` (begun for the pass) with dynamic offsets `dyn`, chained
-// to the one replayed before it (`prev`, ~0: none, with its offsets). The
-// packets are not written.
-void recorder_record_segment_draw(VkCommandBuffer cmd, std::uint64_t index, const std::uint32_t* dyn, std::uint64_t prev,
-                                  const std::uint32_t* prev_dyn) {
-    list_packets_make();
-    DrawPacket& p = g_list_packets[index % kListPackets];
-    replay_packet(p, cmd, prev == ~0ull ? nullptr : &g_list_packets[prev % kListPackets], dyn, prev_dyn);
-}
-
-// The command processor: a segment's secondary command buffer executed here,
-// in the pass open (its contents allow it: host_gpu_splice_segment). Handed
-// over at once: bb-record executes it while the walk goes on.
-void recorder_splice_segment(VkCommandBuffer secondary) {
-    if (g_open) g_open->publish();  // one left open goes first, as at a draw's start
-    std::uint8_t* at = append_record(Op::kExecuteCommands, sizeof(stream::ExecuteCommands));
-    put_struct<stream::ExecuteCommands>(at)->cmd = secondary;
-    after_op();
-    publish_block(false);
-}
-
 // The command processor: a segment's list packets replayed here inline, chained
-// (the default; BBHOST_GXVK_SEGMENTS_REPLAY=secondary executes secondaries
-// instead) - `n` of them, packet indices[k] spliced for token ids[k] with
+// - `n` of them, packet indices[k] spliced for token ids[k] with
 // dynamic offsets dyn[k]. Each packet is held from the pool until the recorder
 // has replayed it (recorder_list_packet_free).
 void recorder_splice_list_run(const std::uint64_t* indices, const std::uint64_t* ids, const std::uint32_t (*dyn)[2], std::uint32_t n) {
@@ -1615,7 +1573,6 @@ std::string recorder_op_note_text_locked(const gpu_markers::Note& n) {
     case Op::kUpdateBuffer: std::snprintf(w, sizeof(w), "buffer 0x%llx at %llu, %llu bytes", a, b, c); break;
     case Op::kListDraw: std::snprintf(w, sizeof(w), "list packet %llu (token %llu)", a, b); break;
     case Op::kListRun: std::snprintf(w, sizeof(w), "%llu list packets", a); break;
-    case Op::kExecuteCommands: std::snprintf(w, sizeof(w), "secondary 0x%llx", a); break;
     case Op::kBindPipeline: std::snprintf(w, sizeof(w), "pipeline 0x%llx (%s)", a, b == VK_PIPELINE_BIND_POINT_COMPUTE ? "compute" : "graphics"); break;
     case Op::kBindSets:
         std::snprintf(w, sizeof(w), "set 0x%llx and %llu more from %llu (%s)", a, (c & 0xffffffffu) ? (c & 0xffffffffu) - 1 : 0, c >> 32,

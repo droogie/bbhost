@@ -1537,31 +1537,6 @@ void segment_give_back(std::uint64_t id) {
         timed ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()) + 1 : 0, !ok);
 }
 
-// BBHOST_GXVK_SEGMENTS_FLAGS=needed: whether the next GX-native draw token after
-// the packets from p (none between that the command processor does in order)
-// is the first member of a segment ready to splice - the draw before it begins
-// its pass able to hold the segment's secondary.
-bool segment_follows_next(const std::uint32_t* p) {
-    const auto* end = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(t_cb_hi));
-    for (int packets = 0; packets < 8 && p + 1 < end; ++packets) {
-        const std::uint32_t hdr = p[0];
-        if ((hdr >> 30) != 3) return false;
-        const std::size_t cnt = ((hdr >> 16) & 0x3fff) + 1;
-        if (p + 1 + cnt > end) return false;
-        const std::uint32_t op = (hdr >> 8) & 0xff;
-        const std::uint32_t* body = p + 1;
-        if (op == kNop && cnt >= 3 && body[0] == kGxNativeMagic) {
-            std::uint32_t count = 0;
-            std::uint64_t word = 0;
-            const std::uint64_t next = body[1] | (static_cast<std::uint64_t>(body[2]) << 32);
-            return hle_gx_native_fed(next) && host_gpu_segment_ids(next, &count, &word) != nullptr;  // (a draw the pool never saw: no segment)
-        }
-        if (list_split_of(op, body, cnt) >= 0) return false;
-        p += 1 + cnt;
-    }
-    return false;
-}
-
 // Draw tokens the pool was never given (stored while it rested), counted
 // on this thread and handed to the splice's report in batches.
 void unfed_token() {
@@ -2191,12 +2166,9 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     if (lists_census) {
                         if (const GxDrawObjects* o = hle_gx_trace_objects()) gxvk_lists::cp_draw_begin(*in, *o);
                     }
-                    const bool flags_needed = host_gpu_segment_flags_needed();
-                    if (flags_needed) host_gpu_segment_follows(segment_follows_next(b + n));
                     const bool compare = gxvk_lists::splice_compare() || host_gpu_splice_compares();
                     if (compare) host_gpu_splice_compare_begin(token_id);
                     native_draw(in, "native");
-                    if (flags_needed) host_gpu_segment_follows(false);
                     if (compare) host_gpu_splice_compare(token_id);
                     if (lists_census) gxvk_lists::cp_draw_end();
                     // The run commit resting (list_resolve::run_resting, its duty): no fork - the run's draws are

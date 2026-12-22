@@ -4766,7 +4766,7 @@ struct Candidate {
     std::uint32_t family = 0, queues = 0;
     std::uint32_t compute_family = UINT32_MAX;  // a family with compute and no graphics
     std::uint32_t xfer_family = UINT32_MAX;     // a family with transfer and neither graphics nor compute
-    bool sparse = false, maint8 = false, maint7 = false, swapchain = false, push = false, fault = false, checkpoints = false, buffer_marker = false;
+    bool sparse = false, maint8 = false, swapchain = false, push = false, fault = false, checkpoints = false, buffer_marker = false;
     bool memory_fd = false, dma_buf = false;
     bool address_report = false;  // VK_EXT_device_address_binding_report (BBHOST_VA_TRACE=2)
     int type_rank = 0;
@@ -4802,7 +4802,6 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             if (std::strcmp(e.extensionName, "VK_EXT_external_memory_host") == 0) host_import = true;
             if (std::strcmp(e.extensionName, "VK_EXT_memory_budget") == 0) memory_budget = true;
             if (std::strcmp(e.extensionName, "VK_KHR_maintenance8") == 0) c.maint8 = true;
-            if (std::strcmp(e.extensionName, "VK_KHR_maintenance7") == 0) c.maint7 = true;
             if (std::strcmp(e.extensionName, "VK_KHR_push_descriptor") == 0) c.push = true;
             if (std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) c.swapchain = true;
             if (std::strcmp(e.extensionName, "VK_EXT_device_fault") == 0) c.fault = true;
@@ -5228,7 +5227,6 @@ bool init_locked() {
         g.xfer_family = c.xfer_family;
         g.has_sparse = c.sparse;
         g.has_maint8 = c.maint8;
-        g.has_maint7 = c.maint7;  // (the feature asked below)
         g.has_push_descriptor = c.push;
         g.has_device_fault = c.fault;
         // Kept quietly (BBHOST_VA_KEEP) where the device reports its faults and is not NVIDIA's.
@@ -5665,8 +5663,6 @@ bool init_locked() {
              one_queue && one_queue[0] == '1' ? " (BBHOST_VK_QUEUES=1)" : "");
     std::vector<const char*> dext = {"VK_EXT_external_memory_host"};
     if (g.has_maint8) dext.push_back("VK_KHR_maintenance8");
-    if (g.has_maint7 && !segments_secondary()) g.has_maint7 = false;  // (asked only for stage 4b.2's secondaries)
-    if (g.has_maint7) dext.push_back("VK_KHR_maintenance7");
     if (g.has_push_descriptor) dext.push_back("VK_KHR_push_descriptor");
     // VK_EXT_device_fault: on a device loss the driver can tell us the faulting
     // address and what it was doing, which is the difference between "the GPU
@@ -5742,21 +5738,6 @@ bool init_locked() {
         if (q8.maintenance8) {
             fm8.pNext = f13.pNext;
             f13.pNext = &fm8;
-        }
-    }
-    // Stage 4b.2's segments: a pass holds the command processor's own draws and
-    // the pool's secondary command buffers both (VK_RENDERING_CONTENTS_INLINE_BIT_KHR).
-    VkPhysicalDeviceMaintenance7FeaturesKHR fm7{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR};
-    if (g.has_maint7) {
-        VkPhysicalDeviceMaintenance7FeaturesKHR q7{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR};
-        VkPhysicalDeviceFeatures2 qf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-        qf.pNext = &q7;
-        vkGetPhysicalDeviceFeatures2(g.phys, &qf);
-        g.has_maint7 = q7.maintenance7 == VK_TRUE;
-        if (g.has_maint7) {
-            fm7.maintenance7 = VK_TRUE;
-            fm7.pNext = f13.pNext;
-            f13.pNext = &fm7;
         }
     }
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT feds3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
@@ -6562,7 +6543,7 @@ bool init_locked() {
              g.subgroup_stages, (g.subgroup_stages & VK_SHADER_STAGE_VERTEX_BIT) ? "vertex " : "",
              (g.subgroup_stages & VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT) ? "tess-eval " : "",
              (g.subgroup_stages & VK_SHADER_STAGE_COMPUTE_BIT) ? "compute" : "", g.host_pointer_align,
-             g.has_maint8 ? (g.has_maint7 ? ", maintenance7, maintenance8" : ", maintenance8") : g.has_maint7 ? ", maintenance7" : "",
+             g.has_maint8 ? ", maintenance8" : "",
              g.present_capable ? ", presentable" : "",
              g.has_tessellation ? ", tessellation" : "");
     // Before g.ok: the precompile workers wait for it, and their first

@@ -600,9 +600,6 @@ struct Gpu {
     VkPipelineCache run_cache = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
     bool has_maint8 = false;
-    // VK_KHR_maintenance7's feature on: a render pass instance may hold inline
-    // commands and secondary command buffers both (stage 4b.2's segments).
-    bool has_maint7 = false;
     // Vulkan 1.3's pipelineCreationCacheControl: a pipeline can be asked for
     // only if the pipeline cache already has it (VK_PIPELINE_CREATE_FAIL_ON_
     // PIPELINE_COMPILE_REQUIRED_BIT), which answers without compiling.
@@ -666,8 +663,8 @@ struct Gpu {
     VkDeviceMemory ubo_mem = VK_NULL_HANDLE;
     void* ubo_map = nullptr;
     // Stage 4b.2's segments: the params blocks past the slots' ring that the
-    // pool's threads write for the secondary command buffers they record (the
-    // same buffer, so the sets' params descriptor is theirs too), as block
+    // pool's threads write for the segments they build (the same buffer, so
+    // the sets' params descriptor is theirs too), as block
     // indices (kParamsStride each); 0 blocks without the segments.
     std::uint32_t ubo_list_base = 0, ubo_list_blocks = 0;
     std::uint32_t queued = 0;   // params/descriptor slots used in the current command buffer
@@ -1706,11 +1703,10 @@ struct ListNotes {
     std::uint32_t call_frame = 0;    // the game's frame of its GX call (GxDrawObjects::call_frame: which of two views that take turns)
     std::uint64_t set_key[2] = {};
     VkDescriptorSet set[2] = {};
-    std::uint64_t set_serial[2] = {};  // stage 4b.2: the cached sets' making (a secondary binds the very set)
+    std::uint64_t set_serial[2] = {};  // stage 4b.2: the cached sets' making (a segment binds the very set)
     // Stage 4b.2: its pass's attachments' formats as begin_pass makes the pass
     // (colour slots up to the last bound, a gap UNDEFINED; depth and stencil),
-    // for a segment's secondary command buffer's inheritance (`formats_ok`:
-    // noted).
+    // for a segment's members, which share them (`formats_ok`: noted).
     std::uint32_t ncolor = 0;
     VkFormat color_fmt[8] = {};
     VkFormat depth_fmt = VK_FORMAT_UNDEFINED, stencil_fmt = VK_FORMAT_UNDEFINED;
@@ -2912,13 +2908,8 @@ void lists_thread_end();  // a pool thread ending: its commits' statistics and t
 const char* list_config_refused_at_start(bool bindless);
 // Stage 4b.2 (BBHOST_GXVK_LISTS=segments): a pool thread cuts list record
 // `rec` (host/gxvk_lists_internal.h ListRec) into segments and builds each -
-// its draws' params blocks and merged notes, and with
-// BBHOST_GXVK_SEGMENTS_REPLAY=secondary a secondary command buffer (render.cpp).
+// its draws' params blocks and merged notes (render.cpp).
 void lists_segment(std::uint32_t rec);
-// Whether the segments run as secondary command buffers: only then does the
-// device get VK_KHR_maintenance7, for passes that hold them and the command
-// processor's draws both (settled before the device is made).
-bool segments_secondary();
 // BBHOST_SAMPLER_FIXES (on unless 0; textures.cpp): a sampler's state within
 // what the device allows - MIRROR_CLAMP_TO_EDGE with its feature (else
 // MIRRORED_REPEAT), maxLod at or above minLod, the LOD bias within
@@ -3811,16 +3802,11 @@ bool recorder_list_packet_free(std::uint64_t index);
 std::string recorder_list_report();  // chained list packets replayed, and the binds they left out
 void recorder_splice_list_packet(std::uint64_t index, std::uint64_t id, const std::uint32_t* params_offsets, std::uint32_t nparams);
 // Stage 4b.2 (render.cpp lists_segment, host_gpu_splice_segment): whether a
-// list packet is a plain draw a segment's secondary takes as it is; its
-// dynamic offsets' count and values (its params blocks' indices); a
-// segment's packets replayed into a pool thread's secondary command buffer,
-// chained, with their params blocks' offsets in the pool's region; and the
-// secondary executed at the command processor's place in the stream.
+// list packet is a plain draw a segment takes as it is; and its dynamic
+// offsets' count and values (its params blocks' indices).
 bool recorder_list_packet_plain(std::uint64_t index);
 bool recorder_packet_replayed(std::uint64_t number);  // the recorder replayed draw packet `number`
 std::uint32_t recorder_list_packet_dynamic(std::uint64_t index, std::uint32_t (&out)[2]);
-void recorder_record_segment_draw(VkCommandBuffer cmd, std::uint64_t index, const std::uint32_t* dyn, std::uint64_t prev, const std::uint32_t* prev_dyn);
-void recorder_splice_segment(VkCommandBuffer secondary);
 void recorder_splice_list_run(const std::uint64_t* indices, const std::uint64_t* ids, const std::uint32_t (*dyn)[2], std::uint32_t n);
 // The draw draw_impl is resolving, its packet started now if it has none
 // (render.cpp): a region copy made while its images are prefetched goes in it

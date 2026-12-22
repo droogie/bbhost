@@ -72,9 +72,8 @@ inline bool splice_compare() { return pool_mode() == 6; }
 // context finished into segments - the draws after a run's first, of one
 // list, into the same targets, with nothing between their tokens the command
 // processor does in order - and builds each segment of committed draws on its
-// own thread (render.cpp lists_segment): replayed inline by the recorder, or
-// with BBHOST_GXVK_SEGMENTS_REPLAY=secondary recorded into a secondary command
-// buffer. The command processor checks a segment once at its first token and
+// own thread (render.cpp lists_segment), replayed inline by the recorder. The
+// command processor checks a segment once at its first token and
 // splices it with one op (host_gpu_splice_segment); a run's first draw is
 // spliced or drawn as splice does. segments-compare: every draw drawn in order,
 // each draw of a segment that would have been spliced compared with its

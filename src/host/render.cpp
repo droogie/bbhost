@@ -650,46 +650,10 @@ struct Pass {
     // Its attachments a draw of it has written so far: bit t colour slot t, bit
     // 8 depth or stencil (the feedback census, note_feedback_loops).
     std::uint32_t written = 0;
-    // Stage 4b.2: what it may hold (VkRenderingInfo::flags: the command
-    // processor's draws, the segments' secondary command buffers, or both with
-    // VK_KHR_maintenance7), and its attachments as begun, so that without
-    // maintenance7 it can be ended and begun again holding the other kind.
-    VkRenderingFlags flags = 0;
-    std::uint32_t ncolor = 0;
-    VkRenderingAttachmentInfo colors[8] = {};
-    VkRenderingAttachmentInfo depth{}, stencil{};
-    bool has_depth = false, has_stencil = false;
 };
 Pass g_pass;
-// Stage 4b.2: how a segment is replayed. By default its packets are replayed by
-// the recorder into the command buffer itself (one op, kListRun), and passes
-// hold inline contents only. BBHOST_GXVK_SEGMENTS_REPLAY=secondary records them
-// into a secondary command buffer on the pool instead, which the recorder
-// executes: a pass then begins with inline and secondary contents both where the
-// device mixes them (VK_KHR_maintenance7, asked only then;
-// BBHOST_GXVK_SEGMENTS_MIXED=0 acts out a device that does not), and is ended
-// and begun again around them where it does not. On an RTX 4070 the two did as
-// well as each other within noise, inline with a little less GPU and pool time.
-const bool g_seg_inline = [] {
-    const char* e = std::getenv("BBHOST_GXVK_SEGMENTS_REPLAY");
-    return !(e && std::strcmp(e, "secondary") == 0);
-}();
-bool segments_mixed() {
-    static const bool off = [] {
-        const char* e = std::getenv("BBHOST_GXVK_SEGMENTS_MIXED");
-        return e && e[0] == '0';
-    }();
-    return gxvk_lists::segments() && g.has_maint7 && !off && !g_seg_inline;
-}
-constexpr VkRenderingFlags kPassMixed = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT | VK_RENDERING_CONTENTS_INLINE_BIT_KHR;
-// Which passes begin able to hold secondaries (BBHOST_GXVK_SEGMENTS_FLAGS): every pass (all), or only one whose first
-// draw a ready segment follows in the stream (needed: the walk says so, t_segment_follows) - another that meets a
-// segment later is begun again for it.
-const bool g_seg_flags_all = [] {
-    const char* e = std::getenv("BBHOST_GXVK_SEGMENTS_FLAGS");
-    return !(e && std::strcmp(e, "needed") == 0);
-}();
-thread_local bool t_segment_follows = false;
+// Stage 4b.2: a segment's packets are replayed by the recorder into the
+// command buffer itself (one op, kListRun); passes hold inline contents only.
 // BBHOST_DRAW_CENSUS=2 (draw_impl): this draw's constant buffers' bytes, hashed - each stage's first eight - for what
 // repeats from frame to frame (a shadow map's casters) and from draw to draw (one mesh drawn many times).
 const int g_draw_census = [] {
@@ -733,8 +697,6 @@ bool run_commit_with_arena() {
     return (turn & 1) != 0;
 }
 thread_local std::uint32_t t_census_cbs[2];
-// Passes ended and begun again for the other kind of contents (no maintenance7): [0] for a segment, [1] for a draw.
-std::atomic<std::uint64_t> g_pass_restarts[2] = {};
 const std::string* g_pass_profile_name = nullptr;  // the profile name of the draw beginning the next pass (BBHOST_GPU_PROFILE=3)
 
 // ---- Lazy pass barriers (BBHOST_PASS_BARRIERS=lazy; off by default) ----
@@ -1061,13 +1023,13 @@ struct CachedSet {
     VkDescriptorPool pool = VK_NULL_HANDLE;
     std::vector<std::uint64_t> material;  // what the key hashes, compared on a hit
     // Its making's number: a set dropped, freed and made again with the same
-    // content can come back with the same handle, and a secondary command
-    // buffer recorded with the old one is not valid with the new (stage 4b.2).
+    // content can come back with the same handle, and a segment built with the
+    // old one is not to bind the new (stage 4b.2).
     std::uint64_t serial = 0;
     // Stage 4b.2: its writes go into the draw packet that made it, applied when
-    // the recorder replays that packet - a secondary binding it before then is
-    // made invalid by the write. The packet's number plus one (0: written in
-    // place already; ~0: not known yet, the packet not started).
+    // the recorder replays that packet - a segment's member binds it only once
+    // they are in (set_cache_ready_locked). The packet's number plus one (0:
+    // written in place already; ~0: not known yet, the packet not started).
     std::uint64_t written_by = 0;
 };
 std::unordered_map<std::uint64_t, CachedSet> g_cached_sets;                     // under g.mu
@@ -14543,11 +14505,7 @@ void end_pass_for_draw_locked() {
 // `hazard`: the draw samples a target written since the last barrier (lazy
 // pass barriers), so the barrier is paid before it, inside a pass or not.
 void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
-    // (Stage 4b.2 without maintenance7: a pass begun for a segment's secondary command buffers holds no draw of
-    // the command processor's - it ends here and begins again, its attachments loaded.)
-    const bool secondary_only = (g_pass.flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) && !(g_pass.flags & VK_RENDERING_CONTENTS_INLINE_BIT_KHR);
-    if (g_pass.active && g_pass.key == key && !hazard && !secondary_only) return;
-    if (g_pass.active && g_pass.key == key && !hazard && secondary_only) g_pass_restarts[1].fetch_add(1, std::memory_order_relaxed);
+    if (g_pass.active && g_pass.key == key && !hazard) return;
     transfer_flush_locked();
     if (hazard && g_pass.active && g_pass.key == key) g_barriers_mid_pass.fetch_add(1, std::memory_order_relaxed);
     end_pass_for_draw_locked();
@@ -14663,14 +14621,6 @@ void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
         ri.pDepthAttachment = &depth;
         if (s.depth->format != VK_FORMAT_D32_SFLOAT && s.depth->format != VK_FORMAT_D16_UNORM) ri.pStencilAttachment = &stencil;
     }
-    ri.flags = segments_mixed() && (g_seg_flags_all || t_segment_follows) ? kPassMixed : 0;  // stage 4b.2: the segments' secondaries too
-    g_pass.flags = ri.flags;
-    g_pass.ncolor = std::min<std::uint32_t>(ri.colorAttachmentCount, 8);
-    for (std::uint32_t k = 0; k < g_pass.ncolor; ++k) g_pass.colors[k] = colors[k];
-    g_pass.has_depth = ri.pDepthAttachment != nullptr;
-    g_pass.has_stencil = ri.pStencilAttachment != nullptr;
-    if (g_pass.has_depth) g_pass.depth = depth;
-    if (g_pass.has_stencil) g_pass.stencil = stencil;
     if (g.profile_passes && g_pass_profile_name) {
         // The pass's size and attachments beside its first draw's pipeline:
         // which passes are the render size's, and how many targets they write.
@@ -31993,7 +31943,7 @@ static bool draw_impl(const GpuDraw& d) {
             return false;
         }
         run->list->pass_key = pass_key(s);
-        // Stage 4b.2: the pass's attachments' formats, as begin_pass makes the pass (a segment's inheritance).
+        // Stage 4b.2: the pass's attachments' formats, as begin_pass makes the pass (a segment's members share them).
         if (gxvk_lists::segments()) {
             ListNotes& ln = *run->list;
             int last = -1;
@@ -33955,7 +33905,7 @@ namespace {
 
 // A commit's state, in one word with its token's id (lc_word): the pool's
 // commit (committing, then committed or not), a segment's builder (stage 4b.2:
-// building while it records the draw into a segment's secondary, then
+// building while it takes the draw into a segment, then
 // segment), and the command processor's per-draw splice (taken). A claim is a
 // compare-and-swap of the whole word, so a record taken again for a newer
 // token is never claimed for an older one.
@@ -34149,8 +34099,6 @@ std::atomic<std::uint64_t> g_sg_compared{0};
 // The open run's target names (the command processor's thread), worked out again only when its first draw's
 // inputs change.
 const std::uint32_t* run_names_of(const RunTargets& m);
-// Stage 4b.2 without maintenance7: the open pass begun again to hold the other kind of contents (below).
-void pass_restart_locked(VkRenderingFlags flags);
 
 }  // namespace
 
@@ -34799,9 +34747,6 @@ bool host_gpu_splice(std::uint64_t id) {
     for (std::uint32_t k = 0; k < n.ngx; ++k) {
         if (!g_list_gx.splice(n.gx_seg[k], n.gx_lap[k], g.flushes)) return fall(kSwArena);
     }
-    // (Stage 4b.2 without maintenance7: a pass begun for segments holds no inline draw - begun again for it.)
-    if ((g_pass.flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) && !(g_pass.flags & VK_RENDERING_CONTENTS_INLINE_BIT_KHR))
-        pass_restart_locked(0);
     std::uint32_t offsets[2] = {};
     for (std::uint32_t k = 0; k < n.params.n; ++k) {
         VkDescriptorBufferInfo out{};
@@ -35184,10 +35129,8 @@ std::string host_gpu_splice_compare_report() {
 // copies in the list arena - with the members' notes merged. At the first
 // member's token the command processor checks the stream (the members' tokens
 // follow as recorded), then the segment once as splice checks a draw, and
-// appends one op: by default the recorder replays the members' list packets
-// from it, chained (g_seg_inline); with BBHOST_GXVK_SEGMENTS_REPLAY=secondary
-// the builder has recorded them into a secondary command buffer of its own,
-// which the op executes. The members' tokens that follow are given back
+// appends one op, from which the recorder replays the members' list packets,
+// chained. The members' tokens that follow are given back
 // without a take. A segment whose checks fail gives its members back to the
 // per-draw splice, counted by why.
 
@@ -35200,7 +35143,7 @@ const std::uint32_t kSegMin = [] {
     return static_cast<std::uint32_t>(n < 2 ? 2 : n > 255 ? 255 : n);
 }();
 // BBHOST_GXVK_SEGMENTS_SPLICE=0 (a diagnostic): the segments built, none spliced - their draws back to their own
-// splices - to tell the passes' contents flags and the pool's work apart from the secondaries' execution.
+// splices - to tell the pool's work apart from the segments' replay.
 const bool g_seg_splice_off = [] {
     const char* e = std::getenv("BBHOST_GXVK_SEGMENTS_SPLICE");
     return e && e[0] == '0';
@@ -35262,9 +35205,8 @@ struct Segment {
         std::uint32_t n;
     };
     std::vector<VsOther> vs_other;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
     std::uint64_t serial = 0;  // spliced into this recording
-    std::uint32_t dyn[kSegMost][2] = {};  // replayed inline: each member's dynamic offsets
+    std::uint32_t dyn[kSegMost][2] = {};  // each member's dynamic offsets, for its replay
     bool all_clears = false;  // S4: a tessellated member (ListNotes::all_clears): spliced only where no clear is owed
     bool tess = false;        // S4: a tessellated member (BBHOST_GXVK_LISTS_TESS=2 compares the segment)
     bool heap = false;        // S5: a member's vertex records copied from GX's upload heap (ListNotes::heap)
@@ -35301,9 +35243,8 @@ struct Segment {
     }
 };
 
-// A pool thread's segments and the command pool their secondaries come from.
+// A pool thread's segments.
 struct SegRing {
-    VkCommandPool pool = VK_NULL_HANDLE;
     Segment segs[kSegRing];
     std::uint32_t next = 0;
 };
@@ -35388,13 +35329,12 @@ enum SegNot : int {
     kSnClaimed,    // the command processor took it first
     kSnNoRecord,   // no free segment record
     kSnParams,     // no room in the params region
-    kSnRecording,  // its secondary could not be recorded
     kSnGone,       // a cached set it binds left the cache since its commit, or it is too old to be spliced
     kSegNots
 };
 const char* const kSegNotName[kSegNots] = {"a run's first", "not committed", "still committing", "apart",     "other targets",
                                            "not plain",     "too short",     "taken first",      "no record", "no params room",
-                                           "recording",     "a set gone"};
+                                           "a set gone"};
 // Why a segment was not spliced at its first member's token.
 enum SegFall : int {
     kSfStream,       // the stream does not hold its tokens one after another as recorded
@@ -35431,20 +35371,13 @@ std::atomic<std::uint64_t> g_sg_fall[kSegFalls] = {}, g_sg_fall_draws{0};
 std::atomic<std::uint64_t> g_sg_skipped{0}, g_sg_skip_ns{0}, g_sg_skip_timed{0}, g_sg_skip_lost{0};
 
 SegRing& seg_ring() {
-    if (!t_seg_ring) {
-        t_seg_ring = new SegRing;
-        VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        ci.queueFamilyIndex = g.family;
-        if (vkCreateCommandPool(g.device, &ci, nullptr, &t_seg_ring->pool) != VK_SUCCESS) t_seg_ring->pool = VK_NULL_HANDLE;
-    }
+    if (!t_seg_ring) t_seg_ring = new SegRing;
     return *t_seg_ring;
 }
 
 // A segment record of this pool thread's to build into (its state building, its
-// generation new), with a secondary command buffer; null when none is free.
+// generation new); null when none is free.
 Segment* take_segment(SegRing& ring) {
-    if (!ring.pool && !g_seg_inline) return nullptr;
     const std::uint64_t completed = g_completed_submits_seen.load(std::memory_order_acquire);
     const std::uint64_t flip = hle_video_flip_count();
     for (std::uint32_t t = 0; t < kSegRing; ++t) {
@@ -35457,17 +35390,6 @@ Segment* take_segment(SegRing& ring) {
         if (!reuse || !sg.word.compare_exchange_strong(w, sg_word(sg.gen + 1, kSgBuilding), std::memory_order_acq_rel)) continue;
         ++sg.gen;
         ring.next = (at + 1) % kSegRing;
-        if (!sg.cmd && !g_seg_inline) {
-            VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-            ai.commandPool = ring.pool;
-            ai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
-            ai.commandBufferCount = 1;
-            if (vkAllocateCommandBuffers(g.device, &ai, &sg.cmd) != VK_SUCCESS) {
-                sg.cmd = VK_NULL_HANDLE;
-                sg.word.store(sg_word(sg.gen, kSgFree), std::memory_order_release);
-                return nullptr;
-            }
-        }
         return &sg;
     }
     return nullptr;
@@ -35494,7 +35416,7 @@ bool tokens_follow(const gxvk_lists::detail::ListRec& r, std::uint32_t k) {
 }
 
 // The members [m0, m1] of list record `r` (their commits' words `words`) made a
-// segment: claimed, recorded into a secondary, their notes merged, made ready.
+// segment: claimed, their cached sets checked, their notes merged, made ready.
 void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* words, std::uint32_t m0, std::uint32_t m1) {
     ListCommit* const all = g_list_commits;
     SegRing& ring = seg_ring();
@@ -35547,24 +35469,10 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         at += lp.n;
     }
     __builtin_ia32_sfence();  // the blocks leave this core's write-combining buffers before the GPU reads them
-    // The secondary, begun for its pass: the attachments' formats as begin_pass makes it.
-    const ListNotes& hn = all[r.id[m0] & (kListCommits - 1)].notes;
-    VkCommandBufferInheritanceRenderingInfo inh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO};
-    inh.colorAttachmentCount = hn.ncolor;
-    inh.pColorAttachmentFormats = hn.color_fmt;
-    inh.depthAttachmentFormat = hn.depth_fmt;
-    inh.stencilAttachmentFormat = hn.stencil_fmt;
-    inh.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-    VkCommandBufferInheritanceInfo ii{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
-    ii.pNext = &inh;
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
-    bi.pInheritanceInfo = &ii;
-    if (!g_seg_inline && vkBeginCommandBuffer(sg.cmd, &bi) != VK_SUCCESS) return drop(kSnRecording);
-    // Each member recorded under the readers' lock, the cached sets it binds checked first: a set leaves the cache
-    // only with the lock taken exclusive, and is freed only after that, once the recording then current has run. One
-    // that left since its member's commit - or was made again since, even with the same handle - ends the segment
-    // before that member; so does a member too old to be spliced (what it binds may be gone).
+    // Each member's cached sets checked under the readers' lock: a set leaves the cache only with the lock taken
+    // exclusive, and is freed only after that, once the recording then current has run. One that left since its
+    // member's commit - or was made again since, even with the same handle - ends the segment before that member; so
+    // does a member too old to be spliced (what it binds may be gone).
     const std::uint64_t flip = hle_video_flip_count();
     std::uint32_t recorded = 0;
     for (; recorded < n; ++recorded) {
@@ -35573,22 +35481,13 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         cache_rw::Read rd;
         bool live = c.flip + kListMaxAge >= flip;
         // (And written: a set the command processor made writes in the packet that made it, applied when the recorder
-        // replays it; bound here before that, the write would make the secondary invalid.)
+        // replays it.)
         for (int i = 0; i < 2 && live; ++i) {
             if (c.notes.set[i]) live = set_cache_ready_locked(c.notes.set_key[i], c.notes.set[i], c.notes.set_serial[i]);
         }
         if (!live) break;
-        if (g_seg_inline) {  // (replayed by the recorder at the splice)
-            sg.dyn[recorded][0] = dyn[recorded][0];
-            sg.dyn[recorded][1] = dyn[recorded][1];
-            continue;
-        }
-        recorder_record_segment_draw(sg.cmd, index, dyn[recorded], recorded ? r.id[m0 + recorded - 1] & (kListCommits - 1) : ~0ull,
-                                     recorded ? dyn[recorded - 1] : nullptr);
-    }
-    if (!g_seg_inline) {
-        if (vkEndCommandBuffer(sg.cmd) != VK_SUCCESS) return drop(kSnRecording);
-        write_combine_fence();  // the commands in memory before another thread submits them
+        sg.dyn[recorded][0] = dyn[recorded][0];  // (replayed by the recorder at the splice)
+        sg.dyn[recorded][1] = dyn[recorded][1];
     }
     if (recorded < kSegMin) return drop(kSnGone);
     give_back(recorded, n - recorded, kSnGone);
@@ -35708,39 +35607,6 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
                              std::memory_order_relaxed);
 }
 
-// Without maintenance7: the open pass ended and begun again to hold the other
-// kind of contents (`flags`: secondary command buffers for a segment, or
-// inline for a draw the command processor splices alone) - its attachments
-// loaded, their writes before ordered against those after.
-void pass_restart_locked(VkRenderingFlags flags) {
-    rec().end_rendering(false);
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    const VkPipelineStageFlags st =
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    rec().pipeline_barrier(st, st, VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, nullptr, 0, nullptr);
-    VkRenderingAttachmentInfo colors[8];
-    for (std::uint32_t k = 0; k < g_pass.ncolor; ++k) {
-        colors[k] = g_pass.colors[k];
-        colors[k].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    }
-    VkRenderingAttachmentInfo depth = g_pass.depth, stencil = g_pass.stencil;
-    depth.loadOp = stencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    ri.flags = flags;
-    ri.renderArea = {{0, 0}, g_pass.extent};
-    ri.layerCount = 1;
-    ri.colorAttachmentCount = g_pass.ncolor;
-    ri.pColorAttachments = colors;
-    ri.pDepthAttachment = g_pass.has_depth ? &depth : nullptr;
-    ri.pStencilAttachment = g_pass.has_stencil ? &stencil : nullptr;
-    rec().begin_rendering(ri);
-    g_pass.flags = ri.flags;
-    g_pass_restarts[(flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
-}
-
 // A segment that will not be spliced: dropped (its record free to be taken
 // again), its members given back to the per-draw splice - unless compared, in
 // which case they stay the segment's and are compared as they are drawn.
@@ -35777,8 +35643,6 @@ bool segment_release_member(std::uint64_t id) {
 }  // namespace
 
 namespace gpu {
-bool segments_secondary() { return gxvk_lists::segments() && !g_seg_inline; }
-
 void lists_segment(std::uint32_t rec) {
     using namespace gxvk_lists::detail;
     ListRec& r = g_recs[rec % kRecs];
@@ -35979,19 +35843,10 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     // Vertex data as recorded: the members' dynamic buffers' bytes as the stream has them here (no copy-back comes
     // between a segment's members: it would be the command processor's to make in order).
     if (!sg.fills.empty()) list_fills_make_locked(sg.fills.data(), static_cast<std::uint32_t>(sg.fills.size()));
-    if (g_seg_inline) {
-        // Replayed by the recorder into the command buffer itself, chained (a pass begun for secondaries ends first).
-        if ((g_pass.flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) && !(g_pass.flags & VK_RENDERING_CONTENTS_INLINE_BIT_KHR))
-            pass_restart_locked(0);
-        static thread_local std::uint64_t index[kSegMost];
-        for (std::uint32_t k = 0; k < sg.count; ++k) index[k] = sg.ids[k] & (kListCommits - 1);
-        recorder_splice_list_run(index, sg.ids, sg.dyn, sg.count);
-    } else {
-        // Its pass holds secondary command buffers - begun so with maintenance7; without, ended and begun again so.
-        if (!(g_pass.flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT))
-            pass_restart_locked(segments_mixed() ? kPassMixed : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
-        recorder_splice_segment(sg.cmd);
-    }
+    // Replayed by the recorder into the command buffer itself, chained.
+    static thread_local std::uint64_t index[kSegMost];
+    for (std::uint32_t k = 0; k < sg.count; ++k) index[k] = sg.ids[k] & (kListCommits - 1);
+    recorder_splice_list_run(index, sg.ids, sg.dyn, sg.count);
     for (std::size_t j = 0; j < sg.cb_segs.size(); ++j) {
         const auto& [s2, lap] = sg.cb_segs[j];
         std::atomic<std::uint64_t>& ms = g_list_arena.max_serial[s2];
@@ -36028,7 +35883,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
         written_run = m.acquires;
         run_targets_written_locked();
     }
-    run_forget_recorded_locked();  // a secondary leaves what the primary had bound undefined
+    run_forget_recorded_locked();  // the members' packets leave bound what the last of them bound
     sg.serial = g.flushes;
     sg.word.store(sg_word(sg.gen, kSgSpliced), std::memory_order_release);
     bump(g_sg_spliced);
@@ -36042,12 +35897,6 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     }
     return true;
 }
-
-// The walk, around a GX-native draw drawn or spliced alone: whether a segment
-// ready to splice follows it (BBHOST_GXVK_SEGMENTS_FLAGS=needed: its pass may
-// begin able to hold secondaries).
-void host_gpu_segment_follows(bool follows) { t_segment_follows = follows; }
-bool host_gpu_segment_flags_needed() { return gxvk_lists::segments() && !g_seg_flags_all; }
 
 // The walk gave back a spliced segment's member token without its take (`ns`:
 // its time, 0 untimed; `lost`: its slot was not as stored).
@@ -36071,12 +35920,11 @@ std::string host_gpu_segment_report(bool spliced_part) {
     if (spliced_part) return host_gpu_segment_report_spliced();
     const std::uint64_t made = g_sg_made.load(), members = g_sg_members.load(), draws = g_sg_draws.load();
     std::snprintf(buf, sizeof(buf), "segments: %llu lists (%llu draws) cut into %llu segments of %llu members (%.1f each, %.1f%% of the lists' draws), "
-                                    "%.2f us building a member, replayed %s; by members:",
+                                    "%.2f us building a member, replayed inline; by members:",
                   ld(g_sg_lists), static_cast<unsigned long long>(draws), static_cast<unsigned long long>(made),
                   static_cast<unsigned long long>(members), made ? static_cast<double>(members) / static_cast<double>(made) : 0.0,
                   draws ? 100.0 * static_cast<double>(members) / static_cast<double>(draws) : 0.0,
-                  members ? static_cast<double>(g_sg_record_ns.load()) / 1000.0 / static_cast<double>(members) : 0.0,
-                  g_seg_inline ? "inline (BBHOST_GXVK_SEGMENTS_REPLAY=secondary: from secondaries)" : "from secondary command buffers");
+                  members ? static_cast<double>(g_sg_record_ns.load()) / 1000.0 / static_cast<double>(members) : 0.0);
     out += buf;
     static const char* const kLen[8] = {"1", "2-3", "4-7", "8-15", "16-31", "32-63", "64-127", "128+"};
     for (int b = 1; b < 8; ++b) {
@@ -36123,10 +35971,10 @@ std::string host_gpu_segment_report_spliced() {
                   ld(g_sg_skipped), ld(g_sg_skip_lost), static_cast<unsigned long long>(falls), ld(g_sg_fall_draws));
     out += buf;
     out += why;
-    std::snprintf(buf, sizeof(buf), " params region segments taken %llu, none free %llu; passes begun again for a segment %llu, for a draw %llu; "
+    std::snprintf(buf, sizeof(buf), " params region segments taken %llu, none free %llu; "
                                     "draws in no list record %llu; splices' views refused: gone %llu, epoch %llu, other %llu, elided %llu, pending %llu, "
                                     "remade %llu; resolved again: the same %llu, another %llu;",
-                  ld(g_list_params.takes), ld(g_list_params.full), ld(g_pass_restarts[0]), ld(g_pass_restarts[1]), ld(gxvk_lists::detail::g_rec_none),
+                  ld(g_list_params.takes), ld(g_list_params.full), ld(gxvk_lists::detail::g_rec_none),
                   ld(g_splice_view_why[kSpliceViewGone]), ld(g_splice_view_why[kSpliceViewEpoch]), ld(g_splice_view_why[kSpliceViewOther]),
                   ld(g_splice_view_why[kSpliceViewElided]), ld(g_splice_view_why[kSpliceViewPending]), ld(g_splice_view_why[kSpliceViewRemade]),
                   ld(g_splice_view_again[0]), ld(g_splice_view_again[1]));
