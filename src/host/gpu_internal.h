@@ -2375,6 +2375,8 @@ std::uint64_t render_writes_before_draw_locked();
 // depth (false: nothing upscaled, the draws not moved).
 bool upscale_pass_run_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter_y, const RtImage* glow = nullptr);
 void upscale_pass_reset_locked();
+// The chosen upscaler's passes made at the device's start (init_locked, before a pipeline worker runs).
+void upscale_passes_at_start_locked();
 // Whether the frame's motion is taken: an upscaler running, or frame generation.
 bool upscale_motion_on();
 // Whether the game's velocity pass is given last frame's matrices (render.cpp

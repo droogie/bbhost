@@ -6606,8 +6606,9 @@ bool init_locked() {
     translation_cache_load(translation_cache_path());
     // Before g.ok too: the driver holds one lock through a worker's pipeline build and takes it for a new pipeline
     // layout, so this pass, made at the first particle draw, had the submitting thread wait for the workers in a first
-    // start's first frame of the world (0.1 to 0.8 s on NVIDIA's driver).
+    // start's first frame of the world (0.1 to 0.8 s on NVIDIA's driver). The upscaler's passes likewise.
     particle_args_at_start_locked();
+    upscale_passes_at_start_locked();
     g.ok = true;
     // The run workers (bb-run0..2) have cores of their own in the thread plan from twelve cores up; where no run is
     // ever forked - the run commit off, or refused for this configuration (GX's upload heap bound in place, Windows'

@@ -1023,14 +1023,18 @@ bool sharp_mask_pipeline_locked() {
     return ok;
 }
 
-bool record_sharp_mask(VkCommandBuffer cb, const RtImage& scene) {
-    static const bool off = [] {
+bool sharpen_particles() {
+    static const bool on = [] {
         const char* e = std::getenv("BBHOST_SHARPEN_PARTICLES");
         const bool o = e && e[0] == '1';
         if (o) host_log("upscaler: BBHOST_SHARPEN_PARTICLES=1 - the particles sharpened with the picture, as before");
         return o;
     }();
-    if (off || !scene.view || !particles_fresh(scene) || !sharp_mask_pipeline_locked()) return false;
+    return on;
+}
+
+bool record_sharp_mask(VkCommandBuffer cb, const RtImage& scene) {
+    if (sharpen_particles() || !scene.view || !particles_fresh(scene) || !sharp_mask_pipeline_locked()) return false;
     if (!g_sharp_mask.image &&
         !make(g_sharp_mask, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, scene.width, scene.height)) {
         drop(g_sharp_mask);
@@ -1393,6 +1397,27 @@ bool record_embers(VkCommandBuffer cb, const OwnImage& picture, const RtImage& s
 
 // Sharpness as the settings have it now, 0..1 (0: none).
 float sharpness_now() { return std::clamp(host_settings_ref().sharpness, 0.0f, 1.0f); }
+
+// The passes `method` draws with (0: frame generation's motion alone, with
+// `motion`), made ahead of their first picture, each once. Made where they were
+// first wanted - the motion's, the characters' capture and Sharpness's particle
+// mask in the world's first two frames - they had the submitting thread wait
+// inside NVIDIA's driver, which holds one lock through a pipeline worker's
+// build and takes it for a new layout or pipeline: 0.43 s of those two frames
+// at a first start with TAA (sampled). At the device's start for the method
+// chosen by then (upscale_passes_at_start_locked), else as the method changes.
+void passes_ahead_locked(int method, bool motion) {
+    if (!method && !motion) return;
+    motion_pipeline_locked();  // (TAA asks for it too, upscale_locked)
+    if (capture_env()) capture_ready_locked();
+    if (!method) return;
+    if (method == kUpscaleTaa) taa_pipeline_locked();
+    else if (embers_on()) ember_pipeline_locked();
+    if (sharpness_now() > 0.0f) {
+        rcas_pipeline_locked();
+        if (!sharpen_particles()) sharp_mask_pipeline_locked();
+    }
+}
 
 // BBHOST_UPSCALE_SHOW_MOTION=<pixels> (a test): the motion as colours in place
 // of the upscaler's picture (shaders/motion_view.comp), a full step of colour
@@ -2294,6 +2319,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
         g_mip_bias = bias;
         if (method_key != g_last_method) g_reset = true;
         g_last_method = method_key;
+        passes_ahead_locked(method, motion_only);
     }
     // Flips went by with no call - a loading screen, the title, a menu drawn
     // with no 3D behind it: the history and the camera of the frame before are
@@ -2569,6 +2595,8 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
 }
 
 }  // namespace
+
+void upscale_passes_at_start_locked() { passes_ahead_locked(upscaler_method(), false); }
 
 bool upscale_pass_run_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter_y, const RtImage* glow) {
     HookFrame hf;

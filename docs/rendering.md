@@ -419,9 +419,12 @@ indices, and the draw reads those (`BBHOST_GX_PARTICLE_ARGS=each`: a pass
 after each dispatch). That pass is made at the device's start, before the
 pipeline workers run: made at the first particle draw, it waited there for a
 lock NVIDIA's driver holds through a pipeline build, 0.1 to 0.8 s of a first
-start's first frame of the world. An emitter's first
-draws, before such a pass has written its arguments, run its room, the most
-records a buffer its export shader reads by index holds;
+start's first frame of the world. The chosen upscaler's passes - TAA's, the
+motion's, the characters' capture, the embers', the sharpening and its
+particle mask - are made there for the same reason (0.43 s of the first two
+frames with TAA), or as the method changes for one chosen later. An emitter's
+first draws, before such a pass has written its arguments, run its room, the
+most records a buffer its export shader reads by index holds;
 `BBHOST_GX_PARTICLE_ARGS=0` always runs the room. The pipeline is built on the
 pipeline workers, so a system draws from the frame its pipeline is ready, and
 is recorded with its two extra programs in the stage manifest (format 5) for
