@@ -571,9 +571,10 @@ void host_gpu_home_covered(std::uint64_t va, std::uint64_t bytes, int why);
 bool host_gpu_copy_guest(std::uint64_t dst, std::uint64_t src, std::size_t bytes, std::uint64_t src_gen = 0, std::uint64_t dst_gen = 0,
                          std::uint32_t cap_at = 0xffffffffu, std::uint32_t cap_piece = 0xffffffffu);
 // A GX dynamic buffer's renamed bytes copied back to its own address (a copy
-// token's batched copies): inside a render pass, the draws after it read a
-// copy of the bytes taken now and the copy into place waits for the pass's
-// end (BBHOST_COPY_VERSIONS=0: as host_gpu_copy_guest, which it falls back to).
+// token's batched copies): the draws after it read a copy of the bytes taken
+// now (a copy version), and the copy into place waits for the next transfer
+// batch, dispatch or submission (as host_gpu_copy_guest, which it falls back
+// to, where it cannot).
 // `dst_class` (vertex data as recorded, host/vertex_recorded.h): what the destination was at the resolve - 1 a dynamic
 // buffer bound only as vertex and index data, 2 anything else, 0 not known (GX's registry is asked at the token).
 bool host_gpu_copy_back(std::uint64_t dst, std::uint64_t src, std::size_t bytes, std::uint8_t dst_class = 0);

@@ -3155,8 +3155,6 @@ std::string homes_report();
 bool copy_in_stream_locked(VkBuffer src, VkDeviceSize so, VkBuffer dst, VkDeviceSize dso, VkDeviceSize bytes);
 // ...first if one writes [off, +bytes) of `dst`, which a transfer is about to write; whether it did.
 bool home_copies_before_transfer_locked(VkBuffer dst, VkDeviceSize off, VkDeviceSize bytes);
-// A render pass ended: the flush, when they wait for that (BBHOST_COPY_VERSIONS=1).
-void copy_versions_pass_end_locked();
 // The copies into place now, the pass ended for them if one is open: a
 // binding across a version's edge, a page-table read over one, a pipeline
 // that walks the page table; a shader's buffer over 1 MiB inside a version

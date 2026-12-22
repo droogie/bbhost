@@ -13050,7 +13050,7 @@ void transfer_begin_locked() {
     begin_recording_locked();
     if (g.in_transfer) return;
     render_end_pass_locked();
-    copy_versions_flush_locked();  // copy-backs still in their copies (BBHOST_COPY_VERSIONS=2) land before this batch
+    copy_versions_flush_locked();  // copy-backs still in their copies land before this batch
     // Into the open packet when it can take it (a copy token's own).
     DrawCmds* c = DrawCmds::open();
     if (!c || !c->transfer_begin()) rec().transfer_barrier(true);
@@ -15241,7 +15241,7 @@ void home_copies_index_rebuild() {
 }
 std::atomic<std::uint64_t> g_hc_bound{0}, g_hc_straddled{0}, g_hc_batches{0}, g_hc_copies{0}, g_hc_overwritten{0}, g_hc_now{0}, g_hc_pending{0};
 // The same by destination, for lookups at every binding: a scan of the list
-// was a tenth of the command processor (BBHOST_COPY_VERSIONS=2, ~80 pending).
+// was a tenth of the command processor (~80 pending).
 struct CopyVersionKey {
     std::uint64_t dst, end;
     std::uint32_t index;  // into g_copy_versions: the larger, the newer
@@ -15254,14 +15254,11 @@ std::atomic<std::uint64_t> g_cv_made{0}, g_cv_bound{0}, g_cv_batches{0}, g_cv_co
     g_cv_from_version{0}, g_cv_overwritten{0};
 enum { kCvSize, kCvSurfaces, kCvTarget, kCvImport, kCvSource, kCvOther, kCvReasons };
 std::atomic<std::uint64_t> g_cv_refused_why[kCvReasons] = {};
-// 2 (default): the copies into place before the next transfer batch,
-// dispatch or submission, and copies outside a pass versioned too - the
-// draws of later passes read them, from their copies (1.6M bindings in a
-// soak). 1: at the pass's end. 0: GPU copies at the token.
-const int g_copy_versions_mode = [] {
-    const char* e = std::getenv("BBHOST_COPY_VERSIONS");
-    return e && *e ? std::atoi(e) : 2;
-}();
+// The copies into place before the next transfer batch, dispatch or
+// submission, and copies outside a pass versioned too - the draws of later
+// passes read them, from their copies (1.6M bindings in a soak).
+// (BBHOST_COPY_VERSIONS=1, the copies into place at the pass's end, and =0,
+// GPU copies at the token, are gone.)
 
 // The newest version that shares bytes with [base, base + bytes).
 const CopyVersion* copy_version_over(std::uint64_t base, std::uint64_t bytes) {
@@ -15398,10 +15395,6 @@ int home_copy_lookup_locked(std::uint64_t base, std::uint64_t bytes, Located* ou
 }
 }  // namespace
 
-void copy_versions_pass_end_locked() {
-    if (g_copy_versions_mode == 1) copy_versions_flush_locked();
-}
-
 std::atomic<std::uint64_t> g_cv_put[kCvPutReasons] = {};
 void copy_versions_put_in_place_locked(int why) {
     if (g_copy_versions.empty() && g_home_copies.empty() && !homes_pending_locked()) return;
@@ -15482,7 +15475,7 @@ void copy_versions_overlay_locked(std::uint64_t base, std::uint64_t bytes, std::
 bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const CopyCapture* cap, bool home_settled) {
     // Outside a pass the copy ends nothing; inside an open transfer batch it
     // costs nothing more, and a later transfer of the batch could read it.
-    if (!g_copy_versions_mode || (g_copy_versions_mode == 1 && !render_pass_open_locked()) || g.in_transfer) return false;
+    if (g.in_transfer) return false;
     const auto refuse = [](int why) {
         bump(g_cv_refused);
         bump(g_cv_refused_why[why]);

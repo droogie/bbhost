@@ -15388,7 +15388,6 @@ void render_end_pass_locked() {
             profile_end_locked();
             g_pass.profiled = false;
         }
-        copy_versions_pass_end_locked();  // the copy-backs this pass's draws read from their copies, into place
     }
 }
 
