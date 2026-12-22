@@ -1339,6 +1339,44 @@ capture in place on the GPU as before. With a setup's switch at 2 (compare),
 each binding today's path makes of a home is checked against what the settled
 home would bind, its capture or its own bytes, besides its mirror.
 
+**Copy-backs that wait until their home is read (`BBHOST_GXVK_HOMES_WAIT`).**
+Most of the copy-backs into a home are never read from it: over six places on
+an RTX 4070 at 1080p, uncapped, 96% were overwritten by the home's next
+copy-back before anything read the home, and only 14 a frame were ever read
+there. Put in place at each pass's start (or before the next dispatch,
+transfer or submission), they took 16.17 transfer batches a frame, each
+between two passes with a barrier on both sides, and while one was pending the
+pool's draws and segments that bind its home were drawn in order. Since
+v0.2.41 a copy-back waits instead, as the home's newest bytes, until the
+thread that submits meets a read of the home - a binding by handle or by
+address, a draw or segment of the pool that noted the home, spliced, or a copy
+of the home back to the game's memory - and then goes into that submission's
+uploads, the command buffer that runs before its own work: behind the barrier
+there that waits for every earlier submission's reads, ahead of the one before
+every later read. Nothing earlier in the submission read the home (a copy-back
+into a home its submission has already read, or copied into in order, goes in
+order as before, and puts a waiting one ahead of itself), so every reader sees
+it, and no home has a copy pending, so the pool takes its draws. A newer
+copy-back before any read takes a waiting one's place, and one whose home ends
+unread is never made. Its capture's ring piece is held while it waits; it goes
+in anyway once the GX thread that wrote the piece is two pieces or fewer from
+writing it again, or after four flips, so a GX thread seldom finds a piece
+still held (56 of 16.4 million copy-backs over the six places, which then went
+as before). On the RTX 4070 over the same six places the homes' transfer
+batches between passes went from 16.17 a frame to none, all the transfer
+batches from 24.63 a frame to 9.95, the copies into homes from 171 a frame to
+15 (made in an uploads' command buffer at 1.4 submissions a frame), the buffer
+transfers' bytes from 457 to 120 KiB a frame; the pool committed 79.9% of the
+draws (78.7% before), and its spliced draws were 4% more a frame, in fewer,
+longer segments. `BBHOST_GXVK_HOMES_WAIT=0` puts the copy-backs in place as
+before; `=first` puts each into the uploads of its own submission without
+waiting; `=check` models on the CPU the copies as they are recorded and, at
+every read of a home, compares the bytes the GPU will hold there with those
+the order of the game's commands gives it - over the six places on lavapipe,
+312,968 reads, none different. Where the CPU settles the homes (above: an
+integrated GPU with the pool's segments off, as on a Steam Deck) it does
+nothing.
+
 The pool's splices give way to the run commit (`BBHOST_RUN_COMMIT`). Turned
 on by its setting, it keeps the homes off by default. On by Windows' default
 alone, it gives way instead where the rest of the rule holds: there the draws
