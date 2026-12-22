@@ -2563,7 +2563,15 @@ bool occlusion_run_ok();
 // have left unmeasured stays unmeasured (copy elision's exact point copies).
 bool occlusion_draw_plain();
 void occlusion_run_issued(std::uint64_t n);
-void occlusion_draw_locked(DrawCall& call);
+// `count`: the draw's pipeline with the counting stage (render.cpp, count_pipeline_locked) when the draw may be counted
+// by its fragments, `restore` the pipeline the draw bound.
+void occlusion_draw_locked(DrawCall& call, VkPipeline count = VK_NULL_HANDLE, VkPipeline restore = VK_NULL_HANDLE);
+// The proxies are counted by fragments (occlusion.cpp): a pipeline-statistics query around a draw with the counting stage.
+bool occlusion_by_fragments();
+// The draw being issued takes a query (occlusion_draw_locked would give it one).
+bool occlusion_draw_counted();
+// The counting stage's module (shaders/occlusion_count.frag) and its two specialization words (constant ids 0 and 1).
+VkShaderModule occlusion_count_stage(std::uint32_t sink[2]);
 void occlusion_submit_locked();  // before the submission's label writes
 void occlusion_record_cond(VkCommandBuffer cmd, const DrawCall& call, bool begin);
 std::string occlusion_report(bool totals);
@@ -3508,6 +3516,9 @@ struct DrawCall {
     VkQueryPool query_pool = VK_NULL_HANDLE;
     std::uint32_t query = 0;
     VkQueryControlFlags query_flags = 0;
+    // Counted by fragments (occlusion.cpp): the draw with this pipeline - its
+    // own with the counting stage - bound, then query_restore bound again.
+    VkPipeline query_pipeline = VK_NULL_HANDLE, query_restore = VK_NULL_HANDLE;
     // SET_PREDICATION resolved on the GPU (occlusion.cpp): the draw goes ahead
     // only if this word is nonzero (VK_EXT_conditional_rendering).
     VkBuffer cond_buffer = VK_NULL_HANDLE;

@@ -567,16 +567,22 @@ vkWaitForFences, the acquired image`), so the log shows whether switching away
 from the game and back ended the stop or came after it.
 
 <a id="amd-on-windows-slower-in-a-window"></a>
-**AMD on Windows, slower in a window.** Play in Borderless with Stay
-borderless off, or in Fullscreen (Window mode in F9 or the setup window;
-Fullscreen in PC Settings). In a window the desktop composites the picture,
-and AMD's driver then never completes the game's occlusion queries - the same
-as when the window is not focused - so the game, getting no answers, stops
-culling hidden geometry. Stay borderless keeps the game a window for
-the driver, and may be as slow. On a Radeon 8060S at 1920x1080 that is 112
-fps uncapped in a window against 161 in fullscreen, and at 60 fps the GPU 55%
-busy against 37%. The log's `occlusion:` line, every 300 flips, then says
-`0 dumps` or `left not ready (N queries unavailable)`.
+**AMD on Windows, in a window.** While the desktop is composited - the game in
+a window, its window not in front, Stay borderless on - AMD's driver completes
+none of the game's occlusion queries, and the game, getting no answers, would
+stop culling hidden geometry. bbhost counts the game's culling tests another
+way on that driver (a pipeline-statistics query around each test box, drawn
+with a counting stage; the log's `occlusion: real sample counts` line says
+`counted by its fragments`), so the game goes on culling there. Measured
+headless with a browser in front on a Radeon 8060S - the driver in that state,
+with no window of the game's: 90% of the objects it tested were hidden and
+left undrawn, where occlusion queries alone answered none
+(`BBHOST_OCCLUSION_FRAGMENTS=0` is that way; the log's
+`occlusion:` line, every 300 flips, then says `read visible for a query not
+available`). A window can still be the slower way to play: the desktop
+composites its picture and shares the GPU with it. Borderless with Stay
+borderless off, or Fullscreen, gives the game the display to itself (Window
+mode in F9 or the setup window; Fullscreen in PC Settings).
 
 **Steam Deck.** Start bbhost from Steam (as a non-Steam game), in Game Mode or
 Desktop Mode; otherwise Steam's desktop controls send keys alongside the pad
@@ -611,10 +617,10 @@ generation's swapchain too, and applies at once: try it if the picture freezes
 for a few seconds while the game keeps running. Linux and the Steam Deck have
 no such setting: there is no exclusive fullscreen to disallow.
 
-AMD cards on Windows run slower in a window, where the game has to draw hidden
-objects too: use Borderless or Fullscreen, and leave Stay borderless off
-unless you need it - it may do the same
-([AMD on Windows, slower in a window](#amd-on-windows-slower-in-a-window)).
+A window, or Borderless with Stay borderless on, shares the GPU with the
+desktop's compositor: Borderless with Stay borderless off, or Fullscreen, is
+the faster way to play
+([AMD on Windows, in a window](#amd-on-windows-slower-in-a-window)).
 
 `[video] window_mode` in bbhost.toml is the default: `"Windowed"`,
 `"Borderless"` or `"Fullscreen"`. The log's `present: mode` line says which
@@ -907,9 +913,10 @@ off their 8.3 ms 12-19% before, 3.3-3.5% after (120 without frame generation:
 2.7%), the 99th percentile 17.7-17.8 ms before, 9.9-10.1 after, the GPU busy
 79% before, 65% after. `BBHOST_FG_COMPUTE_QUEUE=0` puts it back on the
 graphics family. Sharpness sharpens
-what TAA, FSR or DLSS gives. While one of them runs, the game's own
-Anti-aliasing pass is off: it came after their picture and only softened it
-again.
+what TAA, FSR or DLSS gives. The game's own Anti-aliasing pass keeps to its
+setting while one of them runs: it comes after their picture and softens it a
+little, so Off is the crispest there (`BBHOST_UPSCALE_GAME_AA=0` turns the
+pass off by itself under an upscaler, as it was until v0.2.40).
 
 Character motion (PC Settings, or System > PC Upscaling in the game) is how the
 upscalers and frame generation follow the hunter, enemies and other moving

@@ -94,12 +94,23 @@ source's absolute path (about 40% of them), so a profile used from another
 checkout would miss those. `tools/pgo_store.sh <profdata> <tree it was built
 from>` stores a new one; `tools/pgo_use.sh <out.profdata> [tree]` makes the
 `.profdata` for a tree. Record it again before a release (an instrumented
-build from a clean tree, runs in a borderless or fullscreen window in the
-places that limit the frame - Kyo's Central Yharnam house, the clinic, the
-burning Hunter's Dream - with `BBHOST_RUN_COMMIT=0 BBHOST_GXVK_BUFFERS=0`: a
-profile with the run commit's parts in it was no faster. Not headless or in a
-plain window: on AMD the occlusion queries resolve only borderless or
-fullscreen, so such runs record the game culling nothing. A profiling build
+build from a clean tree, headless runs in the places that limit the frame -
+Kyo's Central Yharnam house, the clinic, the burning Hunter's Dream - with
+`BBHOST_RUN_COMMIT=0 BBHOST_GXVK_BUFFERS=0`: a profile with the run commit's
+parts in it was no faster. Each run's `occlusion totals` line at exit must
+say what a player's does - most of the tested pairs occluded: on AMD's driver
+the game's culling tests are `counted by fragments`, since its occlusion
+queries go unanswered whenever another window is in front, and a recording
+made with `BBHOST_OCCLUSION_FRAGMENTS=0`, or with a bbhost from before that
+counting, records the game culling nothing unless every run has a borderless
+or fullscreen window of its own. A headless run has no display to take its
+frame rate from, and Display-Limited settles at 60: give the runs that are not
+held to 60 the rate a window's display would have, above 60
+(`BBHOST_UNCAPPED_FPS=180`; the log's `frame rate:` line says it), or the code
+that runs only above 60 - the render queue's cut - goes unrecorded. What only a
+window runs stays unrecorded headless: the presenter's pacing, the window's
+events and keys, and frame generation, which needs a window's swapchain. A
+profiling build
 (`BBHOST_TRACY`) is never the one to check: its zones change the functions)
 and check it against the build without it. The
 Linux builds stay without: Ubuntu 24.04's Clang 18 is not the profile's.

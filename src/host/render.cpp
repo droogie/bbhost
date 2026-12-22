@@ -9625,6 +9625,48 @@ VkPipeline fragment_library(const gcn::TranslateResult& meta, VkShaderModule mod
     }, keep);
 }
 
+// The counting stage's fragment-shader library (occlusion.cpp, counted by
+// fragments; shaders/occlusion_count.frag): what fragment_library makes for a
+// pixel shader - the same dynamic state, so a pipeline linked with it takes the
+// draw's values as the draw's own pipeline does - with that stage, which reads
+// no set. One for each pipeline layout it is linked under.
+VkPipeline count_fragment_library(VkPipelineLayout layout) {
+    std::uint32_t sink[2] = {};
+    const VkShaderModule module = occlusion_count_stage(sink);
+    if (!module) return VK_NULL_HANDLE;
+    const std::uint64_t key = fnv1a(&layout, sizeof(layout), fnv1a(sink, sizeof(sink), 0x6f6363636f756e74ull));
+    return pipeline_library(kLibFragment, key, "fragment shader (the counting stage)", 0, [&] {
+        VkPipelineShaderStageCreateInfo si{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        si.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        si.module = module;
+        si.pName = "main";
+        const VkSpecializationMapEntry entries[2] = {{0, 0, 4}, {1, 4, 4}};
+        const VkSpecializationInfo spec{2, entries, sizeof(sink), sink};
+        si.pSpecializationInfo = &spec;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        VkDynamicState dyn[11] = {VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,   VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+                                  VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,         VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                                  VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE,
+                                  VK_DYNAMIC_STATE_DEPTH_BOUNDS};
+        std::uint32_t ndyn = g.has_depth_bounds ? 10 : 8;
+        if (g.vrs) dyn[ndyn++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;  // as fragment_library's
+        VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dsi.dynamicStateCount = ndyn;
+        dsi.pDynamicStates = dyn;
+        VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gpci.stageCount = 1;
+        gpci.pStages = &si;
+        gpci.pMultisampleState = &ms;
+        gpci.pDepthStencilState = &ds;
+        gpci.pDynamicState = &dsi;
+        gpci.layout = layout;
+        VkPipelineRenderingCreateInfo no_formats{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        return create_library(gpci, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT, &no_formats);
+    });
+}
+
 // ---- per-shader compiles, step 4 (BBHOST_PRECOMPILE=0 turns it off) ----
 // When GX creates a pixel shader, a worker translates it with what its binary
 // says (stage registers, flat inputs from its semantic table, image dimensions
@@ -10589,63 +10631,146 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
 // whose numbers come from the draw's viewport and the camera: those are left
 // to their draws. At most 8 sets a run; a newer set skips what an older one
 // has not built yet.
-void look_prewarm(const float cells[6], bool pixel_cut) {
+// Under a plugin's 8-bit colour (scene_look_colour_8bit, the Bloodborne PS1's
+// default) the scene's colour targets are RGBA8, and a recipe the manifest
+// holds from a start without it - every one of the shipped list's - names
+// them as the float formats they were (RGBA16F, or the Performance patch's
+// R11G11B10F and R10G10B10A2). A twin copied with those is a pipeline no draw
+// asks for (the formats are in its key), built all the same - thousands of
+// them at a start, on the workers the game's own shaders and relinks wait for
+// - while the pipeline the draw does ask for was compiled at the draw, on the
+// command processor: the plugin's hitches and its slow first minutes (Kyo,
+// 2026-12-21). Which targets the patch reaches is the game's to say, so the
+// formats come from the draws: such a recipe waits for the first camera draw
+// that writes targets of its shape (`formats`: the draw's eight colour
+// formats), and its twin is made with that draw's.
+bool look_format_float(std::uint32_t f) {
+    return f == VK_FORMAT_R16G16B16A16_SFLOAT || f == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || f == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+           f == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+}
+bool look_format_8bit(std::uint32_t f) {
+    return f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB;
+}
+// The recipe names a target 8-bit colour may have changed.
+bool look_recipe_waits(const PipelineRecipe& rc) {
+    for (const std::uint32_t f : rc.color_format)
+        if (look_format_float(f)) return true;
+    return false;
+}
+// The recipe's targets are the draw's, as they are or as 8-bit colour makes them.
+bool look_recipe_fits(const PipelineRecipe& rc, const std::uint32_t formats[8]) {
+    for (int t = 0; t < 8; ++t) {
+        const std::uint32_t f = rc.color_format[t];
+        if (f != formats[t] && !(look_format_float(f) && look_format_8bit(formats[t]))) return false;
+    }
+    return true;
+}
+void look_prewarm(const float cells[6], bool pixel_cut, const std::uint32_t* formats = nullptr) {
     if (!pipeline_manifest_on() || !g_pmanifest.recording.load(std::memory_order_relaxed)) return;
     struct Seen {
         float cells[6];
-        bool pixel_cut;
+        bool pixel_cut, rgba8;
+        std::uint32_t gen;
+        std::vector<std::array<std::uint32_t, 8>> formats;  // the draws' shapes its waiting recipes were given
     };
     static std::mutex mu;
     static std::vector<Seen> seen;
+    const bool rgba8 = scene_look_colour_8bit();
     std::uint32_t gen = 0;
+    bool whole = false;  // the set's first sight: every recipe that does not wait
+    std::array<std::uint32_t, 8> shape{};
     {
         std::lock_guard<std::mutex> lk(mu);
-        for (const Seen& v : seen)
-            if (v.pixel_cut == pixel_cut && !std::memcmp(v.cells, cells, sizeof(v.cells))) return;
-        if (seen.size() >= 8) return;
-        Seen v{};
-        std::memcpy(v.cells, cells, sizeof(v.cells));
-        v.pixel_cut = pixel_cut;
-        seen.push_back(v);
-        gen = g_look_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+        Seen* at = nullptr;
+        for (Seen& v : seen)
+            if (v.pixel_cut == pixel_cut && v.rgba8 == rgba8 && !std::memcmp(v.cells, cells, sizeof(v.cells))) at = &v;
+        if (!at) {
+            if (seen.size() >= 8) return;
+            Seen v{};
+            std::memcpy(v.cells, cells, sizeof(v.cells));
+            v.pixel_cut = pixel_cut;
+            v.rgba8 = rgba8;
+            v.gen = g_look_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+            seen.push_back(v);
+            at = &seen.back();
+            whole = true;
+        }
+        gen = at->gen;
+        if (rgba8 && formats) {
+            std::copy(formats, formats + 8, shape.begin());
+            if (std::find(at->formats.begin(), at->formats.end(), shape) == at->formats.end() && at->formats.size() < 16)
+                at->formats.push_back(shape);
+            else
+                formats = nullptr;  // given already
+        } else {
+            formats = nullptr;
+        }
     }
+    if (!whole && !formats) return;
     // The copies off the command processor: the recipes' words are megabytes.
     std::array<float, 6> c;
     std::copy(cells, cells + 6, c.begin());
-    std::thread([c, pixel_cut, gen] {
-        std::vector<std::shared_ptr<PipelineRecipe>> twins;
+    const bool shaped = formats != nullptr;
+    std::thread([c, pixel_cut, gen, rgba8, whole, shaped, shape] {
+        // Which recipes, then their copies a few at a time: the manifest's lock
+        // is the one a draw takes to find its pipeline built (take_prebuilt),
+        // and held over every copy at once it held the command processor too.
+        std::vector<std::shared_ptr<PipelineRecipe>> from;
+        std::vector<char> as_shape;
         {
             std::lock_guard<std::mutex> lk(g_pmanifest.mu);
-            twins.reserve(g_pmanifest.by_key.size());
+            from.reserve(g_pmanifest.by_key.size());
             for (const auto& [key, rc] : g_pmanifest.by_key) {
                 const DrawState& s = rc->s;
                 if (rc->derived || look_twin(s.snap_cells) || s.pixel_cut_on || s.rect || !rc->depth_format) continue;
                 if (pixel_cut && (s.depth_control & 6u) == 6u) continue;
-                auto t = std::make_shared<PipelineRecipe>(*rc);
+                const bool waits = rgba8 && look_recipe_waits(*rc);
+                const bool fits = waits && shaped && look_recipe_fits(*rc, shape.data());
+                if (!(whole && !waits) && !fits) continue;
+                from.push_back(rc);
+                as_shape.push_back(fits);
+            }
+        }
+        if (from.empty()) return;
+        std::vector<std::shared_ptr<PipelineRecipe>> twins;
+        twins.reserve(from.size());
+        for (std::size_t i = 0; i < from.size();) {
+            std::lock_guard<std::mutex> lk(g_pmanifest.mu);
+            for (const std::size_t end = std::min(from.size(), i + 32); i < end; ++i) {
+                auto t = std::make_shared<PipelineRecipe>(*from[i]);
                 t->derived = true;
                 t->look_gen = gen;
                 t->key = 0;
                 std::copy(c.begin(), c.end(), t->s.snap_cells);
+                if (as_shape[i]) std::copy(shape.begin(), shape.end(), t->color_format);
                 twins.push_back(std::move(t));
             }
         }
-        if (twins.empty()) return;
         Precompiler& w = precompiler();
         {
+            // Behind what the game needs now (`later`: taken when `jobs` is
+            // empty): queued among the jobs, thousands of twins stood ahead
+            // of every shader the game created after them and every relink.
             std::lock_guard<std::mutex> lk(w.mu);
             for (auto& t : twins) {
                 PrecompileJob job;
                 job.name = t->vs_name + "+" + t->ps_name;
                 job.type = 8;
                 job.recipe = std::move(t);
-                w.jobs.push_back(std::move(job));
+                w.later.push_back(std::move(job));
             }
         }
         w.cv.notify_all();
-        host_log("render: a plugin's look (grid %gx%g, cutaway radius %g%s): %zu of the manifest's pipelines queued for their twins ahead of "
-                 "their draws",
-                 static_cast<double>(c[0]), static_cast<double>(c[1]), static_cast<double>(c[5]), pixel_cut ? ", depth writers left to the cutaway per pixel" : "",
-                 twins.size());
+        if (shaped && !whole)
+            host_log("render: a plugin's look (grid %gx%g, 8-bit colour): %zu of the manifest's pipelines queued for their twins with "
+                     "the targets a draw has now (formats %u %u %u %u)",
+                     static_cast<double>(c[0]), static_cast<double>(c[1]), twins.size(), shape[0], shape[1], shape[2], shape[3]);
+        else
+            host_log("render: a plugin's look (grid %gx%g, cutaway radius %g%s%s): %zu of the manifest's pipelines queued for their twins "
+                     "ahead of their draws",
+                     static_cast<double>(c[0]), static_cast<double>(c[1]), static_cast<double>(c[5]),
+                     pixel_cut ? ", depth writers left to the cutaway per pixel" : "",
+                     rgba8 ? ", 8-bit colour: those that name a float target wait for a draw's formats" : "", twins.size());
     }).detach();
 }
 // Ahead of any camera draw - the manifest read, or the plugin's snap set or
@@ -10663,15 +10788,39 @@ void look_prewarm_start() {
     scene_look_cutaway(&cells[2]);
     if (look_twin(cells)) look_prewarm(cells, scene_look_pixel_cut(nullptr));
 }
-// The draw's numbers, checked against this thread's last before the shared list.
-void look_prewarm_seen(const float cells[6]) {
+// The draw's numbers - and under 8-bit colour its targets' formats - checked
+// against this thread's last before the shared list.
+void look_prewarm_seen(const DrawState& s) {
+    const float* cells = s.snap_cells;
     thread_local float last[6] = {};
-    thread_local bool last_cut = false;
-    const bool cut = scene_look_pixel_cut(nullptr);
-    if (cut == last_cut && !std::memcmp(last, cells, sizeof(last))) return;
-    std::memcpy(last, cells, sizeof(last));
-    last_cut = cut;
-    look_prewarm(cells, cut);
+    thread_local bool last_cut = false, last_rgba8 = false;
+    thread_local std::uint64_t shapes[8] = {};
+    thread_local std::uint32_t shape_at = 0;
+    const bool cut = scene_look_pixel_cut(nullptr), rgba8 = scene_look_colour_8bit();
+    const bool same = cut == last_cut && rgba8 == last_rgba8 && !std::memcmp(last, cells, sizeof(last));
+    if (same && !rgba8) return;
+    std::uint32_t formats[8];
+    std::uint64_t shape = 0;
+    if (rgba8) {
+        shape = 0xcbf29ce484222325ull;
+        for (int t = 0; t < 8; ++t) {
+            formats[t] = s.color[t] ? static_cast<std::uint32_t>(s.color[t]->format) : 0u;
+            shape = (shape ^ formats[t]) * 0x100000001b3ull;
+        }
+        shape |= 1;  // never the empty slot's 0
+        if (same) {
+            for (const std::uint64_t v : shapes)
+                if (v == shape) return;
+        }
+    }
+    if (!same) {
+        std::memcpy(last, cells, sizeof(last));
+        last_cut = cut;
+        last_rgba8 = rgba8;
+        std::fill(std::begin(shapes), std::end(shapes), 0ull);
+    }
+    if (rgba8) shapes[shape_at++ % 8] = shape;
+    look_prewarm(cells, cut, rgba8 ? formats : nullptr);
 }
 
 // A translation error without its offset and detail, as a failure reason.
@@ -12571,7 +12720,10 @@ void precompile_report() {
              names.c_str());
 }
 
-bool link_gfx_pipeline(GfxPipeline& pl, const GfxFixedState& f, const VertexInputPlan* vertex_input) {
+// `count`: not the pipeline itself but its twin with the counting stage in
+// place of the pixel shader (count_pipeline_locked), linked into *count from
+// the same vertex input, pre-rasterization and fragment output libraries.
+bool link_gfx_pipeline(GfxPipeline& pl, const GfxFixedState& f, const VertexInputPlan* vertex_input, VkPipeline* count = nullptr) {
     VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     ri.colorAttachmentCount = static_cast<std::uint32_t>(f.color_formats.size());
     ri.pColorAttachmentFormats = f.color_formats.data();
@@ -12612,7 +12764,7 @@ bool link_gfx_pipeline(GfxPipeline& pl, const GfxFixedState& f, const VertexInpu
     const VkPipeline pr = pre_raster_library(pl.vs, pl.gs, f.polygon_mode, f.depth_clamp, pl.layout, pl.set_layouts, pl.tess_hw ? &tess : nullptr,
                                              nullptr, true, f.rasterizer_discard, f.gl_clip_space);
 
-    const VkPipeline fs = fragment_library(pl.ps.meta(), pl.ps.module, pl.set_layouts[1], pl.layout);
+    const VkPipeline fs = count ? count_fragment_library(pl.layout) : fragment_library(pl.ps.meta(), pl.ps.module, pl.set_layouts[1], pl.layout);
 
     std::uint64_t fo_key = fnv1a(f.blends.data(), f.blends.size() * sizeof(VkPipelineColorBlendAttachmentState), formats_key);
     const VkPipeline fo = pipeline_library(kLibOutput, fo_key, "fragment output", 0, [&] {
@@ -12638,6 +12790,7 @@ bool link_gfx_pipeline(GfxPipeline& pl, const GfxFixedState& f, const VertexInpu
     VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     gpci.pNext = &lci;
     gpci.layout = pl.layout;
+    if (count) return vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &gpci, nullptr, count) == VK_SUCCESS;
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &gpci, nullptr, &pl.pipeline) == VK_SUCCESS;
     note_pipeline_work(kWorkLink, pl_us_since(t0));
@@ -12793,6 +12946,35 @@ bool hlsl_test_refused(const GfxPipeline& pl) {
     }
     static std::atomic<std::uint64_t> seen{0};
     return dxc && seen.fetch_add(1, std::memory_order_relaxed) % static_cast<std::uint64_t>(every) == 0;
+}
+
+// Counted by fragments (occlusion.cpp): `bound` - pl's pipeline as the draw
+// binds it, linked from libraries - again with the counting stage in place of
+// its pixel shader, for a draw that writes nothing. Made at the first such draw
+// and kept by `bound`; null where it could not be linked, and the draw keeps
+// its occlusion query. So does one whose pixel shader writes its own depth or
+// stencil reference: its test is not the rasterized depth's. A pixel shader's
+// discard goes uncounted - the draw reads more visible, never less. Under g.mu.
+VkPipeline count_pipeline_locked(GfxPipeline& pl, VkPipeline bound, const DrawState& s, const VertexInputPlan* vertex_input) {
+    static std::unordered_map<VkPipeline, VkPipeline> made;
+    if (const auto it = made.find(bound); it != made.end()) return it->second;
+    const std::uint32_t masked_changed = t_masked_blend_changed, masked_blending = t_masked_blend_blending;
+    const GfxFixedState f = fixed_state(s);
+    t_masked_blend_changed = masked_changed;
+    t_masked_blend_blending = masked_blending;
+    const char* const owner = t_library_owner;
+    t_library_owner = pl.name.c_str();
+    VkPipeline count = VK_NULL_HANDLE;
+    const bool own_depth = pl.ps.module && pl.ps.meta().spirv.size() > 5 && (ps_coarse_outputs(pl) & kPsDepthStencil);
+    if (!own_depth && !link_gfx_pipeline(pl, f, vertex_input, &count)) count = VK_NULL_HANDLE;
+    t_library_owner = owner;
+    made.emplace(bound, count);
+    if (made.size() <= 16) {
+        host_log("render: pipeline %s %s, for its draws between the game's occlusion dumps (occlusion: counted by fragments)", pl.name.c_str(),
+                 count ? "linked again with the counting stage" : own_depth ? "keeps its occlusion queries: its pixel shader writes its own depth"
+                                                                              : "could not be linked with the counting stage");
+    }
+    return count;
 }
 
 // The Vulkan pipeline of a translated and laid-out GfxPipeline, from any draw
@@ -26387,6 +26569,10 @@ void run_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, std::u
 // 8 flips: a picture it does not process is never shown moved.
 struct UpscaleFrame {
     std::uint64_t scene = 0, depth = 0, done_write = 0;
+    // The scene as YEBIS's copy last sampled it, under a plugin's 8-bit colour
+    // (scene_look_colour_8bit): its size, which an RGBA8 target at the scene's
+    // address must have to be taken for the scene (below, the call point).
+    std::uint32_t scene_w = 0, scene_h = 0;
     // The glow (the embers' test, upscale_pass.cpp): the second target, RGBA16F
     // at the scene's size, of a draw that writes the scene.
     std::uint64_t glow = 0;
@@ -26519,8 +26705,7 @@ bool look_samplers(const DrawState& s, const GfxPipeline& pl, StageImages& si) {
                 const std::uint32_t dfmt = (im.w[1] >> 20) & 0x3f;
                 const std::uint64_t base = image_base(im);
                 const RtImage* rt = dfmt >= 35 && dfmt <= 41 ? nullptr : find_render_target(base);
-                GxResourceInfo r;
-                if (!rt && gx_resource_at(base, 1, &r) && r.origin == kOriginLighting) {
+                if (!rt && gx_resource_lighting_at(base)) {
                     keep = true;  // the area's baked lighting and shadows (gi_env), smooth
                 } else if (!rt && (dfmt >= 35 && dfmt <= 41 || !rt_overlapping_locked(base, 1))) {
                     nearest = true;
@@ -28092,7 +28277,7 @@ static bool draw_impl(const GpuDraw& d) {
         if (look_twin(s.snap_cells)) {
             key = fnv1a(s.snap_cells, sizeof(s.snap_cells), key ^ kSnapSalt);
             key_digest = fnv1a(s.snap_cells, sizeof(s.snap_cells), key_digest ^ kSnapSalt);
-            look_prewarm_seen(s.snap_cells);
+            look_prewarm_seen(s);
         }
     }
     // The cutaway per pixel: the camera draws' pixel stages, with the draw's
@@ -30596,6 +30781,11 @@ static bool draw_impl(const GpuDraw& d) {
                     scene_base = b;
                     depth_base = 0;
                 }
+                if (scene_look_colour_8bit()) {
+                    const RtImage* named = find_render_target(b);
+                    u.scene_w = named ? named->width : 0;
+                    u.scene_h = named ? named->height : 0;
+                }
                 break;
             }
         }
@@ -30654,10 +30844,21 @@ static bool draw_impl(const GpuDraw& d) {
             // another target's, an 8-bit one, until YEBIS's copy names the
             // new scene: the upscaler ran on it and blitted its picture back
             // into it - other surfaces' colours broken. Forgotten instead.
-            if (scene && scene->format != VK_FORMAT_R16G16B16A16_SFLOAT && scene->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
-                scene->format != VK_FORMAT_R32G32B32A32_SFLOAT) {
-                host_log("upscaler: 0x%llx is format %d now, not the scene; waiting for YEBIS's copy to name it",
-                         static_cast<unsigned long long>(scene_base), static_cast<int>(scene->format));
+            // Under a plugin's 8-bit colour (the Bloodborne PS1's: scene-rgba8
+            // makes the scene's targets RGBA8) the scene is an 8-bit target
+            // itself: it was forgotten here every frame, so nothing after this
+            // point ran - no upscaler, and no frame generation, whose motion
+            // and HUD-less picture are made from here (Kyo, 2026-12-21). There
+            // an RGBA8 target of the size YEBIS's copy last sampled is the
+            // scene; another size at its address is the rebuild's case still.
+            const bool scene_8bit = scene && scene->format == VK_FORMAT_R8G8B8A8_UNORM && scene_look_colour_8bit() &&
+                                    scene->width == u.scene_w && scene->height == u.scene_h;
+            if (scene && !scene_8bit && scene->format != VK_FORMAT_R16G16B16A16_SFLOAT &&
+                scene->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 && scene->format != VK_FORMAT_R32G32B32A32_SFLOAT) {
+                static std::atomic<int> logs{0};
+                if (logs.fetch_add(1, std::memory_order_relaxed) < 16)
+                    host_log("upscaler: 0x%llx is format %d now, not the scene; waiting for YEBIS's copy to name it",
+                             static_cast<unsigned long long>(scene_base), static_cast<int>(scene->format));
                 scene_base = 0;
                 depth_base = 0;
                 scene = nullptr;
@@ -30709,7 +30910,10 @@ static bool draw_impl(const GpuDraw& d) {
     // the output-size depth the 3D never draws into: every box passed, the
     // game culled nothing, and Central Yharnam's frame drew ~1240 draws where
     // TAA at the same sizes draws ~940.
-    else if (scene_look_camera() || render_scale_on()) {
+    // (Not the reflections' else: with bbhost's own pass on, BBHOST_SSR_OWN=1,
+    // YEBIS's copy took that branch and the scene was never learned here. The
+    // block above learns both when it runs.)
+    if (!(upscale_motion || render_hooks_on()) && (scene_look_camera() || render_scale_on())) {
         UpscaleFrame& u = g_upscale;
         if (pl.name == "0b0acf50+ccbf44a6") {
             for (const StageImages::Image& im : stage_images[1].images) {
@@ -31411,6 +31615,17 @@ static bool draw_impl(const GpuDraw& d) {
         }
     }
     if (!g.profile_passes) profile_begin_locked(&bind_pl->profile_name);
+    // Counted by fragments (occlusion.cpp): a draw that takes a query and
+    // writes nothing - no colour target, depth-tested with no depth write and
+    // no stencil, as the game's culling proxies are - is drawn with its
+    // pipeline's twin that has the counting stage for a pixel shader.
+    VkPipeline count_vk = VK_NULL_HANDLE;
+    if (!part && occlusion_by_fragments() && bind_pl->library && !pl.tess_hw && !pl.gs_native && !pl.gs_as_vs && s.depth &&
+        (s.depth_control & 0x7) == 0x2 && occlusion_draw_counted()) {
+        bool colour = false;
+        for (int t = 0; t < 8 && !colour; ++t) colour = s.color[t] != nullptr;
+        if (!colour) count_vk = count_pipeline_locked(*bind_pl, bind_vk, s, vertex_plan);
+    }
     if (pl.gs_as_vs) {
         // A geometry-shader draw as one vertex stage: indexed over its
         // particles' index list (quads, or one strip a particle) - from its
@@ -31483,7 +31698,7 @@ static bool draw_impl(const GpuDraw& d) {
         call.buffer = loc.buffer;
         call.offset = loc.offset;
         glitch_draw_locked(call);
-        occlusion_draw_locked(call);
+        occlusion_draw_locked(call, count_vk, bind_vk);
         if (digest) run_digest_call(call);
         t_elide_drawn = true;
         cmds.draw(call);
@@ -31496,7 +31711,7 @@ static bool draw_impl(const GpuDraw& d) {
         call.vertex_offset = vtx_off;
         if (t_elide_mutant_draw == 3 && call.count == 6) call.count = 3;  // BBHOST_COPY_ELIDE_MUTANT=3: a proven draw's first triangle
         glitch_draw_locked(call);
-        occlusion_draw_locked(call);
+        occlusion_draw_locked(call, count_vk, bind_vk);
         if (digest) run_digest_call(call);
         t_elide_drawn = true;
         cmds.draw(call);
@@ -31509,7 +31724,7 @@ static bool draw_impl(const GpuDraw& d) {
         call.vertex_offset = vtx_off;
         if (t_elide_mutant_draw == 3 && (call.count == 4 || call.count == 6)) call.count = 3;  // BBHOST_COPY_ELIDE_MUTANT=3: a proven draw's first triangle
         glitch_draw_locked(call);
-        occlusion_draw_locked(call);
+        occlusion_draw_locked(call, count_vk, bind_vk);
         if (digest) run_digest_call(call);
         t_elide_drawn = true;
         cmds.draw(call);

@@ -71,6 +71,7 @@
 #include "host/shaders/taa_resolve.spv.h"
 #include "host/shaders/upscale_embers.spv.h"
 #include "host/shaders/upscale_rcas.spv.h"
+#include "host/shaders/upscale_sharp_mask.spv.h"
 #include "host/options.h"
 #include "host/render_hooks.h"
 #include "host/scene_look.h"
@@ -119,6 +120,7 @@ bool g_depth_r32_fresh = false;
 OwnImage g_embers;                  // the picture with the embers put back, the output size; made at the first use
 VkImageView g_picture_view = VK_NULL_HANDLE;  // this frame's final picture (render scale: YEBIS's copy samples it)
 OwnImage g_sharp;                   // the picture sharpened (Sharpness), the output size; made at the first use
+OwnImage g_sharp_mask;              // where the frame's particles are (record_sharp_mask): red of RGBA8 (a storage format every device has), the scene's size; made at the first use
 OwnImage g_taa_hist[2];             // TAA's two histories (record_taa): one read, one written, changing places each frame
 OwnImage g_taa_small;               // TAA's picture at the scene's size while the 3D is smaller than the output (record_taa)
 int g_taa_read = 0;                 // the one this frame's TAA reads
@@ -821,18 +823,27 @@ void record_capture(VkCommandBuffer cb, std::uint32_t w, std::uint32_t h) {
 VkDescriptorSetLayout g_rcas_set_layout = VK_NULL_HANDLE;
 VkPipelineLayout g_rcas_layout = VK_NULL_HANDLE;
 VkPipeline g_rcas_pipeline = VK_NULL_HANDLE;
+VkSampler g_rcas_mask_sampler = VK_NULL_HANDLE;  // linear, clamped: the particle mask's (binding 4)
 bool g_rcas_tried = false;
 
 bool rcas_pipeline_locked() {
     if (g_rcas_tried) return g_rcas_pipeline != VK_NULL_HANDLE;
     g_rcas_tried = true;
-    const VkDescriptorSetLayoutBinding binds[3] = {
+    VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+    si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    si.maxLod = 0.0f;
+    if (vkCreateSampler(g.device, &si, nullptr, &g_rcas_mask_sampler) != VK_SUCCESS) return false;
+    const VkDescriptorSetLayoutBinding binds[5] = {
         {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // the particle mask (record_sharp_mask)
+        {4, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    sli.bindingCount = 3;
+    sli.bindingCount = 5;
     sli.pBindings = binds;
     if (vkCreateDescriptorSetLayout(g.device, &sli, nullptr, &g_rcas_set_layout) != VK_SUCCESS) return false;
     VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
@@ -862,8 +873,10 @@ bool rcas_pipeline_locked() {
 
 // The picture sharpened by `sharpness` (0..1, AMD's scale: 1 the most) into
 // g_sharp; false when it could not be (the picture stands as it is).
-// g_output has been written and made readable.
-bool record_rcas(VkCommandBuffer cb, float sharpness) {
+// g_output has been written and made readable. `mask`: the frame's particle
+// mask (record_sharp_mask), written and readable, or none - its pixels stay as
+// they are in g_output.
+bool record_rcas(VkCommandBuffer cb, float sharpness, const OwnImage* mask) {
     if (!rcas_pipeline_locked()) return false;
     if (!g_sharp.image &&
         !make(g_sharp, VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -877,8 +890,11 @@ bool record_rcas(VkCommandBuffer cb, float sharpness) {
     const VkDescriptorImageInfo src_info{VK_NULL_HANDLE, g_output.view, VK_IMAGE_LAYOUT_GENERAL};
     const VkDescriptorImageInfo sampler_info{g.dummy_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
     const VkDescriptorImageInfo dst_info{VK_NULL_HANDLE, g_sharp.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet wr[3] = {};
-    for (int k = 0; k < 3; ++k) {
+    // (No mask: the picture itself stands in at the binding, never sampled.)
+    const VkDescriptorImageInfo mask_info{VK_NULL_HANDLE, mask ? mask->view : g_output.view, VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo mask_sampler_info{g_rcas_mask_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkWriteDescriptorSet wr[5] = {};
+    for (int k = 0; k < 5; ++k) {
         wr[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         wr[k].dstSet = set;
         wr[k].dstBinding = static_cast<std::uint32_t>(k);
@@ -890,7 +906,11 @@ bool record_rcas(VkCommandBuffer cb, float sharpness) {
     wr[1].pImageInfo = &sampler_info;
     wr[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     wr[2].pImageInfo = &dst_info;
-    vkUpdateDescriptorSets(g.device, 3, wr, 0, nullptr);
+    wr[3].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    wr[3].pImageInfo = &mask_info;
+    wr[4].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    wr[4].pImageInfo = &mask_sampler_info;
+    vkUpdateDescriptorSets(g.device, 5, wr, 0, nullptr);
     // FsrRcasCon: the strength in stops below the most - AMD's FSR 2 maps its
     // 0..1 sharpness to 2..0 stops.
     const float stops = 2.0f * (1.0f - std::clamp(sharpness, 0.0f, 1.0f));
@@ -899,6 +919,7 @@ bool record_rcas(VkCommandBuffer cb, float sharpness) {
     std::memcpy(&pc[0], &scale, 4);
     pc[4] = g_ow;
     pc[5] = g_oh;
+    pc[6] = mask ? 1u : 0u;
     barrier(cb, g_sharp.image, VK_IMAGE_ASPECT_COLOR_BIT, g_sharp.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
             VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
     g_sharp.initialised = true;
@@ -930,6 +951,107 @@ VkSampler g_taa_sampler = VK_NULL_HANDLE;  // linear, clamped: the history's Cat
 // The scene before this frame's particles is there to read (upscale_particles_copy_locked).
 bool particles_fresh(const RtImage& scene) {
     return g_particles.image && g_particles_frame + 1 == g_velo_frame && g_particles_w == scene.width && g_particles_h == scene.height;
+}
+
+// Sharpness's particle mask (shaders/upscale_sharp_mask.comp): where this
+// frame's particles put their light, into g_sharp_mask at the scene's size,
+// for record_rcas to leave those pixels unsharpened - under TAA, FSR and DLSS
+// alike, whose one sharpening pass that is. Only on a frame whose particles
+// were copied (particles_fresh: the scene before the first particle draw is
+// there) and only with Sharpness above 0; false, and the whole picture is
+// sharpened as before. BBHOST_SHARPEN_PARTICLES=1 sharpens them too, to compare.
+VkDescriptorSetLayout g_sharp_mask_set_layout = VK_NULL_HANDLE;
+VkPipelineLayout g_sharp_mask_layout = VK_NULL_HANDLE;
+VkPipeline g_sharp_mask_pipeline = VK_NULL_HANDLE;
+
+bool sharp_mask_pipeline_locked() {
+    static bool tried = false;
+    if (tried) return g_sharp_mask_pipeline != VK_NULL_HANDLE;
+    tried = true;
+    const VkDescriptorSetLayoutBinding binds[4] = {
+        {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    sli.bindingCount = 4;
+    sli.pBindings = binds;
+    if (vkCreateDescriptorSetLayout(g.device, &sli, nullptr, &g_sharp_mask_set_layout) != VK_SUCCESS) return false;
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &g_sharp_mask_set_layout;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &range;
+    if (vkCreatePipelineLayout(g.device, &pli, nullptr, &g_sharp_mask_layout) != VK_SUCCESS) return false;
+    VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smi.codeSize = sizeof(k_upscale_sharp_mask_spv);
+    smi.pCode = k_upscale_sharp_mask_spv;
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(g.device, &smi, nullptr, &module) != VK_SUCCESS) return false;
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = module;
+    ci.stage.pName = "main";
+    ci.layout = g_sharp_mask_layout;
+    const bool ok = vkCreateComputePipelines(g.device, g.cache, 1, &ci, nullptr, &g_sharp_mask_pipeline) == VK_SUCCESS;
+    vkDestroyShaderModule(g.device, module, nullptr);
+    if (!ok) g_sharp_mask_pipeline = VK_NULL_HANDLE;
+    host_log("upscaler: Sharpness's particle mask %s", ok ? "ready: the frame's particles are left unsharpened"
+                                                           : "failed to build; the particles are sharpened with the picture");
+    return ok;
+}
+
+bool record_sharp_mask(VkCommandBuffer cb, const RtImage& scene) {
+    static const bool off = [] {
+        const char* e = std::getenv("BBHOST_SHARPEN_PARTICLES");
+        const bool o = e && e[0] == '1';
+        if (o) host_log("upscaler: BBHOST_SHARPEN_PARTICLES=1 - the particles sharpened with the picture, as before");
+        return o;
+    }();
+    if (off || !scene.view || !particles_fresh(scene) || !sharp_mask_pipeline_locked()) return false;
+    if (!g_sharp_mask.image &&
+        !make(g_sharp_mask, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, scene.width, scene.height)) {
+        drop(g_sharp_mask);
+        return false;
+    }
+    const VkDescriptorSet set = alloc_set_locked(g_sharp_mask_set_layout);
+    if (!set) return false;
+    const VkDescriptorImageInfo infos[4] = {
+        {VK_NULL_HANDLE, scene.view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, g_particles.view, VK_IMAGE_LAYOUT_GENERAL},
+        {g.dummy_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
+        {VK_NULL_HANDLE, g_sharp_mask.view, VK_IMAGE_LAYOUT_GENERAL},
+    };
+    const VkDescriptorType types[4] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
+                                       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+    VkWriteDescriptorSet wr[4] = {};
+    for (int k = 0; k < 4; ++k) {
+        wr[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr[k].dstSet = set;
+        wr[k].dstBinding = static_cast<std::uint32_t>(k);
+        wr[k].descriptorCount = 1;
+        wr[k].descriptorType = types[k];
+        wr[k].pImageInfo = &infos[k];
+    }
+    vkUpdateDescriptorSets(g.device, 4, wr, 0, nullptr);
+    const std::uint32_t pc[4] = {scene.width, scene.height, 0u, 0u};
+    // The scene was drawn into: its writes before the reads (as the embers' pass has it).
+    barrier(cb, scene.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    barrier(cb, g_sharp_mask.image, VK_IMAGE_ASPECT_COLOR_BIT,
+            g_sharp_mask.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT,
+            VK_ACCESS_SHADER_WRITE_BIT);
+    g_sharp_mask.initialised = true;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_sharp_mask_pipeline);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_sharp_mask_layout, 0, 1, &set, 0, nullptr);
+    vkCmdPushConstants(cb, g_sharp_mask_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    vkCmdDispatch(cb, (scene.width + 7) / 8, (scene.height + 7) / 8, 1);
+    barrier(cb, g_sharp_mask.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT);
+    return true;
 }
 
 // BBHOST_PARTICLE_MASK=show (a test): TAA's picture is the particle mask in red over the picture's light in blue.
@@ -2005,6 +2127,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
         drop(g_depth_r32);
         g_depth_r32_fresh = false;
         drop(g_sharp);
+        drop(g_sharp_mask);
         drop(g_embers);
         drop(g_taa_hist[0]);
         drop(g_taa_hist[1]);
@@ -2072,6 +2195,30 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
         g_mip_bias = bias;
         if (method_key != g_last_method) g_reset = true;
         g_last_method = method_key;
+    }
+    // Flips went by with no call - a loading screen, the title, a menu drawn
+    // with no 3D behind it: the history and the camera of the frame before are
+    // another place's. Nothing said so, and the first frames back were the old
+    // picture blended into the new one, moved by the old camera - TAA's and the
+    // upscalers' flash of a wrong picture after a load or a lamp travel (Kyo,
+    // 2026-12-21). The pass starts again there, as at its first frame.
+    // BBHOST_UPSCALE_GAP_RESET=0: as before.
+    {
+        static const bool gap_reset = [] {
+            const char* e = std::getenv("BBHOST_UPSCALE_GAP_RESET");
+            return !(e && e[0] == '0');
+        }();
+        static std::uint64_t last_flip = 0;
+        static int said = 0;
+        const std::uint64_t flip = hle_video_flip_count();
+        if (gap_reset && last_flip && flip > last_flip + 8) {
+            g_reset = true;
+            g_cam_prev_ok = false;
+            if (said++ < 8)
+                host_log("upscaler: %llu flips without the scene before flip %llu: the history and the camera before start again",
+                         static_cast<unsigned long long>(flip - last_flip - 1), static_cast<unsigned long long>(flip));
+        }
+        last_flip = flip;
     }
     begin_recording_locked();
     if (scene.view_clear) view_clear_apply_locked(scene);
@@ -2264,7 +2411,9 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     // Sharpness: the sharpened picture goes on in its place.
     const float sharpness = test_view() ? 0.0f : sharpness_now();
     profile_begin_locked(&g_prof_sharpen);
-    const OwnImage* picture_p = sharpness > 0.0f && record_rcas(cb, sharpness) ? &g_sharp : &g_output;
+    // (The frame's particles stay as the upscaler gave them: record_sharp_mask.)
+    const OwnImage* sharp_mask = sharpness > 0.0f && record_sharp_mask(cb, scene) ? &g_sharp_mask : nullptr;
+    const OwnImage* picture_p = sharpness > 0.0f && record_rcas(cb, sharpness, sharp_mask) ? &g_sharp : &g_output;
     profile_end_locked();
     // The embers put back over it (record_embers), not in a test's view.
     profile_begin_locked(&g_prof_embers);

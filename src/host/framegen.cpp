@@ -100,6 +100,30 @@ const char* present_mode_text(VkPresentModeKHR m) {
 std::uint64_t g_switches = 0, g_switches_base = 0;
 double g_switch_ms_max = 0.0;
 bool g_generating_now = false;
+// A generation that follows frames nothing was generated for starts from
+// nothing. AMD keeps the picture and the motion of the last frame it generated
+// after, and nothing told it that the next one it is asked for comes a loading
+// screen, a menu or a new swapchain later: `reset` was never set, in the
+// prepare or in the generation, so whether the first generated frame was made
+// between the old place's picture and the new one's was left to AMD's own
+// count of frame ids (Kyo, 2026-12-21: the screen flashing where generation
+// switches off and on - a load, a travel, a switch back to the window). Now
+// said outright: the generation's dispatch of the first frame after a switch
+// on is a reset (AMD shows the real frame in the generated one's place), and
+// so is every prepare made while nothing is generated. BBHOST_FG_RESET=0: as
+// before.
+std::atomic<bool> g_fg_reset{true};        // the next generation's dispatch is a reset
+std::atomic<bool> g_fg_generating{false};  // g_generating_now, for the renderer's thread (framegen_prepare)
+std::atomic<std::uint64_t> g_fg_resets{0};
+bool fg_reset_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_FG_RESET");
+        const bool off = e && e[0] == '0';
+        if (off) host_log("framegen: BBHOST_FG_RESET=0 - no reset told to AMD at a switch on, as before");
+        return !off;
+    }();
+    return on;
+}
 // AMD's swapchain drains the device in some calls - a configure that switches
 // generation on or off, its swapchain's end (FrameInterpolationSwapchainVK.cpp
 // setFrameGenerationConfig -> waitForPresents: vkQueueWaitIdle on its four
@@ -145,6 +169,28 @@ Hudless g_hudless[4];  // under g_hudless_mu
 VkImage g_sc_hudless = VK_NULL_HANDLE;
 VkDeviceMemory g_sc_hudless_mem = VK_NULL_HANDLE;
 VkImageView g_sc_hudless_view = VK_NULL_HANDLE;  // an HDR swapchain's alone: the pass's attachment
+// The three above are the frame's own of a ring of them (make_sc_hudless),
+// the next one taken with each frame that is generated after (take_hudless).
+// AMD reads the picture inside its generation, which runs on the async queue
+// after our present has returned (allowAsyncWorkloads); one image, cleared to
+// black and written again by the next frame's blit on the game's queue, could
+// be written while that read was still going - the frames bunched after a
+// stall (a load's end, a switch back to the window), the GPU full - and the
+// generated frame was made from a black or half-written picture (Kyo,
+// 2026-12-21: the screen flashing black around loads and alt-tabs with frame
+// generation on). AMD's guide asks for exactly this with async workloads: the
+// HUD-less texture double buffered by the application. Three: the one being
+// read, the one being written, and one between them for a generation that
+// runs a frame late. BBHOST_FG_HUDLESS_IMAGES=1..4 (1: the one image, as
+// before, to compare).
+struct ScHudless {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+};
+constexpr std::uint32_t kScHudlessMax = 4;
+ScHudless g_sc_ring[kScHudlessMax];
+std::uint32_t g_sc_ring_count = 0, g_sc_ring_at = 0;
 std::uint64_t g_present_id = 0;
 bool g_present_ready = false;
 
@@ -188,8 +234,9 @@ VkImageUsageFlags sc_hudless_usage() {
     return VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | (g_sc_hdr ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u);
 }
 
-// The swapchain-sized HUD-less image, device-local, made with the swapchain.
-bool make_sc_hudless() {
+// One swapchain-sized HUD-less image, device-local, into g_sc_hudless and its
+// memory and view.
+bool make_sc_hudless_one() {
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = g_sc_format;
@@ -243,6 +290,32 @@ bool make_sc_hudless() {
     return true;
 }
 
+// The swapchain-sized HUD-less images (g_sc_ring), made with the swapchain:
+// the first is the one a frame needs, the rest keep a generation's read and
+// the next frame's write apart; with fewer than asked it goes on with those.
+bool make_sc_hudless() {
+    static const std::uint32_t want = [] {
+        const char* e = std::getenv("BBHOST_FG_HUDLESS_IMAGES");
+        const int n = e && *e ? std::atoi(e) : 3;
+        if (e && *e) host_log("framegen: BBHOST_FG_HUDLESS_IMAGES=%s - %d HUD-less image(s) at the swapchain's size", e, std::clamp(n, 1, 4));
+        return static_cast<std::uint32_t>(std::clamp(n, 1, static_cast<int>(kScHudlessMax)));
+    }();
+    g_sc_ring_count = g_sc_ring_at = 0;
+    for (std::uint32_t i = 0; i < want; ++i) {
+        g_sc_hudless = VK_NULL_HANDLE;
+        g_sc_hudless_mem = VK_NULL_HANDLE;
+        g_sc_hudless_view = VK_NULL_HANDLE;
+        if (!make_sc_hudless_one()) break;
+        g_sc_ring[g_sc_ring_count++] = {g_sc_hudless, g_sc_hudless_mem, g_sc_hudless_view};
+    }
+    if (g_sc_ring_count && g_sc_ring_count < want)
+        host_log("framegen: %u of %u HUD-less images made; going on with those", g_sc_ring_count, want);
+    g_sc_hudless = g_sc_ring_count ? g_sc_ring[0].image : VK_NULL_HANDLE;
+    g_sc_hudless_mem = g_sc_ring_count ? g_sc_ring[0].mem : VK_NULL_HANDLE;
+    g_sc_hudless_view = g_sc_ring_count ? g_sc_ring[0].view : VK_NULL_HANDLE;
+    return g_sc_ring_count != 0;
+}
+
 FfxApiResource resource(VkImage image, VkFormat format, std::uint32_t w, std::uint32_t h, VkImageUsageFlags usage, std::uint32_t state) {
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
@@ -254,6 +327,12 @@ FfxApiResource resource(VkImage image, VkFormat format, std::uint32_t w, std::ui
 }
 
 ffxReturnCode_t dispatch_generation(ffxDispatchDescFrameGeneration* params, void* ctx) {
+    if (g_fg_reset.exchange(false, std::memory_order_relaxed) && fg_reset_on()) {
+        params->reset = true;
+        if (g_fg_resets.fetch_add(1, std::memory_order_relaxed) == 0)
+            host_log("framegen: the first generated frame after a switch on starts from nothing (frame %llu; BBHOST_FG_RESET=0: as before)",
+                     static_cast<unsigned long long>(params->frameID));
+    }
     return g_dispatch(static_cast<ffxContext*>(ctx), &params->header);
 }
 
@@ -422,6 +501,8 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
              g_max_render.width, g_max_render.height, family,
              g_fg_ctx ? ", frame generation on for the flips whose motion was prepared" : "");
     g_generating_now = false;
+    g_fg_generating.store(false, std::memory_order_relaxed);
+    g_fg_reset.store(true, std::memory_order_relaxed);
     g_ready_in_a_row = 0;
     g_switch_presents = 0;
     g_switches = g_switches_base = 0;
@@ -551,6 +632,7 @@ VkResult framegen_present(VkQueue queue, const VkPresentInfoKHR* info) {
             // outside g_ctx_mu: its wait for the submission thread's pending
             // jobs needs nothing the context's lock guards.
             const DrainLock drain(on != g_generating_now);
+            if (on && !g_generating_now) g_fg_reset.store(true, std::memory_order_relaxed);  // this frame's generation: from nothing
             locked = drain.held;
             t_locked = std::chrono::steady_clock::now();
             std::lock_guard<std::mutex> lk(g_ctx_mu);
@@ -565,6 +647,7 @@ VkResult framegen_present(VkQueue queue, const VkPresentInfoKHR* info) {
         // with the longest hold (the queue lock's wait and the configure).
         if (rc == FFX_API_RETURN_OK && on != g_generating_now) {
             g_generating_now = on;
+            g_fg_generating.store(on, std::memory_order_relaxed);
             ++g_switches;
             const auto t1 = std::chrono::steady_clock::now();
             const double held = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -667,6 +750,7 @@ bool framegen_prepare(VkCommandBuffer cb, std::uint64_t id, const FramegenInputs
     p.cameraFar = in.far_m;
     p.cameraFovAngleVertical = in.fov_y;
     p.viewSpaceToMetersFactor = 1.0f;
+    p.reset = fg_reset_on() && !g_fg_generating.load(std::memory_order_relaxed);  // nothing generated after the frame before (g_fg_reset)
     p.depth = resource(in.depth, in.depth_format, in.render_w, in.render_h, VK_IMAGE_USAGE_SAMPLED_BIT, FFX_API_RESOURCE_STATE_COMMON);
     p.motionVectors = resource(in.motion, VK_FORMAT_R16G16_SFLOAT, in.render_w, in.render_h,
                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, FFX_API_RESOURCE_STATE_COMMON);
@@ -732,6 +816,15 @@ bool take_hudless(std::uint64_t display_va, Hudless& h) {
         return false;
     }
     g_present_id = h.id;
+    // This frame's picture into the ring's next image: the one before it may
+    // still be read by its generation (g_sc_ring).
+    if (g_sc_ring_count > 1) {
+        g_sc_ring_at = (g_sc_ring_at + 1) % g_sc_ring_count;
+        const ScHudless& s = g_sc_ring[g_sc_ring_at];
+        g_sc_hudless = s.image;
+        g_sc_hudless_mem = s.mem;
+        g_sc_hudless_view = s.view;
+    }
     return true;
 }
 }  // namespace
@@ -898,7 +991,10 @@ void framegen_destroy_swapchain(VkDevice device) {
                 off.frameID = g_present_id;
                 std::lock_guard<std::mutex> lk(g_ctx_mu);
                 const AmdCall in("switching frame generation off to end it");
-                if (g_configure(&g_fg_ctx, &off.header) == FFX_API_RETURN_OK) g_generating_now = false;
+                if (g_configure(&g_fg_ctx, &off.header) == FFX_API_RETURN_OK) {
+                    g_generating_now = false;
+                    g_fg_generating.store(false, std::memory_order_relaxed);
+                }
             }
             if (drain.held && g_game_queue) {
                 const AmdCall in("waiting for the game's queue before the context ends");
@@ -917,10 +1013,15 @@ void framegen_destroy_swapchain(VkDevice device) {
         g_fns.pOutDestroySwapchainFFXAPI(device, g_swapchain, nullptr, nullptr);
     }
     g_swapchain = VK_NULL_HANDLE;
-    if (g_sc_hudless_view) vkDestroyImageView(device, g_sc_hudless_view, nullptr);
+    for (std::uint32_t i = 0; i < g_sc_ring_count; ++i) {
+        ScHudless& s = g_sc_ring[i];
+        if (s.view) vkDestroyImageView(device, s.view, nullptr);
+        if (s.image) vkDestroyImage(device, s.image, nullptr);
+        if (s.mem) vkFreeMemory(device, s.mem, nullptr);
+        s = ScHudless{};
+    }
+    g_sc_ring_count = g_sc_ring_at = 0;
     g_sc_hudless_view = VK_NULL_HANDLE;
-    if (g_sc_hudless) vkDestroyImage(device, g_sc_hudless, nullptr);
-    if (g_sc_hudless_mem) vkFreeMemory(device, g_sc_hudless_mem, nullptr);
     g_sc_hudless = VK_NULL_HANDLE;
     g_sc_hudless_mem = VK_NULL_HANDLE;
     host_log("framegen: AMD's swapchain gone");

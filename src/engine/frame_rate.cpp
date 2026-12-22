@@ -2807,8 +2807,8 @@ int apply_rate(ElfImage* image, int want) {
                 return static_cast<std::uint64_t>(d.constant) << 16 | static_cast<std::uint64_t>(d.kind) << 8 | d.lanes;
             };
             // A constant a patch manifest rewrote keeps its loads: they read
-            // the patch's value as it wrote it (Aerial Vectors 1/480 wrote the
-            // momentum's 0.95 as its 480 fps value; retired, patch_manifest.cpp), not that
+            // the patch's value as it wrote it (Kyo's Aerial Vectors 1/960
+            // writes the momentum's 0.95 as its 960 fps value), not that
             // value taken for the 30 fps one and followed by the frame time.
             const auto dt_owned = [](const DtLoad& d) { return patch_manifest_owner(d.constant, 4u * d.lanes) != nullptr; };
             for (const DtLoad& d : kDtLoads) {
