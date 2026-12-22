@@ -55,6 +55,55 @@ layout.
 Files are matched by their path as the game requests it, so a replacement
 keeps the original's name and container format (`.dcx` stays compressed).
 
+## Texture packs
+
+A single texture can be replaced by a plain DDS file, without repacking the
+game's archives. Put it in a `textures` folder in the mods folder, or in a
+mod's folder, named after the texture it replaces:
+
+```
+<mods>/textures/<pack>/<texture>.dds          wins over every mod
+<mods>/My Pack/textures/<pack>/<texture>.dds  a mod, switched on and ordered in the Mods tab
+<mods>/My Pack/textures/<texture>.dds         that texture in every pack that has one of that name
+```
+
+Names are not case-sensitive. To find a texture's name and pack, let the game
+write out the textures it loads: start it once with the setting
+`BBHOST_TEX_DUMP=<folder>` (an environment variable). Every texture the game
+loads from its packs is written to `<folder>/<pack>/<texture>.dds` as the game
+has it, so the folder you get is already laid out as a `textures` folder: edit
+a file, put it in your pack's `textures` folder at the same path, and it
+replaces that texture. F12's texture list shows the same names.
+
+What a replacement may be:
+
+- **Formats:** BC1 (DXT1), BC2 (DXT3), BC3 (DXT5), BC4, BC5, BC6H, BC7, and
+  uncompressed 8-bit RGBA or BGRA with an alpha channel. Files saved with the
+  DX10 header (as most tools write BC7) and the older DXT and ATI headers are
+  both read. Other formats (RGB without alpha, 16-bit or float formats) and
+  volume textures are left out, named in the log.
+- **Size:** any size up to 16384 on a side, larger or smaller than the game's,
+  with any number of mipmap levels it has room for. Give it its whole mipmap
+  chain: a texture without its smaller levels shimmers in the distance.
+- **Kind:** a 2D texture for a 2D texture, a cube for a cube, an array for an
+  array.
+- **Colour:** whether the texture is sRGB or linear follows the game's
+  texture, whatever the file says, and so do the channels: a normal map keeps
+  its X and Y where the game's had them (red and green for the game's BC5
+  normal maps), whether you save it as BC5 or BC7.
+
+Textures the game draws into or copies over (render targets, the screen's
+own textures) are never replaced; the log names any file that was not used
+and why. Files are checked when the game starts (a broken or cut-off file is
+left out and named in the log, `texture mods:`), and a texture made before
+that check is done is the game's own until it is made again. A changed file
+counts from the next start.
+
+Bigger textures take more video memory. The log's video memory lines say how
+much the replacements in use take over the textures they replace; on a 6 or
+8 GB graphics card, a pack of 4K textures for the whole game can run out of
+room, which shows as stutter while textures are moved out and back.
+
 ## Params
 
 The game's numbers live in 62 param tables: weapons, armour, enemies, attacks,

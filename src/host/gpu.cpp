@@ -6,6 +6,7 @@
 #include "core/access_watch.h"
 #include "engine/gx_resources.h"
 #include "engine/live_resolution.h"
+#include "engine/texture_mods.h"
 #include "host/apu_memory.h"
 #include "host/copy_census.h"
 #include "host/draw_hooks.h"
@@ -10527,6 +10528,8 @@ std::string video_memory_report_locked(bool at_exit) {
                       host.c_str());
         out += buf;
     }
+    // The mods folder's replacement textures: what they hold over the textures they replace (a 4K pack on a 6-8 GB card).
+    if (const std::string repl = texture_mods::memory_line(); !repl.empty()) out += "; " + repl;
     std::snprintf(buf, sizeof(buf),
                   "\n[bbhost]   video memory held %llu: targets %llu (colour %llu in %llu, depth %llu in %llu, the display buffers' %ux%u %llu in "
                   "%llu; %llu MiB of them not written for 10 s), snapshots %llu (%llu), surfaces a shader or a copy wrote %llu (%llu; %llu "

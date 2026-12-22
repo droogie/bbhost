@@ -1,5 +1,6 @@
 #include "engine/frame_pool.h"
 #include "engine/key_prompts.h"
+#include "engine/texture_mods.h"
 #include "decomp/decomp.h"
 #include "engine/mouse_camera.h"
 #include "core/config.h"
@@ -1437,8 +1438,10 @@ int main(int argc, char** argv) {
                      cfg.mods.empty() ? nullptr : cfg.mods.c_str());
     {
         std::vector<bool> bare;
-        const std::vector<std::string> dirs = mods_enabled_dirs(mods_root(cfg.mods, hle_fs_map_path_base("/data")), &bare);
+        const std::string root = mods_root(cfg.mods, hle_fs_map_path_base("/data"));
+        const std::vector<std::string> dirs = mods_enabled_dirs(root, &bare);
         hle_fs_set_mod_layers(dirs, bare);
+        texture_mods::start(root, dirs);  // the textures folders' replacement files, indexed on a thread of their own
     }
 #if defined(BBHOST_HAVE_SDL3)
     if (compile_session) {

@@ -1,0 +1,312 @@
+// Loose-file textures (engine/texture_mods.h): the index of the mods folder's
+// replacement DDS files and the reads of their levels.
+#include "engine/texture_mods.h"
+
+#include "engine/texture_origin.h"
+#include "log.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <set>
+#include <system_error>
+#include <thread>
+#include <unordered_map>
+
+namespace texture_mods {
+namespace {
+
+namespace fs = std::filesystem;
+
+// The walk's bounds: folders inside a textures folder (a pack's own folders, parts/WP_A_0400.tpf/), and files looked at.
+constexpr int kMaxDepth = 8;
+constexpr std::size_t kMaxFiles = 200000;
+
+struct Index {
+    std::unordered_map<std::string, std::shared_ptr<const Source>> by_name;   // "pack/entry", lower-case
+    std::unordered_map<std::string, std::shared_ptr<const Source>> by_entry;  // "entry", lower-case: straight under textures/
+};
+// What one walk found: the first walk's are the report's.
+struct Counts {
+    std::uint64_t files = 0, folders = 0, named = 0, entries = 0, shadowed = 0, unreadable = 0, not_dds = 0, cut_short = 0;
+    std::uint64_t refused[static_cast<int>(gpu::dds::Refusal::kCount)] = {};
+    std::vector<std::string> refused_names;  // the first few
+};
+
+std::atomic<bool> g_on{false};
+std::atomic<bool> g_ready{false};
+std::mutex g_mu;
+std::shared_ptr<const Index> g_index;                                       // under g_mu
+std::unordered_map<std::uint32_t, std::shared_ptr<const Source>> g_by_id;   // under g_mu: the answer a name had
+std::set<std::uint32_t> g_failed;                                           // under g_mu: Source ids not read when made
+Counts g_first;           // the first walk's (written before g_ready)
+std::uint64_t g_walk_ms = 0;
+// The replacements made into images: live counts and bytes (note_made).
+std::atomic<std::uint64_t> g_made{0}, g_live{0}, g_bytes{0}, g_game_bytes{0}, g_failed_reads{0};
+std::atomic<std::int64_t> g_most_over{0};
+
+std::string lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// A name part as the texture dump writes it (host/textures.cpp's dump_path_part): backslashes and colons as folder
+// separators, characters no file name may hold as '_', no "." or ".." or empty parts.
+std::string path_part(const std::string& s0) {
+    std::string s = s0;
+    for (char& c : s) {
+        if (c == '\\' || c == ':') c = '/';
+        else if (static_cast<unsigned char>(c) < 0x20 || c == '"' || c == '*' || c == '?' || c == '<' || c == '>' || c == '|') c = '_';
+    }
+    std::string out;
+    std::size_t at = 0;
+    while (at <= s.size()) {
+        const std::size_t end = std::min(s.find('/', at), s.size());
+        const std::string part = s.substr(at, end - at);
+        if (!part.empty() && part != "." && part != "..") out += (out.empty() ? "" : "/") + part;
+        at = end + 1;
+    }
+    return out;
+}
+
+// One textures folder (`dir`, shown as `label`): its DDS files into `ix`, a name already there kept (the folders are
+// walked in the order that wins first).
+void walk(const fs::path& dir, const std::string& label, Index& ix, std::uint32_t& next_id, Counts& c) {
+    std::error_code ec;
+    fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+    if (ec) return;
+    ++c.folders;
+    for (; it != end; it.increment(ec)) {
+        if (ec) break;
+        if (c.files >= kMaxFiles) {
+            ++c.cut_short;
+            break;
+        }
+        // The iterator does not follow a symlinked folder (no follow_directory_symlink); deeper than kMaxDepth is
+        // not looked into.
+        if (it.depth() >= kMaxDepth) it.disable_recursion_pending();
+        const fs::directory_entry& e = *it;
+        std::error_code sec;
+        const fs::file_status st = e.symlink_status(sec);
+        if (sec || !fs::is_regular_file(st)) continue;
+        const fs::path& p = e.path();
+        if (lower(p.extension().string()) != ".dds") {
+            ++c.not_dds;
+            continue;
+        }
+        ++c.files;
+        const fs::path rel = p.lexically_relative(dir);
+        std::string key;
+        for (const fs::path& part : rel.parent_path()) key += (key.empty() ? "" : "/") + part.string();
+        const std::string entry = rel.stem().string();
+        const std::string shown = label + "/" + rel.generic_string();
+        std::error_code zec;
+        const std::uint64_t size = static_cast<std::uint64_t>(fs::file_size(p, zec));
+        std::shared_ptr<const Source> src;
+        {
+            std::uint8_t head[gpu::dds::kHeaderBytes + gpu::dds::kDx10Bytes] = {};
+            std::size_t got = 0;
+            {
+                std::ifstream f(p, std::ios::binary);
+                if (!f || zec) {
+                    ++c.unreadable;
+                    if (c.refused_names.size() < 6) c.refused_names.push_back(shown + " (not readable)");
+                    continue;
+                }
+                f.read(reinterpret_cast<char*>(head), sizeof(head));
+                got = static_cast<std::size_t>(f.gcount());
+            }
+            auto made = std::make_shared<Source>();
+            const gpu::dds::Refusal r = gpu::dds::read(head, got, size, &made->info);
+            if (r != gpu::dds::Refusal::kNone) {
+                ++c.refused[static_cast<int>(r)];
+                if (c.refused_names.size() < 6) c.refused_names.push_back(shown + " (" + gpu::dds::refusal_text(r) + ")");
+                continue;
+            }
+            made->file = p;
+            made->shown = shown;
+            made->size = size;
+            made->id = next_id++;
+            src = std::move(made);
+        }
+        const std::string name = key.empty() ? lower(path_part(entry)) : lower(path_part(key) + "/" + path_part(entry));
+        auto& map = key.empty() ? ix.by_entry : ix.by_name;
+        if (map.emplace(name, src).second) {
+            ++(key.empty() ? c.entries : c.named);
+        } else {
+            ++c.shadowed;
+        }
+    }
+}
+
+std::string counts_text(const Counts& c) {
+    std::uint64_t refused = c.unreadable;
+    std::string why;
+    for (int k = 1; k < static_cast<int>(gpu::dds::Refusal::kCount); ++k) {
+        if (!c.refused[k]) continue;
+        refused += c.refused[k];
+        why += (why.empty() ? "" : ", ") + std::string(gpu::dds::refusal_text(static_cast<gpu::dds::Refusal>(k))) + " " + std::to_string(c.refused[k]);
+    }
+    if (c.unreadable) why += (why.empty() ? "" : ", ") + std::string("not readable ") + std::to_string(c.unreadable);
+    std::string first;
+    for (const std::string& n : c.refused_names) first += (first.empty() ? "" : "; ") + n;
+    char buf[384];
+    std::snprintf(buf, sizeof(buf), "%llu DDS files in %llu textures folder(s): %llu replace a texture by pack/entry, %llu an entry in every pack, "
+                  "%llu behind a file that wins over them; %llu refused",
+                  static_cast<unsigned long long>(c.files), static_cast<unsigned long long>(c.folders), static_cast<unsigned long long>(c.named),
+                  static_cast<unsigned long long>(c.entries), static_cast<unsigned long long>(c.shadowed), static_cast<unsigned long long>(refused));
+    std::string out = buf;
+    if (!why.empty()) out += " (" + why + ")";
+    if (!first.empty()) out += "; first: " + first;
+    if (c.cut_short) out += "; the walk stopped at " + std::to_string(kMaxFiles) + " files";
+    return out;
+}
+
+// The index's thread: one walk of the textures folders, then the index published.
+void build(std::vector<std::pair<fs::path, std::string>> dirs) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto ix = std::make_shared<Index>();
+    std::uint32_t next_id = 1;
+    for (const auto& d : dirs) walk(d.first, d.second, *ix, next_id, g_first);
+    g_walk_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    host_log("texture mods: %s; %llu ms", counts_text(g_first).c_str(), static_cast<unsigned long long>(g_walk_ms));
+    const bool any = !ix->by_name.empty() || !ix->by_entry.empty();
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_index = std::move(ix);
+    }
+    g_ready.store(true, std::memory_order_release);
+    if (!any) g_on.store(false, std::memory_order_relaxed);  // nothing to replace: as with no folder, one load a texture
+}
+
+}  // namespace
+
+void start(const std::string& root, const std::vector<std::string>& mod_dirs) {
+    std::vector<std::pair<fs::path, std::string>> dirs;
+    auto add = [&](const std::string& base, const std::string& label) {
+        if (base.empty()) return;
+        std::error_code ec;
+        const fs::path d = fs::path(base) / "textures";
+        // A textures folder that is a folder of its own - not a link to one somewhere else.
+        const fs::file_status st = fs::symlink_status(d, ec);
+        if (!ec && fs::is_directory(st)) dirs.emplace_back(d, label);
+    };
+    add(root, "mods");
+    for (const std::string& m : mod_dirs) add(m, "mods/" + fs::path(m).filename().string());
+    if (dirs.empty()) return;  // g_on stays false: nothing else is ever done
+    g_on.store(true, std::memory_order_relaxed);
+    std::thread(build, std::move(dirs)).detach();
+}
+
+bool on() { return g_on.load(std::memory_order_relaxed); }
+
+std::shared_ptr<const Source> source_for(std::uint32_t name) {
+    if (!name || !g_on.load(std::memory_order_relaxed) || !g_ready.load(std::memory_order_acquire)) return nullptr;
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (auto it = g_by_id.find(name); it != g_by_id.end()) return it->second;
+    std::shared_ptr<const Source> found;
+    std::string pack, entry;
+    if (g_index && texture_name_of(name, &pack, &entry) && !entry.empty()) {
+        const std::string e = lower(path_part(entry));
+        if (auto a = g_index->by_name.find(lower(path_part(pack)) + "/" + e); a != g_index->by_name.end()) found = a->second;
+        else if (auto b = g_index->by_entry.find(e); b != g_index->by_entry.end()) found = b->second;
+        if (found && g_failed.count(found->id)) found.reset();
+    }
+    g_by_id.emplace(name, found);
+    return found;
+}
+
+bool read_levels(const Source& s, std::uint32_t first, std::uint8_t* dst, const std::vector<std::size_t>& dst_off,
+                 const std::vector<std::size_t>& dst_slice) {
+    const gpu::dds::Info& i = s.info;
+    if (first >= i.levels || dst_off.size() < i.levels - first || dst_slice.size() < i.levels - first) return false;
+    std::ifstream f(s.file, std::ios::binary);
+    std::error_code ec;
+    const std::uint64_t size = static_cast<std::uint64_t>(fs::file_size(s.file, ec));
+    if (!f || ec || !gpu::dds::fits(i, size)) return false;  // changed since the index: not read past its end
+    for (std::uint32_t l = first; l < i.levels; ++l) {
+        const std::uint64_t bytes = gpu::dds::level_bytes(i, l);
+        if (bytes != dst_slice[l - first]) return false;
+        for (std::uint32_t k = 0; k < i.layers; ++k) {
+            const std::uint64_t at = gpu::dds::level_offset(i, k, l);
+            if (at > size || bytes > size - at) return false;
+            f.seekg(static_cast<std::streamoff>(at));
+            f.read(reinterpret_cast<char*>(dst + dst_off[l - first] + static_cast<std::size_t>(k) * dst_slice[l - first]),
+                   static_cast<std::streamsize>(bytes));
+            if (!f || static_cast<std::uint64_t>(f.gcount()) != bytes) return false;
+        }
+    }
+    return true;
+}
+
+void note_made(const Source& s, std::uint64_t bytes, std::uint64_t game_bytes, bool add) {
+    (void)s;
+    if (add) {
+        g_made.fetch_add(1, std::memory_order_relaxed);
+        g_live.fetch_add(1, std::memory_order_relaxed);
+        const std::uint64_t b = g_bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+        const std::uint64_t gb = g_game_bytes.fetch_add(game_bytes, std::memory_order_relaxed) + game_bytes;
+        const std::int64_t over = static_cast<std::int64_t>(b) - static_cast<std::int64_t>(gb);
+        for (std::int64_t m = g_most_over.load(std::memory_order_relaxed); over > m && !g_most_over.compare_exchange_weak(m, over);) {
+        }
+    } else {
+        g_live.fetch_sub(1, std::memory_order_relaxed);
+        g_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+        g_game_bytes.fetch_sub(game_bytes, std::memory_order_relaxed);
+    }
+}
+
+void note_failed(const Source& s) {
+    g_failed_reads.fetch_add(1, std::memory_order_relaxed);
+    s.failed.store(true, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_failed.insert(s.id).second) return;
+    for (auto& kv : g_by_id) {
+        if (kv.second && kv.second->id == s.id) kv.second.reset();
+    }
+    host_log("texture mods: %s could not be read when its texture was made (changed or gone since the start): the game's texture from now on",
+             s.shown.c_str());
+}
+
+void exclude(const Source& s, const char* why) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    s.failed.store(true, std::memory_order_relaxed);
+    if (!g_failed.insert(s.id).second) return;
+    for (auto& kv : g_by_id) {
+        if (kv.second && kv.second->id == s.id) kv.second.reset();
+    }
+    host_log("texture mods: %s left out from now on: %s, so the game's texture is used", s.shown.c_str(), why);
+}
+
+std::string memory_line() {
+    if (!g_made.load(std::memory_order_relaxed)) return std::string();
+    const double mib = 1.0 / (1024.0 * 1024.0);
+    const std::uint64_t b = g_bytes.load(std::memory_order_relaxed), gb = g_game_bytes.load(std::memory_order_relaxed);
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "replacement textures (mods folder): %llu live, %.1f MiB of video memory in place of %.1f MiB (%+.1f MiB), "
+                  "%+.1f MiB at the most",
+                  static_cast<unsigned long long>(g_live.load(std::memory_order_relaxed)), b * mib, gb * mib,
+                  (static_cast<double>(b) - static_cast<double>(gb)) * mib, static_cast<double>(g_most_over.load(std::memory_order_relaxed)) * mib);
+    return buf;
+}
+
+std::string report() {
+    if (!g_ready.load(std::memory_order_acquire)) return std::string();
+    char buf[400];
+    std::snprintf(buf, sizeof(buf), "texture mods: %llu files indexed at the start (%llu by pack/entry, %llu by entry); %llu textures "
+                  "replaced in all, %llu files unreadable when their texture was made",
+                  static_cast<unsigned long long>(g_first.named + g_first.entries), static_cast<unsigned long long>(g_first.named),
+                  static_cast<unsigned long long>(g_first.entries), static_cast<unsigned long long>(g_made.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_failed_reads.load(std::memory_order_relaxed)));
+    std::string out = buf;
+    const std::string m = memory_line();
+    if (!m.empty()) out += "; " + m;
+    return out;
+}
+
+}  // namespace texture_mods

@@ -17,6 +17,7 @@
 #include "core/image_file.h"
 #include "core/portable.h"
 #include "engine/gx_resources.h"
+#include "engine/texture_mods.h"
 #include "engine/texture_origin.h"
 #include "host/fill_pending.h"
 #include "host/tex_update.h"
@@ -410,6 +411,14 @@ struct Surface {
     // The last upload's untile and hashes, while the prep pool still has them
     // (TexturePrep); settle_prep() takes the hashes.
     std::shared_ptr<struct TexturePrep> prep;
+    // A replacement from the mods folder (engine/texture_mods.h): the image is the file's - its size, levels, layers
+    // and format - not the T#'s, and the file feeds it, not the guest memory. What the T# described is kept for the
+    // check that the memory still holds that texture (texture_view_uncached), and the game's bytes it replaces for
+    // the video-memory report.
+    std::shared_ptr<const texture_mods::Source> repl;
+    VkFormat repl_game_format = VK_FORMAT_UNDEFINED;
+    std::uint32_t repl_game_width = 0, repl_game_height = 0, repl_game_layers = 0, repl_game_levels = 0;
+    std::uint64_t repl_game_bytes = 0;
     // Made ahead, its upload's GPU work not recorded yet: it is recorded once its prep has copied the tiled bytes
     // (BBHOST_GXVK_AHEAD_DEFER, PendingUpload). Until then the image is UNDEFINED, and whatever uses it records the
     // upload first (record_pending_locked).
@@ -670,6 +679,8 @@ struct TexturePrep {
     std::atomic<int> state{0};  // 0 queued, 1 running, 2 done; changed under PrepPool's mutex
     // Stage 2d's census (prep_census::tag): where the upload came from and what the prep does.
     std::uint8_t origin = 0, kind = 0;
+    // A replacement's upload (Surface::repl): its levels are read from the file into dst, nothing untiled.
+    std::shared_ptr<const texture_mods::Source> repl;
 };
 
 const bool g_tex_async = [] {
@@ -827,7 +838,32 @@ std::atomic<std::uint64_t> g_detiled[2] = {}, g_detiled_bytes[2] = {}, g_detile_
 std::atomic<std::uint64_t> g_detile_on_pool_us{0};  // of all the detiling, what the prep pool's own threads did
 thread_local bool t_prep_pool_thread = false;
 
+// A replacement's upload (Surface::repl): its levels read from the file, every layer of each level the image has, into
+// the staging span in the image's level-major order - nothing untiled, nothing hashed. A file that no longer holds them
+// (changed or gone since the index) leaves zeros and is used no more (texture_mods::note_failed): the surface is made
+// again from the game's data at its next bind (texture_view_uncached).
+std::atomic<std::uint64_t> g_repl_reads{0}, g_repl_read_bytes{0}, g_repl_read_us{0};
+void run_replacement_prep(TexturePrep& p) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::size_t> off, slice;
+    for (std::size_t l = p.drop; l < p.levels.size(); ++l) {
+        off.push_back(p.levels[l].dst_off);
+        slice.push_back(p.levels[l].dst_slice_bytes);
+    }
+    if (!texture_mods::read_levels(*p.repl, p.drop, p.dst, off, slice)) {
+        std::memset(p.dst, 0, p.total_dst);
+        texture_mods::note_failed(*p.repl);
+    }
+    g_repl_reads.fetch_add(1, std::memory_order_relaxed);
+    g_repl_read_bytes.fetch_add(p.total_dst, std::memory_order_relaxed);
+    g_repl_read_us.fetch_add(us_since(t0), std::memory_order_relaxed);
+}
+
 void run_prep(TexturePrep& p) {
+    if (p.repl) {
+        run_replacement_prep(p);
+        return;
+    }
     auto t0 = std::chrono::steady_clock::now();
     bool untiled = true;
     // BBHOST_TEX_DETILE=compare (from_copy): the bytes both detilers read are taken once into this thread's buffer,
@@ -1355,7 +1391,8 @@ std::shared_ptr<TexturePrep> new_prep(const Surface& sf, const std::uint8_t* src
     prep->drop = sf.drop;
     prep->src_skip = sf.src_skip;
     prep->identity = by_identity(sf);
-    if (!g_tex_dump_dir.empty() && sf.type != 10) {
+    prep->repl = sf.repl;
+    if (!g_tex_dump_dir.empty() && sf.type != 10 && !sf.repl) {
         GxResourceInfo r;
         prep->dxgi = dxgi_format(sf.tsharp_format);
         if (prep->dxgi && gx_resource_at(sf.base, std::max<std::size_t>(sf.total_src, 1), &r) && r.memory == sf.base && r.initial_data && r.name) {
@@ -1645,7 +1682,7 @@ bool seed_from_target_locked(Surface& sf, bool first) {
 // detile runs on the prep pool, waited for by the submission that copies it (textures_before_submit) - or here, with
 // the prep pool off (BBHOST_TEX_ASYNC=0).
 bool detile_upload_locked(Surface& sf, const std::uint8_t* src, VkImageAspectFlags aspect, bool undefined, bool first, bool deferrable) {
-    const bool compare = detile_mode() == detile::Mode::kCompare;
+    const bool compare = detile_mode() == detile::Mode::kCompare && !sf.repl;
     const auto t_part = std::chrono::steady_clock::now();
     if (deferrable && g_ahead_defer && first && t_force_async && defer_detile_locked(sf, src, compare)) {
         g_tex_staging_us.fetch_add(us_since(t_part), std::memory_order_relaxed);
@@ -1701,6 +1738,13 @@ bool upload_surface(Surface& sf, VkImageAspectFlags aspect, bool first, bool def
         undefined = true;
     }
     if (!hle_kernel_va_mapped(sf.base, sf.total_src)) return false;
+    // A replacement from the mods folder: its levels come from the file, on the prep pool as a CPU detile's would
+    // (run_replacement_prep), into the same staging and copy. Nothing of the guest memory is watched or hashed.
+    if (sf.repl) {
+        sf.watched = false;
+        sf.hashed = false;
+        return detile_upload_locked(sf, nullptr, aspect, undefined, first, deferrable);
+    }
     if (sf.width >= 16 && sf.height >= 16) {
         tex_event(sf.base, sf.total_src, "upload 0x%llx %ux%u vkformat %d %zu level(s)%s%s", static_cast<unsigned long long>(sf.base), sf.width,
                   sf.height, static_cast<int>(sf.format), sf.levels.size(), first ? " (new)" : "",
@@ -2046,6 +2090,7 @@ void note_surface_added(Surface& sf) {
 }
 void note_surface_erased(const Surface& sf) {
     if (sf.pending) drop_pending_locked(*sf.pending);
+    if (sf.repl && sf.image) texture_mods::note_made(*sf.repl, sf.memory.size, sf.repl_game_bytes, false);
     if (surface_in_host(sf) && g_host_surfaces) --g_host_surfaces;
     occupancy_add(sf, ~0u);
     g_large_surfaces.erase(sf.base);
@@ -2190,6 +2235,70 @@ bool has_srgb_sibling(VkFormat f) {
         return true;
     default: return false;
     }
+}
+// ---- Replacements from the mods folder (engine/texture_mods.h) ----
+// A replacement file's DXGI format as the image's: UNORM where it has an sRGB form, which a view takes as the T# asks.
+VkFormat repl_vk_format(std::uint32_t dxgi) {
+    switch (dxgi) {
+    case 70: case 71: case 72: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    case 73: case 74: case 75: return VK_FORMAT_BC2_UNORM_BLOCK;
+    case 76: case 77: case 78: return VK_FORMAT_BC3_UNORM_BLOCK;
+    case 79: case 80: return VK_FORMAT_BC4_UNORM_BLOCK;
+    case 81: return VK_FORMAT_BC4_SNORM_BLOCK;
+    case 82: case 83: return VK_FORMAT_BC5_UNORM_BLOCK;
+    case 84: return VK_FORMAT_BC5_SNORM_BLOCK;
+    case 94: case 95: return VK_FORMAT_BC6H_UFLOAT_BLOCK;
+    case 96: return VK_FORMAT_BC6H_SFLOAT_BLOCK;
+    case 97: case 98: case 99: return VK_FORMAT_BC7_UNORM_BLOCK;
+    case 28: case 29: return VK_FORMAT_R8G8B8A8_UNORM;
+    case 87: case 91: return VK_FORMAT_B8G8R8A8_UNORM;
+    default: return VK_FORMAT_UNDEFINED;
+    }
+}
+VkFormat srgb_sibling(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_SRGB;
+    case VK_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_SRGB;
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+    case VK_FORMAT_BC2_UNORM_BLOCK: return VK_FORMAT_BC2_SRGB_BLOCK;
+    case VK_FORMAT_BC3_UNORM_BLOCK: return VK_FORMAT_BC3_SRGB_BLOCK;
+    case VK_FORMAT_BC7_UNORM_BLOCK: return VK_FORMAT_BC7_SRGB_BLOCK;
+    default: return f;
+    }
+}
+std::atomic<std::uint64_t> g_repl_made{0}, g_repl_refused{0}, g_repl_dropped{0};
+// The file replacing the texture the game made at `base` (by its TPF entry's name), for an image of T# type `type`; null
+// when none, or when it is not a texture a file may replace: not made with data from a TPF, one the GPU writes (a
+// target, depth or unordered-access view), of another kind than the file (a cube, an array, a 2D texture), or in a
+// format the GPU cannot sample (each logged once a file).
+std::shared_ptr<const texture_mods::Source> replacement_for_locked(std::uint64_t base, std::size_t bytes, std::uint32_t type,
+                                                                   std::uint32_t game_layers) {
+    GxResourceInfo r;
+    if (!gx_resource_at(base, std::max<std::size_t>(bytes, 1), &r) || r.memory != base || !r.initial_data || !r.name) return nullptr;
+    std::shared_ptr<const texture_mods::Source> src = texture_mods::source_for(r.name);
+    if (!src || src->failed.load(std::memory_order_relaxed)) return nullptr;
+    const gpu::dds::Info& i = src->info;
+    const char* why = nullptr;
+    if (r.bind & 0xe0) {
+        why = "the GPU writes that texture (a target, depth or unordered-access view)";
+    } else if (type != 9 && type != 11 && type != 13) {
+        why = "the game's is not a 2D texture, an array of them or a cube";
+    } else if (type == 11 ? !i.cube || i.layers != game_layers : (i.cube || (type == 9 && i.layers != 1))) {
+        why = "the file is another kind of texture than the game's (a cube, an array or a 2D texture, or another number of cubes)";
+    } else {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(g.phys, repl_vk_format(i.dxgi), &fp);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if ((fp.optimalTilingFeatures & need) != need) why = "its format is one this GPU cannot sample";
+    }
+    if (why) {
+        static std::set<std::uint32_t> told;  // under g.mu
+        if (told.size() < 256 && told.insert(src->id).second)
+            host_log("texture mods: %s not used for %s: %s", src->shown.c_str(), texture_name_text(r.name).c_str(), why);
+        g_repl_refused.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    return src;
 }
 std::unordered_map<std::uint64_t, VkSampler> g_samplers;  // by S# hash
 // Sampled views of render targets: base -> (swizzle, view type, layer range) -> view.
@@ -2598,6 +2707,12 @@ void refresh_surface_locked(Surface& sf) {
         return;
     }
     sf.used_ms = g_coarse_ms;
+    // A replacement from the mods folder: the file feeds it, not the memory - nothing written there is uploaded (a new
+    // texture over that memory is a new resource, and makes a surface of its own).
+    if (sf.repl) {
+        sf.gx_dirty = false;
+        return;
+    }
     if (sf.gx_dirty) {
         sf.gx_dirty = false;
         img_census::refreshed(img_census::kRefGxDirty);
@@ -3609,6 +3724,73 @@ bool nodata_first_content_locked(Surface& sf) {
     return true;
 }
 
+// The surface `sf` (described from its T#: `game_fmt`, the T#'s own `tsharp_fmt`, `game_levels`) made from the file
+// instead: the file's size, levels, layers and format, sRGB as the T# asks, its levels in the image's level-major order
+// for the upload, the whole chain. The T#'s description is kept for the check that
+// the memory still holds that texture, and the game's image's bytes for the video-memory report.
+void make_replacement(Surface& sf, std::shared_ptr<const texture_mods::Source> src, VkFormat game_fmt, VkFormat tsharp_fmt,
+                      std::uint32_t game_levels) {
+    const gpu::dds::Info& i = src->info;
+    sf.repl_game_format = game_fmt;
+    sf.repl_game_width = sf.width;
+    sf.repl_game_height = sf.height;
+    sf.repl_game_layers = sf.layers;
+    sf.repl_game_levels = game_levels;
+    sf.repl_game_bytes = sf.total_dst;  // the game's image: its levels after the quality drop
+    const VkFormat f = repl_vk_format(i.dxgi);
+    sf.format = f;
+    sf.tsharp_format = tsharp_fmt != unorm_sibling(tsharp_fmt) ? srgb_sibling(f) : f;  // sRGB where the T# is
+    sf.width = i.width;
+    sf.height = i.height;
+    sf.depth = 1;
+    sf.layers = i.layers;
+    sf.slices = i.layers;
+    sf.esize = i.block_bytes;
+    sf.block = i.block;
+    sf.width_e = (i.width + i.block - 1) / i.block;
+    sf.height_e = (i.height + i.block - 1) / i.block;
+    sf.pitch_e = sf.width_e;
+    sf.thick = false;
+    sf.pow2pad = false;
+    sf.drop = 0;
+    sf.levels.clear();
+    std::size_t dst = 0;
+    for (std::uint32_t l = 0; l < i.levels; ++l) {
+        Surface::Level lv{};
+        lv.w_e = (std::max(1u, i.width >> l) + i.block - 1) / i.block;
+        lv.h_e = (std::max(1u, i.height >> l) + i.block - 1) / i.block;
+        lv.pitch_e = lv.w_e;
+        lv.tiling = sf.tiling;
+        lv.dst_slice_bytes = static_cast<std::size_t>(lv.w_e) * lv.h_e * i.block_bytes;  // dds::level_bytes
+        lv.dst_off = dst;
+        if (l >= sf.drop) dst += lv.dst_slice_bytes * i.layers;
+        sf.levels.push_back(lv);
+    }
+    sf.total_dst = dst;
+    sf.src_skip = 0;
+    sf.slice_dst_bytes = sf.levels[0].dst_slice_bytes;
+    sf.repl = std::move(src);
+    g_repl_made.fetch_add(1, std::memory_order_relaxed);
+}
+
+// A replaced surface (Surface::repl) that something is about to read or write in the game's terms - a copy, a GX
+// update: the replacement goes, for good (its file is left out from then on, logged once), and the next lookup makes
+// the game's texture. True when there was one.
+bool unreplace_locked(std::uint64_t base, const char* why) {
+    auto it = g_surfaces.find(base);
+    if (it == g_surfaces.end() || !it->second.repl) return false;
+    Surface& sf = it->second;
+    texture_mods::exclude(*sf.repl, why);
+    g_repl_dropped.fetch_add(1, std::memory_order_relaxed);
+    for (auto& v : sf.views) defer_destroy_view(v.second);
+    if (sf.image) defer_destroy_image(sf.image, sf.memory);
+    if (g_last_view_surface == &sf) g_last_view_surface = nullptr;
+    note_surface_erased(sf);
+    g_surfaces.erase(it);
+    bump_view_epoch();
+    return true;
+}
+
 VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& dims_ok, std::uint32_t& dim, bool& arrayed,
                          bool shader_arrayed, bool r128, std::uint64_t expect_gen = 0) {
     dims_ok = true;
@@ -3884,10 +4066,22 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
         const std::uint32_t want_drop =
             sf.gpu_written || (!g_quality_drop && !sf.drop)
                 ? sf.drop
-                : quality_drop(base, fi.block, type, tiling, width, height, std::max<std::uint32_t>(want_levels, static_cast<std::uint32_t>(sf.levels.size())),
-                               storage);
-        if (other_gen || sf.format != image_fmt || sf.width != width || sf.height != height || sf.type != type || sf.layers != layers ||
-            sf.levels.size() < want_levels || sf.drop != want_drop) {
+                : sf.repl ? 0
+                          : quality_drop(base, fi.block, type, tiling, width, height,
+                                         std::max<std::uint32_t>(want_levels, static_cast<std::uint32_t>(sf.levels.size())), storage);
+        // A replacement from the mods folder (Surface::repl) is compared with what the game's texture was, not with the
+        // file's image. A shader's store into it, or a file that could not be read when it was made, brings the game's back.
+        bool repl_gone = false;
+        if (sf.repl && (storage || sf.repl->failed.load(std::memory_order_relaxed))) {
+            if (storage) texture_mods::exclude(*sf.repl, "a shader stores into that texture");
+            g_repl_dropped.fetch_add(1, std::memory_order_relaxed);
+            repl_gone = true;
+        }
+        const bool changed = sf.repl ? sf.repl_game_format != image_fmt || sf.repl_game_width != width || sf.repl_game_height != height ||
+                                           sf.type != type || sf.repl_game_layers != layers || sf.repl_game_levels < want_levels
+                                     : sf.format != image_fmt || sf.width != width || sf.height != height || sf.type != type ||
+                                           sf.layers != layers || sf.levels.size() < want_levels;
+        if (other_gen || repl_gone || changed || sf.drop != want_drop) {
             // Memory re-used for a different image: replace the surface. The
             // old image stays alive until the current submission retires, so
             // this costs nothing - idling the device here was most of a world
@@ -3950,23 +4144,29 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
             if (logs.fetch_add(1) < 8) host_log("texture: T# at 0x%llx (%zu bytes) not mapped", static_cast<unsigned long long>(base), sf.total_src);
             return VK_NULL_HANDLE;
         }
+        // A replacement from the mods folder (engine/texture_mods.h): the image made from the file in place of the T#'s.
+        if (texture_mods::on() && !storage && !(have_replaced && replaced.gpu_written)) {
+            if (auto src = replacement_for_locked(base, sf.total_src, type, layers))
+                make_replacement(sf, std::move(src), image_fmt, fi.format, nlevels);
+        }
+        const VkFormat make_fmt = sf.repl ? sf.format : image_fmt, sampled_fmt = sf.repl ? sf.tsharp_format : fi.format;
         VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ici.flags = (image_fmt != fi.format || has_srgb_sibling(image_fmt)) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
+        ici.flags = (make_fmt != sampled_fmt || has_srgb_sibling(make_fmt)) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
         ici.imageType = type == 10 ? VK_IMAGE_TYPE_3D : (type == 8 || type == 12) ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D;
-        ici.format = image_fmt;
-        ici.extent = {std::max(1u, width >> sf.drop), (type == 8 || type == 12) ? 1u : std::max(1u, height >> sf.drop), type == 10 ? depth : 1u};
+        ici.format = make_fmt;
+        ici.extent = {std::max(1u, sf.width >> sf.drop), (type == 8 || type == 12) ? 1u : std::max(1u, sf.height >> sf.drop), type == 10 ? depth : 1u};
         ici.mipLevels = static_cast<std::uint32_t>(sf.levels.size()) - sf.drop;
-        ici.arrayLayers = type == 10 ? 1 : layers;
+        ici.arrayLayers = type == 10 ? 1 : sf.layers;
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
         ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         VkFormatProperties fp{};
-        vkGetPhysicalDeviceFormatProperties(g.phys, image_fmt, &fp);
+        vkGetPhysicalDeviceFormatProperties(g.phys, make_fmt, &fp);
         if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ici.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         const auto t_image = std::chrono::steady_clock::now();
         if (vkCreateImage(g.device, &ici, nullptr, &sf.image) != VK_SUCCESS) {
-            host_log("texture: image creation failed (format %d %ux%u)", image_fmt, width, height);
+            host_log("texture: image creation failed (format %d %ux%u)", make_fmt, sf.width, sf.height);
             sf.failed = true;
             note_surface_added(g_surfaces[base] = sf);
             return VK_NULL_HANDLE;
@@ -3994,9 +4194,10 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
         }
         vkBindImageMemory(g.device, sf.image, sf.memory.memory, sf.memory.offset);
         g_tex_image_us.fetch_add(us_since(t_image), std::memory_order_relaxed);
+        if (sf.repl) texture_mods::note_made(*sf.repl, sf.memory.size, sf.repl_game_bytes, true);
         sf.info = ici;
         census_upload(sf, nullptr);  // first: whether it is a GX resource's decides how it is watched
-        const bool carried = have_replaced && !replaced_other_gen && carry_surface_locked(sf, replaced);
+        const bool carried = have_replaced && !replaced_other_gen && !sf.repl && !replaced.repl && carry_surface_locked(sf, replaced);
         if (have_replaced && replaced.gpu_written) {
             tex_event(base, sf.total_src, "  0x%llx: the GPU-written texels were %s (%zu of %zu levels)",
                       static_cast<unsigned long long>(base), carried ? "carried over" : "LOST - uploaded from guest memory instead",
@@ -4043,7 +4244,7 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
         }
         it = g_surfaces.emplace(base, sf).first;
         note_surface_added(it->second);
-        if (!carried) {
+        if (!carried && !it->second.repl) {  // (a replacement's texels are the file's)
             take_pending_fill_locked(it->second);
             take_pending_updates_locked(it->second);
         }
@@ -4080,10 +4281,12 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
         g_ahead_used.fetch_add(1, std::memory_order_relaxed);
         if (sf.prep && !prep_done(*sf.prep)) g_ahead_bind_before_prep.fetch_add(1, std::memory_order_relaxed);
     }
+    // A replacement's views: its own format, sRGB as the T# asks (Surface::tsharp_format).
+    const VkFormat vfmt = sf.repl && !storage ? sf.tsharp_format : view_fmt;
     // Array views start at BASE_ARRAY; the surface holds every slice.
     const std::uint32_t view_first = (type == 12 || type == 13) ? std::min(base_array, sf.layers - 1) : 0;
     const std::uint32_t view_layers = flat_2d ? 1u : type == 10 ? 1u : (type == 12 || type == 13) ? std::max(1u, std::min(sf.layers - view_first, last_array >= base_array ? last_array - base_array + 1 : 1u)) : sf.layers;
-    std::uint64_t vkey = fnv1a(&view_fmt, sizeof(view_fmt));
+    std::uint64_t vkey = fnv1a(&vfmt, sizeof(vfmt));
     const std::uint32_t swz = storage ? 0xfffu : (w[3] & 0xfff);
     vkey = fnv1a(&swz, 4, vkey);
     vkey = fnv1a(&storage, 1, vkey);
@@ -4092,6 +4295,8 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
     const std::uint32_t nlv = static_cast<std::uint32_t>(sf.levels.size());
     std::uint32_t view_base_level = std::min(base_level, nlv - 1);
     std::uint32_t view_levels = storage ? 1u : std::max(1u, std::min(nlv - view_base_level, last_level >= base_level ? last_level - base_level + 1 : 1u));
+    // A replacement's chain is the file's: a view to the end of the game's chain views to the end of the file's.
+    if (sf.repl && !storage && last_level + 1 >= sf.repl_game_levels) view_levels = nlv - view_base_level;
     if (sf.drop) {  // in the image's levels (Surface::drop)
         const texture_quality::Levels in_image = texture_quality::view_levels(view_base_level, view_levels, sf.drop);
         view_base_level = in_image.base;
@@ -4104,7 +4309,7 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = sf.image;
     vci.viewType = vt;
-    vci.format = view_fmt;
+    vci.format = vfmt;
     if (!storage) vci.components = {swizzle(w[3] & 7), swizzle((w[3] >> 3) & 7), swizzle((w[3] >> 6) & 7), swizzle((w[3] >> 9) & 7)};
     vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, view_base_level, view_levels, view_first, view_layers};
     VkImageViewUsageCreateInfo narrowed{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
@@ -5279,7 +5484,7 @@ void drop_tex_updates(std::uint64_t gen) {
 // order they came, as rows into its image (the upload token's path): the
 // texels the game gave YEBIS, not the memory its lost copies never reached.
 void take_pending_updates_locked(const Surface& sf) {
-    if (!g_update_at_make || !sf.total_src || sf.block != 1 || sf.drop) return;
+    if (!g_update_at_make || !sf.total_src || sf.block != 1 || sf.drop || sf.repl) return;
     GxResourceInfo r;
     if (!gx_resource_at(sf.base, 1, &r) || r.memory != sf.base || r.type < 2) return;
     const std::uint64_t base = sf.base;
@@ -5499,6 +5704,7 @@ bool copy_side_locked(const std::uint32_t* w, CopySide& out, std::uint64_t gen =
     }
     bool dims_ok = true, arrayed = false;
     std::uint32_t dim = 0;
+    if (texture_mods::on()) unreplace_locked(base, "a copy reads or writes that texture");  // in the game's texture's terms
     const VkImageView v = texture_view_uncached(w, false, dims_ok, dim, arrayed, false, false, copy_by_resource_on() ? gen : 0);
     auto it = g_surfaces.find(base);
     if (v == VK_NULL_HANDLE || it == g_surfaces.end() || it->second.failed || !it->second.image) return false;
@@ -5812,6 +6018,7 @@ int textures_copy_resource_locked(std::uint64_t src, std::uint64_t src_gen, std:
         bool dims_ok = true, arrayed = false;
         std::uint32_t dim = 0;
         texture_full_size_locked(dst);  // texture quality: what the GPU writes is at full size, for good
+        if (texture_mods::on()) unreplace_locked(dst, "a copy writes that texture");
         texture_view_uncached(t, false, dims_ok, dim, arrayed, false, false, dst_gen);
         auto di = g_surfaces.find(dst);
         if (di == g_surfaces.end() || di->second.failed || !di->second.image || di->second.gx_gen != dst_gen) return out(4);
@@ -7808,6 +8015,14 @@ void textures_report() {
                  "(%llu), not a GX texture's %llu (%llu)",
                  static_cast<ull>(g_2d_new[0].load()), static_cast<ull>(g_2d_multi[0].load()), static_cast<ull>(g_2d_new[1].load()),
                  static_cast<ull>(g_2d_multi[1].load()), static_cast<ull>(g_2d_new[2].load()), static_cast<ull>(g_2d_multi[2].load()));
+        if (const std::string mods = texture_mods::report(); !mods.empty()) {
+            host_log("%s", mods.c_str());
+            host_log("texture mods: %llu images made from files, %llu files not used for their texture (logged by name), %llu dropped back to "
+                     "the game's; their levels read %llu times (%llu MiB, %llu ms on the prep pool)",
+                     static_cast<ull>(g_repl_made.load()), static_cast<ull>(g_repl_refused.load()), static_cast<ull>(g_repl_dropped.load()),
+                     static_cast<ull>(g_repl_reads.load()), static_cast<ull>(g_repl_read_bytes.load() >> 20),
+                     static_cast<ull>(g_repl_read_us.load() / 1000));
+        }
         if (!g_tex_dump_dir.empty()) {
             host_log("texture: dump (BBHOST_TEX_DUMP=%s): %llu DDS files (%llu MiB), %llu failed%s", g_tex_dump_dir.c_str(),
                      static_cast<ull>(g_tex_dump_files.load()), static_cast<ull>(g_tex_dump_bytes.load() >> 20), static_cast<ull>(g_tex_dump_failed.load()),
