@@ -873,14 +873,17 @@ std::vector<Manifest> built_in_manifests() {
 // package unpacked over an older one still has them in its patches folder;
 // they are passed over, not applied twice. Disable Camera Auto Rotation via
 // Movement is Camera auto-rotate's Off (host/options.cpp reads a bbhost.toml
-// that had the patch on as that, once), and Auto-Refill From Storage left with
-// it (Kyo, 2026-12-21: Auto-Replenish Items is the setting for the refill).
+// that had the patch on as that, once). Aerial Vectors 1/480, in the packages
+// of v0.2.19 to v0.2.21, wrote the movement controller's momentum (0.95 a
+// frame at 30) as one rate's value at every rate, which kept too much of a
+// jump's speed; bbhost follows that constant with the frame time itself
+// (engine/frame_rate.cpp's redirected loads), which the patch, on, turned off.
 bool retired_file(const std::string& file) {
     return file.rfind("screen-space-reflections", 0) == 0 || file.rfind("performance-v3-", 0) == 0 || file == "fov-uncap.toml" ||
            file.rfind("hd-motion-blur-", 0) == 0 || file == "unlock-game-region.toml" || file == "intel-tonemap-fix.toml" ||
            file == "disable-dynamic-light-shadow.toml" || file == "old-hunters.toml" || file == "rgba8f-color-space.toml" ||
            file == "lower-specific-renders.toml" || file == "text-scale-50.toml" || file == "disable-camera-auto-rotation.toml" ||
-           file == "auto-refill-from-storage.toml";
+           file == "aerial-vectors-480.toml";
 }
 
 // By file name, a later directory's file replacing an earlier one's.
