@@ -27747,7 +27747,9 @@ static bool draw_impl(const GpuDraw& d) {
             }
         }
     }
-    if (t_tess && t_tess->native && !use_vertex_input) return tess_native_refuse("no vertex input for its LS");
+    // (One draw's: its vertex data - a record in no slot, a short stride, no placement - can be the reason as well as its
+    // programs' fetch shape or a format, and only a refusal of the programs holds for their later draws.)
+    if (t_tess && t_tess->native && !use_vertex_input) return tess_native_refuse("no vertex input for its LS", true);
     if (part && run->stop >= 0) return false;  // its programs or vertex input stopped it (BBHOST_RUN_COMMIT)
     // Vertex data as recorded (host/vertex_recorded.h): a draw whose vertex shader fetches its records itself (no vertex
     // input), or whose tessellation's LS does, reads a dynamic buffer's in place when the GPU runs it - a copy-back
