@@ -571,6 +571,7 @@ std::uint64_t hle_threads_made() { return g_threads_made.load(); }
 int hle_threads_starting() { return g_threads_starting.load(); }
 
 void hle_register_pthread() {
+    gsync::census_caller(hle_guest_return);  // (BBHOST_SYNC_CENSUS names the objects' makers by it)
 #define REG(name, fn) register_hle_fn(name, reinterpret_cast<void*>(fn))
     // The raw entries (above) and the thunked ones they fall back on.
     g_slow_mutex_lock = reinterpret_cast<MutexFn>(thunk_wrap(reinterpret_cast<void*>(&hle_mutex_lock)));

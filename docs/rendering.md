@@ -740,6 +740,18 @@ path at all:
   each reason logged. The frame's colour and depth that the game hands
   YEBIS are named by their GX resources too, so the passes that read the
   scene bind GX's own views of it.
+  YEBIS wraps the frame's colour and depth anew each frame, and the engine
+  makes a view over each and lets both go when the passes are done. YEBIS
+  destroys an object as its last reference goes only if the GPU is at most one
+  of its flushes behind; one let go sooner it leaves, and never looks at again.
+  Here the GPU runs further behind, and nine wrappers in ten stayed (Central
+  Yharnam, uncapped: 9,899 of 11,091 in a minute), about 1 KB and a mutex each,
+  until the 64 MiB the mutexes come from ran out after some two hours and the
+  game stopped (#280). bbhost keeps a list of the wrappers and destroys the
+  ones left once their last flush has run (`engine/gx_resources.cpp`,
+  `BBHOST_YEBIS_LATE_RELEASE=0`: left, as before): at most 8 are alive at once.
+  The 300-flip report's `sync objects` line gives the arena's use, and
+  `BBHOST_SYNC_CENSUS=1` the guest code whose objects grew most.
 - Scaleform, the menu renderer: its draws are taken from its hardware
   abstraction layer. Each Scaleform draw is built at its call as GX's
   records - its shaders' resource tables in GX's form, the textures (by
