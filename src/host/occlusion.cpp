@@ -27,10 +27,20 @@
 //   unmeasured, dump - and the GPU walks them (shaders/occlusion.comp) once
 //   the draws have run: query results are copied with their availability,
 //   a running total T is kept the way the DBs keep theirs, and each dump
-//   writes T over the eight DBs with the valid bit into guest memory by
-//   device address. That happens before the submission's label writes, so
-//   the counts are there when the game's end-of-pipe fence says the GPU is
-//   done - the PS4's order, with no CPU round trip and nothing predicted.
+//   leaves its T in a buffer of ours (SlotOcc::held). Once the submission has
+//   run, the host writes it over the eight DBs' words with the valid bit into
+//   the game's block (land_dump, by label_landing.h), in the stream's order
+//   and ahead of the submission's labels, so the counts are there when the
+//   game's end-of-pipe fence says the GPU is done. A query's begin clears the
+//   block as it lands: no copy on the GPU's timeline for it, which ended the
+//   render pass at every begin, so the proxies are drawn in one pass, and the
+//   block's memory need not be imported.
+//   BBHOST_OCCLUSION_LANDED=0 (and where the labels are GPU fills,
+//   BBHOST_LABEL_LANDING=0): the shader writes the counts into guest memory
+//   by device address, before the submission's label writes, and a begin
+//   clears its block by a GPU copy in stream order.
+//   BBHOST_OCCLUSION_LANDED=compare: that, and what the host would write
+//   compared with what the GPU wrote.
 //   A query not available when the copy runs reads plainly visible, and its
 //   dump is written all the same. AMD's driver resolves none while the
 //   window is unfocused or there is none (Kyo #220; a copy that waits for
@@ -78,6 +88,8 @@
 // exit ("occlusion:").
 
 #include "host/gpu_internal.h"
+#include "host/label_landing.h"
+#include "host/query_block.h"
 #include "host/shaders/occlusion.spv.h"
 #include "host/shaders/occlusion_count_frag.spv.h"
 #include "log.h"
@@ -86,6 +98,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
+#include <vector>
 
 namespace gpu {
 namespace {
@@ -93,11 +106,12 @@ namespace {
 constexpr std::uint32_t kQueries = 4096;  // a recording's queries (one slot's pool)
 constexpr std::uint32_t kItems = 16384;   // a recording's items
 constexpr std::uint32_t kPreds = 1024;    // GPU predicates, a ring of two words each
-constexpr std::uint32_t kPipes = 8;       // DBs on a base PS4 (16 on a Neo, which this is not)
-constexpr std::uint64_t kBlockExtent = 16 * (kPipes - 1) + 8;  // the words one dump writes
+using query_block::kPipes;
+constexpr std::uint64_t kBlockExtent = query_block::kDumpBytes;  // the words one dump writes
+constexpr std::uint32_t kHeld = 8192;     // a recording's dumps held for the host
 
 // An item of the stream the shader walks (shaders/occlusion.comp).
-enum : std::uint32_t { kItemQuery = 0, kItemUnmeasured = 1, kItemDump = 2, kItemPredicate = 3 };
+enum : std::uint32_t { kItemQuery = 0, kItemUnmeasured = 1, kItemDump = 2, kItemPredicate = 3, kItemDumpHeld = 4 };
 struct Item {
     std::uint32_t x, y, z, w;
 };
@@ -110,10 +124,10 @@ struct State {
     std::uint32_t counters[kGpuCounters];
 };
 struct Push {
-    std::uint64_t items, results, state, preds;
+    std::uint64_t items, results, state, preds, held;
     std::uint32_t count, flags;
 };
-static_assert(sizeof(Push) == 40, "the shader's push-constant block");
+static_assert(sizeof(Push) == 48, "the shader's push-constant block");
 
 const bool g_wanted = [] {
     const char* e = std::getenv("BBHOST_OCCLUSION");
@@ -146,7 +160,18 @@ const int g_fragments_wanted = [] {
     return e && *e ? (e[0] == '0' ? 0 : 1) : -1;
 }();
 
+// BBHOST_OCCLUSION_LANDED: who writes the counts into the game's blocks. 1 (the
+// default where the host writes the labels): the host, once the submission has
+// run; 0: the GPU; compare: the GPU, and the host checks them against its own.
+enum : int { kGpuWrites = 0, kHostWrites = 1, kHostCompares = 2 };
+const int g_landed_wanted = [] {
+    const char* e = std::getenv("BBHOST_OCCLUSION_LANDED");
+    if (e && std::strcmp(e, "compare") == 0) return static_cast<int>(kHostCompares);
+    return e && e[0] == '0' ? static_cast<int>(kGpuWrites) : static_cast<int>(kHostWrites);
+}();
+
 bool g_on = false;  // decided at device creation
+int g_landed = kGpuWrites;  // the same: g_landed_wanted where the host lands the labels
 bool g_precise = false;
 bool g_fragments = false;  // the proxies are counted by fragments (a pipeline-statistics query)
 VkShaderModule g_count_module = VK_NULL_HANDLE;  // shaders/occlusion_count.frag
@@ -170,6 +195,8 @@ struct SlotOcc {
     VkQueryPool pool = VK_NULL_HANDLE;
     VkQueryPool frag_pool = VK_NULL_HANDLE;           // g_fragments: fragment shader invocations; its results follow the pool's
     DevBuffer items, results;
+    DevBuffer held;                                    // g_landed: a dump's T, in the order made (host-cached)
+    std::vector<label_landing::Applied> lands;         // and where each goes, handed over at the submission
     std::uint32_t queries = 0, nitems = 0;            // used by this recording
     std::uint32_t queries_done = 0, items_done = 0;   // resolved so far
     std::uint32_t to_reset = kQueries;                 // reset at the next recording's start (all, the first time)
@@ -210,6 +237,60 @@ struct Counts {
 };
 Counts g_counts;
 std::atomic<std::uint64_t> g_pred_skipped{0};
+
+// The host's landings of the counts (label_landing.h), on its thread or a
+// waiting one's.
+std::atomic<std::uint64_t> g_land_begins{0}, g_land_others{0}, g_land_visible{0}, g_land_occluded{0}, g_land_unpaired{0};
+std::atomic<std::uint64_t> g_cmp_same{0}, g_cmp_again{0}, g_cmp_differ{0};
+
+// How a dump lands (label_landing::Applied::arg).
+enum : std::uint32_t { kLandBegin = 1, kLandEnd = 2 };
+
+// A dump's T into the game's block. A begin clears the block's ends too: the
+// game cleared the block when it began the query, before an older count still
+// on its way there could land.
+void land_dump(std::uint64_t va, const void* src, std::uint32_t how) {
+    std::uint64_t total = 0;
+    std::memcpy(&total, src, sizeof(total));
+    auto* const w = reinterpret_cast<std::uint64_t*>(static_cast<std::uintptr_t>(va));
+    query_block::store(w, total, how & kLandBegin);
+    if (!(how & kLandEnd)) {
+        ++((how & kLandBegin) ? g_land_begins : g_land_others);
+        return;
+    }
+    // An end: how the pair reads, for the report.
+    std::uint64_t passed = 0;
+    ++(!query_block::samples(w - 1, &passed) ? g_land_unpaired : passed ? g_land_visible : g_land_occluded);
+}
+
+// BBHOST_OCCLUSION_LANDED=compare: the words the GPU wrote against what land_dump
+// would have. A block the game has begun again since (its words cleared) says
+// nothing.
+void compare_dump(std::uint64_t va, const void* src, std::uint32_t how) {
+    std::uint64_t total = 0;
+    std::memcpy(&total, src, sizeof(total));
+    const auto* const w = reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(va));
+    bool again = false;
+    std::uint64_t got = 0;
+    int at = -1;
+    for (std::uint32_t k = 0; k < kPipes; ++k) {
+        const std::uint64_t v = __atomic_load_n(w + 2 * k, __ATOMIC_RELAXED);
+        if (!v) again = true;
+        else if (v != query_block::word(total, k) && at < 0) {
+            at = static_cast<int>(k);
+            got = v;
+        }
+    }
+    if (at < 0 || again) {
+        ++(again ? g_cmp_again : g_cmp_same);
+        return;
+    }
+    if (g_cmp_differ.fetch_add(1, std::memory_order_relaxed) < 8) {
+        host_log("occlusion: MISMATCH: %s 0x%llx, DB %d: the GPU wrote %llx, the host has %llx (T %llu)",
+                 (how & kLandEnd) ? "the end at" : "the begin at", static_cast<unsigned long long>(va), at, static_cast<unsigned long long>(got),
+                 static_cast<unsigned long long>(query_block::word(total, static_cast<std::uint32_t>(at))), static_cast<unsigned long long>(total));
+    }
+}
 
 void push_item(SlotOcc& so, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint32_t w) {
     static_cast<Item*>(so.items.map)[so.nitems++] = Item{x, y, z, w};
@@ -309,13 +390,14 @@ void resolve_locked(bool mid) {
         cb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         rec().pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &cb, 0, nullptr, 0, nullptr);
     }
-    const Push push{so.items.address + 16ull * so.items_done, so.results.address, g_state.address, g_preds.address,
+    const Push push{so.items.address + 16ull * so.items_done, so.results.address, g_state.address, g_preds.address, so.held.address,
                     so.nitems - so.items_done, g_precise ? 0u : 1u};
     rec().bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeline);
     rec().push_constants(g_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     rec().dispatch(1, 1, 1);
-    // The counts in guest memory before anything after them - the label
-    // fills, the game's own reads, conditional rendering's predicate reads.
+    // The counts in memory before anything after them - the host's landing,
+    // the label fills, the game's own reads, conditional rendering's predicate
+    // reads.
     VkMemoryBarrier ab{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     ab.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     ab.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
@@ -330,16 +412,10 @@ void resolve_locked(bool mid) {
 
 // A block on the CPU: visible (1), occluded (0), or not ready (2).
 std::uint32_t block_on_cpu(std::uint64_t block) {
-    if (!hle_kernel_va_mapped(block, 16 * kPipes)) return 2;
-    const auto* w = reinterpret_cast<const volatile std::uint64_t*>(static_cast<std::uintptr_t>(block));
-    constexpr std::uint64_t kValid = 1ull << 63;
-    std::uint64_t sum = 0;
-    for (std::uint32_t k = 0; k < kPipes; ++k) {
-        const std::uint64_t b = w[2 * k], e = w[2 * k + 1];
-        if (!(b & kValid) || !(e & kValid)) return 2;
-        sum += (e & ~kValid) - (b & ~kValid);
-    }
-    return sum ? 1 : 0;
+    if (!hle_kernel_va_mapped(block, query_block::kBytes)) return 2;
+    std::uint64_t passed = 0;
+    if (!query_block::samples(reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(block)), &passed)) return 2;
+    return passed ? 1 : 0;
 }
 
 }  // namespace
@@ -408,6 +484,7 @@ void occlusion_device_ready_locked() {
         g_end_cond = reinterpret_cast<PFN_vkCmdEndConditionalRenderingEXT>(vkGetDeviceProcAddr(g.device, "vkCmdEndConditionalRenderingEXT"));
         g_cond = g_begin_cond && g_end_cond;
     }
+    const int landed = labels_landed_by_host() ? g_landed_wanted : static_cast<int>(kGpuWrites);
     const char* failed = nullptr;
     if (!make_pipeline_locked()) failed = "its compute pipeline";
     MemOwner own_mem("occlusion queries");
@@ -427,6 +504,7 @@ void occlusion_device_ready_locked() {
         else if (g_fragments && vkCreateQueryPool(g.device, &fci, nullptr, &so.frag_pool) != VK_SUCCESS) failed = "a fragment-count query pool";
         else if (!create_dev_buffer(so.items, 16ull * kItems, true)) failed = "an item buffer";
         else if (!create_dev_buffer(so.results, 16ull * 2 * kQueries, false)) failed = "a result buffer";
+        else if (landed != kGpuWrites && !create_dev_buffer(so.held, 8ull * kHeld, true, true)) failed = "a buffer for the counts the host writes";
     }
     if (!failed && g_fragments) {
         VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -440,10 +518,15 @@ void occlusion_device_ready_locked() {
         return;
     }
     g_on = true;
+    g_landed = landed;
     host_log("occlusion: real sample counts - a query on each of the %u draws after a block's first dump (1 after any other), "
-             "written into guest memory on the GPU's timeline before the labels%s; %s; %s; SET_PREDICATION %s "
+             "written into guest memory %s%s; %s; %s; SET_PREDICATION %s "
              "(BBHOST_OCCLUSION=0: the old always-visible fake)",
-             g_cap, g_wait ? " (the copy waits for every query: BBHOST_OCCLUSION_WAIT=1)" : "", g_precise ? "precise" : "not precise (the device has no occlusionQueryPrecise: a nonzero count reads plainly visible)",
+             g_cap,
+             landed == kHostWrites     ? "by the host once their submission has run, ahead of its labels (BBHOST_OCCLUSION_LANDED=0: by the GPU)"
+             : landed == kHostCompares ? "on the GPU's timeline before the labels, compared with what the host would write (BBHOST_OCCLUSION_LANDED=compare)"
+                                       : "on the GPU's timeline before the labels",
+             g_wait ? " (the copy waits for every query: BBHOST_OCCLUSION_WAIT=1)" : "", g_precise ? "precise" : "not precise (the device has no occlusionQueryPrecise: a nonzero count reads plainly visible)",
              g_fragments ? "a draw that writes nothing (the culling proxies) counted by its fragments, a pipeline-statistics query - this driver leaves "
                            "occlusion queries undone while the desktop is composited (BBHOST_OCCLUSION_FRAGMENTS=0: occlusion queries alone)"
                          : "every counted draw an occlusion query (BBHOST_OCCLUSION_FRAGMENTS=1: the culling proxies by their fragments)",
@@ -460,6 +543,7 @@ void occlusion_begin_recording_locked() {
     if (so.frag_pool && so.frag_to_reset) rec().reset_query_pool(so.frag_pool, 0, so.frag_to_reset);
     so.to_reset = so.frag_to_reset = 0;
     so.queries = so.nitems = so.queries_done = so.items_done = so.frag_queries = so.frag_done = 0;
+    so.lands.clear();
     so.ready = true;
 }
 
@@ -566,7 +650,11 @@ void occlusion_draw_locked(DrawCall& call, VkPipeline count, VkPipeline restore)
 void occlusion_submit_locked() {
     if (!g_on) return;
     resolve_locked(false);
-    g_occ[g.slot].ready = false;  // until the slot's next recording resets its queries
+    SlotOcc& so = g_occ[g.slot];
+    // Its counts go into the game's blocks once it has run, ahead of its labels (handed over after this).
+    if (!so.lands.empty()) label_landing::add_applied(g.flushes, so.lands.data(), so.lands.size(), g_landed == kHostCompares ? &compare_dump : &land_dump);
+    so.lands.clear();
+    so.ready = false;  // until the slot's next recording resets its queries
 }
 
 void occlusion_record_cond(VkCommandBuffer cmd, const DrawCall& call, bool begin) {
@@ -589,14 +677,18 @@ std::string occlusion_report(bool totals) {
         std::memcpy(&st, g_state.map, sizeof(st));  // the GPU's, as far as it has got
         std::memcpy(now.gpu, st.counters, sizeof(now.gpu));
     }
+    if (g_landed == kHostWrites) {  // the pairs as they landed
+        now.gpu[kGpuPairsVisible] = static_cast<std::uint32_t>(g_land_visible.load(std::memory_order_relaxed));
+        now.gpu[kGpuPairsOccluded] = static_cast<std::uint32_t>(g_land_occluded.load(std::memory_order_relaxed));
+    }
     const Counts& base = totals ? Counts{} : last;
     const auto d = [&](std::uint64_t Counts::*m) { return static_cast<unsigned long long>(now.*m - base.*m); };
     const auto dg = [&](int k) { return static_cast<unsigned long long>(now.gpu[k] - base.gpu[k]); };
     const unsigned long long visible = dg(kGpuPairsVisible), occluded = dg(kGpuPairsOccluded);
     static std::uint64_t last_skipped = 0;
     const std::uint64_t skipped = g_pred_skipped.load(std::memory_order_relaxed);
-    char buf[1024];
-    std::snprintf(buf, sizeof(buf),
+    char buf[1400];
+    int n = std::snprintf(buf, sizeof(buf),
                   "occlusion%s: %llu dumps (%llu fake: not imported; %llu lost), %llu queries (%llu counted by fragments), %llu unmeasured draws (%llu intervals read visible), %llu resolves "
                   "(%llu mid-recording); on the GPU %llu dumps written, %llu of them read visible for a query not available (%llu queries), pairs %llu "
                   "visible / %llu occluded (%.1f%% occluded); predication: %llu sets (%llu known on the CPU, %llu on the GPU), "
@@ -607,6 +699,18 @@ std::string occlusion_report(bool totals) {
                   d(&Counts::pred_sets), d(&Counts::pred_known), d(&Counts::pred_gpu_sets),
                   static_cast<unsigned long long>(totals ? skipped : skipped - last_skipped), d(&Counts::pred_gpu_draws), dg(kGpuPredDraw),
                   dg(kGpuPredSkip), dg(kGpuPredUnknown), d(&Counts::pred_drawn));
+    if (totals && n > 0 && n < static_cast<int>(sizeof(buf)) && g_landed != kGpuWrites) {
+        const auto v = [](const std::atomic<std::uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
+        if (g_landed == kHostWrites) {
+            std::snprintf(buf + n, sizeof(buf) - static_cast<std::size_t>(n),
+                          "; written into the blocks by the host: %llu begins, %llu ends, %llu others (%llu ends found no begin in their block)",
+                          v(g_land_begins), v(g_land_visible) + v(g_land_occluded) + v(g_land_unpaired), v(g_land_others), v(g_land_unpaired));
+        } else {
+            std::snprintf(buf + n, sizeof(buf) - static_cast<std::size_t>(n),
+                          "; compared with what the host would write: %llu the same, %llu DIFFER, %llu begun again by the game before the look",
+                          v(g_cmp_same), v(g_cmp_differ), v(g_cmp_again));
+        }
+    }
     if (!totals) {
         last = now;
         last_skipped = skipped;
@@ -618,7 +722,8 @@ std::string occlusion_report(bool totals) {
 
 using namespace gpu;
 
-bool host_gpu_zpass_dump(std::uint64_t va) {
+namespace {
+bool dump_at(std::uint64_t va, bool begins_block) {
     if (!g_on) return false;
     std::lock_guard<GpuMutex> lock(g.mu);
     if (!g.ok || (va & 7)) return false;
@@ -626,12 +731,13 @@ bool host_gpu_zpass_dump(std::uint64_t va) {
     // The game reads the block on the CPU (GetData): never a GX twin's copy
     // (BBHOST_GX_TWINS) - one over it is copied back and let go first.
     if (twins_on()) twins_keep_in_guest_locked(va, kBlockExtent);
-    const VkDeviceAddress at = guest_device_address(va, kBlockExtent);
-    if (!at) {
+    const bool host_writes = g_landed == kHostWrites;
+    const VkDeviceAddress at = host_writes ? 0 : guest_device_address(va, kBlockExtent);
+    if (host_writes ? !hle_kernel_va_mapped(va, kBlockExtent) : !at) {
         // Not imported memory: the shader cannot reach it; the caller's fake.
         if (g_counts.fake++ < 4) {
-            host_log("occlusion: a dump to 0x%llx is not in imported memory; it gets the old fake count",
-                     static_cast<unsigned long long>(va));
+            host_log("occlusion: a dump to 0x%llx is not in %s memory; it gets the old fake count", static_cast<unsigned long long>(va),
+                     host_writes ? "mapped" : "imported");
         }
         return false;
     }
@@ -641,7 +747,7 @@ bool host_gpu_zpass_dump(std::uint64_t va) {
     const std::uint64_t issued = g_issued.load(std::memory_order_relaxed);
     // Every draw since the last dump measured? Otherwise the interval reads visible.
     const bool unmeasured = !g_iv.open || g_iv.unmeasured || issued - g_iv.issued_at != g_iv.measured;
-    if (so.nitems + 2 > kItems) {
+    if (so.nitems + 2 > kItems || (g_landed != kGpuWrites && so.lands.size() >= kHeld)) {
         ++g_counts.lost;  // not written: the block stays not ready
     } else {
         if (unmeasured) {
@@ -651,10 +757,23 @@ bool host_gpu_zpass_dump(std::uint64_t va) {
         // A block's second dump: the shader also reads the pair back, for the
         // report - only where the whole block is one import, so the read
         // cannot leave it.
-        const bool pair = (va & 15) == 8 && guest_device_address(va - 8, 16 * kPipes) == at - 8;
-        push_item(so, kItemDump | kPipes << 8 | (pair ? 1u << 16 : 0u), static_cast<std::uint32_t>(at), static_cast<std::uint32_t>(at >> 32),
-                  0);
-        shadow_written_locked(va, kBlockExtent, true);  // lands on the GPU's timeline
+        std::uint32_t held = 0;  // its word of so.held, and one
+        if (g_landed != kGpuWrites) {
+            const std::uint64_t bytes = begins_block ? query_block::kBytes : kBlockExtent;
+            const std::uint32_t how = begins_block ? static_cast<std::uint32_t>(kLandBegin) : (va & 15) == 8 ? static_cast<std::uint32_t>(kLandEnd) : 0u;
+            so.lands.push_back({va, static_cast<const std::uint64_t*>(so.held.map) + so.lands.size(), static_cast<std::uint32_t>(bytes), how});
+            held = static_cast<std::uint32_t>(so.lands.size());
+        }
+        if (host_writes) {
+            push_item(so, kItemDumpHeld, held - 1, 0, 0);
+        } else {
+            const bool pair = (va & 15) == 8 && guest_device_address(va - 8, 16 * kPipes) == at - 8;
+            push_item(so, kItemDump | kPipes << 8 | (pair ? 1u << 16 : 0u), static_cast<std::uint32_t>(at), static_cast<std::uint32_t>(at >> 32),
+                      held);
+        }
+        // Lands behind the submission (the host's as a label's): a write still to come for whoever reads the memory in
+        // place, takes a copy of it or gives it back.
+        shadow_written_locked(va, kBlockExtent, true);
         ++g_counts.dumps;
     }
     if (g_block_serial.size() > 65536) g_block_serial.clear();
@@ -668,6 +787,11 @@ bool host_gpu_zpass_dump(std::uint64_t va) {
     g_iv.last_draw = t_draw;
     return true;
 }
+}  // namespace
+
+bool host_gpu_zpass_dump(std::uint64_t va) { return dump_at(va, false); }
+
+bool host_gpu_zpass_begin(std::uint64_t block) { return g_landed == kHostWrites && dump_at(block, true); }
 
 void host_gpu_set_predication(std::uint64_t block, unsigned op, bool draw_if_visible, bool cont) {
     if (!g_on || !g_pred_wanted) return;
@@ -702,7 +826,8 @@ void host_gpu_set_predication(std::uint64_t block, unsigned op, bool draw_if_vis
         g_pred_mode.store(draw ? kPredDraw : kPredSkip, std::memory_order_relaxed);
         return;
     }
-    if (!g_cond) {
+    // (With the host writing the blocks the GPU has none to read. Bloodborne sets no predicate.)
+    if (!g_cond || g_landed == kHostWrites) {
         g_pred_mode.store(kPredDraw, std::memory_order_relaxed);
         return;
     }

@@ -2636,6 +2636,8 @@ bool occlusion_draw_counted();
 // The counting stage's module (shaders/occlusion_count.frag) and its two specialization words (constant ids 0 and 1).
 VkShaderModule occlusion_count_stage(std::uint32_t sink[2]);
 void occlusion_submit_locked();  // before the submission's label writes
+// The command processor's labels are written by the host once their submission has run (label_landing.h).
+bool labels_landed_by_host();
 void occlusion_record_cond(VkCommandBuffer cmd, const DrawCall& call, bool begin);
 std::string occlusion_report(bool totals);
 // BBHOST_GLITCH_WATCH=<pipeline prefix>[,...]: the guest ranges those

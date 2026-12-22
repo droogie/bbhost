@@ -1396,10 +1396,12 @@ void gds_dma(const std::uint32_t* b, unsigned src_sel, unsigned dst_sel, std::si
     gds_log_once(other_logs, "gnm exec: DMA_DATA from select %llu to select %llu through GDS is not a counter's move: dropped", src_sel, dst_sel);
 }
 
-// An occlusion query's begin: its 128-byte block zeroed on the GPU's timeline,
-// in stream order - after the dumps of the block's last query, before this
-// one's - as the DMA_DATA fill that did it went there behind the barrier
-// before it. The CP's own writes after it go there too (cp_write_after_waits).
+// An occlusion query's begin where the GPU writes the counts
+// (host_gpu_zpass_begin says no: BBHOST_OCCLUSION_LANDED=0, or the labels are
+// GPU fills): its 128-byte block zeroed on the GPU's timeline, in stream order
+// - after the dumps of the block's last query, before this one's - as the
+// DMA_DATA fill that did it went there behind the barrier before it. The CP's
+// own writes after it go there too (cp_write_after_waits).
 // Where the block is not in imported memory, on the CPU as the fill did.
 std::atomic<std::uint64_t> g_query_tokens[3] = {}, g_query_resets_cpu{0};
 void query_reset(std::uint64_t block) {
@@ -2163,7 +2165,10 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 const std::uint64_t block = (b[1] & ~7u) | (static_cast<std::uint64_t>(b[2]) << 32);
                 const unsigned kind = b[1] & 3;
                 g_query_tokens[kind < 3 ? kind : 2].fetch_add(1, std::memory_order_relaxed);
-                if (kind == 0) query_reset(block);
+                if (kind == 0) {
+                    if (host_gpu_zpass_begin(block)) break;  // the host clears the block and writes the count behind the submission
+                    query_reset(block);
+                }
                 zpass_dump(kind == 1 ? block + 8 : block, false);
                 break;
             }

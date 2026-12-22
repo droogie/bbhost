@@ -14497,6 +14497,7 @@ std::uint64_t host_gpu_completed_submits() {
 std::atomic<std::uint64_t> gpu::g_completed_submits_seen{0};
 std::uint64_t host_gpu_completed_submits_seen() { return gpu::g_completed_submits_seen.load(std::memory_order_relaxed); }
 std::atomic<std::uint64_t> gpu::g_open_recording{0};
+bool gpu::labels_landed_by_host() { return landing_on(); }
 // The submission this thread last recorded into (begin_recording_locked: every recording path's door - the command
 // processor's draws, its splices of the pool's work, its copies, the deferred writes that land at the submission's end):
 // the host completions' strict check (host_completions::check_due). ~0: none yet.

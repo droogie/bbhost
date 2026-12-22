@@ -97,8 +97,15 @@ made them once the timeline semaphore says the submission has run: the
 queue's order holds without barriers between fills, and a label's memory
 needs no import. A submission counts as completed for the rest of bbhost only
 once its labels are in memory, and the command arena's acquire, waiting for a
-chunk, looks again as each label lands. The thread waits in the driver, or
-polls on Windows (`BBHOST_LABEL_WAIT`), where NVIDIA's driver holds its lock
+chunk, looks again as each label lands. The game's occlusion counts land the
+same way, ahead of the labels: the GPU leaves each query's running total in a
+buffer of bbhost's, and the host writes it into the game's query block, a
+begin clearing the block as it lands. So no query needs its block imported or
+a copy on the GPU to clear it, which ended the render pass at every begin, and
+the culling tests are drawn in one pass (`BBHOST_OCCLUSION_LANDED=0`: written
+by the GPU, as where the labels are GPU fills; `=compare`: written by the GPU
+and checked against what the host would write). The thread waits in the
+driver, or polls on Windows (`BBHOST_LABEL_WAIT`), where NVIDIA's driver holds its lock
 through that wait; there the labels are still GPU fills at the end of their
 submission's command buffer unless `BBHOST_LABEL_LANDING=1` (`=0` keeps the
 fills anywhere). Measured on Windows on the Radeon 8060S (AMD's driver,

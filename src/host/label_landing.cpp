@@ -66,7 +66,8 @@ struct Entry {
     std::uint8_t data[8];
     const void* src;
     std::uint64_t epoch = 0;  // Write::epoch
-    std::uint32_t op = 0;
+    std::uint32_t op = 0;     // Write::op; an applied one's Applied::arg
+    void (*apply)(std::uint64_t va, const void* src, std::uint32_t arg) = nullptr;  // add_applied: what stores it (a copy too)
 };
 
 // A queue in a ring that doubles when full: no allocation a batch (a deque's
@@ -234,7 +235,8 @@ void store(const Entry& w, const Batch& b) {
     }
     void* const p = reinterpret_cast<void*>(static_cast<std::uintptr_t>(w.va));
     if (w.copy) {
-        std::memcpy(p, w.src, w.bytes);  // the labels after it store with release
+        if (w.apply) w.apply(w.va, w.src, w.op);
+        else std::memcpy(p, w.src, w.bytes);  // the labels after it store with release
         ++g_n_copies;
         g_copy_bytes += w.bytes;
         return;
@@ -374,6 +376,15 @@ void add_copy(std::uint64_t serial, std::uint64_t va, const void* src, std::uint
     Batch& b = batch_locked(serial);
     g_writes.push_back({va, bytes, true, {}, src});
     b.count += 1;
+    added_locked(serial);
+}
+
+void add_applied(std::uint64_t serial, const Applied* writes, std::size_t n, void (*apply)(std::uint64_t, const void*, std::uint32_t)) {
+    if (!n) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    Batch& b = batch_locked(serial);
+    for (std::size_t k = 0; k < n; ++k) g_writes.push_back({writes[k].va, writes[k].bytes, true, {}, writes[k].src, 0, writes[k].arg, apply});
+    b.count += static_cast<std::uint32_t>(n);
     added_locked(serial);
 }
 

@@ -4,7 +4,8 @@
 // writes land in the order they were made and before any later submission's;
 // a wait for the GPU (land_through) lands what the thread has not yet, and the
 // thread then lands nothing twice; unmapped memory is skipped; a copy
-// added while a submission is recorded lands ahead of its labels; with no GPU any
+// added while a submission is recorded lands ahead of its labels, and so does
+// what a function of the caller's stores (add_applied); with no GPU any
 // more everything lands, and so does what is added after; and with a producer,
 // a GPU and two landers racing, every label only ever moves forward and holds,
 // once its submission counts as landed, at least that submission's value, and
@@ -253,7 +254,43 @@ int main() {
         CHECK(std::memcmp(guest2, dump, 16) == 0);
     }
 
-    constexpr std::uint64_t kFirst = 9, kLast = 20000;
+    // Stored by the caller's function (add_applied): with its source and
+    // argument, in the order given, ahead of the labels; not before its
+    // submission has run, and not into unmapped memory.
+    {
+        static std::uint64_t src[3] = {5, 6, 7}, dst[3] = {};
+        static std::vector<std::uint64_t> args;
+        const auto apply = [](std::uint64_t at, const void* from, std::uint32_t arg) {
+            std::uint64_t v = 0;
+            std::memcpy(&v, from, 8);
+            *reinterpret_cast<std::uint64_t*>(static_cast<std::uintptr_t>(at)) = v * 100 + arg;
+            args.push_back(arg);
+        };
+        g_keep_order = true;
+        const Applied ap[] = {{va(&dst[0]), &src[0], 8, 1}, {va(&dst[1]), &src[1], 8, 2}, {va(&dst[2]), &src[2], 8, 3}};
+        g_hole_lo = va(&dst[1]);
+        g_hole_hi = g_hole_lo + 8;
+        add_applied(9, ap, 3, apply);
+        const Write a[] = {w32(&labels[10], 21)};
+        add(9, a, 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(dst[0] == 0 && dst[2] == 0 && labels[10] == 0);
+        src[2] = 8;  // the GPU's work writes its source while it runs
+        g_gpu.store(10);
+        CHECK(landed_through(10));
+        CHECK(dst[0] == 501 && dst[1] == 0 && dst[2] == 803 && labels[10] == 21);
+        CHECK((args == std::vector<std::uint64_t>{1, 3}));
+        {
+            std::lock_guard<std::mutex> lk(g_order_mu);
+            const std::vector<std::uint64_t> want = {va(&dst[0]), va(&dst[2]), va(&labels[10])};
+            CHECK(g_order == want);
+            g_order.clear();
+        }
+        g_keep_order = false;
+        g_hole_lo = g_hole_hi = 0;
+    }
+
+    constexpr std::uint64_t kFirst = 10, kLast = 20000;
     {
         std::atomic<std::uint64_t> made{kFirst};
         std::atomic<bool> stop{false};

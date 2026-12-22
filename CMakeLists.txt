@@ -1638,6 +1638,10 @@ if(UNIX)
   add_executable(audio_crush_test tests/audio_crush_test.cpp src/host/audio_crush.cpp)
   target_include_directories(audio_crush_test PRIVATE src)
   add_test(NAME audio_crush_test COMMAND audio_crush_test)
+  # An occlusion query block's words (tests/query_block_test.cpp).
+  add_executable(query_block_test tests/query_block_test.cpp)
+  target_include_directories(query_block_test PRIVATE src)
+  add_test(NAME query_block_test COMMAND query_block_test)
   # Labels written by the host once their submission has run, a counter for the GPU (tests/label_landing_test.cpp).
   add_executable(label_landing_test tests/label_landing_test.cpp src/core/portable.cpp)
   target_include_directories(label_landing_test PRIVATE src include)

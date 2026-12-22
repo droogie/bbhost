@@ -856,10 +856,14 @@ std::string host_gpu_shadow_report();
 // The draw recorder thread's counts (recorder.cpp), for the same report.
 std::string host_gpu_recorder_report();
 // Occlusion (occlusion.cpp). A ZPASS_DONE dump (EVENT_WRITE PIXEL_PIPE_STAT_DUMP,
-// index 1) at va: true when the real sample counters take it - written on the
-// GPU's timeline - false for the caller's fake (BBHOST_OCCLUSION=0, memory
-// not imported).
+// index 1) at va: true when the real sample counters take it - written there
+// once the submission has run - false for the caller's fake (BBHOST_OCCLUSION=0,
+// memory not mapped).
 bool host_gpu_zpass_dump(std::uint64_t va);
+// A query's begin: its block cleared and dumped at, both as the host lands
+// them (BBHOST_OCCLUSION_LANDED). False: not landed by the host - the caller
+// clears the block in stream order on the GPU's timeline, then dumps.
+bool host_gpu_zpass_begin(std::uint64_t block);
 // SET_PREDICATION: op 0 clears, 1 predicates the draws that follow on the
 // ZPASS block at `block` (draw if visible, or if not), `cont` ORs it with the
 // block before.
