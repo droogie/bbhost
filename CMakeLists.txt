@@ -294,6 +294,13 @@ set_target_properties(bb_plugin_menu_example PROPERTIES OUTPUT_NAME menu PREFIX 
 add_library(shader_tint_probe MODULE EXCLUDE_FROM_ALL examples/plugins/shader_tint/shader_tint.c)
 target_include_directories(shader_tint_probe PRIVATE include)
 set_target_properties(shader_tint_probe PROPERTIES OUTPUT_NAME shader_tint PREFIX "")
+# The per-draw hook's example (plugin API 31, examples/plugins/draw_probe): built
+# only when asked for (and by its test).
+find_package(Threads REQUIRED)
+add_library(draw_probe MODULE EXCLUDE_FROM_ALL examples/plugins/draw_probe/draw_probe.c)
+target_include_directories(draw_probe PRIVATE include)
+target_link_libraries(draw_probe PRIVATE Threads::Threads)
+set_target_properties(draw_probe PROPERTIES OUTPUT_NAME draw_probe PREFIX "" C_STANDARD 11)
 
 # Official plugins (docs/plugins.md): C++ against
 # include/bbhost (sdk.hpp), built to build/plugins next to the example. On
@@ -891,6 +898,16 @@ if(UNIX)
   target_link_libraries(shader_tint_test PRIVATE ${CMAKE_DL_LIBS})
   add_dependencies(shader_tint_test shader_tint_probe)
   add_test(NAME shader_tint_test COMMAND shader_tint_test $<TARGET_FILE:shader_tint_probe>)
+  # The per-draw hook's example on a pretend host (examples/plugins/draw_probe):
+  # a pass hidden, one drawn as lines, a shader's draws of one pass given an
+  # edited source, a texture swapped by name, a frame listed; nothing asked of
+  # an older host.
+  add_executable(draw_probe_test tests/draw_probe_test.cpp)
+  target_include_directories(draw_probe_test PRIVATE include)
+  target_compile_features(draw_probe_test PRIVATE cxx_std_17)
+  target_link_libraries(draw_probe_test PRIVATE ${CMAKE_DL_LIBS})
+  add_dependencies(draw_probe_test draw_probe)
+  add_test(NAME draw_probe_test COMMAND draw_probe_test $<TARGET_FILE:draw_probe>)
   # The NGX bridge (src/ngx_bridge): its parts without NVIDIA's code always;
   # with the bridge built, the library itself through bbhost's call order, and
   # host/upscaler.cpp's Linux loader with it, under Numity1504's name, under
