@@ -1734,6 +1734,27 @@ struct ListNotes {
     static constexpr std::uint32_t kFills = 4;
     std::uint32_t nfills = 0;
     Fill fill[kFills] = {};
+    // What the frame a draw is in has to say to it, or takes from it, at its place there: the upscaler's sub-pixel offset,
+    // its notes of the camera and of the velocity map, the reflections' pass. A pool's draw is recorded while the command
+    // processor is often still in the frame before, so it does none of that itself: its splice does (render.cpp
+    // frame_place_ok_locked, frame_place_note_locked).
+    struct Place {
+        bool any = false;          // one of those below
+        bool offset = false;       // the upscaler's offset moves it: by (dx, dy) as it was recorded, (0, 0) with none running
+        bool viewport = false;     // `vp` is the G-buffer's viewport, the offset in it
+        bool reflections = false;  // bbhost's own reflections are on: their pass may be due before it
+        int velo = 0;              // a pass of the velocity map (upscale_velo_note_locked's kind) into the target at velo_base
+        float dx = 0.0f, dy = 0.0f;
+        float velo_k[2] = {};
+        std::uint64_t velo_base = 0;
+        std::uint64_t camera = 0, camera_bytes = 0;  // the camera's view block it reads
+        VkViewport vp = {};
+        void clear() {
+            any = offset = viewport = reflections = false;
+            velo = 0;
+            camera = 0;
+        }
+    } place;
     bool full = false;  // more to note than fits: not committed
     void clear() {
         params.n = 0;
@@ -1751,6 +1772,7 @@ struct ListNotes {
         set[0] = set[1] = VK_NULL_HANDLE;
         nhomes = nsegs = ngx = 0;
         arena_bytes = 0;
+        place.clear();
         full = false;
     }
     bool note_fill(std::uint64_t va, std::uint64_t bytes, std::uint64_t at) {
@@ -2402,8 +2424,9 @@ bool upscale_camera_note_locked(std::uint64_t base, std::uint64_t bytes);
 // Whether a vertex stage's constant buffer at `base` is the camera's view
 // block - a camera draw, the upscaler's jitter's (Numity1504's handoff, step
 // 3: full-screen passes, which read at 0..1, never) - noting the frame's
-// camera from it as upscale_camera_note_locked does.
-bool upscale_camera_block_locked(std::uint64_t base, std::uint64_t bytes);
+// camera from it as upscale_camera_note_locked does, but with `note` false (a
+// pool's draw, recorded ahead of its frame: its splice notes it).
+bool upscale_camera_block_locked(std::uint64_t base, std::uint64_t bytes, bool note = true);
 // The camera's view block as last read: its tangents and depth decode (view
 // distance = 1 / (depth_z raw + depth_w)); false before one was read.
 bool upscale_view_terms(float* tan_x, float* tan_y, float* depth_z, float* depth_w);
@@ -2415,6 +2438,7 @@ bool upscale_view_terms(float* tan_x, float* tan_y, float* depth_z, float* depth
 std::uint64_t upscale_capture_draw_locked(std::uint64_t key, std::uint64_t order, std::uint64_t index_va, const void* indices, std::uint32_t count,
                                           bool i32, std::int32_t base_vertex);
 void upscale_capture_viewport_locked(const VkViewport& vp);
+bool upscale_capture_viewport_known();  // one was given since the last frame's capture
 bool upscale_capture_on();
 void upscale_capture_part_draw();  // a run part's draw captured (counted)
 void upscale_capture_note_moving(std::uint64_t index_va);  // a velocity-pass mesh's index buffer
@@ -2807,6 +2831,8 @@ void texture_key_dims_note(std::uint32_t id, std::uint8_t flags, std::uint32_t d
 int textures_images_mode();
 // The command processor recorded a frame's last command: the publications it makes from here are the next one's.
 void textures_frame_recorded();
+// The frame it is in: the frames recorded before it, as GxDrawObjects::call_frame counts them.
+std::uint32_t textures_frame();
 // Asks for the entry texture_view_by_id will read for `id` (the table is
 // larger than the caches; a draw asks for its views' entries together).
 void texture_view_by_id_prefetch(std::uint32_t id);

@@ -32,6 +32,8 @@
 #include "host/vertex_snap.h"
 #include "host/gs_emit_gate.h"
 #include "host/fill_pending.h"
+#include "host/frame_offsets.h"
+#include "host/framegen.h"
 #include "host/heap_compact.h"
 #include "host/import_fallback.h"
 #include "host/index_max.h"
@@ -27355,8 +27357,14 @@ struct UpscaleFrame {
     std::uint64_t glow = 0;
     std::uint64_t ran_flip = 0;  // the flip of its last run (+1: 0 is never)
     std::uint64_t seen_flip = 0;  // the flip the scene was last drawn with its depth in (+1: 0 is never)
-    std::uint32_t frame = 0;     // upscales so far: the jitter's index
-    float jx = 0.0f, jy = 0.0f;  // this frame's offset, render pixels
+    // The offsets are a frame's own, by its number (g_upscale_offsets): the draws of a frame whose number has none - the
+    // upscaler has not run for some - take the last one set for a next frame.
+    frame_offsets::Offset last_offset;
+    struct OffsetsFor {  // what the offsets were worked out for
+        int method = 0;
+        std::uint32_t render_w = 0, output_w = 0, w = 0, h = 0;
+        friend bool operator==(const OffsetsFor&, const OffsetsFor&) = default;
+    } offsets_for;
     bool jittered = false;       // a draw had it since the last upscale
     // The offset the draws had (the sign of BBHOST_UPSCALE_JITTER in it) and
     // their viewport's size: the reflections' matrices take it as clip space's
@@ -27364,6 +27372,7 @@ struct UpscaleFrame {
     float moved_x = 0.0f, moved_y = 0.0f, vp_w = 0.0f, vp_h = 0.0f;
 };
 UpscaleFrame g_upscale;  // under g.mu
+frame_offsets::Table g_upscale_offsets;  // set under g.mu, read by any thread (host/frame_offsets.h)
 // A plugin's look (host/scene_look.h) takes the camera's draws as the
 // upscaler's jitter and mip bias do: those drawn with the scene's depth (the
 // G-buffer's, learned below at YEBIS's copy) that are not rect lists - the
@@ -27554,6 +27563,45 @@ float upscale_jitter_sign() {
     return sign;
 }
 bool upscale_jitter_on() { return upscale_jitter_sign() != 0.0f; }
+// Whether a camera draw is moved by its frame's offset now: the upscaler ran within the last 8 flips.
+bool upscale_offset_due() {
+    return upscale_jitter_on() && g_upscale.ran_flip && hle_video_flip_count() + 1 - g_upscale.ran_flip <= 8 && upscaler_method();
+}
+// The offset of the frame the command processor is in: its draws' in order, and what the upscaler is told of it.
+frame_offsets::Offset upscale_offset_now() {
+    frame_offsets::Offset o = g_upscale.last_offset;
+    g_upscale_offsets.get(textures_frame(), o);
+    return o;
+}
+// A camera draw goes into the stream at its place, its viewport `vp` moved by (dx, dy).
+void upscale_offset_drawn_locked(float dx, float dy, const VkViewport& vp) {
+    g_upscale.jittered = true;
+    g_upscale.moved_x = dx;
+    g_upscale.moved_y = dy;
+    g_upscale.vp_w = std::fabs(vp.width);
+    g_upscale.vp_h = std::fabs(vp.height);
+}
+// The splice's question of a pool's draw for what its frame has to say to it (ListNotes::Place): false where the draw in
+// order would be another, and it is drawn so.
+bool frame_place_ok_locked(const ListNotes::Place& p) {
+    if (p.reflections && ssr_pass_due()) return false;  // (their pass goes before this draw)
+    if (p.velo == 2 && upscale_velo_clear_due(p.velo_base, p.velo)) return false;  // (the map's clear, the same)
+    if (!p.offset) return true;
+    float dx = 0.0f, dy = 0.0f;
+    if (upscale_offset_due()) {
+        const frame_offsets::Offset o = upscale_offset_now();
+        dx = upscale_jitter_sign() * o.x;
+        dy = upscale_jitter_sign() * o.y;
+    }
+    return p.dx == dx && p.dy == dy;
+}
+// ...and what the frame takes from it, spliced: what the draw in order notes where it is recorded.
+void frame_place_note_locked(const ListNotes::Place& p) {
+    if (p.camera && !upscale_camera_noted()) upscale_camera_note_locked(p.camera, p.camera_bytes);
+    if (p.velo) upscale_velo_note_locked(p.velo, p.velo_base, p.velo_k[0], p.velo_k[1]);
+    if (p.offset && upscale_offset_due()) upscale_offset_drawn_locked(p.dx, p.dy, p.vp);
+    if (p.viewport && !upscale_capture_viewport_known()) upscale_capture_viewport_locked(p.vp);
+}
 
 // The game's screen-space reflections (GXSsr, pl.ssr) march through the
 // G-buffer's depth, which the camera's draws wrote moved by the upscaler's
@@ -30252,19 +30300,24 @@ static bool draw_impl(const GpuDraw& d) {
         // depth whose vertex stage reads the camera's view block is a camera
         // draw, the one kind the jitter moves - not a full-screen pass, which
         // reads at 0..1, nor the velocity pass (Numity1504's handoff, step 3).
+        // (A pool's draw, `ahead`: recorded while the command processor is often still in the frame before, it cannot say
+        // whether its own frame's camera is noted. It reads the block wherever one of these wants it, notes nothing, and
+        // leaves the note to its splice - ListNotes::Place. Noted here, the frame before was given this frame's.)
+        const bool ahead = run && run->list;
         // The cutaway (pixel_cut) reads the block's tangents and depth decode
         // too: with no upscaler's motion, from a flip's first camera draw.
         static std::atomic<std::uint64_t> cut_read_flip{~0ull};
         const bool motion = upscale_motion_on();
-        const bool cut_read = !motion && scene_look_pixel_cut(nullptr) && cut_read_flip.load(std::memory_order_relaxed) != hle_video_flip_count();
+        const bool cut_read = !motion && scene_look_pixel_cut(nullptr) &&
+                              (ahead || cut_read_flip.load(std::memory_order_relaxed) != hle_video_flip_count());
         // A plugin taking the frames (plugin API 27, host/render_hooks.h): with
         // no upscaler's motion, the frame's first camera draw's.
-        const bool hooks_read = !motion && render_hooks_on() && !upscale_camera_noted();
+        const bool hooks_read = !motion && render_hooks_on() && (ahead || !upscale_camera_noted());
         // bbhost's own reflections (host/ssr_pass.cpp) the same, with no upscaler's motion: the frame's first draw into
         // the G-buffer (six targets or more) whose vertex stage reads a view block - the scene's depth need not be
         // known for it, as it is not with Upscaling off.
         bool ssr_read = false;
-        if (st == 0 && !motion && !upscale_camera_noted() && s.depth && !s.rect && ssr_pass_on()) {
+        if (st == 0 && !motion && (ahead || !upscale_camera_noted()) && s.depth && !s.rect && ssr_pass_on()) {
             int bound = 0;
             for (int t = 0; t < 8; ++t) bound += s.color[t] != nullptr;
             ssr_read = bound >= 6;
@@ -30277,7 +30330,7 @@ static bool draw_impl(const GpuDraw& d) {
                           meta.buffers.size() <= 16 && upscale_motion_on();
         // The game's reflections given the frame's jitter (ssr_unjitter_locked),
         // in its constants before this stage takes its copy of them.
-        if (st == 1 && pl.ssr && g_upscale.jittered && ssr_unjitter_on()) {
+        if (st == 1 && pl.ssr && (ahead ? upscale_offset_due() : g_upscale.jittered) && ssr_unjitter_on()) {
             if (part) {
                 run_part_stop(kRunStopOrder);
                 return false;
@@ -30492,20 +30545,39 @@ static bool draw_impl(const GpuDraw& d) {
             t_census_cbs[st] = 0;
         }
         if (camera) {
-            for (std::size_t i = 0; i < meta.buffers.size() && !camera_draw; ++i)
-                camera_draw = upscale_camera_block_locked(gate_bases[i], static_cast<std::uint64_t>(meta.buffers[i].max_dw) * 4);
-            if (cut_read && camera_draw) cut_read_flip.store(hle_video_flip_count(), std::memory_order_relaxed);
+            for (std::size_t i = 0; i < meta.buffers.size() && !camera_draw; ++i) {
+                const std::uint64_t bytes = static_cast<std::uint64_t>(meta.buffers[i].max_dw) * 4;
+                camera_draw = upscale_camera_block_locked(gate_bases[i], bytes, !ahead);
+                if (camera_draw && ahead) {
+                    run->list->place.any = true;
+                    run->list->place.camera = gate_bases[i];
+                    run->list->place.camera_bytes = bytes;
+                }
+            }
+            if (cut_read && camera_draw && !ahead) cut_read_flip.store(hle_video_flip_count(), std::memory_order_relaxed);
             if (!motion) camera_draw = false;  // read for the cutaway or a plugin's frame alone
         }
         // The velocity map's scales, for the upscaler's motion (upscale_pass.cpp).
+        const auto velo_note = [&](int kind, float kx, float ky) {
+            if (ahead) {  // (its frame's, not the one the command processor is in: its splice's to note)
+                ListNotes::Place& at = run->list->place;
+                at.any = true;
+                at.velo = kind;
+                at.velo_base = s.color[0]->base;
+                at.velo_k[0] = kx;
+                at.velo_k[1] = ky;
+            } else {
+                upscale_velo_note_locked(kind, s.color[0]->base, kx, ky);
+            }
+        };
         if (velo && pl.velo == 3) {
-            upscale_velo_note_locked(3, s.color[0]->base, 0.0f, 0.0f);
+            velo_note(3, 0.0f, 0.0f);
         } else if (velo) {
             const std::uint64_t at = gate_bases[pl.velo_cb] + 4ull * pl.velo_dw;
             if (gate_bases[pl.velo_cb] && hle_kernel_va_mapped(at, 8)) {
                 float k[2];
                 std::memcpy(k, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(at)), sizeof(k));
-                upscale_velo_note_locked(pl.velo, s.color[0]->base, k[0], k[1]);
+                velo_note(pl.velo, k[0], k[1]);
             }
         }
         if (digest) t_ring_cb_stage = -1;
@@ -31529,7 +31601,11 @@ static bool draw_impl(const GpuDraw& d) {
     // shader 3fe9e964: the gloss, the depth, the normals, the specular colour, its occlusion, its cube-map specular)
     // and the scene the light composite writes (8747a367+32e47788) are noted, and the pass runs at the first draw
     // after that composite - in order, as the upscaler's work is.
-    if (ssr_pass_on()) {
+    // (A pool's draw notes nothing, ahead of its frame: the composite and the ambient pass are their runs' first draws,
+    // made in order, and its splice asks whether the pass is due before it.)
+    if (ssr_pass_on() && run && run->list) {
+        run->list->place.any = run->list->place.reflections = true;
+    } else if (ssr_pass_on()) {
         if (s.depth && s.color[5]) {  // a G-buffer draw: its targets by role (gbuffer_targets_learn), and its depth
             ssr_pass_note_gbuffer(g_gb_targets[0].load(std::memory_order_relaxed), g_gb_targets[1].load(std::memory_order_relaxed),
                                   g_gb_targets[3].load(std::memory_order_relaxed), s.depth->base);
@@ -31563,7 +31639,27 @@ static bool draw_impl(const GpuDraw& d) {
     // frames (plugin API 27, host/render_hooks.h) the same call with no
     // upscaler - but never the velocity map's work.
     const bool upscale_motion = upscale_motion_on();
-    if (upscale_motion || render_hooks_on()) {
+    // A pool's draw is recorded ahead of its frame: whether the velocity map's copy, TAA's particle mask or the upscaler
+    // itself is due at its place cannot be said here - asked of the frame the command processor is in, a draw that comes
+    // first in its own frame passed for one that comes after. So the draws they come before are made at their places, and
+    // the rest note nothing (the scene, its depth and glow: their runs' first draws do, in order).
+    const bool frame_ahead = run && run->list;
+    if (frame_ahead && (upscale_motion || render_hooks_on())) {
+        const std::uint64_t scene_base = g_upscale.scene;
+        const bool writes_scene = scene_base && s.color[0] && s.color[0]->base == scene_base;
+        bool asks = upscale_motion && pl.velo == 4;
+        if (writes_scene) {
+            asks = asks || pl.gs.module || pl.gs_native || (in.prim == 9 && (in.blend[0] & (1u << 30)));  // (below: fx_patches)
+        } else if (scene_base) {
+            for (int st = 0; st < 2 && !asks; ++st) {
+                for (const StageImages::Image& im : stage_images[st].images) asks |= im.resolved && image_base(im) == scene_base;
+            }
+        }
+        if (asks) {
+            run_part_stop(kRunStopOrder);
+            return false;
+        }
+    } else if (upscale_motion || render_hooks_on()) {
         // The velocity map, before the frame's first pass of it draws (its
         // clear, when no camera pass covers it) and before the motion blur's
         // dilation spreads it (the copy the motion reads) - once a frame each.
@@ -31686,19 +31782,30 @@ static bool draw_impl(const GpuDraw& d) {
                     run_part_stop(kRunStopOrder);
                     return false;
                 }
-                const bool ran = upscale_pass_run_locked(*scene, *depth, u.jittered ? u.jx : 0.0f, u.jittered ? u.jy : 0.0f,
-                                                         u.glow ? find_render_target(u.glow) : nullptr);
+                const frame_offsets::Offset now = u.jittered ? upscale_offset_now() : frame_offsets::Offset{};
+                const bool ran = upscale_pass_run_locked(*scene, *depth, now.x, now.y, u.glow ? find_render_target(u.glow) : nullptr);
                 u.done_write = scene->last_write;
                 if (ran) u.ran_flip = hle_video_flip_count() + 1;
-                ++u.frame;
+                // The next frames' offsets, by the frames' numbers: the pool
+                // records their draws already (host/frame_offsets.h).
                 // The jitter's phases follow the ratio of the output to the
                 // render size (render scale), 1:1 otherwise.
                 RenderScale rs;
                 const bool scaled = render_scale_on(&rs) && scene->width == rs.render_w && scene->height == rs.render_h;
-                if (scaled)
-                    upscaler_jitter_sized(upscaler_method(), rs.render_w, rs.output_w, u.frame, &u.jx, &u.jy);
-                else
-                    upscaler_jitter(upscaler_method(), 0, scene->width, scene->height, u.frame, &u.jx, &u.jy);
+                const int method = upscaler_method();
+                const UpscaleFrame::OffsetsFor what = scaled ? UpscaleFrame::OffsetsFor{method, rs.render_w, rs.output_w, 0, 0}
+                                                             : UpscaleFrame::OffsetsFor{method, 0, 0, scene->width, scene->height};
+                const std::uint32_t frame = textures_frame();
+                frame_offsets::set_ahead(g_upscale_offsets, frame, !(what == u.offsets_for), [&](std::uint32_t f) {
+                    frame_offsets::Offset o;
+                    if (scaled)
+                        upscaler_jitter_sized(method, rs.render_w, rs.output_w, f, &o.x, &o.y);
+                    else
+                        upscaler_jitter(method, 0, scene->width, scene->height, f, &o.x, &o.y);
+                    return o;
+                });
+                u.offsets_for = what;
+                g_upscale_offsets.get(frame + 1, u.last_offset);
                 u.jittered = false;
             }
         }
@@ -31730,7 +31837,7 @@ static bool draw_impl(const GpuDraw& d) {
     // (Not the reflections' else: with bbhost's own pass on, BBHOST_SSR_OWN=1,
     // YEBIS's copy took that branch and the scene was never learned here. The
     // block above learns both when it runs.)
-    if (!(upscale_motion || render_hooks_on()) && (scene_look_camera() || render_scale_on())) {
+    if (!frame_ahead && !(upscale_motion || render_hooks_on()) && (scene_look_camera() || render_scale_on())) {
         UpscaleFrame& u = g_upscale;
         if (pl.name == "0b0acf50+ccbf44a6") {
             for (const StageImages::Image& im : stage_images[1].images) {
@@ -31765,8 +31872,10 @@ static bool draw_impl(const GpuDraw& d) {
     // (Not while a plugin's page is up in the game's dialog, itself the
     // game's 2D: plugins_frame holds the game's HUD option off instead.)
     const bool hud_hidden = scene_look_hud_hidden() && !plugin_dialog::up();
-    if ((upscale_pass_hudless_due_locked() || dither || hud_hidden || hud_hide_held_locked()) && s.color[0]) {
-        static std::uint64_t hud_target = 0;
+    // (A pool's draw, ahead of its frame, cannot ask whether the picture is due: with frame generation on it is, there.)
+    if ((upscale_pass_hudless_due_locked() || dither || hud_hidden || hud_hide_held_locked() || (frame_ahead && framegen_active())) &&
+        s.color[0]) {
+        static std::atomic<std::uint64_t> hud_target{0};
         // The target's last write (RtImage::last_write) as the display
         // buffer's pass read it: a write since is the next frame's.
         static std::uint64_t shown_write = 0;
@@ -31793,6 +31902,12 @@ static bool draw_impl(const GpuDraw& d) {
             if (off) host_log("framegen: BBHOST_FG_HUD_ORDER=0 - a run part's draws into the HUD's target judged as they are recorded, as before");
             return !off;
         }();
+        // A pool's draw into either is made at its place too, wherever the frame the command processor is in stands: a
+        // HUD begun there is the frame before's.
+        if (frame_ahead && hud_order && (dst == hud_target.load(std::memory_order_relaxed) || hle_video_is_display_buffer(dst))) {
+            run_part_stop(kRunStopOrder);
+            return false;
+        }
         if (hle_video_is_display_buffer(dst)) {
             if (s.rect) {
                 if (part && hud_order) {
@@ -32235,20 +32350,42 @@ static bool draw_impl(const GpuDraw& d) {
     vp.maxDepth = std::clamp(vp.maxDepth, 0.0f, 1.0f);
     // The upscaler's jitter (UpscaleFrame): a camera draw into the G-buffer's
     // depth, while the upscaler runs.
-    if (camera_draw && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect && scene_3d_target(s) && upscale_jitter_on() &&
-        g_upscale.ran_flip &&
-        hle_video_flip_count() + 1 - g_upscale.ran_flip <= 8 && upscaler_method()) {
-        vp.x += upscale_jitter_sign() * g_upscale.jx;
-        vp.y += upscale_jitter_sign() * g_upscale.jy;
-        g_upscale.jittered = true;
-        g_upscale.moved_x = upscale_jitter_sign() * g_upscale.jx;
-        g_upscale.moved_y = upscale_jitter_sign() * g_upscale.jy;
-        g_upscale.vp_w = std::fabs(vp.width);
-        g_upscale.vp_h = std::fabs(vp.height);
+    if (camera_draw && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect) {
+        const bool ahead = run && run->list;
+        if (scene_3d_target(s) && upscale_jitter_on()) {
+            float dx = 0.0f, dy = 0.0f;
+            const bool moved = upscale_offset_due();
+            if (moved) {
+                // A pool's draw takes the offset of the frame it was called in - the command processor's frame may be the
+                // one before - and its splice asks whether that is the one at its place (host/frame_offsets.h).
+                frame_offsets::Offset o;
+                if (!ahead) {
+                    o = upscale_offset_now();
+                } else if (!g_upscale_offsets.get(run->list->call_frame, o)) {
+                    run_part_stop(kRunStopOrder);
+                    return false;
+                }
+                dx = upscale_jitter_sign() * o.x;
+                dy = upscale_jitter_sign() * o.y;
+                vp.x += dx;
+                vp.y += dy;
+                if (!ahead) upscale_offset_drawn_locked(dx, dy, vp);
+            }
+            if (ahead) {
+                run->list->place.any = run->list->place.offset = true;
+                run->list->place.dx = dx;
+                run->list->place.dy = dy;
+            }
+        }
+        // The G-buffer's viewport, the jitter in it: the characters' capture
+        // draws their motion through it (upscale_pass.cpp).
+        if (ahead) {
+            run->list->place.any = run->list->place.viewport = true;
+            run->list->place.vp = vp;
+        } else {
+            upscale_capture_viewport_locked(vp);
+        }
     }
-    // The G-buffer's viewport, the jitter in it: the characters' capture
-    // draws their motion through it (upscale_pass.cpp).
-    if (camera_draw && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect) upscale_capture_viewport_locked(vp);
     // BBHOST_CUBE_TRACE=1 (a test): the draws into a cube's faces (a 6-layer
     // colour target) - their clip control, path, depth clamp and z mapping.
     static const bool cube_trace = [] {
@@ -33882,6 +34019,7 @@ enum SpliceWhy : int {
     kSwCompare,       // splice-compare: drawn in order by design
     kSwSegment,       // stage 4b.2: a segment's builder holds it (its segment not spliced here)
     kSwRested,        // stored while the pool rested at a frame cap (gxvk_lists::resting): never fed
+    kSwFrame,         // recorded for another frame's place: the upscaler's offset, a pass due before it (frame_place_ok_locked)
     kSpliceWhys
 };
 const char* const kSpliceWhyName[kSpliceWhys] = {"not committed", "not committed yet", "a run's first draw", "a split since its run's first",
@@ -33889,7 +34027,7 @@ const char* const kSpliceWhyName[kSpliceWhys] = {"not committed", "not committed
                                                  "another pass",  "too old",           "a hazard",           "an owed clear",
                                                  "a view",        "a set",             "a home",             "its copies' segment",
                                                  "occlusion",     "other",             "compare",           "held by a segment",
-                                                 "the pool resting"};
+                                                 "the pool resting", "another frame's offset"};
 
 struct Segment;
 struct ListCommit {
@@ -34660,6 +34798,7 @@ bool host_gpu_splice(std::uint64_t id) {
     }
     if (n.heap && gxvk::heap_snap_tripped()) return fall(kSwOther);  // (S5: its heap copies made under answers since let go)
     if (n.nfills && !list_fills_ok_locked(n.fill, n.nfills)) return fall(kSwOther);  // (vertex data as recorded: a GPU write over one)
+    if (n.place.any && !frame_place_ok_locked(n.place)) return fall(kSwFrame);
     if (!occlusion_draw_plain()) return fall(kSwOcclusion);
     if (g.queued + 2 >= kMaxQueued * kStageSlots) return fall(kSwOther);  // (a mid-frame submit: in order)
     // (BBHOST_GXVK_LISTS_TESS=2: a tessellated commit too; BBHOST_GXVK_LISTS_VERTEX=2: one with copies from GX's upload heap.)
@@ -34689,6 +34828,7 @@ bool host_gpu_splice(std::uint64_t id) {
         offsets[k] = static_cast<std::uint32_t>(out.offset);
     }
     recorder_splice_list_packet(n.packet_index, id, offsets, n.params.n);
+    if (n.place.any) frame_place_note_locked(n.place);
     for (std::uint32_t k = 0; k < n.nsegs; ++k) {
         std::atomic<std::uint64_t>& ms = g_list_arena.max_serial[n.seg[k]];
         std::uint64_t cur = ms.load(std::memory_order_relaxed);
@@ -35137,6 +35277,36 @@ struct Segment {
     bool all_clears = false;  // S4: a tessellated member (ListNotes::all_clears): spliced only where no clear is owed
     bool tess = false;        // S4: a tessellated member (BBHOST_GXVK_LISTS_TESS=2 compares the segment)
     bool heap = false;        // S5: a member's vertex records copied from GX's upload heap (ListNotes::heap)
+    // What the members' frame has to say to them and takes from them: one for all, their frame being one (`mixed`: two of
+    // them were moved by different offsets, the settings changed between their commits, or are the camera's and the
+    // meshes' pass of the velocity map - not spliced as one).
+    ListNotes::Place place;
+    bool mixed = false;
+    void place_add(const ListNotes::Place& p) {
+        if (p.offset) {
+            mixed = mixed || (place.offset && (place.dx != p.dx || place.dy != p.dy));
+            place.offset = true;
+            place.dx = p.dx;
+            place.dy = p.dy;
+        }
+        if (p.viewport) {
+            place.viewport = true;
+            place.vp = p.vp;
+        }
+        if (p.camera && !place.camera) {
+            place.camera = p.camera;
+            place.camera_bytes = p.camera_bytes;
+        }
+        if (p.velo) {
+            mixed = mixed || (place.velo && place.velo != p.velo);
+            place.velo = p.velo;
+            place.velo_base = p.velo_base;
+            place.velo_k[0] = p.velo_k[0];
+            place.velo_k[1] = p.velo_k[1];
+        }
+        place.reflections = place.reflections || p.reflections;
+        place.any = true;
+    }
 };
 
 // A pool thread's segments and the command pool their secondaries come from.
@@ -35254,12 +35424,13 @@ enum SegFall : int {
     kSfCompare,      // segments-compare: drawn in order by design
     kSfOff,          // BBHOST_GXVK_SEGMENTS_SPLICE=0
     kSfPassed,       // ready only once the walk had passed its first member: given back at a later one, spliced per draw
+    kSfFrame,        // recorded for another frame's place: the upscaler's offset, a pass due before it (frame_place_ok_locked)
     kSegFalls
 };
 const char* const kSegFallName[kSegFalls] = {"stream",  "record lost", "too old",  "a run's first", "a split",   "run generations",
                                              "other targets", "another pass", "a hazard", "an owed clear", "a view", "a set",
                                              "a home",  "an arena",     "occlusion", "other",        "compare",  "off",
-                                             "met past its first"};
+                                             "met past its first", "another frame's offset"};
 
 std::atomic<std::uint64_t> g_sg_lists{0}, g_sg_draws{0}, g_sg_not[kSegNots] = {};
 std::atomic<std::uint64_t> g_sg_made{0}, g_sg_members{0}, g_sg_record_ns{0}, g_sg_by_len[8] = {};
@@ -35448,6 +35619,8 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     sg.heap = false;
     sg.arena_bytes = 0;
     sg.fills.clear();
+    sg.place.clear();
+    sg.mixed = false;
     const ListCommit& head = all[r.id[m0] & (kListCommits - 1)];
     std::memcpy(sg.names, head.names, sizeof(sg.names));
     std::memcpy(sg.looked, head.looked, sizeof(sg.looked));
@@ -35464,6 +35637,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         sg.heap = sg.heap || ln.heap;
         sg.arena_bytes += ln.arena_bytes;
         for (std::uint32_t i = 0; i < ln.nfills; ++i) sg.fills.push_back(ln.fill[i]);
+        if (ln.place.any) sg.place_add(ln.place);
         std::uint32_t v = 0;
         for (std::uint32_t i = 0; i < ln.nsampled; ++i) {
             if (!seen.find_or_put(ln.sampled[i] ^ (1ull << 63), v)) sg.sampled.push_back(ln.sampled[i]);
@@ -35797,6 +35971,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     if (sg.heap && gxvk::heap_snap_tripped()) return fall(kSfOther);  // (S5: its heap copies made under answers since let go)
     // (Vertex data as recorded: a GPU write over a member's dynamic buffer range still to land.)
     if (!sg.fills.empty() && !list_fills_ok_locked(sg.fills.data(), static_cast<std::uint32_t>(sg.fills.size()))) return fall(kSfOther);
+    if (sg.place.any && (sg.mixed || !frame_place_ok_locked(sg.place))) return fall(kSfFrame);
     if (!occlusion_draw_plain()) return fall(kSfOcclusion);
     if (compared) {  // drawn in order, each member compared with its commit (host_gpu_splice_compare)
         std::memcpy(t_seg_would, sg.ids, sizeof(std::uint64_t) * sg.count);
@@ -35843,6 +36018,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
         staged_note(kStagedParams, static_cast<std::uint64_t>(g.ubo_list_base + sg.pr_first) * kParamsStride,
                     static_cast<std::uint64_t>(sg.pr_n) * kParamsStride);
     // What the members' joins add where the draws share it.
+    if (sg.place.any) frame_place_note_locked(sg.place);
     if (g_lazy_barriers) {
         for (const std::uint64_t b : sg.sampled) g_hazards.sampled.insert(b);
     }

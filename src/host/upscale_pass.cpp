@@ -512,8 +512,8 @@ struct CapState {
     // Replaced while this or the last frame's draws may still name them,
     // with the frame they were replaced in (freed two frames on).
     std::vector<std::pair<std::uint64_t, std::unique_ptr<CapIndices>>> retired;
-    VkViewport vp{};
-    bool vp_set = false;
+    VkViewport vp{};                  // under g_cap_mu
+    std::atomic<bool> vp_set{false};  // one was given since the last frame's capture
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -2943,11 +2943,11 @@ bool upscale_camera_note_locked(std::uint64_t base, std::uint64_t bytes) {
     return true;
 }
 
-bool upscale_camera_block_locked(std::uint64_t base, std::uint64_t bytes) {
+bool upscale_camera_block_locked(std::uint64_t base, std::uint64_t bytes, bool note) {
     if (!base || bytes < view_block::kFloats * 4) return false;
     const auto* f = reinterpret_cast<const float*>(static_cast<std::uintptr_t>(base));
     if (!view_block::may_be(f)) return false;  // (cheaply first: most buffers are not one)
-    if (!g_cam_noted) return upscale_camera_note_locked(base, bytes);
+    if (note && !g_cam_noted) return upscale_camera_note_locked(base, bytes);
     Camera c;
     return camera_of(f, &c);
 }
@@ -3037,6 +3037,7 @@ void upscale_capture_viewport_locked(const VkViewport& vp) {
     g_cap.vp.maxDepth = 1.0f;
     g_cap.vp_set = true;
 }
+bool upscale_capture_viewport_known() { return g_cap.vp_set.load(std::memory_order_relaxed); }
 
 bool upscale_capture_on() { return capture_env() && g_cap.ok && char_motion_on(); }
 void upscale_capture_part_draw() { g_cap.part_draws.fetch_add(1, std::memory_order_relaxed); }

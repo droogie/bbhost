@@ -1183,6 +1183,26 @@ On lavapipe at Central Yharnam with the homes on, the pool committed 64% of
 the draws and the command processor spliced 55%; the compare found 0 of 52,269
 draws different, and the frames were within the noise of the homes alone.
 
+**A draw belongs to its own frame, not to the one the command processor is in
+while the pool commits it.** The pool is often a frame ahead, so whatever a
+frame says to its draws or takes from them is not asked at the commit: it goes
+into the commit's notes (`ListNotes::Place`) and the splice does it - the
+upscaler's notes of the camera and of the velocity map's scales, the
+characters' capture's viewport, whether bbhost's own reflections are due before
+the draw. The upscaler's sub-pixel offset is one of them. Each frame has its
+own, by the number of the flip call it ends in (`src/host/frame_offsets.h`):
+the command processor sets those of the next three frames where the upscaler
+runs, a commit takes the one of the frame its draw was called in, and the
+splice asks whether that is the one a draw made there would take - after a
+change of the upscaler or of the render size it may not be, and the draw is
+made in order ("another frame's offset" among the reasons). Up to v0.2.40
+there was one offset, moved on where the upscaler ran. Above a frame cap the
+pool committed a good part of a frame before that, so those draws had the
+offset of the frame before and the rest of the frame its own, and the upscaler
+was told one of the two: with TAA, DLSS or FSR 3 the static world's edges were
+softer than they had to be. `BBHOST_UPSCALE_JITTER=0` against the default, and
+`BBHOST_GXVK_LISTS=segments-compare` (its "dynamic state"), show it.
+
 **Segments (`BBHOST_GXVK_LISTS=segments`).** A list a GX context finishes
 comes to the pool as the draws its context recorded, in order, and a pool
 thread cuts it into segments: draws one after another in the list's command

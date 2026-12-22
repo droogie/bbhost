@@ -1196,6 +1196,11 @@ if(UNIX)
   add_executable(gxvk_rest_test tests/gxvk_rest_test.cpp)
   target_include_directories(gxvk_rest_test PRIVATE src include)
   add_test(NAME gxvk_rest_test COMMAND gxvk_rest_test)
+  # The upscaler's sub-pixel offset of each frame, by its number, for the threads that record its draws (host/frame_offsets.h).
+  add_executable(frame_offsets_test tests/frame_offsets_test.cpp)
+  target_include_directories(frame_offsets_test PRIVATE src include)
+  target_link_libraries(frame_offsets_test PRIVATE Threads::Threads)
+  add_test(NAME frame_offsets_test COMMAND frame_offsets_test)
   # Where the views kept by their GX id lie: two places an id (host/id_view_table.h).
   add_executable(id_view_table_test tests/id_view_table_test.cpp)
   target_include_directories(id_view_table_test PRIVATE src include)

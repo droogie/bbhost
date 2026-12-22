@@ -4887,6 +4887,7 @@ void texture_key_dims_note(std::uint32_t id, std::uint8_t flags, std::uint32_t d
 int textures_images_mode() { return g_images_mode; }
 
 void textures_frame_recorded() { g_cp_frame.store(g_cp_frame.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
+std::uint32_t textures_frame() { return g_cp_frame.load(std::memory_order_relaxed); }
 
 void texture_view_by_id_prefetch(std::uint32_t id) { __builtin_prefetch(&g_id_views[id_views::own_place(id)]); }
 
