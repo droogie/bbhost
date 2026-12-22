@@ -2,7 +2,7 @@
 // region, checked against a model that knows every write's exact range, and the list of held memory - given back
 // once, only once the GPU has run what writes it, its bytes and its longest hold counted.
 //
-// Then twenty-one deliberate mistakes, each of which must be caught.
+// Then twenty-four deliberate mistakes, each of which must be caught.
 #define HELD_MEMORY_MUTANTS
 #include "host/held_memory.h"
 
@@ -184,6 +184,46 @@ void check_list() {
     check(c.over(100), "past the limit is over it");
 }
 
+// The catch-up before a give-back: over the limit, and only when it can give something back - never for memory the
+// command processor has not walked past, whose walk a GPU catch-up does not move.
+void check_catch_up() {
+    Held run{0x10, 0x1f9000000, 3, 0, 0x100};  // needs 3 submissions run, walked past at 40
+    run.walk_need = 40;
+    check(!held_memory::catch_up_gives_back(run, 2, 39), "not walked past: a catch-up cannot give it back");
+    check(held_memory::catch_up_gives_back(run, 2, 40), "walked through the last job before its release, its writes still to run: it can");
+    check(held_memory::catch_up_gives_back(run, 3, 40), "walked past and run, not asked about yet: its ask waits for the GPU");
+    run.asked_again = true;
+    check(!held_memory::catch_up_gives_back(run, 3, 41), "walked past, run and asked about: it goes back without one");
+    check(held_memory::catch_up_gives_back(run, 2, 41), "asked about, its new need still to run: it can");
+
+    HeldList c;
+    Held behind{0x10, 0x1f9100000, 9, 0, 0x100};  // the command processor still before its release
+    behind.walk_need = 60;
+    c.hold(behind);
+    check(!c.catch_up_first(0x100, 2, 59), "at the limit: no catch-up");
+    check(!c.catch_up_first(0xff, 2, 59), "over the limit with nothing walked past: no catch-up (it would give nothing back)");
+    Held ready{0x10, 0x1f9200000, 1, 0, 0x100};  // walked past, run and asked about
+    ready.walk_need = 20;
+    ready.asked_again = true;
+    c.hold(ready);
+    check(!c.catch_up_first(0xff, 2, 59), "walked past and ready already: it goes back without a catch-up");
+    Held waits{0x10, 0x1f9300000, 7, 0, 0x100};  // walked past, its writes still to run
+    waits.walk_need = 50;
+    c.hold(waits);
+    check(c.catch_up_first(0xff, 2, 59), "over the limit with memory walked past waiting for the GPU: a catch-up");
+    check(!c.catch_up_first(0x300, 2, 59), "the same under the limit: none");
+    // Caught up: what was walked past goes back; what the walk has not passed stays and asks for no second catch-up.
+    std::vector<Held> out;
+    c.take_ready(7, 59, &out);
+    for (const Held& h : out) c.given_back(h, 1);
+    check(out.size() == 2 && c.size() == 1, "after the catch-up the memory walked past went back");
+    Held more{0x10, 0x1f9400000, 9, 0, 0x100};
+    more.walk_need = 70;
+    c.hold(more);
+    check(!c.catch_up_first(0xff, 7, 59), "no second catch-up while the walk has not passed a release");
+    check(c.catch_up_first(0xff, 7, 60), "the walk past a release: a catch-up again");
+}
+
 // The heap router's code at `at`, as the eboot has it four times: its hint read through `tls_var`, its call to
 // `lookup` (the panic's operands left as zeros: not compared).
 void make_router(std::uint8_t* code, std::uint64_t at, std::uint64_t tls_var, std::uint64_t lookup) {
@@ -241,6 +281,7 @@ int check_all() {
     const int before = g_failed;
     check_regions();
     check_list();
+    check_catch_up();
     check_router();
     return g_failed - before;
 }
@@ -274,9 +315,12 @@ int main() {
                                            "a queue's newer unwalked job raising the floor",
                                            "a free calling another function taken for the router",
                                            "a free jumping to another slot taken for the router",
-                                           "a free reading another thread-block word taken for the router"};
+                                           "a free reading another thread-block word taken for the router",
+                                           "a catch-up at every give-back over the limit, walked past or not",
+                                           "memory walked through the last job before its release taken for not walked past",
+                                           "memory walked past and run but not asked about taken for ready"};
     int missed = 0;
-    for (int m = 1; m <= 21; ++m) {
+    for (int m = 1; m <= 24; ++m) {
         g_held_memory_mutant = m;
         g_quiet = true;
         const int bad = check_all();

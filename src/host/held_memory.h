@@ -175,6 +175,16 @@ inline bool give_back(Held* h, std::uint64_t asked_need, std::uint64_t done) {
     return true;
 }
 
+// Whether a GPU catch-up now can give `h` back: the command processor has walked past its release (`walked` of the
+// game's submissions, at least its walk_need) and it waits for the GPU - for writes recorded over it still to run (its
+// need past the `done` submissions run), or for its one ask (give_back), which after a catch-up finds everything
+// recorded by then run. Held memory the command processor has not walked past waits for that walk, which a GPU
+// catch-up does not move; memory walked past, run and asked about goes back without one.
+inline bool catch_up_gives_back(const Held& h, std::uint64_t done, std::uint64_t walked) {
+    if (HELD_MEMORY_MUTANT(23) ? walked <= h.walk_need : walked < h.walk_need) return false;  // (23: walked through, taken for not)
+    return done < h.need || (!HELD_MEMORY_MUTANT(24) && !h.asked_again);                     // (24: its ask not counted)
+}
+
 // The memory held, in the order held. Not locked: the caller's lock.
 class HeldList {
 public:
@@ -229,6 +239,17 @@ public:
     }
     // Whether so much is held that the GPU is to be caught up with before anything more is given back.
     bool over(std::uint64_t limit) const { return HELD_MEMORY_MUTANT(10) ? bytes_ >= limit + (limit >> 1) : bytes_ > limit; }  // (10: late)
+    // Whether a give-back catches the GPU up first (as GX's block reclaim does when its pool is empty): more than
+    // `limit` bytes held, and some of it memory a catch-up can give back (catch_up_gives_back, `done` submissions run,
+    // `walked` of the game's walked). With only memory the command processor has not walked past held, a catch-up at
+    // every creation and release would wait for the GPU and give nothing back: none until the walk has passed a release.
+    bool catch_up_first(std::uint64_t limit, std::uint64_t done, std::uint64_t walked) const {
+        if (!over(limit)) return false;
+        if (HELD_MEMORY_MUTANT(22)) return true;  // (22: a catch-up at every give-back over the limit)
+        for (const Held& h : held_)
+            if (catch_up_gives_back(h, done, walked)) return true;
+        return false;
+    }
 
     std::size_t size() const { return held_.size(); }
     std::uint64_t bytes() const { return bytes_; }

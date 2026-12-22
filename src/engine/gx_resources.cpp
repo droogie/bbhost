@@ -604,7 +604,8 @@ constexpr std::uint64_t kHeldCatchUpBytes = 128ull << 20;
 constexpr std::uint64_t kHeldCatchUpNs = 2'000'000'000ull;
 std::mutex g_held_mu;
 held_memory::HeldList* const g_held = new held_memory::HeldList;  // under g_held_mu; never destroyed
-std::atomic<std::uint64_t> g_held_catch_ups{0}, g_held_bad_heap{0}, g_held_heap_changed{0}, g_held_no_heap{0}, g_held_own_allocator{0};
+std::atomic<std::uint64_t> g_held_catch_ups{0}, g_held_catch_ups_left{0}, g_held_bad_heap{0}, g_held_heap_changed{0}, g_held_no_heap{0},
+    g_held_own_allocator{0};
 // The game's heap lookup by address (0x247b720: the thread's temporary heap if the address is in it, else the heap
 // registry's entry over it under the registry's lock; 0 if none), slid; 0 when its prologue is not the one expected.
 constexpr std::uint64_t kHeapOf = 0x247b720;
@@ -655,21 +656,37 @@ std::uint64_t now_ns() {
 // threads run (each heap takes its own lock in its free).
 void free_held() {
     if (!g_hold_written) return;
-    std::uint64_t held = 0;
+    bool over = false;
     {
         std::lock_guard<std::mutex> lk(g_held_mu);
         if (!g_held->size()) return;
-        if (g_held->over(kHeldCatchUpBytes)) held = g_held->bytes();
+        over = g_held->over(kHeldCatchUpBytes);
     }
-    if (held) {
+    std::uint64_t done = host_gpu_submissions_completed(), walked = hle_gnm_walked_floor();
+    if (over) {
         // So much held that the GPU is caught up with now (the recording under way submitted, everything through it
-        // run), as GX's block reclaim does when its pool is empty.
-        if (g_held_catch_ups.fetch_add(1, std::memory_order_relaxed) < 16)
-            host_log("gx-resources: %llu MiB held for GPU writes still to run - catching the GPU up", static_cast<unsigned long long>(held >> 20));
-        host_gpu_catch_up(kHeldCatchUpNs);
+        // run), as GX's block reclaim does when its pool is empty - when that can give some of it back: memory the
+        // command processor has not walked past waits for the walk, which the catch-up does not move.
+        std::uint64_t held = 0;
+        bool catch_up = false;
+        {
+            std::lock_guard<std::mutex> lk(g_held_mu);
+            catch_up = g_held->catch_up_first(kHeldCatchUpBytes, done, walked);
+            held = g_held->bytes();
+        }
+        if (catch_up) {
+            if (g_held_catch_ups.fetch_add(1, std::memory_order_relaxed) < 16)
+                host_log("gx-resources: %llu MiB held for GPU writes still to run - catching the GPU up", static_cast<unsigned long long>(held >> 20));
+            host_gpu_catch_up(kHeldCatchUpNs);
+            done = host_gpu_submissions_completed();
+            walked = hle_gnm_walked_floor();
+        } else if (g_held_catch_ups_left.fetch_add(1, std::memory_order_relaxed) < 4) {
+            host_log("gx-resources: %llu MiB held, none of it memory a GPU catch-up would give back (its releases not walked past by "
+                     "the command processor yet, or ready now): not caught up",
+                     static_cast<unsigned long long>(held >> 20));
+        }
     }
     std::vector<held_memory::Held> ready;
-    const std::uint64_t done = host_gpu_submissions_completed(), walked = hle_gnm_walked_floor();
     {
         std::lock_guard<std::mutex> lk(g_held_mu);
         g_held->take_ready(done, walked, &ready);
@@ -3041,13 +3058,14 @@ void gx_resources_report() {
         const held_memory::HeldList& h = *g_held;
         host_log("gx-resources: memory held past its release for GPU writes still to run: %llu resources (%.1f MiB at most at once), "
                  "%llu given back after %.1f ms on average (%.1f ms at most), %zu still held (%llu KiB); held on at the give-back %llu, "
-                 "releases seen twice %llu, catch-ups over %llu MiB %llu, heaps not read %llu, kept for a heap changed %llu, "
+                 "releases seen twice %llu, catch-ups over %llu MiB %llu (left out with nothing a catch-up could give back %llu), heaps "
+                 "not read %llu, kept for a heap changed %llu, "
                  "left to GX for no heap %llu and for an allocator of their own %llu%s",
                  static_cast<ull>(h.count()), static_cast<double>(h.most()) / (1 << 20), static_cast<ull>(h.freed()),
                  h.freed() ? static_cast<double>(h.total_ns()) / static_cast<double>(h.freed()) / 1e6 : 0.0, static_cast<double>(h.longest_ns()) / 1e6,
                  h.size(), static_cast<ull>(h.bytes() >> 10), static_cast<ull>(h.kept()), static_cast<ull>(h.twice()),
                  static_cast<ull>(kHeldCatchUpBytes >> 20),
-                 static_cast<ull>(g_held_catch_ups.load()), static_cast<ull>(g_held_bad_heap.load()),
+                 static_cast<ull>(g_held_catch_ups.load()), static_cast<ull>(g_held_catch_ups_left.load()), static_cast<ull>(g_held_bad_heap.load()),
                  static_cast<ull>(g_held_heap_changed.load()), static_cast<ull>(g_held_no_heap.load()), static_cast<ull>(g_held_own_allocator.load()),
                  g_hold_written ? (g_heap_of ? "" : " (the heap lookup not found: off)") : " (BBHOST_GX_HOLD_WRITTEN=0)");
     }
