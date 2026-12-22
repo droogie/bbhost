@@ -80,7 +80,7 @@
 #include <vector>
 
 extern "C" void gx_res_ret();
-extern "C" GUEST_ABI std::uint64_t gx_res_after(std::uint64_t result);
+extern "C" GUEST_ABI std::uint64_t gx_res_after(std::uint64_t result, std::uint64_t* regs);
 
 namespace {
 
@@ -241,6 +241,9 @@ struct Pending {
     bool ring = false;
     std::uint64_t ring_bytes = 0;
     std::uint64_t extra = 0;  // YEBIS: what was created (1 buffer, 2 1D, 3 2D, 4 3D); its Map's resource
+    // The hooked creators: their arguments as called (rdi..r9, then the two on the stack), for a creation that failed
+    // for room to be made once more (room_retry).
+    std::uint64_t args[8] = {};
 };
 // Creators that returned an error (0 is success; 9 an allocation that failed):
 // a render target that did not fit is the one live_resolution.cpp watches for.
@@ -606,6 +609,12 @@ std::mutex g_held_mu;
 held_memory::HeldList* const g_held = new held_memory::HeldList;  // under g_held_mu; never destroyed
 std::atomic<std::uint64_t> g_held_catch_ups{0}, g_held_catch_ups_left{0}, g_held_bad_heap{0}, g_held_heap_changed{0}, g_held_no_heap{0},
     g_held_own_allocator{0};
+// Creations that failed for room (a creator's 9: an allocation that failed) with memory held: those asked about, those
+// whose give-back caught the GPU up first, those made once more after memory went back, and those then made.
+constexpr std::uint32_t kAllocationFailed = 9;
+std::atomic<std::uint64_t> g_room_asked{0}, g_room_caught_up{0}, g_room_again{0}, g_room_made{0};
+thread_local bool t_room_again = false;  // a creation made once more is under way on this thread (no second one inside it)
+thread_local bool t_room_buffer = false;  // ours of CreateBuffer makes its resource once more: its answer is counted
 // The game's heap lookup by address (0x247b720: the thread's temporary heap if the address is in it, else the heap
 // registry's entry over it under the registry's lock; 0 if none), slid; 0 when its prologue is not the one expected.
 constexpr std::uint64_t kHeapOf = 0x247b720;
@@ -651,9 +660,11 @@ std::uint64_t now_ns() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+std::uint64_t give_back_ready(std::uint64_t done, std::uint64_t walked);
+
 // The held memory the GPU has caught up with given back to its heaps. A game thread only - the heap's free is the
 // game's, called as GX's own release would have called it: the hooks on GX's creators and releases, which game
-// threads run (each heap takes its own lock in its free).
+// threads run (each heap takes its own lock in its free), and a live change's quiet point.
 void free_held() {
     if (!g_hold_written) return;
     bool over = false;
@@ -686,11 +697,18 @@ void free_held() {
                      static_cast<unsigned long long>(held >> 20));
         }
     }
+    give_back_ready(done, walked);
+}
+
+// What is ready given back (`done` GPU submissions run, `walked` of the game's walked by the command processor), each
+// asked about once more first: the bytes given back.
+std::uint64_t give_back_ready(std::uint64_t done, std::uint64_t walked) {
     std::vector<held_memory::Held> ready;
     {
         std::lock_guard<std::mutex> lk(g_held_mu);
         g_held->take_ready(done, walked, &ready);
     }
+    std::uint64_t given = 0;
     for (held_memory::Held& h : ready) {
         // Asked about once more, now that the command processor has walked every job submitted before the release: a
         // GPU write such a job makes into it was not recorded at the release, and holds it on until it has run too.
@@ -715,9 +733,55 @@ void free_held() {
             continue;
         }
         hle_call_guest<std::int64_t>(reinterpret_cast<void*>(static_cast<std::uintptr_t>(free_fn)), h.heap, h.memory);
+        given += h.bytes;
         std::lock_guard<std::mutex> lk(g_held_mu);
         g_held->given_back(h, now_ns());
     }
+    return given;
+}
+
+// A creation that failed for room with memory held: what a GPU catch-up can give back given back - the GPU caught up
+// with first when that can give some of it back (catch_up_first, any amount held), then what is ready. The bytes held
+// before (`held`; 0: nothing held, the heap's own failure) and the bytes given back. Where the creator's own entry
+// gives back - its return, or ours of CreateBuffer between its two calls of the resource maker - holding no lock of
+// the creator's (it has let its device lock go) nor of ours: the catch-up waits for the GPU as the entry's does, with
+// nothing the command processor needs to walk on held.
+std::uint64_t give_back_for_room(std::uint64_t* held, bool* caught_up) {
+    *held = 0;
+    *caught_up = false;
+    if (!g_hold_written) return 0;
+    {
+        std::lock_guard<std::mutex> lk(g_held_mu);
+        *held = g_held->bytes();
+    }
+    if (!*held) return 0;
+    std::uint64_t done = host_gpu_submissions_completed(), walked = hle_gnm_walked_floor();
+    {
+        std::lock_guard<std::mutex> lk(g_held_mu);
+        *caught_up = g_held->catch_up_first(0, done, walked);
+    }
+    if (*caught_up) {
+        host_gpu_catch_up(kHeldCatchUpNs);
+        done = host_gpu_submissions_completed();
+        walked = hle_gnm_walked_floor();
+    }
+    return give_back_ready(done, walked);
+}
+
+// Counted and the first few logged: a `what` (buffer, texture) of the description's first two words not made for room
+// with `held` bytes held, `given` given back. True when any went back: the creator is then called once more.
+bool room_asked(const char* what, std::uint64_t desc, std::uint64_t held, std::uint64_t given, bool caught_up) {
+    const std::uint64_t n = g_room_asked.fetch_add(1, std::memory_order_relaxed);
+    if (caught_up) g_room_caught_up.fetch_add(1, std::memory_order_relaxed);
+    if (given) g_room_again.fetch_add(1, std::memory_order_relaxed);
+    if (n < 8) {
+        std::uint32_t wh[2] = {0, 0};
+        if (desc) rd(desc, &wh);
+        host_log("gx-resources: a %s of %ux%u was not made for room with %llu KiB held past releases: %llu KiB given back%s%s", what, wh[0],
+                 wh[1], static_cast<unsigned long long>(held >> 10), static_cast<unsigned long long>(given >> 10),
+                 caught_up ? " (the GPU caught up with first)" : "", given ? ", made once more" : "");
+    }
+    return given != 0;
 }
 
 // As GX's release of `holder` (a 2D or 3D texture's, or a buffer's at holder + 0x18) is entered: its memory held
@@ -1198,7 +1262,12 @@ void note_map(std::uint64_t holder, std::uint64_t type, std::uint64_t mapped_out
 // The creators: rsi = holder**, rcx = initial data. The holder exists at the return.
 GUEST_ABI std::int64_t create_hook(std::uint64_t id, const std::uint64_t* saved) {
     free_held();
-    t_pending.push_back({saved[6], static_cast<Kind>(id), saved[4], saved[3], saved[2]});
+    Pending p{saved[6], static_cast<Kind>(id), saved[4], saved[3], saved[2]};
+    // The arguments as called - rdi..r9, then the two past the return address (the textures' creators take eight,
+    // the buffers' seven) - for a creation that fails for room to be made once more.
+    const std::uint64_t args[8] = {saved[5], saved[4], saved[3], saved[2], saved[1], saved[0], saved[7], saved[8]};
+    std::memcpy(p.args, args, sizeof(args));
+    t_pending.push_back(p);
     const_cast<std::uint64_t*>(saved)[6] = reinterpret_cast<std::uint64_t>(&gx_res_ret);
     return 0;
 }
@@ -1215,6 +1284,10 @@ GUEST_ABI std::int64_t static_update_hook(std::uint64_t, const std::uint64_t* sa
 // creator's return (the failure counted - the first eight logged with the
 // description's first two words, as there - and a new holder registered).
 GUEST_ABI void buffer_made_entry(std::uint64_t holder, std::uint64_t desc, std::uint64_t initial_data, std::uint64_t result) {
+    if (t_room_buffer) {  // its resource made once more after memory went back (buffer_room_entry)
+        t_room_buffer = false;
+        if (static_cast<std::uint32_t>(result) == 0) g_room_made.fetch_add(1, std::memory_order_relaxed);
+    }
     if (static_cast<std::uint32_t>(result) != 0) {
         const std::uint64_t n = g_create_failures.fetch_add(1, std::memory_order_relaxed);
         std::uint32_t wh[2] = {0, 0};
@@ -1228,6 +1301,18 @@ GUEST_ABI void buffer_made_entry(std::uint64_t holder, std::uint64_t desc, std::
 // GX's CreateBuffer as ours calls this first (decomp/gx/resources.h): the memory held past its release that the GPU
 // has caught up with goes back to its heap before the creator allocates, as the hooked creators' entry gives it back.
 GUEST_ABI void buffer_entry() { free_held(); }
+
+// Ours of CreateBuffer calls this when its resource was not made for room (decomp/gx/resources.h): the memory a GPU
+// catch-up can give back given back, as for a hooked creator that failed (room_retry) - 1 when any went back, and ours
+// makes the resource once more.
+GUEST_ABI std::uint32_t buffer_room_entry(std::uint64_t desc) {
+    std::uint64_t held = 0;
+    bool caught_up = false;
+    const std::uint64_t given = give_back_for_room(&held, &caught_up);
+    if (!held || !room_asked("buffer", desc, held, given, caught_up)) return 0;
+    t_room_buffer = true;
+    return 1;
+}
 
 // A render-target or depth-stencil view just made: its 2D texture's extent at
 // the view's mip (0 for anything else).
@@ -1869,17 +1954,49 @@ void trace_map(const Pending& p) {
     }
 }
 
+// A hooked creator's creation that failed for room (its 9) with memory held: what a GPU catch-up can give back given
+// back (give_back_for_room) and, when any went back, the creator called once more with the arguments it had - once,
+// never inside a call made once more. Its answer is the creation's (`result`); what it made, the hooks at its own
+// return registered. At the creator's return, as its entry gives back: nothing of the creator's or of ours held.
+bool room_retry(const Pending& p, std::uint64_t* result) {
+    if (static_cast<std::uint32_t>(*result) != kAllocationFailed || t_room_again || !g_slide) return false;
+    std::uint64_t held = 0;
+    bool caught_up = false;
+    const std::uint64_t given = give_back_for_room(&held, &caught_up);
+    if (!held || !room_asked(p.kind == kBuffer ? "buffer" : "texture", p.holder, held, given, caught_up)) return false;
+    const std::uint64_t va = p.kind == kBuffer ? kCreateBuffer : p.kind == kTexture ? kCreateTexture : kCreateTexture3D;
+    GuestCallRegs r{};
+    r.fn = reinterpret_cast<void*>(static_cast<std::uintptr_t>(g_slide + (va - kPreferredGuestSlide)));
+    std::memcpy(r.ints, p.args, sizeof(r.ints));
+    r.stack[0] = p.args[6];
+    r.stack[1] = p.args[7];
+    t_room_again = true;
+    hle_call_guest_regs(&r);
+    t_room_again = false;
+    *result = static_cast<std::uint32_t>(r.ret);
+    if (static_cast<std::uint32_t>(*result) == 0) g_room_made.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 }  // namespace
 
-extern "C" GUEST_ABI std::uint64_t gx_res_after(std::uint64_t result) {
+// `regs`: the creator's rdx and rax as it returned them (gx_res_ret), rax rewritten for a creation made once more.
+extern "C" GUEST_ABI std::uint64_t gx_res_after(std::uint64_t result, std::uint64_t* regs) {
     const Pending p = t_pending.back();
     t_pending.pop_back();
     if ((p.kind == kBuffer || p.kind == kTexture || p.kind == kTexture3D) && static_cast<std::uint32_t>(result) != 0) {
-        const std::uint64_t n = g_create_failures.fetch_add(1, std::memory_order_relaxed);
-        std::uint32_t wh[2] = {0, 0};
-        if (n < 8 && p.holder && rd(p.holder, &wh))
-            host_log("gx-resources: a %s of %ux%u was not made (error %u)", p.kind == kBuffer ? "buffer" : "texture", wh[0], wh[1],
-                     static_cast<std::uint32_t>(result));
+        if (room_retry(p, &result)) {
+            regs[1] = result;  // the call made once more counted a failure of its own and registered what it made
+        } else {
+            const std::uint64_t n = g_create_failures.fetch_add(1, std::memory_order_relaxed);
+            std::uint32_t wh[2] = {0, 0};
+            if (n < 8 && p.holder && rd(p.holder, &wh))
+                host_log("gx-resources: a %s of %ux%u was not made (error %u)", p.kind == kBuffer ? "buffer" : "texture", wh[0], wh[1],
+                         static_cast<std::uint32_t>(result));
+        }
+        // Nothing made by this call: nothing registered (its out pointer holds what the caller had there).
+        t_tsharp_valid = false;
+        return p.ret;
     }
     if (p.kind == kMapCall) {
         if (!p.ring) {
@@ -2069,10 +2186,12 @@ extern "C" void* g_gx_res_after_thunk = nullptr;
 #define GR_TYPE_(n) ".type " #n ", @function\n"
 #endif
 asm(".text\n.globl gx_res_ret\n" GR_TYPE_(gx_res_ret) "gx_res_ret:\n"
-    "push %rax\n push %rdx\n mov %rax, %rdi\n call *g_gx_res_after_thunk(%rip)\n"
+    "push %rax\n push %rdx\n mov %rax, %rdi\n mov %rsp, %rsi\n call *g_gx_res_after_thunk(%rip)\n"
     "mov %rax, %r11\n pop %rdx\n pop %rax\n jmp *%r11\n");
 
 std::uint64_t gx_resources_create_failures() { return g_create_failures.load(std::memory_order_relaxed); }
+
+void gx_resources_give_back_held() { free_held(); }
 
 void gx_resources_install(ElfImage* image) {
     g_slide = image->mem.slide;
@@ -2236,6 +2355,8 @@ void gx_resources_install_late(ElfImage* image) {
         decomp_gx::g_buffer_made_entry = hle_wrap_fn(reinterpret_cast<void*>(&buffer_made_entry));
         decomp_gx::g_buffer_entry_host = reinterpret_cast<void*>(&buffer_entry);
         decomp_gx::g_buffer_entry = hle_wrap_fn(reinterpret_cast<void*>(&buffer_entry));
+        decomp_gx::g_buffer_room_host = reinterpret_cast<void*>(&buffer_room_entry);
+        decomp_gx::g_buffer_room_entry = hle_wrap_fn(reinterpret_cast<void*>(&buffer_room_entry));
         return;
     }
     const std::uint64_t at = image->mem.slide + (kCreateBuffer - kPreferredGuestSlide);
@@ -3060,13 +3181,16 @@ void gx_resources_report() {
                  "%llu given back after %.1f ms on average (%.1f ms at most), %zu still held (%llu KiB); held on at the give-back %llu, "
                  "releases seen twice %llu, catch-ups over %llu MiB %llu (left out with nothing a catch-up could give back %llu), heaps "
                  "not read %llu, kept for a heap changed %llu, "
-                 "left to GX for no heap %llu and for an allocator of their own %llu%s",
+                 "left to GX for no heap %llu and for an allocator of their own %llu; creations that failed for room with memory held %llu "
+                 "(the GPU caught up with first %llu, made once more after memory went back %llu, %llu of them made)%s",
                  static_cast<ull>(h.count()), static_cast<double>(h.most()) / (1 << 20), static_cast<ull>(h.freed()),
                  h.freed() ? static_cast<double>(h.total_ns()) / static_cast<double>(h.freed()) / 1e6 : 0.0, static_cast<double>(h.longest_ns()) / 1e6,
                  h.size(), static_cast<ull>(h.bytes() >> 10), static_cast<ull>(h.kept()), static_cast<ull>(h.twice()),
                  static_cast<ull>(kHeldCatchUpBytes >> 20),
                  static_cast<ull>(g_held_catch_ups.load()), static_cast<ull>(g_held_catch_ups_left.load()), static_cast<ull>(g_held_bad_heap.load()),
                  static_cast<ull>(g_held_heap_changed.load()), static_cast<ull>(g_held_no_heap.load()), static_cast<ull>(g_held_own_allocator.load()),
+                 static_cast<ull>(g_room_asked.load()), static_cast<ull>(g_room_caught_up.load()), static_cast<ull>(g_room_again.load()),
+                 static_cast<ull>(g_room_made.load()),
                  g_hold_written ? (g_heap_of ? "" : " (the heap lookup not found: off)") : " (BBHOST_GX_HOLD_WRITTEN=0)");
     }
     host_log("gx-resources: shader and input-layout objects created %llu (%llu at an address an earlier one had), not registered (table "

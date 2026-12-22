@@ -1425,6 +1425,9 @@ GUEST_ABI std::int64_t present_frame_end_hook(std::uint64_t, const std::uint64_t
     }
     hle_gnm_cp_drain();  // the command processor has run everything submitted
     host_gpu_flush();    // and the host GPU has finished it
+    // So the memory held past releases is back in its heaps before the change
+    // checks them for room: the walk and the GPU are done with all of it now.
+    gx_resources_give_back_held();
     if (shadows) {
         std::uint64_t d = 0, gm = 0;
         if (device_ready(&d, &gm)) apply_shadow_sizes(d, gm);

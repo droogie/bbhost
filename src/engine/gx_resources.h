@@ -81,6 +81,10 @@ void gx_resources_install_late(ElfImage* image);
 // allocation that did not fit: engine/live_resolution.cpp checks it around a
 // change). 0 when the registry is off.
 std::uint64_t gx_resources_create_failures();
+// The memory held past its release that the command processor and the GPU are done with given back to its heaps
+// now: for a live change, after its drain and flush and before it checks the heaps for room. A game thread holding no
+// lock (the live change's quiet point on the main thread).
+void gx_resources_give_back_held();
 // The live resource whose memory covers [va, va + bytes), if any.
 bool gx_resource_at(std::uint64_t va, std::size_t bytes, GxResourceInfo* out);
 // S7.4: the view id of the Scaleform plane whose memory starts at `memory` when `words` (its 8-dword T#) are the ones

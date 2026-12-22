@@ -67,6 +67,8 @@ void* decomp_gx::g_buffer_made_entry = nullptr;
 void* decomp_gx::g_buffer_made_host = nullptr;
 void* decomp_gx::g_buffer_entry = nullptr;
 void* decomp_gx::g_buffer_entry_host = nullptr;
+void* decomp_gx::g_buffer_room_entry = nullptr;
+void* decomp_gx::g_buffer_room_host = nullptr;
 
 namespace {
 
@@ -89,6 +91,8 @@ using FreeFn = GUEST_ABI void (*)(u64, u64);
 using FreeSlotFn = GUEST_ABI void (*)(u64, u32);
 using MadeFn = GUEST_ABI void (*)(u64, u64, u64, u64);
 using EntryFn = GUEST_ABI void (*)();
+using RoomFn = GUEST_ABI u32 (*)(u64);
+constexpr u32 kAllocationFailed = 9;  // the resource maker's answer when its allocator gave nothing
 
 inline u64 vfunc(u64 object, u64 slot) { return load<u64>(load<u64>(object) + slot); }
 
@@ -146,6 +150,12 @@ inline void tell_host(u64 holder, u64 desc, u64 initial_data, u32 result) {
 inline void enter_host() {
     if (void* e = decomp_gx::g_buffer_entry) reinterpret_cast<EntryFn>(e)();
 }
+// Whether the host gave back memory it held past a release, asked because the
+// resource was not made for room.
+inline bool room_given_back(u64 desc) {
+    void* e = decomp_gx::g_buffer_room_entry;
+    return MUTANT(10) || (e && reinterpret_cast<RoomFn>(e)(desc) != 0);  // (10: made again unasked)
+}
 
 }  // namespace
 
@@ -162,9 +172,18 @@ DECOMP_LEAF u32 gx_create_buffer(u64 device, u64 out, u64 desc, u64 initial_data
     // description and rename slots (+0x30 and +0x38 zeroed before the call,
     // which may fail before it writes them).
     u64 resource[kResourceBytes / 8] = {};
-    const u32 result = game_function<MakeFn>(kMakeResource)(reinterpret_cast<u64>(resource), 0, desc, initial_data, object_alloc,
-                                                           memory_alloc, placement);
+    u32 result = game_function<MakeFn>(kMakeResource)(reinterpret_cast<u64>(resource), 0, desc, initial_data, object_alloc,
+                                                     memory_alloc, placement);
     if (MUTANT(6)) enter_host();
+    // Not made for room, and the host gave back memory it held past a release
+    // (the game's heaps would have had it back by now): made once more, the
+    // frame's resource zeroed again as a second call of the creator has it.
+    for (int again = 0; again < (MUTANT(11) ? 2 : 1); ++again) {  // (11: twice)
+        if ((MUTANT(8) ? result == 0 : result != kAllocationFailed) || !room_given_back(desc)) break;  // (8: for every refusal)
+        if (!MUTANT(9)) std::memset(resource, 0, sizeof resource);                                     // (9: not zeroed again)
+        result = game_function<MakeFn>(kMakeResource)(reinterpret_cast<u64>(resource), 0, desc, initial_data, object_alloc, memory_alloc,
+                                                      placement);
+    }
     if (result) {
         g_refused_resource.fetch_add(1, std::memory_order_relaxed);
         tell_host(0, desc, initial_data, result);
@@ -235,8 +254,18 @@ GUEST_ABI u32 compare_create_buffer(u64 device, u64 out, u64 desc, u64 initial_d
     r.ints[4] = object_override;
     r.ints[5] = memory_override;
     r.stack[0] = placement;
+    const GuestCallRegs call = r;
     hle_call_guest_regs(&r);
-    const u32 theirs = static_cast<u32>(r.ret);
+    u32 theirs = static_cast<u32>(r.ret);
+    // Not made for room: the game's creator called once more when the host
+    // gave memory back, as ours makes its resource once more.
+    if (theirs == kAllocationFailed && passes) {
+        if (void* h = decomp_gx::g_buffer_room_host; h && reinterpret_cast<RoomFn>(h)(desc) != 0) {
+            r = call;
+            hle_call_guest_regs(&r);
+            theirs = static_cast<u32>(r.ret);
+        }
+    }
     bool same = true;
     u64 holder = 0;
     if (!passes) {

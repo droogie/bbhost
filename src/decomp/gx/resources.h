@@ -28,4 +28,14 @@ extern void* g_buffer_made_host;
 extern void* g_buffer_entry;
 extern void* g_buffer_entry_host;
 
+// The host's entry ours calls when the resource maker answered 9 (an
+// allocation that failed): buffer_room(description) - the memory the host
+// holds past a release that it can give back given back - nonzero when any
+// went back, and ours makes the resource once more, once (as the host calls a
+// hooked creator once more). Behind the thunk as the others;
+// g_buffer_room_host unwrapped, for the compare run's stand-in. Null without
+// the registry: no second try.
+extern void* g_buffer_room_entry;
+extern void* g_buffer_room_host;
+
 }  // namespace decomp_gx
