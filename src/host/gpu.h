@@ -415,10 +415,6 @@ void host_gpu_report();
 // Submits the recorded work without waiting (the CP does this at the end of
 // every submission and before it polls memory).
 void host_gpu_submit();
-// The same with the renderer's lock already held (host_gpu_lock): the presenter's,
-// before AMD's frame generation ends at a swapchain rebuild - the frame's prepare,
-// recorded into the work under way, goes to the GPU while its context is still there.
-void host_gpu_submit_held();
 std::string host_gpu_profile_report();  // BBHOST_GPU_PROFILE=1: top pipelines by GPU time since the last call
 std::string host_gpu_fill_stats();      // fill-pending / fill-applied counters
 // Copies out of render targets: into images, and refused (copied as memory,

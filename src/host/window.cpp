@@ -1674,7 +1674,6 @@ bool vk_present() {
                           (since < kRebuildSettleNs || (framegen_active() && framegen_presents() < kFgMinPresents && since < kFgMinPresentsNs));
     if (!settling && g_swap_dirty.exchange(false)) {
         host_gpu_lock();
-        if (framegen_active()) host_gpu_submit_held();  // the frame's prepare in before its context ends
         framegen_end_for_idle();
         host_gpu_queue_lock();
         {
@@ -1735,7 +1734,6 @@ bool vk_present() {
     }
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         host_gpu_lock();
-        if (framegen_active()) host_gpu_submit_held();  // the frame's prepare in before its context ends
         framegen_end_for_idle();
         host_gpu_queue_lock();
         {
@@ -4240,7 +4238,6 @@ void host_window_stop() {
         std::lock_guard<std::mutex> lock(g_vk.mu);
         g_vk.ok = false;
         host_gpu_lock();
-        if (framegen_active()) host_gpu_submit_held();  // the frame's prepare in before its context ends
         framegen_end_for_idle();
         host_gpu_queue_lock();
         vkDeviceWaitIdle(g_vk.device);

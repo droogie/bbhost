@@ -922,9 +922,16 @@ pictures`), and a frame without one can show as a dark flash.
 `BBHOST_FG_HUD_ORDER=0` judges each draw as it is recorded, as before. Three
 images at the window's size take turns holding it, so that a picture AMD still
 reads is not written over: `BBHOST_FG_HUDLESS_IMAGES=1` to `4` sets how many
-(each takes 33 MB of video memory at 3840x2160, 66 MB in HDR). And the first
-generated frame after generation comes back on - after a load, a menu, a switch
-back to the window - starts from nothing rather than from the picture before
+(each takes 33 MB of video memory at 3840x2160, 66 MB in HDR). The 3D's depth
+and motion, which AMD works from, are each frame's own too: they are kept for
+three frames and handed to AMD as the frame is presented (33 MB more video
+memory at a Resolution of 1920x1080, 133 MB at 3840x2160). They used to be
+handed over as the frame was drawn. With the next frame already begun, a
+generated frame could then be made with that one's depth and motion, and AMD's
+runtime could free what the graphics card was still using, which can end in a
+lost graphics card just as generation comes on. And the first generated frame
+after generation comes back on - after a load, a menu, a switch back to the
+window - starts from nothing rather than from the picture before
 (`BBHOST_FG_RESET=0`: as before).
 
 Sharpness sharpens what TAA, FSR or DLSS gives, and leaves the particles -

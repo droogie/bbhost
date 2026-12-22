@@ -2315,8 +2315,8 @@ RtImage* find_render_target(std::uint64_t base);
 RtImage* next_render_target_locked(std::uint64_t after, std::uint64_t below);
 // The temporal upscaler at its call point (upscale_pass.cpp): the scene upscaled
 // in place, with the G-buffer's depth; false when it did not run. With frame
-// generation and no upscaler running, the motion and frame generation's
-// prepare alone (false: nothing upscaled, the draws not moved).
+// generation and no upscaler running, the motion alone, noted for it with the
+// depth (false: nothing upscaled, the draws not moved).
 bool upscale_pass_run_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter_y, const RtImage* glow = nullptr);
 void upscale_pass_reset_locked();
 // Whether the frame's motion is taken: an upscaler running, or frame generation.
@@ -2336,14 +2336,14 @@ bool velo_cloth_given();
 // velocity pass): a frame's velocity draws share one.
 std::uint64_t upscale_velo_frame();
 // Frame generation's HUD-less picture (host/framegen.h): whether this frame
-// was prepared and its copy is still to make, and the copy of the display
+// was noted for it and its copy is still to make, and the copy of the display
 // buffer `display` as it is now, before the HUD's first draw into it.
 bool upscale_pass_hudless_due_locked();
 // A plugin's dither (scene_dither) over the HUD's target before the HUD.
 void scene_dither_locked(RtImage& t, std::uint32_t bits);
 void upscale_pass_hudless_locked(RtImage& display);
 // The copy made this frame, and handing it over with the display buffer the
-// HUD's target then goes to (the frame's prepare done with).
+// HUD's target then goes to.
 bool upscale_pass_hudless_copied_locked();
 void upscale_pass_hudless_bind_locked(std::uint64_t display_va, std::uint32_t display_w, std::uint32_t display_h);
 // Plugin API 29's hud_hide (host/scene_look.h scene_look_hud_hidden): the

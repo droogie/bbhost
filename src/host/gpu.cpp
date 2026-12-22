@@ -12949,10 +12949,6 @@ void host_gpu_submit() {
     }
 }
 
-void host_gpu_submit_held() {
-    if (g.ok) submit_locked();
-}
-
 namespace {
 
 // Guest-memory transfers recorded in command order: the CP's label writes
