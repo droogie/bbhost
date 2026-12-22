@@ -171,6 +171,9 @@ void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool record
 // timeline (BBHOST_FLIP_TIMELINE=1).
 std::uint64_t hle_video_note_flip_call(std::int64_t arg);
 std::uint64_t hle_video_flip_count();
+// The last flip a menu drew an opaque layer to the edges of a screen that is not 16:9 on
+// (gx_trace.cpp, hle/menu_layers.h): nothing of the frame's clear shows then. 0: none yet.
+std::uint64_t hle_menu_cover_flip();
 // Whether the game registered `va` as a display buffer (any port; lock-free).
 bool hle_video_is_display_buffer(std::uint64_t va);
 std::uint64_t hle_video_last_tick_ns();  // steady-clock ns of the last vblank tick (diagnostics)

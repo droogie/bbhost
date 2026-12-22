@@ -1426,6 +1426,14 @@ if(UNIX)
   add_executable(camera_quad_test tests/camera_quad_test.cpp)
   target_include_directories(camera_quad_test PRIVATE src)
   add_test(NAME camera_quad_test COMMAND camera_quad_test)
+  # The menus' full-screen layers on a screen that is not 16:9 (hle/menu_layers.h).
+  add_executable(menu_layers_test tests/menu_layers_test.cpp)
+  target_include_directories(menu_layers_test PRIVATE src)
+  add_test(NAME menu_layers_test COMMAND menu_layers_test)
+  # When the presenter shows the 16:9 stage alone, black beside it (host/stage_bars.h).
+  add_executable(stage_bars_test tests/stage_bars_test.cpp)
+  target_include_directories(stage_bars_test PRIVATE src)
+  add_test(NAME stage_bars_test COMMAND stage_bars_test)
   # Scaleform's font-handle set removed by the handle's own pointer (engine/font_handle_set.h)
   # against models of the game's add, lookup and removal: the stock game's tables the same, two
   # handles of one name (a live Text scale change) without the use-after-free.

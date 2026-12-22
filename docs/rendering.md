@@ -779,6 +779,29 @@ path at all:
   indices - is written once and never again, and is copied as the draw
   records too, not read in place (`BBHOST_WRAPPER_KNOWN=0`: read in place,
   as before; `=2`: that, with each copy checked).
+  Every menu's stage is 1920x1080 and is shown whole and centred, so on a
+  screen that is not 16:9 the layers made as large as the stage - the dark
+  behind the Start menu, a menu's wall, the gradients under dialogue and an
+  area's name, the black behind a loading screen and the title - ended where
+  it does, at both sides of a wider screen or above and below on a taller
+  one. The copy of the draw's transform is changed for those
+  (`hle/menu_layers.h`): a layer as large as the stage is stretched to the
+  screen, a band as wide as the stage goes to its sides and, from the stage's
+  bottom or top edge, to the screen's. Which they are is read from the
+  transform (Scaleform keeps a shape's vertices in a fixed box around its
+  bounds), so nothing goes by a menu's or a texture's name; text, icons and
+  windows stay as they are, in the middle. The title's picture and the loading
+  logo, the two that show something, come as three tiles and are not
+  stretched: black at the sides, or enlarged to a taller screen's height. A
+  movie (a render target's picture as large as the stage) keeps its shape too.
+  At 16:9 nothing is changed. The exit report's `menus:` line counts the draws;
+  `BBHOST_MENU_LAYERS=0`: as the game draws them.
+  Where only a menu is drawn, no 3D scene, the presenter shows the stage alone
+  with black beside it, as what the buffer holds there is nobody's (#207) -
+  unless one of those layers, a solid one, has covered the screen to its edges,
+  as the title's, the loading screen's and the character creator's do
+  (`host/stage_bars.h`). The log says when that changes (`present: flip N: the
+  whole picture`, or `neither a scene nor a menu reaches the edges`).
 - Depth snapshots, the on-screen overlay and FSR 1 upscaling are bbhost's
   own. The depth snapshot's compute pass goes into the recorder's stream
   (`BBHOST_STREAM_DEPTH_COPY=0` records it in place, draining the recorder).

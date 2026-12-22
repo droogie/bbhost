@@ -8,6 +8,7 @@
 // YEBIS's draws and the Gnm wrapper's emitters do the same for theirs.
 #include "guest_abi.h"
 #include "engine/yebis_bind.h"
+#include "hle/menu_layers.h"
 #include "hle/modules.h"
 
 #include "core/memory.h"
@@ -34,6 +35,7 @@
 #include "host/mw_native.h"
 #include "host/vertex_recorded.h"
 #include "engine/gx_resources.h"
+#include "engine/live_resolution.h"
 #include "engine/gx_state.h"
 #include "log.h"
 
@@ -5500,6 +5502,87 @@ void report() {
 }  // namespace sf_census
 
 
+// The menus' full-screen layers brought to the edges of a screen that is not
+// 16:9 (hle/menu_layers.h), in the draw's copy of its uniform block. Where the
+// shader keeps the transform is in the HAL's own description of it: the
+// ShaderInterface's +0x1160 (one of 172 from 0x55babb0, made at start) has the
+// shader's type at +0 and at +0x10 its 25 uniforms, 10 bytes each, of which the
+// last, "vfuniforms", is a batch's block with the rows a piece at +9.
+// BBHOST_MENU_LAYERS=0: as large as the stage, as the game draws them.
+const bool g_menu_layers = [] {
+    const char* e = std::getenv("BBHOST_MENU_LAYERS");
+    return !(e && e[0] == '0');
+}();
+std::atomic<std::uint64_t> g_menu_layer_draws{0}, g_menu_layer_done[3] = {}, g_menu_layer_movies{0};
+std::atomic<std::uint64_t> g_menu_cover_flip{0};
+// A layer that shows a texture the game draws into: a movie's frame (the
+// movie player's render target, shown by movie.gfx as large as the stage). It
+// is a picture, and keeps its shape, with the black layer under it around it.
+// The walls' textures are read from menu/*.tpf.
+bool menu_layer_is_movie(const ScaleformDraw& d) {
+    const std::uint64_t ps_pair = rd64(d.hal + 0x2b828 + 0x1168);
+    const std::uint32_t e = ps_pair ? rd32(ps_pair + 0x2a + 0x22) & 0xffff : 0xffff;  // the layout's first texture
+    const std::vector<std::uint32_t>& table = d.stage[1].table;
+    const std::uint32_t at = e & 0x3fff;
+    const std::uint32_t* w = e == 0xffff ? nullptr
+                             : (e & 0x8000) ? (at + 2 <= 16 ? d.in.ps_user + at : nullptr)
+                                            : (at + 2 <= table.size() ? table.data() + at : nullptr);
+    const std::uint64_t base = w ? (static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xff) << 32)) << 8 : 0;
+    constexpr std::uint8_t kRenderTarget = 0x20;  // (D3D11_BIND_RENDER_TARGET)
+    GxResourceInfo info;
+    return base && gx_resource_at(base, 1, &info) && (info.bind & kRenderTarget);
+}
+// A layer of one colour that hides what is under it: the black one under the
+// title, a load, a movie. Its colour is its vertices' first stream, times and
+// plus the shader's colour rows.
+bool menu_layer_is_opaque(const ScaleformDraw& d, std::uint32_t type, const float* rows) {
+    constexpr std::uint32_t kSolid = 0x400;
+    if (!(type & kSolid) || d.blend_mode || d.ds_mode != 1) return false;
+    const std::uint32_t e = rd32(rd64(d.hal + 0x2b828 + 0x1158) + 0x2a + 0xaa) & 0xffff;
+    const std::vector<std::uint32_t>& table = d.stage[0].table;
+    if (e == 0xffff || (e & 0x8000) || e + 4 > table.size()) return false;
+    const std::uint32_t* v = table.data() + e;
+    const std::uint64_t base = static_cast<std::uint64_t>(v[0]) | (static_cast<std::uint64_t>(v[1] & 0xfff) << 32);
+    std::uint16_t first = 0;
+    std::uint32_t colour = 0;
+    if (d.obj.indexed && !safe_read(d.obj.index_va, &first, 2)) return false;
+    if (!safe_read(base + static_cast<std::uint64_t>(first) * ((v[1] >> 16) & 0x3fff), &colour, 4)) return false;
+    const float a = static_cast<float>(colour >> 24) / 255.0f;
+    return ((type & menu_layers::kColour) ? a * rows[7] + rows[3] : a) > 0.998f;
+}
+void cover_menu_layers(ScaleformDraw& d) {
+    if (!g_menu_layers) return;
+    const int w = d.rect[2] - d.rect[0], h = d.rect[3] - d.rect[1];
+    menu_layers::Screen screen = menu_layers::screen(w, h);
+    if (!screen.other) return;
+    std::vector<std::uint32_t>& block = d.stage[0].uniforms;
+    if (block.empty() || rd32(d.hal + 0x1c8) != 1) return;  // (a filter's own target is not the screen)
+    unsigned out_w = 0, out_h = 0;
+    live_resolution_current(&out_w, &out_h);
+    if (out_w && (w != static_cast<int>(out_w) || h != static_cast<int>(out_h))) return;
+    const std::uint64_t desc = rd64(d.hal + 0x2b828 + 0x1160), uniforms = desc ? rd64(desc + 0x10) : 0;
+    if (!uniforms) return;
+    const std::uint32_t type = rd32(desc);
+    const menu_layers::Layout layout = menu_layers::layout(type, rd8(uniforms + 24 * 10 + 9));
+    if (layout.row < 0) return;
+    static_assert(sizeof(float) == sizeof(std::uint32_t));
+    float rows[4 * 256];
+    const std::size_t n = std::min(block.size(), std::size(rows));
+    std::memcpy(rows, block.data(), n * 4);
+    const menu_layers::Done done = menu_layers::stretch(rows, static_cast<int>(n / 4), layout, screen);
+    if (!done.any()) return;
+    if (done.layers && menu_layer_is_movie(d)) {
+        g_menu_layer_movies.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (done.layers && !layout.stride && menu_layer_is_opaque(d, type, rows)) g_menu_cover_flip.store(hle_video_flip_count() + 1, std::memory_order_relaxed);
+    std::memcpy(block.data(), rows, n * 4);
+    g_menu_layer_draws.fetch_add(1, std::memory_order_relaxed);
+    g_menu_layer_done[0].fetch_add(static_cast<std::uint64_t>(done.layers), std::memory_order_relaxed);
+    g_menu_layer_done[1].fetch_add(static_cast<std::uint64_t>(done.bands), std::memory_order_relaxed);
+    g_menu_layer_done[2].fetch_add(static_cast<std::uint64_t>(done.pictures), std::memory_order_relaxed);
+}
+
 // f: rdi HAL, esi count, (instanced: ecx instances), r8 index offset.
 std::uint64_t native_scaleform_draw(Kind kind, const std::uint64_t* f) {
     g_sf_calls[kind - kScaleformDraw].fetch_add(1, std::memory_order_relaxed);
@@ -5509,6 +5592,7 @@ std::uint64_t native_scaleform_draw(Kind kind, const std::uint64_t* f) {
         g_sf_refused[why].fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
+    cover_menu_layers(d);
     sf_census::note(d);
     if (d.stage[0].direct || d.stage[1].direct) {
         if (g_sf_direct_layouts.fetch_add(1, std::memory_order_relaxed) < 2) {
@@ -7278,10 +7362,19 @@ void report_clears_and_copies() {
     host_log("gx-clear: %s", host_gpu_clear_view_report().c_str());
 }
 
+std::uint64_t hle_menu_cover_flip() { return g_menu_cover_flip.load(std::memory_order_relaxed); }
+
 void hle_gx_scaleform_report() {
     if (g_sf_uniforms_placed.load()) {
         host_log("gx-scaleform: %llu uniform blocks taken at the call and read from there (BBHOST_SF_UNIFORMS)",
                  static_cast<unsigned long long>(g_sf_uniforms_placed.load()));
+    }
+    if (g_menu_layer_draws.load()) {
+        host_log("menus: full-screen layers brought to the screen's edges in %llu draws (%llu layers, %llu bands, %llu tiles of a picture; %llu of a "
+                 "movie left in its shape; BBHOST_MENU_LAYERS=0: as large as the 16:9 stage)",
+                 static_cast<unsigned long long>(g_menu_layer_draws.load()), static_cast<unsigned long long>(g_menu_layer_done[0].load()),
+                 static_cast<unsigned long long>(g_menu_layer_done[1].load()), static_cast<unsigned long long>(g_menu_layer_done[2].load()),
+                 static_cast<unsigned long long>(g_menu_layer_movies.load()));
     }
     if (g_view_check) {
         using ull = unsigned long long;
