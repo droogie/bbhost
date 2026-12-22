@@ -1755,8 +1755,8 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             // (0 clear, 1 ZPASS, 2 primitive count) | CONTINUE[31]. Gnm's
             // setZPassPredicationEnable/Disable; the draws between are GX
             // tokens, not packets carrying the predicate bit, so the span
-            // between a set and its clear is what is predicated
-            // (host/occlusion.cpp). BBHOST_PREDICATION=0 ignores it.
+            // between a set and its clear is what would be predicated. The game
+            // sets none: host/occlusion.cpp counts one and draws its draws.
             if (n < 2) break;
             static std::atomic<int> logs{0};
             if (logs.fetch_add(1) < 4) {

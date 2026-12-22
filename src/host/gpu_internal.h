@@ -2723,7 +2723,6 @@ VkShaderModule occlusion_count_stage(std::uint32_t sink[2]);
 void occlusion_submit_locked();  // before the submission's label writes
 // The command processor's labels are written by the host once their submission has run (label_landing.h).
 bool labels_landed_by_host();
-void occlusion_record_cond(VkCommandBuffer cmd, const DrawCall& call, bool begin);
 std::string occlusion_report(bool totals);
 // BBHOST_GLITCH_WATCH=<pipeline prefix>[,...]: the guest ranges those
 // pipelines' draws bind are hashed when recorded and again once the GPU has
@@ -3688,10 +3687,6 @@ struct DrawCall {
     // Counted by fragments (occlusion.cpp): the draw with this pipeline - its
     // own with the counting stage - bound, then query_restore bound again.
     VkPipeline query_pipeline = VK_NULL_HANDLE, query_restore = VK_NULL_HANDLE;
-    // SET_PREDICATION resolved on the GPU (occlusion.cpp): the draw goes ahead
-    // only if this word is nonzero (VK_EXT_conditional_rendering).
-    VkBuffer cond_buffer = VK_NULL_HANDLE;
-    VkDeviceSize cond_offset = 0;
 };
 constexpr std::uint32_t kMaxVertexBindings = 16;
 void record_library_state(VkCommandBuffer cmd, const DrawLibraryState& s, bool has_depth_bounds);

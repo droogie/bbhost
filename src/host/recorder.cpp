@@ -2853,12 +2853,11 @@ void DrawCmds::draw(const DrawCall& call) {
 
 // Native+'s HDR draw of a composite (host/nativeplus.h): the draw again with `second` bound - the
 // same layout, so the bound sets stay - then `restore`, the pipeline the draw bound, again. No
-// query or condition: those are the game draw's.
+// query: that is the game draw's.
 void record_second_draw(VkCommandBuffer cmd, VkPipeline second, VkPipeline restore, const DrawCall& call) {
     DrawCall c = call;
     c.query_pool = VK_NULL_HANDLE;
     c.query_pipeline = VK_NULL_HANDLE;
-    c.cond_buffer = VK_NULL_HANDLE;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, second);
     record_draw_call(cmd, c);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, restore);
@@ -2996,14 +2995,12 @@ void record_draw_call(VkCommandBuffer cmd, const DrawCall& c) {
     if (g_render_min) return;
     if (c.query_pipeline) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c.query_pipeline);
     if (c.query_pool) vkCmdBeginQuery(cmd, c.query_pool, c.query, c.query_flags);
-    if (c.cond_buffer) occlusion_record_cond(cmd, c, true);
     switch (c.kind) {
     case DrawCall::kIndexedIndirect: vkCmdDrawIndexedIndirect(cmd, c.buffer, c.offset, 1, 20); break;
     case DrawCall::kIndirect: vkCmdDrawIndirect(cmd, c.buffer, c.offset, 1, 16); break;
     case DrawCall::kIndexed: vkCmdDrawIndexed(cmd, c.count, c.instances, 0, c.vertex_offset, 0); break;
     case DrawCall::kDirect: vkCmdDraw(cmd, c.count, c.instances, static_cast<std::uint32_t>(c.vertex_offset), 0); break;
     }
-    if (c.cond_buffer) occlusion_record_cond(cmd, c, false);
     if (c.query_pool) vkCmdEndQuery(cmd, c.query_pool, c.query);
     if (c.query_pipeline) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c.query_restore);
 }
