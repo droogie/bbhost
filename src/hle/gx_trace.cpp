@@ -35,6 +35,7 @@
 #include "host/mw_native.h"
 #include "host/vertex_recorded.h"
 #include "engine/gx_resources.h"
+#include "engine/hud_layout.h"
 #include "engine/live_resolution.h"
 #include "engine/gx_state.h"
 #include "log.h"
@@ -5555,6 +5556,7 @@ void cover_menu_layers(ScaleformDraw& d) {
     const int w = d.rect[2] - d.rect[0], h = d.rect[3] - d.rect[1];
     menu_layers::Screen screen = menu_layers::screen(w, h);
     if (!screen.other) return;
+    screen.side = hud_layout_side_margin() * (2.0f / menu_layers::kStageW);
     std::vector<std::uint32_t>& block = d.stage[0].uniforms;
     if (block.empty() || rd32(d.hal + 0x1c8) != 1) return;  // (a filter's own target is not the screen)
     unsigned out_w = 0, out_h = 0;

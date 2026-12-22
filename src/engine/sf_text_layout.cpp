@@ -7,6 +7,7 @@
 #include "core/thunk.h"
 #include "engine/addr.h"
 #include "engine/graphics_patch.h"
+#include "engine/hud_layout.h"
 #include "hle/hle.h"
 #include "hle/modules.h"
 #include "hle/sync.h"
@@ -522,8 +523,12 @@ GUEST_ABI std::int64_t hud_update_hook(std::uint64_t, std::uint64_t* saved) {
     const auto* xmm = reinterpret_cast<const std::uint8_t*>(saved) - 136;
     for (int k = 0; k < 8; ++k) std::memcpy(&r.xmm[k], xmm + 16 * k, 8);
     std::uint64_t us = 0;
-    const LockRun how = run_locked(reinterpret_cast<void**>(static_cast<std::uintptr_t>(w + kWrapperMutex)), kLockWaitUs,
-                                   &us, [&] { hle_call_guest_regs(&r); });
+    void** const lock = reinterpret_cast<void**>(static_cast<std::uintptr_t>(w + kWrapperMutex));
+    const LockRun how = run_locked(lock, kLockWaitUs, &us, [&] {
+        hle_call_guest_regs(&r);
+        // The setting HUD layout moves the HUD's clips here, under the lock.
+        if (gsync::mutex_owner(lock) == gsync::current_thread()) hud_layout_updated(saved[5]);
+    });
     if (us) {
         g_lock_waits.fetch_add(1, std::memory_order_relaxed);
         g_lock_wait_us.fetch_add(us, std::memory_order_relaxed);

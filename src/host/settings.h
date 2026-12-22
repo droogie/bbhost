@@ -120,6 +120,9 @@ struct HostSettings {
     // The game's text, 0.5 to 1.0: MenuFont_01's scale in the game's font
     // map (engine/graphics_patch.cpp, map_font_hook).
     float text_scale = 1.0f;
+    // HUD layout: Anchored - the in-game HUD's pieces at the edges of a screen
+    // that is not 16:9 (engine/hud_layout.h). Followed live.
+    bool hud_anchored = false;
     bool dynamic_shadows = true;  // the dynamic lights' shadows (graphics_patch.cpp, +0x296e)
     // Shadow resolution (engine/patch_manifest.cpp's shadow-resolution, read once as
     // the game starts): 0 Lowest, 1 Low, 2 Default (the game's sizes), 3 High,

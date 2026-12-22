@@ -802,6 +802,12 @@ path at all:
   as the title's, the loading screen's and the character creator's do
   (`host/stage_bars.h`). The log says when that changes (`present: flip N: the
   whole picture`, or `neither a scene nor a menu reaches the edges`).
+  The in-game HUD is one such stage, `menu/fe.gfx`. The setting HUD layout at
+  Anchored moves its clips by the room beside the stage
+  (`engine/hud_layout.h`): x and y set through the movie's own object interface,
+  under its lock, when a HUD is made or the setting or the size changes, and
+  not a frame's work otherwise. The area name's gradient, which moves with the
+  name, is brought back over the stage and stretched as before.
 - Depth snapshots, the on-screen overlay and FSR 1 upscaling are bbhost's
   own. The depth snapshot's compute pass goes into the recorder's stream
   (`BBHOST_STREAM_DEPTH_COPY=0` records it in place, draining the recorder).

@@ -47,6 +47,10 @@ struct Screen {
     float rx = 1.0f, ry = 1.0f;
     float sx = 1.0f, sy = 1.0f;
     bool other = false;  // not 16:9
+    // How far to the right HUD layout's Anchored has the area name
+    // (engine/hud_layout.h), over half the stage's width: its gradient, a
+    // band, is as wide as the stage and has moved with it.
+    float side = 0.0f;
 };
 inline Screen screen(int w, int h) {
     Screen s;
@@ -110,6 +114,11 @@ inline Done stretch(float* rows, int count, const Layout& l, const Screen& s) {
         b.x1 = (b.x[3] + ex) * s.rx;
         b.y0 = (b.y[3] - ey) * s.ry;
         b.y1 = (b.y[3] + ey) * s.ry;
+        if (s.side > 0 && b.shape && std::fabs(b.x0 - s.side + 1.0f) <= near_x && std::fabs(b.x1 - s.side - 1.0f) <= near_x) {
+            b.x[3] -= s.side / s.rx;  // back over the stage
+            b.x0 -= s.side;
+            b.x1 -= s.side;
+        }
         if (!l.stride) break;
     }
     const auto wide = [&](const Box& b) { return b.x0 <= -1.0f + near_x && b.x1 >= 1.0f - near_x; };
@@ -156,6 +165,7 @@ inline Done stretch(float* rows, int count, const Layout& l, const Screen& s) {
         const bool bottom = b.y0 <= -1.0f + near_y, top = b.y1 >= 1.0f - near_y;
         if (s.sy > 1.0f && (bottom || top)) {
             // The edge on the stage's goes to the screen's, the other stays.
+            // (One that is there already, moved by HUD layout, all but stays.)
             const float stay = (bottom ? b.y1 : b.y0) / s.ry, edge = (bottom ? b.y0 : b.y1) / s.ry, screen = s.sy / s.ry;
             const float to = bottom ? std::min(edge, -screen) : std::max(edge, screen);
             const float by = (to - stay) / (edge - stay);

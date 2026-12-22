@@ -171,6 +171,7 @@ add_executable(bbhost
   src/engine/fmod_probe.cpp
   src/engine/fmod_ring.cpp
   src/engine/sf_text_layout.cpp
+  src/engine/hud_layout.cpp
   src/engine/menu_memory.cpp
   src/engine/frame_rate.cpp
   src/engine/frame_tick.cpp
@@ -1434,6 +1435,10 @@ if(UNIX)
   add_executable(stage_bars_test tests/stage_bars_test.cpp)
   target_include_directories(stage_bars_test PRIVATE src)
   add_test(NAME stage_bars_test COMMAND stage_bars_test)
+  # The HUD's pieces at the edges of a screen that is not 16:9 (engine/hud_layout.h).
+  add_executable(hud_layout_test tests/hud_layout_test.cpp)
+  target_include_directories(hud_layout_test PRIVATE src)
+  add_test(NAME hud_layout_test COMMAND hud_layout_test)
   # Scaleform's font-handle set removed by the handle's own pointer (engine/font_handle_set.h)
   # against models of the game's add, lookup and removal: the stock game's tables the same, two
   # handles of one name (a live Text scale change) without the use-after-free.

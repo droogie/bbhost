@@ -23,16 +23,22 @@
 
 #include <string>
 
-// System > PC Settings' slots (engine/option_menu.cpp's g_toggles and its
-// Texture Quality and Frame Rate lists): the movie's PCSetting section has
-// this many rows, the Defaults label below them (build_option_movie). On
-// Windows one more than the donor's six, as PC Graphics has, for Stay
-// Borderless, which has no row elsewhere.
+// System > PC Settings' slots (engine/option_menu.cpp's g_toggles, HUD Layout
+// and its Texture Quality and Frame Rate lists): the movie's PCSetting section
+// has this many rows, the Defaults label below them (build_option_movie). One
+// more than the donor's six, as PC Graphics has, and on Windows another for
+// Stay Borderless, which has no row elsewhere: eight rows and the label are a
+// line more than fit at the donor's pitch, so they are drawn closer together
+// (fit_rows).
 #if defined(_WIN32)
-constexpr int kPcSettingSlots = 7;
+constexpr int kPcSettingSlots = 8;
 #else
-constexpr int kPcSettingSlots = 6;
+constexpr int kPcSettingSlots = 7;
 #endif
+constexpr int kRowsThatFit = 7;  // with the Defaults label under them
+
+// System > PC Camera's: three sliders, Camera Chase and Camera Auto-Rotate.
+constexpr int kPcCameraSlots = 5;
 
 // System > PC Upscaling's slots (engine/option_menu.cpp's pc_upscale_handler):
 // the movie's PCUpscale section has this many rows, one for each row the
