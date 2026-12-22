@@ -39,4 +39,6 @@ cmake -S "$SRC" -B "$B" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$SRC/cmake/mingw-toolch
 grep -E "^-- bbhost" "$B.configure.log" || true
 cmake --build "$B" --target package-win 2>&1 | tee "$B.build.log" | grep -E "error|FAILED|package:|plugins" || true
 [ "${PIPESTATUS[0]}" = 0 ] || { echo "build failed (log: $B.build.log)"; exit 1; }
+# How much of the profile the build could not use: functions changed since it was recorded are built without it.
+if [ "${CI_PGO:-0}" = 1 ]; then python3 -I tools/pgo_fit.py "$B.build.log" pgo/bbhost.proftext || true; fi
 ls -la build/win/

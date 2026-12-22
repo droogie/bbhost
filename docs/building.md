@@ -85,6 +85,11 @@ Kyo's Central Yharnam save (640x360 and 1080p) as the profile, where the
 command processor is the limit on a Radeon 8060S: 148 and 136 fps against 134
 and 124 for the same build without it, alternating (+10%). A profile outlives
 small changes: a function it no longer matches is built as without one.
+`tools/pgo_fit.py <build log> pgo/bbhost.proftext` says how much of what the
+profile counted that is, and in which functions: one new branch in the
+renderer's draw function is 9% of it. `tools/ci_build.sh` and
+`tools/ci_windows.sh` print it after a build with a profile, with a warning
+from 3% on: then record it again.
 
 The release's builds are built with the repository's profiles:
 `pgo/bbhost.proftext` for Windows (`CI_PGO=1 tools/ci_windows.sh`, the release

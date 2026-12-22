@@ -130,6 +130,8 @@ cmake -S "$SRC" -B "$W/build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE
 grep -E "^-- bbhost" "$W/bbhost-configure.log" || true
 cmake --build "$W/build" -j"$JOBS" 2>&1 | tee "$W/bbhost-build.log" | grep -E "error|warning: unused|FAILED" | head -40 || true
 [ "${PIPESTATUS[0]}" = 0 ] || { echo "build failed (log: $W/bbhost-build.log)"; exit 1; }
+# How much of the profile the build could not use: functions changed since it was recorded are built without it.
+if [ "${CI_PGO:-0}" = 1 ]; then python3 -I tools/pgo_fit.py "$W/bbhost-build.log" pgo/bbhost-linux.proftext || true; fi
 # BBHOST_HLSL_DXC: tests/gcn_hlsl_test.cpp compiles every lift with that DXC
 # and fails when it does not load.
 (cd "$W/build" && BBHOST_HLSL_DXC="$P/dxc/libdxcompiler.so" ctest --output-on-failure)
