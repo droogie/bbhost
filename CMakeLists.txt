@@ -121,7 +121,6 @@ add_executable(bbhost
   src/core/sha256.cpp
   src/core/sfo.cpp
   src/core/image_file.cpp
-  src/host/tess_lds.cpp
   src/host/gs_emit_gate.cpp
   src/engine/guest.cpp
   src/engine/patch_manifest.cpp
@@ -1124,9 +1123,6 @@ if(UNIX)
   target_link_libraries(sf_text_layout_test PRIVATE pthread)
   add_test(NAME sf_text_layout_test COMMAND sf_text_layout_test)
   set_tests_properties(sf_text_layout_test PROPERTIES TIMEOUT 60)  # a lock left held hangs its threads
-  add_executable(tess_lds_test tests/tess_lds_test.cpp src/host/tess_lds.cpp)
-  target_include_directories(tess_lds_test PRIVATE src)
-  add_test(NAME tess_lds_test COMMAND tess_lds_test)
   add_executable(debug_font_test tests/debug_font_test.cpp)
   target_include_directories(debug_font_test PRIVATE plugins/debug_menu)
   target_compile_definitions(debug_font_test PRIVATE BB_FONT14_PATH="${CMAKE_SOURCE_DIR}/plugins/debug_menu/font14.bin")
