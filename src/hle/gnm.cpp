@@ -125,7 +125,7 @@ gx_frames::Numbers g_frames;
 thread_local char t_frame_self = 0;
 template <class T>
 T gx_field(std::uintptr_t va) { return *reinterpret_cast<const volatile T*>(va); }
-// GX's device, through the pointer in the game's image, wherever that is loaded (under wine never where it asks to be).
+// GX's device, through the pointer in the game's image, wherever that is loaded (on Windows never where it asks to be).
 std::uintptr_t gx_device() {
     return static_cast<std::uintptr_t>(gx_field<std::uint64_t>(static_cast<std::uintptr_t>(decomp_leaf_guest(gx_frames::kDevice))));
 }
