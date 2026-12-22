@@ -206,7 +206,7 @@ thread_local std::uint64_t t_draw = 0;
 
 
 struct Counts {
-    std::uint64_t dumps = 0, fake = 0, lost = 0, queries = 0, by_fragments = 0, unmeasured = 0, unmeasured_intervals = 0, resolves = 0, mid_resolves = 0;
+    std::uint64_t dumps = 0, fake = 0, lost = 0, queries = 0, by_fragments = 0, unmeasured = 0, unmeasured_intervals = 0, resolves = 0;
     std::uint32_t gpu[kGpuCounters] = {};
 };
 Counts g_counts;
@@ -296,8 +296,8 @@ bool make_pipeline_locked() {
 
 // The items recorded since the last resolve, walked on the GPU now: the
 // render pass ends, the queries' results are copied out, the shader runs.
-// At a submission's end, and mid-recording for a predicate.
-void resolve_locked(bool mid) {
+// At a submission's end.
+void resolve_locked() {
     SlotOcc& so = g_occ[g.slot];
     if (!so.ready || so.items_done == so.nitems) return;
     transfer_flush_locked();
@@ -333,8 +333,7 @@ void resolve_locked(bool mid) {
     rec().push_constants(g_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     rec().dispatch(1, 1, 1);
     // The counts in memory before anything after them - the host's landing,
-    // the label fills, the game's own reads, conditional rendering's predicate
-    // reads.
+    // the label fills, the game's own reads.
     VkMemoryBarrier ab{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     ab.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     ab.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
@@ -344,7 +343,6 @@ void resolve_locked(bool mid) {
     so.queries_done = so.queries;
     so.frag_done = so.frag_queries;
     ++g_counts.resolves;
-    if (mid) ++g_counts.mid_resolves;
 }
 
 }  // namespace
@@ -473,10 +471,8 @@ void occlusion_run_issued(std::uint64_t n) {
     }
 }
 
-bool occlusion_draw_entry() {
-    if (!g_on) return true;
-    t_draw = g_issued.fetch_add(1, std::memory_order_relaxed) + 1;
-    return true;
+void occlusion_draw_entry() {
+    if (g_on) t_draw = g_issued.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 bool occlusion_draw_counted() {
@@ -528,7 +524,7 @@ void occlusion_draw_locked(DrawCall& call, VkPipeline count, VkPipeline restore)
 
 void occlusion_submit_locked() {
     if (!g_on) return;
-    resolve_locked(false);
+    resolve_locked();
     SlotOcc& so = g_occ[g.slot];
     // Its counts go into the game's blocks once it has run, ahead of its labels (handed over after this).
     if (!so.lands.empty()) label_landing::add_applied(g.flushes, so.lands.data(), so.lands.size(), g_landed == kHostCompares ? &compare_dump : &land_dump);
@@ -554,11 +550,11 @@ std::string occlusion_report(bool totals) {
     const unsigned long long visible = dg(kGpuPairsVisible), occluded = dg(kGpuPairsOccluded);
     char buf[1400];
     int n = std::snprintf(buf, sizeof(buf),
-                  "occlusion%s: %llu dumps (%llu fake: not imported; %llu lost), %llu queries (%llu counted by fragments), %llu unmeasured draws (%llu intervals read visible), %llu resolves "
-                  "(%llu mid-recording); on the GPU %llu dumps written, %llu of them read visible for a query not available (%llu queries), pairs %llu "
+                  "occlusion%s: %llu dumps (%llu fake: not imported; %llu lost), %llu queries (%llu counted by fragments), %llu unmeasured draws (%llu intervals read visible), %llu resolves; "
+                  "on the GPU %llu dumps written, %llu of them read visible for a query not available (%llu queries), pairs %llu "
                   "visible / %llu occluded (%.1f%% occluded); SET_PREDICATIONs %llu (drawn: the game sets none)",
                   totals ? " totals" : "", d(&Counts::dumps), d(&Counts::fake), d(&Counts::lost), d(&Counts::queries), d(&Counts::by_fragments),
-                  d(&Counts::unmeasured), d(&Counts::unmeasured_intervals), d(&Counts::resolves), d(&Counts::mid_resolves), dg(kGpuWritten), dg(kGpuNotReady),
+                  d(&Counts::unmeasured), d(&Counts::unmeasured_intervals), d(&Counts::resolves), dg(kGpuWritten), dg(kGpuNotReady),
                   dg(kGpuUnavailable), visible, occluded, visible + occluded ? 100.0 * static_cast<double>(occluded) / static_cast<double>(visible + occluded) : 0.0,
                   static_cast<unsigned long long>(g_pred_sets.load(std::memory_order_relaxed)));
     if (totals && n > 0 && n < static_cast<int>(sizeof(buf)) && g_landed != kGpuWrites) {

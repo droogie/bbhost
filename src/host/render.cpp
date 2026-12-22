@@ -17585,7 +17585,7 @@ std::uint64_t g_ce_point_copies = 0, g_ce_point_drawn = 0;  // B1: left undrawn;
 // B1's point copies drawn as asked, by the first condition that did not hold (the 5-second report).
 enum PointRefusal : int { kPrInput, kPrTargets, kPrDepth, kPrImages, kPrSource, kPrView, kPrSampler, kPrProof, kPrCoords, kPrQuery, kPrDeferral, kPrRefusals };
 const char* const kPrNames[kPrRefusals] = {"vertex input or indexed", "targets", "depth or stencil written", "images", "source", "view",
-                                           "sampler", "proof", "texture coordinates", "a query or predicate", "the copy refused"};
+                                           "sampler", "proof", "texture coordinates", "a query", "the copy refused"};
 std::uint64_t g_ce_point_refused[kPrRefusals] = {}, g_ce_point_proof[full_write::kFails] = {};
 thread_local bool t_elide_drawn = false;  // the draw's call was recorded
 std::uint64_t g_ce_decided = 0, g_ce_proven_swaps = 0, g_ce_proven_drops = 0, g_ce_proven_made = 0, g_ce_again = 0, g_ce_canaries = 0,
@@ -17869,7 +17869,7 @@ void copy_elide_undo_locked() {
 // round trip); viewed at level 0 of one level, layer 0, the target's format, identity swizzle; a nearest sampler; the
 // draw proven to write all of the target (host/full_write.h, as phase 2 A); w = 1 at every vertex and the texture
 // coordinates the pixel position over the size there (so at every pixel centre: its own texel's centre); the positions
-// and coordinates the bytes the GPU reads; no query or predicate on the draw. compare: drawn as well, its target compared
+// and coordinates the bytes the GPU reads; no query on the draw. compare: drawn as well, its target compared
 // with its source after the draw, then left pending (copy_elide_canary_after_draw).
 bool copy_elide_defer_locked(RtImage& src, RtImage& dst, std::uint32_t width, std::uint32_t height);  // below
 bool copy_elide_point_copy_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages) {
@@ -17967,7 +17967,7 @@ bool copy_elide_point_copy_locked(const DrawState& s, const GpuDraw& d, const Gf
                       coords[1][0], coords[1][1], coords[2][0], coords[2][1], coords[3][0], coords[3][1], in.vp_x, in.vp_y, in.vp_w, in.vp_h);
         return refuse(kPrCoords, b);
     }
-    if (!occlusion_draw_plain()) return refuse(kPrQuery, "an occlusion query or a predicate");
+    if (!occlusion_draw_plain()) return refuse(kPrQuery, "an occlusion query");
     if (g_copy_elide == 2) {
         if (t_elide_point_n < 2) t_elide_point[t_elide_point_n++] = {src->base, dst.base};
         if (g_elide_mutant == 4) t_elide_mutant_draw = 2;
@@ -26209,9 +26209,7 @@ bool host_gpu_draw(const GpuDraw& d) {
     // The windows given since the last draw are this one's (host_gpu_draw_window).
     t_draw_windows.swap(t_given_windows);
     t_given_windows.clear();
-    // Under a SET_PREDICATION whose block already reads occluded: not drawn,
-    // as the PS4's command processor would skip it (occlusion.cpp).
-    if (!occlusion_draw_entry()) return true;
+    occlusion_draw_entry();  // counted as issued (occlusion.cpp)
     // Whether this is a tessellated draw at all: its GX inputs say so.
     {
         const GpuDrawInputs* gi = tess_gx(d);
@@ -33391,7 +33389,7 @@ const char* const kRunStopName[kRunStops] = {"params",  "targets", "tables", "pr
                                              "refresh", "store",   "ring",   "sets",     "order",     "indices", "mirrors", "rare"};
 enum RunRefusal : int { kRefuseState, kRefuseTargets, kRefuseRoom, kRefuseOcclusion, kRefuseOrder, kRefuseConfig, kRefusals };
 const char* const kRunRefusalName[kRefusals] = {"its state (recorder, capture, diagnostics)", "the first draw's targets not shared",
-                                                "no room for its params", "an occlusion query or predication", "work owed in order",
+                                                "no room for its params", "an occlusion query", "work owed in order",
                                                 "a configuration the parts were not checked against"};
 
 // A forked run's draw `i` as the walk's take of its token would give it: its
@@ -33810,8 +33808,8 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
 // the command processor splices it (host_gpu_splice) where the draw falls in
 // the run it has open - the run's first draw drawn in order, its targets
 // looked up and its pass begun - and nothing the draw would meet in order
-// says otherwise: the same target names, pass and generations, no hazard on
-// what it samples, no owed clear, no refresh, no predicate or query, its
+// says otherwise: the same target names, pass and generations, no owed clear
+// on what it samples, no refresh, no query, its
 // cached sets still the cache's, its homes without a copy pending. Its params
 // go into slots of the recording it lands in, its packet into the stream (a
 // kListDraw op), and what it shares with other draws is added as a run's join
@@ -33860,7 +33858,7 @@ enum SpliceWhy : int {
     kSwSet,           // a cached set it binds is no longer the cache's
     kSwHome,          // a home it binds has a copy pending, or one it reads by address changed (gxvk_homes.h splice_holds)
     kSwArena,         // its constant-buffer copies' segment was taken again
-    kSwOcclusion,     // a predicate or a query would take it here
+    kSwOcclusion,     // a query would take it here
     kSwOther,         // windows given, a run commit or a diagnostic at the walk
     kSwCompare,       // segments-compare: drawn in order by design
     kSwSegment,       // stage 4b.2: a segment's builder holds it (its segment not spliced here)
@@ -34648,7 +34646,7 @@ bool host_gpu_splice(std::uint64_t id) {
     // Spliced: its params into this recording's slots, its packet into the stream. Taken from a segment's builder
     // (stage 4b.2), which may want it too.
     if (std::uint64_t want = cw_now; !c.word.compare_exchange_strong(want, lc_word(id, kLcTaken), std::memory_order_acq_rel)) return fall(kSwSegment);
-    if (!occlusion_draw_entry()) return fall(kSwOcclusion);  // (issued: plain, so no predicate skips it)
+    occlusion_draw_entry();  // (counted as issued)
     begin_recording_locked();
     // Vertex data as recorded: its dynamic buffers' bytes as the stream has them here, into the room its commit took.
     if (n.nfills) list_fills_make_locked(n.fill, n.nfills);
@@ -35256,7 +35254,7 @@ enum SegFall : int {
     kSfSet,          // a cached set it binds is no longer the cache's
     kSfHome,         // a home it binds has a copy pending, or one it reads by address changed (gxvk_homes.h splice_holds)
     kSfArena,        // its copies' or params' segment taken again
-    kSfOcclusion,    // a predicate or a query would take its draws here
+    kSfOcclusion,    // a query would take its draws here
     kSfOther,        // windows given, a run commit, a diagnostic, the configuration
     kSfCompare,      // segments-compare: drawn in order by design
     kSfOff,          // BBHOST_GXVK_SEGMENTS_SPLICE=0

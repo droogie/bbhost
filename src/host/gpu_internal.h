@@ -2689,22 +2689,22 @@ void glitch_draw_locked(DrawCall& call);                      // a query for dra
 void glitch_slot_done_locked(Gpu::Slot& sl);                  // its fence has signalled
 std::string glitch_report();
 
-// ---- occlusion queries and predication (occlusion.cpp) ----
-// The PS4's depth-block sample counters behind ZPASS_DONE dumps, from Vulkan
-// occlusion queries, written into guest memory on the GPU's timeline; and
-// SET_PREDICATION, on the CPU when the result is known, else by conditional
-// rendering. BBHOST_OCCLUSION=0: the old fake (every query reads visible).
+// ---- occlusion queries (occlusion.cpp) ----
+// The depth blocks' sample counters behind ZPASS_DONE dumps, from Vulkan
+// occlusion queries, written into guest memory on the GPU's timeline; a
+// SET_PREDICATION is counted and its draws drawn (the game sets none).
+// BBHOST_OCCLUSION=0: the old fake (every query reads visible).
 bool occlusion_on();
 void occlusion_device_features(VkPhysicalDeviceFeatures& enable, std::vector<const char*>& exts, void** chain);  // before vkCreateDevice
 void occlusion_device_ready_locked();     // after the slots are made
 void occlusion_begin_recording_locked();  // a recording's first commands
-bool occlusion_draw_entry();              // host_gpu_draw's start: false when SET_PREDICATION culls the draw
+void occlusion_draw_entry();              // host_gpu_draw's start: the draw counted as issued
 // BBHOST_RUN_COMMIT (render.cpp run_commit): whether a run's parts may commit
-// draws - no query interval open, no predication that skips draws - and the
-// draws they committed, counted as issued at the join (occlusion_draw_entry's).
+// draws - no query interval open that takes queries - and the draws they
+// committed, counted as issued at the join (occlusion_draw_entry's).
 bool occlusion_run_ok();
-// A draw no query would count and no GPU predicate decides: one left undrawn changes no count - an interval it would
-// have left unmeasured stays unmeasured (copy elision's exact point copies).
+// A draw no query would count: one left undrawn changes no count - an interval it would have left unmeasured stays
+// unmeasured (copy elision's exact point copies).
 bool occlusion_draw_plain();
 void occlusion_run_issued(std::uint64_t n);
 // `count`: the draw's pipeline with the counting stage (render.cpp, count_pipeline_locked) when the draw may be counted
