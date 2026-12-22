@@ -36505,9 +36505,14 @@ void stage_manifest_load(const std::string& path) {
     if (data.size() < 12 || r.u32() != manifest_file::kMagic || r.u32() != manifest_file::kVersion) return;
     const std::uint32_t n = r.u32();
     std::vector<std::shared_ptr<const ManifestStage>> stages;
+    std::size_t skipped = 0;
     for (std::uint32_t k = 0; k < n && k < kManifestMax; ++k) {
         auto m = std::make_shared<ManifestStage>();
-        if (!manifest_file::read(r, *m)) break;
+        if (!manifest_file::read(r, *m)) {
+            if (!r.ok) break;  // the file ends early or is not one this build reads
+            ++skipped;         // a record read whole that no build replays now (a grid domain's): the next one
+            continue;
+        }
         stages.push_back(std::move(m));
     }
     Precompiler& w = precompiler();
@@ -36527,7 +36532,8 @@ void stage_manifest_load(const std::string& path) {
     }
     g_manifest.loaded.store(stages.size());
     w.cv.notify_all();
-    host_log("render: stage manifest: %zu stages from earlier runs queued for their compile", stages.size());
+    host_log("render: stage manifest: %zu stages from earlier runs queued for their compile%s", stages.size(),
+             skipped ? (" (" + std::to_string(skipped) + " records of a form no build replays left out)").c_str() : "");
 }
 
 // The whole manifest, when stages were recorded since the last write.
