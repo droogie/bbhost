@@ -2191,9 +2191,6 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     if (lists_census) {
                         if (const GxDrawObjects* o = hle_gx_trace_objects()) gxvk_lists::cp_draw_begin(*in, *o);
                     }
-                    // Stage 4b.1a's compare (BBHOST_GXVK_LISTS=2): the draw's lookups against the pool's.
-                    const bool look = gxvk_lists::compare() && !list_resolve::commit_draws() && gxvk_lists::look_due();
-                    if (look) gxvk_lists::cp_look_begin(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
                     const bool flags_needed = host_gpu_segment_flags_needed();
                     if (flags_needed) host_gpu_segment_follows(segment_follows_next(b + n));
                     const bool compare = gxvk_lists::splice_compare() || host_gpu_splice_compares();
@@ -2201,7 +2198,6 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     native_draw(in, "native");
                     if (flags_needed) host_gpu_segment_follows(false);
                     if (compare) host_gpu_splice_compare(token_id);
-                    if (look) gxvk_lists::cp_look_end();
                     if (lists_census) gxvk_lists::cp_draw_end();
                     // The run commit resting (list_resolve::run_resting, its duty): no fork - the run's draws are
                     // drawn in order as the walk reaches them. Only a new run waits on it: one forked before the

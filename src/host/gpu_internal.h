@@ -2853,11 +2853,6 @@ void textures_census_report();
 // registry saw made names it (its resource's generation known), and whether target_image's slot memo answered.
 void textures_census_target(int depth, bool gx_view, bool memo_hit);
 VkSampler sampler_for(const std::uint32_t* ssharp, bool compare);
-// Stage 4b.1a's reader paths (host/cache_rw.h, under its shared lock; a pool
-// thread's): what the view entry for `id` (texture_view_flags' `flags`) and the
-// sampler cache hold, without a refresh, a count or anything made; null when
-// not made yet.
-VkImageView texture_view_find(std::uint32_t id, std::uint8_t flags);
 // Stage 4b.1b's splice (render.cpp host_gpu_splice, under g.mu): whether view
 // `id` (its flags) still binds `view` and a bind of it here would refresh
 // nothing - the entry unchanged, its surface skipped or refreshed in this
@@ -2879,6 +2874,8 @@ extern std::atomic<std::uint64_t> g_splice_view_again[2];  // resolved again: th
 // id not made yet, a sampler not made yet.
 extern std::atomic<std::uint64_t> g_list_image_stops[3];
 extern std::atomic<std::uint64_t> g_list_view_stop_why[3];  // (BBHOST_GXVK_LISTS_TIMES: the views by id not found, by why)
+// The sampler cache's reader path (host/cache_rw.h, under its shared lock: a pool thread's list-mode draw): the
+// sampler made for these words, without anything made; null when not made yet.
 VkSampler sampler_find(const std::uint32_t* ssharp, bool compare);
 // `base` with `bias` added to its LOD bias (the upscaler's mip bias for the
 // 3D's materials), made once and kept; `base` itself for a bias of 0 or a
@@ -2900,10 +2897,6 @@ VkSampler sampler_linear(VkSampler base);
 // a nearest or unmipmapped sampler, one already that sharp or one not made
 // here. Null in a run part's draw that stopped for it to be made in order.
 VkSampler sampler_anisotropic(VkSampler base, int level);
-// render.cpp: a stored GX-native draw's lookups (programs, fetch shader,
-// translations, stage plans, views, samplers) through the reader paths, under
-// cache_rw::Read, into `out` (stage 4b.1a's pool).
-void lists_look_draw(const GpuDrawInputs& in, const GxDrawObjects& o, gxvk_lists::LookSink& out);
 // Stage 4b.1b's pool (host/gxvk_lists.h splice): GX-native draw token `id`'s
 // draw committed ahead of the command processor, in its list mode, into the
 // record the command processor's splice reads (render.cpp host_gpu_splice).

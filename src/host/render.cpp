@@ -3269,9 +3269,7 @@ CachedProgram* program_for(std::uint32_t id, std::uint64_t va) {
             return const_cast<CachedProgram*>(found);
         }();
     }
-    CachedProgram* const cp = program_for_impl(id, va);
-    gxvk_lists::cp_note(gxvk_lists::kLookProgram, va, cp ? cp->hash : 0);
-    return cp;
+    return program_for_impl(id, va);
 }
 CachedProgram* program_for_impl(std::uint32_t id, std::uint64_t va) {
     if (!id || !g_program_ids) return program_at(va);
@@ -3302,9 +3300,7 @@ FetchById* fetch_for(std::uint32_t id, std::uint64_t va, const FetchProgram*& ou
         if (!out) run_part_stop(kRunStopProgram);
         return nullptr;
     }
-    FetchById* const e = fetch_for_impl(id, va, out);
-    gxvk_lists::cp_note(gxvk_lists::kLookFetch, va, out ? out->hash : 0);  // stage 4b.1a's compare
-    return e;
+    return fetch_for_impl(id, va, out);
 }
 FetchById* fetch_for_impl(std::uint32_t id, std::uint64_t va, const FetchProgram*& out) {
     if (!id || !g_program_ids) {
@@ -3976,9 +3972,7 @@ const gcn::TranslateResult& paths_for(std::uint64_t hash, const std::vector<std:
         static const gcn::TranslateResult none;
         return none;
     }
-    const gcn::TranslateResult& paths = paths_for_impl(hash, words, stage, rsrc1, rsrc2);
-    gxvk_lists::cp_note(gxvk_lists::kLookPaths, hash, reinterpret_cast<std::uintptr_t>(&paths));  // stage 4b.1a's compare
-    return paths;
+    return paths_for_impl(hash, words, stage, rsrc1, rsrc2);
 }
 
 // Stage 4b.1a's reader path (under cache_rw's shared lock): a program's paths
@@ -15137,9 +15131,7 @@ const GxStagePlan& stage_plan(const gcn::TranslateResult& meta, const GxStageRec
         for (const gcn::BufferBinding& b : meta.buffers) own.buffers.push_back(plan_binding(b.path, st, b.indexed || b.ranged ? 4 : 2));
         return own;
     }
-    const GxStagePlan& plan = stage_plan_impl(meta, st);
-    gxvk_lists::cp_note(gxvk_lists::kLookPlan, stage_plan_key(meta, st), reinterpret_cast<std::uintptr_t>(&plan));  // stage 4b.1a's compare
-    return plan;
+    return stage_plan_impl(meta, st);
 }
 const GxStagePlan& stage_plan_impl(const gcn::TranslateResult& meta, const GxStageRecords& st) {
     const auto fits = [&](const GxStagePlan* p) {
@@ -18672,68 +18664,6 @@ void prefetch_stage_images(const gcn::TranslateResult& meta, const std::uint32_t
             ok = resolve_binding(b.path, stage_user, gx, 4, w);
         }
         out.samplers[k] = ok ? sampler_for(w, b.compare) : VK_NULL_HANDLE;
-    }
-}
-
-// Stage 4b.1a's pool (host/gxvk_lists.h): a stored GX-native draw's lookups
-// as the command processor's draw will make them, through the reader paths -
-// its programs, fetch shader, translations, the key stages' plans, and the
-// views and samplers its records bind through them - with the keys the
-// command processor's answers are noted by. The caller holds cache_rw::Read.
-// A tessellated draw, or one that binds a geometry shader, takes other paths
-// on the command processor and is left out; so are bindings that fall back
-// to user data (the register file at the token, which the pool has not got).
-void lists_look_draw(const GpuDrawInputs& in, const GxDrawObjects& o, gxvk_lists::LookSink& out) {
-    using namespace gxvk_lists;
-    if (in.tess || in.gs) return;
-    const std::uint64_t vs_va = (static_cast<std::uint64_t>(in.vs_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(in.vs_pgm[0]) << 8);
-    const std::uint64_t ps_va = (static_cast<std::uint64_t>(in.ps_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(in.ps_pgm[0]) << 8);
-    const CachedProgram* vs = program_find(vs_va);
-    out.add(kLookProgram, vs_va, vs ? vs->hash : 0);
-    const CachedProgram* ps = ps_va ? program_find(ps_va) : nullptr;
-    if (ps_va) out.add(kLookProgram, ps_va, ps ? ps->hash : 0);
-    if (o.geometry && o.fetch_va) {
-        const FetchProgram* f = fetch_find(o.fetch_va);
-        out.add(kLookFetch, o.fetch_va, f ? f->hash : 0);
-    }
-    const CachedProgram* const programs[2] = {vs, ps};
-    const GxDrawRecords* rec = o.records;
-    for (int k = 0; k < 2; ++k) {
-        if (!programs[k]) continue;
-        const gcn::TranslateResult* paths = paths_find(programs[k]->hash);
-        out.add(kLookPaths, programs[k]->hash, reinterpret_cast<std::uintptr_t>(paths));
-        if (!paths || !rec || !g_binding_plans) continue;
-        const GxStageRecords& st = rec->stage[k];
-        const GxStagePlan* plan = stage_plan_find(*paths, st);
-        out.add(kLookPlan, stage_plan_key(*paths, st), reinterpret_cast<std::uintptr_t>(plan));
-        if (!plan) continue;
-        if (g_view_by_id) {
-            for (std::size_t i = 0; i < paths->images.size() && i < plan->images.size(); ++i) {
-                const GxBindingPlan& bp = plan->images[i];
-                if (bp.source != GxBindingPlan::kTex || !((st.obj_tex_set >> bp.slot) & 1)) continue;
-                const gcn::ImageBinding& b = paths->images[i];
-                const std::uint32_t id = st.obj_tex_id[bp.slot];
-                if (!id) continue;
-                const std::uint8_t flags = texture_view_flags(b.storage, b.da, b.r128);
-                out.add(kLookView, id | static_cast<std::uint64_t>(flags) << 32, reinterpret_cast<std::uint64_t>(texture_view_find(id, flags)));
-            }
-        }
-        for (std::size_t i = 0; i < paths->samplers.size() && i < plan->samplers.size(); ++i) {
-            const GxBindingPlan& bp = plan->samplers[i];
-            const std::uint8_t* r = nullptr;
-            if (bp.source == GxBindingPlan::kSmp && ((st.obj_smp_set >> bp.slot) & 1)) {
-                r = st.obj_smp + static_cast<std::size_t>(bp.slot) * 32;
-            } else if (bp.source == GxBindingPlan::kSmpCache && (((st.obj_smp_set | st.obj_smp_default) >> bp.slot) & 1)) {
-                r = st.obj_smp + static_cast<std::size_t>(bp.slot) * 32;
-            }
-            if (!r) continue;
-            std::uint32_t w[4] = {};
-            copy_record_dwords(w, r, 4);
-            const bool compare = paths->samplers[i].compare;
-            std::uint64_t key = fnv1a(w, 16);
-            key = fnv1a(&compare, 1, key);
-            out.add(kLookSampler, key, reinterpret_cast<std::uint64_t>(sampler_find(w, compare)));
-        }
     }
 }
 

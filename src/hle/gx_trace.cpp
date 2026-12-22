@@ -2722,7 +2722,7 @@ bool native_draw_call(GxRec& r) {
         slot.draw.packed = std::move(packed);
         slot.state.store(2, std::memory_order_release);
         g_native_slot_pending.add();
-        if (gxvk_lists::pool()) gxvk_lists::draw_stored(id, r.ctx, token_va, feed);  // stage 4b.1a's pool looks ahead at it
+        if (gxvk_lists::pool()) gxvk_lists::draw_stored(id, r.ctx, token_va, feed);  // the pool commits it ahead
         prefetch_next_slot();
     } else {
         g_native_overflow.fetch_add(1, std::memory_order_relaxed);
@@ -7700,12 +7700,12 @@ bool hle_gx_native_copy(std::uint64_t id, GpuDrawInputs& in, GxDrawObjects& obje
     return true;
 }
 
-// Stage 4b.1a's pool (host/gxvk_lists_pool.cpp): token `id`'s slot held for
-// reading (2 -> 3) while it is ready and still that token's - its inputs, its
-// objects (`objects`, records set: unpacked into the calling thread's own set
-// when packed, as the command processor's take does) - until
-// hle_gx_native_unpin. Null when it is not stored, taken or another token's.
-const GpuDrawInputs* hle_gx_native_pin(std::uint64_t id, GxDrawObjects* objects) {
+// Token `id`'s slot held for reading (2 -> 3) while it is ready and still that
+// token's - its inputs, its objects (`objects`, records set: unpacked into the
+// calling thread's own set when packed, as the command processor's take does)
+// - until hle_gx_native_unpin. Null when it is not stored, taken or another
+// token's.
+static const GpuDrawInputs* native_pin(std::uint64_t id, GxDrawObjects* objects) {
     NativeSlot& slot = native_slot(id);
     int expect = 2;
     if (!slot.state.compare_exchange_strong(expect, 3, std::memory_order_acquire, std::memory_order_relaxed)) return nullptr;
@@ -7726,12 +7726,12 @@ const GpuDrawInputs* hle_gx_native_pin(std::uint64_t id, GxDrawObjects* objects)
 }
 
 // Stage 4b.1b's pool (render.cpp lists_commit): token `id`'s slot held for
-// reading as hle_gx_native_pin holds it, its inputs copied into `in` with the
+// reading as native_pin holds it, its inputs copied into `in` with the
 // user data a token draw has at the take (hle_gx_native_copy's), its objects
 // into `objects` (records set as the take sets them). Null when it is not
 // stored, taken or another token's. Given back with hle_gx_native_unpin(id).
 const GpuDrawInputs* hle_gx_native_pin_copy(std::uint64_t id, GpuDrawInputs& in, GxDrawObjects& objects, bool* own_records) {
-    const GpuDrawInputs* stored = hle_gx_native_pin(id, &objects);
+    const GpuDrawInputs* stored = native_pin(id, &objects);
     if (!stored) return nullptr;
     // The records unpacked into this thread's own set: nothing of the slot is read after the copy.
     if (own_records) *own_records = !objects.records || (g_packed_records == 1) || (g_packed_records == 2 && native_slot(id).draw.packed);

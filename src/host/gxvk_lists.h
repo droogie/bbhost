@@ -35,20 +35,14 @@ namespace gxvk_lists {
 extern const bool g_census;
 inline bool census() { return g_census; }
 
-// Stage 4b.1a (BBHOST_GXVK_LISTS=1 or 2): a pool of
-// host threads (bb-list*) looks ahead of the command processor at each
-// GX-native draw a GX thread has stored - its programs, fetch shader,
-// translations, stage plans, views and samplers - through the caches' reader
-// paths (host/cache_rw.h), committing nothing. =2 also has the command
-// processor compare its own answers at each draw with the pool's: equal, the
-// pool's "not made yet" (made since), changed since (a write between), or
-// different (a reader's wrong answer: must stay 0). The pool's threads:
+// The pool: host threads (bb-list*) that take each GX-native draw a GX thread
+// has stored ahead of the command processor, through the caches' reader paths
+// (host/cache_rw.h) - splice and segments, below. Its threads:
 // BBHOST_GXVK_LIST_THREADS, else pool_threads_for the hardware threads the
 // process may run on (host_cpu_threads: its affinity) - 2 on 16 or more, 1 on
 // 8-15, none below (the pool off). Read before any of the game's code runs.
-// 0 off, 1 the pool's lookups, 2 and the compare, 3 splice, 4 splice-compare,
-// 5 segments, 6 segments-compare. Settled once the device is chosen (settle):
-// 0 until then.
+// 0 off, 3 splice, 4 splice-compare, 5 segments, 6 segments-compare. Settled
+// once the device is chosen (settle): 0 until then.
 extern std::atomic<int> g_pool_mode;
 inline int pool_mode() { return g_pool_mode.load(std::memory_order_relaxed); }
 int pool_threads();             // 0 when the pool is off (or may not run: no switch, fewer than 8 hardware threads)
@@ -59,7 +53,6 @@ int pool_threads();             // 0 when the pool is off (or may not run: no sw
 // `start /affinity` or a job object gets what a machine of that size gets.
 constexpr int pool_threads_for(unsigned threads) { return threads >= 16 ? 2 : threads >= 8 ? 1 : 0; }
 inline bool pool() { return pool_mode() != 0; }
-inline bool compare() { return pool_mode() == 2; }
 
 // Stage 4b.1b (BBHOST_GXVK_LISTS=splice): the pool commits each stored
 // GX-native draw ahead of the command processor - through draw_impl in its
@@ -216,49 +209,6 @@ void keep_off_pool_cpus();
 // pool never saw (hle_gx_native_fed) and asks the pool nothing about it.
 void draw_stored(std::uint64_t id, std::uint64_t ctx, std::uint64_t token_va, bool feed);
 
-// The pool's answers, and the command processor's in compare mode: a lookup's
-// kind, its key (the cache's own key, folded to 56 bits) and what it answered
-// (0: not found / not made yet).
-enum LookKind : std::uint8_t { kLookProgram, kLookFetch, kLookPaths, kLookPlan, kLookView, kLookSampler, kLookKinds };
-struct LookEntry {
-    std::uint64_t key;  // kind << 56 | the key's low 56 bits
-    std::uint64_t answer;
-};
-inline std::uint64_t look_key(LookKind kind, std::uint64_t key) {
-    return static_cast<std::uint64_t>(kind) << 56 | (key & 0x00ffffffffffffffull);
-}
-constexpr int kLookMost = 56;
-struct LookSink {
-    std::uint32_t n = 0;
-    std::uint32_t lost = 0;  // entries past kLookMost
-    LookEntry e[kLookMost];
-    void add(LookKind kind, std::uint64_t key, std::uint64_t answer) {
-        if (n < kLookMost) {
-            e[n++] = {look_key(kind, key), answer};
-        } else {
-            ++lost;
-        }
-    }
-};
-
-// The command processor (bb-cp0), compare mode: around a GX-native draw
-// token's draw (gnm_exec.cpp), and each lookup's answer inside it. With
-// BBHOST_GXVK_LISTS_SAMPLE=N only every N-th draw is compared (1, every draw,
-// by default), so a timing run can keep the compare on at a small cost.
-extern const unsigned g_look_every;
-inline bool look_due() {
-    static thread_local unsigned n = 0;
-    if (++n < g_look_every) return false;
-    n = 0;
-    return true;
-}
-void cp_look_begin(std::uint64_t id);
-void cp_look_end();
-extern thread_local constinit bool t_cp_look;
-void cp_note_slow(LookKind kind, std::uint64_t key, std::uint64_t answer);
-inline void cp_note(LookKind kind, std::uint64_t key, std::uint64_t answer) {
-    if (pool_mode() == 2 && t_cp_look) cp_note_slow(kind, key, answer);
-}
 // The pool's lines (report): every 1,000 flips with tooling from its first
 // thread, and at the exit - its threads stopped and joined first.
 void pool_report(bool at_exit);

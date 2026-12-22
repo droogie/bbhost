@@ -28,10 +28,10 @@ extern void (*g_leaf_hook)(int);
 
 namespace gxvk_lists {
 
-// BBHOST_GXVK_LISTS's pool modes: 1 and 2 (stage 4b.1a's lookups, and their
-// compare), splice (3) and splice-compare (4) (stage 4b.1b's commits),
-// segments (5) and segments-compare (6) (stage 4b.2's); -1 unset (the homes
-// decide: settle); 0 for anything else (off, or the census).
+// BBHOST_GXVK_LISTS's pool modes: splice (3) and splice-compare (4) (stage
+// 4b.1b's commits), segments (5) and segments-compare (6) (stage 4b.2's); -1
+// unset (the homes decide: settle); 0 for anything else (off, or the census).
+// (1 and 2 were stage 4b.1a's lookups, which committed nothing: off now.)
 int pool_mode_from_env() {
     const char* e = std::getenv("BBHOST_GXVK_LISTS");
     if (!e || !*e) return -1;
@@ -39,11 +39,11 @@ int pool_mode_from_env() {
     if (std::strcmp(e, "splice-compare") == 0) return 4;
     if (std::strcmp(e, "segments") == 0) return 5;
     if (std::strcmp(e, "segments-compare") == 0) return 6;
-    return (e[0] == '1' || e[0] == '2') && !e[1] ? e[0] - '0' : 0;
+    return 0;
 }
 
-// Stage 4b.1a's pool (host/gxvk_lists.h): its threads, 0 when it is off or
-// cannot run (with the switch unset: whether it may, once settled).
+// The pool (host/gxvk_lists.h): its threads, 0 when it is off or cannot run
+// (with the switch unset: whether it may, once settled).
 int pool_threads() {
     static const int n = [] {
         if (!pool_mode_from_env()) return 0;

@@ -262,13 +262,7 @@ const GpuDrawInputs* hle_gx_native_peek(std::uint64_t id, const struct GxDrawObj
 // thread's next unpack), its user data as a token draw has it - without taking
 // it. False when the slot is not stored or not this token's.
 bool hle_gx_native_copy(std::uint64_t id, GpuDrawInputs& in, struct GxDrawObjects& objects);
-// Stage 4b.1a's pool (host/gxvk_lists.h): a draw token's slot held for reading
-// on a pool thread while it is stored and not taken - its inputs, and its
-// objects copied into `objects` with their records (unpacked into the calling
-// thread's own set when packed) - until hle_gx_native_unpin(id); the command
-// processor's take waits for it. Null (nothing held) otherwise.
-const GpuDrawInputs* hle_gx_native_pin(std::uint64_t id, struct GxDrawObjects* objects);
-void hle_gx_native_unpin(std::uint64_t id);
+void hle_gx_native_unpin(std::uint64_t id);  // a slot hle_gx_native_pin_copy held, given back
 // Stage 4b.2: token `id`'s slot given back without a take - the draw of a
 // spliced segment's member, drawn already. False when the slot was not that
 // token's, stored (the caller takes it the usual way then).
@@ -278,9 +272,13 @@ bool hle_gx_native_skip(std::uint64_t id);
 // draw's token), for stage 4b.2's pool, which reads a list's packets between
 // its draws' tokens.
 int hle_gnm_list_split_of(std::uint32_t op, const std::uint32_t* body, std::size_t n);
-// Stage 4b.1b's pool: as hle_gx_native_pin, the inputs copied into `in` with a
-// token draw's user data at the take (gx_trace.cpp); null also when those come
-// from the register file. Given back with hle_gx_native_unpin(id).
+// Stage 4b.1b's pool (host/gxvk_lists.h): a draw token's slot held for reading
+// on a pool thread while it is stored and not taken - the command processor's
+// take waits for it - its inputs copied into `in` with a token draw's user data
+// at the take (gx_trace.cpp), its objects into `objects` with their records
+// (unpacked into the calling thread's own set when packed). Null (nothing held)
+// otherwise, and also when those come from the register file. Given back with
+// hle_gx_native_unpin(id).
 // `own_records`: set when the records are the calling thread's own copy (packed records unpacked) - then nothing of
 // the slot is read after this, and the caller may give it back at once.
 const GpuDrawInputs* hle_gx_native_pin_copy(std::uint64_t id, GpuDrawInputs& in, struct GxDrawObjects& objects, bool* own_records = nullptr);

@@ -4558,7 +4558,7 @@ struct alignas(64) IdViewEntry {
 static_assert(sizeof(IdViewEntry) == 64, "an entry is one line");
 IdViewEntry g_id_views[id_views::kPlaces];
 id_views::TargetPlaces<id_views::kPlaces> g_id_view_targets;  // those of render targets (exchange_target_memos_locked)
-// Stage 4b.1a's readers' copy of each entry's key and view (texture_view_find), written with the entry under
+// The pool's readers' copy of each entry's key and view (its draws' views), written with the entry under
 // cache_rw's lock and nowhere else: the command processor writes an entry's own line at every refresh (refreshed,
 // fast, static_epoch, recheck_ms, key_dim), and a reader on that line took it from the command processor's cache
 // each time.
@@ -4788,8 +4788,6 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
         dims_ok = e.dims_ok;
         dim = e.dim;
         arrayed = e.arrayed;
-        gxvk_lists::cp_note(gxvk_lists::kLookView, id | static_cast<std::uint64_t>(flags) << 32,
-                            reinterpret_cast<std::uint64_t>(e.view));  // stage 4b.1a's compare
         return e.view;
     }
     if (run_part_stop(kRunStopImages)) return VK_NULL_HANDLE;  // made in order (BBHOST_RUN_COMMIT)
@@ -4845,8 +4843,6 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
         }
         if (slot) *slot = e.slot;
         if (base) *base = e.base;
-        gxvk_lists::cp_note(gxvk_lists::kLookView, id | static_cast<std::uint64_t>(flags) << 32,
-                            reinterpret_cast<std::uint64_t>(view));  // stage 4b.1a's compare
     }
     return view;
 }
@@ -4904,16 +4900,6 @@ bool texture_view_splice_again(std::uint32_t id, std::uint8_t flags, VkImageView
     const VkImageView now = texture_view_by_id(id, w, (flags & 1) != 0, dims_ok, dim, arrayed, (flags & 2) != 0, (flags & 4) != 0, nullptr, nullptr);
     g_splice_view_again[now == view ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
     return now == view;
-}
-
-// Stage 4b.1a's reader path (host/cache_rw.h, under its shared lock): the view
-// the entry for `id` holds while it stands - no refresh asked, nothing counted
-// or made; null when it is not made yet (the command processor makes it, and
-// refreshes its surface, in order).
-VkImageView texture_view_find(std::uint32_t id, std::uint8_t flags) {
-    const IdViewPub* const e = id_view_pub(id);
-    if (!e || e->epoch != static_cast<std::uint32_t>(g_view_epoch) || e->flags != flags) return VK_NULL_HANDLE;
-    return e->view;
 }
 
 bool texture_key_dims_by_id(std::uint32_t id, std::uint8_t flags, bool depth, std::uint32_t& dim, bool& arrayed) {
@@ -5137,19 +5123,11 @@ VkSampler sampler_for(const std::uint32_t* s, bool compare) {
     };
     static Memo memo[64];  // under g.mu
     Memo& m = memo[(s[0] ^ (s[1] * 31u) ^ (s[2] * 17u) ^ (s[3] * 7u) ^ (compare ? 1u : 0u)) & 63];
-    if (m.sampler && m.compare == compare && std::memcmp(m.w, s, 16) == 0) {
-        if (gxvk_lists::compare() && gxvk_lists::t_cp_look) {  // stage 4b.1a's compare: the answer by its key
-            std::uint64_t key = fnv1a(s, 16);
-            key = fnv1a(&compare, 1, key);
-            gxvk_lists::cp_note(gxvk_lists::kLookSampler, key, reinterpret_cast<std::uint64_t>(m.sampler));
-        }
-        return m.sampler;
-    }
+    if (m.sampler && m.compare == compare && std::memcmp(m.w, s, 16) == 0) return m.sampler;
     std::uint64_t key = fnv1a(s, 16);
     key = fnv1a(&compare, 1, key);
     auto it = g_samplers.find(key);
     if (it != g_samplers.end()) {
-        gxvk_lists::cp_note(gxvk_lists::kLookSampler, key, reinterpret_cast<std::uint64_t>(it->second));  // stage 4b.1a's compare
         if (run_part()) return it->second;  // a run part's draw writes no memo (BBHOST_RUN_COMMIT)
         std::memcpy(m.w, s, 16);
         m.compare = compare;
@@ -5223,7 +5201,6 @@ VkSampler sampler_for(const std::uint32_t* s, bool compare) {
         g_samplers[key] = out;
     }
     if (out) g_sampler_records[out] = sci;
-    gxvk_lists::cp_note(gxvk_lists::kLookSampler, key, reinterpret_cast<std::uint64_t>(out));  // stage 4b.1a's compare
     return out;
 }
 
@@ -5353,8 +5330,8 @@ VkSampler sampler_filtered(VkSampler base) {
 VkSampler sampler_nearest(VkSampler base) { return sampler_filtered<false>(base); }
 VkSampler sampler_linear(VkSampler base) { return sampler_filtered<true>(base); }
 
-// Stage 4b.1a's reader path (under cache_rw's shared lock): the sampler made
-// for these words, null when it is not made yet.
+// The reader path (under cache_rw's shared lock: a pool thread's list-mode
+// draw): the sampler made for these words, null when it is not made yet.
 VkSampler sampler_find(const std::uint32_t* s, bool compare) {
     std::uint64_t key = fnv1a(s, 16);
     key = fnv1a(&compare, 1, key);

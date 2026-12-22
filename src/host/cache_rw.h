@@ -43,7 +43,7 @@ void unlock_slow();
 void lock_shared_slow();
 void unlock_shared_slow();
 
-// The caches, as the writes name them (gxvk_lists::LookKind's order).
+// The caches, as the writes name them.
 enum Cache : int { kPrograms, kFetch, kPaths, kPlans, kViews, kSamplers, kCaches,
                    // Stage 4b.1b's list mode reads these too: the render targets (g_rts), the
                    // pipelines (g_gfx), the descriptor set cache.
