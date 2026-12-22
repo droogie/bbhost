@@ -583,7 +583,9 @@ typedef struct BbDrawEdit {
                                                BbDraw carried, or draw_state_make's */
     uint32_t variant;  /* 1-65535: the plugin's shader variant for this draw - its overrides named
                           "<shader>#<variant>" (shader_override, shader_folder) take the place of the shader's
-                          own source in this draw alone; 0: none. GX's draws only, this version */
+                          own source in this draw alone; 0: none. GX's draws only, this version. More than
+                          eight variants of one shader in a frame work, but cost frame time: the host keeps
+                          eight a shader at hand */
     uint32_t n_swaps;  /* swap[]'s: other textures for some of its slots (GX's draws only, this version). A
                           slot with no view bound, a view no longer its id's, or one of another kind of texture
                           (a cube for a 2D texture, an array for one that is not) keeps its own. The view must be

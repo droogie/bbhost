@@ -339,6 +339,12 @@ void count_restyled(Source s) {
 void count_state(Source s) {
     if (Reader* r = reader()) bump(r->state[s]);
 }
+std::atomic<std::uint64_t> g_pool_edited[5];  // committed by the pool: any edit, then by kEdited* bit
+void pool_committed(std::uint8_t edited) {
+    g_pool_edited[0].fetch_add(1, std::memory_order_relaxed);
+    for (int b = 0; b < 4; ++b)
+        if (edited >> b & 1) g_pool_edited[1 + b].fetch_add(1, std::memory_order_relaxed);
+}
 void count_variant(Source s) {
     if (Reader* r = reader()) bump(r->variant[s]);
 }
@@ -436,6 +442,15 @@ std::string report() {
                          static_cast<unsigned long long>(refused[kRefusedSwapGone]), static_cast<unsigned long long>(refused[kRefusedSwapType]),
                          static_cast<unsigned long long>(g_unread.load(std::memory_order_relaxed)));
     std::string out = buf;
+    std::snprintf(buf, sizeof buf,
+                  "\nplugin draws: edited draws the pool committed ahead of the command processor %llu (restyled %llu, other state %llu, "
+                  "a shader variant %llu, textures swapped %llu)",
+                  static_cast<unsigned long long>(g_pool_edited[0].load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_pool_edited[1].load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_pool_edited[2].load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_pool_edited[3].load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_pool_edited[4].load(std::memory_order_relaxed)));
+    out += buf;
     std::snprintf(buf, sizeof buf,
                   "plugin draws: the render queue's GX contexts met %u (a table of %u; chunks without a slot %llu); GX's shader objects "
                   "met %llu, named %llu, past the table %llu",

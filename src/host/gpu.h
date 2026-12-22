@@ -177,6 +177,9 @@ struct GxDrawObjects {
     // overrides with that owner's "#<variant>" sources (render.cpp
     // program_variant_salt). 0: none.
     std::uint32_t variant = 0;
+    // What a plugin's on_draw changed in it (host/draw_hooks.h kEdited*), for
+    // the census of what the pool committed; 0: as the game drew it.
+    std::uint8_t edited = 0;
     // The vertex-stage program's object (the domain shader's in a
     // tessellated draw), the pixel shader's and the input layout's, as
     // engine/gx_resources.h ids (0: not known); the renderer finds programs

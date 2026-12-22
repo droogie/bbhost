@@ -112,6 +112,10 @@ void count_dropped(Source s);
 void count_restyled(Source s);
 void count_state(Source s);
 void count_variant(Source s);
+// GxDrawObjects::edited's bits: what a hook changed in a draw the token carries.
+enum : std::uint8_t { kEditedStyle = 1, kEditedState = 2, kEditedVariant = 4, kEditedSwap = 8 };
+// An edited draw the pool committed ahead of the command processor (render.cpp lists_commit).
+void pool_committed(std::uint8_t edited);
 void count_swapped(Source s);
 void count_refused(const Note* plugin, Refused why);
 

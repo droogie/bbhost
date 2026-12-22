@@ -2515,6 +2515,7 @@ void apply_draw_edits(const draw_hooks::Edits& e, draw_hooks::Source src, GxDraw
     if (e.variant) {
         if (src == draw_hooks::kGx) {
             o.variant = e.variant;
+            o.edited |= draw_hooks::kEditedVariant;
             if (count) draw_hooks::count_variant(src);
         } else if (count) {
             draw_hooks::count_refused(e.variant_by, draw_hooks::kRefusedVariantDraw);
@@ -2527,10 +2528,14 @@ void apply_draw_edits(const draw_hooks::Edits& e, draw_hooks::Source src, GxDraw
     }
     std::uint32_t ids[3] = {e.blend ? e.blend : o.blend_id, e.depth_stencil ? e.depth_stencil : o.depth_stencil_id,
                             e.raster ? e.raster : o.raster_id};
-    if ((e.blend || e.depth_stencil || e.raster) && count) draw_hooks::count_state(src);
+    if (e.blend || e.depth_stencil || e.raster) {
+        o.edited |= draw_hooks::kEditedState;
+        if (count) draw_hooks::count_state(src);
+    }
     if (e.style) {
         gx_state_restyle(e.style, ids);
         o.style = static_cast<std::uint8_t>(o.style | e.style);
+        o.edited |= draw_hooks::kEditedStyle;
         if (count) draw_hooks::count_restyled(src);
     }
     o.blend_id = ids[0];
@@ -2546,7 +2551,7 @@ void apply_draw_edits(const draw_hooks::Edits& e, draw_hooks::Source src, GxDraw
 // the substitute view's T# words (+0x10) and id in place of the slot's, when
 // the slot has a view, the substitute is still the view its id names, and it
 // is the same kind of texture (the T#'s type, dword 3 bits 28-31).
-void apply_draw_swaps(const draw_hooks::Edits& e, const GxRec& r, GxDrawRecords& rec) {
+void apply_draw_swaps(const draw_hooks::Edits& e, const GxRec& r, GxDrawRecords& rec, GxDrawObjects& o) {
     const bool tess = r.st[1].shader || r.st[2].shader;
     const int set0_stage = tess && r.st[2].shader ? 2 : 0;
     const bool gs = !tess && r.st[3].shader;
@@ -2576,6 +2581,7 @@ void apply_draw_swaps(const draw_hooks::Edits& e, const GxRec& r, GxDrawRecords&
         }
         std::memcpy(s->obj_tex + w.slot * 32, words, sizeof words);
         s->obj_tex_id[w.slot] = w.id;
+        o.edited |= draw_hooks::kEditedSwap;
         draw_hooks::count_swapped(draw_hooks::kGx);
     }
 }
@@ -2670,7 +2676,7 @@ bool native_draw_call(GxRec& r) {
     if (!objects.blend_id || !objects.depth_stencil_id || !objects.raster_id) ids_from_words(r.in, kGxFromGxWords, objects);
     if (hooked) {
         apply_draw_edits(edits, draw_hooks::kGx, objects, r.in);
-        if (edits.n_swaps && records) apply_draw_swaps(edits, r, *records);
+        if (edits.n_swaps && records) apply_draw_swaps(edits, r, *records, objects);
     }
     if (gxvk_lists::census()) objects.list_seq = gxvk_lists::draw_recorded(r.ctx);
     // BBHOST_GX_PACKED_RECORDS: the records packed into a pooled set, after

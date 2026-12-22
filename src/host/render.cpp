@@ -3022,12 +3022,15 @@ struct CachedProgram {
     // overrides' generation `hlsl_gen` - made again on the command processor
     // once the generation moves (program_salt), never by stage 4's readers.
     std::uint64_t hlsl_gen = 0, hlsl_salt = 0;
-    // The same for the draws plugins gave shader variants (GxDrawObjects::variant), the last few.
+    // The same for the draws plugins gave shader variants (GxDrawObjects::variant),
+    // the last eight: a ninth in turn evicts one each draw, and each miss stops
+    // the pool's commit of the draw (drawn in order instead).
     struct VariantSalt {
         std::uint32_t variant = 0;
         std::uint64_t gen = 0, salt = 0;
     };
-    VariantSalt variants[4];
+    static constexpr unsigned kVariants = 8;
+    VariantSalt variants[kVariants];
     unsigned next_variant = 0;
 };
 std::unordered_map<std::uint64_t, CachedProgram> g_programs;
@@ -3109,7 +3112,7 @@ std::uint64_t program_salt(CachedProgram& cp, std::uint64_t gen) {
 }
 
 // A program's salt for a draw a plugin gave shader variant `variant` (plugin
-// API 31; shader_overrides.h override_variant_salt), kept for the last few
+// API 31; shader_overrides.h override_variant_salt), kept for the last eight
 // variants: the command processor's, under the programs' write lock. A run
 // part's (the pool's) only finds one - `find` - and stops when it is not there.
 const std::uint64_t* program_variant_find(const CachedProgram& cp, std::uint64_t gen, std::uint32_t variant) {
@@ -3121,7 +3124,7 @@ std::uint64_t program_variant_salt(CachedProgram& cp, std::uint64_t gen, std::ui
     if (const std::uint64_t* salt = program_variant_find(cp, gen, variant)) return *salt;
     const std::uint64_t salt = override_variant_salt(cp.name, variant);
     cache_rw::Write cw(cache_rw::kPrograms);
-    cp.variants[cp.next_variant++ % 4] = {variant, gen, salt};
+    cp.variants[cp.next_variant++ % CachedProgram::kVariants] = {variant, gen, salt};
     return salt;
 }
 
@@ -34199,6 +34202,7 @@ void lists_commit(std::uint64_t id) {
         g_tess_list_commits.fetch_add(1, std::memory_order_relaxed);
         g_tess_list_patches.fetch_add(tess_draw.count, std::memory_order_relaxed);
     }
+    if (o.edited) draw_hooks::pool_committed(o.edited);  // a plugin's edited draw, committed by the pool
     finish(-1);
 }
 }  // namespace gpu
