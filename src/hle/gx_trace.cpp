@@ -2504,6 +2504,14 @@ bool offer_gx_draw(const GxRec& r, const GxDrawRecords* rec, draw_hooks::Edits* 
 // replaced, the colour targets written through the new blend description's
 // masks. A draw with no ids keeps its state (counted).
 void apply_draw_edits(const draw_hooks::Edits& e, draw_hooks::Source src, GxDrawObjects& o, GpuDrawInputs& in, bool count = true) {
+    if (e.variant) {
+        if (src == draw_hooks::kGx) {
+            o.variant = e.variant;
+            if (count) draw_hooks::count_variant(src);
+        } else if (count) {
+            draw_hooks::count_refused(e.variant_by, draw_hooks::kRefusedVariantDraw);
+        }
+    }
     if (!e.style && !e.blend && !e.depth_stencil && !e.raster) return;
     if (!o.blend_id || !o.depth_stencil_id || !o.raster_id) {
         if (count) draw_hooks::count_refused(e.state_by, draw_hooks::kRefusedNoIds);

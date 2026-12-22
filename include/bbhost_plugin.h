@@ -571,6 +571,9 @@ typedef struct BbDrawEdit {
                         draw restyled as a plugin's own draws are (not BB_DRAW_GBUFFER) */
     uint32_t blend, depth_stencil, raster;  /* 0: the draw's own; else a description's id of that kind - one a
                                                BbDraw carried, or draw_state_make's */
+    uint32_t variant;  /* 1-65535: the plugin's shader variant for this draw - its overrides named
+                          "<shader>#<variant>" (shader_override, shader_folder) take the place of the shader's
+                          own source in this draw alone; 0: none. GX's draws only, this version */
 } BbDrawEdit;
 typedef void (*BbDrawFn)(const BbDraw* draw, BbDrawEdit* edit, void* user);
 /* Version 31: the state descriptions draw_state reads and draw_state_make
@@ -1101,7 +1104,9 @@ typedef struct BbHostApi {
      * the stage (vs, ps, hs, ds, gs or cs) - for every variant of the shader in
      * that stage whose interface the source declares;
      * "GXGuiShader_Tex.ppo@6d921b0b.ps~7de085b59d21219a" for that one variant;
-     * "<lift hash>.ps" for a shader whose name is not known. The source is
+     * "<lift hash>.ps" for a shader whose name is not known; and since version
+     * 31 any of these followed by "#<n>" (1 to 65535) for the draws the plugin's
+     * on_draw gives variant n alone ("GXGuiShader_Tex.ppo@6d921b0b.ps#1"). The source is
      * compiled by DXC for each variant met, and drawn with where it declares
      * the stage's interface (the dumped file's bindings, inputs and outputs)
      * and its SPIR-V validates; anywhere else the shader keeps its own. Only on

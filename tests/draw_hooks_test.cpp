@@ -49,7 +49,7 @@ int g_failed = 0;
     } while (0)
 
 struct Asked {
-    std::uint32_t drop = 0, style = 0, blend = 0, ds = 0, raster = 0;
+    std::uint32_t drop = 0, style = 0, blend = 0, ds = 0, raster = 0, variant = 0;
     int calls = 0;
     std::uint32_t size_seen = 0;
     bool zeroed = true;
@@ -60,7 +60,7 @@ void asking(const BbDraw* d, BbDrawEdit* e, void* user) {
     auto* a = static_cast<Asked*>(user);
     ++a->calls;
     a->size_seen = e->size;
-    a->zeroed = a->zeroed && !e->drop && !e->style && !e->blend && !e->depth_stencil && !e->raster;
+    a->zeroed = a->zeroed && !e->drop && !e->style && !e->blend && !e->depth_stencil && !e->raster && !e->variant;
     a->in_call = draw_hooks::in_call() ? draw_hooks::in_call() : "";
     (void)d;
     e->drop = a->drop;
@@ -68,6 +68,7 @@ void asking(const BbDraw* d, BbDrawEdit* e, void* user) {
     e->blend = a->blend;
     e->depth_stencil = a->ds;
     e->raster = a->raster;
+    e->variant = a->variant;
 }
 
 void throwing(const BbDraw*, BbDrawEdit*, void* user) {
@@ -77,7 +78,7 @@ void throwing(const BbDraw*, BbDrawEdit*, void* user) {
 
 int g_inner = -1;
 void reentrant(const BbDraw*, BbDrawEdit*, void* user) {
-    g_inner = draw_hooks::add("inner", &asking, user);
+    g_inner = draw_hooks::add("inner", 6, &asking, user);
 }
 
 // The removal case's hook: inside it a while, counting itself in and out.
@@ -127,15 +128,15 @@ int main() {
 
     // Not offered until said; refused and not kept when not offered.
     Asked first, second;
-    CHECK(draw_hooks::add("alpha", &asking, &first) == 1);
+    CHECK(draw_hooks::add("alpha", 1, &asking, &first) == 1);
     draw_hooks::set_offered(false, "a test's reason");
-    CHECK(draw_hooks::add("alpha", &asking, &first) == 2);
+    CHECK(draw_hooks::add("alpha", 1, &asking, &first) == 2);
     CHECK(!draw_hooks::on());
     draw_hooks::set_offered(true, nullptr);
-    CHECK(draw_hooks::add("alpha", &asking, &first) == 0);
+    CHECK(draw_hooks::add("alpha", 1, &asking, &first) == 0);
     CHECK(draw_hooks::on() && gx_tags::on());
-    CHECK(draw_hooks::add("beta", &asking, &second) == 0);
-    CHECK(draw_hooks::add(nullptr, &asking, &second) == 1);
+    CHECK(draw_hooks::add("beta", 2, &asking, &second) == 0);
+    CHECK(draw_hooks::add(nullptr, 2, &asking, &second) == 1);
 
     // The merge.
     first = Asked{};
@@ -148,6 +149,8 @@ int main() {
     second.blend = blend2;        // refused: alpha's came first
     second.raster = raster1;      // taken: none before
     second.ds = blend2;           // refused: not a depth-stencil id
+    first.variant = 7;            // taken: (alpha's owner 1 << 16) | 7
+    second.variant = 9;           // refused: alpha's came first
     {
         const BbDraw d = a_draw();
         draw_hooks::Edits e;
@@ -158,9 +161,21 @@ int main() {
         CHECK(e.drop);
         CHECK(e.style == (BB_DRAW_LINES | BB_DRAW_BLACK));
         CHECK(e.blend == blend1 && e.depth_stencil == 0 && e.raster == raster1);
+        CHECK(e.variant == (1u << 16 | 7u) && e.variant_by && std::strcmp(e.variant_by, "alpha") == 0);
     }
+    // A variant past 65535 is refused.
+    first = Asked{};
+    second = Asked{};
+    first.variant = 0x10000;
+    {
+        draw_hooks::Edits e;
+        draw_hooks::call(a_draw(), &e);
+        CHECK(e.variant == 0);
+    }
+
+
     const std::string rep = draw_hooks::report();
-    CHECK(rep.find("refused: style 1, state's kind 1, state taken 1") != std::string::npos);
+    CHECK(rep.find("refused: style 1, state's kind 1, state taken 1, no ids 0, variant taken 1, variant past 65535 1") != std::string::npos);
     if (g_failed) std::printf("report: %s\n", rep.c_str());
 
     // A plugin off is not called; on again, it is.
@@ -179,7 +194,7 @@ int main() {
 
     // A hook that throws: caught, never called again; the others go on.
     int thrown = 0;
-    CHECK(draw_hooks::add("gamma", &throwing, &thrown) == 0);
+    CHECK(draw_hooks::add("gamma", 3, &throwing, &thrown) == 0);
     for (int k = 0; k < 3; ++k) {
         draw_hooks::Edits e;
         draw_hooks::call(a_draw(), &e);
@@ -189,15 +204,15 @@ int main() {
 
     // on_draw from inside a hook: refused.
     Asked inner;
-    CHECK(draw_hooks::add("delta", &reentrant, &inner) == 0);
+    CHECK(draw_hooks::add("delta", 4, &reentrant, &inner) == 0);
     {
         draw_hooks::Edits e;
         draw_hooks::call(a_draw(), &e);
     }
     CHECK(g_inner == 1);
-    CHECK(draw_hooks::add("delta", nullptr, &inner) == 0);
-    CHECK(draw_hooks::add("alpha", nullptr, &first) == 0);
-    CHECK(draw_hooks::add("beta", nullptr, &second) == 0);
+    CHECK(draw_hooks::add("delta", 4, nullptr, &inner) == 0);
+    CHECK(draw_hooks::add("alpha", 1, nullptr, &first) == 0);
+    CHECK(draw_hooks::add("beta", 2, nullptr, &second) == 0);
     CHECK(!draw_hooks::on() && !gx_tags::on());
 
     // Removal while two threads call: once the removal returns, the hook is
@@ -213,11 +228,11 @@ int main() {
     int races = 0;
     for (int k = 0; k < 400; ++k) {
         g_removed.store(false);
-        CHECK(draw_hooks::add("epsilon", &slow, nullptr) == 0);
+        CHECK(draw_hooks::add("epsilon", 5, &slow, nullptr) == 0);
         const long before = g_calls.load();
         while (g_calls.load() < before + 4) std::this_thread::yield();
         if (g_inside.load() > 0) ++races;
-        CHECK(draw_hooks::add("epsilon", nullptr, nullptr) == 0);
+        CHECK(draw_hooks::add("epsilon", 5, nullptr, nullptr) == 0);
         if (g_inside.load() != 0) {
             std::printf("FAIL: the hook still running after its removal returned (round %d)\n", k);
             ++g_failed;

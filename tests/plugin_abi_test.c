@@ -73,7 +73,9 @@ _Static_assert(sizeof(BbDraw) == 752 && offsetof(BbDraw, category) == 20 && offs
                    offsetof(BbDraw, shader) == 48 && offsetof(BbDraw, n_views) == 88 && offsetof(BbDraw, view) == 96 &&
                    offsetof(BbDraw, target) == 608 && offsetof(BbDraw, depth) == 736,
                "BbDraw");
-_Static_assert(sizeof(BbDrawEdit) == 24 && offsetof(BbDrawEdit, style) == 8 && offsetof(BbDrawEdit, raster) == 20, "BbDrawEdit");
+_Static_assert(sizeof(BbDrawEdit) == 28 && offsetof(BbDrawEdit, style) == 8 && offsetof(BbDrawEdit, raster) == 20 &&
+                   offsetof(BbDrawEdit, variant) == 24,
+               "BbDrawEdit");
 _Static_assert(sizeof(BbBlendState) == 66 && sizeof(BbDepthStencilState) == 16 && sizeof(BbRasterState) == 20, "the state descriptions");
 _Static_assert(offsetof(BbRasterState, depth_bias) == 8 && offsetof(BbDepthStencilState, front) == 8, "the state descriptions' fields");
 _Static_assert(BB_DRAW_FROM_GX == 0 && BB_DRAW_FROM_WRAPPER == 3 && BB_STAGE_PS == 4 && BB_DRAW_VIEWS == 32, "the draws' values");

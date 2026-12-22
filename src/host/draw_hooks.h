@@ -34,6 +34,10 @@ struct Edits {
     int style = 0;  // BB_DRAW_* that apply to a game's draw (kStyles)
     std::uint32_t blend = 0, depth_stencil = 0, raster = 0;  // 0: the draw's own
     const char* state_by = nullptr;  // the plugin whose state ids were taken (for a refusal's line)
+    // A plugin's shader variant (BbDrawEdit::variant) with its plugin's override
+    // owner: (owner << 16) | variant, GxDrawObjects::variant's form; 0: none.
+    std::uint32_t variant = 0;
+    const char* variant_by = nullptr;
 };
 
 // The styles a game's draw can take (BB_DRAW_GBUFFER's host pixel shader is
@@ -50,6 +54,9 @@ enum Refused : int {
     kRefusedStateKind,    // a state id of another kind, or one no description has
     kRefusedStateTaken,   // another plugin's state id came first for that kind
     kRefusedNoIds,        // a style or state for a draw whose state has no ids
+    kRefusedVariantTaken, // another plugin's variant came first for the draw
+    kRefusedVariantRange, // a variant past 65535
+    kRefusedVariantDraw,  // a variant for a draw that is not GX's (YEBIS's, Scaleform's, the wrapper's)
     kRefusedKinds
 };
 
@@ -65,9 +72,11 @@ void settle_offered(const char* why);
 
 // on_draw (host/plugins.cpp): fn and user for `name`'s plugin, replacing what
 // fn and user had; fn null takes the plugin's hook with `user` away, after
-// any call of it still running has returned. 0 on success; 1 for a bad
-// argument, or from inside a hook; 2 when GX's draws are not offered.
-int add(const char* name, BbDrawFn fn, void* user);
+// any call of it still running has returned. `owner`: the plugin's shader
+// overrides' owner (host/shader_overrides.h), whose "#<n>" sources its
+// variants take. 0 on success; 1 for a bad argument, or from inside a hook; 2
+// when GX's draws are not offered.
+int add(const char* name, int owner, BbDrawFn fn, void* user);
 // A plugin turned on or off (a live switch; a visitor is off): its hooks
 // called or not.
 void plugin_on(const std::string& name, bool on);
@@ -84,6 +93,7 @@ void count_offered(Source s, bool tagged);
 void count_dropped(Source s);
 void count_restyled(Source s);
 void count_state(Source s);
+void count_variant(Source s);
 void count_refused(const char* plugin, Refused why);
 
 // The plugin whose on_draw this thread is inside (the crash reports name

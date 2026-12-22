@@ -1270,7 +1270,8 @@ int api_screen_shapes(const char* name, const BbScreenTri* tris, std::size_t n) 
 }
 
 // Version 31: the game's draws one by one (host/draw_hooks.h, hle/gx_trace.cpp).
-int api_on_draw(const char* name, BbDrawFn fn, void* user) { return draw_hooks::add(name, fn, user); }
+int shader_owner(const char* name);
+int api_on_draw(const char* name, BbDrawFn fn, void* user) { return draw_hooks::add(name, name ? shader_owner(name) : 0, fn, user); }
 
 int api_draw_texture_name(std::uint64_t view, std::uint32_t id, char* out, std::size_t n) {
     if (!view || !id || gx_object_id(view) != id) return 2;

@@ -23,6 +23,8 @@
 
 namespace gpu {
 
+std::string variant_key(const std::string& name, int owner);
+
 std::atomic<std::uint64_t> g_override_gen{0};
 
 namespace {
@@ -108,6 +110,9 @@ struct Registry {
     std::unordered_map<std::string, std::shared_ptr<const OverrideSource>> effective;
     std::unordered_map<std::string, std::vector<std::string>> by_stable;  // a program's stable name -> its names
     std::unordered_map<std::uint64_t, std::vector<std::string>> by_lift;  // a lift's hash -> its <hash>.<stage> names
+    // A plugin's variant sources (plugin API 31): by (owner << 16) | n, then by the
+    // program's stable name (empty: a lift hash's), the effective entries' keys.
+    std::unordered_map<std::uint32_t, std::unordered_map<std::string, std::vector<std::string>>> by_variant;
     std::unordered_map<std::string, std::set<std::uint64_t>> program_lifts;  // such hashes met for a program
     std::unordered_map<std::uint64_t, std::shared_ptr<const Set>> sets;   // by salt; never erased in a run
     std::map<std::tuple<int, std::string, std::uint64_t>, Outcome> outcomes;  // by owner, name and identity
@@ -198,6 +203,13 @@ bool rebuild_locked(Registry& r) {
     std::unordered_map<std::string, std::shared_ptr<const OverrideSource>> eff;
     if (r.on) {
         const auto offer = [&](const std::shared_ptr<const OverrideSource>& s) {
+            // A variant's source is its owner's alone: keyed with the owner, it shadows no one's.
+            std::string a, b, c;
+            std::uint32_t variant = 0;
+            if (override_parse_variant(s->name, a, b, c, &variant) && variant) {
+                if (s->owner != kOverridePlayer) eff.try_emplace(variant_key(s->name, s->owner), s);
+                return;
+            }
             const auto [it, fresh] = eff.try_emplace(s->name, s);
             if (!fresh && it->second->owner != s->owner && r.shadow_logged.emplace(s->owner, s->name).second) {
                 host_log("render: HLSL override %s not used: %s comes first", label_locked(r, *s).c_str(), label_locked(r, *it->second).c_str());
@@ -220,10 +232,13 @@ bool rebuild_locked(Registry& r) {
     r.effective = std::move(eff);
     r.by_stable.clear();
     r.by_lift.clear();
+    r.by_variant.clear();
     for (const auto& [name, s] : r.effective) {
         std::string stable, stage, hash16;
-        if (!override_parse(name, stable, stage, hash16)) continue;
-        if (stable.empty()) r.by_lift[std::strtoull(hash16.c_str(), nullptr, 16)].push_back(name);
+        std::uint32_t variant = 0;
+        if (!override_parse_variant(s->name, stable, stage, hash16, &variant)) continue;
+        if (variant) r.by_variant[static_cast<std::uint32_t>(s->owner) << 16 | variant][stable].push_back(name);
+        else if (stable.empty()) r.by_lift[std::strtoull(hash16.c_str(), nullptr, 16)].push_back(name);
         else r.by_stable[stable].push_back(name);
     }
     r.fallback.store(!r.by_lift.empty(), std::memory_order_release);
@@ -398,7 +413,30 @@ void relist(const OverrideSource& s) {
 
 }  // namespace
 
+// A variant source's key among the effective ones: its name and its owner (a
+// byte no name holds between them).
+std::string variant_key(const std::string& name, int owner) { return name + '\x1f' + std::to_string(owner); }
+
+bool override_parse_variant(const std::string& name, std::string& stable, std::string& stage, std::string& hash16,
+                            std::uint32_t* variant) {
+    *variant = 0;
+    const std::size_t hash = name.rfind('#');
+    if (hash == std::string::npos) return override_parse(name, stable, stage, hash16);
+    const std::string n = name.substr(hash + 1);
+    if (n.empty() || n.size() > 5 || n[0] == '0' || !std::all_of(n.begin(), n.end(), [](char c) { return c >= '0' && c <= '9'; }))
+        return false;
+    const unsigned long v = std::strtoul(n.c_str(), nullptr, 10);
+    if (v < 1 || v > 0xffff) return false;
+    if (!override_parse(name.substr(0, hash), stable, stage, hash16)) return false;
+    *variant = static_cast<std::uint32_t>(v);
+    return true;
+}
+
 bool override_parse(const std::string& name, std::string& stable, std::string& stage, std::string& hash16) {
+    if (const std::size_t hash = name.rfind('#'); hash != std::string::npos) {
+        std::uint32_t variant = 0;
+        return override_parse_variant(name, stable, stage, hash16, &variant);
+    }
     std::string base = name, variant;
     if (const std::size_t tilde = base.find('~'); tilde != std::string::npos) {
         variant = base.substr(tilde + 1);
@@ -699,26 +737,86 @@ int overrides_add_folder(int owner, const char* dir) {
     return n;
 }
 
+// The plain sources that apply to a program, each as (name, source). Under mu.
+template <typename F>
+void parts_locked(Registry& r, const std::string& program, const std::string& stable, F&& part) {
+    if (const auto it = r.by_stable.find(stable); it != r.by_stable.end()) {
+        for (const std::string& name : it->second) part(name, r.effective.at(name));
+    }
+    if (const auto it = r.program_lifts.find(program); it != r.program_lifts.end()) {
+        for (const std::uint64_t hash : it->second) {
+            if (const auto b = r.by_lift.find(hash); b != r.by_lift.end()) {
+                for (const std::string& name : b->second) part(name, r.effective.at(name));
+            }
+        }
+    }
+}
+
+std::uint64_t override_salt_locked(Registry& r, const std::string& program, const std::string& stable);
+
 std::uint64_t override_salt(const std::string& program) {
     if (program.empty() || !override_gen()) return 0;
     Registry& r = reg();
     const std::string stable = hlsl_file_name(program);  // outside the lock: the bundles' lookup
     std::lock_guard<std::mutex> lk(r.mu);
+    return override_salt_locked(r, program, stable);
+}
+
+std::uint64_t override_salt_locked(Registry& r, const std::string& program, const std::string& stable) {
     if (r.effective.empty()) return 0;
     std::vector<std::pair<std::string, std::shared_ptr<const OverrideSource>>> parts;
-    if (const auto it = r.by_stable.find(stable); it != r.by_stable.end()) {
-        for (const std::string& name : it->second) parts.emplace_back(name, r.effective.at(name));
-    }
-    if (const auto it = r.program_lifts.find(program); it != r.program_lifts.end()) {
-        for (const std::uint64_t hash : it->second) {
-            if (const auto b = r.by_lift.find(hash); b != r.by_lift.end()) {
-                for (const std::string& name : b->second) parts.emplace_back(name, r.effective.at(name));
-            }
-        }
-    }
+    parts_locked(r, program, stable, [&](const std::string& name, const std::shared_ptr<const OverrideSource>& s) { parts.emplace_back(name, s); });
     if (parts.empty()) return 0;
     std::sort(parts.begin(), parts.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     Hash64 h;
+    for (const auto& [name, s] : parts) {
+        h.str(name);
+        h.u64(s->identity);
+        h.u64(static_cast<std::uint64_t>(s->owner));
+    }
+    const std::uint64_t salt = h.done();
+    if (!r.sets.count(salt)) {
+        auto set = std::make_shared<Set>();
+        for (auto& [name, s] : parts) (*set)[name] = s;
+        r.sets.emplace(salt, std::move(set));
+    }
+    return salt;
+}
+
+std::uint64_t override_variant_salt(const std::string& program, std::uint32_t variant) {
+    if (program.empty() || !override_gen()) return 0;
+    Registry& r = reg();
+    const std::string stable = hlsl_file_name(program);  // outside the lock: the bundles' lookup
+    std::lock_guard<std::mutex> lk(r.mu);
+    const auto v = r.by_variant.find(variant);
+    if (v == r.by_variant.end()) return override_salt_locked(r, program, stable);
+    // The plain set's parts, by name; then the variant's sources in place of the same names.
+    std::map<std::string, std::shared_ptr<const OverrideSource>> parts;
+    parts_locked(r, program, stable, [&](const std::string& name, const std::shared_ptr<const OverrideSource>& s) { parts[name] = s; });
+    bool any = false;
+    const auto take = [&](const std::vector<std::string>& keys) {
+        for (const std::string& key : keys) {
+            const std::shared_ptr<const OverrideSource>& s = r.effective.at(key);
+            parts[s->name.substr(0, s->name.rfind('#'))] = s;
+            any = true;
+        }
+    };
+    if (const auto it = v->second.find(stable); it != v->second.end()) take(it->second);
+    if (const auto it = r.program_lifts.find(program); it != r.program_lifts.end() && v->second.count("")) {
+        // "<lift hash>.<stage>#<n>": the variant's sources named by one of this program's lifts.
+        for (const std::string& key : v->second.at("")) {
+            const std::shared_ptr<const OverrideSource>& s = r.effective.at(key);
+            std::string st, sg, h16;
+            std::uint32_t n = 0;
+            if (override_parse_variant(s->name, st, sg, h16, &n) && it->second.count(std::strtoull(h16.c_str(), nullptr, 16))) {
+                parts[s->name.substr(0, s->name.rfind('#'))] = s;
+                any = true;
+            }
+        }
+    }
+    if (!any) return override_salt_locked(r, program, stable);
+    Hash64 h;
+    h.u64(variant);
     for (const auto& [name, s] : parts) {
         h.str(name);
         h.u64(s->identity);

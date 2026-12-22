@@ -26,6 +26,7 @@ struct Entry {
     std::string name;
     BbDrawFn fn = nullptr;
     void* user = nullptr;
+    int owner = 0;
     std::atomic<bool> thrown{false};          // it threw: never called again
     std::atomic<bool> logged[kRefusedKinds];  // the first refusal of each kind logged
     Entry() {
@@ -53,7 +54,7 @@ std::string g_not_offered;  // why not (set before g_offered's 2)
 struct alignas(64) Reader {
     std::atomic<std::uint64_t> seq{0};
     std::atomic<std::uint64_t> offered[kSources][2] = {};
-    std::atomic<std::uint64_t> dropped[kSources] = {}, restyled[kSources] = {}, state[kSources] = {};
+    std::atomic<std::uint64_t> dropped[kSources] = {}, restyled[kSources] = {}, state[kSources] = {}, variant[kSources] = {};
     std::atomic<std::uint64_t> refused[kRefusedKinds] = {};
 };
 constexpr unsigned kReaders = 256;
@@ -121,6 +122,9 @@ void refuse(Entry* e, Refused why) {
         "a state id of another kind, or one no description has: the draw keeps its own",
         "a state id for a kind another plugin's hook gave first: the first one's kept",
         "a style or state for a draw whose state has no description ids: the draw keeps its own",
+        "a shader variant for a draw another plugin's hook gave one first: the first one's kept",
+        "a shader variant past 65535: none",
+        "a shader variant for a draw that is not GX's (YEBIS's, Scaleform's, the wrapper's): none, this version",
     };
     host_log("plugin: %s: on_draw asked for %s (logged once)", e->name.c_str(), kWhy[why]);
 }
@@ -148,7 +152,7 @@ void settle_offered(const char* why) {
     if (g_offered.load(std::memory_order_acquire) == 0) set_offered(false, why);
 }
 
-int add(const char* name, BbDrawFn fn, void* user) {
+int add(const char* name, int owner, BbDrawFn fn, void* user) {
     if (!name || !name[0]) return 1;
     if (inside()) {
         host_log("plugin: %s: on_draw called from inside an on_draw hook - refused", name);
@@ -181,6 +185,7 @@ int add(const char* name, BbDrawFn fn, void* user) {
     e->name = name;
     e->fn = fn;
     e->user = user;
+    e->owner = owner;
     g_entries.push_back(std::move(e));
     g_ever = true;
     host_log("plugin: %s: a draw hook (on_draw): the game's draws handed to it as they are recorded", name);
@@ -245,6 +250,16 @@ bool call(const BbDraw& d, Edits* out) {
                 if (edit.style & ~kStyles) refuse(e, kRefusedStyle);
                 out->style |= static_cast<int>(edit.style) & kStyles;
             }
+            if (edit.variant) {
+                if (edit.variant > 0xffff || e->owner <= 0 || e->owner > 0xffff) {
+                    refuse(e, kRefusedVariantRange);
+                } else if (out->variant) {
+                    refuse(e, kRefusedVariantTaken);
+                } else {
+                    out->variant = static_cast<std::uint32_t>(e->owner) << 16 | edit.variant;
+                    out->variant_by = e->name.c_str();
+                }
+            }
             const std::uint32_t ids[3] = {edit.blend, edit.depth_stencil, edit.raster};
             std::uint32_t* const into[3] = {&out->blend, &out->depth_stencil, &out->raster};
             for (int k = 0; k < 3; ++k) {
@@ -275,6 +290,9 @@ void count_restyled(Source s) {
 }
 void count_state(Source s) {
     if (Reader* r = reader()) bump(r->state[s]);
+}
+void count_variant(Source s) {
+    if (Reader* r = reader()) bump(r->variant[s]);
 }
 void count_refused(const char* plugin, Refused why) {
     Entry* e = nullptr;
@@ -329,7 +347,7 @@ std::string report() {
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_ever) return {};
     }
-    std::uint64_t offered[kSources][2] = {}, dropped[kSources] = {}, restyled[kSources] = {}, state[kSources] = {};
+    std::uint64_t offered[kSources][2] = {}, dropped[kSources] = {}, restyled[kSources] = {}, state[kSources] = {}, variant[kSources] = {};
     std::uint64_t refused[kRefusedKinds] = {};
     const unsigned n = std::min(g_n_readers.load(std::memory_order_acquire), kReaders);
     for (unsigned i = 0; i < n; ++i) {
@@ -340,6 +358,7 @@ std::string report() {
             dropped[s] += r.dropped[s].load(std::memory_order_relaxed);
             restyled[s] += r.restyled[s].load(std::memory_order_relaxed);
             state[s] += r.state[s].load(std::memory_order_relaxed);
+            variant[s] += r.variant[s].load(std::memory_order_relaxed);
         }
         for (int k = 0; k < kRefusedKinds; ++k) refused[k] += r.refused[k].load(std::memory_order_relaxed);
     }
@@ -352,18 +371,23 @@ std::string report() {
     for (int s = kYebis; s < kSources; ++s)
         len += std::snprintf(buf + len, sizeof buf - static_cast<std::size_t>(len), ", %s %llu", kSource[s],
                              static_cast<unsigned long long>(offered[s][0] + offered[s][1]));
-    std::uint64_t d = 0, st = 0, sa = 0;
+    std::uint64_t d = 0, st = 0, sa = 0, va = 0;
     for (int s = 0; s < kSources; ++s) {
         d += dropped[s];
         st += restyled[s];
         sa += state[s];
+        va += variant[s];
     }
     len += std::snprintf(buf + len, sizeof buf - static_cast<std::size_t>(len),
-                         "; dropped %llu, restyled %llu, other state %llu; refused: style %llu, state's kind %llu, state taken %llu, no ids %llu; "
-                         "on threads past the table %llu",
+                         "; dropped %llu, restyled %llu, other state %llu, a shader variant %llu; refused: style %llu, state's kind %llu, "
+                         "state taken %llu, no ids %llu, variant taken %llu, variant past 65535 %llu, variant not GX's %llu; on threads past "
+                         "the table %llu",
                          static_cast<unsigned long long>(d), static_cast<unsigned long long>(st), static_cast<unsigned long long>(sa),
-                         static_cast<unsigned long long>(refused[kRefusedStyle]), static_cast<unsigned long long>(refused[kRefusedStateKind]),
-                         static_cast<unsigned long long>(refused[kRefusedStateTaken]), static_cast<unsigned long long>(refused[kRefusedNoIds]),
+                         static_cast<unsigned long long>(va), static_cast<unsigned long long>(refused[kRefusedStyle]),
+                         static_cast<unsigned long long>(refused[kRefusedStateKind]), static_cast<unsigned long long>(refused[kRefusedStateTaken]),
+                         static_cast<unsigned long long>(refused[kRefusedNoIds]), static_cast<unsigned long long>(refused[kRefusedVariantTaken]),
+                         static_cast<unsigned long long>(refused[kRefusedVariantRange]),
+                         static_cast<unsigned long long>(refused[kRefusedVariantDraw]),
                          static_cast<unsigned long long>(g_unread.load(std::memory_order_relaxed)));
     std::string out = buf;
     std::snprintf(buf, sizeof buf,

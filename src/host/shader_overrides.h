@@ -87,6 +87,12 @@ inline std::uint64_t override_gen() { return g_override_gen.load(std::memory_ord
 // The salt of the overrides that apply to a program (its GX name or footer
 // hash, as the renderer names it); 0 for none.
 std::uint64_t override_salt(const std::string& program);
+// The same for a draw a plugin gave a shader variant (plugin API 31,
+// GxDrawObjects::variant: (owner << 16) | n): the program's overrides with
+// that owner's "<name>#<n>" sources in place of the same names' (a set of
+// its own, which override_pick reads as any). The plain salt when the owner
+// has no such source for the program.
+std::uint64_t override_variant_salt(const std::string& program, std::uint32_t variant);
 // Some override is named by a lift's hash alone: each lift's hash is wanted
 // (override_lift_seen), for the program it belongs to.
 bool override_fallback_wanted();
@@ -98,6 +104,10 @@ void override_lift_seen(std::uint64_t lift_hash, const std::string& program);
 // then the lift hash's. False when the set names none.
 bool override_pick(std::uint64_t salt, const std::string& stable, const std::string& stage, const std::string& hash16,
                    std::shared_ptr<const OverrideSource>& out);
+// A source's name as override_parse reads it, with a variant's "#<n>" (plugin
+// API 31) taken off into *variant (0: none). False for a name no shader has.
+bool override_parse_variant(const std::string& name, std::string& stable, std::string& stage, std::string& hash16,
+                            std::uint32_t* variant);
 // A file's text as it was listed; false with `why` when it changed since - it
 // is listed again then, so its shader is built again at its next draw.
 bool override_read(const OverrideSource& s, std::string& text, std::string& why);

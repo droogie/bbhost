@@ -3022,6 +3022,13 @@ struct CachedProgram {
     // overrides' generation `hlsl_gen` - made again on the command processor
     // once the generation moves (program_salt), never by stage 4's readers.
     std::uint64_t hlsl_gen = 0, hlsl_salt = 0;
+    // The same for the draws plugins gave shader variants (GxDrawObjects::variant), the last few.
+    struct VariantSalt {
+        std::uint32_t variant = 0;
+        std::uint64_t gen = 0, salt = 0;
+    };
+    VariantSalt variants[4];
+    unsigned next_variant = 0;
 };
 std::unordered_map<std::uint64_t, CachedProgram> g_programs;
 
@@ -3098,6 +3105,23 @@ std::uint64_t program_salt(CachedProgram& cp, std::uint64_t gen) {
     cache_rw::Write cw(cache_rw::kPrograms);
     cp.hlsl_salt = salt;
     cp.hlsl_gen = gen;
+    return salt;
+}
+
+// A program's salt for a draw a plugin gave shader variant `variant` (plugin
+// API 31; shader_overrides.h override_variant_salt), kept for the last few
+// variants: the command processor's, under the programs' write lock. A run
+// part's (the pool's) only finds one - `find` - and stops when it is not there.
+const std::uint64_t* program_variant_find(const CachedProgram& cp, std::uint64_t gen, std::uint32_t variant) {
+    for (const CachedProgram::VariantSalt& v : cp.variants)
+        if (v.variant == variant && v.gen == gen) return &v.salt;
+    return nullptr;
+}
+std::uint64_t program_variant_salt(CachedProgram& cp, std::uint64_t gen, std::uint32_t variant) {
+    if (const std::uint64_t* salt = program_variant_find(cp, gen, variant)) return *salt;
+    const std::uint64_t salt = override_variant_salt(cp.name, variant);
+    cache_rw::Write cw(cache_rw::kPrograms);
+    cp.variants[cp.next_variant++ % 4] = {variant, gen, salt};
     return salt;
 }
 
@@ -28392,11 +28416,15 @@ static bool draw_impl(const GpuDraw& d) {
     if (const std::uint64_t gen = override_gen()) [[unlikely]] {
         CachedProgram* const progs[5] = {vs_cp, ps_cp, s.tess_hw && s.ls_va ? program_at(s.ls_va) : nullptr,
                                          s.tess_native && s.hs_va ? program_at(s.hs_va) : nullptr, s.gs && s.es_va ? program_at(s.es_va) : nullptr};
+        // A plugin's shader variant for this draw (plugin API 31): the salts of
+        // the programs with its sources, which a run part finds made or stops for.
+        const std::uint32_t variant = d.gx_objects ? d.gx_objects->variant : 0;
         for (const CachedProgram* cp : progs) {
             if (cp && cp->hlsl_gen != gen && run_part_stop(kRunStopProgram)) return false;
+            if (cp && variant && !program_variant_find(*cp, gen, variant) && run_part_stop(kRunStopProgram)) return false;
         }
         for (int k = 0; k < 5; ++k) {
-            if (progs[k]) s.hlsl_salt[k] = program_salt(*progs[k], gen);
+            if (progs[k]) s.hlsl_salt[k] = variant ? program_variant_salt(*progs[k], gen, variant) : program_salt(*progs[k], gen);
         }
     }
     if (!s.gs && d.gx_objects && d.gx_objects->shader[3]) {
