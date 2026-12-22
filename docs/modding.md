@@ -95,11 +95,11 @@ What a replacement may be:
 Textures the game draws into or copies over (render targets, the screen's
 own textures) are never replaced; the log names any file that was not used
 and why. Files are checked when the game starts (a broken or cut-off file is
-left out and named in the log, `texture mods:`), and a texture made before
-that check is done is the game's own until it is made again. While the game
-runs, the `textures` folders are looked at every two seconds: a file you
-change, add or remove shows in the game a moment later, so you can edit a
-texture and look at it without restarting.
+left out and named in the log, `texture mods:`, which also names the first
+textures replaced). While the game runs, the `textures` folders are looked
+at every few seconds (less often for very large packs): a file you change,
+add or remove shows in the game a moment later, so you can edit a texture
+and look at it without restarting.
 
 Bigger textures take more video memory. The log's video memory lines say how
 much the replacements in use take over the textures they replace; on a 6 or

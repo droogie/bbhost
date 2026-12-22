@@ -2298,6 +2298,11 @@ std::shared_ptr<const texture_mods::Source> replacement_for_locked(std::uint64_t
         g_repl_refused.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
+    // The first few by name: what a player putting a pack together looks for.
+    static std::uint32_t logged = 0;  // under g.mu
+    if (logged < 32 && ++logged)
+        host_log("texture mods: %s replaces %s (DXGI %u, %ux%u, %u levels)%s", src->shown.c_str(), texture_name_text(r.name).c_str(),
+                 i.dxgi, i.width, i.height, i.levels, logged == 32 ? "; the rest not named" : "");
     return src;
 }
 std::unordered_map<std::uint64_t, VkSampler> g_samplers;  // by S# hash
@@ -6383,9 +6388,10 @@ void textures_follow_mods_locked() {
         it = g_surfaces.erase(it);
         ++gone;
     }
-    if (gone) bump_view_epoch();
+    if (!gone) return;
+    bump_view_epoch();
     g_mods_followed.fetch_add(gone, std::memory_order_relaxed);
-    host_log("texture mods: the folders changed: %zu textures made again at their next bind", gone);
+    host_log("texture mods: %zu textures made again at their next bind (their files changed, or were indexed after they were made)", gone);
 }
 
 void textures_before_submit() {
