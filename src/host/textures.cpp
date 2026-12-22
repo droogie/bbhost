@@ -7300,6 +7300,13 @@ std::string texture_describe_locked(std::uint64_t base) {
     // The texture's name, as the game loaded it (its TPF entry and pack).
     if (GxResourceInfo r; gx_resource_at(base, std::max<std::size_t>(sf.total_src, 1), &r) && r.memory == base && r.name)
         out += "; name " + texture_name_text(r.name);
+    // Texture quality (Surface::drop): the image is smaller than the texture by the levels it leaves out.
+    if (sf.drop) {
+        char ql[96];
+        std::snprintf(ql, sizeof(ql), "; texture quality: image %ux%u, %u levels left out", std::max(1u, sf.width >> sf.drop),
+                      std::max(1u, sf.height >> sf.drop), sf.drop);
+        out += ql;
+    }
     // A replacement from the mods folder: the file, and what the game's texture was.
     if (sf.repl) {
         char rl[320];

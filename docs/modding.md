@@ -104,7 +104,11 @@ and look at it without restarting.
 Bigger textures take more video memory. The log's video memory lines say how
 much the replacements in use take over the textures they replace; on a 6 or
 8 GB graphics card, a pack of 4K textures for the whole game can run out of
-room, which shows as stutter while textures are moved out and back.
+room, which shows as stutter while textures are moved out and back. Texture
+Quality applies to a replacement the same way as to the game's own texture:
+it leaves out the same number of the largest mipmap levels, so a 4096 file
+with one level left out is made at 2048 (and a file without its smaller
+levels is never reduced).
 
 ## Params
 
