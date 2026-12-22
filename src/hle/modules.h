@@ -293,9 +293,14 @@ void hle_gx_image_copy_token(std::uint64_t id);
 // ClearRenderTargetView and ClearDepthStencilView call and the engine also
 // calls directly) write a clear token, {kGxClearMagic, id low, id high},
 // naming the view (BBHOST_GX_CLEAR_VIEWS); the command processor clears the
-// view's image.
+// view's image. With an id of 0 the clear itself follows, kGxClearWords
+// dwords (YEBIS's, decomp/yebis/clear.cpp, a leaf that keeps no record): the
+// colour target's five words (CB_COLOR BASE, PITCH, SLICE, VIEW, INFO), the
+// colour, the view's extent and its resource's generation (0: not known).
 constexpr std::uint32_t kGxClearMagic = 0x4c434242u;  // "BBCL"
+constexpr std::uint32_t kGxClearWords = 11;
 void hle_gx_clear_token(std::uint64_t id);
+void hle_gx_clear_words(const std::uint32_t* w);
 // The next depth clear on this thread, when its view is `extent` ((width <<
 // 16) | height) and a clear token, clears only the rectangle x, y, w, h of it
 // (GpuClearView::rect: the sun's shadow atlas a quadrant at a time,

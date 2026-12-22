@@ -2301,7 +2301,8 @@ std::uint32_t gx_object_lookup(std::uint64_t object, std::uint64_t* words) {
     return 0;
 }
 
-bool gx_yebis_view(std::uint64_t view, std::uint32_t* id, std::uint32_t* extent, std::uint64_t* gen) {
+// (Called by a leaf too, decomp/yebis/clear.cpp: no lock, no thread-local, no stack protector.)
+__attribute__((no_stack_protector)) bool gx_yebis_view(std::uint64_t view, std::uint32_t* id, std::uint32_t* extent, std::uint64_t* gen) {
     if (!view) return false;
     const YebisViewSlot& s = g_yebis_view[yebis_view_slot(view)];
     if (s.object.load(std::memory_order_acquire) != view) return false;

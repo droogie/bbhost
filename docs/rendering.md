@@ -65,7 +65,12 @@ not written at all (`BBHOST_CP_DEAD_PACKETS`). The constant engine's wait is:
 the game writes a NOP over it when a draw leaves the engine unused, so a
 writer whose packet its caller rewinds over or edits cannot write nothing. Clears and copies come as tokens from GX's own
 calls: a clear names its view, and is made as the next pass's load op, or as a
-transfer clear when something reads the image first.
+transfer clear when something reads the image first. YEBIS's clears of its
+targets come the same way, the target's words and the colour in the token
+itself; the game fills those targets with a compute shader
+(`BBHOST_YEBIS_CLEAR_TOKEN=0` runs it), whose stores went to a texture over the
+target's memory: a dispatch a frame, and a target already drawn kept its old
+picture.
 
 **Host command lists.** What the command processor acts on in those buffers -
 the tokens, labels and waits, which our versions of Gnm's packet writers write -

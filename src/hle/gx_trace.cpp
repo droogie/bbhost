@@ -6603,6 +6603,29 @@ void hle_gx_clear_token(std::uint64_t id) {
     }
 }
 
+void hle_gx_clear_words(const std::uint32_t* w) {
+    GpuClearView c;
+    std::memcpy(c.color, w, sizeof(c.color));
+    std::memcpy(c.rgba, w + 5, sizeof(c.rgba));
+    c.extent = w[9];
+    c.gen = w[10];
+    // The first clears of each target, for the record: what is cleared, and to what.
+    static std::set<std::uint64_t> said;  // (the command processor's thread)
+    if (said.size() < 24 && said.insert(static_cast<std::uint64_t>(c.color[0]) << 32 | c.color[4]).second) {
+        GpuClearViewResult r;
+        host_gpu_clear_view(c, false, &r);
+        host_log("gx-clear: YEBIS clears its target 0x%llx (info %08x, %ux%u) to %g %g %g %g: %s", static_cast<ull>(static_cast<std::uint64_t>(c.color[0]) << 8),
+                 c.color[4], c.extent >> 16, c.extent & 0xffff, c.rgba[0], c.rgba[1], c.rgba[2], c.rgba[3],
+                 r.image ? "drawn into before" : "no image yet");
+    }
+    const char* why = nullptr;
+    if (!host_gpu_clear_view_resolvable(c, &why) || !host_gpu_clear_view(c, true)) {
+        if (g_cv_failed.fetch_add(1, std::memory_order_relaxed) < 8)
+            host_log("gx-clear: YEBIS's clear of target 0x%llx (info %08x) not made: %s", static_cast<ull>(static_cast<std::uint64_t>(c.color[0]) << 8),
+                     c.color[4], why ? why : "no image to clear");
+    }
+}
+
 void hle_gx_upload_token(std::uint64_t id) {
     GuestUpload up;
     {
