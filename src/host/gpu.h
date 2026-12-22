@@ -606,7 +606,7 @@ std::uint64_t host_gpu_guest_copy_targets();  // copy tokens handled as render-t
 // command order) and returns true; false when no target lives there.
 bool host_gpu_clear_target(std::uint64_t va, std::uint32_t value, std::size_t bytes);
 // A texture GX just created with initial data, as the T# GX
-// built for it (base filled in): the image is created and its untile queued
+// built for it (base filled in): the image is created and its detile queued
 // now, on the creating thread, so the first bind finds it. False when the
 // cache already has it or could not resolve it.
 bool host_gpu_texture_create_ahead(const std::uint32_t tsharp[8], std::uint64_t gen = 0);

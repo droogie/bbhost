@@ -409,9 +409,7 @@ owner's highest. Render targets never go in the textures' blocks, so that a
 block of textures can empty and be given back; a texture still takes free
 room between the targets before a new block is made
 (`BBHOST_HEAP_CLASSES=strict` keeps the two apart; `BBHOST_HEAP_CLASSES=0`
-and `BBHOST_HEAP_DRAIN=0` turn the split and the draining off);
-`BBHOST_SCRATCH_RETURN=0` keeps the texture upload scratch at its largest
-from the start. On a GPU
+and `BBHOST_HEAP_DRAIN=0` turn the split and the draining off). On a GPU
 without sparse binding (AMD, integrated GPUs) the vertex data's mirrors are
 made 64 MiB at a time as the game's meshes need them (4 MiB on an
 integrated GPU, 1 MiB on one under Windows; `BBHOST_SHADOW_WINDOW_MB` sets

@@ -4,7 +4,7 @@
 // vkAllocateMemory in the files that include gpu_internal.h goes through
 // bb_alloc_memory, which keeps its site (file:line) and, when one is set on
 // the allocating thread, its owner - the report's name for what the memory is
-// for ("untile scratch", "image heap blocks"). Allocations made in a helper
+// for ("upload staging", "image heap blocks"). Allocations made in a helper
 // that many callers share (create_dev_buffer) are told apart that way.
 
 #include <cstdint>

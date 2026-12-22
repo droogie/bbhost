@@ -162,8 +162,7 @@ inline std::string describe(const Policy& p, const Switches& s) {
             break;
         case Device::kSmallVram:
             std::snprintf(b, sizeof b,
-                          "a graphics card with small video memory (%llu MiB free at the start, %s): no spare image heap blocks in play, "
-                          "less untile scratch kept",
+                          "a graphics card with small video memory (%llu MiB free at the start, %s): no spare image heap blocks in play",
                           free_mib, given(s.small) ? "BBHOST_SMALL_VRAM" : "under 7680; BBHOST_SMALL_VRAM=0 says otherwise");
             break;
         case Device::kIntegratedRoomy:

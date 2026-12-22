@@ -230,8 +230,8 @@ inline bool chunk_covers(const Chunk& c, std::uint64_t in, std::uint64_t bytes) 
     return c.buffer && in >= c.lo && in - c.lo + bytes <= c.size;
 }
 // Direct memory is imported a 16 MiB window at a time, when the GPU side
-// first resolves a range in it (a binding, a copy, an untile source, a mirror
-// page, what a dispatch reads), and only inside the span the chunk's
+// first resolves a range in it (a binding, a copy, a mirror page, what a
+// dispatch reads), and only inside the span the chunk's
 // GPU-visible mappings cover (gpu_span): the game's CPU-only heaps, the
 // never-allocated tail and the GPU heaps' untouched parts stay out of the
 // driver's pinned memory - what Windows counts as the process's shared GPU
@@ -352,7 +352,6 @@ struct ComputePipeline {
 };
 
 // Guest VA -> (VkBuffer, offset) for index buffers.
-struct UntileCheck;  // below, with the GPU untile
 
 struct Located {
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -518,7 +517,6 @@ struct Gpu {
         std::vector<DevBuffer> garbage;
         std::vector<Chunk> dead_imports;  // window imports a merged one replaced (gpu.cpp retire_import_locked)
         std::vector<DevBuffer> staging_chunks;  // the upload staging chunks this slot's uploads are in, each once (Gpu::staging_users)
-        std::vector<DevBuffer> scratch_chunks;  // the same for the device-local untile scratch (Gpu::scratch_users)
         // Images (with their memory and views) whose guest memory was
         // re-purposed. Destroying them takes only the completion of this
         // slot's submission, which is ordered after every earlier one, so
@@ -528,7 +526,6 @@ struct Gpu {
         std::vector<ImageMemory> dead_ranges;  // image-heap ranges, released once this slot retired
         std::vector<std::pair<VkDescriptorPool, VkDescriptorSet>> dead_sets;  // cached sets let go (render.cpp set cache)
         std::vector<VkImageView> dead_views;
-        std::vector<UntileCheck> untile_checks;  // BBHOST_GPU_UNTILE=2 pairs, checked once this slot retired
         // The command processor's writes this submission fills on the GPU
         // (BBHOST_LABEL_LANDING=0), tagged: checked once it retired for one
         // the GPU wrote over memory the game had written again since
@@ -575,13 +572,6 @@ struct Gpu {
     DevBuffer staging_cur;
     std::uint64_t staging_cur_used = 0;
     std::map<VkBuffer, std::uint32_t> staging_users;
-    // Device-local scratch the GPU untile works in (acquire_scratch_locked):
-    // the same scheme, without the memory keeper.
-    std::vector<DevBuffer> scratch_free;
-    std::uint64_t scratch_free_bytes = 0;
-    DevBuffer scratch_cur;
-    std::uint64_t scratch_cur_used = 0;
-    std::map<VkBuffer, std::uint32_t> scratch_users;
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout pipe_layout = VK_NULL_HANDLE;         // compute: one set
     // Compute with its buffers pushed (ComputeLean): set 0 as pipe_layout's,
@@ -958,10 +948,6 @@ bool acquire_staging_locked(DevBuffer& b, std::uint64_t size, VkDeviceSize& offs
 // one's retirement) or not. Returns the chunk (buffer null if none holds `buffer`).
 DevBuffer staging_hold_locked(VkBuffer buffer);
 void staging_hold_end_locked(const DevBuffer& chunk, bool recorded);
-// A span of device-local scratch for this command buffer, 256-byte aligned
-// (b.buffer, b.address at the chunk's start, `offset` into it); free for
-// reuse once the slot retires.
-bool acquire_scratch_locked(DevBuffer& b, std::uint64_t size, VkDeviceSize& offset);
 std::string staging_pool_stats();  // "chunks created N, uploads placed M"
 // The same for an image and its views: avoids a vkDeviceWaitIdle per surface
 // whose memory the game re-used, which cost most of a world load's GPU time.
@@ -1057,8 +1043,8 @@ std::uint64_t textures_relocated_count_locked();
 std::int64_t vram_headroom();
 // The video memory kept for render targets, snapshots and device buffers
 // (BBHOST_VRAM_RESERVE_MB; 0: the budget is not followed, as before):
-// textures take no new video memory out of it, the memory keeper makes no
-// spare in it, and the untile scratch takes no new chunk there.
+// textures take no new video memory out of it, and the memory keeper makes no
+// spare in it.
 std::uint64_t vram_reserve_bytes();
 // Whether video memory is down to the reserve (headroom under reserve +
 // `more` bytes); false when the reserve is off.
@@ -1369,7 +1355,7 @@ extern const bool g_import_audit;
 void import_audit(const GuestMapInfo& mi, int kind);
 // BBHOST_IMPORT_AUDIT=1: a guest range the GPU side reads or writes in place,
 // by how (the 64 KiB direct-memory pages, summed per kind and per window).
-enum ImportUse { kUseBound, kUsePageTable, kUseUntile, kUseMirror, kUseTransfer, kUseIndex, kImportUses };
+enum ImportUse { kUseBound, kUsePageTable, kUseAddress, kUseMirror, kUseTransfer, kUseIndex, kImportUses };
 void audit_range(std::uint64_t va, std::uint64_t bytes, ImportUse use);
 // The device address of guest bytes when they lie in one imported mapping,
 // else 0 (gpu.cpp).
@@ -1485,16 +1471,6 @@ void shadow_staged_copy_locked(void* dst, std::uint64_t va, std::size_t bytes);
 // The recording's upload commands when they are open (begun by a copy into the mirrors, a twin's or a home's fill),
 // else null: staged_rings_submit_locked's copies join them.
 VkCommandBuffer shadow_upload_open_locked();
-// A PS4 tiled texture level untiled on the GPU into linear elements
-// (gpu_untile.cpp, shaders/untile.comp), recorded into the current command
-// buffer outside a render pass. `mode` 0 linear, 1 1D tiled thin, 2 2D tiled
-// thin; esize 4, 8 or 16.
-struct UntileGpuPass {
-    VkDeviceAddress src = 0, dst = 0;
-    std::uint64_t src_slice_bytes = 0, dst_slice_bytes = 0;
-    std::uint32_t width_e = 0, height_e = 0, pitch_e = 0, esize = 0, mode = 0, slices = 1;
-    std::uint32_t bank_height = 1, aspect = 1, banks = 8;
-};
 // A depth target's Z plane into an R32_SFLOAT colour image (STORAGE usage,
 // GENERAL layout, both) as one compute pass (depth_copy.cpp); false when it
 // could not be recorded and the caller copies through a buffer instead.
@@ -1502,18 +1478,6 @@ bool depth_copy_available_locked();
 // `depth_layout`: the layout the depth image is in (rt_set_layout_locked), which its sampled descriptor names.
 bool depth_copy_record_locked(VkImage depth, VkFormat depth_format, VkImage dst, std::uint32_t width, std::uint32_t height,
                               VkImageLayout depth_layout = VK_IMAGE_LAYOUT_GENERAL);
-bool untile_gpu_available_locked();
-void untile_gpu_record_locked(const UntileGpuPass& pass);
-// A compare run's pair (BBHOST_GPU_UNTILE=2): the GPU's untile and the CPU's
-// of the same upload, checked when the slot that wrote them has retired.
-struct UntileCheck {
-    const std::uint8_t* gpu = nullptr;
-    const std::uint8_t* cpu = nullptr;
-    std::size_t bytes = 0;
-    std::uint64_t base = 0;
-};
-void untile_checks_run_locked(std::vector<UntileCheck>& checks);
-std::string untile_gpu_report();
 // buffer_shadow.cpp: a device-local copy of [va, va+bytes) for reading as
 // vertex or index data, into `loc`, when one is valid or can be made so now
 // (the copy runs in shadow_end_uploads_locked's buffer, ahead of this
@@ -3025,9 +2989,6 @@ bool tsharp_sample_as_2d(std::uint32_t type, std::uint32_t base_array, std::uint
 // to land on the range: an upload reads it at once).
 int mark_surfaces_dirty_locked(std::uint64_t va, std::size_t bytes, bool memory_written = true, const char* source = "other",
                                bool by_gpu = true);
-// BBHOST_TEX_WRITE_WAIT (textures.cpp): an upload with a GPU write over its own bytes waits for it and is detiled on the
-// CPU (true, the default), or the GPU untiles it after the write (false; also in BBHOST_TEX_DETILE=gpu's mode).
-bool tex_write_wait_on();
 // Before the command processor writes guest memory a texture's upload may still be reading on the prep pool (its
 // detile reads the memory there; only the submission waits for it): the preps of the surfaces over [va, va+bytes)
 // not done yet - a bind's or a refresh's (Surface::prep) and a made-ahead one's - are waited for. How many were.

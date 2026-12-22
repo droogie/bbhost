@@ -800,8 +800,8 @@ VkResult dmabuf_span(Chunk& c, std::uint64_t offset, std::uint64_t size) {
 // A line for each guest-memory import made, put in place, retired and freed,
 // each window whose page-table entries move to a newer import, each device
 // buffer made through create_dev_buffer (page tables, the tessellation ring's
-// regions, upload staging, untile scratch, rings) with what it is for, and
-// each staging or scratch chunk freed - stamped with the wall clock in seconds
+// regions, upload staging, rings) with what it is for, and each staging
+// chunk freed - stamped with the wall clock in seconds
 // and microseconds, as `journalctl -k -o short-precise` stamps the kernel's
 // page-fault lines, whose addresses lack the top 16 bits Vulkan's have
 // (0x0000_8001... for 0xffff_8001...). A device fault report looks its
@@ -995,8 +995,8 @@ std::uint64_t queue_completed_locked() {
 }
 
 // Which path asked for each import (the exit report's import line): a
-// binding or copy resolved through locate(), a device address (the GPU
-// untile, occlusion dumps), what a shader walks (import_windows: dispatches'
+// binding or copy resolved through locate(), a device address (occlusion
+// dumps, the particles' and GDS counters' arguments), what a shader walks (import_windows: dispatches'
 // reads and stores, unbound constant buffers), the prefetch of a
 // GX resource's memory (bb-import), the whole spans.
 enum ImportWho { kIwBinding, kIwAddress, kIwWalk, kIwPrefetch, kIwSpan, kImportWhos };
@@ -4343,8 +4343,8 @@ bool rebuild_page_tables() {
 }
 
 // BBHOST_IMPORT_AUDIT=1: every guest range the GPU side resolves to imported
-// memory (bindings and copies through locate, device addresses for the GPU
-// untile, the vertex/index mirror's sources), counted per guest mapping and
+// memory (bindings and copies through locate, device addresses, the
+// vertex/index mirror's sources), counted per guest mapping and
 // printed with the 300-flip memory lines - which mappings the GPU really
 // reads, to decide what has to be imported at all.
 const bool g_import_audit = [] {
@@ -4441,7 +4441,7 @@ void label_check_range(std::uint64_t va, std::uint64_t bytes, ImportUse use) {
             // would have read it. (One in this same submission it reads as
             // it read a fill: the fills went at the command buffer's end.)
             const bool waiting = d.serial >= label_landing::landed() && d.serial < g.flushes;
-            static const char* const names[kImportUses] = {"bound", "pagetable", "untile", "mirror", "transfer", "index"};
+            static const char* const names[kImportUses] = {"bound", "pagetable", "address", "mirror", "transfer", "index"};
             if (std::accumulate(std::begin(g_label_hits), std::end(g_label_hits), std::uint64_t{0}) < 48) {
                 host_log("gpu: label check: a %s range 0x%llx..0x%llx (%llu bytes) holds the label at 0x%llx (+0x%llx) the host writes: "
                          "last %u, in submission %llu, %s (now recording %llu, flip %llu)",
@@ -4465,12 +4465,12 @@ std::string label_check_report() {
     using ull = unsigned long long;
     std::snprintf(b, sizeof(b),
                   "label check (BBHOST_LABEL_READ_CHECK=1%s): %llu label dwords the host writes in %zu pages; GPU-side ranges over one "
-                  "(of them with its landing from an earlier submission still to come): bound %llu (%llu), page table %llu (%llu), untile %llu (%llu), mirror %llu "
+                  "(of them with its landing from an earlier submission still to come): bound %llu (%llu), page table %llu (%llu), device address %llu (%llu), mirror %llu "
                   "(%llu), transfer %llu (%llu), index/indirect %llu (%llu)",
                   g_import_audit ? "" : ", without BBHOST_IMPORT_AUDIT=1 nothing is checked", static_cast<ull>(g_label_dwords),
                   g_label_pages.size(), static_cast<ull>(g_label_hits[kUseBound]), static_cast<ull>(g_label_hits_waiting[kUseBound]),
                   static_cast<ull>(g_label_hits[kUsePageTable]), static_cast<ull>(g_label_hits_waiting[kUsePageTable]),
-                  static_cast<ull>(g_label_hits[kUseUntile]), static_cast<ull>(g_label_hits_waiting[kUseUntile]),
+                  static_cast<ull>(g_label_hits[kUseAddress]), static_cast<ull>(g_label_hits_waiting[kUseAddress]),
                   static_cast<ull>(g_label_hits[kUseMirror]), static_cast<ull>(g_label_hits_waiting[kUseMirror]),
                   static_cast<ull>(g_label_hits[kUseTransfer]), static_cast<ull>(g_label_hits_waiting[kUseTransfer]),
                   static_cast<ull>(g_label_hits[kUseIndex]), static_cast<ull>(g_label_hits_waiting[kUseIndex]));
@@ -4499,7 +4499,7 @@ void audit_range(std::uint64_t va, std::uint64_t bytes, ImportUse use) {
 }
 
 std::string audit_pages_report() {
-    static const char* const names[kImportUses] = {"bound", "pagetable", "untile", "mirror", "transfer", "index"};
+    static const char* const names[kImportUses] = {"bound", "pagetable", "address", "mirror", "transfer", "index"};
     std::string out = "import pages, MiB:";
     char b[160];
     std::vector<std::uint64_t> all(kAuditPages / 64, 0);
@@ -4925,7 +4925,7 @@ std::atomic<int> g_tight{-1};  // memory_tight of the device run on, -1 until kn
 // Whether the device is a discrete GPU with little video memory free for us:
 // under 7.5 GiB at the start (BBHOST_TEST_VRAM_MB's limit when a smaller card
 // is acted out). Then the settings that hold memory ahead are cut - spare
-// image heap blocks, kept untile scratch, display buffers for sizes the run
+// image heap blocks, display buffers for sizes the run
 // may never use - on top of the reserve and the live mirror share (the
 // tessellation ring grows as it is needed on every card). Not on an
 // integrated GPU or with tight memory, which have settings of their own (a
@@ -9002,7 +9002,6 @@ void read_guest_locked(std::uint64_t va, std::size_t bytes, void* out) {
 
 namespace {
 void heap_release(const ImageMemory& m);  // the image heap, below
-void scratch_let_go_locked(const DevBuffer& b);  // the untile scratch, below
 
 // An upload staging chunk no command buffer reads any more: kept for reuse up
 // to kStagingKeepBytes, else freed.
@@ -9048,13 +9047,13 @@ void say_stuck_locked(int k, double secs) {
     for (const auto& [va, span] : g.pending_writes) writes += span.serial >= sl.serial ? 1 : 0;
     host_log("gpu: submission %llu (slot %d, recorded at flip %llu) is still running after %.1f s: %llu draws, %llu of them "
              "tessellated, %llu dispatches. Until it finishes nothing it may still be reading is reset, freed or handed on - "
-             "its fence and descriptor pool, %zu buffers, %zu staging and %zu scratch chunks, %zu image-heap ranges, %zu images "
+             "its fence and descriptor pool, %zu buffers, %zu staging chunks, %zu image-heap ranges, %zu images "
              "and %zu views - and %zu CP writes it and the submissions after it carry wait; after %.0f s in all the GPU is taken "
              "for stuck",
              static_cast<unsigned long long>(sl.serial), k, static_cast<unsigned long long>(sl.held_flip), secs,
              static_cast<unsigned long long>(sl.held_draws), static_cast<unsigned long long>(sl.held_tess),
              static_cast<unsigned long long>(sl.held_dispatches), sl.garbage.size(), sl.staging_chunks.size(),
-             sl.scratch_chunks.size(), sl.dead_ranges.size(), sl.dead_images.size(), sl.dead_views.size(), writes,
+             sl.dead_ranges.size(), sl.dead_images.size(), sl.dead_views.size(), writes,
              fence_limit_s());
     host_gpu_hang_report();
     if (g.cmd_buffer_marker) report_checkpoints();  // AMD buffer markers: a buffer the GPU writes, readable at any time
@@ -9063,7 +9062,7 @@ void say_stuck_locked(int k, double secs) {
 // Waits for slot k's fence: true once it has signalled. A submission the GPU
 // has not finished after a step is said once (say_stuck_locked) and waited
 // for on - it may still be reading its descriptors, its memory and the
-// staging, scratch and image-heap ranges it holds, and the game takes the CP
+// staging and image-heap ranges it holds, and the game takes the CP
 // writes it carries for the GPU being done, so none of that may be reset or
 // handed to other work before the fence signals. After ten seconds the wait
 // used to give up, reset the fence and the descriptor pool, free the rest
@@ -9461,7 +9460,6 @@ void retire_slot_locked(int k) {
         vkFreeMemory(g.device, b.memory, nullptr);
     }
     sl.garbage.clear();
-    untile_checks_run_locked(sl.untile_checks);  // before their staging is reused
     gxvk_slot_retired_locked(k);  // BBHOST_GXVK_BUFFERS=2: the copies this slot's uploads made, read back
     for (const DevBuffer& b : sl.staging_chunks) {
         const auto it = g.staging_users.find(b.buffer);
@@ -9470,13 +9468,6 @@ void retire_slot_locked(int k) {
         if (b.buffer != g.staging_cur.buffer) staging_let_go_locked(b);
     }
     sl.staging_chunks.clear();
-    for (const DevBuffer& b : sl.scratch_chunks) {
-        const auto it = g.scratch_users.find(b.buffer);
-        if (it == g.scratch_users.end() || --it->second) continue;
-        g.scratch_users.erase(it);
-        if (b.buffer != g.scratch_cur.buffer) scratch_let_go_locked(b);
-    }
-    sl.scratch_chunks.clear();
     bindless_slot_done_locked(k);  // after this slot's fence: no work in flight reads its retired views' slots
     for (VkImageView v : sl.dead_views) vkDestroyImageView(g.device, v, nullptr);
     sl.dead_views.clear();
@@ -9595,80 +9586,13 @@ void staging_hold_end_locked(const DevBuffer& chunk, bool recorded) {
     if (chunk.buffer != g.staging_cur.buffer) staging_let_go_locked(chunk);
 }
 
-namespace {
-constexpr std::uint64_t kScratchChunkBytes = 64ull << 20;
-constexpr std::uint64_t kScratchKeepBytes = 256ull << 20;
-std::atomic<std::uint64_t> g_scratch_created{0}, g_scratch_placed{0};
-std::atomic<std::int64_t> g_scratch_used_ms{0};      // when a chunk was last taken (steady ms)
-std::atomic<std::uint64_t> g_scratch_returned{0};  // chunks the memory keeper gave back in play
-std::atomic<std::uint64_t> g_scratch_refusals{0};  // chunks not made for want of room above the reserve
-void scratch_let_go_locked(const DevBuffer& b) {
-    // Not kept while video memory is down to the reserve, nor one in host
-    // memory (made while video memory was full): the next chunk is made in
-    // video memory if there is room by then (vram_return_on). With small
-    // video memory (small_vram) one chunk is kept, not four.
-    const std::uint64_t keep = g.small_vram ? kScratchChunkBytes : kScratchKeepBytes;
-    if (g.scratch_free_bytes + b.size <= keep && !vram_within_reserve() && !(b.in_host && vram_return_on())) {
-        g.scratch_free.push_back(b);
-        g.scratch_free_bytes += b.size;
-    } else {
-        va_note("scratch freed", b.address, b.size);
-        vkDestroyBuffer(g.device, b.buffer, nullptr);
-        vkFreeMemory(g.device, b.memory, nullptr);
-    }
-}
-}  // namespace
-
-bool acquire_scratch_locked(DevBuffer& b, std::uint64_t size, VkDeviceSize& offset) {
-    Gpu::Slot& sl = g.slots[g.slot];
-    g_scratch_used_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
-                            std::memory_order_relaxed);
-    const std::uint64_t need = (size + 255) & ~255ull;
-    if (g.scratch_cur.buffer && !g.scratch_users.count(g.scratch_cur.buffer)) g.scratch_cur_used = 0;
-    if (!g.scratch_cur.buffer || g.scratch_cur_used + need > g.scratch_cur.size) {
-        const std::uint64_t want = std::max(need, kScratchChunkBytes);
-        DevBuffer chunk;
-        auto it = std::find_if(g.scratch_free.begin(), g.scratch_free.end(), [&](const DevBuffer& c) { return c.size >= want; });
-        if (it != g.scratch_free.end()) {
-            chunk = *it;
-            g.scratch_free_bytes -= it->size;
-            g.scratch_free.erase(it);
-        } else {
-            // No new chunk out of the reserve: the upload takes the staging
-            // route (host memory) instead. A chunk made there was what
-            // overflowed a 6 GB card at a load and took every mirror with it.
-            if (vram_within_reserve(want)) {
-                g_scratch_refusals.fetch_add(1, std::memory_order_relaxed);
-                return false;
-            }
-            MemOwner own_mem("untile scratch");
-            if (!create_dev_buffer(chunk, want, false)) return false;
-            g_scratch_created.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (g.scratch_cur.buffer && !g.scratch_users.count(g.scratch_cur.buffer)) scratch_let_go_locked(g.scratch_cur);
-        g.scratch_cur = chunk;
-        g.scratch_cur_used = 0;
-    }
-    if (sl.scratch_chunks.empty() || sl.scratch_chunks.back().buffer != g.scratch_cur.buffer) {
-        sl.scratch_chunks.push_back(g.scratch_cur);
-        ++g.scratch_users[g.scratch_cur.buffer];
-    }
-    b = g.scratch_cur;
-    offset = g.scratch_cur_used;
-    g.scratch_cur_used += need;
-    g_scratch_placed.fetch_add(1, std::memory_order_relaxed);
-    return true;
-}
-
 std::string staging_pool_stats() {
     char buf[320];
     std::snprintf(buf, sizeof(buf),
-                  "chunks created %llu, uploads placed %llu, given back in play %llu (vkFreeMemory %.1f ms in all, the longest %.1f ms); "
-                  "device-local untile scratch: chunks created %llu, spans placed %llu",
+                  "chunks created %llu, uploads placed %llu, given back in play %llu (vkFreeMemory %.1f ms in all, the longest %.1f ms)",
                   static_cast<unsigned long long>(g_staging_created.load()), static_cast<unsigned long long>(g_staging_placed.load()),
                   static_cast<unsigned long long>(g_staging_returned.load()), g_staging_return_us.load() / 1000.0,
-                  g_staging_return_us_max.load() / 1000.0, static_cast<unsigned long long>(g_scratch_created.load()),
-                  static_cast<unsigned long long>(g_scratch_placed.load()));
+                  g_staging_return_us_max.load() / 1000.0);
     return buf;
 }
 
@@ -10360,11 +10284,10 @@ std::string image_heap_report() {
             (g.mem_props.memoryTypes[b.type].heapIndex == g.local_heap ? free_vram : free_host) += kHeapBlock - b.used;
         }
         host_log("  video memory: headroom %lld MiB, reserve %llu MiB; image heap free %llu MiB in video memory, %llu MiB in host "
-                 "blocks; textures kept out of the reserve %llu, untile scratch chunks %llu%s",
+                 "blocks; textures kept out of the reserve %llu%s",
                  static_cast<long long>(vram_headroom() >> 20), static_cast<unsigned long long>(g_vram_reserve >> 20),
                  static_cast<unsigned long long>(free_vram >> 20), static_cast<unsigned long long>(free_host >> 20),
-                 static_cast<unsigned long long>(g_reserve_refusals.load()), static_cast<unsigned long long>(g_scratch_refusals.load()),
-                 vram_return_report().c_str());
+                 static_cast<unsigned long long>(g_reserve_refusals.load()), vram_return_report().c_str());
     }
     return buf;
 }
@@ -10470,7 +10393,6 @@ std::string video_memory_report_locked(bool at_exit) {
         std::snprintf(buf, sizeof(buf), "%s%s %llu", devbufs.empty() ? "" : ", ", o.name.c_str(), mib(o.bytes[0]));
         devbufs += buf;
     }
-    const std::uint64_t scratch_kept = std::min<std::uint64_t>(g.scratch_free_bytes, devbuf_bytes);
     const std::uint64_t targets = c.rt_colour.bytes + c.rt_depth.bytes + c.rt_display.bytes;
     const std::uint64_t gpu_written = c.gpu_written.bytes + c.gpu_written_idle.bytes;
     const std::uint64_t images = targets + c.snapshots.bytes + gpu_written + c.regions.bytes + c.tex_bound.bytes + c.tex_cold.bytes +
@@ -10478,8 +10400,8 @@ std::string video_memory_report_locked(bool at_exit) {
     // Image heap bytes in use that no container holds: ranges of images
     // destroyed in submissions still in flight, which go when they retire.
     const std::int64_t unattributed = static_cast<std::int64_t>(used_vram + own_images) - static_cast<std::int64_t>(images);
-    const std::uint64_t held = targets + c.snapshots.bytes + gpu_written + c.regions.bytes + c.tex_bound.bytes + (devbuf_bytes - scratch_kept);
-    const std::uint64_t cached = mirror_bytes + c.tex_cold.bytes + c.tex_ahead.bytes + free_vram + scratch_kept;
+    const std::uint64_t held = targets + c.snapshots.bytes + gpu_written + c.regions.bytes + c.tex_bound.bytes + devbuf_bytes;
+    const std::uint64_t cached = mirror_bytes + c.tex_cold.bytes + c.tex_ahead.bytes + free_vram;
     g_glance_cache.store(cached, std::memory_order_relaxed);  // the memory counter's (host_gpu_memory_glance)
     g_glance_census.store(true, std::memory_order_relaxed);
 
@@ -10531,14 +10453,12 @@ std::string video_memory_report_locked(bool at_exit) {
                   mib(c.gpu_written_idle.bytes), mib(c.regions.bytes), static_cast<ull>(c.regions.n), mib(c.tex_bound.bytes),
                   static_cast<ull>(c.tex_bound.n));
     out += buf;
-    std::snprintf(buf, sizeof(buf), "; device buffers %llu without the untile scratch kept (%s)", mib(devbuf_bytes - scratch_kept),
-                  devbufs.c_str());
+    std::snprintf(buf, sizeof(buf), "; device buffers %llu (%s)", mib(devbuf_bytes), devbufs.c_str());
     out += buf;
     std::snprintf(buf, sizeof(buf),
                   "\n[bbhost]   video memory caches %llu (given back when it runs short): mirrors %llu (%u whole of %llu, %u blocks or windows; %llu "
                   "hold page copies, in %u windows of 64; %s), textures not bound for 20 s %llu (%llu) and made ahead, never bound %llu (%llu) - the cold eviction "
-                  "takes them only %s; image heap room %llu in %zu blocks (in use %llu; spare %llu block(s) in play), untile "
-                  "scratch kept %llu",
+                  "takes them only %s; image heap room %llu in %zu blocks (in use %llu; spare %llu block(s) in play)",
                   mib(cached), mib(mirror_bytes), sc.whole, mib(kChunkBytes), sc.blocks, mib(sc.data_bytes), sc.windows,
                   !buffer_shadow_on() ? "the buffer shadow is off"
                   : sc.given_back     ? "given back"
@@ -10546,7 +10466,7 @@ std::string video_memory_report_locked(bool at_exit) {
                                       : "a fixed share",
                   mib(c.tex_cold.bytes), static_cast<ull>(c.tex_cold.n), mib(c.tex_ahead.bytes), static_cast<ull>(c.tex_ahead.n),
                   cache_budget_bytes() ? "down at the reserve or over the caches' budget" : "down at the reserve", mib(free_vram),
-                  blocks_vram, mib(used_vram), static_cast<ull>(g_spare_play_blocks.load(std::memory_order_relaxed)), mib(scratch_kept));
+                  blocks_vram, mib(used_vram), static_cast<ull>(g_spare_play_blocks.load(std::memory_order_relaxed)));
     out += buf;
     if (g_heap_classes) {
         std::uint64_t drained[4] = {};
@@ -10687,7 +10607,6 @@ void start_memory_reserve() {
     const bool keeper = env("BBHOST_MEMORY_KEEPER", 1) != 0;
     // BBHOST_STAGING_RETURN, else gpu.staging_return, else the device's default: the memory policy's (host/memory_policy.h).
     const bool staging_return = host_gpu_memory_policy().staging_return;
-    const bool scratch_return = env("BBHOST_SCRATCH_RETURN", 1) != 0;
     std::thread([=] {
         host_thread_set_name("bb-reserve");
         // The heap's blocks are of the memory type its first image asked for.
@@ -10844,16 +10763,14 @@ void start_memory_reserve() {
             // the latest load - down to it, a chunk a turn).
             std::vector<VkDeviceMemory> gone;
             std::vector<DevBuffer> chunks;
-            DevBuffer scratch_gone;
             // Down to the reserve, an empty block goes back at once, spare or
             // not: the targets want the room more.
             // Over the caches' budget the same for the image heap's empty
-            // blocks; upload staging and untile scratch still go back two
-            // seconds apart (their frees are what stalls the frames).
+            // blocks; upload staging still goes back two seconds apart (its
+            // frees are what stalls the frames).
             const bool reserve_short = vram_within_reserve();
             const bool short_now = reserve_short || cache_budget_pressing();
             const bool may_give = short_now || now - last_given >= std::chrono::seconds(2);
-            const bool may_give_paced = reserve_short || now - last_given >= std::chrono::seconds(2);
             {
                 std::lock_guard<GpuMutex> lk(g.mu);
                 // While the GX buffers' copies or the mirrors are refused room
@@ -10877,17 +10794,6 @@ void start_memory_reserve() {
                         break;
                     }
                 }
-                // Untile scratch over one chunk, kept for a load's burst of
-                // uploads, goes back in play once no upload has taken a chunk
-                // for 10 s, a chunk a turn (BBHOST_SCRATCH_RETURN=0 keeps up
-                // to 256 MiB, as before).
-                if (scratch_return && gone.empty() && may_give_paced && g.scratch_free_bytes > kScratchChunkBytes && !g.scratch_free.empty() &&
-                    steady_ms() - g_scratch_used_ms.load(std::memory_order_relaxed) >= 10000) {
-                    scratch_gone = g.scratch_free.back();
-                    g.scratch_free_bytes -= scratch_gone.size;
-                    g.scratch_free.pop_back();
-                    g_scratch_returned.fetch_add(1, std::memory_order_relaxed);
-                }
                 if (apu_memory::staging_give_now(staging_return, g.staging_free_bytes, floor, world_settled(), reserve_short,
                                                  static_cast<std::uint64_t>(steady_ms()), last_staging_given_ms, staging_pace_ms) &&
                     gone.empty() && !g.staging_free.empty()) {
@@ -10895,16 +10801,6 @@ void start_memory_reserve() {
                     g.staging_free_bytes -= g.staging_free.back().size;
                     g.staging_free.pop_back();
                 }
-            }
-            if (scratch_gone.buffer) {
-                va_note("scratch freed", scratch_gone.address, scratch_gone.size, 1);
-                vkDestroyBuffer(g.device, scratch_gone.buffer, nullptr);
-                vkFreeMemory(g.device, scratch_gone.memory, nullptr);
-                last_given = std::chrono::steady_clock::now();
-                static int said = 0;
-                if (said++ < 4)
-                    host_log("gpu: memory keeper: gave back %llu MiB of untile scratch no upload had used for 10 s (%llu MiB kept)",
-                             static_cast<unsigned long long>(scratch_gone.size >> 20), static_cast<unsigned long long>(g.scratch_free_bytes >> 20));
             }
             if (!gone.empty() || !chunks.empty()) {
                 const auto t0 = std::chrono::steady_clock::now();
@@ -14429,8 +14325,8 @@ void record_copy_order_barrier(VkCommandBuffer cmd) {
 
 // The device address of guest bytes [va, va + bytes) when all of them lie in
 // one imported mapping (a direct-memory chunk or a flexible mapping), for a
-// shader that reads them by address (the GPU untile, gpu_untile.cpp); 0 when
-// they do not.
+// shader that reads them by address (occlusion dumps, the particles' and GDS
+// counters' arguments); 0 when they do not.
 VkDeviceAddress guest_device_address(std::uint64_t va, std::size_t bytes) {
     if (!bytes || !hle_kernel_va_mapped(va, bytes) || !rebuild_page_tables()) return 0;
     if (gxvk_homes::bind_on()) {  // a home (stage 4b.3c): its device address; across its edge, copied back and ended
@@ -14447,7 +14343,7 @@ VkDeviceAddress guest_device_address(std::uint64_t va, std::size_t bytes) {
         if (va < mi.va || va >= mi.va + mi.len) continue;
         if (g_import_audit) {
             import_audit(mi, 1);
-            audit_range(va, bytes, kUseUntile);
+            audit_range(va, bytes, kUseAddress);
         }
         const std::uint64_t off = va - mi.va;
         if (bytes > mi.len - off) return 0;
@@ -15092,10 +14988,8 @@ bool g_capture_ring_tried = false;
 // (Surface::gpu_written says the GPU wrote an image: surfaces_hold_gpu_content_locked). Not where the GPU still writes
 // the source or the destination (a copy after a fill, say, lands after it on the GPU) or reads the destination in place,
 // nor over a twin or a target (a drawn one overlapping the source too), nor where a clear or a fill is still owed over
-// the source, nor from a texture the GPU wrote, nor with the GPU's untile kept (BBHOST_TEX_WRITE_WAIT=0): false, and the
-// copy goes to the GPU as before.
+// the source, nor from a texture the GPU wrote: false, and the copy goes to the GPU as before.
 bool copy_into_texture_locked(std::uint64_t dst, std::uint64_t src, std::size_t bytes, std::uint32_t cap_at, std::uint32_t cap_piece) {
-    if (!tex_write_wait_on()) return false;
     GxResourceInfo info;
     if (!gx_resource_at(dst, bytes, &info) || !info.alive || info.type < 2 || info.type > 4 || info.memory != dst || info.bytes != bytes) return false;
     if (!hle_kernel_va_mapped(dst, bytes) || !hle_kernel_va_mapped(src, bytes)) return false;
@@ -15109,7 +15003,7 @@ bool copy_into_texture_locked(std::uint64_t dst, std::uint64_t src, std::size_t 
     const bool from_texture = surfaces_may_cover_locked(src, bytes);
     // An upload of the texture in this recording may still be reading its memory on the prep pool (the submission is
     // what waits for it): a second copy into it in one recording would change those bytes under it, where the GPU's
-    // copy was ordered after the untile. Waited for first.
+    // copy was ordered after the upload. Waited for first.
     if (const int w = textures_wait_preps_over_locked(dst, bytes)) g_copy_tex_cp_prep_waits.fetch_add(static_cast<std::uint64_t>(w), std::memory_order_relaxed);
     auto* to = const_cast<std::uint8_t*>(recorded_source(dst, bytes));
     std::memcpy(to, captured ? static_cast<const std::uint8_t*>(cb_capture::bytes_at(cap_at)) : recorded_source(src, bytes), bytes);
@@ -16135,7 +16029,7 @@ BufferMemory buffer_memory_for_report(VkBuffer b, bool offset_known, std::uint64
     if (!locked) {
         m.tag = "not looked up";
         m.detail = std::string("not looked up: the renderer's lock was busy (the guest memory imports, the twins, GX's buffer copies, "
-                               "upload staging and the scratch are read under it)") +
+                               "upload staging are read under it)") +
                    (home < 0 ? "; the homes' lock too" : "");
         return m;
     }
@@ -16189,11 +16083,10 @@ BufferMemory buffer_memory_for_report(VkBuffer b, bool offset_known, std::uint64
     }
     // GX's buffer copies.
     if (gxvk_copies_buffer_memory(b, m)) return m;
-    // Upload staging and the untile scratch: the chunk in use, the free ones, those the slots' submissions hold.
-    // (Upload staging is host-visible memory - host memory on a discrete GPU, as create_dev_buffer gives it; the scratch
-    // device-local unless video memory was full.)
-    const auto chunk = [&](const char* name, const DevBuffer& c, std::size_t users, const char* state, bool host_visible) {
-        const char* place = host_visible ? "host-visible memory" : c.in_host ? "host memory (video memory was full)" : "device-local";
+    // Upload staging: the chunk in use, the free ones, those the slots' submissions hold (host-visible memory - host
+    // memory on a discrete GPU, as create_dev_buffer gives it).
+    const auto chunk = [&](const char* name, const DevBuffer& c, std::size_t users, const char* state) {
+        const char* place = "host-visible memory";
         std::snprintf(t, sizeof(t), "%s, %s", name, place);
         std::snprintf(d, sizeof(d), "a chunk of %s (%llu MiB) - %s; %s (%zu submissions hold it)", name, static_cast<ull>(c.size >> 20), place,
                       state, users);
@@ -16205,33 +16098,19 @@ BufferMemory buffer_memory_for_report(VkBuffer b, bool offset_known, std::uint64
         return it == users.end() ? 0 : it->second;
     };
     if (g.staging_cur.buffer == b) {
-        chunk("upload staging", g.staging_cur, users_of(g.staging_users, b), "the one uploads go into now", true);
-        return m;
-    }
-    if (g.scratch_cur.buffer == b) {
-        chunk("the untile scratch", g.scratch_cur, users_of(g.scratch_users, b), "the one the untile works in now", false);
+        chunk("upload staging", g.staging_cur, users_of(g.staging_users, b), "the one uploads go into now");
         return m;
     }
     for (int k = 0; k < kSlots; ++k) {
         for (const DevBuffer& c : g.slots[k].staging_chunks) {
             if (c.buffer != b) continue;
-            chunk("upload staging", c, users_of(g.staging_users, b), "an earlier one", true);
-            return m;
-        }
-        for (const DevBuffer& c : g.slots[k].scratch_chunks) {
-            if (c.buffer != b) continue;
-            chunk("the untile scratch", c, users_of(g.scratch_users, b), "an earlier one", false);
+            chunk("upload staging", c, users_of(g.staging_users, b), "an earlier one");
             return m;
         }
     }
     for (const DevBuffer& c : g.staging_free) {
         if (c.buffer != b) continue;
-        chunk("upload staging", c, 0, "free (kept for reuse)", true);
-        return m;
-    }
-    for (const DevBuffer& c : g.scratch_free) {
-        if (c.buffer != b) continue;
-        chunk("the untile scratch", c, 0, "free (kept for reuse)", false);
+        chunk("upload staging", c, 0, "free (kept for reuse)");
         return m;
     }
     // The host's own few: page tables, the sink page, the markers, the params ring.
@@ -16264,7 +16143,7 @@ BufferMemory buffer_memory_for_report(VkBuffer b, bool offset_known, std::uint64
     }
     m.tag = "unknown";
     m.detail = std::string("unknown - none of the registries the report reads holds it (the guest memory imports, live and retired; the "
-                           "homes; the twins; GX's buffer copies; the rings; upload staging; the untile scratch; the page tables; the "
+                           "homes; the twins; GX's buffer copies; the rings; upload staging; the page tables; the "
                            "buffers let go): another of the host's own buffers, or one destroyed since its op was recorded") +
                (home < 0 ? "; the homes' lock was busy, not looked up" : "");
     return m;
