@@ -1262,19 +1262,12 @@ std::atomic<std::uint64_t> g_gs_gate_shut{0}, g_gs_gate_open{0}, g_gs_gate_unrea
 std::mutex g_gs_mu;
 std::map<std::string, std::uint64_t> g_gs_refused, g_gs_as_vs;  // under g_gs_mu
 std::set<std::string> g_gs_pipelines;                           // under g_gs_mu: the GS pipelines built, by name
-// TranslateOptions::tess_lds_bound for every stage that reads or writes the
-// buffer standing in for LDS: each access checked against its patch's window,
-// 0 read and the write dropped past it. An AMD card lost the device on the first hull draw of the Forbidden
-// Woods without it (an RX 7600 XT, AMD's Windows driver: a read 4 GiB-odd
-// past the ring). BBHOST_TESS_LDS_BOUND=0 leaves the accesses unchecked, as
-// before 2026-10-08.
-bool tess_lds_bound() {
-    static const bool on = [] {
-        const char* e = std::getenv("BBHOST_TESS_LDS_BOUND");
-        return !(e && e[0] == '0');
-    }();
-    return on;
-}
+// TranslateOptions::tess_lds_bound stays set for every tessellation stage
+// (the translations' keys and the captures keep it): each access of a buffer
+// standing in for LDS checked against its patch's window. No stage built now
+// reaches LDS through a buffer - the native pipeline's stages pass it as
+// stage I/O - so it changes no module.
+constexpr bool kTessLdsBound = true;
 void note_stage_params(int st, const gcn::StageParams& params, bool set_repeated) {
     const std::uint64_t h = fnv1a(&params, sizeof(params), fnv1a(&st, sizeof(st)));
     static std::uint64_t last[2] = {};
@@ -6748,7 +6741,7 @@ gcn::TranslateOptions vs_translate_options(const VsStageInputs& in, const gcn::P
         vo.tess_spacing = in.tess_spacing;
         vo.tess_cw = in.tess_cw;
         vo.tess_window = in.tess_window;
-        vo.tess_lds_bound = tess_lds_bound();
+        vo.tess_lds_bound = kTessLdsBound;
         // The control point arrives as an attribute rather than through a
         // buffer, so the stage reads its own patch and nothing else.
         vo.tess_lds_attributes = in.tess_attrs;
@@ -8021,7 +8014,7 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
         o.rsrc2 = s.hs_rsrc2;
         o.tess_patch_control_points = s.tess_control_points;
         o.tess_window = s.tess_window;
-        o.tess_lds_bound = tess_lds_bound();
+        o.tess_lds_bound = kTessLdsBound;
         o.tess_quads = s.tess_quads;
         o.tess_spacing = s.tess_spacing;
         o.tess_cw = s.tess_cw;
@@ -16756,10 +16749,8 @@ void render_report() {
                  static_cast<unsigned long long>(g.draws_tess[kDrawTessNative].load()),
                  static_cast<unsigned long long>(g_tess_native_refusals.load()), static_cast<unsigned long long>(g_tess_native_waits.load()),
                  g_lift_tess);
-        host_log("render: tessellated draws the game's hull shader ran for %llu (%llu patches); LDS buffer accesses %s",
-                 static_cast<unsigned long long>(g_tess_hull_draws.load()), static_cast<unsigned long long>(g_tess_hull_patches.load()),
-                 tess_lds_bound() ? "bounded to their window (BBHOST_TESS_LDS_BOUND=0: unchecked)"
-                                  : "unchecked (BBHOST_TESS_LDS_BOUND=0)");
+        host_log("render: tessellated draws the game's hull shader ran for %llu (%llu patches)",
+                 static_cast<unsigned long long>(g_tess_hull_draws.load()), static_cast<unsigned long long>(g_tess_hull_patches.load()));
     }
     {
         std::lock_guard<std::mutex> lk(g_gs_mu);
@@ -30268,7 +30259,7 @@ static bool draw_impl(const GpuDraw& d) {
         cd.translate.set("ps_clip_discard", json::hex(bind_pl->clip_discard));
         cd.translate.set("vs_invariant", g_vs_invariant);
         if (cd.tess.present) {
-            cd.translate.set("tess_lds_bound", tess_lds_bound());  // the tessellation stages' LDS checks (TranslateOptions::tess_lds_bound)
+            cd.translate.set("tess_lds_bound", kTessLdsBound);  // the tessellation stages' LDS checks (TranslateOptions::tess_lds_bound)
             cd.translate.set("bindless", g.bindless);
         }
         capture_session = capture_begin_locked(std::move(cd));
