@@ -2054,6 +2054,39 @@ bool gx_resource_at(std::uint64_t va, std::size_t bytes, GxResourceInfo* out) {
     return true;
 }
 
+// As gx_buffer_end's memo below (its argument holds here too: an origin is
+// written once, at the creation, and every change of what an address answers
+// moves g_shape_gen on under g_mu), a small table by address: a hit answers
+// without the registry's lock, which every pool thread's draws and the game's
+// own creations take. With the Bloodborne PS1's unfiltered textures each
+// texture of each camera draw asked through gx_resource_at - the lock, the
+// map's walk and a copy of the entry, thousands of times a frame.
+bool gx_resource_lighting_at(std::uint64_t va) {
+    struct Memo {
+        std::uint64_t va = 0, gen = 0;  // gen 0: empty (the generation starts at 1)
+        bool lighting = false;
+    };
+    thread_local Memo memo[256];
+    Memo& m = memo[(va * 0x9e3779b97f4a7c15ull) >> 56];
+    if (m.va == va && m.gen == g_shape_gen.load(std::memory_order_acquire)) return m.lighting;
+    g_lookups.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_mu);
+    bool lighting = false;
+    auto it = g_by_memory.upper_bound(va);
+    if (it != g_by_memory.begin()) {
+        --it;
+        const auto h = g_by_holder.find(it->second);
+        if (h != g_by_holder.end() && va + 1 <= h->second.info.memory + h->second.info.bytes) {
+            g_lookup_hits.fetch_add(1, std::memory_order_relaxed);
+            lighting = h->second.info.origin == kOriginLighting;
+        }
+    }
+    m.va = va;
+    m.gen = g_shape_gen.load(std::memory_order_relaxed);
+    m.lighting = lighting;
+    return lighting;
+}
+
 namespace {
 // gx_buffer_end's memo (BBHOST_RUN_LOOKUPS, host/run_lookups.h): this thread's
 // last answer, the addresses that answer the same, and the shape's generation

@@ -95,6 +95,10 @@ int main() {
     CHECK(seen.count("lower-specific-renders") == 0);
     // 50% Text scale is the Text scale setting (2026-11-13): no file of its own.
     CHECK(seen.count("text-scale-50") == 0);
+    // Disable Camera Auto Rotation is Camera auto-rotate's Off, and Auto-Refill
+    // From Storage left with it (2026-12-21): no files of their own.
+    CHECK(seen.count("disable-camera-auto-rotation") == 0);
+    CHECK(seen.count("auto-refill-from-storage") == 0);
 
     // The guard catches a dropped line: Smaller Hunter's own file without its
     // `enabled = false` reads as on.

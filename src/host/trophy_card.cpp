@@ -38,9 +38,10 @@ void trophy_card_draw(float w, bool in_game, bool shot) {
         ImGui::Text("%s %d/%d", kGradeName[g], c.by_grade_unlocked[g], c.by_grade_total[g]);
         ImGui::PopStyleColor();
     }
-    // The setup window's list folds away (the page has more than this); F10's
-    // page is the list, scrolled with the page.
-    static bool open = false;
+    // The setup window's list is open as the page comes up - the trophies have
+    // a page of their own, the list is what it is for - and still folds away;
+    // F10's page is the list, scrolled with the page.
+    static bool open = true;
     if (shot) open = true;
     if (!in_game) ui::disclosure("Every trophy", &open);
     if (open || in_game) {

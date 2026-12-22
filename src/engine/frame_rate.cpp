@@ -240,6 +240,12 @@ constexpr Constant kConstants[] = {
     {0x2434883, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
     {0x24348b8, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
     {0x25df519, 0x3c888889, 0x3c088889},  // 0.0166667 -> 0.00833333
+    {0x4b349e4, 0x3d23d70a, 0x3ca3d70a},  // 0.04 -> 0.02
+    {0x4b349e8, 0x3d23d70a, 0x3ca3d70a},  // 0.04 -> 0.02
+    {0x4b349f0, 0x3d23d70a, 0x3ca3d70a},  // 0.04 -> 0.02
+    {0x4b349f4, 0x3d23d70a, 0x3ca3d70a},  // 0.04 -> 0.02
+    {0x4b349fc, 0x3cf5c28f, 0x3c75c28f},  // 0.03 -> 0.015
+    {0x4b34a00, 0x3cf5c28f, 0x3c75c28f},  // 0.03 -> 0.015
     {0x4befdcc, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
     {0x4c9f358, 0x41f00000, 0x42700000},  // 30 -> 60
     {0x4cad65c, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
@@ -300,6 +306,21 @@ constexpr Rated kRated[] = {
     // 0x4d2979c's value (0x25d6af0, kDtLoads), so it is the one the eye
     // adaptation and afterimage decays read; half a frame, at the rate's value.
     {0x25df519, Kind::Amount, false},
+    // Character creation's model preview (ChrMake_BG's update, sub_1f07870,
+    // also the Dream mirror's: engine/change_appearance.h): each frame the
+    // right stick is held (its axis past a threshold, 0x1ee4ef0) it turns the
+    // model by a step from this table - three per view at 0x4b349e0 (the zoom,
+    // the turn about one axis, about the other), the row the view's (+0xae8) -
+    // so at 60 the model turned twice as fast as at 30, at 120 four times. The
+    // lea at 0x1f079ef is the table's one reader. The zoom column (+0) keeps
+    // the game's value: L2/R2 are read through the button bindings
+    // (0x1391c60, 0x1ee5230), and scaled to the frame its pace went wrong.
+    {0x4b349e4, Kind::Amount, true},
+    {0x4b349e8, Kind::Amount, true},
+    {0x4b349f0, Kind::Amount, true},
+    {0x4b349f4, Kind::Amount, true},
+    {0x4b349fc, Kind::Amount, true},
+    {0x4b34a00, Kind::Amount, true},
     // A tenth of the change over 0x192c3ff's 10-frame interval, a frame: it
     // and the interval (kCounts) go together, 1/20 and 20 at 60, 1/30 and 30
     // at 90, 1/40 and 40 at 120.
@@ -2783,8 +2804,8 @@ int apply_rate(ElfImage* image, int want) {
                 return static_cast<std::uint64_t>(d.constant) << 16 | static_cast<std::uint64_t>(d.kind) << 8 | d.lanes;
             };
             // A constant a patch manifest rewrote keeps its loads: they read
-            // the patch's value as it wrote it (Aerial Vectors 1/480 wrote the
-            // momentum's 0.95 as its 480 fps value; retired, patch_manifest.cpp), not that
+            // the patch's value as it wrote it (Kyo's Aerial Vectors 1/960
+            // writes the momentum's 0.95 as its 960 fps value), not that
             // value taken for the 30 fps one and followed by the frame time.
             const auto dt_owned = [](const DtLoad& d) { return patch_manifest_owner(d.constant, 4u * d.lanes) != nullptr; };
             for (const DtLoad& d : kDtLoads) {

@@ -67,6 +67,12 @@ void gx_resources_install_late(ElfImage* image);
 std::uint64_t gx_resources_create_failures();
 // The live resource whose memory covers [va, va + bytes), if any.
 bool gx_resource_at(std::uint64_t va, std::size_t bytes, GxResourceInfo* out);
+// Whether the live resource at `va` is one of the areas' baked lighting
+// textures (its origin kOriginLighting, set as it is created): gx_resource_at's
+// answer to that alone, from this thread's memo while the registry's shape has
+// not changed - a plugin's unfiltered textures ask it for every texture of
+// every camera draw (host/render.cpp look_samplers).
+bool gx_resource_lighting_at(std::uint64_t va);
 // Whether live GX buffers (type 1) cover every byte of [va, va + bytes): the
 // CPU writes such memory through GX's Map or a creation with data, which the
 // buffer shadow's mirrors are told of (host_gpu_shadow_gx_write).

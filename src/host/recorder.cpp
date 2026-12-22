@@ -2732,6 +2732,7 @@ void DrawCmds::draw(const DrawCall& call) {
 void record_second_draw(VkCommandBuffer cmd, VkPipeline second, VkPipeline restore, const DrawCall& call) {
     DrawCall c = call;
     c.query_pool = VK_NULL_HANDLE;
+    c.query_pipeline = VK_NULL_HANDLE;
     c.cond_buffer = VK_NULL_HANDLE;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, second);
     record_draw_call(cmd, c);
@@ -2868,6 +2869,7 @@ const bool g_render_min = [] {
 
 void record_draw_call(VkCommandBuffer cmd, const DrawCall& c) {
     if (g_render_min) return;
+    if (c.query_pipeline) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c.query_pipeline);
     if (c.query_pool) vkCmdBeginQuery(cmd, c.query_pool, c.query, c.query_flags);
     if (c.cond_buffer) occlusion_record_cond(cmd, c, true);
     switch (c.kind) {
@@ -2878,6 +2880,7 @@ void record_draw_call(VkCommandBuffer cmd, const DrawCall& c) {
     }
     if (c.cond_buffer) occlusion_record_cond(cmd, c, false);
     if (c.query_pool) vkCmdEndQuery(cmd, c.query_pool, c.query);
+    if (c.query_pipeline) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c.query_restore);
 }
 
 }  // namespace gpu
