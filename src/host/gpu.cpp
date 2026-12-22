@@ -6026,6 +6026,11 @@ bool init_locked() {
         if (q12.shaderFloat16) f12.shaderFloat16 = VK_TRUE;
         if (q12.timelineSemaphore && !(std::getenv("BBHOST_TIMELINE") && std::getenv("BBHOST_TIMELINE")[0] == '0'))
             f12.timelineSemaphore = VK_TRUE;
+        // FSR's library names the depth half alone in its barriers of a
+        // depth-stencil image - what it is handed on a frame with no camera, a
+        // loading screen's - which only this feature allows. (bbhost's own
+        // barriers name both halves.)
+        if (q12.separateDepthStencilLayouts) f12.separateDepthStencilLayouts = VK_TRUE;
         // GCN's MIRROR_ONCE_LAST_TEXEL is Vulkan's MIRROR_CLAMP_TO_EDGE, which
         // a sampler may name only with this feature on (textures.cpp
         // sampler_for falls back to MIRRORED_REPEAT without it).
