@@ -15503,7 +15503,14 @@ bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
     // A source kept as a device-local twin: its guest bytes are stale (the
     // version's are read on the CPU), and the copy goes to the GPU as it
     // stands. A destination in one takes the version's bytes into the twin.
-    if (twin_covers_locked(src, bytes) || twin_candidate_straddles(dst, bytes)) return refuse(kCvOther);
+    // A constant buffer's home is one such source (twin_covers_locked), counted
+    // for BBHOST_GXVK_HOMES_WAIT's report: the GPU copy reads the home itself,
+    // after its waiting copies (host_gpu_copy_guest).
+    if (twin_covers_locked(src, bytes)) {
+        if (gxvk_homes::bind_on() && homes_meet_locked(src, bytes)) homes_hz_copy_source();
+        return refuse(kCvOther);
+    }
+    if (twin_candidate_straddles(dst, bytes)) return refuse(kCvOther);
     if ((dst < src + bytes && src < dst + bytes) || g_copy_versions.size() >= kCopyVersionsPending) return refuse(kCvOther);
     if (!hle_kernel_va_mapped(dst, bytes) || !hle_kernel_va_mapped(src, bytes) || !rebuild_page_tables()) return refuse(kCvOther);
     if (surfaces_may_cover_locked(dst, bytes)) return refuse(kCvSurfaces);
@@ -15526,7 +15533,6 @@ bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
     // no version. A source in a home (its bytes on the GPU) goes to the GPU as it stands.
     if (gxvk_homes::bind_on()) {
         if (homes_meet_locked(src, bytes)) {
-            homes_hz_copy_source();  // (counted for BBHOST_GXVK_HOMES_WAIT's report)
             if (homes_meet_locked(dst, bytes)) return refuse(kCvOther);
         } else if (homes_meet_locked(dst, bytes)) {
             const CopyVersion* under = copy_version_over(src, bytes);
