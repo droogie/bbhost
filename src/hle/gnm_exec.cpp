@@ -8,6 +8,7 @@
 #include "core/access_watch.h"
 #include "core/portable.h"
 #include "engine/frame_rate.h"
+#include "engine/graphics_patch.h"
 #include "core/host_clock.h"
 #include "core/tally.h"
 #include "host/frame_stats.h"
@@ -3487,6 +3488,7 @@ void hle_gnm_exec_histogram() {
                  static_cast<unsigned long long>(n > slow ? (g_cp_dispatch_ns[k].load() - slow_ns) / (n - slow) : 0));
     }
     host_gpu_report();
+    if (const std::string r = unread_maps_report(); !r.empty()) host_log("graphics: %s", r.c_str());
     slow_calls::final_report();
     list_resolve::report(true);
     gxvk_lists::report(true);

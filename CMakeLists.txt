@@ -1451,6 +1451,10 @@ if(UNIX)
   add_executable(look_math_test tests/look_math_test.cpp)
   target_include_directories(look_math_test PRIVATE src)
   add_test(NAME look_math_test COMMAND look_math_test)
+  # Who reads the velocity map and the small depths (engine/unread_maps.h).
+  add_executable(unread_maps_test tests/unread_maps_test.cpp)
+  target_include_directories(unread_maps_test PRIVATE src)
+  add_test(NAME unread_maps_test COMMAND unread_maps_test)
   # The game's menu font read from the dump and its glyphs rasterised
   # (host/game_font.h); skipped without the dump (BBHOST_APP0).
   add_executable(game_font_test tests/game_font_test.cpp src/host/game_font.cpp)

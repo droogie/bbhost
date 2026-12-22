@@ -10,6 +10,7 @@
 #include "core/access_watch.h"
 #include "core/tally.h"
 #include "engine/gx_resources.h"
+#include "engine/graphics_patch.h"
 #include "engine/gx_state.h"
 #include "engine/loading.h"
 #include "engine/plugin_dialog.h"
@@ -25291,7 +25292,7 @@ bool run_diagnostics_on() {
         }
         return false;
     }();
-    return on || g_keep_verts || g_keep_input || g_order_target || vb_race_on() || gxvk::census();
+    return on || g_keep_verts || g_keep_input || g_order_target || vb_race_on() || gxvk::census() || unread_maps_comparing();
 }
 
 // BBHOST_RUN_COMMIT=compare: a draw call into the digest, and a params block
@@ -29865,6 +29866,18 @@ static bool draw_impl(const GpuDraw& d) {
          (d.indirect_va && copy_version_lookup_locked(d.indirect_va, d.index_va ? 20 : 16, nullptr) == kCopyVersionStraddles))) {
         if (run_part_stop(kRunStopOrder)) return false;
         copy_versions_put_in_place_locked(kCvStraddle);
+    }
+    // BBHOST_UNREAD_MAPS=compare: whether it reads a map its view left unread.
+    if (unread_maps_comparing()) {
+        std::uint64_t colors[8] = {}, sampled[64];
+        std::size_t nsampled = 0;
+        for (int t = 0; t < 8; ++t) colors[t] = s.color[t] && s.color_mask[t] ? s.color[t]->base : 0;
+        for (int st = 0; st < 2; ++st) {
+            for (const StageImages::Image& im : stage_images[st].images) {
+                if (im.resolved && nsampled < 64) sampled[nsampled++] = image_base(im);
+            }
+        }
+        unread_maps_draw(pl.name.c_str(), colors, 8, s.depth ? s.depth->base : 0, sampled, nsampled);
     }
     // Stage 4b.1b's list mode: what it samples, noted for its splice - an image
     // that owes a clear by then is cleared before the draw, which is drawn in

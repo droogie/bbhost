@@ -692,6 +692,14 @@ Such copies are left unmade by default (`BBHOST_COPY_ELIDE=0` makes each where
 the game asks for it): on a Radeon 680M at 1920x1080 that is 4-5% more frames, on
 an RTX 4070 2-3% at 2560x1600, and at 1920x1080, where the processor is the
 limit, about as many with 1-2% less GPU time.
+**Maps nobody reads.** For motion blur the game draws the meshes that move a
+second time each frame, about thirty draws, into a velocity map over a
+half-size copy of the depth. Upscaling, frame generation and a plugin that asks
+for motion read the map as well. With `BBHOST_UNREAD_MAPS=1` a view leaves out
+the map, and the half- and quarter-size depths where nothing else reads them,
+while motion blur is off - by its setting or by a plugin's look - and none of
+the others runs (`engine/unread_maps.h`). Performance mode has always left the
+map out that way.
 A colour target a draw writes no channel of - its write mask, the game's cut to
 what the pixel shader exports, is empty - gets no blend state either. The game
 leaves blending on for targets a shader does not export: the G-buffer's puddle
@@ -2129,6 +2137,7 @@ another thread before the capture read it.
 | `BBHOST_COPYBACK_WATCH=1` | (Linux) each copy-back the command processor makes into a dynamic buffer closed to the CPU - every 4 KiB page of it in every view, inaccessible - until the copy's submission has run: a CPU access to it is counted (in the range or beside it, read or write, by which thread, the first few named) and let through one instruction at a time; a Map handing the buffer's memory out in that time is counted; a buffer the CPU reached keeps its later copy-backs on the old path; the counts in the `access watch` line |
 | `BBHOST_KNOWN_WATCH=1` | (Linux) the same watch over each vertex record of a middleware draw copied as known memory (YEBIS's, Scaleform's), from the copy until the draw's submission has run: an access in the range is the library touching bytes it keeps for the draw; the counts in the `access watch` line |
 | `BBHOST_COPY_ELIDE=compare` | the copies left unmade are made as well, and at each one's end its source is compared with its destination on the GPU: a difference is a write that reached the source unnoticed (counted and logged; `=0` makes every copy where the game asks for it) |
+| `BBHOST_UNREAD_MAPS=1`, `=compare` | the velocity map and the half- and quarter-size depths left out of the views nothing reads them in (off by default: **Maps nobody reads**, above). `compare` draws them all and counts the draws that read one where `1` would have left it out: 0 belongs in the exit report's `unread maps` line |
 | `BBHOST_TEX_FORGET=compare` | with copies left unmade: at each exchange of two targets' images the tables of views are walked whole, each entry of either target looked up in the lists the exchange goes by, and each view given the other image's is resolved again at its next binding; both counts of differences belong at 0 |
 | `BBHOST_FP_CONTRACT=1` (`ps`, `cs`) | the game's pixel and compute shaders (or one of them) reach the driver without their `NoContraction` decorations, so it may fuse a multiply and the add after it (`src/host/fp_contract.h`): what the lifts' exact arithmetic costs a GPU whose only fast multiply-add is a fused one. A pixel shader that writes its depth and the stages that make positions keep theirs |
 | `BBHOST_CB_RANGE_CHECK=1` | a lifted shader checks each dword it reads from a uniform buffer against the buffer's range (0 at or past it), and a buffer shorter than what the shader reads is bound as a uniform buffer too. By default there is no check and such a buffer is left a storage buffer (each such pipeline named once in the log, and counted in the exit report). Translations and lifts made with it are kept apart in the cache |
