@@ -12341,6 +12341,9 @@ bool read(Reader& in, PipelineRecipe& rc) {
     s.tess_quads = tf & 8;
     s.tess_cw = tf & 16;
     s.tess_native = tf & 32;
+    // A game hull draw's record not on its native hull pipeline: the LS pass's form, which no build makes now. Unread
+    // (counted with the unreadable), not built.
+    if (s.tess_hull && !s.tess_native) return false;
     rc.has_ls = tf & 64;
     rc.has_hs = tf & 128;
     rc.has_ls_fetch = tf & 256;

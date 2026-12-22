@@ -206,4 +206,7 @@ a plan hash over a grown struct) looks every such pipeline up under another
 key unless its start plans the recorded input again the way its draws do. So
 the first-start check runs on the build that ships the list, and a list
 whose records it does not take (its new recipes with the list as many as
-without) is made again on that build.
+without) is made again on that build. A game hull draw's record of the LS
+pass's form, which no build makes since v0.2.42, is left out by `merge` and
+`list`, and `pipeline_list.py check` counts it and fails, so none comes over
+from an older list or a seed's manifest.

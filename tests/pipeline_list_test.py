@@ -106,6 +106,28 @@ class PipelineListTest(unittest.TestCase):
         out, left, _plain, _patched = pl.make_list([pl.Recipe().parse(body)], progs, fetch_words=False)
         self.assertEqual((len(out), sum(left.values())), (0, 1))  # --no-fetch-words leaves it out
 
+    def test_ls_pass_hull_left_out(self):
+        """A game hull draw's record without the native flag (the LS pass's form, which bbhost no longer builds): merge
+        and list leave it out, check counts it and fails; one on its native hull pipeline stays."""
+        vs, ps = struct.pack("<2I", 1, 2), struct.pack("<I", 3)
+        def hull(key, native):
+            rc = recipe(key, 1, vs, ps)
+            tess = struct.pack("<I", 1 | pl.TESS_HULL | (pl.TESS_NATIVE if native else 0)) + bytes(9 * 4 + 16 + 8 + 48 + 8)
+            return pl.Recipe().parse(rc.body()[:-len(rc.tess)] + tess)
+        self.assertTrue(pl.ls_pass_hull(hull(1, False)))
+        self.assertFalse(pl.ls_pass_hull(hull(2, True)))
+        self.assertFalse(pl.ls_pass_hull(recipe(3, 1, vs, ps)))
+        with tempfile.TemporaryDirectory() as d:
+            a, out = Path(d) / "a.bin", Path(d) / "m.bin"
+            pl.write_file(a, 2, ORIGIN, [hull(1, False), hull(2, True), recipe(3, 1, vs, ps)])
+            sys.argv = ["pipeline_list.py", "merge", "--out", str(out), str(a)]
+            self.assertEqual(pl.main(), 0)
+            self.assertEqual(sorted(r.key for r in pl.read_file(out)[2]), [2, 3])
+            sys.argv = ["pipeline_list.py", "check", "--app0", str(Path(d) / "none"), str(a)]
+            self.assertEqual(pl.main(), 1)
+            sys.argv = ["pipeline_list.py", "check", "--app0", str(Path(d) / "none"), str(out)]
+            self.assertEqual(pl.main(), 0)
+
     def test_compute_record(self):
         """Version 4: a compute record (its program, registers, threads, images
         and samplers) reads and writes back as it was, sits beside pipelines in
