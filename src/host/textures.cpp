@@ -3726,7 +3726,7 @@ bool nodata_first_content_locked(Surface& sf) {
 
 // The surface `sf` (described from its T#: `game_fmt`, the T#'s own `tsharp_fmt`, `game_levels`) made from the file
 // instead: the file's size, levels, layers and format, sRGB as the T# asks, its levels in the image's level-major order
-// for the upload, the whole chain. The T#'s description is kept for the check that
+// for the upload, the quality drop by the same rule on its own chain. The T#'s description is kept for the check that
 // the memory still holds that texture, and the game's image's bytes for the video-memory report.
 void make_replacement(Surface& sf, std::shared_ptr<const texture_mods::Source> src, VkFormat game_fmt, VkFormat tsharp_fmt,
                       std::uint32_t game_levels) {
@@ -3752,7 +3752,7 @@ void make_replacement(Surface& sf, std::shared_ptr<const texture_mods::Source> s
     sf.pitch_e = sf.width_e;
     sf.thick = false;
     sf.pow2pad = false;
-    sf.drop = 0;
+    sf.drop = quality_drop(sf.base, i.block, sf.type, sf.tiling, i.width, i.height, i.levels, false);
     sf.levels.clear();
     std::size_t dst = 0;
     for (std::uint32_t l = 0; l < i.levels; ++l) {
@@ -4066,7 +4066,7 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
         const std::uint32_t want_drop =
             sf.gpu_written || (!g_quality_drop && !sf.drop)
                 ? sf.drop
-                : sf.repl ? 0
+                : sf.repl ? quality_drop(base, sf.block, type, tiling, sf.width, sf.height, static_cast<std::uint32_t>(sf.levels.size()), false)
                           : quality_drop(base, fi.block, type, tiling, width, height,
                                          std::max<std::uint32_t>(want_levels, static_cast<std::uint32_t>(sf.levels.size())), storage);
         // A replacement from the mods folder (Surface::repl) is compared with what the game's texture was, not with the
@@ -7257,6 +7257,14 @@ std::string texture_describe_locked(std::uint64_t base) {
     // The texture's name, as the game loaded it (its TPF entry and pack).
     if (GxResourceInfo r; gx_resource_at(base, std::max<std::size_t>(sf.total_src, 1), &r) && r.memory == base && r.name)
         out += "; name " + texture_name_text(r.name);
+    // A replacement from the mods folder: the file, and what the game's texture was.
+    if (sf.repl) {
+        char rl[320];
+        std::snprintf(rl, sizeof(rl), "; REPLACED by %s (DXGI %u, %ux%u, %u levels, %u layers) in place of the game's vkformat %d %ux%u, %u levels",
+                      sf.repl->shown.c_str(), sf.repl->info.dxgi, sf.repl->info.width, sf.repl->info.height, sf.repl->info.levels,
+                      sf.repl->info.layers, static_cast<int>(sf.repl_game_format), sf.repl_game_width, sf.repl_game_height, sf.repl_game_levels);
+        out += rl;
+    }
     return out;
 }
 
