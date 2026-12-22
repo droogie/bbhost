@@ -3489,6 +3489,7 @@ void hle_gnm_exec_histogram() {
     }
     host_gpu_report();
     if (const std::string r = unread_maps_report(); !r.empty()) host_log("graphics: %s", r.c_str());
+    if (const std::string r = host_gpu_post_tiles_report(true); !r.empty()) host_log("render: %s", r.c_str());
     slow_calls::final_report();
     list_resolve::report(true);
     gxvk_lists::report(true);

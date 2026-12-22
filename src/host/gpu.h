@@ -879,6 +879,9 @@ bool host_gpu_zpass_begin(std::uint64_t block);
 // block before.
 void host_gpu_set_predication(std::uint64_t block, unsigned op, bool draw_if_visible, bool cont);
 std::string host_gpu_occlusion_report();  // the 300-flip line; empty when off
+// BBHOST_POST_TILES: how the sun shadow's blur was drawn - since the last call, or in the whole run (`all`); empty when off
+// (render.cpp).
+std::string host_gpu_post_tiles_report(bool all);
 // The texture image heap's blocks and use (gpu.cpp).
 std::string host_gpu_image_heap_report();
 // The 5-second report's resource lines (host/textures.cpp

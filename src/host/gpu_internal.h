@@ -2484,6 +2484,26 @@ void textures_swap_target_views_locked(std::uint64_t a, std::uint64_t b);
 // when the work has run; the counts by `why` for the report.
 void copy_compare_record_locked(RtImage& a, RtImage& b, const char* why);
 std::string copy_compare_report_locked();
+// BBHOST_POST_TILES (host/post_tiles.h: the sun shadow's blur drawn only where a shadow's edge is near; the draws' part is
+// in render.cpp, the rest in post_tiles.cpp).
+int post_tiles_mode();                                    // post_tiles::Mode
+bool post_tiles_prepare();                                // any thread, once: what the functions below use; false: the device refused some of it
+VkShaderModule post_tiles_vertex_stage();                 // the stage that places a pass's tiles
+const std::vector<std::uint32_t>& post_tiles_vertex_spirv();
+const DevBuffer& post_tiles_buffer();                     // the two passes' draw arguments and lists (post_tiles::command_at, list_at)
+// The tiles of the image behind `shadow` (its size `width` x `height`, the blur's reach `reach` texels) sorted into that
+// buffer, outside a pass; false: not recorded.
+bool post_tiles_sort_locked(VkImageView shadow, std::uint32_t width, std::uint32_t height, int reach);
+// BBHOST_POST_TILES=compare: the image pass `pass` (0 or 1) is drawn whole into, of `like`'s size and format (null: none
+// could be made); `tiles`, the image the passes drew by tiles, compared with it, the differing texels counted on the GPU;
+// and the texels the first pass leaves out filled with a value no blur gives, so that nothing can read them unnoticed.
+RtImage* post_tiles_whole_locked(int pass, const RtImage& like);
+void post_tiles_compare_locked(RtImage& tiles, RtImage& whole);
+void post_tiles_stain_locked(RtImage& second);
+std::string post_tiles_compared_locked();                 // copy_compare.cpp: how many compares, how many differed
+std::vector<std::uint32_t> post_tiles_read_locked(int pass);  // a draw capture's: a pass's list as its draw finds it, header first; settles the GPU
+std::string post_tiles_share_locked(bool all);            // the tiles drawn of the image's, since the last time (all: in the run)
+std::string post_tiles_last_locked();                     // the same for the last frame alone, behind a dump's draw list
 bool copy_compare_comparable(VkFormat f);  // a format whose texels a fetch converts the same way for two images
 // Stage 7 (mw_copies.cpp): the middleware's known vertex and index bytes copied once each into a buffer of their own,
 // found again by their contents (their length and two hashes), wherever they lie now - made by the command processor
@@ -2535,6 +2555,7 @@ struct DrawRec {
     std::uint32_t shader_mask, col_format;  // CB_SHADER_MASK, SPI_SHADER_COL_FORMAT
     bool indexed;
     bool cut = false;  // its pixel stage the cutaway's twin (host/pixel_cutaway.h)
+    bool tiles = false;  // the sun shadow's blur, drawn by tiles (host/post_tiles.h): `count` is the game's quad's
     // What the geometry came from: the index buffer, the vertex bindings
     // (vertex-input draws; 0 for a draw that fetches in its shader), the
     // base vertex, and an indirect draw's arguments.

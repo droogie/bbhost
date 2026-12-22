@@ -655,6 +655,13 @@ CapturePtr capture_begin_locked(CaptureDraw&& in) {
         s.indirect_args.assign(a, a + words);
         d.indirect_va = 0;
     }
+    if (d.by_tiles) {
+        if (d.tiles.empty()) return reject("its list of tiles could not be read back");
+        if (d.count == 0) {  // no shadow's edge on the screen: no tile, nothing to replay
+            s.quiet = true;
+            return CapturePtr();
+        }
+    }
     for (int t = 0; t < 8; ++t) {
         if (d.color[t] && !d.color[t]->initialised) return reject("colour target " + std::to_string(t) + " has undefined contents");
     }
@@ -1163,6 +1170,15 @@ CapturePtr capture_begin_locked(CaptureDraw&& in) {
     m.set("draw", draw);
     m.set("vertex_input", vertex_input);
     if (d.tess.present) m.set("tessellation", tess_json);
+    if (d.by_tiles) {
+        // Drawn from an indirect command and a list the GPU wrote: replayed as the direct draw above, its vertex stage's
+        // lds_address over this blob.
+        json::Value tj = json::Value::make_object();
+        s.blob("tiles", reinterpret_cast<const std::uint8_t*>(d.tiles.data()), d.tiles.size() * 4);
+        tj.set("blob", "tiles");
+        tj.set("bytes", static_cast<std::uint64_t>(d.tiles.size() * 4));
+        m.set("tiles", tj);
+    }
     m.set("stages", stages);
     m.set("images", images);
     m.set("samplers", samplers);

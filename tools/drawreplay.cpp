@@ -40,6 +40,8 @@
 // for a constant buffer drew another draw), the domain shader as the
 // evaluation stage, and the game's own draw, whole. One captured on the LS pass
 // replays with its ring; --native DIR (gcnlift --native) draws it natively too.
+// A pass of the sun shadow's blur drawn by tiles (the manifest's "tiles") replays
+// with the host's vertex stage, as a direct draw of the list the capture holds.
 // Every run restores the guest pages and buffers from the blobs and checks
 // afterwards that the draw left them unchanged - except a storage buffer the
 // shaders store to (the manifest's "written": translate.cpp store_bound): its
@@ -1850,6 +1852,14 @@ private:
                 lds_blob_ = json::str(lds, "blob");
                 const auto& bytes = cap_.blob(lds_blob_);
                 if (bytes.empty() || bytes.size() != json::u64(lds, "bytes") || bytes.size() < sp.lds_bytes) fail("the LDS blob has the wrong size");
+                lds_ = dev_.buffer(bytes.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+                sp.lds_address = lds_.address;
+            }
+            // The sun shadow's blur by tiles (src/host/post_tiles.h): its vertex stage reads its list there.
+            if (const json::Value* tiles = cap_.m.find("tiles"); st == 0 && tiles && tiles->type == json::Value::Type::Object) {
+                lds_blob_ = json::str(*tiles, "blob");
+                const auto& bytes = cap_.blob(lds_blob_);
+                if (bytes.size() < 16 || bytes.size() != json::u64(*tiles, "bytes")) fail("the tiles' blob has the wrong size");
                 lds_ = dev_.buffer(bytes.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
                 sp.lds_address = lds_.address;
             }

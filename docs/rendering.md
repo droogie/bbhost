@@ -700,6 +700,20 @@ the map, and the half- and quarter-size depths where nothing else reads them,
 while motion blur is off - by its setting or by a plugin's look - and none of
 the others runs (`engine/unread_maps.h`). Performance mode has always left the
 map out that way.
+**The sun shadow's blur, at the shadows' edges.** The game draws the sun's
+shadow over the screen into an image of its own and softens it with two
+full-screen passes. Most of the screen is wholly lit or wholly in shadow, and
+there the passes put back what they read. With `BBHOST_POST_TILES=1` a compute
+pass sorts the image into tiles of 8x8 pixels, and the game's own pixel shader
+draws both passes over the tiles near a shadow's edge alone, to the same result
+(`host/post_tiles.h` has the rule and why it holds). Shade the game is fading
+out, from 15 m to 25 or 30 m away in the areas looked at, is a gradient and is
+drawn as an edge is, so a view with much of it saves less. The passes are drawn
+whole, as the game asks for them, in the areas that blur once instead of twice,
+while a plugin hooks draws, and wherever a pass is not what the rule was proved
+for; the exit report counts those by reason. In an F12 capture the image between
+the two passes shows older contents in the tiles that were left out: nothing but
+the second pass reads it.
 A colour target a draw writes no channel of - its write mask, the game's cut to
 what the pixel shader exports, is empty - gets no blend state either. The game
 leaves blending on for targets a shader does not export: the G-buffer's puddle
@@ -2138,6 +2152,7 @@ another thread before the capture read it.
 | `BBHOST_KNOWN_WATCH=1` | (Linux) the same watch over each vertex record of a middleware draw copied as known memory (YEBIS's, Scaleform's), from the copy until the draw's submission has run: an access in the range is the library touching bytes it keeps for the draw; the counts in the `access watch` line |
 | `BBHOST_COPY_ELIDE=compare` | the copies left unmade are made as well, and at each one's end its source is compared with its destination on the GPU: a difference is a write that reached the source unnoticed (counted and logged; `=0` makes every copy where the game asks for it) |
 | `BBHOST_UNREAD_MAPS=1`, `=compare` | the velocity map and the half- and quarter-size depths left out of the views nothing reads them in (off by default: **Maps nobody reads**, above). `compare` cannot draw both ways, since what differs is a map nothing reads: it draws them all and counts the draws that read one where `1` would have left it out, and 0 belongs in the exit report's `unread maps` line. One rule rests on the game's code alone: the effects that draw over the half-size depth (type 10001 of the effect files, eleven of the game's effects) keep the depths while one lives, and no test run has met one |
+| `BBHOST_POST_TILES=1`, `=compare` | the sun shadow's blur drawn over the tiles near a shadow's edge alone (off by default: **The sun shadow's blur, at the shadows' edges**, above). `compare` draws each pass whole as well, into images of its own, and compares the two results on the GPU: 0 differing, and 0 other draws at the second image, belong in the exit report's line, which has the share of the screen's tiles drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_POST_TILES_MUTANT=1` has the sort look at each tile alone and not around it, which `compare` must catch |
 | `BBHOST_TEX_FORGET=compare` | with copies left unmade: at each exchange of two targets' images the tables of views are walked whole, each entry of either target looked up in the lists the exchange goes by, and each view given the other image's is resolved again at its next binding; both counts of differences belong at 0 |
 | `BBHOST_FP_CONTRACT=1` (`ps`, `cs`) | the game's pixel and compute shaders (or one of them) reach the driver without their `NoContraction` decorations, so it may fuse a multiply and the add after it (`src/host/fp_contract.h`): what the lifts' exact arithmetic costs a GPU whose only fast multiply-add is a fused one. A pixel shader that writes its depth and the stages that make positions keep theirs |
 | `BBHOST_CB_RANGE_CHECK=1` | a lifted shader checks each dword it reads from a uniform buffer against the buffer's range (0 at or past it), and a buffer shorter than what the shader reads is bound as a uniform buffer too. By default there is no check and such a buffer is left a storage buffer (each such pipeline named once in the log, and counted in the exit report). Translations and lifts made with it are kept apart in the cache |

@@ -205,7 +205,9 @@ inline bool texel_exact(const Input& in, const float (*uv)[2]) {
     return true;
 }
 
-inline int check(const Input& in) {
+// The state's part: whether anything but the geometry can keep a pixel of the target from being written, or make
+// what is written there depend on what was (kNone, or why not).
+inline int state(const Input& in) {
     if ((in.mask & in.channels) != in.channels) return kMask;
     if (in.blend) return kBlend;
     if (in.depth_rejects) return kDepth;
@@ -225,7 +227,11 @@ inline int check(const Input& in) {
     }
     if (in.area_w < in.width || in.area_h < in.height) return kArea;
     if (in.feedback) return kFeedback;
-    if (in.variant_unknown) return kVariant;
+    return in.variant_unknown ? kVariant : kNone;
+}
+
+inline int check(const Input& in) {
+    if (const int f = state(in); f != kNone) return f;
     if (!in.known_vs) return kShader;
     if (const int g = geometry(in); g != kNone) return g;
     return in.bytes_unknown ? kBytes : kNone;

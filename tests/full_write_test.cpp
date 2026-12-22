@@ -82,6 +82,17 @@ void state_rules() {
     { Input t = in; t.feedback = true; CHECK_EQ(full_write::check(t), full_write::kFeedback); }
     { Input t = in; t.variant_unknown = true; CHECK_EQ(full_write::check(t), full_write::kVariant); }
     { Input t = in; t.bytes_unknown = true; CHECK_EQ(full_write::check(t), full_write::kBytes); }
+    // The state alone (full_write::state), for a caller with a rule of its own for the shaders and the geometry (the sun
+    // shadow's blur by tiles): the same answers up to them, none from them on.
+    CHECK_EQ(full_write::state(in), full_write::kNone);
+    { Input t = in; t.known_vs = false; t.simple = false; t.bytes_unknown = true; t.vertices = 0; CHECK_EQ(full_write::state(t), full_write::kNone); }
+    { Input t = in; t.mask = 0x7; CHECK_EQ(full_write::state(t), full_write::kMask); }
+    { Input t = in; t.blend = true; CHECK_EQ(full_write::state(t), full_write::kBlend); }
+    { Input t = in; t.cull = true; CHECK_EQ(full_write::state(t), full_write::kCull); }
+    { Input t = in; t.vp_w = 1919; CHECK_EQ(full_write::state(t), full_write::kViewport); }
+    { Input t = in; t.sc_h = 1079; CHECK_EQ(full_write::state(t), full_write::kScissor); }
+    { Input t = in; t.area_w = 1919; CHECK_EQ(full_write::state(t), full_write::kArea); }
+    { Input t = in; t.variant_unknown = true; CHECK_EQ(full_write::state(t), full_write::kVariant); }
     {
         Input t = in;  // bytes not known and the geometry short: the geometry is said first
         t.bytes_unknown = true;

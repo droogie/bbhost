@@ -28,6 +28,7 @@
 #include "hle/modules.h"
 #include "host/options.h"
 #include "host/plugins.h"
+#include "host/post_tiles.h"
 #include "host/scene_look.h"
 #include "host/settings.h"
 #include "host/upscaler.h"
@@ -2414,6 +2415,46 @@ void small_depths_install(ElfImage* image) {
              static_cast<unsigned long long>(counted ? kSmallDepthsDraw : kHalfEffectMake), counted ? "the small depths'" : "the half-size effect's");
 }
 
+// ---- The sun shadow's blur, its count among its constants ---------------------------
+//
+// sub_12af4b0(filter, context, params) softens the sun's shadow over the
+// screen: it fills the blur's constants, then draws the blur params +0x18
+// times - the area's Blur Count - from one image into the other and back. The
+// constants' first vector is {A, B, 0, 0}; the renderer draws the two passes of
+// a count of 2 by tiles (BBHOST_POST_TILES, host/post_tiles.h) and has to know
+// it before the first, so the count goes in the vector's last word, which the
+// shader does not read. At 0x12af602
+//
+//   vxorps    xmm0, xmm0, xmm0
+//   vmovaps   xmm1, [rbp-0x180]                 {A, B, 0, 0}
+//   vinsertps xmm0, xmm1, xmm0, 0x30            the last word: 0
+//
+// becomes the last two with the count in the zero's place (r14: params).
+constexpr std::uint64_t kBlurCount = 0x12af602;
+constexpr std::uint8_t kBlurCountBytes[18] = {0xc5, 0xf8, 0x57, 0xc0, 0xc5, 0xf8, 0x28, 0x8d, 0x80,
+                                              0xfe, 0xff, 0xff, 0xc4, 0xe3, 0x71, 0x21, 0xc0, 0x30};
+constexpr std::uint8_t kBlurCountGiven[18] = {0xc5, 0xf8, 0x28, 0x8d, 0x80, 0xfe, 0xff, 0xff,         // vmovaps xmm1, [rbp-0x180]
+                                              0xc4, 0xc3, 0x71, 0x21, 0x46, 0x18, 0x30,               // vinsertps xmm0, xmm1, [r14+0x18], 0x30
+                                              0x0f, 0x1f, 0x00};                                      // nop
+void blur_count_install(ElfImage* image) {
+    const std::uint64_t at = image->mem.slide + (kBlurCount - kPreferredGuestSlide);
+    std::uint8_t have[sizeof(kBlurCountBytes)];
+    legacy_cpu_original(at, sizeof(have), have);
+    if (std::memcmp(have, kBlurCountBytes, sizeof(have)) != 0 || legacy_cpu_meets(at, sizeof(have)) != 0) {
+        host_log("graphics: refused, 0x%llx is not where the sun shadow's blur fills its constants; it is drawn whole",
+                 static_cast<unsigned long long>(kBlurCount));
+        return;
+    }
+    const std::uint64_t page = at & ~0xfffull;
+    if (!guest_protect_rwx(&image->mem, page, 0x1000)) {
+        host_log("graphics: cannot unprotect the sun shadow's blur; it is drawn whole");
+        return;
+    }
+    std::memcpy(guest_ptr(image->mem, at), kBlurCountGiven, sizeof(kBlurCountGiven));
+    guest_protect_rx(&image->mem, page, 0x1000);
+    host_log("graphics: the sun shadow's blur says its count (0x%llx), for its tiles (BBHOST_POST_TILES)", static_cast<unsigned long long>(kBlurCount));
+}
+
 void live_install(ElfImage* image) {
     g_slide = image->mem.slide;
     light_grid_install(image);
@@ -2467,6 +2508,7 @@ void live_install(ElfImage* image) {
                  static_cast<unsigned long long>(kSsaoDraw));
     }
     if (unread_maps_mode() != unread_maps::kDrawn) small_depths_install(image);
+    if (post_tiles::mode_of(std::getenv("BBHOST_POST_TILES")) != post_tiles::kWhole) blur_count_install(image);
     if (!install_jump_hook(image, at(kFogUploadJump), at(kTableUpload), reinterpret_cast<void*>(&fog_upload_hook))) {
         host_log("graphics: refused, 0x%llx is not the fog table's jump to its upload (or no room for a stub); "
                  "fog stays as the area has it",

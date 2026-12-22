@@ -132,6 +132,10 @@ struct CaptureDraw {
     std::uint64_t index_va = 0;
     std::uint32_t index_type = 0;  // 0: 16-bit, 1: 32-bit
     std::uint64_t indirect_va = 0;
+    // The sun shadow's blur by tiles (host/post_tiles.h): its vertex stage is ours, and takes its places from a list the
+    // params' lds_address points at - the list's words as the draw finds them (post_tiles_read_locked), its header first.
+    bool by_tiles = false;
+    std::vector<std::uint32_t> tiles;
     json::Value registers;  // the decoded draw state, for provenance
     json::Value translate;  // translator options the bound modules were built with
 };
