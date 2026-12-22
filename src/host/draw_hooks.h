@@ -114,8 +114,15 @@ void count_state(Source s);
 void count_variant(Source s);
 // GxDrawObjects::edited's bits: what a hook changed in a draw the token carries.
 enum : std::uint8_t { kEditedStyle = 1, kEditedState = 2, kEditedVariant = 4, kEditedSwap = 8 };
-// An edited draw the pool committed ahead of the command processor (render.cpp lists_commit).
-void pool_committed(std::uint8_t edited);
+// The draw pool's answer for an edited draw it read (render.cpp lists_commit), counted under each kEdited* bit the
+// draw carries: `why` < 0 committed ahead of the command processor, else why not (render.cpp's ListWhy, whose first
+// values are RunStop's; one at kPoolWhys or past it is counted as the last).
+constexpr int kPoolWhys = 32;
+void pool_answer(std::uint8_t edited, int why);
+// An edited draw's token at the command processor (gnm_exec.cpp): `unfed`, stored while the pool rested (never the
+// pool's); `spliced`, the pool's commit spliced in or a run's fork's draw taken - not drawn in order.
+void cp_token(std::uint8_t edited, bool unfed, bool spliced);
+// A texture slot swapped (a draw with four swaps counts four).
 void count_swapped(Source s);
 void count_refused(const Note* plugin, Refused why);
 
@@ -138,7 +145,10 @@ void set_namer(NameFn fn);
 // object has been named; its first draw reads the code's footer.
 const char* program_name(std::uint32_t id, std::uint64_t code, const char* stage);
 
-// Exit report lines (empty when no hook was ever registered).
-std::string report();
+// Exit report lines (empty when no hook was ever registered). `pool_why`: the
+// name of a pool_answer reason (render.cpp's), for the census by edit; none,
+// the reasons by number.
+using WhyNameFn = const char* (*)(int why);
+std::string report(WhyNameFn pool_why = nullptr);
 
 }  // namespace draw_hooks

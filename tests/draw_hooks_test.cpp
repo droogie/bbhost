@@ -22,7 +22,10 @@
 //   - a refusal counted for a draw without ids after the call's section is
 //     over, while another thread removes the hook (the plugin named by a note
 //     the removal does not free);
-//   - a hook that threw, registered again, called again.
+//   - a hook that threw, registered again, called again;
+//   - the census by edit: the pool's answers and the command processor's
+//     tokens counted under each kind a draw carries, the reasons named by the
+//     caller's names (by number without them).
 #include "host/draw_hooks.h"
 
 #include "decomp/gx/draw_tags.h"
@@ -204,6 +207,28 @@ int main() {
     CHECK(rep.find("refused: style 1, state's kind 1, state taken 1, no ids 0, variant taken 1, variant past 65535 1, variant not GX's 0, "
                    "swaps too many 1, taken 1") != std::string::npos);
     if (g_failed) std::printf("report: %s\n", rep.c_str());
+
+    // The census by edit: a draw with a swap and a state id counted under both kinds, one with a swap only under
+    // its own; the command processor's tokens likewise; no line for a kind never met.
+    CHECK(rep.find("through the draw pool") == std::string::npos);
+    draw_hooks::pool_answer(draw_hooks::kEditedSwap | draw_hooks::kEditedState, 5);
+    draw_hooks::pool_answer(draw_hooks::kEditedSwap, -1);
+    draw_hooks::pool_answer(draw_hooks::kEditedSwap, 5);
+    draw_hooks::pool_answer(draw_hooks::kEditedSwap, 99);  // (past the reasons: counted as the last)
+    draw_hooks::cp_token(draw_hooks::kEditedSwap | draw_hooks::kEditedState, false, false);
+    draw_hooks::cp_token(draw_hooks::kEditedSwap, true, false);
+    draw_hooks::cp_token(draw_hooks::kEditedSwap, false, true);
+    {
+        const std::string named = draw_hooks::report([](int why) -> const char* { return why == 5 ? "images" : nullptr; });
+        CHECK(named.find("plugin draws: textures swapped, through the draw pool: tokens at the command processor 3 (stored while the pool "
+                         "rested 1, spliced 1); read by the pool 4, committed 1 (25.0%); not, by why: images 2; 31 1;") != std::string::npos);
+        CHECK(named.find("plugin draws: other state, through the draw pool: tokens at the command processor 1 (stored while the pool rested "
+                         "0, spliced 0); read by the pool 1, committed 0 (0.0%); not, by why: images 1;") != std::string::npos);
+        CHECK(named.find("plugin draws: restyled, through") == std::string::npos && named.find("a shader variant, through") == std::string::npos);
+        if (g_failed) std::printf("report: %s\n", named.c_str());
+        const std::string numbered = draw_hooks::report();
+        CHECK(numbered.find("read by the pool 4, committed 1 (25.0%); not, by why: 5 2; 31 1;") != std::string::npos);
+    }
 
     // A plugin off is not called; on again, it is.
     draw_hooks::plugin_on("beta", false);

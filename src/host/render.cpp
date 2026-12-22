@@ -110,6 +110,7 @@ bool hs_constant_factors(const gcn::Program& p, float out[6]);
 
 void publish_memo_report();  // BBHOST_RUN_LOOKUPS: the run's publications (below, beside publish_run_targets_locked)
 std::string mw_known_compare_report();  // BBHOST_SF_KNOWN_VERTEX=2's counts (below, beside recorded_compare_locked)
+const char* list_why_name(int why);  // the draw pool's reason `why` by name (below, with them)
 
 namespace gpu {
 // Stage 4's S4 (BBHOST_GXVK_LISTS_TESS): whether the draw pool commits the
@@ -16813,7 +16814,7 @@ void render_report() {
     {
         // One line at a time: a log line holds 1,024 bytes.
         std::string rep = gx_state_report();
-        if (const std::string hooks = draw_hooks::report(); !hooks.empty()) rep += "\n" + hooks;
+        if (const std::string hooks = draw_hooks::report(&::list_why_name); !hooks.empty()) rep += "\n" + hooks;
         for (std::size_t at = 0; at < rep.size();) {
             const std::size_t nl = rep.find('\n', at);
             host_log("%s", rep.substr(at, nl == std::string::npos ? std::string::npos : nl - at).c_str());
@@ -33842,6 +33843,7 @@ enum ListWhy : int {
 };
 const char* const kListWhyName[kListWhys - kRunStops] = {"late", "kind", "configuration", "targets", "an old publication", "busy", "notes", "failed",
                                                           "nothing"};
+static_assert(kListWhys <= draw_hooks::kPoolWhys, "the census by edit counts every reason apart");
 // Why a draw was drawn in order at its token.
 enum SpliceWhy : int {
     kSwNotCommitted,  // the pool did not commit it (ListWhy)
@@ -34015,6 +34017,11 @@ const std::uint32_t* run_names_of(const RunTargets& m);
 void pass_restart_locked(VkRenderingFlags flags);
 
 }  // namespace
+
+// A commit's reason by name (render_report: the plugins' census by edit, host/draw_hooks.h).
+const char* list_why_name(int why) {
+    return why >= 0 && why < kRunStops ? kRunStopName[why] : why >= kRunStops && why < kListWhys ? kListWhyName[why - kRunStops] : "other";
+}
 
 namespace {
 // publish_run_targets_locked's memo (BBHOST_RUN_LOOKUPS, host/run_lookups.h):
@@ -34279,6 +34286,7 @@ void lists_commit(std::uint64_t id) {
     };
     if (timed) c.t0.store(tsc0, std::memory_order_relaxed);
     bool pinned = false;
+    std::uint8_t edited = 0;  // a plugin's edits to its draw (GxDrawObjects::edited), once its slot is read
     const auto finish = [&](int why) {
         // The slot given back first: a committed record says the pool reads
         // its slot no more (the command processor's take then needs no CAS).
@@ -34287,6 +34295,7 @@ void lists_commit(std::uint64_t id) {
         c.why = why;
         if (why < 0) ++counts.committed;
         else ++counts.why[why];
+        if (edited) [[unlikely]] draw_hooks::pool_answer(edited, why);  // the census by edit (host/draw_hooks.h)
         counts.ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
         if (++counts.n >= 64 || t_commit_sink.nused >= BumpSink::kSlots / 2) commit_counts_flush();
         if (timed) {
@@ -34308,6 +34317,7 @@ void lists_commit(std::uint64_t id) {
     if (!hle_gx_native_pin_copy(id, in, o, &own_records)) return finish(kLwLate);
     lap(kCpPin);
     pinned = true;
+    edited = o.edited;
     // (Its records copied for this thread: the slot given back now, so the command processor's take never waits for
     // the commit - a draw it reaches first is drawn in order.)
     if (own_records) {
@@ -34430,7 +34440,6 @@ void lists_commit(std::uint64_t id) {
         g_tess_list_commits.fetch_add(1, std::memory_order_relaxed);
         g_tess_list_patches.fetch_add(tess_draw.count, std::memory_order_relaxed);
     }
-    if (o.edited) draw_hooks::pool_committed(o.edited);  // a plugin's edited draw, committed by the pool
     finish(-1);
 }
 }  // namespace gpu

@@ -15,6 +15,7 @@
 #include "hle/modules.h"
 #include "host/cp_handover.h"
 #include "host/host_lists.h"
+#include "host/draw_hooks.h"
 #include "host/gxvk_list_token.h"
 #include "host/host_completions.h"
 #include "host/label_landing.h"
@@ -2222,6 +2223,10 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 if (in && !committed && fed && gxvk_lists::splice() && !list_resolve::commit_draws() && host_gpu_splice(token_id)) {
                     committed = true;
                     g_draws.fetch_add(1);
+                }
+                // A plugin's edited draw (host/draw_hooks.h): the census by edit - its token, the pool's or not.
+                if (in && draw_hooks::on()) [[unlikely]] {
+                    if (const GxDrawObjects* o = hle_gx_trace_objects(); o && o->edited) draw_hooks::cp_token(o->edited, !fed, committed);
                 }
                 if (in && !committed) {
                     const bool lists_census = gxvk_lists::census() && !list_resolve::commit_draws();

@@ -339,11 +339,32 @@ void count_restyled(Source s) {
 void count_state(Source s) {
     if (Reader* r = reader()) bump(r->state[s]);
 }
-std::atomic<std::uint64_t> g_pool_edited[5];  // committed by the pool: any edit, then by kEdited* bit
-void pool_committed(std::uint8_t edited) {
-    g_pool_edited[0].fetch_add(1, std::memory_order_relaxed);
-    for (int b = 0; b < 4; ++b)
-        if (edited >> b & 1) g_pool_edited[1 + b].fetch_add(1, std::memory_order_relaxed);
+// The edited draws' way through the pool and the command processor, by kEdited* bit: tokens the command processor
+// reached, of them stored while the pool rested and spliced; draws the pool read, committed, and why not.
+struct PoolCensus {
+    std::atomic<std::uint64_t> tokens{0}, unfed{0}, spliced{0}, read{0}, committed{0}, why[kPoolWhys] = {};
+};
+constexpr int kEditBits = 4;
+PoolCensus g_census[kEditBits];
+void pool_answer(std::uint8_t edited, int why) {
+    for (int b = 0; b < kEditBits; ++b) {
+        if (!(edited >> b & 1)) continue;
+        PoolCensus& c = g_census[b];
+        c.read.fetch_add(1, std::memory_order_relaxed);
+        if (why < 0)
+            c.committed.fetch_add(1, std::memory_order_relaxed);
+        else
+            c.why[std::min(why, kPoolWhys - 1)].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+void cp_token(std::uint8_t edited, bool unfed, bool spliced) {
+    for (int b = 0; b < kEditBits; ++b) {
+        if (!(edited >> b & 1)) continue;
+        PoolCensus& c = g_census[b];
+        c.tokens.fetch_add(1, std::memory_order_relaxed);
+        if (unfed) c.unfed.fetch_add(1, std::memory_order_relaxed);
+        if (spliced) c.spliced.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 void count_variant(Source s) {
     if (Reader* r = reader()) bump(r->variant[s]);
@@ -387,7 +408,7 @@ const char* program_name(std::uint32_t id, std::uint64_t code, const char* stage
     return name;
 }
 
-std::string report() {
+std::string report(WhyNameFn pool_why) {
     {
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_ever) return {};
@@ -427,7 +448,7 @@ std::string report() {
         sw += swapped[s];
     }
     len += std::snprintf(buf + len, sizeof buf - static_cast<std::size_t>(len),
-                         "; dropped %llu, restyled %llu, other state %llu, a shader variant %llu, textures swapped %llu; refused: style %llu, "
+                         "; dropped %llu, restyled %llu, other state %llu, a shader variant %llu, texture slots swapped %llu; refused: style %llu, "
                          "state's kind %llu, state taken %llu, no ids %llu, variant taken %llu, variant past 65535 %llu, variant not GX's "
                          "%llu, swaps too many %llu, taken %llu, not GX's %llu, empty slot %llu, gone %llu, another kind %llu; on threads past "
                          "the table %llu",
@@ -442,15 +463,30 @@ std::string report() {
                          static_cast<unsigned long long>(refused[kRefusedSwapGone]), static_cast<unsigned long long>(refused[kRefusedSwapType]),
                          static_cast<unsigned long long>(g_unread.load(std::memory_order_relaxed)));
     std::string out = buf;
-    std::snprintf(buf, sizeof buf,
-                  "\nplugin draws: edited draws the pool committed ahead of the command processor %llu (restyled %llu, other state %llu, "
-                  "a shader variant %llu, textures swapped %llu)",
-                  static_cast<unsigned long long>(g_pool_edited[0].load(std::memory_order_relaxed)),
-                  static_cast<unsigned long long>(g_pool_edited[1].load(std::memory_order_relaxed)),
-                  static_cast<unsigned long long>(g_pool_edited[2].load(std::memory_order_relaxed)),
-                  static_cast<unsigned long long>(g_pool_edited[3].load(std::memory_order_relaxed)),
-                  static_cast<unsigned long long>(g_pool_edited[4].load(std::memory_order_relaxed)));
-    out += buf;
+    // The census by edit: a line each for the kinds met (a draw with two kinds is in both).
+    static const char* const kEditName[kEditBits] = {"restyled", "other state", "a shader variant", "textures swapped"};
+    for (int b = 0; b < kEditBits; ++b) {
+        const PoolCensus& c = g_census[b];
+        const std::uint64_t tokens = c.tokens.load(std::memory_order_relaxed), read = c.read.load(std::memory_order_relaxed);
+        if (!tokens && !read) continue;
+        const std::uint64_t committed = c.committed.load(std::memory_order_relaxed);
+        len = std::snprintf(buf, sizeof buf,
+                            "plugin draws: %s, through the draw pool: tokens at the command processor %llu (stored while the pool rested "
+                            "%llu, spliced %llu); read by the pool %llu, committed %llu (%.1f%%); not, by why:",
+                            kEditName[b], static_cast<unsigned long long>(tokens),
+                            static_cast<unsigned long long>(c.unfed.load(std::memory_order_relaxed)),
+                            static_cast<unsigned long long>(c.spliced.load(std::memory_order_relaxed)), static_cast<unsigned long long>(read),
+                            static_cast<unsigned long long>(committed), read ? 100.0 * static_cast<double>(committed) / static_cast<double>(read) : 0.0);
+        for (int w = 0; w < kPoolWhys && len > 0 && len < static_cast<int>(sizeof buf) - 48; ++w) {
+            const std::uint64_t v = c.why[w].load(std::memory_order_relaxed);
+            if (!v) continue;
+            const char* name = pool_why ? pool_why(w) : nullptr;
+            len += name ? std::snprintf(buf + len, sizeof buf - static_cast<std::size_t>(len), " %s %llu;", name, static_cast<unsigned long long>(v))
+                        : std::snprintf(buf + len, sizeof buf - static_cast<std::size_t>(len), " %d %llu;", w, static_cast<unsigned long long>(v));
+        }
+        out += "\n";
+        out += buf;
+    }
     std::snprintf(buf, sizeof buf,
                   "plugin draws: the render queue's GX contexts met %u (a table of %u; chunks without a slot %llu); GX's shader objects "
                   "met %llu, named %llu, past the table %llu",
