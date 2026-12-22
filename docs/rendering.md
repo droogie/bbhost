@@ -621,6 +621,26 @@ instead of 12.4 at 1920x1080. Other drivers keep every image in `GENERAL` until
 they are measured; `BBHOST_DEPTH_LAYOUTS=1` uses the layouts on any device,
 `=0` on none. A depth target a draw samples while drawing into it would go back
 to `GENERAL` for good; no place has had one.
+**Copies left unmade.** The game copies whole colour targets into others of
+their shape several times a frame: the scene for the passes that bend it, the
+steps of the post-processing chain. Such a copy is a transfer between passes,
+which ends the open one and has the GPU wait on both sides of it, and few are
+needed as copies: their readers come while the source still holds the same
+picture, or the source is cleared before anyone draws into it. So a whole copy
+between two targets alike is noted, not made (`host/copy_elide.h`). What
+samples the destination binds the source; the copy is made only once the
+source is about to be drawn into or something needs the destination's own
+image; and where the source is overwritten whole first, the two targets
+exchange their images. The views the draws name by their GX ids change sides
+with them, and the draw pool, whose draws are recorded up to a frame ahead of
+their place, takes the view that place will have: two targets that exchange
+images once a frame take turns (`host/id_view_table.h`). bbhost's own passes -
+the upscaler, the reflections, frame generation - use a target's image and no
+binding of it, so they have what is owed to it made first.
+Such copies are left unmade by default (`BBHOST_COPY_ELIDE=0` makes each where
+the game asks for it): on a Radeon 680M at 1920x1080 that is 4-5% more frames, on
+an RTX 4070 2-3% at 2560x1600, and at 1920x1080, where the processor is the
+limit, about as many with 1-2% less GPU time.
 A colour target a draw writes no channel of - its write mask, the game's cut to
 what the pixel shader exports, is empty - gets no blend state either. The game
 leaves blending on for targets a shader does not export: the G-buffer's puddle
@@ -748,7 +768,7 @@ path at all:
 | Menus (Scaleform) | native draw building from the HAL |
 | Fills and copies without a shader | recognised and performed directly |
 | Other compute dispatches | native: built at a token from the engine's objects (GX's compute stage, the particles' counters with it; YEBIS's state) or the user data its writers set (GX's own passes); the game's shaders |
-| Clears and target copies | native: tokens from GX's calls, in the view's terms |
+| Clears and target copies | native: tokens from GX's calls, in the view's terms; a whole copy is left unmade while its source keeps the picture |
 | Occlusion queries | native: tokens from GX's calls, measured by the renderer's own queries |
 | Pipeline drains | native: barrier tokens from GX's calls |
 | Labels and fences the game waits on | emulated: recorded by the command processor, written by the host once their submission has run (GPU fills on Windows for now) |
@@ -2019,6 +2039,8 @@ another thread before the capture read it.
 | `BBHOST_COPYBACK_WATCH=1` | (Linux) each copy-back the command processor makes into a dynamic buffer closed to the CPU - every 4 KiB page of it in every view, inaccessible - until the copy's submission has run: a CPU access to it is counted (in the range or beside it, read or write, by which thread, the first few named) and let through one instruction at a time; a Map handing the buffer's memory out in that time is counted; a buffer the CPU reached keeps its later copy-backs on the old path; the counts in the `access watch` line |
 | `BBHOST_KNOWN_WATCH=1` | (Linux) the same watch over each vertex record of a middleware draw copied as known memory (YEBIS's, Scaleform's), from the copy until the draw's submission has run: an access in the range is the library touching bytes it keeps for the draw; the counts in the `access watch` line |
 | `BBHOST_SF_KNOWN_VERTEX=2`, `BBHOST_WRAPPER_KNOWN=2` | Scaleform's vertex records through the mirror of its mesh cache as before (the wrapper's own draws': read in place as before), each checked against the copy the default makes: its bytes against what the old way binds (a snapshot's copy, else guest memory), and its range against the draw's highest vertex read again from every index; the counts on the `render:` line after the middleware's, the first differences logged; with it, a vertex record bound from a copy version or a window is an error on the exit report's line |
+| `BBHOST_COPY_ELIDE=compare` | the copies left unmade are made as well, and at each one's end its source is compared with its destination on the GPU: a difference is a write that reached the source unnoticed (counted and logged; `=0` makes every copy where the game asks for it) |
+| `BBHOST_TEX_FORGET=compare` | with copies left unmade: at each exchange of two targets' images the tables of views are walked whole, each entry of either target looked up in the lists the exchange goes by, and each view given the other image's is resolved again at its next binding; both counts of differences belong at 0 |
 | `BBHOST_FP_CONTRACT=1` (`ps`, `cs`) | the game's pixel and compute shaders (or one of them) reach the driver without their `NoContraction` decorations, so it may fuse a multiply and the add after it (`src/host/fp_contract.h`): what the lifts' exact arithmetic costs a GPU whose only fast multiply-add is a fused one. A pixel shader that writes its depth and the stages that make positions keep theirs |
 | `BBHOST_CB_RANGE_CHECK=1` | a lifted shader checks each dword it reads from a uniform buffer against the buffer's range (0 at or past it), and a buffer shorter than what the shader reads is bound as a uniform buffer too. By default there is no check and such a buffer is left a storage buffer (each such pipeline named once in the log, and counted in the exit report). Translations and lifts made with it are kept apart in the cache |
 | `BBHOST_MW_COPIES=0` | the middleware's known vertex and index bytes copied at each draw that reads them, not once by their contents |

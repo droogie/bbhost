@@ -2486,11 +2486,11 @@ void copy_elide_touch_locked(std::uint64_t base, int touch);  // before `touch` 
 void copy_elide_bound_locked(std::uint64_t base);
 void copy_elide_flush_locked();                             // every pending copy made now
 std::string copy_elide_report_locked();
-void copy_elide_decide(bool integrated);  // BBHOST_COPY_ELIDE, or the default for the device chosen (render.cpp): said once
+void copy_elide_decide();                                   // BBHOST_COPY_ELIDE, or the default (render.cpp): said once
 RtImage* rt_at_locked(std::uint64_t base);                  // g_rts' target at `base`, else g_snapshots' snapshot, else null
 extern thread_local bool t_elide_lookup;                    // draw_impl's target lookups are on (an attachment bound is a write)
 // The targets at `a` and `b` exchanged their images: their sampled views go with
-// them, and the view memos forget what a T# at either base resolved to (textures.cpp).
+// them, and what the view memos keep of a T# at either base becomes the other image's (textures.cpp).
 void textures_swap_target_views_locked(std::uint64_t a, std::uint64_t b);
 // BBHOST_COPY_ELIDE=compare (copy_compare.cpp): `a` and `b` (one shape and
 // format) compared texel by texel on the GPU, the differing texels counted

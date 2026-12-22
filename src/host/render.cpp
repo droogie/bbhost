@@ -173,8 +173,8 @@ bool rt_dcc_listed() {
     }();
     return listed;
 }
-// BBHOST_COPY_ELIDE: 0 every copy made where asked (the default), 1 copies left unmade, 2 compare (below, with the ledger).
-// BBHOST_COPY_ELIDE as set - 0, 1, compare (2) - or -1 when it is not (copy_elide_decide: the device's default).
+// BBHOST_COPY_ELIDE as set - 0 every copy made where asked, 1 copies left unmade (the default), compare (2: below, with the
+// ledger) - or -1 when it is not (copy_elide_decide).
 int copy_elide_env() {
     static const int mode = [] {
         const char* e = std::getenv("BBHOST_COPY_ELIDE");
@@ -17594,7 +17594,7 @@ bool record_target_copy_raw_locked(RtImage& src, RtImage& dst, std::uint32_t wid
 // well; at each pending copy's end the source is compared with the
 // destination on the GPU (copy_compare.cpp) - a difference is a write that
 // reached the source without the ledger, counted and logged. Unset, the
-// default (copy_elide_decide): 1 on an integrated GPU, 0 elsewhere.
+// default (copy_elide_decide): 1.
 int g_copy_elide = 0;  // copy_elide_decide, at the device's choice, before anything is drawn
 int copy_elide_mode() { return g_copy_elide; }
 copy_elide::Ledger g_elide(16);  // under g.mu
@@ -17632,22 +17632,20 @@ thread_local bool t_elide_lookup = false;  // a draw's target lookups (draw_impl
 // exchanged for the images (the destination's is never made); else the copy is made there, before the pass begins.
 bool g_elide_draws = false;  // copy_elide_decide
 
-// BBHOST_COPY_ELIDE, or when it is not set the default for the device chosen: on for an integrated GPU, whose video
-// memory is system RAM and whose bandwidth the copies take (+4-5% on a Radeon 680M at 1080p), off elsewhere for now: a
-// discrete GPU at 1080p is mostly limited by the CPU, where elision has not been shown to pay yet. Decided once, before
-// anything is drawn, and said once.
-void copy_elide_decide(bool integrated) {
+// BBHOST_COPY_ELIDE, or when it is not set the default: on. An integrated GPU has back the system RAM's bandwidth the
+// copies take (+4-5% on a Radeon 680M at 1080p), a discrete one the passes they split: on an RTX 4070
+// +2-3% at 2560x1600, and at 1080p, where the processor is the limit, -0.6 to +1.4% with 1-2% less GPU time.
+// Decided once, before anything is drawn, and said once.
+void copy_elide_decide() {
     static bool decided = false;
     if (decided) return;
     decided = true;
     const int env = copy_elide_env();
-    g_copy_elide = env >= 0 ? env : integrated ? 1 : 0;
+    g_copy_elide = env >= 0 ? env : 1;
     const char* const e = std::getenv("BBHOST_COPY_ELIDE_DRAWS");
     g_elide_draws = g_copy_elide && !(e && e[0] == '0');
     host_log("render: copy elision %s (%s)", g_copy_elide == 2 ? "in compare mode" : g_copy_elide ? "on" : "off",
-             env >= 0          ? "BBHOST_COPY_ELIDE"
-             : integrated      ? "the default for an integrated GPU; BBHOST_COPY_ELIDE=0 turns it off"
-                               : "the default for a GPU that is not integrated; BBHOST_COPY_ELIDE=1 turns it on");
+             env >= 0 ? "BBHOST_COPY_ELIDE" : "the default; BBHOST_COPY_ELIDE=0 turns it off");
 }
 thread_local std::uint64_t t_elide_bound[9];  // the draw's noted attachments (bases)
 thread_local int t_elide_bound_n = 0;

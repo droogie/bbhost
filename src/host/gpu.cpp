@@ -5244,7 +5244,7 @@ bool init_locked() {
             g_va_keep_driver = g.has_address_report;
         }
         g.integrated = c.type_rank == 3;
-        copy_elide_decide(g.integrated);
+        copy_elide_decide();
         g.tight = memory_tight(c);
         {
             int unknown = -1;
