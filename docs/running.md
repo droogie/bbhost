@@ -237,8 +237,9 @@ name box starts from `[player] name`, which the first key typed replaces;
 ## Logs
 
 bbhost logs to standard error. The packages' `run-bbhost.bat` (Windows) and
-`run-bbhost.sh` (Linux) write each session's log to `logs/`. A bug report is
-most useful with that log attached.
+`run-bbhost.sh --log` (Linux) write the session's log to `logs/`. A bug report
+is most useful with that log attached. `run-bbhost.sh` without `--log` leaves a
+file there only when there was something to report, a crash for one.
 
 The game's own prints go to the console too. A line it prints over and over
 (YEBIS's depth-of-field error in parts of Cainhurst comes every frame) is
@@ -262,8 +263,8 @@ started with (`run-bbhost.bat`'s), the terminal it was started from, or else a
 console window of its own, all only while the log is on. A crash's report, and
 a lost device's, are still written to wherever the log would go. `BBHOST_LOG=1`
 keeps the log with tooling off (a test measuring with tooling off that still
-reads the log). Turn it on, or start with `run-bbhost.bat`, when reporting a
-problem.
+reads the log), and so does `--log`. Turn it on, or start with `run-bbhost.bat`
+or `run-bbhost.sh --log`, when reporting a problem.
 
 ## Troubleshooting
 
