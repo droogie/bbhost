@@ -7,6 +7,7 @@
 #include "host/detile.h"
 #include "host/gpu_internal.h"
 #include "host/heap_compact.h"
+#include "host/id_view_table.h"
 #include "host/nativeplus.h"
 #include "host/settings.h"
 #include "host/texture_quality.h"
@@ -1964,12 +1965,9 @@ struct ViewMemoEntry {
 constexpr std::size_t kViewMemoSlots = 4096;  // a world run keeps about a thousand descriptors live
 constexpr int kViewMemoProbes = 8;
 std::vector<ViewMemoEntry> g_view_memo(kViewMemoSlots);
-// Each entry's addresses beside it, written with it (textures_forget_target_memos_locked): the T#'s base, and its first
-// two words read as an address.
-struct ViewMemoBases {
-    std::uint64_t base = 0, vbase = 0;
-};
-std::vector<ViewMemoBases> g_view_memo_bases(kViewMemoSlots);
+// The entries that name a render target's view (textures_forget_target_memos_locked).
+id_views::TargetPlaces<kViewMemoSlots> g_view_memo_targets;
+// A T#'s first two words read as an address.
 inline std::uint64_t words_vbase(const std::uint32_t* w) {
     return static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xff) << 32);
 }
@@ -4444,12 +4442,12 @@ VkImageView texture_view(const std::uint32_t* w, bool storage, bool& dims_ok, st
     free_slot->dims_ok = dims_ok;
     std::memcpy(free_slot->w, w, static_cast<std::size_t>(nw) * 4);
     if (nw < 8) std::memset(free_slot->w + nw, 0, (8 - nw) * 4);
-    g_view_memo_bases[static_cast<std::size_t>(free_slot - g_view_memo.data())] = {tsharp_base(free_slot->w), words_vbase(free_slot->w)};
+    if (!free_slot->sf) g_view_memo_targets.note(static_cast<std::size_t>(free_slot - g_view_memo.data()));
     return view;
 }
 
-// The memo keyed by a shader-resource view's id. Direct-mapped by
-// id; an entry lives while the view epoch it was made in is current, like the
+// The memo keyed by a shader-resource view's id. Two places an
+// id (host/id_view_table.h); an entry lives while the view epoch it was made in is current, like the
 // words memo's. A miss resolves through the words (texture_view_uncached),
 // which also names the surface to keep fresh.
 // Stage 2 (BBHOST_GXVK_IMAGES=1) makes the entry the view's handle: one line that also carries the pipeline key's
@@ -4484,9 +4482,8 @@ struct alignas(64) IdViewEntry {
     std::uint64_t base = 0;
 };
 static_assert(sizeof(IdViewEntry) == 64, "an entry is one line");
-constexpr std::size_t kIdViewSlots = 8192;
-IdViewEntry g_id_views[kIdViewSlots];
-std::uint64_t g_id_view_bases[kIdViewSlots];  // each entry's base, written with it (textures_forget_target_memos_locked)
+IdViewEntry g_id_views[id_views::kPlaces];
+id_views::TargetPlaces<id_views::kPlaces> g_id_view_targets;  // those of render targets (textures_forget_target_memos_locked)
 // Stage 4b.1a's readers' copy of each entry's key and view (texture_view_find), written with the entry under
 // cache_rw's lock and nowhere else: the command processor writes an entry's own line at every refresh (refreshed,
 // fast, static_epoch, recheck_ms, key_dim), and a reader on that line took it from the command processor's cache
@@ -4502,24 +4499,25 @@ struct IdViewPub {
     std::uint64_t base = 0;
     std::uint64_t made = 0;  // its publication's number (the older way is published over)
 };
-// Two ways an entry's slot: the command processor's entries are direct-mapped
-// by id, and two views whose ids share a slot took turns in it - each time the
+// Two ways a set, as many as the places of the entries that share its bits:
+// with one, two views whose ids shared it took turns in it - each time the
 // other was published, a pool's draw of the first found another view there
 // and was refused ('images'). Written under the readers' lock, exclusive.
 constexpr std::size_t kIdViewWays = 2;
-IdViewPub g_id_views_pub[kIdViewSlots][kIdViewWays];
+constexpr std::size_t kIdViewSets = id_views::kPlaces / kIdViewWays;
+IdViewPub g_id_views_pub[kIdViewSets][kIdViewWays];
 std::uint64_t g_id_views_pub_made = 0;  // (the command processor's)
-// The way of slot `i` that holds `id`'s publication, or null.
+// The way that holds `id`'s publication, or null.
 inline const IdViewPub* id_view_pub(std::uint32_t id) {
-    const IdViewPub* const ways = g_id_views_pub[id & (kIdViewSlots - 1)];
+    const IdViewPub* const ways = g_id_views_pub[id & (kIdViewSets - 1)];
     for (std::size_t k = 0; k < kIdViewWays; ++k) {
         if (ways[k].id == id) return &ways[k];
     }
     return nullptr;
 }
-// The command processor publishes entry `e` (its id's slot): into the way that holds its id, else the older.
+// The command processor publishes entry `e` (its id's set): into the way that holds its id, else the older.
 void id_view_publish(const IdViewPub& e) {
-    IdViewPub* const ways = g_id_views_pub[e.id & (kIdViewSlots - 1)];
+    IdViewPub* const ways = g_id_views_pub[e.id & (kIdViewSets - 1)];
     IdViewPub* to = &ways[0];
     for (std::size_t k = 0; k < kIdViewWays; ++k) {
         if (ways[k].id == e.id) {
@@ -4593,7 +4591,6 @@ void images_refresh(IdViewEntry& e, bool skip) {
 VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool storage, bool& dims_ok, std::uint32_t& dim, bool& arrayed,
                                bool shader_arrayed, bool r128, std::uint32_t* slot, std::uint64_t* base) {
     const std::uint8_t flags = static_cast<std::uint8_t>((storage ? 1 : 0) | (shader_arrayed ? 2 : 0) | (r128 ? 4 : 0));
-    IdViewEntry& e = g_id_views[id & (kIdViewSlots - 1)];
     if (t_run_draw && t_run_draw->list) [[unlikely]] {
         // Stage 4b.1b's list mode, under the readers' lock (out of line: the
         // pool's draws only): the entry as it was made (its view, dims, surface
@@ -4613,7 +4610,7 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
                 // (BBHOST_GXVK_LISTS_TIMES: why - none published in its slot, other views' there, or its own with other
                 // flags.)
                 if (gxvk_lists::times()) {
-                    const IdViewPub* const ways = g_id_views_pub[id & (kIdViewSlots - 1)];
+                    const IdViewPub* const ways = g_id_views_pub[id & (kIdViewSets - 1)];
                     const int why = pub ? 2 : ways[0].id || ways[1].id ? 1 : 0;
                     g_list_view_stop_why[why].fetch_add(1, std::memory_order_relaxed);
                 }
@@ -4629,6 +4626,7 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
             return found;
         }();
     }
+    IdViewEntry& e = id_views::find(g_id_views, id);
     // A target a copy left unmade into (BBHOST_COPY_ELIDE) binds its source's image until the copy is made: resolved
     // again (by its T#'s base, which stage 2's entries keep), and not remembered.
     const bool elided = e.id == id && !e.sf && copy_elide_live() && (g_images_mode ? copy_elide_hides(e.base) : copy_elide_hides_tsharp(w));
@@ -4691,6 +4689,8 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
     // again at every bind).
     if (view != VK_NULL_HANDLE && !g_last_view_no_memo) {
         cache_rw::Write cw(cache_rw::kViews);  // stage 4b.1a's readers see the entry whole
+        // (Its entry, or the place it gets: not always the one looked at above.)
+        IdViewEntry& e = id_views::place(g_id_views, id, static_cast<std::uint32_t>(g_view_epoch));
         e = IdViewEntry{};
         e.id = id;
         e.flags = flags;
@@ -4707,7 +4707,7 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
             if (g.bindless) e.slot = bindless_view_slot_locked(view, storage);
             e.base = tsharp_base(w);
         }
-        g_id_view_bases[id & (kIdViewSlots - 1)] = e.base;
+        if (!e.sf) g_id_view_targets.note(static_cast<std::size_t>(&e - g_id_views));
         if (cache_rw::g_readers.load(std::memory_order_relaxed)) {
             IdViewPub pub;
             pub.id = e.id;
@@ -4731,14 +4731,14 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
 }
 
 void texture_view_splice_prefetch(std::uint32_t id) {
-    const IdViewEntry& e = g_id_views[id & (kIdViewSlots - 1)];
+    const IdViewEntry& e = id_views::find(g_id_views, id);
     if (e.sf) __builtin_prefetch(&e.sf->pending);
 }
 
 std::atomic<std::uint64_t> g_splice_view_why[kSpliceViewWhys] = {};
 std::atomic<std::uint64_t> g_splice_view_again[2] = {};
 bool texture_view_splice_ok(std::uint32_t id, std::uint8_t flags, VkImageView view) {
-    IdViewEntry& e = g_id_views[id & (kIdViewSlots - 1)];
+    IdViewEntry& e = id_views::find(g_id_views, id);
     const auto no = [](int why) {
         g_splice_view_why[why].fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -4796,7 +4796,7 @@ VkImageView texture_view_find(std::uint32_t id, std::uint8_t flags) {
 
 bool texture_key_dims_by_id(std::uint32_t id, std::uint8_t flags, bool depth, std::uint32_t& dim, bool& arrayed) {
     if (t_run_draw && t_run_draw->list) return false;  // stage 4b.1b: key_dim is written without the readers' lock
-    const IdViewEntry& e = g_id_views[id & (kIdViewSlots - 1)];
+    const IdViewEntry& e = id_views::find(g_id_views, id);
     if (e.id != id || e.epoch != static_cast<std::uint32_t>(g_view_epoch) || e.flags != flags || e.key_dim == kNoKeyDim) return false;
     dim = e.key_dim & (depth ? 0xffu : 0x7fffffffu);  // a depth compare's has no texel kind (image_dim_of)
     arrayed = (e.key_dim >> 31) != 0;
@@ -4805,13 +4805,13 @@ bool texture_key_dims_by_id(std::uint32_t id, std::uint8_t flags, bool depth, st
 
 void texture_key_dims_note(std::uint32_t id, std::uint8_t flags, std::uint32_t dim, bool arrayed) {
     if (t_run_draw && t_run_draw->list) return;  // (the command processor's to note)
-    IdViewEntry& e = g_id_views[id & (kIdViewSlots - 1)];
+    IdViewEntry& e = id_views::find(g_id_views, id);
     if (e.id == id && e.epoch == static_cast<std::uint32_t>(g_view_epoch) && e.flags == flags) e.key_dim = (dim & 0x7fffffffu) | (arrayed ? 0x80000000u : 0u);
 }
 
 int textures_images_mode() { return g_images_mode; }
 
-void texture_view_by_id_prefetch(std::uint32_t id) { __builtin_prefetch(&g_id_views[id & (kIdViewSlots - 1)]); }
+void texture_view_by_id_prefetch(std::uint32_t id) { __builtin_prefetch(&g_id_views[id_views::own_place(id)]); }
 
 void textures_census_binding(int source, VkImageView view) {
     using namespace img_census;
@@ -7469,12 +7469,12 @@ void textures_swap_target_views_locked(std::uint64_t a, std::uint64_t b) {
     textures_forget_target_memos_locked(a, b);
 }
 
-// Each memo's entries a T# at either base made, found by the bases kept beside them (g_view_memo_bases,
-// g_id_view_bases), an entry read only where one matches: a copy left unmade exchanges two targets' images about three
-// times a flip on a Steam Deck at 30 fps with the constant buffers' homes on (half that on today's path), and each
-// exchange walked both memos whole - 830 KB, 0.19-0.25 ms of the command processor a flip there. BBHOST_TEX_FORGET (a
-// measurement's switch): unset the bases; "walk" both memos walked whole, as before; "compare" the walk, with each
-// entry it forgets checked against the bases (missed ones counted: textures_report).
+// Each memo's entries a T# at either base made, among those that name a target's view (g_view_memo_targets,
+// g_id_view_targets): copies left unmade exchange two targets' images about three times a flip, and walking both memos
+// whole at each was 830 KB, 0.19-0.25 ms of the submitting thread a flip on a Steam Deck (their bases alone, kept
+// beside them, still 128 KB an exchange). BBHOST_TEX_FORGET (a check's switch): unset the lists; "walk" both memos
+// walked whole; "compare" the walk, with each entry it forgets looked up in the lists (missed ones counted:
+// textures_report).
 std::uint64_t g_forget_checked = 0, g_forget_missed = 0;
 void textures_forget_target_memos_locked(std::uint64_t a, std::uint64_t b) {
     if (!g_images_mode) {
@@ -7486,45 +7486,43 @@ void textures_forget_target_memos_locked(std::uint64_t a, std::uint64_t b) {
         return !e || !*e ? 0 : std::strcmp(e, "walk") == 0 ? 1 : std::strcmp(e, "compare") == 0 ? 2 : 0;
     }();
     const auto at = [a, b](std::uint64_t base) { return base && (base == a || base == b); };
-    if (mode == 0) {
-        for (std::size_t i = 0; i < kViewMemoSlots; ++i) {
-            const ViewMemoBases& m = g_view_memo_bases[i];
-            if (!at(m.base) && !at(m.vbase)) continue;
-            ViewMemoEntry& e = g_view_memo[i];  // (its own words decide, as the walk's)
-            if (e.epoch == g_view_epoch && !e.sf && (at(tsharp_base(e.w)) || at(words_vbase(e.w)))) e.epoch = 0;
-        }
-    } else {
-        for (std::size_t i = 0; i < kViewMemoSlots; ++i) {
-            ViewMemoEntry& e = g_view_memo[i];
-            if (e.epoch != g_view_epoch || e.sf) continue;
-            const std::uint64_t base = tsharp_base(e.w);
-            const std::uint64_t vbase = words_vbase(e.w);
-            if (at(base) || at(vbase)) {
-                if (mode == 2) {
-                    ++g_forget_checked;
-                    if (!at(g_view_memo_bases[i].base) && !at(g_view_memo_bases[i].vbase)) ++g_forget_missed;
-                }
-                e.epoch = 0;
-            }
-        }
-    }
-    cache_rw::Write cw(cache_rw::kViews);  // stage 4b.1a's readers see the entries go
-    for (std::size_t i = 0; i < kIdViewSlots; ++i) {
-        if (mode == 0 && !at(g_id_view_bases[i])) continue;
+    // Whether the entry still names a target's view after this: one of either target is forgotten.
+    const auto words_keep = [&at](std::size_t i) {
+        ViewMemoEntry& e = g_view_memo[i];
+        if (e.epoch != g_view_epoch || e.sf) return false;
+        if (!at(tsharp_base(e.w)) && !at(words_vbase(e.w))) return true;
+        e.epoch = 0;
+        return false;
+    };
+    const auto id_keep = [&at](std::size_t i) {
         IdViewEntry& e = g_id_views[i];
-        if (e.epoch == static_cast<std::uint32_t>(g_view_epoch) && !e.sf && at(e.base)) {
-            if (mode == 2) {
-                ++g_forget_checked;
-                if (!at(g_id_view_bases[i])) ++g_forget_missed;
-            }
-            e.epoch = 0;
-            if (cache_rw::g_readers.load(std::memory_order_relaxed)) {
-                for (IdViewPub& w : g_id_views_pub[i]) {
-                    if (w.id == e.id) w.epoch = 0;
-                }
+        if (e.epoch != static_cast<std::uint32_t>(g_view_epoch) || e.sf) return false;
+        if (!at(e.base)) return true;
+        e.epoch = 0;
+        if (cache_rw::g_readers.load(std::memory_order_relaxed)) {
+            for (IdViewPub& w : g_id_views_pub[e.id & (kIdViewSets - 1)]) {
+                if (w.id == e.id) w.epoch = 0;
             }
         }
+        return false;
+    };
+    if (mode) {
+        const auto walk = [](std::size_t places, auto&& target, auto&& keep, const auto& list) {
+            for (std::size_t i = 0; i < places; ++i) {
+                if (!target(i) || keep(i) || mode != 2) continue;
+                ++g_forget_checked;
+                if (!list.listed(i)) ++g_forget_missed;
+            }
+        };
+        walk(kViewMemoSlots, [](std::size_t i) { return g_view_memo[i].epoch == g_view_epoch && !g_view_memo[i].sf; }, words_keep, g_view_memo_targets);
+        cache_rw::Write cw(cache_rw::kViews);
+        walk(id_views::kPlaces, [](std::size_t i) { return g_id_views[i].epoch == static_cast<std::uint32_t>(g_view_epoch) && !g_id_views[i].sf; },
+             id_keep, g_id_view_targets);
+        return;
     }
+    g_view_memo_targets.sweep(words_keep);
+    cache_rw::Write cw(cache_rw::kViews);  // stage 4b.1a's readers see the entries go
+    g_id_view_targets.sweep(id_keep);
 }
 
 bool surfaces_may_cover_locked(std::uint64_t va, std::size_t bytes) {
@@ -7880,7 +7878,7 @@ void textures_report() {
     }
     if (g_forget_checked)
         host_log("texture: compare (BBHOST_TEX_FORGET=compare): %llu memo entries forgotten at an exchange of two targets' images, "
-                 "%llu of them missed by the bases kept beside them",
+                 "%llu of them not in the lists of targets' entries",
                  static_cast<unsigned long long>(g_forget_checked), static_cast<unsigned long long>(g_forget_missed));
     host_log("texture: upload staging buffers %s", staging_pool_stats().c_str());
     if (g_untile_check) {
