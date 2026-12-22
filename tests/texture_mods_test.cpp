@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -74,6 +75,34 @@ int free_fd(int from) {
     return -1;
 }
 
+// Two names' contents exchanged in one step. Renamed one after the other, a walk could fall between the two and find no
+// folder at all, which is a change (its files removed).
+bool swap_names(const fs::path& a, const fs::path& b) {
+    return syscall(SYS_renameat2, AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), 2u /* RENAME_EXCHANGE */) == 0;
+}
+
+// The test's folder with an empty pack in it and a file beside the textures folder to exchange it with: in the temporary
+// folder, or in memory where that one's file system exchanges no names (a network share).
+fs::path make_root() {
+    for (const fs::path& base : {fs::temp_directory_path(), fs::path("/dev/shm")}) {
+        const fs::path root = base / ("texture_mods_test-" + std::to_string(getpid()));
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        if (!fs::create_directories(root / "textures" / "pack.tpf", ec)) continue;
+        std::ofstream(root / "textures.file") << "not a folder";
+        if (swap_names(root / "textures", root / "textures.file") && swap_names(root / "textures", root / "textures.file")) return root;
+        fs::remove_all(root, ec);
+    }
+    return {};
+}
+
+std::int64_t ms_since(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t).count();
+}
+
+constexpr int kLongMs = 30000;  // how long a wait may take on a machine busy with other tests; it ends when its condition holds
+constexpr int kRetryMs = 300;   // BBHOST_TEX_MODS_RETRY_MS, below
+
 template <class F>
 bool wait_until(F&& ok, int ms) {
     for (int t = 0; t < ms; t += 10) {
@@ -87,16 +116,18 @@ bool wait_until(F&& ok, int ms) {
 
 int main() {
     setenv("BBHOST_TEX_MODS_PAUSE_MS", "40", 1);
-    setenv("BBHOST_TEX_MODS_RETRY_MS", "300", 1);
-    const fs::path root = fs::temp_directory_path() / ("texture_mods_test-" + std::to_string(getpid()));
-    fs::remove_all(root);
-    fs::create_directories(root / "textures" / "pack.tpf");
+    setenv("BBHOST_TEX_MODS_RETRY_MS", std::to_string(kRetryMs).c_str(), 1);
+    const fs::path root = make_root();
+    if (root.empty()) {
+        std::printf("no folder whose file system exchanges two names (the temporary folder, /dev/shm)\n");
+        return 1;
+    }
     write_dds(root / "textures" / "pack.tpf" / "a.dds", 0x11);
     write_dds(root / "textures" / "pack.tpf" / "b.dds", 0x22);
 
     texture_mods::start(root.string(), {});
     CHECK(texture_mods::on());
-    CHECK(wait_until([] { return texture_mods::source_for(1) != nullptr; }, 5000));
+    CHECK(wait_until([] { return texture_mods::source_for(1) != nullptr; }, kLongMs));
     const auto a = texture_mods::source_for(1);
     const auto b = texture_mods::source_for(2);
     CHECK(a && b && texture_mods::current(*a) && texture_mods::current(*b));
@@ -107,14 +138,12 @@ int main() {
 
     // A walk cut short: the textures folder is a file for a few walks, then the folder again.
     const std::uint64_t e0 = texture_mods::epoch();
-    fs::rename(root / "textures", root / "textures.away");
-    std::ofstream(root / "textures") << "not a folder";
+    CHECK(swap_names(root / "textures", root / "textures.file"));
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
     CHECK(texture_mods::epoch() == e0);           // nothing published
     CHECK(texture_mods::current(*a));             // the index still has the files
     CHECK(texture_mods::source_for(1) == a);
-    fs::remove(root / "textures");
-    fs::rename(root / "textures.away", root / "textures");
+    CHECK(swap_names(root / "textures", root / "textures.file"));
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     CHECK(texture_mods::epoch() == e0);           // the same files: no change either
     CHECK(texture_mods::source_for(2) == b);
@@ -127,12 +156,14 @@ int main() {
         std::vector<std::uint8_t> buf(8);
         CHECK(!texture_mods::read_levels(*a, 0, buf.data(), {0}, {8}));
         const std::uint64_t e1 = texture_mods::epoch();
+        const auto first_failed_at = std::chrono::steady_clock::now();
         texture_mods::note_failed(*a);                // as the texture cache's read does
         CHECK(texture_mods::epoch() > e1);            // the image of zeros goes at the next submission
         CHECK(!texture_mods::current(*a));
-        CHECK(texture_mods::source_for(1) == nullptr);
+        const bool none = texture_mods::source_for(1) == nullptr;
+        CHECK(none || ms_since(first_failed_at) >= kRetryMs);  // (this thread kept off its core until the file was read again)
         chmod(fa.c_str(), 0644);                      // free again, its length and time as they were
-        CHECK(wait_until([&] { auto s = texture_mods::source_for(1); return s && s != a; }, 3000));
+        CHECK(wait_until([&] { auto s = texture_mods::source_for(1); return s && s != a; }, kLongMs));
         const auto again = texture_mods::source_for(1);
         CHECK(again && texture_mods::current(*again));
         CHECK(again && texture_mods::read_levels(*again, 0, buf.data(), {0}, {8}) && buf[0] == 0x11);
@@ -140,14 +171,14 @@ int main() {
         // Failed again: twice as long until the next read, so a file that never reads is not tried every 30 s.
         const auto failed_at = std::chrono::steady_clock::now();
         texture_mods::note_failed(*again);
-        CHECK(texture_mods::source_for(1) == nullptr);
-        CHECK(wait_until([&] { auto s = texture_mods::source_for(1); return s && s != again; }, 5000));
-        const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - failed_at).count();
-        CHECK(waited >= 600);
+        const bool none_again = texture_mods::source_for(1) == nullptr;
+        CHECK(none_again || ms_since(failed_at) >= 2 * kRetryMs);
+        CHECK(wait_until([&] { auto s = texture_mods::source_for(1); return s && s != again; }, kLongMs));
+        CHECK(ms_since(failed_at) >= 2 * kRetryMs);
         CHECK(texture_mods::source_for(1)->failed_before == 2);
         // Changed on disk: another file, its count its own.
         write_dds(fa, 0x44);
-        CHECK(wait_until([&] { auto s = texture_mods::source_for(1); return s && s->failed_before == 0; }, 3000));
+        CHECK(wait_until([&] { auto s = texture_mods::source_for(1); return s && s->failed_before == 0; }, kLongMs));
     } else {
         std::printf("texture_mods_test: the unreadable file's case skipped (running as root)\n");
     }
@@ -164,13 +195,13 @@ int main() {
         rlimit low = was;
         low.rlim_cur = static_cast<rlim_t>(second);
         CHECK(first >= 0 && second > first && setrlimit(RLIMIT_NOFILE, &low) == 0);
-        const bool cut = wait_until([&] { return walks_cut() > cut0; }, 2000);
+        const bool cut = wait_until([&] { return walks_cut() > cut0; }, kLongMs);
         setrlimit(RLIMIT_NOFILE, &was);
         CHECK(cut);                                   // a walk stopped part way was counted
         CHECK(texture_mods::epoch() == e2);           // and nothing published
         CHECK(b_now && texture_mods::source_for(2) == b_now && texture_mods::current(*b_now));
         write_dds(root / "textures" / "pack.tpf" / "b.dds", 0x33);  // the same length, another time
-        CHECK(wait_until([&] { return texture_mods::epoch() > e2; }, 3000));
+        CHECK(wait_until([&] { return texture_mods::epoch() > e2; }, kLongMs));
         const auto b2 = texture_mods::source_for(2);
         CHECK(b2 && b2 != b_now && texture_mods::current(*b2));
     }
