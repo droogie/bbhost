@@ -228,6 +228,7 @@ void loading_tick(std::uint64_t flip) {
     if (in_game && !seen_world) {
         seen_world = true;
         host_gpu_world_reached();  // the start's shader compiles go back to a quarter of the threads
+        if (g_hold_enabled && host_settings_ref().finish_shaders) host_gpu_cold_start_quiet();
         host_log("world: the first in-game frame, flip %llu, %.1f s after start", static_cast<unsigned long long>(flip),
                  std::chrono::duration<double>(now - g_start).count());
     }

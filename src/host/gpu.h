@@ -903,15 +903,17 @@ std::size_t host_gpu_shader_backlog();
 // the precompile's jobs left - queued, compiling, and the predicted variants
 // behind them - and whether the load's shader work is cold: translations or
 // lifts the cache did not have were made since the loading screen came up, or
-// the start found the translation cache empty. A warm load makes none.
+// the start found the translation cache empty or the driver compiling its
+// recorded pipelines. A warm load makes none.
 struct HostLoadBacklog {
     std::size_t jobs = 0;
     bool cold = false;
     // The loading screen's own: the jobs it queued (and their predicted
     // variants) not done yet, and all it queued. With BBHOST_LOAD_HOLD_BOOT=1
-    // the first load's include the start's (`boot` of them) when the start
-    // was cold (`start_cold`: no translation cache, or the driver's cache
-    // missing what it built); a warm start's are left out of `own`.
+    // the first load's include the pipelines recorded for the start (`boot` of
+    // them) when the start was cold (`start_cold`: no translation cache, or the
+    // driver's cache missing what it built); a warm start's are left out of
+    // `own`.
     std::size_t own = 0, own_queued = 0, boot = 0;
     bool start_cold = false;
 };
@@ -922,6 +924,10 @@ HostLoadBacklog host_gpu_load_backlog();
 // loading tick: host_gpu_load_hold_report).
 void host_gpu_set_load_hold(bool on);
 bool host_gpu_load_hold_active();
+// The world's first frame of a cold start whose loading screen did not wait
+// (its recorded pipelines were done): fewer workers for its first seconds, as
+// after a wait.
+void host_gpu_cold_start_quiet();
 void host_gpu_load_hold_report();
 // The setup window's "Compile shaders now" (host/shader_compile.h): a run
 // with no game that starts the device and compiles every shader the game's

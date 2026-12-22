@@ -158,6 +158,7 @@ HostLoadBacklog host_gpu_load_backlog() { return {}; }
 void host_gpu_set_load_hold(bool) {}
 bool host_gpu_load_hold_active() { return false; }
 void host_gpu_load_hold_report() {}
+void host_gpu_cold_start_quiet() {}
 void host_gpu_set_compile_session(bool) {}
 HostShaderCompileProgress host_gpu_compile_progress() { return {}; }
 void host_gpu_compile_cancel() {}

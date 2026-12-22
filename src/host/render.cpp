@@ -10174,29 +10174,47 @@ bool on_discrete_by_default(const char* name, std::atomic<int>& v) {
 }
 // A job's load (PrecompileJob::load) and where it goes: while a loading screen
 // is up, that load's number and the front; before the first in-game frame,
-// with the boot rule on, the next load's at the back; otherwise none.
-// The boot rule (BBHOST_LOAD_HOLD_BOOT: a cold start's first load also waits
-// for the start's queue, precompile_start_cold) is on by default on a
-// discrete GPU - the RTX 4070's exclusive rounds: a 10 s cap at the knee of
-// its curve, warm loads unchanged - and off on an integrated one: on the
-// Steam Deck at 15 W its 10 s more of loading screen took only ~0.3 s of
-// hitches off the first two areas.
+// with the boot rule on and few pipelines recorded, the next load's at the
+// back; otherwise none.
+// The boot rule (BBHOST_LOAD_HOLD_BOOT): a cold start's first load also waits
+// for what the start builds (precompile_start_cold) - the pipelines earlier
+// runs and the shipped list recorded, which are what the world's first frames
+// draw. With few of them (kRecordedEnough: a first start without the list)
+// the shaders GX creates stand for them; =all: those too, however many are
+// recorded. On by default on a discrete GPU - the RTX 4070's exclusive
+// rounds: a 10 s cap at the knee of its curve, warm loads unchanged - and off
+// on an integrated one: on the Steam Deck at 15 W its 10 s more of loading
+// screen took only ~0.3 s of hitches off the first two areas.
+bool load_hold_boot_all() {
+    static const bool all = [] {
+        const char* e = std::getenv("BBHOST_LOAD_HOLD_BOOT");
+        return e && std::strcmp(e, "all") == 0;
+    }();
+    return all;
+}
 bool load_hold_boot() {
     static std::atomic<int> v{-1};
-    return on_discrete_by_default("BBHOST_LOAD_HOLD_BOOT", v);
+    return load_hold_boot_all() || on_discrete_by_default("BBHOST_LOAD_HOLD_BOOT", v);
+}
+constexpr std::size_t kRecordedEnough = 256;
+std::atomic<std::size_t> g_start_recorded{0};  // the pipelines the start queued from the manifest and the shipped list
+// The start's job, the next loading screen's own: the first in-game load's. Under w.mu.
+void precompile_boot_own(Precompiler& w, PrecompileJob& job) {
+    job.load = precompile_load_seq() + 1;
+    job.boot = true;
+    ++w.boot_pending[job.load];
+    ++w.own_pending[job.load];
+    ++w.own_queued[job.load];
 }
 void precompile_queue_own(Precompiler& w, PrecompileJob job) {  // under w.mu
     if (precompile_loading_now()) {
         job.load = precompile_load_seq();
         job.front = true;
-    } else if (load_hold_boot() && !world_reached()) {
-        job.load = precompile_load_seq() + 1;  // the next loading screen's: the first in-game load's
-        job.boot = true;
-        ++w.boot_pending[job.load];
-    }
-    if (job.load) {
         ++w.own_pending[job.load];
         ++w.own_queued[job.load];
+    } else if (load_hold_boot() && !world_reached() &&
+               (load_hold_boot_all() || g_start_recorded.load(std::memory_order_relaxed) < kRecordedEnough)) {
+        precompile_boot_own(w, job);
     }
     if (job.front) w.jobs.push_front(std::move(job));
     else w.jobs.push_back(std::move(job));
@@ -37739,6 +37757,10 @@ void start_pace_note(std::uint64_t n, std::uint64_t us) {
 }
 bool precompile_start_cold() {
     if (translation_cache_cold()) return true;
+    // The recorded pipelines, which the workers build first: 117 to 147 ms each where the driver compiles them, 2 to 5
+    // from its cache (an RTX 4070, 16 workers).
+    const std::uint64_t built = g_pmanifest.done.load(std::memory_order_relaxed), built_us = g_pmanifest.build_us.load(std::memory_order_relaxed);
+    if (built >= 32 && built_us > built * 20000) return true;
     Precompiler* w = g_precompiler.load();
     if (!w) return false;
     const std::uint64_t n = w->done.load(std::memory_order_relaxed), us = w->library_us.load(std::memory_order_relaxed);
@@ -37747,7 +37769,7 @@ bool precompile_start_cold() {
     return recorded > 0 ? mean > std::max(10000.0, 2.0 * recorded) : mean > 10000.0;
 }
 std::atomic<bool> g_precompile_quiet{false};  // a quiet time is set (precompile_quiet_tick has work)
-void precompile_quiet(double seconds) {
+void precompile_quiet(double seconds, const char* when) {
     Precompiler* w = g_precompiler.load();
     if (!w || seconds <= 0) return;
     g_precompile_quiet.store(true);
@@ -37759,7 +37781,7 @@ void precompile_quiet(double seconds) {
         w->limit = precompile_limit_locked(*w);
         to = w->limit;
     }
-    host_log("render: precompile workers %d -> %d for %.1f s after the loading screen's wait (BBHOST_LOAD_HOLD_QUIET_S)", from, to, seconds);
+    host_log("render: precompile workers %d -> %d for %.1f s, %s (BBHOST_LOAD_HOLD_QUIET_S)", from, to, seconds, when);
 }
 void precompile_quiet_tick() {
     Precompiler* w = g_precompiler.load();
@@ -38058,6 +38080,8 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
     g_pmanifest.compute_loaded.store(compute_queue.size());
     if (!queue.empty() || !compute_queue.empty()) {
         Precompiler& w = precompiler();
+        g_start_recorded.store(queue.size(), std::memory_order_relaxed);
+        const bool own_boot = load_hold_boot();  // a cold start's first load waits for them
         {
             std::lock_guard<std::mutex> lk(w.mu);
             // The compute records first: few, and most are the title's, which
@@ -38067,6 +38091,7 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
                 job.name = c->name;
                 job.type = 9;
                 job.compute = c;
+                if (own_boot) precompile_boot_own(w, job);
                 w.jobs.push_back(std::move(job));
             }
             for (const auto& rc : queue) {
@@ -38074,6 +38099,7 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
                 job.name = rc->vs_name + "+" + rc->ps_name;
                 job.type = 8;
                 job.recipe = rc;
+                if (own_boot) precompile_boot_own(w, job);
                 w.jobs.push_back(std::move(job));
             }
         }

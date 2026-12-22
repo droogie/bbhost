@@ -902,7 +902,7 @@ void note_hold_leftover_use(const std::string& name);  // a draw's first transla
 bool precompile_loading_now();
 std::uint64_t precompile_load_seq();  // loading screens so far
 // The jobs the loading screen now up (or the last) queued: not done yet, and all of them.
-// `boot`: of the pending, the start's (BBHOST_LOAD_HOLD_BOOT).
+// `boot`: of the pending, the start's (BBHOST_LOAD_HOLD_BOOT: the recorded pipelines).
 void precompile_own_work(std::size_t& pending, std::size_t& queued, std::size_t& boot);
 // The start's compiles were cold (precompile_start_cold): no translation cache, or its pixel shader libraries built over twice as slowly as this device's fastest start yet (over 10 ms without a record).
 bool precompile_start_cold();
@@ -914,8 +914,9 @@ void start_pace_note(std::uint64_t n, std::uint64_t us);
 // LayoutCopy) - for building a hull draw's LS ahead of the draw.
 // `elements`, `count`: the creator's element descriptions (7 dwords each: semantic, index, ..., stream at 3, offset at 4, format at 5).
 void note_input_layout(std::uint64_t layout, std::uint64_t vs_object, std::uint64_t elements, std::uint64_t count);
-// Fewer precompile workers for that long (a wait's end, BBHOST_LOAD_HOLD_QUIET_S); the tick gives them back after.
-void precompile_quiet(double seconds);
+// Fewer precompile workers for that long (a wait's end, a cold start's first frames: BBHOST_LOAD_HOLD_QUIET_S); the
+// tick gives them back after. `when`: for the log.
+void precompile_quiet(double seconds, const char* when);
 void precompile_quiet_tick();
 
 // gpu.cpp

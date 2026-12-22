@@ -14508,23 +14508,30 @@ std::size_t host_gpu_shader_backlog() {
 namespace gpu {
 std::atomic<bool> g_load_hold{false};
 }
+// Fewer precompile workers for 10 s after a wait's end on a discrete GPU, so the leftovers do not compete with the
+// world's first frames (the RTX 4070's cold starts: their hitches' time down 36%, three rounds apart from each other);
+// an integrated GPU keeps every worker until its own numbers say otherwise. BBHOST_LOAD_HOLD_QUIET_S=<s> sets the time
+// anywhere (0: none).
+static double load_hold_quiet_s() {
+    static const double quiet = [] {
+        const char* e = std::getenv("BBHOST_LOAD_HOLD_QUIET_S");
+        if (e && *e) return std::atof(e);
+        VkPhysicalDeviceProperties props{};
+        if (g.phys) vkGetPhysicalDeviceProperties(g.phys, &props);
+        return props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 10.0 : 0.0;
+    }();
+    return quiet;
+}
 void host_gpu_set_load_hold(bool on) {
     if (on) gpu::g_load_held.store(true);
     if (gpu::g_load_hold.exchange(on) && !on) {
         gpu::precompile_note_hold_leftovers("wait's end");
-        // Fewer precompile workers for 10 s after a wait's end on a discrete GPU, so the leftovers do not compete with
-        // the world's first frames (the RTX 4070's cold starts: their hitches' time down 36%, three rounds apart from
-        // each other); an integrated GPU keeps every worker until its own numbers say otherwise.
-        // BBHOST_LOAD_HOLD_QUIET_S=<s> sets the time anywhere (0: none).
-        static const double quiet = [] {
-            const char* e = std::getenv("BBHOST_LOAD_HOLD_QUIET_S");
-            if (e && *e) return std::atof(e);
-            VkPhysicalDeviceProperties props{};
-            if (g.phys) vkGetPhysicalDeviceProperties(g.phys, &props);
-            return props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 10.0 : 0.0;
-        }();
-        gpu::precompile_quiet(quiet);
+        gpu::precompile_quiet(load_hold_quiet_s(), "after the loading screen's wait");
     }
+}
+void host_gpu_cold_start_quiet() {
+    if (gpu::g_load_held.load() || !gpu::precompile_backlog_all() || !gpu::precompile_start_cold()) return;
+    gpu::precompile_quiet(load_hold_quiet_s(), "a cold start's first frames, its loading screen not held");
 }
 bool host_gpu_load_hold_active() { return gpu::g_load_hold.load(std::memory_order_relaxed); }
 void host_gpu_load_hold_report() {
@@ -14538,7 +14545,7 @@ HostLoadBacklog host_gpu_load_backlog() {
     gpu::precompile_own_work(b.own, b.own_queued, b.boot);
     b.start_cold = gpu::precompile_start_cold();
     if (!b.start_cold) b.own -= std::min(b.own, b.boot);  // a warm start's queue keeps no loading screen up
-    b.cold = gpu::translation_cache_cold() ||
+    b.cold = gpu::translation_cache_cold() || (b.start_cold && b.boot > 0) ||
              gpu::translation_cache_miss_count() > gpu::g_loading_began_misses.load(std::memory_order_relaxed);
     return b;
 }
