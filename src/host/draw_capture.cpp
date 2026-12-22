@@ -400,6 +400,91 @@ void CaptureSessionDeleter::operator()(CaptureSession* s) const {
 
 namespace {
 
+// A native hull pipeline's LS or hull: its params block's binding and each
+// buffer's binding with the path to its V# or pointer from the stage's user
+// data, as gcnlift --native writes them (tools/drawreplay load_set4_stage
+// resolves the V#s from the captured user data and memory), and each buffer's
+// bytes as the draw bound them (`bufs`) - what the shader reads, from its
+// first byte - as blob `<tag>-buffer<binding>`: guest memory it imports, a
+// copy whose guest bytes are known, else read back from the buffer the draw
+// binds. `user`: the stage's user data. False (`why`) when one cannot be
+// carried.
+bool native_stage_json(CaptureSession& s, const char* tag, const gcn::TranslateResult& r, std::uint32_t params_binding,
+                       const std::vector<CaptureTess::NativeBuffer>& bufs, const std::uint32_t* user, json::Value& st, std::string& why) {
+    st = json::Value::make_object();
+    st.set("params_binding", params_binding);
+    json::Value a = json::Value::make_array();
+    for (std::size_t i = 0; i < r.buffers.size(); ++i) {
+        const gcn::BufferBinding& b = r.buffers[i];
+        json::Value j = json::Value::make_object();
+        j.set("binding", b.binding);
+        j.set("path", b.path.str());
+        j.set("user_sgpr", b.path.user_sgpr);
+        j.set("immediate", b.path.immediate);
+        json::Value loads = json::Value::make_array();
+        for (const gcn::ResourceStep& step : b.path.loads) {
+            json::Value l = json::Value::make_object();
+            l.set("offset_dw", step.offset_dw);
+            l.set("vsharp", step.vsharp);
+            loads.push(l);
+        }
+        j.set("loads", loads);
+        j.set("final_offset_dw", b.path.final_offset_dw);
+        j.set("final_vsharp", b.path.final_vsharp);
+        j.set("max_dw", b.max_dw);
+        j.set("pointer", b.pointer);
+        j.set("indexed", b.indexed);
+        j.set("ranged", b.ranged);
+        const std::string name = std::string(tag) + "-buffer" + std::to_string(b.binding);
+        if (i >= bufs.size() || !bufs[i].buffer || !bufs[i].bytes || bufs[i].buffer == g.dummy_ssbo) {
+            why = name + " is not bound";
+            return false;
+        }
+        const CaptureTess::NativeBuffer& nb = bufs[i];
+        // What the shader reads (as drawreplay's load_set4_stage works it out): its max_dw dwords, an indexed
+        // binding's V# records, a ranged one's V# range - a binding of the constant-buffer ring bound whole runs on
+        // to the ring's end.
+        VkDeviceSize want = std::max<VkDeviceSize>(VkDeviceSize{b.max_dw} * 4, 4);
+        if (!b.pointer && (b.indexed || b.ranged)) {
+            std::uint32_t w[4] = {};
+            if (resolve_resource(b.path, user, 4, w, nullptr)) {
+                want = std::max<VkDeviceSize>(want, b.indexed ? VkDeviceSize{w[2]} * ((w[1] >> 16) & 0x3fff)
+                                                               : VkDeviceSize{gcn::vsharp_range_dwords(w[1], w[2])} * 4);
+            }
+        }
+        const VkDeviceSize bytes = std::min<VkDeviceSize>({nb.bytes, want, VkDeviceSize{16} << 20});
+        std::uint64_t va = 0;
+        if (nb.buffer == g.sink.buffer) {
+            const std::vector<std::uint8_t> zeros(bytes, 0);
+            s.blob(name, zeros.data(), zeros.size());
+            j.set("kind", "sink");
+        } else if (const std::uint8_t* p = imported_bytes_locked(nb.buffer, nb.from, bytes, &va)) {
+            s.blob(name, p, bytes);
+            j.set("kind", "guest");
+            j.set("guest_va", json::hex(va));
+        } else if ((va = copy_binding_guest_locked(nb.buffer, nb.from, bytes)) && hle_kernel_va_mapped(va, bytes)) {
+            std::vector<std::uint8_t> copied(bytes);
+            read_guest_locked(va, bytes, copied.data());
+            s.blob(name, copied.data(), copied.size());
+            j.set("kind", "guest");
+            j.set("guest_va", json::hex(va));
+            j.set("bound_from", "a copy taken as the draw recorded");
+        } else {
+            if (!s.buffer_readback(name, nb.buffer, nb.from, bytes, why)) {
+                why = name + ": " + why;
+                return false;
+            }
+            j.set("kind", "copy");
+            j.set("bound_from", "read back from the buffer the draw binds");
+        }
+        j.set("blob", name);
+        j.set("bytes", bytes);
+        a.push(j);
+    }
+    st.set("buffers", a);
+    return true;
+}
+
 // Vulkan vertex input as the manifest holds it: the elements, the attributes,
 // and each binding's bytes from its first one up to the last vertex the draw
 // reads (`last` with the base vertex added), in blobs named <prefix><binding>.
@@ -908,8 +993,9 @@ CapturePtr capture_begin_locked(CaptureDraw&& in) {
     }
 
     // A draw on the host's tessellator: the stages around the domain shader,
-    // the LS's and hull's programs, the LDS the LS pass left in the ring (the
-    // game's hull), and the draw as the game made it.
+    // the LS's and hull's programs, for the game's hull either the LS's and
+    // hull's own set (a native hull pipeline) or the LDS the LS pass left in
+    // the ring, and the draw as the game made it.
     json::Value tess_json;  // null for other draws
     if (d.tess.present) {
         const CaptureTess& t = d.tess;
@@ -953,7 +1039,23 @@ CapturePtr capture_begin_locked(CaptureDraw&& in) {
         tess_json.set("ls_user", hex_words(t.ls_user, 16));
         tess_json.set("hs_user", hex_words(t.hs_user, 16));
         tess_json.set("tess_constants", hex_words(t.tess_constants, 12));
-        if (t.hull) {
+        if (t.native) {
+            if (!t.native_ls || !t.native_hs) return reject("a native hull pipeline without its LS's or hull's bindings");
+            json::Value nj = json::Value::make_object();
+            nj.set("set", t.native_set);
+            json::Value lsj, hsj;
+            std::string why;
+            if (!native_stage_json(s, "ls", *t.native_ls, t.native_ls_params, t.native_ls_buffers, t.ls_user, lsj, why) ||
+                !native_stage_json(s, "hs", *t.native_hs, t.native_hs_params, t.native_hs_buffers, t.hs_user, hsj, why)) {
+                return reject("the native hull pipeline's set 4: " + why);
+            }
+            nj.set("ls", lsj);
+            nj.set("hs", hsj);
+            nj.set("note", "a native hull pipeline: the vertex stage is the LS lifted onto stage I/O on the LS's vertex input, the control "
+                           "stage the hull lifted, their params and buffers in this set, the evaluation stage the domain shader; the "
+                           "game's draw is drawn whole (draw), with no LS pass and no LDS ring");
+            tess_json.set("native", nj);
+        } else if (t.hull) {
             std::string why;
             if (!t.lds_buffer || !s.buffer_readback("tess-lds", t.lds_buffer, t.lds_offset, t.lds_bytes, why)) {
                 return reject("the LDS ring: " + why);
@@ -1003,9 +1105,12 @@ CapturePtr capture_begin_locked(CaptureDraw&& in) {
         if (t.ls_vertex_input && t.base_vertex >= 0) {
             std::string why;
             if (!vertex_input_json(s, t.ls_vinput, static_cast<std::uint64_t>(t.base_vertex) + ls_last, "ls-vertex-binding", lvi, why)) {
+                if (t.native) return reject("the native hull pipeline's LS vertex input: " + why);  // its vertex stage's
                 lvi = json::Value();  // the replay of an LS on vertex input is then not possible; the rest is
                 tess_json.set("ls_vertex_input_refused", why);
             }
+        } else if (t.native) {
+            return reject("the native hull pipeline's LS vertex input is not planned here");
         }
         tess_json.set("ls_vertex_input", lvi);
     }

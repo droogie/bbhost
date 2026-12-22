@@ -8206,7 +8206,7 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
         }
         pl.tess_native_content = fnv1a(lifted.spirv.data(), lifted.spirv.size() * 4,
                                        fnv1a(pl.tess_ls.meta().spirv.data(), pl.tess_ls.meta().spirv.size() * 4));
-        if (hlsl_on()) pl.tess_hull_spirv = lifted.spirv;
+        if (hlsl_on() || capture_draw_configured()) pl.tess_hull_spirv = lifted.spirv;  // (a capture's control stage too)
         pl.tess_hs = ref;
         pl.tess_hs.spirv.clear();  // the bindings are what the draws read
         pl.tess_hs.spirv.shrink_to_fit();
@@ -26279,9 +26279,8 @@ bool host_gpu_draw(const GpuDraw& d) {
     // The game's hull as a native pipeline (BBHOST_LIFT_TESS bit 8): its patch
     // list drawn whole, no LS pass, no ring, no chunks. Refused - a stage that
     // does not lift, a constant buffer that does not bind - it goes on as below.
-    // While BBHOST_CAPTURE_DRAW is armed the hull draws keep the LS pass, which
-    // a capture describes (tools/drawreplay --native replays it natively).
-    if (t.hull && (g_lift_tess & kLiftTessNative) && !capture_wanted()) {
+    // A capture describes either (draw_capture.h CaptureTess::native).
+    if (t.hull && (g_lift_tess & kLiftTessNative)) {
         const std::uint64_t sig = tess_native_signature(d, t);
         bool refused = false;
         {
@@ -30776,6 +30775,9 @@ static bool draw_impl(const GpuDraw& d) {
     const GfxPipeline* set4_pl = nullptr;
     VkDescriptorSet tess_set = VK_NULL_HANDLE;
     std::uint32_t tess_set_offsets[2] = {}, tess_set_dynamic = 0;
+    // (A capture's: where in buffer_infos the LS's and the hull's buffers start, and each one's bias.)
+    std::size_t tess_native_first[2] = {0, 0};
+    decltype(gcn::StageParams::cb_bias_dw) tess_native_bias[2] = {};
     if (pl.tess_native) {
         if (!all_bound) return tess_native_refuse("a constant buffer of its domain or pixel shader does not bind", true);
         const gcn::TranslateResult& lm = pl.tess_ls.meta();
@@ -30792,6 +30794,10 @@ static bool draw_impl(const GpuDraw& d) {
         if (!every_buffer_bound(lp, lm) || !every_buffer_bound(hp, hm)) {
             return tess_native_refuse("a constant buffer of its LS or hull does not bind", true);
         }
+        tess_native_first[0] = ls_first;
+        tess_native_first[1] = hs_first;
+        std::memcpy(tess_native_bias[0], lp.cb_bias_dw, sizeof(lp.cb_bias_dw));
+        std::memcpy(tess_native_bias[1], hp.cb_bias_dw, sizeof(hp.cb_bias_dw));
         tess_set = alloc_set_locked(pl.tess_set_layout);
         if (!tess_set) return tess_native_refuse("no descriptor set for its LS and hull", true);
         set4_pl = &pl;
@@ -31153,6 +31159,7 @@ static bool draw_impl(const GpuDraw& d) {
             CaptureTess& ct = cd.tess;
             ct.present = true;
             ct.hull = s.tess_hull;
+            ct.native = bind_pl->tess_native;
             ct.attrs = bind_pl->tess_attrs;
             ct.control_points = s.tess_control_points;
             ct.attr_vec4s = bind_pl->tess_attrs ? bind_pl->tess_attr_vec4s : 0;
@@ -31162,8 +31169,28 @@ static bool draw_impl(const GpuDraw& d) {
             ct.spacing = s.tess_spacing;
             std::memcpy(ct.outer, s.tess_outer, sizeof(ct.outer));
             std::memcpy(ct.inner, s.tess_inner, sizeof(ct.inner));
-            ct.vertex_spirv = ct.attrs ? bind_pl->tess_ls.meta().spirv : gcn::make_tess_passthrough_vs();
-            ct.control_spirv = ct.hull ? tess_hull_spirv(s) : gcn::make_tess_constant_tcs(s.tess_outer, s.tess_inner, s.tess_control_points, ct.attr_vec4s);
+            ct.vertex_spirv = ct.attrs || ct.native ? bind_pl->tess_ls.meta().spirv : gcn::make_tess_passthrough_vs();
+            ct.control_spirv = ct.native ? bind_pl->tess_hull_spirv
+                               : ct.hull ? tess_hull_spirv(s)
+                                         : gcn::make_tess_constant_tcs(s.tess_outer, s.tess_inner, s.tess_control_points, ct.attr_vec4s);
+            if (ct.native) {  // set 4: the LS's and hull's params and buffers, as the draw wrote them
+                ct.native_ls = &pl.tess_ls.meta();
+                ct.native_hs = &pl.tess_hs;
+                ct.native_set = kTessNativeSet;
+                ct.native_ls_params = kTessNativeLsParams;
+                ct.native_hs_params = kTessNativeHsParams;
+                // Each buffer's bytes as bound: from the first byte the shader reads (its bias in) to the range's end.
+                for (int k = 0; k < 2; ++k) {
+                    const gcn::TranslateResult& m = k ? pl.tess_hs : pl.tess_ls.meta();
+                    std::vector<CaptureTess::NativeBuffer>& out = k ? ct.native_hs_buffers : ct.native_ls_buffers;
+                    for (std::size_t i = 0; i < m.buffers.size() && i < 16 && tess_native_first[k] + i < buffer_infos.size(); ++i) {
+                        const VkDescriptorBufferInfo& info = buffer_infos[tess_native_first[k] + i];
+                        const VkDeviceSize bias = VkDeviceSize{tess_native_bias[k][i]} * 4;
+                        const bool whole = info.range == VK_WHOLE_SIZE;
+                        out.push_back({info.buffer, info.offset + bias, whole || info.range <= bias ? 0 : info.range - bias});
+                    }
+                }
+            }
             if (CachedProgram* ls = program_at(t.ls_va)) ct.ls_words = &ls->words;
             if (t.ls_fetch_va) {
                 if (const FetchProgram* f = fetch_program_at(t.ls_fetch_va)) ct.ls_fetch_words = &f->words;
@@ -31181,7 +31208,7 @@ static bool draw_impl(const GpuDraw& d) {
             std::memcpy(ct.ls_user, ct.attrs ? stage_params[0].vertex_formats : t.ls_user, sizeof(ct.ls_user));
             std::memcpy(ct.hs_user, t.hs_user, sizeof(ct.hs_user));
             std::memcpy(ct.tess_constants, t.tess_constants, sizeof(ct.tess_constants));
-            if (ct.hull) {
+            if (ct.hull && !ct.native) {
                 ct.lds_buffer = t.lds_buffer;
                 ct.lds_offset = t.lds_address - t.lds_ring_address;
                 ct.lds_bytes = t.lds_bytes;
