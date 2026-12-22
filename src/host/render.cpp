@@ -15,6 +15,7 @@
 #include "engine/render_scale.h"
 #include "engine/texture_origin.h"
 #include "host/clip_control.h"
+#include "host/draw_hooks.h"
 #include "host/state_vk.h"
 #include "host/copy_census.h"
 #include "host/full_write.h"
@@ -16609,7 +16610,8 @@ void render_report() {
     if (list_resolve::commit_compare()) ::run_compare_log();
     {
         // One line at a time: a log line holds 1,024 bytes.
-        const std::string rep = gx_state_report();
+        std::string rep = gx_state_report();
+        if (const std::string hooks = draw_hooks::report(); !hooks.empty()) rep += "\n" + hooks;
         for (std::size_t at = 0; at < rep.size();) {
             const std::size_t nl = rep.find('\n', at);
             host_log("%s", rep.substr(at, nl == std::string::npos ? std::string::npos : nl - at).c_str());

@@ -8,6 +8,7 @@
 #include "engine/live_resolution.h"
 #include "host/apu_memory.h"
 #include "host/copy_census.h"
+#include "host/draw_hooks.h"
 #include "host/heap_compact.h"
 #include "host/heap_place.h"
 #include "host/list_resolve.h"
@@ -6583,6 +6584,14 @@ bool init_locked() {
     overrides_set_clock(&hle_video_flip_count);   // the exit report names a removed override's flip
     if (const char* root = hle_fs_data_root(); root && *root) hlsl_set_folders(std::string(root) + "/bbhost");
     hlsl_set_name_lookup(&shader_bundle_file_name);
+    // Plugin API 31's on_draw: a draw's programs by the names the dump and the
+    // edited shaders give them (host/draw_hooks.h), read from their footers.
+    draw_hooks::set_namer([](std::uint64_t code) -> std::string {
+        std::vector<std::uint32_t> words;
+        std::string gx;
+        if (!extract_program(code, words, gx) || gx.empty() || gx == "nofooter") return {};
+        return hlsl_file_name(gx);
+    });
     {
         static bool once = false;  // a second device start: the first's saves may be writing
         if (!once) {

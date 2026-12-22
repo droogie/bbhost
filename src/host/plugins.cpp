@@ -14,8 +14,10 @@
 #include "engine/debug_menu.h"
 #include "engine/frame_rate.h"
 #include "engine/graphics_patch.h"
+#include "engine/gx_resources.h"
 #include "engine/gx_state.h"
 #include "engine/image_text.h"
+#include "engine/texture_origin.h"
 #include "decomp/events/flag_store.h"
 #include "decomp/gx/render_queue.h"
 #include "gcn/container.h"
@@ -43,6 +45,7 @@
 #include "host/plugin_panel.h"
 #include "host/ruleset.h"
 #include "host/pixel_cutaway.h"
+#include "host/draw_hooks.h"
 #include "host/render_api.h"
 #include "host/render_hooks.h"
 #include "host/shader_overrides.h"
@@ -1266,6 +1269,39 @@ int api_screen_shapes(const char* name, const BbScreenTri* tris, std::size_t n) 
     return 0;
 }
 
+// Version 31: the game's draws one by one (host/draw_hooks.h, hle/gx_trace.cpp).
+int api_on_draw(const char* name, BbDrawFn fn, void* user) { return draw_hooks::add(name, fn, user); }
+
+int api_draw_texture_name(std::uint64_t view, std::uint32_t id, char* out, std::size_t n) {
+    if (!view || !id || gx_object_id(view) != id) return 2;
+    GxResourceInfo info{};
+    if (!gx_view_resource(view, &info) || !info.name) return 1;
+    const std::string text = texture_name_text(info.name);
+    if (text.empty()) return 1;
+    if (out && n) {
+        const std::size_t k = std::min(n - 1, text.size());
+        std::memcpy(out, text.data(), k);
+        out[k] = 0;
+    }
+    return 0;
+}
+
+// The public descriptions are the registry's own, byte for byte.
+static_assert(sizeof(BbBlendState) == sizeof(GxBlendDesc) && sizeof(BbDepthStencilState) == sizeof(GxDepthStencilDesc) &&
+              sizeof(BbRasterState) == sizeof(GxRasterDesc));
+static_assert(offsetof(BbBlendState, target) == offsetof(GxBlendDesc, rt) && offsetof(BbBlendTarget, op_alpha) == offsetof(GxBlendTarget, op_alpha));
+static_assert(offsetof(BbDepthStencilState, back) == offsetof(GxDepthStencilDesc, back) &&
+              offsetof(BbRasterState, gl_clip_space) == offsetof(GxRasterDesc, gl_clip_space) &&
+              offsetof(BbRasterState, slope_bias) == offsetof(GxRasterDesc, slope_bias));
+static_assert(BB_STATE_BLEND == 1 && BB_STATE_DEPTH_STENCIL == 2 && BB_STATE_RASTER == 3, "gx_state.cpp's kinds");
+static_assert(BB_DRAW_FROM_GX == draw_hooks::kGx && BB_DRAW_FROM_WRAPPER == draw_hooks::kWrapper);
+
+int api_draw_state(std::uint32_t id, void* out, std::size_t size) { return gx_state_copy(id, out, size); }
+
+std::uint32_t api_draw_state_make(std::uint32_t kind, const void* desc, std::size_t size) {
+    return gx_state_make(static_cast<int>(kind), desc, size);
+}
+
 int api_key_bound(std::uint16_t scancode) {
     if (scancode == 0) return 0;
     // A plugin's own keys work in play, where a menu's actions press nothing
@@ -1878,6 +1914,7 @@ const BbHostApi g_api = {
     &api_panel_rows, &api_panel_value, &api_panel_open,
     &api_cutscene,
     &api_screen_shapes,
+    &api_on_draw, &api_draw_texture_name, &api_draw_state, &api_draw_state_make,
 };
 
 std::string read_file(const std::string& path) {
@@ -2101,7 +2138,10 @@ void plugins_load() {
 
         // Its render hooks (plugin API 27) are not called while it is off, and
         // its flags' anti-aliasing claim is the one it starts with.
-        if (p.visitor || p.dormant) render_hooks_plugin_on(p.name, false);
+        if (p.visitor || p.dormant) {
+            render_hooks_plugin_on(p.name, false);
+            draw_hooks::plugin_on(p.name, false);
+        }
         if (const int aa = render_api::aa_of_flags(flags); aa != kAaNone) {
             std::lock_guard<std::mutex> lk(g_aa_mu);
             g_aa_claims[p.name] = aa;
@@ -2123,6 +2163,7 @@ void plugins_load() {
             if (r != 0) {
                 host_log("plugin: %s: init returned %d; unloaded", p.name.c_str(), r);
                 render_hooks_drop(p.name);  // what it registered goes with it
+                draw_hooks::drop_plugin(p.name);
                 {
                     std::lock_guard<std::mutex> lk(g_aa_mu);
                     g_aa_claims.erase(p.name);
@@ -2181,6 +2222,8 @@ void plugins_image(ElfImage* image) {
         if (api_hook2(0x18094e0, loaded, sizeof(loaded), &layout_loaded_hook, nullptr) != 0)
             host_log("plugin: the layout parse hook did not go in: a summons keeps the resident map's enemies");
     }
+    // on_draw: the trace said whether the game's draws are offered once it was armed; not armed, they are not.
+    draw_hooks::settle_offered("this run does not take GX's draws (another eboot than 1.09's, or the GX trace not placed)");
     g_in_image = true;
     for (std::size_t i = 0; i < g_plugins.size();) {
         Plugin& p = g_plugins[i];
@@ -2189,6 +2232,7 @@ void plugins_image(ElfImage* image) {
             if (r != 0) {
                 host_log("plugin: %s: image phase returned %d; unloaded", p.name.c_str(), r);
                 render_hooks_drop(p.name);
+                draw_hooks::drop_plugin(p.name);
                 {
                     std::lock_guard<std::mutex> lk(g_aa_mu);
                     g_aa_claims.erase(p.name);
@@ -2287,6 +2331,7 @@ void plugins_frame() {
             }
             host_log("plugin: %s turned %s", r.name.c_str(), on ? "on" : "off");
             if (render_hooks_plugin_on(r.name, on)) republish_settings();
+            draw_hooks::plugin_on(r.name, on);
             aa_update();
         } else if (r.kept) {
             const std::string raw = toml_value(r.value);

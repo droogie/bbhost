@@ -95,6 +95,7 @@ add_executable(bbhost
   src/core/win_watch.cpp
   src/host/win_crash.cpp
   src/host/plugins.cpp
+  src/host/draw_hooks.cpp
   src/host/render_hooks.cpp
   src/host/shader_overrides.cpp
   src/host/scene_look.cpp
@@ -1574,6 +1575,12 @@ if(UNIX)
   add_executable(gx_state_words_test tests/gx_state_words_test.cpp src/engine/gx_state.cpp)
   target_include_directories(gx_state_words_test PRIVATE src)
   add_test(NAME gx_state_words_test COMMAND gx_state_words_test)
+  # Plugin API 31's draw hooks on their own: the merge, the live switch, a throw, a removal while called (tests/draw_hooks_test.cpp).
+  find_package(Threads REQUIRED)
+  add_executable(draw_hooks_test tests/draw_hooks_test.cpp src/host/draw_hooks.cpp src/engine/gx_state.cpp)
+  target_include_directories(draw_hooks_test PRIVATE src include)
+  target_link_libraries(draw_hooks_test PRIVATE Threads::Threads)
+  add_test(NAME draw_hooks_test COMMAND draw_hooks_test)
   # A texture made after the fill its resource was cleared with, which met no image (tests/fill_pending_test.cpp).
   add_executable(fill_pending_test tests/fill_pending_test.cpp)
   target_include_directories(fill_pending_test PRIVATE src)

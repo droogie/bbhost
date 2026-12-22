@@ -19,7 +19,9 @@
 #include "decomp/gx/dead_packets.h"
 #include "decomp/gx/dma.h"
 #include "decomp/gx/draw.h"
+#include "decomp/gx/draw_tags.h"
 #include "host/cb_capture.h"
+#include "host/draw_hooks.h"
 #include "host/cb_proof.h"
 #include "host/draw_digest.h"
 #include "host/host_lists.h"
@@ -2402,6 +2404,141 @@ std::uint64_t records_signature(const GxDrawRecords& rec) {
     return h;
 }
 
+// ---- Plugin API 31's on_draw (host/draw_hooks.h) ----
+
+// A program's code address from its SPI_SHADER_PGM_LO/HI words.
+inline std::uint64_t pgm_code(const std::uint32_t* pgm) {
+    return (static_cast<std::uint64_t>(pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(pgm[0]) << 8);
+}
+
+// The fields a BbDraw has from any source: zeroed, then the call's.
+void draw_begin(BbDraw& d, int from, int kind, std::uint32_t count, std::uint32_t instances, std::uint32_t blend, std::uint32_t ds,
+                std::uint32_t raster, std::uint64_t flip) {
+    std::memset(&d, 0, sizeof d);
+    d.size = sizeof d;
+    d.from = static_cast<std::uint32_t>(from);
+    d.category = d.sub = 0xff;
+    d.kind = static_cast<std::uint8_t>(kind);
+    d.count = count;
+    d.instances = instances;
+    d.frame = static_cast<std::uint32_t>(flip);
+    d.blend = blend;
+    d.depth_stencil = ds;
+    d.raster = raster;
+}
+
+// A GX draw (native_draw_call, its records taken) as a BbDraw, handed to the
+// draw hooks: its tag from the render queue item its context records
+// (decomp/gx/draw_tags.h), its programs' names, the texture views its records
+// bind and the targets its output merger binds. True when a hook ran.
+bool offer_gx_draw(const GxRec& r, const GxDrawRecords* rec, draw_hooks::Edits* edits) {
+    BbDraw d;
+    const bool indirect = r.kind == kDrawIndirect || r.kind == kDrawIndexedIndirect;
+    const bool instanced = r.kind == kDrawInstanced || r.kind == kDrawIndexedInstanced;
+    draw_begin(d, BB_DRAW_FROM_GX, r.kind, indirect ? 0 : static_cast<std::uint32_t>(r.arg[0]),
+               indirect ? 0 : instanced ? static_cast<std::uint32_t>(r.arg[1]) : 1, r.blend_id, r.ds_id, r.raster_id, r.flip);
+    if (const gx_tags::Slot* t = gx_tags::find(r.ctx); t && t->item) {
+        d.tagged = 1;
+        d.key = t->key;
+        d.item = t->item - 1;
+        d.category = static_cast<std::uint8_t>((t->key >> 22) & 0x3f);
+        d.sub = static_cast<std::uint8_t>((t->key >> 16) & 0x3f);
+    }
+    // The programs, by GX's stage: a tessellated draw's VS runs as the LS and
+    // its DS as the hardware's VS; a geometry shader's program when it is
+    // carried (r.in.gs).
+    const GpuDrawInputs& in = r.in;
+    const bool tess = r.st[1].shader || r.st[2].shader;
+    d.shader[BB_STAGE_VS] = draw_hooks::program_name(pgm_code(tess ? in.ls_pgm : in.vs_pgm), "vs");
+    if (tess) {
+        d.shader[BB_STAGE_HS] = draw_hooks::program_name(pgm_code(in.hs_pgm), "hs");
+        d.shader[BB_STAGE_DS] = draw_hooks::program_name(pgm_code(in.vs_pgm), "ds");
+    }
+    if (in.gs) d.shader[BB_STAGE_GS] = draw_hooks::program_name(pgm_code(in.gs_pgm), "gs");
+    if (r.st[4].shader) d.shader[BB_STAGE_PS] = draw_hooks::program_name(pgm_code(in.ps_pgm), "ps");
+    // The views its records bind, as snapshot_records took them: record k is
+    // stage stage_of[k]'s, whose group of slots is in the pending state.
+    if (rec) {
+        const int set0_stage = tess && r.st[2].shader ? 2 : 0;
+        const bool gs = !tess && r.st[3].shader;
+        const int stage_of[kGxRecords] = {set0_stage, 4, 0, gs ? 3 : 1};
+        const int nrec = tess || gs ? 4 : 2;
+        static constexpr std::uint8_t kBbStage[6] = {BB_STAGE_VS, BB_STAGE_HS, BB_STAGE_DS, BB_STAGE_GS, BB_STAGE_PS, BB_STAGE_PS};
+        for (int stage = 0; stage < 5 && d.n_views < BB_DRAW_VIEWS; ++stage) {
+            for (int k = 0; k < nrec; ++k) {
+                if (stage_of[k] != stage) continue;
+                const GxStageRecords& sr = rec->stage[k];
+                const std::uint64_t group = r.state + 0x598 + 0x4f8ull * static_cast<std::uint64_t>(stage);
+                for (std::uint64_t m = sr.obj_tex_set; m && d.n_views < BB_DRAW_VIEWS; m &= m - 1) {
+                    const int j = __builtin_ctzll(m);
+                    BbDrawView& v = d.view[d.n_views++];
+                    v.view = rd64(group + 0x80 + 8 * static_cast<std::uint64_t>(j));
+                    v.id = sr.obj_tex_id[j];
+                    v.stage = kBbStage[stage];
+                    v.slot = static_cast<std::uint8_t>(j);
+                }
+            }
+        }
+    }
+    for (int t = 0; t < BB_DRAW_TARGETS; ++t) {
+        const std::uint64_t rtv = rd64(r.state + 0x4e0 + 8 * static_cast<std::uint64_t>(t));
+        if (!rtv) continue;
+        BbDrawTarget& o = d.target[t];
+        o.view = rtv;
+        o.id = gx_object_id(rtv);
+        o.width = static_cast<std::uint16_t>(in.color_extent[t] >> 16);
+        o.height = static_cast<std::uint16_t>(in.color_extent[t] & 0xffff);
+        d.n_targets = static_cast<std::uint32_t>(t + 1);
+    }
+    if (r.dsv) {
+        d.depth.view = r.dsv;
+        d.depth.id = gx_object_id(r.dsv);
+        d.depth.width = static_cast<std::uint16_t>(in.depth_extent >> 16);
+        d.depth.height = static_cast<std::uint16_t>(in.depth_extent & 0xffff);
+    }
+    draw_hooks::count_offered(draw_hooks::kGx, d.tagged != 0);
+    return draw_hooks::call(d, edits);
+}
+
+// What the hooks asked for, on the draw's objects: its state ids restyled or
+// replaced, the colour targets written through the new blend description's
+// masks. A draw with no ids keeps its state (counted).
+void apply_draw_edits(const draw_hooks::Edits& e, draw_hooks::Source src, GxDrawObjects& o, GpuDrawInputs& in, bool count = true) {
+    if (!e.style && !e.blend && !e.depth_stencil && !e.raster) return;
+    if (!o.blend_id || !o.depth_stencil_id || !o.raster_id) {
+        if (count) draw_hooks::count_refused(e.state_by, draw_hooks::kRefusedNoIds);
+        return;
+    }
+    std::uint32_t ids[3] = {e.blend ? e.blend : o.blend_id, e.depth_stencil ? e.depth_stencil : o.depth_stencil_id,
+                            e.raster ? e.raster : o.raster_id};
+    if ((e.blend || e.depth_stencil || e.raster) && count) draw_hooks::count_state(src);
+    if (e.style) {
+        gx_state_restyle(e.style, ids);
+        o.style = static_cast<std::uint8_t>(o.style | e.style);
+        if (count) draw_hooks::count_restyled(src);
+    }
+    o.blend_id = ids[0];
+    o.depth_stencil_id = ids[1];
+    o.raster_id = ids[2];
+    if (gx_state_mode() == 1) {
+        std::uint32_t m = 0;
+        if (gx_blend_target_mask(o.blend_id, &m)) in.target_mask = m;
+    }
+}
+
+// A middleware or wrapper draw (YEBIS's, Scaleform's, the wrapper's own) as a
+// BbDraw: what its objects give - its kind and counts and its state's ids;
+// untagged, no names, views or targets this version. True when a hook ran.
+bool offer_middleware_draw(int from, const GxDrawObjects& o, draw_hooks::Edits* edits) {
+    BbDraw d;
+    const bool instanced = o.instances > 1;
+    const int kind = o.indexed ? (instanced ? BB_DRAWCALL_INDEXED_INSTANCED : BB_DRAWCALL_INDEXED)
+                               : (instanced ? BB_DRAWCALL_INSTANCED : BB_DRAWCALL_DRAW);
+    draw_begin(d, from, kind, o.count, o.instances, o.blend_id, o.depth_stencil_id, o.raster_id, hle_video_flip_count());
+    draw_hooks::count_offered(static_cast<draw_hooks::Source>(from), false);
+    return draw_hooks::call(d, edits);
+}
+
 bool native_draw_call(GxRec& r) {
     GxCostTimer timer(kCostNative);
     GxCostStamp stamp;
@@ -2433,6 +2570,10 @@ bool native_draw_call(GxRec& r) {
         t_memo_records = rh;
         t_memo_inputs = ih;
     }
+    // A plugin's on_draw (host/draw_hooks.h): offered here, its records taken
+    // and before the token, so what it changes is in what the pool reads.
+    draw_hooks::Edits edits;
+    const bool hooked = draw_hooks::on() && offer_gx_draw(r, records.get(), &edits);
     // What each guest call still writes into the Gnm stream: the command
     // buffer's write pointer (at ctx + 0x10 + 0x10) before and after it.
     const std::uint64_t write_ptr = r.ctx + 0x20;
@@ -2449,6 +2590,16 @@ bool native_draw_call(GxRec& r) {
     hle_call_guest(guest_fn(0x2aaf700), r.ctx + 0x10);
     written(kNcBookkeeping);
     stamp.to(kCostNativeGuest);
+    if (hooked && edits.drop) [[unlikely]] {
+        // Dropped: no token, nothing for the pool or the command processor;
+        // the method's bookkeeping after a draw runs as for one taken.
+        hle_call_guest(guest_fn(0x2acbd50), r.ctx + 0x50, r.ctx);
+        written(kNcPostDraw);
+        hle_call_guest(guest_fn(0x2aaf700), r.ctx + 0x10);
+        written(kNcBookkeepingAfter);
+        draw_hooks::count_dropped(draw_hooks::kGx);
+        return true;
+    }
     if (g_gnm_sources) note_source(r.ctx + 0x10, rd64(write_ptr), rd64(r.ctx + 0x18), kSourceNative);
     std::uint64_t token_va = 0;
     const std::uint64_t id = write_native_token(r.ctx, kGxNativeMagic, 0, &token_va);
@@ -2463,6 +2614,7 @@ bool native_draw_call(GxRec& r) {
     GxDrawObjects objects;
     build_objects(r, objects);
     if (!objects.blend_id || !objects.depth_stencil_id || !objects.raster_id) ids_from_words(r.in, kGxFromGxWords, objects);
+    if (hooked) apply_draw_edits(edits, draw_hooks::kGx, objects, r.in);
     if (gxvk_lists::census()) objects.list_seq = gxvk_lists::draw_recorded(r.ctx);
     // BBHOST_GX_PACKED_RECORDS: the records packed into a pooled set, after
     // everything on this thread that reads them; =1 hands the command
@@ -4046,7 +4198,21 @@ std::uint64_t native_yebis(const std::uint64_t* f) {
         // Its state as descriptions, from the words the wrapper's setters wrote.
         if (ob_why == yebis_obj::kBuilt) ids_from_words(flip, kGxFromYebis, ob);
     }
-    if (ob_why == yebis_obj::kBuilt) {
+    // A plugin's on_draw (host/draw_hooks.h): a dropped draw writes no token,
+    // and the post-draw below runs as for one drawn.
+    bool dropped = false;
+    if (ob_why == yebis_obj::kBuilt && draw_hooks::on()) [[unlikely]] {
+        draw_hooks::Edits edits;
+        if (offer_middleware_draw(BB_DRAW_FROM_YEBIS, ob, &edits)) {
+            if (edits.drop) {
+                dropped = true;
+                draw_hooks::count_dropped(draw_hooks::kYebis);
+            } else {
+                apply_draw_edits(edits, draw_hooks::kYebis, ob, flip);
+            }
+        }
+    }
+    if (ob_why == yebis_obj::kBuilt && !dropped) {
         const std::uint64_t fid = write_native_token(cb - 0x10, kGxYebisMagic);
         if (!fid) {
             g_yebis_unwritten.fetch_add(1, std::memory_order_relaxed);
@@ -4055,8 +4221,10 @@ std::uint64_t native_yebis(const std::uint64_t* f) {
         if (!yebis_store(fid, flip, ob, std::move(ob_records))) ob_why = yebis_obj::kSlotBusy;
         g_yebis_tokens.fetch_add(1, std::memory_order_relaxed);
     }
-    yebis_obj::g_why[ob_why].fetch_add(1, std::memory_order_relaxed);
-    if (ob_why != yebis_obj::kBuilt) yebis_obj::not_drawn(ob_why, bn(f[6]), index_count);
+    if (!dropped) {
+        yebis_obj::g_why[ob_why].fetch_add(1, std::memory_order_relaxed);
+        if (ob_why != yebis_obj::kBuilt) yebis_obj::not_drawn(ob_why, bn(f[6]), index_count);
+    }
     g_yebis_flipped.fetch_add(1, std::memory_order_relaxed);
     // The post-draw clears one byte of state and increments the draw
     // engine's counter - the other half of the ring bracket, so it goes
@@ -5298,6 +5466,19 @@ std::uint64_t native_scaleform_draw(Kind kind, const std::uint64_t* f) {
         records.reset();
     }
     const GxDrawObjects* const obp = records ? &ob : nullptr;
+    if (draw_hooks::on()) [[unlikely]] {
+        // A plugin's on_draw: dropped, no token (the HAL's draw does not run,
+        // as for one taken); its edits on the objects the token carries.
+        draw_hooks::Edits edits;
+        if (offer_middleware_draw(BB_DRAW_FROM_SCALEFORM, d.obj, &edits)) {
+            if (edits.drop) {
+                draw_hooks::count_dropped(draw_hooks::kScaleform);
+                return 1;
+            }
+            apply_draw_edits(edits, draw_hooks::kScaleform, d.obj, d.in);
+            if (records) apply_draw_edits(edits, draw_hooks::kScaleform, ob, rin, false);
+        }
+    }
     if (!sf_record_then_token(ctx, std::move(d), std::move(records), obp, &rin)) return 0;
     g_sf_tokens.fetch_add(1, std::memory_order_relaxed);
     return 1;
@@ -5422,6 +5603,17 @@ int wrapper_draw(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
     if (!d.obj.count) return 0;
     // Its state as descriptions, from the wrapper's words.
     ids_from_words(in, kGxFromWrapper, d.obj);
+    if (draw_hooks::on()) [[unlikely]] {
+        // A plugin's on_draw: dropped, no token (taken, so its packets do not run either).
+        draw_hooks::Edits edits;
+        if (offer_middleware_draw(BB_DRAW_FROM_WRAPPER, d.obj, &edits)) {
+            if (edits.drop) {
+                draw_hooks::count_dropped(draw_hooks::kWrapper);
+                return 2;
+            }
+            apply_draw_edits(edits, draw_hooks::kWrapper, d.obj, in);
+        }
+    }
     if (!sf_record_then_token(cb - 0x10, std::move(d))) return 0;
     g_wd_taken[caller == kPresentDraw ? 1 : caller == kGammaPassDraw ? 0 : 2].fetch_add(1, std::memory_order_relaxed);
     if (caller != kPresentDraw && caller != kGammaPassDraw) {
@@ -6320,7 +6512,14 @@ void hle_gx_trace_arm(GuestMemory* mem) {
     void* page = host_page_alloc(0x10000, true);  // a stub of up to ~230 bytes per hook (with the xmm save)
     if (!page) {
         host_log("gx: stub page allocation failed; trace off");
+        draw_hooks::set_offered(false, "the GX trace is off (its stub page could not be allocated)");
         return;
+    }
+    // Plugin API 31's on_draw: the game's draws are offered while their state is descriptions.
+    if (gx_state_mode() == 0) {
+        draw_hooks::set_offered(false, "GX's draws carry their state as register words here (BBHOST_GX_STATE=0)");
+    } else {
+        draw_hooks::set_offered(true, nullptr);
     }
     // GX's immediate methods and YEBIS's Gnm wrappers on the decomp list call
     // it themselves (decomp/gx/draw.cpp, decomp/yebis/gnm.cpp); no stub goes

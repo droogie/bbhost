@@ -48,6 +48,7 @@
 // state from the registers, as before v0.2.41.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -143,6 +144,21 @@ void gx_state_ids_from_words(const GxStateWords& w, GxStateFrom from, std::uint3
 // draw's colour targets are written through these (gx_trace.cpp build_inputs):
 // the description GX encoded the word from, or a plugin's restyled copy of it.
 bool gx_blend_target_mask(std::uint32_t id, std::uint32_t* mask);
+
+// A plugin's per-draw style (plugin API 31's on_draw): ids[3] (blend,
+// depth-stencil, rasterizer) replaced by their copies under `style`, as
+// gx_draw_style's draws take them; an id the style leaves alone, or 0, stays.
+void gx_state_restyle(int style, std::uint32_t ids[3]);
+// The kind of description an id names (1 blend, 2 depth-stencil, 3
+// rasterizer), 0 for none; and the description copied into out (up to size
+// bytes), the same kind returned. Lock-free.
+int gx_state_kind(std::uint32_t id);
+int gx_state_copy(std::uint32_t id, void* out, std::size_t size);
+// A description of a plugin's own (the bytes of a GxBlendDesc,
+// GxDepthStencilDesc or GxRasterDesc, by kind) as an id: the same bytes give
+// the same id, and none is ever freed. 0 for a bad kind or size, a full
+// table, or with the descriptions off. Takes the registry's lock.
+std::uint32_t gx_state_make(int kind, const void* desc, std::size_t size);
 
 // The description behind an id; null for 0 or an unknown id. Stable for the run.
 const GxBlendDesc* gx_blend_desc(std::uint32_t id);

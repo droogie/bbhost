@@ -7,6 +7,7 @@
 #include "host/clip_control.h"
 #include "log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -378,8 +379,8 @@ void blend_all(GxBlendDesc& b, std::uint8_t src, std::uint8_t dst, std::uint8_t 
 // hi-hit has coplanar ones) would come out at the second face's colour. So a
 // subtracting draw is pulled toward the viewer a little and tested less-than,
 // its depth written: the first face at a pixel passes, the next one there not.
-std::uint32_t gx_depth_stencil_id(std::uint64_t object) {
-    const std::uint32_t id = lookup(kDepthStencil, object);
+namespace {
+std::uint32_t restyle_depth_stencil(std::uint32_t id) {
     if (!(t_style & (kGxDrawLines | kGxDrawSubtract | kGxDrawDepthOnly | kGxDrawDepthEqual)) || !id) return id;
     return restyled<GxDepthStencilDesc>(kDepthStencil, id, "depth-stencil", [](GxDepthStencilDesc& d) {
         if (t_style & kGxDrawLines) {
@@ -397,8 +398,7 @@ std::uint32_t gx_depth_stencil_id(std::uint64_t object) {
         }
     });
 }
-std::uint32_t gx_blend_id(std::uint64_t object) {
-    const std::uint32_t id = lookup(kBlend, object);
+std::uint32_t restyle_blend(std::uint32_t id) {
     if (!(t_style & (kGxDrawBlack | kGxDrawSubtract | kGxDrawDepthOnly)) || !id) return id;
     return restyled<GxBlendDesc>(kBlend, id, "blend", [](GxBlendDesc& b) {
         if (t_style & kGxDrawDepthOnly) {
@@ -407,8 +407,7 @@ std::uint32_t gx_blend_id(std::uint64_t object) {
         else blend_all(b, 1, 1, 1);                         // src - dst
     });
 }
-std::uint32_t gx_raster_id(std::uint64_t object) {
-    const std::uint32_t id = lookup(kRaster, object);
+std::uint32_t restyle_raster(std::uint32_t id) {
     if (!(t_style & (kGxDrawLines | kGxDrawSubtract | kGxDrawDepthEqual)) || !id) return id;
     return restyled<GxRasterDesc>(kRaster, id, "rasterizer", [](GxRasterDesc& r) {
         const bool lines = t_style & kGxDrawLines;
@@ -418,6 +417,56 @@ std::uint32_t gx_raster_id(std::uint64_t object) {
         r.bias_clamp = 0.0f;
     });
 }
+}  // namespace
+std::uint32_t gx_depth_stencil_id(std::uint64_t object) { return restyle_depth_stencil(lookup(kDepthStencil, object)); }
+std::uint32_t gx_blend_id(std::uint64_t object) { return restyle_blend(lookup(kBlend, object)); }
+std::uint32_t gx_raster_id(std::uint64_t object) { return restyle_raster(lookup(kRaster, object)); }
+
+// A plugin's per-draw style (plugin API 31's on_draw): the same copies, for
+// these ids rather than this thread's draws from now on.
+void gx_state_restyle(int style, std::uint32_t ids[3]) {
+    const int was = t_style;
+    t_style = style;
+    ids[0] = restyle_blend(ids[0]);
+    ids[1] = restyle_depth_stencil(ids[1]);
+    ids[2] = restyle_raster(ids[2]);
+    t_style = was;
+}
+
+int gx_state_kind(std::uint32_t id) {
+    const Kind kind = static_cast<Kind>(id >> kIndexBits);
+    return kind >= kBlend && kind <= kRaster && desc_of(kind, id) ? static_cast<int>(kind) : 0;
+}
+
+int gx_state_copy(std::uint32_t id, void* out, std::size_t size) {
+    const int kind = gx_state_kind(id);
+    if (!kind || !out) return kind;
+    static constexpr std::size_t kBytes[4] = {0, sizeof(GxBlendDesc), sizeof(GxDepthStencilDesc), sizeof(GxRasterDesc)};
+    std::memcpy(out, desc_of(static_cast<Kind>(kind), id), std::min(size, kBytes[kind]));
+    return kind;
+}
+
+std::uint32_t gx_state_make(int kind, const void* desc, std::size_t size) {
+    if (!desc || !g_mode) return 0;
+    bool made = false;
+    std::uint32_t id = 0;
+    if (kind == kBlend && size == sizeof(GxBlendDesc)) {
+        GxBlendDesc d;
+        std::memcpy(&d, desc, sizeof d);
+        id = intern(kBlend, d, &made);
+    } else if (kind == kDepthStencil && size == sizeof(GxDepthStencilDesc)) {
+        GxDepthStencilDesc d;
+        std::memcpy(&d, desc, sizeof d);
+        id = intern(kDepthStencil, d, &made);
+    } else if (kind == kRaster && size == sizeof(GxRasterDesc)) {
+        GxRasterDesc d;
+        std::memcpy(&d, desc, sizeof d);
+        id = intern(kRaster, d, &made);
+    }
+    if (made) host_log("gx-state: a plugin's %s description: %08x", kind == kBlend ? "blend" : kind == kDepthStencil ? "depth-stencil" : "rasterizer", id);
+    return id;
+}
+
 void gx_draw_style(int style) { t_style = style; }
 int gx_draw_style_now() { return t_style; }
 bool gx_draw_gbuffer() { return (t_style & kGxDrawGbuffer) != 0; }
