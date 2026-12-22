@@ -15,6 +15,7 @@
 #include "engine/render_scale.h"
 #include "engine/texture_origin.h"
 #include "host/clip_control.h"
+#include "host/walk_census.h"
 #include "host/draw_hooks.h"
 #include "host/state_vk.h"
 #include "host/copy_census.h"
@@ -3393,6 +3394,17 @@ std::uint64_t spirv_identity(const std::vector<std::uint32_t>& spirv) {
 }
 std::mutex g_module_spirv_mu;
 std::unordered_map<VkShaderModule, std::uint64_t> g_module_spirv;  // under g_module_spirv_mu
+// The page-table walk census (host/walk_census.h, the exit report's "page-table walks in the modules that run"): each
+// module make_module creates, scanned once as it is made - its identity, its stage and whether it can read the page
+// table's address in a function that runs. Nothing is counted per draw: the report takes the modules of the pipelines
+// that drew from the pipelines' own draw counts.
+struct WalkCensusModule {
+    std::uint64_t id = 0;
+    std::uint32_t model = ~0u;
+    bool reaches = false;
+};
+std::mutex g_walk_census_mu;
+std::unordered_map<VkShaderModule, WalkCensusModule> g_walk_census;  // under g_walk_census_mu
 const bool g_module_spirv_on = [] {
     const char* e = std::getenv("BBHOST_HULL_PREBUILD_CHECK");
     return e && e[0] == '1';
@@ -3409,6 +3421,12 @@ bool make_module(const std::vector<std::uint32_t>& spirv, VkShaderModule& out) {
     smci.codeSize = words.size() * 4;
     smci.pCode = words.data();
     const bool ok = vkCreateShaderModule(g.device, &smci, nullptr, &out) == VK_SUCCESS;
+    if (ok) {
+        const walk_census::Scan sc = walk_census::scan(spirv.data(), spirv.size());
+        const WalkCensusModule e{spirv_identity(spirv), sc.model, sc.reaches};
+        std::lock_guard<std::mutex> lk(g_walk_census_mu);
+        g_walk_census[out] = e;
+    }
     if (ok && g_module_spirv_on) {
         std::vector<std::uint32_t> lift;
         const std::uint64_t id = spirv_identity(hlsl_lift_of(spirv, lift) ? lift : spirv);
@@ -16699,6 +16717,87 @@ void cross_vendor_report() {
              static_cast<ull>(g_layout_fixed[0].load()), sampler_fixes_on() ? "on" : "off", gcn::image_store_bounds() ? "on" : "off");
 }
 
+// The census's line: by module identity, the lean (no-fallback) vertex, pixel and compute modules made, those of
+// them that can walk the page table, and those of the walkers a draw or dispatch used; the modules of the other
+// pipelines that drew (with no constant buffer, so no variant of their own, or a fallback a draw created); and the
+// compute programs with no lean variant (their dispatches run the module that walks where anything does). A lift and
+// DXC's module of it count apart. Named: the first walkers that ran.
+void report_walk_census_locked() {
+    struct Kind {
+        std::set<std::uint64_t> made, walks, walks_used;
+    };
+    Kind lean[4];  // vertex, pixel, compute, and a tessellation or geometry stage drawn as the pipeline's vertex stage
+    Kind other;    // the modules of the other pipelines that drew
+    std::vector<std::string> named;  // the first walkers that ran
+    const auto note_name = [&](const std::string& what) {
+        if (named.size() < 8 && std::find(named.begin(), named.end(), what) == named.end()) named.push_back(what);
+    };
+    {
+        std::lock_guard<std::mutex> lk(g_walk_census_mu);
+        for (const auto& [key, p] : g_gfx) {
+            if (p.building || p.failed || p.layout_only) continue;
+            for (const auto& [mod, stage] : {std::pair<VkShaderModule, const char*>{p.vs.module, "VS"}, {p.ps.module, "PS"}}) {
+                const auto it = mod ? g_walk_census.find(mod) : g_walk_census.end();
+                if (it == g_walk_census.end()) continue;
+                const WalkCensusModule& e = it->second;
+                if (p.lean) {
+                    Kind& k = lean[e.model == 0 ? 0 : e.model == 4 ? 1 : 3];
+                    k.made.insert(e.id);
+                    if (!e.reaches) continue;
+                    k.walks.insert(e.id);
+                    if (p.draws) {
+                        k.walks_used.insert(e.id);
+                        note_name(std::string(stage) + " of " + p.name);
+                    }
+                } else if (p.draws) {
+                    other.made.insert(e.id);
+                    if (!e.reaches) continue;
+                    other.walks.insert(e.id);
+                    other.walks_used.insert(e.id);
+                    note_name(std::string(stage) + " of " + p.name + " (no lean variant)");
+                }
+            }
+        }
+    }
+    // Compute: the lean variant's module words are kept with it, a program's own in its meta - scanned here, once.
+    std::uint64_t no_lean = 0, no_lean_walks = 0, no_lean_used = 0;
+    for (const auto& [key, pl] : g.pipelines) {
+        if (pl.pending || pl.failed || pl.fill || pl.copy || pl.image_blit || pl.buffer_to_image) continue;  // (the host performs those shapes)
+        if (pl.lean) {
+            const std::vector<std::uint32_t>& w = pl.lean->meta.spirv;
+            const walk_census::Scan sc = walk_census::scan(w.data(), w.size());
+            const std::uint64_t id = spirv_identity(w);
+            lean[2].made.insert(id);
+            if (!sc.reaches) continue;
+            lean[2].walks.insert(id);
+            if (pl.dispatches) {
+                lean[2].walks_used.insert(id);
+                note_name("CS " + pl.name);
+            }
+            continue;
+        }
+        ++no_lean;
+        const walk_census::Scan sc = walk_census::scan(pl.meta.spirv.data(), pl.meta.spirv.size());
+        if (sc.reaches) ++no_lean_walks;
+        if (pl.dispatches) {
+            ++no_lean_used;
+            if (sc.reaches) note_name("CS " + pl.name + " (no lean variant)");
+        }
+    }
+    using ull = unsigned long long;
+    host_log("render: page-table walks in the modules that run (by module identity): lean VS %llu of %llu can walk (%llu of them "
+             "drawn with), PS %llu of %llu (%llu), CS %llu of %llu (%llu dispatched), tessellation and geometry stages %llu of %llu "
+             "(%llu); other pipelines that drew %llu of %llu; compute programs with no lean variant %llu (%llu can walk, %llu "
+             "dispatched)",
+             static_cast<ull>(lean[0].walks.size()), static_cast<ull>(lean[0].made.size()), static_cast<ull>(lean[0].walks_used.size()),
+             static_cast<ull>(lean[1].walks.size()), static_cast<ull>(lean[1].made.size()), static_cast<ull>(lean[1].walks_used.size()),
+             static_cast<ull>(lean[2].walks.size()), static_cast<ull>(lean[2].made.size()), static_cast<ull>(lean[2].walks_used.size()),
+             static_cast<ull>(lean[3].walks.size()), static_cast<ull>(lean[3].made.size()), static_cast<ull>(lean[3].walks_used.size()),
+             static_cast<ull>(other.walks_used.size()), static_cast<ull>(other.made.size()), static_cast<ull>(no_lean),
+             static_cast<ull>(no_lean_walks), static_cast<ull>(no_lean_used));
+    for (const std::string& n : named) host_log("render:   a module that walks and ran: %s", n.c_str());
+}
+
 // OnePass cube shadows' draws given their six faces (onepass_faces_locked),
 // and those whose light block was not found (drawn with none: nothing).
 std::atomic<std::uint64_t> g_onepass_faced{0}, g_onepass_unfaced{0};
@@ -17094,6 +17193,7 @@ void render_report() {
                          static_cast<unsigned long long>(by_draws[k].first), sites(p.vs), sites(p.ps));
             }
         }
+        report_walk_census_locked();
         // Which pipelines still have a lean variant reading a user-data table,
         // so the remaining constant-engine reconstruction reads as shaders to
         // fix. s[2] is the extended block (descriptor type 0x1a), s[12] the PS
