@@ -1965,7 +1965,7 @@ struct ViewMemoEntry {
 constexpr std::size_t kViewMemoSlots = 4096;  // a world run keeps about a thousand descriptors live
 constexpr int kViewMemoProbes = 8;
 std::vector<ViewMemoEntry> g_view_memo(kViewMemoSlots);
-// The entries that name a render target's view (textures_forget_target_memos_locked).
+// The entries that name a render target's view (exchange_target_memos_locked).
 id_views::TargetPlaces<kViewMemoSlots> g_view_memo_targets;
 // A T#'s first two words read as an address.
 inline std::uint64_t words_vbase(const std::uint32_t* w) {
@@ -4477,13 +4477,15 @@ struct alignas(64) IdViewEntry {
     // Stage 2, bindless: the view's slot in the global set, taken when the entry is made (0: none); it lives as long
     // as the view, and the view as long as the entry's epoch.
     std::uint32_t slot = 0;
+    // BBHOST_TEX_FORGET=compare: its view was exchanged (exchange_target_memos_locked) and is resolved at its next binding.
+    bool check = false;
     // Stage 2: the T#'s base (tsharp_base), for what a draw does with its images' addresses (the recent-draw ring, the
     // owed clears' overlap) without decoding the words again; 0 until the entry is made under stage 2.
     std::uint64_t base = 0;
 };
 static_assert(sizeof(IdViewEntry) == 64, "an entry is one line");
 IdViewEntry g_id_views[id_views::kPlaces];
-id_views::TargetPlaces<id_views::kPlaces> g_id_view_targets;  // those of render targets (textures_forget_target_memos_locked)
+id_views::TargetPlaces<id_views::kPlaces> g_id_view_targets;  // those of render targets (exchange_target_memos_locked)
 // Stage 4b.1a's readers' copy of each entry's key and view (texture_view_find), written with the entry under
 // cache_rw's lock and nowhere else: the command processor writes an entry's own line at every refresh (refreshed,
 // fast, static_epoch, recheck_ms, key_dim), and a reader on that line took it from the command processor's cache
@@ -4537,6 +4539,14 @@ void id_view_publish(const IdViewPub& e) {
     to->made = ++g_id_views_pub_made;
 }
 std::uint64_t g_id_view_hits = 0, g_id_view_misses = 0;
+// BBHOST_TEX_FORGET and its counts (exchange_target_memos_locked), under g.mu.
+const int g_forget_mode = [] {
+    const char* e = std::getenv("BBHOST_TEX_FORGET");
+    return !e || !*e ? 0 : std::strcmp(e, "walk") == 0 ? 1 : std::strcmp(e, "compare") == 0 ? 2 : 0;
+}();
+std::uint64_t g_forget_checked = 0, g_forget_missed = 0;
+std::uint64_t g_exchanged = 0, g_exchange_forgotten = 0;        // entries given the other image's view, or forgotten
+std::uint64_t g_exchange_checked = 0, g_exchange_differed = 0;  // compare: exchanged ones resolved again at a binding
 // Stage 2's counts (under g.mu): bindings that skipped the refresh; refreshes run, by why the skip did not apply;
 // compare mode's refreshes the skip would have left out (and of them the hash backstop's catches, which a skip only
 // delays to the next recheck), and entries whose surface is not their view's resource's image by generation.
@@ -4595,6 +4605,24 @@ void images_refresh(IdViewEntry& e, bool skip) {
     images_settle(e);
 }
 
+// BBHOST_TEX_FORGET=compare: the first binding of an entry whose view was exchanged resolves it as if it had been
+// forgotten; a view that differs is counted (and the entry forgotten, so the draw gets the right one).
+void exchange_check_locked(IdViewEntry& e, const std::uint32_t* w, bool storage, bool shader_arrayed, bool r128) {
+    if (run_part() || (t_run_draw && t_run_draw->list)) return;  // (the command processor's own bindings)
+    e.check = false;
+    if (e.epoch != static_cast<std::uint32_t>(g_view_epoch)) return;
+    bool dims_ok = true, arrayed = false;
+    std::uint32_t dim = 0;
+    const VkImageView now = texture_view_uncached(w, storage, dims_ok, dim, arrayed, shader_arrayed, r128, gx_view_gen_by_id(e.id));
+    ++g_exchange_checked;
+    if (now == e.view && dims_ok == e.dims_ok && dim == e.dim && arrayed == e.arrayed) return;
+    if (g_exchange_differed++ < 8) {
+        host_log("texture: view %u of 0x%llx, exchanged with its target's image, resolves to another (dim %u/%u, arrayed %d/%d)", e.id,
+                 static_cast<unsigned long long>(e.base), e.dim, dim, e.arrayed ? 1 : 0, arrayed ? 1 : 0);
+    }
+    e.epoch = 0;
+}
+
 VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool storage, bool& dims_ok, std::uint32_t& dim, bool& arrayed,
                                bool shader_arrayed, bool r128, std::uint32_t* slot, std::uint64_t* base) {
     const std::uint8_t flags = static_cast<std::uint8_t>((storage ? 1 : 0) | (shader_arrayed ? 2 : 0) | (r128 ? 4 : 0));
@@ -4645,6 +4673,7 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
     // A target a copy left unmade into (BBHOST_COPY_ELIDE) binds its source's image until the copy is made: resolved
     // again (by its T#'s base, which stage 2's entries keep), and not remembered.
     const bool elided = e.id == id && !e.sf && copy_elide_live() && (g_images_mode ? copy_elide_hides(e.base) : copy_elide_hides_tsharp(w));
+    if (e.check && e.id == id && !elided) [[unlikely]] exchange_check_locked(e, w, storage, shader_arrayed, r128);
     if (e.id == id && e.epoch == static_cast<std::uint32_t>(g_view_epoch) && e.flags == flags && !elided) {
         // Stage 2: an image nothing has changed since the entry last refreshed its surface binds as it is. Compare
         // mode leaves the recheck out (it refreshes anyway), so every refresh a skip stands in for is checked.
@@ -4766,6 +4795,7 @@ bool texture_view_splice_ok(std::uint32_t id, std::uint8_t flags, VkImageView vi
     if (e.id != id || e.flags != flags) return no(kSpliceViewGone);
     if (e.epoch != static_cast<std::uint32_t>(g_view_epoch)) return no(kSpliceViewEpoch);
     if (e.view != view) return no(kSpliceViewOther);
+    if (e.check) return no(kSpliceViewGone);  // BBHOST_TEX_FORGET=compare: resolved again (texture_view_splice_again)
     // A pending copy's destination has its source's image bound until the copy is made: in order. (Without stage 2 an
     // entry keeps no base: any target's, then.)
     if (!e.sf && copy_elide_live() && (!g_images_mode || copy_elide_hides(e.base))) return no(kSpliceViewElided);
@@ -4981,6 +5011,10 @@ std::string texture_view_by_id_report() {
     std::snprintf(buf, sizeof(buf), "views found by their shader-resource view's id %llu, resolved from the T# for a new id %llu",
                   static_cast<unsigned long long>(g_id_view_hits), static_cast<unsigned long long>(g_id_view_misses));
     std::string s = buf;
+    if (g_exchanged || g_exchange_forgotten) {
+        s += "; entries given the other view as two targets exchanged their images " + std::to_string(g_exchanged) + " (forgotten " +
+             std::to_string(g_exchange_forgotten) + ")";
+    }
     if (const std::uint64_t alt = g_id_views_alt.load(std::memory_order_relaxed)) {
         s += "; a pool's draws given the other of two views that take turns " + std::to_string(alt);
     }
@@ -7476,12 +7510,101 @@ void invalidate_rt_views(std::uint64_t base) {
     bump_view_epoch();
 }
 
+namespace {
+// Each memo's entries a T# at either base made, among those that name a target's view (g_view_memo_targets,
+// g_id_view_targets), once the two exchanged their images: each names the other image's view of its kind, the one its next
+// binding would resolve to (the two are alike, rt_swappable, and their views are kept by the same keys), or is forgotten
+// when there is none yet. Copies left unmade exchange two targets' images about three times a flip, and walking both memos
+// whole at each was 830 KB, 0.19-0.25 ms of the submitting thread a flip on a Steam Deck (their bases alone, kept
+// beside them, still 128 KB an exchange). BBHOST_TEX_FORGET (a check's switch): unset the lists; "walk" both memos
+// walked whole; "compare" the walk, with each entry it meets at either base looked up in the lists (missed ones counted)
+// and each view exchanged compared with the one its next binding resolves to (textures_report).
+void exchange_target_memos_locked(std::uint64_t a, std::uint64_t b) {
+    if (!g_images_mode) {
+        bump_view_epoch();  // the id memo's entries keep no base without stage 2
+        return;
+    }
+    const auto at = [a, b](std::uint64_t base) { return base && (base == a || base == b); };
+    static const std::map<std::uint64_t, VkImageView> none;
+    const auto views = [](std::uint64_t base) -> const std::map<std::uint64_t, VkImageView>& {
+        const auto it = g_rt_views.find(base);
+        return it == g_rt_views.end() ? none : it->second;
+    };
+    const auto &of_a = views(a), &of_b = views(b);
+    // (The entry's view went to the other target with its image: found there, its like is this target's now.)
+    const auto other = [&of_a, &of_b](VkImageView view) {
+        const VkImageView v = id_views::exchanged(of_a, of_b, view);
+        const VkImageView now = v ? v : id_views::exchanged(of_b, of_a, view);
+        ++(now ? g_exchanged : g_exchange_forgotten);
+        return now;
+    };
+    // What became of the entry at place `i`: kept names a target's view still, met was of either of the two.
+    struct Fate {
+        bool kept, met;
+    };
+    const auto words = [&](std::size_t i) -> Fate {
+        ViewMemoEntry& e = g_view_memo[i];
+        if (e.epoch != g_view_epoch || e.sf) return {false, false};
+        if (!at(tsharp_base(e.w)) && !at(words_vbase(e.w))) return {true, false};
+        if (const VkImageView now = other(e.view)) {
+            e.view = now;
+            return {true, true};
+        }
+        e.epoch = 0;
+        return {false, true};
+    };
+    const auto ids = [&](std::size_t i) -> Fate {
+        IdViewEntry& e = g_id_views[i];
+        if (e.epoch != static_cast<std::uint32_t>(g_view_epoch) || e.sf) return {false, false};
+        if (!at(e.base)) return {true, false};
+        const VkImageView now = other(e.view);
+        if (now) {
+            e.view = now;
+            if (g.bindless) e.slot = bindless_view_slot_locked(now, (e.flags & 1) != 0);
+            e.check = g_forget_mode == 2;
+        } else {
+            e.epoch = 0;
+        }
+        if (cache_rw::g_readers.load(std::memory_order_relaxed)) {
+            if (const IdViewPub* const was = id_view_pub(e.id)) {
+                IdViewPub p = *was;
+                p.epoch = 0;
+                if (now && was->flags == e.flags) {
+                    p.epoch = e.epoch;
+                    p.view = now;
+                    p.slot = e.slot;
+                    p.frame = g_cp_frame.load(std::memory_order_relaxed);
+                    id_views::follow_turns(p, was);
+                }
+                id_view_publish(p);
+            }
+        }
+        return {now != VK_NULL_HANDLE, true};
+    };
+    if (g_forget_mode) {
+        const auto walk = [](std::size_t places, auto&& fate, const auto& list) {
+            for (std::size_t i = 0; i < places; ++i) {
+                if (!fate(i).met || g_forget_mode != 2) continue;
+                ++g_forget_checked;
+                if (!list.listed(i)) ++g_forget_missed;
+            }
+        };
+        walk(kViewMemoSlots, words, g_view_memo_targets);
+        cache_rw::Write cw(cache_rw::kViews);
+        walk(id_views::kPlaces, ids, g_id_view_targets);
+        return;
+    }
+    g_view_memo_targets.sweep([&](std::size_t i) { return words(i).kept; });
+    cache_rw::Write cw(cache_rw::kViews);  // stage 4b.1a's readers see the entries whole
+    g_id_view_targets.sweep([&](std::size_t i) { return ids(i).kept; });
+}
+}  // namespace
+
 // Copies left unmade (render.cpp, BBHOST_COPY_ELIDE). Two targets of one shape
 // that exchange their images: their sampled views go with the images, and the
 // memos' entries a T# at either base made (which name the views by the
-// target they were made for) are forgotten - the next binding of each
-// resolves again, to its target's views. Every other entry stays, which an
-// epoch bump would empty.
+// target they were made for) name the other image's views from here. Every
+// other entry stays, which an epoch bump would empty.
 void textures_swap_target_views_locked(std::uint64_t a, std::uint64_t b) {
     auto ia = g_rt_views.find(a), ib = g_rt_views.find(b);
     std::map<std::uint64_t, VkImageView> va, vb;
@@ -7491,63 +7614,7 @@ void textures_swap_target_views_locked(std::uint64_t a, std::uint64_t b) {
     else if (ia != g_rt_views.end()) g_rt_views.erase(ia);
     if (!va.empty()) g_rt_views[b].swap(va);
     else if ((ib = g_rt_views.find(b)) != g_rt_views.end()) g_rt_views.erase(ib);
-    textures_forget_target_memos_locked(a, b);
-}
-
-// Each memo's entries a T# at either base made, among those that name a target's view (g_view_memo_targets,
-// g_id_view_targets): copies left unmade exchange two targets' images about three times a flip, and walking both memos
-// whole at each was 830 KB, 0.19-0.25 ms of the submitting thread a flip on a Steam Deck (their bases alone, kept
-// beside them, still 128 KB an exchange). BBHOST_TEX_FORGET (a check's switch): unset the lists; "walk" both memos
-// walked whole; "compare" the walk, with each entry it forgets looked up in the lists (missed ones counted:
-// textures_report).
-std::uint64_t g_forget_checked = 0, g_forget_missed = 0;
-void textures_forget_target_memos_locked(std::uint64_t a, std::uint64_t b) {
-    if (!g_images_mode) {
-        bump_view_epoch();  // the id memo's entries keep no base without stage 2
-        return;
-    }
-    static const int mode = [] {
-        const char* e = std::getenv("BBHOST_TEX_FORGET");
-        return !e || !*e ? 0 : std::strcmp(e, "walk") == 0 ? 1 : std::strcmp(e, "compare") == 0 ? 2 : 0;
-    }();
-    const auto at = [a, b](std::uint64_t base) { return base && (base == a || base == b); };
-    // Whether the entry still names a target's view after this: one of either target is forgotten.
-    const auto words_keep = [&at](std::size_t i) {
-        ViewMemoEntry& e = g_view_memo[i];
-        if (e.epoch != g_view_epoch || e.sf) return false;
-        if (!at(tsharp_base(e.w)) && !at(words_vbase(e.w))) return true;
-        e.epoch = 0;
-        return false;
-    };
-    const auto id_keep = [&at](std::size_t i) {
-        IdViewEntry& e = g_id_views[i];
-        if (e.epoch != static_cast<std::uint32_t>(g_view_epoch) || e.sf) return false;
-        if (!at(e.base)) return true;
-        e.epoch = 0;
-        if (cache_rw::g_readers.load(std::memory_order_relaxed)) {
-            for (IdViewPub& w : g_id_views_pub[e.id & (kIdViewSets - 1)]) {
-                if (w.id == e.id) w.epoch = 0;
-            }
-        }
-        return false;
-    };
-    if (mode) {
-        const auto walk = [](std::size_t places, auto&& target, auto&& keep, const auto& list) {
-            for (std::size_t i = 0; i < places; ++i) {
-                if (!target(i) || keep(i) || mode != 2) continue;
-                ++g_forget_checked;
-                if (!list.listed(i)) ++g_forget_missed;
-            }
-        };
-        walk(kViewMemoSlots, [](std::size_t i) { return g_view_memo[i].epoch == g_view_epoch && !g_view_memo[i].sf; }, words_keep, g_view_memo_targets);
-        cache_rw::Write cw(cache_rw::kViews);
-        walk(id_views::kPlaces, [](std::size_t i) { return g_id_views[i].epoch == static_cast<std::uint32_t>(g_view_epoch) && !g_id_views[i].sf; },
-             id_keep, g_id_view_targets);
-        return;
-    }
-    g_view_memo_targets.sweep(words_keep);
-    cache_rw::Write cw(cache_rw::kViews);  // stage 4b.1a's readers see the entries go
-    g_id_view_targets.sweep(id_keep);
+    exchange_target_memos_locked(a, b);
 }
 
 bool surfaces_may_cover_locked(std::uint64_t va, std::size_t bytes) {
@@ -7902,9 +7969,10 @@ void textures_report() {
                                        : "");
     }
     if (g_forget_checked)
-        host_log("texture: compare (BBHOST_TEX_FORGET=compare): %llu memo entries forgotten at an exchange of two targets' images, "
-                 "%llu of them not in the lists of targets' entries",
-                 static_cast<unsigned long long>(g_forget_checked), static_cast<unsigned long long>(g_forget_missed));
+        host_log("texture: compare (BBHOST_TEX_FORGET=compare): %llu memo entries met at an exchange of two targets' images, "
+                 "%llu of them not in the lists of targets' entries; %llu exchanged views resolved again, %llu of them another",
+                 static_cast<unsigned long long>(g_forget_checked), static_cast<unsigned long long>(g_forget_missed),
+                 static_cast<unsigned long long>(g_exchange_checked), static_cast<unsigned long long>(g_exchange_differed));
     host_log("texture: upload staging buffers %s", staging_pool_stats().c_str());
     if (g_untile_check) {
         host_log("texture: untile check: %llu slices compared, %llu differed", static_cast<unsigned long long>(g_untile_checked.load()),

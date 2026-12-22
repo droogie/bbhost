@@ -14,6 +14,8 @@
 //    view (and slot) its own frame will have; one that never changes, changes
 //    now and then, or goes round three images is never guessed at, and a
 //    pattern broken for a frame is taken up again after it came back.
+//  - An exchange of two targets' images: a view of one becomes the other's of
+//    the same key, both ways; one of no such key, or of neither, none.
 //  - The list of targets' places: every live target entry's place is in it
 //    whatever was written over what, a sweep asks each place once, and lets go
 //    of exactly those not kept.
@@ -276,6 +278,24 @@ void test_turns() {
     }
 }
 
+void test_exchanged() {
+    using Views = std::map<std::uint64_t, std::uint32_t>;
+    const Views a = {{1, 101}, {2, 102}, {5, 105}}, b = {{1, 201}, {3, 203}, {5, 205}};
+    CHECK(id_views::exchanged(a, b, 101u) == 201);
+    CHECK(id_views::exchanged(a, b, 105u) == 205);
+    CHECK(id_views::exchanged(b, a, 205u) == 105);
+    CHECK(id_views::exchanged(a, b, 102u) == 0);  // the other image has no view of its key yet
+    CHECK(id_views::exchanged(a, b, 203u) == 0);  // not a view of this image
+    CHECK(id_views::exchanged(a, b, 999u) == 0);
+    CHECK(id_views::exchanged(Views{}, b, 201u) == 0 && id_views::exchanged(a, Views{}, 101u) == 0);
+    // Twice is back where it was.
+    for (const auto& [key, v] : a) {
+        const std::uint32_t there = id_views::exchanged(a, b, v);
+        CHECK(there == (b.contains(key) ? b.at(key) : 0));
+        CHECK(!there || id_views::exchanged(b, a, there) == v);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -283,6 +303,7 @@ int main() {
     test_model();
     test_targets();
     test_turns();
+    test_exchanged();
     if (g_failures) return 1;
     std::printf("id_view_table_test: ok\n");
     return 0;

@@ -85,6 +85,20 @@ inline bool takes_alt(const Pub& p, std::uint32_t frame) {
     return p.turns && ((frame - p.frame) & 1u) != 0;
 }
 
+// What an entry's view becomes when two targets alike exchange their images:
+// `was` holds the views of the image it names a view of, `now` those of the
+// other image, by the same keys (textures.cpp, render_target_view). Null when
+// `was` has no such view or `now` none of its key yet.
+template <class Views>
+inline typename Views::mapped_type exchanged(const Views& was, const Views& now, typename Views::mapped_type view) {
+    for (const auto& [key, v] : was) {
+        if (v != view) continue;
+        const auto it = now.find(key);
+        return it == now.end() ? typename Views::mapped_type{} : it->second;
+    }
+    return typename Views::mapped_type{};
+}
+
 // The places of a table whose entry names a render target's view: what an
 // exchange of two targets' images has to look through, instead of the whole
 // table. A place is noted when such an entry is written there; a sweep lets go

@@ -17757,7 +17757,8 @@ bool rt_swappable(const RtImage& a, const RtImage& b) {
     return a.image && b.image && a.initialised && b.initialised && !a.depth && !b.depth && !a.managed_layout && !b.managed_layout &&
            a.format == b.format && a.width == b.width && a.height == b.height && a.layers == 1 && b.layers == 1 &&
            a.mutable_format == b.mutable_format && a.format_listed == b.format_listed && a.create_flags == b.create_flags &&
-           a.usage == b.usage && a.storage == b.storage && image_memory_in_vram(a.memory) == image_memory_in_vram(b.memory);
+           a.usage == b.usage && a.storage == b.storage && a.guest == b.guest &&
+           image_memory_in_vram(a.memory) == image_memory_in_vram(b.memory);
 }
 // The source of exactly one pending copy, about to be overwritten whole: it
 // and the destination exchange images instead of the copy being made.

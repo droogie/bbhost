@@ -2487,7 +2487,6 @@ extern thread_local bool t_elide_lookup;                    // draw_impl's targe
 // The targets at `a` and `b` exchanged their images: their sampled views go with
 // them, and the view memos forget what a T# at either base resolved to (textures.cpp).
 void textures_swap_target_views_locked(std::uint64_t a, std::uint64_t b);
-void textures_forget_target_memos_locked(std::uint64_t a, std::uint64_t b);
 // BBHOST_COPY_ELIDE=compare (copy_compare.cpp): `a` and `b` (one shape and
 // format) compared texel by texel on the GPU, the differing texels counted
 // when the work has run; the counts by `why` for the report.
