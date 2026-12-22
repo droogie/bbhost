@@ -548,7 +548,13 @@ void hz_model_apply(Home& e) {
 inline void hz_stamp(Home& e, int who) {
     if (!g_hoist_on) return;
     const std::uint64_t ser = hz_ser_now();
-    if (e.hz_read.exchange(ser, std::memory_order_relaxed) != ser && e.hz_has) hz_bump(who);
+    // A load, and a store only at the recording's first read: no locked instruction at every binding. (Two run parts
+    // reading the same home first may both count it: the report's first reads by who can be one high; the stamp is the
+    // same value from both.)
+    if (e.hz_read.load(std::memory_order_relaxed) != ser) {
+        e.hz_read.store(ser, std::memory_order_relaxed);
+        if (e.hz_has) hz_bump(who);
+    }
     if (hz_checks() && !t_run_draw && e.hz_cp && e.hz_mem == e.memory && e.hz_bytes == e.bytes) {  // (the walk alone: run parts read beside each other)
         if (pending_of(e)) {
             hz_bump(kHzCheckPending);  // (a copy pending: the binding takes its source, the walk's bytes)
