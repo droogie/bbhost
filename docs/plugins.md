@@ -82,7 +82,7 @@ log line. Everything a plugin logs is prefixed with `plugin:`.
 
 The API only ever grows. A plugin checks that `api->version` is at least the
 version whose calls it makes, and `api->size` for fields a newer host
-appended. The current version is 30 (`BB_PLUGIN_API_VERSION`).
+appended. The current version is 31 (`BB_PLUGIN_API_VERSION`).
 
 ## Addresses
 
@@ -507,7 +507,11 @@ runs.
   shader whose inputs and outputs the source declares,
   `GXGuiShader_Tex.ppo@6d921b0b.ps~7de085b59d21219a` for one variant, and a
   lift's hash, `7de085b59d21219a.ps`, for a shader whose name is not known.
-  The stages are `vs`, `ps`, `hs`, `ds`, `gs` and `cs`.
+  The stages are `vs`, `ps`, `hs`, `ds`, `gs` and `cs`. Since v31 any of
+  these followed by `#<n>` (1 to 65535) - `GXGuiShader_Tex.ppo@6d921b0b.ps#1`
+  - is a variant: it applies only to the draws the plugin's own `on_draw`
+  gives variant n ([the game's draws](#the-games-draws-v31)), in those draws
+  in place of the shader's plain source; another plugin's `#1` is its own.
 - `shader_override(name, shader, hlsl)`: the source for a shader (UTF-8, at
   most 4 MiB); `NULL` gives the shader back to the game. DXC compiles it for
   each variant of the shader met so far, off the thread that draws, and then
@@ -574,9 +578,9 @@ new source is compiled where it is first dispatched when it was not met before
 it and what became of it - the exit's every one set during the run, one given
 back with the flip it went at; `BBHOST_SHADER_WATCH=1` reads the plugins' folders
 and the player's again while the game runs; `video.shader_overrides = false` or
-`BBHOST_SHADER_OVERRIDES=0` turns all of them off. Not yet: textures or
-samplers of an override's own, and an override for some draws of a shader and
-not others. `examples/plugins/shader_tint` is a worked example: a plugin that
+`BBHOST_SHADER_OVERRIDES=0` turns all of them off. An override for some draws
+of a shader and not others is a variant (`#<n>`, v31). Not yet: textures or
+samplers of an override's own. `examples/plugins/shader_tint` is a worked example: a plugin that
 tints one shader live, on and off, its strength pulsing through its shader
 data (built beside the tests, in no package).
 
@@ -940,6 +944,119 @@ frame generation does - the motion pass, the characters' capture - and beside
 TAA one motion pass more. Each hook's GPU time shows in `BBHOST_GPU_PROFILE`
 as `plugin <name> before` and `plugin <name> after`.
 
+## The game's draws (v31)
+
+A plugin can see each of the game's draws as the game records it, and change
+that draw alone: leave it out, draw it as lines, give it other state, another
+source for one of its shaders, or another texture. `examples/plugins/draw_probe`
+is a worked example that does each of these and lists a frame's draws.
+
+### The hook: `on_draw`
+
+`on_draw(name, fn, user)` calls `fn(draw, edit, user)` for every draw, from
+`bb_plugin_image` on, with `name` the plugin's `BbPluginInfo` name: GX's draws
+(the scene's, from its render queue, and the engine's own), the
+post-processing's, the menus' and the HUD's, and the wrapper's (the gamma
+pass, the flip's). `BbDraw::from` says which. A later call with the same `fn`
+and `user` changes nothing; `fn` `NULL` takes the hook with that `user` away,
+and once that returns `fn` is not running anywhere and is not called again.
+The hook is not called while the plugin is off. It returns 2, logged, where
+the game's draws are not offered at all - their state as register words
+(`BBHOST_GX_STATE=0`), or another eboot - rather than being kept and never
+called.
+
+`fn` runs on the thread that records the draw - GX's worker threads, several
+at once, and the main thread - before bbhost takes the draw, so it must be
+safe on any thread, fast, and never wait: no lock a game thread or another
+call may hold, no file, no sleep. It may call `log` and the `draw_*` calls
+below, nothing else of the host's. A C++ exception it throws is caught where
+the host can catch it: the hook is then not called again until it is
+registered again, and the log says so. A crash in it ends the game as a
+crash in any plugin does; the crash report names the plugin and `on_draw`.
+
+### What a draw carries: `BbDraw`
+
+The host's, valid for the call only, read without a lock:
+
+- `tagged`, `key`, `item`, `category`, `sub`: a draw recorded from one of a
+  render queue's items says which - its sort key, the item's index in its
+  queue, and the pass the key names (`category` and `sub`, as
+  `on_scene_category` takes them: `category << 6 | sub`). Every other draw is
+  untagged.
+- `kind` (`BB_DRAWCALL_*`), `count` and `instances` (0 for an indirect draw),
+  and `frame`: the frames the game had shown when it was recorded, which a
+  frame's draws share.
+- `shader[BB_STAGE_VS..PS]`: each shader's name as the HLSL dump and
+  `shader_override` name it, `GXFlver_Gbuf.ppo@1a2b3c4d.ps`; `NULL` for a
+  stage the draw does not have or a name not known (a middleware draw's).
+- `view[n_views]`: the texture views it binds, by stage and slot. `view` is a
+  handle and `id` its id, one view's for as long as it lives;
+  `draw_texture_name(view, id, out, n)` gives the texture's name,
+  `"<pack>/<entry>"` (`m24_00_0000.tpfbhd/m24_00_wall_03_a`), or 1 for a
+  texture not loaded from a pack (a render target), 2 for a view that is
+  gone. It may take a lock: ask once a view and keep the answer by its id.
+- `target[n_targets]` and `depth`: the colour targets by slot and the depth
+  target, each a view, its id and its size.
+- `blend`, `depth_stencil`, `raster`: the draw's state descriptions as ids.
+  `draw_state(id, out, size)` copies one into a `BbBlendState`,
+  `BbDepthStencilState` or `BbRasterState` and returns its kind
+  (`BB_STATE_*`), lock-free; the header gives their fields' values.
+
+### What a hook can change: `BbDrawEdit`
+
+The host zeroes it before each call and applies it to that draw alone:
+
+- `drop = 1`: the draw is not drawn (the engine's bookkeeping around it is).
+- `style`: `BB_DRAW_LINES`, `BB_DRAW_BLACK`, `BB_DRAW_SUBTRACT`,
+  `BB_DRAW_DEPTH_ONLY`, `BB_DRAW_DEPTH_EQUAL` - the draw restyled as
+  `draw_style` restyles a plugin's own draws.
+- `blend`, `depth_stencil`, `raster`: other state, as an id another draw
+  carried or one `draw_state_make(kind, desc, size)` made from a description
+  of the plugin's own. Making one may take a lock: make them once, never per
+  draw. An id stays valid for the run, after the plugin is unloaded too.
+- `variant` (1-65535): the plugin's sources named `<shader>#<variant>` take
+  the shader's place in this draw - "this shader, edited, for these draws".
+  A draw with no such source for its shaders keeps its own and builds nothing;
+  a new one builds the draw's pipelines once, as an override does.
+- `swap[n_swaps]` (up to `BB_DRAW_SWAPS`, four): another view, as another
+  draw of this frame carried it, in one of the draw's texture slots. A slot with no
+  view, a view that is gone, and one of another kind of texture (a cube for
+  a 2D texture, an array for one that is not) keep their own.
+
+Several plugins' hooks run in the order they were registered: a drop or a
+style from any of them applies, and each kind of state, the variant and
+each slot's swap come from the first that gives one. Variants and swaps apply
+to GX's draws (the middleware's are listed, dropped, restyled and given other
+state only). What a
+hook asks for that does not apply is counted, and the first of each kind a
+plugin asks for is logged; the exit report has a `plugin draws:` line with the
+draws offered (tagged and not), dropped, restyled and so on.
+
+```c
+static void on_draw(const BbDraw* d, BbDrawEdit* e, void* user) {
+    if (d->tagged && d->category == 0x3e && d->sub == 0x05) e->drop = 1;      /* hide a pass */
+    else if (d->shader[BB_STAGE_PS] && !strcmp(d->shader[BB_STAGE_PS], my_shader))
+        e->variant = 1;                                                      /* my_shader#1 for these */
+}
+/* in bb_plugin_image: */
+api->shader_override("mine", "GXFlver_Gbuf.ppo@1a2b3c4d.ps#1", edited_source);
+api->on_draw("mine", on_draw, NULL);
+```
+
+### What it costs
+
+With no hook of a plugin that is on, a draw and a chunk of the render queue
+cost a load and a branch each. A hook costs its own time on the recording
+threads for every draw of every frame - the game's frame time where those
+threads are what the frame waits for - plus the host's filling of `BbDraw`.
+An edited draw is prepared ahead of the frame by bbhost's draw pool like any
+other, so it costs what it would unedited - except the first draw with a new
+style, state or shader variant, which is drawn in order while its pipeline is
+made, once, as a draw the game had never drawn before would be; a dropped
+draw costs nothing.
+Not yet: a hook per pass, at the present, per post-processing parameter, for
+dispatches, and changes to a draw's geometry.
+
 ## From a Vulkan layer to a plugin
 
 A mod that sits beside `bbhost.exe` as `vulkan-1.dll` and finds the camera,
@@ -1007,6 +1124,8 @@ extern "C" BB_PLUGIN_EXPORT int bb_plugin_image(const BbHostApi* api) {
   each once `loading_screen()` is 0. Count waits in seconds, not frames: a
   loading screen can flip hundreds of times a second.
 - Physics and time: `gravity()` and the time scale.
+- One of the game's draws (hide it, draw it as lines, other state, an edited
+  shader or another texture for some draws): `on_draw`.
 - Anything else: the engine layouts, `hook2` and `call_guest`.
 
 ## Official plugins

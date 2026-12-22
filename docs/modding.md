@@ -201,9 +201,10 @@ Things to know:
 
 ## Draw and frame hooks
 
-The frame's part of these hooks came with plugin API 27 (the current version,
-28, adds `on_camera_target`, a plugin's own target for the follow camera); see
-[plugins.md](plugins.md#rendering-effects-v27):
+The frame's part of these hooks came with plugin API 27, and the draw's with
+API 31 (the current version); see
+[plugins.md](plugins.md#rendering-effects-v27) and
+[plugins.md](plugins.md#the-games-draws-v31):
 
 - `frame_info` describes each 3D frame: its render and output sizes, the
   upscaler, its quality and its jitter, and this frame's and the last frame's
@@ -214,25 +215,24 @@ The frame's part of these hooks came with plugin API 27 (the current version,
   post-processing and the HUD.
 - `aa_claim` says whether a plugin leaves the anti-aliasing to bbhost or takes
   it over, and the menus name the plugin that does.
+- `on_draw` hands a plugin each of the game's draws as the game records it,
+  before bbhost takes it, on the thread that records it: the render queue's
+  pass it comes from, its shaders (named as the shader dump and the HLSL
+  overrides name them), the textures it binds (by their names in the game's
+  files), its targets, and its blend, depth-stencil and rasterizer states as
+  the engine's descriptions. The plugin can let it go as it is, drop it, draw
+  it as lines, give it other state, another source for one of its shaders in
+  that draw alone (a shader variant: `<shader>#<n>`), or another texture in
+  one of its slots.
 
-The rest is still planned and not in the plugin API: the hooks per draw, per
-pass and per post-processing parameter below, and the frame's end at the
-present. GX's draw methods and command lists, now source
-([decomp.md](decomp.md#gx-srcdecompgx)), make them possible. GX is the
-engine's Direct3D 11 layer - the game names the interfaces it emulates,
-`ID3D11DeviceContext`, `ID3D11CommandList` and the state objects - so the
-hooks speak its terms.
-
-- **Per draw and dispatch.** Called as the game issues each draw, dispatch or
-  state commit, before bbhost takes it, on the thread that records it. The
-  callback sees the call - its kind and arguments - and the state it draws
-  with as the engine's objects: the shaders (named as the shader dump and the
-  HLSL overrides name them), the textures and buffers bound, the render
-  targets and depth target, the blend, depth-stencil and rasterizer states.
-  It can let the draw go as it is, drop it, change what it draws with
-  (another shader, texture or blend state, for that draw), or issue draws of
-  its own next to it. One state object can also be swapped for every draw at
-  once, where the output merger applies it.
+The rest is still planned and not in the plugin API: the hooks per pass and
+per post-processing parameter below, the frame's end at the present, and on
+the draw's side dispatches, draws of a plugin's own next to the game's, and
+changes to a draw's geometry. GX's draw methods and command lists, now
+source ([decomp.md](decomp.md#gx-srcdecompgx)), make them possible. GX is
+the engine's Direct3D 11 layer - the game names the interfaces it is built
+on, `ID3D11DeviceContext`, `ID3D11CommandList` and the state objects - so
+the hooks speak its terms.
 - **Per pass.** Called as a recording thread finishes a command list and as
   the frame executes the lists, in order. Each list carries the targets it
   began and ended with, so in order they are the frame's passes: what wrote

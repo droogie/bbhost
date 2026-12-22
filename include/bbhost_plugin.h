@@ -1356,7 +1356,8 @@ typedef struct BbHostApi {
      * the post-processing's, the menus' and the wrapper's (BbDraw::from).
      * `draw` is the host's, valid for the call only: read it as it is, no lock
      * needed. What fn writes into `edit` is applied to that draw alone: drop
-     * it, restyle it, or give it other state descriptions.
+     * it, restyle it, give it other state descriptions, a shader variant of
+     * the plugin's (its "<shader>#<n>" overrides) or other textures.
      * Several recording threads call it at once, for draws of the same frame,
      * so fn must be safe on any thread and fast: it never waits (no lock that
      * a game thread or another call may hold, no file, no sleep) and calls
