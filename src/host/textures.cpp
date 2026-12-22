@@ -425,6 +425,7 @@ struct Surface {
     VkFormat repl_game_format = VK_FORMAT_UNDEFINED;
     std::uint32_t repl_game_width = 0, repl_game_height = 0, repl_game_layers = 0, repl_game_levels = 0;
     std::uint64_t repl_game_bytes = 0;
+    std::uint32_t repl_refused = 0;  // the file named for this texture when it was made, and not used for it (its id; 0: none)
     // Made ahead, its upload's GPU work not recorded yet: it is recorded once its prep has copied the tiled bytes
     // (BBHOST_GXVK_AHEAD_DEFER, PendingUpload). Until then the image is UNDEFINED, and whatever uses it records the
     // upload first (record_pending_locked).
@@ -1895,6 +1896,8 @@ bool upload_surface(Surface& sf, VkImageAspectFlags aspect, bool first, bool def
     // finds the write landed.
     if (writes_pending && !on_gpu) {
         sf.gx_dirty = true;
+        sf.cp_dirty = true;  // (the next upload is that write's: census_upload)
+        sf.cp_dirty_serial = g.flushes;
         g_detile_read_early.fetch_add(1, std::memory_order_relaxed);
     }
     DevBuffer cpu_copy;  // BBHOST_GPU_UNTILE=2: the CPU's untile of the same upload, compared later
@@ -2271,9 +2274,9 @@ std::atomic<std::uint64_t> g_repl_made{0}, g_repl_refused{0}, g_repl_dropped{0};
 // The file replacing the texture the game made at `base` (by its TPF entry's name), for an image of T# type `type`; null
 // when none, or when it is not a texture a file may replace: not made with data from a TPF, one the GPU writes (a
 // target, depth or unordered-access view), of another kind than the file (a cube, an array, a 2D texture), or in a
-// format the GPU cannot sample (each logged once a file).
+// format the GPU cannot sample (each logged once a file; `refused`: its id).
 std::shared_ptr<const texture_mods::Source> replacement_for_locked(std::uint64_t base, std::size_t bytes, std::uint32_t type,
-                                                                   std::uint32_t game_layers) {
+                                                                   std::uint32_t game_layers, std::uint32_t* refused) {
     GxResourceInfo r;
     if (!gx_resource_at(base, std::max<std::size_t>(bytes, 1), &r) || r.memory != base || !r.initial_data || !r.name) return nullptr;
     std::shared_ptr<const texture_mods::Source> src = texture_mods::source_for(r.name);
@@ -2297,6 +2300,7 @@ std::shared_ptr<const texture_mods::Source> replacement_for_locked(std::uint64_t
         if (told.size() < 256 && told.insert(src->id).second)
             host_log("texture mods: %s not used for %s: %s", src->shown.c_str(), texture_name_text(r.name).c_str(), why);
         g_repl_refused.fetch_add(1, std::memory_order_relaxed);
+        *refused = src->id;
         return nullptr;
     }
     // The first few by name: what a player putting a pack together looks for.
@@ -4153,7 +4157,7 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
         }
         // A replacement from the mods folder (engine/texture_mods.h): the image made from the file in place of the T#'s.
         if (texture_mods::on() && !storage && !(have_replaced && replaced.gpu_written)) {
-            if (auto src = replacement_for_locked(base, sf.total_src, type, layers))
+            if (auto src = replacement_for_locked(base, sf.total_src, type, layers, &sf.repl_refused))
                 make_replacement(sf, std::move(src), image_fmt, fi.format, nlevels);
         }
         const VkFormat make_fmt = sf.repl ? sf.format : image_fmt, sampled_fmt = sf.repl ? sf.tsharp_format : fi.format;
@@ -6456,7 +6460,8 @@ void textures_record_ahead_locked() {
 
 // The mods folder's files changed while the game runs (texture_mods::epoch, its watcher): every image made from a file the
 // index no longer has as it was - changed, removed, left out - and every texture of a name that has a file now goes, and
-// the next bind makes it again, from the new file or from the game's data. One relaxed load while nothing changed.
+// the next bind makes it again, from the new file or from the game's data - but not one made with that same file
+// refused for it (another kind of texture, a format the GPU cannot sample). One relaxed load while nothing changed.
 std::atomic<std::uint64_t> g_mods_followed{0};
 void textures_follow_mods_locked() {
     static std::uint64_t seen = 0;
@@ -6471,8 +6476,11 @@ void textures_follow_mods_locked() {
             go = !texture_mods::current(*sf.repl);
         } else if (texture_mods::on() && sf.image && !sf.gpu_written && !sf.failed) {
             GxResourceInfo r;
-            go = gx_resource_at(sf.base, std::max<std::size_t>(sf.total_src, 1), &r) && r.memory == sf.base && r.initial_data && r.name &&
-                 (r.bind & 0xe0) == 0 && texture_mods::source_for(r.name) != nullptr;
+            if (gx_resource_at(sf.base, std::max<std::size_t>(sf.total_src, 1), &r) && r.memory == sf.base && r.initial_data && r.name &&
+                (r.bind & 0xe0) == 0) {
+                const std::shared_ptr<const texture_mods::Source> src = texture_mods::source_for(r.name);
+                go = src && src->id != sf.repl_refused;
+            }
         }
         if (!go) {
             ++it;
