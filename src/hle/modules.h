@@ -284,7 +284,7 @@ int hle_gnm_list_split_of(std::uint32_t op, const std::uint32_t* body, std::size
 // `own_records`: set when the records are the calling thread's own copy (packed records unpacked) - then nothing of
 // the slot is read after this, and the caller may give it back at once.
 const GpuDrawInputs* hle_gx_native_pin_copy(std::uint64_t id, GpuDrawInputs& in, struct GxDrawObjects& objects, bool* own_records = nullptr);
-// BBHOST_GX_NATIVE_COPIES: a GX buffer-copy pass's copy token, a type-3 NOP
+// A GX buffer-copy pass's copy token, a type-3 NOP
 // with payload {kGxCopyMagic, id low, id high}; runs the call's copies.
 constexpr std::uint32_t kGxCopyMagic = 0x50434242u;  // "BBCP"
 // GX's fill primitive (0x2ab5380) and the per-slice colour clear

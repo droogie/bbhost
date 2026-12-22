@@ -92,7 +92,7 @@ enum Kind : std::uint8_t {
     kEmitDispatchQueue,
     // GX UpdateSubresource (how constant buffers are written).
     kUpdateSubresource,
-    // GX buffer-copy passes (copy tokens, BBHOST_GX_NATIVE_COPIES).
+    // GX buffer-copy passes (copy tokens).
     kCopyBuffers,
     kCopyBuffer,
     // YEBIS's own D3D11-shaped context draw (YEBIS tokens).
@@ -2747,26 +2747,13 @@ bool native_draw_call(GxRec& r) {
     return true;
 }
 
-// BBHOST_GX_NATIVE_COPIES=0 (checks): the GX buffer-copy passes dispatch their
-// compute copies as before. =2 (checks) writes the copy token and still runs
-// the pass, so the host copy lands just before the compute one. By default, with native draws on, a call of either
-// pass writes a copy token where its compute packets would go and records its
+// A call of either of GX's buffer-copy passes writes a copy token where its
+// compute packets would go and records its
 // copies; at the token the command processor runs them (host_gpu_copy_guest)
 // in the same place in the command stream: a render-target source as an image
 // copy, other memory as buffer copies. The pass
 // does not run: the compute stage's bindings, their caches and the register
 // file keep what they had, and no range table is allocated.
-const int g_native_copies = [] {
-    const char* e = std::getenv("BBHOST_GX_NATIVE_COPIES");
-    return e ? std::atoi(e) : 1;
-}();
-// BBHOST_GX_COPY_KINDS=batch or single (checks): replace only that pass.
-const int g_copy_kinds = [] {
-    const char* e = std::getenv("BBHOST_GX_COPY_KINDS");
-    if (e && std::strcmp(e, "batch") == 0) return 1;
-    if (e && std::strcmp(e, "single") == 0) return 2;
-    return 3;
-}();
 struct GuestCopy {
     std::uint64_t dst;
     std::uint64_t src;
@@ -2845,8 +2832,6 @@ std::uint64_t native_copy(Kind kind, const std::uint64_t* f) {
     } else if (!gx_constant_buffer_at(f[4])) {
         host_gpu_shadow_gx_settled(f[2], f[0] & 0xffffffffull);
     }
-    if (!g_native_copies) return 0;
-    if (!(g_copy_kinds & (kind == kCopyBuffers ? 1 : 2))) return 0;
     const std::uint64_t cb = f[5];
     std::vector<GuestCopy> copies;
     if (kind == kCopyBuffers) {
@@ -2915,7 +2900,7 @@ std::uint64_t native_copy(Kind kind, const std::uint64_t* f) {
         g_copies[id] = std::move(copies);
     }
     g_copy_tokens.fetch_add(1, std::memory_order_relaxed);
-    return g_native_copies == 2 ? 0 : 1;
+    return 1;
 }
 
 // GX's fills as fill tokens. 0x2ab5380(ctx, resource, offset,
@@ -2929,7 +2914,6 @@ std::uint64_t native_copy(Kind kind, const std::uint64_t* f) {
 // its fills; the command processor runs host_gpu_fill at the token - the
 // same work the fill recogniser did after walking the dispatch, without the
 // dispatch, its scratch memcpy, the shader bind or the compute pipeline.
-// BBHOST_GX_NATIVE_FILLS=0 runs the methods as before.
 struct GuestFill {
     std::uint64_t va;
     std::uint64_t bytes;
@@ -2942,10 +2926,6 @@ struct GuestFill {
     // the depth surface, rgba[0] the HTILE word for the depth.
     bool depth_target = false;
 };
-const bool g_native_fills = [] {
-    const char* e = std::getenv("BBHOST_GX_NATIVE_FILLS");
-    return !e || e[0] != '0';
-}();
 std::mutex g_fills_mu;
 std::unordered_map<std::uint64_t, std::vector<GuestFill>> g_fills;  // by token id, until the CP walks the token
 std::atomic<std::uint64_t> g_fill_calls{0}, g_fill_tokens{0}, g_fill_ranges{0}, g_fill_bytes{0}, g_fill_unmatched{0}, g_fill_unwritten{0},
@@ -2969,7 +2949,6 @@ std::uint64_t fill_token(std::uint64_t ctx, std::vector<GuestFill>&& fills) {
 
 // f: rdi ctx, rsi resource, rdx offset, rcx bytes, r8 value*.
 std::uint64_t native_fill(const std::uint64_t* f) {
-    if (!g_native_fills) return 0;
     const std::uint64_t ctx = f[5], res = f[4], value = f[1];
     const std::uint64_t memory = res ? rd64(res + 8) : 0;
     if (!memory || !value) return 0;
@@ -3199,7 +3178,6 @@ std::uint64_t native_count_copy(const std::uint64_t* f) {
 // above takes; the per-slice path is taken here.
 std::uint64_t native_clear_rtv(const std::uint64_t* f) {
     if (g_clear_views && clear_rtv_view(f) && g_clear_views == 2) return 1;
-    if (!g_native_fills) return 0;
     const std::uint64_t ctx = f[5], view = f[4], res = f[3], value = f[2];
     if (!view || !res || !value) return 0;
     if (hle_call_guest<std::int64_t>(guest_fn(0x1486d60), view) & 0xff) {
@@ -3241,8 +3219,7 @@ std::uint64_t native_clear_rtv(const std::uint64_t* f) {
 // is the caller's, gone after the call) and the command processor copies
 // them into the image at the token (host_gpu_upload_region). 2D textures the
 // registry has a T# for (engine/gx_resources.h) only, so the surface can be
-// made at the token when the cache has none. BBHOST_GX_NATIVE_UPLOADS=0 runs
-// the method.
+// made at the token when the cache has none.
 struct GuestUpload {
     std::uint64_t base;
     std::uint32_t tsharp[8];
@@ -3250,10 +3227,6 @@ struct GuestUpload {
     std::uint64_t gen;  // the resource's generation at the call (0: not known)
     std::vector<std::uint8_t> data;
 };
-const bool g_native_uploads = [] {
-    const char* e = std::getenv("BBHOST_GX_NATIVE_UPLOADS");
-    return !e || e[0] != '0';
-}();
 std::mutex g_uploads_mu;
 std::unordered_map<std::uint64_t, GuestUpload> g_uploads;  // by token id, until the CP walks the token
 std::atomic<std::uint64_t> g_upload_calls{0}, g_upload_tokens{0}, g_upload_bytes{0}, g_upload_not_2d{0}, g_upload_no_tsharp{0},
@@ -3270,7 +3243,6 @@ bool dxgi_bc(std::uint32_t fmt, std::uint32_t* bytes_per_block) {
 }
 
 std::uint64_t native_upload(const std::uint64_t* f) {
-    if (!g_native_uploads) return 0;
     // rdi is the command buffer (ctx + 0x10): the method's bookkeeping and
     // dirty flags address it as such (ctx + 0xb478 is its +0xb468).
     const std::uint64_t ctx = f[5] - 0x10, res = f[4], desc = f[3], box = f[1];
@@ -3383,19 +3355,13 @@ std::uint64_t native_upload(const std::uint64_t* f) {
 // destination's type (8x8 groups for 2D); the box is clamped to the source
 // mip and the destination's room as the method clamps it. Taken for 1D and
 // 2D textures the registry has T#s for, with the same format (T# dfmt and
-// nfmt); anything else runs the method. BBHOST_GX_NATIVE_IMAGE_COPIES=0 runs
-// it always.
-const bool g_native_image_copies = [] {
-    const char* e = std::getenv("BBHOST_GX_NATIVE_IMAGE_COPIES");
-    return !e || e[0] != '0';
-}();
+// nfmt); anything else runs the method.
 std::mutex g_image_copies_mu;
 std::unordered_map<std::uint64_t, GpuImageCopy> g_image_copies;  // by token id, until the CP walks the token
 std::atomic<std::uint64_t> g_icopy_calls{0}, g_icopy_tokens{0}, g_icopy_not_2d{0}, g_icopy_no_tsharp{0}, g_icopy_format{0}, g_icopy_bad{0},
     g_icopy_unmatched{0}, g_icopy_unwritten{0};
 
 std::uint64_t native_copy_texture(const std::uint64_t* f) {
-    if (!g_native_image_copies) return 0;
     const std::uint64_t ctx = f[5], dst = f[4], src = f[7], box = f[9];
     const std::uint32_t dst_sub = static_cast<std::uint32_t>(f[3]), src_sub = static_cast<std::uint32_t>(f[8]);
     const std::uint32_t dst_x = static_cast<std::uint32_t>(f[2]), dst_y = static_cast<std::uint32_t>(f[1]);
@@ -6418,7 +6384,6 @@ void report_dispatch_tokens() {
 // draw, so the draw is not needed.
 std::uint64_t native_clear_pass(const std::uint64_t* f) {
     if (g_clear_views && clear_dsv_view(f) && g_clear_views == 2) return 1;
-    if (!g_native_fills) return 0;
     const std::uint64_t ctx = f[5], view = f[4], res = f[3];
     if (!ctx || !view || !res) return 0;
     const std::uint32_t stencil = static_cast<std::uint32_t>(f[2]) & 0xff;
@@ -7669,22 +7634,21 @@ const GpuDrawInputs* hle_gx_native_token(std::uint64_t id) {
         const double tokens = static_cast<double>(std::max<std::uint64_t>(1, g_native_tokens.load()));
         const auto per = [&](NativeCall c) { return static_cast<double>(g_native_call_dwords.load(c)) / tokens; };
         host_log("gx-fill: fill calls %llu (colour clears by slice %llu, whole-resource %llu, layout refused %llu), tokens %llu, fills run %llu "
-                 "(%.1f MiB), tokens unmatched %llu, not written %llu%s",
+                 "(%.1f MiB), tokens unmatched %llu, not written %llu",
                  static_cast<ull>(g_fill_calls.load()), static_cast<ull>(g_fill_rtv_calls.load()), static_cast<ull>(g_fill_rtv_whole.load()),
                  static_cast<ull>(g_fill_rtv_layout_failed.load()), static_cast<ull>(g_fill_tokens.load()), static_cast<ull>(g_fill_ranges.load()),
                  static_cast<double>(g_fill_bytes.load()) / (1 << 20), static_cast<ull>(g_fill_unmatched.load()),
-                 static_cast<ull>(g_fill_unwritten.load()), g_native_fills ? "" : " (BBHOST_GX_NATIVE_FILLS=0)");
+                 static_cast<ull>(g_fill_unwritten.load()));
         host_log("gx-upload: texture upload calls %llu, tokens %llu (%.1f MiB of rows), not 2D %llu, no T# in the registry %llu, refused %llu, "
-                 "unmatched %llu, not written %llu%s",
+                 "unmatched %llu, not written %llu",
                  static_cast<ull>(g_upload_calls.load()), static_cast<ull>(g_upload_tokens.load()), static_cast<double>(g_upload_bytes.load()) / (1 << 20),
                  static_cast<ull>(g_upload_not_2d.load()), static_cast<ull>(g_upload_no_tsharp.load()), static_cast<ull>(g_upload_bad_args.load()),
-                 static_cast<ull>(g_upload_unmatched.load()), static_cast<ull>(g_upload_unwritten.load()), g_native_uploads ? "" : " (BBHOST_GX_NATIVE_UPLOADS=0)");
+                 static_cast<ull>(g_upload_unmatched.load()), static_cast<ull>(g_upload_unwritten.load()));
         host_log("gx-copy-image: texture copy calls %llu, tokens %llu, not 1D/2D %llu, no T# %llu, formats differ %llu, refused %llu, "
-                 "unmatched %llu, not written %llu%s",
+                 "unmatched %llu, not written %llu",
                  static_cast<ull>(g_icopy_calls.load()), static_cast<ull>(g_icopy_tokens.load()), static_cast<ull>(g_icopy_not_2d.load()),
                  static_cast<ull>(g_icopy_no_tsharp.load()), static_cast<ull>(g_icopy_format.load()), static_cast<ull>(g_icopy_bad.load()),
-                 static_cast<ull>(g_icopy_unmatched.load()), static_cast<ull>(g_icopy_unwritten.load()),
-                 g_native_image_copies ? "" : " (BBHOST_GX_NATIVE_IMAGE_COPIES=0)");
+                 static_cast<ull>(g_icopy_unmatched.load()), static_cast<ull>(g_icopy_unwritten.load()));
         host_log("gx-upload: calls not taken by resource type: 1D %llu, 3D %llu, buffers %llu, other %llu", static_cast<ull>(g_upload_by_type[2].load()),
                  static_cast<ull>(g_upload_by_type[4].load()), static_cast<ull>(g_upload_by_type[1].load()),
                  static_cast<ull>(g_upload_by_type[0].load() + g_upload_by_type[5].load() + g_upload_by_type[6].load() + g_upload_by_type[7].load()));

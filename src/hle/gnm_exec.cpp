@@ -426,7 +426,7 @@ void note_token_shape(const std::uint32_t* b, std::size_t n) {
                  b[2], t_last_token_id);
     }
 }
-std::atomic<std::uint64_t> g_copy_nops{0};   // NOPs that were copy tokens (BBHOST_GX_NATIVE_COPIES)
+std::atomic<std::uint64_t> g_copy_nops{0};   // NOPs that were copy tokens (a GX buffer-copy pass's)
 std::atomic<std::uint64_t> g_exec_dwords{0};  // dwords of the packets executed, headers included
 thread_local int t_queue_id = -1;
 void drain_other_queues(int except_id, int max_ms);
