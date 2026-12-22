@@ -127,16 +127,19 @@ bool hold_wanted() {
     if (!g_hold.holding) return false;
     const HostLoadBacklog b = host_gpu_load_backlog();
     const double s = std::chrono::duration<double>(now - g_hold.since).count();
+    // Asked again at every frame of the hold: a guest can start to join, or an invitation come, while the screen is held.
+    const char* const online = hle_np_load_must_not_wait();
     const bool drained = !g_hold.test && !b.own, capped = !g_hold.test && b.own && s >= g_hold_cap_s, tested = g_hold.test && s >= g_hold_test_s;
-    if (drained || capped || tested) {
+    if (online || drained || capped || tested) {
         g_hold.holding = false;
         host_gpu_set_load_hold(false);  // the builds left are noted, for what they were worth (host_gpu_load_hold_report)
         const std::uint64_t ms = static_cast<std::uint64_t>(s * 1000.0);
         g_held_ms.fetch_add(ms, std::memory_order_relaxed);
-        if (capped) g_holds_capped.fetch_add(1, std::memory_order_relaxed);
+        if (capped && !online) g_holds_capped.fetch_add(1, std::memory_order_relaxed);
         host_log("loading: held %llu ms for the shaders, the load's %zu builds (%zu of them the start's; of %zu it queued) done but %zu, %zu older "
                  "ones left - released %s (flip %llu)", static_cast<unsigned long long>(ms), g_hold.own_at_start, g_hold.boot_at_start, b.own_queued, b.own,
-                 b.jobs - std::min(b.jobs, b.own), drained ? "as the load's were done" : capped ? "at the cap" : "at BBHOST_LOAD_HOLD_TEST_S",
+                 b.jobs - std::min(b.jobs, b.own),
+                 online ? (std::string("- online: ") + online).c_str() : drained ? "as the load's were done" : capped ? "at the cap" : "at BBHOST_LOAD_HOLD_TEST_S",
                  static_cast<unsigned long long>(hle_video_flip_count()));
     }
     return g_hold.holding;
@@ -217,6 +220,7 @@ void loading_tick(std::uint64_t flip) {
         if (seen_world) host_log("loading: begins, flip %llu", static_cast<unsigned long long>(flip));  // a death or a warp
     } else if (!loading && was) {
         hle_np_load_ended();  // an arrival's load is over: the next load is judged as any other
+        if (host_gpu_load_hold_active()) host_gpu_set_load_hold(false);  // its step ended while held: no later call ends the wait
         host_log("loading: %.2f s (flips %llu-%llu, %llu of them not shown)", std::chrono::duration<double>(now - began).count(),
                  static_cast<unsigned long long>(began_flip), static_cast<unsigned long long>(flip),
                  static_cast<unsigned long long>(hle_video_loading_unshown() - began_unshown));
