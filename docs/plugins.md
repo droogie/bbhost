@@ -82,7 +82,10 @@ log line. Everything a plugin logs is prefixed with `plugin:`.
 
 The API only ever grows. A plugin checks that `api->version` is at least the
 version whose calls it makes, and `api->size` for fields a newer host
-appended. The current version is 31 (`BB_PLUGIN_API_VERSION`).
+appended. Do not compare `api->size` with `sizeof(BbHostApi)`: that is the
+size of the header you built with, so the plugin would refuse every older
+bbhost, also one that has all the calls it makes. The current version is 31
+(`BB_PLUGIN_API_VERSION`).
 
 ## Addresses
 
@@ -769,7 +772,7 @@ BB_PLUGIN_EXPORT const BbOption bb_plugin_options[] = {
     {0}};
 
 BB_PLUGIN_EXPORT int bb_plugin_image(const BbHostApi* host) {
-    if (host->version < 29 || host->size < sizeof(BbHostApi)) return 1; /* panel_rows arrived in 29 */
+    if (host->version < 29) return 1; /* panel_rows arrived in 29 */
     api = host;
     api->on_action("menu", on_action, 0);
     fill();

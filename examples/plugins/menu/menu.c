@@ -45,7 +45,7 @@ BB_PLUGIN_EXPORT const BbOption bb_plugin_options[] = {
     {0}};
 
 BB_PLUGIN_EXPORT int bb_plugin_image(const BbHostApi* host) {
-    if (host->version < 29 || host->size < sizeof(BbHostApi)) return 1; /* panel_rows arrived in 29 */
+    if (host->version < 29) return 1; /* panel_rows arrived in 29 */
     api = host;
     api->on_action("menu", on_action, 0);
     fill();

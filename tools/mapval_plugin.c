@@ -668,7 +668,7 @@ static void begin(int i, double t) {
             int r = api->event_flag_set(s->flags[k], s->values[k]);
             api->log("mapval flag %u %s %.3f -> %s", s->flags[k], s->values[k] ? "on" : "off", t, r ? "REFUSED" : "set");
         }
-        int r = api->size >= sizeof(BbHostApi) ? api->lamp_warp(s->team) : 1;
+        int r = api->version >= 7 ? api->lamp_warp(s->team) : 1;
         travel_still = 0;
         travel_loading = 0;
         travel_wait_logged = 0;
