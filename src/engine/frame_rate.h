@@ -72,6 +72,11 @@ void frame_rate_install_late(ElfImage* image);
 // The pace the game runs at: 30, or the rate it was converted to (one of the
 // option's, or Uncapped's refresh rate).
 int frame_rate_game_fps();
+// BBHOST_GAME_FPS (30, 60, ... 960, or 0 - also "uncapped": atoi reads 0) when
+// it is set, else null: the run's rate whatever the Frame rate setting says -
+// the rate the game starts at, and a setting applied later (the saved ones as
+// the window opens, host/options.cpp) leaves it.
+const char* frame_rate_override();
 // Whether the game's steps are converted: a rate other than the game's own 30
 // chosen at the start or since (a converted 30 among them).
 bool frame_rate_converted();

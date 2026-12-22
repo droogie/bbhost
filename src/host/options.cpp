@@ -1482,6 +1482,9 @@ void apply(int id) {
         case kFrameCap:
         case kFrameCapCustom:
         case kFrameCapCustomFps: {
+            // BBHOST_GAME_FPS holds the run's rate (frame_rate_override): the saved setting, applied as the window
+            // opens, would take the game to its own at the first frame.
+            if (frame_rate_override()) break;
             // From one converted rate to another at the next frame
             // (engine/frame_rate.h); otherwise, and before the game starts,
             // the presentation's cap, which says when it waits for the next

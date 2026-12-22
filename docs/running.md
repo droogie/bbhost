@@ -821,7 +821,8 @@ switch, at any rate) counts the sound thread's passes against the frames in
 the 300-flip report: how many frames began between one pass and the next.
 
 `BBHOST_GAME_FPS=30|60|...|960|0` overrides the setting for a run (any rate
-from 30 to 960, 0 is Display-Limited), `BBHOST_UNCAPPED_FPS=N` sets Display-Limited's rate (30-960) whatever
+from 30 to 960, 0 is Display-Limited; the saved setting, applied as a window
+opens, leaves it), `BBHOST_UNCAPPED_FPS=N` sets Display-Limited's rate (30-960) whatever
 the display says, `BBHOST_TEST_REFRESH_HZ=<hz>` (a test switch, 20-1000) makes every refresh rate asked read
 that rate - the desktop's and the window's display's - so Display-Limited, frame generation's half-refresh
 limit and the flip clock run as on such a monitor (an RDP session's display says 32 Hz), and `BBHOST_FRAME_RATE_LOG=1` logs once a second the frame time the
