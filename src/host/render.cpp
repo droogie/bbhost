@@ -158,10 +158,12 @@ inline bool list_draw() { return list_resolve::parts() && t_run_draw && t_run_dr
 // proven to write all of its target (copy_elide_decide_locked) is drawn with its scissor
 // a row short, =3 with its first triangle only - its coverage canary must find the texels
 // left; =4 an exact point copy (copy_elide_point_copy_locked) is drawn with its scissor a
-// row short - the compare of its target with its source must find the row.
+// row short - the compare of its target with its source must find the row. =5 is none:
+// every exchange of two images is refused, as with one of them in host memory, and the
+// copies made instead (with BBHOST_COPY_ELIDE=1 too) - the picture must stay the same.
 const int g_elide_mutant = [] {
     const char* e = std::getenv("BBHOST_COPY_ELIDE_MUTANT");
-    return e && e[0] >= '1' && e[0] <= '4' ? e[0] - '0' : 0;
+    return e && e[0] >= '1' && e[0] <= '5' ? e[0] - '0' : 0;
 }();
 // BBHOST_RT_DCC (on unless 0): colour targets made with their view formats listed (rt_image).
 bool rt_dcc_listed() {
@@ -17775,7 +17777,7 @@ bool copy_elide_swap_locked(std::uint64_t src) {
     const copy_elide::Pending* p = g_elide.find_src(src);
     RtImage* s = rt_at_locked(src);
     RtImage* d = p ? rt_at_locked(p->dst) : nullptr;
-    if (!s || !d || !rt_swappable(*s, *d)) {
+    if (!s || !d || !rt_swappable(*s, *d) || g_elide_mutant == 5) {
         ++g_ce_swap_refused;
         return false;
     }
@@ -17855,6 +17857,12 @@ bool copy_elide_decide_locked(const DrawState& s, const GpuDraw& d, const GfxPip
     // bind_pl): its pixel shader must pass too, and before it is built the draw is not decided whole.
     const bool lean_possible = g.cb_lean && !pl.tess_native && !pl.gs_native && (!pl.vs.meta().buffers.empty() || !pl.ps.meta().buffers.empty());
     const GfxPipeline* const lean = pl.lean_variant && !pl.lean_variant->failed ? pl.lean_variant : nullptr;
+    // A copy out of `base` was made: an image of this draw bound to `base` in its destination's place is resolved again.
+    const auto made_from = [&](std::uint64_t base) {
+        for (int r = 0; r < t_elide_redirected_n; ++r) {
+            if (t_elide_redirected[r] == base) again = true;
+        }
+    };
     for (int i = 0; i < n; ++i) {
         const std::uint64_t base = t_elide_bound[i];
         const bool src = g_elide.is_src(base), dst = copy_elide_hides(base);
@@ -17901,6 +17909,7 @@ bool copy_elide_decide_locked(const DrawState& s, const GpuDraw& d, const GfxPip
                 undo_into_source = true;  // not drawn: the source's texels back from the destination, which now holds them
             } else {
                 ++g_ce_proven_made;  // more than one copy of the source pending, or images unlike: made
+                made_from(base);
             }
             // compare: the image the draw writes holds the canary until the draw, which must leave none of it.
             if (g_copy_elide == 2 && t_elide_canary_n < 8) {
@@ -17913,9 +17922,7 @@ bool copy_elide_decide_locked(const DrawState& s, const GpuDraw& d, const GfxPip
         } else {
             ++g_ce_unproven[fail];
             copy_elide_touch_locked(base, copy_elide::kWrite);
-            for (int r = 0; r < t_elide_redirected_n; ++r) {
-                if (t_elide_redirected[r] == base) again = true;
-            }
+            made_from(base);
         }
     }
     t_elide_redirected_n = 0;
