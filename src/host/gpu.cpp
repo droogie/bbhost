@@ -45,6 +45,7 @@
 #include "host/gxvk_lists.h"
 #include "host/options.h"
 #include "host/overlay_layers.h"
+#include "host/pipeline_cache_file.h"
 #include "host/render_hooks.h"
 #include "host/upscaler.h"
 
@@ -6270,13 +6271,27 @@ bool init_locked() {
     occlusion_device_ready_locked();
     // The pipeline cache persists under the data root, so a later run creates
     // the pipelines this one compiled without the driver compiling them again.
-    // The driver ignores data from another device or driver version; another
-    // translator throws it away itself (and its translations with it).
+    // The driver ignores data from another device or driver version, without a
+    // word (host/pipeline_cache_file.h); another translator throws it away
+    // itself (and its translations with it).
     shader_caches_check_build();
     std::vector<char> cache_data;
     if (const std::string path = pipeline_cache_path(); !path.empty()) {
         std::ifstream in(path, std::ios::binary);
         cache_data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    if (!cache_data.empty()) {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(g.phys, &props);
+        pipeline_cache_file::Id id{props.vendorID, props.deviceID, {}};
+        static_assert(sizeof id.uuid == VK_UUID_SIZE);
+        std::memcpy(id.uuid, props.pipelineCacheUUID, VK_UUID_SIZE);
+        if (!pipeline_cache_file::is_ours(cache_data.data(), cache_data.size(), id)) {
+            host_log("gpu: the saved pipeline cache (%zu KiB) is another driver version's or another device's: the pipelines are built "
+                     "again, and saved as they are",
+                     cache_data.size() >> 10);
+            cache_data.clear();
+        }
     }
     VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     pcci.initialDataSize = cache_data.size();
@@ -12847,9 +12862,9 @@ bool write_file_paced(const std::string& path, const char* data, std::size_t siz
 // Serializes the cache and writes it if it grew. The cache is ~230 MB, and
 // vkGetPipelineCacheData serializes all of it on every call, the size query
 // included; with a buffer sized from the last save it is usually one call.
-// A periodic save that would add little (under 4 MiB or 2%) leaves it to a
-// later one or the exit: the file is rewritten whole, 313 MB for the 2-39 KiB
-// a soak's saves added.
+// A periodic save that would add little (under 4 MiB or 2%,
+// host/pipeline_cache_file.h) leaves it to a later one or the exit: the file
+// is rewritten whole, 313 MB for the 2-39 KiB a soak's saves added.
 void save_pipeline_cache_now(const std::string& path, bool periodic) {
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<char> data(g_cache_size_hint ? g_cache_size_hint + (g_cache_size_hint >> 3) + (1u << 20) : 0);
@@ -12875,7 +12890,7 @@ void save_pipeline_cache_now(const std::string& path, bool periodic) {
         host_log("gpu: pipeline cache unchanged, %zu KiB (serialized in %lld ms)", size >> 10, ms(t0, t1));
         return;
     }
-    if (periodic && !g_cache_save_every && size < saved + std::max<std::size_t>(4u << 20, saved / 50)) {
+    if (periodic && !g_cache_save_every && !pipeline_cache_file::worth_writing(size, saved)) {
         host_log("gpu: pipeline cache grew %lld KiB (serialized in %lld ms); left for a later save",
                  (static_cast<long long>(size) - static_cast<long long>(saved)) / 1024, ms(t0, t1));
         return;

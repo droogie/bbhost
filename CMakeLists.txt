@@ -1294,6 +1294,11 @@ if(UNIX)
   add_executable(held_memory_test tests/held_memory_test.cpp)
   target_include_directories(held_memory_test PRIVATE src)
   add_test(NAME held_memory_test COMMAND held_memory_test)
+  # The pipeline cache's file: another device's or driver version's told apart, and when it is written while the game runs
+  # (host/pipeline_cache_file.h).
+  add_executable(pipeline_cache_file_test tests/pipeline_cache_file_test.cpp)
+  target_include_directories(pipeline_cache_file_test PRIVATE src)
+  add_test(NAME pipeline_cache_file_test COMMAND pipeline_cache_file_test)
   # Completions the host writes once their submission has run, a counter for the GPU, with mutants (host/host_completions.h).
   add_executable(host_completions_test tests/host_completions_test.cpp)
   target_include_directories(host_completions_test PRIVATE src)
