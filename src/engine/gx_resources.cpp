@@ -35,6 +35,7 @@
 
 #include "core/elf.h"
 #include "core/portable.h"
+#include "core/thunk.h"
 #include "core/write_watch.h"
 #include "decomp/decomp.h"
 #include "decomp/gx/resources.h"
@@ -1231,7 +1232,120 @@ GUEST_ABI std::int64_t yebis_unmap_hook(std::uint64_t, const std::uint64_t* save
     yebis_written(saved[4]);
     return 0;
 }
+// The wrappers YEBIS makes of the frame's colour and depth (kYebisWrapTexture,
+// two a frame), released late. The engine keeps each with the shader-resource
+// view it makes over it, and lets both go when the frame's passes are done
+// (0x2a12730: the view, then the texture). YEBIS's Release (0x2e489a0 a
+// view's, 0x2e4ada0 a texture's) destroys an object as its last reference
+// goes only if the GPU has run the flush that used it last - its +0x10 against
+// the count a label writes behind each flush (**0x58b9eb0), one flush behind
+// let pass. A view let go sooner is left, and nothing looks at it again: no
+// list, no second try. Left, it holds its texture (+0xc, the references
+// YEBIS's own objects hold; +8 are the ones outside), so the texture stays
+// too. The PS4's GPU keeps close enough; here it runs two or three frames
+// behind, and in busy places every wrapper stayed - its 0x1c0 bytes, two views
+// and a mutex each, two a frame - until the sync arena was full after two
+// hours and the game stopped on a mutex it could not make (#280).
+//
+// So the wrappers and the views over them are noted as they are made, and as
+// the next wrapper is made the ones nothing refers to any more, whose last
+// flush has run, are destroyed: by the destructors the releases would have
+// called, on the thread that makes them. The texture is held through its
+// view's destructor, which would otherwise find it unreferenced and destroy it
+// without freeing it (0x2e48d70 calls slot 11, as for a class with one method
+// fewer; a texture's deleting destructor is slot 12).
+// BBHOST_YEBIS_LATE_RELEASE=0: they are left, as before.
+constexpr std::uint64_t kYebisFlushDone = 0x58b9eb0;
+// CreateShaderResourceView's class (0xf8 bytes): its vtable, its deleting
+// destructor and the vtable that stores first (its base's).
+constexpr std::uint64_t kYebisSrvVtable = 0x570b5b0, kYebisSrvDelete = 0x2e48ca0, kYebisSrvBaseVtable = 0x570b620;
+struct YebisWrapper {
+    std::uint64_t texture = 0;
+    std::vector<std::uint64_t> views;  // made over it and alive (its own view, +0x1b8, is not one: it holds nothing)
+};
+std::mutex g_wrap_mu;
+std::vector<YebisWrapper> g_wrappers;  // alive, oldest first; under g_wrap_mu
+std::size_t g_wrap_at = 0;             // where the next look goes on, past kWrapLook of them
+constexpr std::size_t kWrapLook = 64;
+std::atomic<std::uint64_t> g_wrap_made{0}, g_wrap_gone{0}, g_wrap_late{0}, g_wrap_most{0};
+bool g_late_release = false;  // both destructors' hooks are in place: a list that missed one would hold a dead object (set at install)
+bool late_release_asked() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_YEBIS_LATE_RELEASE");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+template <typename T>
+T* live(std::uint64_t at) {  // a field of an object known to be alive
+    return reinterpret_cast<T*>(static_cast<std::uintptr_t>(at));
+}
+template <typename T>
+T live_load(std::uint64_t at) {
+    return __atomic_load_n(live<T>(at), __ATOMIC_ACQUIRE);
+}
+void wrapper_view_made(std::uint64_t view) {
+    const std::uint64_t texture = live_load<std::uint64_t>(view + 0x80);
+    std::lock_guard<std::mutex> lk(g_wrap_mu);
+    const auto it = std::find_if(g_wrappers.rbegin(), g_wrappers.rend(), [&](const YebisWrapper& w) { return w.texture == texture; });
+    if (it != g_wrappers.rend()) it->views.push_back(view);
+}
+GUEST_ABI std::int64_t yebis_srv_dtor_hook(std::uint64_t, const std::uint64_t* saved) {
+    std::lock_guard<std::mutex> lk(g_wrap_mu);
+    for (auto w = g_wrappers.rbegin(); w != g_wrappers.rend(); ++w) {
+        const auto v = std::find(w->views.begin(), w->views.end(), saved[5]);
+        if (v == w->views.end()) continue;
+        w->views.erase(v);
+        break;
+    }
+    return 0;
+}
+void wrapper_gone(std::uint64_t texture) {
+    std::lock_guard<std::mutex> lk(g_wrap_mu);
+    const auto it = std::find_if(g_wrappers.rbegin(), g_wrappers.rend(), [&](const YebisWrapper& w) { return w.texture == texture; });
+    if (it == g_wrappers.rend()) return;  // a texture of YEBIS's own
+    g_wrappers.erase(std::next(it).base());
+    g_wrap_gone.fetch_add(1, std::memory_order_relaxed);
+}
+void wrapper_made(std::uint64_t texture) {
+    std::vector<YebisWrapper> done;
+    {
+        const std::uint64_t count = live_load<std::uint64_t>(g_slide + (kYebisFlushDone - kPreferredGuestSlide));
+        const std::uint64_t flushed = count ? live_load<std::uint64_t>(count) : 0;
+        // Referenced by nobody outside, by `inside` of YEBIS's own, and run.
+        const std::uint64_t srv_class = g_slide + (kYebisSrvVtable + 0x10 - kPreferredGuestSlide);
+        const auto unused = [&](std::uint64_t o, std::size_t inside) {
+            return !live_load<std::uint32_t>(o + 8) && live_load<std::uint32_t>(o + 0xc) == inside && live_load<std::uint64_t>(o + 0x10) <= flushed;
+        };
+        std::lock_guard<std::mutex> lk(g_wrap_mu);
+        const std::size_t n = g_wrappers.size();
+        for (std::size_t k = 0; k < std::min(n, kWrapLook); ++k) {
+            const YebisWrapper& w = g_wrappers[(g_wrap_at + k) % n];
+            if (!unused(w.texture, w.views.size())) continue;
+            if (const std::uint64_t own = live_load<std::uint64_t>(w.texture + 0x1b8); own && !unused(own, 0)) continue;
+            if (std::all_of(w.views.begin(), w.views.end(), [&](std::uint64_t v) { return live_load<std::uint64_t>(v) == srv_class && unused(v, 0); }))
+                done.push_back(w);
+        }
+        g_wrap_at = n > kWrapLook ? (g_wrap_at + kWrapLook) % n : 0;
+        g_wrappers.push_back({texture, {}});
+        g_wrap_made.fetch_add(1, std::memory_order_relaxed);
+        if (n + 1 > g_wrap_most.load(std::memory_order_relaxed)) g_wrap_most.store(n + 1, std::memory_order_relaxed);
+    }
+    // Outside the lock: the destructors' hooks take each off its list.
+    const auto destroy = [](std::uint64_t destructor, std::uint64_t object) {
+        hle_call_guest(reinterpret_cast<void*>(static_cast<std::uintptr_t>(g_slide + (destructor - kPreferredGuestSlide))), object);
+    };
+    for (const YebisWrapper& w : done) {
+        __atomic_fetch_add(live<std::uint32_t>(w.texture + 8), 1u, __ATOMIC_ACQ_REL);
+        for (const std::uint64_t v : w.views) destroy(kYebisSrvDelete, v);
+        __atomic_fetch_sub(live<std::uint32_t>(w.texture + 8), 1u, __ATOMIC_ACQ_REL);
+        destroy(kYebisTex2DDelete, w.texture);
+        g_wrap_late.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 GUEST_ABI std::int64_t yebis_tex2d_dtor_hook(std::uint64_t, const std::uint64_t* saved) {
+    if (g_late_release) wrapper_gone(saved[5]);
     // The destructor runs for far more 2D objects than the creator makes
     // (37,450 against 2,261 in a 12-place tour): only those it made count.
     bool registered = false;
@@ -1712,6 +1826,7 @@ extern "C" GUEST_ABI std::uint64_t gx_res_after(std::uint64_t result) {
         const std::uint32_t what = static_cast<std::uint32_t>(p.extra);
         std::uint64_t object = 0, view = 0, resource = 0, memory = 0;
         if (static_cast<std::uint32_t>(result) == 0 && p.out && rd(p.out, &object) && object && what >= 1 && what <= 4) {
+            if (g_late_release && (what == 1 || what == 4)) (what == 4 ? wrapper_made : wrapper_view_made)(object);
             view = object;
             if (what == 4 && (!rd(object + 0x1b8, &view) || !view)) {
                 g_yebis_wrap_no_view.fetch_add(1, std::memory_order_relaxed);  // more than one mip: no view of its own
@@ -1903,18 +2018,41 @@ void gx_resources_install(ElfImage* image) {
         }
         hook(kYebisMap, kYebisMapPrologue, sizeof(kYebisMapPrologue), reinterpret_cast<void*>(&yebis_map_hook), 0);
         hook(kYebisUpdate, kYebisUpdatePrologue, sizeof(kYebisUpdatePrologue), reinterpret_cast<void*>(&yebis_update_hook), 0);
+        const int refused_before = refused;
         dtor_with(kYebisTex2DDelete, kYebisTex2DVtable, reinterpret_cast<void*>(&yebis_tex2d_dtor_hook));
+        g_late_release = g_res_yebis && refused == refused_before && late_release_asked();
         g_yebis_texture_vtable = at(kYebisTex2DVtable) + 0x10;  // (the vtable's address point, as the destructor stores it)
     }
     // Stage 7: YEBIS's views by id (BBHOST_YEBIS_OBJECTS), the wrapped GX
     // textures' views by the GX resource (BBHOST_PPFX_OBJECTS). Their ids come
     // from the creators, as GX's do: a view made later at the same address
     // gets a new one.
-    if (g_res_yebis && (mw_native::yebis_objects() || mw_native::ppfx_objects())) {
+    const bool yebis_ids = mw_native::yebis_objects() || mw_native::ppfx_objects();
+    if (g_res_yebis && (yebis_ids || g_late_release)) {
         hook(kYebisCreateSrv, kYebisSrvPrologue, sizeof(kYebisSrvPrologue), reinterpret_cast<void*>(&yebis_view_hook<1>), 0);
-        hook(kYebisCreateRtv, kYebisRtvPrologue, sizeof(kYebisRtvPrologue), reinterpret_cast<void*>(&yebis_view_hook<2>), 0);
-        hook(kYebisCreateDsv, kYebisRtvPrologue, sizeof(kYebisRtvPrologue), reinterpret_cast<void*>(&yebis_view_hook<3>), 0);
-        if (mw_native::ppfx_objects())
+        if (yebis_ids) {
+            hook(kYebisCreateRtv, kYebisRtvPrologue, sizeof(kYebisRtvPrologue), reinterpret_cast<void*>(&yebis_view_hook<2>), 0);
+            hook(kYebisCreateDsv, kYebisRtvPrologue, sizeof(kYebisRtvPrologue), reinterpret_cast<void*>(&yebis_view_hook<3>), 0);
+        }
+        if (g_late_release) {
+            // push rbp; mov rbp, rsp; push r14; push rbx; mov rbx, rdi; lea rax, [rip + vtable]
+            std::uint8_t head[17] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x89, 0xfb, 0x48, 0x8d, 0x05}, exec[20];
+            const std::uint32_t disp = static_cast<std::uint32_t>(kYebisSrvBaseVtable - (kYebisSrvDelete + sizeof(head)));
+            std::memcpy(head + 13, &disp, 4);
+            std::memcpy(exec, head, 10);
+            exec[10] = 0x48;
+            exec[11] = 0xb8;  // movabs rax, imm64
+            const std::uint64_t vtable = at(kYebisSrvBaseVtable);
+            std::memcpy(exec + 12, &vtable, 8);
+            if (engine_prologue_hook_exec(image, at(kYebisSrvDelete), head, sizeof(head), exec, sizeof(exec), reinterpret_cast<void*>(&yebis_srv_dtor_hook), 0)) {
+                ++hooked;
+            } else {
+                ++refused;
+                g_late_release = false;
+                host_log("gx-resources: 0x%llx is not the view destructor expected; not hooked", static_cast<unsigned long long>(kYebisSrvDelete));
+            }
+        }
+        if (mw_native::ppfx_objects() || g_late_release)
             hook(kYebisWrapTexture, kYebisSrvPrologue, sizeof(kYebisSrvPrologue), reinterpret_cast<void*>(&yebis_view_hook<4>), 0);
     }
     g_res_scaleform = [] {
@@ -2721,6 +2859,13 @@ void gx_resources_report() {
                  static_cast<ull>(g_yebis_views_gen[4].load()), static_cast<ull>(g_yebis_wrap_no_view.load()));
         host_log("gx-resources:   their ids: %llu made, %llu the same description's again (%llu times the descriptions were let go)",
                  static_cast<ull>(g_yebis_ids_new.load()), static_cast<ull>(g_yebis_ids_reused.load()), static_cast<ull>(g_yebis_ids_reset.load()));
+        if (g_late_release && g_wrap_made.load()) {
+            const std::uint64_t made = g_wrap_made.load(), gone = g_wrap_gone.load(), late = g_wrap_late.load();
+            host_log("gx-resources:   the wrappers' release: %llu made, %llu destroyed by YEBIS's own release, %llu late, with their views, once the GPU "
+                     "had run their last flush (BBHOST_YEBIS_LATE_RELEASE=0: left for good); alive now %llu, at most %llu",
+                     static_cast<ull>(made), static_cast<ull>(gone - late), static_cast<ull>(late), static_cast<ull>(made - gone),
+                     static_cast<ull>(g_wrap_most.load()));
+        }
     }
     {
         std::string ov;

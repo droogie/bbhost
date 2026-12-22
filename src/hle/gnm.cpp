@@ -18,6 +18,7 @@
 #include "host/gpu.h"
 #include "host/slow_calls.h"
 #include "hle/platform.h"
+#include "hle/sync.h"
 
 #include <algorithm>
 #include <atomic>
@@ -806,6 +807,12 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
             const std::string clocks = hle_timing_window(secs, &sync);
             host_log("  clocks: %s", clocks.c_str());
             host_log("  sync: %s", sync.c_str());
+            const std::string arena = gsync::arena_report();  // a line a call
+            for (std::size_t at = 0; at < arena.size();) {
+                const std::size_t nl = std::min(arena.find('\n', at), arena.size());
+                host_log("  %s", arena.substr(at, nl - at).c_str());
+                at = nl + 1;
+            }
             host_log("  pacing: %s; %s", frame_rate_limiter_window().c_str(), hle_video_pacing_window().c_str());
         }
         {

@@ -4,10 +4,16 @@
 #include "core/futex.h"
 #include "log.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -165,6 +171,42 @@ struct MutexAttr {
     int type;
 };
 
+// BBHOST_SYNC_CENSUS=1: the live objects by the guest code that made them
+// (four return addresses up its frames), the most first and how many more than
+// at the report before: what fills the arena (#280).
+struct Census {
+    using Site = std::array<std::uint64_t, 4>;
+    std::mutex mu;
+    std::unordered_map<const void*, std::pair<std::uint32_t, Site>> live;
+    std::map<std::pair<std::uint32_t, Site>, std::uint64_t> reported;
+};
+std::uint64_t (*g_guest_return)(int) = nullptr;  // census_caller: hle_guest_return (this file links without core/thunk.cpp)
+Census& census() {
+    static Census* c = new Census;  // never destroyed: guest threads outlive the exit's statics
+    return *c;
+}
+bool census_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_SYNC_CENSUS");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+void census_made(const void* p, std::uint32_t magic) {
+    Census::Site site{};
+    for (std::size_t k = 0; g_guest_return && k < site.size(); ++k) site[k] = g_guest_return(static_cast<int>(k));
+    std::lock_guard<std::mutex> lk(census().mu);
+    census().live[p] = {magic, site};
+}
+void census_gone(const void* p) {
+    std::lock_guard<std::mutex> lk(census().mu);
+    census().live.erase(p);
+}
+
+// Made and destroyed since the start, by kind; destroys refused as busy.
+std::atomic<std::uint64_t> g_made[4] = {}, g_destroyed[4] = {}, g_destroy_busy{0};
+int kind_of(std::uint32_t magic) { return magic == kMagicMutex ? 0 : magic == kMagicCond ? 1 : magic == kMagicRw ? 2 : 3; }
+
 template <typename T>
 T* make(std::uint32_t magic) {
     void* p = arena_alloc(sizeof(T));
@@ -173,11 +215,15 @@ T* make(std::uint32_t magic) {
     }
     T* t = new (p) T();
     t->magic = magic;
+    g_made[kind_of(magic)].fetch_add(1, std::memory_order_relaxed);
+    if (census_on()) census_made(t, magic);
     return t;
 }
 
 template <typename T>
 void destroy(T* t) {
+    g_destroyed[kind_of(t->magic)].fetch_add(1, std::memory_order_relaxed);
+    if (census_on()) census_gone(t);
     t->magic = kMagicDead;
     t->~T();
     arena_free(t, sizeof(T));
@@ -241,6 +287,47 @@ thread_local Thread* t_current = nullptr;
 std::atomic<std::uint64_t> g_mutex_contended{0}, g_cond_waits{0}, g_cond_signals{0}, g_rw_sleeps{0};
 
 }  // namespace
+
+void census_caller(std::uint64_t (*guest_return)(int)) { g_guest_return = guest_return; }
+
+std::string arena_report() {
+    std::size_t used;
+    {
+        std::lock_guard<std::mutex> lock(g_arena_mu);
+        used = g_arena_used;
+    }
+    static constexpr const char* kKinds[4] = {"mutexes", "condition variables", "read/write locks", "mutex attributes"};
+    std::string s = "sync objects: arena " + std::to_string(used >> 10) + " KiB of " + std::to_string(kArenaSize >> 20) + " MiB used;";
+    char buf[160];
+    for (int k = 0; k < 4; ++k) {
+        const std::uint64_t made = g_made[k].load(std::memory_order_relaxed), gone = g_destroyed[k].load(std::memory_order_relaxed);
+        std::snprintf(buf, sizeof(buf), " %s %llu live of %llu made%s", kKinds[k], static_cast<unsigned long long>(made - gone),
+                      static_cast<unsigned long long>(made), k < 3 ? "," : "");
+        s += buf;
+    }
+    if (const std::uint64_t busy = g_destroy_busy.load(std::memory_order_relaxed)) s += "; destroys refused as busy " + std::to_string(busy);
+    if (census_on()) {
+        std::map<std::pair<std::uint32_t, Census::Site>, std::uint64_t> now;
+        std::lock_guard<std::mutex> lk(census().mu);
+        for (const auto& [p, made] : census().live) ++now[made];
+        std::vector<std::pair<std::uint64_t, std::pair<std::uint32_t, Census::Site>>> by;
+        for (const auto& [who, n] : now) {
+            const auto was = census().reported.find(who);
+            const std::uint64_t before = was == census().reported.end() ? 0 : was->second;
+            if (n > before) by.push_back({n - before, who});
+        }
+        std::sort(by.begin(), by.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (std::size_t i = 0; i < by.size() && i < 6; ++i) {
+            const auto& [magic, site] = by[i].second;
+            std::snprintf(buf, sizeof(buf), "\n  +%llu (%llu live) %.4s made at %llx < %llx < %llx < %llx", static_cast<unsigned long long>(by[i].first),
+                          static_cast<unsigned long long>(now[by[i].second]), reinterpret_cast<const char*>(&magic), static_cast<unsigned long long>(site[0]),
+                          static_cast<unsigned long long>(site[1]), static_cast<unsigned long long>(site[2]), static_cast<unsigned long long>(site[3]));
+            s += buf;
+        }
+        census().reported = std::move(now);
+    }
+    return s;
+}
 
 SyncCounts counts() {
     return {g_mutex_contended.load(std::memory_order_relaxed), g_cond_waits.load(std::memory_order_relaxed),
@@ -308,6 +395,7 @@ int mutex_destroy(void** slot) {
     {
         std::unique_lock<HostLock> lk(m->m);
         if (m->word.load(std::memory_order_relaxed) != 0 || m->waiters) {
+            g_destroy_busy.fetch_add(1, std::memory_order_relaxed);
             return kEBUSY;
         }
         m->dead = true;
