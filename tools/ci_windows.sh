@@ -24,8 +24,11 @@ export DXC_CACHE=${DXC_CACHE:-$WIN_DEPS_ROOT/prefix/dxc-cache}
 B=${WIN_BUILD:-$SRC/build-win}
 tools/win_deps.sh
 # CI_PGO=1 (the release workflow): bbhost built with the repository's PGO
-# profile (pgo/bbhost.proftext, docs/building.md) when there is one.
-if [ "${CI_PGO:-0}" = 1 ] && [ -f "$SRC/pgo/bbhost.proftext" ]; then
+# profile (pgo/bbhost.proftext, docs/building.md). Without the file it fails:
+# a release that lost its profile would run slower, and nothing else would
+# say so.
+if [ "${CI_PGO:-0}" = 1 ]; then
+    [ -f "$SRC/pgo/bbhost.proftext" ] || { echo "CI_PGO=1, but pgo/bbhost.proftext is not there"; exit 1; }
     mkdir -p "$(dirname "$B")"
     tools/pgo_use.sh "$B.profdata" "$SRC"
     CI_CMAKE_ARGS="${CI_CMAKE_ARGS:-} -DBBHOST_PGO=$B.profdata"

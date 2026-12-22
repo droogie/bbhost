@@ -116,8 +116,10 @@ export PKG_CONFIG_PATH=$P/lib/pkgconfig
 static=""
 [ "${CI_PORTABLE:-0}" = 1 ] && static="-static-libstdc++ -static-libgcc"
 # CI_PGO=1 (the release workflow): bbhost built with the repository's profile
-# for this compiler when there is one.
-if [ "${CI_PGO:-0}" = 1 ] && [ -f "$SRC/pgo/bbhost-linux.proftext" ]; then
+# for this compiler. Without the file it fails: a release that lost its profile
+# would run a few percent slower, and nothing else would say so.
+if [ "${CI_PGO:-0}" = 1 ]; then
+    [ -f "$SRC/pgo/bbhost-linux.proftext" ] || { echo "CI_PGO=1, but pgo/bbhost-linux.proftext is not there"; exit 1; }
     tools/pgo_use.sh "$W/bbhost.profdata" "$SRC" linux
     CI_CMAKE_ARGS="${CI_CMAKE_ARGS:-} -DBBHOST_PGO=$W/bbhost.profdata"
 fi
