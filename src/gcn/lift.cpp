@@ -3244,14 +3244,17 @@ private:
             // vec4 d / 4's component d % 4, at constant indices, and 0 at or
             // past the V#'s range in dwords (StageParams::cb_stride), as GCN's
             // range check returns - every dword the stage reads lies below the
-            // binding's max_dw, inside the declared block.
-            const Id range_dw = params_load(stride_loads, 5, index);
+            // binding's max_dw, inside the declared block. With no check here
+            // (cb_uniform_range_check) the host binds it only where the V#
+            // holds them all.
+            const bool check = cb_uniform_range_check();
+            const Id range_dw = check ? params_load(stride_loads, 5, index) : 0;
             Pending p{in.sdst, {}};
             for (int k = 0; k < count; ++k) {
                 const std::uint32_t dw = off_dw + static_cast<std::uint32_t>(k);
-                const Id in_range = m.emit(spv::OpULessThan, t_bool, {cu(dw), range_dw});
+                const Id in_range = check ? m.emit(spv::OpULessThan, t_bool, {cu(dw), range_dw}) : 0;
                 const Id w = m.load(t_u32, m.access_chain(p_uni_u32, buffer_vars[index], {cu(0), cu(dw / 4), cu(dw % 4)}));
-                const Val v = word(m.emit(spv::OpSelect, t_u32, {in_range, w, cu(0)}));
+                const Val v = word(check ? m.emit(spv::OpSelect, t_u32, {in_range, w, cu(0)}) : w);
                 write_scalar(static_cast<std::uint16_t>(in.sdst + k), v);
                 p.values.push_back(v);
             }

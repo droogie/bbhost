@@ -485,6 +485,14 @@ bool clip_demote();
 void set_index_bounds(bool on);
 bool index_bounds();
 inline bool indexed_typed_load(const Inst& in) { return in.enc == Enc::MTBUF && in.op < 4 && in.idxen; }
+// Whether a lift reading a constant buffer as a uniform block
+// (TranslateOptions::cb_uniform_dwords) checks each dword in the shader against
+// the V#'s range the host passes as cb_stride and reads 0 at or past it, as GCN
+// does. Off, it writes no check: the host then binds a uniform buffer only
+// where the V# holds every dword the stage reads (render.cpp
+// resolve_uniform_forms), where the check - a compare and a select a dword -
+// always passes. BBHOST_CB_RANGE_CHECK decides, once.
+bool cb_uniform_range_check();
 // An image store (image_store, image_store_mip) whose coordinates fall outside
 // the image writes nothing on GCN; Vulkan leaves such a write undefined unless
 // robust image access is on. With set_image_store_bounds a store's lanes

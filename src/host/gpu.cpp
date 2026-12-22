@@ -6370,8 +6370,9 @@ bool init_locked() {
         if (g.cb_uniform_dwords) {
             host_log("gpu: a vertex or pixel shader's constant buffers read only at constant offsets are uniform buffers in its lift (up to %u "
                      "KiB, %u a vertex stage and %u a pixel stage, each bound at its first byte; uniform offsets on %llu bytes; "
-                     "BBHOST_CB_UNIFORM=0: storage buffers)",
-                     g.cb_uniform_dwords / 256, gcn::kCbUniformSlotsVs, gcn::kCbUniformSlotsPs, static_cast<unsigned long long>(g.ubo_align));
+                     "BBHOST_CB_UNIFORM=0: storage buffers)%s",
+                     g.cb_uniform_dwords / 256, gcn::kCbUniformSlotsVs, gcn::kCbUniformSlotsPs, static_cast<unsigned long long>(g.ubo_align),
+                     gcn::cb_uniform_range_check() ? "" : ", read with no range check in the shader (BBHOST_CB_RANGE_CHECK=0)");
         } else {
             host_log("gpu: constant buffers are storage buffers (%s)", !cb_uniform_env ? "BBHOST_CB_UNIFORM=0"
                                                                        : fit < 1024     ? "the device's uniform buffers are too small"

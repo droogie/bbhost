@@ -51,6 +51,14 @@ bool tbuffer_dst_sel() {
     return on;
 }
 
+bool cb_uniform_range_check() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_CB_RANGE_CHECK");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
 namespace {
 std::atomic<bool> g_index_bounds{false};  // set_index_bounds
 std::atomic<bool> g_image_store_bounds{true};  // set_image_store_bounds
@@ -79,6 +87,7 @@ std::string translation_switches() {
                              "BBHOST_TBUFFER_DST_SEL", "BBHOST_LIFT_BRANCH", "BBHOST_GS_DEBUG"}) {
         s += env(name);
     }
+    if (!cb_uniform_range_check()) s += "cb_range=0;";  // (on: the switches as they were)
     return s;
 }
 

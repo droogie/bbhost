@@ -10468,6 +10468,7 @@ struct UniformCounts {
 std::atomic<UniformCounts*> g_uniform_counts{nullptr};
 thread_local UniformCounts* t_uniform_counts = nullptr;
 std::atomic<std::uint64_t> g_uniform_misfits{0};
+std::atomic<std::uint64_t> g_uniform_short{0};  // note_uniform_short
 // BBHOST_CB_STORAGE_LEAN=0: a lean draw with a uniform buffer it cannot bind as one draws with its translation, as before
 // the storage lean variant (GfxPipeline::lean_storage_variant), which draws it otherwise.
 const bool g_cb_storage_lean = [] {
@@ -16658,6 +16659,9 @@ void render_report() {
                  static_cast<unsigned long long>(uniform_draws), static_cast<unsigned long long>(uniform_bindings),
                  static_cast<unsigned long long>(g_uniform_realigned.load()), static_cast<unsigned long long>(g.ubo_align),
                  static_cast<unsigned long long>(g_uniform_misfits.load()), static_cast<unsigned long long>(g_storage_lean_draws.load()));
+        if (!gcn::cb_uniform_range_check())
+            host_log("render: %llu bindings whose V# is shorter than what their stage reads, left storage buffers (BBHOST_CB_RANGE_CHECK=0)",
+                     static_cast<unsigned long long>(g_uniform_short.load()));
         if (uniform_compare_on()) uniform_compare_report();
         uniform_refused_report();
     }
@@ -20147,6 +20151,18 @@ __attribute__((noinline)) void note_uniform_misfit_binding(const gcn::TranslateR
              static_cast<unsigned long long>(g.ubo_align), range, static_cast<unsigned long long>(bytes),
              static_cast<unsigned long long>(end > first ? end - first : 0), where, at);
 }
+// A uniform candidate whose V# is shorter than what the stage reads, which a lift without the range check cannot bind as a
+// uniform buffer (gcn::cb_uniform_range_check): counted, and each pipeline's named once.
+__attribute__((noinline)) void note_uniform_short(const gcn::TranslateResult& meta, std::uint32_t i, std::uint32_t range_dw) {
+    g_uniform_short.fetch_add(1, std::memory_order_relaxed);
+    static std::mutex mu;
+    static std::set<std::string> named;
+    const std::string name = std::string(t_draw_pipeline ? t_draw_pipeline : "?") + " buffer " + std::to_string(i);
+    std::lock_guard<std::mutex> lk(mu);
+    if (named.size() < 32 && named.insert(name).second)
+        host_log("render: %s reads constant dwords up to %u, past its V#'s range of %u: not bound as a uniform buffer", name.c_str(),
+                 meta.buffers[i].max_dw, range_dw);
+}
 void resolve_uniform_forms(const gcn::TranslateResult& meta, const gcn::StageParams& params, const VkDescriptorBufferInfo* infos,
                            std::uint32_t uniform, VkDescriptorBufferInfo* uniform_infos, std::uint32_t* uniform_ok) {
     const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>(meta.buffers.size(), gcn::kMaxBuffers));  // the params' arrays
@@ -20159,6 +20175,11 @@ void resolve_uniform_forms(const gcn::TranslateResult& meta, const gcn::StagePar
         const VkDeviceSize end = in.range == VK_WHOLE_SIZE ? first + bytes : in.offset + in.range;
         if ((first & (g.ubo_align - 1)) || bytes > g.ubo_max_range || first + bytes > end) {
             note_uniform_misfit_binding(meta, i, in, params.cb_bias_dw[i], first, bytes, end);
+            continue;
+        }
+        // Read with no range check in the shader: only where the V# holds every dword the stage reads.
+        if (params.cb_stride[i] < meta.buffers[i].max_dw && !gcn::cb_uniform_range_check()) {
+            note_uniform_short(meta, i, params.cb_stride[i]);
             continue;
         }
         uniform_infos[i] = {in.buffer, first, bytes};
