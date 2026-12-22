@@ -54,7 +54,8 @@ std::string g_not_offered;  // why not (set before g_offered's 2)
 struct alignas(64) Reader {
     std::atomic<std::uint64_t> seq{0};
     std::atomic<std::uint64_t> offered[kSources][2] = {};
-    std::atomic<std::uint64_t> dropped[kSources] = {}, restyled[kSources] = {}, state[kSources] = {}, variant[kSources] = {};
+    std::atomic<std::uint64_t> dropped[kSources] = {}, restyled[kSources] = {}, state[kSources] = {}, variant[kSources] = {},
+                               swapped[kSources] = {};
     std::atomic<std::uint64_t> refused[kRefusedKinds] = {};
 };
 constexpr unsigned kReaders = 256;
@@ -125,6 +126,12 @@ void refuse(Entry* e, Refused why) {
         "a shader variant for a draw another plugin's hook gave one first: the first one's kept",
         "a shader variant past 65535: none",
         "a shader variant for a draw that is not GX's (YEBIS's, Scaleform's, the wrapper's): none, this version",
+        "a texture swap past BB_DRAW_SWAPS (or the draw's room for them): the slot keeps its own",
+        "a texture swap for a slot another plugin's hook swapped first: the first one's kept",
+        "a texture swap for a draw that is not GX's: none, this version",
+        "a texture swap for a slot no view is bound in: none",
+        "a texture swap to a view that is gone (no longer its id's): the slot keeps its own",
+        "a texture swap to another kind of texture than the slot's (cube, array, 3D): the slot keeps its own",
     };
     host_log("plugin: %s: on_draw asked for %s (logged once)", e->name.c_str(), kWhy[why]);
 }
@@ -260,6 +267,21 @@ bool call(const BbDraw& d, Edits* out) {
                     out->variant_by = e->name.c_str();
                 }
             }
+            const std::uint32_t n_swaps = edit.n_swaps > BB_DRAW_SWAPS ? BB_DRAW_SWAPS : edit.n_swaps;
+            if (edit.n_swaps > BB_DRAW_SWAPS) refuse(e, kRefusedSwapMany);
+            for (std::uint32_t k = 0; k < n_swaps; ++k) {
+                const BbDrawSwap& w = edit.swap[k];
+                bool taken = false;
+                for (int j = 0; j < out->n_swaps; ++j) taken |= out->swaps[j].stage == w.stage && out->swaps[j].slot == w.slot;
+                if (taken) {
+                    refuse(e, kRefusedSwapTaken);
+                } else if (out->n_swaps == Edits::kMaxSwaps) {
+                    refuse(e, kRefusedSwapMany);
+                } else {
+                    out->swap_by[out->n_swaps] = e->name.c_str();
+                    out->swaps[out->n_swaps++] = w;
+                }
+            }
             const std::uint32_t ids[3] = {edit.blend, edit.depth_stencil, edit.raster};
             std::uint32_t* const into[3] = {&out->blend, &out->depth_stencil, &out->raster};
             for (int k = 0; k < 3; ++k) {
@@ -293,6 +315,9 @@ void count_state(Source s) {
 }
 void count_variant(Source s) {
     if (Reader* r = reader()) bump(r->variant[s]);
+}
+void count_swapped(Source s) {
+    if (Reader* r = reader()) bump(r->swapped[s]);
 }
 void count_refused(const char* plugin, Refused why) {
     Entry* e = nullptr;
@@ -347,7 +372,8 @@ std::string report() {
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_ever) return {};
     }
-    std::uint64_t offered[kSources][2] = {}, dropped[kSources] = {}, restyled[kSources] = {}, state[kSources] = {}, variant[kSources] = {};
+    std::uint64_t offered[kSources][2] = {}, dropped[kSources] = {}, restyled[kSources] = {}, state[kSources] = {}, variant[kSources] = {},
+                  swapped[kSources] = {};
     std::uint64_t refused[kRefusedKinds] = {};
     const unsigned n = std::min(g_n_readers.load(std::memory_order_acquire), kReaders);
     for (unsigned i = 0; i < n; ++i) {
@@ -359,6 +385,7 @@ std::string report() {
             restyled[s] += r.restyled[s].load(std::memory_order_relaxed);
             state[s] += r.state[s].load(std::memory_order_relaxed);
             variant[s] += r.variant[s].load(std::memory_order_relaxed);
+            swapped[s] += r.swapped[s].load(std::memory_order_relaxed);
         }
         for (int k = 0; k < kRefusedKinds; ++k) refused[k] += r.refused[k].load(std::memory_order_relaxed);
     }
@@ -371,23 +398,28 @@ std::string report() {
     for (int s = kYebis; s < kSources; ++s)
         len += std::snprintf(buf + len, sizeof buf - static_cast<std::size_t>(len), ", %s %llu", kSource[s],
                              static_cast<unsigned long long>(offered[s][0] + offered[s][1]));
-    std::uint64_t d = 0, st = 0, sa = 0, va = 0;
+    std::uint64_t d = 0, st = 0, sa = 0, va = 0, sw = 0;
     for (int s = 0; s < kSources; ++s) {
         d += dropped[s];
         st += restyled[s];
         sa += state[s];
         va += variant[s];
+        sw += swapped[s];
     }
     len += std::snprintf(buf + len, sizeof buf - static_cast<std::size_t>(len),
-                         "; dropped %llu, restyled %llu, other state %llu, a shader variant %llu; refused: style %llu, state's kind %llu, "
-                         "state taken %llu, no ids %llu, variant taken %llu, variant past 65535 %llu, variant not GX's %llu; on threads past "
+                         "; dropped %llu, restyled %llu, other state %llu, a shader variant %llu, textures swapped %llu; refused: style %llu, "
+                         "state's kind %llu, state taken %llu, no ids %llu, variant taken %llu, variant past 65535 %llu, variant not GX's "
+                         "%llu, swaps too many %llu, taken %llu, not GX's %llu, empty slot %llu, gone %llu, another kind %llu; on threads past "
                          "the table %llu",
                          static_cast<unsigned long long>(d), static_cast<unsigned long long>(st), static_cast<unsigned long long>(sa),
-                         static_cast<unsigned long long>(va), static_cast<unsigned long long>(refused[kRefusedStyle]),
+                         static_cast<unsigned long long>(va), static_cast<unsigned long long>(sw), static_cast<unsigned long long>(refused[kRefusedStyle]),
                          static_cast<unsigned long long>(refused[kRefusedStateKind]), static_cast<unsigned long long>(refused[kRefusedStateTaken]),
                          static_cast<unsigned long long>(refused[kRefusedNoIds]), static_cast<unsigned long long>(refused[kRefusedVariantTaken]),
                          static_cast<unsigned long long>(refused[kRefusedVariantRange]),
                          static_cast<unsigned long long>(refused[kRefusedVariantDraw]),
+                         static_cast<unsigned long long>(refused[kRefusedSwapMany]), static_cast<unsigned long long>(refused[kRefusedSwapTaken]),
+                         static_cast<unsigned long long>(refused[kRefusedSwapDraw]), static_cast<unsigned long long>(refused[kRefusedSwapEmpty]),
+                         static_cast<unsigned long long>(refused[kRefusedSwapGone]), static_cast<unsigned long long>(refused[kRefusedSwapType]),
                          static_cast<unsigned long long>(g_unread.load(std::memory_order_relaxed)));
     std::string out = buf;
     std::snprintf(buf, sizeof buf,

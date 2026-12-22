@@ -13,6 +13,8 @@
 //   - a removal while another thread is inside the hook: once on_draw(name,
 //     NULL, user) returns, the hook is not running and not called again -
 //     over hundreds of removals and re-adds against two calling threads;
+//   - texture swaps merged slot by slot, the first plugin's kept, a fifth
+//     refused;
 //   - the program names interned by code address, the namer asked once a
 //     program, the same pointer from every thread.
 #include "host/draw_hooks.h"
@@ -50,6 +52,8 @@ int g_failed = 0;
 
 struct Asked {
     std::uint32_t drop = 0, style = 0, blend = 0, ds = 0, raster = 0, variant = 0;
+    std::uint32_t n_swaps = 0;
+    BbDrawSwap swap[BB_DRAW_SWAPS + 1] = {};
     int calls = 0;
     std::uint32_t size_seen = 0;
     bool zeroed = true;
@@ -69,6 +73,8 @@ void asking(const BbDraw* d, BbDrawEdit* e, void* user) {
     e->depth_stencil = a->ds;
     e->raster = a->raster;
     e->variant = a->variant;
+    e->n_swaps = a->n_swaps;
+    for (std::uint32_t k = 0; k < a->n_swaps && k < BB_DRAW_SWAPS; ++k) e->swap[k] = a->swap[k];
 }
 
 void throwing(const BbDraw*, BbDrawEdit*, void* user) {
@@ -151,6 +157,12 @@ int main() {
     second.ds = blend2;           // refused: not a depth-stencil id
     first.variant = 7;            // taken: (alpha's owner 1 << 16) | 7
     second.variant = 9;           // refused: alpha's came first
+    first.n_swaps = 2;            // ps t0 and ps t1
+    first.swap[0] = BbDrawSwap{BB_STAGE_PS, 0, 0, 11, 0x1000};
+    first.swap[1] = BbDrawSwap{BB_STAGE_PS, 1, 0, 12, 0x2000};
+    second.n_swaps = 2;           // ps t1 again (refused: alpha's came first) and vs t0 (taken)
+    second.swap[0] = BbDrawSwap{BB_STAGE_PS, 1, 0, 13, 0x3000};
+    second.swap[1] = BbDrawSwap{BB_STAGE_VS, 0, 0, 14, 0x4000};
     {
         const BbDraw d = a_draw();
         draw_hooks::Edits e;
@@ -162,20 +174,25 @@ int main() {
         CHECK(e.style == (BB_DRAW_LINES | BB_DRAW_BLACK));
         CHECK(e.blend == blend1 && e.depth_stencil == 0 && e.raster == raster1);
         CHECK(e.variant == (1u << 16 | 7u) && e.variant_by && std::strcmp(e.variant_by, "alpha") == 0);
+        CHECK(e.n_swaps == 3 && e.swaps[0].id == 11 && e.swaps[1].id == 12 && e.swaps[2].id == 14 && e.swaps[2].stage == BB_STAGE_VS);
+        CHECK(e.swap_by[2] && std::strcmp(e.swap_by[2], "beta") == 0);
     }
     // A variant past 65535 is refused.
     first = Asked{};
     second = Asked{};
     first.variant = 0x10000;
+    first.n_swaps = BB_DRAW_SWAPS + 1;  // a fifth swap: refused, the first four taken
+    for (int k = 0; k < BB_DRAW_SWAPS; ++k) first.swap[k] = BbDrawSwap{BB_STAGE_PS, static_cast<std::uint8_t>(k), 0, 20u + k, 0x5000};
     {
         draw_hooks::Edits e;
         draw_hooks::call(a_draw(), &e);
-        CHECK(e.variant == 0);
+        CHECK(e.variant == 0 && e.n_swaps == BB_DRAW_SWAPS);
     }
 
 
     const std::string rep = draw_hooks::report();
-    CHECK(rep.find("refused: style 1, state's kind 1, state taken 1, no ids 0, variant taken 1, variant past 65535 1") != std::string::npos);
+    CHECK(rep.find("refused: style 1, state's kind 1, state taken 1, no ids 0, variant taken 1, variant past 65535 1, variant not GX's 0, "
+                   "swaps too many 1, taken 1") != std::string::npos);
     if (g_failed) std::printf("report: %s\n", rep.c_str());
 
     // A plugin off is not called; on again, it is.

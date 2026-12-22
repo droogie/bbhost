@@ -2504,6 +2504,9 @@ bool offer_gx_draw(const GxRec& r, const GxDrawRecords* rec, draw_hooks::Edits* 
 // replaced, the colour targets written through the new blend description's
 // masks. A draw with no ids keeps its state (counted).
 void apply_draw_edits(const draw_hooks::Edits& e, draw_hooks::Source src, GxDrawObjects& o, GpuDrawInputs& in, bool count = true) {
+    if (e.n_swaps && src != draw_hooks::kGx && count) {
+        for (int k = 0; k < e.n_swaps; ++k) draw_hooks::count_refused(e.swap_by[k], draw_hooks::kRefusedSwapDraw);
+    }
     if (e.variant) {
         if (src == draw_hooks::kGx) {
             o.variant = e.variant;
@@ -2531,6 +2534,44 @@ void apply_draw_edits(const draw_hooks::Edits& e, draw_hooks::Source src, GxDraw
     if (gx_state_mode() == 1) {
         std::uint32_t m = 0;
         if (gx_blend_target_mask(o.blend_id, &m)) in.target_mask = m;
+    }
+}
+
+// The hooks' texture swaps on a GX draw's records, before they are packed:
+// the substitute view's T# words (+0x10) and id in place of the slot's, when
+// the slot has a view, the substitute is still the view its id names, and it
+// is the same kind of texture (the T#'s type, dword 3 bits 28-31).
+void apply_draw_swaps(const draw_hooks::Edits& e, const GxRec& r, GxDrawRecords& rec) {
+    const bool tess = r.st[1].shader || r.st[2].shader;
+    const int set0_stage = tess && r.st[2].shader ? 2 : 0;
+    const bool gs = !tess && r.st[3].shader;
+    const int stage_of[kGxRecords] = {set0_stage, 4, 0, gs ? 3 : 1};
+    const int nrec = tess || gs ? 4 : 2;
+    for (int k = 0; k < e.n_swaps; ++k) {
+        const BbDrawSwap& w = e.swaps[k];
+        int at = -1;
+        for (int j = 0; j < nrec; ++j)
+            if (stage_of[j] == w.stage) at = j;
+        GxStageRecords* s = at >= 0 && w.slot < 64 ? &rec.stage[at] : nullptr;
+        if (!s || !(s->obj_tex_set >> w.slot & 1)) {
+            draw_hooks::count_refused(e.swap_by[k], draw_hooks::kRefusedSwapEmpty);
+            continue;
+        }
+        std::uint32_t words[8];
+        if (!w.view || !w.id || gx_object_id(w.view) != w.id || !hle_kernel_va_mapped(w.view + 0x10, 32)) {
+            draw_hooks::count_refused(e.swap_by[k], draw_hooks::kRefusedSwapGone);
+            continue;
+        }
+        std::memcpy(words, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(w.view + 0x10)), sizeof words);
+        std::uint32_t own[8];
+        std::memcpy(own, s->obj_tex + w.slot * 32, sizeof own);
+        if ((words[3] >> 28) != (own[3] >> 28)) {
+            draw_hooks::count_refused(e.swap_by[k], draw_hooks::kRefusedSwapType);
+            continue;
+        }
+        std::memcpy(s->obj_tex + w.slot * 32, words, sizeof words);
+        s->obj_tex_id[w.slot] = w.id;
+        draw_hooks::count_swapped(draw_hooks::kGx);
     }
 }
 
@@ -2622,7 +2663,10 @@ bool native_draw_call(GxRec& r) {
     GxDrawObjects objects;
     build_objects(r, objects);
     if (!objects.blend_id || !objects.depth_stencil_id || !objects.raster_id) ids_from_words(r.in, kGxFromGxWords, objects);
-    if (hooked) apply_draw_edits(edits, draw_hooks::kGx, objects, r.in);
+    if (hooked) {
+        apply_draw_edits(edits, draw_hooks::kGx, objects, r.in);
+        if (edits.n_swaps && records) apply_draw_swaps(edits, r, *records);
+    }
     if (gxvk_lists::census()) objects.list_seq = gxvk_lists::draw_recorded(r.ctx);
     // BBHOST_GX_PACKED_RECORDS: the records packed into a pooled set, after
     // everything on this thread that reads them; =1 hands the command

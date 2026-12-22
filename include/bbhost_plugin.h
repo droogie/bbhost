@@ -562,6 +562,16 @@ typedef struct BbDraw {
     BbDrawTarget target[BB_DRAW_TARGETS];
     BbDrawTarget depth;
 } BbDraw;
+/* Another texture for a slot of the draw (BbDrawEdit::swap): `view` and `id`
+ * as a BbDrawView of this frame's draws carries them, put in `stage`'s
+ * texture slot `slot` in place of the view bound there. */
+typedef struct BbDrawSwap {
+    uint8_t stage, slot;
+    uint16_t pad;
+    uint32_t id;
+    uint64_t view;
+} BbDrawSwap;
+#define BB_DRAW_SWAPS 4
 /* What an on_draw fn asks for the draw. The host zeroes it before each call
  * and reads it after; size is the host's. */
 typedef struct BbDrawEdit {
@@ -574,6 +584,11 @@ typedef struct BbDrawEdit {
     uint32_t variant;  /* 1-65535: the plugin's shader variant for this draw - its overrides named
                           "<shader>#<variant>" (shader_override, shader_folder) take the place of the shader's
                           own source in this draw alone; 0: none. GX's draws only, this version */
+    uint32_t n_swaps;  /* swap[]'s: other textures for some of its slots (GX's draws only, this version). A
+                          slot with no view bound, a view no longer its id's, or one of another kind of texture
+                          (a cube for a 2D texture, an array for one that is not) keeps its own. The view must be
+                          one the game keeps while the frame is drawn: one a draw of this frame binds */
+    BbDrawSwap swap[BB_DRAW_SWAPS];
 } BbDrawEdit;
 typedef void (*BbDrawFn)(const BbDraw* draw, BbDrawEdit* edit, void* user);
 /* Version 31: the state descriptions draw_state reads and draw_state_make

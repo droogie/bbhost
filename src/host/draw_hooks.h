@@ -38,6 +38,12 @@ struct Edits {
     // owner: (owner << 16) | variant, GxDrawObjects::variant's form; 0: none.
     std::uint32_t variant = 0;
     const char* variant_by = nullptr;
+    // Other views for some texture slots, each slot from the first plugin that
+    // asks (BbDrawEdit::swap); checked where the records are (gx_trace.cpp).
+    static constexpr int kMaxSwaps = 8;
+    int n_swaps = 0;
+    BbDrawSwap swaps[kMaxSwaps] = {};
+    const char* swap_by[kMaxSwaps] = {};
 };
 
 // The styles a game's draw can take (BB_DRAW_GBUFFER's host pixel shader is
@@ -57,6 +63,12 @@ enum Refused : int {
     kRefusedVariantTaken, // another plugin's variant came first for the draw
     kRefusedVariantRange, // a variant past 65535
     kRefusedVariantDraw,  // a variant for a draw that is not GX's (YEBIS's, Scaleform's, the wrapper's)
+    kRefusedSwapMany,     // a swap past BB_DRAW_SWAPS, or past the draw's room for them
+    kRefusedSwapTaken,    // a slot another plugin swapped first
+    kRefusedSwapDraw,     // a swap for a draw that is not GX's
+    kRefusedSwapEmpty,    // a swap for a slot no view is bound in (or a stage the draw has not)
+    kRefusedSwapGone,     // a view no longer its id's
+    kRefusedSwapType,     // a view of another kind of texture than the slot's
     kRefusedKinds
 };
 
@@ -94,6 +106,7 @@ void count_dropped(Source s);
 void count_restyled(Source s);
 void count_state(Source s);
 void count_variant(Source s);
+void count_swapped(Source s);
 void count_refused(const char* plugin, Refused why);
 
 // The plugin whose on_draw this thread is inside (the crash reports name
