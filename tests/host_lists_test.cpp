@@ -10,12 +10,15 @@
 // buffer's callee taken from its list where the call is met, uncounted; the
 // ranges with no list that hold only NOPs of no token; the constant-engine
 // buffers that do nothing outside constant RAM - with mutants, each of which
-// must be caught. And the lookups: command buffers begun inside a freed one's
-// place (over it, inside it, three generations, the old one written again), a
-// range only the outer one holds, an arena's chunks; a list with no packet for
-// a range that holds one - with mutants too.
+// must be caught. And the lookups and the lists' making: command buffers
+// begun inside a freed one's place (over it, inside it, three generations,
+// the old one written again), a range only the outer one holds, an arena's
+// chunks; two lists made at once, one of them still being made when a range
+// of the other is taken; a list with no packet for a range that holds one -
+// with mutants too.
 #include "host/host_lists.cpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
@@ -311,10 +314,13 @@ std::vector<std::uint32_t> places(u64 va, std::size_t dwords) {
     return out;
 }
 
-// The lookups over chunks that overlap, and a list with no packet for a range that holds one. Fresh memory each call
-// (the lists outlive their chunks).
+void (*g_hook_action)(int, u64) = nullptr;
+
+// The lookups over chunks that overlap, the two races in making a list, and a list with no packet for a range that
+// holds one. Fresh memory each call (the lists outlive their chunks).
 int check_lookups() {
     const int failed_before = g_failed;
+    const u32 first_region = std::min(g_region_count.load(), kRegions);
     constexpr std::size_t kChunk = 64 * 1024;  // dwords: 256 KiB chunks
     // A command buffer begun over a freed one's place, ending past it (two YEBIS buffers placed again after a live
     // change): a range in both is the new one's, as is one past the old one's end; the old one's own part is its.
@@ -371,6 +377,62 @@ int check_lookups() {
         c1.labels({0, 100});
         CHECK((places(base + 16384, 200) == std::vector<std::uint32_t>{0, 100}));
     }
+    // Two lists made at once (2a): the second made while the first is between taking its entries and storing them -
+    // each has its own.
+    {
+        std::uint32_t* mem = carve(2 * 4096 + 1024);
+        static Over* second = nullptr;
+        static u64 first_end = 0;
+        Over a(mem, 4096), b(mem + 4096 + 512, 4096);
+        second = &b;
+        first_end = a.object[1];
+        g_hook_action = [](int stage, u64 end) {
+            if (stage != 1 || end != first_end) return;
+            g_hook_action = nullptr;
+            second->labels({0});
+        };
+        a.labels({0});
+        g_hook_action = nullptr;
+        Region* ra = region_at(a.object[1]);
+        Region* rb = region_at(b.object[1]);
+        CHECK(ra && rb && (ra->entry + ra->cap <= rb->entry || rb->entry + rb->cap <= ra->entry));
+        CHECK((places(a.at(0), 16) == std::vector<std::uint32_t>{0}) && (places(b.at(0), 16) == std::vector<std::uint32_t>{0}));
+    }
+    // A range taken while a list made before its own is still being made (2b): its list is found - the take waits.
+    {
+        std::uint32_t* mem = carve(2 * 4096 + 1024);
+        static std::atomic<int> state{0};
+        static u64 slow_end = 0;
+        Over slow(mem, 4096), quick(mem + 4096 + 512, 4096);
+        slow_end = slow.object[1];
+        state = 0;
+        g_hook_action = [](int stage, u64 end) {
+            if (stage != 2 || end != slow_end) return;
+            state = 1;
+            for (int k = 0; k < 2000 && state.load() < 2; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        };
+        std::thread maker([&] { slow.labels({0}); });
+        while (state.load() < 1) std::this_thread::yield();
+        quick.labels({0});
+        std::thread release([] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            state = 2;
+        });
+        CHECK((places(quick.at(0), 16) == std::vector<std::uint32_t>{0}));
+        release.join();
+        maker.join();
+        g_hook_action = nullptr;
+    }
+    // Every list's entries its own: no two lists made in this pass share a part of the block.
+    {
+        std::vector<std::pair<const u32*, const u32*>> parts;
+        for (u32 i = first_region, n = std::min(g_region_count.load(), kRegions); i < n; ++i)
+            if (g_regions[i].entry) parts.push_back({g_regions[i].entry, g_regions[i].entry + g_regions[i].cap});
+        std::sort(parts.begin(), parts.end());
+        bool apart = true;
+        for (std::size_t k = 1; k < parts.size(); ++k) apart = apart && parts[k - 1].second <= parts[k].first;
+        CHECK(apart);
+    }
     // A list with no packet for a range that holds one the command processor acts on: refused and counted, not run as
     // nothing; a range of packets nothing reads, with its list's no packet, runs as nothing.
     {
@@ -396,6 +458,9 @@ int check_lookups() {
 }  // namespace
 
 int g_host_lists_mutant = 0;
+void (*g_host_lists_make_hook)(int, std::uint64_t) = [](int stage, std::uint64_t end) {
+    if (g_hook_action) g_hook_action(stage, end);
+};
 
 int main() {
     if (!g_pool) {
@@ -814,8 +879,10 @@ int main() {
                                            "anything taken as inert",
                                            "a callee's copy counted as a handoff",
                                            "a range outside the arenas taken from the first list by end (an old buffer's)",
-                                           "a list with no packet for a range that holds one run as nothing"};
-    constexpr int kMutants = 13;
+                                           "a list with no packet for a range that holds one run as nothing",
+                                           "a list's entries taken from the block's count read again (another list's)",
+                                           "the index stopped at a list still being made"};
+    constexpr int kMutants = 15;
     int missed = 0;
     for (int m = 1; m <= kMutants; ++m) {
         g_host_lists_mutant = m;

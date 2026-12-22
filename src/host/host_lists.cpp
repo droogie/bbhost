@@ -13,6 +13,10 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 // tests/host_lists_test.cpp builds this file with mutants: small wrong turns
 // in the command processor's programs it switches on one
@@ -20,8 +24,18 @@
 #ifdef HOST_LISTS_MUTANTS
 extern int g_host_lists_mutant;
 #define MUTANT(n) (g_host_lists_mutant == (n))
+// ...and a hook it can put between a list's steps (make_region: 1 its entries taken, 2 before it is ready), to make
+// another list or wait there as a second thread would.
+extern void (*g_host_lists_make_hook)(int stage, std::uint64_t end);
+#define MAKE_HOOK(stage, end) \
+    do {                      \
+        if (g_host_lists_make_hook) g_host_lists_make_hook((stage), (end)); \
+    } while (0)
 #else
 #define MUTANT(n) false
+#define MAKE_HOOK(stage, end) \
+    do {                      \
+    } while (0)
 #endif
 
 namespace host_lists {
@@ -111,23 +125,26 @@ std::mutex g_arena_mu;
 
 u32 slot_of(u64 key) { return static_cast<u32>(((key >> 3) * 0x9E3779B97F4A7C15ull) >> 50) & (kSlots - 1); }
 
-// Leaf-safe: a new chunk's region, or kNoRegion when there is no room left.
+// Leaf-safe: a new chunk's region, or kNoRegion when there is no room left. Its entries are the block's part its own
+// fetch_add took: another thread's list made meanwhile has its own.
 u32 make_region(u64 end, u64 begin, bool arena) {
     const u32 i = g_region_count.fetch_add(1, std::memory_order_acq_rel);
     if (i >= kRegions) return kNoRegion;
     Region& r = g_regions[i];
     const u64 cap = std::min<u64>(std::max<u64>((end - begin) / 16 + 64, 4096), 1u << 20);
-    const u64 at = g_pool ? g_pool_used.load(std::memory_order_relaxed) : kPoolEntries;
     r.end = end;
     r.arena = arena;
     r.lo.store(begin, std::memory_order_relaxed);
-    if (at + cap > kPoolEntries || g_pool_used.fetch_add(cap, std::memory_order_relaxed) + cap > kPoolEntries) {
+    const u64 at = g_pool ? g_pool_used.fetch_add(cap, std::memory_order_relaxed) : kPoolEntries;
+    MAKE_HOOK(1, end);
+    if (at + cap > kPoolEntries) {
         r.flags.store(kReady | kDead, std::memory_order_release);
         return kNoRegion;
     }
-    r.entry = g_pool + (g_pool_used.load(std::memory_order_relaxed) - cap);
+    r.entry = g_pool + (MUTANT(14) ? g_pool_used.load(std::memory_order_relaxed) - cap : at);
     r.cap = static_cast<u32>(cap);
     new_round(r);
+    MAKE_HOOK(2, end);
     r.flags.store(kReady, std::memory_order_release);
     return i + 1;
 }
@@ -169,12 +186,27 @@ std::map<u64, u32> g_index;
 std::map<u64, u32> g_index_other;
 u32 g_indexed = 0;
 
+void cpu_pause() {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#endif
+}
+
 void sync_index_locked() {
     const u32 n = std::min(g_region_count.load(std::memory_order_acquire), kRegions);
     while (g_indexed < n) {
         Region& r = g_regions[g_indexed];
-        const u32 f = r.flags.load(std::memory_order_acquire);
-        if (!(f & kReady)) break;  // still being made; the next take indexes it
+        // A region another thread is still making (make_region: a few instructions from its count to kReady) is waited
+        // for: a list made after it may be the one a range needs.
+        u32 f = r.flags.load(std::memory_order_acquire);
+        if (!(f & kReady) && MUTANT(15)) break;
+        for (u32 spin = 0; !(f & kReady); ++spin, f = r.flags.load(std::memory_order_acquire)) {
+            if (spin < 4096) {
+                cpu_pause();
+            } else {
+                std::this_thread::yield();
+            }
+        }
         if (!(f & kDead)) {
             g_index[r.end] = g_indexed;
             if (!r.arena) g_index_other[r.end] = g_indexed;
