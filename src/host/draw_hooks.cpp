@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -19,19 +20,39 @@ namespace draw_hooks {
 
 std::atomic<bool> g_on{false};
 
+struct Note {
+    std::string name;
+    std::atomic<bool> logged[kRefusedKinds];  // the first refusal of each kind logged
+    Note() {
+        for (auto& l : logged) l.store(false, std::memory_order_relaxed);
+    }
+};
+const char* note_name(const Note* n) { return n ? n->name.c_str() : nullptr; }
+
 namespace {
 
-// A plugin's hook.
+// The notes by plugin name: never freed.
+std::mutex g_notes_mu;
+std::unordered_map<std::string, Note*>* const g_notes = new std::unordered_map<std::string, Note*>;
+Note* note_of(const std::string& name) {
+    std::lock_guard<std::mutex> lk(g_notes_mu);
+    Note*& n = (*g_notes)[name];
+    if (!n) {
+        n = new Note;
+        n->name = name;
+    }
+    return n;
+}
+
+// A plugin's hook. Read only inside a call's section (call()); freed by a
+// removal once no section that could see it is open.
 struct Entry {
     std::string name;
+    Note* note = nullptr;
     BbDrawFn fn = nullptr;
     void* user = nullptr;
     int owner = 0;
-    std::atomic<bool> thrown{false};          // it threw: never called again
-    std::atomic<bool> logged[kRefusedKinds];  // the first refusal of each kind logged
-    Entry() {
-        for (auto& l : logged) l.store(false, std::memory_order_relaxed);
-    }
+    std::atomic<bool> thrown{false};  // it threw: not called until registered again
 };
 // What the calls read: the hooks of the plugins that are on, in their order.
 struct List {
@@ -115,9 +136,9 @@ void publish_locked(std::vector<std::unique_ptr<Entry>> gone = {}) {
     gone.clear();
 }
 
-void refuse(Entry* e, Refused why) {
+void refuse(const Note* n, Refused why) {
     if (Reader* r = reader()) bump(r->refused[why]);
-    if (!e || e->logged[why].exchange(true, std::memory_order_relaxed)) return;
+    if (!n || const_cast<Note*>(n)->logged[why].exchange(true, std::memory_order_relaxed)) return;
     static const char* const kWhy[kRefusedKinds] = {
         "a style a game draw cannot take (BB_DRAW_GBUFFER, or bits no style has): the draw keeps its own",
         "a state id of another kind, or one no description has: the draw keeps its own",
@@ -133,12 +154,12 @@ void refuse(Entry* e, Refused why) {
         "a texture swap to a view that is gone (no longer its id's): the slot keeps its own",
         "a texture swap to another kind of texture than the slot's (cube, array, 3D): the slot keeps its own",
     };
-    host_log("plugin: %s: on_draw asked for %s (logged once)", e->name.c_str(), kWhy[why]);
+    host_log("plugin: %s: on_draw asked for %s (logged once)", n->name.c_str(), kWhy[why]);
 }
 
-// The program names (program_name): code address -> interned name.
+// The program names (program_name): GX's shader object id -> interned name.
 struct NameSlot {
-    std::atomic<std::uint64_t> code{0};
+    std::atomic<std::uint32_t> id{0};
     std::atomic<const char*> name{nullptr};
 };
 constexpr unsigned kNames = 1u << 13, kNameProbe = 64;
@@ -187,9 +208,14 @@ int add(const char* name, int owner, BbDrawFn fn, void* user) {
         publish_locked(std::move(gone));
         return 0;
     }
-    if (it != g_entries.end()) return 0;  // the same fn and user again
+    if (it != g_entries.end()) {  // the same fn and user again: called again if it had thrown, its refusals logged again
+        if ((*it)->thrown.exchange(false)) host_log("plugin: %s: its draw hook (on_draw) registered again after it threw", name);
+        for (auto& l : (*it)->note->logged) l.store(false, std::memory_order_relaxed);
+        return 0;
+    }
     auto e = std::make_unique<Entry>();
     e->name = name;
+    e->note = note_of(name);
     e->fn = fn;
     e->user = user;
     e->owner = owner;
@@ -254,31 +280,31 @@ bool call(const BbDraw& d, Edits* out) {
             ran = true;
             if (edit.drop) out->drop = true;
             if (edit.style) {
-                if (edit.style & ~kStyles) refuse(e, kRefusedStyle);
+                if (edit.style & ~kStyles) refuse(e->note, kRefusedStyle);
                 out->style |= static_cast<int>(edit.style) & kStyles;
             }
             if (edit.variant) {
                 if (edit.variant > 0xffff || e->owner <= 0 || e->owner > 0xffff) {
-                    refuse(e, kRefusedVariantRange);
+                    refuse(e->note, kRefusedVariantRange);
                 } else if (out->variant) {
-                    refuse(e, kRefusedVariantTaken);
+                    refuse(e->note, kRefusedVariantTaken);
                 } else {
                     out->variant = static_cast<std::uint32_t>(e->owner) << 16 | edit.variant;
-                    out->variant_by = e->name.c_str();
+                    out->variant_by = e->note;
                 }
             }
             const std::uint32_t n_swaps = edit.n_swaps > BB_DRAW_SWAPS ? BB_DRAW_SWAPS : edit.n_swaps;
-            if (edit.n_swaps > BB_DRAW_SWAPS) refuse(e, kRefusedSwapMany);
+            if (edit.n_swaps > BB_DRAW_SWAPS) refuse(e->note, kRefusedSwapMany);
             for (std::uint32_t k = 0; k < n_swaps; ++k) {
                 const BbDrawSwap& w = edit.swap[k];
                 bool taken = false;
                 for (int j = 0; j < out->n_swaps; ++j) taken |= out->swaps[j].stage == w.stage && out->swaps[j].slot == w.slot;
                 if (taken) {
-                    refuse(e, kRefusedSwapTaken);
+                    refuse(e->note, kRefusedSwapTaken);
                 } else if (out->n_swaps == Edits::kMaxSwaps) {
-                    refuse(e, kRefusedSwapMany);
+                    refuse(e->note, kRefusedSwapMany);
                 } else {
-                    out->swap_by[out->n_swaps] = e->name.c_str();
+                    out->swap_by[out->n_swaps] = e->note;
                     out->swaps[out->n_swaps++] = w;
                 }
             }
@@ -287,12 +313,12 @@ bool call(const BbDraw& d, Edits* out) {
             for (int k = 0; k < 3; ++k) {
                 if (!ids[k]) continue;
                 if (gx_state_kind(ids[k]) != k + 1) {
-                    refuse(e, kRefusedStateKind);
+                    refuse(e->note, kRefusedStateKind);
                 } else if (*into[k]) {
-                    refuse(e, kRefusedStateTaken);
+                    refuse(e->note, kRefusedStateTaken);
                 } else {
                     *into[k] = ids[k];
-                    out->state_by = e->name.c_str();
+                    out->state_by = e->note;
                 }
             }
         }
@@ -319,37 +345,25 @@ void count_variant(Source s) {
 void count_swapped(Source s) {
     if (Reader* r = reader()) bump(r->swapped[s]);
 }
-void count_refused(const char* plugin, Refused why) {
-    Entry* e = nullptr;
-    if (plugin) {
-        // The plugin's entry, for its line: read under the list a call holds
-        // (count_refused is called from the draw's own thread, after call()).
-        if (const List* l = g_list.load(std::memory_order_acquire)) {
-            for (Entry* x : l->hooks)
-                if (x->name == plugin) e = x;
-        }
-    }
-    refuse(e, why);
-}
+void count_refused(const Note* plugin, Refused why) { refuse(plugin, why); }
 
 const char* in_call() { return t_in; }
 
 void set_namer(NameFn fn) { g_namer.store(fn, std::memory_order_release); }
 
-const char* program_name(std::uint64_t code, const char* stage) {
-    if (!code || !stage) return nullptr;
-    const std::uint64_t key = code ^ (static_cast<std::uint64_t>(static_cast<unsigned char>(stage[0])) << 56);
-    unsigned i = static_cast<unsigned>((key * 0x9e3779b97f4a7c15ull) >> 51) & (kNames - 1);
+const char* program_name(std::uint32_t id, std::uint64_t code, const char* stage) {
+    if (!id || !code || !stage) return nullptr;
+    unsigned i = static_cast<unsigned>((static_cast<std::uint64_t>(id) * 0x9e3779b97f4a7c15ull) >> 51) & (kNames - 1);
     NameSlot* slot = nullptr;
     for (unsigned n = 0; n < kNameProbe; ++n, i = (i + 1) & (kNames - 1)) {
-        std::uint64_t held = g_names[i].code.load(std::memory_order_acquire);
-        if (held == key) return g_names[i].name.load(std::memory_order_acquire);  // null while another thread names it
+        std::uint32_t held = g_names[i].id.load(std::memory_order_acquire);
+        if (held == id) return g_names[i].name.load(std::memory_order_acquire);  // null while another thread names it
         if (!held) {
-            if (g_names[i].code.compare_exchange_strong(held, key, std::memory_order_acq_rel)) {
+            if (g_names[i].id.compare_exchange_strong(held, id, std::memory_order_acq_rel)) {
                 slot = &g_names[i];
                 break;
             }
-            if (held == key) return g_names[i].name.load(std::memory_order_acquire);
+            if (held == id) return g_names[i].name.load(std::memory_order_acquire);
         }
     }
     if (!slot) {
@@ -423,13 +437,18 @@ std::string report() {
                          static_cast<unsigned long long>(g_unread.load(std::memory_order_relaxed)));
     std::string out = buf;
     std::snprintf(buf, sizeof buf,
-                  "plugin draws: the render queue's GX contexts met %u (a table of %u; chunks without a slot %llu); shader names known by "
-                  "program %llu slots, %llu programs past the table",
+                  "plugin draws: the render queue's GX contexts met %u (a table of %u; chunks without a slot %llu); GX's shader objects "
+                  "met %llu, named %llu, past the table %llu",
                   gx_tags::g_contexts.load(std::memory_order_relaxed), gx_tags::kSlots,
                   static_cast<unsigned long long>(gx_tags::g_full.load(std::memory_order_relaxed)),
                   [] {
                       unsigned long long k = 0;
-                      for (const NameSlot& s : g_names) k += s.code.load(std::memory_order_relaxed) != 0;
+                      for (const NameSlot& s : g_names) k += s.id.load(std::memory_order_relaxed) != 0;
+                      return k;
+                  }(),
+                  [] {
+                      unsigned long long k = 0;
+                      for (const NameSlot& s : g_names) k += s.name.load(std::memory_order_relaxed) != nullptr;
                       return k;
                   }(),
                   static_cast<unsigned long long>(g_names_full.load(std::memory_order_relaxed)));

@@ -15,8 +15,14 @@
 //     over hundreds of removals and re-adds against two calling threads;
 //   - texture swaps merged slot by slot, the first plugin's kept, a fifth
 //     refused;
-//   - the program names interned by code address, the namer asked once a
-//     program, the same pointer from every thread.
+//   - the program names interned by GX's shader object, the namer asked once
+//     an object, the same pointer from every thread; one address and two
+//     objects (another area's shader where the first one's code was), each
+//     its own name;
+//   - a refusal counted for a draw without ids after the call's section is
+//     over, while another thread removes the hook (the plugin named by a note
+//     the removal does not free);
+//   - a hook that threw, registered again, called again.
 #include "host/draw_hooks.h"
 
 #include "decomp/gx/draw_tags.h"
@@ -92,7 +98,9 @@ std::atomic<int> g_inside{0};
 std::atomic<long> g_calls{0};
 std::atomic<bool> g_removed{false};
 std::atomic<long> g_after_removal{0};
-void slow(const BbDraw*, BbDrawEdit*, void*) {
+std::uint32_t g_slow_blend = 0;
+void slow(const BbDraw*, BbDrawEdit* e, void*) {
+    e->blend = g_slow_blend;  // the edit names the plugin (Edits::state_by) past the call
     g_inside.fetch_add(1);
     if (g_removed.load()) g_after_removal.fetch_add(1);
     g_calls.fetch_add(1);
@@ -101,10 +109,11 @@ void slow(const BbDraw*, BbDrawEdit*, void*) {
 }
 
 std::atomic<int> g_named{0};
+int g_shift = 0;  // what lies at an address now: another program's code (its footer names it 1xxxxxxx)
 std::string fake_namer(std::uint64_t code) {
     g_named.fetch_add(1);
     char buf[64];
-    std::snprintf(buf, sizeof buf, "GXTest.ppo@%08llx", static_cast<unsigned long long>(code & 0xffffffffull));
+    std::snprintf(buf, sizeof buf, "GXTest.ppo@%08llx", static_cast<unsigned long long>((code & 0xfffffffull) | (g_shift ? 0x10000000ull : 0)));
     return code == 0xdead00 ? std::string() : std::string(buf);
 }
 
@@ -173,9 +182,10 @@ int main() {
         CHECK(e.drop);
         CHECK(e.style == (BB_DRAW_LINES | BB_DRAW_BLACK));
         CHECK(e.blend == blend1 && e.depth_stencil == 0 && e.raster == raster1);
-        CHECK(e.variant == (1u << 16 | 7u) && e.variant_by && std::strcmp(e.variant_by, "alpha") == 0);
+        CHECK(e.variant == (1u << 16 | 7u) && e.variant_by && std::strcmp(draw_hooks::note_name(e.variant_by), "alpha") == 0);
         CHECK(e.n_swaps == 3 && e.swaps[0].id == 11 && e.swaps[1].id == 12 && e.swaps[2].id == 14 && e.swaps[2].stage == BB_STAGE_VS);
-        CHECK(e.swap_by[2] && std::strcmp(e.swap_by[2], "beta") == 0);
+        CHECK(e.swap_by[2] && std::strcmp(draw_hooks::note_name(e.swap_by[2]), "beta") == 0);
+        CHECK(e.state_by && std::strcmp(draw_hooks::note_name(e.state_by), "beta") == 0);  // the raster id was beta's
     }
     // A variant past 65535 is refused.
     first = Asked{};
@@ -217,6 +227,13 @@ int main() {
         draw_hooks::call(a_draw(), &e);
     }
     CHECK(thrown == 1 && first.calls == 6 && second.calls == 5);
+    // Registered again, the same fn and user: called again.
+    CHECK(draw_hooks::add("gamma", 3, &throwing, &thrown) == 0);
+    {
+        draw_hooks::Edits e;
+        draw_hooks::call(a_draw(), &e);
+    }
+    CHECK(thrown == 2);
     draw_hooks::drop_plugin("gamma");
 
     // on_draw from inside a hook: refused.
@@ -235,10 +252,19 @@ int main() {
     // Removal while two threads call: once the removal returns, the hook is
     // neither running nor called.
     std::atomic<bool> stop{false};
+    g_slow_blend = blend1;
+    std::atomic<long> refused_after{0};
     const auto caller = [&] {
         while (!stop.load()) {
             draw_hooks::Edits e;
             draw_hooks::call(a_draw(), &e);
+            // As the trace does for a draw whose state has no ids, after the
+            // call's section is over: the plugin named by its note, which a
+            // removal meanwhile does not free.
+            if (e.state_by) {
+                draw_hooks::count_refused(e.state_by, draw_hooks::kRefusedNoIds);
+                refused_after.fetch_add(1);
+            }
         }
     };
     std::thread t1(caller), t2(caller);
@@ -263,13 +289,21 @@ int main() {
     t2.join();
     CHECK(g_after_removal.load() == 0);
     CHECK(races > 0);  // the case met a call in flight at least once
+    CHECK(refused_after.load() > 0);
 
     // The program names.
     draw_hooks::set_namer(&fake_namer);
-    const char* n1 = draw_hooks::program_name(0x1234500, "ps");
+    const char* n1 = draw_hooks::program_name(1, 0x1234500, "ps");
     CHECK(n1 && std::strcmp(n1, "GXTest.ppo@01234500.ps") == 0);
-    CHECK(draw_hooks::program_name(0x1234500, "ps") == n1 && g_named.load() == 1);
-    CHECK(draw_hooks::program_name(0xdead00, "vs") == nullptr && draw_hooks::program_name(0, "vs") == nullptr);
+    CHECK(draw_hooks::program_name(1, 0x1234500, "ps") == n1 && g_named.load() == 1);
+    CHECK(draw_hooks::program_name(2, 0xdead00, "vs") == nullptr && draw_hooks::program_name(0, 0x1234500, "vs") == nullptr);
+    // One address, two objects: another area's shader landed where the first
+    // one's code was. Named by the object, each keeps its own name.
+    g_shift = 1;
+    const char* n2 = draw_hooks::program_name(3, 0x1234500, "ps");
+    CHECK(n2 && n2 != n1 && std::strcmp(n2, "GXTest.ppo@11234500.ps") == 0);
+    CHECK(draw_hooks::program_name(1, 0x1234500, "ps") == n1 && draw_hooks::program_name(3, 0x1234500, "ps") == n2);
+    g_shift = 0;
     // Four threads naming the same 512 programs at once: each named once, and
     // every answer for a program the same pointer (one another thread is still
     // naming answers null meanwhile).
@@ -279,7 +313,7 @@ int main() {
     for (int k = 0; k < 4; ++k) {
         namers.emplace_back([&] {
             for (int i = 0; i < 512; ++i) {
-                const char* a = draw_hooks::program_name(0x10000 + 0x100ull * static_cast<std::uint64_t>(i), "vs");
+                const char* a = draw_hooks::program_name(100u + static_cast<std::uint32_t>(i), 0x10000 + 0x100ull * static_cast<std::uint64_t>(i), "vs");
                 if (!a) continue;
                 const char* was = nullptr;
                 if (!seen[i].compare_exchange_strong(was, a) && was != a) differ.fetch_add(1);
@@ -289,11 +323,11 @@ int main() {
     for (std::thread& t : namers) t.join();
     int named = 0;
     for (int i = 0; i < 512; ++i) {
-        if (!seen[i].load()) seen[i].store(draw_hooks::program_name(0x10000 + 0x100ull * static_cast<std::uint64_t>(i), "vs"));
+        if (!seen[i].load()) seen[i].store(draw_hooks::program_name(100u + static_cast<std::uint32_t>(i), 0x10000 + 0x100ull * static_cast<std::uint64_t>(i), "vs"));
         named += seen[i].load() != nullptr;
     }
     CHECK(differ.load() == 0 && named == 512);
-    CHECK(g_named.load() == 2 + 512);  // once a program (and 0xdead00's once)
+    CHECK(g_named.load() == 3 + 512);  // once an object (and 0xdead00's once)
 
     std::printf("draw_hooks_test: %d failures (removal races met: %d)\n", g_failed, races);
     return g_failed ? 1 : 0;

@@ -2444,18 +2444,23 @@ bool offer_gx_draw(const GxRec& r, const GxDrawRecords* rec, draw_hooks::Edits* 
         d.category = static_cast<std::uint8_t>((t->key >> 22) & 0x3f);
         d.sub = static_cast<std::uint8_t>((t->key >> 16) & 0x3f);
     }
-    // The programs, by GX's stage: a tessellated draw's VS runs as the LS and
-    // its DS as the hardware's VS; a geometry shader's program when it is
-    // carried (r.in.gs).
+    // The programs, by GX's stage and its shader object (r.st: VS HS DS GS PS),
+    // each named by the object's id; its code is read where the draw's inputs
+    // have it: a tessellated draw's VS runs as the LS and its DS as the
+    // hardware's VS; a geometry shader only when the draw carries it (r.in.gs:
+    // else it is drawn as VS/PS, and its GS has no name here).
     const GpuDrawInputs& in = r.in;
     const bool tess = r.st[1].shader || r.st[2].shader;
-    d.shader[BB_STAGE_VS] = draw_hooks::program_name(pgm_code(tess ? in.ls_pgm : in.vs_pgm), "vs");
+    const auto named = [&](int stage, const std::uint32_t* pgm, const char* tag) {
+        return r.st[stage].shader ? draw_hooks::program_name(gx_object_id(r.st[stage].shader), pgm_code(pgm), tag) : nullptr;
+    };
+    d.shader[BB_STAGE_VS] = named(0, tess ? in.ls_pgm : in.vs_pgm, "vs");
     if (tess) {
-        d.shader[BB_STAGE_HS] = draw_hooks::program_name(pgm_code(in.hs_pgm), "hs");
-        d.shader[BB_STAGE_DS] = draw_hooks::program_name(pgm_code(in.vs_pgm), "ds");
+        d.shader[BB_STAGE_HS] = named(1, in.hs_pgm, "hs");
+        d.shader[BB_STAGE_DS] = named(2, in.vs_pgm, "ds");
     }
-    if (in.gs) d.shader[BB_STAGE_GS] = draw_hooks::program_name(pgm_code(in.gs_pgm), "gs");
-    if (r.st[4].shader) d.shader[BB_STAGE_PS] = draw_hooks::program_name(pgm_code(in.ps_pgm), "ps");
+    if (in.gs) d.shader[BB_STAGE_GS] = named(3, in.gs_pgm, "gs");
+    d.shader[BB_STAGE_PS] = named(4, in.ps_pgm, "ps");
     // The views its records bind, as snapshot_records took them: record k is
     // stage stage_of[k]'s, whose group of slots is in the pending state.
     if (rec) {

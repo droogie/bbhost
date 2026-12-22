@@ -27,23 +27,29 @@
 
 namespace draw_hooks {
 
+// A plugin as the draw hooks name it in their log lines: one a plugin name,
+// made at its first registration and never freed, so an edit can say whose it
+// was after the hook is gone (its removal frees the hook, not this).
+struct Note;
+const char* note_name(const Note* n);
+
 // What the hooks asked for, merged over the plugins in their order. Each is
 // checked where it is applied (gx_trace.cpp), which counts what it refuses.
 struct Edits {
     bool drop = false;
     int style = 0;  // BB_DRAW_* that apply to a game's draw (kStyles)
     std::uint32_t blend = 0, depth_stencil = 0, raster = 0;  // 0: the draw's own
-    const char* state_by = nullptr;  // the plugin whose state ids were taken (for a refusal's line)
+    const Note* state_by = nullptr;  // the plugin whose state ids were taken (for a refusal's line)
     // A plugin's shader variant (BbDrawEdit::variant) with its plugin's override
     // owner: (owner << 16) | variant, GxDrawObjects::variant's form; 0: none.
     std::uint32_t variant = 0;
-    const char* variant_by = nullptr;
+    const Note* variant_by = nullptr;
     // Other views for some texture slots, each slot from the first plugin that
     // asks (BbDrawEdit::swap); checked where the records are (gx_trace.cpp).
     static constexpr int kMaxSwaps = 8;
     int n_swaps = 0;
     BbDrawSwap swaps[kMaxSwaps] = {};
-    const char* swap_by[kMaxSwaps] = {};
+    const Note* swap_by[kMaxSwaps] = {};
 };
 
 // The styles a game's draw can take (BB_DRAW_GBUFFER's host pixel shader is
@@ -107,7 +113,7 @@ void count_restyled(Source s);
 void count_state(Source s);
 void count_variant(Source s);
 void count_swapped(Source s);
-void count_refused(const char* plugin, Refused why);
+void count_refused(const Note* plugin, Refused why);
 
 // The plugin whose on_draw this thread is inside (the crash reports name
 // it), or null. Safe in a signal handler on the same thread.
@@ -120,10 +126,13 @@ using NameFn = std::string (*)(std::uint64_t code);
 void set_namer(NameFn fn);
 // The interned name a draw's shader goes by in BbDraw::shader - "<the
 // shader's stable name>.<stage>", as the HLSL dump and shader_override name
-// it - for the program whose code starts at `code`, the stage tag "vs", "hs",
-// "ds", "gs" or "ps"; null when its name is not known. Lock-free once a
-// program has been named; the first draw of each program reads its footer.
-const char* program_name(std::uint64_t code, const char* stage);
+// it - for GX's shader object `id` (engine/gx_resources.h gx_object_id: an
+// object's, never another's), whose code starts at `code`, the stage tag
+// "vs", "hs", "ds", "gs" or "ps"; null for id 0 or a name not known. By the
+// object, not the address: code stays at an address only while its object
+// lives, and another area's shader can land there after. Lock-free once an
+// object has been named; its first draw reads the code's footer.
+const char* program_name(std::uint32_t id, std::uint64_t code, const char* stage);
 
 // Exit report lines (empty when no hook was ever registered).
 std::string report();
