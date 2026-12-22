@@ -281,23 +281,33 @@ held, its minimum-time countdown kept from running out, so the world's
 first frames do not build what the load could have. Only a load that
 queued work waits (a warm load does not), 10 s at most
 (`BBHOST_LOAD_HOLD_S`); `BBHOST_LOAD_HOLD=0` turns it off.
-On a discrete GPU the first load of a cold start also counts the start's
-queue as its own work (`BBHOST_LOAD_HOLD_BOOT=0` turns that off, `=1` turns
-it on elsewhere; integrated GPUs keep it off: on a Steam Deck at 15 W its
-10 s more of loading screen took only about 0.3 s of hitches off the first
-two areas) - a cold start: the translation cache empty, or
-the pixel shader libraries building at over twice this device's own warm
-pace (`precompile-start.txt` beside the pipeline cache): on an RTX 4070 a
-10 s wait took the first frames' hitches from 2.2 s to 0.9 s and the
-Forbidden Woods' from 0.9 s to 0.8 s (cold starts, three rounds each, the
-first place the same length in every run; a longer cap added under 0.1 s,
-as the start's queue drains by 11.5 s), and
-warm starts load as before (4.82 s against 4.86 s). A load into another
+On a discrete GPU the first load of a cold start also waits for the
+pipelines the start builds ahead, those earlier runs and the shipped list
+recorded (`BBHOST_LOAD_HOLD_BOOT=0` turns that off, `=1` turns it on
+elsewhere; integrated GPUs keep it off: on a Steam Deck at 15 W its 10 s more
+of loading screen took only about 0.3 s of hitches off the first two areas).
+They are what the world's first frames draw and what the workers build
+first, so most often they are done as the first load ends, and nothing
+waits. A cold start: the translation cache empty, the recorded pipelines
+building at over 20 ms each on average (the driver compiles them; from its
+cache they take 2 to 5), or the pixel shader libraries building at over twice
+this device's own warm pace (`precompile-start.txt` beside the pipeline
+cache). On an RTX 4070 a first start without any cache showed the world
+after 15.5 s so, against 25.1 s waiting for every shader GX creates as well
+(`=all`), with as little lost to stalls in it (367 and 338 ms, the longest 70
+and 54; one run each).
+With fewer than 256 recorded pipelines - a first start without the list - the
+created shaders stand for them: there a 10 s wait took the first frames'
+hitches from 2.2 s to 0.9 s and the Forbidden Woods' from 0.9 s to 0.8 s
+(cold starts, three rounds each, the first place the same length in every
+run; a longer cap added under 0.1 s, as the start's queue drains by 11.5 s).
+Warm starts load as before (4.82 s against 4.86 s). A load into another
 player's world never waits, nor one while the online state is in doubt (a
 join on its way, a room being left or hosted with others in it): a host's
 game sends a visitor back if it is long on the way. The
 precompile workers run below normal priority (`BBHOST_PRECOMPILE_NICE=0`:
-normal), and on a discrete GPU fewer of them run for 10 s after a wait
+normal), and on a discrete GPU fewer of them run for 10 s after a wait, or
+from the world's first frame of a cold start that did not wait
 (`BBHOST_LOAD_HOLD_QUIET_S`), which took the first frames' hitches down by
 a further 36% (below normal priority or not, the same). On a discrete GPU
 the start also builds the pixel shaders' clip twins
@@ -2114,7 +2124,7 @@ another thread before the capture read it.
 | `BBHOST_PIPELINE_BLOB=<name>[,...]` | builds each named pipeline's optimized relink, or a named compute shader's optimized build, once more into an empty pipeline cache and writes that cache's data - the driver's own code of it - to `build/pipeline-blob/` |
 | `tools/area_check.py` | twelve places in the game measured the same way every time - frame times, GPU time, draws by how their pixel shader ran, compiles, frames and lift checks - and two builds compared against their own noise ([area-check.md](area-check.md)) |
 | `BBHOST_VK_VALIDATE=1` | runs with the Vulkan validation layer |
-| `BBHOST_LOAD_HOLD=0`, `BBHOST_LOAD_HOLD_S`, `BBHOST_LOAD_HOLD_BOOT`, `BBHOST_LOAD_HOLD_QUIET_S`, `BBHOST_LOAD_HOLD_TEST_S` | the loading screens' wait for their shaders: off; its cap (10 s); a cold start's queue counted as its first load's (on on discrete GPUs, off on integrated ones, where the Steam Deck showed no gain; `0`/`1`); fewer precompile workers that long after a wait (10 s on discrete GPUs); every load held that many seconds, whatever its shaders - see **Loading screens wait for their shaders** above |
+| `BBHOST_LOAD_HOLD=0`, `BBHOST_LOAD_HOLD_S`, `BBHOST_LOAD_HOLD_BOOT`, `BBHOST_LOAD_HOLD_QUIET_S`, `BBHOST_LOAD_HOLD_TEST_S` | the loading screens' wait for their shaders: off; its cap (10 s); a cold start's recorded pipelines counted as its first load's (on on discrete GPUs, off on integrated ones, where the Steam Deck showed no gain; `0`/`1`; `all`: every shader GX creates too); fewer precompile workers that long after a wait (10 s on discrete GPUs); every load held that many seconds, whatever its shaders - see **Loading screens wait for their shaders** above |
 | `BBHOST_PRECOMPILE_WORLD=<n>` | n precompile workers in the world (the start and the loading screens keep theirs); with 0 what is queued waits for the next loading screen, and a draw that needs a shader still queued translates it itself |
 | `BBHOST_TRANSLATION_CACHE_MIB=<n>` | what each translation cache file may hold, 64 to 16384 (1024 by default); past it the entries a run did not use go first |
 | `BBHOST_PREDICT_PS_CLIP` | the pixel shaders' clip twins built at the start (on on discrete GPUs, off on integrated ones, where the Steam Deck showed no gain; `0`/`1`) |
