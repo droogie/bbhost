@@ -84,7 +84,7 @@ namespace gpu {
 
 const char* stream::op_name(stream::Op op) {
     static const char* const names[] = {"begin",          "end+submit",   "foreign submit", "draw",       "barrier",       "transfer barrier",
-                                        "copy order",     "pass barrier", "end rendering",  "begin rendering", "fill",     "copy",
+                                        "copy order",     "end rendering",  "begin rendering", "fill",     "copy",
                                         "copy to image",  "copy to buffer", "clear",        "reset queries", "begin query", "end query",
                                         "copy queries",   "timestamp",    "bind pipeline",  "bind sets",     "push constants", "update sets",
                                         "dispatch",       "clear depth",  "copy image",     "dispatch indirect", "marker",
@@ -266,8 +266,7 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
     std::uint32_t marker_value = 0;
     // Pass changes, replayed after the descriptor writes and before the binds.
     bool end_pass = false, begin_pass = false;
-    bool end_pass_barrier = true;  // the end's barrier with it (lazy pass barriers leave it out)
-    bool pass_barrier = false;     // a pass end's barrier owed from earlier, after end_pass
+    bool end_pass_barrier = true;  // the end's barrier with it
     // A transfer batch, between the pass end and the pass begin: the barrier
     // into the transfer stage, buffer copies, the barrier out of it.
     bool xfer_begin = false, xfer_end = false;
@@ -305,7 +304,6 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
         stage_set_bound = false;
         end_pass = begin_pass = false;
         end_pass_barrier = true;
-        pass_barrier = false;
         xfer_begin = xfer_end = false;
         ncopies = 0;
         copy_orders = 0;
@@ -609,7 +607,6 @@ bool word_on(Op kind) {
     if (every_op) return true;
     switch (kind) {
     case Op::kBarrier:
-    case Op::kPassBarrier:
     case Op::kTransferBarrier:
     case Op::kCopyOrderBarrier:
     case Op::kEndRendering:
@@ -698,10 +695,6 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
     if (p.end_pass) {
         op_marker(cmd, Op::kEndRendering, p.end_pass_barrier);
         record_end_rendering(cmd, p.end_pass_barrier);
-    }
-    if (p.pass_barrier) {
-        op_marker(cmd, Op::kPassBarrier);
-        record_pass_barrier(cmd);
     }
     if (p.xfer_begin) {
         op_marker(cmd, Op::kTransferBarrier, 1);
@@ -943,10 +936,6 @@ void replay_block(const Block& b) {
         case Op::kCopyOrderBarrier:
             op_marker(cmd, Op::kCopyOrderBarrier);
             record_copy_order_barrier(cmd);
-            break;
-        case Op::kPassBarrier:
-            op_marker(cmd, Op::kPassBarrier);
-            record_pass_barrier(cmd);
             break;
         case Op::kEndRendering: {
             const bool barrier = reinterpret_cast<const stream::Flag*>(p)->value != 0;
@@ -1505,7 +1494,7 @@ void recorder_splice_list_packet(std::uint64_t index, std::uint64_t id, const st
 bool recorder_list_packet_plain(std::uint64_t index) {
     list_packets_make();
     const DrawPacket& p = g_list_packets[index % kListPackets];
-    return p.draw && p.taken_writes.empty() && p.writes.empty() && !p.end_pass && !p.begin_pass && !p.pass_barrier && !p.xfer_begin &&
+    return p.draw && p.taken_writes.empty() && p.writes.empty() && !p.end_pass && !p.begin_pass && !p.xfer_begin &&
            !p.xfer_end && !p.ncopies && !p.nregions && !p.marker && p.dynamic_count <= 2;
 }
 
@@ -1641,7 +1630,6 @@ std::string recorder_note_waits_for(const gpu_markers::Note& n) {
     switch (static_cast<Op>(n.kind)) {
     case Op::kTransferBarrier: return n.a ? "everything before it has finished" : "the copies and fills before it have finished";
     case Op::kCopyOrderBarrier: return "the copies and fills before it have finished";  // transfer to transfer
-    case Op::kPassBarrier: return "the draws before it have finished";                    // all graphics stages
     case Op::kEndRendering: return n.a ? "the draws before it have finished" : "";        // its pass barrier
     case Op::kBarrier: {
         if (n.a & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) return "everything before it has finished";
@@ -1703,7 +1691,6 @@ OpWindow recorder_op_window(std::uint32_t started, std::uint32_t reached, std::s
         switch (static_cast<Op>(n.kind)) {
         case Op::kForeignSubmit: return gpu_markers::kOtherThread;
         case Op::kTransferBarrier: return n.a ? gpu_markers::kHolds : gpu_markers::kPlain;  // into the transfer stage: from all commands
-        case Op::kPassBarrier: return kind == 1 ? gpu_markers::kHolds : gpu_markers::kPlain;  // from all graphics stages
         case Op::kEndRendering: return n.a && kind == 1 ? gpu_markers::kHolds : gpu_markers::kPlain;  // with its pass barrier
         case Op::kBarrier: return (n.a & (kind == 2 ? kDispatchEnds : kDrawEnds)) ? gpu_markers::kHolds : gpu_markers::kPlain;
         default: return gpu_markers::kPlain;
@@ -1981,7 +1968,7 @@ std::string recorder_report() {
     std::uint64_t all = 0;
     for (std::size_t k = 0; k < static_cast<std::size_t>(Op::kCount); ++k) all += c.ops[k] - l.ops[k];
     const std::uint64_t fills = op(Op::kFill);
-    const std::uint64_t barriers = op(Op::kBarrier) + op(Op::kTransferBarrier) + op(Op::kCopyOrderBarrier) + op(Op::kPassBarrier);
+    const std::uint64_t barriers = op(Op::kBarrier) + op(Op::kTransferBarrier) + op(Op::kCopyOrderBarrier);
     const std::uint64_t copies = op(Op::kCopyBuffer) + op(Op::kCopyBufferToImage) + op(Op::kCopyImageToBuffer);
     const std::uint64_t passes = op(Op::kEndRendering) + op(Op::kBeginRendering);
     const std::uint64_t queries = op(Op::kResetQueries) + op(Op::kBeginQuery) + op(Op::kEndQuery) + op(Op::kCopyQueryResults) + op(Op::kTimestamp);
@@ -2132,11 +2119,6 @@ void Rec::transfer_barrier(bool begin) {
 void Rec::copy_order_barrier() {
     if (!stream_on()) return record_copy_order_barrier(in_place(REC_SITE));
     flag_op(Op::kCopyOrderBarrier, 0, REC_SITE);
-}
-
-void Rec::pass_barrier() {
-    if (!stream_on()) return record_pass_barrier(in_place(REC_SITE));
-    flag_op(Op::kPassBarrier, 0, REC_SITE);
 }
 
 void Rec::end_rendering(bool barrier) {
@@ -2446,7 +2428,6 @@ std::string host_gpu_recorder_report() {
     if (const std::string cv = gpu::copy_versions_report(); !cv.empty()) r += "; " + cv;
     if (const std::string hc = gpu::home_copies_report(); !hc.empty()) host_log("  %s", hc.c_str());
     if (const std::string rs = gpu::staged_rings_report(); !rs.empty()) host_log("  %s", rs.c_str());
-    if (const std::string pb = gpu::render_barriers_report(); !pb.empty()) r += "; " + pb;
     // A line of its own: the recorder's runs past the log's 1 KiB a line.
     if (const std::string sm = gpu::submit_merge_report(); !sm.empty()) host_log("  %s", sm.c_str());
     return r;
@@ -2520,7 +2501,7 @@ bool recorder_packet_replayed(std::uint64_t number) {
 bool DrawCmds::holds_commands() const {
     if (!packet_) return false;
     const DrawPacket& p = *static_cast<const DrawPacket*>(packet_);
-    return !before_binds(p) || p.end_pass || p.pass_barrier || p.begin_pass || p.xfer_begin || p.xfer_end || p.ncopies || p.nregions;
+    return !before_binds(p) || p.end_pass || p.begin_pass || p.xfer_begin || p.xfer_end || p.ncopies || p.nregions;
 }
 
 DrawCmds::~DrawCmds() { publish(); }
@@ -2836,14 +2817,6 @@ bool DrawCmds::end_rendering(bool barrier) {
     if (!before_binds(p) || p.begin_pass || p.end_pass || p.nregions) return false;
     p.end_pass = true;
     p.end_pass_barrier = barrier;
-    return true;
-}
-
-bool DrawCmds::pass_barrier() {
-    if (!packet_) return false;
-    DrawPacket& p = *static_cast<DrawPacket*>(packet_);
-    if (!before_binds(p) || p.begin_pass || p.pass_barrier || p.xfer_begin || p.xfer_end || p.ncopies || p.nregions) return false;
-    p.pass_barrier = true;
     return true;
 }
 

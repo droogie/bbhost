@@ -5430,8 +5430,8 @@ bool init_locked() {
     }() && props.limits.timestampComputeAndGraphics;
     g.profile_gaps = g.profile && std::getenv("BBHOST_GPU_PROFILE")[0] == '2';
     // =3: a timestamp pair around each render pass, named by its first draw's
-    // pipeline. A barrier ends every pass (BBHOST_PASS_BARRIERS=full, the
-    // default), so a pass's pair is its own GPU time; draws' pairs overlap.
+    // pipeline. A barrier ends every pass, so a pass's pair is its own GPU
+    // time; draws' pairs overlap.
     g.profile_passes = g.profile && std::getenv("BBHOST_GPU_PROFILE")[0] == '3';
     // =3, or =1 with BBHOST_GPU_PROFILE_STATS=1: pipeline statistics beside
     // the pairs (gpu_internal.h profile_stats).

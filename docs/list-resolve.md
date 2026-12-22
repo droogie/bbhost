@@ -602,7 +602,7 @@ page-table walk's windows, lavapipe's command-buffer split or its depth-only
 mark (`render.cpp` `lvp_blend_split`: the split submits, which a part on a run
 worker once did beside the command processor's own part). At the join the command processor merges the
 sinks and the parts' notes (their pipelines' counts, the vertex-shader
-census, the lazy barriers' sampled images), appends the parts' packets in
+census), appends the parts' packets in
 their order up to the run's first stop, and commits every draw from there in
 order itself, into the packets reserved for them: a stop's own work - a
 store above all - can change what the draws after it are answered.

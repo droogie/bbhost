@@ -644,7 +644,7 @@ struct Pass {
     bool active = false;
     std::uint64_t key = 0;
     VkExtent2D extent{};
-    std::uint64_t targets[9] = {};  // its attachments' bases (lazy pass barriers)
+    std::uint64_t targets[9] = {};  // its attachments' bases (a copy of one of them ends the pass)
     int ntargets = 0;
     bool profiled = false;  // BBHOST_GPU_PROFILE=3: a timestamp pair is open around it
     // Its attachments a draw of it has written so far: bit t colour slot t, bit
@@ -698,34 +698,6 @@ bool run_commit_with_arena() {
 }
 thread_local std::uint32_t t_census_cbs[2];
 const std::string* g_pass_profile_name = nullptr;  // the profile name of the draw beginning the next pass (BBHOST_GPU_PROFILE=3)
-
-// ---- Lazy pass barriers (BBHOST_PASS_BARRIERS=lazy; off by default) ----
-// Every pass end put a full barrier behind it, attachment writes made visible
-// to everything after: ~45 a frame, ~2.5% of the Steam Deck's GPU frame and up
-// to 7% of the RTX 4070's (priced by leaving them all out). Ended between two
-// draws, a pass now owes its barrier and pays it when something needs it: a
-// draw that samples a target written since the last barrier, or a pass whose
-// targets were written or sampled since then. Everything other than a draw
-// ends passes through render_end_pass_locked, which pays it first, as before.
-// RTX 4070: 5% less GPU at the seed's spawn; the Deck: no change. The
-// validation layer's synchronization checks find the same hazards either way
-// (3000 flips, the world included; none from passes), 59% of the barriers left out.
-// Off by default: with the targets compressed (BBHOST_RT_DCC) the Deck's world
-// went white in blocks within a minute, and with either alone it did not - a
-// read of a target this tracking does not see (a T# whose base is inside the
-// target rather than at it, or an image bound another way), which the
-// validation layer cannot see through the bindless set either.
-struct PassHazards {
-    bool owed = false;
-    std::unordered_set<std::uint64_t> written;  // attachment bases written since the last barrier
-    std::unordered_set<std::uint64_t> sampled;  // texture bases sampled since the last barrier
-};
-PassHazards g_hazards;
-const bool g_lazy_barriers = [] {
-    const char* e = std::getenv("BBHOST_PASS_BARRIERS");
-    return e && std::strcmp(e, "lazy") == 0;
-}();
-std::atomic<std::uint64_t> g_barriers_paid{0}, g_barriers_skipped{0}, g_barriers_mid_pass{0};
 
 std::atomic<std::uint64_t> g_rt_created{0}, g_untraced_draws{0}, g_clears{0}, g_rt_copies{0};
 // ---- Copies out of a render target that stay in memory ----
@@ -14477,51 +14449,11 @@ void note_raster_census(const DrawState& s, const GfxPipeline& pl) {
     }
 }
 
-// The barrier a pass ended between draws still owes, paid now (no pass open).
-void pay_pass_barrier_locked() {
-    if (g_hazards.owed) {
-        if (DrawCmds* c = DrawCmds::open(); !c || !c->pass_barrier()) rec().pass_barrier();
-        g_barriers_paid.fetch_add(1, std::memory_order_relaxed);
-    }
-    g_hazards.owed = false;
-    if (!g_hazards.written.empty()) g_hazards.written.clear();  // clear() of an empty set still walks its buckets
-    if (!g_hazards.sampled.empty()) g_hazards.sampled.clear();
-}
-
-// A pass ended for the next draw's pass: its barrier owed (lazy pass barriers).
-void end_pass_for_draw_locked() {
-    if (!g_pass.active) return;
-    if (!g_lazy_barriers) {
-        render_end_pass_locked();
-        return;
-    }
-    g_pass.active = false;
-    if (DrawCmds* c = DrawCmds::open(); !c || !c->end_rendering(false)) rec().end_rendering(false);
-    for (int t = 0; t < g_pass.ntargets; ++t) g_hazards.written.insert(g_pass.targets[t]);
-    g_hazards.owed = true;
-    copy_versions_pass_end_locked();
-}
-
-// `hazard`: the draw samples a target written since the last barrier (lazy
-// pass barriers), so the barrier is paid before it, inside a pass or not.
-void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
-    if (g_pass.active && g_pass.key == key && !hazard) return;
+void begin_pass(const DrawState& s, std::uint64_t key) {
+    if (g_pass.active && g_pass.key == key) return;
     transfer_flush_locked();
-    if (hazard && g_pass.active && g_pass.key == key) g_barriers_mid_pass.fetch_add(1, std::memory_order_relaxed);
-    end_pass_for_draw_locked();
+    render_end_pass_locked();
     home_copies_flush_locked(true);  // stage 4b.3a(i): the copy-backs into twin homes since the last pass, before this one (4b.3c's homes': their policy)
-    if (g_hazards.owed) {
-        bool need = hazard;
-        for (int t = 0; t < 8 && !need; ++t) {
-            if (s.color[t]) need = g_hazards.written.count(s.color[t]->base) || g_hazards.sampled.count(s.color[t]->base);
-        }
-        if (s.depth && !need) need = g_hazards.written.count(s.depth->base) || g_hazards.sampled.count(s.depth->base);
-        if (need) {
-            pay_pass_barrier_locked();
-        } else {
-            g_barriers_skipped.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
     std::vector<VkRenderingAttachmentInfo> colors;
     VkExtent2D extent{0, 0};
     // Attachment N is CB slot N (fixed_state): a gap below the last bound slot
@@ -15469,12 +15401,7 @@ void render_end_pass_locked() {
             profile_end_locked();
             g_pass.profiled = false;
         }
-        g_hazards.owed = false;  // this barrier covers every pass before it too
-        if (!g_hazards.written.empty()) g_hazards.written.clear();
-        if (!g_hazards.sampled.empty()) g_hazards.sampled.clear();
         copy_versions_pass_end_locked();  // the copy-backs this pass's draws read from their copies, into place
-    } else if (g_hazards.owed) {
-        pay_pass_barrier_locked();
     }
 }
 
@@ -17589,14 +17516,13 @@ enum ElideRefusal : int {
     kErViews,        // the two take different view formats (mutable, listed)
     kErUndrawn,      // the source not drawn yet
     kErDisplay,      // into a display buffer (the presenter reads it as it is)
-    kErBarriers,     // the lazy pass barriers track sampled images by base
     kErNoIds,        // no stage 2: the id memo keeps no T# bases
     kErSame,         // the same image
     kErMade,         // its last copies of this source into this destination made after all (Ledger::worth_deferring)
     kErRefusals
 };
 const char* const kErNames[kErRefusals] = {"depth", "layered", "shape", "view formats", "undrawn source", "display buffer",
-                                           "lazy barriers", "no stage 2", "same image", "made the last times"};
+                                           "no stage 2", "same image", "made the last times"};
 // BBHOST_COPY_ELIDE_HISTORY=0: a copy is left unmade whenever it may be, however its last ones ended (phase 1c off).
 const bool g_elide_history = [] {
     const char* e = std::getenv("BBHOST_COPY_ELIDE_HISTORY");
@@ -18093,7 +18019,6 @@ int copy_elide_refusal(const RtImage& src, const RtImage& dst, std::uint32_t wid
     if (!src.initialised || !src.image) return kErUndrawn;
     if (src.image == dst.image) return kErSame;
     if (hle_video_is_display_buffer(dst.base)) return kErDisplay;
-    if (g_lazy_barriers) return kErBarriers;
     if (!textures_images_mode()) return kErNoIds;
     return -1;
 }
@@ -18805,15 +18730,6 @@ void render_pipeline_time_us(std::uint64_t out[5]) {
 
 bool render_pass_open_locked() { return g_pass.active; }
 
-std::string render_barriers_report() {
-    if (!g_lazy_barriers) return "";
-    char b[200];
-    std::snprintf(b, sizeof(b), "pass barriers (lazy): %llu paid, %llu left out, %llu of the paid in the middle of a pass",
-                  static_cast<unsigned long long>(g_barriers_paid.load()), static_cast<unsigned long long>(g_barriers_skipped.load()),
-                  static_cast<unsigned long long>(g_barriers_mid_pass.load()));
-    return b;
-}
-
 bool render_target_newer_overlapping_locked(std::uint64_t va, std::size_t bytes, std::uint64_t after_flip, const RtImage* self) {
     const auto scan = [&](const std::map<std::uint64_t, RtImage>& m) {
         auto it = m.lower_bound(va + bytes);
@@ -19215,10 +19131,6 @@ thread_local RecordedState t_part_recorded;
 // draws in order: what its state says is bound is the run's first draw's, not
 // what the last packet appended bound - the next draw records it all again.
 void run_forget_recorded_locked() { g_recorded = RecordedState{}; }
-// The images a run part's draws sample (the lazy barriers' g_hazards.sampled),
-// by part, added at the join.
-std::vector<std::uint64_t> g_run_sampled[kRunMostParts];
-void run_note_sampled(const RunDraw& r, std::uint64_t base) { g_run_sampled[r.part_index].push_back(base); }
 
 namespace {
 
@@ -31344,32 +31256,15 @@ static bool draw_impl(const GpuDraw& d) {
         if (run_part_stop(kRunStopOrder)) return false;
         copy_versions_put_in_place_locked(kCvStraddle);
     }
-    // Stage 4b.1b's list mode: what it samples, noted for its splice in every
-    // mode - an image that owes a clear by then is cleared before the draw,
-    // which is drawn in order for it (samples_owed_clear_locked) - with the
-    // lazy barriers' hazards, asked at that place too.
+    // Stage 4b.1b's list mode: what it samples, noted for its splice - an image
+    // that owes a clear by then is cleared before the draw, which is drawn in
+    // order for it (samples_owed_clear_locked).
     if (run && run->list) {
         for (int st = 0; st < 2; ++st) {
             for (const StageImages::Image& im : stage_images[st].images) {
                 if (im.resolved) run->list->note_sampled(image_base(im));
             }
         }
-    }
-    // Lazy pass barriers: what this draw samples against the targets written
-    // since the last barrier, and noted for the passes after it.
-    bool sample_hazard = false;
-    if (g_lazy_barriers && !(run && run->list)) {
-        for (int st = 0; st < 2; ++st) {
-            for (const StageImages::Image& im : stage_images[st].images) {
-                if (!im.resolved) continue;
-                const std::uint64_t base = image_base(im);
-                if (g_hazards.owed && g_hazards.written.count(base)) sample_hazard = true;
-                // A run part's draw notes it for its join (BBHOST_RUN_COMMIT).
-                if (part) run_note_sampled(*run, base);
-                else g_hazards.sampled.insert(base);
-            }
-        }
-        if (sample_hazard && run_part_stop(kRunStopOrder)) return false;
     }
     if (run && run->list) {
         // Stage 4b.1b's list mode: the owed clears at its splice's place
@@ -31959,14 +31854,14 @@ static bool draw_impl(const GpuDraw& d) {
         }
     } else if (part) {
         // The run's pass is open - its first draw began it - and a draw into
-        // its targets with no hazard begins none (BBHOST_RUN_COMMIT).
+        // its targets begins none (BBHOST_RUN_COMMIT).
         if (!g_pass.active || g_pass.key != pass_key(s) || feedback_census_on() || copy_census::on()) {
             run_part_stop(kRunStopOrder);
             return false;
         }
     } else {
         g_pass_profile_name = &bind_pl->profile_name;
-        begin_pass(s, pass_key(s), sample_hazard);
+        begin_pass(s, pass_key(s));
         if (feedback_census_on()) note_feedback_loops(s, stage_images, 2, bind_pl->name);
         if (copy_census::on()) census_draw_locked(s, stage_images, pl.name, *bind_pl, d, use_vertex_input ? &vertex_input : nullptr);
     }
@@ -33540,8 +33435,6 @@ void run_part_fn(void* job, int part) {
 void run_compare_join_locked(RunJob& j, std::uint32_t& failed) {
     for (int k = 0; k < j.parts; ++k) {
         g_run_sinks[k].merge();
-        for (const std::uint64_t base : g_run_sampled[k]) g_hazards.sampled.insert(base);
-        g_run_sampled[k].clear();
     }
     // Compared: the draws the join keeps when on - each part's up to its
     // stop, until a stop that is not local (kRunLocalStops) or a draw whose
@@ -33803,8 +33696,6 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
     std::uint32_t redo_from = n, kept_parts = 0;
     for (int k = 0; k < j.parts; ++k) {
         g_run_sinks[k].merge();
-        for (const std::uint64_t base : g_run_sampled[k]) g_hazards.sampled.insert(base);  // (a dropped draw's too: a barrier more at most)
-        g_run_sampled[k].clear();
     }
     const auto keep = [&](std::uint32_t lo, std::uint32_t hi) {
         // The packets in their order, and what the draws share with others:
@@ -33864,8 +33755,6 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
             const std::uint32_t from = i + 1;
             i = run_part_resume(j, k, from);
             keep(from, i);
-            for (const std::uint64_t base : g_run_sampled[k]) g_hazards.sampled.insert(base);
-            g_run_sampled[k].clear();
         }
     }
     g_run_draws_parts.fetch_add(kept_parts, std::memory_order_relaxed);
@@ -33939,7 +33828,6 @@ enum SpliceWhy : int {
     kSwOtherTargets,  // its run's targets are not the objects it was committed with
     kSwPass,          // the pass open is not the one it was committed for
     kSwOld,           // committed too long ago
-    kSwHazard,        // it samples an image written since the last barrier
     kSwClear,         // it samples an image that owes a clear
     kSwView,          // a view it binds changed or would refresh here
     kSwSet,           // a cached set it binds is no longer the cache's
@@ -33947,7 +33835,7 @@ enum SpliceWhy : int {
     kSwArena,         // its constant-buffer copies' segment was taken again
     kSwOcclusion,     // a predicate or a query would take it here
     kSwOther,         // windows given, a run commit or a diagnostic at the walk
-    kSwCompare,       // splice-compare: drawn in order by design
+    kSwCompare,       // segments-compare: drawn in order by design
     kSwSegment,       // stage 4b.2: a segment's builder holds it (its segment not spliced here)
     kSwRested,        // stored while the pool rested at a frame cap (gxvk_lists::resting): never fed
     kSwFrame,         // recorded for another frame's place: the upscaler's offset, a pass due before it (frame_place_ok_locked)
@@ -33955,10 +33843,10 @@ enum SpliceWhy : int {
 };
 const char* const kSpliceWhyName[kSpliceWhys] = {"not committed", "not committed yet", "a run's first draw", "a split since its run's first",
                                                  "its run's targets remade or owed work", "other target objects",
-                                                 "another pass",  "too old",           "a hazard",           "an owed clear",
-                                                 "a view",        "a set",             "a home",             "its copies' segment",
-                                                 "occlusion",     "other",             "compare",           "held by a segment",
-                                                 "the pool resting", "another frame's offset"};
+                                                 "another pass",  "too old",           "an owed clear",      "a view",
+                                                 "a set",         "a home",            "its copies' segment", "occlusion",
+                                                 "other",         "compare",           "held by a segment",  "the pool resting",
+                                                 "another frame's offset"};
 
 struct Segment;
 struct ListCommit {
@@ -34689,13 +34577,8 @@ bool host_gpu_splice(std::uint64_t id) {
         return fall(kSwRunGens);
     if (m.out.reached != c.reached || std::memcmp(m.out.looked, c.looked, sizeof(c.looked)) != 0) return fall(kSwOtherTargets);
     if (!g_pass.active || g_pass.key != c.notes.pass_key) return fall(kSwPass);
-    // What it samples: no hazard (written since the last barrier), no owed clear.
+    // What it samples: no owed clear.
     const ListNotes& n = c.notes;
-    if (g_lazy_barriers && g_hazards.owed) {
-        for (std::uint32_t k = 0; k < n.nsampled; ++k) {
-            if (g_hazards.written.count(n.sampled[k])) return fall(kSwHazard);
-        }
-    }
     if (samples_owed_clear_locked(n.sampled, n.nsampled, n.all_clears)) return fall(kSwClear);
     if (n.view_target && !g_managed_views.empty()) {
         for (std::uint32_t k = 0; k < n.nviews; ++k) {
@@ -34764,10 +34647,6 @@ bool host_gpu_splice(std::uint64_t id) {
         staged_note_arena(g_list_arena.base, ListCbArena::kSegment, n.seg[k], n.seg_lap[k], n.seg_end[k]);
     }
     staged_note_arena_read(n.arena_bytes);
-    // What a run's join adds where the draws share it.
-    if (g_lazy_barriers) {
-        for (std::uint32_t k = 0; k < n.nsampled; ++k) g_hazards.sampled.insert(n.sampled[k]);
-    }
     if (GfxPipeline* const p = static_cast<GfxPipeline*>(c.drew)) {
         ++p->draws;
         if (c.drew_gx) ++p->gx_draws;
@@ -35345,7 +35224,6 @@ enum SegFall : int {
     kSfRunGens,      // a target made or resized, a fill or clear noted since
     kSfOtherTargets, // its run's targets are not the objects it was committed with
     kSfPass,         // another pass open
-    kSfHazard,       // it samples an image written since the last barrier
     kSfClear,        // it samples an image that owes a clear
     kSfView,         // a view it binds changed or would refresh here
     kSfSet,          // a cached set it binds is no longer the cache's
@@ -35360,7 +35238,7 @@ enum SegFall : int {
     kSegFalls
 };
 const char* const kSegFallName[kSegFalls] = {"stream",  "record lost", "too old",  "a run's first", "a split",   "run generations",
-                                             "other targets", "another pass", "a hazard", "an owed clear", "a view", "a set",
+                                             "other targets", "another pass", "an owed clear", "a view", "a set",
                                              "a home",  "an arena",     "occlusion", "other",        "compare",  "off",
                                              "met past its first", "another frame's offset"};
 
@@ -35789,12 +35667,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
         return fall(kSfRunGens);
     if (m.out.reached != sg.reached || std::memcmp(m.out.looked, sg.looked, sizeof(sg.looked)) != 0) return fall(kSfOtherTargets);
     if (!g_pass.active || g_pass.key != sg.pass_key) return fall(kSfPass);
-    // What its members sample: no hazard, no owed clear; their views as in order; their sets, homes, arenas.
-    if (g_lazy_barriers && g_hazards.owed) {
-        for (const std::uint64_t b : sg.sampled) {
-            if (g_hazards.written.count(b)) return fall(kSfHazard);
-        }
-    }
+    // What its members sample: no owed clear; their views as in order; their sets, homes, arenas.
     if (samples_owed_clear_locked(sg.sampled.data(), sg.sampled.size(), sg.all_clears)) return fall(kSfClear);
     if (!g_managed_views.empty()) {
         for (const Segment::View& v : sg.views) {
@@ -35868,9 +35741,6 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     // What the members' joins add where the draws share it.
     if (sg.place.any) frame_place_note_locked(sg.place);
     call_frame_note(sg.call_frame, sg.count);
-    if (g_lazy_barriers) {
-        for (const std::uint64_t b : sg.sampled) g_hazards.sampled.insert(b);
-    }
     for (const Segment::Pipe& p : sg.pipes) {
         p.p->draws += p.draws;
         p.p->gx_draws += p.gx;

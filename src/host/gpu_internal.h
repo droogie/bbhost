@@ -1670,7 +1670,7 @@ struct ListParams {
 };
 // Stage 4b.1b: what a list-mode draw notes for its splice - what in order it
 // would have read at its place in the walk: the pass it draws in (its key),
-// the images it samples (the owed clears, the lazy barriers' hazards), the
+// the images it samples (the owed clears), the
 // texture views it binds by id (their refresh in the recording it lands in),
 // and the cached sets it binds (still the cache's at the splice).
 struct ListNotes {
@@ -3200,7 +3200,6 @@ bool copy_versions_pending_locked();
 std::string copy_versions_report();  // "" when none were made or refused
 std::string home_copies_report();     // stage 4b.3a(i): "" with BBHOST_GXVK_HOMES off
 bool render_pass_open_locked();
-std::string render_barriers_report();  // "" unless BBHOST_PASS_BARRIERS=lazy
 // Clears the sampled textures a fill covers whole, where no render target took
 // it (textures.cpp); how many.
 int textures_fill_surfaces_locked(std::uint64_t va, std::size_t bytes, const float rgba[4]);
@@ -3597,7 +3596,6 @@ public:
                           const VkImageMemoryBarrier* img);
     void transfer_barrier(bool begin);  // record_transfer_barrier
     void copy_order_barrier();          // record_copy_order_barrier
-    void pass_barrier();                // record_pass_barrier
     void end_rendering(bool barrier);   // record_end_rendering
     void begin_rendering(const VkRenderingInfo& ri);
     void fill_buffer(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, std::uint32_t data);
@@ -3744,12 +3742,10 @@ public:
     // (a composite's HDR draw, host/nativeplus.h).
     void second_draw(VkPipeline second, VkPipeline restore, const DrawCall& call);
     // Ending the current pass (vkCmdEndRendering and, unless `barrier` is
-    // false, the barrier after it) and beginning one; a pass end's barrier
-    // owed from earlier (lazy pass barriers). False when the packet cannot
-    // take them in order (commands after them are already in it): the caller
-    // records in place.
+    // false, the barrier after it) and beginning one. False when the packet
+    // cannot take them in order (commands after them are already in it): the
+    // caller records in place.
     bool end_rendering(bool barrier = true);
-    bool pass_barrier();
     bool begin_rendering(const VkRenderingInfo& ri);
     // A transfer batch's barriers and its buffer copies, replayed
     // after a pass end and before a pass begin in the same packet: a copy

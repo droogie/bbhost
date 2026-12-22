@@ -25,7 +25,6 @@ enum class Op : std::uint16_t {
     kBarrier,            // vkCmdPipelineBarrier over copied arrays
     kTransferBarrier,    // record_transfer_barrier
     kCopyOrderBarrier,   // record_copy_order_barrier
-    kPassBarrier,        // record_pass_barrier
     kEndRendering,       // record_end_rendering
     kBeginRendering,     // vkCmdBeginRendering, its attachments copied
     kFill,               // vkCmdFillBuffer
