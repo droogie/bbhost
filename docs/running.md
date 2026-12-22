@@ -936,10 +936,8 @@ bright at 50%, on other pixels every frame, so the effects flickered
 menu with no 3D behind it, TAA, FSR and DLSS start again at the new place's
 first frame (`BBHOST_UPSCALE_GAP_RESET=0`: from the last frame before it).
 
-The game's own Anti-aliasing pass keeps to its setting while one of them runs:
-it comes after their picture and softens it a little, so Off is the crispest
-there (`BBHOST_UPSCALE_GAME_AA=0` turns the pass off by itself under an
-upscaler, as it was until v0.2.40).
+While one of them runs, the game's own Anti-aliasing pass is off: it came after
+their picture and only softened it again.
 
 Character motion (PC Settings, or System > PC Upscaling in the game) is how the
 upscalers and frame generation follow the hunter, enemies and other moving

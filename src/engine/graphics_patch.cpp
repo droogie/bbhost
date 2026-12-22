@@ -132,21 +132,20 @@ std::uint8_t* g_dyn_cleared[16] = {};
 // renderer is given the values once a generation (render_view_hook). 0: never
 // changed - the game's.
 std::atomic<std::uint32_t> g_flags_gen{0};
-// The game's AA pass follows its own setting, Anti-aliasing, whether an
-// upscaler runs or not (Kyo, 2026-12-21: the setting is there to turn it off
-// with). Until then an upscaler that ran - TAA, FSR or DLSS - took the AA's
-// place by itself: FXAA over its picture, after the tone map, softens it a
-// little again, and Off under an upscaler is the crisper picture.
-// BBHOST_UPSCALE_GAME_AA=0 is that again, to compare: whether an upscaler runs
+// An upscaler that runs - TAA, FSR or DLSS - takes the AA's place: FXAA over
+// its picture, after the tone map, only softened it again. Whether one runs
 // changes with no setting changing - DLSS and FSR are known once the device is
 // up, and a failed evaluate stops them - so each view looks (render_view_hook)
 // and a change bumps g_aa_gen, which gives every renderer its AA flag again.
+// BBHOST_UPSCALE_GAME_AA=1 keeps the AA under FSR and DLSS, as before (TAA
+// alone took it), to compare.
 bool upscaler_takes_aa() {
-    static const bool takes = [] {
+    static const bool game_aa = [] {
         const char* e = std::getenv("BBHOST_UPSCALE_GAME_AA");
-        return e && e[0] == '0';
+        return e && e[0] == '1';
     }();
-    return takes && upscaler_method() != 0;
+    const int m = upscaler_method();
+    return game_aa ? m == kUpscaleTaa : m != 0;
 }
 std::atomic<std::uint32_t> g_aa_gen{0};
 std::atomic<bool> g_upscaler_took{false};  // what the last view saw (render_view_hook)
@@ -814,8 +813,8 @@ void settings_changed(const HostSettings& hs) {
     // Performance mode clears both (its patch's constructor writes until
     // 2026-11-05), and with it on or off while the game runs they follow.
     // A plugin's own anti-aliasing takes the AA's place (plugin API 27,
-    // host/plugins.h: aa_claim's BB_AA_TAKE); an upscaler that runs leaves it
-    // to the setting (upscaler_takes_aa, applied each view).
+    // host/plugins.h: aa_claim's BB_AA_TAKE), and so does an upscaler that runs
+    // (upscaler_takes_aa, applied each view).
     const bool aa = hs.anti_alias && !scene_look_scale() && !hs.performance_mode && plugins_aa_claim() != kAaTake;
     const bool ssao = hs.ssao && !hs.performance_mode;
     if (ssao != ssao_was || aa != aa_was || velocity != velocity_was || hs.hd_motion_blur != camera_blur_was) {

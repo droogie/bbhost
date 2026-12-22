@@ -480,8 +480,8 @@ Setting g_set[kSettingCount] = {
      "are not drawn: a little faster.",
      false},
     {"anti_alias", "Anti-aliasing", {"Off", "On"}, 1,
-     "The game's own anti-aliasing pass, over the finished picture. With TAA, FSR or DLSS it runs after them and softens "
-     "their picture a little: Off is the crispest there. Off while a plugin's own anti-aliasing takes its place.",
+     "The game's own anti-aliasing pass, over the finished picture. Off while TAA, FSR, DLSS or a plugin's own anti-aliasing "
+     "takes its place: they do the anti-aliasing, and this pass after them would only soften the picture again.",
      false},
     // Off is YEBIS's own switch, cleared each view (engine/graphics_patch.cpp):
     // none of the blur's passes run.
@@ -624,13 +624,13 @@ Setting g_set[kSettingCount] = {
     {"upscaler", "Upscaling", {"Off", "TAA", "FSR 3", "FSR 4", "DLSS"}, 0,
 #if defined(_WIN32)
      "TAA (bbhost's own temporal anti-aliasing, any GPU), FSR 4 (AMD's newest, where the GPU and driver offer it), FSR 3 "
-     "(any GPU) or DLSS (NVIDIA RTX). The game's own pass stays under Anti-aliasing. FSR and DLSS need upscaler_bridge.dll and "
+     "(any GPU) or DLSS (NVIDIA RTX) in place of the game's own anti-aliasing. FSR and DLSS need upscaler_bridge.dll and "
      "AMD's FidelityFX files beside bbhost.exe, and for DLSS nvngx_dlss.dll; without them they stay off. FSR 4 runs as "
      "FSR 3 where it cannot run. Changes at once.",
 #else
      // (host/upscaler.h upscaler_offered: FSR 3 and DLSS where they run, never FSR 4.)
      "TAA (bbhost's own temporal anti-aliasing, any GPU), FSR 3 (AMD's, any GPU: the same FSR 3.1.6 as on Windows) or "
-     "DLSS (an NVIDIA RTX card with NVIDIA's driver). The game's own pass stays under Anti-aliasing. FSR 3 needs "
+     "DLSS (an NVIDIA RTX card with NVIDIA's driver) in place of the game's own anti-aliasing. FSR 3 needs "
      "libbbhost_fidelityfx_vk.so beside bbhost, DLSS libbbhost_ngx_bridge.so and NVIDIA's libnvidia-ngx-dlss.so, as the "
      "packages have them. FSR 4 and frame generation run on Windows only. Changes at once.",
 #endif
@@ -3058,15 +3058,18 @@ const char* upscaler_note() {
     return note.c_str();
 }
 
-// The Anti-aliasing row's note: its own, or that it is off while a plugin's
-// own anti-aliasing takes its place (engine/graphics_patch.cpp). An upscaler
-// leaves the pass to this setting.
+// The Anti-aliasing row's note: its own, or that it is off while an upscaler
+// or a plugin's own anti-aliasing takes its place (engine/graphics_patch.cpp).
 const char* anti_alias_note() {
     static std::string note;
     if (const std::string who = aa_taker(); !who.empty()) {
         note = "Off while the " + who + " plugin is on: it does the anti-aliasing itself.";
         return note.c_str();
     }
+    // (In game the upscaler as it runs - a Vulkan layer beside bbhost can keep
+    // TAA off, DLSS and FSR need their files - in the setup window as chosen.)
+    if (g_setup_page ? shown_index(kUpscaler) != 0 : upscaler_method() != 0)
+        return "Off while TAA, FSR or DLSS runs: it does the anti-aliasing, and this pass after it would only soften the picture again.";
     return g_set[kAntiAlias].note;
 }
 
