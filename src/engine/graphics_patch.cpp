@@ -234,11 +234,13 @@ constexpr std::size_t kDofEnable = 0x1ac;
 // nor the scene's depth into its alpha for them (bf368417) - unless light
 // shafts are on, which read that depth too: YEBIS keeps one flag for all who
 // do (worked out at 0xfe08d5, read at 0xfec16c). That is so whichever build
-// of the blur the area's sample count picks ("Yebis-NumBaseSamples": 3 the
-// 2-sample one, e0305cef; 4 and 5, in half the areas and most cutscenes, the
-// 4-sample one, 29e06868; 6 samples, 157a299c, HD motion blur's). Until
-// 2026-12-22 the setting's Off patched the shaders of two of the three to
-// pass every pixel through, and the third blurred on.
+// of the blur the area's sample count picks ("Yebis-NumBaseSamples", made odd,
+// since every area interleaves its samples: 3 the 2-sample one, e0305cef; 4
+// and 5, in half the areas and most cutscenes, the 4-sample one, 29e06868; 6
+// and 7 the 6-sample one, 157a299c, which no area or cutscene with the blur on
+// has - a plugin's look can ask for it). HD motion blur keeps the area's
+// build. Until 2026-12-22 the setting's Off patched the first and the last of
+// the three to pass every pixel through, and the 4-sample one blurred on.
 constexpr std::size_t kBlurOn = 0x1dc;
 std::uint8_t* g_post_block = nullptr;
 std::atomic<float> g_bloom{1.0f}, g_saturation{1.0f};
