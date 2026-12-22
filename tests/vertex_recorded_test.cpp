@@ -45,13 +45,11 @@ using vtx_recorded::CopyBack;
 using vtx_recorded::Mode;
 
 void decide_cases() {
-    check(vtx_recorded::decide("0", false, false) == Mode::kOff, "BBHOST_VERTEX_RECORDED=0 is off");
-    check(vtx_recorded::decide("1", true, true) == Mode::kOn, "=1 is on, on any device");
-    check(vtx_recorded::decide("compare", false, false) == Mode::kCompare, "=compare");
-    check(vtx_recorded::decide(nullptr, false, false) == Mode::kOn, "unset: on for a discrete GPU");
-    check(vtx_recorded::decide("", false, false) == Mode::kOn, "empty: as unset");
-    check(vtx_recorded::decide(nullptr, true, false) == Mode::kOff, "unset: off on an integrated GPU");
-    check(vtx_recorded::decide(nullptr, false, true) == Mode::kOff, "unset: off with tight memory");
+    check(vtx_recorded::decide("0") == Mode::kOff, "BBHOST_VERTEX_RECORDED=0 is off");
+    check(vtx_recorded::decide("1") == Mode::kOn, "=1 is on");
+    check(vtx_recorded::decide("compare") == Mode::kCompare, "=compare");
+    check(vtx_recorded::decide(nullptr) == Mode::kOn, "unset: on, on every device");
+    check(vtx_recorded::decide("") == Mode::kOn, "empty: as unset");
 }
 
 CopyBack good() {
@@ -260,7 +258,7 @@ int main() {
     cases();
     int failed = g_failed;
     static const char* const kMistakes[11] = {
-        "the switch on by default on an integrated GPU or with tight memory",
+        "the switch off by default",
         "a copy-back made early with no live buffer holding its destination",
         "a copy-back made early into a buffer that is not dynamic",
         "a copy-back made early into a buffer bound as more than vertex and index data",

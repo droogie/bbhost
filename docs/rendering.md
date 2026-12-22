@@ -716,7 +716,7 @@ path at all:
 | Labels and fences the game waits on | emulated: recorded by the command processor, written by the host once their submission has run (GPU fills on Windows for now) |
 | Shaders | decompiled (lifted) to SPIR-V; a few refused programs translated (see below) |
 | The rings the CPU writes every draw (params, constant-buffer copies, rewritten vertex data, the middleware's geometry) | on a graphics card in video memory the CPU writes, each while its heap's budget has room (`BBHOST_RINGS_IN_VRAM=0`: host memory); `BBHOST_RINGS_STAGED=1` stages them instead - in video memory the CPU does not map, the ranges a submission's recording wrote copied across from host memory before its draws on a transfer queue of their own, its work waiting for them on a timeline (a card without a transfer-only queue family or timeline semaphores keeps them where they were; `=graphics` stages them with their copies on the graphics queue, a barrier after them, which cost an RTX 4070 2.4-4.3% of its frame rate at 2560x1600 where the GPU sets the pace); an integrated GPU's in its own memory |
-| Vertex and index data GX rewrites (its upload heap's renamed copies and ring, dynamic buffers) | on a graphics card copied once, as each draw records, into the vertex stream (`BBHOST_VERTEX_RECORDED`, below); a dynamic vertex or index buffer's copy-back made by the command processor in stream order; an integrated GPU reads them in place |
+| Vertex and index data GX rewrites (its upload heap's renamed copies and ring, dynamic buffers) | copied once, as each draw records, into the vertex stream (`BBHOST_VERTEX_RECORDED`, below); a dynamic vertex or index buffer's copy-back made by the command processor in stream order |
 | Resource identity | GX's, YEBIS's and Scaleform's textures by their objects and generations; vertex and index copies told by GX's Map calls; memory no call tells of (YEBIS's buffers, the engine's own rings) by address, with write tracking |
 
 ## Shader lifting
@@ -1595,11 +1595,25 @@ also bound another way. The write comes before the GPU's would have; the CPU
 reaches a dynamic buffer's own memory only through a Map that waits for the
 GPU, and `BBHOST_COPYBACK_WATCH=1` checks that: each such range is closed to
 the CPU until its copy's submission has run, and every access to it and every
-Map of it in that time is counted. Unset, it is on for a graphics card that is
-not short of memory and off on an integrated GPU, which reads its own memory in
-place; `=0` the old path; `=compare` the old path with each copy the switch
-would make checked against the bytes the old path gives the draw (at the draw
-where those are on the CPU, else once its submission has run).
+Map of it in that time is counted. With it on the copy-back captures' ring lies
+in host-cached memory, since the command processor makes those copy-backs from
+it: on an RTX 3070 Ti Laptop GPU its reads of the ring in video memory across a
+resizable BAR held the command processor at 99% in the Forbidden Woods. Unset,
+it is on, on every device; `=0` the old path; `=compare` the old path with each
+copy the switch would make checked against the bytes the old path gives the
+draw (at the draw where those are on the CPU, else once its submission has
+run). Measured uncapped, three rounds of each, against the old path: on the RTX
+3070 Ti Laptop GPU (resizable BAR) at 1920x1080 the Forbidden Woods at 131.8 fps
+against 130.0, Old Yharnam at 117.9 against 118.2 and Central Yharnam at 125.9
+against 125.8, the command processor's time a draw 10-14% lower at all three
+and the draw pool committing 91.5% of the draws against 82.4%; on an RTX 4070
+(no resizable BAR) Old Yharnam, Central Yharnam and the Nightmare of Mensis
+level with the old path or above it at 2560x1600 and 1920x1080 (Mensis 1.2%
+higher at 2560x1600) but for Central Yharnam at 1920x1080, 1.9% lower where
+the main loop sets the pace (Old Yharnam's frames held by the command
+processor there 3.8% against 7.4%); on a Steam Deck the same three places at
+48.8, 50.4 and 43.7 fps against 48.2, 49.9 and 43.3, the command processor's
+share of the CPU 0.4-0.8 points higher.
 
 **The run commit's duty (`BBHOST_RUN_COMMIT_REST`).** Where Windows' default
 keeps the run commit - an integrated GPU, tight memory, and with

@@ -27,8 +27,9 @@
 //
 // BBHOST_VERTEX_RECORDED=1 on, =0 the old path, =compare the old path with
 // each copy this would make checked against the bytes the old path gives the
-// draw. Unset: on for a discrete GPU that is not short of memory; an
-// integrated GPU reads its memory in place (a copy only costs it bandwidth).
+// draw. Unset: on, on every device - a graphics card, one short of memory and
+// an integrated GPU alike (on a Steam Deck, where a copy saves no bus, the frame
+// rate stayed within the old path's range at three places).
 //
 // Pure (no Vulkan, no globals): tests/vertex_recorded_test.cpp drives the
 // decisions and the two ledgers with the mistakes they could make.
@@ -54,14 +55,14 @@ enum : std::uint8_t { kIbRenamed = 1, kIbDynamic = 2 };
 
 enum class Mode : std::uint8_t { kOff, kOn, kCompare };
 
-// BBHOST_VERTEX_RECORDED's answer for this device.
-inline Mode decide(const char* env, bool integrated, bool tight) {
+// BBHOST_VERTEX_RECORDED's answer: on unless set otherwise, whatever the device.
+inline Mode decide(const char* env) {
     if (env && *env) {
         if (std::strcmp(env, "compare") == 0) return Mode::kCompare;
         return env[0] == '0' ? Mode::kOff : Mode::kOn;
     }
-    if (VTX_REC_MUTANT(1)) return Mode::kOn;
-    return integrated || tight ? Mode::kOff : Mode::kOn;
+    if (VTX_REC_MUTANT(1)) return Mode::kOff;
+    return Mode::kOn;
 }
 
 // What holds a record's or index range's bytes, for the copy and its counts.

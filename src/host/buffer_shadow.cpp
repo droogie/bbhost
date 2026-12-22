@@ -2582,17 +2582,17 @@ const char* const kRecWhyName[kRecWhys] = {"over 1 MiB", "the ring full of the o
 }  // namespace
 
 vtx_recorded::Mode vertex_recorded_mode() {
-    // Settled once the device is made (its kind and memory decide the default): off until then.
+    // Settled once the device is made (the rings it copies into are the device's): off until then.
     if (!g.ok) return vtx_recorded::Mode::kOff;
     static const vtx_recorded::Mode m = [] {
         const char* e = std::getenv("BBHOST_VERTEX_RECORDED");
-        const vtx_recorded::Mode d = vtx_recorded::decide(e, g.integrated, g.tight);
+        const vtx_recorded::Mode d = vtx_recorded::decide(e);
         host_log("buffer shadow: vertex and index data GX rewrites (its upload heap, dynamic buffers) %s%s",
                  d == vtx_recorded::Mode::kOn        ? "copied as their draws record, and copy-backs into dynamic vertex and index buffers "
                                                        "made by the command processor"
                  : d == vtx_recorded::Mode::kCompare ? "read as before, each copy as recorded checked against it"
                                                      : "read as before",
-                 e && *e ? " (BBHOST_VERTEX_RECORDED)" : g.integrated ? " (an integrated GPU reads them in place)" : g.tight ? " (tight memory)" : "");
+                 e && *e ? " (BBHOST_VERTEX_RECORDED)" : " (the default on every device)");
         return d;
     }();
     return m;
