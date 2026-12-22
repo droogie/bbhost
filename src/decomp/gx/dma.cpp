@@ -9,8 +9,7 @@
 // and the packet's address returned (the refill's result when it gives
 // nothing).
 //
-// With the GPU particles' counters in the dispatch tokens
-// (BBHOST_GX_TOKEN_COUNTERS=2, the default with native dispatches and their
+// With the GPU particles' counters in the dispatch tokens (with their
 // records), the two moves through GDS around a counting dispatch - the
 // compute commit's load, whose call returns to 0x2acc314, and the post's
 // store (0x2acd091) - write nothing, and return the write pointer: nothing

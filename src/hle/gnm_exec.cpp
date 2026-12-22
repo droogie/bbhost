@@ -190,16 +190,9 @@ void cp_wait_for_label() {
 void bind_gds_counters(GpuDispatch& d);
 void note_counter_given(std::uint64_t word);
 void note_gpu_args(std::uint64_t va, std::size_t bytes);
-// BBHOST_GX_COUNT_COPIES: GX's CopyStructureCount as a token (gx_trace.cpp
-// native_count_copy): the copy of a UAV's count word, made at the token as
-// the DMA_DATA packet's was; in its check mode the packet that follows is
-// compared with the token.
-struct CountCheck {
-    bool active = false;
-    std::uint64_t dst = 0, src = 0;
-};
-thread_local CountCheck t_count_check;
-std::atomic<std::uint64_t> g_cc_gpu{0}, g_cc_cpu{0}, g_cc_lost{0}, g_cc_same{0}, g_cc_differ{0}, g_cc_no_packet{0};
+// GX's CopyStructureCount as a token (gx_trace.cpp native_count_copy): the
+// copy of a UAV's count word, made at the token as the DMA_DATA packet's was.
+std::atomic<std::uint64_t> g_cc_gpu{0}, g_cc_cpu{0}, g_cc_lost{0};
 void cp_count_copy(std::uint64_t dst, std::uint64_t src);
 // Where the top-level packets being run came from (for the wait log): the
 // range the game submitted, whose host list's packets were copied out one
@@ -1235,7 +1228,7 @@ void bind_gds_counters(GpuDispatch& d) {
     if (any) g_gds_dispatches.fetch_add(1, std::memory_order_relaxed);
 }
 
-// BBHOST_GX_TOKEN_COUNTERS: the counters a dispatch token carries from the
+// The counters a dispatch token carries from the
 // engine's objects (gx_trace.cpp take_cs_counters): each UAV's word, set to its
 // initial count first or counted on from what it holds. Each GDS dword they
 // take holds that word's count from here, as bind_gds_counters leaves it, so a
@@ -1250,8 +1243,7 @@ void bind_gds_counters(GpuDispatch& d) {
 std::mutex g_counters_given_mu;
 std::set<std::uint64_t> g_counters_given;  // words a CP write or a set count gave a count, under g_counters_given_mu
 std::set<std::uint64_t> g_counters_given_buffers;  // (word, buffer id) first counted in kept, under g_counters_given_mu
-std::atomic<std::uint64_t> g_tc_adopted{0}, g_tc_kept_unset{0}, g_tc_kept_unset_nonzero{0}, g_tc_check_dispatches{0}, g_tc_check_same{0},
-    g_tc_check_differ{0};
+std::atomic<std::uint64_t> g_tc_adopted{0}, g_tc_kept_unset{0}, g_tc_kept_unset_nonzero{0};
 
 void note_counter_given(std::uint64_t word) {
     std::lock_guard<std::mutex> lk(g_counters_given_mu);
@@ -1301,31 +1293,6 @@ void adopt_token_counters(const GpuDispatch& d) {
                  static_cast<unsigned long long>(hle_video_flip_count()));
     }
     if (any) g_tc_adopted.fetch_add(1, std::memory_order_relaxed);
-}
-
-// BBHOST_GX_TOKEN_COUNTERS=1: the counters bound from the moves through GDS,
-// as before, and the token's compared with them.
-void check_token_counters(GpuDispatch& d) {
-    const GpuDispatch tok = d;
-    for (GpuDispatch::GdsCounter& c : d.gds) c = GpuDispatch::GdsCounter{};
-    d.gds_base = 0;
-    bind_gds_counters(d);
-    g_tc_check_dispatches.fetch_add(1, std::memory_order_relaxed);
-    for (std::uint32_t k = 0; k < GpuDispatch::kGdsCounters; ++k) {
-        const GpuDispatch::GdsCounter& t = tok.gds[k];
-        if (!t.word) continue;
-        const std::uint32_t g = tok.gds_base + k;
-        const GpuDispatch::GdsCounter* p = g >= d.gds_base && g - d.gds_base < GpuDispatch::kGdsCounters ? &d.gds[g - d.gds_base] : nullptr;
-        const bool same = p && p->word == t.word && p->start == t.start && (t.start != GpuDispatch::kGdsSet || p->value == t.value);
-        (same ? g_tc_check_same : g_tc_check_differ).fetch_add(1, std::memory_order_relaxed);
-        if (!same && g_tc_check_differ.load(std::memory_order_relaxed) <= 8) {
-            host_log("gnm exec: program 0x%llx's counter in GDS dword %u: the token's 0x%llx %s %u, the moves' 0x%llx %s %u",
-                     static_cast<unsigned long long>(tok.code_va), g, static_cast<unsigned long long>(t.word),
-                     t.start == GpuDispatch::kGdsSet ? "set to" : "kept", t.value, static_cast<unsigned long long>(p ? p->word : 0),
-                     !p ? "-" : p->start == GpuDispatch::kGdsSet ? "set to" : p->start == GpuDispatch::kGdsCopy ? "copied" : "kept",
-                     p ? p->value : 0u);
-        }
-    }
 }
 
 // DMA_DATA into or out of GDS.
@@ -1870,16 +1837,6 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 const std::size_t bytes = b[5] & 0x1fffffu;
                 const std::uint64_t dst = gpu_va(b[3], b[4]);
                 if (bytes == 0) break;
-                if (t_count_check.active && src_sel != 2 && src_sel != 1 && !((b[5] >> 27) & 1)) {
-                    t_count_check.active = false;
-                    const bool same = t_count_check.dst == dst && t_count_check.src == gpu_va(b[1], b[2]) && bytes == 4;
-                    (same ? g_cc_same : g_cc_differ).fetch_add(1, std::memory_order_relaxed);
-                    if (!same && g_cc_differ.load() <= 8) {
-                        host_log("gnm exec: CopyStructureCount token 0x%llx <- 0x%llx; the packet after it copies 0x%llx <- 0x%llx, %zu bytes",
-                                 static_cast<unsigned long long>(t_count_check.dst), static_cast<unsigned long long>(t_count_check.src),
-                                 static_cast<unsigned long long>(dst), static_cast<unsigned long long>(gpu_va(b[1], b[2])), bytes);
-                    }
-                }
                 if (src_sel == 1 || dst_sel == 1) {
                     gds_dma(b, src_sel, dst_sel, bytes);
                     break;
@@ -2281,15 +2238,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             }
             if (n >= 3 && b[0] == kGxCountCopyMagic) {
                 std::uint64_t dst = 0, src = 0;
-                bool check = false;
-                if (hle_gx_count_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), &dst, &src, &check)) {
-                    if (!check) {
-                        cp_count_copy(dst, src);
-                    } else {
-                        if (t_count_check.active) g_cc_no_packet.fetch_add(1, std::memory_order_relaxed);
-                        t_count_check = CountCheck{true, dst, src};
-                    }
-                }
+                if (hle_gx_count_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), &dst, &src)) cp_count_copy(dst, src);
             }
             // A dispatch token.
             if (n >= 3 && b[0] == kGxDispatchMagic) {
@@ -2316,14 +2265,10 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     }
                     if (dd.dim[0] && dd.dim[1] && dd.dim[2] && dd.threads[0]) {
                         // The counters: from the token (the engine's objects), or
-                        // from the moves through GDS around it (checked against the
-                        // token's when it carries them).
-                        bool token_counters = false;
-                        for (const GpuDispatch::GdsCounter& c : dd.gds) token_counters |= c.word != 0;
+                        // from the moves through GDS around it where the token has
+                        // none (its records not taken).
                         if (dd.gds_from_token) {
                             adopt_token_counters(dd);
-                        } else if (token_counters) {
-                            check_token_counters(dd);
                         } else {
                             bind_gds_counters(dd);
                         }
@@ -3555,14 +3500,11 @@ void hle_gnm_exec_histogram() {
                  static_cast<unsigned long long>(g_gds_loads.load()), static_cast<unsigned long long>(g_gds_stores_folded.load()),
                  static_cast<unsigned long long>(g_gds_stores_moved.load()), words, static_cast<unsigned long long>(g_counter_reads.load()),
                  static_cast<unsigned long long>(g_counter_writes.load()));
-        if (g_tc_adopted.load() || g_tc_check_dispatches.load()) {
-            host_log("gnm: GPU particle counters from the dispatch tokens (BBHOST_GX_TOKEN_COUNTERS): %llu dispatches counted with them; "
-                     "%llu counter words first counted in kept from memory that nothing gave a count, %llu of them holding something else "
-                     "than 0; checked against the moves through GDS: %llu dispatches, %llu counters the same, %llu differing",
+        if (g_tc_adopted.load()) {
+            host_log("gnm: GPU particle counters from the dispatch tokens: %llu dispatches counted with them; %llu counter words first "
+                     "counted in kept from memory that nothing gave a count, %llu of them holding something else than 0",
                      static_cast<unsigned long long>(g_tc_adopted.load()), static_cast<unsigned long long>(g_tc_kept_unset.load()),
-                     static_cast<unsigned long long>(g_tc_kept_unset_nonzero.load()),
-                     static_cast<unsigned long long>(g_tc_check_dispatches.load()), static_cast<unsigned long long>(g_tc_check_same.load()),
-                     static_cast<unsigned long long>(g_tc_check_differ.load()));
+                     static_cast<unsigned long long>(g_tc_kept_unset_nonzero.load()));
         }
     }
     for (int k = 0; k < 2; ++k) {
@@ -3632,12 +3574,10 @@ void hle_gnm_cp_report() {
     host_log("cp: what written-over packets cost: waits no value could pass %llu (not waited for), tokens without their magic "
              "%llu (skipped)",
              static_cast<unsigned long long>(g_wait_impossible.load()), static_cast<unsigned long long>(g_tokens_lost.load()));
-    if (g_cc_gpu.load() || g_cc_cpu.load() || g_cc_lost.load() || g_cc_same.load() || g_cc_differ.load() || g_cc_no_packet.load()) {
-        host_log("cp: CopyStructureCount tokens: copied on the GPU's timeline %llu, on the CP %llu, unmapped %llu; checked against the packet "
-                 "after the token: the same %llu, differing %llu, no packet %llu",
+    if (g_cc_gpu.load() || g_cc_cpu.load() || g_cc_lost.load()) {
+        host_log("cp: CopyStructureCount tokens: copied on the GPU's timeline %llu, on the CP %llu, unmapped %llu",
                  static_cast<unsigned long long>(g_cc_gpu.load()), static_cast<unsigned long long>(g_cc_cpu.load()),
-                 static_cast<unsigned long long>(g_cc_lost.load()), static_cast<unsigned long long>(g_cc_same.load()),
-                 static_cast<unsigned long long>(g_cc_differ.load()), static_cast<unsigned long long>(g_cc_no_packet.load()));
+                 static_cast<unsigned long long>(g_cc_lost.load()));
     }
     std::size_t labels = 0;
     {

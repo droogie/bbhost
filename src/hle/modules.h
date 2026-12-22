@@ -323,12 +323,10 @@ bool hle_gx_depth_clear_rects_work();
 // Requests a clear could not honour since the start (no token: it cleared whole).
 std::uint64_t hle_gx_depth_clear_rects_refused();
 // GX's CopyStructureCount (0x2568be0) writes a count copy token,
-// {kGxCountCopyMagic, id low, id high} (BBHOST_GX_COUNT_COPIES): the
-// destination and the UAV's count word; `check` when the packet still
-// follows (the switch's check mode). The command processor copies the word
-// (hle_gnm_count_copy).
+// {kGxCountCopyMagic, id low, id high}: the destination and the UAV's count
+// word. The command processor copies the word (hle_gnm_count_copy).
 constexpr std::uint32_t kGxCountCopyMagic = 0x43534242u;  // "BBSC"
-bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t* src, bool* check);
+bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t* src);
 // A Scaleform HAL draw (0x73e670, 0x73e6b0, 0x73e640) or a utility draw
 // through the Gnm wrapper writes a draw token built from their objects. For a
 // draw whose record is in the map: the draw's inputs (its objects through

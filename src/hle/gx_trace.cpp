@@ -171,10 +171,10 @@ enum Kind : std::uint8_t {
     kCreatePixelShader,  // 0x25672d0: type 2
     kCreateComputeShader,  // 0x25673e0: type 4
     // GX's CopyStructureCount (0x2568be0: ctx, -, destination holder, offset,
-    // UAV view): a count copy token (BBHOST_GX_COUNT_COPIES).
+    // UAV view): a count copy token.
     kCopyStructureCount,
     // YEBIS's compute pass (yebis_gnm_dispatch 0x15fbd10: ctx, x, y, z): a
-    // dispatch token from YEBIS's own state (BBHOST_GX_YEBIS_DISPATCH).
+    // dispatch token from YEBIS's own state.
     kYebisDispatch,
     // GX's hull-shader creator (0x2566e10: ctx, object** out, container,
     // size - the domain creator's shape): the native hull pipelines' prebuild
@@ -3117,20 +3117,14 @@ bool clear_dsv_view(const std::uint64_t* f) {
     return clear_view_token(ctx, c);
 }
 
-// BBHOST_GX_COUNT_COPIES: GX's CopyStructureCount (0x2568be0) as a count
+// GX's CopyStructureCount (0x2568be0) as a count
 // copy token - D3D11's CopyStructureCount, which copies a UAV's hidden count
 // into a buffer. GX keeps the count in the word past the UAV's records
 // (buffer memory + size - 8) and copied it with a DMA_DATA packet (4 bytes,
 // into the destination at the offset), which the command processor found to
 // be a counter word's and copied on the GPU's timeline. The token names the
 // two buffers; the command processor makes the same copy at the token
-// (hle_gnm_count_copy). 0: the packet as before; 1 (checks): both, and the
-// packet that follows is compared with the token; 2 (the default): the token
-// alone.
-const int g_count_copies = [] {
-    const char* e = std::getenv("BBHOST_GX_COUNT_COPIES");
-    return e ? std::atoi(e) : 2;
-}();
+// (hle_gnm_count_copy).
 struct CountCopy {
     std::uint64_t dst = 0, src = 0;
 };
@@ -3141,7 +3135,6 @@ std::atomic<std::uint64_t> g_cc_calls{0}, g_cc_tokens{0}, g_cc_refused{0}, g_cc_
 // f: rdi ctx, rsi -, rdx the destination buffer's holder, rcx the byte offset,
 // r8 the UAV view (+0x08 its buffer's holder: memory +0x20, size +0x30).
 std::uint64_t native_count_copy(const std::uint64_t* f) {
-    if (!g_count_copies) return 0;
     const std::uint64_t ctx = f[5], dst_holder = f[3], uav = f[1];
     const std::uint32_t offset = static_cast<std::uint32_t>(f[2]);
     g_cc_calls.fetch_add(1, std::memory_order_relaxed);
@@ -3166,7 +3159,6 @@ std::uint64_t native_count_copy(const std::uint64_t* f) {
         return 0;
     }
     g_cc_tokens.fetch_add(1, std::memory_order_relaxed);
-    if (g_count_copies != 2) return 0;
     // The method's own bookkeeping after its packet: the command buffer's
     // flush (its resource-usage marks write nothing a token draw reads).
     hle_call_guest(guest_fn(0x2aaf700), ctx + 0x10);
@@ -5884,7 +5876,7 @@ bool snapshot_cs_records(std::uint64_t ctx, GxStageRecords& s, CsRecordsMiss* wh
     return true;
 }
 
-// BBHOST_GX_TOKEN_COUNTERS: the GPU particles' append/consume counters in
+// The GPU particles' append/consume counters in
 // the dispatch token, from the engine's objects. A shader that counts (bit 56
 // of its misc mask: ds_append / ds_consume in GDS) has each bound UAV's
 // hidden counter moved into GDS dword 8 + slot by GX's compute commit and
@@ -5895,15 +5887,12 @@ bool snapshot_cs_records(std::uint64_t ctx, GxStageRecords& s, CsRecordsMiss* wh
 // -1 keeps the count the word holds), read by the commit at the call. So the
 // token carries {word, set to N or kept} for each, and the command processor
 // needs neither the moves nor its model of GDS.
-//   2 the token's counters; the moves are not written (their two call
-//     sites, in the commit and the post, are patched out). The only mode now:
-//     1 (the moves written and walked, the token's compared with them) and 0
-//     (the moves alone) bound the counters from DMA_DATA packets, which no
-//     list carries since nothing walks the command buffers - every counting
-//     dispatch ran with no counter. Any other value is said once
-//     (hle_gx_trace_arm) and taken as 2.
+// The moves are not written (their two call sites, in the commit and the
+// post, are patched out) where the DMA writer is ours. BBHOST_GX_TOKEN_COUNTERS'
+// old values (1 checked the tokens against the moves, 0 bound the counters from
+// them) are said once at the arm (hle_gx_trace_arm): nothing walks the command
+// buffers to feed them.
 const char* const g_token_counters_asked = std::getenv("BBHOST_GX_TOKEN_COUNTERS");
-const int g_token_counters = 2;
 std::atomic<std::uint64_t> g_tc_dispatches{0}, g_tc_counters{0}, g_tc_set{0}, g_tc_kept{0}, g_tc_no_view{0};
 bool g_gds_moves_nopped = false;  // the two moves are not written (hle_gx_trace_arm)
 // The UAV counters of a dispatch through GX's compute commit, into d (true
@@ -5932,7 +5921,7 @@ bool take_cs_counters(std::uint64_t ctx, const GxStageRecords& s, GpuDispatch& d
         (c.start == GpuDispatch::kGdsSet ? g_tc_set : g_tc_kept).fetch_add(1, std::memory_order_relaxed);
         g_tc_counters.fetch_add(1, std::memory_order_relaxed);
     }
-    d.gds_from_token = g_token_counters == 2;
+    d.gds_from_token = true;
     g_tc_dispatches.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -6034,7 +6023,6 @@ void write_cs_image(std::uint64_t cb, const ComputeWrapperState* w, bool indirec
 }
 
 constexpr std::uint64_t kYebisDispatchSite = 0x15fbd4a;  // yebis_gnm_dispatch's call of the dispatch emitter returns here
-void check_yebis_dispatch(const std::uint32_t* user, std::uint32_t loaded);
 int wrapper_dispatch(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
     if (kind != kEmitDispatch && kind != kEmitDispatchQueue && kind != kEmitDispatchIndirect) return 0;
     GxCostTimer hook_timer(kCostDispatchHook);
@@ -6072,7 +6060,6 @@ int wrapper_dispatch(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
     const unsigned loaded = (r.d.rsrc2 >> 1) & 0x1f;
     std::memcpy(r.d.user_data, t_cs_user.user, sizeof(r.d.user_data));
     for (unsigned k = loaded; k < 16; ++k) r.d.user_data[k] = 0;
-    if (caller == kYebisDispatchSite) check_yebis_dispatch(r.d.user_data, loaded);
     if (kind == kEmitDispatchIndirect) {
         r.d.indirect_va = w->indirect_base + (f[4] & 0xffffffff);
         r.d.dim[0] = r.d.dim[1] = r.d.dim[2] = 1;
@@ -6089,7 +6076,7 @@ int wrapper_dispatch(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
         auto rec = std::make_shared<GxStageRecords>();
         CsRecordsMiss why = kCsMissShader;
         if (snapshot_cs_records(cb - 0x10, *rec, &why)) {
-            if (g_token_counters) take_cs_counters(cb - 0x10, *rec, r.d);
+            take_cs_counters(cb - 0x10, *rec, r.d);
             r.cs = std::move(rec);
             g_cs_records_taken.fetch_add(1, std::memory_order_relaxed);
         } else {
@@ -6164,22 +6151,13 @@ const GpuDispatch* dispatch_token_impl(std::uint64_t id) {
 // built with yebis_bind as the draws' stages are, the user data comes from
 // what it resolved, the windows and the 0x30 dwords go on the GPU's timeline
 // at the token (dispatch_token_impl), and the method does not run.
-//   2 as above. The only mode now: 1 (ours predicts, the game's method runs
-//     and its writers' user data is compared with ours) and 0 (the game's
-//     method) left the pass's tables to the constant engine's dumps, which the
-//     command processor counts and does not run - the passes read slots
-//     nobody filled. Any other value is said once (hle_gx_trace_arm) and
-//     taken as 2.
+// BBHOST_GX_YEBIS_DISPATCH's old values (1 the game's method run and its user
+// data compared with ours, 0 the game's method) are said once at the arm: the
+// constant engine's dumps they left the pass's tables to are not run.
 const char* const g_yebis_dispatch_asked = std::getenv("BBHOST_GX_YEBIS_DISPATCH");
-const int g_yebis_dispatch = 2;
-std::atomic<std::uint64_t> g_yd_native{0}, g_yd_game{0}, g_yd_refused{0}, g_yd_checked{0}, g_yd_slots{0}, g_yd_slots_differ{0};
-thread_local bool t_yd_predicted = false;
-thread_local std::uint32_t t_yd_user[16] = {};
-thread_local std::uint16_t t_yd_written = 0;
+std::atomic<std::uint64_t> g_yd_native{0}, g_yd_refused{0};
 
 std::uint64_t native_yebis_dispatch(const std::uint64_t* f) {
-    const int mode = g_yebis_dispatch;
-    if (!mode) return 0;
     const std::uint64_t ctx = f[5];
     const std::uint64_t state = ctx ? rd64(ctx + 0x28) : 0, cb = ctx ? rd64(ctx + 8) : 0;
     const std::uint64_t cs = state ? rd64(state + 0x158) : 0;
@@ -6190,15 +6168,6 @@ std::uint64_t native_yebis_dispatch(const std::uint64_t* f) {
     }
     std::uint64_t block[64] = {};
     auto work = std::make_shared<yebis_bind::Work>();
-    if (mode == 1) {
-        // Predict, without moving YEBIS's rings or marks: the game's build follows.
-        yebis_bind::build_stage(state, 0, cs + 0x28, count, block, *work, true);
-        std::memset(t_yd_user, 0, sizeof(t_yd_user));
-        t_yd_written = yebis_bind::user_data(state, 0, cs + 0x28, count, block, t_yd_user);
-        t_yd_predicted = true;
-        g_yd_game.fetch_add(1, std::memory_order_relaxed);
-        return 0;
-    }
     if (!yebis_bind::build_stage(state, 0, cs + 0x28, count, block, *work, false)) {
         // Refused part way (no room for the windows): the stage is half built,
         // which the game's builder cannot finish either - count it; the
@@ -6255,21 +6224,6 @@ std::uint64_t native_yebis_dispatch(const std::uint64_t* f) {
     return 1;
 }
 
-// BBHOST_GX_YEBIS_DISPATCH=1: the user data the game's writers set for the
-// YEBIS dispatch about to be tokenized, against what ours predicted.
-void check_yebis_dispatch(const std::uint32_t* user, std::uint32_t loaded) {
-    if (!t_yd_predicted) return;
-    t_yd_predicted = false;
-    g_yd_checked.fetch_add(1, std::memory_order_relaxed);
-    for (std::uint32_t k = 0; k < loaded && k < 16; ++k) {
-        if (!((t_yd_written >> k) & 1)) continue;
-        g_yd_slots.fetch_add(1, std::memory_order_relaxed);
-        if (user[k] == t_yd_user[k]) continue;
-        if (g_yd_slots_differ.fetch_add(1, std::memory_order_relaxed) < 8) {
-            host_log("gx-dispatch: YEBIS's dispatch user data s[%u]: the game's writers 0x%08x, ours 0x%08x", k, user[k], t_yd_user[k]);
-        }
-    }
-}
 void report_state_packets() {
     std::uint64_t calls = 0, dwords = 0;
     std::string by_kind;
@@ -6338,19 +6292,15 @@ void report_dispatch_tokens() {
         }
         host_log("gx-dispatch: compute records taken at %llu dispatches through GX's compute commit; not taken:%s",
                  static_cast<ull>(g_cs_records_taken.load()), missed.empty() ? " none" : missed.c_str());
-        if (g_yd_native.load() || g_yd_game.load() || g_yd_refused.load()) {
-            host_log("gx-dispatch: YEBIS's compute passes from YEBIS's state (BBHOST_GX_YEBIS_DISPATCH=%d): %llu as tokens with stage 0 "
-                     "built by ours, %llu left to the game's method and its constant engine (%llu checked against ours: %llu user-data "
-                     "slots, %llu differing), %llu refused (a table ours does not know, or no room for its windows)",
-                     g_yebis_dispatch, static_cast<ull>(g_yd_native.load()), static_cast<ull>(g_yd_game.load()),
-                     static_cast<ull>(g_yd_checked.load()), static_cast<ull>(g_yd_slots.load()), static_cast<ull>(g_yd_slots_differ.load()),
-                     static_cast<ull>(g_yd_refused.load()));
+        if (g_yd_native.load() || g_yd_refused.load()) {
+            host_log("gx-dispatch: YEBIS's compute passes from YEBIS's state: %llu as tokens with stage 0 built by ours, %llu refused (a "
+                     "table ours does not know, or no room for its windows)",
+                     static_cast<ull>(g_yd_native.load()), static_cast<ull>(g_yd_refused.load()));
         }
         if (g_tc_dispatches.load()) {
-            host_log("gx-dispatch: GPU particle counters taken with the token from the UAVs (BBHOST_GX_TOKEN_COUNTERS=%d): %llu counting "
-                     "dispatches, %llu counters (%llu set to an initial count, %llu kept), %llu UAV slots with no view; the moves through "
-                     "GDS %s",
-                     g_token_counters, static_cast<ull>(g_tc_dispatches.load()), static_cast<ull>(g_tc_counters.load()),
+            host_log("gx-dispatch: GPU particle counters taken with the token from the UAVs: %llu counting dispatches, %llu counters "
+                     "(%llu set to an initial count, %llu kept), %llu UAV slots with no view; the moves through GDS %s",
+                     static_cast<ull>(g_tc_dispatches.load()), static_cast<ull>(g_tc_counters.load()),
                      static_cast<ull>(g_tc_set.load()), static_cast<ull>(g_tc_kept.load()), static_cast<ull>(g_tc_no_view.load()),
                      g_gds_moves_nopped ? "not written" : "written");
         }
@@ -6666,7 +6616,7 @@ void hle_gx_trace_arm(GuestMemory* mem) {
     // over one that is placed.
     decomp_gx::g_yebis_draw_kind = kYebisDraw;
     decomp_gx::g_yebis_dispatch_kind = kYebisDispatch;
-    decomp_gx::g_yebis_dispatch_hooked = g_yebis_dispatch != 0;
+    decomp_gx::g_yebis_dispatch_hooked = true;
     decomp_gx::g_gx_hook_entry = host;
     auto* c = static_cast<std::uint8_t*>(page);
     int hooked = 0;
@@ -6674,8 +6624,6 @@ void hle_gx_trace_arm(GuestMemory* mem) {
         if (id == kUpdateSubresource && !g_gx_cost_enabled && !g_watch_update && !g_upload_census && !gxvk::census() &&
             !gxvk::watch_writes() && !cb_capture::check_on())
             continue;
-        if (id == kCopyStructureCount && !g_count_copies) continue;
-        if (id == kYebisDispatch && !g_yebis_dispatch) continue;
         // Every hook the loop arms is one a draw or a dispatch is drawn through: needed (the start's check). Ours on the
         // decomp list stands for it (1, which calls gx_hook; 2, its compare stand-in).
         g_hooks_wanted.emplace_back(kKindName[id]);
@@ -6786,7 +6734,7 @@ void hle_gx_trace_arm(GuestMemory* mem) {
         // YEBIS's tables come from its own state (its binder and its compute
         // passes ours) and Gnmx's draws are tokens. Its waits stay the game's
         // packets - their callers NOP over them (decomp/gx/constant_engine.cpp).
-        const bool ce_dead = g_cs_packets_dead && yebis_bind::mode() == 1 && g_yebis_dispatch == 2;
+        const bool ce_dead = g_cs_packets_dead && yebis_bind::mode() == 1;
         gnm_ce_configure(ce_dead);
         host_log("gx: the constant engine's counter steps are %s",
                  ce_dead ? "not written (nothing dumps its RAM); its waits, RAM writes and dumps are written" : "written, as all its packets");
@@ -6804,7 +6752,7 @@ void hle_gx_trace_arm(GuestMemory* mem) {
                  kept ? (std::string("; ") + std::to_string(kept) + " kept writing by BBHOST_CP_DEAD_KEEP").c_str() : "",
                  on && !context_dead ? "; the context-register writers write theirs (BBHOST_GX_SKIP_STATE_PACKETS=0)" : "");
     }
-    // BBHOST_GX_TOKEN_COUNTERS=2: the counters ride in the dispatch tokens, so
+    // The counters ride in the dispatch tokens, so
     // the DMA_DATA moves through GDS around a counting dispatch are not
     // written - the commit's load and the post's store, each one call of the
     // DMA writer whose result nothing reads, which is ours
@@ -6812,7 +6760,7 @@ void hle_gx_trace_arm(GuestMemory* mem) {
     // every compute-commit dispatch a token with its records (the defaults),
     // which is what carries them.
     {
-        const bool gds_dead = g_token_counters == 2 && g_ds_records_mode;
+        const bool gds_dead = g_ds_records_mode;
         gnm_dma_configure(gds_dead);
         g_gds_moves_nopped = gds_dead && gnm_dma_placed();
         if (gds_dead) {
@@ -6909,7 +6857,7 @@ void hle_gx_image_copy_token(std::uint64_t id) {
     host_gpu_copy_image_region(c);
 }
 
-bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t* src, bool* check) {
+bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t* src) {
     std::lock_guard<std::mutex> lk(g_count_copies_mu);
     const auto it = g_count_copy_records.find(id);
     if (it == g_count_copy_records.end()) {
@@ -6918,7 +6866,6 @@ bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t
     }
     *dst = it->second.dst;
     *src = it->second.src;
-    *check = g_count_copies == 1;
     g_count_copy_records.erase(it);
     return true;
 }
@@ -7306,11 +7253,9 @@ void report_clears_and_copies() {
              static_cast<ull>(g_fill_tokens.load()), static_cast<ull>(g_copy_calls.load()), static_cast<ull>(g_copy_tokens.load()),
              static_cast<ull>(g_icopy_calls.load()), static_cast<ull>(g_icopy_tokens.load()), static_cast<ull>(g_upload_calls.load()),
              static_cast<ull>(g_upload_tokens.load()), static_cast<ull>(g_wd_clear_tokens.load()));
-    if (g_count_copies) {
-        host_log("gx-count-copy: BBHOST_GX_COUNT_COPIES=%d: CopyStructureCount calls %llu, tokens %llu, refused %llu, not written %llu, "
-                 "unmatched %llu", g_count_copies, static_cast<ull>(g_cc_calls.load()), static_cast<ull>(g_cc_tokens.load()),
-                 static_cast<ull>(g_cc_refused.load()), static_cast<ull>(g_cc_unwritten.load()), static_cast<ull>(g_cc_unmatched.load()));
-    }
+    host_log("gx-count-copy: CopyStructureCount calls %llu, tokens %llu, refused %llu, not written %llu, unmatched %llu",
+             static_cast<ull>(g_cc_calls.load()), static_cast<ull>(g_cc_tokens.load()), static_cast<ull>(g_cc_refused.load()),
+             static_cast<ull>(g_cc_unwritten.load()), static_cast<ull>(g_cc_unmatched.load()));
     if (!g_clear_views) return;
     std::string refused;
     {
