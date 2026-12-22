@@ -38,9 +38,9 @@ takes its compute stage from the engine's objects at the call, as a draw does:
 the compute shader, its views, UAVs, samplers and constant buffers, from which
 the command processor builds the shader's user data, tables included - and,
 for the particles, each UAV's hidden counter: its word and the initial count
-the game set, as D3D11's `pUAVInitialCounts` (`BBHOST_GX_TOKEN_COUNTERS`). YEBIS's
+the game set, as D3D11's `pUAVInitialCounts`. YEBIS's
 passes are built from YEBIS's own state, as its draws are, and need no constant
-engine (`BBHOST_GX_YEBIS_DISPATCH`); GX's own resource passes take the user data
+engine; GX's own resource passes take the user data
 their writers set. The command processor keeps no register file and runs no
 dispatch or draw packet: a dispatch the hooks did not take is counted by
 reason on the exit report (none at the 12 places), and a packet a range still

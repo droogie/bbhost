@@ -5837,15 +5837,15 @@ bool snapshot_cs_records(std::uint64_t ctx, GxStageRecords& s, CsRecordsMiss* wh
 // -1 keeps the count the word holds), read by the commit at the call. So the
 // token carries {word, set to N or kept} for each, and the command processor
 // needs neither the moves nor its model of GDS.
-//   2 (default) the token's counters; the moves are not written (their two
-//     call sites, in the commit and the post, are patched out);
-//   1 (checks) the moves are written and walked, the counters bound from them
-//     as before, and the token's compared with them dispatch by dispatch;
-//   0 the moves alone, as before.
-const int g_token_counters = [] {
-    const char* e = std::getenv("BBHOST_GX_TOKEN_COUNTERS");
-    return e && e[0] ? std::atoi(e) : 2;
-}();
+//   2 the token's counters; the moves are not written (their two call
+//     sites, in the commit and the post, are patched out). The only mode now:
+//     1 (the moves written and walked, the token's compared with them) and 0
+//     (the moves alone) bound the counters from DMA_DATA packets, which no
+//     list carries since nothing walks the command buffers - every counting
+//     dispatch ran with no counter. Any other value is said once
+//     (hle_gx_trace_arm) and taken as 2.
+const char* const g_token_counters_asked = std::getenv("BBHOST_GX_TOKEN_COUNTERS");
+const int g_token_counters = 2;
 std::atomic<std::uint64_t> g_tc_dispatches{0}, g_tc_counters{0}, g_tc_set{0}, g_tc_kept{0}, g_tc_no_view{0};
 bool g_gds_moves_nopped = false;  // the two moves are not written (hle_gx_trace_arm)
 // The UAV counters of a dispatch through GX's compute commit, into d (true
@@ -6106,14 +6106,14 @@ const GpuDispatch* dispatch_token_impl(std::uint64_t id) {
 // built with yebis_bind as the draws' stages are, the user data comes from
 // what it resolved, the windows and the 0x30 dwords go on the GPU's timeline
 // at the token (dispatch_token_impl), and the method does not run.
-//   2 (default with the YEBIS flip and dispatch tokens): as above;
-//   1 (checks) ours predicts (yebis_bind's dry build), the game's method runs,
-//     and the user data its writers set is compared slot by slot with ours;
-//   0 the game's method.
-const int g_yebis_dispatch = [] {
-    const char* e = std::getenv("BBHOST_GX_YEBIS_DISPATCH");
-    return e && e[0] ? std::atoi(e) : 2;
-}();
+//   2 as above. The only mode now: 1 (ours predicts, the game's method runs
+//     and its writers' user data is compared with ours) and 0 (the game's
+//     method) left the pass's tables to the constant engine's dumps, which the
+//     command processor counts and does not run - the passes read slots
+//     nobody filled. Any other value is said once (hle_gx_trace_arm) and
+//     taken as 2.
+const char* const g_yebis_dispatch_asked = std::getenv("BBHOST_GX_YEBIS_DISPATCH");
+const int g_yebis_dispatch = 2;
 std::atomic<std::uint64_t> g_yd_native{0}, g_yd_game{0}, g_yd_refused{0}, g_yd_checked{0}, g_yd_slots{0}, g_yd_slots_differ{0};
 thread_local bool t_yd_predicted = false;
 thread_local std::uint32_t t_yd_user[16] = {};
@@ -6558,6 +6558,12 @@ std::uint8_t* emit_stub(std::uint8_t* c, std::uint64_t id, void* host, std::uint
 void hle_gx_trace_arm(GuestMemory* mem) {
     // GX's draws and dispatches are drawn from the engine's objects: every draw
     // the hooks take runs from its host-draw token, without its Gnm packets.
+    // Two switches that had check modes keep only the one that draws.
+    for (const auto& [name, asked] : {std::pair<const char*, const char*>{"BBHOST_GX_TOKEN_COUNTERS", g_token_counters_asked},
+                                      std::pair<const char*, const char*>{"BBHOST_GX_YEBIS_DISPATCH", g_yebis_dispatch_asked}}) {
+        if (asked && *asked && std::strcmp(asked, "2") != 0)
+            host_log("gx: %s=%s is not a mode any more (nothing walks the command buffers to feed it): 2, the only one", name, asked);
+    }
     g_slide = mem->slide;
     g_image_size = mem->size;
     {
@@ -6727,8 +6733,7 @@ void hle_gx_trace_arm(GuestMemory* mem) {
         gnm_dma_configure(gds_dead);
         g_gds_moves_nopped = gds_dead && gnm_dma_placed();
         if (gds_dead) {
-            host_log("gx: GPU particle counters in the dispatch tokens: the 2 moves through GDS %s (BBHOST_GX_TOKEN_COUNTERS=1 writes "
-                     "them and checks the tokens against them)",
+            host_log("gx: GPU particle counters in the dispatch tokens: the 2 moves through GDS %s",
                      g_gds_moves_nopped ? "not written (the DMA writer is ours)" : "written: the DMA writer is the game's");
         }
     }
