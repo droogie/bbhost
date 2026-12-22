@@ -59,6 +59,7 @@ struct Piece {
     std::atomic<u64> flip{0};
 };
 Piece g_pieces[kSegments * kPieces];
+std::atomic<u32> g_seg_cur[kSegments] = {};  // the piece each segment's writer began its lap in last
 std::atomic<u8*> g_ring{nullptr};
 std::atomic<u32> g_segments{0};
 
@@ -227,6 +228,7 @@ std::uint32_t capture(std::uint64_t cb, const std::uint64_t* dst, const std::uin
         p.serial.store(0, std::memory_order_relaxed);
         p.state.store(lap << 32, std::memory_order_release);
         w.owned = static_cast<int>(piece);
+        g_seg_cur[w.segment].store(piece, std::memory_order_relaxed);
         g_laps.fetch_add(1, std::memory_order_relaxed);
     }
     p.state.fetch_add(1, std::memory_order_acq_rel);
@@ -268,6 +270,13 @@ bool piece_live(std::uint32_t piece) {
     if (piece == kNone) return false;
     const Piece& p = g_pieces[piece & 0xffff];
     return ((p.state.load(std::memory_order_acquire) >> 32) & 0xffff) == (piece >> 16);
+}
+
+std::uint32_t pieces_before_reuse(std::uint32_t piece) {
+    if (piece == kNone) return kPieces;
+    const u32 index = piece & 0xffff;
+    const u32 cur = g_seg_cur[index / kPieces].load(std::memory_order_relaxed);
+    return (index % kPieces + kPieces - cur - 1) % kPieces;
 }
 
 void bound(std::uint32_t piece, std::uint64_t serial) {

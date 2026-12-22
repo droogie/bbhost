@@ -11270,6 +11270,7 @@ void submit_locked() {
     // their own) and the vertex and index copies this recording's draws read go first.
     VkCommandBuffer rings_xfer_cmd = VK_NULL_HANDLE;  // (on the transfer queue: rings_xfer)
     std::uint64_t rings_wait = 0;
+    homes_hoist_submit_locked();  // (the homes' copies put first or read since they waited: into the uploads)
     const VkCommandBuffer rings_cmd = staged_rings_submit_locked(&rings_xfer_cmd, &rings_wait);
     const VkCommandBuffer uploads = shadow_end_uploads_locked();
     const VkCommandBuffer cmds[2] = {uploads ? uploads : rings_cmd, g.cmd_};
@@ -15517,6 +15518,7 @@ bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
     // no version. A source in a home (its bytes on the GPU) goes to the GPU as it stands.
     if (gxvk_homes::bind_on()) {
         if (homes_meet_locked(src, bytes)) {
+            homes_hz_copy_source();  // (counted for BBHOST_GXVK_HOMES_WAIT's report)
             if (homes_meet_locked(dst, bytes)) return refuse(kCvOther);
         } else if (homes_meet_locked(dst, bytes)) {
             const CopyVersion* under = copy_version_over(src, bytes);
@@ -15955,8 +15957,10 @@ std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::ui
                 cb_capture::count(cb_capture::kUseHomeSettled);
                 continue;
             }
+            homes_hz_piece(piece);  // (a copy waiting until read holds its piece)
             const int r = homes_copy_in_locked(dst[i], bytes[i], g_capture_ring.buffer, ring_off, cb_capture::bytes_at(at[i]),
                                                g.in_transfer && homes_flush_deferred_now());
+            homes_hz_piece(cb_capture::kNone);
             if (r == kHomeCopyTaken) {
                 cb_capture::bound(piece, g.flushes);
                 cb_capture::count(cb_capture::kUseHomeNow);
@@ -16854,6 +16858,11 @@ void host_gpu_report() {
         }
         if (const std::string tw = twins_report(); !tw.empty()) host_log("%s", tw.c_str());
         // Stage 4b.3c's homes (host/gxvk_homes.h): one line each.
+        for (std::string hz = homes_hoist_report(); !hz.empty();) {
+            const std::size_t nl = hz.find('\n');
+            host_log("%s", hz.substr(0, nl).c_str());
+            hz = nl == std::string::npos ? std::string() : hz.substr(nl + 1);
+        }
         for (std::string hs = homes_report(); !hs.empty();) {
             const std::size_t nl = hs.find('\n');
             host_log("%s", hs.substr(0, nl).c_str());

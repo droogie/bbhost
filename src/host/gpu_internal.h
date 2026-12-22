@@ -3038,6 +3038,15 @@ void homes_begin_recording_locked();
 // (gxvk_homes::BindFall: today's path).
 enum { kHomeBound = 0, kHomePending = 1, kHomeFall = 16 };
 int homes_bind_locked(std::uint32_t handle, std::uint64_t base, std::uint64_t bytes, Located& out);
+// BBHOST_GXVK_HOMES_WAIT: the recording's copies into homes put first, or waiting until read, recorded into its uploads at its
+// submission; their lines for the report.
+void homes_hoist_submit_locked();
+std::string homes_hoist_report();
+// ...the ring piece of the copy-back the next homes_copy_in_locked takes (cb_capture::kNone after it): a copy waiting
+// until read holds it.
+void homes_hz_piece(std::uint32_t piece);
+// ...a copy token whose source lies in a home, counted (copy_version_make_locked).
+void homes_hz_copy_source();
 // Stage 4b.1b's splice (under g.mu): whether home `handle` still binds as a
 // list-mode draw bound it - live (or ended, within its grace), filled, and no
 // copy into it pending in this pass.
