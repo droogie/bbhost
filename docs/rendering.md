@@ -293,9 +293,12 @@ building at over 20 ms each on average (the driver compiles them; from its
 cache they take 2 to 5), or the pixel shader libraries building at over twice
 this device's own warm pace (`precompile-start.txt` beside the pipeline
 cache). On an RTX 4070 a first start without any cache showed the world
-after 15.5 s so, against 25.1 s waiting for every shader GX creates as well
-(`=all`), with as little lost to stalls in it (367 and 338 ms, the longest 70
-and 54; one run each).
+after 13.8 to 14.7 s so, against 24.5 to 25.5 s waiting for every shader GX
+creates as well (`=all`), and lost about as little to stalls in its first two
+places: 405 to 477 ms, the longest 80 to 93, against 385 to 427 and 55 to 57
+(three runs each, two of them with the workers of a 16-thread machine). A
+start after a driver update, the driver's own cache gone, showed it after
+13.2 and 15.1 s.
 With fewer than 256 recorded pipelines - a first start without the list - the
 created shaders stand for them: there a 10 s wait took the first frames'
 hitches from 2.2 s to 0.9 s and the Forbidden Woods' from 0.9 s to 0.8 s
