@@ -7912,8 +7912,30 @@ bool tess_native_first(const std::string& name) {
     return logged.insert(name).second;
 }
 
+// Whether a module declares a subgroup capability (OpCapability GroupNonUniform
+// and its kinds, 61-68, or the KHR, NV and rotate ones): the lifts emit
+// subgroup operations only in the stages the device runs them in
+// (gcn::set_subgroup_stages), but a module from elsewhere - DXC's - could.
+bool spirv_declares_subgroups(const std::vector<std::uint32_t>& w) {
+    for (std::size_t i = 5; i < w.size();) {
+        const std::uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (n == 0 || i + n > w.size()) break;
+        if (op == 17 && n >= 2) {  // OpCapability
+            const std::uint32_t c = w[i + 1];
+            if ((c >= 61 && c <= 68) || c == 4423 || c == 4431 || c == 5297 || c == 6026) return true;
+        } else if (op != 17 && op != 11 && op != 14 && op != 10) {
+            break;  // past the capabilities, extensions, imports and memory model at the module's head
+        }
+        i += n;
+    }
+    return false;
+}
+
 // A native hull pipeline's LS and hull: each lifted, or the pipeline is not
-// built (`why`) and the draws are not drawn. `vertex_input` is the LS's.
+// built (`why`) and the draws are not drawn. `vertex_input` is the LS's. A
+// stage whose module declares subgroup operations the device has not got in
+// that stage (gcn::subgroup_stages: lavapipe has them in fragment and compute
+// shaders alone) is refused; the lifts' modules declare none there.
 bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexInputPlan* vertex_input, std::string& why) {
     // On a worker, a recipe's copies (program_at is the command processor's);
     // in place, the programs themselves.
@@ -7968,6 +7990,10 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
             return false;
         }
         name_stage(lifted, ref, ls->name);
+        if (!(gcn::subgroup_stages() & VK_SHADER_STAGE_VERTEX_BIT) && spirv_declares_subgroups(lifted.spirv)) {
+            why = "LS " + ls->name + ": subgroup operations the device has not got in the vertex stage";
+            return false;
+        }
         if (first) {
             host_log("render: tessellation LS %s lifted as a native hull pipeline's vertex stage (%zu words; translated %zu, %zu buffers)",
                      ls->name.c_str(), lifted.spirv.size(), ref.spirv.size(), ref.buffers.size());
@@ -8027,6 +8053,10 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
             return false;
         }
         name_stage(lifted, ref, hs->name);
+        if (!(gcn::subgroup_stages() & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) && spirv_declares_subgroups(lifted.spirv)) {
+            why = "hull shader " + hs->name + ": subgroup operations the device has not got in the control stage";
+            return false;
+        }
         if (first) {
             host_log("render: hull shader %s lifted as a native hull pipeline's control stage (%zu words; translated %zu, %zu buffers)",
                      hs->name.c_str(), lifted.spirv.size(), ref.spirv.size(), ref.buffers.size());
@@ -24640,7 +24670,6 @@ bool gx_hull_layout(const GpuDraw& d, const GpuDrawInputs& gi, TessDraw& t) {
     const std::uint32_t ls_stride = ls[7], cp_stride = hs[12], npc = hs[11];
     if (hs[9] != in_cp || hs[10] != out_cp || in_cp != out_cp || in_cp < 1 || in_cp > 32) return false;
     if (!ls_stride || ls_stride % 16 || ls_stride > 0x400 || cp_stride % 16 || cp_stride > 0x400 || npc > 64) return false;
-    if (!(g.subgroup_stages & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) return false;  // exec is a ballot
     const std::uint32_t inputs = in_cp * ls_stride, outputs = out_cp * cp_stride, consts = npc * 16;
     // TessellationDataConstantBuffer for a threadgroup of one patch.
     const std::uint32_t tc[9] = {ls_stride, cp_stride, 1, inputs, consts, inputs + outputs, outputs, 0, hs[15]};
