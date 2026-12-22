@@ -517,6 +517,9 @@ def chunk_tour(plan, ch, args):
             lines.append("mark %s:view" % tag)
             lines.append("hold %.1f" % EST["twelve_hold"])
             lines.append("dump %s-view" % safe(tag))
+            # The host reads its requests ten times a second: a travel asked for in the next frame can have the screen
+            # black, but for the save's icon, before the picture is taken.
+            lines.append("hold 1.0")
         for s in it["stops"]:
             name = "%s:%s" % (tag, s["name"])
             lines.append("warp %s %.3f %.3f %.3f 0 %.1f" % (name, s["pos"][0], s["pos"][1], s["pos"][2], hold))
