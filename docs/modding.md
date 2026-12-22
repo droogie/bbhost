@@ -233,6 +233,7 @@ source ([decomp.md](decomp.md#gx-srcdecompgx)), make them possible. GX is
 the engine's Direct3D 11 layer - the game names the interfaces it is built
 on, `ID3D11DeviceContext`, `ID3D11CommandList` and the state objects - so
 the hooks speak its terms.
+
 - **Per pass.** Called as a recording thread finishes a command list and as
   the frame executes the lists, in order. Each list carries the targets it
   began and ended with, so in order they are the frame's passes: what wrote

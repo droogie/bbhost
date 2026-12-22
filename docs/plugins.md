@@ -1009,7 +1009,12 @@ The host zeroes it before each call and applies it to that draw alone:
 - `drop = 1`: the draw is not drawn (the engine's bookkeeping around it is).
 - `style`: `BB_DRAW_LINES`, `BB_DRAW_BLACK`, `BB_DRAW_SUBTRACT`,
   `BB_DRAW_DEPTH_ONLY`, `BB_DRAW_DEPTH_EQUAL` - the draw restyled as
-  `draw_style` restyles a plugin's own draws.
+  `draw_style` restyles a plugin's own draws. `BB_DRAW_LINES`'s lines do not
+  write the depth, which suits lines drawn over a picture; in a pass that fills
+  the G-buffer, whose lighting reads the depth, they vanish with the faces.
+  There a wireframe is the draw's rasterizer description with `fill` 1, made
+  with `draw_state_make` and given as `raster`: it writes the depth as the
+  faces did.
 - `blend`, `depth_stencil`, `raster`: other state, as an id another draw
   carried or one `draw_state_make(kind, desc, size)` made from a description
   of the plugin's own. Making one may take a lock: make them once, never per
