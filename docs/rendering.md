@@ -1386,7 +1386,12 @@ every read of a home, compares the bytes the GPU will hold there with those
 the order of the game's commands gives it - over the six places on lavapipe,
 312,968 reads, none different. Where the CPU settles the homes (above: an
 integrated GPU with the pool's segments off, as on a Steam Deck) it does
-nothing.
+nothing. Timed on the RTX 4070 (warm caches, two alternating runs each way),
+the GPU's time a frame was 2.5-3.3% lower at Central Yharnam, Cathedral Ward
+and the Forbidden Woods at 1080p uncapped and at Cathedral Ward at 3840x2160,
+where the GPU is the limit and the frame rate rose 2.5%; at 1080p it rose 1.8%
+at Central Yharnam and 0.4% at Cathedral Ward, and at the Forbidden Woods it
+was 2.7% lower, all of it from one of its two runs.
 
 The pool's splices give way to the run commit (`BBHOST_RUN_COMMIT`). Turned
 on by its setting, it keeps the homes off by default. On by Windows' default
