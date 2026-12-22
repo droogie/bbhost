@@ -192,8 +192,8 @@ struct Server {
                 ::sendto(fd[i], a.data(), a.size(), 0, reinterpret_cast<sockaddr*>(&from), fl);
                 if (other && check == Check::Open) {
                     const std::vector<std::uint8_t> b = answer(buf, ip, mport, false);
+                    ++second_answers;  // (before it is sent: the probe may return, and the test read this, right after)
                     ::sendto(fd[2], b.data(), b.size(), 0, reinterpret_cast<sockaddr*>(&from), fl);
-                    ++second_answers;
                 }
             }
         }
