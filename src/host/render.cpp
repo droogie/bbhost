@@ -28427,7 +28427,13 @@ static bool draw_impl(const GpuDraw& d) {
             if (cp && variant && !program_variant_find(*cp, gen, variant) && run_part_stop(kRunStopProgram)) return false;
         }
         for (int k = 0; k < 5; ++k) {
-            if (progs[k]) s.hlsl_salt[k] = variant ? program_variant_salt(*progs[k], gen, variant) : program_salt(*progs[k], gen);
+            if (!progs[k]) continue;
+            // The plain salt in either case: it keeps the program's generation
+            // current, which the pool's readers check before they take the
+            // program at all (program_find). A program only a variant's draws
+            // used stayed at an old generation, and the pool stopped at each.
+            const std::uint64_t plain = program_salt(*progs[k], gen);
+            s.hlsl_salt[k] = variant ? program_variant_salt(*progs[k], gen, variant) : plain;
         }
     }
     if (!s.gs && d.gx_objects && d.gx_objects->shader[3]) {
