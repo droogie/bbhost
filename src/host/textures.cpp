@@ -3319,14 +3319,24 @@ VkImageView level_alias_view(std::uint64_t base, const std::uint32_t* w, VkForma
 // roughness read the sharp ray march, and rough floors sparkled with the
 // reflected embers where the console shows a soft glow. The levels are found
 // above the target in memory, each exactly half the last (rounded down, not
-// below 1), and copied into the levels of one image at every bind; the view
-// spans as many as were found. BBHOST_RT_MIP_CHAIN=0: the target's one level.
+// below 1), and copied into the levels of one image; the view spans as many as
+// were found. BBHOST_RT_MIP_CHAIN=0: the target's one level.
+//
+// Copied when a level was written since the last copy (RtImage::last_write),
+// once a frame for that pyramid. It was copied at every bind, and with
+// reflections on every forward-drawn model binds it - each leaf off a bush the
+// player hits, 300 of them at once in the Hunter's Dream: the pass ended, the
+// GPU drained twice round nine or ten copies and the pass begun again for each
+// one, 8.5 -> 21 ms a frame on an RTX 5070 Ti (#290).
+// BBHOST_RT_MIP_CHAIN_REUSE=0: at every bind, as before; =2 (a test): one way
+// and the other, 32 flips each, for a profile to compare.
 struct RtMipChain {
-    RtImage img;                   // not in g_rts; img.base is a key of its own for g_rt_views
-    std::vector<VkImage> sources;  // the targets it was made from, level by level
+    RtImage img;                         // not in g_rts; img.base is a key of its own for g_rt_views
+    std::vector<VkImage> sources;        // the targets it was made from, level by level
+    std::vector<std::uint64_t> written;  // each one's last write as it was copied
 };
 std::map<std::tuple<std::uint64_t, std::uint32_t, int>, RtMipChain> g_rt_mip_chains;
-std::atomic<std::uint64_t> g_rt_mip_chain_copies{0};
+std::atomic<std::uint64_t> g_rt_mip_chain_copies{0}, g_rt_mip_chain_kept{0};  // binds that copied, and that found the copy good
 
 VkImageView rt_mip_chain_view(RtImage& rt, const std::uint32_t* w, std::uint32_t levels) {
     static const bool on = [] {
@@ -3395,14 +3405,31 @@ VkImageView rt_mip_chain_view(RtImage& rt, const std::uint32_t* w, std::uint32_t
         it = g_rt_mip_chains.emplace(key, nc).first;
         static std::atomic<int> logs{0};
         if (logs.fetch_add(1) < 16) {
-            host_log("texture: T# of %u levels over render target 0x%llx %ux%u format %d samples %u levels drawn as targets (copied at every bind)",
+            host_log("texture: T# of %u levels over render target 0x%llx %ux%u format %d samples %u levels drawn as targets (copied when one was drawn)",
                      levels, static_cast<unsigned long long>(rt.base), rt.width, rt.height, static_cast<int>(rt.format), n);
         }
     }
     RtMipChain& mc = it->second;
-    for (RtImage* f : found) {
-        if (f->view_clear) view_clear_apply_locked(*f, kVcwTexture);
+    static const int reuse = [] {
+        const char* e = std::getenv("BBHOST_RT_MIP_CHAIN_REUSE");
+        return e && *e ? std::atoi(e) : 1;
+    }();
+    const bool keep = reuse == 1 || (reuse == 2 && ((hle_video_flip_count() >> 5) & 1));
+    bool good = keep && mc.img.initialised && mc.written.size() == n;
+    for (std::uint32_t l = 0; l < n; ++l) {
+        if (found[l]->view_clear) {
+            view_clear_apply_locked(*found[l], kVcwTexture);
+            good = false;
+        }
+        good = good && mc.written[l] == found[l]->last_write;
     }
+    if (good) {
+        g_rt_mip_chain_kept.fetch_add(1, std::memory_order_relaxed);
+        g_last_view_no_memo = true;  // (a level drawn later is asked about at the next bind)
+        return render_target_view(mc.img, w, 0, 1, false, n);
+    }
+    mc.written.resize(n);
+    for (std::uint32_t l = 0; l < n; ++l) mc.written[l] = found[l]->last_write;
     begin_recording_locked();
     render_end_pass_locked();
     std::vector<VkImageMemoryBarrier> pre;
@@ -8087,6 +8114,9 @@ void textures_report() {
              static_cast<unsigned long long>(g_rt_region_packets.load()),
              static_cast<unsigned long long>(g_rt_smaller_than_tsharp.load()), static_cast<unsigned long long>(g_rt_reused_as_texture.load()),
              static_cast<unsigned long long>(g_rt_from_surface.load()), static_cast<unsigned long long>(g_rt_unlisted_reads.load()));
+    host_log("texture: T#s of several levels over levels drawn as targets: %zu chains, copied at %llu binds, the copy still good at %llu",
+             g_rt_mip_chains.size(), static_cast<unsigned long long>(g_rt_mip_chain_copies.load()),
+             static_cast<unsigned long long>(g_rt_mip_chain_kept.load()));
     host_log("texture: uploads from memory the GPU holds newer bits for (stale reads): %llu over drawn render targets, %llu over GPU-written "
              "textures (and %llu over a writer's memory holding newer bytes - its resource gone first, or theirs apart: not counted); T#s at a "
              "shader-written level read from the GPU image instead: %zu, %llu copies",

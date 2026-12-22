@@ -2154,6 +2154,20 @@ A Full size (the render size: the game's two `shr` by 1 left out of both
 target blocks) was added and taken out again on 2026-12-18: four times
 Half's pixels, too dear on the GPU (Kyo).
 
+The pass blurs its picture down a chain of targets, one a level (480x270 to
+1x1 at 1080p's Quarter), and the ambient pass and every model drawn forward
+read them as one texture of nine or ten levels, by the surface's roughness.
+The levels are images of their own here, so they are copied into the levels of
+one (`host/textures.cpp` `rt_mip_chain_view`) - when one of them was drawn
+since the last copy, once or twice a frame. It was at every bind: the render
+pass ended, the GPU drained on both sides of the copies and the pass begun
+again for each forward draw. Striking bushes in the Hunter's Dream, whose
+leaves are such draws, took an RTX 5070 Ti from 8.5 to 21 ms a frame that way,
+some 330 passes more (#290). On a Radeon 8060S at 1080p, 32 flips one way and
+32 the other in one run, the swings cost 6.46 ms of GPU time a frame before
+and 5.70 after, and the passes stay at 125 a frame, from 176
+(`BBHOST_RT_MIP_CHAIN_REUSE=0`: at every bind; `=2` alternates).
+
 Half's horizontal streaks (Kyo, 2026-12-18) come from the upscaler's jitter,
 not from the ray march. These are headless runs at 1080p with Half on, six
 frames 2 s apart in the same run. The measure is the high frequency between
