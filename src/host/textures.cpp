@@ -4403,17 +4403,19 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
         // moved past since it was refreshed still names its view: the splice
         // binds the commit only where the entry holds that view at the epoch of
         // its place (texture_view_splice_ok), and a set that held a view let go
-        // is dropped from the cache first.
+        // is dropped from the cache first. Whether a copy left unmade hides the
+        // image (BBHOST_COPY_ELIDE) is the splice's to say too: the ledger is
+        // the command processor's, and says nothing of a draw's place ahead of it.
         return [&]() __attribute__((noinline)) {
             const IdViewPub* const pub = id_view_pub(id);
             const VkImageView found = pub && pub->flags == flags ? pub->view : VK_NULL_HANDLE;
-            if (!found || copy_elide_live()) {
+            if (!found) {
                 g_list_image_stops[1].fetch_add(1, std::memory_order_relaxed);
-                // (BBHOST_GXVK_LISTS_TIMES: why - none published in its slot, other views' there, its own with other
-                // flags, or the copies being elided.)
+                // (BBHOST_GXVK_LISTS_TIMES: why - none published in its slot, other views' there, or its own with other
+                // flags.)
                 if (gxvk_lists::times()) {
                     const IdViewPub* const ways = g_id_views_pub[id & (kIdViewSlots - 1)];
-                    const int why = pub ? (found ? 3 : 2) : ways[0].id || ways[1].id ? 1 : 0;
+                    const int why = pub ? 2 : ways[0].id || ways[1].id ? 1 : 0;
                     g_list_view_stop_why[why].fetch_add(1, std::memory_order_relaxed);
                 }
                 run_part_stop(kRunStopImages);
@@ -4540,8 +4542,9 @@ bool texture_view_splice_ok(std::uint32_t id, std::uint8_t flags, VkImageView vi
     if (e.id != id || e.flags != flags) return no(kSpliceViewGone);
     if (e.epoch != static_cast<std::uint32_t>(g_view_epoch)) return no(kSpliceViewEpoch);
     if (e.view != view) return no(kSpliceViewOther);
-    const bool elided = !e.sf && copy_elide_live();  // (its image's source bound until a copy is made: in order)
-    if (elided) return no(kSpliceViewElided);
+    // A pending copy's destination has its source's image bound until the copy is made: in order. (Without stage 2 an
+    // entry keeps no base: any target's, then.)
+    if (!e.sf && copy_elide_live() && (!g_images_mode || copy_elide_hides(e.base))) return no(kSpliceViewElided);
     if (e.sf && e.sf->pending) return no(kSpliceViewPending);  // a made-ahead upload to record first
     const bool skip = e.fast && e.static_epoch == g_static_epoch &&
                       (g_images_mode == 2 || static_cast<std::int32_t>(static_cast<std::uint32_t>(g_coarse_ms) - e.recheck_ms) < 0) &&
@@ -4779,7 +4782,7 @@ bool sampler_fixes_on() {
 }
 
 std::atomic<std::uint64_t> g_list_image_stops[3] = {};  // stage 4b.1b's list mode: by words, a view by id not found, a sampler
-std::atomic<std::uint64_t> g_list_view_stop_why[4] = {};  // and the views by id not found: none, another view, other flags, elision
+std::atomic<std::uint64_t> g_list_view_stop_why[3] = {};  // and the views by id not found: none, another view, other flags
 VkSampler sampler_for(const std::uint32_t* s, bool compare) {
     if (t_run_draw && t_run_draw->list) {  // stage 4b.1b's list mode: the reader path (made in order)
         const VkSampler found = sampler_find(s, compare);

@@ -34472,8 +34472,7 @@ std::string host_gpu_lists_times_report(int part, std::uint64_t parked_ticks, st
             out += " " + std::string(kBuffersStopName[k]) + " " + std::to_string(g_buffers_why[k].load(std::memory_order_relaxed)) + ";";
         out += " views by id not found: none in the slot " + std::to_string(g_list_view_stop_why[0].load(std::memory_order_relaxed)) +
                "; another view " + std::to_string(g_list_view_stop_why[1].load(std::memory_order_relaxed)) + "; other flags " +
-               std::to_string(g_list_view_stop_why[2].load(std::memory_order_relaxed)) + "; elision " +
-               std::to_string(g_list_view_stop_why[3].load(std::memory_order_relaxed)) + ";";
+               std::to_string(g_list_view_stop_why[2].load(std::memory_order_relaxed)) + ";";
         out += " | in order, a run's first: no run open " + std::to_string(g_splice_census.first[0].load(std::memory_order_relaxed)) +
                "; another run open " + std::to_string(g_splice_census.first[1].load(std::memory_order_relaxed)) + "; split since, by kind:";
         for (int k = 0; k <= list_resolve::kSplits; ++k) {

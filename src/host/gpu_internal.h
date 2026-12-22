@@ -2788,7 +2788,7 @@ extern std::atomic<std::uint64_t> g_splice_view_again[2];  // resolved again: th
 // Stage 4b.1b's list mode: its draws' image stops, by kind (textures.cpp) - a view by its T#'s words, a view by
 // id not made yet, a sampler not made yet.
 extern std::atomic<std::uint64_t> g_list_image_stops[3];
-extern std::atomic<std::uint64_t> g_list_view_stop_why[4];  // (BBHOST_GXVK_LISTS_TIMES: the views by id not found, by why)
+extern std::atomic<std::uint64_t> g_list_view_stop_why[3];  // (BBHOST_GXVK_LISTS_TIMES: the views by id not found, by why)
 VkSampler sampler_find(const std::uint32_t* ssharp, bool compare);
 // `base` with `bias` added to its LOD bias (the upscaler's mip bias for the
 // 3D's materials), made once and kept; `base` itself for a bias of 0 or a
