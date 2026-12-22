@@ -1321,6 +1321,10 @@ if(UNIX)
   add_executable(import_prefetch_test tests/import_prefetch_test.cpp)
   target_include_directories(import_prefetch_test PRIVATE src)
   add_test(NAME import_prefetch_test COMMAND import_prefetch_test)
+  # The GPU particles' stages, by the switch and the GPU.
+  add_executable(particle_path_test tests/particle_path_test.cpp)
+  target_include_directories(particle_path_test PRIVATE src)
+  add_test(NAME particle_path_test COMMAND particle_path_test)
   # Whole spans or windows: the environment, the config, then the device and the platform.
   add_executable(import_mode_test tests/import_mode_test.cpp)
   target_include_directories(import_mode_test PRIVATE src)

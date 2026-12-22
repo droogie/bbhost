@@ -360,17 +360,27 @@ geometry shader and the copy shader the geometry shader's container carries.
 On the PS4 the export shader writes each point's attributes to a ring in
 memory, the geometry shader reads them there and writes its vertices to a
 second ring, and the copy shader exports those to the rasterizer. Neither ring
-exists on the host, and no geometry stage is used: the particles are drawn the
-way a PC engine draws them, as one vertex stage, on every device. The lifter
-lifts the export shader as a vertex stage, its ring stores its outputs, and
-the geometry shader as a geometry stage on a point: its ring loads are the
-point's inputs, its stores and emits the vertices, and a vertex's outputs what
-the copy shader exports of its dwords. A geometry shader that stores at an
-offset its compiler counts per lane (the standard particles') keeps that ring
-as an array in the invocation. The two lifts are then spliced into one vertex
-stage (`gcn/gs_vertex.h`). Each output vertex runs its particle's export
-shader, keeps the ring dwords in the invocation for the geometry shader's
-loads, and keeps the one emitted vertex it stands for - a particle's vertices
+exists on the host. The lifter lifts the export shader as a vertex stage, its
+ring stores its outputs, and the geometry shader as a geometry stage on a
+point: its ring loads are the point's inputs, its stores and emits the
+vertices, and a vertex's outputs what the copy shader exports of its dwords. A
+geometry shader that stores at an offset its compiler counts per lane (the
+standard particles') keeps that ring as an array in the invocation.
+
+Which stages then draw them is the GPU's (`host/particle_path.h`). RDNA under
+RADV - a Steam Deck - draws with the two as they are, a vertex and a geometry
+stage: each runs once a particle, and the hardware runs a geometry shader as
+part of its primitive shader. In Vicar Amelia's room, with 38,000 particles,
+that takes 1.2 ms of a Steam Deck's GPU a frame where the other way takes 8 to
+11: 61 fps against 38 to 43 at 1280x800. Every other GPU draws them the way a
+PC engine does, as one vertex stage, which was as fast on NVIDIA or faster and
+which AMD's own driver draws right on GCN too. `BBHOST_GX_PARTICLES=gs` or
+`=vs` takes one or the other on any GPU.
+
+For the one vertex stage the two lifts are spliced (`gcn/gs_vertex.h`). Each
+output vertex runs its particle's export shader, keeps the ring dwords in the
+invocation for the geometry shader's loads, and keeps the one emitted vertex
+it stands for - a particle's vertices
 are the most the geometry shader can emit on one path, eight for a standard
 particle, forty for a spark's trail of ten quads. The draw is indexed over a
 static list of each particle's triangles in the order its strips make them,
@@ -414,13 +424,12 @@ draw right, at the same GPU time in the world. `BBHOST_GFX_UNOPTIMIZED=0`
 turns that off, `=particles` turns it on on any device, and `=1` builds every
 whole graphics pipeline unoptimized (a diagnostic, and slower).
 
-`BBHOST_GX_PARTICLES=gs` is a debug switch for comparisons: the particles are
-drawn with the geometry shader's lift as a geometry stage and the export
-shader's as the vertex stage, as earlier versions drew them. On GCN under
-AMD's own driver (the proprietary one or AMDVLK: a GPU whose only subgroup
-size is 64, such as an RX 580) that path drew the Hunter's Dream's particles
-as long streaks across the screen, so those versions left the particles out
-there; the vertex stage draws them on every device.
+On GCN under AMD's own driver (the proprietary one or AMDVLK: a GPU whose only
+subgroup size is 64, such as an RX 580) the geometry stage drew the Hunter's
+Dream's particles as long streaks across the screen, so early versions left
+the particles out there; the vertex stage draws them on every device. The
+draw's own indirect arguments are what a geometry-stage draw reads, so neither
+the arguments' pass nor the emit gate's four vertices is needed for it.
 
 A compute shader is lifted against its dispatch's translation and binds
 exactly what that binds - the parameter block with the page table, the images
@@ -729,7 +738,7 @@ path at all:
 |---|---|
 | Draws | native: built from the engine's objects at a token |
 | Tessellated draws | native: host tessellation stages; the game's hull draws one lifted pipeline each |
-| Geometry-shader draws (the GPU particles) | native: the host's geometry stage, the PS4's two rings as stage inputs and outputs |
+| Geometry-shader draws (the GPU particles) | native: one vertex stage, or on RDNA under RADV the host's geometry stage, the PS4's two rings as stage inputs and outputs |
 | Post-processing (YEBIS) | native resource building; the game's shaders |
 | Menus (Scaleform) | native draw building from the HAL |
 | Fills and copies without a shader | recognised and performed directly |

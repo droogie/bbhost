@@ -459,11 +459,10 @@ struct GfxPipeline {
     // and buffers in set 4 (tess_set_layout); built whole, never a library.
     bool gs_native = false;
     ShaderStage gs_es;
-    // The GPU particles as one vertex stage (gcn/gs_vertex.h), the default: the
-    // ES and the GS spliced (gs_vs_module, gs_as_vs), drawn indexed over a
-    // static list of its particles' triangles (one strip each, or quads) with
-    // no geometry stage. BBHOST_GX_PARTICLES=gs, a debug switch, draws with
-    // the geometry stage above instead.
+    // The GPU particles as one vertex stage (gcn/gs_vertex.h), where the
+    // device draws them so (host/particle_path.h): the ES and the GS spliced
+    // (gs_vs_module, gs_as_vs), drawn indexed over a static list of its
+    // particles' triangles (one strip each, or quads) with no geometry stage.
     bool gs_as_vs = false;
     bool gs_es_input = false;  // its ES takes Vulkan vertex input (a triangle GS's: the OnePass cube shadows')
     VkShaderModule gs_vs_module = VK_NULL_HANDLE;
@@ -1319,7 +1318,7 @@ std::atomic<std::uint64_t> g_tess_native_refusals{0}, g_tess_native_waits{0};
 // VS/PS - one whose GS GX did not carry - by its GS program and ES, which
 // draws nothing (the ES exports no position).
 std::atomic<std::uint64_t> g_gs_drawn{0};
-// Of them, as one vertex stage (the default; not with BBHOST_GX_PARTICLES=gs):
+// Of them, as one vertex stage (host/particle_path.h):
 // the draws, the vertices they ran (their emitters' room, a particle's
 // vertices each) and the most particles one had room for.
 std::atomic<std::uint64_t> g_gs_vs_draws{0}, g_gs_vs_vertices{0};
@@ -7543,7 +7542,7 @@ static int gfx_unoptimized_mode() {
     return mode;
 }
 
-// ---- GPU particles as one vertex stage (BBHOST_GX_PARTICLES, gcn/gs_vertex.h) ----
+// ---- GPU particles as one vertex stage (host/particle_path.h, gcn/gs_vertex.h) ----
 // A lift's own words: the stage's module may be DXC's (BBHOST_HLSL).
 std::vector<std::uint32_t> lift_words_of(const ShaderStage& st) {
     std::vector<std::uint32_t> lift;
@@ -8881,11 +8880,13 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         if (vs_cacheable) cache_stage(vs_key, pl.vs.meta(), pl.vs.module, pl.vs.lifted);
     }
     // A camera draw's vertex snap (snap_stage): this stage - a vertex stage,
-    // or a tessellated draw's evaluation stage - or a geometry-shader draw's
-    // ES and GS spliced into one (build_gs_vertex_stage). Its own content key:
-    // no pipeline the manifest made unsnapped crosses over.
+    // or a tessellated draw's evaluation stage, or the particles' geometry
+    // stage - or a geometry-shader draw's ES and GS spliced into one
+    // (build_gs_vertex_stage). Its own content key: no pipeline the manifest
+    // made unsnapped crosses over.
     std::memcpy(pl.snap_cells, s.snap_cells, sizeof(pl.snap_cells));
-    if (look_twin(s.snap_cells) && (gs_lift || snap_stage(pl.vs, vs_key, s.snap_cells, vs_name, vs_cacheable)))
+    const bool particle_gs = gs_lift && s.prim == 1 && particle_path() == ParticlePath::kGs;
+    if (look_twin(s.snap_cells) && ((gs_lift && !particle_gs) || snap_stage(pl.vs, vs_key, s.snap_cells, vs_name, vs_cacheable)))
         pl.vs_key = fnv1a(s.snap_cells, sizeof(s.snap_cells), vs_key ^ kSnapSalt);
     // The cutaway per pixel (host/pixel_cutaway.h): the pixel stage's twin, or
     // a stage of the test alone for a draw with none. The characters and the
@@ -8931,15 +8932,18 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     if (gs_lift) {
         std::string why;
         if (!build_gs_es_stage(pl, s, vertex_input, why)) return fail("geometry-shader pipeline: " + why);
-        // The ES and the GS as one vertex stage, or the pipeline is not built
-        // (BBHOST_GX_PARTICLES=gs, a debug switch: with the geometry stage).
-        // A triangle GS (the OnePass cube shadows') keeps its geometry stage.
+        // Where the device draws the particles as one vertex stage
+        // (host/particle_path.h): the ES and the GS spliced, or the pipeline is
+        // not built. A triangle GS (the OnePass cube shadows') keeps its
+        // geometry stage.
         if (particle_path() == ParticlePath::kVs && s.prim == 1 && !build_gs_vertex_stage(pl, why))
             return fail("geometry-shader pipeline as a vertex stage: " + why);
-        if (pl.gs_as_vs && pl.gs_strip && particle_gate_on()) {
+        // (With the geometry stage the gate decides nothing drawn - the GS makes its own emits - but still names the
+        // standard particles, which the upscaler's camera leaves alone either way: draw_impl's `gate`.)
+        if (((pl.gs_as_vs && pl.gs_strip) || particle_gs) && particle_gate_on()) {
             const gcn::Program gp = gcn::decode(vs_words.data(), vs_words.size());
             const GsEmitGate gate = gs_emit_gate(gp, (s.vs_rsrc2 >> 1) & 0x1f);
-            if (gate.vertices >= 3 && gate.vertices < pl.gs_vertices) pl.gs_gate = gate;
+            if (gate.vertices >= 3 && gate.vertices < (particle_gs ? s.gs_max_vertices : pl.gs_vertices)) pl.gs_gate = gate;
         }
         std::lock_guard<std::mutex> lk(g_gs_mu);
         if (g_gs_pipelines.insert(pl.name).second) {
@@ -13279,7 +13283,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
             // The GPU particles: the ES and the GS as one vertex stage.
             stage(VK_SHADER_STAGE_VERTEX_BIT, pl.gs_vs_module);
         } else if (pl.gs_native) {
-            // BBHOST_GX_PARTICLES=gs: the ES the vertex stage, `vs` the GS.
+            // With their geometry stage (host/particle_path.h): the ES the vertex stage, `vs` the GS.
             stage(VK_SHADER_STAGE_VERTEX_BIT, pl.gs_es.module);
             stage(VK_SHADER_STAGE_GEOMETRY_BIT, pl.vs.module);
         } else {
@@ -17040,7 +17044,7 @@ void render_report() {
                      as_vs.empty() ? "none" : as_vs.c_str());
         }
         if (g_gs_vs_draws.load()) {
-            host_log("render: of them as one vertex stage (the GPU particles' default; BBHOST_GX_PARTICLES=gs draws them with the geometry "
+            host_log("render: of them as one vertex stage (BBHOST_GX_PARTICLES=gs draws them with the geometry "
                      "shader): %llu, their emitters' room %llu vertices, the most room %u particles; of a GS with an emit gate %llu with "
                      "it shut (a particle's first vertices drawn), %llu open, %llu whose gate was not read (BBHOST_GX_PARTICLE_GATE=0: "
                      "every one whole); ring bindings not looked up, as the stage stores nothing there: %llu",
@@ -30234,7 +30238,7 @@ static bool draw_impl(const GpuDraw& d) {
             if (gx_stage[0]) put_tess_constants(*gx_stage[0], t_tess->tess_vsharp, params.user_sgpr);
         }
         std::uint64_t gate_bases[16] = {};
-        const bool gate = st == 0 && pl.gs_as_vs && pl.gs_gate.vertices && meta.buffers.size() <= 16;
+        const bool gate = st == 0 && pl.gs_native && pl.gs_gate.vertices && meta.buffers.size() <= 16;
         // The upscaler's camera (upscale_pass.cpp): a draw into the G-buffer's
         // depth whose vertex stage reads the camera's view block is a camera
         // draw, the one kind the jitter moves - not a full-screen pass, which
@@ -31604,7 +31608,7 @@ static bool draw_impl(const GpuDraw& d) {
         // blends into the scene before them as a triangle list (b28f5a56+),
         // and stays out: what a layer that large adds would count as particles.
         const bool fx_patches = in.prim == 9 && (in.blend[0] & (1u << 30));
-        if (writes_scene && (pl.gs.module || pl.gs_as_vs || fx_patches) && upscale_particles_copy_due(scene_base)) {
+        if (writes_scene && (pl.gs.module || pl.gs_native || fx_patches) && upscale_particles_copy_due(scene_base)) {
             if (part) {
                 run_part_stop(kRunStopOrder);
                 return false;

@@ -94,6 +94,7 @@ void bb_cmd_pipeline_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPi
 
 #include "host/heap_compact.h"  // the compaction's blocks and items (global namespace)
 #include "host/gpu_markers.h"   // the ops between the draws, for a device-loss report (OpWindow below)
+#include "host/particle_path.h"  // which stages draw the GPU particles
 #include "host/heap_drain.h"    // the targets' drain and the keeper while the vertex copies are refused room
 
 namespace gpu {
@@ -2035,11 +2036,7 @@ bool indirect_clamp_locked(VkBuffer src, VkDeviceSize src_offset, std::uint64_t 
                            VkDeviceSize& offset);
 void indirect_clamp_retired_locked(std::uint64_t serial);
 std::string indirect_clamp_report();
-// BBHOST_GX_PARTICLES (gpu.cpp): how a draw that binds a geometry shader - the
-// GPU particles - is drawn: as one vertex stage that runs the export and
-// geometry shaders for each vertex (gcn/gs_vertex.h), on every device; =gs, a
-// debug switch, with the geometry shader.
-enum class ParticlePath : std::uint8_t { kGs, kVs };
+// How the GPU particles are drawn on this device (host/particle_path.h). Once the device is known (init_locked).
 ParticlePath particle_path();
 // render.cpp: the submission `serial` is done: the particles' argument lists
 // its passes read may be written again.
