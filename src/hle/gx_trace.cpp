@@ -4495,55 +4495,12 @@ std::atomic<std::uint64_t> g_state_packets_skipped[kKinds] = {};
 // game's NOP whatever the mode (the flips' pacing, render/cporder 6e70f0e).
 // BBHOST_CP_DEAD_KEEP=<i,j,...> (a bisection aid) keeps the writers at those
 // places in the table writing; BBHOST_DECOMP_OFF=<name> keeps the game's code.
-//
-// BBHOST_GX_DEAD_WRITERS=1 hooks the game's versions instead (the 8.3(g)
-// measurement: a prologue hook costs several times what the packet does - two
-// soaks with them on were no better than two without, their p95 16.4 and 16.7
-// ms against 14.0 and 15.8); with it, and with the census below, the decomp
-// leaves the game's in place.
-const bool g_dead_writers = [] {
-    const char* e = std::getenv("BBHOST_GX_DEAD_WRITERS");
-    return e && e[0] == '1';
-}();
 const int g_dead_packets = [] {
     const char* e = std::getenv("BBHOST_CP_DEAD_PACKETS");
     return e && e[0] ? std::atoi(e) : 1;
 }();
 constexpr std::size_t kDeadWriterCount = kGnmDeadWriterCount;
-std::atomic<std::uint64_t> g_dead_calls[kDeadWriterCount] = {};
 
-// BBHOST_CP_WRITERS=1 (census, off by default): who calls the Gnm writers of
-// the packets the command processor walks without drawing from them - the
-// labels and waits, the cache actions, the embedded data, the occlusion
-// queries, the shader prefetch and the dead context-register writers above -
-// by return address. A prologue hook on each, so only for the census (tens of
-// millions of calls a tour); with it the dead writers are not patched, so the
-// census sees what the game writes.
-struct CensusWriter {
-    std::uint64_t va;
-    std::uint8_t n;
-    std::uint8_t bytes[20];
-    const char* what;
-};
-const CensusWriter kCensusWriters[] = {
-    {0x14778f0, 14, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50}, "EVENT_WRITE_EOP"},
-    {0x1477b30, 14, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50}, "WAIT_REG_MEM"},
-    {0x1478320, 14, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x41, 0x89, 0xce}, "EVENT_WRITE_EOS"},
-    {0x14760c0, 14, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x41, 0x89, 0xd7}, "embedded data"},
-    {0x1477660, 16, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50, 0x49, 0x89, 0xd6, 0x41, 0x89, 0xf7}, "occlusion query"},
-    {0x2ab9850, 15, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x10}, "gx_context_apply_pending_flags"},
-};
-constexpr std::size_t kCensusWriterCount = sizeof(kCensusWriters) / sizeof(kCensusWriters[0]);
-const bool g_cp_writers = [] {
-    const char* e = std::getenv("BBHOST_CP_WRITERS");
-    return e && e[0] == '1';
-}();
-// [writer] -> caller -> calls; the dead writers follow the census writers.
-std::mutex g_cp_writers_mu;
-std::map<std::uint64_t, std::uint64_t> g_cp_writer_callers[kCensusWriterCount + kDeadWriterCount];
-std::atomic<std::uint64_t> g_cp_writer_calls[kCensusWriterCount + kDeadWriterCount] = {};
-constexpr std::uint64_t kCensusIdBase = kKinds + kDeadWriterCount;  // hook ids past the dead writers'
-const char* cp_writer_name(std::size_t i) { return i < kCensusWriterCount ? kCensusWriters[i].what : gnm_dead_writer(i - kCensusWriterCount).what; }
 // The dwords each setter writes, for the report (the packet plus its marker).
 std::uint8_t state_packet_dwords(Kind id) {
     switch (id) {
@@ -6245,36 +6202,6 @@ void report_state_packets() {
                  "no room for it)",
                  static_cast<ull>(g_cs_images.load()), static_cast<ull>(g_cs_images_failed.load()));
     }
-    std::uint64_t dead_calls = 0, dead_dwords = 0;
-    std::string dead_by;
-    for (std::size_t i = 0; i < kDeadWriterCount; ++i) {
-        const std::uint64_t n = g_dead_calls[i].load();
-        if (!n) continue;
-        dead_calls += n;
-        dead_dwords += n * gnm_dead_writer(i).dwords;
-        appendf(dead_by, " %s %llu;", gnm_dead_writer(i).what, static_cast<ull>(n));
-    }
-    if (dead_calls) {
-        host_log("gx-state: %llu dead packets not written (about %llu dwords, %.1f MiB):%s", static_cast<ull>(dead_calls),
-                 static_cast<ull>(dead_dwords), static_cast<double>(dead_dwords) * 4 / (1 << 20), dead_by.c_str());
-    }
-}
-
-// (BBHOST_CP_WRITERS) the packet writers' callers. What the dead writers
-// wrote is the decomp's report (decomp/gx/dead_packets.cpp).
-void report_cp_writers() {
-    if (!g_cp_writers) return;
-    std::lock_guard<std::mutex> lk(g_cp_writers_mu);
-    for (std::size_t i = 0; i < kCensusWriterCount + kDeadWriterCount; ++i) {
-        const std::uint64_t n = g_cp_writer_calls[i].load();
-        if (!n) continue;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> rows;
-        for (const auto& [caller, k] : g_cp_writer_callers[i]) rows.push_back({k, caller});
-        std::sort(rows.rbegin(), rows.rend());
-        std::string by;
-        for (std::size_t r = 0; r < rows.size() && r < 40; ++r) appendf(by, " 0x%llx %llu;", static_cast<ull>(rows[r].second), static_cast<ull>(rows[r].first));
-        host_log("cp-writers: %s: %llu calls from %zu callers:%s", cp_writer_name(i), static_cast<ull>(n), rows.size(), by.c_str());
-    }
 }
 
 void report_dispatch_tokens() {
@@ -6424,23 +6351,7 @@ void note_shader_created(int creator, std::uint64_t va, std::uint32_t size) {
 // Returns nonzero when the host did the method's work; the stub then returns
 // to the method's caller without running it.
 GUEST_ABI std::uint64_t gx_hook(std::uint64_t id, const std::uint64_t* f) {
-    if (id >= kKinds) {
-        const std::size_t i = static_cast<std::size_t>(id - kKinds);
-        if (i < kDeadWriterCount) {
-            // A dead packet writer (BBHOST_GX_DEAD_WRITERS=1).
-            g_dead_calls[i].fetch_add(1, std::memory_order_relaxed);
-            return 1;
-        }
-        // A census writer (BBHOST_CP_WRITERS): who called it; it runs.
-        const std::size_t w = i - kDeadWriterCount;
-        if (w >= kCensusWriterCount + kDeadWriterCount) return 0;
-        g_cp_writer_calls[w].fetch_add(1, std::memory_order_relaxed);
-        const std::uint64_t caller = bn(f[6]);
-        std::lock_guard<std::mutex> lk(g_cp_writers_mu);
-        std::map<std::uint64_t, std::uint64_t>& m = g_cp_writer_callers[w];
-        if (m.size() < 1024 || m.count(caller)) ++m[caller];
-        return 0;
-    }
+    if (id >= kKinds) return 0;  // (no hook has such an id)
     if (id == kCreateHullShader) {
         note_shader_created(4, f[3], static_cast<std::uint32_t>(f[2]));
         gx_objects_watch_creator(const_cast<std::uint64_t*>(f));  // the object gets an id at the return
@@ -6659,65 +6570,11 @@ void hle_gx_trace_arm(GuestMemory* mem) {
         ++hooked;
         if (!ours) g_hooks_placed.emplace_back(kKindName[id]);
     }
-    // A prologue hook on one of the writers below (the dead writers, the
-    // census writers): its stub, then a jump to it over the prologue.
-    const auto hook_writer = [&](std::uint64_t bn_va, std::uint8_t n, const std::uint8_t* bytes, std::uint64_t id, const char* what) {
-        Hook h{};
-        h.va = bn_va;
-        h.n = n;
-        std::memcpy(h.bytes, bytes, sizeof(h.bytes));
-        const std::uint64_t va = g_slide + (h.va - kPreferredGuestSlide);
-        if (va < mem->slide || va + h.n > mem->slide + mem->size) return false;
-        auto* p = static_cast<std::uint8_t*>(guest_ptr(*mem, va));
-        if (std::memcmp(p, h.bytes, h.n) != 0) {
-            host_log("gx: the writer of %s at 0x%llx does not start with the expected prologue; not hooked", what, static_cast<ull>(h.va));
-            return false;
-        }
-        const std::uint8_t* stub = c;
-        c = emit_stub(c, id, host, va + h.n, h);
-        const std::uint64_t lo = va & ~0xfffull, hi = (va + h.n + 0xfff) & ~0xfffull;
-        if (!guest_protect_rwx(mem, lo, hi - lo)) return false;
-        const std::uint64_t dest = reinterpret_cast<std::uint64_t>(stub);
-        p[0] = 0xff;
-        p[1] = 0x25;
-        std::memset(p + 2, 0, 4);
-        std::memcpy(p + 6, &dest, 8);
-        std::memset(p + 14, 0xcc, h.n - 14u);
-        guest_protect_rx(mem, lo, hi - lo);
-        return true;
-    };
-    int dead = 0;
-    for (std::size_t i = 0; g_dead_writers && i < kDeadWriterCount; ++i) {
-        const GnmDeadWriter& w = gnm_dead_writer(i);
-        if (!w.dead) continue;  // written whatever the mode (prepareFlip's reservation)
-        if (hook_writer(w.bn, w.n, w.bytes, kKinds + i, w.what)) ++dead;
-    }
-    if (g_dead_writers) host_log("gx: %d of %zu dead packet writers hooked; their packets are not written", dead, kDeadWriterCount);
-    // BBHOST_CP_WRITERS: the census writers, and the dead writers unless hooked above - not the ones the decomp list
-    // keeps ours whatever it is asked (the packet writers bbhost draws from: DecompFunction::required).
-    int census = 0, ours = 0;
-    for (std::size_t i = 0; g_cp_writers && i < kCensusWriterCount + kDeadWriterCount; ++i) {
-        const bool is_dead = i >= kCensusWriterCount;
-        if (is_dead && g_dead_writers) continue;
-        const std::uint8_t* bytes = is_dead ? gnm_dead_writer(i - kCensusWriterCount).bytes : kCensusWriters[i].bytes;
-        const std::uint64_t bn_va = is_dead ? gnm_dead_writer(i - kCensusWriterCount).bn : kCensusWriters[i].va;
-        const std::uint8_t n = is_dead ? gnm_dead_writer(i - kCensusWriterCount).n : kCensusWriters[i].n;
-        if (decomp_placed_at(bn_va)) {
-            ++ours;
-            continue;
-        }
-        if (hook_writer(bn_va, n, bytes, kCensusIdBase + i, cp_writer_name(i))) ++census;
-    }
-    if (g_cp_writers) {
-        host_log("gx: BBHOST_CP_WRITERS: %d of %zu packet writers hooked for the census (callers in the exit report); %d stay ours", census,
-                 kCensusWriterCount + kDeadWriterCount, ours);
-    }
     // BBHOST_CP_DEAD_PACKETS: what the dead writers - ours, on the decomp list
     // (decomp/gx/dead_packets.cpp) - write. Nothing (every draw is a token),
     // and for the context registers only while no check asks for them; the
     // game's packets for the writers BBHOST_CP_DEAD_KEEP names and the ones the
-    // table keeps. With the
-    // census or the hooks above the decomp left the game's versions in place.
+    // table keeps.
     {
         const bool on = g_dead_packets;
         const GnmDeadMode dead = g_dead_packets == 2 ? GnmDeadMode::kPoison : GnmDeadMode::kNothing;
@@ -7299,7 +7156,6 @@ void hle_gx_scaleform_report() {
     report_wrapper_draws();
     report_dispatch_tokens();
     report_state_packets();
-    report_cp_writers();
     report_clears_and_copies();
 }
 const GpuDispatch* hle_gx_dispatch_token(std::uint64_t id) { return dispatch_token_impl(id); }

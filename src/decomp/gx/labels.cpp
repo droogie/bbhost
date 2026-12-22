@@ -46,9 +46,8 @@
 // Leaves: entered straight from the game's code, they touch only the game's
 // memory. They are required (DecompFunction::required): the command processor
 // runs only what the host lists hold, so with the game's versions every label
-// and wait is lost and the game waits for ever - BBHOST_DECOMP=0,
-// BBHOST_DECOMP_OFF and the writers' census (BBHOST_CP_WRITERS=1, which
-// counts the callers of the game's other writers) leave them in place.
+// and wait is lost and the game waits for ever - BBHOST_DECOMP=0 and
+// BBHOST_DECOMP_OFF leave them in place.
 // BBHOST_DECOMP_COMPARE=1 runs the game's version of each in their place and
 // checks ours against every call (hosted).
 #include "core/thunk.h"
@@ -526,13 +525,7 @@ void report() {
 
 }  // namespace
 
-// Required: the census of who calls the packet writers (BBHOST_CP_WRITERS=1)
-// leaves these ours, and counts the callers of the writers that stay the game's.
 void decomp_gx_labels_add() {
-    if (const char* e = std::getenv("BBHOST_CP_WRITERS"); e && e[0] == '1')
-        host_log("decomp: BBHOST_CP_WRITERS=1: the %zu label and wait writers bbhost draws from stay ours; the census counts the "
-                 "callers of the game's other writers",
-                 static_cast<std::size_t>(kWriters));
     static void* const kOurs[kWriters] = {
         reinterpret_cast<void*>(&gnm_write_end_of_pipe_event),
         reinterpret_cast<void*>(&gnm_write_end_of_shader_event),

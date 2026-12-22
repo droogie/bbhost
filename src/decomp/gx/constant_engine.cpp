@@ -51,7 +51,7 @@
 // value). Leaves: entered straight from the game's code, they touch only the
 // game's memory and their own globals; BBHOST_DECOMP_COMPARE=1 runs the
 // game's version of each in their place and checks ours against every call
-// (hosted); with the writers' census (BBHOST_CP_WRITERS=1) the game's stay.
+// (hosted).
 #include "decomp/gx/constant_engine.h"
 
 #include "core/thunk.h"
@@ -324,7 +324,6 @@ void gnm_ce_configure(bool dead) {
 }
 
 void decomp_gx_constant_engine_add() {
-    if (const char* e = std::getenv("BBHOST_CP_WRITERS"); e && e[0] == '1') return;
     static void* const kOurs[kWriters] = {
         reinterpret_cast<void*>(&gnm_ce_reserve_const_ram),
         reinterpret_cast<void*>(&gnm_ce_wait_on_de_counter_diff),

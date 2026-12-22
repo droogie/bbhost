@@ -273,12 +273,6 @@ std::vector<std::string> decomp_placed_names() {
     return out;
 }
 
-bool decomp_placed_at(std::uint64_t bn) {
-    for (const Placed& p : g_placed)
-        if (p.fn->bn == bn) return true;
-    return false;
-}
-
 void decomp_report() {
     for (const Placed& p : g_placed) {
         if (p.fn->report) p.fn->report();

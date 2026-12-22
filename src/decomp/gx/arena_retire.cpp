@@ -129,8 +129,6 @@ void decomp_gx_arena_retire_settle(int requested, bool acquire_ours, bool early_
 }
 
 void decomp_gx_arena_retire_add() {
-    // The writers' census (BBHOST_CP_WRITERS=1) counts the game's end-of-pipe writer's callers: the game's stays.
-    if (const char* e = std::getenv("BBHOST_CP_WRITERS"); e && e[0] == '1') return;
     DecompFunction fn{"gx_command_arena_retire_chunk", "gx", 0x2ad3c80, kEntry, sizeof kEntry,
                       reinterpret_cast<void*>(&gx_command_arena_retire_chunk), DecompKind::Leaf};
     fn.report = &report;

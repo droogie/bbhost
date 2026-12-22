@@ -81,8 +81,6 @@ void decomp_install(ElfImage* image);
 // those placed, for the start's check (core/start_hooks.h). After decomp_install.
 std::vector<std::string> decomp_required_names();
 std::vector<std::string> decomp_placed_names();
-// Whether a function placed starts at `bn` (a Binary Ninja address).
-bool decomp_placed_at(std::uint64_t bn);
 bool decomp_comparing();
 // Whether a function on the list took the game's place, by its name: 0 not,
 // 1 ours, 2 its compare stand-in. After decomp_install.

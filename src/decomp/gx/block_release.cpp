@@ -213,9 +213,6 @@ void decomp_gx_block_release_settle(int requested, bool reclaim_ours) {
 }
 
 void decomp_gx_block_release_add() {
-    // The census of who calls the packet writers (BBHOST_CP_WRITERS=1) counts the
-    // game's end-of-pipe writer's callers by return address: the game's four stay.
-    if (const char* e = std::getenv("BBHOST_CP_WRITERS"); e && e[0] == '1') return;
     const DecompFunction fns[] = {
         {"gx_block_pool_release_node_push", "gx", 0x2aaa5a0, kEntryPush, sizeof kEntryPush,
          reinterpret_cast<void*>(&gx_block_pool_release_node_push), DecompKind::Leaf},
