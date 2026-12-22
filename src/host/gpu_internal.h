@@ -2294,6 +2294,11 @@ enum ViewClearWhy : int {
     kVcwCount
 };
 void view_clear_apply_locked(RtImage& r, int why = kVcwOther);
+// One of our own passes (the upscaler's, the reflections', frame generation's, a plugin's look) is about to read a target's
+// picture, or write into it, by its image, which no draw's bindings tell of: what is owed to the picture goes first - a copy
+// into it left unmade (BBHOST_COPY_ELIDE: its image holds an older picture until then), before a write one out of it too
+// (it takes the picture as it is now), then a clear (lazy clears).
+void target_direct_locked(RtImage& r, bool writes);
 void view_clears_flush_locked(int why = kVcwOther);
 // Images over memory the game has given to something newer. On the console a
 // render target, a copy's snapshot or a shader-written texture is only memory:

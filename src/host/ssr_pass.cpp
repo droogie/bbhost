@@ -558,9 +558,10 @@ bool ssr_pass_run_locked() {
     if (!composite) return false;
 
     begin_recording_locked();
-    for (RtImage* r : {scene, depth, normal, gloss, spec, ao, env}) {
-        if (r && r->view_clear) view_clear_apply_locked(*r);
+    for (RtImage* r : {depth, normal, gloss, spec, ao, env}) {
+        if (r) target_direct_locked(*r, false);
     }
+    target_direct_locked(*scene, true);
     render_end_pass_locked();
     if (depth->managed_layout) rt_set_layout_locked(*depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
     const VkImageLayout depth_layout = depth->managed_layout ? depth->layout : VK_IMAGE_LAYOUT_GENERAL;
@@ -804,7 +805,7 @@ void ssr_pass_capture_late_locked(RtImage& scene) {
     const std::uint64_t flip = hle_video_flip_count() + 1;
     if (!g_ready || scene.depth || !scene.view || scene.width != g_w || scene.height != g_h || g_cam_this.flip != flip) return;
     begin_recording_locked();
-    if (scene.view_clear) view_clear_apply_locked(scene);
+    target_direct_locked(scene, false);
     render_end_pass_locked();
     if (scene.managed_layout) rt_set_layout_locked(scene, VK_IMAGE_LAYOUT_GENERAL);
     VkCommandBuffer cb = g_cmd();

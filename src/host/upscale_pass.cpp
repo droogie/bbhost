@@ -2002,8 +2002,8 @@ void frame_alone_locked(RtImage& scene, RtImage& depth, const RtImage* glow, Hoo
     if (!render_hooks_registered()) return;  // frame info alone
     const bool depth_ok = depth_view_locked(depth);
     begin_recording_locked();
-    if (scene.view_clear) view_clear_apply_locked(scene);
-    if (depth_ok && depth.view_clear) view_clear_apply_locked(depth);
+    target_direct_locked(scene, true);  // (a hook may write into it)
+    if (depth_ok) target_direct_locked(depth, false);
     render_end_pass_locked();
     if (depth_ok && depth.managed_layout) rt_set_layout_locked(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
     HookImages& im = hf.images;
@@ -2057,7 +2057,7 @@ void upscale_velo_clear_locked(RtImage& velo) {
     }
     if (!velo.image) return;
     begin_recording_locked();
-    if (velo.view_clear) view_clear_apply_locked(velo);
+    target_direct_locked(velo, true);
     render_end_pass_locked();
     if (velo.managed_layout) rt_set_layout_locked(velo, VK_IMAGE_LAYOUT_GENERAL);
     VkCommandBuffer cb = g_cmd();
@@ -2111,7 +2111,7 @@ void upscale_particles_copy_locked(RtImage& scene) {
                  static_cast<unsigned long long>(scene.base), scene.width, scene.height, static_cast<int>(scene.format));
     }
     begin_recording_locked();
-    if (scene.view_clear) view_clear_apply_locked(scene);
+    target_direct_locked(scene, false);
     render_end_pass_locked();
     if (scene.managed_layout) rt_set_layout_locked(scene, VK_IMAGE_LAYOUT_GENERAL);
     VkCommandBuffer cb = g_cmd();
@@ -2157,7 +2157,7 @@ void upscale_velo_copy_locked(RtImage& velo) {
                  static_cast<unsigned long long>(velo.base), velo.width, velo.height, static_cast<int>(velo.format));
     }
     begin_recording_locked();
-    if (velo.view_clear) view_clear_apply_locked(velo);
+    target_direct_locked(velo, false);
     render_end_pass_locked();
     if (velo.managed_layout) rt_set_layout_locked(velo, VK_IMAGE_LAYOUT_GENERAL);
     VkCommandBuffer cb = g_cmd();
@@ -2320,8 +2320,8 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
         last_flip = flip;
     }
     begin_recording_locked();
-    if (scene.view_clear) view_clear_apply_locked(scene);
-    if (depth.view_clear) view_clear_apply_locked(depth);
+    target_direct_locked(scene, true);  // read, and the upscaler's picture put back into it
+    target_direct_locked(depth, false);
     render_end_pass_locked();
     if (depth.managed_layout) rt_set_layout_locked(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
     const VkImageLayout depth_layout = depth.managed_layout ? depth.layout : VK_IMAGE_LAYOUT_GENERAL;
@@ -2375,7 +2375,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
             velo_w = g_velo_copy.w;
             velo_h = g_velo_copy.h;
         } else if (RtImage* map = find_render_target(g_velo_base); map && map->image && map->view && !map->depth) {
-            if (map->view_clear) view_clear_apply_locked(*map);
+            target_direct_locked(*map, false);
             render_end_pass_locked();
             if (map->managed_layout) rt_set_layout_locked(*map, VK_IMAGE_LAYOUT_GENERAL);
             barrier(cb, map->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
@@ -2667,7 +2667,7 @@ void scene_dither_locked(RtImage& t, std::uint32_t bits) {
     const VkDescriptorSet set = alloc_set_locked(set_layout);
     if (!set) return;
     begin_recording_locked();
-    if (t.view_clear) view_clear_apply_locked(t);
+    target_direct_locked(t, true);
     render_end_pass_locked();
     VkCommandBuffer cb = g_cmd();
     const VkDescriptorImageInfo infos[3] = {
@@ -2747,7 +2747,7 @@ void upscale_pass_hudless_locked(RtImage& display) {  // `display`: the HUD's ta
         k.h = display.height;
     }
     begin_recording_locked();
-    if (display.view_clear) view_clear_apply_locked(display);
+    target_direct_locked(display, false);
     render_end_pass_locked();
     VkCommandBuffer cb = g_cmd();
     barrier(cb, display.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
@@ -2804,7 +2804,7 @@ void hud_hide_save_locked(RtImage& target) {
         g_hud_copy_h = target.height;
     }
     begin_recording_locked();
-    if (target.view_clear) view_clear_apply_locked(target);
+    target_direct_locked(target, false);
     render_end_pass_locked();
     VkCommandBuffer cb = g_cmd();
     barrier(cb, target.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
@@ -2842,7 +2842,7 @@ void hud_hide_restore_locked(RtImage& target) {
         g_hud_copy_format != target.format)
         return;
     begin_recording_locked();
-    if (target.view_clear) view_clear_apply_locked(target);
+    target_direct_locked(target, true);
     render_end_pass_locked();
     VkCommandBuffer cb = g_cmd();
     barrier(cb, target.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,

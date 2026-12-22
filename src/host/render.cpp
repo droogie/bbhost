@@ -17803,6 +17803,10 @@ void copy_elide_flush_locked() {
     if (!copy_elide_live()) return;
     g_elide.flush(copy_elide_make_locked);
 }
+void target_direct_locked(RtImage& r, bool writes) {
+    if (copy_elide_live()) copy_elide_touch_locked(r.base, writes ? copy_elide::kWrite : copy_elide::kReadOther);
+    if (r.view_clear) view_clear_apply_locked(r);
+}
 
 void copy_elide_bound_locked(std::uint64_t base) {
     if (!copy_elide_live()) return;
@@ -31812,7 +31816,11 @@ static bool draw_impl(const GpuDraw& d) {
                         run_part_stop(kRunStopOrder);
                         return false;
                     }
-                    upscale_pass_hudless_locked(*shown);
+                    // (A copy into the target left unmade, BBHOST_COPY_ELIDE:
+                    // the pass reads the picture in the copy's source, and the
+                    // target's own image still holds an older frame's.)
+                    RtImage* const unmade = copy_elide_live() ? copy_elide_source_locked(*shown) : nullptr;
+                    upscale_pass_hudless_locked(unmade ? *unmade : *shown);
                     static bool told = false;
                     if (!told)
                         host_log("framegen: a frame with no HUD drawn (flip %llu): the HUD's target 0x%llx as the display buffer's pass reads it "
