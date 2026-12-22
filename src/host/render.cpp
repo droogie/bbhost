@@ -802,14 +802,17 @@ std::atomic<std::uint64_t> g_token_draws_seen{0}, g_token_with_gx{0}, g_token_te
 // records (host_gpu_draw): its bindings its records mark as known memory are
 // copied as it records, with no lookup (resolve_stage_buffers, plan_vertex_input).
 thread_local bool t_mw_draw = false;
-thread_local std::uint8_t t_mw_lib = 0;  // its library (mw_native::kYebis, kScaleform)
+thread_local std::uint8_t t_mw_lib = 0;  // its library (mw_native::kYebis, kScaleform), or mw_native::kWrapper
 // Vertex records bound from a copy version and from a window: the copies whose place is not their record's low byte.
 std::atomic<std::uint64_t> g_vtx_off_low[2] = {};
 std::atomic<std::uint64_t> g_mw_draws{0}, g_mw_cb_known{0}, g_mw_index_known{0};
-// Vertex records of the middleware's draws by library (0 YEBIS, 1 Scaleform): copied as known memory, known but not
-// copied, not known (the mirrors' and the imports' way).
-std::atomic<std::uint64_t> g_mw_vertex_known[2] = {}, g_mw_vertex_known_failed[2] = {}, g_mw_vertex_unknown[2] = {};
-inline int mw_lib_index() { return t_mw_lib == mw_native::kScaleform ? 1 : 0; }
+// Vertex records of the middleware's draws by library (0 YEBIS, 1 Scaleform, 2 the wrapper's own): copied as known
+// memory, known but not copied, not known (the mirrors' and the imports' way).
+std::atomic<std::uint64_t> g_mw_vertex_known[3] = {}, g_mw_vertex_known_failed[3] = {}, g_mw_vertex_unknown[3] = {};
+inline int mw_lib_index() { return t_mw_lib == mw_native::kScaleform ? 1 : t_mw_lib == mw_native::kWrapper ? 2 : 0; }
+// A draw whose records may name known memory: a middleware draw from GX records, or the wrapper's own (its vertex
+// table's records, BBHOST_WRAPPER_KNOWN).
+inline bool known_copies_draw() { return t_mw_draw || t_mw_lib == mw_native::kWrapper; }
 // BBHOST_VPORT_SCISSOR=0 leaves viewport scissor 0 out of the draw scissor
 // (for frame comparisons); g_vport_narrowed counts draws it narrows.
 const bool g_vport_scissor = [] {
@@ -16753,15 +16756,17 @@ void render_report() {
                  static_cast<unsigned long long>(g_token_draws_seen.load()), static_cast<unsigned long long>(g_token_with_gx.load()),
                  static_cast<unsigned long long>(g_token_tess.load()));
     }
-    if (g_mw_draws.load()) {
+    if (g_mw_draws.load() || g_mw_vertex_known[2].load() || g_mw_vertex_unknown[2].load()) {
         using ull = unsigned long long;
         host_log("render: middleware draws from GX records (stage 7) %llu: constant buffers copied as known memory %llu, vertex records "
-                 "copied as known memory: YEBIS's %llu, Scaleform's %llu (known but not copied: %llu, %llu; not known, the mirrors' "
-                 "and the imports' way: %llu, %llu), index ranges by their copy %llu",
+                 "copied as known memory: YEBIS's %llu, Scaleform's %llu, the wrapper's own %llu (known but not copied: %llu, %llu, %llu; "
+                 "not known, the mirrors' and the imports' way: %llu, %llu, %llu), index ranges by their copy %llu",
                  static_cast<ull>(g_mw_draws.load()), static_cast<ull>(g_mw_cb_known.load()), static_cast<ull>(g_mw_vertex_known[0].load()),
-                 static_cast<ull>(g_mw_vertex_known[1].load()), static_cast<ull>(g_mw_vertex_known_failed[0].load()),
-                 static_cast<ull>(g_mw_vertex_known_failed[1].load()), static_cast<ull>(g_mw_vertex_unknown[0].load()),
-                 static_cast<ull>(g_mw_vertex_unknown[1].load()), static_cast<ull>(g_mw_index_known.load()));
+                 static_cast<ull>(g_mw_vertex_known[1].load()), static_cast<ull>(g_mw_vertex_known[2].load()),
+                 static_cast<ull>(g_mw_vertex_known_failed[0].load()), static_cast<ull>(g_mw_vertex_known_failed[1].load()),
+                 static_cast<ull>(g_mw_vertex_known_failed[2].load()), static_cast<ull>(g_mw_vertex_unknown[0].load()),
+                 static_cast<ull>(g_mw_vertex_unknown[1].load()), static_cast<ull>(g_mw_vertex_unknown[2].load()),
+                 static_cast<ull>(g_mw_index_known.load()));
         if (const std::string mc = mw_copies::report(); !mc.empty()) host_log("render:   the middleware's geometry by its bytes: %s", mc.c_str());
         if (const std::string mk = mw_known_compare_report(); !mk.empty()) host_log("render:   %s", mk.c_str());
     }
@@ -16769,7 +16774,7 @@ void render_report() {
         // A vertex record bound from a copy off its own low byte: planned by where that copy lies. An error wherever a
         // compare runs (BBHOST_VERTEX_RECORDED=compare, BBHOST_SF_KNOWN_VERTEX=2).
         const std::uint64_t v = g_vtx_off_low[0].load(), w = g_vtx_off_low[1].load();
-        const bool compare = vertex_recorded_compare() || mw_native::sf_known_vertex() == 2;
+        const bool compare = vertex_recorded_compare() || mw_native::sf_known_vertex() == 2 || mw_native::wrapper_known() == 2;
         if (v || w || compare)
             host_log("render: vertex records bound from a copy off their own low byte: copy versions %llu, windows %llu%s",
                      static_cast<unsigned long long>(v), static_cast<unsigned long long>(w),
@@ -19777,7 +19782,8 @@ void mw_known_watch_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t 
     if (access_watch_known_on()) watch_window_open_locked(va, bytes, 0);
 }
 
-// BBHOST_SF_KNOWN_VERTEX=2 (compare): a Scaleform vertex record the old way binds - its mirror, a snapshot, in place -
+// BBHOST_SF_KNOWN_VERTEX=2, BBHOST_WRAPPER_KNOWN=2 (compare): a Scaleform vertex record or the wrapper's own draw's the
+// old way binds - its mirror, a snapshot, in place -
 // against the copy =1 makes: the bytes the draw reads [va, va + bytes) as they stand at its call, checked against what
 // the old way binds them from (a snapshot's copy in its ring; otherwise guest memory, which the mirror copies), and
 // the range against the draw's highest vertex read again from all its indices (the copy holds no vertex past it).
@@ -19801,7 +19807,7 @@ void mw_known_compare_locked(std::uint64_t va, std::uint64_t bytes, std::uint32_
         if (said++ < 8) {
             std::uint64_t k = 0;
             while (k < bytes && mine[k] == old_bytes[k]) ++k;
-            host_log("scaleform: known vertex compare: a %llu-byte record at 0x%llx DIFFERS from the old way's bytes (%s) at +%llu",
+            host_log("render: known vertex compare: a %llu-byte record at 0x%llx DIFFERS from the old way's bytes (%s) at +%llu",
                      static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(va), vertex_served_name(served),
                      static_cast<unsigned long long>(k));
         }
@@ -19827,7 +19833,7 @@ void mw_known_compare_locked(std::uint64_t va, std::uint64_t bytes, std::uint32_
         if (again > last) {
             static int said_past = 0;
             if (said_past++ < 8)
-                host_log("scaleform: known vertex compare: the draw's indices reach vertex %lld, past the %lld its copy holds (record 0x%llx)",
+                host_log("render: known vertex compare: the draw's indices reach vertex %lld, past the %lld its copy holds (record 0x%llx)",
                          static_cast<long long>(again), static_cast<long long>(last), static_cast<unsigned long long>(va));
         }
     }
@@ -19839,9 +19845,10 @@ std::string mw_known_compare_text() {
     using ull = unsigned long long;
     char b[512];
     std::snprintf(b, sizeof(b),
-                  "Scaleform's vertex records against the copies BBHOST_SF_KNOWN_VERTEX=1 makes (=2): against a snapshot's copy the "
-                  "same %llu, DIFFERING %llu; against guest memory (the mirror's source) the same %llu, DIFFERING %llu; the draw's "
-                  "highest vertex read again from every index: within the copy %llu, PAST it %llu; over 1 MiB, not compared %llu",
+                  "known memory's vertex records against the copies the default makes (BBHOST_SF_KNOWN_VERTEX=2: Scaleform's, "
+                  "BBHOST_WRAPPER_KNOWN=2: the wrapper's own): against a snapshot's copy the same %llu, DIFFERING %llu; against guest "
+                  "memory (the mirror's source) the same %llu, DIFFERING %llu; the draw's highest vertex read again from every index: "
+                  "within the copy %llu, PAST it %llu; over 1 MiB, not compared %llu",
                   static_cast<ull>(g_mcmp[kMcSnapSame].load()), static_cast<ull>(g_mcmp[kMcSnapDiffer].load()),
                   static_cast<ull>(g_mcmp[kMcGuestSame].load()), static_cast<ull>(g_mcmp[kMcGuestDiffer].load()),
                   static_cast<ull>(g_mcmp[kMcWithin].load()), static_cast<ull>(g_mcmp[kMcPast].load()), static_cast<ull>(g_mcmp[kMcLong].load()));
@@ -21596,7 +21603,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         std::uint64_t placed_need = need;  // what loc must hold (less than need only where a twin's edge cut it, below)
         int handle_result = -1;            // stage 1b's for the record (the import census)
         // (A middleware draw's record known by its records - stage 7's handle - is no GX buffer's: below.)
-        if (handles && !(t_mw_draw && o.vtx_handle[fe.slot] == mw_native::kKnownHandle)) {
+        if (handles && !(known_copies_draw() && o.vtx_handle[fe.slot] == mw_native::kKnownHandle)) {
             const std::uint64_t holder = o.vtx_obj[fe.slot];
             const std::uint32_t h = o.vtx_handle[fe.slot];
             const int r = !holder ? gxvk::kFallNoObject
@@ -21659,7 +21666,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         // snapshots' ring), shared by the record's elements, with no copy version, window, mirror or import to ask.
         // (A record the pool copied for its list - `listed` - is that copy already.)
         bool windowed = false, mirrored = false, snapped = listed;
-        if (!listed && t_mw_draw && o.vtx_handle[fe.slot] == mw_native::kKnownHandle) {
+        if (!listed && known_copies_draw() && o.vtx_handle[fe.slot] == mw_native::kKnownHandle) {
             const RecordShadow* had = nullptr;
             for (std::size_t k = 0; k < n_shadows; ++k) {
                 if (std::memcmp(shadows[k].w, w, 12) == 0) had = &shadows[k];
@@ -21684,7 +21691,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
             } else {
                 bump(g_mw_vertex_known_failed[mw_lib_index()]);
             }
-        } else if (!listed && t_mw_draw) {
+        } else if (!listed && known_copies_draw()) {
             bump(g_mw_vertex_unknown[mw_lib_index()]);
         }
         // Vertex data as recorded (host/vertex_recorded.h, BBHOST_VERTEX_RECORDED): a record of GX's data that changes -
@@ -22033,8 +22040,9 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
             if (rec_mode == vtx_recorded::Mode::kCompare && rec_cls >= 0 && !run_part() && !listed && record_bytes >= fe.offset + bytes)
                 recorded_compare_locked(rec_cls, false, record_va, read_bytes(), served_now, ns.whole.buffer ? ns.whole : loc);
             // BBHOST_SF_KNOWN_VERTEX=2: a Scaleform record the old way binds, against the copy =1 would make of it.
-            if (t_mw_draw && t_mw_lib == mw_native::kScaleform && mw_native::sf_known_vertex() == 2 && !run_part() && !listed &&
-                record_bytes >= fe.offset + bytes)
+            if (known_copies_draw() && !run_part() && !listed && record_bytes >= fe.offset + bytes &&
+                ((t_mw_lib == mw_native::kScaleform && mw_native::sf_known_vertex() == 2) ||
+                 (t_mw_lib == mw_native::kWrapper && mw_native::wrapper_known() == 2)))
                 mw_known_compare_locked(record_va, read_bytes(), stride, served_now, ns.whole.buffer ? ns.whole : loc);
             rs = &ns;
         }
@@ -26113,6 +26121,17 @@ bool host_gpu_draw(const GpuDraw& d) {
             t_mw_lib = 0;
         }
     } mw_draw(d.gx_objects && d.gx_objects->middleware && d.gx_objects->records, d.gx_objects ? d.gx_objects->middleware : 0);
+    // The wrapper's own draws (the gamma pass, the present draw): their vertex table's records and indices as known
+    // memory (BBHOST_WRAPPER_KNOWN) - the library mark alone, not a middleware draw's.
+    struct WrapperDraw {
+        const bool on;
+        explicit WrapperDraw(bool b) : on(b) {
+            if (on) t_mw_lib = mw_native::kWrapper;
+        }
+        ~WrapperDraw() {
+            if (on) t_mw_lib = 0;
+        }
+    } wrapper_draw(!mw_draw.on && d.gx_objects && d.gx_objects->state_from == kGxFromWrapper && mw_native::wrapper_known() != 0);
     const ResolveKind resolve_kind(d.gx_token ? (d.gx_token_kind ? d.gx_token_kind : "token draw") : "packet draw");
     // The windows given since the last draw are this one's (host_gpu_draw_window).
     t_draw_windows.swap(t_given_windows);
@@ -28477,10 +28496,18 @@ static bool draw_impl(const GpuDraw& d) {
                 if (geometry->vtx_ud == 0xff && g_vertex_table_from_memory &&
                     vertex_table_from_memory(fetch->words, fetch_hash, s.vs_user, *geometry, own_table)) {
                     geometry = &own_table;
+                    // The wrapper's own draw (BBHOST_WRAPPER_KNOWN=1): its table's records are its full-screen geometry,
+                    // written once - known memory, copied as the draw records (plan_vertex_input), not read in place.
+                    const bool known = t_mw_lib == mw_native::kWrapper && mw_native::wrapper_known() == 1;
+                    if (known) {
+                        for (std::uint32_t slot = 0; slot < 16; ++slot) {
+                            if ((own_table.vtx_valid >> slot) & 1) own_table.vtx_handle[slot] = mw_native::kKnownHandle;
+                        }
+                    }
                     // Vertex data as recorded (host/vertex_recorded.h): records from a table the game wrote name no GX
                     // buffer, and are read where they lie (or through the mirrors) when the GPU runs the draw - should one
                     // be a dynamic buffer's, a copy-back into it is left to the GPU until this recording has run.
-                    if (vertex_recorded_on()) {
+                    if (vertex_recorded_on() && !known) {
                         if (run_part_stop(kRunStopMirror)) return false;  // (a committed draw: in order, where its reads are noted)
                         for (std::uint32_t slot = 0; slot < 16; ++slot) {
                             if (!((own_table.vtx_valid >> slot) & 1)) continue;
@@ -32062,7 +32089,8 @@ static bool draw_impl(const GpuDraw& d) {
         // Stage 7 (host/mw_native.h): a middleware draw's indices - its library's bytes, final at the call (YEBIS's
         // IASetIndexBuffer keeps the address alone: no object to prove them by, so by their bytes) - from their copy
         // (mw_copies.cpp: made once), bound as a handle's copy is.
-        if (!by_handle && t_mw_draw && !d.indirect_va && index_bytes && index_bytes <= (1u << 16) && !(run && run->list)) {
+        if (!by_handle && (t_mw_draw || (t_mw_lib == mw_native::kWrapper && mw_native::wrapper_known() == 1)) && !d.indirect_va &&
+            index_bytes && index_bytes <= (1u << 16) && !(run && run->list)) {
             Located c;
             // (BBHOST_MW_COPIES=0, or none made: copied as the draw records, as its vertex records are.)
             if (mw_copies::make_locked(d.index_va, static_cast<std::uint32_t>(index_bytes), c, true) ||
