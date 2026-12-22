@@ -4,6 +4,7 @@
 
 #include "core/elf.h"
 #include "core/memory.h"
+#include "decomp/sfx/camera_quad.h"
 #include "engine/addr.h"
 #include "engine/patch_manifest.h"
 #include "hle/modules.h"
@@ -191,6 +192,7 @@ void settings_changed(const HostSettings& hs) {
         if (wide >= 0 || want_wide) patch_manifest_set_live("fov-uncap", want_wide, nullptr);
         wide = want_wide ? 1 : 0;
     }
+    decomp_sfx_camera_quad_fov(hs.fov_scale);
     const Scales k{hs.camera_distance_scale, hs.camera_height_scale, hs.fov_scale};
     std::lock_guard<std::mutex> lock(g_want_mu);
     if (k == g_want) return;  // another setting changed

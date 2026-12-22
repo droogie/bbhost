@@ -724,6 +724,7 @@ set(BBHOST_DECOMP_SOURCES
   src/decomp/sfx/step_gate.cpp
   src/decomp/sfx/node_update.cpp
   src/decomp/sfx/node_emit.cpp
+  src/decomp/sfx/camera_quad.cpp
   src/decomp/sync/adaptive_mutex.cpp
   src/decomp/sync/ez_work.cpp
   src/decomp/physics/ragdoll_drive.cpp
@@ -1421,6 +1422,10 @@ if(UNIX)
   target_include_directories(camera_settings_test PRIVATE src)
   target_link_libraries(camera_settings_test PRIVATE Threads::Threads)
   add_test(NAME camera_settings_test COMMAND camera_settings_test)
+  # The quads an effect fills the view with from the camera, in a wider view (decomp/sfx/camera_quad.h).
+  add_executable(camera_quad_test tests/camera_quad_test.cpp)
+  target_include_directories(camera_quad_test PRIVATE src)
+  add_test(NAME camera_quad_test COMMAND camera_quad_test)
   # Scaleform's font-handle set removed by the handle's own pointer (engine/font_handle_set.h)
   # against models of the game's add, lookup and removal: the stock game's tables the same, two
   # handles of one name (a live Text scale change) without the use-after-free.

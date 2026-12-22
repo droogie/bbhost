@@ -110,6 +110,9 @@ void host_settings_listen(HostSettingsListener fn) { store().listen(fn); }
 // The built-in fov-uncap patch put in or taken out (engine/patch_manifest.h):
 // nothing to patch here, the test's table is ours.
 bool patch_manifest_set_live(const std::string&, bool, std::string*) { return true; }
+// The effects that fill the view from the camera (decomp/sfx/camera_quad.h): the last scale they were given.
+float g_quads_fov = 0.0f;
+void decomp_sfx_camera_quad_fov(float scale) { g_quads_fov = scale; }
 bool host_read_safe(const void* addr, void* out, std::size_t n) {
     std::memcpy(out, addr, n);  // the tables here are all ours
     return true;
@@ -153,6 +156,7 @@ int main() {
     CHECK(views_until(g_table, 8));
     CHECK(g_scans.load() == 1);
     CHECK(field(g_table, 0, 0xc) == 3 && field(g_table, 0, 0x14) == 53.75f);
+    CHECK(g_quads_fov == 1.25f);  // the effects on the camera have the field of view's scale too
     CHECK(field(g_table, 1, 0) == 8 && field(g_table, 1, 0x14) == 53.75f);
 
     // Nothing changed: a thousand views write nothing and look for nothing.

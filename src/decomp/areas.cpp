@@ -44,6 +44,7 @@ void decomp_sfx_ribbons_add();         // sfx/ribbons.cpp: the effect ribbons' w
 void decomp_sfx_step_gate_add();       // sfx/step_gate.cpp: the effects' frames between whole steps
 void decomp_sfx_node_update_add();     // sfx/node_update.cpp: the effects' node update
 void decomp_sfx_node_emit_add();       // sfx/node_emit.cpp: the effects' node emission
+void decomp_sfx_camera_quad_add();     // sfx/camera_quad.cpp: the quads an effect fills the view with, from the camera
 void decomp_adaptive_mutex_add();      // sync/adaptive_mutex.cpp: DLAdaptiveMutex::Lock
 void decomp_ez_work_add();             // sync/ez_work.cpp: CSEzWork::ProcessOne - the work pools' job pop, and their node caches
 void decomp_physics_ragdoll_drive_add();  // physics/ragdoll_drive.cpp: the ragdoll keyframe controller's drive, by the frame clock's step
@@ -90,6 +91,7 @@ void decomp_add_areas() {
     decomp_sfx_ribbons_add();
     decomp_sfx_step_gate_add();
     decomp_sfx_node_update_add();
+    decomp_sfx_camera_quad_add();
     decomp_sfx_node_emit_add();
     decomp_adaptive_mutex_add();
     decomp_ez_work_add();
