@@ -912,11 +912,32 @@ squeezed into single refreshes. At 60 + 60 on a 180 Hz VRR display
 off their 8.3 ms 12-19% before, 3.3-3.5% after (120 without frame generation:
 2.7%), the 99th percentile 17.7-17.8 ms before, 9.9-10.1 after, the GPU busy
 79% before, 65% after. `BBHOST_FG_COMPUTE_QUEUE=0` puts it back on the
-graphics family. Sharpness sharpens
-what TAA, FSR or DLSS gives. The game's own Anti-aliasing pass keeps to its
-setting while one of them runs: it comes after their picture and softens it a
-little, so Off is the crispest there (`BBHOST_UPSCALE_GAME_AA=0` turns the
-pass off by itself under an upscaler, as it was until v0.2.40).
+graphics family.
+
+AMD takes the HUD out of the two frames it works from with a picture bbhost
+hands it, the frame without its HUD. That picture is taken at the HUD's first
+draw, in the frame's order, however many threads record the frame; every 600
+frames the log says how many were (`framegen: the last 600 frames' HUD-less
+pictures`), and a frame without one can show as a dark flash.
+`BBHOST_FG_HUD_ORDER=0` judges each draw as it is recorded, as before. Three
+images at the window's size take turns holding it, so that a picture AMD still
+reads is not written over: `BBHOST_FG_HUDLESS_IMAGES=1` to `4` sets how many
+(each takes 33 MB of video memory at 3840x2160, 66 MB in HDR). And the first
+generated frame after generation comes back on - after a load, a menu, a switch
+back to the window - starts from nothing rather than from the picture before
+(`BBHOST_FG_RESET=0`: as before).
+
+Sharpness sharpens what TAA, FSR or DLSS gives, and leaves the particles -
+snow, ash, sparks - as they are: a small bright dot came out about twice as
+bright at 50%, on other pixels every frame, so the effects flickered
+(`BBHOST_SHARPEN_PARTICLES=1` sharpens them too). After a loading screen, or a
+menu with no 3D behind it, TAA, FSR and DLSS start again at the new place's
+first frame (`BBHOST_UPSCALE_GAP_RESET=0`: from the last frame before it).
+
+The game's own Anti-aliasing pass keeps to its setting while one of them runs:
+it comes after their picture and softens it a little, so Off is the crispest
+there (`BBHOST_UPSCALE_GAME_AA=0` turns the pass off by itself under an
+upscaler, as it was until v0.2.40).
 
 Character motion (PC Settings, or System > PC Upscaling in the game) is how the
 upscalers and frame generation follow the hunter, enemies and other moving
