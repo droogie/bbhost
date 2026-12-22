@@ -1628,6 +1628,11 @@ if(UNIX)
   add_executable(dds_read_test tests/dds_read_test.cpp)
   target_include_directories(dds_read_test PRIVATE src)
   add_test(NAME dds_read_test COMMAND dds_read_test)
+  # The mods folder's texture index with its watcher: a walk cut short keeps the index (tests/texture_mods_test.cpp).
+  add_executable(texture_mods_test tests/texture_mods_test.cpp src/engine/texture_mods.cpp)
+  target_include_directories(texture_mods_test PRIVATE src)
+  target_link_libraries(texture_mods_test PRIVATE Threads::Threads)
+  add_test(NAME texture_mods_test COMMAND texture_mods_test)
   # A YEBIS texture's update kept for the texture made for it (tests/tex_update_test.cpp).
   add_executable(tex_update_test tests/tex_update_test.cpp)
   target_include_directories(tex_update_test PRIVATE src)

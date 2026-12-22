@@ -1,0 +1,96 @@
+// The mods folder's texture index (engine/texture_mods.cpp) with its watcher running, on a folder of its own: a walk
+// cut short by an error (the textures folder briefly a file, as a share or a drive gone for a moment lists) keeps the
+// index - the files are not taken for removed, the epoch does not move. The watcher's pause is shortened
+// (BBHOST_TEX_MODS_PAUSE_MS).
+#include "engine/texture_mods.h"
+#include "engine/texture_origin.h"
+#include "host/dds.h"
+
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+// The game's side the index asks: a texture's pack and entry by its name id, and the thread calls.
+bool texture_name_of(std::uint32_t name, std::string* pack, std::string* entry) {
+    if (name != 1 && name != 2) return false;
+    *pack = "pack.tpf";
+    *entry = name == 1 ? "a" : "b";
+    return true;
+}
+void host_thread_set_name(const char*) {}
+void host_thread_background() {}
+
+namespace {
+
+int g_fail = 0;
+#define CHECK(c)                                                      \
+    do {                                                              \
+        if (!(c)) {                                                   \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
+            ++g_fail;                                                 \
+        }                                                             \
+    } while (0)
+
+namespace fs = std::filesystem;
+
+void write_dds(const fs::path& p, std::uint8_t fill) {
+    std::vector<std::uint8_t> block(8, fill);  // one BC1 block: a 4x4 texture, one level
+    const std::vector<std::uint8_t> f = gpu::dds::file(71, 4, 4, 1, 1, false, 8, 4, {{block.data(), block.size()}});
+    std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(f.data()), static_cast<std::streamsize>(f.size()));
+}
+
+template <class F>
+bool wait_until(F&& ok, int ms) {
+    for (int t = 0; t < ms; t += 10) {
+        if (ok()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return ok();
+}
+
+}  // namespace
+
+int main() {
+    setenv("BBHOST_TEX_MODS_PAUSE_MS", "40", 1);
+    const fs::path root = fs::temp_directory_path() / ("texture_mods_test-" + std::to_string(getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root / "textures" / "pack.tpf");
+    write_dds(root / "textures" / "pack.tpf" / "a.dds", 0x11);
+    write_dds(root / "textures" / "pack.tpf" / "b.dds", 0x22);
+
+    texture_mods::start(root.string(), {});
+    CHECK(texture_mods::on());
+    CHECK(wait_until([] { return texture_mods::source_for(1) != nullptr; }, 5000));
+    const auto a = texture_mods::source_for(1);
+    const auto b = texture_mods::source_for(2);
+    CHECK(a && b && texture_mods::current(*a) && texture_mods::current(*b));
+    if (!a || !b) {
+        std::printf("%d checks failed\n", g_fail);
+        return 1;
+    }
+
+    // A walk cut short: the textures folder is a file for a few walks, then the folder again.
+    const std::uint64_t e0 = texture_mods::epoch();
+    fs::rename(root / "textures", root / "textures.away");
+    std::ofstream(root / "textures") << "not a folder";
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    CHECK(texture_mods::epoch() == e0);           // nothing published
+    CHECK(texture_mods::current(*a));             // the index still has the files
+    CHECK(texture_mods::source_for(1) == a);
+    fs::remove(root / "textures");
+    fs::rename(root / "textures.away", root / "textures");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(texture_mods::epoch() == e0);           // the same files: no change either
+    CHECK(texture_mods::source_for(2) == b);
+
+    fs::remove_all(root);
+    std::printf(g_fail ? "%d checks failed\n" : "texture_mods_test: ok\n", g_fail);
+    return g_fail != 0;
+}

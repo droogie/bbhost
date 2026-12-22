@@ -37,6 +37,7 @@ struct Index {
 // What one walk found: the first walk's are the report's.
 struct Counts {
     std::uint64_t files = 0, folders = 0, named = 0, entries = 0, shadowed = 0, unreadable = 0, not_dds = 0, cut_short = 0;
+    std::string error;  // why a walk stopped part way (walk's false), for the log
     std::uint64_t refused[static_cast<int>(gpu::dds::Refusal::kCount)] = {};
     std::vector<std::string> refused_names;  // the first few
 };
@@ -51,7 +52,7 @@ std::set<std::uint32_t> g_failed;                                           // u
 Counts g_first;           // the first walk's (written before g_ready)
 std::uint64_t g_walk_ms = 0;
 // The replacements made into images: live counts and bytes (note_made).
-std::atomic<std::uint64_t> g_made{0}, g_live{0}, g_bytes{0}, g_game_bytes{0}, g_failed_reads{0}, g_changes{0};
+std::atomic<std::uint64_t> g_made{0}, g_live{0}, g_bytes{0}, g_game_bytes{0}, g_failed_reads{0}, g_changes{0}, g_walks_cut{0};
 std::atomic<std::int64_t> g_most_over{0};
 
 std::string lower(std::string s) {
@@ -89,14 +90,23 @@ std::int64_t mtime_of(const fs::directory_entry& e) {
 
 // One textures folder (`dir`, shown as `label`): its DDS files into `ix`, a name already there kept (the folders are
 // walked in the order that wins first). A file `known` holds unchanged (its length and time) keeps its Source - the
-// same object, which the images made from it keep - and its header is not read again.
-void walk(const fs::path& dir, const std::string& label, Index& ix, std::uint32_t& next_id, const Index* known, Counts& c) {
+// same object, which the images made from it keep - and its header is not read again. False: the walk stopped part
+// way, on an error listing the folder (a share or a drive gone for a moment) - what it found is not the folder's, and
+// the watcher keeps the index it has. A folder that is not there has no files (a pack removed, or none made).
+bool walk(const fs::path& dir, const std::string& label, Index& ix, std::uint32_t& next_id, const Index* known, Counts& c) {
     std::error_code ec;
     fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
-    if (ec) return;
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory) return true;
+        c.error = label + ": " + ec.message();
+        return false;
+    }
     ++c.folders;
     for (; it != end; it.increment(ec)) {
-        if (ec) break;
+        if (ec) {
+            c.error = label + ": " + ec.message();
+            return false;
+        }
         if (c.files >= kMaxFiles) {
             ++c.cut_short;
             break;
@@ -168,6 +178,7 @@ void walk(const fs::path& dir, const std::string& label, Index& ix, std::uint32_
             ++c.unreadable;
         }
     }
+    return true;
 }
 
 std::string counts_text(const Counts& c) {
@@ -217,7 +228,13 @@ std::size_t differences(const Index& a, const Index& b, std::size_t* added, std:
 // the index's and every texture of a name that has a file now (textures_follow_mods_locked). The first walk moves it too
 // when it found any file, for the textures made before it was done (the title's, a slow disk's). Anything thrown here
 // stops the watching, logged once, with the last index kept.
+// BBHOST_TEX_MODS_PAUSE_MS=<ms>: the pause between walks fixed at that (the unit test's, tests/texture_mods_test.cpp).
 std::chrono::steady_clock::duration pause_after(std::chrono::steady_clock::duration took) {
+    static const long fixed_ms = [] {
+        const char* e = std::getenv("BBHOST_TEX_MODS_PAUSE_MS");
+        return e ? std::atol(e) : 0L;
+    }();
+    if (fixed_ms > 0) return std::chrono::milliseconds(fixed_ms);
     return std::clamp<std::chrono::steady_clock::duration>(took * 50, std::chrono::seconds(2), std::chrono::seconds(30));
 }
 
@@ -233,13 +250,15 @@ void build(std::vector<std::pair<fs::path, std::string>> dirs) {
         auto t0 = std::chrono::steady_clock::now();
         auto ix = std::make_shared<Index>();
         std::uint32_t next_id = 1;
-        for (const auto& d : dirs) walk(d.first, d.second, *ix, next_id, nullptr, g_first);
+        for (const auto& d : dirs) walk(d.first, d.second, *ix, next_id, nullptr, g_first);  // (cut short: what it found, until a whole walk)
         auto took = std::chrono::steady_clock::now() - t0;
+        if (!g_first.error.empty()) host_log("texture mods: the first walk stopped part way (%s): the files found so far are used", g_first.error.c_str());
         g_walk_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(took).count());
         host_log("texture mods: %s; %llu ms; the folders are looked at again every %.0f s (less often for a very large pack)",
                  counts_text(g_first).c_str(), static_cast<unsigned long long>(g_walk_ms),
                  std::chrono::duration<double>(pause_after(took)).count());
         bool any = !ix->by_name.empty() || !ix->by_entry.empty();
+        bool cut_off = false;  // the last walk stopped part way (logged once a streak)
         std::shared_ptr<const Index> cur = ix;
         {
             std::lock_guard<std::mutex> lk(g_mu);
@@ -253,8 +272,20 @@ void build(std::vector<std::pair<fs::path, std::string>> dirs) {
             t0 = std::chrono::steady_clock::now();
             auto next = std::make_shared<Index>();
             Counts c;
-            for (const auto& d : dirs) walk(d.first, d.second, *next, next_id, cur.get(), c);
+            bool whole = true;
+            for (const auto& d : dirs) whole = walk(d.first, d.second, *next, next_id, cur.get(), c) && whole;
             took = std::chrono::steady_clock::now() - t0;
+            // A walk cut short by an error is not the folders' contents: the index stays as it is for this round (a
+            // pack on a share or a drive gone for a moment is not taken for removed files, to be made again after).
+            if (!whole) {
+                if (!cut_off) host_log("texture mods: a walk of the textures folders stopped part way (%s): the index stays as it is until "
+                                       "one reads them whole", c.error.c_str());
+                cut_off = true;
+                g_walks_cut.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            if (cut_off) host_log("texture mods: the textures folders are read whole again");
+            cut_off = false;
             std::size_t added = 0, removed = 0;
             const std::size_t changed = differences(*cur, *next, &added, &removed);
             if (!changed && !added && !removed) continue;
@@ -406,11 +437,13 @@ std::string report() {
     if (!g_ready.load(std::memory_order_acquire)) return std::string();
     char buf[400];
     std::snprintf(buf, sizeof(buf), "texture mods: %llu files indexed at the start (%llu by pack/entry, %llu by entry), %llu file changes "
-                  "picked up while the game ran; %llu textures replaced in all, %llu files unreadable when their texture was made",
+                  "picked up while the game ran; %llu textures replaced in all, %llu files unreadable when their texture was made; %llu "
+                  "walks stopped part way (the index kept)",
                   static_cast<unsigned long long>(g_first.named + g_first.entries), static_cast<unsigned long long>(g_first.named),
                   static_cast<unsigned long long>(g_first.entries), static_cast<unsigned long long>(g_changes.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(g_made.load(std::memory_order_relaxed)),
-                  static_cast<unsigned long long>(g_failed_reads.load(std::memory_order_relaxed)));
+                  static_cast<unsigned long long>(g_failed_reads.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_walks_cut.load(std::memory_order_relaxed)));
     std::string out = buf;
     const std::string m = memory_line();
     if (!m.empty()) out += "; " + m;
