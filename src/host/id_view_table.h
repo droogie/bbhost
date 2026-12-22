@@ -50,6 +50,41 @@ inline Entry& place(Entry* table, std::uint32_t id, std::uint32_t epoch) {
     return static_cast<std::int32_t>(other.refreshed - own.refreshed) < 0 ? other : own;
 }
 
+// A view that takes turns. Two targets a copy left unmade joins exchange their
+// images once a frame (render.cpp, BBHOST_COPY_ELIDE), so the view a target's
+// id names is one of two, the other one each frame. A pool's draw is recorded
+// ahead of the submitting thread, often before the exchange its place in the
+// frame comes after, and took the view from before it: found out where the
+// draw was to be spliced, and drawn again there in order.
+//
+// A publication keeps the view before (`alt`) and the frame it was made in,
+// and says whether the two take turns: a frame after the last change it
+// changed back. A draw called an odd number of frames after it then takes the
+// view before. A wrong guess is found as the old one was: the splice compares
+// the view the draw was recorded with against the one at its place.
+//
+// `p`: the publication about to be made (its view, slot and frame set); `was`:
+// the id's last one with the same flags, or null.
+template <class Pub>
+inline void follow_turns(Pub& p, const Pub* was) {
+    if (!was) return;
+    if (was->view == p.view) {
+        // Resolved again to the view it had. Within a frame nothing has moved; in a later one no exchange came between.
+        p.alt = was->alt;
+        p.alt_slot = was->alt_slot;
+        p.turns = was->turns && p.frame == was->frame;
+        return;
+    }
+    p.turns = was->alt == p.view && p.frame == was->frame + 1;
+    p.alt = was->view;
+    p.alt_slot = was->slot;
+}
+// Whether a draw called in frame `frame` takes the view before.
+template <class Pub>
+inline bool takes_alt(const Pub& p, std::uint32_t frame) {
+    return p.turns && ((frame - p.frame) & 1u) != 0;
+}
+
 // The places of a table whose entry names a render target's view: what an
 // exchange of two targets' images has to look through, instead of the whole
 // table. A place is noted when such an entry is written there; a sweep lets go

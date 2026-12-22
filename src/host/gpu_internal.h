@@ -1702,6 +1702,7 @@ struct ListNotes {
     std::uint64_t gx_lap[2] = {};
     std::uint64_t packet_index = 0;  // its token slot's list packet (recorder_list_packet)
     std::uint64_t call_flip = 0;     // its GX call's flip (the list arena's copies are shared within one)
+    std::uint32_t call_frame = 0;    // the game's frame of its GX call (GxDrawObjects::call_frame: which of two views that take turns)
     std::uint64_t set_key[2] = {};
     VkDescriptorSet set[2] = {};
     std::uint64_t set_serial[2] = {};  // stage 4b.2: the cached sets' making (a secondary binds the very set)
@@ -2800,6 +2801,8 @@ bool texture_key_dims_by_id(std::uint32_t id, std::uint8_t flags, bool depth, st
 void texture_key_dims_note(std::uint32_t id, std::uint8_t flags, std::uint32_t dim, bool arrayed);
 // BBHOST_GXVK_IMAGES as a number: 1 (the default) stage 2's handles, 0 (or census) today's path, 2 both, compared.
 int textures_images_mode();
+// The command processor recorded a frame's last command: the publications it makes from here are the next one's.
+void textures_frame_recorded();
 // Asks for the entry texture_view_by_id will read for `id` (the table is
 // larger than the caches; a draw asks for its views' entries together).
 void texture_view_by_id_prefetch(std::uint32_t id);

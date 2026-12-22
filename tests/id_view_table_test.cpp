@@ -9,6 +9,11 @@
 //    one refreshed longer ago goes, also across the recording number's wrap.
 //  - Against a model (a map of what was written last for each id and has not
 //    been written over since) over random ids, epochs and recordings.
+//  - A view that takes turns: with two images exchanged once a frame, a draw
+//    recorded any number of frames after the publication it reads gets the
+//    view (and slot) its own frame will have; one that never changes, changes
+//    now and then, or goes round three images is never guessed at, and a
+//    pattern broken for a frame is taken up again after it came back.
 //  - The list of targets' places: every live target entry's place is in it
 //    whatever was written over what, a sweep asks each place once, and lets go
 //    of exactly those not kept.
@@ -204,12 +209,80 @@ void test_targets() {
     CHECK(largest > 8);
 }
 
+struct Pub {
+    std::uint32_t view = 0, slot = 0, alt = 0, alt_slot = 0, frame = 0;
+    bool turns = false;
+};
+Pub publish(const Pub* was, std::uint32_t frame, std::uint32_t view) {
+    Pub p;
+    p.view = view;
+    p.slot = view + 1000;
+    p.frame = frame;
+    id_views::follow_turns(p, was);
+    return p;
+}
+std::uint32_t taken(const Pub& p, std::uint32_t frame) {
+    const bool alt = id_views::takes_alt(p, frame);
+    CHECK((alt ? p.alt_slot : p.slot) == (alt ? p.alt : p.view) + 1000);
+    return alt ? p.alt : p.view;
+}
+
+void test_turns() {
+    // Two images, one exchange a frame, across the frame number's wrap.
+    std::uint32_t frame = 0xfffffffau;
+    const auto view = [](std::uint32_t f) { return f & 1u ? 11u : 22u; };
+    Pub p = publish(nullptr, frame, view(frame));
+    CHECK(!p.turns && taken(p, frame + 1) == view(frame));
+    p = publish(&p, frame + 1, view(frame + 1));
+    CHECK(!p.turns);  // one change is no pattern
+    for (std::uint32_t f = frame + 2; f != frame + 40; ++f) {
+        p = publish(&p, f, view(f));
+        CHECK(p.turns);
+        for (std::uint32_t ahead = 0; ahead < 4; ++ahead) CHECK(taken(p, f + ahead) == view(f + ahead));
+        // Resolved again in its frame (every entry let go of): the same.
+        p = publish(&p, f, view(f));
+        CHECK(p.turns && taken(p, f + 1) == view(f + 1));
+    }
+    // No exchange for a frame: not guessed at, until it has come back twice.
+    p = publish(nullptr, 1, 11);
+    p = publish(&p, 2, 22);
+    p = publish(&p, 3, 11);
+    CHECK(p.turns);
+    p = publish(&p, 4, 11);
+    CHECK(!p.turns && taken(p, 5) == 11);
+    p = publish(&p, 5, 22);
+    CHECK(p.turns && taken(p, 6) == 11);  // (it kept the other: one change back is enough)
+    // A frame it was not bound in: from the next change on.
+    p = publish(&p, 7, 22);
+    CHECK(!p.turns);
+    p = publish(&p, 9, 11);
+    CHECK(!p.turns);
+    p = publish(&p, 10, 22);
+    CHECK(p.turns);
+    // Two exchanges in one frame: not turns by the frame.
+    p = publish(&p, 11, 11);
+    p = publish(&p, 11, 22);
+    CHECK(!p.turns && taken(p, 12) == 22);
+    // Never another view, and three in a round.
+    p = publish(nullptr, 1, 5);
+    for (std::uint32_t f = 2; f < 20; ++f) {
+        p = publish(&p, f, 5);
+        CHECK(!p.turns && taken(p, f + 1) == 5);
+    }
+    p = publish(nullptr, 1, 2);
+    for (std::uint32_t f = 2; f < 20; ++f) {
+        p = publish(&p, f, 1 + f % 3);
+        CHECK(!p.turns && taken(p, f + 1) == 1 + f % 3);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_places();
     test_model();
     test_targets();
+    test_turns();
     if (g_failures) return 1;
     std::printf("id_view_table_test: ok\n");
     return 0;

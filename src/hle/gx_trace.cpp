@@ -743,6 +743,7 @@ struct alignas(16) GxRec {
     std::int32_t sc[4] = {};
     std::uint64_t raster = 0;
     std::uint32_t blend_id = 0, ds_id = 0, raster_id = 0;  // engine/gx_state.h, at the call
+    std::uint32_t frame = 0;  // hle_gnm_flip_calls at the call
     bool gbuffer = false;  // restyled kGxDrawGbuffer at the call
     std::uint8_t style = 0;  // the plugin's style at the call (gx_draw_style_now)
     // The vertex-stage program's object (the domain shader's in a
@@ -2212,6 +2213,7 @@ void build_objects(const GxRec& r, GxDrawObjects& o) {
     o.state = r.state;
     o.caller = bn(r.ret);
     o.call_flip = r.flip;
+    o.call_frame = r.frame;
     for (int k = 0; k < 6; ++k) o.shader[k] = r.st[k].shader;
     o.blend_id = r.blend_id;
     o.depth_stencil_id = r.ds_id;
@@ -4109,6 +4111,7 @@ Why build(std::uint64_t gnm_ctx, std::uint64_t state, std::uint32_t index_count,
     o.caller = 0x15fbc40;  // yebis_gnm_draw_index, as the trace names the draw's site
     o.middleware = mw_native::kYebis;
     o.call_flip = hle_video_flip_count();
+    o.call_frame = static_cast<std::uint32_t>(hle_gnm_flip_calls());
     o.shader[0] = vs;
     o.shader[4] = ps;
     o.geometry = true;
@@ -5350,6 +5353,7 @@ bool build_scaleform_draw(Kind kind, const std::uint64_t* f, ScaleformDraw& d, S
     d.obj.indexed = indexed;
     d.obj.caller = kind == kScaleformDraw ? kSfHalDraw : kind == kScaleformDrawInstanced ? kSfHalDrawInstanced : kSfHalDrawAuto;
     d.obj.call_flip = hle_video_flip_count();
+    d.obj.call_frame = static_cast<std::uint32_t>(hle_gnm_flip_calls());
     d.obj.fetch_va = fetch;
     d.obj.vtx_ud = 0xff;
     if (indexed) {
@@ -5651,6 +5655,7 @@ int wrapper_draw(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
     d.obj.instances = w->instances ? w->instances : 1;
     d.obj.caller = caller;
     d.obj.call_flip = hle_video_flip_count();
+    d.obj.call_frame = static_cast<std::uint32_t>(hle_gnm_flip_calls());
     d.obj.vtx_ud = 0xff;
     if (kind == kEmitIndex2 || kind == kEmitIndex2b) {
         d.obj.indexed = true;
@@ -6483,6 +6488,7 @@ GUEST_ABI std::uint64_t gx_hook(std::uint64_t id, const std::uint64_t* f) {
         r.ctx = f[5];
         r.state = f[4];
         r.flip = flip;
+        r.frame = static_cast<std::uint32_t>(hle_gnm_flip_calls());
         r.arg[0] = f[3];
         r.arg[1] = f[2];
         r.arg[2] = f[1];

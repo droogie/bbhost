@@ -160,6 +160,7 @@ struct GxDrawObjects {
     // engine/gx_state.h ids, taken at the call while the objects were alive;
     // 0 where the registry did not know the object.
     std::uint32_t blend_id = 0, depth_stencil_id = 0, raster_id = 0;
+    std::uint32_t call_frame = 0;  // the game's frame the GX method was called in (hle_gnm_flip_calls: the frames handed over before)
     // A plugin's draw restyled into the G-buffer (kGxDrawGbuffer, API 19).
     bool gbuffer = false;
     // Stage 7 (host/mw_native.h): a middleware draw's objects - its library's

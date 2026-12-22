@@ -4488,17 +4488,22 @@ id_views::TargetPlaces<id_views::kPlaces> g_id_view_targets;  // those of render
 // cache_rw's lock and nowhere else: the command processor writes an entry's own line at every refresh (refreshed,
 // fast, static_epoch, recheck_ms, key_dim), and a reader on that line took it from the command processor's cache
 // each time.
-struct IdViewPub {
+struct alignas(64) IdViewPub {
     std::uint32_t id = 0, epoch = 0;
     VkImageView view = VK_NULL_HANDLE;
-    std::uint8_t flags = 0;
+    // The view before, the frame this one was published in, and whether a target's two take turns (id_views::follow_turns).
+    VkImageView alt = VK_NULL_HANDLE;
+    std::uint32_t alt_slot = 0, frame = 0;
     // What a pool's draw takes of the entry as it was made (the entry itself may hold another id by then).
-    bool target = false;  // no texture surface (a render target's view)
-    bool dims_ok = false, arrayed = false;
-    std::uint32_t dim = 0, slot = 0;
     std::uint64_t base = 0;
     std::uint64_t made = 0;  // its publication's number (the older way is published over)
+    std::uint32_t dim = 0, slot = 0;
+    std::uint8_t flags = 0;
+    bool target = false;  // no texture surface (a render target's view)
+    bool dims_ok = false, arrayed = false;
+    bool turns = false;
 };
+static_assert(sizeof(IdViewPub) == 64, "a publication is one line");
 // Two ways a set, as many as the places of the entries that share its bits:
 // with one, two views whose ids shared it took turns in it - each time the
 // other was published, a pool's draw of the first found another view there
@@ -4507,6 +4512,8 @@ constexpr std::size_t kIdViewWays = 2;
 constexpr std::size_t kIdViewSets = id_views::kPlaces / kIdViewWays;
 IdViewPub g_id_views_pub[kIdViewSets][kIdViewWays];
 std::uint64_t g_id_views_pub_made = 0;  // (the command processor's)
+std::atomic<std::uint32_t> g_cp_frame{0};  // the frames the command processor has recorded: the one it is in, as GxDrawObjects::call_frame counts them
+std::atomic<std::uint64_t> g_id_views_alt{0};  // a pool's draws that took the view before
 // The way that holds `id`'s publication, or null.
 inline const IdViewPub* id_view_pub(std::uint32_t id) {
     const IdViewPub* const ways = g_id_views_pub[id & (kIdViewSets - 1)];
@@ -4604,7 +4611,15 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
         // the command processor's, and says nothing of a draw's place ahead of it.
         return [&]() __attribute__((noinline)) {
             const IdViewPub* const pub = id_view_pub(id);
-            const VkImageView found = pub && pub->flags == flags ? pub->view : VK_NULL_HANDLE;
+            VkImageView found = pub && pub->flags == flags ? pub->view : VK_NULL_HANDLE;
+            std::uint32_t at = pub ? pub->slot : 0;
+            // (One of two targets that exchange their images once a frame, and this draw's place comes after the next
+            // exchange: the other view.)
+            if (found && id_views::takes_alt(*pub, t_run_draw->list->call_frame)) [[unlikely]] {
+                found = pub->alt;
+                at = pub->alt_slot;
+                g_id_views_alt.fetch_add(1, std::memory_order_relaxed);
+            }
             if (!found) {
                 g_list_image_stops[1].fetch_add(1, std::memory_order_relaxed);
                 // (BBHOST_GXVK_LISTS_TIMES: why - none published in its slot, other views' there, or its own with other
@@ -4618,7 +4633,7 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
                 return VkImageView{VK_NULL_HANDLE};
             }
             t_run_draw->list->note_view(id, flags, found, pub->target, w);
-            if (slot) *slot = pub->slot;
+            if (slot) *slot = at;
             if (base) *base = pub->base;
             dims_ok = pub->dims_ok;
             dim = pub->dim;
@@ -4720,6 +4735,11 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
             pub.dim = e.dim;
             pub.slot = e.slot;
             pub.base = e.base;
+            pub.frame = g_cp_frame.load(std::memory_order_relaxed);
+            if (pub.target) {
+                const IdViewPub* const was = id_view_pub(id);
+                id_views::follow_turns(pub, was && was->target && was->flags == flags ? was : nullptr);
+            }
             id_view_publish(pub);
         }
         if (slot) *slot = e.slot;
@@ -4810,6 +4830,8 @@ void texture_key_dims_note(std::uint32_t id, std::uint8_t flags, std::uint32_t d
 }
 
 int textures_images_mode() { return g_images_mode; }
+
+void textures_frame_recorded() { g_cp_frame.store(g_cp_frame.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
 
 void texture_view_by_id_prefetch(std::uint32_t id) { __builtin_prefetch(&g_id_views[id_views::own_place(id)]); }
 
@@ -4959,6 +4981,9 @@ std::string texture_view_by_id_report() {
     std::snprintf(buf, sizeof(buf), "views found by their shader-resource view's id %llu, resolved from the T# for a new id %llu",
                   static_cast<unsigned long long>(g_id_view_hits), static_cast<unsigned long long>(g_id_view_misses));
     std::string s = buf;
+    if (const std::uint64_t alt = g_id_views_alt.load(std::memory_order_relaxed)) {
+        s += "; a pool's draws given the other of two views that take turns " + std::to_string(alt);
+    }
     if (g_images_mode) {
         std::snprintf(buf, sizeof(buf), "; stage 2 (BBHOST_GXVK_IMAGES=%d): bindings that skipped their surface's refresh %llu; refreshes run "
                       "%llu for an image not static, %llu after the static epoch moved (%llu moves), %llu due again, %llu with a GX map pending",

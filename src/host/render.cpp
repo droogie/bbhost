@@ -34378,6 +34378,7 @@ void lists_commit(std::uint64_t id) {
     c.notes.clear();
     c.notes.packet_index = id & (kListCommits - 1);
     c.notes.call_flip = o.call_flip;
+    c.notes.call_frame = o.call_frame;
     // The thread's own, its fields set for each draw - all but the run commit's compare digest (2 KiB), which a
     // list-mode draw never writes or reads: one constructed for each draw spent ~0.25 us zeroing it.
     static thread_local RunDraw r;

@@ -13015,6 +13015,7 @@ std::string host_gpu_compile_report() {
 
 void host_gpu_frame_recorded() {
     override_data_latch();  // the plugins' shader data: the next frame reads what they wrote by now
+    textures_frame_recorded();
 }
 
 void host_gpu_submit() {
