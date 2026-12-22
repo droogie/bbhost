@@ -2594,6 +2594,12 @@ extern std::atomic<std::uint64_t> g_open_recording;
 extern thread_local std::uint64_t t_recorded_serial;  // the submission this thread last recorded into (the strict check)
 extern std::uint64_t g_draw_rec_next;
 
+// The words a module of the game's is handed to the driver as (host/fp_contract.h): `spirv` itself, or `own` filled with
+// `spirv` less its NoContraction decorations where BBHOST_FP_CONTRACT lets that kind of shader fuse a multiply and an
+// add. `compute`: a compute shader of the game's own (never a tessellated draw's vertex work, which makes positions).
+const std::vector<std::uint32_t>& driver_words(const std::vector<std::uint32_t>& spirv, std::vector<std::uint32_t>& own, bool compute);
+std::string fp_contract_report();  // the exit report's line; empty when off
+
 // A compute shader's pipeline at its first use, with or without the driver's
 // optimizer as BBHOST_CS_OPTIMIZE says (gpu.cpp). `standin`: it is the
 // unoptimized one, and the optimized one is being built on a bb-cs-optimize

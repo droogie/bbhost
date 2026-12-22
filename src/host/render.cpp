@@ -3402,9 +3402,11 @@ std::uint64_t module_spirv_hash(VkShaderModule m) {
     return it == g_module_spirv.end() ? 0 : it->second;
 }
 bool make_module(const std::vector<std::uint32_t>& spirv, VkShaderModule& out) {
+    std::vector<std::uint32_t> own;
+    const std::vector<std::uint32_t>& words = driver_words(spirv, own, false);
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    smci.codeSize = spirv.size() * 4;
-    smci.pCode = spirv.data();
+    smci.codeSize = words.size() * 4;
+    smci.pCode = words.data();
     const bool ok = vkCreateShaderModule(g.device, &smci, nullptr, &out) == VK_SUCCESS;
     if (ok && g_module_spirv_on) {
         std::vector<std::uint32_t> lift;

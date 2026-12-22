@@ -14,6 +14,7 @@
 #include "host/list_resolve.h"
 #include "host/tex_update.h"
 #include "host/foreign_hooks.h"
+#include "host/fp_contract.h"
 #include "host/draw_capture.h"
 #include "host/gpu_catch_up.h"
 #include "host/gpu_internal.h"
@@ -7176,14 +7177,16 @@ std::shared_ptr<ComputeLean> build_compute_lean(const gcn::Program& prog, std::u
         // DXC's module of a lift (BBHOST_HLSL) the driver refuses: the lift's
         // own, as pipeline_for does for the walking lift.
         for (bool own = false;;) {
+            std::vector<std::uint32_t> fused;
+            const std::vector<std::uint32_t>& words = driver_words(lean->meta.spirv, fused, true);
             VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            smci.codeSize = lean->meta.spirv.size() * 4;
-            smci.pCode = lean->meta.spirv.data();
+            smci.codeSize = words.size() * 4;
+            smci.pCode = words.data();
             if (vkCreateShaderModule(g.device, &smci, nullptr, &lean->module) != VK_SUCCESS) {
                 lean->module = VK_NULL_HANDLE;
                 why = "shader module";
             } else {
-                lean->pipeline = first_compute_pipeline(lean->module, key ^ kCsBuffersTag, name, lean->meta.spirv, lean->standin,
+                lean->pipeline = first_compute_pipeline(lean->module, key ^ kCsBuffersTag, name, words, lean->standin,
                                                         name + " (buffers pushed)", g.cs_buffers_layout);
                 if (!lean->pipeline) why = "pipeline";
             }
@@ -7601,6 +7604,56 @@ void queue_compute_optimize(std::uint64_t key, const std::string& name, const st
 
 }  // namespace
 
+// ---- BBHOST_FP_CONTRACT: a multiply and the add after it fused (host/fp_contract.h) ----
+namespace {
+std::atomic<std::uint64_t> g_fp_pixel{0}, g_fp_compute{0}, g_fp_marks{0}, g_fp_depth{0};
+// "ps": pixel shaders; "cs": compute shaders; "1": both; unset or "0": none.
+struct FpContract {
+    bool pixel = false, compute = false;
+};
+const FpContract& fp_contract_mode() {
+    static const FpContract mode = [] {
+        FpContract m;
+        const char* e = std::getenv("BBHOST_FP_CONTRACT");
+        const std::string v = e ? e : "";
+        m.pixel = v == "1" || v == "ps";
+        m.compute = v == "1" || v == "cs";
+        if (m.pixel || m.compute) {
+            host_log("gpu: the driver may fuse a multiply and the add after it in the game's %s (BBHOST_FP_CONTRACT=%s)",
+                     m.pixel && m.compute ? "pixel and compute shaders" : m.pixel ? "pixel shaders" : "compute shaders", v.c_str());
+        }
+        return m;
+    }();
+    return mode;
+}
+}  // namespace
+
+const std::vector<std::uint32_t>& driver_words(const std::vector<std::uint32_t>& spirv, std::vector<std::uint32_t>& own, bool compute) {
+    const FpContract& mode = fp_contract_mode();
+    if (!mode.pixel && !mode.compute) return spirv;
+    const fp_contract::Module m = fp_contract::look(spirv.data(), spirv.size());
+    if (!fp_contract::may(m, mode.pixel, mode.compute && compute)) {
+        if (mode.pixel && m.ok && m.model == fp_contract::kModelFragment && m.writes_depth) g_fp_depth.fetch_add(1, std::memory_order_relaxed);
+        return spirv;
+    }
+    fp_contract::strip(spirv, own);
+    (m.model == fp_contract::kModelCompute ? g_fp_compute : g_fp_pixel).fetch_add(1, std::memory_order_relaxed);
+    g_fp_marks.fetch_add(m.marks, std::memory_order_relaxed);
+    return own;
+}
+
+std::string fp_contract_report() {
+    const FpContract& mode = fp_contract_mode();
+    if (!mode.pixel && !mode.compute) return {};
+    char b[320];
+    std::snprintf(b, sizeof(b),
+                  "gpu: multiply-adds the driver may fuse (BBHOST_FP_CONTRACT): %llu pixel and %llu compute modules handed over without "
+                  "their NoContraction decorations (%llu in all); %llu pixel modules kept theirs: they write their depth",
+                  static_cast<unsigned long long>(g_fp_pixel.load()), static_cast<unsigned long long>(g_fp_compute.load()),
+                  static_cast<unsigned long long>(g_fp_marks.load()), static_cast<unsigned long long>(g_fp_depth.load()));
+    return b;
+}
+
 VkPipeline first_compute_pipeline(VkShaderModule module, std::uint64_t opt_key, const std::string& name,
                                   const std::vector<std::uint32_t>& spirv, bool& standin, const std::string& watch, VkPipelineLayout layout) {
     standin = false;
@@ -7699,6 +7752,7 @@ bool adopt_optimized_compute(std::uint64_t opt_key, VkPipeline& pipeline, bool& 
 std::uint64_t compute_optimized_built() { return g_cs_opt.built.load(std::memory_order_relaxed); }
 
 void compute_optimize_report() {
+    if (const std::string l = fp_contract_report(); !l.empty()) host_log("%s", l.c_str());
     if (cs_optimize_mode() != CsOptimize::kBackground) return;
     std::string slowest;
     std::size_t waiting = 0;
@@ -7875,16 +7929,18 @@ std::string walking_compute_make(gcn::TranslateResult& meta, bool& lifted, std::
     bool from_lift = false;  // BBHOST_HLSL: DXC's module was refused, this is the lift's own
     for (;;) {
         std::string why;
+        std::vector<std::uint32_t> fused;
+        const std::vector<std::uint32_t>& words = driver_words(meta.spirv, fused, true);
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        smci.codeSize = meta.spirv.size() * 4;
-        smci.pCode = meta.spirv.data();
+        smci.codeSize = words.size() * 4;
+        smci.pCode = words.data();
         if (vkCreateShaderModule(g.device, &smci, nullptr, &module) != VK_SUCCESS) {
             module = VK_NULL_HANDLE;
             why = "module creation";
         } else if (hlsl_test_refused_compute(meta.spirv)) {
             why = "pipeline creation";
         } else {
-            pipeline = first_compute_pipeline(module, key, name, meta.spirv, standin, at);
+            pipeline = first_compute_pipeline(module, key, name, words, standin, at);
             if (!pipeline) why = "pipeline creation";
         }
         if (from_lift) {
