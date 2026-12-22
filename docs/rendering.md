@@ -1508,10 +1508,9 @@ batches from 24.63 a frame to 9.95, the copies into homes from 171 a frame to
 15 (made in an uploads' command buffer at 1.4 submissions a frame), the buffer
 transfers' bytes from 457 to 120 KiB a frame; the pool committed 79.9% of the
 draws (78.7% before), and its spliced draws were 4% more a frame, in fewer,
-longer segments. `BBHOST_GXVK_HOMES_WAIT=0` puts the copy-backs in place as
-before; `=first` puts each into the uploads of its own submission without
-waiting; `=check` models on the CPU the copies as they are recorded and, at
-every read of a home, compares the bytes the GPU will hold there with those
+longer segments; the GPU's time a frame fell 2.5-3.3%.
+`BBHOST_GXVK_HOMES_WAIT=check` models on the CPU the copies as they are
+recorded and, at every read of a home, compares the bytes the GPU will hold there with those
 the order of the game's commands gives it - over the six places on lavapipe,
 312,968 reads, none different. Where the CPU settles the homes (above: an
 integrated GPU with the pool's segments off, as on a Steam Deck) it does

@@ -97,9 +97,9 @@ struct Home {
     // copies it in, and what in flight reads or writes the home's own bytes. While its capture is set the home counts a
     // copy pending (`pending`): stage 4b's pool, which reads no capture, draws it in order.
     Settle settle;
-    // BBHOST_GXVK_HOMES_WAIT (copies put first, or waiting until read): the newest recording (+1) whose walk read or wrote the
+    // Copies waiting until read (BBHOST_GXVK_HOMES_WAIT): the newest recording (+1) whose walk read or wrote the
     // home's own bytes - a binding by handle or address, a spliced segment's, a copy back - and the newest with a copy
-    // into it in order; its copy put first or waiting, at g_hoist[hz_at] while hz_has. hz_read atomic: a run part's
+    // into it in order; its copy waiting, at g_hoist[hz_at] while hz_has. hz_read atomic: a run part's
     // binding (BBHOST_RUN_COMMIT, while the command processor waits at its fork) stamps it too, several at once.
     std::atomic<std::uint64_t> hz_read{0};
     std::uint64_t hz_order = 0;
@@ -469,19 +469,14 @@ void recycle(std::uint32_t index) {
 // as before, and puts a waiting one first, ahead of itself. No home waits on a pending copy, so the pool's segments and
 // list-mode draws take it; every read still binds the home itself. Where the CPU settles the homes (an integrated GPU
 // with the pool's segments off) it does nothing.
-// Unset or 1: on. 0: off (today's path: copies pending until the next pass's start, or the flush's policy). first: put
-// first in their own recording, no waiting. check: on, and at every read of a home the bytes the GPU will hold there (a
-// CPU model of the copies as recorded) against those the walk's order gives it, counted, the first differences logged.
-const int g_hoist_mode = [] {
+// BBHOST_GXVK_HOMES_WAIT=check: at every read of a home the bytes the GPU will hold there (a CPU model of the copies as
+// recorded) against those the walk's order gives it, counted, the first differences logged. (0, the copies pending until
+// the next pass's start, and first, each put first in its own recording without waiting, are gone.)
+const bool g_hoist_check = [] {
     const char* e = std::getenv("BBHOST_GXVK_HOMES_WAIT");
-    if (!e || !*e || std::strcmp(e, "1") == 0) return 2;
-    if (std::strcmp(e, "first") == 0) return 1;
-    if (std::strcmp(e, "check") == 0) return 3;
-    return 0;
+    return e && std::strcmp(e, "check") == 0;
 }();
-const bool g_hoist_on = g_hoist_mode != 0;
-inline bool hz_waits() { return g_hoist_mode >= 2; }
-inline bool hz_checks() { return g_hoist_mode == 3; }
+inline bool hz_checks() { return g_hoist_check; }
 constexpr std::uint64_t kHzAgeFlips = 4;
 struct Hoist {
     VkBuffer src = VK_NULL_HANDLE;
@@ -497,11 +492,10 @@ struct Hoist {
     bool force = false;    // into this recording's uploads whatever reads come
     bool applied = false;  // =check: in the model's GPU bytes already (at its first read, or forced)
 };
-std::vector<Hoist> g_hoist;  // put first in the open recording (=1), or waiting (=2)
-std::uint64_t g_hoist_ser = 0;
+std::vector<Hoist> g_hoist;  // waiting
 thread_local std::uint32_t t_hz_piece = cb_capture::kNone;  // (homes_hz_piece: the copy-back's ring piece)
 enum {
-    kHzFirst, kHzReplaced, kHzOrderRead, kHzOrderSeen, kHzOrderBehind, kHzOrderRange, kHzOrderSource, kHzOrderNoCmd, kHzOrderNow,
+    kHzFirst, kHzReplaced, kHzOrderRead, kHzOrderSeen, kHzOrderBehind, kHzOrderRange, kHzOrderSource, kHzOrderNow,
     kHzSubs, kHzRecorded, kHzBegun,
     // =2's copies by why each went into a recording's uploads, or never did
     kHzNeedRead, kHzNeedOrder, kHzNeedAged, kHzNeedOnce, kHzNeedRing, kHzDropEnded, kHzDropGen, kHzPieceDead, kHzCarried,
@@ -546,7 +540,6 @@ void hz_model_apply(Home& e) {
 }
 // The home's own bytes read or written at this point of the walk, by `who` (kHzBy...).
 inline void hz_stamp(Home& e, int who) {
-    if (!g_hoist_on) return;
     const std::uint64_t ser = hz_ser_now();
     // A load, and a store only at the recording's first read: no locked instruction at every binding. (Two run parts
     // reading the same home first may both count it: the report's first reads by who can be one high; the stamp is the
@@ -1412,7 +1405,7 @@ bool homes_splice_ok(std::uint32_t note) {
 }
 
 namespace {
-// Home e's copy put first or waiting, or null (none, or one made for an earlier home at its index).
+// Home e's copy waiting, or null (none, or one made for an earlier home at its index).
 Hoist* hz_entry(std::uint32_t index, Home& e) {
     if (!e.hz_has) return nullptr;
     if (e.hz_at < g_hoist.size() && g_hoist[e.hz_at].index == index && g_hoist[e.hz_at].gen == gen_of(e.word.load(std::memory_order_acquire)))
@@ -1421,7 +1414,7 @@ Hoist* hz_entry(std::uint32_t index, Home& e) {
     return nullptr;
 }
 
-// The copy of [dst, +bytes) into home `index` put first in its recording or waiting (BBHOST_GXVK_HOMES_WAIT), or false: in
+// The copy of [dst, +bytes) into home `index` waiting until read (BBHOST_GXVK_HOMES_WAIT), or false: in
 // order, the home marked so for the rest of the recording - and a copy of it waiting put first in this recording, ahead
 // of this one.
 bool hoist_locked(std::uint32_t index, Home& e, std::uint64_t dst, std::uint64_t bytes, VkBuffer src, VkDeviceSize src_off, const void* src_map) {
@@ -1441,7 +1434,7 @@ bool hoist_locked(std::uint32_t index, Home& e, std::uint64_t dst, std::uint64_t
     if (!src || !src_map) return in_order(kHzOrderSource);  // (only a source the CPU wrote is whole at the recording's start)
     const bool read_now = e.hz_read.load(std::memory_order_relaxed) == ser;
     if (h) {
-        // (=1: made in this recording. =2: made in this one or carried, unread since - a read would have put it first.)
+        // (Made in this recording or carried, unread since - a read would have put it first.)
         if (read_now) return in_order(kHzOrderSeen);  // its bytes read since: this one after that read
         // (One put first by a copy in order has that copy's recording in hz_order: answered above.)
         if (h->to != e.buffer || h->to_off != to_off || h->bytes != bytes) return in_order(kHzOrderRange);
@@ -1452,22 +1445,11 @@ bool hoist_locked(std::uint32_t index, Home& e, std::uint64_t dst, std::uint64_t
         h->flip = hle_video_flip_count();
         h->piece = t_hz_piece;
         h->applied = false;
-        h->force = g_hoist_mode == 1 || t_hz_piece == cb_capture::kNone;
+        h->force = t_hz_piece == cb_capture::kNone;
         hz_bump(kHzReplaced);
         return true;
     }
     if (read_now) return in_order(kHzOrderRead);
-    if (g_hoist_mode == 1) {
-        begin_recording_locked();
-        const bool begun = shadow_upload_open_locked() == VK_NULL_HANDLE;
-        if (!shadow_upload_cmd_locked()) return in_order(kHzOrderNoCmd);
-        if (begun) hz_bump(kHzBegun);
-        if (g_hoist_ser != ser) {
-            if (!g_hoist.empty()) host_log("gxvk homes: %zu copies put first were left from an earlier recording (dropped)", g_hoist.size());
-            g_hoist.clear();
-            g_hoist_ser = ser;
-        }
-    }
     Hoist n;
     n.src = src;
     n.src_off = src_off;
@@ -1481,7 +1463,7 @@ bool hoist_locked(std::uint32_t index, Home& e, std::uint64_t dst, std::uint64_t
     n.index = index;
     n.gen = gen_of(e.word.load(std::memory_order_acquire));
     n.piece = t_hz_piece;
-    n.force = g_hoist_mode == 1 || t_hz_piece == cb_capture::kNone;  // (another source's copy: put first at once)
+    n.force = t_hz_piece == cb_capture::kNone;  // (another source's copy: put first at once)
     e.hz_has = true;
     e.hz_at = static_cast<std::uint32_t>(g_hoist.size());
     g_hoist.push_back(n);
@@ -1494,13 +1476,12 @@ bool hoist_locked(std::uint32_t index, Home& e, std::uint64_t dst, std::uint64_t
 void homes_hz_piece(std::uint32_t piece) { t_hz_piece = piece; }
 void homes_hz_copy_source() { hz_bump(kHzCopySource); }
 
-// The copies put first or waiting, at the recording's submission (gpu.cpp, before the rings join its uploads and they
-// end): those to go now recorded into its uploads - one command a source and home block, no barrier of their own (the
-// uploads' first barrier waits for every earlier submission's reads, their last orders the copies before every later
-// read, a later batch's first barrier waits for their writes; their destinations are distinct homes, so any order). =1:
-// all of them. =2: those read in this recording (or put first by a copy in order, or of another source), those waited
-// kHzAgeFlips flips; the others wait on, their pieces held through the next submission; those whose home ended unread
-// dropped.
+// The copies waiting, at the recording's submission (gpu.cpp, before the rings join its uploads and they end): those to
+// go now recorded into its uploads - one command a source and home block, no barrier of their own (the uploads' first
+// barrier waits for every earlier submission's reads, their last orders the copies before every later read, a later
+// batch's first barrier waits for their writes; their destinations are distinct homes, so any order): those read in
+// this recording (or put first by a copy in order, or of another source), those waited kHzAgeFlips flips; the others
+// wait on, their pieces held through the next submission; those whose home ended unread dropped.
 void homes_hoist_submit_locked() {
     if (g_hoist.empty()) return;
     const std::uint64_t ser = hz_ser_now();
@@ -1511,66 +1492,54 @@ void homes_hoist_submit_locked() {
     order.clear();
     pieces.clear();
     std::uint64_t aged = 0;
-    if (g_hoist_mode == 1) {
-        if (g_hoist_ser != ser) {
-            g_hoist.clear();
-            return;
+    std::size_t keep = 0;
+    for (std::size_t i = 0; i < g_hoist.size(); ++i) {
+        Hoist& h = g_hoist[i];
+        Home* e = home_at(h.index);
+        if (!e || !e->hz_has || e->hz_at != i) continue;  // (another home's at that index now)
+        const std::uint32_t w = e->word.load(std::memory_order_acquire);
+        if (gen_of(w) != h.gen) {  // taken back and made again since
+            e->hz_has = false;
+            hz_bump(kHzDropGen);
+            continue;
         }
-        for (const Hoist& h : g_hoist) {
-            if (Home* e = home_at(h.index)) e->hz_has = false;
+        const bool read = e->hz_read.load(std::memory_order_relaxed) == ser;
+        const std::uint32_t st = state_of(w);
+        const bool alive = st == kLive || st == kEnded;
+        if (h.force || read) {
+            hz_bump(h.force && h.piece == cb_capture::kNone ? kHzNeedOnce : h.force ? kHzNeedOrder : kHzNeedRead);
+            order.push_back(h);
+            e->hz_has = false;
+            continue;
         }
-        order.assign(g_hoist.begin(), g_hoist.end());
-        g_hoist.clear();
-    } else {
-        std::size_t keep = 0;
-        for (std::size_t i = 0; i < g_hoist.size(); ++i) {
-            Hoist& h = g_hoist[i];
-            Home* e = home_at(h.index);
-            if (!e || !e->hz_has || e->hz_at != i) continue;  // (another home's at that index now)
-            const std::uint32_t w = e->word.load(std::memory_order_acquire);
-            if (gen_of(w) != h.gen) {  // taken back and made again since
-                e->hz_has = false;
-                hz_bump(kHzDropGen);
-                continue;
-            }
-            const bool read = e->hz_read.load(std::memory_order_relaxed) == ser;
-            const std::uint32_t st = state_of(w);
-            const bool alive = st == kLive || st == kEnded;
-            if (h.force || read) {
-                hz_bump(h.force && h.piece == cb_capture::kNone ? kHzNeedOnce : h.force ? kHzNeedOrder : kHzNeedRead);
-                order.push_back(h);
-                e->hz_has = false;
-                continue;
-            }
-            if (!alive) {  // ended, its bytes never read since: nothing reads them
-                e->hz_has = false;
-                hz_bump(kHzDropEnded);
-                continue;
-            }
-            // Its piece two or fewer before its writer comes to it again (the ring's lap), or waited kHzAgeFlips flips.
-            const bool ring = cb_capture::pieces_before_reuse(h.piece) <= 2;
-            if (ring || flip >= h.flip + kHzAgeFlips) {
-                hz_bump(ring ? kHzNeedRing : kHzNeedAged);
-                ++aged;
-                order.push_back(h);
-                e->hz_has = false;
-                continue;
-            }
-            if (keep != i) g_hoist[keep] = h;
-            e->hz_at = static_cast<std::uint32_t>(keep);
-            ++keep;
-            if (std::find(pieces.begin(), pieces.end(), h.piece) == pieces.end()) pieces.push_back(h.piece);
+        if (!alive) {  // ended, its bytes never read since: nothing reads them
+            e->hz_has = false;
+            hz_bump(kHzDropEnded);
+            continue;
         }
-        g_hoist.resize(keep);
-        hz_bump(kHzCarried, keep);
-        for (std::uint64_t m = g_hz_carried_max.load(std::memory_order_relaxed); keep > m && !g_hz_carried_max.compare_exchange_weak(m, keep);) {
+        // Its piece two or fewer before its writer comes to it again (the ring's lap), or waited kHzAgeFlips flips.
+        const bool ring = cb_capture::pieces_before_reuse(h.piece) <= 2;
+        if (ring || flip >= h.flip + kHzAgeFlips) {
+            hz_bump(ring ? kHzNeedRing : kHzNeedAged);
+            ++aged;
+            order.push_back(h);
+            e->hz_has = false;
+            continue;
         }
-        // Their pieces held through the next recording's submission too (bound again at each one while they wait).
-        for (const std::uint32_t p : pieces) cb_capture::bound(p, g.flushes + 1);
-        if (aged > g_hz_burst.load(std::memory_order_relaxed)) {
-            g_hz_burst.store(aged, std::memory_order_relaxed);
-            g_hz_burst_flip.store(flip, std::memory_order_relaxed);
-        }
+        if (keep != i) g_hoist[keep] = h;
+        e->hz_at = static_cast<std::uint32_t>(keep);
+        ++keep;
+        if (std::find(pieces.begin(), pieces.end(), h.piece) == pieces.end()) pieces.push_back(h.piece);
+    }
+    g_hoist.resize(keep);
+    hz_bump(kHzCarried, keep);
+    for (std::uint64_t m = g_hz_carried_max.load(std::memory_order_relaxed); keep > m && !g_hz_carried_max.compare_exchange_weak(m, keep);) {
+    }
+    // Their pieces held through the next recording's submission too (bound again at each one while they wait).
+    for (const std::uint32_t p : pieces) cb_capture::bound(p, g.flushes + 1);
+    if (aged > g_hz_burst.load(std::memory_order_relaxed)) {
+        g_hz_burst.store(aged, std::memory_order_relaxed);
+        g_hz_burst_flip.store(flip, std::memory_order_relaxed);
     }
     if (order.empty()) return;
     const bool begun = shadow_upload_open_locked() == VK_NULL_HANDLE;
@@ -1581,7 +1550,7 @@ void homes_hoist_submit_locked() {
             host_log("gxvk homes: %zu copies put first with no uploads at the submission (dropped)", order.size());
         return;
     }
-    if (begun && g_hoist_mode != 1) hz_bump(kHzBegun);
+    if (begun) hz_bump(kHzBegun);
     for (const Hoist& h : order) {
         if (h.piece != cb_capture::kNone) {
             if (!cb_capture::piece_live(h.piece)) hz_bump(kHzPieceDead);
@@ -1612,40 +1581,37 @@ void homes_hoist_submit_locked() {
 }
 
 std::string homes_hoist_report() {
-    if (!g_hoist_on) return {};
     using ull = unsigned long long;
     const double flips = static_cast<double>(std::max<std::uint64_t>(1, hle_video_flip_count()));
     ull v[kHzCounts];
     for (int k = 0; k < kHzCounts; ++k) v[k] = g_hz[k].load();
-    const ull order = v[kHzOrderRead] + v[kHzOrderSeen] + v[kHzOrderBehind] + v[kHzOrderRange] + v[kHzOrderSource] + v[kHzOrderNoCmd];
+    const ull order = v[kHzOrderRead] + v[kHzOrderSeen] + v[kHzOrderBehind] + v[kHzOrderRange] + v[kHzOrderSource];
     std::string out;
     char b[1600];
     std::snprintf(b, sizeof(b),
-                  "gxvk homes: copies %s (BBHOST_GXVK_HOMES_WAIT=%s): %llu (%.2f a flip), %llu more taking an earlier one's place "
+                  "gxvk homes: copies waiting until read%s: %llu (%.2f a flip), %llu more taking an earlier one's place "
                   "(%.2f a flip), %llu recorded at %llu submissions (%.2f a flip; %.2f copies a flip; %llu uploads begun for them); "
                   "in order %llu (%.2f a flip): the home read earlier in the recording %llu, a later copy with a read of the "
-                  "first between %llu, behind a copy in order %llu, another range %llu, a source the GPU writes %llu, no uploads "
-                  "%llu; into an open batch %llu",
-                  g_hoist_mode == 1 ? "put first" : "waiting until read", g_hoist_mode == 1 ? "first" : g_hoist_mode == 2 ? "on" : "check",
+                  "first between %llu, behind a copy in order %llu, another range %llu, a source the GPU writes %llu; "
+                  "into an open batch %llu",
+                  g_hoist_check ? " (BBHOST_GXVK_HOMES_WAIT=check)" : "",
                   v[kHzFirst], v[kHzFirst] / flips, v[kHzReplaced], v[kHzReplaced] / flips, v[kHzRecorded], v[kHzSubs], v[kHzSubs] / flips,
                   v[kHzRecorded] / flips, v[kHzBegun], order, order / flips, v[kHzOrderRead], v[kHzOrderSeen], v[kHzOrderBehind],
-                  v[kHzOrderRange], v[kHzOrderSource], v[kHzOrderNoCmd], v[kHzOrderNow]);
+                  v[kHzOrderRange], v[kHzOrderSource], v[kHzOrderNow]);
     out += b;
-    if (hz_waits()) {
-        std::snprintf(b, sizeof(b),
-                      "\ngxvk homes: copies waiting until read: recorded because read in their recording %llu (%.2f a flip), put first by "
-                      "a copy in order %llu, of another source %llu, its ring piece two or fewer before reuse %llu, waited %llu flips %llu "
-                      "(%.2f a flip; the two at most %llu at one submission, flip %llu); never made: their home ended unread %llu, taken back %llu; a piece not live at its "
-                      "copy %llu; waiting at a submission %.1f on average, %llu at most; first reads of a home with a copy waiting - by "
-                      "handle %llu, in a run part %llu, a spliced draw's or segment's handle %llu, its address %llu, by address %llu, a "
-                      "copy back %llu; copy tokens whose source lies in a home %llu",
-                      v[kHzNeedRead], v[kHzNeedRead] / flips, v[kHzNeedOrder], v[kHzNeedOnce], v[kHzNeedRing], static_cast<ull>(kHzAgeFlips), v[kHzNeedAged],
-                      v[kHzNeedAged] / flips, static_cast<ull>(g_hz_burst.load()), static_cast<ull>(g_hz_burst_flip.load()), v[kHzDropEnded],
-                      v[kHzDropGen], v[kHzPieceDead], static_cast<double>(v[kHzCarried]) / std::max<ull>(1, g.flushes),
-                      static_cast<ull>(g_hz_carried_max.load()), v[kHzByHandle], v[kHzByPart], v[kHzBySplice], v[kHzBySpliceAddr],
-                      v[kHzByAddress], v[kHzByCopyBack], v[kHzCopySource]);
-        out += b;
-    }
+    std::snprintf(b, sizeof(b),
+                  "\ngxvk homes: copies waiting until read: recorded because read in their recording %llu (%.2f a flip), put first by "
+                  "a copy in order %llu, of another source %llu, its ring piece two or fewer before reuse %llu, waited %llu flips %llu "
+                  "(%.2f a flip; the two at most %llu at one submission, flip %llu); never made: their home ended unread %llu, taken back %llu; a piece not live at its "
+                  "copy %llu; waiting at a submission %.1f on average, %llu at most; first reads of a home with a copy waiting - by "
+                  "handle %llu, in a run part %llu, a spliced draw's or segment's handle %llu, its address %llu, by address %llu, a "
+                  "copy back %llu; copy tokens whose source lies in a home %llu",
+                  v[kHzNeedRead], v[kHzNeedRead] / flips, v[kHzNeedOrder], v[kHzNeedOnce], v[kHzNeedRing], static_cast<ull>(kHzAgeFlips), v[kHzNeedAged],
+                  v[kHzNeedAged] / flips, static_cast<ull>(g_hz_burst.load()), static_cast<ull>(g_hz_burst_flip.load()), v[kHzDropEnded],
+                  v[kHzDropGen], v[kHzPieceDead], static_cast<double>(v[kHzCarried]) / std::max<ull>(1, g.flushes),
+                  static_cast<ull>(g_hz_carried_max.load()), v[kHzByHandle], v[kHzByPart], v[kHzBySplice], v[kHzBySpliceAddr],
+                  v[kHzByAddress], v[kHzByCopyBack], v[kHzCopySource]);
+    out += b;
     if (hz_checks()) {
         std::snprintf(b, sizeof(b),
                       "\ngxvk homes: copies waiting check: reads whose home the GPU would hold as the walk's order has it %llu, "
@@ -1685,18 +1651,16 @@ int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, V
         hz_model(*e);
         std::memcpy(e->hz_cp + (dst - e->memory), src_map, bytes);
     }
-    if (into_open_batch && !pending_of(*e) && (!g_hoist_on || !hz_entry(index, *e)) &&
+    if (into_open_batch && !pending_of(*e) && !hz_entry(index, *e) &&
         copy_in_stream_locked(src, src_off, e->buffer, e->offset + (dst - e->memory), bytes)) {
         e->settle.stamp_gpu(g.flushes);
-        if (g_hoist_on) {
-            e->hz_order = hz_ser_now();
-            hz_bump(kHzOrderNow);
-            hz_model_gpu(*e, e->offset + (dst - e->memory), src_map, bytes);
-        }
+        e->hz_order = hz_ser_now();
+        hz_bump(kHzOrderNow);
+        hz_model_gpu(*e, e->offset + (dst - e->memory), src_map, bytes);
         bump(g_copies_now);
         return kHomeCopyTaken;
     }
-    if (g_hoist_on && !settle_on() && hoist_locked(index, *e, dst, bytes, src, src_off, src_map)) return kHomeCopyTaken;
+    if (!settle_on() && hoist_locked(index, *e, dst, bytes, src, src_off, src_map)) return kHomeCopyTaken;
     // A newer copy over the same bytes takes the older one's place, as its batch would leave only it (a copy-back writes
     // its buffer whole: a constant buffer copied back twice between two passes is one copy). A draw that bound the older
     // one's source keeps it.
@@ -1708,14 +1672,14 @@ int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, V
             p.map = src_map;
             if (src && std::find(g_pend_bufs.begin(), g_pend_bufs.end(), src) == g_pend_bufs.end()) g_pend_bufs.push_back(src);
             bump(g_copies_replaced);
-            if (g_hoist_on) e->hz_order = hz_ser_now();
+            e->hz_order = hz_ser_now();
             return kHomeCopyTaken;
         }
         g_pend_overlap = true;
     }
     pend_push(index, *e, dst, bytes, src, src_off, src_map);
     pending_add(*e, 1);
-    if (g_hoist_on) e->hz_order = hz_ser_now();
+    e->hz_order = hz_ser_now();
     return kHomeCopyTaken;
 }
 
