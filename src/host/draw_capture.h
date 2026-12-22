@@ -170,10 +170,7 @@ using CapturePtr = std::unique_ptr<CaptureSession, CaptureSessionDeleter>;
 
 // True while BBHOST_CAPTURE_DRAW is set and captures remain: draws are then
 // drawn in order, by the command processor (render.cpp: no run commit, no
-// pool's commits).
-bool capture_wanted();
-// The same, for a caller that holds g.mu (the run commit and the list mode ask under it: capture_wanted's own lock
-// there left the command processor waiting on itself with BBHOST_CAPTURE_DRAW set).
+// pool's commits). Under g.mu (the run commit and the list mode ask under it).
 bool capture_wanted_locked();
 // True when BBHOST_CAPTURE_DRAW selects this draw and captures remain.
 // `lean_ready`: the pipeline's no-fallback variant is built, so the draw will most likely bind it (the `*` mode needs it).

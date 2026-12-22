@@ -1246,7 +1246,7 @@ looked up for the same target names, and the caches read through their readers'
 paths under a lock their writers take exclusive (`src/host/cache_rw.h`).
 Whatever only the command processor's place in the walk answers - the pass,
 the barriers owed for what the draw samples, owed clears, a texture's refresh in
-the recording it lands in, occlusion queries and predicates, a cached set
+the recording it lands in, occlusion queries, a cached set
 still being the cache's, a home with a copy pending (one bound by its handle,
 or one a range is read inside by address, which must still be the home the
 command processor's own lookup would find there) - is noted, not read. At

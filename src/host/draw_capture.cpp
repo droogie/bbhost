@@ -558,12 +558,6 @@ bool capture_wanted_locked() {
     return c.enabled && g_captured < c.count && g_rejected < kMaxRejections;
 }
 
-bool capture_wanted() {
-    if (!config().enabled) return false;
-    std::lock_guard<GpuMutex> lock(g.mu);  // the counts are the capturing draws'
-    return capture_wanted_locked();
-}
-
 bool capture_draw_configured() { return config().enabled; }
 
 bool capture_candidate(const std::string& pipeline, std::uint32_t count, std::uint64_t flip, bool lean_ready, std::uint64_t indirect_va,

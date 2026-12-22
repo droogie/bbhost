@@ -1243,7 +1243,7 @@ std::atomic<std::uint32_t> g_tess_max_patches{0}, g_tess_max_level{0};
 std::atomic<std::uint64_t> g_tess_hull_draws{0}, g_tess_hull_patches{0};
 // Of them, the attempts at a native hull pipeline (TessDraw::native) refused,
 // not drawn, and those not drawn while a pipeline worker built theirs.
-std::atomic<std::uint64_t> g_tess_native_refusals{0}, g_tess_native_waits{0};
+std::atomic<std::uint64_t> g_tess_native_refusals{0};
 // Draws that bind a geometry shader (gs_draw): drawn as a pipeline of their
 // own; the attempts refused, by reason (not drawn); and every one drawn as
 // VS/PS - one whose GS GX did not carry - by its GS program and ES, which
@@ -3457,8 +3457,7 @@ struct DrawState {
     // The game's own hull shader as the control stage (TessDraw::hull): the
     // Forbidden Woods' meshes, triangle patches of three control points with
     // factors the hull works out. Its user data rides in the vertex-formats
-    // slot as the LS's does above (the two never meet: this path keeps the LS
-    // in its compute pass).
+    // slot as the LS's does above.
     bool tess_hull = false;
     std::uint64_t hs_va = 0;
     std::uint32_t hs_rsrc1 = 0, hs_rsrc2 = 0, tess_window = 0;
@@ -6723,7 +6722,7 @@ gcn::TranslateOptions vs_translate_options(const VsStageInputs& in, const gcn::P
     vo.exec_known = g.exec_known;
     if (in.tess_hw) {
         // A domain shader has no vertex input: its control points come from
-        // the buffer the LS compute pass wrote. Carrying the vertex path's
+        // the LS, the pipeline's vertex stage. Carrying the vertex path's
         // options into it makes the shader read a params member that only a
         // vertex or compute stage declares, which is SPIR-V the driver is
         // free to fall over on - and did.
@@ -12869,7 +12868,10 @@ int hlsl_stages_from_lifts(GfxPipeline& pl, bool make) {
         hull.spirv = pl.tess_hull_spirv;
         if (const std::shared_ptr<const CachedStage> lift = hlsl_lift_stage(hull, make)) {
             pl.tess_tcs = lift->module;
-            pl.tess_hull_spirv.clear();
+            // (The lift's words, not DXC's, where a capture may take the control stage: hlsl_lift_of finds no DXC
+            // module in them, so no later refusal swaps them again.)
+            if (capture_draw_configured()) pl.tess_hull_spirv = lift->meta.spirv;
+            else pl.tess_hull_spirv.clear();
             ++swapped;
         }
     }
@@ -13071,11 +13073,10 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     const auto collect_stages = [&] {
         stages.clear();
         if (pl.tess_hw) {
-            // The host's own tessellator. The control points are
-            // already in the buffer the LS compute pass wrote, so the vertex stage
-            // carries nothing and the control stage only the hull shader's
-            // factors; `pl.vs` holds the domain shader, which is the evaluation
-            // stage.
+            // The host's own tessellator: the LS is the vertex stage, the
+            // control stage the hull shader's factors (or, on a native hull
+            // pipeline, the game's hull lifted); `pl.vs` holds the domain
+            // shader, which is the evaluation stage.
             stage(VK_SHADER_STAGE_VERTEX_BIT, pl.tess_ls.module);
             stage(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, pl.tess_tcs);
             stage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, pl.vs.module);
@@ -16741,14 +16742,12 @@ void render_report() {
                  static_cast<unsigned long long>(g_tess_vertices.load()), g_tess_max_patches.load(), g_tess_max_level.load(),
                  static_cast<unsigned long long>(g_tess_refused.load()));
         host_log("render: tessellated draws on the host's tessellator %llu: domain shader lifted %llu, LS lifted %llu, hull lifted %llu, "
-                 "all three %llu; the game's hull as native pipelines %llu, refused %llu, not drawn while a worker built theirs %llu "
-                 "(BBHOST_LIFT_TESS=%u)",
+                 "all three %llu; the game's hull as native pipelines %llu, refused %llu (BBHOST_LIFT_TESS=%u)",
                  static_cast<unsigned long long>(g.draws_tess[kDrawTess].load()), static_cast<unsigned long long>(g.draws_tess[kDrawTessDomainLifted].load()),
                  static_cast<unsigned long long>(g.draws_tess[kDrawTessLsLifted].load()), static_cast<unsigned long long>(g.draws_tess[kDrawTessHullLifted].load()),
                  static_cast<unsigned long long>(g.draws_tess[kDrawTessAllLifted].load()),
                  static_cast<unsigned long long>(g.draws_tess[kDrawTessNative].load()),
-                 static_cast<unsigned long long>(g_tess_native_refusals.load()), static_cast<unsigned long long>(g_tess_native_waits.load()),
-                 g_lift_tess);
+                 static_cast<unsigned long long>(g_tess_native_refusals.load()), g_lift_tess);
         host_log("render: tessellated draws the game's hull shader ran for %llu (%llu patches)",
                  static_cast<unsigned long long>(g_tess_hull_draws.load()), static_cast<unsigned long long>(g_tess_hull_patches.load()));
     }
@@ -23379,7 +23378,6 @@ std::mutex g_tess_native_mu;
 std::unordered_set<std::uint64_t> g_tess_native_refused;  // under g_tess_native_mu
 thread_local const char* t_tess_native_refusal = nullptr;
 thread_local bool t_tess_native_this_draw = false;
-thread_local bool t_tess_native_pending = false;  // ... because a worker is still building its pipeline
 // Every constant buffer a stage's translation binds resolved to a buffer.
 bool every_buffer_bound(const gcn::StageParams& p, const gcn::TranslateResult& meta) {
     return meta.buffers.empty() || p.cb_valid == (1u << meta.buffers.size()) - 1;
@@ -23387,7 +23385,6 @@ bool every_buffer_bound(const gcn::StageParams& p, const gcn::TranslateResult& m
 bool tess_native_refuse(const char* why, bool this_draw_only = false) {
     t_tess_native_refusal = why;
     t_tess_native_this_draw = this_draw_only;
-    t_tess_native_pending = false;
     return false;
 }
 // Geometry-shader draws (gs_draw): draw_impl is drawing one as its own
@@ -23417,13 +23414,6 @@ std::string gs_program_name(const GxDrawObjects& o, const GpuDrawInputs* in) {
     return b;
 }
 
-// Its native pipeline's entry is being built by a pipeline worker: this draw is
-// not drawn, and the programs are not held against it.
-bool tess_native_wait() {
-    tess_native_refuse("its native pipeline is being built", true);
-    t_tess_native_pending = true;
-    return false;
-}
 const GpuDrawInputs* tess_gx(const GpuDraw& d);
 // The programs a hull draw runs: its LS, hull and domain shader, and its window.
 std::uint64_t tess_native_signature(const GpuDraw& d, const TessDraw& t) {
@@ -24783,7 +24773,6 @@ bool tess_hw_of(TessDraw& t, const std::array<float, 6>& f) {
     return true;
 }
 
-// Pass 1: the LS over the draw's control points, into a region of the LDS ring.
 // Cells a side for this draw's patches: the hull shader's constant factor,
 // clamped as the hardware clamps it (the counts' and logs').
 std::uint32_t tess_level_locked(const TessDraw& t) {
@@ -24793,11 +24782,9 @@ std::uint32_t tess_level_locked(const TessDraw& t) {
     if (const auto it = g_tess_hs.find(hs->hash); it != g_tess_hs.end() && it->second.has_level) a = &it->second;
     if (!a) {
         const std::pair<float, float> f = hs_constant_factor(gcn::decode(hs->words.data(), hs->words.size()));
-        {
-            a = &g_tess_hs[hs->hash];
-            a->level = f;
-            a->has_level = true;
-        }
+        a = &g_tess_hs[hs->hash];
+        a->level = f;
+        a->has_level = true;
         host_log("render: tessellation factors %g outer, %g inner from %s at 0x%llx%s", f.first, f.second, hs->name.c_str(),
                  static_cast<unsigned long long>(t.hs_va), f.first > 0 ? "" : " (not constant: one quad a patch)");
     }
@@ -24828,11 +24815,9 @@ bool tess_hw_locked(TessDraw& t) {
         std::array<float, 6> f{};
         const bool ok = hs_constant_factors(gcn::decode(hs->words.data(), hs->words.size()), f.data());
         if (!ok) f.fill(0.0f);
-        {
-            a = &g_tess_hs[hs->hash];
-            a->hw = f;
-            a->has_hw = true;
-        }
+        a = &g_tess_hs[hs->hash];
+        a->hw = f;
+        a->has_hw = true;
         host_log("render: host tessellation for %s at 0x%llx: factors %g %g %g %g outer, %g %g inner%s", hs->name.c_str(),
                  static_cast<unsigned long long>(t.hs_va), f[0], f[1], f[2], f[3], f[4], f[5],
                  ok ? "" : " (not constant: its draws are refused)");
@@ -24990,7 +24975,7 @@ bool tess_prepare_locked(const GpuDraw& d, TessDraw& t) {
     t.index_type = d.index_type;
     t.base_vertex = d.gx ? static_cast<std::int32_t>(d.gx->base_vertex) : 0;
     if (t.hull) {
-        // The LS the pass runs, likewise.
+        // The LS (the vertex stage), likewise.
         t.ls_va = plan_gx ? (static_cast<std::uint64_t>(plan_gx->ls_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(plan_gx->ls_pgm[0]) << 8)
                           : 0;
         t.ls_fetch_va = fetch_va;
@@ -25353,16 +25338,11 @@ bool host_gpu_draw(const GpuDraw& d) {
             n.tess_cb[1] = tess_constants_where(rec->stage[kGxRecordHs]);
         }
         t_tess_native_refusal = nullptr;
-        t_tess_native_pending = false;
         const bool ok = tess_draw_one(d, n);
         const char* const why = t_tess_native_refusal;
-        const bool pending = t_tess_native_pending;
         t_tess_native_refusal = nullptr;
-        t_tess_native_pending = false;
         if (!why) return ok;
-        if (pending) {
-            g_tess_native_waits.fetch_add(1, std::memory_order_relaxed);
-        } else {
+        {  // (the log's lock held for the log alone)
             g_tess_native_refusals.fetch_add(1, std::memory_order_relaxed);
             const bool for_good = !t_tess_native_this_draw;  // the programs refused: their draws are not tried again
             if (for_good) {
@@ -28100,10 +28080,10 @@ static bool draw_impl(const GpuDraw& d) {
     if (g_log_tess_creations && !part && !gfx_lookup(key)) hull_shadow(s, vs_name, ps_name, tess_native, vs_words, ps_words);
     if (tess_native) {
         // Built here, in order: the draw waits for it once (a hull prebuild a worker is compiling is waited for in
-        // take_prebuilt). An entry a pipeline worker is building - none is queued for a hull pipeline - would leave the
-        // draw not drawn until it is (counted with the hull's waits).
+        // take_prebuilt). An entry a pipeline worker is building - none is queued for a hull pipeline - refuses
+        // this draw alone.
         GfxPipeline* const built = gfx_lookup(key);
-        if (built && built->building) return tess_native_wait();
+        if (built && built->building) return tess_native_refuse("its native pipeline is being built", true);
     }
     // A geometry-shader pipeline is its own no-fallback variant, lifted: built by
     // a worker (queue_gs_pipeline), the draw not drawn until it is.

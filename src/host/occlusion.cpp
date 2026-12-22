@@ -486,7 +486,6 @@ void occlusion_draw_locked(DrawCall& call, VkPipeline count, VkPipeline restore)
     // Stage 4b.1b's list mode: no query - its splice is made only where a draw
     // takes none (occlusion_draw_plain), as issued there.
     if (t_run_draw && t_run_draw->list) return;
-    (void)call;
     // A run part's draw (BBHOST_RUN_COMMIT): forked only where no draw takes a
     // query (occlusion_run_ok), and noted unmeasured at the join.
     if (!g_iv.open || run_part()) return;

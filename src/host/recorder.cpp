@@ -677,8 +677,7 @@ std::uint64_t extent_word(const VkRect2D& r) { return static_cast<std::uint64_t>
 // indices: one that falls back is spliced as before). Nothing in the packet is
 // written: it may be replayed again.
 void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev = nullptr, const std::uint32_t* dyn = nullptr,
-                   const std::uint32_t* prev_dyn = nullptr);
-void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, const std::uint32_t* dyn, const std::uint32_t* prev_dyn) {
+                   const std::uint32_t* prev_dyn = nullptr) {
     const std::uint32_t* const p_dyn = dyn ? dyn : p.dynamic;
     const std::uint32_t* const q_dyn = prev ? (prev_dyn ? prev_dyn : prev->dynamic) : nullptr;
     if (!p.taken_writes.empty()) {
