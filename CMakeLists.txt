@@ -1614,6 +1614,11 @@ if(UNIX)
   add_executable(dds_test tests/dds_test.cpp)
   target_include_directories(dds_test PRIVATE src)
   add_test(NAME dds_test COMMAND dds_test)
+  # The DDS reader over the mods folder's files, untrusted input: good files of every format taken, and truncated,
+  # oversized, zero-sized and random headers (tests/dds_read_test.cpp).
+  add_executable(dds_read_test tests/dds_read_test.cpp)
+  target_include_directories(dds_read_test PRIVATE src)
+  add_test(NAME dds_read_test COMMAND dds_read_test)
   # A YEBIS texture's update kept for the texture made for it (tests/tex_update_test.cpp).
   add_executable(tex_update_test tests/tex_update_test.cpp)
   target_include_directories(tex_update_test PRIVATE src)
