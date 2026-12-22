@@ -182,6 +182,7 @@ enum SettingId {
     kMenuHue,
     kMenuVibrance,
     kTextScale,
+    kHudLayout,
     kDiscordPresence,
     kSettingCount,
 };
@@ -816,6 +817,14 @@ Setting g_set[kSettingCount] = {
      "The size of the game's own text. 100% is the game's own; smaller looks better at high resolutions. A menu "
      "takes the new size when it is opened again; the HUD after the next loading screen or a return to the title.",
      false},
+    // The in-game HUD's pieces in the stage's 16:9 middle, or at the screen's
+    // own edges (engine/hud_layout.h). Read at the HUD's next update: live.
+    {"hud_layout", "HUD layout", {"Centered", "Anchored"}, 0,
+     "Where the HUD sits on a screen that is not 16:9. Centered (the default): in the 16:9 middle, as the game draws it. "
+     "Anchored: at the screen's edges. On a wider screen health, stamina, items, bullets and vials go to the left side and "
+     "echoes and insight to the right; on a 16:10, 4:3 or taller one they go to the top, and boss bars, prompts and dialogue "
+     "to the bottom. At 16:9 both are the same. Changes at once.",
+     false},
     {"discord_presence", "Discord Rich Presence", {"Off", "On"}, 1,
      "Shows your area, boss fight, level and deaths on your Discord profile. Needs the Discord app running on this PC.",
      false},
@@ -877,6 +886,7 @@ const Row g_rows[] = {
 #endif
     {Row::Option, nullptr, kVsync},
     {Row::Option, nullptr, kResolution},
+    {Row::Option, nullptr, kHudLayout},
     {Row::Option, nullptr, kFrameCap},
     {Row::Option, nullptr, kFrameTiming},
     {Row::Option, nullptr, kFrameClock},
@@ -1565,7 +1575,8 @@ void apply(int id) {
         case kMenuVibrance:
             break;  // the menus read them every frame (host_opt_menu_text_scale, host_opt_menu_colour)
         case kTextScale:
-            break;  // the settings object carries it (engine/graphics_patch.cpp)
+        case kHudLayout:
+            break;  // the settings object carries them (engine/graphics_patch.cpp, engine/hud_layout.cpp)
         case kDiscordPresence:
             discord_presence_set(s.index != 0);
             break;
@@ -1754,6 +1765,7 @@ void rebuild_settings() {
         h.char_motion = index_of(kCharMotion) != 1;  // Precise, Off (the game's velocity map alone)
     }
     h.text_scale = static_cast<float>(50 + std::clamp(index_of(kTextScale), 0, 50)) / 100.0f;
+    h.hud_anchored = index_of(kHudLayout) == 1;
     h.skip_logos = on_of(kSkipLogos);
     h.performance_mode = on_of(kPerformanceMode);
     h.debug_menu = on_of(kDebugMenu);
@@ -2380,6 +2392,10 @@ const char* const* value_tips(int id, bool dlss) {
         "Off: the game's motion blur map alone - a little faster, with softer edges and a faint trail behind running "
         "characters. For a GPU or driver that has trouble with Precise, or the last bit of speed on a weak GPU.",
     };
+    static const char* const kHudLayoutTips[] = {
+        "Centered (the default): in the 16:9 middle of the screen, as the game draws it.",
+        "Anchored: at the screen's edges - the left and right sides of a wider screen, the top and bottom of a taller one.",
+    };
     switch (id) {
         case kUpscaler: return kUpscalerTips;
         case kUpscaleQuality: return dlss ? kDlssTips : kFsrTips;
@@ -2388,6 +2404,7 @@ const char* const* value_tips(int id, bool dlss) {
         case kTextureQuality:
         case kSfxTextureQuality: return kTextureTips;
         case kCharMotion: return kCharMotionTips;
+        case kHudLayout: return kHudLayoutTips;
         case kBindless: return kBindlessTips;
         case kHeapInPlace: return kHeapTips;
         default: return nullptr;

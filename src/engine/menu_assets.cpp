@@ -44,7 +44,7 @@ using Bytes = std::vector<std::uint8_t>;
 
 // Bumped whenever a generator or the recipe changes, so installs remake their
 // assets instead of keeping the last generation.
-constexpr int kGeneratorVersion = 22;  // 22: a plugin's menu pages, PlugPage and PlugCorner, their titles named PlugTitle (engine/plugin_dialog.h); 21: PC Upscaling's Character Motion row (seven rows on Windows, six elsewhere); 20: every PC section's rows stacked top-down, a row's pick list over the rows after it; 19: PC Upscaling's sixth row on Windows (five rows elsewhere); 18: PC Settings' seventh row on Windows alone; 17: PC Settings' seventh row, Stay Borderless; 16: PC Enhancements' sixth row, Auto-Replenish Items; 15: PC Enhancements' fifth row, Full Phantom HP; 14: PC Settings' Texture Quality row's text; 13: PC Enhancements' fourth row, SKILL ISSUE; 12: UTF-16 text end fix; 11: PC Graphics' seventh row, HLSL Shaders; 10: PC Camera back to four rows (the camera tuning row hidden); 9: PC Camera's fifth row, the camera tuning; 8: PC Enhancements' three rows; 7: the PC Enhancements section; 6: event text (group 30) for the altar's rebirth
+constexpr int kGeneratorVersion = 23;  // 23: PC Settings' HUD Layout row (eight rows on Windows, closer together; seven elsewhere) and PC Camera's fifth; 22: a plugin's menu pages, PlugPage and PlugCorner, their titles named PlugTitle (engine/plugin_dialog.h); 21: PC Upscaling's Character Motion row (seven rows on Windows, six elsewhere); 20: every PC section's rows stacked top-down, a row's pick list over the rows after it; 19: PC Upscaling's sixth row on Windows (five rows elsewhere); 18: PC Settings' seventh row on Windows alone; 17: PC Settings' seventh row, Stay Borderless; 16: PC Enhancements' sixth row, Auto-Replenish Items; 15: PC Enhancements' fifth row, Full Phantom HP; 14: PC Settings' Texture Quality row's text; 13: PC Enhancements' fourth row, SKILL ISSUE; 12: UTF-16 text end fix; 11: PC Graphics' seventh row, HLSL Shaders; 10: PC Camera back to four rows (the camera tuning row hidden); 9: PC Camera's fifth row, the camera tuning; 8: PC Enhancements' three rows; 7: the PC Enhancements section; 6: event text (group 30) for the altar's rebirth
 
 const char kMessagesTsv[] =
 #include "pc_option_messages.inc"
@@ -423,6 +423,9 @@ struct SectionArgs {
     std::optional<int> defaults_slot;
     int add_rows = 0;
     std::optional<Corner> corner;
+    // The widget rows that fit at the donor's pitch, with the Defaults label
+    // under them: a section with more has them closer together (fit_rows).
+    int rows_that_fit = kRowsThatFit;
     // An instance name for the title's placement (the donor's has none), so
     // the host can set the title's text while the section is up.
     std::optional<std::string> title_name;
@@ -477,6 +480,42 @@ void stack_rows_down(Bytes& body) {
         }
         if (const auto it = to.find(u16(body, at)); it != to.end()) put16(body, at, it->second);
     }
+}
+
+// A section of more widget rows than `fit`, its Defaults label under them (the
+// last Item_<n>_0), in the height `fit` rows and the label take: the rows
+// closer together, evenly, and the label where it would be under `fit` rows.
+// Item_0_0 stays. Every placement and frame's move at a row's depth follows it.
+void fit_rows(Bytes& body, int fit) {
+    const std::vector<Tag> ts = tags(body, 4, body.size());
+    std::map<std::uint16_t, int> row;  // a depth -> its row
+    std::map<int, std::int64_t> y;
+    for (const Tag& t : ts) {
+        if (t.code != kPlace2 || !(body.at(t.s) & 0x02)) continue;
+        const Place2 p = parse_place2(body, t.s, t.e);
+        if (!p.name || !p.mat || !starts_with(*p.name, "Item_") || !ends_with(*p.name, "_0")) continue;
+        const int n = std::atoi(p.name->substr(5, p.name->size() - 7).c_str());
+        row[p.depth] = n;
+        y[n] = p.mat->ty;
+    }
+    const int label = y.empty() ? 0 : y.rbegin()->first;  // as many rows are above it
+    if (label <= fit) return;
+    if (!y.count(0) || !y.count(1)) throw Fail{"no two rows to take a pitch from"};
+    const std::int64_t pitch = y[1] - y[0];
+    Bytes out(body.begin(), body.begin() + 4);
+    for (const Tag& t : ts) {
+        if (t.code == kPlace2) {
+            Place2 p = parse_place2(body, t.s, t.e);
+            if (const auto it = row.find(p.depth); p.mat && it != row.end()) {
+                const int n = it->second;
+                p.mat->ty -= n == label ? pitch * (label - fit) : pitch * n * (label - fit) / label;
+                app(out, tag_bytes(kPlace2, build_place2(p, p.depth, p.mat, p.name)));
+                continue;
+            }
+        }
+        app(out, body, t.head, t.e);
+    }
+    body = std::move(out);
 }
 
 // A 16.16 field of a matrix, as read, and back with the bits it needs.
@@ -721,6 +760,7 @@ Bytes add_option_section(const Bytes& b, const SectionArgs& a) {
         }
         app(new_body, b, t.head, t.e);
     }
+    if (a.defaults_slot) fit_rows(new_body, a.rows_that_fit);
     stack_rows_down(new_body);
 
     if (!clone_p.mat) throw Fail{a.clone + " is placed without a matrix"};
@@ -944,12 +984,13 @@ Bytes build_option_movie(const Bytes& src) {
         for (auto& d : drops) a.drop.push_back(d);
         m = add_option_section(m, a);
     };
-    section("PCSetting", 116020, 383, kPcSettingSlots, kPcSettingSlots - 6, {});  // on Windows seven rows: one added, the Defaults label below it
+    section("PCSetting", 116020, 383, kPcSettingSlots, kPcSettingSlots - 6, {});  // seven rows, on Windows eight: one or two added, the Defaults label below them
     section("PCGraphics", 117020, 384, 7, 1, {});  // seven rows: one added, the Defaults label below it
     section("PCControls", 118020, 385, 6, 0, {});
     section("PCKeys", 119020, 386, std::nullopt, 2, {});
     section("PCEffects", 120020, 387, 6, 0, {});
-    section("PCCamera", 121020, 388, 4, 0, {"Item_4_0", "Item_5_0"});
+    static_assert(kPcCameraSlots == 5);  // the donor's six but the last
+    section("PCCamera", 121020, 388, kPcCameraSlots, 0, {"Item_5_0"});
     section("PCDeck", 123020, 389, 2, 0, {"Item_2_0", "Item_3_0", "Item_4_0", "Item_5_0"});
     section("PCEnhance", 124020, 390, 6, 0, {});
     // On Windows seven rows - the donor's six, one added - the label below them; elsewhere the donor's six.

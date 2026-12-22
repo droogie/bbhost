@@ -129,6 +129,26 @@ int main() {
         CHECK(reaches(one({0, 1920, 0, 100}, taller), {0, 1920, -n, 100}));
     }
 
+    // The area name's gradient with HUD layout's Anchored, moved to the right
+    // with the name on a wider screen and down on a taller one: still from side
+    // to side, and still to the bottom. What only has the same place is left.
+    {
+        Done d;
+        for (Screen s : {wide, wider}) {
+            const float m = 960 * (s.rx - 1);
+            s.side = m / 960;
+            CHECK(reaches(one({m, 1920 + m, 840.7f, 1080.7f}, s, &d), {-m, 1920 + m, 840.7f, 1080.7f}) && d.bands == 1);
+            CHECK(reaches(one(kDialogue, s, &d), {-m, 1920 + m, 710.1f, 1080.1f}) && d.bands == 1);
+            CHECK(reaches(one(kStage, s, &d), edges(s)) && d.layers == 1);
+            const Rect name{1527 + m, 1808 + m, 890, 950}, part{m, 1500 + m, 840, 1080};
+            CHECK(is(one(name, s, &d), name) && is(one(part, s, &d), part) && !d.any());
+        }
+        for (const Screen& s : {tall, taller}) {
+            const float n = 540 * (s.ry - 1);
+            CHECK(reaches(one({0, 1920, 840.7f + n, 1080.7f + n}, s, &d), {0, 1920, 840.7f + n, 1080 + n}) && d.bands == 1);
+        }
+    }
+
     // A batch: each piece on its own, the rest of its rows as they were.
     {
         const Layout l = layout(0x33, 6);

@@ -16,6 +16,7 @@
 #include "engine/fmod_ring.h"
 #include "engine/sf_text_layout.h"
 #include "engine/frame_rate.h"
+#include "engine/hud_layout.h"
 #include "engine/font_handle_set.h"
 #include "engine/live_resolution.h"
 #include "engine/loading.h"
@@ -2562,6 +2563,7 @@ void graphics_patch_install(ElfImage* image) {
     fmod_probe_install(image);
     fmod_ring_install(image);
     sf_text_layout_install(image);
+    hud_layout_install(image);
     sf_heap_probe_install(image);
     facegen_jobs_install(image);
     probe_patch(image);

@@ -595,6 +595,15 @@ not 16:9 the menus keep their 16:9 place in the middle, and their backgrounds
 reach the screen's edges. The game's movies keep their shape, black beside
 them.
 
+HUD layout (PC Settings in F9 and the setup window, HUD Layout in the game's
+System > PC Settings) says where the HUD sits on such a screen. Centered, the
+default, keeps it in the 16:9 middle. Anchored takes it to the screen's edges:
+on a wider screen health, stamina, items, bullets and vials go to the left side
+and echoes, insight and the area's name to the right; on a 16:10, 4:3 or taller
+one what is at the top goes to the top, and boss bars, prompts, picked-up items
+and dialogue to the bottom. Names and bars over enemies and players stay where
+they are in the world. It changes at once, and at 16:9 both are the same.
+
 bbhost paces the game to the refresh rate of the display its window is on;
 `[video] vblank_hz` overrides a display that reports the wrong rate.
 
