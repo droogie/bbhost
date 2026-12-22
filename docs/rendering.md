@@ -2195,7 +2195,11 @@ leaves are such draws, took an RTX 5070 Ti from 8.5 to 21 ms a frame that way,
 some 330 passes more (#290). On a Radeon 8060S at 1080p, 32 flips one way and
 32 the other in one run, the swings cost 6.46 ms of GPU time a frame before
 and 5.70 after, and the passes stay at 125 a frame, from 176
-(`BBHOST_RT_MIP_CHAIN_REUSE=0`: at every bind; `=2` alternates).
+(`BBHOST_RT_MIP_CHAIN_REUSE=0`: at every bind; `=2` alternates). A level the
+binding draw itself draws into is copied and not kept - its write is numbered
+before the draw is recorded, so the copy holds what was there before it - and
+a level whose own copy from another target was left unmade
+(`BBHOST_COPY_ELIDE`) gets that copy first. The exit report counts both.
 
 Half's horizontal streaks (Kyo, 2026-12-18) come from the upscaler's jitter,
 not from the ray march. These are headless runs at 1080p with Half on, six

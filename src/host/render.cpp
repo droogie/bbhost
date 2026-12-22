@@ -2276,6 +2276,7 @@ std::uint64_t steady_ms() {
 #endif
 }
 std::uint64_t g_rt_writes = 0;  // under g.mu: RtImage::last_write
+std::uint64_t g_rt_writes_before_draw = 0;  // under g.mu: g_rt_writes as the last in-order draw began its target lookups
 // A draw, a fill or a copy wrote the target (the reuse retire's age and order).
 // The time is read again once a flip and every 64 writes: every target of
 // every draw comes here, and the clock was 2.3% of the command processor in
@@ -3828,6 +3829,8 @@ std::uint64_t pipeline_key(const DrawState& s, std::uint64_t vs_hash, std::uint6
 std::unordered_map<std::uint64_t, gcn::TranslateResult> g_paths_cache;  // never erased: references stay valid
 
 }  // namespace
+
+std::uint64_t render_writes_before_draw_locked() { return g_rt_writes_before_draw; }
 
 // ---- Depth layouts (Gpu::depth_layouts, BBHOST_DEPTH_LAYOUTS) --------------------------------
 // Every image lives in VK_IMAGE_LAYOUT_GENERAL, which a driver with
@@ -28554,6 +28557,7 @@ static bool draw_impl(const GpuDraw& d) {
     // draw: the run's first draw's, run_targets_part).
     {
         const copy_census::Quiet census_quiet;  // the lookups' write stamps: census_draw_locked says what the draw writes
+        if (!part) g_rt_writes_before_draw = g_rt_writes;  // (what the draw writes is numbered from here)
         t_elide_lookup = !part;  // an attachment bound ends the pending copies it is part of (BBHOST_COPY_ELIDE)
         t_elide_bound_n = t_elide_redirected_n = t_elide_mutant_draw = 0;  // phase 2: this draw's notes (copy_elide_decide_locked)
         struct LookupEnd {

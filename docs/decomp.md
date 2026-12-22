@@ -472,7 +472,7 @@ begins holds it.
 | YEBIS's per-stage resource builder | `0x15f7840` | `src/engine/yebis_bind.cpp` |
 | the GX command-arena acquire | `0x2ad3b80` | `src/hle/runtime.cpp` |
 | `DL_PANIC` | `0x24b55b0` | `src/hle/runtime.cpp` |
-| the face jobs' removal's try of the lock, waited for (#261) | `0x1c4b921` | `src/engine/facegen_jobs.cpp` |
+| the face jobs' removal's try of the lock, waited for (#261; `BBHOST_FACEGEN_WAIT=0`: tried as the game does; `BBHOST_TEST_FACEGEN_SLOW=<ms>`: the face thread sleeps before each job, a test) | `0x1c4b921` | `src/engine/facegen_jobs.cpp` |
 
 ### The game's file formats
 

@@ -2366,6 +2366,9 @@ RtImage* find_render_target(std::uint64_t base);
 // The colour or depth target of lowest base in (after, below), or null (g_rts
 // only: textures.cpp's mip chains of targets).
 RtImage* next_render_target_locked(std::uint64_t after, std::uint64_t below);
+// RtImage::last_write's number as the draw at hand began its target lookups: a
+// target numbered above it is one that draw writes (render.cpp; in order only).
+std::uint64_t render_writes_before_draw_locked();
 // The temporal upscaler at its call point (upscale_pass.cpp): the scene upscaled
 // in place, with the G-buffer's depth; false when it did not run. With frame
 // generation and no upscaler running, the motion alone, noted for it with the

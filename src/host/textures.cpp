@@ -3330,13 +3330,21 @@ VkImageView level_alias_view(std::uint64_t base, const std::uint32_t* w, VkForma
 // one, 8.5 -> 21 ms a frame on an RTX 5070 Ti (#290).
 // BBHOST_RT_MIP_CHAIN_REUSE=0: at every bind, as before; =2 (a test): one way
 // and the other, 32 flips each, for a profile to compare.
+//
+// Two levels a copy is never kept for. One the draw at hand draws into: its
+// write is numbered at the draw's target lookup, before its textures are bound
+// and long before it is recorded, so the copy made for it holds the texels from
+// before that write under the write's own number. And one whose copy from
+// another target was left unmade (BBHOST_COPY_ELIDE): it gets that copy first,
+// or the chain would hold what the level held before it.
 struct RtMipChain {
     RtImage img;                         // not in g_rts; img.base is a key of its own for g_rt_views
     std::vector<VkImage> sources;        // the targets it was made from, level by level
-    std::vector<std::uint64_t> written;  // each one's last write as it was copied
+    std::vector<std::uint64_t> written;  // each one's last write as it was copied (0: never the same again)
 };
 std::map<std::tuple<std::uint64_t, std::uint32_t, int>, RtMipChain> g_rt_mip_chains;
 std::atomic<std::uint64_t> g_rt_mip_chain_copies{0}, g_rt_mip_chain_kept{0};  // binds that copied, and that found the copy good
+std::atomic<std::uint64_t> g_rt_mip_chain_own{0}, g_rt_mip_chain_unmade{0};    // levels the binding draw writes; levels whose copy was made first
 
 VkImageView rt_mip_chain_view(RtImage& rt, const std::uint32_t* w, std::uint32_t levels) {
     static const bool on = [] {
@@ -3360,6 +3368,12 @@ VkImageView rt_mip_chain_view(RtImage& rt, const std::uint32_t* w, std::uint32_t
     }
     if (found.size() < 2) return VK_NULL_HANDLE;
     const std::uint32_t n = static_cast<std::uint32_t>(found.size());
+    for (RtImage* f : found) {
+        if (!copy_elide_live()) break;
+        if (!copy_elide_hides(f->base)) continue;
+        copy_elide_touch_locked(f->base, copy_elide::kReadOther);
+        g_rt_mip_chain_unmade.fetch_add(1, std::memory_order_relaxed);
+    }
     const auto key = std::make_tuple(rt.base, n, static_cast<int>(rt.format));
     auto it = g_rt_mip_chains.find(key);
     if (it != g_rt_mip_chains.end()) {
@@ -3429,7 +3443,12 @@ VkImageView rt_mip_chain_view(RtImage& rt, const std::uint32_t* w, std::uint32_t
         return render_target_view(mc.img, w, 0, 1, false, n);
     }
     mc.written.resize(n);
-    for (std::uint32_t l = 0; l < n; ++l) mc.written[l] = found[l]->last_write;
+    const std::uint64_t before_draw = render_writes_before_draw_locked();
+    for (std::uint32_t l = 0; l < n; ++l) {
+        const bool own = found[l]->last_write > before_draw;  // written by the draw that binds it (or since it: copied again then)
+        mc.written[l] = own ? 0 : found[l]->last_write;
+        if (own) g_rt_mip_chain_own.fetch_add(1, std::memory_order_relaxed);
+    }
     begin_recording_locked();
     render_end_pass_locked();
     std::vector<VkImageMemoryBarrier> pre;
@@ -3854,6 +3873,7 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
         // itself again.
         RtImage* const elided = rt && !storage && copy_elide_live() ? copy_elide_source_locked(*rt) : nullptr;
         if (!rt || (!rt->initialised && !elided) || storage) return VK_NULL_HANDLE;
+        RtImage* const own = rt;  // the target itself: its smaller levels lie above it, not above the source
         // By identity: a target that is another resource's image (a dead one's
         // waiting out the idle time) is the bound resource's only if that was
         // made over it without data (target_taken_by); made with texels of
@@ -3909,7 +3929,7 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
         }
         if (VkImageView v = rt_region_view(*rt, w, width, height)) return v;
         if (base_level == 0 && last_level > 0 && width == rt->width && height == rt->height) {
-            if (VkImageView v = rt_mip_chain_view(*rt, w, last_level + 1)) return v;
+            if (VkImageView v = rt_mip_chain_view(*own, w, last_level + 1)) return v;
         }
         if (width > rt->width || height > rt->height) {
             // Memory a target was drawn into and the game has since given to a
@@ -8114,9 +8134,11 @@ void textures_report() {
              static_cast<unsigned long long>(g_rt_region_packets.load()),
              static_cast<unsigned long long>(g_rt_smaller_than_tsharp.load()), static_cast<unsigned long long>(g_rt_reused_as_texture.load()),
              static_cast<unsigned long long>(g_rt_from_surface.load()), static_cast<unsigned long long>(g_rt_unlisted_reads.load()));
-    host_log("texture: T#s of several levels over levels drawn as targets: %zu chains, copied at %llu binds, the copy still good at %llu",
+    host_log("texture: T#s of several levels over levels drawn as targets: %zu chains, copied at %llu binds, the copy still good at %llu; "
+             "levels the binding draw itself writes (not kept) %llu, levels whose own copy was made first %llu",
              g_rt_mip_chains.size(), static_cast<unsigned long long>(g_rt_mip_chain_copies.load()),
-             static_cast<unsigned long long>(g_rt_mip_chain_kept.load()));
+             static_cast<unsigned long long>(g_rt_mip_chain_kept.load()), static_cast<unsigned long long>(g_rt_mip_chain_own.load()),
+             static_cast<unsigned long long>(g_rt_mip_chain_unmade.load()));
     host_log("texture: uploads from memory the GPU holds newer bits for (stale reads): %llu over drawn render targets, %llu over GPU-written "
              "textures (and %llu over a writer's memory holding newer bytes - its resource gone first, or theirs apart: not counted); T#s at a "
              "shader-written level read from the GPU image instead: %zu, %llu copies",
