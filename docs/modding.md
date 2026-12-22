@@ -91,7 +91,10 @@ What a replacement may be:
   texture, whatever the file says (each time the game uses it, if it uses it
   both ways), and so do the channels: a normal map keeps its X and Y where the
   game's had them (red and green for the game's BC5 normal maps), whether you
-  save it as BC5 or BC7.
+  save it as BC5 or BC7. The game's own channel order is kept too: if the
+  dump of an uncompressed texture shows red and blue exchanged, that is how
+  the game reads it, and a replacement keeps that order - edit the dumped
+  file rather than start from a picture made elsewhere.
 
 Textures the game draws into, copies over or updates (render targets, the
 screen's own textures) are never replaced; the log names any file that was
