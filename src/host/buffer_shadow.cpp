@@ -2267,8 +2267,18 @@ bool snap_ring_make() {
     // Video memory the CPU writes on an integrated GPU, and on a discrete one
     // where the rings go there (rings_in_vram); else host memory.
     // Either only while the heap's budget leaves room (ring_fits_budget).
+    // With vertex data as recorded a discrete GPU keeps this ring in host memory (BBHOST_RINGS_IN_VRAM=1 aside): the
+    // command processor writes every record a draw reads into it, and those writes through a resizable BAR's window
+    // held the command processor of an RTX 3070 Ti Laptop GPU at 99% in the Forbidden Woods (-6% of the frame rate),
+    // where host memory read across the bus costs an RTX 4070 nothing measurable.
+    static const bool vram_forced = [] {
+        const char* e = std::getenv("BBHOST_RINGS_IN_VRAM");
+        return e && e[0] == '1';
+    }();
+    const bool recorded_host = !g.integrated && vertex_recorded_on() && !vram_forced;
     std::uint32_t type = UINT32_MAX;
-    if (g.integrated || rings_in_vram()) type = find_memory_type(req.memoryTypeBits, visible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (g.integrated || (rings_in_vram() && !recorded_host))
+        type = find_memory_type(req.memoryTypeBits, visible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     std::string note;
     if (type != UINT32_MAX && !ring_fits_budget(type, req.size, "the rewritten vertex data's ring", &note)) type = UINT32_MAX;
     if (type != UINT32_MAX) {
