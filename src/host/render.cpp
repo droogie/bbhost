@@ -3695,6 +3695,8 @@ std::unordered_map<std::uint64_t, gcn::TranslateResult> g_paths_cache;  // never
 
 }  // namespace
 
+void render_rt_written_locked(RtImage& r) { rt_written(r); }
+
 std::uint64_t render_writes_before_draw_locked() { return g_rt_writes_before_draw; }
 
 // ---- Depth layouts (Gpu::depth_layouts, BBHOST_DEPTH_LAYOUTS) --------------------------------
@@ -16082,6 +16084,7 @@ bool render_handle_fill_locked(std::uint64_t va, std::size_t bytes, const float 
             }
             clear_image_locked(*r, rgba, first, count);
             note_fill_last(*r, va, bytes, rgba);
+            rt_written(*r);
             g_fill_applied.fetch_add(1);
             static std::atomic<int> logs{0};
             if (logs.fetch_add(1) < 24 && r->base != va) {

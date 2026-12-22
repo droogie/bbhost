@@ -2271,6 +2271,9 @@ enum ViewClearWhy : int {
     kVcwCount
 };
 void view_clear_apply_locked(RtImage& r, int why = kVcwOther);
+// A copy wrote the target (render.cpp's rt_written, as a draw or a fill does): its age and order for the reuse retire, and
+// RtImage::last_write, which the copied level chain (rt_mip_chain_view) goes by.
+void render_rt_written_locked(RtImage& r);
 // One of our own passes (the upscaler's, the reflections', frame generation's, a plugin's look) is about to read a target's
 // picture, or write into it, by its image, which no draw's bindings tell of: what is owed to the picture goes first - a copy
 // into it left unmade (BBHOST_COPY_ELIDE: its image holds an older picture until then), before a write one out of it too

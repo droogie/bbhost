@@ -5767,6 +5767,7 @@ bool textures_copy_image_region_locked(const GpuImageCopy& c) {
     if (dst.rt) {
         g_image_copy_rt_dst.fetch_add(1, std::memory_order_relaxed);
         dst.rt->fill_last = false;  // written: a fill is no longer its last write
+        render_rt_written_locked(*dst.rt);
     }
     begin_recording_locked();
     render_end_pass_locked();
@@ -5974,6 +5975,7 @@ int textures_copy_resource_locked(std::uint64_t src, std::uint64_t src_gen, std:
     if (to_rt) {
         to_rt->initialised = true;
         to_rt->fill_last = false;
+        render_rt_written_locked(*to_rt);
         tex_event(dst, static_cast<std::uint64_t>(to_w) * to_h * 4, "resource copy into target 0x%llx %ux%u from texture 0x%llx (generation %llu): image to image",
                   static_cast<unsigned long long>(dst), to_w, to_h, static_cast<unsigned long long>(src), static_cast<unsigned long long>(src_gen));
     } else {
