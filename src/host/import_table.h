@@ -5,8 +5,7 @@
 // a test can drive it.
 //
 // Why two views. The page table is host memory the GPU reads while it runs:
-// a shader that walks it (the tessellation LS pass, a dispatch's reads through
-// V#s) takes whatever device address an entry holds at that moment. A new
+// a shader that walks it (a dispatch's reads through V#s) takes whatever device address an entry holds at that moment. A new
 // import's addresses are only safe for the submissions made after it: amdgpu
 // maps a new buffer object's addresses with a page-table update of its own,
 // on the SDMA engine, that the command submissions made later wait for and
@@ -25,7 +24,7 @@
 // covers every import it replaces) lives until then. A window whose entries
 // named nothing (the sink page) points at the new import at once: no walk in
 // the queue was reading those pages, and the walk the import was made for -
-// the LS pass imports its windows before its dispatch - needs them now.
+// a dispatch imports its windows before it runs - needs them now.
 //
 // A window's pages all point into the import its table names, or at the sink
 // where that import does not reach. So a window is kept on the older import

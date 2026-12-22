@@ -66,14 +66,12 @@ struct CaptureVertexInput {
 //   attributes: the LS is the pipeline's vertex stage and its control point
 //     travels as stage attributes; the control stage is the one made for the
 //     hull shader's constant factors.
-//   hull: the game's own hull shader is the control stage. `native` (a
-//     native hull pipeline, the default): the LS lifted onto stage I/O is the
-//     vertex stage on the LS's vertex input, the hull lifted the control
-//     stage, both in a set of their own (render.cpp kTessNativeSet: their
-//     params and buffers), and the game's own draw is drawn whole. Otherwise
-//     the LS ran as a compute pass into the LDS ring before the draw, which
-//     then draws one patch a window (pass-through vertex stage, no index
-//     buffer).
+//   hull: the game's own hull shader is the control stage, on a native hull
+//     pipeline (`native`): the LS lifted onto stage I/O is the vertex stage on
+//     the LS's vertex input, the hull lifted the control stage, both in a set
+//     of their own (render.cpp kTessNativeSet: their params and buffers), and
+//     the game's own draw is drawn whole. (A capture of the LS pass, gone,
+//     carried the LDS ring instead; drawreplay still replays one.)
 struct CaptureTess {
     bool present = false;
     bool hull = false;
@@ -101,10 +99,6 @@ struct CaptureTess {
     const std::vector<std::uint32_t>* hs_words = nullptr;
     std::uint32_t ls_rsrc1 = 0, ls_rsrc2 = 0, hs_rsrc1 = 0, hs_rsrc2 = 0;
     std::uint32_t ls_user[16] = {}, hs_user[16] = {};
-    // hull, not native: the ring the LS pass wrote, read back before the draw.
-    VkBuffer lds_buffer = VK_NULL_HANDLE;
-    VkDeviceSize lds_offset = 0;
-    std::uint32_t lds_bytes = 0;
     std::uint32_t tess_constants[12] = {};
     // The draw as the game made it, which a pipeline without the ring draws.
     std::uint64_t index_va = 0;

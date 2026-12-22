@@ -778,7 +778,7 @@ extern Gpu g;
 enum DrawFail : int {
     kFailTessOff,           // BBHOST_TESS=0
     kFailTessPlan,          // a tessellated draw's plan
-    kFailTessLs,            // its LS pass
+    kFailTessLs,            // its stages: not prepared, a native hull pipeline refused, an LS buffer unbound
     kFailPrimitive,         // a primitive type with no Vulkan topology
     kFailNoVs,              // no vertex shader address
     kFailVsProgram,         // the vertex shader would not translate
@@ -3325,11 +3325,6 @@ std::uint32_t recorder_note_op(std::uint16_t kind, std::uint64_t a, std::uint64_
 void describe_draw_record(std::uint64_t index);
 // Its pipeline's name, or null once the ring has moved past it.
 const char* draw_record_name(std::uint64_t index);
-// A device fault's address against the tessellation LDS ring (render.cpp):
-// inside it (which region) or how far past or before it, and the recent
-// tessellated draw whose LDS holds it or ends just before it. "" before the
-// ring exists.
-std::string tess_lds_describe(std::uint64_t address, std::uint64_t precision);
 void surface_queue_writeback(std::uint64_t base);  // after a storage-image dispatch; guest memory is not written
 bool texture_dump_locked(std::uint64_t base, const char* path, std::uint32_t level = 0, std::uint32_t layer = 0);  // the surface at `base` (blitted to RGBA8) as a PNG or PPM, by the path
 // One line on the sampled surface at `base` - its image, its source layout and
@@ -3474,9 +3469,6 @@ void render_pipeline_time_us(std::uint64_t out[5]);
 void render_pipeline_work(std::uint64_t out[12]);
 // Compute pipelines a dispatch built on the command processor so far: [0] microseconds, [1] count.
 void compute_pipeline_work(std::uint64_t out[2]);
-// A compute pipeline the command processor built for a draw (the host
-// tessellator's LS pass), for the same count.
-void note_cp_compute_build(std::uint64_t us);
 // A shader copies a render target's memory elsewhere: copy the image into a snapshot at dst
 // (or into the target there of its shape); a copy one smaller destination long gets the
 // source's top-left overlap (copy_overlap_locked). `via` names the copy in the log ("copy
@@ -3798,10 +3790,9 @@ DrawCmds* draw_packet_early_locked();
 // The barrier render_end_pass_locked records after vkCmdEndRendering.
 void record_end_rendering(VkCommandBuffer cmd, bool barrier = true);
 void record_pass_barrier(VkCommandBuffer cmd);  // what makes a pass's attachment writes visible to everything after
-// BBHOST_BARRIER_MASKS (on unless 0; gpu.cpp): the barriers after a pass, a
-// dispatch and the tessellation LS pass name every access that can follow -
-// shader stores before a pass ends, vertex fetch and attachments after a
-// dispatch, the tessellation stages after the LS pass.
+// BBHOST_BARRIER_MASKS (on unless 0; gpu.cpp): the barriers after a pass and
+// a dispatch name every access that can follow - shader stores before a pass
+// ends, vertex fetch and attachments after a dispatch.
 bool barrier_masks_fixed();
 // A transfer batch's barrier: into the transfer stage (`begin`), or out of it.
 void record_transfer_barrier(VkCommandBuffer cmd, bool begin);

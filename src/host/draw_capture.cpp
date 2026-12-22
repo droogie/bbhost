@@ -993,9 +993,8 @@ CapturePtr capture_begin_locked(CaptureDraw&& in) {
     }
 
     // A draw on the host's tessellator: the stages around the domain shader,
-    // the LS's and hull's programs, for the game's hull either the LS's and
-    // hull's own set (a native hull pipeline) or the LDS the LS pass left in
-    // the ring, and the draw as the game made it.
+    // the LS's and hull's programs, for the game's hull the LS's and hull's own
+    // set (a native hull pipeline), and the draw as the game made it.
     json::Value tess_json;  // null for other draws
     if (d.tess.present) {
         const CaptureTess& t = d.tess;
@@ -1056,16 +1055,7 @@ CapturePtr capture_begin_locked(CaptureDraw&& in) {
                            "game's draw is drawn whole (draw), with no LS pass and no LDS ring");
             tess_json.set("native", nj);
         } else if (t.hull) {
-            std::string why;
-            if (!t.lds_buffer || !s.buffer_readback("tess-lds", t.lds_buffer, t.lds_offset, t.lds_bytes, why)) {
-                return reject("the LDS ring: " + why);
-            }
-            json::Value lj = json::Value::make_object();
-            lj.set("blob", "tess-lds");
-            lj.set("bytes", t.lds_bytes);
-            lj.set("note", "the ring from the draw's lds_address after the LS pass, before the draw; the evaluation stage's params "
-                           "point at it, and a replay puts its own copy there");
-            tess_json.set("lds", lj);
+            return reject("a game-hull draw that is not on a native hull pipeline");
         }
         // The game's draw: an index range of control points, its instances.
         json::Value nd = json::Value::make_object();

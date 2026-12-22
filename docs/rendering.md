@@ -362,10 +362,11 @@ shaders, whose one control point travels as stage attributes, and the game's
 own hull draws (the Forbidden Woods' meshes, every hull in the bundles), whose
 local, hull and domain shaders become one native pipeline - the LDS they pass
 patches through turned into stage inputs and outputs, the game's patch list
-drawn as it is, with no compute pass in front. `BBHOST_LIFT_TESS=0` keeps every
-tessellation stage translated. While a worker builds a game hull draw's native
-pipeline (`BBHOST_TESS_NATIVE_ASYNC=1`), its draws go through the LS pass
-instead, which leaves the Moonside Lake's water undrawn - a known gap.
+drawn as it is, with no compute pass in front. `BBHOST_LIFT_TESS=0` keeps the
+particles' tessellation stages translated (a game hull draw is always native).
+A game hull draw whose native pipeline is refused is not drawn, and counted;
+on the whole-game tours none was refused (a hull prebuild still compiling at
+a start is waited for, 3 s at most).
 
 An instanced model's vertex shader hands its instance's number to the pixel
 shader as a float, in a parameter's w, and the pixel shader takes it back as an
@@ -500,14 +501,12 @@ is built at the first dispatch that needs it where the program has the other
 one (`BBHOST_CS_WALKING_EAGER=1`: with the program, as to v0.2.40): none needs
 it at defaults, and a cold start built two pipelines a program. A game hull
 draw's native pipeline is built in order at the draw that first meets it, a
-wait there once, rather than on a worker while its draws went through the
-LS pass, whose translations walk the page table (`BBHOST_TESS_NATIVE_ASYNC=1`:
-on a worker, as to v0.2.40); the LS passes a recipe recorded for such a draw
-are no longer built at the start. The LS pass cost more than that wait: on
-an RTX 4070 with every cache cold, its own compute pipelines were compiled in
-the first frame after the Forbidden Woods' and Moonside Lake's loading
-screens, the worst of which took 1.45-1.85 s against 0.7-0.95 s in order;
-with the driver's cache from v0.2.40, 97-173 ms against 89-143 ms.
+wait there once. The LS pass it replaced (a compute pass in front of the draw,
+gone since v0.2.42) cost more than that wait: on an RTX 4070 with every cache
+cold, its own compute pipelines were compiled in the first frame after the
+Forbidden Woods' and Moonside Lake's loading screens, the worst of which took
+1.45-1.85 s against 0.7-0.95 s in order; with the driver's cache from v0.2.40,
+97-173 ms against 89-143 ms.
 
 **Textures and memory.** On a graphics card the GPU works from copies in its
 own memory: textures detiled as they are made, the game's vertex, index and

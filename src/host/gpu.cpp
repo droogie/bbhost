@@ -995,7 +995,7 @@ std::uint64_t queue_completed_locked() {
 // Which path asked for each import (the exit report's import line): a
 // binding or copy resolved through locate(), a device address (the GPU
 // untile, occlusion dumps), what a shader walks (import_windows: dispatches'
-// reads and stores, the LS pass, unbound constant buffers), the prefetch of a
+// reads and stores, unbound constant buffers), the prefetch of a
 // GX resource's memory (bb-import), the whole spans.
 enum ImportWho { kIwBinding, kIwAddress, kIwWalk, kIwPrefetch, kIwSpan, kImportWhos };
 thread_local int t_import_who = kIwBinding;
@@ -1670,8 +1670,7 @@ void install_import_locked(std::uint32_t index, Chunk* c) {
     count_lagging_tables_locked();
     if (g_va_trace) {
         // What may still be running from before it: the submissions in flight,
-        // with the draws, tessellated draws (the LS pass walks the page
-        // table) and dispatches they hold.
+        // with the draws, tessellated draws and dispatches they hold.
         std::uint64_t draws = 0, tess = 0, dispatches = 0;
         for (const Gpu::Slot& sl : g.slots) {
             if (!sl.in_flight || sl.serial < completed || sl.serial >= c->made_serial) continue;
@@ -8106,11 +8105,6 @@ ComputePipeline& pipeline_for(const GpuDispatch& d, std::uint64_t key, const std
 
 }  // namespace
 
-void note_cp_compute_build(std::uint64_t us) {
-    g_cp_compute_us.fetch_add(us, std::memory_order_relaxed);
-    g_cp_compute_n.fetch_add(1, std::memory_order_relaxed);
-}
-
 void compute_pipeline_work(std::uint64_t out[2]) {
     out[0] = g_cp_compute_us.load(std::memory_order_relaxed);
     out[1] = g_cp_compute_n.load(std::memory_order_relaxed);
@@ -8843,11 +8837,6 @@ void report_device_fault() {
     for (std::uint32_t i = 0; i < counts.addressInfoCount && i < 8; ++i) {
         describe(addrs[i].reportedAddress);
         va_lookup(addrs[i].reportedAddress);  // BBHOST_VA_TRACE=1: what was made and let go there
-        // And where it is against the tessellation LDS ring, the buffer the
-        // game's own hull draws keep their patches in (an RX 9070 XT lost the
-        // device in those draws on a read nowhere near any import, 2026-10-08).
-        const std::string tess = tess_lds_describe(addrs[i].reportedAddress, addrs[i].addressPrecision);
-        if (!tess.empty()) host_log("    %s", tess.c_str());
     }
     for (std::uint32_t i = 0; i < counts.vendorInfoCount && i < 8; ++i) {
         host_log("  vendor %u: %s (code 0x%llx, data 0x%llx)", i, vendors[i].description,
@@ -11653,7 +11642,7 @@ std::vector<std::uint64_t> gpu::oob_totals() {
 }
 
 const char* host_gpu_draw_fail_name(int reason) {
-    static const char* const why[kFailCount] = {"tessellation off",  "tessellation plan",  "tessellation LS pass",
+    static const char* const why[kFailCount] = {"tessellation off",  "tessellation plan",  "tessellation stages",
                                                 "primitive type",    "no vertex shader",   "vertex shader",
                                                 "pixel shader",      "fetch shader",       "pipeline build",
                                                 "descriptor set",    "set allocation",     "fallback bindings",

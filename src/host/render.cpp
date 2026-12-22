@@ -47,7 +47,6 @@
 #include "host/shader_bundles.h"
 #include "host/vertex_clamp.h"
 #include "host/shader_overrides.h"
-#include "host/tess_lds.h"
 #include "host/translation_cache.h"
 #include "host/vertex_plan.h"
 
@@ -428,13 +427,12 @@ struct GfxPipeline {
     // (velo_classify): its matrices are given the upscaler's jitter
     // (ssr_unjitter_locked).
     bool ssr = false;
-    // A tessellated draw's generated vertex and control stages. The
-    // domain shader stays in `vs` - it binds what a vertex stage binds, so
-    // every descriptor, prefetch and user-data path is the one already there -
-    // and is only given the evaluation stage's bit when the pipeline is built.
-    VkShaderModule tess_vs = VK_NULL_HANDLE, tess_tcs = VK_NULL_HANDLE;
-    // With the control point carried as attributes the LS is the vertex stage
-    // itself, and `tess_vs` above goes unused.
+    // A tessellated draw's control stage (made for the hull's constant factors,
+    // or the game's hull lifted). The domain shader stays in `vs` - it binds
+    // what a vertex stage binds, so every descriptor, prefetch and user-data
+    // path is the one already there - and is only given the evaluation stage's
+    // bit when the pipeline is built; the LS, the vertex stage, is `tess_ls`.
+    VkShaderModule tess_tcs = VK_NULL_HANDLE;
     ShaderStage tess_ls;
     bool tess_hw = false, tess_attrs = false;
     bool tess_hull_lifted = false;  // the control stage is the hull's lift (BBHOST_LIFT_TESS); the LS's is tess_ls.lifted
@@ -1222,8 +1220,7 @@ void stage_set_remember(StageSetCache& c, VkDescriptorSetLayout layout, const gc
 // whether a slot can be deduplicated by content or the binding has to become a
 // dynamic uniform buffer with a per-draw offset.
 std::atomic<std::uint64_t> g_par_stages{0}, g_par_same_as_last{0}, g_par_seen_in_cb{0}, g_par_both{0};
-// Tessellated draws emulated (host_gpu_draw), their patches, and draws refused.
-std::atomic<bool> g_dump_patches{false};
+// Tessellated draws (host_gpu_draw), their patches, and draws refused.
 std::uint64_t g_frames_watched = 0, g_frames_bright = 0;  // BBHOST_DUMP_ON_BRIGHT
 std::atomic<std::uint64_t> g_tess_draws{0}, g_tess_patches{0}, g_tess_refused{0}, g_tess_vertices{0};
 // BBHOST_GXVK_LISTS_TIMES: the list-mode draws' vertex records the mirrors would answer (a 'mirrors' stop), by what
@@ -1245,8 +1242,7 @@ std::atomic<std::uint32_t> g_tess_max_patches{0}, g_tess_max_level{0};
 // The draws the game's own hull shader ran for (tess_draw_one), and their patches.
 std::atomic<std::uint64_t> g_tess_hull_draws{0}, g_tess_hull_patches{0};
 // Of them, the attempts at a native hull pipeline (TessDraw::native) refused,
-// which went on through the LS pass, and those that went through it while a
-// worker built their native pipeline (queue_native_pipeline).
+// not drawn, and those not drawn while a pipeline worker built theirs.
 std::atomic<std::uint64_t> g_tess_native_refusals{0}, g_tess_native_waits{0};
 // Draws that bind a geometry shader (gs_draw): drawn as a pipeline of their
 // own; the attempts refused, by reason (not drawn); and every one drawn as
@@ -1267,9 +1263,8 @@ std::mutex g_gs_mu;
 std::map<std::string, std::uint64_t> g_gs_refused, g_gs_as_vs;  // under g_gs_mu
 std::set<std::string> g_gs_pipelines;                           // under g_gs_mu: the GS pipelines built, by name
 // TranslateOptions::tess_lds_bound for every stage that reads or writes the
-// buffer standing in for LDS: each access checked against its patch's window
-// or the region the LS pass gave the draw, 0 read and the write dropped past
-// it. An AMD card lost the device on the first hull draw of the Forbidden
+// buffer standing in for LDS: each access checked against its patch's window,
+// 0 read and the write dropped past it. An AMD card lost the device on the first hull draw of the Forbidden
 // Woods without it (an RX 7600 XT, AMD's Windows driver: a read 4 GiB-odd
 // past the ring). BBHOST_TESS_LDS_BOUND=0 leaves the accesses unchecked, as
 // before 2026-10-08.
@@ -3398,13 +3393,13 @@ bool decomp_selects(const std::string& ps_name) {
 // typed lifts (gcn/lift.h TessLift), as a mask - 1 the domain shader (the
 // evaluation stage), 2 the LS (the vertex stage, on Vulkan vertex input), 4
 // the hull shader (the control stage) of the particles' patches, whose
-// control point is carried as attributes; 8 the game's own hull draws (the
-// Forbidden Woods' meshes) as native pipelines, all three stages lifted and
-// the game's patch list drawn as it is, instead of the LS pass, the LDS ring
-// and its windows. The default 15 is all of it; 0 keeps every tessellation
-// stage translated (an A/B switch). Each stage still needs BBHOST_DECOMP to
-// select its program.
-constexpr unsigned kLiftTessDomain = 1, kLiftTessLs = 2, kLiftTessHull = 4, kLiftTessNative = 8;
+// control point is carried as attributes. (8, the game's own hull draws - the
+// Forbidden Woods' meshes - as native pipelines, all three stages lifted and
+// the game's patch list drawn as it is, is always on: the LS pass is gone.)
+// The default 15 is all of it; 0 keeps the particles' tessellation stages
+// translated (an A/B switch). Each stage still needs BBHOST_DECOMP to select
+// its program.
+constexpr unsigned kLiftTessDomain = 1, kLiftTessLs = 2, kLiftTessHull = 4;
 const unsigned g_lift_tess = [] {
     const char* e = std::getenv("BBHOST_LIFT_TESS");
     return e && *e ? static_cast<unsigned>(std::strtoul(e, nullptr, 0)) & 15u : 15u;
@@ -5814,32 +5809,10 @@ VkShaderModule tess_tcs_module(const float outer[4], const float inner[2], std::
     modules.emplace(key, m);
     return m;
 }
-VkShaderModule tess_passthrough_module(const std::string& dump_name) {
-    static std::mutex mu;
-    static VkShaderModule module = VK_NULL_HANDLE;  // under mu
-    std::lock_guard<std::mutex> lk(mu);
-    if (!module) {
-        const std::vector<std::uint32_t> tvs = gcn::make_tess_passthrough_vs();
-        dump_spirv(dump_name + "-tess-vs", tvs);
-        if (!make_module(tvs, module)) module = VK_NULL_HANDLE;
-    }
-    return module;
-}
 
-// The game's own hull shader as a tessellation control stage (DrawState::
-// tess_hull), one per program and shape. It binds nothing: its constant
-// buffers are read through the page table, and its user data and the LDS
-// buffer come from the evaluation stage's params block. Never destroyed, as
-// above.
-struct TessHullModule {
-    VkShaderModule module = VK_NULL_HANDLE;  // VK_NULL_HANDLE: failed
-    std::vector<std::uint32_t> spirv;        // for draw captures
-};
-std::mutex g_tess_hull_mu;
-std::unordered_map<std::uint64_t, TessHullModule> g_tess_hull_modules;  // under g_tess_hull_mu
 // The LS and the hull of a tessellated pipeline built off the command
-// processor - the copies queue_native_pipeline made for a worker, or a
-// recipe's (the pipeline manifest) - and the LS's fetch shader for a recipe;
+// processor - a recipe's (the pipeline manifest, the hull prebuild) - and the
+// LS's fetch shader for a recipe;
 // null elsewhere. program_at and fetch_program_at are the command processor's.
 thread_local const CachedProgram* t_tess_native_programs[2] = {nullptr, nullptr};
 thread_local const FetchProgram* t_tess_ls_fetch = nullptr;
@@ -6014,55 +5987,6 @@ void hull_shadow(const DrawState& s, const std::string& vs_name, const std::stri
              hs ? hs->name.c_str() : "?", fixed_say.c_str(), tess_say.c_str());
 }
 
-std::uint64_t tess_hull_key(const DrawState& s, const CachedProgram& hs) {
-    const std::uint32_t k[6] = {s.hs_rsrc1, s.hs_rsrc2, s.tess_window, s.tess_control_points,
-                                (s.tess_quads ? 1u : 0u) | (s.tess_cw ? 2u : 0u) | static_cast<std::uint32_t>(s.tess_spacing) << 2,
-                                g.exec_known ? 1u : 0u};
-    return fnv1a(k, sizeof(k), hs.hash ^ 0x4a11ull);
-}
-// The control stage tess_hull_module made for a draw's state, or null.
-std::vector<std::uint32_t> tess_hull_spirv(const DrawState& s) {
-    const CachedProgram* hs = tess_program(s, 1);
-    if (!hs) return {};
-    std::lock_guard<std::mutex> lk(g_tess_hull_mu);
-    const auto it = g_tess_hull_modules.find(tess_hull_key(s, *hs));
-    return it == g_tess_hull_modules.end() ? std::vector<std::uint32_t>() : it->second.spirv;
-}
-VkShaderModule tess_hull_module(const DrawState& s, const std::string& dump_name) {
-    const CachedProgram* hs = tess_program(s, 1);
-    if (!hs) return VK_NULL_HANDLE;
-    const std::uint64_t key = tess_hull_key(s, *hs);
-    std::lock_guard<std::mutex> lk(g_tess_hull_mu);
-    if (const auto it = g_tess_hull_modules.find(key); it != g_tess_hull_modules.end()) return it->second.module;
-    gcn::TranslateOptions o;
-    o.stage = gcn::Stage::TessControl;
-    o.tess_role = gcn::TranslateOptions::TessRole::HullTcs;
-    o.rsrc1 = s.hs_rsrc1;
-    o.rsrc2 = s.hs_rsrc2;
-    o.tess_patch_control_points = s.tess_control_points;
-    o.tess_window = s.tess_window;
-    o.tess_lds_bound = tess_lds_bound();
-    o.tess_quads = s.tess_quads;
-    o.tess_spacing = s.tess_spacing;
-    o.tess_cw = s.tess_cw;
-    o.exec_known = g.exec_known;
-    o.descriptor_set = 0;
-    const gcn::Program prog = gcn::decode(hs->words.data(), hs->words.size());
-    const gcn::TranslateResult r = translate_cached(prog, o);
-    VkShaderModule m = VK_NULL_HANDLE;
-    if (!prog.errors.empty() || !r.ok()) {
-        host_log("render: hull shader %s as a control stage: %s", hs->name.c_str(),
-                 !prog.errors.empty() ? prog.errors[0].what.c_str() : r.errors[0].c_str());
-    } else if (!r.images.empty() || !r.samplers.empty() || !r.buffers.empty()) {
-        host_log("render: hull shader %s binds resources (%zu images, %zu samplers, %zu buffers), which would collide with the "
-                 "evaluation stage's set", hs->name.c_str(), r.images.size(), r.samplers.size(), r.buffers.size());
-    } else {
-        dump_spirv(dump_name + "-tess-hs", r.spirv);
-        if (!make_module(r.spirv, m)) m = VK_NULL_HANDLE;
-    }
-    g_tess_hull_modules.emplace(key, TessHullModule{m, m ? r.spirv : std::vector<std::uint32_t>()});
-    return m;
-}
 
 // The stage manifest (<data root>/bbhost/stage-manifest.bin, BBHOST_STAGE_MANIFEST=0
 // turns it off): every stage a draw had to translate itself - the eboot's own
@@ -6272,20 +6196,6 @@ struct PipelineRecipe {
     bool has_ls = false, has_hs = false, has_ls_fetch = false;
     CachedProgram ls, hs;
     FetchProgram ls_fetch;
-    // The host tessellator's LS passes the recorded pipeline's draws ran,
-    // whose compute pipelines the start builds too (ls_pass_prebuild): each an
-    // LS, its fetch shader, its resource registers and, with the game's hull,
-    // the window and control points (tess_ls_pass_locked's key). One pipeline
-    // draws with several (the game's hull pipeline 62fa34d8+bb10e440 takes six
-    // LS programs over the Forbidden Woods and the Nightmare Frontier); a
-    // tessellated draw whose pass a recipe lacks adds it (recipe_attach_ls_pass).
-    struct LsPassRecord {
-        CachedProgram ls;
-        bool has_fetch = false, hull = false;
-        FetchProgram fetch;
-        std::uint32_t rsrc1 = 0, rsrc2 = 0, window = 0, control_points = 0;
-    };
-    std::vector<LsPassRecord> ls_passes;
     // A geometry-shader pipeline's ES and copy shader, as the build read them
     // (gs_program; a recipe's build reads these copies).
     bool has_gs = false;
@@ -6518,34 +6428,6 @@ std::uint64_t pipeline_content_key(const GfxPipeline& pl, const DrawState& s, co
     }
     return k ? k : 1;
 }
-// The LS pass of the tessellated draw being drawn (t_tess), into a recipe that
-// lacks it: true when it was added (the manifest is then dirty). Under
-// g_pmanifest.mu for a recipe the manifest holds. Defined with the LS pass.
-bool recipe_attach_ls_pass(PipelineRecipe& r);
-// A recipe's LS passes' compute pipelines, built on this precompile worker
-// unless they are built already (replay_recipe). Defined with the LS pass.
-void ls_pass_prebuild(const PipelineRecipe& r);
-// A native hull pipeline is built in order, at the draw that first meets it: a
-// wait there once, in place of the frames its draws took through the LS pass
-// while a worker built it - a compute pass whose translations walk the page
-// table, and its pipelines built at every start. BBHOST_TESS_NATIVE_ASYNC=1:
-// on a worker, the draws taking the LS pass until it is there (to v0.2.40).
-// The worst frame after the Forbidden Woods' and Moonside Lake's loading
-// screens on an RTX 4070: every cache cold (a new player), 0.7-0.95 s in order
-// and 1.45-1.85 s through the LS pass, whose own compute pipelines are
-// compiled in order there (0.74-0.95 s); bbhost's caches cold over the
-// driver's from v0.2.40 (an update's first start), 89-143 ms in order and
-// 97-173 ms through it. Where the driver has the LS pass's pipelines but not
-// the hull's, in order waits for the hull's (Moonside Lake: 536 ms, 131 ms
-// through the LS pass): building it while its place loads, with no list of
-// earlier runs needed for it, would take that wait away too.
-bool tess_native_async() {
-    static const bool on = [] {
-        const char* e = std::getenv("BBHOST_TESS_NATIVE_ASYNC");
-        return e && e[0] == '1';
-    }();
-    return on;
-}
 // A native hull pipeline linked from libraries (create_gfx_pipeline), where the
 // driver has them, with BBHOST_TESS_NATIVE_LINKED=1; built whole otherwise.
 bool tess_native_linked() {
@@ -6555,9 +6437,6 @@ bool tess_native_linked() {
     }();
     return on;
 }
-// The LS passes' compute pipelines for the exit report: built from recipes at
-// the start (failed), taken by draws, built by the command processor.
-std::string ls_pass_report();
 
 // At a build (not one from a recipe): what it was built from, for the
 // manifest once its pipeline is created.
@@ -6633,7 +6512,6 @@ void recipe_note_build(GfxPipeline& pl, const DrawState& s, const std::vector<st
         r->vertex_input.attributes = vertex_input->attributes;
         r->vertex_input.hash = vertex_input->hash;
     }
-    if (recipe_tessellated(s)) recipe_attach_ls_pass(*r);
     pl.recipe = std::move(r);
 }
 // BBHOST_LOG_NEW_RECIPES=1: each pipeline the manifest had no recipe for, as
@@ -6664,7 +6542,6 @@ void recipe_note_created(GfxPipeline& pl, std::uint64_t key) {
         }
     } else {
         pl.recipe = it->second;  // a later relink's specialization goes to the kept one
-        if (recipe_tessellated(it->second->s) && recipe_attach_ls_pass(*it->second)) g_pmanifest.dirty = true;
         if (it->second->last_run != g_pmanifest.run) {
             it->second->last_run = g_pmanifest.run;
             it->second->order = g_pmanifest.next_order.fetch_add(1, std::memory_order_relaxed);
@@ -6803,7 +6680,6 @@ bool take_prebuilt(GfxPipeline& pl, std::uint64_t key) {
     if (recipe) {
         std::lock_guard<std::mutex> lk(g_pmanifest.mu);
         pl.recipe = recipe;
-        if (recipe_tessellated(recipe->s) && recipe_attach_ls_pass(*recipe)) g_pmanifest.dirty = true;
         if (recipe->last_run != g_pmanifest.run) {
             recipe->last_run = g_pmanifest.run;
             recipe->order = g_pmanifest.next_order.fetch_add(1, std::memory_order_relaxed);
@@ -8037,10 +7913,10 @@ bool tess_native_first(const std::string& name) {
 }
 
 // A native hull pipeline's LS and hull: each lifted, or the pipeline is not
-// built (`why`) and the draws keep the LS pass. `vertex_input` is the LS's.
+// built (`why`) and the draws are not drawn. `vertex_input` is the LS's.
 bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexInputPlan* vertex_input, std::string& why) {
-    // On a worker, the copies queue_native_pipeline made (program_at is the
-    // command processor's); in place, the programs themselves.
+    // On a worker, a recipe's copies (program_at is the command processor's);
+    // in place, the programs themselves.
     const CachedProgram* ls = tess_program(s, 0);
     const CachedProgram* hs = tess_program(s, 1);
     if (!ls || !hs) {
@@ -8985,13 +8861,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                  pl.name.c_str(), static_cast<unsigned long long>(s.hs_va), s.tess_quads ? "quad" : "triangle", s.tess_control_points,
                  s.tess_window);
     } else if (pl.tess_hw && s.tess_hull) {
-        pl.tess_tcs = tess_hull_module(s, pl.name);
-        if (!pl.tess_tcs) return fail("tessellation hull module");
-        pl.tess_vs = tess_passthrough_module(pl.name);
-        if (!pl.tess_vs) return fail("tessellation VS module");
-        host_log("render: host-tessellated pipeline %s: the game's hull shader at 0x%llx, %s patches of %u, LDS window %u bytes",
-                 pl.name.c_str(), static_cast<unsigned long long>(s.hs_va), s.tess_quads ? "quad" : "triangle", s.tess_control_points,
-                 s.tess_window);
+        return fail("a hull pipeline that is not native (an older recipe's)");
     } else if (pl.tess_hw) {
         pl.tess_tcs = tess_tcs_module(s.tess_outer, s.tess_inner, s.tess_control_points, pl.tess_attrs ? pl.tess_attr_vec4s : 0, pl.name);
         if (!pl.tess_tcs) return fail("tessellation TCS module");
@@ -9019,10 +8889,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                                  (lifted.rejections.empty() ? "its factors differ from the host's reading" : lifted.rejections[0])).c_str());
             }
         }
-        if (!pl.tess_attrs) {
-            pl.tess_vs = tess_passthrough_module(pl.name);
-            if (!pl.tess_vs) return fail("tessellation VS module");
-        }
+        if (!pl.tess_attrs) return fail("a tessellated pipeline whose LS is not its vertex stage (an older recipe's)");
         host_log("render: host-tessellated pipeline %s: control points %u, outer %g %g %g %g, inner %g %g", pl.name.c_str(),
                  s.tess_control_points, s.tess_outer[0], s.tess_outer[1], s.tess_outer[2], s.tess_outer[3], s.tess_inner[0],
                  s.tess_inner[1]);
@@ -9433,7 +9300,7 @@ VkPipeline pre_raster_library(const ShaderStage& vs, const ShaderStage& gs, VkPo
         key = fnv1a(t, sizeof(t), key ^ 0x7e56000000000000ull);
     } else if (tess) {
         // The generated modules are made once each and never destroyed
-        // (tess_tcs_module, tess_passthrough_module, the stage cache's LS), so
+        // (tess_tcs_module, the stage cache's LS), so
         // their handles name them for this process's library map.
         const std::uint64_t t[3] = {reinterpret_cast<std::uint64_t>(tess->vertex), reinterpret_cast<std::uint64_t>(tess->control),
                                     tess->control_points};
@@ -10593,9 +10460,6 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
     t_library_owner = nullptr;
     t_replaying = false;
     ok = ok && key != 0 && pl->pipeline;
-    // The host tessellator's LS passes the recorded draws ran: their compute
-    // pipelines too, or a draw builds them on the command processor.
-    if (ok && !(r.s.tess_native && !tess_native_async())) ls_pass_prebuild(r);  // a native hull pipeline's draws take no LS pass
     // Relinked here, with its first draw's specialization, so the draw takes
     // the optimized pipeline at once.
     if (ok && pl->library && pl->relink_pending && r.relink && g_library_relink) {
@@ -12294,7 +12158,7 @@ void write(Writer& out, const PipelineRecipe& rc) {
     // LS and the hull as it names the others: kLsNamed, kHsNamed).
     w.u32((s.tess_hw ? 1u : 0u) | (s.tess_attrs ? 2u : 0u) | (s.tess_hull ? 4u : 0u) | (s.tess_quads ? 8u : 0u) | (s.tess_cw ? 16u : 0u) |
           (s.tess_native ? 32u : 0u) | (rc.has_ls ? 64u : 0u) | (rc.has_hs ? 128u : 0u) | (rc.has_ls_fetch ? 256u : 0u) |
-          (!rc.ls_passes.empty() ? 1024u : 0u) | (rc.has_gs ? 4096u : 0u) | (look_twin(s.snap_cells) || s.pixel_cut_on ? 8192u : 0u));
+          (rc.has_gs ? 4096u : 0u) | (look_twin(s.snap_cells) || s.pixel_cut_on ? 8192u : 0u));
     for (std::uint32_t v : {s.tess_control_points, s.tess_attr_vec4s, s.ls_rsrc1, s.ls_rsrc2, s.hs_rsrc1, s.hs_rsrc2, s.tess_window,
                             static_cast<std::uint32_t>(s.tess_spacing), 0u /* the grid domain's level, gone */}) {
         w.u32(v);
@@ -12310,21 +12174,6 @@ void write(Writer& out, const PipelineRecipe& rc) {
         w.u32(static_cast<std::uint32_t>(cp->fetch_sgpr));
     }
     if (rc.has_ls_fetch) words(w, rc.ls_fetch.words);
-    if (!rc.ls_passes.empty()) {
-        // The LS passes (version 3, flag 1024): a count, then each one's
-        // flags (1: its LS named, as a list names programs), registers, LS
-        // and the fetch shader's words when it has one.
-        w.u32(static_cast<std::uint32_t>(rc.ls_passes.size()));
-        for (const PipelineRecipe::LsPassRecord& p : rc.ls_passes) {
-            w.u32(0u);
-            for (std::uint32_t v : {p.rsrc1, p.rsrc2, p.hull ? 1u : 0u, p.window, p.control_points}) w.u32(v);
-            words(w, p.ls.words);
-            str(w, p.ls.name);
-            w.u32(static_cast<std::uint32_t>(p.ls.fetch_sgpr));
-            w.u32(p.has_fetch ? 1u : 0u);
-            if (p.has_fetch) words(w, p.fetch.words);
-        }
-    }
     if (rc.has_gs) {
         // A geometry-shader pipeline (version 5, flag 4096): flags (1 its ES
         // named, 2 its copy shader named: a list's), the ES's registers, the
@@ -12527,11 +12376,16 @@ bool read(Reader& in, PipelineRecipe& rc) {
         words(r, rc.ls_fetch.words);
         rc.ls_fetch.hash = fnv1a(rc.ls_fetch.words.data(), rc.ls_fetch.words.size() * 4);
     }
-    // The LS passes (flag 1024): a count, then each one's flags (1: its LS
-    // named), registers, LS and the fetch shader's words when it has one.
+    // The LS passes (flag 1024, an older file's: the LS pass is gone): a count, then each one's flags (1: its LS
+    // named), registers, LS and the fetch shader's words when it has one - read and dropped.
     const std::uint32_t passes = (tf & 1024) ? r.count(28) : 0u;
     for (std::uint32_t k = 0; k < passes && r.ok; ++k) {
-        PipelineRecipe::LsPassRecord p;
+        struct {
+            CachedProgram ls;
+            bool has_fetch = false, hull = false;
+            FetchProgram fetch;
+            std::uint32_t rsrc1 = 0, rsrc2 = 0, window = 0, control_points = 0;
+        } p;
         const bool ref = (r.u32() & 1u) != 0;
         std::uint32_t hull = 0;
         for (std::uint32_t* v : {&p.rsrc1, &p.rsrc2, &hull, &p.window, &p.control_points}) *v = r.u32();
@@ -12554,7 +12408,6 @@ bool read(Reader& in, PipelineRecipe& rc) {
             words(r, p.fetch.words);
             p.fetch.hash = fnv1a(p.fetch.words.data(), p.fetch.words.size() * 4);
         }
-        rc.ls_passes.push_back(std::move(p));
     }
     // A geometry-shader pipeline (version 5, flag 4096).
     if (tf & 4096) {
@@ -12669,7 +12522,7 @@ void precompile_report() {
                  "%llu failed and dropped; pipeline builds that took one %llu (%llu of the shipped list's; one recorded but not built yet %llu, "
                  "another layout %llu); "
                  "%llu recorded in this run, %zu kept, %llu left out for the size limit; compute pipelines: %llu from records built at the start "
-                 "(%llu not: failed, or built first by another), %llu recorded in this run; %s",
+                 "(%llu not: failed, or built first by another), %llu recorded in this run",
                  static_cast<unsigned long long>(g_pmanifest.loaded.load()), static_cast<unsigned long long>(g_pmanifest.done.load()),
                  g_pmanifest.build_us.load() / 1e6, static_cast<unsigned long long>(g_pmanifest.relinked.load()),
                  static_cast<unsigned long long>(g_pmanifest.failed.load()), static_cast<unsigned long long>(g_pmanifest.taken.load()),
@@ -12678,7 +12531,7 @@ void precompile_report() {
                  static_cast<unsigned long long>(g_pmanifest.recorded.load()), kept,
                  static_cast<unsigned long long>(g_pmanifest.dropped.load()), static_cast<unsigned long long>(g_pmanifest.compute_built.load()),
                  static_cast<unsigned long long>(g_pmanifest.compute_failed.load()),
-                 static_cast<unsigned long long>(g_pmanifest.compute_recorded.load()), ls_pass_report().c_str());
+                 static_cast<unsigned long long>(g_pmanifest.compute_recorded.load()));
         if (g_look_gen.load())
             host_log("render: a plugin's look made ahead: %u sets of numbers, %llu twins built (%.1f s of worker time), %llu failed, %llu skipped "
                      "for a newer set",
@@ -12826,7 +12679,7 @@ bool link_gfx_pipeline(GfxPipeline& pl, const GfxFixedState& f, const VertexInpu
 
     TessLibraryStages tess;
     if (pl.tess_hw) {
-        tess.vertex = pl.tess_attrs || pl.tess_native ? pl.tess_ls.module : pl.tess_vs;
+        tess.vertex = pl.tess_ls.module;
         tess.control = pl.tess_tcs;
         tess.control_points = pl.tess_control_points;
         tess.content = pl.tess_native ? pl.tess_native_content : 0;
@@ -13178,7 +13031,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
         si.pName = "main";
         stages.push_back(si);
     };
-    if (pl.tess_hw && (!pl.tess_tcs || !(pl.tess_attrs || pl.tess_native ? pl.tess_ls.module : pl.tess_vs))) {
+    if (pl.tess_hw && (!pl.tess_tcs || !pl.tess_ls.module)) {
         // The generated stages are made in build_gfx_pipeline; a pipeline that
         // reached here without them would hand the driver a null module.
         static std::atomic<int> logs{0};
@@ -13197,7 +13050,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
             // carries nothing and the control stage only the hull shader's
             // factors; `pl.vs` holds the domain shader, which is the evaluation
             // stage.
-            stage(VK_SHADER_STAGE_VERTEX_BIT, pl.tess_attrs || pl.tess_native ? pl.tess_ls.module : pl.tess_vs);
+            stage(VK_SHADER_STAGE_VERTEX_BIT, pl.tess_ls.module);
             stage(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, pl.tess_tcs);
             stage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, pl.vs.module);
         } else if (pl.gs_native && pl.gs_as_vs) {
@@ -13808,7 +13661,7 @@ void apply_lean_builds_locked() {
     for (const auto& [base, variant] : done) {
         variant->building = false;
         std::atomic_ref<bool>(variant->made).store(true, std::memory_order_release);
-        if (base == variant) continue;  // a native hull pipeline (queue_native_pipeline): drawn by its own key
+        if (base == variant) continue;  // (a pipeline built as its own variant: drawn by its own key)
         // Published after the variant is made, for stage 4b's pool (lean_of, lean_storage_of).
         const bool storage = variant->cb_storage;
         std::atomic_ref<GfxPipeline*>(storage ? base->lean_storage_variant : base->lean_variant).store(variant, std::memory_order_release);
@@ -13816,23 +13669,6 @@ void apply_lean_builds_locked() {
     }
 }
 
-// Under g.mu: a native hull pipeline (DrawState::tess_native) built by a
-// worker, as a no-fallback variant is - its lifts and its compile (monolithic,
-// 175 ms cold in the woods) off the command processor. Its entry is reserved
-// now; until the worker is done its draws go through the LS pass.
-void queue_native_pipeline(std::uint64_t key, const DrawState& s, const std::vector<std::uint32_t>& vs_words,
-                           const std::vector<std::uint32_t>& fetch_words, const std::vector<std::uint32_t>& ps_words,
-                           const std::string& vs_name, const std::string& ps_name,
-                           const std::vector<std::pair<std::uint32_t, bool>>& vs_dims,
-                           const std::vector<std::pair<std::uint32_t, bool>>& ps_dims, const std::vector<bool>& vs_modes,
-                           const std::vector<bool>& ps_modes, const VertexInputPlan* vertex_input) {
-    GfxPipeline& entry = [&]() -> GfxPipeline& {
-        cache_rw::Write cw(cache_rw::kPipelines);  // stage 4b.1b's readers find it whole
-        return g_gfx[key];
-    }();
-    queue_pipeline_build(entry, entry, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_modes, ps_modes, vertex_input,
-                         program_at(s.ls_va), program_at(s.hs_va));
-}
 // Under g.mu: a geometry-shader pipeline (DrawState::gs) built by a worker the
 // same way - its lifts and its compile off the command processor, no stall at
 // its first sight; until the worker is done its draws are not drawn (gs_draw).
@@ -16879,7 +16715,7 @@ void render_report() {
                  static_cast<unsigned long long>(g_tess_vertices.load()), g_tess_max_patches.load(), g_tess_max_level.load(),
                  static_cast<unsigned long long>(g_tess_refused.load()));
         host_log("render: tessellated draws on the host's tessellator %llu: domain shader lifted %llu, LS lifted %llu, hull lifted %llu, "
-                 "all three %llu; the game's hull as native pipelines %llu, refused %llu, through the LS pass while theirs was built %llu "
+                 "all three %llu; the game's hull as native pipelines %llu, refused %llu, not drawn while a worker built theirs %llu "
                  "(BBHOST_LIFT_TESS=%u)",
                  static_cast<unsigned long long>(g.draws_tess[kDrawTess].load()), static_cast<unsigned long long>(g.draws_tess[kDrawTessDomainLifted].load()),
                  static_cast<unsigned long long>(g.draws_tess[kDrawTessLsLifted].load()), static_cast<unsigned long long>(g.draws_tess[kDrawTessHullLifted].load()),
@@ -16889,7 +16725,7 @@ void render_report() {
                  g_lift_tess);
         host_log("render: tessellated draws the game's hull shader ran for %llu (%llu patches); LDS buffer accesses %s",
                  static_cast<unsigned long long>(g_tess_hull_draws.load()), static_cast<unsigned long long>(g_tess_hull_patches.load()),
-                 tess_lds_bound() ? "bounded to their window and region (BBHOST_TESS_LDS_BOUND=0: unchecked)"
+                 tess_lds_bound() ? "bounded to their window (BBHOST_TESS_LDS_BOUND=0: unchecked)"
                                   : "unchecked (BBHOST_TESS_LDS_BOUND=0)");
     }
     {
@@ -23460,43 +23296,14 @@ namespace {
 // travels as stage attributes, the control stage is made for the hull
 // shader's constant factors, the domain shader is the evaluation stage. The
 // game's own hull draws (several control points: the Forbidden Woods' meshes)
-// run its hull shader as the control stage (tess_ls_pass_locked, the native
+// run its hull shader as the control stage (tess_prepare_locked, the native
 // hull pipelines). Other shapes (other domains, indirect draws), a device
 // without a tessellator and factors that are not constants are refused,
 // logged once each.
 namespace {
-// The LDS ring the tessellation LS pass writes (tess_ls_pass_locked): a
-// region for each recording with tessellated draws in it, 16 regions of
-// 16 MiB.
-constexpr std::uint64_t kTessRegions = 16;
-constexpr std::uint64_t kTessRegionBytes = 16ull << 20;
-constexpr std::uint64_t kTessRingBytes = kTessRegions * kTessRegionBytes;
-
-// Where the ring is and the LDS of the last tessellated draws in it, for the
-// device-fault report (gpu::tess_lds_describe, host/tess_lds.h): which draw's
-// LDS a faulting address is in or just past. Its own lock: the report can come
-// while the renderer's is held.
-std::mutex g_tess_lds_mu;
-std::uint64_t g_tess_ring_address = 0;
-// A ring that grows (tess_ring_grows): each region a buffer of its own, made
-// when no region made so far is free; their addresses, for the same report.
-std::uint64_t g_tess_region_address[kTessRegions] = {};
-std::uint32_t g_tess_regions_made = 0;
-constexpr std::size_t kTessLdsUses = 32;
-TessLdsUse g_tess_lds_uses[kTessLdsUses];
-std::uint64_t g_tess_lds_next = 0;
-
 struct TessDraw {
     std::uint32_t count = 0, level = 1;
-    // The LS pass tess_ls_pass_locked ran for it (the compute pipeline's
-    // inputs), for the recipe of the pipeline that draws it; lsp_cp_built:
-    // the command processor built its compute pipeline for this draw.
-    bool lsp_used = false, lsp_cp_built = false;
-    const CachedProgram* lsp_ls = nullptr;
-    const FetchProgram* lsp_fetch = nullptr;
-    std::uint32_t lsp_rsrc1 = 0, lsp_rsrc2 = 0;
-    // Drawn by the host's tessellator, with the hull shader's own
-    // factors, instead of the topology the domain prologue invents.
+    // Drawn by the host's tessellator, with the hull shader's own factors.
     bool hw = false;
     std::uint32_t control_points = 1;
     float outer[4] = {1, 1, 1, 1}, inner[2] = {1, 1};
@@ -23507,43 +23314,31 @@ struct TessDraw {
     std::uint64_t ls_va = 0, ls_fetch_va = 0;
     std::uint32_t ls_rsrc1 = 0, ls_rsrc2 = 0;
     std::uint32_t ls_user[16] = {};
-    std::uint64_t lds_address = 0, hs_va = 0;
-    // The bytes of the ring from lds_address this draw was given: the end
-    // its stages' LDS accesses are checked against (StageParams::lds_bytes).
-    std::uint32_t lds_bytes = 0;
+    std::uint64_t hs_va = 0;
     float clamp_lo = 1.0f, clamp_hi = 1.0f;  // VGT_HOS_MIN/MAX_TESS_LEVEL
-    // What the domain prologue needs to leave a patch out (tess_patch_cull):
-    // the row of the projection in the domain shader's own constants that
-    // gives clip w, and where a patch sits in the region.
-    float cull_w[4] = {0, 0, 0, 0};
-    std::uint32_t patch_stride = 0, patch_base = 0;
     // The game's own hull shader as the control stage (gx_hull_layout): the
     // Forbidden Woods' meshes. `count` is then control points, not patches.
     // Every patch has an LDS window of its own, and the tessellation
     // constants describe one patch; the hull and domain shaders read them
     // through a constant-buffer descriptor (slot 0x13) no GX object fills,
-    // so the LS pass places them in the ring and puts their V# there.
+    // so the native pipeline's lifts fold them where each stage reads them.
     bool hull = false;
     std::uint32_t window = 0, hs_rsrc1 = 0, hs_rsrc2 = 0;
     // The draw's instances: the trees are instanced, and the LS reads each
-    // one's transform by its instance id. The LS pass runs the points once
-    // per instance and the draw is one patch list of all of them, so
-    // gl_PrimitiveID still names a window.
+    // one's transform by its instance id.
     std::uint32_t instances = 1, first_instance = 0;
-    std::uint32_t first_point = 0;  // the chunk's first point (index-buffer position), a whole number of patches in
+    std::uint32_t first_point = 0;  // the draw's first point (index-buffer position)
     bool quads = true, cw = true;
     int spacing = 0;
     std::uint32_t tess_constants[12] = {};
     std::uint32_t tess_vsharp[4] = {};
     std::uint32_t hs_user[16] = {};
-    // The game's hull as a native pipeline (DrawState::tess_native): no LS
-    // pass, the draw is the game's patch list.
+    // The game's hull as a native pipeline (DrawState::tess_native): the draw
+    // is the game's patch list.
     bool native = false;
     std::uint32_t tess_cb[2] = {};  // DrawState::tess_cb: the domain shader's and the hull's
-    // For draw captures: the ring lds_address is in, and the game's own draw
-    // (its index buffer and base vertex; count, instances and first point above).
-    VkBuffer lds_buffer = VK_NULL_HANDLE;
-    std::uint64_t lds_ring_address = 0;
+    // For draw captures: the game's own draw (its index buffer and base
+    // vertex; count, instances and first point above).
     std::uint64_t index_va = 0;
     std::uint32_t index_type = 0;
     std::int32_t base_vertex = 0;
@@ -23551,13 +23346,13 @@ struct TessDraw {
 thread_local const TessDraw* t_tess = nullptr;
 
 // Native hull pipelines (TessDraw::native). The programs a native pipeline was
-// refused for, by tess_native_signature - their draws keep the LS pass - and
-// the single draws refused (kTessNativeMisses of those refuse the programs
-// too); and draw_impl's answer to the attempt it was given, nothing of which
-// it recorded: why it refused, and whether only for that draw.
-constexpr std::uint32_t kTessNativeRefused = 0x80000000u, kTessNativeMisses = 64;
+// refused for, by tess_native_signature - their draws are not drawn; a single
+// draw's refusal (a constant buffer that did not bind, no descriptor set) is
+// never held against them, and their next draw is tried again - and draw_impl's
+// answer to the attempt it was given, nothing of which it recorded: why it
+// refused, and whether only for that draw.
 std::mutex g_tess_native_mu;
-std::unordered_map<std::uint64_t, std::uint32_t> g_tess_native_misses;  // under g_tess_native_mu
+std::unordered_set<std::uint64_t> g_tess_native_refused;  // under g_tess_native_mu
 thread_local const char* t_tess_native_refusal = nullptr;
 thread_local bool t_tess_native_this_draw = false;
 thread_local bool t_tess_native_pending = false;  // ... because a worker is still building its pipeline
@@ -23571,8 +23366,6 @@ bool tess_native_refuse(const char* why, bool this_draw_only = false) {
     t_tess_native_pending = false;
     return false;
 }
-// Its native pipeline is being built (queue_native_pipeline): this draw
-// takes the LS pass, and the programs are not held against it.
 // Geometry-shader draws (gs_draw): draw_impl is drawing one as its own
 // pipeline, and its answer - why it refused, nothing of the draw recorded.
 thread_local bool t_gs_draw = false;
@@ -23600,6 +23393,8 @@ std::string gs_program_name(const GxDrawObjects& o, const GpuDrawInputs* in) {
     return b;
 }
 
+// Its native pipeline's entry is being built by a pipeline worker: this draw is
+// not drawn, and the programs are not held against it.
 bool tess_native_wait() {
     tess_native_refuse("its native pipeline is being built", true);
     t_tess_native_pending = true;
@@ -24993,12 +24788,12 @@ bool tess_hw_locked(TessDraw& t) {
     // A device with a tessellator: it draws the patches the grid domain (gone)
     // had to refuse - 90% of them - and with the LS as the pipeline's vertex
     // stage costs nothing measurable. Without one, or with factors that are
-    // not constants, the draw is refused (tess_ls_pass_locked).
+    // not constants, the draw is refused (tess_prepare_locked).
     if (!g.has_tessellation) return false;
     t.attrs = true;
     if (t.hull) {
         // The game's own hull: its factors are its business, and its LDS is
-        // a buffer the LS pass writes.
+        // its stages' inputs and outputs (the native pipeline).
         t.attrs = false;
         return true;
     }
@@ -25048,12 +24843,12 @@ bool gx_ls_user_locked(const GpuDraw& d, const CachedProgram& ls, std::uint32_t 
     return true;
 }
 
-// Why a hull draw's LS pass gave up, the first times each reason comes up.
+// Why a hull draw's preparation gave up, the first times each reason comes up.
 bool tess_hull_refused(const char* why) {
     static std::mutex mu;
     static std::map<std::string, std::uint64_t> seen;
     std::lock_guard<std::mutex> lk(mu);
-    if (seen[why]++ < 2) host_log("render: the game's hull: no LS pass (%s)", why);
+    if (seen[why]++ < 2) host_log("render: the game's hull draw not prepared (%s)", why);
     return false;
 }
 
@@ -25078,143 +24873,7 @@ bool tess_hull_constants_locked(const GpuDraw& d, TessDraw& t) {
     return true;
 }
 
-// ---- The host tessellator's LS pass: its compute pipelines ----
-// One per LS program, fetch shader, resource registers and (with the game's
-// hull) window and control points. Built on the command processor at a draw's
-// first sight, or at the start from a recipe that recorded the pass
-// (ls_pass_prebuild), whichever comes first: the cache is shared, and a
-// pipeline once made is never destroyed (dispatches recorded with it keep it).
-struct LsPipe {
-    bool failed = false;
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    bool standin = false;  // unoptimized until bb-cs-optimize has built it (first_compute_pipeline)
-    std::uint64_t opt_seen = 0;
-    gcn::TranslateResult meta;
-    std::string name;
-    bool prebuilt = false;  // made from a recipe at the start
-};
-struct LsPassInputs {
-    const CachedProgram* ls = nullptr;
-    const FetchProgram* fetch = nullptr;
-    std::uint32_t rsrc1 = 0, rsrc2 = 0;
-    bool hull = false;
-    std::uint32_t window = 0, control_points = 0;
-};
-constexpr std::uint64_t kLsOptimizeTag = 0x15c0000000000000ull;  // its optimized build's key, apart from the dispatches'
-std::mutex g_ls_pipes_mu;
-std::unordered_map<std::uint64_t, std::shared_ptr<LsPipe>> g_ls_pipes;  // under g_ls_pipes_mu
-std::atomic<std::uint64_t> g_ls_pipes_prebuilt{0}, g_ls_pipes_prebuilt_failed{0}, g_ls_pipes_taken{0}, g_ls_pipes_cp_built{0};
-std::uint64_t ls_pipe_key(const LsPassInputs& in) {
-    const std::uint64_t fetch_hash = in.fetch ? in.fetch->hash : 0;
-    const std::uint32_t rs[4] = {in.rsrc1, in.rsrc2, in.hull ? in.window : 0u, in.hull ? in.control_points : 0u};
-    return fnv1a(rs, sizeof(rs), fnv1a(&fetch_hash, 8, in.ls->hash ^ 0x15c0ull));
-}
-// The pipeline itself, with no lock held: the LS translated as a compute
-// shader that runs the fetch shader's loads, its module, the pipeline.
-std::shared_ptr<LsPipe> ls_pipe_build(const LsPassInputs& in, std::uint64_t key) {
-    auto pl = std::make_shared<LsPipe>();
-    pl->name = in.ls->name + "-ls";
-    const gcn::Program prog = gcn::decode(in.ls->words.data(), in.ls->words.size());
-    gcn::Program fprog;
-    if (in.fetch) fprog = gcn::decode(in.fetch->words.data(), in.fetch->words.size());
-    gcn::TranslateOptions o;
-    o.stage = gcn::Stage::Compute;
-    o.tess_role = gcn::TranslateOptions::TessRole::LsCompute;
-    o.rsrc1 = in.rsrc1;
-    o.rsrc2 = in.rsrc2;
-    o.cs_threads[0] = 64;
-    o.fetch = in.fetch ? &fprog : nullptr;
-    o.exec_known = g.exec_known;
-    o.tess_lds_bound = tess_lds_bound();
-    if (in.hull) {
-        o.tess_window = in.window;
-        o.tess_patch_control_points = in.control_points;
-    }
-    pl->meta = translate_cached(prog, o);
-    VkShaderModule module = VK_NULL_HANDLE;
-    if (!prog.errors.empty() || !pl->meta.ok()) {
-        host_log("render: tessellation LS %s: %s", pl->name.c_str(),
-                 !prog.errors.empty() ? prog.errors[0].what.c_str() : pl->meta.errors[0].c_str());
-        pl->failed = true;
-    } else if (!make_module(pl->meta.spirv, module)) {
-        pl->failed = true;
-    } else {
-        dump_spirv(pl->name, pl->meta.spirv);
-        pl->pipeline = first_compute_pipeline(module, key ^ kLsOptimizeTag, pl->name, pl->meta.spirv, pl->standin, pl->name);
-        if (!pl->pipeline) pl->failed = true;
-        vkDestroyShaderModule(g.device, module, nullptr);
-    }
-    return pl;
-}
-// Declared with the pipeline manifest (gpu's own namespace, where the recipes are).
-}  // namespace
-namespace gpu {
-namespace {
-std::string ls_pass_report() {
-    char buf[256];
-    std::snprintf(buf, sizeof(buf),
-                  "the tessellator's LS passes: %llu compute pipelines built from recipes at the start (%llu failed), %llu of them taken by draws, "
-                  "%llu built by the command processor",
-                  static_cast<unsigned long long>(g_ls_pipes_prebuilt.load()), static_cast<unsigned long long>(g_ls_pipes_prebuilt_failed.load()),
-                  static_cast<unsigned long long>(g_ls_pipes_taken.load()), static_cast<unsigned long long>(g_ls_pipes_cp_built.load()));
-    return buf;
-}
-constexpr std::size_t kLsPassesMax = 16;  // a recipe's LS passes kept at most
-bool recipe_attach_ls_pass(PipelineRecipe& r) {
-    if (!t_tess || !t_tess->lsp_used || !t_tess->lsp_ls || r.ls_passes.size() >= kLsPassesMax) return false;
-    const TessDraw& t = *t_tess;
-    const std::uint64_t fetch_hash = t.lsp_fetch ? t.lsp_fetch->hash : 0;
-    for (const PipelineRecipe::LsPassRecord& p : r.ls_passes) {
-        if (p.ls.hash == t.lsp_ls->hash && (p.has_fetch ? p.fetch.hash : 0) == fetch_hash && p.rsrc1 == t.lsp_rsrc1 && p.rsrc2 == t.lsp_rsrc2 &&
-            p.hull == t.hull && (!t.hull || (p.window == t.window && p.control_points == t.control_points))) {
-            return false;  // this pass is in it already
-        }
-    }
-    PipelineRecipe::LsPassRecord p;
-    p.ls = *t.lsp_ls;
-    p.has_fetch = t.lsp_fetch != nullptr;
-    if (t.lsp_fetch) p.fetch = *t.lsp_fetch;
-    p.rsrc1 = t.lsp_rsrc1;
-    p.rsrc2 = t.lsp_rsrc2;
-    p.hull = t.hull;
-    p.window = t.hull ? t.window : 0u;
-    p.control_points = t.hull ? t.control_points : 0u;
-    r.ls_passes.push_back(std::move(p));
-    return true;
-}
-void ls_pass_prebuild(const PipelineRecipe& r) {
-    std::vector<PipelineRecipe::LsPassRecord> passes;
-    {
-        std::lock_guard<std::mutex> lk(g_pmanifest.mu);  // a draw may add a pass meanwhile (recipe_attach_ls_pass)
-        passes = r.ls_passes;
-    }
-    for (const PipelineRecipe::LsPassRecord& p : passes) {
-        if (p.ls.words.empty()) continue;
-        LsPassInputs in;
-        in.ls = &p.ls;
-        in.fetch = p.has_fetch ? &p.fetch : nullptr;
-        in.rsrc1 = p.rsrc1;
-        in.rsrc2 = p.rsrc2;
-        in.hull = p.hull;
-        in.window = p.window;
-        in.control_points = p.control_points;
-        const std::uint64_t key = ls_pipe_key(in);
-        {
-            std::lock_guard<std::mutex> lk(g_ls_pipes_mu);
-            if (g_ls_pipes.count(key)) continue;
-        }
-        std::shared_ptr<LsPipe> pl = ls_pipe_build(in, key);
-        pl->prebuilt = true;
-        (pl->failed ? g_ls_pipes_prebuilt_failed : g_ls_pipes_prebuilt).fetch_add(1, std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lk(g_ls_pipes_mu);
-        g_ls_pipes.emplace(key, std::move(pl));  // a draw's build that came first stays
-    }
-}
-}  // namespace
-}  // namespace gpu
-namespace {
-
-bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
+bool tess_prepare_locked(const GpuDraw& d, TessDraw& t) {
     const GpuDrawInputs* plan_gx = tess_gx(d);
     t.hw = tess_hw_locked(t);
     t.level = tess_level_locked(t);
@@ -25316,10 +24975,10 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
         t.ls_rsrc2 = rsrc2;
         std::memcpy(t.ls_user, user, sizeof(t.ls_user));
     }
-    // The patch stride and base: as the tessellation constants' block left
-    // them when its V# came from a register file no draw fills (its read is
-    // gone with the file).
-    const std::uint64_t stride = 1024, base = 0;
+    // The patch stride: as the tessellation constants' block left it when its
+    // V# came from a register file no draw fills (its read is gone with the
+    // file).
+    const std::uint64_t stride = 1024;
 
     // A native hull pipeline draws the game's patch list itself, the LS its
     // vertex stage: no pass and no ring, only the tessellation constants the
@@ -25371,407 +25030,8 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
         return true;
     }
 
-    LsPassInputs lin;
-    lin.ls = ls;
-    lin.fetch = fetch;
-    lin.rsrc1 = rsrc1;
-    lin.rsrc2 = rsrc2;
-    lin.hull = t.hull;
-    lin.window = t.window;
-    lin.control_points = t.control_points;
-    const std::uint64_t key = ls_pipe_key(lin);
-    std::shared_ptr<LsPipe> plp;
-    {
-        std::lock_guard<std::mutex> lk(g_ls_pipes_mu);
-        if (const auto it = g_ls_pipes.find(key); it != g_ls_pipes.end()) plp = it->second;
-    }
-    if (!plp) {
-        struct BuildTime {  // the stall line's compute pipelines
-            std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-            ~BuildTime() { note_cp_compute_build(work_us_since(t0)); }
-        } build_time;
-        std::shared_ptr<LsPipe> built = ls_pipe_build(lin, key);
-        host_log("render: tessellation LS %s%s (%zu images)", built->name.c_str(), built->failed ? " failed" : " ready", built->meta.images.size());
-        g_ls_pipes_cp_built.fetch_add(1, std::memory_order_relaxed);
-        t.lsp_cp_built = true;
-        std::lock_guard<std::mutex> lk(g_ls_pipes_mu);
-        plp = g_ls_pipes.emplace(key, std::move(built)).first->second;  // one a worker finished meanwhile stays
-    } else if (plp->prebuilt && !plp->failed) {
-        static std::mutex seen_mu;
-        static std::unordered_set<std::uint64_t> seen;  // first takes only
-        std::lock_guard<std::mutex> lk(seen_mu);
-        if (seen.insert(key).second) g_ls_pipes_taken.fetch_add(1, std::memory_order_relaxed);
-    }
-    LsPipe& pl = *plp;
-    if (pl.standin) adopt_optimized_compute(key ^ kLsOptimizeTag, pl.pipeline, pl.standin, pl.opt_seen);
-    // The pass this draw ran, for the recipe of the pipeline that draws it.
-    t.lsp_used = true;
-    t.lsp_ls = ls;
-    t.lsp_fetch = fetch;
-    t.lsp_rsrc1 = rsrc1;
-    t.lsp_rsrc2 = rsrc2;
-    if (pl.failed) return false;
-    // Room for every control point and the invocations past the count
-    // (which write slack slots), at the larger of the LS's and the domain
-    // shader's strides as the tessellation constants give them (the V# in the
-    // domain shader's user SGPRs 8-11: LS stride, CP stride, patches, base,
-    // patch-constant size and base, patch stride).
-    // The game's own hull: a window a patch, the invocations past the count
-    // (up to a workgroup) in the windows after the last.
-    const std::uint64_t bytes = t.hull ? ((static_cast<std::uint64_t>(t.count) * t.instances + 64) / t.control_points + 2) * t.window + 256
-                                       : (static_cast<std::uint64_t>(t.count) + 64) * stride + base + 256;
-    // The ring belongs to the recordings in flight: a region has to hold its
-    // patches until the draw that reads them has run, and that draw can end up
-    // in a later command buffer than the dispatch. Each recording with
-    // tessellated draws takes the next region, and a region is reused only
-    // once the submission it went into and the two after it have run.
-    // Sharing one offset let a later dispatch overwrite patches an earlier
-    // draw had not read yet, which drew one effect with another's particles -
-    // huge quads across the screen. (Regions went round with the recordings,
-    // twice as many as submissions in flight, until 16 submissions in flight
-    // would have made them 8 MiB.)
-    //
-    // The ring grows as it is needed instead of being made whole at the
-    // first tessellated draw: each region is a buffer of its own, and a
-    // recording takes the region that has been free longest (its submission
-    // and the two after it have run), a new one while fewer than 16 are
-    // made, and only then waits for the oldest - so the ring holds as many
-    // regions as recordings in flight really use: 4-5 of the 16 (64-80 MiB
-    // of 256) over the tour's places on 4 and 6 GB budgets, where it grew
-    // first (small_vram). BBHOST_TESS_RING=whole makes it whole at the first
-    // tessellated draw, as before.
-    static DevBuffer ring;
-    constexpr std::uint64_t kRingBytes = kTessRingBytes;
-    constexpr std::uint64_t kRegions = kTessRegions;
-    constexpr std::uint64_t kRegionBytes = kTessRegionBytes;
-    struct Region {
-        std::uint64_t off = 0, serial = ~0ull;  // Gpu::record_serial of the recording it belongs to
-        std::uint64_t submission = 0;           // Gpu::flushes when that recording began: its submission serial
-        DevBuffer buf;                          // its own buffer, in a ring that grows
-    };
-    static Region regions[kRegions];
-    static std::uint64_t taken = 0;  // regions handed out
-    static Region* current = nullptr;
-    static const bool grows = [] {
-        const char* e = std::getenv("BBHOST_TESS_RING");
-        return !(e && std::strcmp(e, "whole") == 0);
-    }();
-    // Device-local: the stages behind it read and write it all draw long - the
-    // game's own hull shaders and their domain shaders, at up to 16 cells a
-    // side, cost 26 ms of GPU a frame in the Forbidden Woods with it in host
-    // memory. Host-visible only for BBHOST_TESS_DEBUG and
-    // BBHOST_DUMP_ON_BRIGHT, which read it back.
-    static const bool ring_read_back = std::getenv("BBHOST_TESS_DEBUG") || std::getenv("BBHOST_DUMP_ON_BRIGHT");
-    if (!grows && !ring.buffer) {
-        MemOwner own_mem("tessellation ring");
-        if (!create_dev_buffer(ring, kRingBytes, ring_read_back, ring_read_back)) return false;
-        std::lock_guard<std::mutex> lk(g_tess_lds_mu);
-        g_tess_ring_address = ring.address;
-    }
-    if (bytes > kRegionBytes) {
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 4) {
-            host_log("render: a tessellated draw needs %llu bytes of LDS ring, more than a region's %llu: not drawn",
-                     static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(kRegionBytes));
-        }
-        return false;
-    }
-    begin_recording_locked();  // this recording's serial is the one the region belongs to
-    Region* region = current;
-    if (region && region->serial == g.record_serial && region->off + bytes > kRegionBytes) {
-        submit_locked();  // the next recording, with a region of its own
-        begin_recording_locked();
-    }
-    if (!region || region->serial != g.record_serial) {
-        if (!grows) {
-            region = &regions[taken++ % kRegions];
-            if (region->serial != ~0ull) wait_submission_locked(region->submission + 2);
-        } else {
-            Region* idle = nullptr;
-            Region* unmade = nullptr;
-            Region* oldest = nullptr;
-            for (Region& r : regions) {
-                if (!r.buf.buffer) {
-                    if (!unmade) unmade = &r;
-                    continue;
-                }
-                if ((r.serial == ~0ull || g.completed_submits > r.submission + 2) && (!idle || r.submission < idle->submission)) idle = &r;
-                if (!oldest || r.submission < oldest->submission) oldest = &r;
-            }
-            region = idle;
-            MemOwner own_mem("tessellation ring");
-            if (!region && unmade && create_dev_buffer(unmade->buf, kRegionBytes, ring_read_back, ring_read_back)) {
-                region = unmade;
-                std::lock_guard<std::mutex> lk(g_tess_lds_mu);
-                g_tess_region_address[region - regions] = region->buf.address;
-                ++g_tess_regions_made;
-                host_log("render: tessellation LDS ring: region %u made (%llu MiB each)%s", g_tess_regions_made,
-                         static_cast<unsigned long long>(kRegionBytes >> 20), region->buf.in_host ? ", in host memory" : "");
-            }
-            if (!region) {
-                if (!oldest) return false;
-                wait_submission_locked(oldest->submission + 2);
-                region = oldest;
-            }
-            // One a shortage put in host memory is made again in video memory
-            // once there is room (it is free: nothing in flight reads it).
-            if (region->buf.in_host && vram_return_on() && vram_room_for(kRegionBytes)) {
-                DevBuffer nb;
-                MemOwner own_mem("tessellation ring");
-                if (create_dev_buffer(nb, kRegionBytes, ring_read_back, ring_read_back) && !nb.in_host) {
-                    defer_destroy(region->buf);
-                    region->buf = nb;
-                    std::lock_guard<std::mutex> lk(g_tess_lds_mu);
-                    g_tess_region_address[region - regions] = region->buf.address;
-                } else if (nb.buffer) {
-                    defer_destroy(nb);
-                }
-            }
-        }
-        region->off = 0;
-        region->serial = g.record_serial;
-        region->submission = g.flushes;
-        current = region;
-    }
-    t.patch_stride = static_cast<std::uint32_t>(stride);
-    t.patch_base = static_cast<std::uint32_t>(base);
-    // (The projection's w row, t.cull_w, keeps its default: its V# came from a
-    // register file no draw fills.)
-    t.lds_address = (grows ? region->buf.address : ring.address + static_cast<std::uint64_t>(region - regions) * kRegionBytes) + region->off;
-    t.lds_buffer = grows ? region->buf.buffer : ring.buffer;            // what a capture or a native hull draw binds
-    t.lds_ring_address = grows ? region->buf.address : ring.address;    // that buffer's device address
-    t.lds_bytes = static_cast<std::uint32_t>(bytes);  // at most a region (checked above)
-    region->off = (region->off + bytes + 255) & ~255ull;
-    {
-        std::lock_guard<std::mutex> lk(g_tess_lds_mu);
-        g_tess_lds_uses[g_tess_lds_next++ % kTessLdsUses] = {g_draw_rec_next, t.lds_address, bytes, t.hull ? t.window : 0u};
-    }
-    if (t.hull && !tess_hull_constants_locked(d, t)) return false;
-    if (!imports_whole()) {
-        // Window imports: the LS pass walks the page table for everything it
-        // reads and stores, so those windows (and the draw's indices) first.
-        const ImportSite site("the LS pass");
-        const auto import_path = [&](const gcn::ResourcePath& path, bool pointer, std::uint64_t min_bytes) {
-            std::uint32_t v[4]{};
-            if (!resolve_resource(path, user, pointer ? 2 : 4, v)) return;
-            const std::uint64_t base = v[0] | (static_cast<std::uint64_t>(pointer ? v[1] : (v[1] & 0xff)) << 32);
-            const std::uint32_t stride = pointer ? 0 : (v[1] >> 16) & 0x3fff;
-            const std::uint64_t bytes = pointer ? 0 : stride ? std::uint64_t{v[2]} * stride : v[2];
-            if (base) import_windows(base, std::min<std::uint64_t>(std::max(bytes, min_bytes), 64ull << 20));
-        };
-        for (const gcn::TranslateResult::BufferRead& r : pl.meta.read_buffers) {
-            import_path(r.path, r.pointer, r.pointer ? (r.max_dw ? r.max_dw * 4ull : 64ull << 10) : 16);
-        }
-        for (const gcn::ResourcePath& p : pl.meta.store_buffers) import_path(p, false, 16);
-        if (d.index_va) import_windows(d.index_va, static_cast<std::uint64_t>(t.count) * (d.index_type == 1 ? 4 : 2) + 64);
-    }
-
-    static thread_local StageImages images;
-    prefetch_stage_images(pl.meta, user, images);
-    if (g.queued + 1 >= kMaxQueued * kStageSlots) submit_locked();
-    begin_recording_locked();
-    transfer_flush_locked();
-    render_end_pass_locked();
-    if (g.depth_layouts) depth_layouts_for_images_locked(&images, 1, nullptr);  // a depth target the LS samples, read-only
-    gcn::StageParams params{};
-    params.l1_table = g.l1.address;
-    params.lds_address = t.lds_address;
-    params.lds_bytes = t.lds_bytes;
-    std::memcpy(params.user_sgpr, user, sizeof(params.user_sgpr));
-    params.vertex_formats[gcn::kTessIndexLo] = static_cast<std::uint32_t>(d.index_va);
-    params.vertex_formats[gcn::kTessIndexHi] = static_cast<std::uint32_t>(d.index_va >> 32);
-    params.vertex_formats[gcn::kTessCount] = t.count;
-    params.vertex_formats[gcn::kTessInstances] = t.hull ? t.instances : 1;
-    params.vertex_formats[gcn::kTessFirstInstance] = t.hull ? t.first_instance : 0;
-    params.vertex_formats[gcn::kTessFirstPoint] = t.hull ? t.first_point : 0;
-    params.vertex_formats[gcn::kTessIndexType] = d.index_type;
-    // VGT_INDX_OFFSET: the GX inputs'.
-    params.vertex_formats[gcn::kTessBaseVertex] = d.gx ? static_cast<std::uint32_t>(d.gx->base_vertex) : 0;
-    VkDescriptorBufferInfo ubi{};
-    alloc_params_slot_locked(params, ubi);
-    VkDescriptorSet set = alloc_set_locked();
-    if (!set) return false;
-    std::vector<VkWriteDescriptorSet> writes;
-    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w.dstSet = set;
-    w.dstBinding = gcn::kBindingParams;
-    w.descriptorCount = 1;
-    w.descriptorType = params_descriptor_type();
-    w.pBufferInfo = set_cache_on() ? &g_params_desc : &ubi;
-    writes.push_back(w);
-    std::vector<VkDescriptorImageInfo> infos;
-    infos.reserve(pl.meta.images.size() + pl.meta.samplers.size() + 1);
-    bind_stage_images(set, pl.meta, images, writes, infos, pl.name.c_str());
-    vkUpdateDescriptorSets(g.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
-    // BBHOST_TESS_CLEAR=1: zero the region first, so a patch the LS does not
-    // write draws as a degenerate quad instead of whatever the ring held.
-    static const bool clear_region = [] {
-        const char* e = std::getenv("BBHOST_TESS_CLEAR");
-        return e && e[0] == '1';
-    }();
-    if (clear_region) {
-        vkCmdFillBuffer(g_cmd(), ring.buffer, t.lds_address - ring.address, bytes, 0);
-        VkMemoryBarrier fb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        fb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        fb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fb, 0, nullptr, 0,
-                             nullptr);
-    }
-    vkCmdBindPipeline(g_cmd(), VK_PIPELINE_BIND_POINT_COMPUTE, pl.pipeline);
-    const std::uint32_t params_offset = static_cast<std::uint32_t>(ubi.offset);
-    vkCmdBindDescriptorSets(g_cmd(), VK_PIPELINE_BIND_POINT_COMPUTE, g.pipe_layout, 0, 1, &set, set_cache_on() ? 1 : 0, &params_offset);
-    vkCmdDispatch(g_cmd(), (t.count * (t.hull ? t.instances : 1) + 63) / 64, 1, 1);
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    // The ring is read by the vertex stage, or with the host's tessellator by
-    // its control and evaluation stages (BBHOST_BARRIER_MASKS).
-    const VkPipelineStageFlags readers =
-        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | (barrier_masks_fixed() && g.has_tessellation ? VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
-                                                                                                    VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT
-                                                                                              : 0u);
-    vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, readers, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    // BBHOST_TESS_DEBUG=4: where each patch of a draw lands on the screen,
-    // to find the one that fills the frame. The domain shader builds a world
-    // position out of the patch's three rows and the domain coordinate -
-    // component k is row k dotted with (u, v, dword 2, dword 3), dwords 0-3
-    // being the offsets - and projects it with the matrix in its own
-    // constants, so the same arithmetic here gives the quad's size in clip
-    // space. Read a flip later, when the LS pass has certainly run, rather
-    // than flushing the GPU for every draw.
-    static const int scan = [] {
-        const char* e = std::getenv("BBHOST_TESS_DEBUG");
-        return e ? std::atoi(e) : 0;
-    }();
-    if (ring.map && (scan == 4 || g_dump_patches.load(std::memory_order_relaxed))) {
-        struct Pending {
-            std::uint64_t at, flip, cb;
-            std::uint32_t count, stride;
-            std::string name, ds;
-        };
-        static std::deque<Pending> pending;
-        const std::uint64_t flip = hle_video_flip_count();
-        static std::uint64_t scanned_flip = 0;
-        const std::uint64_t cb_va = d.gx ? static_cast<std::uint64_t>(d.gx->vs_user[4]) | (static_cast<std::uint64_t>(d.gx->vs_user[5] & 0xfff) << 32) : 0;
-        const std::uint64_t ds_at = d.gx ? (static_cast<std::uint64_t>(d.gx->vs_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(d.gx->vs_pgm[0]) << 8) : 0;
-        CachedProgram* ds_prog = program_at(ds_at);
-        pending.push_back({t.lds_address, flip, cb_va, t.count, static_cast<std::uint32_t>(stride), pl.name,
-                           ds_prog ? ds_prog->name : std::string("?")});
-        // Scan a flip's draws together, once that flip is over and the GPU
-        // has been waited for: a region is another draw's a dozen recordings
-        // later, so reading one late reads somebody else's patches.
-        if (flip == scanned_flip || pending.front().flip >= flip) return true;
-        scanned_flip = flip;
-        flush_locked();
-        while (!pending.empty() && pending.front().flip < flip) {
-            const Pending p = pending.front();
-            pending.pop_front();
-            float m[16] = {};
-            if (!p.cb || !hle_kernel_va_mapped(p.cb, sizeof(m))) continue;
-            std::memcpy(m, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(p.cb)), sizeof(m));
-            const auto* region = static_cast<const std::uint8_t*>(ring.map) + (p.at - ring.address);
-            float worst = 0.0f, worst_w = 0.0f;
-            std::uint32_t worst_k = 0, all_zero = 0;
-            for (std::uint32_t k = 0; k < p.count; ++k) {
-                const auto* f = reinterpret_cast<const float*>(region + static_cast<std::size_t>(k) * p.stride);
-                bool zero = true;
-                for (std::uint32_t w = 0; w < p.stride / 4 && zero; ++w) zero = f[w] == 0.0f;
-                if (zero) {
-                    ++all_zero;
-                    continue;
-                }
-                float lo_x = 1e30f, hi_x = -1e30f, lo_y = 1e30f, hi_y = -1e30f, near_w = 1e30f;
-                bool ok = true;
-                for (int corner = 0; corner < 4 && ok; ++corner) {
-                    const float cu = (corner & 1) ? 0.5f : -0.5f, cv = (corner & 2) ? 0.5f : -0.5f;
-                    float c[3] = {};
-                    for (int r = 0; r < 3; ++r) {
-                        const float* row = f + 12 + r * 4;
-                        c[r] = row[0] * (f[0] + cu) + row[1] * (f[1] + cv) + row[2] * f[2] + row[3] * f[3];
-                    }
-                    const float x = m[0] * c[0] + m[1] * c[1] + m[2] * c[2] + m[3];
-                    const float y = m[4] * c[0] + m[5] * c[1] + m[6] * c[2] + m[7];
-                    const float w = m[12] * c[0] + m[13] * c[1] + m[14] * c[2] + m[15];
-                    ok = std::isfinite(x) && std::isfinite(y) && std::isfinite(w);
-                    lo_x = std::min(lo_x, x / w);
-                    hi_x = std::max(hi_x, x / w);
-                    lo_y = std::min(lo_y, y / w);
-                    hi_y = std::max(hi_y, y / w);
-                    near_w = std::min(near_w, w);
-                }
-                const float screens = std::max(hi_x - lo_x, hi_y - lo_y) * 0.5f;  // 1.0 is the whole frame
-                // Skip the ones the near cull drops: what is left is a quad
-                // that is genuinely enormous at a normal distance.
-                if (near_w < 2.0f) continue;
-                if (ok && std::isfinite(screens) && screens > worst) {
-                    worst = screens;
-                    worst_w = near_w;
-                    worst_k = k;
-                }
-            }
-            if (g_dump_patches.load(std::memory_order_relaxed)) {
-                // Raw patches of the flip the watch flagged, for reading back
-                // offline: a header a draw, then its region.
-                static FILE* out = nullptr;
-                static std::uint64_t out_flip = 0;
-                if (!out || out_flip != p.flip) {
-                    if (out) std::fclose(out);
-                    char path[96];
-                    std::snprintf(path, sizeof(path), "build/patches-%llu.bin", static_cast<unsigned long long>(p.flip));
-                    out = std::fopen(path, "wb");
-                    out_flip = p.flip;
-                    if (out) host_log("dump: the patches of flip %llu -> %s", static_cast<unsigned long long>(p.flip), path);
-                }
-                if (out) {
-                    char head[96] = {};
-                    std::snprintf(head, sizeof(head), "%s %s %u %u", p.name.c_str(), p.ds.c_str(), p.count, p.stride);
-                    std::fwrite(head, 1, sizeof(head), out);
-                    std::fwrite(m, 1, sizeof(m), out);  // the projection its constants hold
-                    std::fwrite(region, 1, static_cast<std::size_t>(p.count) * p.stride, out);
-                    std::fflush(out);
-                }
-            }
-            if (all_zero) {
-                static std::atomic<int> zlogs{0};
-                if (zlogs.fetch_add(1) < 20) {
-                    host_log("tess scan: flip %llu %s: %u of %u patches were left unwritten by the LS pass",
-                             static_cast<unsigned long long>(p.flip), p.name.c_str(), all_zero, p.count);
-                }
-            }
-            if (worst > 3.0f) {
-                const auto* f = reinterpret_cast<const float*>(region + static_cast<std::size_t>(worst_k) * p.stride);
-                host_log("tess scan: flip %llu %s -> %s, %u patches: patch %u covers %.1f screens, nearest corner w %g; dwords "
-                         "%g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g",
-                         static_cast<unsigned long long>(p.flip), p.name.c_str(), p.ds.c_str(), p.count, worst_k, worst, worst_w, f[0], f[1],
-                         f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15], f[16], f[17],
-                         f[18], f[19], f[20], f[21], f[22], f[23], f[24], f[25], f[26], f[27]);
-            }
-        }
-        while (pending.size() > 4096) pending.pop_front();
-    }
-    // BBHOST_TESS_DEBUG=1: the first draws' control points as the LS wrote them.
-    static const bool debug = [] {
-        const char* e = std::getenv("BBHOST_TESS_DEBUG");
-        return e && e[0] == '1';
-    }();
-    static int debug_logs = 0;
-    if (debug && debug_logs < 12) {
-        ++debug_logs;
-        flush_locked();
-        const auto* f = reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(ring.map) + (t.lds_address - ring.address));
-        const auto* u = reinterpret_cast<const std::uint32_t*>(f);
-        host_log("tess debug: %s count %u level %u index 0x%llx (type %u) base vertex %d stride %llu; point 0: %g %g %g %g | %g %g %g %g | "
-                 "%g %g %g %g | %g %g %g %g | %08x %08x %08x %08x",
-                 pl.name.c_str(), t.count, t.level, static_cast<unsigned long long>(d.index_va), d.index_type, d.gx ? static_cast<int>(d.gx->base_vertex) : 0,
-                 static_cast<unsigned long long>(stride), f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12],
-                 f[13], f[14], f[15], u[16], u[17], u[18], u[19]);
-        for (std::uint32_t k = 0; k < t.count && k < 4; ++k) {
-            const float* q = f + k * stride / 4;
-            host_log("tess debug:   point %u: pivot %g %g %g %g; rows %g %g %g %g / %g %g %g %g / %g %g %g %g", k, q[0], q[1], q[2], q[3],
-                     q[12], q[13], q[14], q[15], q[16], q[17], q[18], q[19], q[20], q[21], q[22], q[23]);
-        }
-    }
-    return true;
+    // (The game's hull draws only natively: host_gpu_draw sends no other here.)
+    return false;
 }
 
 // The LS's input (BBHOST_TESS_PROBE=1, once per domain shader): the V#s its
@@ -25866,8 +25126,7 @@ void probe_ls_input(std::uint64_t fetch_va, const std::uint32_t* user, std::uint
 
 static bool draw_impl(const GpuDraw& d);
 
-// One tessellated draw (or one chunk of an instanced hull draw's
-// instances): its LS pass and its draw.
+// One tessellated draw: its preparation and its draw.
 static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
     // BBHOST_TESS_HULL_TRACE=1: every draw the game's own hull runs for -
     // which, how many control points, and how far it got.
@@ -25877,37 +25136,29 @@ static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
     }();
     {
         std::lock_guard<GpuMutex> lock(g.mu);
-        // A device that is gone draws nothing, and its draws are not the LS
-        // pass's failures: the RX 7600 XT's log put the 23,314 tessellated
-        // draws the game made after its device loss under "tessellation LS
-        // pass", which read as draws left out while the LS compiled.
+        // A device that is gone draws nothing, and its draws are not the
+        // tessellation's failures: the RX 7600 XT's log put the 23,314
+        // tessellated draws the game made after its device loss under them.
         if (!init_locked()) {
             draw_failed(kFailGpuGone);
             return false;
         }
-        if (!tess_ls_pass_locked(d, t)) {
+        if (!tess_prepare_locked(d, t)) {
             if (hull_trace && t.hull) {
-                host_log("tess hull: flip %llu HS 0x%llx %u points: LS pass failed", static_cast<unsigned long long>(hle_video_flip_count()),
+                host_log("tess hull: flip %llu HS 0x%llx %u points: not prepared", static_cast<unsigned long long>(hle_video_flip_count()),
                          static_cast<unsigned long long>(t.hs_va), t.count);
             }
             draw_failed(kFailTessLs);
             return false;
         }
     }
-    static const int tess_debug = [] {  // 2: the LS pass alone, no draw (a diagnostic)
-        const char* e = std::getenv("BBHOST_TESS_DEBUG");
-        return e ? std::atoi(e) : 0;
-    }();
-    if (tess_debug == 2) return true;
     GpuDraw dd = d;
     // The host's tessellator takes a patch list: one vertex a control point,
     // and it decides the rest. With the LS as the vertex stage the draw is the
-    // draw the game asked for, index buffer and all; after the LS pass, which
-    // has resolved the index buffer into the ring, it draws without one.
-    // A native hull pipeline draws the game's patch list as it is: its index
-    // buffer, base vertex and instances.
-    if (!t.attrs && !t.native) dd.index_va = 0;
-    dd.index_count = t.native ? t.count : t.hull ? t.count * t.instances : t.count * t.control_points;
+    // draw the game asked for, index buffer and all; a native hull pipeline
+    // draws the game's patch list as it is: its index buffer, base vertex and
+    // instances.
+    dd.index_count = t.native ? t.count : t.count * t.control_points;
     // BBHOST_TESS_DEBUG=7: record the draw with nothing to draw. Everything
     // it does apart from running vertices - its pipeline, its sets, its
     // parameters, its state - still happens.
@@ -25923,19 +25174,18 @@ static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
     t_tess_constants = nullptr;
     t_tess = nullptr;
     if (t.native && t_tess_native_refusal) {
-        // Not drawn native, and nothing of it recorded: host_gpu_draw draws it
-        // through the LS pass.
+        // Not drawn native, and nothing of it recorded: host_gpu_draw counts
+        // it refused.
         count_own(g.draw_calls, ~std::uint64_t{0});  // draw_impl counted it
         return false;
     }
     if (hull_trace && t.hull) {
         timespec now{};
         clock_gettime(CLOCK_MONOTONIC, &now);
-        host_log("tess hull: flip %llu at %.3f instances %u HS 0x%llx %u points (%u patches), index 0x%llx base %d, lds 0x%llx: %s%s",
+        host_log("tess hull: flip %llu at %.3f instances %u HS 0x%llx %u points (%u patches), index 0x%llx base %d: %s%s",
                  static_cast<unsigned long long>(hle_video_flip_count()), now.tv_sec + now.tv_nsec * 1e-9, d.instance_count, static_cast<unsigned long long>(t.hs_va), t.count,
                  t.count / t.control_points, static_cast<unsigned long long>(d.index_va),
-                 d.gx ? static_cast<int>(d.gx->base_vertex) : 0, static_cast<unsigned long long>(t.lds_address),
-                 ok ? "drawn" : "draw failed", t.native ? " (native pipeline)" : "");
+                 d.gx ? static_cast<int>(d.gx->base_vertex) : 0, ok ? "drawn" : "draw failed", t.native ? " (native pipeline)" : "");
     }
     count_own(g.draw_calls, ~std::uint64_t{0});  // draw_impl counted it again
     g_tess_draws.fetch_add(1, std::memory_order_relaxed);
@@ -25947,18 +25197,10 @@ static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
         const std::uint32_t patches = t.count * t.instances / t.control_points;
         g_tess_hull_draws.fetch_add(1, std::memory_order_relaxed);
         g_tess_hull_patches.fetch_add(patches, std::memory_order_relaxed);
-        static std::atomic<int> logs{0};
-        if (t.native) {
-            static std::atomic<int> nlogs{0};
-            if (nlogs.fetch_add(1, std::memory_order_relaxed) < 4) {
-                host_log("render: the game's hull draws %u patches (%u points x %u instances) as a native pipeline: %s", patches, t.count,
-                         t.instances, ok ? "drawn" : "draw failed");
-            }
-        } else if (logs.fetch_add(1, std::memory_order_relaxed) < 4) {
-            host_log("render: the game's hull draws %u patches (%u points x %u instances) into %u bytes of LDS ring, windows of %u bytes, "
-                     "accesses %s: %s",
-                     patches, t.count, t.instances, t.lds_bytes, t.window, tess_lds_bound() ? "bounded" : "unchecked (BBHOST_TESS_LDS_BOUND=0)",
-                     ok ? "drawn" : "draw failed");
+        static std::atomic<int> nlogs{0};
+        if (nlogs.fetch_add(1, std::memory_order_relaxed) < 4) {
+            host_log("render: the game's hull draws %u patches (%u points x %u instances) as a native pipeline: %s", patches, t.count,
+                     t.instances, ok ? "drawn" : "draw failed");
         }
     }
     return ok;
@@ -26066,91 +25308,54 @@ bool host_gpu_draw(const GpuDraw& d) {
             if (skip.second < 0 || seen++ == skip.second) return true;
         }
     }
-    // The game's hull as a native pipeline (BBHOST_LIFT_TESS bit 8): its patch
-    // list drawn whole, no LS pass, no ring, no chunks. Refused - a stage that
-    // does not lift, a constant buffer that does not bind - it goes on as below.
-    // A capture describes either (draw_capture.h CaptureTess::native).
-    if (t.hull && (g_lift_tess & kLiftTessNative)) {
+    // The game's hull as a native pipeline: its patch list drawn whole. Refused - a stage that does not lift, a constant
+    // buffer that does not bind, its pipeline still being built by a worker - the draw is not drawn, counted and said.
+    // Refused for its programs, their later draws are not tried again; refused for that draw alone, the next is.
+    if (t.hull) {
         const std::uint64_t sig = tess_native_signature(d, t);
         bool refused = false;
         {
             std::lock_guard<std::mutex> lk(g_tess_native_mu);
-            const auto it = g_tess_native_misses.find(sig);
-            refused = it != g_tess_native_misses.end() && (it->second & kTessNativeRefused);
+            refused = g_tess_native_refused.count(sig) != 0;
         }
-        if (!refused) {
-            TessDraw n = t;
-            n.native = true;
-            if (const GxDrawRecords* rec = d.gx_objects ? d.gx_objects->records : nullptr) {
-                n.tess_cb[0] = tess_constants_where(rec->stage[kGxRecordSet0]);
-                n.tess_cb[1] = tess_constants_where(rec->stage[kGxRecordHs]);
+        if (refused) {
+            g_tess_native_refusals.fetch_add(1, std::memory_order_relaxed);
+            draw_failed(kFailTessLs);
+            return false;
+        }
+        TessDraw n = t;
+        n.native = true;
+        if (const GxDrawRecords* rec = d.gx_objects ? d.gx_objects->records : nullptr) {
+            n.tess_cb[0] = tess_constants_where(rec->stage[kGxRecordSet0]);
+            n.tess_cb[1] = tess_constants_where(rec->stage[kGxRecordHs]);
+        }
+        t_tess_native_refusal = nullptr;
+        t_tess_native_pending = false;
+        const bool ok = tess_draw_one(d, n);
+        const char* const why = t_tess_native_refusal;
+        const bool pending = t_tess_native_pending;
+        t_tess_native_refusal = nullptr;
+        t_tess_native_pending = false;
+        if (!why) return ok;
+        if (pending) {
+            g_tess_native_waits.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_tess_native_refusals.fetch_add(1, std::memory_order_relaxed);
+            const bool for_good = !t_tess_native_this_draw;  // the programs refused: their draws are not tried again
+            if (for_good) {
+                std::lock_guard<std::mutex> lk(g_tess_native_mu);
+                g_tess_native_refused.insert(sig);
             }
-            t_tess_native_refusal = nullptr;
-            t_tess_native_pending = false;
-            const bool ok = tess_draw_one(d, n);
-            const char* const why = t_tess_native_refusal;
-            const bool pending = t_tess_native_pending;
-            t_tess_native_refusal = nullptr;
-            t_tess_native_pending = false;
-            if (!why) return ok;
-            if (pending) {
-                g_tess_native_waits.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                g_tess_native_refusals.fetch_add(1, std::memory_order_relaxed);
-                bool for_good;
-                {
-                    std::lock_guard<std::mutex> lk(g_tess_native_mu);
-                    std::uint32_t& m = g_tess_native_misses[sig];
-                    const std::uint32_t misses = (m & ~kTessNativeRefused) + 1;
-                    m = (m & kTessNativeRefused) | (misses & ~kTessNativeRefused);
-                    if (!t_tess_native_this_draw || misses >= kTessNativeMisses) m |= kTessNativeRefused;
-                    for_good = (m & kTessNativeRefused) != 0;
-                }
-                static std::mutex log_mu;
-                static std::map<std::string, int> logged;
-                std::lock_guard<std::mutex> lk(log_mu);
-                if (logged[why]++ < 4) {
-                    host_log("render: the game's hull draw (HS 0x%llx) keeps the LS pass: %s%s", static_cast<unsigned long long>(t.hs_va), why,
-                             for_good ? "" : " (this draw)");
-                }
+            static std::mutex log_mu;
+            static std::map<std::string, int> logged;
+            std::lock_guard<std::mutex> lk(log_mu);
+            if (logged[why]++ < 4) {
+                host_log("render: the game's hull draw (HS 0x%llx) not drawn: %s%s", static_cast<unsigned long long>(t.hs_va), why,
+                         for_good ? "" : " (this draw)");
             }
         }
-    }
-    // A hull draw whose windows would not fit a ring region goes in chunks,
-    // each its own LS pass and draw: whole instances while one instance fits
-    // (four of the 14,715-point roots took 20 MiB), else each instance in
-    // ranges of patches (Byrgenwerth's tree tops: 19,117 patches, 16 MiB, in
-    // one). Patches are independent, and neither the hull nor the domain
-    // shaders read their absolute patch id (v0, v3), only their window.
-    if (t.hull) {
-        const std::uint64_t budget = kTessRegionBytes / 2;
-        const std::uint32_t patches = t.count / t.control_points;
-        const std::uint64_t per = std::max<std::uint64_t>(1, static_cast<std::uint64_t>(patches + 1) * t.window);
-        bool ok = true;
-        if (per <= budget) {
-            const std::uint32_t fit = static_cast<std::uint32_t>(budget / per);
-            if (t.instances <= fit) return tess_draw_one(d, t);
-            const std::uint32_t total = t.instances;
-            for (std::uint32_t first = 0; first < total; first += fit) {
-                TessDraw c = t;
-                c.first_instance = first;
-                c.instances = std::min(fit, total - first);
-                ok = tess_draw_one(d, c) && ok;
-            }
-            return ok;
-        }
-        const std::uint32_t fit = static_cast<std::uint32_t>(std::max<std::uint64_t>(1, budget / t.window - 64));
-        for (std::uint32_t inst = 0; inst < t.instances; ++inst) {
-            for (std::uint32_t p = 0; p < patches; p += fit) {
-                TessDraw c = t;
-                c.first_instance = inst;
-                c.instances = 1;
-                c.first_point = p * t.control_points;
-                c.count = std::min(fit, patches - p) * t.control_points;
-                ok = tess_draw_one(d, c) && ok;
-            }
-        }
-        return ok;
+        draw_failed(kFailTessLs);
+        return false;
     }
     return tess_draw_one(d, t);
 }
@@ -28545,7 +27750,7 @@ static bool draw_impl(const GpuDraw& d) {
     if (t_tess && t_tess->native && !use_vertex_input) return tess_native_refuse("no vertex input for its LS");
     if (part && run->stop >= 0) return false;  // its programs or vertex input stopped it (BBHOST_RUN_COMMIT)
     // Vertex data as recorded (host/vertex_recorded.h): a draw whose vertex shader fetches its records itself (no vertex
-    // input), or whose tessellation's LS pass does, reads a dynamic buffer's in place when the GPU runs it - a copy-back
+    // input), or whose tessellation's LS does, reads a dynamic buffer's in place when the GPU runs it - a copy-back
     // into them is then left to the GPU until this recording has run.
     if (gx_geometry && gx_geometry->vtx_dynamic && (!use_vertex_input || (t_tess && !t_tess->native)) && vertex_recorded_on()) {
         if (run_part_stop(kRunStopMirror)) return false;  // (a committed draw: in order, where its reads are noted)
@@ -28869,15 +28074,10 @@ static bool draw_impl(const GpuDraw& d) {
     const bool tess_native = t_tess && t_tess->native;
     if (g_log_tess_creations && !part && !gfx_lookup(key)) hull_shadow(s, vs_name, ps_name, tess_native, vs_words, ps_words);
     if (tess_native) {
-        // Built here, in order (tess_native_async): the draw waits for it once. With BBHOST_TESS_NATIVE_ASYNC=1 a
-        // worker builds it, its lifts and its compile off the command processor, and until then the draw goes
-        // through the LS pass. A worker's build already under way (a recipe's at the start) is left to finish so.
+        // Built here, in order: the draw waits for it once (a hull prebuild a worker is compiling is waited for in
+        // take_prebuilt). An entry a pipeline worker is building - none is queued for a hull pipeline - would leave the
+        // draw not drawn until it is (counted with the hull's waits).
         GfxPipeline* const built = gfx_lookup(key);
-        if (!built && tess_native_async() && g_async_pipelines && !g_dump_spirv) {
-            queue_native_pipeline(key, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes, ps_sampler_modes,
-                                  vertex_plan);
-            return tess_native_wait();
-        }
         if (built && built->building) return tess_native_wait();
     }
     // A geometry-shader pipeline is its own no-fallback variant, lifted: built by
@@ -28915,14 +28115,6 @@ static bool draw_impl(const GpuDraw& d) {
     pipeline_timer.next(kPhaseBind);
     if (tess_native && (pl.failed || !pl.tess_native || !pl.pipeline)) return tess_native_refuse("its native pipeline was not built");
     if (gs_native && (pl.failed || !pl.gs_native || !pl.pipeline)) return gs_refuse("its pipeline was not built");
-    // An LS pass the command processor had to build for this draw (no recipe
-    // held it) joins the recipe of the pipeline drawing it: a take or a build
-    // adds only the first draw's pass, and one pipeline meets several (the
-    // start builds every recipe's passes into the one cache the draws share).
-    if (t_tess && t_tess->lsp_cp_built && !pl.building && !pl.failed) {
-        std::lock_guard<std::mutex> lk(g_pmanifest.mu);
-        if (pl.recipe && recipe_attach_ls_pass(*pl.recipe)) g_pmanifest.dirty = true;
-    }
     clip_control_census(s, pl.name);
     if (pl.failed) {
         if (run_part_stop(kRunStopPipeline)) return false;
@@ -29837,11 +29029,7 @@ static bool draw_impl(const GpuDraw& d) {
         params.lds_address = g.oob.address;  // BBHOST_OOB_COUNT=1: the counters (gcn::set_oob_count); 0 otherwise
         if (st == 0 && particle_args) params.lds_address = particle_args;
         if (st == 0 && t_tess) {
-            params.lds_address = t_tess->lds_address;
-            params.lds_bytes = t_tess->lds_bytes;
-            std::memcpy(params.patch_cull_w, t_tess->cull_w, sizeof(params.patch_cull_w));
-            params.patch_stride = t_tess->patch_stride;
-            params.patch_base = t_tess->patch_base;
+            params.lds_address = 0;  // (no LDS ring: a tessellated draw's stages read none)
         }
         std::uint32_t named_user = 0;  // user-data dwords built from GX below
         if (gx_stage[st] && !t_tess && g_skip_user_data && g_binding_plans) {
@@ -30550,9 +29738,9 @@ static bool draw_impl(const GpuDraw& d) {
     if (part && run->stop >= 0) return false;  // its buffers, sets or tables stopped it (BBHOST_RUN_COMMIT)
     // A native hull pipeline's set 4 (kTessNativeSet): the LS's and the hull's
     // params blocks and constant buffers, resolved from the user data the
-    // planning built (tess_ls_pass_locked: the LS's from its GX records, the
+    // planning built (tess_prepare_locked: the LS's from its GX records, the
     // hull's with the tessellation constants' V#). Its stages bind every
-    // buffer or the draw goes through the LS pass, as it does when the domain
+    // buffer or the draw is not drawn, as when the domain
     // or pixel shader's do not all bind. (A particle LS's set 4 is written
     // once the pipeline the draw binds is known, below.)
     const GfxPipeline* set4_pl = nullptr;
@@ -30952,9 +30140,8 @@ static bool draw_impl(const GpuDraw& d) {
             ct.spacing = s.tess_spacing;
             std::memcpy(ct.outer, s.tess_outer, sizeof(ct.outer));
             std::memcpy(ct.inner, s.tess_inner, sizeof(ct.inner));
-            ct.vertex_spirv = ct.attrs || ct.native ? bind_pl->tess_ls.meta().spirv : gcn::make_tess_passthrough_vs();
+            ct.vertex_spirv = bind_pl->tess_ls.meta().spirv;
             ct.control_spirv = ct.native ? bind_pl->tess_hull_spirv
-                               : ct.hull ? tess_hull_spirv(s)
                                          : gcn::make_tess_constant_tcs(s.tess_outer, s.tess_inner, s.tess_control_points, ct.attr_vec4s);
             if (ct.native) {  // set 4: the LS's and hull's params and buffers, as the draw wrote them
                 ct.native_ls = &pl.tess_ls.meta();
@@ -30985,17 +30172,13 @@ static bool draw_impl(const GpuDraw& d) {
             ct.ls_rsrc2 = t.ls_rsrc2;
             ct.hs_rsrc1 = t.hs_rsrc1;
             ct.hs_rsrc2 = t.hs_rsrc2;
-            // The LS's user data as its stage read it: the game's hull's from the
-            // LS pass; the vertex stage's where the params' vertex-formats slot
-            // holds it (built from the GX records above).
+            // The LS's user data as its stage read it: the game's hull's from its
+            // GX records (tess_prepare_locked); the particles' vertex stage's where
+            // the params' vertex-formats slot holds it (built from the GX records
+            // above).
             std::memcpy(ct.ls_user, ct.attrs ? stage_params[0].vertex_formats : t.ls_user, sizeof(ct.ls_user));
             std::memcpy(ct.hs_user, t.hs_user, sizeof(ct.hs_user));
             std::memcpy(ct.tess_constants, t.tess_constants, sizeof(ct.tess_constants));
-            if (ct.hull && !ct.native) {
-                ct.lds_buffer = t.lds_buffer;
-                ct.lds_offset = t.lds_address - t.lds_ring_address;
-                ct.lds_bytes = t.lds_bytes;
-            }
             ct.index_va = t.index_va;
             ct.index_type = t.index_type;
             ct.count = t.count;
@@ -32097,8 +31280,8 @@ static bool draw_impl(const GpuDraw& d) {
     // adds to every index before the vertex shader sees it in V0. We inline
     // the fetch shader faithfully (so any user-SGPR vertex add still applies);
     // this is the separate hardware add, passed as vertexOffset/firstVertex.
-    // The LS pass took the index buffer and base vertex; a native hull
-    // pipeline's LS is the vertex stage, and they are the draw's.
+    // A native hull pipeline's LS is the vertex stage, and the index buffer and
+    // base vertex are the draw's; the particles' draws pass none here.
     const std::int32_t vtx_off = t_tess ? (t_tess->native ? t_tess->base_vertex : 0) : in.base_vertex;
     if (vtx_off) {
         static std::atomic<int> vlogs{0};
@@ -35674,32 +34857,6 @@ bool dump_rt_locked(RtImage& r, const char* path);
 // that is stuck is very likely holding g.mu: read the draw ring WITHOUT the
 // lock. The values can be torn; a torn line is still better than no report.
 namespace gpu {
-std::string tess_lds_describe(std::uint64_t addr, std::uint64_t precision) {
-    std::lock_guard<std::mutex> lk(g_tess_lds_mu);
-    if (!g_tess_ring_address && !g_tess_regions_made) return {};
-    TessLdsUse uses[kTessLdsUses];
-    const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(g_tess_lds_next, kTessLdsUses));
-    for (std::size_t k = 0; k < n; ++k) uses[k] = g_tess_lds_uses[(g_tess_lds_next - 1 - k) % kTessLdsUses];  // newest first
-    if (!g_tess_ring_address) {
-        // A ring that grows: against the region holding the address, else the
-        // nearest one below it (the first made when none is).
-        std::uint64_t region = 0;
-        for (std::uint64_t a : g_tess_region_address) {
-            if (a && a <= addr && a > region) region = a;
-        }
-        if (!region) {
-            for (std::uint64_t a : g_tess_region_address) {
-                if (a) {
-                    region = a;
-                    break;
-                }
-            }
-        }
-        return tess_lds_where(region, kTessRegionBytes, kTessRegionBytes, uses, n, addr, precision);
-    }
-    return tess_lds_where(g_tess_ring_address, kTessRingBytes, kTessRegionBytes, uses, n, addr, precision);
-}
-
 void describe_draw_record(std::uint64_t index) {
     if (index >= g_draw_rec_next || (g_draw_rec_next - index) > kDrawRecs) {
         host_log("    draw %llu is no longer in the ring", static_cast<unsigned long long>(index));
@@ -36159,10 +35316,6 @@ void host_gpu_watch_display(std::uint64_t display_va) {
         const bool quiet_one = had_bright && !had_quiet && mean > 0.05 && mean < bright * 0.4;
         if (quiet_one) had_quiet = true;
         if (mean > bright) had_bright = true;
-        // Keep the patches of the flips around a bright one.
-        static std::uint64_t patches_until = 0;
-        if (mean > bright) patches_until = hle_video_flip_count() + 2;
-        g_dump_patches.store(hle_video_flip_count() <= patches_until, std::memory_order_relaxed);
         ++g_frames_watched;
         if (mean > bright) ++g_frames_bright;
         const bool jumped = change > 0 && moved > change;
