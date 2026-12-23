@@ -1378,9 +1378,9 @@ typedef struct BbHostApi {
      * kind of state id comes from the first that gives one. From
      * bb_plugin_image on (not from inside fn). 0 on success; 1 for a bad
      * argument, too early or from inside a hook; 2 when the game's draws are
-     * not offered - this build draws GX's draws another way (its state as
-     * register words, BBHOST_GX_STATE=0, or another eboot): fn would never be
-     * called, so it is not kept. */
+     * not offered - this run does not take GX's draws (its hooks could not be
+     * placed, or another eboot; the log says which): fn would never be called,
+     * so it is not kept. */
     int (*on_draw)(const char* name, BbDrawFn fn, void* user);
     /* The name of the texture a BbDrawView's view shows, "<pack>/<entry>" as
      * the game's files name it ("m24_00_0000.tpfbhd/m24_00_wall_03_a"), into
