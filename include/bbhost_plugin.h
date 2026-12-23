@@ -767,7 +767,11 @@ typedef struct BbHostApi {
     uint64_t (*symbol)(const char* name);
     /* Calls a game function at a Binary Ninja address with regs, under the
      * guest's thread state; regs->ret / ret_xmm0 hold the result. From the
-     * game's main thread (on_frame, a hook) only. 0 on success. */
+     * game's main thread (on_frame, a hook) only. 0 on success. The call goes
+     * in by the function's entry, so through every hook on it, other plugins'
+     * too. A hook that calls the function it is on, to do something after it,
+     * is therefore called again itself and must let that call through; and a
+     * hook that comes before it in the chain runs twice. */
     int (*call_guest)(uint64_t bn_addr, BbCallRegs* regs);
     /* hook() with a BbHookCtx: float arguments, rewritable arguments and a
      * chosen return value. `prologue` may be NULL to take the bytes that are
@@ -789,7 +793,8 @@ typedef struct BbHostApi {
      * frame. 0 on success; 1 before the world exists. */
     int (*chr_list)(BbChr* out, size_t max, size_t* count);
     /* Applies a SpEffectParam row to a character (BbChr.ins; NULL for the
-     * main player) the way the game's scripts do. Main thread. 0 on success. */
+     * main player) the way the game's scripts do. Main thread. 0 on success;
+     * 1 when the world no longer holds that character. */
     int (*sp_effect_apply)(void* chr, int32_t sp_effect);
     /* Whether a SpEffectParam row is on a character now. */
     int (*sp_effect_has)(void* chr, int32_t sp_effect);

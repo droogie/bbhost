@@ -554,8 +554,35 @@ std::uint64_t chr_or_player(void* chr) {
     return man ? rp(man + 0x60) : 0;
 }
 
+// Whether `ins` is a character the world holds now: the one its own handle leads to - the set in bits 14-19, the place
+// in it below (WorldChrMan::chr_ins_by_handle) - or, where that leads elsewhere, any set's.
+bool chr_in_world(std::uint64_t ins) {
+    const std::uint64_t man = world_chr_man();
+    if (!man || !ins) return false;
+    if (ins == rp(man + 0x60)) return true;
+    const auto set_at = [&](std::size_t i, std::uint32_t* cap) {
+        const std::uint64_t set = rp(man + 0x850 + i * 8);
+        const std::uint64_t entries = set ? rp(set + 0x08) : 0;
+        return entries && rd(set, cap) && *cap <= 4096 ? entries : std::uint64_t{0};
+    };
+    std::uint32_t handle = 0, cap = 0;
+    if (rd(ins + 0x08, &handle) && ((handle >> 14) & 0x3f) < 0x3e) {
+        const std::uint64_t entries = set_at((handle >> 14) & 0x3f, &cap);
+        const std::uint32_t at = handle & 0x3fff;
+        if (entries && at < cap && rp(entries + at * 0x38) == ins) return true;
+    }
+    for (std::size_t i = 0; i < 0x3e; ++i) {
+        const std::uint64_t entries = set_at(i, &cap);
+        for (std::uint32_t k = 0; entries && k < cap; ++k)
+            if (rp(entries + k * 0x38) == ins) return true;
+    }
+    return false;
+}
+
 int api_sp_effect_apply(void* chr, std::int32_t id) {
     const std::uint64_t ins = chr_or_player(chr);
+    // A character kept from an earlier frame may be gone, and the call below goes through whatever is there now.
+    if (!chr_in_world(ins)) return 1;
     const std::uint64_t vt = ins ? rp(ins) : 0;
     const std::uint64_t fn = vt ? rp(vt + 0x3f0) : 0;
     if (!fn) return 1;

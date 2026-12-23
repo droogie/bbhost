@@ -5,6 +5,7 @@
 #include "host/window.h"
 
 #include "core/elf.h"
+#include "core/portable.h"
 #include "core/thunk.h"
 #include "engine/addr.h"
 #include "engine/debug_menu.h"
@@ -1450,6 +1451,7 @@ void drop_defaults_row(std::uint8_t* dialog) {
 constexpr std::size_t kPickItems = 0x100;  // a pick-list widget's drop-down list (sub_1f29370: "ItemList")
 struct DefaultsView {
     std::uint8_t* dialog = nullptr;
+    std::uint64_t vtable = 0;      // the dialog's class (defaults_view_alive)
     std::uint8_t* pick = nullptr;  // the section's pick-list widget, or none
     std::uint8_t* pick2 = nullptr;  // a second one above it (PC Settings' Texture Quality), or none
     bool hidden = false;
@@ -1481,23 +1483,40 @@ void keep_defaults_row(std::uint8_t* dialog, int pick_row) {
     std::memcpy(rec, &ours, sizeof(ours));
     hle_call_guest<std::int64_t>(guest_fn(kLayoutRows), dialog, 0);
     g_defaults_view.dialog = dialog;
+    std::memcpy(&g_defaults_view.vtable, dialog, sizeof(g_defaults_view.vtable));
     g_defaults_view.pick = pick_row >= 0 && pick_row < rows - 1 ? dialog_widget(dialog, pick_row) : nullptr;
+}
+
+// Whether the section is still open: its dialog is of the class it was, and its last row still draws the port's copy
+// of the caption, which no other dialog's does. Closing a section tells the port nothing, so the view stays until the
+// next one opens - and by then the game may have made another drop-down where the section's was.
+bool defaults_view_alive() {
+    const DefaultsView& v = g_defaults_view;
+    const auto get = [](std::uint64_t at, std::uint64_t* out) {
+        return host_read_safe(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(at)), out, sizeof(*out));
+    };
+    const std::uint64_t dialog = reinterpret_cast<std::uint64_t>(v.dialog);
+    std::uint64_t vt = 0, begin = 0, end = 0, caption = 0;
+    return get(dialog, &vt) && vt == v.vtable && get(dialog + kItemsBegin, &begin) && get(dialog + kItemsEnd, &end) && begin &&
+           end >= begin + kItemStride && (end - begin) % kItemStride == 0 && get(end - kItemStride, &caption) &&
+           caption == reinterpret_cast<std::uint64_t>(&g_defaults_caption[0]);
 }
 
 // From the list update: the pick list took focus, or the rows got it back.
 void defaults_view_update(std::uint8_t* comp, bool focused) {
     DefaultsView& v = g_defaults_view;
     if (!v.dialog || !v.pick || !focused) return;
-    if ((comp == v.pick + kPickItems || (v.pick2 && comp == v.pick2 + kPickItems)) && !v.hidden) {
-        v.hidden = true;
-        v.first = g_defaults_caption[0];
-        g_defaults_caption[0] = 0;
-        redraw(v.dialog + kDialogRows);
-    } else if (comp == v.dialog + kDialogRows && v.hidden) {
-        v.hidden = false;
-        g_defaults_caption[0] = v.first;
-        redraw(v.dialog + kDialogRows);
+    const bool opened = !v.hidden && (comp == v.pick + kPickItems || (v.pick2 && comp == v.pick2 + kPickItems));
+    const bool closed = v.hidden && comp == v.dialog + kDialogRows;
+    if (!opened && !closed) return;
+    if (!defaults_view_alive()) {
+        v = DefaultsView{};
+        return;
     }
+    v.hidden = opened;
+    if (opened) v.first = g_defaults_caption[0];
+    g_defaults_caption[0] = opened ? u'\0' : v.first;
+    redraw(v.dialog + kDialogRows);
 }
 
 // Opening a section: name it, hand sub_1f20900 the handler. The name goes

@@ -149,7 +149,7 @@ void change_appearance_tick() {
     if (!g_frame_on) return;
     if (const std::uint64_t made = menu_steps_take(g_watch)) {
         std::uint32_t block = 0;
-        if (!g_list && !g_desc && world_player_block(&block) && *menu_step_count(made) >= 1 && open_frame()) {
+        if (!g_list && !g_desc && world_player_block(&block) && open_frame()) {
             menu_step_hold(made);  // ours: when it is the last, the list has closed
             g_list = made;
             if (g_opened++ < 4) host_log("change appearance: the editor's frame opened (ChrMake_BG, preview of the hunter)");
