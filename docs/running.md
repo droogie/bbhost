@@ -311,17 +311,24 @@ that are never freed). `BBHOST_FMOD_GUARD=0` is the game's own behaviour;
 `BBHOST_FMOD_CHECK=1` also logs FMOD's sounds as they come and go and checks
 the list as sounds are loaded.
 
-**A crash on a loading screen, or `sf lock:` / `sf text:` in the log.**
+**A crash on a loading screen, one that never ends, or `sf lock:` / `sf text:`
+in the log.**
 Scaleform, the game's menu library, expects one thread at a time in a menu.
 The game updates its in-game HUD - the bars, the boss list, the map name - on
 a worker thread that does not take the HUD's lock, while another worker runs
 the HUD's own animation and hands its changes to the renderer. A text changed
 during that hand-over reaches the renderer without its layout, and the
 renderer's first use of it crashes the game; two threads in one menu at once
-can also break its lists. bbhost has the HUD's update take the HUD's lock, as
-the game's own menu jobs do; the `sf lock:` line at exit says how often it
-waited and for how long, and `BBHOST_SF_MOVIE_LOCK=0` is the game's own
-behaviour. Behind it, a text that still arrives without a layout skips the
+can also break its lists, which ends in a crash or in a thread that follows a
+broken list for ever, behind a loading screen that stays. bbhost has the HUD's
+update take the HUD's lock, as the game's own menu jobs do; the `sf lock:`
+line at exit says how often it waited and for how long, and
+`BBHOST_SF_MOVIE_LOCK=0` is the game's own behaviour. The game's main thread
+uses the menus as well, once a frame, after a wait for the menus' jobs; that
+wait could end with some of the jobs still running, and bbhost's doesn't
+(`decomp: the job groups' waits` at exit counts them; see
+[decomp.md](decomp.md), and `BBHOST_JOB_GROUP_WAIT=0` for the game's own).
+Behind it, a text that still arrives without a layout skips the
 part of its update that needs one until the layout arrives (`sf text:`;
 `BBHOST_SF_TEXT_GUARD=0` turns that off). `BBHOST_SF_TEXT_CHECK=1` also
 counts the menus' changes by whether the thread making them held the menu's
