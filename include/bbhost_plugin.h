@@ -771,7 +771,9 @@ typedef struct BbHostApi {
     int (*call_guest)(uint64_t bn_addr, BbCallRegs* regs);
     /* hook() with a BbHookCtx: float arguments, rewritable arguments and a
      * chosen return value. `prologue` may be NULL to take the bytes that are
-     * there (n of them, still whole instructions, none rip-relative). */
+     * there (n of them, still whole instructions, none rip-relative) - or the
+     * hook, or the function of bbhost's own, that has the entry by now: this
+     * one runs first and goes on to it. */
     int (*hook2)(uint64_t bn_addr, const void* prologue, size_t n, BbHookFn2 fn, void* user);
     /* A param table's row ids in order: up to max into ids, the table's row
      * count into *count (ids may be NULL to ask for the count). 0 on success;

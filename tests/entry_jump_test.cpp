@@ -141,6 +141,41 @@ void whole() {
     entry_jump::write_whole(page, 17, reinterpret_cast<std::uint64_t>(page + 0x100));
     CHECK(page[14] == 0xcc && page[15] == 0xcc && page[16] == 0xcc && page[17] == 0x90);
     CHECK(reinterpret_cast<int (*)()>(page)() == 2);
+    CHECK(entry_jump::is_jump(page) && !entry_jump::is_jump(page + 1) && !entry_jump::is_jump(kEntry));
+    CHECK(entry_jump::in_one_line(0x1000) && entry_jump::in_one_line(0x1032) && !entry_jump::in_one_line(0x1033) &&
+          !entry_jump::in_one_line(0x1039) && entry_jump::in_one_line(0x103a));
+
+    // A second hook over it leads it on: nothing behind it is touched, where the first one's way back leads - and that
+    // while others call it.
+    std::memcpy(page + 0x140, kSecond, sizeof(kSecond));
+    const std::uint64_t first = entry_jump::dest_of(page), second = reinterpret_cast<std::uint64_t>(page + 0x140);
+    CHECK(first == reinterpret_cast<std::uint64_t>(page + 0x100));
+    std::uint8_t behind[32];
+    std::memcpy(behind, page + entry_jump::kBytes, sizeof(behind));
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> twos{0}, threes{0}, wrong{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 3; ++t) {
+        threads.emplace_back([&] {
+            std::uint64_t two = 0, three = 0, bad = 0;
+            while (!stop.load(std::memory_order_relaxed)) {
+                const int got = reinterpret_cast<int (*)()>(page)();
+                (got == 2 ? two : got == 3 ? three : bad) += 1;
+            }
+            twos += two;
+            threes += three;
+            wrong += bad;
+        });
+    }
+    for (int k = 0; k < 40000; ++k) {
+        entry_jump::lead_to(page, k & 1 ? first : second);
+        for (int w = 0; w < 20; ++w) _mm_pause();
+        if (k % 256 == 0) sched_yield();
+    }
+    stop = true;
+    for (std::thread& t : threads) t.join();
+    CHECK(wrong == 0 && twos + threes > 0);
+    CHECK(std::memcmp(behind, page + entry_jump::kBytes, sizeof(behind)) == 0);
 }
 
 }  // namespace

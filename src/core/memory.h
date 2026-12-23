@@ -11,6 +11,9 @@ struct GuestMemory {
 
 bool guest_alloc(GuestMemory* mem, std::uint64_t slide, std::size_t size);
 void guest_free(GuestMemory* mem);
+// A page of the image is opened (rwx, or rw within the code), written and closed again (rx) - by the window's thread as a
+// setting changes, by the game's and by its plugins, two of them at once where they meet on a page: it is closed by the
+// last that has it open.
 bool guest_protect_rx(GuestMemory* mem, std::uint64_t va, std::size_t size);
 bool guest_protect_rw(GuestMemory* mem, std::uint64_t va, std::size_t size);
 bool guest_protect_rwx(GuestMemory* mem, std::uint64_t va, std::size_t size);

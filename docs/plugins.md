@@ -123,7 +123,9 @@ gives the Binary Ninja address.
   push: `55`, as nine in ten of the game's larger functions do. Another entry
   is written over whole, and a thread inside those bytes then may crash.
 - `hook2(...)` (v8): the same with a `BbHookCtx`: integer and float argument
-  registers, both writable, and the value a skipped call returns.
+  registers, both writable, and the value a skipped call returns. With a NULL
+  `prologue` it also takes a function another plugin has hooked, or one bbhost
+  has rewritten: the newest hook runs first and goes on to what was there.
 - `call_guest(addr, regs)` (v8): calls a game function with up to six integer
   arguments, eight float registers and four stack arguments; returns rax and
   xmm0. Call it from the main thread.

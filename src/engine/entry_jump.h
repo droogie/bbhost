@@ -11,10 +11,12 @@
 // function (1.1 GB with the usual 48 89 e5 41), where nothing is. The jump to the hook goes there first (the gate), then
 // the one byte. A thread that comes finds the function or the hook, never a part of each, and one that was past the push
 // runs on in the bytes it was in: they are all still there.
-// A second hook on the same function moves the gate's address on, in one store too.
+// A second hook on the same function moves the gate's address on, in one store too - or that of the whole jump, where the
+// first one is that (placed before the game ran): nothing behind it is touched, where the first hook's way back leads.
 //
 // Where the entry is another (or its gate's address is taken) the whole jump is written behind a jump to itself: a thread
-// that comes meanwhile waits there, and one inside has a moment to be out. That leaves the one put to sleep right there.
+// that comes meanwhile waits there, and one inside has a moment to be out. That leaves the one put to sleep right there,
+// or just past a push.
 #pragma once
 
 #include <atomic>
@@ -36,6 +38,10 @@ inline void jump(std::uint8_t* p, std::uint64_t dest) {
     std::memcpy(p + 6, &dest, 8);
 }
 
+// Whether that jump is at `p`, and whether its address lies in one cache line there: one store changes it at once.
+inline bool is_jump(const std::uint8_t* p) { return p[0] == 0xff && p[1] == 0x25 && !(p[2] | p[3] | p[4] | p[5]); }
+constexpr bool in_one_line(std::uint64_t jump_at) { return ((jump_at + 6) & 63) <= 56; }
+
 // Where the function at `at`, whose first bytes are `code`, leads once its first byte is e9 and nothing else is changed. 0
 // unless that byte is an instruction of its own that a jump may replace (a push of rax to rdi; the hook's stub runs it),
 // and where the address in the gate's jump would lie over two cache lines, which one store does not change at once.
@@ -44,7 +50,7 @@ inline std::uint64_t gate_of(const std::uint8_t* code, std::uint64_t at) {
     std::int32_t rel = 0;
     std::memcpy(&rel, code + 1, sizeof(rel));
     const std::uint64_t gate = at + 5 + static_cast<std::uint64_t>(static_cast<std::int64_t>(rel));
-    return ((gate + 6) & 63) <= 56 ? gate : 0;
+    return in_one_line(gate) ? gate : 0;
 }
 
 // Its first byte, the gate's jump being there: from here on a call goes through the gate.

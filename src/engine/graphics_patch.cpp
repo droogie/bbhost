@@ -7,6 +7,7 @@
 #include "core/legacy_cpu_code.h"
 #include "decomp/insn.h"
 #include "core/memory.h"
+#include "core/portable.h"
 #include "core/thunk.h"
 #include "engine/addr.h"
 #include "engine/camera.h"
@@ -44,7 +45,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -1698,9 +1698,21 @@ void* alloc_exec_near(std::uint64_t at) {
 #endif
 }
 
-// The functions hooked by their first byte (engine/entry_jump.h), and each one's gate. Under g_gates_mu.
+// One hook is placed at a time.
 std::mutex g_gates_mu;
-std::map<std::uint64_t, std::uint8_t*> g_gates;
+
+// The jump by which a function already leads elsewhere, its entry at `p`: the whole one there (a hook's), or the one its
+// first instruction, a jump of five bytes, goes to - a gate (engine/entry_jump.h), or the far leg of a function bbhost has
+// rewritten (decomp/decomp.cpp). Null where it has none.
+std::uint8_t* leads_by(std::uint8_t* p) {
+    if (entry_jump::is_jump(p)) return p;
+    if (p[0] != 0xe9) return nullptr;
+    std::int32_t rel = 0;
+    std::memcpy(&rel, p + 1, sizeof(rel));
+    std::uint8_t* const to = p + 5 + rel;
+    std::uint8_t there[entry_jump::kBytes];
+    return host_read_safe(to, there, sizeof(there)) && entry_jump::is_jump(there) ? to : nullptr;
+}
 
 // Executable memory at exactly [at, at + n) for a gate: pages where nothing was, or pages an earlier gate brought. Null
 // where something else is, or a gate already. Under g_gates_mu.
@@ -2398,15 +2410,19 @@ bool install_prologue_hook(ElfImage* image, std::uint64_t at, const std::uint8_t
                  static_cast<unsigned long long>(at - image->mem.slide + kPreferredGuestSlide), n);
         return false;
     }
-    // A function hooked by its first byte before: this hook's stub goes on to that one's.
+    // A function hooked before, or one of bbhost's own by now: this hook's stub goes on to where its jump led.
     std::lock_guard<std::mutex> gates(g_gates_mu);
-    const auto hooked = g_gates.find(at);
-    std::uint8_t* const first = hooked == g_gates.end() ? nullptr : hooked->second;
+    std::uint8_t* const first = leads_by(p);
     std::uint8_t onward[entry_jump::kBytes];
     if (first) {
+        if (g_game_runs.load(std::memory_order_relaxed) && !entry_jump::in_one_line(reinterpret_cast<std::uint64_t>(first))) return false;
         entry_jump::jump(onward, entry_jump::dest_of(first));
         exec = onward;
         m = sizeof(onward);
+    } else if (!exec && (prologue[0] == 0xe9 || prologue[0] == 0xeb)) {
+        host_log("hook: 0x%llx begins with a jump, which leads elsewhere from the hook's stub; not hooked",
+                 static_cast<unsigned long long>(at - image->mem.slide + kPreferredGuestSlide));
+        return false;
     }
     if (!exec) {
         exec = prologue;
@@ -2446,7 +2462,6 @@ bool install_prologue_hook(ElfImage* image, std::uint64_t at, const std::uint8_t
         if (gate) {
             entry_jump::jump(gate, dest);
             entry_jump::write_first_byte(p);
-            g_gates[at] = gate;
             guest_protect_rx(&image->mem, lo, hi - lo);
             return true;
         }

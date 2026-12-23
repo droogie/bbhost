@@ -8,6 +8,7 @@
 #include "decomp/insn.h"
 #include "decomp/name_lines.h"
 #include "engine/addr.h"
+#include "engine/entry_jump.h"
 #include "log.h"
 
 #include <algorithm>
@@ -156,7 +157,7 @@ bool place(ElfImage* image, const DecompFunction& fn, bool compare) {
     // The trampoline: the displaced instructions, re-aimed, at most 64 bytes
     // (a short branch grows to its rel32 form; an instruction a routine
     // stands for, its routine); the jump back; the far leg.
-    const std::size_t kMoved = legacy_cpu_on() ? 192 : 64, kNeed = kMoved + 5 + 14;
+    const std::size_t kMoved = legacy_cpu_on() ? 192 : 64, kNeed = kMoved + 5 + 7 + entry_jump::kBytes;
     std::uint8_t* t = carve(image->mem, kNeed);
     if (!t) {
         host_log("decomp: %s refused, no executable page within reach of the image", fn.name);
@@ -166,7 +167,8 @@ bool place(ElfImage* image, const DecompFunction& fn, bool compare) {
     const std::size_t moved = legacy_cpu_on() ? legacy_relocate(fn.entry, fn.entry_len, at, t, reinterpret_cast<std::uint64_t>(t), kMoved)
                                               : x86_relocate(fn.entry, fn.entry_len, at, t, reinterpret_cast<std::uint64_t>(t), kMoved);
     std::uint8_t* back = t + moved;
-    std::uint8_t* leg = back + 5;
+    std::uint8_t* leg = back + 5;  // its address in one cache line: a plugin's hook moves it (engine/graphics_patch.cpp leads_by)
+    while (!entry_jump::in_one_line(reinterpret_cast<std::uint64_t>(leg))) *leg++ = 0xcc;
     if (!moved || !rel32_reaches(back, at + fn.entry_len) || !rel32_reaches(p, reinterpret_cast<std::uint64_t>(leg))) {
         host_log("decomp: %s refused, the first %zu bytes at 0x%llx cannot run from a trampoline (decomp/insn.h)", fn.name,
                  fn.entry_len, static_cast<ull>(fn.bn));
@@ -177,12 +179,8 @@ bool place(ElfImage* image, const DecompFunction& fn, bool compare) {
                  : fn.kind == DecompKind::Leaf        ? fn.ours
                  : fn.kind == DecompKind::HostedFrame ? thunk_wrap_capture_frame(fn.ours)
                                                       : thunk_wrap(fn.ours);
-    const std::uint64_t d = reinterpret_cast<std::uint64_t>(dest);
-    leg[0] = 0xff;
-    leg[1] = 0x25;  // jmp [rip+0]
-    std::memset(leg + 2, 0, 4);
-    std::memcpy(leg + 6, &d, 8);
-    carve_commit(moved + 5 + 14);
+    entry_jump::jump(leg, reinterpret_cast<std::uint64_t>(dest));
+    carve_commit(static_cast<std::size_t>(leg + entry_jump::kBytes - t));
     const std::uint64_t lo = at & ~0xfffull, hi = (at + fn.entry_len + 0xfff) & ~0xfffull;
     if (!guest_protect_rwx(&image->mem, lo, hi - lo)) return false;
     // The trampoline is published before the jump that can lead to it.

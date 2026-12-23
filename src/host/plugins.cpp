@@ -11,6 +11,7 @@
 #include "engine/addr.h"
 #include "engine/camera.h"
 #include "engine/camera_target.h"
+#include "engine/code_store.h"
 #include "engine/debug_menu.h"
 #include "engine/frame_rate.h"
 #include "engine/graphics_patch.h"
@@ -253,7 +254,7 @@ int api_patch(std::uint64_t bn, const void* expect, const void* bytes, std::size
     const std::uint64_t lo = at & ~0xfffull, hi = (at + n + 0xfff) & ~0xfffull;
     if (!guest_protect_rwx(&mem, lo, hi - lo)) return 2;
     legacy_cpu_release(at, n, "a plugin's patch");
-    std::memcpy(p, bytes, n);
+    code_store::write(p, static_cast<const std::uint8_t*>(bytes), n, true);
     if (!guest_protect_rx(&mem, lo, hi - lo)) {
         host_log("plugin: cannot restore the protection of 0x%llx", static_cast<unsigned long long>(bn));
         std::abort();

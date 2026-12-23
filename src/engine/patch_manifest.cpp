@@ -6,6 +6,7 @@
 #include "core/memory.h"
 #include "core/portable.h"
 #include "engine/addr.h"
+#include "engine/code_store.h"
 #include "engine/render_scale.h"
 #include "gcn/container.h"
 #include "hle/fs.h"
@@ -1127,39 +1128,6 @@ bool cave(const Site& s) {
     return s.code && std::all_of(s.expect.begin(), s.expect.end(), [](std::uint8_t b) { return b == 0; });
 }
 
-// One compare-and-swap of the aligned 8-byte word holding [p, p + n): no
-// thread sees half of it. The word's other bytes are whatever is there.
-void store_in_word(std::uint8_t* p, const std::uint8_t* bytes, std::size_t n) {
-    auto* word = reinterpret_cast<std::uint64_t*>(reinterpret_cast<std::uintptr_t>(p) & ~std::uintptr_t{7});
-    const std::size_t at = static_cast<std::size_t>(p - reinterpret_cast<std::uint8_t*>(word));
-    std::uint64_t was = __atomic_load_n(word, __ATOMIC_ACQUIRE), now;
-    do {
-        now = was;
-        std::memcpy(reinterpret_cast<std::uint8_t*>(&now) + at, bytes, n);
-    } while (!__atomic_compare_exchange_n(word, &was, now, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
-}
-
-bool in_one_word(const std::uint8_t* p, std::size_t n) {
-    const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(p);
-    return n && n <= 8 && (a & ~std::uintptr_t{7}) == ((a + n - 1) & ~std::uintptr_t{7});
-}
-
-// [p, p + n) one aligned word at a time, the last first: a thread sees each
-// word old or new.
-void store_words(std::uint8_t* p, const std::uint8_t* bytes, std::size_t n) {
-    const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(p);
-    for (std::size_t end = n; end;) {
-        const std::uintptr_t word = (a + end - 1) & ~std::uintptr_t{7};
-        const std::size_t begin = word > a ? static_cast<std::size_t>(word - a) : 0;
-        store_in_word(p + begin, bytes + begin, end - begin);
-        end = begin;
-    }
-}
-
-// An opcode a hook starts with (jmp, call, nop, ret, int3): the site starts
-// an instruction, where a thread can arrive.
-bool starts_insn(std::uint8_t b) { return b == 0xe9 || b == 0xe8 || b == 0xeb || b == 0x90 || b == 0xc3 || b == 0xcc; }
-
 // Writes a site while the game runs (patch_manifest_set_live's rules). The
 // page is writable for the length of it.
 bool write_live(const Site& s, std::uint8_t* p, const std::uint8_t* bytes) {
@@ -1167,17 +1135,7 @@ bool write_live(const Site& s, std::uint8_t* p, const std::uint8_t* bytes) {
     const std::uint64_t at = reinterpret_cast<std::uint64_t>(p);
     const std::uint64_t lo = at & ~0xfffull, hi = (at + n + 0xfff) & ~0xfffull;
     if (!(s.code ? guest_protect_rwx(g_mem, lo, hi - lo) : guest_protect_rw(g_mem, lo, hi - lo))) return false;
-    if (in_one_word(p, n)) {
-        store_in_word(p, bytes, n);
-    } else if (s.code && n > 2 && in_one_word(p, 2) && (starts_insn(p[0]) || starts_insn(bytes[0]))) {
-        // jmp $ while the rest goes in: a thread arriving waits on it.
-        static constexpr std::uint8_t kSelf[2] = {0xeb, 0xfe};
-        store_in_word(p, kSelf, 2);
-        store_words(p + 2, bytes + 2, n - 2);
-        store_in_word(p, bytes, 2);
-    } else {
-        store_words(p, bytes, n);
-    }
+    code_store::write(p, bytes, n, s.code);
     if (s.code && !guest_protect_rx(g_mem, lo, hi - lo)) {
         host_log("patch: cannot restore the protection of 0x%llx", static_cast<unsigned long long>(s.address));
         std::abort();
