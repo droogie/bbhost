@@ -10,6 +10,9 @@
 // the same way, its colour stored as it was, and beside it, worked out here from
 // the instructions put in, what the second draw's line gives for depths, scales
 // and offsets of every kind.
+// Where the device makes the halves, a value made one there has lost the digits
+// a half does not have by an integer operation first, so that no driver rounds
+// it together with the arithmetic it comes from (merge_draws.cpp, halved).
 #include "gcn/spirv.h"
 #include "host/merge_draws.h"
 
@@ -99,8 +102,25 @@ Rewrite check_kept(const std::vector<u32>& before, const std::vector<u32>& after
     return r;
 }
 
-// What the rewrite promises of `after`, made from `before`; `aside`: the control's.
-void check_rewrite(const std::vector<u32>& before, const std::vector<u32>& after, u32 set, u32 binding, bool aside) {
+// Whether value `id` is made a 16-bit float and back, by the device, of one whose digits past a half's an integer operation
+// took off: that one's id, 0 where it is not so.
+u32 halved_from(std::map<u32, std::vector<u32>>& def, u32 id) {
+    u32 at = id;
+    for (const u32 op : {spv::OpFConvert, spv::OpFConvert, spv::OpBitcast, spv::OpBitwiseAnd, spv::OpBitcast}) {
+        const auto& i = def[at];
+        if (i.size() < 4 || op_of(i) != op) return 0;
+        if (op == spv::OpBitwiseAnd) {
+            const auto& digits = def[i[4]];
+            if (digits.size() != 4 || op_of(digits) != spv::OpConstant || digits[3] != 0xffffe000u) return 0;
+        }
+        at = i[3];
+    }
+    return at;
+}
+
+// What the rewrite promises of `after`, made from `before`; `aside`: the control's; `worked`: the operation the alpha comes
+// from where the device makes it a half (0: elsewhere).
+void check_rewrite(const std::vector<u32>& before, const std::vector<u32>& after, u32 set, u32 binding, bool aside, u32 worked) {
     const auto [added, old_store, new_store] = check_kept(before, after);
     if (old_store.size() != 3 || new_store.size() != 3) return;
     const auto is = instructions(after);
@@ -114,8 +134,13 @@ void check_rewrite(const std::vector<u32>& before, const std::vector<u32>& after
     const auto& both = def[new_store[2]];
     CHECK(both.size() == 7 && op_of(both) == spv::OpCompositeConstruct);
     if (both.size() != 7) return;
-    const auto& alpha = def[both[6]];
-    CHECK(alpha.size() == 5 && op_of(alpha) == spv::OpCompositeExtract && alpha[3] == old_store[2] && alpha[4] == 3);
+    if (worked) {
+        const u32 from = halved_from(def, both[6]);
+        CHECK(from && !def[from].empty() && op_of(def[from]) == worked);
+    } else {
+        const auto& alpha = def[both[6]];
+        CHECK(alpha.size() == 5 && op_of(alpha) == spv::OpCompositeExtract && alpha[3] == old_store[2] && alpha[4] == 3);
+    }
     u32 fetch = 0;
     for (u32 c = 0; c < 3; ++c) {
         const auto& most = def[both[3 + c]];  // max(0, texel)
@@ -184,6 +209,10 @@ void check_alpha(const std::vector<u32>& before, const std::vector<u32>& after, 
     for (u32 c = 0; c < 3; ++c) {
         const auto& colour = def[both[3 + c]];
         CHECK(colour.size() == 5 && op_of(colour) == spv::OpCompositeExtract && colour[3] == r.old_store[2] && colour[4] == c);
+    }
+    if (from.device_halves) {
+        const u32 line = halved_from(def, both[6]);
+        CHECK(line && def[line].size() == 8 && op_of(def[line]) == spv::OpExtInst && def[line][4] == spv::GlslFma);
     }
     // Everything put in ahead of the store, run for a pixel.
     using Value = std::array<u32, 4>;
@@ -355,7 +384,7 @@ std::string second(int colour, int depth, int table) {
            "%t0 = OpCompositeExtract %float %t 0\n%k_p = OpAccessChain %p_f %cb %u0 %u2 %u0\n%k = OpLoad %float %k_p\n%a = OpExtInst %float %glsl Fma %t0 %k %f1\n";
 }
 
-void accepted(const std::string& name, const Text& t, u32 want, spv_target_env env = SPV_ENV_VULKAN_1_0) {
+void accepted(const std::string& name, const Text& t, u32 want, spv_target_env env = SPV_ENV_VULKAN_1_0, u32 worked = 0) {
     g_case = name;
     const std::vector<u32> before = assemble(text_of(t), env);
     if (before.empty()) return;
@@ -367,12 +396,12 @@ void accepted(const std::string& name, const Text& t, u32 want, spv_target_env e
         const bool ok = merge_draws::with_copy(m, set, binding, &why, aside);
         if (!ok) std::fprintf(stderr, "%s: refused: %s\n", name.c_str(), why.c_str());
         CHECK(ok && set == 1 && binding == want);
-        if (ok) check_rewrite(before, m, set, binding, aside);
+        if (ok) check_rewrite(before, m, set, binding, aside, worked);
     }
 }
 void refused(const std::string& name, const Text& t, const std::string& want, bool check_valid = true) {
     g_case = name;
-    const std::vector<u32> before = assemble(text_of(t), SPV_ENV_VULKAN_1_0);
+    const std::vector<u32> before = assemble(text_of(t), t.halves ? SPV_ENV_VULKAN_1_2 : SPV_ENV_VULKAN_1_0);
     if (before.empty()) return;
     if (check_valid) CHECK(valid(before));
     std::vector<u32> m = before;
@@ -491,20 +520,31 @@ int main() {
         refused("the whole vector from all", t, "every image reaches");
     }
     // Put out as pairs of 16-bit floats that the device makes, and back (gcn/half.h): the lift's way on AMD's GPUs.
+    const std::string pairs = "%rg = OpCompositeConstruct %v2 %r %g\n%rgh = OpFConvert %h2 %rg\n%rgf = OpFConvert %v2 %rgh\n%r_ = OpCompositeExtract %float %rgf 0\n"
+                              "%g_ = OpCompositeExtract %float %rgf 1\n%ba = OpCompositeConstruct %v2 %b %a\n%bah = OpFConvert %h2 %ba\n%baf = OpFConvert %v2 %bah\n"
+                              "%b_ = OpCompositeExtract %float %baf 0\n%a_ = OpCompositeExtract %float %baf 1\n";
     {
-        const std::string pairs = "%rg = OpCompositeConstruct %v2 %r %g\n%rgh = OpFConvert %h2 %rg\n%rgf = OpFConvert %v2 %rgh\n%r_ = OpCompositeExtract %float %rgf 0\n"
-                                  "%g_ = OpCompositeExtract %float %rgf 1\n%ba = OpCompositeConstruct %v2 %b %a\n%bah = OpFConvert %h2 %ba\n%baf = OpFConvert %v2 %bah\n"
-                                  "%b_ = OpCompositeExtract %float %baf 0\n%a_ = OpCompositeExtract %float %baf 1\n";
         Text t;
         t.halves = t.all = true;
         t.body = second(0, 1, 2) + pairs + "%rgba = OpCompositeConstruct %v4 %r_ %g_ %b_ %a_\n";
-        accepted("pairs of halves", t, 16, SPV_ENV_VULKAN_1_2);
+        accepted("pairs of halves", t, 16, SPV_ENV_VULKAN_1_2, spv::OpExtInst);
         t.body = second(0, 1, 2) + pairs + "%rgba = OpCompositeConstruct %v4 %r_ %g_ %a_ %b_\n";
-        accepted("pairs of halves, a colour for the alpha", t, 17, SPV_ENV_VULKAN_1_2);
+        accepted("pairs of halves, a colour for the alpha", t, 17, SPV_ENV_VULKAN_1_2, spv::OpPhi);
         t.body = second(0, 1, 2) + pairs + "%rgba = OpCompositeConstruct %v4 %rgf %baf\n";
-        accepted("pairs of halves, put in as they are", t, 16, SPV_ENV_VULKAN_1_2);
+        accepted("pairs of halves, put in as they are", t, 16, SPV_ENV_VULKAN_1_2, spv::OpExtInst);
         t.body = second(0, 1, 2) + "%ah = OpFConvert %half %a\n%a_ = OpFConvert %float %ah\n%rgba = OpCompositeConstruct %v4 %r %g %b %a_\n";
-        accepted("one half", t, 16, SPV_ENV_VULKAN_1_2);
+        accepted("one half", t, 16, SPV_ENV_VULKAN_1_2, spv::OpExtInst);
+        t.body = kPlace + sample("%c", 0) + sample("%d", 1) + "%dh = OpFConvert %h4 %d\n%rgba = OpFConvert %v4 %dh\n";
+        t.globals = "%h4 = OpTypeVector %half 4\n";
+        accepted("four halves at once, the alpha an image's", t, 16, SPV_ENV_VULKAN_1_2, spv::OpCompositeExtract);
+        t.globals.clear();
+        t.body = second(0, 1, 2) + put;
+        refused("no half of the alpha", t, "made a half in a way");
+        t.body = second(0, 1, 2) + "%ah = OpFConvert %half %a\n%aa = OpFAdd %half %ah %ah\n%a_ = OpFConvert %float %aa\n%rgba = OpCompositeConstruct %v4 %r %g %b %a_\n";
+        refused("a half worked on", t, "made a half in a way");
+        t.small_halves = false;
+        t.body = second(0, 1, 2) + pairs + "%rgba = OpCompositeConstruct %v4 %r_ %g_ %b_ %a_\n";
+        refused("small halves lost", t, "made a half in a way");
     }
     // An id that has the number of an instruction or an index beside it: %80 comes from the colour's image, and NMax is
     // GLSL's 80; %3 too, and the alpha's place is 3.
@@ -589,15 +629,31 @@ int main() {
         alpha_accepted("its integer types and a pointer there", t);
         t = first("%rgba = OpCompositeConstruct %v4 %f1 %f0 %f1 %f0\n");
         alpha_accepted("no plain image declared", t, SPV_ENV_VULKAN_1_0, "OpTypeImage %float 2D 0 0", "OpTypeImage %float 2D 0 1");
-        t = first(mix);
+        // The game's: colours worked out, the blurred picture's alpha put out as it is.
+        const std::string mixed = kPlace + sample("%c", 0) + sample("%d", 1) + "%a = OpCompositeExtract %float %d 3\n" + [] {
+            std::string s;
+            for (int k = 0; k < 3; ++k) {
+                const std::string n = std::to_string(k), to(1, "rgb"[k]);
+                s += "%c" + n + " = OpCompositeExtract %float %c " + n + "\n%d" + n + " = OpCompositeExtract %float %d " + n + "\n%" + to + " = OpExtInst %float %glsl Fma %c" + n + " %a %d" + n + "\n";
+            }
+            return s;
+        }();
+        t = first(mixed + pairs + "%rgba = OpCompositeConstruct %v4 %r_ %g_ %b_ %a_\n");
         t.halves = t.all = true;
         alpha_accepted("halves by the device", t, SPV_ENV_VULKAN_1_2);
-        t.import = false;
         t.decorations.clear(), t.globals.clear();
-        alpha_accepted("halves by the device, no word of the formats", t, SPV_ENV_VULKAN_1_2, "%half = OpTypeFloat 16\n%h2 = OpTypeVector %half 2\n", "");
+        alpha_accepted("halves by the device, no word of the formats", t, SPV_ENV_VULKAN_1_2);
+        t.body = "%rgba = OpCompositeConstruct %v4 %f1 %f0 %f1 %f0\n";
+        t.import = false;
+        alpha_accepted("halves by the device, none declared", t, SPV_ENV_VULKAN_1_2, "%half = OpTypeFloat 16\n%h2 = OpTypeVector %half 2\n", "");
+        t.import = true;
         alpha_refused("halves by the device, the second's by arithmetic", t, "in another way");
         merge_draws::AlphaFrom device = kFrom;
         device.device_halves = true;
+        t.body = mix;
+        alpha_refused("halves by the device, its own alpha worked out", t, "is worked out", device);
+        t.body = second(0, 1, 2) + pairs + "%rgba = OpCompositeConstruct %v4 %r_ %g_ %b_ %a_\n";
+        alpha_refused("halves by the device, its own alpha worked out and made one", t, "is worked out", device);
         t.small_halves = false;
         alpha_refused("halves by the device, small ones lost", t, "in another way", device);
         t = first(mix);

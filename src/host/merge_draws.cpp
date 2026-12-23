@@ -164,6 +164,23 @@ struct Fragment {
         }
         return 0;
     }
+    std::pair<u32, u32> kind_of(u32 id) const {  // a value's component type and how many it has of it
+        const auto type = type_of.find(id);
+        if (type == type_of.end()) return {0, 1};
+        const auto v = vec.find(type->second);
+        return v == vec.end() ? std::pair<u32, u32>{type->second, 1} : v->second;
+    }
+    // A component of a value, followed to what it is: to the scalar where a vector is put together, and through a conversion
+    // to halves and back (gcn/half.h native_half_rtz), which takes each component by itself.
+    struct Component {
+        u32 id = 0, at = 0;   // a scalar, or a vector and the component of it
+        bool halved = false;  // made a 16-bit float on the way
+    };
+    std::string component(u32 id, u32 at, Component& c) const;  // empty, or what of it is not known
+    bool texel_or_constant(u32 id) const {                      // nothing the shader works out
+        const auto d = def.find(id);
+        return d == def.end() || (ins[d->second].op >= spv::OpImageSampleImplicitLod && ins[d->second].op <= spv::OpImageRead);
+    }
 };
 
 std::string Fragment::read() {
@@ -309,10 +326,44 @@ std::string Fragment::read() {
     return std::string();
 }
 
+std::string Fragment::component(u32 id, u32 at, Component& c) const {
+    c = {id, at, false};
+    for (int step = 0; step < 32; ++step) {
+        const auto d = def.find(c.id);
+        if (d == def.end()) break;  // a constant
+        const Ins& x = ins[d->second];
+        const u32* a = &w[x.at];
+        const bool scalar = kind_of(c.id).second == 1;
+        if (x.op == spv::OpFConvert) {
+            c.halved = c.halved || (t_f16 && kind_of(c.id).first == t_f16);
+            c.id = a[3];
+        } else if (scalar && x.op == spv::OpCompositeExtract && x.n == 5 && kind_of(a[3]).second > 1) {
+            c.id = a[3], c.at = a[4];
+        } else if (scalar) {
+            break;  // what the shader works out
+        } else if (x.op == spv::OpCompositeConstruct) {
+            u32 k = 3, left = c.at;
+            for (; k < x.n && left >= kind_of(a[k]).second; ++k) left -= kind_of(a[k]).second;
+            if (k == x.n) return "its alpha is put together in a way it does not know";
+            c.id = a[k], c.at = left;
+        } else if (x.op == spv::OpCompositeInsert && x.n == 6) {
+            c.id = a[5] == c.at ? a[3] : a[4];
+        } else if (x.op == spv::OpVectorShuffle && x.n > 5 + c.at) {
+            const u32 from = a[5 + c.at], first = kind_of(a[3]).second;
+            if (from >= first + kind_of(a[4]).second) return "its alpha is no value";  // (a component left undefined)
+            c.id = from < first ? a[3] : a[4];
+            c.at = from < first ? from : from - first;
+        } else {
+            break;  // the whole of it, then
+        }
+    }
+    return std::string();
+}
+
 // What goes into a stage: declarations, and values worked out ahead of the store of its output, which then stores another.
 struct Addition {
     Fragment& f;
-    u32 bound;
+    u32 bound, digits = 0;
     std::vector<u32> globals, imports, decorations, interface, body;
 
     explicit Addition(Fragment& fragment) : f(fragment), bound(fragment.w[3]) {}
@@ -374,6 +425,19 @@ struct Addition {
         imports.push_back(f.glsl);
         add(imports, name);
     }
+    // `v` with its lower 13 bits off: what a 16-bit float has digits for, toward zero.
+    u32 cut(u32 v) {
+        const u32 t_u = u32_();
+        if (!digits) digits = constant(t_u, 0xffffe000u);
+        return value(spv::OpBitcast, f.t_f32, {value(spv::OpBitwiseAnd, t_u, {value(spv::OpBitcast, t_u, {v}), digits})});
+    }
+    // `v`, which the shader works out, made a 16-bit float by the device's conversion toward zero (gcn/half.h
+    // native_half_rtz) and back. The conversion alone gives the same half, of a value rounded to 32 bits. But a driver may
+    // make one operation of the conversion and the addition or product before it, and round their exact result once instead
+    // of twice, which can come out a half's last digit nearer zero. RADV does so where both halves of a pair come from such
+    // an operation (AMD's v_fma_mixhi_f16), so it depends on what stands beside the value, and that changes here. The bits
+    // go off first, by an integer operation nothing is joined with; what the conversion is given then has no digit too many.
+    u32 halved(u32 v) { return value(spv::OpFConvert, f.t_f32, {value(spv::OpFConvert, f16(), {cut(v)})}); }
     // The texel of `image` at the pixel's own place, times `scale` where one is given (`aside`: one to the right).
     u32 texel(u32 image, bool aside, const u32 (&scale)[2] = {}) {
         u32 frag = 0;
@@ -447,43 +511,12 @@ bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why
     const std::vector<Ins>& ins = f.ins;
     std::vector<u32> ids;
 
-    // What the alpha is: the stored vector's fourth component, followed to the scalar where a vector is put together, and
-    // through a pair's conversion to halves and back (gcn/half.h native_half_rtz), which takes each component by itself.
+    // What the alpha is: the stored vector's fourth component.
     const u32 stored = w[ins[f.store_at].at + 2];
-    u32 alpha = stored, at = 3;
-    const auto components = [&](u32 id) {
-        const auto type = f.type_of.find(id);
-        const auto v = type == f.type_of.end() ? f.vec.end() : f.vec.find(type->second);
-        return v == f.vec.end() ? 1u : v->second.second;
-    };
-    for (int step = 0; step < 32; ++step) {
-        const auto d = f.def.find(alpha);
-        if (d == f.def.end()) break;  // a constant
-        const Ins& x = ins[d->second];
-        const u32* a = &w[x.at];
-        const bool scalar = components(alpha) == 1;
-        if (x.op == spv::OpFConvert) {
-            alpha = a[3];
-        } else if (scalar && x.op == spv::OpCompositeExtract && x.n == 5 && components(a[3]) > 1) {
-            alpha = a[3], at = a[4];
-        } else if (scalar) {
-            break;  // what the shader works out
-        } else if (x.op == spv::OpCompositeConstruct) {
-            u32 k = 3, left = at;
-            for (; k < x.n && left >= components(a[k]); ++k) left -= components(a[k]);
-            if (k == x.n) return fail("its alpha is put together in a way it does not know");
-            alpha = a[k], at = left;
-        } else if (x.op == spv::OpCompositeInsert && x.n == 6) {
-            alpha = a[5] == at ? a[3] : a[4];
-        } else if (x.op == spv::OpVectorShuffle && x.n > 5 + at) {
-            const u32 from = a[5 + at], first = components(a[3]);
-            if (from >= first + components(a[4])) return fail("its alpha is no value");  // (a component left undefined)
-            alpha = from < first ? a[3] : a[4];
-            at = from < first ? from : from - first;
-        } else {
-            break;  // the whole of it, then
-        }
-    }
+    Fragment::Component alpha;
+    if (const std::string no = f.component(stored, 3, alpha); !no.empty()) return fail(no);
+    const bool device = f.float16 && f.toward_zero16 && f.denorms16;
+    if (f.float16 && (!device || !alpha.halved || f.kind_of(alpha.id).first != f.t_f32)) return fail("its alpha is made a half in a way it does not know");
 
     // Everything a value of `image` reaches, by values, through the function's own variables and by a branch: does it come
     // to the alpha? (A branch on it could write anything: refused.)
@@ -504,7 +537,7 @@ bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why
                 more = from.insert(x.op == spv::OpStore ? f.root[a[1]] : a[2]).second || more;
             }
         }
-        return from.count(alpha) != 0;
+        return from.count(alpha.id) != 0;
     };
     std::vector<std::pair<u32, u32>> images;  // binding, variable: in the bindings' order
     for (const auto& [id, v] : f.var) {
@@ -528,7 +561,10 @@ bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why
     for (u32 c = 0; c < 3; ++c) {
         rgb[c] = more.value(spv::OpExtInst, f.t_f32, {f.glsl, spv::GlslNMax, zero, more.value(spv::OpCompositeExtract, f.t_f32, {texel, c})});
     }
-    const u32 both = more.value(spv::OpCompositeConstruct, f.v4f, {rgb[0], rgb[1], rgb[2], more.value(spv::OpCompositeExtract, f.t_f32, {stored, 3})});
+    // (Its alpha as it is; where the device makes it a half, that is done anew: what it was made a half beside is gone.)
+    const auto part = [&](u32 vector, u32 at) { return more.value(spv::OpCompositeExtract, f.t_f32, {vector, at}); };
+    const u32 kept = !device ? part(stored, 3) : more.halved(f.kind_of(alpha.id).second > 1 ? part(alpha.id, alpha.at) : alpha.id);
+    const u32 both = more.value(spv::OpCompositeConstruct, f.v4f, {rgb[0], rgb[1], rgb[2], kept});
     std::vector<u32> out = more.stage(both);
     set = f.in_set[image];
     binding = f.in_binding[image];
@@ -555,6 +591,12 @@ bool with_alpha(std::vector<u32>& spirv, const AlphaFrom& from, u32 wide_spec, s
     const bool device = f.float16 && f.toward_zero16 && f.denorms16;
     if (device != from.device_halves) return fail("its halves are rounded in another way");
     if (!device && (!wide || !f.t_u32 || f.type_of[wide] != f.t_u32)) return fail("no word of its targets' formats");
+    // Its own alpha goes. Where the shader works that out as well, its blue may be rounded with it in one step (halved,
+    // above), and would not be beside the new one.
+    const u32 stored = f.w[f.ins[f.store_at].at + 2];
+    Fragment::Component own;
+    if (const std::string no = f.component(stored, 3, own); !no.empty()) return fail(no);
+    if (device && !f.texel_or_constant(own.id)) return fail("its alpha is worked out, and its blue may be rounded with it");
     Addition more(f);
     if (!more.frag_coord_known()) return fail("its FragCoord is not a vec4 of floats");
     more.glsl();
@@ -582,25 +624,21 @@ bool with_alpha(std::vector<u32>& spirv, const AlphaFrom& from, u32 wide_spec, s
     for (u32 c = 0; c < 4; ++c) number[c] = more.value(spv::OpCompositeExtract, t_f, {four, c});
     const u32 texel = more.texel(depth, aside, {number[2], number[3]});
     const u32 v = more.value(spv::OpExtInst, t_f, {f.glsl, spv::GlslFma, number[0], more.value(spv::OpCompositeExtract, t_f, {texel, 0}), number[1]});
-    // And how it is put out to a 16-bit float target, as the lift writes it (gcn/lift.cpp): to 16 bits and back; or its lower
-    // 13 bits off, with the word's bit 0 set a finite value brought into the target's range first.
+    // And how it is put out to a 16-bit float target, as the lift writes it (gcn/lift.cpp): made a half by the device; or its
+    // lower 13 bits off, with the word's bit 0 set a finite value brought into the target's range first.
     const auto put_out = [&]() -> u32 {
-        if (device) return more.value(spv::OpFConvert, t_f, {more.value(spv::OpFConvert, more.f16(), {v})});
+        if (device) return more.halved(v);
         const u32 t_u = f.t_u32, t_bool = more.boolean();
-        const u32 mask = more.constant(t_u, 0xffffe000u), least = more.constant(t_f, 0xc77fe000u), most = more.constant(t_f, 0x477fe000u);
+        const u32 least = more.constant(t_f, 0xc77fe000u), most = more.constant(t_f, 0x477fe000u);
         const u32 inf = more.constant(t_f, 0x7f800000u), one = more.constant(t_u, 1), none = more.constant(t_u, 0);
-        const auto cut = [&](u32 value) {
-            return more.value(spv::OpBitcast, t_f, {more.value(spv::OpBitwiseAnd, t_u, {more.value(spv::OpBitcast, t_u, {value}), mask})});
-        };
         const u32 inside = more.value(spv::OpExtInst, t_f, {f.glsl, spv::GlslNMin, more.value(spv::OpExtInst, t_f, {f.glsl, spv::GlslNMax, v, least}), most});
         const u32 finite = more.value(spv::OpFOrdLessThan, t_bool, {more.value(spv::OpExtInst, t_f, {f.glsl, spv::GlslFAbs, v}), inf});
-        const u32 ranged = more.value(spv::OpSelect, t_f, {finite, cut(inside), v}), plain = cut(v);
+        const u32 ranged = more.value(spv::OpSelect, t_f, {finite, more.cut(inside), v}), plain = more.cut(v);
         const u32 on = more.value(spv::OpINotEqual, t_bool, {more.value(spv::OpBitwiseAnd, t_u, {wide, one}), none});
         return more.value(spv::OpSelect, t_f, {on, ranged, plain});
     };
     const u32 alpha = put_out();
 
-    const u32 stored = f.w[f.ins[f.store_at].at + 2];
     u32 rgb[3];
     for (u32 c = 0; c < 3; ++c) rgb[c] = more.value(spv::OpCompositeExtract, t_f, {stored, c});
     std::vector<u32> out = more.stage(more.value(spv::OpCompositeConstruct, f.v4f, {rgb[0], rgb[1], rgb[2], alpha}));

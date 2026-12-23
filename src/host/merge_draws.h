@@ -60,8 +60,9 @@ inline const char* mode_name(int mode) {
 
 // The fragment stage `spirv`, whose one output is a vec4 at location 0, given the colour of a copy: r, g and b become
 // max(0, texel) of an image of its own whose texels do not reach the alpha, fetched at the pixel's place; the alpha stays
-// what it was. `set` and `binding` name that image, which the draw then binds the copy's source to. `aside`: a control,
-// one texel to the right (BBHOST_MERGE_DRAWS_MUTANT).
+// what it was, rounded to a 16-bit float for good before it is put out (merge_draws.cpp, Addition::halved). `set` and
+// `binding` name that image, which the draw then binds the copy's source to. `aside`: a control, one texel to the right
+// (BBHOST_MERGE_DRAWS_MUTANT).
 // False, the module untouched and `why` set, where it cannot be shown to be so: a pixel it may leave out, an output not
 // written once on every path, another one, no such image, an instruction it does not know.
 bool with_copy(std::vector<std::uint32_t>& spirv, std::uint32_t& set, std::uint32_t& binding, std::string* why = nullptr, bool aside = false);
@@ -78,8 +79,8 @@ struct AlphaFrom {
 // texel at the pixel's own place and the offset, one fused multiply-add, made a 16-bit float as the second draw's stage does
 // it: by the device's conversion, or cut by the specialization constant `wide_spec`. Every stage with such an output has the
 // one or the other. Its colour stays what it was. `aside`: a control, the depth one texel to the right.
-// False, the module untouched and `why` set, where it cannot be shown to be so: as with_copy, the set is one it uses, or it
-// makes its halves in the other way.
+// False, the module untouched and `why` set, where it cannot be shown to be so: as with_copy, the set is one it uses, it
+// makes its halves in the other way, or its own alpha is one a driver may have rounded together with its blue.
 bool with_alpha(std::vector<std::uint32_t>& spirv, const AlphaFrom& from, std::uint32_t wide_spec, std::string* why = nullptr, bool aside = false);
 
 }  // namespace merge_draws

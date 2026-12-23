@@ -749,7 +749,11 @@ the blurred picture is mixed with the scene and an alpha written over the mix,
 in two draws again. There the first does both: it is one of dozens of shaders,
 and the second's comes down to a number times the pixel's depth and another, so
 that line is put into the first's, and the second draw's descriptor set is bound
-beside the first's for it. Either way the first draw is recorded as always
+beside the first's for it. The target holds 16-bit floats, and where the device
+makes them itself a driver may round a multiply-add and the conversion behind it
+in one step or in two, depending on what is converted beside it; so the alpha is
+cut to the digits it keeps before it is handed over, and comes out the same in
+one draw as in two. In both pairs the first draw is recorded as always
 except for the draw call itself, which is kept back until the next command: the
 second draw takes its place, anything else puts it in ahead of itself. So a pair
 is drawn as the game asks for it whenever something comes between the two, while

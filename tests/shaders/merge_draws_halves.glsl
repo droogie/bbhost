@@ -1,5 +1,5 @@
-// How the draws of tests/merge_draws_gpu_test.cpp's second pair put their
-// values out to a target of 16-bit floats, as the renderer's shaders do
+// How the draws of tests/merge_draws_gpu_test.cpp put their values out to a
+// target of 16-bit floats, two at a time, as the renderer's shaders do
 // (src/gcn/half.h): with DEVICE_HALVES by the device's own conversion, toward
 // zero, small ones kept; else by arithmetic, with the word that says how the
 // targets hold them (bit 0: this one is of 16-bit floats).
@@ -17,8 +17,8 @@ spirv_instruction(set = "GLSL.std.450", id = 80) float number_max(float a, float
 float cut(float v) { return uintBitsToFloat(floatBitsToUint(v) & 0xffffe000u); }
 float put_one(float v) {
     const float inside = number_min(number_max(v, -65504.0), 65504.0);
-    const float ranged = abs(v) < uintBitsToFloat(0x7f800000u) ? cut(inside) : v;
-    return (targets & 1u) != 0u ? ranged : cut(v);
+    const float ranged = mix(v, cut(inside), abs(v) < uintBitsToFloat(0x7f800000u));  // (selected, not branched on)
+    return mix(cut(v), ranged, (targets & 1u) != 0u);
 }
 vec2 put_out(vec2 v) { return vec2(put_one(v.x), put_one(v.y)); }
 #endif

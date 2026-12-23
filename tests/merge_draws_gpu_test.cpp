@@ -10,8 +10,11 @@
 // the alpha alone over it, beside the mix's shader rewritten to work that alpha
 // out itself, with the second draw's descriptor set beside its own. The same for
 // a depth of the target's size and of the smaller ones the renderer takes
-// (full_write::texel_known), with the halves made by arithmetic and, where the
-// device does it (shaderRoundingModeRTZFloat16), by its own conversion.
+// (full_write::texel_known).
+// Both with the halves made by arithmetic and, where the device does it
+// (shaderRoundingModeRTZFloat16), by its own conversion - where a driver may
+// round a value and the multiply-add it comes from in one step in the one way of
+// drawing and not in the other (merge_draws.cpp, halved).
 // Exit 77 without a device.
 #include "host/full_write.h"
 #include "host/merge_draws.h"
@@ -22,6 +25,7 @@
 #include "shaders/merge_draws_mix_half_frag.spv.h"
 #include "shaders/merge_draws_quad_vert.spv.h"
 #include "shaders/merge_draws_second_frag.spv.h"
+#include "shaders/merge_draws_second_half_frag.spv.h"
 
 #include <vulkan/vulkan.h>
 
@@ -49,11 +53,14 @@ VkQueue g_queue;
 std::uint32_t g_family;
 bool g_halves = false;  // the device makes 16-bit floats toward zero itself, small ones kept
 
-std::uint32_t memory_type(std::uint32_t bits, VkMemoryPropertyFlags want) {
+// The first kind of memory with what is wanted, one that has the rest as well before the others.
+std::uint32_t memory_type(std::uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags rather = 0) {
     VkPhysicalDeviceMemoryProperties mp{};
     vkGetPhysicalDeviceMemoryProperties(g_physical, &mp);
-    for (std::uint32_t k = 0; k < mp.memoryTypeCount; ++k) {
-        if ((bits >> k & 1) && (mp.memoryTypes[k].propertyFlags & want) == want) return k;
+    for (const VkMemoryPropertyFlags flags : {want | rather, want}) {
+        for (std::uint32_t k = 0; k < mp.memoryTypeCount; ++k) {
+            if ((bits >> k & 1) && (mp.memoryTypes[k].propertyFlags & flags) == flags) return k;
+        }
     }
     std::fprintf(stderr, "FAIL: no memory type\n");
     std::exit(1);
@@ -74,7 +81,9 @@ Buffer make_buffer(VkDeviceSize bytes, VkBufferUsageFlags usage) {
     vkGetBufferMemoryRequirements(g_device, b.buffer, &req);
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = req.size;
-    ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    // (What the CPU reads back in cached memory: from a Steam Deck's write-combined kind the pictures took over a minute.)
+    ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                     usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
     VK(vkAllocateMemory(g_device, &ai, nullptr, &b.memory));
     VK(vkBindBufferMemory(g_device, b.buffer, b.memory, 0));
     VK(vkMapMemory(g_device, b.memory, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&b.map)));
@@ -428,10 +437,13 @@ struct Case {
     bool flag;   // the second shader works out its own colour too
 };
 
-// The scene's copy, and the alpha over it. The cases that failed.
-int copy_pairs() {
+const char* made_by(bool halves) { return halves ? "the device" : "arithmetic"; }
+
+// The scene's copy, and the alpha over it, its halves made by the device or by arithmetic. The cases that failed.
+int copy_pairs(bool halves) {
     // The second shader rewritten, and the control.
-    const Words second(std::begin(k_merge_draws_second_frag_spv), std::end(k_merge_draws_second_frag_spv));
+    const Words second = halves ? Words(std::begin(k_merge_draws_second_half_frag_spv), std::end(k_merge_draws_second_half_frag_spv))
+                                : Words(std::begin(k_merge_draws_second_frag_spv), std::end(k_merge_draws_second_frag_spv));
     Words both = second, aside = second;
     std::uint32_t set = 0, scene_binding = 0, other = 0;
     std::string why;
@@ -538,8 +550,8 @@ int copy_pairs() {
         for (Image* i : {&scene, &unrelated, &depth, &table, &picture[0], &picture[1], &picture[2]}) free_image(*i);
         for (Buffer* b : {&in, &out, &constants}) free_buffer(*b);
     }
-    std::printf("merge_draws_gpu_test: the copy and the alpha over it: %zu cases, %d failed; %llu texels, drawn in two draws and in one\n", cases.size(), failed,
-                static_cast<unsigned long long>(texels));
+    std::printf("merge_draws_gpu_test: the copy and the alpha over it, halves made by %s: %zu cases, %d failed; %llu texels, drawn in two draws and in one\n", made_by(halves), cases.size(),
+                failed, static_cast<unsigned long long>(texels));
     return failed;
 }
 
@@ -678,7 +690,7 @@ int mix_pairs(bool halves) {
         }
     }
     std::printf("merge_draws_gpu_test: the mix and the alpha over it, halves made by %s: %d cases (%d sizes of the depth not taken), %d failed; %llu texels\n",
-                halves ? "the device" : "arithmetic", cases, refused, failed, static_cast<unsigned long long>(texels));
+                made_by(halves), cases, refused, failed, static_cast<unsigned long long>(texels));
     return failed;
 }
 }  // namespace
@@ -688,8 +700,8 @@ int main() {
         std::puts("SKIP: no Vulkan 1.3 device with a graphics queue");
         return 77;
     }
-    int failed = copy_pairs() + mix_pairs(false);
-    if (g_halves) failed += mix_pairs(true);
+    int failed = copy_pairs(false) + mix_pairs(false);
+    if (g_halves) failed += copy_pairs(true) + mix_pairs(true);
     else std::puts("merge_draws_gpu_test: this device does not make halves toward zero itself");
     return failed ? 1 : 0;
 }
