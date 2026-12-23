@@ -2513,7 +2513,7 @@ const DevBuffer& post_tiles_buffer();                     // the two passes' dra
 // The tiles of the image behind `shadow` (its size `width` x `height`, the blur's reach `reach` texels) sorted into that
 // buffer, outside a pass; false: not recorded.
 bool post_tiles_sort_locked(VkImageView shadow, std::uint32_t width, std::uint32_t height, int reach);
-// BBHOST_POST_TILES=compare: the image pass `pass` (0 or 1; 2 a pass of the glow, below) is drawn whole into, of `like`'s
+// BBHOST_POST_TILES=compare: the image pass `pass` (0 or 1; 2 a pass of the glow and 3 a pair of draws, below) is drawn whole into, of `like`'s
 // size and format (null: none could be made); `tiles`, the image the passes drew by tiles, compared with it, the differing
 // texels counted on the GPU; and the texels the first pass leaves out filled with a value no blur gives, so that nothing
 // can read them unnoticed.
@@ -2543,9 +2543,10 @@ std::string glow_regions_compared_locked();     // copy_compare.cpp: how many co
 std::string glow_regions_share_locked(bool all);  // how much of the screen was drawn, since the last time (all: in the run)
 std::string glow_regions_last_locked();         // the same for the last frame alone, behind a dump's draw list
 // BBHOST_MERGE_DRAWS=compare (host/merge_draws.h: two draws of the depth of field made one; the draws' part is in
-// render.cpp): `merged`, what the one draw left, compared with what the game's own two leave, as the others are.
-void merge_draws_compare_locked(RtImage& merged, RtImage& apart);
-std::string merge_draws_compared_locked();
+// render.cpp): `merged`, what the one draw left, compared with what the game's own two leave, as the others are - of the
+// scene's copy and its alpha, or (`mix`) of the mix with the scene and its alpha.
+void merge_draws_compare_locked(RtImage& merged, RtImage& apart, bool mix);
+std::string merge_draws_compared_locked(bool mix);
 bool copy_compare_comparable(VkFormat f);  // a format whose texels a fetch converts the same way for two images
 // Stage 7 (mw_copies.cpp): the middleware's known vertex and index bytes copied once each into a buffer of their own,
 // found again by their contents (their length and two hashes), wherever they lie now - made by the command processor

@@ -23,6 +23,14 @@
 // An image the second shader reads for its colour alone is free: the scene is bound in its place, so its descriptors keep
 // their shape. (The game's shader has one, read under a flag of its constants, and its colour goes nowhere either way.)
 //
+// Later in the frame the blurred picture is laid over the scene in two draws again: the first mixes the two in all four
+// channels, the second writes the alpha alone, how far out of focus each pixel is, for what comes after. Here the work is in
+// the first one's shader, which is one of dozens, and the second's comes down to one line: a scale times the pixel's depth
+// and an offset. So the first does both. It is drawn at the second's place, with the second's line in its pixel shader in
+// the place of its own alpha (with_alpha below). The depth and the two numbers come from the second draw's own descriptor
+// set, bound beside the first's. The reasons are the ones above with the two draws changed about: the second reads each
+// pixel's own texel of the depth, and what it computes is worked out and put out here by the same operations.
+//
 // The rewrite is checked by tests/merge_draws_test.cpp, and the two ways of drawing against each other on a device by
 // tests/merge_draws_gpu_test.cpp.
 
@@ -34,13 +42,20 @@
 namespace merge_draws {
 
 // BBHOST_MERGE_DRAWS: 0 both draws as the game asks for them; 1 made one; compare made one, and both drawn as well, into
-// another image, with the two compared on the GPU (the exit report: none differs).
-enum Mode : int { kApart = 0, kMerged = 1, kCompare = 2 };
+// another image, with the two compared on the GPU (the exit report: none differs); copy and mix the scene's copy or the mix
+// made one with the draw behind it, the other pair not (what each is worth).
+enum Mode : int { kApart = 0, kMerged = 1, kCompare = 2, kCopyAlone = 3, kMixAlone = 4 };
 constexpr int kDefault = kApart;
 inline int mode_of(const char* value) {
     if (!value || !*value) return kDefault;
     if (std::strcmp(value, "compare") == 0 || std::strcmp(value, "2") == 0) return kCompare;
+    if (std::strcmp(value, "copy") == 0) return kCopyAlone;
+    if (std::strcmp(value, "mix") == 0) return kMixAlone;
     return value[0] == '0' ? kApart : kMerged;
+}
+inline const char* mode_name(int mode) {
+    static constexpr const char* kNames[] = {"0", "1", "compare", "copy", "mix"};
+    return mode >= 0 && mode < 5 ? kNames[mode] : "?";
 }
 
 // The fragment stage `spirv`, whose one output is a vec4 at location 0, given the colour of a copy: r, g and b become
@@ -50,5 +65,21 @@ inline int mode_of(const char* value) {
 // False, the module untouched and `why` set, where it cannot be shown to be so: a pixel it may leave out, an output not
 // written once on every path, another one, no such image, an instruction it does not know.
 bool with_copy(std::vector<std::uint32_t>& spirv, std::uint32_t& set, std::uint32_t& binding, std::string* why = nullptr, bool aside = false);
+
+// Where the second draw's descriptor set has what its alpha comes from: the depth, a sampled image, and a uniform block with
+// four floats at byte `offset`: the scale, the offset, and the depth's width and height over the target's (1 and 1, or the 3D
+// is drawn smaller). `device_halves`: that draw's stage puts a pair of 16-bit floats out by the device's own conversion
+// (gcn/half.h native_half_rtz), not by the lift's arithmetic.
+struct AlphaFrom {
+    std::uint32_t set = 0, image = 0, block = 0, offset = 0;
+    bool device_halves = false;
+};
+// The fragment stage `spirv`, whose one output is a vec4 at location 0, given another alpha: the scale times the depth's
+// texel at the pixel's own place and the offset, one fused multiply-add, made a 16-bit float as the second draw's stage does
+// it: by the device's conversion, or cut by the specialization constant `wide_spec`. Every stage with such an output has the
+// one or the other. Its colour stays what it was. `aside`: a control, the depth one texel to the right.
+// False, the module untouched and `why` set, where it cannot be shown to be so: as with_copy, the set is one it uses, or it
+// makes its halves in the other way.
+bool with_alpha(std::vector<std::uint32_t>& spirv, const AlphaFrom& from, std::uint32_t wide_spec, std::string* why = nullptr, bool aside = false);
 
 }  // namespace merge_draws

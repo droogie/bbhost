@@ -744,12 +744,19 @@ them, in the alpha. The game makes it in two draws over the whole screen: one
 copies the scene, the next writes the alpha over it and leaves the colours. With
 `BBHOST_MERGE_DRAWS=1` the second draw writes both: its own pixel shader with
 the scene's colour, read as the first draw reads it, put beside the alpha it
-works out (`host/merge_draws.h` has what a shader has to be for that). The
-first draw is recorded as always except for the draw call itself, which is kept
-back until the next command: the second draw takes its place, anything else puts
-it in ahead of itself. So the pair is drawn as the game asks for it whenever
-something comes between the two, while a plugin hooks draws, and wherever a draw
-is not what the rule was proved for; the exit report counts those by reason.
+works out (`host/merge_draws.h` has what a shader has to be for that). Later
+the blurred picture is mixed with the scene and an alpha written over the mix,
+in two draws again. There the first does both: it is one of dozens of shaders,
+and the second's comes down to a number times the pixel's depth and another, so
+that line is put into the first's, and the second draw's descriptor set is bound
+beside the first's for it. Either way the first draw is recorded as always
+except for the draw call itself, which is kept back until the next command: the
+second draw takes its place, anything else puts it in ahead of itself. So a pair
+is drawn as the game asks for it whenever something comes between the two, while
+a plugin hooks draws, and wherever a draw is not what the rule was proved for;
+the exit report counts those by reason. `BBHOST_MERGE_DRAWS=copy` or `=mix`
+makes one of the two pairs alone, to measure what each is worth, and `=compare`
+draws them both ways and compares the pictures.
 A colour target a draw writes no channel of - its write mask, the game's cut to
 what the pixel shader exports, is empty - gets no blend state either. The game
 leaves blending on for targets a shader does not export: the G-buffer's puddle

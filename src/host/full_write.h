@@ -29,6 +29,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 
 namespace full_write {
 
@@ -203,6 +204,23 @@ inline bool texel_exact(const Input& in, const float (*uv)[2]) {
         if (std::fabs(uv[v][0] - xw / in.width) > 1e-6 || std::fabs(uv[v][1] - yw / in.height) > 1e-6) return false;
     }
     return true;
+}
+
+// The same under a nearest filter for an image of another size, `w` x `h`: whether every pixel's centre falls well inside one
+// of its texels, floor((x + 0.5) * w / W) across and the like down, a thirty-second of a texel and more from its edges - so
+// that neither the interpolation's rounding nor the filter's own (a coordinate to 1/256 of a texel) finds another. True of
+// three quarters of the size or of half of it; not of two thirds, where every third pixel falls on an edge.
+inline bool texel_known(const Input& in, const float (*uv)[2], std::uint32_t w, std::uint32_t h) {
+    if (!w || !h || !texel_exact(in, uv)) return false;
+    const auto inside = [](std::uint32_t size, std::uint32_t texels) {
+        const std::uint32_t period = size / std::gcd(size, texels);  // (from there on the same again)
+        for (std::uint32_t x = 0; x < period; ++x) {
+            const double at = (x + 0.5) * texels / size, part = at - std::floor(at);
+            if (part < 1.0 / 32 || part > 31.0 / 32) return false;
+        }
+        return true;
+    };
+    return inside(in.width, w) && inside(in.height, h);
 }
 
 // The state's part: whether anything but the geometry can keep a pixel of the target from being written, or make

@@ -1,4 +1,5 @@
-// Two draws over the whole screen made one: the second's pixel shader given the first's colour (host/merge_draws.h).
+// Two draws over the whole screen made one: the second's pixel shader given the first's colour, or the first's given the
+// second's alpha (host/merge_draws.h).
 #include "host/merge_draws.h"
 
 #include "gcn/spirv.h"
@@ -29,6 +30,7 @@ enum : u32 {
     kOpModuleProcessed = 330,
     kOpExecutionModeId = 331,
     kExDepthReplacing = 12,
+    kFormatUnknown = 0,
     kVersion14 = 0x00010400u,
 };
 
@@ -125,16 +127,48 @@ bool reads(const u32* a, u32 op, u32 n, std::vector<u32>& ids) {
     return plain;
 }
 
-}  // namespace
-
-bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why, bool aside) {
-    const auto fail = [&](const std::string& w) {
-        if (why) *why = w;
-        return false;
-    };
-    const std::vector<u32>& w = spirv;
-    if (w.size() < 5 || w[0] != 0x07230203u) return fail("not a SPIR-V module");
+// A fragment stage as the rewrites below need it: what it declares, and that it writes its one output, a vec4 at location 0,
+// once on every path.
+struct Fragment {
+    const std::vector<u32>& w;
     std::vector<Ins> ins;
+    u32 glsl = 0, t_f32 = 0, t_f16 = 0, t_i32 = 0, t_u32 = 0, t_bool = 0;
+    bool float16 = false, toward_zero16 = false, denorms16 = false;  // 16-bit floats, converted to toward zero, small ones kept
+    std::size_t entry_ins = 0, first_fn = 0, last_annot = 0, first_global = 0, last_import = 0, memory_model = 0;  // (ins.size(): none)
+    std::map<u32, std::pair<u32, u32>> vec, ptr;            // vector: component, count; pointer: storage class, pointee
+    std::map<u32, u32> builtin, location, in_set, in_binding, spec_id;
+    std::set<u32> plain_image;                              // OpTypeImage: 2D, float, one layer, one sample, sampled
+    std::map<u32, std::pair<u32, u32>> var;                 // variable: storage class, pointee
+    std::map<u32, u32> type_of;                             // a constant's or a value's type
+    std::vector<u32> outputs, inputs, interface;
+    std::map<u32, std::size_t> def;                         // a value of the body's: its instruction
+    std::map<u32, u32> root;                                // a pointer's variable
+    u32 v4f = 0;
+    std::size_t store_at = 0;                               // the store of its output
+
+    explicit Fragment(const std::vector<u32>& words) : w(words) {}
+    std::string read();  // empty, or what of it is not so
+    bool is_v4f(u32 type) const {
+        const auto v = vec.find(type);
+        return v != vec.end() && v->second.first == t_f32 && v->second.second == 4;
+    }
+    u32 vector_of(u32 component, u32 count) const {  // 0: it declares none
+        for (const auto& [id, v] : vec) {
+            if (v.first == component && v.second == count) return id;
+        }
+        return 0;
+    }
+    u32 pointer_to(u32 storage, u32 type) const {
+        for (const auto& [id, p] : ptr) {
+            if (p.first == storage && p.second == type) return id;
+        }
+        return 0;
+    }
+};
+
+std::string Fragment::read() {
+    const auto fail = [](const std::string& why) { return why; };
+    if (w.size() < 5 || w[0] != 0x07230203u) return fail("not a SPIR-V module");
     for (std::size_t i = 5; i < w.size();) {
         const u32 n = w[i] >> 16;
         if (!n || i + n > w.size()) return fail("a malformed instruction");
@@ -142,19 +176,8 @@ bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why
         i += n;
     }
     // What the module declares.
-    struct Image {
-        u32 type;       // its OpTypeImage
-        u32 set = ~0u, binding = ~0u;
-    };
-    u32 glsl = 0, t_f32 = 0, t_i32 = 0, entries = 0, model = ~0u, entry = 0, functions = 0;
-    std::size_t entry_ins = 0, first_fn = ins.size(), last_annot = ins.size(), first_global = ins.size(), last_import = ins.size(), memory_model = ins.size();
-    std::map<u32, std::pair<u32, u32>> vec, ptr;            // vector: component, count; pointer: storage class, pointee
-    std::map<u32, u32> builtin, location, in_set, in_binding;
-    std::set<u32> plain_image;                              // OpTypeImage: 2D, float, one layer, one sample, sampled
-    std::map<u32, std::pair<u32, u32>> var;                 // variable: storage class, pointee
-    std::map<u32, u32> type_of;                             // a constant's or a value's type
-    std::vector<u32> outputs, inputs;
-    std::vector<u32> interface;
+    u32 entries = 0, model = ~0u, entry = 0, functions = 0;
+    first_fn = last_annot = first_global = last_import = memory_model = ins.size();
     for (std::size_t k = 0; k < ins.size(); ++k) {
         const Ins& x = ins[k];
         const u32* a = &w[x.at];
@@ -164,6 +187,7 @@ bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why
         if (annotation(x.op)) last_annot = k;
         if (!preamble(x.op) && x.op != kOpLine && x.op != kOpNoLine && first_global == ins.size()) first_global = k;
         switch (x.op) {
+        case spv::OpCapability: float16 = float16 || (x.n > 1 && a[1] == spv::CapFloat16); break;
         case spv::OpEntryPoint: {
             if (x.n < 4) return fail("a malformed entry point");
             ++entries;
@@ -176,6 +200,8 @@ bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why
         }
         case spv::OpExecutionMode:
             if (x.n >= 3 && a[2] == kExDepthReplacing) return fail("it writes a depth");
+            toward_zero16 = toward_zero16 || (x.n >= 4 && a[2] == spv::ExRoundingModeRTZ && a[3] == 16);
+            denorms16 = denorms16 || (x.n >= 4 && a[2] == spv::ExDenormPreserve && a[3] == 16);
             break;
         case spv::OpExtInstImport:
             last_import = k;
@@ -188,12 +214,15 @@ bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why
             if (a[2] == spv::DecLocation) location[a[1]] = a[3];
             if (a[2] == spv::DecDescriptorSet) in_set[a[1]] = a[3];
             if (a[2] == spv::DecBinding) in_binding[a[1]] = a[3];
+            if (a[2] == spv::DecSpecId) spec_id[a[1]] = a[3];
             break;
+        case spv::OpTypeBool: t_bool = a[1]; break;
         case spv::OpTypeFloat:
             if (x.n >= 3 && a[2] == 32) t_f32 = a[1];
+            if (x.n >= 3 && a[2] == 16) t_f16 = a[1];
             break;
         case spv::OpTypeInt:
-            if (x.n >= 4 && a[2] == 32 && a[3] == 1) t_i32 = a[1];
+            if (x.n >= 4 && a[2] == 32) (a[3] ? t_i32 : t_u32) = a[1];
             break;
         case spv::OpTypeVector:
             if (x.n >= 4) vec[a[1]] = {a[2], a[3]};
@@ -223,20 +252,15 @@ bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why
     if (model != spv::EmFragment) return fail("not a fragment stage");
     if (functions != 1 || w[ins[first_fn].at + 2] != entry) return fail("not one function");
     if (memory_model == ins.size() || first_global == ins.size() || !t_f32) return fail("no 32-bit float type");
-    const auto is_v4f = [&](u32 type) {
-        const auto v = vec.find(type);
-        return v != vec.end() && v->second.first == t_f32 && v->second.second == 4;
-    };
     if (outputs.size() != 1) return fail("not one output");
     const u32 out_var = outputs[0];
     if (builtin.count(out_var) || !location.count(out_var) || location[out_var] != 0 || !is_v4f(var[out_var].second)) return fail("its output is not a vec4 at location 0");
-    const u32 v4f = var[out_var].second;
+    v4f = var[out_var].second;
 
     // The body: each value's definition, the one store of the output, in the block of the one return.
-    std::map<u32, std::size_t> def;
-    std::map<u32, u32> root;  // a pointer's variable
     for (const auto& [id, v] : var) root[id] = id;
-    std::size_t store_at = ins.size(), store_block = 0, return_at = ins.size(), return_block = 0, block = 0;
+    store_at = ins.size();
+    std::size_t store_block = 0, return_at = ins.size(), return_block = 0, block = 0;
     std::vector<u32> ids;
     for (std::size_t k = first_fn + 1; k < ins.size(); ++k) {
         const Ins& x = ins[k];
@@ -282,32 +306,175 @@ bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why
         }
     }
     if (store_at == ins.size() || return_at == ins.size() || store_block != return_block || store_at > return_at) return fail("its output is not written on every path");
+    return std::string();
+}
 
-    // What the alpha is: the stored vector's fourth component, followed to the scalar where the vector is put together.
-    const u32 stored = w[ins[store_at].at + 2];
-    u32 alpha = stored, at = 3;
-    bool scalar = false;
-    const auto components = [&](u32 id) {
-        const auto type = type_of.find(id);
-        const auto v = type == type_of.end() ? vec.end() : vec.find(type->second);
-        return v == vec.end() ? 1u : v->second.second;
+// What goes into a stage: declarations, and values worked out ahead of the store of its output, which then stores another.
+struct Addition {
+    Fragment& f;
+    u32 bound;
+    std::vector<u32> globals, imports, decorations, interface, body;
+
+    explicit Addition(Fragment& fragment) : f(fragment), bound(fragment.w[3]) {}
+    u32 global(u32 op, std::initializer_list<u32> operands) {  // a type: its id is the first operand
+        const u32 id = bound++;
+        std::vector<u32> i = mk(op, operands);
+        i.insert(i.begin() + 1, id);
+        i[0] += 1u << 16;
+        add(globals, i);
+        return id;
+    }
+    u32 constant(u32 type, u32 word) {
+        const u32 id = bound++;
+        add(globals, mk(spv::OpConstant, {type, id, word}));
+        return id;
+    }
+    u32 value(u32 op, u32 type, std::initializer_list<u32> operands) {
+        const u32 id = bound++;
+        body.push_back(static_cast<u32>(operands.size() + 3) << 16 | op);
+        body.push_back(type);
+        body.push_back(id);
+        body.insert(body.end(), operands.begin(), operands.end());
+        return id;
+    }
+    u32 variable(u32 storage, u32 pointer) {
+        const u32 id = bound++;
+        add(globals, mk(spv::OpVariable, {pointer, id, storage}));
+        return id;
+    }
+    u32 i32() { return f.t_i32 ? f.t_i32 : f.t_i32 = global(spv::OpTypeInt, {32, 1}); }
+    u32 u32_() { return f.t_u32 ? f.t_u32 : f.t_u32 = global(spv::OpTypeInt, {32, 0}); }
+    u32 boolean() { return f.t_bool ? f.t_bool : f.t_bool = global(spv::OpTypeBool, {}); }
+    u32 f16() { return f.t_f16 ? f.t_f16 : f.t_f16 = global(spv::OpTypeFloat, {16}); }
+    u32 vector(u32 component, u32 count) {
+        if (const u32 id = f.vector_of(component, count)) return id;
+        const u32 id = global(spv::OpTypeVector, {component, count});
+        f.vec[id] = {component, count};
+        return id;
+    }
+    u32 pointer(u32 storage, u32 type) {
+        if (const u32 id = f.pointer_to(storage, type)) return id;
+        const u32 id = global(spv::OpTypePointer, {storage, type});
+        f.ptr[id] = {storage, type};
+        return id;
+    }
+    // From SPIR-V 1.4 on the entry point names every variable it uses, not its inputs and outputs alone.
+    void uses(u32 variable, bool always = false) {
+        if (!always && f.w[1] < kVersion14) return;
+        const auto named = [&](const std::vector<u32>& in) { return std::find(in.begin(), in.end(), variable) != in.end(); };
+        if (!named(f.interface) && !named(interface)) interface.push_back(variable);
+    }
+    void glsl() {
+        if (f.glsl) return;
+        f.glsl = bound++;
+        const char* const s = "GLSL.std.450";
+        std::vector<u32> name(std::strlen(s) / 4 + 1, 0);
+        for (std::size_t k = 0; s[k]; ++k) name[k / 4] |= static_cast<u32>(static_cast<unsigned char>(s[k])) << (8 * (k % 4));
+        imports.push_back(static_cast<u32>(2 + name.size()) << 16 | spv::OpExtInstImport);
+        imports.push_back(f.glsl);
+        add(imports, name);
+    }
+    // The texel of `image` at the pixel's own place, times `scale` where one is given (`aside`: one to the right).
+    u32 texel(u32 image, bool aside, const u32 (&scale)[2] = {}) {
+        u32 frag = 0;
+        for (const u32 id : f.inputs) {
+            const auto b = f.builtin.find(id);
+            if (b != f.builtin.end() && b->second == spv::BiFragCoord) frag = id;
+        }
+        if (!frag) {
+            frag = variable(spv::ScInput, pointer(spv::ScInput, f.v4f));
+            add(decorations, mk(spv::OpDecorate, {frag, spv::DecBuiltIn, spv::BiFragCoord}));
+            uses(frag, true);
+        }
+        const u32 t_i32 = i32(), v2i = vector(t_i32, 2), zero = constant(t_i32, 0), one = aside ? constant(t_i32, 1) : 0;
+        const u32 place = value(spv::OpLoad, f.v4f, {frag});
+        const auto along = [&](u32 axis) {
+            const u32 at = value(spv::OpCompositeExtract, f.t_f32, {place, axis});
+            return value(spv::OpConvertFToS, t_i32, {scale[axis] ? value(spv::OpFMul, f.t_f32, {at, scale[axis]}) : at});
+        };
+        u32 x = along(0);
+        const u32 y = along(1);
+        if (aside) x = value(spv::OpIAdd, t_i32, {x, one});
+        const u32 xy = value(spv::OpCompositeConstruct, v2i, {x, y});
+        uses(image);
+        return value(spv::OpImageFetch, f.v4f, {value(spv::OpLoad, f.var[image].second, {image}), xy, spv::IoLod, zero});
+    }
+    bool frag_coord_known() const {  // a FragCoord of its own is a vec4 of floats
+        for (const u32 id : f.inputs) {
+            const auto b = f.builtin.find(id);
+            if (b != f.builtin.end() && b->second == spv::BiFragCoord && !f.is_v4f(f.var[id].second)) return false;
+        }
+        return true;
+    }
+    // The stage with all of it, its output's store given `put`.
+    std::vector<u32> stage(u32 put) const {
+        const std::vector<u32>& w = f.w;
+        const std::vector<Ins>& ins = f.ins;
+        std::vector<u32> out(w.begin(), w.begin() + 5);
+        out.reserve(w.size() + globals.size() + imports.size() + decorations.size() + body.size() + interface.size());
+        for (std::size_t k = 0; k < ins.size(); ++k) {
+            const Ins& i = ins[k];
+            const auto begin = w.begin() + static_cast<std::ptrdiff_t>(i.at), end = begin + i.n;
+            if (f.last_import == ins.size() && k == f.memory_model) add(out, imports);
+            if (f.last_annot == ins.size() && k == f.first_global) add(out, decorations);
+            if (k == f.first_fn) add(out, globals);
+            if (k == f.store_at) add(out, body);
+            const std::size_t first = out.size();
+            out.insert(out.end(), begin, end);
+            if (k == f.store_at) out[first + 2] = put;
+            if (k == f.entry_ins && !interface.empty()) {
+                add(out, interface);
+                out[first] = static_cast<u32>(i.n + interface.size()) << 16 | i.op;
+            }
+            if (f.last_import != ins.size() && k == f.last_import) add(out, imports);
+            if (f.last_annot != ins.size() && k == f.last_annot) add(out, decorations);
+        }
+        out[3] = bound;
+        return out;
+    }
+};
+
+}  // namespace
+
+bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why, bool aside) {
+    const auto fail = [&](const std::string& w) {
+        if (why) *why = w;
+        return false;
     };
-    for (int step = 0; step < 32 && !scalar; ++step) {
-        const auto d = def.find(alpha);
-        if (d == def.end()) break;  // a constant
+    Fragment f(spirv);
+    if (const std::string no = f.read(); !no.empty()) return fail(no);
+    const std::vector<u32>& w = spirv;
+    const std::vector<Ins>& ins = f.ins;
+    std::vector<u32> ids;
+
+    // What the alpha is: the stored vector's fourth component, followed to the scalar where a vector is put together, and
+    // through a pair's conversion to halves and back (gcn/half.h native_half_rtz), which takes each component by itself.
+    const u32 stored = w[ins[f.store_at].at + 2];
+    u32 alpha = stored, at = 3;
+    const auto components = [&](u32 id) {
+        const auto type = f.type_of.find(id);
+        const auto v = type == f.type_of.end() ? f.vec.end() : f.vec.find(type->second);
+        return v == f.vec.end() ? 1u : v->second.second;
+    };
+    for (int step = 0; step < 32; ++step) {
+        const auto d = f.def.find(alpha);
+        if (d == f.def.end()) break;  // a constant
         const Ins& x = ins[d->second];
         const u32* a = &w[x.at];
-        if (x.op == spv::OpCompositeConstruct) {
+        const bool scalar = components(alpha) == 1;
+        if (x.op == spv::OpFConvert) {
+            alpha = a[3];
+        } else if (scalar && x.op == spv::OpCompositeExtract && x.n == 5 && components(a[3]) > 1) {
+            alpha = a[3], at = a[4];
+        } else if (scalar) {
+            break;  // what the shader works out
+        } else if (x.op == spv::OpCompositeConstruct) {
             u32 k = 3, left = at;
             for (; k < x.n && left >= components(a[k]); ++k) left -= components(a[k]);
             if (k == x.n) return fail("its alpha is put together in a way it does not know");
-            alpha = a[k], at = left, scalar = components(a[k]) == 1;
+            alpha = a[k], at = left;
         } else if (x.op == spv::OpCompositeInsert && x.n == 6) {
-            if (a[5] == at) {
-                alpha = a[3], scalar = true;
-            } else {
-                alpha = a[4];
-            }
+            alpha = a[5] == at ? a[3] : a[4];
         } else if (x.op == spv::OpVectorShuffle && x.n > 5 + at) {
             const u32 from = a[5 + at], first = components(a[3]);
             if (from >= first + components(a[4])) return fail("its alpha is no value");  // (a component left undefined)
@@ -324,24 +491,24 @@ bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why
         std::set<u32> from{image};  // ids and variables that hold something of it
         for (bool more = true; more;) {
             more = false;
-            for (std::size_t k = first_fn + 1; k < ins.size(); ++k) {
+            for (std::size_t k = f.first_fn + 1; k < ins.size(); ++k) {
                 const Ins& x = ins[k];
                 const u32* a = &w[x.at];
                 if (x.op == spv::OpBranchConditional || x.op == spv::OpSwitch) {
                     if (from.count(a[1])) return true;
                     continue;
                 }
-                if (k == store_at || !reads(a, x.op, x.n, ids) || ids.empty()) continue;
+                if (k == f.store_at || !reads(a, x.op, x.n, ids) || ids.empty()) continue;
                 if (std::none_of(ids.begin(), ids.end(), [&](u32 id) { return from.count(id) != 0; })) continue;
                 // (A store taints its variable, whatever the pointer; a pointer into it is a value read from it.)
-                more = from.insert(x.op == spv::OpStore ? root[a[1]] : a[2]).second || more;
+                more = from.insert(x.op == spv::OpStore ? f.root[a[1]] : a[2]).second || more;
             }
         }
         return from.count(alpha) != 0;
     };
     std::vector<std::pair<u32, u32>> images;  // binding, variable: in the bindings' order
-    for (const auto& [id, v] : var) {
-        if (v.first == spv::ScUniformConstant && plain_image.count(v.second) && in_set.count(id) && in_binding.count(id)) images.push_back({in_binding[id], id});
+    for (const auto& [id, v] : f.var) {
+        if (v.first == spv::ScUniformConstant && f.plain_image.count(v.second) && f.in_set.count(id) && f.in_binding.count(id)) images.push_back({f.in_binding[id], id});
     }
     std::sort(images.begin(), images.end());
     u32 image = 0;
@@ -353,101 +520,90 @@ bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why
     if (!image) return fail(images.empty() ? "no image of its own" : "every image reaches its alpha");
 
     // The rewrite.
-    u32 bound = w[3];
-    std::vector<u32> globals, imports, decorations, more_interface;
-    u32 frag = 0;
-    for (const u32 id : inputs) {
-        const auto b = builtin.find(id);
-        if (b == builtin.end() || b->second != spv::BiFragCoord) continue;
-        if (!is_v4f(var[id].second)) return fail("its FragCoord is not a vec4 of floats");
-        frag = id;
-    }
-    if (!frag) {
-        u32 p_in = 0;
-        for (const auto& [id, p] : ptr) {
-            if (p.first == spv::ScInput && p.second == v4f) p_in = id;
-        }
-        if (!p_in) {
-            p_in = bound++;
-            add(globals, mk(spv::OpTypePointer, {p_in, spv::ScInput, v4f}));
-        }
-        frag = bound++;
-        add(globals, mk(spv::OpVariable, {p_in, frag, spv::ScInput}));
-        add(decorations, mk(spv::OpDecorate, {frag, spv::DecBuiltIn, spv::BiFragCoord}));
-        more_interface.push_back(frag);
-    }
-    // (From SPIR-V 1.4 on the entry point names every variable it uses, not its inputs and outputs alone.)
-    if (w[1] >= kVersion14 && std::find(interface.begin(), interface.end(), image) == interface.end()) more_interface.push_back(image);
-    if (!t_i32) {
-        t_i32 = bound++;
-        add(globals, mk(spv::OpTypeInt, {t_i32, 32, 1}));
-    }
-    u32 v2i = 0;
-    for (const auto& [id, v] : vec) {
-        if (v.first == t_i32 && v.second == 2) v2i = id;
-    }
-    if (!v2i) {
-        v2i = bound++;
-        add(globals, mk(spv::OpTypeVector, {v2i, t_i32, 2}));
-    }
-    const u32 zero_i = bound++, zero_f = bound++;
-    add(globals, mk(spv::OpConstant, {t_i32, zero_i, 0}));
-    add(globals, mk(spv::OpConstant, {t_f32, zero_f, 0}));
-    u32 one_i = 0;
-    if (aside) {
-        one_i = bound++;
-        add(globals, mk(spv::OpConstant, {t_i32, one_i, 1}));
-    }
-    if (!glsl) {
-        glsl = bound++;
-        const char* const s = "GLSL.std.450";
-        std::vector<u32> name(std::strlen(s) / 4 + 1, 0);
-        for (std::size_t k = 0; s[k]; ++k) name[k / 4] |= static_cast<u32>(static_cast<unsigned char>(s[k])) << (8 * (k % 4));
-        imports.push_back(static_cast<u32>(2 + name.size()) << 16 | spv::OpExtInstImport);
-        imports.push_back(glsl);
-        add(imports, name);
-    }
-    std::vector<u32> body;
-    const auto value = [&](u32 op, u32 type, std::initializer_list<u32> operands) {
-        const u32 id = bound++;
-        body.push_back(static_cast<u32>(operands.size() + 3) << 16 | op);
-        body.push_back(type);
-        body.push_back(id);
-        body.insert(body.end(), operands.begin(), operands.end());
-        return id;
-    };
-    const u32 place = value(spv::OpLoad, v4f, {frag});
-    u32 x = value(spv::OpConvertFToS, t_i32, {value(spv::OpCompositeExtract, t_f32, {place, 0})});
-    const u32 y = value(spv::OpConvertFToS, t_i32, {value(spv::OpCompositeExtract, t_f32, {place, 1})});
-    if (aside) x = value(spv::OpIAdd, t_i32, {x, one_i});
-    const u32 xy = value(spv::OpCompositeConstruct, v2i, {x, y});
-    const u32 texel = value(spv::OpImageFetch, v4f, {value(spv::OpLoad, var[image].second, {image}), xy, spv::IoLod, zero_i});
+    Addition more(f);
+    if (!more.frag_coord_known()) return fail("its FragCoord is not a vec4 of floats");
+    more.glsl();
+    const u32 zero = more.constant(f.t_f32, 0), texel = more.texel(image, aside);
     u32 rgb[3];
-    for (u32 c = 0; c < 3; ++c) rgb[c] = value(spv::OpExtInst, t_f32, {glsl, spv::GlslNMax, zero_f, value(spv::OpCompositeExtract, t_f32, {texel, c})});
-    const u32 both = value(spv::OpCompositeConstruct, v4f, {rgb[0], rgb[1], rgb[2], value(spv::OpCompositeExtract, t_f32, {stored, 3})});
-
-    std::vector<u32> out(w.begin(), w.begin() + 5);
-    out.reserve(w.size() + globals.size() + imports.size() + decorations.size() + body.size() + more_interface.size());
-    for (std::size_t k = 0; k < ins.size(); ++k) {
-        const Ins& i = ins[k];
-        const auto begin = w.begin() + static_cast<std::ptrdiff_t>(i.at), end = begin + i.n;
-        if (last_import == ins.size() && k == memory_model) add(out, imports);
-        if (last_annot == ins.size() && k == first_global) add(out, decorations);
-        if (k == first_fn) add(out, globals);
-        if (k == store_at) add(out, body);
-        const std::size_t first = out.size();
-        out.insert(out.end(), begin, end);
-        if (k == store_at) out[first + 2] = both;
-        if (k == entry_ins && !more_interface.empty()) {
-            add(out, more_interface);
-            out[first] = static_cast<u32>(i.n + more_interface.size()) << 16 | i.op;
-        }
-        if (last_import != ins.size() && k == last_import) add(out, imports);
-        if (last_annot != ins.size() && k == last_annot) add(out, decorations);
+    for (u32 c = 0; c < 3; ++c) {
+        rgb[c] = more.value(spv::OpExtInst, f.t_f32, {f.glsl, spv::GlslNMax, zero, more.value(spv::OpCompositeExtract, f.t_f32, {texel, c})});
     }
-    out[3] = bound;
-    set = in_set[image];
-    binding = in_binding[image];
+    const u32 both = more.value(spv::OpCompositeConstruct, f.v4f, {rgb[0], rgb[1], rgb[2], more.value(spv::OpCompositeExtract, f.t_f32, {stored, 3})});
+    std::vector<u32> out = more.stage(both);
+    set = f.in_set[image];
+    binding = f.in_binding[image];
+    spirv = std::move(out);
+    return true;
+}
+
+bool with_alpha(std::vector<u32>& spirv, const AlphaFrom& from, u32 wide_spec, std::string* why, bool aside) {
+    const auto fail = [&](const std::string& w) {
+        if (why) *why = w;
+        return false;
+    };
+    Fragment f(spirv);
+    if (const std::string no = f.read(); !no.empty()) return fail(no);
+    for (const auto& [id, s] : f.in_set) {
+        if (s == from.set) return fail("it has something in that set");
+    }
+    // How it puts out a pair of halves: by the device's own conversion, or by its bits and a word that says how its targets
+    // hold them. As every pixel shader with a 16-bit float output does one or the other.
+    u32 wide = 0;
+    for (const auto& [id, s] : f.spec_id) {
+        if (s == wide_spec) wide = id;
+    }
+    const bool device = f.float16 && f.toward_zero16 && f.denorms16;
+    if (device != from.device_halves) return fail("its halves are rounded in another way");
+    if (!device && (!wide || !f.t_u32 || f.type_of[wide] != f.t_u32)) return fail("no word of its targets' formats");
+    Addition more(f);
+    if (!more.frag_coord_known()) return fail("its FragCoord is not a vec4 of floats");
+    more.glsl();
+    const u32 t_f = f.t_f32;
+    const auto placed = [&](u32 variable, u32 at) {
+        add(more.decorations, mk(spv::OpDecorate, {variable, spv::DecDescriptorSet, from.set}));
+        add(more.decorations, mk(spv::OpDecorate, {variable, spv::DecBinding, at}));
+        more.uses(variable);
+    };
+    // (A type of an image is declared once: its own, where it has one.)
+    const u32 t_image = f.plain_image.empty() ? more.global(spv::OpTypeImage, {t_f, spv::Dim2D, 0, 0, 0, 1, kFormatUnknown}) : *f.plain_image.begin();
+    const u32 depth = more.variable(spv::ScUniformConstant, more.pointer(spv::ScUniformConstant, t_image));
+    f.var[depth] = {spv::ScUniformConstant, t_image};
+    placed(depth, from.image);
+    const u32 block = more.global(spv::OpTypeStruct, {f.v4f});
+    add(more.decorations, mk(spv::OpDecorate, {block, spv::DecBlock}));
+    add(more.decorations, mk(spv::OpMemberDecorate, {block, 0, spv::DecOffset, from.offset}));
+    const u32 constants = more.variable(spv::ScUniform, more.pointer(spv::ScUniform, block));
+    placed(constants, from.block);
+    const u32 p_v4f = more.pointer(spv::ScUniform, f.v4f), t_i = more.i32(), first = more.constant(t_i, 0);
+
+    // The second draw's own arithmetic, one multiply and add of the depth at the pixel's place.
+    const u32 four = more.value(spv::OpLoad, f.v4f, {more.value(spv::OpAccessChain, p_v4f, {constants, first})});
+    u32 number[4];
+    for (u32 c = 0; c < 4; ++c) number[c] = more.value(spv::OpCompositeExtract, t_f, {four, c});
+    const u32 texel = more.texel(depth, aside, {number[2], number[3]});
+    const u32 v = more.value(spv::OpExtInst, t_f, {f.glsl, spv::GlslFma, number[0], more.value(spv::OpCompositeExtract, t_f, {texel, 0}), number[1]});
+    // And how it is put out to a 16-bit float target, as the lift writes it (gcn/lift.cpp): to 16 bits and back; or its lower
+    // 13 bits off, with the word's bit 0 set a finite value brought into the target's range first.
+    const auto put_out = [&]() -> u32 {
+        if (device) return more.value(spv::OpFConvert, t_f, {more.value(spv::OpFConvert, more.f16(), {v})});
+        const u32 t_u = f.t_u32, t_bool = more.boolean();
+        const u32 mask = more.constant(t_u, 0xffffe000u), least = more.constant(t_f, 0xc77fe000u), most = more.constant(t_f, 0x477fe000u);
+        const u32 inf = more.constant(t_f, 0x7f800000u), one = more.constant(t_u, 1), none = more.constant(t_u, 0);
+        const auto cut = [&](u32 value) {
+            return more.value(spv::OpBitcast, t_f, {more.value(spv::OpBitwiseAnd, t_u, {more.value(spv::OpBitcast, t_u, {value}), mask})});
+        };
+        const u32 inside = more.value(spv::OpExtInst, t_f, {f.glsl, spv::GlslNMin, more.value(spv::OpExtInst, t_f, {f.glsl, spv::GlslNMax, v, least}), most});
+        const u32 finite = more.value(spv::OpFOrdLessThan, t_bool, {more.value(spv::OpExtInst, t_f, {f.glsl, spv::GlslFAbs, v}), inf});
+        const u32 ranged = more.value(spv::OpSelect, t_f, {finite, cut(inside), v}), plain = cut(v);
+        const u32 on = more.value(spv::OpINotEqual, t_bool, {more.value(spv::OpBitwiseAnd, t_u, {wide, one}), none});
+        return more.value(spv::OpSelect, t_f, {on, ranged, plain});
+    };
+    const u32 alpha = put_out();
+
+    const u32 stored = f.w[f.ins[f.store_at].at + 2];
+    u32 rgb[3];
+    for (u32 c = 0; c < 3; ++c) rgb[c] = more.value(spv::OpCompositeExtract, t_f, {stored, c});
+    std::vector<u32> out = more.stage(more.value(spv::OpCompositeConstruct, f.v4f, {rgb[0], rgb[1], rgb[2], alpha}));
     spirv = std::move(out);
     return true;
 }

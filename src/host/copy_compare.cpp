@@ -44,9 +44,9 @@ std::uint32_t g_next = 0;
 // What a compare is: a copy's (the destination against its source), a
 // coverage canary's, or a pass's drawn our way against the same as the game
 // draws it: the shadow blur's by tiles (BBHOST_POST_TILES=compare), the glow's
-// by regions (BBHOST_GLOW_REGIONS=compare), the depth of field's pair of draws
-// as one (BBHOST_MERGE_DRAWS=compare).
-enum : int { kCompareCopy, kCompareCanary, kCompareTiles, kCompareGlow, kCompareMerge };
+// by regions (BBHOST_GLOW_REGIONS=compare), the depth of field's pairs of draws
+// as one each (BBHOST_MERGE_DRAWS=compare).
+enum : int { kCompareCopy, kCompareCanary, kCompareTiles, kCompareGlow, kCompareMerge, kCompareMix };
 struct Pending {
     std::uint32_t slot;
     std::uint64_t serial;  // g.flushes of the recording the compare is in
@@ -69,6 +69,7 @@ struct PartTally : Tally {
 PartTally g_tiles{{}, "the sun shadow's blur by tiles", "the same drawn whole"};
 PartTally g_glow{{}, "a pass of the glow by regions", "the same drawn whole"};
 PartTally g_merge{{}, "the depth of field's picture by one draw", "the same by the game's two"};
+PartTally g_mix{{}, "the depth of field's mix with the scene by one draw", "the same by the game's two"};
 // The canaries: checks counted, draws that left texels, the texels left; the canary images by format and size.
 std::uint64_t g_canary_checks = 0, g_canary_bad = 0, g_canary_left = 0, g_canary_skipped = 0;
 std::map<std::string, std::uint64_t> g_canary_by_who;
@@ -152,8 +153,8 @@ void harvest_locked() {
             }
             continue;
         }
-        if (p.kind == kCompareTiles || p.kind == kCompareGlow || p.kind == kCompareMerge) {
-            PartTally& t = p.kind == kCompareTiles ? g_tiles : p.kind == kCompareGlow ? g_glow : g_merge;
+        if (p.kind >= kCompareTiles) {
+            PartTally& t = p.kind == kCompareTiles ? g_tiles : p.kind == kCompareGlow ? g_glow : p.kind == kCompareMerge ? g_merge : g_mix;
             ++t.compares;
             if (n) {
                 ++t.differing;
@@ -345,8 +346,8 @@ void post_tiles_compare_locked(RtImage& tiles, RtImage& whole) {
 void glow_regions_compare_locked(RtImage& regions, RtImage& whole) {
     if (!record_compare_locked(regions, whole, "glow", kCompareGlow)) ++g_glow.skipped;
 }
-void merge_draws_compare_locked(RtImage& merged, RtImage& apart) {
-    if (!record_compare_locked(merged, apart, "depth of field", kCompareMerge)) ++g_merge.skipped;
+void merge_draws_compare_locked(RtImage& merged, RtImage& apart, bool mix) {
+    if (!record_compare_locked(merged, apart, "depth of field", mix ? kCompareMix : kCompareMerge)) ++(mix ? g_mix : g_merge).skipped;
 }
 
 namespace {
@@ -363,7 +364,7 @@ std::string compared_locked(const PartTally& t, int kind, const char* unit) {
 }  // namespace
 std::string post_tiles_compared_locked() { return compared_locked(g_tiles, kCompareTiles, "blurs"); }
 std::string glow_regions_compared_locked() { return compared_locked(g_glow, kCompareGlow, "passes"); }
-std::string merge_draws_compared_locked() { return compared_locked(g_merge, kCompareMerge, "pictures"); }
+std::string merge_draws_compared_locked(bool mix) { return compared_locked(mix ? g_mix : g_merge, mix ? kCompareMix : kCompareMerge, "pictures"); }
 
 void copy_canary_check_locked(RtImage& t, const char* who) {
     RtImage* c = comparable(t.format) && !t.depth && t.layers == 1 && !t.managed_layout ? canary_image_locked(t.format, t.width, t.height) : nullptr;
