@@ -19415,11 +19415,12 @@ void run_digest_ring_cb(std::size_t slot, std::uint64_t at, std::uint64_t base, 
 // are in video memory where the ring is - in a buffer of their own they were in
 // host memory on a card whose window of video memory the CPU writes the rings
 // fill, and the GPU read them across the bus - and a whole-ring binding is the
-// ring's own. 1 MiB segments: a pool thread takes a segment whole and copies into
-// it; a segment is taken again only once every commit made in it is too old to
-// splice (kListMaxAge flips) and every recording one was spliced into has
-// completed. The splice stamps the segments a commit used and refuses one taken
-// again.
+// ring's own. 1 MiB segments: a pool thread takes one whole and copies into it
+// until it takes the next; one its thread left is taken again only once every
+// commit made in it is too old to splice (kListMaxAge flips) and every recording
+// one was spliced into has completed (host/list_segments.h). The splice stamps
+// the segments a commit used, then refuses one taken again. (The pool's threads
+// run until bbhost ends: none leaves a segment behind.)
 constexpr std::uint64_t kListMaxAge = 4;  // flips a commit may wait for its splice
 static_assert(kListMaxAge <= import_linger::kCommitAge);  // an import a commit names is freed after its last splice
 // S5 (BBHOST_GXVK_LISTS_VERTEX): the pool's copies of the vertex records its
@@ -19437,14 +19438,8 @@ struct ListCbArena {
     VkDeviceSize base = 0;      // where the arena begins in it
     std::atomic<bool> made{false};
     bool vtx_ok = false;  // S5: the vertex copies made here (set before `made`)
-    std::mutex mu;                                        // the pool threads' segment takes
-    // Its last commit's flip: stored by the thread that copies into it (once a flip, no lock), read under mu by a
-    // take looking for a segment old enough to take again.
-    std::atomic<std::uint64_t> last_flip[kSegments] = {};
-    std::atomic<std::uint64_t> max_serial[kSegments] = {};  // the newest recording a commit of it was spliced into
-    std::atomic<std::uint64_t> lap[kSegments] = {};         // its takes so far
-    std::uint32_t next = 0;                               // where the next take looks first (under mu)
-    std::atomic<std::uint64_t> takes{0}, full{0}, shared{0};
+    list_segments::Arena<kSegments> segs;   // whose each is, and when one may be taken again
+    std::atomic<std::uint64_t> shared{0};   // copies bound again by a later draw of the frame
     std::atomic<std::uint64_t> changed{0};  // copies of the same address and flip not shared: the guest's bytes had changed
     std::atomic<std::uint64_t> vtx_copies{0}, vtx_bytes{0}, vtx_shared{0};  // S5's (shared: records another's copy held)
     std::atomic<std::uint64_t> idx_copies{0}, idx_bytes{0};  // vertex data as recorded: index ranges of GX's upload heap
@@ -19456,24 +19451,13 @@ ListCbArena g_list_arena;
 VkBuffer list_arena_buffer() {
     return g_list_arena.made.load(std::memory_order_acquire) && g_list_arena.ring ? g_list_arena.ring->buffer : VK_NULL_HANDLE;
 }
-using ListCbCursor = list_segments::Cursor<VkDeviceSize>;  // a pool thread's segment (host/list_segments.h)
-thread_local ListCbCursor t_list_cb;
-// Segment `seg` used at `flip` by this thread: its last flip stored when it moved (a take sees a segment in use as
-// recent, and leaves it).
-inline void list_cb_used(std::uint32_t seg, std::uint64_t flip) {
-    std::atomic<std::uint64_t>& f = g_list_arena.last_flip[seg];
-    if (f.load(std::memory_order_relaxed) != flip) f.store(flip, std::memory_order_relaxed);
-}
+thread_local list_segments::Cursor t_list_cb;  // this pool thread's segment, and where its next copy goes
 // A copy an earlier commit of this thread made in segment `seg` (lap `lap`)
 // bound again: the segment kept from being taken again meanwhile and noted for
-// the splice. False when it was taken again since. (No lock: the copy is of
-// this flip's call, so its segment was used within the flip and no take finds
-// it old.)
+// the splice. False when it was taken again since: the thread may have left it.
 // `end`: where the copy ends in the arena (staged rings: the splice takes the segment across that far).
 bool list_cb_keep(std::uint32_t seg, std::uint64_t lap, std::uint64_t end, ListNotes& notes) {
-    ListCbArena& a = g_list_arena;
-    if (a.lap[seg].load(std::memory_order_acquire) != lap) return false;
-    list_cb_used(seg, hle_video_flip_count());
+    if (!g_list_arena.segs.keep(seg, lap, hle_video_flip_count())) return false;
     notes.note_seg(seg, lap, end - static_cast<std::uint64_t>(seg) * ListCbArena::kSegment);
     return true;
 }
@@ -19484,17 +19468,11 @@ bool list_cb_keep(std::uint32_t seg, std::uint64_t lap, std::uint64_t end, ListN
 bool list_cb_take(VkDeviceSize bytes, VkDeviceSize& at, ListNotes& notes) {
     ListCbArena& a = g_list_arena;
     if (!a.made.load(std::memory_order_acquire) || bytes > ListCbArena::kSegment) return false;
-    ListCbCursor& c = t_list_cb;
-    // Its own segment, or a new one: none yet, too little room left, or taken by another meanwhile (this thread left it
-    // unused long enough to look old, as a rest leaves every segment); a thread's first copy of a flip claims its
-    // segment for the flip under the takes' lock (host/list_segments.h).
-    const VkDeviceSize off = list_segments::cb_take(
-        a, a.nsegs, ListCbArena::kSegment, c, (c.next + 255) & ~VkDeviceSize{255}, bytes, hle_video_flip_count(), kListMaxAge,
-        [] { return g_completed_submits_seen.load(std::memory_order_acquire); }, [] {});
-    if (off == list_segments::kNoRoom) {
-        a.full.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
+    list_segments::Cursor& c = t_list_cb;
+    // In its own segment, or a new one: none yet, or too little room left.
+    const std::uint64_t off = a.segs.take(c, a.nsegs, ListCbArena::kSegment, (c.next + 255) & ~std::uint64_t{255}, bytes,
+                                          hle_video_flip_count(), kListMaxAge, g_completed_submits_seen.load(std::memory_order_acquire));
+    if (off == list_segments::kNoRoom) return false;
     at = static_cast<VkDeviceSize>(c.seg) * ListCbArena::kSegment + off;
     notes.note_seg(c.seg, c.lap, off + bytes);
     notes.arena_bytes += bytes;
@@ -20561,7 +20539,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         list_cb_memo::Entry& am = memo_tab[((base >> 4) ^ (base >> 13)) & 511];
                         const list_cb_memo::Share share =
                             list_cb_memo::shares(am, base, bytes, copy_bytes, ln.call_flip,
-                                                 [](std::uint32_t seg) { return g_list_arena.lap[seg].load(std::memory_order_acquire); });
+                                                 [](std::uint32_t seg) { return g_list_arena.segs.lap[seg].load(std::memory_order_acquire); });
                         if (share == list_cb_memo::Share::kChanged) bump(g_list_arena.changed);
                         if (share == list_cb_memo::Share::kYes && list_cb_keep(am.seg, am.lap, am.at + am.bytes, ln)) {
                             at = am.at;
@@ -34749,7 +34727,7 @@ bool host_gpu_splice(std::uint64_t id) {
         if (!homes_splice_ok(n.home[k])) return fall(kSwHome);
     }
     for (std::uint32_t k = 0; k < n.nsegs; ++k) {
-        if (g_list_arena.lap[n.seg[k]].load(std::memory_order_acquire) != n.seg_lap[k]) return fall(kSwArena);
+        if (!g_list_arena.segs.lap_is(n.seg[k], n.seg_lap[k])) return fall(kSwArena);
     }
     for (std::uint32_t k = 0; k < n.ngx; ++k) {
         if (!g_list_gx.lap_is(n.gx_seg[k], n.gx_lap[k])) return fall(kSwArena);  // (its tables' segment taken again)
@@ -34767,15 +34745,19 @@ bool host_gpu_splice(std::uint64_t id) {
     // Spliced: its params into this recording's slots, its packet into the stream. Taken from a segment's builder
     // (stage 4b.2), which may want it too.
     if (std::uint64_t want = cw_now; !c.word.compare_exchange_strong(want, lc_word(id, kLcTaken), std::memory_order_acq_rel)) return fall(kSwSegment);
-    occlusion_draw_entry();  // (counted as issued)
     begin_recording_locked();
-    // Vertex data as recorded: its dynamic buffers' bytes as the stream has them here, into the room its commit took.
-    if (n.nfills) list_fills_make_locked(n.fill, n.nfills);
-    // Its tables' segments in the GX ring's pool arena stamped with this recording, then their laps asked again: a take
-    // claims a lap before it reads the stamp (host/gx_tables_ring.h).
+    // The segments its copies and its tables lie in stamped with this recording, then their laps asked again: a take
+    // claims a lap before it reads the stamp (host/list_segments.h, host/gx_tables_ring.h). Before anything is written
+    // into them.
+    for (std::uint32_t k = 0; k < n.nsegs; ++k) {
+        if (!g_list_arena.segs.splice(n.seg[k], n.seg_lap[k], g.flushes)) return fall(kSwArena);
+    }
     for (std::uint32_t k = 0; k < n.ngx; ++k) {
         if (!g_list_gx.splice(n.gx_seg[k], n.gx_lap[k], g.flushes)) return fall(kSwArena);
     }
+    occlusion_draw_entry();  // (counted as issued)
+    // Vertex data as recorded: its dynamic buffers' bytes as the stream has them here, into the room its commit took.
+    if (n.nfills) list_fills_make_locked(n.fill, n.nfills);
     std::uint32_t offsets[2] = {};
     for (std::uint32_t k = 0; k < n.params.n; ++k) {
         VkDescriptorBufferInfo out{};
@@ -34785,13 +34767,9 @@ bool host_gpu_splice(std::uint64_t id) {
     recorder_splice_list_packet(n.packet_index, id, offsets, n.params.n);
     if (n.place.any) frame_place_note_locked(n.place);
     call_frame_note(n.call_frame, 1);
-    for (std::uint32_t k = 0; k < n.nsegs; ++k) {
-        std::atomic<std::uint64_t>& ms = g_list_arena.max_serial[n.seg[k]];
-        std::uint64_t cur = ms.load(std::memory_order_relaxed);
-        while (cur < g.flushes && !ms.compare_exchange_weak(cur, g.flushes, std::memory_order_acq_rel)) {}
-        // Staged rings: what of the segment's lap this draw reads and has not gone across goes with this recording.
+    // Staged rings: what of its segments' laps this draw reads and has not gone across goes with this recording.
+    for (std::uint32_t k = 0; k < n.nsegs; ++k)
         staged_note_arena(g_list_arena.base, ListCbArena::kSegment, n.seg[k], n.seg_lap[k], n.seg_end[k]);
-    }
     staged_note_arena_read(n.arena_bytes);
     if (GfxPipeline* const p = static_cast<GfxPipeline*>(c.drew)) {
         ++p->draws;
@@ -35069,8 +35047,8 @@ std::string host_gpu_splice_report(bool window) {
     }
     std::snprintf(buf, sizeof(buf), " | targets published %llu; arena segments taken %llu, none free %llu, copies shared %llu (%llu not: "
                   "the bytes had changed)",
-                  static_cast<unsigned long long>(g_pub_writes.load()), static_cast<unsigned long long>(g_list_arena.takes.load()),
-                  static_cast<unsigned long long>(g_list_arena.full.load()), static_cast<unsigned long long>(g_list_arena.shared.load()),
+                  static_cast<unsigned long long>(g_pub_writes.load()), static_cast<unsigned long long>(g_list_arena.segs.takes.load()),
+                  static_cast<unsigned long long>(g_list_arena.segs.full.load()), static_cast<unsigned long long>(g_list_arena.shared.load()),
                   static_cast<unsigned long long>(g_list_arena.changed.load()));
     out += buf;
     std::snprintf(buf, sizeof(buf), "; image stops: by words %llu, a view by id not made %llu, a sampler %llu; ",
@@ -35300,38 +35278,26 @@ struct StampSet {
 };
 
 // The pool's region of the params buffer (Gpu::ubo_list_base, ubo_list_blocks):
-// segments of it taken whole by a pool thread, as the list arena's are - taken
-// again only once every segment written into it is too old to splice and every
-// recording one was spliced into has completed. The splice stamps them and
-// refuses one taken again.
+// segments of it taken whole by a pool thread, as the list arena's are and by
+// the same rule (host/list_segments.h): the splice stamps those a list's
+// segment was written into, then refuses one taken again.
 struct ListParamsArena {
     static constexpr std::uint32_t kSegBlocks = 1024;
     static constexpr std::uint32_t kSegments = kListParamsBlocks / kSegBlocks;
-    std::mutex mu;
-    std::uint64_t last_flip[kSegments] = {};
-    std::atomic<std::uint64_t> max_serial[kSegments] = {};
-    std::atomic<std::uint64_t> lap[kSegments] = {};
-    std::uint32_t next = 0;
-    std::atomic<std::uint64_t> takes{0}, full{0};
+    list_segments::Arena<kSegments> segs;
 };
 ListParamsArena g_list_params;
-using ListParamsCursor = list_segments::Cursor<std::uint32_t>;  // (host/list_segments.h)
-thread_local ListParamsCursor t_list_params;
+thread_local list_segments::Cursor t_list_params;
 // `n` blocks of the region in one piece: their first block's index in the
 // region, the segment and its lap noted in `sg`. False when none is free.
 bool list_params_take(std::uint32_t n, std::uint32_t& first, Segment& sg) {
-    ListParamsArena& a = g_list_params;
     if (!g.ubo_list_blocks || n > ListParamsArena::kSegBlocks) return false;
-    ListParamsCursor& c = t_list_params;
-    // Its own segment, or a new one: none yet, too little room left, or one another took meanwhile (left unused long
-    // enough to look old, as a rest leaves every segment) - never its old place in the other's (host/list_segments.h).
-    if (!list_segments::params_take(a, ListParamsArena::kSegments, ListParamsArena::kSegBlocks, c, n, hle_video_flip_count(), kListMaxAge,
-                                    [] { return g_completed_submits_seen.load(std::memory_order_acquire); })) {
-        a.full.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    first = c.seg * ListParamsArena::kSegBlocks + c.next;
-    c.next += n;
+    list_segments::Cursor& c = t_list_params;
+    // In its own segment, or a new one: none yet, or too little room left.
+    const std::uint64_t off = g_list_params.segs.take(c, ListParamsArena::kSegments, ListParamsArena::kSegBlocks, c.next, n, hle_video_flip_count(),
+                                                      kListMaxAge, g_completed_submits_seen.load(std::memory_order_acquire));
+    if (off == list_segments::kNoRoom) return false;
+    first = c.seg * ListParamsArena::kSegBlocks + static_cast<std::uint32_t>(off);
     bool noted = false;
     for (const auto& [s, l] : sg.pr_segs) noted |= s == c.seg && l == c.lap;
     if (!noted) sg.pr_segs.emplace_back(c.seg, c.lap);
@@ -35834,10 +35800,10 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
         if (!homes_splice_ok(h)) return fall(kSfHome);
     }
     for (const auto& [s2, lap] : sg.cb_segs) {
-        if (g_list_arena.lap[s2].load(std::memory_order_acquire) != lap) return fall(kSfArena);
+        if (!g_list_arena.segs.lap_is(s2, lap)) return fall(kSfArena);
     }
     for (const auto& [s2, lap] : sg.pr_segs) {
-        if (g_list_params.lap[s2].load(std::memory_order_acquire) != lap) return fall(kSfArena);
+        if (!g_list_params.segs.lap_is(s2, lap)) return fall(kSfArena);
     }
     for (const auto& [s2, lap] : sg.gx_segs) {
         if (!g_list_gx.lap_is(s2, lap)) return fall(kSfArena);
@@ -35854,7 +35820,14 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
         return fall(kSfCompare);
     }
     begin_recording_locked();
-    for (const auto& [s2, lap] : sg.gx_segs) {  // (stamped, then asked again: as host_gpu_splice)
+    // (Its members' copies, params blocks and tables: stamped, then asked again, as host_gpu_splice does.)
+    for (const auto& [s2, lap] : sg.cb_segs) {
+        if (!g_list_arena.segs.splice(s2, lap, g.flushes)) return fall(kSfArena);
+    }
+    for (const auto& [s2, lap] : sg.pr_segs) {
+        if (!g_list_params.segs.splice(s2, lap, g.flushes)) return fall(kSfArena);
+    }
+    for (const auto& [s2, lap] : sg.gx_segs) {
         if (!g_list_gx.splice(s2, lap, g.flushes)) return fall(kSfArena);
     }
     // Vertex data as recorded: the members' dynamic buffers' bytes as the stream has them here (no copy-back comes
@@ -35864,19 +35837,9 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     static thread_local std::uint64_t index[kSegMost];
     for (std::uint32_t k = 0; k < sg.count; ++k) index[k] = sg.ids[k] & (kListCommits - 1);
     recorder_splice_list_run(index, sg.ids, sg.dyn, sg.count);
-    for (std::size_t j = 0; j < sg.cb_segs.size(); ++j) {
-        const auto& [s2, lap] = sg.cb_segs[j];
-        std::atomic<std::uint64_t>& ms = g_list_arena.max_serial[s2];
-        std::uint64_t cur = ms.load(std::memory_order_relaxed);
-        while (cur < g.flushes && !ms.compare_exchange_weak(cur, g.flushes, std::memory_order_acq_rel)) {}
-        // Staged rings: what of the segment's lap the members read and has not gone across goes with this recording.
-        staged_note_arena(g_list_arena.base, ListCbArena::kSegment, s2, lap, sg.cb_ends[j]);
-    }
-    for (const auto& [s2, lap] : sg.pr_segs) {
-        std::atomic<std::uint64_t>& ms = g_list_params.max_serial[s2];
-        std::uint64_t cur = ms.load(std::memory_order_relaxed);
-        while (cur < g.flushes && !ms.compare_exchange_weak(cur, g.flushes, std::memory_order_acq_rel)) {}
-    }
+    // Staged rings: what of each segment's lap the members read and has not gone across goes with this recording.
+    for (std::size_t j = 0; j < sg.cb_segs.size(); ++j)
+        staged_note_arena(g_list_arena.base, ListCbArena::kSegment, sg.cb_segs[j].first, sg.cb_segs[j].second, sg.cb_ends[j]);
     staged_note_arena_read(sg.arena_bytes);
     // ...and its members' params blocks in the pool's region.
     if (sg.pr_n)
@@ -35988,7 +35951,7 @@ std::string host_gpu_segment_report_spliced() {
     std::snprintf(buf, sizeof(buf), " params region segments taken %llu, none free %llu; "
                                     "draws in no list record %llu; splices' views refused: gone %llu, epoch %llu, other %llu, elided %llu, pending %llu, "
                                     "remade %llu; resolved again: the same %llu, another %llu;",
-                  ld(g_list_params.takes), ld(g_list_params.full), ld(gxvk_lists::detail::g_rec_none),
+                  ld(g_list_params.segs.takes), ld(g_list_params.segs.full), ld(gxvk_lists::detail::g_rec_none),
                   ld(g_splice_view_why[kSpliceViewGone]), ld(g_splice_view_why[kSpliceViewEpoch]), ld(g_splice_view_why[kSpliceViewOther]),
                   ld(g_splice_view_why[kSpliceViewElided]), ld(g_splice_view_why[kSpliceViewPending]), ld(g_splice_view_why[kSpliceViewRemade]),
                   ld(g_splice_view_again[0]), ld(g_splice_view_again[1]));

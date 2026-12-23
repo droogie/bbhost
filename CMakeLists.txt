@@ -1229,9 +1229,11 @@ if(UNIX)
   add_executable(list_cb_memo_test tests/list_cb_memo_test.cpp)
   target_include_directories(list_cb_memo_test PRIVATE src include)
   add_test(NAME list_cb_memo_test COMMAND list_cb_memo_test)
-  # The draw pool's segments: a thread back from a rest never writes in a segment another took meanwhile (host/list_segments.h).
+  # The draw pool's segments: each its thread's until it takes the next, taken again only once nothing can still read it
+  # (host/list_segments.h).
   add_executable(list_segments_test tests/list_segments_test.cpp)
   target_include_directories(list_segments_test PRIVATE src include)
+  target_link_libraries(list_segments_test PRIVATE Threads::Threads)
   add_test(NAME list_segments_test COMMAND list_segments_test)
   add_executable(start_hooks_test tests/start_hooks_test.cpp)
   target_include_directories(start_hooks_test PRIVATE src include)

@@ -9810,7 +9810,8 @@ void retire_slot_locked(int k) {
     // Settled homes' captures copied in (host/gxvk_homes_settle.h) before the completion is published: a GX thread
     // reuses a captures' piece once the newest submission that read it has completed (cb_capture::bound).
     homes_retired_locked(g.completed_submits);
-    g_completed_submits_seen.store(g.completed_submits, std::memory_order_relaxed);
+    // (Release: a pool thread that takes a segment again on this count writes where the work it stands for read.)
+    g_completed_submits_seen.store(g.completed_submits, std::memory_order_release);
     for (auto it = g.pending_writes.begin(); it != g.pending_writes.end();) {
         it = it->second.serial < g.completed_submits ? g.pending_writes.erase(it) : std::next(it);
     }

@@ -1424,13 +1424,20 @@ ring, which keeps the rest while the pool runs, so on a card with a small
 window of video memory the CPU writes both stay in video memory (in host
 memory the GPU read them across the bus: +11% GPU time on an RTX 4070).
 Their tables - the vertex and resource tables a draw's user data points at -
-take 16 MiB of their own behind GX's tables ring in the same way, in 1 MiB segments a
-pool thread owns while it places there, each taken again only once no commit
-placed in it can still be spliced and the recordings its commits went into
-have run; the command processor's part of that ring waits, at a lap, for the
+take 16 MiB of their own behind GX's tables ring in the same way. All three -
+copies, params blocks and tables - lie in segments (1 MiB; 1,024 params
+blocks) a pool thread owns from the moment it takes one until it takes the
+next, each taken again only once no commit made in it can still be spliced and
+the recordings its commits went into have run (`src/host/list_segments.h`,
+`src/host/gx_tables_ring.h`); the splice first marks the segments a commit
+used with the recording it goes into, then asks whether one was taken again;
+and the command processor's part of the tables' ring waits, at a lap, for the
 recording that last placed in a segment to have run. (Until 2026-11-13 a pool
 thread kept a chunk of the shared ring until it was full - across a rest at a
-frame cap too - and could write over tables the ring had handed out since.)
+frame cap too - and could write over tables the ring had handed out since.
+Until v0.2.42 a thread that stood still for more than a few flips in the
+middle of a copy could lose its segment to another, and the splice asked
+before it marked.)
 Unset, the switch follows the constant buffers' homes: segments where the
 homes bind by handle, off elsewhere (a discrete card with tight memory) with
 the reason in the log;
