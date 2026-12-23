@@ -388,6 +388,19 @@ was followed within a second or two by most of the submissions in play that
 took 100 ms or more; `anytime`, the default elsewhere, lets them go in play as
 they come.
 
+The tables bbhost writes for each draw (the ones its descriptors point at) go
+round a ring of 16 MiB, 780 frames or more of the world. Where the game's
+memory goes to the GPU as dma-bufs (AMD's GPUs under Linux, a Steam Deck too),
+the ring is a memory file's, imported the same way: its pages are pinned once.
+Up to v0.2.41 it was 128 MiB of anonymous memory behind a host pointer on
+every GPU, and AMD's Linux driver goes over each page of such a buffer at every
+submission - half of the submitting thread's time on a Steam Deck - and waits
+for the GPU's work when the system moves one of them. `BBHOST_GX_RING_MB=<n>`
+sets the size (1 to 128; 112 by default with `BBHOST_RUN_COMMIT` on, where each
+thread takes 64 KiB at a time), and `BBHOST_GX_RING_FILE=0` goes back to
+anonymous memory. The exit report's `ring at` line counts the laps and the
+waits (none expected).
+
 Since v0.2.40 a smaller integrated GPU under Linux (a Steam Deck) also gives
 the game's constant buffers homes of their own in system memory by default,
 bound by handle instead of looked up on the command processor at each draw:

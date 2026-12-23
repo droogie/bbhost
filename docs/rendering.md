@@ -1350,7 +1350,7 @@ ring, which keeps the rest while the pool runs, so on a card with a small
 window of video memory the CPU writes both stay in video memory (in host
 memory the GPU read them across the bus: +11% GPU time on an RTX 4070).
 Their tables - the vertex and resource tables a draw's user data points at -
-take the last 16 MiB of GX's tables ring in the same way, in 1 MiB segments a
+take 16 MiB of their own behind GX's tables ring in the same way, in 1 MiB segments a
 pool thread owns while it places there, each taken again only once no commit
 placed in it can still be spliced and the recordings its commits went into
 have run; the command processor's part of that ring waits, at a lap, for the
