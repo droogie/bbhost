@@ -29322,6 +29322,7 @@ static bool draw_impl(const GpuDraw& d) {
         if (const float bias = upscale_pass_mip_bias_locked(); bias != 0.0f) {
             for (StageImages& st : stage_images) {
                 for (VkSampler& smp : st.samplers) {
+                    if (!smp) continue;  // (one that did not resolve: the dummy is bound below, as without an upscaler)
                     const VkSampler biased = sampler_with_lod_bias(smp, bias);
                     if (!biased) return false;  // a run part's draw: made in order
                     smp = biased;
