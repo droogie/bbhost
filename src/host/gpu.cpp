@@ -6371,7 +6371,7 @@ bool init_locked() {
         const char* const pe = std::getenv("BBHOST_GX_PARTICLES");
         if (particle_path() == ParticlePath::kGs) {
             host_log("gpu: GPU particles drawn with their geometry shader (%s%s)",
-                     pe && std::strcmp(pe, "gs") == 0 ? "BBHOST_GX_PARTICLES=gs" : "RDNA under RADV; BBHOST_GX_PARTICLES=vs draws them as one vertex stage",
+                     pe && std::strcmp(pe, "gs") == 0 ? "BBHOST_GX_PARTICLES=gs" : "an AMD GPU from RDNA on; BBHOST_GX_PARTICLES=vs draws them as one vertex stage",
                      (drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || drv.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE) && g.subgroup_min == 64 &&
                              g.subgroup_max == 64
                          ? "; GCN under AMD's driver, where they come out as streaks"
@@ -12209,7 +12209,8 @@ bool host_gpu_gds_counters() {
 
 ParticlePath gpu::particle_path() {
     static const ParticlePath p = [] {
-        return particle_path_for(std::getenv("BBHOST_GX_PARTICLES"), g.driver_id == VK_DRIVER_ID_MESA_RADV, g.subgroup_min);
+        const bool amd = g.driver_id == VK_DRIVER_ID_MESA_RADV || g.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY || g.driver_id == VK_DRIVER_ID_AMD_OPEN_SOURCE;
+        return particle_path_for(std::getenv("BBHOST_GX_PARTICLES"), amd, g.subgroup_min);
     }();
     return p;
 }

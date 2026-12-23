@@ -401,15 +401,15 @@ vertices, and a vertex's outputs what the copy shader exports of its dwords. A
 geometry shader that stores at an offset its compiler counts per lane (the
 standard particles') keeps that ring as an array in the invocation.
 
-Which stages then draw them is the GPU's (`host/particle_path.h`). RDNA under
-RADV - a Steam Deck - draws with the two as they are, a vertex and a geometry
-stage: each runs once a particle, and the hardware runs a geometry shader as
-part of its primitive shader. In Vicar Amelia's room, with 38,000 particles,
-that takes 1.2 ms of a Steam Deck's GPU a frame where the other way takes 8 to
-11: 61 fps against 38 to 43 at 1280x800. Every other GPU draws them the way a
-PC engine does, as one vertex stage, which was as fast on NVIDIA or faster and
-which AMD's own driver draws right on GCN too. `BBHOST_GX_PARTICLES=gs` or
-`=vs` takes one or the other on any GPU.
+Which stages then draw them is the GPU's (`host/particle_path.h`). An AMD GPU
+from RDNA on draws with the two as they are, a vertex and a geometry stage:
+each runs once a particle. In Vicar Amelia's room, with 38,000 particles, that
+takes 1.2 ms of a Steam Deck's GPU a frame where the other way takes 8 to 11:
+61 fps against 38 to 43 at 1280x800. A Radeon 680M under Windows spends 2.1 ms
+where the other way takes 13.8: 78 fps against 40 at 960x540. Every other GPU
+draws them the way a PC engine does, as one vertex stage, which was as fast on
+NVIDIA or faster and which AMD's own driver draws right on GCN too.
+`BBHOST_GX_PARTICLES=gs` or `=vs` takes one or the other on any GPU.
 
 For the one vertex stage the two lifts are spliced (`gcn/gs_vertex.h`). Each
 output vertex runs its particle's export shader, keeps the ring dwords in the
@@ -933,7 +933,7 @@ path at all:
 |---|---|
 | Draws | native: built from the engine's objects at a token |
 | Tessellated draws | native: host tessellation stages; the game's hull draws one lifted pipeline each |
-| Geometry-shader draws (the GPU particles) | native: one vertex stage, or on RDNA under RADV the host's geometry stage, the game's two rings as stage inputs and outputs |
+| Geometry-shader draws (the GPU particles) | native: one vertex stage, or on an AMD GPU from RDNA on the host's geometry stage, the game's two rings as stage inputs and outputs |
 | Post-processing (YEBIS) | native resource building; the game's shaders |
 | Menus (Scaleform) | native draw building from the HAL |
 | Fills and copies without a shader | recognised and performed directly; a copy into a texture's whole memory from memory the CPU wrote or from a texture the GPU never wrote is made by the command processor in stream order, one from a texture cleared to zero before it had an image clears its destination instead, and one into the memory of a target the game draws stays on the GPU (draws read the target's image, so no upload waits for it) |
