@@ -15,6 +15,7 @@
 #include "host/window.h"
 #include "core/config.h"
 #include "core/portable.h"
+#include "core/settings_file.h"
 #include "engine/frame_rate.h"
 #include "engine/graphics_patch.h"
 #include "engine/live_resolution.h"
@@ -1254,7 +1255,7 @@ std::string options_path() {
             if (f == mine) continue;
             std::ifstream in(f, std::ios::binary);
             if (!in) continue;
-            std::ofstream out(mine, std::ios::binary);
+            HostSettingsFile out(mine, false);
             bool in_account = false, dropped = false;
             for (std::string line; std::getline(in, line);) {
                 if (!line.empty() && line[0] == '[') in_account = line.rfind("[account]", 0) == 0;
@@ -1262,9 +1263,9 @@ std::string options_path() {
                     dropped = true;
                     continue;
                 }
-                out << line << '\n';
+                out.write(line + '\n');
             }
-            if (out) host_log("options: copied %s to %s (the per-user settings every copy of bbhost reads)%s", f.c_str(),
+            if (out.commit()) host_log("options: copied %s to %s (the per-user settings every copy of bbhost reads)%s", f.c_str(),
                               mine.c_str(), dropped ? ", not its account (a folder of its own)" : "");
             break;
         }
@@ -1627,7 +1628,8 @@ void save() {
         return;
     }
     const std::string path = options_path();
-    FILE* f = std::fopen(path.c_str(), "w");
+    HostSettingsFile out(path);
+    std::FILE* f = out.file();
     if (!f) {
         host_log("options: cannot write %s", path.c_str());
         return;
@@ -1654,7 +1656,10 @@ void save() {
         std::fprintf(f, "[account]\nname = \"%s\"\ntoken = \"%s\"\n", net::account_name().c_str(),
                      net::account_token().c_str());
     }
-    std::fclose(f);
+    if (!out.commit()) {  // still dirty: the next save tries again
+        host_log("options: could not write %s; the file before it is kept", path.c_str());
+        return;
+    }
     g_dirty = false;
     host_log("options: saved %s", path.c_str());
 }
