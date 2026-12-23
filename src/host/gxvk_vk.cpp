@@ -217,7 +217,7 @@ void reclaim_locked() {
     }
 }
 
-bool take_from_locked(int b, VkDeviceSize need, BufferEntry& e) {
+bool take_from_locked(int b, VkDeviceSize need, gxvk::Place& p) {
     Block& bl = g_blocks[static_cast<std::size_t>(b)];
     for (auto it = bl.free.begin(); it != bl.free.end(); ++it) {
         if (it->second < need) continue;
@@ -226,9 +226,7 @@ bool take_from_locked(int b, VkDeviceSize need, BufferEntry& e) {
         if (rest) bl.free.emplace(off + need, rest);
         bl.free_bytes -= need;
         if (!bl.host) g_live_peak = std::max(g_live_peak, g_live_bytes += need);
-        e.vk_buffer = reinterpret_cast<std::uint64_t>(bl.buf.buffer);
-        e.vk_offset = off;
-        e.block = b;
+        p = {reinterpret_cast<std::uint64_t>(bl.buf.buffer), off, b};
         return true;
     }
     return false;
@@ -277,7 +275,7 @@ bool pool_short_locked(VkDeviceSize need) {
 
 // A range for `bytes`: video memory while it is above the reserve; host-visible
 // memory after it only on an integrated GPU (above). False: no room.
-bool pool_place_locked(VkDeviceSize bytes, BufferEntry& e) {
+bool pool_place_locked(VkDeviceSize bytes, gxvk::Place& p) {
     reclaim_locked();
     const bool host_ok = g.integrated;
     const VkDeviceSize need = (std::max<VkDeviceSize>(bytes, 1) + kAlign - 1) & ~(kAlign - 1);
@@ -285,37 +283,32 @@ bool pool_place_locked(VkDeviceSize bytes, BufferEntry& e) {
         const bool room = !pool_short_locked(need);
         int b = room ? new_block_locked(need, false, true) : -1;
         if (b < 0 && host_ok) b = new_block_locked(need, true, true);
-        return b >= 0 && take_from_locked(b, need, e);
+        return b >= 0 && take_from_locked(b, need, p);
     }
     for (int host = 0; host < (host_ok ? 2 : 1); ++host) {
         for (std::size_t b = 0; b < g_blocks.size(); ++b) {
             const Block& bl = g_blocks[b];
             if (!bl.buf.buffer || bl.dedicated || bl.host != (host != 0) || bl.free_bytes < need) continue;
-            if (take_from_locked(static_cast<int>(b), need, e)) return true;
+            if (take_from_locked(static_cast<int>(b), need, p)) return true;
         }
         if (host == 0 && !pool_short_locked(kBlockBytes)) {
             const int b = new_block_locked(kBlockBytes, false, false);
-            if (b >= 0 && take_from_locked(b, need, e)) return true;
+            if (b >= 0 && take_from_locked(b, need, p)) return true;
         }
     }
     if (!host_ok) return false;
     const int b = new_block_locked(kBlockBytes, true, false);
-    return b >= 0 && take_from_locked(b, need, e);
+    return b >= 0 && take_from_locked(b, need, p);
 }
 
-// The entry's place let go: its range to g_dead, or nothing where the game keeps it. Under the lock that shuts the pool's
-// draws out, as one of them that found it placed may be reading it.
-void let_go_locked(BufferEntry& e) {
-    cache_rw::Write cw(cache_rw::kBuffers);
-    if (e.block >= 0) {
-        const VkDeviceSize size = (std::max<VkDeviceSize>(e.bytes, 1) + kAlign - 1) & ~(kAlign - 1);
-        g_dead.push_back({g.flushes, e.block, e.vk_offset, size});
-        if (!g_blocks[static_cast<std::size_t>(e.block)].host) g_live_bytes -= std::min<std::uint64_t>(g_live_bytes, size);
-    }
-    e.block = gxvk::kNoBlock;
-    e.vk_buffer = 0;
-    e.vk_offset = 0;
+// A place given back: a copy's range once the recording open now has run; nothing where the game keeps the buffer.
+void give_back_locked(const gxvk::Place& p, std::uint32_t bytes) {
+    if (p.block < 0) return;
+    const VkDeviceSize size = (std::max<VkDeviceSize>(bytes, 1) + kAlign - 1) & ~(kAlign - 1);
+    g_dead.push_back({g.flushes, p.block, p.vk_offset, size});
+    if (!g_blocks[static_cast<std::size_t>(p.block)].host) g_live_bytes -= std::min<std::uint64_t>(g_live_bytes, size);
 }
+void let_go_locked(BufferEntry& e) { give_back_locked(gxvk::let_go(e), e.bytes); }
 
 // Compare mode's read-backs of device copies, by the slot that made them.
 struct Readback {
@@ -327,8 +320,8 @@ std::vector<Readback> g_readback_slots[kSlots];
 std::uint64_t g_readback_serial = ~0ull, g_readback_serial_bytes = 0;
 constexpr std::uint64_t kReadbackBytesPerRecording = 64ull << 20;
 
-// The buffer's bytes into its copy, in this recording's uploads.
-bool fill_locked(BufferEntry& e, std::uint32_t handle) {
+// The buffer's bytes into its copy at `p`, in this recording's uploads.
+bool fill_locked(BufferEntry& e, const gxvk::Place& p, std::uint32_t handle) {
     begin_recording_locked();
     const VkCommandBuffer cmd = shadow_upload_cmd_locked();
     if (!cmd) return false;
@@ -358,8 +351,8 @@ bool fill_locked(BufferEntry& e, std::uint32_t handle) {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
         g_barrier_serial = g.flushes;
     }
-    const VkBuffer dst = reinterpret_cast<VkBuffer>(e.vk_buffer);
-    const VkBufferCopy region{so, e.vk_offset, e.bytes};
+    const VkBuffer dst = reinterpret_cast<VkBuffer>(p.vk_buffer);
+    const VkBufferCopy region{so, p.vk_offset, e.bytes};
     vkCmdCopyBuffer(cmd, src, dst, 1, &region);
     g_uploads.fetch_add(1, std::memory_order_relaxed);
     g_upload_bytes.fetch_add(e.bytes, std::memory_order_relaxed);
@@ -377,7 +370,7 @@ bool fill_locked(BufferEntry& e, std::uint32_t handle) {
             mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-            const VkBufferCopy back{e.vk_offset, 0, e.bytes};
+            const VkBufferCopy back{p.vk_offset, 0, e.bytes};
             vkCmdCopyBuffer(cmd, dst, rb.buf.buffer, 1, &back);
             // The read-back made available to the host, which reads it once
             // the slot's fence has signalled (the fence alone does not).
@@ -431,10 +424,11 @@ std::uint64_t drop_idle_locked(std::uint64_t want) {
     std::uint64_t dropped = 0;
     for (const std::size_t i : gxvk_budget::victims(copies, g_cur_flip, want, idle_flips)) {
         BufferEntry* e = gxvk::entry_at(who[i].first);
-        std::uint32_t placed = (who[i].second << 8) | gxvk::kEntryPlaced;
-        // A writer may retire it meanwhile (any thread): then its taking back lets the copy go.
-        if (!e || !e->word.compare_exchange_strong(placed, (who[i].second << 8) | gxvk::kEntryMade, std::memory_order_acq_rel)) continue;
-        let_go_locked(*e);
+        gxvk::Place was;
+        // Not one a draw of the pool's bound since it was read as idle, which names its copy for some flips yet; nor one a
+        // writer retired (any thread), whose taking back lets the copy go.
+        if (!e || !gxvk::let_go_idle(*e, who[i].second, copies[i].last, was)) continue;
+        give_back_locked(was, e->bytes);
         dropped += copies[i].bytes;
         g_dropped.fetch_add(1, std::memory_order_relaxed);
         g_dropped_bytes.fetch_add(copies[i].bytes, std::memory_order_relaxed);
@@ -468,19 +462,12 @@ int place_in_place_locked(BufferEntry& e, std::uint32_t handle) {
         e.room_retry_flip = g_cur_flip + kRoomHoldFlips;
         return gxvk::kFallNoSource;
     }
-    e.vk_buffer = reinterpret_cast<std::uint64_t>(l.buffer);
-    e.vk_offset = l.offset;
-    e.block = gxvk::kInPlaceBlock;
     e.placed_serial = g.flushes;
     e.last_flip.store(g_import_tick.load(std::memory_order_relaxed), std::memory_order_relaxed);
     if (compare_mode()) {
         e.hash = hle_kernel_va_mapped(e.memory, e.bytes) ? hash_bytes(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e.memory)), e.bytes) : 0;
     }
-    std::uint32_t want = (gen << 8) | gxvk::kEntryMade;
-    if (!e.word.compare_exchange_strong(want, (gen << 8) | gxvk::kEntryPlaced, std::memory_order_acq_rel)) {
-        let_go_locked(e);
-        return gxvk::kFallRetired;
-    }
+    if (!gxvk::place(e, gen, {reinterpret_cast<std::uint64_t>(l.buffer), l.offset, gxvk::kInPlaceBlock})) return gxvk::kFallRetired;
     e.room_refused = false;
     PlacedIn& in = g_in_place[e.vk_buffer];
     if (in.who.size() >= in.sweep_at) go_through(in, e.vk_buffer, [](BufferEntry&, const auto&) {});
@@ -505,7 +492,8 @@ int place_locked(BufferEntry& e, std::uint32_t handle) {
         g_over_budget.fetch_add(1, std::memory_order_relaxed);
         return gxvk::kFallBudget;
     }
-    if (!pool_place_locked(e.bytes, e)) {
+    gxvk::Place at;
+    if (!pool_place_locked(e.bytes, at)) {
         if (g_room_retry) {  // kept made: placed by a binding once there is room
             g_room_refused.fetch_add(1, std::memory_order_relaxed);
             e.room_refused = true;
@@ -515,22 +503,21 @@ int place_locked(BufferEntry& e, std::uint32_t handle) {
         gxvk::retire(index, gen, gxvk::kRetireNoRoom);
         return gxvk::kFallNoRoom;
     }
-    if (!fill_locked(e, handle)) {
-        let_go_locked(e);
+    if (!fill_locked(e, at, handle)) {
+        give_back_locked(at, e.bytes);
         gxvk::retire(index, gen, gxvk::kRetireNoSource);
         return gxvk::kFallNoSource;
     }
     e.placed_serial = g.flushes;
-    std::uint32_t want = (gen << 8) | gxvk::kEntryMade;
-    if (!e.word.compare_exchange_strong(want, (gen << 8) | gxvk::kEntryPlaced, std::memory_order_acq_rel)) {
-        let_go_locked(e);  // retired while it was placed: the range goes back once this recording has run
+    if (!gxvk::place(e, gen, at)) {
+        give_back_locked(at, e.bytes);  // retired while it was copied: the range goes back once this recording has run
         return gxvk::kFallRetired;
     }
     if (e.room_refused) {
         e.room_refused = false;
         g_room_placed_later.fetch_add(1, std::memory_order_relaxed);
     }
-    const Block& bl = g_blocks[static_cast<std::size_t>(e.block)];
+    const Block& bl = g_blocks[static_cast<std::size_t>(at.block)];
     g_placed[bl.host].fetch_add(1, std::memory_order_relaxed);
     g_placed_bytes[bl.host].fetch_add(e.bytes, std::memory_order_relaxed);
     if (g_budget) g_placed_list.emplace_back(index, gen);

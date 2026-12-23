@@ -224,7 +224,7 @@ void buffer_made(std::uint64_t holder, std::uint64_t memory, std::uint32_t bytes
             e.retired_why.store(0, std::memory_order_relaxed);
             e.vk_buffer = 0;
             e.vk_offset = 0;
-            e.block = -1;
+            e.block = kNoBlock;
             e.placed_serial = 0;
             e.room_refused = false;
             e.room_retry_flip = 0;
