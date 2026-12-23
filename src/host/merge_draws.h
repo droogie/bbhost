@@ -29,7 +29,9 @@
 // and an offset. So the first does both. It is drawn at the second's place, with the second's line in its pixel shader in
 // the place of its own alpha (with_alpha below). The depth and the two numbers come from the second draw's own descriptor
 // set, bound beside the first's. The reasons are the ones above with the two draws changed about: the second reads each
-// pixel's own texel of the depth, and what it computes is worked out and put out here by the same operations.
+// pixel's own texel of the depth, and what it computes is worked out and put out here by the same operations. (But for a
+// depth that is not a number, with nothing in the digits a 16-bit float keeps: it comes out infinite. A depth buffer holds
+// none.)
 //
 // The rewrite is checked by tests/merge_draws_test.cpp, and the two ways of drawing against each other on a device by
 // tests/merge_draws_gpu_test.cpp.

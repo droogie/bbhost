@@ -580,6 +580,7 @@ bool depth_taken(std::uint32_t w, std::uint32_t h, std::uint32_t dw, std::uint32
 
 // The mix, and the alpha over it, their halves made by the device or by arithmetic. The cases that failed.
 int mix_pairs(bool halves) {
+    static const bool every_nan = std::getenv("MERGE_DRAWS_TEST_EVERY_NAN") != nullptr;  // (what the note below says, seen)
     const Words mix = halves ? Words(std::begin(k_merge_draws_mix_half_frag_spv), std::end(k_merge_draws_mix_half_frag_spv))
                              : Words(std::begin(k_merge_draws_mix_frag_spv), std::end(k_merge_draws_mix_frag_spv));
     const Words focus = halves ? Words(std::begin(k_merge_draws_focus_half_frag_spv), std::end(k_merge_draws_focus_half_frag_spv))
@@ -632,7 +633,9 @@ int mix_pairs(bool halves) {
             std::uniform_real_distribution<float> unit(0.0f, 1.0f);
             auto* d = reinterpret_cast<float*>(in.map + depth_at);
             for (std::size_t k = 0; k < deep; ++k) {
-                const auto any = static_cast<std::uint32_t>(r());
+                auto any = static_cast<std::uint32_t>(r());
+                // (No NaN with nothing in the digits a half keeps: the cut makes an infinity of it. A depth buffer holds none.)
+                if ((any & 0x7fffe000u) == 0x7f800000u && (any & 0x1fffu) && !every_nan) any |= 1u << 22;
                 if (bits) std::memcpy(&d[k], &any, 4);
                 else d[k] = 1000.0f * unit(r) * unit(r);
             }
@@ -672,9 +675,15 @@ int mix_pairs(bool halves) {
                 const std::uint16_t* p = t + k * 4;
                 for (const int way : {kOne, kAside}) differ[way] += std::memcmp(p, p + static_cast<std::size_t>(way) * n * 4, 8) != 0;
                 stained += p[0] == 0x3a00 && p[1] == 0x3400 && p[2] == 0x3800;
+                const std::size_t x = (k % w * 2 + 1) * dw / (w * 2), y = (k / w * 2 + 1) * dh / (h * 2);
+                if (const std::uint16_t* q = p + kOne * n * 4; std::memcmp(p, q, 8) != 0 && differ[kOne] <= 3) {
+                    std::uint32_t deep_bits;
+                    std::memcpy(&deep_bits, &d[y * dw + x], 4);
+                    std::fprintf(stderr, "  %zu, %zu: %04x %04x %04x %04x in two draws, %04x %04x %04x %04x in one, its depth %08x\n", k % w, k / w, p[0], p[1], p[2], p[3], q[0],
+                                 q[1], q[2], q[3], deep_bits);
+                }
                 if (bits) continue;
                 // What the pair itself leaves in the alpha: the pixel's own depth's, to a half's last bit or two.
-                const std::size_t x = (k % w * 2 + 1) * dw / (w * 2), y = (k / w * 2 + 1) * dh / (h * 2);
                 const float want = std::fma(focus_at[0], d[y * dw + x], focus_at[1]);
                 alpha += !(std::fabs(half_value(p[3]) - want) <= std::fabs(want) / 512 + 1e-6f);
             }
