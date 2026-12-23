@@ -471,6 +471,7 @@ std::uint64_t g_splits = 0;  // draws split (DrawCmds::split; under g.mu), for t
 // unless that next record is a draw that covers all it wrote (DrawCmds::draw_over), which leaves it out.
 struct HeldCall {
     bool on = false;
+    const void* pair = nullptr;  // whose first draw it is: only that pair's second leaves it out
     stream::HeldDraw call{};
     HeldDraws counts;
 } g_held;
@@ -2545,12 +2546,13 @@ void DrawCmds::publish() {
     if (held_ && !hold) p.draw = true;
     held_ = false;
     const bool over = std::exchange(over_, false);
+    const void* const pair = std::exchange(pair_, nullptr);
     if (part_) {  // a run part's: the command processor appends it at the join
         part_ = false;
         return;
     }
     if (g_open == this) g_open = nullptr;
-    if (over && g_held.on) {  // nothing came between: this packet's draw covers what the one before was to draw
+    if (over && held(pair)) {  // nothing came between: this packet's draw covers what the one before was to draw
         g_held.on = false;
         ++g_held.counts.left_out;
     }
@@ -2561,6 +2563,7 @@ void DrawCmds::publish() {
     if (hold) {
         g_held.call = {p.call.kind == DrawCall::kIndexed ? 1u : 0u, p.call.count, p.call.instances, p.call.vertex_offset};
         g_held.on = true;
+        g_held.pair = pair;
         ++g_held.counts.held;
     }
     publish_block(false);
@@ -2833,7 +2836,7 @@ void DrawCmds::draw(const DrawCall& call) {
     p.call = call;
 }
 
-bool DrawCmds::draw_held(const DrawCall& call) {
+bool DrawCmds::draw_held(const DrawCall& call, const void* pair) {
     DrawPacket* const p = static_cast<DrawPacket*>(packet_);
     if (!p || part_ || (call.kind != DrawCall::kDirect && call.kind != DrawCall::kIndexed) || call.query_pool || call.query_pipeline) {
         draw(call);
@@ -2841,16 +2844,18 @@ bool DrawCmds::draw_held(const DrawCall& call) {
     }
     p->call = call;
     held_ = true;  // (publish() keeps it back)
+    pair_ = pair;
     return true;
 }
 
-void DrawCmds::draw_over(const DrawCall& call) {
+void DrawCmds::draw_over(const DrawCall& call, const void* pair) {
     draw(call);
     // (Not where this packet copies an image first: that may read what the draw before was to write.)
     over_ = packet_ && !part_ && !static_cast<const DrawPacket*>(packet_)->nregions;
+    pair_ = pair;
 }
 
-bool DrawCmds::held() { return g_held.on; }
+bool DrawCmds::held(const void* pair) { return g_held.on && g_held.pair == pair; }
 const HeldDraws& DrawCmds::held_counts() { return g_held.counts; }
 
 // Native+'s HDR draw of a composite (host/nativeplus.h): the draw again with `second` bound - the

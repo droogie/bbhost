@@ -28044,7 +28044,7 @@ bool merge_second_locked(MergedDraws& m, const DrawState& s, const GpuDraw& d, c
     const char* const why = m.mix ? merge_depth_refusal_locked(m, s, d, pl, vi, stages, gx, detail)
                                   : merge_second_refusal_locked(s, d, pl, vi, stages, gx[0], m.image_at, detail);
     if (why) return m.drawn_apart(why, detail);
-    return DrawCmds::held() || m.drawn_apart("something recorded between them", DrawCmds::held_counts().last_before);
+    return DrawCmds::held(&m) || m.drawn_apart("something recorded between them", DrawCmds::held_counts().last_before);
 }
 
 // The variant the draw whose stages draw for both is bound with, and what its pipeline for the pair is made with. That is asked
@@ -32080,7 +32080,7 @@ static bool draw_impl(const GpuDraw& d) {
     if (by_regions) bind_vk = tiles_pipeline_of(*bind_pl);  // (there: asked above, and none goes)
     // The pair's second: for both only with the first's call still kept back - nothing has been recorded since. (Its own
     // pipeline draws the alpha alone, and reads nothing of the scene's view in its image's place, nor the mix's numbers.)
-    if (for_both && !DrawCmds::held()) for_both = pair->drawn_apart("something recorded between them", DrawCmds::held_counts().last_before);
+    if (for_both && !DrawCmds::held(pair)) for_both = pair->drawn_apart("something recorded between them", DrawCmds::held_counts().last_before);
     const bool with_first = for_both && mix;
     if (for_both) bind_vk = tiles_pipeline_of(with_first ? *pair->bound : *bind_pl);
     if (pl.merge == kMergeSecond || pl.merge == kMergeMix) merge_bound(*pair, pl, *bind_pl, vertex_plan, s);
@@ -32614,9 +32614,9 @@ static bool draw_impl(const GpuDraw& d) {
     const auto put_call = [&](const DrawCall& call) {
         if (keep_back) {
             pair->call = call;
-            if (!cmds.draw_held(call)) pair->why = "the first draw's call not kept back";
+            if (!cmds.draw_held(call, pair)) pair->why = "the first draw's call not kept back";
         } else if (for_both) {
-            cmds.draw_over(with_first ? pair->call : call);
+            cmds.draw_over(with_first ? pair->call : call, pair);
             ++pair->as_one;
             if (g_merge_compare) {
                 t_merge_drawn = s.color[0]->base;

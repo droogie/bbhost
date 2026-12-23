@@ -3789,13 +3789,13 @@ public:
     void draw(const DrawCall& call);
     // The draw, its call kept back until the next thing goes into the stream or is recorded in place, which it then goes
     // ahead of: everything it binds is recorded where it stands. False, and drawn like any other, where it cannot be (no
-    // packet, a run part's, an indirect draw, a query around it).
-    bool draw_held(const DrawCall& call);
-    // A draw that writes every channel of every pixel the draw before it did, into the same target: a call still kept back
-    // when this packet goes into the stream is left out. Any record between the two has put it in, and this one draws over
-    // it: the same picture either way.
-    void draw_over(const DrawCall& call);
-    static bool held();  // a call is kept back now (under g.mu)
+    // packet, a run part's, an indirect draw, a query around it). `pair`: what it and the draw over it are the two draws of.
+    bool draw_held(const DrawCall& call, const void* pair = nullptr);
+    // A draw that writes every channel of every pixel the first of its pair did, into the same target: that one's call, if
+    // it is still kept back when this packet goes into the stream, is left out. Any record between the two has put it in,
+    // and this one draws over it: the same picture either way.
+    void draw_over(const DrawCall& call, const void* pair = nullptr);
+    static bool held(const void* pair);  // the call of `pair`'s first draw is kept back now (under g.mu)
     static const HeldDraws& held_counts();
     // Native+ HDR: after the draw, the same draw with `second` bound, then `restore` bound again
     // (a composite's HDR draw, host/nativeplus.h).
@@ -3830,6 +3830,7 @@ private:
     bool part_ = false;   // a run part's packet (start_reserved)
     bool fresh_ = false;  // its packet taken by start(), numbered in stream order: split() may take another
     bool held_ = false, over_ = false;  // draw_held, draw_over: what publish() does with the call, or with the one kept back
+    const void* pair_ = nullptr;        // ... and of which pair
 };
 // BBHOST_RUN_COMMIT (recorder.cpp): whether draws are recorded on the
 // recorder's thread (the forks need it); `n` packet numbers reserved for a

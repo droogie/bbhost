@@ -587,18 +587,19 @@ struct Arm {
     }
 
     // A draw whose call is kept back, then one over all it wrote, with nothing between them or with something: a draw
-    // beside it, a copy of the image, a submission, a command recorded in place. However the first call goes - ahead of
-    // what came, or left out - the image is the one the two draws leave, and the copy between them holds the first.
+    // beside it, one over another pair's first, a copy of the image, a submission, a command recorded in place. However
+    // the first call goes - ahead of what came, or left out - the image is the one the two draws leave, and the copy
+    // between them holds the first.
     void held_draw() {
         begin_pass();
-        const auto one = [&](const Rect& at, int how) {  // 0 plain, 1 its call kept back, 2 over the one before
+        const auto one = [&](const Rect& at, int how) {  // 0 plain, 1 its call kept back, 2 over the one before, 3 over another's
             const std::uint32_t x = rng.below(3), slot = rng.below(kSlots);
             DrawCmds c(true);
             const DrawCall call = scissored(c, at, x, slot);
             if (how == 1) {
-                c.draw_held(call);
-            } else if (how == 2) {
-                c.draw_over(call);
+                c.draw_held(call, this);
+            } else if (how >= 2) {
+                c.draw_over(call, how == 2 ? this : nullptr);
             } else {
                 c.draw(call);
             }
@@ -615,8 +616,9 @@ struct Arm {
             full_barrier(s);
             begin_pass();
         };
-        switch (rng.below(7)) {
+        switch (rng.below(8)) {
         case 0: one(rect(), 0); break;
+        case 4: one(rect(), 3); break;
         case 1: around([&] { to_buffer(); }); break;
         case 2:
             around([&] {
