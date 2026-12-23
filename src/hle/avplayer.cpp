@@ -121,6 +121,7 @@ struct Player {
     std::condition_variable ecv;
     std::deque<std::int32_t> events;
     bool equit = false;
+    bool closed_inside = false;  // closed from its own callback: event_thread frees the player (its thread only)
     std::uint64_t threads_at_source = 0;  // hle_threads_made() when the source was added (hold_ready)
 };
 
@@ -228,6 +229,10 @@ void event_thread_main(Player* p) {
         if (ev == kStateReady) hold_ready(*p);
         if (g_av_calls.load() < 80) host_log("avplayer: event %d delivered", ev);
         hle_call_guest6(p->init.event_callback, reinterpret_cast<std::int64_t>(p->init.event_object), ev, 0, 0, 0, 0);
+        if (p->closed_inside) {
+            delete p;
+            break;
+        }
     }
     hle_thread_leave_guest(tcb);
 }
@@ -245,18 +250,23 @@ void send_event(Player& p, std::int32_t event) {
     p.ecv.notify_all();
 }
 
-void stop_event_thread(Player& p) {
+// Before a closed player is freed. False when the close came from inside the
+// player's own callback: its thread still uses the player once that returns,
+// and frees it then.
+bool stop_event_thread(Player& p) {
     {
         std::lock_guard<std::mutex> lk(p.emu);
         p.equit = true;
         p.ecv.notify_all();
     }
-    if (!p.event_thread.joinable()) return;
+    if (!p.event_thread.joinable()) return true;
     if (p.event_thread.get_id() == std::this_thread::get_id()) {
-        p.event_thread.detach();  // closed from inside the callback
-    } else {
-        p.event_thread.join();
+        p.event_thread.detach();
+        p.closed_inside = true;
+        return false;
     }
+    p.event_thread.join();
+    return true;
 }
 
 // The game's allocator callbacks. Never called under g_mu: the allocator
@@ -850,9 +860,9 @@ GUEST_ABI int hle_av_close(std::uintptr_t h) {
     }
     // Outside g_mu: the delivery thread may be inside another AvPlayer call,
     // and the game's deallocator takes its own heap lock.
-    stop_event_thread(*p);
+    const bool ours = stop_event_thread(*p);
     release_buffers(*p);
-    delete p;
+    if (ours) delete p;
     return 0;
 }
 

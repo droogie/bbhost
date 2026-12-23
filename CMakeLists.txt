@@ -1811,6 +1811,12 @@ if(UNIX)
   add_executable(audio_crush_test tests/audio_crush_test.cpp src/host/audio_crush.cpp)
   target_include_directories(audio_crush_test PRIVATE src)
   add_test(NAME audio_crush_test COMMAND audio_crush_test)
+  # The movie player's events, and its close from inside one of them (tests/avplayer_events_test.cpp).
+  add_executable(avplayer_events_test tests/avplayer_events_test.cpp)
+  target_include_directories(avplayer_events_test PRIVATE src include)
+  target_link_libraries(avplayer_events_test PRIVATE pthread)
+  add_test(NAME avplayer_events_test COMMAND avplayer_events_test)
+  set_tests_properties(avplayer_events_test PROPERTIES TIMEOUT 60)
   # An occlusion query block's words (tests/query_block_test.cpp).
   add_executable(query_block_test tests/query_block_test.cpp)
   target_include_directories(query_block_test PRIVATE src)
