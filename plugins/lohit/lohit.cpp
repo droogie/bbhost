@@ -28,7 +28,7 @@
 // (sub_1c86b50) tests against the player's. A hook on
 // sub_1c8a150's entry flags for the draw (+0x130 bit 0x10) every part whose
 // +0x94 mask shares a group with the one the player stands on (the
-// first slot), and takes the flag off those it flagged the frame before: the
+// first slot), runs the function and takes the flag off them again: the
 // part stood on and its neighbours, one step out. A part whose lo-hit is not
 // loaded is not drawn (sub_1c832e0 needs +0xd8 = 6). With `whole_map` every
 // part is flagged: all the lo-hit the map has loaded.
@@ -134,7 +134,7 @@ extern "C" BB_PLUGIN_EXPORT const BbPluginInfo bb_plugin_info = {
     BB_PLUGIN_OPT_IN,
     "lohit",
     "Lo-Hit",
-    "0.6.2",
+    "0.6.3",
     "Kyo",
     "The map's lo-hit collision drawn in place of the map, with the effects showing over it.",
 };
@@ -718,10 +718,10 @@ void nav_switches() {
     put<std::uint8_t>(man + kNvmDrawNear, whole ? 0 : 1);
     g_nvm_set = man;
 }
-std::uint8_t g_flag_bit = kDrawLo;    // the flag g_flagged were given
-std::uint64_t g_flagged[4096];
-std::size_t g_n_flagged = 0;
+std::uint64_t g_flagged[4096];  // the parts flagged for the draw under way (the main thread)
+bool g_hit_draw_ours = false;   // that draw: on_hit_draw's own run of the function
 unsigned g_diag_calls = 0;
+bool g_said_forgotten = false;
 
 bool overlaps(std::uint64_t a, std::uint64_t b) {
     for (int k = 0; k < 4; ++k)
@@ -729,7 +729,8 @@ bool overlaps(std::uint64_t a, std::uint64_t b) {
     return false;
 }
 
-template <class F> void each_part(std::uint64_t whm, F&& f) {
+// The loaded parts as the hit manager has them: f(first, how many), array by array.
+template <class F> void each_array(std::uint64_t whm, F&& f) {
     const std::int32_t blocks = at<std::int32_t>(whm + 0x14);
     const std::uint64_t block = at<std::uint64_t>(whm + 0x18);
     for (std::int32_t b = 0; b < blocks && block; ++b) {
@@ -738,18 +739,30 @@ template <class F> void each_part(std::uint64_t whm, F&& f) {
         for (std::int32_t g = 0; g < groups && group; ++g) {
             const std::int32_t parts = at<std::int32_t>(group + 0xb8 * g + 0x78);
             const std::uint64_t part = at<std::uint64_t>(group + 0xb8 * g + 0x80);
-            for (std::int32_t k = 0; k < parts && part; ++k) f(part + static_cast<std::uint64_t>(kPartSize) * k);
+            if (parts > 0 && part) f(part, static_cast<std::uint64_t>(parts));
         }
     }
 }
 
-void set_draw(std::uint64_t part, bool on) {
-    std::uint8_t* flags = reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(part + kFlags));
-    *flags = on ? (*flags | g_flag_bit) : (*flags & ~g_flag_bit);
+template <class F> void each_part(std::uint64_t whm, F&& f) {
+    each_array(whm, [&](std::uint64_t first, std::uint64_t n) {
+        for (std::uint64_t k = 0; k < n; ++k) f(first + kPartSize * k);
+    });
 }
 
-// sub_1c8a150's entry (the main thread): last frame's neighbours unflagged,
-// this frame's flagged (with `whole_map`, every part).
+bool loaded_part(std::uint64_t whm, std::uint64_t part) {
+    bool there = false;
+    each_array(whm, [&](std::uint64_t first, std::uint64_t n) {
+        there = there || (part >= first && part - first < n * kPartSize && (part - first) % kPartSize == 0);
+    });
+    return there;
+}
+
+void set_draw(std::uint64_t part, std::uint8_t flag, bool on) {
+    std::uint8_t* flags = reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(part + kFlags));
+    *flags = static_cast<std::uint8_t>(on ? *flags | flag : *flags & ~flag);
+}
+
 // ---- The navmesh, built once ----
 //
 // The navmesh viewer (0x21d5960: drawer, ?, the navmesh instance, options -
@@ -991,14 +1004,32 @@ void sweep_navs(std::uint32_t now, std::size_t& kept, std::size_t& gone) {
     }
 }
 
+// sub_1c8a150's entry (the main thread): the neighbours of the part stood on
+// (with `whole_map`, every part) flagged, the function run, and the flags off
+// again as soon as it is through, as it takes off those of its own two parts.
+// They must not stay on for the next frame to take off: a map change frees the
+// parts between two frames, and a bit of whatever lay there by then was
+// cleared (up to 0.6.2: a crash now and then on the way into another area).
+//
+// Its own two are the part stood on and the one before it, which the hit
+// manager remembers (+0x2de8, +0x2df0) past the end of the part before: a
+// block's parts are freed when it is unloaded, with the player on one part
+// of the next. The game has the display off and never looks. With it on, a
+// part that is not loaded any more is forgotten first.
 int on_hit_draw(BbHookCtx* ctx, void*) {
+    if (g_hit_draw_ours) return 0;
     g_main_frame.fetch_add(1, std::memory_order_relaxed);
     const std::uint64_t whm = ctx->arg[0];
+    for (const std::uint64_t slot : {whm + 0x2de8, whm + 0x2df0}) {
+        const std::uint64_t part = whm ? at<std::uint64_t>(slot) : 0;
+        if (part && !loaded_part(whm, part)) {
+            put<std::uint64_t>(slot, 0);
+            if (!g_said_forgotten) api->log("lohit: the part stood on a while ago is not loaded any more: its flags are left alone");
+            g_said_forgotten = true;
+        }
+    }
     const std::uint64_t standing = whm ? at<std::uint64_t>(whm + 0x2de8) : 0;
     sweep_meshes();
-    for (std::size_t i = 0; i < g_n_flagged; ++i) set_draw(g_flagged[i], false);
-    g_n_flagged = 0;
-    g_flag_bit = g_hi.load(std::memory_order_relaxed) ? kDrawHi : kDrawLo;
     nav_switches();
     if (!standing || g_nav.load(std::memory_order_relaxed)) return 0;
     if (g_diag > 0 && ++g_diag_calls % 120 == 0) {
@@ -1014,14 +1045,25 @@ int on_hit_draw(BbHookCtx* ctx, void*) {
                  "across %d", total, loaded, n74, n94, cross);
     }
     const bool whole = g_whole_map.load(std::memory_order_relaxed);
+    const std::uint8_t flag = g_hi.load(std::memory_order_relaxed) ? kDrawHi : kDrawLo;
+    std::size_t n = 0;
     each_part(whm, [&](std::uint64_t part) {
-        if (part == standing || g_n_flagged == sizeof g_flagged / sizeof g_flagged[0]) return;
+        if (part == standing || n == sizeof g_flagged / sizeof g_flagged[0]) return;
         if (!whole && !overlaps(part + kMaskOffset, standing + kMaskOffset)) return;
-        if (at<std::uint8_t>(part + kFlags) & g_flag_bit) return;  // flagged by the game (its other slot)
-        set_draw(part, true);
-        g_flagged[g_n_flagged++] = part;
+        set_draw(part, flag, true);
+        g_flagged[n++] = part;
     });
-    return 0;
+    if (!n) return 0;
+    BbCallRegs r{};
+    std::memcpy(r.arg, ctx->arg, sizeof r.arg);
+    std::memcpy(r.xmm, ctx->xmm, sizeof r.xmm);
+    g_hit_draw_ours = true;
+    const bool ran = api->call_guest(kHitDraw, &r) == 0;
+    g_hit_draw_ours = false;
+    for (std::size_t i = 0; i < n; ++i) set_draw(g_flagged[i], flag, false);
+    if (!ran) return 0;
+    ctx->ret = r.ret;
+    return 1;
 }
 
 // ---- The sites ----
