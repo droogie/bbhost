@@ -473,9 +473,9 @@ struct GfxPipeline {
     // next) of constant buffer `velo_cb`. 0: none, 1: the camera's full-screen
     // pass, 2: a mesh's own, 3: the camera's pass with the camera still (no
     // motion written, no scale), 4: the motion blur's dilation (it reads the
-    // map: the upscaler takes its copy first).
+    // map: the upscaler takes its copy first). Found as the pipeline is named
+    // (velo_classify), before any thread can look it up.
     std::uint8_t velo = 0, velo_cb = 0, velo_dw = 0;
-    bool velo_known = false;  // classified (velo_classify)
     // A mesh velocity pass's vertex stage: the constant buffer holding its two
     // matrices (velo_previous_locked); -1 not found yet (velo_mat_tries so
     // far), -2 none.
@@ -8067,7 +8067,6 @@ std::uint32_t velo_variant(const std::string& ps_name) {
 // the motion blur's dilation (MotionBlurDilateVelocity), which reads the map
 // and writes its spread back into it.
 void velo_classify(GfxPipeline& pl) {
-    pl.velo_known = true;
     static const struct {
         const char* ps;
         std::uint8_t kind, cb, dw;
@@ -8110,6 +8109,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                                 const std::vector<bool>& vs_sampler_modes, const std::vector<bool>& ps_sampler_modes,
                                 bool cb_no_fallback, const VertexInputPlan* vertex_input, bool create = true, bool layout_only = false) {
     pl.name = vs_name + "+" + ps_name;
+    velo_classify(pl);
     pl.shadow_blur = post_tiles_mode() != post_tiles::kWhole && pl.name == kShadowBlur;
     pl.glow = glow_regions_mode() != glow_regions::kWhole ? glow_pass_named(pl.name) : 0;
     pl.merge = merge_draw_asked(pl.name);
@@ -30189,7 +30189,6 @@ static bool draw_impl(const GpuDraw& d) {
         const bool camera = st == 0 && !gate && s.depth && ((g_upscale.depth && s.depth->base == g_upscale.depth) || ssr_read) && !s.rect &&
                             meta.buffers.size() <= 16 && pl.velo != 2 && (motion || cut_read || hooks_read || ssr_read);
         // A pass of the game's velocity map: its scale's constant buffer.
-        if (st == 1 && !pl.velo_known) velo_classify(pl);
         const bool velo = st == 1 && pl.velo && pl.velo != 4 && s.color[0] && pl.velo_cb < meta.buffers.size() &&
                           meta.buffers.size() <= 16 && upscale_motion_on();
         // The game's reflections given the frame's jitter (ssr_unjitter_locked),
