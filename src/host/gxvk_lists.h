@@ -40,18 +40,24 @@ inline bool census() { return g_census; }
 // (host/cache_rw.h) - splice and segments, below. Its threads:
 // BBHOST_GXVK_LIST_THREADS, else pool_threads_for the hardware threads the
 // process may run on (host_cpu_threads: its affinity) - 2 on 16 or more, 1 on
-// 8-15, none below (the pool off). Read before any of the game's code runs.
+// 6-15, none below (the pool off). Read before any of the game's code runs.
 // 0 off, 5 segments, 6 segments-compare. Settled once the device is chosen
 // (settle): 0 until then.
 extern std::atomic<int> g_pool_mode;
 inline int pool_mode() { return g_pool_mode.load(std::memory_order_relaxed); }
-int pool_threads();             // 0 when the pool is off (or may not run: no switch, fewer than 8 hardware threads)
+int pool_threads();             // 0 when the pool is off (or may not run: no switch, fewer than kPoolMinCpus hardware threads)
 // The pool's threads by default for a process that may run on `threads`
 // hardware threads. Counted from the affinity, not the machine
 // (std::thread::hardware_concurrency, which ignores it: 80 under a 4-CPU
 // affinity on two Xeon Gold 6230), so a process confined by a taskset, numactl,
 // `start /affinity` or a job object gets what a machine of that size gets.
-constexpr int pool_threads_for(unsigned threads) { return threads >= 16 ? 2 : threads >= 8 ? 1 : 0; }
+// From six threads on since v0.2.42 (eight before): under Windows on an RTX
+// 3070 Ti Laptop GPU, uncapped, alternating runs, one pool thread on six ran
+// level where the GPU was the limit (1080p, the slowest 1% of frames 17-28%
+// shorter) and +15.9%, -5.5% and +6.1% where the processor was (640x360, 5-28%
+// shorter); on four 2.6-7.2% slower and no steadier.
+constexpr unsigned kPoolMinCpus = 6;
+constexpr int pool_threads_for(unsigned threads) { return threads >= 16 ? 2 : threads >= kPoolMinCpus ? 1 : 0; }
 inline bool pool() { return pool_mode() != 0; }
 
 // Stage 4b.1b, which the segments are built on (on whenever the pool is): the

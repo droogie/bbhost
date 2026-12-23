@@ -1192,7 +1192,7 @@ int main() {
         check(default_off(true, false, false, 60, false, true) == kDefaultOffIntegrated && default_off(false, false, true, 30, false, true) == kDefaultOffSmall,
               "Windows' default at 60 on with an integrated GPU or small video memory refused", 8, 60);
         // The threads keep nothing off (since 2026-11-09): the pool takes the threads the process's CPUs give it - one
-        // from 8, none under 8 (the homes alone) - host/gxvk_lists.h pool_threads_for.
+        // from 6, none under 6 (the homes alone) - host/gxvk_lists.h pool_threads_for.
         check(default_off(true, false, false, 960, false, false) == kDefaultOffIntegrated && default_off(false, true, false, 960, false, false) == kDefaultOffTight &&
                   default_off(false, false, true, 960, false, false) == kDefaultOffSmall,
               "off on an integrated GPU, with tight or small video memory", 0, 0);

@@ -1445,7 +1445,7 @@ before it marked.)
 Unset, the switch follows the constant buffers' homes: segments where the
 homes bind by handle, off elsewhere (a discrete card with tight memory) with
 the reason in the log;
-the pool needs 8 hardware threads or more.
+the pool needs 6 hardware threads or more.
 `BBHOST_GXVK_LISTS=segments-compare` draws everything in order and compares
 each draw of a segment that would have been spliced with its commit. On an RTX
 4070 with the homes on, uncapped, the command processor's time a flip fell
@@ -1467,8 +1467,8 @@ Steam Deck; `BBHOST_GXVK_HOMES_APU`, below), and since v0.2.42 under Windows
 too, the segments with them (the pool on a smaller integrated GPU, below), as
 on an integrated GPU with 8 GiB of video memory or more under both. The pool
 takes its threads from the CPUs the process may run on (its CPU affinity, so a
-`taskset` counts): two from 16 hardware threads, one from 8, none under 8,
-where the homes go on alone. With fewer threads the old path's command
+`taskset` counts): two from 16 hardware threads, one from 6 (from 8 until
+v0.2.42), none under 6, where the homes go on alone. With fewer threads the old path's command
 processor competes with the game's own, and the homes win more: with the game confined to 8, 6 and 4 hardware threads of an RTX 4070's
 Xeon (uncapped, alternating runs) they ran Old Yharnam 51%, 9.0% and 1.4%
 faster than the old path, Central Yharnam 5.1%, 5.5% and 2.8%, the sewer pit
@@ -1476,7 +1476,14 @@ faster than the old path, Central Yharnam 5.1%, 5.5% and 2.8%, the sewer pit
 Windows on an RTX 3070 Ti Laptop GPU with the game on 8 hardware threads
 (`start /affinity FF`) the default ran Old Yharnam 42% faster than the run
 commit and the other four places 3.2-6.3%, the process 19-51 points of CPU
-lower but at Old Yharnam. On Linux at 60 and below the frame
+lower but at Old Yharnam. With six (`/affinity 555`, six cores) one pool thread
+beside the homes, uncapped, against the homes alone: at 1080p, where the GPU
+was the limit, Old Yharnam, Central Yharnam and the Nightmare of Mensis within
+1.3% and the 99th percentile 9.7, 8.4 and 11.0 -> 8.0, 7.0 and 7.9 ms; at
+640x360, where the processor was, +15.9%, -5.5% and +6.1% and 9.5, 7.3 and 10.3
+-> 6.8, 6.9 and 7.8 ms. (At Central Yharnam the pool's duty found resting 3-6%
+faster and its frames less even, and kept working.) With four the pool thread
+ran 2.6-7.2% slower at 1080p with the same slowest frames, so none is started. On Linux at 60 and below the frame
 waits for its limit anyway: the pool rests at the cap, and the homes cost
 nothing measured there (`BBHOST_GXVK_HOMES_RATE`, below). On Windows, where the run commit is on by default, the
 homes take its place at any frame rate: the run commit gives way to them and

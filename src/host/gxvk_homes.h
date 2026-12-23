@@ -132,7 +132,7 @@ Mode env_mode();
 // memory only at 1), and an integrated GPU (BBHOST_GXVK_HOMES_APU unset or 1: a
 // smaller one since v0.2.40 and v0.2.42, one with room since v0.2.42) - with the pool's threads from the process's
 // CPUs (host/gxvk_lists.h pool_threads_for: two from 16 hardware threads, one
-// from 8, none under 8 - the homes alone there), and a frame rate above 60 (a
+// from 6, none under 6 - the homes alone there), and a frame rate above 60 (a
 // fixed rate above 60, or Display-Limited on a display above 60 Hz) where the
 // run commit is not on by the platform's default. On an RTX 4070 uncapped they took
 // the command processor's time a flip down 27-31% and the frame rate up 6.5%

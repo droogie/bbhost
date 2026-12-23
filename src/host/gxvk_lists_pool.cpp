@@ -502,7 +502,7 @@ void settle(bool homes_bind, const char* homes_why, const char* refused) {
         if (env < 0) {
             // Unset: stage 4b.2's segments where the homes bind by handle (their spliced share needs them), off elsewhere.
             if (!n) {
-                host_log("gxvk-lists: segments off - %u hardware threads, the pool needs 8 or more", hw);
+                host_log("gxvk-lists: segments off - %u hardware threads, the pool needs %u or more", hw, kPoolMinCpus);
             } else if (!homes_bind) {
                 // (No why: the homes are off by their default, whose line said why and names both switches.)
                 if (homes_why) host_log("gxvk-lists: segments off - %s (BBHOST_GXVK_LISTS=segments: on all the same)", homes_why);
