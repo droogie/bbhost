@@ -1416,8 +1416,8 @@ recording that last placed in a segment to have run. (Until 2026-11-13 a pool
 thread kept a chunk of the shared ring until it was full - across a rest at a
 frame cap too - and could write over tables the ring had handed out since.)
 Unset, the switch follows the constant buffers' homes: segments where the
-homes bind by handle, off elsewhere (a discrete card with tight memory, an
-integrated GPU with 8 GiB of video memory or more) with the reason in the log;
+homes bind by handle, off elsewhere (a discrete card with tight memory) with
+the reason in the log;
 the pool needs 8 hardware threads or more.
 `BBHOST_GXVK_LISTS=segments-compare` draws everything in order and compares
 each draw of a segment that would have been spliced with its commit. On an RTX
@@ -1431,17 +1431,18 @@ constant buffers' homes - and with them the segments and the copy-back
 captures they take - are on by default with a graphics card with room, or one
 with small video memory that has 5,000 MiB or more free at the start, and
 since v0.2.40 with less free too, the homes then in host memory
-(`BBHOST_GXVK_HOMES_SMALL`, below) - not on an integrated GPU, nor with tight
+(`BBHOST_GXVK_HOMES_SMALL`, below) - not with tight
 memory unless `BBHOST_GXVK_HOMES_SMALL=1` - at any frame rate since v0.2.40; before it, under Linux, only where the frame rate could
 gain from them, above 60 (a fixed rate above 60, or Display-Limited on a
 display above 60 Hz), which `BBHOST_GXVK_HOMES_RATE=0` keeps. Since v0.2.40
 the homes are also on by default on a smaller integrated GPU under Linux (a
 Steam Deck; `BBHOST_GXVK_HOMES_APU`, below), and since v0.2.42 under Windows
-too, the segments with them (the pool on a smaller integrated GPU, below). The pool takes its threads from the CPUs the process may run on
-(its CPU affinity, so a `taskset` counts): two from 16 hardware threads, one
-from 8, none under 8, where the homes go on alone. With fewer threads the old
-path's command processor competes with the game's own, and the homes win
-more: with the game confined to 8, 6 and 4 hardware threads of an RTX 4070's
+too, the segments with them (the pool on a smaller integrated GPU, below), as
+on an integrated GPU with 8 GiB of video memory or more under both. The pool
+takes its threads from the CPUs the process may run on (its CPU affinity, so a
+`taskset` counts): two from 16 hardware threads, one from 8, none under 8,
+where the homes go on alone. With fewer threads the old path's command
+processor competes with the game's own, and the homes win more: with the game confined to 8, 6 and 4 hardware threads of an RTX 4070's
 Xeon (uncapped, alternating runs) they ran Old Yharnam 51%, 9.0% and 1.4%
 faster than the old path, Central Yharnam 5.1%, 5.5% and 2.8%, the sewer pit
 6.7%, 4.2% and 5.1%, the slowest frames no slower. Under
@@ -1473,16 +1474,17 @@ level, the GPU's time 2.6% longer), no image pushed to host memory.
 **The setups the rule left on the old path: one switch each
 (`BBHOST_GXVK_HOMES_RATE`, `_APU`, `_SMALL`).** Linux at 60 fps and below
 (until v0.2.40), a card under 5,000 MiB free (until v0.2.40), a card with
-tight memory and an integrated GPU (but a smaller one: under Linux since
-v0.2.40, under Windows since v0.2.42) keep the path before the homes by
-default: each of their constant buffers is resolved through copy versions,
+tight memory (to this day) and an integrated GPU (a smaller one until v0.2.40
+under Linux and v0.2.42 under Windows, one with room until v0.2.42) kept the path before the homes by
+default: each of their constant buffers was resolved through copy versions,
 twins and pending GPU writes on the command processor (and under Windows the
 run commit is on there). Each has a switch: 0 the rule before, 1 its homes on by default
 there, 2 (or `compare`) its homes made there in compare mode - today's path
 bound, each binding checked against the home's mirror. Unset, the rate's is 1
 since v0.2.40, `_SMALL`'s 1 since v0.2.40 under 5,000 MiB free (0 with tight
-memory) and `_APU`'s 1 on a smaller integrated GPU (a Steam Deck; since
-v0.2.40 under Linux, v0.2.42 under Windows), 0 elsewhere. Measured with alternating runs on an RTX 4070 (Linux) and the
+memory) and `_APU`'s 1 on an integrated GPU (a smaller one, such as a Steam
+Deck, since v0.2.40 under Linux and v0.2.42 under Windows; one with room since
+v0.2.42). Measured with alternating runs on an RTX 4070 (Linux) and the
 laptop's RTX 3070 Ti and Radeon 680M (Windows):
 - `BBHOST_GXVK_HOMES_RATE=1` (the default since v0.2.40), Linux at 60 fps
   and below, the pool resting at the cap: at a true 60 at Old Yharnam, the Nightmare of Mensis, Cainhurst's
@@ -1504,9 +1506,19 @@ laptop's RTX 3070 Ti and Radeon 680M (Windows):
   APU's power the same, the command processor's time the same but at Central
   Yharnam at 60 (+0.15-0.25 ms), for 112 MiB of host memory: on by default on
   a smaller integrated GPU under Linux since v0.2.40, and under Windows since
-  v0.2.42, with the pool (below). An integrated GPU with 8 GiB of video memory
-  or more keeps them off by default until they are measured there;
-  `BBHOST_GXVK_HOMES_APU=1` turns them on, `=0` off.
+  v0.2.42, with the pool (below). On an integrated GPU with 8 GiB of video
+  memory or more they are on by default since v0.2.42, with the pool, whose
+  draws bind GX's buffers' copies in video memory there: the 680M as it is
+  (10.8 GiB), against the run commit, ran the same at 960x540 uncapped, where
+  its GPU is the limit (Old Yharnam 75.1 and 74.9 fps, Central Yharnam 70.1 and
+  69.6, the Nightmare of Mensis 59.1 and 59.6), its slowest frames (the 99th
+  percentile) down from 17.4, 17.5 and 20.2 ms to 14.7, 15.4 and 18.1. At
+  640x360, its GPU still the limit, it ran 88.2, 80.7 and 67.6 fps instead of
+  88.5, 81.2 and 69.3, the slowest frames 12.5, 13.4 and 16.1 ms instead of
+  15.0, 14.9 and 17.8, and the command processor's thread was busy 41, 37 and
+  30% of the time instead of 70, 59 and 56. (In v0.2.35 a Radeon 8060S had run
+  Central Yharnam uncapped 2-6% slower with them.) `BBHOST_GXVK_HOMES_APU=0`
+  turns them off, `=1` on.
 - `BBHOST_GXVK_HOMES_SMALL=1`, a discrete card under 5,000 MiB free or with
   tight memory, its homes in host memory - unset, the same since v0.2.40 under
   5,000 MiB free (`=0` the switch back), while a card with tight memory (all
@@ -1951,9 +1963,9 @@ processor there 3.8% against 7.4%); on a Steam Deck the same three places at
 share of the CPU 0.4-0.8 points higher.
 
 **The run commit's duty (`BBHOST_RUN_COMMIT_REST`).** Where Windows' default
-keeps the run commit - an integrated GPU with 8 GiB of video memory or more,
-tight memory, and with `BBHOST_GXVK_HOMES_SMALL=0` a card under 5,000 MiB
-free - the same rule decides when it forks a run's parts, without the
+keeps the run commit - tight memory, and with `BBHOST_GXVK_HOMES_SMALL=0` a
+card under 5,000 MiB free, or with `BBHOST_GXVK_HOMES_APU=0` an integrated
+GPU - the same rule decides when it forks a run's parts, without the
 frame-rate experiments: it rests while a cap holds the frame and while the
 frame is the GPU's, and works anywhere else, as it did. Resting, no run is
 forked: the command processor draws every draw in order and the run commit's
@@ -2210,8 +2222,9 @@ instead - the homes touching each 4 KiB page as an immutable list swapped by
 pointer, freed once no reader can hold it, a run of changes seen whole or not
 at all - and change nothing. A home ends with its buffer, and a buffer made past the
 pool's budget (128 MiB, `BBHOST_GXVK_HOMES_BUDGET_MB`) takes today's path for
-its life. Off on an integrated GPU (but a smaller one, since v0.2.40 under
-Linux and v0.2.42 under Windows: `BBHOST_GXVK_HOMES_APU`); with small video memory under 5,000
+its life. On an integrated GPU by default too (a smaller one since v0.2.40
+under Linux and v0.2.42 under Windows, one with room since v0.2.42; off with
+`BBHOST_GXVK_HOMES_APU=0`); with small video memory under 5,000
 MiB free at the start, unless a budget is given, in host memory since v0.2.40
 (in video memory, on a 4 GB card the pool's ~80 MiB pushed images into host
 memory), off with `BBHOST_GXVK_HOMES_SMALL=0`; from 5,000 MiB free (a 6 GB card) the

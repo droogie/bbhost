@@ -150,8 +150,7 @@ void census_constant_bound(std::uint64_t va, std::uint64_t bytes, std::uint64_t 
 // The exit report (gx_resources_report calls it).
 void census_report();
 
-// --- GX buffers by handle (BBHOST_GXVK_BUFFERS: the default, except on an integrated GPU or with
-// tight memory; 2 compares) ---
+// --- GX buffers by handle (BBHOST_GXVK_BUFFERS: the default, except with tight memory; 2 compares) ---
 //
 // A GX buffer the host can keep - immutable, or default with initial data;
 // no CPU access; bound as vertex or index data, and as nothing the GPU

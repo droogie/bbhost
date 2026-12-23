@@ -409,11 +409,12 @@ Since v0.2.40 a smaller integrated GPU under Linux (a Steam Deck) also gives
 the game's constant buffers homes of their own in system memory by default,
 bound by handle instead of looked up on the command processor at each draw:
 112 MiB with the ring their copy-backs are captured in ([rendering.md](rendering.md));
-since v0.2.42 one under Windows does too. An integrated GPU with 8 GB of video
-memory or more keeps them off by default until they are measured there.
+since v0.2.42 one under Windows does too, and so does an integrated GPU with
+8 GB of video memory or more, in its video memory.
 `BBHOST_GXVK_HOMES_APU=0` turns them off, `=1` on; the log's `gxvk homes:` line
 says which. (`BBHOST_GXVK_HOMES=0` and `BBHOST_GXVK_BUFFERS=0` together draw a
-smaller integrated GPU's frame as before these changes.)
+smaller integrated GPU's frame as before these changes, `BBHOST_GXVK_HOMES=0`
+alone one with room.)
 
 Every 1,800 flips (`BBHOST_VRAM_REPORT_FLIPS=<n>` changes it) the log also
 says where the video memory goes: `gpu: video memory (MiB)`

@@ -701,7 +701,7 @@ void sync_one_locked(std::uint32_t index, Home& e) {
 namespace {
 
 // BBHOST_GXVK_HOMES_RATE, _APU and _SMALL (host/gxvk_homes.h rule_switches): unset the device's values (unset_for:
-// RATE 1, APU 1 on a smaller integrated GPU and 0 elsewhere, SMALL 1 under 5,000 MiB free and 0 with tight
+// RATE 1, APU 1 on an integrated GPU and 0 elsewhere, SMALL 1 under 5,000 MiB free and 0 with tight
 // memory), 0 the rule before them, 1 the setup's homes, 2 (or "compare") made in compare mode there.
 RuleSwitches rule_switches_read(const RuleSwitches& unset) {
     return rule_switches(std::getenv("BBHOST_GXVK_HOMES_RATE"), std::getenv("BBHOST_GXVK_HOMES_APU"), std::getenv("BBHOST_GXVK_HOMES_SMALL"),
@@ -864,7 +864,7 @@ void homes_decide(const DeviceInfo& d) {
                      "the pool's threads, are on by default with a graphics card - with room, or %llu MiB of video memory free at the "
                      "start, or in host memory with less (BBHOST_GXVK_HOMES_SMALL unset or 1) or with tight memory (=1) - at any frame rate "
                      "(with BBHOST_GXVK_HOMES_RATE=0 above %d fps only, where the run commit is not on by Windows' default; where it is, "
-                     "it gives way to them), and on a smaller integrated GPU. Decided at start: a frame rate "
+                     "it gives way to them), and on an integrated GPU. Decided at start: a frame rate "
                      "changed in play applies at the next start. BBHOST_GXVK_HOMES=1 turns them on%s",
                      why.c_str(), switches, kSmallHomesFreeMiB, kDefaultAboveFps,
                      (def.off & (kDefaultOffIntegrated | kDefaultOffTight | kDefaultOffSmall))
