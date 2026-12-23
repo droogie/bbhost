@@ -18,7 +18,9 @@
 // update_sets, bind_sets, push_constants and dispatch; scissored draws
 // through a real DrawCmds packet (pipeline, viewport, scissor, a push
 // descriptor, the draw) inside a pass begun and ended as ops or by the
-// packet, one of them in an occlusion query; image clears and copies both
+// packet, one of them in an occlusion query; a draw whose call is kept back
+// until something comes after it, and left out where that is a draw over all
+// it wrote (DrawCmds::draw_held, draw_over); image clears and copies both
 // ways; timestamps; submissions and flushes at random points; the
 // presenter's path (host_gpu_submit_presenter: two submissions on a pool of
 // their own joined by a semaphore, the first copying what the game's last
@@ -550,6 +552,90 @@ struct Arm {
         s.garble();
     }
 
+    // A draw of one value (a buffer's word) over a rectangle of the image: what its packet binds, and the model's.
+    struct Rect {
+        std::uint32_t x, y, w, h;
+    };
+    Rect rect() {
+        const std::uint32_t x0 = rng.below(kImage), y0 = rng.below(kImage);
+        const std::uint32_t w = 1 + rng.below(kImage - x0);
+        return {x0, y0, w, 1 + rng.below(kImage - y0)};
+    }
+    DrawCall scissored(DrawCmds& c, const Rect& at, std::uint32_t x, std::uint32_t slot) {
+        c.bind_pipeline(r.gfx);
+        VkViewport* vp = s.take<VkViewport>(1);
+        *vp = VkViewport{0.0f, 0.0f, static_cast<float>(kImage), static_cast<float>(kImage), 0.0f, 1.0f};
+        c.viewport(*vp);
+        VkRect2D* sc = s.take<VkRect2D>(1);
+        *sc = VkRect2D{{static_cast<std::int32_t>(at.x), static_cast<std::int32_t>(at.y)}, {at.w, at.h}};
+        c.scissor(*sc);
+        std::uint32_t* binding = s.take<std::uint32_t>(1);
+        VkDescriptorBufferInfo* info = s.take<VkDescriptorBufferInfo>(1);
+        *binding = 0;
+        *info = {b(x), slot * kSlotWords * 4ull, kSlotWords * 4ull};
+        c.push_buffers(r.gfx_layout, binding, info, 1);
+        s.garble();
+        DrawCall call;
+        call.kind = DrawCall::kDirect;
+        call.count = 3;
+        call.instances = 1;
+        return call;
+    }
+    void painted(const Rect& at, std::uint32_t x, std::uint32_t slot) {
+        const std::uint32_t v = m.buf[x][slot * kSlotWords];
+        for (std::uint32_t yy = at.y; yy < at.y + at.h; ++yy) std::fill_n(m.img.begin() + yy * kImage + at.x, at.w, v);
+    }
+
+    // A draw whose call is kept back, then one over all it wrote, with nothing between them or with something: a draw
+    // beside it, a copy of the image, a submission, a command recorded in place. However the first call goes - ahead of
+    // what came, or left out - the image is the one the two draws leave, and the copy between them holds the first.
+    void held_draw() {
+        begin_pass();
+        const auto one = [&](const Rect& at, int how) {  // 0 plain, 1 its call kept back, 2 over the one before
+            const std::uint32_t x = rng.below(3), slot = rng.below(kSlots);
+            DrawCmds c(true);
+            const DrawCall call = scissored(c, at, x, slot);
+            if (how == 1) {
+                c.draw_held(call);
+            } else if (how == 2) {
+                c.draw_over(call);
+            } else {
+                c.draw(call);
+            }
+            c.publish();
+            painted(at, x, slot);
+        };
+        if (rng.below(3) == 0) one(rect(), 1);  // the next record puts it in
+        const Rect at = rect();
+        one(at, 1);
+        const auto around = [&](auto between) {  // the pass ended and begun again around it
+            rec().end_rendering(rng.below(2) == 0);
+            full_barrier(s);
+            between();
+            full_barrier(s);
+            begin_pass();
+        };
+        switch (rng.below(7)) {
+        case 0: one(rect(), 0); break;
+        case 1: around([&] { to_buffer(); }); break;
+        case 2:
+            around([&] {
+                submit_locked();
+                ++st.submits;
+                begin_recording_locked();
+            });
+            break;
+        case 3: {  // in place, inside the pass: the call kept back must not see it
+            const VkRect2D none{{0, 0}, {0, 0}};
+            vkCmdSetScissor(g_cmd(), 0, 1, &none);
+            break;
+        }
+        default: break;  // nothing: the call is left out
+        }
+        if (rng.below(4) != 0) one(at, 2);
+        rec().end_rendering(true);
+    }
+
     // One to three scissored draws through a draw packet, in a pass begun
     // as an op or by the first packet, ended as an op or by a packet.
     void draw() {
@@ -582,31 +668,15 @@ struct Arm {
                 if (!c.begin_rendering(*ri)) rec().begin_rendering(*ri);
                 s.garble();
             }
-            c.bind_pipeline(r.gfx);
-            VkViewport* vp = s.take<VkViewport>(1);
-            *vp = VkViewport{0.0f, 0.0f, static_cast<float>(kImage), static_cast<float>(kImage), 0.0f, 1.0f};
-            c.viewport(*vp);
-            VkRect2D* sc = s.take<VkRect2D>(1);
-            *sc = VkRect2D{{static_cast<std::int32_t>(x0), static_cast<std::int32_t>(y0)}, {w, h}};
-            c.scissor(*sc);
-            std::uint32_t* binding = s.take<std::uint32_t>(1);
-            VkDescriptorBufferInfo* info = s.take<VkDescriptorBufferInfo>(1);
-            *binding = 0;
-            *info = {b(x), slot * kSlotWords * 4ull, kSlotWords * 4ull};
-            c.push_buffers(r.gfx_layout, binding, info, 1);
-            s.garble();
-            DrawCall call;
-            call.kind = DrawCall::kDirect;
-            call.count = 3;
-            call.instances = 1;
+            const Rect at{x0, y0, w, h};
+            DrawCall call = scissored(c, at, x, slot);
             if (query && i == 0) {
                 call.query_pool = r.occ_pool;
                 call.query = 0;
             }
             c.draw(call);
             c.publish();
-            const std::uint32_t v = m.buf[x][slot * kSlotWords];
-            for (std::uint32_t yy = y0; yy < y0 + h; ++yy) std::fill_n(m.img.begin() + yy * kImage + x0, w, v);
+            painted(at, x, slot);
         }
         switch (rng.below(3)) {
         case 0: rec().end_rendering(true); break;
@@ -796,6 +866,8 @@ struct Arm {
             staged();
         } else if (pick < 56) {
             compute();
+        } else if (pick < 61) {
+            if (r.draws) held_draw();
         } else if (pick < 66) {
             if (r.draws) draw();
         } else if (pick < 70) {
@@ -1133,6 +1205,10 @@ int host_gpu_stream_selftest(int rounds) {
              rounds, static_cast<unsigned long long>(ops), static_cast<unsigned long long>(total.differences),
              static_cast<unsigned long long>(validation), static_cast<unsigned long long>(total.occ_unresolved),
              static_cast<unsigned long long>(total.ts_unavailable), static_cast<unsigned long long>(total.ts_backwards));
+    const HeldDraws& held = DrawCmds::held_counts();
+    host_log("stream selftest: draws whose call was kept back %llu: put in ahead of what came %llu, left out for the draw over them %llu",
+             static_cast<unsigned long long>(held.held), static_cast<unsigned long long>(held.released),
+             static_cast<unsigned long long>(held.left_out));
     if (g.ok && !failed_rounds) host_log("%s", benchmark(r).c_str());
     host_log("%s", recorder_report().c_str());
     const bool pass = g.ok && !failed_rounds && !validation;

@@ -141,8 +141,8 @@ inline int geometry(const Input& in) {
         v[i][0] = static_cast<double>(in.pos[i][0]) / w;
         v[i][1] = static_cast<double>(in.pos[i][1]) / w;
     }
-    // One triangle (a list of 3): it holds the square.
-    if (in.prim == kPrimTriangleList && n == 3) {
+    // One triangle (a list or a strip of 3): it holds the square.
+    if ((in.prim == kPrimTriangleList || in.prim == kPrimTriangleStrip) && n == 3) {
         if (detail::cross(v[0], v[1], v[2]) == 0) return kGeometry;
         return detail::holds_square(v, 3) ? kNone : kGeometry;
     }

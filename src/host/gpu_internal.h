@@ -2393,6 +2393,8 @@ void hud_hide_release_locked();
 // none (no upscale of that size has run, or the picture went back into the
 // scene).
 VkImageView upscale_pass_output_view_locked(std::uint32_t scene_w, std::uint32_t scene_h);
+// What `view` is, when it is that picture (whatever the scene's size); false: another view.
+bool upscale_pass_picture_locked(VkImageView view, VkFormat& format, VkExtent2D& extent);
 // The texture LOD bias for the camera's draws while the upscaler runs (the
 // bridge's for its method, quality and output size); 0 otherwise, or with
 // BBHOST_UPSCALE_MIP_BIAS=0.
@@ -2540,6 +2542,10 @@ void glow_regions_compare_locked(RtImage& regions, RtImage& whole);
 std::string glow_regions_compared_locked();     // copy_compare.cpp: how many compares, how many differed
 std::string glow_regions_share_locked(bool all);  // how much of the screen was drawn, since the last time (all: in the run)
 std::string glow_regions_last_locked();         // the same for the last frame alone, behind a dump's draw list
+// BBHOST_MERGE_DRAWS=compare (host/merge_draws.h: two draws of the depth of field made one; the draws' part is in
+// render.cpp): `merged`, what the one draw left, compared with what the game's own two leave, as the others are.
+void merge_draws_compare_locked(RtImage& merged, RtImage& apart);
+std::string merge_draws_compared_locked();
 bool copy_compare_comparable(VkFormat f);  // a format whose texels a fetch converts the same way for two images
 // Stage 7 (mw_copies.cpp): the middleware's known vertex and index bytes copied once each into a buffer of their own,
 // found again by their contents (their length and two hashes), wherever they lie now - made by the command processor
@@ -3693,6 +3699,13 @@ void record_draw_call(VkCommandBuffer cmd, const DrawCall& call);
 // Native+ HDR: the draw again with `second` bound, then `restore` (DrawCmds::second_draw).
 void record_second_draw(VkCommandBuffer cmd, VkPipeline second, VkPipeline restore, const DrawCall& call);
 
+// Draws whose call was kept back (DrawCmds::draw_held), since the start: put into the stream ahead of what came next, and
+// left out for the draw over them; and what the last one put in went ahead of.
+struct HeldDraws {
+    std::uint64_t held = 0, released = 0, left_out = 0;
+    const char* last_before = "";
+};
+
 // One draw's descriptor writes and commands. Deferred (and the recorder on),
 // they go into a packet the recorder thread replays, handed over when this
 // is destroyed or publish() is called; otherwise each is recorded at once.
@@ -3754,6 +3767,16 @@ public:
     void vertex_buffers(std::uint32_t n, const VkBuffer* buffers, const VkDeviceSize* offsets, const VkDeviceSize* strides = nullptr);
     void marker(std::uint32_t value);  // AMD's buffer markers before the draw (gpu_write_markers)
     void draw(const DrawCall& call);
+    // The draw, its call kept back until the next thing goes into the stream or is recorded in place, which it then goes
+    // ahead of: everything it binds is recorded where it stands. False, and drawn like any other, where it cannot be (no
+    // packet, a run part's, an indirect draw, a query around it).
+    bool draw_held(const DrawCall& call);
+    // A draw that writes every channel of every pixel the draw before it did, into the same target: a call still kept back
+    // when this packet goes into the stream is left out. Any record between the two has put it in, and this one draws over
+    // it: the same picture either way.
+    void draw_over(const DrawCall& call);
+    static bool held();  // a call is kept back now (under g.mu)
+    static const HeldDraws& held_counts();
     // Native+ HDR: after the draw, the same draw with `second` bound, then `restore` bound again
     // (a composite's HDR draw, host/nativeplus.h).
     void second_draw(VkPipeline second, VkPipeline restore, const DrawCall& call);
@@ -3786,6 +3809,7 @@ private:
     void* packet_ = nullptr;
     bool part_ = false;   // a run part's packet (start_reserved)
     bool fresh_ = false;  // its packet taken by start(), numbered in stream order: split() may take another
+    bool held_ = false, over_ = false;  // draw_held, draw_over: what publish() does with the call, or with the one kept back
 };
 // BBHOST_RUN_COMMIT (recorder.cpp): whether draws are recorded on the
 // recorder's thread (the forks need it); `n` packet numbers reserved for a

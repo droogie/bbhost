@@ -128,6 +128,12 @@ void geometry_cases() {
     CHECK_EQ(full_write::check(in), full_write::kGeometry);
     verts(in, full_write::kPrimTriangleList, {{-1, -1}, {3, -1}, {-1, 3}});  // one large triangle
     CHECK_EQ(full_write::check(in), full_write::kNone);
+    verts(in, full_write::kPrimTriangleStrip, {{-1, -1}, {-1, 3}, {3, -1}});  // the same as a strip of three (YEBIS's)
+    CHECK_EQ(full_write::check(in), full_write::kNone);
+    verts(in, full_write::kPrimTriangleStrip, {{-1, -1}, {-1, 2.9f}, {3, -1}});  // its long side short of the far corner
+    CHECK_EQ(full_write::check(in), full_write::kGeometry);
+    verts(in, full_write::kPrimTriangleStrip, {{-1, -1}, {1, -1}});  // two vertices of a strip
+    CHECK_EQ(full_write::check(in), full_write::kPrimitive);
     verts(in, full_write::kPrimTriangleList, {{-1, -1}, {1, -1}, {-1, 1}});  // half the square
     CHECK_EQ(full_write::check(in), full_write::kGeometry);
     verts(in, full_write::kPrimTriangleList, {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}});  // four vertices of a list

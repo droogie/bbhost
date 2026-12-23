@@ -89,7 +89,7 @@ const char* stream::op_name(stream::Op op) {
                                         "copy queries",   "timestamp",    "bind pipeline",  "bind sets",     "push constants", "update sets",
                                         "dispatch",       "clear depth",  "copy image",     "dispatch indirect", "marker",
                                         "push buffers",   "list draw",    "list run",       "update buffer",
-                                        "marker window"};
+                                        "marker window",  "held draw"};
     static_assert(sizeof(names) / sizeof(names[0]) == static_cast<std::size_t>(stream::Op::kCount), "a name for every op");
     const auto k = static_cast<std::size_t>(op);
     return k < static_cast<std::size_t>(stream::Op::kCount) ? names[k] : "?";
@@ -466,6 +466,14 @@ struct Counts {
 };
 Counts g_counts;
 std::uint64_t g_splits = 0;  // draws split (DrawCmds::split; under g.mu), for the census line
+// A draw's call kept back (DrawCmds::draw_held; under g.mu): its packet is in the stream, with everything it binds, and
+// the call goes in ahead of the next record or in-place command (release_held), so whatever comes finds it in its place -
+// unless that next record is a draw that covers all it wrote (DrawCmds::draw_over), which leaves it out.
+struct HeldCall {
+    bool on = false;
+    stream::HeldDraw call{};
+    HeldDraws counts;
+} g_held;
 
 // The recorder's own counters (written by it alone), and what it replayed
 // last, for the device-loss report: lines of their own, away from what the
@@ -1098,6 +1106,17 @@ void replay_block(const Block& b) {
             break;
         }
         case Op::kMarkerWindow: record_marker_window(cmd, reinterpret_cast<const stream::Marker*>(p)->value); break;
+        case Op::kHeldDraw: {
+            const auto* r = reinterpret_cast<const stream::HeldDraw*>(p);
+            op_marker(cmd, Op::kHeldDraw, r->count, r->instances);
+            DrawCall call;
+            call.kind = r->indexed ? DrawCall::kIndexed : DrawCall::kDirect;
+            call.count = r->count;
+            call.instances = r->instances;
+            call.vertex_offset = r->vertex_offset;
+            record_draw_call(cmd, call);
+            break;
+        }
         case Op::kCopyImage: {
             const auto* r = reinterpret_cast<const stream::CopyImage*>(p);
             const std::uint8_t* q = p + round8(sizeof(*r));
@@ -1318,7 +1337,9 @@ void before_op(void* site) {
 }
 
 // A record of `payload` bytes appended to the open block; its payload.
+void release_held(Op before);
 std::uint8_t* append_record(Op kind, std::size_t payload) {
+    if (g_held.on) [[unlikely]] release_held(kind);
     Block& b = open_block();
     const std::size_t bytes = sizeof(stream::Header) + round8(payload);
     const std::size_t words = bytes / 8;
@@ -1335,6 +1356,15 @@ std::uint8_t* append_record(Op kind, std::size_t payload) {
     ++g_counts.ops[static_cast<std::size_t>(kind)];
     ++g_appends;
     return reinterpret_cast<std::uint8_t*>(h + 1);
+}
+
+// The call kept back goes into the stream, ahead of a record of kind `before` (kCount: a command recorded in place).
+void release_held(Op before) {
+    g_held.on = false;
+    ++g_held.counts.released;
+    g_held.counts.last_before = stream::op_name(before);
+    if (before == Op::kCount) g_held.counts.last_before = "a command in place";
+    *reinterpret_cast<stream::HeldDraw*>(append_record(Op::kHeldDraw, sizeof(stream::HeldDraw))) = g_held.call;
 }
 
 // After a non-kick op: a block grown past kBlockWords goes now.
@@ -1364,6 +1394,7 @@ VkCommandBuffer in_place(void* site) {
         // need not: they only have to land before the draw's own binds, which
         // come after them in the same packet.
         if (g_open && g_open->holds_commands()) g_open->split();
+        if (g_held.on) release_held(Op::kCount);
         publish_block(false);
         recorder_drain();
         if (g_mode == kModeThread) g_inplace_dirty = true;
@@ -2509,15 +2540,29 @@ void DrawCmds::publish() {
     if (!packet_) return;
     DrawPacket& p = *static_cast<DrawPacket*>(packet_);
     packet_ = nullptr;
+    // Its call kept back - or drawn in its packet after all, where a marker or a second draw belongs to it.
+    const bool hold = held_ && !p.marker && !p.second;
+    if (held_ && !hold) p.draw = true;
+    held_ = false;
+    const bool over = std::exchange(over_, false);
     if (part_) {  // a run part's: the command processor appends it at the join
         part_ = false;
         return;
     }
     if (g_open == this) g_open = nullptr;
+    if (over && g_held.on) {  // nothing came between: this packet's draw covers what the one before was to draw
+        g_held.on = false;
+        ++g_held.counts.left_out;
+    }
     // The packet's place in the stream: after every op appended before it
     // (they were appended while it held no commands, or it went first).
     std::uint8_t* at = append_record(Op::kDrawState, sizeof(stream::DrawState));
     put_struct<stream::DrawState>(at)->packet = p.number;
+    if (hold) {
+        g_held.call = {p.call.kind == DrawCall::kIndexed ? 1u : 0u, p.call.count, p.call.instances, p.call.vertex_offset};
+        g_held.on = true;
+        ++g_held.counts.held;
+    }
     publish_block(false);
 }
 
@@ -2787,6 +2832,26 @@ void DrawCmds::draw(const DrawCall& call) {
     p.draw = true;
     p.call = call;
 }
+
+bool DrawCmds::draw_held(const DrawCall& call) {
+    DrawPacket* const p = static_cast<DrawPacket*>(packet_);
+    if (!p || part_ || (call.kind != DrawCall::kDirect && call.kind != DrawCall::kIndexed) || call.query_pool || call.query_pipeline) {
+        draw(call);
+        return false;
+    }
+    p->call = call;
+    held_ = true;  // (publish() keeps it back)
+    return true;
+}
+
+void DrawCmds::draw_over(const DrawCall& call) {
+    draw(call);
+    // (Not where this packet copies an image first: that may read what the draw before was to write.)
+    over_ = packet_ && !part_ && !static_cast<const DrawPacket*>(packet_)->nregions;
+}
+
+bool DrawCmds::held() { return g_held.on; }
+const HeldDraws& DrawCmds::held_counts() { return g_held.counts; }
 
 // Native+'s HDR draw of a composite (host/nativeplus.h): the draw again with `second` bound - the
 // same layout, so the bound sets stay - then `restore`, the pipeline the draw bound, again. No

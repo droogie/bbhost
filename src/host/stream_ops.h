@@ -51,6 +51,7 @@ enum class Op : std::uint16_t {
     kListRun,            // a segment's list packets replayed here one after another (stage 4b.2, inline)
     kUpdateBuffer,       // vkCmdUpdateBuffer, its data copied (at most 64 KiB)
     kMarkerWindow,       // the markers' window begins or ends here: a loading screen's (host/gpu_markers.h; a Marker)
+    kHeldDraw,           // the draw call of the packet replayed just before, kept back until now (DrawCmds::draw_held)
     kCount
 };
 
@@ -109,6 +110,11 @@ struct ListRun {
 struct ListRunDraw {
     std::uint64_t index, id;  // the list packet, and the token it was spliced for
     std::uint32_t dyn[2];
+};
+// A plain direct or indexed draw, no query around it: what the packet before it bound is still bound.
+struct HeldDraw {
+    std::uint32_t indexed, count, instances;
+    std::int32_t vertex_offset;
 };
 struct Barrier {
     VkPipelineStageFlags src, dst;
@@ -244,7 +250,7 @@ static_assert(kRecordable<Begin> && kRecordable<EndSubmit> && kRecordable<Foreig
                   kRecordable<CopyQueryResults> && kRecordable<Timestamp> && kRecordable<BindPipeline> && kRecordable<BindSets> &&
                   kRecordable<PushConstants> && kRecordable<UpdateSets> && kRecordable<Dispatch> && kRecordable<ClearDepth> &&
                   kRecordable<CopyImage> && kRecordable<DispatchIndirect> && kRecordable<Marker> && kRecordable<PushBuffers> &&
-                  kRecordable<UpdateBuffer>,
+                  kRecordable<UpdateBuffer> && kRecordable<HeldDraw>,
               "op records are plain values");
 static_assert(kRecordable<VkMemoryBarrier> && kRecordable<VkBufferMemoryBarrier> && kRecordable<VkImageMemoryBarrier> &&
                   kRecordable<VkBufferCopy> && kRecordable<VkBufferImageCopy> && kRecordable<VkImageSubresourceRange> &&

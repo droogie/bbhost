@@ -738,6 +738,18 @@ what the rule was proved for. The addition also sets the picture's alpha to 1.
 The game's own anti-aliasing has done that already; behind TAA, FSR or DLSS the
 regions left out are given their alpha by a second draw that writes nothing
 else. The exit report counts the passes drawn whole by reason.
+**Two draws of the depth of field in one.** The picture the depth of field
+blurs is the scene's colours with how far out of focus each pixel is beside
+them, in the alpha. The game makes it in two draws over the whole screen: one
+copies the scene, the next writes the alpha over it and leaves the colours. With
+`BBHOST_MERGE_DRAWS=1` the second draw writes both: its own pixel shader with
+the scene's colour, read as the first draw reads it, put beside the alpha it
+works out (`host/merge_draws.h` has what a shader has to be for that). The
+first draw is recorded as always except for the draw call itself, which is kept
+back until the next command: the second draw takes its place, anything else puts
+it in ahead of itself. So the pair is drawn as the game asks for it whenever
+something comes between the two, while a plugin hooks draws, and wherever a draw
+is not what the rule was proved for; the exit report counts those by reason.
 A colour target a draw writes no channel of - its write mask, the game's cut to
 what the pixel shader exports, is empty - gets no blend state either. The game
 leaves blending on for targets a shader does not export: the G-buffer's puddle

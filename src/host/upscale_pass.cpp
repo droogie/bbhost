@@ -2908,6 +2908,13 @@ VkImageView upscale_pass_output_view_locked(std::uint32_t scene_w, std::uint32_t
     return g_picture_view ? g_picture_view : g_output.view;
 }
 
+bool upscale_pass_picture_locked(VkImageView view, VkFormat& format, VkExtent2D& extent) {
+    if (!view || !g_scaled || !g_output_ready || (view != g_picture_view && view != g_output.view)) return false;
+    format = VK_FORMAT_R16G16B16A16_SFLOAT;  // (each of the images the picture may be in)
+    extent = {g_ow, g_oh};
+    return true;
+}
+
 bool upscale_camera_noted() { return g_cam_noted; }
 
 bool upscale_camera_for_ssr_locked(float out[16]) {

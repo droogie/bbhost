@@ -42,10 +42,11 @@ bool g_tried = false, g_ready = false;
 std::uint32_t g_next = 0;
 
 // What a compare is: a copy's (the destination against its source), a
-// coverage canary's, or a pass's drawn in part against the same drawn whole:
-// the shadow blur's by tiles (BBHOST_POST_TILES=compare), the glow's by regions
-// (BBHOST_GLOW_REGIONS=compare).
-enum : int { kCompareCopy, kCompareCanary, kCompareTiles, kCompareGlow };
+// coverage canary's, or a pass's drawn our way against the same as the game
+// draws it: the shadow blur's by tiles (BBHOST_POST_TILES=compare), the glow's
+// by regions (BBHOST_GLOW_REGIONS=compare), the depth of field's pair of draws
+// as one (BBHOST_MERGE_DRAWS=compare).
+enum : int { kCompareCopy, kCompareCanary, kCompareTiles, kCompareGlow, kCompareMerge };
 struct Pending {
     std::uint32_t slot;
     std::uint64_t serial;  // g.flushes of the recording the compare is in
@@ -62,10 +63,12 @@ struct Tally {
 std::map<std::string, Tally> g_by_why;
 std::uint64_t g_skipped_format = 0, g_skipped_full = 0, g_skipped_setup = 0, g_logged = 0;
 struct PartTally : Tally {
-    const char* what;                       // the pass, and how it was drawn
+    const char *what, *against;             // the pass, and how it was drawn; what it is compared with
     std::uint64_t skipped = 0, logged = 0;  // compares not recorded, and the differing ones said
 };
-PartTally g_tiles{{}, "the sun shadow's blur by tiles"}, g_glow{{}, "a pass of the glow by regions"};
+PartTally g_tiles{{}, "the sun shadow's blur by tiles", "the same drawn whole"};
+PartTally g_glow{{}, "a pass of the glow by regions", "the same drawn whole"};
+PartTally g_merge{{}, "the depth of field's picture by one draw", "the same by the game's two"};
 // The canaries: checks counted, draws that left texels, the texels left; the canary images by format and size.
 std::uint64_t g_canary_checks = 0, g_canary_bad = 0, g_canary_left = 0, g_canary_skipped = 0;
 std::map<std::string, std::uint64_t> g_canary_by_who;
@@ -149,14 +152,14 @@ void harvest_locked() {
             }
             continue;
         }
-        if (p.kind == kCompareTiles || p.kind == kCompareGlow) {
-            PartTally& t = p.kind == kCompareTiles ? g_tiles : g_glow;
+        if (p.kind == kCompareTiles || p.kind == kCompareGlow || p.kind == kCompareMerge) {
+            PartTally& t = p.kind == kCompareTiles ? g_tiles : p.kind == kCompareGlow ? g_glow : g_merge;
             ++t.compares;
             if (n) {
                 ++t.differing;
                 t.texels += n;
                 if (t.logged++ < 16) {
-                    host_log("render: %s differs from the same drawn whole in %u of %ux%u texels (compare %llu)", t.what, n, p.width, p.height,
+                    host_log("render: %s differs from %s in %u of %ux%u texels (compare %llu)", t.what, t.against, n, p.width, p.height,
                              static_cast<unsigned long long>(t.compares));
                 }
             }
@@ -342,6 +345,9 @@ void post_tiles_compare_locked(RtImage& tiles, RtImage& whole) {
 void glow_regions_compare_locked(RtImage& regions, RtImage& whole) {
     if (!record_compare_locked(regions, whole, "glow", kCompareGlow)) ++g_glow.skipped;
 }
+void merge_draws_compare_locked(RtImage& merged, RtImage& apart) {
+    if (!record_compare_locked(merged, apart, "depth of field", kCompareMerge)) ++g_merge.skipped;
+}
 
 namespace {
 std::string compared_locked(const PartTally& t, int kind, const char* unit) {
@@ -349,14 +355,15 @@ std::string compared_locked(const PartTally& t, int kind, const char* unit) {
     const std::size_t waiting =
         static_cast<std::size_t>(std::count_if(g_pending.begin(), g_pending.end(), [&](const Pending& p) { return p.kind == kind; }));
     char b[200];
-    std::snprintf(b, sizeof(b), "%llu %s compared with the same drawn whole, %llu differing (%llu texels); %zu waiting, %llu not compared",
-                  static_cast<unsigned long long>(t.compares), unit, static_cast<unsigned long long>(t.differing),
+    std::snprintf(b, sizeof(b), "%llu %s compared with %s, %llu differing (%llu texels); %zu waiting, %llu not compared",
+                  static_cast<unsigned long long>(t.compares), unit, t.against, static_cast<unsigned long long>(t.differing),
                   static_cast<unsigned long long>(t.texels), waiting, static_cast<unsigned long long>(t.skipped));
     return b;
 }
 }  // namespace
 std::string post_tiles_compared_locked() { return compared_locked(g_tiles, kCompareTiles, "blurs"); }
 std::string glow_regions_compared_locked() { return compared_locked(g_glow, kCompareGlow, "passes"); }
+std::string merge_draws_compared_locked() { return compared_locked(g_merge, kCompareMerge, "pictures"); }
 
 void copy_canary_check_locked(RtImage& t, const char* who) {
     RtImage* c = comparable(t.format) && !t.depth && t.layers == 1 && !t.managed_layout ? canary_image_locked(t.format, t.width, t.height) : nullptr;
