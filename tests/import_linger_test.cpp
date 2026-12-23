@@ -36,6 +36,23 @@ void test_steps() {
     CHECK(w.serial == 9 && over(w, 10));
 }
 
+// A few that wait to be freed keep the whole gap between them; of many, half
+// are gone in 0.7 s however many they are.
+void test_pace() {
+    CHECK(free_gap_ms(50, 0) == 50 && free_gap_ms(50, 1) == 50 && free_gap_ms(50, 20) == 50);
+    CHECK(free_gap_ms(50, 21) == 47 && free_gap_ms(50, 100) == 10 && free_gap_ms(50, 5000) == 0);
+    CHECK(free_gap_ms(0, 0) == 0 && free_gap_ms(0, 100) == 0);
+    for (const std::size_t burst : {5, 20, 40, 100, 373, 6291}) {
+        std::uint64_t half = 0, all = 0;
+        for (std::size_t waiting = burst; waiting--;) {
+            all += free_gap_ms(50, waiting);
+            if (waiting >= burst / 2) half += free_gap_ms(50, waiting);
+        }
+        CHECK(half <= 1000);
+        if (burst <= 20) CHECK(all == burst * 50);
+    }
+}
+
 // One import at a time, named by commits of the pool while it lives; the
 // command processor splices or drops them, submits recordings, and the queue
 // runs them some time later.
@@ -118,6 +135,7 @@ void play(std::uint32_t seed) {
 
 int main() {
     test_steps();
+    test_pace();
     for (std::uint32_t s = 1; s <= 40; ++s) play(s);
     if (g_fail) {
         std::printf("import_linger_test: %d failure(s)\n", g_fail);

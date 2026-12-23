@@ -549,10 +549,11 @@ with it has run, and a later use imports it again (host/import_retire.h,
 NVIDIA's driver under Windows, whose import of a window wanted again took
 23-57 ms on the command processor, at the draw that wanted it). A retired
 import - let go, or replaced by a merge - is freed on a thread of its own, in
-the background and
-50 ms apart (`BBHOST_IMPORT_FREE_THREAD=0` frees it on the command processor,
+the background and 50 ms apart, or sooner while more than twenty wait
+(`BBHOST_IMPORT_FREE_THREAD=0` frees it on the command processor,
 `BBHOST_IMPORT_FREE_GAP_MS` sets the gap): the driver's free took up to 14 ms
-there. Window imports are on by default on a graphics card and on an
+there, but until it is done the import counts against what the driver can map.
+Window imports are on by default on a graphics card and on an
 integrated GPU under Windows, where whole spans kept about 1.5 GB more of the
 game's memory resident for the GPU. The memory is imported whole on a card
 with under 12 GB in all its memory heaps, which reads the game's buffers where
@@ -2032,7 +2033,8 @@ one in use is never idle. A draw the pool committed names the import before it
 is in any recording, so with this on an import that went is freed only once no
 such draw can still be spliced and the recording open then has run
 (host/import_linger.h; `BBHOST_TEST_IMPORT_CHURN=<n>` lets one import in n go
-ten times a second, in use or not, which a run checks this with). A buffer no
+ten times a second, in use or not, and frees each at the first moment it may
+be, which a run checks this with). A buffer no
 import holds whole keeps today's path and is looked at again half a second
 later. `BBHOST_GXVK_BUFFERS=2` checks that
 today's path finds the bytes at the same place in direct memory; the exit

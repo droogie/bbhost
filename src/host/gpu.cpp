@@ -1166,10 +1166,12 @@ std::atomic<std::uint64_t> g_import_free_cp_us{0}, g_import_free_cp_max_us{0};
 // (bb-import-free) that frees it: the order stays - nothing is handed over
 // before that retirement - and Vulkan lets memory and buffers be freed on any
 // thread, as the import thread already does with a raced import. =0 frees
-// them at the retirement, on the command processor, as before.
+// them at the retirement, on the command processor, as before - and so does
+// BBHOST_TEST_IMPORT_CHURN, whose run is to meet what names one a moment too long.
 const bool g_free_thread_on = [] {
     const char* e = std::getenv("BBHOST_IMPORT_FREE_THREAD");
-    return !(e && e[0] == '0');
+    const char* churn = std::getenv("BBHOST_TEST_IMPORT_CHURN");
+    return !(e && e[0] == '0') && !(churn && std::strtol(churn, nullptr, 10) > 0);
 }();
 // The thread runs in the background (host_thread_background) and waits
 // BBHOST_IMPORT_FREE_GAP_MS (50) after each free before the next: freed back
@@ -1177,7 +1179,8 @@ const bool g_free_thread_on = [] {
 // loop's work at Laurence's staircase rose 0.23 ms (uncapped -2.5%, an RTX
 // 4070 as a 4 GB card) - spread out and yielding, they are meant to meet
 // nothing. A burst of retired imports (a merge's, an area's) is freed over a
-// second or two instead.
+// second or two instead; while more than twenty wait the gap is shorter, the
+// more the shorter (import_linger::free_gap_ms).
 const std::uint32_t g_free_gap_ms = [] {
     const char* e = std::getenv("BBHOST_IMPORT_FREE_GAP_MS");
     return e && *e ? static_cast<std::uint32_t>(std::strtoul(e, nullptr, 10)) : 50u;
@@ -1233,7 +1236,12 @@ void import_free_thread() {
             g_free_q.pop_front();
         }
         free_dead_import_now(d.chunk, d.slot, d.serial, false);
-        if (g_free_gap_ms) std::this_thread::sleep_for(std::chrono::milliseconds(g_free_gap_ms));
+        std::size_t waiting = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_free_mu);
+            waiting = g_free_q.size();
+        }
+        if (const std::uint32_t ms = import_linger::free_gap_ms(g_free_gap_ms, waiting)) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
     }
 }
 
