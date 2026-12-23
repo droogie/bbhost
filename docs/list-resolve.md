@@ -823,7 +823,8 @@ on the live save), 182.4 and 177.4 off against 182.0 and 184.5, and 200.9 on.
 - With it, `BBHOST_GXVK_BUFFERS` defaults to on for an integrated GPU with
   8 GiB of video memory or more (`host_gpu_integrated_with_room`), as for a
   discrete GPU with room: the section above on the vertex data in video
-  memory. A smaller integrated GPU keeps today's path.
+  memory. A smaller integrated GPU keeps today's path under Windows (under
+  Linux it binds them by handle since v0.2.42, for the pool: rendering.md).
 - `BBHOST_RUN_COMMIT_ARENA=1` (a test; `BBHOST_RUN_COMMIT_ARENA_AB=<seconds>`
   turns it on and off by turns in one run, each turn logged): the run commit
   where GX's upload heap is bound in place (Upload heap in place at On, or

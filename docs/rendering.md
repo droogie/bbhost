@@ -1405,8 +1405,9 @@ recording that last placed in a segment to have run. (Until 2026-11-13 a pool
 thread kept a chunk of the shared ring until it was full - across a rest at a
 frame cap too - and could write over tables the ring had handed out since.)
 Unset, the switch follows the constant buffers' homes: segments where the
-homes bind by handle, off elsewhere (small video memory, an integrated GPU)
-with the reason in the log; the pool needs 8 hardware threads or more.
+homes bind by handle, off elsewhere (tight memory, an integrated GPU but a
+smaller one under Linux) with the reason in the log; the pool needs 8 hardware
+threads or more.
 `BBHOST_GXVK_LISTS=segments-compare` draws everything in order and compares
 each draw of a segment that would have been spliced with its commit. On an RTX
 4070 with the homes on, uncapped, the command processor's time a flip fell
@@ -1424,7 +1425,8 @@ memory unless `BBHOST_GXVK_HOMES_SMALL=1` - at any frame rate since v0.2.40; bef
 gain from them, above 60 (a fixed rate above 60, or Display-Limited on a
 display above 60 Hz), which `BBHOST_GXVK_HOMES_RATE=0` keeps. Since v0.2.40
 the homes are also on by default on a smaller integrated GPU under Linux (a
-Steam Deck), without the segments (`BBHOST_GXVK_HOMES_APU`, below). The pool takes its threads from the CPUs the process may run on
+Steam Deck; `BBHOST_GXVK_HOMES_APU`, below), and since v0.2.42 the segments
+with them (the pool on a smaller integrated GPU, below). The pool takes its threads from the CPUs the process may run on
 (its CPU affinity, so a `taskset` counts): two from 16 hardware threads, one
 from 8, none under 8, where the homes go on alone. With fewer threads the old
 path's command processor competes with the game's own, and the homes win
@@ -1515,6 +1517,24 @@ laptop's RTX 3070 Ti and Radeon 680M (Windows):
   while the command processor held the frame back, gone with the pool's duty
   rule of v0.2.40 (`BBHOST_GXVK_LISTS_REST`, below).
 
+**The pool on a smaller integrated GPU (Linux, since v0.2.42).** A Steam
+Deck's draws read GX's vertex and index buffers where the game has them, so
+the pool, which commits no draw whose vertex records no GX buffer's handle
+binds, had nothing to commit there. Reading them from copies in the same
+memory gains nothing by itself (between 1.4% slower and 0.9% faster over four
+places at 1280x800, uncapped), but with the copies the pool commits 87% of the
+draws and 72% of those are spliced. In alternating runs at Old Yharnam,
+Central Yharnam, Vicar Amelia and the Nightmare of Mensis, uncapped: at the 60
+fps profile (960x600 shown at 1280x800) the slowest frames went from 24.4,
+21.4, 14.5 and 28.0 ms (the 99th percentile) to 18.9, 17.9, 15.1 and 22.2, the
+frame rate up 4.7, 2.2, -0.7 and -0.8%; at 1280x800 from 27.6, 26.3, 17.9 and
+33.7 ms to 22.5, 21.5, 18.2 and 26.0, the frame rate up 2.5, 0.4, 0.4 and
+0.5%. The copies take up to 576 MiB, their uploads' staging 192 MiB more. So
+GX's buffers are bound by handle there by default and the pool runs, with one
+thread; `BBHOST_GXVK_BUFFERS=0` goes back to the game's own memory, and the
+pool stays off with it. Under Windows a smaller integrated GPU keeps both off until
+it is measured there.
+
 **Homes in host memory (`BBHOST_GXVK_HOMES_MEMORY`, `BBHOST_GXVK_HOMES_FLUSH`).**
 Where the pool would take the video memory the images need, the homes' blocks
 lie in host memory instead: a host-visible, host-coherent memory type outside
@@ -1547,7 +1567,7 @@ Where the homes lie in host memory and the GPU reads the same memory the CPU
 writes - an integrated GPU - a GPU copy of a copy-back into its home moves
 bytes the CPU could have put there, in a transfer batch with its barrier. With
 `cpu`, the default there, and the pool's
-segments off (as on a Steam Deck), a copy-back captured whole takes no GPU
+segments off (as on a Steam Deck until v0.2.42), a copy-back captured whole takes no GPU
 copy: the home's slot points at the capture, and every binding of the home -
 by handle or by address - binds the capture, until the command processor
 copies it into the home (a memcpy of about a kilobyte) at the retire of the
@@ -1594,7 +1614,7 @@ longer segments; the GPU's time a frame fell 2.5-3.3%.
 recorded and, at every read of a home, compares the bytes the GPU will hold there with those
 the order of the game's commands gives it - over the six places on lavapipe,
 312,968 reads, none different. Where the CPU settles the homes (above: an
-integrated GPU with the pool's segments off, as on a Steam Deck) it does
+integrated GPU with the pool's segments off, as on a Steam Deck until v0.2.42) it does
 nothing. Timed on the RTX 4070 (warm caches, two alternating runs each way),
 the GPU's time a frame was 2.5-3.3% lower at Central Yharnam, Cathedral Ward
 and the Forbidden Woods at 1080p uncapped and at Cathedral Ward at 3840x2160,
@@ -1982,15 +2002,16 @@ buffer's bytes against their hash when copied, the device copy read back -
 and the exit report counts the bindings by handle, the fallbacks by reason
 and any disagreement.
 
-GX's buffers are bound by handle by default on a discrete GPU and on an
-integrated GPU with 8 GiB of video memory or more (`BBHOST_GXVK_BUFFERS=0`
+GX's buffers are bound by handle by default on a discrete GPU, on an
+integrated GPU with 8 GiB of video memory or more and, since v0.2.42, on a
+smaller one under Linux, for the pool's sake (above; `BBHOST_GXVK_BUFFERS=0`
 keeps today's path). With small video memory (under 7.5 GiB free at the
 start) their copies have a budget - an eighth of what is free, 256-512 MiB
 (`BBHOST_GXVK_BUFFERS_BUDGET_MB`) - where the least recently bound goes
 first and the pool gives room back before the buffer shadow's mirrors are
 refused: without the copies the mirrors carried the meshes, and at a 4 GB
 card's budget they were refused room and the draws read their vertices
-across the bus. A smaller integrated GPU and tight memory keep today's path,
+across the bus. A smaller integrated GPU under Windows and tight memory keep today's path,
 where the draws read GX's buffers where they are - the buffer shadow in
 place, or no shadow - so a copy would hold memory the system needs, unless
 `BBHOST_GXVK_BUFFERS=1`. The log's `gpu: memory:` line says which

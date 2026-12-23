@@ -60,9 +60,10 @@ void test_defaults() {
         p = decide(Device::kIntegratedRoomy, win, 8192 * kMiB, false, none);
         CHECK(p.buffers == Buffers::kOn && p.budget == 0 && p.windows == win);
         CHECK(p.staging_return == (win && apu_memory::kWindowsApuDefaults));
-        // A smaller integrated GPU: today's path; the platform as above.
+        // A smaller integrated GPU: copies with no budget under Linux (the Steam Deck: for the drawing pool), today's path
+        // under Windows; the platform as above.
         p = decide(Device::kIntegrated, win, 2048 * kMiB, false, none);
-        CHECK(p.buffers == Buffers::kOff && p.budget == 0 && p.windows == win);
+        CHECK(p.buffers == (win ? Buffers::kOff : Buffers::kOn) && p.budget == 0 && p.windows == win);
         CHECK(p.staging_return == (win && apu_memory::kWindowsApuDefaults));
         // NVIDIA's driver: a small card keeps its staging (each chunk's free stalls a frame) and the rest as above; nothing
         // else changes for it.
@@ -282,8 +283,10 @@ void test_describe() {
     CHECK(!has(memory_policy::describe(decide(Device::kRoomy, false, 0, false, none), none), "MiB free"));  // no device asked
     d = memory_policy::describe(decide(Device::kIntegratedRoomy, true, 8192 * kMiB, false, none), none);
     CHECK(has(d, "8 GiB of video memory or more") && has(d, "from their copies in its video memory"));
+    d = memory_policy::describe(decide(Device::kIntegrated, true, 1024 * kMiB, false, none), none);
+    CHECK(has(d, "an integrated GPU;") && has(d, "today's path, read where they are") && has(d, "a 16 MB window at a time"));
     d = memory_policy::describe(decide(Device::kIntegrated, false, 1024 * kMiB, false, none), none);
-    CHECK(has(d, "an integrated GPU;") && has(d, "today's path, read where they are") && has(d, "imported whole"));
+    CHECK(has(d, "an integrated GPU;") && has(d, "bound by handle, from their copies in its video memory") && has(d, "imported whole"));
     // What decided a part, when a switch did.
     Switches s;
     s.buffers = "2";

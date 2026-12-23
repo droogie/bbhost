@@ -322,9 +322,10 @@ constexpr unsigned default_off_at(const DeviceInfo& d, bool budget_given, int fp
     return off;
 }
 
-// Whether the device keeps GX's buffers on today's path by its own default (host/memory_policy.h: a smaller
-// integrated GPU, tight memory): there the pool's segments stay off with the homes on - its list mode stops at every
-// vertex record no GX buffer's handle binds - and so does the part machinery they need (gpu.cpp, homes_decide).
+// Whether the device is one whose GX buffers can be on today's path by its own default (host/memory_policy.h: a smaller
+// integrated GPU, by handle under Linux alone; tight memory): where they are, the pool's segments stay off with the homes
+// on - its list mode stops at every vertex record no GX buffer's handle binds - and so does the part machinery they need
+// (gpu.cpp, homes_decide).
 constexpr bool device_keeps_buffers(const DeviceInfo& d) { return (d.integrated && !d.integrated_room) || d.tight; }
 
 // The default (BBHOST_GXVK_HOMES unset): off with its reasons, bound by handle, or - where a switch at 2 lets in what
