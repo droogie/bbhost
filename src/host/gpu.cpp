@@ -677,18 +677,20 @@ std::uint64_t dmabuf_piece_bytes() {
     return bytes;
 }
 
-// [offset, offset + size) of direct memory as one dma-buf import, of a memory
-// type in `bits`. VK_NULL_HANDLE when it cannot be made.
-VkDeviceMemory dmabuf_memory(std::uint64_t offset, std::uint64_t size, std::uint32_t bits) {
+// [offset, offset + size) of a memory file - direct memory's, or a host
+// mapping's (hle_kernel_map_host) - as one dma-buf import, of a memory type in
+// `bits`. VK_NULL_HANDLE when it cannot be made.
+VkDeviceMemory dmabuf_memory(int memfd, std::uint64_t offset, std::uint64_t size, std::uint32_t bits) {
+    const char* const what = memfd == hle_kernel_dmem_fd() ? "direct memory" : "a host mapping";
     udmabuf_create uc{};
-    uc.memfd = static_cast<__u32>(hle_kernel_dmem_fd());
+    uc.memfd = static_cast<__u32>(memfd);
     uc.flags = UDMABUF_FLAGS_CLOEXEC;
     uc.offset = offset;
     uc.size = size;
     const int fd = ioctl(g.udmabuf, UDMABUF_CREATE, &uc);
     if (fd < 0) {
-        host_log("gpu: a udmabuf of %llu MiB at +%llu MiB of direct memory failed: errno %d", static_cast<unsigned long long>(size >> 20),
-                 static_cast<unsigned long long>(offset >> 20), errno);
+        host_log("gpu: a udmabuf of %llu MiB at +%llu MiB of %s failed: errno %d", static_cast<unsigned long long>(size >> 20),
+                 static_cast<unsigned long long>(offset >> 20), what, errno);
         return VK_NULL_HANDLE;
     }
     VkMemoryFdPropertiesKHR fp{VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
@@ -698,7 +700,7 @@ VkDeviceMemory dmabuf_memory(std::uint64_t offset, std::uint64_t size, std::uint
         if (type == UINT32_MAX) type = find_memory_type(fp.memoryTypeBits & bits, 0);
     }
     if (type == UINT32_MAX) {
-        host_log("gpu: no memory type for a dma-buf of direct memory (its 0x%x, the buffer's 0x%x)", fp.memoryTypeBits, bits);
+        host_log("gpu: no memory type for a dma-buf of %s (its 0x%x, the buffer's 0x%x)", what, fp.memoryTypeBits, bits);
         close(fd);
         return VK_NULL_HANDLE;
     }
@@ -717,8 +719,8 @@ VkDeviceMemory dmabuf_memory(std::uint64_t offset, std::uint64_t size, std::uint
     if (g_import_heap.load(std::memory_order_relaxed) < 0)
         g_import_heap.store(static_cast<int>(g.mem_props.memoryTypes[type].heapIndex), std::memory_order_relaxed);
     if (const VkResult r = vkAllocateMemory(g.device, &mai, nullptr, &m); r != VK_SUCCESS) {
-        host_log("gpu: importing a dma-buf of %llu MiB at +%llu MiB of direct memory failed: %d", static_cast<unsigned long long>(size >> 20),
-                 static_cast<unsigned long long>(offset >> 20), r);
+        host_log("gpu: importing a dma-buf of %llu MiB at +%llu MiB of %s failed: %d", static_cast<unsigned long long>(size >> 20),
+                 static_cast<unsigned long long>(offset >> 20), what, r);
         close(fd);
         return VK_NULL_HANDLE;
     }
@@ -731,16 +733,16 @@ constexpr slow_calls::Site kDmabufLockSite{slow_calls::kQueueLock, "a dma-buf im
 constexpr slow_calls::Site kDmabufBindSite{slow_calls::kBindSparse, "a dma-buf import"};
 constexpr slow_calls::Site kDmabufFenceSite{slow_calls::kWaitFences, "a dma-buf import's binds"};
 
-// [offset, offset + size) of direct memory into c as dma-buf imports: a
-// buffer bound to one, or a sparse buffer over several. Under the GPU lock,
-// as every use of the renderer's queue is: the sparse binds go on it.
-VkResult dmabuf_span(Chunk& c, std::uint64_t offset, std::uint64_t size) {
+// [offset, offset + size) of a memory file (dmabuf_memory) into c as dma-buf
+// imports: a buffer bound to one, or a sparse buffer over several. Under the
+// GPU lock, as every use of the renderer's queue is: the sparse binds go on it.
+VkResult dmabuf_span(Chunk& c, int memfd, std::uint64_t offset, std::uint64_t size) {
     const std::uint64_t piece = dmabuf_piece_bytes();
     const bool sparse = size > piece;
     if (sparse && !g.dmabuf_sparse) {
         static std::atomic<int> said{0};
         if (said.fetch_add(1) < 4)
-            host_log("gpu: %llu MiB of direct memory is more than a dma-buf holds, and the device has no sparse binding to join several",
+            host_log("gpu: %llu MiB of guest memory is more than a dma-buf holds, and the device has no sparse binding to join several",
                      static_cast<unsigned long long>(size >> 20));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -757,14 +759,14 @@ VkResult dmabuf_span(Chunk& c, std::uint64_t offset, std::uint64_t size) {
     vkGetBufferMemoryRequirements(g.device, c.buffer, &req);
     // Spans are whole 64 KiB pages, so the pieces meet the binding alignment.
     if (req.size != size || (sparse && piece % req.alignment)) {
-        host_log("gpu: a buffer over %llu bytes of direct memory wants %llu (alignment %llu)", static_cast<unsigned long long>(size),
+        host_log("gpu: a buffer over %llu bytes of guest memory wants %llu (alignment %llu)", static_cast<unsigned long long>(size),
                  static_cast<unsigned long long>(req.size), static_cast<unsigned long long>(req.alignment));
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     std::vector<VkSparseMemoryBind> binds;
     for (std::uint64_t at = 0; at < size; at += piece) {
         const std::uint64_t n = std::min(piece, size - at);
-        const VkDeviceMemory m = dmabuf_memory(offset + at, n, req.memoryTypeBits);
+        const VkDeviceMemory m = dmabuf_memory(memfd, offset + at, n, req.memoryTypeBits);
         if (!m) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         c.pieces.push_back(m);
         binds.push_back({at, n, m, 0, 0});
@@ -1294,7 +1296,7 @@ std::unique_ptr<Chunk> make_import(std::uint32_t index, std::uint64_t lo, std::u
 #if defined(_WIN32)
     const VkResult r = forced ? VK_ERROR_OUT_OF_DEVICE_MEMORY : host_span(*c, ptr, size);
 #else
-    const VkResult r = forced ? VK_ERROR_OUT_OF_DEVICE_MEMORY : g.dmem_dmabuf ? dmabuf_span(*c, offset, size) : host_span(*c, ptr, size);
+    const VkResult r = forced ? VK_ERROR_OUT_OF_DEVICE_MEMORY : g.dmem_dmabuf ? dmabuf_span(*c, hle_kernel_dmem_fd(), offset, size) : host_span(*c, ptr, size);
 #endif
     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
     if (r != VK_SUCCESS) {
@@ -1370,7 +1372,7 @@ void choose_dmem_import() {
             return;
         }
         g.dmem_dmabuf = true;
-        const VkResult d = dmabuf_span(c, 0, 1ull << gcn::kPageShift);
+        const VkResult d = dmabuf_span(c, hle_kernel_dmem_fd(), 0, 1ull << gcn::kPageShift);
         free_import(c);
         if (d == VK_SUCCESS) {
             host_log("gpu: the driver refuses direct memory as a host pointer (%d); importing it as dma-bufs (/dev/udmabuf) of %llu MiB "
@@ -2637,13 +2639,41 @@ bool gpu_span(const std::vector<GuestMapInfo>& maps, std::uint32_t index, std::u
     return hi > lo;
 }
 
-// Import one anonymous (flexible memory) guest mapping.
+// Import one guest mapping that is not direct memory: the game's anonymous (flexible) memory, or a host mapping of ours
+// (hle_kernel_map_host) - by its file where it has one, else as a host pointer.
 const Chunk* import_anon(std::uint64_t va, std::uint64_t len) {
     auto it = g.anon_imports.find(va);
     if (it != g.anon_imports.end()) {
         return &it->second;
     }
     Chunk c;
+    const auto keep = [&c, va, len]() -> const Chunk* {
+        VkBufferDeviceAddressInfo bai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        bai.buffer = c.buffer;
+        c.address = vkGetBufferDeviceAddress(g.device, &bai);
+        c.size = len;
+        return &(g.anon_imports[va] = c);
+    };
+#if !defined(_WIN32)
+    std::uint64_t file_at = 0;
+    if (const int file = hle_kernel_host_file(va, &file_at); file >= 0) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const VkResult r = g.dmem_dmabuf ? dmabuf_span(c, file, file_at, len) : VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (r != VK_SUCCESS) {
+            free_import(c);
+            static std::atomic<int> logs{0};
+            if (logs.fetch_add(1) < 4) {
+                host_log("gpu: importing the host mapping 0x%llx (%llu KiB) as a dma-buf failed: %d", static_cast<unsigned long long>(va),
+                         static_cast<unsigned long long>(len >> 10), r);
+            }
+            return nullptr;
+        }
+        host_log("gpu: host mapping 0x%llx (%llu KiB) imported as a dma-buf in %.0f ms", static_cast<unsigned long long>(va),
+                 static_cast<unsigned long long>(len >> 10), ms);
+        return keep();
+    }
+#endif
     void* ptr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(va));
     VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     if (g.get_host_pointer_props(g.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &hp) != VK_SUCCESS) {
@@ -2692,11 +2722,7 @@ const Chunk* import_anon(std::uint64_t va, std::uint64_t len) {
     }
     note_import_memory(type, 2);  // (as flexible mappings)
     vkBindBufferMemory(g.device, c.buffer, c.memory, 0);
-    VkBufferDeviceAddressInfo bai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
-    bai.buffer = c.buffer;
-    c.address = vkGetBufferDeviceAddress(g.device, &bai);
-    c.size = len;
-    return &(g.anon_imports[va] = c);
+    return keep();
 }
 
 // BBHOST_DUMMY_CLEAR (on unless 0): the shaped dummies below hold opaque black,

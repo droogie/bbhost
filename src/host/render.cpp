@@ -16649,18 +16649,24 @@ void render_report() {
         }
     }
     if (g_vertex_tables.load() || g_gx_user_stages.load() || g_gx_user_fallbacks.load()) {
-        std::uint64_t laps = 0, waits = 0, base = 0;
+        std::uint64_t laps = 0, waits = 0, overruns = 0, base = 0, size = 0;
         {
             std::lock_guard<std::mutex> lk(g_gx_ring.mu);
             laps = g_gx_ring.guard.laps;
             waits = g_gx_ring.guard.waits;
+            overruns = g_gx_ring.guard.overruns;
             base = g_gx_ring.base;
+            size = g_gx_ring.size;
         }
-        host_log("render: GX vertex tables from the call %llu; stage user data built %llu, left to the command stream %llu (ring at 0x%llx: "
-                 "%llu laps, %llu waits for the GPU at a segment's reuse; the pool's arena: %llu segments taken, none free %llu)",
+        if (overruns) {
+            host_log("render: GX's tables ring: %llu placements over a lap of one recording's own - more tables in a recording than the "
+                     "ring holds", static_cast<unsigned long long>(overruns));
+        }
+        host_log("render: GX vertex tables from the call %llu; stage user data built %llu, left to the command stream %llu (ring at 0x%llx, "
+                 "%llu MiB: %llu laps, %llu waits for the GPU at a segment's reuse; the pool's arena: %llu segments taken, none free %llu)",
                  static_cast<unsigned long long>(g_vertex_tables.load()), static_cast<unsigned long long>(g_gx_user_stages.load()),
                  static_cast<unsigned long long>(g_gx_user_fallbacks.load()), static_cast<unsigned long long>(base),
-                 static_cast<unsigned long long>(laps), static_cast<unsigned long long>(waits),
+                 static_cast<unsigned long long>(size >> 20), static_cast<unsigned long long>(laps), static_cast<unsigned long long>(waits),
                  static_cast<unsigned long long>(g_list_gx.takes.load()), static_cast<unsigned long long>(g_list_gx.full.load()));
     }
     if (g_render_cost_enabled) {
@@ -20553,6 +20559,24 @@ DrawScissor draw_scissor(const GpuDrawInputs& in, bool vport) {
     return s;
 }
 
+// The ring's memory (host/gx_tables_ring.h). BBHOST_GX_RING_MB=<1-128>: the command processor's part, in place of its
+// rule's 16, or 112 where draws take chunks of it (128, with BBHOST_GX_RING_FILE=0, is what a Steam Deck had to
+// v0.2.41). BBHOST_GX_RING_FILE=0: anonymous memory imported as a host pointer also where the game's own memory is
+// imported as dma-bufs. Asked once, as the ring is made at the first draw: the run commit is decided by then.
+std::uint64_t gx_ring_cursor_bytes() {
+    const char* e = std::getenv("BBHOST_GX_RING_MB");
+    if (const unsigned long mb = e ? std::strtoul(e, nullptr, 10) : 0; mb)
+        return std::min(static_cast<std::uint64_t>(mb) << 20, gx_ring::Guard::kMostBytes);
+    return list_resolve::g_draw_ctx || list_resolve::commit_draws() ? gx_ring::Guard::kChunkedBytes : gx_ring::Guard::kBytes;
+}
+bool gx_ring_by_file() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_GX_RING_FILE");
+        return !(e && e[0] == '0');
+    }();
+    return on && g.dmem_dmabuf;
+}
+
 // Reserves bytes in the ring (8-byte aligned), copies them there and returns
 // their address; 0 when no ring could be mapped, or for a run part's or a
 // pool thread's draw that stopped instead (the guard, host/gx_tables_ring.h).
@@ -20574,16 +20598,16 @@ std::uint64_t gx_ring_place(const std::uint8_t* data, std::uint64_t bytes, std::
         const std::uint64_t take = ctx ? std::max<std::uint64_t>(kGxCtxChunk, bytes + align) : bytes;
         std::lock_guard<std::mutex> lk(ring.mu);
         if (!ring.base && !ring.failed) {
-            ring.size = gx_ring::kRingBytes;
-            ring.base = hle_kernel_map_host(ring.size);
-            ring.failed = ring.base == 0;
-            if (ring.failed) host_log("render: no host mapping for GX tables; they stay on the command stream");
             // Stage 4b.1b's pool places its draws' tables in the ring's last 16 MiB (its arena), the command processor
             // in the rest.
-            if (ring.base && gxvk_lists::splice()) {
-                ring.guard.end = ring.size - gx_ring::Arena::kBytes;
-                g_list_gx_base.store(ring.base + ring.guard.end, std::memory_order_release);
-            }
+            const bool pool = gxvk_lists::splice();
+            ring.guard.end = gx_ring_cursor_bytes();
+            ring.size = ring.guard.end + (pool ? gx_ring::Arena::kBytes : 0);
+            if (gx_ring_by_file()) ring.base = hle_kernel_map_host(ring.size, true);
+            if (!ring.base) ring.base = hle_kernel_map_host(ring.size);
+            ring.failed = ring.base == 0;
+            if (ring.failed) host_log("render: no host mapping for GX tables; they stay on the command stream");
+            if (ring.base && pool) g_list_gx_base.store(ring.base + ring.guard.end, std::memory_order_release);
         }
         if (!ring.base || !bytes) return 0;
         // A segment entered in a new lap: the recording that last placed there has run, or is waited for (a run

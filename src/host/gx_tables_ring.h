@@ -1,25 +1,37 @@
-// GX's tables ring (render.cpp gx_ring_place): 128 MiB of host memory the GPU
+// GX's tables ring (render.cpp gx_ring_place): 16 MiB of host memory the GPU
 // page table reaches, where a draw or a dispatch places the tables its user
 // data points at - the fetch shader's vertex table, the resource tables, the
 // context and extended blocks - which the GPU reads when it runs the work.
 // The part of it that needs no GPU (tests/gx_tables_ring_test.cpp).
 //
+// Until v0.2.42 it was 128 MiB, a host-pointer import on every device. For a
+// buffer over a host pointer AMD's Linux driver walks every page of it, 32,768
+// here, at every submission - and when the system moves one of those pages it
+// stops for the GPU's work and binds the buffer anew. So the ring is as large
+// as its laps need, and where the game's memory is imported as dma-bufs it is a
+// memory file's too, whose pages stay where they are and are not looked at
+// again (hle_kernel_map_host; BBHOST_GX_RING_MB and BBHOST_GX_RING_FILE=0 give
+// the earlier ring back for comparison). It keeps 112 MiB where draws take it
+// in 64 KiB chunks, one a thread and recording (BBHOST_RUN_COMMIT, the default
+// on some machines under Windows): there a flip takes megabytes of it.
+//
 // The command processor's placements - its draws in order, its dispatches, a
 // run part's chunks (BBHOST_RUN_COMMIT), Scaleform's tables - go round the
 // ring from a cursor, and every one is read by the recording open as it is
-// placed. Guard keeps, for each 4 MiB segment of its part, the lap the
+// placed. Guard keeps, for each 1 MiB segment of its part, the lap the
 // cursor last entered it in and the newest recording that placed there: a
 // placement entering a segment in a new lap waits for that recording to have
 // run (a run part's draw, which cannot wait, stops and is committed in order),
-// as the constant-buffer copies' ring has it. A lap takes about a minute of
-// fast loading screens (470 flips a second, 4.8 KiB a flip) and two or three
-// of the world at 60 (13 to 21 KiB a flip), so the wait comes only with a GPU
+// as the constant-buffer copies' ring has it. A lap takes seven seconds of
+// fast loading screens (470 flips a second, 4.8 KiB a flip) and 780 flips or
+// more of the world (13 to 21 KiB a flip), so the wait comes only with a GPU
 // that far behind.
 //
 // Stage 4b.1b's pool commits draws ahead of the command processor, before the
 // recording that will read their tables is known - the splice puts them into
 // whichever is open at the draw's token, up to kListMaxAge flips later. They
-// place their tables in Arena: the ring's last 16 MiB, in 1 MiB segments a pool
+// place their tables in Arena: 16 MiB more at the ring's end, there only where
+// the pool runs, in 1 MiB segments a pool
 // thread owns while it places in one, so nothing else writes there however
 // long it keeps it (the pool rests at a frame cap for minutes and starts
 // working again at the next loading screen). A segment its owner left is taken
@@ -45,17 +57,19 @@
 
 namespace gx_ring {
 
-constexpr std::uint64_t kRingBytes = 128ull << 20;
-
 // The command processor's part of the ring (under the ring's lock).
 struct Guard {
-    static constexpr std::uint64_t kSegment = 4ull << 20;
-    static constexpr std::uint32_t kSegments = static_cast<std::uint32_t>(kRingBytes / kSegment);
+    static constexpr std::uint64_t kBytes = 16ull << 20;          // placements of their own size
+    static constexpr std::uint64_t kChunkedBytes = 112ull << 20;  // with a chunk a thread and recording
+    static constexpr std::uint64_t kMostBytes = 128ull << 20;     // what BBHOST_GX_RING_MB may ask for
+    static constexpr std::uint64_t kSegment = 1ull << 20;
+    static constexpr std::uint32_t kSegments = static_cast<std::uint32_t>(kMostBytes / kSegment);
     static constexpr std::uint64_t kNone = ~0ull;
-    std::uint64_t end = kRingBytes;  // where its part ends (the pool's arena after it)
+    std::uint64_t end = kBytes;  // where its part ends (the pool's arena after it), a whole number of segments
     std::uint64_t cursor = 0, lap = 1;
     std::uint64_t seg_lap[kSegments] = {}, seg_serial[kSegments] = {};
     std::uint64_t laps = 0, waits = 0;
+    std::uint64_t overruns = 0;  // placements into a segment the open recording placed in a lap before (below)
     // `bytes` aligned to `align` (a power of two) for recording `open` (the
     // one being made): their offset in the ring. A segment they enter in a new
     // lap whose last recording has not run - `ran(serial)` - is waited for,
@@ -76,8 +90,12 @@ struct Guard {
         const std::uint32_t s0 = static_cast<std::uint32_t>(at / kSegment), s1 = static_cast<std::uint32_t>((at + bytes - 1) / kSegment);
         for (std::uint32_t s = s0; s <= s1; ++s) {
             // (A segment the open recording placed in, a lap before - more than a lap's tables in one recording -
-            // cannot be waited for; never met.)
-            if (seg_lap[s] && seg_lap[s] != now && seg_serial[s] < open && !ran(seg_serial[s])) {
+            // cannot be waited for; never met, and counted should it be.)
+            if (!seg_lap[s] || seg_lap[s] == now) continue;
+            if (seg_serial[s] >= open) {
+                if (part) return kNone;
+                ++overruns;
+            } else if (!ran(seg_serial[s])) {
                 if (part) return kNone;
                 ++waits;
                 wait(seg_serial[s]);
