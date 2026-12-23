@@ -13,7 +13,7 @@
 namespace {
 
 constexpr std::uint64_t kStepCtor = 0x201cce0;  // (step, ctx, type, name, factory, ...)
-// The class it gives the step, and the one that two of its six callers (sub_201dbe0, sub_201de00) give it after.
+// The class it gives the step, and the one that two of its six callers (sub_201dbe0, sub_201dd40) give it after.
 constexpr std::uint64_t kStepVtables[] = {0x5745ee0, 0x5745f10};
 constexpr std::uint64_t kStepType = 0x28;  // where it keeps the type, and the name after it
 constexpr std::uint8_t kStepPrologue[16] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56,
@@ -94,7 +94,7 @@ std::uint64_t menu_steps_take(int watch) {
     return step && still_that_step(step, x.type, x.made_name) ? step : 0;
 }
 
-// The game counts with `lock inc` and `lock dec`; so do these.
+// The game counts with locked instructions (`lock inc`, `lock xadd`); so do these.
 void menu_step_hold(std::uint64_t step) { __atomic_add_fetch(menu_step_count(step), 1, __ATOMIC_SEQ_CST); }
 
 void menu_step_release(std::uint64_t step) {

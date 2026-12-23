@@ -1218,8 +1218,7 @@ the default, and nothing waits on DXC:
   after which the PM4 command processor only orders work.
 - Guest memory off the GPU, the way the PC engine's resources are API objects
   filled by copies: a default buffer filled after its creation copied at each
-  fill, the labels landed by the host everywhere; the imports then go, the
-  windows with them.
+  fill; the imports then go, the windows with them.
 - Edited shaders with textures or samplers of their own (a descriptor set
   kept for them in every pipeline layout), and an edited shader for some draws
   of a program and not others.
