@@ -27679,11 +27679,14 @@ thread_local RtImage* t_merge_whole = nullptr;
 thread_local MergedDraws* t_merge_pair = nullptr;
 
 // Whether element e's bytes for vertices first .. first + n - 1, as read_vertex_element reads them from guest memory, are
-// the bytes the GPU reads: served_fixed, or copied as the draw records from memory that is final by then - a middleware's
-// record its library named as known (host/mw_native.h), or one in GX's upload heap.
-bool merge_vertex_known(const GpuDraw& d, const VertexInputPlan& vi, const gcn::VertexElement& e, std::uint32_t first, std::uint32_t n) {
+// the bytes the GPU reads: served_fixed, or copied as the draw records from memory that is final by then - GX's upload heap,
+// or what a middleware or the game's wrapper draws from (host/mw_native.h: written before its call, kept until its draw has
+// run). Its records may be the draw's own objects' or a table's read from memory (draw_impl): a snapshot is theirs either way.
+bool merge_vertex_known(const VertexInputPlan& vi, const gcn::VertexElement& e, std::uint32_t first, std::uint32_t n) {
     if (served_fixed(vi, e, first, n)) return true;
     if (!n || e.location >= vi.attributes.size() || e.location >= 16) return false;
+    if (vi.served[e.location] == kServedSnapshot) return known_copies_draw();
+    if (vi.served[e.location] != kServedRecorded) return false;
     const VkVertexInputAttributeDescription& a = vi.attributes[e.location];
     std::uint32_t stride = 0;
     for (const VkVertexInputBindingDescription& b : vi.bindings) {
@@ -27692,18 +27695,7 @@ bool merge_vertex_known(const GpuDraw& d, const VertexInputPlan& vi, const gcn::
     const std::uint32_t dfmt = (e.w3 >> 15) & 0xf, comps = dfmt == 4 ? 1 : dfmt == 11 ? 2 : dfmt == 13 ? 3 : dfmt == 14 ? 4 : 0;
     if (!stride || !comps || a.binding >= 16 || !vi.va[a.binding]) return false;
     const std::uint64_t va = vi.va[a.binding] + static_cast<std::uint64_t>(first) * stride + a.offset;
-    const std::uint64_t end = va + static_cast<std::uint64_t>(n - 1) * stride + comps * 4;
-    if (vi.served[e.location] == kServedRecorded) return recorded_in_heap(va, end - va);
-    if (vi.served[e.location] != kServedSnapshot || !known_copies_draw() || !d.gx_objects) return false;
-    const GxDrawObjects& o = *d.gx_objects;
-    for (std::uint32_t m = o.vtx_valid; m; m &= m - 1) {
-        const int slot = __builtin_ctz(m);
-        if (o.vtx_handle[slot] != mw_native::kKnownHandle) continue;
-        const std::uint32_t* const w = o.vtx_rec[slot];
-        const std::uint64_t base = w[0] | (static_cast<std::uint64_t>(w[1] & 0xfff) << 32), size = static_cast<std::uint64_t>((w[1] >> 16) & 0x3fff) * w[2];
-        if (va >= base && end <= base + size) return true;
-    }
-    return false;
+    return recorded_in_heap(va, static_cast<std::uint64_t>(n - 1) * stride + comps * 4);
 }
 // ... and its indices: a middleware's, final at its call and copied by their bytes (mw_copies), or none, or the heap's.
 bool merge_indices_known(const GpuDraw& d) {
@@ -27804,8 +27796,10 @@ const char* merge_copy_refusal_locked(const DrawState& s, const GpuDraw& d, cons
     std::uint32_t ids[6];
     if (!pos || !uv || in.vertices > 6 || draw_vertex_ids(d, in.vertices, ids)) return "the copy's vertices";
     const auto [lo, hi] = std::minmax_element(ids, ids + in.vertices);
-    if (!merge_indices_known(d) || !merge_vertex_known(d, *vi, *pos, *lo, *hi - *lo + 1) || !merge_vertex_known(d, *vi, *uv, *lo, *hi - *lo + 1)) {
-        detail = vertex_served_name(vi->served[pos->location & 15]);
+    if (!merge_indices_known(d)) return "the copy's indices not known to be the GPU's";
+    for (const gcn::VertexElement* const e : {pos, uv}) {
+        if (merge_vertex_known(*vi, *e, *lo, *hi - *lo + 1)) continue;
+        detail = std::string(e == pos ? "positions, " : "coordinates, ") + vertex_served_name(vi->served[e->location & 15]);
         return "the copy's vertices not known to be the GPU's";
     }
     in.bytes_unknown = false;
@@ -27874,7 +27868,7 @@ bool merge_corners(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, 
     if (!pos || (coords && !uv) || draw_vertex_ids(d, 3, ids)) return no("its vertices");
     const auto [lo, hi] = std::minmax_element(ids, ids + 3);
     for (const gcn::VertexElement* const e : {pos, uv}) {
-        if (!e || (merge_indices_known(d) && merge_vertex_known(d, *vi, *e, *lo, *hi - *lo + 1))) continue;
+        if (!e || (merge_indices_known(d) && merge_vertex_known(*vi, *e, *lo, *hi - *lo + 1))) continue;
         detail = std::string("its vertices not known to be the GPU's: ") + vertex_served_name(vi->served[e->location & 15]);
         return false;
     }
