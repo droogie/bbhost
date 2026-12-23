@@ -95,6 +95,7 @@
 #include <cstdarg>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -108,6 +109,14 @@ namespace {
 // A hull shader's constant factors, read out of its program (defined with the
 // tessellated draws below).
 bool hs_constant_factors(const gcn::Program& p, float out[6]);
+// BBHOST_CB_STORAGE_LEAN=0: a lean draw with a uniform buffer it cannot bind as one draws with its translation, as before
+// the storage lean variant (GfxPipeline::lean_storage_variant), which draws it otherwise; and a pipeline that mixes a
+// stage reading uniform buffers with one that takes the storage layout alone is refused instead of built once more with
+// storage buffers (build_gfx_pipeline).
+const bool g_cb_storage_lean = [] {
+    const char* e = std::getenv("BBHOST_CB_STORAGE_LEAN");
+    return !(e && e[0] == '0');
+}();
 }  // namespace
 
 void publish_memo_report();  // BBHOST_RUN_LOOKUPS: the run's publications (below, beside publish_run_targets_locked)
@@ -492,7 +501,10 @@ struct GfxPipeline {
     // (lean_storage_of()).
     GfxPipeline* lean_storage_variant = nullptr;
     bool lean_storage_building = false;
-    bool cb_storage = false;  // this pipeline is a storage lean variant (set before its build; its recipe keeps it)
+    // Its lifts read every constant buffer as a storage buffer: a storage lean variant (set before its build), or a pipeline
+    // built once more so because a stage beside them takes the storage layout alone (build_gfx_pipeline). Its recipe keeps it.
+    bool cb_storage = false;
+    bool storage_slot = false;  // built for its base's lean_storage_variant (queue_lean_variant), whatever cb_storage says after
     // Its pushed set the uniform layout's (stage_cb_plan), and its vertex and pixel stages' constant buffers bound as
     // uniform buffers there, by buffer (gcn::cb_uniform_plan): each pushed at its uniform slot from its first byte.
     // (Beside the layouts and the variant: a draw's variant choice reads them all, at every draw.)
@@ -4398,7 +4410,7 @@ TableMaskWorkers& table_mask_workers() {
     return *workers;
 }
 
-void queue_table_mask(GfxPipeline& pl, int stage, const ShaderStage& st) {
+TableMaskJob table_mask_job(GfxPipeline& pl, int stage, const ShaderStage& st) {
     TableMaskJob job;
     job.pipeline = &pl;
     job.stage = stage;
@@ -4410,6 +4422,9 @@ void queue_table_mask(GfxPipeline& pl, int stage, const ShaderStage& st) {
         copy->buffers = st.own.buffers;
         job.meta = std::move(copy);
     }
+    return job;
+}
+void queue_table_mask(TableMaskJob job) {
     TableMaskWorkers& w = table_mask_workers();
     {
         std::lock_guard<std::mutex> lk(w.mu);
@@ -7989,6 +8004,15 @@ void velo_classify(GfxPipeline& pl) {
     }
 }
 
+// The pipelines built once more with storage buffers because their stages did not fit the uniform layout together
+// (build_gfx_pipeline), each named once: none in the game's own draws, so one here is a stage to teach that layout.
+std::mutex g_storage_rebuilt_mu;
+std::set<std::string> g_storage_rebuilt;  // under g_storage_rebuilt_mu
+void note_storage_rebuild(const std::string& name, const char* why) {
+    std::lock_guard<std::mutex> lk(g_storage_rebuilt_mu);
+    if (!g_storage_rebuilt.insert(name).second || g_storage_rebuilt.size() > 16) return;
+    host_log("render: pipeline %s: %s: built once more with storage buffers", name.c_str(), why);
+}
 GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::vector<std::uint32_t>& vs_words,
                                 const std::vector<std::uint32_t>& fetch_words, const std::vector<std::uint32_t>& ps_words,
                                 const std::string& vs_name, const std::string& ps_name,
@@ -8035,6 +8059,9 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     };
     auto t_stage = std::chrono::steady_clock::now();
     const std::string variant = stage_lean ? "-lean" : "";  // dump names of the no-fallback variant
+    // Its stages' read masks to compute, given to the workers once the layout is decided: a pipeline built once more
+    // with storage buffers below has other stages, and two answers for one stage could arrive in either order.
+    std::optional<TableMaskJob> masks[2];
     // Pixel shader first: the vertex shader writes the inputs it reads at their
     // own locations (vs_output_links).
     const bool has_ps = !ps_words.empty();
@@ -8193,7 +8220,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         if (g_dump_spirv) {
             table_slots_read(pl.ps.meta(), pl.table_reads[1], &pl.user_reads[1], 1);
         } else if (cb_no_fallback && g_skip_tables && !t_replaying) {
-            queue_table_mask(pl, 1, pl.ps);
+            masks[1] = table_mask_job(pl, 1, pl.ps);
         }
         dump_spirv(ps_name + variant + (pl.ps.lifted ? "-ps-lifted" : "-ps"), pl.ps.meta().spirv);
         dump_buffers(ps_name + variant + "-ps", pl.ps.meta(), pl.table_reads[1]);
@@ -8451,7 +8478,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     if (g_dump_spirv) {
         table_slots_read(pl.vs.meta(), pl.table_reads[0], &pl.user_reads[0], 0);
     } else if (cb_no_fallback && g_skip_tables && !t_replaying) {
-        queue_table_mask(pl, 0, pl.vs);
+        masks[0] = table_mask_job(pl, 0, pl.vs);
     }
     dump_spirv(vs_name + variant + (pl.vs.lifted ? "-vs-lifted" : "-vs"), pl.vs.meta().spirv);
     dump_buffers(vs_name + variant + "-vs", pl.vs.meta(), pl.table_reads[0]);
@@ -8717,16 +8744,34 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         const StagePlan vp = stage_cb_plan(pl.vs, gcn::Stage::Vertex);
         const bool has_ps = !pl.ps.meta().buffers.empty() || pl.ps.lifted;
         const StagePlan pp = has_ps ? stage_cb_plan(pl.ps, gcn::Stage::Pixel) : StagePlan{true, false, 0};
-        if (vp.bad || pp.bad) return fail("a stage declares uniform buffers its constant buffers' rule does not name");
-        if (vp.able && pp.able && !pl.tess_set_layout) {
+        const bool bad = vp.bad || pp.bad;
+        // BBHOST_TEST_STORAGE_RETRY=1 (a test): every pipeline with a uniform buffer is built once more, as one that mixes.
+        static const bool every = [] {
+            const char* e = std::getenv("BBHOST_TEST_STORAGE_RETRY");
+            return e && e[0] == '1';
+        }();
+        if (!bad && vp.able && pp.able && !pl.tess_set_layout && !(every && (vp.mask | pp.mask) && !pl.cb_storage)) {
             pl.uniform_layout = true;
             pl.cb_uniform[0] = vp.mask;
             pl.cb_uniform[1] = pp.mask;
-        } else if (vp.mask || pp.mask) {
-            pl.uniform_refused = true;
-            return fail("a stage that reads uniform buffers with one that does not fit the uniform layout");
+        } else if (bad || vp.mask || pp.mask) {
+            const char* const why = bad ? "a stage declares uniform buffers its constant buffers' rule does not name"
+                                        : "a stage that reads uniform buffers with one that does not fit the uniform layout";
+            // The same stages once more, their lifts reading every constant buffer as a storage buffer, which any stage
+            // runs beside - a translation, a host's own shader, a stage with too many buffers. Refused, a pipeline with
+            // nothing to fall back to had all of its draws skipped.
+            if (g_cb_storage_lean && !pl.cb_storage) {
+                note_storage_rebuild(pl.name, why);
+                pl.cb_storage = true;
+                return build_gfx_pipeline(pl, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes,
+                                          ps_sampler_modes, cb_no_fallback, vertex_input, create, layout_only);
+            }
+            pl.uniform_refused = !bad;
+            return fail(why);
         }
     }
+    for (std::optional<TableMaskJob>& m : masks)
+        if (m) queue_table_mask(std::move(*m));
     if (g_set_layouts) {
         // Pipeline libraries: every vertex shader's set has the shared layout, so a
         // pixel shader's fragment-shader library is laid out the same whatever
@@ -10140,12 +10185,6 @@ std::atomic<UniformCounts*> g_uniform_counts{nullptr};
 thread_local UniformCounts* t_uniform_counts = nullptr;
 std::atomic<std::uint64_t> g_uniform_misfits{0};
 std::atomic<std::uint64_t> g_uniform_short{0};  // note_uniform_short
-// BBHOST_CB_STORAGE_LEAN=0: a lean draw with a uniform buffer it cannot bind as one draws with its translation, as before
-// the storage lean variant (GfxPipeline::lean_storage_variant), which draws it otherwise.
-const bool g_cb_storage_lean = [] {
-    const char* e = std::getenv("BBHOST_CB_STORAGE_LEAN");
-    return !(e && e[0] == '0');
-}();
 std::atomic<std::uint64_t> g_storage_lean_draws{0};  // drawn with it (counted with BBHOST_TOOLING=1)
 __attribute__((noinline)) UniformCounts& uniform_counts_made() {
     UniformCounts* const c = new UniformCounts;  // kept to the exit: the report sums every thread's
@@ -10184,6 +10223,10 @@ void uniform_refused_report() {
     for (std::size_t k = 0; k < v.size() && k < 10; ++k) top += " " + v[k].second + "=" + std::to_string(v[k].first);
     host_log("render: lean variants refused for the uniform layout: %zu pipelines, their fallbacks drew %llu draws%s%s", v.size(),
              static_cast<unsigned long long>(draws), v.empty() ? "" : "; the most:", top.c_str());
+    std::lock_guard<std::mutex> lk2(gpu::g_storage_rebuilt_mu);
+    host_log("render: pipelines built once more with storage buffers (their stages did not fit the uniform layout together): %zu%s%s",
+             gpu::g_storage_rebuilt.size(), gpu::g_storage_rebuilt.empty() ? "" : ", first by name ",
+             gpu::g_storage_rebuilt.empty() ? "" : gpu::g_storage_rebuilt.begin()->c_str());
 }
 void note_uniform_draw(std::uint32_t bits) {
     UniformCounts& c = t_uniform_counts ? *t_uniform_counts : uniform_counts_made();
@@ -13432,7 +13475,7 @@ void queue_pipeline_build(GfxPipeline& base, GfxPipeline& variant, const DrawSta
         job->vertex_input = *vertex_input;
     }
     if (&base != &variant)  // (lean_building_of, lean_storage_building_of)
-        std::atomic_ref<bool>(variant.cb_storage ? base.lean_storage_building : base.lean_building).store(true, std::memory_order_release);
+        std::atomic_ref<bool>(variant.storage_slot ? base.lean_storage_building : base.lean_building).store(true, std::memory_order_release);
     LeanBuilders& w = lean_builders();
     {
         std::lock_guard<std::mutex> lk(w.mu);
@@ -13454,7 +13497,7 @@ void queue_lean_variant(GfxPipeline& base, std::uint64_t lean_key, const DrawSta
         cache_rw::Write cw(cache_rw::kPipelines);  // stage 4b.1b's readers find it whole
         lean_entry = &g_gfx[lean_key];
     }
-    lean_entry->cb_storage = cb_storage;  // the storage lean variant (GfxPipeline::lean_storage_variant)
+    lean_entry->cb_storage = lean_entry->storage_slot = cb_storage;  // the storage lean variant (GfxPipeline::lean_storage_variant)
     queue_pipeline_build(base, *lean_entry, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_modes, ps_modes,
                          vertex_input);
 }
@@ -13474,7 +13517,7 @@ void apply_lean_builds_locked() {
         std::atomic_ref<bool>(variant->made).store(true, std::memory_order_release);
         if (base == variant) continue;  // (a pipeline built as its own variant: drawn by its own key)
         // Published after the variant is made, for stage 4b's pool (lean_of, lean_storage_of).
-        const bool storage = variant->cb_storage;
+        const bool storage = variant->storage_slot;  // (its cb_storage may have been set by its build)
         std::atomic_ref<GfxPipeline*>(storage ? base->lean_storage_variant : base->lean_variant).store(variant, std::memory_order_release);
         std::atomic_ref<bool>(storage ? base->lean_storage_building : base->lean_building).store(false, std::memory_order_release);
     }
