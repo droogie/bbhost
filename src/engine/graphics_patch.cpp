@@ -2167,10 +2167,12 @@ constexpr std::size_t kWaterView = 0x120, kViewAsked = 0x2a1c, kWaterFlag = 0x29
 constexpr std::size_t kTextureView = 0x48;  // a texture object's shader resource view
 
 // One effect type takes the half-size depth after that (10001,
-// "WanderingVision" by its shaders' names; eleven of the game's effects, six
-// of them Cainhurst's): it draws its particles into a half-size target of its
-// own over that depth (sub_130f8e0). Where one lives the pair is drawn:
-// counted as they are made and destroyed.
+// "WanderingVision" by its shaders' names; five of the common effects have a
+// part of it: 20002, 20050-20052, 20102): it draws its particles into a
+// half-size target of its own over that depth (sub_130f8e0). Where one lives
+// the pair is drawn: counted as they are made and destroyed. (Six of
+// Cainhurst's effects, its falling snow, hold the number as one of a run of
+// states' and make none.)
 constexpr std::uint64_t kHalfEffectMake = 0x12fb560, kHalfEffectEnd = 0x13099c0;
 constexpr std::uint64_t kHalfEffectTable = 0x56eb3e0;  // the lea the second's prologue ends with
 // push rbp; mov rbp, rsp; push r15..r12; push rbx; push rax

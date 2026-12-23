@@ -27481,6 +27481,7 @@ const char* glow_pass_of_locked(const DrawState& s, const GpuDraw& d, const GfxP
         if (s.color[t]) return "its targets";
     }
     if (pl.hlsl_salted || pl.pixel_cut_on || pl.snap_cells[0] != 0.0f) return "its shaders are edited";
+    if (pl.np_pass != nativeplus::Pass::None) return "Native+ draws it its own way";  // (its source's shader; the addition's strength)
     if (p.kind == Pass::kOpaque || p.kind == Pass::kCopy) {
         full_write::Input in = full_write_input(s, 0, pl, d, vi, pl.name);
         if (pl.lean_variant && !pl.lean_variant->failed) pipeline_ps_rules(*pl.lean_variant, in.discard, in.branches);
