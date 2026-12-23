@@ -5118,6 +5118,9 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             if (std::strcmp(e.extensionName, "VK_EXT_external_memory_dma_buf") == 0) c.dma_buf = true;
             if (std::strcmp(e.extensionName, VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME) == 0) c.address_report = true;
         }
+        // BBHOST_TEST_NO_PUSH_DESCRIPTORS=1: every device taken for one whose driver has no VK_KHR_push_descriptor (AMD's
+        // older ones under Windows).
+        if (const char* e = std::getenv("BBHOST_TEST_NO_PUSH_DESCRIPTORS"); e && e[0] == '1') c.push = false;
         VkPhysicalDeviceProperties dp{};
         vkGetPhysicalDeviceProperties(d, &dp);
         c.vendor = dp.vendorID;

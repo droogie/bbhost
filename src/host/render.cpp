@@ -34358,6 +34358,7 @@ namespace gpu {
 const char* list_config_refused_at_start(bool bindless) {
     // (list_config_ok_locked's refusals for the configuration, as the device leaves them for the run.)
     if (bindless) return "bindless descriptors";
+    if (!cb_push_on()) return g.has_push_descriptor ? "BBHOST_SET_CACHE=0" : "a driver without push descriptors";
     if (gxvk::buffers_on() && !gxvk_buffers_bind_mode()) return "GX's buffers compared with today's path";
     if (shadow_in_place_on()) return "the mirrors read in place";
     if (gxvk::arena_wanted() && run_commit_arena_turn_s() <= 0 && !run_commit_with_arena()) return "GX's upload heap bound in place";
