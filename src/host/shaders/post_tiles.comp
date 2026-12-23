@@ -90,16 +90,19 @@ void main() {
     }
     barrier();
     if (id < 2u) {
+        // Not lists[id]: an index of the push constants that differs between invocations. The Steam Deck's driver takes
+        // the first one's for all of a subgroup, and the second pass's list was written over the first's.
+        const uint list = id == 0u ? lists.x : lists.y;
         uint n = 0u;
         for (uint r = 0u; r < 16u; ++r) {
             places[id][r] = n;
             n += bitCount(drawn[id][r]);
         }
         const uint base = n == 0u ? 0u : atomicAdd(words[id * 4u], n * 6u) / 6u;
-        for (uint r = 0u; r < 16u; ++r) places[id][r] += lists[id] + 4u + base;
+        for (uint r = 0u; r < 16u; ++r) places[id][r] += list + 4u + base;
         if (gl_WorkGroupID.xy == uvec2(0u)) {
-            words[lists[id]] = size.x;
-            words[lists[id] + 1u] = size.y;
+            words[list] = size.x;
+            words[list + 1u] = size.y;
         }
     }
     barrier();
