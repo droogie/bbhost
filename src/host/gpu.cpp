@@ -5594,7 +5594,7 @@ bool init_locked() {
         {
             // Stage 4b.2's switch follows the homes when it is unset (host/gxvk_lists.h settle). Off by their default,
             // the homes' own line said why (null: no second line).
-            // Nor where GX's buffers are on today's path (a smaller integrated GPU under Windows, tight memory:
+            // Nor where GX's buffers are on today's path (tight memory, a smaller integrated GPU with BBHOST_GXVK_BUFFERS=0:
             // host/memory_policy.h): the pool's list mode stops at a vertex record no GX buffer's handle binds, which is nearly
             // every draw's there - on a Steam Deck, on that path until v0.2.42, with the segments forced it committed none
             // ('mirrors' 90-98% of the draws looked at) and cost 2-3% of the frame rate through the APU's power.

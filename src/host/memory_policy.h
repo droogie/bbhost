@@ -23,7 +23,7 @@
 //   one with small video memory                 by handle, budgeted  by window        given back (**)  let go (***)
 //   one with tight memory (heaps under 12 GiB)  today's path         whole            kept             (no windows)
 //   an integrated GPU with 8 GiB or more        by handle            by platform (*)  by platform (*)  let go
-//   a smaller integrated GPU (a Steam Deck)     by platform (****)   by platform (*)  by platform (*)  let go
+//   a smaller integrated GPU (a Steam Deck)     by handle (****)     by platform (*)  by platform (*)  let go
 //   (*) by window and given back under Windows; whole and kept under Linux,
 //   where the Steam Deck's kit asks for window imports in its own toml.
 //   (**) kept on NVIDIA's driver, whose free of a 64 MiB staging chunk stalls
@@ -44,8 +44,7 @@
 //   1.5 s after a free, where a sixth of the time in play lies; at a load the
 //   frees fall behind its screen. Elsewhere at any check, as before
 //   (unmeasured there).
-//   (****) by handle, where the game keeps them, under Linux since v0.2.42;
-//   today's path under Windows.
+//   (****) where the game keeps them, no copies (since v0.2.42).
 //
 // Why: a card with room has the video memory for the copies, and with them,
 // the twins of what the GPU writes and the copies of the vertex data GX
@@ -70,10 +69,10 @@
 // from copies in the carve-out: the Radeon 8060S's frame took ~7.5% less GPU
 // time for 256 MiB of copies (docs/list-resolve.md). A smaller one gains
 // nothing by reading copies in the same RAM: it reads them where they lie.
-// Under Linux by handle all the same, for the drawing pool, which commits only
-// draws whose vertices are bound so and made a Steam Deck's slow frames about
-// a fifth shorter (docs/rendering.md). A discrete GPU with tight memory holds
-// nothing more than it must.
+// By handle all the same, for the drawing pool, which commits only draws whose
+// vertices are bound so and made a Steam Deck's slow frames about a fifth
+// shorter (docs/rendering.md). A discrete GPU with tight memory holds nothing
+// more than it must.
 //
 // Kept apart from Vulkan so a test can drive it.
 #include <cstdint>
@@ -139,7 +138,7 @@ inline Policy decide(Device d, bool windows_host, std::uint64_t free_at_start, b
     p.nvidia = nvidia;
     p.free_at_start = free_at_start;
     const int integrated = is_integrated(d) ? 1 : 0, small = d == Device::kSmallVram ? 1 : 0;
-    p.buffers = gxvk::buffers_mode_for(s.buffers, d, windows_host);
+    p.buffers = gxvk::buffers_mode_for(s.buffers, d);
     p.in_place = p.buffers != gxvk::Buffers::kOff && gxvk::in_place_for(s.in_place, d);
     // A budget only where the copies are made, and never on an integrated GPU (its video memory is the system's: no
     // reserve trims it, and BBHOST_GXVK_BUFFERS_BUDGET_MB is for a discrete GPU).

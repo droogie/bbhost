@@ -371,7 +371,9 @@ the start, says which of these the GPU is and what decided each part:
 `BBHOST_GXVK_BUFFERS`, `BBHOST_GXVK_IN_PLACE`, `BBHOST_GXVK_BUFFERS_BUDGET_MB`,
 `BBHOST_IMPORT_WINDOWS` (or `import_windows` under `[gpu]`),
 `BBHOST_STAGING_RETURN` (or `staging_return`) and `BBHOST_IMPORT_RETIRE`
-each change one part, on any GPU. The Steam Deck kit's toml turns window
+each change one part, on any GPU. `BBHOST_TIGHT_MEMORY=1` has any GPU treated
+as one with under 12 GB in all its heaps (an integrated one as the smaller
+kind), `=0` as one with more. The Steam Deck kit's toml turns window
 imports on. A window import none of whose windows the GPU has used for a
 minute is let go (its memory unpinned once the work that used it has run)
 and imported again if it is wanted again. On NVIDIA's driver under Windows
@@ -406,11 +408,12 @@ waits (none expected).
 Since v0.2.40 a smaller integrated GPU under Linux (a Steam Deck) also gives
 the game's constant buffers homes of their own in system memory by default,
 bound by handle instead of looked up on the command processor at each draw:
-112 MiB with the ring their copy-backs are captured in ([rendering.md](rendering.md)).
-Under Windows an integrated GPU keeps them off by default until they are
-measured there, and under Linux so does one with 8 GB of video memory or
-more. `BBHOST_GXVK_HOMES_APU=0` turns them off, `=1` on; the log's
-`gxvk homes:` line says which.
+112 MiB with the ring their copy-backs are captured in ([rendering.md](rendering.md));
+since v0.2.42 one under Windows does too. An integrated GPU with 8 GB of video
+memory or more keeps them off by default until they are measured there.
+`BBHOST_GXVK_HOMES_APU=0` turns them off, `=1` on; the log's `gxvk homes:` line
+says which. (`BBHOST_GXVK_HOMES=0` and `BBHOST_GXVK_BUFFERS=0` together draw a
+smaller integrated GPU's frame as before these changes.)
 
 Every 1,800 flips (`BBHOST_VRAM_REPORT_FLIPS=<n>` changes it) the log also
 says where the video memory goes: `gpu: video memory (MiB)`
@@ -486,10 +489,10 @@ that finds no room keeps the mirrors until a later draw finds room for it
 (`BBHOST_GXVK_ROOM_RETRY=0` leaves it on the mirrors for good, as before;
 `BBHOST_GXVK_BUFFERS=0` goes back to
 the mirrors for all of them; `=1` makes the copies with tight memory too). On
-a smaller integrated GPU under Linux (a Steam Deck) each buffer's place in the
+a smaller integrated GPU (a Steam Deck) each buffer's place in the
 game's memory is looked up once and kept, with no copy
-(`BBHOST_GXVK_IN_PLACE=0` makes copies there, `=1` keeps the place on any GPU;
-`BBHOST_GXVK_BUFFERS=1` does either under Windows). With small video memory the copies have a
+(`BBHOST_GXVK_IN_PLACE=0` makes copies there, `=1` keeps the place on any
+GPU). With small video memory the copies have a
 budget - an eighth of the video memory free at the start,
 from 256 to 512 MiB (`BBHOST_GXVK_BUFFERS_BUDGET_MB=<n>` sets it on any
 card): at the budget a new copy takes the room of copies not drawn for two

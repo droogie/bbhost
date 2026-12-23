@@ -1455,11 +1455,11 @@ int main() {
                   !bound_at(Mode::kOff, {Default::kBound, 0}, true) && bound_at(Mode::kAuto, {Default::kBound, 0}, false) &&
                   !bound_at(Mode::kAuto, {Default::kCompare, 0}, true),
               "bound_at: the default's answer, =1 where allowed, nothing else", 0, 0);
-        // Where the device keeps GX's buffers on today's path (a smaller integrated GPU, tight memory), the segments and
-        // their part machinery stay off with the homes on.
+        // The devices whose segments and part machinery stay off with the homes on where GX's buffers are on today's path
+        // (tight memory; a smaller integrated GPU with BBHOST_GXVK_BUFFERS=0).
         check(device_keeps_buffers(deck) && device_keeps_buffers(apu_small) && device_keeps_buffers(tight4) && !device_keeps_buffers(apu_room) &&
                   !device_keeps_buffers(roomy) && !device_keeps_buffers(four) && !device_keeps_buffers(six),
-              "the devices that keep GX's buffers on today's path", 0, 0);
+              "the devices whose segments need GX's buffers by handle", 0, 0);
         // The copy-backs' flush: unset, homes in host memory are settled by the CPU on an integrated GPU and deferred
         // past a pass's start on a discrete one, and device-local memory flushes at a pass's start (as before); the
         // switch's pass, defer and auto win on any of them.
@@ -1475,84 +1475,75 @@ int main() {
         check(flush_for("cpu", Memory::kHost, false) == Flush::kCpu && flush_for("cpu", Memory::kHost, true) == Flush::kCpu &&
                   flush_for("cpu", Memory::kDevice, true) == Flush::kDefer && flush_for("cpu", Memory::kDevice, false) == Flush::kDefer,
               "BBHOST_GXVK_HOMES_FLUSH=cpu settles homes in host memory alone (device-local ones defer)", 0, 2);
-        // The switches unset on each device and platform (unset_for, since v0.2.40): _APU 1 on a smaller integrated GPU
-        // under Linux (the Deck, one under 8 GiB of video memory, one with room but tight memory: host memory); 0 under
-        // Windows, on one with room and on every discrete card; the rate's, _SMALL's and tight memory's as
-        // kRuleSwitchesUnset everywhere - and the variables read over them (rule_switches with the device's values).
+        // The switches unset on each device (unset_for, since v0.2.40, on both platforms since v0.2.42): _APU 1 on a
+        // smaller integrated GPU (the Deck, one under 8 GiB of video memory, one with room but tight memory: host memory);
+        // 0 on one with room and on every discrete card; the rate's, _SMALL's and tight memory's as kRuleSwitchesUnset
+        // everywhere - and the variables read over them (rule_switches with the device's values).
         {
             const DeviceInfo roomy_tight = dev(true, true, true, false, 9000);
-            check(unset_for(deck, false).apu == 1 && unset_for(apu_small, false).apu == 1 && unset_for(roomy_tight, false).apu == 1,
-                  "unset: _APU 1 on a smaller integrated GPU under Linux", 1024, 1);
-            check(rule_switches(nullptr, nullptr, nullptr, unset_for(deck, false)).apu == 1 &&
-                      rule_switches(nullptr, "0", nullptr, unset_for(deck, false)).apu == 0 &&
-                      rule_switches(nullptr, nullptr, nullptr, unset_for(deck, true)).apu == 0 &&
-                      rule_switches(nullptr, "1", nullptr, unset_for(deck, true)).apu == 1,
-                  "the variables read over the device's values: _APU unset 1 on the Deck under Linux, =0 the rule before", 1024, 1);
+            check(unset_for(deck).apu == 1 && unset_for(apu_small).apu == 1 && unset_for(roomy_tight).apu == 1,
+                  "unset: _APU 1 on a smaller integrated GPU", 1024, 1);
+            check(rule_switches(nullptr, nullptr, nullptr, unset_for(deck)).apu == 1 && rule_switches(nullptr, "0", nullptr, unset_for(deck)).apu == 0 &&
+                      rule_switches(nullptr, nullptr, nullptr, unset_for(apu_room)).apu == 0 &&
+                      rule_switches(nullptr, "1", nullptr, unset_for(apu_room)).apu == 1,
+                  "the variables read over the device's values: _APU unset 1 on the Deck, =0 the rule before; with room 0, =1 on", 1024, 1);
             {
-                const RuleSwitches deck_read = rule_switches(nullptr, nullptr, nullptr, unset_for(deck, false));
-                const RuleSwitches deck_small = rule_switches(nullptr, nullptr, "1", unset_for(deck, false));
+                const RuleSwitches deck_read = rule_switches(nullptr, nullptr, nullptr, unset_for(deck));
+                const RuleSwitches deck_small = rule_switches(nullptr, nullptr, "1", unset_for(deck));
                 check(deck_read.rate == kRuleSwitchesUnset.rate && deck_read.small == kRuleSwitchesUnset.small &&
                           deck_read.tight == kRuleSwitchesUnset.tight && deck_small.small == 1 && deck_small.tight == 1 && deck_small.apu == 1,
                       "the variables read over the device's values: the rate's and _SMALL's as kRuleSwitchesUnset's, _SMALL=1 for both setups",
                       1024, 1);
             }
-            check(unset_for(deck, true).apu == 0 && unset_for(apu_small, true).apu == 0 && unset_for(roomy_tight, true).apu == 0,
-                  "unset: _APU 0 on a smaller integrated GPU under Windows", 1024, 0);
-            for (bool win : {false, true}) {
-                check(unset_for(apu_room, win).apu == 0 && unset_for(roomy, win).apu == 0 && unset_for(six, win).apu == 0 &&
-                          unset_for(four, win).apu == 0 && unset_for(tight4, win).apu == 0,
-                      "unset: _APU 0 on an integrated GPU with room and on every discrete card", 10833, win);
-                for (const DeviceInfo& d : all)
-                    check(unset_for(d, win).rate == kRuleSwitchesUnset.rate && unset_for(d, win).small == kRuleSwitchesUnset.small &&
-                              unset_for(d, win).tight == kRuleSwitchesUnset.tight,
-                          "unset: the rate's, _SMALL's and tight memory's values whatever the device and platform", d.free_mib, win);
-            }
+            check(unset_for(apu_room).apu == 0 && unset_for(roomy).apu == 0 && unset_for(six).apu == 0 && unset_for(four).apu == 0 &&
+                      unset_for(tight4).apu == 0,
+                  "unset: _APU 0 on an integrated GPU with room and on every discrete card", 10833, 0);
+            for (const DeviceInfo& d : all)
+                check(unset_for(d).rate == kRuleSwitchesUnset.rate && unset_for(d).small == kRuleSwitchesUnset.small &&
+                          unset_for(d).tight == kRuleSwitchesUnset.tight,
+                      "unset: the rate's, _SMALL's and tight memory's values whatever the device", d.free_mib, 0);
             for (int fps : {30, 60, 90}) {
-                // Linux: the run commit off by the platform's default (on by BBHOST_TEST_RUN_COMMIT_DEFAULT=on too).
-                for (bool by_default : {false, true})
-                    check(default_at(deck, false, fps, false, by_default, unset_for(deck, false)).is == Default::kBound &&
-                              default_at(apu_small, false, fps, false, by_default, unset_for(apu_small, false)).is == Default::kBound,
-                          "unset: a smaller integrated GPU's homes bound at any rate under Linux", 1024, static_cast<std::uint64_t>(fps));
-                // Windows: the run commit on by its default - or BBHOST_RUN_COMMIT=0, which is not on by default either - the
-                // homes off for being an integrated GPU, as before, and the run commit keeps its place; =1 still turns them on.
-                for (bool by_default : {true, false})
-                    check(default_at(deck, false, fps, false, by_default, unset_for(deck, true)).off == (kDefaultOffIntegrated | kDefaultOffTight) &&
-                              default_at(apu_small, false, fps, false, by_default, unset_for(apu_small, true)).off == kDefaultOffIntegrated,
-                          "unset: a smaller integrated GPU's homes off under Windows, for being one", 1024, static_cast<std::uint64_t>(fps));
-                check(!run_commit_gives_way(bound_at(Mode::kAuto, default_at(deck, false, fps, false, true, unset_for(deck, true)), true), true),
-                      "unset: under Windows the run commit keeps its place on a smaller integrated GPU", 1024, static_cast<std::uint64_t>(fps));
+                // The run commit off by the platform's default (Linux, or BBHOST_RUN_COMMIT=0) or on by it (Windows), where it
+                // gives way.
+                for (bool by_default : {false, true}) {
+                    check(default_at(deck, false, fps, false, by_default, unset_for(deck)).is == Default::kBound &&
+                              default_at(apu_small, false, fps, false, by_default, unset_for(apu_small)).is == Default::kBound,
+                          "unset: a smaller integrated GPU's homes bound at any rate", 1024, static_cast<std::uint64_t>(fps));
+                    check(run_commit_gives_way(bound_at(Mode::kAuto, default_at(deck, false, fps, false, by_default, unset_for(deck)), true),
+                                               by_default) == by_default,
+                          "unset: the run commit on by Windows' default gives way on a smaller integrated GPU", 1024,
+                          static_cast<std::uint64_t>(fps));
+                    // One with room: off for being one, the run commit keeps its place; =1 turns them on and it gives way.
+                    check(default_at(apu_room, false, fps, false, by_default, unset_for(apu_room)).off == kDefaultOffIntegrated,
+                          "unset: an integrated GPU with room off, for being one", 10833, static_cast<std::uint64_t>(fps));
+                    check(!run_commit_gives_way(bound_at(Mode::kAuto, default_at(apu_room, false, fps, false, by_default, unset_for(apu_room)), true),
+                                                by_default),
+                          "unset: the run commit keeps its place on an integrated GPU with room", 10833, static_cast<std::uint64_t>(fps));
+                    check(default_at(roomy, false, fps, false, by_default, unset_for(roomy)).is ==
+                                  default_at(roomy, false, fps, false, by_default, kRuleSwitchesUnset).is &&
+                              default_at(four, false, fps, false, by_default, unset_for(four)).off ==
+                                  default_at(four, false, fps, false, by_default, kRuleSwitchesUnset).off,
+                          "unset: the discrete cards' answers as before", 2950, static_cast<std::uint64_t>(fps));
+                }
                 {
-                    RuleSwitches one = unset_for(deck, true);
-                    one.apu = rule_switch_value("1", unset_for(deck, true).apu);
-                    check(one.apu == 1 && default_at(deck, false, fps, false, true, one).is == Default::kBound &&
-                              run_commit_gives_way(bound_at(Mode::kAuto, default_at(deck, false, fps, false, true, one), true), true),
-                          "BBHOST_GXVK_HOMES_APU=1 on a smaller integrated GPU under Windows: bound, the run commit gives way", 1024,
+                    RuleSwitches one = unset_for(apu_room);
+                    one.apu = rule_switch_value("1", unset_for(apu_room).apu);
+                    check(one.apu == 1 && default_at(apu_room, false, fps, false, true, one).is == Default::kBound &&
+                              run_commit_gives_way(bound_at(Mode::kAuto, default_at(apu_room, false, fps, false, true, one), true), true),
+                          "BBHOST_GXVK_HOMES_APU=1 on an integrated GPU with room under Windows: bound, the run commit gives way", 10833,
                           static_cast<std::uint64_t>(fps));
                 }
-                for (bool win : {false, true}) {
-                    for (bool by_default : {false, true}) {
-                        check(default_at(apu_room, false, fps, false, by_default, unset_for(apu_room, win)).off == kDefaultOffIntegrated,
-                              "unset: an integrated GPU with room off, for being one", 10833, static_cast<std::uint64_t>(fps));
-                        check(default_at(roomy, false, fps, false, by_default, unset_for(roomy, win)).is ==
-                                      default_at(roomy, false, fps, false, by_default, kRuleSwitchesUnset).is &&
-                                  default_at(four, false, fps, false, by_default, unset_for(four, win)).off ==
-                                      default_at(four, false, fps, false, by_default, kRuleSwitchesUnset).off,
-                              "unset: the discrete cards' answers as before", 2950, static_cast<std::uint64_t>(fps));
-                    }
-                }
                 // BBHOST_RUN_COMMIT set keeps them off on the Deck too; _APU=0 there is the rule before.
-                check(default_at(deck, false, fps, true, false, unset_for(deck, false)).off == kDefaultOffRunCommit, "the run commit set keeps them off",
+                check(default_at(deck, false, fps, true, false, unset_for(deck)).off == kDefaultOffRunCommit, "the run commit set keeps them off",
                       1024, static_cast<std::uint64_t>(fps));
-                RuleSwitches zero = unset_for(deck, false);
-                zero.apu = rule_switch_value("0", unset_for(deck, false).apu);
+                RuleSwitches zero = unset_for(deck);
+                zero.apu = rule_switch_value("0", unset_for(deck).apu);
                 check(zero.apu == 0 && default_at(deck, false, fps, false, false, zero).off == (kDefaultOffIntegrated | kDefaultOffTight),
                       "BBHOST_GXVK_HOMES_APU=0 on the Deck: the rule before", 1024, static_cast<std::uint64_t>(fps));
             }
-            check(rule_switch_value(nullptr, unset_for(deck, false).apu) == 1 && rule_switch_value("", unset_for(deck, false).apu) == 1 &&
-                      rule_switch_value("2", unset_for(deck, false).apu) == 2 && rule_switch_value(nullptr, unset_for(apu_room, false).apu) == 0,
+            check(rule_switch_value(nullptr, unset_for(deck).apu) == 1 && rule_switch_value("", unset_for(deck).apu) == 1 &&
+                      rule_switch_value("2", unset_for(deck).apu) == 2 && rule_switch_value(nullptr, unset_for(apu_room).apu) == 0,
                   "the Deck's switch as read: unset 1, compare 2; a roomy APU's unset 0", 1024, 2);
-            check(rule_switch_value(nullptr, unset_for(deck, true).apu) == 0 && rule_switch_value("1", unset_for(deck, true).apu) == 1,
-                  "a smaller integrated GPU's switch under Windows as read: unset 0, 1 on", 1024, 1);
         }
         // The constant buffers' line: 96 MiB on a smaller integrated GPU in host memory, 128 elsewhere, a budget given wins.
         check(constant_line_mib(deck, Memory::kHost, false, 0) == 96 && constant_line_mib(apu_small, Memory::kHost, false, 0) == 96 &&

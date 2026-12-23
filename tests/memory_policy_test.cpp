@@ -60,10 +60,10 @@ void test_defaults() {
         p = decide(Device::kIntegratedRoomy, win, 8192 * kMiB, false, none);
         CHECK(p.buffers == Buffers::kOn && p.budget == 0 && p.windows == win);
         CHECK(p.staging_return == (win && apu_memory::kWindowsApuDefaults));
-        // A smaller integrated GPU: copies with no budget under Linux (the Steam Deck: for the drawing pool), today's path
-        // under Windows; the platform as above.
+        // A smaller integrated GPU: by handle where the game keeps them, no budget (for the drawing pool); the platform as
+        // above.
         p = decide(Device::kIntegrated, win, 2048 * kMiB, false, none);
-        CHECK(p.buffers == (win ? Buffers::kOff : Buffers::kOn) && p.budget == 0 && p.windows == win);
+        CHECK(p.buffers == Buffers::kOn && p.in_place && p.budget == 0 && p.windows == win);
         CHECK(p.staging_return == (win && apu_memory::kWindowsApuDefaults));
         // NVIDIA's driver: a small card keeps its staging (each chunk's free stalls a frame) and the rest as above; nothing
         // else changes for it.
@@ -284,7 +284,13 @@ void test_describe() {
     d = memory_policy::describe(decide(Device::kIntegratedRoomy, true, 8192 * kMiB, false, none), none);
     CHECK(has(d, "8 GiB of video memory or more") && has(d, "from their copies in its video memory"));
     d = memory_policy::describe(decide(Device::kIntegrated, true, 1024 * kMiB, false, none), none);
-    CHECK(has(d, "an integrated GPU;") && has(d, "today's path, read where they are") && has(d, "a 16 MB window at a time"));
+    CHECK(has(d, "an integrated GPU;") && has(d, "bound by handle, where the game keeps them;") && has(d, "a 16 MB window at a time"));
+    {
+        Switches off;
+        off.buffers = "0";
+        d = memory_policy::describe(decide(Device::kIntegrated, true, 1024 * kMiB, false, off), off);
+        CHECK(has(d, "an integrated GPU;") && has(d, "today's path (BBHOST_GXVK_BUFFERS)") && !has(d, "where the game keeps them"));
+    }
     d = memory_policy::describe(decide(Device::kIntegrated, false, 1024 * kMiB, false, none), none);
     CHECK(has(d, "an integrated GPU;") && has(d, "bound by handle, where the game keeps them;") && has(d, "imported whole"));
     // Where a handle leads (BBHOST_GXVK_IN_PLACE): the switch wins on any device, says so, and leaves no budget - the

@@ -48,15 +48,15 @@ namespace gxvk {
 // the imports, the Radeon 8060S's frame took ~7.5% less GPU time (164.9
 // against 157.9 fps at 1080p, the GPU the limit, the run commit on;
 // docs/list-resolve.md) for 256 MiB of copies. On a smaller integrated GPU
-// under Linux too since v0.2.42 (a Steam Deck), where the game keeps them
-// (below), not for the reading, which is today's path's, but for the drawing
-// pool, whose commits bind no other vertex records (host/gxvk_lists.h): with
-// it the slow frames are about a fifth shorter. Today's path (0) on a smaller
-// integrated GPU under Windows (not measured there) or with tight memory,
-// where the draws read GX's buffers where they are (the buffer shadow in
-// place there, or no shadow). 0 today's path; 1 by handle on any GPU; 2 both,
-// compared; "census" the census alone (as BBHOST_GXVK_CENSUS=1, which can
-// join the others).
+// too since v0.2.42, where the game keeps them (below), not for the reading,
+// which is today's path's, but for the drawing pool, whose commits bind no
+// other vertex records (host/gxvk_lists.h): with it a Steam Deck's slow
+// frames are about a fifth shorter, and a Radeon 680M under Windows acted out
+// as a smaller one (BBHOST_TIGHT_MEMORY=1) runs 2-3% faster, its slowest frames
+// 11-16% shorter. Today's path (0) with tight memory, where the draws read GX's
+// buffers where they are (the buffer shadow in place there, or no shadow). 0
+// today's path; 1 by handle on any GPU; 2 both, compared; "census" the census
+// alone (as BBHOST_GXVK_CENSUS=1, which can join the others).
 // Read once, as the GX hooks are installed: the device's kind is asked before
 // the device is made (host_gpu_integrated, host_gpu_memory_tight,
 // host_gpu_small_vram).
@@ -65,14 +65,14 @@ Buffers buffers_mode();
 bool census();
 // The device as the default sees it.
 enum class BuffersDevice : int { kRoomy, kIntegrated, kTight, kSmallVram, kIntegratedRoomy };
-// The mode for the switch's value (null or empty: unset) on that device, under Windows (`windows_host`) or Linux.
-inline Buffers buffers_mode_for(const char* env, BuffersDevice device, bool windows_host) {
+// The mode for the switch's value (null or empty: unset) on that device.
+inline Buffers buffers_mode_for(const char* env, BuffersDevice device) {
     if (env && *env) return env[0] == '1' ? Buffers::kOn : env[0] == '2' ? Buffers::kCompare : Buffers::kOff;
     switch (device) {
         case BuffersDevice::kRoomy:
         case BuffersDevice::kSmallVram:
+        case BuffersDevice::kIntegrated:
         case BuffersDevice::kIntegratedRoomy: return Buffers::kOn;
-        case BuffersDevice::kIntegrated: return windows_host ? Buffers::kOff : Buffers::kOn;
         case BuffersDevice::kTight: break;
     }
     return Buffers::kOff;
