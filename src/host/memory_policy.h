@@ -2,9 +2,10 @@
 // How bbhost holds the game's memory on the GPU it runs on: one decision,
 // made once for the device (gpu.cpp host_gpu_memory_policy, from the device's
 // kind as first known - the probe before the device is made, else the
-// device's own) and logged once (`gpu: memory: ...`). Four parts:
-// - GX's buffers bound by handle from copies of their own, or today's path
-//   (BBHOST_GXVK_BUFFERS; host/gxvk.h buffers_mode_for);
+// device's own) and logged once (`gpu: memory: ...`). Its parts:
+// - GX's buffers bound by handle from copies of their own, or where the game
+//   keeps them, or today's path (BBHOST_GXVK_BUFFERS, BBHOST_GXVK_IN_PLACE;
+//   host/gxvk.h buffers_mode_for, in_place_for);
 // - a budget for those copies (BBHOST_GXVK_BUFFERS_BUDGET_MB;
 //   host/gxvk_budget.h budget_bytes);
 // - the game's memory imported whole or a 16 MB window at a time
@@ -43,7 +44,8 @@
 //   1.5 s after a free, where a sixth of the time in play lies; at a load the
 //   frees fall behind its screen. Elsewhere at any check, as before
 //   (unmeasured there).
-//   (****) by handle under Linux since v0.2.42, today's path under Windows.
+//   (****) by handle, where the game keeps them, under Linux since v0.2.42;
+//   today's path under Windows.
 //
 // Why: a card with room has the video memory for the copies, and with them,
 // the twins of what the GPU writes and the copies of the vertex data GX
@@ -67,11 +69,11 @@
 // rate); one with 8 GiB or more (a Strix Halo's carve-out) reads GX's buffers
 // from copies in the carve-out: the Radeon 8060S's frame took ~7.5% less GPU
 // time for 256 MiB of copies (docs/list-resolve.md). A smaller one gains
-// nothing by reading copies in the same RAM, and under Windows it reads them
-// where they lie; but the drawing pool commits only draws whose vertices are
-// bound by handle, and on a Steam Deck the pool made the slow frames about a
-// fifth shorter (docs/rendering.md) for some 770 MiB. A discrete GPU with
-// tight memory holds nothing more than it must.
+// nothing by reading copies in the same RAM: it reads them where they lie.
+// Under Linux by handle all the same, for the drawing pool, which commits only
+// draws whose vertices are bound so and made a Steam Deck's slow frames about
+// a fifth shorter (docs/rendering.md). A discrete GPU with tight memory holds
+// nothing more than it must.
 //
 // Kept apart from Vulkan so a test can drive it.
 #include <cstdint>
@@ -103,6 +105,7 @@ inline bool is_integrated(Device d) { return d == Device::kIntegrated || d == De
 // config's for the two parts the config has.
 struct Switches {
     const char* buffers = nullptr;      // BBHOST_GXVK_BUFFERS
+    const char* in_place = nullptr;     // BBHOST_GXVK_IN_PLACE
     const char* budget = nullptr;       // BBHOST_GXVK_BUFFERS_BUDGET_MB
     const char* imports_env = nullptr;  // BBHOST_IMPORT_WINDOWS
     const char* imports_cfg = nullptr;  // gpu.import_windows
@@ -120,6 +123,7 @@ struct Policy {
     bool nvidia = false;                        // NVIDIA's driver (the staging's return)
     std::uint64_t free_at_start = 0;            // video memory free for us at the start, bytes (the budget's base)
     gxvk::Buffers buffers = gxvk::Buffers::kOff;  // GX's buffers
+    bool in_place = false;                      // bound by handle where the game keeps them, not from copies
     std::uint64_t budget = 0;                   // their copies' budget in bytes, 0 none
     bool windows = false;                       // the game's memory imported a window at a time
     bool staging_return = false;                // the upload staging given back in play
@@ -136,9 +140,10 @@ inline Policy decide(Device d, bool windows_host, std::uint64_t free_at_start, b
     p.free_at_start = free_at_start;
     const int integrated = is_integrated(d) ? 1 : 0, small = d == Device::kSmallVram ? 1 : 0;
     p.buffers = gxvk::buffers_mode_for(s.buffers, d, windows_host);
+    p.in_place = p.buffers != gxvk::Buffers::kOff && gxvk::in_place_for(s.in_place, d);
     // A budget only where the copies are made, and never on an integrated GPU (its video memory is the system's: no
     // reserve trims it, and BBHOST_GXVK_BUFFERS_BUDGET_MB is for a discrete GPU).
-    p.budget = p.buffers != gxvk::Buffers::kOff && !integrated ? gxvk_budget::budget_bytes(s.budget, small == 1, free_at_start) : 0;
+    p.budget = p.buffers != gxvk::Buffers::kOff && !p.in_place && !integrated ? gxvk_budget::budget_bytes(s.budget, small == 1, free_at_start) : 0;
     const int own_copies = d == Device::kRoomy || small ? 1 : 0;
     p.windows = import_mode::decide(s.imports_env, s.imports_cfg, integrated, windows_host, own_copies) == import_mode::Mode::kWindows;
     // The staging's return on a small card only where the driver frees a chunk without stalling a frame.
@@ -193,9 +198,13 @@ inline std::string describe(const Policy& p, const Switches& s) {
                               static_cast<unsigned long long>(p.budget >> 20),
                               given(s.budget) ? "BBHOST_GXVK_BUFFERS_BUDGET_MB" : "an eighth of the free memory, 256-512 MiB");
             } else {
-                std::snprintf(b, sizeof b, "; GX's buffers bound by handle%s%s%s",
+                std::snprintf(b, sizeof b, "; GX's buffers bound by handle%s%s%s%s",
                               p.buffers == gxvk::Buffers::kCompare ? " and compared with today's path" : "", by,
-                              is_integrated(p.device) ? ", from their copies in its video memory" : "");
+                              p.in_place                 ? ", where the game keeps them"
+                              : is_integrated(p.device) ? ", from their copies in its video memory"
+                              : given(s.in_place)       ? ", from their copies"
+                                                        : "",
+                              given(s.in_place) ? " (BBHOST_GXVK_IN_PLACE)" : "");
             }
             break;
         case gxvk::Buffers::kOff:
@@ -234,8 +243,8 @@ inline std::string describe(const Policy& p, const Switches& s) {
             out += ", at any check (BBHOST_IMPORT_RETIRE_AT)";
         }
     }
-    out += " - BBHOST_GXVK_BUFFERS, BBHOST_GXVK_BUFFERS_BUDGET_MB, BBHOST_IMPORT_WINDOWS, BBHOST_STAGING_RETURN, BBHOST_IMPORT_RETIRE and "
-           "BBHOST_IMPORT_RETIRE_AT change a part (docs/running.md)";
+    out += " - BBHOST_GXVK_BUFFERS, BBHOST_GXVK_IN_PLACE, BBHOST_GXVK_BUFFERS_BUDGET_MB, BBHOST_IMPORT_WINDOWS, BBHOST_STAGING_RETURN, "
+           "BBHOST_IMPORT_RETIRE and BBHOST_IMPORT_RETIRE_AT change a part (docs/running.md)";
     return out;
 }
 

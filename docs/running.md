@@ -366,9 +366,9 @@ the start, says which of these the GPU is and what decided each part:
 | One with less free | copies in video memory, within a budget | imported a 16 MB window at a time | given back in play (kept on NVIDIA's driver, whose free of each chunk stalls a frame) | let go (kept on NVIDIA's driver under Windows) |
 | One with under 12 GB in all its memory heaps | read where they are | imported whole | kept | (no windows) |
 | An integrated GPU with 8 GB of video memory or more | copies in video memory | a window at a time under Windows, whole under Linux | given back under Windows | let go |
-| A smaller integrated GPU (a Steam Deck too) | copies under Linux, read where they are under Windows | a window at a time under Windows, whole under Linux | given back under Windows | let go (under Linux at loads) |
+| A smaller integrated GPU (a Steam Deck too) | read where they are | a window at a time under Windows, whole under Linux | given back under Windows | let go (under Linux at loads) |
 
-`BBHOST_GXVK_BUFFERS`, `BBHOST_GXVK_BUFFERS_BUDGET_MB`,
+`BBHOST_GXVK_BUFFERS`, `BBHOST_GXVK_IN_PLACE`, `BBHOST_GXVK_BUFFERS_BUDGET_MB`,
 `BBHOST_IMPORT_WINDOWS` (or `import_windows` under `[gpu]`),
 `BBHOST_STAGING_RETURN` (or `staging_return`) and `BBHOST_IMPORT_RETIRE`
 each change one part, on any GPU. The Steam Deck kit's toml turns window
@@ -479,14 +479,17 @@ leaves. The exit line `made in play` counts the image heap blocks that had to
 be made while the game played.
 
 On other GPUs, unless memory is tight, and on an integrated GPU with 8 GB of
-video memory or more or, under Linux, a smaller one too (a Steam Deck), the
-game's own immutable vertex and index buffers are bound from copies of their own, made in video memory as they are first
+video memory or more, the game's own immutable vertex and index buffers are
+bound from copies of their own, made in video memory as they are first
 drawn, so the command processor does not look each draw's bytes up; one
 that finds no room keeps the mirrors until a later draw finds room for it
 (`BBHOST_GXVK_ROOM_RETRY=0` leaves it on the mirrors for good, as before;
 `BBHOST_GXVK_BUFFERS=0` goes back to
-the mirrors for all of them; `=1` makes the copies on a smaller integrated
-GPU under Windows or with tight memory too). With small video memory the copies have a
+the mirrors for all of them; `=1` makes the copies with tight memory too). On
+a smaller integrated GPU under Linux (a Steam Deck) each buffer's place in the
+game's memory is looked up once and kept, with no copy
+(`BBHOST_GXVK_IN_PLACE=0` makes copies there, `=1` keeps the place on any GPU;
+`BBHOST_GXVK_BUFFERS=1` does either under Windows). With small video memory the copies have a
 budget - an eighth of the video memory free at the start,
 from 256 to 512 MiB (`BBHOST_GXVK_BUFFERS_BUDGET_MB=<n>` sets it on any
 card): at the budget a new copy takes the room of copies not drawn for two

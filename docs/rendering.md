@@ -1522,20 +1522,23 @@ laptop's RTX 3070 Ti and Radeon 680M (Windows):
 **The pool on a smaller integrated GPU (Linux, since v0.2.42).** A Steam
 Deck's draws read GX's vertex and index buffers where the game has them, so
 the pool, which commits no draw whose vertex records no GX buffer's handle
-binds, had nothing to commit there. Reading them from copies in the same
-memory gains nothing by itself (between 1.4% slower and 0.9% faster over four
-places at 1280x800, uncapped), but with the copies the pool commits 87% of the
-draws and 72% of those are spliced. In alternating runs at Old Yharnam,
-Central Yharnam, Vicar Amelia and the Nightmare of Mensis, uncapped: at the 60
-fps profile (960x600 shown at 1280x800) the slowest frames went from 24.4,
-21.4, 14.5 and 28.0 ms (the 99th percentile) to 18.9, 17.9, 15.1 and 22.2, the
-frame rate up 4.7, 2.2, -0.7 and -0.8%; at 1280x800 from 27.6, 26.3, 17.9 and
-33.7 ms to 22.5, 21.5, 18.2 and 26.0, the frame rate up 2.5, 0.4, 0.4 and
-0.5%. The copies take up to 576 MiB, their uploads' staging 192 MiB more. So
-GX's buffers are bound by handle there by default and the pool runs, with one
-thread; `BBHOST_GXVK_BUFFERS=0` goes back to the game's own memory, and the
-pool stays off with it. Under Windows a smaller integrated GPU keeps both off until
-it is measured there.
+binds, had nothing to commit there. Bound by handle, the pool commits 87% of
+the draws and 72% of those are spliced. In alternating runs at Old Yharnam,
+Central Yharnam, Vicar Amelia and the Nightmare of Mensis, uncapped, with the
+handles naming copies: at the 60 fps profile (960x600 shown at 1280x800) the
+slowest frames went from 24.4, 21.4, 14.5 and 28.0 ms (the 99th percentile) to
+18.9, 17.9, 15.1 and 22.2, the frame rate up 4.7, 2.2, -0.7 and -0.8%; at
+1280x800 from 27.6, 26.3, 17.9 and 33.7 ms to 22.5, 21.5, 18.2 and 26.0, the
+frame rate up 2.5, 0.4, 0.4 and 0.5%. Reading the buffers from copies in the
+same memory gained nothing by itself (between 1.4% slower and 0.9% faster over
+the four places), and the copies took up to 576 MiB, their uploads' staging
+192 MiB more, and made the first frame after a load 285 ms long at the
+Nightmare of Mensis where it had been 164. So there a handle names the game's
+own memory (`BBHOST_GXVK_IN_PLACE`, under "Buffers (the first stage)" below),
+and the pool runs by default, with one thread. `BBHOST_GXVK_BUFFERS=0` goes back
+to the draws' own look-up of that memory, and the pool stays off with it.
+Under Windows a smaller integrated GPU keeps both off until it is measured
+there.
 
 **Homes in host memory (`BBHOST_GXVK_HOMES_MEMORY`, `BBHOST_GXVK_HOMES_FLUSH`).**
 Where the pool would take the video memory the images need, the homes' blocks
@@ -2016,7 +2019,26 @@ card's budget they were refused room and the draws read their vertices
 across the bus. A smaller integrated GPU under Windows and tight memory keep today's path,
 where the draws read GX's buffers where they are - the buffer shadow in
 place, or no shadow - so a copy would hold memory the system needs, unless
-`BBHOST_GXVK_BUFFERS=1`. The log's `gpu: memory:` line says which
+`BBHOST_GXVK_BUFFERS=1`.
+
+On a smaller integrated GPU a handle names no copy but the game's own memory
+(`BBHOST_GXVK_IN_PLACE`, 1 there and 0 elsewhere unless given): at its first
+binding a buffer's memory is looked up once, for exactly its bytes, and the
+entry keeps the import that holds it and the offset - what today's path binds
+there, looked up again for every draw. An import that goes (idle for a minute,
+or taken over by a larger one) sends its entries back first, each placed again
+at its next binding, and the last binding of its entries counts as its use, so
+one in use is never idle. A draw the pool committed names the import before it
+is in any recording, so with this on an import that went is freed only once no
+such draw can still be spliced and the recording open then has run
+(host/import_linger.h; `BBHOST_TEST_IMPORT_CHURN=<n>` lets one import in n go
+ten times a second, in use or not, which a run checks this with). A buffer no
+import holds whole keeps today's path and is looked at again half a second
+later. `BBHOST_GXVK_BUFFERS=2` checks that
+today's path finds the bytes at the same place in direct memory; the exit
+report counts the entries placed, sent back and refused.
+
+The log's `gpu: memory:` line says which
 (host/memory_policy.h). On an RTX 4070, uncapped, the frame rate goes from
 83.6 to 94.6 at Old Yharnam and from 82.2 to 95.0 at the Nightmare of Mensis
 by handle, the command processor taking 1.4-1.6 ms a flip less; at 60 it

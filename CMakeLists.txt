@@ -1389,6 +1389,10 @@ if(UNIX)
   add_executable(import_straddle_test tests/import_straddle_test.cpp)
   target_include_directories(import_straddle_test PRIVATE src)
   add_test(NAME import_straddle_test COMMAND import_straddle_test)
+  # How long an import that went stays while the pool's draws may name it (BBHOST_GXVK_IN_PLACE).
+  add_executable(import_linger_test tests/import_linger_test.cpp)
+  target_include_directories(import_linger_test PRIVATE src)
+  add_test(NAME import_linger_test COMMAND import_linger_test)
   # The image heap's placement in its blocks and its compaction's policy: the block chosen, the room kept, the pace, the stop.
   add_executable(heap_compact_test tests/heap_compact_test.cpp)
   target_include_directories(heap_compact_test PRIVATE src)

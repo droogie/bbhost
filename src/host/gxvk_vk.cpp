@@ -25,6 +25,14 @@
 // new, or its last user's work has run (a retired entry's range is free
 // again only once the recording that retired it has completed).
 //
+// Bound where the game keeps them (BBHOST_GXVK_IN_PLACE: a smaller integrated
+// GPU) there is no copy and no pool: an entry's first binding looks its
+// buffer's memory up once and names the import that holds it, the range today's
+// path binds. While it stays placed nothing is looked up again, by the pool's
+// draws neither. An import that goes sends its entries back to made, under the
+// lock that shuts the pool's draws out, and is freed once no draw committed
+// before can name it (host/import_linger.h).
+//
 // With BBHOST_GXVK_BUFFERS=2 every binding takes today's path, and the
 // handle's is checked beside it: that the handle names the holder's live
 // entry and covers the range, that today's path finds the bytes in guest
@@ -32,8 +40,10 @@
 // that the vertex input planned from the handles is today's, that the
 // buffer's bytes still hash as they did when copied (the first bindings,
 // then one in 64), and that the device copy holds those bytes (read back
-// when the recording has run). A disagreement is counted by kind, logged
-// the first times, and retires the entry.
+// when the recording has run) or, bound where the game keeps it, that today's
+// path finds them at that very place. A disagreement is counted by kind,
+// logged the first times, and retires the entry.
+#include "host/cache_rw.h"
 #include "host/gpu_internal.h"
 #include "host/gxvk_budget.h"
 #include "host/memory_policy.h"
@@ -48,7 +58,9 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace gpu {
@@ -95,7 +107,8 @@ std::uint64_t g_barrier_serial = ~0ull;  // the recording whose uploads have the
 
 const char* const kDisagreeName[gxvk_kDisagrees] = {"a copy version over the bytes", "the bytes in a draw window", "the bytes snapshotted",
                                                     "another vertex input", "the guest bytes changed since the copy",
-                                                    "the device copy differs", "a draw reading past the buffer's end"};
+                                                    "the device copy differs", "a draw reading past the buffer's end",
+                                                    "bound at another place than today's path finds"};
 std::atomic<std::uint64_t> g_overrun{0};  // vertex records whose V# counts past the buffer's end, bound to its copy's end
 const char* const kFallName[gxvk::kFalls] = {"no GX object", "not kept", "a handle of no entry", "taken back since the call",
                                              "retired by a write", "past the buffer's end", "no memory", "bytes out of reach",
@@ -118,8 +131,11 @@ const bool g_room_retry = [] {
 }();
 constexpr std::uint32_t kRoomHoldFlips = 30;
 std::atomic<std::uint64_t> g_room_refused{0}, g_room_held{0}, g_room_placed_later{0};
-// Entries retired by their end, kept bindable for the draws recorded before
-// it, until the flip given (8 on from the retirement's taking).
+// Entries retired while placed, until the flip given (8 on from the
+// retirement's taking): one retired by its end kept bindable for the draws
+// recorded before it, any other for the draws the pool committed before, which
+// name its copy and may be spliced for kListMaxAge flips yet (render.cpp) - its
+// range is not another buffer's before then.
 constexpr std::uint64_t kEndFlips = 8;
 std::deque<std::pair<std::uint32_t, std::uint64_t>> g_ending;  // under g.mu: index, the flip it is taken back at
 
@@ -138,6 +154,35 @@ std::uint64_t hash_bytes(const void* p, std::size_t n) {
 }
 
 bool compare_mode() { return gxvk::buffers_mode() == gxvk::Buffers::kCompare; }
+
+// Bound where the game keeps them (gxvk_in_place()): the entries placed in each import, by its buffer (index and
+// generation; one gone since is dropped as the list is gone through), under g.mu.
+struct PlacedIn {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> who;
+    std::size_t sweep_at = 64;  // gone through at this many, so one no import's end or idle check visits stays short
+};
+std::unordered_map<std::uint64_t, PlacedIn> g_in_place;
+std::atomic<std::uint64_t> g_ip_placed{0}, g_ip_placed_bytes{0}, g_ip_refused{0}, g_ip_held{0}, g_ip_sent_back{0}, g_ip_imports_gone{0};
+
+// The entry `p` names while it is placed in the import whose buffer is `import`, else null.
+BufferEntry* placed_there(const std::pair<std::uint32_t, std::uint32_t>& p, std::uint64_t import) {
+    BufferEntry* const e = gxvk::entry_at(p.first);
+    if (!e || e->block != gxvk::kInPlaceBlock || e->vk_buffer != import) return nullptr;
+    return gxvk::entry_gen(e->word.load(std::memory_order_acquire)) == p.second ? e : nullptr;
+}
+// The list's entries still placed there kept, `fn` called with each.
+template <class Fn>
+void go_through(PlacedIn& in, std::uint64_t import, Fn fn) {
+    std::size_t keep = 0;
+    for (const auto& p : in.who) {
+        BufferEntry* const e = placed_there(p, import);
+        if (!e) continue;
+        in.who[keep++] = p;
+        fn(*e, p);
+    }
+    in.who.resize(keep);
+    in.sweep_at = std::max<std::size_t>(64, keep * 2);
+}
 
 void range_free_locked(int block, VkDeviceSize offset, VkDeviceSize size) {
     Block& bl = g_blocks[static_cast<std::size_t>(block)];
@@ -258,13 +303,16 @@ bool pool_place_locked(VkDeviceSize bytes, BufferEntry& e) {
     return b >= 0 && take_from_locked(b, need, e);
 }
 
+// The entry's place let go: its range to g_dead, or nothing where the game keeps it. Under the lock that shuts the pool's
+// draws out, as one of them that found it placed may be reading it.
 void let_go_locked(BufferEntry& e) {
+    cache_rw::Write cw(cache_rw::kBuffers);
     if (e.block >= 0) {
         const VkDeviceSize size = (std::max<VkDeviceSize>(e.bytes, 1) + kAlign - 1) & ~(kAlign - 1);
         g_dead.push_back({g.flushes, e.block, e.vk_offset, size});
         if (!g_blocks[static_cast<std::size_t>(e.block)].host) g_live_bytes -= std::min<std::uint64_t>(g_live_bytes, size);
     }
-    e.block = -1;
+    e.block = gxvk::kNoBlock;
     e.vk_buffer = 0;
     e.vk_offset = 0;
 }
@@ -404,10 +452,49 @@ bool budget_room_locked(VkDeviceSize need) {
     return false;
 }
 
+// The entry placed where the game keeps its buffer: the import that holds all of its memory, made now if none does (as
+// today's path would for this draw). gxvk::kFalls, else why not: no import holds it whole - one the driver refused, or
+// memory in two mappings - and it stays made, looked at again kRoomHoldFlips flips on; or retired meanwhile.
+int place_in_place_locked(BufferEntry& e, std::uint32_t handle) {
+    const std::uint32_t index = gxvk::handle_index(handle), gen = gxvk::handle_gen(handle);
+    if (e.room_refused && g_cur_flip < e.room_retry_flip) {
+        g_ip_held.fetch_add(1, std::memory_order_relaxed);
+        return gxvk::kFallNoSource;
+    }
+    const Located l = locate_guest(e.memory, e.bytes);
+    if (!l.buffer || l.avail < e.bytes) {
+        g_ip_refused.fetch_add(1, std::memory_order_relaxed);
+        e.room_refused = true;
+        e.room_retry_flip = g_cur_flip + kRoomHoldFlips;
+        return gxvk::kFallNoSource;
+    }
+    e.vk_buffer = reinterpret_cast<std::uint64_t>(l.buffer);
+    e.vk_offset = l.offset;
+    e.block = gxvk::kInPlaceBlock;
+    e.placed_serial = g.flushes;
+    e.last_flip.store(g_import_tick.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    if (compare_mode()) {
+        e.hash = hle_kernel_va_mapped(e.memory, e.bytes) ? hash_bytes(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e.memory)), e.bytes) : 0;
+    }
+    std::uint32_t want = (gen << 8) | gxvk::kEntryMade;
+    if (!e.word.compare_exchange_strong(want, (gen << 8) | gxvk::kEntryPlaced, std::memory_order_acq_rel)) {
+        let_go_locked(e);
+        return gxvk::kFallRetired;
+    }
+    e.room_refused = false;
+    PlacedIn& in = g_in_place[e.vk_buffer];
+    if (in.who.size() >= in.sweep_at) go_through(in, e.vk_buffer, [](BufferEntry&, const auto&) {});
+    in.who.emplace_back(index, gen);
+    g_ip_placed.fetch_add(1, std::memory_order_relaxed);
+    g_ip_placed_bytes.fetch_add(e.bytes, std::memory_order_relaxed);
+    return gxvk::kFalls;
+}
+
 // The entry's copy placed and filled: gxvk::kFalls, else why not (no
 // memory, its bytes out of reach - the entry retired - or retired meanwhile;
 // at the budget - the entry stays made, placed when there is room).
 int place_locked(BufferEntry& e, std::uint32_t handle) {
+    if (gxvk_in_place()) return place_in_place_locked(e, handle);
     const std::uint32_t index = gxvk::handle_index(handle), gen = gxvk::handle_gen(handle);
     // (Before the budget's room is made: a refused copy's hold drops no idle copy for a placement it then refuses.)
     if (e.room_refused && g_cur_flip < e.room_retry_flip) {
@@ -468,6 +555,41 @@ void disagree_locked(int kind, std::uint32_t handle, const BufferEntry* e) {
 
 bool gxvk_buffers_bind_mode() { return gxvk::buffers_mode() == gxvk::Buffers::kOn; }
 
+bool gxvk_in_place() {
+    static const bool on = host_gpu_memory_policy().in_place;
+    return on;
+}
+
+void gxvk_import_gone_locked(VkBuffer import) {
+    // (The pool's draws out whether an entry is placed there or not: past this line none that ran before names the
+    // import with a flip still to come.)
+    cache_rw::Write cw(cache_rw::kBuffers);
+    const auto it = g_in_place.find(reinterpret_cast<std::uint64_t>(import));
+    if (it == g_in_place.end()) return;
+    go_through(it->second, it->first, [](BufferEntry& e, const std::pair<std::uint32_t, std::uint32_t>& p) {
+        // Back to made - or retired already, by any thread: then no draw binds it from here on.
+        std::uint32_t placed = (p.second << 8) | gxvk::kEntryPlaced;
+        if (e.word.compare_exchange_strong(placed, (p.second << 8) | gxvk::kEntryMade, std::memory_order_acq_rel))
+            g_ip_sent_back.fetch_add(1, std::memory_order_relaxed);
+        let_go_locked(e);
+    });
+    g_in_place.erase(it);
+    g_ip_imports_gone.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t gxvk_in_place_used_locked(VkBuffer import) {
+    const auto it = g_in_place.find(reinterpret_cast<std::uint64_t>(import));
+    if (it == g_in_place.end()) return 0;
+    std::uint32_t tick = 0;
+    go_through(it->second, it->first,
+               [&](BufferEntry& e, const auto&) { tick = std::max(tick, e.last_flip.load(std::memory_order_relaxed)); });
+    if (it->second.who.empty()) {
+        g_in_place.erase(it);
+        return 0;
+    }
+    return (static_cast<std::uint64_t>(tick) + 1) << kImportTickShift;  // the end of the second it was bound in
+}
+
 namespace {
 thread_local bool g_last_ended = false;  // the last resolve on this thread bound an entry retired by its end
 }  // namespace
@@ -498,9 +620,15 @@ int gxvk_resolve_locked(int use, std::uint32_t handle, std::uint64_t holder, std
         }
         if (const int r = place_locked(*e, handle); r != gxvk::kFalls) return r;
     }
-    // Under a budget, the flip it was bound at - by a run part's draw too, which places no copy but keeps the one it
-    // binds from looking idle - stored only when it moves: once a flip for a copy many draws bind.
-    if (budgeted() && e->last_flip.load(std::memory_order_relaxed) != g_cur_flip) e->last_flip.store(g_cur_flip, std::memory_order_relaxed);
+    if (e->block == gxvk::kInPlaceBlock) {
+        // Where the game keeps it: its import in use, for the rule that lets idle ones go - stored about once a second.
+        const std::uint32_t tick = g_import_tick.load(std::memory_order_relaxed);
+        if (e->last_flip.load(std::memory_order_relaxed) != tick) e->last_flip.store(tick, std::memory_order_relaxed);
+    } else if (budgeted() && e->last_flip.load(std::memory_order_relaxed) != g_cur_flip) {
+        // Under a budget, the flip it was bound at - by a run part's draw too, which places no copy but keeps the one it
+        // binds from looking idle - stored only when it moves: once a flip for a copy many draws bind.
+        e->last_flip.store(g_cur_flip, std::memory_order_relaxed);
+    }
     out.buffer = reinterpret_cast<VkBuffer>(e->vk_buffer);
     out.offset = e->vk_offset + (va - e->memory);
     out.avail = e->bytes - (va - e->memory);
@@ -517,6 +645,12 @@ int gxvk_resolve_locked(int use, std::uint32_t handle, std::uint64_t holder, std
             if (hle_kernel_va_mapped(e->memory, e->bytes) &&
                 hash_bytes(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e->memory)), e->bytes) != e->hash) {
                 disagree_locked(gxvk_kGuestChanged, handle, e);
+                return gxvk::kFallRetired;
+            }
+            // ... and, bound where the game keeps it, the place today's path finds them at.
+            if (e->block == gxvk::kInPlaceBlock &&
+                !same_guest_place_locked(out, locate_guest(va, std::min<std::uint64_t>(std::max<std::uint64_t>(bytes, 1), out.avail)))) {
+                disagree_locked(gxvk_kPlace, handle, e);
                 return gxvk::kFallRetired;
             }
         }
@@ -546,7 +680,9 @@ void gxvk_begin_recording_locked() {
             g_shrunk_bytes.fetch_add(n, std::memory_order_relaxed);
         }
     }
-    const auto take_back = [](std::uint32_t index) {
+    std::optional<cache_rw::Write> cw;  // (the pool's draws shut out once for all of them, not at each)
+    const auto take_back = [&cw](std::uint32_t index) {
+        if (!cw) cw.emplace(cache_rw::kBuffers);
         if (BufferEntry* e = gxvk::entry_at(index)) let_go_locked(*e);
         gxvk::recycle(index);
         g_taken_back.fetch_add(1, std::memory_order_relaxed);
@@ -556,9 +692,10 @@ void gxvk_begin_recording_locked() {
         const std::size_t n = gxvk::take_retired(taken, 256);
         for (std::size_t k = 0; k < n; ++k) {
             BufferEntry* e = gxvk::entry_at(taken[k]);
-            // One retired by its end, copied: bound for the draws before its
-            // end that are still to come, taken back some flips on.
-            if (e && e->vk_buffer && gxvk::retired_by_end(e->retired_why.load(std::memory_order_relaxed))) {
+            // One retired while placed: by its end, bound for the draws
+            // before it that are still to come; by a write, named by draws
+            // the pool committed before it. Taken back some flips on.
+            if (e && e->vk_buffer) {
                 g_ending.emplace_back(taken[k], flip + kEndFlips);
             } else {
                 take_back(taken[k]);
@@ -661,18 +798,36 @@ std::string gxvk_report() {
         }
         if (!any) s += " none";
     }
-    std::snprintf(b, sizeof b,
-                  "\ngxvk buffers: copies placed %llu in video memory (%llu MiB), %llu in host memory (%llu MiB); pool blocks made %llu + %llu, "
-                  "holding %llu + %llu MiB now; %llu uploads (%llu MiB, %llu through staging); ranges freed %llu, entries taken back %llu; "
-                  "vertex bindings whose V# counts past the buffer's end %llu; %s",
-                  static_cast<ull>(g_placed[0].load()), static_cast<ull>(g_placed_bytes[0].load() >> 20), static_cast<ull>(g_placed[1].load()),
-                  static_cast<ull>(g_placed_bytes[1].load() >> 20), static_cast<ull>(g_blocks_made[0].load()), static_cast<ull>(g_blocks_made[1].load()),
-                  static_cast<ull>(g_block_bytes[0].load() >> 20), static_cast<ull>(g_block_bytes[1].load() >> 20), static_cast<ull>(g_uploads.load()),
-                  static_cast<ull>(g_upload_bytes.load() >> 20), static_cast<ull>(g_staged.load()), static_cast<ull>(g_ranges_freed.load()),
-                  static_cast<ull>(g_taken_back.load()), static_cast<ull>(g_overrun.load()),
-                  g.integrated ? "host memory once video memory is short (an integrated GPU)"
-                               : ("no copy in host memory (a discrete GPU): blocks refused there " + std::to_string(g_blocks_refused.load())).c_str());
-    s += b;
+    if (gxvk_in_place()) {
+        std::size_t live = 0;
+        std::uint64_t live_bytes = 0, imports = 0;
+        for (auto& [import, in] : g_in_place) {
+            go_through(in, import, [&](BufferEntry& e, const auto&) { ++live, live_bytes += e.bytes; });
+            imports += !in.who.empty();
+        }
+        std::snprintf(b, sizeof b,
+                      "\ngxvk buffers: bound where the game keeps them (BBHOST_GXVK_IN_PLACE; no copies): placed %llu times (%llu MiB), now %zu "
+                      "(%llu MiB) in %llu imports; sent back as their import went %llu, in %llu imports; no import held one whole %llu times (its "
+                      "bindings on today's path meanwhile %llu); entries taken back %llu; vertex bindings whose V# counts past the buffer's end %llu",
+                      static_cast<ull>(g_ip_placed.load()), static_cast<ull>(g_ip_placed_bytes.load() >> 20), live, static_cast<ull>(live_bytes >> 20),
+                      static_cast<ull>(imports), static_cast<ull>(g_ip_sent_back.load()), static_cast<ull>(g_ip_imports_gone.load()),
+                      static_cast<ull>(g_ip_refused.load()), static_cast<ull>(g_ip_held.load()), static_cast<ull>(g_taken_back.load()),
+                      static_cast<ull>(g_overrun.load()));
+        s += b;
+    } else {
+        std::snprintf(b, sizeof b,
+                      "\ngxvk buffers: copies placed %llu in video memory (%llu MiB), %llu in host memory (%llu MiB); pool blocks made %llu + %llu, "
+                      "holding %llu + %llu MiB now; %llu uploads (%llu MiB, %llu through staging); ranges freed %llu, entries taken back %llu; "
+                      "vertex bindings whose V# counts past the buffer's end %llu; %s",
+                      static_cast<ull>(g_placed[0].load()), static_cast<ull>(g_placed_bytes[0].load() >> 20), static_cast<ull>(g_placed[1].load()),
+                      static_cast<ull>(g_placed_bytes[1].load() >> 20), static_cast<ull>(g_blocks_made[0].load()), static_cast<ull>(g_blocks_made[1].load()),
+                      static_cast<ull>(g_block_bytes[0].load() >> 20), static_cast<ull>(g_block_bytes[1].load() >> 20), static_cast<ull>(g_uploads.load()),
+                      static_cast<ull>(g_upload_bytes.load() >> 20), static_cast<ull>(g_staged.load()), static_cast<ull>(g_ranges_freed.load()),
+                      static_cast<ull>(g_taken_back.load()), static_cast<ull>(g_overrun.load()),
+                      g.integrated ? "host memory once video memory is short (an integrated GPU)"
+                                   : ("no copy in host memory (a discrete GPU): blocks refused there " + std::to_string(g_blocks_refused.load())).c_str());
+        s += b;
+    }
     if (const std::uint64_t refused = g_room_refused.load()) {
         std::snprintf(b, sizeof b,
                       "\ngxvk buffers: copies that found no room %llu times (their entries kept; BBHOST_GXVK_ROOM_RETRY=0 retires them), "

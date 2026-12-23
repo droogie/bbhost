@@ -48,16 +48,15 @@ namespace gxvk {
 // the imports, the Radeon 8060S's frame took ~7.5% less GPU time (164.9
 // against 157.9 fps at 1080p, the GPU the limit, the run commit on;
 // docs/list-resolve.md) for 256 MiB of copies. On a smaller integrated GPU
-// under Linux too since v0.2.42 (a Steam Deck), not for the reading, which is
-// level there, but for the drawing pool, whose commits bind no other vertex
-// records (host/gxvk_lists.h): with it the slow frames are about a fifth
-// shorter, for up to 576 MiB of copies and 192 MiB more staging. Today's path
-// (0) on a smaller integrated GPU under Windows (not measured there) or with
-// tight memory, where the draws read GX's buffers where they are (the buffer
-// shadow in place there, or no shadow) and a buffer's copy would hold memory
-// the system needs. 0 today's path; 1 by handle on any GPU; 2 both, compared;
-// "census" the census alone (as BBHOST_GXVK_CENSUS=1, which can join the
-// others).
+// under Linux too since v0.2.42 (a Steam Deck), where the game keeps them
+// (below), not for the reading, which is today's path's, but for the drawing
+// pool, whose commits bind no other vertex records (host/gxvk_lists.h): with
+// it the slow frames are about a fifth shorter. Today's path (0) on a smaller
+// integrated GPU under Windows (not measured there) or with tight memory,
+// where the draws read GX's buffers where they are (the buffer shadow in
+// place there, or no shadow). 0 today's path; 1 by handle on any GPU; 2 both,
+// compared; "census" the census alone (as BBHOST_GXVK_CENSUS=1, which can
+// join the others).
 // Read once, as the GX hooks are installed: the device's kind is asked before
 // the device is made (host_gpu_integrated, host_gpu_memory_tight,
 // host_gpu_small_vram).
@@ -77,6 +76,22 @@ inline Buffers buffers_mode_for(const char* env, BuffersDevice device, bool wind
         case BuffersDevice::kTight: break;
     }
     return Buffers::kOff;
+}
+
+// BBHOST_GXVK_IN_PLACE: what a handle names. 0, a copy of the buffer in video
+// memory; 1, the buffer's own memory, by the import that holds it - the range
+// today's path binds with no buffer shadow, no copy version and no snapshot
+// over it, as an immutable buffer has none - with nothing copied or held.
+// Unset, 1 on a smaller integrated GPU, whose copies would lie in the same RAM
+// as the game's memory: read there as fast from either, the copies took a
+// Steam Deck 576 MiB and 192 MiB more of staging, and the new blocks and
+// their uploads made the first frame after a load 285 ms long where today's
+// path has 164. Elsewhere 0: a discrete GPU would read its vertices across
+// the bus, and one with 8 GiB or more of its own (above) reads the copies
+// faster.
+inline bool in_place_for(const char* env, BuffersDevice device) {
+    if (env && *env) return env[0] == '1';
+    return device == BuffersDevice::kIntegrated;
 }
 
 // A GX buffer holder's spare dwords: +0x14, the reference count's upper half

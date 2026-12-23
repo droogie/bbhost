@@ -1400,6 +1400,24 @@ Located locate_guest(std::uint64_t va, std::uint64_t bytes);
 // draws bind the copies (BBHOST_GXVK_BUFFERS=1) rather than only check them
 // beside today's path (2): gxvk_disagree_locked counts what such a check
 // found, and retires the entry.
+// Where the game keeps them (BBHOST_GXVK_IN_PLACE, gxvk_in_place()) the
+// entries' ranges are the imports' own: `out` names the import that holds the
+// buffer's memory. An import that goes (gpu.cpp bury_import_locked) sends its
+// entries back first - gxvk_import_gone_locked, each placed again at its next
+// binding - and stays until no draw the pool committed can name it
+// (host/import_linger.h); gxvk_in_place_used_locked: when one of an import's
+// entries was last bound (steady ms, a second's precision; 0 none is placed
+// there), for the rule that lets idle imports go - a binding by handle asks
+// for no import, so nothing else tells it. g_import_tick: that rule's clock,
+// steady ms >> kImportTickShift at the last submission.
+constexpr unsigned kImportTickShift = 10;
+extern std::atomic<std::uint32_t> g_import_tick;
+bool gxvk_in_place();
+void gxvk_import_gone_locked(VkBuffer import);
+std::uint64_t gxvk_in_place_used_locked(VkBuffer import);
+// Whether two places are the same bytes of guest memory: the same place in
+// one buffer, or the same place in direct memory in two imports.
+bool same_guest_place_locked(const Located& a, const Located& b);
 bool gxvk_buffers_bind_mode();
 int gxvk_resolve_locked(int use, std::uint32_t handle, std::uint64_t holder, std::uint64_t va, std::uint64_t bytes, Located& out);
 // Whether the last resolve bound a buffer after its end (its holder released,
@@ -1415,6 +1433,7 @@ enum GxvkDisagree : int {
     gxvk_kGuestChanged,  // the buffer's bytes no longer hash as they did when copied
     gxvk_kDeviceCopy,    // the device copy, read back, is not those bytes
     gxvk_kPastEnd,       // a draw reads a record past its buffer's end (its V# counted from the buffer's start)
+    gxvk_kPlace,         // bound where the game keeps it: not where today's path finds the bytes
     gxvk_kDisagrees,
 };
 void gxvk_disagree_locked(int kind, std::uint32_t handle);

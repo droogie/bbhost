@@ -4,8 +4,9 @@
 //
 // An entry is made on the thread that made the buffer, and its handle - the
 // tag, the entry's generation, its index - goes into the holder's +0x14. The
-// command processor places it (a range of a device-local pool, the bytes
-// copied in from the buffer's memory) at the first draw that binds it. Any
+// command processor places it - a range of a device-local pool, the bytes
+// copied in from the buffer's memory, or the import that holds that memory
+// (BBHOST_GXVK_IN_PLACE) - at the first draw that binds it. Any
 // thread may retire it: a write the host hears of, the holder's death, its
 // memory's unmap. Only the command processor takes a retired entry back -
 // its range freed once the work recorded with it has run, the entry free
@@ -24,6 +25,9 @@ namespace gxvk {
 
 enum EntryState : std::uint32_t { kEntryFree = 0, kEntryMade = 1, kEntryPlaced = 2, kEntryRetired = 3 };
 
+// BufferEntry::block of one that is not placed, and of one placed where the game keeps its buffer.
+constexpr std::int32_t kNoBlock = -1, kInPlaceBlock = -2;
+
 struct BufferEntry {
     // The generation (bits 8-15) and the state (bits 0-7). Published with
     // release once the fields above it are written; read with acquire.
@@ -34,12 +38,14 @@ struct BufferEntry {
     std::uint8_t usage = 0, bind = 0;
     std::atomic<std::uint8_t> retired_why{0};
     std::int8_t watch_slot = -1;  // a default buffer's slot in the copy watch (gxvk_buffers.cpp), under the table's lock
-    // The command processor's alone (under its lock): the placed copy.
+    // The command processor's to write (under its lock; the pool's draws read them, so once placed they change only
+    // under cache_rw::kBuffers): the placed copy, or the import's range that is the buffer's memory.
     std::uint64_t vk_buffer = 0, vk_offset = 0;
-    std::int32_t block = -1;
+    std::int32_t block = kNoBlock;
     std::uint64_t placed_serial = 0;  // the recording whose uploads made the copy
-    // The flip it was last bound at (the copy pool's budget: the least recently bound goes first). Stored by run parts'
-    // draws too (BBHOST_RUN_COMMIT), several threads at once, so an atomic.
+    // When it was last bound: the flip (the copy pool's budget: the least recently bound goes first), or, placed where the
+    // game keeps it, the imports' clock (gpu_internal.h g_import_tick). Stored by run parts' draws too (BBHOST_RUN_COMMIT)
+    // and by the pool's, several threads at once, so an atomic.
     std::atomic<std::uint32_t> last_flip{0};
     std::uint64_t hash = 0;           // compare mode: the buffer's bytes when copied
     std::uint32_t binds = 0;          // compare mode: bindings so far, for the sampled checks

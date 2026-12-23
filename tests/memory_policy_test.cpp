@@ -286,7 +286,24 @@ void test_describe() {
     d = memory_policy::describe(decide(Device::kIntegrated, true, 1024 * kMiB, false, none), none);
     CHECK(has(d, "an integrated GPU;") && has(d, "today's path, read where they are") && has(d, "a 16 MB window at a time"));
     d = memory_policy::describe(decide(Device::kIntegrated, false, 1024 * kMiB, false, none), none);
-    CHECK(has(d, "an integrated GPU;") && has(d, "bound by handle, from their copies in its video memory") && has(d, "imported whole"));
+    CHECK(has(d, "an integrated GPU;") && has(d, "bound by handle, where the game keeps them;") && has(d, "imported whole"));
+    // Where a handle leads (BBHOST_GXVK_IN_PLACE): the switch wins on any device, says so, and leaves no budget - the
+    // game's memory needs none; nothing of it with the buffers on today's path.
+    Switches at;
+    at.in_place = "0";
+    CHECK(!decide(Device::kIntegrated, false, 1024 * kMiB, false, at).in_place);
+    d = memory_policy::describe(decide(Device::kIntegrated, false, 1024 * kMiB, false, at), at);
+    CHECK(has(d, "from their copies in its video memory (BBHOST_GXVK_IN_PLACE)"));
+    d = memory_policy::describe(decide(Device::kRoomy, false, 10800 * kMiB, false, at), at);
+    CHECK(has(d, "bound by handle, from their copies (BBHOST_GXVK_IN_PLACE);"));
+    at.in_place = "1";
+    CHECK(decide(Device::kSmallVram, false, kSmallFree, false, none).budget && !decide(Device::kSmallVram, false, kSmallFree, false, at).budget);
+    d = memory_policy::describe(decide(Device::kSmallVram, false, kSmallFree, false, at), at);
+    CHECK(has(d, "bound by handle, where the game keeps them (BBHOST_GXVK_IN_PLACE);") && !has(d, "budget of"));
+    CHECK(!decide(Device::kTight, false, kSmallFree, false, at).in_place);
+    at.buffers = "2";
+    d = memory_policy::describe(decide(Device::kTight, false, kSmallFree, false, at), at);
+    CHECK(has(d, "compared with today's path (BBHOST_GXVK_BUFFERS), where the game keeps them (BBHOST_GXVK_IN_PLACE)"));
     // What decided a part, when a switch did.
     Switches s;
     s.buffers = "2";

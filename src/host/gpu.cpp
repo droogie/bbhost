@@ -23,6 +23,7 @@
 #include "host/gpu_markers.h"
 #include "host/gxvk.h"
 #include "host/gxvk_table.h"
+#include "host/import_linger.h"
 #include "host/import_mode.h"
 #include "host/import_prefetch.h"
 #include "host/memory_policy.h"
@@ -955,6 +956,9 @@ std::uint64_t g_retire_load_n = 0, g_retire_load_bytes = 0, g_retire_play_n = 0,
 // The command processor's clock at its last submission (steady ms): what a use
 // stamps on its windows, without a clock read of its own.
 std::atomic<std::uint64_t> g_import_now_ms{0};
+}  // namespace
+std::atomic<std::uint32_t> g_import_tick{0};  // the same, in steps of about a second (gpu_internal.h)
+namespace {
 // Bumped at every import let go: the import thread's view of what is imported
 // (prefetch_thread's `known`) starts again.
 std::atomic<std::uint64_t> g_import_retire_gen{0};
@@ -1609,6 +1613,26 @@ std::uint64_t span_reach(std::uint32_t index) {
 std::uint64_t imports_retired_locked() { return g_imports_retired.load(std::memory_order_relaxed); }
 namespace {
 
+// With GX's buffers bound where the game keeps them (gxvk_in_place), imports gone longer than their recording: a draw the
+// pool committed may name one still (host/import_linger.h). Under g.mu, the oldest first.
+struct LingeringImport {
+    Chunk chunk;
+    import_linger::Wait wait;
+};
+std::deque<LingeringImport> g_lingering;
+std::uint64_t g_lingered = 0, g_lingering_most = 0;
+// The ones no commit or recording can name any more, freed: `slot`'s submission, serial `serial`, has run.
+void free_lingering_imports_locked(int slot, std::uint64_t serial) {
+    if (g_lingering.empty()) return;
+    const std::uint64_t flip = hle_video_flip_count();
+    for (LingeringImport& l : g_lingering) import_linger::look(l.wait, flip, g.flushes);
+    while (!g_lingering.empty() && import_linger::over(g_lingering.front().wait, g.completed_submits)) {
+        g_import_places.drop(g_lingering.front().chunk.buffer);
+        free_dead_import(g_lingering.front().chunk, slot, serial);
+        g_lingering.pop_front();
+    }
+}
+
 // An import (a window's or a straddling one) nothing finds any more, into the current slot's dead imports.
 void bury_import_locked(std::uint32_t index, Chunk* old) {
     if (copy_versions_name_buffer_locked(old->buffer)) copy_versions_put_in_place_locked(kCvRetired);
@@ -1620,6 +1644,13 @@ void bury_import_locked(std::uint32_t index, Chunk* old) {
         std::snprintf(det, sizeof(det), "chunk %u +0x%llx, into slot %d (serial %llu)", index, static_cast<unsigned long long>(old->lo), g.slot,
                       static_cast<unsigned long long>(g.flushes));
         va_note("import retired", old->address, old->size, index, g.flushes, det);
+    }
+    if (gxvk_in_place()) {
+        gxvk_import_gone_locked(old->buffer);  // (before the flip is read)
+        g_lingering.push_back({std::move(*old), import_linger::gone(hle_video_flip_count())});
+        ++g_lingered;
+        g_lingering_most = std::max<std::uint64_t>(g_lingering_most, g_lingering.size());
+        return;
     }
     g.slots[g.slot].dead_imports.push_back(std::move(*old));
 }
@@ -1824,8 +1855,17 @@ void retire_idle_imports_locked() {
     if (!g_retire_mode.load(std::memory_order_relaxed) || imports_whole()) return;
     const std::uint64_t now = static_cast<std::uint64_t>(std::max<std::int64_t>(steady_ms(), 1));
     g_import_now_ms.store(now, std::memory_order_relaxed);
+    if (const std::uint32_t tick = static_cast<std::uint32_t>(now >> kImportTickShift); g_import_tick.load(std::memory_order_relaxed) != tick)
+        g_import_tick.store(tick, std::memory_order_relaxed);
+    // BBHOST_TEST_IMPORT_CHURN=<n> (a test): ten times a second one import in n is let go, in use or not - what else only a
+    // merge does to one in use - so a run meets every way a binding can outlive its import.
+    static const std::uint32_t churn = [] {
+        const char* e = std::getenv("BBHOST_TEST_IMPORT_CHURN");
+        const long n = e ? std::strtol(e, nullptr, 10) : 0;
+        return static_cast<std::uint32_t>(std::clamp(n, 0l, 1000l));
+    }();
     static std::uint64_t last = 0;
-    if (now - last < 1000) return;
+    if (now - last < (churn ? 100 : 1000)) return;
     last = now;
     const bool loading = loading_screen_now();
     std::uint64_t heap_used = 0, heap_budget = 0;
@@ -1842,6 +1882,16 @@ void retire_idle_imports_locked() {
         return;
     }
     ++g_retire_checks;
+    // GX's buffers bound where the game keeps them ask for no import: their last binding is their import's use.
+    const bool in_place = gxvk_in_place();
+    const auto used_by_handle = [&](VkBuffer import, std::atomic<std::uint64_t>* used, std::uint32_t n) {
+        const std::uint64_t at = in_place ? std::min(gxvk_in_place_used_locked(import), now) : 0;
+        for (std::uint32_t k = 0; at && k < n; ++k) {
+            if (used[k].load(std::memory_order_relaxed) < at) used[k].store(at, std::memory_order_relaxed);
+        }
+    };
+    static std::uint32_t churned = 0;
+    const auto after_ms = [&] { return churn && ++churned % churn == 0 ? 0 : plan.after_ms; };
     std::uint64_t idle_now = 0, let_go = 0;
     std::vector<Chunk*> idle;
     for (std::uint32_t k = 0; k < gcn::kDmemChunks; ++k) {
@@ -1850,7 +1900,8 @@ void retire_idle_imports_locked() {
         if (g_retire_mode.load(std::memory_order_relaxed) == 1) {
             d.across.let_go(
                 [&](ImportStraddles::Entry& e) {
-                    if (!import_straddle::idle_since(e.used_ms, now, plan.after_ms) || !import_retire::fits(let_go, plan.per_check)) return false;
+                    used_by_handle(e.import->buffer, &e.used_ms, 1);
+                    if (!import_straddle::idle_since(e.used_ms, now, after_ms()) || !import_retire::fits(let_go, plan.per_check)) return false;
                     if (copy_versions_name_buffer_locked(e.import->buffer)) {
                         ++g_retire_skipped;
                         return false;
@@ -1872,7 +1923,8 @@ void retire_idle_imports_locked() {
             Chunk* c = up.get();
             std::uint32_t a = 0, b = 0;
             if (!import_windows_of(*c, a, b)) continue;
-            if (!import_retire::idle(d.window, d.table, d.used_ms, a, b, c, now, plan.after_ms)) continue;
+            used_by_handle(c->buffer, d.used_ms + a, b - a + 1);
+            if (!import_retire::idle(d.window, d.table, d.used_ms, a, b, c, now, after_ms())) continue;
             if (copy_versions_name_buffer_locked(c->buffer)) {
                 ++g_retire_skipped;
                 continue;
@@ -9741,6 +9793,7 @@ void retire_slot_locked(int k) {
     if (landing_on()) label_landing::land_through(sl.serial + 1);
     if (!sl.fill_checks.empty()) fills_retired_locked(sl);
     g.completed_submits = std::max(g.completed_submits, sl.serial + 1);
+    free_lingering_imports_locked(k, sl.serial);
     // Settled homes' captures copied in (host/gxvk_homes_settle.h) before the completion is published: a GX thread
     // reuses a captures' piece once the newest submission that read it has completed (cb_capture::bound).
     homes_retired_locked(g.completed_submits);
@@ -11631,11 +11684,13 @@ void host_gpu_import_prefetch(std::uint64_t va, std::uint64_t bytes, std::uint8_
     // shadow - not one kept as a device-local twin (BBHOST_GX_TWINS), whose
     // twin is filled through staging - and, with the shadow, the meshes it
     // reads in place. Textures never: their uploads go through staging.
-    // (Not the meshes while GX on Vulkan binds GX's buffers by handle,
-    // BBHOST_GXVK_BUFFERS: its own copies serve them, and nothing reads them in place.)
+    // (Not the meshes while GX on Vulkan binds GX's buffers by handle from
+    // copies, BBHOST_GXVK_BUFFERS: nothing reads them in place. Bound where
+    // the game keeps them, BBHOST_GXVK_IN_PLACE, they are.)
     // (Nor the dynamic buffers whose vertex and index data is copied as recorded, or whose constants have homes.)
     const import_prefetch::Ask ask = import_prefetch::ask(usage, bind, buffer_shadow_on(), twins_level(), g_prefetch_meshes && !gxvk::buffers_on(),
-                                                          vertex_recorded_on(), gxvk_homes::bind_on());
+                                                          vertex_recorded_on(), gxvk_homes::bind_on(),
+                                                          gxvk_buffers_bind_mode() && !gxvk_in_place());
     if (ask == import_prefetch::Ask::kNone) return;
     const bool meshes = ask == import_prefetch::Ask::kMeshes;
     // The meshes only while the shadow reads told ones in place, which is
@@ -11768,6 +11823,7 @@ const memory_policy::Policy& host_gpu_memory_policy() {
         const std::string imports_cfg = config_value("gpu.import_windows"), staging_cfg = config_value("gpu.staging_return");
         memory_policy::Switches sw;
         sw.buffers = std::getenv("BBHOST_GXVK_BUFFERS");
+        sw.in_place = std::getenv("BBHOST_GXVK_IN_PLACE");
         sw.budget = std::getenv("BBHOST_GXVK_BUFFERS_BUDGET_MB");
         sw.imports_env = std::getenv("BBHOST_IMPORT_WINDOWS");
         sw.imports_cfg = imports_cfg.c_str();
@@ -13307,6 +13363,14 @@ bool gpu::copy_in_stream_locked(VkBuffer src, VkDeviceSize so, VkBuffer dst, VkD
 }
 
 namespace gpu {
+
+bool same_guest_place_locked(const Located& a, const Located& b) {
+    VkBuffer x = a.buffer, y = b.buffer;
+    VkDeviceSize xo = a.offset, yo = b.offset;
+    place_of_locked(x, xo);
+    place_of_locked(y, yo);
+    return x == y && xo == yo;
+}
 
 // ---- GX buffers the GPU writes, as device resources (BBHOST_GX_TWINS=1) ----
 // A GX buffer the GPU writes - a particle system's state, an append buffer
@@ -16328,6 +16392,10 @@ BufferMemory buffer_memory_for_report(VkBuffer b, bool offset_known, std::uint64
                                         offset_known, offset);
         }
     }
+    for (const LingeringImport& l : g_lingering) {
+        if (l.chunk.buffer != b) continue;
+        return import_memory_locked(l.chunk, ~0u, 0, "retired: kept while a draw committed before it went may still name it", offset_known, offset);
+    }
     // The GPU particles' twins: a block's slices, or a twin's own buffer.
     for (std::size_t k = 0; k < g_twin_blocks.size(); ++k) {
         if (g_twin_blocks[k].buf.buffer != b) continue;
@@ -16961,6 +17029,10 @@ void host_gpu_report() {
                      g_free_thread_on ? (", handing them over; at most " + std::to_string(g_free_queue_most.load()) + " waiting").c_str() : "");
         if (!imports_whole()) {
             std::lock_guard<GpuMutex> lock(g.mu);
+            if (g_lingered)
+                host_log("gpu: window imports kept past their recording, as a draw committed before could still name them "
+                         "(BBHOST_GXVK_IN_PLACE, host/import_linger.h): %llu, at most %llu at once, %zu now",
+                         static_cast<ull>(g_lingered), static_cast<ull>(g_lingering_most), g_lingering.size());
             host_log("gpu: the page table's view of the window imports (host/import_table.h, BBHOST_IMPORT_TABLE_DEFER%s): windows whose "
                      "entries were written at once %llu (%llu of them over nothing, %llu of those while submissions made before the import "
                      "could still run), kept on the older import until the queue saw the newer %llu, switched later %llu (the longest after "

@@ -111,6 +111,19 @@ void test_recorded() {
     CHECK(ask(kUsageDefault, kUav, true, 1, true, true, true) == Ask::kNone);
 }
 
+void test_copies() {
+    // GX's immutable buffers bound by handle from copies: their memory is not read in place, shadow or none.
+    for (int shadow = 0; shadow < 2; ++shadow) {
+        for (const std::uint8_t bind : {kVb, kIb, static_cast<std::uint8_t>(kVb | kIb), static_cast<std::uint8_t>(kVb | kSrv)})
+            CHECK(ask(kUsageImmutable, bind, shadow, 1, true, true, true, true) == Ask::kNone);
+        // The others as before: a default one (kept by handle only with initial data), a dynamic one, what the GPU writes.
+        CHECK(ask(kUsageDefault, kVb, shadow, 1, true, true, true, true) == ask(kUsageDefault, kVb, shadow, 1, true, true, true, false));
+        CHECK(ask(kUsageDynamic, kVb, shadow, 1, true, false, true, true) == Ask::kInPlace);
+        CHECK(ask(kUsageImmutable, kUav | kVb, shadow, 1, true, true, true, true) == Ask::kInPlace);
+        CHECK(ask(kUsageImmutable, kSrv, shadow, 1, true, true, true, true) == Ask::kNone);
+    }
+}
+
 void test_homes() {
     // A dynamic constant buffer with a home: its copy-backs go into the home.
     CHECK(ask(kUsageDynamic, kCb, true, 1, true, false, true) == Ask::kNone);
@@ -129,6 +142,7 @@ int main() {
     test_staging();
     test_twins();
     test_recorded();
+    test_copies();
     test_homes();
     if (g_fail) {
         std::printf("import_prefetch_test: %d failure(s)\n", g_fail);

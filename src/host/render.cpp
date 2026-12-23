@@ -38,6 +38,7 @@
 #include "host/framegen.h"
 #include "host/heap_compact.h"
 #include "host/import_fallback.h"
+#include "host/import_linger.h"
 #include "host/index_max.h"
 #include "host/label_landing.h"
 #include "host/list_resolve.h"
@@ -19420,6 +19421,7 @@ void run_digest_ring_cb(std::size_t slot, std::uint64_t at, std::uint64_t base, 
 // completed. The splice stamps the segments a commit used and refuses one taken
 // again.
 constexpr std::uint64_t kListMaxAge = 4;  // flips a commit may wait for its splice
+static_assert(kListMaxAge <= import_linger::kCommitAge);  // an import a commit names is freed after its last splice
 // S5 (BBHOST_GXVK_LISTS_VERTEX): the pool's copies of the vertex records its
 // draws read from GX's upload heap go into the same arena, twice the size then
 // (32 MiB, the ring's last half), the ring made with vertex and index usage -

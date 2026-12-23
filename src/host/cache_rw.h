@@ -48,7 +48,9 @@ void unlock_shared_slow();
 enum Cache : int { kPrograms, kFetch, kPaths, kPlans, kViews, kSamplers, kCaches,
                    // Stage 4b.1b's list mode reads these too: the render targets (g_rts), the
                    // pipelines (g_gfx), the descriptor set cache.
-                   kTargets = kCaches, kPipelines, kSets, kKinds };
+                   kTargets = kCaches, kPipelines, kSets,
+                   kBuffers,  // GX's buffers by handle: where a placed one's copy or import range goes (gxvk_vk.cpp)
+                   kKinds };
 
 // Each cache's writes so far (moved under the exclusive lock; a reader reads
 // them under the shared one).

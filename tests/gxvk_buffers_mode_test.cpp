@@ -4,7 +4,9 @@
 // an integrated GPU with 8 GiB of it or more, on a smaller one under Linux
 // alone, and keep today's path with tight memory; a value given holds on every device - 0 today's path,
 // 1 by handle, 2 compared, "census" (the census alone) today's path, and
-// anything else today's path, as before the default changed.
+// anything else today's path, as before the default changed. And
+// BBHOST_GXVK_IN_PLACE (in_place_for): what a handle names is the game's own
+// memory on a smaller integrated GPU, a copy elsewhere; 1 and 0 hold anywhere.
 #include "host/gxvk.h"
 
 #include <cstdio>
@@ -41,6 +43,18 @@ int main() {
         if (got != c.want) {
             std::printf("FAIL: BBHOST_GXVK_BUFFERS=%s with %s under %s: mode %d, wanted %d\n", c.env ? c.env : "(unset)",
                         kName[static_cast<int>(c.device)], c.windows ? "Windows" : "Linux", static_cast<int>(got), static_cast<int>(c.want));
+            ++failed;
+        }
+    }
+    for (const D d : kAll) {
+        const bool unset = d == D::kIntegrated;
+        const struct {
+            const char* env;
+            bool want;
+        } places[] = {{nullptr, unset}, {"", unset}, {"0", false}, {"1", true}, {"off", false}};
+        for (const auto& c : places) {
+            if (gxvk::in_place_for(c.env, d) == c.want) continue;
+            std::printf("FAIL: BBHOST_GXVK_IN_PLACE=%s with %s: %d\n", c.env ? c.env : "(unset)", kName[static_cast<int>(d)], !c.want);
             ++failed;
         }
     }
