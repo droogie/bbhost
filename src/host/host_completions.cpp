@@ -1,5 +1,6 @@
 // Completions the host writes once their submission has run (host/host_completions.h).
 #include "host/host_completions.h"
+#include "core/tally.h"
 
 #include "log.h"
 
@@ -163,7 +164,7 @@ void add(Kind kind, std::uint64_t due, std::uint64_t va, std::uint64_t value, st
     g_st.ring.push_back({MUTANT(1) ? due - 1 : due, va, value, bytes, kind});
     const std::uint64_t q = g_queued.fetch_add(1, std::memory_order_release) + 1;
     if (q > g_most.load(std::memory_order_relaxed)) g_most.store(q, std::memory_order_relaxed);
-    g_added[kind].fetch_add(1, std::memory_order_relaxed);
+    count_own(g_added[kind]);  // (under g_st.mu)
 }
 
 std::uint64_t apply(std::uint64_t completed) {
@@ -185,7 +186,7 @@ std::uint64_t apply(std::uint64_t completed) {
             g_st.ring.pop_front();
             ++taken;
             if (!store(e)) continue;
-            g_stored[e.kind].fetch_add(1, std::memory_order_relaxed);
+            count_own(g_stored[e.kind]);  // (under g_st.mu)
             ++n;
         }
         if (taken && !MUTANT(5)) g_queued.fetch_sub(taken, std::memory_order_relaxed);

@@ -92,6 +92,12 @@ struct BufferBinding {
     // element at a byte offset (Translator::bound_compute_access): the host
     // binds it with a stride that is not whole dwords too (a byte table).
     bool bytes = false;
+    // The module the host draws with reaches nothing through it (its functions
+    // never name the binding: spirv_named_buffers), so what it stands for is
+    // not looked up and the stand-in is bound. Set by the host on a pipeline's
+    // own copy, never by a translation: a geometry-shader draw's ES, whose
+    // lift makes its ring's stores outputs, still lists the ring.
+    bool unread = false;
 };
 // A V#'s range in dwords as GCN checks a buffer load against it, from its
 // words 1 (stride in [29:16]) and 2 (num_records): num_records bytes, times the
@@ -194,6 +200,11 @@ constexpr std::uint32_t kCbW3SpecId = 80;
 // element index's multiply by a run-time stride (v_mul_lo_u32, a quarter-rate
 // instruction on AMD) becomes one by a constant.
 constexpr std::uint32_t kCbStrideSpecId = 96;
+// A pixel shader's colour targets that can hold a magnitude past half's
+// largest value (bit n: mrt n), for the rounding of the halves it packs itself
+// (gcn/half.h emit_rtz_half): every target by default, a pipeline's optimized
+// relink gives its own formats' (render.cpp wide_targets).
+constexpr std::uint32_t kWideTargetSpecId = 112;
 // Whether TranslateOptions::vertex_formats_from_params can serve these elements.
 inline bool vertex_formats_from_params_supported(const std::vector<VertexElement>& elements) {
     for (const VertexElement& el : elements) {
@@ -311,6 +322,18 @@ struct TranslateOptions {
     // the driver loads several dwords at a time; added to a bias, AMD's
     // compiler loaded each dword with an address add of its own.
     bool cb_bias_zero = false;
+    // A vertex or pixel stage's lift (not the translation): a constant buffer
+    // read only at constant offsets, at most this many dwords, is a uniform
+    // buffer (cb_uniform_plan, cb_binding_in_layout); 0, none. The host passes its
+    // device's largest uniform binding, at most kCbUniformDwords.
+    std::uint32_t cb_uniform_dwords = 0;
+    // The lift of such a stage with every buffer a storage buffer (a storage
+    // lean variant: a draw one of whose buffers could not be bound as a uniform
+    // buffer), given the cb_uniform_dwords the other lift had: the buffers that
+    // one reads as uniform buffers are read here with each dword checked
+    // against the V#'s range (StageParams::cb_stride), 0 at or past it, as GCN
+    // reads; 0, no check.
+    std::uint32_t cb_ranged_dwords = 0;
     // Image dimensions per T# use site, filled by the host from the resolved
     // T#s (spv::Dim, arrayed). Missing entries default to 2D. Bits 8-9 of the
     // dim are the texel kind (ImageBinding::kind), 0 when not given.
@@ -474,6 +497,16 @@ bool clip_demote();
 void set_index_bounds(bool on);
 bool index_bounds();
 inline bool indexed_typed_load(const Inst& in) { return in.enc == Enc::MTBUF && in.op < 4 && in.idxen; }
+// Whether a lift reading a constant buffer as a uniform block
+// (TranslateOptions::cb_uniform_dwords) checks each dword in the shader against
+// the V#'s range the host passes as cb_stride and reads 0 at or past it, as GCN
+// does. By default it writes no check: the host binds a uniform buffer only
+// where the V# holds every dword the stage reads (render.cpp
+// resolve_uniform_forms), where the check - a compare and a select a dword -
+// always passes, and a draw with a shorter one takes the storage lean variant,
+// whose reads check (cb_ranged_dwords). BBHOST_CB_RANGE_CHECK=1 writes it, and
+// binds a shorter one as a uniform buffer too.
+bool cb_uniform_range_check();
 // An image store (image_store, image_store_mip) whose coordinates fall outside
 // the image writes nothing on GCN; Vulkan leaves such a write undefined unless
 // robust image access is on. With set_image_store_bounds a store's lanes
@@ -597,6 +630,11 @@ struct TranslateResult {
     // TranslateOptions::gds_counters: the program's ds_append / ds_consume
     // sites with GDS set - a dispatch of it binds their words.
     std::uint32_t gds_counters = 0;
+    // A pixel stage whose module ends invocations (OpKill or
+    // OpTerminateInvocation) and does not replace depth: where early fragment
+    // tests change what is drawn (the renderer's ps_early_tests_matter). Kept
+    // with the bindings, so a translation kept without its SPIR-V still says it.
+    bool early_tests_matter = false;
     bool ok() const { return errors.empty(); }
 };
 
@@ -689,7 +727,91 @@ constexpr std::uint32_t kBindingStorageImage0 = 80;
 constexpr std::uint32_t kBindingStorageBuffer0 = 112;  // TranslateOptions::cb_binding_base's default
 constexpr std::uint32_t kMaxBuffers = 16;  // indexed constant arrays take their own bindings
 
+// Constant buffers as uniform buffers (TranslateOptions::cb_uniform_dwords).
+// A vertex or pixel stage's lift declares each binding whose every read takes
+// a constant offset - no SGPR offset, no index, no store, no pointer or byte
+// table, at most cb_uniform_dwords - as a uniform block of uvec4s, read at
+// constant indices with no bias, bound only where the V#'s range holds every
+// dword the stage reads (cb_uniform_range_check: GCN reads 0 past it, which
+// the storage lean variant's lift does). Such a lift's buffers take the uniform layout's
+// bindings (cb_binding_in_layout) - the pushed set of 32 of a pipeline whose
+// stages are such lifts: a vertex stage's storage buffers at 112 + s and its
+// uniform buffers at 122 + u, a pixel stage's storage buffers at 128 + s and
+// its uniform buffers at 138 + u, each kind numbered in the order of the
+// stage's buffers. Past a stage's uniform slots a candidate stays a storage
+// buffer; a stage whose storage buffers outnumber its storage slots keeps
+// every buffer a storage buffer at its own binding (base + k), the storage
+// layout's, as a translation does (cb_uniform_plan: fits false).
+constexpr std::uint32_t kCbStorageSlotsVs = 10, kCbUniformSlotsVs = 3, kCbStorageSlotsPs = 10, kCbUniformSlotsPs = 9;
+constexpr std::uint32_t kCbUniformFirstVs = kBindingStorageBuffer0 + kCbStorageSlotsVs;  // 122-124
+constexpr std::uint32_t kCbStorageFirstPs = kBindingStorageBuffer0 + kMaxBuffers;      // 128-137
+constexpr std::uint32_t kCbUniformFirstPs = kCbStorageFirstPs + kCbStorageSlotsPs;      // 138-146
+static_assert(kCbStorageSlotsVs + kCbUniformSlotsVs + kCbStorageSlotsPs + kCbUniformSlotsPs == 2 * kMaxBuffers,
+              "the uniform layout pushes as many descriptors as the storage layout");
+constexpr std::uint32_t kCbUniformDwords = 16384;  // the block a lift declares: 64 KiB
+inline bool cb_uniform_candidate(const BufferBinding& b, std::uint32_t max_dwords) {
+    return max_dwords && !b.pointer && !b.indexed && !b.ranged && !b.written && !b.bytes && b.max_dw && b.max_dw <= max_dwords &&
+           b.max_dw <= kCbUniformDwords;
+}
+// A plain vertex or pixel stage's place in the uniform layout: whether its buffers fit there, and which of them are
+// uniform buffers.
+struct CbUniformPlan {
+    bool fits = false;
+    std::uint32_t mask = 0;
+};
+inline CbUniformPlan cb_uniform_plan(const std::vector<BufferBinding>& buffers, std::uint32_t max_dwords, Stage stage) {
+    CbUniformPlan p;
+    if (!max_dwords || (stage != Stage::Vertex && stage != Stage::Pixel) || buffers.size() > 32) return p;
+    const bool vs = stage == Stage::Vertex;
+    const std::uint32_t uniform_slots = vs ? kCbUniformSlotsVs : kCbUniformSlotsPs, storage_slots = vs ? kCbStorageSlotsVs : kCbStorageSlotsPs;
+    std::uint32_t mask = 0, n = 0;
+    for (std::size_t k = 0; k < buffers.size() && n < uniform_slots; ++k) {
+        if (!cb_uniform_candidate(buffers[k], max_dwords)) continue;
+        mask |= 1u << k;
+        ++n;
+    }
+    if (buffers.size() - n > storage_slots) return p;
+    p.fits = true;
+    p.mask = mask;
+    return p;
+}
+inline std::uint32_t cb_uniform_mask(const std::vector<BufferBinding>& buffers, std::uint32_t max_dwords, Stage stage) {
+    return cb_uniform_plan(buffers, max_dwords, stage).mask;
+}
+// The binding buffers[k] takes in the uniform layout, in a stage that fits it with uniform buffers `mask`. (With no
+// uniform buffers it is the buffer's own.)
+inline std::uint32_t cb_binding_in_layout(const std::vector<BufferBinding>& buffers, std::uint32_t mask, std::size_t k, Stage stage) {
+    const bool vs = stage == Stage::Vertex;
+    const std::uint32_t before = static_cast<std::uint32_t>(__builtin_popcount(mask & ((1u << k) - 1u)));
+    if ((mask >> k) & 1) return (vs ? kCbUniformFirstVs : kCbUniformFirstPs) + before;
+    (void)buffers;
+    return (vs ? kBindingStorageBuffer0 : kCbStorageFirstPs) + static_cast<std::uint32_t>(k) - before;
+}
+// The uniform layout's slot types: binding 112 + n of its 32 a uniform buffer.
+inline bool cb_uniform_layout_slot(std::uint32_t binding) {
+    return (binding >= kCbUniformFirstVs && binding < kCbUniformFirstVs + kCbUniformSlotsVs) ||
+           (binding >= kCbUniformFirstPs && binding < kCbUniformFirstPs + kCbUniformSlotsPs);
+}
+// The uniform layout's bindings in order: 112-124 and 128-146.
+inline std::uint32_t cb_uniform_layout_binding(std::uint32_t n) {
+    return n < kCbStorageSlotsVs + kCbUniformSlotsVs ? kBindingStorageBuffer0 + n : kCbStorageFirstPs + (n - kCbStorageSlotsVs - kCbUniformSlotsVs);
+}
+
+// The constant-buffer bindings a module declares as uniform blocks: bit n for
+// binding kBindingStorageBuffer0 + n, n < 64, of a variable in the Uniform
+// storage class (a lift's, or DXC's module of its HLSL).
+std::uint64_t spirv_uniform_cb_bindings(const std::vector<std::uint32_t>& spirv);
+// The Binding numbers of descriptor set `set`'s storage buffers that an
+// instruction of the module's functions names, ascending. One that is declared
+// and only listed in the entry point's interface is not among them. (A literal
+// that happens to equal a variable's id counts as naming it: the answer may
+// hold a binding nothing reads, never miss one something does.)
+std::vector<std::uint32_t> spirv_named_buffers(const std::vector<std::uint32_t>& spirv, std::uint32_t set);
+
 TranslateResult translate(const Program& program, const TranslateOptions& options);
+// A pixel module that ends invocations (OpKill, OpTerminateInvocation) without
+// replacing depth: TranslateResult::early_tests_matter, for any module.
+bool spirv_early_tests_matter(const std::vector<std::uint32_t>& spirv);
 
 // Whether the device takes a sample's texel offset from a register - a
 // run-time Offset image operand, which Vulkan allows on sample instructions

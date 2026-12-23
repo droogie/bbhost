@@ -47,9 +47,9 @@ void test_defaults() {
     const Switches none;
     for (int host = 0; host < 2; ++host) {
         const bool win = host == 1;
-        // A card with room: copies with no budget, whole imports, the staging kept.
+        // A card with room: copies with no budget, windows, the staging kept.
         Policy p = decide(Device::kRoomy, win, 10800 * kMiB, false, none);
-        CHECK(p.buffers == Buffers::kOn && p.budget == 0 && !p.windows && !p.staging_return);
+        CHECK(p.buffers == Buffers::kOn && p.budget == 0 && p.windows && !p.staging_return);
         // A card with small video memory: copies within a budget, windows, the staging given back - on either platform.
         p = decide(Device::kSmallVram, win, kSmallFree, false, none);
         CHECK(p.buffers == Buffers::kOn && p.budget == kSmallFree / 8 && p.windows && p.staging_return);
@@ -69,7 +69,7 @@ void test_defaults() {
         p = decide(Device::kSmallVram, win, kSmallFree, true, none);
         CHECK(p.buffers == Buffers::kOn && p.budget == kSmallFree / 8 && p.windows && !p.staging_return && p.nvidia);
         p = decide(Device::kRoomy, win, 10800 * kMiB, true, none);
-        CHECK(p.buffers == Buffers::kOn && p.budget == 0 && !p.windows && !p.staging_return);
+        CHECK(p.buffers == Buffers::kOn && p.budget == 0 && p.windows && !p.staging_return);
         CHECK(decide(Device::kIntegrated, win, 2048 * kMiB, true, none).staging_return == (win && apu_memory::kWindowsApuDefaults));
         // Tight memory: today's path, whole imports, the staging kept.
         p = decide(Device::kTight, win, kSmallFree, false, none);
@@ -110,6 +110,7 @@ void test_switches() {
         s = Switches{};
         s.imports_env = "0";
         CHECK(!decide(Device::kSmallVram, win, kSmallFree, false, s).windows);
+        CHECK(!decide(Device::kRoomy, win, 10800 * kMiB, false, s).windows);
         CHECK(!decide(Device::kIntegrated, win, kSmallFree, false, s).windows);
         s.imports_env = "1";
         s.imports_cfg = "false";
@@ -142,12 +143,13 @@ void test_retire() {
     const Switches none;
     for (int host = 0; host < 2; ++host) {
         const bool win = host == 1;
-        // Idle windows let go wherever windows are imported: a small card's by default...
+        // Idle windows let go wherever windows are imported: a graphics card's by default, small or not...
         CHECK(decide(Device::kSmallVram, win, kSmallFree, false, none).retire == import_retire::kOn);
+        CHECK(decide(Device::kRoomy, win, 10800 * kMiB, false, none).retire == import_retire::kOn);
         // ... but NVIDIA's under Windows, whose driver takes 23-57 ms to import a window again (under Linux: let go) ...
         CHECK(decide(Device::kSmallVram, win, kSmallFree, true, none).retire == (win ? import_retire::kOff : import_retire::kOn));
+        CHECK(decide(Device::kRoomy, win, 10800 * kMiB, true, none).retire == (win ? import_retire::kOff : import_retire::kOn));
         // ... nothing to let go with whole imports ...
-        CHECK(decide(Device::kRoomy, win, 10800 * kMiB, false, none).retire == import_retire::kOff);
         CHECK(decide(Device::kTight, win, kSmallFree, false, none).retire == import_retire::kOff);
         // ... an integrated GPU's under Windows, where its windows are the default (Linux imports whole) ...
         CHECK(decide(Device::kIntegrated, win, 2048 * kMiB, false, none).retire == (win ? import_retire::kOn : import_retire::kOff));
@@ -157,19 +159,21 @@ void test_retire() {
         s.imports_cfg = "true";  // the Steam Deck kit's toml
         CHECK(decide(Device::kIntegrated, win, 2048 * kMiB, false, s).windows);
         CHECK(decide(Device::kIntegrated, win, 2048 * kMiB, false, s).retire == import_retire::kOn);
-        // Windows asked for on a card with room: let go too, but on NVIDIA's driver under Windows.
+        // Windows asked for on a card with tight memory: let go too, but on NVIDIA's driver under Windows.
         s = Switches{};
         s.imports_env = "1";
-        CHECK(decide(Device::kRoomy, win, 10800 * kMiB, false, s).retire == import_retire::kOn);
-        CHECK(decide(Device::kRoomy, win, 10800 * kMiB, true, s).retire == (win ? import_retire::kOff : import_retire::kOn));
+        CHECK(decide(Device::kTight, win, kSmallFree, false, s).retire == import_retire::kOn);
+        CHECK(decide(Device::kTight, win, kSmallFree, true, s).retire == (win ? import_retire::kOff : import_retire::kOn));
         // The switch wins wherever windows are imported, and means nothing with whole ones.
         s.retire = "0";
         CHECK(decide(Device::kRoomy, win, 10800 * kMiB, false, s).retire == import_retire::kOff);
         s.retire = "2";
         CHECK(decide(Device::kRoomy, win, 10800 * kMiB, false, s).retire == import_retire::kCount);
-        s.imports_env = nullptr;
+        s.imports_env = "0";
         s.retire = "1";
         CHECK(decide(Device::kRoomy, win, 10800 * kMiB, false, s).retire == import_retire::kOff);  // whole: nothing to let go
+        s.imports_env = nullptr;
+        CHECK(decide(Device::kTight, win, kSmallFree, false, s).retire == import_retire::kOff);  // ... as a tight card's default
         CHECK(decide(Device::kIntegrated, true, 2048 * kMiB, false, s).retire == import_retire::kOn);   // Windows' windows
         CHECK(decide(Device::kIntegrated, false, 2048 * kMiB, false, s).retire == import_retire::kOff);  // Linux: whole
         s.imports_cfg = "true";
@@ -226,8 +230,10 @@ void test_retire() {
     // The log's words.
     std::string d = memory_policy::describe(decide(Device::kSmallVram, true, kSmallFree, false, none), none);
     CHECK(has(d, "a window import a minute without a use let go") && !has(d, "(BBHOST_IMPORT_RETIRE)"));
-    d = memory_policy::describe(decide(Device::kRoomy, true, 10800 * kMiB, false, none), none);
+    d = memory_policy::describe(decide(Device::kTight, true, kSmallFree, false, none), none);
     CHECK(!has(d, "let go") && !has(d, "window import kept"));  // whole imports: no part said
+    d = memory_policy::describe(decide(Device::kRoomy, true, 10800 * kMiB, false, none), none);
+    CHECK(has(d, "a window import a minute without a use let go"));
     d = memory_policy::describe(decide(Device::kIntegrated, true, 2048 * kMiB, false, none), none);
     CHECK(has(d, "a window import a minute without a use let go") && !has(d, "(BBHOST_IMPORT_RETIRE)") && !has(d, "every window import kept"));
     d = memory_policy::describe(decide(Device::kSmallVram, true, kSmallFree, true, none), none);
@@ -266,10 +272,13 @@ void test_describe() {
     CHECK(has(d, "the upload staging kept, as NVIDIA's driver stalls the frame a staging chunk's free falls in"));
     d = memory_policy::describe(decide(Device::kRoomy, false, 10800 * kMiB, true, none), none);
     CHECK(!has(d, "NVIDIA"));
+    d = memory_policy::describe(decide(Device::kRoomy, true, 10800 * kMiB, true, none), none);
+    CHECK(has(d, "the upload staging kept;") && has(d, "every window import kept, as NVIDIA's driver under Windows takes 23-57 ms"));
     d = memory_policy::describe(decide(Device::kRoomy, false, 10800 * kMiB, false, none), none);
     CHECK(has(d, "room in its video memory (10800 MiB"));
     CHECK(has(d, "GX's buffers bound by handle;"));
-    CHECK(has(d, "imported whole") && has(d, "the upload staging kept"));
+    CHECK(has(d, "a 16 MB window at a time") && has(d, "the upload staging kept"));
+    CHECK(has(memory_policy::describe(decide(Device::kTight, false, kSmallFree, false, none), none), "imported whole"));
     CHECK(!has(memory_policy::describe(decide(Device::kRoomy, false, 0, false, none), none), "MiB free"));  // no device asked
     d = memory_policy::describe(decide(Device::kIntegratedRoomy, true, 8192 * kMiB, false, none), none);
     CHECK(has(d, "8 GiB of video memory or more") && has(d, "from their copies in its video memory"));

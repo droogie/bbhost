@@ -5,9 +5,11 @@
 #include "core/portable.h"
 #include "core/memory.h"
 #include "core/thunk.h"
+#include "decomp/sfx/camera_quad.h"
 #include "engine/addr.h"
 #include "engine/graphics_patch.h"
 #include "engine/gx_resources.h"
+#include "engine/hud_layout.h"
 #include "engine/option_menu.h"
 #include "engine/patch_manifest.h"
 #include "engine/render_scale.h"
@@ -443,6 +445,8 @@ void apply_aspect(std::uint32_t w, std::uint32_t h) {
     const float aspect = static_cast<float>(w) / static_cast<float>(h);
     const float rx = std::max(1.0f, aspect / kAspect169), ry = std::max(1.0f, kAspect169 / aspect);
     const bool wide = rx > 1.0005f, tall = ry > 1.0005f;
+    decomp_sfx_camera_quad_shape(wide ? rx : 1.0f);  // the effects that fill the view from the camera
+    hud_layout_screen(w, h);
     g_aspect_given.store(g_aspect.load());
     g_aspect.store(wide || tall ? aspect : kAspect169);
     const float scale[2] = {0.5f * (wide ? rx : 1.0f), -0.5f * (tall ? ry : 1.0f)};
@@ -1425,6 +1429,9 @@ GUEST_ABI std::int64_t present_frame_end_hook(std::uint64_t, const std::uint64_t
     }
     hle_gnm_cp_drain();  // the command processor has run everything submitted
     host_gpu_flush();    // and the host GPU has finished it
+    // So the memory held past releases is back in its heaps before the change
+    // checks them for room: the walk and the GPU are done with all of it now.
+    gx_resources_give_back_held();
     if (shadows) {
         std::uint64_t d = 0, gm = 0;
         if (device_ready(&d, &gm)) apply_shadow_sizes(d, gm);

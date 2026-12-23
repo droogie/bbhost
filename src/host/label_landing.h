@@ -85,6 +85,17 @@ void add(std::uint64_t serial, const Write* writes, std::size_t n);
 // must stay valid until the submission has landed (a slot's retirement lands
 // it first).
 void add_copy(std::uint64_t serial, std::uint64_t va, const void* src, std::uint32_t bytes);
+// The same, each stored by a function of the caller's: `apply(va, src, arg)`
+// writes [va, va + bytes) from what the submission's GPU work left at `src`
+// (an occlusion query's count into the game's block: occlusion.cpp). It runs
+// on the landing's thread or on one that waits, with the landing's lock held:
+// it stores, and calls nothing here.
+struct Applied {
+    std::uint64_t va = 0;
+    const void* src = nullptr;
+    std::uint32_t bytes = 0, arg = 0;
+};
+void add_applied(std::uint64_t serial, const Applied* writes, std::size_t n, void (*apply)(std::uint64_t va, const void* src, std::uint32_t arg));
 // Lands the writes of every submission before `completed` (submissions are
 // counted from 0: `completed` of them have run); returns landed().
 std::uint64_t land_through(std::uint64_t completed);
@@ -101,8 +112,9 @@ std::uint64_t landed();
 std::uint64_t writes_landed();
 // A diagnostic's look at memory just before the labels of every submission
 // before `completed` land, while nothing has been told they have run (the
-// renderer's race census, BBHOST_VB_RACE): called with the landing's lock
-// held, from whichever thread lands them; it must take no lock but its own.
+// renderer's race census, BBHOST_VB_RACE; the copy-backs made early,
+// host/vertex_recorded.h): called with the landing's lock held, from whichever
+// thread lands them; it must take no lock but its own. Up to four, each once.
 void set_before_land(void (*f)(std::uint64_t completed));
 // Until landed() > seen or the timeout; true when it is.
 bool wait_landed_past(std::uint64_t seen, std::chrono::microseconds timeout);

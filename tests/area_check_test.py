@@ -443,6 +443,17 @@ class TourTest(unittest.TestCase):
         self.assertNotIn("patches", t)
         dlc = tomllib.loads(ac.run_toml("/g", "/e", Path("/d"), 9446, 1920, 1080, old_hunters=True))
         self.assertIs(dlc["patches"]["old-hunters"], True)
+        # --plugin: turned on beside the harness's own switches.
+        self.assertNotIn("lohit", t["plugins"])
+        plug = tomllib.loads(ac.run_toml("/g", "/e", Path("/d"), 9446, 1920, 1080, plugins=["lohit", "debug_menu"]))
+        self.assertEqual(plug["plugins"], {"hello": False, "join_modded_worlds": False, "lohit": True, "debug_menu": True})
+        # --plugin-set: a section of the plugin's own, numbers and true/false bare, the rest quoted.
+        sets = [ac.plugin_setting(t) for t in ("draw_probe.list_frame=120", "draw_probe.hide=3e/05", "draw_probe.on=true")]
+        conf = tomllib.loads(ac.run_toml("/g", "/e", Path("/d"), 9446, 1920, 1080, plugins=["draw_probe"], plugin_settings=sets))
+        self.assertEqual(conf["draw_probe"], {"list_frame": 120, "hide": "3e/05", "on": True})
+        for bad in ("paths.app0=/x", "draw_probe=1", "Draw.x=1", "draw_probe.x=a\"b"):
+            with self.assertRaises(ValueError):
+                ac.plugin_setting(bad)
         # As bbhost reads it: what is between the quotes, as it is.
         self.assertEqual(ac.toml_str("/jeux/Bloodborne é"), '"/jeux/Bloodborne é"')
         for bad in ('/a"b', "C:\\game", "/a\nb"):
@@ -1202,6 +1213,41 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(f["ab"]["changed_pct"], 0.0)
         self.assertEqual(ab["areas"]["central-yharnam"]["perf"]["fps"]["verdict"], "same")
         self.assertTrue((self.d / "ab" / "ab.txt").is_file())
+
+
+class GameEnvTest(unittest.TestCase):
+    """The game's environment for a run (game_env): the harness's defaults -
+    the log and the reports these runs read - reach the game, the caller's
+    other BBHOST_ and GCN2SPV_ variables do not, and the run's own settings,
+    --env's among them, have the last word."""
+
+    OPTS = {"pipeline_cache": True, "fps": 60, "start": 8, "captures": 0, "env": []}
+
+    def test_the_defaults_reach_the_game(self):
+        settings = ac.pass_settings(Path("/tmp/pass"), ["central-yharnam"], dict(self.OPTS), "perf")
+        env = ac.game_env(settings, environ={"PATH": "/usr/bin", "BBHOST_STRAY": "1", "GCN2SPV_DUMP": "1"})
+        self.assertEqual(env["BBHOST_TOOLING"], "1")
+        self.assertEqual(env["BBHOST_TEST_WARP"], "1")
+        self.assertEqual(env["PATH"], "/usr/bin")
+        self.assertEqual(env["SDL_AUDIO_DRIVER"], "dummy")
+        self.assertNotIn("BBHOST_STRAY", env)
+        self.assertNotIn("GCN2SPV_DUMP", env)
+
+    def test_the_caller_may_set_a_default(self):
+        self.assertEqual(ac.game_env({}, environ={"BBHOST_TOOLING": "0"})["BBHOST_TOOLING"], "0")
+
+    def test_env_has_the_last_word(self):
+        opts = dict(self.OPTS, env=["BBHOST_TOOLING=0", "BBHOST_HOST_LISTS_PROVE=1"])
+        settings = ac.pass_settings(Path("/tmp/pass"), ["central-yharnam"], opts, "perf")
+        env = ac.game_env(settings, environ={"BBHOST_TOOLING": "1", "BBHOST_HOST_LISTS_PROVE": "0"})
+        self.assertEqual(env["BBHOST_TOOLING"], "0")
+        self.assertEqual(env["BBHOST_HOST_LISTS_PROVE"], "1")
+
+    def test_the_process_environment_by_default(self):
+        with mock.patch.dict(ac.os.environ, {"BBHOST_STRAY": "1"}, clear=False):
+            env = ac.game_env({})
+        self.assertEqual(env["BBHOST_TOOLING"], ac.os.environ.get("BBHOST_TOOLING", "1"))
+        self.assertNotIn("BBHOST_STRAY", env)
 
 
 if __name__ == "__main__":

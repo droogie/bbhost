@@ -46,6 +46,9 @@ struct HostSettings {
     // Effects shading: Half - the effects' billboards at a 2x2 shading rate
     // (render.cpp, VK_KHR_fragment_shading_rate where the GPU has it).
     bool effects_half = false;
+    // Finish shaders at loading screens: a cold load's loading screen waits
+    // for the shaders it made, up to a cap (engine/loading.cpp).
+    bool finish_shaders = true;
     bool fps_counter = false;
     bool memory_counter = false;  // video memory and shared GPU memory, under the FPS counter (host/window.cpp)
     bool perf_overlay = false;    // the bottleneck meter's verdict under them (host/window.cpp, host/perf_meter.h)
@@ -91,8 +94,8 @@ struct HostSettings {
     float stick_inner[2] = {0.0f, 0.0f};
     float stick_outer[2] = {1.0f, 1.0f};
 
-    // Graphics (the CSGraphicsConfig-shaped part; engine/graphics_patch.cpp,
-    // host/shader_patch.cpp apply them)
+    // Graphics (the CSGraphicsConfig-shaped part; engine/graphics_patch.cpp
+    // applies them)
     bool ssao = true;
     bool motion_blur = true;
     bool anti_alias = true;
@@ -117,6 +120,9 @@ struct HostSettings {
     // The game's text, 0.5 to 1.0: MenuFont_01's scale in the game's font
     // map (engine/graphics_patch.cpp, map_font_hook).
     float text_scale = 1.0f;
+    // HUD layout: Anchored - the in-game HUD's pieces at the edges of a screen
+    // that is not 16:9 (engine/hud_layout.h). Followed live.
+    bool hud_anchored = false;
     bool dynamic_shadows = true;  // the dynamic lights' shadows (graphics_patch.cpp, +0x296e)
     // Shadow resolution (engine/patch_manifest.cpp's shadow-resolution, read once as
     // the game starts): 0 Lowest, 1 Low, 2 Default (the game's sizes), 3 High,

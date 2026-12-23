@@ -95,6 +95,12 @@ int main() {
     CHECK(seen.count("lower-specific-renders") == 0);
     // 50% Text scale is the Text scale setting (2026-11-13): no file of its own.
     CHECK(seen.count("text-scale-50") == 0);
+    // Disable Camera Auto Rotation is Camera auto-rotate's Off (2026-12-21): no
+    // file of its own. Auto-Refill From Storage is one: it refills at every area
+    // reload, where the Auto-Replenish Items setting adds items to the refill
+    // the game makes after a death and in the Hunter's Dream.
+    CHECK(seen.count("disable-camera-auto-rotation") == 0);
+    CHECK(seen.count("auto-refill-from-storage") == 1);
 
     // The guard catches a dropped line: Smaller Hunter's own file without its
     // `enabled = false` reads as on.

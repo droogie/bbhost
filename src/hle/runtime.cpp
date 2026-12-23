@@ -440,6 +440,9 @@ void hle_patch_guest(ElfImage* image) {
     // BBHOST_GX_POOL_SIZES=1 counts the draw tables' requests of 0 and 4 bytes (a measurement).
     decomp_gx_pool_check_settle();
     decomp_gx_pool_sizes_install(image);
+    // A fresh block of the draw tables a 0-byte request took is held, not free
+    // (decomp/gx/pool_check.h); BBHOST_GX_POOL_HELD=0 leaves it reading 0.
+    decomp_gx_pool_held_install(image);
     // After the list: with the frame clock on, the frame rate's values a decomp
     // converts every frame keep the game's only where that decomp is in place
     // (engine/frame_rate.h).

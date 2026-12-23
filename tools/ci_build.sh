@@ -15,6 +15,9 @@
 #   CI_PORTABLE=1                     link libstdc++ and libgcc statically, as
 #                                     tools/linux_portable_build.sh does: the
 #                                     binary tools/package_linux.sh packages
+#   CI_PGO=1                          with pgo/bbhost-linux.proftext, the
+#                                     profile recorded with this compiler
+#                                     (Ubuntu 24.04's Clang 18, docs/building.md)
 #
 # The prefix (CI_WORK/prefix) is what the workflow caches between runs.
 set -eu
@@ -112,6 +115,14 @@ export FFX_CACHE=${FFX_CACHE:-$P/ffx-cache} DXC_CACHE=${DXC_CACHE:-$P/dxc-cache}
 export PKG_CONFIG_PATH=$P/lib/pkgconfig
 static=""
 [ "${CI_PORTABLE:-0}" = 1 ] && static="-static-libstdc++ -static-libgcc"
+# CI_PGO=1 (the release workflow): bbhost built with the repository's profile
+# for this compiler. Without the file it fails: a release that lost its profile
+# would run a few percent slower, and nothing else would say so.
+if [ "${CI_PGO:-0}" = 1 ]; then
+    [ -f "$SRC/pgo/bbhost-linux.proftext" ] || { echo "CI_PGO=1, but pgo/bbhost-linux.proftext is not there"; exit 1; }
+    tools/pgo_use.sh "$W/bbhost.profdata" "$SRC" linux
+    CI_CMAKE_ARGS="${CI_CMAKE_ARGS:-} -DBBHOST_PGO=$W/bbhost.profdata"
+fi
 cmake -S "$SRC" -B "$W/build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PATH="$P" \
     -DVulkan_INCLUDE_DIR="$P/include" -DCMAKE_EXE_LINKER_FLAGS="$static -fuse-ld=lld" \
     -DCMAKE_MODULE_LINKER_FLAGS="${static#-static-libstdc++ } -fuse-ld=lld" ${CI_CMAKE_ARGS:-} > "$W/bbhost-configure.log" \
@@ -119,6 +130,8 @@ cmake -S "$SRC" -B "$W/build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE
 grep -E "^-- bbhost" "$W/bbhost-configure.log" || true
 cmake --build "$W/build" -j"$JOBS" 2>&1 | tee "$W/bbhost-build.log" | grep -E "error|warning: unused|FAILED" | head -40 || true
 [ "${PIPESTATUS[0]}" = 0 ] || { echo "build failed (log: $W/bbhost-build.log)"; exit 1; }
+# How much of the profile the build could not use: functions changed since it was recorded are built without it.
+if [ "${CI_PGO:-0}" = 1 ]; then python3 -I tools/pgo_fit.py "$W/bbhost-build.log" pgo/bbhost-linux.proftext || true; fi
 # BBHOST_HLSL_DXC: tests/gcn_hlsl_test.cpp compiles every lift with that DXC
 # and fails when it does not load.
 (cd "$W/build" && BBHOST_HLSL_DXC="$P/dxc/libdxcompiler.so" ctest --output-on-failure)

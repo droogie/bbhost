@@ -10,9 +10,11 @@
 # it. The bundles go to the live server (https://thehuntersdream.com) by
 # default, and the playtest kits for the dev server (tools/package_playtest.sh)
 # are never among them: tools/check_release_bundle.sh fails the release
-# otherwise. Both builds are ThinLTO builds (-DBBHOST_LTO=ON, docs/building.md), the Windows one
-# also PGO from pgo/bbhost.proftext (CI_PGO=1):
-# a few percent more frame rate where the command processor is the limit.
+# otherwise. Both builds are ThinLTO builds (-DBBHOST_LTO=ON, docs/building.md)
+# and PGO builds (CI_PGO=1) from the repository's profiles, each recorded with
+# the compiler that uses it: pgo/bbhost.proftext (Windows) and
+# pgo/bbhost-linux.proftext (Linux and the Steam Deck kit). A few percent more
+# frame rate where the processor is the limit.
 # The tests (build.yml) build without it.
 #
 # Push a tag v* to publish them as a GitHub release; "Run workflow" on the
@@ -74,7 +76,7 @@ jobs:
           path: build-ci/prefix
           key: deps-${{ runner.os }}-${{ hashFiles('tools/ci_build.sh') }}
       - name: build
-        run: CI_PORTABLE=1 CI_CMAKE_ARGS="-DBBHOST_RELEASE=ON -DBBHOST_LTO=ON" tools/ci_build.sh
+        run: CI_PORTABLE=1 CI_PGO=1 CI_CMAKE_ARGS="-DBBHOST_RELEASE=ON -DBBHOST_LTO=ON" tools/ci_build.sh
       - name: package
         env:
           RELEASE_SIGNING_KEY: ${{ github.event_name != 'pull_request' && secrets.RELEASE_SIGNING_KEY || '' }}
@@ -108,7 +110,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: build/win-deps/prefix
-          key: win-deps-${{ hashFiles('tools/win_deps.sh') }}
+          key: win-deps-${{ hashFiles('tools/win_deps.sh', 'tools/fetch_clang.sh') }}
       - name: build and package
         env:
           RELEASE_SIGNING_KEY: ${{ github.event_name != 'pull_request' && secrets.RELEASE_SIGNING_KEY || '' }}

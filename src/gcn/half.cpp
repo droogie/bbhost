@@ -30,12 +30,15 @@ spv::Id emit_unpack_half16(spv::Module& m, const SpvScalarTypes& t, spv::Id h) {
     return m.emit(spv::OpSelect, t.t_f32, {negative, m.emit(spv::OpFNegate, t.t_f32, {mag}), mag});
 }
 
-bool export_rtz_on() {
-    static const bool on = [] {
+ExportRtz export_rtz_mode() {
+    static const ExportRtz mode = [] {
         const char* e = std::getenv("BBHOST_EXPORT_RTZ");
-        return !(e && e[0] == '0');
+        return e && e[0] == '0'                  ? ExportRtz::kDecode
+               : e && std::strcmp(e, "old") == 0  ? ExportRtz::kOld
+               : e && std::strcmp(e, "mask") == 0 ? ExportRtz::kMask
+                                                  : ExportRtz::kByTarget;
     }();
-    return on;
+    return mode;
 }
 
 namespace {
@@ -82,10 +85,21 @@ bool legacy_mul_min_form() {
     return forced >= 0 ? forced == 1 : !g_legacy_mul_select.load(std::memory_order_relaxed);
 }
 
-spv::Id emit_rtz_half(spv::Module& m, const SpvScalarTypes& t, spv::Id x) {
+spv::Id emit_rtz_half(spv::Module& m, const SpvScalarTypes& t, spv::Id x, spv::Id wide) {
     using spv::Id;
     const auto u = [&](std::uint32_t v) { return m.const_u32(v); };
     const Id bits = m.emit(spv::OpBitcast, t.t_u32, {x});
+    if (const ExportRtz mode = export_rtz_mode(); mode != ExportRtz::kOld) {
+        const auto cut = [&](Id b) { return m.emit(spv::OpBitcast, t.t_f32, {m.emit(spv::OpBitwiseAnd, t.t_u32, {b, u(0xffffe000u)})}); };
+        if (mode == ExportRtz::kMask) return cut(bits);
+        // A wide target: a finite magnitude past half's largest becomes it; an
+        // infinity or a NaN stays as it is.
+        const auto f = [&](float v) { return m.const_f32(v); };
+        const Id held = m.ext_inst(t.t_f32, spv::GlslNMin, {m.ext_inst(t.t_f32, spv::GlslNMax, {x, f(-65504.0f)}), f(65504.0f)});
+        const Id finite = m.emit(spv::OpFOrdLessThan, t.t_bool, {m.ext_inst(t.t_f32, spv::GlslFAbs, {x}), f(std::bit_cast<float>(0x7f800000u))});
+        const Id full = m.emit(spv::OpSelect, t.t_f32, {finite, cut(m.emit(spv::OpBitcast, t.t_u32, {held})), x});
+        return wide ? m.emit(spv::OpSelect, t.t_f32, {wide, full, cut(bits)}) : full;
+    }
     const Id mag = m.emit(spv::OpBitwiseAnd, t.t_u32, {bits, u(0x7fffffffu)});
     const Id special = m.emit(spv::OpUGreaterThanEqual, t.t_bool, {mag, u(0x7f800000u)});  // an infinity or a NaN: as it is
     const Id finite = m.emit(spv::OpBitwiseAnd, t.t_u32, {m.ext_inst(t.t_u32, spv::GlslUMin, {mag, u(0x477fe000u)}), u(0xffffe000u)});

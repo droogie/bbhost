@@ -36,6 +36,28 @@ const std::vector<BundleShader>& shader_bundles_list();
 // The bundle entry's file name for the shader GX names `name` (its base name,
 // "GXFlver_Sword_Gbuf_[A].ppo"), or "" (also before the bundles are read).
 std::string shader_bundle_file_name(const std::string& name);
+// The material pairing the bundles' names give (thread-safe; empty before
+// the bundles are read, or when they could not be): the pixel shaders drawn
+// with a vertex shader - each entry of it, "GXFlver_X_Fwd_Skin@[cl].vpo",
+// pairs with "GXFlver_X_Fwd.ppo" and "GXFlver_X_Fwd_[A].ppo" - and the vertex
+// shaders a pixel shader is drawn with, by program name, sorted.
+const std::vector<std::string>& shader_bundle_pixel_partners(const std::string& vs);
+const std::vector<std::string>& shader_bundle_vertex_partners(const std::string& ps);
+// Every entry (base name) that holds the program `name`, and the program an
+// entry holds ("" when none).
+const std::vector<std::string>& shader_bundle_entries(const std::string& name);
+// The hull sets an LS is drawn in, by the bundles' names: for each of its
+// entries "<base>.vpo" with "<base>.hpo" and "<base>.dpo", the hull and domain
+// shaders and the pixel shaders pixel_partners gives "<base>" (by program name).
+struct BundleHullSet {
+    std::string hs, ds;
+    std::vector<std::string> ps;
+};
+std::vector<BundleHullSet> shader_bundle_hull_sets(const std::string& ls);
+// Known to have no hull set: the index read (without waiting for it) and none of the program's vertex entries has a
+// hull and a domain shader beside it. False when the index is not read yet.
+bool shader_bundle_hull_sets_none(const std::string& ls);
+std::string shader_bundle_program(const std::string& entry);
 // For the report: "N shaders in M bundles (x MiB), read in y ms", or why not.
 std::string shader_bundles_summary();
 

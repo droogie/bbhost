@@ -126,12 +126,18 @@ copy its files over `<data>/saves/SPRJ0005`.
 
 The shader caches in `<data>/bbhost` (`translation-cache.bin` and
 `translation-cache-bindless.bin`, one for each of Bindless descriptors' two
-modes - a start reads only its own mode's - and `vulkan-pipeline-cache.bin`)
+modes - a start reads only its own mode's, its index at the start and each
+entry as it is needed, and adds what is new at each save, up to 1 GiB a
+file - and `vulkan-pipeline-cache.bin`)
 belong to the shader translator that made them,
-which `shader-cache-build.txt` names. An update that leaves the translator
-alone keeps them, so it starts as fast as the build before it; one that
-changed the translator throws both away (`gpu: shader caches made by
-translator ..., this is translator ...: cleared`) and builds them again while
+which `shader-cache-build.txt` names by the stamps of what the translator and
+its HLSL printer make (`src/gcn/stamp.h`). An update that leaves what they
+make alone keeps them, so it starts as fast as the build before it. One
+that changed what the translator makes leaves out its translations and lifts
+and keeps DXC's modules, which are keyed on the lifts' own words; one that
+changed the printer throws away its modules and the pipeline cache with them
+(`gpu: shader caches made by translator ..., this is translator ...:
+cleared`). What is gone is built again while
 the title and the loading screens are up, from the two lists beside them,
 which are kept: `stage-manifest.bin`, the shaders the game's draws needed that
 it never creates itself, and `pipeline-manifest.bin`, every graphics pipeline
@@ -231,8 +237,9 @@ name box starts from `[player] name`, which the first key typed replaces;
 ## Logs
 
 bbhost logs to standard error. The packages' `run-bbhost.bat` (Windows) and
-`run-bbhost.sh` (Linux) write each session's log to `logs/`. A bug report is
-most useful with that log attached.
+`run-bbhost.sh --log` (Linux) write the session's log to `logs/`. A bug report
+is most useful with that log attached. `run-bbhost.sh` without `--log` leaves a
+file there only when there was something to report, a crash for one.
 
 The game's own prints go to the console too. A line it prints over and over
 (YEBIS's depth-of-field error in parts of Cainhurst comes every frame) is
@@ -256,8 +263,8 @@ started with (`run-bbhost.bat`'s), the terminal it was started from, or else a
 console window of its own, all only while the log is on. A crash's report, and
 a lost device's, are still written to wherever the log would go. `BBHOST_LOG=1`
 keeps the log with tooling off (a test measuring with tooling off that still
-reads the log). Turn it on, or start with `run-bbhost.bat`, when reporting a
-problem.
+reads the log), and so does `--log`. Turn it on, or start with `run-bbhost.bat`
+or `run-bbhost.sh --log`, when reporting a problem.
 
 ## Troubleshooting
 
@@ -344,22 +351,18 @@ once there is room. Every
 five seconds the log says `video memory: headroom ...`; look there, and for
 `video memory is full`, before anything else. Other programs holding video
 memory (browsers, OBS, a second game) shrink the budget. On a GPU with under
-7.5 GB free bbhost also holds less memory ahead, and imports the game's
-memory a 16 MB window at a time and (but on NVIDIA's driver) gives its
-upload staging back in play, as on an integrated GPU: a whole import pins
-4-5 GB of system memory beside the card, which Windows counts as shared GPU
-memory. Its copies of the
-game's buffers have a budget (below). `BBHOST_VRAM_RESERVE_MB=0` goes back
+7.5 GB free bbhost also holds less memory ahead and (but on NVIDIA's driver)
+gives its upload staging back in play, as on an integrated GPU. Its copies of
+the game's buffers have a budget (below). `BBHOST_VRAM_RESERVE_MB=0` goes back
 to placing everything until an allocation fails, `BBHOST_SMALL_VRAM=0`
-turns the small mode off, `BBHOST_IMPORT_WINDOWS=0` imports whole and
-`BBHOST_STAGING_RETURN=0` keeps the staging.
+turns the small mode off and `BBHOST_STAGING_RETURN=0` keeps the staging.
 
 **How bbhost holds memory on your GPU.** The log's `gpu: memory:` line, near
 the start, says which of these the GPU is and what decided each part:
 
 | The GPU | The game's vertex and index buffers | The game's memory | Upload staging | A window unused for a minute |
 |---|---|---|---|---|
-| A graphics card with 7.5 GB or more of video memory free | copies in video memory | imported whole | kept | (no windows) |
+| A graphics card with 7.5 GB or more of video memory free | copies in video memory | imported a 16 MB window at a time | kept | let go (kept on NVIDIA's driver under Windows) |
 | One with less free | copies in video memory, within a budget | imported a 16 MB window at a time | given back in play (kept on NVIDIA's driver, whose free of each chunk stalls a frame) | let go (kept on NVIDIA's driver under Windows) |
 | One with under 12 GB in all its memory heaps | read where they are | imported whole | kept | (no windows) |
 | An integrated GPU with 8 GB of video memory or more | copies in video memory | a window at a time under Windows, whole under Linux | given back under Windows | let go |
@@ -419,9 +422,9 @@ meshes in the game's own vertex and index buffers are read where they are,
 with no copy (`BBHOST_SHADOW_IN_PLACE=0` copies them as before; `=1` reads
 them in place on any GPU), and vertex data left in host memory is not copied
 for each draw either (`BBHOST_VERTEX_STAGE=1` copies it as on a discrete GPU).
-With window imports (the default on an integrated GPU under Windows and on
-a graphics card with under 7.5 GB of video memory free at the start;
-`BBHOST_IMPORT_WINDOWS` or `import_windows` under `[gpu]` decide it; see
+With window imports (the default on a graphics card, and on an integrated GPU
+under Windows; `BBHOST_IMPORT_WINDOWS` or `import_windows` under `[gpu]` decide
+it; see
 [rendering.md](rendering.md)) an integrated GPU's meshes are read in place
 too, from their windows, which a thread of their own imports as the game
 makes its buffers
@@ -527,9 +530,8 @@ To compare the two, read the dedicated column on a card of its own, or turn
 on the Memory counter (F9), which shows bbhost's own count under the FPS
 counter: the video memory in use, how much of it is cache that bbhost gives
 back when memory runs short, and the shared memory. With window imports
-(`import_windows = true` under `[gpu]`, the default on an integrated GPU
-under Windows and on a graphics card with under 7.5 GB of video memory free
-at the start) only the memory the GPU uses is imported: on that laptop the
+(`import_windows = true` under `[gpu]`, the default on a graphics card and on
+an integrated GPU under Windows) only the memory the GPU uses is imported: on that laptop the
 shared column fell by about 2.7 GB on the RTX and 2.1 GB on the 680M, at the
 cost of waits when a place is first drawn (the log's `imports waited for`).
 With them and the rest of an integrated GPU's defaults under Windows (the
@@ -561,16 +563,22 @@ vkWaitForFences, the acquired image`), so the log shows whether switching away
 from the game and back ended the stop or came after it.
 
 <a id="amd-on-windows-slower-in-a-window"></a>
-**AMD on Windows, slower in a window.** Play in Borderless with Stay
-borderless off, or in Fullscreen (Window mode in F9 or the setup window;
-Fullscreen in PC Settings). In a window the desktop composites the picture,
-and AMD's driver then never completes the game's occlusion queries - the same
-as when the window is not focused - so the game, getting no answers, stops
-culling hidden geometry. Stay borderless keeps the game a window for
-the driver, and may be as slow. On a Radeon 8060S at 1920x1080 that is 112
-fps uncapped in a window against 161 in fullscreen, and at 60 fps the GPU 55%
-busy against 37%. The log's `occlusion:` line, every 300 flips, then says
-`0 dumps` or `left not ready (N queries unavailable)`.
+**AMD on Windows, in a window.** While the desktop is composited - the game in
+a window, its window not in front, Stay borderless on - AMD's driver completes
+none of the game's occlusion queries, and the game, getting no answers, would
+stop culling hidden geometry. bbhost counts the game's culling tests another
+way on that driver (a pipeline-statistics query around each test box, drawn
+with a counting stage; the log's `occlusion: real sample counts` line says
+`counted by its fragments`), so the game goes on culling there. Measured
+headless with a browser in front on a Radeon 8060S - the driver in that state,
+with no window of the game's: 90% of the objects it tested were hidden and
+left undrawn, where occlusion queries alone answered none
+(`BBHOST_OCCLUSION_FRAGMENTS=0` is that way; the log's
+`occlusion:` line, every 300 flips, then says `read visible for a query not
+available`). A window can still be the slower way to play: the desktop
+composites its picture and shares the GPU with it. Borderless with Stay
+borderless off, or Fullscreen, gives the game the display to itself (Window
+mode in F9 or the setup window; Fullscreen in PC Settings).
 
 **Steam Deck.** Start bbhost from Steam (as a non-Steam game), in Game Mode or
 Desktop Mode; otherwise Steam's desktop controls send keys alongside the pad
@@ -584,7 +592,20 @@ old one's, that file included.
 
 The picture keeps its aspect ratio. The settings offer 16:9 sizes from
 640x360 to 3840x2160, 16:10 and 4:3 ones and ultrawide resolutions (21:9,
-32:9), and the resolution can be changed while playing.
+32:9), and the resolution can be changed while playing. On a screen that is
+not 16:9 the menus keep their 16:9 place in the middle, and their backgrounds
+reach the screen's edges. The game's movies keep their shape, black beside
+them.
+
+HUD layout (PC Settings in F9 and the setup window, HUD Layout in the game's
+System > PC Settings) says where the HUD sits on such a screen. Centered, the
+default, keeps it in the 16:9 middle. Anchored takes it to the screen's edges:
+on a wider screen health, stamina, items, bullets and vials go to the left side
+and echoes, insight and the area's name to the right; on a 16:10, 4:3 or taller
+one what is at the top goes to the top, and boss bars, prompts, picked-up items
+and dialogue to the bottom. Names and bars over enemies and players stay where
+they are in the world. It changes at once, and at 16:9 both are the same.
+
 bbhost paces the game to the refresh rate of the display its window is on;
 `[video] vblank_hz` overrides a display that reports the wrong rate.
 
@@ -605,10 +626,10 @@ generation's swapchain too, and applies at once: try it if the picture freezes
 for a few seconds while the game keeps running. Linux and the Steam Deck have
 no such setting: there is no exclusive fullscreen to disallow.
 
-AMD cards on Windows run slower in a window, where the game has to draw hidden
-objects too: use Borderless or Fullscreen, and leave Stay borderless off
-unless you need it - it may do the same
-([AMD on Windows, slower in a window](#amd-on-windows-slower-in-a-window)).
+A window, or Borderless with Stay borderless on, shares the GPU with the
+desktop's compositor: Borderless with Stay borderless off, or Fullscreen, is
+the faster way to play
+([AMD on Windows, in a window](#amd-on-windows-slower-in-a-window)).
 
 `[video] window_mode` in bbhost.toml is the default: `"Windowed"`,
 `"Borderless"` or `"Fullscreen"`. The log's `present: mode` line says which
@@ -900,10 +921,37 @@ squeezed into single refreshes. At 60 + 60 on a 180 Hz VRR display
 off their 8.3 ms 12-19% before, 3.3-3.5% after (120 without frame generation:
 2.7%), the 99th percentile 17.7-17.8 ms before, 9.9-10.1 after, the GPU busy
 79% before, 65% after. `BBHOST_FG_COMPUTE_QUEUE=0` puts it back on the
-graphics family. Sharpness sharpens
-what TAA, FSR or DLSS gives. While one of them runs, the game's own
-Anti-aliasing pass is off: it came after their picture and only softened it
-again.
+graphics family.
+
+AMD takes the HUD out of the two frames it works from with a picture bbhost
+hands it, the frame without its HUD. That picture is taken at the HUD's first
+draw, in the frame's order, however many threads record the frame; every 600
+frames the log says how many were (`framegen: the last 600 frames' HUD-less
+pictures`), and a frame without one can show as a dark flash.
+`BBHOST_FG_HUD_ORDER=0` judges each draw as it is recorded, as before. Three
+images at the window's size take turns holding it, so that a picture AMD still
+reads is not written over: `BBHOST_FG_HUDLESS_IMAGES=1` to `4` sets how many
+(each takes 33 MB of video memory at 3840x2160, 66 MB in HDR). The 3D's depth
+and motion, which AMD works from, are each frame's own too: they are kept for
+three frames and handed to AMD as the frame is presented (33 MB more video
+memory at a Resolution of 1920x1080, 133 MB at 3840x2160). They used to be
+handed over as the frame was drawn. With the next frame already begun, a
+generated frame could then be made with that one's depth and motion, and AMD's
+runtime could free what the graphics card was still using, which can end in a
+lost graphics card just as generation comes on. And the first generated frame
+after generation comes back on - after a load, a menu, a switch back to the
+window - starts from nothing rather than from the picture before
+(`BBHOST_FG_RESET=0`: as before).
+
+Sharpness sharpens what TAA, FSR or DLSS gives, and leaves the particles -
+snow, ash, sparks - as they are: a small bright dot came out about twice as
+bright at 50%, on other pixels every frame, so the effects flickered
+(`BBHOST_SHARPEN_PARTICLES=1` sharpens them too). After a loading screen, or a
+menu with no 3D behind it, TAA, FSR and DLSS start again at the new place's
+first frame (`BBHOST_UPSCALE_GAP_RESET=0`: from the last frame before it).
+
+While one of them runs, the game's own Anti-aliasing pass is off: it came after
+their picture and only softened it again.
 
 Character motion (PC Settings, or System > PC Upscaling in the game) is how the
 upscalers and frame generation follow the hunter, enemies and other moving

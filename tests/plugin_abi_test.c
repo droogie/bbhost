@@ -1,10 +1,11 @@
-/* The plugin API's version 30 structures as a C compiler lays them out - the
+/* The plugin API's version 31 structures as a C compiler lays them out - the
  * layout plugins are built against, which a host may append to and never
  * move: their sizes, the places of the fields read most, and the API table's
  * version 27 calls right after version 26's camera_zoom - the frame's three,
  * then the shaders' five, followed by version 28's camera target hook and
  * version 29's world pause, controller, world state and menus, ending with
- * its cutscene(), and version 30's screen_shapes().
+ * its cutscene(), version 30's screen_shapes(), and version 31's draws:
+ * on_draw(), draw_texture_name(), draw_state() and draw_state_make().
  * Built as C99, so the header stays C. */
 #include "bbhost_plugin.h"
 
@@ -61,7 +62,24 @@ _Static_assert(offsetof(BbHostApi, panel_value) == offsetof(BbHostApi, panel_row
 _Static_assert(offsetof(BbHostApi, panel_open) == offsetof(BbHostApi, panel_value) + sizeof(void*), "panel_open after panel_value");
 _Static_assert(offsetof(BbHostApi, cutscene) == offsetof(BbHostApi, panel_open) + sizeof(void*), "cutscene after panel_open");
 _Static_assert(offsetof(BbHostApi, screen_shapes) == offsetof(BbHostApi, cutscene) + sizeof(void*), "screen_shapes after cutscene");
-_Static_assert(sizeof(BbHostApi) == offsetof(BbHostApi, screen_shapes) + sizeof(void*), "screen_shapes ends the API table");
+_Static_assert(offsetof(BbHostApi, on_draw) == offsetof(BbHostApi, screen_shapes) + sizeof(void*), "on_draw after screen_shapes");
+_Static_assert(offsetof(BbHostApi, draw_texture_name) == offsetof(BbHostApi, on_draw) + sizeof(void*), "draw_texture_name after on_draw");
+_Static_assert(offsetof(BbHostApi, draw_state) == offsetof(BbHostApi, draw_texture_name) + sizeof(void*), "draw_state after draw_texture_name");
+_Static_assert(offsetof(BbHostApi, draw_state_make) == offsetof(BbHostApi, draw_state) + sizeof(void*), "draw_state_make after draw_state");
+_Static_assert(sizeof(BbHostApi) == offsetof(BbHostApi, draw_state_make) + sizeof(void*), "draw_state_make ends the API table");
+_Static_assert(sizeof(BbDrawView) == 16 && offsetof(BbDrawView, id) == 8 && offsetof(BbDrawView, slot) == 13, "BbDrawView");
+_Static_assert(sizeof(BbDrawTarget) == 16 && offsetof(BbDrawTarget, width) == 12, "BbDrawTarget");
+_Static_assert(sizeof(BbDraw) == 752 && offsetof(BbDraw, category) == 20 && offsetof(BbDraw, frame) == 32 && offsetof(BbDraw, blend) == 36 &&
+                   offsetof(BbDraw, shader) == 48 && offsetof(BbDraw, n_views) == 88 && offsetof(BbDraw, view) == 96 &&
+                   offsetof(BbDraw, target) == 608 && offsetof(BbDraw, depth) == 736,
+               "BbDraw");
+_Static_assert(sizeof(BbDrawEdit) == 96 && offsetof(BbDrawEdit, style) == 8 && offsetof(BbDrawEdit, raster) == 20 &&
+                   offsetof(BbDrawEdit, variant) == 24 && offsetof(BbDrawEdit, n_swaps) == 28 && offsetof(BbDrawEdit, swap) == 32,
+               "BbDrawEdit");
+_Static_assert(sizeof(BbDrawSwap) == 16 && offsetof(BbDrawSwap, id) == 4 && offsetof(BbDrawSwap, view) == 8 && BB_DRAW_SWAPS == 4, "BbDrawSwap");
+_Static_assert(sizeof(BbBlendState) == 66 && sizeof(BbDepthStencilState) == 16 && sizeof(BbRasterState) == 20, "the state descriptions");
+_Static_assert(offsetof(BbRasterState, depth_bias) == 8 && offsetof(BbDepthStencilState, front) == 8, "the state descriptions' fields");
+_Static_assert(BB_DRAW_FROM_GX == 0 && BB_DRAW_FROM_WRAPPER == 3 && BB_STAGE_PS == 4 && BB_DRAW_VIEWS == 32, "the draws' values");
 _Static_assert(sizeof(BbScreenTri) == 28 && offsetof(BbScreenTri, rgba) == 24, "BbScreenTri");
 _Static_assert(BB_OPT_PANEL == 0x400u && BB_PANEL_DEFAULTS == 1u && BB_PANEL_CORNER == 2u, "the panel's flags");
 _Static_assert(BB_OPT_MENU == 0x800u && BB_OPT_SUBPAGE == 0x1000u && BB_OPT_OPEN == 0x2000u && BB_OPT_CONFIRM == 0x4000u &&

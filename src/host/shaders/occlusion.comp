@@ -19,8 +19,11 @@
 //     is unfocused or there is none (KyoPS4x #220), and a block left
 //     unwritten stays not ready for good - Bloodborne then never tests an
 //     object again, so one such query ended its culling for the session;
-//   - a dump writes T split over the eight DBs, valid bit set, into guest
-//     memory by device address - always;
+//   - a held dump writes T into its word of the renderer's own buffer, from
+//     which the host lands it in the game's block once the submission has run
+//     (occlusion.cpp, land_dump);
+//   - a dump (BBHOST_OCCLUSION_LANDED=0) writes T split over the eight DBs,
+//     valid bit set, into guest memory by device address - always;
 //   - a predicate reads a block back and writes whether a predicated draw
 //     goes ahead, for VK_EXT_conditional_rendering.
 // One invocation does it all: a submission has a few hundred items, and they
@@ -50,12 +53,13 @@ layout(push_constant) uniform Params {
     uint64_t results;  // {samples, available} per query, the slot's query 0 first
     uint64_t state;
     uint64_t preds;    // two words a predicate: [0] draw (1) or not (0), [1] visible | unknown << 1
+    uint64_t held;     // a word a held dump: T
     uint count;
     uint flags;  // bit 0: the queries are not precise
 } p;
 
 // Item kinds (occlusion.cpp, OccItem).
-const uint kQuery = 0u, kPoison = 1u, kDump = 2u, kPredicate = 3u;
+const uint kQuery = 0u, kPoison = 1u, kDump = 2u, kPredicate = 3u, kDumpHeld = 4u;
 // Counters (occlusion.cpp, the report).
 const uint kWritten = 0u, kNotReady = 1u, kUnavailable = 2u, kPairsVisible = 3u, kPairsOccluded = 4u;
 const uint kPredDraw = 5u, kPredSkip = 6u, kPredUnknown = 7u;
@@ -95,6 +99,13 @@ void main() {
             }
         } else if (kind == kPoison) {
             acc += kUnmeasured;
+        } else if (kind == kDumpHeld) {  // y: its word of the held buffer
+            total += acc;
+            acc = 0ul;
+            if (bad) s.counters[kNotReady] += 1u;  // it reads visible
+            Words(p.held).v[it.y] = total;
+            s.counters[kWritten] += 1u;
+            bad = false;
         } else if (kind == kDump) {
             total += acc;
             acc = 0ul;
@@ -105,6 +116,7 @@ void main() {
             const uint64_t share = total / uint64_t(pipes), extra = total % uint64_t(pipes);
             for (uint k = 0u; k < pipes; ++k) w.v[2u * k] = (share + (uint64_t(k) < extra ? 1ul : 0ul)) | kValid;
             s.counters[kWritten] += 1u;
+            if (it.w != 0u) Words(p.held).v[it.w - 1u] = total;  // BBHOST_OCCLUSION_LANDED=compare
             // The second dump of a Gnm block (at +8): how the pair reads.
             uint64_t sum;
             if (((it.x >> 16) & 1u) != 0u && block_samples(at - 8ul, pipes, sum)) {

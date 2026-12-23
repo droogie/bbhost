@@ -12,15 +12,30 @@
 // device's three spare queues (host/gpu.h fg_queues) or the setting, the
 // presenter keeps a swapchain of its own and nothing here runs.
 //
-// Each flip it generates for needs three things, all of that flip: AMD's
-// prepare (the 3D's depth, the motion the upscaler made and the camera),
-// recorded in the game's command buffer after the upscale; the HUD-less
-// picture, the display buffer copied before the HUD's first draw; and that
-// picture brought to the swapchain's size as the presenter brings the frame.
-// A flip missing one - no upscaler, no HUD-less copy, a flip skipped - is
-// presented as it is, generation switched off for it in AMD's swapchain; it is
-// switched on again only after 30 flips in a row with all three
+// Each flip it generates for needs three things, all of that flip: the 3D's
+// depth, the motion the upscaler made and the camera, for AMD's prepare; the
+// HUD-less picture, the display buffer copied before the HUD's first draw; and
+// that picture brought to the swapchain's size as the presenter brings the
+// frame. A flip missing one - no upscaler, no HUD-less copy, a flip skipped -
+// is presented as it is, generation switched off for it in AMD's swapchain; it
+// is switched on again only after 30 flips in a row with all three
 // (BBHOST_FG_DEBOUNCE; host/framegen.cpp framegen_present).
+//
+// AMD's prepare and its generation are the presenter's, both, one after the
+// other for each frame it presents. AMD's context is made to be used so. It
+// keeps the image views of its last calls in a ring of four and destroys those
+// of the call three before at the end of each, whatever the GPU has done of
+// it, and a generation takes the depth and the motion of the last prepare,
+// whichever frame that was of. Until 2026-12-21 the renderer recorded the
+// prepare in the game's command buffer, after the upscale, and could be a
+// frame or two ahead of the presenter: the generated frame was then made with
+// the next frame's depth and motion, and that next prepare's views went while
+// the GPU was still to run it. (An RTX 3070 Ti Laptop GPU was lost twice just
+// after a switch on, which holds the presenter some 10 to 50 ms and so puts
+// the renderer ahead.) Now the renderer keeps each frame's inputs for the
+// presenter instead (host/framegen_inputs.h).
+
+#include "host/framegen_inputs.h"
 
 #include <vulkan/vulkan.h>
 
@@ -68,21 +83,27 @@ const char* framegen_in_call(double& seconds);
 // The contexts and AMD's swapchain gone; the presenter makes a swapchain anew.
 void framegen_destroy_swapchain(VkDevice device);
 
-// The game's side, under the renderer's lock: AMD's prepare for `flip`,
-// recorded into `cb` after the upscale. Depth and motion at the render size;
+// The game's side, under the renderer's lock: what AMD's prepare of a frame
+// reads, once the commands that write it are recorded. Depth and motion at the
+// render size, the frame's own until the presenter has recorded that prepare;
 // motion in render pixels, the way the upscaler takes it.
 struct FramegenInputs {
-    VkImage depth = VK_NULL_HANDLE;
-    VkFormat depth_format = VK_FORMAT_UNDEFINED;
-    VkImageLayout depth_layout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImage depth = VK_NULL_HANDLE;   // R32_SFLOAT, GENERAL: 0 near, 1 far
     VkImage motion = VK_NULL_HANDLE;  // R16G16_SFLOAT, GENERAL
     std::uint32_t render_w = 0, render_h = 0;
     float jitter_x = 0.0f, jitter_y = 0.0f, motion_scale = 1.0f;
     float frame_ms = 16.7f, near_m = 0.1f, far_m = 10000.0f, fov_y = 1.0f;
 };
-// Frames are numbered by the game's side, one a frame prepared: `id`. False:
-// not prepared (no generation for this frame).
-bool framegen_prepare(VkCommandBuffer cb, std::uint64_t id, const FramegenInputs& in);
+// Frames are numbered by the game's side, one a frame noted: `id`. False: not
+// taken (no generation for this frame).
+bool framegen_note_inputs(std::uint64_t id, const FramegenInputs& in);
+// The images `motion` was noted with are about to be written for another frame
+// (VK_NULL_HANDLE: every frame's, the images gone): the frame that had them is
+// not one to generate after any more. Before the first command that writes
+// them, under the renderer's lock - which the presenter holds as it records a
+// prepare, and hands its commands to the game's queue under it, so what it
+// reads is written again only by commands behind its own.
+void framegen_inputs_rewritten(VkImage motion);
 // The HUD-less picture of frame `id` (GENERAL, the display buffer's size and
 // format), copied from the display buffer at `display_va`, which the
 // presenter finds again by that buffer when it presents it.
@@ -91,9 +112,10 @@ bool framegen_prepare(VkCommandBuffer cb, std::uint64_t id, const FramegenInputs
 // buffer can be smaller than the display buffers).
 void framegen_note_hudless(std::uint64_t display_va, std::uint64_t id, VkImage image, VkFormat format, std::uint32_t w,
                            std::uint32_t h, std::uint32_t display_w, std::uint32_t display_h);
-// The presenter's side, in its command buffer after the frame's blit: the
-// HUD-less picture of the frame in `display_va` brought to the swapchain's
-// size over the same rectangles, for AMD to take the UI out of the frame with.
+// The presenter's side, in its command buffer after the frame's blit, under
+// the renderer's lock: the HUD-less picture of the frame in `display_va`
+// brought to the swapchain's size over the same rectangles, for AMD to take
+// the UI out of the frame with, and AMD's prepare of that frame after it.
 // `fsr`: the frame was upscaled by FSR 1 (a picture smaller than its
 // rectangle: Upscaling Off or TAA at a Resolution below the window's), and the
 // HUD-less picture is too - stretched by a blit, it differs from the frame
@@ -109,8 +131,9 @@ void framegen_frame(VkCommandBuffer cmd, std::uint64_t display_va, VkOffset2D ds
 // these two: `begin` finds the copy of the frame in `display_va` and gives its
 // region for the frame's rectangle (the display buffer's `src_*`) and AMD's
 // image to draw into, in COLOR_ATTACHMENT_OPTIMAL; `end`, after that
-// rendering, hands the image to AMD. False from `begin`: no picture for this
-// frame (nothing to draw, no `end`), presented as it is.
+// rendering, hands the image to AMD and records its prepare. False from
+// `begin`: no picture for this frame (nothing to draw, no `end`), presented as
+// it is.
 struct FramegenHudless {
     VkImage copy = VK_NULL_HANDLE;  // the HUD-less copy, in GENERAL
     VkFormat copy_format = VK_FORMAT_UNDEFINED;

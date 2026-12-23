@@ -75,7 +75,7 @@ private:
 
     void held(void* site) {
         holder_.store(site, std::memory_order_relaxed);
-        acquires_.fetch_add(1, std::memory_order_relaxed);
+        acquires_.store(acquires_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);  // (its holder alone writes it)
     }
 
     std::atomic<void*> holder_{nullptr};

@@ -2,6 +2,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <utility>
@@ -16,15 +17,24 @@
 #include <unistd.h>
 #endif
 
+// BBHOST_GUEST_FALLBACK=1 (a check): the address the image asks for treated as taken, as it is on every Windows PC, so that
+// a game address used without the image's slide fails on Linux too.
+static bool preferred_treated_as_taken() {
+    const char* e = std::getenv("BBHOST_GUEST_FALLBACK");
+    return e && e[0] == '1';
+}
+
 bool guest_alloc(GuestMemory* mem, std::uint64_t slide, std::size_t size) {
     mem->slide = slide;
     mem->size = size;
+    const bool taken = preferred_treated_as_taken();
 #if defined(_WIN32)
-    // The preferred slide when it is free (it is not under wine, whose
-    // process heap sits there before main runs), else anywhere below 4 GiB:
-    // every address-based patch converts through the real slide.
+    // The preferred slide when it is free - it never has been: something of
+    // the process's lies there before main runs, on Windows as under wine -
+    // else the window below, else anywhere below 4 GiB: every address-based
+    // patch, hook and read converts through the real slide.
     const std::size_t round = (size + 0xffff) & ~std::size_t(0xffff);
-    mem->base = VirtualAlloc(reinterpret_cast<void*>(slide), round, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    mem->base = taken ? nullptr : VirtualAlloc(reinterpret_cast<void*>(slide), round, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!mem->base) {
         // The fixed fallback window kernel.cpp reserved (0x300000000), else anywhere below 4 GiB.
         mem->base = win_vm_commit(reinterpret_cast<void*>(0x300000000ull), round, PAGE_READWRITE, 0xffffffffull);
@@ -41,7 +51,7 @@ bool guest_alloc(GuestMemory* mem, std::uint64_t slide, std::size_t size) {
         return false;
     }
 #else
-    mem->base = mmap(reinterpret_cast<void*>(slide), size,
+    mem->base = mmap(taken ? nullptr : reinterpret_cast<void*>(slide), size,
                      PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem->base == MAP_FAILED) {
         host_log("mmap(%zu) failed", size);

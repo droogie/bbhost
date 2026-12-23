@@ -86,6 +86,8 @@ bool piece_live(std::uint32_t piece);
 void bound(std::uint32_t piece, std::uint64_t serial);
 // ...the token whose copies are in `piece` walked.
 void release(std::uint32_t piece);
+// ...how many pieces its segment's writer begins before it comes to `piece` again (0: the next one).
+std::uint32_t pieces_before_reuse(std::uint32_t piece);
 
 // BBHOST_GXVK_COPYBACK_CHECK=1 with the captures on.
 bool check_on();

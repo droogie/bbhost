@@ -76,6 +76,8 @@ struct EndSubmit {
     std::uint32_t pad;
     VkFence fence;
     std::uint64_t serial;  // Gpu::flushes of this submission
+    VkCommandBuffer xfer;   // the staged rings' copies for the transfer queue (ended on the command processor), or null
+    std::uint64_t ring_wait;  // the ring timeline's value its work waits for, 0 none
 };
 struct ForeignSubmit {
     VkCommandBuffer cmd;

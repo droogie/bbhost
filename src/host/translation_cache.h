@@ -29,10 +29,11 @@
 
 namespace gpu {
 
-// What a translation is for. kPaths: read for its bindings only (paths_for and
-// the resource paths a compile at creation offers it), so its entry keeps no
-// SPIR-V and the result has none, taken from the cache or not. The lifts'
-// entries are kept under uses of their own (lift_cached).
+// What a translation is for. kPaths: read for its metadata only - its bindings
+// (paths_for, the resource paths a compile at creation offers it), and a
+// lift's reference where the stage is lifted (render.cpp translation_for) -
+// so its entry keeps no SPIR-V and the result has none, taken from the cache
+// or not. The lifts' entries are kept under uses of their own (lift_cached).
 enum class TranslationUse : std::uint8_t { kStage = 0, kPaths = 1, kLiftPixel = 2, kLiftVertex = 3, kLiftLs = 4, kLiftDomain = 5, kLiftHull = 6,
                                            kLiftCompute = 7, kHlsl = 8, kLiftEs = 9, kLiftGs = 10 };
 
@@ -168,8 +169,10 @@ void translation_cache_report();
 // Since the last call: "translations N cached (x ms), M translated (y ms)", or
 // empty when there were none (the 300-flip report).
 std::string translation_cache_window();
-// The translator's fingerprint (cmake/translator_fingerprint.cmake), which the
-// shader caches are stamped with: another one starts them all again.
+// The translator's and the HLSL printer's stamps (gcn/stamp.h), which the
+// shader caches are stamped with: another one starts them all again. They name
+// what the two make, not their sources: a comment, a refactor or the cache's
+// own file keeps every cache.
 const char* translator_fingerprint();
 // The calling thread's translations and lifts join the cache only while it
 // holds less than its byte limit, so they never push out what the game used:
@@ -177,6 +180,9 @@ const char* translator_fingerprint();
 // the shader sweep). Their count left out, for its report.
 void translation_cache_bounded(bool on);
 std::uint64_t translation_cache_bounded_left_out();
+// Translations and lifts the cache did not have so far (made and stored): the
+// loading screen's wait asks whether a load's shader work was cold.
+std::uint64_t translation_cache_miss_count();
 // This start had no translations to take: the cache was empty, unreadable or
 // another translator's, so every shader is translated again. False with the
 // cache off, and before it is loaded.

@@ -150,6 +150,7 @@
 
 #include "core/thunk.h"
 #include "decomp/decomp.h"
+#include "decomp/gx/draw_tags.h"
 #include "decomp/guest.h"
 #include "log.h"
 
@@ -177,6 +178,14 @@ extern int g_rq_mutant;
 #else
 #define MUTANT(n) false
 #endif
+
+// The draws' tags (decomp/gx/draw_tags.h): the table the GX trace reads.
+namespace gx_tags {
+Slot g_slots[kSlots];
+std::atomic<bool> g_on{false};
+std::atomic<std::uint32_t> g_contexts{0};
+std::atomic<std::uint64_t> g_full{0};
+}  // namespace gx_tags
 
 namespace {
 
@@ -211,8 +220,10 @@ constexpr u64 kItemSize = 0x18, kChunkSize = 0x18;
 constexpr u32 kChunkMax = 0x3f;  // the table's chunks: 63
 constexpr u64 kTableEntry = 0x24;
 constexpr u32 kTableEntries = 31;
-// The context: the item's key as its commands see it, and its command context.
-constexpr u64 kCtxKeyTop = 0x110, kCtxCategory = 0x114, kCtxSub = 0x118, kCtxLow = 0x11c, kCtxCommand = 0x430;
+// The context: the item's key as its commands see it, its command context,
+// and the GX context the queue's prepare and the items' draws record into
+// (sub_26d1600 takes +0x438 for its state calls).
+constexpr u64 kCtxKeyTop = 0x110, kCtxCategory = 0x114, kCtxSub = 0x118, kCtxLow = 0x11c, kCtxCommand = 0x430, kCtxGx = 0x438;
 
 // push rbp; push r15; push r14 (5 bytes, whole instructions).
 constexpr std::uint8_t kPartitionEntry[] = {0x55, 0x41, 0x57, 0x41, 0x56};
@@ -736,13 +747,37 @@ DECOMP_LEAF u32 render_queue_partition(u64 q, u32 first, u32 last, u32 max_chunk
 
 // ---- The chunk job (sub_2d4a400) and its items (sub_12c7470's loop) ----
 
+// The slot of GX context `gx` in the tags' table (decomp/gx/draw_tags.h):
+// found, or claimed from the first free one after its home; null when the
+// probe met none (the chunk's draws then go untagged, counted).
+DECOMP_LEAF gx_tags::Slot* tag_slot(u64 gx) {
+    if (!gx) return nullptr;
+    unsigned i = gx_tags::home(gx);
+    for (unsigned n = 0; n < gx_tags::kProbe; ++n, i = (i + 1) & (gx_tags::kSlots - 1)) {
+        gx_tags::Slot& s = gx_tags::g_slots[i];
+        u64 held = s.ctx.load(std::memory_order_acquire);
+        if (held == gx) return &s;
+        if (!held) {
+            if (s.ctx.compare_exchange_strong(held, gx, std::memory_order_acq_rel)) {
+                gx_tags::g_contexts.fetch_add(1, std::memory_order_relaxed);
+                return &s;
+            }
+            if (held == gx) return &s;  // (a context records on one thread at a time: not reached)
+        }
+    }
+    gx_tags::g_full.fetch_add(1, std::memory_order_relaxed);
+    return nullptr;
+}
+
 // sub_12c7470: the queue's items [first, last) - with flags & 1 those marked
 // to be drawn first (+0x11), and with flags & 2 the rest too; with flags 2
 // only the rest. Each: the queue's prepare (slot 6, which sets up the item's
 // pass when its key's upper half changes), the key's fields into the
 // context, then each command through the queue's slot 5 (0xff ends the
 // stream, 0xfe links to another). `out`: the census's slots, or null; the
-// items' ticks summed back.
+// items' ticks summed back. While a draw hook is on (gx_tags::on), the
+// context's GX context is marked with each item's key and index from its
+// prepare on, and with none once the items are done.
 DECOMP_LEAF u64 run_items(u64 q, u64 ctx, u32 first, u32 last, u32 flags, Item* out, u32 out_n) {
     struct {
         u32 key, pad;
@@ -754,6 +789,7 @@ DECOMP_LEAF u64 run_items(u64 q, u64 ctx, u32 first, u32 last, u32 flags, Item* 
     const bool rest = (flags & 2) != 0;
     u64 work = 0;
     u8 chunk_states = 0;
+    gx_tags::Slot* const tag = gx_tags::on() ? tag_slot(load<u64>(ctx + kCtxGx)) : nullptr;
     for (u32 i = first; i != end; ++i) {
         const u64 item = load<u64>(q + kItems) + static_cast<u64>(i) * kItemSize;
         const u8 pre = load<u8>(item + 0x11);
@@ -774,6 +810,10 @@ DECOMP_LEAF u64 run_items(u64 q, u64 ctx, u32 first, u32 last, u32 flags, Item* 
         }
         u64 c = load<u64>(item + 8);
         const u64 t0 = out ? ticks() : 0;
+        if (tag && !MUTANT(24)) {
+            tag->key = load<u32>(item);
+            tag->item = MUTANT(25) ? i : i + 1;
+        }
         method<PrepareFn>(q, 0x30)(q, ctx, reinterpret_cast<u64>(&state), load<u32>(item), arg);
         const u32 key = load<u32>(item);
         store<u32>(ctx + kCtxKeyTop, key >> 28);
@@ -810,6 +850,10 @@ DECOMP_LEAF u64 run_items(u64 q, u64 ctx, u32 first, u32 last, u32 flags, Item* 
             method<CommandFn>(q, 0x28)(q, ctx, type, payload, size);
             c += load<u16>(c + 2);
         }
+        if (tag && MUTANT(24)) {  // the mark after the item's commands: they see the one before
+            tag->key = key;
+            tag->item = i + 1;
+        }
         if (out) {
             const u64 dt = ticks() - t0;
             work += dt;
@@ -819,6 +863,7 @@ DECOMP_LEAF u64 run_items(u64 q, u64 ctx, u32 first, u32 last, u32 flags, Item* 
                             static_cast<u8>(inherited ? kInherits : 0), inherited};
         }
     }
+    if (tag && !MUTANT(26)) tag->item = 0;
     return work;
 }
 
@@ -976,19 +1021,47 @@ DECOMP_LEAF void scene_insert_record(u64 functor, u32 at, u32 worker, const Inse
     method<TwoFn>(owner, 0x70)(owner, ctx);
 }
 
+// While a draw hook is on (gx_tags::on): the chunk job (sub_2d4a400) as
+// ours over `r` - the census's body without its records - so its items go
+// through run_items, which tags them. A context of its own from the parent
+// for the participant, its command context begun, the items, ended, queued
+// under the first item's key's upper half and its index, and the context
+// given back to the allocator it came from.
+DECOMP_LEAF u64 tagged_chunk(u64 functor, u64 r, u32 worker) {
+    const u64 q = load<u64>(functor + 0x10);
+    const u64 gx = load<u64>(game_address(kGx));
+    const u64 per_worker = load<u64>(load<u64>(gx + 0x58) + static_cast<u64>(worker) * 8);
+    const u64 parent = load<u64>(functor + 8);
+    const u64 ctx = method<ContextFn>(parent, 0x80)(parent, per_worker, 0);
+    const u64 cc = load<u64>(ctx + kCtxCommand);
+    game_function<OneFn>(kBeginRecord)(cc);
+    run_items(q, ctx, load<u32>(r), load<u32>(r + 4), MUTANT(27) ? 3 : 2, nullptr, 0);
+    game_function<OneFn>(kEndRecord)(cc);
+    const u32 first = load<u32>(r);
+    const u32 key = (load<u32>(load<u64>(q + kItems) + static_cast<u64>(first) * kItemSize) & 0xffff0000u) | (first & 0xffffu);
+    u64 ret = game_function<QueueFn>(kQueueContext)(load<u64>(game_address(kGx)), cc, key);
+    if (ctx) {
+        const u64 owner = game_function<OneFn>(kOwnerOf)(ctx);
+        method<OneFn>(ctx, 0)(ctx);
+        ret = method<TwoFn>(owner, 0x70)(owner, ctx);
+    }
+    return ret;
+}
+
 // The game's chunk job over [first, end) of the queue, timed when the costs
-// are wanted. `range` is the game's {first, last}; a part of it goes in a
-// pair of our own.
+// are wanted (ours while a draw hook is on: tagged_chunk). `range` is the
+// game's {first, last}; a part of it goes in a pair of our own.
 DECOMP_LEAF u64 game_chunk(u64 functor, u64 range, u32 first, u32 last, u32 worker, bool learn) {
     struct {
         u32 first, last;
     } part = {first, last};
     const bool whole = first == load<u32>(range) && last == load<u32>(range + 4);
     const u64 r = whole ? range : reinterpret_cast<u64>(&part);
+    const bool ours = gx_tags::on();
     const auto game = reinterpret_cast<ChunkJobFn>(g_game_chunk_job);
-    if (!learn) return game(functor, r, worker);
+    if (!learn) return ours ? tagged_chunk(functor, r, worker) : game(functor, r, worker);
     const u64 t0 = ticks();
-    const u64 ret = game(functor, r, worker);
+    const u64 ret = ours ? tagged_chunk(functor, r, worker) : game(functor, r, worker);
     learn_chunk(load<u64>(functor + 0x10), r, ticks() - t0);
     return ret;
 }

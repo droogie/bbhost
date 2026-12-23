@@ -78,18 +78,17 @@ bool hle_kernel_write_watch(std::uint64_t va, std::size_t len, WriteWatch& w);  
 // The same over the range's GPU alias, when it has one (writes through it do
 // not touch the CPU view's pages): the alias address, or 0.
 std::uint64_t hle_kernel_write_watch_alias(std::uint64_t va, std::size_t len, WriteWatch& w);
-// Perform the CPU-visible writes of a PM4 stream (fences, labels, WRITE_DATA, DMA).
-void hle_gnm_execute(const void* cb, std::size_t bytes);
+// Every guest view (CPU mappings read/write, GPU aliases) of the bytes behind [va, va+len), up to `max` into `out`;
+// 0 when they are not direct memory or a CPU view is not plain read/write (core/access_watch.h).
+int hle_kernel_dmem_views(std::uint64_t va, std::uint64_t len, std::uint64_t* out, int max);
 // Queue command buffers for the command-processor thread; `done` runs after they execute.
 // queue_id 0 = graphics ring; compute rings use their sceGnmMapComputeQueue id.
 // `ce_cbs` are the constant-engine buffers (the CCBs) paired with `cbs` by
-// index; the command processor interleaves them the way the hardware does.
+// index: one that does nothing outside constant RAM is dropped, any other is
+// counted and not run (host/cp_handover.h).
 void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*, std::size_t>>& cbs,
                           std::function<void()> done,
                           const std::vector<std::pair<const void*, std::size_t>>& ce_cbs = {});
-// BBHOST_CE_HISTORY=1 (diagnostic, CP thread only): log which DumpConstRam
-// produced the memory at `va` and the WriteConstRam packets that filled it.
-void hle_gnm_explain_table(std::uint64_t va, std::size_t bytes);
 void hle_gnm_cp_drain();
 std::uint64_t hle_gnm_cp_backlog();
 // BBHOST_FLIP_TIMELINE=2 (hle/gnm.cpp): the game's main loop let a frame go (engine/frame_rate.cpp), and
@@ -99,11 +98,18 @@ void hle_gnm_tl_pad_read();
 // The game's flips (sceGnmSubmitAndFlip) so far: the next one is `stall:`'s
 // "flip #N" with this N.
 std::uint64_t hle_gnm_flip_calls();
+// The number of the game's frame a GX call made now belongs to, by GX's own count (hle/gx_frames.h): the one the command
+// processor is in where it draws it (textures_frame, host_gpu_frame_recorded's `next`).
+std::uint32_t hle_gnm_call_frame();
 // Command buffers submitted by the game and retired by the command processor,
 // summed over the queues: work submitted before `submitted` is done once
 // `retired` reaches it.
 std::uint64_t hle_gnm_submitted_total();
 std::uint64_t hle_gnm_retired_total();
+// Every submission numbered up to this (as hle_gnm_submitted_total counts them) has been walked by its queue's
+// command processor - exact over several queues, where `retired` reaching a total is not (one queue's later jobs
+// count for another's earlier ones).
+std::uint64_t hle_gnm_walked_floor();
 // The submission the calling command-processor thread is walking, numbered as
 // hle_gnm_submitted_total counts them (1 the first); 0 on any other thread.
 std::uint64_t hle_gnm_cp_job_seq();
@@ -129,6 +135,7 @@ std::uint32_t hle_pad_delivered_buttons();
 // handed; a large value when neither has been pressed (system.cpp).
 double hle_pad_confirm_press_age();
 std::string hle_av_stats();     // " movie-frames=N movie-audio-chunks=N"
+std::uint64_t hle_av_movies_opened();  // the movies opened so far, each counted before its first frame is given
 std::string hle_audio_stats();  // " audio-port<h>=<writes>" per open port  // " op:count" per CP packet that forced a flush
 void hle_gnm_exec_stats(std::uint64_t* packets, std::uint64_t* writes);
 std::uint64_t hle_gnm_draw_count();  // draws the command processor has walked
@@ -164,6 +171,9 @@ void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool record
 // timeline (BBHOST_FLIP_TIMELINE=1).
 std::uint64_t hle_video_note_flip_call(std::int64_t arg);
 std::uint64_t hle_video_flip_count();
+// The last flip a menu drew an opaque layer to the edges of a screen that is not 16:9 on
+// (gx_trace.cpp, hle/menu_layers.h): nothing of the frame's clear shows then. 0: none yet.
+std::uint64_t hle_menu_cover_flip();
 // Whether the game registered `va` as a display buffer (any port; lock-free).
 bool hle_video_is_display_buffer(std::uint64_t va);
 std::uint64_t hle_video_last_tick_ns();  // steady-clock ns of the last vblank tick (diagnostics)
@@ -213,31 +223,21 @@ void hle_watch_report();
 void hle_bp_arm(std::uint64_t va);
 void hle_bp_report();
 
-// BBHOST_GX_TRACE=<first>,<last>: hook the GX immediate draw
-// and dispatch methods and the Gnm packet emitters, match executed draw and
-// dispatch packets back to them, and log a coverage summary after flip <last>.
-// Diagnostic only.
+// Hooks GX's immediate draw and dispatch methods, its passes and the Gnm
+// wrapper's emitters: each draw and dispatch they take is recorded from the
+// engine's objects and leaves a token in the command buffer.
 struct GuestMemory;
 void hle_gx_trace_arm(GuestMemory* mem);
-// Command-processor side, for every executed draw / dispatch packet (no-op unless armed).
-// BBHOST_GX_BACKEND=1/2: returns the draw's inputs built from GX state (valid
-// until the next call on this thread) when the packet came from a GX draw the
-// backend takes; `render` says whether to draw from them or only compare.
+// After the arm: whether its stub page was made, the GX methods it needs a
+// token hook on, and those with one in place (its stub, or ours on the decomp
+// list) - for the start's check (core/start_hooks.h).
+void hle_gx_trace_hooks(bool* page, std::vector<std::string>* wanted, std::vector<std::string>* placed);
 struct GpuDrawInputs;
-const GpuDrawInputs* hle_gx_trace_draw(std::uint32_t op, std::uint64_t packet_va, std::uint32_t count,
-                                       std::uint32_t instances, std::uint64_t index_base, std::uint32_t index_type,
-                                       std::uint32_t prim, const std::uint32_t* sh, const std::uint32_t* ctx,
-                                       bool* render);
-void hle_gx_trace_dispatch(std::uint32_t op, std::uint64_t packet_va, std::uint32_t x, std::uint32_t cs_lo);
-// The caller (Binary Ninja address) of the Gnm emitter that wrote the packet
-// at `packet_va`, or 0 when no emitter hook saw it (BBHOST_CP_CENSUS).
-std::uint64_t hle_gx_emitter_caller(std::uint64_t packet_va);
-// BBHOST_GX_NATIVE: the CP walked a host-draw token, a NOP whose
-// payload is kGxNativeMagic and a 64-bit id; sh / ctx are its register file.
-// With BBHOST_GX_NATIVE=2 returns the draw's inputs (its GX objects through
-// hle_gx_trace_objects) for the CP to draw; null otherwise.
+// The CP met a host-draw token, a NOP whose payload is kGxNativeMagic and a
+// 64-bit id: the draw's inputs (its GX objects through hle_gx_trace_objects)
+// for the CP to draw; null when the token has no stored draw.
 constexpr std::uint32_t kGxNativeMagic = 0x42424e44u;  // "DNBB"
-const GpuDrawInputs* hle_gx_native_token(std::uint64_t id, const std::uint32_t* sh, const std::uint32_t* ctx);
+const GpuDrawInputs* hle_gx_native_token(std::uint64_t id);
 // The token's draw is read in place, from the slot the call
 // left it in; the command processor gives the slot back once it has drawn it.
 void hle_gx_native_release();
@@ -256,13 +256,12 @@ bool hle_gx_native_fed(std::uint64_t id);
 // Command-processor thread. They stay in place until the walk takes and
 // releases the token.
 const GpuDrawInputs* hle_gx_native_peek(std::uint64_t id, const struct GxDrawObjects** objects = nullptr);
-// BBHOST_RUN_COMMIT: a draw token's draw as the walk's take of it would give
-// it (hle_gx_native_token) - its inputs and objects copied out of its slot,
-// its records unpacked on the calling thread (valid until that thread's next
-// unpack), its user data as a token draw has it (`sh`: the register file at
-// the token) - without taking it. False when the slot is not stored or not
-// this token's.
-bool hle_gx_native_copy(std::uint64_t id, const std::uint32_t* sh, GpuDrawInputs& in, struct GxDrawObjects& objects);
+// BBHOST_RUN_COMMIT: a draw token's draw as the command processor's take of
+// it would give it (hle_gx_native_token) - its inputs and objects copied out of
+// its slot, its records unpacked on the calling thread (valid until that
+// thread's next unpack), its user data as a token draw has it - without taking
+// it. False when the slot is not stored or not this token's.
+bool hle_gx_native_copy(std::uint64_t id, GpuDrawInputs& in, struct GxDrawObjects& objects);
 // Stage 4b.1a's pool (host/gxvk_lists.h): a draw token's slot held for reading
 // on a pool thread while it is stored and not taken - its inputs, and its
 // objects copied into `objects` with their records (unpacked into the calling
@@ -292,7 +291,7 @@ constexpr std::uint32_t kGxCopyMagic = 0x50434242u;  // "BBCP"
 // (0x2ab4ef0) write a fill token, {kGxFillMagic, id low, id high}, in place of
 // their fill dispatch; the command processor runs the fills there.
 constexpr std::uint32_t kGxFillMagic = 0x4c464242u;  // "BBFL"
-void hle_gx_fill_token(std::uint64_t id, const std::uint32_t* ctx);
+void hle_gx_fill_token(std::uint64_t id);
 // The texture upload (0x2ab35e0) writes an upload token in place
 // of its dispatches; the command processor copies the rows into the image.
 constexpr std::uint32_t kGxUploadMagic = 0x50554242u;  // "BBUP"
@@ -305,9 +304,14 @@ void hle_gx_image_copy_token(std::uint64_t id);
 // ClearRenderTargetView and ClearDepthStencilView call and the engine also
 // calls directly) write a clear token, {kGxClearMagic, id low, id high},
 // naming the view (BBHOST_GX_CLEAR_VIEWS); the command processor clears the
-// view's image.
+// view's image. With an id of 0 the clear itself follows, kGxClearWords
+// dwords (YEBIS's, decomp/yebis/clear.cpp, a leaf that keeps no record): the
+// colour target's five words (CB_COLOR BASE, PITCH, SLICE, VIEW, INFO), the
+// colour, the view's extent and its resource's generation (0: not known).
 constexpr std::uint32_t kGxClearMagic = 0x4c434242u;  // "BBCL"
+constexpr std::uint32_t kGxClearWords = 11;
 void hle_gx_clear_token(std::uint64_t id);
+void hle_gx_clear_words(const std::uint32_t* w);
 // The next depth clear on this thread, when its view is `extent` ((width <<
 // 16) | height) and a clear token, clears only the rectangle x, y, w, h of it
 // (GpuClearView::rect: the sun's shadow atlas a quadrant at a time,
@@ -325,73 +329,33 @@ std::uint64_t hle_gx_depth_clear_rects_refused();
 // (hle_gnm_count_copy).
 constexpr std::uint32_t kGxCountCopyMagic = 0x43534242u;  // "BBSC"
 bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t* src, bool* check);
-// A Scaleform HAL draw (0x73e670, 0x73e6b0, 0x73e640)
-// writes a draw token built from the HAL's objects. BBHOST_GX_NATIVE_SCALEFORM=2
-// returns the draw's inputs (its objects through hle_gx_trace_objects) for the
-// CP to draw; =1 (shadow) keeps them for the draw packet that follows, which
-// hle_gx_scaleform_check compares against the register file.
+// A Scaleform HAL draw (0x73e670, 0x73e6b0, 0x73e640) or a utility draw
+// through the Gnm wrapper writes a draw token built from their objects. For a
+// draw whose record is in the map: the draw's inputs (its objects through
+// hle_gx_trace_objects) for the CP to draw.
 constexpr std::uint32_t kGxScaleformMagic = 0x46534242u;  // "BBSF"
 const GpuDrawInputs* hle_gx_scaleform_token(std::uint64_t id);
-// S7.4 (BBHOST_SF_OBJECTS): a Scaleform draw's GX records from its token's slot,
-// its uniform blocks placed in GX's ring (nullptr: today's way); the slot goes
-// back with hle_gx_native_release.
+// S7.4: a Scaleform draw's GX records from its token's slot, its uniform
+// blocks placed in GX's ring (nullptr: none there - its record is in the map);
+// the slot goes back with hle_gx_native_release.
 const GpuDrawInputs* hle_gx_scaleform_take(std::uint64_t id);
 // Its uniform blocks' lines (beside the token slot), asked for ahead of the take.
 void hle_gx_scaleform_prefetch(std::uint64_t id);
-bool hle_gx_scaleform_pending();
 void hle_gx_scaleform_report();  // exit report (also on SIGTERM)
 std::string hle_gx_scaleform_last();  // the last Scaleform token this thread drew: its tables and slots (diagnostics)
-// The register file: true when a shadow or packet-path mode is
-// on, which needs the command processor to keep the context registers and
-// draw from draw packets; otherwise neither is done (BBHOST_CP_REGISTER_FILE=1
-// and BBHOST_CP_DRAW_PACKETS=1 keep them anyway).
-bool hle_gx_shadow_wanted();
-// The state fields of a token completed from the wrapper's context state,
-// against the register file (BBHOST_GX_YEBIS_FULL=1).
-void hle_gx_wrapper_compare(const GpuDrawInputs& in, std::uint32_t count, std::uint64_t index_va, std::uint32_t index_type,
-                            std::uint32_t instances, std::uint32_t prim, const std::uint32_t* sh, const std::uint32_t* ctx);
-void hle_gnm_cp_report();  // the command processor's register-file and draw-packet counters, at exit
+void hle_gnm_cp_report();  // the command processor's counters (programs, what was not run, tokens), at exit
 // A compute dispatch emitted through the wrapper writes a dispatch token,
 // {kGxDispatchMagic, id low, id high}, instead of its packet: the compute
 // program, its user data (from GX's compute records, or as its writers set
-// it) and its group counts. BBHOST_GX_NATIVE_DISPATCH=2 (the default)
-// returns the dispatch for the CP to run; =1 (shadow) keeps it for the
-// dispatch packet that follows, which hle_gx_dispatch_check compares against
-// the register file; 0 leaves dispatches to their packets (gx_trace.cpp).
+// it) and its group counts, for the CP to run (gx_trace.cpp).
 constexpr std::uint32_t kGxDispatchMagic = 0x53444242u;  // "BBDS"
 struct GpuDispatch;
-// True when dispatches run from their tokens: a dispatch packet that still
-// arrives is one no token was made for, run from the register file (counted).
-bool hle_gx_dispatch_native();
-// True when dispatch tokens are shadowed (BBHOST_GX_NATIVE_DISPATCH=1): the
-// command processor notes which packet wrote each compute user-data slot.
-bool hle_gx_dispatch_shadow();
 const GpuDispatch* hle_gx_dispatch_token(std::uint64_t id);
-bool hle_gx_dispatch_pending();
-// The packets that last wrote each of the 16 compute user-data slots on this
-// command-processor thread, for the shadow's compare (checks): the SET_SH_REG
-// header and the dword before it (a marker NOP's payload), the packet's
-// address (0: never written), the walked buffer it was in and whether the
-// constant engine's stream walked it; and the dispatch packet's own.
-struct GpuDispatchWriters {
-    std::uint32_t header[16] = {}, marker[16] = {};
-    std::uint64_t packet[16] = {}, buffer[16] = {};
-    bool ce[16] = {};
-    std::uint64_t dispatch_packet = 0, dispatch_buffer = 0;
-};
-// user_reads: the user-data dwords the program reads (its translation's
-// liveness; 0xffff when not known).
-void hle_gx_dispatch_check(const GpuDispatch& regs, const GpuDispatchWriters* writers, std::uint32_t user_reads);
-void hle_gx_scaleform_check(std::uint32_t count, std::uint64_t index_va, std::uint32_t index_type, std::uint32_t instances,
-                            std::uint32_t prim, const std::uint32_t* sh, const std::uint32_t* ctx);
 void hle_gx_copy_token(std::uint64_t id);
-// BBHOST_GX_NATIVE_YEBIS: YEBIS draws through its own D3D11-shaped
-// context (0x15fbc40), whose commit (0x15f9720) sets every stage's shader and
-// resources on each draw - 392 dwords a draw, 21% of the ring from 3% of the
-// draws, the largest single source of PM4 left. A type-3 NOP with payload
-// {kGxYebisMagic, id low, id high} marks one, written where its commit and
-// draw packets begin. Shadow first: the method still runs, and the CP checks
-// that the draw packet after the token is the one the call asked for.
+// YEBIS draws through its own D3D11-shaped context (0x15fbc40), whose commit
+// (0x15f9720) sets every stage's shader and resources on each draw - 392 dwords
+// a draw. A type-3 NOP with payload {kGxYebisMagic, id low, id high} takes the
+// place of its commit and draw packets; the method does not run.
 constexpr std::uint32_t kGxYebisMagic = 0x42595242u;  // "BRYB"
 // GX's pipeline drain as a barrier token (decomp/gx/drain_token.cpp): a
 // two-dword NOP {kGxBarrierMagic} where gx_command_buffer_wait_for_eop wrote
@@ -420,28 +384,12 @@ constexpr std::uint32_t kGxArenaRetireMagic = 0x52414242u;  // "BBAR"
 // count} where ExecuteCommandList(s) begins the list's spans in the immediate
 // context's stream.
 constexpr std::uint32_t kGxListMagic = 0x544c4242u;  // "BBLT"
-struct GxYebisDraw {
-    std::uint32_t index_count;
-    std::uint64_t index_va;
-    // The rest of the draw's state was built from the wrapper's
-    // context state at the call (the index type with it).
-    bool state_built = false;
-    std::uint32_t index_type = 0;
-};
-bool hle_gx_yebis_token(std::uint64_t id, GxYebisDraw* out);
-void hle_gx_yebis_drew(std::uint32_t index_count, std::uint64_t index_va, const GxYebisDraw& want);
-// With BBHOST_GX_NATIVE_YEBIS=4: checks the inputs built from YEBIS's own state
-// against the register file its commit wrote for the same draw.
-void hle_gx_yebis_check(const std::uint32_t* sh);
-// With BBHOST_GX_NATIVE_YEBIS=5 the method wrote no draw packet, so the CP
-// draws at the token from these inputs; null when the flip is off.
-const GpuDrawInputs* hle_gx_yebis_token_draw(std::uint64_t id, GxYebisDraw* out);
-// Stage 7 (BBHOST_YEBIS_OBJECTS=1, host/mw_native.h): the draw a YEBIS token
-// stands for, stored by its call as GX records - taken as a GX-native token's
-// slot is (its objects the trace's for native_draw, released with
-// hle_gx_native_release); null when the draw took today's path.
+// Stage 7 (host/mw_native.h): the draw a YEBIS token stands for, stored by its
+// call as GX records - taken as a GX-native token's slot is (its objects the
+// trace's for native_draw, released with hle_gx_native_release); null when the
+// slot is not the token's.
 const GpuDrawInputs* hle_gx_yebis_take(std::uint64_t id);
-// With BBHOST_GX_BACKEND: the GX objects of the draw hle_gx_trace_draw last
-// matched on this thread (null when it did not come through a GX method).
+// The GX objects of the draw token or Scaleform record last taken on this
+// thread (null when none is).
 struct GxDrawObjects;
 const GxDrawObjects* hle_gx_trace_objects();

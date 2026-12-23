@@ -2,7 +2,7 @@
 // its manifest and blobs alone.
 //
 //   drawreplay <capture-dir> [--out DIR] [--atol X] [--rtol Y] [--ps FILE.spv] [--vs FILE.spv]
-//              [--no-live] [--validate]
+//              [--no-live] [--validate] [--zero-past-range]
 //
 // Runs, each into fresh targets initialised from the captured contents:
 //   A, B       the captured modules twice; A must equal B.
@@ -17,6 +17,14 @@
 //              the comparison must flag exactly that texel. A perturbed copy of
 //              A's output checks the comparator the same way.
 //   variant    --ps: the same draw with another pixel shader, against A.
+// A capture whose modules read constant buffers as uniform buffers (a lift under
+// gcn::cb_uniform_plan, BBHOST_CB_UNIFORM's default): set 2 is laid out as the
+// run's modules declare it - each uniform buffer from a copy of its stage's
+// max_dw dwords from the binding's first byte, each storage buffer whole - so a
+// --ps or --vs variant may read the same buffers either way. --zero-past-range:
+// a buffer bound as a uniform buffer gets 0 in its storage copy at and past its
+// V#'s range (the stage's cb_stride), which the uniform reads return there; a
+// storage-buffer variant then reads what the captured uniform module does.
 // --specialize: every run's stages take the specialization constants bbhost's
 // optimized relink gives them (render.cpp relink_pipeline): the vertex
 // formats as constants for a vertex shader that reads them from its params,
@@ -187,6 +195,34 @@ std::vector<std::uint32_t> words_of(const std::vector<std::uint8_t>& bytes, cons
     std::memcpy(w.data(), bytes.data(), bytes.size());
     if (w[0] != 0x07230203u) fail(what + " does not start with the SPIR-V magic number");
     return w;
+}
+
+// The constant buffers a module declares in descriptor set 2 (bbhost's pushed set): each binding, and whether as a
+// uniform buffer (a lift's under gcn::cb_uniform_plan) or a storage buffer.
+struct CbDecl {
+    std::uint32_t binding = 0;
+    bool uniform = false;
+};
+std::vector<CbDecl> cb_decls(const std::vector<std::uint32_t>& w) {
+    std::map<std::uint32_t, std::uint32_t> set, binding;  // id -> its DescriptorSet / Binding
+    std::map<std::uint32_t, std::uint32_t> sc;            // variable id -> its storage class
+    for (std::size_t i = 5; i < w.size();) {
+        const std::uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (n == 0 || i + n > w.size()) break;
+        if (op == 71 /* OpDecorate */ && n >= 4 && w[i + 2] == 34) set[w[i + 1]] = w[i + 3];
+        if (op == 71 && n >= 4 && w[i + 2] == 33) binding[w[i + 1]] = w[i + 3];
+        if (op == 59 /* OpVariable */ && n >= 4 && (w[i + 3] == 2 /* Uniform */ || w[i + 3] == 12 /* StorageBuffer */)) sc[w[i + 2]] = w[i + 3];
+        i += n;
+    }
+    std::vector<CbDecl> out;
+    for (const auto& [id, c] : sc) {
+        const auto s = set.find(id), b = binding.find(id);
+        if (s == set.end() || b == binding.end() || s->second != 2) continue;
+        if (b->second < gcn::kBindingStorageBuffer0 || b->second >= gcn::kBindingStorageBuffer0 + 64) continue;
+        out.push_back({b->second, c == 2});
+    }
+    std::sort(out.begin(), out.end(), [](const CbDecl& x, const CbDecl& y) { return x.binding < y.binding; });
+    return out;
 }
 
 // Whether a module decorates anything into descriptor set `set` (bbhost puts
@@ -721,6 +757,9 @@ public:
         if (native_layout_) vkDestroyPipelineLayout(dev_.device, native_layout_, nullptr);
         if (tess_set_layout_) vkDestroyDescriptorSetLayout(dev_.device, tess_set_layout_, nullptr);
         if (empty_set_layout_) vkDestroyDescriptorSetLayout(dev_.device, empty_set_layout_, nullptr);
+        for (VkPipelineLayout l : {pre_layout_, frag_layout_, indep_layout_}) {
+            if (l) vkDestroyPipelineLayout(dev_.device, l, nullptr);
+        }
         if (set_layout_) vkDestroyDescriptorSetLayout(dev_.device, set_layout_, nullptr);
         if (cb_set_layout_) vkDestroyDescriptorSetLayout(dev_.device, cb_set_layout_, nullptr);
         for (auto& st : stages_) {
@@ -912,7 +951,13 @@ public:
 
         // An LS variant takes the LS's elements as vertex input (gcnlift --ls).
         const bool ls_input = tess && ls_override && !ls_vertex_bindings_.empty();
-        const auto& vbind = ls_input ? ls_vertex_bindings_ : vertex_bindings_;
+        // DRAWREPLAY_DYNAMIC_STRIDE=1 (a check of bbhost's BBHOST_TESS_DYNAMIC_STRIDE): the strides dynamic, the
+        // pipeline's own zeroed - only the bind's (vkCmdBindVertexBuffers2) can draw the capture right.
+        std::vector<VkVertexInputBindingDescription> zeroed = ls_input ? ls_vertex_bindings_ : vertex_bindings_;
+        if (dynamic_stride_) {
+            for (VkVertexInputBindingDescription& b : zeroed) b.stride = 0;
+        }
+        const auto& vbind = dynamic_stride_ ? zeroed : ls_input ? ls_vertex_bindings_ : vertex_bindings_;
         const auto& vattr = ls_input ? ls_vertex_attributes_ : vertex_attributes_;
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         vi.vertexBindingDescriptionCount = static_cast<std::uint32_t>(vbind.size());
@@ -983,6 +1028,7 @@ public:
         std::vector<VkDynamicState> dyn = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
                                            VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
                                            VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+        if (dynamic_stride_) dyn.push_back(VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE);
         if (!is_null(json::member(m, "dynamic"), "depth_bounds")) {
             if (!dev_.depth_bounds) fail("the capture sets depth bounds, which this device lacks");
             dyn.push_back(VK_DYNAMIC_STATE_DEPTH_BOUNDS);
@@ -1009,10 +1055,26 @@ public:
         gpci.pColorBlendState = &cb;
         gpci.pDynamicState = &dsi;
         gpci.layout = native || set4 ? native_layout_ : layout_;  // --native, --ls-set4: set 4 too
+        // A module that reads uniform constant buffers (a lift under gcn::cb_uniform_plan): set 2 laid out as the
+        // pipeline's modules declare it.
+        PipelineCbs cbs;
+        if (!tess && !native && !set4) {
+            cbs.decl[0] = cb_decls(vs_override ? *vs_override : words_of(cap_.blob(json::str(stages[0], "spirv")), "vertex SPIR-V"));
+            if (ps_override) cbs.decl[1] = cb_decls(*ps_override);
+            else if (json::flag(stages[1], "present")) cbs.decl[1] = cb_decls(words_of(cap_.blob(json::str(stages[1], "spirv")), "pixel SPIR-V"));
+            const auto any_uniform = [](const std::vector<CbDecl>& d) { return std::any_of(d.begin(), d.end(), [](const CbDecl& c) { return c.uniform; }); };
+            if (any_uniform(cbs.decl[0]) || any_uniform(cbs.decl[1])) {
+                if (library) fail("--library: a module reads uniform constant buffers");
+                const auto made = cb_layout_for(cbs.decl[0], cbs.decl[1]);
+                cbs.set2 = made.first;
+                gpci.layout = made.second;
+            }
+        }
         VkPipeline pipeline = VK_NULL_HANDLE;
         if (!library) {
             check(vkCreateGraphicsPipelines(dev_.device, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipeline), "vkCreateGraphicsPipelines");
             pipelines_.push_back(pipeline);
+            if (cbs.set2) pipeline_cbs_[pipeline] = cbs;
             if (ls_input) ls_input_pipelines_.insert(pipeline);
             return pipeline;
         }
@@ -1052,7 +1114,7 @@ public:
         pri.pViewportState = &vp;
         pri.pRasterizationState = &prs;
         pri.pDynamicState = &pr_dsi;
-        pri.layout = layout_;
+        pri.layout = pre_layout_ ? pre_layout_ : layout_;
         // Like the fragment shader, pre-rasterization takes no target formats:
         // bbhost compiles vertex shaders before any draw names its targets.
         VkPipelineRenderingCreateInfo pr_no_formats{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
@@ -1074,7 +1136,7 @@ public:
         fsi.pMultisampleState = &ms;
         fsi.pDepthStencilState = &fds;
         fsi.pDynamicState = &fs_dsi;
-        fsi.layout = layout_;
+        fsi.layout = frag_layout_ ? frag_layout_ : layout_;
         // No target formats: bbhost compiles the fragment-shader library before a draw knows them.
         VkPipelineRenderingCreateInfo fs_no_formats{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
         const VkPipeline l_fs = make(fsi, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT, &fs_no_formats);
@@ -1093,7 +1155,7 @@ public:
         lci.pLibraries = libs;
         VkGraphicsPipelineCreateInfo link{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         link.pNext = &lci;
-        link.layout = layout_;
+        link.layout = indep_layout_ ? indep_layout_ : layout_;
         if (lto) link.flags = VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT;
         check(vkCreateGraphicsPipelines(dev_.device, VK_NULL_HANDLE, 1, &link, nullptr, &pipeline), "vkCreateGraphicsPipelines (link)");
         pipelines_.push_back(pipeline);
@@ -1151,7 +1213,9 @@ public:
         // Descriptor sets; views that alias the depth target view this run's image.
         check(vkResetDescriptorPool(dev_.device, pool_, 0), "vkResetDescriptorPool");
         VkDescriptorSet sets[4] = {};
-        VkDescriptorSetLayout layouts[4] = {set_layout_, set_layout_, cb_set_layout_, tess_set_layout_};
+        const auto own_cbs = pipeline_cbs_.find(ro.pipeline);
+        const PipelineCbs* const cbs = own_cbs == pipeline_cbs_.end() ? nullptr : &own_cbs->second;
+        VkDescriptorSetLayout layouts[4] = {set_layout_, set_layout_, cbs ? cbs->set2 : cb_set_layout_, tess_set_layout_};
         VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         dsai.descriptorPool = pool_;
         dsai.descriptorSetCount = ro.native || ro.ls_set4 ? 4 : 3;
@@ -1208,6 +1272,22 @@ public:
                 ws.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
                 ws.pImageInfo = &image_infos.back();
                 writes.push_back(ws);
+            }
+            if (cbs) {
+                // As the pipeline's modules declare them: a uniform buffer from its uniform copy, a storage buffer whole.
+                for (const CbDecl& c : cbs->decl[st]) {
+                    const std::size_t i = cb_buffer_of(st, cbs->decl[st], c);
+                    buffer_infos.push_back(c.uniform ? VkDescriptorBufferInfo{sd.ubufs[i].buffer, 0, sd.ubytes[i]}
+                                                     : VkDescriptorBufferInfo{sd.buffers[i].buffer, 0, sd.buffer_bytes[i]});
+                    VkWriteDescriptorSet wb{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                    wb.dstSet = sets[2];
+                    wb.dstBinding = c.binding;
+                    wb.descriptorCount = 1;
+                    wb.descriptorType = c.uniform ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    wb.pBufferInfo = &buffer_infos.back();
+                    writes.push_back(wb);
+                }
+                continue;
             }
             const auto& buffers = json::arr(stages[st], "buffers");
             for (std::size_t i = 0; i < buffers.size(); ++i) {
@@ -1328,7 +1408,8 @@ public:
             vkCmdBeginRendering(cmd, &ri);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ro.pipeline);
             const bool set4 = ro.native || ro.ls_set4;
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, set4 ? native_layout_ : layout_, 0, 3, sets, 0, nullptr);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, set4 ? native_layout_ : indep_layout_ && ro.library ? indep_layout_ : layout_, 0, 3,
+                                    sets, 0, nullptr);
             if (set4) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, native_layout_, kNativeSet, 1, &sets[3], 0, nullptr);
             if (ro.library) {  // the state bbhost sets per draw for a pipeline linked from libraries
                 const json::Value& pj = json::member(m, "pipeline");
@@ -1378,12 +1459,22 @@ public:
             const std::uint32_t count = json::u32(draw, "vertex_count"), instances = json::u32(draw, "instance_count");
             const std::int32_t base_vertex = static_cast<std::int32_t>(integer(json::member(draw, "base_vertex"), "base_vertex"));
             const bool indexed = json::flag(draw, "indexed");
-            const std::vector<Buffer>& vbufs = ls_input_pipelines_.count(ro.pipeline) ? ls_vertex_buffers_ : vertex_buffers_;
+            const bool ls_bound = ls_input_pipelines_.count(ro.pipeline) != 0;
+            const std::vector<Buffer>& vbufs = ls_bound ? ls_vertex_buffers_ : vertex_buffers_;
             if (!vbufs.empty()) {
                 std::vector<VkBuffer> vbs;
                 for (const Buffer& b : vbufs) vbs.push_back(b.buffer);
                 const std::vector<VkDeviceSize> offsets(vbs.size(), 0);
-                vkCmdBindVertexBuffers(cmd, 0, static_cast<std::uint32_t>(vbs.size()), vbs.data(), offsets.data());
+                if (dynamic_stride_) {
+                    const auto& binds = ls_bound ? ls_vertex_bindings_ : vertex_bindings_;
+                    std::vector<VkDeviceSize> strides(vbs.size(), 0);
+                    for (const VkVertexInputBindingDescription& b : binds) {
+                        if (b.binding < strides.size()) strides[b.binding] = b.stride;
+                    }
+                    vkCmdBindVertexBuffers2(cmd, 0, static_cast<std::uint32_t>(vbs.size()), vbs.data(), offsets.data(), nullptr, strides.data());
+                } else {
+                    vkCmdBindVertexBuffers(cmd, 0, static_cast<std::uint32_t>(vbs.size()), vbs.data(), offsets.data());
+                }
             }
             if (indexed) {
                 const VkIndexType type = json::str(draw, "index_type") == "uint32" ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
@@ -1468,6 +1559,15 @@ private:
         Buffer params;
         std::vector<Buffer> buffers;
         std::vector<VkDeviceSize> buffer_bytes;
+        // Each buffer's uniform copy - its stage's max_dw dwords from the binding's first byte (bias_dw in) - for a module
+        // that declares it as a uniform buffer; its binding in the storage layout (`binding`) and, captured from a
+        // pipeline on the uniform layout, there (`layout_binding`); whether it was bound as a uniform buffer; its bias and
+        // dwords; and the stage's cb_stride (a uniform buffer's V# range in dwords).
+        std::vector<Buffer> ubufs;
+        std::vector<VkDeviceSize> ubytes;
+        std::vector<std::uint32_t> legacy_binding, layout_binding, ubias, umax_dw;
+        std::vector<bool> has_layout_binding, uniform_cap;
+        std::uint32_t cb_stride[16] = {};
         std::vector<std::string> buffer_blobs;
         std::vector<bool> buffer_written;  // the shaders store to it (an output, not an input)
     };
@@ -1610,8 +1710,29 @@ private:
         plci.setLayoutCount = 5;
         plci.pSetLayouts = five;
         check(vkCreatePipelineLayout(dev_.device, &plci, nullptr, &native_layout_), "vkCreatePipelineLayout (native)");
+        // DRAWREPLAY_LIB_PARTIAL=null|empty (a diagnostic, with --library, on lavapipe only): the libraries laid out
+        // as per-shader compiles' step 3 first did (2026-09-15) - each stage library with its own set only, the other
+        // stage's set null or an empty layout, independent sets - which fast-linked into pipelines that lost the
+        // device on the RTX 4070 with no validation message. Replayed here for the validation layers' view of it.
+        if (const char* e = std::getenv("DRAWREPLAY_LIB_PARTIAL")) {
+            if (dev_.name.find("llvmpipe") == std::string::npos) fail("DRAWREPLAY_LIB_PARTIAL runs on lavapipe only (it lost the device on the RTX 4070)");
+            const VkDescriptorSetLayout other = std::strcmp(e, "empty") == 0 ? empty_set_layout_ : VK_NULL_HANDLE;
+            VkPipelineLayoutCreateInfo ici{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            ici.flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
+            ici.setLayoutCount = 3;
+            VkDescriptorSetLayout pre[3] = {set_layout_, other, cb_set_layout_}, frag[3] = {other, set_layout_, cb_set_layout_};
+            ici.pSetLayouts = pre;
+            check(vkCreatePipelineLayout(dev_.device, &ici, nullptr, &pre_layout_), "vkCreatePipelineLayout (partial, pre-rasterization)");
+            ici.pSetLayouts = frag;
+            check(vkCreatePipelineLayout(dev_.device, &ici, nullptr, &frag_layout_), "vkCreatePipelineLayout (partial, fragment)");
+            ici.pSetLayouts = three;
+            check(vkCreatePipelineLayout(dev_.device, &ici, nullptr, &indep_layout_), "vkCreatePipelineLayout (independent sets)");
+            std::fprintf(stderr, "drawreplay: DRAWREPLAY_LIB_PARTIAL=%s: own-set library layouts, the other set %s, independent sets\n", e,
+                         other ? "an empty layout" : "null");
+        }
         const VkDescriptorPoolSize sizes[] = {
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6},  {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 64}, {VK_DESCRIPTOR_TYPE_SAMPLER, 64},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6 + 2 * gcn::kMaxBuffers},  // (and a lift's uniform constant buffers in set 2)
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 64}, {VK_DESCRIPTOR_TYPE_SAMPLER, 64},
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64},  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8 * gcn::kMaxBuffers},
         };
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -1698,6 +1819,7 @@ private:
                 }
             }
             std::memcpy(sd.params.map, &sp, sizeof(sp));
+            std::memcpy(sd.cb_stride, sp.cb_stride, sizeof(sd.cb_stride));
             if (!present) continue;
             for (const json::Value& b : json::arr(stages[st], "buffers")) {
                 const std::string& name = json::str(b, "blob");
@@ -1707,6 +1829,18 @@ private:
                 sd.buffers.push_back(buf);
                 sd.buffer_bytes.push_back(bytes.size());
                 sd.buffer_blobs.push_back(name);
+                const std::uint32_t max_dw = json::u32(b, "max_dw"), bias = json::u32(b, "bias_dw");
+                const VkDeviceSize ub = std::max<VkDeviceSize>(16, (VkDeviceSize{max_dw} * 4 + 15) & ~VkDeviceSize{15});
+                sd.ubufs.push_back(dev_.buffer(ub, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT));
+                sd.ubytes.push_back(ub);
+                sd.legacy_binding.push_back(json::u32(b, "binding"));
+                const json::Value* lb = b.find("layout_binding");
+                sd.has_layout_binding.push_back(lb != nullptr);
+                sd.layout_binding.push_back(lb ? json::u32(b, "layout_binding") : 0u);
+                const json::Value* ucap = b.find("uniform");
+                sd.uniform_cap.push_back(ucap && json::flag(b, "uniform"));
+                sd.ubias.push_back(bias);
+                sd.umax_dw.push_back(max_dw);
                 const json::Value* written = b.find("written");  // set only on a buffer the shaders store to
                 sd.buffer_written.push_back(written && json::flag(b, "written"));
             }
@@ -1726,6 +1860,17 @@ private:
             for (std::size_t i = 0; i < sd.buffers.size(); ++i) {
                 const auto& bytes = cap_.blob(sd.buffer_blobs[i]);
                 std::memcpy(sd.buffers[i].map, bytes.data(), bytes.size());
+                // The uniform copy: max_dw dwords from the binding's first byte, 0 past the blob.
+                auto* u = static_cast<std::uint8_t*>(sd.ubufs[i].map);
+                std::memset(u, 0, sd.ubytes[i]);
+                const std::size_t from = static_cast<std::size_t>(sd.ubias[i]) * 4;
+                if (from < bytes.size()) std::memcpy(u, bytes.data() + from, std::min<std::size_t>(bytes.size() - from, std::size_t{sd.umax_dw[i]} * 4));
+                // --zero-past-range: a buffer bound as a uniform buffer reads 0 at or past its V#'s range (cb_stride);
+                // its storage copy is given 0 there too, so a storage-buffer module reads what the uniform one does.
+                if (zero_past_range && sd.uniform_cap[i] && i < 16 && sd.cb_stride[i] < sd.umax_dw[i]) {
+                    const std::size_t at = from + std::size_t{sd.cb_stride[i]} * 4;
+                    if (at < bytes.size()) std::memset(static_cast<std::uint8_t*>(sd.buffers[i].map) + at, 0, bytes.size() - at);
+                }
             }
         }
     }
@@ -1750,7 +1895,19 @@ private:
             for (std::size_t i = 0; i < sd.buffers.size(); ++i) {
                 if (sd.buffer_written[i]) continue;  // an output: stored_buffers()
                 const auto& bytes = cap_.blob(sd.buffer_blobs[i]);
-                if (std::memcmp(sd.buffers[i].map, bytes.data(), bytes.size()) != 0) out.push_back("storage buffer " + sd.buffer_blobs[i]);
+                // --zero-past-range left 0 at and past the V#'s range in this copy (reset_inputs): compared as left.
+                std::size_t n = bytes.size();
+                if (zero_past_range && sd.uniform_cap[i] && i < 16 && sd.cb_stride[i] < sd.umax_dw[i]) {
+                    const std::size_t at = static_cast<std::size_t>(sd.ubias[i]) * 4 + std::size_t{sd.cb_stride[i]} * 4;
+                    if (at < n) {
+                        const auto* z = static_cast<const std::uint8_t*>(sd.buffers[i].map) + at;
+                        if (std::any_of(z, z + (n - at), [](std::uint8_t c) { return c != 0; })) {
+                            out.push_back("storage buffer " + sd.buffer_blobs[i] + " (past its range)");
+                        }
+                        n = at;
+                    }
+                }
+                if (std::memcmp(sd.buffers[i].map, bytes.data(), n) != 0) out.push_back("storage buffer " + sd.buffer_blobs[i]);
             }
         }
         return out;
@@ -1809,6 +1966,7 @@ private:
     }
     std::vector<Buffer> vertex_buffers_;  // a vertex-input draw's bindings, in binding order
     std::vector<VkVertexInputBindingDescription> vertex_bindings_;
+    const bool dynamic_stride_ = std::getenv("DRAWREPLAY_DYNAMIC_STRIDE") && std::getenv("DRAWREPLAY_DYNAMIC_STRIDE")[0] == '1';
     std::vector<VkVertexInputAttributeDescription> vertex_attributes_;
     // The LS's elements as vertex input (tessellation.ls_vertex_input), and the
     // pipelines built to take them (an --ls variant).
@@ -1826,14 +1984,66 @@ private:
     VkDescriptorSetLayout cb_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout tess_set_layout_ = VK_NULL_HANDLE, empty_set_layout_ = VK_NULL_HANDLE;
+    // DRAWREPLAY_LIB_PARTIAL (lavapipe only): the libraries' own-set layouts and the linked pipeline's, independent sets.
+    VkPipelineLayout pre_layout_ = VK_NULL_HANDLE, frag_layout_ = VK_NULL_HANDLE, indep_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout native_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     std::vector<VkShaderModule> modules_;
 
 public:
     bool specialize = false;  // --specialize
+    bool zero_past_range = false;  // --zero-past-range: a uniform buffer's storage copy holds 0 at or past its V#'s range
 
 private:
+    // A pipeline's constant buffers in set 2 as its modules declare them (cb_decls; a lift's uniform buffers among
+    // them), its set 2's layout made from them, and the layouts so made (by the declarations).
+    struct PipelineCbs {
+        std::vector<CbDecl> decl[2];
+        VkDescriptorSetLayout set2 = VK_NULL_HANDLE;
+    };
+    std::map<VkPipeline, PipelineCbs> pipeline_cbs_;
+    std::map<std::string, std::pair<VkDescriptorSetLayout, VkPipelineLayout>> cb_layouts_;
+    std::pair<VkDescriptorSetLayout, VkPipelineLayout> cb_layout_for(const std::vector<CbDecl>& vs, const std::vector<CbDecl>& ps) {
+        std::map<std::uint32_t, bool> all;
+        for (const std::vector<CbDecl>* d : {&vs, &ps}) {
+            for (const CbDecl& c : *d) {
+                const auto it = all.find(c.binding);
+                if (it != all.end() && it->second != c.uniform) fail("binding " + std::to_string(c.binding) + " declared as a uniform and a storage buffer");
+                all[c.binding] = c.uniform;
+            }
+        }
+        std::string key;
+        for (const auto& [bnd, u] : all) key += std::to_string(bnd) + (u ? "u," : "s,");
+        if (const auto it = cb_layouts_.find(key); it != cb_layouts_.end()) return it->second;
+        std::vector<VkDescriptorSetLayoutBinding> cbs;
+        for (const auto& [bnd, u] : all)
+            cbs.push_back({bnd, u ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr});
+        VkDescriptorSetLayoutCreateInfo cci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        cci.bindingCount = static_cast<std::uint32_t>(cbs.size());
+        cci.pBindings = cbs.data();
+        VkDescriptorSetLayout set2 = VK_NULL_HANDLE;
+        check(vkCreateDescriptorSetLayout(dev_.device, &cci, nullptr, &set2), "vkCreateDescriptorSetLayout (constant buffers)");
+        VkDescriptorSetLayout three[3] = {set_layout_, set_layout_, set2};
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        plci.setLayoutCount = 3;
+        plci.pSetLayouts = three;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        check(vkCreatePipelineLayout(dev_.device, &plci, nullptr, &layout), "vkCreatePipelineLayout (constant buffers)");
+        return cb_layouts_[key] = {set2, layout};
+    }
+    // The buffer of stage `st` a module's declared binding is: by the uniform layout's numbering where the module reads
+    // uniform buffers (layout_binding), else by the storage layout's (binding).
+    std::size_t cb_buffer_of(int st, const std::vector<CbDecl>& decl, const CbDecl& c) const {
+        const StageData& sd = stages_[st];
+        const bool layout_numbering = std::any_of(decl.begin(), decl.end(), [](const CbDecl& d) { return d.uniform; });
+        for (std::size_t i = 0; i < sd.buffers.size(); ++i) {
+            if (layout_numbering ? (sd.has_layout_binding[i] && sd.layout_binding[i] == c.binding) : sd.legacy_binding[i] == c.binding) return i;
+        }
+        fail("the " + std::string(st ? "pixel" : "vertex") + " stage's module declares a constant buffer at binding " + std::to_string(c.binding) +
+             " that the capture has no buffer for");
+        return 0;
+    }
+
     // The words relink_pipeline specializes with: the vertex stage's 16
     // vertex-format descriptors (gcn::kVertexFormatSpecId), 16 words 3
     // (kCbW3SpecId) and 16 strides (kCbStrideSpecId); the pixel stage's words
@@ -1968,6 +2178,7 @@ struct Options {
     fs::path ls_set4;  // gcnlift --ls's ls-set4.json: the --ls variant binds its constant buffers in set 4
     bool live = true;
     bool validate = false;
+    bool zero_past_range = false;  // a uniform buffer's storage copy 0 at or past its V#'s range (Replayer::zero_past_range)
     std::uint32_t bench = 0;  // draws per timed batch
     bool library = false;     // the variant is linked from pipeline libraries (BBHOST_PIPELINE_LIBRARY)
     bool specialize = false;  // every run with the optimized relink's specialization constants
@@ -2013,6 +2224,7 @@ Options parse_args(int argc, char** argv) {
         else if (a == "--specialize") o.specialize = true;
         else if (a == "--no-live") o.live = false;
         else if (a == "--validate") o.validate = true;
+        else if (a == "--zero-past-range") o.zero_past_range = true;
         else if (a == "--bench") o.bench = static_cast<std::uint32_t>(std::strtoul(value().c_str(), nullptr, 10));
         else if (a == "--counters-local") o.counters_local = true;
         else if (a == "--pages-local") o.pages_local = true;
@@ -2930,6 +3142,7 @@ int replay_main(const Options& o) {
                 static_cast<unsigned long long>(json::u64(identity, "flip")), dev.name.c_str());
     Replayer r(cap, dev);
     r.specialize = o.specialize;
+    r.zero_past_range = o.zero_past_range;
     const VkPipeline captured = r.pipeline(nullptr);
 
     json::Value report = json::Value::make_object();

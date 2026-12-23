@@ -1,13 +1,19 @@
+#include "guest_abi.h"
 #include "engine/loading.h"
+#include "core/elf.h"
+#include "engine/graphics_patch.h"
 
 #include "engine/addr.h"
 #include "engine/frame_rate.h"
 #include "hle/modules.h"
+#include "hle/np.h"
 #include "host/gpu.h"
+#include "host/settings.h"
 #include "log.h"
 
 #include <cstdlib>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 
@@ -29,6 +35,7 @@ const bool g_fast_enabled = [] {
 
 std::uint64_t g_slide = 0;
 std::atomic<bool> g_loading{false};
+std::atomic<std::uint64_t> g_load_seq{0};  // loading screens so far (loading_tick)
 std::atomic<bool> g_in_world{false};
 std::chrono::steady_clock::time_point g_start;
 
@@ -39,7 +46,137 @@ T at(std::uint64_t va) {
 
 std::uint64_t guest(std::uint64_t bn) { return g_slide + (bn - kPreferredGuestSlide); }
 
+// ---- the loading screen's wait for the shaders ----
+// The in-game step's last state (sub_1d3a3e0; patches/quick-reentry.toml has
+// the step) starts the game - InGameStart, the characters on, the loading
+// screen down - once its minimum-time countdown (+0x278, seconds, which the
+// step takes down by the frame's time) is at 0 and the area says it is ready;
+// until then it returns and is called again the next frame, the world not
+// yet updated (the in-game update, sub_1d3ac10, is the step after it). That
+// is where the game sat out its 12 s minimum after a death or a lamp's
+// travel, so holding the countdown up is waiting where the game itself waits:
+// the loading screen stays up, the multiplayer wait (+0x27c) and the
+// readiness check run as ever.
+//
+// It is held while the precompile still has work for the shaders the load
+// made (host_gpu_load_backlog: the jobs its loading screen queued, with their
+// predicted variants, not all done, and its work cold - translations missed
+// since its loading screen came, or a start whose translation cache was
+// empty), up to the cap: a warm load, whose shaders are all in the caches,
+// does not wait at all, and the older jobs behind them keep no loading screen
+// up (the minute after a wait that let them all wait wanted 1 of 883).
+// Decided at the state's first call of each load, given up at the cap or when
+// the load's jobs are done; one line a held load says how long, what was
+// built and what was left.
+// BBHOST_LOAD_HOLD=0 turns it off; BBHOST_LOAD_HOLD_S=<seconds> sets the cap;
+// BBHOST_LOAD_HOLD_TEST_S=<seconds> (checks) holds every load that long
+// whatever the shaders, to look at what a hold leaves the world as.
+constexpr std::uint64_t kLoadLastState = 0x1d3a3e0;
+// push rbp; mov rbp, rsp; push r15; push r14; push r13; push r12; push rbx; sub rsp, 0x58
+constexpr std::uint8_t kLoadLastStatePrologue[17] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
+                                                     0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x58};
+constexpr std::uint64_t kStepMinimum = 0x278;  // float: the step's minimum-time countdown
+const bool g_hold_enabled = [] {
+    const char* e = std::getenv("BBHOST_LOAD_HOLD");
+    return !(e && e[0] == '0');
+}();
+const double g_hold_cap_s = [] {
+    const char* e = std::getenv("BBHOST_LOAD_HOLD_S");
+    const double v = e && *e ? std::atof(e) : 10.0;
+    return v > 0.0 ? v : 10.0;
+}();
+const double g_hold_test_s = [] {
+    const char* e = std::getenv("BBHOST_LOAD_HOLD_TEST_S");
+    return e && *e ? std::max(0.0, std::atof(e)) : 0.0;
+}();
+// The game's main thread alone runs the state (its in-game task line).
+struct LoadHold {
+    std::uint64_t load = ~0ull;  // the loading screen it was decided for (g_load_seq)
+    bool holding = false, forced = false, test = false;
+    std::chrono::steady_clock::time_point since{};
+    std::size_t jobs_at_start = 0, own_at_start = 0, boot_at_start = 0;
+};
+LoadHold g_hold;
+std::atomic<std::uint64_t> g_holds{0}, g_holds_capped{0}, g_held_ms{0};
+
+bool hold_wanted() {
+    const auto now = std::chrono::steady_clock::now();
+    const std::uint64_t seq = g_load_seq.load(std::memory_order_relaxed);
+    if (g_hold.load != seq) {
+        g_hold = LoadHold{};
+        g_hold.load = seq;
+        // A load into another player's world never waits (nor one while the online state is in doubt): the host's game
+        // sends a visitor back if it is long on the way. The trip home and solo loads keep the rule.
+        if (const char* why = hle_np_load_must_not_wait()) {
+            host_log("loading: not held - online: %s", why);
+            return false;
+        }
+        const HostLoadBacklog b = host_gpu_load_backlog();
+        g_hold.test = g_hold_test_s > 0.0;
+        if (g_hold.test || (host_settings_ref().finish_shaders && b.cold && b.own > 0)) {
+            g_hold.holding = true;
+            g_hold.since = now;
+            g_hold.jobs_at_start = b.jobs;
+            g_hold.own_at_start = b.own;
+            g_hold.boot_at_start = b.start_cold ? b.boot : 0;
+            g_holds.fetch_add(1, std::memory_order_relaxed);
+            host_gpu_set_load_hold(true);
+        }
+        return g_hold.holding;
+    }
+    if (!g_hold.holding) return false;
+    const HostLoadBacklog b = host_gpu_load_backlog();
+    const double s = std::chrono::duration<double>(now - g_hold.since).count();
+    // Asked again at every frame of the hold: a guest can start to join, or an invitation come, while the screen is held.
+    const char* const online = hle_np_load_must_not_wait();
+    const bool drained = !g_hold.test && !b.own, capped = !g_hold.test && b.own && s >= g_hold_cap_s, tested = g_hold.test && s >= g_hold_test_s;
+    if (online || drained || capped || tested) {
+        g_hold.holding = false;
+        host_gpu_set_load_hold(false);  // the builds left are noted, for what they were worth (host_gpu_load_hold_report)
+        const std::uint64_t ms = static_cast<std::uint64_t>(s * 1000.0);
+        g_held_ms.fetch_add(ms, std::memory_order_relaxed);
+        if (capped && !online) g_holds_capped.fetch_add(1, std::memory_order_relaxed);
+        host_log("loading: held %llu ms for the shaders, the load's %zu builds (%zu of them the start's; of %zu it queued) done but %zu, %zu older "
+                 "ones left - released %s (flip %llu)", static_cast<unsigned long long>(ms), g_hold.own_at_start, g_hold.boot_at_start, b.own_queued, b.own,
+                 b.jobs - std::min(b.jobs, b.own),
+                 online ? (std::string("- online: ") + online).c_str() : drained ? "as the load's were done" : capped ? "at the cap" : "at BBHOST_LOAD_HOLD_TEST_S",
+                 static_cast<unsigned long long>(hle_video_flip_count()));
+    }
+    return g_hold.holding;
+}
+
+// sub_1d3a3e0's entry: the step in rdi.
+GUEST_ABI std::int64_t last_state_hook(std::uint64_t, const std::uint64_t* saved) {
+    const std::uint64_t step = saved[5];
+    if (!step || !g_hold_enabled) return 0;
+    auto* minimum = reinterpret_cast<float*>(static_cast<std::uintptr_t>(step + kStepMinimum));
+    if (hold_wanted()) {
+        if (*minimum < 1.0f) {  // the game's own countdown, where it runs longer, is left to it
+            *minimum = 1.0f;
+            g_hold.forced = true;
+        }
+    } else if (g_hold.forced) {
+        g_hold.forced = false;
+        if (*minimum <= 1.0f) *minimum = 0.0f;  // the state goes on this frame
+    }
+    return 0;  // the state runs as ever
+}
+
 }  // namespace
+
+void loading_install(ElfImage* image) {
+    if (!image || image->sha256 != kEboot109Sha256) return;
+    if (!g_hold_enabled) {
+        host_log("loading: the loading screen does not wait for the shaders (BBHOST_LOAD_HOLD=0)");
+        return;
+    }
+    const std::uint64_t at = image->mem.slide + (kLoadLastState - kPreferredGuestSlide);
+    if (!engine_prologue_hook(image, at, kLoadLastStatePrologue, sizeof(kLoadLastStatePrologue),
+                              reinterpret_cast<void*>(&last_state_hook))) {
+        host_log("loading: the in-game step's last state (0x%llx) is not the expected code; the loading screen does not wait for the shaders",
+                 static_cast<unsigned long long>(kLoadLastState));
+    }
+}
 
 void loading_bind(std::uint64_t slide) {
     g_slide = slide;
@@ -53,6 +190,7 @@ bool loading_cutscene() { return g_cutscene.load(std::memory_order_relaxed); }
 
 void loading_tick(std::uint64_t flip) {
     if (!g_slide) return;
+    host_gpu_load_hold_report();  // a minute after a wait's end: what the builds it left were worth
     static bool seen_world = false;
     static std::chrono::steady_clock::time_point began;
     static std::uint64_t began_flip = 0, began_unshown = 0;
@@ -75,11 +213,14 @@ void loading_tick(std::uint64_t flip) {
     const bool fast = g_fast_enabled && loading && !cutscene && frame_rate_converted();  // every converted rate
     if (g_fast.exchange(fast, std::memory_order_relaxed) != fast) hle_video_set_loading_uncapped(fast);
     if (loading && !was) {
+        g_load_seq.fetch_add(1, std::memory_order_relaxed);
         began = now;
         began_flip = flip;
         began_unshown = hle_video_loading_unshown();
         if (seen_world) host_log("loading: begins, flip %llu", static_cast<unsigned long long>(flip));  // a death or a warp
     } else if (!loading && was) {
+        hle_np_load_ended();  // an arrival's load is over: the next load is judged as any other
+        if (host_gpu_load_hold_active()) host_gpu_set_load_hold(false);  // its step ended while held: no later call ends the wait
         host_log("loading: %.2f s (flips %llu-%llu, %llu of them not shown)", std::chrono::duration<double>(now - began).count(),
                  static_cast<unsigned long long>(began_flip), static_cast<unsigned long long>(flip),
                  static_cast<unsigned long long>(hle_video_loading_unshown() - began_unshown));
@@ -87,6 +228,7 @@ void loading_tick(std::uint64_t flip) {
     if (in_game && !seen_world) {
         seen_world = true;
         host_gpu_world_reached();  // the start's shader compiles go back to a quarter of the threads
+        if (g_hold_enabled && host_settings_ref().finish_shaders) host_gpu_cold_start_quiet();
         host_log("world: the first in-game frame, flip %llu, %.1f s after start", static_cast<unsigned long long>(flip),
                  std::chrono::duration<double>(now - g_start).count());
     }

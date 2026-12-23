@@ -44,15 +44,19 @@
 // (buffer_shadow_on).
 
 #include "core/write_watch.h"
+#include "core/access_watch.h"
 #include "engine/gx_resources.h"
 #include "host/apu_memory.h"
 #include "host/import_fallback.h"
 #include "host/copy_runs.h"
 #include "host/gpu_internal.h"
+#include "host/held_memory.h"
 #include "host/gxvk.h"
 #include "host/list_resolve.h"
 #include "host/shadow_place.h"
 #include "host/shadow_copy_order.h"
+#include "host/vertex_plan.h"
+#include "host/vertex_recorded.h"
 #include "log.h"
 
 #include <chrono>
@@ -386,7 +390,10 @@ std::atomic<std::uint64_t> g_staged_pages{0};  // window imports: page copies ta
 // memcpy to these threads, which run it while it records on;
 // shadow_end_uploads_locked, which ends the recording's upload commands
 // before their submission, takes whatever no thread has yet and waits for
-// the rest. BBHOST_SHADOW_COPY_THREADS=N (default 3); 0 copies inline.
+// the rest. A GX buffer's copy in video memory is filled the same way
+// (shadow_staged_copy_locked: gxvk_vk.cpp fill_locked) - 140-400 MiB in the
+// first world frames of an area. BBHOST_SHADOW_COPY_THREADS=N (default 3); 0
+// copies inline.
 class StagedCopies {
 public:
     static StagedCopies& get() {
@@ -405,6 +412,11 @@ public:
     // Every copy handed over so far is done (the command processor, before a
     // submission reads the staging).
     void finish() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!pending_) return;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
         std::uint64_t ran = 0;
         for (;;) {
             Job j;
@@ -419,12 +431,20 @@ public:
             done_one();
         }
         if (ran) inline_runs_.fetch_add(ran, std::memory_order_relaxed);
-        std::unique_lock<std::mutex> lk(mu_);
-        if (pending_) waits_.fetch_add(1, std::memory_order_relaxed);
-        done_cv_.wait(lk, [this] { return pending_ == 0; });
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            if (pending_) waits_.fetch_add(1, std::memory_order_relaxed);
+            done_cv_.wait(lk, [this] { return pending_ == 0; });
+        }
+        const auto us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+        finish_us_.fetch_add(us, std::memory_order_relaxed);
+        if (us > finish_us_max_.load(std::memory_order_relaxed)) finish_us_max_.store(us, std::memory_order_relaxed);  // (one thread's)
     }
     std::uint64_t inline_runs() const { return inline_runs_.load(std::memory_order_relaxed); }
     std::uint64_t waits() const { return waits_.load(std::memory_order_relaxed); }
+    std::uint64_t finish_us() const { return finish_us_.load(std::memory_order_relaxed); }
+    std::uint64_t finish_us_max() const { return finish_us_max_.load(std::memory_order_relaxed); }
     unsigned threads() const { return threads_; }
 
 private:
@@ -465,8 +485,10 @@ private:
     std::size_t pending_ = 0;
     unsigned threads_ = 0;
     std::atomic<std::uint64_t> inline_runs_{0}, waits_{0};
+    std::atomic<std::uint64_t> finish_us_{0}, finish_us_max_{0};  // the command processor's time in finish()
 };
 std::atomic<std::uint64_t> g_staged_pending{0};  // ... and pages left in host memory for a GPU write still to land
+std::atomic<std::uint64_t> g_staged_others{0};   // ... and the bytes shadow_staged_copy_locked copied
 std::uint64_t g_page_checks = 0, g_invalid_cp = 0, g_invalid_gpu = 0;
 std::uint64_t g_span_hist[6] = {};  // calls by pages spanned: 1, 2-4, 5-16, 17-64, 65-256, more
 
@@ -2150,7 +2172,9 @@ bool shadow_stage_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
             }
         }
     }
-    const VkDeviceSize need = (bytes + 255) & ~VkDeviceSize{255};
+    // The copy keeps its source's low byte - a mirror's page, an import or a ring's copy, each the record's own
+    // (host/vertex_plan.h vertex_copy_pad): the chunks' takes are on 256-byte lines.
+    const VkDeviceSize pad = vertex_copy_pad(0, loc.offset), need = (pad + bytes + 255) & ~VkDeviceSize{255};
     if (g_stage_held[slot].empty() || g_stage_fill[slot] + need > kStageChunkBytes) {
         StageChunk c;
         if (!g_stage_free.empty()) {
@@ -2164,7 +2188,8 @@ bool shadow_stage_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
         g_stage_fill[slot] = 0;
     }
     const StageChunk& c = g_stage_held[slot].back();
-    const VkBufferCopy region{loc.offset, g_stage_fill[slot], bytes};
+    const VkDeviceSize at = g_stage_fill[slot] + pad;
+    const VkBufferCopy region{loc.offset, at, bytes};
     vkCmdCopyBuffer(cmd, loc.buffer, c.buffer, 1, &region);
     if (g_stage_census) {
         StageStat& st = g_stage_stats[va];
@@ -2183,10 +2208,10 @@ bool shadow_stage_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
     }
     if (g_stage_dedup) {
         StagedRange& seen = g_stage_seen[slot][StageKey{loc.buffer, loc.offset}];
-        if (bytes >= seen.bytes) seen = StagedRange{c.buffer, g_stage_fill[slot], bytes};
+        if (bytes >= seen.bytes) seen = StagedRange{c.buffer, at, bytes};
     }
     loc.buffer = c.buffer;
-    loc.offset = g_stage_fill[slot];
+    loc.offset = at;
     loc.avail = bytes;
     g_stage_fill[slot] += need;
     bump(g_staged);
@@ -2205,11 +2230,13 @@ bool shadow_stage_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
 // effects flickering whenever the GPU was behind, on an RTX 2060 as on the
 // 8060S, as the constants did before they were copied as recorded (render.cpp,
 // BBHOST_CB_SNAPSHOT). The bytes the draw reads are copied here on the CPU as
-// it records, into a ring the GPU reads (in video memory the CPU writes when
-// there is some: an integrated GPU's, or a discrete one's BAR), and staged
-// into device memory from there when the ring is in host memory. Memory a GPU
-// write is still to land on is left alone (gpu_writes_pending_locked): its
-// draws read it in the GPU's order. BBHOST_VERTEX_SNAPSHOT=0: as before.
+// it records, into a ring the GPU reads: on a discrete GPU staged (rings_staged:
+// device-local, the recording's copies going across at its submission), on an
+// integrated GPU its video memory; with the old placements video memory the
+// CPU writes where it has room, else host memory, from which each copy is
+// staged into device memory for its draw. Memory a GPU write is still to land
+// on is left alone (gpu_writes_pending_locked): its draws read it in the GPU's
+// order. BBHOST_VERTEX_SNAPSHOT=0: as before.
 namespace {
 const bool g_snapshot_on = [] {
     const char* e = std::getenv("BBHOST_VERTEX_SNAPSHOT");
@@ -2231,9 +2258,25 @@ struct SnapRing {
 SnapRing g_snap;
 std::atomic<std::uint64_t> g_snapshots{0}, g_snapshot_bytes{0}, g_snapshot_staged{0}, g_snapshot_pending{0};
 
-bool snap_copy_locked(std::uint64_t va, std::uint64_t bytes, Located& loc);  // below
+bool snap_copy_locked(std::uint64_t va, std::uint64_t bytes, Located& loc, bool index = false);  // below
 
 bool snap_ring_make() {
+    // Staged (rings_staged): device-local, what a recording copied in going across at its submission - its draws, the
+    // pool's among them, read video memory and nothing is staged per draw.
+    if (rings_staged()) {
+        DevBuffer sb;
+        if (create_staged_ring(kStagedSnap, sb, kSnapRing, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                               "the rewritten vertex data's ring", "vertex copies ring")) {
+            g_snap.buffer = sb.buffer;
+            g_snap.memory = sb.memory;
+            g_snap.map = static_cast<std::uint8_t*>(sb.map);
+            g_snap.device_local = true;
+            host_log("buffer shadow: vertex data the game rewrites is copied as its draws record, into a %llu MiB ring staged into "
+                     "video memory (BBHOST_VERTEX_SNAPSHOT=0: read as the GPU reaches it)",
+                     static_cast<unsigned long long>(kSnapRing >> 20));
+            return true;
+        }
+    }
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = kSnapRing;
     bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
@@ -2246,8 +2289,18 @@ bool snap_ring_make() {
     // Video memory the CPU writes on an integrated GPU, and on a discrete one
     // where the rings go there (rings_in_vram); else host memory.
     // Either only while the heap's budget leaves room (ring_fits_budget).
+    // With vertex data as recorded a discrete GPU keeps this ring in host memory (BBHOST_RINGS_IN_VRAM=1 aside): the
+    // command processor writes every record a draw reads into it, and those writes through a resizable BAR's window
+    // held the command processor of an RTX 3070 Ti Laptop GPU at 99% in the Forbidden Woods (-6% of the frame rate),
+    // where host memory read across the bus costs an RTX 4070 nothing measurable.
+    static const bool vram_forced = [] {
+        const char* e = std::getenv("BBHOST_RINGS_IN_VRAM");
+        return e && e[0] == '1';
+    }();
+    const bool recorded_host = !g.integrated && vertex_recorded_on() && !vram_forced;
     std::uint32_t type = UINT32_MAX;
-    if (g.integrated || rings_in_vram()) type = find_memory_type(req.memoryTypeBits, visible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (g.integrated || (rings_in_vram() && !recorded_host))
+        type = find_memory_type(req.memoryTypeBits, visible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     std::string note;
     if (type != UINT32_MAX && !ring_fits_budget(type, req.size, "the rewritten vertex data's ring", &note)) type = UINT32_MAX;
     if (type != UINT32_MAX) {
@@ -2385,14 +2438,14 @@ bool shadow_snapshot_locked(std::uint64_t va, std::uint64_t bytes, Located& loc)
 // the draw has run - copied into the snapshot ring for the open recording, with
 // none of shadow_snapshot_locked's questions (a page the game rewrites, a twin,
 // a GPU write still to land).
-bool shadow_snapshot_known_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
+bool shadow_snapshot_known_locked(std::uint64_t va, std::uint64_t bytes, Located& loc, bool index) {
     if (!bytes || bytes > kSnapMaxBytes) return false;
     if (!g_snap.buffer && !g_snap.failed && run_part_stop(kRunStopRing)) return false;  // the ring made in order (BBHOST_RUN_COMMIT)
     if (g_snap.failed || (!g_snap.buffer && !snap_ring_make())) {
         g_snap.failed = true;
         return false;
     }
-    return snap_copy_locked(va, bytes, loc);
+    return snap_copy_locked(va, bytes, loc, index);
 }
 
 namespace {
@@ -2470,24 +2523,30 @@ bool snap_take_locked(std::uint64_t bytes, VkDeviceSize& at) {
             if (list_resolve::draw_ctx_compare()) list_resolve::check_chunk(2, g.flushes, at, at + n, 0, kSnapRing);
         }
         c->snap_next = at + bytes;
+        if (staged_ring_on(kStagedSnap)) c->snap_spans.add(at, bytes);  // (staged rings: folded at the submission)
         list_resolve::count(list_resolve::kCtxSnapBytes, bytes);
         return true;
     }
-    return snap_ring_take_locked(bytes, at);
+    if (!snap_ring_take_locked(bytes, at)) return false;
+    staged_note(kStagedSnap, at, bytes);
+    return true;
 }
 
-bool snap_copy_locked(std::uint64_t va, std::uint64_t bytes, Located& loc) {
+bool snap_copy_locked(std::uint64_t va, std::uint64_t bytes, Located& loc, bool index) {
     // A ring in host memory stages each copy into device memory (below):
     // in order, for a run part's draw (BBHOST_RUN_COMMIT).
     if (!g_snap.device_local && run_part_stop_buffers(kBsSnapRing)) return false;
+    // A vertex record's copy at an offset whose low byte is its own (the ring's takes are on 256-byte lines:
+    // host/vertex_plan.h vertex_copy_pad), so its draw is planned as guest memory's layout plans it; an index range's
+    // on the line.
+    const VkDeviceSize pad = index ? 0 : vertex_copy_pad(0, va);
     VkDeviceSize at = 0;
-    if (!snap_take_locked(bytes, at)) return false;
-    std::memcpy(g_snap.map + at, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), bytes);
+    if (!snap_take_locked(bytes + pad, at)) return false;
+    at += pad;
+    std::memcpy(g_snap.map + at, recorded_source(va, bytes), bytes);  // (through the mirror mapping while a watch is on)
     bump(g_snapshots);
     bump(g_snapshot_bytes, bytes);  // not a locked add: it would wait for the copy to drain
-    loc.buffer = g_snap.buffer;
-    loc.offset = at;
-    loc.avail = bytes;
+    put_place(loc, g_snap.buffer, at, bytes);
     // A ring in host memory: the copy staged into device memory for the draw,
     // from the ring - what the draw read when it recorded.
     if (!g_snap.device_local && shadow_stage_locked(va, bytes, loc)) bump(g_snapshot_staged);
@@ -2498,23 +2557,246 @@ std::atomic<std::uint64_t> g_fallback[import_fallback::kChoices], g_fallback_byt
 std::atomic<std::uint64_t> g_fallback_mirror_why[kLocWhys];  // why the mirrors did not serve a range in no import
 }  // namespace
 
-bool shadow_copy_bytes_locked(const void* src, std::uint64_t bytes, Located& loc) {
+bool shadow_copy_bytes_locked(const void* src, std::uint64_t bytes, Located& loc, std::uint64_t va) {
     if (!bytes || bytes > kSnapMaxBytes) return false;
     if (!g_snap.buffer && !g_snap.failed && run_part_stop(kRunStopRing)) return false;  // the ring made in order (BBHOST_RUN_COMMIT)
     if (g_snap.failed || (!g_snap.buffer && !snap_ring_make())) {
         g_snap.failed = true;
         return false;
     }
+    const VkDeviceSize pad = vertex_copy_pad(0, va);  // (on the record's own low byte, as snap_copy_locked's)
     VkDeviceSize at = 0;
-    if (!snap_take_locked(bytes, at)) return false;
+    if (!snap_take_locked(bytes + pad, at)) return false;
+    at += pad;
     std::memcpy(g_snap.map + at, src, bytes);
-    loc.buffer = g_snap.buffer;
-    loc.offset = at;
-    loc.avail = bytes;
+    put_place(loc, g_snap.buffer, at, bytes);
     return true;
 }
 
-int shadow_import_fallback_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t read_bytes, Located& out) {
+// ---- Vertex and index data copied as recorded (host/vertex_recorded.h, BBHOST_VERTEX_RECORDED) ----
+namespace {
+using vtx_recorded::kClasses;
+std::atomic<std::uint64_t> g_rec_copies[kClasses][2] = {}, g_rec_bytes[kClasses][2] = {};  // [class][vertex record, index range]
+std::atomic<std::uint64_t> g_rec_host{0};                                                   // into a ring in host memory
+std::atomic<std::uint64_t> g_rec_fell[kClasses][kRecWhys] = {};
+vtx_recorded::ReadLedger g_rec_reads;  // under g.mu: in-place reads of dynamic buffers still to run
+// A copy made earlier in the recording under way of the same range, bound again: the heap's bytes are final from the call
+// until the GPU is done with them, and a dynamic buffer's change only by a copy-back the command processor makes (the
+// epoch counts those), so within one recording - and for a dynamic buffer one epoch - they are the same bytes; the ring
+// keeps a recording's copies until it has run. Direct-mapped by range, under g.mu.
+struct alignas(64) RecShare {
+    std::uint64_t va = 0, bytes = 0, serial = ~0ull, epoch = 0;
+    VkDeviceSize at = 0;
+    bool index = false;  // an index range's copy (placed on a 256-byte line) or a vertex record's (on its own low byte)
+};
+// (Few are found again - 6 in 1,000, passes over the same mesh close behind each other - and every copy looks: the table is
+// small enough to stay in the core's own cache. At 4,096 entries the look was a cache miss, 1.2% of the command processor.)
+constexpr std::size_t kRecShares = 256;
+RecShare g_rec_share[kRecShares];
+std::uint64_t g_rec_epoch = 1;  // under g.mu: the copy-backs the command processor has made, + 1
+std::atomic<std::uint64_t> g_rec_map_epoch{0};  // Maps that handed out a dynamic buffer's own memory (the game's thread)
+std::atomic<std::uint64_t> g_rec_shared[2] = {}, g_rec_shared_bytes{0};
+// BBHOST_VERTEX_SHARE_CHECK=1 (a test aid): each copy bound again checked against the memory it was copied from, at the
+// later draw - the bytes the draw would have taken in a copy of its own.
+const bool g_rec_share_check = [] {
+    const char* e = std::getenv("BBHOST_VERTEX_SHARE_CHECK");
+    return e && e[0] == '1';
+}();
+std::atomic<std::uint64_t> g_rec_share_same{0}, g_rec_share_differ{0};
+std::uint64_t g_rec_reads_noted = 0;   // under g.mu
+const char* const kRecWhyName[kRecWhys] = {"over 1 MiB", "the ring full of the open recording's copies", "a GPU write over it still to land",
+                                           "a twin over it", "not mapped", "a run part's (in order)", "outside the heap or its guards tripped",
+                                           "a copy version over it still to be put in place"};
+// In-place reads of dynamic buffers noted, by why (vtx_recorded::InPlaceWhy); the first few of each named.
+std::uint64_t g_rec_reads_why[vtx_recorded::kInPlaceWhys] = {};
+// GPU writes the exact table had no room for (gpu_writes_note_locked), and the newest recording one went into: until it
+// has run, gpu_writes_exact_pending_locked answers as the pages do.
+std::uint64_t g_exact_dropped = 0, g_exact_dropped_serial = 0;
+}  // namespace
+
+vtx_recorded::Mode vertex_recorded_mode() {
+    // Settled once the device is made (the rings it copies into are the device's): off until then.
+    if (!g.ok) return vtx_recorded::Mode::kOff;
+    static const vtx_recorded::Mode m = [] {
+        const char* e = std::getenv("BBHOST_VERTEX_RECORDED");
+        const vtx_recorded::Mode d = vtx_recorded::decide(e);
+        host_log("buffer shadow: vertex and index data GX rewrites (its upload heap, dynamic buffers) %s%s",
+                 d == vtx_recorded::Mode::kOn        ? "copied as their draws record, and copy-backs into dynamic vertex and index buffers "
+                                                       "made by the command processor"
+                 : d == vtx_recorded::Mode::kCompare ? "read as before, each copy as recorded checked against it"
+                                                     : "read as before",
+                 e && *e ? " (BBHOST_VERTEX_RECORDED)" : " (the default on every device)");
+        return d;
+    }();
+    return m;
+}
+
+namespace {
+// The host's own mapping of the direct memory at guest [va, va + bytes): no watch protects it and no remap of the
+// game's takes it away. Null outside one direct mapping.
+const std::uint8_t* mirror_source(std::uint64_t va, std::uint64_t bytes) {
+    if (!g.mirror) return nullptr;
+    for (const GuestMapInfo& mi : g.maps) {
+        if (!mi.dmem || mi.phys < 0 || va < mi.va || va + bytes > mi.va + mi.len) continue;
+        const std::uint64_t phys = static_cast<std::uint64_t>(mi.phys) + (va - mi.va);
+        if (phys + bytes <= g.mirror_size) return static_cast<const std::uint8_t*>(g.mirror) + phys;
+    }
+    return nullptr;
+}
+}  // namespace
+
+const std::uint8_t* recorded_source(std::uint64_t va, std::uint64_t bytes) {
+    if (access_watch_on()) {
+        if (const std::uint8_t* m = mirror_source(va, bytes)) return m;
+    }
+    return reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(va));
+}
+
+bool shadow_copy_recorded_locked(int cls, bool index, std::uint64_t va, std::uint64_t bytes, Located& loc) {
+    const auto fell = [&](int why) {
+        bump(g_rec_fell[cls][why]);
+        return false;
+    };
+    if (!bytes || bytes > kSnapMaxBytes) return fell(kRecTooLong);
+    if (run_part_stop(kRunStopRing)) return fell(kRecRunPart);  // (a run part's draw: in order)
+    if (!hle_kernel_va_mapped(va, bytes)) return fell(kRecUnmapped);
+    if (cls == vtx_recorded::kClassDynamic) {
+        // (the range's memory holds what the stream has there unless a GPU write or a copy version is still to land on it)
+        vtx_recorded::DynRange r;
+        r.gpu_write = gpu_writes_exact_pending_locked(va, bytes);
+        r.version = copy_versions_overlap_locked(va, va + bytes);
+        r.twin = twin_covers_locked(va, bytes);
+        switch (vtx_recorded::dynamic_copy_decide(r)) {
+            case vtx_recorded::kDynGpuWrite: return fell(kRecGpuWrite);
+            case vtx_recorded::kDynVersion: return fell(kRecVersion);
+            case vtx_recorded::kDynTwin: return fell(kRecTwin);
+            default: break;
+        }
+    }
+    if (g_snap.failed || (!g_snap.buffer && !snap_ring_make())) {
+        g_snap.failed = true;
+        return fell(kRecRingFull);
+    }
+    // (a Map of a dynamic buffer's own memory lets the game write it in place from then on: copies made before it are not
+    // bound again)
+    const std::uint64_t epoch =
+        cls == vtx_recorded::kClassDynamic ? g_rec_epoch + (g_rec_map_epoch.load(std::memory_order_acquire) << 40) : 0;
+    RecShare& sh = g_rec_share[static_cast<std::size_t>((va * 0x9e3779b97f4a7c15ull) >> 56) % kRecShares];
+    if (sh.va == va && sh.bytes >= bytes && sh.serial == g.flushes && sh.epoch == epoch && sh.index == index && !run_part()) {
+        if (g_rec_share_check) {
+            const auto* now = recorded_source(va, bytes);
+            if (std::memcmp(g_snap.map + sh.at, now, bytes) == 0) {
+                bump(g_rec_share_same);
+            } else {
+                bump(g_rec_share_differ);
+                static int said = 0;
+                if (said++ < 4) {
+                    std::uint64_t k = 0;
+                    while (k < bytes && g_snap.map[sh.at + k] == now[k]) ++k;
+                    host_log("vertex data as recorded: a copy bound again DIFFERS from its memory at the later draw: %s at 0x%llx, %llu "
+                             "bytes, first differing byte +%llu",
+                             cls == vtx_recorded::kClassDynamic ? "a dynamic buffer's" : "the heap's", static_cast<unsigned long long>(va),
+                             static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(k));
+                }
+            }
+        }
+        bump(g_rec_shared[index ? 1 : 0]);
+        bump(g_rec_shared_bytes, bytes);
+        put_place(loc, g_snap.buffer, sh.at, bytes);
+        return true;
+    }
+    // A vertex record at an offset whose low byte is its own (the ring's takes are on 256-byte lines): the vertex plan
+    // packs elements by their binding's alignment, which is then the record's in guest memory - as the old path's
+    // mirror or import and the pool's copy place it, so a draw's plan and pipeline are the same whichever made it.
+    const VkDeviceSize pad = index ? 0 : vertex_copy_pad(0, va);
+    VkDeviceSize at = 0;
+    if (!snap_take_locked(bytes + pad, at)) return fell(kRecRingFull);
+    at += pad;
+    std::memcpy(g_snap.map + at, recorded_source(va, bytes), bytes);
+    if (!run_part()) sh = RecShare{va, bytes, g.flushes, epoch, at, index};
+    bump(g_rec_copies[cls][index ? 1 : 0]);
+    bump(g_rec_bytes[cls][index ? 1 : 0], bytes);  // not a locked add: it would wait for the copy to drain
+    if (!g_snap.device_local) bump(g_rec_host);  // read across the bus: never staged per draw
+    put_place(loc, g_snap.buffer, at, bytes);
+    return true;
+}
+
+void shadow_recorded_fell_locked(int cls, int why) { bump(g_rec_fell[cls][why]); }
+
+void recorded_read_in_place_locked(std::uint64_t va, std::uint64_t bytes, int why) {
+    g_rec_reads.note(va, va + bytes, g.flushes);
+    ++g_rec_reads_noted;
+    if (why < 0 || why >= vtx_recorded::kInPlaceWhys) return;
+    if (g_rec_reads_why[why]++ < 3) {
+        GxResourceInfo info;
+        const bool gx = gx_resource_at(va, 1, &info);
+        host_log("vertex data as recorded: an in-place read noted (%s): 0x%llx, %llu bytes; the GX resource at it: %s 0x%llx +%u, usage %u, "
+                 "bind 0x%x; pipeline %s, flip %llu",
+                 vtx_recorded::in_place_why_name(why), static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes),
+                 gx ? (info.type == 1 ? "a buffer" : "a texture") : "none", static_cast<unsigned long long>(gx ? info.memory : 0),
+                 gx ? info.bytes : 0u, gx ? info.usage : 0u, gx ? info.bind : 0u, t_draw_pipeline ? t_draw_pipeline : "-",
+                 static_cast<unsigned long long>(hle_video_flip_count()));
+    }
+}
+bool recorded_read_pending_locked(std::uint64_t va, std::uint64_t bytes) {
+    if (!g_rec_reads.size()) return false;
+    g_rec_reads.retire(g.completed_submits);
+    return g_rec_reads.pending(va, va + bytes, g.completed_submits);
+}
+bool shadow_snap_in_host_memory() { return g_snap.buffer && !g_snap.device_local; }
+void recorded_copyback_made_locked() { ++g_rec_epoch; }
+void recorded_own_mapped() { g_rec_map_epoch.fetch_add(1, std::memory_order_release); }
+const std::uint8_t* shadow_snap_map() { return g_snap.map; }
+
+std::string recorded_report_locked() {
+    using ull = unsigned long long;
+    char b[1024];
+    std::snprintf(b, sizeof(b),
+                  "vertex data as recorded (BBHOST_VERTEX_RECORDED=%s): copied as their draws recorded: GX's upload heap's vertex records %llu "
+                  "(%.1f MiB), index ranges %llu (%.1f MiB); dynamic buffers' vertex records %llu (%.1f MiB), index ranges %llu (%.1f MiB); of "
+                  "them into a ring in host memory (read across the bus) %llu; in-place reads of dynamic buffers noted %llu (%zu pending); "
+                  "copies bound again within their recording: vertex records %llu, index ranges %llu (%.1f MiB not copied)",
+                  vertex_recorded_mode() == vtx_recorded::Mode::kOn ? "1" : vertex_recorded_mode() == vtx_recorded::Mode::kCompare ? "compare" : "0",
+                  static_cast<ull>(g_rec_copies[0][0].load()), g_rec_bytes[0][0].load() / 1048576.0, static_cast<ull>(g_rec_copies[0][1].load()),
+                  g_rec_bytes[0][1].load() / 1048576.0, static_cast<ull>(g_rec_copies[1][0].load()), g_rec_bytes[1][0].load() / 1048576.0,
+                  static_cast<ull>(g_rec_copies[1][1].load()), g_rec_bytes[1][1].load() / 1048576.0, static_cast<ull>(g_rec_host.load()),
+                  static_cast<ull>(g_rec_reads_noted), g_rec_reads.size(), static_cast<ull>(g_rec_shared[0].load()),
+                  static_cast<ull>(g_rec_shared[1].load()), g_rec_shared_bytes.load() / 1048576.0);
+    std::string out = b;
+    if (g_rec_share_check) {
+        std::snprintf(b, sizeof(b), "; the copies bound again against their memory at the later draw (BBHOST_VERTEX_SHARE_CHECK): the same %llu, "
+                      "DIFFERING %llu", static_cast<ull>(g_rec_share_same.load()), static_cast<ull>(g_rec_share_differ.load()));
+        out += b;
+    }
+    for (int c = 0; c < kClasses; ++c) {
+        std::string f;
+        for (int w = 0; w < kRecWhys; ++w) {
+            if (const std::uint64_t n = g_rec_fell[c][w].load()) {
+                char t[96];
+                std::snprintf(t, sizeof(t), "%s %s %llu", f.empty() ? "" : ",", kRecWhyName[w], static_cast<ull>(n));
+                f += t;
+            }
+        }
+        out += c == 0 ? "; left to the old path: the heap's:" : "; dynamic buffers':";
+        out += f.empty() ? " none" : f;
+    }
+    std::string r;
+    for (int w = 0; w < vtx_recorded::kInPlaceWhys; ++w) {
+        if (!g_rec_reads_why[w]) continue;
+        char t[96];
+        std::snprintf(t, sizeof(t), "%s %s %llu", r.empty() ? "" : ",", vtx_recorded::in_place_why_name(w), static_cast<ull>(g_rec_reads_why[w]));
+        r += t;
+    }
+    if (!r.empty()) out += "; in-place reads noted by why:" + r;
+    if (g_exact_dropped) {
+        std::snprintf(b, sizeof(b), "; GPU writes the exact table had no room for %llu (answered by their pages until they ran)",
+                      static_cast<ull>(g_exact_dropped));
+        out += b;
+    }
+    return out;
+}
+
+int shadow_import_fallback_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t read_bytes, Located& out, bool index) {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_IMPORT_COPY");
         return !(e && e[0] == '0');
@@ -2540,7 +2822,7 @@ int shadow_import_fallback_locked(std::uint64_t va, std::uint64_t bytes, std::ui
     if (need_ring && !ring_ok) g_snap.failed = true;
     import_fallback::Choice c = import_fallback::choose(on, mirror, n, kSnapMaxBytes, pending, ring_ok);
     if (c == import_fallback::kCopy) {
-        if (snap_copy_locked(va, n, out))
+        if (snap_copy_locked(va, n, out, index))
             bump(g_fallback_bytes, n);
         else
             c = import_fallback::kNoRing;  // full with the open recording's copies (g_snap_full)
@@ -2555,7 +2837,7 @@ std::string shadow_import_fallback_report() {
     for (const auto& v : g_fallback) any += v.load();
     if (!any) return {};
     static const char* const kWhy[kLocWhys] = {"not asked", "a twin", "no mirror", "in place", "across windows", "served", "host memory",
-                                               "no room", "no window", "no import", "a GPU write pending", "no copy"};
+                                               "no room", "no window", "no import", "a GPU write pending", "no copy", "known memory"};
     std::string why;
     for (int k = 0; k < kLocWhys; ++k) {
         if (const std::uint64_t n = g_fallback_mirror_why[k].load()) why += std::string(why.empty() ? "" : ", ") + kWhy[k] + " " + std::to_string(n);
@@ -2743,10 +3025,64 @@ private:
 PageSerials g_gpu_write_pages{21 - kPageShift}, g_gpu_write_small{21 - kSmallShift};
 }  // namespace
 
+// Without the lock, coarse (host/held_memory.h): by 2 MiB region, the newest recording a GPU write went into - what a
+// GX resource's release asks first (gpu_writes_need_coarse), so that one with no GPU write near it still to run does
+// not wait for the renderer's lock. Noted under the lock by gpu_writes_note_locked; read by any thread.
+static held_memory::RegionSerials g_region_serials;
+
+// Vertex data as recorded (host/vertex_recorded.h): each GPU write still to land, exactly - its range and recording - for
+// the questions a copy-back made early and a dynamic buffer's copy ask: the pages below answer for a write's neighbours
+// on its page too. Under the lock; let go once their recording has run.
+struct ExactWrite {
+    std::uint64_t lo, hi, serial;
+};
+std::vector<ExactWrite> g_exact_writes;
+void exact_writes_retire_locked() {
+    if (g_exact_writes.empty() || g_exact_writes.front().serial >= g.completed_submits) return;
+    std::size_t keep = 0;
+    for (const ExactWrite& w : g_exact_writes) {
+        if (w.serial >= g.completed_submits) g_exact_writes[keep++] = w;
+    }
+    g_exact_writes.resize(keep);
+}
+
+bool gpu_writes_exact_pending_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t* lo, std::uint64_t* hi) {
+    if (!bytes) return false;
+    // (a write is in the pages' tables as well: with none over the range's pages, none over the range)
+    if (!gpu_writes_pending_locked(va, bytes)) return false;
+    // A write the table had no room for: the pages' answer stands until its recording has run.
+    if (g_exact_dropped_serial && g_exact_dropped_serial >= g.completed_submits) {
+        if (lo) *lo = va;
+        if (hi) *hi = va + bytes;
+        return true;
+    }
+    exact_writes_retire_locked();
+    for (const ExactWrite& w : g_exact_writes) {
+        if (w.lo < va + bytes && va < w.hi && w.serial >= g.completed_submits) {
+            if (lo) *lo = w.lo;
+            if (hi) *hi = w.hi;
+            return true;
+        }
+    }
+    return false;
+}
+
 void gpu_writes_note_locked(std::uint64_t va, std::uint64_t bytes) {
     if (!bytes) return;
     gxvk::heap_written(gxvk::kHeapGuardGpuWrite, va, bytes);  // GX's upload heap holds none (stage 1d.1 rests on it)
     const std::uint64_t serial = g.flushes;  // the recording under way
+    // (only a write the pages' tables hold: gpu_writes_exact_pending_locked asks them first)
+    const bool tabled = bytes <= kSmallWrite || ((va + bytes - 1) >> kPageShift) - (va >> kPageShift) <= (1u << 16);
+    if (tabled && vertex_recorded_mode() != vtx_recorded::Mode::kOff) {  // (=compare asks them too: what the switch would)
+        if (g_exact_writes.size() >= 1024) exact_writes_retire_locked();
+        if (g_exact_writes.size() < 65536) {
+            g_exact_writes.push_back({va, va + bytes, serial});
+        } else {
+            ++g_exact_dropped;
+            g_exact_dropped_serial = std::max(g_exact_dropped_serial, serial);
+        }
+    }
+    g_region_serials.note(va, bytes, serial);
     if (bytes <= kSmallWrite) {
         for (std::uint64_t p = va >> kSmallShift; p <= (va + bytes - 1) >> kSmallShift; ++p) g_gpu_write_small.note(p, serial);
         return;
@@ -2765,6 +3101,21 @@ bool gpu_writes_pending_locked(std::uint64_t va, std::uint64_t bytes) {
         if (g_gpu_write_small.pending(p)) return true;
     }
     return false;
+}
+
+std::uint64_t gpu_writes_need_coarse(std::uint64_t va, std::uint64_t bytes) { return g_region_serials.need(va, bytes); }
+
+std::uint64_t gpu_writes_need_locked(std::uint64_t va, std::uint64_t bytes) {
+    if (!bytes) return 0;
+    std::uint64_t need = 0;
+    const auto take = [&](const PageSerials& t, unsigned shift) {
+        for (std::uint64_t p = va >> shift; p <= (va + bytes - 1) >> shift; ++p) {
+            if (t.pending(p)) need = std::max(need, t.latest(p) + 1);
+        }
+    };
+    take(g_gpu_write_pages, kPageShift);
+    if (bytes <= (64u << 20)) take(g_gpu_write_small, kSmallShift);  // (a larger range's small writes are in its 64 KiB pages' too)
+    return need;
 }
 
 std::uint64_t gpu_writes_dropped_locked() { return std::max(g_gpu_write_pages.dropped(), g_gpu_write_small.dropped()); }
@@ -2805,7 +3156,7 @@ void shadow_written_locked(std::uint64_t va, std::uint64_t bytes, bool by_gpu) {
             ++gpu_pages;
         }
     }
-    if (gpu_pages) g_gpu_written.fetch_add(gpu_pages, std::memory_order_relaxed);
+    if (gpu_pages) bump(g_gpu_written, gpu_pages);
 }
 
 namespace {
@@ -2895,6 +3246,21 @@ void verify_batch_locked() {
 }  // namespace
 
 VkCommandBuffer shadow_upload_cmd_locked() { return upload_cmd_locked(); }
+
+void shadow_staged_copy_locked(void* dst, std::uint64_t va, std::size_t bytes) {
+    // (The host's mapping: a copy on another thread is not to meet a remap of the game's.)
+    const std::uint8_t* src = mirror_source(va, bytes);
+    if (!src) src = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(va));
+    bump(g_staged_others, bytes);
+    StagedCopies& sc = StagedCopies::get();
+    if (!sc.on()) {
+        std::memcpy(dst, src, bytes);
+        return;
+    }
+    constexpr std::size_t kPiece = 512u << 10;  // the threads share a large one
+    for (std::size_t at = 0; at < bytes; at += kPiece) sc.push(static_cast<std::uint8_t*>(dst) + at, src + at, std::min(kPiece, bytes - at));
+}
+VkCommandBuffer shadow_upload_open_locked() { return g_upload_slot == g.slot ? g_upload_cmd[g.slot] : VK_NULL_HANDLE; }
 
 // The copies this recording made, ended; submit_locked runs them first.
 VkCommandBuffer shadow_end_uploads_locked() {
@@ -3380,7 +3746,7 @@ void shadow_keeper_work() {
 std::string shadow_report() {
     std::uint64_t resident = 0;
     for (std::uint32_t c = 0; c < gcn::kDmemChunks; ++c) resident += g_mirrors[c].resident_pages;
-    char buf[768];
+    char buf[1024];
     std::snprintf(buf, sizeof(buf),
                   "buffer shadow: %llu binds from device memory, %llu page copies (%.1f MiB), %llu from host memory; %llu pages "
                   "dynamic, %llu GPU writes over them; %llu page checks; invalidations %llu by the CP and %llu by the GPU",
@@ -3400,14 +3766,17 @@ std::string shadow_report() {
         std::snprintf(v, sizeof(v), "; copies that waited for an earlier one into their page %llu", static_cast<unsigned long long>(g_copy_waits));
         std::strncat(buf, v, sizeof(buf) - std::strlen(buf) - 1);
     }
-    if (const std::uint64_t staged = g_staged_pages.load()) {
-        char v[256];
+    if (const std::uint64_t staged = g_staged_pages.load(), others = g_staged_others.load(); staged || others) {
+        char v[384];
         const StagedCopies& sc = StagedCopies::get();
         std::snprintf(v, sizeof(v),
-                      "; %llu page copies through staging (window imports; %u copy threads, %llu copied by the command processor at a "
-                      "submission, %llu submissions waited), %llu pages waiting for a GPU write",
-                      static_cast<unsigned long long>(staged), sc.threads(), static_cast<unsigned long long>(sc.inline_runs()),
-                      static_cast<unsigned long long>(sc.waits()), static_cast<unsigned long long>(g_staged_pending.load()));
+                      "; %llu page copies through staging and %llu MiB of GX buffers' own (window imports; %u copy threads, %llu copied by the "
+                      "command processor at a submission, %llu submissions waited: %.1f ms there in all, the longest %.1f ms), %llu pages waiting "
+                      "for a GPU write",
+                      static_cast<unsigned long long>(staged), static_cast<unsigned long long>(others >> 20), sc.threads(),
+                      static_cast<unsigned long long>(sc.inline_runs()), static_cast<unsigned long long>(sc.waits()),
+                      static_cast<double>(sc.finish_us()) / 1000.0, static_cast<double>(sc.finish_us_max()) / 1000.0,
+                      static_cast<unsigned long long>(g_staged_pending.load()));
         std::strncat(buf, v, sizeof(buf) - std::strlen(buf) - 1);
     }
     char h[160];
@@ -3596,6 +3965,12 @@ std::string shadow_report() {
 std::string host_gpu_shadow_report() {
     std::lock_guard<GpuMutex> lock(gpu::g.mu);
     std::string r = gpu::shadow_report();
+    // Vertex data as recorded (host/vertex_recorded.h): its copies, the copy-backs, the old path's records by owner, the
+    // compare and the access watch, a line each.
+    for (const std::string& l : {gpu::recorded_report_locked(), gpu::copyback_report_locked(), gpu::vertex_owner_report_locked(),
+                                 gpu::recorded_compare_report_locked(), access_watch_report()}) {
+        if (!l.empty()) r += "\n" + l;
+    }
     // BBHOST_SLOW_DIAG=1: the window's placement lines (render.cpp, gxvk_vk.cpp) and the mirrors' room refusals in it.
     if (const std::string d = gpu::slow_diag_report(); !d.empty()) {
         using namespace gpu;
@@ -3689,5 +4064,6 @@ void host_gpu_shadow_gx_settled(std::uint64_t va, std::size_t bytes) {
 void host_gpu_shadow_cp_write(std::uint64_t va, std::size_t bytes) {
     using namespace gpu;
     std::lock_guard<GpuMutex> lock(g.mu);
+    twin_missed_write_locked(va, bytes, "a write made on the CPU");
     shadow_written_locked(va, bytes, false);
 }

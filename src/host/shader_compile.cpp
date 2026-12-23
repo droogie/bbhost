@@ -8,7 +8,6 @@
 #include "host/shader_cache_files.h"
 #include "host/translation_cache.h"
 #include "log.h"
-#include "translator_fingerprint.h"
 
 #include <SDL3/SDL.h>
 #include <vulkan/vulkan.h>
@@ -236,7 +235,7 @@ int shader_compile_session() {
         if (!g_run.empty()) out << "run " << g_run << "\n";
         out << "when " << when << "\n"
             << "bbhost " << BBHOST_VERSION << "\n"
-            << "translator " << BBHOST_TRANSLATOR_FINGERPRINT << "\n"
+            << "translator " << gpu::translator_fingerprint() << "\n"
             << "device " << device << "\n"
             << "shaders " << (hlsl ? "HLSL" : "Lifted") << "\n"
             << "stages " << p.done << " of " << p.total << ", " << p.failed << " failed\n"
@@ -354,7 +353,7 @@ ShaderCacheState shader_cache_state(const std::string& data, const std::vector<s
     s.stage_manifest_bytes = size_of(d / "stage-manifest.bin");
     s.pipeline_manifest_bytes = size_of(d / "pipeline-manifest.bin");
     s.have_caches = s.translation_bytes > 0 || s.pipeline_bytes > 0;
-    s.translator_current = s.cache_translator == BBHOST_TRANSLATOR_FINGERPRINT;
+    s.translator_current = s.cache_translator == gpu::translator_fingerprint();
     // The pipeline cache's header: length, version, vendor, device, UUID.
     {
         std::ifstream in(d / "vulkan-pipeline-cache.bin", std::ios::binary);

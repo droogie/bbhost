@@ -35,7 +35,7 @@
 // WRITE_DATA with a payload the write pointer after it; the refill's result
 // when it gives nothing). They write the game's packets always: the command
 // processor walks them. Each also notes its packet in its chunk's host list
-// (host/host_lists.h; nothing unless BBHOST_HOST_LISTS is on).
+// (host/host_lists.h).
 // tests/decomp/gx_labels_test.cpp checks them against the game's code on
 // generated inputs.
 //
@@ -44,8 +44,11 @@
 // predication on, bit 1 the predicate the end-of-shader header carries).
 //
 // Leaves: entered straight from the game's code, they touch only the game's
-// memory. With the writers' census (BBHOST_CP_WRITERS=1), which hooks the
-// game's prologues of three of them, the game's versions stay;
+// memory. They are required (DecompFunction::required): the command processor
+// runs only what the host lists hold, so with the game's versions every label
+// and wait is lost and the game waits for ever - BBHOST_DECOMP=0,
+// BBHOST_DECOMP_OFF and the writers' census (BBHOST_CP_WRITERS=1, which
+// counts the callers of the game's other writers) leave them in place.
 // BBHOST_DECOMP_COMPARE=1 runs the game's version of each in their place and
 // checks ours against every call (hosted).
 #include "core/thunk.h"
@@ -523,11 +526,13 @@ void report() {
 
 }  // namespace
 
-// The census of who calls the packet writers (BBHOST_CP_WRITERS=1) hooks the
-// game's own prologues of the end-of-pipe, end-of-shader and wait writers, so
-// with it the game's versions stay.
+// Required: the census of who calls the packet writers (BBHOST_CP_WRITERS=1)
+// leaves these ours, and counts the callers of the writers that stay the game's.
 void decomp_gx_labels_add() {
-    if (const char* e = std::getenv("BBHOST_CP_WRITERS"); e && e[0] == '1') return;
+    if (const char* e = std::getenv("BBHOST_CP_WRITERS"); e && e[0] == '1')
+        host_log("decomp: BBHOST_CP_WRITERS=1: the %zu label and wait writers bbhost draws from stay ours; the census counts the "
+                 "callers of the game's other writers",
+                 static_cast<std::size_t>(kWriters));
     static void* const kOurs[kWriters] = {
         reinterpret_cast<void*>(&gnm_write_end_of_pipe_event),
         reinterpret_cast<void*>(&gnm_write_end_of_shader_event),
@@ -546,6 +551,7 @@ void decomp_gx_labels_add() {
     for (std::size_t i = 0; i < kWriters; ++i) {
         const LabelWriter& w = kTable[i];
         DecompFunction fn{w.name, "gx", w.bn, w.bytes, w.n, kOurs[i], DecompKind::Leaf};
+        fn.required = true;
         fn.original = &g_original[i];
         fn.compare = kCompare[i];
         fn.counts = &g_counts[i];

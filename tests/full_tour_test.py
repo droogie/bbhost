@@ -168,5 +168,29 @@ class ListTest(unittest.TestCase):
         self.assertEqual((g.gs["es"], g.gs["es_ref"], g.gs["copy"], g.gs["copy_ref"]), (None, (3, pl.fnv1a(es)), None, (2, pl.fnv1a(copy))))
 
 
+class GameEnvTest(unittest.TestCase):
+    """A chunk's game environment: the harness's defaults (the log and the
+    reports a tour reads) reach the game under the chunk's own settings, and
+    --env's go in last; the caller's other BBHOST_ variables stay out."""
+
+    def test_tooling_and_env_reach_the_game(self):
+        settings = ft.run_settings(Path("/tmp/c00"), 1140, env=["BBHOST_HOST_LISTS_PROVE=1"])
+        env = ft.area_check.game_env(settings, environ={"PATH": "/usr/bin", "BBHOST_HOST_LISTS_PROVE": "0", "BBHOST_STRAY": "1"})
+        self.assertEqual(env["BBHOST_TOOLING"], "1")
+        self.assertEqual(env["BBHOST_HOST_LISTS_PROVE"], "1")
+        self.assertEqual(env["BBHOST_TEST_WARP"], "1")
+        self.assertEqual(env["BBHOST_MAPVAL_DEADLINE"], "1065")
+        self.assertNotIn("BBHOST_STRAY", env)
+
+    def test_env_may_turn_tooling_off(self):
+        settings = ft.run_settings(Path("/tmp/c00"), 1140, env=["BBHOST_TOOLING=0"])
+        self.assertEqual(ft.area_check.game_env(settings, environ={})["BBHOST_TOOLING"], "0")
+
+    def test_a_pipeline_list(self):
+        settings = ft.run_settings(Path("/tmp/c00"), 100, pipeline_list="/tmp/list.bin")
+        self.assertEqual(settings["BBHOST_PIPELINE_LIST"], str(Path("/tmp/list.bin").resolve()))
+        self.assertEqual(settings["BBHOST_MAPVAL_DEADLINE"], "120")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -85,24 +85,58 @@ Kyo's Central Yharnam save (640x360 and 1080p) as the profile, where the
 command processor is the limit on a Radeon 8060S: 148 and 136 fps against 134
 and 124 for the same build without it, alternating (+10%). A profile outlives
 small changes: a function it no longer matches is built as without one.
+`tools/pgo_fit.py <build log> pgo/bbhost.proftext` says how much of what the
+profile counted that is, and in which functions: one new branch in the
+renderer's draw function is 9% of it. `tools/ci_build.sh` and
+`tools/ci_windows.sh` print it after a build with a profile, with a warning
+from 3% on: then record it again.
 
-The release's Windows build is built with the repository's profile,
-`pgo/bbhost.proftext` (`CI_PGO=1 tools/ci_windows.sh`, the release workflow):
-LLVM's text form, which any later `llvm-profdata` reads, with the source tree
+The release's builds are built with the repository's profiles:
+`pgo/bbhost.proftext` for Windows (`CI_PGO=1 tools/ci_windows.sh`, the release
+workflow), `pgo/bbhost-linux.proftext` for Linux and the Steam Deck kit
+(`CI_PGO=1 tools/ci_build.sh`). Each is recorded with the Clang that builds its
+release, since a profile names a function's branches by the shape that Clang
+gave it: Clang 22.1.6 for Windows, Ubuntu 24.04's Clang 18 for Linux. Where
+another Clang is installed - the release workflow's Arch Linux container has
+the newest - `tools/ci_windows.sh` takes the profile's from Arch's archive
+(`tools/fetch_clang.sh`, which pins it): the newest, 23.1.7, could not use the
+profile of about twice as many functions. A profile recorded with another
+Clang goes in together with that version there.
+They are LLVM's text form, which any later `llvm-profdata` reads, with the source tree
 it was recorded in written `@SRC@` - a file-local function's name carries its
 source's absolute path (about 40% of them), so a profile used from another
 checkout would miss those. `tools/pgo_store.sh <profdata> <tree it was built
-from>` stores a new one; `tools/pgo_use.sh <out.profdata> [tree]` makes the
-`.profdata` for a tree. Record it again before a release (an instrumented
-build from a clean tree, runs in a borderless or fullscreen window in the
-places that limit the frame - Kyo's Central Yharnam house, the clinic, the
-burning Hunter's Dream - with `BBHOST_RUN_COMMIT=0 BBHOST_GXVK_BUFFERS=0`: a
-profile with the run commit's parts in it was no faster. Not headless or in a
-plain window: on AMD the occlusion queries resolve only borderless or
-fullscreen, so such runs record the game culling nothing. A profiling build
+from> [linux]` stores a new one; `tools/pgo_use.sh <out.profdata> [tree
+[linux]]` makes the `.profdata` for a tree. Record it again before a release (an instrumented
+build from a clean tree, headless runs in the places that limit the frame -
+Kyo's Central Yharnam house, the clinic, the burning Hunter's Dream - with
+`BBHOST_RUN_COMMIT=0 BBHOST_GXVK_BUFFERS=0`: a profile with the run commit's
+parts in it was no faster. Each run's `occlusion totals` line at exit must
+say what a player's does - most of the tested pairs occluded: on AMD's driver
+the game's culling tests are `counted by fragments`, since its occlusion
+queries go unanswered whenever another window is in front, and a recording
+made with `BBHOST_OCCLUSION_FRAGMENTS=0`, or with a bbhost from before that
+counting, records the game culling nothing unless every run has a borderless
+or fullscreen window of its own. A headless run has no display to take its
+frame rate from, and Display-Limited settles at 60: give the runs that are not
+held to 60 the rate a window's display would have, above 60
+(`BBHOST_UNCAPPED_FPS=180`; the log's `frame rate:` line says it), or the code
+that runs only above 60 - the render queue's cut - goes unrecorded. What only a
+window runs stays unrecorded headless: the presenter's pacing, the window's
+events and keys, and frame generation, which needs a window's swapchain. A
+profiling build
 (`BBHOST_TRACY`) is never the one to check: its zones change the functions)
-and check it against the build without it. The
-Linux builds stay without: Ubuntu 24.04's Clang 18 is not the profile's.
+and check it against the build without it.
+
+The Linux profile is recorded in an Ubuntu 24.04 container or root with
+`libclang-rt-18-dev` beside `tools/ci_build.sh`'s packages, LTO off as for
+Windows, from headless runs at the players' defaults in the places above, on a
+graphics card and on a Steam Deck. The instrumented Linux build counts no
+values (`-disable-vp`): that counting may allocate, and the decompiled leaves
+run on the game's FS, where the host's allocator must not be called.
+Its first one gave a Steam Deck 2-6% more frames than the same build without it
+(1280x800, headless, uncapped, alternating: Old Yharnam +6.1%, Central Yharnam
++2.2%, Vicar Amelia's room +2.8%, the Nightmare of Mensis +2.9%).
 
 A ThreadSanitizer build (`-DCMAKE_CXX_FLAGS=-fsanitize=thread`, the same in
 `CMAKE_C_FLAGS` and the linker flags) runs with the write watch off unless
@@ -244,9 +278,9 @@ whole game drew, which a first start builds before the player reaches it
 `build/pipeline-list`). `BBHOST_PACKAGE_PIPELINE_LIST=<file>` packs a local
 list instead, `BBHOST_PIPELINE_LIST_FETCH=0` leaves it out (a development
 kit), and `tools/check_release_bundle.sh` fails a release whose packages lack
-the pinned list. The pin is `pipeline-list-v3`, a pre-release of its own with
-1,199 pipelines (8 of them the GPU particles' geometry-shader pipelines) and
-10 compute records; with the pin left empty, the packages carry no list and
+the pinned list. The pin is `pipeline-list-v4`, a pre-release of its own with
+877 pipelines (9 of them the GPU particles' geometry-shader pipelines) and
+8 compute records; with the pin left empty, the packages carry no list and
 the check asks for none.
 
 ## Continuous integration

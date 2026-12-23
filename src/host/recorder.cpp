@@ -237,6 +237,7 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
     VkDescriptorSet stage_set = VK_NULL_HANDLE;
     std::uint32_t stage_set_dynamic_count = 0, stage_set_dynamic[2] = {};
     std::uint32_t pushes = 0;  // constant buffers pushed into set 2 after the binds: binding and range
+    std::uint32_t push_uniform = 0;  // bit k: push k a uniform buffer (DrawCmds::push_buffers)
     std::uint32_t push_binding[2 * gcn::kMaxBuffers];
     VkDescriptorBufferInfo push_infos[2 * gcn::kMaxBuffers];
     bool viewport = false, scissor = false, bounds = false, stencil = false, blend = false;
@@ -252,6 +253,8 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
     std::uint32_t vertex_buffers = 0;
     VkBuffer vb[kMaxVertexBindings] = {};
     VkDeviceSize vb_offset[kMaxVertexBindings] = {};
+    bool vb_strides = false;  // the bindings' strides are dynamic (render.cpp GfxPipeline::dynamic_stride)
+    VkDeviceSize vb_stride[kMaxVertexBindings] = {};
     DrawCall call{};
     bool draw = false;
     // Native+: the draw again with this pipeline, then second_restore bound back (DrawCmds::second_draw).
@@ -309,6 +312,7 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
         nregions = 0;
         pushes = 0;
         vertex_buffers = 0;
+        vb_strides = false;
     }
 };
 
@@ -772,7 +776,7 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
             writes[k] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             writes[k].dstBinding = p.push_binding[k];
             writes[k].descriptorCount = 1;
-            writes[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[k].descriptorType = (p.push_uniform >> k) & 1 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[k].pBufferInfo = &p.push_infos[k];
         }
         g.cmd_push_descriptor_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 2, p.pushes, writes);
@@ -797,8 +801,12 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
     else if (p.index) ++skipped;
     const bool same_vb = prev && p.vertex_buffers && prev->vertex_buffers == p.vertex_buffers &&
                          std::memcmp(prev->vb, p.vb, sizeof(VkBuffer) * p.vertex_buffers) == 0 &&
-                         std::memcmp(prev->vb_offset, p.vb_offset, sizeof(VkDeviceSize) * p.vertex_buffers) == 0;
-    if (p.vertex_buffers && !same_vb) vkCmdBindVertexBuffers(cmd, 0, p.vertex_buffers, p.vb, p.vb_offset);
+                         std::memcmp(prev->vb_offset, p.vb_offset, sizeof(VkDeviceSize) * p.vertex_buffers) == 0 && prev->vb_strides == p.vb_strides &&
+                         (!p.vb_strides || std::memcmp(prev->vb_stride, p.vb_stride, sizeof(VkDeviceSize) * p.vertex_buffers) == 0);
+    if (p.vertex_buffers && !same_vb) {
+        if (p.vb_strides) vkCmdBindVertexBuffers2(cmd, 0, p.vertex_buffers, p.vb, p.vb_offset, nullptr, p.vb_stride);
+        else vkCmdBindVertexBuffers(cmd, 0, p.vertex_buffers, p.vb, p.vb_offset);
+    }
     else if (p.vertex_buffers) ++skipped;
     if (prev) {
         g_list_chained.fetch_add(1, std::memory_order_relaxed);
@@ -883,7 +891,7 @@ void replay_block(const Block& b) {
             // submits them (enqueue's mutex would also drain them).
             write_combine_fence();
             g_last_serial.store(r->serial, std::memory_order_relaxed);
-            stream_submit_job(r->cmds, r->ncmds, r->wait, r->wait_stage, VK_NULL_HANDLE, r->fence, r->items, r->serial, 0);
+            stream_submit_job(r->cmds, r->ncmds, r->wait, r->wait_stage, VK_NULL_HANDLE, r->fence, r->items, r->serial, 0, r->xfer, r->ring_wait);
             break;
         }
         case Op::kForeignSubmit: {
@@ -2480,6 +2488,7 @@ std::string host_gpu_recorder_report() {
     if (gpu::set_cache_on()) r += "; " + gpu::set_cache_report();
     if (const std::string cv = gpu::copy_versions_report(); !cv.empty()) r += "; " + cv;
     if (const std::string hc = gpu::home_copies_report(); !hc.empty()) host_log("  %s", hc.c_str());
+    if (const std::string rs = gpu::staged_rings_report(); !rs.empty()) host_log("  %s", rs.c_str());
     if (const std::string pb = gpu::render_barriers_report(); !pb.empty()) r += "; " + pb;
     // A line of its own: the recorder's runs past the log's 1 KiB a line.
     if (const std::string sm = gpu::submit_merge_report(); !sm.empty()) host_log("  %s", sm.c_str());
@@ -2718,7 +2727,8 @@ void DrawCmds::bind_stage_set(VkPipelineLayout layout, std::uint32_t index, VkDe
     for (std::uint32_t k = 0; k < dynamic_count; ++k) p.stage_set_dynamic[k] = dynamic[k];
 }
 
-void DrawCmds::push_buffers(VkPipelineLayout layout, const std::uint32_t* bindings, const VkDescriptorBufferInfo* infos, std::uint32_t n) {
+void DrawCmds::push_buffers(VkPipelineLayout layout, const std::uint32_t* bindings, const VkDescriptorBufferInfo* infos, std::uint32_t n,
+                            std::uint32_t uniform) {
     if (!n) return;
     if (!packet_) {
         VkWriteDescriptorSet writes[2 * gcn::kMaxBuffers];
@@ -2726,7 +2736,7 @@ void DrawCmds::push_buffers(VkPipelineLayout layout, const std::uint32_t* bindin
             writes[k] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             writes[k].dstBinding = bindings[k];
             writes[k].descriptorCount = 1;
-            writes[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[k].descriptorType = (uniform >> k) & 1 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[k].pBufferInfo = &infos[k];
         }
         g.cmd_push_descriptor_set(g_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, n, writes);
@@ -2735,6 +2745,7 @@ void DrawCmds::push_buffers(VkPipelineLayout layout, const std::uint32_t* bindin
     DrawPacket& p = *static_cast<DrawPacket*>(packet_);
     p.layout = layout;
     p.pushes = n;
+    p.push_uniform = uniform;
     std::memcpy(p.push_binding, bindings, n * sizeof(std::uint32_t));
     std::memcpy(p.push_infos, infos, n * sizeof(VkDescriptorBufferInfo));
 }
@@ -2812,19 +2823,22 @@ void DrawCmds::marker(std::uint32_t value) {
     p.marker_value = value;
 }
 
-void DrawCmds::vertex_buffers(std::uint32_t n, const VkBuffer* buffers, const VkDeviceSize* offsets) {
+void DrawCmds::vertex_buffers(std::uint32_t n, const VkBuffer* buffers, const VkDeviceSize* offsets, const VkDeviceSize* strides) {
     if (!n) return;
     if (!packet_ || n > kMaxVertexBindings) {
         if (packet_) {
             publish();  // too many to pack: this draw records the rest in place
         }
-        vkCmdBindVertexBuffers(g_cmd(), 0, n, buffers, offsets);
+        if (strides) vkCmdBindVertexBuffers2(g_cmd(), 0, n, buffers, offsets, nullptr, strides);
+        else vkCmdBindVertexBuffers(g_cmd(), 0, n, buffers, offsets);
         return;
     }
     DrawPacket& p = *static_cast<DrawPacket*>(packet_);
     p.vertex_buffers = n;
     std::memcpy(p.vb, buffers, n * sizeof(VkBuffer));
     std::memcpy(p.vb_offset, offsets, n * sizeof(VkDeviceSize));
+    p.vb_strides = strides != nullptr;
+    if (strides) std::memcpy(p.vb_stride, strides, n * sizeof(VkDeviceSize));
 }
 
 void DrawCmds::draw(const DrawCall& call) {
@@ -2843,6 +2857,7 @@ void DrawCmds::draw(const DrawCall& call) {
 void record_second_draw(VkCommandBuffer cmd, VkPipeline second, VkPipeline restore, const DrawCall& call) {
     DrawCall c = call;
     c.query_pool = VK_NULL_HANDLE;
+    c.query_pipeline = VK_NULL_HANDLE;
     c.cond_buffer = VK_NULL_HANDLE;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, second);
     record_draw_call(cmd, c);
@@ -2979,6 +2994,7 @@ const bool g_render_min = [] {
 
 void record_draw_call(VkCommandBuffer cmd, const DrawCall& c) {
     if (g_render_min) return;
+    if (c.query_pipeline) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c.query_pipeline);
     if (c.query_pool) vkCmdBeginQuery(cmd, c.query_pool, c.query, c.query_flags);
     if (c.cond_buffer) occlusion_record_cond(cmd, c, true);
     switch (c.kind) {
@@ -2989,6 +3005,7 @@ void record_draw_call(VkCommandBuffer cmd, const DrawCall& c) {
     }
     if (c.cond_buffer) occlusion_record_cond(cmd, c, false);
     if (c.query_pool) vkCmdEndQuery(cmd, c.query_pool, c.query);
+    if (c.query_pipeline) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c.query_restore);
 }
 
 }  // namespace gpu

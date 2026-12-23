@@ -24,6 +24,7 @@
 #include "host/perf_graphs.h"
 #include "host/perf_meter.h"
 #include "host/present_pass.h"
+#include "host/stage_bars.h"
 #include "host/nativeplus.h"
 #include "host/nativeplus_present.h"
 #include "host/ingame_menu.h"
@@ -676,25 +677,20 @@ bool present_gpu_wait_default(VkDriverId driver) {
     return !present_legacy() && driver == VK_DRIVER_ID_AMD_PROPRIETARY;
 }
 
-// Whether the picture is the game's 16:9 stage alone (no scene drawn: the title, a load, a
-// movie), its bars black, on a display of another shape. Held both ways: no scene for 3 flips
-// before the bars go black, and a scene in every one of 10 flips before they show the picture
-// again. A scene drawn now and then - a load's fade, a menu's change, the title's first world
-// frames - otherwise switched the bars between black and the frame's grey clear every few
-// frames: the flashing above and below the picture on a Steam Deck (#207).
+// Whether the picture is the game's 16:9 stage alone, black around it, on a display of another
+// shape (host/stage_bars.h): no scene drawn, nor a menu's layer that reaches the screen's edges.
 bool stage_only_now() {
-    static bool stage = false;
-    static std::uint64_t scene_since = 0;  // the first flip of the scene's current run, 0: none
-    const std::uint64_t now = hle_video_flip_count(), last = engine_scene_view_flip();
-    const bool scene = last + 3 >= now;
-    if (!scene) {
-        scene_since = 0;
-        stage = true;
-    } else if (stage) {
-        if (!scene_since) scene_since = now;
-        if (now - scene_since >= 10) stage = false;
+    static StageBars bars;
+    static int logged = 0;
+    const bool was = bars.black;
+    const std::uint64_t now = hle_video_flip_count();
+    const bool black = bars.update(now, engine_scene_view_flip(), hle_menu_cover_flip());
+    if (black != was && logged < 40) {
+        ++logged;
+        host_log("present: flip %llu: %s", static_cast<unsigned long long>(now),
+                 black ? "neither a scene nor a menu reaches the edges: the 16:9 stage alone, black around it" : "the whole picture");
     }
-    return stage;
+    return black;
 }
 
 // Whether an overlay that draws inside the present (host_foreign_hooks_present_overlay) is in
@@ -1674,7 +1670,6 @@ bool vk_present() {
                           (since < kRebuildSettleNs || (framegen_active() && framegen_presents() < kFgMinPresents && since < kFgMinPresentsNs));
     if (!settling && g_swap_dirty.exchange(false)) {
         host_gpu_lock();
-        if (framegen_active()) host_gpu_submit_held();  // the frame's prepare in before its context ends
         framegen_end_for_idle();
         host_gpu_queue_lock();
         {
@@ -1735,7 +1730,6 @@ bool vk_present() {
     }
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         host_gpu_lock();
-        if (framegen_active()) host_gpu_submit_held();  // the frame's prepare in before its context ends
         framegen_end_for_idle();
         host_gpu_queue_lock();
         {
@@ -3931,22 +3925,30 @@ bool host_window_pump() {
         // counters. A backlog gone within two seconds - most PCs' - never
         // shows, and the line does not start over in the short lulls between
         // GX's bursts of creations.
-        static std::chrono::steady_clock::time_point busy_from{}, busy_last{};
-        const std::size_t left = host_gpu_shader_backlog();
+        static std::chrono::steady_clock::time_point busy_from{}, busy_last{}, hold_from{};
+        // A loading screen that waits for its area's shaders (engine/loading.cpp)
+        // says so once it has waited two seconds, with what it waits for: the
+        // builds its load queued.
+        const bool holding = host_gpu_load_hold_active();
+        const std::size_t left = holding ? host_gpu_load_backlog().own : host_gpu_shader_backlog();
         const auto now = std::chrono::steady_clock::now();
+        if (!holding) hold_from = {};
+        else if (hold_from == std::chrono::steady_clock::time_point{}) hold_from = now;
         if (left >= 32) {
             if (busy_from == std::chrono::steady_clock::time_point{} || now - busy_last > std::chrono::seconds(3)) busy_from = now;
             busy_last = now;
         }
-        if (left > 0 && busy_from != std::chrono::steady_clock::time_point{} && now - busy_from >= std::chrono::seconds(2) &&
-            now - busy_last <= std::chrono::seconds(3)) {
+        const bool show = holding ? left > 0 && now - hold_from >= std::chrono::seconds(2)
+                                  : left > 0 && busy_from != std::chrono::steady_clock::time_point{} && now - busy_from >= std::chrono::seconds(2) &&
+                                        now - busy_last <= std::chrono::seconds(3);
+        if (show) {
             float dw = 0.0f;
             {
                 std::lock_guard<std::mutex> ml(g_mouse_mu);
                 dw = g_display_w ? static_cast<float>(g_display_w) : 1920.0f;
             }
             char text[64];
-            std::snprintf(text, sizeof(text), "Building shaders: %zu left", left);
+            std::snprintf(text, sizeof(text), holding ? "Preparing shaders: %zu left" : "Building shaders: %zu left", left);
             const float scale = 0.8f, w = host_overlay_text_width(scale, text);
             const float x = dw - w - 20.0f, y = corner_y;
             host_overlay_rect(x - 8.0f, y - 4.0f, w + 16.0f, 24.0f * scale + 8.0f, 0x000000a0u);
@@ -4232,7 +4234,6 @@ void host_window_stop() {
         std::lock_guard<std::mutex> lock(g_vk.mu);
         g_vk.ok = false;
         host_gpu_lock();
-        if (framegen_active()) host_gpu_submit_held();  // the frame's prepare in before its context ends
         framegen_end_for_idle();
         host_gpu_queue_lock();
         vkDeviceWaitIdle(g_vk.device);

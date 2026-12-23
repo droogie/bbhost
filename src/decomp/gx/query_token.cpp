@@ -9,13 +9,13 @@
 // with the dump at block + 8. The command processor turned those into the
 // renderer's own occlusion queries (host/occlusion.cpp: the draws between a
 // begin's dump and its end's are measured, the counts written into the block
-// on the GPU's timeline) and the reset into a fill on the GPU's timeline
+// behind the submission) and the reset into a fill on the GPU's timeline
 // behind the barrier before it. That is D3D11's Begin/End (Dark Souls III's
 // GX calls ID3D11DeviceContext::Begin/End, 0x141913990 / 0x141913a01), so
 // ours writes it as one: a NOP {kGxQueryMagic, block | kind, block >> 32},
-// and the command processor resets the block (a begin) and starts or ends
-// the query where it walks it - in stream order, on the GPU's timeline,
-// whatever came before. 351k begins and 351k ends over the 12-place tour: a
+// and the command processor starts or ends the query where it walks it, in
+// stream order. The host resets the block (a begin) and writes the counts once
+// the submission has run. 351k begins and 351k ends over the 12-place tour: a
 // DMA_DATA, a WAIT_REG_MEM and four EVENT_WRITEs each pair, 26 dwords for 8.
 //
 // A leaf, as the drain's token (drain_token.cpp): the command buffer {+0x8
@@ -117,5 +117,7 @@ void decomp_gx_query_token_add() {
     DecompFunction fn{"gnm_write_occlusion_query", "gx", 0x1477660, kEntry, sizeof(kEntry), reinterpret_cast<void*>(&gx_query_token),
                       DecompKind::Leaf};
     fn.report = &report;
+    // Required: the game's version waits on a fill and counts through packets no host list holds.
+    fn.required = true;
     decomp_add(fn);
 }

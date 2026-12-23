@@ -62,11 +62,11 @@ to run on a PC - it needs a place to live. bbhost provides that place:
   from storage as Blood Vials do.
 - **Online play** through a private server: co-op, invasions, messages,
   bloodstains and summon signs between bbhost players.
-- **Mods** without touching the game files: replacement files, param tables
-  edited by field name, byte patches as data (the community's among them, each
-  with a switch in the setup window), and native plugins - a
-  randomizer (items, shops and enemies), a boss rush, gameplay mutators and
-  the developers' own debug menu ship with it.
+- **Mods** without touching the game files: replacement files, texture packs
+  of plain DDS files, param tables edited by field name, byte patches as data
+  (the community's among them, each with a switch in the setup window), and
+  native plugins - a randomizer (items, shops and enemies), a boss rush,
+  gameplay mutators and the developers' own debug menu ship with it.
 - **A setup window** that finds and checks your game files, and the Steam Deck
   as a supported device.
 
@@ -90,15 +90,15 @@ sessions. What runs on native code and what is still emulated:
 | Frame pacing | native: the game's frame-time manager runs as bbhost source; 30, 60, 90, 120 or uncapped, with the game's per-frame steps following real time |
 | Compute dispatches, clears, copies | native: built from the engine's calls, like the draws; the command processor puts them in order from host command lists recorded per command buffer |
 | Labels and fences | still emulated: recorded by the command processor and written by the host once their submission has run (GPU fills on Windows for now); GPU particle counters are kept natively, as per-buffer counters |
-| Textures and buffers | the game's tiled textures are detiled on the GPU; textures belong to the engine's own objects (GX's, YEBIS's, Scaleform's), and vertex and index data is told by GX's calls; only memory no call tells of is tracked by watching the game's writes |
+| Textures and buffers | the game's tiled textures are detiled as they are made, on the CPU; textures belong to the engine's own objects (GX's, YEBIS's, Scaleform's), and vertex and index data is told by GX's calls; only memory no call tells of is tracked by watching the game's writes |
 
 Known issues:
 
-- On a GPU of its own and under Linux, the game's GPU-visible memory (about
-  4 GB in the world) is still imported into Vulkan whole, because some shaders
-  read it through a page table; an integrated GPU under Windows and the Steam
-  Deck kit import it a window at a time. Windows counts the imported memory as
-  the process's shared GPU memory (see [docs/running.md](docs/running.md)).
+- On an integrated GPU under Linux the game's GPU-visible memory (about 4 GB
+  in the world) is still imported into Vulkan whole by default; the Steam Deck
+  kit, graphics cards and Windows import only what is used, a window at a time.
+  Windows counts the imported memory as the process's shared GPU memory (see
+  [docs/running.md](docs/running.md)).
 - A new GPU particle system's counter can start uninitialized; bbhost clamps
   such a dispatch to nothing rather than hang.
 - Status effects with a 0.1 s tick run slightly slow above 30 fps, never fast;
@@ -112,6 +112,11 @@ Known issues:
 - About one in four first summons fail and have to be repeated.
 - The cause of a GPU hang reported on an AMD RX 580 (Polaris) under Windows is
   not yet known.
+- With frame generation on, on an NVIDIA card under Windows, a frame handed to
+  the graphics driver can, rarely, never come back, a few seconds after a
+  loading screen: the game freezes, and Windows ends that bbhost only when it
+  restarts (the next start says so). Seen over Remote Desktop so far; the cause
+  is not yet known.
 
 See [docs/rendering.md](docs/rendering.md) for the graphics in detail and
 [docs/decomp.md](docs/decomp.md) for which game functions have been rewritten.
@@ -185,9 +190,8 @@ third_party/     LibAtrac9, Dear ImGui, Monocypher, and the licences of the DXC 
 
 - **Graphics, native throughout**: the completions the game waits on taken
   from the host's own submission timeline rather than labels, so the PM4
-  command processor only orders work; and the game's memory off the GPU -
-  copy sources through staging, the buffers the GPU writes held by the host -
-  so it no longer has to be imported whole.
+  command processor only orders work; and the last uses of the game's own
+  memory taken off the GPU, so that none of it has to be imported.
 - **Decompilation**: more of the engine rewritten as source, starting with the
   systems mods and fixes need most.
 - **Performance**: a steady 60 fps everywhere on mid-range hardware, and

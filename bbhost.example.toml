@@ -121,15 +121,14 @@ fps_cap = 30
 # obs_capture = "auto"
 
 [gpu]
-# The game's memory the GPU reaches: imported whole at the start (false, the
-# default on a graphics card with 7.5 GB or more of video memory free and on an
-# integrated GPU under Linux), or a 16 MB window at a time as something first
-# needs it (true, the default on an integrated GPU under Windows and on a card
-# with less video memory free than that): far less memory pinned for the driver
-# and a start a few seconds sooner, at a little more work while new windows come
-# in. The Steam Deck kit's toml sets true (its shared memory stays under the
-# driver's budget). BBHOST_IMPORT_WINDOWS=0 or 1 overrides this setting.
-# import_windows = false
+# The game's memory the GPU reaches: imported a 16 MB window at a time as
+# something first needs it (true, the default on a graphics card and on an
+# integrated GPU under Windows), or whole at the start (false, the default on
+# an integrated GPU under Linux and on a card with under 12 GB in all its
+# memory heaps), which pins about 5 GB of system memory for the driver. The
+# Steam Deck kit's toml sets true (its shared memory stays under the driver's
+# budget). BBHOST_IMPORT_WINDOWS=0 or 1 overrides this setting.
+# import_windows = true
 # Memory bbhost keeps in play beyond what it draws with, for integrated GPUs
 # (where no video memory reserve trims it) and any GPU you want leaner:
 # - staging_return: the upload staging held from a load on (up to 768 MB) goes

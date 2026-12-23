@@ -22,23 +22,33 @@
 // calls in the game's order; Gnm's texture accessors are called, as the
 // game's code does, on a texture of its own on the stack.
 //
-// One difference is ours on purpose, the one decomp/yebis/context.cpp makes
-// for YEBIS's drains and shader waits: the compute clear's wait - the game's
-// yebis_wait_compute written inline, an 8-byte label embedded in the command
-// buffer, an end-of-shader event writing 1 into it and the wait for it - is a
-// barrier token (decomp/yebis/token.h), so no label of a round the GPU has
-// not reached lands in YEBIS's command buffer once the game has begun it
-// again. The cache action after it stays.
+// Two differences are ours on purpose. The view without the mask is cleared by
+// a clear token (BBHOST_YEBIS_CLEAR_TOKEN), not by the compute pass: the
+// renderer clears the image a draw into the view draws into, in the stream's
+// order, where the pass's stores went into a texture over the same memory - a
+// dispatch and a storage image a frame, and nothing of it in a target already
+// drawn. The compute pass runs where the token found no room, and with
+// BBHOST_YEBIS_CLEAR_TOKEN=0.
+//
+// And the one decomp/yebis/context.cpp makes for YEBIS's drains and shader
+// waits: the compute clear's wait - the game's yebis_wait_compute written
+// inline, an 8-byte label embedded in the command buffer, an end-of-shader
+// event writing 1 into it and the wait for it - is a barrier token
+// (decomp/yebis/token.h), so no label of a round the GPU has not reached lands
+// in YEBIS's command buffer once the game has begun it again. The cache action
+// after it stays.
 #include "decomp/decomp.h"
 #include "decomp/guest.h"
 #include "decomp/yebis/token.h"
 
+#include "engine/gx_resources.h"
 #include "log.h"
 
 #include <immintrin.h>
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 
 using namespace decomp;
 
@@ -101,7 +111,13 @@ u32 call1(u64 fn, u64 a) { return static_cast<u32>(game_function<One>(fn)(a)); }
 // The views cleared by compute (and the compute clears whose wait was written
 // as its token), and by the game's fast clear, whose own wait is still a
 // label in the command buffer (the exit report). Relaxed atomics, for leaves.
-std::atomic<std::uint64_t> g_compute_views{0}, g_clear_tokens{0}, g_fast_views{0};
+std::atomic<std::uint64_t> g_compute_views{0}, g_clear_tokens{0}, g_fast_views{0}, g_token_views{0};
+
+// BBHOST_YEBIS_CLEAR_TOKEN=0: the compute pass, as the game's.
+bool g_by_token = [] {
+    const char* e = std::getenv("BBHOST_YEBIS_CLEAR_TOKEN");
+    return !(e && e[0] == '0');
+}();
 
 // A colour component as 8-bit unorm, as the fast path makes it: 255 for
 // exactly 1, else floor(c * 256) in double, truncated to an int (the
@@ -112,6 +128,24 @@ __attribute__((target("sse4.1"))) u32 unorm8(float c) {
     if (c != 1.0f) d = static_cast<double>(c) * (MUTANT(1) ? 255.0 : 256.0);
     const __m128d r = _mm_round_sd(_mm_set_sd(255.0), _mm_set_sd(d), _MM_FROUND_TO_NEG_INF);
     return static_cast<u32>(_mm_cvttsd_si32(r));
+}
+
+// The view's clear as a token (hle/modules.h, kGxClearMagic with no id): its
+// target's words, the colour, and the extent and generation the registry has
+// for the view. Whether it was written.
+__attribute__((always_inline)) inline bool clear_token(u64 cb, u64 view, u64 rt, u64 colour) {
+    if (!load<u32>(rt) || !((load<u32>(rt + 0x10) >> 2) & 0x1f)) return false;  // no memory, or no format (CB_COLOR_BASE, _INFO.FORMAT)
+    std::uint32_t body[3 + kGxClearWords];
+    body[0] = MUTANT(5) ? kGxFillMagic : kGxClearMagic;
+    body[1] = body[2] = 0;
+    for (u32 k = 0; k < 5; ++k) body[3 + k] = load<u32>(rt + 4ull * k);
+    for (u32 k = 0; k < 4; ++k) body[8 + k] = load<u32>(colour + 4ull * (MUTANT(6) ? 3 - k : k));
+    std::uint32_t extent = 0;
+    std::uint64_t gen = 0;
+    gx_yebis_view(view, nullptr, &extent, &gen);
+    body[12] = extent;
+    body[13] = static_cast<std::uint32_t>(gen);
+    return yebis_token(cb, body, 3 + kGxClearWords);
 }
 
 }  // namespace
@@ -218,10 +252,15 @@ DECOMP_LEAF void yebis_context_clear_render_target_view(u64 ctx, u64 view, u64 c
         game_function<Three>(kSetClearColor)(load<u64>(ctx + kCb), load<u32>(view + 0xe0), reinterpret_cast<u64>(words));
         return;
     }
-    g_compute_views.fetch_add(1, std::memory_order_relaxed);
-    game_function<Three>(kClearTarget)(ctx + kGnm, load<u64>(load<u64>(view + 0xd8)), colour);
-    game_function<One>(kWaitCompute)(load<u64>(ctx + kCb));
-    game_function<Four>(kAcquireMem)(load<u64>(ctx + kCb), 0x38, 0, 0);
+    if (const u64 cb = load<u64>(ctx + kCb); g_by_token && clear_token(cb, view, rt, colour)) {
+        if (!MUTANT(7)) store<u64>(cb + 0x28, load<u64>(cb + 0x28) & ~2ull);  // out of a run of dispatches, as the compute pass leaves it
+        g_token_views.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_compute_views.fetch_add(1, std::memory_order_relaxed);
+        game_function<Three>(kClearTarget)(ctx + kGnm, load<u64>(load<u64>(view + 0xd8)), colour);
+        game_function<One>(kWaitCompute)(load<u64>(ctx + kCb));
+        game_function<Four>(kAcquireMem)(load<u64>(ctx + kCb), 0x38, 0, 0);
+    }
     store<u64>(load<u64>(view + 0x80) + 0x10, load<u64>(ctx + kFlushes));
     if (!MUTANT(3)) store<u32>(ctx + kComputeMode, 0);
 }
@@ -229,11 +268,11 @@ DECOMP_LEAF void yebis_context_clear_render_target_view(u64 ctx, u64 view, u64 c
 namespace {
 void report() {
     const u64 compute = g_compute_views.load(std::memory_order_relaxed), fast = g_fast_views.load(std::memory_order_relaxed);
-    const u64 tokens = g_clear_tokens.load(std::memory_order_relaxed);
-    if (compute || fast || tokens)
-        host_log("decomp: YEBIS's target clears: %llu views by compute, %llu by the game's fast clear (0x15ebe60, its own wait still a label in "
-                 "the command buffer); compute clears that ended with their wait as a barrier token: %llu",
-                 static_cast<ull>(compute), static_cast<ull>(fast), static_cast<ull>(tokens));
+    const u64 tokens = g_clear_tokens.load(std::memory_order_relaxed), by_token = g_token_views.load(std::memory_order_relaxed);
+    if (compute || fast || tokens || by_token)
+        host_log("decomp: YEBIS's target clears: %llu views by a clear token, %llu by compute, %llu by the game's fast clear (0x15ebe60, its own "
+                 "wait still a label in the command buffer); compute clears that ended with their wait as a barrier token: %llu",
+                 static_cast<ull>(by_token), static_cast<ull>(compute), static_cast<ull>(fast), static_cast<ull>(tokens));
 }
 
 #define PUSH6 0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53

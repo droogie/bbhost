@@ -51,6 +51,9 @@
 116004	Skip Company Logos	Skips the logos and the Exit Game warning at startup. Applies on the next run.
 116005	Frame Rate	30 is the game's own pace. Display-Limited: refresh rate, half with frame generation (Windows).
 116008	Texture Quality	Textures' size in video memory: Medium is half each way, Low a quarter. Changes at once.
+116010	HUD Layout	On a screen that is not 16:9: Centered in the middle, or Anchored to the edges of the screen.
+116046	Centered
+116047	Anchored
 116045	Lowest
 116042	Low
 116043	Medium

@@ -2,16 +2,14 @@
 // the game: a list's spans in chunks of our own memory, their packets noted as the writers note them (host/host_lists.h),
 // the list record a FinishCommandList closes and the program the pool builds from it, the execution a list object's
 // pages publish and the submission that takes it - the pool's program claimed for that recording only, else one built
-// there - and the command processor's checks: the list token met last against each program met (its list, recording,
-// count of spans, first range), and the compare - the ranges after it, every packet of them walked. A walk of the very
-// spans agrees; a packet changed after the build, one more, one fewer, a range other than the list's next span, another
-// token before the spans are done, each differs and is counted by its reason; a record closed full, one of a list with
-// more than one record, one with no spans, a span no list holds build nothing. The table: taken once, by its first
+// there - each program the very packets a walk of its spans acts on, whole and in order, copied (a packet changed after
+// the build is not the program's) - and the command processor's check of the list token met last against each program
+// met (its list, recording, count of spans, first range); a record closed full, one of a list with more than one
+// record, one with no spans, a span no list holds build nothing. The table: taken once, by its first
 // span's range only; a take while an execution writes the slot finds nothing, one an execution overwrites midway gives
 // nothing and leaves the new one whole; a racing execution and submission never give a torn or a twice-taken one.
 // S6.1's run: the draws that head a segment ready to splice marked when the pool makes the program (the segments a fake
-// pool cut, the members following or not). Then the mutants, each of which must be caught. Runs with
-// BBHOST_HOST_LISTS=1.
+// pool cut, the members following or not). Then the mutants, each of which must be caught.
 #include "host/gxvk_list_token.cpp"
 
 #include "hle/modules.h"
@@ -123,20 +121,24 @@ u32 record(u64 list, std::vector<std::pair<u64, u32>> spans, bool whole = true, 
     return i;
 }
 
-// The command processor's walk of a span as it stands in memory (every packet, the compare filtering); `attached`: the
-// program met at this range, its first span's.
-void walk(const Buffer& b, std::size_t lo, std::size_t hi, const list_token::Program* attached = nullptr) {
-    list_token::cp_range_begin(b.va(lo), (hi - lo) * 4, attached);
+// Whether span `j` of program `p`, as the command processor runs it (cp_program's view: the run's items), is the very
+// packets a walk of [lo, hi) of `b` acts on as it stands in memory - each whole, in order, none more or fewer.
+bool runs_as_walked(const list_token::Program* p, u32 j, const Buffer& b, std::size_t lo, std::size_t hi) {
+    if (!p || j >= p->nspans || p->run.size() != p->items.size()) return false;
+    u32 k = p->span_items[j];
+    const u32 end = p->span_items[j + 1];
     for (std::size_t dw = lo; dw < hi;) {
         const u32 hdr = b.chunk[dw];
         const std::size_t n = ((hdr >> 16) & 0x3fff) + 1;
-        if (list_token::t_in_span) list_token::cp_packet((hdr >> 8) & 0xff, &b.chunk[dw + 1], n);
+        if (host_lists::acted_on((hdr >> 8) & 0xff, &b.chunk[dw + 1], n)) {
+            if (k == end || p->run[k].n != n + 1 || std::memcmp(p->run[k].packet, &b.chunk[dw], 4 * (n + 1)) != 0) return false;
+            ++k;
+        }
         dw += 1 + n;
     }
-    list_token::cp_range_end();
+    return k == end;
 }
 
-u64 df(int k) { return list_token::g_df[k].load(); }
 u64 om(int k) { return list_token::g_om[k].load(); }
 u64 sm(int k) { return list_token::g_sm[k].load(); }
 
@@ -205,8 +207,9 @@ u64 g_overwrite_list = 0;
 
 int check_all() {
     const int before = g_failed;
-    gxvk_lists::g_list_token.store(2);
-    // A list of two spans: its program the pool's, claimed by the submission for that recording; the walk agrees.
+    gxvk_lists::g_list_token.store(1);
+    // A list of two spans: its program the pool's, claimed by the submission for that recording; each span runs as the
+    // packets a walk of it acts on, and the program meets its list token in order.
     {
         Buffer a(256), b(256);
         fill(a, 0);
@@ -218,16 +221,18 @@ int check_all() {
         CHECK(list_token::g_built.load() == built + 1);
         Given g(exec(list, g_last_seq, whole(a, b)));
         CHECK(g.p && g.pool && list_token::g_sub_claimed.load() == claimed + 1);
-        const u64 agree = list_token::g_agree.load(), order = list_token::g_order_agree.load();
+        CHECK(runs_as_walked(g.p, 0, a, 0, a.wp) && runs_as_walked(g.p, 1, b, 0, b.wp));
+        const u64 order = list_token::g_order_agree.load();
         list_token::cp_token(list, g_last_seq, 2);
-        walk(a, 0, a.wp, g.p);
-        walk(b, 0, b.wp);
-        CHECK(list_token::g_agree.load() == agree + 1);
+        if (g.p) {
+            list_token::RunView v{};
+            list_token::cp_program(g.p, a.va(0), &v);
+            CHECK(v.nspans == 2 && v.items == g.p->run.data());
+        }
         CHECK(list_token::g_order_agree.load() == order + 1);
-        CHECK(!list_token::t_in_span);
     }
     // No program of the pool's: built at the submission from the spans' host lists - each span's packets as the hand-over
-    // gives them, whole, in order - and the walk agrees with it too.
+    // gives them, whole, in order - and each span runs as its walk would act on it too.
     {
         Buffer a(256), b(256);
         fill(a, 2);
@@ -245,99 +250,21 @@ int check_all() {
             const u32* d1 = list_token::span_packets(g.p, 1, &bytes);
             CHECK(bytes == 88 && d1 == d + 22 && d1[2] == 112);
         }
-        const u64 agree = list_token::g_agree.load();
-        list_token::cp_token(list, 99, 2);
-        walk(a, 0, a.wp, g.p);
-        walk(b, 0, b.wp);
-        CHECK(list_token::g_agree.load() == agree + 1);
+        CHECK(runs_as_walked(g.p, 0, a, 0, a.wp) && runs_as_walked(g.p, 1, b, 0, b.wp));
     }
-    // Empty ranges after the token and between the spans hold nothing: the list still agrees.
-    {
-        Buffer a(256), b(256);
-        fill(a, 5);
-        fill(b, 15);
-        const u64 list = 0x7080;
-        make(record(list, whole(a, b)));
-        Given g(exec(list, g_last_seq, whole(a, b)));
-        const u64 agree = list_token::g_agree.load();
-        list_token::cp_token(list, g_last_seq, 2);
-        walk(a, 0, a.wp, g.p);
-        list_token::cp_range_begin(a.va(0), 0, nullptr);
-        list_token::cp_range_end();
-        walk(b, 0, b.wp);
-        CHECK(list_token::g_agree.load() == agree + 1);
-    }
-    // A packet changed after the build: differs (the packet).
+    // The program is a copy: a packet changed in memory after the build is not the program's, and runs as it was built.
     {
         Buffer a(256);
         fill(a, 20);
         const u64 list = 0x7100;
         make(record(list, whole(a)));
         Given g(exec(list, g_last_seq, whole(a)));
+        CHECK(runs_as_walked(g.p, 0, a, 0, a.wp));
         a.chunk[a.wp - 5] ^= 1;  // the release token's node (the register write nothing reads comes after it)
-        const u64 d = df(list_token::kDfPacket);
-        list_token::cp_token(list, g_last_seq, 1);
-        walk(a, 0, a.wp, g.p);
-        CHECK(df(list_token::kDfPacket) == d + 1);
+        CHECK(!runs_as_walked(g.p, 0, a, 0, a.wp));
+        a.chunk[a.wp - 5] ^= 1;
+        CHECK(runs_as_walked(g.p, 0, a, 0, a.wp));
         CHECK(list_token::slot_of(a.va(0)).state.load() == list_token::detail::kTaken);
-    }
-    // One packet more in the walk than the program holds: the last packet, which nothing read, made a barrier token
-    // after the build - differs (extra).
-    {
-        Buffer a(256);
-        fill(a, 30);
-        const u64 list = 0x7200;
-        make(record(list, whole(a)));
-        Given g(exec(list, g_last_seq, whole(a)));
-        a.chunk[a.wp - 3] = 0xc0011000u;  // NOP, two dwords of body
-        a.chunk[a.wp - 2] = kGxBarrierMagic;
-        a.chunk[a.wp - 1] = 0;
-        const u64 d = df(list_token::kDfExtra);
-        list_token::cp_token(list, g_last_seq, 1);
-        walk(a, 0, a.wp, g.p);
-        CHECK(df(list_token::kDfExtra) == d + 1);
-    }
-    // A span walked short: the program's packets left at its end.
-    {
-        Buffer a(256);
-        fill(a, 40);
-        const u64 list = 0x7300;
-        make(record(list, whole(a)));
-        Given g(exec(list, g_last_seq, whole(a)));
-        const u64 d = df(list_token::kDfMissing);
-        list_token::cp_token(list, g_last_seq, 1);
-        list_token::cp_range_begin(a.va(0), a.wp * 4, g.p);
-        list_token::cp_range_end();  // nothing walked
-        CHECK(df(list_token::kDfMissing) == d + 1);
-    }
-    // The range after its first not the list's next span.
-    {
-        Buffer a(256), b(256), c(256);
-        fill(a, 50);
-        fill(b, 60);
-        fill(c, 70);
-        const u64 list = 0x7400;
-        make(record(list, whole(a, b)));
-        Given g(exec(list, g_last_seq, whole(a, b)));
-        const u64 d = df(list_token::kDfSpans);
-        list_token::cp_token(list, g_last_seq, 2);
-        walk(a, 0, a.wp, g.p);
-        walk(c, 0, c.wp);  // not b
-        CHECK(df(list_token::kDfSpans) == d + 1);
-    }
-    // Another token before the spans are done.
-    {
-        Buffer a(256), b(256);
-        fill(a, 80);
-        fill(b, 90);
-        const u64 list = 0x7500;
-        make(record(list, whole(a, b)));
-        Given g(exec(list, g_last_seq, whole(a, b)));
-        const u64 d = df(list_token::kDfTokenInList);
-        list_token::cp_token(list, g_last_seq, 2);
-        walk(a, 0, a.wp, g.p);
-        list_token::cp_token(0x7600, 1, 0);
-        CHECK(df(list_token::kDfTokenInList) == d + 1);
     }
     // No program from the pool: a record closed full, a list in more than one record, no spans, a span no list holds;
     // and none at the submission for a span no list holds.
@@ -593,7 +520,6 @@ int check_all() {
         }
         CHECK(list_token::slot_of(a.va(0)).state.load() == list_token::detail::kFree);  // its recording ran: the slot free
         g_fake_segments.clear();
-        gxvk_lists::g_list_token.store(2);
     }
     return g_failed - before;
 }
@@ -604,28 +530,13 @@ int g_list_token_mutant = 0;
 void (*g_leaf_hook)(int) = nullptr;
 
 int main() {
-    if (host_lists::g_mode != 1) {
-        std::printf("gxvk_list_token_test: needs BBHOST_HOST_LISTS=1 (got %d)\n", host_lists::g_mode);
-        return 1;
-    }
-    // BBHOST_GXVK_LIST_TOKEN: the run (1) by default - unset, empty, or anything but 0 (the walk) and 2 (the compare).
-    CHECK(list_token::mode_from_env(nullptr) == 1);
-    CHECK(list_token::mode_from_env("") == 1);
-    CHECK(list_token::mode_from_env("1") == 1);
-    CHECK(list_token::mode_from_env("0") == 0);
-    CHECK(list_token::mode_from_env("2") == 2);
-    CHECK(list_token::mode_from_env("on") == 1);
-    if (g_failed) {
-        std::printf("gxvk_list_token_test: %d failures in BBHOST_GXVK_LIST_TOKEN's values\n", g_failed);
-        return 1;
-    }
     if (check_all()) {
         std::printf("gxvk_list_token_test: %d failures\n", g_failed);
         return 1;
     }
     static const char* const kMistake[] = {"",
                                            "a packet's dwords one short in the program",
-                                           "a span's packets not ended at its end",
+                                           "a span's hand-over ended a packet short of its end",
                                            "the pool's program keyed by the list, not its first span",
                                            "a record with no identity built",
                                            "the pool's program claimed for another recording of its list",

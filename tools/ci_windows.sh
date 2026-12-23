@@ -22,10 +22,24 @@ export WIN_DEPS_ROOT=${WIN_DEPS_ROOT:-$SRC/build/win-deps}
 # the dependency prefix the workflow caches.
 export DXC_CACHE=${DXC_CACHE:-$WIN_DEPS_ROOT/prefix/dxc-cache}
 B=${WIN_BUILD:-$SRC/build-win}
+# With a profile, the Clang that recorded it: another version finds other
+# branches in some functions and builds them without theirs.
+if [ "${CI_PGO:-0}" = 1 ]; then
+    v=$(tools/fetch_clang.sh --version)
+    if [ "$(clang --version | sed -n '1s/^clang version \([0-9.]*\).*/\1/p')" != "$v" ]; then
+        tools/fetch_clang.sh "$WIN_DEPS_ROOT/prefix"
+        usr=$(cd "$WIN_DEPS_ROOT/prefix/clang-$v/usr" && pwd)
+        export PATH=$usr/bin:$PATH LD_LIBRARY_PATH=$usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+    fi
+    clang --version | head -1
+fi
 tools/win_deps.sh
 # CI_PGO=1 (the release workflow): bbhost built with the repository's PGO
-# profile (pgo/bbhost.proftext, docs/building.md) when there is one.
-if [ "${CI_PGO:-0}" = 1 ] && [ -f "$SRC/pgo/bbhost.proftext" ]; then
+# profile (pgo/bbhost.proftext, docs/building.md). Without the file it fails:
+# a release that lost its profile would run slower, and nothing else would
+# say so.
+if [ "${CI_PGO:-0}" = 1 ]; then
+    [ -f "$SRC/pgo/bbhost.proftext" ] || { echo "CI_PGO=1, but pgo/bbhost.proftext is not there"; exit 1; }
     mkdir -p "$(dirname "$B")"
     tools/pgo_use.sh "$B.profdata" "$SRC"
     CI_CMAKE_ARGS="${CI_CMAKE_ARGS:-} -DBBHOST_PGO=$B.profdata"
@@ -36,4 +50,6 @@ cmake -S "$SRC" -B "$B" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$SRC/cmake/mingw-toolch
 grep -E "^-- bbhost" "$B.configure.log" || true
 cmake --build "$B" --target package-win 2>&1 | tee "$B.build.log" | grep -E "error|FAILED|package:|plugins" || true
 [ "${PIPESTATUS[0]}" = 0 ] || { echo "build failed (log: $B.build.log)"; exit 1; }
+# How much of the profile the build could not use: functions changed since it was recorded are built without it.
+if [ "${CI_PGO:-0}" = 1 ]; then python3 -I tools/pgo_fit.py "$B.build.log" pgo/bbhost.proftext || true; fi
 ls -la build/win/

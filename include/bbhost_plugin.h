@@ -1,4 +1,4 @@
-/* bbhost plugin API, version 29.
+/* bbhost plugin API, version 31.
  *
  * A plugin is a shared library (.so on Linux, .dll on Windows) in
  * <exe dir>/plugins or <data>/plugins. The host loads every one at start and
@@ -38,7 +38,7 @@
 extern "C" {
 #endif
 
-#define BB_PLUGIN_API_VERSION 30
+#define BB_PLUGIN_API_VERSION 31
 
 #if defined(_WIN32)
 #define BB_PLUGIN_EXPORT __declspec(dllexport)
@@ -502,6 +502,134 @@ typedef struct BbPanelState {
                            game did - a centred menu at a loading screen, a cutscene or the character's death */
     char page[32];      /* the page shown or shown last: its heading's key */
 } BbPanelState;
+
+/* Version 31: one of the game's draws as it is recorded (on_draw). */
+#define BB_DRAW_FROM_GX 0         /* GX's draw methods: the scene's render queue (tagged) and the engine's own draws */
+#define BB_DRAW_FROM_YEBIS 1      /* the post-processing library's */
+#define BB_DRAW_FROM_SCALEFORM 2  /* the menus' and the HUD's */
+#define BB_DRAW_FROM_WRAPPER 3    /* the graphics wrapper's own: the gamma pass, the flip's */
+#define BB_DRAWCALL_DRAW 0
+#define BB_DRAWCALL_INDEXED 1
+#define BB_DRAWCALL_INSTANCED 2
+#define BB_DRAWCALL_INDEXED_INSTANCED 3
+#define BB_DRAWCALL_INDIRECT 4          /* its counts in a buffer the GPU reads */
+#define BB_DRAWCALL_INDEXED_INDIRECT 5
+#define BB_STAGE_VS 0
+#define BB_STAGE_HS 1
+#define BB_STAGE_DS 2
+#define BB_STAGE_GS 3
+#define BB_STAGE_PS 4
+#define BB_DRAW_VIEWS 32   /* the texture views a BbDraw lists */
+#define BB_DRAW_TARGETS 8
+/* A texture view the draw binds. `view` is the view's object as a handle - for
+ * draw_texture_name, never a pointer to read - and `id` its id, one view's for
+ * as long as it lives and never another's (0: not known). */
+typedef struct BbDrawView {
+    uint64_t view;
+    uint32_t id;
+    uint8_t stage;  /* BB_STAGE_* */
+    uint8_t slot;   /* the stage's texture slot (t0 is 0) */
+    uint16_t pad;
+} BbDrawView;
+/* A colour or depth target: its view as BbDrawView's, and the size of the
+ * texture it views at its mip (0 when not known). view 0: none. */
+typedef struct BbDrawTarget {
+    uint64_t view;
+    uint32_t id;
+    uint16_t width, height;
+} BbDrawTarget;
+typedef struct BbDraw {
+    uint32_t size;     /* sizeof(BbDraw) as the host filled it */
+    uint32_t from;     /* BB_DRAW_FROM_* */
+    uint32_t tagged;   /* 1 when recorded from one of a render queue's items: key and item say which */
+    uint32_t key;      /* the item's sort key: its pass's category in bits 22-27 and sub-category in 16-21 */
+    uint32_t item;     /* the item's index in its queue */
+    uint8_t category;  /* (key >> 22) & 0x3f, 0xff when not tagged: on_scene_category's pass is category << 6 | sub */
+    uint8_t sub;       /* (key >> 16) & 0x3f, 0xff when not tagged */
+    uint8_t kind;      /* BB_DRAWCALL_* */
+    uint8_t pad;
+    uint32_t count;      /* vertices, or indices, an instance; 0 for an indirect draw */
+    uint32_t instances;  /* 1 for a draw that is not instanced; 0 for an indirect draw */
+    uint32_t frame;      /* the frames the game had shown when it was recorded: a frame's draws share it */
+    uint32_t blend, depth_stencil, raster;  /* its state descriptions' ids (draw_state reads one); 0: not known */
+    /* By BB_STAGE_*: the shader's name as the HLSL dump and shader_override name
+     * it, "GXForwardShader_Cha.ppo@4f1a2b3c.ps"; NULL for a stage the draw does
+     * not have, or a name not known (a middleware draw's, this version). */
+    const char* shader[5];
+    uint32_t n_views;    /* view[]'s, stage by stage and slot by slot */
+    uint32_t n_targets;  /* target[]'s, up to the last slot bound */
+    BbDrawView view[BB_DRAW_VIEWS];
+    BbDrawTarget target[BB_DRAW_TARGETS];
+    BbDrawTarget depth;
+} BbDraw;
+/* Another texture for a slot of the draw (BbDrawEdit::swap): `view` and `id`
+ * as a BbDrawView of this frame's draws carries them, put in `stage`'s
+ * texture slot `slot` in place of the view bound there. */
+typedef struct BbDrawSwap {
+    uint8_t stage, slot;
+    uint16_t pad;
+    uint32_t id;
+    uint64_t view;
+} BbDrawSwap;
+#define BB_DRAW_SWAPS 4
+/* What an on_draw fn asks for the draw. The host zeroes it before each call
+ * and reads it after; size is the host's. */
+typedef struct BbDrawEdit {
+    uint32_t size;   /* sizeof(BbDrawEdit) as the host knows it: write nothing past it */
+    uint32_t drop;   /* 1: the draw is not drawn (the engine's bookkeeping around it still is) */
+    uint32_t style;  /* draw_style's BB_DRAW_LINES, _BLACK, _SUBTRACT, _DEPTH_ONLY, _DEPTH_EQUAL, or-ed: the
+                        draw restyled as a plugin's own draws are (not BB_DRAW_GBUFFER) */
+    uint32_t blend, depth_stencil, raster;  /* 0: the draw's own; else a description's id of that kind - one a
+                                               BbDraw carried, or draw_state_make's */
+    uint32_t variant;  /* 1-65535: the plugin's shader variant for this draw - its overrides named
+                          "<shader>#<variant>" (shader_override, shader_folder) take the place of the shader's
+                          own source in this draw alone; 0: none. GX's draws only, this version. More than
+                          eight variants of one shader in a frame work, but cost frame time: the host keeps
+                          eight a shader at hand */
+    uint32_t n_swaps;  /* swap[]'s: other textures for some of its slots (GX's draws only, this version). A
+                          slot with no view bound, a view no longer its id's, or one of another kind of texture
+                          (a cube for a 2D texture, an array for one that is not) keeps its own. The view must be
+                          one the game keeps while the frame is drawn: one a draw of this frame binds */
+    BbDrawSwap swap[BB_DRAW_SWAPS];
+} BbDrawEdit;
+typedef void (*BbDrawFn)(const BbDraw* draw, BbDrawEdit* edit, void* user);
+/* Version 31: the state descriptions draw_state reads and draw_state_make
+ * takes - the engine's own, in Direct3D 11's terms, 0-based. Blend factors:
+ * ZERO 0, ONE 1, SRC_COLOR 2, INV_SRC_COLOR 3, SRC_ALPHA 4, INV_SRC_ALPHA 5,
+ * DEST_ALPHA 6, INV_DEST_ALPHA 7, DEST_COLOR 8, INV_DEST_COLOR 9,
+ * SRC_ALPHA_SAT 10, BLEND_FACTOR 11, INV_BLEND_FACTOR 12, SRC1_COLOR 13,
+ * INV_SRC1_COLOR 14, SRC1_ALPHA 15, INV_SRC1_ALPHA 16, the blend constant's
+ * alpha 17 and one less it 18. Blend ops: ADD 0, SUBTRACT 1, REV_SUBTRACT 2,
+ * MIN 3, MAX 4. Compare functions: NEVER 0, LESS 1, EQUAL 2, LESS_EQUAL 3,
+ * GREATER 4, NOT_EQUAL 5, GREATER_EQUAL 6, ALWAYS 7. Stencil ops: KEEP 0,
+ * ZERO 1, REPLACE 2, INCR_SAT 3, DECR_SAT 4, INVERT 5, INCR 6, DECR 7. Fill:
+ * solid 0, wireframe 1. Cull: none 0, front 1, back 2, both 3. */
+#define BB_STATE_BLEND 1u
+#define BB_STATE_DEPTH_STENCIL 2u
+#define BB_STATE_RASTER 3u
+typedef struct BbBlendTarget {
+    uint8_t enable, mask;  /* blending on; the colour channels written, red 1 green 2 blue 4 alpha 8 */
+    uint8_t src, dst, op, src_alpha, dst_alpha, op_alpha;
+} BbBlendTarget;
+typedef struct BbBlendState {  /* 66 bytes */
+    uint8_t alpha_to_coverage, independent;
+    BbBlendTarget target[8];
+} BbBlendState;
+typedef struct BbStencilFace {
+    uint8_t fail, depth_fail, pass, func;
+} BbStencilFace;
+typedef struct BbDepthStencilState {  /* 16 bytes */
+    uint8_t depth_enable, depth_write, depth_func, bounds;
+    uint8_t stencil_enable, read_mask, write_mask, pad;
+    BbStencilFace front, back;
+} BbDepthStencilState;
+typedef struct BbRasterState {  /* 20 bytes */
+    uint8_t fill, cull, front_ccw, depth_clip, scissor, multisample;
+    uint8_t gl_clip_space;  /* z from -w to w (the menus' and the wrapper's draws); 0 for Direct3D's 0 to w */
+    uint8_t pad;
+    int32_t depth_bias;
+    float bias_clamp, slope_bias;
+} BbRasterState;
 
 typedef struct BbWorldState {
     uint32_t size;      /* set to sizeof(BbWorldState) before the call: the host fills as much as both know */
@@ -993,7 +1121,9 @@ typedef struct BbHostApi {
      * the stage (vs, ps, hs, ds, gs or cs) - for every variant of the shader in
      * that stage whose interface the source declares;
      * "GXGuiShader_Tex.ppo@6d921b0b.ps~7de085b59d21219a" for that one variant;
-     * "<lift hash>.ps" for a shader whose name is not known. The source is
+     * "<lift hash>.ps" for a shader whose name is not known; and since version
+     * 31 any of these followed by "#<n>" (1 to 65535) for the draws the plugin's
+     * on_draw gives variant n alone ("GXGuiShader_Tex.ppo@6d921b0b.ps#1"). The source is
      * compiled by DXC for each variant met, and drawn with where it declares
      * the stage's interface (the dumped file's bindings, inputs and outputs)
      * and its SPIR-V validates; anywhere else the shader keeps its own. Only on
@@ -1218,6 +1348,61 @@ typedef struct BbHostApi {
      * also while the plugin is off. At most 2048 triangles. Main thread. 0 on
      * success; 1 for a bad argument, too many, or a plugin that is off. */
     int (*screen_shapes)(const char* name, const BbScreenTri* tris, size_t n);
+
+    /* Version 31: the game's draws one by one, as they are recorded. */
+    /* fn(draw, edit, user) for each of the game's draws, on the thread that
+     * records it, before bbhost takes it: GX's draws - the scene's, each from
+     * an item of its render queue (draw->tagged), and the engine's own - and
+     * the post-processing's, the menus' and the wrapper's (BbDraw::from).
+     * `draw` is the host's, valid for the call only: read it as it is, no lock
+     * needed. What fn writes into `edit` is applied to that draw alone: drop
+     * it, restyle it, give it other state descriptions, a shader variant of
+     * the plugin's (its "<shader>#<n>" overrides) or other textures.
+     * Several recording threads call it at once, for draws of the same frame,
+     * so fn must be safe on any thread and fast: it never waits (no lock that
+     * a game thread or another call may hold, no file, no sleep) and calls
+     * nothing of the host's but log and the draw_* calls below - of which
+     * draw_texture_name and draw_state_make may take a lock, so call them once
+     * a view or a state and keep the answer (by the view's id). Every draw of
+     * a frame passes through it: what it costs is the game's frame time on its
+     * recording threads. A C++ exception it throws is caught where the host
+     * can catch it - its hook is then taken away, with a log line; a crash in
+     * it ends the game as a crash in any plugin does, and the crash report
+     * names the plugin and on_draw.
+     * `name` is the plugin's BbPluginInfo name: its hook is not called while
+     * it is off (BB_PLUGIN_LIVE_SWITCH) and goes if it is unloaded. A later
+     * call with the same fn and user replaces it; fn NULL takes the plugin's
+     * hook with `user` away - once that returns, fn is not running on any
+     * thread and is not called again. Plugins' hooks run in the order they
+     * were registered: a drop or a style from any of them applies, and each
+     * kind of state id comes from the first that gives one. From
+     * bb_plugin_image on (not from inside fn). 0 on success; 1 for a bad
+     * argument, too early or from inside a hook; 2 when the game's draws are
+     * not offered - this build draws GX's draws another way (its state as
+     * register words, BBHOST_GX_STATE=0, or another eboot): fn would never be
+     * called, so it is not kept. */
+    int (*on_draw)(const char* name, BbDrawFn fn, void* user);
+    /* The name of the texture a BbDrawView's view shows, "<pack>/<entry>" as
+     * the game's files name it ("m24_00_0000.tpfbhd/m24_00_wall_03_a"), into
+     * `out` (n bytes with its ending 0). 0 on success; 1 for a view whose
+     * texture was not loaded from a pack (a render target, a texture the
+     * engine made); 2 for a view that is gone (`id` no longer its). May take
+     * a lock: once a view, not every draw. Any thread. */
+    int (*draw_texture_name)(uint64_t view, uint32_t id, char* out, size_t n);
+    /* The state description behind `id` (BbDraw's blend, depth_stencil or
+     * raster) into `out`: a BbBlendState, BbDepthStencilState or
+     * BbRasterState, up to `size` bytes. Its BB_STATE_* kind; 0 for an id no
+     * description has. Lock-free: from on_draw too. */
+    int (*draw_state)(uint32_t id, void* out, size_t size);
+    /* A description of the plugin's own - a BbBlendState, BbDepthStencilState
+     * or BbRasterState, `kind` BB_STATE_* - as an id a BbDrawEdit can give a
+     * draw. The same description gives the same id (the game's own among
+     * them). Ids are never taken back: one stays valid for the run, after the
+     * plugin is unloaded too (nothing of the plugin's is called through it).
+     * May take a lock: make the ids once (at the image phase, or the first
+     * time one is wanted), never per draw. 0 for a bad kind or size, or a full
+     * table. Any thread. */
+    uint32_t (*draw_state_make)(uint32_t kind, const void* desc, size_t size);
 } BbHostApi;
 
 #define BB_SNAP_PIXELS 0xffffffffu /* version 18: scene_snap's grid the 3D's own pixels */

@@ -11,6 +11,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <unordered_map>
 
 namespace gcn {
 
@@ -50,6 +51,14 @@ bool tbuffer_dst_sel() {
     return on;
 }
 
+bool cb_uniform_range_check() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_CB_RANGE_CHECK");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
 namespace {
 std::atomic<bool> g_index_bounds{false};  // set_index_bounds
 std::atomic<bool> g_image_store_bounds{true};  // set_image_store_bounds
@@ -73,11 +82,12 @@ std::string translation_switches() {
         return std::string(name) + "=" + (e ? e : "") + ";";
     };
     std::string s = std::string("offsets=") + (runtime_sample_offsets() ? "1" : "0") + ";half_rtz=" + (native_half_rtz() ? "1" : "0") +
-                    ";export_rtz=" + (export_rtz_on() ? "1" : "0") + ";legacy_mul=" + (legacy_mul_plain() ? "plain" : legacy_mul_min_form() ? "min" : "select") + ";";
+                    ";export_rtz=" + (export_rtz_mode() == ExportRtz::kByTarget ? "1" : export_rtz_mode() == ExportRtz::kDecode ? "0" : export_rtz_mode() == ExportRtz::kOld ? "old" : "mask") + ";legacy_mul=" + (legacy_mul_plain() ? "plain" : legacy_mul_min_form() ? "min" : "select") + ";";
     for (const char* name : {"BBHOST_DST_SEL_BRANCH", "BBHOST_LOOP_BLOCKS", "BBHOST_LOOP_REACH", "BBHOST_SPILL_CELLS", "BBHOST_COPY_DEFS", "BBHOST_CB_RANGED", "BBHOST_BOUND_STORES",
-                             "BBHOST_TBUFFER_DST_SEL", "BBHOST_LIFT_BRANCH", "BBHOST_GS_DEBUG"}) {
+                             "BBHOST_TBUFFER_DST_SEL", "BBHOST_LIFT_BRANCH", "BBHOST_GS_DEBUG", "BBHOST_INTERP_INDEX", "BBHOST_TEST_INTERP_ERROR"}) {
         s += env(name);
     }
+    if (cb_uniform_range_check()) s += "cb_range=1;";
     return s;
 }
 
@@ -642,6 +652,7 @@ struct Translator {
     // - which holds it only where lane L has a pixel. BBHOST_SPILL_CELLS=0:
     // every read is a shuffle, as before.
     SpillCells spill;
+    std::set<std::uint32_t> index_inputs;  // a pixel shader's conversions of an instance's number (gcn/wave.h interp_indices)
     std::map<std::pair<int, int>, Id> cell_vars;
     Id spill_cell(int vgpr, int lane) {
         auto [it, fresh] = cell_vars.try_emplace({vgpr, lane}, 0);
@@ -1734,7 +1745,8 @@ struct Translator {
         case 5: return done_f(i2f(s0));
         case 6: return done_f(u2f(s0));
         case 7: {  // v_cvt_u32_f32 (saturating, NaN -> 0)
-            const Id x = F0();
+            Id x = F0();
+            if (index_inputs.count(in.offset)) x = fadd(x, cf(kInterpIndexBias));  // an instance's number (gcn/wave.h interp_indices)
             const Id c = m.ext_inst(t_f32, spv::GlslFClamp, {x, cf(0.0f), cf(4294967040.0f)});
             return done_u(sel(isnan(x), c_zero_u, f2u(c)));
         }
@@ -3792,8 +3804,9 @@ struct Translator {
 
     // ---- interpolation and export
     void vintrp(const Inst& in) {
-        const Id v = in_value(in.attr);
-        write_v(in.dst, u(extract(t_f32, v, in.attr_chan)));
+        Id v = extract(t_f32, in_value(in.attr), in.attr_chan);
+        if (test_interp_scale() != 1.0f && !((opt.ps_flat_mask >> in.attr) & 1)) v = fmul(v, cf(test_interp_scale()));
+        write_v(in.dst, u(v));
     }
     void exp(const Inst& in) {
         std::vector<Id> comps(4, cf(0.0f));
@@ -4096,6 +4109,7 @@ struct Translator {
         m.memory_model(5348 /* PhysicalStorageBuffer64 */, 1 /* GLSL450 */);
         setup_types();
         if (spill_cells_on()) spill = spill_cells(prog);
+        if (opt.stage == Stage::Pixel && interp_index_on()) index_inputs = interp_indices(prog);
         native_rtz = native_half_rtz() && program_allows_native_half_rtz(prog);
         if (native_rtz) {
             m.capability(spv::CapFloat16);
@@ -5168,13 +5182,75 @@ TranslateResult translate(const Program& program, const TranslateOptions& option
     if (again.cb_ssbo_exclude.size() == options.cb_ssbo_exclude.size()) {
         for (const auto& [why, n] : exclusions) t.res.walks[why] += n;
         t.res.wave64_needs = wave64_needs;
+        t.res.early_tests_matter = options.stage == Stage::Pixel && spirv_early_tests_matter(t.res.spirv);
         return std::move(t.res);
     }
     Translator t2(program, again);
     t2.run();
     for (const auto& [why, n] : exclusions) t2.res.walks[why] += n;
     t2.res.wave64_needs = wave64_needs;
+    t2.res.early_tests_matter = options.stage == Stage::Pixel && spirv_early_tests_matter(t2.res.spirv);
     return std::move(t2.res);
+}
+
+std::uint64_t spirv_uniform_cb_bindings(const std::vector<std::uint32_t>& spirv) {
+    if (spirv.size() < 5) return 0;
+    std::unordered_map<std::uint32_t, std::uint32_t> binding;  // id -> its Binding decoration
+    std::vector<std::uint32_t> uniforms;                       // Uniform variables
+    for (std::size_t i = 5; i < spirv.size();) {
+        const std::uint32_t n = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (!n || i + n > spirv.size()) break;
+        if (op == 71 /* OpDecorate */ && n >= 4 && spirv[i + 2] == 33 /* Binding */) binding[spirv[i + 1]] = spirv[i + 3];
+        if (op == 59 /* OpVariable */ && n >= 4 && spirv[i + 3] == 2 /* Uniform */) uniforms.push_back(spirv[i + 2]);
+        i += n;
+    }
+    std::uint64_t mask = 0;
+    for (std::uint32_t id : uniforms) {
+        const auto it = binding.find(id);
+        if (it != binding.end() && it->second >= kBindingStorageBuffer0 && it->second < kBindingStorageBuffer0 + 64)
+            mask |= std::uint64_t{1} << (it->second - kBindingStorageBuffer0);
+    }
+    return mask;
+}
+
+std::vector<std::uint32_t> spirv_named_buffers(const std::vector<std::uint32_t>& spirv, std::uint32_t set) {
+    std::unordered_map<std::uint32_t, std::uint32_t> binding, in_set;  // id -> its decoration
+    std::vector<std::uint32_t> vars;                                   // StorageBuffer variables
+    std::vector<std::uint32_t> named;
+    bool in_function = false;
+    for (std::size_t i = 5; i < spirv.size();) {
+        const std::uint32_t n = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (!n || i + n > spirv.size()) break;
+        if (op == 54 /* OpFunction */) in_function = true;
+        if (!in_function) {
+            if (op == 71 /* OpDecorate */ && n >= 4 && spirv[i + 2] == 33 /* Binding */) binding[spirv[i + 1]] = spirv[i + 3];
+            if (op == 71 && n >= 4 && spirv[i + 2] == 34 /* DescriptorSet */) in_set[spirv[i + 1]] = spirv[i + 3];
+            if (op == 59 /* OpVariable */ && n >= 4 && spirv[i + 3] == 12 /* StorageBuffer */) vars.push_back(spirv[i + 2]);
+        } else {
+            for (std::uint32_t k = 1; k < n; ++k) {
+                if (std::find(vars.begin(), vars.end(), spirv[i + k]) == vars.end()) continue;
+                const auto b = binding.find(spirv[i + k]), s = in_set.find(spirv[i + k]);
+                if (b != binding.end() && (s == in_set.end() ? 0 : s->second) == set) named.push_back(b->second);
+            }
+        }
+        if (op == 56 /* OpFunctionEnd */) in_function = false;
+        i += n;
+    }
+    std::sort(named.begin(), named.end());
+    named.erase(std::unique(named.begin(), named.end()), named.end());
+    return named;
+}
+
+bool spirv_early_tests_matter(const std::vector<std::uint32_t>& spirv) {
+    bool kill = false, depth = false;
+    for (std::size_t i = 5; i < spirv.size();) {
+        const std::uint32_t n = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (n == 0) break;
+        if (op == 252 || op == 4416) kill = true;                                             // OpKill, OpTerminateInvocation
+        if (op == 16 && n >= 3 && i + 2 < spirv.size() && spirv[i + 2] == 12) depth = true;  // OpExecutionMode DepthReplacing
+        i += n;
+    }
+    return kill && !depth;
 }
 
 // The vertex stage of a tessellated draw: the control points are already in

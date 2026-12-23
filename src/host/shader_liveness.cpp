@@ -32,14 +32,34 @@
 
 namespace gpu {
 
-bool table_slots_read(const gcn::TranslateResult& meta, std::uint32_t& mask, std::uint32_t* any) {
+bool table_slots_read(const gcn::TranslateResult& meta, std::uint32_t& mask, std::uint32_t* any, int stage) {
     mask = ~0u;
     if (any) *any = ~0u;
 #ifndef BBHOST_HAVE_SPIRV_OPT
     (void)meta;
+    (void)stage;
     return false;
 #else
     if (meta.spirv.size() < 5) return false;
+    // Where the module declares each of the translation's buffers. A lift whose constant buffers are uniform buffers
+    // declares its buffers where the uniform layout numbers them - each kind on its own, in buffer order
+    // (gcn::cb_binding_in_layout) - not at their own bindings: matched by its own binding, a storage buffer would be
+    // taken for the buffer that has that binding, a table bound over s[6] or s[12] among them, and that table kept
+    // for every draw. The uniform blocks the module declares must be the ones the uniform layout's rule names (as
+    // stage_cb_plan checks); otherwise nothing is known, and every table is kept.
+    std::vector<std::uint32_t> declared_at(meta.buffers.size());
+    for (std::size_t k = 0; k < meta.buffers.size(); ++k) declared_at[k] = meta.buffers[k].binding;
+    if (const std::uint64_t uniform = gcn::spirv_uniform_cb_bindings(meta.spirv)) {
+        if (stage != 0 && stage != 1) return false;
+        const gcn::Stage gs = stage == 0 ? gcn::Stage::Vertex : gcn::Stage::Pixel;
+        const gcn::CbUniformPlan rule = gcn::cb_uniform_plan(meta.buffers, g.cb_uniform_dwords, gs);
+        std::uint64_t expect = 0;
+        for (std::size_t k = 0; rule.fits && k < meta.buffers.size() && k < 32; ++k) {
+            if ((rule.mask >> k) & 1) expect |= std::uint64_t{1} << (gcn::cb_binding_in_layout(meta.buffers, rule.mask, k, gs) - gcn::kBindingStorageBuffer0);
+        }
+        if (!rule.fits || expect != uniform) return false;
+        for (std::size_t k = 0; k < meta.buffers.size(); ++k) declared_at[k] = gcn::cb_binding_in_layout(meta.buffers, rule.mask, k, gs);
+    }
     spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_3);
     optimizer.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char*) {});
     optimizer.RegisterPerformancePasses();
@@ -65,9 +85,9 @@ bool table_slots_read(const gcn::TranslateResult& meta, std::uint32_t& mask, std
     std::map<std::uint32_t, int> table_var;  // storage-buffer variable -> user-data slot of the table it is bound over
     for (const auto& [var, binding] : binding_of) {
         if (binding == gcn::kBindingParams) params = var;
-        const gcn::BufferBinding* found = nullptr;  // buffers bind from the translation's cb_binding_base
-        for (const gcn::BufferBinding& mb : meta.buffers) {
-            if (mb.binding == binding) found = &mb;
+        const gcn::BufferBinding* found = nullptr;  // buffers bind from the translation's cb_binding_base (declared_at)
+        for (std::size_t k = 0; k < meta.buffers.size(); ++k) {
+            if (declared_at[k] == binding) found = &meta.buffers[k];
         }
         if (!found) continue;
         const gcn::BufferBinding& b = *found;

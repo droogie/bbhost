@@ -1,0 +1,70 @@
+#version 450
+// Sharpness's particle mask (host/upscale_pass.cpp record_sharp_mask): where
+// the frame's particles - the snow, the ash, the sparks, the effects'
+// billboards - put their light, 0..1 in red at the scene's size, for the sharpening
+// pass (upscale_rcas.comp) to leave those pixels as the upscaler gave them.
+// RCAS takes a small bright dot on a dark ground for the finest detail there
+// is and gives it all it has - at Sharpness 50% about twice its light, near
+// 100% many times - and a flake lands on other pixels every frame: the
+// effects flickered as Sharpness went up for the rest of the picture (Kyo,
+// 2026-12-21).
+// The test is TAA's own for its particles (taa_resolve.comp, step 5): the
+// scene less the scene as it stood before the frame's first particle draw is
+// the light they added, and of that only what this pixel gained beyond the
+// ring two pixels out counts - a flake or a fleck of ash stands out of it,
+// a haze or a puff of smoke adds about as much everywhere and stays sharpened
+// with the picture. Half the pixel's light from particles is a whole mask.
+// Then a pixel further out: the sharpening darkens a dot's four neighbours as
+// it brightens the dot. Each 8x8 group reads its 14x14 once into shared memory.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Constants {
+    uvec4 size;  // x, y: the scene's width and height
+};
+
+layout(set = 0, binding = 0) uniform texture2D scene;
+layout(set = 0, binding = 1) uniform texture2D before_particles;
+layout(set = 0, binding = 2) uniform sampler smp;
+layout(set = 0, binding = 3, rgba8) uniform writeonly image2D dst;
+
+vec3 fin(vec3 x) { return clamp(mix(x, vec3(0.0), isnan(x)), vec3(0.0), vec3(65504.0)); }
+float luma(vec3 x) { return dot(x, vec3(0.2126, 0.7152, 0.0722)); }
+
+shared float tile_a[14][14];  // the light the particles added, three pixels out
+shared float tile_l[14][14];  // the scene's light there
+shared float tile_m[10][10];  // the mask before it is widened, one pixel out
+
+void main() {
+    const ivec2 base = ivec2(gl_WorkGroupID.xy) * 8;
+    const ivec2 top = ivec2(size.xy) - 1;
+    for (uint i = gl_LocalInvocationIndex; i < 196u; i += 64u) {
+        const ivec2 t = ivec2(int(i % 14u), int(i / 14u));
+        const ivec2 q = clamp(base + t - 3, ivec2(0), top);
+        const vec3 rq = fin(texelFetch(sampler2D(scene, smp), q, 0).rgb);
+        const vec3 bq = fin(texelFetch(sampler2D(before_particles, smp), q, 0).rgb);
+        tile_a[t.y][t.x] = luma(max(rq - bq, vec3(0.0)));
+        tile_l[t.y][t.x] = luma(rq);
+    }
+    barrier();
+    for (uint i = gl_LocalInvocationIndex; i < 100u; i += 64u) {
+        const ivec2 t = ivec2(int(i % 10u), int(i / 10u));
+        const ivec2 c = t + 2;  // this pixel in tile_a
+        float ring = 0.0;
+        for (int k = 0; k < 8; ++k) {
+            const ivec2 o = ivec2(k < 3 ? -2 : k < 5 ? 0 : 2, k == 0 || k == 3 || k == 5 ? -2 : k == 2 || k == 4 || k == 7 ? 2 : 0);
+            ring += tile_a[c.y + o.y][c.x + o.x];
+        }
+        const float own_added = max(tile_a[c.y][c.x] - ring / 8.0, 0.0);
+        tile_m[t.y][t.x] = clamp(2.0 * own_added / max(tile_l[c.y][c.x], 0.0001), 0.0, 1.0);
+    }
+    barrier();
+    const ivec2 l = ivec2(gl_LocalInvocationID.xy);
+    const ivec2 p = base + l;
+    if (p.x > top.x || p.y > top.y) return;
+    float m = 0.0;
+    for (int y = 0; y < 3; ++y) {
+        for (int x = 0; x < 3; ++x) m = max(m, tile_m[l.y + y][l.x + x]);
+    }
+    imageStore(dst, p, vec4(m, 0.0, 0.0, 1.0));
+}

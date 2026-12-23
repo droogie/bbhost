@@ -1,5 +1,6 @@
 // Stage 4b.3a(i): copy-backs captured at the GX resolve (host/cb_capture.h).
 #include "host/cb_capture.h"
+#include "core/tally.h"
 #include "host/gxvk_homes.h"
 
 #include "hle/modules.h"
@@ -59,6 +60,7 @@ struct Piece {
     std::atomic<u64> flip{0};
 };
 Piece g_pieces[kSegments * kPieces];
+std::atomic<u32> g_seg_cur[kSegments] = {};  // the piece each segment's writer began its lap in last
 std::atomic<u8*> g_ring{nullptr};
 std::atomic<u32> g_segments{0};
 
@@ -227,6 +229,7 @@ std::uint32_t capture(std::uint64_t cb, const std::uint64_t* dst, const std::uin
         p.serial.store(0, std::memory_order_relaxed);
         p.state.store(lap << 32, std::memory_order_release);
         w.owned = static_cast<int>(piece);
+        g_seg_cur[w.segment].store(piece, std::memory_order_relaxed);
         g_laps.fetch_add(1, std::memory_order_relaxed);
     }
     p.state.fetch_add(1, std::memory_order_acq_rel);
@@ -270,6 +273,13 @@ bool piece_live(std::uint32_t piece) {
     return ((p.state.load(std::memory_order_acquire) >> 32) & 0xffff) == (piece >> 16);
 }
 
+std::uint32_t pieces_before_reuse(std::uint32_t piece) {
+    if (piece == kNone) return kPieces;
+    const u32 index = piece & 0xffff;
+    const u32 cur = g_seg_cur[index / kPieces].load(std::memory_order_relaxed);
+    return (index % kPieces + kPieces - cur - 1) % kPieces;
+}
+
 void bound(std::uint32_t piece, std::uint64_t serial) {
     if (piece == kNone) return;
     Piece& p = g_pieces[piece & 0xffff];
@@ -302,7 +312,7 @@ void note_update(std::uint64_t cb, std::uint64_t dst, const void* data, std::uin
     g_chk_updates.fetch_add(1, std::memory_order_relaxed);
 }
 
-void count(Use u, std::uint64_t n) { g_uses[u].fetch_add(n, std::memory_order_relaxed); }
+void count(Use u, std::uint64_t n) { count_own(g_uses[u], n); }  // (at the copy tokens: the submitting thread's)
 
 void compared(bool same, std::uint64_t dst, std::uint64_t src, std::uint64_t bytes) {
     (same ? g_cmp_same : g_cmp_diff).fetch_add(1, std::memory_order_relaxed);

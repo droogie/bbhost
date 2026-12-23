@@ -102,17 +102,15 @@ inline bool segments_compare() { return pool_mode() == 6; }
 void settle(bool homes_bind, const char* homes_why, const char* refused = nullptr);
 
 
-// Stage 4b.5 (BBHOST_GXVK_LIST_TOKEN): a GX list as one token. Ours of
-// ExecuteCommandList(s) writes a list token where each list's spans begin and
-// publishes the execution (decomp/gx/command_list.cpp); every list gets its
-// program - its packets the command processor acts on, in order, from its
-// spans' host lists - the pool's once the list is closed where it cuts
-// segments, else built by the submission that carries the spans
-// (host/gxvk_list_token.h). 1 (S6.1): the command processor runs the program in
-// place of its walk of the list's spans; 2 (S6.0, compare): it checks the
-// program against its walk, nothing skipped; 0 (the default for now): no
-// tokens, no programs. Settled with the pool (settle), whether the pool runs or
-// not.
+// Stage 4b.5: a GX list as one token. Ours of ExecuteCommandList(s) writes a
+// list token where each list's spans begin and publishes the execution
+// (decomp/gx/command_list.cpp); every list gets its program - its packets the
+// command processor acts on, in order, from its spans' host lists - the pool's
+// once the list is closed where it cuts segments, else built by the submission
+// that carries the spans (host/gxvk_list_token.h), and the command processor
+// runs the program in place of the list's spans. 0 until the pool settles (no
+// tokens, no programs: the spans run as any range's), 1 from then (settle),
+// whether the pool runs or not.
 extern std::atomic<int> g_list_token;
 inline int list_token() { return g_list_token.load(std::memory_order_relaxed); }
 // FinishCommandList's leaf, right after the game's finish (decomp/gx/command_list.cpp): the recording list object
@@ -178,6 +176,9 @@ inline bool resting() { return g_resting.load(std::memory_order_relaxed); }
 // `paced`: the steady pace holds the frame (engine/steady_pace.h) - `cap_fps` is its own rate then, and under rule 1
 // no cap's (host/gxvk_rest.h Window::paced).
 void frame_paced(std::uint64_t wait_ns, float cap_fps, bool loading, bool paced = false);
+// Every flip the game submits (host/frame_stats.cpp frame_stats_on_flip, any thread): its time (host_clock_monotonic_ns) -
+// the duty's windows take their frames' evenness from the intervals between flips (gxvk_rest.h FlipWindow).
+void flip_seen(std::uint64_t now_ns);
 // Whether a duty here decides by the GPU's load (host/gxvk_rest.h's GPU-bound rest): the pool's, or the run commit's
 // where it has the duty, by the rule - not BBHOST_GXVK_LISTS_REST=0/always/cycle:N, nor BBHOST_RUN_COMMIT_REST=0/always.
 // Decided once the device's pool mode is (settle; the run commit's give-way before it): the GPU busy meter starts for it

@@ -7,6 +7,8 @@
 #include "core/profile.h"
 #include "core/portable.h"
 #include "core/host_clock.h"
+#include "core/access_watch.h"
+#include "core/tally.h"
 #include "engine/gx_resources.h"
 #include "engine/gx_state.h"
 #include "engine/loading.h"
@@ -14,6 +16,9 @@
 #include "engine/render_scale.h"
 #include "engine/texture_origin.h"
 #include "host/clip_control.h"
+#include "host/walk_census.h"
+#include "host/draw_hooks.h"
+#include "host/state_vk.h"
 #include "host/copy_census.h"
 #include "host/full_write.h"
 #include "host/gpu_internal.h"
@@ -23,10 +28,13 @@
 #include "host/settings.h"
 #include "host/upscaler.h"
 #include "host/pixel_cutaway.h"
+#include "host/recipe_flags.h"
 #include "host/vertex_cutaway.h"
 #include "host/vertex_snap.h"
 #include "host/gs_emit_gate.h"
 #include "host/fill_pending.h"
+#include "host/frame_offsets.h"
+#include "host/framegen.h"
 #include "host/heap_compact.h"
 #include "host/import_fallback.h"
 #include "host/index_max.h"
@@ -39,7 +47,6 @@
 #include "host/shader_bundles.h"
 #include "host/vertex_clamp.h"
 #include "host/shader_overrides.h"
-#include "host/shader_patch.h"
 #include "host/tess_lds.h"
 #include "host/translation_cache.h"
 #include "host/vertex_plan.h"
@@ -105,6 +112,8 @@ bool hs_constant_factors(const gcn::Program& p, float out[6]);
 }  // namespace
 
 void publish_memo_report();  // BBHOST_RUN_LOOKUPS: the run's publications (below, beside publish_run_targets_locked)
+std::string mw_known_compare_report();  // BBHOST_SF_KNOWN_VERTEX=2's counts (below, beside recorded_compare_locked)
+const char* list_why_name(int why);  // the draw pool's reason `why` by name (below, with them)
 
 namespace gpu {
 // Stage 4's S4 (BBHOST_GXVK_LISTS_TESS): whether the draw pool commits the
@@ -123,11 +132,21 @@ const int g_lists_tess = [] {
 // ('mirrors') as before, 1 copies them, 2 copies them and draws each commit (or
 // its segment) with such a copy in order too, compared with its commit as
 // segments-compare compares every draw, each copy's bytes checked against the
-// guest bytes its draw in order reads.
-const int g_lists_vertex = [] {
-    const char* e = std::getenv("BBHOST_GXVK_LISTS_VERTEX");
-    return e && *e ? std::clamp(std::atoi(e), 0, 2) : 0;
-}();
+// guest bytes its draw in order reads. Unset: 1 where vertex data is copied as
+// recorded (host/vertex_recorded.h: the pool's copies of GX's upload heap are
+// its path for committed draws), 0 elsewhere - settled at its first use, a
+// draw's, once the device is known.
+struct ListsVertex {
+    operator int() const {
+        if (!g.ok) return 0;  // (no draw before the device is made)
+        static const int v = [] {
+            const char* e = std::getenv("BBHOST_GXVK_LISTS_VERTEX");
+            return e && *e ? std::clamp(std::atoi(e), 0, 2) : vertex_recorded_on() ? 1 : 0;
+        }();
+        return v;
+    }
+};
+const ListsVertex g_lists_vertex;
 // What a draw resolved, as its digest (RunDigest) keeps it: the run commit's
 // compare mode, and stage 4b.1b's (BBHOST_GXVK_LISTS=splice-compare).
 inline bool run_digest_on() { return list_resolve::commit_compare() || gxvk_lists::splice_compare() || g_lists_tess == 2 || g_lists_vertex == 2; }
@@ -142,10 +161,12 @@ inline bool list_draw() { return list_resolve::parts() && t_run_draw && t_run_dr
 // proven to write all of its target (copy_elide_decide_locked) is drawn with its scissor
 // a row short, =3 with its first triangle only - its coverage canary must find the texels
 // left; =4 an exact point copy (copy_elide_point_copy_locked) is drawn with its scissor a
-// row short - the compare of its target with its source must find the row.
+// row short - the compare of its target with its source must find the row. =5 is none:
+// every exchange of two images is refused, as with one of them in host memory, and the
+// copies made instead (with BBHOST_COPY_ELIDE=1 too) - the picture must stay the same.
 const int g_elide_mutant = [] {
     const char* e = std::getenv("BBHOST_COPY_ELIDE_MUTANT");
-    return e && e[0] >= '1' && e[0] <= '4' ? e[0] - '0' : 0;
+    return e && e[0] >= '1' && e[0] <= '5' ? e[0] - '0' : 0;
 }();
 // BBHOST_RT_DCC (on unless 0): colour targets made with their view formats listed (rt_image).
 bool rt_dcc_listed() {
@@ -155,8 +176,8 @@ bool rt_dcc_listed() {
     }();
     return listed;
 }
-// BBHOST_COPY_ELIDE: 0 every copy made where asked (the default), 1 copies left unmade, 2 compare (below, with the ledger).
-// BBHOST_COPY_ELIDE as set - 0, 1, compare (2) - or -1 when it is not (copy_elide_decide: the device's default).
+// BBHOST_COPY_ELIDE as set - 0 every copy made where asked, 1 copies left unmade (the default), compare (2: below, with the
+// ledger) - or -1 when it is not (copy_elide_decide).
 int copy_elide_env() {
     static const int mode = [] {
         const char* e = std::getenv("BBHOST_COPY_ELIDE");
@@ -246,60 +267,6 @@ VkFormat db_format(std::uint32_t z_info, std::uint32_t stencil_info) {
     return stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT;
 }
 
-VkCompareOp compare_op(std::uint32_t f) {
-    static const VkCompareOp ops[8] = {VK_COMPARE_OP_NEVER, VK_COMPARE_OP_LESS, VK_COMPARE_OP_EQUAL, VK_COMPARE_OP_LESS_OR_EQUAL,
-                                       VK_COMPARE_OP_GREATER, VK_COMPARE_OP_NOT_EQUAL, VK_COMPARE_OP_GREATER_OR_EQUAL, VK_COMPARE_OP_ALWAYS};
-    return ops[f & 7];
-}
-VkStencilOp stencil_op(std::uint32_t o) {
-    switch (o & 0xf) {
-    case 0: return VK_STENCIL_OP_KEEP;
-    case 1: return VK_STENCIL_OP_ZERO;
-    case 2: return VK_STENCIL_OP_KEEP;         // ONES: handled as replace with 0xff would need ref; keep
-    case 3: return VK_STENCIL_OP_REPLACE;      // REPLACE_TEST
-    case 4: return VK_STENCIL_OP_REPLACE;      // REPLACE_OP
-    case 5: return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
-    case 6: return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
-    case 7: return VK_STENCIL_OP_INVERT;
-    case 8: return VK_STENCIL_OP_INCREMENT_AND_WRAP;
-    case 9: return VK_STENCIL_OP_DECREMENT_AND_WRAP;
-    default: return VK_STENCIL_OP_KEEP;
-    }
-}
-VkBlendFactor blend_factor(std::uint32_t f) {
-    switch (f & 0x1f) {
-    case 0: return VK_BLEND_FACTOR_ZERO;
-    case 1: return VK_BLEND_FACTOR_ONE;
-    case 2: return VK_BLEND_FACTOR_SRC_COLOR;
-    case 3: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
-    case 4: return VK_BLEND_FACTOR_SRC_ALPHA;
-    case 5: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    case 6: return VK_BLEND_FACTOR_DST_ALPHA;
-    case 7: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
-    case 8: return VK_BLEND_FACTOR_DST_COLOR;
-    case 9: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
-    case 10: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
-    case 13: return VK_BLEND_FACTOR_CONSTANT_COLOR;
-    case 14: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
-    case 15: return VK_BLEND_FACTOR_SRC1_COLOR;
-    case 16: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
-    case 17: return VK_BLEND_FACTOR_SRC1_ALPHA;
-    case 18: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
-    case 19: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
-    case 20: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
-    default: return VK_BLEND_FACTOR_ONE;
-    }
-}
-VkBlendOp blend_op(std::uint32_t f) {
-    switch (f & 7) {
-    case 0: return VK_BLEND_OP_ADD;
-    case 1: return VK_BLEND_OP_SUBTRACT;
-    case 2: return VK_BLEND_OP_MIN;
-    case 3: return VK_BLEND_OP_MAX;
-    case 4: return VK_BLEND_OP_REVERSE_SUBTRACT;
-    default: return VK_BLEND_OP_ADD;
-    }
-}
 bool primitive_topology(std::uint32_t prim, VkPrimitiveTopology& topo, bool& rect) {
     rect = false;
     switch (prim) {
@@ -371,6 +338,9 @@ struct ShaderStage {
     std::shared_ptr<const gcn::TranslateResult> shared;
     gcn::TranslateResult own;
     bool lifted = false;  // BBHOST_DECOMP: spirv is the typed lift (gcn/lift.h)
+    // The host's own shader in the program's place, which reads none of the program's buffers (a plugin's G-buffer draw,
+    // DrawState::host_gbuffer): it runs in either pushed layout, whichever its pipeline's other stage takes (stage_cb_plan).
+    bool reads_no_buffers = false;
     const gcn::TranslateResult& meta() const { return shared ? *shared : own; }
     gcn::TranslateResult& fresh() {  // a translation made for this stage
         shared.reset();
@@ -383,6 +353,67 @@ struct ShaderStage {
         lifted = hit->lifted;
     }
 };
+// A stage's translation as its lift's reference: the metadata alone where the
+// stage is to be lifted - the bindings, the inputs and the early-tests bit are
+// what a lifted stage takes of it, and a pixel, vertex, LS, hull or geometry
+// lift reads nothing else (gcn/lift.h; a domain lift made again reads the
+// SPIR-V, which lift_tess_cached translates for it) - so the cache keeps most
+// translations without their SPIR-V (TranslationUse::kPaths): about 160 of
+// 245 MiB after the tour's twelve places. A stage whose lift is refused runs
+// the translation, made in full then (translation_in_full).
+gcn::TranslateResult translation_for(const gcn::Program& prog, const gcn::TranslateOptions& o, bool lift) {
+    return translate_cached(prog, o, lift ? TranslationUse::kPaths : TranslationUse::kStage);
+}
+void translation_in_full(ShaderStage& st, const gcn::Program& prog, const gcn::TranslateOptions& o) {
+    if (!st.lifted && st.meta().ok() && st.meta().spirv.empty()) st.fresh() = translate_cached(prog, o);
+}
+// A vertex or pixel stage's place in the uniform layout (gcn::cb_uniform_plan), from the uniform blocks its module
+// declares (a lift's, or DXC's module of its HLSL): `able` - it can be pushed into the uniform layout (a lift made with
+// cb_uniform_dwords whose buffers fit there, or one without uniform buffers whose buffers' own bindings do) -, its
+// uniform buffers, and `bad` where the module declares others than the rule names (the pipeline is refused).
+struct StagePlan {
+    bool able = false, bad = false;
+    std::uint32_t mask = 0;
+};
+StagePlan stage_cb_plan(const ShaderStage& st, gcn::Stage stage) {
+    StagePlan p;
+    const std::vector<gcn::BufferBinding>& b = st.meta().buffers;
+    const std::size_t storage_slots = stage == gcn::Stage::Vertex ? gcn::kCbStorageSlotsVs : gcn::kCbStorageSlotsPs;
+    if (!g.cb_uniform_dwords) return p;
+    if (st.reads_no_buffers) {  // (its program's buffers are pushed as storage buffers and left unread)
+        p.able = b.size() <= storage_slots;
+        return p;
+    }
+    if (!st.lifted) return p;  // a translation: the storage layout's
+    const std::uint64_t declared = gcn::spirv_uniform_cb_bindings(st.meta().spirv);
+    const gcn::CbUniformPlan rule = gcn::cb_uniform_plan(b, g.cb_uniform_dwords, stage);
+    std::uint64_t expect = 0;
+    if (rule.fits) {
+        for (std::size_t k = 0; k < b.size() && k < 32; ++k)
+            if ((rule.mask >> k) & 1) expect |= std::uint64_t{1} << (gcn::cb_binding_in_layout(b, rule.mask, k, stage) - gcn::kBindingStorageBuffer0);
+    }
+    if (rule.fits && declared == expect) {
+        p.able = true;
+        p.mask = rule.mask;
+    } else if (!declared) {
+        p.able = b.size() <= storage_slots;  // a lift with every buffer at its own binding (made without uniform buffers)
+    } else {
+        p.bad = true;
+    }
+    return p;
+}
+// The page-table walks of the module a stage runs: its translation's where the
+// translation runs, none where its lift does - a graphics lift takes no other
+// vector memory access (lift.cpp), and the particles' spliced stage reads its
+// arguments at a device address (gs_vertex.cpp). The reference's walk sites
+// (TranslateResult::walks) are what the translation would walk, not the
+// stage: read as the stage's, 22,190 particle draws a run were counted as
+// keeping walks and had runs cut and copy versions put in place for them.
+const std::map<std::string, std::uint32_t>& stage_walks(const ShaderStage& st) {
+    static const std::map<std::string, std::uint32_t> none;
+    return st.lifted ? none : st.meta().walks;
+}
+
 struct GfxPipeline {
     // Once made, changed only by the command processor adopting an optimized relink (apply_relinks_locked), or
     // creating a deferred fallback under the readers' lock: stage 4b's pool reads it through handle_of().
@@ -431,16 +462,20 @@ struct GfxPipeline {
     // a pipeline the driver refuses finds the hull's lift by (DXC's module
     // then, hlsl_stages_from_lifts); empty with the switch off.
     std::vector<std::uint32_t> tess_hull_spirv;
+    // A native hull pipeline's LS and hull stages as their modules' words and
+    // set 4's layout, hashed: what its pre-rasterization library is keyed by
+    // (TessLibraryStages::content) - the modules themselves are made by each
+    // build, so a library one build made is found by the next (a load's).
+    std::uint64_t tess_native_content = 0;
     // A geometry-shader pipeline (DrawState::gs, gs_draw): `vs` the GS's lift
     // as the geometry stage, this the ES's as the vertex stage, its params
     // and buffers in set 4 (tess_set_layout); built whole, never a library.
     bool gs_native = false;
     ShaderStage gs_es;
-    // The GPU particles as one vertex stage (gcn/gs_vertex.h), the default: the
-    // ES and the GS spliced (gs_vs_module, gs_as_vs), drawn indexed over a
-    // static list of its particles' triangles (one strip each, or quads) with
-    // no geometry stage. BBHOST_GX_PARTICLES=gs, a debug switch, draws with
-    // the geometry stage above instead.
+    // The GPU particles as one vertex stage (gcn/gs_vertex.h), where the
+    // device draws them so (host/particle_path.h): the ES and the GS spliced
+    // (gs_vs_module, gs_as_vs), drawn indexed over a static list of its
+    // particles' triangles (one strip each, or quads) with no geometry stage.
     bool gs_as_vs = false;
     bool gs_es_input = false;  // its ES takes Vulkan vertex input (a triangle GS's: the OnePass cube shadows')
     VkShaderModule gs_vs_module = VK_NULL_HANDLE;
@@ -462,6 +497,23 @@ struct GfxPipeline {
     // (lean_of()), and so is lean_building's change.
     GfxPipeline* lean_variant = nullptr;
     bool lean_building = false;  // a worker is building its no-fallback variant (queue_lean_variant)
+    // Its storage lean variant: no-fallback too, its lifts reading every constant buffer as a storage buffer (cb_storage).
+    // A draw whose lean variant reads a buffer as a uniform buffer that cannot be bound as one there - its first byte off
+    // the device's uniform-offset step (resolve_uniform_forms) - draws with it instead of the translation, and its
+    // constant buffers bind as the storage layout binds them. Made at the first such draw, as lean_variant is
+    // (lean_storage_of()).
+    GfxPipeline* lean_storage_variant = nullptr;
+    bool lean_storage_building = false;
+    bool cb_storage = false;  // this pipeline is a storage lean variant (set before its build; its recipe keeps it)
+    // Its pushed set the uniform layout's (stage_cb_plan), and its vertex and pixel stages' constant buffers bound as
+    // uniform buffers there, by buffer (gcn::cb_uniform_plan): each pushed at its uniform slot from its first byte.
+    // (Beside the layouts and the variant: a draw's variant choice reads them all, at every draw.)
+    bool uniform_layout = false;
+    bool uniform_refused = false;  // refused: a stage reads uniform buffers beside one that does not fit the uniform layout
+    std::uint32_t cb_uniform[2] = {};
+    // Its vertex and pixel stages' buffers a lift may read as uniform buffers (gcn::cb_uniform_mask; the candidates its
+    // draws resolve uniform forms for), worked out at its first draw: -1 until then (std::atomic_ref).
+    std::int64_t cb_candidates[2] = {-1, -1};
     // Built (gfx_pipeline, a worker's handed over): stage 4b's pool, which
     // finds entries the command processor inserted, takes none before
     // (gfx_lookup; read and written through std::atomic_ref).
@@ -477,6 +529,16 @@ struct GfxPipeline {
     bool lean = false;         // translated without the page-table fallback (cb_no_fallback)
     bool layout_only = false;  // a fallback pipeline whose stages are its no-fallback ones, until a draw creates it
     bool library = false;      // linked from pipeline libraries: cull, front face, depth and stencil state are set per draw
+    // A native hull pipeline made whole with its vertex bindings' strides dynamic (BBHOST_TESS_DYNAMIC_STRIDE, on unless 0):
+    // the draw binds its records' strides (vkCmdBindVertexBuffers2), and its content key leaves them out, so one
+    // pipeline - a prebuilt one too - serves meshes of any stride.
+    bool dynamic_stride = false;
+    // BBHOST_HULL_PREBUILD_CHECK=1 (checks): its whole pipeline's create info, part by part (gfx_create_parts), as
+    // made for the driver - the hull prebuild's against the in-order build of the draw that would have taken it.
+    std::uint64_t create_parts[13] = {};
+    // ... and each stage's: its stage bit, then its SPIR-V (by its module's, 0 unknown: the handle), entry name,
+    // specialization data and pNext (the check names what differs).
+    std::uint64_t create_stage_parts[6][5] = {};
     // What of its pixel shader's outputs a coarse shading rate needs the driver's leave for (ps_coarse_outputs,
     // read once): kPsDepthStencil, kPsSampleMask; -1 not read yet. Such a draw keeps a 1x1 shading rate unless the
     // driver takes a coarser one with them (g.vrs_depth_writes, g.vrs_sample_mask).
@@ -513,6 +575,7 @@ struct GfxPipeline {
     bool relink_clamp = false;
     bool relink_gl_clip = false;
     bool relink_discard = false;
+    std::uint32_t relink_wide = 0xff;  // its colour targets that hold more than a half does (wide_targets)
     // Made with rasterizer discard dynamic (GfxFixedState::rasterizer_discard):
     // a draw sets it on after binding the pipeline.
     bool raster_discard = false;
@@ -562,6 +625,12 @@ std::unordered_map<std::uint64_t, GfxPipeline> g_gfx;  // never erased, so refer
 // queue_library_relink). On x86 each is a plain load or store, as before.
 inline GfxPipeline* lean_of(GfxPipeline& pl) { return std::atomic_ref<GfxPipeline*>(pl.lean_variant).load(std::memory_order_acquire); }
 inline bool lean_building_of(GfxPipeline& pl) { return std::atomic_ref<bool>(pl.lean_building).load(std::memory_order_acquire); }
+inline GfxPipeline* lean_storage_of(GfxPipeline& pl) {
+    return std::atomic_ref<GfxPipeline*>(pl.lean_storage_variant).load(std::memory_order_acquire);
+}
+inline bool lean_storage_building_of(GfxPipeline& pl) {
+    return std::atomic_ref<bool>(pl.lean_storage_building).load(std::memory_order_acquire);
+}
 inline VkPipeline handle_of(const GfxPipeline& pl) {
     return std::atomic_ref<VkPipeline>(const_cast<VkPipeline&>(pl.pipeline)).load(std::memory_order_acquire);
 }
@@ -749,8 +818,17 @@ std::atomic<std::uint64_t> g_token_draws_seen{0}, g_token_with_gx{0}, g_token_te
 // records (host_gpu_draw): its bindings its records mark as known memory are
 // copied as it records, with no lookup (resolve_stage_buffers, plan_vertex_input).
 thread_local bool t_mw_draw = false;
-std::atomic<std::uint64_t> g_mw_draws{0}, g_mw_cb_known{0}, g_mw_vertex_known{0}, g_mw_vertex_known_failed{0}, g_mw_vertex_unknown{0},
-    g_mw_index_known{0};
+thread_local std::uint8_t t_mw_lib = 0;  // its library (mw_native::kYebis, kScaleform), or mw_native::kWrapper
+// Vertex records bound from a copy version and from a window: the copies whose place is not their record's low byte.
+std::atomic<std::uint64_t> g_vtx_off_low[2] = {};
+std::atomic<std::uint64_t> g_mw_draws{0}, g_mw_cb_known{0}, g_mw_index_known{0};
+// Vertex records of the middleware's draws by library (0 YEBIS, 1 Scaleform, 2 the wrapper's own): copied as known
+// memory, known but not copied, not known (the mirrors' and the imports' way).
+std::atomic<std::uint64_t> g_mw_vertex_known[3] = {}, g_mw_vertex_known_failed[3] = {}, g_mw_vertex_unknown[3] = {};
+inline int mw_lib_index() { return t_mw_lib == mw_native::kScaleform ? 1 : t_mw_lib == mw_native::kWrapper ? 2 : 0; }
+// A draw whose records may name known memory: a middleware draw from GX records, or the wrapper's own (its vertex
+// table's records, BBHOST_WRAPPER_KNOWN).
+inline bool known_copies_draw() { return t_mw_draw || t_mw_lib == mw_native::kWrapper; }
 // BBHOST_VPORT_SCISSOR=0 leaves viewport scissor 0 out of the draw scissor
 // (for frame comparisons); g_vport_narrowed counts draws it narrows.
 const bool g_vport_scissor = [] {
@@ -771,6 +849,7 @@ const int g_vertex_input = [] {
     return e[0] == '1' ? 1 : e[0] == '2' ? 2 : 0;
 }();
 std::atomic<std::uint64_t> g_vertex_input_draws{0}, g_vertex_input_kept{0}, g_vertex_tables_read{0};
+std::atomic<std::uint64_t> g_vertex_version_records{0};  // records a copy version held, bound there (not the mirrors' stale page)
 std::atomic<std::uint64_t> g_vertex_tables_with_input{0};  // vertex-input draws whose vertex shader still reads the table
 std::atomic<std::uint64_t> g_vertex_staged_records{0};  // plan_vertex_input: records copied into device memory for their draw
 // plan_vertex_input: records in host memory whose extent stopped at the end of
@@ -799,14 +878,6 @@ const bool g_skip_tables = [] {
     return !(e && e[0] == '0');
 }();
 std::atomic<std::uint64_t> g_skip_draws{0}, g_tables_skipped{0}, g_skip_rebuilds{0}, g_skip_rebuilds_lean{0};
-// BBHOST_GX_TOKEN_USER_DATA=register (checks, as in gx_trace.cpp): token draws
-// keep the register file's unnamed user data, every pipeline gets a read mask
-// (which roughly doubles pipeline creation time while loading), and the
-// report counts token stages whose drawing variant reads such a slot.
-const bool g_token_user_data_check = [] {
-    const char* e = std::getenv("BBHOST_GX_TOKEN_USER_DATA");
-    return e && std::strcmp(e, "register") == 0;
-}();
 // Draw stages whose prefetch took the pipeline key's binding words, and those
 // that resolved them again (the translation lists other bindings).
 std::atomic<std::uint64_t> g_prefetch_key_words{0}, g_prefetch_resolved{0};
@@ -814,24 +885,9 @@ std::atomic<std::uint64_t> g_prefetch_key_words{0}, g_prefetch_resolved{0};
 // them), in all and for draws from host-draw tokens, the latter by user-data slot.
 std::atomic<std::uint64_t> g_gx_tables_placed{0}, g_token_tables_placed{0};
 std::atomic<std::uint64_t> g_token_tables_by_slot[16] = {};
-// Stages of draws from host-draw tokens where the no-fallback variant reads a
-// user-data slot no descriptor names and the register file's value there is
-// nonzero: a value from another draw that can reach the shader. By slot too.
-std::atomic<std::uint64_t> g_token_stages_checked{0}, g_token_stale_stages{0};
-std::atomic<std::uint64_t> g_token_stale_by_slot[16] = {};
-// Token draw stages with any unnamed user-data slot not 0 in the register
-// file, whatever the variant reads (fallback variants have no read mask).
-std::atomic<std::uint64_t> g_token_unnamed_set_stages{0};
-std::atomic<std::uint64_t> g_token_unnamed_set_by_slot[16] = {};
-// Token draw stages checked against the variant that drew them (read masks for
-// fallback variants too), those reading an unnamed slot not 0, and of those on
-// fallback variants.
-std::atomic<std::uint64_t> g_token_bound_checked{0}, g_token_bound_stale{0}, g_token_bound_stale_fallback{0};
 // HTILE clears a draw from a token ran (to the values captured at the fill),
-// those whose depth or stencil clear value was not 0, and clears by any draw
-// where the captured values differ from the register file's at the draw (a
-// check on the capture: 0 means the fill's values are the draw's).
-std::atomic<std::uint64_t> g_token_htile_clears{0}, g_token_htile_clear_values{0}, g_htile_clear_value_mismatch{0};
+// and those whose depth or stencil clear value was not 0.
+std::atomic<std::uint64_t> g_token_htile_clears{0}, g_token_htile_clear_values{0};
 // BBHOST_VS_DISPATCHER=1 (diagnostics): vertex shaders taking vertex input keep
 // the dispatcher loop they had with the fetch shader inlined, to tell their
 // code shape apart from the vertex fetch when timing.
@@ -882,7 +938,7 @@ const bool g_render_cost_enabled = [] {
 // writes, and images; the descriptor update; the no-fallback variant, table
 // rebuilds and capture; recording: the render pass, the pipeline and set
 // binds, dynamic state, index and vertex buffers, and the draw.
-enum RenderCost { kRenderCostCompare, kRenderCostUserData, kRenderCostVertexTable, kRenderCostRegisters, kRenderCostTargets,
+enum RenderCost { kRenderCostUserData, kRenderCostVertexTable, kRenderCostRegisters, kRenderCostTargets,
                   kRenderCostPrograms, kRenderCostCbCheck, kRenderCostKey, kRenderCostLookup, kRenderCostPrefetch, kRenderCostChecks,
                   kRenderCostSetup, kRenderCostStageUser, kRenderCostBuffers, kRenderCostSets, kRenderCostImages, kRenderCostUpdate,
                   kRenderCostVariant, kRenderCostPass, kRenderCostBindCmds, kRenderCostDynamic, kRenderCostGeometry, kRenderCostRecord,
@@ -1275,11 +1331,12 @@ std::atomic<std::uint64_t> g_tess_native_refusals{0}, g_tess_native_waits{0};
 // VS/PS - one whose GS GX did not carry - by its GS program and ES, which
 // draws nothing (the ES exports no position).
 std::atomic<std::uint64_t> g_gs_drawn{0};
-// Of them, as one vertex stage (the default; not with BBHOST_GX_PARTICLES=gs):
+// Of them, as one vertex stage (host/particle_path.h):
 // the draws, the vertices they ran (their emitters' room, a particle's
 // vertices each) and the most particles one had room for.
 std::atomic<std::uint64_t> g_gs_vs_draws{0}, g_gs_vs_vertices{0};
 std::atomic<std::uint32_t> g_gs_vs_capacity_max{0};
+std::atomic<std::uint64_t> g_unread_buffers{0};  // bindings nothing is reached through (gs_es_unread_ring): the stand-in bound
 // Of them, those of a strip GS with an emit gate (GfxPipeline::gs_gate): with
 // the gate shut (each particle's first gs_gate.vertices drawn), open, or its
 // dword not read (both drawn whole).
@@ -1423,7 +1480,8 @@ std::uint64_t g_vb_hands_changed[32] = {}, g_vb_loading_changed = 0, g_vb_loadin
 // a change may be a rightful reuse the check came too late to tell from a race.
 std::uint64_t g_vb_changed_late = 0;
 const char* const kLocWhyName[kLocWhys] = {"not asked", "a twin", "no mirror", "in place (told)", "across windows", "a mirror",
-                                           "host memory", "no room", "no window", "no import", "a GPU write pending", "no copy"};
+                                           "host memory", "no room", "no window", "no import", "a GPU write pending", "no copy",
+                                           "a middleware's known memory (its copy)"};
 // =2: the mirror pages (64 KiB, by guest address; a range by its first 256) a
 // draw read from a mirror, and those that changed while the draw was queued -
 // what reading them in place, as an integrated GPU reads the meshes, would
@@ -2016,6 +2074,7 @@ void keep_params(const std::string& name, const gcn::StageParams& params, int st
     kv.text += "\n";
 }
 std::atomic<std::uint64_t> g_cb_realigned{0}, g_cb_realigned_bytes{0};
+std::atomic<std::uint64_t> g_uniform_realigned{0};  // a lift's uniform buffer copied onto the uniform-offset step (BBHOST_TOOLING=1)
 std::atomic<std::uint64_t> g_cb_snapshots{0};  // of them, memory the game writes on the CPU (BBHOST_CB_SNAPSHOT)
 bool g_cb_ring_made = false;  // the constant-buffer copies' ring is made (resolve_stage_buffers), under g.mu
 std::atomic<std::uint64_t> g_cb_snapshots_shared{0};  // bindings that took an earlier snapshot of the recording (BBHOST_CB_SNAPSHOT_DEDUPE)
@@ -2225,6 +2284,7 @@ std::uint64_t steady_ms() {
 #endif
 }
 std::uint64_t g_rt_writes = 0;  // under g.mu: RtImage::last_write
+std::uint64_t g_rt_writes_before_draw = 0;  // under g.mu: g_rt_writes as the last in-order draw began its target lookups
 // A draw, a fill or a copy wrote the target (the reuse retire's age and order).
 // The time is read again once a flip and every 64 writes: every target of
 // every draw comes here, and the clock was 2.3% of the command processor in
@@ -2614,6 +2674,7 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
         if (grow || carry) destroy_rt_image(grown_from);
         return nullptr;
     }
+    vk_name_image(r.image, depth ? "depth target" : "target", base, ici);
     // A depth target in layouts of its own (rt_set_layout_locked) on a driver that wants them.
     r.managed_layout = depth && g.depth_layouts;
     r.layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -2970,13 +3031,20 @@ struct CachedProgram {
     std::uint64_t hash = 0;
     int fetch_sgpr = -2;  // -2 unknown, -1 none
     std::uint32_t head[16];
-    // A program a setting patches (host/shader_patch.h) is read again when the
-    // settings change what it should be; -1 for every other program.
-    std::int64_t patch_mask = -1;
     // Its edited shaders (host/shader_overrides.h): their salt as of the
     // overrides' generation `hlsl_gen` - made again on the command processor
     // once the generation moves (program_salt), never by stage 4's readers.
     std::uint64_t hlsl_gen = 0, hlsl_salt = 0;
+    // The same for the draws plugins gave shader variants (GxDrawObjects::variant),
+    // the last eight: a ninth in turn evicts one each draw, and each miss stops
+    // the pool's commit of the draw (drawn in order instead).
+    struct VariantSalt {
+        std::uint32_t variant = 0;
+        std::uint64_t gen = 0, salt = 0;
+    };
+    static constexpr unsigned kVariants = 8;
+    VariantSalt variants[kVariants];
+    unsigned next_variant = 0;
 };
 std::unordered_map<std::uint64_t, CachedProgram> g_programs;
 
@@ -2999,13 +3067,12 @@ CachedProgram* program_at(std::uint64_t va) {
         auto it = g_programs.find(va);
         if (it != g_programs.end()) hit = &it->second;
     }
-    if (hit && std::memcmp(hit->head, p, 64) == 0 && (hit->patch_mask < 0 || hit->patch_mask == shader_patch_mask())) {
+    if (hit && std::memcmp(hit->head, p, 64) == 0) {
         if (!part) m = {va, hit};
         return hit;
     }
     if (run_part_stop(kRunStopProgram)) return nullptr;
     CachedProgram cp;
-    const std::uint32_t mask = shader_patch_mask();
     if (!extract_program(va, cp.words, cp.name)) return nullptr;
     // BBHOST_DUMP_PROGRAM=<name>[,<name>..] or all (a test): those programs' code to build/prog-<name>-<va>.bin.
     if (const char* e = std::getenv("BBHOST_DUMP_PROGRAM"); e && (std::strstr(e, cp.name.c_str()) || std::strcmp(e, "all") == 0)) {
@@ -3017,7 +3084,6 @@ CachedProgram* program_at(std::uint64_t va) {
             std::fclose(f);
         }
     }
-    if (shader_patch_touches(cp.name)) cp.patch_mask = mask;
     cp.hash = fnv1a(cp.words.data(), cp.words.size() * 4);
     std::memcpy(cp.head, p, 64);
     CachedProgram* made = nullptr;
@@ -3038,7 +3104,6 @@ const CachedProgram* program_find(std::uint64_t va) {
     if (it == g_programs.end()) return nullptr;
     const CachedProgram& cp = it->second;
     if (std::memcmp(cp.head, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), 64) != 0) return nullptr;
-    if (cp.patch_mask >= 0 && cp.patch_mask != shader_patch_mask()) return nullptr;
     if (cp.hlsl_gen != override_gen()) return nullptr;  // its edited shaders' salt to make again (program_salt)
     return &cp;
 }
@@ -3053,6 +3118,23 @@ std::uint64_t program_salt(CachedProgram& cp, std::uint64_t gen) {
     cache_rw::Write cw(cache_rw::kPrograms);
     cp.hlsl_salt = salt;
     cp.hlsl_gen = gen;
+    return salt;
+}
+
+// A program's salt for a draw a plugin gave shader variant `variant` (plugin
+// API 31; shader_overrides.h override_variant_salt), kept for the last eight
+// variants: the command processor's, under the programs' write lock. A run
+// part's (the pool's) only finds one - `find` - and stops when it is not there.
+const std::uint64_t* program_variant_find(const CachedProgram& cp, std::uint64_t gen, std::uint32_t variant) {
+    for (const CachedProgram::VariantSalt& v : cp.variants)
+        if (v.variant == variant && v.gen == gen) return &v.salt;
+    return nullptr;
+}
+std::uint64_t program_variant_salt(CachedProgram& cp, std::uint64_t gen, std::uint32_t variant) {
+    if (const std::uint64_t* salt = program_variant_find(cp, gen, variant)) return *salt;
+    const std::uint64_t salt = override_variant_salt(cp.name, variant);
+    cache_rw::Write cw(cache_rw::kPrograms);
+    cp.variants[cp.next_variant++ % CachedProgram::kVariants] = {variant, gen, salt};
     return salt;
 }
 
@@ -3150,7 +3232,6 @@ struct ProgramById {
     std::uint32_t id = 0;
     std::uint64_t va = 0;
     CachedProgram* cp = nullptr;
-    std::int64_t patch_mask = -1;  // the program's, when a setting patches it: a change re-reads it
 };
 struct FetchById {
     std::uint32_t id = 0;
@@ -3180,8 +3261,7 @@ CachedProgram* program_for(std::uint32_t id, std::uint64_t va) {
             static thread_local PoolById by_id[kById];
             const std::uint64_t gen = cache_rw::gen(cache_rw::kPrograms);
             PoolById* const e = id && g_program_ids == 1 ? &by_id[id & (kById - 1)] : nullptr;
-            if (e && e->id == id && e->va == va && e->gen == gen && e->cp &&
-                (e->cp->patch_mask < 0 || e->cp->patch_mask == shader_patch_mask()) && e->cp->hlsl_gen == override_gen())
+            if (e && e->id == id && e->va == va && e->gen == gen && e->cp && e->cp->hlsl_gen == override_gen())
                 return const_cast<CachedProgram*>(e->cp);
             const CachedProgram* const found = program_find(va);
             if (!found) run_part_stop(kRunStopProgram);
@@ -3198,14 +3278,14 @@ CachedProgram* program_for_impl(std::uint32_t id, std::uint64_t va) {
     ProgramById& e = g_program_by_id[id & (kById - 1)];
     CachedProgram* cp = nullptr;
     const bool part = run_part();  // BBHOST_RUN_COMMIT: a run part's draw writes no entry and no count
-    if (e.id == id && e.va == va && (e.patch_mask < 0 || e.patch_mask == shader_patch_mask())) {
+    if (e.id == id && e.va == va) {
         if (!part) ++g_by_id_hits;
         cp = e.cp;
     } else {
         if (part) return program_at(va);
         ++g_by_id_misses;
         cp = program_at(va);
-        if (cp) e = {id, va, cp, cp->patch_mask};
+        if (cp) e = {id, va, cp};
         return cp;
     }
     if (g_program_ids == 2 && program_at(va) != cp) {
@@ -3300,11 +3380,66 @@ void dump_buffers(const std::string& name, const gcn::TranslateResult& meta, std
     }
 }
 
+// BBHOST_HULL_PREBUILD_CHECK=1: each module's SPIR-V by its handle, so the check compares what the driver compiles,
+// not which module object holds it - by its words without the debug instructions (OpSource*, OpName, OpMemberName,
+// OpString, OpLine, OpNoLine, OpModuleProcessed: the engine's names go on a module after the translation cache gives
+// it out), and a DXC module (BBHOST_HLSL) as the lift it was compiled from: the cache gives a stage DXC's module once
+// bb-hlsl has made it, so a pipeline built in order long after the prebuild's - the chalice's water, a place after
+// Moonside Lake's prebuild - differed from it only in which compiler made the same lift's module.
+std::uint64_t spirv_identity(const std::vector<std::uint32_t>& spirv) {
+    const std::size_t n = spirv.size();
+    std::uint64_t h = fnv1a(spirv.data(), (n < 5 ? n : 5) * 4, 0x5b1e7ull);
+    for (std::size_t i = 5; i < n;) {
+        const std::uint32_t len = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (!len || i + len > n) return fnv1a(spirv.data() + i, (n - i) * 4, h);  // malformed: every word counts
+        const bool debug = (op >= 2 && op <= 8) || op == 317 || op == 330;
+        if (!debug) h = fnv1a(spirv.data() + i, len * 4, h);
+        i += len;
+    }
+    return h;
+}
+std::mutex g_module_spirv_mu;
+std::unordered_map<VkShaderModule, std::uint64_t> g_module_spirv;  // under g_module_spirv_mu
+// The page-table walk census (host/walk_census.h, the exit report's "page-table walks in the modules that run"): each
+// module make_module creates, scanned once as it is made - its identity, its stage and whether it can read the page
+// table's address in a function that runs. Nothing is counted per draw: the report takes the modules of the pipelines
+// that drew from the pipelines' own draw counts.
+struct WalkCensusModule {
+    std::uint64_t id = 0;
+    std::uint32_t model = ~0u;
+    bool reaches = false;
+};
+std::mutex g_walk_census_mu;
+std::unordered_map<VkShaderModule, WalkCensusModule> g_walk_census;  // under g_walk_census_mu
+const bool g_module_spirv_on = [] {
+    const char* e = std::getenv("BBHOST_HULL_PREBUILD_CHECK");
+    return e && e[0] == '1';
+}();
+std::uint64_t module_spirv_hash(VkShaderModule m) {
+    std::lock_guard<std::mutex> lk(g_module_spirv_mu);
+    const auto it = g_module_spirv.find(m);
+    return it == g_module_spirv.end() ? 0 : it->second;
+}
 bool make_module(const std::vector<std::uint32_t>& spirv, VkShaderModule& out) {
+    std::vector<std::uint32_t> own;
+    const std::vector<std::uint32_t>& words = driver_words(spirv, own, false);
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    smci.codeSize = spirv.size() * 4;
-    smci.pCode = spirv.data();
-    return vkCreateShaderModule(g.device, &smci, nullptr, &out) == VK_SUCCESS;
+    smci.codeSize = words.size() * 4;
+    smci.pCode = words.data();
+    const bool ok = vkCreateShaderModule(g.device, &smci, nullptr, &out) == VK_SUCCESS;
+    if (ok) {
+        const walk_census::Scan sc = walk_census::scan(spirv.data(), spirv.size());
+        const WalkCensusModule e{spirv_identity(spirv), sc.model, sc.reaches};
+        std::lock_guard<std::mutex> lk(g_walk_census_mu);
+        g_walk_census[out] = e;
+    }
+    if (ok && g_module_spirv_on) {
+        std::vector<std::uint32_t> lift;
+        const std::uint64_t id = spirv_identity(hlsl_lift_of(spirv, lift) ? lift : spirv);
+        std::lock_guard<std::mutex> lk(g_module_spirv_mu);
+        g_module_spirv[out] = id | 1;
+    }
+    return ok;
 }
 
 // BBHOST_DECOMP: which shaders run as typed lifts (gcn/lift.h) in their
@@ -3523,19 +3658,19 @@ std::uint64_t salted_key(std::uint64_t key, std::uint64_t salt) { return salt ? 
 // CLIP_DISABLE, ZCLIP_NEAR_DISABLE and ZCLIP_FAR_DISABLE as depth clamp on the
 // register path and DX_RASTERIZATION_KILL as rasterizer discard on both; 0
 // keeps depth clamp from CLIP_DISABLE alone and rasterizes every draw.
-const bool g_clip_control = [] {
-    const char* e = std::getenv("BBHOST_CLIP_CONTROL");
-    return !(e && e[0] == '0');
-}();
+const bool g_clip_control = clip_control_on();
 // The draws the decode touches, for the exit report. On the register path (no
 // GX rasterizer description): those with CLIP_DISABLE, ZCLIP_NEAR_DISABLE or
 // ZCLIP_FAR_DISABLE, those whose depth clamp the decode changes (a z bit
 // without CLIP_DISABLE), and those with GL's clip space (DX_CLIP_SPACE_DEF
-// clear) or user clip planes (UCP_ENA_0-5), which nothing reads. On both
-// paths: those with DX_RASTERIZATION_KILL. The first pipelines of the changed
-// and the killed ones by name. A draw with none of these bits counts nothing.
+// clear) or user clip planes (UCP_ENA_0-5), which nothing reads. Described:
+// those with depth clip off (depth clamp) and those in GL's clip space. On
+// both paths: those with DX_RASTERIZATION_KILL. The first pipelines of the
+// changed, the killed and the GL ones by name. A draw with none of these
+// counts nothing.
 struct ClipCensus {
     std::atomic<std::uint64_t> clip_disable{0}, near_off{0}, far_off{0}, clamp_changed{0}, gl_space{0}, ucp{0}, kill{0}, gx_kill{0};
+    std::atomic<std::uint64_t> gx_clamp{0}, gx_gl{0};
     std::atomic<bool> names_full{false};
     std::mutex mu;
     std::set<std::string> clamp_names, kill_names, gl_names;  // under mu
@@ -3553,6 +3688,11 @@ void clip_control_census(const DrawState& s, const std::string& name) {
         if (c & kDxRasterizationKill) {
             g_clip_census.gx_kill.fetch_add(1, std::memory_order_relaxed);
             note(g_clip_census.kill_names);
+        }
+        if (!s.gx_raster->depth_clip) g_clip_census.gx_clamp.fetch_add(1, std::memory_order_relaxed);
+        if (s.gx_raster->gl_clip_space) {
+            g_clip_census.gx_gl.fetch_add(1, std::memory_order_relaxed);
+            note(g_clip_census.gl_names);
         }
         return;
     }
@@ -3577,7 +3717,9 @@ void clip_control_census(const DrawState& s, const std::string& name) {
 std::string clip_control_report() {
     const ClipCensus& c = g_clip_census;
     const auto n = [](const std::atomic<std::uint64_t>& v) { return static_cast<unsigned long long>(v.load()); };
-    if (!n(c.clip_disable) && !n(c.near_off) && !n(c.far_off) && !n(c.gl_space) && !n(c.ucp) && !n(c.kill) && !n(c.gx_kill)) return {};
+    if (!n(c.clip_disable) && !n(c.near_off) && !n(c.far_off) && !n(c.gl_space) && !n(c.ucp) && !n(c.kill) && !n(c.gx_kill) &&
+        !n(c.gx_clamp) && !n(c.gx_gl))
+        return {};
     std::string clamp, kill, gl;
     {
         std::lock_guard<std::mutex> lk(g_clip_census.mu);
@@ -3585,14 +3727,16 @@ std::string clip_control_report() {
         for (const std::string& name : g_clip_census.kill_names) kill += " " + name;
         for (const std::string& name : g_clip_census.gl_names) gl += " " + name;
     }
-    char buf[1024];
+    char buf[2048];
     std::snprintf(buf, sizeof(buf),
                   "clip control (PA_CL_CLIP_CNTL; BBHOST_CLIP_CONTROL %s): register-path draws with CLIP_DISABLE %llu, ZCLIP_NEAR_DISABLE %llu, "
                   "ZCLIP_FAR_DISABLE %llu, DX_RASTERIZATION_KILL %llu, GL clip space %llu (%s), user clip planes %llu (not read); depth clamp "
-                  "changed by the z bits %llu; GX-described draws with DX_RASTERIZATION_KILL %llu. Clamp changed for:%s; killed:%s; GL clip space:%s",
+                  "changed by the z bits %llu; described draws with depth clip off %llu, in GL's clip space %llu, with "
+                  "DX_RASTERIZATION_KILL %llu. Clamp changed for:%s; killed:%s; GL clip space:%s",
                   g_clip_control ? "on" : "off", n(c.clip_disable), n(c.near_off), n(c.far_off), n(c.kill), n(c.gl_space),
-                  g.has_depth_clip_control ? "clipped at -w" : "clipped at 0, as D3D's", n(c.ucp), n(c.clamp_changed), n(c.gx_kill),
-                  clamp.empty() ? " none" : clamp.c_str(), kill.empty() ? " none" : kill.c_str(), gl.empty() ? " none" : gl.c_str());
+                  g.has_depth_clip_control ? "clipped at -w" : "clipped at 0, as D3D's", n(c.ucp), n(c.clamp_changed), n(c.gx_clamp),
+                  n(c.gx_gl), n(c.gx_kill), clamp.empty() ? " none" : clamp.c_str(), kill.empty() ? " none" : kill.c_str(),
+                  gl.empty() ? " none" : gl.c_str());
     return buf;
 }
 
@@ -3686,12 +3830,15 @@ std::uint64_t pipeline_key(const DrawState& s, std::uint64_t vs_hash, std::uint6
     return fnv1a(&k, bytes);
 }
 
+
 // Path-only translation cache: the resource paths of a program do not depend
 // on the draw state, so one default translation per code hash tells us which
 // T#s to resolve before the real (dimension-aware) translation.
 std::unordered_map<std::uint64_t, gcn::TranslateResult> g_paths_cache;  // never erased: references stay valid
 
 }  // namespace
+
+std::uint64_t render_writes_before_draw_locked() { return g_rt_writes_before_draw; }
 
 // ---- Depth layouts (Gpu::depth_layouts, BBHOST_DEPTH_LAYOUTS) --------------------------------
 // Every image lives in VK_IMAGE_LAYOUT_GENERAL, which a driver with
@@ -3884,35 +4031,13 @@ const gcn::TranslateResult& paths_for_impl(std::uint64_t hash, const std::vector
 
 namespace {
 
-// Fixed-function pipeline state from the draw's registers. Pipelines are
-// created from it and a draw capture records it, so both see the same state.
-// Rasterizer, depth and stencil state (part of fixed_state). Pipelines linked
-// from libraries set these per draw, so a draw computes them without the
-// vectors fixed_state fills.
-// State from the descriptions the game gave GX (engine/gx_state.h)
-// instead of the registers GX encoded from them, when the draw carries them.
-// GX's blend ops, stencil ops and compare functions are Vulkan's in order;
-// its blend factors are D3D11's, 0-based.
-VkBlendFactor gx_blend_factor(std::uint8_t f) {
-    static constexpr VkBlendFactor k[17] = {
-        VK_BLEND_FACTOR_ZERO,           VK_BLEND_FACTOR_ONE,           VK_BLEND_FACTOR_SRC_COLOR,
-        VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-        VK_BLEND_FACTOR_DST_ALPHA,      VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA, VK_BLEND_FACTOR_DST_COLOR,
-        VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_SRC_ALPHA_SATURATE, VK_BLEND_FACTOR_CONSTANT_COLOR,
-        VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, VK_BLEND_FACTOR_SRC1_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR,
-        VK_BLEND_FACTOR_SRC1_ALPHA,     VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA};
-    return f < 17 ? k[f] : VK_BLEND_FACTOR_ZERO;
-}
-
-VkStencilOpState gx_stencil_face(const GxStencilFace& face) {
-    VkStencilOpState o{};
-    o.failOp = static_cast<VkStencilOp>(face.fail);
-    o.passOp = static_cast<VkStencilOp>(face.pass);
-    o.depthFailOp = static_cast<VkStencilOp>(face.depth_fail);
-    o.compareOp = static_cast<VkCompareOp>(face.func);
-    return o;
-}
-
+// Fixed-function pipeline state: from the draw's state descriptions
+// (engine/gx_state.h - GX's own, or made from the draw's register words) or,
+// for a draw without them, from its registers (both forms' enums:
+// host/state_vk.h). Pipelines are created from it and a draw capture records
+// it, so both see the same state. Rasterizer, depth and stencil state (part of
+// fixed_state): pipelines linked from libraries set these per draw, so a draw
+// computes them without the vectors fixed_state fills.
 // Whether a colour format can blend at all. The registers carry the answer as
 // CB_COLOR_INFO.BLEND_BYPASS; a description leaves it to the format, as D3D11
 // does. Pipelines are also built on worker threads, hence the atomics.
@@ -3929,17 +4054,17 @@ bool format_blends(VkFormat format) {
     return blends;
 }
 
-// A register-path draw in GL's clip space (PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF
-// clear): the hardware clips z at -w, the near end of a projection made for
-// [-1, 1]. Clipped at 0 as D3D's clip space is - Vulkan's - the near part of
-// the depth range was lost: the point lights' cube shadows (their casters
-// draw in GL's clip space) had nothing nearer the light than about a quarter
-// of its range, and a hunter beside a lamp cast his legs' shadows and not his
-// body's (Kyo: "look how skinny those legs are"). With
-// VK_EXT_depth_clip_control the pipeline takes [-1, 1] (gl_clip_space) and
-// the draw its viewport's depth range from both ends (draw_impl).
+// A draw in GL's clip space (PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF clear:
+// Scaleform's and the wrapper's own draws, their rasterizer description's
+// gl_clip_space): the hardware clips z at -w, the near end of a projection
+// made for [-1, 1]. Clipped at 0 as D3D's clip space is - Vulkan's - the near
+// part of the depth range is lost. With VK_EXT_depth_clip_control the pipeline
+// takes [-1, 1] (gl_clip_space) and the draw its viewport's depth range from
+// both ends (draw_impl).
 bool gl_clip_space_draw(const DrawState& s) {
-    return g.has_depth_clip_control && !(s.gx_raster && s.gx_depth) && !(s.clip_cntl & kDxClipSpaceDef);
+    if (!g.has_depth_clip_control) return false;
+    if (s.gx_raster && s.gx_depth) return s.gx_raster->gl_clip_space != 0;
+    return !(s.clip_cntl & kDxClipSpaceDef);
 }
 
 // What a pipeline's pixel shader uses that a coarse shading rate needs the
@@ -3980,7 +4105,7 @@ void fixed_raster_depth(const DrawState& s, GfxFixedState& f) {
     if (s.gx_raster && s.gx_depth) {
         const GxRasterDesc& r = *s.gx_raster;
         const GxDepthStencilDesc& ds = *s.gx_depth;
-        f.cull_mode = no_cull ? 0u : r.cull == 1 ? VK_CULL_MODE_FRONT_BIT : r.cull == 2 ? VK_CULL_MODE_BACK_BIT : 0u;
+        f.cull_mode = no_cull ? 0u : gx_cull_mode(r.cull);
         f.front_face = r.front_ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
         // A OnePass cube shadow's triangle GS (onepass_faces): drawn with no
         // culling. With the game's culling its faces came out empty, the
@@ -3997,6 +4122,7 @@ void fixed_raster_depth(const DrawState& s, GfxFixedState& f) {
         }
         f.polygon_mode = r.fill ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
         f.depth_clamp = !r.depth_clip;
+        f.gl_clip_space = gl_clip_space_draw(s);
         f.depth_test = ds.depth_enable && s.depth && !no_depth;
         f.depth_write = ds.depth_write && s.depth;
         f.depth_compare = static_cast<VkCompareOp>(ds.depth_func);
@@ -4185,14 +4311,23 @@ GfxFixedState fixed_state(const DrawState& s) {
 // descriptions give against the register path's, field by field (the report
 // at exit). BLEND_BYPASS (a target format that cannot blend) turns blending
 // off on the register path only, so it is counted apart.
-enum GxStateField { kGsCull, kGsFront, kGsFill, kGsClamp, kGsDepthTest, kGsDepthWrite, kGsDepthFunc, kGsBounds, kGsStencilTest,
-                    kGsStencilOps, kGsStencilMasks, kGsBlendEnable, kGsBlendFactors, kGsWriteMask, kGsFields };
-const char* const kGsFieldNames[kGsFields] = {"cull", "front face", "fill", "depth clamp", "depth test", "depth write", "depth func",
-                                              "depth bounds", "stencil test", "stencil ops", "stencil masks", "blend enable",
-                                              "blend factors", "write mask"};
+enum GxStateField { kGsCull, kGsFront, kGsFill, kGsClamp, kGsClipSpace, kGsDepthTest, kGsDepthWrite, kGsDepthFunc, kGsBounds,
+                    kGsStencilTest, kGsStencilOps, kGsStencilMasks, kGsBlendEnable, kGsBlendFactors, kGsWriteMask, kGsFields };
+const char* const kGsFieldNames[kGsFields] = {"cull", "front face", "fill", "depth clamp", "clip space", "depth test", "depth write",
+                                              "depth func", "depth bounds", "stencil test", "stencil ops", "stencil masks",
+                                              "blend enable", "blend factors", "write mask"};
 std::uint64_t g_gs_draws = 0, g_gs_unknown[3] = {}, g_gs_diff[kGsFields] = {}, g_gs_bypass = 0, g_gs_biased = 0;
+std::uint64_t g_gs_compared_from[kGxFromKinds] = {};  // mode 2: the draws compared, by where their descriptions came from
 std::uint64_t g_gs_from_objects = 0, g_gs_from_registers = 0;  // mode 1: GX draws by where their state came from
+std::uint64_t g_gs_from_kind[kGxFromKinds] = {};                // mode 1: the described ones by the descriptions' source
+std::uint64_t g_gs_depth_only = 0, g_gs_depth_only_colour = 0;  // mode 1: a plugin's draws restyled depth-only, and those writing colour
 std::uint64_t g_gs_raster_draws[64] = {}, g_gs_raster_depth_only[64] = {};  // mode 1: draws by rasterizer description
+
+const char* gx_state_from_name(std::uint8_t from) {
+    static const char* const k[kGxFromKinds] = {"GX's objects", "YEBIS's words", "Scaleform's words", "the wrapper's words",
+                                                "a GX object's words"};
+    return from < kGxFromKinds ? k[from] : "?";
+}
 
 void compare_gx_state(const DrawState& s, const GpuDrawInputs& in, const GxDrawObjects& o) {
     const GxBlendDesc* b = gx_blend_desc(o.blend_id);
@@ -4205,6 +4340,7 @@ void compare_gx_state(const DrawState& s, const GpuDrawInputs& in, const GxDrawO
         return;
     }
     ++g_gs_draws;
+    if (o.state_from < kGxFromKinds) ++g_gs_compared_from[o.state_from];
     if (r->depth_bias || r->slope_bias != 0.0f) ++g_gs_biased;
     // The register side as drawn (compare mode keeps the descriptions off the
     // draw), and the object side exactly as mode 1 would build it.
@@ -4219,6 +4355,7 @@ void compare_gx_state(const DrawState& s, const GpuDrawInputs& in, const GxDrawO
     diff[kGsFront] = reg.front_face != obj.front_face;
     diff[kGsFill] = reg.polygon_mode != obj.polygon_mode;
     diff[kGsClamp] = reg.depth_clamp != obj.depth_clamp;
+    diff[kGsClipSpace] = reg.gl_clip_space != obj.gl_clip_space;
     diff[kGsDepthTest] = reg.depth_test != obj.depth_test;
     diff[kGsDepthWrite] = reg.depth_write != obj.depth_write;
     diff[kGsDepthFunc] = reg.depth_test && reg.depth_compare != obj.depth_compare;
@@ -4245,29 +4382,47 @@ void compare_gx_state(const DrawState& s, const GpuDrawInputs& in, const GxDrawO
                     a.dstAlphaBlendFactor != c.dstAlphaBlendFactor || a.alphaBlendOp != c.alphaBlendOp)) {
             diff[kGsBlendFactors] = true;
         }
-        if (a.colorWriteMask != c.colorWriteMask) diff[kGsWriteMask] = true;
+    }
+    // The write masks: the registers' (CB_TARGET_MASK cut to CB_SHADER_MASK) against the description's.
+    int mask_at = -1;
+    for (int t = 0; t < 8; ++t) {
+        if (!s.color[t] || s.host_gbuffer) continue;
+        if ((s.color_mask[t] & 0xf) != (b->rt[t].mask & ((s.cb_shader_mask >> (4 * t)) & 0xf))) {
+            diff[kGsWriteMask] = true;
+            if (mask_at < 0) mask_at = t;
+        }
+    }
+    if (mask_at >= 0 && g_gs_diff[kGsWriteMask] < 4) {
+        host_log("render:   the write masks of target %d: the registers' %x (CB_TARGET_MASK %08x, CB_SHADER_MASK %08x), the description's "
+                 "%x (independent %u)",
+                 mask_at, s.color_mask[mask_at], in.target_mask, s.cb_shader_mask, b->rt[mask_at].mask, b->independent);
     }
     for (int k = 0; k < kGsFields; ++k) {
         if (!diff[k]) continue;
         if (g_gs_diff[k]++ < 4) {
-            host_log("render: GX state differs from the registers in %s (ids %08x %08x %08x): DB_DEPTH_CONTROL %08x "
+            host_log("render: GX state differs from the registers in %s (ids %08x %08x %08x from %s, caller 0x%llx): DB_DEPTH_CONTROL %08x "
                      "DB_STENCIL_CONTROL %08x STENCILREFMASK %08x PA_SU_SC_MODE_CNTL %08x PA_CL_CLIP_CNTL %08x CB_BLEND0 %08x "
                      "mask %x; description: depth %u write %u func %u bounds %u stencil %u masks %02x/%02x, cull %u front-ccw %u "
-                     "fill %u clip %u, target 0 blend %u %u/%u/%u %u/%u/%u mask %x (independent %u)",
-                     kGsFieldNames[k], o.blend_id, o.depth_stencil_id, o.raster_id, s.depth_control, s.stencil_control, s.stencil_ref,
-                     s.su_sc_mode, s.clip_cntl, s.blend[0], s.color_mask[0], ds->depth_enable, ds->depth_write, ds->depth_func,
-                     ds->bounds, ds->stencil_enable, ds->read_mask, ds->write_mask, r->cull, r->front_ccw, r->fill, r->depth_clip,
-                     b->rt[0].enable, b->rt[0].src, b->rt[0].op, b->rt[0].dst, b->rt[0].src_alpha, b->rt[0].op_alpha,
-                     b->rt[0].dst_alpha, b->rt[0].mask, b->independent);
+                     "fill %u clip %u gl %u, target 0 blend %u %u/%u/%u %u/%u/%u mask %x (independent %u)",
+                     kGsFieldNames[k], o.blend_id, o.depth_stencil_id, o.raster_id, gx_state_from_name(o.state_from),
+                     static_cast<unsigned long long>(o.caller), s.depth_control, s.stencil_control, s.stencil_ref, s.su_sc_mode,
+                     s.clip_cntl, s.blend[0], s.color_mask[0], ds->depth_enable, ds->depth_write, ds->depth_func, ds->bounds,
+                     ds->stencil_enable, ds->read_mask, ds->write_mask, r->cull, r->front_ccw, r->fill, r->depth_clip,
+                     r->gl_clip_space, b->rt[0].enable, b->rt[0].src, b->rt[0].op, b->rt[0].dst, b->rt[0].src_alpha,
+                     b->rt[0].op_alpha, b->rt[0].dst_alpha, b->rt[0].mask, b->independent);
         }
     }
 }
 
 void report_gx_state_compare() {
+    const auto ull = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
     if (gx_state_mode() == 1) {
-        host_log("render: GX draws with their blend, depth-stencil and rasterizer state from the game's descriptions %llu, from the "
+        host_log("render: GX draws with their blend, depth-stencil and rasterizer state from the game's descriptions %llu (GX's objects "
+                 "%llu; made from register words: YEBIS's %llu, Scaleform's %llu, the wrapper's own %llu, GX objects' %llu), from the "
                  "registers %llu (objects without ids)",
-                 static_cast<unsigned long long>(g_gs_from_objects), static_cast<unsigned long long>(g_gs_from_registers));
+                 ull(g_gs_from_objects), ull(g_gs_from_kind[kGxFromObjects]), ull(g_gs_from_kind[kGxFromYebis]),
+                 ull(g_gs_from_kind[kGxFromScaleform]), ull(g_gs_from_kind[kGxFromWrapper]), ull(g_gs_from_kind[kGxFromGxWords]),
+                 ull(g_gs_from_registers));
         std::string per;
         for (int i = 1; i < 64; ++i) {
             if (!g_gs_raster_draws[i]) continue;
@@ -4277,6 +4432,10 @@ void report_gx_state_compare() {
             per += one;
         }
         host_log("render: GX draws by rasterizer description:%s", per.c_str());
+        if (g_gs_depth_only) {
+            host_log("render: a plugin's draws restyled depth-only %llu, with a colour channel written %llu", ull(g_gs_depth_only),
+                     ull(g_gs_depth_only_colour));
+        }
     }
     if (gx_state_mode() != 2) return;
     std::string diffs;
@@ -4285,12 +4444,13 @@ void report_gx_state_compare() {
         std::snprintf(one, sizeof(one), " %s %llu;", kGsFieldNames[k], static_cast<unsigned long long>(g_gs_diff[k]));
         diffs += one;
     }
-    host_log("render: GX state against the registers: %llu draws compared (ids unknown: blend %llu, depth-stencil %llu, "
+    host_log("render: GX state against the registers: %llu draws compared (GX's objects %llu; made from register words: YEBIS's "
+             "%llu, Scaleform's %llu, the wrapper's own %llu, GX objects' %llu; ids unknown: blend %llu, depth-stencil %llu, "
              "rasterizer %llu); differing:%s blending off for BLEND_BYPASS %llu; draws with a depth bias the register path "
              "ignores %llu",
-             static_cast<unsigned long long>(g_gs_draws), static_cast<unsigned long long>(g_gs_unknown[0]),
-             static_cast<unsigned long long>(g_gs_unknown[1]), static_cast<unsigned long long>(g_gs_unknown[2]), diffs.c_str(),
-             static_cast<unsigned long long>(g_gs_bypass), static_cast<unsigned long long>(g_gs_biased));
+             ull(g_gs_draws), ull(g_gs_compared_from[kGxFromObjects]), ull(g_gs_compared_from[kGxFromYebis]),
+             ull(g_gs_compared_from[kGxFromScaleform]), ull(g_gs_compared_from[kGxFromWrapper]), ull(g_gs_compared_from[kGxFromGxWords]),
+             ull(g_gs_unknown[0]), ull(g_gs_unknown[1]), ull(g_gs_unknown[2]), diffs.c_str(), ull(g_gs_bypass), ull(g_gs_biased));
 }
 
 // vertex_format and vertex_format_bytes: host/vertex_plan.h.
@@ -4309,24 +4469,8 @@ std::uint32_t vertex_packing_of(std::uint32_t w3, VkFormat format) {
 // Vulkan vertex input for one GX draw: the translator's elements,
 // the pipeline's bindings and attributes (attribute n is element n, at
 // location n), and each binding's buffer and offset.
-// How a vertex element's bytes reach the GPU (plan_vertex_input): copy elision's phase 2 reads a quad's positions only
-// where they are the bytes the GPU reads.
-enum VertexServed : std::uint8_t {
-    kServedUnknown,
-    kServedHandle,    // a GX buffer's device-local copy, by handle (GX on Vulkan)
-    kServedHeap,      // GX's upload heap, in place (stage 1c: the copy holds the bytes until the GPU is done)
-    kServedVersion,   // a copy version (a renamed buffer's copy)
-    kServedWindow,    // the draw's CPU-written window, copied as the draw records
-    kServedMirror,    // the buffer shadow's device-local mirror
-    kServedSnapshot,  // a snapshot of a ring the game rewrites, copied as the draw records
-    kServedStaged,    // copied into device memory for this draw
-    kServedInPlace,   // read in place from guest memory
-    kServedKinds
-};
-inline const char* vertex_served_name(int k) {
-    static const char* const names[kServedKinds] = {"unknown", "handle", "heap", "copy version", "window", "mirror", "snapshot", "staged", "in place"};
-    return k >= 0 && k < kServedKinds ? names[k] : "?";
-}
+// How a vertex element's bytes reach the GPU (plan_vertex_input; host/vertex_plan.h's VertexServed): copy elision's
+// phase 2 reads a quad's positions only where they are the bytes the GPU reads.
 struct VertexInputPlan {
     std::vector<gcn::VertexElement> elements;
     std::vector<VkVertexInputBindingDescription> bindings;
@@ -4354,7 +4498,9 @@ const char* const kIdxName[kIdxKinds] = {"none", "handle", "mirror", "copy versi
 // Served kinds whose bytes the GPU reads from host memory: an import in
 // place, GX's upload heap in place, a copy version in upload staging, a
 // snapshot in its host ring.
-inline bool served_host(int k) { return k == kServedInPlace || k == kServedHeap || k == kServedVersion || k == kServedSnapshot; }
+inline bool served_host(int k) {
+    return k == kServedInPlace || k == kServedHeap || k == kServedVersion || k == kServedSnapshot || (k == kServedRecorded && shadow_snap_in_host_memory());
+}
 struct PipeCounts {
     std::string name;
     std::uint64_t draws = 0, vtx_host_draws = 0, idx_host_draws = 0, host_bytes = 0;
@@ -4454,6 +4600,27 @@ std::uint64_t vertex_plan_hash(const VertexInputPlan& p) {
     h = fnv1a(p.bindings.data(), p.bindings.size() * sizeof(VkVertexInputBindingDescription), h);
     return fnv1a(p.attributes.data(), p.attributes.size() * sizeof(VkVertexInputAttributeDescription), h);
 }
+// The same without the bindings' strides: what a pipeline whose strides are dynamic is made from (GfxPipeline::dynamic_stride).
+std::uint64_t vertex_plan_hash_strideless(const VertexInputPlan& p) {
+    std::uint64_t h = fnv1a("vertex input, dynamic strides", 29);
+    h = fnv1a(p.elements.data(), p.elements.size() * sizeof(gcn::VertexElement), h);
+    for (const VkVertexInputBindingDescription& b : p.bindings) {
+        const std::uint32_t v[2] = {b.binding, static_cast<std::uint32_t>(b.inputRate)};
+        h = fnv1a(v, sizeof(v), h);
+    }
+    return fnv1a(p.attributes.data(), p.attributes.size() * sizeof(VkVertexInputAttributeDescription), h);
+}
+// BBHOST_TESS_DYNAMIC_STRIDE (on unless 0; native hull pipelines only): native hull pipelines made whole take their
+// vertex bindings' strides from the draw (VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE, core in Vulkan 1.3, which the
+// device needs anyway), so a pipeline built ahead of its draw - the hull prebuild - need not know the mesh's stride,
+// which no GX object holds before the draw binds its vertex buffers. On by default since the output compare and the
+// devices' records: the woods' captured draws replayed the same with static and dynamic strides (27 of 27), and the
+// prebuild's create infos were the same in every part as the in-order builds' on an RTX 4070, an RTX 3070 Ti Laptop
+// (Windows) and a Steam Deck; lavapipe builds them.
+const bool g_tess_dynamic_stride = [] {
+    const char* e = std::getenv("BBHOST_TESS_DYNAMIC_STRIDE");
+    return !(e && e[0] == '0');
+}();
 // The same plan as its elements, unpacked, and each attribute's location and the stride it reads with: what a
 // pipeline takes from it but which attributes share a binding at which offset and which elements arrive packed - both
 // decided by where the elements' bytes lie (RunDigest::pipeline_unplaced).
@@ -4516,7 +4683,7 @@ TableMaskWorkers& table_mask_workers() {
                         w->jobs.pop_front();
                     }
                     std::uint32_t mask = ~0u, any = ~0u;
-                    table_slots_read(*job.meta, mask, &any);
+                    table_slots_read(*job.meta, mask, &any, job.stage);
                     // BBHOST_TABLE_MASK_LOG=1: each answer by its module's hash, for comparing builds and platforms.
                     static const bool mask_log = [] {
                         const char* e = std::getenv("BBHOST_TABLE_MASK_LOG");
@@ -4744,10 +4911,13 @@ VkDescriptorSetLayout stage_set_layout(const gcn::TranslateResult& meta) {
     return layout;
 }
 
-VkPipelineLayout stage_pipeline_layout(VkDescriptorSetLayout vs, VkDescriptorSetLayout ps) {
+// `uniform`: the uniform layout's pushed set (a pipeline whose stages are lifts that read uniform buffers; gpu.cpp),
+// else the storage layout's.
+VkPipelineLayout stage_pipeline_layout(VkDescriptorSetLayout vs, VkDescriptorSetLayout ps, bool uniform = false) {
     std::lock_guard<std::mutex> lk(g_stage_layout_mu);
-    const VkDescriptorSetLayout sets[4] = {vs, ps, g.cb_push_layout, g.bindless_layout};
-    const std::uint64_t key = fnv1a(sets, 2 * sizeof(VkDescriptorSetLayout));
+    const VkDescriptorSetLayout sets[4] = {vs, ps, uniform && g.cb_push_uniform_layout ? g.cb_push_uniform_layout : g.cb_push_layout,
+                                           g.bindless_layout};
+    const std::uint64_t key = fnv1a(sets, 3 * sizeof(VkDescriptorSetLayout));
     auto it = g_stage_pipe_layouts.find(key);
     if (it != g_stage_pipe_layouts.end()) return it->second;
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -4875,7 +5045,7 @@ struct ShaderCreations {
     std::uint64_t calls[2] = {}, unnamed[2] = {};
     std::uint64_t first_translations[2] = {}, created_before[2] = {};
     std::vector<std::uint64_t> flips_ahead[2];
-    std::uint64_t types[4][16] = {};      // per creator (0x2566d00, 0x2566f20, 0x25672d0, 0x25673e0): containers by Shdr type byte
+    std::uint64_t types[5][16] = {};      // per creator (0x2566d00, 0x2566f20, 0x25672d0, 0x25673e0, 0x2566e10): containers by Shdr type byte
     std::uint64_t other_stage_hits[2] = {};  // first translations found only in the other hook's names
     std::vector<std::string> misses[2];      // first translations never seen created (the first few)
 };
@@ -4936,8 +5106,109 @@ void name_stage(gcn::LiftResult& lifted, const gcn::TranslateResult& reference, 
     g_named_bindings.fetch_add(lifted.names.named, std::memory_order_relaxed);
     g_all_bindings.fetch_add(lifted.names.bindings, std::memory_order_relaxed);
 }
+// Input layouts as GX made them, for building a hull draw's LS ahead of the
+// draw: the 0x58-byte layout object holds its fetch shader's address at +0x10
+// (Gnmx's generator wrote it, sub_256c5d0) and its vertex records' templates
+// at +0x20, 16 bytes a table slot, whose word 3 is the format a draw's record
+// carries (the commit, 0x2acfcf0, fills in the address and stride). Copied at
+// the creator's return, by the vertex shader's program name - GX frees and
+// reuses that memory at once - one copy per distinct fetch shader and formats.
+struct LayoutCopy {
+    std::vector<std::uint32_t> fetch;
+    std::uint64_t fetch_hash = 0;
+    std::uint32_t w3[16] = {};
+    std::uint32_t w1[16] = {};  // word 1 (its stride in bits 16-29, if the template carries one)
+    std::uint32_t modifier = 0;  // +0x40: the fetch shader's rsrc1 bits, ORed into its LS's (build_inputs)
+    std::uint32_t w0[16] = {};   // word 0: the element's offset in its stream (Gnmx's generator puts it there)
+    // The creator's element descriptions, 7 dwords each (dword 3 the stream, 4 the offset, 5 the format): which
+    // records share a stream, so a binding.
+    std::vector<std::array<std::uint32_t, 7>> elements;
+    std::uint64_t flip = 0;
+};
+std::mutex g_layout_copies_mu;
+std::unordered_map<std::string, std::vector<LayoutCopy>> g_layout_copies;  // under g_layout_copies_mu
+std::atomic<std::uint64_t> g_layout_copies_made{0}, g_layout_copies_failed{0};
+void queue_hull_prebuild(const std::string& ls);  // the hull prebuild (BBHOST_HULL_PREBUILD, on unless 0), defined with the recipe shadow
+void copy_input_layout(std::uint64_t layout, std::uint64_t vs_object, std::uint64_t elements, std::uint64_t count) {
+    const auto rd64 = [](std::uint64_t va, std::uint64_t& v) {
+        if (!va || !hle_kernel_va_mapped(va, 8)) return false;
+        std::memcpy(&v, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), 8);
+        return true;
+    };
+    std::uint64_t gnm = 0, fetch_va = 0, records = 0;
+    std::uint32_t pgm[2] = {};
+    if (!rd64(vs_object + 0x100, gnm) || !gnm || !hle_kernel_va_mapped(gnm + 8, 8) || !rd64(layout + 0x10, fetch_va) || !rd64(layout + 0x20, records)) {
+        g_layout_copies_failed.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    std::memcpy(pgm, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(gnm + 8)), 8);
+    const std::uint64_t code = (static_cast<std::uint64_t>(pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(pgm[0]) << 8);
+    std::vector<std::uint32_t> words;
+    std::string name;
+    if (!code || !extract_program(code, words, name) || name.empty() || !fetch_va || !hle_kernel_va_mapped(fetch_va, 4)) {
+        g_layout_copies_failed.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    LayoutCopy c;
+    // The fetch shader up to its return, as fetch_program_at reads one.
+    const auto* fp = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(fetch_va));
+    std::size_t limit = 0;
+    while (limit < 1024 && hle_kernel_va_mapped(fetch_va + limit * 4, 4)) limit += 256;
+    gcn::Inst in;
+    for (std::size_t i = 0; i < limit && gcn::decode_one(fp, limit, i, in); i += in.size) {
+        if (in.enc == gcn::Enc::SOP1 && in.op == 32) {  // s_setpc_b64
+            c.fetch.assign(fp, fp + i + in.size);
+            break;
+        }
+        if (in.enc == gcn::Enc::SOPP && in.op == 1) break;
+    }
+    if (c.fetch.empty()) {
+        g_layout_copies_failed.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    c.fetch_hash = fnv1a(c.fetch.data(), c.fetch.size() * 4);
+    for (std::uint32_t k = 0; k < 16 && records && hle_kernel_va_mapped(records + 16 * k, 16); ++k) {
+        std::memcpy(&c.w0[k], reinterpret_cast<const void*>(static_cast<std::uintptr_t>(records + 16 * k)), 4);
+        std::memcpy(&c.w1[k], reinterpret_cast<const void*>(static_cast<std::uintptr_t>(records + 16 * k + 4)), 4);
+        std::memcpy(&c.w3[k], reinterpret_cast<const void*>(static_cast<std::uintptr_t>(records + 16 * k + 12)), 4);
+    }
+    if (hle_kernel_va_mapped(layout + 0x40, 4)) std::memcpy(&c.modifier, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(layout + 0x40)), 4);
+    if (elements && count && count <= 32 && hle_kernel_va_mapped(elements, count * 28)) {
+        c.elements.resize(count);
+        std::memcpy(c.elements.data(), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(elements)), count * 28);
+    }
+    c.flip = hle_video_flip_count();
+    {
+        std::lock_guard<std::mutex> lk(g_layout_copies_mu);
+        std::vector<LayoutCopy>& v = g_layout_copies[name];
+        for (const LayoutCopy& o : v) {
+            if (o.fetch_hash == c.fetch_hash && std::memcmp(o.w3, c.w3, sizeof(c.w3)) == 0 && std::memcmp(o.w1, c.w1, sizeof(c.w1)) == 0 &&
+                std::memcmp(o.w0, c.w0, sizeof(c.w0)) == 0 && o.modifier == c.modifier && o.elements == c.elements)
+                return;
+        }
+        v.push_back(std::move(c));
+        g_layout_copies_made.fetch_add(1, std::memory_order_relaxed);
+    }
+    queue_hull_prebuild(name);  // the LS's hull sets, now that its layout is here (the last of each set to arrive)
+}
+// The hull draws' checks of those copies (check_layout_copy): matched, no copy,
+// copies of another fetch shader, formats or shape differ.
+std::atomic<std::uint64_t> g_layout_check_n[4] = {};
+// The hull prebuild's recipe shadow (shadow_recipe): content keys the same, keys differ, not synthesized.
+std::atomic<std::uint64_t> g_recipe_shadow_n[3] = {};
+// The hull prebuild's report line (set where the prebuild is defined).
+void (*g_prebuild_report)() = nullptr;
+
+// BBHOST_LOG_TESS_CREATIONS=1 (checks): each tessellation stage GX creates -
+// its hull shaders (creator 4, 0x2566e10), LS (type 6) and domain shaders -
+// with the flip and its bundle entry, for when a place's hull draws can be
+// known ahead of them.
+const bool g_log_tess_creations = [] {
+    const char* e = std::getenv("BBHOST_LOG_TESS_CREATIONS");
+    return e && e[0] == '1';
+}();
 void record_shader_created(int creator, const std::uint8_t* container, std::size_t size, std::uint64_t flip) {
-    if (creator < 0 || creator > 3) return;
+    if (creator < 0 || creator > 4) return;
     std::string name;
     for (std::size_t i = size >= 20 ? size - 20 : 0;; --i) {  // the 28-byte footer sits at the end
         if (i + 20 <= size && std::memcmp(container + i, "OrbShdr", 7) == 0) {
@@ -4950,6 +5221,8 @@ void record_shader_created(int creator, const std::uint8_t* container, std::size
         }
         if (i == 0) break;
     }
+    // The bundle entry's name, read before the lock (the first call reads the bundles).
+    const std::string tess_file = g_log_tess_creations && !name.empty() && (creator == 4 || creator <= 1) ? shader_bundle_file_name(name) : std::string();
     std::lock_guard<std::mutex> lk(g_creations.mu);
     // The container's stage from its Shdr type byte (1 vertex, 2 pixel; the
     // creators also build types 5 and 6), counted per creator.
@@ -4963,6 +5236,11 @@ void record_shader_created(int creator, const std::uint8_t* container, std::size
         }
     }
     if (type >= 0) g_creations.types[creator][type] += 1;
+    if (g_log_tess_creations && (creator == 4 || creator == 1 || (creator == 0 && type == 6))) {
+        host_log("render: GX created %s %s at flip %llu (%s)", creator == 4 ? "hull shader" : creator == 1 ? "domain shader" : "LS",
+                 name.empty() ? "?" : name.c_str(), static_cast<unsigned long long>(flip), tess_file.c_str());
+    }
+    if (creator == 4) return;  // known now; the prebuild (to come) reads it
     if (type == 4) {  // compute shaders: compiled when created (gpu.cpp), unless BBHOST_PRECOMPILE=0
         if (!name.empty() && compute_precompile_enabled() && note_compute_created(name, flip)) {
             queue_compute_precompile(name, std::vector<std::uint8_t>(container, container + size), flip);
@@ -5025,7 +5303,33 @@ void record_shader_created(int creator, const std::uint8_t* container, std::size
 
 // A program's first translation at a draw: was GX's creation of it seen, and
 // how many flips earlier?
+// What the builds a loading screen's wait left were worth (host_gpu_load_hold_report):
+// at the release - or at a loading screen's end that did not wait - the names
+// still queued; the draws' first translations of them in the minute after it,
+// and whether their jobs were still queued then.
+struct HoldLeftovers {
+    std::mutex mu;
+    std::unordered_set<std::string> names;  // under mu
+    const char* at = "wait's end";          // under mu
+    bool active = false;
+    std::chrono::steady_clock::time_point since{};
+    std::size_t total = 0, used = 0, used_queued = 0;
+};
+HoldLeftovers g_hold_left;
+// The start's backlog over ten minutes (what it is worth beyond the next
+// loading screen): at the first in-game frame the names still queued, and
+// the draws' own translations of them, reported at 60 s, 300 s and 600 s.
+struct StartLeftovers {
+    std::mutex mu;
+    std::unordered_set<std::string> names;  // under mu
+    std::size_t total = 0, used = 0, used_queued = 0;
+    std::chrono::steady_clock::time_point since{};
+    int reported = 0;
+    std::atomic<bool> active{false};
+};
+StartLeftovers g_start_left;
 void note_first_translation(int stage, const std::string& name) {
+    note_hold_leftover_use(name);
     const std::uint64_t flip = hle_video_flip_count();
     std::lock_guard<std::mutex> lk(g_creations.mu);
     ShaderCreations::Entry* e = nullptr;
@@ -5227,7 +5531,7 @@ std::string stage_variant_report() {
                      static_cast<unsigned long long>(g_creations.created_before[st]), static_cast<unsigned long long>(zero), pct(0.5), pct(0.1),
                      pct(0.9), static_cast<unsigned long long>(g_creations.other_stage_hits[st]), misses.c_str());
             if (st == 1) {
-                static const char* const kCreator[4] = {"0x2566d00", "0x2566f20", "0x25672d0", "0x25673e0"};
+                static const char* const kCreator[5] = {"0x2566d00", "0x2566f20", "0x25672d0", "0x25673e0", "0x2566e10"};
                 std::string types;
                 for (int h = 0; h < 4; ++h) {
                     types += std::string(" ") + kCreator[h] + ":";
@@ -5346,6 +5650,9 @@ struct PsStageInputs {
     const std::vector<std::uint8_t>* input_map;  // ps_input_locations
     std::uint32_t clip_discard = 0;              // TranslateOptions::ps_clip_discard
     int debug_ps = -1;                           // BBHOST_DEBUG_PS_ONLY's pick; -1: BBHOST_DEBUG_PS_COLOR
+    // Its constant buffers all storage buffers (TranslateOptions::cb_uniform_dwords 0): a pass Native+ draws with
+    // shaders of its own on the stage's interface, which read the game's buffers as storage buffers.
+    bool cb_storage = false;
 };
 std::uint64_t ps_stage_key(const PsStageInputs& in) {
     std::uint64_t key = fnv1a(in.words->data(), in.words->size() * 4, 0x9e3779b97f4a7c15ull);
@@ -5356,6 +5663,7 @@ std::uint64_t ps_stage_key(const PsStageInputs& in) {
     key = fnv1a(in.input_map->data(), in.input_map->size(), key);
     if (in.clip_discard) key = fnv1a(&in.clip_discard, sizeof(in.clip_discard), key ^ 0xc11bd15cull);
     if (g.bindless) key ^= 0xb1d1e55b1d1e55ull;  // another translation
+    if (in.cb_storage && g.cb_uniform_dwords) key ^= 0xcb57024a6eull;  // (another lift)
     return dims_modes_key(key, *in.dims, *in.modes);
 }
 gcn::TranslateOptions ps_translate_options(const PsStageInputs& in) {
@@ -5369,6 +5677,8 @@ gcn::TranslateOptions ps_translate_options(const PsStageInputs& in) {
         po.cb_descriptor_set = 2;
         po.cb_binding_base = gcn::kBindingStorageBuffer0 + gcn::kMaxBuffers;
         po.cb_bias_zero = cb_exact_bindings();  // pushed at their bases (resolve_stage_buffers)
+        // Read only at constant offsets: uniform buffers, or storage buffers read with their range checked.
+        (in.cb_storage ? po.cb_ranged_dwords : po.cb_uniform_dwords) = g.cb_uniform_dwords;
     }
     po.image_dims = *in.dims;
     po.sampler_force_unnormalized = *in.modes;
@@ -5433,17 +5743,6 @@ struct PsDiscards {
     std::mutex mu;
     std::unordered_map<std::uint64_t, bool> by_program;  // program hash -> early tests matter, under mu
 } g_ps_discards;
-bool spirv_early_tests_matter(const std::vector<std::uint32_t>& spirv) {
-    bool kill = false, depth = false;
-    for (std::size_t i = 5; i < spirv.size();) {
-        const std::uint32_t n = spirv[i] >> 16, op = spirv[i] & 0xffff;
-        if (n == 0) break;
-        if (op == 252 || op == 4416) kill = true;                                             // OpKill, OpTerminateInvocation
-        if (op == 16 && n >= 3 && i + 2 < spirv.size() && spirv[i + 2] == 12) depth = true;  // OpExecutionMode DepthReplacing
-        i += n;
-    }
-    return kill && !depth;
-}
 // Whether a module declares OpExecutionMode EarlyFragmentTests: what a pixel
 // shader was translated with, which a capture records for gcnlift.
 bool spirv_has_early_fragment_tests(const std::vector<std::uint32_t>& spirv) {
@@ -5470,10 +5769,10 @@ bool spirv_drop_early_fragment_tests(std::vector<std::uint32_t>& spirv) {
     }
     return false;
 }
-void note_ps_early_tests(const std::vector<std::uint32_t>& words, const std::vector<std::uint32_t>& spirv) {
-    if (spirv.empty()) return;
+void note_ps_early_tests(const std::vector<std::uint32_t>& words, const gcn::TranslateResult& t) {
+    if (!t.ok()) return;
     const std::uint64_t program = fnv1a(words.data(), words.size() * 4);
-    const bool matter = spirv_early_tests_matter(spirv);
+    const bool matter = t.early_tests_matter;
     std::lock_guard<std::mutex> lk(g_ps_discards.mu);
     const auto [it, fresh] = g_ps_discards.by_program.emplace(program, matter);
     if (!fresh) it->second = it->second || matter;
@@ -5516,6 +5815,9 @@ struct VsStageInputs {
     bool tess_attrs = false;
     std::uint32_t tess_attr_vec4s = 8;
     std::uint32_t tess_window = 0;  // TranslateOptions::tess_window: the game's own hull runs
+    // Its constant buffers all storage buffers (TranslateOptions::cb_uniform_dwords 0): a storage lean variant's lift
+    // (GfxPipeline::cb_storage).
+    bool cb_storage = false;
 };
 std::uint64_t vs_stage_key(const VsStageInputs& in) {
     std::uint64_t key = fnv1a(in.words->data(), in.words->size() * 4);
@@ -5536,6 +5838,7 @@ std::uint64_t vs_stage_key(const VsStageInputs& in) {
         }
     }
     key = fnv1a(&in.no_fallback, 1, key);
+    if (in.cb_storage && g.cb_uniform_dwords) key ^= 0xcb57024a6e00ull;  // (another lift: every constant buffer a storage buffer)
     bool vs_capture_on();
     if (vs_capture_on() && !in.tess_hw && !in.domain_level) key ^= 0xc4a7f0e5d3b2a191ull;  // TranslateOptions::capture_position
     if (in.domain_level) key = fnv1a(&in.domain_level, 4, key ^ 0x7e55u);
@@ -5651,6 +5954,157 @@ const FetchProgram* tess_ls_fetch_program(const DrawState& s) {
     if (t_replaying || !s.ls_fetch_va) return nullptr;
     return fetch_program_at(s.ls_fetch_va);
 }
+
+// ---- The hull prebuild's shadow (BBHOST_LOG_TESS_CREATIONS=1, checks) --------
+// At each native hull pipeline's first draw, what a prebuild would have had:
+// (1) its fixed state (the state objects' ids or registers, colour masks,
+// formats, VTE, CB shader mask - pipeline_key's) against the pipelines its
+// pixel shader was drawn with earlier without tessellation (the material's
+// plain sibling: "_Gbuf.vpo" beside "_Gbuf_PN.vpo"), which would let a whole
+// pipeline be prebuilt with no link; (2) its tessellation state against what
+// the bundles' containers say (their Gnm structures after the Shdr header,
+// dwords as gx_hull_layout reads the objects'). One line a pipeline; nothing
+// is built.
+struct ShadowFixed {
+    std::uint32_t state[12] = {}, color_mask[8] = {}, formats[9] = {}, vte = 0, cb_shader_mask = 0;
+    bool operator==(const ShadowFixed& o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
+};
+ShadowFixed shadow_fixed_of(const DrawState& s) {
+    ShadowFixed f;
+    if (s.gx_blend) {
+        std::memcpy(f.state, s.gx_ids, sizeof(s.gx_ids));
+        if (g_clip_control) f.state[11] = s.clip_cntl & kDxRasterizationKill;
+    } else {
+        f.state[0] = s.depth_control;
+        f.state[1] = s.stencil_control;
+        std::memcpy(f.state + 2, s.blend, sizeof(s.blend));
+        f.state[10] = s.su_sc_mode;
+        f.state[11] = s.clip_cntl;
+    }
+    std::memcpy(f.color_mask, s.color_mask, sizeof(f.color_mask));
+    for (int t = 0; t < 8; ++t) f.formats[t] = s.color[t] ? static_cast<std::uint32_t>(s.color[t]->format) : 0u;
+    f.formats[8] = s.depth ? static_cast<std::uint32_t>(s.depth->format) : 0u;
+    f.vte = s.vte_cntl;
+    f.cb_shader_mask = s.cb_shader_mask;
+    return f;
+}
+struct ShadowSibling {
+    ShadowFixed fixed;
+    std::string vs;
+    std::uint64_t flip = 0;
+};
+std::mutex g_shadow_mu;
+std::unordered_map<std::string, std::vector<ShadowSibling>> g_shadow_siblings;  // by pixel shader; under g_shadow_mu
+std::atomic<std::uint64_t> g_shadow_n[3] = {};  // hull pipelines with a sibling of the same fixed state, with siblings but none the same, with none
+// A container's Gnm structure (the 16 dwords after its Shdr header) and its code, by program name; false when the
+// bundles do not hold it.
+bool shadow_container(const std::string& name, std::uint32_t regs[16], std::vector<std::uint32_t>* code) {
+    const std::shared_ptr<const std::vector<std::uint8_t>> c = shader_bundle_container(name);
+    if (!c) return false;
+    std::size_t shdr = 0;
+    while (shdr + 0x60 <= c->size() && shdr < 0x100 && std::memcmp(c->data() + shdr, "Shdr", 4) != 0) ++shdr;
+    if (shdr + 0x60 > c->size() || shdr >= 0x100) return false;
+    std::memcpy(regs, c->data() + shdr + 16, 64);
+    if (code) {
+        gcn::ShaderCode sc;
+        if (!gcn::shader_code(*c, sc)) return false;
+        *code = std::move(sc.words);
+    }
+    return true;
+}
+void hull_shadow(const DrawState& s, const std::string& vs_name, const std::string& ps_name, bool tess_native, const std::vector<std::uint32_t>& vs_words,
+                 const std::vector<std::uint32_t>& ps_words) {
+    const ShadowFixed f = shadow_fixed_of(s);
+    if (!tess_native) {
+        if (s.tess_hw || s.domain_level || s.gs || ps_name.empty()) return;
+        std::lock_guard<std::mutex> lk(g_shadow_mu);
+        std::vector<ShadowSibling>& v = g_shadow_siblings[ps_name];
+        for (const ShadowSibling& o : v) {
+            if (o.fixed == f) return;
+        }
+        if (v.size() < 32) v.push_back({f, vs_name, hle_video_flip_count()});
+        return;
+    }
+    // (1) the siblings
+    std::vector<ShadowSibling> sib;
+    {
+        std::lock_guard<std::mutex> lk(g_shadow_mu);
+        if (const auto it = g_shadow_siblings.find(ps_name); it != g_shadow_siblings.end()) sib = it->second;
+    }
+    std::string fixed_say;
+    int verdict = 2;
+    if (!sib.empty()) {
+        verdict = 1;
+        const ShadowSibling* best = nullptr;
+        int best_diff = 1 << 30;
+        for (const ShadowSibling& o : sib) {
+            int d = 0;
+            for (int k = 0; k < 12; ++k) d += o.fixed.state[k] != f.state[k];
+            for (int k = 0; k < 8; ++k) d += o.fixed.color_mask[k] != f.color_mask[k];
+            for (int k = 0; k < 9; ++k) d += o.fixed.formats[k] != f.formats[k];
+            d += (o.fixed.vte != f.vte) + (o.fixed.cb_shader_mask != f.cb_shader_mask);
+            if (d < best_diff) best_diff = d, best = &o;
+        }
+        if (best_diff == 0) {
+            verdict = 0;
+            fixed_say = "the same as its sibling VS " + best->vs + "'s (" + std::to_string(sib.size()) + " sibling states)";
+        } else {
+            std::string what;
+            for (int k = 0; k < 12; ++k) {
+                if (best->fixed.state[k] != f.state[k]) what += " state[" + std::to_string(k) + "]";
+            }
+            for (int k = 0; k < 8; ++k) {
+                if (best->fixed.color_mask[k] != f.color_mask[k]) what += " mask[" + std::to_string(k) + "]";
+            }
+            for (int k = 0; k < 9; ++k) {
+                if (best->fixed.formats[k] != f.formats[k]) what += " format[" + std::to_string(k) + "]";
+            }
+            if (best->fixed.vte != f.vte) what += " vte";
+            if (best->fixed.cb_shader_mask != f.cb_shader_mask) what += " cb-mask";
+            fixed_say = "none of " + std::to_string(sib.size()) + " sibling states the same; the closest (VS " + best->vs + ") differs in" + what;
+        }
+    } else {
+        fixed_say = "no draw of its pixel shader without tessellation before it";
+    }
+    g_shadow_n[verdict].fetch_add(1, std::memory_order_relaxed);
+    // (2) the tessellation state against the containers
+    const CachedProgram* ls = tess_program(s, 0);
+    const CachedProgram* hs = tess_program(s, 1);
+    std::uint32_t lr[16] = {}, hr[16] = {}, dr[16] = {}, pr[16] = {};
+    std::vector<std::uint32_t> lc, hc, dc, pc;
+    const bool have_ls = ls && shadow_container(ls->name, lr, &lc), have_hs = hs && shadow_container(hs->name, hr, &hc);
+    const bool have_ds = shadow_container(vs_name, dr, &dc), have_ps = shadow_container(ps_name, pr, &pc);
+    std::string tess_say;
+    if (!have_ls || !have_hs || !have_ds || !have_ps) {
+        tess_say = std::string("containers missing:") + (have_ls ? "" : " LS") + (have_hs ? "" : " hull") + (have_ds ? "" : " domain") + (have_ps ? "" : " pixel");
+    } else {
+        const std::uint32_t in_cp = hr[9], out_cp = hr[10], npc = hr[11], cp_stride = hr[12], ls_stride = lr[7];
+        const std::uint32_t inputs = in_cp * ls_stride, outputs = out_cp * cp_stride, consts = npc * 16;
+        const std::uint32_t tc[9] = {ls_stride, cp_stride, 1, inputs, consts, inputs + outputs, outputs, 0, hr[15]};
+        const std::uint32_t window = (inputs + outputs + consts + 15) & ~15u;
+        std::string diff;
+        if (std::memcmp(tc, s.tess_constants, sizeof(tc)) != 0) diff += " tess-constants";
+        if (window != s.tess_window) diff += " window";
+        if (in_cp != s.tess_control_points) diff += " control-points";
+        if (lc != ls->words) diff += " LS-code";
+        if (hc != hs->words) diff += " hull-code";
+        if (dc != vs_words) diff += " domain-code";
+        if (pc != ps_words) diff += " pixel-code";
+        char regs[600];
+        std::snprintf(regs, sizeof(regs),
+                      "; draw: ls_rsrc %08x %08x hs_rsrc %08x %08x vs_rsrc %08x %08x vs_out_cntl %08x ps_rsrc %08x %08x ps_input_ena %08x | "
+                      "LS dw0-8 %08x %08x %08x %08x %08x %08x %08x %08x %08x | hull dw0-8 %08x %08x %08x %08x %08x %08x %08x %08x %08x | "
+                      "domain dw0-8 %08x %08x %08x %08x %08x %08x %08x %08x %08x | pixel dw0-8 %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+                      s.ls_rsrc1, s.ls_rsrc2, s.hs_rsrc1, s.hs_rsrc2, s.vs_rsrc1, s.vs_rsrc2, s.vs_out_cntl, s.ps_rsrc1, s.ps_rsrc2, s.ps_input_ena,
+                      lr[0], lr[1], lr[2], lr[3], lr[4], lr[5], lr[6], lr[7], lr[8], hr[0], hr[1], hr[2], hr[3], hr[4], hr[5], hr[6], hr[7], hr[8],
+                      dr[0], dr[1], dr[2], dr[3], dr[4], dr[5], dr[6], dr[7], dr[8], pr[0], pr[1], pr[2], pr[3], pr[4], pr[5], pr[6], pr[7], pr[8]);
+        tess_say = (diff.empty() ? std::string("tessellation constants, window, control points and all four programs' code as the containers give them")
+                                 : "differs from the containers in" + diff) + regs;
+    }
+    host_log("render: hull prebuild shadow: %s+%s (LS %s, hull %s): fixed state %s; %s", vs_name.c_str(), ps_name.c_str(), ls ? ls->name.c_str() : "?",
+             hs ? hs->name.c_str() : "?", fixed_say.c_str(), tess_say.c_str());
+}
+
 std::uint64_t tess_hull_key(const DrawState& s, const CachedProgram& hs) {
     const std::uint32_t k[6] = {s.hs_rsrc1, s.hs_rsrc2, s.tess_window, s.tess_control_points,
                                 (s.tess_quads ? 1u : 0u) | (s.tess_cw ? 2u : 0u) | static_cast<std::uint32_t>(s.tess_spacing) << 2,
@@ -5726,9 +6180,12 @@ struct ManifestStage {
     std::vector<std::uint8_t> input_map;
     std::uint32_t domain_level = 0, tess_control_points = 1, tess_attr_vec4s = 8;
     bool tess_hw = false, tess_attrs = false;
+    bool cb_storage = false;  // its constant buffers all storage buffers (Vs/PsStageInputs::cb_storage)
     PsStageInputs ps_inputs() const {
         // A pixel stage keeps its clip_discard where a vertex stage keeps out_cntl.
-        return PsStageInputs{&words, rsrc1, rsrc2, ps_input_ena, flat_mask, early_fragment_tests, no_fallback, &dims, &modes, &input_map, out_cntl};
+        PsStageInputs in{&words, rsrc1, rsrc2, ps_input_ena, flat_mask, early_fragment_tests, no_fallback, &dims, &modes, &input_map, out_cntl};
+        in.cb_storage = cb_storage;
+        return in;
     }
     VsStageInputs vs_inputs() const {
         VsStageInputs in{&words, &fetch_words, rsrc1, rsrc2, out_cntl, has_elements ? &elements : nullptr, formats_from_params, no_fallback,
@@ -5737,6 +6194,7 @@ struct ManifestStage {
         in.tess_control_points = tess_control_points;
         in.tess_attrs = tess_attrs;
         in.tess_attr_vec4s = tess_attr_vec4s;
+        in.cb_storage = cb_storage;
         return in;
     }
     std::uint64_t key() const {
@@ -5788,6 +6246,7 @@ void manifest_note_ps(std::uint64_t key, const std::string& name, const PsStageI
     m->dims = *in.dims;
     m->modes = *in.modes;
     m->input_map = *in.input_map;
+    m->cb_storage = in.cb_storage;
     manifest_add(key, std::move(m));
 }
 void manifest_note_vs(std::uint64_t key, const std::string& name, const VsStageInputs& in, bool lift) {
@@ -5816,6 +6275,7 @@ void manifest_note_vs(std::uint64_t key, const std::string& name, const VsStageI
     m->tess_control_points = in.tess_control_points;
     m->tess_attrs = in.tess_attrs;
     m->tess_attr_vec4s = in.tess_attr_vec4s;
+    m->cb_storage = in.cb_storage;
     manifest_add(key, std::move(m));
 }
 // A program's resource paths that paths_for had to translate on the command
@@ -5896,6 +6356,7 @@ struct PipelineRecipe {
     std::vector<std::pair<std::uint32_t, bool>> vs_dims, ps_dims;
     std::vector<bool> vs_modes, ps_modes;
     bool cb_no_fallback = false, layout_only = false;
+    bool cb_storage = false;  // a storage lean variant (GfxPipeline::cb_storage)
     bool has_vertex_input = false;
     VertexInputPlan vertex_input;  // its elements, bindings, attributes and hash (no buffers)
     // A tessellated pipeline's LS and hull and the LS's fetch shader, as the
@@ -5942,6 +6403,7 @@ struct PipelineRecipe {
     // it records its own); `look_gen` its prewarm, skipped once a newer begins.
     bool derived = false;
     std::uint32_t look_gen = 0;
+    bool hull_prebuild = false;  // derived by the hull prebuild (not a look's twin; counted there)
 };
 // The state a build from `r` reads, its pointers aimed at `formats` and the
 // recipe's descriptions.
@@ -6026,12 +6488,20 @@ struct PipelineManifest {
     std::deque<GfxPipeline> pipelines;                      // under mu: the built ones' objects
     std::atomic<std::uint64_t> loaded{0}, queued{0}, done{0}, failed{0}, relinked{0}, build_us{0}, recorded{0};
     std::atomic<std::uint64_t> taken{0}, not_ready{0}, layout_differs{0}, unrecordable{0}, dropped{0};
+    std::atomic<std::uint64_t> taken_listed{0};  // the shipped list's pipelines draws took
     std::atomic<std::uint64_t> wait_us{0};
     std::atomic<std::uint64_t> compute_loaded{0}, compute_built{0}, compute_failed{0}, compute_recorded{0};
     std::atomic<std::uint32_t> next_order{0};
     std::chrono::steady_clock::time_point loaded_at{};
     std::atomic<bool> done_logged{false};
     std::atomic<bool> recording{false};  // a manifest file to keep: set when it is read (pipeline_manifest_load)
+    // The hull prebuild's (BBHOST_HULL_PREBUILD, on unless 0): content keys a worker is
+    // building now, which a draw waits for (take_prebuilt), and those it built.
+    // hull_drawn: native hull pipelines' keys whose first draw came (took one, or built its own in order then): a
+    // prebuild still queued for one is the draw's, and its worker passes it over.
+    std::unordered_set<std::uint64_t> hull_inflight, hull_built, hull_drawn;  // under mu
+    std::condition_variable hull_cv;                                          // with mu: a key left hull_inflight
+    std::atomic<std::uint64_t> hull_waits{0}, hull_wait_us{0}, hull_wait_timeouts{0};
 };
 PipelineManifest g_pmanifest;
 // A field added to GfxFixedState reaches the Vulkan pipeline: it must join
@@ -6055,7 +6525,7 @@ std::uint64_t pipeline_content_key(const GfxPipeline& pl, const DrawState& s, co
     } h{};
     h.vs = pl.vs_key;
     h.ps = pl.ps.module ? pl.ps_key : 0;
-    h.vi = vertex_input ? vertex_input->hash : 0;
+    h.vi = vertex_input ? (pl.dynamic_stride ? vertex_plan_hash_strideless(*vertex_input) : vertex_input->hash) : 0;
     h.linked = linked ? 1u : 0u;
     h.gs = pl.gs.module ? 1u : 0u;
     h.topology = static_cast<std::uint32_t>(f.topology);
@@ -6070,6 +6540,10 @@ std::uint64_t pipeline_content_key(const GfxPipeline& pl, const DrawState& s, co
     if (f.gl_clip_space) {  // (mixed in only when set: every other pipeline's key as before)
         const std::uint32_t one = 1;
         k = fnv1a(&one, sizeof(one), k ^ 0x61c1000000000000ull);
+    }
+    if (pl.dynamic_stride) {  // (the same: mixed in only when set)
+        const std::uint32_t one = 1;
+        k = fnv1a(&one, sizeof(one), k ^ 0xd57d000000000000ull);
     }
     k = fnv1a(f.blends.data(), f.blends.size() * sizeof(VkPipelineColorBlendAttachmentState), k);
     k = fnv1a(f.color_formats.data(), f.color_formats.size() * sizeof(VkFormat), k);
@@ -6144,6 +6618,36 @@ bool recipe_attach_ls_pass(PipelineRecipe& r);
 // A recipe's LS passes' compute pipelines, built on this precompile worker
 // unless they are built already (replay_recipe). Defined with the LS pass.
 void ls_pass_prebuild(const PipelineRecipe& r);
+// A native hull pipeline is built in order, at the draw that first meets it: a
+// wait there once, in place of the frames its draws took through the LS pass
+// while a worker built it - a compute pass whose translations walk the page
+// table, and its pipelines built at every start. BBHOST_TESS_NATIVE_ASYNC=1:
+// on a worker, the draws taking the LS pass until it is there (to v0.2.40).
+// The worst frame after the Forbidden Woods' and Moonside Lake's loading
+// screens on an RTX 4070: every cache cold (a new player), 0.7-0.95 s in order
+// and 1.45-1.85 s through the LS pass, whose own compute pipelines are
+// compiled in order there (0.74-0.95 s); bbhost's caches cold over the
+// driver's from v0.2.40 (an update's first start), 89-143 ms in order and
+// 97-173 ms through it. Where the driver has the LS pass's pipelines but not
+// the hull's, in order waits for the hull's (Moonside Lake: 536 ms, 131 ms
+// through the LS pass): building it while its place loads, with no list of
+// earlier runs needed for it, would take that wait away too.
+bool tess_native_async() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_TESS_NATIVE_ASYNC");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+// A native hull pipeline linked from libraries (create_gfx_pipeline), where the
+// driver has them, with BBHOST_TESS_NATIVE_LINKED=1; built whole otherwise.
+bool tess_native_linked() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_TESS_NATIVE_LINKED");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
 // The LS passes' compute pipelines for the exit report: built from recipes at
 // the start (failed), taken by draws, built by the command processor.
 std::string ls_pass_report();
@@ -6214,6 +6718,7 @@ void recipe_note_build(GfxPipeline& pl, const DrawState& s, const std::vector<st
     r->ps_modes = ps_modes;
     r->cb_no_fallback = cb_no_fallback;
     r->layout_only = layout_only;
+    r->cb_storage = pl.cb_storage;
     if (vertex_input) {
         r->has_vertex_input = true;
         r->vertex_input.elements = vertex_input->elements;
@@ -6262,6 +6767,9 @@ void recipe_note_created(GfxPipeline& pl, std::uint64_t key) {
     }
 }
 }  // namespace
+void note_input_layout(std::uint64_t layout, std::uint64_t vs_object, std::uint64_t elements, std::uint64_t count) {
+    copy_input_layout(layout, vs_object, elements, count);
+}
 // BBHOST_SLOW_DIAG=1: the window's lines of the draws' placement census (slow_diag::report).
 std::string slow_diag_report() { return slow_diag::report(); }
 // A dispatch's compute pipeline (gpu.cpp pipeline_for): one it built itself
@@ -6328,7 +6836,24 @@ bool take_prebuilt(GfxPipeline& pl, std::uint64_t key) {
     GfxPipeline* pre = nullptr;
     std::shared_ptr<PipelineRecipe> recipe;
     {
-        std::lock_guard<std::mutex> lk(g_pmanifest.mu);
+        std::unique_lock<std::mutex> lk(g_pmanifest.mu);
+        // A hull prebuild a worker is compiling now - only then: it ends no
+        // later than a build started here would - is waited for; 3 s at most,
+        // against a stuck worker. One still queued is the draw's (hull_drawn):
+        // built here at once, and its worker passes it over.
+        if (g_pmanifest.hull_inflight.count(key)) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool left = g_pmanifest.hull_cv.wait_for(lk, std::chrono::seconds(3), [&] { return !g_pmanifest.hull_inflight.count(key); });
+            const std::uint64_t us = pl_us_since(t0);
+            g_pmanifest.hull_waits.fetch_add(1, std::memory_order_relaxed);
+            g_pmanifest.hull_wait_us.fetch_add(us, std::memory_order_relaxed);
+            if (!left) g_pmanifest.hull_wait_timeouts.fetch_add(1, std::memory_order_relaxed);
+            if (us > 500000) {
+                host_log("render: hull prebuild: the first draw of %s waited %.0f ms for its pipeline's compile on a worker%s", pl.name.c_str(), us / 1e3,
+                         left ? "" : " - gave up after 3 s, built here");
+            }
+        }
+        if (pl.tess_native) g_pmanifest.hull_drawn.insert(key);
         if (g_pmanifest.built.empty()) return false;
         const auto it = g_pmanifest.built.find(key);
         if (it == g_pmanifest.built.end()) {
@@ -6364,6 +6889,7 @@ bool take_prebuilt(GfxPipeline& pl, std::uint64_t key) {
     pl.relink_clamp = pre->relink_clamp;
     pl.relink_gl_clip = pre->relink_gl_clip;
     pl.relink_discard = pre->relink_discard;
+    pl.relink_wide = pre->relink_wide;
     pl.raster_discard = pre->raster_discard;
     pl.relink_pending = pre->relink_pending;
     pl.prebuilt = true;
@@ -6376,6 +6902,7 @@ bool take_prebuilt(GfxPipeline& pl, std::uint64_t key) {
             recipe->order = g_pmanifest.next_order.fetch_add(1, std::memory_order_relaxed);
             ++recipe->uses;
             g_pmanifest.dirty = true;
+            if (recipe->listed) g_pmanifest.taken_listed.fetch_add(1, std::memory_order_relaxed);
         }
     }
     g_pmanifest.taken.fetch_add(1, std::memory_order_relaxed);
@@ -6422,6 +6949,8 @@ gcn::TranslateOptions vs_translate_options(const VsStageInputs& in, const gcn::P
     vo.descriptor_set = 0;
     if (cb_push_on()) vo.cb_descriptor_set = 2;  // bindings from 112, the default
     vo.cb_bias_zero = cb_exact_bindings();          // pushed at their bases (resolve_stage_buffers)
+    // Read only at constant offsets: uniform buffers, or storage buffers read with their range checked.
+    if (cb_push_on()) (in.cb_storage ? vo.cb_ranged_dwords : vo.cb_uniform_dwords) = g.cb_uniform_dwords;
     vo.image_dims = *in.dims;
     vo.sampler_force_unnormalized = *in.modes;
     vo.bindless = g.bindless;
@@ -6633,6 +7162,28 @@ VkDescriptorSetLayout gs_es_set_layout(const gcn::TranslateResult& es) {
     return layout;
 }
 
+// The buffers a geometry-shader pipeline's ES stores to and its module (`spirv`) never names: its ring to the GS. The
+// reference translation stores through the ring's V#; the lift makes those stores outputs (the GS's inputs, or the one
+// vertex stage's own array), so nothing is written there - and each draw imported the ring's 4 MiB of guest memory for
+// it and marked its 1,024 pages written by the GPU. `first`: the module just lifted; else the one spliced from it, which
+// may only take one back.
+void gs_es_unread_ring(GfxPipeline& pl, const std::vector<std::uint32_t>& spirv, bool first) {
+    const std::vector<std::uint32_t> named = gcn::spirv_named_buffers(spirv, kTessNativeSet);
+    // The module numbers its buffers as the translation does, or nothing is known of it.
+    for (const std::uint32_t n : named) {
+        bool known = false;
+        for (const gcn::BufferBinding& b : pl.gs_es.meta().buffers) known |= b.binding == n;
+        if (!known) {
+            for (gcn::BufferBinding& b : pl.gs_es.fresh().buffers) b.unread = false;
+            return;
+        }
+    }
+    for (gcn::BufferBinding& b : pl.gs_es.fresh().buffers) {
+        const bool unread = b.written && !std::binary_search(named.begin(), named.end(), b.binding);
+        b.unread = first ? unread : b.unread && unread;
+    }
+}
+
 // A geometry-shader pipeline's ES: lifted as the vertex stage with its own
 // params and buffers in set 4, or the pipeline is not built (`why`).
 bool build_gs_es_stage(GfxPipeline& pl, const DrawState& s, const VertexInputPlan* vertex_input, std::string& why) {
@@ -6663,7 +7214,7 @@ bool build_gs_es_stage(GfxPipeline& pl, const DrawState& s, const VertexInputPla
     // A triangle GS's ES reads its mesh through its fetch shader: the draw's
     // elements as Vulkan vertex input, as a vertex shader's.
     if (vertex_input && s.prim != 1) o.vertex_input = vertex_input->elements;
-    const gcn::TranslateResult ref = translate_cached(prog, o);
+    const gcn::TranslateResult ref = translate_cached(prog, o, TranslationUse::kPaths);  // the lift's reference (translation_for)
     if (!ref.ok()) {
         why = "ES " + es->name + ": " + ref.errors[0];
         return false;
@@ -6685,6 +7236,7 @@ bool build_gs_es_stage(GfxPipeline& pl, const DrawState& s, const VertexInputPla
     pl.gs_es.fresh() = ref;
     pl.gs_es.fresh().spirv = std::move(lifted.spirv);
     pl.gs_es.lifted = true;
+    gs_es_unread_ring(pl, pl.gs_es.meta().spirv, true);
     dump_spirv(pl.name + "-gs-es", pl.gs_es.meta().spirv);
     if (!make_module(pl.gs_es.meta().spirv, pl.gs_es.module)) {
         why = "ES module";
@@ -6758,11 +7310,14 @@ void gbuffer_stencil_count(std::uint32_t id, std::uint32_t ref, std::uint32_t re
         if (!k && sl.key.compare_exchange_strong(k, key, std::memory_order_relaxed)) k = key;
         if (k != key) continue;
         sl.ref_bf.store(ref_bf, std::memory_order_relaxed);
-        sl.count.fetch_add(1, std::memory_order_relaxed);
+        // (No locked adds: the counts are compared, not added up, and one lost to another thread's changes nothing. A
+        // locked one waits for the draw's stores to drain.)
+        sl.count.store(sl.count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         break;
     }
     // Every 256 draws the most counted is taken; every 4096 the counts halve.
-    const std::uint64_t n = g_gb_seen.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::uint64_t n = g_gb_seen.load(std::memory_order_relaxed) + 1;
+    g_gb_seen.store(n, std::memory_order_relaxed);
     if (n % 256 && n != 1) return;
     std::uint64_t best = 0;
     std::uint32_t best_n = 0, best_bf = 0;
@@ -7000,7 +7555,7 @@ static int gfx_unoptimized_mode() {
     return mode;
 }
 
-// ---- GPU particles as one vertex stage (BBHOST_GX_PARTICLES, gcn/gs_vertex.h) ----
+// ---- GPU particles as one vertex stage (host/particle_path.h, gcn/gs_vertex.h) ----
 // A lift's own words: the stage's module may be DXC's (BBHOST_HLSL).
 std::vector<std::uint32_t> lift_words_of(const ShaderStage& st) {
     std::vector<std::uint32_t> lift;
@@ -7031,6 +7586,7 @@ bool build_gs_vertex_stage(GfxPipeline& pl, std::string& why) {
         why = "its vertex stage's module";
         return false;
     }
+    gs_es_unread_ring(pl, st.spirv, false);
     pl.gs_vertices = st.vertices;
     pl.gs_strip = st.strip;
     pl.gs_as_vs = true;
@@ -7076,28 +7632,57 @@ VkBuffer quad_indices_locked(std::uint32_t key, std::uint64_t quads) {
     if (quads * uv > kQuadIndicesMax) return VK_NULL_HANDLE;
     std::uint64_t n = lists.empty() ? (1ull << 16) / uv : lists.back().quads * 2;
     while (n < quads) n *= 2;
+    // With the rings staged (rings_staged) a discrete GPU's lists lie in video memory the CPU does not map, their
+    // indices copied in by this recording's uploads, which run before its draws - made in order then (a run part's or a
+    // pool commit's draw stops here and is drawn in order).
+    const bool staged = rings_staged();
+    if (staged && run_part_stop(kRunStopMirror)) return VK_NULL_HANDLE;
     QuadIndices q;
     q.quads = n;
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = n * ui * sizeof(std::uint32_t);
-    bci.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    bci.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | (staged ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0);
     if (vkCreateBuffer(g.device, &bci, nullptr, &q.buffer) != VK_SUCCESS) return VK_NULL_HANDLE;
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(g.device, q.buffer, &req);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     mai.allocationSize = req.size;
-    mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    mai.memoryTypeIndex = staged ? find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                                 : find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (mai.memoryTypeIndex == UINT32_MAX)
         mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    // (A device-local type the CPU does not map where there is one: find_memory_type takes the first device-local.)
+    if (staged) {
+        for (std::uint32_t i = 0; i < g.mem_props.memoryTypeCount; ++i) {
+            const VkMemoryPropertyFlags f = g.mem_props.memoryTypes[i].propertyFlags;
+            if ((req.memoryTypeBits & (1u << i)) && (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+                mai.memoryTypeIndex = i;
+                break;
+            }
+        }
+    }
+    const bool mapped = (g.mem_props.memoryTypes[mai.memoryTypeIndex < g.mem_props.memoryTypeCount ? mai.memoryTypeIndex : 0].propertyFlags &
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+                        !staged;
     MemOwner own_mem("particle quad indices");
     void* map = nullptr;
+    DevBuffer sb;
+    VkDeviceSize so = 0;
+    VkCommandBuffer up = VK_NULL_HANDLE;
+    if (!mapped) {
+        begin_recording_locked();
+        up = shadow_upload_cmd_locked();
+    }
     if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &q.memory) != VK_SUCCESS ||
-        vkBindBufferMemory(g.device, q.buffer, q.memory, 0) != VK_SUCCESS || vkMapMemory(g.device, q.memory, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS) {
+        vkBindBufferMemory(g.device, q.buffer, q.memory, 0) != VK_SUCCESS ||
+        (mapped ? vkMapMemory(g.device, q.memory, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS
+                : !up || !acquire_staging_locked(sb, bci.size, so))) {
         if (q.memory) vkFreeMemory(g.device, q.memory, nullptr);
         vkDestroyBuffer(g.device, q.buffer, nullptr);
         return VK_NULL_HANDLE;
     }
+    if (!mapped) map = sb.map;
     auto* idx = static_cast<std::uint32_t*>(map);
     for (std::uint64_t j = 0; j < n; ++j) {
         const std::uint32_t v = static_cast<std::uint32_t>(uv * j);
@@ -7108,7 +7693,13 @@ VkBuffer quad_indices_locked(std::uint32_t key, std::uint64_t quads) {
             *out++ = v + i + 2 - i % 2;
         }
     }
-    vkUnmapMemory(g.device, q.memory);
+    if (mapped) {
+        vkUnmapMemory(g.device, q.memory);
+    } else {
+        // Into video memory with this recording's uploads (their last barrier orders it before the draws' index reads).
+        const VkBufferCopy region{so, 0, bci.size};
+        vkCmdCopyBuffer(up, sb.buffer, q.buffer, 1, &region);
+    }
     lists.push_back(q);
     host_log("render: the particles' index list for %s holds %llu of them (%llu KiB)",
              !key ? "quads"
@@ -7439,6 +8030,8 @@ void particle_args_pass_locked(std::uint64_t flip) {
 
 }  // namespace
 
+void particle_args_at_start_locked() { particle_args_ready_locked(); }
+
 void particle_args_after_dispatch_locked() {
     ParticleArgs& a = g_pargs;
     if (a.entries.empty() || !a.pipeline) return;
@@ -7467,7 +8060,7 @@ void particle_args_before_draw_locked() {
 
 std::string particle_args_report_locked() {
     const ParticleArgs& a = g_pargs;
-    if (!a.tried || !a.pipeline) return std::string();
+    if (!a.pipeline || a.entries.empty()) return std::string();  // no particle draw in this run
     char b[560];
     std::snprintf(b, sizeof(b),
                   "render: the particles' draw arguments: %zu emitters' shapes, %llu passes wrote %llu slots (%llu passes with no room "
@@ -7593,7 +8186,7 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
         o.cb_descriptor_set = static_cast<int>(kTessNativeSet);
         o.cb_binding_base = kTessNativeLsBuffers;
         o.cb_bias_zero = false;  // a set of its own, not pushed: the biases stay
-        const gcn::TranslateResult ref = translate_cached(prog, o);
+        const gcn::TranslateResult ref = translate_cached(prog, o, TranslationUse::kPaths);  // the lift's reference (translation_for)
         if (!ref.ok()) {
             why = "LS " + ls->name + ": " + ref.errors[0];
             return false;
@@ -7653,7 +8246,7 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
         o.cb_descriptor_set = static_cast<int>(kTessNativeSet);
         o.cb_binding_base = kTessNativeHsBuffers;
         o.cb_bias_zero = false;  // a set of its own, not pushed: the biases stay
-        const gcn::TranslateResult ref = translate_cached(prog, o);
+        const gcn::TranslateResult ref = translate_cached(prog, o, TranslationUse::kPaths);  // the lift's reference (translation_for)
         if (!ref.ok()) {
             why = "hull shader " + hs->name + ": " + ref.errors[0];
             return false;
@@ -7683,6 +8276,8 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
             why = "hull module";
             return false;
         }
+        pl.tess_native_content = fnv1a(lifted.spirv.data(), lifted.spirv.size() * 4,
+                                       fnv1a(pl.tess_ls.meta().spirv.data(), pl.tess_ls.meta().spirv.size() * 4));
         if (hlsl_on()) pl.tess_hull_spirv = lifted.spirv;
         pl.tess_hs = ref;
         pl.tess_hs.spirv.clear();  // the bindings are what the draws read
@@ -7694,6 +8289,7 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
         why = "set 4's layout";
         return false;
     }
+    pl.tess_native_content = fnv1a(&pl.tess_set_layout, sizeof(pl.tess_set_layout), pl.tess_native_content);  // layouts are made once each
     return true;
 }
 
@@ -7907,6 +8503,13 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         }();
         PsStageInputs ps_in_dbg = ps_in;
         if (!debug_only.first.empty() && debug_only.first.find("," + ps_name + ",") != std::string::npos) ps_in_dbg.debug_ps = debug_only.second;
+        // A pass Native+ draws with its own shaders reads the game's constant buffers as storage buffers (nativeplus.cpp),
+        // and a geometry-shader or tessellation pipeline keeps the storage layout (its own sets past the shared ones): their
+        // pixel stages' lifts keep storage buffers.
+        if (g.cb_uniform_dwords && (s.gs || s.tess_hw || s.tess_native ||
+                                    (nativeplus::on() && nativeplus::pass_of(nativeplus::hash_of_name(ps_name)) != nativeplus::Pass::None)))
+            ps_in_dbg.cb_storage = true;
+        if (g.cb_uniform_dwords && pl.cb_storage) ps_in_dbg.cb_storage = true;  // a storage lean variant's lift
         const bool ps_lift = stage_lean && decomp_selects(ps_name) && ps_in_dbg.debug_ps < 0;
         std::uint64_t ps_key = lift_key(ps_stage_key(ps_in_dbg), ps_lift);
         if (ps_in_dbg.debug_ps >= 0) ps_key ^= 0xdeb6c0104full + static_cast<std::uint64_t>(ps_in_dbg.debug_ps);
@@ -7935,8 +8538,8 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
             const gcn::Program ps_prog = gcn::decode(ps_words.data(), ps_words.size());
             if (!ps_prog.errors.empty()) return fail("PS decode: " + ps_prog.errors[0].what);
             const gcn::TranslateOptions po = ps_translate_options(ps_in_dbg);
-            pl.ps.fresh() = translate_cached(ps_prog, po);
-            note_ps_early_tests(ps_words, pl.ps.meta().spirv);
+            pl.ps.fresh() = translation_for(ps_prog, po, ps_lift);
+            note_ps_early_tests(ps_words, pl.ps.meta());
             if (ps_noted) note_sweep_hit(ps_key);
             if (ps_noted) {
                 note_stage_translation(1, ps_words, ps_key, stage_lean);
@@ -8019,9 +8622,10 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                     host_log("render: PS %s not lifted, translated shader kept: %s", ps_name.c_str(), lifted.rejections[0].c_str());
                 }
             }
+            translation_in_full(pl.ps, ps_prog, po);
         }
-        if (g_dump_spirv || g_token_user_data_check) {
-            table_slots_read(pl.ps.meta(), pl.table_reads[1], &pl.user_reads[1]);
+        if (g_dump_spirv) {
+            table_slots_read(pl.ps.meta(), pl.table_reads[1], &pl.user_reads[1], 1);
         } else if (cb_no_fallback && g_skip_tables && !t_replaying) {
             queue_table_mask(pl, 1, pl.ps);
         }
@@ -8042,6 +8646,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
             host.spirv = gbuffer_ambient_words(s.gbuffer_ambient, s.gbuffer_slots);
             pl.ps.fresh() = std::move(host);
             pl.ps.lifted = false;
+            pl.ps.reads_no_buffers = true;
             pl.ps.module = VK_NULL_HANDLE;
             if (!make_module(pl.ps.meta().spirv, pl.ps.module)) return fail("G-buffer PS module");
             pl.ps_key = fnv1a(&s.gbuffer_slots, sizeof(s.gbuffer_slots), pl.ps_key);
@@ -8095,10 +8700,11 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         s.vs_out_cntl | (clip_discard ? gcn::TranslateOptions::kVsOutCntlClipVarying |
                                             ((clip_discard >> 8) & 31) << gcn::TranslateOptions::kVsOutCntlClipLocationShift
                                       : 0u);
-    const VsStageInputs vs_in{&vs_words, &fetch_words, s.vs_rsrc1, s.vs_rsrc2, vs_out_cntl, vs_input ? &vs_input->elements : nullptr,
-                              vs_formats_from_params, stage_lean, &vs_dims, &vs_sampler_modes, s.domain_level,
-                              s.tess_hw,    s.tess_control_points, s.tess_quads, s.tess_cw, s.tess_spacing, s.tess_attrs, s.tess_attr_vec4s,
-                              s.tess_window};
+    VsStageInputs vs_in{&vs_words, &fetch_words, s.vs_rsrc1, s.vs_rsrc2, vs_out_cntl, vs_input ? &vs_input->elements : nullptr,
+                        vs_formats_from_params, stage_lean, &vs_dims, &vs_sampler_modes, s.domain_level,
+                        s.tess_hw,    s.tess_control_points, s.tess_quads, s.tess_cw, s.tess_spacing, s.tess_attrs, s.tess_attr_vec4s,
+                        s.tess_window};
+    vs_in.cb_storage = pl.cb_storage && g.cb_uniform_dwords;  // a storage lean variant's lift
     // BBHOST_DECOMP: the no-fallback variant of a selected vertex shader on
     // vertex input runs its lift, under a key of its own - and so does one
     // that calls no fetch shader at all (its inputs are the vertex and
@@ -8161,7 +8767,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
             if (!fetch_prog.errors.empty()) return fail("fetch decode: " + fetch_prog.errors[0].what);
         }
         const gcn::TranslateOptions vo = vs_translate_options(vs_in, fetch_words.empty() ? nullptr : &fetch_prog);
-        pl.vs.fresh() = translate_cached(vs_prog, vo);
+        pl.vs.fresh() = translation_for(vs_prog, vo, vs_decomp || ds_lift || ds_native || gs_lift);
         if (vs_noted) note_sweep_hit(vs_key);
         if (vs_noted) {
             note_stage_translation(0, vs_words, vs_key, stage_lean);
@@ -8272,11 +8878,12 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
             pl.vs.fresh().spirv = std::move(lifted.spirv);
             pl.vs.lifted = true;
         }
+        translation_in_full(pl.vs, vs_prog, vo);
     }
     if (ds_native && !pl.vs.lifted) return fail("native hull pipeline: its domain shader's cached stage is not a lift");
     if (gs_lift && !pl.vs.lifted) return fail("geometry-shader pipeline: its GS's cached stage is not a lift");
-    if (g_dump_spirv || g_token_user_data_check) {
-        table_slots_read(pl.vs.meta(), pl.table_reads[0], &pl.user_reads[0]);
+    if (g_dump_spirv) {
+        table_slots_read(pl.vs.meta(), pl.table_reads[0], &pl.user_reads[0], 0);
     } else if (cb_no_fallback && g_skip_tables && !t_replaying) {
         queue_table_mask(pl, 0, pl.vs);
     }
@@ -8289,11 +8896,13 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         if (vs_cacheable) cache_stage(vs_key, pl.vs.meta(), pl.vs.module, pl.vs.lifted);
     }
     // A camera draw's vertex snap (snap_stage): this stage - a vertex stage,
-    // or a tessellated draw's evaluation stage - or a geometry-shader draw's
-    // ES and GS spliced into one (build_gs_vertex_stage). Its own content key:
-    // no pipeline the manifest made unsnapped crosses over.
+    // or a tessellated draw's evaluation stage, or the particles' geometry
+    // stage - or a geometry-shader draw's ES and GS spliced into one
+    // (build_gs_vertex_stage). Its own content key: no pipeline the manifest
+    // made unsnapped crosses over.
     std::memcpy(pl.snap_cells, s.snap_cells, sizeof(pl.snap_cells));
-    if (look_twin(s.snap_cells) && (gs_lift || snap_stage(pl.vs, vs_key, s.snap_cells, vs_name, vs_cacheable)))
+    const bool particle_gs = gs_lift && s.prim == 1 && particle_path() == ParticlePath::kGs;
+    if (look_twin(s.snap_cells) && ((gs_lift && !particle_gs) || snap_stage(pl.vs, vs_key, s.snap_cells, vs_name, vs_cacheable)))
         pl.vs_key = fnv1a(s.snap_cells, sizeof(s.snap_cells), vs_key ^ kSnapSalt);
     // The cutaway per pixel (host/pixel_cutaway.h): the pixel stage's twin, or
     // a stage of the test alone for a draw with none. The characters and the
@@ -8339,15 +8948,18 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     if (gs_lift) {
         std::string why;
         if (!build_gs_es_stage(pl, s, vertex_input, why)) return fail("geometry-shader pipeline: " + why);
-        // The ES and the GS as one vertex stage, or the pipeline is not built
-        // (BBHOST_GX_PARTICLES=gs, a debug switch: with the geometry stage).
-        // A triangle GS (the OnePass cube shadows') keeps its geometry stage.
+        // Where the device draws the particles as one vertex stage
+        // (host/particle_path.h): the ES and the GS spliced, or the pipeline is
+        // not built. A triangle GS (the OnePass cube shadows') keeps its
+        // geometry stage.
         if (particle_path() == ParticlePath::kVs && s.prim == 1 && !build_gs_vertex_stage(pl, why))
             return fail("geometry-shader pipeline as a vertex stage: " + why);
-        if (pl.gs_as_vs && pl.gs_strip && particle_gate_on()) {
+        // (With the geometry stage the gate decides nothing drawn - the GS makes its own emits - but still names the
+        // standard particles, which the upscaler's camera leaves alone either way: draw_impl's `gate`.)
+        if (((pl.gs_as_vs && pl.gs_strip) || particle_gs) && particle_gate_on()) {
             const gcn::Program gp = gcn::decode(vs_words.data(), vs_words.size());
             const GsEmitGate gate = gs_emit_gate(gp, (s.vs_rsrc2 >> 1) & 0x1f);
-            if (gate.vertices >= 3 && gate.vertices < pl.gs_vertices) pl.gs_gate = gate;
+            if (gate.vertices >= 3 && gate.vertices < (particle_gs ? s.gs_max_vertices : pl.gs_vertices)) pl.gs_gate = gate;
         }
         std::lock_guard<std::mutex> lk(g_gs_mu);
         if (g_gs_pipelines.insert(pl.name).second) {
@@ -8395,7 +9007,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                 vo.vertex_input = vertex_input->elements;
                 vo.cb_ssbo = true;
                 vo.cb_no_fallback = true;
-                const gcn::TranslateResult ref = translate_cached(prog, vo);
+                const gcn::TranslateResult ref = translate_cached(prog, vo, TranslationUse::kPaths);  // the lift's reference
                 gcn::TessLift tl;
                 tl.attr_vec4s = s.tess_attr_vec4s;
                 hlsl_name_next(ls->name, ls_salt);
@@ -8429,7 +9041,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                     vo4.cb_descriptor_set = static_cast<int>(kTessNativeSet);
                     vo4.cb_binding_base = kTessNativeLsBuffers;
                     vo4.cb_bias_zero = true;
-                    const gcn::TranslateResult ref4 = translate_cached(prog, vo4);
+                    const gcn::TranslateResult ref4 = translate_cached(prog, vo4, TranslationUse::kPaths);  // the lift's reference
                     hlsl_name_next(ls->name, ls_salt);
                     gcn::LiftResult lifted4 = ref4.ok() ? lift_tess_cached(TranslationUse::kLiftLs, prog, vo4, ref4, tl) : gcn::LiftResult{};
                     if (lifted4.ok() && ref4.images.empty() && ref4.samplers.empty()) {
@@ -8540,6 +9152,24 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         if (!make_module(gs, pl.gs.module)) return fail("GS module");
     }
 
+    // Its pushed set's layout: the uniform layout where its stages are lifts that fit it (stage_cb_plan), each stage's
+    // uniform buffers pushed at their slots; else the storage layout's, where no stage may read a uniform buffer.
+    pl.uniform_layout = false;
+    pl.cb_uniform[0] = pl.cb_uniform[1] = 0;
+    if (cb_push_on() && g.cb_uniform_dwords) {
+        const StagePlan vp = stage_cb_plan(pl.vs, gcn::Stage::Vertex);
+        const bool has_ps = !pl.ps.meta().buffers.empty() || pl.ps.lifted;
+        const StagePlan pp = has_ps ? stage_cb_plan(pl.ps, gcn::Stage::Pixel) : StagePlan{true, false, 0};
+        if (vp.bad || pp.bad) return fail("a stage declares uniform buffers its constant buffers' rule does not name");
+        if (vp.able && pp.able && !pl.tess_set_layout) {
+            pl.uniform_layout = true;
+            pl.cb_uniform[0] = vp.mask;
+            pl.cb_uniform[1] = pp.mask;
+        } else if (vp.mask || pp.mask) {
+            pl.uniform_refused = true;
+            return fail("a stage that reads uniform buffers with one that does not fit the uniform layout");
+        }
+    }
     if (g_set_layouts) {
         // Pipeline libraries: every vertex shader's set has the shared layout, so a
         // pixel shader's fragment-shader library is laid out the same whatever
@@ -8550,7 +9180,8 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         // Under libraries both sets take the shared layout, so a vertex shader's
         // pre-rasterization library does not depend on its pixel shader (step 6b).
         pl.set_layouts[1] = use_pipeline_library() ? g.gfx_set_layout : stage_set_layout(pl.ps.meta());  // params only without a PS
-        pl.layout = pl.set_layouts[0] && pl.set_layouts[1] ? stage_pipeline_layout(pl.set_layouts[0], pl.set_layouts[1]) : VK_NULL_HANDLE;
+        pl.layout = pl.set_layouts[0] && pl.set_layouts[1] ? stage_pipeline_layout(pl.set_layouts[0], pl.set_layouts[1], pl.uniform_layout)
+                                                           : VK_NULL_HANDLE;
         if (pl.tess_set_layout) {  // a native hull pipeline's, or a particle LS's constant buffers
             pl.layout = pl.set_layouts[0] && pl.set_layouts[1] ? tess_native_pipeline_layout(pl.set_layouts[0], pl.set_layouts[1], pl.tess_set_layout)
                                                                : VK_NULL_HANDLE;
@@ -8583,6 +9214,9 @@ const bool g_library_trace = [] {
     return e && e[0] == '1';
 }();
 thread_local const char* t_library_owner = nullptr;
+// (test) BBHOST_PIPELINE_BLOB: while set, pipeline_library builds without its
+// map and create_library into this cache - an empty one the blob is read from.
+thread_local VkPipelineCache t_blob_cache = VK_NULL_HANDLE;
 
 // What pipeline_library returns for a library it built for the driver's cache
 // only (`keep` false: the shader sweep): not a pipeline, only "it was made".
@@ -8590,6 +9224,7 @@ const VkPipeline kLibraryWarmed = reinterpret_cast<VkPipeline>(static_cast<std::
 template <typename Build>
 VkPipeline pipeline_library(LibraryKind kind, std::uint64_t key, const char* what, std::size_t words, Build build, bool keep = true) {
     key = fnv1a(&kind, sizeof(kind), key);
+    if (t_blob_cache != VK_NULL_HANDLE) return build();  // (test) BBHOST_PIPELINE_BLOB: the caller's, into its empty cache
     if (!keep) {
         // Into the driver's cache and gone: one this run has (or is building)
         // is there already.
@@ -8737,6 +9372,61 @@ void write_pipeline_stats(VkPipeline p, const std::string& name) {
     host_log("render: pipeline %s: statistics and disassembly in build/pipeline-stats", name.c_str());
 }
 
+// (test) BBHOST_PIPELINE_BLOB=<name>[,<name>...]: each optimized relink of a
+// graphics pipeline, and each optimized build of a compute shader, whose name
+// holds one of them ("e9986d45+88414cd6", a shader's hash alone, "*") is built
+// once more into an EMPTY pipeline cache, and that cache's data
+// (vkGetPipelineCacheData) is written to build/pipeline-blob/ - the driver's
+// own code of that pipeline, for reading it offline. Nothing built for it is
+// kept or used.
+bool pipeline_blob_wanted(const std::string& name) {
+    static const std::vector<std::string> wanted = [] {
+        std::vector<std::string> v;
+        std::string cur;
+        for (const char* c = std::getenv("BBHOST_PIPELINE_BLOB"); c && *c; ++c) {
+            if (*c == ',') {
+                if (!cur.empty()) v.push_back(cur);
+                cur.clear();
+            } else {
+                cur += *c;
+            }
+        }
+        if (!cur.empty()) v.push_back(cur);
+        return v;
+    }();
+    for (const std::string& w : wanted) {
+        if (w == "*" || name.find(w) != std::string::npos) return true;
+    }
+    return false;
+}
+VkPipelineCache blob_cache_new() {
+    VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    VkPipelineCache c = VK_NULL_HANDLE;
+    return vkCreatePipelineCache(g.device, &ci, nullptr, &c) == VK_SUCCESS ? c : VK_NULL_HANDLE;
+}
+// The cache's data to build/pipeline-blob/<file>.bin; its size, 0 when none.
+std::size_t blob_cache_write(VkPipelineCache c, const std::string& file) {
+    std::size_t size = 0;
+    if (!c || vkGetPipelineCacheData(g.device, c, &size, nullptr) != VK_SUCCESS || !size) return 0;
+    std::vector<std::uint8_t> data(size);
+    if (vkGetPipelineCacheData(g.device, c, &size, data.data()) != VK_SUCCESS) return 0;
+    std::error_code ec;
+    std::filesystem::create_directories("build/pipeline-blob", ec);
+    FILE* f = std::fopen(("build/pipeline-blob/" + file + ".bin").c_str(), "wb");
+    if (!f) return 0;
+    std::fwrite(data.data(), 1, size, f);
+    std::fclose(f);
+    return size;
+}
+void blob_words_write(const std::vector<std::uint32_t>& words, const std::string& file) {
+    std::error_code ec;
+    std::filesystem::create_directories("build/pipeline-blob", ec);
+    if (FILE* f = std::fopen(("build/pipeline-blob/" + file).c_str(), "wb")) {
+        std::fwrite(words.data(), 4, words.size(), f);
+        std::fclose(f);
+    }
+}
+
 VkPipeline create_library(VkGraphicsPipelineCreateInfo& gpci, VkGraphicsPipelineLibraryFlagsEXT flags, void* next) {
     VkGraphicsPipelineLibraryCreateInfoEXT li{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
     li.flags = flags;
@@ -8745,6 +9435,8 @@ VkPipeline create_library(VkGraphicsPipelineCreateInfo& gpci, VkGraphicsPipeline
     gpci.flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
     if (g_library_relink) gpci.flags |= VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;  // what the relink optimizes from
     VkPipeline p = VK_NULL_HANDLE;
+    if (t_blob_cache != VK_NULL_HANDLE)  // (test) BBHOST_PIPELINE_BLOB
+        return vkCreateGraphicsPipelines(g.device, t_blob_cache, 1, &gpci, nullptr, &p) == VK_SUCCESS ? p : VK_NULL_HANDLE;
     return vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &gpci, nullptr, &p) == VK_SUCCESS ? p : VK_NULL_HANDLE;
 }
 
@@ -8767,7 +9459,57 @@ struct PreRasterStates {
 struct TessLibraryStages {
     VkShaderModule vertex = VK_NULL_HANDLE, control = VK_NULL_HANDLE;
     std::uint32_t control_points = 1;
+    // Nonzero: the two stages' content (GfxPipeline::tess_native_content), the
+    // key in place of their modules' handles.
+    std::uint64_t content = 0;
 };
+
+// Whether a module has specialization constant `id`: its decorations, which
+// come before its types.
+bool has_spec_constant(const std::vector<std::uint32_t>& spirv, std::uint32_t id) {
+    for (std::size_t i = 5; i < spirv.size() && (spirv[i] >> 16); i += spirv[i] >> 16) {
+        const std::uint32_t op = spirv[i] & 0xffff;
+        if (op == spv::OpDecorate && (spirv[i] >> 16) == 4 && spirv[i + 2] == spv::DecSpecId && spirv[i + 3] == id) return true;
+        if (op == spv::OpTypeVoid) return false;
+    }
+    return false;
+}
+// gcn::kWideTargetSpecId for a pipeline with these colour targets: all but the
+// fixed-point ones. Those clamp what a pixel shader writes to [-1, 1] before
+// they blend or store it (VkBlendOp), so a value past half's largest, 65504,
+// reaches them as 65504 does. A location without a target keeps its bit: it
+// costs nothing, the driver drops what is written there.
+std::uint32_t wide_targets(const std::vector<VkFormat>& formats) {
+    std::uint32_t wide = 0xff;
+    for (std::size_t t = 0; t < formats.size() && t < 8; ++t) {
+        switch (formats[t]) {
+        case VK_FORMAT_R8_UNORM:
+        case VK_FORMAT_R8_SNORM:
+        case VK_FORMAT_R8_SRGB:
+        case VK_FORMAT_R8G8_UNORM:
+        case VK_FORMAT_R8G8_SNORM:
+        case VK_FORMAT_R8G8_SRGB:
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_R8G8B8A8_SNORM:
+        case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_B8G8R8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_SNORM:
+        case VK_FORMAT_B8G8R8A8_SRGB:
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        case VK_FORMAT_R5G6B5_UNORM_PACK16:
+        case VK_FORMAT_B5G6R5_UNORM_PACK16:
+        case VK_FORMAT_R16_UNORM:
+        case VK_FORMAT_R16_SNORM:
+        case VK_FORMAT_R16G16_UNORM:
+        case VK_FORMAT_R16G16_SNORM:
+        case VK_FORMAT_R16G16B16A16_UNORM:
+        case VK_FORMAT_R16G16B16A16_SNORM: wide &= ~(1u << t); break;
+        default: break;
+        }
+    }
+    return wide;
+}
 
 // `vertex_formats`: 48 specialization words for the vertex shader, for an
 // optimized relink (relink_pipeline) - 16 vertex-format descriptors
@@ -8800,7 +9542,12 @@ VkPipeline pre_raster_library(const ShaderStage& vs, const ShaderStage& gs, VkPo
     const std::uint32_t state[2] = {static_cast<std::uint32_t>(polygon_mode), depth_clamp ? 1u : 0u};
     key = fnv1a(state, sizeof(state), key);
     key = fnv1a(set_layouts, 2 * sizeof(VkDescriptorSetLayout), key);  // every library of a pipeline uses its full layout
-    if (tess) {
+    key = fnv1a(&layout, sizeof(layout), key);                          // (its pushed set's too: the uniform or the storage layout)
+    if (tess && tess->content) {
+        // A native hull pipeline's: by what its stages are, and its layout's set 4.
+        const std::uint64_t t[2] = {tess->content, tess->control_points};
+        key = fnv1a(t, sizeof(t), key ^ 0x7e56000000000000ull);
+    } else if (tess) {
         // The generated modules are made once each and never destroyed
         // (tess_tcs_module, tess_passthrough_module, the stage cache's LS), so
         // their handles name them for this process's library map.
@@ -8979,14 +9726,16 @@ std::string ps_wave_census(bool changed_only) {
 // fragment output library has them), so it is keyed by the shader and its set
 // layout alone, and can be compiled before any draw uses it (step 4). `layout`
 // is the pipeline layout: the shared vertex-shader set layout and `ps_set`.
-// `w3`: 16 indexed loads' words 3 then their 16 strides as the pixel shader's
-// specialization constants (gcn::kCbW3SpecId, gcn::kCbStrideSpecId), for an
-// optimized relink; null keeps the defaults.
+// `w3`: 16 indexed loads' words 3, their 16 strides and the wide colour targets
+// as the pixel shader's specialization constants (gcn::kCbW3SpecId,
+// gcn::kCbStrideSpecId, gcn::kWideTargetSpecId), for an optimized relink; null
+// keeps the defaults.
 VkPipeline fragment_library(const gcn::TranslateResult& meta, VkShaderModule module, VkDescriptorSetLayout ps_set, VkPipelineLayout layout,
                             const std::uint32_t* w3 = nullptr, bool keep = true) {
     std::uint64_t fs_key = fnv1a(meta.spirv.data(), meta.spirv.size() * 4, module ? 1 : 2);
     fs_key = fnv1a(&ps_set, sizeof(ps_set), fs_key);
-    if (w3) fs_key = fnv1a(w3, 32 * sizeof(std::uint32_t), fs_key ^ 0x3bec000000000000ull);
+    fs_key = fnv1a(&layout, sizeof(layout), fs_key);  // its pipeline layout: the uniform or the storage layout's pushed set; a native hull pipeline's has set 4
+    if (w3) fs_key = fnv1a(w3, 33 * sizeof(std::uint32_t), fs_key ^ 0x3bec000000000000ull);
     return pipeline_library(kLibFragment, fs_key, "fragment shader", meta.spirv.size(), [&] {
         VkPipelineShaderStageCreateInfo si{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         si.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -8995,12 +9744,13 @@ VkPipeline fragment_library(const gcn::TranslateResult& meta, VkShaderModule mod
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave{};
         const bool sized = module && fragment_stage_wave(meta, si, wave);
         static const auto w3_entries = [] {
-            std::array<VkSpecializationMapEntry, 32> e{};
+            std::array<VkSpecializationMapEntry, 33> e{};
             for (std::uint32_t k = 0; k < 16; ++k) e[k] = {gcn::kCbW3SpecId + k, k * 4, 4};
             for (std::uint32_t k = 0; k < 16; ++k) e[16 + k] = {gcn::kCbStrideSpecId + k, (16 + k) * 4, 4};
+            e[32] = {gcn::kWideTargetSpecId, 32 * 4, 4};
             return e;
         }();
-        const VkSpecializationInfo spec{32, w3_entries.data(), 32 * sizeof(std::uint32_t), w3};
+        const VkSpecializationInfo spec{33, w3_entries.data(), 33 * sizeof(std::uint32_t), w3};
         if (w3) si.pSpecializationInfo = &spec;
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -9032,6 +9782,48 @@ VkPipeline fragment_library(const gcn::TranslateResult& meta, VkShaderModule mod
     }, keep);
 }
 
+// The counting stage's fragment-shader library (occlusion.cpp, counted by
+// fragments; shaders/occlusion_count.frag): what fragment_library makes for a
+// pixel shader - the same dynamic state, so a pipeline linked with it takes the
+// draw's values as the draw's own pipeline does - with that stage, which reads
+// no set. One for each pipeline layout it is linked under.
+VkPipeline count_fragment_library(VkPipelineLayout layout) {
+    std::uint32_t sink[2] = {};
+    const VkShaderModule module = occlusion_count_stage(sink);
+    if (!module) return VK_NULL_HANDLE;
+    const std::uint64_t key = fnv1a(&layout, sizeof(layout), fnv1a(sink, sizeof(sink), 0x6f6363636f756e74ull));
+    return pipeline_library(kLibFragment, key, "fragment shader (the counting stage)", 0, [&] {
+        VkPipelineShaderStageCreateInfo si{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        si.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        si.module = module;
+        si.pName = "main";
+        const VkSpecializationMapEntry entries[2] = {{0, 0, 4}, {1, 4, 4}};
+        const VkSpecializationInfo spec{2, entries, sizeof(sink), sink};
+        si.pSpecializationInfo = &spec;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        VkDynamicState dyn[11] = {VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,   VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+                                  VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,         VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                                  VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE,
+                                  VK_DYNAMIC_STATE_DEPTH_BOUNDS};
+        std::uint32_t ndyn = g.has_depth_bounds ? 10 : 8;
+        if (g.vrs) dyn[ndyn++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;  // as fragment_library's
+        VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dsi.dynamicStateCount = ndyn;
+        dsi.pDynamicStates = dyn;
+        VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gpci.stageCount = 1;
+        gpci.pStages = &si;
+        gpci.pMultisampleState = &ms;
+        gpci.pDepthStencilState = &ds;
+        gpci.pDynamicState = &dsi;
+        gpci.layout = layout;
+        VkPipelineRenderingCreateInfo no_formats{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        return create_library(gpci, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT, &no_formats);
+    });
+}
+
 // ---- per-shader compiles, step 4 (BBHOST_PRECOMPILE=0 turns it off) ----
 // When GX creates a pixel shader, a worker translates it with what its binary
 // says (stage registers, flat inputs from its semantic table, image dimensions
@@ -9060,8 +9852,22 @@ struct PrecompileJob {
     // caches only, nothing kept in this run (precompile_ps, precompile_vs).
     bool sweep = false;
     // Type 1: the vertex shader's clip-varying twin alone, queued behind every
-    // other job by its own compile (Precompiler::later).
+    // other job by its own compile (Precompiler::later). Type 2 with
+    // clip_discard: the pixel shader's twin for a vertex shader with clip
+    // distances it is drawn with (queue_ps_clip_twins).
     bool twin = false;
+    std::uint32_t clip_discard = 0;
+    // Type 10 (the hull prebuild's recipe shadow, shadow_recipe): the draw's content key's parts (ContentParts).
+    std::shared_ptr<const void> shadow_parts;
+    // The load it was queued for (precompile_job_load): a loading screen's
+    // number while one is up - the shaders that load made go ahead of the
+    // older jobs, and so do their twins, and the loading screen's wait
+    // (engine/loading.cpp) ends when they are done - or, with
+    // BBHOST_LOAD_HOLD_BOOT=1, the first load's for what the start queued
+    // before it. 0: none.
+    std::uint64_t load = 0;
+    bool front = false;  // queued ahead of the older jobs (while its loading screen was up)
+    bool boot = false;   // the start's, counted as the first load's (BBHOST_LOAD_HOLD_BOOT)
     // An optimized relink (queue_library_relink): the pipeline, its libraries and layout.
     GfxPipeline* relink = nullptr;
     VkPipeline libraries[4] = {};
@@ -9080,6 +9886,7 @@ struct PrecompileJob {
     std::uint32_t w3[2][16] = {};
     std::uint32_t stride[2][16] = {};
     std::uint16_t w3_mask[2] = {};
+    std::uint32_t wide_targets = 0xff;  // and its pixel shader's wide colour targets (gcn::kWideTargetSpecId)
 };
 struct PrecompileRecord {  // what a pixel shader was compiled with
     std::uint32_t rsrc1 = 0, rsrc2 = 0, ps_input_ena = 0, flat_mask = 0;
@@ -9104,7 +9911,7 @@ struct Precompiler {
     // Optimized relinks, for the command processor to swap in (apply_relinks_locked).
     std::vector<std::pair<GfxPipeline*, VkPipeline>> relinked;  // under mu
     std::atomic<std::uint64_t> relinks_queued{0}, relinks_done{0}, relinks_failed{0}, relink_us{0}, relinks_adopted{0};
-    std::atomic<std::uint64_t> relinks_specialized{0}, relink_spec_failed{0}, relinks_w3{0};
+    std::atomic<std::uint64_t> relinks_specialized{0}, relink_spec_failed{0}, relinks_w3{0}, relinks_narrow{0};
     // Vertex shaders (step 6d), by name: what each was compiled with.
     struct VsRecord {
         std::uint32_t rsrc1 = 0, rsrc2 = 0, out_cntl = 0;
@@ -9114,6 +9921,16 @@ struct Precompiler {
         bool failed = false;
     };
     std::unordered_map<std::string, VsRecord> vs_records;       // under mu
+    // Under mu: the vertex shaders with clip distances precompile_vs met, by
+    // name - how many distances and the last param they export - and the
+    // pixel shaders' clip twins queued, by name and clip_discard.
+    struct ClipVs {
+        std::uint32_t count = 0;
+        int used = -1;
+    };
+    std::unordered_map<std::string, ClipVs> clip_vs;
+    std::unordered_set<std::string> clip_twins;
+    std::atomic<std::uint64_t> clip_twins_queued{0}, clip_twins_built{0}, clip_twins_failed{0};
     std::unordered_set<std::uint64_t> vs_stage_keys;            // under mu
     std::atomic<std::uint64_t> vs_queued{0}, vs_done{0}, vs_failed{0}, vs_translate_us{0}, vs_library_us{0}, vs_stage_hits{0};
     std::uint64_t vs_miss_not_ready = 0, vs_miss_queued = 0, vs_miss_compiling = 0, vs_miss_failed = 0, vs_miss_path = 0, vs_miss_comp = 0, vs_miss_rsrc = 0, vs_miss_out_cntl = 0,
@@ -9128,6 +9945,14 @@ struct Precompiler {
     // `limit` wait on park_cv.
     std::condition_variable park_cv;
     int limit = 0, boot = 0, steady = 0;  // under mu
+    // Under mu: by load (PrecompileJob::load), the jobs it queued that are not
+    // done yet, and all it queued - what the loading screen's wait waits for.
+    std::unordered_map<std::uint64_t, std::size_t> own_pending, own_queued;
+    // Under mu: of them, the start's (PrecompileJob::boot), not done yet.
+    std::unordered_map<std::uint64_t, std::size_t> boot_pending;
+    // Under mu: fewer workers until then (BBHOST_LOAD_HOLD_QUIET_S, after a
+    // wait's end), so the jobs it left do not take the first frames' CPU.
+    std::chrono::steady_clock::time_point quiet_until{};
     // A run of jobs from the queue's first one to the workers' next idle
     // moment, for the "idle" line: how long the start's compiles took.
     bool busy = false;                                       // under mu
@@ -9140,6 +9965,8 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job);
 void precompile_manifest(const ManifestStage& m);
 void relink_pipeline(Precompiler& w, const PrecompileJob& job);
 void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& recipe);
+void shadow_recipe(const PrecompileJob& job);  // the hull prebuild's recipe shadow (job type 10)
+void hull_prebuild_job(Precompiler& w, const PrecompileJob& job);  // the hull prebuild (job type 11)
 // A plugin's look made ahead (look_prewarm): its generation, and its twins
 // built, failed and skipped (a newer look's took over), with their worker time.
 std::atomic<std::uint32_t> g_look_gen{0};
@@ -9152,7 +9979,32 @@ void sweep_limit_update();
 // compile (up to 16, as his preload builds); in game a quarter of them do, as
 // before. Set by precompile_boost_update (host_gpu_set_loading,
 // host_gpu_world_reached).
+bool precompile_nice() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_PRECOMPILE_NICE");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
 std::atomic<bool> g_precompile_boost{true};
+// The workers to run (under mu): a quarter of the steady count for the quiet
+// time after a loading screen's wait (precompile_quiet), else the start's and
+// the loading screens' boost or the steady count.
+// BBHOST_PRECOMPILE_WORLD=<n> (a test switch): n workers in the world (the
+// loading screens and the start keep theirs) - 0: none, what is queued waits
+// for the next loading screen, as bb-hlsl's compiles do on an integrated GPU
+// (whose power budget the CPU shares); a draw that needs a shader still
+// queued translates it itself.
+const int g_precompile_world_threads = [] {
+    const char* e = std::getenv("BBHOST_PRECOMPILE_WORLD");
+    return e && *e ? std::max(0, std::atoi(e)) : -1;
+}();
+int precompile_limit_locked(const Precompiler& w) {
+    if (g_precompile_world_threads >= 0 && !g_precompile_boost.load()) return std::min(g_precompile_world_threads, w.boot);
+    if (w.quiet_until != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() < w.quiet_until)
+        return std::max(1, w.steady / 4);
+    return g_precompile_boost.load() ? w.boot : w.steady;
+}
 std::atomic<Precompiler*> g_precompiler{nullptr};
 std::atomic<std::uint64_t> g_precompile_jobs_done{0};  // the compile session's progress
 const auto g_process_start = std::chrono::steady_clock::now();
@@ -9176,7 +10028,7 @@ Precompiler& precompiler() {
             // has set the flag already, and one that finds it sets the limit.
             std::lock_guard<std::mutex> lk(w->mu);
             g_precompiler.store(w);
-            w->limit = g_precompile_boost.load() ? w->boot : w->steady;
+            w->limit = precompile_limit_locked(*w);
         }
         host_log("render: precompile workers: %d until the first in-game frame and while loading, %d in game "
                  "(BBHOST_PRECOMPILE_BOOT_THREADS, BBHOST_PRECOMPILE_THREADS)", w->boot, w->steady);
@@ -9203,6 +10055,11 @@ Precompiler& precompiler() {
             std::thread([w, i] {
                 t_pipeline_worker = true;
                 host_thread_set_name("bb-compile");
+                // Below the game's threads and the command processor's: what a loading screen's wait left takes
+                // the CPU the first frames leave. (Set once: Linux lets a thread raise its nice value, not lower
+                // it again. A held loading screen's game threads are idle, so the wait itself is not slower.)
+                // BBHOST_PRECOMPILE_NICE=0: the normal priority.
+                if (precompile_nice()) host_thread_below_normal();
                 for (;;) {
                     PrecompileJob job;
                     {
@@ -9256,6 +10113,10 @@ Precompiler& precompiler() {
                         precompile_manifest(*job.manifest);
                     } else if (job.type == 8) {
                         replay_recipe(*w, job.recipe);
+                    } else if (job.type == 10) {
+                        shadow_recipe(job);
+                    } else if (job.type == 11) {
+                        hull_prebuild_job(*w, job);
                     } else if (job.type == 9) {
                         const ComputeRecipe& c = *job.compute;
                         (precompile_compute_recorded(c.name, c.words, c.rsrc1, c.rsrc2, c.threads, c.dims, c.modes) ? g_pmanifest.compute_built
@@ -9267,6 +10128,14 @@ Precompiler& precompiler() {
                     g_precompile_jobs_done.fetch_add(1, std::memory_order_relaxed);
                     std::lock_guard<std::mutex> lk(w->mu);
                     if (--w->running[job.name] == 0) w->running.erase(job.name);
+                    if (job.load) {
+                        auto own = w->own_pending.find(job.load);
+                        if (own != w->own_pending.end() && own->second) --own->second;
+                        if (job.boot) {
+                            auto boot = w->boot_pending.find(job.load);
+                            if (boot != w->boot_pending.end() && boot->second) --boot->second;
+                        }
+                    }
                     ++w->burst_jobs;
                     ++w->burst_type[job.type == 9 ? 4 : job.type >= 0 && job.type <= 8 ? job.type : 2];
                     if (w->busy && w->jobs.empty() && w->later.empty() && w->running.empty()) {
@@ -9295,11 +10164,76 @@ Precompiler& precompiler() {
     }();
     return *p;
 }
+// On by default on a discrete GPU, off on an integrated one: `name`=1 or =0
+// sets it anywhere.
+// Asked once the device is known (a job's, a compile's), and kept.
+bool on_discrete_by_default(const char* name, std::atomic<int>& v) {
+    int k = v.load(std::memory_order_relaxed);
+    if (k >= 0) return k != 0;
+    if (const char* e = std::getenv(name); e && *e) {
+        k = e[0] == '1' ? 1 : 0;
+    } else {
+        if (!g.phys) return false;  // no device yet: asked again
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(g.phys, &props);
+        k = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1 : 0;
+    }
+    v.store(k, std::memory_order_relaxed);
+    return k != 0;
+}
+// A job's load (PrecompileJob::load) and where it goes: while a loading screen
+// is up, that load's number and the front; before the first in-game frame,
+// with the boot rule on and few pipelines recorded, the next load's at the
+// back; otherwise none.
+// The boot rule (BBHOST_LOAD_HOLD_BOOT): a cold start's first load also waits
+// for what the start builds (precompile_start_cold) - the pipelines earlier
+// runs and the shipped list recorded, which are what the world's first frames
+// draw. With few of them (kRecordedEnough: a first start without the list)
+// the shaders GX creates stand for them; =all: those too, however many are
+// recorded. On by default on a discrete GPU - the RTX 4070's exclusive
+// rounds: a 10 s cap at the knee of its curve, warm loads unchanged - and off
+// on an integrated one: on the Steam Deck at 15 W its 10 s more of loading
+// screen took only ~0.3 s of hitches off the first two areas.
+bool load_hold_boot_all() {
+    static const bool all = [] {
+        const char* e = std::getenv("BBHOST_LOAD_HOLD_BOOT");
+        return e && std::strcmp(e, "all") == 0;
+    }();
+    return all;
+}
+bool load_hold_boot() {
+    static std::atomic<int> v{-1};
+    return load_hold_boot_all() || on_discrete_by_default("BBHOST_LOAD_HOLD_BOOT", v);
+}
+constexpr std::size_t kRecordedEnough = 256;
+std::atomic<std::size_t> g_start_recorded{0};  // the pipelines the start queued from the manifest and the shipped list
+// The start's job, the next loading screen's own: the first in-game load's. Under w.mu.
+void precompile_boot_own(Precompiler& w, PrecompileJob& job) {
+    job.load = precompile_load_seq() + 1;
+    job.boot = true;
+    ++w.boot_pending[job.load];
+    ++w.own_pending[job.load];
+    ++w.own_queued[job.load];
+}
+void precompile_queue_own(Precompiler& w, PrecompileJob job) {  // under w.mu
+    if (precompile_loading_now()) {
+        job.load = precompile_load_seq();
+        job.front = true;
+        ++w.own_pending[job.load];
+        ++w.own_queued[job.load];
+    } else if (load_hold_boot() && !world_reached() &&
+               (load_hold_boot_all() || g_start_recorded.load(std::memory_order_relaxed) < kRecordedEnough)) {
+        precompile_boot_own(w, job);
+    }
+    if (job.front) w.jobs.push_front(std::move(job));
+    else w.jobs.push_back(std::move(job));
+}
 void queue_ps_precompile(std::string name, std::vector<std::uint8_t> container) {
     Precompiler& w = precompiler();
     {
         std::lock_guard<std::mutex> lk(w.mu);
-        w.jobs.push_back({std::move(name), std::move(container)});
+        PrecompileJob job{std::move(name), std::move(container)};
+        precompile_queue_own(w, std::move(job));
     }
     w.queued.fetch_add(1, std::memory_order_relaxed);
     w.cv.notify_one();
@@ -9318,7 +10252,8 @@ void queue_vs_precompile(std::string name, std::vector<std::uint8_t> container) 
     Precompiler& w = precompiler();
     {
         std::lock_guard<std::mutex> lk(w.mu);
-        w.jobs.push_back({std::move(name), std::move(container), 1, 0});
+        PrecompileJob job{std::move(name), std::move(container), 1, 0};
+        precompile_queue_own(w, std::move(job));
     }
     w.vs_queued.fetch_add(1, std::memory_order_relaxed);
     w.cv.notify_one();
@@ -9336,7 +10271,7 @@ void precompile_boost_update(const char* why) {
     {
         std::lock_guard<std::mutex> lk(w->mu);
         from = w->limit;
-        w->limit = g_precompile_boost.load() ? w->boot : w->steady;
+        w->limit = precompile_limit_locked(*w);
         to = w->limit;
         waiting = w->jobs.size();
     }
@@ -9391,6 +10326,7 @@ void queue_library_relink(GfxPipeline& pl, const gcn::StageParams params[2]) {
     job.depth_clamp = pl.relink_clamp;
     job.gl_clip = pl.relink_gl_clip;
     job.raster_discard = pl.relink_discard;
+    job.wide_targets = pl.relink_wide;
     if (g_relink_w3 && !pl.tess_hw && pl.lean) {
         for (int st = 0; st < 2; ++st) {
             const gcn::TranslateResult& meta = st ? pl.ps.meta() : pl.vs.meta();
@@ -9435,6 +10371,62 @@ void queue_library_relink(GfxPipeline& pl, const gcn::StageParams params[2]) {
     w.relinks_queued.fetch_add(1, std::memory_order_relaxed);
     w.cv.notify_one();
 }
+// (test) BBHOST_PIPELINE_BLOB for a relink: its pre-rasterization library
+// built again with the relink's specialization into an empty cache
+// (<pipeline>-<n>-prerast.bin), then the optimized link of the same libraries
+// with that one into the same cache (<pipeline>-<n>-link.bin); the vertex
+// stage's SPIR-V (-vs.spv) and the specialization words (.txt) beside them.
+void write_relink_blobs(const PrecompileJob& job, const VkPipeline libraries[4], const std::uint32_t* words) {
+    static std::atomic<int> seq{0};
+    const GfxPipeline& pl = *job.relink;
+    const std::string base = pl.name + (pl.lean ? "-lean-" : "-") + std::to_string(seq.fetch_add(1));
+    blob_words_write(pl.vs.meta().spirv, base + "-vs.spv");
+    if (pl.ps.module) blob_words_write(pl.ps.meta().spirv, base + "-ps.spv");
+    const VkPipelineCache c = blob_cache_new();
+    if (!c) return;
+    VkPipeline lib = VK_NULL_HANDLE;
+    {
+        t_blob_cache = c;
+        lib = pre_raster_library(pl.vs, pl.gs, job.polygon_mode, job.depth_clamp, job.layout, pl.set_layouts, nullptr, words, true, job.raster_discard,
+                                 job.gl_clip);
+        t_blob_cache = VK_NULL_HANDLE;
+    }
+    const std::size_t prerast = lib ? blob_cache_write(c, base + "-prerast") : 0;
+    std::size_t link = 0;
+    if (lib) {
+        VkPipeline libs[4] = {libraries[0], lib, libraries[2], libraries[3]};
+        VkPipelineLibraryCreateInfoKHR lci{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
+        lci.libraryCount = 4;
+        lci.pLibraries = libs;
+        VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gpci.pNext = &lci;
+        gpci.flags = VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT;
+        gpci.layout = job.layout;
+        VkPipeline p = VK_NULL_HANDLE;
+        if (vkCreateGraphicsPipelines(g.device, c, 1, &gpci, nullptr, &p) == VK_SUCCESS) {
+            link = blob_cache_write(c, base + "-link");
+            vkDestroyPipeline(g.device, p, nullptr);
+        }
+        vkDestroyPipeline(g.device, lib, nullptr);
+    }
+    vkDestroyPipelineCache(g.device, c, nullptr);
+    std::string spec;
+    for (int k = 0; k < 48 && words; ++k) {
+        char b[16];
+        std::snprintf(b, sizeof(b), "%s%08x", k % 16 ? " " : k ? " | " : "", words[k]);
+        spec += b;
+    }
+    if (FILE* f = std::fopen(("build/pipeline-blob/" + base + ".txt").c_str(), "w")) {
+        std::fprintf(f, "%s%s: prerast %zu bytes, link %zu bytes; formats %d, w3 masks %04x %04x, polygon %d clamp %d discard %d gl_clip %d, "
+                     "vs spirv %zu words, gs %d\nspec (formats | words 3 | strides): %s\n",
+                     pl.name.c_str(), pl.lean ? " (no-fallback)" : "", prerast, link, job.specialize_formats ? 1 : 0, job.w3_mask[0], job.w3_mask[1],
+                     static_cast<int>(job.polygon_mode), job.depth_clamp ? 1 : 0, job.raster_discard ? 1 : 0, job.gl_clip ? 1 : 0,
+                     pl.vs.meta().spirv.size(), pl.gs.module ? 1 : 0, words ? spec.c_str() : "(none)");
+        std::fclose(f);
+    }
+    host_log("render: pipeline %s%s: its code from an empty pipeline cache in build/pipeline-blob/%s-*.bin (prerast %zu, link %zu bytes)",
+             pl.name.c_str(), pl.lean ? " (no-fallback)" : "", base.c_str(), prerast, link);
+}
 // The optimized relink a job describes, built here; null when it failed.
 VkPipeline relink_build(Precompiler& w, const PrecompileJob& job) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -9444,8 +10436,9 @@ VkPipeline relink_build(Precompiler& w, const PrecompileJob& job) {
     // graphics shader modules are never destroyed.
     const GfxPipeline& pl = *job.relink;
     const RunOnlyCache run_only(pl.hlsl_salted);
-    if (job.specialize_formats || job.w3_mask[0]) {
-        std::uint32_t words[48] = {};
+    std::uint32_t words[48] = {};  // (test) kept for BBHOST_PIPELINE_BLOB
+    const bool vs_spec = (job.specialize_formats || job.w3_mask[0]) && !pl.tess_hw;
+    if (vs_spec) {
         if (job.specialize_formats) std::copy(job.vertex_formats, job.vertex_formats + 16, words);
         std::copy(job.w3[0], job.w3[0] + 16, words + 16);
         std::copy(job.stride[0], job.stride[0] + 16, words + 32);
@@ -9457,10 +10450,12 @@ VkPipeline relink_build(Precompiler& w, const PrecompileJob& job) {
             w.relink_spec_failed.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    if (job.w3_mask[1]) {
-        std::uint32_t words[32] = {};
+    if (job.w3_mask[1] || job.wide_targets != 0xff) {
+        std::uint32_t words[33] = {};
         std::copy(job.w3[1], job.w3[1] + 16, words);
         std::copy(job.stride[1], job.stride[1] + 16, words + 16);
+        words[32] = job.wide_targets;
+        if (job.wide_targets != 0xff) w.relinks_narrow.fetch_add(1, std::memory_order_relaxed);
         if (const VkPipeline fs = fragment_library(pl.ps.meta(), pl.ps.module, pl.set_layouts[1], job.layout, words)) {
             libraries[2] = fs;
         } else {
@@ -9490,6 +10485,7 @@ VkPipeline relink_build(Precompiler& w, const PrecompileJob& job) {
         w.relinks_failed.fetch_add(1, std::memory_order_relaxed);
         return VK_NULL_HANDLE;
     }
+    if (pipeline_blob_wanted(job.relink->name)) write_relink_blobs(job, libraries, vs_spec ? words : nullptr);  // (test)
     return p;
 }
 void relink_pipeline(Precompiler& w, const PrecompileJob& job) {
@@ -9554,11 +10550,105 @@ static void run_compare_log();
 namespace {
 void replan_recorded_vertex_input(gpu::VertexInputPlan& p, bool tess_native);  // defined with pack_vertex_input
 }  // namespace
+namespace {
+namespace cb_census {
+void report();  // (BBHOST_CB_CENSUS, below resolve_stage_buffers)
+}  // namespace cb_census
+bool uniform_compare_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("BBHOST_CB_UNIFORM");
+        return e && std::strcmp(e, "compare") == 0;
+    }();
+    return v;
+}
+std::atomic<std::uint64_t> g_ucmp_draws{0}, g_ucmp_bindings{0}, g_ucmp_same{0}, g_ucmp_differ{0}, g_ucmp_shape{0}, g_ucmp_not{0}, g_ucmp_past{0};
+void uniform_compare_report() {
+    const auto u = [](const std::atomic<std::uint64_t>& a) { return static_cast<unsigned long long>(a.load()); };
+    host_log("render: uniform compare (BBHOST_CB_UNIFORM=compare): %llu of %llu draws checked, %llu uniform bindings: their storage "
+             "binding's bytes from its first %llu (%llu not), in the copies' ring the guest's bytes %llu, differing %llu, not compared %llu "
+             "(not in the ring, or a GPU write or copy-back over them); constant offsets past the V#'s range %llu times",
+             u(g_ucmp_draws) / 16 + (u(g_ucmp_draws) % 16 ? 1 : 0), u(g_ucmp_draws), u(g_ucmp_bindings), u(g_ucmp_bindings) - u(g_ucmp_shape),
+             u(g_ucmp_shape), u(g_ucmp_same), u(g_ucmp_differ), u(g_ucmp_not), u(g_ucmp_past));
+}
+
+// Constant buffers as uniform buffers (gcn::cb_uniform_mask): the draws that pushed some, and the lean variants a draw
+// could not bind because a uniform buffer's first byte was off the device's uniform-offset step (its translation drew).
+// The pushes are counted by each drawing thread on its own (the command processor and the run workers draw at once:
+// one shared counter's cache line moving between them every draw lengthened their draws), summed for the report.
+struct UniformCounts {
+    std::atomic<std::uint64_t> draws{0}, bindings{0};  // written by their thread alone: a load and a store, no locked add
+    UniformCounts* next = nullptr;
+};
+std::atomic<UniformCounts*> g_uniform_counts{nullptr};
+thread_local UniformCounts* t_uniform_counts = nullptr;
+std::atomic<std::uint64_t> g_uniform_misfits{0};
+std::atomic<std::uint64_t> g_uniform_short{0};  // note_uniform_short
+// BBHOST_CB_STORAGE_LEAN=0: a lean draw with a uniform buffer it cannot bind as one draws with its translation, as before
+// the storage lean variant (GfxPipeline::lean_storage_variant), which draws it otherwise.
+const bool g_cb_storage_lean = [] {
+    const char* e = std::getenv("BBHOST_CB_STORAGE_LEAN");
+    return !(e && e[0] == '0');
+}();
+std::atomic<std::uint64_t> g_storage_lean_draws{0};  // drawn with it (counted with BBHOST_TOOLING=1)
+__attribute__((noinline)) UniformCounts& uniform_counts_made() {
+    UniformCounts* const c = new UniformCounts;  // kept to the exit: the report sums every thread's
+    c->next = g_uniform_counts.load(std::memory_order_relaxed);
+    while (!g_uniform_counts.compare_exchange_weak(c->next, c, std::memory_order_release, std::memory_order_relaxed)) {
+    }
+    t_uniform_counts = c;
+    return *c;
+}
+std::pair<std::uint64_t, std::uint64_t> uniform_counts_sum() {
+    std::uint64_t draws = 0, bindings = 0;
+    for (const UniformCounts* c = g_uniform_counts.load(std::memory_order_acquire); c; c = c->next) {
+        draws += c->draws.load(std::memory_order_relaxed);
+        bindings += c->bindings.load(std::memory_order_relaxed);
+    }
+    return {draws, bindings};
+}
+// The draws whose lean variant was refused for mixing a uniform-reading stage with one that does not fit the uniform
+// layout (their fallback drew): by pipeline, each named at its first such draw.
+std::mutex g_uniform_refused_mu;
+std::map<std::string, std::uint64_t> g_uniform_refused;  // under g_uniform_refused_mu
+__attribute__((noinline)) void note_uniform_refused_draw(const std::string& name) {
+    std::lock_guard<std::mutex> lk(g_uniform_refused_mu);
+    if (g_uniform_refused[name]++ == 0)
+        host_log("render: pipeline %s draws its fallback: its lean variant mixes a stage that reads uniform buffers with one that does not fit "
+                 "the uniform layout (flip %llu; %zu such pipelines so far)",
+                 name.c_str(), static_cast<unsigned long long>(hle_video_flip_count()), g_uniform_refused.size());
+}
+void uniform_refused_report() {
+    std::lock_guard<std::mutex> lk(g_uniform_refused_mu);
+    std::vector<std::pair<std::uint64_t, std::string>> v;
+    std::uint64_t draws = 0;
+    for (const auto& [n, c] : g_uniform_refused) v.emplace_back(c, n), draws += c;
+    std::sort(v.rbegin(), v.rend());
+    std::string top;
+    for (std::size_t k = 0; k < v.size() && k < 10; ++k) top += " " + v[k].second + "=" + std::to_string(v[k].first);
+    host_log("render: lean variants refused for the uniform layout: %zu pipelines, their fallbacks drew %llu draws%s%s", v.size(),
+             static_cast<unsigned long long>(draws), v.empty() ? "" : "; the most:", top.c_str());
+}
+void note_uniform_draw(std::uint32_t bits) {
+    UniformCounts& c = t_uniform_counts ? *t_uniform_counts : uniform_counts_made();
+    c.draws.store(c.draws.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    c.bindings.store(c.bindings.load(std::memory_order_relaxed) + static_cast<std::uint64_t>(__builtin_popcount(bits)), std::memory_order_relaxed);
+}
+__attribute__((noinline)) void note_uniform_misfit(const gpu::GfxPipeline& v, const std::uint32_t ok[2]) {
+    if (g_uniform_misfits.fetch_add(1, std::memory_order_relaxed) < 8) {
+        host_log("render: pipeline %s: a uniform buffer's first byte is off the %llu-byte step (uniform VS 0x%x of 0x%x, PS 0x%x of 0x%x): "
+                 "its translation draws",
+                 v.name.c_str(), static_cast<unsigned long long>(gpu::g.ubo_align), ok[0] & v.cb_uniform[0], v.cb_uniform[0],
+                 ok[1] & v.cb_uniform[1], v.cb_uniform[1]);
+    }
+}
+
+}  // namespace
+
 namespace gpu {
 namespace {
 void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& recipe) {
     const PipelineRecipe& r = *recipe;
-    if (r.derived && r.look_gen != g_look_gen.load(std::memory_order_relaxed)) {
+    if (r.derived && !r.hull_prebuild && r.look_gen != g_look_gen.load(std::memory_order_relaxed)) {
         g_look_prewarm[2].fetch_add(1, std::memory_order_relaxed);  // a newer look's prewarm took over
         return;
     }
@@ -9597,7 +10687,7 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
             o.stage = gcn::Stage::Pixel;
             o.rsrc1 = r.s.ps_rsrc1;
             o.rsrc2 = r.s.ps_rsrc2;
-            note_ps_early_tests(r.ps_words, translate_cached(prog, o).spirv);
+            note_ps_early_tests(r.ps_words, translate_cached(prog, o, TranslationUse::kPaths));
         }
     }
     t_replaying = true;
@@ -9608,6 +10698,7 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
     t_tess_ls_fetch = r.has_ls_fetch ? &r.ls_fetch : nullptr;
     t_gs_programs[0] = r.has_gs ? &r.gs_es : nullptr;
     t_gs_programs[1] = r.has_gs ? &r.gs_copy : nullptr;
+    pl->cb_storage = r.cb_storage;
     build_gfx_pipeline(*pl, s, r.vs_words, r.fetch_words, r.ps_words, r.vs_name, r.ps_name, r.vs_dims, r.ps_dims, r.vs_modes, r.ps_modes,
                        r.cb_no_fallback, vi, false, r.layout_only);
     bool ok = !pl->failed && create_gfx_pipeline(*pl, s, vi, r.fetch_words.size());
@@ -9620,7 +10711,7 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
     ok = ok && key != 0 && pl->pipeline;
     // The host tessellator's LS passes the recorded draws ran: their compute
     // pipelines too, or a draw builds them on the command processor.
-    if (ok) ls_pass_prebuild(r);
+    if (ok && !(r.s.tess_native && !tess_native_async())) ls_pass_prebuild(r);  // a native hull pipeline's draws take no LS pass
     // Relinked here, with its first draw's specialization, so the draw takes
     // the optimized pipeline at once.
     if (ok && pl->library && pl->relink_pending && r.relink && g_library_relink) {
@@ -9635,6 +10726,7 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
         job.depth_clamp = pl->relink_clamp;
         job.gl_clip = pl->relink_gl_clip;
         job.raster_discard = pl->relink_discard;
+        job.wide_targets = pl->relink_wide;
         std::memcpy(job.w3, r.spec_w3, sizeof(job.w3));
         std::memcpy(job.stride, r.spec_stride, sizeof(job.stride));
         std::memcpy(job.w3_mask, r.spec_w3_mask, sizeof(job.w3_mask));
@@ -9662,8 +10754,10 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
             std::lock_guard<std::mutex> lk(g_pmanifest.mu);
             g_pmanifest.built.emplace(key, pl);
         }
-        g_look_prewarm[ok ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
-        g_look_prewarm_us.fetch_add(pl_us_since(t0), std::memory_order_relaxed);
+        if (!r.hull_prebuild) {
+            g_look_prewarm[ok ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+            g_look_prewarm_us.fetch_add(pl_us_since(t0), std::memory_order_relaxed);
+        }
         return;
     }
     g_pmanifest.build_us.fetch_add(pl_us_since(t0), std::memory_order_relaxed);
@@ -9718,63 +10812,146 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
 // whose numbers come from the draw's viewport and the camera: those are left
 // to their draws. At most 8 sets a run; a newer set skips what an older one
 // has not built yet.
-void look_prewarm(const float cells[6], bool pixel_cut) {
+// Under a plugin's 8-bit colour (scene_look_colour_8bit, the Bloodborne PS1's
+// default) the scene's colour targets are RGBA8, and a recipe the manifest
+// holds from a start without it - every one of the shipped list's - names
+// them as the float formats they were (RGBA16F, or the Performance patch's
+// R11G11B10F and R10G10B10A2). A twin copied with those is a pipeline no draw
+// asks for (the formats are in its key), built all the same - thousands of
+// them at a start, on the workers the game's own shaders and relinks wait for
+// - while the pipeline the draw does ask for was compiled at the draw, on the
+// command processor: the plugin's hitches and its slow first minutes (Kyo,
+// 2026-12-21). Which targets the patch reaches is the game's to say, so the
+// formats come from the draws: such a recipe waits for the first camera draw
+// that writes targets of its shape (`formats`: the draw's eight colour
+// formats), and its twin is made with that draw's.
+bool look_format_float(std::uint32_t f) {
+    return f == VK_FORMAT_R16G16B16A16_SFLOAT || f == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || f == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+           f == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+}
+bool look_format_8bit(std::uint32_t f) {
+    return f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB;
+}
+// The recipe names a target 8-bit colour may have changed.
+bool look_recipe_waits(const PipelineRecipe& rc) {
+    for (const std::uint32_t f : rc.color_format)
+        if (look_format_float(f)) return true;
+    return false;
+}
+// The recipe's targets are the draw's, as they are or as 8-bit colour makes them.
+bool look_recipe_fits(const PipelineRecipe& rc, const std::uint32_t formats[8]) {
+    for (int t = 0; t < 8; ++t) {
+        const std::uint32_t f = rc.color_format[t];
+        if (f != formats[t] && !(look_format_float(f) && look_format_8bit(formats[t]))) return false;
+    }
+    return true;
+}
+void look_prewarm(const float cells[6], bool pixel_cut, const std::uint32_t* formats = nullptr) {
     if (!pipeline_manifest_on() || !g_pmanifest.recording.load(std::memory_order_relaxed)) return;
     struct Seen {
         float cells[6];
-        bool pixel_cut;
+        bool pixel_cut, rgba8;
+        std::uint32_t gen;
+        std::vector<std::array<std::uint32_t, 8>> formats;  // the draws' shapes its waiting recipes were given
     };
     static std::mutex mu;
     static std::vector<Seen> seen;
+    const bool rgba8 = scene_look_colour_8bit();
     std::uint32_t gen = 0;
+    bool whole = false;  // the set's first sight: every recipe that does not wait
+    std::array<std::uint32_t, 8> shape{};
     {
         std::lock_guard<std::mutex> lk(mu);
-        for (const Seen& v : seen)
-            if (v.pixel_cut == pixel_cut && !std::memcmp(v.cells, cells, sizeof(v.cells))) return;
-        if (seen.size() >= 8) return;
-        Seen v{};
-        std::memcpy(v.cells, cells, sizeof(v.cells));
-        v.pixel_cut = pixel_cut;
-        seen.push_back(v);
-        gen = g_look_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+        Seen* at = nullptr;
+        for (Seen& v : seen)
+            if (v.pixel_cut == pixel_cut && v.rgba8 == rgba8 && !std::memcmp(v.cells, cells, sizeof(v.cells))) at = &v;
+        if (!at) {
+            if (seen.size() >= 8) return;
+            Seen v{};
+            std::memcpy(v.cells, cells, sizeof(v.cells));
+            v.pixel_cut = pixel_cut;
+            v.rgba8 = rgba8;
+            v.gen = g_look_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+            seen.push_back(v);
+            at = &seen.back();
+            whole = true;
+        }
+        gen = at->gen;
+        if (rgba8 && formats) {
+            std::copy(formats, formats + 8, shape.begin());
+            if (std::find(at->formats.begin(), at->formats.end(), shape) == at->formats.end() && at->formats.size() < 16)
+                at->formats.push_back(shape);
+            else
+                formats = nullptr;  // given already
+        } else {
+            formats = nullptr;
+        }
     }
+    if (!whole && !formats) return;
     // The copies off the command processor: the recipes' words are megabytes.
     std::array<float, 6> c;
     std::copy(cells, cells + 6, c.begin());
-    std::thread([c, pixel_cut, gen] {
-        std::vector<std::shared_ptr<PipelineRecipe>> twins;
+    const bool shaped = formats != nullptr;
+    std::thread([c, pixel_cut, gen, rgba8, whole, shaped, shape] {
+        // Which recipes, then their copies a few at a time: the manifest's lock
+        // is the one a draw takes to find its pipeline built (take_prebuilt),
+        // and held over every copy at once it held the command processor too.
+        std::vector<std::shared_ptr<PipelineRecipe>> from;
+        std::vector<char> as_shape;
         {
             std::lock_guard<std::mutex> lk(g_pmanifest.mu);
-            twins.reserve(g_pmanifest.by_key.size());
+            from.reserve(g_pmanifest.by_key.size());
             for (const auto& [key, rc] : g_pmanifest.by_key) {
                 const DrawState& s = rc->s;
                 if (rc->derived || look_twin(s.snap_cells) || s.pixel_cut_on || s.rect || !rc->depth_format) continue;
                 if (pixel_cut && (s.depth_control & 6u) == 6u) continue;
-                auto t = std::make_shared<PipelineRecipe>(*rc);
+                const bool waits = rgba8 && look_recipe_waits(*rc);
+                const bool fits = waits && shaped && look_recipe_fits(*rc, shape.data());
+                if (!(whole && !waits) && !fits) continue;
+                from.push_back(rc);
+                as_shape.push_back(fits);
+            }
+        }
+        if (from.empty()) return;
+        std::vector<std::shared_ptr<PipelineRecipe>> twins;
+        twins.reserve(from.size());
+        for (std::size_t i = 0; i < from.size();) {
+            std::lock_guard<std::mutex> lk(g_pmanifest.mu);
+            for (const std::size_t end = std::min(from.size(), i + 32); i < end; ++i) {
+                auto t = std::make_shared<PipelineRecipe>(*from[i]);
                 t->derived = true;
                 t->look_gen = gen;
                 t->key = 0;
                 std::copy(c.begin(), c.end(), t->s.snap_cells);
+                if (as_shape[i]) std::copy(shape.begin(), shape.end(), t->color_format);
                 twins.push_back(std::move(t));
             }
         }
-        if (twins.empty()) return;
         Precompiler& w = precompiler();
         {
+            // Behind what the game needs now (`later`: taken when `jobs` is
+            // empty): queued among the jobs, thousands of twins stood ahead
+            // of every shader the game created after them and every relink.
             std::lock_guard<std::mutex> lk(w.mu);
             for (auto& t : twins) {
                 PrecompileJob job;
                 job.name = t->vs_name + "+" + t->ps_name;
                 job.type = 8;
                 job.recipe = std::move(t);
-                w.jobs.push_back(std::move(job));
+                w.later.push_back(std::move(job));
             }
         }
         w.cv.notify_all();
-        host_log("render: a plugin's look (grid %gx%g, cutaway radius %g%s): %zu of the manifest's pipelines queued for their twins ahead of "
-                 "their draws",
-                 static_cast<double>(c[0]), static_cast<double>(c[1]), static_cast<double>(c[5]), pixel_cut ? ", depth writers left to the cutaway per pixel" : "",
-                 twins.size());
+        if (shaped && !whole)
+            host_log("render: a plugin's look (grid %gx%g, 8-bit colour): %zu of the manifest's pipelines queued for their twins with "
+                     "the targets a draw has now (formats %u %u %u %u)",
+                     static_cast<double>(c[0]), static_cast<double>(c[1]), twins.size(), shape[0], shape[1], shape[2], shape[3]);
+        else
+            host_log("render: a plugin's look (grid %gx%g, cutaway radius %g%s%s): %zu of the manifest's pipelines queued for their twins "
+                     "ahead of their draws",
+                     static_cast<double>(c[0]), static_cast<double>(c[1]), static_cast<double>(c[5]),
+                     pixel_cut ? ", depth writers left to the cutaway per pixel" : "",
+                     rgba8 ? ", 8-bit colour: those that name a float target wait for a draw's formats" : "", twins.size());
     }).detach();
 }
 // Ahead of any camera draw - the manifest read, or the plugin's snap set or
@@ -9792,15 +10969,39 @@ void look_prewarm_start() {
     scene_look_cutaway(&cells[2]);
     if (look_twin(cells)) look_prewarm(cells, scene_look_pixel_cut(nullptr));
 }
-// The draw's numbers, checked against this thread's last before the shared list.
-void look_prewarm_seen(const float cells[6]) {
+// The draw's numbers - and under 8-bit colour its targets' formats - checked
+// against this thread's last before the shared list.
+void look_prewarm_seen(const DrawState& s) {
+    const float* cells = s.snap_cells;
     thread_local float last[6] = {};
-    thread_local bool last_cut = false;
-    const bool cut = scene_look_pixel_cut(nullptr);
-    if (cut == last_cut && !std::memcmp(last, cells, sizeof(last))) return;
-    std::memcpy(last, cells, sizeof(last));
-    last_cut = cut;
-    look_prewarm(cells, cut);
+    thread_local bool last_cut = false, last_rgba8 = false;
+    thread_local std::uint64_t shapes[8] = {};
+    thread_local std::uint32_t shape_at = 0;
+    const bool cut = scene_look_pixel_cut(nullptr), rgba8 = scene_look_colour_8bit();
+    const bool same = cut == last_cut && rgba8 == last_rgba8 && !std::memcmp(last, cells, sizeof(last));
+    if (same && !rgba8) return;
+    std::uint32_t formats[8];
+    std::uint64_t shape = 0;
+    if (rgba8) {
+        shape = 0xcbf29ce484222325ull;
+        for (int t = 0; t < 8; ++t) {
+            formats[t] = s.color[t] ? static_cast<std::uint32_t>(s.color[t]->format) : 0u;
+            shape = (shape ^ formats[t]) * 0x100000001b3ull;
+        }
+        shape |= 1;  // never the empty slot's 0
+        if (same) {
+            for (const std::uint64_t v : shapes)
+                if (v == shape) return;
+        }
+    }
+    if (!same) {
+        std::memcpy(last, cells, sizeof(last));
+        last_cut = cut;
+        last_rgba8 = rgba8;
+        std::fill(std::begin(shapes), std::end(shapes), 0ull);
+    }
+    if (rgba8) shapes[shape_at++ % 8] = shape;
+    look_prewarm(cells, cut, rgba8 ? formats : nullptr);
 }
 
 // A translation error without its offset and detail, as a failure reason.
@@ -9842,7 +11043,7 @@ void precompile_salted(const std::string& name, std::uint64_t key, bool vertex, 
     const std::uint64_t skey = salted_key(key, salt);
     if (!salt || cached_stage(skey)) return;
     ShaderStage st;
-    st.fresh() = translate_cached(prog, options);
+    st.fresh() = translate_cached(prog, options, TranslationUse::kPaths);  // only its lift is built (translation_for)
     if (!st.meta().ok()) return;
     hlsl_name_next(name, salt);
     gcn::LiftResult lifted = domain ? lift_tess_cached(TranslationUse::kLiftDomain, prog, options, st.meta(), *domain)
@@ -9860,6 +11061,105 @@ void precompile_salted(const std::string& name, std::uint64_t key, bool vertex, 
     t_library_owner = nullptr;
 }
 
+// The pixel shaders' clip twins (BBHOST_PREDICT_PS_CLIP; on by default on a
+// discrete GPU - the RTX 4070's exclusive rounds: Moonside Lake's first visit
+// 1668 ms of hitches to 580, with the hull prebuild - and off on an integrated
+// one: on the Steam Deck at 15 W, where compile headroom is short, its 901 more
+// compiles at the first start left the first frames no better): a
+// draw of a vertex shader with clip distances discards by them in its pixel
+// shader (ps_clip_discard_count), a variant only the pair decides - at Moonside
+// Lake four of them, each a library built on the command processor (~120 ms)
+// as the lake first came into view. The bundles' names give the pairs
+// (shader_bundle_pixel_partners: "GXFlver_X_Fwd_Skin.vpo" is drawn with
+// "GXFlver_X_Fwd.ppo" and "GXFlver_X_Fwd_[A].ppo"): when both of a pair were
+// compiled at creation, the pixel shader's twin for the pair's clip_discard
+// is queued behind the other jobs, as the vertex shaders' twins are.
+bool predict_ps_clip() {
+    static std::atomic<int> v{-1};
+    return on_discrete_by_default("BBHOST_PREDICT_PS_CLIP", v);
+}
+// The pair's clip_discard, as ps_clip_discard_count gives it: the count, and
+// the location past every param the vertex shader exports and the pixel
+// shader reads; 0 past location 29.
+std::uint32_t pair_clip_discard(std::uint32_t count, int vs_used, const std::vector<std::uint8_t>& input_map) {
+    int used = vs_used;
+    for (std::uint8_t l : input_map) {
+        if (l < 32) used = std::max(used, static_cast<int>(l));
+    }
+    const int location = used + 1;
+    return location > 29 ? 0 : count | static_cast<std::uint32_t>(location) << 8;
+}
+// Queues the twins in `want` (pixel shader, clip_discard; already counted in
+// clip_twins), each with its container - `own` for the shader the job itself
+// compiled, the bundle's otherwise - behind the other jobs, or ahead of them
+// as the job's load's own work while its loading screen is up.
+void queue_ps_clip_twins(Precompiler& w, const PrecompileJob& from, const std::vector<std::pair<std::string, std::uint32_t>>& want,
+                         const std::vector<std::uint8_t>* own) {
+    for (const auto& [ps, clip] : want) {
+        PrecompileJob twin;
+        twin.name = ps;
+        if (own && ps == from.name) {
+            twin.container = *own;
+        } else {
+            const std::shared_ptr<const std::vector<std::uint8_t>> c = shader_bundle_container(ps);
+            if (!c) continue;
+            twin.container = *c;
+        }
+        twin.type = 2;
+        twin.flip = from.flip;
+        twin.twin = true;
+        twin.clip_discard = clip;
+        w.clip_twins_queued.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(w.mu);
+        if (from.load && from.front && precompile_loading_now()) {
+            twin.load = from.load;
+            twin.front = true;
+            ++w.own_pending[twin.load];
+            ++w.own_queued[twin.load];
+            w.jobs.push_front(std::move(twin));
+        } else {
+            w.later.push_back(std::move(twin));
+        }
+        w.cv.notify_one();
+    }
+}
+// A vertex shader with clip distances, compiled: its pixel shaders' twins,
+// for those compiled already (the others queue theirs as they are).
+void note_clip_vs(Precompiler& w, const PrecompileJob& job, std::uint32_t count, int used) {
+    if (!predict_ps_clip()) return;
+    const std::vector<std::string>& partners = shader_bundle_pixel_partners(job.name);  // outside the lock: reads the bundles once
+    std::vector<std::pair<std::string, std::uint32_t>> want;
+    {
+        std::lock_guard<std::mutex> lk(w.mu);
+        w.clip_vs[job.name] = {count, used};
+        for (const std::string& ps : partners) {
+            const auto it = w.records.find(ps);
+            if (it == w.records.end() || it->second.failed) continue;
+            const std::uint32_t clip = pair_clip_discard(count, used, it->second.input_map);
+            if (clip && w.clip_twins.insert(ps + ":" + std::to_string(clip)).second) want.emplace_back(ps, clip);
+        }
+    }
+    queue_ps_clip_twins(w, job, want, nullptr);
+}
+// A pixel shader compiled: its twins for the vertex shaders with clip
+// distances it is drawn with that were compiled already.
+void note_clip_ps(Precompiler& w, const PrecompileJob& job) {
+    if (!predict_ps_clip()) return;
+    const std::vector<std::string>& partners = shader_bundle_vertex_partners(job.name);
+    std::vector<std::pair<std::string, std::uint32_t>> want;
+    {
+        std::lock_guard<std::mutex> lk(w.mu);
+        const auto rec = w.records.find(job.name);
+        if (rec == w.records.end() || rec->second.failed) return;
+        for (const std::string& vs : partners) {
+            const auto it = w.clip_vs.find(vs);
+            if (it == w.clip_vs.end()) continue;
+            const std::uint32_t clip = pair_clip_discard(it->second.count, it->second.used, rec->second.input_map);
+            if (clip && w.clip_twins.insert(job.name + ":" + std::to_string(clip)).second) want.emplace_back(job.name, clip);
+        }
+    }
+    queue_ps_clip_twins(w, job, want, &job.container);
+}
 void precompile_ps(Precompiler& w, const PrecompileJob& job) {
     const auto t0 = std::chrono::steady_clock::now();
     const auto give_up = [&](const std::string& why) {
@@ -9867,6 +11167,12 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
             g_sweep_stats.failed.fetch_add(1, std::memory_order_relaxed);
             std::lock_guard<std::mutex> lk(g_sweep_stats.mu);
             g_sweep_stats.fail_reasons["PS " + why] += 1;
+            return;
+        }
+        if (job.clip_discard) {  // a clip twin's failure leaves the shader's own record as it was
+            w.clip_twins_failed.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(w.mu);
+            w.fail_reasons["clip twin: " + why] += 1;
             return;
         }
         w.failed.fetch_add(1, std::memory_order_relaxed);
@@ -9889,7 +11195,6 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
     std::size_t shdr = 0;
     while (shdr + 0x60 <= c.size() && shdr < 0x100 && std::memcmp(c.data() + shdr, "Shdr", 4) != 0) ++shdr;
     if (shdr + 0x60 > c.size() || shdr >= 0x100 || !gcn::shader_code(c, code) || code.type != 2) return give_up("not a pixel-shader container");
-    shader_patch_apply(job.name, code.words);  // the same program the draw will read (host/shader_patch.h)
     std::uint32_t regs[16];
     std::memcpy(regs, c.data() + shdr + 16, sizeof(regs));
     // The Gnm structure at Shdr + 0x10: usage entries at +0x3c, then the input
@@ -9903,16 +11208,16 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
     paths_options.stage = gcn::Stage::Pixel;
     paths_options.rsrc1 = regs[4];
     paths_options.rsrc2 = regs[5];
-    // Its SPIR-V is read too: whether the program can discard (note_ps_early_tests).
-    const gcn::TranslateResult paths = translate_cached(prog, paths_options);  // resource paths and the inputs read
-    if (!job.sweep) offer_paths(code.words, paths);
+    // Its metadata alone: the resource paths, the inputs read and whether it can discard (note_ps_early_tests).
+    const gcn::TranslateResult paths = translate_cached(prog, paths_options, TranslationUse::kPaths);
+    if (!job.sweep && !job.clip_discard) offer_paths(code.words, paths);
     PrecompileRecord rec;
     rec.rsrc1 = regs[4];
     rec.rsrc2 = regs[5];
     rec.ps_input_ena = regs[8];
     // Early fragment tests only for a program that discards: the variant draws
     // without depth writes (lights) ask for.
-    note_ps_early_tests(code.words, paths.spirv);
+    note_ps_early_tests(code.words, paths);
     rec.early_fragment_tests = ps_early_tests_matter(code.words) == 1;
     for (const gcn::PredictedImage& p : gcn::predict_image_dims(prog, paths)) rec.dims.emplace_back(p.dim, p.arrayed);
     rec.modes.assign(paths.samplers.size(), false);
@@ -9930,8 +11235,10 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
         registers[k] = semantic - 0xf;
     }
     rec.input_map = ps_input_locations(read_inputs, registers);
-    const PsStageInputs in{&code.words, rec.rsrc1, rec.rsrc2, rec.ps_input_ena, rec.flat_mask, rec.early_fragment_tests, true,
-                           &rec.dims, &rec.modes, &rec.input_map};
+    // A clip twin: what a draw with the pair asks for - the clip varying's
+    // discard, and so no early fragment tests (build_gfx_pipeline).
+    const PsStageInputs in{&code.words, rec.rsrc1, rec.rsrc2, rec.ps_input_ena, rec.flat_mask, rec.early_fragment_tests && !job.clip_discard, true,
+                           &rec.dims, &rec.modes, &rec.input_map, job.clip_discard};
     const bool lift = decomp_selects(job.name);
     const std::uint64_t key = lift_key(ps_stage_key(in), lift);
     if (job.sweep && g_stage_cache_on && cached_stage(key)) {  // built this run already
@@ -9945,9 +11252,9 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
         stage.module = hit->module;
     } else {
         const gcn::TranslateOptions options = ps_translate_options(in);
-        stage.fresh() = translate_cached(prog, options);
+        stage.fresh() = translation_for(prog, options, lift);
         if (!stage.meta().ok()) return give_up(translation_error_kind(stage.meta().errors[0]));
-        note_ps_early_tests(code.words, stage.meta().spirv);
+        note_ps_early_tests(code.words, stage.meta());
         if (lift) {
             hlsl_name_next(job.name);
             gcn::LiftResult lifted = lift_cached(false, prog, options, stage.meta());
@@ -9958,6 +11265,7 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
                 stage.lifted = true;
             }
         }
+        translation_in_full(stage, prog, options);
         if (!make_module(stage.meta().spirv, stage.module)) return give_up("shader module");
         if (cacheable) cache_stage(key, stage.meta(), stage.module, stage.lifted);
     }
@@ -9965,7 +11273,9 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
     const auto t1 = std::chrono::steady_clock::now();
     const bool libraries = use_pipeline_library();  // without them the stage alone (precompile_enabled)
     const VkDescriptorSetLayout set = g.gfx_set_layout;  // both sets take the shared layout under libraries (build_gfx_pipeline)
-    const VkPipelineLayout layout = set && libraries ? stage_pipeline_layout(g.gfx_set_layout, set) : VK_NULL_HANDLE;
+    // (The uniform layout's pushed set where the lift fits it: the layout of the pipelines it will be linked into.)
+    const VkPipelineLayout layout =
+        set && libraries ? stage_pipeline_layout(g.gfx_set_layout, set, stage_cb_plan(stage, gcn::Stage::Pixel).able) : VK_NULL_HANDLE;
     dump_spirv("precompile-" + job.name, stage.meta().spirv);
     t_library_owner = job.name.c_str();
     const VkPipeline library = !libraries ? kLibraryWarmed
@@ -9973,6 +11283,7 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
                                           : VK_NULL_HANDLE;
     t_library_owner = nullptr;
     if (!job.sweep) w.library_us.fetch_add(pl_us_since(t1), std::memory_order_relaxed);
+    if (!job.sweep) start_pace_note(w.done.load(std::memory_order_relaxed) + 1, w.library_us.load(std::memory_order_relaxed));
     // A sweep's module served its library build only.
     const auto drop_module = [&] {
         if (job.sweep && stage.module) vkDestroyShaderModule(g.device, stage.module, nullptr);
@@ -9980,6 +11291,12 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
     if (!library) {
         drop_module();
         return give_up("fragment-shader library");
+    }
+    if (job.clip_discard) {
+        w.clip_twins_built.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(w.mu);
+        w.stage_keys.insert(key);
+        return;
     }
     // BBHOST_EFT_TWINS (on unless 0): a program that discards is compiled for
     // early fragment tests, the variant the draws without depth writes (the
@@ -10046,6 +11363,7 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
         w.stage_keys.insert(key);
         if (twin_key) w.stage_keys.insert(twin_key);
     }
+    note_clip_ps(w, job);
     w.done.fetch_add(1, std::memory_order_relaxed);
 }
 // A stage from the manifest, as the draw that recorded it translated it; then
@@ -10109,7 +11427,7 @@ void precompile_manifest(const ManifestStage& m) {
         if (m.lift) reflection_from_bundle(m.name);  // the names the draw's build gives the lift
         if (m.stage) {
             const gcn::TranslateOptions options = ps_translate_options(m.ps_inputs());
-            stage.fresh() = translate_cached(prog, options);
+            stage.fresh() = translation_for(prog, options, m.lift);
             if (stage.meta().ok() && m.lift) {
                 hlsl_name_next(m.name);
                 gcn::LiftResult lifted = lift_cached(false, prog, options, stage.meta());
@@ -10120,9 +11438,10 @@ void precompile_manifest(const ManifestStage& m) {
                     stage.lifted = true;
                 }
             }
+            translation_in_full(stage, prog, options);
         } else {
             const gcn::TranslateOptions options = vs_translate_options(m.vs_inputs(), m.fetch_words.empty() ? nullptr : &fetch_prog);
-            stage.fresh() = translate_cached(prog, options);
+            stage.fresh() = translation_for(prog, options, m.lift);
             if (stage.meta().ok() && m.lift) {
                 gcn::TessLift tl;
                 tl.attr_vec4s = m.tess_attr_vec4s;
@@ -10135,6 +11454,7 @@ void precompile_manifest(const ManifestStage& m) {
                     stage.lifted = true;
                 }
             }
+            translation_in_full(stage, prog, options);
         }
         ok = stage.meta().ok() && make_module(stage.meta().spirv, stage.module);
         if (ok && g_stage_cache_on) cache_stage(key, stage.meta(), stage.module, stage.lifted);
@@ -10142,7 +11462,8 @@ void precompile_manifest(const ManifestStage& m) {
     if (ok && !m.tess_hw && !m.domain_level && use_pipeline_library()) {
         const VkDescriptorSetLayout set = g.gfx_set_layout;  // both sets take the shared layout under libraries
         const VkDescriptorSetLayout sets[2] = {set, set};
-        const VkPipelineLayout layout = set ? stage_pipeline_layout(set, set) : VK_NULL_HANDLE;
+        const VkPipelineLayout layout =
+            set ? stage_pipeline_layout(set, set, stage_cb_plan(stage, m.stage ? gcn::Stage::Pixel : gcn::Stage::Vertex).able) : VK_NULL_HANDLE;
         t_library_owner = m.name.c_str();
         if (m.stage) {
             ok = layout && fragment_library(stage.meta(), stage.module, set, layout) != VK_NULL_HANDLE;
@@ -10156,10 +11477,13 @@ void precompile_manifest(const ManifestStage& m) {
     if (ok && m.lift && !m.domain_level) {
         const VkDescriptorSetLayout set = g.gfx_set_layout;
         const VkDescriptorSetLayout sets[2] = {set, set};
-        const VkPipelineLayout layout = set ? stage_pipeline_layout(set, set) : VK_NULL_HANDLE;
+        const auto layout_for = [&](const ShaderStage& st, gcn::Stage kind) {
+            return set ? stage_pipeline_layout(set, set, stage_cb_plan(st, kind).able) : VK_NULL_HANDLE;
+        };
         const ShaderStage no_gs;
         if (m.stage) {
             precompile_salted(m.name, key, false, prog, ps_translate_options(m.ps_inputs()), nullptr, [&](const ShaderStage& st) {
+                const VkPipelineLayout layout = layout_for(st, gcn::Stage::Pixel);
                 return layout && fragment_library(st.meta(), st.module, set, layout) != VK_NULL_HANDLE;
             });
         } else if (m.tess_hw) {  // a domain shader on the host's tessellator: no library of its own
@@ -10170,6 +11494,7 @@ void precompile_manifest(const ManifestStage& m) {
         } else {
             precompile_salted(m.name, key, true, prog, vs_translate_options(m.vs_inputs(), m.fetch_words.empty() ? nullptr : &fetch_prog), nullptr,
                               [&](const ShaderStage& st) {
+                                  const VkPipelineLayout layout = layout_for(st, gcn::Stage::Vertex);
                                   return layout && pre_raster_library(st, no_gs, VK_POLYGON_MODE_FILL, false, layout, sets) != VK_NULL_HANDLE;
                               });
         }
@@ -10293,7 +11618,7 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
             stage.module = hit->module;
         } else {
             const gcn::TranslateOptions options = vs_translate_options(in, nullptr);
-            stage.fresh() = translate_cached(prog, options);
+            stage.fresh() = translation_for(prog, options, lift);
             if (!stage.meta().ok()) {
                 why = translation_error_kind(stage.meta().errors[0]);
                 return false;
@@ -10309,6 +11634,7 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
                     stage.lifted = true;
                 }
             }
+            translation_in_full(stage, prog, options);
             dump_spirv("precompile-" + job.name + "-vs", stage.meta().spirv);
             if (!make_module(stage.meta().spirv, stage.module)) {
                 why = "shader module";
@@ -10320,7 +11646,8 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
         const auto t1 = std::chrono::steady_clock::now();
         const bool libraries = use_pipeline_library();  // without them the stage alone (precompile_enabled)
         const VkDescriptorSetLayout sets[2] = {g.gfx_set_layout, g.gfx_set_layout};  // both sets take the shared layout under libraries
-        const VkPipelineLayout layout = libraries ? stage_pipeline_layout(g.gfx_set_layout, g.gfx_set_layout) : VK_NULL_HANDLE;
+        const VkPipelineLayout layout =
+            libraries ? stage_pipeline_layout(g.gfx_set_layout, g.gfx_set_layout, stage_cb_plan(stage, gcn::Stage::Vertex).able) : VK_NULL_HANDLE;
         const ShaderStage no_gs;
         t_library_owner = job.name.c_str();
         const VkPipeline library =
@@ -10337,7 +11664,9 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
         // The program's edited shaders: its variant beside it.
         if (lift && cacheable) {
             precompile_salted(job.name, key, true, prog, vs_translate_options(in, nullptr), nullptr, [&](const ShaderStage& st) {
-                return layout && pre_raster_library(st, no_gs, VK_POLYGON_MODE_FILL, false, layout, sets) != VK_NULL_HANDLE;
+                const VkPipelineLayout salted_layout =
+                    libraries ? stage_pipeline_layout(g.gfx_set_layout, g.gfx_set_layout, stage_cb_plan(st, gcn::Stage::Vertex).able) : VK_NULL_HANDLE;
+                return salted_layout && pre_raster_library(st, no_gs, VK_POLYGON_MODE_FILL, false, salted_layout, sets) != VK_NULL_HANDLE;
             });
         }
         return true;
@@ -10366,9 +11695,25 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
             later.twin = true;
             {
                 std::lock_guard<std::mutex> lk(w.mu);
-                w.later.push_back(std::move(later));
+                // A load's own vertex shader's twin goes ahead of the older jobs while its loading screen is up,
+                // and is that load's work too.
+                if (job.load && job.front && precompile_loading_now()) {
+                    later.load = job.load;
+                    later.front = true;
+                    ++w.own_pending[later.load];
+                    ++w.own_queued[later.load];
+                    w.jobs.push_front(std::move(later));
+                } else {
+                    w.later.push_back(std::move(later));
+                }
             }
             w.cv.notify_one();
+            // Its pixel shaders' twins for the pair (note_clip_vs).
+            std::uint32_t count = 0;
+            for (std::uint32_t k = 0; k < 4; ++k) {
+                if ((oc >> k) & 1) count = k + 1;
+            }
+            note_clip_vs(w, job, count, used);
         } else if (location <= 29) {
             const std::uint32_t varying =
                 oc | gcn::TranslateOptions::kVsOutCntlClipVarying | location << gcn::TranslateOptions::kVsOutCntlClipLocationShift;
@@ -10663,6 +12008,8 @@ void compile_session_cancel() {
         std::lock_guard<std::mutex> lk(w->mu);
         w->jobs.clear();
         w->later.clear();
+        w->own_pending.clear();  // a loading screen's wait no longer waits for them
+        w->boot_pending.clear();
     }
     std::lock_guard<std::mutex> lk(g_sweeper.mu);
     g_sweeper.jobs.clear();
@@ -10845,7 +12192,7 @@ struct Reader {
 void write(Writer& w, const ManifestStage& m) {
     w.u8(m.stage);
     w.u8((m.lift ? 1 : 0) | (m.early_fragment_tests ? 2 : 0) | (m.no_fallback ? 4 : 0) | (m.has_elements ? 8 : 0) | (m.formats_from_params ? 16 : 0) |
-         (m.tess_hw ? 32 : 0) | (m.tess_attrs ? 64 : 0));
+         (m.tess_hw ? 32 : 0) | (m.tess_attrs ? 64 : 0) | (m.cb_storage ? 128 : 0));
     w.u32(static_cast<std::uint32_t>(m.name.size()));
     w.out.insert(w.out.end(), m.name.begin(), m.name.end());
     w.u32s(m.words);
@@ -10878,6 +12225,7 @@ bool read(Reader& r, ManifestStage& m) {
     m.formats_from_params = f & 16;
     m.tess_hw = f & 32;
     m.tess_attrs = f & 64;
+    m.cb_storage = f & 128;
     const std::uint32_t name = r.count(1);
     if (!r.ok) return false;
     m.name.assign(reinterpret_cast<const char*>(r.p), name);
@@ -10913,8 +12261,6 @@ namespace recipe_file {
 constexpr std::uint32_t kMagic = 0x4d504242;  // "BBPM"
 constexpr std::uint32_t kVersion = 6;  // 2: tessellated pipelines; 3: the host tessellator's LS passes; 4: compute records; 5: geometry-shader
                                        // pipelines (flag 4096: their ES and copy shader); 6: a plugin's look (flag 8192); 2-5 read as well
-// A record's flags: a compute record (ComputeRecipe) rather than a pipeline's.
-constexpr std::uint32_t kComputeRecord = 1u << 30;
 using manifest_file::Reader;
 using manifest_file::Writer;
 // What made the file: the translator and the device, for the report (the
@@ -11002,8 +12348,10 @@ void modes(Reader& r, std::vector<bool>& v) {
 void write(Writer& out, const PipelineRecipe& rc) {
     Writer w;
     const DrawState& s = rc.s;
-    w.u32((rc.cb_no_fallback ? 1u : 0u) | (rc.layout_only ? 2u : 0u) | (rc.has_vertex_input ? 4u : 0u) | (rc.relink ? 8u : 0u) |
-          (s.gx_blend ? 16u : 0u) | (s.gx_depth ? 32u : 0u) | (s.gx_raster ? 64u : 0u) | (s.rect ? 128u : 0u));
+    using namespace recipe_flags;
+    w.u32((rc.cb_no_fallback ? kNoFallback : 0u) | (rc.layout_only ? kLayoutOnly : 0u) | (rc.has_vertex_input ? kVertexInput : 0u) |
+          (rc.relink ? kRelink : 0u) | (s.gx_blend ? kGxBlend : 0u) | (s.gx_depth ? kGxDepth : 0u) | (s.gx_raster ? kGxRaster : 0u) |
+          (s.rect ? kRect : 0u) | (rc.cb_storage ? kStorageLean : 0u));
     pod(w, rc.key);
     w.u32(rc.uses);
     w.u32(rc.last_run);
@@ -11057,7 +12405,7 @@ void write(Writer& out, const PipelineRecipe& rc) {
     pod(w, rc.spec_stride);
     pod(w, rc.spec_w3_mask);
     // Tessellation: the draw state for it, then the programs (a list names the
-    // LS and the hull as it names the others: flags 1024 and 2048).
+    // LS and the hull as it names the others: kLsNamed, kHsNamed).
     w.u32((s.tess_hw ? 1u : 0u) | (s.tess_attrs ? 2u : 0u) | (s.tess_hull ? 4u : 0u) | (s.tess_quads ? 8u : 0u) | (s.tess_cw ? 16u : 0u) |
           (s.tess_native ? 32u : 0u) | (rc.has_ls ? 64u : 0u) | (rc.has_hs ? 128u : 0u) | (rc.has_ls_fetch ? 256u : 0u) |
           (!rc.ls_passes.empty() ? 1024u : 0u) | (rc.has_gs ? 4096u : 0u) | (look_twin(s.snap_cells) || s.pixel_cut_on ? 8192u : 0u));
@@ -11117,19 +12465,18 @@ void write(Writer& out, const PipelineRecipe& rc) {
 }
 // A program a list names (tools/pipeline_list.py: name, word count, hash):
 // its words from the game's own files - its bundles, or the eboot for the
-// eboot's own - patched as the game's draws read them; they must hash the same.
+// eboot's own; they must hash the same.
 bool program_from_game(const std::string& name, std::uint32_t count, std::uint64_t hash, std::vector<std::uint32_t>& out) {
     const std::shared_ptr<const std::vector<std::uint8_t>> c = shader_program_container(name);
     gcn::ShaderCode code;
     if (!c || !gcn::shader_code(*c, code)) return false;
-    shader_patch_apply(name, code.words);
     if (code.words.size() != count || fnv1a(code.words.data(), code.words.size() * 4) != hash) return false;
     out = std::move(code.words);
     return true;
 }
 // A geometry shader's copy shader a list names (by its container's name, as
 // its footer names it): the program after the container's first footer, as
-// long as its own footer says, patched as the GS's would be.
+// long as its own footer says.
 bool copy_program_from_game(const std::string& name, std::uint32_t count, std::uint64_t hash, std::vector<std::uint32_t>& out) {
     const std::shared_ptr<const std::vector<std::uint8_t>> c = shader_program_container(name);
     gcn::ShaderCode code;
@@ -11160,12 +12507,14 @@ bool read(Reader& in, PipelineRecipe& rc) {
     Reader r{in.p, in.p + n};
     in.p += n;
     DrawState& s = rc.s;
+    using namespace recipe_flags;
     const std::uint32_t f = r.u32();
-    rc.cb_no_fallback = f & 1;
-    rc.layout_only = f & 2;
-    rc.has_vertex_input = f & 4;
-    rc.relink = f & 8;
-    s.rect = f & 128;
+    rc.cb_no_fallback = f & kNoFallback;
+    rc.layout_only = f & kLayoutOnly;
+    rc.has_vertex_input = f & kVertexInput;
+    rc.relink = f & kRelink;
+    s.rect = f & kRect;
+    rc.cb_storage = f & kStorageLean;
     pod(r, rc.key);
     rc.uses = r.u32();
     rc.last_run = r.u32();
@@ -11187,14 +12536,13 @@ bool read(Reader& in, PipelineRecipe& rc) {
     pod(r, rc.depth);
     pod(r, rc.raster);
     // Only whether they are set is read (recipe_draw_state aims them at the copies).
-    s.gx_blend = (f & 16) ? &rc.blend : nullptr;
-    s.gx_depth = (f & 32) ? &rc.depth : nullptr;
-    s.gx_raster = (f & 64) ? &rc.raster : nullptr;
+    s.gx_blend = (f & kGxBlend) ? &rc.blend : nullptr;
+    s.gx_depth = (f & kGxDepth) ? &rc.depth : nullptr;
+    s.gx_raster = (f & kGxRaster) ? &rc.raster : nullptr;
     // A list (tools/pipeline_list.py) gives a program by its name, word count
     // and hash instead of its words: the words come from the game's own files
-    // (its bundles, or the eboot for the eboot's own), patched as the game's
-    // draws read them, and must hash the same.
-    const bool vs_ref = f & 256, ps_ref = f & 512;
+    // (its bundles, or the eboot for the eboot's own), and must hash the same.
+    const bool vs_ref = f & kVsNamed, ps_ref = f & kPsNamed;
     std::uint32_t vs_count = 0, ps_count = 0;
     std::uint64_t vs_hash = 0, ps_hash = 0;
     if (vs_ref) {
@@ -11271,7 +12619,7 @@ bool read(Reader& in, PipelineRecipe& rc) {
     pod(r, s.tess_inner);
     pod(r, s.tess_constants);
     pod(r, s.tess_cb);
-    const bool ls_ref = f & 1024, hs_ref = f & 2048;
+    const bool ls_ref = f & kLsNamed, hs_ref = f & kHsNamed;
     for (CachedProgram* cp : {rc.has_ls ? &rc.ls : nullptr, rc.has_hs ? &rc.hs : nullptr}) {
         if (!cp) continue;
         const bool ref = cp == &rc.ls ? ls_ref : hs_ref;
@@ -11364,13 +12712,13 @@ bool read(Reader& in, PipelineRecipe& rc) {
     if (!rc.has_ls_fetch) s.ls_fetch_va = 0;
     return r.ok && r.p == r.end && !rc.vs_words.empty() && rc.key != 0;
 }
-// A compute record: the flags (kComputeRecord; 256 when a list names the
+// A compute record: the flags (kCompute; kVsNamed when a list names the
 // program), key and use as a pipeline's record has them, the program, the
 // resource registers, the thread counts and the images and samplers its key
 // was made from.
 void write(Writer& out, const ComputeRecipe& c) {
     Writer w;
-    w.u32(kComputeRecord);
+    w.u32(recipe_flags::kCompute);
     pod(w, c.key);
     w.u32(c.uses);
     w.u32(c.last_run);
@@ -11389,14 +12737,15 @@ bool read(Reader& in, ComputeRecipe& c) {
     Reader r{in.p, in.p + n};
     in.p += n;
     const std::uint32_t f = r.u32();
-    if (!(f & kComputeRecord)) return false;
+    if (!(f & recipe_flags::kCompute)) return false;
     pod(r, c.key);
     c.uses = r.u32();
     c.last_run = r.u32();
     c.order = r.u32();
     std::uint32_t count = 0;
     std::uint64_t hash = 0;
-    if (f & 256) {
+    const bool named = f & recipe_flags::kVsNamed;
+    if (named) {
         count = r.u32();
         pod(r, hash);
     } else {
@@ -11406,7 +12755,7 @@ bool read(Reader& in, ComputeRecipe& c) {
     for (std::uint32_t* v : {&c.rsrc1, &c.rsrc2, &c.threads[0], &c.threads[1], &c.threads[2]}) *v = r.u32();
     dims(r, c.dims);
     modes(r, c.modes);
-    if ((f & 256) && !program_from_game(c.name, count, hash, c.words)) return false;
+    if (named && !program_from_game(c.name, count, hash, c.words)) return false;
     return r.ok && !c.words.empty();
 }
 // Whether the record at the reader is a compute record (its flags, past its length).
@@ -11414,7 +12763,7 @@ bool next_is_compute(const Reader& r) {
     std::uint32_t f = 0;
     if (r.end - r.p < 8) return false;
     std::memcpy(&f, r.p + 4, 4);
-    return (f & kComputeRecord) != 0;
+    return (f & recipe_flags::kCompute) != 0;
 }
 }  // namespace recipe_file
 
@@ -11431,13 +12780,15 @@ void precompile_report() {
             kept = g_pmanifest.by_key.size();
         }
         host_log("render: pipeline manifest: %llu pipelines from earlier runs, %llu built at start (%.1f s of worker time, %llu relinked), "
-                 "%llu failed and dropped; pipeline builds that took one %llu (one recorded but not built yet %llu, another layout %llu); "
+                 "%llu failed and dropped; pipeline builds that took one %llu (%llu of the shipped list's; one recorded but not built yet %llu, "
+                 "another layout %llu); "
                  "%llu recorded in this run, %zu kept, %llu left out for the size limit; compute pipelines: %llu from records built at the start "
                  "(%llu not: failed, or built first by another), %llu recorded in this run; %s",
                  static_cast<unsigned long long>(g_pmanifest.loaded.load()), static_cast<unsigned long long>(g_pmanifest.done.load()),
                  g_pmanifest.build_us.load() / 1e6, static_cast<unsigned long long>(g_pmanifest.relinked.load()),
                  static_cast<unsigned long long>(g_pmanifest.failed.load()), static_cast<unsigned long long>(g_pmanifest.taken.load()),
-                 static_cast<unsigned long long>(g_pmanifest.not_ready.load()), static_cast<unsigned long long>(g_pmanifest.layout_differs.load()),
+                 static_cast<unsigned long long>(g_pmanifest.taken_listed.load()), static_cast<unsigned long long>(g_pmanifest.not_ready.load()),
+                 static_cast<unsigned long long>(g_pmanifest.layout_differs.load()),
                  static_cast<unsigned long long>(g_pmanifest.recorded.load()), kept,
                  static_cast<unsigned long long>(g_pmanifest.dropped.load()), static_cast<unsigned long long>(g_pmanifest.compute_built.load()),
                  static_cast<unsigned long long>(g_pmanifest.compute_failed.load()),
@@ -11454,12 +12805,14 @@ void precompile_report() {
     if (g_library_relink) {
         host_log("render: optimized relinks: %llu queued, %llu linked (%.1f s), %llu failed, %llu swapped in; %llu with the vertex "
                  "formats as constants, %llu with indexed loads' words 3 and strides (%llu of those libraries failed; %llu of %llu draws "
-                 "on such a pipeline had other words or strides and drew with the fast-linked one)",
+                 "on such a pipeline had other words or strides and drew with the fast-linked one), %llu with their fixed-point colour targets "
+                 "named (halves rounded without the clamp)",
                  static_cast<unsigned long long>(w.relinks_queued.load()), static_cast<unsigned long long>(w.relinks_done.load()),
                  w.relink_us.load() / 1e6, static_cast<unsigned long long>(w.relinks_failed.load()),
                  static_cast<unsigned long long>(w.relinks_adopted.load()), static_cast<unsigned long long>(w.relinks_specialized.load()),
                  static_cast<unsigned long long>(w.relinks_w3.load()), static_cast<unsigned long long>(w.relink_spec_failed.load()),
-                 static_cast<unsigned long long>(g_spec_w3_misses.load()), static_cast<unsigned long long>(g_spec_w3_draws.load()));
+                 static_cast<unsigned long long>(g_spec_w3_misses.load()), static_cast<unsigned long long>(g_spec_w3_draws.load()),
+                 static_cast<unsigned long long>(w.relinks_narrow.load()));
     }
     host_log("render: vertex shaders compiled at creation: %llu clip-varying twins and %llu without vertex inputs among them "
              "(BBHOST_PREDICT_VARIANTS)", static_cast<unsigned long long>(g_vs_clip_twins.load()),
@@ -11510,6 +12863,30 @@ void precompile_report() {
     std::string reasons;
     for (const auto& [why, count] : w.fail_reasons) reasons += " " + why + " x" + std::to_string(count) + ";";
     if (!reasons.empty()) host_log("render: pixel shaders not compiled at creation, by reason:%s", reasons.c_str());
+    if (g_prebuild_report) g_prebuild_report();
+    if (g_recipe_shadow_n[0].load() || g_recipe_shadow_n[1].load() || g_recipe_shadow_n[2].load()) {
+        host_log("render: hull prebuild recipe shadow: synthesized recipes whose content key was the draw's: %llu; whose keys differ: %llu; "
+                 "not synthesized: %llu", static_cast<unsigned long long>(g_recipe_shadow_n[0].load()),
+                 static_cast<unsigned long long>(g_recipe_shadow_n[1].load()), static_cast<unsigned long long>(g_recipe_shadow_n[2].load()));
+    }
+    if (g_shadow_n[0].load() || g_shadow_n[1].load() || g_shadow_n[2].load()) {
+        host_log("render: hull prebuild shadow: native hull pipelines whose fixed state a sibling pipeline of their pixel shader had: %llu; "
+                 "with siblings, none the same: %llu; with no sibling drawn before: %llu", static_cast<unsigned long long>(g_shadow_n[0].load()),
+                 static_cast<unsigned long long>(g_shadow_n[1].load()), static_cast<unsigned long long>(g_shadow_n[2].load()));
+    }
+    if (g_layout_copies_made.load() || g_layout_copies_failed.load()) {
+        host_log("render: input layouts copied for the hull prebuild: %llu (%llu not readable); hull draws' LS checks: %llu match, %llu without a "
+                 "copy, %llu with another fetch shader, %llu differ", static_cast<unsigned long long>(g_layout_copies_made.load()),
+                 static_cast<unsigned long long>(g_layout_copies_failed.load()), static_cast<unsigned long long>(g_layout_check_n[0].load()),
+                 static_cast<unsigned long long>(g_layout_check_n[1].load()), static_cast<unsigned long long>(g_layout_check_n[2].load()),
+                 static_cast<unsigned long long>(g_layout_check_n[3].load()));
+    }
+    if (w.clip_twins_queued.load()) {
+        host_log("render: pixel shaders' clip twins for the pairs the bundles' names give (BBHOST_PREDICT_PS_CLIP): %llu queued, %llu built, %llu failed; "
+                 "%zu vertex shaders with clip distances",
+                 static_cast<unsigned long long>(w.clip_twins_queued.load()), static_cast<unsigned long long>(w.clip_twins_built.load()),
+                 static_cast<unsigned long long>(w.clip_twins_failed.load()), w.clip_vs.size());
+    }
     host_log("render: pixel shaders compiled at creation: %llu queued, %llu done (%llu early-fragment-tests twins beside them), %llu failed, %zu waiting (translate %.1f s, libraries %.1f s); "
              "draws that found the stage ready %llu; draw translations it did not serve: never queued %llu, still queued %llu, being compiled %llu, failed %llu, flat inputs %llu, input map %llu, "
              "early fragment tests (draw with %llu, without %llu), image dims %llu, sampler modes %llu, input enable %llu, resource registers %llu, "
@@ -11527,7 +12904,10 @@ void precompile_report() {
              names.c_str());
 }
 
-bool link_gfx_pipeline(GfxPipeline& pl, const GfxFixedState& f, const VertexInputPlan* vertex_input) {
+// `count`: not the pipeline itself but its twin with the counting stage in
+// place of the pixel shader (count_pipeline_locked), linked into *count from
+// the same vertex input, pre-rasterization and fragment output libraries.
+bool link_gfx_pipeline(GfxPipeline& pl, const GfxFixedState& f, const VertexInputPlan* vertex_input, VkPipeline* count = nullptr) {
     VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     ri.colorAttachmentCount = static_cast<std::uint32_t>(f.color_formats.size());
     ri.pColorAttachmentFormats = f.color_formats.data();
@@ -11560,14 +12940,15 @@ bool link_gfx_pipeline(GfxPipeline& pl, const GfxFixedState& f, const VertexInpu
 
     TessLibraryStages tess;
     if (pl.tess_hw) {
-        tess.vertex = pl.tess_attrs ? pl.tess_ls.module : pl.tess_vs;
+        tess.vertex = pl.tess_attrs || pl.tess_native ? pl.tess_ls.module : pl.tess_vs;
         tess.control = pl.tess_tcs;
         tess.control_points = pl.tess_control_points;
+        tess.content = pl.tess_native ? pl.tess_native_content : 0;
     }
     const VkPipeline pr = pre_raster_library(pl.vs, pl.gs, f.polygon_mode, f.depth_clamp, pl.layout, pl.set_layouts, pl.tess_hw ? &tess : nullptr,
                                              nullptr, true, f.rasterizer_discard, f.gl_clip_space);
 
-    const VkPipeline fs = fragment_library(pl.ps.meta(), pl.ps.module, pl.set_layouts[1], pl.layout);
+    const VkPipeline fs = count ? count_fragment_library(pl.layout) : fragment_library(pl.ps.meta(), pl.ps.module, pl.set_layouts[1], pl.layout);
 
     std::uint64_t fo_key = fnv1a(f.blends.data(), f.blends.size() * sizeof(VkPipelineColorBlendAttachmentState), formats_key);
     const VkPipeline fo = pipeline_library(kLibOutput, fo_key, "fragment output", 0, [&] {
@@ -11593,6 +12974,7 @@ bool link_gfx_pipeline(GfxPipeline& pl, const GfxFixedState& f, const VertexInpu
     VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     gpci.pNext = &lci;
     gpci.layout = pl.layout;
+    if (count) return vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &gpci, nullptr, count) == VK_SUCCESS;
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &gpci, nullptr, &pl.pipeline) == VK_SUCCESS;
     note_pipeline_work(kWorkLink, pl_us_since(t0));
@@ -11650,6 +13032,7 @@ bool link_gfx_pipeline(GfxPipeline& pl, const GfxFixedState& f, const VertexInpu
         pl.relink_clamp = f.depth_clamp;
         pl.relink_gl_clip = f.gl_clip_space;
         pl.relink_discard = f.rasterizer_discard;
+        pl.relink_wide = pl.ps.module && has_spec_constant(pl.ps.meta().spirv, gcn::kWideTargetSpecId) ? wide_targets(f.color_formats) : 0xff;
         pl.relink_pending = true;
     }
     return ok;
@@ -11750,8 +13133,153 @@ bool hlsl_test_refused(const GfxPipeline& pl) {
     return dxc && seen.fetch_add(1, std::memory_order_relaxed) % static_cast<std::uint64_t>(every) == 0;
 }
 
+// Counted by fragments (occlusion.cpp): `bound` - pl's pipeline as the draw
+// binds it, linked from libraries - again with the counting stage in place of
+// its pixel shader, for a draw that writes nothing. Made at the first such draw
+// and kept by `bound`; null where it could not be linked, and the draw keeps
+// its occlusion query. So does one whose pixel shader writes its own depth or
+// stencil reference: its test is not the rasterized depth's. A pixel shader's
+// discard goes uncounted - the draw reads more visible, never less. Under g.mu.
+VkPipeline count_pipeline_locked(GfxPipeline& pl, VkPipeline bound, const DrawState& s, const VertexInputPlan* vertex_input) {
+    static std::unordered_map<VkPipeline, VkPipeline> made;
+    if (const auto it = made.find(bound); it != made.end()) return it->second;
+    const std::uint32_t masked_changed = t_masked_blend_changed, masked_blending = t_masked_blend_blending;
+    const GfxFixedState f = fixed_state(s);
+    t_masked_blend_changed = masked_changed;
+    t_masked_blend_blending = masked_blending;
+    const char* const owner = t_library_owner;
+    t_library_owner = pl.name.c_str();
+    VkPipeline count = VK_NULL_HANDLE;
+    const bool own_depth = pl.ps.module && pl.ps.meta().spirv.size() > 5 && (ps_coarse_outputs(pl) & kPsDepthStencil);
+    if (!own_depth && !link_gfx_pipeline(pl, f, vertex_input, &count)) count = VK_NULL_HANDLE;
+    t_library_owner = owner;
+    made.emplace(bound, count);
+    if (made.size() <= 16) {
+        host_log("render: pipeline %s %s, for its draws between the game's occlusion dumps (occlusion: counted by fragments)", pl.name.c_str(),
+                 count ? "linked again with the counting stage" : own_depth ? "keeps its occlusion queries: its pixel shader writes its own depth"
+                                                                              : "could not be linked with the counting stage");
+    }
+    return count;
+}
+
 // The Vulkan pipeline of a translated and laid-out GfxPipeline, from any draw
 // state with its key (the key covers the fixed state and vertex input).
+void recipe_shadow_note(const GfxPipeline& pl, const DrawState& s, const GfxFixedState& f, const VertexInputPlan* vi, bool linked);
+// A native hull pipeline's first draw under the hull prebuild: whether it took the prebuild's pipeline (logged, counted).
+void hull_prebuild_note_draw(const GfxPipeline& pl, std::uint64_t key, bool taken);
+// BBHOST_HULL_PREBUILD_CHECK=1 (checks, with the hull prebuild on): a native hull pipeline's first draw that would take
+// the hull prebuild's pipeline builds its own in order instead, and the two create infos are compared part by part -
+// every field the driver reads, the stages' modules by handle (the stage cache's: the same translation is the same
+// module), their entry names and specialization data, and the strides left out where they are dynamic.
+const bool g_hull_prebuild_check = [] {
+    const char* e = std::getenv("BBHOST_HULL_PREBUILD_CHECK");
+    return e && e[0] == '1';
+}();
+const char* const kCreatePartNames[13] = {"flags", "stages", "vertex input", "input assembly", "tessellation", "viewport", "rasterization",
+                                          "multisample", "depth/stencil", "blend", "dynamic states", "rendering formats", "layout"};
+void gfx_create_parts(const VkGraphicsPipelineCreateInfo& c, bool dynamic_stride, std::uint64_t out[13], std::uint64_t stage_out[6][5]) {
+    const auto h = [](const void* p, std::size_t n, std::uint64_t seed) { return p && n ? fnv1a(p, n, seed) : seed ^ 0x9e3779b97f4a7c15ull; };
+    const auto chain = [&](const void* next, std::uint64_t v) {  // the pNext structures' types, and the fields of the ones made here
+        for (const auto* b = static_cast<const VkBaseInStructure*>(next); b; b = b->pNext) {
+            v = h(&b->sType, sizeof(b->sType), v);
+            if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO) {
+                v = h(&reinterpret_cast<const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo*>(b)->requiredSubgroupSize, 4, v);
+            } else if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT) {
+                v = h(&reinterpret_cast<const VkPipelineViewportDepthClipControlCreateInfoEXT*>(b)->negativeOneToOne, 4, v);
+            }
+        }
+        return v;
+    };
+    std::uint64_t v = 0;
+    out[0] = h(&c.flags, sizeof(c.flags), 1);
+    v = h(&c.stageCount, 4, 2);
+    for (std::uint32_t i = 0; i < 6; ++i) {
+        for (std::uint32_t k = 0; k < 5; ++k) stage_out[i][k] = 0;
+    }
+    for (std::uint32_t i = 0; i < c.stageCount; ++i) {
+        const VkPipelineShaderStageCreateInfo& st = c.pStages[i];
+        std::uint64_t part[5];
+        part[0] = h(&st.stage, sizeof(st.stage), h(&st.flags, sizeof(st.flags), 21));
+        const std::uint64_t spv = module_spirv_hash(st.module);
+        part[1] = spv ? spv : h(&st.module, sizeof(st.module), 22);  // the same SPIR-V, whichever module holds it
+        part[2] = h(st.pName, st.pName ? std::strlen(st.pName) : 0, 23);
+        part[3] = 24;
+        if (const VkSpecializationInfo* sp = st.pSpecializationInfo) {
+            part[3] = h(sp->pMapEntries, sp->mapEntryCount * sizeof(VkSpecializationMapEntry), part[3]);
+            part[3] = h(sp->pData, sp->dataSize, part[3]);
+        }
+        part[4] = chain(st.pNext, 25);
+        for (std::uint32_t k = 0; k < 5; ++k) v = h(&part[k], 8, v);
+        if (i < 6) {
+            for (std::uint32_t k = 0; k < 5; ++k) stage_out[i][k] = part[k];
+        }
+    }
+    out[1] = v;
+    v = 3;
+    if (const VkPipelineVertexInputStateCreateInfo* vi = c.pVertexInputState) {
+        for (std::uint32_t i = 0; i < vi->vertexBindingDescriptionCount; ++i) {
+            VkVertexInputBindingDescription b = vi->pVertexBindingDescriptions[i];
+            if (dynamic_stride) b.stride = 0;  // the draw's (VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE)
+            v = h(&b, sizeof(b), v);
+        }
+        v = h(vi->pVertexAttributeDescriptions, vi->vertexAttributeDescriptionCount * sizeof(VkVertexInputAttributeDescription), v);
+        v = chain(vi->pNext, v);
+    }
+    out[2] = v;
+    out[3] = c.pInputAssemblyState ? h(&c.pInputAssemblyState->topology, 8, 4) : 4;
+    out[4] = c.pTessellationState ? h(&c.pTessellationState->patchControlPoints, 4, chain(c.pTessellationState->pNext, 5)) : 5;
+    out[5] = c.pViewportState ? chain(c.pViewportState->pNext, h(&c.pViewportState->viewportCount, 4, h(&c.pViewportState->scissorCount, 4, 6))) : 6;
+    if (const VkPipelineRasterizationStateCreateInfo* r = c.pRasterizationState) {
+        v = h(&r->depthClampEnable, sizeof(*r) - offsetof(VkPipelineRasterizationStateCreateInfo, depthClampEnable), 7);
+        out[6] = chain(r->pNext, v);
+    } else {
+        out[6] = 7;
+    }
+    if (const VkPipelineMultisampleStateCreateInfo* m = c.pMultisampleState) {
+        v = h(&m->rasterizationSamples, 4, 8);
+        v = h(&m->sampleShadingEnable, 4, v);
+        v = h(&m->minSampleShading, 4, v);
+        v = h(m->pSampleMask, m->pSampleMask ? 4 : 0, v);
+        v = h(&m->alphaToCoverageEnable, 8, v);
+        out[7] = chain(m->pNext, v);
+    } else {
+        out[7] = 8;
+    }
+    out[8] = c.pDepthStencilState ? h(&c.pDepthStencilState->depthTestEnable,
+                                       sizeof(VkPipelineDepthStencilStateCreateInfo) - offsetof(VkPipelineDepthStencilStateCreateInfo, depthTestEnable), 9)
+                                  : 9;
+    if (const VkPipelineColorBlendStateCreateInfo* b = c.pColorBlendState) {
+        v = h(&b->logicOpEnable, 8, 10);
+        v = h(b->pAttachments, b->attachmentCount * sizeof(VkPipelineColorBlendAttachmentState), v);
+        v = h(b->blendConstants, sizeof(b->blendConstants), v);
+        out[9] = chain(b->pNext, v);
+    } else {
+        out[9] = 10;
+    }
+    if (const VkPipelineDynamicStateCreateInfo* d = c.pDynamicState) {
+        std::vector<VkDynamicState> dyn(d->pDynamicStates, d->pDynamicStates + d->dynamicStateCount);
+        std::sort(dyn.begin(), dyn.end());
+        out[10] = h(dyn.data(), dyn.size() * sizeof(VkDynamicState), 11);
+    } else {
+        out[10] = 11;
+    }
+    v = 12;
+    for (const auto* b = static_cast<const VkBaseInStructure*>(c.pNext); b; b = b->pNext) {
+        v = h(&b->sType, sizeof(b->sType), v);
+        if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+            const auto* ri = reinterpret_cast<const VkPipelineRenderingCreateInfo*>(b);
+            v = h(&ri->viewMask, 4, v);
+            v = h(ri->pColorAttachmentFormats, ri->colorAttachmentCount * sizeof(VkFormat), v);
+            v = h(&ri->depthAttachmentFormat, 4, v);
+            v = h(&ri->stencilAttachmentFormat, 4, v);
+        }
+    }
+    out[11] = v;
+    out[12] = h(&c.layout, sizeof(c.layout), 13);
+}
+// The hull prebuild's pipeline under `key`, for the check (null when the key is not one it built); the check's result.
+const GfxPipeline* hull_prebuilt_for_check(std::uint64_t key);
+void hull_prebuild_check_result(bool same);
 bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputPlan* vertex_input, std::size_t fetch_dwords) {
     const PipelineBuildScope build_scope(pl, "created");
     const RunOnlyCache run_only(pl.hlsl_salted);  // an edited shader's: its libraries and pipeline the run's own
@@ -11790,7 +13318,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
             // The GPU particles: the ES and the GS as one vertex stage.
             stage(VK_SHADER_STAGE_VERTEX_BIT, pl.gs_vs_module);
         } else if (pl.gs_native) {
-            // BBHOST_GX_PARTICLES=gs: the ES the vertex stage, `vs` the GS.
+            // With their geometry stage (host/particle_path.h): the ES the vertex stage, `vs` the GS.
             stage(VK_SHADER_STAGE_VERTEX_BIT, pl.gs_es.module);
             stage(VK_SHADER_STAGE_GEOMETRY_BIT, pl.vs.module);
         } else {
@@ -11802,14 +13330,28 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     collect_stages();
     // Pixel shaders at wave32: built whole, the fragment stage is given its
     // subgroup size here (linked, in its library: fragment_library).
-    // A pipeline with set 4 (a native hull pipeline, a particle LS's constant
-    // buffers) is built whole: its layout has a set past the shared ones,
-    // which the fragment library a pixel shader shares does not.
-    const bool linked = use_pipeline_library() && pl.layout && !pl.tess_set_layout && !pl.gs_native;
+    // A pipeline with set 4 (a particle LS's constant buffers) is built whole:
+    // its layout has a set past the shared ones, which the fragment library a
+    // pixel shader shares does not. A native hull pipeline links from
+    // libraries of its own layout (its pixel shader's fragment library made
+    // for it): built while its place loads, they leave the draw only the link
+    // (BBHOST_TESS_NATIVE_LINKED=1; whole otherwise).
+    const bool linked = use_pipeline_library() && pl.layout && (!pl.tess_set_layout || (pl.tess_native && tess_native_linked())) && !pl.gs_native;
+    pl.dynamic_stride = g_tess_dynamic_stride && pl.tess_native && !linked && vertex_input && !vertex_input->bindings.empty();
     const char* const owner = t_library_owner;
     t_library_owner = pl.name.c_str();
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo ps_wave{};
     const bool ps_sized = !linked && pl.ps.module && fragment_stage_wave(pl.ps.meta(), stages.back(), ps_wave);
+    // Built whole, the pixel shader has its targets' formats at once (linked,
+    // its optimized relink names them: relink_build).
+    static constexpr VkSpecializationMapEntry kWideEntry{gcn::kWideTargetSpecId, 0, 4};
+    std::uint32_t ps_wide = 0xff;
+    const VkSpecializationInfo ps_wide_spec{1, &kWideEntry, sizeof(ps_wide), &ps_wide};
+    const auto name_targets = [&](const std::vector<VkFormat>& formats) {
+        if (!pl.ps.module || !has_spec_constant(pl.ps.meta().spirv, gcn::kWideTargetSpecId)) return;
+        ps_wide = wide_targets(formats);
+        if (ps_wide != 0xff) stages.back().pSpecializationInfo = &ps_wide_spec;
+    };
 
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     if (vertex_input && (!pl.gs_native || pl.gs_es_input)) {  // Vulkan vertex input (a particle GS's ES reads its buffers itself)
@@ -11820,6 +13362,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     }
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     GfxFixedState f = fixed_state(s);
+    if (!linked) name_targets(f.color_formats);
     // Native+: the glow's addition takes the menu's Bloom as its blend constant (Lantern's scaled
     // glow; the draw sets the constant, draw_impl).
     pl.np_scaled_glow = pl.np_pass == nativeplus::Pass::GlowAdd && !f.blends.empty() && nativeplus::glow_add_blend(f.blends[0]);
@@ -11833,11 +13376,17 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
                                           ? pipeline_content_key(pl, s, f, vertex_input, linked)
                                           : 0;
     t_replay_key = t_replaying ? content_key : 0;
-    if (content_key && !t_replaying && take_prebuilt(pl, content_key)) {
+    if (content_key && !t_replaying) recipe_shadow_note(pl, s, f, vertex_input, linked);  // BBHOST_LOG_TESS_CREATIONS=1 (checks)
+    // BBHOST_HULL_PREBUILD_CHECK=1: built here instead, against the prebuild's.
+    const GfxPipeline* const check_pre =
+        g_hull_prebuild_check && content_key && !t_replaying && pl.tess_native ? hull_prebuilt_for_check(content_key) : nullptr;
+    if (content_key && !t_replaying && !check_pre && take_prebuilt(pl, content_key)) {
+        if (pl.tess_native) hull_prebuild_note_draw(pl, content_key, true);
         t_library_owner = owner;
         g.gfx_pipelines.fetch_add(1);
         return true;
     }
+    if (content_key && !t_replaying && pl.tess_native) hull_prebuild_note_draw(pl, content_key, false);
     if (t_masked_blend_changed) {  // built here: one whose blend state BBHOST_MASKED_BLEND zeroed for a target
         g_masked_blend_pipelines.fetch_add(1, std::memory_order_relaxed);
         if (t_masked_blend_blending) g_masked_blend_blending.fetch_add(1, std::memory_order_relaxed);
@@ -11878,9 +13427,11 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     cb.pAttachments = f.blends.data();
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
                             VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-                            VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BOUNDS, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE};
+                            VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BOUNDS, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
+                            VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE};
     std::uint32_t ndyn = g.has_depth_bounds ? 7 : 6;
     if (f.rasterizer_discard) dyn[ndyn++] = VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE;  // the draw sets it on
+    if (pl.dynamic_stride) dyn[ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;  // the draw binds its strides
     VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dsi.dynamicStateCount = ndyn;
     dsi.pDynamicStates = dyn;
@@ -11911,6 +13462,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     const auto t0 = std::chrono::steady_clock::now();
     // A whole pipeline, without libraries: the driver compiles every stage.
     const auto create_whole = [&] {
+        if (g_hull_prebuild_check && pl.tess_native) gfx_create_parts(gpci, pl.dynamic_stride, pl.create_parts, pl.create_stage_parts);
         const auto w0 = std::chrono::steady_clock::now();
         const bool ok = vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &gpci, nullptr, &pl.pipeline) == VK_SUCCESS;
         note_pipeline_work(kWorkWhole, work_us_since(w0));
@@ -11928,6 +13480,29 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
         created = create_whole();
         fragment_stage_wave_refused(created);
     }
+    if (check_pre && created) {
+        std::string d;
+        for (int k = 0; k < 13; ++k) {
+            if (pl.create_parts[k] != check_pre->create_parts[k]) d += std::string(d.empty() ? "" : ", ") + kCreatePartNames[k];
+        }
+        static const char* const kStagePart[5] = {"stage", "SPIR-V", "entry name", "specialization", "pNext"};
+        for (int i = 0; i < 6; ++i) {
+            for (int k = 0; k < 5; ++k) {
+                if (pl.create_stage_parts[i][k] != check_pre->create_stage_parts[i][k]) {
+                    char w[96];
+                    std::snprintf(w, sizeof(w), " (stage %d's %s%s)", i, kStagePart[k],
+                                  k == 1 && (!pl.create_stage_parts[i][k] || !check_pre->create_stage_parts[i][k]) ? ", a module not seen made" : "");
+                    d += w;
+                }
+            }
+        }
+        static std::atomic<int> logs{0};
+        if (logs.fetch_add(1, std::memory_order_relaxed) < 128) {
+            host_log("render: hull prebuild check: %s (key %016llx): the draw's create info against the prebuild's: %s", pl.name.c_str(),
+                     static_cast<unsigned long long>(content_key), d.empty() ? "the same in every part" : ("differs in " + d).c_str());
+        }
+        hull_prebuild_check_result(d.empty());
+    }
     if (created && hlsl_test_refused(pl)) {
         vkDestroyPipeline(g.device, pl.pipeline, nullptr);
         pl.pipeline = VK_NULL_HANDLE;
@@ -11942,6 +13517,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
                 created = link_gfx_pipeline(pl, f, vertex_input);
             } else {
                 collect_stages();
+                name_targets(f.color_formats);
                 gpci.stageCount = static_cast<std::uint32_t>(stages.size());
                 gpci.pStages = stages.data();
                 ps_wave = {};
@@ -12095,7 +13671,7 @@ GfxPipeline& gfx_pipeline(const DrawState& s, std::uint64_t key, const std::vect
                           const std::vector<std::pair<std::uint32_t, bool>>& ps_dims,
                           const std::vector<bool>& vs_sampler_modes, const std::vector<bool>& ps_sampler_modes,
                           bool cb_no_fallback = false, const VertexInputPlan* vertex_input = nullptr, bool create = true,
-                          bool layout_only = false) {
+                          bool layout_only = false, bool cb_storage = false) {
     if (GfxPipeline* pl = gfx_lookup(key)) return *pl;
     if (run_part_stop(kRunStopPipeline)) {
         // Built in order (BBHOST_RUN_COMMIT): a run part's draw stops at a
@@ -12113,6 +13689,7 @@ GfxPipeline& gfx_pipeline(const DrawState& s, std::uint64_t key, const std::vect
         cache_rw::Write cw(cache_rw::kPipelines);  // stage 4b.1b's readers find it whole
         entry = &g_gfx[key];
     }
+    entry->cb_storage = cb_storage;
     GfxPipeline& built = build_gfx_pipeline(*entry, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes,
                                             ps_sampler_modes, cb_no_fallback, vertex_input, create, layout_only);
     std::atomic_ref<bool>(entry->made).store(true, std::memory_order_release);  // the pool's readers may take it now
@@ -12304,7 +13881,8 @@ void queue_pipeline_build(GfxPipeline& base, GfxPipeline& variant, const DrawSta
         job->has_vertex_input = true;
         job->vertex_input = *vertex_input;
     }
-    if (&base != &variant) std::atomic_ref<bool>(base.lean_building).store(true, std::memory_order_release);  // (lean_building_of)
+    if (&base != &variant)  // (lean_building_of, lean_storage_building_of)
+        std::atomic_ref<bool>(variant.cb_storage ? base.lean_storage_building : base.lean_building).store(true, std::memory_order_release);
     LeanBuilders& w = lean_builders();
     {
         std::lock_guard<std::mutex> lk(w.mu);
@@ -12320,12 +13898,13 @@ void queue_lean_variant(GfxPipeline& base, std::uint64_t lean_key, const DrawSta
                         const std::string& vs_name, const std::string& ps_name,
                         const std::vector<std::pair<std::uint32_t, bool>>& vs_dims,
                         const std::vector<std::pair<std::uint32_t, bool>>& ps_dims, const std::vector<bool>& vs_modes,
-                        const std::vector<bool>& ps_modes, const VertexInputPlan* vertex_input) {
+                        const std::vector<bool>& ps_modes, const VertexInputPlan* vertex_input, bool cb_storage = false) {
     GfxPipeline* lean_entry = nullptr;
     {
         cache_rw::Write cw(cache_rw::kPipelines);  // stage 4b.1b's readers find it whole
         lean_entry = &g_gfx[lean_key];
     }
+    lean_entry->cb_storage = cb_storage;  // the storage lean variant (GfxPipeline::lean_storage_variant)
     queue_pipeline_build(base, *lean_entry, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_modes, ps_modes,
                          vertex_input);
 }
@@ -12344,9 +13923,10 @@ void apply_lean_builds_locked() {
         variant->building = false;
         std::atomic_ref<bool>(variant->made).store(true, std::memory_order_release);
         if (base == variant) continue;  // a native hull pipeline (queue_native_pipeline): drawn by its own key
-        // Published after the variant is made, for stage 4b's pool (lean_of).
-        std::atomic_ref<GfxPipeline*>(base->lean_variant).store(variant, std::memory_order_release);
-        std::atomic_ref<bool>(base->lean_building).store(false, std::memory_order_release);
+        // Published after the variant is made, for stage 4b's pool (lean_of, lean_storage_of).
+        const bool storage = variant->cb_storage;
+        std::atomic_ref<GfxPipeline*>(storage ? base->lean_storage_variant : base->lean_variant).store(variant, std::memory_order_release);
+        std::atomic_ref<bool>(storage ? base->lean_storage_building : base->lean_building).store(false, std::memory_order_release);
     }
 }
 
@@ -12630,7 +14210,7 @@ bool served_fixed(const VertexInputPlan& vi, const gcn::VertexElement& e, std::u
 // The vertex ids of draw d's first n vertices: its indices (16- or 32-bit, from the index buffer) or 0..n-1, plus
 // VGT_INDX_OFFSET; null when they cannot be read, with why.
 const char* draw_vertex_ids(const GpuDraw& d, std::uint32_t n, std::uint32_t* ids) {
-    const std::int64_t base = d.gx && d.gx_render ? static_cast<std::int32_t>(d.gx->base_vertex) : d.ctx ? static_cast<std::int32_t>(d.ctx[0x102]) : 0;
+    const std::int64_t base = d.gx ? static_cast<std::int32_t>(d.gx->base_vertex) : 0;
     for (std::uint32_t i = 0; i < n; ++i) {
         std::int64_t id = i;
         if (d.index_va) {
@@ -13204,7 +14784,7 @@ bool resolve_resource_impl(const gcn::ResourcePath& path, const std::uint32_t* u
 
 // A GX draw's binding from the records its pending-state objects
 // give (GxStageRecords obj_*), mapped through the shader's user-data
-// descriptors as compare_gx_bindings does, instead of walking user data
+// descriptors, instead of walking user data
 // through the command-buffer tables. False falls back to user data;
 // g_gx_resolves counts why.
 enum GxResolve { kGxRecord, kGxNoDescriptor, kGxShape, kGxShort, kGxNoObject, kGxResolveKinds };
@@ -13853,7 +15433,7 @@ void velo_cloth_twin_locked(VertexInputPlan& p, const std::string& vs_name, cons
         const auto then = v.last.find(id);
         Located loc;
         if (velo_cloth_given() && then != v.last.end() && k < then->second.size() && then->second[k].bytes.size() == bytes &&
-            shadow_copy_bytes_locked(then->second[k].bytes.data(), bytes, loc)) {
+            shadow_copy_bytes_locked(then->second[k].bytes.data(), bytes, loc, va)) {
             buffer = loc.buffer;
             offset = loc.offset;
             ++v.given;
@@ -14018,6 +15598,7 @@ bool rt_remake_locked(RtImage& r, bool existing_room, bool own = false) {
     ici.usage = r.usage;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(g.device, &ici, nullptr, &n.image) != VK_SUCCESS) return false;
+    vk_name_image(n.image, "moved target", r.base, ici);
     bool placed = false;
     if (own) {
         VkMemoryRequirements req{};
@@ -15176,6 +16757,87 @@ void cross_vendor_report() {
              static_cast<ull>(g_layout_fixed[0].load()), sampler_fixes_on() ? "on" : "off", gcn::image_store_bounds() ? "on" : "off");
 }
 
+// The census's line: by module identity, the lean (no-fallback) vertex, pixel and compute modules made, those of
+// them that can walk the page table, and those of the walkers a draw or dispatch used; the modules of the other
+// pipelines that drew (with no constant buffer, so no variant of their own, or a fallback a draw created); and the
+// compute programs with no lean variant (their dispatches run the module that walks where anything does). A lift and
+// DXC's module of it count apart. Named: the first walkers that ran.
+void report_walk_census_locked() {
+    struct Kind {
+        std::set<std::uint64_t> made, walks, walks_used;
+    };
+    Kind lean[4];  // vertex, pixel, compute, and a tessellation or geometry stage drawn as the pipeline's vertex stage
+    Kind other;    // the modules of the other pipelines that drew
+    std::vector<std::string> named;  // the first walkers that ran
+    const auto note_name = [&](const std::string& what) {
+        if (named.size() < 8 && std::find(named.begin(), named.end(), what) == named.end()) named.push_back(what);
+    };
+    {
+        std::lock_guard<std::mutex> lk(g_walk_census_mu);
+        for (const auto& [key, p] : g_gfx) {
+            if (p.building || p.failed || p.layout_only) continue;
+            for (const auto& [mod, stage] : {std::pair<VkShaderModule, const char*>{p.vs.module, "VS"}, {p.ps.module, "PS"}}) {
+                const auto it = mod ? g_walk_census.find(mod) : g_walk_census.end();
+                if (it == g_walk_census.end()) continue;
+                const WalkCensusModule& e = it->second;
+                if (p.lean) {
+                    Kind& k = lean[e.model == 0 ? 0 : e.model == 4 ? 1 : 3];
+                    k.made.insert(e.id);
+                    if (!e.reaches) continue;
+                    k.walks.insert(e.id);
+                    if (p.draws) {
+                        k.walks_used.insert(e.id);
+                        note_name(std::string(stage) + " of " + p.name);
+                    }
+                } else if (p.draws) {
+                    other.made.insert(e.id);
+                    if (!e.reaches) continue;
+                    other.walks.insert(e.id);
+                    other.walks_used.insert(e.id);
+                    note_name(std::string(stage) + " of " + p.name + " (no lean variant)");
+                }
+            }
+        }
+    }
+    // Compute: the lean variant's module words are kept with it, a program's own in its meta - scanned here, once.
+    std::uint64_t no_lean = 0, no_lean_walks = 0, no_lean_used = 0;
+    for (const auto& [key, pl] : g.pipelines) {
+        if (pl.pending || pl.failed || pl.fill || pl.copy || pl.image_blit || pl.buffer_to_image) continue;  // (the host performs those shapes)
+        if (pl.lean) {
+            const std::vector<std::uint32_t>& w = pl.lean->meta.spirv;
+            const walk_census::Scan sc = walk_census::scan(w.data(), w.size());
+            const std::uint64_t id = spirv_identity(w);
+            lean[2].made.insert(id);
+            if (!sc.reaches) continue;
+            lean[2].walks.insert(id);
+            if (pl.dispatches) {
+                lean[2].walks_used.insert(id);
+                note_name("CS " + pl.name);
+            }
+            continue;
+        }
+        ++no_lean;
+        const walk_census::Scan sc = walk_census::scan(pl.meta.spirv.data(), pl.meta.spirv.size());
+        if (sc.reaches) ++no_lean_walks;
+        if (pl.dispatches) {
+            ++no_lean_used;
+            if (sc.reaches) note_name("CS " + pl.name + " (no lean variant)");
+        }
+    }
+    using ull = unsigned long long;
+    host_log("render: page-table walks in the modules that run (by module identity): lean VS %llu of %llu can walk (%llu of them "
+             "drawn with), PS %llu of %llu (%llu), CS %llu of %llu (%llu dispatched), tessellation and geometry stages %llu of %llu "
+             "(%llu); other pipelines that drew %llu of %llu; compute programs with no lean variant %llu (%llu can walk, %llu "
+             "dispatched)",
+             static_cast<ull>(lean[0].walks.size()), static_cast<ull>(lean[0].made.size()), static_cast<ull>(lean[0].walks_used.size()),
+             static_cast<ull>(lean[1].walks.size()), static_cast<ull>(lean[1].made.size()), static_cast<ull>(lean[1].walks_used.size()),
+             static_cast<ull>(lean[2].walks.size()), static_cast<ull>(lean[2].made.size()), static_cast<ull>(lean[2].walks_used.size()),
+             static_cast<ull>(lean[3].walks.size()), static_cast<ull>(lean[3].made.size()), static_cast<ull>(lean[3].walks_used.size()),
+             static_cast<ull>(other.walks_used.size()), static_cast<ull>(other.made.size()), static_cast<ull>(no_lean),
+             static_cast<ull>(no_lean_walks), static_cast<ull>(no_lean_used));
+    for (const std::string& n : named) host_log("render:   a module that walks and ran: %s", n.c_str());
+}
+
 // OnePass cube shadows' draws given their six faces (onepass_faces_locked),
 // and those whose light block was not found (drawn with none: nothing).
 std::atomic<std::uint64_t> g_onepass_faced{0}, g_onepass_unfaced{0};
@@ -15188,8 +16850,33 @@ void render_report() {
                  static_cast<unsigned long long>(g_onepass_faced.load()), static_cast<unsigned long long>(g_onepass_unfaced.load()),
                  static_cast<unsigned long long>(n));
     if (list_resolve::commit_compare()) ::run_compare_log();
-    host_log("%s", gx_state_report().c_str());
+    {
+        // One line at a time: a log line holds 1,024 bytes.
+        std::string rep = gx_state_report();
+        if (const std::string hooks = draw_hooks::report(&::list_why_name); !hooks.empty()) rep += "\n" + hooks;
+        for (std::size_t at = 0; at < rep.size();) {
+            const std::size_t nl = rep.find('\n', at);
+            host_log("%s", rep.substr(at, nl == std::string::npos ? std::string::npos : nl - at).c_str());
+            if (nl == std::string::npos) break;
+            at = nl + 1;
+        }
+    }
     cb_proof::report();
+    cb_census::report();
+    if (g.cb_uniform_dwords) {
+        const auto [uniform_draws, uniform_bindings] = uniform_counts_sum();
+        host_log("render: constant buffers as uniform buffers: %llu draws pushed %llu of them; %llu copied onto the %llu-byte step from "
+                 "where they lay; %llu lean draws with a first byte off it, %llu of them drawn with their storage lean variant, the "
+                 "rest with their translation",
+                 static_cast<unsigned long long>(uniform_draws), static_cast<unsigned long long>(uniform_bindings),
+                 static_cast<unsigned long long>(g_uniform_realigned.load()), static_cast<unsigned long long>(g.ubo_align),
+                 static_cast<unsigned long long>(g_uniform_misfits.load()), static_cast<unsigned long long>(g_storage_lean_draws.load()));
+        if (!gcn::cb_uniform_range_check())
+            host_log("render: %llu bindings whose V# is shorter than what their stage reads, left storage buffers",
+                     static_cast<unsigned long long>(g_uniform_short.load()));
+        if (uniform_compare_on()) uniform_compare_report();
+        uniform_refused_report();
+    }
     if (const std::string b = bindless_report(); !b.empty()) host_log("render: %s", b.c_str());
     if (g_binding_plans) {
         host_log("render: GX stages whose user data was not built (the no-fallback variant touches none, every binding from the "
@@ -15316,13 +17003,29 @@ void render_report() {
                  static_cast<unsigned long long>(g_token_draws_seen.load()), static_cast<unsigned long long>(g_token_with_gx.load()),
                  static_cast<unsigned long long>(g_token_tess.load()));
     }
-    if (g_mw_draws.load()) {
+    if (g_mw_draws.load() || g_mw_vertex_known[2].load() || g_mw_vertex_unknown[2].load()) {
+        using ull = unsigned long long;
         host_log("render: middleware draws from GX records (stage 7) %llu: constant buffers copied as known memory %llu, vertex records "
-                 "%llu (%llu known but not copied, %llu not known: today's path), index ranges by their copy %llu",
-                 static_cast<unsigned long long>(g_mw_draws.load()), static_cast<unsigned long long>(g_mw_cb_known.load()),
-                 static_cast<unsigned long long>(g_mw_vertex_known.load()), static_cast<unsigned long long>(g_mw_vertex_known_failed.load()),
-                 static_cast<unsigned long long>(g_mw_vertex_unknown.load()), static_cast<unsigned long long>(g_mw_index_known.load()));
+                 "copied as known memory: YEBIS's %llu, Scaleform's %llu, the wrapper's own %llu (known but not copied: %llu, %llu, %llu; "
+                 "not known, the mirrors' and the imports' way: %llu, %llu, %llu), index ranges by their copy %llu",
+                 static_cast<ull>(g_mw_draws.load()), static_cast<ull>(g_mw_cb_known.load()), static_cast<ull>(g_mw_vertex_known[0].load()),
+                 static_cast<ull>(g_mw_vertex_known[1].load()), static_cast<ull>(g_mw_vertex_known[2].load()),
+                 static_cast<ull>(g_mw_vertex_known_failed[0].load()), static_cast<ull>(g_mw_vertex_known_failed[1].load()),
+                 static_cast<ull>(g_mw_vertex_known_failed[2].load()), static_cast<ull>(g_mw_vertex_unknown[0].load()),
+                 static_cast<ull>(g_mw_vertex_unknown[1].load()), static_cast<ull>(g_mw_vertex_unknown[2].load()),
+                 static_cast<ull>(g_mw_index_known.load()));
         if (const std::string mc = mw_copies::report(); !mc.empty()) host_log("render:   the middleware's geometry by its bytes: %s", mc.c_str());
+        if (const std::string mk = mw_known_compare_report(); !mk.empty()) host_log("render:   %s", mk.c_str());
+    }
+    {
+        // A vertex record bound from a copy off its own low byte: planned by where that copy lies. An error wherever a
+        // compare runs (BBHOST_VERTEX_RECORDED=compare, BBHOST_SF_KNOWN_VERTEX=2).
+        const std::uint64_t v = g_vtx_off_low[0].load(), w = g_vtx_off_low[1].load();
+        const bool compare = vertex_recorded_compare() || mw_native::sf_known_vertex() == 2 || mw_native::wrapper_known() == 2;
+        if (v || w || compare)
+            host_log("render: vertex records bound from a copy off their own low byte: copy versions %llu, windows %llu%s",
+                     static_cast<unsigned long long>(v), static_cast<unsigned long long>(w),
+                     (v || w) && compare ? " - ERROR: a compare run holds none" : "");
     }
     if (g_frames_watched) {
         host_log("render: %llu of %llu frames watched went over the brightness mark (%.1f%%)",
@@ -15376,13 +17079,14 @@ void render_report() {
                      as_vs.empty() ? "none" : as_vs.c_str());
         }
         if (g_gs_vs_draws.load()) {
-            host_log("render: of them as one vertex stage (the GPU particles' default; BBHOST_GX_PARTICLES=gs draws them with the geometry "
+            host_log("render: of them as one vertex stage (BBHOST_GX_PARTICLES=gs draws them with the geometry "
                      "shader): %llu, their emitters' room %llu vertices, the most room %u particles; of a GS with an emit gate %llu with "
                      "it shut (a particle's first vertices drawn), %llu open, %llu whose gate was not read (BBHOST_GX_PARTICLE_GATE=0: "
-                     "every one whole)",
+                     "every one whole); ring bindings not looked up, as the stage stores nothing there: %llu",
                      static_cast<unsigned long long>(g_gs_vs_draws.load()), static_cast<unsigned long long>(g_gs_vs_vertices.load()),
                      g_gs_vs_capacity_max.load(), static_cast<unsigned long long>(g_gs_gate_shut.load()),
-                     static_cast<unsigned long long>(g_gs_gate_open.load()), static_cast<unsigned long long>(g_gs_gate_unread.load()));
+                     static_cast<unsigned long long>(g_gs_gate_open.load()), static_cast<unsigned long long>(g_gs_gate_unread.load()),
+                     static_cast<unsigned long long>(g_unread_buffers.load()));
         }
     }
     {
@@ -15441,18 +17145,20 @@ void render_report() {
             return static_cast<unsigned long long>(c ? g_render_cost_ns[k].load() / c : 0);
         };
         const auto calls = [](int k) { return static_cast<unsigned long long>(g_render_cost_n[k].load()); };
-        host_log("render: GX cost ns each: input compare %llu (%llu), stage user data %llu (%llu), vertex table %llu (%llu)",
-                 per(kRenderCostCompare), calls(kRenderCostCompare), per(kRenderCostUserData), calls(kRenderCostUserData),
-                 per(kRenderCostVertexTable), calls(kRenderCostVertexTable));
+        host_log("render: GX cost ns each: stage user data %llu (%llu), vertex table %llu (%llu)",
+                 per(kRenderCostUserData), calls(kRenderCostUserData), per(kRenderCostVertexTable), calls(kRenderCostVertexTable));
         report_render_split(true);
         host_log("render: GX constant buffers sampled: %llu stages, %llu buffers, %llu bytes; changed between the call and the draw %llu",
                  static_cast<unsigned long long>(g_cb_check_stages.load()), static_cast<unsigned long long>(g_cb_check_buffers.load()),
                  static_cast<unsigned long long>(g_cb_check_bytes.load()), static_cast<unsigned long long>(g_cb_check_changed.load()));
     }
     {
-        // Page-table walks the shaders keep, by reason: program
-        // sites and the draws that ran them, over the no-fallback variants.
-        // Draws also by source: from GX records, and of those from host-draw tokens.
+        // Page-table walks the shaders keep, by reason: program sites and the
+        // draws that ran them, in the modules that run (stage_walks: a lifted
+        // stage's none), over every pipeline. Draws also by source: from GX
+        // records, and of those from host-draw tokens. A pipeline that is not
+        // a no-fallback variant binds no constant buffer, so it has none of
+        // its own: the same stages, counted apart.
         struct WalkCount {
             std::uint64_t sites = 0, draws = 0, gx_draws = 0, token_draws = 0;
         };
@@ -15464,13 +17170,13 @@ void render_report() {
             if (!p.lean) {
                 other_draws += p.draws;
                 other_tokens += p.token_draws;
-                continue;
+            } else {
+                lean_draws += p.draws;
+                lean_tokens += p.token_draws;
             }
-            lean_draws += p.draws;
-            lean_tokens += p.token_draws;
             bool any = false;
-            for (const gcn::TranslateResult* meta : {&p.vs.meta(), &p.ps.meta()}) {
-                for (const auto& [why, sites] : meta->walks) {
+            for (const ShaderStage* st : {&p.vs, &p.ps, &p.tess_ls}) {
+                for (const auto& [why, sites] : stage_walks(*st)) {
                     WalkCount& w = walks[why];
                     w.sites += sites;
                     w.draws += p.draws;
@@ -15496,11 +17202,11 @@ void render_report() {
                      static_cast<unsigned long long>(g_skip_draws.load()), static_cast<unsigned long long>(g_tables_skipped.load()),
                      static_cast<unsigned long long>(g_skip_rebuilds.load()), static_cast<unsigned long long>(g_skip_rebuilds_lean.load()));
         }
-        host_log("render: draws on no-fallback pipelines %llu (%llu of them keep page-table walks), on fallback pipelines %llu; "
-                 "of them from host-draw tokens %llu (%llu), %llu",
-                 static_cast<unsigned long long>(lean_draws), static_cast<unsigned long long>(walk_draws),
-                 static_cast<unsigned long long>(other_draws), static_cast<unsigned long long>(lean_tokens),
-                 static_cast<unsigned long long>(walk_tokens), static_cast<unsigned long long>(other_tokens));
+        host_log("render: draws on no-fallback pipelines %llu, on pipelines with no constant buffer to bind (no variant of their own) %llu; "
+                 "%llu of all of them keep page-table walks in the modules they run; of them from host-draw tokens %llu, %llu (%llu)",
+                 static_cast<unsigned long long>(lean_draws), static_cast<unsigned long long>(other_draws),
+                 static_cast<unsigned long long>(walk_draws), static_cast<unsigned long long>(lean_tokens),
+                 static_cast<unsigned long long>(other_tokens), static_cast<unsigned long long>(walk_tokens));
         for (const auto& [why, v] : walks) {
             host_log("render:   walk %s: %llu sites, %llu draws (from GX records %llu, from tokens %llu)", why.c_str(),
                      static_cast<unsigned long long>(v.sites), static_cast<unsigned long long>(v.draws),
@@ -15510,22 +17216,24 @@ void render_report() {
             // criterion is per operation, and these are the operations left.
             std::vector<std::pair<std::uint64_t, const GfxPipeline*>> by_draws;
             for (const auto& [key, p] : g_gfx) {
-                if (p.building || !p.lean) continue;
-                const bool vs_has = p.vs.meta().walks.count(why) != 0;
-                const bool ps_has = p.ps.meta().walks.count(why) != 0;
+                if (p.building) continue;
+                const bool vs_has = stage_walks(p.vs).count(why) != 0;
+                const bool ps_has = stage_walks(p.ps).count(why) != 0;
                 if (vs_has || ps_has) by_draws.push_back({p.draws, &p});
             }
             std::sort(by_draws.begin(), by_draws.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
             for (std::size_t k = 0; k < by_draws.size() && k < 6; ++k) {
                 const GfxPipeline& p = *by_draws[k].second;
-                const auto sites = [&](const gcn::TranslateResult& m) {
-                    const auto it = m.walks.find(why);
-                    return it == m.walks.end() ? 0ull : static_cast<unsigned long long>(it->second);
+                const auto sites = [&](const ShaderStage& st) {
+                    const auto& w = stage_walks(st);
+                    const auto it = w.find(why);
+                    return it == w.end() ? 0ull : static_cast<unsigned long long>(it->second);
                 };
                 host_log("render:     %s: %llu draws, vs %llu sites, ps %llu sites", p.name.c_str(),
-                         static_cast<unsigned long long>(by_draws[k].first), sites(p.vs.meta()), sites(p.ps.meta()));
+                         static_cast<unsigned long long>(by_draws[k].first), sites(p.vs), sites(p.ps));
             }
         }
+        report_walk_census_locked();
         // Which pipelines still have a lean variant reading a user-data table,
         // so the remaining constant-engine reconstruction reads as shaders to
         // fix. s[2] is the extended block (descriptor type 0x1a), s[12] the PS
@@ -15565,34 +17273,10 @@ void render_report() {
         host_log("render: tables and blocks still placed in the ring for GX draws %llu, for draws from tokens %llu, by user-data slot:%s",
                  static_cast<unsigned long long>(g_gx_tables_placed.load()), static_cast<unsigned long long>(g_token_tables_placed.load()),
                  slots.empty() ? " none" : slots.c_str());
-        std::string stale_slots;
-        for (int k = 0; k < 16; ++k) {
-            if (const std::uint64_t n = g_token_stale_by_slot[k].load()) stale_slots += " s[" + std::to_string(k) + "] " + std::to_string(n);
-        }
-        if (g_token_user_data_check) {
-            host_log("render: token draw stages checked %llu; that read a register-file user-data slot no descriptor names, nonzero %llu, "
-                     "by slot:%s",
-                     static_cast<unsigned long long>(g_token_stages_checked.load()), static_cast<unsigned long long>(g_token_stale_stages.load()),
-                     stale_slots.empty() ? " none" : stale_slots.c_str());
-        }
-        std::string set_slots;
-        for (int k = 0; k < 16; ++k) {
-            if (const std::uint64_t n = g_token_unnamed_set_by_slot[k].load()) set_slots += " s[" + std::to_string(k) + "] " + std::to_string(n);
-        }
-        if (g_token_user_data_check) {
-            host_log("render: token draw stages with an unnamed user-data slot not 0 in the register file %llu, by slot:%s",
-                     static_cast<unsigned long long>(g_token_unnamed_set_stages.load()), set_slots.empty() ? " none" : set_slots.c_str());
-        }
-        if (g_token_user_data_check) {
-            host_log("render: token draw stages checked against the variant that drew them %llu; reading an unnamed slot not 0 %llu, "
-                     "on fallback variants %llu",
-                     static_cast<unsigned long long>(g_token_bound_checked.load()), static_cast<unsigned long long>(g_token_bound_stale.load()),
-                     static_cast<unsigned long long>(g_token_bound_stale_fallback.load()));
-        }
-        host_log("render: HTILE clears run by draws from tokens %llu, with a nonzero clear value %llu; clears by any draw whose "
-                 "register clear values at the draw differed from the fill's %llu; fills whose depth DB_DEPTH_CLEAR did not yet hold %llu",
+        host_log("render: HTILE clears run by draws from tokens %llu, with a nonzero clear value %llu; fills whose depth the fill's "
+                 "clear value did not hold %llu",
                  static_cast<unsigned long long>(g_token_htile_clears.load()), static_cast<unsigned long long>(g_token_htile_clear_values.load()),
-                 static_cast<unsigned long long>(g_htile_clear_value_mismatch.load()), static_cast<unsigned long long>(g_htile_fill_register_lag.load()));
+                 static_cast<unsigned long long>(g_htile_fill_register_lag.load()));
     }
     if (g_vertex_input) {
         host_log("render: GX draws with Vulkan vertex input %llu, fetch shader kept %llu; vertex tables placed for vertex shaders that "
@@ -15603,12 +17287,13 @@ void render_report() {
                  "records the game rewrites, copied as their draw recorded %llu; records whose V# runs past their GX buffer, stopped at "
                  "its end %llu (mirrored then %llu)%s; records running on into a twin or a constant buffer's home whose bytes may "
                  "differ from its memory's, read up to the draw's last vertex %llu; reads across a home holding its memory's bytes, "
-                 "the home kept %llu",
+                 "the home kept %llu; records a copy version held, bound there %llu",
                  static_cast<unsigned long long>(g_vertex_staged_records.load()),
                  static_cast<unsigned long long>(g_vertex_snapshot_records.load()),
                  static_cast<unsigned long long>(g_vertex_records_clamped.load()),
                  static_cast<unsigned long long>(g_vertex_clamped_mirrored.load()), g_vertex_clamp ? "" : " (BBHOST_VERTEX_CLAMP=0)",
-                 static_cast<unsigned long long>(g_vertex_records_cut.load()), static_cast<unsigned long long>(g_reads_across_kept.load()));
+                 static_cast<unsigned long long>(g_vertex_records_cut.load()), static_cast<unsigned long long>(g_reads_across_kept.load()),
+                 static_cast<unsigned long long>(g_vertex_version_records.load()));
         if (g_homes_clear_same.load() || g_homes_clear_diff.load())
             host_log("render: homes compare: elements of a draw's records whose extent met no home, looked up anyway: %llu met none, %llu met one",
                      static_cast<unsigned long long>(g_homes_clear_same.load()), static_cast<unsigned long long>(g_homes_clear_diff.load()));
@@ -15750,6 +17435,7 @@ RtImage* make_copy_snapshot_locked(std::uint64_t src_base, std::uint64_t dst_bas
     r.create_flags = ici.flags;
     r.usage = ici.usage;
     if (vkCreateImage(g.device, &ici, nullptr, &r.image) != VK_SUCCESS) return nullptr;
+    vk_name_image(r.image, from_depth ? "depth snapshot" : "snapshot", r.base, ici);
     if (!rt_image_memory(r.image, r.memory)) {
         vkDestroyImage(g.device, r.image, nullptr);
         if (r.memory.memory) defer_destroy_image(VK_NULL_HANDLE, r.memory);
@@ -15949,7 +17635,7 @@ bool record_target_copy_raw_locked(RtImage& src, RtImage& dst, std::uint32_t wid
 // well; at each pending copy's end the source is compared with the
 // destination on the GPU (copy_compare.cpp) - a difference is a write that
 // reached the source without the ledger, counted and logged. Unset, the
-// default (copy_elide_decide): 1 on an integrated GPU, 0 elsewhere.
+// default (copy_elide_decide): 1.
 int g_copy_elide = 0;  // copy_elide_decide, at the device's choice, before anything is drawn
 int copy_elide_mode() { return g_copy_elide; }
 copy_elide::Ledger g_elide(16);  // under g.mu
@@ -15987,22 +17673,20 @@ thread_local bool t_elide_lookup = false;  // a draw's target lookups (draw_impl
 // exchanged for the images (the destination's is never made); else the copy is made there, before the pass begins.
 bool g_elide_draws = false;  // copy_elide_decide
 
-// BBHOST_COPY_ELIDE, or when it is not set the default for the device chosen: on for an integrated GPU, whose video
-// memory is system RAM and whose bandwidth the copies take (+4-5% on a Radeon 680M at 1080p), off elsewhere for now: a
-// discrete GPU at 1080p is mostly limited by the CPU, where elision has not been shown to pay yet. Decided once, before
-// anything is drawn, and said once.
-void copy_elide_decide(bool integrated) {
+// BBHOST_COPY_ELIDE, or when it is not set the default: on. An integrated GPU has back the system RAM's bandwidth the
+// copies take (+4-5% on a Radeon 680M at 1080p), a discrete one the passes they split: on an RTX 4070
+// +2-3% at 2560x1600, and at 1080p, where the processor is the limit, -0.6 to +1.4% with 1-2% less GPU time.
+// Decided once, before anything is drawn, and said once.
+void copy_elide_decide() {
     static bool decided = false;
     if (decided) return;
     decided = true;
     const int env = copy_elide_env();
-    g_copy_elide = env >= 0 ? env : integrated ? 1 : 0;
+    g_copy_elide = env >= 0 ? env : 1;
     const char* const e = std::getenv("BBHOST_COPY_ELIDE_DRAWS");
     g_elide_draws = g_copy_elide && !(e && e[0] == '0');
     host_log("render: copy elision %s (%s)", g_copy_elide == 2 ? "in compare mode" : g_copy_elide ? "on" : "off",
-             env >= 0          ? "BBHOST_COPY_ELIDE"
-             : integrated      ? "the default for an integrated GPU; BBHOST_COPY_ELIDE=0 turns it off"
-                               : "the default for a GPU that is not integrated; BBHOST_COPY_ELIDE=1 turns it on");
+             env >= 0 ? "BBHOST_COPY_ELIDE" : "the default; BBHOST_COPY_ELIDE=0 turns it off");
 }
 thread_local std::uint64_t t_elide_bound[9];  // the draw's noted attachments (bases)
 thread_local int t_elide_bound_n = 0;
@@ -16114,7 +17798,8 @@ bool rt_swappable(const RtImage& a, const RtImage& b) {
     return a.image && b.image && a.initialised && b.initialised && !a.depth && !b.depth && !a.managed_layout && !b.managed_layout &&
            a.format == b.format && a.width == b.width && a.height == b.height && a.layers == 1 && b.layers == 1 &&
            a.mutable_format == b.mutable_format && a.format_listed == b.format_listed && a.create_flags == b.create_flags &&
-           a.usage == b.usage && a.storage == b.storage && image_memory_in_vram(a.memory) == image_memory_in_vram(b.memory);
+           a.usage == b.usage && a.storage == b.storage && a.guest == b.guest &&
+           image_memory_in_vram(a.memory) == image_memory_in_vram(b.memory);
 }
 // The source of exactly one pending copy, about to be overwritten whole: it
 // and the destination exchange images instead of the copy being made.
@@ -16131,7 +17816,7 @@ bool copy_elide_swap_locked(std::uint64_t src) {
     const copy_elide::Pending* p = g_elide.find_src(src);
     RtImage* s = rt_at_locked(src);
     RtImage* d = p ? rt_at_locked(p->dst) : nullptr;
-    if (!s || !d || !rt_swappable(*s, *d)) {
+    if (!s || !d || !rt_swappable(*s, *d) || g_elide_mutant == 5) {
         ++g_ce_swap_refused;
         return false;
     }
@@ -16158,6 +17843,10 @@ void copy_elide_touch_locked(std::uint64_t base, int touch) {
 void copy_elide_flush_locked() {
     if (!copy_elide_live()) return;
     g_elide.flush(copy_elide_make_locked);
+}
+void target_direct_locked(RtImage& r, bool writes) {
+    if (copy_elide_live()) copy_elide_touch_locked(r.base, writes ? copy_elide::kWrite : copy_elide::kReadOther);
+    if (r.view_clear) view_clear_apply_locked(r);
 }
 
 void copy_elide_bound_locked(std::uint64_t base) {
@@ -16207,6 +17896,12 @@ bool copy_elide_decide_locked(const DrawState& s, const GpuDraw& d, const GfxPip
     // bind_pl): its pixel shader must pass too, and before it is built the draw is not decided whole.
     const bool lean_possible = g.cb_lean && !pl.tess_native && !pl.gs_native && (!pl.vs.meta().buffers.empty() || !pl.ps.meta().buffers.empty());
     const GfxPipeline* const lean = pl.lean_variant && !pl.lean_variant->failed ? pl.lean_variant : nullptr;
+    // A copy out of `base` was made: an image of this draw bound to `base` in its destination's place is resolved again.
+    const auto made_from = [&](std::uint64_t base) {
+        for (int r = 0; r < t_elide_redirected_n; ++r) {
+            if (t_elide_redirected[r] == base) again = true;
+        }
+    };
     for (int i = 0; i < n; ++i) {
         const std::uint64_t base = t_elide_bound[i];
         const bool src = g_elide.is_src(base), dst = copy_elide_hides(base);
@@ -16253,6 +17948,7 @@ bool copy_elide_decide_locked(const DrawState& s, const GpuDraw& d, const GfxPip
                 undo_into_source = true;  // not drawn: the source's texels back from the destination, which now holds them
             } else {
                 ++g_ce_proven_made;  // more than one copy of the source pending, or images unlike: made
+                made_from(base);
             }
             // compare: the image the draw writes holds the canary until the draw, which must leave none of it.
             if (g_copy_elide == 2 && t_elide_canary_n < 8) {
@@ -16265,9 +17961,7 @@ bool copy_elide_decide_locked(const DrawState& s, const GpuDraw& d, const GfxPip
         } else {
             ++g_ce_unproven[fail];
             copy_elide_touch_locked(base, copy_elide::kWrite);
-            for (int r = 0; r < t_elide_redirected_n; ++r) {
-                if (t_elide_redirected[r] == base) again = true;
-            }
+            made_from(base);
         }
     }
     t_elide_redirected_n = 0;
@@ -17883,6 +19577,7 @@ thread_local bool t_cb_run = false;                // the draw t_cb_run_draw nam
 thread_local std::uint64_t t_cb_run_draw = 0;      // that draw's number (g.draw_calls when it asked)
 inline CbRunEntry& cb_run_for(std::uint64_t base) { return g_cb_run[((base >> 4) ^ (base >> 14)) & 1023]; }
 VkBuffer g_cb_ring = VK_NULL_HANDLE;               // the copies' ring (resolve_stage_buffers' scratch, made at the first copy)
+const std::uint8_t* g_cb_ring_map = nullptr;      // (its mapping: BBHOST_CB_UNIFORM=compare reads the uniform windows there)
 constexpr VkDeviceSize kCbRingBytes = 64ull << 20;
 
 // A draw of the command processor's own, in order and batched, with its GPU
@@ -18003,6 +19698,9 @@ struct ListCbArena {
     std::atomic<std::uint64_t> takes{0}, full{0}, shared{0};
     std::atomic<std::uint64_t> changed{0};  // copies of the same address and flip not shared: the guest's bytes had changed
     std::atomic<std::uint64_t> vtx_copies{0}, vtx_bytes{0}, vtx_shared{0};  // S5's (shared: records another's copy held)
+    std::atomic<std::uint64_t> idx_copies{0}, idx_bytes{0};  // vertex data as recorded: index ranges of GX's upload heap
+    // ... and dynamic buffers' ranges reserved at the commit (vertex records, index ranges), filled at the splice
+    std::atomic<std::uint64_t> dyn_reserved[2] = {}, dyn_filled{0}, dyn_fill_bytes{0}, dyn_fill_refused{0}, dyn_fill_version{0};
 };
 ListCbArena g_list_arena;
 // Its ring's buffer once made (RunDigest's vertex input: the pool's vertex copies lie in it), else none.
@@ -18022,19 +19720,12 @@ inline void list_cb_used(std::uint32_t seg, std::uint64_t flip) {
 // the splice. False when it was taken again since. (No lock: the copy is of
 // this flip's call, so its segment was used within the flip and no take finds
 // it old.)
-bool list_cb_keep(std::uint32_t seg, std::uint64_t lap, ListNotes& notes) {
+// `end`: where the copy ends in the arena (staged rings: the splice takes the segment across that far).
+bool list_cb_keep(std::uint32_t seg, std::uint64_t lap, std::uint64_t end, ListNotes& notes) {
     ListCbArena& a = g_list_arena;
     if (a.lap[seg].load(std::memory_order_acquire) != lap) return false;
     list_cb_used(seg, hle_video_flip_count());
-    for (std::uint32_t k = 0; k < notes.nsegs; ++k) {
-        if (notes.seg[k] == seg && notes.seg_lap[k] == lap) return true;
-    }
-    if (notes.nsegs == 6) {
-        notes.full = true;
-        return true;
-    }
-    notes.seg[notes.nsegs] = seg;
-    notes.seg_lap[notes.nsegs++] = lap;
+    notes.note_seg(seg, lap, end - static_cast<std::uint64_t>(seg) * ListCbArena::kSegment);
     return true;
 }
 
@@ -18056,16 +19747,8 @@ bool list_cb_take(VkDeviceSize bytes, VkDeviceSize& at, ListNotes& notes) {
         return false;
     }
     at = static_cast<VkDeviceSize>(c.seg) * ListCbArena::kSegment + off;
-    bool noted = false;
-    for (std::uint32_t k = 0; k < notes.nsegs; ++k) noted |= notes.seg[k] == c.seg && notes.seg_lap[k] == c.lap;
-    if (!noted) {
-        if (notes.nsegs == 6) {
-            notes.full = true;
-        } else {
-            notes.seg[notes.nsegs] = c.seg;
-            notes.seg_lap[notes.nsegs++] = c.lap;
-        }
-    }
+    notes.note_seg(c.seg, c.lap, off + bytes);
+    notes.arena_bytes += bytes;
     return true;
 }
 
@@ -18102,16 +19785,66 @@ bool list_vertex_snapshot(std::uint64_t va, std::uint64_t bytes, std::uint32_t s
         lo = va;
         hi = va + bytes;
     }
+    // (placed at an offset whose low byte is lo's - the record's where lo is the line below it, and where the copy starts
+    // at the record itself: a binding's alignment, which the vertex plan packs by, is the record's in guest memory)
+    const VkDeviceSize pad = lo & 255;
     VkDeviceSize at = 0;
-    if (!list_cb_take(hi - lo, at, notes)) return false;
-    const VkDeviceSize in_ring = a.base + at;  // (the arena lies in the ring's buffer)
+    if (!list_cb_take(hi - lo + pad, at, notes)) return false;
+    const VkDeviceSize in_ring = a.base + at + pad;  // (the arena lies in the ring's buffer, its takes on 256-byte lines)
     std::memcpy(static_cast<std::uint8_t*>(a.ring->map) + in_ring, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(lo)), hi - lo);
-    loc = {a.ring->buffer, in_ring, hi - lo};
+    put_place(loc, a.ring->buffer, in_ring, hi - lo);
     notes.heap = true;
     bump(a.vtx_copies);
     bump(a.vtx_bytes, hi - lo);
     return true;
 }
+// Vertex data as recorded (host/vertex_recorded.h): [va, va + bytes) of a dynamic buffer's own memory - a vertex record
+// (`index` false) or an index range - for the list-mode draw under way on this thread: its room taken in the list arena
+// now and noted, its bytes copied there by the command processor at the splice, where the copy-backs before the draw in
+// stream order have been made (ListNotes::Fill). False: no arena for them, or no room (the draw stops: in order).
+bool list_dynamic_reserve(std::uint64_t va, std::uint64_t bytes, bool index, Located& loc, ListNotes& notes) {
+    ListCbArena& a = g_list_arena;
+    if (!g_lists_vertex || !vertex_recorded_on() || !a.made.load(std::memory_order_acquire) || !a.vtx_ok || !bytes) return false;
+    if (notes.nfills == ListNotes::kFills) return false;
+    // (at an offset whose low byte is va's: the vertex plan packs by a binding's alignment - the record's in guest memory)
+    const VkDeviceSize pad = index ? 0 : va & 255;
+    VkDeviceSize at = 0;
+    if (!list_cb_take(bytes + pad, at, notes)) return false;
+    const VkDeviceSize in_ring = a.base + at + pad;
+    notes.note_fill(va, bytes, in_ring);
+    put_place(loc, a.ring->buffer, in_ring, bytes);
+    bump(a.dyn_reserved[index ? 1 : 0]);
+    return true;
+}
+// At the splice of a commit (or a segment's commits) holding such fills, on the command processor: whether each can be
+// made now - no GPU write over its bytes still to land (the draw in order then reads what the old path gives it).
+bool list_fills_ok_locked(const ListNotes::Fill* f, std::uint32_t n) {
+    for (std::uint32_t k = 0; k < n; ++k) {
+        // (as a copy as recorded: the memory holds the stream's bytes unless a GPU write or a copy version is still to land)
+        vtx_recorded::DynRange r;
+        r.mapped = hle_kernel_va_mapped(f[k].va, f[k].bytes);
+        r.gpu_write = r.mapped && gpu_writes_exact_pending_locked(f[k].va, f[k].bytes);
+        r.version = copy_versions_overlap_locked(f[k].va, f[k].va + f[k].bytes);
+        if (const int why = vtx_recorded::dynamic_fill_decide(r); why != vtx_recorded::kDynOk) {
+            bump(why == vtx_recorded::kDynVersion ? g_list_arena.dyn_fill_version : g_list_arena.dyn_fill_refused);
+            return false;
+        }
+    }
+    return true;
+}
+// ... and made: the guest bytes as the stream has them at this draw, into the arena's ring.
+void list_fills_make_locked(const ListNotes::Fill* f, std::uint32_t n) {
+    ListCbArena& a = g_list_arena;
+    for (std::uint32_t k = 0; k < n; ++k) {
+        std::memcpy(static_cast<std::uint8_t*>(a.ring->map) + f[k].at, recorded_source(f[k].va, f[k].bytes), f[k].bytes);
+        // Staged rings: this range goes across with this recording whatever the segment's mark says - a later commit of
+        // the segment spliced first moved the mark past it before its bytes were here.
+        staged_note(kStagedCb, f[k].at, f[k].bytes, true);
+        bump(a.dyn_filled);
+        bump(a.dyn_fill_bytes, f[k].bytes);
+    }
+}
+
 // A list-mode draw's vertex record [va, va + bytes) in GX's upload heap (plan_vertex_input): from a copy this draw
 // made already that holds it - `copies` (lo, hi, where), `n` of them - else a new one (list_vertex_snapshot); `at`
 // is the record's place in it (the copy's from va on). BBHOST_GXVK_LISTS_VERTEX=2 under a compare: the record's
@@ -18121,22 +19854,312 @@ struct ListVertexCopy {
     Located where;
 };
 bool list_vertex_record(std::uint64_t va, std::uint64_t bytes, std::uint32_t stride, ListVertexCopy* copies, std::size_t& n, std::size_t most,
-                        Located& at, ListNotes& notes) {
+                        Located& at, ListNotes& notes, bool dynamic = false) {
     std::size_t k = 0;
     while (k < n && !(copies[k].lo <= va && va + bytes <= copies[k].hi)) ++k;
     if (k == n) {
         if (n == most) return false;
-        if (!list_vertex_snapshot(va, bytes, stride, copies[n].where, copies[n].lo, copies[n].hi, notes)) return false;
+        if (dynamic) {  // (vertex data as recorded: a dynamic buffer's, filled at the splice)
+            if (!list_dynamic_reserve(va, bytes, false, copies[n].where, notes)) return false;
+            copies[n].lo = va;
+            copies[n].hi = va + bytes;
+        } else if (!list_vertex_snapshot(va, bytes, stride, copies[n].where, copies[n].lo, copies[n].hi, notes)) {
+            return false;
+        }
         ++n;
     } else {
         bump(g_list_arena.vtx_shared);
     }
     const ListVertexCopy& c = copies[k];
-    at = {c.where.buffer, c.where.offset + (va - c.lo), c.hi - va};
-    if (g_lists_vertex == 2 && run_digest_on())
+    put_place(at, c.where.buffer, c.where.offset + (va - c.lo), c.hi - va);
+    if (g_lists_vertex == 2 && run_digest_on() && !dynamic)
         notes.note_vbytes(va, bytes, fnv1a(static_cast<std::uint8_t*>(g_list_arena.ring->map) + at.offset, bytes));
     return true;
 }
+
+// Vertex data as recorded (host/vertex_recorded.h): the pool's copy of an index range in GX's upload heap for the
+// list-mode draw under way on this thread, as list_vertex_snapshot copies its vertex records - the same arena, the same
+// proof (the heap's range holds its bytes from the call until the draw has run). False: no arena for them, not the
+// heap's, or no segment free (the draw stops: 'indices').
+bool list_index_snapshot(std::uint64_t va, std::uint64_t bytes, Located& loc, ListNotes& notes) {
+    ListCbArena& a = g_list_arena;
+    if (!g_lists_vertex || !a.made.load(std::memory_order_acquire) || !a.vtx_ok || !gxvk::heap_snap_known(va, bytes)) return false;
+    VkDeviceSize at = 0;
+    if (!list_cb_take(bytes, at, notes)) return false;
+    const VkDeviceSize in_ring = a.base + at;
+    std::memcpy(static_cast<std::uint8_t*>(a.ring->map) + in_ring, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), bytes);
+    put_place(loc, a.ring->buffer, in_ring, bytes);
+    notes.heap = true;
+    bump(a.idx_copies);
+    bump(a.idx_bytes, bytes);
+    if (g_lists_vertex == 2 && run_digest_on())
+        notes.note_vbytes(va, bytes, fnv1a(static_cast<std::uint8_t*>(a.ring->map) + in_ring, bytes));
+    return true;
+}
+
+// What holds a vertex record's or index range's bytes when it is not bound by handle, and how they reached the GPU
+// (VertexServed): the old path's census beside the copies as recorded - what the buffer shadow serves of GX's data.
+enum VtxOwner : int { kOwnHeap, kOwnDynamic, kOwnStatic, kOwnHandleFell, kOwnNone, kOwners };
+const char* const kVtxOwnerName[kOwners] = {"GX's upload heap", "dynamic buffers", "other GX buffers not kept", "GX buffers whose handle fell",
+                                            "no GX object"};
+std::atomic<std::uint64_t> g_vtx_owner[2][kOwners][kServedKinds] = {};  // [vertex record, index range]
+std::atomic<std::uint64_t> g_vtx_by_handle[2] = {};
+std::atomic<std::uint64_t> g_pool_mirror_stops[kOwners] = {};  // the pool's 'mirrors' stops, by what held the record
+
+// Whether [va, va + bytes) lies in GX's upload heap with its answers known (host/gxvk_heapsnap.cpp's guards watched
+// and untripped: no GPU write, copy version or twin over it, its memory mapped).
+bool recorded_in_heap(std::uint64_t va, std::uint64_t bytes) {
+    std::uint64_t lo = 0, hi = 0;
+    return gxvk::heap_snap_mode() != gxvk::HeapSnap::kOff && gxvk::upload_heap(&lo, &hi) && va >= lo && va < hi && bytes <= hi - va &&
+           !gxvk::heap_snap_tripped();
+}
+// A GX draw's vertex slot `slot` whose record starts at `va`: vtx_recorded::Class, -1 when it is not GX's changing data.
+int recorded_class(const GxDrawObjects& o, std::uint32_t slot, std::uint64_t va) {
+    const std::uint32_t bit = 1u << slot;
+    if (o.vtx_renamed & bit) return recorded_in_heap(va, 1) ? vtx_recorded::kClassHeap : -1;
+    if (o.vtx_dynamic & bit) return vtx_recorded::kClassDynamic;
+    return -1;
+}
+int vertex_owner(const GxDrawObjects& o, std::uint32_t slot, std::uint64_t va, int handle_result) {
+    const std::uint32_t bit = 1u << slot;
+    if (t_mw_draw || !o.vtx_obj[slot]) return kOwnNone;
+    if (o.vtx_renamed & bit) return recorded_in_heap(va, 1) ? kOwnHeap : kOwnStatic;
+    if (o.vtx_dynamic & bit) return kOwnDynamic;
+    if (o.vtx_handle[slot] && handle_result != gxvk::kFalls) return kOwnHandleFell;
+    // The first few of the rest named: what GX's registry says of their buffer (the census's "other GX buffers not kept").
+    static std::atomic<int> said{0};
+    if (said.load(std::memory_order_relaxed) < 8 && said.fetch_add(1, std::memory_order_relaxed) < 8) {
+        GxResourceInfo info;
+        const bool known = gx_resource_at(va, 1, &info);
+        host_log("vertex data as recorded: a record of another GX buffer not kept at 0x%llx (holder 0x%llx, handle %u, result %d): %s buffer "
+                 "0x%llx +%u, usage %u, bind 0x%x, initial data %d",
+                 static_cast<unsigned long long>(va), static_cast<unsigned long long>(o.vtx_obj[slot]), o.vtx_handle[slot], handle_result,
+                 known ? "in" : "in no", static_cast<unsigned long long>(known ? info.memory : 0), known ? info.bytes : 0u, known ? info.usage : 0u,
+                 known ? info.bind : 0u, known && info.initial_data ? 1 : 0);
+    }
+    return kOwnStatic;
+}
+
+// BBHOST_VERTEX_RECORDED=compare: each record or index range the switch would copy, its bytes as the switch would have
+// copied them (guest memory, with the copy-backs the switch makes laid over it: their model, gpu.cpp) against the bytes
+// the old path gives the draw - at once where those are on the CPU (a copy version's, a snapshot's, guest memory with
+// no GPU write over it still to land), else once the draw's submission has run, from guest memory then, unless a
+// copy-back or a Map of the buffer came after the draw.
+enum RecCmp : int { kRcSame, kRcDiffer, kRcSameLater, kRcDifferLater, kRcLong, kRcNoModel, kRcNotServed, kRcAfter, kRcGpuWrite, kRcOutcomes };
+const char* const kRecCmpName[kRcOutcomes] = {"the same",
+                                              "DIFFERING",
+                                              "the same once their submission ran",
+                                              "DIFFERING once their submission ran",
+                                              "not compared: over 1 MiB",
+                                              "not compared: a copy-back the old path left to the GPU still to land",
+                                              "not compared: the old path's bytes are not guest memory's (a window)",
+                                              "not compared: a copy-back or a Map of the buffer after the draw",
+                                              "not compared: a GPU write over it still to land (the switch reads it in place)"};
+std::atomic<std::uint64_t> g_rcmp[2][vtx_recorded::kClasses][kRcOutcomes] = {};
+int g_rcmp_logged = 0;  // under g.mu
+struct RecCmpLater {
+    std::uint64_t va, bytes, hash, serial, seq;
+    int cls;
+    bool index;
+    std::vector<std::uint8_t> mine;  // the copy the switch would make, as the draw recorded it
+};
+std::vector<RecCmpLater> g_rcmp_later;  // under g.mu
+std::uint64_t g_rcmp_seq = 0;           // under g.mu: copy-backs and Maps of a buffer's own memory, in stream order
+struct RecCmpEvent {
+    std::uint64_t lo, hi, seq;
+};
+std::vector<RecCmpEvent> g_rcmp_events;  // under g.mu: those of them a later compare may meet
+void recorded_compare_log_locked(const char* what, int cls, bool index, std::uint64_t va, std::uint64_t bytes, const std::uint8_t* a,
+                                 const std::uint8_t* b, int served) {
+    if (g_rcmp_logged++ >= 12) return;
+    std::uint64_t at = 0, differ = 0;
+    while (a && b && at < bytes && a[at] == b[at]) ++at;
+    for (std::uint64_t k = at; a && b && k < bytes; ++k) differ += a[k] != b[k];
+    // What stood over the range then: the copy-backs' model, a copy version, GPU writes still to land, the mirrors' page class.
+    std::vector<std::uint8_t> probe(bytes, 0);
+    bool unmodelled = false;
+    const bool modelled = cls == vtx_recorded::kClassDynamic && copyback_model_locked(va, bytes, probe.data(), &unmodelled);
+    // A copy version holding the whole range: whether this side's bytes are that version's (the old path's own copy of the
+    // copy-back) - then the old path bound something other than its version.
+    const auto* version = static_cast<const std::uint8_t*>(copy_version_bytes_locked(va, bytes));
+    const int same_as_version = !version || !a ? -1 : std::memcmp(a, version, bytes) == 0 ? 1 : 0;
+    host_log("vertex data as recorded: compare: %s %s %s at 0x%llx, %llu bytes (the old path's: %s), first differing byte +%llu, %llu differ; "
+             "the model covers it %d (a copy-back left to the GPU over it %d), a copy version over it %d, GPU writes over it need %llu "
+             "(%llu run), the mirrors' page class %d, this side's bytes those of a copy version holding the whole range %d%s%s",
+             what, cls == vtx_recorded::kClassHeap ? "an upload-heap" : "a dynamic buffer's", index ? "index range" : "vertex record",
+             static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes), vertex_served_name(served),
+             static_cast<unsigned long long>(at), static_cast<unsigned long long>(differ), modelled ? 1 : 0, unmodelled ? 1 : 0,
+             copy_versions_overlap_locked(va, va + bytes) ? 1 : 0, static_cast<unsigned long long>(gpu_writes_need_locked(va, bytes)),
+             static_cast<unsigned long long>(g.completed_submits), shadow_place_class_locked(va, bytes), same_as_version,
+             t_draw_pipeline ? "; pipeline " : "",
+             t_draw_pipeline ? t_draw_pipeline : "");
+}
+// The compares whose submission has run, against guest memory now.
+void recorded_compare_retire_locked() {
+    if (g_rcmp_later.empty()) return;
+    std::size_t keep = 0;
+    static std::vector<std::uint8_t> now;
+    for (RecCmpLater& e : g_rcmp_later) {
+        if (e.serial >= g.completed_submits) {
+            if (&g_rcmp_later[keep] != &e) g_rcmp_later[keep] = std::move(e);
+            ++keep;
+            continue;
+        }
+        bool after = false;
+        for (const RecCmpEvent& v : g_rcmp_events) after |= v.seq > e.seq && v.lo < e.va + e.bytes && e.va < v.hi;
+        if (after) {
+            bump(g_rcmp[e.index][e.cls][kRcAfter]);
+            continue;
+        }
+        // Memory as it stands, taken once and compared from the copy (a writer racing the compare changes neither).
+        now.resize(e.bytes);
+        std::memcpy(now.data(), recorded_source(e.va, e.bytes), e.bytes);
+        const bool same = e.mine.size() == e.bytes ? std::memcmp(now.data(), e.mine.data(), e.bytes) == 0 : fnv1a(now.data(), e.bytes) == e.hash;
+        bump(g_rcmp[e.index][e.cls][same ? kRcSameLater : kRcDifferLater]);
+        if (!same)
+            recorded_compare_log_locked("once its submission ran (the switch's copy at the draw against memory then):", e.cls, e.index, e.va,
+                                        e.bytes, e.mine.size() == e.bytes ? e.mine.data() : nullptr, now.data(), kServedInPlace);
+    }
+    g_rcmp_later.resize(keep);
+    // The events no compare still waiting can meet: older than every one of them.
+    std::uint64_t oldest = g_rcmp_seq;
+    for (const RecCmpLater& e : g_rcmp_later) oldest = std::min(oldest, e.seq);
+    g_rcmp_events.erase(std::remove_if(g_rcmp_events.begin(), g_rcmp_events.end(), [&](const RecCmpEvent& v) { return v.seq <= oldest; }),
+                        g_rcmp_events.end());
+}
+// [va, va + bytes) of class `cls`, which the old path served as `served` at `old` (its location's bytes on the CPU where
+// they are: a snapshot's, a copy version's).
+// A middleware's vertex record copied as known memory (host/mw_native.h): the library's promise - its bytes final at
+// the draw's call, kept until the draw has run - checked where a run asks. BBHOST_VB_RACE: the range hashed again just
+// before its submission's labels land (a change: the library wrote over bytes a queued draw's copy was taken from);
+// BBHOST_KNOWN_WATCH (core/access_watch.h): every CPU access to the range until then.
+void mw_known_watch_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t holder) {
+    if (vb_race_on() && t_vb_race_n < 8) t_vb_race_ranges[t_vb_race_n++] = {va, bytes, false, kLocKnown, holder};
+    if (access_watch_known_on()) watch_window_open_locked(va, bytes, 0);
+}
+
+// BBHOST_SF_KNOWN_VERTEX=2, BBHOST_WRAPPER_KNOWN=2 (compare): a Scaleform vertex record or the wrapper's own draw's the
+// old way binds - its mirror, a snapshot, in place -
+// against the copy =1 makes: the bytes the draw reads [va, va + bytes) as they stand at its call, checked against what
+// the old way binds them from (a snapshot's copy in its ring; otherwise guest memory, which the mirror copies), and
+// the range against the draw's highest vertex read again from all its indices (the copy holds no vertex past it).
+enum McKind : int { kMcSnapSame, kMcSnapDiffer, kMcGuestSame, kMcGuestDiffer, kMcWithin, kMcPast, kMcLong, kMcKinds };
+std::atomic<std::uint64_t> g_mcmp[kMcKinds] = {};
+void mw_known_compare_locked(std::uint64_t va, std::uint64_t bytes, std::uint32_t stride, int served, const Located& old) {
+    if (!bytes) return;
+    if (bytes > (1u << 20)) {
+        bump(g_mcmp[kMcLong]);
+        return;
+    }
+    static std::vector<std::uint8_t> mine;
+    mine.resize(bytes);
+    std::memcpy(mine.data(), recorded_source(va, bytes), bytes);
+    const bool snap = served == kServedSnapshot && old.buffer == shadow_snap_buffer() && shadow_snap_map();
+    const std::uint8_t* old_bytes = snap ? shadow_snap_map() + old.offset : recorded_source(va, bytes);
+    const bool same = std::memcmp(mine.data(), old_bytes, bytes) == 0;
+    bump(g_mcmp[snap ? (same ? kMcSnapSame : kMcSnapDiffer) : (same ? kMcGuestSame : kMcGuestDiffer)]);
+    if (!same) {
+        static int said = 0;
+        if (said++ < 8) {
+            std::uint64_t k = 0;
+            while (k < bytes && mine[k] == old_bytes[k]) ++k;
+            host_log("render: known vertex compare: a %llu-byte record at 0x%llx DIFFERS from the old way's bytes (%s) at +%llu",
+                     static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(va), vertex_served_name(served),
+                     static_cast<unsigned long long>(k));
+        }
+    }
+    // The draw's highest vertex again, from every index, not the draw's worked-out answer.
+    const DrawVertexSpan& v = t_vertex_span;
+    std::int64_t last = 0;
+    if (v.known && v.count && stride && draw_last_vertex(last)) {
+        std::int64_t again = v.base + v.count - 1;
+        if (v.index_va) {
+            std::uint32_t hi = 0;
+            const std::uint64_t ib = static_cast<std::uint64_t>(v.count) * (v.index_type ? 4u : 2u);
+            const std::uint8_t* ix = recorded_source(v.index_va, ib);
+            for (std::uint32_t i = 0; i < v.count; ++i) {
+                std::uint32_t x = 0;
+                if (v.index_type) std::memcpy(&x, ix + 4ull * i, 4);
+                else x = static_cast<std::uint32_t>(ix[2ull * i]) | static_cast<std::uint32_t>(ix[2ull * i + 1]) << 8;
+                hi = std::max(hi, x);
+            }
+            again = v.base + hi;
+        }
+        bump(g_mcmp[again <= last ? kMcWithin : kMcPast]);
+        if (again > last) {
+            static int said_past = 0;
+            if (said_past++ < 8)
+                host_log("render: known vertex compare: the draw's indices reach vertex %lld, past the %lld its copy holds (record 0x%llx)",
+                         static_cast<long long>(again), static_cast<long long>(last), static_cast<unsigned long long>(va));
+        }
+    }
+}
+std::string mw_known_compare_text() {
+    std::uint64_t any = 0;
+    for (const auto& c : g_mcmp) any += c.load();
+    if (!any) return {};
+    using ull = unsigned long long;
+    char b[512];
+    std::snprintf(b, sizeof(b),
+                  "known memory's vertex records against the copies the default makes (BBHOST_SF_KNOWN_VERTEX=2: Scaleform's, "
+                  "BBHOST_WRAPPER_KNOWN=2: the wrapper's own): against a snapshot's copy the same %llu, DIFFERING %llu; against guest "
+                  "memory (the mirror's source) the same %llu, DIFFERING %llu; the draw's highest vertex read again from every index: "
+                  "within the copy %llu, PAST it %llu; over 1 MiB, not compared %llu",
+                  static_cast<ull>(g_mcmp[kMcSnapSame].load()), static_cast<ull>(g_mcmp[kMcSnapDiffer].load()),
+                  static_cast<ull>(g_mcmp[kMcGuestSame].load()), static_cast<ull>(g_mcmp[kMcGuestDiffer].load()),
+                  static_cast<ull>(g_mcmp[kMcWithin].load()), static_cast<ull>(g_mcmp[kMcPast].load()), static_cast<ull>(g_mcmp[kMcLong].load()));
+    return b;
+}
+
+void recorded_compare_locked(int cls, bool index, std::uint64_t va, std::uint64_t bytes, int served, const Located& old) {
+    recorded_compare_retire_locked();
+    if (!bytes) return;
+    if (bytes > (1u << 20)) {
+        bump(g_rcmp[index][cls][kRcLong]);
+        return;
+    }
+    static std::vector<std::uint8_t> mine, theirs;
+    mine.resize(bytes);
+    std::memcpy(mine.data(), recorded_source(va, bytes), bytes);
+    if (cls == vtx_recorded::kClassDynamic) {
+        bool unmodelled = false;
+        copyback_model_locked(va, bytes, mine.data(), &unmodelled);
+        if (unmodelled) {
+            bump(g_rcmp[index][cls][kRcNoModel]);
+            return;
+        }
+    }
+    const std::uint8_t* old_bytes = nullptr;
+    if (served == kServedSnapshot && old.buffer == shadow_snap_buffer() && shadow_snap_map()) {
+        old_bytes = shadow_snap_map() + old.offset;
+    } else if (served == kServedVersion) {
+        old_bytes = static_cast<const std::uint8_t*>(copy_version_bytes_locked(va, bytes));
+    } else if (served == kServedWindow || served == kServedHandle) {
+        bump(g_rcmp[index][cls][kRcNotServed]);
+        return;
+    }
+    if (!old_bytes) {
+        // A GPU write over the bytes still to land: the switch leaves such a dynamic buffer's record to the old path (it is
+        // read in place, after the write) - not a copy it would make.
+        if (cls == vtx_recorded::kClassDynamic && gpu_writes_exact_pending_locked(va, bytes)) {
+            bump(g_rcmp[index][cls][kRcGpuWrite]);
+            return;
+        }
+        if (gpu_writes_pending_locked(va, bytes)) {  // what the GPU reads lands first: compared once it has
+            g_rcmp_later.push_back({va, bytes, fnv1a(mine.data(), bytes), g.flushes, g_rcmp_seq, cls, index,
+                                    std::vector<std::uint8_t>(mine.begin(), mine.begin() + static_cast<std::ptrdiff_t>(bytes))});
+            return;
+        }
+        theirs.resize(bytes);
+        std::memcpy(theirs.data(), recorded_source(va, bytes), bytes);
+        old_bytes = theirs.data();
+    }
+    const bool same = std::memcmp(mine.data(), old_bytes, bytes) == 0;
+    bump(g_rcmp[index][cls][same ? kRcSame : kRcDiffer]);
+    if (!same) recorded_compare_log_locked("as recorded:", cls, index, va, bytes, mine.data(), old_bytes, served);
+}
+
+
 
 // BBHOST_GXVK_LISTS_TIMES: a list-mode draw's constant buffer that stopped it for its lookups ('a constant
 // buffer's lookups'), by why it took no home: no GX records, no binding plan, a pointer pair, a binding that is no
@@ -18157,9 +20180,261 @@ __attribute__((noinline)) void note_cb_lookups(int why, std::uint64_t base, VkDe
                  t_draw_pipeline ? t_draw_pipeline : "?");
 }
 
+// BBHOST_CB_CENSUS=1 (with BBHOST_TOOLING=1): what binding the constants as uniform buffers would meet. Every
+// constant-buffer binding a stage resolves (resolve_stage_buffers) is counted by its stage, by what reads it
+// (constant offsets only, an SGPR offset, a VGPR index, stores, a pointer table, a byte table), by its size, by
+// where it is bound from (the run's copy, a home, the copies' ring, the guest memory in place, GX's upload heap, a
+// copy-back's version, a YEBIS window, the null V#'s sink, the page-table dummy) and by its first byte's alignment in
+// what it is bound to; a binding read at constant offsets alone also by whether those pass the V#'s own range.
+// Reported every 120 s and at exit (render_report). It changes nothing it counts.
+namespace cb_census {
+enum Stage : int { kVs, kPs, kCs, kOther, kStages };
+const char* const kStageName[kStages] = {"vertex", "pixel", "compute", "other"};
+enum Class : int { kImm, kRanged, kIndexed, kWritten, kPointer, kByteTable, kClasses };
+const char* const kClassName[kClasses] = {"constant offsets", "an SGPR offset", "a VGPR index", "stored to", "a pointer table", "a byte table"};
+enum Source : int { kRunShare, kHome, kRingCopy, kInPlace, kInPlacePending, kHeap, kVersion, kWindow, kSink, kDummy, kSources };
+const char* const kSourceName[kSources] = {"the run's copy",    "a home",          "the copies' ring", "in place",
+                                           "in place, a GPU write pending",      "GX's upload heap", "a copy-back's version",
+                                           "a YEBIS window",    "the null sink",   "the page-table dummy"};
+enum Size : int { k256, k1K, k4K, k16K, k64K, kOver, kSizes };
+const char* const kSizeName[kSizes] = {"<=256 B", "<=1 KiB", "<=4 KiB", "<=16 KiB", "<=64 KiB", "over 64 KiB"};
+thread_local int t_stage = kOther;  // the stage being resolved, set by the callers
+std::atomic<std::uint64_t> g_n[kStages][kClasses][kSources] = {};
+std::atomic<std::uint64_t> g_size[kStages][kClasses][kSizes] = {};
+std::atomic<std::uint64_t> g_align[kStages][kClasses][3] = {};  // the first byte on 64, on 16 (not 64), on 4 (not 16) bytes
+std::atomic<std::uint64_t> g_imm_past[kStages] = {};            // constant offsets past the V#'s range
+std::atomic<std::uint64_t> g_imm_checked[kStages] = {};
+std::mutex g_mu;
+struct Unique {
+    std::uint64_t reads = 0;  // access instructions through it
+    std::uint64_t most = 0;   // its largest size
+    int stage = kOther, cls = kImm;
+};
+std::unordered_map<std::uint64_t, Unique> g_unique;  // (stage translation, binding) -> what it was, under g_mu
+std::unordered_map<const void*, std::vector<std::uint32_t>> g_reads;  // a stage's access instructions by binding, under g_mu
+std::unordered_set<const void*> g_stages[kStages];                      // the stages (translations) seen, under g_mu
+int g_over_said = 0;  // under g_mu
+std::atomic<std::int64_t> g_next_report{0};
+bool on() {
+    static const bool v = [] {
+        const char* e = std::getenv("BBHOST_CB_CENSUS");
+        return e && e[0] == '1' && host_tooling();
+    }();
+    return v;
+}
+int class_of(const gcn::BufferBinding& b) {
+    return b.pointer ? kPointer : b.written ? kWritten : b.bytes ? kByteTable : b.indexed ? kIndexed : b.ranged ? kRanged : kImm;
+}
+int size_of(std::uint64_t bytes) {
+    return bytes <= 256 ? k256 : bytes <= 1024 ? k1K : bytes <= 4096 ? k4K : bytes <= 16384 ? k16K : bytes <= 65536 ? k64K : kOver;
+}
+void report();
+__attribute__((noinline)) void note(const gcn::TranslateResult& meta, std::size_t i, const gcn::BufferBinding& b, std::uint64_t bytes,
+                                    const VkDescriptorBufferInfo& info, std::uint32_t bias_dw, int source, const std::uint32_t* words) {
+    const int st = t_stage, cls = class_of(b);
+    g_n[st][cls][source].fetch_add(1, std::memory_order_relaxed);
+    g_size[st][cls][size_of(bytes)].fetch_add(1, std::memory_order_relaxed);
+    if (source != kDummy && source != kSink) {
+        const std::uint64_t first = info.offset + std::uint64_t{bias_dw} * 4;
+        g_align[st][cls][(first & 63) == 0 ? 0 : (first & 15) == 0 ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (cls == kImm && words && (words[0] | words[1])) {  // the V#'s own range (its 4 words resolved, with the census on)
+        g_imm_checked[st].fetch_add(1, std::memory_order_relaxed);
+        const std::uint64_t range_dw = gcn::vsharp_range_dwords(words[1], words[2]);
+        if (std::uint64_t{b.max_dw} > range_dw) {
+            g_imm_past[st].fetch_add(1, std::memory_order_relaxed);
+            static std::atomic<int> said{0};
+            if (said.fetch_add(1, std::memory_order_relaxed) < 24)
+                host_log("cb-census: a %s stage reads binding %zu at constant offsets up to dword %u, past its V#'s range of %llu dwords "
+                         "(words %08x %08x %08x %08x) - pipeline %s, flip %llu",
+                         kStageName[st], i, b.max_dw, static_cast<unsigned long long>(range_dw), words[0], words[1], words[2], words[3],
+                         t_draw_pipeline ? t_draw_pipeline : "?", static_cast<unsigned long long>(hle_video_flip_count()));
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        auto r = g_reads.find(&meta);
+        if (r == g_reads.end()) {
+            std::vector<std::uint32_t> per(meta.buffers.size(), 0);
+            for (const auto& kv : meta.buffer_at)
+                if (kv.second < per.size()) ++per[kv.second];
+            r = g_reads.emplace(&meta, std::move(per)).first;
+        }
+        g_stages[st].insert(&meta);
+        Unique& u = g_unique[(reinterpret_cast<std::uint64_t>(&meta) << 6) ^ i];
+        u.reads = i < r->second.size() ? r->second[i] : 0;
+        u.stage = st;
+        u.cls = cls;
+        if (bytes > u.most) {
+            if (bytes > 65536 && u.most <= 65536 && (cls == kImm || cls == kRanged) && g_over_said < 16) {
+                ++g_over_said;
+                host_log("cb-census: a %s stage's binding %zu (%s) of %llu bytes, over 64 KiB - pipeline %s", kStageName[st], i, kClassName[cls],
+                         static_cast<unsigned long long>(bytes), t_draw_pipeline ? t_draw_pipeline : "?");
+            }
+            u.most = bytes;
+        }
+    }
+    const std::int64_t now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::int64_t due = g_next_report.load(std::memory_order_relaxed);
+    if (!due) g_next_report.compare_exchange_strong(due, now + 120);
+    else if (now >= due && g_next_report.compare_exchange_strong(due, now + 120)) report();
+}
+void report() {
+    if (!on()) return;
+    const auto u64 = [](const std::atomic<std::uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
+    std::lock_guard<std::mutex> lk(g_mu);
+    std::uint64_t uniq[kStages][kClasses] = {}, uniq_over[kStages][kClasses] = {}, uniq_reads[kStages][kClasses] = {};
+    for (const auto& kv : g_unique) {
+        ++uniq[kv.second.stage][kv.second.cls];
+        uniq_reads[kv.second.stage][kv.second.cls] += kv.second.reads;
+        if (kv.second.most > 65536) ++uniq_over[kv.second.stage][kv.second.cls];
+    }
+    // The stages' buffer counts: how many stages had n buffers, and how many of those were read only at constant offsets.
+    {
+        std::map<std::size_t, std::uint64_t> sizes[kStages];
+        std::size_t most[kStages] = {};
+        for (const auto& kv : g_reads) {
+            int st = -1;
+            for (int k = 0; k < kStages && st < 0; ++k)
+                if (g_stages[k].count(kv.first)) st = k;
+            if (st < 0) continue;
+            ++sizes[st][kv.second.size()];
+            most[st] = std::max(most[st], kv.second.size());
+        }
+        for (int st = 0; st < kStages; ++st) {
+            if (sizes[st].empty()) continue;
+            std::string line;
+            for (const auto& [n, c] : sizes[st]) line += " " + std::to_string(n) + ":" + std::to_string(c);
+            host_log("cb-census: %s stages by their buffer count (count:stages):%s; the most %zu", kStageName[st], line.c_str(), most[st]);
+        }
+    }
+    for (int st = 0; st < kStages; ++st) {
+        std::uint64_t all = 0;
+        for (int c = 0; c < kClasses; ++c)
+            for (int so = 0; so < kSources; ++so) all += g_n[st][c][so].load(std::memory_order_relaxed);
+        if (!all) continue;
+        host_log("cb-census: %s stages: %zu of them, %llu bindings resolved; constant reads past the V#'s range in %llu of %llu read at "
+                 "constant offsets",
+                 kStageName[st], g_stages[st].size(), static_cast<unsigned long long>(all), u64(g_imm_past[st]), u64(g_imm_checked[st]));
+        for (int c = 0; c < kClasses; ++c) {
+            std::uint64_t n = 0;
+            for (int so = 0; so < kSources; ++so) n += g_n[st][c][so].load(std::memory_order_relaxed);
+            if (!n) continue;
+            std::string line;
+            char b[160];
+            std::snprintf(b, sizeof b, "cb-census:   %s %s: %llu (%.1f%%), %llu bindings of stages (%llu reads in them), %llu of them over 64 KiB; sizes",
+                          kStageName[st], kClassName[c], static_cast<unsigned long long>(n), 100.0 * static_cast<double>(n) / static_cast<double>(all),
+                          static_cast<unsigned long long>(uniq[st][c]), static_cast<unsigned long long>(uniq_reads[st][c]),
+                          static_cast<unsigned long long>(uniq_over[st][c]));
+            line = b;
+            for (int z = 0; z < kSizes; ++z)
+                if (const unsigned long long v = u64(g_size[st][c][z])) {
+                    std::snprintf(b, sizeof b, " %s %llu", kSizeName[z], v);
+                    line += b;
+                }
+            line += "; from";
+            for (int so = 0; so < kSources; ++so)
+                if (const unsigned long long v = u64(g_n[st][c][so])) {
+                    std::snprintf(b, sizeof b, " %s %llu,", kSourceName[so], v);
+                    line += b;
+                }
+            std::snprintf(b, sizeof b, " first byte on 64 B %llu, on 16 %llu, on 4 %llu", u64(g_align[st][c][0]), u64(g_align[st][c][1]),
+                          u64(g_align[st][c][2]));
+            line += b;
+            host_log("%s", line.c_str());
+        }
+    }
+}
+}  // namespace cb_census
+
+// `uniform` (gcn::cb_uniform_mask): the buffers a lift of the stage reads as uniform buffers. Each is resolved and bound
+// as before - for the stage's translation, and the storage buffers of its lift - and, with its V#'s range in dwords as
+// its cb_stride, given its uniform binding in `uniform_infos[i]` too: the same bytes from their first, `bytes` of them,
+// where that first byte lies on the device's uniform-offset step (bit i of `*uniform_ok`). A buffer without one leaves the
+// draw to the stage's translation (the draw path's lean choice).
+// A uniform candidate left without its uniform form (the lean variant then gives way to the translation): why, for the
+// first ones - the first byte's place on the step, the binding's buffer (where it lies: guest memory imported, the
+// sink, or a copy - the ring, a version, the pool's arena) and its range against the stage's dwords.
+__attribute__((noinline)) void note_uniform_misfit_binding(const gcn::TranslateResult& meta, std::uint32_t i, const VkDescriptorBufferInfo& in,
+                                                           std::uint32_t bias_dw, VkDeviceSize first, VkDeviceSize bytes, VkDeviceSize end) {
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) >= 12) return;
+    std::uint64_t va = 0;
+    const bool imported = imported_bytes_locked(in.buffer, in.offset, std::min<VkDeviceSize>(in.range == VK_WHOLE_SIZE ? bytes : in.range, bytes), &va) != nullptr;
+    const char* where = in.buffer == g.sink.buffer ? "the sink" : imported ? "guest memory, imported, at guest" : "a copy (no guest address here)";
+    char range[24] = "whole", at[24] = "";
+    if (in.range != VK_WHOLE_SIZE) std::snprintf(range, sizeof(range), "%llu", static_cast<unsigned long long>(in.range));
+    if (imported) std::snprintf(at, sizeof(at), " 0x%llx", static_cast<unsigned long long>(va));
+    host_log("render: a uniform candidate without its uniform form: buffer %u (binding %u, max_dw %u) at 0x%llx + bias %u dwords = first "
+             "byte 0x%llx (%llu off the %llu-byte step), range %s, %llu bytes wanted, %llu to the range's end; %s%s",
+             i, meta.buffers[i].binding, meta.buffers[i].max_dw, static_cast<unsigned long long>(in.offset), bias_dw,
+             static_cast<unsigned long long>(first), static_cast<unsigned long long>(first & (g.ubo_align - 1)),
+             static_cast<unsigned long long>(g.ubo_align), range, static_cast<unsigned long long>(bytes),
+             static_cast<unsigned long long>(end > first ? end - first : 0), where, at);
+}
+// A uniform candidate whose V# is shorter than what the stage reads, which a lift without the range check cannot bind as a
+// uniform buffer (gcn::cb_uniform_range_check): counted, and each pipeline's named once.
+__attribute__((noinline)) void note_uniform_short(const gcn::TranslateResult& meta, std::uint32_t i, std::uint32_t range_dw) {
+    bump(g_uniform_short);
+    // Most draws of some places come here with a buffer or two: those named before are known by the pipeline's name's
+    // place and the buffer, with no string made and no lock taken.
+    static std::atomic<std::uint64_t> seen[1024] = {};
+    static std::atomic<bool> all{false};
+    const std::uint64_t key = (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(t_draw_pipeline)) << 6 | (i & 63)) + 1;
+    std::atomic<std::uint64_t>& at = seen[(key * 0x9e3779b97f4a7c15ull) >> 54];
+    if (all.load(std::memory_order_relaxed) || at.load(std::memory_order_relaxed) == key) return;
+    at.store(key, std::memory_order_relaxed);
+    static std::mutex mu;
+    static std::set<std::string> named;
+    const std::string name = std::string(t_draw_pipeline ? t_draw_pipeline : "?") + " buffer " + std::to_string(i);
+    std::lock_guard<std::mutex> lk(mu);
+    if (named.size() < 32 && named.insert(name).second)
+        host_log("render: %s reads constant dwords up to %u, past its V#'s range of %u: not bound as a uniform buffer", name.c_str(),
+                 meta.buffers[i].max_dw, range_dw);
+    if (named.size() >= 32) all.store(true, std::memory_order_relaxed);
+}
+void resolve_uniform_forms(const gcn::TranslateResult& meta, const gcn::StageParams& params, const VkDescriptorBufferInfo* infos,
+                           std::uint32_t uniform, VkDescriptorBufferInfo* uniform_infos, std::uint32_t* uniform_ok) {
+    const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>(meta.buffers.size(), gcn::kMaxBuffers));  // the params' arrays
+    for (std::uint32_t m = uniform & params.cb_valid & ((1u << n) - 1u); m; m &= m - 1) {
+        const std::uint32_t i = static_cast<std::uint32_t>(__builtin_ctz(m));
+        const VkDescriptorBufferInfo& in = infos[i];
+        if (!in.buffer || in.buffer == g.dummy_ssbo) continue;
+        const VkDeviceSize first = in.offset + VkDeviceSize{params.cb_bias_dw[i]} * 4;
+        const VkDeviceSize bytes = VkDeviceSize{meta.buffers[i].max_dw} * 4;
+        const VkDeviceSize end = in.range == VK_WHOLE_SIZE ? first + bytes : in.offset + in.range;
+        if ((first & (g.ubo_align - 1)) || bytes > g.ubo_max_range || first + bytes > end) {
+            note_uniform_misfit_binding(meta, i, in, params.cb_bias_dw[i], first, bytes, end);
+            continue;
+        }
+        // Read with no range check in the shader: only where the V# holds every dword the stage reads.
+        if (params.cb_stride[i] < meta.buffers[i].max_dw && !gcn::cb_uniform_range_check()) {
+            note_uniform_short(meta, i, params.cb_stride[i]);
+            continue;
+        }
+        uniform_infos[i] = {in.buffer, first, bytes};
+        *uniform_ok |= 1u << i;
+    }
+}
 void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t* user, gcn::StageParams& params,
                            std::vector<VkDescriptorBufferInfo>& infos, const GxStageRecords* gx = nullptr, bool exact = false,
-                           std::uint32_t* records = nullptr, std::uint64_t* bases = nullptr) {
+                           std::uint32_t* records = nullptr, std::uint64_t* bases = nullptr, std::uint32_t uniform = 0,
+                           VkDescriptorBufferInfo* uniform_infos = nullptr, std::uint32_t* uniform_ok = nullptr,
+                           std::uint64_t* uniform_bases = nullptr) {
+    const std::size_t infos_first = infos.size();
+    struct UniformForms {  // (filled once the loop is done - also past a `continue`)
+        const gcn::TranslateResult& meta;
+        const gcn::StageParams& params;
+        std::vector<VkDescriptorBufferInfo>& infos;
+        std::size_t first;
+        std::uint32_t uniform;
+        VkDescriptorBufferInfo* out;
+        std::uint32_t* ok;
+        ~UniformForms() {
+            if (uniform && out && ok && infos.size() == first + meta.buffers.size()) resolve_uniform_forms(meta, params, infos.data() + first, uniform, out, ok);
+        }
+    } uniform_forms{meta, params, infos, infos_first, uniform, uniform_infos, uniform_ok};
+    if (uniform_ok) *uniform_ok = 0;
     // Why V#s end up on the page-table path, logged every 200,000 resolves.
     enum { kBound, kNoBase, kUnaligned, kUnmapped, kTooLong, kOutcomes };
     static std::uint64_t outcomes[kOutcomes] = {};
@@ -18187,10 +20462,22 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
     for (std::size_t i = 0; i < meta.buffers.size(); ++i) {
         const gcn::BufferBinding& b = meta.buffers[i];
         VkDescriptorBufferInfo info{g.dummy_ssbo, 0, VK_WHOLE_SIZE};
+        if (b.unread) {  // nothing is reached through it (gs_es_unread_ring): the stand-in, which the layout asks for
+            infos.push_back(info);
+            params.cb_valid |= 1u << i;
+            if (bases) bases[i] = 0;
+            bump(g_unread_buffers);
+            continue;
+        }
         std::uint32_t words[4] = {};
         // A pointer buffer reads a whole table, which only the commit builds.
+        const bool uniform_one = (uniform >> i) & 1;
         const bool resolved = b.pointer ? resolve_resource_impl(b.path, user, 2, words)
-                                        : resolve_via_plan(plan ? &plan->buffers[i] : nullptr, b.path, user, gx, b.indexed || b.ranged ? 4 : 2, words);
+                                        : resolve_via_plan(plan ? &plan->buffers[i] : nullptr, b.path, user, gx,
+                                                           b.indexed || b.ranged || uniform_one || cb_census::on() ? 4 : 2, words);
+        // The V#'s range in dwords: whether a uniform buffer may be bound there, and what the storage lean variant's lift
+        // checks each dword against (gcn::cb_uniform_mask, TranslateOptions::cb_ranged_dwords).
+        if (uniform_one) params.cb_stride[i] = resolved ? static_cast<std::uint32_t>(std::min<std::uint64_t>(gcn::vsharp_range_dwords(words[1], words[2]), 0xffffffffu)) : 0;
         // A V# read by index is read anywhere in its records (count x stride),
         // in dwords; its stride and word 3 go into the params block.
         VkDeviceSize bytes = static_cast<VkDeviceSize>(b.max_dw) * 4;
@@ -18231,6 +20518,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         const std::uint64_t hi = b.pointer ? words[1] : (words[1] & 0xff);
         const std::uint64_t base = resolved ? static_cast<std::uint64_t>(words[0]) | (hi << 32) : 0;
         if (bases) bases[i] = base;
+        if (uniform_one && uniform_bases) uniform_bases[i] = base;
         // The run batching: the copy an earlier draw of this run took of the buffer (CbRunEntry). Its compare mode
         // resolves the binding as before and checks it against that copy (`run_at`).
         std::uint64_t run_at = ~0ull;
@@ -18256,6 +20544,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     }
                     list_resolve::count(list_resolve::kBatchCbShared);
                     ++outcomes[kBound];
+                    if (cb_census::on()) cb_census::note(meta, i, b, bytes, info, params.cb_bias_dw[i], cb_census::kRunShare, words);
                     infos.push_back(info);
                     if (host_tooling() && ++resolves % 200000 == 0) log_outcomes();
                     continue;
@@ -18313,10 +20602,11 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                 // snapshots bind their ring (each at its own offset, every draw would want a set of its own).
                 if (r == kHomeBound && !exact && bytes <= hl.avail && g.ssbo_max_range >= gxvk_homes::kBlockBytes && !(hl.offset & 3) &&
                     hl.offset + bytes <= gxvk_homes::kBlockBytes) {
-                    info = {hl.buffer, 0, gxvk_homes::kBlockBytes};
+                    put_place(info, hl.buffer, 0, gxvk_homes::kBlockBytes);
                     params.cb_valid |= 1u << i;
                     params.cb_bias_dw[i] = static_cast<std::uint32_t>(hl.offset / 4);
                     if (!run_part()) ++outcomes[kBound];
+                    if (cb_census::on()) cb_census::note(meta, i, b, bytes, info, params.cb_bias_dw[i], cb_census::kHome, words);
                     infos.push_back(info);
                     return true;
                 }
@@ -18325,10 +20615,11 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     const VkDeviceSize start = exact ? hl.offset : hl.offset & ~(g.ssbo_align - 1);
                     const VkDeviceSize bias = hl.offset - start;
                     if (bytes <= hl.avail && bias + bytes <= g.ssbo_max_range && !(exact && (start & (g.ssbo_align - 1)))) {
-                        info = {hl.buffer, start, bias + bytes};
+                        put_place(info, hl.buffer, start, bias + bytes);
                         params.cb_valid |= 1u << i;
                         params.cb_bias_dw[i] = static_cast<std::uint32_t>(bias / 4);
                         if (!run_part()) ++outcomes[kBound];
+                        if (cb_census::on()) cb_census::note(meta, i, b, bytes, info, params.cb_bias_dw[i], cb_census::kHome, words);
                         infos.push_back(info);
                         return true;
                     }
@@ -18502,7 +20793,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             // buffer, which vertex shaders without an inlined fetch shader now
             // bind) reads the sink page through the page table, so reading the
             // sink buffer is the same.
-            info = {g.sink.buffer, 0, bytes};
+            put_place(info, g.sink.buffer, 0, bytes);
             params.cb_valid |= 1u << i;
             params.cb_bias_dw[i] = 0;
             outcome = kBound;
@@ -18612,6 +20903,18 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                                          b.pointer ? ", a pointer" : "");
                 realign = realign || glitch_snapshot_draw();  // BBHOST_GLITCH_SNAPSHOT: the bytes as recorded
             }
+            // A lift's uniform buffer binds from its first byte, on the device's uniform-offset step (resolve_uniform_forms).
+            // One whose first byte would be off that step where it lies - in place in guest memory or in GX's upload heap
+            // (whose renamed copy holds its bytes until the GPU is done with it), which is what the homes leave on an
+            // integrated GPU - is copied into the ring as a realigned one is (the bytes as the draw records them, bound at
+            // bias 0 on the ring's 256-byte step), where a copy may be taken: not a YEBIS window, no GPU write pending, not
+            // a GPU-written version. The rest - memory a GPU write is still to land on, a window, a version - keep their
+            // place, and their draw takes the pipeline's storage lean variant (GfxPipeline::lean_storage_variant).
+            if (!realign && uniform_one && g.ubo_align > 4 && (binding_off & (g.ubo_align - 1)) != 0 && !in_window &&
+                version == kCopyVersionNone && (in_heap || !gpu_pending())) {
+                realign = true;
+                if (host_tooling()) bump(g_uniform_realigned);
+            }
             if (b.written || twin) realign = false;  // stores go to the guest memory (or its twin), never to a copy
             static DevBuffer scratch;
             static VkDeviceSize scratch_next = 0;
@@ -18632,10 +20935,19 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     // (S5: the pool binds its vertex copies in it, with vertex and index usage then)
                     const bool vertex = g_lists_vertex && gxvk_lists::segments();
                     bool in_vram = false;
-                    create_upload_buffer(scratch, kScratch, "the constant-buffer copies' ring",
-                                         vertex ? VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT : 0, &in_vram);
+                    const VkBufferUsageFlags vertex_usage = vertex ? VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT : 0;
+                    // Staged (rings_staged): device-local, what a recording copied in going across at its submission.
+                    if (rings_staged() &&
+                        create_staged_ring(kStagedCb, scratch, kScratch,
+                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | vertex_usage,
+                                           "the constant-buffer copies' ring", "constant-buffer copies ring")) {
+                        in_vram = true;
+                    } else {
+                        create_upload_buffer(scratch, kScratch, "the constant-buffer copies' ring", vertex_usage, &in_vram);
+                    }
                     static_assert(kScratch == kCbRingBytes, "the run batching binds the ring by its size");
                     g_cb_ring = scratch.buffer;
+                    g_cb_ring_map = static_cast<const std::uint8_t*>(scratch.map);
                     g_cb_ring_made = scratch.map != nullptr;  // (stage 1d.1 takes the heap's answers only once there is a ring to copy into)
                     if (g_cb_ring_made) gxvk::heap_copy_ring_made();  // (and 1d.2a's versions from the heap need it for their homes' bindings)
                     if (g_cb_ring_made && gxvk_lists::splice()) {  // stage 4b.1b/4b.2: the pool's copies in its last 16 MiB (S5: 32)
@@ -18647,6 +20959,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         if (vertex) {
                             host_log("gxvk-lists: the pool's copies of vertex records from GX's upload heap %s",
                                      !g_list_arena.vtx_ok ? "not made: the constant-buffer copies' ring is in host memory - their draws are drawn in order"
+                                     : in_vram && staged_ring_on(kStagedCb) ? "in the constant-buffer copies' ring's last 32 MiB, staged into video memory"
                                      : in_vram ? "in the constant-buffer copies' ring's last 32 MiB, in video memory the CPU writes"
                                                : "in the constant-buffer copies' ring's last 32 MiB, in an integrated GPU's memory");
                         }
@@ -18756,7 +21069,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                             list_cb_memo::shares(am, copy_from, bytes, copy_bytes, ln.call_flip,
                                                  [](std::uint32_t seg) { return g_list_arena.lap[seg].load(std::memory_order_acquire); });
                         if (share == list_cb_memo::Share::kChanged) bump(g_list_arena.changed);
-                        if (share == list_cb_memo::Share::kYes && list_cb_keep(am.seg, am.lap, ln)) {
+                        if (share == list_cb_memo::Share::kYes && list_cb_keep(am.seg, am.lap, am.at + am.bytes, ln)) {
                             at = am.at;
                             bump(g_list_arena.shared);  // (into the commit's sink: one locked add per draw no more)
                         } else {
@@ -18770,8 +21083,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         }
                         const bool whole = whole_ring;
                         const VkDeviceSize in_ring = g_list_arena.base + at;  // (the arena lies in the ring's buffer)
-                        info = whole ? VkDescriptorBufferInfo{g_list_arena.ring->buffer, 0, kScratch}
-                                     : VkDescriptorBufferInfo{g_list_arena.ring->buffer, in_ring, bytes};
+                        put_place(info, g_list_arena.ring->buffer, whole ? 0 : in_ring, whole ? kScratch : bytes);
                         params.cb_valid |= 1u << i;
                         params.cb_bias_dw[i] = whole ? static_cast<std::uint32_t>(in_ring / 4) : 0;
                         if (whole && run_digest_on()) run_digest_ring_cb(i, in_ring, base, bytes);
@@ -18850,9 +21162,11 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                             if (list_resolve::draw_ctx_compare()) list_resolve::check_chunk(1, g.flushes, at, at + n, 0, kScratch);
                         }
                         c->cb_next = at + copy_bytes;
+                        if (staged_ring_on(kStagedCb)) c->cb_spans.add(at, copy_bytes);  // (staged rings: folded at the submission)
                         list_resolve::count(list_resolve::kCtxCbBytes, copy_bytes);
                     } else {
                         at = take(copy_bytes);
+                        staged_note(kStagedCb, at, copy_bytes);
                     }
                     std::memcpy(static_cast<std::uint8_t*>(scratch.map) + at,
                                 reinterpret_cast<const void*>(static_cast<std::uintptr_t>(copy_from)), copy_bytes);
@@ -18865,7 +21179,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     // rate GPU-bound.
                     const bool whole = whole_ring;
                     if (memo) *memo = SnapMemo{copy_from, bytes, at, g.record_serial, scratch_lap};
-                    info = whole ? VkDescriptorBufferInfo{scratch.buffer, 0, kScratch} : VkDescriptorBufferInfo{scratch.buffer, at, bytes};
+                    put_place(info, scratch.buffer, whole ? 0 : at, whole ? kScratch : bytes);
                     params.cb_valid |= 1u << i;
                     params.cb_bias_dw[i] = whole ? static_cast<std::uint32_t>(at / 4) : 0;
                     if (whole && run_digest_on()) run_digest_ring_cb(i, at, base, bytes);
@@ -18895,7 +21209,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             } else if (off_step || (align16 && (bias % 16) != 0)) {
                 outcome = kUnaligned;
             } else if (bytes <= loc.avail && bias + bytes <= g.ssbo_max_range) {
-                info = {loc.buffer, start, bias + bytes};
+                put_place(info, loc.buffer, start, bias + bytes);
                 params.cb_valid |= 1u << i;
                 params.cb_bias_dw[i] = static_cast<std::uint32_t>(bias / 4);
                 outcome = kBound;
@@ -19000,56 +21314,20 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                 }
             }
         }
+        if (cb_census::on()) {
+            const int source = info.buffer == g.dummy_ssbo                ? cb_census::kDummy
+                               : info.buffer == g.sink.buffer              ? cb_census::kSink
+                               : info.buffer == g_cb_ring && g_cb_ring     ? cb_census::kRingCopy
+                               : in_heap                                   ? cb_census::kHeap
+                               : version != kCopyVersionNone               ? cb_census::kVersion
+                               : in_window                                 ? cb_census::kWindow
+                               : pending_known == 1                        ? cb_census::kInPlacePending
+                                                                           : cb_census::kInPlace;
+            cb_census::note(meta, i, b, bytes, info, params.cb_bias_dw[i], source, words);
+        }
         infos.push_back(info);
         if (host_tooling() && !run_part() && ++resolves % 200000 == 0) log_outcomes();
     }
-}
-
-void draw_inputs_from_registers(const GpuDraw& d, GpuDrawInputs& in) {
-    const std::uint32_t* sh = d.sh;
-    const std::uint32_t* cx = d.ctx;
-    std::memcpy(in.vs_pgm, &sh[0x48], sizeof(in.vs_pgm));
-    std::memcpy(in.ps_pgm, &sh[0x08], sizeof(in.ps_pgm));
-    std::memcpy(in.vs_user, &sh[0x4c], sizeof(in.vs_user));
-    std::memcpy(in.ps_user, &sh[0x0c], sizeof(in.ps_user));
-    in.prim = d.uconfig[0x242];
-    in.target_mask = cx[0x8E];
-    in.cb_shader_mask = cx[0x8F];
-    in.ps_col_format = cx[0x1C5];
-    for (int t = 0; t < 8; ++t) {
-        std::memcpy(in.color[t], cx + 0x318 + t * 0x0F, sizeof(in.color[t]));
-        in.blend[t] = cx[0x1E0 + t];
-    }
-    std::memcpy(in.blend_const, &cx[0x105], sizeof(in.blend_const));
-    in.depth_control = cx[0x200];
-    std::memcpy(in.depth_bounds, &cx[0x08], sizeof(in.depth_bounds));
-    in.stencil_control = cx[0x10B];
-    in.stencil_ref = cx[0x10C];
-    in.stencil_ref_bf = cx[0x10D];
-    in.render_control = cx[0x0];
-    in.depth_clear = cx[0x0B];
-    in.stencil_clear = cx[0x0A];
-    in.z_info = cx[0x10];
-    in.stencil_info = cx[0x11];
-    in.z_read_base = cx[0x12];
-    in.depth_size = cx[0x16];
-    in.htile_base = cx[0x05];
-    in.su_sc_mode = cx[0x205];
-    in.clip_cntl = cx[0x204];
-    in.vte_cntl = cx[0x206];
-    in.ps_input_ena = cx[0x1B3];
-    in.ps_in_control = cx[0x1B6];
-    in.vs_out_cntl = cx[0x207];
-    std::memcpy(in.ps_input_cntl, &cx[0x191], sizeof(in.ps_input_cntl));
-    std::memcpy(in.vport, &cx[0x10F], sizeof(in.vport));
-    in.screen_scissor[0] = cx[0x0C];
-    in.screen_scissor[1] = cx[0x0D];
-    in.generic_scissor[0] = cx[0x90];
-    in.generic_scissor[1] = cx[0x91];
-    in.vport_scissor[0] = cx[0x94];
-    in.vport_scissor[1] = cx[0x95];
-    in.sc_mode_cntl_0 = cx[0x292];
-    in.base_vertex = static_cast<std::int32_t>(cx[0x102]);
 }
 
 // The scissor rectangle a draw renders with: the generic scissor intersected
@@ -19081,203 +21359,6 @@ DrawScissor draw_scissor(const GpuDrawInputs& in, bool vport) {
         s.y1 = std::max(s.y0, std::min(s.y1, vy1));
     }
     return s;
-}
-
-// BBHOST_GX_BACKEND=2: the inputs the GX backend built for a draw against the
-// ones from the register file, counting only what the decode would use:
-// targets outside CB_TARGET_MASK, depth-target fields without a depth target,
-// stencil values with the test off, PS input entries past the PS's inputs,
-// the viewport scissor while disabled and clear values without a clear are
-// not compared. The generic scissor counts through the rectangle it makes.
-// User data, which the GX side still copies from the registers, is skipped.
-struct InputCompare {
-    std::map<std::string, std::uint64_t> fields;
-    std::uint64_t draws = 0, differing = 0;
-    // How often the conditional comparisons ran: draws with PS input
-    // entries, with the viewport scissor enabled, with a clear bit, and
-    // whose register-file generic scissor narrows the screen scissor.
-    std::uint64_t ps_inputs = 0, vport_scissor = 0, clears = 0, generic_narrows = 0;
-};
-InputCompare g_input_compare;  // under g.mu
-
-bool target_used(const GpuDrawInputs& in, int t) {
-    return ((in.target_mask >> (4 * t)) & 0xf) && in.color[t][0] && ((in.color[t][4] >> 2) & 0x1f);
-}
-
-void compare_draw_inputs(const GpuDrawInputs& r, const GpuDrawInputs& x) {
-    InputCompare& c = g_input_compare;
-    ++c.draws;
-    bool any = false;
-    const auto diff = [&](const std::string& name, std::uint64_t a, std::uint64_t b) {
-        if (a == b) return;
-        any = true;
-        if (++c.fields[name] <= 3) {
-            host_log("gx-compare: %s: registers 0x%llx, GX 0x%llx", name.c_str(), static_cast<unsigned long long>(a),
-                     static_cast<unsigned long long>(b));
-        }
-    };
-    const auto diff_f = [&](const std::string& name, float a, float b) {
-        if (std::fabs(a - b) <= 0.01f || (std::isnan(a) && std::isnan(b))) return;
-        any = true;
-        if (++c.fields[name] <= 3) host_log("gx-compare: %s: registers %g, GX %g", name.c_str(), a, b);
-    };
-    static const char* const kPgm[4] = {"pgm_lo", "pgm_hi", "rsrc1", "rsrc2"};
-    for (int i = 0; i < 4; ++i) {
-        diff(std::string("vs ") + kPgm[i], r.vs_pgm[i], x.vs_pgm[i]);
-        diff(std::string("ps ") + kPgm[i], r.ps_pgm[i], x.ps_pgm[i]);
-    }
-    diff("prim", r.prim, x.prim);
-    diff("cb_shader_mask", r.cb_shader_mask, x.cb_shader_mask);
-    for (int t = 0; t < 8; ++t) {
-        const bool ur = target_used(r, t), ux = target_used(x, t);
-        const std::string rt = "rt" + std::to_string(t) + " ";
-        diff(rt + "used", ur, ux);
-        if (ur != ux) {
-            static int details = 0;
-            if (details++ < 6) {
-                host_log("gx-compare: rt%d registers mask %x base %08x info %08x, GX mask %x base %08x info %08x; PS writes %x",
-                         t, (r.target_mask >> (4 * t)) & 0xf, r.color[t][0], r.color[t][4], (x.target_mask >> (4 * t)) & 0xf,
-                         x.color[t][0], x.color[t][4], (r.cb_shader_mask >> (4 * t)) & 0xf);
-            }
-        }
-        if (!ur || !ux) continue;
-        diff(rt + "mask", (r.target_mask >> (4 * t)) & 0xf, (x.target_mask >> (4 * t)) & 0xf);
-        diff(rt + "base", r.color[t][0], x.color[t][0]);
-        diff(rt + "pitch", r.color[t][1] & 0x7ff, x.color[t][1] & 0x7ff);
-        diff(rt + "slice", r.color[t][2] & 0x3fffff, x.color[t][2] & 0x3fffff);
-        diff(rt + "info", r.color[t][4], x.color[t][4]);
-        diff(rt + "blend", r.blend[t], x.blend[t]);
-    }
-    for (int k = 0; k < 4; ++k) diff_f("blend constant " + std::to_string(k), r.blend_const[k], x.blend_const[k]);
-    diff("depth_control", r.depth_control, x.depth_control);
-    if (r.depth_control & 1) {
-        diff("stencil_control", r.stencil_control, x.stencil_control);
-        diff("stencil_ref", r.stencil_ref, x.stencil_ref);
-        diff("stencil_ref_bf", r.stencil_ref_bf, x.stencil_ref_bf);
-    }
-    if (r.depth_control & 8) {
-        diff_f("depth bounds min", r.depth_bounds[0], x.depth_bounds[0]);
-        diff_f("depth bounds max", r.depth_bounds[1], x.depth_bounds[1]);
-    }
-    const auto depth_used = [](const GpuDrawInputs& in) {
-        return ((in.depth_control & 3) || (in.render_control & 3)) && in.z_read_base;
-    };
-    const bool dr = depth_used(r), dx = depth_used(x);
-    diff("depth used", dr, dx);
-    if (dr && dx) {
-        diff("z_info", r.z_info, x.z_info);
-        diff("stencil_info", r.stencil_info, x.stencil_info);
-        diff("z_read_base", r.z_read_base, x.z_read_base);
-        diff("depth_size", r.depth_size, x.depth_size);
-        diff("htile_base", r.htile_base, x.htile_base);
-    }
-    diff("su_sc_mode", r.su_sc_mode, x.su_sc_mode);
-    diff("clip_cntl", r.clip_cntl, x.clip_cntl);
-    diff("vte_cntl", r.vte_cntl, x.vte_cntl);
-    diff("ps_input_ena", r.ps_input_ena, x.ps_input_ena);
-    diff("ps_in_control", r.ps_in_control, x.ps_in_control);
-    diff("vs_out_cntl", r.vs_out_cntl, x.vs_out_cntl);
-    for (std::uint32_t k = 0; k < x.ps_input_count && k < 32; ++k) {
-        if (r.ps_input_cntl[k] != x.ps_input_cntl[k]) {
-            diff("ps_input_cntl " + std::to_string(k), r.ps_input_cntl[k], x.ps_input_cntl[k]);
-            break;
-        }
-    }
-    diff("sc_mode_cntl_0", r.sc_mode_cntl_0 & 3, x.sc_mode_cntl_0 & 3);
-    if ((r.sc_mode_cntl_0 & 2) && (x.sc_mode_cntl_0 & 2)) {
-        diff("vport scissor tl", r.vport_scissor[0], x.vport_scissor[0]);
-        diff("vport scissor br", r.vport_scissor[1], x.vport_scissor[1]);
-    }
-    // No GX draw flush writes DB_RENDER_CONTROL or the clear values.
-    diff("render_control", r.render_control, x.render_control);
-    if ((r.render_control & 3) || (x.render_control & 3)) {
-        diff("depth_clear", r.depth_clear, x.depth_clear);
-        diff("stencil_clear", r.stencil_clear & 0xff, x.stencil_clear & 0xff);
-    }
-    if (x.ps_input_count) ++c.ps_inputs;
-    if ((r.sc_mode_cntl_0 & 2) || (x.sc_mode_cntl_0 & 2)) ++c.vport_scissor;
-    if ((r.render_control & 3) || (x.render_control & 3)) ++c.clears;
-    const DrawScissor sr = draw_scissor(r, true), sx = draw_scissor(x, true);
-    {
-        GpuDrawInputs screen_only;
-        screen_only.screen_scissor[0] = r.screen_scissor[0];
-        screen_only.screen_scissor[1] = r.screen_scissor[1];
-        const DrawScissor so = draw_scissor(screen_only, false), sg = draw_scissor(r, false);
-        if (so.x0 != sg.x0 || so.y0 != sg.y0 || so.x1 != sg.x1 || so.y1 != sg.y1) ++c.generic_narrows;
-    }
-    diff("scissor x0", static_cast<std::uint32_t>(sr.x0), static_cast<std::uint32_t>(sx.x0));
-    diff("scissor y0", static_cast<std::uint32_t>(sr.y0), static_cast<std::uint32_t>(sx.y0));
-    diff("scissor x1", static_cast<std::uint32_t>(sr.x1), static_cast<std::uint32_t>(sx.x1));
-    diff("scissor y1", static_cast<std::uint32_t>(sr.y1), static_cast<std::uint32_t>(sx.y1));
-    if ((r.vte_cntl & 1) || r.vte_cntl == 0) {
-        static const char* const kVport[6] = {"vport xscale", "vport xoffset", "vport yscale",
-                                              "vport yoffset", "vport zscale",  "vport zoffset"};
-        for (int k = 0; k < 6; ++k) diff_f(kVport[k], r.vport[k], x.vport[k]);
-    }
-    diff("screen scissor tl", r.screen_scissor[0], x.screen_scissor[0]);
-    diff("screen scissor br", r.screen_scissor[1], x.screen_scissor[1]);
-    diff("base_vertex", static_cast<std::uint32_t>(r.base_vertex), static_cast<std::uint32_t>(x.base_vertex));
-    if (any) ++c.differing;
-    if (c.draws % 20000 == 0) {
-        std::vector<std::pair<std::string, std::uint64_t>> v(c.fields.begin(), c.fields.end());
-        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
-        std::string s;
-        for (std::size_t i = 0; i < v.size() && i < 16; ++i) s += " " + v[i].first + ":" + std::to_string(v[i].second);
-        host_log("gx-compare: %llu draws compared, %llu with differences;%s", static_cast<unsigned long long>(c.draws),
-                 static_cast<unsigned long long>(c.differing), s.c_str());
-        host_log("gx-compare: draws with PS input entries %llu, viewport scissor enabled %llu, a clear bit %llu, "
-                 "a narrowing generic scissor %llu",
-                 static_cast<unsigned long long>(c.ps_inputs), static_cast<unsigned long long>(c.vport_scissor),
-                 static_cast<unsigned long long>(c.clears), static_cast<unsigned long long>(c.generic_narrows));
-    }
-}
-
-// BBHOST_GX_BACKEND=2: a GX draw's geometry from the call
-// against its draw packet, and the input layout's fetch shader against the one
-// the VS user data binds.
-struct GeometryCompare {
-    std::uint64_t draws = 0, count = 0, instances = 0, indexed = 0, index_va = 0, index_type = 0, index_unknown = 0;
-    std::uint64_t fetch_compared = 0, fetch = 0;
-};
-GeometryCompare g_geometry_compare;  // under g.mu
-
-void compare_gx_geometry(const GpuDraw& d, const GxDrawObjects& o) {
-    GeometryCompare& c = g_geometry_compare;
-    ++c.draws;
-    const auto bad = [](std::uint64_t& n, const char* what, std::uint64_t packet, std::uint64_t gx) {
-        if (n++ < 3) {
-            host_log("gx-compare: geometry %s: packet 0x%llx, GX 0x%llx", what, static_cast<unsigned long long>(packet),
-                     static_cast<unsigned long long>(gx));
-        }
-    };
-    if (d.index_count != o.count) bad(c.count, "count", d.index_count, o.count);
-    if (d.instance_count != o.instances) bad(c.instances, "instances", d.instance_count, o.instances);
-    if ((d.index_va != 0) != o.indexed) {
-        bad(c.indexed, "indexed", d.index_va != 0, o.indexed);
-    } else if (o.indexed && !o.index_known) {
-        ++c.index_unknown;
-    } else if (o.indexed) {
-        if (d.index_va != o.index_va) bad(c.index_va, "first index address", d.index_va, o.index_va);
-        if (d.index_type != o.index_type) bad(c.index_type, "index type", d.index_type, o.index_type);
-    }
-    if (c.draws % 20000 == 0) {
-        host_log("gx-compare: geometry of %llu draws: differing count %llu, instances %llu, indexed %llu, first index "
-                 "address %llu, index type %llu; renamed index buffers %llu; fetch shaders compared %llu, differing %llu",
-                 static_cast<unsigned long long>(c.draws), static_cast<unsigned long long>(c.count),
-                 static_cast<unsigned long long>(c.instances), static_cast<unsigned long long>(c.indexed),
-                 static_cast<unsigned long long>(c.index_va), static_cast<unsigned long long>(c.index_type),
-                 static_cast<unsigned long long>(c.index_unknown), static_cast<unsigned long long>(c.fetch_compared),
-                 static_cast<unsigned long long>(c.fetch));
-    }
-}
-
-void compare_gx_fetch(std::uint64_t user_fetch, const GxDrawObjects& o) {
-    GeometryCompare& c = g_geometry_compare;
-    ++c.fetch_compared;
-    if (user_fetch != o.fetch_va && c.fetch++ < 3) {
-        host_log("gx-compare: fetch shader: VS user data 0x%llx, input layout 0x%llx", static_cast<unsigned long long>(user_fetch),
-                 static_cast<unsigned long long>(o.fetch_va));
-    }
 }
 
 // Reserves bytes in the ring (8-byte aligned), copies them there and returns
@@ -19381,7 +21462,7 @@ std::uint64_t place_vertex_table(const GxDrawObjects& o) {
         if ((o.vtx_valid >> k) & 1) std::memcpy(table + 16 * k, o.vtx_rec[k], 16);
     }
     const std::uint64_t va = ring_place(table, static_cast<std::uint64_t>(slots) * 16);
-    if (va) g_vertex_tables.fetch_add(1, std::memory_order_relaxed);
+    if (va) bump(g_vertex_tables);
     return va;
 }
 
@@ -19463,6 +21544,75 @@ bool parse_fetch_elements(const std::vector<std::uint32_t>& words, std::uint32_t
     if (!returned) return fail(nullptr, "no return");
     if (out.empty() || out.size() > 16) return fail(nullptr, "no elements or more than 16");
     return true;
+}
+
+std::mutex g_layout_check_mu;
+std::unordered_set<std::uint64_t> g_layout_checked;  // under g_layout_check_mu: (program, fetch shader) pairs checked
+// A hull draw's LS vertex input against the copies of its layout (a check of
+// what the prebuild would build from, once a (program, fetch shader) pair):
+// the copy's fetch shader the same words, and the elements it parses with the
+// copy's formats the draw's.
+void check_layout_copy(const std::string& ls, const FetchProgram& fetch, std::uint32_t table_ud, const std::vector<gcn::VertexElement>& elements,
+                       const std::uint32_t (*rec)[4]) {
+    {
+        std::lock_guard<std::mutex> lk(g_layout_check_mu);
+        if (!g_layout_checked.insert(fnv1a(ls.data(), ls.size(), fetch.hash)).second) return;
+    }
+    std::vector<LayoutCopy> copies;
+    {
+        std::lock_guard<std::mutex> lk(g_layout_copies_mu);
+        if (const auto it = g_layout_copies.find(ls); it != g_layout_copies.end()) copies = it->second;
+    }
+    int verdict = 1;
+    std::string detail;
+    std::uint64_t flip = 0;
+    for (const LayoutCopy& c : copies) {
+        if (c.fetch_hash != fetch.hash) {
+            verdict = std::min(verdict == 0 ? 0 : 2, 2);
+            continue;
+        }
+        std::vector<FetchElement> fe;
+        if (!parse_fetch_elements(c.fetch, table_ud, fe)) {
+            verdict = 3;
+            detail = "its fetch shader does not parse";
+            continue;
+        }
+        bool same = fe.size() == elements.size();
+        for (std::size_t e = 0; same && e < fe.size(); ++e) {
+            same = elements[e].vdata == fe[e].vdata && elements[e].count == fe[e].count && elements[e].w3 == c.w3[fe[e].slot];
+            if (!same) {
+                char b[160];
+                std::snprintf(b, sizeof(b), "element %zu: the draw's v%u x%u w3 %08x, the copy's v%u x%u w3 %08x (slot %u)", e, elements[e].vdata,
+                              elements[e].count, elements[e].w3, fe[e].vdata, fe[e].count, c.w3[fe[e].slot], fe[e].slot);
+                detail = b;
+            }
+        }
+        if (same) {
+            verdict = 0;
+            flip = c.flip;
+            // The strides: the copy's templates against the draw's records (a whole pipeline's vertex input needs them).
+            int strides_same = 0, strides_n = 0;
+            std::uint32_t seen = 0;
+            for (const FetchElement& e : fe) {
+                if ((seen >> e.slot) & 1) continue;
+                seen |= 1u << e.slot;
+                ++strides_n;
+                strides_same += ((c.w1[e.slot] >> 16) & 0x3fff) == ((rec[e.slot][1] >> 16) & 0x3fff);
+            }
+            char b[96];
+            std::snprintf(b, sizeof(b), "strides in the templates: %d of %d slots the draw's (first: %u against %u)", strides_same, strides_n,
+                          fe.empty() ? 0u : (c.w1[fe[0].slot] >> 16) & 0x3fff, fe.empty() ? 0u : (rec[fe[0].slot][1] >> 16) & 0x3fff);
+            detail = b;
+            break;
+        }
+        verdict = 3;
+        if (detail.empty()) detail = "another element count";
+    }
+    g_layout_check_n[verdict].fetch_add(1, std::memory_order_relaxed);
+    static const char* const kVerdict[4] = {"matches", "no copy of its layout", "copies of another fetch shader", "differs"};
+    host_log("render: hull prebuild check: LS %s's input layout copy (%zu kept%s) against its draw: %s (fetch shader %016llx, %zu elements)%s%s",
+             ls.c_str(), copies.size(), verdict == 0 ? (", made at flip " + std::to_string(flip)).c_str() : "", kVerdict[verdict],
+             static_cast<unsigned long long>(fetch.hash), elements.size(), detail.empty() ? "" : ": ", detail.c_str());
 }
 
 bool vertex_format_usable(VkFormat f) {
@@ -19558,6 +21708,7 @@ bool vertex_table_from_memory(const std::vector<std::uint32_t>& fetch_words, std
     out = o;
     out.vtx_ud = static_cast<std::uint8_t>(l.ud);
     out.vtx_valid = 0;
+    out.vtx_renamed = out.vtx_dynamic = 0;  // (records from the game's own table: no GX buffer known behind them)
     for (std::uint32_t slot = 0; slot < 16; ++slot) {
         if (!((l.slots >> slot) & 1)) continue;
         const std::uint64_t at = table + 16ull * slot;
@@ -19565,7 +21716,7 @@ bool vertex_table_from_memory(const std::vector<std::uint32_t>& fetch_words, std
         read_guest_locked(at, 16, out.vtx_rec[slot]);
         out.vtx_valid |= static_cast<std::uint16_t>(1u << slot);
     }
-    g_vertex_tables_read.fetch_add(1, std::memory_order_relaxed);
+    bump(g_vertex_tables_read);
     return true;
 }
 
@@ -19632,13 +21783,9 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
     }
     const std::vector<FetchElement>& els = pf->elements;
     const std::size_t n = els.size();
-    struct Placed {
-        VkBuffer buffer;
-        VkDeviceSize offset;
-        std::uint32_t stride;
-        VkFormat format;
-        std::uint64_t va;
-    } placed[16];
+    // Each element's place (host/vertex_plan.h): a copy's elements share a binding only within their record's copy.
+    using Placed = PlacedElement;
+    Placed placed[16];
     std::uint64_t ends[16] = {};  // each element's last byte's end, in guest memory
     p.elements.clear();
     // GX on Vulkan (host/gxvk.h): an element of a record in a GX buffer the
@@ -19661,8 +21808,11 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         const std::uint32_t* w;
         Located whole;
         bool snapped = false;  // whole is the record's snapshot (shadow_snapshot_locked)
+        bool recorded = false;  // ... copied as recorded (host/vertex_recorded.h)
         std::uint8_t served = kServedUnknown;  // how its bytes reach the GPU (VertexServed)
     } shadows[16];
+    // Vertex data as recorded (host/vertex_recorded.h): on, compare or off for this draw.
+    const vtx_recorded::Mode rec_mode = vertex_recorded_mode();
     std::size_t n_shadows = 0;
     // Stage 4b.1b's list mode (S5): the copies of GX's upload heap this draw's records were given (list_vertex_record).
     ListVertexCopy list_copies[8];
@@ -19735,7 +21885,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         std::uint64_t placed_need = need;  // what loc must hold (less than need only where a twin's edge cut it, below)
         int handle_result = -1;            // stage 1b's for the record (the import census)
         // (A middleware draw's record known by its records - stage 7's handle - is no GX buffer's: below.)
-        if (handles && !(t_mw_draw && o.vtx_handle[fe.slot] == mw_native::kKnownHandle)) {
+        if (handles && !(known_copies_draw() && o.vtx_handle[fe.slot] == mw_native::kKnownHandle)) {
             const std::uint64_t holder = o.vtx_obj[fe.slot];
             const std::uint32_t h = o.vtx_handle[fe.slot];
             const int r = !holder ? gxvk::kFallNoObject
@@ -19755,6 +21905,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
                 p.elements.push_back(ve);
                 // (bound after its buffer's end, the copy holds what the draw recorded and guest memory may be another's)
                 p.served[e] = ended_el[e] ? kServedUnknown : kServedHandle;
+                bump(g_vtx_by_handle[0]);
                 placed[e] = {gxvk_plan_buffer(va), va, stride, fmt, va};
                 p.el_va[e] = va;
                 continue;
@@ -19776,10 +21927,14 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
             for (std::size_t k = 0; k < n_shadows; ++k) {
                 if (std::memcmp(shadows[k].w, w, 12) == 0) had = &shadows[k];
             }
+            // (Vertex data as recorded: a dynamic buffer's record reserved now and filled at the splice - not where its
+            // draw's indices are a dynamic buffer's too, whose highest one the copy-backs before the draw may change.)
+            const bool dynamic = ((o.vtx_dynamic >> fe.slot) & 1) && o.ib_kind != vtx_recorded::kIbDynamic;
             if (had ? !had->snapped || !had->whole.buffer
                     : rec_bytes < fe.offset + bytes || !list_vertex_record(rec_va, draw_read_bytes(w, stride, rec_bytes), stride, list_copies,
-                                                                           n_list_copies, 8, snap, *t_run_draw->list)) {
+                                                                           n_list_copies, 8, snap, *t_run_draw->list, dynamic)) {
                 if (gxvk_lists::times()) list_mirror_note(handle_result, rec_va);
+                bump(g_pool_mirror_stops[vertex_owner(o, fe.slot, rec_va, handle_result)]);
                 run_part_stop(kRunStopMirror);
                 return false;
             }
@@ -19793,7 +21948,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         // snapshots' ring), shared by the record's elements, with no copy version, window, mirror or import to ask.
         // (A record the pool copied for its list - `listed` - is that copy already.)
         bool windowed = false, mirrored = false, snapped = listed;
-        if (!listed && t_mw_draw && o.vtx_handle[fe.slot] == mw_native::kKnownHandle) {
+        if (!listed && known_copies_draw() && o.vtx_handle[fe.slot] == mw_native::kKnownHandle) {
             const RecordShadow* had = nullptr;
             for (std::size_t k = 0; k < n_shadows; ++k) {
                 if (std::memcmp(shadows[k].w, w, 12) == 0) had = &shadows[k];
@@ -19807,18 +21962,55 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
                 const std::uint64_t rec_bytes = w[2] ? static_cast<std::uint64_t>(w[2]) * stride : fe.offset + bytes;
                 const std::uint64_t read = rec_bytes >= fe.offset + bytes ? draw_read_bytes(w, stride, rec_bytes) : 0;
                 if (read && read <= (1u << 20)) {
-                    snapped = mw_copies::make_locked(va - fe.offset, static_cast<std::uint32_t>(read), snap) ||
+                    snapped = mw_copies::make_locked(va - fe.offset, static_cast<std::uint32_t>(read), snap, false) ||
                               shadow_snapshot_known_locked(va - fe.offset, read, snap);
+                    if (snapped) mw_known_watch_locked(va - fe.offset, read, o.vtx_obj[fe.slot]);
                 }
             }
             if (snapped) {
                 loc = {snap.buffer, snap.offset + fe.offset, need};
-                bump(g_mw_vertex_known);
+                bump(g_mw_vertex_known[mw_lib_index()]);
             } else {
-                bump(g_mw_vertex_known_failed);
+                bump(g_mw_vertex_known_failed[mw_lib_index()]);
             }
-        } else if (!listed && t_mw_draw) {
-            bump(g_mw_vertex_unknown);
+        } else if (!listed && known_copies_draw()) {
+            bump(g_mw_vertex_unknown[mw_lib_index()]);
+        }
+        // Vertex data as recorded (host/vertex_recorded.h, BBHOST_VERTEX_RECORDED): a record of GX's data that changes -
+        // its buffer's renamed copy in the upload heap, or a dynamic buffer's own memory - copied into the vertex stream
+        // as the draw records, the bytes it reads, the record's other elements sharing the copy: no copy version,
+        // mirror, staging or import. One the copy refuses goes the old way (counted); a dynamic buffer's then keeps
+        // a copy-back into it to the GPU until this recording has run (it is read in place).
+        int rec_cls = -1;
+        bool recorded = false;
+        if (!listed && !snapped && rec_mode != vtx_recorded::Mode::kOff) rec_cls = recorded_class(o, fe.slot, va - fe.offset);
+        if (rec_cls >= 0 && rec_mode == vtx_recorded::Mode::kOn) {
+            const std::uint64_t rec_va = va - fe.offset, rec_bytes = w[2] ? static_cast<std::uint64_t>(w[2]) * stride : fe.offset + bytes;
+            const RecordShadow* had = nullptr;
+            for (std::size_t k = 0; k < n_shadows; ++k) {
+                if (std::memcmp(shadows[k].w, w, 12) == 0) had = &shadows[k];
+            }
+            if (had) {
+                if (had->recorded) {
+                    snap = had->whole;
+                    snapped = recorded = true;
+                }
+            } else if (rec_bytes >= fe.offset + bytes) {
+                const std::uint64_t read = draw_read_bytes(w, stride, rec_bytes);
+                if (rec_cls == vtx_recorded::kClassHeap && !recorded_in_heap(rec_va, read)) {
+                    shadow_recorded_fell_locked(rec_cls, kRecHeap);
+                } else if (shadow_copy_recorded_locked(rec_cls, false, rec_va, read, snap)) {
+                    snapped = recorded = true;
+                } else if (run_part_stopped()) {
+                    return false;  // (a run part's draw: in order)
+                }
+                if (!recorded && rec_cls == vtx_recorded::kClassDynamic) recorded_read_in_place_locked(rec_va, read, vtx_recorded::kInPlaceFell);
+            } else if (rec_cls == vtx_recorded::kClassDynamic) {
+                if (run_part_stop(kRunStopMirror)) return false;  // (in order, where the read is noted)
+                recorded_read_in_place_locked(rec_va, rec_bytes, vtx_recorded::kInPlaceShort);
+            }
+            // (avail: the draw reads no further than the copy holds)
+            if (recorded) loc = {snap.buffer, snap.offset + fe.offset, need};
         }
         // GX's upload heap (stage 1c, BBHOST_GXVK_ARENA=1): a record in a renamed
         // copy is bound where GX wrote it, as far as its draw reads - no copy
@@ -19958,7 +22150,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
                 how = had->snapped ? import_fallback::kCopy : import_fallback::kMirror;
             } else if (rec_bytes >= fe.offset + bytes) {
                 if (run_part_stop_buffers(kBsVertexNoImport)) return false;  // a record in no import: copied in order
-                how = shadow_import_fallback_locked(rec_va, rec_bytes, draw_read_bytes(w, stride, rec_bytes), fb);
+                how = shadow_import_fallback_locked(rec_va, rec_bytes, draw_read_bytes(w, stride, rec_bytes), fb, false);
             }
             if (how == import_fallback::kMirror && fb.avail > fe.offset) {
                 loc = {fb.buffer, fb.offset + fe.offset, fb.avail - fe.offset};
@@ -20019,13 +22211,21 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
                 shadow_served = vb_race_wide_on();  // =3: counted as the mirrors' too
                 ns.served = kServedMirror;
             } else if (snapped) {
-                ns.whole = snap;  // the snapshot already (window imports)
+                ns.whole = snap;  // the snapshot already (window imports), or the copy as recorded
                 ns.snapped = true;
-                bump(g_vertex_snapshot_records);
-                ns.served = kServedSnapshot;
+                ns.recorded = recorded;
+                if (!recorded) bump(g_vertex_snapshot_records);
+                ns.served = recorded ? kServedRecorded : kServedSnapshot;
             } else if (windowed) {
                 bump(g_vertex_window_records);
                 ns.served = kServedWindow;
+            } else if (version == kCopyVersionInside) {
+                // A copy version holds the element - a copy-back's bytes, not in guest memory until the version is put in
+                // place: its location is the binding. (The mirrors' page or a staging copy of guest memory would hold the
+                // buffer's bytes from before the copy-back: what the draws between a copy-back and its version's flush
+                // were bound to, wherever the buffer's pages were mirrored or staged.)
+                ns.served = kServedVersion;
+                bump(g_vertex_version_records);
             } else if (loc.offset >= fe.offset && loc.avail + fe.offset >= record_bytes) {
                 ns.whole = {loc.buffer, loc.offset - fe.offset, record_bytes};
                 // Placed in place when this draw asked the mirrors about the
@@ -20115,6 +22315,17 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
             else if (vb_race_mirrored_on() && shadow_served && version == kCopyVersionNone && t_vb_race_n < 8 &&
                      !gpu_writes_pending_locked(record_va, record_bytes))
                 t_vb_race_ranges[t_vb_race_n++] = {record_va, record_bytes, true, kLocServed, o.vtx_obj[fe.slot]};
+            // The census of what holds the record and how it was served (vertex_owner_report_locked).
+            const std::uint8_t served_now = version == kCopyVersionInside && ns.served == kServedInPlace ? kServedVersion : ns.served;
+            if (!run_part()) bump(g_vtx_owner[0][vertex_owner(o, fe.slot, record_va, handle_result)][served_now]);
+            // BBHOST_VERTEX_RECORDED=compare: the bytes the switch would copy against the old path's (recorded_compare_locked).
+            if (rec_mode == vtx_recorded::Mode::kCompare && rec_cls >= 0 && !run_part() && !listed && record_bytes >= fe.offset + bytes)
+                recorded_compare_locked(rec_cls, false, record_va, read_bytes(), served_now, ns.whole.buffer ? ns.whole : loc);
+            // BBHOST_SF_KNOWN_VERTEX=2: a Scaleform record the old way binds, against the copy =1 would make of it.
+            if (known_copies_draw() && !run_part() && !listed && record_bytes >= fe.offset + bytes &&
+                ((t_mw_lib == mw_native::kScaleform && mw_native::sf_known_vertex() == 2) ||
+                 (t_mw_lib == mw_native::kWrapper && mw_native::wrapper_known() == 2)))
+                mw_known_compare_locked(record_va, read_bytes(), stride, served_now, ns.whole.buffer ? ns.whole : loc);
             rs = &ns;
         }
         if (rs->whole.buffer) {
@@ -20142,45 +22353,21 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
         p.elements.push_back(ve);
         // A copy version's bytes stand where the record shadow kept the version's location.
         p.served[e] = version == kCopyVersionInside && rs->served == kServedInPlace ? kServedVersion : rs->served;
-        placed[e] = {loc.buffer, loc.offset, stride, fmt, va};
+        // The two copies not placed on their record's own low byte - a copy version's (its capture's or staging's place)
+        // and a window's (its constant buffers' too) - counted when one binds a vertex record: none ever has, and the
+        // compare runs hold that as an error (the exit report's line).
+        if ((p.served[e] == kServedVersion || p.served[e] == kServedWindow) && !run_part())
+            bump(g_vtx_off_low[p.served[e] == kServedWindow ? 1 : 0]);
+        // An element bound from a copy - whichever way made it - is its record's: a binding of two records' copies would
+        // take its attribute offsets from where the ring put them (vertex_served_in_layout).
+        placed[e] = {loc.buffer, loc.offset, stride, fmt, va, vertex_served_in_layout(p.served[e]) ? 0 : 1 + static_cast<std::uint64_t>(rs - shadows)};
         p.el_va[e] = va;
     }
-    // Every element reads address + v0 * stride, so elements in one buffer
-    // with one stride can share a binding at their lowest offset with the rest
-    // as attribute offsets, as a D3D11 stream holds its elements at
-    // AlignedByteOffset. Offsets past what every device allows (2047) get
-    // their own bindings.
+    // The elements as bindings (host/vertex_plan.h): in one buffer, of one stride and one record's copy, at the lowest
+    // offset with the rest as attribute offsets; offsets past what every device allows (2047) get their own bindings.
     std::uint32_t binding_of[16];
-    auto bind = [&](VertexInputPlan& q, const Placed* pl, bool per_element) {
-        q.bindings.clear();
-        q.attributes.clear();
-        for (std::size_t e = 0; e < n; ++e) {
-            binding_of[e] = UINT32_MAX;
-            for (std::uint32_t k = 0; !per_element && k < q.bindings.size(); ++k) {
-                if (q.buffer[k] == pl[e].buffer && q.bindings[k].stride == pl[e].stride) binding_of[e] = k;
-            }
-            if (binding_of[e] == UINT32_MAX) {
-                binding_of[e] = static_cast<std::uint32_t>(q.bindings.size());
-                q.bindings.push_back({binding_of[e], pl[e].stride, VK_VERTEX_INPUT_RATE_VERTEX});
-                q.buffer[binding_of[e]] = pl[e].buffer;
-                q.offset[binding_of[e]] = pl[e].offset;
-                q.va[binding_of[e]] = pl[e].va;
-            } else if (pl[e].offset < q.offset[binding_of[e]]) {
-                q.offset[binding_of[e]] = pl[e].offset;
-                q.va[binding_of[e]] = pl[e].va;
-            }
-        }
-        for (std::size_t e = 0; e < n; ++e) {
-            const VkDeviceSize rel = pl[e].offset - q.offset[binding_of[e]];
-            if (rel > 2047) return false;
-            q.attributes.push_back({static_cast<std::uint32_t>(e), binding_of[e], pl[e].format, static_cast<std::uint32_t>(rel)});
-        }
-        for (std::uint32_t k = 0; k < q.bindings.size(); ++k) q.bytes[k] = 0;
-        for (std::size_t e = 0; e < n; ++e) {
-            const std::uint32_t k = binding_of[e];
-            if (ends[e] > q.va[k]) q.bytes[k] = std::max<std::uint64_t>(q.bytes[k], ends[e] - q.va[k]);
-        }
-        return true;
+    const auto bind = [&](VertexInputPlan& q, const Placed* pl, bool per_element) {
+        return bind_vertex_elements(q, pl, ends, n, per_element, binding_of);
     };
     if (!bind(p, placed, g_vertex_input == 2)) bind(p, placed, true);
     if (handles) {
@@ -20251,21 +22438,7 @@ const bool g_vertex_pack = [] {
     return !(e && e[0] == '0');
 }();
 void pack_vertex_input(VertexInputPlan& p, bool ask_usable = true) {
-    bool any = false;
-    for (VkVertexInputAttributeDescription& a : p.attributes) {
-        if (a.location >= p.elements.size() || a.binding >= p.bindings.size()) continue;
-        gcn::VertexElement& el = p.elements[a.location];
-        const std::uint32_t dfmt = (el.w3 >> 15) & 0xf, bits = gcn::vertex_packed_bits(dfmt);
-        if (!bits) continue;
-        const std::uint32_t bytes = vertex_format_bytes(dfmt);  // 2, 4 or 8
-        const VkFormat f = bytes == 2 ? VK_FORMAT_R16_UINT : bytes == 4 ? VK_FORMAT_R32_UINT : VK_FORMAT_R32G32_UINT;
-        const VkDeviceSize align = bytes == 2 ? 2 : 4;  // the packed format's component
-        if ((p.offset[a.binding] + a.offset) % align || p.bindings[a.binding].stride % align || (ask_usable && !vertex_format_usable(f))) continue;
-        a.format = f;
-        el.packed = bits;
-        any = true;
-    }
-    if (any) p.hash = vertex_plan_hash(p);
+    if (pack_vertex_elements(p, [&](VkFormat f) { return !ask_usable || vertex_format_usable(f); })) p.hash = vertex_plan_hash(p);
 }
 // A recipe's vertex input as this build's draws plan theirs (replay_recipe).
 // A draw here packs the elements pack_vertex_input packs, and the plan's
@@ -20585,136 +22758,122 @@ GxUserResult build_gx_user_data(const GxStageRecords& st, GxUserData& out, std::
     return kUserBuilt;
 }
 
-// BBHOST_GX_BACKEND=2: a stage's user data built from its
-// records against the command stream's. Plain dwords compare directly;
-// tables compare each masked slot's bytes and extended blocks each written
-// dword, against the guest's copy at the command stream's pointer.
-struct UserDataCompare {
-    std::uint64_t stages = 0, results[kUserResults] = {}, dwords = 0, dwords_differ = 0, units = 0, units_differ = 0, unreadable = 0;
-    int logs = 0;
-};
-UserDataCompare g_user_compare;  // under g.mu
-
-void compare_gx_user_data(const std::uint32_t* reg, const GxStageRecords& st, int stage) {
-    UserDataCompare& c = g_user_compare;
-    ++c.stages;
-    GxUserData u;
-    const GxUserResult result = build_gx_user_data(st, u);
-    ++c.results[result];
-    const char* name = stage ? "PS" : "VS";
-    if (result == kUserBuilt) {
-        std::uint32_t pointers = 0;
-        for (int i = 0; i < u.nranges; ++i) pointers |= 3u << u.ranges[i].ud;
-        for (int k = 0; k < 16; ++k) {
-            if (!((u.set >> k) & 1) || ((pointers >> k) & 1)) continue;
-            ++c.dwords;
-            if (reg[k] != u.user[k]) {
-                ++c.dwords_differ;
-                if (c.logs++ < 12) host_log("gx-user: %s user %d: registers %08x, built %08x", name, k, reg[k], u.user[k]);
-            }
-        }
-        for (int i = 0; i < u.nranges; ++i) {
-            const GxUserData::Range& r = u.ranges[i];
-            const std::uint64_t guest = static_cast<std::uint64_t>(reg[r.ud]) | (static_cast<std::uint64_t>(reg[r.ud + 1]) << 32);
-            const auto unit = [&](std::uint64_t at, std::uint32_t bytes, const char* what, std::uint32_t index) {
-                ++c.units;
-                std::uint8_t a[32] = {};
-                if (!hle_kernel_va_mapped(guest + at, bytes)) {
-                    ++c.unreadable;
-                    return;
-                }
-                read_guest_locked(guest + at, bytes, a);
-                if (std::memcmp(a, reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(r.va + at)), bytes) != 0) {
-                    ++c.units_differ;
-                    std::uint32_t g[2] = {}, b[2] = {};
-                    std::memcpy(g, a, 8);
-                    std::memcpy(b, reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(r.va + at)), 8);
-                    if (c.logs++ < 12) {
-                        host_log("gx-user: %s user %u %s %u: registers' copy %08x %08x, built %08x %08x", name, r.ud, what, index, g[0], g[1],
-                                 b[0], b[1]);
-                    }
-                }
-            };
-            if (r.slots) {
-                for (std::uint32_t s = 0; s < 64; ++s) {
-                    if ((r.slots >> s) & 1) unit(static_cast<std::uint64_t>(s) * r.stride, r.stride, "table slot", s);
-                }
-            } else {
-                for (std::uint32_t k = 0; k < r.count; ++k) {
-                    const std::uint32_t e = r.first + k;
-                    if ((u.ext_set[e >> 6] >> (e & 63)) & 1) unit(static_cast<std::uint64_t>(k) * 4, 4, "block dword", e);
-                }
-            }
-        }
-    }
-    if (c.stages % 20000 == 0) {
-        host_log("gx-user: %llu stages: built %llu (uncovered type %llu, slot %llu, no ring %llu); plain dwords %llu, differing %llu; "
-                 "table slots and block dwords %llu, differing %llu, unreadable %llu",
-                 static_cast<unsigned long long>(c.stages), static_cast<unsigned long long>(c.results[kUserBuilt]),
-                 static_cast<unsigned long long>(c.results[kUserType]), static_cast<unsigned long long>(c.results[kUserSlot]),
-                 static_cast<unsigned long long>(c.results[kUserRing]), static_cast<unsigned long long>(c.dwords),
-                 static_cast<unsigned long long>(c.dwords_differ), static_cast<unsigned long long>(c.units),
-                 static_cast<unsigned long long>(c.units_differ), static_cast<unsigned long long>(c.unreadable));
-    }
-}
-
-// BBHOST_GX_BACKEND=2: each V# record a GX draw's fetch shader
-// loads (SMRD from the table in VS user data) against the record the call
-// built natively (build_vertex_table in gx_trace.cpp). One compared draw in
-// 64; `gx-vertex:` lines.
-struct VertexTableProbe {
-    std::uint64_t samples = 0, records = 0, unreadable = 0, equal = 0, differ = 0, not_built = 0;
-    int differ_logs = 0, missing_logs = 0;
-};
-VertexTableProbe g_vertex_probe;  // under g.mu
-
-void probe_gx_vertex_table(const std::vector<std::uint32_t>& fetch_words, const std::uint32_t* vs_user, const GxDrawObjects& o) {
-    VertexTableProbe& p = g_vertex_probe;
-    static std::uint64_t calls = 0;
-    if (calls++ % 64) return;
-    ++p.samples;
-    const gcn::Program fp = gcn::decode(fetch_words.data(), fetch_words.size());
-    for (const gcn::Inst& in : fp.insts) {
-        if (in.enc != gcn::Enc::SMRD || in.op >= 8 || in.src0 >= 15) continue;
-        const std::uint64_t table = static_cast<std::uint64_t>(vs_user[in.src0]) | (static_cast<std::uint64_t>(vs_user[in.src0 + 1]) << 32);
-        const std::uint64_t at = table + static_cast<std::uint64_t>(in.imm) * 4;
-        if (!hle_kernel_va_mapped(at, 16)) {
-            ++p.unreadable;
-            continue;
-        }
-        std::uint32_t w[4] = {};
-        read_guest_locked(at, 16, w);
-        ++p.records;
-        const std::uint32_t slot = in.imm / 4;
-        if (in.src0 != o.vtx_ud || in.imm % 4 || slot >= 16 || !((o.vtx_valid >> slot) & 1)) {
-            ++p.not_built;
-            if (p.missing_logs++ < 6) {
-                host_log("gx-vertex: load s%u+%u (%08x %08x %08x %08x) not built: table at s%u, slots %04x", in.src0, in.imm, w[0], w[1],
-                         w[2], w[3], o.vtx_ud, o.vtx_valid);
-            }
-            continue;
-        }
-        const std::uint32_t* b = o.vtx_rec[slot];
-        if (std::memcmp(w, b, sizeof(w)) == 0) {
-            ++p.equal;
-        } else {
-            ++p.differ;
-            if (p.differ_logs++ < 8) {
-                host_log("gx-vertex: slot %u loaded %08x %08x %08x %08x, built %08x %08x %08x %08x", slot, w[0], w[1], w[2], w[3], b[0], b[1],
-                         b[2], b[3]);
-            }
-        }
-    }
-    if (p.samples % 2000 == 0) {
-        host_log("gx-vertex: %llu sampled draws, %llu records loaded: equal to the built record %llu, differing %llu, not built %llu, "
-                 "unreadable %llu",
-                 static_cast<unsigned long long>(p.samples), static_cast<unsigned long long>(p.records),
-                 static_cast<unsigned long long>(p.equal), static_cast<unsigned long long>(p.differ),
-                 static_cast<unsigned long long>(p.not_built), static_cast<unsigned long long>(p.unreadable));
-    }
-}
-
 }  // namespace
+std::string mw_known_compare_report() { return mw_known_compare_text(); }  // (declared at the top: the exit report's)
+
+
+// BBHOST_CB_UNIFORM=compare: every 16th draw that binds uniform buffers, each of them checked as it is pushed - its
+// binding the storage binding's bytes from their first (the same buffer, the first byte at the storage binding's dword
+// bias, the stage's bytes), and, in the copies' ring, those bytes the guest's at its V#'s base where nothing the GPU
+// writes lies over them; and every binding whose constant offsets pass its V#'s range named once with its pipeline
+// (the dwords there read 0, as GCN's range check returns, where the storage buffer read what lay past it).
+__attribute__((noinline)) void uniform_compare(const gcn::TranslateResult& meta, std::uint32_t mask, const gcn::StageParams& params,
+                                               const VkDescriptorBufferInfo* uniform_infos, const VkDescriptorBufferInfo* storage_infos,
+                                               const std::uint64_t* bases) {
+    static std::mutex mu;
+    static std::set<std::string> past_named;
+    for (std::size_t i = 0; i < meta.buffers.size() && i < 32; ++i) {
+        if (!((mask >> i) & 1) || params.cb_stride[i] >= meta.buffers[i].max_dw) continue;
+        g_ucmp_past.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(mu);
+        const std::string name = std::string(t_draw_pipeline ? t_draw_pipeline : "?") + " buffer " + std::to_string(i);
+        if (past_named.size() < 64 && past_named.insert(name).second) {
+            host_log("render: uniform compare: %s reads constant dwords up to %u, past its V#'s range of %u (0 there, as GCN returns)",
+                     name.c_str(), meta.buffers[i].max_dw, params.cb_stride[i]);
+        }
+    }
+    if (g_ucmp_draws.fetch_add(1, std::memory_order_relaxed) % 16) return;
+    for (std::size_t i = 0; i < meta.buffers.size() && i < 32; ++i) {
+        if (!((mask >> i) & 1)) continue;
+        g_ucmp_bindings.fetch_add(1, std::memory_order_relaxed);
+        const VkDescriptorBufferInfo& u = uniform_infos[i];
+        const VkDescriptorBufferInfo& st = storage_infos[i];
+        const VkDeviceSize bytes = VkDeviceSize{meta.buffers[i].max_dw} * 4;
+        if (u.buffer != st.buffer || u.offset != st.offset + VkDeviceSize{params.cb_bias_dw[i]} * 4 || u.range != bytes) {
+            if (g_ucmp_shape.fetch_add(1, std::memory_order_relaxed) < 8)
+                host_log("render: uniform compare: %s buffer %zu bound %p +0x%llx (%llu bytes) for storage %p +0x%llx bias %u (%llu bytes)",
+                         t_draw_pipeline ? t_draw_pipeline : "?", i, static_cast<void*>(u.buffer), static_cast<unsigned long long>(u.offset),
+                         static_cast<unsigned long long>(u.range), static_cast<void*>(st.buffer), static_cast<unsigned long long>(st.offset),
+                         params.cb_bias_dw[i], static_cast<unsigned long long>(bytes));
+            continue;
+        }
+        const std::uint64_t base = bases[i];
+        const VkDeviceSize n = std::min<VkDeviceSize>(bytes, VkDeviceSize{params.cb_stride[i]} * 4);
+        if (u.buffer != g_cb_ring || !g_cb_ring_map || !base || !n || !hle_kernel_va_mapped(base, n) || gpu_writes_pending_locked(base, n) ||
+            copy_version_lookup_locked(base, n, nullptr) != kCopyVersionNone) {
+            g_ucmp_not.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        if (std::memcmp(g_cb_ring_map + u.offset, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), n) == 0) {
+            g_ucmp_same.fetch_add(1, std::memory_order_relaxed);
+        } else if (g_ucmp_differ.fetch_add(1, std::memory_order_relaxed) < 8) {
+            host_log("render: uniform compare: %s buffer %zu at 0x%llx: the ring's copy differs from the guest's bytes (flip %llu)",
+                     t_draw_pipeline ? t_draw_pipeline : "?", i, static_cast<unsigned long long>(base),
+                     static_cast<unsigned long long>(hle_video_flip_count()));
+        }
+    }
+}
+
+namespace gpu {
+// Vertex data as recorded (host/vertex_recorded.h): the compare's events and the report lines (gpu_internal.h).
+void recorded_compare_event_locked(std::uint64_t va, std::uint64_t bytes) {
+    if (!vertex_recorded_compare()) return;
+    g_rcmp_events.push_back({va, va + bytes, ++g_rcmp_seq});
+}
+
+std::string recorded_compare_report_locked() {
+    if (!vertex_recorded_compare()) return {};
+    recorded_compare_retire_locked();
+    std::string out = "vertex data as recorded, compare (each copy the switch would make against the old path's bytes at the draw):";
+    for (int i = 0; i < 2; ++i) {
+        for (int c = 0; c < vtx_recorded::kClasses; ++c) {
+            out += i == 0 ? (c == 0 ? " heap vertex records:" : "; dynamic vertex records:") : (c == 0 ? "; heap index ranges:" : "; dynamic index ranges:");
+            bool any = false;
+            for (int k = 0; k < kRcOutcomes; ++k) {
+                if (const std::uint64_t n = g_rcmp[i][c][k].load()) {
+                    char t[128];
+                    std::snprintf(t, sizeof(t), "%s %s %llu", any ? "," : "", kRecCmpName[k], static_cast<unsigned long long>(n));
+                    out += t;
+                    any = true;
+                }
+            }
+            if (!any) out += " none";
+        }
+    }
+    char t[64];
+    std::snprintf(t, sizeof(t), "; waiting for their submission %zu", g_rcmp_later.size());
+    return out + t;
+}
+
+std::string vertex_owner_report_locked() {
+    if (!buffer_shadow_on() && vertex_recorded_mode() == vtx_recorded::Mode::kOff) return {};
+    std::string out = "vertex data not bound by handle, by what holds it and how it reached the GPU (the pool's 'mirrors' stops by it:";
+    for (int w = 0; w < kOwners; ++w) {
+        char t[80];
+        std::snprintf(t, sizeof(t), "%s %s %llu", w ? "," : "", kVtxOwnerName[w], static_cast<unsigned long long>(g_pool_mirror_stops[w].load()));
+        out += t;
+    }
+    out += "):";
+    for (int i = 0; i < 2; ++i) {
+        char h[96];
+        std::snprintf(h, sizeof(h), "%s %s (by handle %llu):", i ? ";" : "", i ? "index ranges" : "vertex records",
+                      static_cast<unsigned long long>(g_vtx_by_handle[i].load()));
+        out += h;
+        for (int w = 0; w < kOwners; ++w) {
+            std::string part;
+            for (int k = 0; k < kServedKinds; ++k) {
+                if (const std::uint64_t n = g_vtx_owner[i][w][k].load()) {
+                    char t[64];
+                    std::snprintf(t, sizeof(t), "%s %s %llu", part.empty() ? "" : ",", vertex_served_name(k), static_cast<unsigned long long>(n));
+                    part += t;
+                }
+            }
+            if (!part.empty()) out += std::string(" ") + kVtxOwnerName[w] + " [" + part + " ]";
+        }
+    }
+    return out;
+}
+}  // namespace gpu
 
 // gpu_internal.h. The windows are the draw before's (a YEBIS slot is never a
 // dispatch's to read), and the name goes where a draw's pipeline would, for
@@ -20725,7 +22884,9 @@ void gpu::resolve_dispatch_buffers(const gcn::TranslateResult& meta, const char*
     windows.swap(t_draw_windows);
     const char* const was = t_draw_pipeline;
     t_draw_pipeline = name;
+    cb_census::t_stage = cb_census::kCs;
     resolve_stage_buffers(meta, user, params, infos, nullptr, cb_exact_bindings());
+    cb_census::t_stage = cb_census::kOther;
     t_draw_pipeline = was;
     windows.swap(t_draw_windows);
 }
@@ -21452,79 +23613,6 @@ bool gpu::render_cs_user_data_locked(const GxStageRecords& st, std::uint32_t use
     return true;
 }
 
-// Shadow: the user data a dispatch's records build against what the register
-// file holds at its packet, over the registers the program reads - records
-// and constants dword by dword, a table, the context block or the extended
-// block by what its pointer reaches.
-void host_gpu_compare_cs_user_data(const GxStageRecords& st, const std::uint32_t* reg, std::uint32_t read_mask, CsUserCompare& out) {
-    std::lock_guard<GpuMutex> lk(g.mu);
-    GxUserData u;
-    out = CsUserCompare{};
-    out.result = static_cast<int>(build_gx_user_data(st, u));
-    if (out.result != kUserBuilt) return;
-    out.built = true;
-    std::uint32_t pointers = 0;
-    for (int i = 0; i < u.nranges; ++i) pointers |= 3u << u.ranges[i].ud;
-    // The context block's pointer is not a range: its two dwords are found by
-    // the descriptor (type 7) and compared by content below.
-    std::uint32_t ctx_block_ud = 0xff;
-    for (std::uint32_t i = 0; i < st.ndesc && i < 64; ++i) {
-        if ((st.desc[i] & 0xff) == 0x7) ctx_block_ud = (st.desc[i] >> 8) & 0xff;
-    }
-    if (ctx_block_ud < 15) pointers |= 3u << ctx_block_ud;
-    for (unsigned k = 0; k < 16; ++k) {
-        if (!((read_mask >> k) & 1) || !((u.set >> k) & 1) || ((pointers >> k) & 1)) continue;
-        ++out.dwords;
-        if (reg[k] != u.user[k]) {
-            ++out.dwords_differ;
-            if (out.first_bad < 0) {
-                out.first_bad = static_cast<int>(k);
-                out.bad_reg = reg[k];
-                out.bad_built = u.user[k];
-            }
-        }
-    }
-    const auto unit = [&](std::uint64_t guest, std::uint64_t host, std::uint32_t bytes, int ud, std::uint32_t index) {
-        ++out.units;
-        std::uint8_t a[0xc0] = {};
-        if (!guest || !hle_kernel_va_mapped(guest, bytes)) {
-            ++out.unreadable;
-            return;
-        }
-        read_guest_locked(guest, bytes, a);
-        if (std::memcmp(a, reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(host)), bytes) != 0) {
-            ++out.units_differ;
-            if (out.first_unit_ud < 0) {
-                out.first_unit_ud = ud;
-                out.first_unit_index = index;
-                std::memcpy(out.unit_reg, a, 8);
-                std::memcpy(out.unit_built, reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(host)), 8);
-            }
-        }
-    };
-    for (int i = 0; i < u.nranges; ++i) {
-        const GxUserData::Range& r = u.ranges[i];
-        if (!((read_mask >> r.ud) & 3)) continue;  // a pointer the program does not read
-        const std::uint64_t guest = static_cast<std::uint64_t>(reg[r.ud]) | (static_cast<std::uint64_t>(reg[r.ud + 1]) << 32);
-        if (r.slots) {
-            for (std::uint32_t s = 0; s < 64; ++s) {
-                if ((r.slots >> s) & 1) unit(guest + static_cast<std::uint64_t>(s) * r.stride, r.va + static_cast<std::uint64_t>(s) * r.stride, r.stride, r.ud, s);
-            }
-        } else {
-            for (std::uint32_t k = 0; k < r.count; ++k) {
-                const std::uint32_t e = r.first + k;
-                if ((u.ext_set[e >> 6] >> (e & 63)) & 1) unit(guest + 4ull * k, r.va + 4ull * k, 4, r.ud, e);
-            }
-        }
-    }
-    if (ctx_block_ud < 15 && ((read_mask >> ctx_block_ud) & 3)) {
-        const std::uint64_t guest = static_cast<std::uint64_t>(reg[ctx_block_ud]) | (static_cast<std::uint64_t>(reg[ctx_block_ud + 1]) << 32);
-        const std::uint64_t host = static_cast<std::uint64_t>(u.user[ctx_block_ud]) | (static_cast<std::uint64_t>(u.user[ctx_block_ud + 1]) << 32);
-        if (host) unit(guest, host, 0xc0, static_cast<int>(ctx_block_ud), 0);
-    }
-}
-
-
 namespace {
 
 // The register-encoded inputs of a draw, recorded with a draw capture.
@@ -21623,272 +23711,6 @@ void probe_gx_descriptors(const GfxPipeline& pl, const GxDrawObjects& gx) {
     stage("PS", gx.shader[4], pl.ps.meta());
 }
 
-// Every translated binding of a sampled GX draw resolved from
-// the records the GX commit wrote, through the shader's user-data descriptors,
-// against the PM4 path's resolution from user data. Called under g.mu.
-struct GxBindCompare {
-    std::uint64_t draws = 0, bindings = 0, no_descriptor = 0, unsupported = 0, unresolved = 0, pointer = 0;
-    std::uint64_t equal[32] = {}, differ[32] = {};
-    std::uint64_t obj_equal[32] = {}, obj_differ[32] = {}, obj_missing[32] = {};  // object-built record vs the commit's
-    std::uint64_t ext_equal[2] = {}, ext_differ[2] = {};                           // extended blocks read as pointer buffers, VS/PS
-    std::uint64_t cb_same_address = 0, cb_renamed = 0;  // differing constant-buffer records: flags only, or another address
-    std::map<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>> sites;  // call site -> (bindings, differing)
-    std::map<std::string, std::uint64_t> examples;                          // logged per stage/kind/type
-};
-GxBindCompare g_bind_compare;
-
-// The record a descriptor type selects for a resource slot, and how many
-// dwords of it the shader sees; null for types that are not records.
-const std::uint8_t* gx_record(const GxStageRecords& st, std::uint8_t type, std::uint32_t slot, std::uint32_t& dw) {
-    const auto pick = [&](const std::uint8_t* array, std::size_t bytes, std::uint32_t elem, std::uint32_t words) -> const std::uint8_t* {
-        if ((static_cast<std::size_t>(slot) + 1) * elem > bytes) return nullptr;
-        dw = words;
-        return array + static_cast<std::size_t>(slot) * elem;
-    };
-    switch (type) {
-        case 0x0: case 0xd: return pick(st.tex, sizeof(st.tex), 32, 4);
-        case 0x1: case 0xe: case 0x8: return pick(st.tex, sizeof(st.tex), 32, 8);
-        case 0x2: case 0xf: return pick(st.smp, sizeof(st.smp), 32, 4);
-        case 0x3: case 0x10: case 0x9: return pick(st.smp, sizeof(st.smp), 32, 8);
-        case 0x4: case 0x11: case 0xa: return pick(st.smp_cache, sizeof(st.smp_cache), 16, 4);
-        case 0x5: case 0x12: case 0xb: return pick(st.cb, sizeof(st.cb), 16, 4);
-        default: return nullptr;
-    }
-}
-
-void compare_gx_bindings(const GfxPipeline& pl, const std::uint32_t* vs_user, const std::uint32_t* ps_user, const GxDrawObjects& gx) {
-    GxBindCompare& c = g_bind_compare;
-    ++c.draws;
-    const auto stage = [&](int k, const gcn::TranslateResult& meta, const std::uint32_t* user) {
-        const GxStageRecords& st = gx.records->stage[k];
-        const auto find = [&](std::uint32_t ud) -> const std::uint32_t* {
-            for (std::uint32_t i = 0; i < st.ndesc; ++i) {
-                if (((st.desc[i] >> 8) & 0xff) == ud) return &st.desc[i];
-            }
-            return nullptr;
-        };
-        const auto one = [&](const gcn::ResourcePath& path, int ndw, const char* kind, std::uint32_t binding) {
-            ++c.bindings;
-            auto& site = c.sites[gx.caller];
-            ++site.first;
-            const std::uint32_t* d = path.user_sgpr >= 0 ? find(static_cast<std::uint32_t>(path.user_sgpr)) : nullptr;
-            if (!d) {
-                ++c.no_descriptor;
-                return;
-            }
-            std::uint8_t type = *d & 0xff;
-            std::uint32_t slot = (*d >> 16) & 0xff;
-            if (!path.immediate) {
-                const std::uint32_t off = static_cast<std::uint32_t>(path.final_offset_dw);
-                if (!path.loads.empty() || path.final_vsharp) {
-                    ++c.unsupported;
-                    return;
-                }
-                if ((type == 0x8 || type == 0x9) && off % 8 == 0) {
-                    slot = off / 8;
-                } else if ((type == 0xa || type == 0xb) && off % 4 == 0) {
-                    slot = off / 4;
-                } else if (type == 0x1a) {
-                    const std::uint32_t* e = find(16 + off);  // extended block: user-data slot 16 + dword offset
-                    if (!e) {
-                        ++c.no_descriptor;
-                        return;
-                    }
-                    type = *e & 0xff;
-                    slot = (*e >> 16) & 0xff;
-                } else {
-                    ++c.unsupported;
-                    return;
-                }
-            }
-            std::uint32_t rec_dw = 0;
-            const std::uint8_t* rec = gx_record(st, type, slot, rec_dw);
-            if (!rec) {
-                ++c.unsupported;
-                return;
-            }
-            // The record a native draw would build from the pending-state
-            // object, against the one the commit wrote.
-            {
-                const std::uint8_t* obj = nullptr;
-                std::uint32_t bytes = rec_dw * 4;
-                bool set = false;
-                switch (type) {
-                    case 0x0: case 0xd: case 0x1: case 0xe: case 0x8:
-                        set = slot < 64 && ((st.obj_tex_set >> slot) & 1);
-                        obj = st.obj_tex + slot * 32;
-                        break;
-                    case 0x2: case 0xf: case 0x3: case 0x10: case 0x9: case 0x4: case 0x11: case 0xa:
-                        // An empty slot has only the 16-byte sampler-cache default.
-                        set = slot < 16 && (((st.obj_smp_set >> slot) & 1) || (bytes <= 16 && ((st.obj_smp_default >> slot) & 1)));
-                        obj = st.obj_smp + slot * 32;
-                        break;
-                    case 0x5: case 0x12: case 0xb:
-                        set = slot < 14 && ((st.obj_cb_set >> slot) & 1);
-                        obj = st.obj_cb + slot * 16;
-                        break;
-                    default: break;
-                }
-                if (!set) {
-                    ++c.obj_missing[type & 0x1f];
-                } else if (std::memcmp(obj, rec, bytes) == 0) {
-                    ++c.obj_equal[type & 0x1f];
-                } else {
-                    ++c.obj_differ[type & 0x1f];
-                    if (type == 0x5 || type == 0xb || type == 0x12) {
-                        std::uint32_t o[2] = {}, r[2] = {};
-                        std::memcpy(o, obj, 8);
-                        std::memcpy(r, rec, 8);
-                        (o[0] == r[0] && (o[1] & 0xff) == (r[1] & 0xff) ? c.cb_same_address : c.cb_renamed)++;
-                    }
-                    char key[48];
-                    std::snprintf(key, sizeof(key), "obj %s %s 0x%x", k ? "PS" : "VS", kind, type);
-                    if (c.examples[key]++ < 3) {
-                        std::string a, b;
-                        for (std::uint32_t i = 0; i < bytes / 4; ++i) {
-                            std::uint32_t x = 0, y = 0;
-                            std::memcpy(&x, obj + i * 4u, 4);
-                            std::memcpy(&y, rec + i * 4u, 4);
-                            char buf[12];
-                            std::snprintf(buf, sizeof(buf), " %08x", x);
-                            a += buf;
-                            std::snprintf(buf, sizeof(buf), " %08x", y);
-                            b += buf;
-                        }
-                        host_log("gx-bind-compare: %s %s binding %u slot %u from site 0x%llx: object%s, commit%s", pl.name.c_str(), key,
-                                 binding, slot, static_cast<unsigned long long>(gx.caller), a.c_str(), b.c_str());
-                    }
-                }
-            }
-            std::uint32_t words[8] = {};
-            if (!resolve_resource_impl(path, user, ndw, words)) {
-                ++c.unresolved;
-                if (c.examples["unresolved"]++ < 6) {
-                    const int u = path.user_sgpr;
-                    host_log("gx-bind-compare: unresolved on the PM4 side: %s %s %s binding %u %s: descriptor %08x -> type 0x%x slot %u; "
-                             "user data %08x %08x",
-                             pl.name.c_str(), k ? "PS" : "VS", kind, binding, path.str().c_str(), *d, type, slot,
-                             u >= 0 && u < 16 ? user[u] : 0, u >= 0 && u + 1 < 16 ? user[u + 1] : 0);
-                }
-                return;
-            }
-            const std::uint32_t n = std::min<std::uint32_t>(static_cast<std::uint32_t>(ndw), rec_dw);
-            if (std::memcmp(words, rec, n * 4u) == 0) {
-                ++c.equal[type & 0x1f];
-                return;
-            }
-            ++c.differ[type & 0x1f];
-            ++site.second;
-            char key[48];
-            std::snprintf(key, sizeof(key), "%s %s 0x%x", k ? "PS" : "VS", kind, type);
-            if (c.examples[key]++ < 3) {
-                std::string a, b;
-                for (std::uint32_t i = 0; i < n; ++i) {
-                    char buf[12];
-                    std::snprintf(buf, sizeof(buf), " %08x", words[i]);
-                    a += buf;
-                    std::uint32_t r = 0;
-                    std::memcpy(&r, rec + i * 4u, 4);
-                    std::snprintf(buf, sizeof(buf), " %08x", r);
-                    b += buf;
-                }
-                host_log("gx-bind-compare: %s %s binding %u %s from site 0x%llx: descriptor %08x -> type 0x%x slot %u; user data%s, GX%s",
-                         pl.name.c_str(), key, binding, path.str().c_str(), static_cast<unsigned long long>(gx.caller), *d, type, slot,
-                         a.c_str(), b.c_str());
-            }
-        };
-        for (const gcn::ImageBinding& b : meta.images) one(b.path, b.r128 ? 4 : 8, "image", b.binding);
-        for (const gcn::SamplerBinding& b : meta.samplers) one(b.path, 4, "sampler", b.binding);
-        for (const gcn::BufferBinding& b : meta.buffers) {
-            if (!b.pointer) {
-                one(b.path, 2, "buffer", b.binding);
-                continue;
-            }
-            // A whole extended block (type 0x1a) read as a buffer: the guest
-            // block against the commit's extended array, over the ranges the
-            // shader's extended descriptors cover. Tables stay uncompared.
-            const std::uint32_t* d = b.path.immediate && b.path.user_sgpr >= 0 ? find(static_cast<std::uint32_t>(b.path.user_sgpr)) : nullptr;
-            if (!d || (*d & 0xff) != 0x1a) {
-                ++c.pointer;
-                continue;
-            }
-            std::uint32_t words[2] = {};
-            const std::uint32_t dw = std::min<std::uint32_t>(std::min<std::uint32_t>(b.max_dw, (*d >> 24) & 0xff), 64);
-            const std::uint64_t base = resolve_resource_impl(b.path, user, 2, words)
-                                           ? static_cast<std::uint64_t>(words[0]) | (static_cast<std::uint64_t>(words[1]) << 32)
-                                           : 0;
-            if (!base || !dw || !hle_kernel_va_mapped(base, static_cast<std::size_t>(dw) * 4)) {
-                ++c.unresolved;
-                continue;
-            }
-            std::uint32_t block[64] = {};
-            read_guest_locked(base, static_cast<std::size_t>(dw) * 4, block);
-            bool any = false, same = true;
-            for (std::uint32_t i = 0; i < st.ndesc; ++i) {
-                const std::uint32_t ud = (st.desc[i] >> 8) & 0xff;
-                std::uint32_t size = 0;
-                switch (st.desc[i] & 0xff) {
-                    case 0xd: case 0xf: case 0x11: case 0x12: size = 4; break;
-                    case 0xe: case 0x10: size = 8; break;
-                    default: break;
-                }
-                if (ud < 16 || !size || ud - 16 + size > dw) continue;
-                any = true;
-                if (std::memcmp(block + (ud - 16), st.ext + (ud - 16) * 4, size * 4) != 0) same = false;
-            }
-            if (!any) {
-                ++c.pointer;
-            } else if (same) {
-                ++c.ext_equal[k ? 1 : 0];
-            } else {
-                ++c.ext_differ[k ? 1 : 0];
-                if (c.examples[k ? "ext PS" : "ext VS"]++ < 3) {
-                    host_log("gx-bind-compare: %s %s extended block at 0x%llx (%u dwords) differs from the commit's copy",
-                             pl.name.c_str(), k ? "PS" : "VS", static_cast<unsigned long long>(base), dw);
-                }
-            }
-        }
-    };
-    stage(0, pl.vs.meta(), vs_user);
-    stage(1, pl.ps.meta(), ps_user);
-    if (c.draws % 5000 != 0) return;
-    std::string types;
-    for (int t = 0; t < 32; ++t) {
-        if (!c.equal[t] && !c.differ[t]) continue;
-        char buf[48];
-        std::snprintf(buf, sizeof(buf), " 0x%x %llu/%llu", t, static_cast<unsigned long long>(c.equal[t]),
-                      static_cast<unsigned long long>(c.differ[t]));
-        types += buf;
-    }
-    std::string sites;
-    int shown = 0;
-    for (const auto& [site, counts] : c.sites) {
-        if (!counts.second || shown++ >= 8) continue;
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), " 0x%llx %llu/%llu", static_cast<unsigned long long>(site),
-                      static_cast<unsigned long long>(counts.second), static_cast<unsigned long long>(counts.first));
-        sites += buf;
-    }
-    host_log("gx-bind-compare: %llu sampled draws, %llu bindings; equal/differing by type:%s; no descriptor %llu, unsupported %llu, "
-             "unresolved %llu, pointer buffers %llu; call sites with differences (differing/bindings):%s",
-             static_cast<unsigned long long>(c.draws), static_cast<unsigned long long>(c.bindings), types.c_str(),
-             static_cast<unsigned long long>(c.no_descriptor), static_cast<unsigned long long>(c.unsupported),
-             static_cast<unsigned long long>(c.unresolved), static_cast<unsigned long long>(c.pointer), sites.empty() ? " none" : sites.c_str());
-    std::string objects;
-    for (int t = 0; t < 32; ++t) {
-        if (!c.obj_equal[t] && !c.obj_differ[t] && !c.obj_missing[t]) continue;
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), " 0x%x %llu/%llu/%llu", t, static_cast<unsigned long long>(c.obj_equal[t]),
-                      static_cast<unsigned long long>(c.obj_differ[t]), static_cast<unsigned long long>(c.obj_missing[t]));
-        objects += buf;
-    }
-    host_log("gx-bind-compare: records built from the pending-state objects vs the commit's, equal/differing/no object by type:%s; "
-             "differing constant buffers: %llu same address, %llu renamed; extended blocks equal/differing VS %llu/%llu, PS %llu/%llu",
-             objects.c_str(), static_cast<unsigned long long>(c.cb_same_address), static_cast<unsigned long long>(c.cb_renamed),
-             static_cast<unsigned long long>(c.ext_equal[0]), static_cast<unsigned long long>(c.ext_differ[0]),
-             static_cast<unsigned long long>(c.ext_equal[1]), static_cast<unsigned long long>(c.ext_differ[1]));
-}
-
 }  // namespace
 
 // BBHOST_LOG_DRAW_STATE=<first flip>,<last flip>[,<file>]: one line per draw in
@@ -21915,92 +23737,13 @@ static void log_draw_state(const GpuDraw& d, const GpuDrawInputs& in) {
     if (!config.file) return;
     const std::uint64_t flip = hle_video_flip_count();
     if (flip < config.first || flip > config.last) return;
-    const char* source = d.gx_token ? "token" : d.gx && d.gx_render ? "gx" : "packets";
+    const char* source = d.gx_token ? "token" : "gx";
     std::fprintf(config.file, "%llu %s %u %u %d %s\n", static_cast<unsigned long long>(flip), source, d.index_count, d.instance_count,
                  d.index_va || d.indirect_va ? 1 : 0, json::dump(draw_inputs_json(in)).c_str());
     std::fflush(config.file);
 }
 
 namespace {
-// BBHOST_TESS_PROBE=1: for each distinct tessellated draw (VGT_SHADER_STAGES_EN
-// with LS/HS on) - which the renderer cannot draw yet - log its tessellation
-// registers once and write its LS, HS, VS (the domain shader) and PS code to
-// tmp/tess/<stage>-<address>.bin for tools/gcndis.
-void probe_tessellated_draw(const GpuDraw& d) {
-    static const bool on = [] {
-        const char* e = std::getenv("BBHOST_TESS_PROBE");
-        return e && e[0] == '1';
-    }();
-    const std::uint32_t stages = d.ctx[0x2d5];
-    if (!on || !(stages & 0x7)) return;
-    const auto pgm = [&](std::uint32_t lo) {
-        return (static_cast<std::uint64_t>(d.sh[lo + 1] & 0xff) << 40) | (static_cast<std::uint64_t>(d.sh[lo]) << 8);
-    };
-    const std::uint64_t ls = pgm(0x148), hs = pgm(0x108), vs = pgm(0x48), ps = pgm(0x08);
-    static std::mutex mu;
-    static std::set<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t>> seen;
-    {
-        std::lock_guard<std::mutex> lk(mu);
-        if (seen.size() >= 64 || !seen.insert({ls, hs, vs, ps}).second) return;
-    }
-    host_log("tess: draw with stages %08x: LS 0x%llx (rsrc %08x %08x) HS 0x%llx (rsrc %08x %08x) VS/DS 0x%llx (rsrc %08x %08x) PS 0x%llx; "
-             "VGT_LS_HS_CONFIG %08x (patches %u, in cp %u, out cp %u) VGT_TF_PARAM %08x (type %u, partition %u, topology %u) "
-             "HOS max %g min %g; prim %u, index count %u, instances %u%s; TF ring size %08x, offchip %08x, TF base %08x",
-             stages, static_cast<unsigned long long>(ls), d.sh[0x14a], d.sh[0x14b], static_cast<unsigned long long>(hs), d.sh[0x10a],
-             d.sh[0x10b], static_cast<unsigned long long>(vs), d.sh[0x4a], d.sh[0x4b], static_cast<unsigned long long>(ps), d.ctx[0x2d6],
-             d.ctx[0x2d6] & 0xff, (d.ctx[0x2d6] >> 8) & 0x3f, (d.ctx[0x2d6] >> 14) & 0x3f, d.ctx[0x2db], d.ctx[0x2db] & 3,
-             (d.ctx[0x2db] >> 2) & 7, (d.ctx[0x2db] >> 5) & 7, reinterpret_cast<const float&>(d.ctx[0x286]),
-             reinterpret_cast<const float&>(d.ctx[0x287]), d.uconfig[0x242], d.index_count, d.instance_count, d.index_va ? " indexed" : "",
-             d.uconfig[0x24e], d.uconfig[0x24f], d.uconfig[0x250]);
-    host_log("tess:   user data LS %08x %08x %08x %08x %08x %08x %08x %08x | HS %08x %08x %08x %08x %08x %08x %08x %08x | "
-             "VS %08x %08x %08x %08x %08x %08x %08x %08x",
-             d.sh[0x14c], d.sh[0x14d], d.sh[0x14e], d.sh[0x14f], d.sh[0x150], d.sh[0x151], d.sh[0x152], d.sh[0x153], d.sh[0x10c],
-             d.sh[0x10d], d.sh[0x10e], d.sh[0x10f], d.sh[0x110], d.sh[0x111], d.sh[0x112], d.sh[0x113], d.sh[0x4c], d.sh[0x4d],
-             d.sh[0x4e], d.sh[0x4f], d.sh[0x50], d.sh[0x51], d.sh[0x52], d.sh[0x53]);
-    // The constants the domain shader fades a near particle with: its V# in
-    // user SGPRs 4-7, dwords 0x50-0x5f.
-    {
-        const std::uint64_t base = static_cast<std::uint64_t>(d.sh[0x50]) | (static_cast<std::uint64_t>(d.sh[0x51] & 0xfff) << 32);
-        float cb[16] = {};
-        if (base && hle_kernel_va_mapped(base + 0x140, sizeof(cb))) {
-            std::memcpy(cb, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base + 0x140)), sizeof(cb));
-        }
-        host_log("tess:   DS constants at 0x%llx + 0x140: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g",
-                 static_cast<unsigned long long>(base), cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7], cb[8], cb[9],
-                 cb[10], cb[11], cb[12], cb[13], cb[14], cb[15]);
-    }
-    // The domain shader's tessellation constants: the V# in its user SGPRs 8-11.
-    {
-        const std::uint64_t base = static_cast<std::uint64_t>(d.sh[0x54]) | (static_cast<std::uint64_t>(d.sh[0x55] & 0xffff) << 32);
-        std::uint32_t tc[12] = {};
-        if (base && hle_kernel_va_mapped(base, sizeof(tc))) std::memcpy(tc, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), sizeof(tc));
-        host_log("tess:   DS user 8-11 %08x %08x %08x %08x -> constants at 0x%llx: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
-                 d.sh[0x54], d.sh[0x55], d.sh[0x56], d.sh[0x57], static_cast<unsigned long long>(base), tc[0], tc[1], tc[2], tc[3], tc[4],
-                 tc[5], tc[6], tc[7], tc[8], tc[9], tc[10], tc[11]);
-        const std::uint64_t hbase = static_cast<std::uint64_t>(d.sh[0x10c]) | (static_cast<std::uint64_t>(d.sh[0x10d] & 0xffff) << 32);
-        std::uint32_t hv[16] = {};
-        if (hbase && hle_kernel_va_mapped(hbase, sizeof(hv))) std::memcpy(hv, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(hbase)), sizeof(hv));
-        host_log("tess:   HS table at 0x%llx: +0x24 V# %08x %08x %08x %08x; HS user 4-7 V# %08x %08x %08x %08x", static_cast<unsigned long long>(hbase),
-                 hv[9], hv[10], hv[11], hv[12], d.sh[0x110], d.sh[0x111], d.sh[0x112], d.sh[0x113]);
-    }
-    std::error_code ec;
-    std::filesystem::create_directories("tmp/tess", ec);
-    const std::pair<const char*, std::uint64_t> progs[4] = {{"ls", ls}, {"hs", hs}, {"vs", vs}, {"ps", ps}};
-    for (const auto& [name, va] : progs) {
-        if (!va || !hle_kernel_va_mapped(va, 4)) continue;
-        char path[96];
-        std::snprintf(path, sizeof(path), "tmp/tess/%s-%llx.bin", name, static_cast<unsigned long long>(va));
-        if (std::filesystem::exists(path)) continue;
-        // Up to s_endpgm (0xbf810000), 16 KiB at most.
-        const auto* w = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(va));
-        std::size_t n = 0;
-        while (n < 4096 && hle_kernel_va_mapped(va + n * 4, 4) && w[n] != 0xbf810000u) ++n;
-        if (FILE* f = std::fopen(path, "wb")) {
-            std::fwrite(w, 4, n + 1, f);
-            std::fclose(f);
-        }
-    }
-}
 }  // namespace
 
 // Tessellated draws. The game's
@@ -22211,6 +23954,984 @@ std::uint32_t tess_constants_where(const GxStageRecords& st) {
     return 0;
 }
 
+}  // namespace (the file's own; reopened after the shadow)
+namespace gpu {
+namespace {
+// ---- The hull prebuild's recipe shadow (BBHOST_LOG_TESS_CREATIONS=1, checks) ----
+// A native hull pipeline's recipe as a prebuild would synthesize it before any
+// draw - its four programs and their registers from the bundles' containers,
+// its LS's vertex input and fetch shader from the input layout's copy, its
+// fixed state and its pixel shader's image dims from the pixel shader's plain
+// sibling (the latest pipeline of that pixel shader drawn without
+// tessellation) - laid out on a worker as far as its stages (no Vulkan
+// pipeline) and its content key compared with the one the draw's own build
+// made, part by part (shadow_recipe). Only the names come from the draw: a
+// prebuild has them from the bundles' name pairing.
+std::mutex g_sibling_mu;
+std::unordered_map<std::string, std::shared_ptr<PipelineRecipe>> g_sibling_recipes;  // by pixel shader; under g_sibling_mu
+// ... and by pass (the pixel shader's entries' last part: "GXFlver_X_FwdSdw.ppo" is the FwdSdw pass's): the
+// latest plain pipeline of any pixel shader of that pass, for a hull pipeline with no sibling of its own.
+std::unordered_map<std::string, std::shared_ptr<PipelineRecipe>> g_pass_recipes;  // under g_sibling_mu
+// ... and each pixel shader's plain pipelines of other fixed state (raster, depth/stencil and blend descriptions,
+// formats), up to 4, the latest of each: the woods' trees draw without the depth bias of the latest plain pipeline of
+// their pixel shader (the recipe shadow's key compare), so a hull set is built from each, and its draw takes the one that is its own.
+std::unordered_map<std::string, std::vector<std::shared_ptr<PipelineRecipe>>> g_sibling_variants;  // under g_sibling_mu
+std::uint64_t sibling_variant_key(const PipelineRecipe& r) {
+    std::uint64_t h = fnv1a(&r.raster, sizeof(r.raster), 0x51b1f1ull);
+    h = fnv1a(&r.depth, sizeof(r.depth), h);
+    h = fnv1a(&r.blend, sizeof(r.blend), h);
+    h = fnv1a(r.color_format, sizeof(r.color_format), h);
+    return fnv1a(&r.depth_format, sizeof(r.depth_format), h);
+}
+// A plain pipeline as its pixel shader's variant: true when it is a fixed state not kept before (under g_sibling_mu).
+bool note_sibling_variant_locked(const std::shared_ptr<PipelineRecipe>& r) {
+    std::vector<std::shared_ptr<PipelineRecipe>>& v = g_sibling_variants[r->ps_name];
+    const std::uint64_t k = sibling_variant_key(*r);
+    for (std::shared_ptr<PipelineRecipe>& o : v) {
+        if (sibling_variant_key(*o) == k) {
+            o = r;
+            return false;
+        }
+    }
+    if (v.size() >= 4) return false;
+    v.push_back(r);
+    return true;
+}
+std::vector<std::string> shader_passes(const std::string& ps) {
+    std::vector<std::string> out;
+    for (std::string e : shader_bundle_entries(ps)) {
+        if (e.size() > 4 && e.compare(e.size() - 4, 4, ".ppo") == 0) e.resize(e.size() - 4);
+        if (e.size() > 4 && e.compare(e.size() - 4, 4, "_[A]") == 0) e.resize(e.size() - 4);
+        const std::size_t us = e.rfind('_');
+        if (us == std::string::npos) continue;
+        const std::string pass = e.substr(us + 1);
+        if (std::find(out.begin(), out.end(), pass) == out.end()) out.push_back(pass);
+    }
+    return out;
+}
+struct ContentTess {
+    std::uint32_t hw, control_points, attrs, attr_vec4s, ls_rsrc1, ls_rsrc2, hull, hs_rsrc1, hs_rsrc2, window, shape, native, domain_level;
+    float outer[4], inner[2];
+    std::uint32_t constants[12], cb[2];
+    std::uint64_t ls, hs, fetch;
+};
+struct ContentParts {
+    std::uint64_t vs = 0, ps = 0, vi = 0, blends = 0, formats = 0, rest = 0, total = 0;
+    std::uint32_t head[11] = {};  // linked, gs, topology, polygon, clamp, lean, layout only, formats from params, clip discard, raster discard, GL clip
+    ContentTess tess{};
+    std::uint32_t vi_elements = 0, vi_bindings = 0, vi_attributes = 0;
+    std::uint32_t rest_fields[8] = {};  // cull, front face, depth test, depth write, bounds, stencil, compare, bias (a whole pipeline's)
+    float rest_bias[3] = {};
+    VkStencilOpState rest_front{}, rest_back{};
+};
+ContentParts content_parts(const GfxPipeline& pl, const DrawState& s, const GfxFixedState& f, const VertexInputPlan* vi, bool linked) {
+    ContentParts p;
+    p.vs = pl.vs_key;
+    p.ps = pl.ps.module ? pl.ps_key : 0;
+    p.vi = vi ? (pl.dynamic_stride ? vertex_plan_hash_strideless(*vi) : vi->hash) : 0;
+    if (vi) {
+        p.vi_elements = static_cast<std::uint32_t>(vi->elements.size());
+        p.vi_bindings = static_cast<std::uint32_t>(vi->bindings.size());
+        p.vi_attributes = static_cast<std::uint32_t>(vi->attributes.size());
+    }
+    const std::uint32_t head[11] = {linked ? 1u : 0u, pl.gs.module ? 1u : 0u, static_cast<std::uint32_t>(f.topology), static_cast<std::uint32_t>(f.polygon_mode),
+                                    f.depth_clamp && !(linked && g.dynamic_depth_clamp) ? 1u : 0u, pl.lean ? 1u : 0u, pl.layout_only ? 1u : 0u,
+                                    pl.vs_formats_from_params ? 1u : 0u, pl.clip_discard, f.rasterizer_discard ? 1u : 0u, f.gl_clip_space ? 1u : 0u};
+    std::memcpy(p.head, head, sizeof(head));
+    p.blends = fnv1a(f.blends.data(), f.blends.size() * sizeof(VkPipelineColorBlendAttachmentState));
+    p.formats = fnv1a(f.color_formats.data(), f.color_formats.size() * sizeof(VkFormat));
+    const VkFormat ds[2] = {f.depth_format, f.stencil_format};
+    p.formats = fnv1a(ds, sizeof(ds), p.formats);
+    if (!linked) {
+        const std::uint32_t r[8] = {static_cast<std::uint32_t>(f.cull_mode), static_cast<std::uint32_t>(f.front_face), f.depth_test, f.depth_write,
+                                    f.depth_bounds_test, f.stencil_test, static_cast<std::uint32_t>(f.depth_compare), f.depth_bias};
+        p.rest = fnv1a(r, sizeof(r));
+        std::memcpy(p.rest_fields, r, sizeof(r));
+        p.rest_bias[0] = f.bias_constant;
+        p.rest_bias[1] = f.bias_clamp;
+        p.rest_bias[2] = f.bias_slope;
+        p.rest_front = f.front;
+        p.rest_back = f.back;
+        const float b[3] = {f.bias_constant, f.bias_clamp, f.bias_slope};
+        p.rest = fnv1a(b, sizeof(b), p.rest);
+        p.rest = fnv1a(&f.front, sizeof(f.front), p.rest);
+        p.rest = fnv1a(&f.back, sizeof(f.back), p.rest);
+    }
+    ContentTess& t = p.tess;
+    t.hw = s.tess_hw;
+    t.control_points = s.tess_control_points;
+    t.attrs = s.tess_attrs;
+    t.attr_vec4s = s.tess_attr_vec4s;
+    t.ls_rsrc1 = s.ls_rsrc1;
+    t.ls_rsrc2 = s.ls_rsrc2;
+    t.hull = s.tess_hull;
+    t.hs_rsrc1 = s.hs_rsrc1;
+    t.hs_rsrc2 = s.hs_rsrc2;
+    t.window = s.tess_window;
+    t.shape = (s.tess_quads ? 1u : 0u) | (s.tess_cw ? 2u : 0u) | static_cast<std::uint32_t>(s.tess_spacing) << 2;
+    t.native = s.tess_native;
+    t.domain_level = s.domain_level;
+    std::memcpy(t.outer, s.tess_outer, sizeof(t.outer));
+    std::memcpy(t.inner, s.tess_inner, sizeof(t.inner));
+    std::memcpy(t.constants, s.tess_constants, sizeof(t.constants));
+    std::memcpy(t.cb, s.tess_cb, sizeof(t.cb));
+    if (const CachedProgram* ls = s.ls_va || t_tess_native_programs[0] ? tess_program(s, 0) : nullptr) t.ls = ls->hash;
+    if (const CachedProgram* hs = s.hs_va || t_tess_native_programs[1] ? tess_program(s, 1) : nullptr) t.hs = hs->hash;
+    if (const FetchProgram* fp = tess_ls_fetch_safe(s)) t.fetch = fp->hash;
+    p.total = pipeline_content_key(pl, s, f, vi, linked);
+    return p;
+}
+std::string content_parts_diff(const ContentParts& a, const ContentParts& b) {
+    std::string d;
+    const auto add = [&](bool differs, const char* what) {
+        if (differs) d += std::string(d.empty() ? "" : ", ") + what;
+    };
+    add(a.vs != b.vs, "the domain shader's stage");
+    add(a.ps != b.ps, "the pixel shader's stage");
+    if (a.vi != b.vi) {
+        char v[96];
+        std::snprintf(v, sizeof(v), "the vertex input (%u/%u/%u elements/bindings/attributes against %u/%u/%u)", a.vi_elements, a.vi_bindings,
+                      a.vi_attributes, b.vi_elements, b.vi_bindings, b.vi_attributes);
+        d += std::string(d.empty() ? "" : ", ") + v;
+    }
+    static const char* const kHead[11] = {"linked", "gs", "topology", "polygon", "depth clamp", "lean", "layout only", "formats from params",
+                                          "clip discard", "rasterizer discard", "GL clip"};
+    for (int k = 0; k < 11; ++k) add(a.head[k] != b.head[k], kHead[k]);
+    add(a.blends != b.blends, "blends");
+    add(a.formats != b.formats, "formats");
+    if (a.rest != b.rest) {
+        static const char* const kRest[8] = {"cull", "front face", "depth test", "depth write", "depth bounds", "stencil", "depth compare", "depth bias"};
+        std::string what;
+        for (int k = 0; k < 8; ++k) {
+            if (a.rest_fields[k] != b.rest_fields[k]) what += std::string(what.empty() ? "" : " ") + kRest[k] + " " + std::to_string(a.rest_fields[k]) + "/" + std::to_string(b.rest_fields[k]);
+        }
+        if (std::memcmp(a.rest_bias, b.rest_bias, sizeof(a.rest_bias))) what += " bias values";
+        if (std::memcmp(&a.rest_front, &b.rest_front, sizeof(a.rest_front)) || std::memcmp(&a.rest_back, &b.rest_back, sizeof(a.rest_back))) what += " stencil ops";
+        d += std::string(d.empty() ? "" : ", ") + "depth/stencil/cull (" + what + ")";
+    }
+    const ContentTess &x = a.tess, &y = b.tess;
+    add(x.hw != y.hw || x.native != y.native || x.hull != y.hull || x.domain_level != y.domain_level || x.attrs != y.attrs, "tess flags");
+    add(x.control_points != y.control_points, "control points");
+    add(x.attr_vec4s != y.attr_vec4s, "attr vec4s");
+    add(x.ls_rsrc1 != y.ls_rsrc1 || x.ls_rsrc2 != y.ls_rsrc2, "LS rsrc");
+    add(x.hs_rsrc1 != y.hs_rsrc1 || x.hs_rsrc2 != y.hs_rsrc2, "hull rsrc");
+    add(x.window != y.window, "window");
+    add(x.shape != y.shape, "shape");
+    add(std::memcmp(x.outer, y.outer, sizeof(x.outer)) || std::memcmp(x.inner, y.inner, sizeof(x.inner)), "factors");
+    add(std::memcmp(x.constants, y.constants, sizeof(x.constants)) != 0, "tess constants");
+    if (x.cb[0] != y.cb[0] || x.cb[1] != y.cb[1]) {
+        char v[80];
+        std::snprintf(v, sizeof(v), "tess cb (%08x %08x against %08x %08x)", x.cb[0], x.cb[1], y.cb[0], y.cb[1]);
+        d += std::string(d.empty() ? "" : ", ") + v;
+    }
+    add(x.ls != y.ls, "LS program");
+    add(x.hs != y.hs, "hull program");
+    add(x.fetch != y.fetch, "LS fetch shader");
+    return d;
+}
+// A stage's Gnm structure in a bundle container (the dwords after its Shdr
+// header) and its code as a program read from memory has it; false when the
+// bundles do not hold it.
+bool recipe_container(const std::string& name, std::vector<std::uint8_t>& gnm, std::vector<std::uint32_t>& code, std::string* why = nullptr) {
+    const auto no = [&](const char* w) {
+        if (why) *why = name + ": " + w;
+        return false;
+    };
+    const std::shared_ptr<const std::vector<std::uint8_t>> c = shader_bundle_container(name);
+    if (!c) return no("not in the bundles");
+    std::size_t shdr = 0;
+    while (shdr + 0x60 <= c->size() && shdr < 0x100 && std::memcmp(c->data() + shdr, "Shdr", 4) != 0) ++shdr;
+    if (shdr + 0x60 > c->size() || shdr >= 0x100) return no("no Shdr header in its container");
+    gcn::ShaderCode sc;
+    if (!gcn::shader_code(*c, sc)) return no("its container's code not found");
+    gnm.assign(c->begin() + static_cast<std::ptrdiff_t>(shdr + 16), c->begin() + static_cast<std::ptrdiff_t>(std::min(c->size(), sc.offset)));
+    code = std::move(sc.words);
+    // The register block's fixed part (every read past it is bounded: gnm32, gnm8): the depth passes' domain shaders
+    // have 14 or 15 dwords (87 of the flver bundle's), which an earlier 16-dword floor turned away - every tessellated
+    // material's depth pass.
+    if (gnm.size() < 0x28) {
+        char w[96];
+        std::snprintf(w, sizeof(w), "its register block %zu bytes (container %zu, code at %zu)", gnm.size(), c->size(), sc.offset);
+        if (why) *why = name + ": " + w;
+        return false;
+    }
+    return true;
+}
+std::uint32_t gnm32(const std::vector<std::uint8_t>& g, std::size_t at) {
+    std::uint32_t v = 0;
+    if (at + 4 <= g.size()) std::memcpy(&v, g.data() + at, 4);
+    return v;
+}
+std::uint32_t gnm8(const std::vector<std::uint8_t>& g, std::size_t at) { return at < g.size() ? g[at] : 0u; }
+// Where a stage's usage table reads the tessellation constants (constant
+// buffer 0x13), as tess_constants_where reads a GX object's descriptors: the
+// Gnm usage entries at `table` ({usage type, API slot, start register,
+// flags}) turned into GX's own, as its shader creators do (sub_25754e0): a
+// constant buffer (Gnm 2) is GX 0x5 in the user SGPRs, 0x12 past them (the
+// extended block); the extended block's pointer (Gnm 0x1b) is GX 0x1a, its
+// first register the lowest of every entry past 16, less 16.
+std::uint32_t container_tess_cb(const std::vector<std::uint8_t>& g, std::size_t table, std::uint32_t n) {
+    GxStageRecords st{};
+    st.ndesc = 0;
+    int min_ext = 0x100, ptr = -1;
+    for (std::uint32_t i = 0; i < n && i < 64 && table + 4 * i + 4 <= g.size(); ++i) {
+        const std::uint32_t reg = g[table + 4 * i + 2];
+        if (reg >= 0x10) min_ext = std::min(min_ext, static_cast<int>(reg));
+    }
+    for (std::uint32_t i = 0; i < n && i < 64 && table + 4 * i + 4 <= g.size(); ++i) {
+        const std::uint32_t type = g[table + 4 * i], slot = g[table + 4 * i + 1], reg = g[table + 4 * i + 2];
+        std::uint32_t d = 0xff;
+        if (type == 2) {
+            d = (reg < 0x10 ? 0x5u : 0x12u) | reg << 8 | slot << 16;
+        } else if (type == 0x1b) {
+            d = 0x1a | reg << 8;
+            ptr = static_cast<int>(st.ndesc);
+        }
+        st.desc[st.ndesc++] = d;
+    }
+    if (ptr >= 0 && min_ext < 0x100) st.desc[ptr] |= static_cast<std::uint32_t>(min_ext - 0x10) << 16 | 0xffu << 24;  // the block as far as it goes
+    return tess_constants_where(st);
+}
+// A hull set by its programs' names: the LS, hull, domain and pixel shaders
+// (the bundles' name pairing gives them; the shadow takes the draw's).
+struct HullNames {
+    std::string ls, hs, ds, ps;
+};
+std::shared_ptr<PipelineRecipe> synth_hull_recipe(const HullNames& n, const LayoutCopy& lay, const PipelineRecipe& sib, std::string& why) {
+    std::vector<std::uint8_t> lg, hg, dg, pg;
+    std::vector<std::uint32_t> lc, hc, dc, pc;
+    std::string no;
+    if (!recipe_container(n.ls, lg, lc, &no) || !recipe_container(n.hs, hg, hc, &no) || !recipe_container(n.ds, dg, dc, &no) ||
+        !recipe_container(n.ps, pg, pc, &no)) {
+        why = "a program's container not read (" + no + ")";
+        return nullptr;
+    }
+    auto r = std::make_shared<PipelineRecipe>();
+    // The fixed state and the pixel shader's side from its sibling ...
+    r->s = sib.s;
+    std::memcpy(r->color_format, sib.color_format, sizeof(r->color_format));
+    r->depth_format = sib.depth_format;
+    r->blend = sib.blend;
+    r->depth = sib.depth;
+    r->raster = sib.raster;
+    r->ps_dims = sib.ps_dims;
+    r->ps_modes = sib.ps_modes;
+    DrawState& s = r->s;
+    // ... the vertex slot's: the domain shader's registers (the Gnm structure's
+    // dwords as the trace's build_inputs reads them: program at +8, rsrc at
+    // +0x10, PA_CL_VS_OUT_CNTL at +0x20) ...
+    s.vs_va = 1;  // the programs come from the recipe (t_tess_native_programs), never from memory
+    s.vs_rsrc1 = gnm32(dg, 0x10);
+    s.vs_rsrc2 = gnm32(dg, 0x14);
+    s.vs_out_cntl = gnm32(dg, 0x20);
+    std::memset(s.vs_user, 0, sizeof(s.vs_user));
+    // ... the pixel shader's registers and its inputs' linkage to the domain
+    // shader's outputs, as the trace's build_inputs works them out ...
+    s.ps_rsrc1 = gnm32(pg, 0x10);
+    s.ps_rsrc2 = gnm32(pg, 0x14);
+    s.ps_input_ena = gnm32(pg, 0x20);
+    s.ps_in_control = gnm32(pg, 0x28);
+    s.cb_shader_mask = gnm32(pg, 0x34);
+    s.ps_col_format = gnm32(pg, 0x1c);
+    s.vte_cntl = 0x43f;
+    std::memset(s.ps_input_cntl, 0, sizeof(s.ps_input_cntl));
+    {
+        const std::size_t vs_out = ((static_cast<std::size_t>(gnm8(dg, 0x24)) + gnm8(dg, 3)) << 2) + 0x28;
+        const std::uint32_t vs_outs = gnm8(dg, 0x25);
+        const std::size_t ps_in = (static_cast<std::size_t>(gnm8(pg, 3)) << 2) + 0x3c;
+        const std::uint32_t inputs = std::min<std::uint32_t>(gnm8(pg, 0x38), 32);
+        for (std::uint32_t i = 0; i < inputs; ++i) {
+            const std::uint32_t word = gnm8(pg, ps_in + 2 * i) | gnm8(pg, ps_in + 2 * i + 1) << 8;
+            std::uint32_t reg = 0x20;
+            for (std::uint32_t j = 0; j < vs_outs; ++j) {
+                if (gnm8(dg, vs_out + 2 * j) == (word & 0xff)) {
+                    reg = gnm8(dg, vs_out + 2 * j + 1);
+                    break;
+                }
+            }
+            s.ps_input_cntl[i] = (((word >> 7) & 0x1e0) | reg) & 0x3f;
+            s.ps_input_cntl[i] |= ((word >> 8) & 3) << 8;
+            s.ps_input_cntl[i] |= (((word >> 12) | (word >> 10)) & 1) << 10;
+        }
+        if (s.program_fp) {  // the trace's program_fingerprint of the same inputs
+            std::uint32_t k[36];
+            k[0] = s.vte_cntl;
+            k[1] = s.ps_input_ena;
+            k[2] = s.vs_out_cntl;
+            k[3] = s.cb_shader_mask;
+            std::memcpy(k + 4, s.ps_input_cntl, sizeof(s.ps_input_cntl));
+            std::uint64_t h = 1469598103934665603ull;
+            for (const std::uint32_t w : k) h = (h ^ w) * 1099511628211ull;
+            s.program_fp = h | 1;
+        }
+    }
+    // ... and the tessellation's, from the LS's and the hull's structures as
+    // gx_hull_layout and build_inputs read the objects' (LS: rsrc at +0x10,
+    // its stride dword 7; hull: VGT_TF_PARAM at +0x18, the clamps after it,
+    // then the control points, patch constants, stride and first edge factor).
+    s.prim = 9;
+    primitive_topology(s.prim, s.topo, s.rect);
+    s.domain_level = 0;
+    s.tess_hw = true;
+    s.tess_hull = true;
+    s.tess_native = true;
+    s.tess_attrs = false;
+    s.tess_attr_vec4s = 8;  // the draw's TessDraw defaults, which a hull draw keeps
+    for (float& v : s.tess_outer) v = 1.0f;
+    for (float& v : s.tess_inner) v = 1.0f;
+    s.ls_va = 1;
+    s.ls_fetch_va = 1;
+    s.hs_va = 1;
+    s.ls_rsrc1 = gnm32(lg, 0x10) | lay.modifier;
+    s.ls_rsrc2 = gnm32(lg, 0x14);
+    std::memset(s.ls_user, 0, sizeof(s.ls_user));
+    s.hs_rsrc1 = gnm32(hg, 0x10);
+    s.hs_rsrc2 = gnm32(hg, 0x14);
+    const std::uint32_t tf = gnm32(hg, 0x18), in_cp = gnm32(hg, 0x24), out_cp = gnm32(hg, 0x28), npc = gnm32(hg, 0x2c), cp_stride = gnm32(hg, 0x30);
+    const std::uint32_t ls_stride = gnm32(lg, 0x1c);
+    const std::uint32_t ins = in_cp * ls_stride, outs = out_cp * cp_stride, consts = npc * 16;
+    const std::uint32_t tc[9] = {ls_stride, cp_stride, 1, ins, consts, ins + outs, outs, 0, gnm32(hg, 0x3c)};
+    std::memset(s.tess_constants, 0, sizeof(s.tess_constants));
+    std::memcpy(s.tess_constants, tc, sizeof(tc));
+    s.tess_window = (ins + outs + consts + 15) & ~15u;
+    s.tess_control_points = std::max<std::uint32_t>(1, in_cp);
+    const std::uint32_t part = (tf >> 2) & 7, topo = (tf >> 5) & 7;
+    s.tess_quads = (tf & 3) == 2;
+    s.tess_spacing = part == 2 ? 1 : part == 3 ? 2 : 0;
+    s.tess_cw = topo != 3;
+    // The tessellation constants' path in the domain shader's and the hull's
+    // usage tables (the VS structure's at +0x28, the hull's after its 16
+    // dwords of registers and counts).
+    s.tess_cb[0] = container_tess_cb(dg, 0x28, gnm8(dg, 3));
+    // The hull's usage table after its registers and its counts (dwords 2-8, then 9-15 or 9-16: whichever reads a path).
+    s.tess_cb[1] = container_tess_cb(hg, 0x40, gnm8(hg, 3));
+    if (!s.tess_cb[1]) s.tess_cb[1] = container_tess_cb(hg, 0x44, gnm8(hg, 3));
+    std::memset(s.hlsl_salt, 0, sizeof(s.hlsl_salt));
+    // The programs and the LS's fetch shader.
+    r->vs_words = std::move(dc);
+    r->ps_words = std::move(pc);
+    r->fetch_words.clear();
+    r->vs_name = n.ds;
+    r->ps_name = n.ps;
+    {  // the domain shader's image dims, predicted from its program (its draw would resolve its T#s)
+        const gcn::Program prog = gcn::decode(r->vs_words.data(), r->vs_words.size());
+        gcn::TranslateOptions o;
+        o.stage = gcn::Stage::Vertex;
+        o.rsrc1 = s.vs_rsrc1;
+        o.rsrc2 = s.vs_rsrc2;
+        const gcn::TranslateResult paths = translate_cached(prog, o, TranslationUse::kPaths);
+        for (const gcn::PredictedImage& p : gcn::predict_image_dims(prog, paths)) r->vs_dims.emplace_back(p.dim, p.arrayed);
+        r->vs_modes.assign(paths.samplers.size(), false);
+    }
+    r->cb_no_fallback = true;
+    r->layout_only = false;
+    r->has_ls = true;
+    r->ls.words = std::move(lc);
+    r->ls.name = n.ls;
+    r->ls.hash = fnv1a(r->ls.words.data(), r->ls.words.size() * 4);
+    std::memcpy(r->ls.head, r->ls.words.data(), std::min<std::size_t>(64, r->ls.words.size() * 4));
+    r->has_hs = true;
+    r->hs.words = std::move(hc);
+    r->hs.name = n.hs;
+    r->hs.hash = fnv1a(r->hs.words.data(), r->hs.words.size() * 4);
+    std::memcpy(r->hs.head, r->hs.words.data(), std::min<std::size_t>(64, r->hs.words.size() * 4));
+    // (No fetch shader: a native hull pipeline's LS lift takes the elements, and its recipe keeps none - tess_ls_fetch_safe.)
+    r->has_ls_fetch = false;
+    // The LS's vertex input: the copy's fetch shader's elements with the
+    // templates' formats and strides, elements of one record in one binding.
+    std::vector<FetchElement> fe;
+    std::uint32_t table_ud = ~0u;
+    {
+        const gcn::Program fp = gcn::decode(lay.fetch.data(), lay.fetch.size());
+        for (const gcn::Inst& in : fp.insts) {
+            if (in.enc == gcn::Enc::SMRD) {
+                table_ud = in.src0;
+                break;
+            }
+        }
+    }
+    if (table_ud == ~0u || !parse_fetch_elements(lay.fetch, table_ud, fe)) {
+        why = "the layout copy's fetch shader does not parse";
+        return nullptr;
+    }
+    VertexInputPlan& vi = r->vertex_input;
+    r->has_vertex_input = true;
+    // Each record's stream, in the order Gnmx's generator made the records
+    // (sub_256c5d0: the streams in turn, each one's elements in theirs): the
+    // records of one stream are one vertex buffer, so one binding, as the
+    // draw's plan finds them (one buffer, one stride); an element's place in
+    // it is its record's offset (word 0). The stride is the draw's (dynamic).
+    std::int32_t stream_of_slot[16];
+    std::fill(std::begin(stream_of_slot), std::end(stream_of_slot), -1);
+    std::uint32_t slots_used = 0;
+    for (const FetchElement& f : fe) slots_used |= 1u << f.slot;
+    // (Only an element the vertex shader reads has a record; where every one does, the descriptions name the records.)
+    if (static_cast<std::size_t>(__builtin_popcount(slots_used)) == lay.elements.size()) {
+        std::uint32_t streams = 0;
+        for (const auto& el : lay.elements) streams |= el[3] < 16 ? 1u << el[3] : 0u;
+        std::uint32_t slot = 0;
+        for (std::uint32_t st = 0; st < 16; ++st) {
+            if (!((streams >> st) & 1)) continue;
+            for (const auto& el : lay.elements) {
+                if (el[3] == st && slot < 16) stream_of_slot[slot++] = static_cast<std::int32_t>(st);
+            }
+        }
+    }
+    std::int32_t binding_of_stream[16];
+    std::fill(std::begin(binding_of_stream), std::end(binding_of_stream), -1);
+    std::uint32_t lowest[16] = {};
+    std::uint32_t binding_of_element[16] = {};
+    for (std::size_t e = 0; e < fe.size(); ++e) {
+        gcn::VertexElement ve;
+        ve.location = static_cast<std::uint32_t>(e);
+        ve.vdata = fe[e].vdata;
+        ve.count = fe[e].count;
+        ve.w3 = lay.w3[fe[e].slot];
+        vi.elements.push_back(ve);
+        const std::uint32_t slot = fe[e].slot;
+        const std::int32_t st = stream_of_slot[slot] >= 0 ? stream_of_slot[slot] : static_cast<std::int32_t>(16 + slot);  // no description: its own
+        const std::uint32_t key = static_cast<std::uint32_t>(st) & 15;
+        const std::uint32_t at = lay.w0[slot] + fe[e].offset;
+        if (st >= 16 || binding_of_stream[key] < 0) {
+            const std::uint32_t b = static_cast<std::uint32_t>(vi.bindings.size());
+            if (st < 16) binding_of_stream[key] = static_cast<std::int32_t>(b);
+            vi.bindings.push_back({b, (lay.w1[slot] >> 16) & 0x3fff, VK_VERTEX_INPUT_RATE_VERTEX});
+            lowest[b] = at;
+            binding_of_element[e] = b;
+        } else {
+            const std::uint32_t b = static_cast<std::uint32_t>(binding_of_stream[key]);
+            lowest[b] = std::min(lowest[b], at);
+            binding_of_element[e] = b;
+        }
+    }
+    for (std::size_t e = 0; e < fe.size(); ++e) {
+        const std::uint32_t b = binding_of_element[e];
+        vi.attributes.push_back({static_cast<std::uint32_t>(e), b, vertex_format((lay.w3[fe[e].slot] >> 15) & 0xf),
+                                 lay.w0[fe[e].slot] + fe[e].offset - lowest[b]});
+    }
+    vi.hash = vertex_plan_hash(vi);
+    return r;
+}
+// ---- The hull prebuild (BBHOST_HULL_PREBUILD, on unless 0) ----
+// When the last of a hull set's parts is here - GX creates the programs at the
+// start, the LS's input layout comes in a loading screen - each set the
+// bundles' names give the LS is synthesized as the shadow does it and built
+// whole on a worker as a derived recipe (replay_recipe), so its first draw
+// takes the pipeline by its content key (take_prebuilt), or waits for it if a
+// worker is compiling it then. Queued while a loading screen is up, it is
+// that load's own work, which the loading screen's wait waits for. A set
+// whose pixel shader has no sibling yet waits for one
+// (hull_prebuild_sibling_arrived). Only with dynamic vertex strides
+// (BBHOST_TESS_DYNAMIC_STRIDE, on unless 0: no GX object holds the mesh's
+// stride before the draw) and only from a plain sibling of the set's own pixel
+// shader (a pass-level one is not the draw's: the shadow's key compare);
+// BBHOST_HULL_PREBUILD_ONLY=<names> keeps it to the sets one of whose LS,
+// hull, domain or pixel shader names is listed.
+// On by default on every device since its record: the create infos the same in every part as the in-order builds' on
+// an RTX 4070, an RTX 3070 Ti Laptop (Windows) and a Steam Deck, lavapipe builds them, and Moonside Lake's first visit
+// lost 241 ms less to hitches on the RTX (cold, three rounds).
+const bool g_hull_prebuild = [] {
+    const char* e = std::getenv("BBHOST_HULL_PREBUILD");
+    if (e && e[0] == '0') return false;
+    if (!g_tess_dynamic_stride) {
+        host_log("render: hull prebuild: off (it needs the dynamic vertex strides BBHOST_TESS_DYNAMIC_STRIDE=0 turned off: the draws' strides are not known before them)");
+        return false;
+    }
+    return true;
+}();
+const std::vector<std::string> g_hull_prebuild_only = [] {
+    std::vector<std::string> v;
+    const char* e = std::getenv("BBHOST_HULL_PREBUILD_ONLY");
+    if (!e) return v;
+    std::string cur;
+    for (const char* c = e;; ++c) {
+        if (*c == ',' || *c == 0) {
+            if (!cur.empty()) v.push_back(cur);
+            cur.clear();
+            if (!*c) break;
+        } else {
+            cur += *c;
+        }
+    }
+    return v;
+}();
+bool hull_prebuild_listed(const std::string& ls, const std::string& hs, const std::string& ds, const std::string& ps) {
+    if (g_hull_prebuild_only.empty()) return true;
+    for (const std::string& n : g_hull_prebuild_only) {
+        if (n == ls || n == hs || n == ds || n == ps) return true;
+    }
+    return false;
+}
+std::mutex g_prebuild_mu;
+std::unordered_set<std::string> g_prebuild_done;                              // under g_prebuild_mu: the sets built or queued
+std::unordered_map<std::string, std::vector<std::string>> g_prebuild_waiting;  // under g_prebuild_mu: by pixel shader, LS names
+// queued, built, waiting for a sibling, not synthesized, not laid out, there already, not listed, failed to build,
+// passed over for a draw that came first (hull_drawn)
+std::atomic<std::uint64_t> g_prebuild_n[9] = {};
+std::atomic<std::uint64_t> g_prebuild_us{0};
+// First draws of native hull pipelines: took the prebuild's, took the start's (the manifest), built in order.
+std::atomic<std::uint64_t> g_prebuild_draws[3] = {};
+std::atomic<std::uint64_t> g_prebuild_checks[2] = {};  // BBHOST_HULL_PREBUILD_CHECK=1: create infos the same, different
+void queue_hull_prebuild(const std::string& ls) {
+    if (!g_hull_prebuild || !g.device || shader_bundle_hull_sets_none(ls)) return;  // most LS layouts have no hull set
+    PrecompileJob job;
+    job.name = ls;
+    job.type = 11;
+    Precompiler& w = precompiler();
+    {
+        std::lock_guard<std::mutex> lk(w.mu);
+        if (precompile_loading_now()) {  // the load's own work while its loading screen is up
+            job.load = precompile_load_seq();
+            job.front = true;
+            ++w.own_pending[job.load];
+            ++w.own_queued[job.load];
+            w.jobs.push_front(std::move(job));
+        } else {
+            w.jobs.push_back(std::move(job));
+        }
+    }
+    g_prebuild_n[0].fetch_add(1, std::memory_order_relaxed);
+    w.cv.notify_one();
+}
+const bool g_prebuild_report_set = [] {
+    g_prebuild_report = [] {
+        if (!g_hull_prebuild) return;
+        auto n = [](const std::atomic<std::uint64_t>& a) { return static_cast<unsigned long long>(a.load()); };
+        host_log("render: hull prebuild: %llu LS layouts queued; sets %llu built (%.1f s of worker time), %llu waiting for a sibling, %llu not "
+                 "synthesized, %llu not laid out, %llu there already, %llu not listed, %llu failed, %llu passed over for a draw that came first; "
+                 "first draws of native hull pipelines: %llu "
+                 "took the prebuild's, %llu the start's, %llu built in order; %llu waited for one in flight (%.1f ms, %llu gave up after 3 s)%s",
+                 n(g_prebuild_n[0]), n(g_prebuild_n[1]), g_prebuild_us.load() / 1e6, n(g_prebuild_n[2]), n(g_prebuild_n[3]), n(g_prebuild_n[4]),
+                 n(g_prebuild_n[5]), n(g_prebuild_n[6]), n(g_prebuild_n[7]), n(g_prebuild_n[8]), n(g_prebuild_draws[0]), n(g_prebuild_draws[1]),
+                 n(g_prebuild_draws[2]),
+                 n(g_pmanifest.hull_waits), g_pmanifest.hull_wait_us.load() / 1e3, n(g_pmanifest.hull_wait_timeouts),
+                 g_hull_prebuild_check ? ("; the check: " + std::to_string(g_prebuild_checks[0].load()) + " create infos the same as the in-order build's, " +
+                                          std::to_string(g_prebuild_checks[1].load()) + " different")
+                                             .c_str()
+                                       : "");
+    };
+    return true;
+}();
+std::unordered_map<std::string, std::vector<std::string>> g_prebuild_ls_of_ps;  // under g_prebuild_mu: the LS names whose sets have it
+void hull_prebuild_sibling_arrived(const std::string& ps, bool new_variant) {
+    if (!g_hull_prebuild) return;
+    std::vector<std::string> waiting;
+    {
+        std::lock_guard<std::mutex> lk(g_prebuild_mu);
+        if (const auto it = g_prebuild_waiting.find(ps); it != g_prebuild_waiting.end()) {
+            waiting = std::move(it->second);
+            g_prebuild_waiting.erase(it);
+        }
+        // Another fixed state of a pixel shader whose sets were built: those sets again, from it.
+        if (new_variant) {
+            if (const auto it = g_prebuild_ls_of_ps.find(ps); it != g_prebuild_ls_of_ps.end()) waiting.insert(waiting.end(), it->second.begin(), it->second.end());
+        }
+        if (waiting.empty()) return;
+    }
+    std::sort(waiting.begin(), waiting.end());
+    waiting.erase(std::unique(waiting.begin(), waiting.end()), waiting.end());
+    for (const std::string& ls : waiting) queue_hull_prebuild(ls);
+}
+// A synthesized recipe laid out as replay_recipe builds one, without its
+// Vulkan pipeline: its content key's parts (`failed` when it does not lay out).
+ContentParts synth_layout_parts(const PipelineRecipe& r, bool& failed) {
+    GfxPipeline pl;
+    RtImage formats[9];
+    const DrawState s = recipe_draw_state(r, formats);
+    VertexInputPlan planned = r.vertex_input;
+    replan_recorded_vertex_input(planned, true);
+    reflection_from_bundle(r.vs_name);
+    reflection_from_bundle(r.ps_name);
+    reflection_from_bundle(r.ls.name);
+    reflection_from_bundle(r.hs.name);
+    t_replaying = true;
+    t_tess_native_programs[0] = &r.ls;
+    t_tess_native_programs[1] = &r.hs;
+    t_tess_ls_fetch = r.has_ls_fetch ? &r.ls_fetch : nullptr;  // as replay_recipe
+    build_gfx_pipeline(pl, s, r.vs_words, r.fetch_words, r.ps_words, r.vs_name, r.ps_name, r.vs_dims, r.ps_dims, r.vs_modes, r.ps_modes,
+                       r.cb_no_fallback, &planned, false, r.layout_only);
+    const GfxFixedState f = fixed_state(s);
+    const bool linked = use_pipeline_library() && pl.layout && (!pl.tess_set_layout || (pl.tess_native && tess_native_linked())) && !pl.gs_native;
+    pl.dynamic_stride = g_tess_dynamic_stride && pl.tess_native && !linked && !planned.bindings.empty();  // as create_gfx_pipeline decides it
+    const ContentParts got = pl.failed ? ContentParts{} : content_parts(pl, s, f, &planned, linked);
+    t_tess_native_programs[0] = t_tess_native_programs[1] = nullptr;
+    t_tess_ls_fetch = nullptr;
+    t_replaying = false;
+    failed = pl.failed;
+    return got;
+}
+// The worker's half (job type 11): each of the LS's copies and hull sets.
+void hull_prebuild_job(Precompiler& w, const PrecompileJob& job) {
+    const std::string& ls = job.name;
+    if (override_gen()) return;  // edited shaders: their stages are other programs than the draws' would be
+    std::vector<LayoutCopy> copies;
+    {
+        std::lock_guard<std::mutex> lk(g_layout_copies_mu);
+        if (const auto it = g_layout_copies.find(ls); it != g_layout_copies.end()) copies = it->second;
+    }
+    for (const BundleHullSet& set : shader_bundle_hull_sets(ls)) {
+        for (const std::string& ps : set.ps) {
+            if (!hull_prebuild_listed(ls, set.hs, set.ds, ps)) {
+                g_prebuild_n[6].fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            std::vector<std::shared_ptr<PipelineRecipe>> sibs;
+            {
+                std::lock_guard<std::mutex> lk(g_sibling_mu);
+                if (const auto it = g_sibling_variants.find(ps); it != g_sibling_variants.end()) sibs = it->second;
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_prebuild_mu);
+                if (sibs.empty()) {
+                    g_prebuild_waiting[ps].push_back(ls);
+                    g_prebuild_n[2].fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                std::vector<std::string>& of = g_prebuild_ls_of_ps[ps];
+                if (std::find(of.begin(), of.end(), ls) == of.end()) of.push_back(ls);
+            }
+            for (std::size_t vi = 0; vi < sibs.size(); ++vi)
+            for (const LayoutCopy& lay : copies) {
+                const std::shared_ptr<PipelineRecipe> sib = sibs[vi];
+                const std::string say = "its pixel shader's plain sibling " + std::to_string(vi + 1) + " of " + std::to_string(sibs.size()) + " (VS " +
+                                        sib->vs_name + ")";
+                char key[192];
+                std::snprintf(key, sizeof(key), "%s:%016llx:%s:%s:%s:%016llx", ls.c_str(), static_cast<unsigned long long>(lay.fetch_hash),
+                              set.hs.c_str(), set.ds.c_str(), ps.c_str(), static_cast<unsigned long long>(sibling_variant_key(*sib)));
+                {
+                    std::lock_guard<std::mutex> lk(g_prebuild_mu);
+                    if (!g_prebuild_done.insert(key).second) continue;
+                }
+                std::string why;
+                std::shared_ptr<PipelineRecipe> r = synth_hull_recipe({ls, set.hs, set.ds, ps}, lay, *sib, why);
+                if (!r) {
+                    g_prebuild_n[3].fetch_add(1, std::memory_order_relaxed);
+                    host_log("render: hull prebuild: %s+%s (LS %s, hull %s) not synthesized: %s", set.ds.c_str(), ps.c_str(), ls.c_str(), set.hs.c_str(),
+                             why.c_str());
+                    continue;
+                }
+                // Its content key first: none twice, none the start or a draw has, and the draw that comes while it compiles waits.
+                bool failed = false;
+                const std::uint64_t ck = synth_layout_parts(*r, failed).total;
+                if (failed || !ck) {
+                    g_prebuild_n[4].fetch_add(1, std::memory_order_relaxed);
+                    host_log("render: hull prebuild: %s+%s (LS %s, hull %s) did not lay out", set.ds.c_str(), ps.c_str(), ls.c_str(), set.hs.c_str());
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(g_pmanifest.mu);
+                    if (g_pmanifest.built.count(ck) || g_pmanifest.by_key.count(ck) || g_pmanifest.hull_inflight.count(ck) ||
+                        g_pmanifest.hull_drawn.count(ck)) {
+                        g_prebuild_n[g_pmanifest.hull_drawn.count(ck) ? 8 : 5].fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    g_pmanifest.hull_inflight.insert(ck);
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                r->derived = true;
+                r->hull_prebuild = true;
+                replay_recipe(w, r);
+                bool built = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_pmanifest.mu);
+                    g_pmanifest.hull_inflight.erase(ck);
+                    built = g_pmanifest.built.count(ck) != 0;
+                    if (built) g_pmanifest.hull_built.insert(ck);
+                }
+                g_pmanifest.hull_cv.notify_all();
+                g_prebuild_us.fetch_add(pl_us_since(t0), std::memory_order_relaxed);
+                g_prebuild_n[built ? 1 : 7].fetch_add(1, std::memory_order_relaxed);
+                host_log("render: hull prebuild: %s+%s (LS %s, hull %s, key %016llx) %s from %s at flip %llu (%.0f ms)", set.ds.c_str(), ps.c_str(),
+                         ls.c_str(), set.hs.c_str(), static_cast<unsigned long long>(ck), built ? "built" : "not built (its key or build differed)",
+                         say.c_str(), static_cast<unsigned long long>(hle_video_flip_count()), pl_us_since(t0) / 1e3);
+            }
+        }
+    }
+}
+const GfxPipeline* hull_prebuilt_for_check(std::uint64_t key) {
+    std::unique_lock<std::mutex> lk(g_pmanifest.mu);
+    if (g_pmanifest.hull_inflight.count(key)) {  // as a draw would wait for it
+        g_pmanifest.hull_cv.wait_for(lk, std::chrono::seconds(3), [&] { return !g_pmanifest.hull_inflight.count(key); });
+    }
+    if (!g_pmanifest.hull_built.count(key)) return nullptr;
+    const auto it = g_pmanifest.built.find(key);
+    return it == g_pmanifest.built.end() || !it->second->pipeline ? nullptr : it->second;
+}
+void hull_prebuild_check_result(bool same) { g_prebuild_checks[same ? 0 : 1].fetch_add(1, std::memory_order_relaxed); }
+void hull_prebuild_note_draw(const GfxPipeline& pl, std::uint64_t key, bool taken) {
+    if (!g_hull_prebuild) return;
+    bool ours = false;
+    if (taken) {
+        std::lock_guard<std::mutex> lk(g_pmanifest.mu);
+        ours = g_pmanifest.hull_built.count(key) != 0;
+    }
+    const int k = taken ? (ours ? 0 : 1) : 2;
+    g_prebuild_draws[k].fetch_add(1, std::memory_order_relaxed);
+    // Built in order: what the bundles give its LS, once an LS (why no prebuild had it).
+    if (!taken && pl.recipe && pl.recipe->has_ls) {
+        static std::mutex mu;
+        static std::unordered_set<std::string> told;
+        const std::string& ls = pl.recipe->ls.name;
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            first = told.insert(ls).second;
+        }
+        if (first) {
+            std::string ents, sets;
+            for (const std::string& e : shader_bundle_entries(ls)) ents += (ents.empty() ? "" : ", ") + e;
+            for (const BundleHullSet& st : shader_bundle_hull_sets(ls)) {
+                sets += (sets.empty() ? "" : "; ") + std::string("hull ") + st.hs + " domain " + st.ds + " pixel";
+                for (const std::string& ps : st.ps) sets += " " + ps;
+            }
+            host_log("render: hull prebuild: the draw's LS %s (hull %s, pixel %s): bundle entries %s; hull sets %s", ls.c_str(),
+                     pl.recipe->has_hs ? pl.recipe->hs.name.c_str() : "-", pl.recipe->ps_name.c_str(), ents.empty() ? "none" : ents.c_str(),
+                     sets.empty() ? "none" : sets.c_str());
+        }
+    }
+    static std::atomic<int> logs{0};
+    if (logs.fetch_add(1, std::memory_order_relaxed) < 256) {
+        static const char* const kSay[3] = {"took the hull prebuild's pipeline", "took the start's pipeline", "built in order"};
+        host_log("render: hull prebuild: first draw of %s (key %016llx) at flip %llu: %s", pl.name.c_str(), static_cast<unsigned long long>(key),
+                 static_cast<unsigned long long>(hle_video_flip_count()), kSay[k]);
+    }
+}
+// A pipeline's first build by a draw (create_gfx_pipeline): a plain one is
+// kept as its pixel shader's sibling; a native hull pipeline's recipe is
+// synthesized and laid out on a worker against the draw's content key.
+void recipe_shadow_note(const GfxPipeline& pl, const DrawState& s, const GfxFixedState& f, const VertexInputPlan* vi, bool linked) {
+    if (!(g_log_tess_creations || g_hull_prebuild) || t_replaying || !pl.recipe) return;
+    if (!recipe_tessellated(s)) {
+        if (s.gs || pl.recipe->ps_name.empty()) return;
+        const std::vector<std::string> passes = shader_passes(pl.recipe->ps_name);
+        bool new_variant = false;
+        {
+            std::lock_guard<std::mutex> lk(g_sibling_mu);
+            g_sibling_recipes[pl.recipe->ps_name] = pl.recipe;
+            for (const std::string& pass : passes) g_pass_recipes[pass] = pl.recipe;
+            new_variant = note_sibling_variant_locked(pl.recipe);
+        }
+        hull_prebuild_sibling_arrived(pl.recipe->ps_name, new_variant);
+        return;
+    }
+    if (!g_log_tess_creations || !s.tess_native || override_gen()) return;
+    std::shared_ptr<PipelineRecipe> sib;
+    std::string sib_say;
+    {
+        const std::vector<std::string> passes = shader_passes(pl.recipe->ps_name);
+        std::lock_guard<std::mutex> lk(g_sibling_mu);
+        if (const auto it = g_sibling_recipes.find(pl.recipe->ps_name); it != g_sibling_recipes.end()) {
+            sib = it->second;
+            sib_say = "its pixel shader's plain sibling (VS " + sib->vs_name + ")";
+        } else {
+            // None of its own: the latest plain pipeline of its pass, any pixel shader (taken only where the key compare says so).
+            for (const std::string& pass : passes) {
+                if (const auto p = g_pass_recipes.find(pass); p != g_pass_recipes.end()) {
+                    sib = p->second;
+                    sib_say = "a pass-level sibling (the " + pass + " pass's latest, " + sib->vs_name + "+" + sib->ps_name + ")";
+                    break;
+                }
+            }
+        }
+    }
+    std::string why;
+    std::shared_ptr<PipelineRecipe> synth;
+    std::vector<std::pair<std::string, std::shared_ptr<PipelineRecipe>>> extra;  // the other plain fixed states' synthesized recipes
+    if (sib) {
+        // The layout copy whose elements are the draw's (a prebuild builds each; a native hull pipeline's recipe keeps no
+        // fetch shader - its LS lift takes the elements).
+        LayoutCopy lay;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(g_layout_copies_mu);
+            if (const auto it = g_layout_copies.find(pl.recipe->ls.name); it != g_layout_copies.end()) {
+                for (const LayoutCopy& c : it->second) {
+                    std::vector<FetchElement> fe;
+                    std::uint32_t table_ud = ~0u;
+                    const gcn::Program fp = gcn::decode(c.fetch.data(), c.fetch.size());
+                    for (const gcn::Inst& in : fp.insts) {
+                        if (in.enc == gcn::Enc::SMRD) {
+                            table_ud = in.src0;
+                            break;
+                        }
+                    }
+                    const std::vector<gcn::VertexElement>& want = pl.recipe->vertex_input.elements;
+                    if (table_ud == ~0u || !parse_fetch_elements(c.fetch, table_ud, fe) || fe.size() != want.size()) continue;
+                    bool same = true;
+                    for (std::size_t e = 0; same && e < fe.size(); ++e) {
+                        same = want[e].vdata == fe[e].vdata && want[e].count == fe[e].count && want[e].w3 == c.w3[fe[e].slot];
+                    }
+                    if (same) {
+                        lay = c;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (found) {
+            synth = synth_hull_recipe({pl.recipe->ls.name, pl.recipe->hs.name, pl.recipe->vs_name, pl.recipe->ps_name}, lay, *sib, why);
+            // The pixel shader's other plain fixed states, each against the draw too (which one is the draw's).
+            std::vector<std::shared_ptr<PipelineRecipe>> sibs;
+            {
+                std::lock_guard<std::mutex> lk(g_sibling_mu);
+                if (const auto it = g_sibling_variants.find(pl.recipe->ps_name); it != g_sibling_variants.end()) sibs = it->second;
+            }
+            for (std::size_t k = 0; k < sibs.size(); ++k) {
+                if (sibs[k] == sib) continue;
+                std::string w;
+                if (auto r = synth_hull_recipe({pl.recipe->ls.name, pl.recipe->hs.name, pl.recipe->vs_name, pl.recipe->ps_name}, lay, *sibs[k], w)) {
+                    extra.emplace_back("its pixel shader's plain sibling " + std::to_string(k + 1) + " of " + std::to_string(sibs.size()) + " (VS " +
+                                           sibs[k]->vs_name + ")",
+                                       std::move(r));
+                }
+            }
+        } else {
+            why = "no copy of the LS's input layout with the draw's vertex elements";
+        }
+    } else {
+        why = "no plain sibling of its pixel shader, nor of its pass, drawn before it";
+    }
+    if (!synth) {
+        g_recipe_shadow_n[2].fetch_add(1, std::memory_order_relaxed);
+        host_log("render: hull prebuild recipe shadow: %s: not synthesized: %s", pl.name.c_str(), why.c_str());
+        return;
+    }
+    // The synthesized draw state against the draw's, field by field: what the key compare's parts come from.
+    {
+        const DrawState& a = synth->s;
+        const DrawState& b = pl.recipe->s;
+        std::string d;
+        char v[160];
+        const auto u32 = [&](const char* what, std::uint32_t x, std::uint32_t y) {
+            if (x == y) return;
+            std::snprintf(v, sizeof(v), " %s %08x/%08x", what, x, y);
+            d += v;
+        };
+        u32("vs_rsrc1", a.vs_rsrc1, b.vs_rsrc1);
+        u32("vs_rsrc2", a.vs_rsrc2, b.vs_rsrc2);
+        u32("vs_out_cntl", a.vs_out_cntl, b.vs_out_cntl);
+        u32("ps_rsrc1", a.ps_rsrc1, b.ps_rsrc1);
+        u32("ps_rsrc2", a.ps_rsrc2, b.ps_rsrc2);
+        u32("ps_input_ena", a.ps_input_ena, b.ps_input_ena);
+        u32("ps_in_control", a.ps_in_control, b.ps_in_control);
+        u32("cb_shader_mask", a.cb_shader_mask, b.cb_shader_mask);
+        u32("ps_col_format", a.ps_col_format, b.ps_col_format);
+        u32("vte", a.vte_cntl, b.vte_cntl);
+        for (int k = 0; k < 32; ++k) {
+            if (a.ps_input_cntl[k] != b.ps_input_cntl[k]) {
+                std::snprintf(v, sizeof(v), " ps_input_cntl[%d] %x/%x", k, a.ps_input_cntl[k], b.ps_input_cntl[k]);
+                d += v;
+            }
+        }
+        if ((a.program_fp != 0) != (b.program_fp != 0) || (a.program_fp && a.program_fp != b.program_fp)) d += " program_fp";
+        u32("prim", a.prim, b.prim);
+        u32("topo", static_cast<std::uint32_t>(a.topo), static_cast<std::uint32_t>(b.topo));
+        u32("tess_hw", a.tess_hw, b.tess_hw);
+        u32("tess_hull", a.tess_hull, b.tess_hull);
+        u32("tess_attrs", a.tess_attrs, b.tess_attrs);
+        u32("attr_vec4s", a.tess_attr_vec4s, b.tess_attr_vec4s);
+        u32("control_points", a.tess_control_points, b.tess_control_points);
+        u32("ls_rsrc1", a.ls_rsrc1, b.ls_rsrc1);
+        u32("ls_rsrc2", a.ls_rsrc2, b.ls_rsrc2);
+        u32("hs_rsrc1", a.hs_rsrc1, b.hs_rsrc1);
+        u32("hs_rsrc2", a.hs_rsrc2, b.hs_rsrc2);
+        u32("window", a.tess_window, b.tess_window);
+        u32("quads", a.tess_quads, b.tess_quads);
+        u32("cw", a.tess_cw, b.tess_cw);
+        u32("spacing", static_cast<std::uint32_t>(a.tess_spacing), static_cast<std::uint32_t>(b.tess_spacing));
+        for (int k = 0; k < 12; ++k) {
+            if (a.tess_constants[k] != b.tess_constants[k]) {
+                std::snprintf(v, sizeof(v), " tess_constants[%d] %x/%x", k, a.tess_constants[k], b.tess_constants[k]);
+                d += v;
+            }
+        }
+        u32("tess_cb0", a.tess_cb[0], b.tess_cb[0]);
+        u32("tess_cb1", a.tess_cb[1], b.tess_cb[1]);
+        if (a.tess_cb[0] != b.tess_cb[0] || a.tess_cb[1] != b.tess_cb[1]) {  // the containers' usage tables as they stand, for the mapping
+            for (const auto& [name, at] : {std::pair<std::string, std::size_t>{synth->vs_name, 0x28}, std::pair<std::string, std::size_t>{pl.recipe->hs.name, 0x40}}) {
+                std::vector<std::uint8_t> g;
+                std::vector<std::uint32_t> code;
+                if (!recipe_container(name, g, code)) continue;
+                std::snprintf(v, sizeof(v), " | %s count %u dw0-3 %08x %08x %08x %08x:", name.c_str(), gnm8(g, 3), gnm32(g, 0), gnm32(g, 4), gnm32(g, 8), gnm32(g, 12));
+                d += v;
+                for (std::size_t k = 0; k < 10 && at + 4 * k + 4 <= g.size(); ++k) {
+                    std::snprintf(v, sizeof(v), " %08x", gnm32(g, at + 4 * k));
+                    d += v;
+                }
+            }
+        }
+        if (std::memcmp(a.tess_outer, b.tess_outer, sizeof(a.tess_outer)) || std::memcmp(a.tess_inner, b.tess_inner, sizeof(a.tess_inner))) d += " factors";
+        if (std::memcmp(a.vs_user, b.vs_user, sizeof(a.vs_user))) d += " vs_user";
+        if (std::memcmp(a.ls_user, b.ls_user, sizeof(a.ls_user))) d += " ls_user";
+        if (std::memcmp(a.ps_user, b.ps_user, sizeof(a.ps_user))) d += " ps_user";
+        if (synth->vs_dims != pl.recipe->vs_dims) d += " vs_dims";
+        if (synth->vs_modes != pl.recipe->vs_modes) d += " vs_modes";
+        if (synth->ps_dims != pl.recipe->ps_dims) d += " ps_dims";
+        if (synth->ps_modes != pl.recipe->ps_modes) d += " ps_modes";
+        if (synth->vs_words != pl.recipe->vs_words) d += " vs_words";
+        if (synth->ps_words != pl.recipe->ps_words) d += " ps_words";
+        if (synth->fetch_words != pl.recipe->fetch_words) d += " fetch_words";
+        if (synth->vertex_input.elements.size() != pl.recipe->vertex_input.elements.size()) d += " vi_elements";
+        if (synth->vertex_input.attributes.size() != pl.recipe->vertex_input.attributes.size()) d += " vi_attributes";
+        else {
+            for (std::size_t k = 0; k < synth->vertex_input.attributes.size(); ++k) {
+                const auto &x = synth->vertex_input.attributes[k], &y = pl.recipe->vertex_input.attributes[k];
+                if (x.location != y.location || x.binding != y.binding || x.format != y.format || x.offset != y.offset) {
+                    std::snprintf(v, sizeof(v), " attribute[%zu] %u/%u/%d/%u against %u/%u/%d/%u", k, x.location, x.binding, x.format, x.offset,
+                                  y.location, y.binding, y.format, y.offset);
+                    d += v;
+                    break;
+                }
+            }
+        }
+        if (synth->vertex_input.bindings.size() != pl.recipe->vertex_input.bindings.size()) {
+            std::snprintf(v, sizeof(v), " vi_bindings %zu/%zu", synth->vertex_input.bindings.size(), pl.recipe->vertex_input.bindings.size());
+            d += v;
+        }
+        host_log("render: hull prebuild recipe shadow: %s: the synthesized draw state against the draw's (synthesized/draw's):%s", pl.name.c_str(),
+                 d.empty() ? " the same" : d.c_str());
+    }
+    PrecompileJob job;
+    job.name = pl.name + " from " + sib_say;
+    job.type = 10;
+    job.recipe = synth;
+    job.shadow_parts = std::make_shared<const ContentParts>(content_parts(pl, s, f, vi, linked));
+    Precompiler& w = precompiler();
+    {
+        std::lock_guard<std::mutex> lk(w.mu);
+        for (auto& [say, r] : extra) {
+            PrecompileJob x;
+            x.name = pl.name + " from " + say;
+            x.type = 10;
+            x.recipe = r;
+            x.shadow_parts = job.shadow_parts;
+            w.jobs.push_back(std::move(x));
+        }
+        w.jobs.push_back(std::move(job));
+    }
+    w.cv.notify_all();
+}
+// The worker's half: the synthesized recipe laid out as replay_recipe builds
+// one (no Vulkan pipeline), its content key's parts against the draw's.
+void shadow_recipe(const PrecompileJob& job) {
+    const PipelineRecipe& r = *job.recipe;
+    const ContentParts& want = *std::static_pointer_cast<const ContentParts>(job.shadow_parts);
+    bool failed = false;
+    const ContentParts got = synth_layout_parts(r, failed);
+    const bool same = !failed && got.total == want.total;
+    g_recipe_shadow_n[same ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+    host_log("render: hull prebuild recipe shadow: %s: %s (keys %016llx/%016llx)", job.name.c_str(),
+             failed ? "the synthesized recipe did not lay out"
+             : same    ? "the synthesized recipe's content key is the draw's"
+                       : ("the content keys differ in: " + content_parts_diff(got, want)).c_str(),
+             static_cast<unsigned long long>(got.total), static_cast<unsigned long long>(want.total));
+}
+}  // namespace
+}  // namespace gpu
+namespace {
+
+
 // Vertices a patch: one quad at level 1, and above it a fan of 4L triangles
 // from the patch's centre to the points around its edge (gcn/translate.cpp).
 std::uint32_t tess_vertices_a_patch(std::uint32_t level) { return level <= 1 ? 6u : 12u * level; }
@@ -22301,13 +25022,12 @@ bool hs_constant_factors(const gcn::Program& p, float out[6]) {
 // there. A draw that took a token wrote no registers for the command stream to
 // have them in, and these are the fields the shadow says its packets set.
 const GpuDrawInputs* tess_gx(const GpuDraw& d) {
-    return d.gx && d.gx_render && d.gx->tess ? d.gx : nullptr;
+    return d.gx && d.gx->tess ? d.gx : nullptr;
 }
 
 void probe_ls_input(std::uint64_t fetch_va, const std::uint32_t* user, std::uint64_t ds_va, const GxDrawObjects* gx);  // below
 
-// BBHOST_TESS_PROBE=1 for a GX draw (its stages are in the GX inputs, not the
-// register file probe_tessellated_draw reads): once per program set, its
+// BBHOST_TESS_PROBE=1 for a refused tessellated draw: once per program set, its
 // tessellation state and the four programs in tmp/tess/.
 void probe_refused_gx_tess(const GpuDraw& d, const GpuDrawInputs& gi, const char* why) {
     static const bool on = [] {
@@ -22334,9 +25054,9 @@ void probe_refused_gx_tess(const GpuDraw& d, const GpuDrawInputs& gi, const char
         // The hull's user data, and the tessellation constants its V# in user
         // SGPRs 12-15 points at (strides, patch counts, output bases).
         // From the GX hull record (kGxRecordHs) when the draw has records,
-        // else the register file (empty for a draw that took a token).
+        // else the GX inputs'.
         std::uint32_t hu_built[16] = {};
-        const std::uint32_t* hu = &d.sh[0x10c];
+        const std::uint32_t* hu = gi.hs_user;
         if (d.gx_objects && d.gx_objects->records) {
             GxUserData ud;
             const GxStageRecords& hr = d.gx_objects->records->stage[kGxRecordHs];
@@ -22372,8 +25092,8 @@ void probe_refused_gx_tess(const GpuDraw& d, const GpuDrawInputs& gi, const char
                  tc[10], tc[11], tc[12], tc[13], tc[14], tc[15]);
     }
     {
-        const std::uint32_t* lu = &d.sh[0x14c];
-        const std::uint32_t* vu = &d.sh[0x4c];
+        const std::uint32_t* lu = gi.ls_user;
+        const std::uint32_t* vu = gi.vs_user;
         const std::uint64_t tc_va = static_cast<std::uint64_t>(vu[8]) | (static_cast<std::uint64_t>(vu[9] & 0xffff) << 32);
         std::uint32_t tc[16] = {};
         if (tc_va && hle_kernel_va_mapped(tc_va, sizeof(tc))) std::memcpy(tc, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(tc_va)), sizeof(tc));
@@ -22461,10 +25181,11 @@ bool gx_hull_layout(const GpuDraw& d, const GpuDrawInputs& gi, TessDraw& t) {
 const char kTessNoPoints[] = "no control points";
 const char* tess_plan_why(const GpuDraw& d, TessDraw& t, bool hull) {
     const GpuDrawInputs* gi = tess_gx(d);
-    const std::uint32_t stages = gi ? gi->stages : d.ctx[0x2d5];
-    const std::uint32_t cfg = gi ? gi->ls_hs_config : d.ctx[0x2d6];
-    const std::uint32_t tf = gi ? gi->tf_param : d.ctx[0x2db];
-    const std::uint32_t prim = gi ? 9u : d.uconfig[0x242];
+    // (No GX tessellation inputs: nothing to plan - its stages read 0.)
+    const std::uint32_t stages = gi ? gi->stages : 0;
+    const std::uint32_t cfg = gi ? gi->ls_hs_config : 0;
+    const std::uint32_t tf = gi ? gi->tf_param : 0;
+    const std::uint32_t prim = gi ? 9u : 0;
     const char* why = nullptr;
     const std::uint32_t in_cp = (cfg >> 8) & 0x3f, out_cp = (cfg >> 14) & 0x3f;
     // A patch of more than one control point is the game's own hull shader
@@ -22487,11 +25208,11 @@ const char* tess_plan_why(const GpuDraw& d, TessDraw& t, bool hull) {
         t.count -= t.count % t.control_points;  // whole patches
         t.instances = std::max<std::uint32_t>(1, d.instance_count);
     }
-    t.hs_va = gi ? (static_cast<std::uint64_t>(gi->hs_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(gi->hs_pgm[0]) << 8)
-                 : (static_cast<std::uint64_t>(d.sh[0x109] & 0xff) << 40) | (static_cast<std::uint64_t>(d.sh[0x108]) << 8);
+    // (gi is set here: a draw without it has no stages, refused above.)
+    t.hs_va = (static_cast<std::uint64_t>(gi->hs_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(gi->hs_pgm[0]) << 8);
     float lo = 1.0f, hi = 1.0f;
-    std::memcpy(&hi, gi ? &gi->hos_max : &d.ctx[0x286], 4);  // VGT_HOS_MAX_TESS_LEVEL
-    std::memcpy(&lo, gi ? &gi->hos_min : &d.ctx[0x287], 4);  // VGT_HOS_MIN_TESS_LEVEL
+    std::memcpy(&hi, &gi->hos_max, 4);  // VGT_HOS_MAX_TESS_LEVEL
+    std::memcpy(&lo, &gi->hos_min, 4);  // VGT_HOS_MIN_TESS_LEVEL
     t.clamp_lo = std::isfinite(lo) ? lo : 1.0f;
     t.clamp_hi = std::isfinite(hi) ? hi : 1.0f;
     return t.count > 0 ? nullptr : kTessNoPoints;
@@ -22509,8 +25230,7 @@ bool tess_plan(const GpuDraw& d, TessDraw& t) {
         std::lock_guard<std::mutex> lk(mu);
         if (logged.size() < 16 && logged.insert(why).second) {
             host_log("render: tessellated draw not drawn: %s (stages %08x, VGT_LS_HS_CONFIG %08x, VGT_TF_PARAM %08x, prim %u)", why,
-                     gi ? gi->stages : d.ctx[0x2d5], gi ? gi->ls_hs_config : d.ctx[0x2d6], gi ? gi->tf_param : d.ctx[0x2db],
-                     gi ? 9u : d.uconfig[0x242]);
+                     gi ? gi->stages : 0, gi ? gi->ls_hs_config : 0, gi ? gi->tf_param : 0, gi ? 9u : 0);
         }
         return false;
     }
@@ -22862,8 +25582,7 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
     }();
     {
         const std::uint64_t ds_va =
-            plan_gx ? (static_cast<std::uint64_t>(plan_gx->vs_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(plan_gx->vs_pgm[0]) << 8)
-                    : (static_cast<std::uint64_t>(d.sh[0x49] & 0xff) << 40) | (static_cast<std::uint64_t>(d.sh[0x48]) << 8);
+            plan_gx ? (static_cast<std::uint64_t>(plan_gx->vs_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(plan_gx->vs_pgm[0]) << 8) : 0;
         CachedProgram* ds = program_at(ds_va);
         if (ds) {
             static const bool zpass_trace = [] {
@@ -22898,15 +25617,15 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
         }
         g_tess_vertices.fetch_add(static_cast<std::uint64_t>(t.count) * tess_vertices_a_patch(t.level), std::memory_order_relaxed);
     }
-    const auto pgm = [&](std::uint32_t lo) {
-        return (static_cast<std::uint64_t>(d.sh[lo + 1] & 0xff) << 40) | (static_cast<std::uint64_t>(d.sh[lo]) << 8);
-    };
-    const std::uint32_t* user = &d.sh[0x14c];  // SPI_SHADER_USER_DATA_LS_0..15
-    const std::uint32_t rsrc1 = plan_gx ? plan_gx->ls_pgm[2] : d.sh[0x14a];
-    const std::uint32_t rsrc2 = plan_gx ? plan_gx->ls_pgm[3] : d.sh[0x14b];
+    // The LS's user data: built from its records for the game's hull (below);
+    // otherwise none - the zeros a register file no draw fills held.
+    static const std::uint32_t kNoUserData[16] = {};
+    const std::uint32_t* user = kNoUserData;
+    const std::uint32_t rsrc1 = plan_gx ? plan_gx->ls_pgm[2] : 0;
+    const std::uint32_t rsrc2 = plan_gx ? plan_gx->ls_pgm[3] : 0;
     CachedProgram* ls = program_at(plan_gx ? (static_cast<std::uint64_t>(plan_gx->ls_pgm[1] & 0xff) << 40) |
                                                  (static_cast<std::uint64_t>(plan_gx->ls_pgm[0]) << 8)
-                                           : pgm(0x148));
+                                           : 0);
     if (!ls) return false;
     if (ls->fetch_sgpr == -2) ls->fetch_sgpr = fetch_user_sgpr(gcn::decode(ls->words.data(), ls->words.size()));
     std::uint32_t gx_ls_user[16];
@@ -22929,26 +25648,20 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
     // The game's draw, for captures (the windows draw below has neither).
     t.index_va = d.index_va;
     t.index_type = d.index_type;
-    t.base_vertex = d.gx && d.gx_render ? static_cast<std::int32_t>(d.gx->base_vertex) : static_cast<std::int32_t>(d.ctx[0x102]);
+    t.base_vertex = d.gx ? static_cast<std::int32_t>(d.gx->base_vertex) : 0;
     if (t.hull) {
         // The LS the pass runs, likewise.
         t.ls_va = plan_gx ? (static_cast<std::uint64_t>(plan_gx->ls_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(plan_gx->ls_pgm[0]) << 8)
-                          : pgm(0x148);
+                          : 0;
         t.ls_fetch_va = fetch_va;
         t.ls_rsrc1 = rsrc1;
         t.ls_rsrc2 = rsrc2;
         std::memcpy(t.ls_user, user, sizeof(t.ls_user));
     }
-    std::uint64_t stride = 1024, base = 0;
-    {
-        const std::uint64_t tc_va = static_cast<std::uint64_t>(d.sh[0x54]) | (static_cast<std::uint64_t>(d.sh[0x55] & 0xffff) << 32);
-        std::uint32_t tc[8] = {};
-        if (tc_va && hle_kernel_va_mapped(tc_va, sizeof(tc))) {
-            std::memcpy(tc, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(tc_va)), sizeof(tc));
-            stride = std::clamp<std::uint64_t>(std::max({tc[0], tc[1], tc[6]}), 16, 65536);
-            base = std::min<std::uint64_t>(tc[3], 65536);
-        }
-    }
+    // The patch stride and base: as the tessellation constants' block left
+    // them when its V# came from a register file no draw fills (its read is
+    // gone with the file).
+    const std::uint64_t stride = 1024, base = 0;
 
     // A native hull pipeline draws the game's patch list itself, the LS its
     // vertex stage: no pass and no ring, only the tessellation constants the
@@ -22983,8 +25696,7 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
         }
         t.attr_vec4s = 16;
         const GpuDrawInputs* gi = tess_gx(d);
-        t.ls_va = gi ? (static_cast<std::uint64_t>(gi->ls_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(gi->ls_pgm[0]) << 8)
-                     : pgm(0x148);
+        t.ls_va = gi ? (static_cast<std::uint64_t>(gi->ls_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(gi->ls_pgm[0]) << 8) : 0;
         // The fetch shader: GX names it directly, and the command stream keeps
         // it in the slot the LS's own program reads.
         t.ls_fetch_va = gi && d.gx_objects ? d.gx_objects->fetch_va : 0;
@@ -22996,8 +25708,7 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
         t.ls_rsrc2 = gi ? gi->ls_pgm[3] : rsrc2;
         std::memcpy(t.ls_user, user, sizeof(t.ls_user));
         probe_ls_input(t.ls_fetch_va, user,
-                       plan_gx ? (static_cast<std::uint64_t>(plan_gx->vs_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(plan_gx->vs_pgm[0]) << 8)
-                               : (static_cast<std::uint64_t>(d.sh[0x49] & 0xff) << 40) | (static_cast<std::uint64_t>(d.sh[0x48]) << 8),
+                       plan_gx ? (static_cast<std::uint64_t>(plan_gx->vs_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(plan_gx->vs_pgm[0]) << 8) : 0,
                        plan_gx ? d.gx_objects : nullptr);
         return true;
     }
@@ -23166,14 +25877,8 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
     }
     t.patch_stride = static_cast<std::uint32_t>(stride);
     t.patch_base = static_cast<std::uint32_t>(base);
-    {
-        // The projection's w row, from the domain shader's constant buffer
-        // (its V# is in the vertex stage's user SGPRs 4-7, dwords 12-15).
-        const std::uint64_t cb = static_cast<std::uint64_t>(d.sh[0x50]) | (static_cast<std::uint64_t>(d.sh[0x51] & 0xfff) << 32);
-        if (cb && hle_kernel_va_mapped(cb + 48, sizeof(t.cull_w))) {
-            std::memcpy(t.cull_w, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(cb + 48)), sizeof(t.cull_w));
-        }
-    }
+    // (The projection's w row, t.cull_w, keeps its default: its V# came from a
+    // register file no draw fills.)
     t.lds_address = (grows ? region->buf.address : ring.address + static_cast<std::uint64_t>(region - regions) * kRegionBytes) + region->off;
     t.lds_buffer = grows ? region->buf.buffer : ring.buffer;            // what a capture or a native hull draw binds
     t.lds_ring_address = grows ? region->buf.address : ring.address;    // that buffer's device address
@@ -23222,8 +25927,8 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
     params.vertex_formats[gcn::kTessFirstInstance] = t.hull ? t.first_instance : 0;
     params.vertex_formats[gcn::kTessFirstPoint] = t.hull ? t.first_point : 0;
     params.vertex_formats[gcn::kTessIndexType] = d.index_type;
-    // VGT_INDX_OFFSET: the GX inputs' for a token draw (the register file is not kept for draws).
-    params.vertex_formats[gcn::kTessBaseVertex] = d.gx && d.gx_render ? static_cast<std::uint32_t>(d.gx->base_vertex) : d.ctx[0x102];
+    // VGT_INDX_OFFSET: the GX inputs'.
+    params.vertex_formats[gcn::kTessBaseVertex] = d.gx ? static_cast<std::uint32_t>(d.gx->base_vertex) : 0;
     VkDescriptorBufferInfo ubi{};
     alloc_params_slot_locked(params, ubi);
     VkDescriptorSet set = alloc_set_locked();
@@ -23289,8 +25994,8 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
         static std::deque<Pending> pending;
         const std::uint64_t flip = hle_video_flip_count();
         static std::uint64_t scanned_flip = 0;
-        const std::uint64_t cb_va = static_cast<std::uint64_t>(d.sh[0x50]) | (static_cast<std::uint64_t>(d.sh[0x51] & 0xfff) << 32);
-        const std::uint64_t ds_at = (static_cast<std::uint64_t>(d.sh[0x49] & 0xff) << 40) | (static_cast<std::uint64_t>(d.sh[0x48]) << 8);
+        const std::uint64_t cb_va = d.gx ? static_cast<std::uint64_t>(d.gx->vs_user[4]) | (static_cast<std::uint64_t>(d.gx->vs_user[5] & 0xfff) << 32) : 0;
+        const std::uint64_t ds_at = d.gx ? (static_cast<std::uint64_t>(d.gx->vs_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(d.gx->vs_pgm[0]) << 8) : 0;
         CachedProgram* ds_prog = program_at(ds_at);
         pending.push_back({t.lds_address, flip, cb_va, t.count, static_cast<std::uint32_t>(stride), pl.name,
                            ds_prog ? ds_prog->name : std::string("?")});
@@ -23399,7 +26104,7 @@ bool tess_ls_pass_locked(const GpuDraw& d, TessDraw& t) {
         const auto* u = reinterpret_cast<const std::uint32_t*>(f);
         host_log("tess debug: %s count %u level %u index 0x%llx (type %u) base vertex %d stride %llu; point 0: %g %g %g %g | %g %g %g %g | "
                  "%g %g %g %g | %g %g %g %g | %08x %08x %08x %08x",
-                 pl.name.c_str(), t.count, t.level, static_cast<unsigned long long>(d.index_va), d.index_type, static_cast<int>(d.ctx[0x102]),
+                 pl.name.c_str(), t.count, t.level, static_cast<unsigned long long>(d.index_va), d.index_type, d.gx ? static_cast<int>(d.gx->base_vertex) : 0,
                  static_cast<unsigned long long>(stride), f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12],
                  f[13], f[14], f[15], u[16], u[17], u[18], u[19]);
         for (std::uint32_t k = 0; k < t.count && k < 4; ++k) {
@@ -23636,7 +26341,7 @@ static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
     if (t.native && t_tess_native_refusal) {
         // Not drawn native, and nothing of it recorded: host_gpu_draw draws it
         // through the LS pass.
-        g.draw_calls.fetch_sub(1, std::memory_order_relaxed);  // draw_impl counted it
+        count_own(g.draw_calls, ~std::uint64_t{0});  // draw_impl counted it
         return false;
     }
     if (hull_trace && t.hull) {
@@ -23645,10 +26350,10 @@ static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
         host_log("tess hull: flip %llu at %.3f instances %u HS 0x%llx %u points (%u patches), index 0x%llx base %d, lds 0x%llx: %s%s",
                  static_cast<unsigned long long>(hle_video_flip_count()), now.tv_sec + now.tv_nsec * 1e-9, d.instance_count, static_cast<unsigned long long>(t.hs_va), t.count,
                  t.count / t.control_points, static_cast<unsigned long long>(d.index_va),
-                 d.gx && d.gx_render ? static_cast<int>(d.gx->base_vertex) : 0, static_cast<unsigned long long>(t.lds_address),
+                 d.gx ? static_cast<int>(d.gx->base_vertex) : 0, static_cast<unsigned long long>(t.lds_address),
                  ok ? "drawn" : "draw failed", t.native ? " (native pipeline)" : "");
     }
-    g.draw_calls.fetch_sub(1, std::memory_order_relaxed);  // draw_impl counted it again
+    count_own(g.draw_calls, ~std::uint64_t{0});  // draw_impl counted it again
     g_tess_draws.fetch_add(1, std::memory_order_relaxed);
     g_tess_patches.fetch_add(t.hull ? t.count * t.instances / t.control_points : t.count, std::memory_order_relaxed);
     if (t.hull) {
@@ -23682,18 +26387,32 @@ bool host_gpu_draw(const GpuDraw& d) {
     struct CanaryAfter {
         ~CanaryAfter() { copy_elide_canary_after_draw(); }
     } canary_after;
-    // Stage 7 (host/mw_native.h): a middleware draw from GX records - YEBIS's (BBHOST_YEBIS_OBJECTS=1).
+    // Stage 7 (host/mw_native.h): a middleware draw from GX records - YEBIS's.
     struct MwDraw {
         const bool on;
-        explicit MwDraw(bool b) : on(b) {
+        MwDraw(bool b, std::uint8_t lib) : on(b) {
             if (!on) return;
             t_mw_draw = true;
-            g_mw_draws.fetch_add(1, std::memory_order_relaxed);
+            t_mw_lib = lib;
+            bump(g_mw_draws);
         }
         ~MwDraw() {
-            if (on) t_mw_draw = false;
+            if (!on) return;
+            t_mw_draw = false;
+            t_mw_lib = 0;
         }
-    } mw_draw(d.gx_objects && d.gx_objects->middleware && d.gx_objects->records);
+    } mw_draw(d.gx_objects && d.gx_objects->middleware && d.gx_objects->records, d.gx_objects ? d.gx_objects->middleware : 0);
+    // The wrapper's own draws (the gamma pass, the present draw): their vertex table's records and indices as known
+    // memory (BBHOST_WRAPPER_KNOWN) - the library mark alone, not a middleware draw's.
+    struct WrapperDraw {
+        const bool on;
+        explicit WrapperDraw(bool b) : on(b) {
+            if (on) t_mw_lib = mw_native::kWrapper;
+        }
+        ~WrapperDraw() {
+            if (on) t_mw_lib = 0;
+        }
+    } wrapper_draw(!mw_draw.on && d.gx_objects && d.gx_objects->state_from == kGxFromWrapper && mw_native::wrapper_known() != 0);
     const ResolveKind resolve_kind(d.gx_token ? (d.gx_token_kind ? d.gx_token_kind : "token draw") : "packet draw");
     // The windows given since the last draw are this one's (host_gpu_draw_window).
     t_draw_windows.swap(t_given_windows);
@@ -23701,18 +26420,15 @@ bool host_gpu_draw(const GpuDraw& d) {
     // Under a SET_PREDICATION whose block already reads occluded: not drawn,
     // as the PS4's command processor would skip it (occlusion.cpp).
     if (!occlusion_draw_entry()) return true;
-    probe_tessellated_draw(d);
-    // Whether this is a tessellated draw at all. A draw that took a token
-    // wrote no VGT_SHADER_STAGES_EN for the command stream to hold, so its GX
-    // inputs are what say so; without them the register file does.
+    // Whether this is a tessellated draw at all: its GX inputs say so.
     {
         const GpuDrawInputs* gi = tess_gx(d);
         if (d.gx_token) {
-            g_token_draws_seen.fetch_add(1, std::memory_order_relaxed);
-            if (d.gx) g_token_with_gx.fetch_add(1, std::memory_order_relaxed);
-            if (d.gx && d.gx->tess) g_token_tess.fetch_add(1, std::memory_order_relaxed);
+            bump(g_token_draws_seen);
+            if (d.gx) bump(g_token_with_gx);
+            if (d.gx && d.gx->tess) bump(g_token_tess);
         }
-        if (!(gi ? gi->stages & 0x7 : d.ctx[0x2d5] & 0x7)) {
+        if (!(gi && (gi->stages & 0x7))) {
             // A draw that binds a geometry shader (GX carries its GS): as a
             // pipeline of its own, or - refused (its pipeline still being
             // built, a stage the lift does not take, a buffer that does not
@@ -23720,7 +26436,7 @@ bool host_gpu_draw(const GpuDraw& d) {
             // ES exports no position) and only store the ES's ring through a
             // buffer from a V# in the draw's tables, wherever those point by
             // then.
-            if (d.gx && d.gx_render && !d.gx_partial && d.gx->gs && d.gx_objects && d.gx_objects->shader[3]) {
+            if (d.gx && d.gx->gs && d.gx_objects && d.gx_objects->shader[3]) {
                 t_gs_draw = true;
                 t_gs_refusal = nullptr;
                 const bool ok = draw_impl(d);
@@ -23738,7 +26454,7 @@ bool host_gpu_draw(const GpuDraw& d) {
             return draw_impl(d);
         }
     }
-    g.draw_calls.fetch_add(1, std::memory_order_relaxed);
+    count_own(g.draw_calls);
     static const bool tess_on = [] {  // BBHOST_TESS=0: tessellated draws are skipped, as before 2026-09-19
         const char* e = std::getenv("BBHOST_TESS");
         return !(e && e[0] == '0');
@@ -24098,25 +26814,11 @@ void draw_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, DrawT
                 }
                 if (!g_pending_htile.empty()) take_pending_htile(htile, *s.depth);
                 if (s.depth->htile_clear_pending) {
-                    // The clear values are the fill's: a draw from
-                    // a token reads no register, and the register file at a
-                    // packet draw is checked against them.
+                    // The clear values are the fill's: a draw reads no register.
                     const std::uint32_t depth_clear = s.depth->htile_clear_depth, stencil_clear = s.depth->htile_clear_stencil;
                     if (d.gx_token) {
                         g_token_htile_clears.fetch_add(1, std::memory_order_relaxed);
                         if (depth_clear || (stencil_clear & 0xff)) g_token_htile_clear_values.fetch_add(1, std::memory_order_relaxed);
-                    }
-                    // The check: the register file at the draw (which a token
-                    // draw does not read, but the CP still has) against the fill's.
-                    const std::uint32_t reg_depth = d.gx_token ? d.ctx[0x0B] : s.depth_clear;
-                    const std::uint32_t reg_stencil = d.gx_token ? d.ctx[0x0A] : s.stencil_clear;
-                    if (d.registers && (depth_clear != reg_depth || (stencil_clear & 0xff) != (reg_stencil & 0xff))) {
-                        if (g_htile_clear_value_mismatch.fetch_add(1, std::memory_order_relaxed) < 12) {
-                            host_log("render: HTILE clear of 0x%llx at flip %llu: the fill captured depth %08x stencil %02x, the register file at the "
-                                     "draw holds %08x / %02x (%s)",
-                                     static_cast<unsigned long long>(s.depth->base), static_cast<unsigned long long>(hle_video_flip_count()),
-                                     depth_clear, stencil_clear & 0xff, reg_depth, reg_stencil & 0xff, d.gx_token ? "token" : "packet");
-                        }
                     }
                     s.depth->htile_clear_pending = false;
                     begin_recording_locked();
@@ -24311,6 +27013,39 @@ std::string run_params_fields_differing(const RunDigest& a, const RunDigest& b, 
     for (int k = 0; k < 16; ++k) add("sampler_index", k, x.sampler_index[k], y.sampler_index[k]);
     if (n > most) out += " (" + std::to_string(n - most) + " more)";
     return out;
+}
+
+// The owed clears' targets as g_rts holds them (g_view_clear_list's, entry by entry; null: a target gone), each found
+// once while no target is made, dropped or replaced (g_rt_gen, which target_image's memo relies on too): a map lookup for
+// every entry at every draw was 2.7% of the command processor at the Central Yharnam lamp. Under g.mu.
+std::vector<RtImage*> g_owed_rts;
+std::uint64_t g_owed_rts_gen = 0, g_owed_rts_list = 0;
+const std::vector<RtImage*>& owed_clear_targets_locked() {
+    if (g_owed_rts_gen != g_rt_gen || g_owed_rts_list != g_view_clear_list_gen || g_owed_rts.size() > g_view_clear_list.size()) {
+        g_owed_rts.clear();
+        g_owed_rts_gen = g_rt_gen;
+        g_owed_rts_list = g_view_clear_list_gen;
+    }
+    for (std::size_t i = g_owed_rts.size(); i < g_view_clear_list.size(); ++i) {
+        const auto it = g_rts.find(g_view_clear_list[i]);
+        g_owed_rts.push_back(it == g_rts.end() ? nullptr : &it->second);
+    }
+    return g_owed_rts;
+}
+
+// A draw committed ahead, at its splice: whether an image it samples (a T#'s base inside the target) owes a clear, which
+// the draw in order makes before it; `all`: any owed clear, which a tessellated one makes. Under g.mu.
+bool samples_owed_clear_locked(const std::uint64_t* sampled, std::size_t n, bool all) {
+    if (g_view_clear_list.empty() || (!n && !all)) return false;
+    for (const RtImage* const r : owed_clear_targets_locked()) {
+        if (!r || !r->view_clear || r->view_clear_load) continue;
+        if (all) return true;
+        const std::uint64_t end = r->base + std::max<std::size_t>(rt_size_bytes(*r), 1);
+        for (std::size_t k = 0; k < n; ++k) {
+            if (sampled[k] >= r->base && sampled[k] < end) return true;
+        }
+    }
+    return false;
 }
 
 // BBHOST_RUN_COMMIT: a run part's draw against the owed view clears, read
@@ -24533,7 +27268,7 @@ void run_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, std::u
     count(kBatchTargetsAsked);
     const std::uint64_t serial = run_serial();
     Count why = kBatchTargetsShared;
-    if (!d.gx_token || !d.gx || !d.gx_render || d.gx_partial || d.gx_compare || t_tess || t_gs_draw) {
+    if (!d.gx_token || !d.gx || t_tess || t_gs_draw) {
         why = kBatchMissKind;
     } else if (!m.valid || m.serial != serial) {
         why = kBatchMissSplit;
@@ -24652,13 +27387,23 @@ void run_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, std::u
 // 8 flips: a picture it does not process is never shown moved.
 struct UpscaleFrame {
     std::uint64_t scene = 0, depth = 0, done_write = 0;
+    // The scene as YEBIS's copy last sampled it, under a plugin's 8-bit colour
+    // (scene_look_colour_8bit): its size, which an RGBA8 target at the scene's
+    // address must have to be taken for the scene (below, the call point).
+    std::uint32_t scene_w = 0, scene_h = 0;
     // The glow (the embers' test, upscale_pass.cpp): the second target, RGBA16F
     // at the scene's size, of a draw that writes the scene.
     std::uint64_t glow = 0;
     std::uint64_t ran_flip = 0;  // the flip of its last run (+1: 0 is never)
     std::uint64_t seen_flip = 0;  // the flip the scene was last drawn with its depth in (+1: 0 is never)
-    std::uint32_t frame = 0;     // upscales so far: the jitter's index
-    float jx = 0.0f, jy = 0.0f;  // this frame's offset, render pixels
+    // The offsets are a frame's own, by its number (g_upscale_offsets): the draws of a frame whose number has none - the
+    // upscaler has not run for some - take the last one set for a next frame.
+    frame_offsets::Offset last_offset;
+    struct OffsetsFor {  // what the offsets were worked out for
+        int method = 0;
+        std::uint32_t render_w = 0, output_w = 0, w = 0, h = 0;
+        friend bool operator==(const OffsetsFor&, const OffsetsFor&) = default;
+    } offsets_for;
     bool jittered = false;       // a draw had it since the last upscale
     // The offset the draws had (the sign of BBHOST_UPSCALE_JITTER in it) and
     // their viewport's size: the reflections' matrices take it as clip space's
@@ -24666,6 +27411,7 @@ struct UpscaleFrame {
     float moved_x = 0.0f, moved_y = 0.0f, vp_w = 0.0f, vp_h = 0.0f;
 };
 UpscaleFrame g_upscale;  // under g.mu
+frame_offsets::Table g_upscale_offsets;  // set under g.mu, read by any thread (host/frame_offsets.h)
 // A plugin's look (host/scene_look.h) takes the camera's draws as the
 // upscaler's jitter and mip bias do: those drawn with the scene's depth (the
 // G-buffer's, learned below at YEBIS's copy) that are not rect lists - the
@@ -24784,8 +27530,7 @@ bool look_samplers(const DrawState& s, const GfxPipeline& pl, StageImages& si) {
                 const std::uint32_t dfmt = (im.w[1] >> 20) & 0x3f;
                 const std::uint64_t base = image_base(im);
                 const RtImage* rt = dfmt >= 35 && dfmt <= 41 ? nullptr : find_render_target(base);
-                GxResourceInfo r;
-                if (!rt && gx_resource_at(base, 1, &r) && r.origin == kOriginLighting) {
+                if (!rt && gx_resource_lighting_at(base)) {
                     keep = true;  // the area's baked lighting and shadows (gi_env), smooth
                 } else if (!rt && (dfmt >= 35 && dfmt <= 41 || !rt_overlapping_locked(base, 1))) {
                     nearest = true;
@@ -24857,6 +27602,53 @@ float upscale_jitter_sign() {
     return sign;
 }
 bool upscale_jitter_on() { return upscale_jitter_sign() != 0.0f; }
+// Whether a camera draw is moved by its frame's offset now: the upscaler ran within the last 8 flips.
+bool upscale_offset_due() {
+    return upscale_jitter_on() && g_upscale.ran_flip && hle_video_flip_count() + 1 - g_upscale.ran_flip <= 8 && upscaler_method();
+}
+// With tooling: the draws at their places in the stream, `n` of them called in frame `call_frame`, and those of another
+// frame than the one the command processor is in there - none, while the numbers agree (hle/gx_frames.h).
+std::atomic<std::uint64_t> g_numbered_draws{0}, g_numbered_other{0};
+void call_frame_note(std::uint32_t call_frame, std::uint32_t n) {
+    if (!host_tooling()) return;
+    count_own(g_numbered_draws, n);
+    if (call_frame != textures_frame()) count_own(g_numbered_other, n);
+}
+// The offset of the frame the command processor is in: its draws' in order, and what the upscaler is told of it.
+frame_offsets::Offset upscale_offset_now() {
+    frame_offsets::Offset o = g_upscale.last_offset;
+    g_upscale_offsets.get(textures_frame(), o);
+    return o;
+}
+// A camera draw goes into the stream at its place, its viewport `vp` moved by (dx, dy).
+void upscale_offset_drawn_locked(float dx, float dy, const VkViewport& vp) {
+    g_upscale.jittered = true;
+    g_upscale.moved_x = dx;
+    g_upscale.moved_y = dy;
+    g_upscale.vp_w = std::fabs(vp.width);
+    g_upscale.vp_h = std::fabs(vp.height);
+}
+// The splice's question of a pool's draw for what its frame has to say to it (ListNotes::Place): false where the draw in
+// order would be another, and it is drawn so.
+bool frame_place_ok_locked(const ListNotes::Place& p) {
+    if (p.reflections && ssr_pass_due()) return false;  // (their pass goes before this draw)
+    if (p.velo == 2 && upscale_velo_clear_due(p.velo_base, p.velo)) return false;  // (the map's clear, the same)
+    if (!p.offset) return true;
+    float dx = 0.0f, dy = 0.0f;
+    if (upscale_offset_due()) {
+        const frame_offsets::Offset o = upscale_offset_now();
+        dx = upscale_jitter_sign() * o.x;
+        dy = upscale_jitter_sign() * o.y;
+    }
+    return p.dx == dx && p.dy == dy;
+}
+// ...and what the frame takes from it, spliced: what the draw in order notes where it is recorded.
+void frame_place_note_locked(const ListNotes::Place& p) {
+    if (p.camera && !upscale_camera_noted()) upscale_camera_note_locked(p.camera, p.camera_bytes);
+    if (p.velo) upscale_velo_note_locked(p.velo, p.velo_base, p.velo_k[0], p.velo_k[1]);
+    if (p.offset && upscale_offset_due()) upscale_offset_drawn_locked(p.dx, p.dy, p.vp);
+    if (p.viewport && !upscale_capture_viewport_known()) upscale_capture_viewport_locked(p.vp);
+}
 
 // The game's screen-space reflections (GXSsr, pl.ssr) march through the
 // G-buffer's depth, which the camera's draws wrote moved by the upscaler's
@@ -25113,6 +27905,7 @@ bool np_image_make(NpImage& s, VkFormat format, std::uint32_t w, std::uint32_t h
     ici.usage = usage;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(g.device, &ici, nullptr, &s.image) != VK_SUCCESS) return false;
+    vk_name_image(s.image, "Native+ scene", 0, ici);
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(g.device, s.image, &req);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -25172,7 +27965,7 @@ bool np_before_copy_locked(RtImage& src) {
         host_log("Native+: the copy from before the HUD %ux%u", n.w, n.h);
     }
     NpImage& s = n.before;
-    if (src.view_clear) view_clear_apply_locked(src, kVcwCopy);
+    target_direct_locked(src, false);
     begin_recording_locked();
     render_end_pass_locked();
     if (!s.initialised) {
@@ -25339,7 +28132,7 @@ void np_share_record_locked(RtImage& display, std::uint64_t serial) {
     const VkDescriptorSet set = hud ? alloc_set_locked(n.set_layout) : VK_NULL_HANDLE;
     const bool draw = hud && set;
     begin_recording_locked();
-    if (draw && target->view_clear) view_clear_apply_locked(*target, kVcwCopy);
+    if (draw) target_direct_locked(*target, false);
     render_end_pass_locked();
     VkCommandBuffer cb = g_cmd();
     const VkAccessFlags write = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -25583,8 +28376,13 @@ void draw_repeat_census(const GpuDraw& d, const GpuDrawInputs& in, const DrawSta
 static bool draw_impl(const GpuDraw& d) {
     g_draw_dummies = 0;  // the draw record takes the count of this draw's
     t_draw_pipeline = nullptr;
-    if (list_draw()) bump(g.draw_calls);  // (a pool thread's: into its commit's sink, not a locked add on the command processor's line)
-    else g.draw_calls.fetch_add(1, std::memory_order_relaxed);
+    // (A pool thread's draw is counted where the command processor splices its commit: one the pool refuses, or whose
+    // splice falls back, is drawn in order and counted there - counted here too, it was counted twice.)
+    // (A run part's draw likewise where its run's join keeps it: one it stopped at is drawn in order and counted there.)
+    if (!list_draw() && !run_part()) {
+        count_own(g.draw_calls);
+        if (d.gx_token && d.gx_objects) call_frame_note(d.gx_objects->call_frame, 1);
+    }
     // BBHOST_PASS_BREAK=<n>: end the render pass before every n-th draw, the
     // way a tessellated draw's compute pass has to. A check on whether that
     // churn is what washes a frame out.
@@ -25656,9 +28454,9 @@ static bool draw_impl(const GpuDraw& d) {
         DrawCtx* prev = nullptr;
         CtxDraw(bool b, bool census) : on(b) {
             if (!on) return;
-            static thread_local DrawCtx ctx;
+            static thread_local DrawCtx* const ctx = draw_ctx_make();  // (kept: the submission folds its spans)
             prev = t_draw_ctx;
-            t_draw_ctx = &ctx;
+            t_draw_ctx = ctx;
             if (census) list_resolve::count(list_resolve::kCtxDraws);
         }
         ~CtxDraw() {
@@ -25690,39 +28488,13 @@ static bool draw_impl(const GpuDraw& d) {
         explicit CurrentDraw(DrawCmds* c) : prev(g_draw_cmds) { g_draw_cmds = c; }
         ~CurrentDraw() { g_draw_cmds = prev; }
     } current_draw(&cmds);
-    const std::uint32_t* cx = d.ctx;
-    // BBHOST_GX_BACKEND=1: the state comes from the GX objects the engine's
-    // draw call used instead of the register file. A draw
-    // GX describes whole reads no register: the file is read only for the
-    // draws that take it (packets, YEBIS's partial descriptions) and to
-    // compare. Both input blocks are ~900 bytes, so they are not built fresh
-    // for every draw.
-    const bool gx_whole = d.gx && d.gx_render && !d.gx_partial;
-    static thread_local GpuDrawInputs reg_inputs;
-    if (!gx_whole || d.gx_compare) {
-        reg_inputs = GpuDrawInputs{};
-        draw_inputs_from_registers(d, reg_inputs);
+    // The state comes from the GX objects the engine's draw call used (or the
+    // middleware's objects): every draw is a token's, and reads no register.
+    if (!d.gx) {
+        draw_failed(kFailNoVs);
+        return false;
     }
-    if (d.gx && d.gx_compare) {
-        RenderCostTimer timer(kRenderCostCompare);
-        compare_draw_inputs(reg_inputs, *d.gx);
-    }
-    static thread_local GpuDrawInputs merged;
-    if (d.gx && d.gx_render && d.gx_partial) {
-        merged = reg_inputs;
-        std::memcpy(merged.vs_pgm, d.gx->vs_pgm, sizeof(merged.vs_pgm));
-        std::memcpy(merged.ps_pgm, d.gx->ps_pgm, sizeof(merged.ps_pgm));
-        std::memcpy(merged.vs_user, d.gx->vs_user, sizeof(merged.vs_user));
-        std::memcpy(merged.ps_user, d.gx->ps_user, sizeof(merged.ps_user));
-        std::memcpy(merged.ps_input_cntl, d.gx->ps_input_cntl, sizeof(merged.ps_input_cntl));
-        merged.ps_input_count = d.gx->ps_input_count;
-        merged.vs_out_cntl = d.gx->vs_out_cntl;
-        merged.ps_input_ena = d.gx->ps_input_ena;
-        merged.ps_in_control = d.gx->ps_in_control;
-        merged.cb_shader_mask = d.gx->cb_shader_mask;
-        merged.ps_col_format = d.gx->ps_col_format;
-    }
-    const GpuDrawInputs& in = d.gx && d.gx_render ? (d.gx_partial ? merged : *d.gx) : reg_inputs;
+    const GpuDrawInputs& in = *d.gx;
     t_vertex_span = DrawVertexSpan{};  // set where its vertex input is planned (below)
     log_draw_state(d, in);
     draw_stamp.to(kRenderCostRegisters);
@@ -25812,6 +28584,7 @@ static bool draw_impl(const GpuDraw& d) {
     // draw: the run's first draw's, run_targets_part).
     {
         const copy_census::Quiet census_quiet;  // the lookups' write stamps: census_draw_locked says what the draw writes
+        if (!part) g_rt_writes_before_draw = g_rt_writes;  // (what the draw writes is numbered from here)
         t_elide_lookup = !part;  // an attachment bound ends the pending copies it is part of (BBHOST_COPY_ELIDE)
         t_elide_bound_n = t_elide_redirected_n = t_elide_mutant_draw = 0;  // phase 2: this draw's notes (copy_elide_decide_locked)
         struct LookupEnd {
@@ -25915,6 +28688,13 @@ static bool draw_impl(const GpuDraw& d) {
             gbuffer_stencil(s, o);
             if (!part) {  // the census leaves out a run part's draws (BBHOST_RUN_COMMIT)
                 ++g_gs_from_objects;
+                if (o.state_from < kGxFromKinds) ++g_gs_from_kind[o.state_from];
+                if (o.style & kGxDrawDepthOnly) {
+                    ++g_gs_depth_only;
+                    bool colour = false;
+                    for (int t = 0; t < 8; ++t) colour |= s.color[t] && (s.color_mask[t] & 0xf);
+                    if (colour) ++g_gs_depth_only_colour;
+                }
                 if (const std::uint32_t i = o.raster_id & 0x3fffffff; i < 64) {
                     ++g_gs_raster_draws[i];
                     if (!any_color) ++g_gs_raster_depth_only[i];
@@ -25932,7 +28712,7 @@ static bool draw_impl(const GpuDraw& d) {
     // Shaders: by their GX objects' ids where the draw has them,
     // else by code address.
     const FetchProgram* fetch = nullptr;  // the fetch shader, when the VS takes one
-    const GxDrawObjects* ids = d.gx && d.gx_render && !d.gx_partial ? d.gx_objects : nullptr;
+    const GxDrawObjects* ids = d.gx_objects;
     CachedProgram* vs_cp = program_for(ids && !s.gs ? ids->vs_prog_id : 0, s.vs_va);
     if (!vs_cp) {
         if (part && run->stop >= 0) return false;  // made in order (BBHOST_RUN_COMMIT)
@@ -25982,11 +28762,21 @@ static bool draw_impl(const GpuDraw& d) {
     if (const std::uint64_t gen = override_gen()) [[unlikely]] {
         CachedProgram* const progs[5] = {vs_cp, ps_cp, s.tess_hw && s.ls_va ? program_at(s.ls_va) : nullptr,
                                          s.tess_native && s.hs_va ? program_at(s.hs_va) : nullptr, s.gs && s.es_va ? program_at(s.es_va) : nullptr};
+        // A plugin's shader variant for this draw (plugin API 31): the salts of
+        // the programs with its sources, which a run part finds made or stops for.
+        const std::uint32_t variant = d.gx_objects ? d.gx_objects->variant : 0;
         for (const CachedProgram* cp : progs) {
             if (cp && cp->hlsl_gen != gen && run_part_stop(kRunStopProgram)) return false;
+            if (cp && variant && !program_variant_find(*cp, gen, variant) && run_part_stop(kRunStopProgram)) return false;
         }
         for (int k = 0; k < 5; ++k) {
-            if (progs[k]) s.hlsl_salt[k] = program_salt(*progs[k], gen);
+            if (!progs[k]) continue;
+            // The plain salt in either case: it keeps the program's generation
+            // current, which the pool's readers check before they take the
+            // program at all (program_find). A program only a variant's draws
+            // used stayed at an old generation, and the pool stopped at each.
+            const std::uint64_t plain = program_salt(*progs[k], gen);
+            s.hlsl_salt[k] = variant ? program_variant_salt(*progs[k], gen, variant) : plain;
         }
     }
     if (!s.gs && d.gx_objects && d.gx_objects->shader[3]) {
@@ -26033,16 +28823,14 @@ static bool draw_impl(const GpuDraw& d) {
     }
     std::uint64_t vs_hash = vs_cp->hash;
     std::uint64_t fetch_hash = 0;
-    // GX draws carry their geometry from the call: compare mode
-    // checks it here; render mode already drew its counts and index buffer
-    // from it (gnm_exec) and takes the fetch shader below.
-    const GxDrawObjects* gx_geometry = d.gx && d.gx_objects && d.gx_objects->geometry ? d.gx_objects : nullptr;
-    const bool gx_geometry_compare = gx_geometry && d.gx_compare && !d.gx_render;
+    // GX draws carry their geometry from the call: the command processor drew
+    // its counts and index buffer from it (gnm_exec), and the fetch shader is
+    // taken below.
+    const GxDrawObjects* gx_geometry = d.gx_objects && d.gx_objects->geometry ? d.gx_objects : nullptr;
     std::uint64_t vertex_table = 0;  // render mode: the draw's vertex table in the host ring
     static thread_local VertexInputPlan vertex_input;
     bool use_vertex_input = false;  // BBHOST_VERTEX_INPUT: vertex_input replaces the fetch shader
     bool no_gx_attempt = false;     // a draw without GX geometry asked its fetch shader's table (BBHOST_VERTEX_INPUT_NO_GX)
-    if (gx_geometry_compare) compare_gx_geometry(d, *gx_geometry);
     {
         // (Set once, by the command processor; a pool thread's list-mode draw that finds it unset stops.)
         int fs = std::atomic_ref<int>(vs_cp->fetch_sgpr).load(std::memory_order_acquire);
@@ -26055,8 +28843,7 @@ static bool draw_impl(const GpuDraw& d) {
         if (fs >= 0 && fs + 1 < 16) {
             const std::uint64_t user_fetch =
                 static_cast<std::uint64_t>(s.vs_user[fs]) | (static_cast<std::uint64_t>(s.vs_user[fs + 1]) << 32);
-            if (gx_geometry_compare) compare_gx_fetch(user_fetch, *gx_geometry);
-            const bool layout_fetch = gx_geometry && d.gx_render && gx_geometry->fetch_va;
+            const bool layout_fetch = gx_geometry && gx_geometry->fetch_va;
             s.fetch_va = layout_fetch ? gx_geometry->fetch_va : user_fetch;
             // The input layout's fetch shader, by the layout's id.
             FetchById* layout = nullptr;
@@ -26072,7 +28859,6 @@ static bool draw_impl(const GpuDraw& d) {
                 return false;
             }
             fetch_hash = fetch->hash;
-            if (gx_geometry_compare) probe_gx_vertex_table(fetch->words, s.vs_user, *gx_geometry);
             static const bool log_fetch = [] {
                 const char* e = std::getenv("BBHOST_LOG_FETCH");
                 return e && e[0] == '1';
@@ -26086,12 +28872,34 @@ static bool draw_impl(const GpuDraw& d) {
             t_vertex_span.count = d.index_count;
             t_vertex_span.index_type = d.index_type;
             t_vertex_span.base = in.base_vertex;
-            if (gx_geometry && d.gx_render && g_vertex_input) {
+            if (gx_geometry && g_vertex_input) {
                 const GxDrawObjects* geometry = gx_geometry;
                 static thread_local GxDrawObjects own_table;
                 if (geometry->vtx_ud == 0xff && g_vertex_table_from_memory &&
                     vertex_table_from_memory(fetch->words, fetch_hash, s.vs_user, *geometry, own_table)) {
                     geometry = &own_table;
+                    // The wrapper's own draw (BBHOST_WRAPPER_KNOWN=1): its table's records are its full-screen geometry,
+                    // written once - known memory, copied as the draw records (plan_vertex_input), not read in place.
+                    const bool known = t_mw_lib == mw_native::kWrapper && mw_native::wrapper_known() == 1;
+                    if (known) {
+                        for (std::uint32_t slot = 0; slot < 16; ++slot) {
+                            if ((own_table.vtx_valid >> slot) & 1) own_table.vtx_handle[slot] = mw_native::kKnownHandle;
+                        }
+                    }
+                    // Vertex data as recorded (host/vertex_recorded.h): records from a table the game wrote name no GX
+                    // buffer, and are read where they lie (or through the mirrors) when the GPU runs the draw - should one
+                    // be a dynamic buffer's, a copy-back into it is left to the GPU until this recording has run.
+                    if (vertex_recorded_on() && !known) {
+                        if (run_part_stop(kRunStopMirror)) return false;  // (a committed draw: in order, where its reads are noted)
+                        for (std::uint32_t slot = 0; slot < 16; ++slot) {
+                            if (!((own_table.vtx_valid >> slot) & 1)) continue;
+                            const std::uint32_t* w = own_table.vtx_rec[slot];
+                            const std::uint64_t va = static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xff) << 32);
+                            const std::uint64_t extent = static_cast<std::uint64_t>(w[2]) * ((w[1] >> 16) & 0x3fff);
+                            if (va && extent)
+                                recorded_read_in_place_locked(va, std::min<std::uint64_t>(extent, 64ull << 20), vtx_recorded::kInPlaceTable);
+                        }
+                    }
                 }
                 use_vertex_input = plan_vertex_input(fetch->words, fetch_hash, *geometry, vertex_input, layout);
                 bump(use_vertex_input ? g_vertex_input_draws : g_vertex_input_kept);
@@ -26111,7 +28919,7 @@ static bool draw_impl(const GpuDraw& d) {
                 no_gx_attempt = true;
                 bump(use_vertex_input ? g_vertex_input_no_gx_draws : g_vertex_input_no_gx_kept);
             }
-            if (gx_geometry && d.gx_render && !use_vertex_input) {
+            if (gx_geometry && !use_vertex_input) {
                 RenderCostTimer timer(kRenderCostVertexTable);
                 vertex_table = place_vertex_table(*gx_geometry);
             }
@@ -26121,7 +28929,7 @@ static bool draw_impl(const GpuDraw& d) {
     // shader - GX's geometry is the ES's - as vertex input, which its lift
     // takes in place of the fetch (build_gs_es_stage). The GS in the VS slot
     // calls none.
-    if (s.gs && s.prim != 1 && !use_vertex_input && gx_geometry && d.gx_render && g_vertex_input && gx_geometry->fetch_va) {
+    if (s.gs && s.prim != 1 && !use_vertex_input && gx_geometry && g_vertex_input && gx_geometry->fetch_va) {
         if (const FetchProgram* ef = fetch_program_at(gx_geometry->fetch_va)) {
             t_vertex_span = DrawVertexSpan{};
             t_vertex_span.known = !d.indirect_va;
@@ -26138,7 +28946,7 @@ static bool draw_impl(const GpuDraw& d) {
     // input, which its lift takes in place of the fetch shader (the domain
     // shader in the vertex slot calls none). The pipeline's key holds the plan.
     // A native hull pipeline's LS likewise, which it cannot go without.
-    if (t_tess && t_tess->hw && (t_tess->native || (t_tess->attrs && (g_lift_tess & kLiftTessLs))) && gx_geometry && d.gx_render &&
+    if (t_tess && t_tess->hw && (t_tess->native || (t_tess->attrs && (g_lift_tess & kLiftTessLs))) && gx_geometry &&
         g_vertex_input && !use_vertex_input) {
         if (const FetchProgram* lf = t_tess->ls_fetch_va ? fetch_program_at(t_tess->ls_fetch_va) : nullptr) {
             // The vertices its LS reads, for a snapshot of a vertex ring the
@@ -26153,10 +28961,27 @@ static bool draw_impl(const GpuDraw& d) {
             t_vertex_span.index_type = d.index_type;
             t_vertex_span.base = std::max<std::int64_t>({0, in.base_vertex, t_tess->base_vertex});
             use_vertex_input = plan_vertex_input(lf->words, lf->hash, *gx_geometry, vertex_input);
+            if (use_vertex_input && t_tess->native) {
+                if (const CachedProgram* lsp = program_at(t_tess->ls_va))
+                    check_layout_copy(lsp->name, *lf, gx_geometry->vtx_ud, vertex_input.elements, gx_geometry->vtx_rec);
+            }
         }
     }
     if (t_tess && t_tess->native && !use_vertex_input) return tess_native_refuse("no vertex input for its LS");
     if (part && run->stop >= 0) return false;  // its programs or vertex input stopped it (BBHOST_RUN_COMMIT)
+    // Vertex data as recorded (host/vertex_recorded.h): a draw whose vertex shader fetches its records itself (no vertex
+    // input), or whose tessellation's LS pass does, reads a dynamic buffer's in place when the GPU runs it - a copy-back
+    // into them is then left to the GPU until this recording has run.
+    if (gx_geometry && gx_geometry->vtx_dynamic && (!use_vertex_input || (t_tess && !t_tess->native)) && vertex_recorded_on()) {
+        if (run_part_stop(kRunStopMirror)) return false;  // (a committed draw: in order, where its reads are noted)
+        for (std::uint32_t slot = 0; slot < 16; ++slot) {
+            if (!((gx_geometry->vtx_dynamic & gx_geometry->vtx_valid) >> slot & 1)) continue;
+            const std::uint32_t* w = gx_geometry->vtx_rec[slot];
+            const std::uint64_t va = static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xff) << 32);
+            const std::uint64_t extent = static_cast<std::uint64_t>(w[2]) * ((w[1] >> 16) & 0x3fff);
+            if (va && extent) recorded_read_in_place_locked(va, extent, vtx_recorded::kInPlaceSelfFetch);
+        }
+    }
     // Elements a vertex shader reading its formats from its params can take
     // packed (build_gfx_pipeline decides vs_formats_from_params the same way).
     if (use_vertex_input && g_vertex_pack && !(t_tess && t_tess->native) && !s.gs && g_vertex_format_params && use_pipeline_library() &&
@@ -26201,13 +29026,13 @@ static bool draw_impl(const GpuDraw& d) {
         return !(e && e[0] == '0');
     }();
     t_snapshot_cbs = sf_snapshot && d.gx_token && d.gx_token_kind && std::strcmp(d.gx_token_kind, "scaleform") == 0;
-    const GxDrawRecords* gx_records = d.gx && d.gx_render && d.gx_objects ? d.gx_objects->records : nullptr;
+    const GxDrawRecords* gx_records = d.gx_objects ? d.gx_objects->records : nullptr;
     const GxStageRecords* gx_stage[2] = {gx_records ? &gx_records->stage[s.gs ? kGxRecordGs : 0] : nullptr, gx_records ? &gx_records->stage[1] : nullptr};
     if (glitch_on()) {
-        std::snprintf(t_draw_origin, sizeof(t_draw_origin), "%s token, gx inputs %s, gx_render %s, objects %s, records %s, partial %s, "
+        std::snprintf(t_draw_origin, sizeof(t_draw_origin), "%s token, gx inputs %s, objects %s, records %s, "
                       "called at flip %llu (now %llu)",
-                      d.gx_token ? (d.gx_token_kind ? d.gx_token_kind : "a") : "no (packets)", d.gx ? "yes" : "no", d.gx_render ? "yes" : "no", d.gx_objects ? "yes" : "no",
-                      d.gx_objects && d.gx_objects->records ? "yes" : "no", d.gx_partial ? "yes" : "no",
+                      d.gx_token ? (d.gx_token_kind ? d.gx_token_kind : "a") : "no", d.gx ? "yes" : "no", d.gx_objects ? "yes" : "no",
+                      d.gx_objects && d.gx_objects->records ? "yes" : "no",
                       static_cast<unsigned long long>(d.gx_objects ? d.gx_objects->call_flip : 0),
                       static_cast<unsigned long long>(hle_video_flip_count()));
     }
@@ -26376,7 +29201,7 @@ static bool draw_impl(const GpuDraw& d) {
         if (look_twin(s.snap_cells)) {
             key = fnv1a(s.snap_cells, sizeof(s.snap_cells), key ^ kSnapSalt);
             key_digest = fnv1a(s.snap_cells, sizeof(s.snap_cells), key_digest ^ kSnapSalt);
-            look_prewarm_seen(s.snap_cells);
+            look_prewarm_seen(s);
         }
     }
     // The cutaway per pixel: the camera draws' pixel stages, with the draw's
@@ -26467,11 +29292,13 @@ static bool draw_impl(const GpuDraw& d) {
     // A native hull pipeline is its own no-fallback variant, lifted, and is
     // built here: until it is, the draw has no other way to be drawn native.
     const bool tess_native = t_tess && t_tess->native;
+    if (g_log_tess_creations && !part && !gfx_lookup(key)) hull_shadow(s, vs_name, ps_name, tess_native, vs_words, ps_words);
     if (tess_native) {
-        // Built by a worker, its lifts and its compile off the command
-        // processor; until then the draw goes through the LS pass.
+        // Built here, in order (tess_native_async): the draw waits for it once. With BBHOST_TESS_NATIVE_ASYNC=1 a
+        // worker builds it, its lifts and its compile off the command processor, and until then the draw goes
+        // through the LS pass. A worker's build already under way (a recipe's at the start) is left to finish so.
         GfxPipeline* const built = gfx_lookup(key);
-        if (!built && g_async_pipelines && !g_dump_spirv && !g_token_user_data_check) {
+        if (!built && tess_native_async() && g_async_pipelines && !g_dump_spirv) {
             queue_native_pipeline(key, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes, ps_sampler_modes,
                                   vertex_plan);
             return tess_native_wait();
@@ -26499,7 +29326,7 @@ static bool draw_impl(const GpuDraw& d) {
     }
     if (gs_native) {
         GfxPipeline* const built = gfx_lookup(key);
-        if (!built && g_async_pipelines && !g_dump_spirv && !g_token_user_data_check) {
+        if (!built && g_async_pipelines && !g_dump_spirv) {
             if (!queue_gs_pipeline(key, s, vs_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes, ps_sampler_modes, vertex_plan))
                 return gs_refuse("its ES or copy shader is not a known program");
             return gs_refuse("its pipeline is being built");
@@ -26535,11 +29362,11 @@ static bool draw_impl(const GpuDraw& d) {
     }
     // A pipeline that reads memory through the page table could read a
     // copy-back's destination before its copy is in place (copy versions).
-    if ((run && run->list) && (!pl.vs.meta().walks.empty() || !pl.ps.meta().walks.empty())) {
+    if ((run && run->list) && (!stage_walks(pl.vs).empty() || !stage_walks(pl.ps).empty() || !stage_walks(pl.tess_ls).empty())) {
         run_part_stop(kRunStopOrder);  // stage 4b.1b: page-table walks read the copy versions at their splice's place
         return false;
     }
-    if (!(run && run->list) && copy_versions_pending_locked() && (!pl.vs.meta().walks.empty() || !pl.ps.meta().walks.empty())) {
+    if (!(run && run->list) && copy_versions_pending_locked() && (!stage_walks(pl.vs).empty() || !stage_walks(pl.ps).empty() || !stage_walks(pl.tess_ls).empty())) {
         if (run_part_stop(kRunStopOrder)) return false;
         copy_versions_put_in_place_locked(kCvWalks);
     }
@@ -26547,11 +29374,11 @@ static bool draw_impl(const GpuDraw& d) {
     // only through bound constant buffers; a page-table walk would read the
     // ring slot itself, which the CPU may already have rewritten for a draw
     // sixteen on. Said once a pipeline; none known to.
-    if (!t_draw_windows.empty() && !pl.building && (!pl.vs.meta().walks.empty() || !pl.ps.meta().walks.empty())) {
+    if (!t_draw_windows.empty() && !pl.building && (!stage_walks(pl.vs).empty() || !stage_walks(pl.ps).empty() || !stage_walks(pl.tess_ls).empty())) {
         static std::set<std::string> said;
         if (said.size() < 16 && said.insert(pl.name).second) {
             host_log("render: YEBIS pipeline %s keeps page-table walks (vs %zu, ps %zu reasons): its windows can be read rewritten",
-                     pl.name.c_str(), pl.vs.meta().walks.size(), pl.ps.meta().walks.size());
+                     pl.name.c_str(), stage_walks(pl.vs).size(), stage_walks(pl.ps).size());
         }
     }
     draw_stamp.to(kRenderCostLookup);
@@ -26562,11 +29389,6 @@ static bool draw_impl(const GpuDraw& d) {
     }
     if (d.gx_objects && !part && !t_mw_draw) {  // a run part's draw leaves the probes to the command processor's (a middleware draw's objects are not GX's)
         probe_gx_descriptors(pl, *d.gx_objects);
-        if (d.gx_objects->records && !d.gx_render) {
-            compare_gx_bindings(pl, s.vs_user, s.ps_user, *d.gx_objects);
-            compare_gx_user_data(s.vs_user, d.gx_objects->records->stage[0], 0);
-            if (d.gx_objects->shader[4]) compare_gx_user_data(s.ps_user, d.gx_objects->records->stage[1], 1);
-        }
     }
     // Resolved once per draw: the prefetch uploads outside the render pass and
     // the bind below writes the same views (it used to resolve and look up
@@ -26676,7 +29498,22 @@ static bool draw_impl(const GpuDraw& d) {
     // BBHOST_CAPTURE_DRAW (draw_capture.h): run everything recorded so far
     // before this draw's sets exist, so memory and images hold its inputs.
     const GfxPipeline* const capture_lean = lean_of(pl);
-    const bool capture = capture_candidate(pl.name, d.index_count, hle_video_flip_count(), capture_lean && !capture_lean->failed, d.indirect_va);
+    // (test) BBHOST_CAPTURE_PAST_RANGE=1: a matching draw is a candidate only after one of its pipeline's draws read
+    // constant dwords past a V#'s range (armed below), and each of its draws is one until such a draw is captured: a
+    // candidate settles the GPU, which every draw of a hot pipeline must not.
+    static const bool capture_past_range = [] {
+        const char* e = std::getenv("BBHOST_CAPTURE_PAST_RANGE");
+        return e && e[0] == '1';
+    }();
+    static std::atomic<bool> capture_armed{false};
+    std::string capture_variant;  // BBHOST_CAPTURE_ONCE=1: a tessellated draw's LS and hull
+    if (t_tess && capture_draw_configured()) {
+        if (const CachedProgram* p = program_at(t_tess->ls_va)) capture_variant += " LS " + p->name;
+        if (const CachedProgram* p = program_at(t_tess->hs_va)) capture_variant += " hull " + p->name;
+    }
+    const bool capture = (!capture_past_range || capture_armed.load(std::memory_order_relaxed)) &&
+                         capture_candidate(pl.name, d.index_count, hle_video_flip_count(), capture_lean && !capture_lean->failed, d.indirect_va,
+                                           capture_variant);
     if (capture) capture_settle_locked();
     // Lavapipe only (host/lvp_split.h): after a depth-only pipeline, a draw
     // whose colour slots differ where lavapipe would draw them all with slot
@@ -27158,7 +29995,7 @@ static bool draw_impl(const GpuDraw& d) {
             }
             host_log("render: detail for %s: index_va=0x%llx type=%u count=%u", pl.name.c_str(),
                      static_cast<unsigned long long>(d.index_va), d.index_type, d.index_count);
-            host_log("  stages_en=%08x prim=%u ia_multi_vgt=%08x vgt_gs_mode=%08x index_type=%u", cx[0x2D5], s.prim, cx[0x2AA], cx[0x290], d.index_type);
+            host_log("  stages_en=%08x prim=%u index_type=%u", in.stages, s.prim, d.index_type);
             host_log("  depth: control=%08x render_control=%08x clear=%08x vte=%08x vport xs=%g xo=%g ys=%g yo=%g zs=%g zo=%g -> vk %g..%g; target 0x%llx",
                      s.depth_control, s.render_control, s.depth_clear, s.vte_cntl, s.vport[0], s.vport[1], s.vport[2], s.vport[3],
                      s.vport[4], s.vport[5], s.vport[5], s.vport[5] + s.vport[4], static_cast<unsigned long long>(s.depth ? s.depth->base : 0));
@@ -27303,12 +30140,12 @@ static bool draw_impl(const GpuDraw& d) {
     // from a host-draw token belongs to another draw.
     // (Not a tessellated draw's: its vertex input is the LS's, and the table
     // slot is the LS's own user data, not the domain shader's.)
-    if (gx_geometry && d.gx_render && use_vertex_input && !vertex_table && gx_geometry->vtx_ud < 15 && !t_tess) {
+    if (gx_geometry && use_vertex_input && !vertex_table && gx_geometry->vtx_ud < 15 && !t_tess) {
         const GfxPipeline* const lean = lean_of(pl);
         const std::uint32_t reads = lean && !lean->failed ? lean->table_reads[0] : ~0u;
         if ((reads >> gx_geometry->vtx_ud) & 1) {
             vertex_table = place_vertex_table(*gx_geometry);
-            if (vertex_table) g_vertex_tables_with_input.fetch_add(1, std::memory_order_relaxed);
+            if (vertex_table) bump(g_vertex_tables_with_input);
         }
     }
     // A native hull pipeline's LS and hull take a params block each too.
@@ -27349,6 +30186,11 @@ static bool draw_impl(const GpuDraw& d) {
     bool all_bound = true, any_buffers = false;  // every constant buffer of both stages bound
     gcn::StageParams stage_params[2]{};
     std::size_t stage_first_buffer[2] = {};
+    // A lift's uniform buffers (gcn::cb_uniform_mask): the stage's candidates, their uniform bindings and which of them
+    // have one (resolve_stage_buffers) - the lean variant draws only where its uniform buffers all do.
+    std::uint32_t cb_uniform_cand[2] = {}, cb_uniform_ok[2] = {};
+    VkDescriptorBufferInfo cb_uniform_infos[2][gcn::kMaxBuffers];
+    std::uint64_t cb_uniform_bases[2][gcn::kMaxBuffers] = {};  // their V#s' bases (BBHOST_CB_UNIFORM=compare)
     // BBHOST_GX_SKIP_TABLES: the tables the draw's no-fallback variant reads,
     // when that variant exists (the only one that can skip any).
     std::uint32_t table_masks[2] = {~0u, ~0u};
@@ -27490,53 +30332,6 @@ static bool draw_impl(const GpuDraw& d) {
             named_user |= 3u << gx_geometry->vtx_ud;
         }
         stage_named[st] = named_user;
-        if (d.gx_token && g_token_user_data_check) {
-            std::uint32_t unnamed_set = 0;
-            for (int k = 0; k < 16; ++k) {
-                if (!((named_user >> k) & 1) && params.user_sgpr[k]) unnamed_set |= 1u << k;
-            }
-            if (unnamed_set) {
-                bump(g_token_unnamed_set_stages, 1);
-                for (int k = 0; k < 16; ++k) {
-                    if ((unnamed_set >> k) & 1) bump(g_token_unnamed_set_by_slot[k]);
-                }
-            }
-        }
-        const GfxPipeline* const check_lean = d.gx_token && g_token_user_data_check ? lean_of(pl) : nullptr;
-        if (check_lean && !check_lean->failed) {
-            // The register file's user data belongs to the last packet draw.
-            const std::uint32_t unnamed_reads = check_lean->table_reads[st] & ~named_user & 0xffff;
-            std::uint32_t stale = 0;
-            for (int k = 0; k < 16; ++k) {
-                if (((unnamed_reads >> k) & 1) && params.user_sgpr[k]) stale |= 1u << k;
-            }
-            bump(g_token_stages_checked, 1);
-            if (stale) {
-                bump(g_token_stale_stages, 1);
-                static std::set<std::string> logged;
-                if (logged.size() < 8 && logged.insert(pl.name + (st ? " PS" : " VS")).second) {
-                    std::string values, descs;
-                    for (int k = 0; k < 16; ++k) {
-                        if (!((stale >> k) & 1)) continue;
-                        char buf[24];
-                        std::snprintf(buf, sizeof(buf), " s[%d]=%08x", k, params.user_sgpr[k]);
-                        values += buf;
-                    }
-                    for (std::uint32_t i = 0; i < gx_stage[st]->ndesc && i < 24; ++i) {
-                        const std::uint32_t dw = gx_stage[st]->desc[i];
-                        char buf[24];
-                        std::snprintf(buf, sizeof(buf), " %x@s[%u]", dw & 0xff, (dw >> 8) & 0xff);
-                        descs += buf;
-                    }
-                    host_log("render: token draw %s %s reads unnamed user data:%s; its descriptors (type@slot):%s; vertex table slot %u, "
-                             "vertex input %d", pl.name.c_str(), st ? "PS" : "VS", values.c_str(), descs.c_str(),
-                             gx_geometry ? static_cast<unsigned>(gx_geometry->vtx_ud) : 0xffu, use_vertex_input ? 1 : 0);
-                }
-                for (int k = 0; k < 16; ++k) {
-                    if ((stale >> k) & 1) bump(g_token_stale_by_slot[k]);
-                }
-            }
-        }
         draw_stamp.to(kRenderCostStageUser);
         const std::size_t first_buffer = buffer_infos.size();
         if (st == 0 && !part) {  // (a run is forked with the glitch hunt off: nothing to watch)
@@ -27551,24 +30346,29 @@ static bool draw_impl(const GpuDraw& d) {
             if (gx_stage[0]) put_tess_constants(*gx_stage[0], t_tess->tess_vsharp, params.user_sgpr);
         }
         std::uint64_t gate_bases[16] = {};
-        const bool gate = st == 0 && pl.gs_as_vs && pl.gs_gate.vertices && meta.buffers.size() <= 16;
+        const bool gate = st == 0 && pl.gs_native && pl.gs_gate.vertices && meta.buffers.size() <= 16;
         // The upscaler's camera (upscale_pass.cpp): a draw into the G-buffer's
         // depth whose vertex stage reads the camera's view block is a camera
         // draw, the one kind the jitter moves - not a full-screen pass, which
         // reads at 0..1, nor the velocity pass (Numity1504's handoff, step 3).
+        // (A pool's draw, `ahead`: recorded while the command processor is often still in the frame before, it cannot say
+        // whether its own frame's camera is noted. It reads the block wherever one of these wants it, notes nothing, and
+        // leaves the note to its splice - ListNotes::Place. Noted here, the frame before was given this frame's.)
+        const bool ahead = run && run->list;
         // The cutaway (pixel_cut) reads the block's tangents and depth decode
         // too: with no upscaler's motion, from a flip's first camera draw.
         static std::atomic<std::uint64_t> cut_read_flip{~0ull};
         const bool motion = upscale_motion_on();
-        const bool cut_read = !motion && scene_look_pixel_cut(nullptr) && cut_read_flip.load(std::memory_order_relaxed) != hle_video_flip_count();
+        const bool cut_read = !motion && scene_look_pixel_cut(nullptr) &&
+                              (ahead || cut_read_flip.load(std::memory_order_relaxed) != hle_video_flip_count());
         // A plugin taking the frames (plugin API 27, host/render_hooks.h): with
         // no upscaler's motion, the frame's first camera draw's.
-        const bool hooks_read = !motion && render_hooks_on() && !upscale_camera_noted();
+        const bool hooks_read = !motion && render_hooks_on() && (ahead || !upscale_camera_noted());
         // bbhost's own reflections (host/ssr_pass.cpp) the same, with no upscaler's motion: the frame's first draw into
         // the G-buffer (six targets or more) whose vertex stage reads a view block - the scene's depth need not be
         // known for it, as it is not with Upscaling off.
         bool ssr_read = false;
-        if (st == 0 && !motion && !upscale_camera_noted() && s.depth && !s.rect && ssr_pass_on()) {
+        if (st == 0 && !motion && (ahead || !upscale_camera_noted()) && s.depth && !s.rect && ssr_pass_on()) {
             int bound = 0;
             for (int t = 0; t < 8; ++t) bound += s.color[t] != nullptr;
             ssr_read = bound >= 6;
@@ -27581,7 +30381,7 @@ static bool draw_impl(const GpuDraw& d) {
                           meta.buffers.size() <= 16 && upscale_motion_on();
         // The game's reflections given the frame's jitter (ssr_unjitter_locked),
         // in its constants before this stage takes its copy of them.
-        if (st == 1 && pl.ssr && g_upscale.jittered && ssr_unjitter_on()) {
+        if (st == 1 && pl.ssr && (ahead ? upscale_offset_due() : g_upscale.jittered) && ssr_unjitter_on()) {
             if (part) {
                 run_part_stop(kRunStopOrder);
                 return false;
@@ -27764,8 +30564,22 @@ static bool draw_impl(const GpuDraw& d) {
             }
         }
         const bool census_cb = g_draw_census == 2 && st < 2 && meta.buffers.size() <= 16;
+        cb_census::t_stage = st == 0 ? cb_census::kVs : cb_census::kPs;
+        {
+            std::atomic_ref<std::int64_t> cached(pl.cb_candidates[st]);  // the stage's buffers are the pipeline's: once
+            std::int64_t cand = cached.load(std::memory_order_relaxed);
+            if (cand < 0) {
+                cand = g.cb_uniform_dwords && cb_push_on()
+                           ? gcn::cb_uniform_mask(meta.buffers, g.cb_uniform_dwords, st == 0 ? gcn::Stage::Vertex : gcn::Stage::Pixel)
+                           : 0;
+                cached.store(cand, std::memory_order_relaxed);
+            }
+            cb_uniform_cand[st] = static_cast<std::uint32_t>(cand);
+        }
         resolve_stage_buffers(meta, params.user_sgpr, params, buffer_infos, onepass_given ? nullptr : gx_stage[st], cb_exact_bindings(), nullptr,
-                              gate || camera || velo || census_cb ? gate_bases : nullptr);
+                              gate || camera || velo || census_cb ? gate_bases : nullptr, cb_uniform_cand[st], cb_uniform_infos[st],
+                              &cb_uniform_ok[st], cb_uniform_bases[st]);
+        cb_census::t_stage = cb_census::kOther;
         if (census_cb) {
             t_census_cbs[st] = static_cast<std::uint32_t>(std::min<std::size_t>(meta.buffers.size(), 8));
             for (std::uint32_t i = 0; i < t_census_cbs[st]; ++i) {
@@ -27782,20 +30596,39 @@ static bool draw_impl(const GpuDraw& d) {
             t_census_cbs[st] = 0;
         }
         if (camera) {
-            for (std::size_t i = 0; i < meta.buffers.size() && !camera_draw; ++i)
-                camera_draw = upscale_camera_block_locked(gate_bases[i], static_cast<std::uint64_t>(meta.buffers[i].max_dw) * 4);
-            if (cut_read && camera_draw) cut_read_flip.store(hle_video_flip_count(), std::memory_order_relaxed);
+            for (std::size_t i = 0; i < meta.buffers.size() && !camera_draw; ++i) {
+                const std::uint64_t bytes = static_cast<std::uint64_t>(meta.buffers[i].max_dw) * 4;
+                camera_draw = upscale_camera_block_locked(gate_bases[i], bytes, !ahead);
+                if (camera_draw && ahead) {
+                    run->list->place.any = true;
+                    run->list->place.camera = gate_bases[i];
+                    run->list->place.camera_bytes = bytes;
+                }
+            }
+            if (cut_read && camera_draw && !ahead) cut_read_flip.store(hle_video_flip_count(), std::memory_order_relaxed);
             if (!motion) camera_draw = false;  // read for the cutaway or a plugin's frame alone
         }
         // The velocity map's scales, for the upscaler's motion (upscale_pass.cpp).
+        const auto velo_note = [&](int kind, float kx, float ky) {
+            if (ahead) {  // (its frame's, not the one the command processor is in: its splice's to note)
+                ListNotes::Place& at = run->list->place;
+                at.any = true;
+                at.velo = kind;
+                at.velo_base = s.color[0]->base;
+                at.velo_k[0] = kx;
+                at.velo_k[1] = ky;
+            } else {
+                upscale_velo_note_locked(kind, s.color[0]->base, kx, ky);
+            }
+        };
         if (velo && pl.velo == 3) {
-            upscale_velo_note_locked(3, s.color[0]->base, 0.0f, 0.0f);
+            velo_note(3, 0.0f, 0.0f);
         } else if (velo) {
             const std::uint64_t at = gate_bases[pl.velo_cb] + 4ull * pl.velo_dw;
             if (gate_bases[pl.velo_cb] && hle_kernel_va_mapped(at, 8)) {
                 float k[2];
                 std::memcpy(k, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(at)), sizeof(k));
-                upscale_velo_note_locked(pl.velo, s.color[0]->base, k[0], k[1]);
+                velo_note(pl.velo, k[0], k[1]);
             }
         }
         if (digest) t_ring_cb_stage = -1;
@@ -27880,10 +30713,8 @@ static bool draw_impl(const GpuDraw& d) {
                     }
                 }
             }
-            // Straight off the objects: these draws still come through packets,
-            // so `gx_records` (which wants gx_render) is null for them, and
-            // the point is to check what GX gives before anything draws from
-            // it. Sampled draws only, which is enough to count.
+            // Straight off the objects: the LS's records (`gx_records` holds the
+            // set-0 and pixel stages only).
             const GxStageRecords* ls_rec =
                 d.gx_objects && d.gx_objects->records && d.gx_objects->shader[1] ? &d.gx_objects->records->stage[kGxRecordLs] : nullptr;
             if (ls_rec) {
@@ -27908,7 +30739,7 @@ static bool draw_impl(const GpuDraw& d) {
                         if (const std::uint64_t table = place_vertex_table(*d.gx_objects)) {
                             params.vertex_formats[d.gx_objects->vtx_ud] = static_cast<std::uint32_t>(table);
                             params.vertex_formats[d.gx_objects->vtx_ud + 1] = static_cast<std::uint32_t>(table >> 32);
-                            g_tess_ls_table.fetch_add(1, std::memory_order_relaxed);
+                            bump(g_tess_ls_table);
                         }
                     }
                     // While these draws still come through packets the command
@@ -27924,16 +30755,16 @@ static bool draw_impl(const GpuDraw& d) {
                     for (int k = 0; k < 16; ++k) {
                         if (k == tbl || k == tbl + 1) continue;
                         if (!params.vertex_formats[k] && !s.ls_user[k]) continue;
-                        g_tess_ls_slot[k].fetch_add(1, std::memory_order_relaxed);
+                        bump(g_tess_ls_slot[k]);
                         if (params.vertex_formats[k] != s.ls_user[k]) {
-                            g_tess_ls_slot_bad[k].fetch_add(1, std::memory_order_relaxed);
+                            bump(g_tess_ls_slot_bad[k]);
                         }
                     }
                     {
                         // What the LS's user data is made of: its descriptors,
                         // what GX named, and what the command stream holds.
                         static std::atomic<int> logs{0};
-                        if (logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+                        if (logs.load(std::memory_order_relaxed) < 4 && logs.fetch_add(1, std::memory_order_relaxed) < 4) {
                             std::string desc, reg, got;
                             for (std::uint32_t i = 0; i < ls_rec->ndesc && i < 16; ++i) {
                                 char b[24];
@@ -27955,9 +30786,9 @@ static bool draw_impl(const GpuDraw& d) {
                                      d.gx_objects->vtx_valid);
                         }
                     }
-                    g_tess_ls_user_gx.fetch_add(1, std::memory_order_relaxed);
+                    bump(g_tess_ls_user_gx);
                 } else {
-                    g_tess_ls_user_fallback.fetch_add(1, std::memory_order_relaxed);
+                    bump(g_tess_ls_user_fallback);
                 }
             }
         }
@@ -28297,6 +31128,13 @@ static bool draw_impl(const GpuDraw& d) {
     // page-table fallback, where the driver can drop the walks and the V#
     // loads that only fed them. Same bindings, so the sets written above fit.
     GfxPipeline* bind_pl = &pl;
+    // A lean variant whose lifts read uniform buffers draws where each of them has its uniform binding (the first byte on
+    // the device's uniform-offset step: resolve_uniform_forms); elsewhere the stage's translation draws.
+    const auto uniform_fits = [&](const GfxPipeline& v) {
+        if (!((v.cb_uniform[0] & ~cb_uniform_ok[0]) | (v.cb_uniform[1] & ~cb_uniform_ok[1]))) return true;
+        note_uniform_misfit(v, cb_uniform_ok);
+        return false;
+    };
     if (g.cb_lean && any_buffers && all_bound && !pl.tess_native && !pl.gs_native) {  // a native hull or geometry-shader pipeline is its own
         if (!lean_of(pl) && !lean_building_of(pl)) {
             if (run_part_stop(kRunStopPipeline)) return false;
@@ -28304,7 +31142,7 @@ static bool draw_impl(const GpuDraw& d) {
             // A worker builds the variant only while a created fallback can draw
             // meanwhile; otherwise (BBHOST_LEAN_FIRST) it is built here, and the
             // fallback is never created unless a draw lacks a binding.
-            if (g_async_pipelines && pl.pipeline && !g_dump_spirv && !g_token_user_data_check) {
+            if (g_async_pipelines && pl.pipeline && !g_dump_spirv) {
                 queue_lean_variant(pl, lean_key, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes,
                                    ps_sampler_modes, vertex_plan);
             } else {
@@ -28314,15 +31152,48 @@ static bool draw_impl(const GpuDraw& d) {
                 std::atomic_ref<GfxPipeline*>(pl.lean_variant).store(&lean_made, std::memory_order_release);
             }
         }
+        // The sets fit a variant's layout - or, with a set 4 of its own (a particle
+        // LS's constant buffers), its sets 0 and 1 are laid out alike and
+        // set 4 was written for it above.
+        // (Its pushed set may be the uniform layout's: pushed after the bind, for the variant bound.)
+        const auto fits = [&](const GfxPipeline& v) {
+            return v.layout == pl.layout ||
+                   (v.tess_set_layout && !v.tess_native && v.set_layouts[0] == pl.set_layouts[0] && v.set_layouts[1] == pl.set_layouts[1]) ||
+                   (v.uniform_layout != pl.uniform_layout && !v.tess_set_layout && !pl.tess_set_layout && v.set_layouts[0] == pl.set_layouts[0] &&
+                    v.set_layouts[1] == pl.set_layouts[1]);
+        };
         if (GfxPipeline* const lean_now = lean_of(pl)) {
             GfxPipeline& lean = *lean_now;
-            // The sets fit its layout - or, with a set 4 of its own (a particle
-            // LS's constant buffers), its sets 0 and 1 are laid out alike and
-            // set 4 was written for it above.
-            const bool fits = lean.layout == pl.layout || (lean.tess_set_layout && !lean.tess_native && lean.set_layouts[0] == pl.set_layouts[0] &&
-                                                           lean.set_layouts[1] == pl.set_layouts[1]);
-            if (!lean.failed && fits) bind_pl = &lean;
+            if (!lean.failed && fits(lean)) {
+                if (uniform_fits(lean)) {
+                    bind_pl = &lean;
+                } else if (g_cb_storage_lean) {
+                    // A uniform buffer the variant cannot bind as one: its storage lean variant draws, its lifts reading
+                    // every constant buffer as a storage buffer - made at the first such draw, as the lean variant is -,
+                    // and the translation only until it is made.
+                    if (!lean_storage_of(pl) && !lean_storage_building_of(pl)) {
+                        if (run_part_stop(kRunStopPipeline)) return false;
+                        const std::uint64_t storage_key = fnv1a("cb-lean-storage", 15, key);
+                        if (g_async_pipelines && pl.pipeline && !g_dump_spirv) {
+                            queue_lean_variant(pl, storage_key, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims,
+                                               vs_sampler_modes, ps_sampler_modes, vertex_plan, true);
+                        } else {
+                            GfxPipeline& made = gfx_pipeline(s, storage_key, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims,
+                                                             vs_sampler_modes, ps_sampler_modes, true, vertex_plan, true, false, true);
+                            std::atomic_ref<GfxPipeline*>(pl.lean_storage_variant).store(&made, std::memory_order_release);
+                        }
+                    }
+                    if (GfxPipeline* const storage = lean_storage_of(pl);
+                        storage && !storage->failed && fits(*storage) && !(storage->cb_uniform[0] | storage->cb_uniform[1])) {
+                        bind_pl = storage;
+                        if (host_tooling()) bump(g_storage_lean_draws);
+                    }
+                }
+            }
         }
+    }
+    if (bind_pl == &pl && g.cb_uniform_dwords) {
+        if (const GfxPipeline* const v = lean_of(pl); v && v->uniform_refused) note_uniform_refused_draw(pl.name);
     }
     // BBHOST_RUN_COMMIT: why a run part's draw binds a pipeline's fallback variant (the census).
     if (part && bind_pl == &pl && g.cb_lean && !pl.tess_native && !pl.gs_native) {
@@ -28363,7 +31234,8 @@ static bool draw_impl(const GpuDraw& d) {
             const gcn::TranslateResult& meta = st == 0 ? pl.vs.meta() : pl.ps.meta();
             std::vector<VkDescriptorBufferInfo> again;
             params.cb_valid = 0;
-            resolve_stage_buffers(meta, params.user_sgpr, params, again, gx_stage[st], cb_exact_bindings());
+            resolve_stage_buffers(meta, params.user_sgpr, params, again, gx_stage[st], cb_exact_bindings(), nullptr, nullptr, cb_uniform_cand[st],
+                                  cb_uniform_infos[st], &cb_uniform_ok[st], cb_uniform_bases[st]);
             std::copy(again.begin(), again.end(), buffer_infos.begin() + static_cast<std::ptrdiff_t>(stage_first_buffer[st]));
             if (stage_reused[st] && !cb_push_on()) {
                 // This stage took the previous draw's set and params slot, and
@@ -28414,7 +31286,9 @@ static bool draw_impl(const GpuDraw& d) {
             if (!meta.buffers.empty()) bound = bound && stage_params[st].cb_valid == (1u << meta.buffers.size()) - 1;
         }
         GfxPipeline* const lean = lean_of(pl);
-        if (bound && any_buffers && g.cb_lean && lean && !lean->failed && handle_of(*lean) && lean->layout == pl.layout) {
+        if (bound && any_buffers && g.cb_lean && lean && !lean->failed && handle_of(*lean) && uniform_fits(*lean) &&
+            (lean->layout == pl.layout || (lean->uniform_layout != pl.uniform_layout && !lean->tess_set_layout && !pl.tess_set_layout &&
+                                           lean->set_layouts[0] == pl.set_layouts[0] && lean->set_layouts[1] == pl.set_layouts[1]))) {
             bind_pl = lean;
             g_skip_rebuilds_lean.fetch_add(1, std::memory_order_relaxed);
         }
@@ -28427,31 +31301,35 @@ static bool draw_impl(const GpuDraw& d) {
         ++bind_pl->draws;
         if (gx_records) ++bind_pl->gx_draws;
     }
-    if (d.gx_token) {
-        if (!part) ++bind_pl->token_draws;
-        // Against the variant that draws, fallback variants included: unnamed
-        // user-data slots it reads whose register value is not 0.
-        for (int st = 0; g_token_user_data_check && st < 2; ++st) {
-            const std::uint32_t reads = bind_pl->table_reads[st] & ~stage_named[st] & 0xffff;
-            std::uint32_t stale = 0;
-            for (int k = 0; k < 16; ++k) {
-                if (((reads >> k) & 1) && stage_params[st].user_sgpr[k]) stale |= 1u << k;
+    if (d.gx_token && !part) ++bind_pl->token_draws;
+    CapturePtr capture_session;
+    // (test) BBHOST_CAPTURE_PAST_RANGE=1: of the matching draws, only one whose constant offsets into a buffer the lifts read
+    // as a uniform buffer pass its V#'s range (what reads 0 there: the storage lean variant's lift, or, with
+    // BBHOST_CB_RANGE_CHECK=1, the uniform one's); such a draw that was no candidate arms the next of its pipeline (above).
+    bool past = false;
+    if (capture_past_range) {
+        static const std::string want = [] {
+            const char* e = std::getenv("BBHOST_CAPTURE_DRAW");
+            return std::string(e ? e : "");
+        }();
+        if (!want.empty() && pl.name.compare(0, want.size(), want) == 0) {
+            for (int st = 0; st < 2 && !past; ++st) {
+                const gcn::TranslateResult& meta = st == 0 ? pl.vs.meta() : pl.ps.meta();
+                for (std::size_t i = 0; i < meta.buffers.size() && i < 32 && !past; ++i)
+                    if (((cb_uniform_cand[st] >> i) & 1) && stage_params[st].cb_stride[i] < meta.buffers[i].max_dw) past = true;
             }
-            bump(g_token_bound_checked, 1);
-            if (stale) {
-                bump(g_token_bound_stale, 1);
-                if (!bind_pl->lean) bump(g_token_bound_stale_fallback, 1);
-            }
+            if (past && !capture) capture_armed.store(true, std::memory_order_relaxed);
         }
     }
-    CapturePtr capture_session;
-    if (capture) {
+    const bool capture_this = capture && (!capture_past_range || past);
+    if (capture_this && capture_past_range) capture_armed.store(false, std::memory_order_relaxed);
+    if (capture_this) {
         CaptureDraw cd;
         cd.pipeline = pl.name;
         cd.lean = bind_pl != &pl;
         cd.flip = hle_video_flip_count();
         cd.draw_index = g.draws.load();
-        cd.source = d.gx_token ? "token" : "packets";
+        cd.source = d.gx_token ? "token" : "gx";
         for (int st = 0; st < 2; ++st) {
             CaptureStage& cs = cd.stages[st];
             // Bindings as the sets were written, modules as bound: the lean
@@ -28464,6 +31342,8 @@ static bool draw_impl(const GpuDraw& d) {
             cs.images = &stage_images[st];
             const auto first = buffer_infos.begin() + static_cast<std::ptrdiff_t>(stage_first_buffer[st]);
             cs.buffers.assign(first, first + static_cast<std::ptrdiff_t>(cs.meta->buffers.size()));
+            cs.uniform_layout = bind_pl->uniform_layout;
+            cs.cb_uniform = bind_pl->cb_uniform[st];
         }
         cd.gs_spirv = bind_pl->gs.module ? &bind_pl->gs.meta().spirv : nullptr;
         cd.fetch_words = fetch_words.empty() ? nullptr : &fetch_words;
@@ -28584,18 +31464,25 @@ static bool draw_impl(const GpuDraw& d) {
         if (run_part_stop(kRunStopOrder)) return false;
         copy_versions_put_in_place_locked(kCvStraddle);
     }
+    // Stage 4b.1b's list mode: what it samples, noted for its splice in every
+    // mode - an image that owes a clear by then is cleared before the draw,
+    // which is drawn in order for it (samples_owed_clear_locked) - with the
+    // lazy barriers' hazards, asked at that place too.
+    if (run && run->list) {
+        for (int st = 0; st < 2; ++st) {
+            for (const StageImages::Image& im : stage_images[st].images) {
+                if (im.resolved) run->list->note_sampled(image_base(im));
+            }
+        }
+    }
     // Lazy pass barriers: what this draw samples against the targets written
     // since the last barrier, and noted for the passes after it.
     bool sample_hazard = false;
-    if (g_lazy_barriers) {
+    if (g_lazy_barriers && !(run && run->list)) {
         for (int st = 0; st < 2; ++st) {
             for (const StageImages::Image& im : stage_images[st].images) {
                 if (!im.resolved) continue;
                 const std::uint64_t base = image_base(im);
-                if (run && run->list) {  // stage 4b.1b: the hazards at its splice's place, not this one's
-                    run->list->note_sampled(base);
-                    continue;
-                }
                 if (g_hazards.owed && g_hazards.written.count(base)) sample_hazard = true;
                 // A run part's draw notes it for its join (BBHOST_RUN_COMMIT).
                 if (part) run_note_sampled(*run, base);
@@ -28662,25 +31549,10 @@ static bool draw_impl(const GpuDraw& d) {
             }
             sampled_all = nsampled < 64;  // else (more than fit): the scan below as it was
         };
-        // The list's targets as g_rts holds them, found once for each entry
-        // while no target is made, dropped or replaced (g_rt_gen, which
-        // target_image's memo relies on too): a map lookup for every entry at
-        // every draw was 2.7% of the command processor at the Central Yharnam
-        // lamp.
-        static std::vector<RtImage*> rts;
-        static std::uint64_t rts_gen = 0, rts_list = 0;
-        if (rts_gen != g_rt_gen || rts_list != g_view_clear_list_gen || rts.size() > g_view_clear_list.size()) {
-            rts.clear();
-            rts_gen = g_rt_gen;
-            rts_list = g_view_clear_list_gen;
-        }
-        for (std::size_t i = rts.size(); i < g_view_clear_list.size(); ++i) {
-            auto it = g_rts.find(g_view_clear_list[i]);
-            rts.push_back(it == g_rts.end() ? nullptr : &it->second);
-        }
+        const std::vector<RtImage*>& rts = owed_clear_targets_locked();
         for (std::size_t i = 0; i < g_view_clear_list.size(); ++i) {
-            RtImage* rp = rts_gen == g_rt_gen ? rts[i] : nullptr;
-            if (rts_gen != g_rt_gen) {  // a clear made below changed the targets: look the rest up
+            RtImage* rp = g_owed_rts_gen == g_rt_gen ? rts[i] : nullptr;
+            if (g_owed_rts_gen != g_rt_gen) {  // a clear made below changed the targets: look the rest up
                 auto it = g_rts.find(g_view_clear_list[i]);
                 rp = it == g_rts.end() ? nullptr : &it->second;
             }
@@ -28780,7 +31652,11 @@ static bool draw_impl(const GpuDraw& d) {
     // shader 3fe9e964: the gloss, the depth, the normals, the specular colour, its occlusion, its cube-map specular)
     // and the scene the light composite writes (8747a367+32e47788) are noted, and the pass runs at the first draw
     // after that composite - in order, as the upscaler's work is.
-    if (ssr_pass_on()) {
+    // (A pool's draw notes nothing, ahead of its frame: the composite and the ambient pass are their runs' first draws,
+    // made in order, and its splice asks whether the pass is due before it.)
+    if (ssr_pass_on() && run && run->list) {
+        run->list->place.any = run->list->place.reflections = true;
+    } else if (ssr_pass_on()) {
         if (s.depth && s.color[5]) {  // a G-buffer draw: its targets by role (gbuffer_targets_learn), and its depth
             ssr_pass_note_gbuffer(g_gb_targets[0].load(std::memory_order_relaxed), g_gb_targets[1].load(std::memory_order_relaxed),
                                   g_gb_targets[3].load(std::memory_order_relaxed), s.depth->base);
@@ -28814,7 +31690,27 @@ static bool draw_impl(const GpuDraw& d) {
     // frames (plugin API 27, host/render_hooks.h) the same call with no
     // upscaler - but never the velocity map's work.
     const bool upscale_motion = upscale_motion_on();
-    if (upscale_motion || render_hooks_on()) {
+    // A pool's draw is recorded ahead of its frame: whether the velocity map's copy, TAA's particle mask or the upscaler
+    // itself is due at its place cannot be said here - asked of the frame the command processor is in, a draw that comes
+    // first in its own frame passed for one that comes after. So the draws they come before are made at their places, and
+    // the rest note nothing (the scene, its depth and glow: their runs' first draws do, in order).
+    const bool frame_ahead = run && run->list;
+    if (frame_ahead && (upscale_motion || render_hooks_on())) {
+        const std::uint64_t scene_base = g_upscale.scene;
+        const bool writes_scene = scene_base && s.color[0] && s.color[0]->base == scene_base;
+        bool asks = upscale_motion && pl.velo == 4;
+        if (writes_scene) {
+            asks = asks || pl.gs.module || pl.gs_native || (in.prim == 9 && (in.blend[0] & (1u << 30)));  // (below: fx_patches)
+        } else if (scene_base) {
+            for (int st = 0; st < 2 && !asks; ++st) {
+                for (const StageImages::Image& im : stage_images[st].images) asks |= im.resolved && image_base(im) == scene_base;
+            }
+        }
+        if (asks) {
+            run_part_stop(kRunStopOrder);
+            return false;
+        }
+    } else if (upscale_motion || render_hooks_on()) {
         // The velocity map, before the frame's first pass of it draws (its
         // clear, when no camera pass covers it) and before the motion blur's
         // dilation spreads it (the copy the motion reads) - once a frame each.
@@ -28849,6 +31745,11 @@ static bool draw_impl(const GpuDraw& d) {
                     scene_base = b;
                     depth_base = 0;
                 }
+                if (scene_look_colour_8bit()) {
+                    const RtImage* named = find_render_target(b);
+                    u.scene_w = named ? named->width : 0;
+                    u.scene_h = named ? named->height : 0;
+                }
                 break;
             }
         }
@@ -28863,7 +31764,7 @@ static bool draw_impl(const GpuDraw& d) {
         // blends into the scene before them as a triangle list (b28f5a56+),
         // and stays out: what a layer that large adds would count as particles.
         const bool fx_patches = in.prim == 9 && (in.blend[0] & (1u << 30));
-        if (writes_scene && (pl.gs.module || pl.gs_as_vs || fx_patches) && upscale_particles_copy_due(scene_base)) {
+        if (writes_scene && (pl.gs.module || pl.gs_native || fx_patches) && upscale_particles_copy_due(scene_base)) {
             if (part) {
                 run_part_stop(kRunStopOrder);
                 return false;
@@ -28907,10 +31808,21 @@ static bool draw_impl(const GpuDraw& d) {
             // another target's, an 8-bit one, until YEBIS's copy names the
             // new scene: the upscaler ran on it and blitted its picture back
             // into it - other surfaces' colours broken. Forgotten instead.
-            if (scene && scene->format != VK_FORMAT_R16G16B16A16_SFLOAT && scene->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
-                scene->format != VK_FORMAT_R32G32B32A32_SFLOAT) {
-                host_log("upscaler: 0x%llx is format %d now, not the scene; waiting for YEBIS's copy to name it",
-                         static_cast<unsigned long long>(scene_base), static_cast<int>(scene->format));
+            // Under a plugin's 8-bit colour (the Bloodborne PS1's: scene-rgba8
+            // makes the scene's targets RGBA8) the scene is an 8-bit target
+            // itself: it was forgotten here every frame, so nothing after this
+            // point ran - no upscaler, and no frame generation, whose motion
+            // and HUD-less picture are made from here (Kyo, 2026-12-21). There
+            // an RGBA8 target of the size YEBIS's copy last sampled is the
+            // scene; another size at its address is the rebuild's case still.
+            const bool scene_8bit = scene && scene->format == VK_FORMAT_R8G8B8A8_UNORM && scene_look_colour_8bit() &&
+                                    scene->width == u.scene_w && scene->height == u.scene_h;
+            if (scene && !scene_8bit && scene->format != VK_FORMAT_R16G16B16A16_SFLOAT &&
+                scene->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 && scene->format != VK_FORMAT_R32G32B32A32_SFLOAT) {
+                static std::atomic<int> logs{0};
+                if (logs.fetch_add(1, std::memory_order_relaxed) < 16)
+                    host_log("upscaler: 0x%llx is format %d now, not the scene; waiting for YEBIS's copy to name it",
+                             static_cast<unsigned long long>(scene_base), static_cast<int>(scene->format));
                 scene_base = 0;
                 depth_base = 0;
                 scene = nullptr;
@@ -28921,19 +31833,30 @@ static bool draw_impl(const GpuDraw& d) {
                     run_part_stop(kRunStopOrder);
                     return false;
                 }
-                const bool ran = upscale_pass_run_locked(*scene, *depth, u.jittered ? u.jx : 0.0f, u.jittered ? u.jy : 0.0f,
-                                                         u.glow ? find_render_target(u.glow) : nullptr);
+                const frame_offsets::Offset now = u.jittered ? upscale_offset_now() : frame_offsets::Offset{};
+                const bool ran = upscale_pass_run_locked(*scene, *depth, now.x, now.y, u.glow ? find_render_target(u.glow) : nullptr);
                 u.done_write = scene->last_write;
                 if (ran) u.ran_flip = hle_video_flip_count() + 1;
-                ++u.frame;
+                // The next frames' offsets, by the frames' numbers: the pool
+                // records their draws already (host/frame_offsets.h).
                 // The jitter's phases follow the ratio of the output to the
                 // render size (render scale), 1:1 otherwise.
                 RenderScale rs;
                 const bool scaled = render_scale_on(&rs) && scene->width == rs.render_w && scene->height == rs.render_h;
-                if (scaled)
-                    upscaler_jitter_sized(upscaler_method(), rs.render_w, rs.output_w, u.frame, &u.jx, &u.jy);
-                else
-                    upscaler_jitter(upscaler_method(), 0, scene->width, scene->height, u.frame, &u.jx, &u.jy);
+                const int method = upscaler_method();
+                const UpscaleFrame::OffsetsFor what = scaled ? UpscaleFrame::OffsetsFor{method, rs.render_w, rs.output_w, 0, 0}
+                                                             : UpscaleFrame::OffsetsFor{method, 0, 0, scene->width, scene->height};
+                const std::uint32_t frame = textures_frame();
+                frame_offsets::set_ahead(g_upscale_offsets, frame, !(what == u.offsets_for), [&](std::uint32_t f) {
+                    frame_offsets::Offset o;
+                    if (scaled)
+                        upscaler_jitter_sized(method, rs.render_w, rs.output_w, f, &o.x, &o.y);
+                    else
+                        upscaler_jitter(method, 0, scene->width, scene->height, f, &o.x, &o.y);
+                    return o;
+                });
+                u.offsets_for = what;
+                g_upscale_offsets.get(frame + 1, u.last_offset);
                 u.jittered = false;
             }
         }
@@ -28962,7 +31885,10 @@ static bool draw_impl(const GpuDraw& d) {
     // the output-size depth the 3D never draws into: every box passed, the
     // game culled nothing, and Central Yharnam's frame drew ~1240 draws where
     // TAA at the same sizes draws ~940.
-    else if (scene_look_camera() || render_scale_on()) {
+    // (Not the reflections' else: with bbhost's own pass on, BBHOST_SSR_OWN=1,
+    // YEBIS's copy took that branch and the scene was never learned here. The
+    // block above learns both when it runs.)
+    if (!frame_ahead && !(upscale_motion || render_hooks_on()) && (scene_look_camera() || render_scale_on())) {
         UpscaleFrame& u = g_upscale;
         if (pl.name == "0b0acf50+ccbf44a6") {
             for (const StageImages::Image& im : stage_images[1].images) {
@@ -28997,15 +31923,48 @@ static bool draw_impl(const GpuDraw& d) {
     // (Not while a plugin's page is up in the game's dialog, itself the
     // game's 2D: plugins_frame holds the game's HUD option off instead.)
     const bool hud_hidden = scene_look_hud_hidden() && !plugin_dialog::up();
-    if ((upscale_pass_hudless_due_locked() || dither || hud_hidden || hud_hide_held_locked()) && s.color[0]) {
-        static std::uint64_t hud_target = 0;
+    // (A pool's draw, ahead of its frame, cannot ask whether the picture is due: with frame generation on it is, there.)
+    if ((upscale_pass_hudless_due_locked() || dither || hud_hidden || hud_hide_held_locked() || (frame_ahead && framegen_active())) &&
+        s.color[0]) {
+        static std::atomic<std::uint64_t> hud_target{0};
         // The target's last write (RtImage::last_write) as the display
         // buffer's pass read it: a write since is the next frame's.
         static std::uint64_t shown_write = 0;
-        static bool target_written = false, hud_begun = false;
+        // (Read by a run part's draws too, on the run's workers: below.)
+        static std::atomic<bool> target_written{false}, hud_begun{false};
         const std::uint64_t dst = s.color[0]->base;
+        // All of this is one frame's story told in order - the picture written,
+        // the HUD's first draw, the display buffer's pass - and a forked run's
+        // parts are recorded side by side: the HUD's first draw on one worker
+        // while the post chain's last pass into the same target was still
+        // another's to record took the target for unwritten, went by without
+        // its copy, and the frame's HUD-less picture was then the target as the
+        // display buffer's pass read it, the HUD in it - one frame AMD took the
+        // HUD out of, the next one not (v0.2.40 made YEBIS's and Scaleform's
+        // draws GX's records, which the runs take; Kyo, 2026-12-21: black
+        // flashes with Frame generation on). So in a part the display buffer's
+        // pass, and every draw into the HUD's target until the HUD has begun,
+        // stop the part and are made in their order; the HUD's own draws after
+        // its first go on in their parts. Only while one of the four above is
+        // wanted (BBHOST_FG_HUD_ORDER=0: as before).
+        static const bool hud_order = [] {
+            const char* e = std::getenv("BBHOST_FG_HUD_ORDER");
+            const bool off = e && e[0] == '0';
+            if (off) host_log("framegen: BBHOST_FG_HUD_ORDER=0 - a run part's draws into the HUD's target judged as they are recorded, as before");
+            return !off;
+        }();
+        // A pool's draw into either is made at its place too, wherever the frame the command processor is in stands: a
+        // HUD begun there is the frame before's.
+        if (frame_ahead && hud_order && (dst == hud_target.load(std::memory_order_relaxed) || hle_video_is_display_buffer(dst))) {
+            run_part_stop(kRunStopOrder);
+            return false;
+        }
         if (hle_video_is_display_buffer(dst)) {
             if (s.rect) {
+                if (part && hud_order) {
+                    run_part_stop(kRunStopOrder);
+                    return false;
+                }
                 RtImage* shown = nullptr;
                 for (const StageImages::Image& im : stage_images[1].images) {
                     if (!im.resolved) continue;
@@ -29028,7 +31987,11 @@ static bool draw_impl(const GpuDraw& d) {
                         run_part_stop(kRunStopOrder);
                         return false;
                     }
-                    upscale_pass_hudless_locked(*shown);
+                    // (A copy into the target left unmade, BBHOST_COPY_ELIDE:
+                    // the pass reads the picture in the copy's source, and the
+                    // target's own image still holds an older frame's.)
+                    RtImage* const unmade = copy_elide_live() ? copy_elide_source_locked(*shown) : nullptr;
+                    upscale_pass_hudless_locked(unmade ? *unmade : *shown);
                     static bool told = false;
                     if (!told)
                         host_log("framegen: a frame with no HUD drawn (flip %llu): the HUD's target 0x%llx as the display buffer's pass reads it "
@@ -29049,7 +32012,19 @@ static bool draw_impl(const GpuDraw& d) {
                     if (RtImage* t = hud_target ? find_render_target(hud_target) : nullptr) hud_hide_restore_locked(*t);
                 }
                 if (!hud_hidden) hud_hide_release_locked();  // shown again: the copy given back
-                if (upscale_pass_hudless_due_locked()) upscale_pass_hudless_bind_locked(dst, s.color[0]->width, s.color[0]->height);
+                if (upscale_pass_hudless_due_locked()) {
+                    // Where the frames' HUD-less pictures came from, every 600 of them.
+                    static std::uint64_t at_hud = 0, at_pass = 0, none = 0;
+                    ++(!upscale_pass_hudless_copied_locked() ? none : hud_begun.load(std::memory_order_relaxed) ? at_hud : at_pass);
+                    if ((at_hud + at_pass + none) % 600 == 0) {
+                        host_log("framegen: the last 600 frames' HUD-less pictures: %llu taken at the HUD's first draw, %llu as the display buffer's "
+                                 "pass read the target (no HUD draw seen), %llu not taken",
+                                 static_cast<unsigned long long>(at_hud), static_cast<unsigned long long>(at_pass),
+                                 static_cast<unsigned long long>(none));
+                        at_hud = at_pass = none = 0;
+                    }
+                    upscale_pass_hudless_bind_locked(dst, s.color[0]->width, s.color[0]->height);
+                }
             }
             target_written = false;
             hud_begun = false;
@@ -29063,6 +32038,10 @@ static bool draw_impl(const GpuDraw& d) {
             // copy, which no draw here sees: only the HUD's triangles were,
             // so no HUD-less picture was ever taken and frame generation never
             // generated. So any write since the display buffer's pass counts.
+            if (part && hud_order && !hud_begun.load(std::memory_order_relaxed)) {
+                run_part_stop(kRunStopOrder);
+                return false;
+            }
             if (s.prim != 4 || s.color[0]->last_write != shown_write) target_written = true;
             if (s.prim == 4 && target_written && !hud_begun) {
                 if (part) {
@@ -29106,11 +32085,6 @@ static bool draw_impl(const GpuDraw& d) {
             return false;
         }
     } else {
-        // Stage 7's compare (mw_compare.cpp): a records' draw keeps its targets' contents aside first; one it cannot is
-        // not drawn (today's is, alone).
-        if (MwCompare* const mc = t_mw_compare) [[unlikely]] {
-            if (!mw_compare_at_pass_locked(*mc, s.color, s.depth, s.depth_control, s.ps_va, stage_images)) return true;
-        }
         g_pass_profile_name = &bind_pl->profile_name;
         begin_pass(s, pass_key(s), sample_hazard);
         if (feedback_census_on()) note_feedback_loops(s, stage_images, 2, bind_pl->name);
@@ -29338,18 +32312,42 @@ static bool draw_impl(const GpuDraw& d) {
     cmds.bind_sets(draw_layout, sets, set_cache_on() ? params_offsets : nullptr, bind_pl->vs.meta().bindless);
     if (tess_set && bind_pl == set4_pl) cmds.bind_stage_set(draw_layout, kTessNativeSet, tess_set, tess_set_dynamic, tess_set_offsets);
     if (cb_push_on() && any_buffers) {
-        // The draw's constant buffers, each bound over its own range.
+        // The draw's constant buffers, each bound over its own range - a lift's uniform buffers (the bound variant's
+        // cb_uniform) at their uniform slots, from their first byte.
         std::uint32_t bindings[2 * gcn::kMaxBuffers];
         VkDescriptorBufferInfo ranges[2 * gcn::kMaxBuffers];
-        std::uint32_t n = 0;
+        std::uint32_t n = 0, uniform_bits = 0;
+        const bool uniform_layout = bind_pl->uniform_layout;
         for (int st = 0; st < 2; ++st) {
             const gcn::TranslateResult& meta = st == 0 ? pl.vs.meta() : pl.ps.meta();
+            const std::uint32_t uniform = bind_pl->cb_uniform[st];
+            // The uniform layout numbers each kind on its own (gcn::cb_binding_in_layout): the stage's uniform buffers from
+            // its first uniform slot, its storage buffers from its first storage slot, both in buffer order.
+            std::uint32_t next_uniform = st == 0 ? gcn::kCbUniformFirstVs : gcn::kCbUniformFirstPs;
+            std::uint32_t next_storage = st == 0 ? gcn::kBindingStorageBuffer0 : gcn::kCbStorageFirstPs;
+            const VkDescriptorBufferInfo* const storage_infos = buffer_infos.data() + stage_first_buffer[st];
             for (std::size_t i = 0; i < meta.buffers.size() && n < 2 * gcn::kMaxBuffers; ++i, ++n) {
-                bindings[n] = meta.buffers[i].binding;
-                ranges[n] = buffer_infos[stage_first_buffer[st] + i];
+                if ((uniform >> i) & 1) {
+                    bindings[n] = next_uniform++;
+                    ranges[n] = cb_uniform_infos[st][i];
+                    uniform_bits |= 1u << n;
+                } else {
+                    bindings[n] = uniform_layout ? next_storage++ : meta.buffers[i].binding;
+                    ranges[n] = storage_infos[i];
+                }
             }
         }
-        cmds.push_buffers(draw_layout, bindings, ranges, n);
+        if (uniform_bits) {
+            if (host_tooling()) note_uniform_draw(uniform_bits);  // the exit report's count (with BBHOST_TOOLING=1)
+            if (uniform_compare_on()) {
+                for (int st = 0; st < 2; ++st) {
+                    const std::uint32_t u = bind_pl->cb_uniform[st];
+                    if (u) uniform_compare(st == 0 ? pl.vs.meta() : pl.ps.meta(), u, stage_params[st], cb_uniform_infos[st],
+                                           buffer_infos.data() + stage_first_buffer[st], cb_uniform_bases[st]);
+                }
+            }
+        }
+        cmds.push_buffers(draw_layout, bindings, ranges, n, uniform_bits);
     }
     draw_stamp.to(kRenderCostBindCmds);
     // Viewport: screen = offset + ndc * scale (y scale is negative on GCN for a y-down framebuffer).
@@ -29403,20 +32401,42 @@ static bool draw_impl(const GpuDraw& d) {
     vp.maxDepth = std::clamp(vp.maxDepth, 0.0f, 1.0f);
     // The upscaler's jitter (UpscaleFrame): a camera draw into the G-buffer's
     // depth, while the upscaler runs.
-    if (camera_draw && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect && scene_3d_target(s) && upscale_jitter_on() &&
-        g_upscale.ran_flip &&
-        hle_video_flip_count() + 1 - g_upscale.ran_flip <= 8 && upscaler_method()) {
-        vp.x += upscale_jitter_sign() * g_upscale.jx;
-        vp.y += upscale_jitter_sign() * g_upscale.jy;
-        g_upscale.jittered = true;
-        g_upscale.moved_x = upscale_jitter_sign() * g_upscale.jx;
-        g_upscale.moved_y = upscale_jitter_sign() * g_upscale.jy;
-        g_upscale.vp_w = std::fabs(vp.width);
-        g_upscale.vp_h = std::fabs(vp.height);
+    if (camera_draw && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect) {
+        const bool ahead = run && run->list;
+        if (scene_3d_target(s) && upscale_jitter_on()) {
+            float dx = 0.0f, dy = 0.0f;
+            const bool moved = upscale_offset_due();
+            if (moved) {
+                // A pool's draw takes the offset of the frame it was called in - the command processor's frame may be the
+                // one before - and its splice asks whether that is the one at its place (host/frame_offsets.h).
+                frame_offsets::Offset o;
+                if (!ahead) {
+                    o = upscale_offset_now();
+                } else if (!g_upscale_offsets.get(run->list->call_frame, o)) {
+                    run_part_stop(kRunStopOrder);
+                    return false;
+                }
+                dx = upscale_jitter_sign() * o.x;
+                dy = upscale_jitter_sign() * o.y;
+                vp.x += dx;
+                vp.y += dy;
+                if (!ahead) upscale_offset_drawn_locked(dx, dy, vp);
+            }
+            if (ahead) {
+                run->list->place.any = run->list->place.offset = true;
+                run->list->place.dx = dx;
+                run->list->place.dy = dy;
+            }
+        }
+        // The G-buffer's viewport, the jitter in it: the characters' capture
+        // draws their motion through it (upscale_pass.cpp).
+        if (ahead) {
+            run->list->place.any = run->list->place.viewport = true;
+            run->list->place.vp = vp;
+        } else {
+            upscale_capture_viewport_locked(vp);
+        }
     }
-    // The G-buffer's viewport, the jitter in it: the characters' capture
-    // draws their motion through it (upscale_pass.cpp).
-    if (camera_draw && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect) upscale_capture_viewport_locked(vp);
     // BBHOST_CUBE_TRACE=1 (a test): the draws into a cube's faces (a 6-layer
     // colour target) - their clip control, path, depth clamp and z mapping.
     static const bool cube_trace = [] {
@@ -29536,12 +32556,52 @@ static bool draw_impl(const GpuDraw& d) {
         // Stage 7 (host/mw_native.h): a middleware draw's indices - its library's bytes, final at the call (YEBIS's
         // IASetIndexBuffer keeps the address alone: no object to prove them by, so by their bytes) - from their copy
         // (mw_copies.cpp: made once), bound as a handle's copy is.
-        if (!by_handle && t_mw_draw && !d.indirect_va && index_bytes && index_bytes <= (1u << 16) && !(run && run->list)) {
+        if (!by_handle && (t_mw_draw || (t_mw_lib == mw_native::kWrapper && mw_native::wrapper_known() == 1)) && !d.indirect_va &&
+            index_bytes && index_bytes <= (1u << 16) && !(run && run->list)) {
             Located c;
-            if (mw_copies::make_locked(d.index_va, static_cast<std::uint32_t>(index_bytes), c)) {
+            // (BBHOST_MW_COPIES=0, or none made: copied as the draw records, as its vertex records are.)
+            if (mw_copies::make_locked(d.index_va, static_cast<std::uint32_t>(index_bytes), c, true) ||
+                (!mw_copies::on() && shadow_snapshot_known_locked(d.index_va, index_bytes, c, true))) {
                 loc = c;
                 by_handle = true;
                 bump(g_mw_index_known);
+            }
+        }
+        // Vertex data as recorded (host/vertex_recorded.h): an index range of GX's data that changes - its buffer's renamed
+        // copy in the upload heap, or a dynamic index buffer's own memory - copied into the vertex stream as the draw
+        // records (a committed draw's from the heap, by the pool into its arena), bound as a handle's copy is.
+        const GxDrawObjects* const igo = d.gx_objects;
+        const int idx_owner = !igo || !igo->ib_obj || t_mw_draw                    ? kOwnNone
+                              : igo->ib_kind == vtx_recorded::kIbRenamed          ? (recorded_in_heap(d.index_va, index_bytes) ? kOwnHeap : kOwnStatic)
+                              : igo->ib_kind == vtx_recorded::kIbDynamic          ? kOwnDynamic
+                              : igo->ib_handle && index_result != gxvk::kFalls     ? kOwnHandleFell
+                                                                                   : kOwnStatic;
+        const int idx_cls = d.indirect_va || !index_bytes || vertex_recorded_mode() == vtx_recorded::Mode::kOff ? -1
+                            : idx_owner == kOwnHeap                                                         ? vtx_recorded::kClassHeap
+                            : idx_owner == kOwnDynamic                                                      ? vtx_recorded::kClassDynamic
+                                                                                                            : -1;
+        bool idx_recorded = false;
+        // An indirect draw's indices in a dynamic buffer (their count unknown here) are read in place when it runs: a
+        // copy-back into the buffer is left to the GPU until this recording has run.
+        if (d.indirect_va && idx_owner == kOwnDynamic && vertex_recorded_on() && !run_part()) {
+            const std::uint64_t end = gx_buffer_end(d.index_va);
+            recorded_read_in_place_locked(d.index_va, end > d.index_va ? end - d.index_va : 4096, vtx_recorded::kInPlaceIndirect);
+        }
+        if (!by_handle && idx_cls >= 0 && vertex_recorded_on()) {
+            Located c;
+            if (run && run->list) {
+                // (A dynamic buffer's indices stop a commit: the highest of them, which sets how much of its vertex records
+                // the commit copies, is what the copy-backs before the draw make it - 0.7% of the index ranges.)
+                idx_recorded = idx_cls == vtx_recorded::kClassHeap && list_index_snapshot(d.index_va, index_bytes, c, *run->list);
+            } else {
+                idx_recorded = shadow_copy_recorded_locked(idx_cls, true, d.index_va, index_bytes, c);
+                if (!idx_recorded && run_part_stopped()) return false;  // (a run part's draw: in order)
+                if (!idx_recorded && idx_cls == vtx_recorded::kClassDynamic)
+                    recorded_read_in_place_locked(d.index_va, index_bytes, vtx_recorded::kInPlaceFell);
+            }
+            if (idx_recorded) {
+                loc = c;
+                by_handle = true;
             }
         }
         if (!by_handle && run && run->list && run_part_stop(kRunStopIndex)) return false;  // stage 4b.1b: its indices by handle only
@@ -29577,7 +32637,7 @@ static bool draw_impl(const GpuDraw& d) {
             if (run_part_stop(kRunStopIndex)) return false;
             // In no import: the indices from a copy (host/import_fallback.h).
             Located fb;
-            if (import_fallback::served(static_cast<import_fallback::Choice>(shadow_import_fallback_locked(d.index_va, index_bytes, index_bytes, fb))))
+            if (import_fallback::served(static_cast<import_fallback::Choice>(shadow_import_fallback_locked(d.index_va, index_bytes, index_bytes, fb, true))))
                 loc = fb;
         }
         if (!loc.buffer) {
@@ -29585,6 +32645,19 @@ static bool draw_impl(const GpuDraw& d) {
             if (logs.fetch_add(1) < 4) host_log("render: index buffer 0x%llx not in imported memory", static_cast<unsigned long long>(d.index_va));
             draw_failed(kFailIndexBuffer);
             return false;
+        }
+        // The census of what holds the range and how it was served (vertex_owner_report_locked), and the compare.
+        if (!run_part()) {
+            const int idx_served = idx_recorded                                           ? kServedRecorded
+                                   : by_handle && index_result == gxvk::kFalls             ? kServedHandle
+                                   : by_handle                                             ? kServedSnapshot  // (the middleware's copy by content)
+                                   : version == kCopyVersionInside                         ? kServedVersion
+                                   : index_why == kLocServed || index_why == kLocTwin      ? kServedMirror
+                                                                                           : kServedInPlace;
+            if (idx_served == kServedHandle) bump(g_vtx_by_handle[1]);
+            else bump(g_vtx_owner[1][idx_owner][idx_served]);
+            if (idx_cls >= 0 && vertex_recorded_compare() && !(run && run->list))
+                recorded_compare_locked(idx_cls, true, d.index_va, index_bytes, idx_served, loc);
         }
         if (slow_diag::on())
             slow_idx_where = by_handle                                           ? slow_diag::kIdxHandle
@@ -29597,8 +32670,9 @@ static bool draw_impl(const GpuDraw& d) {
         if (glitch_watching_draw()) glitch_watch_read_locked(d.index_va, static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2), 1);
         const VkIndexType itype = d.index_type == 1 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
         if (digest) {
-            t_run_digest.index_buffer = loc.buffer;
-            t_run_digest.index_offset = loc.offset;
+            // A copy as recorded lies elsewhere in a commit and its draw in order: the guest address it copied stands for it.
+            t_run_digest.index_buffer = idx_recorded ? VK_NULL_HANDLE : loc.buffer;
+            t_run_digest.index_offset = idx_recorded ? d.index_va : loc.offset;
             t_run_digest.index_type = static_cast<std::uint32_t>(itype);
         }
         if (rs.index_buffer != loc.buffer || rs.index_offset != loc.offset || rs.index_type != itype) {
@@ -29609,7 +32683,12 @@ static bool draw_impl(const GpuDraw& d) {
         }
     }
     if (use_vertex_input) {
-        cmds.vertex_buffers(static_cast<std::uint32_t>(vertex_input.bindings.size()), vertex_input.buffer, vertex_input.offset);
+        VkDeviceSize strides[16] = {};
+        if (pl.dynamic_stride) {
+            for (std::size_t k = 0; k < vertex_input.bindings.size() && k < 16; ++k) strides[k] = vertex_input.bindings[k].stride;
+        }
+        cmds.vertex_buffers(static_cast<std::uint32_t>(vertex_input.bindings.size()), vertex_input.buffer, vertex_input.offset,
+                            pl.dynamic_stride ? strides : nullptr);
     }
     if (slow_diag::on()) slow_diag::note(&pl, pl.name, use_vertex_input ? &vertex_input : nullptr, slow_idx_where);
     draw_stamp.to(kRenderCostGeometry);
@@ -29623,7 +32702,7 @@ static bool draw_impl(const GpuDraw& d) {
     }
     if (bind_pl->profile_name.empty()) {
         if (run_part_stop(kRunStopRare)) return false;
-        const bool walks = !bind_pl->vs.meta().walks.empty() || !bind_pl->ps.meta().walks.empty();
+        const bool walks = !stage_walks(bind_pl->vs).empty() || !stage_walks(bind_pl->ps).empty() || !stage_walks(bind_pl->tess_ls).empty();
         // "~particles": a geometry-shader draw, however BBHOST_GX_PARTICLES
         // draws it (host_gpu_profile_report lists those on lines of their own).
         bind_pl->profile_name = pl.name + (bind_pl->lean ? "" : "~fallback") + (walks ? "~walks" : "") + (pl.gs_native ? "~particles" : "");
@@ -29632,7 +32711,7 @@ static bool draw_impl(const GpuDraw& d) {
             ++logs;
             std::string why;
             for (int st = 0; st < 2; ++st) {
-                for (const auto& [site, n] : (st ? bind_pl->ps.meta() : bind_pl->vs.meta()).walks) {
+                for (const auto& [site, n] : stage_walks(st ? bind_pl->ps : bind_pl->vs)) {
                     if (why.size() < 400) why += std::string(why.empty() ? "" : "; ") + (st ? "PS " : "VS ") + site + " x" + std::to_string(n);
                 }
             }
@@ -29640,6 +32719,17 @@ static bool draw_impl(const GpuDraw& d) {
         }
     }
     if (!g.profile_passes) profile_begin_locked(&bind_pl->profile_name);
+    // Counted by fragments (occlusion.cpp): a draw that takes a query and
+    // writes nothing - no colour target, depth-tested with no depth write and
+    // no stencil, as the game's culling proxies are - is drawn with its
+    // pipeline's twin that has the counting stage for a pixel shader.
+    VkPipeline count_vk = VK_NULL_HANDLE;
+    if (!part && occlusion_by_fragments() && bind_pl->library && !pl.tess_hw && !pl.gs_native && !pl.gs_as_vs && s.depth &&
+        (s.depth_control & 0x7) == 0x2 && occlusion_draw_counted()) {
+        bool colour = false;
+        for (int t = 0; t < 8 && !colour; ++t) colour = s.color[t] != nullptr;
+        if (!colour) count_vk = count_pipeline_locked(*bind_pl, bind_vk, s, vertex_plan);
+    }
     if (pl.gs_as_vs) {
         // A geometry-shader draw as one vertex stage: indexed over its
         // particles' index list (quads, or one strip a particle) - from its
@@ -29652,6 +32742,7 @@ static bool draw_impl(const GpuDraw& d) {
         const VkBuffer ib = quad_indices_locked(key, units);
         if (!ib) {
             if (!g.profile_passes) profile_end_locked();
+            if (run_part_stopped()) return false;  // (a run part's or a pool commit's draw: its list made in order)
             draw_failed(kFailIndexBuffer);
             return false;
         }
@@ -29711,7 +32802,7 @@ static bool draw_impl(const GpuDraw& d) {
         call.buffer = loc.buffer;
         call.offset = loc.offset;
         glitch_draw_locked(call);
-        occlusion_draw_locked(call);
+        occlusion_draw_locked(call, count_vk, bind_vk);
         if (digest) run_digest_call(call);
         t_elide_drawn = true;
         cmds.draw(call);
@@ -29724,7 +32815,7 @@ static bool draw_impl(const GpuDraw& d) {
         call.vertex_offset = vtx_off;
         if (t_elide_mutant_draw == 3 && call.count == 6) call.count = 3;  // BBHOST_COPY_ELIDE_MUTANT=3: a proven draw's first triangle
         glitch_draw_locked(call);
-        occlusion_draw_locked(call);
+        occlusion_draw_locked(call, count_vk, bind_vk);
         if (digest) run_digest_call(call);
         t_elide_drawn = true;
         cmds.draw(call);
@@ -29737,7 +32828,7 @@ static bool draw_impl(const GpuDraw& d) {
         call.vertex_offset = vtx_off;
         if (t_elide_mutant_draw == 3 && (call.count == 4 || call.count == 6)) call.count = 3;  // BBHOST_COPY_ELIDE_MUTANT=3: a proven draw's first triangle
         glitch_draw_locked(call);
-        occlusion_draw_locked(call);
+        occlusion_draw_locked(call, count_vk, bind_vk);
         if (digest) run_digest_call(call);
         t_elide_drawn = true;
         cmds.draw(call);
@@ -29789,7 +32880,8 @@ static bool draw_impl(const GpuDraw& d) {
                 const std::uint8_t served = el ? vertex_input.served[a.location] : static_cast<std::uint8_t>(kServedUnknown);
                 const VkBuffer buf = vertex_input.buffer[b];
                 const bool copy = buf == ring || (arena && buf == arena) || served == kServedSnapshot || served == kServedStaged ||
-                                  served == kServedWindow || served == kServedMirror || served == kServedInPlace || served == kServedHeap;
+                                  served == kServedWindow || served == kServedMirror || served == kServedInPlace || served == kServedHeap ||
+                                  served == kServedRecorded;
                 const std::uint64_t v[3] = {a.location, el ? vertex_input.el_va[a.location] : 0, vertex_input.bindings[b].stride};
                 dg.vertex_unplaced = fnv1a(v, sizeof(v), dg.vertex_unplaced);
                 if (!copy) {
@@ -29830,7 +32922,7 @@ static bool draw_impl(const GpuDraw& d) {
                         : s.domain_level                   ? kVsWhyDomain
                         : fetch_words.empty()              ? kVsWhyNoFetch
                         : !g_vertex_input                  ? kVsWhyInputOff
-                        : !(gx_geometry && d.gx_render) && !no_gx_attempt ? kVsWhyNoGx
+                        : !(gx_geometry) && !no_gx_attempt ? kVsWhyNoGx
                                                            : t_vertex_input_refusal;
         bump(g.draws_vs_why[why]);
         if (part) {  // the census's, added at the join (BBHOST_RUN_COMMIT)
@@ -30356,6 +33448,8 @@ static bool draw_impl(const GpuDraw& d) {
         r.inst = d.instance_count;
         r.prim = s.prim;
         r.cut = pl.pixel_cut_on;
+        r.cb_uniform[0] = static_cast<std::uint16_t>(bind_pl->cb_uniform[0]);
+        r.cb_uniform[1] = static_cast<std::uint16_t>(bind_pl->cb_uniform[1]);
         r.vp[0] = vp.x; r.vp[1] = vp.y; r.vp[2] = vp.width; r.vp[3] = vp.height;
         r.sc[0] = sc.offset.x; r.sc[1] = sc.offset.y; r.sc[2] = static_cast<std::int32_t>(sc.extent.width); r.sc[3] = static_cast<std::int32_t>(sc.extent.height);
         r.rt0 = s.color[0] ? s.color[0]->base : 0;
@@ -30504,7 +33598,7 @@ const char* const kRunRefusalName[kRefusals] = {"its state (recorder, capture, d
 bool run_draw_prepared(const RunJob& j, std::uint32_t i, GpuDraw& d) {
     static thread_local GpuDrawInputs in;
     static thread_local GxDrawObjects objects;
-    if (!hle_gx_native_copy(j.ids[i], j.draws[i].sh, in, objects)) return false;
+    if (!hle_gx_native_copy(j.ids[i], in, objects)) return false;
     d = j.draws[i];
     d.gx = &in;
     d.gx_objects = &objects;
@@ -30748,7 +33842,7 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
         return 0;
     };
     if (!g.ok || !recorder_threaded() || g.profile || g.profile_passes || (g.has_checkpoints && !g.cmd_buffer_marker) || !set_cache_on() ||
-        capture_wanted() || g_trace || glitch_on() || g_render_cost_enabled || !g.recording || run_diagnostics_on())
+        capture_wanted_locked() || g_trace || glitch_on() || g_render_cost_enabled || !g.recording || run_diagnostics_on())
         return refuse(kRefuseState);
     // The paths a part's draw takes were checked for an integrated GPU's
     // configuration and a discrete one's: the lite shadow or the mirrors
@@ -30845,6 +33939,7 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
             }
             if (r.vs_other) ++g_vs_other[*r.vs_other][static_cast<std::size_t>(r.vs_other_why)];
         }
+        count_own(g.draw_calls, hi - lo);  // its draws, drawn (draw_impl leaves a part's to this)
         kept_parts += hi - lo;
     };
     const auto commit_in_order = [&](std::uint32_t i) -> std::uint32_t {
@@ -30953,6 +34048,7 @@ enum ListWhy : int {
 };
 const char* const kListWhyName[kListWhys - kRunStops] = {"late", "kind", "configuration", "targets", "an old publication", "busy", "notes", "failed",
                                                           "nothing"};
+static_assert(kListWhys <= draw_hooks::kPoolWhys, "the census by edit counts every reason apart");
 // Why a draw was drawn in order at its token.
 enum SpliceWhy : int {
     kSwNotCommitted,  // the pool did not commit it (ListWhy)
@@ -30974,6 +34070,7 @@ enum SpliceWhy : int {
     kSwCompare,       // splice-compare: drawn in order by design
     kSwSegment,       // stage 4b.2: a segment's builder holds it (its segment not spliced here)
     kSwRested,        // stored while the pool rested at a frame cap (gxvk_lists::resting): never fed
+    kSwFrame,         // recorded for another frame's place: the upscaler's offset, a pass due before it (frame_place_ok_locked)
     kSpliceWhys
 };
 const char* const kSpliceWhyName[kSpliceWhys] = {"not committed", "not committed yet", "a run's first draw", "a split since its run's first",
@@ -30981,7 +34078,7 @@ const char* const kSpliceWhyName[kSpliceWhys] = {"not committed", "not committed
                                                  "another pass",  "too old",           "a hazard",           "an owed clear",
                                                  "a view",        "a set",             "a home",             "its copies' segment",
                                                  "occlusion",     "other",             "compare",           "held by a segment",
-                                                 "the pool resting"};
+                                                 "the pool resting", "another frame's offset"};
 
 struct Segment;
 struct ListCommit {
@@ -31126,6 +34223,11 @@ const std::uint32_t* run_names_of(const RunTargets& m);
 void pass_restart_locked(VkRenderingFlags flags);
 
 }  // namespace
+
+// A commit's reason by name (render_report: the plugins' census by edit, host/draw_hooks.h).
+const char* list_why_name(int why) {
+    return why >= 0 && why < kRunStops ? kRunStopName[why] : why >= kRunStops && why < kListWhys ? kListWhyName[why - kRunStops] : "other";
+}
 
 namespace {
 // publish_run_targets_locked's memo (BBHOST_RUN_LOOKUPS, host/run_lookups.h):
@@ -31314,7 +34416,7 @@ const std::uint32_t* run_names_of(const RunTargets& m) {
 // host_gpu_run_commit's refusals): read under g.mu.
 bool list_config_ok_locked() {
     if (!g.ok || !recorder_threaded() || g.profile || g.profile_passes || (g.has_checkpoints && !g.cmd_buffer_marker) || !set_cache_on() || !cb_push_on() ||
-        capture_wanted() || g_trace || glitch_on() || g_render_cost_enabled || run_diagnostics_on())
+        capture_wanted_locked() || g_trace || glitch_on() || g_render_cost_enabled || run_diagnostics_on())
         return false;
     if (g.bindless || (gxvk::buffers_on() && !gxvk_buffers_bind_mode()) || (gxvk::arena_wanted() && !run_commit_with_arena()) || shadow_in_place_on()) return false;
     return true;
@@ -31390,6 +34492,7 @@ void lists_commit(std::uint64_t id) {
     };
     if (timed) c.t0.store(tsc0, std::memory_order_relaxed);
     bool pinned = false;
+    std::uint8_t edited = 0;  // a plugin's edits to its draw (GxDrawObjects::edited), once its slot is read
     const auto finish = [&](int why) {
         // The slot given back first: a committed record says the pool reads
         // its slot no more (the command processor's take then needs no CAS).
@@ -31398,6 +34501,7 @@ void lists_commit(std::uint64_t id) {
         c.why = why;
         if (why < 0) ++counts.committed;
         else ++counts.why[why];
+        if (edited) [[unlikely]] draw_hooks::pool_answer(edited, why);  // the census by edit (host/draw_hooks.h)
         counts.ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
         if (++counts.n >= 64 || t_commit_sink.nused >= BumpSink::kSlots / 2) commit_counts_flush();
         if (timed) {
@@ -31419,6 +34523,7 @@ void lists_commit(std::uint64_t id) {
     if (!hle_gx_native_pin_copy(id, in, o, &own_records)) return finish(kLwLate);
     lap(kCpPin);
     pinned = true;
+    edited = o.edited;
     // (Its records copied for this thread: the slot given back now, so the command processor's take never waits for
     // the commit - a draw it reaches first is drawn in order.)
     if (own_records) {
@@ -31434,18 +34539,12 @@ void lists_commit(std::uint64_t id) {
         }
         return finish(kLwKind);
     }
-    // The draw as the walk's take of its token gives it (gnm_exec.cpp native_draw).
-    static const std::uint32_t no_registers[0x1000] = {};
+    // The draw as the command processor's take of its token gives it (gnm_exec.cpp native_draw).
     GpuDraw d;
     d.gx = &in;
-    d.gx_render = true;
     d.gx_objects = &o;
     d.gx_token = true;
     d.gx_token_kind = "native";
-    d.registers = false;
-    d.sh = no_registers;
-    d.ctx = no_registers;
-    d.uconfig = no_registers;
     d.index_count = o.count;
     d.instance_count = o.instances ? o.instances : 1;
     d.index_va = o.indexed && o.index_known ? o.index_va : 0;
@@ -31482,6 +34581,7 @@ void lists_commit(std::uint64_t id) {
     c.notes.clear();
     c.notes.packet_index = id & (kListCommits - 1);
     c.notes.call_flip = o.call_flip;
+    c.notes.call_frame = o.call_frame;
     // The thread's own, its fields set for each draw - all but the run commit's compare digest (2 KiB), which a
     // list-mode draw never writes or reads: one constructed for each draw spent ~0.25 us zeroing it.
     static thread_local RunDraw r;
@@ -31718,19 +34818,7 @@ bool host_gpu_splice(std::uint64_t id) {
             if (g_hazards.written.count(n.sampled[k])) return fall(kSwHazard);
         }
     }
-    if (!g_view_clear_list.empty()) {
-        for (const std::uint64_t base : g_view_clear_list) {
-            const auto it = g_rts.find(base);
-            if (it == g_rts.end()) continue;
-            const RtImage& r = it->second;
-            if (!r.view_clear || r.view_clear_load) continue;
-            if (n.all_clears) return fall(kSwClear);  // (S4: a tessellated draw would make it, whatever it samples)
-            const std::uint64_t end = r.base + std::max<std::size_t>(rt_size_bytes(r), 1);
-            for (std::uint32_t k = 0; k < n.nsampled; ++k) {
-                if (n.sampled[k] >= r.base && n.sampled[k] < end) return fall(kSwClear);
-            }
-        }
-    }
+    if (samples_owed_clear_locked(n.sampled, n.nsampled, n.all_clears)) return fall(kSwClear);
     if (n.view_target && !g_managed_views.empty()) {
         for (std::uint32_t k = 0; k < n.nviews; ++k) {
             // A depth target's view in the managed layouts: its layout before the pass is set in order.
@@ -31739,7 +34827,8 @@ bool host_gpu_splice(std::uint64_t id) {
     }
     // Its views' refreshes in this recording, as in order (an upload goes into
     // the recording's uploads, ahead of its draws; a pass a refresh ended is
-    // begun again by the draw in order).
+    // begun again by the draw in order). Their surfaces first, together: each check reads one, a cache miss.
+    for (std::uint32_t k = 0; k < n.nviews; ++k) texture_view_splice_prefetch(n.view_id[k]);
     for (std::uint32_t k = 0; k < n.nviews; ++k) {
         if (!texture_view_splice_ok(n.view_id[k], n.view_flags[k], n.view[k]) &&
             !texture_view_splice_again(n.view_id[k], n.view_flags[k], n.view[k], n.view_words[k]))
@@ -31759,6 +34848,8 @@ bool host_gpu_splice(std::uint64_t id) {
         if (!g_list_gx.lap_is(n.gx_seg[k], n.gx_lap[k])) return fall(kSwArena);  // (its tables' segment taken again)
     }
     if (n.heap && gxvk::heap_snap_tripped()) return fall(kSwOther);  // (S5: its heap copies made under answers since let go)
+    if (n.nfills && !list_fills_ok_locked(n.fill, n.nfills)) return fall(kSwOther);  // (vertex data as recorded: a GPU write over one)
+    if (n.place.any && !frame_place_ok_locked(n.place)) return fall(kSwFrame);
     if (!occlusion_draw_plain()) return fall(kSwOcclusion);
     if (g.queued + 2 >= kMaxQueued * kStageSlots) return fall(kSwOther);  // (a mid-frame submit: in order)
     // (BBHOST_GXVK_LISTS_TESS=2: a tessellated commit too; BBHOST_GXVK_LISTS_VERTEX=2: one with copies from GX's upload heap.)
@@ -31771,6 +34862,8 @@ bool host_gpu_splice(std::uint64_t id) {
     if (std::uint64_t want = cw_now; !c.word.compare_exchange_strong(want, lc_word(id, kLcTaken), std::memory_order_acq_rel)) return fall(kSwSegment);
     if (!occlusion_draw_entry()) return fall(kSwOcclusion);  // (issued: plain, so no predicate skips it)
     begin_recording_locked();
+    // Vertex data as recorded: its dynamic buffers' bytes as the stream has them here, into the room its commit took.
+    if (n.nfills) list_fills_make_locked(n.fill, n.nfills);
     // Its tables' segments in the GX ring's pool arena stamped with this recording, then their laps asked again: a take
     // claims a lap before it reads the stamp (host/gx_tables_ring.h).
     for (std::uint32_t k = 0; k < n.ngx; ++k) {
@@ -31786,13 +34879,20 @@ bool host_gpu_splice(std::uint64_t id) {
         offsets[k] = static_cast<std::uint32_t>(out.offset);
     }
     recorder_splice_list_packet(n.packet_index, id, offsets, n.params.n);
+    if (n.place.any) frame_place_note_locked(n.place);
+    call_frame_note(n.call_frame, 1);
     for (std::uint32_t k = 0; k < n.nsegs; ++k) {
         std::atomic<std::uint64_t>& ms = g_list_arena.max_serial[n.seg[k]];
         std::uint64_t cur = ms.load(std::memory_order_relaxed);
         while (cur < g.flushes && !ms.compare_exchange_weak(cur, g.flushes, std::memory_order_acq_rel)) {}
+        // Staged rings: what of the segment's lap this draw reads and has not gone across goes with this recording.
+        staged_note_arena(g_list_arena.base, ListCbArena::kSegment, n.seg[k], n.seg_lap[k], n.seg_end[k]);
     }
+    staged_note_arena_read(n.arena_bytes);
     // What a run's join adds where the draws share it.
-    for (std::uint32_t k = 0; k < n.nsampled; ++k) g_hazards.sampled.insert(n.sampled[k]);
+    if (g_lazy_barriers) {
+        for (std::uint32_t k = 0; k < n.nsampled; ++k) g_hazards.sampled.insert(n.sampled[k]);
+    }
     if (GfxPipeline* const p = static_cast<GfxPipeline*>(c.drew)) {
         ++p->draws;
         if (c.drew_gx) ++p->gx_draws;
@@ -31806,7 +34906,8 @@ bool host_gpu_splice(std::uint64_t id) {
         run_targets_written_locked();
     }
     run_forget_recorded_locked();  // its packet bound what the next draw finds bound
-    g_sp_spliced.fetch_add(1, std::memory_order_relaxed);
+    bump(g_sp_spliced);
+    count_own(g.draw_calls);  // the pool's draw, drawn (draw_impl leaves list draws to this)
     if (weight) {
         g_sp_ns.fetch_add(weight * static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                           std::memory_order_relaxed);
@@ -31957,8 +35058,7 @@ std::string host_gpu_lists_times_report(int part, std::uint64_t parked_ticks, st
             out += " " + std::string(kBuffersStopName[k]) + " " + std::to_string(g_buffers_why[k].load(std::memory_order_relaxed)) + ";";
         out += " views by id not found: none in the slot " + std::to_string(g_list_view_stop_why[0].load(std::memory_order_relaxed)) +
                "; another view " + std::to_string(g_list_view_stop_why[1].load(std::memory_order_relaxed)) + "; other flags " +
-               std::to_string(g_list_view_stop_why[2].load(std::memory_order_relaxed)) + "; elision " +
-               std::to_string(g_list_view_stop_why[3].load(std::memory_order_relaxed)) + ";";
+               std::to_string(g_list_view_stop_why[2].load(std::memory_order_relaxed)) + ";";
         out += " | in order, a run's first: no run open " + std::to_string(g_splice_census.first[0].load(std::memory_order_relaxed)) +
                "; another run open " + std::to_string(g_splice_census.first[1].load(std::memory_order_relaxed)) + "; split since, by kind:";
         for (int k = 0; k <= list_resolve::kSplits; ++k) {
@@ -32086,9 +35186,30 @@ std::string host_gpu_splice_report(bool window) {
                       static_cast<unsigned long long>(g_list_arena.vtx_shared.load()),
                       g_list_arena.vtx_ok ? "" : " - none: the constant-buffer copies' ring not made, or in host memory");
         out += buf;
+        if (vertex_recorded_on()) {
+            char rb[400];
+            std::snprintf(rb, sizeof(rb),
+                          "index ranges copied from it %llu (%llu KiB); dynamic buffers' vertex records reserved %llu, filled at their splice "
+                          "%llu (%llu KiB), splices refused for a GPU write over one %llu, for a copy version over one %llu; ",
+                          static_cast<unsigned long long>(g_list_arena.idx_copies.load()), static_cast<unsigned long long>(g_list_arena.idx_bytes.load() >> 10),
+                          static_cast<unsigned long long>(g_list_arena.dyn_reserved[0].load()), static_cast<unsigned long long>(g_list_arena.dyn_filled.load()),
+                          static_cast<unsigned long long>(g_list_arena.dyn_fill_bytes.load() >> 10),
+                          static_cast<unsigned long long>(g_list_arena.dyn_fill_refused.load()),
+                          static_cast<unsigned long long>(g_list_arena.dyn_fill_version.load()));
+            out += rb;
+        }
     }
     out += recorder_list_report();
     return out;
+}
+
+std::string host_gpu_call_frames_report() {
+    if (!host_tooling()) return {};
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "of %llu draws at their places, %llu were called in a frame of another number",
+                  static_cast<unsigned long long>(g_numbered_draws.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_numbered_other.load(std::memory_order_relaxed)));
+    return buf;
 }
 
 // The compares' line (splice-compare, BBHOST_GXVK_LISTS_TESS=2 or BBHOST_GXVK_LISTS_VERTEX=2; empty otherwise), a line of
@@ -32195,6 +35316,10 @@ struct Segment {
     std::vector<Set> sets;
     std::vector<std::uint32_t> homes;
     std::vector<std::pair<std::uint32_t, std::uint64_t>> cb_segs, pr_segs;  // the list arena's and the params region's segments, laps
+    std::vector<std::uint64_t> cb_ends;  // how far into each of cb_segs the members' copies reach (staged rings)
+    std::vector<ListNotes::Fill> fills;  // the members' dynamic buffers' ranges, filled at the splice (vertex data as recorded)
+    std::uint32_t pr_first = 0, pr_n = 0;  // its params blocks in the pool's region (staged rings)
+    std::uint64_t arena_bytes = 0;         // its members' own copies in the arena (the staged rings' report)
     std::vector<std::pair<std::uint32_t, std::uint64_t>> gx_segs;           // the GX ring's pool arena's (host/gx_tables_ring.h)
     struct Pipe {
         GfxPipeline* p;
@@ -32213,6 +35338,37 @@ struct Segment {
     bool all_clears = false;  // S4: a tessellated member (ListNotes::all_clears): spliced only where no clear is owed
     bool tess = false;        // S4: a tessellated member (BBHOST_GXVK_LISTS_TESS=2 compares the segment)
     bool heap = false;        // S5: a member's vertex records copied from GX's upload heap (ListNotes::heap)
+    // What the members' frame has to say to them and takes from them: one for all, their frame being one (`mixed`: two of
+    // them were moved by different offsets, the settings changed between their commits, or are the camera's and the
+    // meshes' pass of the velocity map - not spliced as one).
+    ListNotes::Place place;
+    bool mixed = false;
+    std::uint32_t call_frame = 0;  // the members' (ListNotes::call_frame)
+    void place_add(const ListNotes::Place& p) {
+        if (p.offset) {
+            mixed = mixed || (place.offset && (place.dx != p.dx || place.dy != p.dy));
+            place.offset = true;
+            place.dx = p.dx;
+            place.dy = p.dy;
+        }
+        if (p.viewport) {
+            place.viewport = true;
+            place.vp = p.vp;
+        }
+        if (p.camera && !place.camera) {
+            place.camera = p.camera;
+            place.camera_bytes = p.camera_bytes;
+        }
+        if (p.velo) {
+            mixed = mixed || (place.velo && place.velo != p.velo);
+            place.velo = p.velo;
+            place.velo_base = p.velo_base;
+            place.velo_k[0] = p.velo_k[0];
+            place.velo_k[1] = p.velo_k[1];
+        }
+        place.reflections = place.reflections || p.reflections;
+        place.any = true;
+    }
 };
 
 // A pool thread's segments and the command pool their secondaries come from.
@@ -32330,12 +35486,13 @@ enum SegFall : int {
     kSfCompare,      // segments-compare: drawn in order by design
     kSfOff,          // BBHOST_GXVK_SEGMENTS_SPLICE=0
     kSfPassed,       // ready only once the walk had passed its first member: given back at a later one, spliced per draw
+    kSfFrame,        // recorded for another frame's place: the upscaler's offset, a pass due before it (frame_place_ok_locked)
     kSegFalls
 };
 const char* const kSegFallName[kSegFalls] = {"stream",  "record lost", "too old",  "a run's first", "a split",   "run generations",
                                              "other targets", "another pass", "a hazard", "an owed clear", "a view", "a set",
                                              "a home",  "an arena",     "occlusion", "other",        "compare",  "off",
-                                             "met past its first"};
+                                             "met past its first", "another frame's offset"};
 
 std::atomic<std::uint64_t> g_sg_lists{0}, g_sg_draws{0}, g_sg_not[kSegNots] = {};
 std::atomic<std::uint64_t> g_sg_made{0}, g_sg_members{0}, g_sg_record_ns{0}, g_sg_by_len[8] = {};
@@ -32443,8 +35600,11 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     std::uint32_t nparams = 0;
     for (std::uint32_t k = 0; k < n; ++k) nparams += all[r.id[m0 + k] & (kListCommits - 1)].notes.params.n;
     sg.pr_segs.clear();
+    sg.pr_n = 0;
     std::uint32_t first = 0;
     if (nparams && !list_params_take(nparams, first, sg)) return drop(kSnParams);
+    sg.pr_first = first;
+    sg.pr_n = nparams;
     std::uint32_t at = first;
     auto* const ubo = static_cast<std::uint8_t*>(g.ubo_map);
     for (std::uint32_t k = 0; k < n; ++k) {
@@ -32512,17 +35672,23 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     sg.sets.clear();
     sg.homes.clear();
     sg.cb_segs.clear();
+    sg.cb_ends.clear();
     sg.gx_segs.clear();
     sg.pipes.clear();
     sg.vs_other.clear();
     sg.all_clears = false;
     sg.tess = false;
     sg.heap = false;
+    sg.arena_bytes = 0;
+    sg.fills.clear();
+    sg.place.clear();
+    sg.mixed = false;
     const ListCommit& head = all[r.id[m0] & (kListCommits - 1)];
     std::memcpy(sg.names, head.names, sizeof(sg.names));
     std::memcpy(sg.looked, head.looked, sizeof(sg.looked));
     sg.reached = head.reached;
     sg.pass_key = head.notes.pass_key;
+    sg.call_frame = head.notes.call_frame;
     sg.flip = head.flip;
     for (std::uint32_t k = 0; k < n; ++k) {
         const ListCommit& c = all[r.id[m0 + k] & (kListCommits - 1)];
@@ -32532,6 +35698,9 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         sg.all_clears = sg.all_clears || ln.all_clears;
         sg.tess = sg.tess || c.tess;
         sg.heap = sg.heap || ln.heap;
+        sg.arena_bytes += ln.arena_bytes;
+        for (std::uint32_t i = 0; i < ln.nfills; ++i) sg.fills.push_back(ln.fill[i]);
+        if (ln.place.any) sg.place_add(ln.place);
         std::uint32_t v = 0;
         for (std::uint32_t i = 0; i < ln.nsampled; ++i) {
             if (!seen.find_or_put(ln.sampled[i] ^ (1ull << 63), v)) sg.sampled.push_back(ln.sampled[i]);
@@ -32552,8 +35721,16 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         }
         for (std::uint32_t i = 0; i < ln.nsegs; ++i) {
             bool noted = false;
-            for (const auto& [s2, l2] : sg.cb_segs) noted |= s2 == ln.seg[i] && l2 == ln.seg_lap[i];
-            if (!noted) sg.cb_segs.emplace_back(ln.seg[i], ln.seg_lap[i]);
+            for (std::size_t j = 0; j < sg.cb_segs.size(); ++j) {
+                if (sg.cb_segs[j].first == ln.seg[i] && sg.cb_segs[j].second == ln.seg_lap[i]) {
+                    noted = true;
+                    sg.cb_ends[j] = std::max(sg.cb_ends[j], ln.seg_end[i]);
+                }
+            }
+            if (!noted) {
+                sg.cb_segs.emplace_back(ln.seg[i], ln.seg_lap[i]);
+                sg.cb_ends.push_back(ln.seg_end[i]);
+            }
         }
         for (std::uint32_t i = 0; i < ln.ngx; ++i) {
             bool noted = false;
@@ -32824,24 +36001,13 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
             if (g_hazards.written.count(b)) return fall(kSfHazard);
         }
     }
-    if (!g_view_clear_list.empty()) {
-        for (const std::uint64_t base : g_view_clear_list) {
-            const auto it = g_rts.find(base);
-            if (it == g_rts.end()) continue;
-            const RtImage& r = it->second;
-            if (!r.view_clear || r.view_clear_load) continue;
-            if (sg.all_clears) return fall(kSfClear);  // (S4: its tessellated member would make it, whatever it samples)
-            const std::uint64_t end = r.base + std::max<std::size_t>(rt_size_bytes(r), 1);
-            for (const std::uint64_t b : sg.sampled) {
-                if (b >= r.base && b < end) return fall(kSfClear);
-            }
-        }
-    }
+    if (samples_owed_clear_locked(sg.sampled.data(), sg.sampled.size(), sg.all_clears)) return fall(kSfClear);
     if (!g_managed_views.empty()) {
         for (const Segment::View& v : sg.views) {
             if (v.target && g_managed_views.count(v.view)) return fall(kSfView);
         }
     }
+    for (const Segment::View& v : sg.views) texture_view_splice_prefetch(v.id);  // (as host_gpu_splice)
     for (const Segment::View& v : sg.views) {
         // (An entry gone stale - the view epoch moves with every view or image let go anywhere - resolved again here
         // as the draw in order would.)
@@ -32866,6 +36032,9 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
         if (!g_list_gx.lap_is(s2, lap)) return fall(kSfArena);
     }
     if (sg.heap && gxvk::heap_snap_tripped()) return fall(kSfOther);  // (S5: its heap copies made under answers since let go)
+    // (Vertex data as recorded: a GPU write over a member's dynamic buffer range still to land.)
+    if (!sg.fills.empty() && !list_fills_ok_locked(sg.fills.data(), static_cast<std::uint32_t>(sg.fills.size()))) return fall(kSfOther);
+    if (sg.place.any && (sg.mixed || !frame_place_ok_locked(sg.place))) return fall(kSfFrame);
     if (!occlusion_draw_plain()) return fall(kSfOcclusion);
     if (compared) {  // drawn in order, each member compared with its commit (host_gpu_splice_compare)
         std::memcpy(t_seg_would, sg.ids, sizeof(std::uint64_t) * sg.count);
@@ -32877,6 +36046,9 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     for (const auto& [s2, lap] : sg.gx_segs) {  // (stamped, then asked again: as host_gpu_splice)
         if (!g_list_gx.splice(s2, lap, g.flushes)) return fall(kSfArena);
     }
+    // Vertex data as recorded: the members' dynamic buffers' bytes as the stream has them here (no copy-back comes
+    // between a segment's members: it would be the command processor's to make in order).
+    if (!sg.fills.empty()) list_fills_make_locked(sg.fills.data(), static_cast<std::uint32_t>(sg.fills.size()));
     if (g_seg_inline) {
         // Replayed by the recorder into the command buffer itself, chained (a pass begun for secondaries ends first).
         if ((g_pass.flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) && !(g_pass.flags & VK_RENDERING_CONTENTS_INLINE_BIT_KHR))
@@ -32890,18 +36062,30 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
             pass_restart_locked(segments_mixed() ? kPassMixed : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
         recorder_splice_segment(sg.cmd);
     }
-    for (const auto& [s2, lap] : sg.cb_segs) {
+    for (std::size_t j = 0; j < sg.cb_segs.size(); ++j) {
+        const auto& [s2, lap] = sg.cb_segs[j];
         std::atomic<std::uint64_t>& ms = g_list_arena.max_serial[s2];
         std::uint64_t cur = ms.load(std::memory_order_relaxed);
         while (cur < g.flushes && !ms.compare_exchange_weak(cur, g.flushes, std::memory_order_acq_rel)) {}
+        // Staged rings: what of the segment's lap the members read and has not gone across goes with this recording.
+        staged_note_arena(g_list_arena.base, ListCbArena::kSegment, s2, lap, sg.cb_ends[j]);
     }
     for (const auto& [s2, lap] : sg.pr_segs) {
         std::atomic<std::uint64_t>& ms = g_list_params.max_serial[s2];
         std::uint64_t cur = ms.load(std::memory_order_relaxed);
         while (cur < g.flushes && !ms.compare_exchange_weak(cur, g.flushes, std::memory_order_acq_rel)) {}
     }
+    staged_note_arena_read(sg.arena_bytes);
+    // ...and its members' params blocks in the pool's region.
+    if (sg.pr_n)
+        staged_note(kStagedParams, static_cast<std::uint64_t>(g.ubo_list_base + sg.pr_first) * kParamsStride,
+                    static_cast<std::uint64_t>(sg.pr_n) * kParamsStride);
     // What the members' joins add where the draws share it.
-    for (const std::uint64_t b : sg.sampled) g_hazards.sampled.insert(b);
+    if (sg.place.any) frame_place_note_locked(sg.place);
+    call_frame_note(sg.call_frame, sg.count);
+    if (g_lazy_barriers) {
+        for (const std::uint64_t b : sg.sampled) g_hazards.sampled.insert(b);
+    }
     for (const Segment::Pipe& p : sg.pipes) {
         p.p->draws += p.draws;
         p.p->gx_draws += p.gx;
@@ -32917,8 +36101,9 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     run_forget_recorded_locked();  // a secondary leaves what the primary had bound undefined
     sg.serial = g.flushes;
     sg.word.store(sg_word(sg.gen, kSgSpliced), std::memory_order_release);
-    g_sg_spliced.fetch_add(1, std::memory_order_relaxed);
-    g_sg_spliced_draws.fetch_add(sg.count, std::memory_order_relaxed);
+    bump(g_sg_spliced);
+    bump(g_sg_spliced_draws, sg.count);
+    count_own(g.draw_calls, sg.count);  // its members, drawn (draw_impl leaves list draws to this)
     if (timed) {
         g_sg_splice_ns.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                                  std::memory_order_relaxed);
@@ -32937,7 +36122,7 @@ bool host_gpu_segment_flags_needed() { return gxvk_lists::segments() && !g_seg_f
 // The walk gave back a spliced segment's member token without its take (`ns`:
 // its time, 0 untimed; `lost`: its slot was not as stored).
 void host_gpu_segment_skipped(std::uint64_t ns, bool lost) {
-    g_sg_skipped.fetch_add(1, std::memory_order_relaxed);
+    bump(g_sg_skipped);
     if (ns) {
         g_sg_skip_ns.fetch_add(ns, std::memory_order_relaxed);
         g_sg_skip_timed.fetch_add(1, std::memory_order_relaxed);
@@ -33110,6 +36295,12 @@ void describe_draw_record(std::uint64_t index) {
              r.sc[1], r.sc[2], r.sc[3], static_cast<unsigned long long>(r.rt0), static_cast<unsigned long long>(r.depth),
              static_cast<unsigned long long>(r.tex[0]), static_cast<unsigned long long>(r.tex[1]),
              static_cast<unsigned long long>(r.tex[2]), static_cast<unsigned long long>(r.tex[3]), r.indexed ? " idx" : "");
+    if (g.cb_uniform_dwords) {
+        if (r.cb_uniform[0] | r.cb_uniform[1])
+            host_log("      its constants: uniform buffers (vertex 0x%x, pixel 0x%x by buffer), the rest storage buffers", r.cb_uniform[0], r.cb_uniform[1]);
+        else
+            host_log("      its constants: storage buffers");
+    }
 }
 // The pipeline name of recorded draw `index`, or null once the ring has moved past it (BBHOST_MARKER_TRACE).
 const char* draw_record_name(std::uint64_t index) {
@@ -34447,10 +37638,28 @@ namespace gpu {
 // BBHOST_PIPELINE_STATS for a compute shader (gpu.cpp first_compute_pipeline).
 bool compute_pipeline_stats_wanted(const std::string& name) { return pipeline_stats_wanted(name); }
 void write_compute_pipeline_stats(VkPipeline p, const std::string& name) { write_pipeline_stats(p, name); }
+// (test) BBHOST_PIPELINE_BLOB for a compute shader: its optimized build once
+// more into an empty cache (build/pipeline-blob/<file>.bin, its SPIR-V beside).
+void compute_pipeline_blob(const VkComputePipelineCreateInfo& cpci, const std::string& file, const std::vector<std::uint32_t>& spirv) {
+    blob_words_write(spirv, file + ".spv");
+    const VkPipelineCache c = blob_cache_new();
+    if (!c) return;
+    VkPipeline p = VK_NULL_HANDLE;
+    std::size_t size = 0;
+    if (vkCreateComputePipelines(g.device, c, 1, &cpci, nullptr, &p) == VK_SUCCESS) {
+        size = blob_cache_write(c, file);
+        vkDestroyPipeline(g.device, p, nullptr);
+    }
+    vkDestroyPipelineCache(g.device, c, nullptr);
+    host_log("render: compute pipeline %s: its code from an empty pipeline cache in build/pipeline-blob/%s.bin (%zu bytes)", file.c_str(), file.c_str(), size);
+}
+bool compute_pipeline_blob_wanted(const std::string& name) { return pipeline_blob_wanted(name); }
 
 // A loading screen up or down, and the first in-game frame (engine/loading.cpp
 // through gpu.cpp): the precompile workers' number (g_precompile_boost).
+std::atomic<std::uint64_t> g_precompile_load{0};  // loading screens so far (precompile_set_loading)
 void precompile_set_loading(bool loading) {
+    if (loading && !g_loading_now.load()) g_precompile_load.fetch_add(1, std::memory_order_relaxed);
     g_loading_now.store(loading);
     precompile_boost_update(loading ? "a loading screen" : "the loading screen gone");
 }
@@ -34459,18 +37668,235 @@ std::atomic<std::uint64_t> g_world_first_flip{0};  // world_first_flip()
 }  // namespace
 void precompile_set_world_reached() {
     std::uint64_t none = 0;
-    g_world_first_flip.compare_exchange_strong(none, hle_video_flip_count());
+    if (g_world_first_flip.compare_exchange_strong(none, hle_video_flip_count())) {
+        Precompiler* w = g_precompiler.load();
+        std::unordered_set<std::string> names;
+        if (w) {
+            std::lock_guard<std::mutex> lk(w->mu);
+            for (const PrecompileJob& j : w->jobs) if (!j.name.empty()) names.insert(j.name);
+            for (const PrecompileJob& j : w->later) if (!j.name.empty()) names.insert(j.name);
+            for (const auto& [name, k] : w->running) if (!name.empty()) names.insert(name);
+        }
+        std::lock_guard<std::mutex> lk(g_start_left.mu);
+        g_start_left.names = std::move(names);
+        g_start_left.total = g_start_left.names.size();
+        g_start_left.since = std::chrono::steady_clock::now();
+        g_start_left.active.store(g_start_left.total > 0);
+    }
     g_world_seen.store(true);
     precompile_boost_update("the first in-game frame");
 }
 bool world_reached() { return g_world_seen.load(std::memory_order_relaxed); }
 std::uint64_t world_first_flip() { return g_world_first_flip.load(std::memory_order_relaxed); }
 
+bool precompile_loading_now() { return g_loading_now.load(std::memory_order_relaxed); }
+std::uint64_t precompile_load_seq() { return g_precompile_load.load(std::memory_order_relaxed); }
+void precompile_own_work(std::size_t& pending, std::size_t& queued, std::size_t& boot) {
+    pending = queued = boot = 0;
+    Precompiler* w = g_precompiler.load();
+    if (!w) return;
+    const std::uint64_t seq = precompile_load_seq();
+    std::lock_guard<std::mutex> lk(w->mu);
+    if (auto it = w->own_pending.find(seq); it != w->own_pending.end()) pending = it->second;
+    if (auto it = w->own_queued.find(seq); it != w->own_queued.end()) queued = it->second;
+    if (auto it = w->boot_pending.find(seq); it != w->boot_pending.end()) boot = it->second;
+}
+// The start's compiles were cold: no translation cache, or the driver's
+// cache missing what they built - their pixel shaders' libraries took over
+// 10 ms each on average (from the driver's cache, a millisecond or two).
+// The start's pace (BBHOST_LOAD_HOLD_BOOT's gate): this device's mean pixel shader library build over a start's first
+// 256, kept beside the pipeline cache (precompile-start.txt, with the device, driver and pipeline cache UUID), so a
+// start is cold against the device's own starts: on the RTX a warm start's library builds take ~90 ms each at 16
+// workers - over any fixed bound - where the Deck's take a few. Without a record (a first start, another driver):
+// over 10 ms.
+struct StartPace {
+    std::mutex mu;
+    bool read = false, written = false;
+    std::uint64_t device = 0;
+    double recorded_us = 0;  // 0: none for this device and driver
+};
+StartPace g_start_pace;
+std::uint64_t start_pace_device() {
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(g.phys, &props);
+    const std::uint64_t id = static_cast<std::uint64_t>(props.vendorID) << 32 | props.deviceID;
+    return fnv1a(props.pipelineCacheUUID, VK_UUID_SIZE, id ^ (static_cast<std::uint64_t>(props.driverVersion) << 17));
+}
+std::string start_pace_path() {
+    const std::string m = pipeline_manifest_path();
+    return m.empty() ? m : m.substr(0, m.rfind('/') + 1) + "precompile-start.txt";
+}
+double start_pace_recorded() {
+    std::lock_guard<std::mutex> lk(g_start_pace.mu);
+    if (!g_start_pace.read && g.phys) {
+        g_start_pace.read = true;
+        g_start_pace.device = start_pace_device();
+        std::ifstream in(start_pace_path());
+        std::string dev;
+        double us = 0;
+        if (in >> dev >> us && std::strtoull(dev.c_str(), nullptr, 16) == g_start_pace.device && us > 0) g_start_pace.recorded_us = us;
+        host_log("render: the start's pace: %s", g_start_pace.recorded_us > 0
+                                                      ? ("this device's starts build a pixel shader library in " +
+                                                         std::to_string(static_cast<int>(g_start_pace.recorded_us / 1000)) + " ms")
+                                                            .c_str()
+                                                      : "no record for this device and driver");
+    }
+    return g_start_pace.recorded_us;
+}
+// Once a start has built 256 libraries: their mean, for the next start, where it is this device's fastest yet (a cold
+// start's slower pace never stands for its warm ones). Written once a start.
+std::atomic<bool> g_start_pace_noted{false};
+void start_pace_note(std::uint64_t n, std::uint64_t us) {
+    if (n < 256 || g_start_pace_noted.exchange(true)) return;
+    const double recorded = start_pace_recorded(), mean = static_cast<double>(us) / static_cast<double>(n);
+    if (recorded > 0 && recorded <= mean) return;
+    std::lock_guard<std::mutex> lk(g_start_pace.mu);
+    const std::string path = start_pace_path();
+    if (path.empty()) return;
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        char line[64];
+        std::snprintf(line, sizeof(line), "%016llx %.0f\n", static_cast<unsigned long long>(g_start_pace.device), mean);
+        f << line;
+        if (!f) return;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+}
+bool precompile_start_cold() {
+    if (translation_cache_cold()) return true;
+    // The recorded pipelines, which the workers build first: 117 to 147 ms each where the driver compiles them, 2 to 5
+    // from its cache (an RTX 4070, 16 workers).
+    const std::uint64_t built = g_pmanifest.done.load(std::memory_order_relaxed), built_us = g_pmanifest.build_us.load(std::memory_order_relaxed);
+    if (built >= 32 && built_us > built * 20000) return true;
+    Precompiler* w = g_precompiler.load();
+    if (!w) return false;
+    const std::uint64_t n = w->done.load(std::memory_order_relaxed), us = w->library_us.load(std::memory_order_relaxed);
+    if (n < 32) return false;
+    const double mean = static_cast<double>(us) / static_cast<double>(n), recorded = start_pace_recorded();
+    return recorded > 0 ? mean > std::max(10000.0, 2.0 * recorded) : mean > 10000.0;
+}
+std::atomic<bool> g_precompile_quiet{false};  // a quiet time is set (precompile_quiet_tick has work)
+void precompile_quiet(double seconds, const char* when) {
+    Precompiler* w = g_precompiler.load();
+    if (!w || seconds <= 0) return;
+    g_precompile_quiet.store(true);
+    int from, to;
+    {
+        std::lock_guard<std::mutex> lk(w->mu);
+        w->quiet_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<long long>(seconds * 1000));
+        from = w->limit;
+        w->limit = precompile_limit_locked(*w);
+        to = w->limit;
+    }
+    host_log("render: precompile workers %d -> %d for %.1f s, %s (BBHOST_LOAD_HOLD_QUIET_S)", from, to, seconds, when);
+}
+void precompile_quiet_tick() {
+    Precompiler* w = g_precompiler.load();
+    if (!w || !g_precompile_quiet.load(std::memory_order_relaxed)) return;
+    bool woke = false;
+    {
+        std::lock_guard<std::mutex> lk(w->mu);
+        if (w->quiet_until == std::chrono::steady_clock::time_point{} || std::chrono::steady_clock::now() < w->quiet_until) return;
+        w->quiet_until = {};
+        w->limit = precompile_limit_locked(*w);
+        g_precompile_quiet.store(false);
+        woke = true;
+    }
+    if (woke) w->park_cv.notify_all();
+}
+
+void precompile_note_hold_leftovers(const char* at) {
+    Precompiler* w = g_precompiler.load();
+    std::unordered_set<std::string> names;
+    if (w) {
+        std::lock_guard<std::mutex> lk(w->mu);
+        for (const PrecompileJob& j : w->jobs) if (!j.name.empty()) names.insert(j.name);
+        for (const PrecompileJob& j : w->later) if (!j.name.empty()) names.insert(j.name);
+        for (const auto& [name, k] : w->running) if (!name.empty()) names.insert(name);
+    }
+    std::lock_guard<std::mutex> lk(g_hold_left.mu);
+    if (g_hold_left.active) {  // within a minute of the last one: the last one's count so far
+        const auto s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - g_hold_left.since).count();
+        host_log("loading: of the %zu shaders still to build at the %s, the draws of the next %lld s wanted %zu (%zu of them "
+                 "before their builds were done) - another loading screen ended", g_hold_left.total, g_hold_left.at, static_cast<long long>(s),
+                 g_hold_left.used, g_hold_left.used_queued);
+    }
+    g_hold_left.at = at;
+    g_hold_left.names = std::move(names);
+    g_hold_left.total = g_hold_left.names.size();
+    g_hold_left.used = g_hold_left.used_queued = 0;
+    g_hold_left.since = std::chrono::steady_clock::now();
+    g_hold_left.active = g_hold_left.total > 0;
+}
+void note_hold_leftover_use(const std::string& name) {
+    bool hold = false, start = false;
+    if (g_hold_left.active) {
+        std::lock_guard<std::mutex> lk(g_hold_left.mu);
+        if (g_hold_left.active && std::chrono::steady_clock::now() - g_hold_left.since <= std::chrono::seconds(60) && g_hold_left.names.erase(name)) {
+            ++g_hold_left.used;
+            hold = true;
+        }
+    }
+    if (g_start_left.active.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lk(g_start_left.mu);
+        if (std::chrono::steady_clock::now() - g_start_left.since <= std::chrono::seconds(600) && g_start_left.names.erase(name)) {
+            ++g_start_left.used;
+            start = true;
+        }
+    }
+    if (!hold && !start) return;
+    bool queued = false;
+    if (Precompiler* w = g_precompiler.load()) {
+        std::lock_guard<std::mutex> lk(w->mu);
+        for (const PrecompileJob& j : w->jobs) queued = queued || j.name == name;
+        for (const PrecompileJob& j : w->later) queued = queued || j.name == name;
+        queued = queued || w->running.count(name) != 0;
+    }
+    if (!queued) return;
+    if (hold) {
+        std::lock_guard<std::mutex> lk(g_hold_left.mu);
+        ++g_hold_left.used_queued;
+    }
+    if (start) {
+        std::lock_guard<std::mutex> lk(g_start_left.mu);
+        ++g_start_left.used_queued;
+    }
+}
+void precompile_hold_leftovers_report() {
+    if (g_start_left.active.load(std::memory_order_relaxed)) {
+        static const int kAt[3] = {60, 300, 600};
+        std::lock_guard<std::mutex> lk(g_start_left.mu);
+        const auto s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - g_start_left.since).count();
+        if (g_start_left.reported < 3 && s >= kAt[g_start_left.reported]) {
+            host_log("render: of the %zu shaders still to build at the first in-game frame, the draws of the first %d s translated %zu "
+                     "themselves (%zu of them while their builds were still queued)", g_start_left.total, kAt[g_start_left.reported],
+                     g_start_left.used, g_start_left.used_queued);
+            if (++g_start_left.reported == 3) g_start_left.active.store(false);
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_hold_left.mu);
+    if (!g_hold_left.active || std::chrono::steady_clock::now() - g_hold_left.since < std::chrono::seconds(60)) return;
+    g_hold_left.active = false;
+    host_log("loading: of the %zu shaders still to build at the %s, the draws of the next 60 s wanted %zu (%zu of them before "
+             "their builds were done)", g_hold_left.total, g_hold_left.at, g_hold_left.used, g_hold_left.used_queued);
+}
+
 std::size_t precompile_backlog() {
     Precompiler* w = g_precompiler.load();
     if (!w) return 0;
     std::lock_guard<std::mutex> lk(w->mu);
     std::size_t n = w->jobs.size();
+    for (const auto& [name, k] : w->running) n += static_cast<std::size_t>(k);
+    return n;
+}
+// The same with the predicted variants waiting behind the queue (Precompiler::later).
+std::size_t precompile_backlog_all() {
+    Precompiler* w = g_precompiler.load();
+    if (!w) return 0;
+    std::lock_guard<std::mutex> lk(w->mu);
+    std::size_t n = w->jobs.size() + w->later.size();
     for (const auto& [name, k] : w->running) n += static_cast<std::size_t>(k);
     return n;
 }
@@ -34663,6 +38089,8 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
     g_pmanifest.compute_loaded.store(compute_queue.size());
     if (!queue.empty() || !compute_queue.empty()) {
         Precompiler& w = precompiler();
+        g_start_recorded.store(queue.size(), std::memory_order_relaxed);
+        const bool own_boot = load_hold_boot();  // a cold start's first load waits for them
         {
             std::lock_guard<std::mutex> lk(w.mu);
             // The compute records first: few, and most are the title's, which
@@ -34672,6 +38100,7 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
                 job.name = c->name;
                 job.type = 9;
                 job.compute = c;
+                if (own_boot) precompile_boot_own(w, job);
                 w.jobs.push_back(std::move(job));
             }
             for (const auto& rc : queue) {
@@ -34679,6 +38108,7 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
                 job.name = rc->vs_name + "+" + rc->ps_name;
                 job.type = 8;
                 job.recipe = rc;
+                if (own_boot) precompile_boot_own(w, job);
                 w.jobs.push_back(std::move(job));
             }
         }

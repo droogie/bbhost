@@ -61,7 +61,7 @@ bool same(const gcn::TranslateResult& a, const gcn::TranslateResult& b) {
         a.errors != b.errors || a.lds_bytes != b.lds_bytes || a.store_buffers.size() != b.store_buffers.size() ||
         a.untraced_stores != b.untraced_stores || a.unnormalized_samples != b.unnormalized_samples || a.walks != b.walks ||
         a.vs_params != b.vs_params || a.ps_inputs != b.ps_inputs || a.vs_clip_count != b.vs_clip_count || a.vs_point_size != b.vs_point_size ||
-        a.oob_slot != b.oob_slot) {
+        a.oob_slot != b.oob_slot || a.early_tests_matter != b.early_tests_matter) {
         return false;
     }
     for (std::size_t i = 0; i < a.images.size(); ++i) {
@@ -96,12 +96,19 @@ gcn::TranslateResult without_spirv(gcn::TranslateResult t) {
 
 // The cache as a new process finds it: nothing loaded.
 void reset_cache() {
+    std::lock_guard<std::mutex> fl(g_tc.file_mu);
     std::lock_guard<std::mutex> lk(g_tc.mu);
     g_tc.ready.store(false);
     g_tc.on = false;
     g_tc.slots.clear();
-    g_tc.made.clear();
-    g_tc.file.clear();
+    if (g_tc.file) std::fclose(g_tc.file);
+    g_tc.file = nullptr;
+    g_tc.reopen.clear();
+    g_tc.file_gen = 0;
+    g_tc.file_bytes = 0;
+    g_tc.parts = 0;
+    g_tc.rewrite = false;
+    g_tc.next_seq = 0;
     g_tc.bytes = 0;
     g_tc.saved_bytes = 0;
     g_tc.dirty = false;
@@ -255,7 +262,14 @@ int main(int argc, char** argv) {
     std::printf("second start: %llu translations and %llu lifts from the file (%.1f MiB) in %.2f s, none translated; the first start "
                 "made them in %.2f s\n",
                 static_cast<unsigned long long>(g_tc.hits.load()), static_cast<unsigned long long>(g_tc.lift_hits.load()),
-                g_tc.file.size() / 1048576.0, (g_tc.hit_us.load() + g_tc.lift_hit_us.load()) / 1e6, made_us / 1e6);
+                g_tc.file_bytes / 1048576.0, (g_tc.hit_us.load() + g_tc.lift_hit_us.load()) / 1e6, made_us / 1e6);
+    {
+        // Only the index was read: every entry is the file's, none in memory.
+        std::lock_guard<std::mutex> lk(g_tc.mu);
+        std::size_t in_memory = 0;
+        for (const auto& [key, sl] : g_tc.slots) in_memory += sl.made ? 1 : 0;
+        CHECK(in_memory == 0 && g_tc.file != nullptr);
+    }
 
     // 2b. A periodic write waits for a minute since the last and for 4 MiB or
     // 2% of new entries; the exit's (forced) only for something new.
@@ -329,13 +343,18 @@ int main(int argc, char** argv) {
         r.u32();
         r.u32();
         r.str();
+        r.str();
+        r.str();
+        CHECK(r.u32() == kPartMagic);
+        const std::uint32_t n = r.u32();
         r.u32();
+        const std::size_t data0 = static_cast<std::size_t>(r.p - bytes.data()) + std::size_t{n} * kIndexEntry;
         r.u64();
         r.u64();
         r.u32();
-        const std::uint32_t size = r.count(1);
-        CHECK(r.ok && size > 8);
-        bytes[static_cast<std::size_t>(r.p - bytes.data()) + size / 2] ^= 0x5a;
+        const std::uint32_t size = r.u32();
+        CHECK(r.ok && size > 8 && data0 + size <= bytes.size());
+        bytes[data0 + size / 2] ^= 0x5a;
         std::ofstream(path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(bytes.data()),
                                                                        static_cast<std::streamsize>(bytes.size()));
         reset_cache();
@@ -351,11 +370,287 @@ int main(int argc, char** argv) {
         CHECK(g_tc.bad.load() == 0 && g_tc.misses.load() == 0 && g_tc.lift_misses.load() == 0);
     }
 
-    // 5. Another translator's file starts again.
+    // 4b. A write while the game runs adds a part of what is new: what this run
+    // made is then read from the file, and the entries in it stay where they are.
+    // Written again whole, the open file is swapped for the new one.
+    {
+        reset_cache();
+        translation_cache_load(path);
+        run_start(cases, fresh, lifts);  // every entry taken: their order is this run's
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            g_tc.dirty = true;
+        }
+        const std::uint64_t gen = g_tc.file_gen;
+        // Something this run made: an entry of its own, not in the file yet.
+        Writer w;
+        w.u32(0x12345678u);
+        const Key own{0x0123456789abcdefull, 0xfedcba9876543210ull};
+        store(own, w);
+        translation_cache_save(path, true);
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            CHECK(g_tc.file_gen == gen && g_tc.parts == 2);
+            std::size_t in_memory = 0;
+            for (const auto& [key, sl] : g_tc.slots) in_memory += sl.made ? 1 : 0;
+            CHECK(in_memory == 0 && g_tc.slots.size() == entries + 1);
+        }
+        run_start(cases, fresh, lifts);  // from the new file
+        bool own_back = false;
+        CHECK(lookup(own, [&](Reader& r) {
+            own_back = r.u32() == 0x12345678u && r.ok && r.p == r.end;
+            return own_back;
+        }));
+        CHECK(own_back && g_tc.bad.load() == 0 && g_tc.misses.load() == 0 && g_tc.lift_misses.load() == 0);
+        // The next start's file: the first part as before, and the entry added in a part of its own.
+        const auto parts_of = [&](std::vector<std::uint32_t>& counts) {
+            std::vector<std::uint8_t> bytes;
+            CHECK(gcn::read_file(path, bytes));
+            Reader r{bytes.data(), bytes.data() + bytes.size()};
+            r.u32();
+            r.u32();
+            r.str();
+            r.str();
+            r.str();
+            counts.clear();
+            while (r.ok && r.p < r.end) {
+                CHECK(r.u32() == kPartMagic);
+                const std::uint32_t n = r.u32(), n_used = r.u32();
+                CHECK(n_used <= n);
+                std::uint64_t data = 0;
+                for (std::uint32_t k = 0; k < n && r.ok; ++k) {
+                    r.u64();
+                    r.u64();
+                    r.u32();
+                    data += r.u32();
+                    CHECK(r.u32() < kKinds);
+                }
+                CHECK(r.ok && data <= static_cast<std::uint64_t>(r.end - r.p));
+                r.p += data;
+                counts.push_back(n);
+            }
+        };
+        std::vector<std::uint32_t> counts;
+        parts_of(counts);
+        CHECK(counts.size() == 2 && counts[0] == entries && counts[1] == 1);
+        reset_cache();
+        translation_cache_load(path);
+        CHECK(g_tc.loaded == entries + 1 && g_tc.parts == 2);
+        // Past kMaxParts, written again whole: one part.
+        for (std::uint32_t k = 2; k <= kMaxParts; ++k) {
+            Writer wk;
+            wk.u32(k);
+            store(Key{0x1111ull * k, 0x2222ull * k}, wk);
+            translation_cache_save(path, true);
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            CHECK(g_tc.parts == 1 && g_tc.file_gen == gen + 1 && g_tc.slots.size() == entries + kMaxParts);
+        }
+        parts_of(counts);
+        CHECK(counts.size() == 1 && counts[0] == entries + kMaxParts);
+        // As if never made: out of the file, written whole again.
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            g_tc.slots.erase(own);
+            for (std::uint32_t k = 2; k <= kMaxParts; ++k) g_tc.slots.erase(Key{0x1111ull * k, 0x2222ull * k});
+            g_tc.dirty = true;
+            g_tc.rewrite = true;
+        }
+        translation_cache_save(path, true);
+        parts_of(counts);
+        CHECK(counts.size() == 1 && counts[0] == entries);
+    }
+
+    // 4c. Over the byte cap, what this run did not use is left out first: a run
+    // that takes half the shaders keeps those whole and the rest up to the cap.
+    {
+        reset_cache();
+        translation_cache_load(path);
+        const std::uint64_t all_bytes = g_tc.bytes;
+        const std::size_t half = cases.size() / 2;
+        std::uint64_t used_bytes = 0;
+        for (std::size_t i = 0; i < half; ++i) {
+            const Case& c = cases[i];
+            const gcn::TranslateResult t = translate_cached(c.prog, c.o);
+            CHECK(same(t, fresh[i]));
+            if (c.lift_ps) CHECK(same_lift(lift_cached(false, c.prog, c.o, t), lifts[i]));
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            for (const auto& [key, sl] : g_tc.slots) used_bytes += sl.used ? sl.size : 0;
+            g_tc.dirty = true;
+        }
+        CHECK(used_bytes > 0 && used_bytes < all_bytes);
+        const std::uint64_t cap = g_max_bytes, test_cap = used_bytes + (all_bytes - used_bytes) / 2;
+        g_max_bytes = test_cap;
+        translation_cache_save(path, true);
+        g_max_bytes = cap;
+        std::size_t kept_used = 0, kept = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            kept = g_tc.slots.size();
+            for (const auto& [key, sl] : g_tc.slots) kept_used += sl.used ? 1 : 0;
+            CHECK(g_tc.bytes <= test_cap && g_tc.bytes >= used_bytes);
+        }
+        CHECK(kept < entries && kept_used > 0);
+        reset_cache();
+        translation_cache_load(path);
+        CHECK(g_tc.loaded == kept);
+        for (std::size_t i = 0; i < half; ++i) {  // the half it used, every one from the file
+            const Case& c = cases[i];
+            const gcn::TranslateResult t = translate_cached(c.prog, c.o);
+            CHECK(same(t, fresh[i]));
+            if (c.lift_ps) CHECK(same_lift(lift_cached(false, c.prog, c.o, t), lifts[i]));
+        }
+        CHECK(g_tc.misses.load() == 0 && g_tc.lift_misses.load() == 0);
+        std::printf("byte cap: %zu of %llu entries kept under a cap of %.1f of %.1f MiB, the %zu the run used among them\n", kept,
+                    static_cast<unsigned long long>(entries), test_cap / 1048576.0, all_bytes / 1048576.0, kept_used);
+        run_start(cases, fresh, lifts);  // the rest made again, and the file whole for 4d
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            g_tc.dirty = true;
+        }
+        translation_cache_save(path, true);
+    }
+
+    // 4d. A file cut short keeps the entries before the cut.
     {
         std::vector<std::uint8_t> bytes;
         CHECK(gcn::read_file(path, bytes));
-        bytes[12] ^= 1;  // the fingerprint's first character, after magic, version and its length
+        bytes.resize(bytes.size() - bytes.size() / 4);
+        std::ofstream(path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(bytes.data()),
+                                                                       static_cast<std::streamsize>(bytes.size()));
+        reset_cache();
+        translation_cache_load(path);
+        CHECK(g_tc.on && g_tc.loaded > 0 && g_tc.loaded < entries);
+        const std::size_t loaded = g_tc.loaded;
+        run_start(cases, fresh, lifts);
+        CHECK(g_tc.bad.load() == 0 && g_tc.misses.load() + g_tc.lift_misses.load() > 0);
+        CHECK(g_tc.hits.load() + g_tc.lift_hits.load() >= loaded);
+        translation_cache_save(path, true);
+        reset_cache();
+        translation_cache_load(path);
+        CHECK(g_tc.loaded == entries);
+    }
+
+    // 4e. A stamp a kind: DXC's modules (keyed on the lifts' own words) are kept under another translator stamp, and
+    // left out under another printer stamp; translations and lifts the other way round.
+    {
+        reset_cache();
+        translation_cache_load(path);
+        Writer w;
+        w.u8(1);
+        w.words({0x07230203u, 0x00010000u});
+        w.str("");
+        const Key module{0x5151515151515151ull, 0x2626262626262626ull};
+        store(module, w, kKindPrinter);
+        Writer tw;
+        tw.u32(7);
+        const Key tess{0x7373737373737373ull, 0x1919191919191919ull};
+        store(tess, tw, kKindTessGs);
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            g_tc.rewrite = true;
+        }
+        translation_cache_save(path, true);
+        const auto stamps_moved = [&](bool translator, bool printer, bool tess_gs = false) {
+            std::vector<std::uint8_t> bytes;
+            CHECK(gcn::read_file(path, bytes));
+            std::uint32_t len = 0, len2 = 0;
+            std::memcpy(&len, bytes.data() + 8, 4);
+            std::memcpy(&len2, bytes.data() + 12 + len, 4);
+            if (translator) bytes[12] ^= 1;  // its first character, after magic, version and its length
+            if (printer) bytes[12 + len + 4] ^= 1;
+            if (tess_gs) bytes[12 + len + 4 + len2 + 4 + 1] ^= 1;  // past its first character (the translator's own)
+            std::ofstream(path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(bytes.data()),
+                                                                           static_cast<std::streamsize>(bytes.size()));
+            reset_cache();
+            translation_cache_load(path);
+        };
+        // Other sources for the tessellation and geometry stages: their entry alone left out.
+        stamps_moved(false, false, true);
+        bool kept = false, tess_kept = true;
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            kept = g_tc.slots.count(module) == 1;
+            tess_kept = g_tc.slots.count(tess) == 1;
+        }
+        CHECK(kept && !tess_kept && g_tc.loaded == entries + 1);
+        translation_cache_save(path, true);  // written again with this build's stamps, without it
+        stamps_moved(true, false);
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            kept = g_tc.slots.count(module) == 1;
+        }
+        CHECK(kept && g_tc.loaded == 1);  // the module alone
+        // Written again: its stamps this build's, the module still there.
+        translation_cache_save(path, true);
+        stamps_moved(false, true);
+        CHECK(g_tc.loaded == 0);  // another printer's: none of its kind; the translations were gone already
+        // A file with no entry of a kind whose stamp moved: a module made now is there at the next start (the file is
+        // written again under this build's stamps; added as a part it would be read under the old one).
+        run_start(cases, fresh, lifts);
+        translation_cache_save(path, true);  // translations and lifts alone
+        stamps_moved(false, true);
+        CHECK(g_tc.loaded == entries);
+        store(module, w, kKindPrinter);
+        translation_cache_save(path, true);
+        reset_cache();
+        translation_cache_load(path);
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            CHECK(g_tc.slots.count(module) == 1 && g_tc.loaded == entries + 1);
+            g_tc.slots.erase(module);
+            g_tc.rewrite = true;
+        }
+        run_start(cases, fresh, lifts);  // as before, for 5
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            g_tc.dirty = true;
+        }
+        translation_cache_save(path, true);
+        reset_cache();
+        translation_cache_load(path);
+        CHECK(g_tc.loaded == entries);
+    }
+
+    // 4f. The file not open (Windows, where another program held the new one as a whole write ended): a lookup opens it
+    // again; where it still cannot, the entry is a miss for now, kept and not marked.
+    {
+        reset_cache();
+        translation_cache_load(path);
+        const auto shut = [&](const std::string& reopen) {
+            std::lock_guard<std::mutex> fl(g_tc.file_mu);
+            if (g_tc.file) std::fclose(g_tc.file);
+            g_tc.file = nullptr;
+            g_tc.reopen = reopen;
+        };
+        const Case& c = cases[0];
+        shut(path + ".gone");
+        CHECK(same(translate_cached(c.prog, c.o), fresh[0]));
+        CHECK(g_tc.hits.load() == 0 && g_tc.misses.load() == 1 && g_tc.bad.load() == 0 && !g_tc.file);
+        shut(path);
+        CHECK(same(translate_cached(c.prog, c.o), fresh[0]));
+        CHECK(g_tc.hits.load() == 1 && g_tc.bad.load() == 0 && g_tc.file && g_tc.reopen.empty());
+        // A whole write opens it first too: what is in it is read from it.
+        shut(path);
+        {
+            std::lock_guard<std::mutex> lk(g_tc.mu);
+            g_tc.dirty = true;
+            g_tc.rewrite = true;
+        }
+        translation_cache_save(path, true);
+        reset_cache();
+        translation_cache_load(path);
+        CHECK(g_tc.loaded == entries);
+    }
+
+    // 5. Another translator's file: its translations and lifts are translated again.
+    {
+        std::vector<std::uint8_t> bytes;
+        CHECK(gcn::read_file(path, bytes));
+        bytes[12] ^= 1;  // the translator stamp's first character, after magic, version and its length
         std::ofstream(path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(bytes.data()),
                                                                        static_cast<std::streamsize>(bytes.size()));
         reset_cache();

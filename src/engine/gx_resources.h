@@ -58,7 +58,18 @@ struct GxResourceInfo {
     // wrote it (the words' hash): one T#, one id, never reused for other words.
     std::uint32_t view_id = 0;
     std::uint64_t view_words = 0;
+    // The census of BBHOST_TEX_NODATA=census: a texture made without data, its memory's hash (gx_memory_hash) as it
+    // was made - what the texture cache compares at its first upload; 0 otherwise.
+    std::uint64_t nodata_hash = 0;
+    // A texture made with data from a TPF: its entry's name and the pack it is in (texture_origin's names, by
+    // texture_name_of); 0 when not known.
+    std::uint32_t name = 0;
 };
+// A sampled hash of guest memory [va, va + bytes): whole up to 256 KiB, else 4096 runs of 64 bytes spread over it. Never
+// 0; 0 when not mapped.
+std::uint64_t gx_memory_hash(std::uint64_t va, std::uint64_t bytes);
+// BBHOST_TEX_NODATA=census: the registry hashes textures made without data as they are made.
+bool gx_nodata_census();
 // A guest address as Binary Ninja shows it (the preferred slide).
 std::uint64_t gx_guest_to_bn(std::uint64_t va);
 
@@ -70,6 +81,10 @@ void gx_resources_install_late(ElfImage* image);
 // allocation that did not fit: engine/live_resolution.cpp checks it around a
 // change). 0 when the registry is off.
 std::uint64_t gx_resources_create_failures();
+// The memory held past its release that the command processor and the GPU are done with given back to its heaps
+// now: for a live change, after its drain and flush and before it checks the heaps for room. A game thread holding no
+// lock (the live change's quiet point on the main thread).
+void gx_resources_give_back_held();
 // The live resource whose memory covers [va, va + bytes), if any.
 bool gx_resource_at(std::uint64_t va, std::size_t bytes, GxResourceInfo* out);
 // S7.4: the view id of the Scaleform plane whose memory starts at `memory` when `words` (its 8-dword T#) are the ones
@@ -77,6 +92,12 @@ bool gx_resource_at(std::uint64_t va, std::size_t bytes, GxResourceInfo* out);
 std::uint32_t gx_scaleform_view_id(std::uint64_t memory, const std::uint32_t* words);
 std::uint32_t gx_scaleform_view_id_locked(std::uint64_t memory, std::uint64_t words_hash);  // (the memo's miss)
 std::string gx_scaleform_view_report();  // what gx_scaleform_view_id answered, by why
+// Whether the live resource at `va` is one of the areas' baked lighting
+// textures (its origin kOriginLighting, set as it is created): gx_resource_at's
+// answer to that alone, from this thread's memo while the registry's shape has
+// not changed - a plugin's unfiltered textures ask it for every texture of
+// every camera draw (host/render.cpp look_samplers).
+bool gx_resource_lighting_at(std::uint64_t va);
 // Whether live GX buffers (type 1) cover every byte of [va, va + bytes): the
 // CPU writes such memory through GX's Map or a creation with data, which the
 // buffer shadow's mirrors are told of (host_gpu_shadow_gx_write).
@@ -101,6 +122,13 @@ bool gx_constant_buffer_at(std::uint64_t memory);
 // (the buffer shadow's census of what its write watch catches).
 std::uint64_t gx_write_seq_now();
 std::uint64_t gx_write_seq_overlapping(std::uint64_t va, std::size_t bytes, bool* any_resource);
+// A write the command processor or the GPU makes into [va, va + bytes) (a copy
+// token, a copy dispatch): every live GX texture whose memory it reaches is
+// written, as by a Map - its write sequence moves (engine/gx_written.h). The
+// number of textures it reached.
+int gx_note_memory_written(std::uint64_t va, std::size_t bytes);
+// Those textures noted since the start, and the writes that reached any.
+void gx_memory_written_counts(std::uint64_t* textures, std::uint64_t* writes);
 // The live resource a GX holder (the object GX's methods take: CopyResource's,
 // a view's +0x08) stands for, if the registry has it - by identity, not by
 // address. A 1D texture's holder is found by its memory (+0x20).

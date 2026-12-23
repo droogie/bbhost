@@ -396,6 +396,12 @@ private:
     std::uint32_t gds_member = 0;
     std::vector<Id> interface;
     std::vector<Id> image_vars, image_types, sampler_vars, buffer_vars;
+    // TranslateOptions::cb_uniform_dwords: the buffers declared as uniform
+    // blocks (gcn::cb_uniform_mask), and the loads read from them; and
+    // cb_ranged_dwords': the storage buffers whose reads check the range.
+    std::uint32_t cb_uniform = 0, cb_ranged = 0;
+    std::size_t uniform_loads = 0;
+    Id wide_targets = 0;  // kWideTargetSpecId's constant, once an export rounds a packed pair
     std::map<int, Id> in_params, out_params, attr_loads;
     std::map<std::uint32_t, Id> in_location_vars;  // PS: location -> the Input vec4 there (attr)
     Id in_frag_coord = 0, in_front_facing = 0, in_vertex_index = 0, in_instance_index = 0, out_pos = 0, in_helper = 0;
@@ -494,6 +500,9 @@ private:
 
     // The reference's spill cells (the same analysis translate.cpp runs).
     const SpillCells spill = spill_cells_on() ? spill_cells(prog) : SpillCells{};
+    // The pixel shader's conversions of an instance's number, as there (gcn/wave.h interp_indices).
+    const std::set<std::uint32_t> index_inputs =
+        opt.stage == Stage::Pixel && interp_index_on() ? interp_indices(prog) : std::set<std::uint32_t>{};
     std::size_t cell_reads = 0;
     // Words of scalar loads the reference walks the page table for, by the
     // OpUndef that stands for them: only descriptors may come from there.
@@ -1729,7 +1738,8 @@ private:
         case 5: return out_f(m.emit(spv::OpConvertSToF, t_f32, {to_i(as_u(s0))}));  // v_cvt_f32_i32
         case 6: return out_f(m.emit(spv::OpConvertUToF, t_f32, {as_u(s0)}));        // v_cvt_f32_u32
         case 7: {  // v_cvt_u32_f32 (saturating, NaN -> 0)
-            const Id x = F0();
+            Id x = F0();
+            if (index_inputs.count(in.offset)) x = fadd(x, cf(kInterpIndexBias));  // an instance's number (gcn/wave.h interp_indices)
             const Id c = ext(spv::GlslFClamp, {x, cf(0.0f), cf(4294967040.0f)});
             const Id nan = is_nan(x);
             return out_u(m.emit(spv::OpSelect, t_u32, {nan, cu(0), m.emit(spv::OpConvertFToU, t_u32, {c})}));
@@ -3235,11 +3245,38 @@ private:
             ++constant_loads;
             return;
         }
+        if ((cb_uniform >> index) & 1) {
+            // A uniform block bound at the buffer's first byte: dword d is
+            // vec4 d / 4's component d % 4, at constant indices. Every dword
+            // the stage reads lies below the binding's max_dw, inside the
+            // declared block, and the host binds it only where the V#'s range
+            // holds them all; with cb_uniform_range_check it binds any, and a
+            // dword at or past the range (StageParams::cb_stride) reads 0
+            // here, as GCN's range check returns.
+            const bool check = cb_uniform_range_check();
+            const Id range_dw = check ? params_load(stride_loads, 5, index) : 0;
+            Pending p{in.sdst, {}};
+            for (int k = 0; k < count; ++k) {
+                const std::uint32_t dw = off_dw + static_cast<std::uint32_t>(k);
+                const Id in_range = check ? m.emit(spv::OpULessThan, t_bool, {cu(dw), range_dw}) : 0;
+                const Id w = m.load(t_u32, m.access_chain(p_uni_u32, buffer_vars[index], {cu(0), cu(dw / 4), cu(dw % 4)}));
+                const Val v = word(check ? m.emit(spv::OpSelect, t_u32, {in_range, w, cu(0)}) : w);
+                write_scalar(static_cast<std::uint16_t>(in.sdst + k), v);
+                p.values.push_back(v);
+            }
+            pending.push_back(std::move(p));
+            ++buffer_loads;
+            ++uniform_loads;
+            return;
+        }
         const Id bias = cb_bias(index);
+        const Id range_dw = (cb_ranged >> index) & 1 ? params_load(stride_loads, 5, index) : 0;  // TranslateOptions::cb_ranged_dwords
         Pending p{in.sdst, {}};
         for (int k = 0; k < count; ++k) {
-            const Id at = m.emit(spv::OpIAdd, t_u32, {bias, cu(off_dw + static_cast<std::uint32_t>(k))});
-            const Val v = word(m.load(t_u32, m.access_chain(p_ssbo_u32, buffer_vars[index], {cu(0), at})));
+            const std::uint32_t dw = off_dw + static_cast<std::uint32_t>(k);
+            const Id at = m.emit(spv::OpIAdd, t_u32, {bias, cu(dw)});
+            const Id w = m.load(t_u32, m.access_chain(p_ssbo_u32, buffer_vars[index], {cu(0), at}));
+            const Val v = word(range_dw ? m.emit(spv::OpSelect, t_u32, {m.emit(spv::OpULessThan, t_bool, {cu(dw), range_dw}), w, cu(0)}) : w);
             write_scalar(static_cast<std::uint16_t>(in.sdst + k), v);
             p.values.push_back(v);
         }
@@ -4417,7 +4454,9 @@ private:
             reject("interpolation outside a pixel shader");
             return;
         }
-        write_v(in.dst, flt(extract(t_f32, attr(in.attr), in.attr_chan)));
+        Id v = extract(t_f32, attr(in.attr), in.attr_chan);
+        if (test_interp_scale() != 1.0f && !((opt.ps_flat_mask >> in.attr) & 1)) v = fmul(v, cf(test_interp_scale()));
+        write_v(in.dst, flt(v));
     }
 
     // A vertex shader's pos1-3, as translate.cpp exp writes them:
@@ -4519,6 +4558,14 @@ private:
         }
         std::vector<Id> comps(4, cf(0.0f));
         if (in.compr) {
+            Id wide = 0;  // whether the target holds more than a half does, once a component asks
+            const auto rtz = [&](Id x) {
+                if (!wide && !vertex && in.tgt < 8 && export_rtz_mode() == ExportRtz::kByTarget) {
+                    if (!wide_targets) wide_targets = m.spec_const_u32(0xff, kWideTargetSpecId);
+                    wide = m.emit(spv::OpINotEqual, t_bool, {ibin(spv::OpBitwiseAnd, wide_targets, cu(1u << in.tgt)), cu(0)});
+                }
+                return emit_rtz_half(m, {t_bool, t_u32, t_i32, t_f32}, x, wide);
+            };
             for (std::uint32_t pair = 0; pair < 2; ++pair) {
                 if (!((in.dmask >> (pair * 2)) & 3)) continue;
                 if (const auto pk = packed_pairs.find(value(256 + in.vsrc[pair]).id); pk != packed_pairs.end() && pk->second.block == m.blocks()) {
@@ -4528,8 +4575,8 @@ private:
                         comps[pair * 2] = m.emit(spv::OpCompositeExtract, t_f32, {r, 0u});
                         comps[pair * 2 + 1] = m.emit(spv::OpCompositeExtract, t_f32, {r, 1u});
                     } else {
-                        comps[pair * 2] = emit_rtz_half(m, {t_bool, t_u32, t_i32, t_f32}, pk->second.lo);
-                        comps[pair * 2 + 1] = emit_rtz_half(m, {t_bool, t_u32, t_i32, t_f32}, pk->second.hi);
+                        comps[pair * 2] = rtz(pk->second.lo);
+                        comps[pair * 2 + 1] = rtz(pk->second.hi);
                     }
                     continue;
                 }
@@ -4548,8 +4595,8 @@ private:
                         d0 = m.emit(spv::OpCompositeExtract, t_f32, {d, 0u});
                         d1 = m.emit(spv::OpCompositeExtract, t_f32, {d, 1u});
                     } else {
-                        r0 = emit_rtz_half(m, {t_bool, t_u32, t_i32, t_f32}, mp->second.pair.lo);
-                        r1 = emit_rtz_half(m, {t_bool, t_u32, t_i32, t_f32}, mp->second.pair.hi);
+                        r0 = rtz(mp->second.pair.lo);
+                        r1 = rtz(mp->second.pair.hi);
                         d0 = unpack_half(ibin(spv::OpBitwiseAnd, w, cu(0xffff)));
                         d1 = unpack_half(ibin(spv::OpShiftRightLogical, w, cu(16)));
                     }
@@ -8228,11 +8275,29 @@ private:
             m.member_decorate(t_block, 0, spv::DecOffset, {0});
             const Id p_block = m.type_pointer(spv::ScStorageBuffer, t_block);
             p_ssbo_u32 = m.type_pointer(spv::ScStorageBuffer, t_u32);
+            // A plain vertex or pixel stage's buffers read only at constant
+            // offsets: uniform blocks of uvec4s in the stage's uniform slots
+            // (gcn::cb_uniform_plan, cb_binding_in_layout), read by smrd below.
+            const bool plain = (opt.stage == Stage::Vertex || opt.stage == Stage::Pixel) && !tess && !gs &&
+                               opt.tess_role == TranslateOptions::TessRole::None && opt.gs_role == TranslateOptions::GsRole::None;
+            const CbUniformPlan plan = plain ? cb_uniform_plan(ref.buffers, opt.cb_uniform_dwords, opt.stage) : CbUniformPlan{};
+            cb_uniform = plan.mask;
+            if (plain && !cb_uniform) cb_ranged = cb_uniform_mask(ref.buffers, opt.cb_ranged_dwords, opt.stage);  // those cb_stride is given for
+            Id p_ublock = 0;
+            if (cb_uniform) {
+                const Id t_vec4s = m.type_array(t_v4u, cu(kCbUniformDwords / 4));
+                m.decorate(t_vec4s, spv::DecArrayStride, {16});
+                const Id t_ublock = m.type_struct({t_vec4s});
+                m.decorate(t_ublock, spv::DecBlock);
+                m.member_decorate(t_ublock, 0, spv::DecOffset, {0});
+                p_ublock = m.type_pointer(spv::ScUniform, t_ublock);
+            }
             for (std::size_t k = 0; k < ref.buffers.size(); ++k) {
-                const Id var = m.global_variable(p_block, spv::ScStorageBuffer);
+                const bool uniform = (cb_uniform >> k) & 1;
+                const Id var = m.global_variable(uniform ? p_ublock : p_block, uniform ? spv::ScUniform : spv::ScStorageBuffer);
                 m.decorate(var, spv::DecDescriptorSet,
                            {opt.cb_descriptor_set < 0 ? opt.descriptor_set : static_cast<std::uint32_t>(opt.cb_descriptor_set)});
-                m.decorate(var, spv::DecBinding, {ref.buffers[k].binding});
+                m.decorate(var, spv::DecBinding, {plan.fits ? cb_binding_in_layout(ref.buffers, cb_uniform, k, opt.stage) : ref.buffers[k].binding});
                 m.name(var, "cb" + std::to_string(k));
                 interface.push_back(var);
                 buffer_vars.push_back(var);
@@ -8602,6 +8667,11 @@ private:
         }
         head.push_back(std::to_string(exports.size()) + " exports with EXEC set");
         if (image_loads) head.push_back(std::to_string(image_loads) + " image loads at integer coordinates, which take neither a sampler nor derivatives");
+        if (uniform_loads) {
+            head.push_back(std::to_string(uniform_loads) + " of the scalar loads from " + std::to_string(__builtin_popcount(cb_uniform)) +
+                           " constant buffers declared as uniform blocks (read only at constant offsets), each dword checked against the "
+                           "V#'s range as GCN checks it");
+        }
         head.push_back(std::to_string(buffer_loads) + " scalar loads, every one from a storage buffer the reference binds" +
                        (ranged_loads ? " (" + std::to_string(ranged_loads) + " at a run-time offset, each dword checked against the V#'s range "
                                        "as GCN checks it)"

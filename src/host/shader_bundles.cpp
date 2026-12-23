@@ -5,6 +5,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -25,11 +26,67 @@ constexpr const char* kBundles[] = {
 struct Bundles {
     std::once_flag once;
     bool ok = false;
+    std::atomic<bool> ready{false};  // read (shader_bundle_hull_sets_none asks without waiting for the read)
     std::vector<BundleShader> list;
     std::unordered_map<std::string, std::size_t> by_name;  // index into list
     std::string summary;
+    // Every entry's base name and its program's name, both ways (an entry
+    // repeats a program under each material name that uses it).
+    std::unordered_map<std::string, std::string> program_of_entry;
+    std::unordered_map<std::string, std::vector<std::string>> entries_of_program;
+    // The material pairing (shader_bundle_pixel_partners), made once.
+    std::once_flag pairs_once;
+    std::unordered_map<std::string, std::vector<std::string>> ps_of, vs_of;
 };
 Bundles g_bundles;
+
+std::string entry_base(const std::string& name) {
+    const std::size_t at = name.find_last_of("\\/");
+    return at == std::string::npos ? name : name.substr(at + 1);
+}
+
+// A vertex, hull or domain entry's pixel shaders: its name without the
+// extension and an "@[...]" tag ("GXFlver_X_Fwd_Skin@[cl].vpo" ->
+// "GXFlver_X_Fwd_Skin"), then without its last "_part" until "<stem>.ppo" or
+// "<stem>_[A].ppo" is an entry ("GXFlver_X_Fwd.ppo"): the material's own
+// pixel shader and its alpha-tested one.
+void pixel_entries_for(const std::string& entry, std::vector<std::string>& out) {
+    const std::size_t dot = entry.rfind('.');
+    if (dot == std::string::npos) return;
+    std::string stem = entry.substr(0, dot);
+    if (const std::size_t tag = stem.find('@'); tag != std::string::npos) stem.resize(tag);
+    for (int cut = 0; cut < 4 && !stem.empty(); ++cut) {
+        bool found = false;
+        for (const char* tail : {".ppo", "_[A].ppo"}) {
+            const auto it = g_bundles.program_of_entry.find(stem + tail);
+            if (it != g_bundles.program_of_entry.end()) {
+                out.push_back(it->second);
+                found = true;
+            }
+        }
+        if (found) return;
+        const std::size_t us = stem.rfind('_');
+        if (us == std::string::npos || us == 0) return;
+        stem.resize(us);
+    }
+}
+void make_pairs() {
+    for (const auto& [entry, program] : g_bundles.program_of_entry) {
+        if (entry.size() < 4 || entry.compare(entry.size() - 4, 4, ".vpo") != 0) continue;
+        std::vector<std::string> ps;
+        pixel_entries_for(entry, ps);
+        for (const std::string& p : ps) {
+            g_bundles.ps_of[program].push_back(p);
+            g_bundles.vs_of[p].push_back(program);
+        }
+    }
+    for (auto* m : {&g_bundles.ps_of, &g_bundles.vs_of}) {
+        for (auto& [k, v] : *m) {
+            std::sort(v.begin(), v.end());
+            v.erase(std::unique(v.begin(), v.end()), v.end());
+        }
+    }
+}
 
 void read_bundles() {
     const auto t0 = std::chrono::steady_clock::now();
@@ -56,6 +113,10 @@ void read_bundles() {
             ++entries;
             const std::string name = shader_container_name(e.data.data(), e.data.size());
             if (name.empty()) continue;
+            {
+                const std::string base = entry_base(e.name);
+                if (g_bundles.program_of_entry.emplace(base, name).second) g_bundles.entries_of_program[name].push_back(base);
+            }
             if (g_bundles.by_name.count(name)) {
                 ++repeats;
                 continue;
@@ -71,6 +132,7 @@ void read_bundles() {
         }
     }
     g_bundles.ok = !g_bundles.list.empty();
+    g_bundles.ready.store(true, std::memory_order_release);
     const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     std::size_t by_type[8] = {};
     for (const BundleShader& s : g_bundles.list) by_type[s.type >= 0 && s.type < 8 ? s.type : 7] += 1;
@@ -115,6 +177,100 @@ std::shared_ptr<const std::vector<std::uint8_t>> shader_bundle_container(const s
     if (!shader_bundles_load()) return nullptr;
     const auto it = g_bundles.by_name.find(name);
     return it == g_bundles.by_name.end() ? nullptr : g_bundles.list[it->second].container;
+}
+
+const std::vector<std::string>& shader_bundle_pixel_partners(const std::string& vs) {
+    static const std::vector<std::string> none;
+    if (!shader_bundles_load()) return none;
+    std::call_once(g_bundles.pairs_once, make_pairs);
+    const auto it = g_bundles.ps_of.find(vs);
+    return it == g_bundles.ps_of.end() ? none : it->second;
+}
+
+const std::vector<std::string>& shader_bundle_vertex_partners(const std::string& ps) {
+    static const std::vector<std::string> none;
+    if (!shader_bundles_load()) return none;
+    std::call_once(g_bundles.pairs_once, make_pairs);
+    const auto it = g_bundles.vs_of.find(ps);
+    return it == g_bundles.vs_of.end() ? none : it->second;
+}
+
+const std::vector<std::string>& shader_bundle_entries(const std::string& name) {
+    static const std::vector<std::string> none;
+    if (!shader_bundles_load()) return none;
+    const auto it = g_bundles.entries_of_program.find(name);
+    return it == g_bundles.entries_of_program.end() ? none : it->second;
+}
+
+std::string shader_bundle_program(const std::string& entry) {
+    if (!shader_bundles_load()) return {};
+    const auto it = g_bundles.program_of_entry.find(entry);
+    return it == g_bundles.program_of_entry.end() ? std::string() : it->second;
+}
+
+// The names a vertex entry's hull and domain shaders may go by: its own, then without its variant parts - the clip
+// variants' "@[..]", the instanced "_Ins" and the skinned "_Skin" - which GX draws with the plain mesh's hull and domain
+// shaders (the woods' instanced trees: LS cc0f4e5a, "_Gbuf_Ins_PN", with "_Gbuf_PN"'s; of the flver bundle's 500
+// tessellated vertex entries 220 have a hull of their own name, and every skinned one has its plain name's).
+static std::vector<std::string> hull_entry_bases(const std::string& base) {
+    std::vector<std::string> out{base};
+    std::string b = base;
+    const auto add = [&] {
+        if (std::find(out.begin(), out.end(), b) == out.end()) out.push_back(b);
+    };
+    if (const std::size_t at = b.find("@["); at != std::string::npos) {
+        const std::size_t close = b.find(']', at);
+        if (close != std::string::npos) {
+            b.erase(at, close - at + 1);
+            add();
+        }
+    }
+    for (const char* tok : {"_Ins_", "_Skin_"}) {
+        for (std::size_t at; (at = b.find(tok)) != std::string::npos;) b.replace(at, std::strlen(tok), "_");
+        add();
+    }
+    return out;
+}
+static const std::string* entry_program(const std::vector<std::string>& bases, const char* ext) {
+    for (const std::string& b : bases) {
+        if (const auto it = g_bundles.program_of_entry.find(b + ext); it != g_bundles.program_of_entry.end()) return &it->second;
+    }
+    return nullptr;
+}
+
+std::vector<BundleHullSet> shader_bundle_hull_sets(const std::string& ls) {
+    std::vector<BundleHullSet> out;
+    if (!shader_bundles_load()) return out;
+    const auto it = g_bundles.entries_of_program.find(ls);
+    if (it == g_bundles.entries_of_program.end()) return out;
+    for (const std::string& entry : it->second) {
+        if (entry.size() < 4 || entry.compare(entry.size() - 4, 4, ".vpo") != 0) continue;
+        const std::vector<std::string> bases = hull_entry_bases(entry.substr(0, entry.size() - 4));
+        const std::string* hs = entry_program(bases, ".hpo");
+        const std::string* ds = entry_program(bases, ".dpo");
+        if (!hs || !ds) continue;
+        BundleHullSet set{*hs, *ds, {}};
+        pixel_entries_for(entry, set.ps);
+        std::sort(set.ps.begin(), set.ps.end());
+        set.ps.erase(std::unique(set.ps.begin(), set.ps.end()), set.ps.end());
+        if (set.ps.empty()) continue;
+        bool seen = false;
+        for (const BundleHullSet& o : out) seen = seen || (o.hs == set.hs && o.ds == set.ds && o.ps == set.ps);
+        if (!seen) out.push_back(std::move(set));
+    }
+    return out;
+}
+
+bool shader_bundle_hull_sets_none(const std::string& ls) {
+    if (!g_bundles.ready.load(std::memory_order_acquire) || !g_bundles.ok) return false;
+    const auto it = g_bundles.entries_of_program.find(ls);
+    if (it == g_bundles.entries_of_program.end()) return true;
+    for (const std::string& entry : it->second) {
+        if (entry.size() < 4 || entry.compare(entry.size() - 4, 4, ".vpo") != 0) continue;
+        const std::vector<std::string> bases = hull_entry_bases(entry.substr(0, entry.size() - 4));
+        if (entry_program(bases, ".hpo") && entry_program(bases, ".dpo")) return false;
+    }
+    return true;
 }
 
 std::string shader_bundle_file_name(const std::string& name) {

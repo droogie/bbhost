@@ -64,6 +64,27 @@ std::set<std::string> items(int n) {
     return out;
 }
 
+// Where a section's rows are placed, in stage pixels from the section's place:
+// Item_<n>_0's n -> y.
+std::map<int, double> row_places(const Bytes& movie, const char* name) {
+    std::map<int, double> out;
+    std::optional<std::uint16_t> cid;
+    for (const Tag& t : tags(movie, body_start(movie), movie.size())) {
+        if (t.code != kPlace3 && t.code != kPlace2) continue;
+        const Placement p = placement(movie, t.code, t.s);
+        if (p.name && *p.name == name && p.cid) cid = p.cid;
+    }
+    const auto sprite = cid ? find_sprite(movie, *cid) : std::nullopt;
+    if (!sprite) return out;
+    for (const Tag& t : tags(movie, sprite->s + 4, sprite->e)) {
+        if (t.code != kPlace2 && t.code != kPlace3) continue;
+        const Placement p = placement(movie, t.code, t.s);
+        if (p.cid && p.has_mat && p.name && starts_with(*p.name, "Item_") && ends_with(*p.name, "_0"))
+            out[std::atoi(p.name->substr(5, p.name->size() - 7).c_str())] = static_cast<double>(p.ty) / 20.0;
+    }
+    return out;
+}
+
 // The sections build_option_movie makes.
 const char* const kSections[] = {"PCSetting", "PCGraphics", "PCControls", "PCKeys", "PCEffects",
                                  "PCCamera",  "PCDeck",     "PCEnhance",  "PCUpscale"};
@@ -153,10 +174,12 @@ int main() {
     }
     const std::set<std::string> gfx = section_rows(movie, "PCGraphics");
     CHECK(gfx == items(8));  // seven widget rows and the Defaults label
-    // PC Settings has seven rows on Windows (one added, as PC Graphics'
-    // seventh), six elsewhere, and the label; PC Effects keeps six rows and
-    // the label.
+    // PC Settings has eight rows on Windows, seven elsewhere, and the label;
+    // PC Effects keeps six rows and the label.
     CHECK(section_rows(movie, "PCSetting") == items(kPcSettingSlots + 1));
+    // PC Camera: a row for each of its five, and the label (four until
+    // 2026-12-22: Camera Auto-Rotate was drawn in the label's place, without a value).
+    CHECK(section_rows(movie, "PCCamera") == items(kPcCameraSlots + 1));
     CHECK(section_rows(movie, "PCEffects") == items(7));
     // PC Upscaling: a slot for each of its rows - seven on Windows, six
     // elsewhere (no Frame generation) - and the label.
@@ -164,6 +187,20 @@ int main() {
     // PC Enhancements: a row for each of its toggles (engine/option_menu.cpp's
     // g_enhance) and the Defaults label.
     CHECK(section_rows(movie, "PCEnhance") == items(7));
+    // However many rows PC Settings has, its label is no lower than PC
+    // Graphics' under seven, its first row where every section's is, and its
+    // rows evenly spaced above the label.
+    {
+        const std::map<int, double> set = row_places(movie, "PCSetting"), seven = row_places(movie, "PCGraphics");
+        CHECK(set.size() == static_cast<std::size_t>(kPcSettingSlots) + 1 && seven.size() == 8);
+        if (set.size() > 2 && seven.size() == 8) {
+            CHECK(std::fabs(set.at(0) - seven.at(0)) < 0.1 && set.rbegin()->second < seven.rbegin()->second + 0.1);
+            const double pitch = (set.at(kPcSettingSlots - 1) - set.at(0)) / (kPcSettingSlots - 1);
+            for (int k = 1; k < kPcSettingSlots; ++k) CHECK(std::fabs(set.at(k) - set.at(k - 1) - pitch) < 1.5);
+            CHECK(pitch > 48.0 && pitch < 58.0);  // a row's text and its underline take about 42
+            std::printf("PC Settings: %d rows %.1f px apart, Defaults at %.1f\n", kPcSettingSlots, pitch, set.rbegin()->second);
+        }
+    }
     std::printf("PCGraphics rows:");
     for (const std::string& r : gfx) std::printf(" %s", r.c_str());
     std::printf("\n");
@@ -201,6 +238,8 @@ int main() {
     CHECK(rows.count(117009) && rows.at(117009).text == "HLSL Shaders" && rows.at(117009).help.find("restart") != std::string::npos);
     CHECK(rows.count(116008) && rows.at(116008).text == "Texture Quality");
     CHECK(rows.count(116009) && rows.at(116009).text == "Stay Borderless");
+    CHECK(rows.count(116010) && rows.at(116010).text == "HUD Layout" && rows.count(116046) && rows.at(116046).text == "Centered" &&
+          rows.count(116047) && rows.at(116047).text == "Anchored");
     CHECK(rows.count(116045) && rows.count(116042) && rows.count(116043) && rows.count(116044) && rows.at(116044).text == "High");
     CHECK(rows.count(124005) && rows.at(124005).text == "Full Phantom HP" && rows.at(124005).help.find("restart") != std::string::npos);
     CHECK(rows.count(124006) && rows.at(124006).text == "Auto-Replenish Items" &&

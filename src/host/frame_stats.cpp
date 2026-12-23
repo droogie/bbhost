@@ -1,9 +1,11 @@
 #include "host/frame_stats.h"
 
+#include "core/host_clock.h"
 #include "decomp/gx/render_queue.h"
 #include "engine/frame_rate.h"
 #include "hle/modules.h"
 #include "host/gpu.h"
+#include "host/gxvk_lists.h"
 #include "host/perf_graphs.h"
 #include "host/perf_meter.h"
 #include "log.h"
@@ -157,6 +159,7 @@ void log_detail(const GpuStats& was, const GpuStats& now, const std::vector<doub
 }  // namespace
 
 void frame_stats_on_flip() {
+    gxvk_lists::flip_seen(host_clock_monotonic_ns());  // the draw pool's duty's frames' evenness (host/gxvk_rest.h), always
     perf_meter_flip();  // the bottleneck meter's intervals (host/perf_meter.h), with or without frame statistics
     render_queue_flip(static_cast<std::uint32_t>(hle_video_flip_count()), frame_rate_limit_fps());  // the cut's choice, BBHOST_RQ_CENSUS
     const bool on = frame_stats_enabled();

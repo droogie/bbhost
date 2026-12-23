@@ -16,8 +16,13 @@
 // store (0x2acd091) - write nothing, and return the write pointer: nothing
 // reads the packets or the result. That replaces the two five-byte NOPs
 // render/cporder wrote over those calls, the last byte patches of its dead
-// packets. With the CP census (BBHOST_CP_CENSUS=1) each packet's caller goes
-// into a ring the census reads (gnm_dma_caller), as its prologue hook did.
+// packets.
+//
+// Every packet it writes is counted by its caller's return address (a fixed
+// table, filled with compare-and-swaps: no lock, no allocation) for the exit
+// line: no command processor runs a DMA_DATA it was not handed in a token,
+// and the host lists do not carry these, so each counted packet is one the
+// GPU never sees - none in any run.
 //
 // A leaf: entered straight from the game's code, it touches only the game's
 // memory and its own globals. BBHOST_DECOMP_COMPARE=1 runs the game's version
@@ -31,6 +36,7 @@
 #include "log.h"
 
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -50,17 +56,32 @@ struct GdsMove {
 constexpr GdsMove kGdsMoves[2] = {{0x2acc30f, {0xe8, 0x4c, 0x7b, 0x9a, 0xfe}}, {0x2acd08c, {0xe8, 0xcf, 0x6d, 0x9a, 0xfe}}};
 
 // Set by gnm_dma_configure before any of the game's code runs; read by the leaf.
-u8 g_gds_dead = 0, g_census = 0;
+u8 g_gds_dead = 0;
 u64 g_gds_return[2] = {~0ull, ~0ull};
 std::atomic<u64> g_gds_skipped{0};
 
-// The census's ring: the last packets' places and callers (leaf-safe).
-constexpr u32 kRing = 4096;
-struct RingSlot {
-    std::atomic<u64> va{0}, caller{0};
-};
-RingSlot g_ring[kRing];
-std::atomic<u32> g_ring_next{0};
+// The packets written, by the caller's return address: kCallers slots, each
+// claimed once with a compare-and-swap (0: free), probed linearly from the
+// address's hash; a caller past a full table is counted in g_written_other.
+constexpr int kCallers = 32;
+std::atomic<u64> g_caller[kCallers] = {};
+std::atomic<u64> g_written_by[kCallers] = {};
+std::atomic<u64> g_written{0}, g_written_other{0};
+
+inline void count_written(u64 ret) {
+    g_written.fetch_add(1, std::memory_order_relaxed);
+    const int h = static_cast<int>((ret * 0x9e3779b97f4a7c15ull) >> 59);  // 0..31
+    for (int i = 0; i < kCallers; ++i) {
+        const int k = (h + i) & (kCallers - 1);
+        u64 have = g_caller[k].load(std::memory_order_relaxed);
+        if (have == 0 && g_caller[k].compare_exchange_strong(have, ret, std::memory_order_relaxed)) have = ret;
+        if (have == ret) {
+            g_written_by[k].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    g_written_other.fetch_add(1, std::memory_order_relaxed);
+}
 
 using Refill = GUEST_ABI u64 (*)(u64 cb, u32 dwords, u64 arg, u64 room);
 
@@ -93,14 +114,8 @@ inline u64 dma_from(u64 ret, u64 cb, u32 dst_sel, u64 dst, u32 src_sel, u64 src,
         g_gds_skipped.fetch_add(1, std::memory_order_relaxed);
         return load<u64>(cb + 0x10);
     }
-    const u64 wp = load<u64>(cb + 0x10);
-    const u64 r = write_dma(cb, dst_sel, dst, src_sel, src, bytes, blocking);
-    if (g_census && load<u64>(cb + 0x10) != wp) {
-        RingSlot& s = g_ring[g_ring_next.fetch_add(1, std::memory_order_relaxed) & (kRing - 1)];
-        s.caller.store(ret, std::memory_order_relaxed);
-        s.va.store(r, std::memory_order_release);
-    }
-    return r;
+    count_written(ret);
+    return write_dma(cb, dst_sel, dst, src_sel, src, bytes, blocking);
 }
 
 }  // namespace
@@ -164,15 +179,24 @@ GUEST_ABI u64 compare_dma(u64 cb, u64 dst_sel, u64 dst, u64 src_sel, u64 src, u6
 
 void report() {
     if (decomp_placed("gnm_dma_data") != 1) return;
-    host_log("decomp: the DMA_DATA writer: the two moves through GDS %s (%llu calls not written)",
+    char by[32 * 28 + 64] = "";
+    std::size_t at = 0;
+    for (int k = 0; k < kCallers; ++k) {
+        const u64 ret = g_caller[k].load(std::memory_order_relaxed);
+        if (!ret || at >= sizeof by - 32) continue;
+        at += static_cast<std::size_t>(std::snprintf(by + at, sizeof by - at, " 0x%llx %llu;", static_cast<ull>(ret - g_decomp_slide + 0x400000),
+                                                     static_cast<ull>(g_written_by[k].load(std::memory_order_relaxed))));
+    }
+    host_log("decomp: the DMA_DATA writer: %llu packets written (no command processor runs them), by caller:%s%s; the two moves "
+             "through GDS %s (%llu calls not written)",
+             static_cast<ull>(g_written.load()), at ? by : " none", g_written_other.load() ? " (and callers past the table's)" : "",
              g_gds_dead ? "write nothing: the counters ride in the dispatch tokens" : "write their packets",
              static_cast<ull>(g_gds_skipped.load()));
 }
 
 }  // namespace
 
-void gnm_dma_configure(bool gds_moves_dead, bool census) {
-    g_census = census ? 1 : 0;
+void gnm_dma_configure(bool gds_moves_dead) {
     g_gds_dead = 0;
     if (!gds_moves_dead) return;
     // The two calls still the game's, as written against.
@@ -188,16 +212,6 @@ void gnm_dma_configure(bool gds_moves_dead, bool census) {
 }
 
 bool gnm_dma_placed() { return decomp_placed("gnm_dma_data") == 1; }
-
-std::uint64_t gnm_dma_caller(std::uint64_t packet_va) {
-    for (const RingSlot& s : g_ring) {
-        if (s.va.load(std::memory_order_acquire) == packet_va) {
-            const u64 ret = s.caller.load(std::memory_order_relaxed);
-            return ret ? ret - g_decomp_slide + 0x400000 : 0;
-        }
-    }
-    return 0;
-}
 
 void decomp_gx_dma_add() {
     if (const char* e = std::getenv("BBHOST_CP_WRITERS"); e && e[0] == '1') return;

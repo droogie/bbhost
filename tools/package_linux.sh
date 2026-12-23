@@ -102,8 +102,9 @@ glibcxx=$(objdump -T "$bin" | grep -o 'GLIBCXX_[0-9.]*' | sort -uV | tail -1)
 
 cat > "$dir/run-bbhost.sh" <<'EOF'
 #!/bin/bash
-# Starts bbhost and keeps its log in logs/ (the newest ten are kept).
+# Starts bbhost. What it logs goes to logs/ (the newest ten are kept): only a crash's report, unless the log is on.
 #   ./run-bbhost.sh                       the per-user config (~/.local/share/bbhost/bbhost.toml)
+#   ./run-bbhost.sh --log                 with the log, for a bug report (off by default: it costs frame rate)
 #   BBHOST_CONFIG=other.toml ./run-bbhost.sh   that file on top of it
 cd "$(dirname "$0")" || exit 1
 cfg=${BBHOST_CONFIG:-bbhost.toml}
@@ -112,10 +113,12 @@ log=logs/bbhost-$(date +%Y%m%d-%H%M%S).log
 ls -1t logs/bbhost-*.log 2>/dev/null | tail -n +10 | xargs -r rm -f
 args=()
 [ -f "$cfg" ] && args=(--config "$cfg")
-echo "bbhost: config ${args[1]:-per-user}, log $(pwd)/$log"
+echo "bbhost: config ${args[1]:-per-user}, log $(pwd)/$log (a crash's report only, unless started with --log)"
 # tee -i: Ctrl-C stops the game, not the log, so its last lines are kept.
 ./bbhost "${args[@]}" "$@" 2>&1 | tee -i "$log"
-exit "${PIPESTATUS[0]}"
+rc=${PIPESTATUS[0]}
+[ -s "$log" ] || rm -f "$log"  # nothing was logged
+exit "$rc"
 EOF
 chmod +x "$dir/run-bbhost.sh"
 
@@ -225,7 +228,9 @@ ${upscale_text}Setup
   bbhost.example.toml lists every setting.
 
 Run
-  ./run-bbhost.sh          (the log goes to logs/ and the terminal)
+  ./run-bbhost.sh
+  ./run-bbhost.sh --log    (with its log in logs/ and the terminal: start it
+                           so to report a problem, and send that file)
   The first visit to an area stutters for a moment while its graphics are
   prepared for your GPU; later visits do not. F10 in the game window opens
   the PC settings: resolution, window mode, V-Sync, frame cap, mouse, key

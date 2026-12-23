@@ -98,6 +98,16 @@ bool load_bundle(const std::string& path, std::vector<gcn::BundleEntry>& entries
     return true;
 }
 
+// GCN2HLSL_CB_UNIFORM=0: constant buffers all storage buffers in the lifts (BBHOST_CB_UNIFORM=0); otherwise those read
+// only at constant offsets are uniform buffers of up to 64 KiB, as the renderer makes them (gcn::cb_uniform_mask).
+std::uint32_t cb_uniform_dwords() {
+    static const std::uint32_t v = [] {
+        const char* e = std::getenv("GCN2HLSL_CB_UNIFORM");
+        return e && e[0] == '0' ? 0u : gcn::kCbUniformDwords;
+    }();
+    return v;
+}
+
 std::string validate(const std::vector<std::uint32_t>& spirv) {
     spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
     std::string msg;
@@ -739,6 +749,7 @@ int main(int argc, char** argv) {
                 o.cb_binding_base = gcn::kBindingStorageBuffer0 + gcn::kMaxBuffers;
                 o.cb_ssbo = true;
                 o.cb_no_fallback = true;
+                o.cb_uniform_dwords = cb_uniform_dwords();  // read only at constant offsets: uniform buffers, as the renderer
                 o.exec_known = true;
                 for (const gcn::PredictedImage& pi : gcn::predict_image_dims(j.program, paths)) o.image_dims.emplace_back(pi.dim, pi.arrayed);
                 o.sampler_force_unnormalized.assign(paths.samplers.size(), false);
@@ -802,6 +813,7 @@ int main(int argc, char** argv) {
                 o.rsrc1 = rsrc1;
                 o.rsrc2 = rsrc2;
                 o.vs_out_cntl = regs[8];
+                o.cb_uniform_dwords = cb_uniform_dwords();  // read only at constant offsets: uniform buffers, as the renderer
                 if (clip) {
                     const std::uint32_t c = regs[8];
                     if ((c & (1u << 22)) && (c & 0xf) && !(c & 0xfff0) && !(c & (1u << 23))) {
@@ -930,6 +942,14 @@ int main(int argc, char** argv) {
             if (j.kind == Kind::Pixel || j.kind == Kind::Vertex) {
                 gcn::ShaderReflection refl;
                 if (gcn::parse_reflection(j.container, refl)) gcn::name_lift(l, ref, refl);
+            }
+            // The lift's own module, which the game runs with the HLSL path off.
+            if (const std::string v = validate(l.spirv); !v.empty()) {
+                result = "lift-invalid", reason = v;
+                std::lock_guard<std::mutex> lk(t.mu);
+                t.invalid["lift: " + reason_key(v)]++;
+                line();
+                continue;
             }
             {
                 std::lock_guard<std::mutex> lk(t.mu);

@@ -14,7 +14,7 @@ player's own files). A list holds none: each program is named as the game's
 files name it (its footer's hash), with its word count and hash, and bbhost
 takes the words from the player's own files at the start - the bundles, or
 the eboot for the eboot's own programs (YEBIS's, Scaleform's), with --eboot -
-patched as the draws read them, dropping a record whose hash does not match.
+dropping a record whose hash does not match.
 A fetch shader's words are made by the engine at run time and are in no file:
 a list carries them as the manifest does (the owner accepted that on
 2026-10-17, so tessellated pipelines are listed too); --no-fetch-words leaves
@@ -52,8 +52,11 @@ VERSION = 6  # 2: tessellated pipelines (their LS and hull programs, the LS's fe
 #             4: compute records (ComputeRecipe); 5: geometry-shader pipelines (their ES and copy shader);
 #             6: a plugin's look (the PS1's snap, the Isometric's cutaway: flag 8192)
 READS = (2, 3, 4, 5, 6)
-COMPUTE_RECORD = 1 << 30  # a record's flags: a compute record
+# A record's flags (src/host/recipe_flags.h): a compute record, the programs a list names, and a storage lean variant
+# (its constant buffers all storage buffers), which keeps its flag in a list.
+COMPUTE_RECORD = 1 << 30
 VS_REF, PS_REF, LS_REF, HS_REF = 256, 512, 1024, 2048
+STORAGE_LEAN = 1 << 12
 TESS_HAS_LS, TESS_HAS_HS, TESS_HAS_FETCH, TESS_LS_PASSES, TESS_GS, TESS_LOOK = 64, 128, 256, 1024, 4096, 8192
 LOOK_CELLS, LOOK_PIXEL_CUT = 6 * 4, 16 * 4  # render.cpp DrawState::snap_cells, host/pixel_cutaway.h PixelCut
 GS_ES_REF, GS_COPY_REF = 1, 2  # a geometry-shader section's own flags
@@ -446,7 +449,7 @@ def make_list(recipes, progs, eboot_given=True, fetch_words=True, copies=None):
                 if progs[name] == prog:
                     plain += 1
                 else:
-                    patched += 1  # bbhost patched it (host/shader_patch.cpp): the hash is the patched words'
+                    patched += 1  # a bbhost before v0.2.41 patched it (Motion blur Off): a start drops the record
         rc.flags |= VS_REF
         rc.vs_ref = (len(rc.vs) // 4, fnv1a(rc.vs))
         rc.vs = None
@@ -523,7 +526,8 @@ def main():
         out, left, plain, patched = make_list(recipes, progs, bool(args.eboot), not args.no_fetch_words, copy_programs(args.app0))
         write_file(args.out, 0, origin, out)
         size = Path(args.out).stat().st_size
-        print("%s: %d of %d pipelines (%.1f KiB, no program words: %d programs as the game's files have them, %d as bbhost patches them)" % (
+        print("%s: %d of %d pipelines (%.1f KiB, no program words: %d programs as the game's files have them, %d as an older bbhost "
+              "patched them, whose records a start drops)" % (
             args.out, len(out), len(recipes), size / 1024.0, plain, patched))
         for why, n in left.most_common():
             print("  left out: %d with %s" % (n, why))
@@ -555,9 +559,9 @@ def main():
                 ok += 1
             else:
                 patched += 1
-    print("%s: %d pipelines and %d compute pipelines; program references: %d match the game's files, %d differ (bbhost's shader patches, "
-          "checked at its start), %d not in these files" % (args.file, sum(1 for rc in recipes if not rc.compute),
-                                                            sum(1 for rc in recipes if rc.compute), ok, patched, bad))
+    print("%s: %d pipelines and %d compute pipelines; program references: %d match the game's files, %d differ (patched by an older "
+          "bbhost; a start drops their records), %d not in these files" % (args.file, sum(1 for rc in recipes if not rc.compute),
+                                                                           sum(1 for rc in recipes if rc.compute), ok, patched, bad))
     return 1 if bad else 0
 
 

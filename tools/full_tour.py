@@ -66,7 +66,6 @@ import glob
 import json
 import math
 import os
-os.environ.setdefault("BBHOST_TOOLING", "1")  # the log and reports these runs read (off by default since v0.2.38)
 from pathlib import Path
 import random
 import re
@@ -518,6 +517,9 @@ def chunk_tour(plan, ch, args):
             lines.append("mark %s:view" % tag)
             lines.append("hold %.1f" % EST["twelve_hold"])
             lines.append("dump %s-view" % safe(tag))
+            # The host reads its requests ten times a second: a travel asked for in the next frame can have the screen
+            # black, but for the save's icon, before the picture is taken.
+            lines.append("hold 1.0")
         for s in it["stops"]:
             name = "%s:%s" % (tag, s["name"])
             lines.append("warp %s %.3f %.3f %.3f 0 %.1f" % (name, s["pos"][0], s["pos"][1], s["pos"][2], hold))
@@ -694,6 +696,32 @@ def tour_launch(pass_dir, plan, say, hang_s=90.0, title_idle=0.0):
     return {"returncode": rc, "stop_reason": stop_reason or "the game exited", "elapsed_s": round(time.monotonic() - started, 1)}
 
 
+def run_settings(pass_dir, budget, pipeline_list=None, env=()):
+    """A chunk's BBHOST_* settings for its game (area_check.game_env adds the
+    harness's defaults - the log and the reports this tool reads - under
+    them); --env's (`env`, NAME=VALUE) last."""
+    settings = {
+        "BBHOST_HEADLESS": "1", "BBHOST_NP_SIGNED_OUT": "1", "BBHOST_SETUP_WINDOW": "0", "BBHOST_SKIP_INTRO": "1",
+        "BBHOST_CONFIG_DIR": str(pass_dir / "cfg"), "BBHOST_OPTIONS_PATH": str(pass_dir / "cfg" / "bbhost-options.toml"),
+        "BBHOST_GAME_FPS": "60", "BBHOST_FRAME_STATS": "1", "BBHOST_FRAME_DETAIL": "1", "BBHOST_STALL_MS": "40",
+        "BBHOST_TEST_WARP": "1", "BBHOST_TEST_REQUESTS": str(pass_dir / "requests"),
+        "BBHOST_MAPVAL_TOUR": str(pass_dir / "tour.txt"), "BBHOST_MAPVAL_START": "8", "BBHOST_MAPVAL_DUMPS": str(pass_dir / "frames"),
+        "BBHOST_MAPVAL_WARP_TRIES": "3",
+        "BBHOST_MAPVAL_FLOAT": "1",  # gravity held at 0 through a map's stops: no fall through unloaded collision
+        # the probe skips to the exit this long after it loads: the run ends
+        # cleanly (reports, caches saved) inside the lock hold's budget
+        "BBHOST_MAPVAL_DEADLINE": "%.0f" % max(120.0, budget - 75.0),
+        "BBHOST_LOG_NEW_RECIPES": "1", "BBHOST_LOG_STAGE_TRANSLATIONS": "1", "BBHOST_LOG_PIPELINE_BUILDS": "5",
+        "BBHOST_FS_TRACE": ".msb",
+    }
+    if pipeline_list:
+        settings["BBHOST_PIPELINE_LIST"] = str(Path(pipeline_list).resolve())
+    for item in env:
+        k, _, v = item.partition("=")
+        settings[k] = v
+    return settings
+
+
 def do_run(args):
     plan = json.loads((Path(args.plan) / "plan.json").read_text())
     ch = plan["chunks"][args.chunk]
@@ -746,25 +774,7 @@ def do_run(args):
     (pass_dir / "cfg" / "bbhost.toml").write_text(toml)
     tour = (Path(args.plan) / ("chunk%02d.txt" % args.chunk)).read_text()
     (pass_dir / "tour.txt").write_text(tour)
-    settings = {
-        "BBHOST_HEADLESS": "1", "BBHOST_NP_SIGNED_OUT": "1", "BBHOST_SETUP_WINDOW": "0", "BBHOST_SKIP_INTRO": "1",
-        "BBHOST_CONFIG_DIR": str(pass_dir / "cfg"), "BBHOST_OPTIONS_PATH": str(pass_dir / "cfg" / "bbhost-options.toml"),
-        "BBHOST_GAME_FPS": "60", "BBHOST_FRAME_STATS": "1", "BBHOST_FRAME_DETAIL": "1", "BBHOST_STALL_MS": "40",
-        "BBHOST_TEST_WARP": "1", "BBHOST_TEST_REQUESTS": str(pass_dir / "requests"),
-        "BBHOST_MAPVAL_TOUR": str(pass_dir / "tour.txt"), "BBHOST_MAPVAL_START": "8", "BBHOST_MAPVAL_DUMPS": str(pass_dir / "frames"),
-        "BBHOST_MAPVAL_WARP_TRIES": "3",
-        "BBHOST_MAPVAL_FLOAT": "1",  # gravity held at 0 through a map's stops: no fall through unloaded collision
-        # the probe skips to the exit this long after it loads: the run ends
-        # cleanly (reports, caches saved) inside the lock hold's budget
-        "BBHOST_MAPVAL_DEADLINE": "%.0f" % max(120.0, args.budget - 75.0),
-        "BBHOST_LOG_NEW_RECIPES": "1", "BBHOST_LOG_STAGE_TRANSLATIONS": "1", "BBHOST_LOG_PIPELINE_BUILDS": "5",
-        "BBHOST_FS_TRACE": ".msb",
-    }
-    if args.list:
-        settings["BBHOST_PIPELINE_LIST"] = str(Path(args.list).resolve())
-    for item in args.env or []:
-        k, _, v = item.partition("=")
-        settings[k] = v
+    settings = run_settings(pass_dir, args.budget, pipeline_list=args.list, env=args.env or [])
     budget = args.budget
     argv = world_baseline.launch_argv([str(Path(args.bbhost).resolve()), "--config", str(pass_dir / "cfg" / "bbhost.toml")], args.numa_node)
     if args.cpus:
@@ -1448,7 +1458,7 @@ def do_list(args):
     size = Path(args.out).stat().st_size
     fetch_bytes = sum(len(rc.fetch or b"") + len(rc.ls_fetch or b"") + sum(len(e["fetch"] or b"") for e in rc.lsps) for rc in out if not rc.compute)
     computes = sum(1 for rc in out if rc.compute)
-    print("%s: %d of %d pipelines, %d of them compute (%.1f KiB; programs named, %d as the game's files have them, %d as bbhost patches them; "
+    print("%s: %d of %d pipelines, %d of them compute (%.1f KiB; programs named, %d as the game's files have them, %d as an older bbhost patched them; "
           "%.1f KiB of fetch shaders' words); order %s%s" % (args.out, len(out), len(recipes), computes, size / 1024.0, plain, patched,
                                                            fetch_bytes / 1024.0, args.order,
                                                            " (%d not found in the logs, last)" % unknown if unknown else ""))

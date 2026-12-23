@@ -32,9 +32,12 @@
 //             the stub as a movabs), and a buffer's resource release
 //             0x256d690 (rdi = holder + 0x18).
 #include "engine/gx_resources.h"
+#include "engine/gx_written.h"
 
 #include "core/elf.h"
 #include "core/portable.h"
+#include "core/thunk.h"
+#include "core/tls_rewrite.h"
 #include "core/write_watch.h"
 #include "decomp/decomp.h"
 #include "decomp/gx/resources.h"
@@ -47,8 +50,10 @@
 #include "hle/modules.h"
 #include "host/cb_capture.h"
 #include "host/gpu.h"
+#include "host/gpu_internal.h"
 #include "host/gxvk.h"
 #include "host/gxvk_homes.h"
+#include "host/held_memory.h"
 #include "host/mw_native.h"
 #include "host/rt_extent.h"
 #include "host/run_lookups.h"
@@ -75,7 +80,7 @@
 #include <vector>
 
 extern "C" void gx_res_ret();
-extern "C" GUEST_ABI std::uint64_t gx_res_after(std::uint64_t result);
+extern "C" GUEST_ABI std::uint64_t gx_res_after(std::uint64_t result, std::uint64_t* regs);
 
 namespace {
 
@@ -202,8 +207,7 @@ constexpr std::uint64_t kScaleformTexInit = 0x7a1d30, kScaleformUnmap = 0x7a3270
 constexpr std::uint8_t kScaleformUnmapPrologue[14] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x49, 0x89, 0xfe, 0x48, 0x8b, 0x5e, 0x50};
 // push rbp; mov rbp, rsp; push r15; push r14; push r12; push rbx; sub rsp, 0x60
 constexpr std::uint8_t kScaleformReleasePrologue[15] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x60};
-// Stage 7 (host/mw_native.h, BBHOST_YEBIS_OBJECTS / BBHOST_PPFX_OBJECTS):
-// YEBIS's view creators, each (device, resource, description, view** out) -
+// Stage 7 (host/mw_native.h): YEBIS's view creators, each (device, resource, description, view** out) -
 // CreateShaderResourceView (device slot 7 -> 0x15dd890), CreateRenderTargetView
 // (slot 9 -> 0x15dc040), CreateDepthStencilView (slot 10 -> 0x15ed550): a
 // 0xf8-byte view, its resource at +0x80, a shader-resource view's T# at +0x94
@@ -237,6 +241,9 @@ struct Pending {
     bool ring = false;
     std::uint64_t ring_bytes = 0;
     std::uint64_t extra = 0;  // YEBIS: what was created (1 buffer, 2 1D, 3 2D, 4 3D); its Map's resource
+    // The hooked creators: their arguments as called (rdi..r9, then the two on the stack), for a creation that failed
+    // for room to be made once more (room_retry).
+    std::uint64_t args[8] = {};
 };
 // Creators that returned an error (0 is success; 9 an allocation that failed):
 // a render target that did not fit is the one live_resolution.cpp watches for.
@@ -564,6 +571,282 @@ void note_rate(std::uint32_t bytes) {
 
 void register_entry(std::uint64_t key, Entry& e);
 
+// The memory of a resource the game lets go while a GPU write recorded into it is still to run is not handed back to
+// GX's heap until that write has run (BBHOST_GX_HOLD_WRITTEN=0: handed back at once, as before). The game lets a
+// resource go on the console's schedule - a character's dynamic vertex buffers a few flips after their last update -
+// and GX gives its memory back to the heap at once (the buffer release 0x256d690 and the texture destructor 0x256d1e0
+// call holder +0x18's free, slot 0x70, on holder +0x20); on the console the GPU has run that update long before. Here
+// the GPU can be further behind (15 submissions, a few hundred ms in an area's load), and a write that lands after
+// the memory went to a new resource writes over it: at the Grand Cathedral the textures GX made next over those
+// vertex buffers took the vertex data 0.1-0.6 s after GX copied their texels in - in most loads of the area - and the
+// pillars' reflectance map (m24_00_ornament_025_r) was drawn as rainbow noise whenever the texture cache made its
+// image after the write had landed - an update recorded by the command processor only after the buffers' release.
+// Held, the holder's +0x20 is cleared as the release is entered, so GX frees nothing, and the heap's free is called
+// from the next creation or release on a game thread once the GPU has run the submissions that write there - and once
+// the command processor has walked every job the game had submitted before the release, when the memory is asked
+// about once more: a write such a job makes there, not yet recorded at the release, holds it on until it has run too.
+// A buffer the GPU can write (not immutable) is held at every release, and then waits for everything recorded by the
+// time the command processor has walked past its release: its write may not be in the tables at all (they go by page
+// and kind), so it waits for the GPU to have run every job the game submitted before it let the buffer go. A texture
+// with a GPU write pending beside it in a page is held too, for as long. Over 128 MiB held, the GPU is caught up with
+// (host_gpu_catch_up) first; that much the heap can spare: the stock one leaves about 750 MiB at 1080p, and one grown
+// for a larger picture has 256 MiB over at the largest size it is grown for (live_resolution.cpp gfx_heap_more_mib).
+// Runs through twelve places held 26 to 102 MiB at most.
+// Only memory GX frees through the heap router (holder +0x18 slot 0x70 a copy of the
+// router's code - 0x23bebb0 for GX's default allocator, 0x25b34f0 for the constant buffers' - which finds the heap by
+// address when it runs, on whichever thread) is held; it goes back through that free, and only when the game's lookup
+// by address (0x247b720, the router's own) names the heap it named at the release: a heap gone or replaced in between
+// keeps the memory (counted) rather than free it into another.
+// The list, the rules and the lock-free table the releases ask first are host/held_memory.h's
+// (tests/held_memory_test.cpp).
+const bool g_hold_written = [] {
+    const char* e = std::getenv("BBHOST_GX_HOLD_WRITTEN");
+    return !(e && e[0] == '0');
+}();
+constexpr std::uint64_t kHeldCatchUpBytes = 128ull << 20;
+constexpr std::uint64_t kHeldCatchUpNs = 2'000'000'000ull;
+constexpr std::uint64_t kHeldWalkNs = 500'000'000ull;  // give_back_for_room
+std::mutex g_held_mu;
+held_memory::HeldList* const g_held = new held_memory::HeldList;  // under g_held_mu; never destroyed
+std::atomic<std::uint64_t> g_held_catch_ups{0}, g_held_catch_ups_left{0}, g_held_bad_heap{0}, g_held_heap_changed{0}, g_held_no_heap{0},
+    g_held_own_allocator{0};
+// Creations that failed for room (a creator's 9: an allocation that failed) with memory held: those asked about, those
+// whose give-back caught the GPU up first, those made once more after memory went back, and those then made.
+constexpr std::uint32_t kAllocationFailed = 9;
+std::atomic<std::uint64_t> g_room_asked{0}, g_room_caught_up{0}, g_room_again{0}, g_room_made{0};
+thread_local bool t_room_again = false;  // a creation made once more is under way on this thread (no second one inside it)
+thread_local bool t_room_buffer = false;  // ours of CreateBuffer makes its resource once more: its answer is counted
+// The game's heap lookup by address (0x247b720: the thread's temporary heap if the address is in it, else the heap
+// registry's entry over it under the registry's lock; 0 if none), slid; 0 when its prologue is not the one expected.
+constexpr std::uint64_t kHeapOf = 0x247b720;
+constexpr std::uint8_t kHeapOfPrologue[14] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x89, 0xfb};
+std::uint64_t g_heap_of = 0;
+// Only a holder whose allocator frees through the heap router is held: a free that finds its heap by address when
+// it runs (0x247b720), whichever thread runs it, and calls that heap's free (slot 0x70). The eboot has four copies of
+// it - GX's default allocator's (0x23bebb0) and the constant buffers' (0x25b34f0) among them - so an allocator's free
+// is recognized by its code as loaded (held_memory::is_heap_router: the TLS hint read through 0x57e44a8 - the thread
+// block's read moved to GS as the loader leaves it - the call to the lookup, the jump to the heap's slot 0x70), each
+// one once; the answers are kept by address.
+constexpr std::uint64_t kRouterTlsVar = 0x57e44a8;
+std::uint64_t g_router_tls_var = 0;  // slid
+constexpr int kFreeFns = 8;
+std::atomic<std::uint64_t> g_free_fns[kFreeFns];  // a free function's address, | 1 when it is a router; 0 free
+std::mutex g_free_fns_mu;                          // to add one
+bool frees_by_address(std::uint64_t free_fn) {
+    for (const auto& f : g_free_fns) {
+        const std::uint64_t v = f.load(std::memory_order_acquire);
+        if (!v) break;
+        if ((v & ~1ull) == free_fn) return v & 1;
+    }
+    std::uint8_t code[held_memory::kRouterBytes];
+    const bool router = host_read_safe(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(free_fn)), code, sizeof(code)) &&
+                        held_memory::is_heap_router(code, free_fn, g_router_tls_var, g_heap_of,
+                                                    tls_gs_mode() ? static_cast<std::int64_t>(tls_gs_disp()) : -1);
+    std::lock_guard<std::mutex> lk(g_free_fns_mu);
+    for (auto& f : g_free_fns) {
+        const std::uint64_t v = f.load(std::memory_order_relaxed);
+        if ((v & ~1ull) == free_fn) break;
+        if (v) continue;
+        f.store(free_fn | (router ? 1 : 0), std::memory_order_release);
+        host_log("gx-resources: an allocator's free at %#llx %s", static_cast<unsigned long long>(gx_guest_to_bn(free_fn)),
+                 router ? "finds its heap by address (the heap router's code): the memory it frees may be held" : "is not the heap router's: left to GX");
+        break;
+    }
+    return router;
+}
+std::uint64_t heap_of(std::uint64_t memory) {
+    return hle_call_guest<std::uint64_t>(reinterpret_cast<void*>(static_cast<std::uintptr_t>(g_heap_of)), memory);
+}
+std::uint64_t now_ns() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+std::uint64_t give_back_ready(std::uint64_t done, std::uint64_t walked);
+
+// The held memory the GPU has caught up with given back to its heaps. A game thread only - the heap's free is the
+// game's, called as GX's own release would have called it: the hooks on GX's creators and releases, which game
+// threads run (each heap takes its own lock in its free), and a live change's quiet point.
+void free_held() {
+    if (!g_hold_written) return;
+    bool over = false;
+    {
+        std::lock_guard<std::mutex> lk(g_held_mu);
+        if (!g_held->size()) return;
+        over = g_held->over(kHeldCatchUpBytes);
+    }
+    std::uint64_t done = host_gpu_submissions_completed(), walked = hle_gnm_walked_floor();
+    if (over) {
+        // So much held that the GPU is caught up with now (the recording under way submitted, everything through it
+        // run), as GX's block reclaim does when its pool is empty - when that can give some of it back: memory the
+        // command processor has not walked past waits for the walk, which the catch-up does not move.
+        std::uint64_t held = 0;
+        bool catch_up = false;
+        {
+            std::lock_guard<std::mutex> lk(g_held_mu);
+            catch_up = g_held->catch_up_first(kHeldCatchUpBytes, done, walked);
+            held = g_held->bytes();
+        }
+        if (catch_up) {
+            if (g_held_catch_ups.fetch_add(1, std::memory_order_relaxed) < 16)
+                host_log("gx-resources: %llu MiB held for GPU writes still to run - catching the GPU up", static_cast<unsigned long long>(held >> 20));
+            host_gpu_catch_up(kHeldCatchUpNs);
+            done = host_gpu_submissions_completed();
+            walked = hle_gnm_walked_floor();
+        } else if (g_held_catch_ups_left.fetch_add(1, std::memory_order_relaxed) < 4) {
+            host_log("gx-resources: %llu MiB held, none of it memory a GPU catch-up would give back (its releases not walked past by "
+                     "the command processor yet, or ready now): not caught up",
+                     static_cast<unsigned long long>(held >> 20));
+        }
+    }
+    give_back_ready(done, walked);
+}
+
+// What is ready given back (`done` GPU submissions run, `walked` of the game's walked by the command processor), each
+// asked about once more first: the bytes given back.
+std::uint64_t give_back_ready(std::uint64_t done, std::uint64_t walked) {
+    std::vector<held_memory::Held> ready;
+    {
+        std::lock_guard<std::mutex> lk(g_held_mu);
+        g_held->take_ready(done, walked, &ready);
+    }
+    std::uint64_t given = 0;
+    for (held_memory::Held& h : ready) {
+        // Asked about once more, now that the command processor has walked every job submitted before the release: a
+        // GPU write such a job makes into it was not recorded at the release, and holds it on until it has run too.
+        const std::uint64_t asked =
+            h.asked_again ? 0 : held_memory::ask_need(h, host_gpu_writes_need(h.memory, h.bytes), h.drain ? host_gpu_work_needs() : 0);
+        if (!held_memory::give_back(&h, asked, done)) {
+            std::lock_guard<std::mutex> lk(g_held_mu);
+            g_held->keep(h);
+            continue;
+        }
+        std::uint64_t vtable = 0, free_fn = 0;
+        if (!rd(h.heap, &vtable) || !vtable || !rd(vtable + 0x70, &free_fn) || !free_fn) {
+            g_held_bad_heap.fetch_add(1, std::memory_order_relaxed);  // (not called: a heap that cannot be read)
+            continue;
+        }
+        if (const std::uint64_t owner = heap_of(h.memory); owner != h.owner) {
+            // The heap over it is not the one the game named at the release (gone, or another registered since): kept.
+            if (g_held_heap_changed.fetch_add(1, std::memory_order_relaxed) < 4)
+                host_log("gx-resources: held memory [0x%llx, +0x%x) not given back: its heap was 0x%llx at the release, 0x%llx now",
+                         static_cast<unsigned long long>(h.memory), h.bytes, static_cast<unsigned long long>(h.owner),
+                         static_cast<unsigned long long>(owner));
+            continue;
+        }
+        hle_call_guest<std::int64_t>(reinterpret_cast<void*>(static_cast<std::uintptr_t>(free_fn)), h.heap, h.memory);
+        given += h.bytes;
+        std::lock_guard<std::mutex> lk(g_held_mu);
+        g_held->given_back(h, now_ns());
+    }
+    return given;
+}
+
+// A creation that failed for room with memory held: all of it that can go back given back - the command processor
+// waited for until it has walked past every release (what it has not walked past cannot go back, and the creator is
+// called once more only once; kHeldWalkNs at most, as it may wait for a label this thread has yet to write), the GPU
+// caught up with when that can give some of it back (catch_up_first, any amount held), then what is ready. The bytes
+// held before (`held`; 0: nothing held, the heap's own failure) and the bytes given back. Where the creator's own
+// entry gives back - its return, or ours of CreateBuffer between its two calls of the resource maker - holding no lock
+// of the creator's (it has let its device lock go) nor of ours: both waits are for threads that need nothing held here.
+std::uint64_t give_back_for_room(std::uint64_t* held, bool* caught_up) {
+    *held = 0;
+    *caught_up = false;
+    if (!g_hold_written) return 0;
+    std::uint64_t need = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_held_mu);
+        *held = g_held->bytes();
+        need = g_held->walk_of_all();
+    }
+    if (!*held) return 0;
+    std::uint64_t walked = hle_gnm_walked_floor();
+    for (const std::uint64_t t0 = now_ns(); walked < need && now_ns() - t0 < kHeldWalkNs; walked = hle_gnm_walked_floor())
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::uint64_t done = host_gpu_submissions_completed();
+    {
+        std::lock_guard<std::mutex> lk(g_held_mu);
+        *caught_up = g_held->catch_up_first(0, done, walked);
+    }
+    if (*caught_up) {
+        host_gpu_catch_up(kHeldCatchUpNs);
+        done = host_gpu_submissions_completed();
+        walked = hle_gnm_walked_floor();
+    }
+    return give_back_ready(done, walked);
+}
+
+// Counted and the first few logged: a `what` (buffer, texture) of the description's first two words not made for room
+// with `held` bytes held, `given` given back. True when any went back: the creator is then called once more.
+bool room_asked(const char* what, std::uint64_t desc, std::uint64_t held, std::uint64_t given, bool caught_up) {
+    const std::uint64_t n = g_room_asked.fetch_add(1, std::memory_order_relaxed);
+    if (caught_up) g_room_caught_up.fetch_add(1, std::memory_order_relaxed);
+    if (given) g_room_again.fetch_add(1, std::memory_order_relaxed);
+    if (n < 8) {
+        std::uint32_t wh[2] = {0, 0};
+        if (desc) rd(desc, &wh);
+        host_log("gx-resources: a %s of %ux%u was not made for room with %llu KiB held past releases: %llu KiB given back%s%s", what, wh[0],
+                 wh[1], static_cast<unsigned long long>(held >> 10), static_cast<unsigned long long>(given >> 10),
+                 caught_up ? " (the GPU caught up with first)" : "", given ? ", made once more" : "");
+    }
+    return given != 0;
+}
+
+// As GX's release of `holder` (a 2D or 3D texture's, or a buffer's at holder + 0x18) is entered: its memory held
+// instead of freed - a buffer the GPU can write always, a texture when a GPU write recorded into it is still to run.
+// The release runs on: it frees nothing (its free is skipped for a cleared memory field, as when the memory was
+// never made).
+void hold_if_written(std::uint64_t holder) {
+    if (!g_hold_written || !g_heap_of || !holder) return;
+    std::uint64_t heap = 0, memory = 0;
+    std::uint32_t bytes = 0;
+    std::uint8_t type = 0, usage = 0;
+    if (!rd(holder + 0x18, &heap) || !rd(holder + 0x20, &memory) || !rd(holder + 0x2c, &bytes) || !heap || !memory || !bytes) return;
+    if (std::uint64_t vtable = 0, free_fn = 0; !rd(heap, &vtable) || !vtable || !rd(vtable + 0x70, &free_fn) || !free_fn || !frees_by_address(free_fn)) {
+        g_held_own_allocator.fetch_add(1, std::memory_order_relaxed);  // (an allocator of its own: freed by GX as before)
+        return;
+    }
+    rd(holder + 0x38, &type);
+    rd(holder + 0x39, &usage);
+    const std::uint64_t submitted = hle_gnm_submitted_total();
+    const std::uint64_t need = host_gpu_writes_need(memory, bytes), done = host_gpu_submissions_completed();
+    const bool writable_buffer = type == 1 && usage != 1;  // (usage 1: immutable)
+    if (!held_memory::hold_at_release(need, done, writable_buffer)) return;
+    held_memory::Held h{heap, memory, need > done ? need : 0, now_ns(), bytes, submitted, false};
+    h.drain = writable_buffer;
+    // The heap GX's free would reach, named as it would name it - on this thread, so a thread's temporary heap is
+    // seen as the free would see it: memory no heap claims (the free would stop the game) is left to GX.
+    h.owner = heap_of(memory);
+    if (!h.owner) {
+        g_held_no_heap.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    bool held = false, first = false;
+    {
+        std::lock_guard<std::mutex> lk(g_held_mu);
+        first = !g_held->count();
+        held = g_held->hold(h);
+    }
+    // Cleared either way: GX's release frees nothing. Memory already held (another holder released over it, a
+    // mistake the list counts) is given back once, by us.
+    auto* field = reinterpret_cast<std::uint64_t*>(static_cast<std::uintptr_t>(holder + 0x20));
+    write_watch_release(field, sizeof(*field));
+    *field = 0;
+    if (held && first) {
+        std::uint64_t vtable = 0, free_fn = 0, owner_vtable = 0, owner_free = 0;
+        rd(heap, &vtable);
+        if (vtable) rd(vtable + 0x70, &free_fn);
+        rd(h.owner, &owner_vtable);
+        if (owner_vtable) rd(owner_vtable + 0x70, &owner_free);
+        host_log("gx-resources: the memory of a resource let go with a GPU write into it still to run is held until the GPU has run it "
+                 "(BBHOST_GX_HOLD_WRITTEN=0: given back at once); first: heap 0x%llx (vtable %#llx, free %#llx), [0x%llx, +0x%x) "
+                 "in heap 0x%llx (vtable %#llx, free %#llx)",
+                 static_cast<unsigned long long>(heap), static_cast<unsigned long long>(gx_guest_to_bn(vtable)),
+                 static_cast<unsigned long long>(gx_guest_to_bn(free_fn)), static_cast<unsigned long long>(memory), bytes,
+                 static_cast<unsigned long long>(h.owner), static_cast<unsigned long long>(gx_guest_to_bn(owner_vtable)),
+                 static_cast<unsigned long long>(gx_guest_to_bn(owner_free)));
+    }
+}
+
 void register_holder(std::uint64_t key, std::uint64_t holder, Kind kind, bool initial_data, std::uint64_t data = 0) {
     if (!holder) return;
     Entry e;
@@ -584,7 +867,8 @@ void register_holder(std::uint64_t key, std::uint64_t holder, Kind kind, bool in
     e.info.initial_data = initial_data;
     // A texture's texels, from the first subresource's data (D3D11_SUBRESOURCE_DATA::pSysMem): the file they came from.
     std::uint64_t texels = 0;
-    if (kind == kTexture && data && rd(data, &texels)) e.info.origin = texture_origin_of(texels);
+    if (kind == kTexture && data && rd(data, &texels)) e.info.origin = texture_origin_of(texels, &e.info.name);
+    if (kind == kTexture && !initial_data && gx_nodata_census()) e.info.nodata_hash = gx_memory_hash(e.info.memory, e.info.bytes);
     e.info.write_seq = initial_data ? g_write_seq.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
     const unsigned t = e.info.type < 5 ? e.info.type : 0;
     g_created[t].fetch_add(1, std::memory_order_relaxed);
@@ -600,8 +884,11 @@ void register_holder(std::uint64_t key, std::uint64_t holder, Kind kind, bool in
         std::uint8_t bind = 0;
         rd(holder + 0x3b, &bind);
         host_gpu_import_prefetch(e.info.memory, e.info.bytes, e.info.usage, bind);
-        // BBHOST_GX_TWINS=1: one the GPU writes gets a device-local twin at its first use.
-        host_gpu_gx_buffer_made(e.info.memory, e.info.bytes, e.info.usage, bind, e.info.gen);
+        // BBHOST_GX_TWINS=1: one the GPU writes gets a device-local twin at its first use. +0x30: what its allocation
+        // took (0x256d420), its append counter's word in the last 8 bytes of it.
+        std::uint32_t allocated = 0;
+        rd(holder + 0x30, &allocated);
+        host_gpu_gx_buffer_made(e.info.memory, e.info.bytes, e.info.usage, bind, e.info.gen, allocated);
     }
     // Stage 4b.3c (host/gxvk_homes.h): its memory is this resource's now - a home over it (its buffer's end unseen)
     // ends, before this resource's own home, if it gets one, is made.
@@ -967,6 +1254,7 @@ void note_map(std::uint64_t holder, std::uint64_t type, std::uint64_t mapped_out
     if (moved_from && moved_bytes) host_gpu_shadow_gx_write(moved_from, moved_bytes);
     // The CPU writes the buffer in place: gx twins keep no device-local copy of it.
     if (own_memory) host_gpu_gx_buffer_mapped_own(own_memory, own_bytes, own_gen);
+    if (own_memory) host_gpu_recorded_mapped_own(own_memory, own_bytes);  // (host/vertex_recorded.h)
     // ...nor a home (stage 4b.3c): it is copied back there, and the buffer takes today's path from now on.
     if (own_memory) host_gpu_home_end(holder, gxvk_homes::kEndCpuMapped);
     // A texture mapped (none is, in any run so far): the CPU writes it next,
@@ -980,7 +1268,13 @@ void note_map(std::uint64_t holder, std::uint64_t type, std::uint64_t mapped_out
 
 // The creators: rsi = holder**, rcx = initial data. The holder exists at the return.
 GUEST_ABI std::int64_t create_hook(std::uint64_t id, const std::uint64_t* saved) {
-    t_pending.push_back({saved[6], static_cast<Kind>(id), saved[4], saved[3], saved[2]});
+    free_held();
+    Pending p{saved[6], static_cast<Kind>(id), saved[4], saved[3], saved[2]};
+    // The arguments as called - rdi..r9, then the two past the return address (the textures' creators take eight,
+    // the buffers' seven) - for a creation that fails for room to be made once more.
+    const std::uint64_t args[8] = {saved[5], saved[4], saved[3], saved[2], saved[1], saved[0], saved[7], saved[8]};
+    std::memcpy(p.args, args, sizeof(args));
+    t_pending.push_back(p);
     const_cast<std::uint64_t*>(saved)[6] = reinterpret_cast<std::uint64_t>(&gx_res_ret);
     return 0;
 }
@@ -997,6 +1291,10 @@ GUEST_ABI std::int64_t static_update_hook(std::uint64_t, const std::uint64_t* sa
 // creator's return (the failure counted - the first eight logged with the
 // description's first two words, as there - and a new holder registered).
 GUEST_ABI void buffer_made_entry(std::uint64_t holder, std::uint64_t desc, std::uint64_t initial_data, std::uint64_t result) {
+    if (t_room_buffer) {  // its resource made once more after memory went back (buffer_room_entry)
+        t_room_buffer = false;
+        if (static_cast<std::uint32_t>(result) == 0) g_room_made.fetch_add(1, std::memory_order_relaxed);
+    }
     if (static_cast<std::uint32_t>(result) != 0) {
         const std::uint64_t n = g_create_failures.fetch_add(1, std::memory_order_relaxed);
         std::uint32_t wh[2] = {0, 0};
@@ -1005,6 +1303,22 @@ GUEST_ABI void buffer_made_entry(std::uint64_t holder, std::uint64_t desc, std::
         return;
     }
     if (holder) register_holder(holder, holder, kBuffer, initial_data != 0);
+}
+
+// GX's CreateBuffer as ours calls this first (decomp/gx/resources.h): the memory held past its release that the GPU
+// has caught up with goes back to its heap before the creator allocates, as the hooked creators' entry gives it back.
+GUEST_ABI void buffer_entry() { free_held(); }
+
+// Ours of CreateBuffer calls this when its resource was not made for room (decomp/gx/resources.h): the memory a GPU
+// catch-up can give back given back, as for a hooked creator that failed (room_retry) - 1 when any went back, and ours
+// makes the resource once more.
+GUEST_ABI std::uint32_t buffer_room_entry(std::uint64_t desc) {
+    std::uint64_t held = 0;
+    bool caught_up = false;
+    const std::uint64_t given = give_back_for_room(&held, &caught_up);
+    if (!held || !room_asked("buffer", desc, held, given, caught_up)) return 0;
+    t_room_buffer = true;
+    return 1;
 }
 
 // A render-target or depth-stencil view just made: its 2D texture's extent at
@@ -1035,10 +1349,36 @@ std::uint32_t view_extent(std::uint64_t view, bool depth) {
     return two_d && mw && mh ? (mw << 16) | mh : 0;
 }
 
-// The input-layout creator: rsi = object**. (The shader creators come through
+// BBHOST_LOG_TESS_CREATIONS=1 (checks): each input layout GX makes, with its
+// vertex shader's name and the flip - when a hull draw's LS can first be
+// built, beside the shaders' creations (render.cpp record_shader_created).
+const bool g_log_layout_creations = [] {
+    const char* e = std::getenv("BBHOST_LOG_TESS_CREATIONS");
+    return e && e[0] == '1';
+}();
+void log_layout_creation(std::uint64_t vs_object, std::uint64_t elements) {
+    std::uint64_t gnm = 0;
+    std::uint32_t pgm[2] = {};
+    if (vs_object && hle_kernel_va_mapped(vs_object + 0x100, 8)) std::memcpy(&gnm, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(vs_object + 0x100)), 8);
+    if (gnm && hle_kernel_va_mapped(gnm + 8, 8)) std::memcpy(pgm, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(gnm + 8)), 8);
+    const std::uint64_t code = (static_cast<std::uint64_t>(pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(pgm[0]) << 8);
+    std::vector<std::uint32_t> words;
+    std::string name;
+    if (code) gpu::extract_program(code, words, name);
+    host_log("render: GX created an input layout for VS %s (%llu elements) at flip %llu", name.empty() ? "?" : name.c_str(),
+             static_cast<unsigned long long>(elements), static_cast<unsigned long long>(hle_video_flip_count()));
+}
+
+// The input-layout creator: rsi = object**, r8 the vertex shader's object,
+// rcx its element count. (The shader creators come through
 // gx_objects_watch_creator.)
 GUEST_ABI std::int64_t object_create_hook(std::uint64_t, const std::uint64_t* saved) {
-    t_pending.push_back({saved[6], kObject, saved[4], 0, 0});
+    if (g_log_layout_creations) log_layout_creation(saved[1], saved[2]);
+    Pending p{saved[6], kObject, saved[4], 0, 0};
+    p.extra = saved[1];       // the vertex shader's object: the layout is copied for its program on the return (gpu::note_input_layout)
+    p.holder = saved[3];      // its element descriptions (7 dwords each) ...
+    p.ring_bytes = saved[2];  // ... and their count
+    t_pending.push_back(p);
     const_cast<std::uint64_t*>(saved)[6] = reinterpret_cast<std::uint64_t>(&gx_res_ret);
     return 0;
 }
@@ -1231,7 +1571,120 @@ GUEST_ABI std::int64_t yebis_unmap_hook(std::uint64_t, const std::uint64_t* save
     yebis_written(saved[4]);
     return 0;
 }
+// The wrappers YEBIS makes of the frame's colour and depth (kYebisWrapTexture,
+// two a frame), released late. The engine keeps each with the shader-resource
+// view it makes over it, and lets both go when the frame's passes are done
+// (0x2a12730: the view, then the texture). YEBIS's Release (0x2e489a0 a
+// view's, 0x2e4ada0 a texture's) destroys an object as its last reference
+// goes only if the GPU has run the flush that used it last - its +0x10 against
+// the count a label writes behind each flush (**0x58b9eb0), one flush behind
+// let pass. A view let go sooner is left, and nothing looks at it again: no
+// list, no second try. Left, it holds its texture (+0xc, the references
+// YEBIS's own objects hold; +8 are the ones outside), so the texture stays
+// too. The PS4's GPU keeps close enough; here it runs two or three frames
+// behind, and in busy places every wrapper stayed - its 0x1c0 bytes, two views
+// and a mutex each, two a frame - until the sync arena was full after two
+// hours and the game stopped on a mutex it could not make (#280).
+//
+// So the wrappers and the views over them are noted as they are made, and as
+// the next wrapper is made the ones nothing refers to any more, whose last
+// flush has run, are destroyed: by the destructors the releases would have
+// called, on the thread that makes them. The texture is held through its
+// view's destructor, which would otherwise find it unreferenced and destroy it
+// without freeing it (0x2e48d70 calls slot 11, as for a class with one method
+// fewer; a texture's deleting destructor is slot 12).
+// BBHOST_YEBIS_LATE_RELEASE=0: they are left, as before.
+constexpr std::uint64_t kYebisFlushDone = 0x58b9eb0;
+// CreateShaderResourceView's class (0xf8 bytes): its vtable, its deleting
+// destructor and the vtable that stores first (its base's).
+constexpr std::uint64_t kYebisSrvVtable = 0x570b5b0, kYebisSrvDelete = 0x2e48ca0, kYebisSrvBaseVtable = 0x570b620;
+struct YebisWrapper {
+    std::uint64_t texture = 0;
+    std::vector<std::uint64_t> views;  // made over it and alive (its own view, +0x1b8, is not one: it holds nothing)
+};
+std::mutex g_wrap_mu;
+std::vector<YebisWrapper> g_wrappers;  // alive, oldest first; under g_wrap_mu
+std::size_t g_wrap_at = 0;             // where the next look goes on, past kWrapLook of them
+constexpr std::size_t kWrapLook = 64;
+std::atomic<std::uint64_t> g_wrap_made{0}, g_wrap_gone{0}, g_wrap_late{0}, g_wrap_most{0};
+bool g_late_release = false;  // both destructors' hooks are in place: a list that missed one would hold a dead object (set at install)
+bool late_release_asked() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_YEBIS_LATE_RELEASE");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+template <typename T>
+T* live(std::uint64_t at) {  // a field of an object known to be alive
+    return reinterpret_cast<T*>(static_cast<std::uintptr_t>(at));
+}
+template <typename T>
+T live_load(std::uint64_t at) {
+    return __atomic_load_n(live<T>(at), __ATOMIC_ACQUIRE);
+}
+void wrapper_view_made(std::uint64_t view) {
+    const std::uint64_t texture = live_load<std::uint64_t>(view + 0x80);
+    std::lock_guard<std::mutex> lk(g_wrap_mu);
+    const auto it = std::find_if(g_wrappers.rbegin(), g_wrappers.rend(), [&](const YebisWrapper& w) { return w.texture == texture; });
+    if (it != g_wrappers.rend()) it->views.push_back(view);
+}
+GUEST_ABI std::int64_t yebis_srv_dtor_hook(std::uint64_t, const std::uint64_t* saved) {
+    std::lock_guard<std::mutex> lk(g_wrap_mu);
+    for (auto w = g_wrappers.rbegin(); w != g_wrappers.rend(); ++w) {
+        const auto v = std::find(w->views.begin(), w->views.end(), saved[5]);
+        if (v == w->views.end()) continue;
+        w->views.erase(v);
+        break;
+    }
+    return 0;
+}
+void wrapper_gone(std::uint64_t texture) {
+    std::lock_guard<std::mutex> lk(g_wrap_mu);
+    const auto it = std::find_if(g_wrappers.rbegin(), g_wrappers.rend(), [&](const YebisWrapper& w) { return w.texture == texture; });
+    if (it == g_wrappers.rend()) return;  // a texture of YEBIS's own
+    g_wrappers.erase(std::next(it).base());
+    g_wrap_gone.fetch_add(1, std::memory_order_relaxed);
+}
+void wrapper_made(std::uint64_t texture) {
+    std::vector<YebisWrapper> done;
+    {
+        const std::uint64_t count = live_load<std::uint64_t>(g_slide + (kYebisFlushDone - kPreferredGuestSlide));
+        const std::uint64_t flushed = count ? live_load<std::uint64_t>(count) : 0;
+        // Referenced by nobody outside, by `inside` of YEBIS's own, and run.
+        const std::uint64_t srv_class = g_slide + (kYebisSrvVtable + 0x10 - kPreferredGuestSlide);
+        const auto unused = [&](std::uint64_t o, std::size_t inside) {
+            return !live_load<std::uint32_t>(o + 8) && live_load<std::uint32_t>(o + 0xc) == inside && live_load<std::uint64_t>(o + 0x10) <= flushed;
+        };
+        std::lock_guard<std::mutex> lk(g_wrap_mu);
+        const std::size_t n = g_wrappers.size();
+        for (std::size_t k = 0; k < std::min(n, kWrapLook); ++k) {
+            const YebisWrapper& w = g_wrappers[(g_wrap_at + k) % n];
+            if (!unused(w.texture, w.views.size())) continue;
+            if (const std::uint64_t own = live_load<std::uint64_t>(w.texture + 0x1b8); own && !unused(own, 0)) continue;
+            if (std::all_of(w.views.begin(), w.views.end(), [&](std::uint64_t v) { return live_load<std::uint64_t>(v) == srv_class && unused(v, 0); }))
+                done.push_back(w);
+        }
+        g_wrap_at = n > kWrapLook ? (g_wrap_at + kWrapLook) % n : 0;
+        g_wrappers.push_back({texture, {}});
+        g_wrap_made.fetch_add(1, std::memory_order_relaxed);
+        if (n + 1 > g_wrap_most.load(std::memory_order_relaxed)) g_wrap_most.store(n + 1, std::memory_order_relaxed);
+    }
+    // Outside the lock: the destructors' hooks take each off its list.
+    const auto destroy = [](std::uint64_t destructor, std::uint64_t object) {
+        hle_call_guest(reinterpret_cast<void*>(static_cast<std::uintptr_t>(g_slide + (destructor - kPreferredGuestSlide))), object);
+    };
+    for (const YebisWrapper& w : done) {
+        __atomic_fetch_add(live<std::uint32_t>(w.texture + 8), 1u, __ATOMIC_ACQ_REL);
+        for (const std::uint64_t v : w.views) destroy(kYebisSrvDelete, v);
+        __atomic_fetch_sub(live<std::uint32_t>(w.texture + 8), 1u, __ATOMIC_ACQ_REL);
+        destroy(kYebisTex2DDelete, w.texture);
+        g_wrap_late.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 GUEST_ABI std::int64_t yebis_tex2d_dtor_hook(std::uint64_t, const std::uint64_t* saved) {
+    if (g_late_release) wrapper_gone(saved[5]);
     // The destructor runs for far more 2D objects than the creator makes
     // (37,450 against 2,261 in a 12-place tour): only those it made count.
     bool registered = false;
@@ -1424,6 +1877,7 @@ void register_yebis_2d(std::uint64_t object, bool initial_data) {
     e.info.created_submit = hle_gnm_submitted_total();
     e.info.initial_data = initial_data;
     e.info.write_seq = initial_data ? g_write_seq.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+    if (!initial_data && gx_nodata_census()) e.info.nodata_hash = gx_memory_hash(e.info.memory, e.info.bytes);
     g_yebis_registered.fetch_add(1, std::memory_order_relaxed);
     {
         // Two live textures of YEBIS's on one memory: the registry keeps the
@@ -1521,6 +1975,8 @@ GUEST_ABI std::int64_t ring_hook(std::uint64_t, const std::uint64_t* saved) {
 GUEST_ABI std::int64_t texture_dtor_hook(std::uint64_t, const std::uint64_t* saved) {
     gxvk::census_texture_gone(saved[5]);
     unregister_holder(saved[5]);
+    free_held();
+    hold_if_written(saved[5]);
     return 0;
 }
 
@@ -1542,6 +1998,8 @@ GUEST_ABI std::int64_t create1d_hook(std::uint64_t, const std::uint64_t* saved) 
 GUEST_ABI std::int64_t buffer_release_hook(std::uint64_t, const std::uint64_t* saved) {
     gxvk::census_buffer_gone(saved[5] - 0x18);
     unregister_holder(saved[5] - 0x18);
+    free_held();
+    hold_if_written(saved[5] - 0x18);
     return 0;
 }
 
@@ -1616,17 +2074,49 @@ void trace_map(const Pending& p) {
     }
 }
 
+// A hooked creator's creation that failed for room (its 9) with memory held: what a GPU catch-up can give back given
+// back (give_back_for_room) and, when any went back, the creator called once more with the arguments it had - once,
+// never inside a call made once more. Its answer is the creation's (`result`); what it made, the hooks at its own
+// return registered. At the creator's return, as its entry gives back: nothing of the creator's or of ours held.
+bool room_retry(const Pending& p, std::uint64_t* result) {
+    if (static_cast<std::uint32_t>(*result) != kAllocationFailed || t_room_again || !g_slide) return false;
+    std::uint64_t held = 0;
+    bool caught_up = false;
+    const std::uint64_t given = give_back_for_room(&held, &caught_up);
+    if (!held || !room_asked(p.kind == kBuffer ? "buffer" : "texture", p.holder, held, given, caught_up)) return false;
+    const std::uint64_t va = p.kind == kBuffer ? kCreateBuffer : p.kind == kTexture ? kCreateTexture : kCreateTexture3D;
+    GuestCallRegs r{};
+    r.fn = reinterpret_cast<void*>(static_cast<std::uintptr_t>(g_slide + (va - kPreferredGuestSlide)));
+    std::memcpy(r.ints, p.args, sizeof(r.ints));
+    r.stack[0] = p.args[6];
+    r.stack[1] = p.args[7];
+    t_room_again = true;
+    hle_call_guest_regs(&r);
+    t_room_again = false;
+    *result = static_cast<std::uint32_t>(r.ret);
+    if (static_cast<std::uint32_t>(*result) == 0) g_room_made.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 }  // namespace
 
-extern "C" GUEST_ABI std::uint64_t gx_res_after(std::uint64_t result) {
+// `regs`: the creator's rdx and rax as it returned them (gx_res_ret), rax rewritten for a creation made once more.
+extern "C" GUEST_ABI std::uint64_t gx_res_after(std::uint64_t result, std::uint64_t* regs) {
     const Pending p = t_pending.back();
     t_pending.pop_back();
     if ((p.kind == kBuffer || p.kind == kTexture || p.kind == kTexture3D) && static_cast<std::uint32_t>(result) != 0) {
-        const std::uint64_t n = g_create_failures.fetch_add(1, std::memory_order_relaxed);
-        std::uint32_t wh[2] = {0, 0};
-        if (n < 8 && p.holder && rd(p.holder, &wh))
-            host_log("gx-resources: a %s of %ux%u was not made (error %u)", p.kind == kBuffer ? "buffer" : "texture", wh[0], wh[1],
-                     static_cast<std::uint32_t>(result));
+        if (room_retry(p, &result)) {
+            regs[1] = result;  // the call made once more counted a failure of its own and registered what it made
+        } else {
+            const std::uint64_t n = g_create_failures.fetch_add(1, std::memory_order_relaxed);
+            std::uint32_t wh[2] = {0, 0};
+            if (n < 8 && p.holder && rd(p.holder, &wh))
+                host_log("gx-resources: a %s of %ux%u was not made (error %u)", p.kind == kBuffer ? "buffer" : "texture", wh[0], wh[1],
+                         static_cast<std::uint32_t>(result));
+        }
+        // Nothing made by this call: nothing registered (its out pointer holds what the caller had there).
+        t_tsharp_valid = false;
+        return p.ret;
     }
     if (p.kind == kMapCall) {
         if (!p.ring) {
@@ -1712,6 +2202,7 @@ extern "C" GUEST_ABI std::uint64_t gx_res_after(std::uint64_t result) {
         const std::uint32_t what = static_cast<std::uint32_t>(p.extra);
         std::uint64_t object = 0, view = 0, resource = 0, memory = 0;
         if (static_cast<std::uint32_t>(result) == 0 && p.out && rd(p.out, &object) && object && what >= 1 && what <= 4) {
+            if (g_late_release && (what == 1 || what == 4)) (what == 4 ? wrapper_made : wrapper_view_made)(object);
             view = object;
             if (what == 4 && (!rd(object + 0x1b8, &view) || !view)) {
                 g_yebis_wrap_no_view.fetch_add(1, std::memory_order_relaxed);  // more than one mip: no view of its own
@@ -1765,6 +2256,7 @@ extern "C" GUEST_ABI std::uint64_t gx_res_after(std::uint64_t result) {
             GxResourceInfo viewed;
             const std::uint64_t gen = p.type >= 1 && p.type <= 3 && gx_view_resource(object, &viewed) ? viewed.gen : 0;
             register_object(object, extent, words, gen);
+            if (p.type == 0 && p.extra && static_cast<std::uint32_t>(result) == 0) gpu::note_input_layout(object, p.extra, p.holder, p.ring_bytes);
         }
     } else if (p.kind == kTsharp) {
         t_tsharp_valid = p.out && rd(p.out, &t_tsharp);
@@ -1815,10 +2307,12 @@ extern "C" void* g_gx_res_after_thunk = nullptr;
 #define GR_TYPE_(n) ".type " #n ", @function\n"
 #endif
 asm(".text\n.globl gx_res_ret\n" GR_TYPE_(gx_res_ret) "gx_res_ret:\n"
-    "push %rax\n push %rdx\n mov %rax, %rdi\n call *g_gx_res_after_thunk(%rip)\n"
+    "push %rax\n push %rdx\n mov %rax, %rdi\n mov %rsp, %rsi\n call *g_gx_res_after_thunk(%rip)\n"
     "mov %rax, %r11\n pop %rdx\n pop %rax\n jmp *%r11\n");
 
 std::uint64_t gx_resources_create_failures() { return g_create_failures.load(std::memory_order_relaxed); }
+
+void gx_resources_give_back_held() { free_held(); }
 
 void gx_resources_install(ElfImage* image) {
     g_slide = image->mem.slide;
@@ -1847,6 +2341,14 @@ void gx_resources_install(ElfImage* image) {
     hook(kMap, kPrologue58, sizeof(kPrologue58), reinterpret_cast<void*>(&map_hook), 0);
     if (g_tex_ahead) hook(kTsharpBuild, kTsharpBuildPrologue, sizeof(kTsharpBuildPrologue), reinterpret_cast<void*>(&tsharp_hook), 0);
     hook(kBufferRelease, kBufferReleasePrologue, sizeof(kBufferReleasePrologue), reinterpret_cast<void*>(&buffer_release_hook), 0);
+    if (const std::uint64_t f = at(kHeapOf); std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(f)), kHeapOfPrologue,
+                                                         sizeof(kHeapOfPrologue)) == 0) {
+        g_heap_of = f;
+        g_router_tls_var = at(kRouterTlsVar);
+    } else if (g_hold_written) {
+        host_log("gx-resources: 0x%llx is not the heap lookup expected; resources' memory is given back at once",
+                 static_cast<unsigned long long>(kHeapOf));
+    }
     // The texture destructors: the prologue's lea of the vtable is
     // rip-relative, so the stub runs a movabs of the slid vtable instead.
     const auto dtor_with = [&](std::uint64_t va, std::uint64_t vtable, void* handler) {
@@ -1903,19 +2405,37 @@ void gx_resources_install(ElfImage* image) {
         }
         hook(kYebisMap, kYebisMapPrologue, sizeof(kYebisMapPrologue), reinterpret_cast<void*>(&yebis_map_hook), 0);
         hook(kYebisUpdate, kYebisUpdatePrologue, sizeof(kYebisUpdatePrologue), reinterpret_cast<void*>(&yebis_update_hook), 0);
+        const int refused_before = refused;
         dtor_with(kYebisTex2DDelete, kYebisTex2DVtable, reinterpret_cast<void*>(&yebis_tex2d_dtor_hook));
+        g_late_release = g_res_yebis && refused == refused_before && late_release_asked();
         g_yebis_texture_vtable = at(kYebisTex2DVtable) + 0x10;  // (the vtable's address point, as the destructor stores it)
     }
-    // Stage 7: YEBIS's views by id (BBHOST_YEBIS_OBJECTS), the wrapped GX
-    // textures' views by the GX resource (BBHOST_PPFX_OBJECTS). Their ids come
-    // from the creators, as GX's do: a view made later at the same address
-    // gets a new one.
-    if (g_res_yebis && (mw_native::yebis_objects() || mw_native::ppfx_objects())) {
+    // Stage 7: YEBIS's views by id, the wrapped GX textures' views by the GX
+    // resource. Their ids come from the creators, as GX's do: a view made later
+    // at the same address gets a new one.
+    if (g_res_yebis) {
         hook(kYebisCreateSrv, kYebisSrvPrologue, sizeof(kYebisSrvPrologue), reinterpret_cast<void*>(&yebis_view_hook<1>), 0);
         hook(kYebisCreateRtv, kYebisRtvPrologue, sizeof(kYebisRtvPrologue), reinterpret_cast<void*>(&yebis_view_hook<2>), 0);
         hook(kYebisCreateDsv, kYebisRtvPrologue, sizeof(kYebisRtvPrologue), reinterpret_cast<void*>(&yebis_view_hook<3>), 0);
-        if (mw_native::ppfx_objects())
-            hook(kYebisWrapTexture, kYebisSrvPrologue, sizeof(kYebisSrvPrologue), reinterpret_cast<void*>(&yebis_view_hook<4>), 0);
+        hook(kYebisWrapTexture, kYebisSrvPrologue, sizeof(kYebisSrvPrologue), reinterpret_cast<void*>(&yebis_view_hook<4>), 0);
+        if (g_late_release) {
+            // push rbp; mov rbp, rsp; push r14; push rbx; mov rbx, rdi; lea rax, [rip + vtable]
+            std::uint8_t head[17] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x89, 0xfb, 0x48, 0x8d, 0x05}, exec[20];
+            const std::uint32_t disp = static_cast<std::uint32_t>(kYebisSrvBaseVtable - (kYebisSrvDelete + sizeof(head)));
+            std::memcpy(head + 13, &disp, 4);
+            std::memcpy(exec, head, 10);
+            exec[10] = 0x48;
+            exec[11] = 0xb8;  // movabs rax, imm64
+            const std::uint64_t vtable = at(kYebisSrvBaseVtable);
+            std::memcpy(exec + 12, &vtable, 8);
+            if (engine_prologue_hook_exec(image, at(kYebisSrvDelete), head, sizeof(head), exec, sizeof(exec), reinterpret_cast<void*>(&yebis_srv_dtor_hook), 0)) {
+                ++hooked;
+            } else {
+                ++refused;
+                g_late_release = false;
+                host_log("gx-resources: 0x%llx is not the view destructor expected; not hooked", static_cast<unsigned long long>(kYebisSrvDelete));
+            }
+        }
     }
     g_res_scaleform = [] {
         const char* e = std::getenv("BBHOST_RES_SCALEFORM");
@@ -1974,6 +2494,10 @@ void gx_resources_install_late(ElfImage* image) {
     if (placed) {
         decomp_gx::g_buffer_made_host = reinterpret_cast<void*>(&buffer_made_entry);
         decomp_gx::g_buffer_made_entry = hle_wrap_fn(reinterpret_cast<void*>(&buffer_made_entry));
+        decomp_gx::g_buffer_entry_host = reinterpret_cast<void*>(&buffer_entry);
+        decomp_gx::g_buffer_entry = hle_wrap_fn(reinterpret_cast<void*>(&buffer_entry));
+        decomp_gx::g_buffer_room_host = reinterpret_cast<void*>(&buffer_room_entry);
+        decomp_gx::g_buffer_room_entry = hle_wrap_fn(reinterpret_cast<void*>(&buffer_room_entry));
         return;
     }
     const std::uint64_t at = image->mem.slide + (kCreateBuffer - kPreferredGuestSlide);
@@ -2063,7 +2587,8 @@ std::uint32_t gx_object_lookup(std::uint64_t object, std::uint64_t* words) {
     return 0;
 }
 
-bool gx_yebis_view(std::uint64_t view, std::uint32_t* id, std::uint32_t* extent, std::uint64_t* gen) {
+// (Called by a leaf too, decomp/yebis/clear.cpp: no lock, no thread-local, no stack protector.)
+__attribute__((no_stack_protector)) bool gx_yebis_view(std::uint64_t view, std::uint32_t* id, std::uint32_t* extent, std::uint64_t* gen) {
     if (!view) return false;
     const YebisViewSlot& s = g_yebis_view[yebis_view_slot(view)];
     if (s.object.load(std::memory_order_acquire) != view) return false;
@@ -2212,6 +2737,39 @@ bool gx_resource_at(std::uint64_t va, std::size_t bytes, GxResourceInfo* out) {
     g_lookup_hits.fetch_add(1, std::memory_order_relaxed);
     if (out) *out = r;
     return true;
+}
+
+// As gx_buffer_end's memo below (its argument holds here too: an origin is
+// written once, at the creation, and every change of what an address answers
+// moves g_shape_gen on under g_mu), a small table by address: a hit answers
+// without the registry's lock, which every pool thread's draws and the game's
+// own creations take. With the Bloodborne PS1's unfiltered textures each
+// texture of each camera draw asked through gx_resource_at - the lock, the
+// map's walk and a copy of the entry, thousands of times a frame.
+bool gx_resource_lighting_at(std::uint64_t va) {
+    struct Memo {
+        std::uint64_t va = 0, gen = 0;  // gen 0: empty (the generation starts at 1)
+        bool lighting = false;
+    };
+    thread_local Memo memo[256];
+    Memo& m = memo[(va * 0x9e3779b97f4a7c15ull) >> 56];
+    if (m.va == va && m.gen == g_shape_gen.load(std::memory_order_acquire)) return m.lighting;
+    g_lookups.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_mu);
+    bool lighting = false;
+    auto it = g_by_memory.upper_bound(va);
+    if (it != g_by_memory.begin()) {
+        --it;
+        const auto h = g_by_holder.find(it->second);
+        if (h != g_by_holder.end() && va + 1 <= h->second.info.memory + h->second.info.bytes) {
+            g_lookup_hits.fetch_add(1, std::memory_order_relaxed);
+            lighting = h->second.info.origin == kOriginLighting;
+        }
+    }
+    m.va = va;
+    m.gen = g_shape_gen.load(std::memory_order_relaxed);
+    m.lighting = lighting;
+    return lighting;
 }
 
 namespace {
@@ -2516,6 +3074,36 @@ void gx_resources_bytes_by_kind(std::uint64_t va, std::uint64_t bytes, std::uint
     }
 }
 
+std::uint64_t gx_memory_hash(std::uint64_t va, std::uint64_t bytes) {
+    if (!va || !bytes || !hle_kernel_va_mapped(va, bytes)) return 0;
+    const auto* p = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(va));
+    std::uint64_t h = 1469598103934665603ull ^ bytes;
+    auto mix = [&](const std::uint8_t* q, std::size_t n) {
+        std::size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            std::uint64_t v;
+            std::memcpy(&v, q + i, 8);
+            h = (h ^ v) * 1099511628211ull;
+        }
+        for (; i < n; ++i) h = (h ^ q[i]) * 1099511628211ull;
+    };
+    if (bytes <= (256u << 10)) {
+        mix(p, bytes);
+    } else {
+        const std::uint64_t step = bytes / 4096;
+        for (std::uint64_t off = 0; off + 64 <= bytes; off += step) mix(p + off, 64);
+    }
+    return h ? h : 1;
+}
+
+bool gx_nodata_census() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_TEX_NODATA");
+        return e && std::strcmp(e, "census") == 0;
+    }();
+    return on;
+}
+
 std::uint64_t gx_write_seq_now() { return g_write_seq.load(std::memory_order_relaxed); }
 
 std::uint64_t gx_write_seq_overlapping(std::uint64_t va, std::size_t bytes, bool* any_resource) {
@@ -2535,6 +3123,31 @@ std::uint64_t gx_write_seq_overlapping(std::uint64_t va, std::size_t bytes, bool
     if (it != g_by_memory.begin()) take(std::prev(it));
     for (; it != g_by_memory.end() && it->first < va + bytes; ++it) take(it);
     return seq;
+}
+
+std::atomic<std::uint64_t> g_cp_written_textures{0}, g_cp_written_writes{0};
+int gx_note_memory_written(std::uint64_t va, std::size_t bytes) {
+    if (!bytes) return 0;
+    int n = 0;
+    std::lock_guard<std::mutex> lk(g_mu);
+    gx_written::each_candidate(g_by_memory, va, bytes, [&](std::uint64_t key) {
+        auto h = g_by_holder.find(key);
+        if (h == g_by_holder.end()) return;
+        GxResourceInfo& r = h->second.info;
+        if (!gx_written::reaches_texture(r.alive, r.type, r.memory, r.bytes, va, bytes)) return;
+        r.write_seq = g_write_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+        ++n;
+    });
+    if (n) {
+        g_cp_written_textures.fetch_add(static_cast<std::uint64_t>(n), std::memory_order_relaxed);
+        g_cp_written_writes.fetch_add(1, std::memory_order_relaxed);
+    }
+    return n;
+}
+
+void gx_memory_written_counts(std::uint64_t* textures, std::uint64_t* writes) {
+    *textures = g_cp_written_textures.load(std::memory_order_relaxed);
+    *writes = g_cp_written_writes.load(std::memory_order_relaxed);
 }
 
 bool gx_resource_newer_overlapping(std::uint64_t va, std::size_t bytes, std::uint64_t after_flip) {
@@ -2677,7 +3290,7 @@ void gx_resources_report() {
                  static_cast<ull>(g_yebis_map_other.load()));
     }
     if (g_yebis_views[1].load() || g_yebis_views[2].load() || g_yebis_views[3].load() || g_yebis_views[4].load()) {
-        // Stage 7 (BBHOST_YEBIS_OBJECTS / BBHOST_PPFX_OBJECTS).
+        // Stage 7.
         host_log("gx-resources: YEBIS's views registered (stage 7): shader-resource %llu (%llu by a resource's generation), render-target "
                  "%llu (%llu, %llu with their size), depth-stencil %llu (%llu); GX textures wrapped %llu (%llu by the GX resource's "
                  "generation; %llu without a view of their own)",
@@ -2688,6 +3301,13 @@ void gx_resources_report() {
                  static_cast<ull>(g_yebis_views_gen[4].load()), static_cast<ull>(g_yebis_wrap_no_view.load()));
         host_log("gx-resources:   their ids: %llu made, %llu the same description's again (%llu times the descriptions were let go)",
                  static_cast<ull>(g_yebis_ids_new.load()), static_cast<ull>(g_yebis_ids_reused.load()), static_cast<ull>(g_yebis_ids_reset.load()));
+        if (g_late_release && g_wrap_made.load()) {
+            const std::uint64_t made = g_wrap_made.load(), gone = g_wrap_gone.load(), late = g_wrap_late.load();
+            host_log("gx-resources:   the wrappers' release: %llu made, %llu destroyed by YEBIS's own release, %llu late, with their views, once the GPU "
+                     "had run their last flush (BBHOST_YEBIS_LATE_RELEASE=0: left for good); alive now %llu, at most %llu",
+                     static_cast<ull>(made), static_cast<ull>(gone - late), static_cast<ull>(late), static_cast<ull>(made - gone),
+                     static_cast<ull>(g_wrap_most.load()));
+        }
     }
     {
         std::string ov;
@@ -2701,6 +3321,25 @@ void gx_resources_report() {
             }
         }
         host_log("gx-resources: made over part of a live resource's memory:%s", ov.empty() ? " none" : ov.c_str());
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_held_mu);
+        const held_memory::HeldList& h = *g_held;
+        host_log("gx-resources: memory held past its release for GPU writes still to run: %llu resources (%.1f MiB at most at once), "
+                 "%llu given back after %.1f ms on average (%.1f ms at most), %zu still held (%llu KiB); held on at the give-back %llu, "
+                 "releases seen twice %llu, catch-ups over %llu MiB %llu (left out with nothing a catch-up could give back %llu), heaps "
+                 "not read %llu, kept for a heap changed %llu, "
+                 "left to GX for no heap %llu and for an allocator of their own %llu; creations that failed for room with memory held %llu "
+                 "(the GPU caught up with first %llu, made once more after memory went back %llu, %llu of them made)%s",
+                 static_cast<ull>(h.count()), static_cast<double>(h.most()) / (1 << 20), static_cast<ull>(h.freed()),
+                 h.freed() ? static_cast<double>(h.total_ns()) / static_cast<double>(h.freed()) / 1e6 : 0.0, static_cast<double>(h.longest_ns()) / 1e6,
+                 h.size(), static_cast<ull>(h.bytes() >> 10), static_cast<ull>(h.kept()), static_cast<ull>(h.twice()),
+                 static_cast<ull>(kHeldCatchUpBytes >> 20),
+                 static_cast<ull>(g_held_catch_ups.load()), static_cast<ull>(g_held_catch_ups_left.load()), static_cast<ull>(g_held_bad_heap.load()),
+                 static_cast<ull>(g_held_heap_changed.load()), static_cast<ull>(g_held_no_heap.load()), static_cast<ull>(g_held_own_allocator.load()),
+                 static_cast<ull>(g_room_asked.load()), static_cast<ull>(g_room_caught_up.load()), static_cast<ull>(g_room_again.load()),
+                 static_cast<ull>(g_room_made.load()),
+                 g_hold_written ? (g_heap_of ? "" : " (the heap lookup not found: off)") : " (BBHOST_GX_HOLD_WRITTEN=0)");
     }
     host_log("gx-resources: shader and input-layout objects created %llu (%llu at an address an earlier one had), not registered (table "
              "full) %llu",

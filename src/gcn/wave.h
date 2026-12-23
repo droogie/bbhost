@@ -73,6 +73,34 @@ SpillCells spill_cells(const Program& program);
 // BBHOST_SPILL_CELLS=0: no cells; every v_readlane_b32 is a subgroup shuffle.
 bool spill_cells_on();
 
+// Indices from the vertex shader. The game's instanced models hand their
+// instance's number to the pixel shader as a float (v_cvt_f32_u32 of the
+// instance id, a parameter's w), which takes it back with v_cvt_u32_f32 and
+// reads the instance's constants at it, its light among them: 1,192 of the
+// bundles' 2,681 pixel shaders do, every G-buffer and forward pass's. A
+// triangle's corners hold one number, and GCN interpolates that exactly
+// (P0 + i * P10 + j * P20, both differences 0). Other GPUs interpolate the
+// number over w and multiply w back in, so 2 can arrive as 1.9999999 and the
+// conversion, which truncates, names the instance before: crates, pots and
+// coffins flickering between their light and a neighbour's as the camera moves
+// (#101, #140, #176). So those conversions add kInterpIndexBias first: far past any
+// such error for the instances a draw holds, far under the half that a pixel
+// centre's coordinate would need. A number that arrives exact converts as
+// before.
+//
+// The conversions, by instruction offset: a v_cvt_u32_f32, without modifiers,
+// of a VGPR that v_interp_p2_f32 or v_interp_mov_f32 wrote last, in the same
+// block.
+std::set<std::uint32_t> interp_indices(const Program& program);
+constexpr float kInterpIndexBias = 1.0f / 16.0f;
+// BBHOST_INTERP_INDEX=0: they truncate what arrives, as before.
+bool interp_index_on();
+// BBHOST_TEST_INTERP_ERROR=<n> (a test, 0 by default): a pixel shader's
+// interpolated inputs arrive n units of 2^-24 short, as a GPU that divides
+// by w leaves some of them - what the bias is for, on a GPU that interpolates
+// a constant exactly (AMD's).
+float test_interp_scale();
+
 // Why a program keeps the 64-lane subgroup GCN wrote it for
 // (TranslateResult::wave64_needs); 0 = it computes the same in a 32-lane one.
 enum Wave64Need : std::uint32_t {

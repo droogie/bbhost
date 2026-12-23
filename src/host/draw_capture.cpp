@@ -47,6 +47,7 @@ struct Config {
     int every = 1;  // capture one of every n matching draws (distinct light instances)
     bool each = false;  // '*': the first draw of each pipeline whose no-fallback variant is ready (tools/lift_verify.py)
     bool each_ps = false;  // '*ps': the same, one draw for each pixel shader
+    bool once = false;     // BBHOST_CAPTURE_ONCE=1: each matching pipeline (and tessellated draw's LS and hull) once
     bool armed = false;    // BBHOST_CAPTURE_ARMED=1: only while armed (host_gpu_capture_arm)
 };
 
@@ -71,6 +72,7 @@ const Config& config() {
         if (const char* a = std::getenv("BBHOST_CAPTURE_ARMED")) c.armed = a[0] == '1';
         if (const char* n = std::getenv("BBHOST_CAPTURE_COUNT")) c.count = std::max(1, std::atoi(n));
         if (const char* n = std::getenv("BBHOST_CAPTURE_EVERY")) c.every = std::max(1, std::atoi(n));
+        if (const char* o = std::getenv("BBHOST_CAPTURE_ONCE")) c.once = o[0] == '1';
         return c;
     }();
     return c;
@@ -466,14 +468,21 @@ bool vertex_input_json(CaptureSession& s, const CaptureVertexInput& vi, std::uin
 
 }  // namespace
 
-bool capture_wanted() {
+bool capture_wanted_locked() {
     const Config& c = config();
-    if (!c.enabled) return false;
-    std::lock_guard<GpuMutex> lock(g.mu);  // the counts are the capturing draws'
-    return g_captured < c.count && g_rejected < kMaxRejections;
+    return c.enabled && g_captured < c.count && g_rejected < kMaxRejections;
 }
 
-bool capture_candidate(const std::string& pipeline, std::uint32_t count, std::uint64_t flip, bool lean_ready, std::uint64_t indirect_va) {
+bool capture_wanted() {
+    if (!config().enabled) return false;
+    std::lock_guard<GpuMutex> lock(g.mu);  // the counts are the capturing draws'
+    return capture_wanted_locked();
+}
+
+bool capture_draw_configured() { return config().enabled; }
+
+bool capture_candidate(const std::string& pipeline, std::uint32_t count, std::uint64_t flip, bool lean_ready, std::uint64_t indirect_va,
+                       const std::string& variant) {
     const Config& c = config();
     if (!(c.enabled && g_captured < c.count && g_rejected < kMaxRejections && flip >= c.min_flip && count >= c.min_count)) {
         return false;
@@ -503,7 +512,10 @@ bool capture_candidate(const std::string& pipeline, std::uint32_t count, std::ui
         at = comma + 1;
     }
     if (!any) return false;
-    return g_matches++ % static_cast<std::uint64_t>(c.every) == 0;
+    if (c.once && g_each_seen.count(pipeline + variant)) return false;
+    if (g_matches++ % static_cast<std::uint64_t>(c.every) != 0) return false;
+    if (c.once) g_each_seen.insert(pipeline + variant);
+    return true;
 }
 
 void capture_settle_locked() { flush_locked(); }
@@ -610,6 +622,46 @@ CapturePtr capture_begin_locked(CaptureDraw&& in) {
         if (cs.gcn_words && !cs.gcn_words->empty()) {
             s.blob(tag + "-gcn", reinterpret_cast<const std::uint8_t*>(cs.gcn_words->data()), cs.gcn_words->size() * 4);
             sj.set("gcn", tag + "-gcn");
+        }
+        // A binding over a copy this capture cannot map back to guest memory (a snapshot ring bound whole, a copy made on
+        // the GPU) is read back from the buffer the draw binds: from the binding's first byte, the stage's max_dw dwords
+        // (a pointer table's too; a ranged binding's V# range, an indexed one's records, if longer), its bias then 0 (in the
+        // params blob too); a written binding's whole bound range; each when that is 16 MiB or less. Anything else is
+        // refused below.
+        struct ReadBack {
+            bool on = false;
+            VkDeviceSize from = 0, bytes = 0;
+        };
+        ReadBack read_back[gcn::kMaxBuffers];
+        for (std::size_t i = 0; i < meta.buffers.size() && i < gcn::kMaxBuffers && i < cs.buffers.size(); ++i) {
+            const VkDescriptorBufferInfo& info = cs.buffers[i];
+            if (!((cs.params.cb_valid >> i) & 1u) || !info.buffer || info.buffer == g.dummy_ssbo || info.buffer == g.sink.buffer ||
+                info.range == VK_WHOLE_SIZE) {
+                continue;
+            }
+            std::uint64_t va = 0;
+            if (imported_bytes_locked(info.buffer, info.offset, info.range, &va)) continue;
+            va = copy_binding_guest_locked(info.buffer, info.offset, info.range);
+            if (va && hle_kernel_va_mapped(va, info.range)) continue;
+            const gcn::BufferBinding& b = meta.buffers[i];
+            if (b.written) {
+                if (info.range <= (VkDeviceSize{16} << 20)) read_back[i] = {true, info.offset, info.range};
+                continue;
+            }
+            const VkDeviceSize first = info.offset + VkDeviceSize{cs.params.cb_bias_dw[i]} * 4, end = info.offset + info.range;
+            if (first >= end) continue;
+            VkDeviceSize want = std::max<VkDeviceSize>(VkDeviceSize{b.max_dw} * 4, 16);
+            if (b.ranged) want = std::max<VkDeviceSize>(want, VkDeviceSize{cs.params.cb_stride[i]} * 4);
+            if (b.indexed) {  // the V#'s records, num_records x stride bytes from its base (the binding's first byte)
+                std::uint32_t w[4] = {};
+                if (!b.pointer && resolve_resource(b.path, cs.params.user_sgpr, 4, w, nullptr)) {
+                    const std::uint32_t stride = (w[1] >> 16) & 0x3fff;
+                    want = std::max<VkDeviceSize>(want, stride ? VkDeviceSize{w[2]} * stride : VkDeviceSize{w[2]});
+                }
+                if (want > (VkDeviceSize{16} << 20)) continue;
+            }
+            read_back[i] = {true, first, std::min<VkDeviceSize>(want, end - first)};
+            cs.params.cb_bias_dw[i] = 0;
         }
         s.blob(tag + "-params", reinterpret_cast<const std::uint8_t*>(&cs.params), sizeof(cs.params));
         json::Value pj = json::Value::make_object();
@@ -729,11 +781,25 @@ CapturePtr capture_begin_locked(CaptureDraw&& in) {
             if (b.written) bj.set("written", true);  // the shaders store to it: drawreplay compares it after the draw
             bj.set("bias_dw", cs.params.cb_bias_dw[i]);
             bj.set("bytes", info.range);
+            if (cs.uniform_layout) {
+                // The binding the bound variant's module declares it at, and whether as a uniform buffer: its stage's
+                // max_dw dwords from the binding's first byte (bias_dw in), each checked against cb_stride's range.
+                const gcn::Stage stage = st == 0 ? gcn::Stage::Vertex : gcn::Stage::Pixel;
+                bj.set("layout_binding", gcn::cb_binding_in_layout(meta.buffers, cs.cb_uniform, i, stage));
+                if ((cs.cb_uniform >> i) & 1) bj.set("uniform", true);
+            }
             if (info.buffer == g.sink.buffer) {
                 // A null table: the page table's sink page, never written.
                 bj.set("kind", "sink");
                 const std::vector<std::uint8_t> zeros(info.range, 0);
                 s.blob(name, zeros.data(), zeros.size());
+            } else if (i < gcn::kMaxBuffers && read_back[i].on) {
+                std::string why;
+                if (!s.buffer_readback(name, info.buffer, read_back[i].from, read_back[i].bytes, why)) return reject(where + ": " + why);
+                bj.set("kind", "copy");
+                bj.set("bound_from", "read back from the buffer the draw binds (a copy with no guest address known here)");
+                bj.set("bytes", read_back[i].bytes);
+                bj.set("bias_dw", cs.params.cb_bias_dw[i]);
             } else {
                 std::uint64_t va = 0;
                 const std::uint8_t* bytes = imported_bytes_locked(info.buffer, info.offset, info.range, &va);
@@ -758,6 +824,7 @@ CapturePtr capture_begin_locked(CaptureDraw&& in) {
             bufj.push(bj);
         }
         sj.set("buffers", bufj);
+        if (cs.uniform_layout) sj.set("uniform_layout", true);
         program_ranges(cs.gcn_words, user, ranges);
         if (st == 0) program_ranges(d.fetch_words, user, ranges);
         stages.push(sj);

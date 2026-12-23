@@ -11,19 +11,10 @@
 // buffers as memory whose answers are known, and the command processor draws
 // it through GX's records path.
 //
-// The switches, read once:
-//   BBHOST_YEBIS_OBJECTS  1 YEBIS's draws by identity (the default since its
-//                         gate), 0 the path before it (kept for one release),
-//                         2 compare (both drawn, compared)
-//   BBHOST_PPFX_OBJECTS   0/1/2 the same for the frame's colour and depth PPFX
-//                         hands YEBIS (YEBIS's wrappers of GX textures: their
-//                         views named by the GX resource's generation); unset,
-//                         it follows BBHOST_YEBIS_OBJECTS, so
-//                         BBHOST_YEBIS_OBJECTS=0 alone gives the path before
-//   BBHOST_SF_OBJECTS     1 Scaleform's draws from GX's records built at the
-//                         HAL's draw call (the default), 0 as before them,
-//                         2 compare (both drawn - colour, depth and stencil -
-//                         compared)
+// YEBIS's draws are always drawn by identity, the frame's colour and depth PPFX
+// hands YEBIS (its wrappers of GX textures) with them: their views named by the
+// GX resource's generation; Scaleform's from GX's records built at the HAL's
+// draw call.
 #pragma once
 
 #include <cstdint>
@@ -38,27 +29,27 @@ inline int mode_of(const char* value, int fallback) {
 }
 inline int env_mode(const char* name, int fallback) { return mode_of(std::getenv(name), fallback); }
 
-inline int yebis_objects() {
-    static const int mode = env_mode("BBHOST_YEBIS_OBJECTS", 1);
-    return mode;
-}
-inline int ppfx_objects() {
-    static const int mode = env_mode("BBHOST_PPFX_OBJECTS", yebis_objects());
-    return mode;
-}
-// BBHOST_SF_OBJECTS (S7.4): 1 Scaleform's draws from GX's records built at
-// the HAL's draw call (the default), 0 as before them, 2 both drawn and
-// compared.
-inline int sf_objects() {
-    static const int mode = env_mode("BBHOST_SF_OBJECTS", 1);
-    return mode;
-}
-// BBHOST_SF_KNOWN_VERTEX: Scaleform's vertex records as memory whose bytes are known (1: copied by their bytes, as
-// YEBIS's geometry is - what the draw pool's list mode will need), or (0, the default) bound as before S7.4: through
-// the buffer shadow's mirror of Scaleform's mesh cache. In order the mirror is the cheaper: hundreds of small meshes
-// a flip in a menu, most of them new bytes, against YEBIS's few repeated quads.
+// The library a middleware draw's objects are (GxDrawObjects::middleware); kWrapper: the wrapper's own draws (the
+// gamma pass, the present draw), whose objects are no library's.
+enum : std::uint8_t { kYebis = 1, kScaleform = 2, kWrapper = 3 };
+
+// BBHOST_SF_KNOWN_VERTEX: Scaleform's vertex records as memory whose bytes are known - written into its mesh cache on
+// the CPU before the draw's call, the memory used again only after the draw's fence - each copied as its draw
+// records, the bytes it reads (1, the default), as YEBIS's geometry is; 0: bound as before, through the buffer
+// shadow's mirror of the mesh cache and its write watch; 2 (compare): as before, each copy 1 would make checked at
+// the draw against the bytes the old way binds and against the draw's indices read again (render.cpp
+// mw_known_compare_locked).
 inline int sf_known_vertex() {
-    static const int mode = env_mode("BBHOST_SF_KNOWN_VERTEX", 0);
+    static const int mode = env_mode("BBHOST_SF_KNOWN_VERTEX", 1);
+    return mode;
+}
+
+// BBHOST_WRAPPER_KNOWN: the wrapper's own draws' vertex records (from the vertex table the wrapper wrote) and index
+// data as memory whose bytes are known - the full-screen geometry of the gamma pass and the present draw, written once
+// and never again - each copied as its draw records (1, the default), as Scaleform's; 0: read in place as before;
+// 2 (compare): as before, each vertex copy 1 would make checked as BBHOST_SF_KNOWN_VERTEX=2 checks Scaleform's.
+inline int wrapper_known() {
+    static const int mode = env_mode("BBHOST_WRAPPER_KNOWN", 1);
     return mode;
 }
 

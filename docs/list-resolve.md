@@ -859,14 +859,14 @@ command processor. A clean alternating series at the 18:11 save is still to
 run: another session's test games, which take no GPU lock, overlapped every
 run tried that evening.
 
-## A list as one token (stage 4b.5, `BBHOST_GXVK_LIST_TOKEN`)
+## A list as one token (stage 4b.5)
 
-The command processor walks every packet of every GX list's spans - handed
-over as their host lists' packets - and meets a spliced segment's members one
-token at a time. The step that takes that walk away gives every list a
-program, whether the draw pool works or rests or is off: the packets the
-command processor acts on in the list's spans, in order, copied from the
-spans' host lists as the hand-over copies them.
+Handed over as their host lists' packets, a GX list's spans would run as any
+range's program does, meeting a spliced segment's members one token at a time.
+Instead every list gets a program of its own, whether the draw pool works or
+rests or is off: the packets the command processor acts on in the list's
+spans, in order, copied from the spans' host lists as the hand-over copies
+them.
 
 Ours of ExecuteCommandList(s) writes a list token where each list's spans
 begin - the list, its recording (its FinishCommandList's sequence) and its
@@ -884,22 +884,20 @@ hand-over's copy of those ranges: one copy, not two. The program is the job's,
 at the range of its first span, until the command processor is done with it;
 none is left in a table for a later list to meet.
 
-`BBHOST_GXVK_LIST_TOKEN=2` checks: at a program's first range the command
-processor checks the program against its walk of the ranges - each the list's
-next span, each packet it acts on the program's next, the program ending with
-the last span. Nothing is skipped. `BBHOST_GXVK_LIST_TOKEN=1` runs the
-programs: at a program's first range the command processor runs its packets
-in place of the ranges' walk, each acted on as the walk would act on it - the
-walk's bounds on the span's packets in the program, as on a hand-over's copy -
-except that a marked draw is spliced without the walk's segment look-up and
-look-ahead, and a spliced segment's members are given back without a pass over
-each of their tokens. Both check the list token met last against each program
-met - its list, its recording, its count of spans, the range it begins at - so
-the programs run in the order the lists were executed. The exit report counts
-the executions published and taken, the programs claimed from the pool and
-built at the submissions, why a list's spans went without one (the job's
-ranges not its spans, a constant-engine buffer beside one, a span no host list
-holds, more spans than kept), the tokens met in order and out of it by why,
-the tokens whose spans came with no program, and the lists run or compared.
-On by default (`1`); `0` gives the command processor back its walk of every
-list's spans, and `0` and `2` are kept for a release after the default.
+At a program's first range the command processor runs its packets in place
+of the ranges, each acted on as any range's program is - the bounds on the
+span's packets in the program, as on a hand-over's copy - except that a marked
+draw is spliced without the token's segment look-up and look-ahead, and a
+spliced segment's members are given back without a pass over each of their
+tokens. The list token met last is checked against each program met - its
+list, its recording, its count of spans, the range it begins at - so the
+programs run in the order the lists were executed. The exit report counts the
+executions published and taken, the programs claimed from the pool and built
+at the submissions, why a list's spans went without one (the job's ranges not
+its spans, a constant-engine buffer beside one, a span no host list holds,
+more spans than kept: those spans run as their ranges' programs), the tokens
+met in order and out of it by why, the tokens whose spans came with no
+program, and the lists run. Before v0.2.41, `BBHOST_GXVK_LIST_TOKEN=2` checked
+each program against a walk of its spans, packet for packet: 0 differing over
+4.56 million lists at the v0.2.40 gate's 12 places on an RTX 4070, a laptop's
+RTX 3070 Ti and Radeon 680M, and lavapipe.

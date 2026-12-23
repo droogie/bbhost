@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace gsync {
 
@@ -101,6 +102,12 @@ struct SyncCounts {
     std::uint64_t mutex_contended, cond_waits, cond_signals, rw_sleeps;
 };
 SyncCounts counts();
+// The arena's use and the live objects by kind, and with BBHOST_SYNC_CENSUS=1
+// the guest code whose objects grew most since the last report (lines after
+// the first): the 300-flip report's.
+std::string arena_report();
+// What tells that census the guest code (core/thunk.h hle_guest_return); none: the objects are counted under 0.
+void census_caller(std::uint64_t (*guest_return)(int));
 
 // Deadline helpers.
 inline Deadline after_us(std::uint64_t us) {

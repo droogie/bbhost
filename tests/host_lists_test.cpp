@@ -1,18 +1,25 @@
 // The host command lists (host/host_lists.cpp), without the game: command
 // buffer objects over chunks of our own memory, packets noted as the writers
-// note them, ranges taken as a submission takes them, and walks compared as
-// the command processor's shadow compares them - with the chunk written again
-// from an earlier place, handed out by the arena, filled past its list's
-// room, ranges outside any chunk, packets nothing reads, and many threads
-// making and filling lists at once. Then the command processor's programs
-// (BBHOST_CP_PROGRAMS): each handed-over range's packets placed in its copy,
-// checked against a walk of the copy and of the range; an indirect buffer's
-// callee taken from its list where the call is met, uncounted; the ranges
-// with no list that hold only NOPs of no token; the constant-engine buffers
-// that do nothing outside constant RAM - with mutants, each of which must be
-// caught. Runs with BBHOST_HOST_LISTS=2 (CMakeLists.txt).
+// note them, ranges taken and handed over as a submission takes them, each
+// hand-over's copy checked against a walk of the range - with the chunk
+// written again from an earlier place, handed out by the arena, filled past
+// its list's room, ranges outside any chunk, packets nothing reads, and many
+// threads making and filling lists at once. Then the command processor's
+// programs: each handed-over range's packets placed in
+// its copy, checked against a walk of the copy and of the range; an indirect
+// buffer's callee taken from its list where the call is met, uncounted; the
+// ranges with no list that hold only NOPs of no token; the constant-engine
+// buffers that do nothing outside constant RAM - with mutants, each of which
+// must be caught. And the lookups and the lists' making: command buffers
+// begun inside a freed one's place (over it, inside it, three generations,
+// the old one written again, a shorter one at its end with another live below
+// that), a range only the outer one holds, an arena's
+// chunks; two lists made at once, one of them still being made when a range
+// of the other is taken; a list with no packet for a range that holds one -
+// with mutants too.
 #include "host/host_lists.cpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
@@ -44,7 +51,7 @@ void check(bool ok, const char* what, int line) {
 // The chunks, carved from one block with gaps between them, so that no two
 // tests' chunks share an address (the lists outlive them) and an address in
 // a gap is in no chunk.
-alignas(4096) std::uint32_t g_block[4u << 20];
+alignas(4096) std::uint32_t g_block[12u << 20];
 std::size_t g_block_used = 0;
 std::uint32_t* carve(std::size_t dwords) {
     std::uint32_t* p = g_block + g_block_used;
@@ -86,28 +93,7 @@ struct Buffer {
 std::vector<std::uint32_t> entries(const Taken& t) { return t.entries; }
 std::uint32_t e(std::uint32_t dw, std::uint32_t op) { return (dw << 8) | op; }
 
-// The walker's view of a range: each packet's header, in order.
-void walk(const Buffer& b, std::size_t lo, std::size_t hi, const Taken& t) {
-    shadow_begin(&t, b.at(lo), (hi - lo) * 4);
-    for (std::size_t dw = lo; dw < hi;) {
-        const std::uint32_t hdr = b.chunk[dw];
-        if ((hdr >> 30) != 3) {
-            ++dw;
-            continue;
-        }
-        const std::size_t n = ((hdr >> 16) & 0x3fff) + 1;
-        shadow_packet(b.at(dw), (hdr >> 8) & 0xff, &b.chunk[dw + 1], n);
-        dw += 1 + n;
-    }
-    shadow_end();
-}
-
-struct Seen {
-    u64 ranges, covered, differed, no_list, overflowed;
-};
-Seen seen() { return {g.ranges.load(), g.covered.load(), g.differed.load(), g.no_list.load(), g.overflowed.load()}; }
-
-// ---- BBHOST_CP_PROGRAMS ----
+// ---- The command processor's programs ----
 
 // A walk of `dwords` as the command processor's (gnm_exec.cpp execute): a type-3 header with its count when the
 // packet fits, any other dword alone; the packets met (where, in dwords, and how long, the header among them), only
@@ -149,10 +135,6 @@ constexpr std::uint32_t hdr3(std::uint32_t op, std::size_t len) { return 0xc0000
 
 int check_programs() {
     const int failed_before = g_failed;
-    // BBHOST_CP_PROGRAMS: 0 (the walk) unless 1 (programs) or 2 (the compare).
-    CHECK(cp_programs_from_env(nullptr) == 1 && cp_programs_from_env("") == 1 && cp_programs_from_env("0") == 0);
-    CHECK(cp_programs_from_env("1") == 1 && cp_programs_from_env("2") == 2 && cp_programs_from_env("on") == 1);
-
     // A range handed over as a program: each listed packet placed in the copy, whole, in order - the first at the
     // copy's start, each after the one before, the last ending at the copy's end; the walks agree. Split in two
     // ranges, each its own packets from its own start. A range ending inside a packet is refused.
@@ -264,7 +246,8 @@ int check_programs() {
 
     // A constant-engine buffer: inert when all it does stays in the constant engine - the game's own (five NOPs of one
     // dword, then a constant-RAM write), loads, the counters - not with a constant-RAM dump, a call, a write to memory
-    // or a token in it. Read as ce_step reads it: a packet running past the end ends it, a type-0 header skips its count.
+    // or a token in it. Read as the constant engine would step it: a packet running past the end ends it, a type-0
+    // header skips its count.
     {
         std::uint32_t c[64] = {};
         for (int k = 0; k < 5; ++k) c[2 * k] = hdr3(0x10, 2);
@@ -296,13 +279,209 @@ int check_programs() {
     return g_failed - failed_before;
 }
 
+// A Gnm command buffer object over [lo, lo + dwords) of memory the test owns - chunks that overlap.
+struct Over {
+    alignas(16) std::uint64_t object[6] = {};
+    std::uint32_t* p;
+    std::size_t n;
+    Over(std::uint32_t* at, std::size_t dwords) : p(at), n(dwords) {
+        object[0] = reinterpret_cast<u64>(p);
+        object[1] = reinterpret_cast<u64>(p + n);
+        object[2] = object[0];
+    }
+    u64 at(std::size_t dw) const { return reinterpret_cast<u64>(p + dw); }
+    void put(std::size_t dw, std::uint32_t op, std::size_t len, std::uint32_t first = 0) {
+        p[dw] = hdr3(op, len);
+        for (std::size_t k = 1; k < len; ++k) p[dw + k] = 0;
+        if (len > 1) p[dw + 1] = first;
+    }
+    void note(std::size_t dw, std::uint32_t op) { host_lists::note(reinterpret_cast<u64>(object), at(dw), op); }
+    // A label at each of `places` (dwords from the start), written and noted in order.
+    void labels(std::initializer_list<std::size_t> places) {
+        for (std::size_t dw : places) {
+            put(dw, 0x47, 6);
+            note(dw, 0x47);
+        }
+    }
+};
+
+// The entries a take gives for [va, va + dwords * 4), as dword places from va.
+std::vector<std::uint32_t> places(u64 va, std::size_t dwords) {
+    Taken t;
+    take(va, dwords * 4, &t);
+    std::vector<std::uint32_t> out;
+    if (t.state != Taken::kTaken) return {0xffffffffu};
+    for (std::uint32_t x : t.entries) out.push_back(x >> 8);
+    return out;
+}
+
+void (*g_hook_action)(int, u64) = nullptr;
+
+// The lookups over chunks that overlap, the two races in making a list, and a list with no packet for a range that
+// holds one. Fresh memory each call (the lists outlive their chunks).
+int check_lookups() {
+    const int failed_before = g_failed;
+    const u32 first_region = std::min(g_region_count.load(), kRegions);
+    constexpr std::size_t kChunk = 64 * 1024;  // dwords: 256 KiB chunks
+    // A command buffer begun over a freed one's place, ending past it (two YEBIS buffers placed again after a live
+    // change): a range in both is the new one's, as is one past the old one's end; the old one's own part is its.
+    {
+        std::uint32_t* mem = carve(kChunk * 2);
+        Over old(mem, kChunk);
+        old.labels({16, 20000, 40000, 60000});
+        CHECK((places(old.at(20000), 16) == std::vector<std::uint32_t>{0}));
+        Over fresh(mem + 39000, kChunk);  // starts inside the old one, ends past it
+        fresh.labels({100, 1000, 30000});
+        CHECK((places(fresh.at(1000), 16) == std::vector<std::uint32_t>{0}));           // (old dword 40000: the old list had a label there)
+        CHECK((places(fresh.at(0), 1100) == std::vector<std::uint32_t>{100, 1000}));
+        CHECK((places(fresh.at(30000), 16) == std::vector<std::uint32_t>{0}));          // past the old end
+        CHECK((places(old.at(16), 16) == std::vector<std::uint32_t>{0}));               // the old one's own part, below the new one
+        // The old one written again in its place (the old command buffer back at its first address): newest again.
+        old.object[2] = old.at(0);
+        old.labels({8, 39500});
+        CHECK((places(old.at(39500), 16) == std::vector<std::uint32_t>{0}));
+        CHECK((places(old.at(39000), 1100) == std::vector<std::uint32_t>{500}));
+    }
+    // One begun inside another, ending before it: a range in it is its; a range in the outer one only, or one crossing
+    // the inner one's end, the outer one's.
+    {
+        std::uint32_t* mem = carve(kChunk);
+        Over outer(mem, kChunk);
+        outer.labels({10, 30000, 50000});
+        Over inner(mem + 20000, 16000);
+        inner.labels({5, 9000});
+        CHECK((places(inner.at(9000), 16) == std::vector<std::uint32_t>{0}));
+        CHECK((places(outer.at(50000), 16) == std::vector<std::uint32_t>{0}));
+        CHECK((places(outer.at(35990), 20) == std::vector<std::uint32_t>{}));  // across the inner one's end (35990 + 20 > 36000)
+        // Inside the inner one, the outer one's label at 30000 is a freed buffer's: the inner list, which has none there.
+        CHECK((places(outer.at(29990), 20) == std::vector<std::uint32_t>{}));
+    }
+    // Three generations, each begun inside the one before and ending past it: the newest's - each wrote a label of its
+    // own at another place of [30000, 30400), all three still there.
+    {
+        std::uint32_t* mem = carve(kChunk + 20000);
+        Over g1(mem, kChunk), g2(mem + 10000, kChunk), g3(mem + 20000, kChunk);
+        g1.labels({5000, 30100});
+        g2.labels({20200});
+        g3.labels({10300});
+        CHECK((places(reinterpret_cast<u64>(mem + 30000), 400) == std::vector<std::uint32_t>{300}));
+        CHECK((places(reinterpret_cast<u64>(mem + 5000), 16) == std::vector<std::uint32_t>{0}));  // g1's alone holds it
+    }
+    // A longer one freed, and two in its place: one up to the middle, one from there to the same end. The second's list
+    // is the longer one's, begun again: what lies below its start is the first one's, though the second is the newer.
+    {
+        std::uint32_t* mem = carve(kChunk);
+        Over longer(mem, kChunk);
+        longer.labels({10, 50000});
+        Over below(mem, 40000);
+        below.labels({100, 20000});
+        Over shorter(mem + 40000, kChunk - 40000);
+        shorter.labels({5, 300});
+        CHECK((places(below.at(20000), 16) == std::vector<std::uint32_t>{0}));
+        CHECK((places(shorter.at(300), 16) == std::vector<std::uint32_t>{0}));
+        // The longer one back in its place: all of it is its again.
+        longer.labels({8, 20100});
+        CHECK((places(longer.at(20100), 16) == std::vector<std::uint32_t>{0}));
+    }
+    // An arena's chunks: found by their geometry, as before (once: the arenas are few, and stay).
+    static bool arena_done = false;
+    if (!arena_done) {
+        arena_done = true;
+        std::uint32_t* mem = carve(4 * 4096);
+        const u64 base = reinterpret_cast<u64>(mem) + 64;
+        note_arena(base, 16384, 3);
+        Over c1(reinterpret_cast<std::uint32_t*>(base + 16384), 4096);
+        c1.labels({0, 100});
+        CHECK((places(base + 16384, 200) == std::vector<std::uint32_t>{0, 100}));
+    }
+    // Two lists made at once (2a): the second made while the first is between taking its entries and storing them -
+    // each has its own.
+    {
+        std::uint32_t* mem = carve(2 * 4096 + 1024);
+        static Over* second = nullptr;
+        static u64 first_end = 0;
+        Over a(mem, 4096), b(mem + 4096 + 512, 4096);
+        second = &b;
+        first_end = a.object[1];
+        g_hook_action = [](int stage, u64 end) {
+            if (stage != 1 || end != first_end) return;
+            g_hook_action = nullptr;
+            second->labels({0});
+        };
+        a.labels({0});
+        g_hook_action = nullptr;
+        Region* ra = region_at(a.object[1]);
+        Region* rb = region_at(b.object[1]);
+        CHECK(ra && rb && (ra->entry + ra->cap <= rb->entry || rb->entry + rb->cap <= ra->entry));
+        CHECK((places(a.at(0), 16) == std::vector<std::uint32_t>{0}) && (places(b.at(0), 16) == std::vector<std::uint32_t>{0}));
+    }
+    // A range taken while a list made before its own is still being made (2b): its list is found - the take waits.
+    {
+        std::uint32_t* mem = carve(2 * 4096 + 1024);
+        static std::atomic<int> state{0};
+        static u64 slow_end = 0;
+        Over slow(mem, 4096), quick(mem + 4096 + 512, 4096);
+        slow_end = slow.object[1];
+        state = 0;
+        g_hook_action = [](int stage, u64 end) {
+            if (stage != 2 || end != slow_end) return;
+            state = 1;
+            for (int k = 0; k < 2000 && state.load() < 2; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        };
+        std::thread maker([&] { slow.labels({0}); });
+        while (state.load() < 1) std::this_thread::yield();
+        quick.labels({0});
+        std::thread release([] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            state = 2;
+        });
+        CHECK((places(quick.at(0), 16) == std::vector<std::uint32_t>{0}));
+        release.join();
+        maker.join();
+        g_hook_action = nullptr;
+    }
+    // Every list's entries its own: no two lists made in this pass share a part of the block.
+    {
+        std::vector<std::pair<const u32*, const u32*>> parts;
+        for (u32 i = first_region, n = std::min(g_region_count.load(), kRegions); i < n; ++i)
+            if (g_regions[i].entry) parts.push_back({g_regions[i].entry, g_regions[i].entry + g_regions[i].cap});
+        std::sort(parts.begin(), parts.end());
+        bool apart = true;
+        for (std::size_t k = 1; k < parts.size(); ++k) apart = apart && parts[k - 1].second <= parts[k].first;
+        CHECK(apart);
+    }
+    // A list with no packet for a range that holds one the command processor acts on: refused and counted, not run as
+    // nothing; a range of packets nothing reads, with its list's no packet, runs as nothing.
+    {
+        Buffer b(256);
+        b.put(0, 0x47, 6);
+        b.note(0, 0x47);
+        b.put(10, 0x3c, 7);  // a wait nobody noted
+        b.put(20, 0x76, 3);  // SET_SH_REG: nothing reads it
+        Taken t;
+        std::vector<std::uint8_t> copy;
+        std::vector<Packet> packets;
+        int why = -2;
+        const u64 refused = g_hand_refused[kRefEmpty].load();
+        take(b.at(10), 7 * 4, &t);
+        CHECK(t.state == Taken::kTaken && t.entries.empty());
+        CHECK(!hand_over(b.at(10), 7 * 4, t, &copy, &packets, &why) && why == kRefEmpty && g_hand_refused[kRefEmpty].load() == refused + 1);
+        take(b.at(20), 3 * 4, &t);
+        CHECK(hand_over(b.at(20), 3 * 4, t, &copy, &packets, &why) && packets.empty());
+    }
+    return g_failed - failed_before;
+}
+
 }  // namespace
 
 int g_host_lists_mutant = 0;
+void (*g_host_lists_make_hook)(int, std::uint64_t) = [](int stage, std::uint64_t end) {
+    if (g_hook_action) g_hook_action(stage, end);
+};
 
 int main() {
-    if (g_mode != 2 || !g_pool) {
-        std::printf("host_lists_test: needs BBHOST_HOST_LISTS=2 (got %d)\n", g_mode);
+    if (!g_pool) {
+        std::printf("host_lists_test: no room for the lists' entries\n");
         return 1;
     }
 
@@ -328,34 +507,31 @@ int main() {
         take(b.at(30), 8, &t);
         CHECK(t.state == Taken::kTaken && t.entries.empty());
 
-        // The walk of [0, 30) meets what the list holds: covered.
-        const Seen s0 = seen();
+        // Handed over, [0, 30) is what a walk of it acts on: its four
+        // listed packets, whole, in order.
+        std::vector<std::uint8_t> copy;
+        std::vector<Packet> packets;
         take(b.at(0), 30 * 4, &t);
-        walk(b, 0, 30, t);
-        const Seen s1 = seen();
-        CHECK(s1.ranges == s0.ranges + 1 && s1.covered == s0.covered + 1 && s1.differed == s0.differed);
-        CHECK(g.matched[0x10].load() >= 2 && g.matched[0x47].load() >= 1 && g.matched[0x3c].load() >= 1);
+        CHECK(hand_over(b.at(0), 30 * 4, t, &copy, &packets) && packets.size() == 4 && agrees(copy, packets, b.chunk.data(), 30));
 
-        // A token nobody noted: the walk differs.
+        // A token nobody noted: the hand-over leaves it out, which a walk of
+        // the range would not.
         b.put(30, 0x10, 4, kGxClearMagic);
         take(b.at(0), 34 * 4, &t);
-        walk(b, 0, 34, t);
-        const Seen s2 = seen();
-        CHECK(s2.differed == s1.differed + 1 && s2.covered == s1.covered);
+        CHECK(hand_over(b.at(0), 34 * 4, t, &copy, &packets) && !agrees(copy, packets, b.chunk.data(), 34));
         // Noted where there is a packet nothing reads (the marker): the take
-        // drops it (a NOP that is no token), and the walk is covered.
+        // drops it (a NOP that is no token), and the marker's range is handed
+        // over as nothing, as a walk of it acts on nothing.
         b.note(4, 0x10);
         take(b.at(4), 6 * 4, &t);
         CHECK(t.state == Taken::kTaken && t.entries.empty());
-        walk(b, 4, 10, t);
-        CHECK(seen().differed == s2.differed && seen().covered == s2.covered + 1);
+        CHECK(hand_over(b.at(4), 6 * 4, t, &copy, &packets) && packets.empty() && agrees(copy, packets, b.chunk.data() + 4, 6));
         // A list that names a marker anyway (as an earlier round's would):
-        // the walk differs.
+        // its hand-over holds a packet no walk acts on.
         Taken named;
         named.state = Taken::kTaken;
         named.entries = {e(0, 0x10)};
-        walk(b, 4, 10, named);
-        CHECK(seen().differed == s2.differed + 1);
+        CHECK(hand_over(b.at(4), 6 * 4, named, &copy, &packets) && !agrees(copy, packets, b.chunk.data() + 4, 6));
     }
 
     // Written over again (a packet at or before the last one recorded): the
@@ -536,9 +712,9 @@ int main() {
         Taken t;
         take(b.at(0), dwords * 4, &t);
         CHECK(t.state == Taken::kOverflowed);
-        const Seen s0 = seen();
-        walk(b, 0, 4, t);
-        CHECK(seen().overflowed == s0.overflowed + 1);
+        std::vector<std::uint8_t> out;
+        int why = -2;
+        CHECK(!hand_over(b.at(0), 4 * 4, t, &out, nullptr, &why) && why == kRefOverflowed);
         b.put(0, 0x47, 6);
         b.note(0, 0x47);  // the chunk from its start again
         take(b.at(0), dwords * 4, &t);
@@ -558,22 +734,24 @@ int main() {
         const u64 unkeyed = g_unkeyed.load();
         host_lists::note(b.cb(), b.at(600), 0x47);
         CHECK(g_unkeyed.load() == unkeyed + 1);
-        // A range with no list is compared with an empty one: covered when
-        // the walk meets nothing to carry, not when it meets a token.
-        const Seen s0 = seen();
-        const u64 empty = g.covered_empty.load();
+        // A range with no list is refused: it can be nothing when it holds
+        // nothing a walk acts on, not when it holds a token.
+        std::vector<std::uint8_t> out;
+        int why = -2;
         take(b.at(0) - 4096, 64, &t);
-        shadow_begin(&t, b.at(0) - 4096, 64);
-        shadow_end();
-        CHECK(seen().covered == s0.covered + 1 && g.covered_empty.load() == empty + 1);
-        const std::uint32_t token[3] = {kGxNativeMagic, 0, 0};
-        shadow_begin(&t, b.at(0) - 4096, 64);
-        shadow_packet(b.at(0) - 4096, 0x10, token, 3);
-        shadow_end();
-        CHECK(seen().no_list == s0.no_list + 1);
+        CHECK(!hand_over(b.at(0) - 4096, 64, t, &out, nullptr, &why) && why == kRefNoList);
+        auto* gap = reinterpret_cast<std::uint32_t*>(b.at(0) - 4096);
+        CHECK(nop_only(gap, 16));
+        gap[0] = hdr3(0x10, 4);
+        gap[1] = kGxNativeMagic;
+        CHECK(!nop_only(gap, 16));
+        gap[0] = gap[1] = 0;
     }
 
-    // An indirect buffer inside a range: its walk compared with its own list.
+    // An indirect buffer inside a range: the call and the label after it
+    // handed over; its callee taken from its own list where the call is met,
+    // as a walk of the callee acts on it. The callee's list missing a packet
+    // (a wait nobody noted): its copy differs from its walk.
     {
         Buffer ring(256), callee(256);
         ring.put(0, 0x3f, 4);
@@ -585,30 +763,15 @@ int main() {
         callee.note(0, 0x10);
         callee.note(4, 0x47);
         Taken t;
+        std::vector<std::uint8_t> copy;
+        std::vector<Packet> packets;
         take(ring.at(0), 11 * 4, &t);
-        const Seen s0 = seen();
-        const u64 nested = g.nested_covered.load();
-        shadow_begin(&t, ring.at(0), 11 * 4);
-        shadow_packet(ring.at(0), 0x3f, &ring.chunk[1], 3);
-        shadow_push(callee.at(0), 10 * 4);
-        shadow_packet(callee.at(0), 0x10, &callee.chunk[1], 3);
-        shadow_packet(callee.at(4), 0x47, &callee.chunk[5], 5);
-        shadow_pop();
-        shadow_packet(ring.at(4), 0x49, &ring.chunk[5], 6);
-        shadow_end();
-        CHECK(seen().covered == s0.covered + 1 && g.nested_covered.load() == nested + 1);
-        // The callee's list missing a packet: the range differs.
+        CHECK(hand_over(ring.at(0), 11 * 4, t, &copy, &packets) && packets.size() == 2 && agrees(copy, packets, ring.chunk.data(), 11));
+        take(callee.at(0), 10 * 4, &t);
+        CHECK(copy_listed(callee.at(0), 10 * 4, t, &copy, &packets) == -1 && agrees(copy, packets, callee.chunk.data(), 10));
         callee.put(10, 0x3c, 7);
-        shadow_begin(&t, ring.at(0), 11 * 4);
-        shadow_packet(ring.at(0), 0x3f, &ring.chunk[1], 3);
-        shadow_push(callee.at(0), 17 * 4);
-        shadow_packet(callee.at(0), 0x10, &callee.chunk[1], 3);
-        shadow_packet(callee.at(4), 0x47, &callee.chunk[5], 5);
-        shadow_packet(callee.at(10), 0x3c, &callee.chunk[11], 6);
-        shadow_pop();
-        shadow_packet(ring.at(4), 0x49, &ring.chunk[5], 6);
-        shadow_end();
-        CHECK(seen().differed == s0.differed + 1);
+        take(callee.at(0), 17 * 4, &t);
+        CHECK(copy_listed(callee.at(0), 17 * 4, t, &copy, &packets) == -1 && !agrees(copy, packets, callee.chunk.data(), 17));
     }
 
     // The handoff: the range as its listed packets, copied whole in order;
@@ -697,8 +860,8 @@ int main() {
         }
         // Two threads making one new chunk's region at once: one region.
         const u64 key = reinterpret_cast<u64>(carve(4096));
-        std::thread a([key] { (void)region_of(key + 4096 * 4, key); });
-        std::thread b2([key] { (void)region_of(key + 4096 * 4, key); });
+        std::thread a([key] { (void)region_of(key + 4096 * 4, key, false); });
+        std::thread b2([key] { (void)region_of(key + 4096 * 4, key, false); });
         Taken t;
         for (int round = 0; round < 200; ++round) take(bufs[round % kChunks].at(0), 64, &t);
         for (auto& th : threads) th.join();
@@ -717,8 +880,9 @@ int main() {
         CHECK(regions_at == 1);
     }
 
-    // BBHOST_CP_PROGRAMS, then its mutants.
+    // The programs and the lookups, then their mutants.
     if (check_programs()) std::printf("host_lists: the command processor's programs: %d failures\n", g_failed);
+    if (check_lookups()) std::printf("host_lists: the lookups and the lists' making: %d failures\n", g_failed);
     static const char* const kMistake[] = {"",
                                            "a packet's dwords one short in its program",
                                            "a range's last packet left out of its program",
@@ -730,14 +894,19 @@ int main() {
                                            "a constant-RAM dump taken as inert",
                                            "a call taken as inert",
                                            "anything taken as inert",
-                                           "a callee's copy counted as a handoff"};
-    constexpr int kMutants = 11;
+                                           "a callee's copy counted as a handoff",
+                                           "a range outside the arenas taken from the first list by end (an old buffer's)",
+                                           "a list with no packet for a range that holds one run as nothing",
+                                           "a list's entries taken from the block's count read again (another list's)",
+                                           "the index stopped at a list still being made",
+                                           "a list begun again still reaching as far down as an older buffer with its end"};
+    constexpr int kMutants = 16;
     int missed = 0;
     for (int m = 1; m <= kMutants; ++m) {
         g_host_lists_mutant = m;
         const int quiet = g_failed;
         g_quiet = true;
-        const int bad = check_programs();
+        const int bad = check_programs() + check_lookups();
         g_quiet = false;
         g_host_lists_mutant = 0;
         g_failed = quiet;

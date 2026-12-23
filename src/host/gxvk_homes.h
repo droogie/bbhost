@@ -104,7 +104,7 @@
 // segments with them, so under Windows the run commit would give way to the
 // homes alone - not measured yet. BBHOST_GXVK_HOMES_RATE (0 / 1 / 2): the default at 60
 // fps and below where the run commit is not on by the platform's default
-// (Linux) - 1, on, unset since v0.2.36; 0 the rule before (above 60 only); 2
+// (Linux) - 1, on, unset since v0.2.40; 0 the rule before (above 60 only); 2
 // compare there. _APU unset is 1 on a smaller integrated GPU under Linux (the
 // Steam Deck; unset_for), 0 under Windows and on one with 8 GiB of video memory
 // or more; 0 keeps the rule before it.
@@ -236,7 +236,7 @@ struct DeviceInfo {
 struct RuleSwitches {
     int rate = 0, apu = 0, small = 0, tight = 0;
 };
-// The switches unset: BBHOST_GXVK_HOMES_RATE 1 since v0.2.36 - with a card with room the homes are on by default at
+// The switches unset: BBHOST_GXVK_HOMES_RATE 1 since v0.2.40 - with a card with room the homes are on by default at
 // 60 fps and below under Linux too (an RTX 4070 at a true 60 at six places and at 30 at three: the frame rate, the
 // slowest frames and the process's CPU within their run-to-run noise) - _SMALL 1 since v0.2.40 under
 // kSmallHomesFreeMiB free - a 4 GB card acted out (BBHOST_TEST_VRAM_MB=2950, 1080p) ran 1.9-2.7% faster uncapped on an

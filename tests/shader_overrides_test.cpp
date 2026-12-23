@@ -9,7 +9,8 @@
 // states, the report and the off switch; the watch's listing; an owner's
 // shader data read through bbhost.hlsli (its device address compiled in, its
 // writes latched a frame at a time); the game's own source at run time; a
-// geometry lift's stage. Synthetic pixel shaders through the HLSL path
+// geometry lift's stage; a plugin's per-draw variant ("<name>#<n>", plugin
+// API 31) for its own draws alone. Synthetic pixel shaders through the HLSL path
 // (BBHOST_HLSL=1, compiled where they are met). Skips (77) without DXC.
 #include "host/translation_cache.cpp"
 
@@ -186,6 +187,28 @@ int main() {
     const gcn::LiftResult plain = stage(p, "aaaa0001", 0, took);
     CHECK(!took && plain.spirv == base.spirv);
 
+    // 2c. A plugin's shader variant (plugin API 31's on_draw): "<name>#<n>"
+    // applies to the draws its owner gave variant n alone - their salt names
+    // the owner's #n source in the plain one's place; another owner's #n is
+    // its own (no shadowing either way); an owner with none, and a program
+    // with no source at all, keep the plain salt.
+    CHECK(overrides_set_text(1, "aaaa0001.ps#3", b.c_str()) == 0 && settle());
+    const std::uint64_t s_v = override_variant_salt("aaaa0001", 1u << 16 | 3u);
+    CHECK(s_v != 0 && s_v != s_a && s_v != s_b);
+    CHECK(override_salt("aaaa0001") == s_a);  // the plain draws keep a
+    const gcn::LiftResult mv = stage(p, "aaaa0001", s_v, took);
+    CHECK(took && mv.spirv == mb.spirv);  // b's module: the variant's source
+    CHECK(override_variant_salt("aaaa0001", 2u << 16 | 3u) == s_a && override_variant_salt("aaaa0001", 1u << 16 | 4u) == s_a);
+    CHECK(override_variant_salt("ffff000f", 1u << 16 | 3u) == 0);
+    CHECK(overrides_state(1, "aaaa0001.ps#3", &why) == kOverrideTaken);
+    CHECK(overrides_set_text(2, "aaaa0001.ps#3", a.c_str()) == 0 && settle());
+    const std::uint64_t s_v2 = override_variant_salt("aaaa0001", 2u << 16 | 3u);
+    CHECK(s_v2 != 0 && s_v2 != s_v && override_variant_salt("aaaa0001", 1u << 16 | 3u) == s_v);
+    CHECK(overrides_set_text(1, "aaaa0001.ps#0", b.c_str()) == 1 && overrides_set_text(1, "aaaa0001.ps#65536", b.c_str()) == 1 &&
+          overrides_set_text(1, "aaaa0001.ps#x", b.c_str()) == 1 && overrides_set_text(1, "aaaa0001.ps#03", b.c_str()) == 1);
+    CHECK(overrides_set_text(1, "aaaa0001.ps#3", nullptr) == 0 && overrides_set_text(2, "aaaa0001.ps#3", nullptr) == 0);
+    CHECK(override_variant_salt("aaaa0001", 1u << 16 | 3u) == s_a && override_salt("aaaa0001") == s_a);
+
     // 2b. The game's own source at run time: the dump's text of the first
     // variant met; a shader not met yet has none.
     std::string text;
@@ -340,7 +363,8 @@ int main() {
     const auto has = [&](const std::string& part) {
         return std::any_of(report.begin(), report.end(), [&](const std::string& l) { return l.find(part) != std::string::npos; });
     };
-    CHECK(report.size() == 11 && report[0].find("at exit: 10 set in the run (0 taken, 2 refused, 1 not met, 1 not used, 0 off, 6 removed)") != std::string::npos);
+    CHECK(report.size() == 13 && report[0].find("at exit: 12 set in the run (0 taken, 2 refused, 1 not met, 1 not used, 0 off, 8 removed)") != std::string::npos);
+    CHECK(has("aaaa0001.ps#3 (plugin one): removed at flip ") && has("aaaa0001.ps#3 (plugin two): removed at flip "));  // 2c's variants
     CHECK(has("aaaa0001.ps (plugin one): removed at flip 1234, taken by ") && has("aaaa0001.ps (your folder): removed at flip 1234, taken by "));
     CHECK(has("aaaa0009.ps (plugin nine): removed at flip 0, no stage built with it while it was set"));
     CHECK(has("aaaa0001.ps (plugin two): removed at flip 0, ") && has("cccc0003.ps (plugin four): not met: "));
@@ -352,8 +376,8 @@ int main() {
         CHECK(overrides_set_text(6, name, a.c_str()) == 0);
     }
     report = overrides_report();
-    CHECK(report.size() == 33 && report[0].find("at exit: 50 set in the run") != std::string::npos &&
-          report[0].find(", 18 more not listed;") != std::string::npos);
+    CHECK(report.size() == 33 && report[0].find("at exit: 52 set in the run") != std::string::npos &&
+          report[0].find(", 20 more not listed;") != std::string::npos);
     overrides_drop_owner(6);
     hlsl_set_overrides(false, "switched off for the test");
     hlsl_set_folders(dir.string());

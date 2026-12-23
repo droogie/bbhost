@@ -10,9 +10,12 @@
 //     over random items and command streams (links, ends, every type): the
 //     same calls of the queue's prepare and command slots in the same order,
 //     with the same arguments and the prepare's state as the game's left it,
-//     and the context's key fields the same;
+//     and the context's key fields the same; with a draw hook on, the GX
+//     context marked with each item's key and index from its prepare through
+//     its commands, and with none once the loop is done;
 //   - the chunk job (sub_2d4a400) whole, its GX calls stubbed: the same calls
-//     in the same order and the same value returned, the census on and off;
+//     in the same order and the same value returned, the census on and off,
+//     a draw hook on and off (ours in the game's place then);
 //   - the cut: on the same random queues, the partition with the cut table
 //     against the game's - every game chunk the cut's pieces back to back,
 //     each with the chunk's entry fields - and, where the cut's chunks would
@@ -281,9 +284,22 @@ constexpr u64 kQ = 0x0, kQVt = 0x800, kCtx = 0x900, kCtxVt = 0xe00, kParent = 0x
               kOwnerVt = 0xfc0, kMgr = 0x1000, kPerWorker = 0x1100, kFunctor = 0x1200, kRange = 0x1240, kItemsAt = 0x1400,
               kStreams = 0x4000;
 constexpr u64 kCc = 0x7777000011112222ull;
+constexpr u64 kGxCtx = 0x6666000033334444ull;  // the context's GX context (+0x438), which the tags mark
 int g_items_n = 0;
 
+// The draws' tags (decomp/gx/draw_tags.h) as the prepare and each command
+// find them, while a case checks them: the mark of the GX context, (key << 32)
+// | item, ~0 for none; each command's with the number of prepares before it.
+bool g_tags_check = false;
+std::vector<u64> g_tags_at_prepare;
+std::vector<std::pair<u64, int>> g_tags_at_command;
+u64 tag_now() {
+    const gx_tags::Slot* t = gx_tags::find(kGxCtx);
+    return t ? (static_cast<u64>(t->key) << 32) | t->item : ~0ull;
+}
+
 GUEST_ABI u64 rec_prepare(u64 q, u64 ctx, u64 state, u32 key, u32 pre) {
+    if (g_tags_check) g_tags_at_prepare.push_back(tag_now());
     // What the game's prepare keeps in the state: the key's upper half and the pass.
     const u32 k = load<u32>(state);
     const u64 pass = load<u64>(state + 0x10);
@@ -295,6 +311,7 @@ GUEST_ABI u64 rec_prepare(u64 q, u64 ctx, u64 state, u32 key, u32 pre) {
     return 0;
 }
 GUEST_ABI u64 rec_command(u64 q, u64 ctx, u32 type, u64 payload, u64 size) {
+    if (g_tags_check) g_tags_at_command.emplace_back(tag_now(), static_cast<int>(g_tags_at_prepare.size()));
     g_rec.push_back({kCommand, {q, ctx, type, payload, size}});
     // the key fields as the command sees them
     g_rec.push_back({kCommand, {load<u32>(ctx + kCtxKeyTop), load<u32>(ctx + kCtxCategory), load<u32>(ctx + kCtxSub),
@@ -370,6 +387,7 @@ void build_job() {
     store<u64>(b + kCtxVt, reinterpret_cast<u64>(&rec_ctx_close));
     store<u64>(b + kCtx, b + kCtxVt);
     store<u64>(b + kCtx + kCtxCommand, kCc);
+    store<u64>(b + kCtx + kCtxGx, kGxCtx);
     store<u64>(b + kParentVt + 0x80, reinterpret_cast<u64>(&rec_make_ctx));
     store<u64>(b + kParent, b + kParentVt);
     store<u64>(b + kOwnerVt + 0x70, reinterpret_cast<u64>(&rec_release));
@@ -412,12 +430,38 @@ bool loop_case(int t, bool report) {
     g_rec.clear();
     static Item out[64];
     const bool census = g_rng.chance(0.5);
+    // Half the cases with a draw hook on: each item's key and index marked on
+    // the GX context from its prepare through its commands, none after.
+    const bool tags = g_rng.chance(0.5);
+    gx_tags::g_on.store(tags);
+    g_tags_check = tags;
+    g_tags_at_prepare.clear();
+    g_tags_at_command.clear();
     run_items(base() + kQ, base() + kCtx, first, last, flags, census ? out : nullptr, 64);
-    const bool same = g_rec == game && std::memcmp(after, g_mem, sizeof g_mem) == 0;
+    g_tags_check = false;
+    gx_tags::g_on.store(false);
+    bool tags_ok = true;
+    if (tags) {
+        // The items the loop takes, by the game's rule (the calls' compare checks it was followed).
+        std::vector<u64> want;  // (key << 32) | (index + 1)
+        const u32 count = load<u32>(base() + kQ + kCount), end = count > last ? last : count;
+        for (u32 i = first; i < end; ++i) {
+            const u64 it = base() + kItemsAt + static_cast<u64>(i) * 0x18;
+            const u8 pre = load<u8>(it + 0x11);
+            const bool rest = (flags & 2) != 0;
+            if ((flags & 1) ? (pre == 0 && !rest) : (pre != 0 || !rest)) continue;
+            want.push_back((static_cast<u64>(load<u32>(it)) << 32) | (i + 1));
+        }
+        tags_ok = g_tags_at_prepare == want;
+        for (const auto& [tag, n] : g_tags_at_command) tags_ok = tags_ok && n >= 1 && n <= static_cast<int>(want.size()) && tag == want[n - 1];
+        const u64 now = tag_now();
+        tags_ok = tags_ok && (now == ~0ull || (now & 0xffffffffull) == 0);
+    }
+    const bool same = g_rec == game && std::memcmp(after, g_mem, sizeof g_mem) == 0 && tags_ok;
     if (!same && report) {
-        char why[160];
-        std::snprintf(why, sizeof why, "items %u-%u of %d, flags %u: %zu calls, the game's %zu%s", first, last, g_items_n, flags,
-                      g_rec.size(), game.size(), g_rec == game ? " (memory differs)" : "");
+        char why[200];
+        std::snprintf(why, sizeof why, "items %u-%u of %d, flags %u, tags %d: %zu calls, the game's %zu%s", first, last, g_items_n, flags,
+                      tags, g_rec.size(), game.size(), !tags_ok ? " (the tags not the items')" : g_rec == game ? " (memory differs)" : "");
         fail("item loop", t, why);
     }
     return same;
@@ -441,14 +485,18 @@ bool job_case(int t, bool report) {
     std::memcpy(g_mem, start, sizeof g_mem);
     g_rec.clear();
     g_census = g_rng.chance(0.5);
+    // A draw hook on: ours in the game's place (tagged_chunk), the same calls.
+    const bool tags = g_rng.chance(0.5);
+    gx_tags::g_on.store(tags);
     const u64 ret = render_queue_chunk_job(base() + kFunctor, base() + kRange, worker);
+    gx_tags::g_on.store(false);
     const bool census = g_census;
     g_census = false;
     const bool same = ret == game_ret && g_rec == game && std::memcmp(after, g_mem, sizeof g_mem) == 0;
     if (!same && report) {
-        char why[160];
-        std::snprintf(why, sizeof why, "items %u-%u of %d, participant %u, census %d: %zu calls, the game's %zu%s", first, last,
-                      g_items_n, worker, census, g_rec.size(), game.size(), ret != game_ret ? " (returns differ)" : "");
+        char why[180];
+        std::snprintf(why, sizeof why, "items %u-%u of %d, participant %u, census %d, tags %d: %zu calls, the game's %zu%s", first, last,
+                      g_items_n, worker, census, tags, g_rec.size(), game.size(), ret != game_ret ? " (returns differ)" : "");
         fail("chunk job", t, why);
     }
     return same;
@@ -1131,8 +1179,8 @@ int main(int argc, char** argv) {
 
     // Every mutant caught.
     const int kPartitionMutants[] = {1, 2, 3, 4, 10, 11, 12};
-    const int kLoopMutants[] = {5, 6, 7};
-    const int kJobMutants[] = {8, 9};
+    const int kLoopMutants[] = {5, 6, 7, 24, 25, 26};
+    const int kJobMutants[] = {8, 9, 27};
     const int kCutMutants[] = {13, 16};
     const int kRankMutants[] = {14};
     const int kPushMutants[] = {15, 17};

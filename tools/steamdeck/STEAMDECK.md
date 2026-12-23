@@ -91,6 +91,9 @@ and keyboard instead, pick the Gamepad layout in its controller settings
 
 ## If something goes wrong
 
-Every start writes a log to `logs/` in this folder (the newest ten are
-kept). A crash leaves a block starting with `SIGSEGV pc=` near its end: send
-that log with the build name in README-linux.txt.
+A crash leaves a report in `logs/` in this folder (a file with a block
+starting with `SIGSEGV pc=`; the newest ten files are kept). For any other
+problem turn the whole log on first: in Steam, the game's Properties,
+Launch Options, type `--log`, and play until it happens again. Send that
+session's file with the build name in README-linux.txt, and take `--log`
+out again: the log costs some frame rate.

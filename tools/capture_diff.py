@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Compare two draw captures (src/host/draw_capture.cpp) of the same draw.
 
-Typical use: the same draw captured from its Gnm packets and from a host-draw
-token (BBHOST_GX_NATIVE=2), to show whether the renderer saw the same inputs
-and produced the same output.
+Typical use: the same draw captured in two runs (two builds, or a switch on
+and off), to show whether the renderer saw the same inputs and produced the
+same output.
 
     tools/capture_diff.py <capture A> <capture B> [--max-lines N]
 

@@ -146,7 +146,7 @@ extern "C" BB_PLUGIN_EXPORT const BbOption bb_plugin_options[] = {
     {0}};
 
 extern "C" BB_PLUGIN_EXPORT int bb_plugin_image(const BbHostApi* host) {
-    if (host->version < 29 || host->size < sizeof(BbHostApi)) return 1;
+    if (host->version < 29) return 1;
     api = host;
     api->on_option(kName, &on_option, nullptr);
     api->on_action(kName, &on_action, nullptr);

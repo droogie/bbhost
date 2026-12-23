@@ -66,7 +66,8 @@ struct Entry {
     std::uint8_t data[8];
     const void* src;
     std::uint64_t epoch = 0;  // Write::epoch
-    std::uint32_t op = 0;
+    std::uint32_t op = 0;     // Write::op; an applied one's Applied::arg
+    void (*apply)(std::uint64_t va, const void* src, std::uint32_t arg) = nullptr;  // add_applied: what stores it (a copy too)
 };
 
 // A queue in a ring that doubles when full: no allocation a batch (a deque's
@@ -122,7 +123,8 @@ bool g_idle = false;       // under g_mu: the thread waits for a batch (only the
 std::atomic<std::uint64_t> g_landed{0};
 std::atomic<std::uint64_t> g_landing{0};  // landing(): raised before the writes are stored
 std::atomic<bool> g_started{false};
-std::atomic<void (*)(std::uint64_t)> g_before_land{nullptr};  // set_before_land
+constexpr int kBeforeLand = 4;
+std::atomic<void (*)(std::uint64_t)> g_before_land[kBeforeLand] = {};  // set_before_land
 bool g_on_thread = false;  // under g_mu: the thread is landing (for the counts)
 
 // Counts, under g_mu unless atomic.
@@ -233,7 +235,8 @@ void store(const Entry& w, const Batch& b) {
     }
     void* const p = reinterpret_cast<void*>(static_cast<std::uintptr_t>(w.va));
     if (w.copy) {
-        std::memcpy(p, w.src, w.bytes);  // the labels after it store with release
+        if (w.apply) w.apply(w.va, w.src, w.op);
+        else std::memcpy(p, w.src, w.bytes);  // the labels after it store with release
         ++g_n_copies;
         g_copy_bytes += w.bytes;
         return;
@@ -254,7 +257,11 @@ void store(const Entry& w, const Batch& b) {
 
 // Lands every batch of a submission before `completed`, in order.
 void land_locked(std::uint64_t completed) {
-    if (auto* f = g_before_land.load(std::memory_order_acquire); f && completed > g_landed.load(std::memory_order_relaxed)) f(completed);
+    if (completed > g_landed.load(std::memory_order_relaxed)) {
+        for (auto& h : g_before_land) {
+            if (auto* f = h.load(std::memory_order_acquire)) f(completed);
+        }
+    }
     bool any = false;
     const std::uint64_t t = g_batches.empty() ? 0 : now_ns();
     if (completed > g_landing.load(std::memory_order_relaxed)) g_landing.store(completed, std::memory_order_release);
@@ -317,7 +324,12 @@ void thread_main() {
 
 bool on() { return g_on; }
 bool waits_block() { return g_block; }
-void set_before_land(void (*f)(std::uint64_t completed)) { g_before_land.store(f, std::memory_order_release); }
+void set_before_land(void (*f)(std::uint64_t completed)) {
+    for (auto& h : g_before_land) {
+        void (*none)(std::uint64_t) = nullptr;
+        if (h.load(std::memory_order_acquire) == f || h.compare_exchange_strong(none, f, std::memory_order_acq_rel)) return;
+    }
+}
 
 void start(const Hooks& hooks) {
     if (g_started.exchange(true)) return;
@@ -364,6 +376,15 @@ void add_copy(std::uint64_t serial, std::uint64_t va, const void* src, std::uint
     Batch& b = batch_locked(serial);
     g_writes.push_back({va, bytes, true, {}, src});
     b.count += 1;
+    added_locked(serial);
+}
+
+void add_applied(std::uint64_t serial, const Applied* writes, std::size_t n, void (*apply)(std::uint64_t, const void*, std::uint32_t)) {
+    if (!n) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    Batch& b = batch_locked(serial);
+    for (std::size_t k = 0; k < n; ++k) g_writes.push_back({writes[k].va, writes[k].bytes, true, {}, writes[k].src, 0, writes[k].arg, apply});
+    b.count += static_cast<std::uint32_t>(n);
     added_locked(serial);
 }
 

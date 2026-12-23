@@ -9,11 +9,21 @@
 // targets (with and without the fast-clear mask, slice ranges, fragment
 // counts) and colours (1, NaN, values past 1 and past an int, negatives),
 // ours must make the game's calls with the game's arguments in the game's
-// order and leave the context and the arena as the game's leave them. Four
+// order and leave the context and the arena as the game's leave them. Seven
 // deliberate mistakes must be caught, and the entries hold the instructions
 // written against. Skips without the 1.09 eboot.
 //
-// One difference is ours on purpose: the compute clear's wait for the compute
+// Two differences are ours on purpose. A view without the fast-clear mask is
+// cleared by a clear token where the game's runs its compute pass: for those,
+// ours must make none of the game's calls and leave everything as it was but
+// for the token - {0xc00d1000, kGxClearMagic, 0, 0, the target's five words,
+// the colour, the view's extent and generation} at the write pointer - the
+// flag of a run of dispatches off in the command buffer, the texture's flush
+// count and the compute mode, as the game's leaves them; and where the refill
+// refuses the token its room, where the target has no memory or format, and
+// with the switch off (BBHOST_YEBIS_CLEAR_TOKEN=0), the game's calls as ever.
+//
+// The other: the compute clear's wait for the compute
 // shaders is a barrier token where the game's embeds a label in the command
 // buffer, has an end-of-shader event write it and waits for it. So for the
 // compute clear, the compare leaves out the game's three calls (embed_data,
@@ -151,6 +161,21 @@ GUEST_ABI u64 rec_clear_color(u64 cb, u64 slot, u64 words_at) {
     return 0;
 }
 
+}  // namespace
+
+// What the registry knows of the view (engine/gx_resources.h), generated.
+u64 g_known_view = 0, g_known_gen = 0;
+u32 g_known_extent = 0;
+bool gx_yebis_view(std::uint64_t view, std::uint32_t* id, std::uint32_t* extent, std::uint64_t* gen) {
+    if (!view || view != g_known_view) return false;
+    if (id) *id = 7;
+    if (extent) *extent = g_known_extent;
+    if (gen) *gen = g_known_gen;
+    return true;
+}
+
+namespace {
+
 int g_failed = 0;
 bool g_quiet = false;
 void fail(const char* what, int trial, const char* why) {
@@ -209,6 +234,13 @@ void generate() {
     // The render target: slices and fragments small, the fast-clear mask on or off.
     store<u32>(A(g_rt) + 0xc, (load<u32>(A(g_rt) + 0xc) & 0xff000000u) | static_cast<u32>(g_rng.range(0, 3)) | static_cast<u32>(g_rng.range(0, 4)) << 13);
     store<u32>(A(g_rt) + 0x1c, g_rng.chance(0.5) ? 0 : g_rng.u32() | 1);
+    if (g_rng.chance(0.04)) store<u32>(A(g_rt), 0);                                              // no memory
+    if (g_rng.chance(0.04)) store<u32>(A(g_rt) + 0x10, load<u32>(A(g_rt) + 0x10) & ~0x7cu);      // no format
+    // The view's place in the registry (now and then none), and whether views clear by token.
+    g_known_view = g_rng.chance(0.1) ? 0 : A(g_view);
+    g_known_extent = g_rng.u32();
+    g_known_gen = g_rng.next();
+    g_by_token = !g_rng.chance(0.25);
     store<u16>(A(g_rt) + 0x18, static_cast<u16>(g_rng.range(0, 300)));
     store<u16>(A(g_rt) + 0x1a, static_cast<u16>(g_rng.range(0, 300)));
     for (int i = 0; i < 4; ++i) store<float>(A(g_colour) + 4ull * i, colour_value());
@@ -233,9 +265,35 @@ u64 snapshot(std::vector<u8>& out) {
 constexpr std::size_t kSnapCb = kCtxBytes + kArenaBytes, kSnapPkt = kSnapCb + 0x80;
 
 // What the cases covered: clears that dispatched, that ended with the wait,
-// that stopped early; views cleared fast and by compute; compute clears that
-// wrote their token.
-long g_dispatched = 0, g_waited = 0, g_stopped = 0, g_fast = 0, g_slow = 0, g_tokens = 0;
+// that stopped early; views cleared fast, by token and by compute; compute
+// clears that wrote their token.
+long g_dispatched = 0, g_waited = 0, g_stopped = 0, g_fast = 0, g_slow = 0, g_by_token_n = 0, g_token_refused = 0, g_tokens = 0;
+
+// A token of `n` dwords (its NOP header with them) at the write pointer of the
+// command buffer in `before`, as ours must leave it: into `mem`, with the
+// buffer's pointers, the refill asked for `n` dwords with the room left when
+// there was none. False: the refill refused, nothing written.
+bool put_token(const std::vector<u8>& before, std::vector<u8>& mem, const u32* token, u32 n, std::vector<RefillCall>& refills) {
+    u64 chunk, end, wp, arg;
+    std::memcpy(&chunk, before.data() + kSnapCb, 8);
+    std::memcpy(&end, before.data() + kSnapCb + 8, 8);
+    std::memcpy(&wp, before.data() + kSnapCb + 0x10, 8);
+    std::memcpy(&arg, before.data() + kSnapCb + 0x20, 8);
+    bool written = true;
+    if (!chunk || end < wp + 4ull * n) {
+        refills.push_back({A(g_cb), arg, n, end > wp ? static_cast<u32>((end - wp) >> 2) : 0});
+        written = g_refill_gives;
+        if (written) chunk = A(g_pkt) + kRefillAt, end = A(g_pkt) + kPktBytes, wp = A(g_pkt) + kRefillAt;
+    }
+    if (written) {
+        std::memcpy(mem.data() + kSnapPkt + (wp - A(g_pkt)), token, 4ull * n);
+        wp += 4ull * n;
+    }
+    std::memcpy(mem.data() + kSnapCb, &chunk, 8);
+    std::memcpy(mem.data() + kSnapCb + 8, &end, 8);
+    std::memcpy(mem.data() + kSnapCb + 0x10, &wp, 8);
+    return written;
+}
 
 long run(int cases) {
     long n = 0;
@@ -257,6 +315,7 @@ long run(int cases) {
             eboot_kit::fn<F3>(kBn[f])(a[0], a[1], a[2]);
             const std::vector<Call> calls = g_rec;
             snapshot(game);
+            const bool fast_view = f == 2 && !calls.empty() && calls.front().who == kFastClearId;
             if (!g_quiet) {
                 bool dispatched = false, waited = false, fast = false;
                 for (const Call& c : calls) {
@@ -270,7 +329,6 @@ long run(int cases) {
                     g_stopped += !waited;
                 } else if (f == 2) {
                     g_fast += fast;
-                    g_slow += !fast;
                 }
             }
             std::memcpy(g_ctx, before.data(), kCtxBytes);
@@ -303,38 +361,46 @@ long run(int cases) {
                 if (calls[k].who == kEmbedId) ++embeds;
                 want.push_back(calls[k]);
             }
-            if (g_rec != want) fail(kNames[f], t, "the calls");
+            // The view's clear as a token: none of the game's calls, and the
+            // memory as it was but for what the token's path writes. Refused
+            // its room, the game's way after the refill was asked.
             std::vector<u8> expect = game;
+            std::vector<RefillCall> refills;
+            bool by_token = false;
+            if (f == 2 && !fast_view && g_by_token && load<u32>(A(g_rt)) && load<u32>(A(g_rt) + 0x10) & 0x7c) {
+                u32 token[15] = {0xc00d1000u, kGxClearMagic, 0, 0};
+                std::memcpy(token + 4, g_rt, 20);
+                std::memcpy(token + 9, g_colour, 16);
+                if (g_known_view == A(g_view)) token[13] = g_known_extent, token[14] = static_cast<u32>(g_known_gen);
+                std::vector<u8> mem = before;
+                by_token = put_token(before, mem, token, 15, refills);
+                if (by_token) {
+                    want.clear();
+                    u64 flags, flushes;
+                    std::memcpy(&flags, mem.data() + kSnapCb + 0x28, 8);
+                    flags &= ~2ull;
+                    std::memcpy(mem.data() + kSnapCb + 0x28, &flags, 8);
+                    std::memcpy(&flushes, mem.data() + kFlushes, 8);
+                    std::memcpy(mem.data() + kSnapCb + 0x40 + 0x10, &flushes, 8);
+                    std::memset(mem.data() + kComputeMode, 0, 4);
+                    expect = mem;
+                }
+                if (!g_quiet) ++(by_token ? g_by_token_n : g_token_refused);
+            }
+            if (f == 2 && !fast_view && !by_token && !g_quiet) ++g_slow;
+            if (g_rec != want) fail(kNames[f], t, by_token ? "the calls (a clear by token makes none)" : "the calls");
             if (barriers) {
                 // The game zeroed its label (its embed's room in the arena); ours has none.
                 const std::size_t label = kCtxBytes + 0x20ull * static_cast<std::size_t>(label_embed);
                 std::memcpy(expect.data() + label, before.data() + label, 8);
-                u64 chunk, end, wp, arg;
-                std::memcpy(&chunk, before.data() + kSnapCb, 8);
-                std::memcpy(&end, before.data() + kSnapCb + 8, 8);
-                std::memcpy(&wp, before.data() + kSnapCb + 0x10, 8);
-                std::memcpy(&arg, before.data() + kSnapCb + 0x20, 8);
-                std::vector<RefillCall> refills;
-                bool written = true;
-                if (!chunk || end < wp + 8) {
-                    refills.push_back({A(g_cb), arg, 2, end > wp ? static_cast<u32>((end - wp) >> 2) : 0});
-                    written = g_refill_gives;
-                    if (written) chunk = A(g_pkt) + kRefillAt, end = A(g_pkt) + kPktBytes, wp = A(g_pkt) + kRefillAt;
-                }
-                if (written) {
-                    const u32 token[2] = {0xc0001000u, kGxBarrierMagic};
-                    std::memcpy(expect.data() + kSnapPkt + (wp - A(g_pkt)), token, 8);
-                    wp += 8;
-                }
-                std::memcpy(expect.data() + kSnapCb, &chunk, 8);
-                std::memcpy(expect.data() + kSnapCb + 8, &end, 8);
-                std::memcpy(expect.data() + kSnapCb + 0x10, &wp, 8);
+                const u32 token[2] = {0xc0001000u, kGxBarrierMagic};
+                const bool written = put_token(before, expect, token, 2, refills);
                 if (g_refills != refills) fail(kNames[f], t, written ? "the refill" : "the refill (refused)");
                 if (written && !g_quiet) ++g_tokens;
-            } else if (!g_refills.empty()) {
-                fail(kNames[f], t, "a refill with no token to write");
+            } else if (g_refills != refills) {
+                fail(kNames[f], t, refills.empty() ? "a refill with no token to write" : "the clear token's refill");
             }
-            if (ours != expect) fail(kNames[f], t, barriers ? "the memory (with the token)" : "the memory");
+            if (ours != expect) fail(kNames[f], t, barriers || by_token ? "the memory (with the token)" : "the memory");
             ++n;
         }
     }
@@ -379,7 +445,7 @@ int main(int argc, char** argv) {
         if (!at || std::memcmp(at, entries[f], sizes[f]) != 0) fail(kNames[f], -1, "the entry's instructions");
     }
     const long total = run(cases);
-    for (const int mutant : {1, 2, 3, 4}) {
+    for (const int mutant : {1, 2, 3, 4, 5, 6, 7}) {
         if (!caught(mutant)) {
             ++g_failed;
             std::printf("FAIL: mutant %d not caught\n", mutant);
@@ -390,7 +456,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("yebis_clear_test: ok - %ld cases (compute clears: %ld dispatched, %ld ended with the wait, %ld of them a barrier token "
-                "written, %ld stopped early; views: %ld fast, %ld by compute), 4 mutants caught\n",
-                total, g_dispatched, g_waited, g_tokens, g_stopped, g_fast, g_slow);
+                "written, %ld stopped early; views: %ld fast, %ld by a clear token, %ld by compute, %ld of them refused a token's room), 7 mutants "
+                "caught\n",
+                total, g_dispatched, g_waited, g_tokens, g_stopped, g_fast, g_by_token_n, g_slow, g_token_refused);
     return 0;
 }

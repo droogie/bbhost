@@ -39,8 +39,8 @@ ffxQueryDescSwapchainReplacementFunctionsVK g_fns{};
 VkSwapchainKHR g_swapchain = VK_NULL_HANDLE;
 VkDevice g_device = VK_NULL_HANDLE;
 VkPhysicalDevice g_phys = VK_NULL_HANDLE;
-VkQueue g_game_queue = VK_NULL_HANDLE;
-std::uint32_t g_families[2] = {};  // the game queue's family and the async work's (make_sc_hudless)  // the queue the game's work (its prepares) goes to
+VkQueue g_game_queue = VK_NULL_HANDLE;  // the queue the game's work and the presenter's commands, a frame's prepare among them, go to
+std::uint32_t g_families[2] = {};       // the game queue's family and the async work's (make_sc_hudless)
 // The switch's debounce (framegen_present): ready frames in a row, and the
 // presents counted for BBHOST_TEST_FG_SWITCH - this swapchain's, zeroed as one
 // is made. Function statics until 2026-12-18 kept the last swapchain's count,
@@ -68,10 +68,11 @@ struct Hudless {
     std::uint32_t display_w = 0, display_h = 0;
 };
 std::mutex g_hudless_mu;
-// AMD's frame generation context is used from two threads - the prepare on
-// the renderer's, the configure on the presenter's - where AMD's sample uses
-// it from one: one at a time.
-std::mutex g_ctx_mu;
+// The frames' depth, motion and camera, from the renderer to the presenter
+// (framegen_note_inputs), under g_hudless_mu too; and those of the frame being
+// presented, for its prepare (take_hudless, record_prepare).
+framegen_inputs::Table<FramegenInputs> g_inputs;
+FramegenInputs g_present_inputs;
 // The call into AMD's swapchain the presenting thread is in, and since when
 // (steady clock, ns), for the watchdog (framegen_in_call); null when none.
 std::atomic<const char*> g_amd_call{nullptr};
@@ -100,6 +101,29 @@ const char* present_mode_text(VkPresentModeKHR m) {
 std::uint64_t g_switches = 0, g_switches_base = 0;
 double g_switch_ms_max = 0.0;
 bool g_generating_now = false;
+// A generation that follows frames nothing was generated for starts from
+// nothing. AMD keeps the picture and the motion of the last frame it generated
+// after, and nothing told it that the next one it is asked for comes a loading
+// screen, a menu or a new swapchain later: `reset` was never set, in the
+// prepare or in the generation, so whether the first generated frame was made
+// between the old place's picture and the new one's was left to AMD's own
+// count of frame ids (Kyo, 2026-12-21: the screen flashing where generation
+// switches off and on - a load, a travel, a switch back to the window). Now
+// said outright: the generation's dispatch of the first frame after a switch
+// on is a reset (AMD shows the real frame in the generated one's place), and
+// so is every prepare made while nothing is generated. BBHOST_FG_RESET=0: as
+// before.
+std::atomic<bool> g_fg_reset{true};  // the next generation's dispatch is a reset
+std::atomic<std::uint64_t> g_fg_resets{0};
+bool fg_reset_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_FG_RESET");
+        const bool off = e && e[0] == '0';
+        if (off) host_log("framegen: BBHOST_FG_RESET=0 - no reset told to AMD at a switch on, as before");
+        return !off;
+    }();
+    return on;
+}
 // AMD's swapchain drains the device in some calls - a configure that switches
 // generation on or off, its swapchain's end (FrameInterpolationSwapchainVK.cpp
 // setFrameGenerationConfig -> waitForPresents: vkQueueWaitIdle on its four
@@ -137,7 +161,7 @@ std::uint64_t g_count_ours = 0, g_count_base = 0, g_count_base60 = 0;
 std::atomic<std::uint64_t> g_presents_made{0};
 // The frames that went without generation and why, this swapchain's too
 // (framegen_frame; reset with the counts above).
-std::uint64_t g_skip_frames = 0, g_skip_none = 0, g_skip_again = 0;
+std::uint64_t g_skip_frames = 0, g_skip_none = 0, g_skip_again = 0, g_skip_inputs = 0;
 Hudless g_hudless[4];  // under g_hudless_mu
 
 // The presenter's side: the HUD-less picture at the swapchain's size, and the
@@ -145,6 +169,28 @@ Hudless g_hudless[4];  // under g_hudless_mu
 VkImage g_sc_hudless = VK_NULL_HANDLE;
 VkDeviceMemory g_sc_hudless_mem = VK_NULL_HANDLE;
 VkImageView g_sc_hudless_view = VK_NULL_HANDLE;  // an HDR swapchain's alone: the pass's attachment
+// The three above are the frame's own of a ring of them (make_sc_hudless),
+// the next one taken with each frame that is generated after (take_hudless).
+// AMD reads the picture inside its generation, which runs on the async queue
+// after our present has returned (allowAsyncWorkloads); one image, cleared to
+// black and written again by the next frame's blit on the game's queue, could
+// be written while that read was still going - the frames bunched after a
+// stall (a load's end, a switch back to the window), the GPU full - and the
+// generated frame was made from a black or half-written picture (Kyo,
+// 2026-12-21: the screen flashing black around loads and alt-tabs with frame
+// generation on). AMD's guide asks for exactly this with async workloads: the
+// HUD-less texture double buffered by the application. Three: the one being
+// read, the one being written, and one between them for a generation that
+// runs a frame late. BBHOST_FG_HUDLESS_IMAGES=1..4 (1: the one image, as
+// before, to compare).
+struct ScHudless {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+};
+constexpr std::uint32_t kScHudlessMax = 4;
+ScHudless g_sc_ring[kScHudlessMax];
+std::uint32_t g_sc_ring_count = 0, g_sc_ring_at = 0;
 std::uint64_t g_present_id = 0;
 bool g_present_ready = false;
 
@@ -182,14 +228,18 @@ bool load() {
     return ok;
 }
 
-// What the swapchain-sized HUD-less image is made for: a blit's destination
-// and AMD's read, and for an HDR swapchain Native+'s pass's attachment.
+// What the swapchain-sized HUD-less image is made for: a blit's destination,
+// AMD's read and its copy (each generation ends by keeping this frame's
+// picture as the next one's previous), and for an HDR swapchain Native+'s
+// pass's attachment.
 VkImageUsageFlags sc_hudless_usage() {
-    return VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | (g_sc_hdr ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u);
+    return VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+           (g_sc_hdr ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u);
 }
 
-// The swapchain-sized HUD-less image, device-local, made with the swapchain.
-bool make_sc_hudless() {
+// One swapchain-sized HUD-less image, device-local, into g_sc_hudless and its
+// memory and view.
+bool make_sc_hudless_one() {
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = g_sc_format;
@@ -243,6 +293,32 @@ bool make_sc_hudless() {
     return true;
 }
 
+// The swapchain-sized HUD-less images (g_sc_ring), made with the swapchain:
+// the first is the one a frame needs, the rest keep a generation's read and
+// the next frame's write apart; with fewer than asked it goes on with those.
+bool make_sc_hudless() {
+    static const std::uint32_t want = [] {
+        const char* e = std::getenv("BBHOST_FG_HUDLESS_IMAGES");
+        const int n = e && *e ? std::atoi(e) : 3;
+        if (e && *e) host_log("framegen: BBHOST_FG_HUDLESS_IMAGES=%s - %d HUD-less image(s) at the swapchain's size", e, std::clamp(n, 1, 4));
+        return static_cast<std::uint32_t>(std::clamp(n, 1, static_cast<int>(kScHudlessMax)));
+    }();
+    g_sc_ring_count = g_sc_ring_at = 0;
+    for (std::uint32_t i = 0; i < want; ++i) {
+        g_sc_hudless = VK_NULL_HANDLE;
+        g_sc_hudless_mem = VK_NULL_HANDLE;
+        g_sc_hudless_view = VK_NULL_HANDLE;
+        if (!make_sc_hudless_one()) break;
+        g_sc_ring[g_sc_ring_count++] = {g_sc_hudless, g_sc_hudless_mem, g_sc_hudless_view};
+    }
+    if (g_sc_ring_count && g_sc_ring_count < want)
+        host_log("framegen: %u of %u HUD-less images made; going on with those", g_sc_ring_count, want);
+    g_sc_hudless = g_sc_ring_count ? g_sc_ring[0].image : VK_NULL_HANDLE;
+    g_sc_hudless_mem = g_sc_ring_count ? g_sc_ring[0].mem : VK_NULL_HANDLE;
+    g_sc_hudless_view = g_sc_ring_count ? g_sc_ring[0].view : VK_NULL_HANDLE;
+    return g_sc_ring_count != 0;
+}
+
 FfxApiResource resource(VkImage image, VkFormat format, std::uint32_t w, std::uint32_t h, VkImageUsageFlags usage, std::uint32_t state) {
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
@@ -254,6 +330,12 @@ FfxApiResource resource(VkImage image, VkFormat format, std::uint32_t w, std::ui
 }
 
 ffxReturnCode_t dispatch_generation(ffxDispatchDescFrameGeneration* params, void* ctx) {
+    if (g_fg_reset.exchange(false, std::memory_order_relaxed) && fg_reset_on()) {
+        params->reset = true;
+        if (g_fg_resets.fetch_add(1, std::memory_order_relaxed) == 0)
+            host_log("framegen: the first generated frame after a switch on starts from nothing (frame %llu; BBHOST_FG_RESET=0: as before)",
+                     static_cast<unsigned long long>(params->frameID));
+    }
     return g_dispatch(static_cast<ffxContext*>(ctx), &params->header);
 }
 
@@ -399,7 +481,7 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
     g_shown_per_frame.store(0.0f, std::memory_order_relaxed);
     g_count_ours = g_count_base = g_count_base60 = 0;
     g_presents_made.store(0, std::memory_order_relaxed);
-    g_skip_frames = g_skip_none = g_skip_again = 0;
+    g_skip_frames = g_skip_none = g_skip_again = g_skip_inputs = 0;
     g_swapchain = made;
     g_device = device;
     g_phys = phys;
@@ -422,6 +504,7 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
              g_max_render.width, g_max_render.height, family,
              g_fg_ctx ? ", frame generation on for the flips whose motion was prepared" : "");
     g_generating_now = false;
+    g_fg_reset.store(true, std::memory_order_relaxed);
     g_ready_in_a_row = 0;
     g_switch_presents = 0;
     g_switches = g_switches_base = 0;
@@ -547,13 +630,11 @@ VkResult framegen_present(VkQueue queue, const VkPresentInfoKHR* info) {
             // our blit's `rendered`, went in before the last present
             // (host_gpu_wait_submitted in vk_present); what queue 0 holds waits
             // only on queue 0's earlier work and on AMD's acquire semaphore,
-            // signalled by a submit made at that acquire. The queue lock first,
-            // outside g_ctx_mu: its wait for the submission thread's pending
-            // jobs needs nothing the context's lock guards.
+            // signalled by a submit made at that acquire.
             const DrainLock drain(on != g_generating_now);
+            if (on && !g_generating_now) g_fg_reset.store(true, std::memory_order_relaxed);  // this frame's generation: from nothing
             locked = drain.held;
             t_locked = std::chrono::steady_clock::now();
-            std::lock_guard<std::mutex> lk(g_ctx_mu);
             const AmdCall in("configuring frame generation");
             rc = g_configure(&g_fg_ctx, &cfg.header);
         }
@@ -593,11 +674,10 @@ VkResult framegen_present(VkQueue queue, const VkPresentInfoKHR* info) {
             first = false;
         }
     }
-    // The generation runs inside the present (its callback, on this thread):
-    // not while the renderer's prepare is in the context.
+    // The generation runs inside the present (its callback, on this thread),
+    // right after this frame's prepare in AMD's context (record_prepare).
     VkResult r;
     {
-        std::lock_guard<std::mutex> lk(g_ctx_mu);
         const AmdCall in("presenting");
         r = g_fns.pOutQueuePresentKHR(queue, info);
     }
@@ -628,9 +708,14 @@ VkResult framegen_present(VkQueue queue, const VkPresentInfoKHR* info) {
     return r;
 }
 
-bool framegen_prepare(VkCommandBuffer cb, std::uint64_t id, const FramegenInputs& in) {
+namespace {
+// Whether the frame generation context can take a frame of this render size.
+bool fits(const FramegenInputs& in) { return in.render_w <= g_max_render.width && in.render_h <= g_max_render.height; }
+}  // namespace
+
+bool framegen_note_inputs(std::uint64_t id, const FramegenInputs& in) {
     if (!g_fg_ctx || !in.depth || !in.motion) return false;
-    if (in.render_w > g_max_render.width || in.render_h > g_max_render.height) {
+    if (!fits(in)) {
         // A Resolution raised past the context's size since it was made: no
         // generation until the swapchain is made again.
         static std::atomic<int> told{0};
@@ -639,51 +724,14 @@ bool framegen_prepare(VkCommandBuffer cb, std::uint64_t id, const FramegenInputs
                      in.render_w, in.render_h, g_max_render.width, g_max_render.height);
         return false;
     }
-    // AMD's backend reads an image in the layout its state names: depth goes
-    // to GENERAL for it (COMMON) and back.
-    const bool move = in.depth_layout != VK_IMAGE_LAYOUT_GENERAL;
-    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.image = in.depth;
-    b.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
-    if (in.depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT || in.depth_format == VK_FORMAT_D24_UNORM_S8_UINT)
-        b.subresourceRange.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
-    if (move) {
-        b.oldLayout = in.depth_layout;
-        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        b.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-    }
-    ffxDispatchDescFrameGenerationPrepareV2 p{};
-    p.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
-    p.frameID = id;
-    p.commandList = cb;
-    p.renderSize = {in.render_w, in.render_h};
-    p.jitterOffset = {in.jitter_x, in.jitter_y};
-    p.motionVectorScale = {in.motion_scale, in.motion_scale};  // render pixels already
-    p.frameTimeDelta = in.frame_ms;
-    p.cameraNear = in.near_m;
-    p.cameraFar = in.far_m;
-    p.cameraFovAngleVertical = in.fov_y;
-    p.viewSpaceToMetersFactor = 1.0f;
-    p.depth = resource(in.depth, in.depth_format, in.render_w, in.render_h, VK_IMAGE_USAGE_SAMPLED_BIT, FFX_API_RESOURCE_STATE_COMMON);
-    p.motionVectors = resource(in.motion, VK_FORMAT_R16G16_SFLOAT, in.render_w, in.render_h,
-                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, FFX_API_RESOURCE_STATE_COMMON);
-    bool ok;
-    {
-        std::lock_guard<std::mutex> lk(g_ctx_mu);
-        ok = g_dispatch(&g_fg_ctx, &p.header) == FFX_API_RETURN_OK;
-    }
-    if (move) {
-        std::swap(b.oldLayout, b.newLayout);
-        b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        b.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-    }
-    static std::atomic<int> told{0};
-    if (!ok && told.fetch_add(1) < 4) host_log("framegen: the prepare for frame %llu failed", static_cast<unsigned long long>(id));
-    return ok;
+    std::lock_guard<std::mutex> lk(g_hudless_mu);
+    g_inputs.note(id, in);
+    return true;
+}
+
+void framegen_inputs_rewritten(VkImage motion) {
+    std::lock_guard<std::mutex> lk(g_hudless_mu);
+    g_inputs.rewritten([motion](const FramegenInputs& in) { return !motion || in.motion == motion; });
 }
 
 void framegen_note_hudless(std::uint64_t display_va, std::uint64_t id, VkImage image, VkFormat format, std::uint32_t w,
@@ -703,24 +751,30 @@ void framegen_note_hudless(std::uint64_t display_va, std::uint64_t id, VkImage i
 
 namespace {
 // The HUD-less copy of the frame in `display_va`, for the flip being
-// presented: its frame the one presented from here on (g_present_id). False:
-// none, or one shown before - the flip goes without generation.
+// presented, and its inputs for AMD's prepare (g_present_inputs): its frame
+// the one presented from here on (g_present_id). False: none, one shown
+// before, or one whose inputs the renderer writes for a later frame already -
+// the flip goes without generation.
 bool take_hudless(std::uint64_t display_va, Hudless& h) {
     g_present_ready = false;
     if (!g_fg_ctx || !g_sc_hudless) return false;
+    bool inputs = false;
     {
         std::lock_guard<std::mutex> lk(g_hudless_mu);
         for (const Hudless& s : g_hudless) {
             if (s.display_va == display_va) h = s;
         }
+        inputs = g_inputs.find(h.id, &g_present_inputs) && fits(g_present_inputs);
     }
     // Why frames go without generation, every 600 presents (beside the log's
     // "AMD presented" line, over this swapchain's frames as it is).
-    if (++g_skip_frames % 600 == 0 && (g_skip_none || g_skip_again)) {
-        host_log("framegen: of the last 600 frames %llu had no HUD-less copy, %llu were shown before (last prepared %llu, presented %llu)",
+    if (++g_skip_frames % 600 == 0 && (g_skip_none || g_skip_again || g_skip_inputs)) {
+        host_log("framegen: of the last 600 frames %llu had no HUD-less copy, %llu were shown before, %llu had no depth and motion left "
+                 "(last noted %llu, presented %llu)",
                  static_cast<unsigned long long>(g_skip_none), static_cast<unsigned long long>(g_skip_again),
-                 static_cast<unsigned long long>(h.id), static_cast<unsigned long long>(g_present_id));
-        g_skip_none = g_skip_again = 0;
+                 static_cast<unsigned long long>(g_skip_inputs), static_cast<unsigned long long>(h.id),
+                 static_cast<unsigned long long>(g_present_id));
+        g_skip_none = g_skip_again = g_skip_inputs = 0;
     }
     // A frame seen before (the same buffer shown again) is not one to generate after.
     if (!h.image || h.id <= g_present_id) {
@@ -731,8 +785,61 @@ bool take_hudless(std::uint64_t display_va, Hudless& h) {
                      h.image ? "shown before" : "none for it");
         return false;
     }
+    if (!inputs) {
+        ++g_skip_inputs;
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1) < 3)
+            host_log("framegen: frame %llu has no depth and motion left to generate after it with (the renderer is %zu frames on, or their size "
+                     "changed)",
+                     static_cast<unsigned long long>(h.id), framegen_inputs::kFrames);
+        return false;
+    }
     g_present_id = h.id;
+    // This frame's picture into the ring's next image: the one before it may
+    // still be read by its generation (g_sc_ring).
+    if (g_sc_ring_count > 1) {
+        g_sc_ring_at = (g_sc_ring_at + 1) % g_sc_ring_count;
+        const ScHudless& s = g_sc_ring[g_sc_ring_at];
+        g_sc_hudless = s.image;
+        g_sc_hudless_mem = s.mem;
+        g_sc_hudless_view = s.view;
+    }
     return true;
+}
+
+// AMD's prepare of the frame being presented, in the presenter's command
+// buffer after its HUD-less picture: with it everything for that frame is
+// there, and framegen_present, next, generates after it (g_present_ready). Its
+// images are in GENERAL, which AMD's backend takes them in (COMMON) and leaves
+// them in, and the barriers of the renderer's commands that wrote them cover
+// this command buffer, behind theirs on the same queue.
+void record_prepare(VkCommandBuffer cmd) {
+    const FramegenInputs& in = g_present_inputs;
+    ffxDispatchDescFrameGenerationPrepareV2 p{};
+    p.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
+    p.frameID = g_present_id;
+    p.commandList = cmd;
+    p.renderSize = {in.render_w, in.render_h};
+    p.jitterOffset = {in.jitter_x, in.jitter_y};
+    p.motionVectorScale = {in.motion_scale, in.motion_scale};  // render pixels already
+    p.frameTimeDelta = in.frame_ms;
+    p.cameraNear = in.near_m;
+    p.cameraFar = in.far_m;
+    p.cameraFovAngleVertical = in.fov_y;
+    p.viewSpaceToMetersFactor = 1.0f;
+    p.reset = fg_reset_on() && !g_generating_now;  // nothing generated after the frame before (g_fg_reset)
+    p.depth = resource(in.depth, VK_FORMAT_R32_SFLOAT, in.render_w, in.render_h, VK_IMAGE_USAGE_SAMPLED_BIT, FFX_API_RESOURCE_STATE_COMMON);
+    p.motionVectors = resource(in.motion, VK_FORMAT_R16G16_SFLOAT, in.render_w, in.render_h,
+                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, FFX_API_RESOURCE_STATE_COMMON);
+    g_present_ready = g_dispatch(&g_fg_ctx, &p.header) == FFX_API_RETURN_OK;
+    static std::atomic<int> told{0};
+    if (!g_present_ready && told.fetch_add(1) < 4)
+        host_log("framegen: the prepare for frame %llu failed", static_cast<unsigned long long>(g_present_id));
+    static bool first = true;
+    if (first && g_present_ready) {
+        host_log("framegen: first prepare recorded, frame %llu, %ux%u", static_cast<unsigned long long>(g_present_id), in.render_w, in.render_h);
+        first = false;
+    }
 }
 }  // namespace
 
@@ -798,7 +905,7 @@ void framegen_frame(VkCommandBuffer cmd, std::uint64_t display_va, VkOffset2D ds
     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-    g_present_ready = true;
+    record_prepare(cmd);
 }
 
 bool framegen_frame_begin(VkCommandBuffer cmd, std::uint64_t display_va, std::uint32_t src_x, std::uint32_t src_y, std::uint32_t src_w,
@@ -867,7 +974,7 @@ void framegen_frame_end(VkCommandBuffer cmd) {
     b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
                          1, &b);
-    g_present_ready = true;
+    record_prepare(cmd);
 }
 
 void framegen_destroy_swapchain(VkDevice device) {
@@ -876,19 +983,18 @@ void framegen_destroy_swapchain(VkDevice device) {
         // AMD's swapchain's end drains the device (destroySwapchain ->
         // waitForPresents) before it stops its threads: the game's submissions
         // held off meanwhile (g_queue_lock; what it waits for is submitted, as
-        // for a switching configure). Its callers hold the renderer's lock, so
-        // no prepare is in the frame generation context either.
+        // for a switching configure).
         const DrainLock drain(true);
         if (g_fg_ctx) {
             // Frame generation off first, as AMD's sample ends it: a switch off
             // waits inside the configure for what AMD has in flight. Then the
-            // game's queue idle - the frame's prepare (framegen_prepare) went in
-            // with the renderer's work its caller submitted (host_gpu_submit_held)
-            // - so nothing on the GPU still uses the context as it goes. It went
-            // first before (2026-12-18): a prepare still queued or running wrote
-            // into a context already destroyed, at a toggle of frame generation
-            // or of V-Sync with it on (Kyo: "flipping between framegen on/off and
-            // vsync settings ... freeze the game sometimes").
+            // game's queue idle - the last frame's prepare (record_prepare) went
+            // to it with that frame's present - so nothing on the GPU still uses
+            // the context as it goes. It went first before (2026-12-18): a
+            // prepare still queued or running wrote into a context already
+            // destroyed, at a toggle of frame generation or of V-Sync with it on
+            // (Kyo: "flipping between framegen on/off and vsync settings ...
+            // freeze the game sometimes").
             if (g_generating_now && g_swapchain) {
                 ffxConfigureDescFrameGeneration off{};
                 off.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
@@ -896,7 +1002,6 @@ void framegen_destroy_swapchain(VkDevice device) {
                 off.frameGenerationEnabled = false;
                 off.generationRect = {0, 0, static_cast<std::int32_t>(g_sc_extent.width), static_cast<std::int32_t>(g_sc_extent.height)};
                 off.frameID = g_present_id;
-                std::lock_guard<std::mutex> lk(g_ctx_mu);
                 const AmdCall in("switching frame generation off to end it");
                 if (g_configure(&g_fg_ctx, &off.header) == FFX_API_RETURN_OK) g_generating_now = false;
             }
@@ -904,7 +1009,6 @@ void framegen_destroy_swapchain(VkDevice device) {
                 const AmdCall in("waiting for the game's queue before the context ends");
                 vkQueueWaitIdle(g_game_queue);
             }
-            std::lock_guard<std::mutex> lk(g_ctx_mu);
             g_destroy(&g_fg_ctx, nullptr);
         }
         g_fg_ctx = nullptr;
@@ -917,10 +1021,15 @@ void framegen_destroy_swapchain(VkDevice device) {
         g_fns.pOutDestroySwapchainFFXAPI(device, g_swapchain, nullptr, nullptr);
     }
     g_swapchain = VK_NULL_HANDLE;
-    if (g_sc_hudless_view) vkDestroyImageView(device, g_sc_hudless_view, nullptr);
+    for (std::uint32_t i = 0; i < g_sc_ring_count; ++i) {
+        ScHudless& s = g_sc_ring[i];
+        if (s.view) vkDestroyImageView(device, s.view, nullptr);
+        if (s.image) vkDestroyImage(device, s.image, nullptr);
+        if (s.mem) vkFreeMemory(device, s.mem, nullptr);
+        s = ScHudless{};
+    }
+    g_sc_ring_count = g_sc_ring_at = 0;
     g_sc_hudless_view = VK_NULL_HANDLE;
-    if (g_sc_hudless) vkDestroyImage(device, g_sc_hudless, nullptr);
-    if (g_sc_hudless_mem) vkFreeMemory(device, g_sc_hudless_mem, nullptr);
     g_sc_hudless = VK_NULL_HANDLE;
     g_sc_hudless_mem = VK_NULL_HANDLE;
     host_log("framegen: AMD's swapchain gone");

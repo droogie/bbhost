@@ -241,11 +241,12 @@ std::string old_hunters_missing() {
 // (engine/graphics_patch.cpp settings_changed), which follow a change while
 // the game runs; the motion blur's stays here (the velocity map's, kept for an
 // upscaler). The directional shadow (+0x296c, the sun's and the moon's: the
-// buildings' shadows) stays. YEBIS's apply (sub_25d5f80) jumps past every
-// depth-of-field pass (0x25d7bbc) and reads GlareShape as 0, no bloom
-// (0x25d72f0) - code read each frame, so put in and taken out while the game
-// runs (host/options.cpp, patch_manifest_refresh_live). The map's fog is left
-// as the game draws it (the Fog setting still scales it). Chromatic
+// buildings' shadows) stays. YEBIS's apply (sub_25d5f80) jumps past depth of
+// field's parameters (0x25d7bbc; its switch, read before them, is cleared each
+// view by the settings, engine/graphics_patch.cpp) and reads GlareShape as 0,
+// no bloom (0x25d72f0) - code read each frame, so put in and taken out while
+// the game runs (host/options.cpp, patch_manifest_refresh_live). The map's fog
+// is left as the game draws it (the Fog setting still scales it). Chromatic
 // aberration is its own setting's mask (engine/graphics_patch.cpp), cleared
 // while this is on.
 Manifest performance_mode_manifest() {
@@ -261,9 +262,9 @@ Manifest performance_mode_manifest() {
     // Motion blur's flag also draws the velocity map, which an upscaler's or
     // frame generation's motion takes the player's and the enemies' own
     // movement from (host/upscale_pass.cpp): with either the flag stays and
-    // the blur is taken off the Motion blur setting's way (its shader patched
-    // away, the dilation skipped - host/shader_patch.cpp,
-    // engine/graphics_patch.cpp, which also follows a later change of either).
+    // the blur is taken off the Motion blur setting's way (YEBIS's own switch
+    // cleared, the dilation skipped - engine/graphics_patch.cpp, which also
+    // follows a later change of either).
     if (!host_opt_motion_wanted()) m.sites.push_back(Site{"motion-blur", 0x026c2549, one, zero, true, {}});
     m.sites.push_back(Site{"dof", 0x025d7bbc, {0x0f, 0x84, 0xde, 0x00, 0x00, 0x00}, {0xe9, 0xdf, 0x00, 0x00, 0x00, 0x90}, true, {}});
     m.sites.push_back(Site{"bloom", 0x025d72f0, {0x8b, 0xb3, 0xd8, 0x00, 0x00, 0x00}, {0x31, 0xf6, 0x0f, 0x1f, 0x40, 0x00}, true, {}});
@@ -871,17 +872,19 @@ std::vector<Manifest> built_in_manifests() {
 // the list (the PS1 plugin's 8-bit colour is scene-rgba8, API 18): a player
 // who had them on would otherwise keep them, with no row to turn them off. A
 // package unpacked over an older one still has them in its patches folder;
-// they are passed over, not applied twice. Aerial Vectors 1/480 and 1/960
-// wrote the movement controller's momentum (0.95 a frame at 30) as one rate's
-// value at every rate - right at 960 only, and at 144 a jump kept 99% of its
-// speed each 1/30 s where the game keeps 95%: bbhost follows that constant
-// with the frame time itself (engine/frame_rate.cpp's redirected loads), which
-// the patch, on, turned off.
+// they are passed over, not applied twice. Disable Camera Auto Rotation via
+// Movement is Camera auto-rotate's Off (host/options.cpp reads a bbhost.toml
+// that had the patch on as that, once). Aerial Vectors 1/480, in the packages
+// of v0.2.19 to v0.2.21, wrote the movement controller's momentum (0.95 a
+// frame at 30) as one rate's value at every rate, which kept too much of a
+// jump's speed; bbhost follows that constant with the frame time itself
+// (engine/frame_rate.cpp's redirected loads), which the patch, on, turned off.
 bool retired_file(const std::string& file) {
     return file.rfind("screen-space-reflections", 0) == 0 || file.rfind("performance-v3-", 0) == 0 || file == "fov-uncap.toml" ||
            file.rfind("hd-motion-blur-", 0) == 0 || file == "unlock-game-region.toml" || file == "intel-tonemap-fix.toml" ||
            file == "disable-dynamic-light-shadow.toml" || file == "old-hunters.toml" || file == "rgba8f-color-space.toml" ||
-           file == "lower-specific-renders.toml" || file == "text-scale-50.toml" || file.rfind("aerial-vectors-", 0) == 0;
+           file == "lower-specific-renders.toml" || file == "text-scale-50.toml" || file == "disable-camera-auto-rotation.toml" ||
+           file == "aerial-vectors-480.toml";
 }
 
 // By file name, a later directory's file replacing an earlier one's.

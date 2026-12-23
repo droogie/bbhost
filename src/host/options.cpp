@@ -111,6 +111,7 @@ enum SettingId {
     kFrameClock,
     kEffectTiming,
     kEffectsShading,
+    kFinishShaders,
     kFpsCounter,
     kMemoryCounter,
     kPerfOverlay,
@@ -182,6 +183,7 @@ enum SettingId {
     kMenuHue,
     kMenuVibrance,
     kTextScale,
+    kHudLayout,
     kDiscordPresence,
     kSettingCount,
 };
@@ -331,6 +333,17 @@ Setting g_set[kSettingCount] = {
      "quarter of their cost, which is most of what heavy effects (boss attacks) add on older GPUs - with their edges still "
      "sharp. Needs variable-rate shading support in the GPU and its driver; elsewhere it stays Full. Changes at once.",
      false},
+    // The loading screen's wait for the shaders a load made (engine/loading.cpp):
+    // read at each load's end, so a change applies at the next.
+    {"finish_shaders", "Finish shaders at loading screens", {"Off", "On"}, 1,
+     "On: on a first visit after an update or a graphics driver change, the loading screen can stay up to 10 seconds "
+     "longer while the area's shaders are built, so the area does not stutter as it appears. With a dedicated graphics "
+     "card the first loading screen after such a start also waits for the shaders areas are known to draw with, if the "
+     "start is still building them, and the start builds more of the variants areas need (integrated graphics do neither: "
+     "they did not help there). Loads whose "
+     "shaders are already built never wait, nor does joining another player's world. Off: the area appears as soon as it "
+     "is loaded and builds its shaders as it is drawn. Applies at the next loading screen.",
+     false},
     // The game's frames a second, counted as they start (host/window.cpp,
     // host_fps_frame_start), with how busy the GPU is beside it.
     {"fps_counter", "FPS counter", {"Off", "On"}, 0,
@@ -459,13 +472,15 @@ Setting g_set[kSettingCount] = {
      "How far out the right stick counts as pushed all the way: lower turns the camera at full speed sooner. "
      "100% is the stick's own edge.", false},
     // The post-processing switches. They follow their settings live
-    // (engine/graphics_patch.cpp, host/shader_patch.h).
+    // (engine/graphics_patch.cpp).
     {"ssao", "Ambient occlusion", {"Off", "On"}, 1,
      "Screen-space ambient occlusion. Off is faster.", false},
-    // Not a byte patch: the blur shader passes every pixel through
-    // (host/shader_patch.h).
+    // Off is YEBIS's own switch, cleared each view (engine/graphics_patch.cpp):
+    // none of the blur's passes run.
     {"motion_blur", "Motion blur", {"Off", "On"}, 1,
-     "The blur on fast camera and character movement.", false},
+     "The blur on fast camera and character movement. Off leaves it out everywhere, cutscenes included, and its passes "
+     "are not drawn: a little faster.",
+     false},
     {"anti_alias", "Anti-aliasing", {"Off", "On"}, 1,
      "The game's own anti-aliasing pass, over the finished picture. Off while TAA, FSR, DLSS or a plugin's own anti-aliasing "
      "takes its place: they do the anti-aliasing, and this pass after them would only soften the picture again.",
@@ -816,6 +831,14 @@ Setting g_set[kSettingCount] = {
      "The size of the game's own text. 100% is the game's own; smaller looks better at high resolutions. A menu "
      "takes the new size when it is opened again; the HUD after the next loading screen or a return to the title.",
      false},
+    // The in-game HUD's pieces in the stage's 16:9 middle, or at the screen's
+    // own edges (engine/hud_layout.h). Read at the HUD's next update: live.
+    {"hud_layout", "HUD layout", {"Centered", "Anchored"}, 0,
+     "Where the HUD sits on a screen that is not 16:9. Centered (the default): in the 16:9 middle, as the game draws it. "
+     "Anchored: at the screen's edges. On a wider screen health, stamina, items, bullets and vials go to the left side and "
+     "echoes and insight to the right; on a 16:10, 4:3 or taller one they go to the top, and boss bars, prompts and dialogue "
+     "to the bottom. At 16:9 both are the same. Changes at once.",
+     false},
     {"discord_presence", "Discord Rich Presence", {"Off", "On"}, 1,
      "Shows your area, boss fight, level and deaths on your Discord profile. Needs the Discord app running on this PC.",
      false},
@@ -877,11 +900,13 @@ const Row g_rows[] = {
 #endif
     {Row::Option, nullptr, kVsync},
     {Row::Option, nullptr, kResolution},
+    {Row::Option, nullptr, kHudLayout},
     {Row::Option, nullptr, kFrameCap},
     {Row::Option, nullptr, kFrameTiming},
     {Row::Option, nullptr, kFrameClock},
     {Row::Option, nullptr, kEffectTiming},
     {Row::Option, nullptr, kEffectsShading},
+    {Row::Option, nullptr, kFinishShaders},
 #if defined(_WIN32)
     {Row::Option, nullptr, kFrameGeneration},  // AMD's frame generation, Windows' alone: no row elsewhere
 #endif
@@ -1565,7 +1590,8 @@ void apply(int id) {
         case kMenuVibrance:
             break;  // the menus read them every frame (host_opt_menu_text_scale, host_opt_menu_colour)
         case kTextScale:
-            break;  // the settings object carries it (engine/graphics_patch.cpp)
+        case kHudLayout:
+            break;  // the settings object carries them (engine/graphics_patch.cpp, engine/hud_layout.cpp)
         case kDiscordPresence:
             discord_presence_set(s.index != 0);
             break;
@@ -1591,8 +1617,10 @@ void apply(int id) {
 // was the borderless one. 8: Mouse sensitivity from 0.005 to 0.4 degrees a
 // count; an older file saved Dark Souls III's scale, 0.1 to 0.4. 9: Overlays'
 // default None (2026-12-18); an older file's Auto, the default it was saved
-// under, reads as None.
-constexpr int kOptionsVersion = 9;
+// under, reads as None. 10: the patch Disable Camera Auto Rotation via
+// Movement left the list (2026-12-21); a bbhost.toml that had it on reads as
+// Camera auto-rotate Off under an older file.
+constexpr int kOptionsVersion = 10;
 
 void save() {
     if (!g_dirty) {
@@ -1656,6 +1684,7 @@ void rebuild_settings() {
     h.effect_timing = kEffectTimingValues[std::clamp(index_of(kEffectTiming), 0, kEffectTimingCount - 1)];
     h.fixed_timestep = index_of(kFrameTiming) == 1;
     h.effects_half = index_of(kEffectsShading) == 1;
+    h.finish_shaders = on_of(kFinishShaders);
     h.fps_counter = on_of(kFpsCounter);
     h.memory_counter = on_of(kMemoryCounter);
     h.perf_overlay = on_of(kPerfOverlay);
@@ -1752,6 +1781,7 @@ void rebuild_settings() {
         h.char_motion = index_of(kCharMotion) != 1;  // Precise, Off (the game's velocity map alone)
     }
     h.text_scale = static_cast<float>(50 + std::clamp(index_of(kTextScale), 0, 50)) / 100.0f;
+    h.hud_anchored = index_of(kHudLayout) == 1;
     h.skip_logos = on_of(kSkipLogos);
     h.performance_mode = on_of(kPerformanceMode);
     h.debug_menu = on_of(kDebugMenu);
@@ -1816,6 +1846,32 @@ void host_options_apply() {
         apply(id);
     }
 }
+
+namespace {
+// Patches that became settings: a bbhost.toml that had one on reads as its
+// setting, once, whether or not there is an options file yet.
+void retired_patches_read(int file_version, bool text_scale_saved) {
+    bool any = false;
+    // Until version 10 "Disable Camera Auto Rotation via Movement" was a
+    // patch file (the same four stores Camera auto-rotate's Off holds,
+    // engine/mouse_camera_step.h). The save's version stops a second time.
+    if (file_version < 10 && config_value("patches.disable-camera-auto-rotation") == "true" && g_set[kCamAutoRotate].index != 0) {
+        g_set[kCamAutoRotate].index = 0;
+        any = true;
+        host_log("options: the patch disable-camera-auto-rotation was on; Camera auto-rotate reads as Off");
+    }
+    // Text scale was the patch text-scale-50 until 2026-11-13: a player who
+    // had it on keeps 50%. The save writes text_scale, which wins from then on.
+    if (!text_scale_saved && config_value("patches.text-scale-50") == "true") {
+        g_set[kTextScale].index = 0;
+        any = true;
+        host_log("options: the patch text-scale-50 was on; Text scale reads as %s", "50%");
+    }
+    if (!any) return;
+    g_dirty = true;
+    save();
+}
+}  // namespace
 
 void host_options_load() {
     // Once: the setup window (host/launcher.h) loads them before it shows them.
@@ -1900,7 +1956,8 @@ void host_options_load() {
                          static_cast<int>(kSkillIssue), static_cast<int>(kFullPhantomHp), static_cast<int>(kAutoReplenish)})
         g_default_index[static_cast<std::size_t>(id)] = g_set[id].index;
     const std::string path = options_path();
-    bool text_scale_saved = false;  // the file has a text_scale (below)
+    bool text_scale_saved = false;  // the file has a text_scale (retired_patches_read)
+    int file_version = 1;           // no file yet: the oldest's, whose settings the config's patches may still hold
     FILE* f = std::fopen(path.c_str(), "r");
     if (f) {
         char line[512];
@@ -1909,7 +1966,6 @@ void host_options_load() {
         bool account = false;  // in [account]: the name and token
         bool graphs = false;   // in [graphs]: where the graphs are (host/perf_graphs.h)
         std::string acct_name, acct_token;
-        int file_version = 1;
         std::string frame_cap_val;
         std::string window_mode_val;
         bool vrr_on = false;  // the old vrr key's On (V-Sync's Variable now)  // its label as saved (Fullscreen was Borderless before version 7)
@@ -2099,14 +2155,7 @@ void host_options_load() {
         }
         host_log("options: read %s", path.c_str());
     }
-    // Text scale was the patch text-scale-50 until 2026-11-13: a player who
-    // had it on keeps 50% (once: the save writes text_scale, which wins from then on).
-    if (!text_scale_saved && config_value("patches.text-scale-50") == "true") {
-        g_set[kTextScale].index = 0;
-        g_dirty = true;
-        save();
-        host_log("options: the patch text-scale-50 was on; Text scale reads as %s", "50%");
-    }
+    retired_patches_read(file_version, text_scale_saved);
     // BBHOST_ACCOUNT=name:token, for a scripted run that must not touch the file.
     if (const char* e = std::getenv("BBHOST_ACCOUNT"); e && e[0]) {
         const std::string v = e;
@@ -2369,6 +2418,10 @@ const char* const* value_tips(int id, bool dlss) {
         "Off: the game's motion blur map alone - a little faster, with softer edges and a faint trail behind running "
         "characters. For a GPU or driver that has trouble with Precise, or the last bit of speed on a weak GPU.",
     };
+    static const char* const kHudLayoutTips[] = {
+        "Centered (the default): in the 16:9 middle of the screen, as the game draws it.",
+        "Anchored: at the screen's edges - the left and right sides of a wider screen, the top and bottom of a taller one.",
+    };
     switch (id) {
         case kUpscaler: return kUpscalerTips;
         case kUpscaleQuality: return dlss ? kDlssTips : kFsrTips;
@@ -2377,6 +2430,7 @@ const char* const* value_tips(int id, bool dlss) {
         case kTextureQuality:
         case kSfxTextureQuality: return kTextureTips;
         case kCharMotion: return kCharMotionTips;
+        case kHudLayout: return kHudLayoutTips;
         case kBindless: return kBindlessTips;
         case kHeapInPlace: return kHeapTips;
         default: return nullptr;
@@ -3544,6 +3598,14 @@ int host_options_selftest(const std::string& dir) {
     check(text.find("Velocity map") == std::string::npos, "with no Velocity map left in the file");
     check(text.find("\nssr_quality = \"Half\"\n") != std::string::npos, "and ssr_quality = \"Half\" kept");
     check(text.find("debug_camera") == std::string::npos, "and the Debug camera's line, a setting that is gone, left out");
+    // A patch that became a setting: read once, by a file (or none) from before the version that made it one.
+    config_value_set("patches.disable-camera-auto-rotation", "true");
+    g_set[kCamAutoRotate].index = 1;
+    retired_patches_read(10, true);
+    check(g_set[kCamAutoRotate].index == 1, "the retired camera patch leaves a version 10 file's Camera auto-rotate");
+    retired_patches_read(1, true);
+    check(g_set[kCamAutoRotate].index == 0 && std::strcmp(g_set[kCamAutoRotate].values[0], "Off") == 0,
+          "with no options file (or an older one) it reads as Camera auto-rotate Off");
     std::printf("options selftest: %s (%s)\n", failed ? "FAILED" : "passed", path.c_str());
     return failed ? 1 : 0;
 }

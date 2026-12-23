@@ -34,9 +34,20 @@ if(BBHOST_PGO STREQUAL "generate")
   add_compile_options(-fprofile-generate)
   add_link_options(-fprofile-generate)
   add_compile_definitions(BBHOST_PGO_GENERATE=1)
+  if(NOT WIN32)
+    # No value profiling under Linux: its runtime call may allocate, and the
+    # decompiled leaves run on the game's FS, where the host's allocator would
+    # read the game's thread block as its own.
+    add_compile_options("SHELL:-mllvm -disable-vp=true")
+  endif()
 elseif(BBHOST_PGO)
   add_compile_options(-fprofile-use=${BBHOST_PGO} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
   add_link_options(-fprofile-use=${BBHOST_PGO})
+  if(NOT WIN32)
+    # Recorded without values (above): none looked for either, or each source
+    # warns that its functions' value sites are missing.
+    add_compile_options("SHELL:-mllvm -disable-vp=true")
+  endif()
 endif()
 
 # LibAtrac9 (MIT, https://github.com/Thealexbarney/LibAtrac9): ATRAC9 decoding for sceAjm.
@@ -82,6 +93,7 @@ add_executable(bbhost
   src/main.cpp
   src/core/memory.cpp
   src/core/write_watch.cpp
+  src/core/access_watch.cpp
   src/core/elf.cpp
   src/core/imports.cpp
   src/core/thunk.cpp
@@ -94,6 +106,7 @@ add_executable(bbhost
   src/core/win_watch.cpp
   src/host/win_crash.cpp
   src/host/plugins.cpp
+  src/host/draw_hooks.cpp
   src/host/render_hooks.cpp
   src/host/shader_overrides.cpp
   src/host/scene_look.cpp
@@ -115,6 +128,7 @@ add_executable(bbhost
   src/engine/patch_manifest_file.cpp
   src/engine/gx_resources.cpp
   src/engine/texture_origin.cpp
+  src/engine/texture_mods.cpp
   src/engine/gx_state.cpp
   src/engine/params.cpp
   src/engine/paramdef.cpp
@@ -130,6 +144,7 @@ add_executable(bbhost
   src/engine/rebirth.cpp
   src/engine/rebirth_script.cpp
   src/engine/dream_mirror_layout.cpp
+  src/engine/facegen_jobs.cpp
   src/engine/chara_id.cpp
   src/engine/five_players.cpp
   src/engine/phantom_hp.cpp
@@ -156,6 +171,7 @@ add_executable(bbhost
   src/engine/fmod_probe.cpp
   src/engine/fmod_ring.cpp
   src/engine/sf_text_layout.cpp
+  src/engine/hud_layout.cpp
   src/engine/menu_memory.cpp
   src/engine/frame_rate.cpp
   src/engine/frame_tick.cpp
@@ -257,14 +273,13 @@ add_custom_target(bbhost_version
           -P ${CMAKE_SOURCE_DIR}/cmake/version.cmake
   BYPRODUCTS ${CMAKE_BINARY_DIR}/gen/bbhost_version.h)
 add_dependencies(bbhost bbhost_version)
-# The translator's fingerprint (build/gen/translator_fingerprint.h): the
-# translation cache's key for "the same translator" - its sources and the
-# cache's own key and entry code.
-add_custom_target(bbhost_translator_fingerprint
-  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${CMAKE_BINARY_DIR}/gen/translator_fingerprint.h
-          -P ${CMAKE_SOURCE_DIR}/cmake/translator_fingerprint.cmake
-  BYPRODUCTS ${CMAKE_BINARY_DIR}/gen/translator_fingerprint.h)
-add_dependencies(bbhost bbhost_translator_fingerprint)
+# The translator's sources without their comments and spacing (build/gen/gcn_source_hash.h): the
+# tessellation, geometry and export stages' cache entries are keyed by it (cmake/gcn_source_hash.cmake).
+add_custom_target(bbhost_gcn_source_hash
+  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${CMAKE_BINARY_DIR}/gen/gcn_source_hash.h
+          -P ${CMAKE_SOURCE_DIR}/cmake/gcn_source_hash.cmake
+  BYPRODUCTS ${CMAKE_BINARY_DIR}/gen/gcn_source_hash.h)
+add_dependencies(bbhost bbhost_gcn_source_hash)
 
 # The Windows exe's icon, manifest (UTF-8 as its code page) and version details.
 if(WIN32)
@@ -293,6 +308,13 @@ set_target_properties(bb_plugin_menu_example PROPERTIES OUTPUT_NAME menu PREFIX 
 add_library(shader_tint_probe MODULE EXCLUDE_FROM_ALL examples/plugins/shader_tint/shader_tint.c)
 target_include_directories(shader_tint_probe PRIVATE include)
 set_target_properties(shader_tint_probe PROPERTIES OUTPUT_NAME shader_tint PREFIX "")
+# The per-draw hook's example (plugin API 31, examples/plugins/draw_probe): built
+# only when asked for (and by its test).
+find_package(Threads REQUIRED)
+add_library(draw_probe MODULE EXCLUDE_FROM_ALL examples/plugins/draw_probe/draw_probe.c)
+target_include_directories(draw_probe PRIVATE include)
+target_link_libraries(draw_probe PRIVATE Threads::Threads)
+set_target_properties(draw_probe PROPERTIES OUTPUT_NAME draw_probe PREFIX "" C_STANDARD 11)
 
 # Official plugins (docs/plugins.md): C++ against
 # include/bbhost (sdk.hpp), built to build/plugins next to the example. On
@@ -408,8 +430,8 @@ if(Vulkan_FOUND)
   target_link_libraries(replay_common PUBLIC Vulkan::Headers)
   target_sources(bbhost PRIVATE src/host/gpu.cpp src/host/overlay_layers.cpp src/host/gpu_busy.cpp src/host/gpu_memtrack.cpp src/host/transfer_census.cpp src/host/gpu_mutex.cpp src/host/buffer_shadow.cpp src/host/gxvk_vk.cpp src/host/gxvk_homes_vk.cpp src/host/recorder.cpp src/host/bindless.cpp src/host/render.cpp src/host/vertex_snap.cpp src/host/vertex_cutaway.cpp src/host/pixel_cutaway.cpp src/host/textures.cpp src/host/gpu_untile.cpp src/host/depth_copy.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/upscaler.cpp src/host/upscaler_ffx.cpp src/host/upscale_pass.cpp src/host/ssr_pass.cpp src/host/glitch.cpp src/host/occlusion.cpp src/host/draw_capture.cpp src/host/stream_selftest.cpp
                                 src/host/nativeplus.cpp
-                                src/host/copy_census.cpp src/host/copy_compare.cpp src/host/mw_compare.cpp src/host/mw_copies.cpp
-                                src/host/shader_patch.cpp src/host/translation_cache.cpp src/host/dxc.cpp src/host/shader_bundles.cpp)
+                                src/host/copy_census.cpp src/host/copy_compare.cpp src/host/mw_copies.cpp
+                                src/host/translation_cache.cpp src/host/dxc.cpp src/host/shader_bundles.cpp)
   target_link_libraries(bbhost PRIVATE Vulkan::Vulkan gcn replay_common)
   # FSR 4 on Linux through AMD's own Windows DLLs (host/pe_loader.h; experimental, off unless
   # linux_fsr4 is on): x86-64 only, the DLLs' architecture.
@@ -516,7 +538,7 @@ if(SDL3_FOUND AND Vulkan_FOUND)
   set_source_files_properties(src/host/overlay.cpp src/host/present_pass.cpp src/host/nativeplus_present.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
   set_source_files_properties(src/host/ingame_menu.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
   set_source_files_properties(src/host/buffer_shadow.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
-  set_source_files_properties(src/host/gpu_untile.cpp src/host/depth_copy.cpp src/host/copy_compare.cpp src/host/mw_compare.cpp src/host/mw_copies.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/glitch.cpp src/host/occlusion.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
+  set_source_files_properties(src/host/gpu_untile.cpp src/host/depth_copy.cpp src/host/copy_compare.cpp src/host/mw_copies.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/glitch.cpp src/host/occlusion.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
 else()
   message(STATUS "bbhost: SDL3/Vulkan not found; headless only")
 endif()
@@ -703,6 +725,7 @@ set(BBHOST_DECOMP_SOURCES
   src/decomp/sfx/step_gate.cpp
   src/decomp/sfx/node_update.cpp
   src/decomp/sfx/node_emit.cpp
+  src/decomp/sfx/camera_quad.cpp
   src/decomp/sync/adaptive_mutex.cpp
   src/decomp/sync/ez_work.cpp
   src/decomp/physics/ragdoll_drive.cpp
@@ -812,6 +835,8 @@ if(UNIX)
     # tools/upscale_check.py on the reprojection check's log lines (host/upscale_pass.cpp).
     add_test(NAME upscale_check_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/upscale_check_test.py)
     add_test(NAME full_tour_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/full_tour_test.py)
+    # tools/pgo_fit.py: how much of the stored profile a build could not use.
+    add_test(NAME pgo_fit_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/pgo_fit_test.py)
     # The Debug Menu plugin's English against the 1.09 eboot: skipped without
     # one (BBHOST_EBOOT, or eboot-109-decrypted.bin in the checkout).
     add_test(NAME debug_menu_strings_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/debug_menu_strings.py check)
@@ -890,6 +915,16 @@ if(UNIX)
   target_link_libraries(shader_tint_test PRIVATE ${CMAKE_DL_LIBS})
   add_dependencies(shader_tint_test shader_tint_probe)
   add_test(NAME shader_tint_test COMMAND shader_tint_test $<TARGET_FILE:shader_tint_probe>)
+  # The per-draw hook's example on a pretend host (examples/plugins/draw_probe):
+  # a pass hidden, one drawn as lines, a shader's draws of one pass given an
+  # edited source, a texture swapped by name, a frame listed; nothing asked of
+  # an older host.
+  add_executable(draw_probe_test tests/draw_probe_test.cpp)
+  target_include_directories(draw_probe_test PRIVATE include)
+  target_compile_features(draw_probe_test PRIVATE cxx_std_17)
+  target_link_libraries(draw_probe_test PRIVATE ${CMAKE_DL_LIBS})
+  add_dependencies(draw_probe_test draw_probe)
+  add_test(NAME draw_probe_test COMMAND draw_probe_test $<TARGET_FILE:draw_probe>)
   # The NGX bridge (src/ngx_bridge): its parts without NVIDIA's code always;
   # with the bridge built, the library itself through bbhost's call order, and
   # host/upscaler.cpp's Linux loader with it, under Numity1504's name, under
@@ -1032,6 +1067,13 @@ if(UNIX)
   add_executable(fg_pace_test tests/fg_pace_test.cpp)
   target_include_directories(fg_pace_test PRIVATE src)
   add_test(NAME fg_pace_test COMMAND fg_pace_test)
+  add_executable(framegen_inputs_test tests/framegen_inputs_test.cpp)
+  target_include_directories(framegen_inputs_test PRIVATE src)
+  add_test(NAME framegen_inputs_test COMMAND framegen_inputs_test)
+  add_executable(fp_contract_test tests/fp_contract_test.cpp)
+  target_link_libraries(fp_contract_test PRIVATE gcn)
+  target_include_directories(fp_contract_test PRIVATE src)
+  add_test(NAME fp_contract_test COMMAND fp_contract_test)
   add_executable(steady_pace_test tests/steady_pace_test.cpp)
   target_include_directories(steady_pace_test PRIVATE src)
   add_test(NAME steady_pace_test COMMAND steady_pace_test)
@@ -1131,6 +1173,14 @@ if(UNIX)
   add_executable(ring_budget_test tests/ring_budget_test.cpp)
   target_include_directories(ring_budget_test PRIVATE src)
   add_test(NAME ring_budget_test COMMAND ring_budget_test)
+  # The staged rings' bookkeeping: what a recording's copies take across, against a model of the GPU, with mutants
+  # (host/staged_rings.h).
+  add_executable(staged_rings_test tests/staged_rings_test.cpp)
+  target_include_directories(staged_rings_test PRIVATE src)
+  add_test(NAME staged_rings_test COMMAND staged_rings_test)
+  add_executable(vertex_recorded_test tests/vertex_recorded_test.cpp)
+  target_include_directories(vertex_recorded_test PRIVATE src)
+  add_test(NAME vertex_recorded_test COMMAND vertex_recorded_test)
   # The flip keeper replayed against recorded flip timelines (hle/flip_pacing.h).
   # Stage 4b.3a(i): the copy-back captures and their pieces' laps, without the game (tests/cb_capture_test.cpp).
   add_executable(cb_capture_test tests/cb_capture_test.cpp)
@@ -1151,6 +1201,19 @@ if(UNIX)
   add_executable(gxvk_rest_test tests/gxvk_rest_test.cpp)
   target_include_directories(gxvk_rest_test PRIVATE src include)
   add_test(NAME gxvk_rest_test COMMAND gxvk_rest_test)
+  # The upscaler's sub-pixel offset of each frame, by its number, for the threads that record its draws (host/frame_offsets.h).
+  add_executable(frame_offsets_test tests/frame_offsets_test.cpp)
+  target_include_directories(frame_offsets_test PRIVATE src include)
+  target_link_libraries(frame_offsets_test PRIVATE Threads::Threads)
+  add_test(NAME frame_offsets_test COMMAND frame_offsets_test)
+  # The number of the game's frame a GX call belongs to, by GX's own counts (hle/gx_frames.h).
+  add_executable(gx_frames_test tests/gx_frames_test.cpp)
+  target_include_directories(gx_frames_test PRIVATE src include)
+  add_test(NAME gx_frames_test COMMAND gx_frames_test)
+  # Where the views kept by their GX id lie: two places an id (host/id_view_table.h).
+  add_executable(id_view_table_test tests/id_view_table_test.cpp)
+  target_include_directories(id_view_table_test PRIVATE src include)
+  add_test(NAME id_view_table_test COMMAND id_view_table_test)
   add_executable(thread_plan_test tests/thread_plan_test.cpp)
   target_include_directories(thread_plan_test PRIVATE src include)
   add_test(NAME thread_plan_test COMMAND thread_plan_test)
@@ -1169,6 +1232,9 @@ if(UNIX)
   add_executable(list_segments_test tests/list_segments_test.cpp)
   target_include_directories(list_segments_test PRIVATE src include)
   add_test(NAME list_segments_test COMMAND list_segments_test)
+  add_executable(start_hooks_test tests/start_hooks_test.cpp)
+  target_include_directories(start_hooks_test PRIVATE src include)
+  add_test(NAME start_hooks_test COMMAND start_hooks_test)
   # The markers between the draws a device-loss report reads (host/gpu_markers.h).
   add_executable(gpu_markers_test tests/gpu_markers_test.cpp)
   target_include_directories(gpu_markers_test PRIVATE src include)
@@ -1227,6 +1293,11 @@ if(UNIX)
   add_executable(gpu_catch_up_test tests/gpu_catch_up_test.cpp)
   target_include_directories(gpu_catch_up_test PRIVATE src)
   add_test(NAME gpu_catch_up_test COMMAND gpu_catch_up_test)
+  # GX resource memory held past its release while a GPU write into it is still to run: the coarse table of GPU
+  # writes by region and the list of held memory, with mutants (host/held_memory.h).
+  add_executable(held_memory_test tests/held_memory_test.cpp)
+  target_include_directories(held_memory_test PRIVATE src)
+  add_test(NAME held_memory_test COMMAND held_memory_test)
   # Completions the host writes once their submission has run, a counter for the GPU, with mutants (host/host_completions.h).
   add_executable(host_completions_test tests/host_completions_test.cpp)
   target_include_directories(host_completions_test PRIVATE src)
@@ -1274,6 +1345,17 @@ if(UNIX)
   add_executable(texture_quality_test tests/texture_quality_test.cpp)
   target_include_directories(texture_quality_test PRIVATE src)
   add_test(NAME texture_quality_test COMMAND texture_quality_test)
+  # A copy into a GX texture's memory as a write of it: what it reaches, the first content, the movie's every frame.
+  add_executable(gx_written_test tests/gx_written_test.cpp)
+  target_include_directories(gx_written_test PRIVATE src)
+  add_test(NAME gx_written_test COMMAND gx_written_test)
+  # The sRGB twins of the texture formats; a replacement's view sRGB as each bind's T# asks.
+  if(TARGET Vulkan::Headers)
+    add_executable(tex_formats_test tests/tex_formats_test.cpp)
+    target_include_directories(tex_formats_test PRIVATE src)
+    target_link_libraries(tex_formats_test PRIVATE Vulkan::Headers)
+    add_test(NAME tex_formats_test COMMAND tex_formats_test)
+  endif()
   # The buffer shadow's choices for pages an integrated GPU reads in place.
   add_executable(shadow_place_test tests/shadow_place_test.cpp)
   target_include_directories(shadow_place_test PRIVATE src)
@@ -1282,6 +1364,10 @@ if(UNIX)
   add_executable(import_prefetch_test tests/import_prefetch_test.cpp)
   target_include_directories(import_prefetch_test PRIVATE src)
   add_test(NAME import_prefetch_test COMMAND import_prefetch_test)
+  # The GPU particles' stages, by the switch and the GPU.
+  add_executable(particle_path_test tests/particle_path_test.cpp)
+  target_include_directories(particle_path_test PRIVATE src)
+  add_test(NAME particle_path_test COMMAND particle_path_test)
   # Whole spans or windows: the environment, the config, then the device and the platform.
   add_executable(import_mode_test tests/import_mode_test.cpp)
   target_include_directories(import_mode_test PRIVATE src)
@@ -1329,9 +1415,9 @@ if(UNIX)
     target_link_libraries(menu_keys_test PRIVATE SDL3::SDL3)
   endif()
   add_test(NAME menu_keys_test COMMAND menu_keys_test)
-  # The settings' publication and two of its listeners: applied on a change,
-  # never asked for per frame (host/settings_store.h).
-  add_executable(settings_store_test tests/settings_store_test.cpp src/host/shader_patch.cpp)
+  # The settings' publication: its listeners are told of a change once, never
+  # asked per frame (host/settings_store.h).
+  add_executable(settings_store_test tests/settings_store_test.cpp)
   target_include_directories(settings_store_test PRIVATE src)
   target_link_libraries(settings_store_test PRIVATE Threads::Threads)
   add_test(NAME settings_store_test COMMAND settings_store_test)
@@ -1339,6 +1425,22 @@ if(UNIX)
   target_include_directories(camera_settings_test PRIVATE src)
   target_link_libraries(camera_settings_test PRIVATE Threads::Threads)
   add_test(NAME camera_settings_test COMMAND camera_settings_test)
+  # The quads an effect fills the view with from the camera, in a wider view (decomp/sfx/camera_quad.h).
+  add_executable(camera_quad_test tests/camera_quad_test.cpp)
+  target_include_directories(camera_quad_test PRIVATE src)
+  add_test(NAME camera_quad_test COMMAND camera_quad_test)
+  # The menus' full-screen layers on a screen that is not 16:9 (hle/menu_layers.h).
+  add_executable(menu_layers_test tests/menu_layers_test.cpp)
+  target_include_directories(menu_layers_test PRIVATE src)
+  add_test(NAME menu_layers_test COMMAND menu_layers_test)
+  # When the presenter shows the 16:9 stage alone, black beside it (host/stage_bars.h).
+  add_executable(stage_bars_test tests/stage_bars_test.cpp)
+  target_include_directories(stage_bars_test PRIVATE src)
+  add_test(NAME stage_bars_test COMMAND stage_bars_test)
+  # The HUD's pieces at the edges of a screen that is not 16:9 (engine/hud_layout.h).
+  add_executable(hud_layout_test tests/hud_layout_test.cpp)
+  target_include_directories(hud_layout_test PRIVATE src)
+  add_test(NAME hud_layout_test COMMAND hud_layout_test)
   # Scaleform's font-handle set removed by the handle's own pointer (engine/font_handle_set.h)
   # against models of the game's add, lookup and removal: the stock game's tables the same, two
   # handles of one name (a live Text scale change) without the use-after-free.
@@ -1442,6 +1544,13 @@ if(UNIX)
   target_include_directories(legacy_cpu_sites_test PRIVATE src tests)
   add_test(NAME legacy_cpu_sites_test COMMAND legacy_cpu_sites_test)
   set_tests_properties(legacy_cpu_sites_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+  # The heap router's code recognized as bbhost loads the eboot (host/held_memory.h is_heap_router): its four copies,
+  # the frees of GX's two buffer allocators among them, and nothing else in the text. Skips without the eboot.
+  add_executable(heap_router_test tests/heap_router_test.cpp)
+  target_link_libraries(heap_router_test PRIVATE eboot_kit pthread)
+  target_include_directories(heap_router_test PRIVATE src tests)
+  add_test(NAME heap_router_test COMMAND heap_router_test)
+  set_tests_properties(heap_router_test PROPERTIES SKIP_RETURN_CODE 77)
   if(QEMU_X86_64)
     add_test(NAME legacy_cpu_sites_test_ivybridge COMMAND ${QEMU_X86_64} -cpu IvyBridge $<TARGET_FILE:legacy_cpu_sites_test>)
     set_tests_properties(legacy_cpu_sites_test_ivybridge PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600
@@ -1507,16 +1616,22 @@ if(UNIX)
   target_compile_definitions(gxvk_list_token_test PRIVATE GXVK_LIST_TOKEN_MUTANTS)
   target_link_libraries(gxvk_list_token_test PRIVATE pthread)
   add_test(NAME gxvk_list_token_test COMMAND gxvk_list_token_test)
-  set_tests_properties(gxvk_list_token_test PROPERTIES ENVIRONMENT "BBHOST_HOST_LISTS=1")
-  # The host command lists without the game (tests/host_lists_test.cpp), in shadow mode; the command processor's
-  # programs over them (BBHOST_CP_PROGRAMS), with mutants.
+  # The host command lists without the game (tests/host_lists_test.cpp), each hand-over checked against a walk of its
+  # range; the command processor's programs over them, with mutants.
   add_executable(host_lists_test tests/host_lists_test.cpp src/core/portable.cpp)
   target_include_directories(host_lists_test PRIVATE src include)
   target_compile_options(host_lists_test PRIVATE -fno-stack-protector)
   target_compile_definitions(host_lists_test PRIVATE HOST_LISTS_MUTANTS)
   target_link_libraries(host_lists_test PRIVATE pthread)
   add_test(NAME host_lists_test COMMAND host_lists_test)
-  set_tests_properties(host_lists_test PROPERTIES ENVIRONMENT "BBHOST_HOST_LISTS=2")
+  # What the command processor is handed for each range: its program, nothing, or none - and none runs - with mutants
+  # (tests/cp_handover_test.cpp).
+  add_executable(cp_handover_test tests/cp_handover_test.cpp src/host/host_lists.cpp src/core/portable.cpp)
+  target_include_directories(cp_handover_test PRIVATE src include)
+  target_compile_options(cp_handover_test PRIVATE -fno-stack-protector)
+  target_compile_definitions(cp_handover_test PRIVATE CP_HANDOVER_MUTANTS)
+  target_link_libraries(cp_handover_test PRIVATE pthread)
+  add_test(NAME cp_handover_test COMMAND cp_handover_test)
   # The decomp's install report in parts a log line holds (tests/decomp_lines_test.cpp).
   add_executable(decomp_lines_test tests/decomp_lines_test.cpp)
   target_include_directories(decomp_lines_test PRIVATE src)
@@ -1541,10 +1656,39 @@ if(UNIX)
   add_executable(clip_control_test tests/clip_control_test.cpp)
   target_include_directories(clip_control_test PRIVATE src)
   add_test(NAME clip_control_test COMMAND clip_control_test)
+  # GX's state descriptions made from register words against the register path (tests/gx_state_words_test.cpp).
+  add_executable(gx_state_words_test tests/gx_state_words_test.cpp src/engine/gx_state.cpp)
+  target_include_directories(gx_state_words_test PRIVATE src)
+  add_test(NAME gx_state_words_test COMMAND gx_state_words_test)
+  # Plugin API 31's draw hooks on their own: the merge, the live switch, a throw, a removal while called (tests/draw_hooks_test.cpp).
+  find_package(Threads REQUIRED)
+  add_executable(draw_hooks_test tests/draw_hooks_test.cpp src/host/draw_hooks.cpp src/engine/gx_state.cpp)
+  target_include_directories(draw_hooks_test PRIVATE src include)
+  target_link_libraries(draw_hooks_test PRIVATE Threads::Threads)
+  add_test(NAME draw_hooks_test COMMAND draw_hooks_test)
   # A texture made after the fill its resource was cleared with, which met no image (tests/fill_pending_test.cpp).
   add_executable(fill_pending_test tests/fill_pending_test.cpp)
   target_include_directories(fill_pending_test PRIVATE src)
   add_test(NAME fill_pending_test COMMAND fill_pending_test)
+  # The CPU's detile of the tiled textures against the per-element reference (tests/detile_test.cpp).
+  add_executable(detile_test tests/detile_test.cpp)
+  target_include_directories(detile_test PRIVATE src)
+  add_test(NAME detile_test COMMAND detile_test)
+  # The texture dump's DDS files (tests/dds_test.cpp).
+  add_executable(dds_test tests/dds_test.cpp)
+  target_include_directories(dds_test PRIVATE src)
+  add_test(NAME dds_test COMMAND dds_test)
+  # The DDS reader over the mods folder's files, untrusted input: good files of every format taken, and truncated,
+  # oversized, zero-sized and random headers (tests/dds_read_test.cpp).
+  add_executable(dds_read_test tests/dds_read_test.cpp)
+  target_include_directories(dds_read_test PRIVATE src)
+  add_test(NAME dds_read_test COMMAND dds_read_test)
+  # The mods folder's texture index with its watcher: a walk cut short keeps the index; a file that cannot be read gives
+  # the texture back to the game's at once and is read again later (tests/texture_mods_test.cpp).
+  add_executable(texture_mods_test tests/texture_mods_test.cpp src/engine/texture_mods.cpp)
+  target_include_directories(texture_mods_test PRIVATE src)
+  target_link_libraries(texture_mods_test PRIVATE Threads::Threads)
+  add_test(NAME texture_mods_test COMMAND texture_mods_test)
   # A YEBIS texture's update kept for the texture made for it (tests/tex_update_test.cpp).
   add_executable(tex_update_test tests/tex_update_test.cpp)
   target_include_directories(tex_update_test PRIVATE src)
@@ -1600,6 +1744,10 @@ if(UNIX)
   add_executable(audio_crush_test tests/audio_crush_test.cpp src/host/audio_crush.cpp)
   target_include_directories(audio_crush_test PRIVATE src)
   add_test(NAME audio_crush_test COMMAND audio_crush_test)
+  # An occlusion query block's words (tests/query_block_test.cpp).
+  add_executable(query_block_test tests/query_block_test.cpp)
+  target_include_directories(query_block_test PRIVATE src)
+  add_test(NAME query_block_test COMMAND query_block_test)
   # Labels written by the host once their submission has run, a counter for the GPU (tests/label_landing_test.cpp).
   add_executable(label_landing_test tests/label_landing_test.cpp src/core/portable.cpp)
   target_include_directories(label_landing_test PRIVATE src include)
@@ -1659,16 +1807,25 @@ if(UNIX)
   add_executable(translation_cache_test tests/translation_cache_test.cpp src/core/paced_file.cpp src/host/dxc.cpp src/host/shader_overrides.cpp)
   target_include_directories(translation_cache_test PRIVATE src ${CMAKE_BINARY_DIR}/gen)
   target_link_libraries(translation_cache_test PRIVATE gcn ZLIB::ZLIB ${CMAKE_DL_LIBS})
-  add_dependencies(translation_cache_test bbhost_translator_fingerprint)
+  add_dependencies(translation_cache_test bbhost_gcn_source_hash)
   add_test(NAME translation_cache_test COMMAND translation_cache_test)
   set_tests_properties(translation_cache_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # The translator's stamps (src/gcn/stamp.h) against what the translator, the lifts and the HLSL printer make of
+  # every program in the game's shader bundles, two device profiles (tests/golden/translator_stamp.txt).
+  add_executable(translator_stamp_test tests/translator_stamp_test.cpp src/core/paced_file.cpp src/host/dxc.cpp src/host/shader_overrides.cpp)
+  target_include_directories(translator_stamp_test PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+  target_compile_definitions(translator_stamp_test PRIVATE BBHOST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+  target_link_libraries(translator_stamp_test PRIVATE gcn ZLIB::ZLIB ${CMAKE_DL_LIBS})
+  add_dependencies(translator_stamp_test bbhost_gcn_source_hash)
+  add_test(NAME translator_stamp_test COMMAND translator_stamp_test)
+  set_tests_properties(translator_stamp_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
   # The HLSL default (translation_cache.cpp, which it includes): compiles
   # behind the game, their lanes, the dump and edited HLSL; synthetic shaders,
   # skipped without DXC.
   add_executable(hlsl_default_test tests/hlsl_default_test.cpp src/core/paced_file.cpp src/host/dxc.cpp src/host/shader_overrides.cpp)
   target_include_directories(hlsl_default_test PRIVATE src ${CMAKE_BINARY_DIR}/gen)
   target_link_libraries(hlsl_default_test PRIVATE gcn ZLIB::ZLIB ${CMAKE_DL_LIBS})
-  add_dependencies(hlsl_default_test bbhost_translator_fingerprint)
+  add_dependencies(hlsl_default_test bbhost_gcn_source_hash)
   add_test(NAME hlsl_default_test COMMAND hlsl_default_test)
   set_tests_properties(hlsl_default_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # Edited shaders as variants (host/shader_overrides.h, with translation_cache.cpp
@@ -1677,11 +1834,11 @@ if(UNIX)
   add_executable(shader_overrides_test tests/shader_overrides_test.cpp src/core/paced_file.cpp src/host/dxc.cpp src/host/shader_overrides.cpp)
   target_include_directories(shader_overrides_test PRIVATE src ${CMAKE_BINARY_DIR}/gen)
   target_link_libraries(shader_overrides_test PRIVATE gcn ZLIB::ZLIB ${CMAKE_DL_LIBS})
-  add_dependencies(shader_overrides_test bbhost_translator_fingerprint)
   if(SPIRV_TOOLS_LIB)  # an edited shader's module validated as the host validates it
     target_compile_definitions(shader_overrides_test PRIVATE BBHOST_HAVE_SPIRV_TOOLS=1)
     target_link_libraries(shader_overrides_test PRIVATE ${SPIRV_TOOLS_LIB})
   endif()
+  add_dependencies(shader_overrides_test bbhost_gcn_source_hash)
   add_test(NAME shader_overrides_test COMMAND shader_overrides_test)
   set_tests_properties(shader_overrides_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # The PC options' generated menu assets (engine/menu_assets.cpp, which it
@@ -1725,6 +1882,11 @@ if(UNIX)
   target_link_libraries(gcn_bindings_test PRIVATE gcn)
   add_test(NAME gcn_bindings_test COMMAND gcn_bindings_test)
   set_tests_properties(gcn_bindings_test PROPERTIES SKIP_RETURN_CODE 77)
+  # The page-table walk census's scan (host/walk_census.h), on hand-made modules and the translator's own.
+  add_executable(walk_census_test tests/walk_census_test.cpp)
+  target_include_directories(walk_census_test PRIVATE src)
+  target_link_libraries(walk_census_test PRIVATE gcn)
+  add_test(NAME walk_census_test COMMAND walk_census_test)
   if(SPIRV_TOOLS_LIB)
     add_executable(gcn_translate_test tests/gcn_translate_test.cpp)
     target_link_libraries(gcn_translate_test PRIVATE gcn ${SPIRV_TOOLS_LIB})

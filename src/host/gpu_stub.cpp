@@ -25,7 +25,7 @@ void host_gpu_busy_present_done() {}
 std::string host_gpu_busy_report() { return {}; }
 void host_gpu_queue_lock_only() {}
 bool host_gpu_submit_for_flip(std::uint64_t) { return false; }
-void host_gpu_frame_recorded() {}
+void host_gpu_frame_recorded(std::uint32_t) {}
 // Edited shaders (host/shader_overrides.h) without the HLSL path: none apply.
 namespace gpu {
 std::string hlsl_file_name(const std::string& program) { return program; }
@@ -40,10 +40,6 @@ namespace nativeplus {
 bool on() { return false; }
 }  // namespace nativeplus
 bool host_gpu_dispatch(const GpuDispatch&) { return false; }
-GpuDispatchClass host_gpu_last_dispatch_class(const char** program) {
-    if (program) *program = "-";
-    return kDcNone;
-}
 bool host_gpu_draw(const GpuDraw&) { return false; }
 int host_gpu_run_commit(const GpuDraw*, const std::uint64_t*, std::uint32_t, std::uint32_t&) { return 0; }
 void host_gpu_flush() {}
@@ -70,15 +66,17 @@ void host_gpu_import_waits(std::uint64_t* n, std::uint64_t* us) {
     if (n) *n = 0;
     if (us) *us = 0;
 }
-void host_gpu_gx_buffer_made(std::uint64_t, std::uint64_t, std::uint8_t, std::uint8_t, std::uint64_t) {}
+void host_gpu_gx_buffer_made(std::uint64_t, std::uint64_t, std::uint8_t, std::uint8_t, std::uint64_t, std::uint64_t) {}
 void host_gpu_gx_buffer_mapped_own(std::uint64_t, std::uint64_t, std::uint64_t) {}
 void host_gpu_gx_buffer_gone(std::uint64_t, std::uint64_t) {}
 void host_gpu_home_made(std::uint64_t, std::uint64_t, std::uint32_t, std::uint8_t, std::uint8_t, std::uint8_t, std::uint32_t) {}
 void host_gpu_home_end(std::uint64_t, int) {}
 void host_gpu_home_covered(std::uint64_t, std::uint64_t, int) {}
 bool host_gpu_copy_guest(std::uint64_t, std::uint64_t, std::size_t, std::uint64_t, std::uint64_t) { return false; }
-bool host_gpu_copy_back(std::uint64_t, std::uint64_t, std::size_t) { return false; }
-std::size_t host_gpu_copy_backs(const std::uint64_t*, const std::uint64_t*, const std::uint64_t*, std::size_t) { return 0; }
+bool host_gpu_copy_back(std::uint64_t, std::uint64_t, std::size_t, std::uint8_t) { return false; }
+bool host_gpu_vertex_recorded_on() { return false; }
+void host_gpu_recorded_mapped_own(std::uint64_t, std::uint64_t) {}
+std::size_t host_gpu_copy_backs(const std::uint64_t*, const std::uint64_t*, const std::uint64_t*, std::size_t, const std::uint8_t*) { return 0; }
 bool host_gpu_draw_window(std::uint64_t, const void*, std::uint32_t) { return false; }
 std::uint64_t host_gpu_guest_copy_targets() { return 0; }
 bool host_gpu_clear_target(std::uint64_t, std::uint32_t, std::size_t) { return false; }
@@ -111,6 +109,7 @@ void host_gpu_glitch_watch(std::uint64_t, std::uint64_t) {}
 std::uint64_t host_gpu_draw_mark() { return 0; }
 std::uint64_t host_gpu_work_needs() { return 0; }
 std::uint64_t host_gpu_submissions_completed() { return ~0ull; }
+std::uint64_t host_gpu_writes_need(std::uint64_t, std::size_t) { return 0; }
 bool host_gpu_wait_completed(std::uint64_t, std::uint64_t) { return false; }
 bool host_gpu_wait_completed_at(int, std::uint64_t, std::uint64_t) { return false; }
 std::string host_gpu_timeline_sites_report() { return std::string(); }
@@ -155,6 +154,11 @@ void host_gpu_transfer_census_flip(std::uint64_t) {}
 void host_gpu_set_loading(bool) {}
 void host_gpu_world_reached() {}
 std::size_t host_gpu_shader_backlog() { return 0; }
+HostLoadBacklog host_gpu_load_backlog() { return {}; }
+void host_gpu_set_load_hold(bool) {}
+bool host_gpu_load_hold_active() { return false; }
+void host_gpu_load_hold_report() {}
+void host_gpu_cold_start_quiet() {}
 void host_gpu_set_compile_session(bool) {}
 HostShaderCompileProgress host_gpu_compile_progress() { return {}; }
 void host_gpu_compile_cancel() {}

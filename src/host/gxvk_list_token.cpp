@@ -2,6 +2,7 @@
 #include "host/gxvk_list_token.h"
 
 #include "core/portable.h"
+#include "core/tally.h"
 #include "hle/modules.h"
 #include "host/gpu.h"
 #include "host/gxvk_lists.h"
@@ -84,15 +85,17 @@ const u32 kTokenMagic[kTokenKinds] = {kGxNativeMagic, kGxCopyMagic,   kGxFillMag
                                       kGxReleaseMagic,  kGxArenaRetireMagic, kGxListMagic,   0};
 const char* const kTokenName[kTokenKinds] = {"draw", "copy", "fill", "upload", "image copy", "clear", "count copy", "Scaleform", "dispatch",
                                               "YEBIS", "barrier", "query", "release", "arena retirement", "list", "other NOP"};
-std::atomic<u64> g_items_token[kTokenKinds] = {}, g_items_op[256] = {};
+// (Counted once a packet, on the pool's threads and the submitting one: each its own slots.)
+Tally<kTokenKinds> g_items_token;
+Tally<256> g_items_op;
 void count_item(const u32* packet, u32 n) {
     const u32 op = (packet[0] >> 8) & 0xff;
     if (op == 0x10 && n >= 2) {
         u32 k = 0;
         while (k + 1 < kTokenKinds && kTokenMagic[k] != packet[1]) ++k;
-        g_items_token[k].fetch_add(1, std::memory_order_relaxed);
+        g_items_token.add(1, k);
     } else {
-        g_items_op[op].fetch_add(1, std::memory_order_relaxed);
+        g_items_op.add(1, op);
     }
 }
 
@@ -113,13 +116,6 @@ const char* const kOmName[kOmKinds] = {"no list token before it", "another list'
                                        "a token with another count of spans", "not at the range of its first span"};
 std::atomic<u64> g_om[kOmKinds] = {};
 std::atomic<int> g_om_said{0};
-// The compare's outcomes.
-enum Diff : int { kDfSpans, kDfExtra, kDfPacket, kDfMissing, kDfTokenInList, kDfKinds };
-const char* const kDfName[kDfKinds] = {"the ranges after its first not the list's spans", "a packet the program does not hold",
-                                       "a packet other than the program's", "the program's packets left at a span's end",
-                                       "another list token before the list's spans ended"};
-std::atomic<u64> g_agree{0}, g_agree_items{0}, g_df[kDfKinds] = {};
-std::atomic<int> g_df_said{0};
 // S6.1's runs.
 std::atomic<u64> g_runs{0}, g_run_ranges{0}, g_run_items{0}, g_run_heads{0}, g_run_heads_missed{0}, g_run_members{0};
 
@@ -254,13 +250,7 @@ void put_free(Program* p) {
     --g_sub_live;
 }
 
-// The command processor's look at the program it is in (the compare), and the list token met last.
-struct Shadow {
-    const Program* p = nullptr;
-    u32 span = 0, item = 0;
-    bool active = false;
-};
-thread_local Shadow t_sh;
+// The command processor's list token met last.
 struct Due {
     u64 list = 0;
     u32 seq = 0, spans = 0;
@@ -287,20 +277,7 @@ void order(const Program& p, u64 va) {
                  static_cast<ull>(p.list), p.seq, p.nspans, static_cast<ull>(va));
 }
 
-void differ(Diff why, u32 op = 0) {
-    g_df[why].fetch_add(1, std::memory_order_relaxed);
-    if (g_df_said.fetch_add(1, std::memory_order_relaxed) < 16) {
-        const Program* p = t_sh.p;
-        host_log("gxvk list token (compare): list 0x%llx: %s (span %u of %u, packet %u%s, opcode 0x%02x)", static_cast<ull>(p ? p->list : 0),
-                 kDfName[why], t_sh.span, p ? p->nspans : 0, t_sh.item, p ? (" of " + std::to_string(p->items.size())).c_str() : "", op);
-    }
-    t_sh = {};
-    t_in_span = false;
-}
-
 }  // namespace
-
-thread_local bool t_in_span = false;
 
 Building* build(u32 rec) {
     using namespace gxvk_lists::detail;
@@ -329,7 +306,7 @@ void publish(Building* b) {
     if (!b) return;
     Program& p = *reinterpret_cast<Program*>(b);
     make_run(p);
-    if (gxvk_lists::list_token() == 1) heads(p);
+    heads(p);
     p.state.store(kReady, std::memory_order_release);
 }
 
@@ -371,7 +348,8 @@ void submit_miss(int why) { g_sm[why >= 0 && why < kSmKinds ? why : kSmRanges].f
 const std::uint32_t* span_packets(const Program* p, std::uint32_t j, std::size_t* bytes) {
     const u32 a = p->span_items[j], b = p->span_items[j + 1];
     const u32 from = a < p->items.size() ? p->items[a].at : static_cast<u32>(p->dwords.size());
-    const u32 to = b > a ? p->items[b - 1].at + p->items[b - 1].n : from;
+    const u32 last = MUTANT(2) && b - 1 > a ? b - 2 : b - 1;
+    const u32 to = b > a ? p->items[last].at + p->items[last].n : from;
     *bytes = 4ull * (to - from);
     return p->dwords.data() + from;
 }
@@ -388,7 +366,6 @@ void submit_release(Program* p, bool pool) {
 
 void cp_token(u64 list, u32 seq, u32 spans) {
     g_tokens.fetch_add(1, std::memory_order_relaxed);
-    if (t_sh.active) differ(kDfTokenInList);
     if (t_due.set) g_tokens_no_program.fetch_add(1, std::memory_order_relaxed);  // the token before: its spans came with none
     t_due = {};
     if (!spans) {
@@ -416,50 +393,8 @@ void cp_ran(const Program* p, const RunStats& st) {
     g_run_members.fetch_add(st.members, std::memory_order_relaxed);
 }
 
-void cp_range_begin(u64 va, u64 bytes, const Program* attached) {
-    if (attached) {
-        // A program's first range: the one before it compared whole or counted already (a new one met mid-list is not
-        // its list's spans).
-        if (t_sh.active) differ(kDfSpans);
-        order(*attached, va);
-        t_sh = {};
-        t_sh.p = attached;
-        t_sh.active = true;
-    }
-    if (!bytes || !t_sh.active) return;  // (a range of nothing holds no packet: neither a span nor the end of one)
-    const Program& p = *t_sh.p;
-    if (t_sh.span < p.nspans && va == p.span_va[t_sh.span] && bytes == p.span_bytes[t_sh.span]) {
-        t_sh.item = p.span_items[t_sh.span];
-        t_in_span = true;
-        return;
-    }
-    differ(kDfSpans);
-}
-
-void cp_packet(u32 op, const u32* body, std::size_t n) {
-    if (!t_in_span || !host_lists::acted_on(op, body, n)) return;
-    const Program& p = *t_sh.p;
-    if (t_sh.item >= p.span_items[t_sh.span + 1]) return differ(kDfExtra, op);
-    const Item& it = p.items[t_sh.item];
-    const u32 header = p.dwords[it.at];
-    if (((header >> 8) & 0xff) != op || it.n != n + 1 || std::memcmp(body, p.dwords.data() + it.at + 1, 4 * n) != 0) return differ(kDfPacket, op);
-    ++t_sh.item;
-}
-
-void cp_range_end() {
-    if (!t_in_span) return;
-    t_in_span = false;
-    const Program& p = *t_sh.p;
-    if (t_sh.item != p.span_items[t_sh.span + 1] && !MUTANT(2)) return differ(kDfMissing);
-    if (++t_sh.span < p.nspans) return;
-    g_agree.fetch_add(1, std::memory_order_relaxed);
-    g_agree_items.fetch_add(p.items.size(), std::memory_order_relaxed);
-    t_sh = {};
-}
-
 std::string report() {
-    const int mode = gxvk_lists::list_token();
-    if (!mode) return {};
+    if (!gxvk_lists::list_token()) return {};
     const auto join = [](const char* const* names, const std::atomic<u64>* counts, int kinds) {
         std::string s;
         for (int k = 0; k < kinds; ++k)
@@ -473,18 +408,17 @@ std::string report() {
         made = g_sub_made;
         live_most = g_sub_live_most;
     }
-    u64 missed = 0, out_of_order = 0, differing = 0;
+    u64 missed = 0, out_of_order = 0;
     for (int k = 0; k < kSmKinds; ++k) missed += g_sm[k].load();
     for (int k = 0; k < kOmKinds; ++k) out_of_order += g_om[k].load();
-    for (int k = 0; k < kDfKinds; ++k) differing += g_df[k].load();
     char b[1024];
     std::snprintf(b, sizeof(b),
-                  "gxvk list token (stage 4b.5, BBHOST_GXVK_LIST_TOKEN=%d): lists executed with spans %llu (published %llu, not: their slot "
+                  "gxvk list token (stage 4b.5): lists executed with spans %llu (published %llu, not: their slot "
                   "being written %llu; published over one not taken %llu); taken by their submissions %llu (found mid-write or overwritten %llu, "
                   "another range at the address %llu); programs given there %llu - the pool's claimed %llu, built there %llu (%llu packets; "
                   "%llu made, at most %llu out at once; the pool's still building %llu) - none: %llu; list tokens met %llu (empty lists %llu): "
                   "its program met in order %llu, out of order %llu, its spans with no program %llu",
-                  mode, static_cast<ull>(ex.published + ex.busy), static_cast<ull>(ex.published), static_cast<ull>(ex.busy),
+                  static_cast<ull>(ex.published + ex.busy), static_cast<ull>(ex.published), static_cast<ull>(ex.busy),
                   static_cast<ull>(ex.overwritten), static_cast<ull>(ex.taken), static_cast<ull>(ex.torn), static_cast<ull>(ex.stale),
                   static_cast<ull>(g_sub_claimed.load() + g_sub_built.load()), static_cast<ull>(g_sub_claimed.load()),
                   static_cast<ull>(g_sub_built.load()), static_cast<ull>(g_sub_built_items.load()), static_cast<ull>(made),
@@ -494,18 +428,12 @@ std::string report() {
     std::string out = b;
     if (missed) out += " (none: " + join(kSmName, g_sm, kSmKinds) + ")";
     if (out_of_order) out += " (out of order: " + join(kOmName, g_om, kOmKinds) + ")";
-    if (mode == 1) {
-        std::snprintf(b, sizeof(b),
-                      "; lists run from their programs %llu (%llu ranges not walked, %llu packets run; segments spliced at their first member "
-                      "%llu, not %llu; members given back without a walk %llu)",
-                      static_cast<ull>(g_runs.load()), static_cast<ull>(g_run_ranges.load()), static_cast<ull>(g_run_items.load()),
-                      static_cast<ull>(g_run_heads.load()), static_cast<ull>(g_run_heads_missed.load()), static_cast<ull>(g_run_members.load()));
-    } else {
-        std::snprintf(b, sizeof(b), "; compared %llu lists agreeing (%llu packets), %llu differing", static_cast<ull>(g_agree.load()),
-                      static_cast<ull>(g_agree_items.load()), static_cast<ull>(differing));
-    }
+    std::snprintf(b, sizeof(b),
+                  "; lists run from their programs %llu (%llu ranges, %llu packets run; segments spliced at their first member %llu, not "
+                  "%llu; members given back without a pass over their tokens %llu)",
+                  static_cast<ull>(g_runs.load()), static_cast<ull>(g_run_ranges.load()), static_cast<ull>(g_run_items.load()),
+                  static_cast<ull>(g_run_heads.load()), static_cast<ull>(g_run_heads_missed.load()), static_cast<ull>(g_run_members.load()));
     out += b;
-    if (differing) out += " (" + join(kDfName, g_df, kDfKinds) + ")";
     std::snprintf(b, sizeof(b), "; the pool: lists closed %llu, programs built %llu (%llu packets; %llu draws heading a segment ready with its "
                                 "members following, %llu whose members did not)",
                   static_cast<ull>(g_closed.load()), static_cast<ull>(g_built.load()), static_cast<ull>(g_built_items.load()),
@@ -519,9 +447,9 @@ std::string report_items() {
     if (!gxvk_lists::list_token()) return {};
     std::string items;
     for (u32 k = 0; k < kTokenKinds; ++k)
-        if (const u64 n = g_items_token[k].load()) items += std::string(items.empty() ? "" : ", ") + kTokenName[k] + " " + std::to_string(n);
+        if (const u64 n = g_items_token.load(k)) items += std::string(items.empty() ? "" : ", ") + kTokenName[k] + " " + std::to_string(n);
     for (u32 op = 0; op < 256; ++op)
-        if (const u64 n = g_items_op[op].load()) {
+        if (const u64 n = g_items_op.load(op)) {
             char o[32];
             std::snprintf(o, sizeof(o), "op 0x%02x %llu", op, static_cast<ull>(n));
             items += std::string(items.empty() ? "" : ", ") + o;

@@ -34,7 +34,8 @@
 #include <iterator>
 #include <string>
 #include <thread>
-#include <unordered_set>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -137,22 +138,27 @@ std::string tpf_name(std::uint64_t t) {
 }
 
 // The name of the TPF at `t`'s texture whose texels start at `texels`, or "":
-// the PS4's entries (0x24 bytes each after the 0x10 header) hold the data's
-// offset from the TPF at +0 and the name's at +0x18.
+// the game's own entries (platform 4: 0x24 bytes each after the 0x10 header)
+// hold the data's offset from the TPF at +0 and the name's at +0x18; a PC
+// TPF's (platform 0, a DDS file each: 0x14 bytes) the data's at +0 and the
+// name's at +0xc, the texels a DDS header further on.
 std::string tpf_entry_name(std::uint64_t t, std::uint64_t texels) {
     std::uint8_t h[0x10];
-    if (!read(t, h, sizeof(h)) || h[12] != 4 || texels <= t || texels - t > 0xffffffffull) return {};
+    if (!read(t, h, sizeof(h)) || (h[12] != 4 && h[12] != 0) || texels <= t || texels - t > 0xffffffffull) return {};
+    const bool pc = h[12] == 0;
+    const std::size_t size = pc ? 0x14 : 0x24, name_at = pc ? 0xc : 0x18;
     std::uint32_t count = 0;
     std::memcpy(&count, h + 8, 4);
     if (!count || count > 8192) return {};
-    std::vector<std::uint8_t> e(static_cast<std::size_t>(count) * 0x24);
-    if (!read(t + 0x10, e.data(), e.size())) return {};
+    std::vector<std::uint8_t> e(static_cast<std::size_t>(count) * size);
+    if (!read(t + 0x10 + ((h[15] & 1) ? 0x20 : 0), e.data(), e.size())) return {};
     const std::uint32_t at = static_cast<std::uint32_t>(texels - t);
     for (std::uint32_t i = 0; i < count; ++i) {
         std::uint32_t off = 0, name = 0;
-        std::memcpy(&off, e.data() + i * 0x24, 4);
-        std::memcpy(&name, e.data() + i * 0x24 + 0x18, 4);
-        if (off == at) return name ? wide_at(t + name, 128) : std::string{};
+        std::memcpy(&off, e.data() + i * size, 4);
+        std::memcpy(&name, e.data() + i * size + name_at, 4);
+        // A DDS file's first level starts past its header: 0x80 bytes, 0x94 with the DX10 extension.
+        if (pc ? (at == off + 0x80 || at == off + 0x94) : off == at) return name ? wide_at(t + name, 128) : std::string{};
     }
     return {};
 }
@@ -246,10 +252,11 @@ std::string bnd_path(std::uint64_t t) {
 // The areas' texture names: every entry of every map/mNN/*.tpfbhd (its TPFs,
 // each named for its texture: m24_00_add_a.tpf.dcx), read from the dump - the
 // area folders' own files only (the mNN_NN_NN_NN folders hold the models,
-// tens of thousands of files, and no tpfbhd).
-const std::unordered_set<std::string>& map_names() {
-    static const std::unordered_set<std::string> names = [] {
-        std::unordered_set<std::string> out;
+// tens of thousands of files, and no tpfbhd) - each with the tpfbhd that
+// names it (the pack of a map texture).
+const std::unordered_map<std::string, std::string>& map_names() {
+    static const std::unordered_map<std::string, std::string> names = [] {
+        std::unordered_map<std::string, std::string> out;
         // The dump's map folder and its update's, not /app0's: a generated
         // overlay with a map folder of its own (world-assets) answers for
         // /app0/dvdroot_ps4/map, and it holds no tpfbhd - which left this
@@ -283,7 +290,7 @@ const std::unordered_set<std::string>& map_names() {
                 if (at - start < 2) continue;
                 std::string s;
                 for (std::size_t k = start; k < at; k += 2) s += static_cast<char>(std::tolower(static_cast<unsigned char>(b[k])));
-                out.insert(std::move(s));
+                out.emplace(std::move(s), bhd.filename().string());
             }
         }
         host_log("texture-origin: %zu texture names in the map folders' tpfbhd files", out.size());
@@ -302,19 +309,39 @@ GxTextureOrigin by_path(const std::string& path) {
     return kOriginOther;
 }
 
-GxTextureOrigin by_name(const std::string& name) {
+GxTextureOrigin by_name(const std::string& name, std::string* bhd = nullptr) {
     const std::string n = lower(name);
     if (n.empty()) return kOriginOther;
     if (n.find("cgrading") != std::string::npos) return kOriginGrading;
     if (n.rfind("menu_", 0) == 0) return kOriginMenu;
     const bool area = n.size() > 4 && n[0] == 'm' && std::isdigit(static_cast<unsigned char>(n[1])) && std::isdigit(static_cast<unsigned char>(n[2])) && n[3] == '_';
-    if (area || map_names().count(n)) return kOriginMap;
+    const auto it = map_names().find(n);
+    if (bhd && it != map_names().end()) *bhd = it->second;
+    if (area || it != map_names().end()) return kOriginMap;
     return kOriginOther;
+}
+
+// The names kept, "pack\0entry" by id (index + 1), never freed - a name comes back with every load of its pack.
+std::mutex g_names_mu;
+std::vector<std::string>* const g_names = new std::vector<std::string>;  // never destroyed
+std::unordered_map<std::string, std::uint32_t>* const g_name_ids = new std::unordered_map<std::string, std::uint32_t>;
+std::uint32_t intern_name(const std::string& pack, const std::string& entry) {
+    if (pack.empty() && entry.empty()) return 0;
+    std::string key = pack;
+    key += '\0';
+    key += entry;
+    std::lock_guard<std::mutex> lk(g_names_mu);
+    if (const auto it = g_name_ids->find(key); it != g_name_ids->end()) return it->second;
+    g_names->push_back(key);
+    const std::uint32_t id = static_cast<std::uint32_t>(g_names->size());
+    g_name_ids->emplace(std::move(key), id);
+    return id;
 }
 
 struct Known {
     std::uint64_t lo = 0, hi = 0;
     GxTextureOrigin origin = kOriginUnknown;
+    std::string pack;  // the pack its textures are in
 };
 thread_local Known t_known[4];
 thread_local unsigned t_next = 0;
@@ -325,11 +352,19 @@ std::uint64_t us_from(std::chrono::steady_clock::time_point t) {
 
 }  // namespace
 
-GxTextureOrigin texture_origin_of(std::uint64_t texels) {
+GxTextureOrigin texture_origin_of(std::uint64_t texels, std::uint32_t* name) {
+    if (name) *name = 0;
     if (!texels) return kOriginUnknown;
     g_textures.fetch_add(1, std::memory_order_relaxed);
     for (const Known& k : t_known) {
-        if (texels >= k.lo && texels < k.hi) return by_own_name(tpf_entry_name(k.lo, texels), k.origin);
+        if (texels >= k.lo && texels < k.hi) {
+            // (A pack's extent here is an estimate with a margin: texels it names no entry for are another pack's, the
+            // next one in memory - looked for afresh below.)
+            const std::string entry = tpf_entry_name(k.lo, texels);
+            if (entry.empty()) break;
+            if (name) *name = intern_name(k.pack, entry);
+            return by_own_name(entry, k.origin);
+        }
     }
     const auto t0 = std::chrono::steady_clock::now();
     struct Timed {
@@ -352,17 +387,50 @@ GxTextureOrigin texture_origin_of(std::uint64_t texels) {
     tp = std::chrono::steady_clock::now();
     // Placed by its name where that says (an area's, the menus', a grading
     // table): those are TPFs of their own, and no BND4 is looked for.
-    GxTextureOrigin origin = by_name(tpf_name(t));
+    const std::string first = tpf_name(t);
+    std::string pack;  // a map area's tpfbhd, a BND4's file path, or the TPF by its first texture's name
+    GxTextureOrigin origin = by_name(first, &pack);
     g_phase_us[1].fetch_add(us_from(tp));
     tp = std::chrono::steady_clock::now();
     if (origin != kOriginMap && origin != kOriginMenu && origin != kOriginGrading) {
         const std::string path = bnd_path(t);
-        if (!path.empty()) origin = by_path(path);
+        if (!path.empty()) {
+            origin = by_path(path);
+            // The path below the data folder (N:\SPRJ\data\INTERROOT_<platform>\parts\x.tpf -> parts\x.tpf).
+            const std::size_t root = lower(path).find("\\interroot_");
+            const std::size_t below = root == std::string::npos ? std::string::npos : path.find('\\', root + 1);
+            pack = below == std::string::npos ? path : path.substr(below + 1);
+        }
     }
+    if (pack.empty() && !first.empty()) pack = first + ".tpf";
     g_phase_us[2].fetch_add(us_from(tp));
-    t_known[t_next++ & 3] = Known{t, end, origin};
+    const std::string entry = tpf_entry_name(t, texels);
+    if (name) *name = intern_name(pack, entry);
+    t_known[t_next++ & 3] = Known{t, end, origin, std::move(pack)};
     g_packs.fetch_add(1, std::memory_order_relaxed);
-    return by_own_name(tpf_entry_name(t, texels), origin);
+    return by_own_name(entry, origin);
+}
+
+bool texture_name_of(std::uint32_t name, std::string* pack, std::string* entry) {
+    if (!name) return false;
+    std::lock_guard<std::mutex> lk(g_names_mu);
+    if (name > g_names->size()) return false;
+    const std::string& key = (*g_names)[name - 1];
+    const std::size_t z = key.find('\0');
+    if (pack) *pack = key.substr(0, z);
+    if (entry) *entry = z == std::string::npos ? std::string{} : key.substr(z + 1);
+    return true;
+}
+
+std::string texture_name_text(std::uint32_t name) {
+    std::string pack, entry;
+    if (!texture_name_of(name, &pack, &entry)) return {};
+    return pack.empty() ? entry : pack + "/" + entry;
+}
+
+std::uint64_t texture_names_kept() {
+    std::lock_guard<std::mutex> lk(g_names_mu);
+    return g_names->size();
 }
 
 void texture_origin_prepare() {

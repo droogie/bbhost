@@ -256,7 +256,7 @@ constexpr std::uint32_t kCtlMouseMenu = 116002, kCtlDrawCursor = 116003;
 constexpr std::uint32_t kKeysPageRow = 119000, kKeysFirstRow = 119001;
 // The graphics section's own block. All apply live - the resolution too,
 // with the host's keep-or-revert box (host/options.h)
-// (engine/graphics_patch.cpp, host/shader_patch.h). Motion blur, depth of
+// (engine/graphics_patch.cpp). Motion blur, depth of
 // field and chromatic aberration keep their 117000 ids in PC Effects, whose
 // own block is 120000.
 constexpr std::uint32_t kGfxSsao = 117000, kGfxAntiAlias = 117001, kGfxDof = 117002;
@@ -271,6 +271,7 @@ constexpr std::uint32_t kRowFrameCap = 116005;
 // Texture Quality (the Texture quality setting: Low, Medium, High; live), a
 // pick list of its four entries 116045, 116042..116044.
 constexpr std::uint32_t kRowTextureQuality = 116008;
+constexpr std::uint32_t kRowHudLayout = 116010;
 // The section title, StaticText_116020 in the generated movie.
 constexpr std::uint32_t kSectionTitleId = 116020;
 
@@ -522,9 +523,10 @@ struct Toggle {
     bool invert = false;
 };
 // PC Settings. The two pointer rows it had moved to PC Controls, beside the
-// rest of the mouse. On Windows five toggles and the Texture Quality and frame
-// rate pick lists fill the section's seven slots, elsewhere four and the lists
-// its six (engine/menu_assets.h kPcSettingSlots).
+// rest of the mouse. On Windows five toggles, HUD Layout and the Texture
+// Quality and frame rate pick lists fill the section's eight slots, elsewhere
+// four of the toggles and the rest its seven (engine/menu_assets.h
+// kPcSettingSlots).
 Toggle g_toggles[] = {
     {"vsync", 116000, 1, 0xff},
     {"window_mode", 116001, 0, 0xff},
@@ -539,6 +541,11 @@ Toggle g_toggles[] = {
     {"fps_counter", 116007, 0, 0xff},
 };
 constexpr int kToggleCount = static_cast<int>(sizeof(g_toggles) / sizeof(g_toggles[0]));
+// HUD Layout: the setting's entry (host/options.cpp hud_layout), a left/right
+// pair - Centered or Anchored (engine/hud_layout.h).
+const Choice kHudLayouts[2] = {{0, 116046}, {1, 116047}};
+std::uint8_t g_hud_layout = 0, g_hud_layout_last = 0;
+void seed_hud_layout() { g_hud_layout = g_hud_layout_last = static_cast<std::uint8_t>(host_opt_index("hud_layout") == 1 ? 1 : 0); }
 // Texture Quality: the setting's entry (host/options.cpp texture_quality), its
 // list between the toggles and the frame rate's.
 const Choice kTextureQualities[] = {{0, 116045}, {1, 116042}, {2, 116043}, {3, 116044}};
@@ -595,9 +602,9 @@ std::uint64_t g_gfx_vtable = 0;
 std::uint64_t g_gfx_base_depth = 0;  // its popup stack with nothing open on it
 
 
-// PC Effects: motion blur (a shader patch, host/shader_patch.h), depth of
-// field (YEBIS's own switch, engine/graphics_patch.cpp), chromatic aberration
-// and vignette, and two sliders -
+// PC Effects: motion blur and depth of field (YEBIS's own switches,
+// engine/graphics_patch.cpp), chromatic aberration and vignette, and two
+// sliders -
 // bloom (10 the area's own glare, 0 none) and saturation (5 the area's own,
 // 0 black and white).
 Toggle g_effects[] = {
@@ -739,6 +746,7 @@ void seed_camera_lists() {
 const Choice kCameraTunings[2] = {{0, 121030}, {1, 121031}};
 std::uint8_t g_cam_tuning = 0, g_cam_tuning_last = 0xff;
 constexpr int kCameraRows = 5;
+static_assert(kCameraRows == kPcCameraSlots, "PC Camera's rows and the PCCamera section's slots differ (engine/menu_assets.h)");
 
 // Steam Deck (on one only, host_steam_deck): the frame rate as a left/right
 // choice of the two configurations - 0 is 30 fps at the screen's 1280x800, 1
@@ -911,14 +919,15 @@ constexpr int kSectionSlots = 6, kKeysSlots = 8;
 // PC Graphics has one slot more (its seventh row, HLSL Shaders): the generator
 // adds it as it adds Key Bindings' two, and moves the Defaults label below it.
 constexpr int kGraphicsSlots = 7;
-// PC Settings has one more too on Windows (Stay Borderless's, after
-// Texture Quality's list took the sixth): engine/menu_assets.h's
-// kPcSettingSlots, which the generator makes; and PC Upscaling (Character
-// Motion's, its seventh on Windows): kPcUpscaleSlots.
+// PC Settings has one more too, HUD Layout's, and on Windows another, Stay
+// Borderless's: engine/menu_assets.h's kPcSettingSlots, which the generator
+// makes; and PC Upscaling (Character Motion's, its seventh on Windows):
+// kPcUpscaleSlots.
 
-// The port's rows: its toggles plus the Texture Quality and frame-cap pick
-// lists, and in the graphics section its toggles plus the resolution list.
-constexpr int kRowCount = kToggleCount + 2;
+// The port's rows: its toggles, HUD Layout and the Texture Quality and
+// frame-cap pick lists, and in the graphics section its toggles plus the
+// resolution list.
+constexpr int kRowCount = kToggleCount + 3;
 static_assert(kRowCount <= kPcSettingSlots && kGraphicsRows <= kGraphicsSlots && kControlsRows <= kSectionSlots &&
                   kCameraRows <= kSectionSlots && kDeckRows <= kSectionSlots && kEnhanceRows <= kSectionSlots &&
                   kEffectsRows <= kSectionSlots && kUpscaleRows <= kPcUpscaleSlots && 1 + kBindPerPage <= kKeysSlots,
@@ -971,6 +980,7 @@ GUEST_ABI void pc_section_handler(void* dialog, void* params) {
     alignas(16) std::uint8_t scratch[0x100]{};
     hle_call_guest<std::int64_t>(guest_fn(kScratchInit), &scratch);
     for (auto& t : g_toggles) seed(t);
+    seed_hud_layout();
     g_frame_cap = host_opt_frame_cap();
     g_last_frame_cap = g_frame_cap;
     g_texture_quality = g_texture_quality_last = std::max(0, host_opt_index("texture_quality"));
@@ -983,6 +993,7 @@ GUEST_ABI void pc_section_handler(void* dialog, void* params) {
     for (auto& t : g_toggles) {
         add_toggle_row(dialog, &t.value, t.id, default_of(t));
     }
+    add_pair_row(dialog, &g_hud_layout, kRowHudLayout, kHudLayouts, static_cast<std::uint8_t>(host_opt_default_index("hud_layout") == 1 ? 1 : 0));
     // Texture Quality's three entries open over the frame rate's row alone,
     // as Language's do over its one row.
     add_list_row(dialog, &g_texture_quality, kRowTextureQuality, kTextureQualities,
@@ -2055,6 +2066,7 @@ void option_menu_poll() {
         // giving them.
         g_seeded = true;
         for (auto& t : g_toggles) seed(t);
+        seed_hud_layout();
         for (auto& t : g_graphics) seed(t);
         for (auto& t : g_effects) seed(t);
         for (auto& t : g_enhance) seed(t);
@@ -2104,6 +2116,11 @@ void option_menu_poll() {
         // back - and the row shows it on the next menu update.
         g_resolution = g_last_resolution = host_opt_resolution_index();
         g_resolution_redraw.store(true);
+    }
+    if (g_hud_layout != g_hud_layout_last) {
+        g_hud_layout_last = g_hud_layout;
+        host_opt_set_index("hud_layout", g_hud_layout);
+        host_log("pc-options: HUD layout %s from the System menu", g_hud_layout ? "Anchored" : "Centered");
     }
     if (g_texture_quality != g_texture_quality_last) {
         g_texture_quality_last = g_texture_quality;

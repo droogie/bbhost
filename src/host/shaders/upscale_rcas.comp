@@ -4,12 +4,14 @@
 // is linear HDR (RGBA16F) where RCAS wants 0..1. Each texel goes through a
 // reversible tone map on its largest channel, c / (1 + max(c)), for RCAS and
 // back, c / (1 - max(c)), after - FSR 2's own pair for its HDR history. Alpha
-// is the centre texel's.
+// is the centre texel's. Where the frame's particles put their light
+// (upscale_sharp_mask.comp's mask, at the scene's size) the texel stays as it
+// came: sharpened, a flake's light changed with every pixel it landed on.
 #extension GL_GOOGLE_include_directive : enable
 
 layout(push_constant) uniform Constants {
     uvec4 con0;  // FsrRcasCon's: the sharpness in stops below the most
-    uvec4 size;  // x, y: the picture's width and height
+    uvec4 size;  // x, y: the picture's width and height; z: 1 the particle mask is bound
 };
 
 #define A_GPU 1
@@ -19,6 +21,8 @@ layout(push_constant) uniform Constants {
 layout(set = 0, binding = 0) uniform texture2D src_image;
 layout(set = 0, binding = 1) uniform sampler src_sampler;
 layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D dst_image;
+layout(set = 0, binding = 3) uniform texture2D sharp_mask;
+layout(set = 0, binding = 4) uniform sampler mask_sampler;  // linear, clamped: the mask is the scene's size, the picture the output's
 
 AF3 to_unit(AF3 c) { return c * ARcpF1(max(c.r, max(c.g, c.b)) + AF1_(1.0)); }
 AF3 from_unit(AF3 c) { return c * ARcpF1(max(AF1_(1.0 / 32768.0), AF1_(1.0) - max(c.r, max(c.g, c.b)))); }
@@ -35,8 +39,13 @@ void sharpen_pixel(AU2 pos) {
     if (pos.x >= size.x || pos.y >= size.y) return;
     AF3 c;
     FsrRcasF(c.r, c.g, c.b, pos, con0);
-    const AF1 a = texelFetch(sampler2D(src_image, src_sampler), ASU2(pos), 0).a;
-    imageStore(dst_image, ASU2(pos), AF4(from_unit(c), a));
+    const AF4 centre = texelFetch(sampler2D(src_image, src_sampler), ASU2(pos), 0);
+    AF3 sharp = from_unit(c);
+    if (size.z != 0u) {
+        const AF1 m = textureLod(sampler2D(sharp_mask, mask_sampler), (AF2(pos) + AF2_(0.5)) / AF2(size.xy), 0.0).r;
+        sharp = mix(sharp, centre.rgb, m);
+    }
+    imageStore(dst_image, ASU2(pos), AF4(sharp, centre.a));
 }
 
 layout(local_size_x = 64) in;

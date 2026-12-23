@@ -81,7 +81,6 @@ import hashlib
 import json
 import math
 import os
-os.environ.setdefault("BBHOST_TOOLING", "1")  # the log and reports these runs read (off by default since v0.2.38)
 from pathlib import Path
 import platform
 import re
@@ -449,7 +448,22 @@ def toml_str(s):
     return '"%s"' % s
 
 
-def run_toml(app0, eboot, data, p2p_port, width, height, old_hunters=False):
+# The sections the run's config writes itself: a plugin's settings (--plugin-set) never go in one.
+RUN_TOML_SECTIONS = ("paths", "online", "video", "startup", "plugins", "patches")
+
+
+def plugin_setting(text):
+    """--plugin-set's NAME.KEY=VALUE as (name, key, value as the config holds it): true, false and numbers bare,
+    anything else a quoted string."""
+    m = re.fullmatch(r"([a-z0-9_]+)\.([a-z0-9_]+)=(.*)", text, re.S)
+    if not m or m.group(1) in RUN_TOML_SECTIONS:
+        raise ValueError("--plugin-set takes PLUGIN.KEY=VALUE (letters, digits, _; not a section of the run's own): %r" % text)
+    value = m.group(3)
+    bare = value in ("true", "false") or re.fullmatch(r"-?[0-9]+(\.[0-9]+)?", value)
+    return m.group(1), m.group(2), value if bare else toml_str(value)
+
+
+def run_toml(app0, eboot, data, p2p_port, width, height, old_hunters=False, plugins=(), plugin_settings=()):
     lines = [
         "# tools/area_check.py: this run's own configuration - offline, on a copy of the seed.",
         "[paths]", "app0 = %s" % toml_str(app0), "data = %s" % toml_str(data), "eboot = %s" % toml_str(eboot), "",
@@ -458,9 +472,18 @@ def run_toml(app0, eboot, data, p2p_port, width, height, old_hunters=False):
         "[video]", "width = %d" % width, "height = %d" % height, "resolution = %s" % toml_str("%dx%d" % (width, height)), "",
         "[startup]", "skip_intro = true", "",
         "# The developer sample and visitor plugins stay out of the measurement.",
-        "[plugins]", "hello = false", "join_modded_worlds = false", ""]
+        "[plugins]", "hello = false", "join_modded_worlds = false"]
+    if plugins:
+        lines.append("# The run's own (--plugin).")
+        lines += ["%s = true" % name for name in plugins]
+    lines.append("")
     if old_hunters:
         lines += ["# The Old Hunters' places are on the list.", "[patches]", "old-hunters = true", ""]
+    sections = {}
+    for name, key, value in plugin_settings:
+        sections.setdefault(name, []).append("%s = %s" % (key, value))
+    for name, keys in sections.items():
+        lines += ["# The run's own (--plugin-set).", "[%s]" % name] + keys + [""]
     return "\n".join(lines)
 
 
@@ -1963,7 +1986,8 @@ def prepare_pass(pass_dir, kind, areas, opts, paths):
     (pass_dir / "data" / "plugins").mkdir(exist_ok=True)
     shutil.copy2(opts["probe"], pass_dir / "data" / "plugins" / "mapval.so")
     toml = run_toml(paths["app0"], paths["eboot"], pass_dir / "data", opts["p2p_port"], opts["width"], opts["height"],
-                    old_hunters=any(a.dlc for a in areas))
+                    old_hunters=any(a.dlc for a in areas), plugins=opts.get("plugins", ()),
+                    plugin_settings=opts.get("plugin_settings", ()))
     (pass_dir / "cfg" / "bbhost.toml").write_text(toml)
     if opts.get("options_file"):
         shutil.copy2(opts["options_file"], pass_dir / "cfg" / "bbhost-options.toml")
@@ -1977,8 +2001,22 @@ def prepare_pass(pass_dir, kind, areas, opts, paths):
     return plan
 
 
-def game_env(settings):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("BBHOST_", "GCN2SPV_"))}
+# What every game these harnesses start has unless its run says otherwise: the
+# log and the reports they read (tooling is off by default since v0.2.38). The
+# caller's environment may set these (BBHOST_TOOLING=0 measures with it off),
+# and a run's own settings and its --env ones override both.
+HARNESS_DEFAULTS = {"BBHOST_TOOLING": "1"}
+
+
+def game_env(settings, environ=None):
+    """The game's environment for one run: the caller's (`environ`, the
+    process's by default) without its BBHOST_ and GCN2SPV_ variables - a run's
+    settings are its own, not whatever the shell that started the harness
+    carries - then the harness's defaults (HARNESS_DEFAULTS, which the caller's
+    environment may set), then the run's own settings, --env's among them."""
+    environ = os.environ if environ is None else environ
+    env = {k: v for k, v in environ.items() if not k.startswith(("BBHOST_", "GCN2SPV_"))}
+    env.update({k: environ.get(k, v) for k, v in HARNESS_DEFAULTS.items()})
     env.update(settings)
     env["SDL_AUDIO_DRIVER"] = "dummy"  # a test run makes no sound on the machine it runs on
     return env
@@ -2246,6 +2284,11 @@ def resolve_options(args):
                  "pipeline_cache": args.pipeline_cache == "seed", "p2p_port": args.p2p_port, "width": args.width,
                  "height": args.height, "env": args.env, "keep_data": args.keep_data, "keep_captures": args.keep_captures,
                  "numa_node": numa, "seed": str(seed), "f12_looks": args.f12_looks})
+    for name in args.plugin:
+        if not re.fullmatch(r"[a-z0-9_]+", name):
+            raise ValueError("--plugin takes a plugin's name (letters, digits, _): %r" % name)
+    opts["plugins"] = list(args.plugin)
+    opts["plugin_settings"] = [plugin_setting(t) for t in args.plugin_set]
     if args.display:
         if not re.fullmatch(r":[0-9]+", args.display) or args.display == ":0":
             raise ValueError("--display takes a private X display such as :91 (never :0)")
@@ -2490,6 +2533,12 @@ def add_run_options(p):
     p.add_argument("--options", metavar="FILE",
                    help="the game's settings to start from (a bbhost-options.toml, as the in-game PC menus write it), copied "
                         "into each pass's own config folder; default: none, the defaults")
+    p.add_argument("--plugin", action="append", default=[], metavar="NAME",
+                   help="a plugin turned on in the run's config (repeatable): one beside the build's bbhost (its plugins/) "
+                        "or in the seed's")
+    p.add_argument("--plugin-set", action="append", default=[], metavar="PLUGIN.KEY=VALUE",
+                   help="a plugin's setting in the run's config (repeatable): [PLUGIN] KEY = VALUE, as the plugin reads it "
+                        "with config(\"PLUGIN.KEY\")")
     p.add_argument("--keep-data", action="store_true", help="keep each pass's copy of the seed")
     p.add_argument("--f12-looks", action="store_true",
                    help="take an F12 at each extra view that asks for one (with --env BBHOST_F12_TEXTURES=1 for its textures)")

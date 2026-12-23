@@ -115,7 +115,7 @@ void take_last_targets(u64 ctx, u64 list) {
     store<u64>(ctx + 0xb5f8 + ((load<u32>(ctx + 0xb6e0) >> (MUTANT(2) ? 0 : 1)) & 1) * 0x48, depth);
 }
 
-// Stage 4b.5 (BBHOST_GXVK_LIST_TOKEN, host/gxvk_list_token.h): the list's
+// Stage 4b.5 (the list tokens, host/gxvk_list_token.h): the list's
 // execution published - its spans, as they are about to be submitted, for the
 // submission that carries them to find and build its program from
 // (gxvk_lists::list_executed) - and a list token {kGxListMagic, list, the

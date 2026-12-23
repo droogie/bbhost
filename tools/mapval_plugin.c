@@ -9,7 +9,11 @@
  * places the player in a map - a load, a death's respawn, a lamp (mapval
  * placed: the host's on_world_load);
  * and, once the player has been in the world BBHOST_MAPVAL_START seconds
- * (default 55: the frozen seed's scripted death and respawn are over), it
+ * (default 55: the frozen seed's scripted death and respawn are over) -
+ * counted from the first frame shown after the loading screen ends, not
+ * from the world's setup behind it, so a loading screen held longer (the
+ * host's wait for its shaders) leaves every run the same time in the first
+ * place - it
  * runs the tour in BBHOST_MAPVAL_TOUR, one step a line:
  *     warp <name> <x> <y> <z> <yaw> <hold s>  put the player there, hold
  *     warpb <name> <block hex> <x> <y> <z> <yaw> <hold s>
@@ -664,7 +668,7 @@ static void begin(int i, double t) {
             int r = api->event_flag_set(s->flags[k], s->values[k]);
             api->log("mapval flag %u %s %.3f -> %s", s->flags[k], s->values[k] ? "on" : "off", t, r ? "REFUSED" : "set");
         }
-        int r = api->size >= sizeof(BbHostApi) ? api->lamp_warp(s->team) : 1;
+        int r = api->version >= 7 ? api->lamp_warp(s->team) : 1;
         travel_still = 0;
         travel_loading = 0;
         travel_wait_logged = 0;
@@ -1104,7 +1108,7 @@ static void on_frame(void* u) {
         api->log("mapval loading-ends %.3f after %.1f s", t, t - loading_t0);
     }
     watch_death(t, p, have);
-    if (have) {
+    if (have && !loading) {  /* the world shown: the player exists behind a loading screen too */
         if (!first_seen_t || t - last_seen_t > 30) first_seen_t = first_seen_t ? first_seen_t : t;
         last_seen_t = t;
     }

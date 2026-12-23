@@ -42,13 +42,15 @@ void check_that(bool ok, const char* what, int line) {
 }
 #define CHECK(x) check_that((x), #x, __LINE__)
 
-struct Cand {
-    u64 bytes = 0, gen = 0;
+struct Cand {  // bytes: its reach; own: the buffer's memory (twins::Extent)
+    u64 bytes = 0, own = 0, gen = 0;
     bool let_go = false, armed = false;
-    bool operator==(const Cand& o) const { return bytes == o.bytes && gen == o.gen && let_go == o.let_go && armed == o.armed; }
+    bool operator==(const Cand& o) const {
+        return bytes == o.bytes && own == o.own && gen == o.gen && let_go == o.let_go && armed == o.armed;
+    }
 };
 struct Live {
-    u64 bytes = 0, gen = 0;
+    u64 bytes = 0, own = 0, gen = 0;
 };
 
 // The new way's variants: the filter as shipped, and the mutants.
@@ -106,7 +108,7 @@ struct State {
     bool same(const State& o) const {
         if (cand != o.cand || live.size() != o.live.size() || armed.size() != o.armed.size()) return false;
         for (auto a = live.begin(), b = o.live.begin(); a != live.end(); ++a, ++b) {
-            if (a->first != b->first || a->second.bytes != b->second.bytes || a->second.gen != b->second.gen) return false;
+            if (a->first != b->first || a->second.bytes != b->second.bytes || a->second.own != b->second.own || a->second.gen != b->second.gen) return false;
         }
         for (auto a = armed.begin(), b = o.armed.begin(); a != armed.end(); ++a, ++b) {
             if (a->first != b->first || a->second != b->second) return false;
@@ -191,22 +193,23 @@ struct State {
         if (!twins::ranges_meet(armed, va, bytes)) return {false, 0};
         g_cov.slow += cov;
         // The candidate holding va, and any starting inside the range after it.
-        u64 memory = 0;
+        u64 memory = 0, end = va + bytes;
         bool inside = false;
         std::vector<u64> edge;
         auto it = cand.upper_bound(va);
         if (it != cand.begin()) {
             const auto prev = std::prev(it);
-            if (va < prev->first + prev->second.bytes && !prev->second.let_go && prev->second.armed) {
+            if (va < prev->first + prev->second.own && !prev->second.let_go && prev->second.armed) {
                 if (va + bytes <= prev->first + prev->second.bytes) {
                     inside = true;
                     memory = prev->first;
+                    end = std::min(end, prev->first + prev->second.own);
                 } else {
                     edge.push_back(prev->first);
                 }
             }
         }
-        for (; it != cand.end() && it->first < va + bytes && edge.size() < 2; ++it) {
+        for (; it != cand.end() && it->first < end && edge.size() < 2; ++it) {
             if (!it->second.let_go && it->second.armed) edge.push_back(it->first);
         }
         if (!edge.empty()) {  // across an edge (no render pass in the model): copied back and let go
@@ -229,7 +232,7 @@ struct State {
         }
         if (cand.find(memory) == cand.end()) return {false, 0};
         if (t == live.end()) {
-            t = live.emplace(memory, Live{cand.at(memory).bytes, cand.at(memory).gen}).first;
+            t = live.emplace(memory, Live{cand.at(memory).bytes, cand.at(memory).own, cand.at(memory).gen}).first;
             g_cov.made += cov;
         }
         ++served;
@@ -256,13 +259,15 @@ struct State {
         if (!bytes || cand.empty()) return false;
         if ((way != Way::Old && filter_misses(va, bytes, way)) || !twins::ranges_meet(armed, va, bytes)) return false;
         auto it = cand.upper_bound(va);
+        u64 end = va + bytes;
         if (it != cand.begin()) {
             const auto prev = std::prev(it);
-            if (!prev->second.let_go && prev->second.armed && va < prev->first + prev->second.bytes && va + bytes > prev->first + prev->second.bytes) {
-                return true;
+            if (!prev->second.let_go && prev->second.armed && va < prev->first + prev->second.own) {
+                if (va + bytes > prev->first + prev->second.bytes) return true;
+                end = std::min(end, prev->first + prev->second.own);
             }
         }
-        for (; it != cand.end() && it->first < va + bytes; ++it) {
+        for (; it != cand.end() && it->first < end; ++it) {
             if (!it->second.let_go && it->second.armed) return true;
         }
         return false;
@@ -274,7 +279,7 @@ struct State {
         auto it = cand.upper_bound(va);
         if (it == cand.begin()) return false;
         --it;
-        return !it->second.let_go && it->second.armed && va + bytes <= it->first + it->second.bytes;
+        return !it->second.let_go && it->second.armed && twins::serves(it->first, it->second.own, it->second.bytes, va, bytes);
     }
 };
 
@@ -291,18 +296,23 @@ struct Driver {
                 slots.push_back(at);
                 at += 0x1000 * (1 + rng() % 16);
             }
+            // Indirect arguments, 12 bytes each and one right after another: a
+            // binding of the first asks for 16.
+            for (int k = 0; k < 4; ++k) slots.push_back(at + 12 * static_cast<u64>(k));
         }
     }
     u64 pick(u64 n) { return rng() % n; }
     u64 slot() { return slots[pick(slots.size())]; }
     u64 size() {
-        static const u64 sizes[] = {0x100, 0x1000, 0x2000, 0x3000, 0x10000, 0x40};
-        return sizes[pick(6)];
+        static const u64 sizes[] = {0x100, 0x1000, 0x2000, 0x3000, 0x10000, 0x40, 12, 20};
+        return sizes[pick(8)];
     }
     // A lookup range near the candidates: inside, over an edge, between, far away.
     std::pair<u64, u64> range() {
         const u64 s = slot();
-        switch (pick(8)) {
+        switch (pick(10)) {
+            case 8: return {s, 16};
+            case 9: return {s + 4 * pick(4), 4 * (1 + pick(4))};
             case 0: return {s + pick(0x100) * 16, 16 * (1 + pick(64))};
             case 1: return {s - 16 * (1 + pick(8)), 16 * (1 + pick(64))};  // across a start
             case 2: return {s + 0x1000 - 16 * pick(4), 16 * (1 + pick(16))};  // across an end
@@ -329,12 +339,14 @@ u64 run_sequence(u64 seed, Way way, int steps, u64* lookups = nullptr) {
         const u64 op = d.pick(100);
         if (op < 10) {  // a candidate made (a counting dispatch's buffer, or a resource made over one's memory)
             const u64 m = d.slot(), bytes = d.size(), gen = d.next_gen++;
+            // An unordered-access buffer's allocation, 16 bytes and more past its own; or one without.
+            const twins::Extent e = twins::extent_of(bytes, d.pick(2) ? (((bytes + 3) & ~3ull) + 0x17) & ~7ull : 0);
             both([&](State& s) {
                 if (auto c = s.cand.find(m); c != s.cand.end()) {  // the old resource is gone: queued for the drain
                     s.gone_q.push_back({m, c->second.gen});
                     ++s.gone_n;
                 }
-                s.cand[m] = Cand{bytes, gen, false, false};
+                s.cand[m] = Cand{e.reach, e.own, gen, false, false};
             });
         } else if (op < 22) {  // wanted by a counting dispatch, armed when the next recording begins
             const u64 m = d.slot();
@@ -367,11 +379,11 @@ u64 run_sequence(u64 seed, Way way, int steps, u64* lookups = nullptr) {
             both([&](State& s) {
                 std::vector<u64> hit;
                 auto it = s.live.upper_bound(va);
-                if (it != s.live.begin() && va < std::prev(it)->first + std::prev(it)->second.bytes) hit.push_back(std::prev(it)->first);
+                if (it != s.live.begin() && va < std::prev(it)->first + std::prev(it)->second.own) hit.push_back(std::prev(it)->first);
                 for (; it != s.live.end() && it->first < va + bytes && hit.size() < 8; ++it) hit.push_back(it->first);
                 for (const u64 m : hit) s.drop(m, State::kWalk);
                 auto c = s.cand.upper_bound(va);
-                if (c != s.cand.begin() && va < std::prev(c)->first + std::prev(c)->second.bytes) --c;
+                if (c != s.cand.begin() && va < std::prev(c)->first + std::prev(c)->second.own) --c;
                 for (; c != s.cand.end() && c->first < va + bytes; ++c) c->second.let_go = true;
             });
         } else {  // lookups, each function in turn
@@ -414,7 +426,7 @@ int bench() {
     for (int k = 0; k < 24; ++k) {
         const u64 m = 0x210000000ull + static_cast<u64>(k) * 0x800000ull + (rng() % 0x100) * 0x1000;
         const u64 bytes = 0x10000ull << (rng() % 7);
-        live.emplace(m, Live{bytes, static_cast<u64>(k + 1)});
+        live.emplace(m, Live{bytes, bytes, static_cast<u64>(k + 1)});
         armed.assign(m, m + bytes);
     }
     twins::MissFilter filter;
@@ -502,7 +514,8 @@ int main(int argc, char** argv) {
             for (int k = 0; k < n; ++k) {
                 const u64 m = 0x1000 * (rng() % 64);
                 if (rng() % 2) {
-                    live.emplace(m, Live{(rng() % 4) * 0x800, 1});  // empty twins too
+                    const u64 own = (rng() % 4) * 0x800;  // empty twins too
+                    live.emplace(m, Live{own + (own ? 4 * (rng() % 4) : 0), own, 1});
                 } else {
                     armed.assign(m, m + (rng() % 4) * 0x800);  // and empty ranges
                 }
@@ -536,8 +549,39 @@ int main(int argc, char** argv) {
         m.erase(it);
         CHECK(m.shape() == 3 && m.empty());
         twins::ShapedMap<Live> l;
-        l.emplace(5, Live{1, 1});
+        l.emplace(5, Live{1, 1, 1});
         CHECK(l.shape() == 1);
+    }
+
+    // What a buffer's twin holds (extent_of) and serves (serves).
+    {
+        // As GX allocates: a structured buffer's 176-byte records with its counter 8 bytes before the allocation's end;
+        // a dispatch's 12 argument bytes, with and without the unordered-access bind; a draw's 16; the odd size.
+        const auto uav = [](u64 bytes) { return (((bytes + 3) & ~3ull) + 0x17) & ~7ull; };
+        for (const u64 bytes : {176ull * 1024, 12ull, 16ull, 20ull, 4ull, 0x10004ull}) {
+            const twins::Extent with = twins::extent_of(bytes, uav(bytes));
+            CHECK(with.own == uav(bytes) && with.reach >= with.own && with.reach < with.own + 16 && !(with.reach & 15));
+            CHECK(twins::serves(0x1000, with.own, with.reach, 0x1000 + uav(bytes) - 8, 4));  // its counter word
+            for (const u64 allocated : {0ull, (bytes + 3) & ~3ull}) {
+                const twins::Extent without = twins::extent_of(bytes, allocated);
+                CHECK(without.own == bytes && without.reach >= bytes && without.reach < bytes + 16 && !(without.reach & 15));
+            }
+        }
+        CHECK(twins::extent_of(64, 64 + twins::kTailMost + 1).own == 64);  // an allocation far past the buffer: not understood
+        // Two arguments buffers of 12 bytes side by side: the first serves a binding of 16 at its start, and nothing that
+        // starts in the second.
+        twins::ShapedMap<Live> live;
+        const twins::Extent a = twins::extent_of(12, 12);
+        live.emplace(0x1000, Live{a.reach, a.own, 1});
+        CHECK(twins::live_holding(live, 0x1000, 16) != live.end());
+        CHECK(twins::live_holding(live, 0x1000, 12) != live.end());
+        CHECK(twins::live_holding(live, 0x100c, 4) == live.end());
+        CHECK(!twins::live_meets(live, 0x100c, 16));
+        live.emplace(0x100c, Live{a.reach, a.own, 2});
+        const auto second = twins::live_holding(live, 0x100c, 16);
+        CHECK(second != live.end() && second->first == 0x100c);
+        CHECK(twins::live_holding(live, 0x1000, 16)->first == 0x1000);
+        CHECK(twins::live_holding(live, 0x1004, 16) == live.end());  // past its reach
     }
 
     // The random sequences: no mismatch the new way, every mutant caught.

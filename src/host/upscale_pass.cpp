@@ -31,12 +31,12 @@
 // Numity1504's TAA (record_taa, shaders/taa_resolve.comp) of the same
 // jittered scene, motion and depth, always at the scene's size, with two
 // histories of its own and the ember mask inside it. Sharpness follows it as
-// it follows the bridge, and frame generation is prepared after it.
+// it follows the bridge, and frame generation's inputs are noted after it.
 //
 // Frame generation (host/framegen.h) takes the same depth and motion. With no
 // upscaler running - Upscaling off, or one this GPU cannot run (DLSS on AMD) -
-// the call point makes the motion at the scene's size and prepares frame
-// generation alone, the scene left as it is and the draws not moved.
+// the call point makes the motion at the scene's size for frame generation
+// alone, the scene left as it is and the draws not moved.
 //
 // Under render scale (engine/render_scale.cpp: an Upscaling quality above
 // Native AA) the scene, its depth and the motion are the render size and the
@@ -71,6 +71,7 @@
 #include "host/shaders/taa_resolve.spv.h"
 #include "host/shaders/upscale_embers.spv.h"
 #include "host/shaders/upscale_rcas.spv.h"
+#include "host/shaders/upscale_sharp_mask.spv.h"
 #include "host/options.h"
 #include "host/render_hooks.h"
 #include "host/scene_look.h"
@@ -116,15 +117,34 @@ OwnImage g_output, g_motion;        // the bridge's picture (RGBA16F, the output
 // pass ran this frame (g_depth_r32_fresh), else the game's own is handed on.
 OwnImage g_depth_r32;
 bool g_depth_r32_fresh = false;
+// What both are made for: the copies are a pair's (fg_pair_copy_locked), the
+// clears a frame's with no camera.
+constexpr VkImageUsageFlags kMotionUsage =
+    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+// Frame generation reads a frame's motion and depth as the presenter comes to
+// that frame (host/framegen.h), and the renderer can be a frame or two further
+// on by then: each frame's are its own until then. As a frame begins g_motion
+// and g_depth_r32 change places with the oldest of these (fg_pair_next_locked),
+// so the frames write framegen_inputs::kFrames pairs in turn. Not while a
+// plugin's hook asks for the motion: an image handed to a hook is the same one
+// every frame (its generation says when it is not), so each frame's two are
+// copied into a pair instead (fg_pair_copy_locked).
+struct MotionPair {
+    OwnImage motion, depth;
+};
+framegen_inputs::Pairs<MotionPair> g_fg_pairs;
+bool g_fg_pairs_made = false;  // one of them was
+bool g_fg_pair_noted = false;  // g_motion and g_depth_r32 are a frame's that was noted: the next frame takes others
 OwnImage g_embers;                  // the picture with the embers put back, the output size; made at the first use
 VkImageView g_picture_view = VK_NULL_HANDLE;  // this frame's final picture (render scale: YEBIS's copy samples it)
 OwnImage g_sharp;                   // the picture sharpened (Sharpness), the output size; made at the first use
+OwnImage g_sharp_mask;              // where the frame's particles are (record_sharp_mask): red of RGBA8 (a storage format every device has), the scene's size; made at the first use
 OwnImage g_taa_hist[2];             // TAA's two histories (record_taa): one read, one written, changing places each frame
 OwnImage g_taa_small;               // TAA's picture at the scene's size while the 3D is smaller than the output (record_taa)
 int g_taa_read = 0;                 // the one this frame's TAA reads
 int g_last_method = 0;              // the last call's method, FSR 3's flag in (another one's history and LOD bias are not this one's)
-// Frame generation (host/framegen.h): the frames prepared so far - each
-// frame's number - and the one this frame was prepared as (0: not), which its
+// Frame generation (host/framegen.h): the frames noted for it so far - each
+// frame's number - and the one this frame was noted as (0: not), which its
 // HUD-less copy is then of.
 std::uint64_t g_fg_frames = 0, g_fg_pending = 0;
 // This frame's HUD-less copy, made, waiting for the display buffer it goes to.
@@ -423,6 +443,7 @@ bool make(OwnImage& o, VkFormat format, VkImageUsageFlags usage, std::uint32_t w
     ici.usage = usage;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(g.device, &ici, nullptr, &o.image) != VK_SUCCESS) return false;
+    vk_name_image(o.image, "upscaler", 0, ici);
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(g.device, o.image, &req);
     if (!image_memory_alloc(req, o.memory, true)) {
@@ -491,8 +512,8 @@ struct CapState {
     // Replaced while this or the last frame's draws may still name them,
     // with the frame they were replaced in (freed two frames on).
     std::vector<std::pair<std::uint64_t, std::unique_ptr<CapIndices>>> retired;
-    VkViewport vp{};
-    bool vp_set = false;
+    VkViewport vp{};                  // under g_cap_mu
+    std::atomic<bool> vp_set{false};  // one was given since the last frame's capture
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -821,18 +842,27 @@ void record_capture(VkCommandBuffer cb, std::uint32_t w, std::uint32_t h) {
 VkDescriptorSetLayout g_rcas_set_layout = VK_NULL_HANDLE;
 VkPipelineLayout g_rcas_layout = VK_NULL_HANDLE;
 VkPipeline g_rcas_pipeline = VK_NULL_HANDLE;
+VkSampler g_rcas_mask_sampler = VK_NULL_HANDLE;  // linear, clamped: the particle mask's (binding 4)
 bool g_rcas_tried = false;
 
 bool rcas_pipeline_locked() {
     if (g_rcas_tried) return g_rcas_pipeline != VK_NULL_HANDLE;
     g_rcas_tried = true;
-    const VkDescriptorSetLayoutBinding binds[3] = {
+    VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+    si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    si.maxLod = 0.0f;
+    if (vkCreateSampler(g.device, &si, nullptr, &g_rcas_mask_sampler) != VK_SUCCESS) return false;
+    const VkDescriptorSetLayoutBinding binds[5] = {
         {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},  // the particle mask (record_sharp_mask)
+        {4, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    sli.bindingCount = 3;
+    sli.bindingCount = 5;
     sli.pBindings = binds;
     if (vkCreateDescriptorSetLayout(g.device, &sli, nullptr, &g_rcas_set_layout) != VK_SUCCESS) return false;
     VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
@@ -862,8 +892,10 @@ bool rcas_pipeline_locked() {
 
 // The picture sharpened by `sharpness` (0..1, AMD's scale: 1 the most) into
 // g_sharp; false when it could not be (the picture stands as it is).
-// g_output has been written and made readable.
-bool record_rcas(VkCommandBuffer cb, float sharpness) {
+// g_output has been written and made readable. `mask`: the frame's particle
+// mask (record_sharp_mask), written and readable, or none - its pixels stay as
+// they are in g_output.
+bool record_rcas(VkCommandBuffer cb, float sharpness, const OwnImage* mask) {
     if (!rcas_pipeline_locked()) return false;
     if (!g_sharp.image &&
         !make(g_sharp, VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -877,8 +909,11 @@ bool record_rcas(VkCommandBuffer cb, float sharpness) {
     const VkDescriptorImageInfo src_info{VK_NULL_HANDLE, g_output.view, VK_IMAGE_LAYOUT_GENERAL};
     const VkDescriptorImageInfo sampler_info{g.dummy_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
     const VkDescriptorImageInfo dst_info{VK_NULL_HANDLE, g_sharp.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet wr[3] = {};
-    for (int k = 0; k < 3; ++k) {
+    // (No mask: the picture itself stands in at the binding, never sampled.)
+    const VkDescriptorImageInfo mask_info{VK_NULL_HANDLE, mask ? mask->view : g_output.view, VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo mask_sampler_info{g_rcas_mask_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkWriteDescriptorSet wr[5] = {};
+    for (int k = 0; k < 5; ++k) {
         wr[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         wr[k].dstSet = set;
         wr[k].dstBinding = static_cast<std::uint32_t>(k);
@@ -890,7 +925,11 @@ bool record_rcas(VkCommandBuffer cb, float sharpness) {
     wr[1].pImageInfo = &sampler_info;
     wr[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     wr[2].pImageInfo = &dst_info;
-    vkUpdateDescriptorSets(g.device, 3, wr, 0, nullptr);
+    wr[3].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    wr[3].pImageInfo = &mask_info;
+    wr[4].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    wr[4].pImageInfo = &mask_sampler_info;
+    vkUpdateDescriptorSets(g.device, 5, wr, 0, nullptr);
     // FsrRcasCon: the strength in stops below the most - AMD's FSR 2 maps its
     // 0..1 sharpness to 2..0 stops.
     const float stops = 2.0f * (1.0f - std::clamp(sharpness, 0.0f, 1.0f));
@@ -899,6 +938,7 @@ bool record_rcas(VkCommandBuffer cb, float sharpness) {
     std::memcpy(&pc[0], &scale, 4);
     pc[4] = g_ow;
     pc[5] = g_oh;
+    pc[6] = mask ? 1u : 0u;
     barrier(cb, g_sharp.image, VK_IMAGE_ASPECT_COLOR_BIT, g_sharp.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
             VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
     g_sharp.initialised = true;
@@ -930,6 +970,111 @@ VkSampler g_taa_sampler = VK_NULL_HANDLE;  // linear, clamped: the history's Cat
 // The scene before this frame's particles is there to read (upscale_particles_copy_locked).
 bool particles_fresh(const RtImage& scene) {
     return g_particles.image && g_particles_frame + 1 == g_velo_frame && g_particles_w == scene.width && g_particles_h == scene.height;
+}
+
+// Sharpness's particle mask (shaders/upscale_sharp_mask.comp): where this
+// frame's particles put their light, into g_sharp_mask at the scene's size,
+// for record_rcas to leave those pixels unsharpened - under TAA, FSR and DLSS
+// alike, whose one sharpening pass that is. Only on a frame whose particles
+// were copied (particles_fresh: the scene before the first particle draw is
+// there) and only with Sharpness above 0; false, and the whole picture is
+// sharpened as before. BBHOST_SHARPEN_PARTICLES=1 sharpens them too, to compare.
+VkDescriptorSetLayout g_sharp_mask_set_layout = VK_NULL_HANDLE;
+VkPipelineLayout g_sharp_mask_layout = VK_NULL_HANDLE;
+VkPipeline g_sharp_mask_pipeline = VK_NULL_HANDLE;
+
+bool sharp_mask_pipeline_locked() {
+    static bool tried = false;
+    if (tried) return g_sharp_mask_pipeline != VK_NULL_HANDLE;
+    tried = true;
+    const VkDescriptorSetLayoutBinding binds[4] = {
+        {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    sli.bindingCount = 4;
+    sli.pBindings = binds;
+    if (vkCreateDescriptorSetLayout(g.device, &sli, nullptr, &g_sharp_mask_set_layout) != VK_SUCCESS) return false;
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &g_sharp_mask_set_layout;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &range;
+    if (vkCreatePipelineLayout(g.device, &pli, nullptr, &g_sharp_mask_layout) != VK_SUCCESS) return false;
+    VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smi.codeSize = sizeof(k_upscale_sharp_mask_spv);
+    smi.pCode = k_upscale_sharp_mask_spv;
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(g.device, &smi, nullptr, &module) != VK_SUCCESS) return false;
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = module;
+    ci.stage.pName = "main";
+    ci.layout = g_sharp_mask_layout;
+    const bool ok = vkCreateComputePipelines(g.device, g.cache, 1, &ci, nullptr, &g_sharp_mask_pipeline) == VK_SUCCESS;
+    vkDestroyShaderModule(g.device, module, nullptr);
+    if (!ok) g_sharp_mask_pipeline = VK_NULL_HANDLE;
+    host_log("upscaler: Sharpness's particle mask %s", ok ? "ready: the frame's particles are left unsharpened"
+                                                           : "failed to build; the particles are sharpened with the picture");
+    return ok;
+}
+
+bool sharpen_particles() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_SHARPEN_PARTICLES");
+        const bool o = e && e[0] == '1';
+        if (o) host_log("upscaler: BBHOST_SHARPEN_PARTICLES=1 - the particles sharpened with the picture, as before");
+        return o;
+    }();
+    return on;
+}
+
+bool record_sharp_mask(VkCommandBuffer cb, const RtImage& scene) {
+    if (sharpen_particles() || !scene.view || !particles_fresh(scene) || !sharp_mask_pipeline_locked()) return false;
+    if (!g_sharp_mask.image &&
+        !make(g_sharp_mask, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, scene.width, scene.height)) {
+        drop(g_sharp_mask);
+        return false;
+    }
+    const VkDescriptorSet set = alloc_set_locked(g_sharp_mask_set_layout);
+    if (!set) return false;
+    const VkDescriptorImageInfo infos[4] = {
+        {VK_NULL_HANDLE, scene.view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, g_particles.view, VK_IMAGE_LAYOUT_GENERAL},
+        {g.dummy_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
+        {VK_NULL_HANDLE, g_sharp_mask.view, VK_IMAGE_LAYOUT_GENERAL},
+    };
+    const VkDescriptorType types[4] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
+                                       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+    VkWriteDescriptorSet wr[4] = {};
+    for (int k = 0; k < 4; ++k) {
+        wr[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr[k].dstSet = set;
+        wr[k].dstBinding = static_cast<std::uint32_t>(k);
+        wr[k].descriptorCount = 1;
+        wr[k].descriptorType = types[k];
+        wr[k].pImageInfo = &infos[k];
+    }
+    vkUpdateDescriptorSets(g.device, 4, wr, 0, nullptr);
+    const std::uint32_t pc[4] = {scene.width, scene.height, 0u, 0u};
+    // The scene was drawn into: its writes before the reads (as the embers' pass has it).
+    barrier(cb, scene.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    barrier(cb, g_sharp_mask.image, VK_IMAGE_ASPECT_COLOR_BIT,
+            g_sharp_mask.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT,
+            VK_ACCESS_SHADER_WRITE_BIT);
+    g_sharp_mask.initialised = true;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_sharp_mask_pipeline);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_sharp_mask_layout, 0, 1, &set, 0, nullptr);
+    vkCmdPushConstants(cb, g_sharp_mask_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    vkCmdDispatch(cb, (scene.width + 7) / 8, (scene.height + 7) / 8, 1);
+    barrier(cb, g_sharp_mask.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT);
+    return true;
 }
 
 // BBHOST_PARTICLE_MASK=show (a test): TAA's picture is the particle mask in red over the picture's light in blue.
@@ -1253,6 +1398,27 @@ bool record_embers(VkCommandBuffer cb, const OwnImage& picture, const RtImage& s
 // Sharpness as the settings have it now, 0..1 (0: none).
 float sharpness_now() { return std::clamp(host_settings_ref().sharpness, 0.0f, 1.0f); }
 
+// The passes `method` draws with (0: frame generation's motion alone, with
+// `motion`), made ahead of their first picture, each once. Made where they were
+// first wanted - the motion's, the characters' capture and Sharpness's particle
+// mask in the world's first two frames - they had the submitting thread wait
+// inside NVIDIA's driver, which holds one lock through a pipeline worker's
+// build and takes it for a new layout or pipeline: 0.43 s of those two frames
+// at a first start with TAA (sampled). At the device's start for the method
+// chosen by then (upscale_passes_at_start_locked), else as the method changes.
+void passes_ahead_locked(int method, bool motion) {
+    if (!method && !motion) return;
+    motion_pipeline_locked();  // (TAA asks for it too, upscale_locked)
+    if (capture_env()) capture_ready_locked();
+    if (!method) return;
+    if (method == kUpscaleTaa) taa_pipeline_locked();
+    else if (embers_on()) ember_pipeline_locked();
+    if (sharpness_now() > 0.0f) {
+        rcas_pipeline_locked();
+        if (!sharpen_particles()) sharp_mask_pipeline_locked();
+    }
+}
+
 // BBHOST_UPSCALE_SHOW_MOTION=<pixels> (a test): the motion as colours in place
 // of the upscaler's picture (shaders/motion_view.comp), a full step of colour
 // for that many render pixels of motion (1: 8).
@@ -1498,9 +1664,6 @@ bool blit_into(VkFormat format) {
     return (src.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) && (dst.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
 }
 
-// Frame generation's prepare (host/framegen.h): this frame's depth and motion,
-// the jitter the draws had and the camera's vertical field of view. The frame
-// it is prepared as is the one its HUD-less copy is then of.
 // What the upscalers judge history by, from the camera: the near and far
 // planes the depth stands for (the engine's decode, view distance =
 // 1 / (z raw + w): raw 0 and raw 1's distances, whichever is nearer the near
@@ -1540,12 +1703,92 @@ CameraTerms camera_terms() {
 }
 CameraTerms g_terms;  // this frame's (upscale_pass_run_locked)
 
-void prepare_frame_generation(VkCommandBuffer cb, const RtImage& depth, VkImageLayout depth_layout, float jitter_x, float jitter_y,
-                              float motion_scale) {
+// Frame generation's pairs (g_fg_pairs), none left behind once it is off or
+// the scene's size changed.
+void fg_pairs_drop_locked() {
+    g_fg_pairs.clear([](MotionPair& p) {
+        drop(p.motion);
+        drop(p.depth);
+    });
+    g_fg_pairs_made = g_fg_pair_noted = false;
+    framegen_inputs_rewritten(VK_NULL_HANDLE);
+}
+
+bool fg_pair_make_locked(MotionPair& p) {
+    if ((p.motion.image || make(p.motion, VK_FORMAT_R16G16_SFLOAT, kMotionUsage, g_w, g_h)) &&
+        (p.depth.image || make(p.depth, VK_FORMAT_R32_SFLOAT, kMotionUsage, g_w, g_h))) {
+        g_fg_pairs_made = true;
+        return true;
+    }
+    drop(p.motion);
+    drop(p.depth);
+    static bool told = false;
+    if (!told) host_log("framegen: no images of %ux%u for the motion and the depth of a frame more", g_w, g_h);
+    told = true;
+    return false;
+}
+
+// This frame's motion and depth images, before the first command that writes
+// them: the oldest pair's when the last frame's were noted. Where they stay
+// the ones there are - a hook has asked for the motion since (`copies`), no
+// memory for another pair - the frame that had them is not generated after.
+void fg_pair_next_locked(bool copies) {
+    if (g_fg_pair_noted && !copies) {
+        MotionPair& p = g_fg_pairs.oldest();
+        if (fg_pair_make_locked(p)) {
+            std::swap(g_motion, p.motion);
+            std::swap(g_depth_r32, p.depth);
+            g_fg_pairs.swapped();
+        }
+    }
+    g_fg_pair_noted = false;
+    framegen_inputs_rewritten(g_motion.image);
+}
+
+// This frame's motion and depth copied into the oldest pair, which `fi` then
+// names.
+bool fg_pair_copy_locked(VkCommandBuffer cb, FramegenInputs& fi) {
+    MotionPair& p = g_fg_pairs.oldest();
+    if (!fg_pair_make_locked(p)) return false;
+    g_fg_pairs.copied();
+    framegen_inputs_rewritten(p.motion.image);
+    const std::pair<const OwnImage*, OwnImage*> both[2] = {{&g_motion, &p.motion}, {&g_depth_r32, &p.depth}};
+    for (const auto& [from, to] : both) {
+        barrier(cb, from->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        barrier(cb, to->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkImageCopy r{};
+        r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.extent = {g_w, g_h, 1};
+        vkCmdCopyImage(cb, from->image, VK_IMAGE_LAYOUT_GENERAL, to->image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+        barrier(cb, to->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT);
+        to->initialised = true;
+    }
+    fi.motion = p.motion.image;
+    fi.depth = p.depth.image;
+    return true;
+}
+
+// This frame's inputs of frame generation (host/framegen.h): its depth and
+// motion, the jitter the draws had and the camera. The frame it is noted as is
+// the one its HUD-less copy is then of. `copies`: a hook has asked for the
+// motion (g_fg_pairs).
+void note_frame_generation(VkCommandBuffer cb, bool copies, float jitter_x, float jitter_y, float motion_scale) {
+    if (!g_depth_r32_fresh) {
+        // No camera this frame, so no pass that writes it: all far, as its
+        // motion is all none.
+        barrier(cb, g_depth_r32.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT);
+        const VkClearColorValue far_plane{{1.0f, 0.0f, 0.0f, 0.0f}};
+        const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, g_depth_r32.image, VK_IMAGE_LAYOUT_GENERAL, &far_plane, 1, &all);
+        barrier(cb, g_depth_r32.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT);
+    }
     FramegenInputs fi;
-    fi.depth = g_depth_r32_fresh ? g_depth_r32.image : depth.image;
-    fi.depth_format = g_depth_r32_fresh ? VK_FORMAT_R32_SFLOAT : depth.format;
-    fi.depth_layout = g_depth_r32_fresh ? VK_IMAGE_LAYOUT_GENERAL : depth_layout;
+    fi.depth = g_depth_r32.image;
     fi.motion = g_motion.image;
     fi.render_w = g_w;
     fi.render_h = g_h;
@@ -1556,9 +1799,12 @@ void prepare_frame_generation(VkCommandBuffer cb, const RtImage& depth, VkImageL
     fi.near_m = g_terms.near_m;
     fi.far_m = g_terms.far_m;
     fi.frame_ms = g_terms.frame_ms;
-    g_fg_pending = framegen_prepare(cb, g_fg_frames + 1, fi) ? ++g_fg_frames : 0;
+    g_fg_pending = (!copies || fg_pair_copy_locked(cb, fi)) && framegen_note_inputs(g_fg_frames + 1, fi) ? ++g_fg_frames : 0;
+    g_fg_pair_noted = g_fg_pending && !copies;
     static bool told = false;
-    if (!told) host_log("framegen: first prepare %s", g_fg_pending ? "recorded" : "refused");
+    if (!told)
+        host_log("framegen: the first frame's motion and depth %s (%ux%u%s)", g_fg_pending ? "noted" : "refused", g_w, g_h,
+                 copies ? ", copied: a plugin's hook has the motion too" : "");
     told = true;
 }
 
@@ -1781,8 +2027,8 @@ void frame_alone_locked(RtImage& scene, RtImage& depth, const RtImage* glow, Hoo
     if (!render_hooks_registered()) return;  // frame info alone
     const bool depth_ok = depth_view_locked(depth);
     begin_recording_locked();
-    if (scene.view_clear) view_clear_apply_locked(scene);
-    if (depth_ok && depth.view_clear) view_clear_apply_locked(depth);
+    target_direct_locked(scene, true);  // (a hook may write into it)
+    if (depth_ok) target_direct_locked(depth, false);
     render_end_pass_locked();
     if (depth_ok && depth.managed_layout) rt_set_layout_locked(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
     HookImages& im = hf.images;
@@ -1836,7 +2082,7 @@ void upscale_velo_clear_locked(RtImage& velo) {
     }
     if (!velo.image) return;
     begin_recording_locked();
-    if (velo.view_clear) view_clear_apply_locked(velo);
+    target_direct_locked(velo, true);
     render_end_pass_locked();
     if (velo.managed_layout) rt_set_layout_locked(velo, VK_IMAGE_LAYOUT_GENERAL);
     VkCommandBuffer cb = g_cmd();
@@ -1890,7 +2136,7 @@ void upscale_particles_copy_locked(RtImage& scene) {
                  static_cast<unsigned long long>(scene.base), scene.width, scene.height, static_cast<int>(scene.format));
     }
     begin_recording_locked();
-    if (scene.view_clear) view_clear_apply_locked(scene);
+    target_direct_locked(scene, false);
     render_end_pass_locked();
     if (scene.managed_layout) rt_set_layout_locked(scene, VK_IMAGE_LAYOUT_GENERAL);
     VkCommandBuffer cb = g_cmd();
@@ -1936,7 +2182,7 @@ void upscale_velo_copy_locked(RtImage& velo) {
                  static_cast<unsigned long long>(velo.base), velo.width, velo.height, static_cast<int>(velo.format));
     }
     begin_recording_locked();
-    if (velo.view_clear) view_clear_apply_locked(velo);
+    target_direct_locked(velo, false);
     render_end_pass_locked();
     if (velo.managed_layout) rt_set_layout_locked(velo, VK_IMAGE_LAYOUT_GENERAL);
     VkCommandBuffer cb = g_cmd();
@@ -1964,6 +2210,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     // motion (plugin API 27, BB_RENDER_MOTION) has it made the same way.
     const bool hooks_motion = render_hooks_want_motion();
     const bool motion_only = !method && (framegen_active() || hooks_motion);
+    if (!framegen_active() && (g_fg_pairs_made || g_fg_pair_noted)) fg_pairs_drop_locked();
     if (!method && !motion_only) {
         // Upscaling off: a method chosen again later starts over - its history
         // and its LOD bias are its own, not the ones kept from before.
@@ -2001,10 +2248,12 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     const bool remade = scene.width != g_w || scene.height != g_h || ow != g_ow || oh != g_oh || motion_only != !g_output.image;
     if (remade) {
         drop(g_output);
+        fg_pairs_drop_locked();
         drop(g_motion);
         drop(g_depth_r32);
         g_depth_r32_fresh = false;
         drop(g_sharp);
+        drop(g_sharp_mask);
         drop(g_embers);
         drop(g_taa_hist[0]);
         drop(g_taa_hist[1]);
@@ -2023,9 +2272,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
                                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                    g_ow, g_oh)) ||
-            !make(g_motion, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                  g_w, g_h) ||
-            !make(g_depth_r32, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, g_w, g_h)) {
+            !make(g_motion, VK_FORMAT_R16G16_SFLOAT, kMotionUsage, g_w, g_h) || !make(g_depth_r32, VK_FORMAT_R32_SFLOAT, kMotionUsage, g_w, g_h)) {
             host_log("upscaler: no images of %ux%u and %ux%u for it; not upscaled", g_ow, g_oh, g_w, g_h);
             drop(g_output);
             drop(g_motion);
@@ -2072,10 +2319,35 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
         g_mip_bias = bias;
         if (method_key != g_last_method) g_reset = true;
         g_last_method = method_key;
+        passes_ahead_locked(method, motion_only);
+    }
+    // Flips went by with no call - a loading screen, the title, a menu drawn
+    // with no 3D behind it: the history and the camera of the frame before are
+    // another place's. Nothing said so, and the first frames back were the old
+    // picture blended into the new one, moved by the old camera - TAA's and the
+    // upscalers' flash of a wrong picture after a load or a lamp travel (Kyo,
+    // 2026-12-21). The pass starts again there, as at its first frame.
+    // BBHOST_UPSCALE_GAP_RESET=0: as before.
+    {
+        static const bool gap_reset = [] {
+            const char* e = std::getenv("BBHOST_UPSCALE_GAP_RESET");
+            return !(e && e[0] == '0');
+        }();
+        static std::uint64_t last_flip = 0;
+        static int said = 0;
+        const std::uint64_t flip = hle_video_flip_count();
+        if (gap_reset && last_flip && flip > last_flip + 8) {
+            g_reset = true;
+            g_cam_prev_ok = false;
+            if (said++ < 8)
+                host_log("upscaler: %llu flips without the scene before flip %llu: the history and the camera before start again",
+                         static_cast<unsigned long long>(flip - last_flip - 1), static_cast<unsigned long long>(flip));
+        }
+        last_flip = flip;
     }
     begin_recording_locked();
-    if (scene.view_clear) view_clear_apply_locked(scene);
-    if (depth.view_clear) view_clear_apply_locked(depth);
+    target_direct_locked(scene, true);  // read, and the upscaler's picture put back into it
+    target_direct_locked(depth, false);
     render_end_pass_locked();
     if (depth.managed_layout) rt_set_layout_locked(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
     const VkImageLayout depth_layout = depth.managed_layout ? depth.layout : VK_IMAGE_LAYOUT_GENERAL;
@@ -2083,6 +2355,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     // The scene's and the depth's writes done before the bridge reads them.
     barrier(cb, scene.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    if (framegen_active()) fg_pair_next_locked(hooks_motion);
     if (!g_motion.initialised) {
         // No motion yet: all zeros (the camera's and the characters' come next).
         barrier(cb, g_motion.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
@@ -2093,6 +2366,13 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
         barrier(cb, g_motion.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_ACCESS_SHADER_READ_BIT);
         g_motion.initialised = true;
+    }
+    if (!g_depth_r32.initialised) {
+        // In its layout from the start: TAA's pass binds it on every frame and writes it only for frame generation and
+        // the motion tests (record_taa). Whoever writes it writes every texel.
+        barrier(cb, g_depth_r32.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        g_depth_r32.initialised = true;
     }
     // The camera's motion, from this frame's view block and the last's; with no
     // block this frame, none (and no history: the motion would be wrong).
@@ -2121,9 +2401,10 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
             velo_w = g_velo_copy.w;
             velo_h = g_velo_copy.h;
         } else if (RtImage* map = find_render_target(g_velo_base); map && map->image && map->view && !map->depth) {
-            if (map->view_clear) view_clear_apply_locked(*map);
+            target_direct_locked(*map, false);
             render_end_pass_locked();
             if (map->managed_layout) rt_set_layout_locked(*map, VK_IMAGE_LAYOUT_GENERAL);
+            cb = g_cmd();  // (after what those recorded)
             barrier(cb, map->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_ACCESS_SHADER_READ_BIT);
@@ -2204,11 +2485,12 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
         hf.before = true;
     }
     if (motion_only) {
-        // No upscaler: frame generation's prepare alone - no jitter (the
-        // draws are moved only while an upscaler runs) - and AMD's binds gone
-        // from cb, as the bridge's are below. The scene is the picture.
+        // No upscaler: frame generation's inputs alone - no jitter (the
+        // draws are moved only while an upscaler runs) - and what the motion's
+        // passes bound gone from cb, as the bridge's binds are below. The
+        // scene is the picture.
         if (framegen_active()) {
-            prepare_frame_generation(cb, depth, depth_layout, 0.0f, 0.0f, motion_mode < 0 ? -1.0f : 1.0f);
+            note_frame_generation(cb, hooks_motion, 0.0f, 0.0f, motion_mode < 0 ? -1.0f : 1.0f);
             ::run_forget_recorded_locked();
         }
         if (hooks) {
@@ -2252,10 +2534,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     if (!ok) return false;
     g_output.initialised = true;
     g_reset = false;
-    if (framegen_active()) {
-        prepare_frame_generation(cb, depth, depth_layout, jitter_x, jitter_y, c.motion_scale);
-        ::run_forget_recorded_locked();
-    }
+    if (framegen_active()) note_frame_generation(cb, hooks_motion, jitter_x, jitter_y, c.motion_scale);
     // (The tests: the motion, or its check, in the picture's place.)
     if (const float px = show_motion(); px > 0.0f) record_test_pass(cb, g_view_pass, {g_motion.view}, px);
     else if (const float gain = check_motion(); gain > 0.0f) record_motion_check(cb, scene, gain);
@@ -2264,7 +2543,9 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     // Sharpness: the sharpened picture goes on in its place.
     const float sharpness = test_view() ? 0.0f : sharpness_now();
     profile_begin_locked(&g_prof_sharpen);
-    const OwnImage* picture_p = sharpness > 0.0f && record_rcas(cb, sharpness) ? &g_sharp : &g_output;
+    // (The frame's particles stay as the upscaler gave them: record_sharp_mask.)
+    const OwnImage* sharp_mask = sharpness > 0.0f && record_sharp_mask(cb, scene) ? &g_sharp_mask : nullptr;
+    const OwnImage* picture_p = sharpness > 0.0f && record_rcas(cb, sharpness, sharp_mask) ? &g_sharp : &g_output;
     profile_end_locked();
     // The embers put back over it (record_embers), not in a test's view.
     profile_begin_locked(&g_prof_embers);
@@ -2314,6 +2595,8 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
 }
 
 }  // namespace
+
+void upscale_passes_at_start_locked() { passes_ahead_locked(upscaler_method(), false); }
 
 bool upscale_pass_run_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter_y, const RtImage* glow) {
     HookFrame hf;
@@ -2413,7 +2696,7 @@ void scene_dither_locked(RtImage& t, std::uint32_t bits) {
     const VkDescriptorSet set = alloc_set_locked(set_layout);
     if (!set) return;
     begin_recording_locked();
-    if (t.view_clear) view_clear_apply_locked(t);
+    target_direct_locked(t, true);
     render_end_pass_locked();
     VkCommandBuffer cb = g_cmd();
     const VkDescriptorImageInfo infos[3] = {
@@ -2493,7 +2776,7 @@ void upscale_pass_hudless_locked(RtImage& display) {  // `display`: the HUD's ta
         k.h = display.height;
     }
     begin_recording_locked();
-    if (display.view_clear) view_clear_apply_locked(display);
+    target_direct_locked(display, false);
     render_end_pass_locked();
     VkCommandBuffer cb = g_cmd();
     barrier(cb, display.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
@@ -2550,7 +2833,7 @@ void hud_hide_save_locked(RtImage& target) {
         g_hud_copy_h = target.height;
     }
     begin_recording_locked();
-    if (target.view_clear) view_clear_apply_locked(target);
+    target_direct_locked(target, false);
     render_end_pass_locked();
     VkCommandBuffer cb = g_cmd();
     barrier(cb, target.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
@@ -2588,7 +2871,7 @@ void hud_hide_restore_locked(RtImage& target) {
         g_hud_copy_format != target.format)
         return;
     begin_recording_locked();
-    if (target.view_clear) view_clear_apply_locked(target);
+    target_direct_locked(target, true);
     render_end_pass_locked();
     VkCommandBuffer cb = g_cmd();
     barrier(cb, target.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
@@ -2688,11 +2971,11 @@ bool upscale_camera_note_locked(std::uint64_t base, std::uint64_t bytes) {
     return true;
 }
 
-bool upscale_camera_block_locked(std::uint64_t base, std::uint64_t bytes) {
+bool upscale_camera_block_locked(std::uint64_t base, std::uint64_t bytes, bool note) {
     if (!base || bytes < view_block::kFloats * 4) return false;
     const auto* f = reinterpret_cast<const float*>(static_cast<std::uintptr_t>(base));
     if (!view_block::may_be(f)) return false;  // (cheaply first: most buffers are not one)
-    if (!g_cam_noted) return upscale_camera_note_locked(base, bytes);
+    if (note && !g_cam_noted) return upscale_camera_note_locked(base, bytes);
     Camera c;
     return camera_of(f, &c);
 }
@@ -2782,6 +3065,7 @@ void upscale_capture_viewport_locked(const VkViewport& vp) {
     g_cap.vp.maxDepth = 1.0f;
     g_cap.vp_set = true;
 }
+bool upscale_capture_viewport_known() { return g_cap.vp_set.load(std::memory_order_relaxed); }
 
 bool upscale_capture_on() { return capture_env() && g_cap.ok && char_motion_on(); }
 void upscale_capture_part_draw() { g_cap.part_draws.fetch_add(1, std::memory_order_relaxed); }

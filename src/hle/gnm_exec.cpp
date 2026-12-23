@@ -5,14 +5,18 @@
 // skipped. Draw/dispatch state is ignored here (the renderer owns it).
 #include "hle/common.h"
 #include "core/profile.h"
+#include "core/access_watch.h"
 #include "core/portable.h"
-#include "engine/yebis_bind.h"
 #include "engine/frame_rate.h"
 #include "core/host_clock.h"
+#include "core/tally.h"
 #include "host/frame_stats.h"
+#include "host/held_memory.h"
 #include "host/perf_meter.h"
 #include "hle/modules.h"
+#include "host/cp_handover.h"
 #include "host/host_lists.h"
+#include "host/draw_hooks.h"
 #include "host/gxvk_list_token.h"
 #include "host/host_completions.h"
 #include "host/label_landing.h"
@@ -86,88 +90,11 @@ constexpr std::uint32_t kSetContextReg = 0x69;
 constexpr std::uint32_t kSetShReg = 0x76;
 constexpr std::uint32_t kSetUconfigReg = 0x79;
 
-// Register file as the command processor sees it: SH registers (0x2C00
-// base, per-stage shader state), context registers (0xA000 base) and
-// user-config registers (0xC000 base). One copy per CP thread.
-struct CpRegs {
-    std::uint32_t sh[0x400];
-    std::uint32_t ctx[0x1000];
-    std::uint32_t uconfig[0x400];
-};
-thread_local CpRegs t_regs;
+// No register file: the lists carry no register packet and no draw or dispatch packet runs, so nothing would write
+// one or read it; a draw, a token's take and a fill take nothing from one.
 
-// The constant engine's scratch RAM (48 KiB on this hardware). The CCB writes
-// shader constants into it and dumps them into memory for the DCB's draws to
-// read; Bloodborne builds most of its constant buffers this way, so ignoring
-// these packets left those buffers holding whatever was in memory. One copy per
-// CP thread: a submission's CCB and DCB are walked by the same thread.
-constexpr std::size_t kConstRamBytes = 48 * 1024;
-thread_local std::uint8_t t_const_ram[kConstRamBytes];
 std::atomic<std::uint64_t> g_dispatches{0}, g_dispatch_failed{0}, g_draws{0};
-const bool g_trace_draws = [] {
-    const char* e = std::getenv("BBHOST_TRACE_DRAWS");
-    return e && e[0] == '1';
-}();
-// With every draw a token, the CP neither keeps the context and
-// user-config register files nor draws from draw packets, unless a shadow or
-// packet-path mode needs them (hle_gx_shadow_wanted) or the switches keep them.
-// SH registers are still kept: the compute dispatches read them.
-bool cp_registers() {
-    static const bool v = [] {
-        const char* e = std::getenv("BBHOST_CP_REGISTER_FILE");
-        return (e && e[0] == '1') || hle_gx_shadow_wanted();
-    }();
-    return v;
-}
-bool cp_draw_packets() {
-    static const bool v = [] {
-        const char* e = std::getenv("BBHOST_CP_DRAW_PACKETS");
-        return (e && e[0] == '1') || hle_gx_shadow_wanted();
-    }();
-    return v;
-}
-// Dispatch packets run from the compute registers. With dispatch tokens
-// (hle_gx_dispatch_native) a dispatch the hooks took writes no packet, so a
-// packet that still arrives is one they left (gx-dispatch's fallbacks by
-// reason) and runs as before. BBHOST_CP_DISPATCH_PACKETS=0 drops them
-// instead, and the command processor keeps no compute registers (checks).
-bool cp_dispatch_packets() {
-    static const bool v = [] {
-        const char* e = std::getenv("BBHOST_CP_DISPATCH_PACKETS");
-        return !(e && e[0] == '0');
-    }();
-    return v;
-}
-std::atomic<std::uint64_t> g_dispatch_packets_dropped[2] = {};
-// Dispatch packets run from the register file while dispatches come from
-// their tokens: the fallbacks, direct and indirect.
-std::atomic<std::uint64_t> g_dispatch_fallbacks[2] = {};
-enum DroppedDraw { kDropIndex2, kDropAuto, kDropOffset2, kDropIndirect, kDropIndexIndirect, kDroppedDraws };
-const char* const kDroppedDrawName[kDroppedDraws] = {"DRAW_INDEX_2", "DRAW_INDEX_AUTO", "DRAW_INDEX_OFFSET_2", "DRAW_INDIRECT",
-                                                     "DRAW_INDEX_INDIRECT"};
-std::atomic<std::uint64_t> g_draw_packets_dropped[kDroppedDraws] = {};
-std::atomic<std::uint64_t> g_register_dwords_skipped{0};
-bool drop_draw_packet(DroppedDraw kind, std::uint32_t count) {
-    if (cp_draw_packets()) return false;
-    if (g_draw_packets_dropped[kind].fetch_add(1, std::memory_order_relaxed) < 4) {
-        host_log("cp: %s of %u at flip %llu not drawn: every draw is a token and the register file is not kept "
-                 "(BBHOST_CP_DRAW_PACKETS=1 draws it)", kDroppedDrawName[kind], count, static_cast<unsigned long long>(hle_video_flip_count()));
-    }
-    return true;
-}
-thread_local std::uint64_t t_cb_lo = 0, t_cb_hi = 0;  // the command buffer the walker is in (see defer_if_in_command_buffer)
-thread_local GpuDispatchWriters t_cs_writers;  // checks: per compute user-data slot, the packet that last wrote it
-thread_local bool t_in_ce = false;  // the packet being executed is the constant engine's
-thread_local std::uint64_t t_index_base = 0;
-thread_local std::uint32_t t_index_size = 0;
-thread_local std::uint32_t t_index_type = 0;
-thread_local std::uint32_t t_num_instances = 1;
-// SET_BASE's DrawIndexIndirPatchTable: where the indirect draw and dispatch
-// arguments live. The CP reads the counts from there instead of the packet.
-thread_local std::uint64_t t_indirect_base = 0;
-// The packet being executed (header address, opcode), for BBHOST_GX_TRACE.
-thread_local std::uint64_t t_packet_va = 0;
-thread_local std::uint32_t t_packet_op = 0;
+thread_local std::uint64_t t_cb_lo = 0, t_cb_hi = 0;  // the packets the command processor is in (see defer_if_in_command_buffer)
 thread_local const std::uint32_t* t_next_packet = nullptr;  // the packet after the one being executed
 
 std::atomic<std::uint64_t> g_draw_failed{0};
@@ -185,7 +112,6 @@ const long g_test_wait_mask = [] {
 }();
 std::atomic<long> g_test_wait_seen{0};
 std::atomic<std::uint64_t> g_wait_pending{0};  // waits satisfied by a recorded GPU write
-std::atomic<std::uint64_t> g_resyncs{0};       // PM4 walk re-locks
 
 // The CP's own memory writes after a wait it passed on a recorded label.
 // WAIT_REG_MEM need not block for a label the GPU has yet to write: the GPU
@@ -261,22 +187,9 @@ void cp_wait_for_label() {
                                   std::memory_order_relaxed);
 }
 
-// Hands a draw to the renderer; BBHOST_TRACE_DRAWS=1 also prints the state.
-void indirect_log(const char* kind, std::uint64_t args, const std::uint32_t* a, int count) {
-    static std::atomic<int> logs{0};
-    if (logs.fetch_add(1) >= 8) return;
-    host_log("gnm exec: %s args at 0x%llx: %u %u %u %u %u", kind, static_cast<unsigned long long>(args), a[0], a[1],
-             count > 2 ? a[2] : 0u, count > 3 ? a[3] : 0u, count > 4 ? a[4] : 0u);
-}
-
 void bind_gds_counters(GpuDispatch& d);
 void note_counter_given(std::uint64_t word);
 void note_gpu_args(std::uint64_t va, std::size_t bytes);
-// BBHOST_CP_CENSUS=1: the clears and copies still reaching the command
-// processor as packets - each dispatch by what it was and who emitted it, and
-// each DMA_DATA by kind (defined with the packet census below).
-extern const bool g_cp_census;
-void census_dispatch(std::uint64_t packet_va);
 // BBHOST_GX_COUNT_COPIES: GX's CopyStructureCount as a token (gx_trace.cpp
 // native_count_copy): the copy of a UAV's count word, made at the token as
 // the DMA_DATA packet's was; in its check mode the packet that follows is
@@ -288,23 +201,14 @@ struct CountCheck {
 thread_local CountCheck t_count_check;
 std::atomic<std::uint64_t> g_cc_gpu{0}, g_cc_cpu{0}, g_cc_lost{0}, g_cc_same{0}, g_cc_differ{0}, g_cc_no_packet{0};
 void cp_count_copy(std::uint64_t dst, std::uint64_t src);
-enum CensusDma { kCdFillTarget, kCdFillResource, kCdFillMemory, kCdCopyResource, kCdCopy, kCdRegister, kCdGds, kCdCounter, kCdKinds };
-void census_dma(CensusDma kind, std::size_t bytes);
-// The top-level command buffer being walked is a snapshot of the guest's
-// (BBHOST_CP_COPY): where its packets were written, for the emitter lookups.
-thread_local std::uint64_t t_top_snap_lo = 0, t_top_snap_hi = 0, t_top_guest_lo = 0;
-std::uint64_t census_guest_va(std::uint64_t va) {
-    return va >= t_top_snap_lo && va < t_top_snap_hi ? va - t_top_snap_lo + t_top_guest_lo : va;
-}
-// Where the top-level buffer being walked came from, census or not (for the
-// wait log): the range the game submitted, when the walk reads a copy of it -
-// a snapshot at the same offsets, or the packets its host list holds, copied
-// out one after another (the handoff).
-enum TopFrom : int { kTopInPlace, kTopSnapshot, kTopHandedOver };
+// Where the top-level packets being run came from (for the wait log): the
+// range the game submitted, whose host list's packets were copied out one
+// after another at the submission (the handoff) - a range's program's, or a
+// GX list's span's.
+enum TopFrom : int { kTopInPlace, kTopHandedOver };
 thread_local int t_top_from_kind = kTopInPlace;
 thread_local std::uint64_t t_top_from_lo = 0, t_top_from_bytes = 0;
-// An indirect buffer's callee run from its list's packets (BBHOST_CP_PROGRAMS), copied out at the call: the range
-// the game wrote (0: none - a callee walked is read in place).
+// An indirect buffer's callee run from its list's packets, copied out at the call: the range the game wrote.
 thread_local std::uint64_t t_ib_from_lo = 0, t_ib_from_bytes = 0;
 
 // A WAIT_REG_MEM the command processor gives up on, logged where it sits:
@@ -344,33 +248,25 @@ void log_wait_context(const std::uint32_t* b, std::size_t n, int depth, std::uin
     if (hle_kernel_va_mapped(va, 32)) {
         host_log("  mem+00: %08x %08x %08x %08x %08x %08x %08x %08x", p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
     }
-    // Where the packet came from in the game's memory. An indirect buffer
-    // (depth > 0) walked and a range walked in place are read there; a
-    // top-level range walked or run as a copy came from the range the game
-    // submitted - at the same offsets for a snapshot, and for a handoff
-    // (host_lists) somewhere in it: looked for by its header, function,
-    // address and reference, then without the reference - and so did an
-    // indirect buffer run from its list's packets, from the callee.
+    // Where the packet came from in the game's memory: the range the game
+    // submitted, or the indirect buffer's callee, whose host list's packets
+    // were copied out - somewhere in it, looked for by its header, function,
+    // address and reference, then without the reference.
     if (!inside) return;
     std::uint64_t glo = t_cb_lo, ghi = t_cb_hi, gat = at;
-    const char* from = "the game's memory, walked in place";
+    const char* from = "the game's memory";
     if ((depth == 0 && t_top_from_kind != kTopInPlace) || (depth > 0 && t_ib_from_lo)) {
         glo = depth == 0 ? t_top_from_lo : t_ib_from_lo;
         ghi = glo + (depth == 0 ? t_top_from_bytes : t_ib_from_bytes);
-        if (depth == 0 && t_top_from_kind == kTopSnapshot) {
-            from = "a copy of the submitted range taken at the submission";
-            gat = glo + (at - t_cb_lo);
-        } else {
-            from = depth == 0 ? "the submitted range's host-list packets, copied out at the submission"
-                              : "the indirect buffer's host-list packets, copied out at its call";
-            gat = 0;
-            const std::uint32_t want[5] = {b[-1], b[0], b[1], b[2], b[3]};
-            const std::uint64_t scan_hi = std::min(ghi, glo + (std::uint64_t{4} << 20));
-            if (scan_hi >= glo + 28 && hle_kernel_va_mapped(glo, scan_hi - glo)) {
-                for (std::size_t words = 5; words >= 4 && !gat; --words) {
-                    for (std::uint64_t q = glo; q + 28 <= scan_hi && !gat; q += 4) {
-                        if (std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(q)), want, words * 4) == 0) gat = q;
-                    }
+        from = depth == 0 ? "the submitted range's host-list packets, copied out at the submission"
+                          : "the indirect buffer's host-list packets, copied out at its call";
+        gat = 0;
+        const std::uint32_t want[5] = {b[-1], b[0], b[1], b[2], b[3]};
+        const std::uint64_t scan_hi = std::min(ghi, glo + (std::uint64_t{4} << 20));
+        if (scan_hi >= glo + 28 && hle_kernel_va_mapped(glo, scan_hi - glo)) {
+            for (std::size_t words = 5; words >= 4 && !gat; --words) {
+                for (std::uint64_t q = glo; q + 28 <= scan_hi && !gat; q += 4) {
+                    if (std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(q)), want, words * 4) == 0) gat = q;
                 }
             }
         }
@@ -407,86 +303,17 @@ void log_wait_context(const std::uint32_t* b, std::size_t n, int depth, std::uin
     host_log("  labels landed in the range, of the last %u: %d%s", label_landing::kRecent, found, line.c_str());
 }
 
-void run_dispatch(const char* kind, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint64_t indirect_va = 0) {
-    GpuDispatch d;
-    const std::uint32_t* sh = t_regs.sh;
-    d.code_va = (static_cast<std::uint64_t>(sh[0x20D] & 0xff) << 40) | (static_cast<std::uint64_t>(sh[0x20C]) << 8);
-    d.rsrc1 = sh[0x212];
-    d.rsrc2 = sh[0x213];
-    d.threads[0] = sh[0x207];
-    d.threads[1] = sh[0x208];
-    d.threads[2] = sh[0x209];
-    std::memcpy(d.user_data, &sh[0x240], sizeof(d.user_data));
-    d.dim[0] = x;
-    d.dim[1] = y;
-    d.dim[2] = z;
-    d.indirect_va = indirect_va;
-    note_gpu_args(indirect_va, 12);
-    d.depth_clear = t_regs.ctx[0x0B];
-    d.stencil_clear = t_regs.ctx[0x0A];
-    // A dispatch token in shadow mode: this packet is the dispatch it
-    // described. Compared once the dispatch has run, whose pipeline says which
-    // user data the program reads (0xffff: not known - not run).
-    struct ShadowCheck {
-        const GpuDispatch* d = nullptr;
-        std::uint32_t reads = 0xffff;
-        ~ShadowCheck() {
-            if (d) hle_gx_dispatch_check(*d, &t_cs_writers, reads);
-        }
-    } shadow;
-    if (hle_gx_dispatch_pending()) {
-        t_cs_writers.dispatch_packet = t_packet_va;
-        t_cs_writers.dispatch_buffer = t_cb_lo;
-        d.want_user_reads = true;
-        shadow.d = &d;
-    }
-    if (!cp_dispatch_packets()) {
-        if (g_dispatch_packets_dropped[indirect_va ? 1 : 0].fetch_add(1, std::memory_order_relaxed) < 4) {
-            host_log("cp: %s %ux%ux%u at flip %llu not run: BBHOST_CP_DISPATCH_PACKETS=0 drops the dispatch packets", kind, x, y, z,
-                     static_cast<unsigned long long>(hle_video_flip_count()));
-        }
-        return;
-    }
-    if (hle_gx_dispatch_native() && g_dispatch_fallbacks[indirect_va ? 1 : 0].fetch_add(1, std::memory_order_relaxed) < 4) {
-        host_log("cp: %s %ux%ux%u of program 0x%llx at flip %llu runs from its packet and the register file: no token was made for it "
-                 "(gx-dispatch: fallbacks by reason)",
-                 kind, x, y, z, static_cast<unsigned long long>(d.code_va), static_cast<unsigned long long>(hle_video_flip_count()));
-    }
-    g_dispatches.fetch_add(1);
-    hle_gx_trace_dispatch(t_packet_op, t_packet_va, x, sh[0x20C]);
-    if ((!x || !y || !z) && !indirect_va) return;
-    if (!d.threads[0]) return;
-    bind_gds_counters(d);
-    const bool ran = host_gpu_dispatch(d);
-    if (shadow.d) shadow.reads = host_gpu_dispatch_user_reads();
-    if (g_cp_census) census_dispatch(census_guest_va(t_packet_va));
-    if (!ran) {
-        g_dispatch_failed.fetch_add(1);
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 6) {
-            host_log("HLE fake: %s %ux%ux%u of shader 0x%llx (threads %ux%ux%u) skipped", kind, x, y, z,
-                     static_cast<unsigned long long>(d.code_va), d.threads[0], d.threads[1], d.threads[2]);
-        }
-    }
-}
-
-// BBHOST_GX_NATIVE=2: a draw its GX method left as a token.
-// Inputs, objects and geometry come from the call; the register file only
-// supplies what the draw's own packets never write.
+// A draw its GX method left as a token: inputs, objects and geometry come
+// from the call.
 void native_draw(const GpuDrawInputs* in, const char* kind) {
     const GxDrawObjects* o = hle_gx_trace_objects();
     if (!o || !o->geometry || (!o->count && !o->indirect_va)) return;
-    g_draws.fetch_add(1);
+    count_own(g_draws);
     GpuDraw d;
     d.gx = in;
-    d.gx_render = true;
     d.gx_objects = o;
     d.gx_token = true;
     d.gx_token_kind = kind;
-    d.registers = cp_registers();
-    d.sh = t_regs.sh;
-    d.ctx = t_regs.ctx;
-    d.uconfig = t_regs.uconfig;
     d.index_count = o->count;
     d.instance_count = o->instances ? o->instances : 1;
     d.index_va = o->indexed && o->index_known ? o->index_va : 0;
@@ -529,118 +356,6 @@ void native_draw(const GpuDrawInputs* in, const char* kind) {
     if (!host_gpu_draw(d)) g_draw_failed.fetch_add(1);
 }
 
-// A YEBIS draw's token with the flip on (BBHOST_GX_NATIVE_YEBIS=5): its draw
-// from the inputs its call built, the wrapper's context state completing them
-// (or the register file, for a partial description). False: no draw stored
-// for the token (the flip is off: the draw packet comes next).
-bool yebis_token_draw(std::uint64_t id) {
-    GxYebisDraw yd{};
-    const GpuDrawInputs* yin = hle_gx_yebis_token_draw(id, &yd);
-    if (!yin) return false;
-    g_draws.fetch_add(1);
-    GpuDraw d;
-    d.gx = yin;
-    d.gx_render = true;
-    // Targets, blend, depth and viewport: the wrapper's context state when the
-    // token is complete, else the register file's.
-    d.gx_partial = !yin->complete;
-    d.gx_token = true;
-    d.gx_token_kind = "yebis";
-    d.registers = cp_registers();
-    d.sh = t_regs.sh;
-    d.ctx = t_regs.ctx;
-    d.uconfig = t_regs.uconfig;
-    d.index_count = yd.index_count;
-    d.instance_count = 1;
-    d.index_va = yd.index_va;
-    d.index_type = yd.state_built ? yd.index_type : (t_index_type & 1);
-    if (yd.state_built && !yin->complete && cp_registers()) {
-        hle_gx_wrapper_compare(*yin, yd.index_count, yd.index_va, d.index_type, 1, t_regs.uconfig[0x242], t_regs.sh, t_regs.ctx);
-    }
-    if (!host_gpu_draw(d)) g_draw_failed.fetch_add(1);
-    return true;
-}
-
-void trace_draw(const char* kind, std::uint32_t count, std::uint64_t index_va, std::uint32_t instances = 0,
-                std::uint64_t indirect_va = 0) {
-    const std::uint64_t n = g_draws.fetch_add(1);
-    // BBHOST_TRACE_DRAWKIND=1: the draw opcode, count and index base for the
-    // first draws (tells DRAW_INDEX_2 from DRAW_INDEX_AUTO for a given draw).
-    static const bool trace_kind = [] {
-        const char* e = std::getenv("BBHOST_TRACE_DRAWKIND");
-        return e && e[0] == '1';
-    }();
-    if (trace_kind) {
-        static std::atomic<int> klogs{0};
-        // Only the indexed draws (AUTO draws are fine); dump their first indices.
-        // Gate to the menu frame (flip >= 600) so we sample the title, not boot.
-        if (index_va && hle_video_flip_count() >= 600 && (klogs.load(std::memory_order_relaxed) < 1500 && klogs.fetch_add(1) < 1500)) {
-            const std::uint16_t* p16 = hle_kernel_va_mapped(index_va, 24) ? reinterpret_cast<const std::uint16_t*>(static_cast<std::uintptr_t>(index_va)) : nullptr;
-            host_log("drawkind #%llu %s count=%u index_va=0x%llx itype=%u idx:%u %u %u %u %u %u %u %u %u", static_cast<unsigned long long>(n), kind, count,
-                     static_cast<unsigned long long>(index_va), t_index_type, p16 ? p16[0] : 0, p16 ? p16[1] : 0, p16 ? p16[2] : 0,
-                     p16 ? p16[3] : 0, p16 ? p16[4] : 0, p16 ? p16[5] : 0, p16 ? p16[6] : 0, p16 ? p16[7] : 0, p16 ? p16[8] : 0);
-        }
-    }
-    bool gx_render = false;
-    const GpuDrawInputs* gx = hle_gx_trace_draw(t_packet_op, t_packet_va, count, instances ? instances : t_num_instances,
-                                                t_index_base, t_index_type, t_regs.uconfig[0x242], t_regs.sh, t_regs.ctx,
-                                                &gx_render);
-    // A Scaleform draw token in shadow mode: the packet after it is the draw
-    // the token described; compare the two.
-    if (hle_gx_scaleform_pending()) {
-        hle_gx_scaleform_check(count, index_va, t_index_type & 1, instances ? instances : t_num_instances, t_regs.uconfig[0x242],
-                               t_regs.sh, t_regs.ctx);
-    }
-    if (count || indirect_va) {
-        GpuDraw d;
-        d.gx = gx;
-        d.gx_render = gx && gx_render;
-        d.gx_compare = gx != nullptr && !d.gx_render;  // compare mode only
-        d.gx_objects = hle_gx_trace_objects();
-        d.registers = cp_registers();
-        d.sh = t_regs.sh;
-        d.ctx = t_regs.ctx;
-        d.uconfig = t_regs.uconfig;
-        d.index_count = count;
-        d.instance_count = instances ? instances : (t_num_instances ? t_num_instances : 1);
-        d.index_va = index_va;
-        d.index_type = t_index_type & 1;
-        d.indirect_va = indirect_va;
-        note_gpu_args(indirect_va, 20);
-        // Rendering from GX takes the geometry from the call;
-        // an index buffer the call cannot place keeps the packet's address.
-        const GxDrawObjects* o = d.gx_render ? d.gx_objects : nullptr;
-        if (o && o->geometry && !indirect_va && o->indexed == (index_va != 0)) {
-            d.index_count = o->count;
-            d.instance_count = o->instances;
-            if (o->indexed && o->index_known) {
-                d.index_va = o->index_va;
-                d.index_type = o->index_type;
-            }
-        }
-        if (!host_gpu_draw(d)) g_draw_failed.fetch_add(1);
-    }
-    if (!g_trace_draws || n >= 400) return;
-    const std::uint32_t* sh = t_regs.sh;
-    const std::uint32_t* cx = t_regs.ctx;
-    const std::uint64_t vs = (static_cast<std::uint64_t>(sh[0x49] & 0xff) << 40) | (static_cast<std::uint64_t>(sh[0x48]) << 8);
-    const std::uint64_t ps = (static_cast<std::uint64_t>(sh[0x09] & 0xff) << 40) | (static_cast<std::uint64_t>(sh[0x08]) << 8);
-    host_log("draw #%llu %s count=%u idx=0x%llx type=%u inst=%u prim=%u vs=0x%llx rsrc=%08x/%08x ps=0x%llx rsrc=%08x/%08x",
-             static_cast<unsigned long long>(n), kind, count, static_cast<unsigned long long>(index_va), t_index_type,
-             t_num_instances, t_regs.uconfig[0x242], static_cast<unsigned long long>(vs), sh[0x4a], sh[0x4b],
-             static_cast<unsigned long long>(ps), sh[0x0a], sh[0x0b]);
-    // Render targets: CB_COLORn_* at 0xA318 + n*0x0F: BASE, PITCH, SLICE, VIEW, INFO, ATTRIB, ...
-    for (int t = 0; t < 8; ++t) {
-        const std::uint32_t* c = cx + 0x318 + t * 0x0F;
-        if (!c[0]) continue;
-        host_log("  mrt%d base=%08x pitch=%08x slice=%08x view=%08x info=%08x attrib=%08x", t, c[0], c[1], c[2], c[3], c[4], c[5]);
-    }
-    host_log("  db z_info=%08x stencil_info=%08x z_read=%08x depth_ctl=%08x depth_size=%08x depth_view=%08x render_ctl=%08x",
-             cx[0x10], cx[0x11], cx[0x12], cx[0x200], cx[0x0], cx[0x2], cx[0x0]);
-    host_log("  cb target_mask=%08x shader_mask=%08x blend0=%08x color_ctl=%08x; pa su_sc_mode=%08x cl_clip=%08x vport=%08x/%08x scissor=%08x/%08x; spi ps_in_ctl=%08x vs_out_cfg=%08x ps_input_ena=%08x",
-             cx[0x8E], cx[0x8F], cx[0x1E0], cx[0x202], cx[0x205], cx[0x204], cx[0x10F], cx[0x110], cx[0x0C], cx[0x0D],
-             cx[0x1B6], cx[0x1B1], cx[0x1B3]);
-}
 
 
 std::atomic<std::uint64_t> g_exec_packets{0};
@@ -649,9 +364,6 @@ const bool g_trace = [] {
     const char* e = std::getenv("BBHOST_TRACE_GNM");
     return e && e[0] == '1';
 }();
-// The YEBIS draw a token said was coming, until its DRAW_INDEX_2 is walked.
-thread_local bool t_yebis_pending = false;
-thread_local GxYebisDraw t_yebis_want{};
 std::atomic<std::uint64_t> g_op_hist[256];
 // BBHOST_GX_COST: nanoseconds per opcode. exec is the largest command-processor
 // bucket (3.9 ms a flip) and the ring is 61% register writes, so the question
@@ -684,7 +396,7 @@ struct CpDispatchTimer {
         }
     }
 };
-std::atomic<std::uint64_t> g_token_nops{0};  // NOPs that were host-draw tokens (BBHOST_GX_NATIVE)
+std::atomic<std::uint64_t> g_token_nops{0};  // NOPs that were host-draw tokens
 // A token-shaped NOP (magic, id lo, id hi) with 0 or 1 where its magic belongs
 // and an id next to the last token's is a token whose magic was written over
 // in memory - a label's 1 landing on the game's next round of a command
@@ -955,22 +667,14 @@ const std::uint64_t g_trace_label = [] {
 }();
 std::atomic<std::uint64_t> g_trace_label_writes{0};
 
-// The command buffer the walker is in (t_cb_lo, t_cb_hi). The engine reserves its fences *inside*
-// the command buffer - legal on hardware, where the CP has long since fetched
-// past them by the time the event retires - so writing one while we are still
-// walking would rewrite packets we have not read yet. Those writes are held
-// back and applied when the walk finishes.
-struct DeferredWrite {
-    std::uint64_t va;
-    std::uint64_t value;
-    std::size_t bytes;
-};
-thread_local std::vector<DeferredWrite> t_deferred;
+// The range the command processor is running (t_cb_lo, t_cb_hi). The engine
+// reserves its fences *inside* the command buffer - legal on hardware, where
+// the CP has long since fetched past them by the time the event retires. A
+// write there lands at once - a WAIT_REG_MEM later in the same stream polls
+// it - and changes nothing the command processor runs: it runs the range's
+// program, copied at the submission. Counted, the first few logged.
 std::atomic<std::uint64_t> g_deferred_writes{0};
 
-// Note a fence that lands in the command buffer we are walking. The write
-// itself must still happen at once - a WAIT_REG_MEM later in the same stream
-// polls it - which is why the walker reads a snapshot of the buffer instead.
 bool defer_if_in_command_buffer(std::uint64_t va, const void* src, std::size_t n) {
     if (!t_cb_lo || n > 8 || va + n <= t_cb_lo || va >= t_cb_hi) return false;
     std::uint64_t value = 0;
@@ -978,7 +682,7 @@ bool defer_if_in_command_buffer(std::uint64_t va, const void* src, std::size_t n
     g_deferred_writes.fetch_add(1);
     static std::atomic<int> logs{0};
     if (logs.fetch_add(1) < 6) {
-        host_log("gnm exec: CP write 0x%llx <- %llu (%zu bytes) is inside the command buffer being walked",
+        host_log("gnm exec: CP write 0x%llx <- %llu (%zu bytes) is inside the command buffer being run",
                  static_cast<unsigned long long>(va), static_cast<unsigned long long>(value), n);
     }
     return false;
@@ -1257,265 +961,46 @@ void write_sel(std::uint64_t va, unsigned data_sel, std::uint32_t lo, std::uint3
     }
 }
 
-void execute(const std::uint32_t* cb, std::size_t dwords, int depth);
 void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int depth);
 
-// BBHOST_CP_PROGRAMS (host/host_lists.h) for the job the command processor is in, as its submission built it: 0 for
-// one walked as before (the programs off, or a job not handed over - BBHOST_SYNC_GNM, BBHOST_CP_COPY=0,
-// BBHOST_HOST_LISTS other than 1, BBHOST_CP_CENSUS).
-thread_local int t_job_programs = 0;
-
-// What the command processor still walks, counted where it happens - a range at the top (execute at depth 0), an
-// indirect buffer's callee (deeper), a constant-engine packet stepped (ce_step) - and the programs run in the walk's
-// place, by what each was and why a range or callee was walked instead: with BBHOST_CP_PROGRAMS=1 the proof that
-// nothing is walked. With =2 the compare's findings.
+// What the command processor runs in place of a walk of the game's command buffers (host/cp_handover.h): every range
+// handed over as its list's packets runs as a program, each packet once and in order through execute_packet; a
+// NOP-only range or one of no dword as nothing; an indirect buffer's callee taken from its own list where the call is
+// met; a constant-engine buffer that does nothing outside constant RAM dropped. What has no program - a range, a
+// callee, a constant-engine buffer that does more, a packet whose work needs what the command processor no longer
+// keeps - is counted by kind and why, the first of each kind logged with its first dwords, and not run (g_not_run).
+// The exit report's cp programs line counts both.
 namespace cp_programs {
-// Why a range or a callee has no program: host_lists::Refusal's reasons (no list read as one with more than NOPs of
-// no token), or memory not mapped.
-constexpr int kWhyUnmapped = host_lists::kRefusals, kWhys = host_lists::kRefusals + 1;
-const char* why_name(int why) {
-    return why == host_lists::kRefNoList ? "no list, and more than NOPs of no token" : why == kWhyUnmapped ? "not mapped" : host_lists::refusal_name(why);
-}
-enum Differ : int { kDfExtra, kDfPacket, kDfMissing, kDfConstantEngine, kDfKinds };
-const char* const kDfName[kDfKinds] = {"a packet acted on that the program does not hold", "a packet other than the program's",
-                                       "the program's packets left at the walk's end",
-                                       "a packet a dropped constant-engine buffer would not have done"};
 struct Counts {
-    std::atomic<std::uint64_t> walked_ranges{0}, walked_calls{0}, ce_stepped{0};
-    std::atomic<std::uint64_t> ranges{0}, items{0}, nops{0}, empty{0}, range_why[kWhys] = {};
-    std::atomic<std::uint64_t> calls{0}, call_items{0}, call_nops{0}, call_why[kWhys] = {};
-    std::atomic<std::uint64_t> ce_dropped{0}, ce_kept{0}, ce_kept_after{0}, de_dumps{0};
-    std::atomic<std::uint64_t> agree_ranges{0}, agree_items{0}, agree_nops{0}, agree_calls{0}, agree_call_items{0}, ce_watched{0};
-    std::atomic<std::uint64_t> differ[2][kDfKinds] = {};
+    std::atomic<std::uint64_t> ranges{0}, items{0}, nops{0}, empty{0};
+    std::atomic<std::uint64_t> calls{0}, call_items{0}, call_nops{0};
+    std::atomic<std::uint64_t> ce_dropped{0};
 };
 Counts g;
-std::atomic<int> g_said_walk{0}, g_said_call{0}, g_said_differ{0};
-// Once a constant-engine buffer is kept (it does more than write its constant RAM), or a constant-RAM dump is met in
-// the draw engine's stream, every later buffer is kept: what lands in constant RAM is then there for each later dump.
-std::atomic<bool> g_ce_keep_all{false};
-
-// The compare (=2): the program the walk at each depth is checked against - its packets from `at` to `end` (a NOP-only
-// range's: none) - and whether the constant-engine buffer stepped now is one its submission found inert.
-struct Expect {
-    const list_token::RunItem* begin = nullptr;
-    const list_token::RunItem* at = nullptr;
-    const list_token::RunItem* end = nullptr;
-    bool on = false, nops = false;
-};
-thread_local Expect t_expect[5];
-thread_local bool t_ce_watch = false;
-
-void differ(int depth, Differ why, std::uint32_t op) {
-    g.differ[depth ? 1 : 0][why].fetch_add(1, std::memory_order_relaxed);
-    if (g_said_differ.fetch_add(1, std::memory_order_relaxed) >= 16) return;
-    const Expect& e = t_expect[depth];
-    host_log("cp programs (compare): %s: %s (packet %lld of %lld, opcode 0x%02x), flip %llu",
-             why == kDfConstantEngine ? "a constant-engine buffer" : depth ? "an indirect buffer's callee" : "a range", kDfName[why],
-             static_cast<long long>(e.at - e.begin), static_cast<long long>(e.end - e.begin), op,
-             static_cast<unsigned long long>(hle_video_flip_count()));
-}
-void expect_begin(int depth, const list_token::RunItem* at, const list_token::RunItem* end, bool nops) {
-    t_expect[depth] = {at, at, end, true, nops};
-}
-// A packet the walk meets (`p`: its header, then `n` dwords of body): one it acts on is the program's next, whole.
-void expect_packet(int depth, const std::uint32_t* p, std::uint32_t op, std::size_t n) {
-    Expect& e = t_expect[depth];
-    if (!host_lists::acted_on(op, p + 1, n)) return;
-    if (e.at == e.end || e.at->n != n + 1 || std::memcmp(e.at->packet, p, 4 * (n + 1)) != 0) {
-        differ(depth, e.at == e.end ? kDfExtra : kDfPacket, op);
-        e.on = false;
-        return;
-    }
-    ++e.at;
-}
-void expect_end(int depth) {
-    Expect& e = t_expect[depth];
-    if (e.on && e.at != e.end) {
-        differ(depth, kDfMissing, 0);
-    } else if (e.on && depth) {
-        g.agree_calls.fetch_add(1, std::memory_order_relaxed);
-        g.agree_call_items.fetch_add(static_cast<std::uint64_t>(e.end - e.begin), std::memory_order_relaxed);
-    } else if (e.on && e.nops) {
-        g.agree_nops.fetch_add(1, std::memory_order_relaxed);
-    } else if (e.on) {
-        g.agree_ranges.fetch_add(1, std::memory_order_relaxed);
-        g.agree_items.fetch_add(static_cast<std::uint64_t>(e.end - e.begin), std::memory_order_relaxed);
-    }
-    e = {};
-}
+cp_handover::NotRun g_not_run;
 }  // namespace cp_programs
 
-// An indirect buffer's callee as its list's packets (BBHOST_CP_PROGRAMS), taken where the call is met: their copy and
-// the program over it - what its walk is compared with (=2); none when it has no list and holds only NOPs of no token.
-struct Call {
-    std::vector<std::uint8_t> copy;
-    std::vector<list_token::RunItem> items;
-    bool compare = false, nops = false;
-};
-bool call_program(std::uint64_t va, std::size_t dw, int depth, Call* call);
-
-// The constant engine is a second command stream (the CCB) that runs ahead of
-// the draw engine: it fills a ring of constant buffers and dumps them into
-// memory, and the two streams keep in step through a pair of counters -
-// WaitOnCeCounter holds the draw engine back until the CE has produced the next
-// buffer, WaitOnDeCounterDiff holds the CE back so it cannot overwrite a buffer
-// the draws have not consumed. Walking the whole CCB first (what we did) made
-// every draw read whatever the CE wrote last.
-struct CeFrame {
-    const std::uint32_t* cb;
-    std::size_t left;  // dwords
-};
-thread_local std::vector<CeFrame> t_ce_stack;
-thread_local std::uint32_t t_ce_count = 0, t_de_count = 0;
-
-// BBHOST_CE_HISTORY=1 (diagnostic): the recent constant-engine packets on this
-// CP thread, so a draw can ask which DumpConstRam produced the resource table
-// it reads and which WriteConstRam packets filled that part of const RAM
-// (hle_gnm_explain_table).
-const bool g_ce_history = [] {
-    const char* e = std::getenv("BBHOST_CE_HISTORY");
-    return e && e[0] == '1';
-}();
-struct CeRecord {
-    std::uint64_t seq = 0, dst = 0;
-    std::uint32_t off = 0, bytes = 0, ce = 0, de = 0;
-    std::uint32_t head[4]{};
-    bool dump = false;
-};
-constexpr std::size_t kCeHistory = 16384;
-thread_local std::vector<CeRecord> t_ce_history;
-thread_local std::uint64_t t_ce_seq = 0;
-
-void note_ce(bool dump, std::uint64_t dst, std::uint32_t off, std::size_t bytes, const std::uint8_t* data) {
-    if (!g_ce_history) return;
-    if (t_ce_history.empty()) t_ce_history.resize(kCeHistory);
-    CeRecord& r = t_ce_history[t_ce_seq % kCeHistory];
-    r.seq = t_ce_seq++;
-    r.dst = dst;
-    r.off = off;
-    r.bytes = static_cast<std::uint32_t>(bytes);
-    r.ce = t_ce_count;
-    r.de = t_de_count;
-    r.dump = dump;
-    std::memset(r.head, 0, sizeof(r.head));
-    std::memcpy(r.head, data, std::min<std::size_t>(bytes, sizeof(r.head)));
-}
-
-// Runs one constant-engine packet. false when the stream is blocked on the draw
-// engine or exhausted.
-bool ce_step() {
-    while (!t_ce_stack.empty()) {
-        CeFrame& f = t_ce_stack.back();
-        if (f.left == 0) {
-            t_ce_stack.pop_back();
-            continue;
-        }
-        const std::uint32_t hdr = f.cb[0];
-        const unsigned type = hdr >> 30;
-        if (type != 3) {
-            const std::size_t adv = type == 2 ? 1u : 2u + ((hdr >> 16) & 0x3fff);
-            if (adv > f.left) {
-                f.left = 0;
-                continue;
-            }
-            f.cb += adv;
-            f.left -= adv;
-            continue;
-        }
-        const std::uint32_t op = (hdr >> 8) & 0xff;
-        const std::size_t n = static_cast<std::size_t>((hdr >> 16) & 0x3fff) + 1;
-        if (1 + n > f.left) {
-            f.left = 0;
-            continue;
-        }
-        const std::uint32_t* b = f.cb + 1;
-        if (op == kWaitOnDeCounterDiff) {
-            const std::uint32_t diff = b[0];
-            if (diff && (t_de_count - t_ce_count) >= diff) return false;  // leave it to retry
-        }
-        f.cb += 1 + n;
-        f.left -= 1 + n;
-        cp_programs::g.ce_stepped.fetch_add(1, std::memory_order_relaxed);
-        if (cp_programs::t_ce_watch && !host_lists::ce_inert_packet(op, b, n)) {
-            cp_programs::differ(0, cp_programs::kDfConstantEngine, op);
-            cp_programs::t_ce_watch = false;
-        }
-        if (op == kIndirectBufferConst || op == kIndirectBuffer) {
-            if (n >= 3) {
-                const std::uint64_t va = gpu_va(b[0], b[1]);
-                const std::size_t dw = b[2] & 0xfffff;
-                if (dw && t_ce_stack.size() < 8 && hle_kernel_va_mapped(va, dw * 4)) {
-                    t_ce_stack.push_back({reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(va)), dw});
-                }
-            }
-            return true;
-        }
-        t_cur_op = op;
-        t_in_ce = true;
-        execute_packet(op, b, n, 1);
-        t_in_ce = false;
-        return true;
+// The first dwords at `p` (mapped), for a log line.
+std::string first_dwords(const void* p, std::size_t bytes, std::size_t most) {
+    std::string out;
+    const auto* w = static_cast<const std::uint32_t*>(p);
+    char b[12];
+    for (std::size_t k = 0; k < bytes / 4 && k < most; ++k) {
+        std::snprintf(b, sizeof(b), " %08x", w[k]);
+        out += b;
     }
-    return false;
+    return out;
 }
 
-// BBHOST_CP_CENSUS=1: what the command processor still walks,
-// by packet type and dwords, with the NOP payloads (our tokens and Gnmx's
-// markers) told apart by their magic.
-extern const bool g_cp_census = [] {
-    const char* e = std::getenv("BBHOST_CP_CENSUS");
-    return e && e[0] == '1';
-}();
-std::mutex g_census_dispatch_mu;
-struct DispatchCensusKey {
-    std::uint8_t cls;
-    std::uint64_t caller;
-    std::string program;
-    bool operator<(const DispatchCensusKey& o) const { return std::tie(cls, caller, program) < std::tie(o.cls, o.caller, o.program); }
-};
-std::map<DispatchCensusKey, std::uint64_t> g_census_dispatches;
-std::atomic<std::uint64_t> g_census_dma[kCdKinds] = {}, g_census_dma_bytes[kCdKinds] = {};
-std::map<std::pair<int, std::uint64_t>, std::uint64_t> g_census_dma_callers;  // (kind, emitter caller) -> packets, under g_census_dispatch_mu
-const char* const kDispatchClassName[kDcClasses] = {"none", "fill (no shader)", "render-target copy (no shader)", "image copy shader",
-                                                    "buffer-to-image shader", "fill shader (not a target)", "copy shader (as memory)",
-                                                    "shader", "failed"};
-const char* const kCensusDmaName[kCdKinds] = {"fill clearing a render target", "fill of a GX resource", "fill of other memory",
-                                              "copy into a GX resource", "copy into other memory", "into a register (a prefetch)",
-                                              "through GDS", "counter word"};
-void census_dispatch(std::uint64_t packet_va) {
-    const char* program = nullptr;
-    const GpuDispatchClass cls = host_gpu_last_dispatch_class(&program);
-    const std::uint64_t caller = hle_gx_emitter_caller(packet_va);
-    std::lock_guard<std::mutex> lk(g_census_dispatch_mu);
-    if (g_census_dispatches.size() < 4096) ++g_census_dispatches[{static_cast<std::uint8_t>(cls), caller, program ? program : "-"}];
+// A packet a program carries whose work needs what the command processor no longer keeps: counted, the first one
+// logged with its first dwords, not run.
+void not_run_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, const char* what) {
+    if (!cp_programs::g_not_run.packet(op)) return;
+    host_log("cp programs: a packet not run - %s (opcode 0x%02x, %zu dwords, flip %llu):%s; each one counted on the exit line", what, op, n + 1,
+             static_cast<unsigned long long>(hle_video_flip_count()), first_dwords(b - 1, (n + 1) * 4, 8).c_str());
 }
-void census_dma(CensusDma kind, std::size_t bytes) {
-    g_census_dma[kind].fetch_add(1, std::memory_order_relaxed);
-    g_census_dma_bytes[kind].fetch_add(bytes, std::memory_order_relaxed);
-    const std::uint64_t caller = hle_gx_emitter_caller(census_guest_va(t_packet_va));
-    std::lock_guard<std::mutex> lk(g_census_dispatch_mu);
-    if (g_census_dma_callers.size() < 1024) ++g_census_dma_callers[{static_cast<int>(kind), caller}];
-}
-std::atomic<std::uint64_t> g_census_packets[0x100] = {}, g_census_dwords[0x100] = {};
-std::mutex g_census_mu;
-std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>> g_census_nops;  // magic -> {packets, dwords}
 
-std::atomic<std::uint64_t> g_census_ctx_reg[0x1000] = {};
-void census_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n) {
-    g_census_packets[op & 0xff].fetch_add(1, std::memory_order_relaxed);
-    g_census_dwords[op & 0xff].fetch_add(n + 1, std::memory_order_relaxed);
-    if ((op == kSetContextReg || op == kSetUconfigReg) && n >= 1 && b[0] < 0x1000) {
-        g_census_ctx_reg[b[0]].fetch_add(n, std::memory_order_relaxed);
-    }
-    if (op != kNop) return;
-    const std::uint32_t magic = n >= 1 ? b[0] : 0;
-    std::lock_guard<std::mutex> lk(g_census_mu);
-    if (g_census_nops.size() < 64 || g_census_nops.count(magic)) {
-        auto& e = g_census_nops[magic];
-        ++e.first;
-        e.second += n + 1;
-    }
-}
+void call_program(std::uint64_t va, std::size_t dw, int depth);
 
 // The next draw tokens after this packet in the stream, a
 // few packets on: the slot of the last and the records of the first are
@@ -1553,8 +1038,7 @@ void lookahead_tokens(const std::uint32_t* p) {
         if (p + 1 + cnt > end) break;
         // The middleware's draws drawn from their records (stage 7: YEBIS's, Scaleform's) sit in the same slots.
         if (((hdr >> 8) & 0xff) == kNop && cnt >= 3 &&
-            (p[1] == kGxNativeMagic || (mw && p[1] == kGxScaleformMagic && mw_native::sf_objects()) ||
-             (mw && p[1] == kGxYebisMagic && mw_native::yebis_objects()))) {
+            (p[1] == kGxNativeMagic || (mw && (p[1] == kGxScaleformMagic || p[1] == kGxYebisMagic)))) {
             const std::uint64_t id = p[2] | (static_cast<std::uint64_t>(p[3]) << 32);
             if (depth == 3) hle_gx_native_prefetch_at(id, found);
             else hle_gx_native_prefetch(id, found == 0);
@@ -1914,10 +1398,12 @@ void gds_dma(const std::uint32_t* b, unsigned src_sel, unsigned dst_sel, std::si
     gds_log_once(other_logs, "gnm exec: DMA_DATA from select %llu to select %llu through GDS is not a counter's move: dropped", src_sel, dst_sel);
 }
 
-// An occlusion query's begin: its 128-byte block zeroed on the GPU's timeline,
-// in stream order - after the dumps of the block's last query, before this
-// one's - as the DMA_DATA fill that did it went there behind the barrier
-// before it. The CP's own writes after it go there too (cp_write_after_waits).
+// An occlusion query's begin where the GPU writes the counts
+// (host_gpu_zpass_begin says no: BBHOST_OCCLUSION_LANDED=0, or the labels are
+// GPU fills): its 128-byte block zeroed on the GPU's timeline, in stream order
+// - after the dumps of the block's last query, before this one's - as the
+// DMA_DATA fill that did it went there behind the barrier before it. The CP's
+// own writes after it go there too (cp_write_after_waits).
 // Where the block is not in imported memory, on the CPU as the fill did.
 std::atomic<std::uint64_t> g_query_tokens[3] = {}, g_query_resets_cpu{0};
 void query_reset(std::uint64_t block) {
@@ -2078,8 +1564,8 @@ void segment_give_back(std::uint64_t id) {
     const bool timed = (++t_seg_skip_seq & 15) == 0;
     const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool ok = hle_gx_native_skip(id);
-    if (!ok && hle_gx_native_token(id, t_regs.sh, t_regs.ctx)) hle_gx_native_release();
-    g_draws.fetch_add(1);
+    if (!ok && hle_gx_native_token(id)) hle_gx_native_release();
+    count_own(g_draws);
     host_gpu_segment_skipped(
         timed ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()) + 1 : 0, !ok);
 }
@@ -2199,14 +1685,9 @@ std::uint32_t run_following(const std::uint32_t* p, const GpuDrawInputs& first, 
                 if (o->geometry && o->count) {
                     GpuDraw d;
                     d.gx = in;
-                    d.gx_render = true;
                     d.gx_objects = o;
                     d.gx_token = true;
                     d.gx_token_kind = "native";
-                    d.registers = cp_registers();
-                    d.sh = t_regs.sh;
-                    d.ctx = t_regs.ctx;
-                    d.uconfig = t_regs.uconfig;
                     d.index_count = o->count;
                     d.instance_count = o->instances ? o->instances : 1;
                     d.index_va = o->indexed && o->index_known ? o->index_va : 0;
@@ -2250,7 +1731,7 @@ void run_commit_after(const std::uint32_t* p, const GpuDrawInputs& first) {
         list_resolve::report_commit();
         return;
     }
-    g_draws.fetch_add(draws.size());
+    count_own(g_draws, draws.size());
     if (failed) g_draw_failed.fetch_add(failed);
     list_resolve::run_set(following);
     list_resolve::note_commit(following + 1,
@@ -2260,10 +1741,7 @@ void run_commit_after(const std::uint32_t* p, const GpuDrawInputs& first) {
 }
 
 void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int depth) {
-    t_packet_va = reinterpret_cast<std::uintptr_t>(b) - 4;
-    t_packet_op = op;
     t_next_packet = b + n;
-    if (g_cp_census) census_packet(op, b, n);
     if (list_resolve::on()) note_list_packet(op, b, n);
     if (gxvk_lists::census()) gxvk_lists::cp_packet(list_split_of(op, b, n));
     switch (op) {
@@ -2322,50 +1800,19 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             host_gpu_set_predication(gpu_va(b[0] & ~0xfu, b[1] & 0xff), (b[1] >> 16) & 7, ((b[1] >> 8) & 1) != 0, (b[1] >> 31) != 0);
             break;
         }
-        case kWriteConstRam: {
-            // [0] byte offset into const RAM, [1..] payload
-            if (n < 2) break;
-            const std::uint32_t off = b[0] & 0xffff;
-            const std::size_t bytes = static_cast<std::size_t>(n - 1) * 4;
-            if (off + bytes <= kConstRamBytes) {
-                std::memcpy(t_const_ram + off, &b[1], bytes);
-                note_ce(false, 0, off, bytes, t_const_ram + off);
-            }
+        case kDumpConstRam:
+            // Constant RAM into memory, in the draw engine's stream: no constant engine has filled it.
+            not_run_packet(op, b, n, "a constant-RAM dump in the draw engine's stream");
             break;
-        }
-        case kDumpConstRam: {
-            // [0] byte offset, [1] dwords, [2] addr_lo, [3] addr_hi
-            if (n < 4) break;
-            const std::uint32_t off = b[0] & 0xffff;
-            const std::size_t bytes = static_cast<std::size_t>(b[1] & 0x7fff) * 4;
-            if (!bytes || off + bytes > kConstRamBytes) break;
-            const std::uint64_t dst = gpu_va(b[2], b[3]);
-            // Does the constant engine fill holes in the draw stream itself?
-            warn_if_over_command_buffer("const-RAM dump", dst, bytes);
-            note_ce(true, dst, off, bytes, t_const_ram + off);
-            // The native binder replaces this round trip with a copy straight
-            // out of YEBIS's resource array, which rests on constant RAM being
-            // a mirror of it. BBHOST_YEBIS_BIND_VERIFY=1 checks that here.
-            if (yebis_bind::verifying()) {
-                yebis_bind::check_dump(off, t_const_ram + off, static_cast<std::uint32_t>(bytes));
-            }
-            cp_write(dst, t_const_ram + off, bytes);
-            break;
-        }
+        case kWriteConstRam:
         case kIncrementCeCounter:
-            ++t_ce_count;
-            break;
         case kIncrementDeCounter:
-            ++t_de_count;
-            break;
         case kWaitOnCeCounter:
-            // The draw engine waits for the constant engine to get ahead: pull
-            // the CE stream forward until it does, or until it blocks on us.
-            while (t_ce_count <= t_de_count && ce_step()) {
-            }
-            break;
         case kWaitOnDeCounterDiff:
-            break;  // handled by ce_step() in the CE stream
+            // The constant engine's packets in the draw engine's stream: its counters and waits, a write of its RAM. No
+            // constant engine runs - a constant-engine buffer that does more than write its constant RAM is not run
+            // (host/cp_handover.h) - so there is nothing for them to do.
+            break;
         case kEventWriteEos: {
             // [0] event, [1] addr_lo, [2] addr_hi[15:0] | cmd[31:29], [3] data.
             // cmd 2 (signal fence) writes the 32-bit data when the event
@@ -2434,7 +1881,6 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     }
                 }
                 if (src_sel == 1 || dst_sel == 1) {
-                    if (g_cp_census) census_dma(kCdGds, bytes);
                     gds_dma(b, src_sel, dst_sel, bytes);
                     break;
                 }
@@ -2443,14 +1889,10 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     if (logs.fetch_add(1) < 4) host_log("gnm exec: DMA_DATA to select %u (reserved) dropped", dst_sel);
                     break;
                 }
-                // DAS (bit 27 of the command): the destination is a register -
-                // Gnm's shader prefetch reads the program through L2 into one.
-                if (g_cp_census && ((b[5] >> 27) & 1)) census_dma(kCdRegister, bytes);
                 // Into or out of a GDS counter's word: on the GPU's timeline,
                 // where the word's value is (CopyStructureCount, a reset).
                 if (host_gpu_gds_counters() && (covers_counter_word(dst, bytes) || (src_sel != 2 && covers_counter_word(gpu_va(b[1], b[2]), bytes)))) {
                     const bool ok = src_sel == 2 ? host_gpu_counter_fill(dst, b[1], bytes) : host_gpu_counter_copy(dst, gpu_va(b[1], b[2]), bytes);
-                    if (ok && g_cp_census) census_dma(kCdCounter, bytes);
                     if (ok) {
                         for (std::size_t k = 0; k + 4 <= bytes && k < 64; k += 4) note_counter_given(dst + k);
                         (src_sel == 2 ? g_counter_writes : g_counter_reads).fetch_add(1, std::memory_order_relaxed);
@@ -2481,10 +1923,6 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                             host_log("gnm exec: DMA fill 0x%llx %zu bytes with 0x%08x", static_cast<unsigned long long>(dst), bytes, b[1]);
                         }
                         const bool target = host_gpu_clear_target(dst, b[1], bytes);
-                        if (g_cp_census) {
-                            GxResourceInfo info;
-                            census_dma(target ? kCdFillTarget : gx_resource_at(dst, bytes, &info) ? kCdFillResource : kCdFillMemory, bytes);
-                        }
                         if (!target) {
                             // After a passed wait: the words on the GPU's timeline (cp_write_after_waits).
                             thread_local std::vector<std::uint32_t> words;
@@ -2503,10 +1941,6 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     }
                 } else if (src_sel == 0 || src_sel == 3) {
                     const std::uint64_t src = gpu_va(b[1], b[2]);
-                    if (g_cp_census && !((b[5] >> 27) & 1)) {
-                        GxResourceInfo info;
-                        census_dma(gx_resource_at(dst, bytes, &info) ? kCdCopyResource : kCdCopy, bytes);
-                    }
                     warn_if_over_command_buffer("DMA copy", dst, bytes);
                     if (hle_kernel_va_mapped(src, bytes) && hle_kernel_va_mapped(dst, bytes)) {
                         // After a passed wait: the bytes on the GPU's timeline
@@ -2541,20 +1975,23 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     host_log("gnm exec: IB lo=0x%08x hi=0x%08x size=0x%08x", b[0], n > 1 ? b[1] : 0u, n > 2 ? b[2] : 0u);
                 }
             }
-            if (n >= 3 && depth < 4) {
+            if (n >= 3) {
+                // The callee's packets from its list, taken here, run as a program (host/cp_handover.h); one with none
+                // is counted and not run.
                 const std::uint64_t va = gpu_va(b[0], b[1]);
                 const std::size_t dw = b[2] & 0xfffffu;
-                if (hle_kernel_va_mapped(va, dw * 4)) {
-                    // BBHOST_CP_PROGRAMS: the callee's packets from its list, taken here - run in place of its walk
-                    // (=1), or what its walk is compared with (=2).
-                    Call call;
-                    if (t_job_programs && call_program(va, dw, depth, &call)) break;
-                    if (host_lists::g_mode == 2) host_lists::shadow_push(va, dw * 4);
-                    if (call.compare) cp_programs::expect_begin(depth + 1, call.items.data(), call.items.data() + call.items.size(), call.nops);
-                    execute(reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(va)), dw, depth + 1);
-                    if (call.compare) cp_programs::expect_end(depth + 1);
-                    if (host_lists::g_mode == 2) host_lists::shadow_pop();
+                if (!dw) break;
+                const int why = depth >= 4 ? cp_handover::kTooDeep : !hle_kernel_va_mapped(va, dw * 4) ? cp_handover::kUnmapped : -1;
+                if (why >= 0) {
+                    if (cp_programs::g_not_run.callee(why)) {
+                        host_log("cp programs: an indirect buffer's callee not run - %s (0x%llx, %zu dwords, at depth %d, flip %llu); "
+                                 "each one counted on the exit line",
+                                 cp_handover::why_name(why), static_cast<unsigned long long>(va), dw, depth + 1,
+                                 static_cast<unsigned long long>(hle_video_flip_count()));
+                    }
+                    break;
                 }
+                call_program(va, dw, depth);
             }
             break;
         case kWaitRegMem: {
@@ -2702,151 +2139,19 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             }
             break;
         }
-        case kSetShReg:
-            // The SH registers stay while dispatch packets can run: a dispatch
-            // from its packet takes its program, thread counts and user data
-            // from them. With dispatch tokens those are only the fallbacks
-            // (gx-dispatch: fallbacks by reason). The graphics stages' are kept
-            // with them as they always were: the tessellation paths still read
-            // a few (render.cpp, d.sh) for a draw without records.
-            if (!cp_registers() && !cp_dispatch_packets()) {
-                g_register_dwords_skipped.fetch_add(n, std::memory_order_relaxed);
-                break;
-            }
-            if (n >= 2 && b[0] < 0x400) {
-                for (std::size_t k = 1; k < n && b[0] + k - 1 < 0x400; ++k) {
-                    t_regs.sh[b[0] + k - 1] = b[k];
-                    // Checks: which packet last wrote each compute user-data slot.
-                    const std::uint32_t slot = b[0] + static_cast<std::uint32_t>(k) - 1;
-                    if (slot >= 0x240 && slot < 0x250 && hle_gx_dispatch_shadow()) {
-                        const std::uint32_t i = slot - 0x240;
-                        t_cs_writers.header[i] = b[-1];
-                        t_cs_writers.marker[i] = t_packet_va >= 8 && hle_kernel_va_mapped(t_packet_va - 8, 8)
-                                                     ? reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(t_packet_va - 8))[1]
-                                                     : 0;
-                        t_cs_writers.packet[i] = t_packet_va;
-                        t_cs_writers.buffer[i] = t_cb_lo;
-                        t_cs_writers.ce[i] = t_in_ce;
-                    }
-                }
-            }
-            break;
-        case kSetContextReg:
-            if (!cp_registers()) {
-                g_register_dwords_skipped.fetch_add(n, std::memory_order_relaxed);
-                break;
-            }
-            if (n >= 2 && b[0] < 0x1000) {
-                for (std::size_t k = 1; k < n && b[0] + k - 1 < 0x1000; ++k) t_regs.ctx[b[0] + k - 1] = b[k];
-            }
-            break;
-        case kSetUconfigReg:
-            if (!cp_registers()) {
-                g_register_dwords_skipped.fetch_add(n, std::memory_order_relaxed);
-                break;
-            }
-            if (n >= 2 && b[0] < 0x400) {
-                for (std::size_t k = 1; k < n && b[0] + k - 1 < 0x400; ++k) t_regs.uconfig[b[0] + k - 1] = b[k];
-            }
-            break;
-        case kIndexType:
-            if (n >= 1) t_index_type = b[0];
-            break;
-        case kNumInstances:
-            if (n >= 1) t_num_instances = b[0];
-            break;
-        case kIndexBase:
-            if (n >= 2) t_index_base = gpu_va(b[0], b[1]);
-            break;
-        case kIndexBufferSize:
-            if (n >= 1) t_index_size = b[0];
-            break;
-        case kDrawIndex2:
-            // [0] max_size, [1] index_base_lo, [2] index_base_hi, [3] index_count, [4] draw_initiator
-            if (n >= 5) {
-                if (t_yebis_pending) {
-                    t_yebis_pending = false;
-                    hle_gx_yebis_drew(b[3], gpu_va(b[1], b[2]), t_yebis_want);
-                    hle_gx_yebis_check(t_regs.sh);
-                }
-                if (drop_draw_packet(kDropIndex2, b[3])) break;
-                trace_draw("DRAW_INDEX_2", b[3], gpu_va(b[1], b[2]));
-            }
-            break;
         case kDrawIndexAuto:
-            // [0] index_count, [1] draw_initiator
-            if (n >= 2 && !drop_draw_packet(kDropAuto, b[0])) trace_draw("DRAW_INDEX_AUTO", b[0], 0);
-            break;
+        case kDrawIndex2:
         case kDrawIndexOffset2:
-            // [0] max_size, [1] index_offset, [2] index_count, [3] draw_initiator
-            if (n >= 4) {
-                if (g_trace_draws) {
-                    static std::atomic<int> logs{0};
-                    if (logs.fetch_add(1) < 12) {
-                        const std::uint64_t base = t_index_base;
-                        const auto* p16 = reinterpret_cast<const std::uint16_t*>(static_cast<std::uintptr_t>(base));
-                        host_log("draw_index_offset_2: base=0x%llx size=%u offset=%u count=%u type=%u max=%u; u16 at base: %u %u %u %u %u %u %u %u %u %u %u %u",
-                                 static_cast<unsigned long long>(base), t_index_size, b[1], b[2], t_index_type, b[0],
-                                 p16[0], p16[1], p16[2], p16[3], p16[4], p16[5], p16[6], p16[7], p16[8], p16[9], p16[10], p16[11]);
-                    }
-                }
-                if (drop_draw_packet(kDropOffset2, b[2])) break;
-                trace_draw("DRAW_INDEX_OFFSET_2", b[2], t_index_base + static_cast<std::uint64_t>(b[1]) * ((t_index_type & 1) ? 4 : 2));
-            }
+        case kDrawIndirect:
+        case kDrawIndexIndirect:
+            // A draw packet: every GX draw is a token, and no register file is kept for a packet to draw from.
+            not_run_packet(op, b, n, "a draw packet");
             break;
-        case kDispatchDirect: {
-            // [0] dim_x, [1] dim_y, [2] dim_z, [3] dispatch_initiator
-            CpDispatchTimer timer(0);
-            if (n >= 3) run_dispatch("DISPATCH_DIRECT", b[0], b[1], b[2]);
+        case kDispatchDirect:
+        case kDispatchIndirect:
+            // A dispatch packet: dispatches are tokens (gx-dispatch: fallbacks by reason), and no register file is kept.
+            not_run_packet(op, b, n, "a dispatch packet");
             break;
-        }
-        case kSetBase:
-            // [0] base_index[3:0], [1] addr_lo, [2] addr_hi[15:0]. Index 1 is
-            // the indirect draw/dispatch argument table.
-            if (n >= 3) t_indirect_base = gpu_va(b[1], b[2]);
-            break;
-        case kDispatchIndirect: {
-            // [0] byte offset from the SET_BASE table, [1] dispatch_initiator.
-            // The dimensions come from memory: {x, y, z}.
-            CpDispatchTimer timer(0);
-            if (n < 1 || !t_indirect_base) break;
-            const std::uint64_t args = t_indirect_base + b[0];
-            if (!hle_kernel_va_mapped(args, 12)) break;
-            const auto* a = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(args));
-            indirect_log("DISPATCH_INDIRECT", args, a, 3);
-            run_dispatch("DISPATCH_INDIRECT", a[0], a[1], a[2], args);
-            break;
-        }
-        case kDrawIndirect: {
-            // [0] byte offset, [1] base_vtx SGPR, [2] start_inst SGPR, [3] initiator.
-            // Arguments in memory: {vertex_count, instances, start_vertex, start_instance}.
-            if (n < 4 || !t_indirect_base) break;
-            const std::uint64_t args = t_indirect_base + b[0];
-            if (!hle_kernel_va_mapped(args, 16)) break;
-            const auto* a = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(args));
-            indirect_log("DRAW_INDIRECT", args, a, 4);
-            if (drop_draw_packet(kDropIndirect, a[0])) break;
-            // The CP writes the two locations into the VS user data; a
-            // location of 0 means none (GX passes 0 for both).
-            if ((b[1] & 0xffff) && (b[1] & 0xffff) < 16) t_regs.sh[0x4C + (b[1] & 0xffff)] = a[2];
-            if ((b[2] & 0xffff) && (b[2] & 0xffff) < 16) t_regs.sh[0x4C + (b[2] & 0xffff)] = a[3];
-            trace_draw("DRAW_INDIRECT", a[0], 0, a[1], args);
-            break;
-        }
-        case kDrawIndexIndirect: {
-            // Arguments: {index_count, instances, start_index, base_vertex, start_instance}.
-            if (n < 4 || !t_indirect_base) break;
-            const std::uint64_t args = t_indirect_base + b[0];
-            if (!hle_kernel_va_mapped(args, 20)) break;
-            const auto* a = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(args));
-            indirect_log("DRAW_INDEX_INDIRECT", args, a, 5);
-            if (drop_draw_packet(kDropIndexIndirect, a[0])) break;
-            if ((b[1] & 0xffff) && (b[1] & 0xffff) < 16) t_regs.sh[0x4C + (b[1] & 0xffff)] = a[3];
-            if ((b[2] & 0xffff) && (b[2] & 0xffff) < 16) t_regs.sh[0x4C + (b[2] & 0xffff)] = a[4];
-            // firstIndex lives in the GPU args; bind the whole index buffer.
-            trace_draw("DRAW_INDEX_INDIRECT", a[0], t_index_base, a[1], args);
-            break;
-        }
         case kNop:
             note_token_shape(b, n);
             // A GX pipeline drain, as a barrier token: the wait it was.
@@ -2862,7 +2167,10 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 const std::uint64_t block = (b[1] & ~7u) | (static_cast<std::uint64_t>(b[2]) << 32);
                 const unsigned kind = b[1] & 3;
                 g_query_tokens[kind < 3 ? kind : 2].fetch_add(1, std::memory_order_relaxed);
-                if (kind == 0) query_reset(block);
+                if (kind == 0) {
+                    if (host_gpu_zpass_begin(block)) break;  // the host clears the block and writes the count behind the submission
+                    query_reset(block);
+                }
                 zpass_dump(kind == 1 ? block + 8 : block, false);
                 break;
             }
@@ -2880,9 +2188,9 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                     list_token::cp_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), n >= 4 ? b[3] : 0, n >= 5 ? b[4] : ~0u);
                 break;
             }
-            // BBHOST_GX_NATIVE: a GX draw's host-draw token.
+            // A GX draw's host-draw token.
             if (n >= 3 && b[0] == kGxNativeMagic) {
-                g_token_nops.fetch_add(1, std::memory_order_relaxed);
+                count_own(g_token_nops);
                 if (gxvk_lists::times() && gxvk_lists::splice()) host_gpu_lists_arrival(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
                 // A draw stored while the pool rested was never the pool's - no segment, no commit, no pool thread
                 // on its slot - so none of the pool's checks (a spliced segment's members were all fed).
@@ -2891,7 +2199,7 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 // Stage 4b.2: a spliced segment's member, or the first member of a segment spliced here.
                 if (gxvk_lists::segments() && fed && segment_token(b, n)) break;
                 lookahead_tokens(b + n);
-                const GpuDrawInputs* in = hle_gx_native_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), t_regs.sh, t_regs.ctx);
+                const GpuDrawInputs* in = hle_gx_native_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
                 if (in && list_resolve::census()) {
                     if (const GxDrawObjects* o = hle_gx_trace_objects()) list_resolve::note_draw(*in, *o);
                 }
@@ -2915,7 +2223,11 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 const std::uint64_t token_id = b[1] | (static_cast<std::uint64_t>(b[2]) << 32);
                 if (in && !committed && fed && gxvk_lists::splice() && !list_resolve::commit_draws() && host_gpu_splice(token_id)) {
                     committed = true;
-                    g_draws.fetch_add(1);
+                    count_own(g_draws);
+                }
+                // A plugin's edited draw (host/draw_hooks.h): the census by edit - its token, the pool's or not.
+                if (in && draw_hooks::on()) [[unlikely]] {
+                    if (const GxDrawObjects* o = hle_gx_trace_objects(); o && o->edited) draw_hooks::cp_token(o->edited, !fed, committed);
                 }
                 if (in && !committed) {
                     const bool lists_census = gxvk_lists::census() && !list_resolve::commit_draws();
@@ -2942,34 +2254,17 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 }
                 hle_gx_native_release();
             }
-            // A YEBIS draw's token. With the flip on the method wrote no draw
-            // packet and the CP draws here; otherwise the packet comes next.
-            // Stage 7 (BBHOST_YEBIS_OBJECTS=1): a draw its call stored as GX
-            // records is drawn as a GX-native draw from them; =2 draws it so,
-            // then today's way into its targets as they were before, and
-            // compares the two (host_gpu_mw_compare).
+            // A YEBIS draw's token: the method wrote no packet, and its call
+            // stored the draw as GX records (stage 7), drawn as a GX-native
+            // draw from them.
             if (n >= 3 && b[0] == kGxYebisMagic) {
                 const std::uint64_t yid = b[1] | (static_cast<std::uint64_t>(b[2]) << 32);
-                if (const int objects = mw_native::yebis_objects()) {
-                    if (mw_prefetch()) lookahead_tokens(b + n);  // (the next draws' slots and records, as a GX draw's token asks for them)
-                    if (const GpuDrawInputs* yin = hle_gx_yebis_take(yid)) {
-                        if (objects == 2) host_gpu_mw_compare(kMwCompareBegin);
-                        native_draw(yin, "yebis");
-                        hle_gx_native_release();
-                        if (objects == 2) {
-                            host_gpu_mw_compare(kMwCompareBetween);
-                            yebis_token_draw(yid);
-                            host_gpu_mw_compare(kMwCompareEnd);
-                        }
-                        break;
-                    }
+                if (mw_prefetch()) lookahead_tokens(b + n);  // (the next draws' slots and records, as a GX draw's token asks for them)
+                if (const GpuDrawInputs* yin = hle_gx_yebis_take(yid)) {  // (null: counted there)
+                    native_draw(yin, "yebis");
+                    hle_gx_native_release();
                 }
-                if (yebis_token_draw(yid)) break;
-            }
-            if (n >= 3 && b[0] == kGxYebisMagic) {
-                GxYebisDraw want{};
-                t_yebis_pending = hle_gx_yebis_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), &want) ? (t_yebis_want = want, true)
-                                                                                                            : false;
+                break;
             }
             // A GX buffer-copy pass's copy token.
             if (n >= 3 && b[0] == kGxCopyMagic) {
@@ -2977,10 +2272,13 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 hle_gx_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             }
             // A GX fill's token.
-            if (n >= 3 && b[0] == kGxFillMagic) hle_gx_fill_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), t_regs.ctx);
+            if (n >= 3 && b[0] == kGxFillMagic) hle_gx_fill_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             if (n >= 3 && b[0] == kGxUploadMagic) hle_gx_upload_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             if (n >= 3 && b[0] == kGxImageCopyMagic) hle_gx_image_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
-            if (n >= 3 && b[0] == kGxClearMagic) hle_gx_clear_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
+            if (n >= 3 && b[0] == kGxClearMagic) {
+                if (b[1] | b[2]) hle_gx_clear_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
+                else if (n >= 3 + kGxClearWords) hle_gx_clear_words(b + 3);
+            }
             if (n >= 3 && b[0] == kGxCountCopyMagic) {
                 std::uint64_t dst = 0, src = 0;
                 bool check = false;
@@ -3036,21 +2334,13 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             // A Scaleform HAL draw's token.
             if (n >= 3 && b[0] == kGxScaleformMagic) {
                 const std::uint64_t sid = b[1] | (static_cast<std::uint64_t>(b[2]) << 32);
-                // S7.4 (BBHOST_SF_OBJECTS=1): from its GX records; =2 also today's way into its targets as they were
-                // before, the two compared (host_gpu_mw_compare).
-                if (const int objects = mw_native::sf_objects()) {
-                    if (mw_prefetch()) lookahead_tokens(b + n);  // (the next draws' slots, records and uniform blocks)
-                    if (const GpuDrawInputs* sin = hle_gx_scaleform_take(sid)) {
-                        if (objects == 2) host_gpu_mw_compare(kMwCompareBegin);
-                        native_draw(sin, "scaleform");
-                        hle_gx_native_release();
-                        if (objects == 2) {
-                            host_gpu_mw_compare(kMwCompareBetween);
-                            if (const GpuDrawInputs* in = hle_gx_scaleform_token(sid)) native_draw(in, "scaleform");
-                            host_gpu_mw_compare(kMwCompareEnd);
-                        }
-                        break;
-                    }
+                // S7.4: from its GX records; a wrapper draw, or a Scaleform draw its records could not express, from
+                // its record in the map.
+                if (mw_prefetch()) lookahead_tokens(b + n);  // (the next draws' slots, records and uniform blocks)
+                if (const GpuDrawInputs* sin = hle_gx_scaleform_take(sid)) {
+                    native_draw(sin, "scaleform");
+                    hle_gx_native_release();
+                    break;
                 }
                 if (const GpuDrawInputs* in = hle_gx_scaleform_token(sid)) native_draw(in, "scaleform");
             }
@@ -3060,46 +2350,9 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
     }
 }
 
-// Is `op` a PM4 opcode this hardware defines? Used to re-lock the walk after a
-// desync, so one unreadable dword does not cost us the rest of the buffer.
-bool plausible_op(std::uint32_t op) {
-    switch (op) {
-        case 0x10: case 0x11: case 0x12: case 0x13: case 0x15: case 0x16: case 0x1e: case 0x20:
-        case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x28:
-        case 0x2a: case 0x2d: case 0x2f: case 0x33: case 0x34: case 0x35: case 0x37: case 0x3c:
-        case 0x3f: case 0x40: case 0x42: case 0x43: case 0x46: case 0x47: case 0x48: case 0x49:
-        case 0x50: case 0x58: case 0x60: case 0x68: case 0x69: case 0x6a: case 0x76: case 0x77:
-        case 0x78: case 0x79: case 0x80: case 0x81: case 0x83: case 0x84: case 0x85: case 0x86:
-        case 0x88:
-            return true;
-        default:
-            return false;
-    }
-}
-
-// The first offset at or after `from` where three type-3 packets chain cleanly.
-// Bloodborne's command buffers occasionally contain a dword we cannot parse;
-// dropping everything after it also drops the end-of-flush fence
-// the game waits on, which deadlocks it, so re-lock instead.
-std::size_t resync_from(const std::uint32_t* cb, std::size_t dwords, std::size_t from) {
-    for (std::size_t i = from; i < dwords; ++i) {
-        std::size_t j = i;
-        int good = 0;
-        while (good < 3 && j < dwords) {
-            const std::uint32_t h = cb[j];
-            if ((h >> 30) != 3 || !plausible_op((h >> 8) & 0xff)) break;
-            const std::size_t n = ((h >> 16) & 0x3fff) + 1;
-            if (j + 1 + n > dwords) break;
-            j += 1 + n;
-            ++good;
-        }
-        if (good >= 3 || (good >= 1 && j >= dwords)) return i;
-    }
-    return dwords;
-}
-
-// BBHOST_ARENA_MONITOR=1: a buffer the CP walks for a job, in a command-arena
-// chunk that early free released after that job was submitted.
+// BBHOST_ARENA_MONITOR=1: a callee the CP runs for a job, read where the game
+// wrote it, in a command-arena chunk that early free released after that job
+// was submitted.
 void note_stale_walk(std::uint64_t va, std::uint64_t bytes, int depth) {
     std::uint64_t chunk = 0;
     if (!bytes || !hle_gx_arena_overlap(va, bytes, &chunk)) return;
@@ -3112,7 +2365,7 @@ void note_stale_walk(std::uint64_t va, std::uint64_t bytes, int depth) {
     }
     if (freed_event <= t_job_free_event) return;
     if (g_arena_stale_walks.fetch_add(1) < 16) {
-        host_log("arena: CP walks 0x%llx (%llu bytes, depth %d) in chunk 0x%llx, early-freed (event %llu) after its job was "
+        host_log("arena: CP runs 0x%llx (%llu bytes, depth %d) in chunk 0x%llx, early-freed (event %llu) after its job was "
                  "submitted (event %llu)",
                  static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes), depth, static_cast<unsigned long long>(chunk),
                  static_cast<unsigned long long>(freed_event), static_cast<unsigned long long>(t_job_free_event));
@@ -3124,7 +2377,7 @@ void note_stale_walk(std::uint64_t va, std::uint64_t bytes, int depth) {
 // a frame) each waited for the stores before them to drain.
 thread_local std::uint32_t t_op_counts[256];
 thread_local std::uint64_t t_op_touched[4];
-// A top-level walk's counts to the shared histogram (execute's end, a list program's run).
+// A top-level run's counts to the shared histogram (a range's program, a list's).
 void flush_op_counts() {
     for (int w = 0; w < 4; ++w) {
         for (std::uint64_t m = t_op_touched[w]; m; m &= m - 1) {
@@ -3133,150 +2386,6 @@ void flush_op_counts() {
             t_op_counts[op] = 0;
         }
         t_op_touched[w] = 0;
-    }
-}
-
-void execute(const std::uint32_t* cb, std::size_t dwords, int depth) {
-    struct Counts {
-        int depth;
-        std::uint64_t packets = 0, dwords = 0;
-        ~Counts() {
-            if (packets) g_exec_packets.fetch_add(packets, std::memory_order_relaxed);
-            if (dwords) g_exec_dwords.fetch_add(dwords, std::memory_order_relaxed);
-            if (depth != 0) return;
-            flush_op_counts();
-        }
-    } counts{depth};
-    (depth ? cp_programs::g.walked_calls : cp_programs::g.walked_ranges).fetch_add(1, std::memory_order_relaxed);
-    const std::uint64_t saved_lo = t_cb_lo, saved_hi = t_cb_hi;
-    t_cb_lo = reinterpret_cast<std::uintptr_t>(cb);
-    t_cb_hi = t_cb_lo + dwords * 4;
-    struct Restore {
-        std::uint64_t lo, hi;
-        ~Restore() {
-            t_cb_lo = lo;
-            t_cb_hi = hi;
-        }
-    } restore{saved_lo, saved_hi};
-    if (t_job_free_event != ~0ull) note_stale_walk(reinterpret_cast<std::uintptr_t>(cb), static_cast<std::uint64_t>(dwords) * 4, depth);
-    std::size_t i = 0;
-    std::size_t packets = 0;
-    std::size_t resyncs = 0, resync_from_i = 0, resync_to_i = 0;
-    const char* stop = "end";
-    std::uint32_t last_hdr = 0;
-    std::size_t last_i = 0;
-    while (i < dwords) {
-        const std::uint32_t hdr = cb[i];
-        const unsigned type = hdr >> 30;
-        if (type == 3 && plausible_op((hdr >> 8) & 0xff) && i + 1 + (((hdr >> 16) & 0x3fff) + 1) <= dwords) {
-            const std::uint32_t op = (hdr >> 8) & 0xff;
-            const std::size_t n = ((hdr >> 16) & 0x3fff) + 1;
-            t_cur_op = op;
-            if (host_lists::g_mode == 2) host_lists::shadow_packet(reinterpret_cast<std::uintptr_t>(cb + i), op, cb + i + 1, n);
-            if (list_token::t_in_span && depth == 0) list_token::cp_packet(op, cb + i + 1, n);  // stage 4b.5's compare
-            if (cp_programs::t_expect[depth].on) cp_programs::expect_packet(depth, cb + i, op, n);  // BBHOST_CP_PROGRAMS=2
-            if (!g_exec_cost) {
-                execute_packet(op, cb + i + 1, n, depth);
-            } else {
-                const auto t0 = std::chrono::steady_clock::now();
-                execute_packet(op, cb + i + 1, n, depth);
-                g_op_ns[op].fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                          std::chrono::steady_clock::now() - t0).count()),
-                                      std::memory_order_relaxed);
-            }
-            ++counts.packets;
-            ++t_op_counts[op];
-            t_op_touched[op >> 6] |= 1ull << (op & 63);
-            counts.dwords += 1 + n;
-            ++packets;
-            last_hdr = hdr;
-            last_i = i;
-            i += 1 + n;
-        } else if (type == 2) {
-            i += 1;  // type-2 NOP
-        } else {
-            // Anything else - zero fill at the tail of a submission, or one of
-            // the fence slots the engine reserves *inside* its command buffers
-            // for the CP to write - is a single dword to step over. Guessing a
-            // longer skip is worse than useless: a wrong boundary invents
-            // packets, and an invented WAIT_REG_MEM costs two seconds each time
-            // it is polled. Only count the non-zero ones; zero fill is normal.
-            if (hdr) {
-                ++resyncs;
-                resync_from_i = i;
-                resync_to_i = i + 1;
-            }
-            ++i;
-        }
-    }
-    // A walk that ends anywhere but the end of the buffer means we misparsed a
-    // packet and dropped everything after it - including the end-of-flush fence
-    // the game waits on. Always say so.
-    if (resyncs) {
-        g_resyncs.fetch_add(resyncs);
-        // The first buffers we had to re-lock, for offline analysis.
-        static std::atomic<int> dumped_resync{0};
-        const int which = dumped_resync.fetch_add(1);
-        if (which < 3) {
-            char path[64];
-            std::snprintf(path, sizeof(path), "build/rs-%d.bin", which);
-            if (FILE* f = std::fopen(path, "wb")) {
-                std::fwrite(cb, 4, dwords, f);
-                std::fclose(f);
-                host_log("gnm exec: wrote %s (%zu dwords, guest 0x%llx, first re-lock %zu -> %zu)", path, dwords,
-                         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(cb)), resync_from_i, resync_to_i);
-            }
-        }
-        static std::atomic<int> rlogs{0};
-        if ((rlogs.load(std::memory_order_relaxed) < 8 && rlogs.fetch_add(1) < 8)) {
-            host_log("gnm exec: stepped over %zu unparsable dword(s) in a %zu-dword buffer (last at %zu: 0x%08x)",
-                     resyncs, dwords, resync_from_i, cb[resync_from_i]);
-        }
-    }
-    if (stop[0] != 'e' || i < dwords) {
-        static std::atomic<int> stops{0};
-        if (stops.fetch_add(1) < 12) {
-            host_log("gnm exec: walk stopped early (%s) at dword %zu of %zu, depth %d, last op 0x%02x at %zu, next 0x%08x",
-                     stop, i, dwords, depth, (last_hdr >> 8) & 0xff, last_i, i < dwords ? cb[i] : 0u);
-            // The whole buffer, so the desync can be found offline: the packet
-            // we stop on is rarely the one we mis-sized.
-            static std::atomic<int> dumped{0};
-            const int which = dumped.fetch_add(1);
-            if (which < 3) {
-                char path[64];
-                std::snprintf(path, sizeof(path), "build/cb-%d.bin", which);
-                if (FILE* f = std::fopen(path, "wb")) {
-                    std::fwrite(cb, 4, dwords, f);
-                    std::fclose(f);
-                    host_log("gnm exec: wrote %s (%zu dwords, guest 0x%llx)", path, dwords,
-                             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(cb)));
-                }
-            }
-            const std::size_t from = last_i > 4 ? last_i - 4 : 0;
-            for (std::size_t k = from; k < dwords && k < i + 12; k += 8) {
-                host_log("    cb[%zu]: %08x %08x %08x %08x %08x %08x %08x %08x", k, cb[k], k + 1 < dwords ? cb[k + 1] : 0u,
-                         k + 2 < dwords ? cb[k + 2] : 0u, k + 3 < dwords ? cb[k + 3] : 0u, k + 4 < dwords ? cb[k + 4] : 0u,
-                         k + 5 < dwords ? cb[k + 5] : 0u, k + 6 < dwords ? cb[k + 6] : 0u, k + 7 < dwords ? cb[k + 7] : 0u);
-            }
-        }
-    }
-    if (g_trace) {
-        static std::atomic<int> dumps{0};
-        if (depth == 1 && dumps.fetch_add(1) < 3) {
-            for (std::size_t k = 0; k < dwords && k < 160; k += 8) {
-                host_log("  cb+%03zx: %08x %08x %08x %08x %08x %08x %08x %08x", k * 4, cb[k],
-                         k + 1 < dwords ? cb[k + 1] : 0, k + 2 < dwords ? cb[k + 2] : 0, k + 3 < dwords ? cb[k + 3] : 0,
-                         k + 4 < dwords ? cb[k + 4] : 0, k + 5 < dwords ? cb[k + 5] : 0, k + 6 < dwords ? cb[k + 6] : 0,
-                         k + 7 < dwords ? cb[k + 7] : 0);
-            }
-        }
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 400) {
-            host_log("gnm exec: cb=%p depth=%d dwords=%zu consumed=%zu packets=%zu stop=%s hdr0=0x%08x last=0x%08x@%zu at=0x%08x 0x%08x 0x%08x 0x%08x",
-                     static_cast<const void*>(cb), depth, dwords, i, packets, stop, dwords ? cb[0] : 0u,
-                     last_hdr, last_i, i < dwords ? cb[i] : 0u, i + 1 < dwords ? cb[i + 1] : 0u,
-                     i + 2 < dwords ? cb[i + 2] : 0u, i + 3 < dwords ? cb[i + 3] : 0u);
-        }
     }
 }
 
@@ -3303,7 +2412,6 @@ std::size_t run_items(const list_token::RunItem* it, const list_token::RunItem* 
         const std::uint32_t op = (it->packet[0] >> 8) & 0xff;
         const std::size_t n = it->n - 1;
         t_cur_op = op;
-        if (list_token::t_in_span && depth == 0) list_token::cp_packet(op, body, n);  // stage 4b.5's compare
         if (!g_exec_cost) {
             execute_packet(op, body, n, depth);
         } else {
@@ -3328,59 +2436,41 @@ std::size_t run_items(const list_token::RunItem* it, const list_token::RunItem* 
     return packets;
 }
 
-bool call_program(std::uint64_t va, std::size_t dw, int depth, Call* call) {
+void call_program(std::uint64_t va, std::size_t dw, int depth) {
     using namespace cp_programs;
     const std::size_t bytes = dw * 4;
-    host_lists::Taken taken;
-    host_lists::take(va, bytes, &taken);
+    std::vector<std::uint8_t> copy;
     std::vector<host_lists::Packet> packets;
-    int why = host_lists::copy_listed(va, bytes, taken, &call->copy, &packets);
-    const bool nops = why == host_lists::kRefNoList && host_lists::nop_only(reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(va)), dw);
-    if (why >= 0 && !nops) {
-        g.call_why[why].fetch_add(1, std::memory_order_relaxed);
-        if (t_job_programs == 1 && g_said_call.fetch_add(1, std::memory_order_relaxed) < 8) {
-            host_log("cp programs: an indirect buffer's callee walked - %s (0x%llx, %zu dwords, at depth %d, flip %llu)", why_name(why),
-                     static_cast<unsigned long long>(va), dw, depth + 1, static_cast<unsigned long long>(hle_video_flip_count()));
+    int why = -1;
+    // (Mapped: the call's case asked before.)
+    const cp_handover::What w = cp_handover::take_program(va, bytes, [](std::uint64_t, std::size_t) { return true; }, false, &copy, &packets, &why);
+    if (w == cp_handover::kNone) {
+        if (g_not_run.callee(why)) {
+            host_log("cp programs: an indirect buffer's callee not run - %s (0x%llx, %zu dwords, at depth %d, flip %llu):%s; each one counted "
+                     "on the exit line",
+                     cp_handover::why_name(why), static_cast<unsigned long long>(va), dw, depth + 1,
+                     static_cast<unsigned long long>(hle_video_flip_count()),
+                     first_dwords(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), bytes, 16).c_str());
         }
-        return false;
+        return;
     }
-    call->nops = nops;
-    if (!nops) {
-        call->items.reserve(packets.size());
-        const auto* const base = reinterpret_cast<const std::uint32_t*>(call->copy.data());
-        for (const host_lists::Packet& p : packets) call->items.push_back({base + p.at, p.n, 0, 0, nullptr});
-    }
-    if (t_job_programs == 2) {
-        call->compare = true;
-        return false;
-    }
-    if (nops) {
+    if (w == cp_handover::kNops) {
         g.call_nops.fetch_add(1, std::memory_order_relaxed);
-        return true;
+        return;
     }
+    std::vector<list_token::RunItem> items;
+    items.reserve(packets.size());
+    const auto* const base = reinterpret_cast<const std::uint32_t*>(copy.data());
+    for (const host_lists::Packet& p : packets) items.push_back({base + p.at, p.n, 0, 0, nullptr});
     if (t_job_free_event != ~0ull) note_stale_walk(va, bytes, depth + 1);
     const std::uint64_t saved_lo = t_ib_from_lo, saved_bytes = t_ib_from_bytes;
     t_ib_from_lo = va;
     t_ib_from_bytes = bytes;
-    const std::size_t ran = run_items(call->items.data(), call->items.data() + call->items.size(), depth + 1);
+    const std::size_t ran = run_items(items.data(), items.data() + items.size(), depth + 1);
     t_ib_from_lo = saved_lo;
     t_ib_from_bytes = saved_bytes;
     g.calls.fetch_add(1, std::memory_order_relaxed);
     g.call_items.fetch_add(ran, std::memory_order_relaxed);
-    return true;
-}
-
-// `trusted` buffers are our own snapshots, which hle_kernel_va_mapped() would
-// reject: it only knows guest mappings.
-void execute_one(const void* cb, std::size_t bytes, bool trusted = false) {
-    GpuPhaseTimer timer(kPhaseExec);
-    if (!cb || bytes < 4) {
-        return;
-    }
-    if (!trusted && !hle_kernel_va_mapped(reinterpret_cast<std::uintptr_t>(cb), bytes)) {
-        return;
-    }
-    execute(static_cast<const std::uint32_t*>(cb), bytes / 4, 0);
 }
 
 // The command processor: one host thread per hardware queue (graphics ring,
@@ -3416,57 +2506,26 @@ struct JobProgram {
     }
 };
 
-// BBHOST_CP_PROGRAMS: a handed-over range as a program - its packets, the job's range_items [lo, hi) - or as nothing:
-// a range with no list holding only NOPs of no token (`nops`), or a range of no dword.
-struct RangeProgram {
-    std::uint32_t range = 0, lo = 0, hi = 0;
-    bool nops = false;
-};
-
 struct Job {
+    // Per submitted range, what the command processor has of it: its program's copy (in `handed`), a list's span packets
+    // (a JobProgram's), or (nullptr, 0) - nothing to run, or no program.
     std::vector<std::pair<const void*, std::size_t>> cbs;
-    std::vector<std::pair<const void*, std::size_t>> ce_cbs;  // constant engine, paired by index
-    // BBHOST_CP_COPY=1: our copy of the buffers above, so the game rewriting
-    // them before the command processor gets there cannot desync the walk.
-    std::deque<std::vector<std::uint8_t>> owned;  // deque: push_back must not move the earlier buffers
-    std::vector<std::pair<const void*, std::size_t>> guest;  // the originals, for the snapshot comparison
+    // The ranges handed over as their programs, and their copies (host/cp_handover.h): a range with no program has no
+    // entry there, and nothing of it runs.
+    cp_handover::Handed handed;
     std::function<void()> done;
     std::uint64_t free_event = 0;  // g_arena_free_event when submitted (BBHOST_ARENA_MONITOR)
     std::uint64_t seq = 0;         // its place among every submission (hle_gnm_submitted_total once it was counted)
-    // BBHOST_HOST_LISTS=2: each range's part of its host list, taken at the submission.
-    std::vector<host_lists::Taken> lists{};
-    // The ranges as the game submitted them, a handed-over one's too (`guest`
-    // drops those): where a copy's packets came from, for the wait log.
+    // The ranges as the game submitted them: where a program's packets came from, for the wait log.
     std::vector<std::pair<const void*, std::size_t>> origin{};
     // The command buffers' round count when the game submitted it
-    // (host_lists.h round_seq_now): the writes walking it makes carry it, so
+    // (host_lists.h round_seq_now): the writes running it makes carry it, so
     // one that lands in a buffer the game has begun again since is told apart.
     std::uint64_t round_seq = 0;
     // Stage 4b.5: the programs of the GX lists whose spans it carries, in the order of their first ranges.
     std::vector<JobProgram> programs{};
-    // BBHOST_CP_PROGRAMS (host/host_lists.h) as the submission built the job (0: walked as before): the handed-over
-    // ranges' programs in range order, their packets' items (each in its range's copy in `owned`), and for the compare
-    // (=2) which constant-engine buffers the submission found inert.
-    int cp_programs = 0;
-    std::vector<RangeProgram> ranges{};
-    std::vector<list_token::RunItem> range_items{};
-    std::vector<std::uint8_t> ce_inert{};
 };
 
-std::vector<std::pair<const void*, std::size_t>> snapshot_cbs(const std::vector<std::pair<const void*, std::size_t>>& in,
-                                                              std::deque<std::vector<std::uint8_t>>& owned) {
-    std::vector<std::pair<const void*, std::size_t>> out;
-    out.reserve(in.size());
-    for (const auto& cb : in) {
-        if (!cb.first || cb.second < 4 || !hle_kernel_va_mapped(reinterpret_cast<std::uintptr_t>(cb.first), cb.second)) {
-            out.push_back(cb);
-            continue;
-        }
-        owned.emplace_back(static_cast<const std::uint8_t*>(cb.first), static_cast<const std::uint8_t*>(cb.first) + cb.second);
-        out.emplace_back(owned.back().data(), cb.second);
-    }
-    return out;
-}
 struct Queue {
     std::mutex mu;
     std::condition_variable cv;
@@ -3474,6 +2533,8 @@ struct Queue {
     std::deque<Job> jobs;
     std::uint64_t submitted = 0;
     std::uint64_t retired = 0;
+    // The job the command processor is walking (Job::seq; 0 between jobs), for hle_gnm_walked_floor.
+    std::uint64_t walking_seq = 0;
     bool started = false;
     // `submitted` as last published, read without the lock (the idle census,
     // BBHOST_CP_IDLE_LOG).
@@ -3552,16 +2613,15 @@ void cpu_profile_tick(CpuProfile& p) {
     }
 }
 
-// Stage 4b.5 (S6.1, BBHOST_GXVK_LIST_TOKEN=1): the job's ranges from `i` - the list's spans after the list token the
-// walk met last - run from the list's program (host/gxvk_list_token.h) in place of the walk of their handed-over
-// packets: the same packets, in order, through execute_packet, the walk's bounds (t_cb_lo/hi: look-aheads, deferred
-// writes) on each span's packets in the program as on a hand-over's copy of it. Two steps go without the walk's
-// look-up: a draw the pool found heading a segment ready to splice, its members following it, is spliced at once
-// (segment_token's work less host_gpu_segment_ids and segment_follows, the same checks made when the program was
-// made), and a spliced segment's members are given back as the walk gives them back at their tokens, without
-// execute_packet's pass over each. Returns the ranges it ran (0: none - the walk goes on as before, counted by why):
-// they must be the program's spans as the game submitted them, each handed over (a range walked whole holds more than
-// its list's packets) and none with a constant-engine buffer beside it.
+// Stage 4b.5 (S6.1): the job's ranges from `i` - the list's spans after the list token met last - run from the list's
+// program (host/gxvk_list_token.h) in place of their own: the packets their hand-over would hold, in order, through
+// execute_packet, the bounds (t_cb_lo/hi: look-aheads, deferred writes) on each span's packets in the program as on a
+// range program's copy. Two steps go without a token's look-up: a draw the pool found heading a segment ready to
+// splice, its members following it, is spliced at once (segment_token's work less host_gpu_segment_ids and
+// segment_follows, the same checks made when the program was made), and a spliced segment's members are given back as
+// segment_token gives them back, without execute_packet's pass over each. Returns the ranges it ran (0: none - never,
+// the submission put it at its spans: they are counted and not run): they must be the program's spans as the game
+// submitted them, none with a constant-engine buffer beside it.
 std::size_t run_list_program(const Job& job, const JobProgram& jp) {
     if (jp.first + jp.nspans > job.cbs.size()) return 0;  // (never: the submission put it at its spans)
     const auto& og = jp.first < job.origin.size() && job.origin[jp.first].first ? job.origin[jp.first] : job.cbs[jp.first];
@@ -3579,8 +2639,6 @@ std::size_t run_list_program(const Job& job, const JobProgram& jp) {
         t_top_from_kind = kTopHandedOver;
         t_top_from_lo = v.span_va[j];
         t_top_from_bytes = v.span_bytes[j];
-        t_ce_stack.clear();
-        t_ce_count = t_de_count = 0;
         for (; it < end; ++it) {
             const std::uint32_t* const body = it->packet + 1;
             const std::uint32_t op = (it->packet[0] >> 8) & 0xff;
@@ -3595,7 +2653,7 @@ std::size_t run_list_program(const Job& job, const JobProgram& jp) {
                 // A spliced segment's member: given back, as segment_token gives it back.
                 const std::uint64_t id = body[1] | (static_cast<std::uint64_t>(body[2]) << 32);
                 if (id == t_seg_ids[t_seg_at]) {
-                    g_token_nops.fetch_add(1, std::memory_order_relaxed);
+                    count_own(g_token_nops);
                     if (times_arrival) host_gpu_lists_arrival(id);
                     ++t_seg_at;
                     --t_seg_left;
@@ -3610,7 +2668,7 @@ std::size_t run_list_program(const Job& job, const JobProgram& jp) {
                 if (hle_gx_native_fed(id)) {
                     std::memcpy(t_seg_ids, it->members, sizeof(std::uint64_t) * (it->head - 1));
                     if (host_gpu_splice_segment(id, it->word)) {
-                        g_token_nops.fetch_add(1, std::memory_order_relaxed);
+                        count_own(g_token_nops);
                         if (times_arrival) host_gpu_lists_arrival(id);
                         t_seg_left = it->head - 1;
                         t_seg_at = 0;
@@ -3631,9 +2689,6 @@ std::size_t run_list_program(const Job& job, const JobProgram& jp) {
                                       std::memory_order_relaxed);
             }
         }
-        while (ce_step()) {
-        }
-        t_ce_stack.clear();
     }
     t_cb_lo = saved_lo;
     t_cb_hi = saved_hi;
@@ -3645,33 +2700,18 @@ std::size_t run_list_program(const Job& job, const JobProgram& jp) {
     return v.nspans;
 }
 
-// BBHOST_CP_PROGRAMS=1: the job's range `i` run from its program `rp` in place of the walk of its copy - its packets
-// through execute_packet (run_items), with what the walk of a range does around them: the constant-engine buffer beside
-// it armed and stepped to its end, where its packets came from (the wait log), and stage 4b.5's compare of a list's
-// spans (`jp`: the program met at this range).
-void run_range_program(const Job& job, std::size_t i, const RangeProgram& rp, const JobProgram* jp) {
-    t_ce_stack.clear();
-    t_ce_count = t_de_count = 0;
-    if (i < job.ce_cbs.size() && job.ce_cbs[i].first && job.ce_cbs[i].second >= 4 &&
-        (!job.owned.empty() ||
-         hle_kernel_va_mapped(reinterpret_cast<std::uintptr_t>(job.ce_cbs[i].first), job.ce_cbs[i].second))) {
-        t_ce_stack.push_back({static_cast<const std::uint32_t*>(job.ce_cbs[i].first), job.ce_cbs[i].second / 4});
-    }
+// The job's range `i` run from its program `rp` - its packets through execute_packet (run_items), with where they came
+// from (the wait log).
+void run_range_program(const Job& job, std::size_t i, const cp_handover::RangeProgram& rp) {
     const auto& og = i < job.origin.size() ? job.origin[i] : job.cbs[i];
     t_top_from_kind = kTopHandedOver;
     t_top_from_lo = reinterpret_cast<std::uintptr_t>(og.first);
     t_top_from_bytes = og.second;
-    const bool token_ranges = gxvk_lists::list_token() == 2;
-    if (token_ranges) list_token::cp_range_begin(reinterpret_cast<std::uintptr_t>(og.first), og.second, jp ? jp->p : nullptr);
     {
         GpuPhaseTimer timer(kPhaseExec);
-        run_items(job.range_items.data() + rp.lo, job.range_items.data() + rp.hi, 0);
+        run_items(job.handed.items.data() + rp.lo, job.handed.items.data() + rp.hi, 0);
     }
-    if (token_ranges) list_token::cp_range_end();
     t_top_from_kind = kTopInPlace;
-    while (ce_step()) {
-    }
-    t_ce_stack.clear();
 }
 
 void cp_thread(Queue* q, int id) {
@@ -3681,6 +2721,7 @@ void cp_thread(Queue* q, int id) {
         std::snprintf(name, sizeof(name), "bb-cp%d", id);
         host_thread_set_name(name);
         if (id == 0) gxvk_lists::cp_thread_note(host_thread_cpu_clock());  // its CPU time, for the recorder's rest
+        if (id == 0) access_watch_host_thread();  // its accesses are the host's own (core/access_watch.h)
         // Above the guest's threads on Windows: the game's frame waits on
         // this one, and a GX worker that took its core delayed every draw
         // behind it (core/host_clock.h, BBHOST_THREAD_PRIO=0).
@@ -3724,6 +2765,7 @@ void cp_thread(Queue* q, int id) {
             q->cv.wait(lk, [q] { return !q->jobs.empty(); });
             job = std::move(q->jobs.front());
             q->jobs.pop_front();
+            q->walking_seq = job.seq;
         }
         ++taken;
         BB_ZONE("cp: job");
@@ -3746,105 +2788,32 @@ void cp_thread(Queue* q, int id) {
         t_cp_job_seq = job.seq;
         host_gpu_set_write_tag(job.round_seq, &t_cur_op);
         for (const auto& cb : job.cbs) note_command_buffer(reinterpret_cast<std::uintptr_t>(cb.first), cb.second);
-        for (const auto& cb : job.ce_cbs) note_command_buffer(reinterpret_cast<std::uintptr_t>(cb.first), cb.second);
         std::size_t next_program = 0, next_range = 0;
-        t_job_programs = job.cp_programs;
         for (std::size_t i = 0; i < job.cbs.size(); ++i) {
-            // Stage 4b.5: a GX list's spans from here, its program the job's - run in their place (S6.1), or checked
-            // against their walk (S6.0).
+            // Stage 4b.5: a GX list's spans from here, its program the job's - run in their place (S6.1).
             JobProgram* const jp =
                 next_program < job.programs.size() && job.programs[next_program].first == i ? &job.programs[next_program++] : nullptr;
-            if (jp && gxvk_lists::list_token() == 1) {
+            if (jp) {
                 if (const std::size_t ran = run_list_program(job, *jp)) {
                     jp->reset();  // done with it
                     i += ran - 1;
                     continue;
                 }
-            }
-            // BBHOST_CP_PROGRAMS: a handed-over range's program, run in place of the walk of its copy (=1) or checked
-            // against that walk (=2).
-            while (next_range < job.ranges.size() && job.ranges[next_range].range < i) ++next_range;
-            const RangeProgram* const rp = next_range < job.ranges.size() && job.ranges[next_range].range == i ? &job.ranges[next_range] : nullptr;
-            if (rp && job.cp_programs == 1) {
-                run_range_program(job, i, *rp, jp);
+                // (Never: the submission put it at its spans.) Its spans have no program: not run.
+                for (std::uint32_t j = 0; j < jp->nspans; ++j) {
+                    if (cp_programs::g_not_run.range(cp_handover::kNotAtSpans))
+                        host_log("cp programs: a GX list's %u spans not run - its program not at its spans (queue %d, range %zu of %zu); each "
+                                 "one counted on the exit line",
+                                 jp->nspans, id, i, job.cbs.size());
+                }
+                i += jp->nspans ? jp->nspans - 1 : 0;
+                jp->reset();
                 continue;
             }
-            // Arm the constant engine for this pair, then let the draw stream
-            // pull it forward; anything the draws never waited for runs at the
-            // end so its memory writes still land.
-            t_ce_stack.clear();
-            t_ce_count = t_de_count = 0;
-            if (i < job.ce_cbs.size() && job.ce_cbs[i].first && job.ce_cbs[i].second >= 4 &&
-                (!job.owned.empty() ||
-                 hle_kernel_va_mapped(reinterpret_cast<std::uintptr_t>(job.ce_cbs[i].first), job.ce_cbs[i].second))) {
-                t_ce_stack.push_back({static_cast<const std::uint32_t*>(job.ce_cbs[i].first), job.ce_cbs[i].second / 4});
-                // BBHOST_CP_PROGRAMS=2: one its submission found inert does nothing else as it is stepped.
-                cp_programs::t_ce_watch = i < job.ce_inert.size() && job.ce_inert[i];
-                if (cp_programs::t_ce_watch) cp_programs::g.ce_watched.fetch_add(1, std::memory_order_relaxed);
-            }
-            if (g_cp_census && !job.owned.empty() && i < job.guest.size()) {
-                t_top_snap_lo = reinterpret_cast<std::uintptr_t>(job.cbs[i].first);
-                t_top_snap_hi = t_top_snap_lo + job.cbs[i].second;
-                t_top_guest_lo = reinterpret_cast<std::uintptr_t>(job.guest[i].first);
-            }
-            const bool shadow = host_lists::g_mode == 2 && job.cbs[i].first && job.cbs[i].second >= 4;
-            if (shadow) {
-                host_lists::shadow_begin(i < job.lists.size() ? &job.lists[i] : nullptr, reinterpret_cast<std::uintptr_t>(job.cbs[i].first),
-                                         job.cbs[i].second,
-                                         i < job.guest.size() ? reinterpret_cast<std::uintptr_t>(job.guest[i].first) : 0);
-            }
-            // Where the walked bytes came from (the wait log): a copy's range,
-            // whole at the same offsets, or handed over as its list's packets
-            // (`guest` cleared for those).
-            t_top_from_kind = kTopInPlace;
-            if (i < job.origin.size() && job.origin[i].first && job.origin[i].first != job.cbs[i].first) {
-                t_top_from_kind = i < job.guest.size() && job.guest[i].first ? kTopSnapshot : kTopHandedOver;
-                t_top_from_lo = reinterpret_cast<std::uintptr_t>(job.origin[i].first);
-                t_top_from_bytes = job.origin[i].second;
-            }
-            // Stage 4b.5's compare (S6.0): a list's span, by the range the game submitted (host/gxvk_list_token.h).
-            const bool token_ranges = gxvk_lists::list_token() == 2;
-            if (token_ranges) {
-                const auto& og = i < job.origin.size() && job.origin[i].first ? job.origin[i] : job.cbs[i];
-                list_token::cp_range_begin(reinterpret_cast<std::uintptr_t>(og.first), og.second, jp ? jp->p : nullptr);
-            }
-            if (rp) cp_programs::expect_begin(0, job.range_items.data() + rp->lo, job.range_items.data() + rp->hi, rp->nops);
-            execute_one(job.cbs[i].first, job.cbs[i].second, !job.owned.empty());
-            if (rp) cp_programs::expect_end(0);
-            if (token_ranges) list_token::cp_range_end();
-            t_top_from_kind = kTopInPlace;
-            if (shadow) host_lists::shadow_end();
-            t_top_snap_lo = t_top_snap_hi = 0;
-            // With a snapshot, compare it against guest memory afterwards: if
-            // they differ, something rewrote the buffer while we walked it.
-            if (!job.owned.empty() && i < job.guest.size() && job.guest[i].first) {
-                const auto* live = static_cast<const std::uint32_t*>(job.guest[i].first);
-                const auto* snap = static_cast<const std::uint32_t*>(job.cbs[i].first);
-                const std::size_t dw = job.cbs[i].second / 4;
-                if (hle_kernel_va_mapped(reinterpret_cast<std::uintptr_t>(live), job.cbs[i].second)) {
-                    std::size_t diffs = 0, first = 0;
-                    for (std::size_t k = 0; k < dw; ++k) {
-                        if (live[k] != snap[k]) {
-                            if (!diffs) first = k;
-                            ++diffs;
-                        }
-                    }
-                    if (diffs) {
-                        static std::atomic<int> logs{0};
-                        if (logs.fetch_add(1) < 8) {
-                            host_log("gnm exec: %zu dword(s) of the %zu-dword buffer changed while we walked it; first at %zu (snapshot %08x, now %08x)",
-                                     diffs, dw, first, snap[first], live[first]);
-                        }
-                    }
-                }
-            }
-            while (ce_step()) {
-            }
-            t_ce_stack.clear();
-            cp_programs::t_ce_watch = false;
+            // A handed-over range's program; a range with none has no entry - counted at its submission, nothing run.
+            if (const cp_handover::RangeProgram* const rp = job.handed.at(i, next_range)) run_range_program(job, i, *rp);
         }
-        t_job_programs = 0;
-        apply_arena_frees();  // the job's buffers are all walked
+        apply_arena_frees();  // the job's ranges are all run
         t_job_free_event = ~0ull;
         if (list_resolve::on()) list_resolve::split(list_resolve::kSplitSubmission);
         if (gxvk_lists::census() && id == 0) gxvk_lists::cp_submission_end();
@@ -3879,6 +2848,7 @@ void cp_thread(Queue* q, int id) {
         {
             std::lock_guard<std::mutex> lk(q->mu);
             ++q->retired;
+            q->walking_seq = 0;
             g_retired_total.fetch_add(1, std::memory_order_release);
         }
         q->cv.notify_all();
@@ -3887,101 +2857,37 @@ void cp_thread(Queue* q, int id) {
     }
 }
 
-// BBHOST_CP_PROGRAMS, at the submission: range `k` of the job as a program over its copy (the job's last range; its
-// packets `placed` in it), or as nothing (`placed` empty: a NOP-only range, or a range of no dword).
-void add_range_program(Job& job, std::size_t k, const std::vector<host_lists::Packet>& placed, bool nops) {
-    using namespace cp_programs;
-    RangeProgram rp;
-    rp.range = static_cast<std::uint32_t>(k);
-    rp.nops = nops;
-    rp.lo = rp.hi = static_cast<std::uint32_t>(job.range_items.size());
-    if (!placed.empty()) {
-        if (job.range_items.empty()) job.range_items.reserve(256);
-        const auto* const base = static_cast<const std::uint32_t*>(job.cbs.back().first);
-        for (const host_lists::Packet& p : placed) {
-            job.range_items.push_back({base + p.at, p.n, 0, 0, nullptr});
-            if (((base[p.at] >> 8) & 0xff) == kDumpConstRam) {
-                // (a constant-RAM dump in the draw engine's stream: constant RAM kept whole from here on)
-                g.de_dumps.fetch_add(1, std::memory_order_relaxed);
-                if (!g_ce_keep_all.exchange(true))
-                    host_log("cp programs: a constant-RAM dump in the draw engine's stream - every constant-engine buffer kept from here on");
-            }
-        }
-        rp.hi = static_cast<std::uint32_t>(job.range_items.size());
-        g.ranges.fetch_add(1, std::memory_order_relaxed);
-        g.items.fetch_add(placed.size(), std::memory_order_relaxed);
-    } else {
-        (nops ? g.nops : g.empty).fetch_add(1, std::memory_order_relaxed);
-    }
-    job.ranges.push_back(rp);
+// At the submission: range `k` of `ranges` (`cb`) has no program - counted by why, the first one logged with its first
+// dwords; nothing of it runs.
+void note_no_program(int queue_id, std::size_t k, std::size_t ranges, const std::pair<const void*, std::size_t>& cb, int why) {
+    if (!cp_programs::g_not_run.range(why)) return;
+    host_log("cp programs: a range not run - %s (queue %d, range %zu of %zu, 0x%llx, %zu bytes, flip %llu):%s; each one counted on the "
+             "exit line",
+             cp_handover::why_name(why), queue_id, k, ranges, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(cb.first)),
+             cb.second, static_cast<unsigned long long>(hle_video_flip_count()),
+             why != cp_handover::kUnmapped ? first_dwords(cb.first, cb.second, 16).c_str() : " (not mapped)");
 }
 
-// The first dwords at `p` (mapped), for a log line.
-std::string first_dwords(const void* p, std::size_t bytes, std::size_t most) {
-    std::string out;
-    const auto* w = static_cast<const std::uint32_t*>(p);
-    char b[12];
-    for (std::size_t k = 0; k < bytes / 4 && k < most; ++k) {
-        std::snprintf(b, sizeof(b), " %08x", w[k]);
-        out += b;
-    }
-    return out;
-}
-
-// BBHOST_CP_PROGRAMS, at the submission: a range with no program (walked as before), counted by why.
-void note_walked(int queue_id, std::size_t k, std::size_t ranges, const std::pair<const void*, std::size_t>& cb, int why) {
+// At the submission: the constant-engine buffers beside the job's ranges (by index). One that does nothing outside
+// constant RAM (host_lists::ce_inert) is dropped; any other is counted and not run, the first one logged with its
+// first dwords. One beside no range was never run.
+void hand_over_ce(int queue_id, const std::vector<std::pair<const void*, std::size_t>>& ce_cbs, std::size_t ranges) {
     using namespace cp_programs;
-    g.range_why[why].fetch_add(1, std::memory_order_relaxed);
-    if (host_lists::g_cp_programs != 1 || g_said_walk.fetch_add(1, std::memory_order_relaxed) >= 8) return;
-    const bool mapped = hle_kernel_va_mapped(reinterpret_cast<std::uintptr_t>(cb.first), cb.second);
-    host_log("cp programs: a range walked - %s (queue %d, range %zu of %zu, 0x%llx, %zu bytes, flip %llu):%s", why_name(why), queue_id, k,
-             ranges, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(cb.first)), cb.second,
-             static_cast<unsigned long long>(hle_video_flip_count()), mapped ? first_dwords(cb.first, cb.second, 16).c_str() : " (not mapped)");
-}
-
-// BBHOST_CP_PROGRAMS, at the submission: the constant-engine buffers beside the job's ranges (by index) - one that does
-// nothing outside constant RAM (host_lists::ce_inert) dropped (=1) or watched as it is stepped (=2); any other kept as
-// before, and from the first such one on every one (g_ce_keep_all). One beside no range is never stepped.
-void hand_over_ce(Job& job, int queue_id, const std::vector<std::pair<const void*, std::size_t>>& ce_cbs, std::size_t ranges) {
-    using namespace cp_programs;
-    job.ce_cbs.reserve(ce_cbs.size());
-    if (job.cp_programs == 2) job.ce_inert.assign(ce_cbs.size(), 0);
-    for (std::size_t k = 0; k < ce_cbs.size(); ++k) {
+    for (std::size_t k = 0; k < ce_cbs.size() && k < ranges; ++k) {
         const auto& ce = ce_cbs[k];
-        const std::vector<std::pair<const void*, std::size_t>> one{ce};
-        if (!ce.first || ce.second < 4) {
-            job.ce_cbs.push_back(ce);
-            continue;
-        }
+        if (!ce.first || ce.second < 4) continue;
         const std::uint64_t va = reinterpret_cast<std::uintptr_t>(ce.first);
         const bool mapped = hle_kernel_va_mapped(va, ce.second);
-        const bool inert = mapped && host_lists::ce_inert(static_cast<const std::uint32_t*>(ce.first), ce.second / 4);
-        if (job.cp_programs == 2) {
-            job.ce_inert[k] = inert ? 1 : 0;
-            job.ce_cbs.push_back(snapshot_cbs(one, job.owned)[0]);
-            continue;
-        }
-        if (k >= ranges) {
-            job.ce_cbs.emplace_back(nullptr, 0);
-            continue;
-        }
-        if (inert && !g_ce_keep_all.load(std::memory_order_relaxed)) {
-            job.ce_cbs.emplace_back(nullptr, 0);
+        if (mapped && host_lists::ce_inert(static_cast<const std::uint32_t*>(ce.first), ce.second / 4)) {
             g.ce_dropped.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        if (inert) {
-            g.ce_kept_after.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            g.ce_kept.fetch_add(1, std::memory_order_relaxed);
-            if (!g_ce_keep_all.exchange(true)) {
-                host_log("cp programs: a constant-engine buffer kept - it does more than write its constant RAM; every one kept from here on "
-                         "(queue %d, beside range %zu, 0x%llx, %zu bytes, flip %llu):%s",
-                         queue_id, k, static_cast<unsigned long long>(va), ce.second, static_cast<unsigned long long>(hle_video_flip_count()),
-                         mapped ? first_dwords(ce.first, ce.second, 24).c_str() : " (not mapped)");
-            }
+        if (g_not_run.ce_buffer()) {
+            host_log("cp programs: a constant-engine buffer not run - it does more than write its constant RAM (queue %d, beside range %zu, "
+                     "0x%llx, %zu bytes, flip %llu):%s; each one counted on the exit line",
+                     queue_id, k, static_cast<unsigned long long>(va), ce.second, static_cast<unsigned long long>(hle_video_flip_count()),
+                     mapped ? first_dwords(ce.first, ce.second, 24).c_str() : " (not mapped)");
         }
-        job.ce_cbs.push_back(snapshot_cbs(one, job.owned)[0]);
     }
 }
 
@@ -4016,80 +2922,13 @@ Queue* queue_for(int id) {
 
 }  // namespace
 
-void hle_gnm_explain_table(std::uint64_t va, std::size_t bytes) {
-    if (!g_ce_history || t_ce_history.empty()) return;
-    const std::uint64_t newest = t_ce_seq;
-    const std::uint64_t oldest = newest > kCeHistory ? newest - kCeHistory : 0;
-    const CeRecord* dump = nullptr;
-    for (std::uint64_t s = newest; s-- > oldest;) {
-        const CeRecord& r = t_ce_history[s % kCeHistory];
-        if (r.dump && va >= r.dst && va < r.dst + r.bytes) {
-            dump = &r;
-            break;
-        }
-    }
-    if (!dump) {
-        host_log("cehist: no DumpConstRam in the last %llu CE packets covers 0x%llx (now ce=%u de=%u)",
-                 static_cast<unsigned long long>(newest - oldest), static_cast<unsigned long long>(va), t_ce_count, t_de_count);
-        return;
-    }
-    const std::uint32_t lo = dump->off + static_cast<std::uint32_t>(va - dump->dst);
-    const std::uint32_t hi = lo + static_cast<std::uint32_t>(bytes);
-    host_log("cehist: 0x%llx came from DumpConstRam #%llu (%llu CE packets ago): const RAM +0x%x %u bytes -> 0x%llx, "
-             "ce=%u de=%u at the dump, now ce=%u de=%u; this range is const RAM +0x%x..+0x%x",
-             static_cast<unsigned long long>(va), static_cast<unsigned long long>(dump->seq),
-             static_cast<unsigned long long>(newest - dump->seq), dump->off, dump->bytes,
-             static_cast<unsigned long long>(dump->dst), dump->ce, dump->de, t_ce_count, t_de_count, lo, hi);
-    int shown = 0;
-    for (std::uint64_t s = newest; s-- > oldest && shown < 24;) {
-        const CeRecord& r = t_ce_history[s % kCeHistory];
-        if (r.off >= hi || r.off + r.bytes <= lo) continue;
-        ++shown;
-        host_log("cehist:   %s #%llu (%+lld vs that dump) +0x%x %u bytes ce=%u de=%u: %08x %08x %08x %08x",
-                 r.dump ? "dump " : "write", static_cast<unsigned long long>(s),
-                 static_cast<long long>(s) - static_cast<long long>(dump->seq), r.off, r.bytes, r.ce, r.de,
-                 r.head[0], r.head[1], r.head[2], r.head[3]);
-    }
-}
-
 void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*, std::size_t>>& cbs,
                           std::function<void()> done, const std::vector<std::pair<const void*, std::size_t>>& ce_cbs) {
-    // BBHOST_SYNC_GNM=1 executes the graphics queue on the submitting thread
-    // (debugging aid: no backlog between the game and the command processor).
-    static const bool sync_gfx = [] {
-        const char* e = std::getenv("BBHOST_SYNC_GNM");
-        return e && e[0] == '1';
-    }();
-    if (sync_gfx && queue_id == 0) {
-        const int saved = t_queue_id;
-        t_queue_id = 0;
-        for (std::size_t i = 0; i < cbs.size(); ++i) {
-            t_ce_stack.clear();
-            t_ce_count = t_de_count = 0;
-            if (i < ce_cbs.size() && ce_cbs[i].first && ce_cbs[i].second >= 4 &&
-                hle_kernel_va_mapped(reinterpret_cast<std::uintptr_t>(ce_cbs[i].first), ce_cbs[i].second)) {
-                t_ce_stack.push_back({static_cast<const std::uint32_t*>(ce_cbs[i].first), ce_cbs[i].second / 4});
-            }
-            execute_one(cbs[i].first, cbs[i].second);
-            while (ce_step()) {
-            }
-            t_ce_stack.clear();
-        }
-        apply_arena_frees();
-        host_gpu_flush();
-        t_queue_id = saved;
-        if (done) {
-            done();
-        }
-        return;
-    }
     // The command buffers' rounds so far: the game has written all it submits
     // (Job::round_seq); and what of each chunk's round under way is submitted.
     const std::uint64_t round_seq = host_lists::round_seq_now();
-    if (host_lists::g_mode) {
-        for (const auto& cb : cbs) {
-            if (cb.first && cb.second) host_lists::note_submitted(reinterpret_cast<std::uintptr_t>(cb.first), cb.second);
-        }
+    for (const auto& cb : cbs) {
+        if (cb.first && cb.second) host_lists::note_submitted(reinterpret_cast<std::uintptr_t>(cb.first), cb.second);
     }
     Queue* q = queue_for(queue_id);
     std::unique_lock<std::mutex> lk(q->mu);
@@ -4097,62 +2936,34 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
         q->started = true;
         std::thread(cp_thread, q, queue_id).detach();
     }
-    // Walk a snapshot of the command buffers, not the guest's copy: the engine
-    // puts its fences *inside* them (a slot every few dozen packets) and the
-    // CP writes those as it goes; a fence recorded before a mid-walk submit
-    // lands in the live buffer while we are still reading it, and one ahead
-    // of the walk overwrote a packet header - an unparsable dword, a packet
-    // lost (an ACQUIRE_MEM's header became the fence's 1), sometimes a 200 ms
-    // wait on a label that never came, in most soaks.
-    // Snapshot walks: 0 of those in two soaks, 1 each in the live pair, the
-    // same frames; with GX drawing natively the stream is ~1-2 MB/s, so the
-    // copy costs nothing measurable (it was off when every draw went through
-    // PM4). BBHOST_CP_COPY=0 walks the guest memory directly.
-    static const bool copy_cbs = [] {
-        const char* e = std::getenv("BBHOST_CP_COPY");
-        return !(e && e[0] == '0');
-    }();
-    // BBHOST_HOST_LISTS=2: each range's part of its host list, taken here,
-    // where the range is complete and its chunk cannot be written again yet.
-    std::vector<host_lists::Taken> lists{};
-    if (host_lists::g_mode == 2) {
-        lists.resize(cbs.size());
-        for (std::size_t k = 0; k < cbs.size(); ++k) {
-            if (cbs[k].first && cbs[k].second >= 4) host_lists::take(reinterpret_cast<std::uintptr_t>(cbs[k].first), cbs[k].second, &lists[k]);
-        }
-    }
-    if (copy_cbs && host_lists::g_mode == 1 && !g_cp_census) {
-        // BBHOST_HOST_LISTS=1 (the handoff): each range as the packets its
-        // host list holds - our tokens, the labels, the waits, the calls -
-        // copied out in order, instead of all its bytes; the data and markers
-        // between them stay behind. A range without a list it can trust
-        // (host_lists::hand_over says why) is copied whole and walked as
-        // before. Not with the census, which maps what it walks back to the
-        // game's buffers.
+    // The command processor runs a copy of what it acts on in the command
+    // buffers, taken here, not the guest's bytes: the engine puts its fences
+    // *inside* them (a slot every few dozen packets) and the CP writes those
+    // as it goes; read in place (as the walk once did), a fence landed in the
+    // live buffer while it was still being read, and one ahead of the reader
+    // overwrote a packet header - an unparsable dword, a packet lost (an
+    // ACQUIRE_MEM's header became the fence's 1), sometimes a 200 ms wait on a
+    // label that never came, in most soaks. The handoff: each range
+    // as the packets its host list holds - our tokens, the labels, the waits,
+    // the calls - copied out in order, instead of all its bytes; the data and
+    // markers between them stay behind, and each range runs as its program
+    // (host/cp_handover.h). A range with none is counted by why and not run.
+    {
+        static std::once_flag said;
+        std::call_once(said, [] {
+            host_log("cp programs: every handed-over range runs as its packets, an indirect buffer's from its list, a NOP-only range "
+                     "as nothing, an inert constant-engine buffer dropped - nothing walked; a range, callee or constant-engine buffer "
+                     "with no program is counted and not run");
+        });
         Job job;
-        job.guest = cbs;
         job.origin = cbs;
-        // BBHOST_CP_PROGRAMS: each handed-over range also a program over its copy (host/host_lists.h).
-        job.cp_programs = host_lists::g_cp_programs;
-        const int programs = job.cp_programs;
-        if (programs) {
-            static std::once_flag said;
-            std::call_once(said, [programs] {
-                host_log("cp programs (BBHOST_CP_PROGRAMS=%d): %s", programs,
-                         programs == 1 ? "every handed-over range runs as its packets, an indirect buffer's from its list, a NOP-only "
-                                         "range as nothing, an inert constant-engine buffer dropped - no walk"
-                                       : "the walk of every range compared with its program, nothing skipped");
-            });
-        }
-        std::vector<host_lists::Packet> placed;
-        host_lists::Taken taken;
         const int token_mode = gxvk_lists::list_token();
+        const auto mapped = [](std::uint64_t va, std::size_t bytes) { return hle_kernel_va_mapped(va, bytes); };
         for (std::size_t k = 0; k < cbs.size(); ++k) {
             const auto& cb = cbs[k];
             // Stage 4b.5: an executed GX list's spans from here (gxvk_lists::list_executed published them): its program,
-            // the pool's or built here from the very host lists the hand-over takes (host/gxvk_list_token.h). With the
-            // run (=1) the program's packets are its ranges' hand-over; with the compare (=2) the ranges are handed over
-            // as well, for the walk to check the program against.
+            // the pool's or built here from the very host lists the hand-over takes (host/gxvk_list_token.h), whose
+            // packets are its ranges' hand-over.
             gxvk_lists::ExecSpans e;
             if (token_mode && cb.first && cb.second >= 4 && gxvk_lists::exec_spans_take(reinterpret_cast<std::uintptr_t>(cb.first), cb.second, &e)) {
                 int why = e.n > gxvk_lists::kExecSpans ? list_token::kSmMoreSpans : k + e.n > cbs.size() ? list_token::kSmRanges : -1;
@@ -4166,71 +2977,32 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
                 if (why >= 0) list_token::submit_miss(why);
                 if (prog) {
                     job.programs.emplace_back(prog, static_cast<std::uint32_t>(k), e.n, pool);
-                    if (token_mode == 1) {
-                        for (std::uint32_t j = 0; j < e.n; ++j) {
-                            std::size_t bytes = 0;
-                            const std::uint32_t* const packets = list_token::span_packets(prog, j, &bytes);
-                            job.cbs.emplace_back(packets, bytes);
-                            job.guest[k + j].first = nullptr;  // handed over: the program's packets
-                        }
-                        k += e.n - 1;
-                        continue;
+                    for (std::uint32_t j = 0; j < e.n; ++j) {
+                        std::size_t bytes = 0;
+                        const std::uint32_t* const packets = list_token::span_packets(prog, j, &bytes);
+                        job.cbs.emplace_back(packets, bytes);
                     }
-                }
-            }
-            bool nops = false;  // (=2: a NOP-only range, walked and checked to act on nothing)
-            if (cb.first && cb.second >= 4) {
-                const std::uint64_t va = reinterpret_cast<std::uintptr_t>(cb.first);
-                std::vector<std::uint8_t> packets;
-                host_lists::take(va, cb.second, &taken);
-                int why = -1;
-                if (host_lists::hand_over(va, cb.second, taken, &packets, programs ? &placed : nullptr, &why)) {
-                    job.owned.push_back(std::move(packets));
-                    job.cbs.emplace_back(job.owned.back().data(), job.owned.back().size());
-                    job.guest[k].first = nullptr;  // not the game's bytes: nothing to compare after the walk
-                    if (programs) add_range_program(job, k, placed, false);
+                    k += e.n - 1;
                     continue;
                 }
-                if (programs) {
-                    // A range with no list holding nothing but NOPs of no token: handed over as nothing (=1).
-                    const bool mapped = hle_kernel_va_mapped(va, cb.second);
-                    nops = mapped && why == host_lists::kRefNoList && host_lists::nop_only(static_cast<const std::uint32_t*>(cb.first), cb.second / 4);
-                    if (!nops) note_walked(queue_id, k, cbs.size(), cb, mapped ? why : cp_programs::kWhyUnmapped);
-                    if (nops && programs == 1) {
-                        job.cbs.emplace_back(nullptr, 0);
-                        job.guest[k].first = nullptr;
-                        add_range_program(job, k, {}, true);
-                        continue;
-                    }
-                }
-            } else if (programs == 1) {
-                job.cbs.push_back(cb);  // (no dword: nothing to run)
-                add_range_program(job, k, {}, false);
-                continue;
             }
-            const std::vector<std::pair<const void*, std::size_t>> one{cb};
-            job.cbs.push_back(snapshot_cbs(one, job.owned)[0]);
-            if (nops) add_range_program(job, k, {}, true);
+            std::pair<const void*, std::size_t> kept{nullptr, 0};
+            int why = -1;
+            const cp_handover::What w = job.handed.add(k, reinterpret_cast<std::uintptr_t>(cb.first), cb.second, mapped, &kept, &why);
+            job.cbs.push_back(kept);
+            if (w == cp_handover::kNone) {
+                note_no_program(queue_id, k, cbs.size(), cb, why);
+            } else if (w == cp_handover::kProgram) {
+                const cp_handover::RangeProgram& rp = job.handed.ranges.back();
+                cp_programs::g.ranges.fetch_add(1, std::memory_order_relaxed);
+                cp_programs::g.items.fetch_add(rp.hi - rp.lo, std::memory_order_relaxed);
+            } else {
+                (job.handed.ranges.back().nops ? cp_programs::g.nops : cp_programs::g.empty).fetch_add(1, std::memory_order_relaxed);
+            }
         }
-        if (programs) {
-            hand_over_ce(job, queue_id, ce_cbs, cbs.size());
-        } else {
-            job.ce_cbs = snapshot_cbs(ce_cbs, job.owned);
-        }
+        hand_over_ce(queue_id, ce_cbs, cbs.size());
         job.done = std::move(done);
         q->jobs.push_back(std::move(job));
-    } else if (copy_cbs) {
-        Job job;
-        job.cbs = snapshot_cbs(cbs, job.owned);
-        job.ce_cbs = snapshot_cbs(ce_cbs, job.owned);
-        job.guest = cbs;
-        job.origin = cbs;
-        job.done = std::move(done);
-        job.lists = std::move(lists);
-        q->jobs.push_back(std::move(job));
-    } else {
-        q->jobs.push_back(Job{cbs, ce_cbs, {}, {}, std::move(done)});
-        q->jobs.back().lists = std::move(lists);
     }
     q->jobs.back().free_event = g_arena_free_event.load(std::memory_order_relaxed);
     q->jobs.back().round_seq = round_seq;
@@ -4239,13 +3011,12 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
     q->jobs.back().seq = g_submitted_total.fetch_add(1, std::memory_order_release) + 1;
     q->cv.notify_all();
     // Do not let the game get far ahead of the command processor. On hardware
-    // the GPU consumes a command buffer as it is submitted; here a software
-    // walker can fall many submits behind, and the game - which recycles its
-    // command buffers on its own schedule - then rewrites a buffer we have not
-    // walked yet. That shows up as a PM4 desync mid-buffer ("walk stopped
-    // early"), and everything after it is lost, including the end-of-flush
-    // fence the game waits on: it then spins for a flush that can never
-    // complete. That was with two submits of slack, which is also what bounded
+    // the GPU consumes a command buffer as it is submitted; here the command
+    // processor can fall many submits behind (its programs are copies taken at
+    // the submission; when it walked the buffers in place, the game - which
+    // recycles them on its own schedule - rewrote one before it was read, a
+    // desync that lost everything after it, the end-of-flush fence the game
+    // waits on included). That was with two submits of slack, which is also what bounded
     // the pipeline: the render thread spent 62% of its time here at a 60 fps
     // target, the game could not run a frame ahead of the command processor,
     // and neither was ever busy. Six (a frame and a half) took the world from
@@ -4338,6 +3109,19 @@ std::string hle_gnm_flush_reasons() {
 std::uint64_t hle_gnm_submitted_total() { return g_submitted_total.load(std::memory_order_acquire); }
 std::uint64_t hle_gnm_cp_job_seq() { return t_cp_job_seq; }
 std::uint64_t hle_gnm_retired_total() { return g_retired_total.load(std::memory_order_acquire); }
+
+std::uint64_t hle_gnm_walked_floor() {
+    // The total first: a job numbered up to it was in its queue (pushed and numbered under the queue's lock) before
+    // the queue is looked at below.
+    std::uint64_t floor = g_submitted_total.load(std::memory_order_acquire);
+    std::lock_guard<std::mutex> lk(g_queues_mu);
+    for (auto& kv : g_queues) {
+        Queue* q = kv.second;
+        std::lock_guard<std::mutex> ql(q->mu);
+        floor = held_memory::fold_walked(floor, q->walking_seq ? q->walking_seq : (q->jobs.empty() ? 0 : q->jobs.front().seq));
+    }
+    return floor;
+}
 
 std::uint64_t hle_gnm_cp_backlog() {
     std::uint64_t total = 0;
@@ -4662,8 +3446,6 @@ GUEST_ABI int hle_gx_arena_acquire(std::uint64_t* allocator, std::uint64_t* out)
     return status;
 }
 
-void hle_gnm_execute(const void* cb, std::size_t bytes) { execute_one(cb, bytes); }
-
 // Async-signal-unsafe on purpose: only called from the crash handler.
 void hle_gnm_dump_recent_writes(std::uint64_t near_va, unsigned count) {
     const std::uint64_t total = g_rec_next.load();
@@ -4840,37 +3622,14 @@ void hle_gnm_cp_report() {
     {
         using namespace cp_programs;
         using ull = unsigned long long;
-        const auto whys = [](const std::atomic<std::uint64_t>* v) {
-            std::string out;
-            for (int k = 0; k < kWhys; ++k)
-                if (const std::uint64_t n = v[k].load()) out += std::string(out.empty() ? " " : "; ") + why_name(k) + " " + std::to_string(n);
-            return out.empty() ? std::string(" none") : out;
-        };
-        host_log("cp programs (BBHOST_CP_PROGRAMS=%d): the walk - ranges %llu, indirect buffers' callees %llu, constant-engine packets "
-                 "stepped %llu; ranges as programs %llu (%llu packets), as nothing: NOP-only %llu, of no dword %llu; ranges with none:%s; "
-                 "callees from their lists %llu (%llu packets), NOP-only %llu; callees with none:%s; constant-engine buffers dropped %llu, "
-                 "kept %llu (more than constant RAM), kept after one %llu; constant-RAM dumps in the draw engine's stream %llu",
-                 host_lists::g_cp_programs, static_cast<ull>(g.walked_ranges.load()), static_cast<ull>(g.walked_calls.load()),
-                 static_cast<ull>(g.ce_stepped.load()), static_cast<ull>(g.ranges.load()), static_cast<ull>(g.items.load()),
-                 static_cast<ull>(g.nops.load()), static_cast<ull>(g.empty.load()), whys(g.range_why).c_str(), static_cast<ull>(g.calls.load()),
-                 static_cast<ull>(g.call_items.load()), static_cast<ull>(g.call_nops.load()), whys(g.call_why).c_str(),
-                 static_cast<ull>(g.ce_dropped.load()), static_cast<ull>(g.ce_kept.load()), static_cast<ull>(g.ce_kept_after.load()),
-                 static_cast<ull>(g.de_dumps.load()));
-        if (host_lists::g_cp_programs == 2) {
-            const auto differs = [](const std::atomic<std::uint64_t>* v) {
-                std::string out;
-                for (int k = 0; k < kDfKinds; ++k)
-                    if (const std::uint64_t n = v[k].load()) out += std::string(out.empty() ? " " : "; ") + kDfName[k] + " " + std::to_string(n);
-                return out.empty() ? std::string(" none") : out;
-            };
-            host_log("cp programs (compare): ranges agreeing %llu (%llu packets), NOP-only ranges acting on nothing %llu, callees agreeing %llu "
-                     "(%llu packets), inert constant-engine buffers watched %llu; differing - ranges:%s; callees:%s",
-                     static_cast<ull>(g.agree_ranges.load()), static_cast<ull>(g.agree_items.load()), static_cast<ull>(g.agree_nops.load()),
-                     static_cast<ull>(g.agree_calls.load()), static_cast<ull>(g.agree_call_items.load()), static_cast<ull>(g.ce_watched.load()),
-                     differs(g.differ[0]).c_str(), differs(g.differ[1]).c_str());
-        }
+        // Nothing is walked: what ran, and what had no program and did not run (each must be none).
+        host_log("cp programs: ranges as programs %llu (%llu packets), as nothing: NOP-only %llu, of no dword %llu; callees from their "
+                 "lists %llu (%llu packets), NOP-only %llu; constant-engine buffers dropped %llu; not run (no program) - %s",
+                 static_cast<ull>(g.ranges.load()), static_cast<ull>(g.items.load()), static_cast<ull>(g.nops.load()),
+                 static_cast<ull>(g.empty.load()), static_cast<ull>(g.calls.load()), static_cast<ull>(g.call_items.load()),
+                 static_cast<ull>(g.call_nops.load()), static_cast<ull>(g.ce_dropped.load()), g_not_run.line().c_str());
     }
-    host_log("cp: what written-over packets cost the walk: waits no value could pass %llu (not waited for), tokens without their magic "
+    host_log("cp: what written-over packets cost: waits no value could pass %llu (not waited for), tokens without their magic "
              "%llu (skipped)",
              static_cast<unsigned long long>(g_wait_impossible.load()), static_cast<unsigned long long>(g_tokens_lost.load()));
     if (g_cc_gpu.load() || g_cc_cpu.load() || g_cc_lost.load() || g_cc_same.load() || g_cc_differ.load() || g_cc_no_packet.load()) {
@@ -4879,116 +3638,6 @@ void hle_gnm_cp_report() {
                  static_cast<unsigned long long>(g_cc_gpu.load()), static_cast<unsigned long long>(g_cc_cpu.load()),
                  static_cast<unsigned long long>(g_cc_lost.load()), static_cast<unsigned long long>(g_cc_same.load()),
                  static_cast<unsigned long long>(g_cc_differ.load()), static_cast<unsigned long long>(g_cc_no_packet.load()));
-    }
-    if (g_cp_census) {
-        struct Row {
-            std::uint32_t op;
-            std::uint64_t packets, dwords;
-        };
-        std::vector<Row> rows;
-        std::uint64_t total_packets = 0, total_dwords = 0;
-        for (std::uint32_t op = 0; op < 0x100; ++op) {
-            const std::uint64_t p = g_census_packets[op].load(), d = g_census_dwords[op].load();
-            if (!p) continue;
-            rows.push_back({op, p, d});
-            total_packets += p;
-            total_dwords += d;
-        }
-        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& c) { return a.dwords > c.dwords; });
-        std::string by_op;
-        for (const Row& r : rows) {
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), " op %02x: %llu packets %llu dwords;", r.op, static_cast<unsigned long long>(r.packets),
-                          static_cast<unsigned long long>(r.dwords));
-            by_op += buf;
-        }
-        host_log("cp-census: %llu packets, %llu dwords walked;%s", static_cast<unsigned long long>(total_packets),
-                 static_cast<unsigned long long>(total_dwords), by_op.c_str());
-        std::lock_guard<std::mutex> lk(g_census_mu);
-        std::vector<std::pair<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>>> nops(g_census_nops.begin(), g_census_nops.end());
-        std::sort(nops.begin(), nops.end(), [](const auto& a, const auto& c) { return a.second.second > c.second.second; });
-        std::string by_magic;
-        for (std::size_t i = 0; i < nops.size() && i < 16; ++i) {
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), " %08x: %llu x%llu dwords;", nops[i].first, static_cast<unsigned long long>(nops[i].second.first),
-                          static_cast<unsigned long long>(nops[i].second.second));
-            by_magic += buf;
-        }
-        host_log("cp-census: NOP payloads by magic:%s", by_magic.c_str());
-        std::vector<std::pair<std::uint32_t, std::uint64_t>> regs;
-        for (std::uint32_t r = 0; r < 0x1000; ++r) {
-            if (const std::uint64_t d = g_census_ctx_reg[r].load()) regs.push_back({r, d});
-        }
-        std::sort(regs.begin(), regs.end(), [](const auto& a, const auto& c) { return a.second > c.second; });
-        std::string by_reg;
-        for (std::size_t i = 0; i < regs.size() && i < 20; ++i) {
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), " 0x%03x: %llu;", regs[i].first, static_cast<unsigned long long>(regs[i].second));
-            by_reg += buf;
-        }
-        host_log("cp-census: context/user-config registers still written (dwords), %zu distinct:%s", regs.size(), by_reg.c_str());
-        std::string dma;
-        for (int k = 0; k < kCdKinds; ++k) {
-            if (const std::uint64_t n = g_census_dma[k].load()) {
-                char buf[128];
-                std::snprintf(buf, sizeof(buf), " %s %llu (%.1f MiB);", kCensusDmaName[k], static_cast<unsigned long long>(n),
-                              static_cast<double>(g_census_dma_bytes[k].load()) / (1 << 20));
-                dma += buf;
-            }
-        }
-        host_log("cp-census: DMA_DATA by kind:%s", dma.empty() ? " none" : dma.c_str());
-        std::lock_guard<std::mutex> dlk(g_census_dispatch_mu);
-        {
-            std::vector<std::pair<std::uint64_t, std::pair<int, std::uint64_t>>> rows;
-            for (const auto& [k, n] : g_census_dma_callers) rows.push_back({n, k});
-            std::sort(rows.rbegin(), rows.rend());
-            std::string by;
-            for (std::size_t i = 0; i < rows.size() && i < 24; ++i) {
-                char buf[128];
-                std::snprintf(buf, sizeof(buf), " %s from 0x%llx: %llu;", kCensusDmaName[rows[i].second.first],
-                              static_cast<unsigned long long>(rows[i].second.second), static_cast<unsigned long long>(rows[i].first));
-                by += buf;
-            }
-            host_log("cp-census: DMA_DATA by kind and emitter caller (0: no emitter record):%s", by.empty() ? " none" : by.c_str());
-        }
-        std::vector<std::pair<std::uint64_t, const DispatchCensusKey*>> ds;
-        std::uint64_t by_class[kDcClasses] = {};
-        for (const auto& [k, n] : g_census_dispatches) {
-            ds.push_back({n, &k});
-            by_class[k.cls < kDcClasses ? k.cls : 0] += n;
-        }
-        std::sort(ds.begin(), ds.end(), [](const auto& a, const auto& c) { return a.first > c.first; });
-        std::string classes;
-        for (int k = 0; k < kDcClasses; ++k) {
-            if (!by_class[k]) continue;
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), " %s %llu;", kDispatchClassName[k], static_cast<unsigned long long>(by_class[k]));
-            classes += buf;
-        }
-        host_log("cp-census: dispatch packets run, by what they were:%s", classes.empty() ? " none" : classes.c_str());
-        for (std::size_t i = 0; i < ds.size() && i < 40; ++i) {
-            host_log("cp-census:   %8llu %s, program %s, emitted from 0x%llx", static_cast<unsigned long long>(ds[i].first),
-                     kDispatchClassName[ds[i].second->cls < kDcClasses ? ds[i].second->cls : 0], ds[i].second->program.c_str(),
-                     static_cast<unsigned long long>(ds[i].second->caller));
-        }
-    }
-    std::string dropped;
-    for (int k = 0; k < kDroppedDraws; ++k) {
-        if (const std::uint64_t n = g_draw_packets_dropped[k].load()) {
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), " %s %llu;", kDroppedDrawName[k], static_cast<unsigned long long>(n));
-            dropped += buf;
-        }
-    }
-    host_log("cp: register file %s (%llu dwords of SET_*_REG skipped); draw packets %s%s; dispatch packets %s DISPATCH_DIRECT %llu, "
-             "DISPATCH_INDIRECT %llu",
-             cp_registers() ? "kept" : cp_dispatch_packets() ? "not kept but for the SH registers" : "not kept",
-             static_cast<unsigned long long>(g_register_dwords_skipped.load()), cp_draw_packets() ? "drawn" : "not drawn:",
-             dropped.empty() ? (cp_draw_packets() ? "" : " none") : dropped.c_str(), cp_dispatch_packets() ? "run; dropped" : "not run:",
-             static_cast<unsigned long long>(g_dispatch_packets_dropped[0].load()), static_cast<unsigned long long>(g_dispatch_packets_dropped[1].load()));
-    if (hle_gx_dispatch_native()) {
-        host_log("cp: dispatches from tokens; dispatch packets run from the register file (fallbacks): DISPATCH_DIRECT %llu, DISPATCH_INDIRECT %llu",
-                 static_cast<unsigned long long>(g_dispatch_fallbacks[0].load()), static_cast<unsigned long long>(g_dispatch_fallbacks[1].load()));
     }
     std::size_t labels = 0;
     {

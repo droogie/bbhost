@@ -1,8 +1,8 @@
 #version 460
-// A PS4 (GCN) tiled texture level, untiled on the GPU: the same address math
-// as textures.cpp's untile_slice_reference - thin_index() for the 8x8 micro
-// tile, tiled2d_offset() for ARRAY_2D_TILED_THIN1 on the PS4's eight pipes -
-// one invocation per element, a slice per z. It reads the texture where the
+// A tiled texture level of the game's (GCN), untiled on the GPU: the same
+// address math as host/detile.h's untile_slice_reference - thin_index() for
+// the 8x8 micro tile, tiled2d_offset() for ARRAY_2D_TILED_THIN1 on its eight
+// pipes - one invocation per element, a slice per z. It reads the texture where the
 // game left it, in guest memory imported into Vulkan, and writes the linear
 // elements into the upload's staging span, from which the image is copied as
 // before (textures.cpp, upload_surface). Both by buffer device address.
@@ -36,12 +36,14 @@ uint thin_index(uint x, uint y) {
     return (x & 1u) | ((y & 1u) << 1) | ((x & 2u) << 1) | ((y & 2u) << 2) | ((x & 4u) << 2) | ((y & 4u) << 3);
 }
 
-uint64_t tiled2d_offset(uint x, uint y) {
+// host/detile.h's tiled2d_offset: a macro tile's share of one pipe and bank is bank_height micro tiles, the pipe and
+// the bank come from the slice's coordinates whole, and the bank is rotated by (banks / 2 - 1) a slice.
+uint64_t tiled2d_offset(uint x, uint y, uint slice) {
     const uint num_pipes = 8u;
     const uint micro_bytes = 64u * p.esize;
     const uint macro_pitch = 8u * num_pipes * p.aspect;
     const uint macro_height = 8u * p.bank_height * p.banks / p.aspect;
-    const uint64_t macro_bytes = uint64_t(micro_bytes) * uint64_t(macro_pitch / 8u) * uint64_t(macro_height / 8u);
+    const uint64_t macro_bytes = uint64_t(micro_bytes) * uint64_t(p.bank_height);
     const uint macros_per_row = max(1u, (p.pitch_e + macro_pitch - 1u) / macro_pitch);
     const uint64_t macro_offset = (uint64_t(y / macro_height) * uint64_t(macros_per_row) + uint64_t(x / macro_pitch)) * macro_bytes;
     // the pipe from the micro tile's coordinates
@@ -64,12 +66,13 @@ uint64_t tiled2d_offset(uint x, uint y) {
         bank = (bx3 ^ by5) | ((bx4 ^ by4 ^ by5) << 1) | ((bx5 ^ by3) << 2);
         bank_bits = 3u;
     } else if (p.banks == 4u) {
-        bank = (bx3 ^ by4) | ((bx4 ^ by3 ^ by4) << 1);
+        bank = (bx3 ^ by4) | ((bx4 ^ by3) << 1);
         bank_bits = 2u;
     } else {
         bank = bx3 ^ by3;
         bank_bits = 1u;
     }
+    bank = (bank ^ ((p.banks / 2u - 1u) * slice)) & (p.banks - 1u);
     // the element within the micro tile, and the micro tile within the bank tile
     const uint64_t elem = uint64_t(thin_index(x & 7u, y & 7u)) * p.esize + uint64_t(ty & (p.bank_height - 1u)) * micro_bytes;
     const uint64_t total = macro_offset + elem;
@@ -89,7 +92,7 @@ void main() {
         const uint64_t tile = uint64_t(y / 8u) * tiles_per_row + uint64_t(x / 8u);
         off = tile * uint64_t(64u * p.esize) + uint64_t(thin_index(x & 7u, y & 7u)) * p.esize;
     } else {
-        off = tiled2d_offset(x, y);
+        off = tiled2d_offset(x, y, slice);
     }
     // Past the slice's tiled extent: outside the padded surface, left alone
     // (the CPU's 2D path skips these too; linear and 1D surfaces that reach

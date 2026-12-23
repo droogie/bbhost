@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -174,11 +175,12 @@ struct QuadRun {
 // its quad neighbours' quad operations read), OpDemoteToHelperInvocation
 // making it a helper that runs on and writes nothing.
 QuadRun run_quad(const std::vector<std::uint32_t>& spv, float x0, float y0, const std::array<float, 4>& attr0,
-                 const std::array<float, 4>* clip = nullptr, std::uint32_t clip_location = 0) {
+                 const std::array<float, 4>* clip = nullptr, std::uint32_t clip_location = 0,
+                 const std::map<std::uint32_t, std::uint32_t>& specialization = {}) {
     QuadRun run;
     using Vec = std::array<std::uint32_t, 4>;
     std::map<std::uint32_t, std::array<Vec, 4>> val;  // id -> per-invocation value
-    std::map<std::uint32_t, std::uint32_t> constants, builtin, location, storage;
+    std::map<std::uint32_t, std::uint32_t> constants, builtin, location, storage, spec_id;
     std::map<std::uint32_t, Vec> composites;  // OpConstantComposite of up to four scalar constants
     std::map<std::uint32_t, std::array<float, 4>> outputs;
     const auto fail = [&](const std::string& why) {
@@ -201,9 +203,15 @@ QuadRun run_quad(const std::vector<std::uint32_t>& spv, float x0, float y0, cons
         case 71:  // OpDecorate
             if (a[1] == 11) builtin[a[0]] = a[2];
             if (a[1] == 30) location[a[0]] = a[2];
+            if (a[1] == 1) spec_id[a[0]] = a[2];
             continue;
         case 59: storage[a[1]] = a[2]; continue;  // OpVariable
         case 43: constants[a[1]] = a[2]; continue;  // OpConstant (low word)
+        case 50: {                                  // OpSpecConstant: the pipeline's value or its default
+            const auto s = spec_id.count(a[1]) ? specialization.find(spec_id[a[1]]) : specialization.end();
+            constants[a[1]] = s != specialization.end() ? s->second : a[2];
+            continue;
+        }
         case 44: {                                  // OpConstantComposite
             Vec v{};
             for (std::uint32_t k = 2; k < n - 1 && k < 6; ++k) v[k - 2] = constants.count(a[k]) ? constants[a[k]] : 0;
@@ -296,6 +304,21 @@ QuadRun run_quad(const std::vector<std::uint32_t>& spv, float x0, float y0, cons
                 val[a[1]][static_cast<std::size_t>(l)] = {(op == 186 ? x > y : x < y) ? 1u : 0u, 0, 0, 0};
             }
             break;
+        case 171:  // OpINotEqual
+            for (int l = 0; l < 4; ++l) val[a[1]][static_cast<std::size_t>(l)] = {get(a[2], l)[0] != get(a[3], l)[0] ? 1u : 0u, 0, 0, 0};
+            break;
+        case 12:  // OpExtInst: GLSL.std.450 FAbs, FClamp, NMin, NMax (a NaN gives the other operand)
+            if (a[3] == 58) break;  // PackHalf2x16: the packed word itself, 0 here - an export that reads it is wrong
+            if (a[3] != 4 && a[3] != 43 && a[3] != 79 && a[3] != 80) return fail("unsupported extended instruction " + std::to_string(a[3]));
+            for (int l = 0; l < 4; ++l) {
+                const float x = f(get(a[4], l)[0]), y = a[3] == 4 ? 0.0f : f(get(a[5], l)[0]);
+                const float r = a[3] == 4    ? std::fabs(x)
+                                : a[3] == 43 ? std::min(std::max(x, y), f(get(a[6], l)[0]))
+                                : a[3] == 79 ? std::fmin(x, y)
+                                             : std::fmax(x, y);
+                val[a[1]][static_cast<std::size_t>(l)] = {std::bit_cast<std::uint32_t>(r), 0, 0, 0};
+            }
+            break;
         case 156:  // OpIsNan
             for (int l = 0; l < 4; ++l) val[a[1]][static_cast<std::size_t>(l)] = {f(get(a[2], l)[0]) != f(get(a[2], l)[0]) ? 1u : 0u, 0, 0, 0};
             break;
@@ -321,11 +344,17 @@ QuadRun run_quad(const std::vector<std::uint32_t>& spv, float x0, float y0, cons
             }
             break;
         }
+        case 109: case 112:  // OpConvertFToU, OpConvertUToF
+            for (int l = 0; l < 4; ++l) {
+                const std::uint32_t x = get(a[2], l)[0];
+                val[a[1]][static_cast<std::size_t>(l)] = {op == 109 ? static_cast<std::uint32_t>(f(x)) : std::bit_cast<std::uint32_t>(static_cast<float>(x)), 0, 0, 0};
+            }
+            break;
         case 253: case 56: break;  // OpReturn, OpFunctionEnd
         default: return fail("unsupported opcode " + std::to_string(op));
         }
         // An ended invocation computes nothing more: whatever its registers held.
-        const bool has_result = op == 61 || op == 80 || op == 81 || op == 124 || op == 129 || op == 131 || op == 133 || op == 156 ||
+        const bool has_result = op == 12 || op == 109 || op == 112 || op == 171 || op == 61 || op == 80 || op == 81 || op == 124 || op == 129 || op == 131 || op == 133 || op == 156 ||
                                 op == 166 || op == 167 || op == 168 || op == 169 || op == 184 || op == 186 || op == 197 || op == 198 ||
                                 op == 199 || op == 365 || op == 366;
         if (has_result) {
@@ -618,7 +647,10 @@ void cndmask_modifiers() {
 // v_cvt_pkrtz_f16_f32 and a compressed export of its result: the export
 // rounds the pair toward zero itself (gcn/half.h emit_rtz_half, whose clamp
 // constant is 0x477fe000), as GCN's pack does, also where the pack was
-// written under a varying EXEC - in the lift and the reference alike.
+// written under a varying EXEC - in the lift and the reference alike. And what
+// it writes, run: the half's own value for every target by default, and for one
+// that clamps to [-1, 1] itself (gcn::kWideTargetSpecId without its bit) the
+// same up to half's largest, and nothing nearer to 1 past it.
 bool has_u32_constant(const std::vector<std::uint32_t>& spv, std::uint32_t value) {
     for (std::size_t i = 5; i < spv.size() && (spv[i] >> 16);) {
         if ((spv[i] & 0xffff) == 43 && (spv[i] >> 16) == 4 && spv[i + 3] == value) return true;
@@ -691,6 +723,41 @@ void default_inputs() {
     }
 }
 
+// An instance's number handed to the pixel shader as a float and taken back
+// with v_cvt_u32_f32 (gcn/wave.h interp_indices). A GPU that interpolates over
+// w leaves 2 as 1.9999999 at some pixels: still instance 2, in the lift and
+// (the same one add more) in its reference. A value between two numbers
+// truncates as on the PS4, and so does a conversion of anything else - here
+// the same input through a v_mul first.
+void instance_numbers() {
+    if (!gcn::interp_index_on()) return;
+    constexpr std::uint32_t kCvtF32U32 = 6, kCvtU32F32 = 7, kVMul = 8;
+    const std::array<float, 4> attr = {1.9999999f, 2.0f, 136.99998f, 10.5f};
+    for (const bool direct : {true, false}) {
+        std::vector<std::uint32_t> w = {vintrp(0, 2, 0, 0, 0), vintrp(1, 2, 0, 0, 1), sopp(12, 0xc07f)};
+        if (!direct) w.push_back(vop2(kVMul, 2, 2, kOne));  // v2 = 1.0 * v2
+        push(w, {vop1(kCvtU32F32, 3, kV + 2), vop1(kCvtF32U32, 4, kV + 3)});
+        export_mrt0(w, 4, 4, 4, 4);
+        w.push_back(kEndpgm);
+        const Lifted l = lift_words(w);
+        for (const std::string& why : l.lift.rejections) std::fprintf(stderr, "instance number: rejected: %s\n", why.c_str());
+        CHECK(l.ref.ok() && l.lift.ok());
+        if (!l.ref.ok() || !l.lift.ok()) continue;
+        CHECK(spirv_valid(l.ref.spirv) && spirv_valid(l.lift.spirv));
+        CHECK(count_op(l.lift.spirv, 129) == (direct ? 1u : 0u) && count_op(l.ref.spirv, 129) == (direct ? 1u : 0u));  // OpFAdd
+        const QuadRun r = run_quad(l.lift.spirv, 0.0f, 0.0f, attr);
+        if (!r.ok) std::fprintf(stderr, "instance number: %s\n", r.error.c_str());
+        CHECK(r.ok);
+        const std::array<float, 4> want = direct ? std::array<float, 4>{2.0f, 2.0f, 137.0f, 10.0f} : std::array<float, 4>{1.0f, 2.0f, 136.0f, 10.0f};
+        for (std::size_t k = 0; k < 4 && r.ok; ++k) {
+            if (r.out[k] != want[k]) {
+                std::fprintf(stderr, "instance number, %s: %.9g read %g, expected %g\n", direct ? "as interpolated" : "through a v_mul", attr[k], r.out[k], want[k]);
+                ++g_failures;
+            }
+        }
+    }
+}
+
 // The clip prologue (TranslateOptions::ps_clip_discard) and a quad
 // derivative across the clip edge: a pixel the clip distance cuts out reads,
 // on the PS4, as a helper lane of its quad - the clipper left it out of the
@@ -750,6 +817,31 @@ void packed_exports() {
                          varying ? "under a varying EXEC" : "with EXEC set", has_u32_constant(l.lift.spirv, 0x477fe000u),
                          has_u32_constant(l.ref.spirv, 0x477fe000u));
             ++g_failures;
+        }
+        if (varying || !l.lift.ok()) continue;
+        const auto bits = [](float v) { return std::bit_cast<std::uint32_t>(v); };
+        const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+        const float values[] = {0.0f,     -0.0f,    1.0f,     -1.0f,     0.1f,     -0.3333333f, 0.99999994f, 1.0009766f, 2047.9999f, 65503.0f, 65504.0f,  -65504.0f,
+                                65519.9f, 65535.99f, 65536.0f, -65536.0f, 1.0e6f,   -1.0e6f,     3.0e38f,     -3.0e38f,   inf,        -inf,     nan,        6.1035156e-5f,
+                                6.2e-5f,  3.0e-5f,  1.0e-7f,  -1.0e-7f};
+        for (const float x : values) {
+            const QuadRun every = run_quad(l.lift.spirv, 0.0f, 0.0f, {x, x, x, x});
+            const QuadRun fixed_point = run_quad(l.lift.spirv, 0.0f, 0.0f, {x, x, x, x}, nullptr, 0, {{gcn::kWideTargetSpecId, 0xfeu}});
+            const QuadRun another = run_quad(l.lift.spirv, 0.0f, 0.0f, {x, x, x, x}, nullptr, 0, {{gcn::kWideTargetSpecId, 0xfdu}});
+            if (!every.ok || !fixed_point.ok || !another.ok) {
+                std::fprintf(stderr, "a packed export of %g does not run: %s\n", x, (every.ok ? fixed_point.ok ? another : fixed_point : every).error.c_str());
+                ++g_failures;
+                break;
+            }
+            // GCN's pack: ten bits of mantissa, the rest cut off; a finite magnitude past 65504 is 65504.
+            const float half = std::isfinite(x) && std::fabs(x) > 65504.0f ? std::copysign(65504.0f, x)
+                               : std::isfinite(x)                          ? std::bit_cast<float>(bits(x) & 0xffffe000u)
+                                                                           : x;
+            const auto clamped = [](float v) { return std::isnan(v) ? 0.0f : std::fmin(std::fmax(v, -1.0f), 1.0f); };
+            CHECK(std::isnan(x) ? std::isnan(every.out[0]) : bits(every.out[0]) == bits(half));
+            CHECK(std::isnan(x) ? std::isnan(another.out[0]) : bits(another.out[0]) == bits(half));  // another target's bit
+            CHECK(std::isnan(x) ? std::isnan(fixed_point.out[0]) : bits(clamped(fixed_point.out[0])) == bits(clamped(half)));
+            CHECK(!(std::fabs(x) <= 65504.0f) || bits(fixed_point.out[0]) == bits(half));
         }
     }
 }
@@ -2896,7 +2988,7 @@ constexpr std::uint32_t kSampleLz = 39;                                        /
 // interpolation at the centre) and lifts against that reference.
 // `exclude`: resource paths left to the page table (cb_ssbo_exclude).
 gcn::LiftResult lift_words(const std::vector<std::uint32_t>& words, gcn::Program* out = nullptr, gcn::TranslateResult* reference = nullptr,
-                           const std::vector<std::string>& exclude = {}) {
+                           const std::vector<std::string>& exclude = {}, const std::function<void(gcn::TranslateOptions&)>& options = {}) {
     const gcn::Program p = gcn::decode(words.data(), words.size());
     CHECK(p.errors.empty());
     if (out) *out = p;
@@ -2908,6 +3000,7 @@ gcn::LiftResult lift_words(const std::vector<std::uint32_t>& words, gcn::Program
     o.cb_ssbo = true;
     o.cb_no_fallback = true;
     o.cb_ssbo_exclude = exclude;
+    if (options) options(o);
     const gcn::TranslateResult ref = gcn::translate(p, o);
     if (!ref.ok()) std::fprintf(stderr, "reference failed: %s\n", ref.errors[0].c_str());
     CHECK(ref.ok());
@@ -3224,7 +3317,13 @@ ScalarRun run_scalar_ps(const std::vector<std::uint32_t>& spv, const std::array<
             if (c == chains.end()) return fail("a load of something other than the params or a storage buffer");
             const std::uint32_t base = c->second.base;
             const auto& idx = c->second.idx;
-            if (storage[base] == 2) {  // Uniform: the params block
+            if (storage[base] == 2 && binding[base] != gcn::kBindingParams) {  // Uniform: a constant buffer's block of uvec4s
+                const auto b = buffers.find(binding[base]);
+                if (b == buffers.end() || idx.size() != 3 || idx[0] != 0) return fail("a uniform buffer the test does not give");
+                const std::uint32_t at = idx[1] * 4 + idx[2];
+                if (idx[2] > 3 || at >= b->second.size()) return fail("a uniform-buffer read past the binding (dword " + std::to_string(at) + ")");
+                set(a[1], b->second[at]);
+            } else if (storage[base] == 2) {  // Uniform: the params block
                 if (idx.size() != 3) return fail("a params load of another shape");
                 const std::uint32_t k = idx[1] * 4 + idx[2];
                 if (k >= 16) return fail("a params entry past 16");
@@ -3319,6 +3418,61 @@ void ranged_loads() {
     // words are data the lift does not have.
     CHECK(rejected_with(lift_words(program(), nullptr, nullptr, {"user_sgpr[2]->load(+16)"}),
                         "data from a scalar load the reference walks the page table for"));
+}
+
+// s_buffer_load_dwordx4 at a constant offset, read in the three ways a draw
+// may have it: from a uniform buffer, with no check of the V#'s range - the
+// host binds one only where the range holds every dword the stage reads - and
+// so with none in the module; from a storage buffer in the lift a draw takes
+// where it could not be bound as a uniform buffer (cb_ranged_dwords), each
+// dword past the range 0, as GCN reads; and from a storage buffer with neither
+// option, unchecked.
+void constant_loads() {
+    constexpr std::uint32_t kBufferLoadX4 = 10;  // SMRD s_buffer_load_dwordx4
+    Asm a;
+    a.smrd(kLoadX4, 8, 2, 4);         // s_load_dwordx4 s[8:11], s[2:3], 0x4: the V#
+    a.sopp(kWaitcnt, 0);
+    a.smrd(kBufferLoadX4, 12, 8, 6);  // s_buffer_load_dwordx4 s[12:15], s[8:11], 0x6
+    a.sopp(kWaitcnt, 0);
+    for (std::uint32_t k = 0; k < 4; ++k) a.vop1(kVMov, k, 12 + k);
+    a.exp_mrt0(0, 1, 2, 3);
+    a.endpgm();
+    std::vector<std::uint32_t> data(64);
+    for (std::uint32_t k = 0; k < 64; ++k) data[k] = 0x1000u + k;
+    enum { kUniform, kRanged, kPlain };
+    for (const int form : {kUniform, kRanged, kPlain}) {
+        gcn::TranslateResult ref;
+        const gcn::LiftResult l = lift_words(a.w, nullptr, &ref, {}, [&](gcn::TranslateOptions& o) {
+            if (form == kUniform) o.cb_uniform_dwords = gcn::kCbUniformDwords;
+            if (form == kRanged) o.cb_ranged_dwords = gcn::kCbUniformDwords;
+        });
+        CHECK(lifted_valid(l));
+        CHECK(ref.buffers.size() == 2 && ref.buffers[1].max_dw == 10 && !ref.buffers[1].ranged && !ref.buffers[1].indexed);
+        if (!l.ok() || ref.buffers.size() != 2) return;
+        CHECK(count_op(l.spirv, 176) == (form == kRanged ? 4u : 0u));  // OpULessThan
+        const std::uint32_t mask = form == kUniform ? gcn::cb_uniform_mask(ref.buffers, gcn::kCbUniformDwords, gcn::Stage::Pixel) : 0;
+        CHECK(form != kUniform || (mask & 2));
+        std::uint32_t at[2];  // the table's binding and the buffer's
+        for (std::size_t k = 0; k < 2; ++k) at[k] = form == kUniform ? gcn::cb_binding_in_layout(ref.buffers, mask, k, gcn::Stage::Pixel) : ref.buffers[k].binding;
+        for (const auto& [range, bias] : {std::array<std::uint32_t, 2>{10, 0}, {64, 0}, {8, 0}, {6, 0}, {0, 0}, {9, 5}, {10, 5}}) {
+            if (form == kUniform && range < ref.buffers[1].max_dw) continue;  // the host binds no uniform buffer there
+            std::array<std::uint32_t, 16> user{}, biases{}, ranges{};
+            biases[1] = bias;
+            ranges[1] = range;
+            const ScalarRun r = run_scalar_ps(l.spirv, user, biases, ranges, {{at[0], std::vector<std::uint32_t>(16, 0)}, {at[1], data}});
+            if (!r.ok) std::fprintf(stderr, "constant load, form %d: %s\n", form, r.error.c_str());
+            CHECK(r.ok);
+            for (std::uint32_t k = 0; k < 4 && r.ok; ++k) {
+                const std::uint32_t dw = 6 + k;
+                const std::uint32_t want = form == kRanged && dw >= range ? 0 : data[(form == kUniform ? 0 : bias) + dw];
+                if (r.mrt0[k] != want) {
+                    std::fprintf(stderr, "constant load of dword %u, form %d (range %u, bias %u): read %08x, expected %08x\n", dw, form, range, bias,
+                                 r.mrt0[k], want);
+                    ++g_failures;
+                }
+            }
+        }
+    }
 }
 
 // tbuffer_load_format_* by index from a V# in a table: the instruction's
@@ -3734,6 +3888,7 @@ void run() {
     spills();
     descriptor_loads();
     ranged_loads();
+    constant_loads();
     typed_loads();
     index_bounds();
     oob_counting();
@@ -5199,6 +5354,7 @@ int main(int argc, char** argv) {
     cndmask_modifiers();
     packed_exports();
     default_inputs();
+    instance_numbers();
     clip_demote();
     synthetic_swizzles();
     swizzles_in_blocks();

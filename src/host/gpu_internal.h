@@ -1,5 +1,6 @@
 #pragma once
 
+#include "host/vertex_recorded.h"
 #include "host/gpu_mutex.h"
 #include <cstdio>
 
@@ -14,6 +15,7 @@
 #include "host/cache_rw.h"
 #include "host/gxvk_homes.h"
 #include "host/gxvk_lists.h"
+#include "host/staged_rings.h"
 #include "host/stream_ops.h"
 
 #include <vulkan/vulkan.h>
@@ -80,6 +82,8 @@ void bb_cmd_pipeline_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPi
 #define vkCmdPipelineBarrier(c, s, d, f, nm, m, nb, b, ni, i) bb_cmd_pipeline_barrier((c), (s), (d), (f), (nm), (m), (nb), (b), (ni), (i))
 
 #include <array>
+#include <emmintrin.h>
+
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -92,6 +96,7 @@ void bb_cmd_pipeline_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPi
 
 #include "host/heap_compact.h"  // the compaction's blocks and items (global namespace)
 #include "host/gpu_markers.h"   // the ops between the draws, for a device-loss report (OpWindow below)
+#include "host/particle_path.h"  // which stages draw the GPU particles
 #include "host/heap_drain.h"    // the targets' drain and the keeper while the vertex copies are refused room
 
 namespace gpu {
@@ -294,6 +299,14 @@ struct ComputePipeline {
     VkPipeline pipeline = VK_NULL_HANDLE;
     gcn::TranslateResult meta;
     std::shared_ptr<ComputeLean> lean;  // null: none (off, nothing to bind, or it failed)
+    // The walking variant (module, pipeline) is built at the first dispatch
+    // that needs it - a buffer of the lean one does not bind, or a capture -
+    // when there is a lean one (gpu.cpp walking_compute_make): its program and
+    // options for that, `meta` holding its module's words already.
+    bool walking_deferred = false;
+    bool walking_failed = false;  // it could not be made: the dispatches that need it are skipped, the lean one's go on
+    std::vector<std::uint32_t> walk_words;
+    gcn::TranslateOptions walk_options;
     std::string name;
     bool failed = false;
     // Its pipeline is still in the driver's compiler on a worker, and was not
@@ -335,11 +348,6 @@ struct ComputePipeline {
     bool lifted = false;
     std::string lift_why;
     std::uint64_t dispatches = 0;
-    // The user-data dwords the translation touches at all (table_slots_read's
-    // `any`), worked out the first time a dispatch asks for it
-    // (GpuDispatch::want_user_reads: the dispatch-token shadow).
-    std::uint32_t user_reads = 0xffff;
-    bool user_reads_known = false;
     bool oob_named = false;  // BBHOST_OOB_COUNT: its counter slot named (note_oob_compute_slot)
 };
 
@@ -351,6 +359,16 @@ struct Located {
     VkDeviceSize offset = 0;
     VkDeviceSize avail = 0;
 };
+// A Located, or a VkDescriptorBufferInfo (the same three words), written whole: its buffer and its offset with one
+// 16-byte store. Both are copied on with 16-byte loads right after they are made, and such a load is served from the
+// store buffer only when one store wrote all of it: after two it waits until both have left the buffer, behind the copy
+// of the draw's data made just before (2.4% of the command processor's time in Old Yharnam, at one line).
+template <class T>
+inline void put_place(T& to, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize length) {
+    static_assert(sizeof(T) == 24 && std::is_trivially_copyable_v<T> && sizeof(VkBuffer) == 8);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(&to), _mm_set_epi64x(static_cast<long long>(offset), reinterpret_cast<long long>(buffer)));
+    std::memcpy(reinterpret_cast<char*>(&to) + 16, &length, 8);
+}
 
 struct Gpu {
     std::uint32_t max_lds_bytes = 32 * 1024;  // maxComputeSharedMemorySize
@@ -468,6 +486,11 @@ struct Gpu {
     // fg_queues[2], frame generation's async work: that one's queue when it
     // was made, else `family` (host/framegen.h).
     std::uint32_t compute_family = UINT32_MAX, fg_async_family = 0;
+    // A transfer-only queue family (UINT32_MAX: none) and, where the staged rings' copies run on it (rings_xfer: by
+    // default, BBHOST_RINGS_STAGED=graphics not), its queue - used by the submitting thread under xfer_mu.
+    std::uint32_t xfer_family = UINT32_MAX;
+    VkQueue xfer_queue = VK_NULL_HANDLE;
+    std::mutex xfer_mu;
     VkCommandPool pool = VK_NULL_HANDLE;
     // The command buffer being recorded and its fence/pool: aliases of
     // slots[slot] so the recording code does not care about slots. Recording
@@ -616,6 +639,8 @@ struct Gpu {
     // Graphics constant buffers, pushed per draw into set 2 (cb_push_on()):
     // the vertex stage's at bindings 112-127, the pixel stage's at 128-143.
     VkDescriptorSetLayout cb_push_layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout cb_push_uniform_layout = VK_NULL_HANDLE;  // the uniform layout's (g.cb_uniform_dwords): a lifted pipeline's
+    std::uint32_t ubo_per_stage = 0;                                  // maxPerStageDescriptorUniformBuffers
     // BBHOST_BINDLESS=1 (bindless.cpp): graphics stages read
     // images and samplers from one global set (set 3); their own sets hold the
     // params block alone. gfx_set_layout is the graphics stage sets' layout:
@@ -682,6 +707,13 @@ struct Gpu {
     VkDeviceMemory dummy_ssbo_mem = VK_NULL_HANDLE;
     VkDeviceSize ssbo_align = 1;
     VkDeviceSize ssbo_max_range = 0;
+    // Constant buffers as uniform buffers (BBHOST_CB_UNIFORM; gcn::cb_uniform_mask):
+    // the device's uniform-buffer alignment and largest binding, and the largest
+    // buffer in dwords a vertex or pixel stage's lift declares as one (0: none -
+    // no push descriptors, too few uniform buffers a stage, or switched off).
+    VkDeviceSize ubo_align = 256;
+    std::uint32_t ubo_max_range = 0;
+    std::uint32_t cb_uniform_dwords = 0;
     // Guest memory.
     void* mirror = nullptr;
     std::uint64_t mirror_size = 0;
@@ -858,6 +890,34 @@ void precompile_set_loading(bool loading);
 void precompile_set_world_reached();
 // The jobs queued and compiling on the precompile workers.
 std::size_t precompile_backlog();
+// The same with the predicted variants behind them (the loading screen's wait).
+std::size_t precompile_backlog_all();
+// The loading screen's wait's end (host_gpu_set_load_hold), or the end of a
+// loading screen that did not wait ("wait's end", "loading screen's end"): the
+// names still queued, and the minute after it (render.cpp HoldLeftovers).
+void precompile_note_hold_leftovers(const char* at);
+void precompile_hold_leftovers_report();
+void note_hold_leftover_use(const std::string& name);  // a draw's first translation of a program
+// A loading screen is up (render.cpp precompile_set_loading): new jobs go ahead of the older ones.
+bool precompile_loading_now();
+std::uint64_t precompile_load_seq();  // loading screens so far
+// The jobs the loading screen now up (or the last) queued: not done yet, and all of them.
+// `boot`: of the pending, the start's (BBHOST_LOAD_HOLD_BOOT: the recorded pipelines).
+void precompile_own_work(std::size_t& pending, std::size_t& queued, std::size_t& boot);
+// The start's compiles were cold (precompile_start_cold): no translation cache, or its pixel shader libraries built over twice as slowly as this device's fastest start yet (over 10 ms without a record).
+bool precompile_start_cold();
+// A start's first 256 pixel shader library builds' time, the record its cold gate compares the next start with.
+void start_pace_note(std::uint64_t n, std::uint64_t us);
+// An input layout GX made (gx_resources.cpp's input-layout creator, on its
+// return): its fetch shader and its vertex records' format words copied for
+// the vertex shader's program, while the objects are alive (render.cpp
+// LayoutCopy) - for building a hull draw's LS ahead of the draw.
+// `elements`, `count`: the creator's element descriptions (7 dwords each: semantic, index, ..., stream at 3, offset at 4, format at 5).
+void note_input_layout(std::uint64_t layout, std::uint64_t vs_object, std::uint64_t elements, std::uint64_t count);
+// Fewer precompile workers for that long (a wait's end, a cold start's first frames: BBHOST_LOAD_HOLD_QUIET_S); the
+// tick gives them back after. `when`: for the log.
+void precompile_quiet(double seconds, const char* when);
+void precompile_quiet_tick();
 
 // gpu.cpp
 bool init_locked();
@@ -1162,6 +1222,50 @@ void note_import_memory(std::uint32_t type, int how) noexcept;
 // (gxvk_homes_vk.cpp homes_block_make). False: no such type or no room.
 bool create_buffer_in_type(DevBuffer& b, std::uint64_t size, std::uint32_t type);
 bool rings_in_vram();
+// The rings the CPU writes and the shaders read, staged (host/staged_rings.h): each ring device-local memory nobody
+// maps, written by the CPU in a host-memory copy at the same offsets, the ranges a recording wrote copied across at its
+// submission before its draws. Off by default: with BBHOST_RINGS_STAGED=1 on a discrete GPU with a transfer queue for
+// the copies (=graphics: without one too), BBHOST_RINGS_IN_VRAM not given; where the rings go is settled once the
+// device is made (staged_rings_queue_made).
+bool rings_staged();
+staged_rings::Placement rings_placement();
+enum StagedRingId : int { kStagedParams, kStagedCb, kStagedSnap, kStagedMw, kStagedRings };
+// Ring `id` made staged, `size` bytes: `out` its device-local buffer (`usage` and transfer usage) with `out.map` the host
+// staging the CPU writes. False, `out` untouched, when there is no device-local memory for it or no staging: the caller
+// places it as before. `what` names it in the log and in a device-loss report; `owner` tags its memory.
+bool create_staged_ring(int id, DevBuffer& out, std::uint64_t size, VkBufferUsageFlags usage, const char* what, const char* owner);
+// Whether ring `id` is staged (made so).
+bool staged_ring_on(int id);
+// [at, at + bytes) of ring `id` written for the open recording: copied across at its submission (nothing unless the
+// ring is staged). The command processor's, under g.mu; a draw context's writes go into its own spans instead.
+// `exact`: never joined to a span below it across a gap (staged_rings.h Span).
+void staged_note(int id, std::uint64_t at, std::uint64_t bytes, bool exact = false);
+// The pool arena's: a spliced commit read segment `seg` of the arena (at `base` in the constant-buffer copies' ring,
+// `seg_bytes` a segment) at lap `lap` up to `end` in it - what of that lap has not gone across yet goes with the open
+// recording (staged_rings.h Marks). Under g.mu.
+void staged_note_arena(std::uint64_t base, std::uint64_t seg_bytes, std::uint32_t seg, std::uint64_t lap, std::uint64_t end);
+// A spliced commit's own copies in the arena, `bytes` (the report sets what went across against what was read).
+void staged_note_arena_read(std::uint64_t bytes);
+// submit_locked, the recording ended: its rings' copies recorded - into its upload commands when they are open, whose
+// last barrier then serves them (null returned), else into a command buffer of the slot's own, returned, to run first.
+// With the copies on the transfer queue (rings_xfer) nothing is returned: `xfer` gets their command buffer and `wait` the
+// ring timeline's value the submission's work waits for (0 and null: no copies).
+VkCommandBuffer staged_rings_submit_locked(VkCommandBuffer* xfer = nullptr, std::uint64_t* wait = nullptr);
+// The staged rings' copies on a transfer-only queue (where the device has one and timeline semaphores, unless
+// BBHOST_RINGS_STAGED=graphics; without them the rings are not staged): each submission's copies go to that queue just
+// before it, signalling ring_timeline() with the value its work waits for, so they run beside the graphics queue's work
+// instead of in its way. rings_xfer_wanted: what the device is made for, before it is.
+bool rings_xfer_wanted();
+bool rings_xfer();
+VkSemaphore ring_timeline();
+// A submission's copies to the transfer queue (the submitting thread): true when they went in; false (a failed submission)
+// - its work must then not wait for them.
+bool rings_xfer_submit(const VkCommandBuffer* cmds, std::uint32_t n, std::uint64_t value);
+// A slot retired: compare mode's read-backs checked (BBHOST_RINGS_STAGED=compare).
+void staged_rings_retired_locked(int slot);
+std::string staged_rings_report();
+// Whether ring `id` was staged, in a few words for a device-loss report's memory line (null: not one of them).
+const char* staged_ring_owner(VkBuffer b);
 // Whether a ring of `bytes` may go in memory type `type` (video memory the CPU
 // writes) by its heap's budget (host/ring_budget.h); logs and counts it as left
 // in host memory when not. `note` gets the heap's numbers for the caller's log.
@@ -1344,23 +1448,41 @@ bool twin_candidate_holds(std::uint64_t va, std::uint64_t bytes);  // a twin hol
 bool twin_holds_live_locked(std::uint64_t va, std::uint64_t bytes);  // inside a live twin: its stores leave guest memory as it was
 // Stage 4b.3a(i): the live twin holding [va, +bytes) whole, its place in `out` - none made, none let go.
 bool twin_live_holding_locked(std::uint64_t va, std::uint64_t bytes, Located& out);
+// The CPU writes [va, +bytes) in guest memory (`what`: how): where a live twin stands for it, the GPU reads the twin's
+// older bytes. The game does this to no buffer known to have a twin; counted in the twins' report, the first 16 logged.
+void twin_missed_write_locked(std::uint64_t va, std::uint64_t bytes, const char* what);
 // Runs across a candidate's edge - or a home's (`homes`: asked too; false, the caller asked them itself).
 bool twin_candidate_straddles(std::uint64_t va, std::uint64_t bytes, bool homes = true);
 void twin_note_import_near_locked(std::uint64_t va, std::uint64_t bytes, const char* site);  // logs a few imports over a candidate's kind
 // A GPU copy (a copy token, a copy version) about to write [dst, dst + bytes):
 // with BBHOST_GX_TWINS=2 the GX buffer it lies in becomes a candidate.
 void twin_note_copy_target_locked(std::uint64_t dst, std::uint64_t bytes);
+// A counter about to be copied into [dst, dst + bytes), or a count written
+// there (indirect arguments: CopyStructureCount, a reset), at levels 1 and 3:
+// the GX buffer it lies in has a twin from the next recording on, if it is
+// one GX's CPU side never maps (usage default).
+void twin_want_count_target_locked(std::uint64_t dst, std::uint64_t bytes);
 void twins_release_locked(std::uint64_t va, std::uint64_t bytes, int why);
 // [va, va + bytes) is read by the CPU (an occlusion block): twins over it are
 // copied back and let go, and candidates over it let go before they are made.
 void twins_keep_in_guest_locked(std::uint64_t va, std::uint64_t bytes);
-void twins_buffer_made(std::uint64_t memory, std::uint64_t bytes, std::uint8_t usage, std::uint8_t bind, std::uint64_t gen);
+// `allocated`: what the buffer's allocation took (0: not known), which holds the counter word past a buffer's records.
+void twins_buffer_made(std::uint64_t memory, std::uint64_t bytes, std::uint8_t usage, std::uint8_t bind, std::uint64_t gen, std::uint64_t allocated);
 void twins_buffer_mapped_own(std::uint64_t memory, std::uint64_t gen);
 void twins_buffer_gone(std::uint64_t memory, std::uint64_t gen);
 std::string twins_report();
 // The buffer shadow's command buffer for this recording's uploads, run before
 // the recording's own work (buffer_shadow.cpp upload_cmd_locked).
 VkCommandBuffer shadow_upload_cmd_locked();
+// The `bytes` of guest memory at `va` into upload staging at `dst`, which this
+// recording's upload commands copy from: in pieces on the page copies' threads
+// while the command processor records on, all of it there before the recording
+// is submitted (shadow_end_uploads_locked). The memory keeps its bytes until
+// then.
+void shadow_staged_copy_locked(void* dst, std::uint64_t va, std::size_t bytes);
+// The recording's upload commands when they are open (begun by a copy into the mirrors, a twin's or a home's fill),
+// else null: staged_rings_submit_locked's copies join them.
+VkCommandBuffer shadow_upload_open_locked();
 // A PS4 tiled texture level untiled on the GPU into linear elements
 // (gpu_untile.cpp, shaders/untile.comp), recorded into the current command
 // buffer outside a render pass. `mode` 0 linear, 1 1D tiled thin, 2 2D tiled
@@ -1426,6 +1548,9 @@ struct DrawCtx {
     std::uint64_t gx_next = 0, gx_end = 0;     // the GX ring's chunk: addresses
     VkDeviceSize cb_next = 0, cb_end = 0;      // the constant-buffer copies' ring's chunk: offsets
     VkDeviceSize snap_next = 0, snap_end = 0;  // the vertex copies' ring's chunk
+    // Staged rings (host/staged_rings.h): what this context's draws wrote of the two rings in the recording, folded into
+    // the rings' own at its submission (staged_rings_submit_locked) - written by the context's thread alone.
+    staged_rings::Spans cb_spans, snap_spans;
     // The constant-buffer snapshots this context made in the recording: a
     // buffer snapshotted again binds its copy (resolve_stage_buffers' memo).
     struct CbMemo {
@@ -1443,6 +1568,9 @@ struct DrawCtx {
         snap_next = snap_end = 0;
     }
 };
+// A thread's context, made once and kept (never freed: the submission reads
+// every context's spans, whichever thread made it).
+DrawCtx* draw_ctx_make();
 // The context draw_impl allocates through (null outside one, and with the
 // switch off).
 extern thread_local constinit DrawCtx* t_draw_ctx;
@@ -1545,7 +1673,7 @@ struct ListParams {
 };
 // Stage 4b.1b: what a list-mode draw notes for its splice - what in order it
 // would have read at its place in the walk: the pass it draws in (its key),
-// the images it samples (the lazy barriers' hazards, the owed clears), the
+// the images it samples (the owed clears, the lazy barriers' hazards), the
 // texture views it binds by id (their refresh in the recording it lands in),
 // and the cached sets it binds (still the cache's at the splice).
 struct ListNotes {
@@ -1568,11 +1696,14 @@ struct ListNotes {
     std::uint32_t nsegs = 0;
     std::uint32_t seg[6] = {};        // the list arena's segments its constant-buffer (and S5: vertex) copies went into
     std::uint64_t seg_lap[6] = {};
+    std::uint64_t seg_end[6] = {};    // how far into each its copies (and the earlier ones it binds) reach (staged rings)
+    std::uint64_t arena_bytes = 0;    // the bytes of its own copies there (the staged rings' report: what spliced commits read)
     std::uint32_t ngx = 0;
     std::uint32_t gx_seg[2] = {};     // the GX tables ring's pool-arena segments its tables went into (host/gx_tables_ring.h)
     std::uint64_t gx_lap[2] = {};
     std::uint64_t packet_index = 0;  // its token slot's list packet (recorder_list_packet)
     std::uint64_t call_flip = 0;     // its GX call's flip (the list arena's copies are shared within one)
+    std::uint32_t call_frame = 0;    // the game's frame of its GX call (GxDrawObjects::call_frame: which of two views that take turns)
     std::uint64_t set_key[2] = {};
     VkDescriptorSet set[2] = {};
     std::uint64_t set_serial[2] = {};  // stage 4b.2: the cached sets' making (a secondary binds the very set)
@@ -1594,6 +1725,37 @@ struct ListNotes {
     bool heap = false;
     std::uint32_t nvbytes = 0;
     std::uint64_t vbytes_va[4] = {}, vbytes_len[4] = {}, vbytes_hash[4] = {};
+    // Vertex data as recorded (host/vertex_recorded.h): a dynamic buffer's vertex records or indices, whose bytes are
+    // what the copy-backs before the draw in stream order made them - known only to the command processor at the
+    // draw's place - reserved in the list arena at the commit and copied there at the splice (a GPU write over them
+    // still to land then: drawn in order).
+    struct Fill {
+        std::uint64_t va, bytes, at;  // guest [va, va + bytes) into the arena's ring at `at`
+    };
+    static constexpr std::uint32_t kFills = 4;
+    std::uint32_t nfills = 0;
+    Fill fill[kFills] = {};
+    // What the frame a draw is in has to say to it, or takes from it, at its place there: the upscaler's sub-pixel offset,
+    // its notes of the camera and of the velocity map, the reflections' pass. A pool's draw is recorded while the command
+    // processor is often still in the frame before, so it does none of that itself: its splice does (render.cpp
+    // frame_place_ok_locked, frame_place_note_locked).
+    struct Place {
+        bool any = false;          // one of those below
+        bool offset = false;       // the upscaler's offset moves it: by (dx, dy) as it was recorded, (0, 0) with none running
+        bool viewport = false;     // `vp` is the G-buffer's viewport, the offset in it
+        bool reflections = false;  // bbhost's own reflections are on: their pass may be due before it
+        int velo = 0;              // a pass of the velocity map (upscale_velo_note_locked's kind) into the target at velo_base
+        float dx = 0.0f, dy = 0.0f;
+        float velo_k[2] = {};
+        std::uint64_t velo_base = 0;
+        std::uint64_t camera = 0, camera_bytes = 0;  // the camera's view block it reads
+        VkViewport vp = {};
+        void clear() {
+            any = offset = viewport = reflections = false;
+            velo = 0;
+            camera = 0;
+        }
+    } place;
     bool full = false;  // more to note than fits: not committed
     void clear() {
         params.n = 0;
@@ -1604,12 +1766,20 @@ struct ListNotes {
         all_clears = false;
         heap = false;
         nvbytes = 0;
+        nfills = 0;
         nsampled = nviews = 0;
         view_target = 0;
         set_key[0] = set_key[1] = 0;
         set[0] = set[1] = VK_NULL_HANDLE;
         nhomes = nsegs = ngx = 0;
+        arena_bytes = 0;
+        place.clear();
         full = false;
+    }
+    bool note_fill(std::uint64_t va, std::uint64_t bytes, std::uint64_t at) {
+        if (nfills == kFills) return false;
+        fill[nfills++] = {va, bytes, at};
+        return true;
     }
     void note_vbytes(std::uint64_t va, std::uint64_t len, std::uint64_t hash) {
         if (nvbytes < 4) {
@@ -1617,6 +1787,22 @@ struct ListNotes {
             vbytes_len[nvbytes] = len;
             vbytes_hash[nvbytes++] = hash;
         }
+    }
+    // A copy in the list arena's segment `s` (lap `lap`) reaching `end` in it bound: the segment noted, its end kept.
+    void note_seg(std::uint32_t s, std::uint64_t lap, std::uint64_t end) {
+        for (std::uint32_t k = 0; k < nsegs; ++k) {
+            if (seg[k] == s && seg_lap[k] == lap) {
+                if (end > seg_end[k]) seg_end[k] = end;
+                return;
+            }
+        }
+        if (nsegs == 6) {
+            full = true;
+            return;
+        }
+        seg[nsegs] = s;
+        seg_lap[nsegs] = lap;
+        seg_end[nsegs++] = end;
     }
     void note_gx(std::uint32_t s, std::uint64_t lap) {
         for (std::uint32_t k = 0; k < ngx; ++k) {
@@ -1761,6 +1947,7 @@ enum : std::uint8_t {
     kLocNoImport,      // no import to copy it from (whole imports)
     kLocGpuPending,    // a GPU write still to land on a page to copy (window imports)
     kLocNoCopy,        // no upload commands or staging for the copy
+    kLocKnown,         // not the mirrors' to say: a middleware's bytes copied as known memory (BBHOST_VB_RACE's census)
     kLocWhys
 };
 std::uint8_t shadow_locate_why();
@@ -1790,11 +1977,63 @@ bool shadow_stage_locked(std::uint64_t va, std::uint64_t bytes, Located& loc);
 bool shadow_snapshot_locked(std::uint64_t va, std::uint64_t bytes, Located& loc);
 // Stage 7 (host/mw_native.h): the same copy for memory whose answers are known (a middleware draw's bytes, final at
 // its call and kept until it has run): no question asked of the shadow, the twins or the GPU's pending writes.
-bool shadow_snapshot_known_locked(std::uint64_t va, std::uint64_t bytes, Located& loc);
+// `index`: an index range's, on a 256-byte line (a vertex record's on its own low byte).
+bool shadow_snapshot_known_locked(std::uint64_t va, std::uint64_t bytes, Located& loc, bool index = false);
 // `bytes` of host memory at `src` copied into the same ring now, for the draw
-// recording (a ring in host memory read in place); `loc` becomes the copy.
-// False, `loc` unchanged, past 1 MiB or with no room.
-bool shadow_copy_bytes_locked(const void* src, std::uint64_t bytes, Located& loc);
+// recording (a ring in host memory read in place) - the bytes of guest memory
+// at `va` once, placed on its low byte; `loc` becomes the copy. False, `loc`
+// unchanged, past 1 MiB or with no room.
+bool shadow_copy_bytes_locked(const void* src, std::uint64_t bytes, Located& loc, std::uint64_t va);
+// Vertex and index data copied as recorded (host/vertex_recorded.h, BBHOST_VERTEX_RECORDED): the switch's answer for
+// this device (decided at the first ask, after the device is made).
+vtx_recorded::Mode vertex_recorded_mode();
+inline bool vertex_recorded_on() { return vertex_recorded_mode() == vtx_recorded::Mode::kOn; }
+inline bool vertex_recorded_compare() { return vertex_recorded_mode() == vtx_recorded::Mode::kCompare; }
+// Why a range the switch would copy was left to the old path.
+enum : int { kRecTooLong, kRecRingFull, kRecGpuWrite, kRecTwin, kRecUnmapped, kRecRunPart, kRecHeap, kRecVersion, kRecWhys };
+// [va, va+bytes) of class `cls` (vtx_recorded::Class) - a vertex record's or (`index`) an index range's bytes the draw
+// reads - copied into the snapshot ring for the draw recording now: no page question, never staged per draw (a ring in
+// host memory is read across the bus). `loc` becomes the copy. False (counted by why) past 1 MiB, with the ring full of
+// the open recording's copies, a dynamic buffer's range a GPU write or a copy version over it is still to land on, or a
+// run part's.
+bool shadow_copy_recorded_locked(int cls, bool index, std::uint64_t va, std::uint64_t bytes, Located& loc);
+void shadow_recorded_fell_locked(int cls, int why);
+// The host's pointer for guest [va, va+bytes): the direct memory's mirror mapping while the copy-back watch may hold the
+// guest's views closed (core/access_watch.h), else the address.
+const std::uint8_t* recorded_source(std::uint64_t va, std::uint64_t bytes);
+extern thread_local const char* t_draw_pipeline;  // the draw being resolved (render.cpp), for lines that name it
+// A dynamic buffer's [va, va+bytes) left to a draw that reads it in place (its copy refused): a copy-back into it waits
+// for the GPU (the old path's copy) until the recording's submission has run.
+// A dynamic buffer's [va, va+bytes) the GPU reads in place in the recording under way: copy-backs into it are left to the
+// GPU until that recording has run. `why`: vtx_recorded::InPlaceWhy, for the counts and the first few named.
+void recorded_read_in_place_locked(std::uint64_t va, std::uint64_t bytes, int why);
+bool recorded_read_pending_locked(std::uint64_t va, std::uint64_t bytes);
+bool shadow_snap_in_host_memory();
+// A copy-back the command processor made: copies of dynamic buffers made before it are not bound again (buffer_shadow.cpp).
+void recorded_copyback_made_locked();
+// A Map handed out a dynamic buffer's own memory (any thread, no lock): the same.
+void recorded_own_mapped();
+std::string recorded_report_locked();
+// The copy-backs by what made them (gpu.cpp), the old path's vertex records and index ranges by what holds their bytes
+// and how they were served (render.cpp), and the compare (BBHOST_VERTEX_RECORDED=compare, render.cpp): report lines.
+std::string copyback_report_locked();
+// A copy-back (GX's map resolve) as the command processor walks its token: true when made here (host/vertex_recorded.h),
+// from `captured` (the bytes captured at the resolve) or else the source; false: the old path's copy version or GPU copy.
+// `dst_class`: host_gpu_copy_back's (0: GX's registry asked now).
+bool copyback_recorded_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const void* captured, std::uint8_t dst_class = 0);
+// An access watch window (core/access_watch.h) over [va, va+bytes) in every view of the direct memory, from now until
+// the labels of the submission recording now are about to land; `key` names the buffer (0: none to name).
+void watch_window_open_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t key);
+// BBHOST_VERTEX_RECORDED=compare: the copy-backs' model over [va, va+bytes) laid on `out` (the guest's bytes there);
+// *unmodelled: a copy-back it left to the GPU over them still to land.
+bool copyback_model_locked(std::uint64_t va, std::uint64_t bytes, std::uint8_t* out, bool* unmodelled);
+void copyback_model_forget_locked(std::uint64_t va, std::uint64_t bytes);
+// The compare's events (render.cpp): a copy-back or a Map of a buffer's own memory over [va, va+bytes), in stream order
+// - a compare waiting for its submission that meets one made after its draw is not compared.
+void recorded_compare_event_locked(std::uint64_t va, std::uint64_t bytes);
+const std::uint8_t* shadow_snap_map();
+std::string vertex_owner_report_locked();
+std::string recorded_compare_report_locked();
 // Whether shadow_snapshot_locked may copy any of [va, va+bytes) - a page of it
 // the game rewrites, or a range this cannot tell cheaply - before the caller
 // works out how much of it a draw reads.
@@ -1806,7 +2045,7 @@ bool shadow_snapshot_maybe_locked(std::uint64_t va, std::uint64_t bytes);
 // picture (host/import_fallback.h; BBHOST_IMPORT_COPY=0 leaves such a range).
 // Returns the import_fallback::Choice made; import_fallback::served says
 // whether `out` holds the range. And its counts, for the imports' exit line.
-int shadow_import_fallback_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t read_bytes, Located& out);
+int shadow_import_fallback_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t read_bytes, Located& out, bool index);
 std::string shadow_import_fallback_report();
 // What the pages of [va, va+bytes) are to the buffer shadow now, the least
 // placeable page deciding (BBHOST_VB_RACE=2's census): read in place, told
@@ -1821,6 +2060,8 @@ void shadow_written_locked(std::uint64_t va, std::uint64_t bytes, bool by_gpu);
 // a second the log says what they held. `counting`: a dispatch whose program
 // counts in GDS.
 void note_indirect_locked(std::uint64_t args_va, int kind, bool counting);
+// ... at a submission's end: those a device-local twin holds copied back into guest memory, for that read.
+void indirect_stats_submit_locked();
 // indirect_clamp.cpp: an indirect dispatch's arguments (src at src_offset,
 // guest `va`) copied into a ring slot and checked on the GPU in stream order,
 // a count past 65,535 groups a dimension zeroed; the dispatch then reads
@@ -1831,15 +2072,14 @@ bool indirect_clamp_locked(VkBuffer src, VkDeviceSize src_offset, std::uint64_t 
                            VkDeviceSize& offset);
 void indirect_clamp_retired_locked(std::uint64_t serial);
 std::string indirect_clamp_report();
-// BBHOST_GX_PARTICLES (gpu.cpp): how a draw that binds a geometry shader - the
-// GPU particles - is drawn: as one vertex stage that runs the export and
-// geometry shaders for each vertex (gcn/gs_vertex.h), on every device; =gs, a
-// debug switch, with the geometry shader.
-enum class ParticlePath : std::uint8_t { kGs, kVs };
+// How the GPU particles are drawn on this device (host/particle_path.h). Once the device is known (init_locked).
 ParticlePath particle_path();
 // render.cpp: the submission `serial` is done: the particles' argument lists
 // its passes read may be written again.
 void particle_args_retired_locked(std::uint64_t serial);
+// render.cpp: makes that pass's pipeline, layout and buffers (init_locked,
+// before a pipeline worker runs).
+void particle_args_at_start_locked();
 // render.cpp: after a dispatch (and its barrier) or a fill, the particles'
 // draws' arguments are stale: the next draw writes them from the game's for
 // their live counts (particle_args_before_draw_locked; with
@@ -2080,6 +2320,11 @@ enum ViewClearWhy : int {
     kVcwCount
 };
 void view_clear_apply_locked(RtImage& r, int why = kVcwOther);
+// One of our own passes (the upscaler's, the reflections', frame generation's, a plugin's look) is about to read a target's
+// picture, or write into it, by its image, which no draw's bindings tell of: what is owed to the picture goes first - a copy
+// into it left unmade (BBHOST_COPY_ELIDE: its image holds an older picture until then), before a write one out of it too
+// (it takes the picture as it is now), then a clear (lazy clears).
+void target_direct_locked(RtImage& r, bool writes);
 void view_clears_flush_locked(int why = kVcwOther);
 // Images over memory the game has given to something newer. On the console a
 // render target, a copy's snapshot or a shader-written texture is only memory:
@@ -2122,12 +2367,17 @@ RtImage* find_render_target(std::uint64_t base);
 // The colour or depth target of lowest base in (after, below), or null (g_rts
 // only: textures.cpp's mip chains of targets).
 RtImage* next_render_target_locked(std::uint64_t after, std::uint64_t below);
+// RtImage::last_write's number as the draw at hand began its target lookups: a
+// target numbered above it is one that draw writes (render.cpp; in order only).
+std::uint64_t render_writes_before_draw_locked();
 // The temporal upscaler at its call point (upscale_pass.cpp): the scene upscaled
 // in place, with the G-buffer's depth; false when it did not run. With frame
-// generation and no upscaler running, the motion and frame generation's
-// prepare alone (false: nothing upscaled, the draws not moved).
+// generation and no upscaler running, the motion alone, noted for it with the
+// depth (false: nothing upscaled, the draws not moved).
 bool upscale_pass_run_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter_y, const RtImage* glow = nullptr);
 void upscale_pass_reset_locked();
+// The chosen upscaler's passes made at the device's start (init_locked, before a pipeline worker runs).
+void upscale_passes_at_start_locked();
 // Whether the frame's motion is taken: an upscaler running, or frame generation.
 bool upscale_motion_on();
 // Whether the game's velocity pass is given last frame's matrices (render.cpp
@@ -2145,14 +2395,14 @@ bool velo_cloth_given();
 // velocity pass): a frame's velocity draws share one.
 std::uint64_t upscale_velo_frame();
 // Frame generation's HUD-less picture (host/framegen.h): whether this frame
-// was prepared and its copy is still to make, and the copy of the display
+// was noted for it and its copy is still to make, and the copy of the display
 // buffer `display` as it is now, before the HUD's first draw into it.
 bool upscale_pass_hudless_due_locked();
 // A plugin's dither (scene_dither) over the HUD's target before the HUD.
 void scene_dither_locked(RtImage& t, std::uint32_t bits);
 void upscale_pass_hudless_locked(RtImage& display);
 // The copy made this frame, and handing it over with the display buffer the
-// HUD's target then goes to (the frame's prepare done with).
+// HUD's target then goes to.
 bool upscale_pass_hudless_copied_locked();
 void upscale_pass_hudless_bind_locked(std::uint64_t display_va, std::uint32_t display_w, std::uint32_t display_h);
 // Plugin API 29's hud_hide (host/scene_look.h scene_look_hud_hidden): the
@@ -2183,8 +2433,9 @@ bool upscale_camera_note_locked(std::uint64_t base, std::uint64_t bytes);
 // Whether a vertex stage's constant buffer at `base` is the camera's view
 // block - a camera draw, the upscaler's jitter's (Numity1504's handoff, step
 // 3: full-screen passes, which read at 0..1, never) - noting the frame's
-// camera from it as upscale_camera_note_locked does.
-bool upscale_camera_block_locked(std::uint64_t base, std::uint64_t bytes);
+// camera from it as upscale_camera_note_locked does, but with `note` false (a
+// pool's draw, recorded ahead of its frame: its splice notes it).
+bool upscale_camera_block_locked(std::uint64_t base, std::uint64_t bytes, bool note = true);
 // The camera's view block as last read: its tangents and depth decode (view
 // distance = 1 / (depth_z raw + depth_w)); false before one was read.
 bool upscale_view_terms(float* tan_x, float* tan_y, float* depth_z, float* depth_w);
@@ -2196,6 +2447,7 @@ bool upscale_view_terms(float* tan_x, float* tan_y, float* depth_z, float* depth
 std::uint64_t upscale_capture_draw_locked(std::uint64_t key, std::uint64_t order, std::uint64_t index_va, const void* indices, std::uint32_t count,
                                           bool i32, std::int32_t base_vertex);
 void upscale_capture_viewport_locked(const VkViewport& vp);
+bool upscale_capture_viewport_known();  // one was given since the last frame's capture
 bool upscale_capture_on();
 void upscale_capture_part_draw();  // a run part's draw captured (counted)
 void upscale_capture_note_moving(std::uint64_t index_va);  // a velocity-pass mesh's index buffer
@@ -2267,50 +2519,18 @@ void copy_elide_touch_locked(std::uint64_t base, int touch);  // before `touch` 
 void copy_elide_bound_locked(std::uint64_t base);
 void copy_elide_flush_locked();                             // every pending copy made now
 std::string copy_elide_report_locked();
-void copy_elide_decide(bool integrated);  // BBHOST_COPY_ELIDE, or the default for the device chosen (render.cpp): said once
+void copy_elide_decide();                                   // BBHOST_COPY_ELIDE, or the default (render.cpp): said once
 RtImage* rt_at_locked(std::uint64_t base);                  // g_rts' target at `base`, else g_snapshots' snapshot, else null
 extern thread_local bool t_elide_lookup;                    // draw_impl's target lookups are on (an attachment bound is a write)
 // The targets at `a` and `b` exchanged their images: their sampled views go with
-// them, and the view memos forget what a T# at either base resolved to (textures.cpp).
+// them, and what the view memos keep of a T# at either base becomes the other image's (textures.cpp).
 void textures_swap_target_views_locked(std::uint64_t a, std::uint64_t b);
-void textures_forget_target_memos_locked(std::uint64_t a, std::uint64_t b);
 // BBHOST_COPY_ELIDE=compare (copy_compare.cpp): `a` and `b` (one shape and
 // format) compared texel by texel on the GPU, the differing texels counted
 // when the work has run; the counts by `why` for the report.
 void copy_compare_record_locked(RtImage& a, RtImage& b, const char* why);
 std::string copy_compare_report_locked();
 bool copy_compare_comparable(VkFormat f);  // a format whose texels a fetch converts the same way for two images
-// Stage 7's compare (host/mw_native.h, mw_compare.cpp): a middleware draw drawn
-// from its GX records and today's way from the same contents of its targets.
-// draw_impl calls mw_compare_at_pass_locked before it begins the pass of a draw
-// drawn in order while t_mw_compare is set: the records' draw keeps its colour
-// targets' contents aside first (false: a draw the compare cannot keep - it is
-// not drawn, today's is alone); today's notes the targets it bound. Each target
-// is then compared with the records' result (mw_compare_record_locked: as
-// copy_compare_record_locked, counted and logged apart by `why`, `tag` naming
-// the draw).
-struct StageImages;
-struct MwCompare {
-    int phase = 0;                // 1 the records' draw, 2 today's
-    int skip = -1;                // why the records' draw was not drawn (mw_compare.cpp's outcomes), -1: it was not refused
-    bool kept = false;            // its targets' contents are kept aside
-    bool drew = false, today_drew = false;  // each reached its pass
-    std::uint64_t tag = 0;        // what names the draw (its pixel shader's address)
-    RtImage* target[8] = {};      // the records' draw's colour targets
-    RtImage* today[8] = {};       // today's draw's
-    // S7.4: the depth-stencil target a draw writes (or the only one it has), kept and compared as the colour ones.
-    const RtImage* depth = nullptr;
-    const RtImage* today_depth = nullptr;
-    bool depth_kept = false;
-    // The images and samplers the records' draw bound, by stage and binding (the bound-state compare at today's).
-    std::uint8_t nimages[2] = {}, nsamplers[2] = {};
-    VkImageView images[2][16] = {};
-    VkSampler samplers[2][16] = {};
-};
-extern thread_local constinit MwCompare* t_mw_compare;
-bool mw_compare_at_pass_locked(MwCompare& c, RtImage* const* color, const RtImage* depth, std::uint32_t depth_control, std::uint64_t tag,
-                               const StageImages* stage_images);
-bool mw_compare_record_locked(RtImage& target, RtImage& kept, const char* why, std::uint64_t tag);
 // Stage 7 (mw_copies.cpp): the middleware's known vertex and index bytes copied once each into a buffer of their own,
 // found again by their contents (their length and two hashes), wherever they lie now - made by the command processor
 // (under g.mu), found by any thread (S7.2: the pool's commits).
@@ -2320,10 +2540,13 @@ struct Key {
 };
 Key key_of(std::uint64_t va, std::uint32_t bytes);                 // the bytes [va, va + bytes) hold now
 bool find(std::uint32_t bytes, const Key& key, Located& out);      // any thread
-bool make_locked(std::uint64_t va, std::uint32_t bytes, Located& out);  // the command processor, under g.mu
+// The command processor, under g.mu: the copy of [va, va + bytes) by its bytes (`index`: an index range's, on a
+// 256-byte line; a vertex record's on its own low byte). BBHOST_MW_COPIES=0: none made (the caller copies the range
+// as its draw records).
+bool make_locked(std::uint64_t va, std::uint32_t bytes, Located& out, bool index);
+bool on();  // BBHOST_MW_COPIES (on unless 0)
 std::string report();
 }  // namespace mw_copies
-std::string mw_compare_texels_report_locked();
 // compare: a coverage canary for a draw proven to write all of target `t` (copy_elide_decide_locked) - `t` filled with the
 // canary before the draw, and after it the texels still holding it counted on the GPU (against an image of the canary
 // alone); the counts for the report.
@@ -2365,6 +2588,7 @@ struct DrawRec {
     std::uint64_t vb[2];
     std::uint32_t vb_stride[2];
     std::uint32_t dummies;  // images it read that resolved to nothing (a dummy bound instead)
+    std::uint16_t cb_uniform[2];  // its vertex and pixel stages' constant buffers read as uniform buffers (by buffer; 0: storage)
 };
 // Dummy images bound since the draw being recorded began (render.cpp).
 extern thread_local constinit std::uint32_t g_draw_dummies;  // the drawing thread's
@@ -2393,6 +2617,15 @@ void vb_race_exit_report_locked();  // the counts at exit, by page class too (a 
 // land - recorded in a submission that has not retired. Caller holds the lock.
 void gpu_writes_note_locked(std::uint64_t va, std::uint64_t bytes);
 bool gpu_writes_pending_locked(std::uint64_t va, std::uint64_t bytes);
+// The same exactly, by each write's own range (vertex data as recorded, host/vertex_recorded.h, keeps them while it is
+// on): `lo`/`hi`, when given, one such write's range.
+bool gpu_writes_exact_pending_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t* lo = nullptr, std::uint64_t* hi = nullptr);
+// The submissions that must have run for every GPU write recorded over [va, va+bytes) that is still to land to have
+// landed (the newest one's recording, plus one); 0 when none is. Caller holds the lock.
+std::uint64_t gpu_writes_need_locked(std::uint64_t va, std::uint64_t bytes);
+// The same by 2 MiB region, without the lock: never less than gpu_writes_need_locked's answer for a write already
+// noted (often more: a write anywhere near counts), 0 when no GPU write was ever noted near the range.
+std::uint64_t gpu_writes_need_coarse(std::uint64_t va, std::uint64_t bytes);
 // Whether a GPU write over [va, va+bytes) was recorded in recording `serial` or later.
 bool gpu_wrote_since_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t serial);
 // The newest recording whose GPU writes the tables above have let go of
@@ -2408,6 +2641,12 @@ extern std::atomic<std::uint64_t> g_completed_submits_seen;
 extern std::atomic<std::uint64_t> g_open_recording;
 extern thread_local std::uint64_t t_recorded_serial;  // the submission this thread last recorded into (the strict check)
 extern std::uint64_t g_draw_rec_next;
+
+// The words a module of the game's is handed to the driver as (host/fp_contract.h): `spirv` itself, or `own` filled with
+// `spirv` less its NoContraction decorations where BBHOST_FP_CONTRACT lets that kind of shader fuse a multiply and an
+// add. `compute`: a compute shader of the game's own (never a tessellated draw's vertex work, which makes positions).
+const std::vector<std::uint32_t>& driver_words(const std::vector<std::uint32_t>& spirv, std::vector<std::uint32_t>& own, bool compute);
+std::string fp_contract_report();  // the exit report's line; empty when off
 
 // A compute shader's pipeline at its first use, with or without the driver's
 // optimizer as BBHOST_CS_OPTIMIZE says (gpu.cpp). `standin`: it is the
@@ -2472,8 +2711,18 @@ bool occlusion_run_ok();
 // have left unmeasured stays unmeasured (copy elision's exact point copies).
 bool occlusion_draw_plain();
 void occlusion_run_issued(std::uint64_t n);
-void occlusion_draw_locked(DrawCall& call);
+// `count`: the draw's pipeline with the counting stage (render.cpp, count_pipeline_locked) when the draw may be counted
+// by its fragments, `restore` the pipeline the draw bound.
+void occlusion_draw_locked(DrawCall& call, VkPipeline count = VK_NULL_HANDLE, VkPipeline restore = VK_NULL_HANDLE);
+// The proxies are counted by fragments (occlusion.cpp): a pipeline-statistics query around a draw with the counting stage.
+bool occlusion_by_fragments();
+// The draw being issued takes a query (occlusion_draw_locked would give it one).
+bool occlusion_draw_counted();
+// The counting stage's module (shaders/occlusion_count.frag) and its two specialization words (constant ids 0 and 1).
+VkShaderModule occlusion_count_stage(std::uint32_t sink[2]);
 void occlusion_submit_locked();  // before the submission's label writes
+// The command processor's labels are written by the host once their submission has run (label_landing.h).
+bool labels_landed_by_host();
 void occlusion_record_cond(VkCommandBuffer cmd, const DrawCall& call, bool begin);
 std::string occlusion_report(bool totals);
 // BBHOST_GLITCH_WATCH=<pipeline prefix>[,...]: the guest ranges those
@@ -2504,7 +2753,8 @@ inline std::atomic<std::uint64_t> g_watch_cb_lo{0}, g_watch_cb_hi{0};
 // elimination. False, with every bit set, when that cannot be told.
 // `any`, when given: bit n set when the module touches user_sgpr[n] at all,
 // as an address or as data (every bit when that cannot be told).
-bool table_slots_read(const gcn::TranslateResult& meta, std::uint32_t& mask, std::uint32_t* any = nullptr);
+// stage: 0 vertex, 1 pixel (a lift in the uniform layout declares its buffers where that layout numbers them).
+bool table_slots_read(const gcn::TranslateResult& meta, std::uint32_t& mask, std::uint32_t* any = nullptr, int stage = -1);
 // Rewrites a params slot alloc_params_slot_locked handed out, before the
 // draw's sets are bound.
 void rewrite_params_slot_locked(const gcn::StageParams& params, const VkDescriptorBufferInfo& slot);
@@ -2588,6 +2838,10 @@ bool texture_key_dims_by_id(std::uint32_t id, std::uint8_t flags, bool depth, st
 void texture_key_dims_note(std::uint32_t id, std::uint8_t flags, std::uint32_t dim, bool arrayed);
 // BBHOST_GXVK_IMAGES as a number: 1 (the default) stage 2's handles, 0 (or census) today's path, 2 both, compared.
 int textures_images_mode();
+// The command processor recorded a frame's last command: the publications it makes from here are those of frame `next`.
+void textures_frame_recorded(std::uint32_t next);
+// The frame it is in, by the number its draws carry (GxDrawObjects::call_frame).
+std::uint32_t textures_frame();
 // Asks for the entry texture_view_by_id will read for `id` (the table is
 // larger than the caches; a draw asks for its views' entries together).
 void texture_view_by_id_prefetch(std::uint32_t id);
@@ -2611,6 +2865,8 @@ VkImageView texture_view_find(std::uint32_t id, std::uint8_t flags);
 // recording already, no made-ahead upload owed - as texture_view_by_id would
 // answer it in order.
 bool texture_view_splice_ok(std::uint32_t id, std::uint8_t flags, VkImageView view);
+// The surface behind `id`'s view, which that check reads, asked for ahead of it (the submitting thread's).
+void texture_view_splice_prefetch(std::uint32_t id);
 // Stage 4b.2: a view whose entry texture_view_splice_ok found stale resolved again
 // at the splice's place as the draw in order would (texture_view_by_id with its
 // T# words `w`): true when that gives the commit's view.
@@ -2623,7 +2879,7 @@ extern std::atomic<std::uint64_t> g_splice_view_again[2];  // resolved again: th
 // Stage 4b.1b's list mode: its draws' image stops, by kind (textures.cpp) - a view by its T#'s words, a view by
 // id not made yet, a sampler not made yet.
 extern std::atomic<std::uint64_t> g_list_image_stops[3];
-extern std::atomic<std::uint64_t> g_list_view_stop_why[4];  // (BBHOST_GXVK_LISTS_TIMES: the views by id not found, by why)
+extern std::atomic<std::uint64_t> g_list_view_stop_why[3];  // (BBHOST_GXVK_LISTS_TIMES: the views by id not found, by why)
 VkSampler sampler_find(const std::uint32_t* ssharp, bool compare);
 // `base` with `bias` added to its LOD bias (the upscaler's mip bias for the
 // 3D's materials), made once and kept; `base` itself for a bias of 0 or a
@@ -2761,6 +3017,7 @@ void render_targets_changed_locked();
 std::string view_epoch_sites_report();  // BBHOST_EPOCH_SITES=1
 std::uint64_t view_epoch();  // moves whenever a view or image is let go (textures.cpp)
 std::uint64_t textures_upload_count();
+std::uint64_t textures_copied_in_uploads();  // uploads of what a copy wrote into a GX texture's memory
 void textures_time_us(std::uint64_t out[5]);  // image+memory, staging, untile, record, views
 std::uint64_t textures_hash_count();
 std::uint64_t textures_hash_us();
@@ -2836,6 +3093,15 @@ void homes_begin_recording_locked();
 // (gxvk_homes::BindFall: today's path).
 enum { kHomeBound = 0, kHomePending = 1, kHomeFall = 16 };
 int homes_bind_locked(std::uint32_t handle, std::uint64_t base, std::uint64_t bytes, Located& out);
+// BBHOST_GXVK_HOMES_WAIT: the recording's copies into homes put first, or waiting until read, recorded into its uploads at its
+// submission; their lines for the report.
+void homes_hoist_submit_locked();
+std::string homes_hoist_report();
+// ...the ring piece of the copy-back the next homes_copy_in_locked takes (cb_capture::kNone after it): a copy waiting
+// until read holds it.
+void homes_hz_piece(std::uint32_t piece);
+// ...a copy token whose source lies in a home, counted (copy_version_make_locked).
+void homes_hz_copy_source();
 // Stage 4b.1b's splice (under g.mu): whether home `handle` still binds as a
 // list-mode draw bound it - live (or ended, within its grace), filled, and no
 // copy into it pending in this pass.
@@ -3280,7 +3546,8 @@ std::string stream_last_op();  // for the device-loss and hang reports
 // queue's lock without it; `serial` (a game submission's Gpu::flushes, ~0
 // otherwise) and `foreign_id` (kForeignSubmit's) are published once it went.
 void stream_submit_job(const VkCommandBuffer* cmds, std::uint32_t ncmds, VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal,
-                       VkFence fence, std::uint32_t items, std::uint64_t serial, std::uint64_t foreign_id);
+                       VkFence fence, std::uint32_t items, std::uint64_t serial, std::uint64_t foreign_id, VkCommandBuffer xfer = VK_NULL_HANDLE,
+                       std::uint64_t ring_wait = 0);
 std::uint64_t stream_submitted_serial();  // the game submissions gone to the queue: the last one's serial + 1
 // What a submission costs on its way (recorder.cpp reports it): the command
 // buffers' begin and end, wherever they run; slot retirement and its fence
@@ -3304,6 +3571,9 @@ extern std::atomic<std::uint64_t> g_validation_messages;  // gpu.cpp: what BBHOS
 // ValidationScope lives. Both cost a branch with the layer off.
 bool validation_on();
 void vk_debug_name(VkObjectType type, std::uint64_t handle, const char* name);
+// The layer's messages name an image by its handle alone: with it on, what the image is, its guest address (0: none),
+// size and format.
+void vk_name_image(VkImage image, const char* what, std::uint64_t base, const VkImageCreateInfo& ici);
 extern thread_local constinit const char* t_validation_scope;
 struct ValidationScope {
     const char* prev;
@@ -3415,6 +3685,9 @@ struct DrawCall {
     VkQueryPool query_pool = VK_NULL_HANDLE;
     std::uint32_t query = 0;
     VkQueryControlFlags query_flags = 0;
+    // Counted by fragments (occlusion.cpp): the draw with this pipeline - its
+    // own with the counting stage - bound, then query_restore bound again.
+    VkPipeline query_pipeline = VK_NULL_HANDLE, query_restore = VK_NULL_HANDLE;
     // SET_PREDICATION resolved on the GPU (occlusion.cpp): the draw goes ahead
     // only if this word is nonzero (VK_EXT_conditional_rendering).
     VkBuffer cond_buffer = VK_NULL_HANDLE;
@@ -3470,8 +3743,10 @@ public:
     // `dynamic`: the params blocks' offsets (set_cache_on()), else null.
     // `bindless`: the pipeline's stages read the global set, bound as set 3.
     void bind_sets(VkPipelineLayout layout, const VkDescriptorSet sets[2], const std::uint32_t* dynamic = nullptr, bool bindless = false);
-    // Constant buffers into set 2 (cb_push_on()): `n` bindings and their ranges.
-    void push_buffers(VkPipelineLayout layout, const std::uint32_t* bindings, const VkDescriptorBufferInfo* infos, std::uint32_t n);
+    // Constant buffers into set 2 (cb_push_on()): `n` bindings and their ranges; bit k of `uniform`, binding k a uniform
+    // buffer (a lift's, gcn::cb_uniform_mask), else a storage buffer.
+    void push_buffers(VkPipelineLayout layout, const std::uint32_t* bindings, const VkDescriptorBufferInfo* infos, std::uint32_t n,
+                      std::uint32_t uniform = 0);
     // One more set at `index`, after bind_sets' (a pipeline's own, past the
     // shared layout's sets), with up to two dynamic offsets.
     void bind_stage_set(VkPipelineLayout layout, std::uint32_t index, VkDescriptorSet set, std::uint32_t dynamic_count = 0,
@@ -3482,7 +3757,8 @@ public:
     void stencil(const std::uint32_t words[6]);
     void blend_constants(const float c[4]);
     void index_buffer(VkBuffer buffer, VkDeviceSize offset, VkIndexType type);
-    void vertex_buffers(std::uint32_t n, const VkBuffer* buffers, const VkDeviceSize* offsets);
+    // `strides`, or null: the bindings' strides for a pipeline whose strides are dynamic (vkCmdBindVertexBuffers2).
+    void vertex_buffers(std::uint32_t n, const VkBuffer* buffers, const VkDeviceSize* offsets, const VkDeviceSize* strides = nullptr);
     void marker(std::uint32_t value);  // AMD's buffer markers before the draw (gpu_write_markers)
     void draw(const DrawCall& call);
     // Native+ HDR: after the draw, the same draw with `second` bound, then `restore` bound again
@@ -3605,6 +3881,11 @@ void resolve_dispatch_buffers(const gcn::TranslateResult& meta, const char* name
 // pipeline's statistics and disassembly to build/pipeline-stats (render.cpp).
 bool compute_pipeline_stats_wanted(const std::string& name);
 void write_compute_pipeline_stats(VkPipeline p, const std::string& name);
+// (test) BBHOST_PIPELINE_BLOB=<name>: whether a compute shader is named, and its
+// optimized build again into an empty pipeline cache, the cache's data written
+// to build/pipeline-blob (render.cpp).
+bool compute_pipeline_blob_wanted(const std::string& name);
+void compute_pipeline_blob(const VkComputePipelineCreateInfo& cpci, const std::string& file, const std::vector<std::uint32_t>& spirv);
 VkDescriptorType params_descriptor_type();
 // The params descriptor with the cache on (set up with the ring).
 extern VkDescriptorBufferInfo g_params_desc;

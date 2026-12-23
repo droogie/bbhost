@@ -16,6 +16,12 @@
 // (sub_1d3ac10) sets CSNowLoadingHelper (*0x593e8b8) +0x50 every frame it
 // runs, and a per-frame callback (0x1dc8450) moves it to +0x51.
 void loading_bind(std::uint64_t slide);
+// The loading screen's wait for the shaders a load made (the in-game step's
+// last state hooked; loading.cpp has why there): a cold load's loading screen
+// stays up while the precompile builds them, up to a cap; a warm one's does
+// not wait at all. BBHOST_LOAD_HOLD=0 turns it off.
+struct ElfImage;
+void loading_install(ElfImage* image);
 void loading_tick(std::uint64_t flip);
 // The last tick's answer: a loading screen is up.
 bool loading_screen_up();
