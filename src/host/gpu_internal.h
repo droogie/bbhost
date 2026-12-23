@@ -14,6 +14,7 @@
 #include "host/copy_elide.h"
 #include "host/frame_rules.h"
 #include "host/list_resolve.h"
+#include "host/moving_meshes.h"
 #include "host/cache_rw.h"
 #include "host/gxvk_homes.h"
 #include "host/gxvk_lists.h"
@@ -1750,11 +1751,13 @@ struct ListNotes {
         float velo_k[2] = {};
         std::uint64_t velo_base = 0;
         std::uint64_t camera = 0, camera_bytes = 0;  // the camera's view block it reads
+        std::uint64_t moving = 0;               // a velocity draw's index buffer, not known yet as a moving mesh's: its splice notes it
+        std::uint64_t still = 0, still_at = 0;  // a G-buffer draw's, not known as one when there were `still_at` of them (host/moving_meshes.h)
         VkViewport vp = {};
         void clear() {
             any = offset = viewport = reflections = false;
             velo = 0;
-            camera = 0;
+            camera = moving = still = 0;
         }
     } place;
     bool full = false;  // more to note than fits: not committed
@@ -2446,8 +2449,7 @@ void upscale_capture_viewport_locked(const VkViewport& vp);
 bool upscale_capture_viewport_known();  // one was given since the last frame's capture
 bool upscale_capture_on();
 void upscale_capture_part_draw();  // a run part's draw captured (counted)
-void upscale_capture_note_moving(std::uint64_t index_va);  // a velocity-pass mesh's index buffer
-bool upscale_capture_moving(std::uint64_t index_va);
+MovingMeshes& upscale_moving_meshes();  // the velocity pass's, whose G-buffer draws are captured (host/moving_meshes.h)
 bool upscale_camera_noted();
 // The frame's camera for the reflections (host/ssr_pass.cpp): tan_x, tan_y, a, r2w (view distance = r2w / (raw - a))
 // and the view-to-world rows (12). False with none noted this frame. Taken (the next frame notes its own) when

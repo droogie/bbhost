@@ -26386,6 +26386,7 @@ frame_rules::Rules frame_rules_now() {
     n.framegen = framegen_active();
     n.hooks = render_hooks_on();
     n.hooks_motion = render_hooks_want_motion();
+    n.capture = upscale_capture_on();
     return frame_rules::rules_of(n);
 }
 // With tooling: the draws at their places in the stream, `n` of them called in frame `call_frame`, and those of another
@@ -26415,6 +26416,7 @@ void upscale_offset_drawn_locked(float dx, float dy, const VkViewport& vp) {
 bool frame_place_ok_locked(const ListNotes::Place& p) {
     if (p.reflections && ssr_pass_due()) return false;  // (their pass goes before this draw)
     if (p.velo == 2 && upscale_velo_clear_due(p.velo_base, p.velo)) return false;  // (the map's clear, the same)
+    if (p.still && upscale_moving_meshes().joined(&p.still, 1, p.still_at)) return false;  // (a character's: its corners are stored)
     if (!p.offset) return true;
     float dx = 0.0f, dy = 0.0f;
     if (upscale_offset_due()) {
@@ -26428,6 +26430,7 @@ bool frame_place_ok_locked(const ListNotes::Place& p) {
 void frame_place_note_locked(const ListNotes::Place& p) {
     if (p.camera && !upscale_camera_noted()) upscale_camera_note_locked(p.camera, p.camera_bytes);
     if (p.velo) upscale_velo_note_locked(p.velo, p.velo_base, p.velo_k[0], p.velo_k[1]);
+    if (p.moving) upscale_moving_meshes().note(p.moving);
     if (p.offset && upscale_offset_due()) upscale_offset_drawn_locked(p.dx, p.dy, p.vp);
     if (p.viewport && !upscale_capture_viewport_known()) upscale_capture_viewport_locked(p.vp);
 }
@@ -30269,7 +30272,14 @@ static bool draw_impl(const GpuDraw& d) {
         }
         // A mesh velocity draw's previous matrix made last frame's (velo_previous_locked),
         // in the game's constants before this stage takes its copy of them.
-        if (st == 0 && pl.velo == 2 && d.index_va) upscale_capture_note_moving(d.index_va);
+        if (st == 0 && pl.velo == 2 && d.index_va) {
+            if (!run || !run->list) {
+                upscale_moving_meshes().note(d.index_va);
+            } else if (!upscale_moving_meshes().known(d.index_va)) {  // (ahead of its place: noted there)
+                run->list->place.any = true;
+                run->list->place.moving = d.index_va;
+            }
+        }
         if (st == 0 && pl.velo == 2 && velo_previous_due()) {
             if (part) {
                 run_part_stop(kRunStopOrder);
@@ -30517,7 +30527,13 @@ static bool draw_impl(const GpuDraw& d) {
         // buffer by index, its bone palette - stores its clip positions where
         // the capture puts them (gcn::TranslateOptions::capture_position).
         if (st == 0 && camera_draw && !t_tess && d.index_va && !d.indirect_va && d.instance_count <= 1 && upscale_capture_on()) {
-            const bool skinned = upscale_capture_moving(d.index_va);
+            const std::uint64_t meshes = upscale_moving_meshes().number();
+            const bool skinned = upscale_moving_meshes().known(d.index_va);
+            if (!skinned && run && run->list) {  // (known by its place, it is made there: frame_place_ok_locked)
+                run->list->place.any = true;
+                run->list->place.still = d.index_va;
+                run->list->place.still_at = meshes;
+            }
             const std::uint64_t bytes = static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2);
             if (skinned && hle_kernel_va_mapped(d.index_va, bytes)) {
                 // Its place in the stream - a run's reserved packet, else the
@@ -34178,6 +34194,7 @@ void names_of(const RunTargets& m, std::uint32_t (&n)[kTargetNames]) {
 std::atomic<std::uint64_t> g_lc_committed{0}, g_lc_why[kListWhys] = {}, g_lc_ns{0}, g_lc_looked{0};
 std::atomic<std::uint64_t> g_sp_spliced{0}, g_sp_why[kSpliceWhys] = {}, g_sp_ns{0}, g_sp_timed{0};
 std::atomic<std::uint64_t> g_sp_compared{0}, g_sp_differed{0}, g_sp_field_diff[kCmpFields] = {};
+std::atomic<std::uint64_t> g_sp_rules_moved{0};  // not compared: the settings changed between a segment's look at them and its member's draw
 // Compared draws the same but for where their copies lie (splice_compare_locked: RunDigest::*_unplaced), and by field:
 // the pipeline, the vertex input, the params.
 std::atomic<std::uint64_t> g_sp_placed{0}, g_sp_placed_field[3] = {};
@@ -35060,6 +35077,15 @@ void host_gpu_splice_compare(std::uint64_t id) {
     const ListCommit& c = all[id & (kListCommits - 1)];
     const std::uint64_t w = c.word.load(std::memory_order_acquire);
     if (lc_id(w) != id || (lc_state(w) != kLcCommitted && lc_state(w) != kLcSegment)) return;
+    // A segment looks at its rules once and is then spliced whole. Compared, its members are drawn one by one: the
+    // settings the game's main thread changes meanwhile are the next segment's. (What the draws themselves teach on the
+    // way - `learned` - stays in the comparison: spliced whole, the members after it would be wrong.)
+    frame_rules::Rules now = frame_rules_now();
+    now.learned = c.notes.rules.learned;
+    if (!(now == c.notes.rules)) {
+        g_sp_rules_moved.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     splice_compare_locked(c);
 }
 
@@ -35174,6 +35200,10 @@ std::string host_gpu_splice_compare_report() {
                   static_cast<unsigned long long>(g_sp_placed.load()), static_cast<unsigned long long>(g_sp_placed_field[0].load()),
                   static_cast<unsigned long long>(g_sp_placed_field[1].load()), static_cast<unsigned long long>(g_sp_placed_field[2].load()));
     out += buf;
+    if (const std::uint64_t moved = g_sp_rules_moved.load()) {
+        std::snprintf(buf, sizeof(buf), "; %llu not compared: the settings changed under their segment", static_cast<unsigned long long>(moved));
+        out += buf;
+    }
     if (g_lists_vertex == 2) {
         std::snprintf(buf, sizeof(buf), "; vertex copies from the upload heap checked against the guest bytes %llu, differed %llu",
                       static_cast<unsigned long long>(g_sp_vbytes_checked.load()), static_cast<unsigned long long>(g_sp_vbytes_differed.load()));
@@ -35282,6 +35312,8 @@ struct Segment {
     // meshes' pass of the velocity map - not spliced as one).
     ListNotes::Place place;
     bool mixed = false;
+    std::vector<std::uint64_t> moving, still;  // each member's (Place::moving, Place::still), and the least of their still_at
+    std::uint64_t still_at = 0;
     std::uint32_t call_frame = 0;  // the members' (ListNotes::call_frame)
     frame_rules::Rules rules;      // the members' (ListNotes::rules), one for all: `rules_mixed`, two of them had others
     bool rules_mixed = false;
@@ -35306,6 +35338,11 @@ struct Segment {
             place.velo_base = p.velo_base;
             place.velo_k[0] = p.velo_k[0];
             place.velo_k[1] = p.velo_k[1];
+        }
+        if (p.moving) moving.push_back(p.moving);
+        if (p.still) {
+            still_at = still.empty() ? p.still_at : std::min(still_at, p.still_at);
+            still.push_back(p.still);
         }
         place.reflections = place.reflections || p.reflections;
         place.any = true;
@@ -35566,6 +35603,8 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     sg.arena_bytes = 0;
     sg.fills.clear();
     sg.place.clear();
+    sg.moving.clear();
+    sg.still.clear();
     sg.mixed = false;
     sg.rules_mixed = false;
     const ListCommit& head = all[r.id[m0] & (kListCommits - 1)];
@@ -35881,6 +35920,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     // (Vertex data as recorded: a GPU write over a member's dynamic buffer range still to land.)
     if (!sg.fills.empty() && !list_fills_ok_locked(sg.fills.data(), static_cast<std::uint32_t>(sg.fills.size()))) return fall(kSfOther);
     if (sg.place.any && (sg.mixed || !frame_place_ok_locked(sg.place))) return fall(kSfFrame);
+    if (!sg.still.empty() && upscale_moving_meshes().joined(sg.still.data(), sg.still.size(), sg.still_at)) return fall(kSfFrame);
     if (!occlusion_draw_plain()) return fall(kSfOcclusion);
     if (compared) {  // drawn in order, each member compared with its commit (host_gpu_splice_compare)
         std::memcpy(t_seg_would, sg.ids, sizeof(std::uint64_t) * sg.count);
@@ -35916,6 +35956,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
                     static_cast<std::uint64_t>(sg.pr_n) * kParamsStride);
     // What the members' joins add where the draws share it.
     if (sg.place.any) frame_place_note_locked(sg.place);
+    for (const std::uint64_t va : sg.moving) upscale_moving_meshes().note(va);
     call_frame_note(sg.call_frame, sg.count);
     for (const Segment::Pipe& p : sg.pipes) {
         p.p->draws += p.draws;

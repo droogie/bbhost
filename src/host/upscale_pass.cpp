@@ -493,7 +493,8 @@ struct CapDraw {
     const CapIndices* idx = nullptr;
 };
 struct CapState {
-    bool tried = false, ok = false;
+    bool tried = false;
+    std::atomic<bool> ok{false};    // (asked by the drawing pool's threads too: upscale_capture_on)
     VkBuffer buf = VK_NULL_HANDLE;  // kCapSlots x kCapVertices vec4s
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkDeviceAddress addr = 0;
@@ -3083,14 +3084,9 @@ void upscale_capture_part_draw() { g_cap.part_draws.fetch_add(1, std::memory_ord
 // The meshes the game moves: each index buffer its velocity pass ever drew a
 // mesh from (render.cpp), remembered - the G-buffer draws of the same buffer
 // are captured every frame, the ones the velocity pass left out included.
-std::unordered_set<std::uint64_t> g_cap_moving;  // under g_note_mu
-void upscale_capture_note_moving(std::uint64_t index_va) {
-    std::lock_guard<std::mutex> lk(g_note_mu);
-    g_cap_moving.insert(index_va);
-}
-bool upscale_capture_moving(std::uint64_t index_va) {
-    std::lock_guard<std::mutex> lk(g_note_mu);
-    return g_cap_moving.count(index_va) != 0;
+MovingMeshes& upscale_moving_meshes() {
+    static MovingMeshes* const m = new MovingMeshes;  // (never let go: threads that draw may outlive the statics)
+    return *m;
 }
 
 void upscale_pass_image_gone_locked(VkImage image) {

@@ -56,6 +56,7 @@ void same_and_other() {
     };
     CHECK(other([](Now& n) { n.learned = 6; }));
     CHECK(other([](Now& n) { n.settings = &g_settings[1]; }));
+    CHECK(other([](Now& n) { n.capture = true; }));
     CHECK(other([](Now& n) { n.method = 0; }));
     CHECK(other([](Now& n) { n.method = 1; }));
     CHECK(other([](Now& n) { n.bias = -1.585f; }));

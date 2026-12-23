@@ -73,7 +73,7 @@ struct Rules {
     std::uint32_t bits = 0;
     friend bool operator==(const Rules&, const Rules&) = default;
 };
-constexpr std::uint32_t kRan = 1, kSeen = 2, kFramegen = 4, kHooks = 8, kHooksMotion = 16, kMethodShift = 8;
+constexpr std::uint32_t kRan = 1, kSeen = 2, kFramegen = 4, kHooks = 8, kHooksMotion = 16, kCapture = 32, kMethodShift = 8;
 
 struct Now {
     std::uint64_t learned = 0, ran_flip = 0, seen_flip = 0, flip = 0;
@@ -81,6 +81,7 @@ struct Now {
     float bias = 0.0f;  // the upscaler's for its method and sizes, taken while it runs
     int method = 0;     // 0: none runs
     bool framegen = false, hooks = false, hooks_motion = false;
+    bool capture = false;  // the characters' own motion is taken from their draws
 };
 constexpr Rules rules_of(const Now& n) {
     Rules r;
@@ -89,7 +90,7 @@ constexpr Rules rules_of(const Now& n) {
     const bool ran = recent(n.ran_flip, n.flip);
     r.bias = ran && n.method ? n.bias : 0.0f;
     r.bits = (ran ? kRan : 0u) | (recent(n.seen_flip, n.flip) ? kSeen : 0u) | (n.framegen ? kFramegen : 0u) | (n.hooks ? kHooks : 0u) |
-             (n.hooks_motion ? kHooksMotion : 0u) | static_cast<std::uint32_t>(n.method) << kMethodShift;
+             (n.hooks_motion ? kHooksMotion : 0u) | (n.capture ? kCapture : 0u) | static_cast<std::uint32_t>(n.method) << kMethodShift;
     return r;
 }
 

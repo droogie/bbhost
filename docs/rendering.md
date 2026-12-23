@@ -1406,6 +1406,16 @@ mip bias and the characters' motion or without. With 43 settings changed in
 play and `BBHOST_GXVK_LISTS=segments-compare` that was 13,201 of 12.5 million
 draws on an RTX 4070 and 5,675 of 5.7 million on a Steam Deck.
 
+One thing is learned mesh by mesh: that the game moves it (its first draw in
+the velocity pass), from when on its G-buffer draws store their corners for
+the upscaler. A commit made before that notes the mesh it asked for in vain
+and how many were known; where more are known at its place the splice asks
+again, and a mesh that has become one of them is drawn in order
+(`src/host/moving_meshes.h`). Without it a character that had just come into
+view was without its own motion for a frame more. And the comparison leaves
+out a segment's draws whose settings changed after the segment was looked at:
+spliced, they are in the recording by then ("not compared" in its line).
+
 **Segments (`BBHOST_GXVK_LISTS=segments`).** A list a GX context finishes
 comes to the pool as the draws its context recorded, in order, and a pool
 thread cuts it into segments: draws one after another in the list's command

@@ -1207,6 +1207,11 @@ if(UNIX)
   target_include_directories(frame_rules_test PRIVATE src include)
   target_link_libraries(frame_rules_test PRIVATE Threads::Threads)
   add_test(NAME frame_rules_test COMMAND frame_rules_test)
+  # The meshes the game moves, learned at their draws' places and asked for ahead of them (host/moving_meshes.h).
+  add_executable(moving_meshes_test tests/moving_meshes_test.cpp)
+  target_include_directories(moving_meshes_test PRIVATE src include)
+  target_link_libraries(moving_meshes_test PRIVATE Threads::Threads)
+  add_test(NAME moving_meshes_test COMMAND moving_meshes_test)
   # What is said once, asked by several drawing threads at a time (host/seen_once.h).
   add_executable(seen_once_test tests/seen_once_test.cpp)
   target_include_directories(seen_once_test PRIVATE src include)
