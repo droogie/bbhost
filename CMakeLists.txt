@@ -1705,6 +1705,17 @@ if(UNIX)
   target_include_directories(draw_hooks_test PRIVATE src include)
   target_link_libraries(draw_hooks_test PRIVATE Threads::Threads)
   add_test(NAME draw_hooks_test COMMAND draw_hooks_test)
+  # The plugins' hooks: a list the game's threads read while one is added (host/stable_list.h), and the jump to one
+  # written over an entry other threads run into (engine/entry_jump.h).
+  add_executable(stable_list_test tests/stable_list_test.cpp)
+  target_include_directories(stable_list_test PRIVATE src include)
+  target_link_libraries(stable_list_test PRIVATE Threads::Threads)
+  add_test(NAME stable_list_test COMMAND stable_list_test)
+  add_executable(entry_jump_test tests/entry_jump_test.cpp)
+  target_include_directories(entry_jump_test PRIVATE src include)
+  target_link_libraries(entry_jump_test PRIVATE Threads::Threads)
+  add_test(NAME entry_jump_test COMMAND entry_jump_test)
+  set_tests_properties(entry_jump_test PROPERTIES SKIP_RETURN_CODE 77)
   # A texture made after the fill its resource was cleared with, which met no image (tests/fill_pending_test.cpp).
   add_executable(fill_pending_test tests/fill_pending_test.cpp)
   target_include_directories(fill_pending_test PRIVATE src)

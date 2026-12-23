@@ -106,6 +106,8 @@ std::uint32_t graphics_look_available();
 // eboot's SHA-256 check.
 bool engine_prologue_hook(ElfImage* image, std::uint64_t at, const std::uint8_t* prologue, std::size_t n, void* host,
                           std::uint64_t id = 0);
+// The game's threads run from here on: a hook placed later is placed under them (engine/entry_jump.h).
+void engine_game_runs();
 // The same, running `exec` (m bytes) in the stub instead of the displaced
 // prologue: for a prologue whose instructions are not position-independent
 // (a rip-relative lea becomes a movabs of the slid address).

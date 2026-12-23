@@ -50,6 +50,7 @@
 #include "host/render_hooks.h"
 #include "host/shader_overrides.h"
 #include "host/scene_look.h"
+#include "host/stable_list.h"
 #include "host/updater.h"
 #include "host/window.h"
 #include "host/overlay.h"
@@ -111,7 +112,10 @@ struct Hook {
     BbHookFn2 fn2;  // version 8: hook2
     void* user;
 };
-std::vector<Hook> g_hooks;  // by id, from 1
+// The hooks by id, from 1. The game's threads look theirs up each time a hooked function runs, while the main thread may
+// add more (a plugin that places one from a callback): one added never moves (host/stable_list.h).
+StableList<Hook, 64, 256> g_hooks;
+std::mutex g_hook_mu;  // for the adding ones
 
 void* sym(void* handle, const char* name) {
 #if defined(_WIN32)
@@ -260,8 +264,9 @@ int api_patch(std::uint64_t bn, const void* expect, const void* bytes, std::size
 // Every plugin hook's stub calls this with its id; the saved registers are
 // r9, r8, rcx, rdx, rsi, rdi.
 GUEST_ABI std::int64_t hook_dispatch(std::uint64_t id, const std::uint64_t* saved) {
-    if (id == 0 || id > g_hooks.size()) return 0;
-    const Hook& h = g_hooks[id - 1];
+    const Hook* const known = id ? g_hooks.at(id - 1) : nullptr;
+    if (!known) return 0;
+    const Hook& h = *known;
     if (h.fn2) {
         // The stub's frame (core/thunk.h): saved[0..5] = r9 r8 rcx rdx rsi
         // rdi, saved[-1] the return slot, xmm0-7 16 bytes apart 136 bytes
@@ -281,6 +286,16 @@ GUEST_ABI std::int64_t hook_dispatch(std::uint64_t id, const std::uint64_t* save
     return h.fn(&f, h.user) ? 1 : 0;
 }
 
+// A hook in the list, then the jump to it at its function's entry (`head`: the `n` bytes it takes the place of). 0, or 2
+// where it can't be placed.
+int add_hook(std::uint64_t at, const std::uint8_t* head, std::size_t n, const Hook& h) {
+    std::lock_guard<std::mutex> lk(g_hook_mu);
+    if (!g_hooks.push(h)) return 2;
+    if (engine_prologue_hook(g_image, at, head, n, reinterpret_cast<void*>(&hook_dispatch), g_hooks.size())) return 0;
+    g_hooks.pop();
+    return 2;
+}
+
 int api_hook(std::uint64_t bn, const void* prologue, std::size_t n, BbHookFn fn, void* user) {
     if (!fn || n < 14 || !api_eboot_is_109()) return 1;
     const std::uint64_t at = runtime_of(bn, n);
@@ -289,14 +304,7 @@ int api_hook(std::uint64_t bn, const void* prologue, std::size_t n, BbHookFn fn,
     if (n > sizeof(have)) return 1;
     legacy_cpu_original(at, n, have);  // as the game has them (core/legacy_cpu.h)
     if (std::memcmp(have, prologue, n) != 0) return 1;
-    g_hooks.push_back({fn, nullptr, user});
-    const std::uint64_t id = g_hooks.size();
-    if (!engine_prologue_hook(g_image, at, static_cast<const std::uint8_t*>(prologue), n,
-                              reinterpret_cast<void*>(&hook_dispatch), id)) {
-        g_hooks.pop_back();
-        return 2;
-    }
-    return 0;
+    return add_hook(at, static_cast<const std::uint8_t*>(prologue), n, {fn, nullptr, user});
 }
 
 // Version 2: the engine's services.
@@ -426,13 +434,7 @@ int api_hook2(std::uint64_t bn, const void* prologue, std::size_t n, BbHookFn2 f
     std::uint8_t have[64];
     legacy_cpu_original(at, n, have);  // as the game has them (core/legacy_cpu.h): what the stub runs, expanded there
     if (prologue && std::memcmp(have, prologue, n) != 0) return 1;
-    g_hooks.push_back({nullptr, fn, user});
-    const std::uint64_t id = g_hooks.size();
-    if (!engine_prologue_hook(g_image, at, have, n, reinterpret_cast<void*>(&hook_dispatch), id)) {
-        g_hooks.pop_back();
-        return 2;
-    }
-    return 0;
+    return add_hook(at, have, n, {nullptr, fn, user});
 }
 
 int api_param_ids(const char* table, std::uint32_t* ids, std::size_t max, std::size_t* count) {

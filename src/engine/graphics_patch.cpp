@@ -10,6 +10,7 @@
 #include "core/thunk.h"
 #include "engine/addr.h"
 #include "engine/camera.h"
+#include "engine/entry_jump.h"
 #include "host/nativeplus.h"
 #include "engine/fmod_probe.h"
 #include "engine/facegen_jobs.h"
@@ -43,6 +44,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -1696,6 +1698,38 @@ void* alloc_exec_near(std::uint64_t at) {
 #endif
 }
 
+// The functions hooked by their first byte (engine/entry_jump.h), and each one's gate. Under g_gates_mu.
+std::mutex g_gates_mu;
+std::map<std::uint64_t, std::uint8_t*> g_gates;
+
+// Executable memory at exactly [at, at + n) for a gate: pages where nothing was, or pages an earlier gate brought. Null
+// where something else is, or a gate already. Under g_gates_mu.
+std::uint8_t* gate_memory(std::uint64_t at, std::size_t n) {
+#if defined(_WIN32)
+    constexpr std::uint64_t kBlock = 0x10000;  // (an allocation starts at one)
+#else
+    constexpr std::uint64_t kBlock = 0x1000;
+#endif
+    static std::vector<std::uint64_t> ours;
+    for (std::uint64_t b = at & ~(kBlock - 1); b < at + n; b += kBlock) {
+        if (std::find(ours.begin(), ours.end(), b) != ours.end()) continue;
+        void* const want = reinterpret_cast<void*>(b);
+#if defined(_WIN32)
+        if (VirtualAlloc(want, kBlock, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) != want) return nullptr;
+#else
+        void* const p = mmap(want, kBlock, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p == MAP_FAILED) return nullptr;
+        if (p != want) {  // (a kernel before 4.17 takes the address for a hint)
+            munmap(p, kBlock);
+            return nullptr;
+        }
+#endif
+        ours.push_back(b);
+    }
+    auto* const p = reinterpret_cast<std::uint8_t*>(at);
+    return std::all_of(p, p + n, [](std::uint8_t b) { return b == 0; }) ? p : nullptr;
+}
+
 // A `jmp rel32` (or `call rel32`) at `at` sent through a stub that calls
 // `host` with the argument registers and then goes on to `target` - or, when
 // host returns nonzero, returns to the call's return address instead (for a
@@ -2329,6 +2363,8 @@ void graphics_scene_context_made(std::uint64_t ctx) {
 
 namespace {
 
+std::atomic<bool> g_game_runs{false};  // engine_game_runs: the game's threads are there from here on
+
 // A jump at a function's entry to a prologue stub (core/thunk.h) that calls
 // `host` with its argument registers, then runs the `n` bytes it displaced.
 // `exec`/`m`: the bytes the stub runs in place of the displaced prologue when
@@ -2362,6 +2398,16 @@ bool install_prologue_hook(ElfImage* image, std::uint64_t at, const std::uint8_t
                  static_cast<unsigned long long>(at - image->mem.slide + kPreferredGuestSlide), n);
         return false;
     }
+    // A function hooked by its first byte before: this hook's stub goes on to that one's.
+    std::lock_guard<std::mutex> gates(g_gates_mu);
+    const auto hooked = g_gates.find(at);
+    std::uint8_t* const first = hooked == g_gates.end() ? nullptr : hooked->second;
+    std::uint8_t onward[entry_jump::kBytes];
+    if (first) {
+        entry_jump::jump(onward, entry_jump::dest_of(first));
+        exec = onward;
+        m = sizeof(onward);
+    }
     if (!exec) {
         exec = prologue;
         m = n;
@@ -2385,13 +2431,28 @@ bool install_prologue_hook(ElfImage* image, std::uint64_t at, const std::uint8_t
     if (!placed || !guest_protect_rwx(&image->mem, lo, hi - lo)) return false;
     auto* stub = static_cast<std::uint8_t*>(page);
     thunk_emit_prologue_stub(stub, id, thunk_wrap(host), at + n, exec, m, keep_rax, site);
-    legacy_cpu_release(at, n, "a hook");
     const std::uint64_t dest = reinterpret_cast<std::uint64_t>(stub);
-    p[0] = 0xff;
-    p[1] = 0x25;  // jmp [rip+0]
-    std::memset(p + 2, 0, 4);
-    std::memcpy(p + 6, &dest, 8);
-    std::memset(p + 14, 0xcc, n - 14);
+    if (first) {
+        entry_jump::lead_to(first, dest);
+        guest_protect_rx(&image->mem, lo, hi - lo);
+        return true;
+    }
+    if (g_game_runs.load(std::memory_order_relaxed)) {
+        // The game's threads may be in it: by its first byte alone, where that can be (engine/entry_jump.h).
+        const std::uint64_t to = entry_jump::gate_of(p, at);
+        std::uint8_t* const gate = to ? gate_memory(to, entry_jump::kBytes) : nullptr;
+        host_log("hook: 0x%llx hooked while the game runs%s", static_cast<unsigned long long>(at - image->mem.slide + kPreferredGuestSlide),
+                 gate ? ", by its first byte" : " (the whole jump)");
+        if (gate) {
+            entry_jump::jump(gate, dest);
+            entry_jump::write_first_byte(p);
+            g_gates[at] = gate;
+            guest_protect_rx(&image->mem, lo, hi - lo);
+            return true;
+        }
+    }
+    legacy_cpu_release(at, n, "a hook");
+    entry_jump::write_whole(p, n, dest);
     guest_protect_rx(&image->mem, lo, hi - lo);
     return true;
 }
@@ -2730,6 +2791,8 @@ void resolution_patch(ElfImage* image, bool live) {
 }
 
 }  // namespace
+
+void engine_game_runs() { g_game_runs.store(true, std::memory_order_relaxed); }
 
 bool engine_prologue_hook(ElfImage* image, std::uint64_t at, const std::uint8_t* prologue, std::size_t n, void* host,
                           std::uint64_t id) {
