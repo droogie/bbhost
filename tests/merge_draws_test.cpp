@@ -675,6 +675,7 @@ int main() {
     u32 set = 0, binding = 0;
     CHECK(!merge_draws::with_copy(none, set, binding) && !merge_draws::with_alpha(none, kFrom, kWide));
     g_case = "the switch";
+    CHECK(merge_draws::kDefault == merge_draws::kMerged);
     CHECK(merge_draws::mode_of(nullptr) == merge_draws::kDefault && merge_draws::mode_of("") == merge_draws::kDefault);
     CHECK(merge_draws::mode_of("0") == merge_draws::kApart && merge_draws::mode_of("1") == merge_draws::kMerged);
     CHECK(merge_draws::mode_of("compare") == merge_draws::kCompare && merge_draws::mode_of("copy") == merge_draws::kCopyAlone && merge_draws::mode_of("mix") == merge_draws::kMixAlone);

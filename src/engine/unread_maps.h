@@ -20,12 +20,12 @@
 
 namespace unread_maps {
 
-// BBHOST_UNREAD_MAPS: 0 both drawn in every view, as before; 1 left out of the
-// views nobody reads them in; compare drawn as with 0, and each draw that reads
-// one where 1 would have left it out counted (the exit report: none belongs
-// there).
+// BBHOST_UNREAD_MAPS: 1, the default, left out of the views nobody reads them
+// in; 0 both drawn in every view, as the game does; compare drawn as with 0,
+// and each draw that reads one where 1 would have left it out counted (the exit
+// report: none belongs there).
 enum Mode : int { kDrawn = 0, kLeftOut = 1, kCompare = 2 };
-constexpr int kDefault = kDrawn;
+constexpr int kDefault = kLeftOut;
 inline int mode_of(const char* value) {
     if (!value || !*value) return kDefault;
     if (std::strcmp(value, "compare") == 0 || std::strcmp(value, "2") == 0) return kCompare;

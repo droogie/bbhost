@@ -705,18 +705,19 @@ limit, about as many with 1-2% less GPU time.
 **Maps nobody reads.** For motion blur the game draws the meshes that move a
 second time each frame, about thirty draws, into a velocity map over a
 half-size copy of the depth. Upscaling, frame generation and a plugin that asks
-for motion read the map as well. With `BBHOST_UNREAD_MAPS=1` a view leaves out
-the map, and the half- and quarter-size depths where nothing else reads them,
-while motion blur is off - by its setting or by a plugin's look - and none of
-the others runs (`engine/unread_maps.h`). Performance mode has always left the
-map out that way.
+for motion read the map as well. A view leaves out the map, and the half- and
+quarter-size depths where nothing else reads them, while motion blur is off - by
+its setting or by a plugin's look - and none of the others runs
+(`engine/unread_maps.h`; `BBHOST_UNREAD_MAPS=0` draws them in every view).
+Performance mode has always left the map out that way.
 **The sun shadow's blur, at the shadows' edges.** The game draws the sun's
 shadow over the screen into an image of its own and softens it with two
 full-screen passes. Most of the screen is wholly lit or wholly in shadow, and
-there the passes put back what they read. With `BBHOST_POST_TILES=1` a compute
-pass sorts the image into tiles of 8x8 pixels, and the game's own pixel shader
-draws both passes over the tiles near a shadow's edge alone, to the same result
-(`host/post_tiles.h` has the rule and why it holds). Shade the game is fading
+there the passes put back what they read. So a compute pass sorts the image into
+tiles of 8x8 pixels, and the game's own pixel shader draws both passes over the
+tiles near a shadow's edge alone, to the same result (`host/post_tiles.h` has
+the rule and why it holds; `BBHOST_POST_TILES=0` draws both whole). Shade the
+game is fading
 out, from 15 m to 25 or 30 m away in the areas looked at, is a gradient and is
 drawn as an edge is, so a view with much of it saves less. Some areas (both
 Nightmares, the Hunter's Nightmare, Cainhurst, the chalice dungeons) blur once
@@ -730,11 +731,12 @@ contents in the tiles that were left out: nothing but the second pass reads it.
 into an image of the screen's size, black everywhere else, halves it, blurs it
 four times and adds the result to the picture. Nearly all of that image is black
 in most places, and there those five passes put black over black and add
-nothing. With `BBHOST_GLOW_REGIONS=1` a compute pass finds the regions - the
-screen is taken as 8x8 of them - that the light of any texel can reach, and each
-blur, and the addition, is drawn in those alone: the game's own pixel shader
-over the game's own full-screen quad, cut to the regions by scissors, to the
-same result (`host/glow_regions.h` has the rule and why it holds). How far light
+nothing. So a compute pass finds the regions - the screen is taken as 8x8 of
+them - that the light of any texel can reach, and each blur, and the addition,
+is drawn in those alone: the game's own pixel shader over the game's own
+full-screen quad, cut to the regions by scissors, to the same result
+(`host/glow_regions.h` has the rule and why it holds; `BBHOST_GLOW_REGIONS=0`
+draws each whole). How far light
 reaches is taken from the glow before, so the first one through a set of images
 is drawn whole, as all are while a plugin hooks draws and wherever a pass is not
 what the rule was proved for. The addition also sets the picture's alpha to 1.
@@ -744,26 +746,27 @@ else. The exit report counts the passes drawn whole by reason.
 **Two draws of the depth of field in one.** The picture the depth of field
 blurs is the scene's colours with how far out of focus each pixel is beside
 them, in the alpha. The game makes it in two draws over the whole screen: one
-copies the scene, the next writes the alpha over it and leaves the colours. With
-`BBHOST_MERGE_DRAWS=1` the second draw writes both: its own pixel shader with
-the scene's colour, read as the first draw reads it, put beside the alpha it
-works out (`host/merge_draws.h` has what a shader has to be for that). Later
-the blurred picture is mixed with the scene and an alpha written over the mix,
-in two draws again. There the first does both: it is one of dozens of shaders,
-and the second's comes down to a number times the pixel's depth and another, so
-that line is put into the first's, and the second draw's descriptor set is bound
+copies the scene, the next writes the alpha over it and leaves the colours. Here
+the second draw writes both: its own pixel shader with the scene's colour, read
+as the first draw reads it, put beside the alpha it works out
+(`host/merge_draws.h` has what a shader has to be for that). Later the blurred
+picture is mixed with the scene and an alpha written over the mix, in two draws
+again. There the first does both: it is one of dozens of shaders, and the
+second's comes down to a number times the pixel's depth and another, so that
+line is put into the first's, and the second draw's descriptor set is bound
 beside the first's for it. The target holds 16-bit floats, and where the device
 makes them itself a driver may round a multiply-add and the conversion behind it
 in one step or in two, depending on what is converted beside it; so the alpha is
 cut to the digits it keeps before it is handed over, and comes out the same in
-one draw as in two. In both pairs the first draw is recorded as always
-except for the draw call itself, which is kept back until the next command: the
-second draw takes its place, anything else puts it in ahead of itself. So a pair
-is drawn as the game asks for it whenever something comes between the two, while
-a plugin hooks draws, and wherever a draw is not what the rule was proved for;
-the exit report counts those by reason. `BBHOST_MERGE_DRAWS=copy` or `=mix`
-makes one of the two pairs alone, to measure what each is worth, and `=compare`
-draws them both ways and compares the pictures.
+one draw as in two. In both pairs the first draw is recorded as always except
+for the draw call itself, which is kept back until the next command: the second
+draw takes its place, anything else puts it in ahead of itself. So a pair is
+drawn as the game asks for it whenever something comes between the two, while a
+plugin hooks draws, and wherever a draw is not what the rule was proved for; the
+exit report counts those by reason. `BBHOST_MERGE_DRAWS=0` draws all as the game
+asks for them, `=copy` or `=mix` makes one of the two pairs alone, to measure
+what each is worth, and `=compare` draws them both ways and compares the
+pictures.
 A colour target a draw writes no channel of - its write mask, the game's cut to
 what the pixel shader exports, is empty - gets no blend state either. The game
 leaves blending on for targets a shader does not export: the G-buffer's puddle
@@ -2245,9 +2248,10 @@ another thread before the capture read it.
 | `BBHOST_COPYBACK_WATCH=1` | (Linux) each copy-back the command processor makes into a dynamic buffer closed to the CPU - every 4 KiB page of it in every view, inaccessible - until the copy's submission has run: a CPU access to it is counted (in the range or beside it, read or write, by which thread, the first few named) and let through one instruction at a time; a Map handing the buffer's memory out in that time is counted; a buffer the CPU reached keeps its later copy-backs on the old path; the counts in the `access watch` line |
 | `BBHOST_KNOWN_WATCH=1` | (Linux) the same watch over each vertex record of a middleware draw copied as known memory (YEBIS's, Scaleform's), from the copy until the draw's submission has run: an access in the range is the library touching bytes it keeps for the draw; the counts in the `access watch` line |
 | `BBHOST_COPY_ELIDE=compare` | the copies left unmade are made as well, and at each one's end its source is compared with its destination on the GPU: a difference is a write that reached the source unnoticed (counted and logged; `=0` makes every copy where the game asks for it) |
-| `BBHOST_UNREAD_MAPS=1`, `=compare` | the velocity map and the half- and quarter-size depths left out of the views nothing reads them in (off by default: **Maps nobody reads**, above). `compare` cannot draw both ways, since what differs is a map nothing reads: it draws them all and counts the draws that read one where `1` would have left it out, and 0 belongs in the exit report's `unread maps` line. One rule rests on the game's code alone: the effects that draw over the half-size depth (type 10001 of the effect files, eleven of the game's effects) keep the depths while one lives, and no test run has met one |
-| `BBHOST_POST_TILES=1`, `=compare` | the sun shadow's blur drawn over the tiles near a shadow's edge alone (off by default: **The sun shadow's blur, at the shadows' edges**, above). `compare` draws each pass whole as well, into images of its own, and compares the two results on the GPU: 0 differing, and 0 other draws at the second image, belong in the exit report's line, which has the share of the screen's tiles drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_POST_TILES_MUTANT=1` has the sort look at each tile alone and not around it, which `compare` must catch |
-| `BBHOST_GLOW_REGIONS=1`, `=compare` | the glow's blurs and its addition to the picture drawn in the regions something glows in, or near, alone (off by default: **The glow, where something glows**, above). `compare` draws each such pass whole as well, over a copy of what its target held, and compares the two on the GPU: 0 differing belongs in the exit report's line, which has the share of the screen drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_GLOW_REGIONS_MUTANT=1` takes light to reach no further than its own texel, which `compare` must catch |
+| `BBHOST_UNREAD_MAPS=0`, `=compare` | the velocity map and the half- and quarter-size depths drawn in every view, those nothing reads them in too (by default they are left out of those: **Maps nobody reads**, above). `compare` cannot draw both ways, since what differs is a map nothing reads: it draws them all and counts the draws that read one where the default would have left it out, and 0 belongs in the exit report's `unread maps` line. One rule rests on the game's code alone: the effects that draw over the half-size depth (type 10001 of the effect files, eleven of the game's effects) keep the depths while one lives, and no test run has met one |
+| `BBHOST_POST_TILES=0`, `=compare` | the sun shadow's blur drawn over the whole screen (by default over the tiles near a shadow's edge alone: **The sun shadow's blur, at the shadows' edges**, above). `compare` draws by tiles, and each pass whole as well, into images of its own, and compares the two results on the GPU: 0 differing, and 0 other draws at the second image, belong in the exit report's line, which has the share of the screen's tiles drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_POST_TILES_MUTANT=1` has the sort look at each tile alone and not around it, which `compare` must catch |
+| `BBHOST_GLOW_REGIONS=0`, `=compare` | the glow's blurs and its addition to the picture drawn over the whole screen (by default in the regions something glows in, or near, alone: **The glow, where something glows**, above). `compare` draws by regions, and each such pass whole as well, over a copy of what its target held, and compares the two on the GPU: 0 differing belongs in the exit report's line, which has the share of the screen drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_GLOW_REGIONS_MUTANT=1` takes light to reach no further than its own texel, which `compare` must catch |
+| `BBHOST_MERGE_DRAWS=0`, `=compare` | the depth of field's two pairs of draws over the whole screen drawn apart, as the game asks for them (by default each pair is made one draw: **Two draws of the depth of field in one**, above). `compare` makes each one, draws both as well, into another image, and compares the two on the GPU: 0 differing belongs in the exit report's line (with `BBHOST_TOOLING=1` as well). `copy` or `mix` makes one of the two pairs alone. `BBHOST_MERGE_DRAWS_MUTANT=1` reads the added texel one to the right, which `compare` must catch |
 | `BBHOST_TEX_FORGET=compare` | with copies left unmade: at each exchange of two targets' images the tables of views are walked whole, each entry of either target looked up in the lists the exchange goes by, and each view given the other image's is resolved again at its next binding; both counts of differences belong at 0 |
 | `BBHOST_FP_CONTRACT=1` (`ps`, `cs`) | the game's pixel and compute shaders (or one of them) reach the driver without their `NoContraction` decorations, so it may fuse a multiply and the add after it (`src/host/fp_contract.h`): what the lifts' exact arithmetic costs a GPU whose only fast multiply-add is a fused one. A pixel shader that writes its depth and the stages that make positions keep theirs |
 | `BBHOST_CB_RANGE_CHECK=1` | a lifted shader checks each dword it reads from a uniform buffer against the buffer's range (0 at or past it), and a buffer shorter than what the shader reads is bound as a uniform buffer too. By default there is no check and such a buffer is left a storage buffer (each such pipeline named once in the log, and counted in the exit report). Translations and lifts made with it are kept apart in the cache |

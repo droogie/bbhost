@@ -45,12 +45,12 @@
 
 namespace post_tiles {
 
-// BBHOST_POST_TILES: 0 both passes drawn whole, as the game asks for them; 1 by
-// tiles; compare by tiles, and each pass drawn whole as well, into images of
-// its own, with the two results compared on the GPU (the exit report: none
-// differs).
+// BBHOST_POST_TILES: 1, the default, by tiles; 0 both passes drawn whole, as
+// the game asks for them; compare by tiles, and each pass drawn whole as well,
+// into images of its own, with the two results compared on the GPU (the exit
+// report: none differs).
 enum Mode : int { kWhole = 0, kTiles = 1, kCompare = 2 };
-constexpr int kDefault = kWhole;
+constexpr int kDefault = kTiles;
 inline int mode_of(const char* value) {
     if (!value || !*value) return kDefault;
     if (std::strcmp(value, "compare") == 0 || std::strcmp(value, "2") == 0) return kCompare;

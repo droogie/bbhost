@@ -24,6 +24,7 @@ int g_failures = 0;
     } while (0)
 
 void modes() {
+    CHECK(kDefault == kTiles);
     CHECK(mode_of(nullptr) == kDefault);
     CHECK(mode_of("") == kDefault);
     CHECK(mode_of("0") == kWhole);

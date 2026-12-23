@@ -43,11 +43,11 @@
 
 namespace merge_draws {
 
-// BBHOST_MERGE_DRAWS: 0 both draws as the game asks for them; 1 made one; compare made one, and both drawn as well, into
-// another image, with the two compared on the GPU (the exit report: none differs); copy and mix the scene's copy or the mix
-// made one with the draw behind it, the other pair not (what each is worth).
+// BBHOST_MERGE_DRAWS: 1, the default, made one; 0 both draws as the game asks for them; compare made one, and both drawn as
+// well, into another image, with the two compared on the GPU (the exit report: none differs); copy and mix the scene's copy or
+// the mix made one with the draw behind it, the other pair not (what each is worth).
 enum Mode : int { kApart = 0, kMerged = 1, kCompare = 2, kCopyAlone = 3, kMixAlone = 4 };
-constexpr int kDefault = kApart;
+constexpr int kDefault = kMerged;
 inline int mode_of(const char* value) {
     if (!value || !*value) return kDefault;
     if (std::strcmp(value, "compare") == 0 || std::strcmp(value, "2") == 0) return kCompare;

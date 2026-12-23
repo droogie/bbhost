@@ -45,12 +45,12 @@
 
 namespace glow_regions {
 
-// BBHOST_GLOW_REGIONS: 0 every pass drawn whole, as the game asks for it; 1 by
-// regions; compare by regions, and each such pass drawn whole as well, over a
-// copy of its target, with the two compared on the GPU (the exit report: none
-// differs).
+// BBHOST_GLOW_REGIONS: 1, the default, by regions; 0 every pass drawn whole, as
+// the game asks for it; compare by regions, and each such pass drawn whole as
+// well, over a copy of its target, with the two compared on the GPU (the exit
+// report: none differs).
 enum Mode : int { kWhole = 0, kRegions = 1, kCompare = 2 };
-constexpr int kDefault = kWhole;
+constexpr int kDefault = kRegions;
 inline int mode_of(const char* value) {
     if (!value || !*value) return kDefault;
     if (std::strcmp(value, "compare") == 0 || std::strcmp(value, "2") == 0) return kCompare;
