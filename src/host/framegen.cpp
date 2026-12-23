@@ -33,7 +33,8 @@ PfnFfxConfigure g_configure = nullptr;
 PfnFfxQuery g_query = nullptr;
 PfnFfxDispatch g_dispatch = nullptr;
 
-ffxContext g_swap_ctx = nullptr;  // AMD's swapchain
+ffxContext g_swap_ctx = nullptr;  // AMD's swapchain: the presenting thread's
+std::atomic<bool> g_swap_on{false};  // ...and whether there is one, for the others
 ffxContext g_fg_ctx = nullptr;    // frame generation
 ffxQueryDescSwapchainReplacementFunctionsVK g_fns{};
 VkSwapchainKHR g_swapchain = VK_NULL_HANDLE;
@@ -436,6 +437,7 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
         g_swap_ctx = nullptr;
         return false;
     }
+    g_swap_on.store(true, std::memory_order_relaxed);
     g_fns = {};
     g_fns.header.type = FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_FUNCTIONS_VK;
     if (g_query(&g_swap_ctx, &g_fns.header) != FFX_API_RETURN_OK || !g_fns.pOutAcquireNextImageKHR || !g_fns.pOutQueuePresentKHR ||
@@ -443,6 +445,7 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
         host_log("framegen: AMD's swapchain gave no replacement functions");
         g_destroy(&g_swap_ctx, nullptr);
         g_swap_ctx = nullptr;
+        g_swap_on.store(false, std::memory_order_relaxed);
         return false;
     }
     set_pacing();
@@ -512,9 +515,9 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
     return true;
 }
 
-bool framegen_active() { return g_swap_ctx != nullptr; }
+bool framegen_active() { return g_swap_on.load(std::memory_order_relaxed); }
 
-std::uint64_t framegen_presents() { return g_swap_ctx ? g_presents_made.load(std::memory_order_relaxed) : 0; }
+std::uint64_t framegen_presents() { return framegen_active() ? g_presents_made.load(std::memory_order_relaxed) : 0; }
 
 const char* framegen_in_call(double& seconds) {
     const char* const what = g_amd_call.load(std::memory_order_acquire);
@@ -524,7 +527,7 @@ const char* framegen_in_call(double& seconds) {
     return what;
 }
 
-float framegen_shown_per_frame() { return g_swap_ctx ? g_shown_per_frame.load(std::memory_order_relaxed) : 1.0f; }  // 0: not measured yet
+float framegen_shown_per_frame() { return framegen_active() ? g_shown_per_frame.load(std::memory_order_relaxed) : 1.0f; }  // 0: not measured yet
 
 VkResult framegen_get_images(VkDevice device, VkSwapchainKHR swapchain, std::uint32_t* count, VkImage* images) {
     return g_fns.pOutGetSwapchainImagesKHR(device, swapchain, count, images);
@@ -1017,6 +1020,7 @@ void framegen_destroy_swapchain(VkDevice device) {
             g_destroy(&g_swap_ctx, nullptr);
         }
         g_swap_ctx = nullptr;
+        g_swap_on.store(false, std::memory_order_relaxed);
         // After the contexts, as AMD's replacement asks.
         g_fns.pOutDestroySwapchainFFXAPI(device, g_swapchain, nullptr, nullptr);
     }

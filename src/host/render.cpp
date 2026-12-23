@@ -26102,7 +26102,14 @@ void run_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, std::u
 // it, then the next frame's is taken. Only while the upscaler ran in the last
 // 8 flips: a picture it does not process is never shown moved.
 struct UpscaleFrame {
-    std::uint64_t scene = 0, depth = 0, done_write = 0;
+    // (The scene, its depth and the two flips are read by the pool's threads as well: host/frame_rules.h.)
+    frame_rules::Learned<std::uint64_t> scene, depth;
+    frame_rules::Changes learned;  // the scene's and its depth's
+    void scene_is(std::uint64_t base) {  // its depth to be learned again
+        learned.set(scene, base);
+        learned.set<std::uint64_t>(depth, 0);
+    }
+    std::uint64_t done_write = 0;
     // The scene as YEBIS's copy last sampled it, under a plugin's 8-bit colour
     // (scene_look_colour_8bit): its size, which an RGBA8 target at the scene's
     // address must have to be taken for the scene (below, the call point).
@@ -26110,8 +26117,8 @@ struct UpscaleFrame {
     // The glow (the embers' test, upscale_pass.cpp): the second target, RGBA16F
     // at the scene's size, of a draw that writes the scene.
     std::uint64_t glow = 0;
-    std::uint64_t ran_flip = 0;  // the flip of its last run (+1: 0 is never)
-    std::uint64_t seen_flip = 0;  // the flip the scene was last drawn with its depth in (+1: 0 is never)
+    frame_rules::Learned<std::uint64_t> ran_flip;   // the flip of its last run (+1: 0 is never)
+    frame_rules::Learned<std::uint64_t> seen_flip;  // the flip the scene was last drawn with its depth in (+1: 0 is never)
     // The offsets are a frame's own, by its number (g_upscale_offsets): the draws of a frame whose number has none - the
     // upscaler has not run for some - take the last one set for a next frame.
     frame_offsets::Offset last_offset;
@@ -26126,7 +26133,7 @@ struct UpscaleFrame {
     // (ssr_unjitter_locked).
     float moved_x = 0.0f, moved_y = 0.0f, vp_w = 0.0f, vp_h = 0.0f;
 };
-UpscaleFrame g_upscale;  // under g.mu
+UpscaleFrame g_upscale;  // written under g.mu, at the draws' places
 frame_offsets::Table g_upscale_offsets;  // set under g.mu, read by any thread (host/frame_offsets.h)
 // A plugin's look (host/scene_look.h) takes the camera's draws as the
 // upscaler's jitter and mip bias do: those drawn with the scene's depth (the
@@ -26143,7 +26150,7 @@ frame_offsets::Table g_upscale_offsets;  // set under g.mu, read by any thread (
 bool scene_3d_target(const DrawState& s);  // below
 bool look_camera_draw(const DrawState& s) {
     const UpscaleFrame& u = g_upscale;
-    return u.depth && s.depth && s.depth->base == u.depth && !s.rect && u.seen_flip && hle_video_flip_count() + 1 - u.seen_flip <= 8 &&
+    return u.depth && s.depth && s.depth->base == u.depth && !s.rect && frame_rules::recent(u.seen_flip, hle_video_flip_count()) &&
            scene_3d_target(s);
 }
 
@@ -26320,7 +26327,24 @@ float upscale_jitter_sign() {
 bool upscale_jitter_on() { return upscale_jitter_sign() != 0.0f; }
 // Whether a camera draw is moved by its frame's offset now: the upscaler ran within the last 8 flips.
 bool upscale_offset_due() {
-    return upscale_jitter_on() && g_upscale.ran_flip && hle_video_flip_count() + 1 - g_upscale.ran_flip <= 8 && upscaler_method();
+    return upscale_jitter_on() && frame_rules::recent(g_upscale.ran_flip, hle_video_flip_count()) && upscaler_method();
+}
+// The rules a draw is made by now (host/frame_rules.h): on the submitting thread, at its place in the stream; on a pool's
+// thread, as its commit ends. (A plugin's look changes with the settings' snapshot: host_opt_republish.)
+frame_rules::Rules frame_rules_now() {
+    const UpscaleFrame& u = g_upscale;
+    frame_rules::Now n;
+    n.learned = u.learned.number();
+    n.ran_flip = u.ran_flip;
+    n.seen_flip = u.seen_flip;
+    n.flip = hle_video_flip_count();
+    n.settings = &host_settings_ref();
+    n.bias = upscale_pass_mip_bias_made();
+    n.method = upscaler_method();
+    n.framegen = framegen_active();
+    n.hooks = render_hooks_on();
+    n.hooks_motion = render_hooks_want_motion();
+    return frame_rules::rules_of(n);
 }
 // With tooling: the draws at their places in the stream, `n` of them called in frame `call_frame`, and those of another
 // frame than the one the command processor is in there - none, while the numbers agree (hle/gx_frames.h).
@@ -28387,7 +28411,7 @@ static bool draw_impl(const GpuDraw& d) {
         bool colour = false;
         for (int t = 0; t < 8 && !colour; ++t) colour = s.color[t] != nullptr;
         if (redirect && !colour && s.depth && u.depth && s.depth->base != u.depth && (s.depth_control & 0x6) == 0x2 &&
-            u.seen_flip && hle_video_flip_count() + 1 - u.seen_flip <= 8) {
+            frame_rules::recent(u.seen_flip, hle_video_flip_count())) {
             RtImage* scene_depth = find_render_target(u.depth);
             if (scene_depth && scene_depth->depth && scene_depth->format == s.depth->format && scene_depth->width < s.depth->width &&
                 scene_depth->height < s.depth->height && s.depth_layers <= 1) {
@@ -29251,8 +29275,8 @@ static bool draw_impl(const GpuDraw& d) {
     // jitter takes them (UpscaleFrame) - sample their textures as at the
     // output size. Shadows (another depth) and the post chain (rect lists)
     // keep their own.
-    if (g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect && g_upscale.ran_flip &&
-        hle_video_flip_count() + 1 - g_upscale.ran_flip <= 8) {
+    if (g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect &&
+        frame_rules::recent(g_upscale.ran_flip, hle_video_flip_count())) {
         if (const float bias = upscale_pass_mip_bias_locked(); bias != 0.0f) {
             for (StageImages& st : stage_images) {
                 for (VkSampler& smp : st.samplers) {
@@ -31593,16 +31617,15 @@ static bool draw_impl(const GpuDraw& d) {
             }
         }
         UpscaleFrame& u = g_upscale;
-        std::uint64_t& scene_base = u.scene;
-        std::uint64_t& depth_base = u.depth;
+        const frame_rules::Learned<std::uint64_t>& scene_base = u.scene;
+        const frame_rules::Learned<std::uint64_t>& depth_base = u.depth;
         if (pl.name == "0b0acf50+ccbf44a6") {
             for (const StageImages::Image& im : stage_images[1].images) {
                 if (!im.resolved) continue;
                 const std::uint64_t b = image_base(im);
                 if (b != scene_base) {
                     host_log("upscaler: the scene is 0x%llx (YEBIS's copy samples it)", static_cast<unsigned long long>(b));
-                    scene_base = b;
-                    depth_base = 0;
+                    u.scene_is(b);
                 }
                 if (scene_look_colour_8bit()) {
                     const RtImage* named = find_render_target(b);
@@ -31653,7 +31676,7 @@ static bool draw_impl(const GpuDraw& d) {
                          s.color[1] ? s.color[1]->height : 0, s.color[2] ? "yes" : "no", s.color[2] ? static_cast<int>(s.color[2]->format) : 0);
         }
         if (writes_scene && s.depth) {
-            depth_base = s.depth->base;
+            u.learned.set(u.depth, s.depth->base);
             u.seen_flip = hle_video_flip_count() + 1;
         }
         if (scene_base && depth_base && !writes_scene) {
@@ -31682,8 +31705,7 @@ static bool draw_impl(const GpuDraw& d) {
                 if (logs.fetch_add(1, std::memory_order_relaxed) < 16)
                     host_log("upscaler: 0x%llx is format %d now, not the scene; waiting for YEBIS's copy to name it",
                              static_cast<unsigned long long>(scene_base), static_cast<int>(scene->format));
-                scene_base = 0;
-                depth_base = 0;
+                u.scene_is(0);
                 scene = nullptr;
             }
             RtImage* depth = scene ? find_render_target(depth_base) : nullptr;
@@ -31756,14 +31778,13 @@ static bool draw_impl(const GpuDraw& d) {
                 if (b != u.scene) {
                     host_log("render: the scene is 0x%llx (YEBIS's copy samples it), for %s", static_cast<unsigned long long>(b),
                              scene_look_camera() ? "a plugin's look" : "the occlusion culling's depth (no upscaler running)");
-                    u.scene = b;
-                    u.depth = 0;
+                    u.scene_is(b);
                 }
                 break;
             }
         }
         if (u.scene && s.color[0] && s.color[0]->base == u.scene && s.depth) {
-            u.depth = s.depth->base;
+            u.learned.set(u.depth, s.depth->base);
             u.seen_flip = hle_video_flip_count() + 1;
         }
     }
@@ -33955,10 +33976,11 @@ enum ListWhy : int {
     kLwNotes,             // more to note than its notes hold
     kLwFailed,            // draw_impl gave up on it (a draw that fails in order too)
     kLwNothing,           // it records nothing (an empty draw)
+    kLwRules,             // the rules it was being made by changed meanwhile (host/frame_rules.h)
     kListWhys
 };
 const char* const kListWhyName[kListWhys - kRunStops] = {"late", "kind", "configuration", "targets", "an old publication", "busy", "notes", "failed",
-                                                          "nothing"};
+                                                          "nothing", "rules changed"};
 static_assert(kListWhys <= draw_hooks::kPoolWhys, "the census by edit counts every reason apart");
 // Why a draw was drawn in order at its token.
 enum SpliceWhy : int {
@@ -33981,6 +34003,7 @@ enum SpliceWhy : int {
     kSwSegment,       // stage 4b.2: a segment's builder holds it (its segment not spliced here)
     kSwRested,        // stored while the pool rested at a frame cap (gxvk_lists::resting): never fed
     kSwFrame,         // recorded for another frame's place: the upscaler's offset, a pass due before it (frame_place_ok_locked)
+    kSwRules,         // made by other rules than those at its place: a setting changed, the 3D's targets made again (host/frame_rules.h)
     kSpliceWhys
 };
 const char* const kSpliceWhyName[kSpliceWhys] = {"not committed", "not committed yet", "a run's first draw", "a split since its run's first",
@@ -33988,7 +34011,7 @@ const char* const kSpliceWhyName[kSpliceWhys] = {"not committed", "not committed
                                                  "another pass",  "too old",           "an owed clear",      "a view",
                                                  "a set",         "a home",            "its copies' segment", "occlusion",
                                                  "other",         "compare",           "held by a segment",  "the pool resting",
-                                                 "another frame's offset"};
+                                                 "another frame's offset", "other rules"};
 
 struct Segment;
 struct ListCommit {
@@ -34523,6 +34546,14 @@ void lists_commit(std::uint64_t id) {
     if (c.notes.full) return finish(kLwNotes);
     if (!ok) return finish(kLwFailed);
     if (!r.started) return finish(kLwNothing);
+    // What it was made by beside its records: read whole after it, the same as this thread read before it began (its last
+    // commit's end) - so what it saw of them at any moment between was that (host/frame_rules.h).
+    static thread_local frame_rules::Rules rules_before;
+    c.notes.rules = frame_rules_now();
+    if (!(c.notes.rules == rules_before)) {
+        rules_before = c.notes.rules;
+        return finish(kLwRules);
+    }
     c.drew = r.drew;
     c.drew_gx = r.drew_gx;
     c.vs_other = r.vs_other;
@@ -34691,6 +34722,7 @@ bool host_gpu_splice(std::uint64_t id) {
         return fall(kSwRunGens);
     if (m.out.reached != c.reached || std::memcmp(m.out.looked, c.looked, sizeof(c.looked)) != 0) return fall(kSwOtherTargets);
     if (!g_pass.active || g_pass.key != c.notes.pass_key) return fall(kSwPass);
+    if (!(c.notes.rules == frame_rules_now())) return fall(kSwRules);
     // What it samples: no owed clear.
     const ListNotes& n = c.notes;
     if (samples_owed_clear_locked(n.sampled, n.nsampled)) return fall(kSwClear);
@@ -35204,6 +35236,8 @@ struct Segment {
     ListNotes::Place place;
     bool mixed = false;
     std::uint32_t call_frame = 0;  // the members' (ListNotes::call_frame)
+    frame_rules::Rules rules;      // the members' (ListNotes::rules), one for all: `rules_mixed`, two of them had others
+    bool rules_mixed = false;
     void place_add(const ListNotes::Place& p) {
         if (p.offset) {
             mixed = mixed || (place.offset && (place.dx != p.dx || place.dy != p.dy));
@@ -35344,12 +35378,13 @@ enum SegFall : int {
     kSfOff,          // BBHOST_GXVK_SEGMENTS_SPLICE=0
     kSfPassed,       // ready only once the walk had passed its first member: given back at a later one, spliced per draw
     kSfFrame,        // recorded for another frame's place: the upscaler's offset, a pass due before it (frame_place_ok_locked)
+    kSfRules,        // a member made by other rules than those at its place (host/frame_rules.h)
     kSegFalls
 };
 const char* const kSegFallName[kSegFalls] = {"stream",  "record lost", "too old",  "a run's first", "a split",   "run generations",
                                              "other targets", "another pass", "an owed clear", "a view", "a set",
                                              "a home",  "an arena",     "occlusion", "other",        "compare",  "off",
-                                             "met past its first", "another frame's offset"};
+                                             "met past its first", "another frame's offset", "other rules"};
 
 std::atomic<std::uint64_t> g_sg_lists{0}, g_sg_draws{0}, g_sg_not[kSegNots] = {};
 std::atomic<std::uint64_t> g_sg_made{0}, g_sg_members{0}, g_sg_record_ns{0}, g_sg_by_len[8] = {};
@@ -35497,7 +35532,9 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     sg.fills.clear();
     sg.place.clear();
     sg.mixed = false;
+    sg.rules_mixed = false;
     const ListCommit& head = all[r.id[m0] & (kListCommits - 1)];
+    sg.rules = head.notes.rules;
     std::memcpy(sg.names, head.names, sizeof(sg.names));
     std::memcpy(sg.looked, head.looked, sizeof(sg.looked));
     sg.reached = head.reached;
@@ -35513,6 +35550,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         sg.arena_bytes += ln.arena_bytes;
         for (std::uint32_t i = 0; i < ln.nfills; ++i) sg.fills.push_back(ln.fill[i]);
         if (ln.place.any) sg.place_add(ln.place);
+        sg.rules_mixed = sg.rules_mixed || !(ln.rules == sg.rules);
         std::uint32_t v = 0;
         for (std::uint32_t i = 0; i < ln.nsampled; ++i) {
             if (!seen.find_or_put(ln.sampled[i] ^ (1ull << 63), v)) sg.sampled.push_back(ln.sampled[i]);
@@ -35772,6 +35810,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
         return fall(kSfRunGens);
     if (m.out.reached != sg.reached || std::memcmp(m.out.looked, sg.looked, sizeof(sg.looked)) != 0) return fall(kSfOtherTargets);
     if (!g_pass.active || g_pass.key != sg.pass_key) return fall(kSfPass);
+    if (sg.rules_mixed || !(sg.rules == frame_rules_now())) return fall(kSfRules);
     // What its members sample: no owed clear; their views as in order; their sets, homes, arenas.
     if (samples_owed_clear_locked(sg.sampled.data(), sg.sampled.size())) return fall(kSfClear);
     if (!g_managed_views.empty()) {

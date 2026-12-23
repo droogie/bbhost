@@ -155,7 +155,8 @@ std::uint32_t g_w = 0, g_h = 0;     // the render size: the scene's, the motion'
 std::uint32_t g_ow = 0, g_oh = 0;   // the output size: the picture's
 bool g_scaled = false;              // the picture is larger than the scene: YEBIS's copy reads it (render scale)
 bool g_output_ready = false;        // a picture of this size was written
-float g_mip_bias = 0.0f;            // the camera's draws' texture LOD bias for this method, quality and size (upscale_pass_mip_bias_locked)
+// The camera's draws' texture LOD bias for this method, quality and size, 0 with no images (upscale_pass_mip_bias_locked; the pool's threads ask too).
+frame_rules::Learned<float> g_mip_bias;
 VkImage g_depth_ended = VK_NULL_HANDLE;  // the image whose view last ended with it (counting a handle given again)
 VkImage g_depth_for = VK_NULL_HANDLE;  // the depth image g_depth_view is of
 VkImageView g_depth_view = VK_NULL_HANDLE;
@@ -2279,6 +2280,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
             drop(g_depth_r32);
             g_w = g_h = g_ow = g_oh = 0;
             g_scaled = false;
+            g_mip_bias = 0.0f;
             return false;
         }
         if (motion_only)
@@ -2899,7 +2901,8 @@ void upscale_pass_hudless_bind_locked(std::uint64_t display_va, std::uint32_t di
 // A frame it could not run in starts the next one's history over.
 void upscale_pass_reset_locked() { g_reset = true; }
 
-float upscale_pass_mip_bias_locked() { return g_w && upscaler_method() ? g_mip_bias : 0.0f; }
+float upscale_pass_mip_bias_locked() { return upscaler_method() ? static_cast<float>(g_mip_bias) : 0.0f; }
+float upscale_pass_mip_bias_made() { return g_mip_bias; }
 
 VkImageView upscale_pass_output_view_locked(std::uint32_t scene_w, std::uint32_t scene_h) {
     if (!g_scaled || !g_output_ready || !g_output.view || scene_w != g_w || scene_h != g_h) return VK_NULL_HANDLE;

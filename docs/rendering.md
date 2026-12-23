@@ -1386,6 +1386,22 @@ was told one of the two: with TAA, DLSS or FSR 3 the static world's edges were
 softer than they had to be. `BBHOST_UPSCALE_JITTER=0` against the default, and
 `BBHOST_GXVK_LISTS=segments-compare` (its "dynamic state"), show it.
 
+**And it is made by the rules at its place.** Beside its records and the
+caches a draw is made by what every draw of a frame shares: the 3D scene and
+its depth as learned (whose draws are the camera's), the mip bias those take
+under an upscaler, whether the upscaler ran and the scene was drawn in the
+last eight flips, the settings and a few switches (`src/host/frame_rules.h`).
+The command processor learns and changes them draw by draw. A commit notes the
+rules it was made by - it is given up when they are others as it ends than
+before it began ("rules changed" among the pool's reasons) - and the splice
+asks for the same ("other rules"), else the draw is made in order. They are
+equal from one frame to the next, so nothing is given up where nothing
+changes. v0.2.41 asked only for the offset: where an upscaler was switched on
+or the resolution changed, one or two frames had draws of both kinds, with the
+mip bias and the characters' motion or without. With 43 settings changed in
+play and `BBHOST_GXVK_LISTS=segments-compare` that was 13,201 of 12.5 million
+draws on an RTX 4070 and 5,675 of 5.7 million on a Steam Deck.
+
 **Segments (`BBHOST_GXVK_LISTS=segments`).** A list a GX context finishes
 comes to the pool as the draws its context recorded, in order, and a pool
 thread cuts it into segments: draws one after another in the list's command

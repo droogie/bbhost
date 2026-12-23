@@ -1202,6 +1202,11 @@ if(UNIX)
   target_include_directories(frame_offsets_test PRIVATE src include)
   target_link_libraries(frame_offsets_test PRIVATE Threads::Threads)
   add_test(NAME frame_offsets_test COMMAND frame_offsets_test)
+  # What a draw is made by beside its own records: the same at a pool's commit and at its splice (host/frame_rules.h).
+  add_executable(frame_rules_test tests/frame_rules_test.cpp)
+  target_include_directories(frame_rules_test PRIVATE src include)
+  target_link_libraries(frame_rules_test PRIVATE Threads::Threads)
+  add_test(NAME frame_rules_test COMMAND frame_rules_test)
   # The number of the game's frame a GX call belongs to, by GX's own counts (hle/gx_frames.h).
   add_executable(gx_frames_test tests/gx_frames_test.cpp)
   target_include_directories(gx_frames_test PRIVATE src include)

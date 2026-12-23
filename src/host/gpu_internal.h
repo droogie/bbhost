@@ -12,6 +12,7 @@
 #include "hle/modules.h"
 #include "host/gpu.h"
 #include "host/copy_elide.h"
+#include "host/frame_rules.h"
 #include "host/list_resolve.h"
 #include "host/cache_rw.h"
 #include "host/gxvk_homes.h"
@@ -1707,6 +1708,7 @@ struct ListNotes {
     std::uint64_t packet_index = 0;  // its token slot's list packet (recorder_list_packet)
     std::uint64_t call_flip = 0;     // its GX call's flip (the list arena's copies are shared within one)
     std::uint32_t call_frame = 0;    // the game's frame of its GX call (GxDrawObjects::call_frame: which of two views that take turns)
+    frame_rules::Rules rules;        // what it was made by beside its records: the same at its place, or it is drawn in order
     std::uint64_t set_key[2] = {};
     VkDescriptorSet set[2] = {};
     std::uint64_t set_serial[2] = {};  // stage 4b.2: the cached sets' making (a segment binds the very set)
@@ -2419,6 +2421,7 @@ bool upscale_pass_picture_locked(VkImageView view, VkFormat& format, VkExtent2D&
 // bridge's for its method, quality and output size); 0 otherwise, or with
 // BBHOST_UPSCALE_MIP_BIAS=0.
 float upscale_pass_mip_bias_locked();
+float upscale_pass_mip_bias_made();  // (as last worked out, for the method that runs or not)
 // The camera's view block for the upscaler's motion (upscale_pass.cpp): a
 // constant buffer of a camera draw's vertex stage at `base`, `bytes` long;
 // true when it is the engine's per-view block (taken once a frame).
