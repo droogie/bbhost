@@ -1651,14 +1651,25 @@ void* alloc_exec_near(std::uint64_t at) {
         if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)) return p;
     return nullptr;
 #else
-    void* page = mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
-    if (page == MAP_FAILED) return nullptr;
-    const std::int64_t d = static_cast<std::int64_t>(reinterpret_cast<std::uint64_t>(page)) - static_cast<std::int64_t>(at);
-    if (d < INT32_MIN + 0x1000ll || d > INT32_MAX - 0x1000ll) {
+    constexpr int kProt = PROT_READ | PROT_WRITE | PROT_EXEC, kFlags = MAP_PRIVATE | MAP_ANONYMOUS;
+    const auto reached = [at](void* page) -> void* {
+        if (page == MAP_FAILED) return nullptr;
+        const std::int64_t d = static_cast<std::int64_t>(reinterpret_cast<std::uint64_t>(page)) - static_cast<std::int64_t>(at);
+        if (d >= INT32_MIN + 0x1000ll && d <= INT32_MAX - 0x1000ll) return page;
         munmap(page, 0x1000);
         return nullptr;
-    }
-    return page;
+    };
+    // The low 2 GiB, which reach the image at its own address. An image that
+    // is not there (BBHOST_GUEST_FALLBACK=1) has no page in them: then as on
+    // Windows, away from it a step at a time. (A kernel without
+    // MAP_FIXED_NOREPLACE takes the address as a hint: `reached` decides.)
+    if (void* p = reached(mmap(nullptr, 0x1000, kProt, kFlags | MAP_32BIT, -1, 0))) return p;
+    const std::uint64_t reach = 0x7ff00000ull, base = at & ~0xffffull;
+    for (std::uint64_t a = base - 0x10000; a > 0x10000 && base - a < reach; a -= 0x10000)
+        if (void* p = reached(mmap(reinterpret_cast<void*>(a), 0x1000, kProt, kFlags | MAP_FIXED_NOREPLACE, -1, 0))) return p;
+    for (std::uint64_t a = base + 0x10000; a - base < reach; a += 0x10000)
+        if (void* p = reached(mmap(reinterpret_cast<void*>(a), 0x1000, kProt, kFlags | MAP_FIXED_NOREPLACE, -1, 0))) return p;
+    return nullptr;
 #endif
 }
 
