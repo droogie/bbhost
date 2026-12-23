@@ -355,6 +355,7 @@ submits that context's command buffer itself.
 |---|---|---|---|
 | `DLAdaptiveMutex::Lock` | `0x24368c0` | Dantelion's spin-then-sleep mutex: take the word when its owner is free, spin for the mutex's budget, then count in as a sleeper on its semaphore until an unlock hands the lock over | threads taking one word with the game's Lock, ours, and either at random per call, released by the game's Unlock, at spin budgets of 0, 2,000 and 200,000 ticks: exclusion, exact counts and a free word at the end (`decomp_adaptive_mutex`) |
 | `NS_SPRJ::CSEzWork::ProcessOne` | `0x2432370` | a work pool's job pop: under the pool's queue lock, unlink the first node of its job list and free it; after the lock, run the job and settle it - its group's countdown and reference count, then by its kind nothing, the finished list and its event, or its own destruction - as the game's does; and the first time it sees a pool whose job list allocates from the engine's general allocator, it gives that list a node cache (below) | 20,000 generated pools against the game's own code - empty, one to five jobs, a count that disagrees with the list, jobs of every kind, groups at every countdown and reference count - the calls and their arguments in order, the memory, the result, six deliberate mistakes caught (`decomp_ez_work`); the cache through the game's own Enqueue, Append, ProcessOne, DeleteCompleted and ~CSEzWork against the same sequences without it - 3,000 generated pools, runs past its cap, lists on another heap - the same jobs run, destroyed and freed in the same order, the same lists after every step, every block back in its heap exactly once, only ever called under the pool's lock, eight deliberate mistakes caught (`decomp_ez_node_cache`); in the game (Central Yharnam and Cathedral Ward, uncapped and at 60 fps, the cache off and on in turn): all but the first thousand nodes from the caches, the queue lock's waits 2.5-3.5 down to 1.35-2.2 ms a frame, the heap's lock taken half as often, the character workers 9-13 points of a core lower at 60 fps, the main loop 0.35-0.55 ms shorter and 4-6% more frames uncapped |
+| the job groups' maker (`sub_2432f40`) | `0x2432f40` | makes what the game waits on for the jobs it has queued: a reference count, an event and the jobs left. Ours runs the game's and gives the new group's event a wait and a poll of ours, which are over only when no job is left (below) | the game's own maker, event and destructor on the host's mutexes and condition variables: the last job's countdown and set in every order against the wait and its reset, two threads waiting, a limit of the caller's, jobs that never end, and 6,000 groups, twice, fed one job at a time to a pool's threads - the game's wait returned 650 to 760 times in the 6,000 with jobs still running, ours never; four deliberate mistakes caught (`decomp_job_group`) |
 
 Every work pool's queue takes this lock to pop a job (`CSEzWork::ProcessOne`),
 and so do the heaps and the GX layer. The game's spin is a `lock cmpxchg` of
@@ -387,6 +388,32 @@ through the slot, and the cache gives its nodes back to the heap then.
 still meet on the queue lock - 41-43% of its takes find it held, against
 46-47% - but wait 35-60% less, and spend 43-53% of their time spinning
 instead of ~60%.
+
+What the game waits on for its jobs is a group: a job queued into it counts
+the jobs left up, one that has run counts them down, and the last one sets
+the group's event. The event is reset when the group is made and never again.
+So when all the jobs queued so far have run before the next one is queued -
+quick jobs, queued one at a time while the pool's threads are awake - the
+event is set for good, and a wait for the group is over at once, however many
+of its jobs are still running. Some of the queueing holds a count of its own
+until it is through and is safe; the characters' updates and the menus'
+animations don't, and the main loop went on beside jobs it took for done. In
+one loading screen on a Steam Deck it most likely went into a new HUD's menu
+while a worker was in it, and a list in the menu became a circle that its
+owner never got out of. Ours leaves the group as the game makes it and gives
+its event a wait that asks for the jobs left as well: with some left it resets
+the event, asks again and waits on. After thirty seconds it goes on as the
+game's does, and the log says so. The report at exit says where the game's own
+wait would have been over early, how often and with how many jobs left.
+`BBHOST_JOB_GROUP_WAIT=0` is the game's wait.
+
+How often that is, by those reports: on a Steam Deck, over 60 loading screens,
+18 of 647,387 waits - 7 of them at the wait before the menus are drawn, where
+the loading screen had hung (a worker still in a menu for up to 4 ms), 11 in
+the characters' update, seven of those with some 130 jobs still to go. On a
+processor of four threads it is about once every twenty to thirty-five seconds
+of play - 23 of 208,641 waits with ours, 15 of 211,232 with the game's - and
+mostly before the menus are drawn; on one of eighty threads 2 of 215,087.
 
 ### Effects (`src/decomp/sfx/`)
 

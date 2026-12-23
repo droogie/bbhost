@@ -727,6 +727,7 @@ set(BBHOST_DECOMP_SOURCES
   src/decomp/sfx/camera_quad.cpp
   src/decomp/sync/adaptive_mutex.cpp
   src/decomp/sync/ez_work.cpp
+  src/decomp/sync/job_group.cpp
   src/decomp/physics/ragdoll_drive.cpp
   src/decomp/chr/replay_manipulator.cpp
   src/decomp/chr/chr_sync.cpp
@@ -1619,6 +1620,7 @@ if(UNIX)
   bbhost_decomp_test(sfx_classes)
   bbhost_decomp_test(adaptive_mutex)
   bbhost_decomp_test(ez_work)
+  bbhost_decomp_test(job_group)
   bbhost_decomp_test(ez_node_cache)
   bbhost_decomp_test(gx_drain_token SOURCES src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(gx_dead_packets SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
