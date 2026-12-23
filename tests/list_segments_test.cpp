@@ -300,32 +300,47 @@ struct Threads {
     void submit() {
         u64 open = 0;
         std::vector<Piece> rec;
-        u32 at = 0;
+        u32 at = 0, idle = 0;
         u64 n = 0;
+        const auto close = [&] {
+            std::unique_lock<std::mutex> lk(gpu_mu);
+            gpu.push_back(std::move(rec));
+            const bool behind = gpu.size() > 3;
+            lk.unlock();
+            rec.clear();
+            ++open;
+            if (behind) std::this_thread::yield();
+        };
         while (!stop.load(std::memory_order_relaxed)) {
             Piece p;
             Line& l = lines[at++ % kPool];
+            bool none = false;
             {
                 std::lock_guard<std::mutex> lk(l.mu);
-                if (l.q.empty()) continue;
-                p = l.q.front();
-                l.q.pop_front();
+                if (!(none = l.q.empty())) {
+                    p = l.q.front();
+                    l.q.pop_front();
+                }
             }
+            if (none) {
+                // (Frames end without a commit too, and their recordings with them. Were it the commits alone that moved the
+                // flips, four pool threads set aside at once, or without room, would wait for one for ever.)
+                if (++idle % kPool == 0) std::this_thread::yield();
+                if (idle == 64 * kPool) {
+                    idle = 0;
+                    if (!rec.empty()) close();
+                    flip.fetch_add(1, std::memory_order_acq_rel);
+                }
+                continue;
+            }
+            idle = 0;
             if (a.splice(p.seg, p.lap, open)) {
                 rec.push_back(p);
                 spliced.fetch_add(1, std::memory_order_relaxed);
             } else {
                 fell.fetch_add(1, std::memory_order_relaxed);
             }
-            if (++n % 8 == 0) {
-                std::unique_lock<std::mutex> lk(gpu_mu);
-                gpu.push_back(std::move(rec));
-                const bool behind = gpu.size() > 3;
-                lk.unlock();
-                rec.clear();
-                ++open;
-                if (behind) std::this_thread::yield();
-            }
+            if (++n % 8 == 0) close();
             if (n % 10 == 0) flip.fetch_add(1, std::memory_order_acq_rel);
         }
     }
