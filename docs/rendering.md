@@ -519,9 +519,18 @@ filled later, a label written in order - needs that memory imported into
 Vulkan. bbhost imports only what is used, a 16 MB window at a time when
 something first needs it or when the engine makes a resource there that will
 (on a thread of its own): 64-80 MB at the end of the 12-place tour on an RTX
-4070, against 5,288 MB imported whole (`BBHOST_IMPORT_WINDOWS=0`). An import
-over several windows replaces the ones it covers, so no page stays imported
-twice, and a dispatch imports what its shader reads and stores (an import a
+4070, against 5,288 MB imported whole (`BBHOST_IMPORT_WINDOWS=0`). A binding
+names one buffer, so one import must hold all of its range: a range across a
+window's border gets an import of its own beside the windows' - 4, 8 or 16 MB
+around the border, whichever holds it, or its own span - which stays for
+whatever lies across that border next (host/import_straddle.h). The thread
+that imports the engine's resources makes those too. Up to v0.2.41 such a
+range got one import of every window it touched, which replaced theirs, so
+their memory was pinned and mapped again each time (`BBHOST_IMPORT_STRADDLE=0`
+still does): at a Steam Deck's first arrival at Central Yharnam 38 of them
+came to 2 GB, and the submission behind them took 433 ms of a 512 ms frame,
+while the driver gave the new addresses their page tables. A dispatch imports
+what its shader reads and stores (an import a
 draw waits for is counted in the log's `frames:` and `stall:` lines, `imports
 waited for N in M ms`, and the exit report gives the driver's time by the
 thread that waited). The page table's entries of a window that named the

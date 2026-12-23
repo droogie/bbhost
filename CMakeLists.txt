@@ -1385,6 +1385,10 @@ if(UNIX)
   add_executable(import_retire_test tests/import_retire_test.cpp)
   target_include_directories(import_retire_test PRIVATE src)
   add_test(NAME import_retire_test COMMAND import_retire_test)
+  # Ranges across an import window's border (host/import_straddle.h).
+  add_executable(import_straddle_test tests/import_straddle_test.cpp)
+  target_include_directories(import_straddle_test PRIVATE src)
+  add_test(NAME import_straddle_test COMMAND import_straddle_test)
   # The image heap's placement in its blocks and its compaction's policy: the block chosen, the room kept, the pace, the stop.
   add_executable(heap_compact_test tests/heap_compact_test.cpp)
   target_include_directories(heap_compact_test PRIVATE src)

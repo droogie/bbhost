@@ -376,17 +376,19 @@ imports on. A window import none of whose windows the GPU has used for a
 minute is let go (its memory unpinned once the work that used it has run)
 and imported again if it is wanted again. On NVIDIA's driver under Windows
 they are all kept: its import of a window wanted again took 23-57 ms, and
-the frame that wanted it waited. `BBHOST_IMPORT_RETIRE=0` keeps them all,
-`=1` lets them go on any GPU that imports by window, `=2` only counts in the
-log what `=1` would have let go; `BBHOST_IMPORT_RETIRE_S=<s>` sets the
-minute. `BBHOST_IMPORT_RETIRE_AT=loads` lets them go at a load instead (by
-the same minute, once the loading screen has been up two seconds), and in play
-only while the heap they lie in holds more than 85% of the driver's budget
-for it, one 16 MiB window at most every four seconds - the default on a
-smaller integrated GPU under Linux (the Steam Deck kit), where a free in play
-was followed within a second or two by most of the submissions in play that
-took 100 ms or more; `anytime`, the default elsewhere, lets them go in play as
-they come.
+the frame that wanted it waited. `BBHOST_IMPORT_STRADDLE=0` gives a range
+across a window's border one import of every window it touches, in place of
+theirs, as up to v0.2.41, instead of a small one of its own beside them.
+`BBHOST_IMPORT_RETIRE=0` keeps them all, `=1` lets them go on any GPU that
+imports by window, `=2` only counts in the log what `=1` would have let go;
+`BBHOST_IMPORT_RETIRE_S=<s>` sets the minute. `BBHOST_IMPORT_RETIRE_AT=loads`
+lets them go at a load instead (by the same minute, once the loading screen
+has been up two seconds), and in play only while the heap they lie in holds
+more than 85% of the driver's budget for it, one 16 MiB window at most every
+four seconds - the default on a smaller integrated GPU under Linux (the Steam
+Deck kit), where a free in play was followed within a second or two by most of
+the submissions in play that took 100 ms or more; `anytime`, the default
+elsewhere, lets them go in play as they come.
 
 The tables bbhost writes for each draw (the ones its descriptors point at) go
 round a ring of 16 MiB, 780 frames or more of the world. Where the game's

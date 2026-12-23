@@ -975,6 +975,35 @@ const bool g_table_defer = [] {
     const char* e = std::getenv("BBHOST_IMPORT_TABLE_DEFER");
     return !(e && e[0] == '0');
 }();
+// BBHOST_IMPORT_STRADDLE (on unless 0): a range across a window's border is
+// served by an import of its own beside the windows' (host/import_straddle.h);
+// =0 by one over every window it touches, which replaces theirs, as up to
+// v0.2.41.
+const bool g_straddle_on = [] {
+    const char* e = std::getenv("BBHOST_IMPORT_STRADDLE");
+    return !(e && e[0] == '0');
+}();
+// The straddling imports, counted (the exit report), under g.mu: made by size -
+// 4, 8 and 16 MiB across one border, a span of their own - by the import thread
+// ahead of their use (and of those let go or taken over, how many had served
+// something), by what needed them; taken over by a larger one; dropped, one
+// made meanwhile; let go idle. And with =0, or over a window whose span grew,
+// the merges by the same sizes of the ranges that asked (the last: inside one
+// window), with what they imported.
+struct StraddleCounts {
+    std::uint64_t made[4] = {}, made_bytes[4] = {};
+    std::uint64_t ahead = 0, ahead_bytes = 0, ahead_gone = 0, ahead_gone_used = 0;
+    std::uint64_t needed = 0, needed_bytes = 0;
+    std::uint64_t grown = 0, raced = 0, idle = 0, idle_bytes = 0;
+    std::uint64_t merges[5] = {}, merge_bytes[5] = {};
+};
+StraddleCounts g_across;
+// Where the window imports' buffers lie in direct memory (under g.mu): the
+// same bytes may be in a window's import, in a straddling one and in one that
+// replaced either (transfer_order_locked). From an import's placing until it
+// is freed.
+import_straddle::Places<VkBuffer> g_import_places;
+int straddle_size_class(std::uint64_t half) { return half == (2ull << 20) ? 0 : half == (4ull << 20) ? 1 : half == (8ull << 20) ? 2 : 3; }
 // The page table's view, counted (the exit report): windows written at once
 // (and of them ones that named nothing), kept on the older import, published
 // later, and the longest wait in submissions and milliseconds; windows switched
@@ -1580,10 +1609,8 @@ std::uint64_t span_reach(std::uint32_t index) {
 std::uint64_t imports_retired_locked() { return g_imports_retired.load(std::memory_order_relaxed); }
 namespace {
 
-void retire_import_locked(std::uint32_t index, Chunk* old) {
-    DmemChunk& d = g.dmem[index];
-    const auto it = std::find_if(d.imports.begin(), d.imports.end(), [&](const std::unique_ptr<Chunk>& p) { return p.get() == old; });
-    if (it == d.imports.end()) return;
+// An import (a window's or a straddling one) nothing finds any more, into the current slot's dead imports.
+void bury_import_locked(std::uint32_t index, Chunk* old) {
     if (copy_versions_name_buffer_locked(old->buffer)) copy_versions_put_in_place_locked(kCvRetired);
     if (!cb_push_on()) set_cache_drop_all_locked();
     g_imports_retired.fetch_add(1, std::memory_order_relaxed);
@@ -1595,6 +1622,12 @@ void retire_import_locked(std::uint32_t index, Chunk* old) {
         va_note("import retired", old->address, old->size, index, g.flushes, det);
     }
     g.slots[g.slot].dead_imports.push_back(std::move(*old));
+}
+void retire_import_locked(std::uint32_t index, Chunk* old) {
+    DmemChunk& d = g.dmem[index];
+    const auto it = std::find_if(d.imports.begin(), d.imports.end(), [&](const std::unique_ptr<Chunk>& p) { return p.get() == old; });
+    if (it == d.imports.end()) return;
+    bury_import_locked(index, old);
     d.imports.erase(it);
 }
 
@@ -1634,6 +1667,7 @@ void install_import_locked(std::uint32_t index, Chunk* c) {
     }
     c->made_serial = g.flushes;  // the recording open now goes to the queue after it was made
     c->made_ns = host_clock_monotonic_ns();
+    g_import_places.add(c->buffer, index * kChunkBytes + c->lo);
     bool replaces = false;
     for (std::uint32_t w = a; w <= b; ++w) replaces |= d.window[w] && d.window[w] != c;
     const std::uint64_t completed = queue_completed_locked();
@@ -1812,6 +1846,27 @@ void retire_idle_imports_locked() {
     std::vector<Chunk*> idle;
     for (std::uint32_t k = 0; k < gcn::kDmemChunks; ++k) {
         DmemChunk& d = g.dmem[k];
+        // The straddling imports first (their bytes are in the windows' too, or can be): no page-table entry to move.
+        if (g_retire_mode.load(std::memory_order_relaxed) == 1) {
+            d.across.let_go(
+                [&](ImportStraddles::Entry& e) {
+                    if (!import_straddle::idle_since(e.used_ms, now, plan.after_ms) || !import_retire::fits(let_go, plan.per_check)) return false;
+                    if (copy_versions_name_buffer_locked(e.import->buffer)) {
+                        ++g_retire_skipped;
+                        return false;
+                    }
+                    let_go += e.import->size;
+                    return true;
+                },
+                [&](ImportStraddles::Entry& e) {
+                    ++g_across.idle;
+                    g_across.idle_bytes += e.import->size;
+                    if (e.ahead) ++g_across.ahead_gone, g_across.ahead_gone_used += e.bound.load(std::memory_order_relaxed);
+                    if (!plan.at_load && when == import_retire::kLoads) last_play_let_go = now;
+                    bury_import_locked(k, e.import.get());
+                    g_import_retire_gen.fetch_add(1, std::memory_order_relaxed);
+                });
+        }
         idle.clear();
         for (const auto& up : d.imports) {
             Chunk* c = up.get();
@@ -1931,13 +1986,13 @@ std::string import_idle_report_locked() {
     const std::uint64_t now = static_cast<std::uint64_t>(steady_ms()), flip = hle_video_flip_count();
     std::uint64_t live = 0, n = 0, under10 = 0, to60 = 0, over = 0, over_f = 0;
     for (const DmemChunk& d : g.dmem) {
-        for (const auto& c : d.imports) {
-            live += c->size;
+        d.each_import([&](const Chunk& c) {
+            live += c.size;
             ++n;
-            const std::uint64_t idle = c->used_ms ? now - c->used_ms : 0;
-            (idle < 10000 ? under10 : idle < kIdleLetGoMs ? to60 : over) += c->size;
-            if (c->used_ms && flip - c->used_flip >= 3600) over_f += c->size;
-        }
+            const std::uint64_t idle = c.used_ms ? now - c.used_ms : 0;
+            (idle < 10000 ? under10 : idle < kIdleLetGoMs ? to60 : over) += c.size;
+            if (c.used_ms && flip - c.used_flip >= 3600) over_f += c.size;
+        });
     }
     ++g_idle_reports;
     g_idle_over_sum += over;
@@ -2091,8 +2146,10 @@ std::string import_window_census_report_locked(bool at_exit) {
     char b[2048];
     for (std::uint32_t k = 0; k < gcn::kDmemChunks; ++k) {
         const DmemChunk& d = g.dmem[k];
-        for (const auto& c : d.imports) live += c->size;
-        nlive += d.imports.size();
+        d.each_import([&](const Chunk& c) {
+            live += c.size;
+            ++nlive;
+        });
         for (std::uint32_t w = 0; w < kImportWindows; ++w) {
             const Chunk* c = d.window[w];
             if (!c) continue;
@@ -2303,6 +2360,83 @@ void import_failed_at(DmemChunk& d, std::uint32_t w0, std::uint32_t w1) {
     for (std::uint32_t w = w0; w <= w1 && w < kImportWindows; ++w) d.failed_ms[w] = now;
 }
 
+namespace {
+// A straddling import made for `span` of chunk `index`, put in place: found by
+// dmem_import from now on; the smaller one of the same border it takes over
+// from is freed once the work recorded so far has run.
+ImportStraddles::Entry* straddle_put_locked(std::uint32_t index, const import_straddle::Span& span, std::unique_ptr<Chunk> c, bool ahead) {
+    DmemChunk& d = g.dmem[index];
+    c->made_serial = g.flushes;
+    c->made_ns = host_clock_monotonic_ns();
+    if (g_idle_census) c->made_ms = static_cast<std::uint64_t>(steady_ms());
+    g_import_places.add(c->buffer, index * kChunkBytes + c->lo);
+    const int size = straddle_size_class(span.half);
+    ++g_across.made[size];
+    g_across.made_bytes[size] += c->size;
+    ++(ahead ? g_across.ahead : g_across.needed);
+    (ahead ? g_across.ahead_bytes : g_across.needed_bytes) += c->size;
+    if (g_va_trace) {
+        char det[128];
+        std::snprintf(det, sizeof(det), "chunk %u +0x%llx %s, %s", index, static_cast<unsigned long long>(c->lo),
+                      span.half ? "across the start of a window" : "a span across windows", ahead ? "ahead of its use" : "needed now");
+        va_note("straddling import placed", c->address, c->size, index, span.border, det);
+    }
+    if (const auto& was = d.across.at[span.border]; span.half && was && was->ahead) {
+        ++g_across.ahead_gone;
+        g_across.ahead_gone_used += was->bound.load(std::memory_order_relaxed);
+    }
+    ImportStraddles::Entry* e = nullptr;
+    if (std::unique_ptr<Chunk> old = d.across.put(span, std::move(c), ahead, &e)) {
+        ++g_across.grown;
+        bury_import_locked(index, old.get());
+    }
+    return e;
+}
+
+// A use of a straddling import (the command processor's, or a run part's: atomics alone).
+void straddle_used(ImportStraddles::Entry& e) {
+    const std::uint64_t now = g_import_now_ms.load(std::memory_order_relaxed);
+    if (e.used_ms.load(std::memory_order_relaxed) != now) e.used_ms.store(now, std::memory_order_relaxed);
+    if (!e.bound.load(std::memory_order_relaxed)) e.bound.store(true, std::memory_order_relaxed);
+}
+
+// The straddling import for [in, in + bytes) of chunk `index`, a range across
+// a border that none holds yet, inside [span_lo, reach): made now.
+ImportStraddles::Entry* straddle_import_locked(std::uint32_t index, std::uint64_t in, std::uint64_t bytes, std::uint64_t reach) {
+    DmemChunk& d = g.dmem[index];
+    const import_straddle::Span span = import_straddle::span_for(in, bytes, d.span_lo, reach);
+    const std::uint64_t now = std::max<std::uint64_t>(static_cast<std::uint64_t>(steady_ms()), 1);
+    if (d.across_failed_ms[span.border] && now - d.across_failed_ms[span.border] < kImportBackoffMs) {
+        g_import_backed_off.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    std::unique_ptr<Chunk> c = make_import(index, span.lo, span.hi);
+    if (!c) {
+        d.across_failed_ms[span.border] = now;
+        return nullptr;
+    }
+    note_import_asker_locked(c->size);
+    return straddle_put_locked(index, span, std::move(c), false);
+}
+
+// Whether [in, in + bytes) of chunk `index` lies across a border and in no
+// import: then `span` is what to import for it (the import thread's question,
+// asked again once it has made it).
+bool straddle_wanted_locked(std::uint32_t index, std::uint64_t in, std::uint64_t bytes, import_straddle::Span& span) {
+    const DmemChunk& d = g.dmem[index];
+    const std::uint64_t reach = span_reach(index);
+    if (in < d.span_lo || in >= reach) return false;
+    bytes = std::min(bytes, reach - in);
+    if (!import_straddle::crosses(in, bytes)) return false;
+    if (const Chunk* c = d.window[in >> kImportWindowShift]; c && chunk_covers(*c, in, bytes)) return false;
+    if (d.across.find(in, [&](const Chunk& c) { return chunk_covers(c, in, bytes); })) return false;
+    span = import_straddle::span_for(in, bytes, d.span_lo, reach);
+    return true;
+}
+
+const Chunk* window_import_locked(std::uint32_t index, std::uint64_t in, std::uint64_t bytes, std::uint64_t reach);  // below
+}  // namespace
+
 const Chunk* dmem_import(std::uint32_t index, std::uint64_t in, std::uint64_t bytes, bool past_end) {
     if (index >= gcn::kDmemChunks) return nullptr;
     DmemChunk& d = g.dmem[index];
@@ -2342,8 +2476,8 @@ const Chunk* dmem_import(std::uint32_t index, std::uint64_t in, std::uint64_t by
         if (g_census) window_use_locked(index, in, bytes);
         return c;
     }
-    // Windows (BBHOST_IMPORT_WINDOWS=1): the whole windows the range touches,
-    // widened to the whole of every import over them, which it replaces.
+    // Windows (BBHOST_IMPORT_WINDOWS=1): the whole window the range lies in,
+    // or a straddling import for a range across a border.
     // Past the chunk's end only for a caller that takes the seam's overlap
     // (past_end: a binding, a device address); any other range - a mirror's
     // pages above all, which end with the chunk (buffer_shadow.cpp phys_of) -
@@ -2359,9 +2493,29 @@ const Chunk* dmem_import(std::uint32_t index, std::uint64_t in, std::uint64_t by
         if (g_retire_mode.load(std::memory_order_relaxed)) note_windows_used(d, index, in, bytes);
         return c;
     }
-    const std::uint64_t reach = past_end ? span_reach(index) : std::min<std::uint64_t>(d.span_hi, kChunkBytes);
-    if (in < d.span_lo || in >= reach || bytes > reach - in) return nullptr;  // not GPU-visible: the sink
-    if (run_part_stop(kRunStopIndex)) return nullptr;  // imported in order (BBHOST_RUN_COMMIT)
+    // Across a window's border: a straddling import, beside the windows'.
+    const bool across = g_straddle_on && import_straddle::crosses(in, bytes);
+    ImportStraddles::Entry* s = across ? d.across.find(in, [&](const Chunk& c) { return chunk_covers(c, in, bytes); }) : nullptr;
+    if (!s) {
+        const std::uint64_t reach = past_end ? span_reach(index) : std::min<std::uint64_t>(d.span_hi, kChunkBytes);
+        if (in < d.span_lo || in >= reach || bytes > reach - in) return nullptr;  // not GPU-visible: the sink
+        if (run_part_stop(kRunStopIndex)) return nullptr;  // imported in order (BBHOST_RUN_COMMIT)
+        if (!across) return window_import_locked(index, in, bytes, reach);
+        s = straddle_import_locked(index, in, bytes, reach);
+        if (!s) return nullptr;
+    }
+    straddle_used(*s);
+    idle_note_use_locked(*s->import);
+    if (g_census) [[unlikely]] window_use_locked(index, in, bytes);
+    return s->import.get();
+}
+
+namespace {
+// The import of the whole windows [in, in + bytes) touches - one window, or
+// with BBHOST_IMPORT_STRADDLE=0 every one of them - widened to the whole of
+// every import over them, which it replaces: made now.
+const Chunk* window_import_locked(std::uint32_t index, std::uint64_t in, std::uint64_t bytes, std::uint64_t reach) {
+    DmemChunk& d = g.dmem[index];
     constexpr std::uint64_t kWindow = 1ull << kImportWindowShift;
     std::uint64_t lo = std::max(d.span_lo, in & ~(kWindow - 1));
     std::uint64_t hi = std::min(reach, ((in + bytes - 1) | (kWindow - 1)) + 1);
@@ -2399,6 +2553,16 @@ const Chunk* dmem_import(std::uint32_t index, std::uint64_t in, std::uint64_t by
         g_again_max_us = std::max(g_again_max_us, us);
     }
     note_import_asker_locked(c->size);
+    {
+        bool over = false;
+        for (std::uint32_t w = wa; w <= wb; ++w) over |= d.window[w] != nullptr;
+        const bool crossing = import_straddle::crosses(in, bytes);
+        if (over || crossing) {
+            const int k = crossing ? straddle_size_class(import_straddle::half_for(in, bytes, static_cast<std::uint32_t>(in >> kImportWindowShift) + 1)) : 4;
+            ++g_across.merges[k];
+            g_across.merge_bytes[k] += c->size;
+        }
+    }
     install_import_locked(index, c);
     if (g_idle_census) c->made_ms = static_cast<std::uint64_t>(steady_ms());
     idle_note_use_locked(*c);
@@ -2406,6 +2570,7 @@ const Chunk* dmem_import(std::uint32_t index, std::uint64_t in, std::uint64_t by
     if (g_retire_mode.load(std::memory_order_relaxed)) note_windows_used(d, index, in, bytes);
     return c;
 }
+}  // namespace
 
 void import_windows(std::uint64_t va, std::uint64_t bytes) {
     const int who = t_import_who;
@@ -2461,7 +2626,9 @@ bool imports_whole_decide() {
 // (~0.25 ms a MiB on the RTX 4070), without the renderer's lock, put in place
 // under it - instead of by the binding that first needs them, on the command
 // processor. A run of windows some binding imported meanwhile is dropped (an
-// import is never put over part of another: no page imported twice).
+// import is never put over part of another). A buffer across a window's border
+// that no one import holds then gets its straddling import here too
+// (host/import_straddle.h).
 // BBHOST_IMPORT_PREFETCH=0: imports at the first use only.
 // The meshes too (host/import_prefetch.h): a vertex or index buffer the
 // buffer shadow reads in place when GX tells its writes (BBHOST_SHADOW_IN_PLACE,
@@ -2477,6 +2644,8 @@ const bool g_prefetch_meshes = [] {
     const char* e = std::getenv("BBHOST_IMPORT_PREFETCH_MESHES");
     return !(e && e[0] == '0');
 }();
+// A straddling import of a longer span waits for a binding that asks for it.
+constexpr std::uint64_t kStraddleAheadMost = 64ull << 20;
 struct PrefetchJob {
     std::uint64_t va = 0, bytes = 0;
     bool meshes = false;  // import_prefetch::Ask::kMeshes: only if the shadow reads told meshes in place
@@ -2507,6 +2676,46 @@ void prefetch_thread() {
     };
     std::vector<Run> runs;
     std::uint64_t retire_gen = 0;
+    // The job's parts across a window's border (offsets in their chunk), and
+    // the borders whose straddling import this thread has seen, by the most it
+    // reaches to a side in MiB.
+    struct Part {
+        std::uint32_t chunk;
+        std::uint64_t in, bytes;
+    };
+    std::vector<Part> across;
+    std::uint8_t seen_across[gcn::kDmemChunks][kImportWindows + 1] = {};
+    const auto import_across = [&](const PrefetchJob& job) {
+        for (const Part& p : across) {
+            const std::uint32_t border = static_cast<std::uint32_t>(p.in >> kImportWindowShift) + 1;
+            const std::uint64_t half = import_straddle::half_for(p.in, p.bytes, border);
+            if (half && (half >> 20) <= seen_across[p.chunk][border]) continue;
+            import_straddle::Span span;
+            bool wanted = false;
+            {
+                std::lock_guard<GpuMutex> lock(g.mu);
+                if (!g.ok || !rebuild_page_tables() || (job.meshes && !shadow_in_place_on())) return;
+                wanted = straddle_wanted_locked(p.chunk, p.in, p.bytes, span);
+                if (!wanted && half && g.dmem[p.chunk].across.at[border]) seen_across[p.chunk][border] = static_cast<std::uint8_t>(g.dmem[p.chunk].across.at[border]->half >> 20);
+            }
+            if (!wanted || span.hi - span.lo > kStraddleAheadMost) continue;
+            std::unique_ptr<Chunk> c = make_import(p.chunk, span.lo, span.hi);  // the slow part, unlocked
+            if (!c) continue;
+            std::lock_guard<GpuMutex> lock(g.mu);
+            import_straddle::Span again;
+            if (!straddle_wanted_locked(p.chunk, p.in, p.bytes, again)) {
+                va_note("import dropped", c->address, c->size, p.chunk, span.lo, "a binding made the straddling import first");
+                free_import(*c);  // nothing names it yet
+                ++g_across.raced;
+                continue;
+            }
+            t_import_va = job.va;
+            note_import_asker_locked(c->size);
+            t_import_va = 0;
+            straddle_put_locked(p.chunk, span, std::move(c), true);
+            if (span.half) seen_across[p.chunk][span.border] = static_cast<std::uint8_t>(span.half >> 20);
+        }
+    };
     for (;;) {
         PrefetchJob job;
         {
@@ -2520,6 +2729,7 @@ void prefetch_thread() {
         if (const std::uint64_t gen = g_import_retire_gen.load(std::memory_order_relaxed); gen != retire_gen) {
             retire_gen = gen;
             std::fill(std::begin(known), std::end(known), 0);
+            std::memset(seen_across, 0, sizeof(seen_across));
         }
         if (const std::uint64_t gen = hle_kernel_maps_generation(); gen != maps_gen) {
             maps_gen = gen;
@@ -2530,9 +2740,15 @@ void prefetch_thread() {
         // The job's windows this thread has not seen imported.
         bool unknown = false;
         const std::uint64_t end = job.va + job.bytes;
+        across.clear();
         for (const GuestMapInfo& mi : maps) {
             if (!mi.dmem || mi.phys < 0) continue;
             const std::uint64_t lo = std::max(job.va, mi.va), hi = std::min(end, mi.va + mi.len);
+            if (g_straddle_on && lo < hi) {
+                const std::uint64_t phys = static_cast<std::uint64_t>(mi.phys) + (lo - mi.va), in = phys & (kChunkBytes - 1);
+                if (phys >> gcn::kDmemChunkShift < gcn::kDmemChunks && import_straddle::crosses(in, hi - lo))
+                    across.push_back({static_cast<std::uint32_t>(phys >> gcn::kDmemChunkShift), in, hi - lo});
+            }
             for (std::uint64_t at = lo; at < hi && !unknown;) {
                 const std::uint64_t phys = static_cast<std::uint64_t>(mi.phys) + (at - mi.va);
                 const std::uint64_t k = phys >> gcn::kDmemChunkShift;
@@ -2543,6 +2759,7 @@ void prefetch_thread() {
         }
         if (!unknown) {
             g_pf_known.fetch_add(1, std::memory_order_relaxed);
+            import_across(job);
             continue;
         }
         g_pf_checked.fetch_add(1, std::memory_order_relaxed);
@@ -2577,7 +2794,7 @@ void prefetch_thread() {
                         known[k] |= 1ull << w;
                         continue;
                     }
-                    if (d.window[w]) continue;  // partly imported: the binding that needs the rest widens over it
+                    if (d.window[w]) continue;  // partly imported (its span grew): what needs the rest widens over it
                     if (!runs.empty() && runs.back().chunk == k && runs.back().hi == wlo) {
                         runs.back().hi = whi;
                     } else {
@@ -2612,6 +2829,7 @@ void prefetch_thread() {
             t_import_va = 0;
             for (std::uint64_t w = r.lo >> kImportWindowShift; w <= (r.hi - 1) >> kImportWindowShift; ++w) known[r.chunk] |= 1ull << w;
         }
+        import_across(job);  // (a run of new windows may hold all of it: then none is wanted)
     }
 }
 }  // namespace
@@ -8840,22 +9058,22 @@ void report_device_fault() {
     // Which of our device allocations the faulting address is in (or next to):
     // a read just past the end of an imported region looks exactly like this.
     auto describe = [&](std::uint64_t addr) {
-        for (std::uint32_t c = 0; c < gcn::kDmemChunks; ++c) for (const auto& imp : g.dmem[c].imports) {
-            const Chunk& ch = *imp;
-            if (!ch.buffer || !ch.size) continue;
+        bool told = false;
+        for (std::uint32_t c = 0; c < gcn::kDmemChunks; ++c) g.dmem[c].each_import([&](const Chunk& ch) {
+            if (told || !ch.buffer || !ch.size) return;
             if (addr >= ch.address && addr < ch.address + ch.size) {
                 host_log("    inside dmem chunk %u (0x%llx +0x%llx), offset 0x%llx", c,
                          static_cast<unsigned long long>(ch.address), static_cast<unsigned long long>(ch.size),
                          static_cast<unsigned long long>(addr - ch.address));
-                return;
-            }
-            if (addr >= ch.address + ch.size && addr < ch.address + ch.size + 0x100000) {
+                told = true;
+            } else if (addr >= ch.address + ch.size && addr < ch.address + ch.size + 0x100000) {
                 host_log("    0x%llx past the end of dmem chunk %u (0x%llx +0x%llx)",
                          static_cast<unsigned long long>(addr - (ch.address + ch.size)), c,
                          static_cast<unsigned long long>(ch.address), static_cast<unsigned long long>(ch.size));
-                return;
+                told = true;
             }
-        }
+        });
+        if (told) return;
         for (const auto& kv : g.anon_imports) {
             const Chunk& ch = kv.second;
             if (!ch.size) continue;
@@ -9478,7 +9696,10 @@ void retire_slot_locked(int k) {
     vb_race_retired_locked(sl.serial);
     vkResetDescriptorPool(g.device, sl.pool, 0);
     sl.spare_sets.clear();
-    for (Chunk& c : sl.dead_imports) free_dead_import(c, k, sl.serial);  // window imports replaced by a merge or let go while idle
+    for (Chunk& c : sl.dead_imports) {  // window imports replaced by another or let go while idle
+        g_import_places.drop(c.buffer);
+        free_dead_import(c, k, sl.serial);
+    }
     sl.dead_imports.clear();
     for (DevBuffer& b : sl.garbage) {
         va_note("buffer freed", b.address, b.size, static_cast<std::uint64_t>(k), sl.serial);
@@ -10942,9 +11163,13 @@ std::uint64_t copy_binding_guest_locked(VkBuffer buffer, VkDeviceSize offset, Vk
 const std::uint8_t* imported_bytes_locked(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes, std::uint64_t* guest_va) {
     if (guest_va) *guest_va = 0;
     if (!buffer) return nullptr;
-    for (std::uint32_t k = 0; k < gcn::kDmemChunks; ++k) for (const auto& imp : g.dmem[k].imports) {
-        const Chunk& c = *imp;
-        if (c.buffer != buffer) continue;
+    for (std::uint32_t k = 0; k < gcn::kDmemChunks; ++k) {
+        const Chunk* found = nullptr;
+        g.dmem[k].each_import([&](const Chunk& c) {
+            if (c.buffer == buffer) found = &c;
+        });
+        if (!found) continue;
+        const Chunk& c = *found;
         const std::uint64_t phys = (static_cast<std::uint64_t>(k) << gcn::kDmemChunkShift) + c.lo + offset;
         if (!g.mirror || offset > c.size || bytes > c.size - offset || phys + bytes > g.mirror_size) return nullptr;
         if (guest_va) {
@@ -12997,7 +13222,16 @@ bool locate_range(std::uint64_t va, std::size_t bytes, Located& loc) {
 // reads bytes an earlier one wrote, or writes bytes an earlier one read or
 // wrote, waits for the batch so far (transfer_order_locked). Two copy tokens
 // to one address in a batch were the validation layer's WRITE_AFTER_WRITE,
-// and the older copy could land last.
+// and the older copy could land last. Bytes of a window import are held by
+// their place in direct memory (g_import_places) under kDirectMemory, for two
+// imports may hold them (host/import_straddle.h).
+const VkBuffer kDirectMemory = reinterpret_cast<VkBuffer>(~std::uintptr_t{0});  // no buffer's handle
+void place_of_locked(VkBuffer& buffer, VkDeviceSize& off) {
+    std::uint64_t phys = 0;
+    if (!buffer || !g_import_places.place(buffer, off, phys)) return;
+    buffer = kDirectMemory;
+    off = phys;
+}
 struct BatchSpan {
     VkBuffer buffer;
     VkDeviceSize lo, hi;
@@ -13029,6 +13263,8 @@ void transfer_order_locked(VkBuffer src, VkDeviceSize src_off, VkBuffer dst, VkD
     // ...and a pending copy into a home (stage 4b.3c) this transfer reads or writes.
     if (gpu::homes_pending_locked() && (gpu::homes_before_transfer_locked(dst, dst_off, bytes) || (src && gpu::homes_before_transfer_locked(src, src_off, bytes))))
         g_batch_spans.clear();
+    place_of_locked(src, src_off);
+    place_of_locked(dst, dst_off);
     bool wait = false;
     for (const BatchSpan& s : g_batch_spans) {
         if ((s.buffer == dst && s.lo < dst_off + bytes && dst_off < s.hi) ||
@@ -15201,7 +15437,13 @@ bool host_gpu_copy_guest(std::uint64_t dst, std::uint64_t src, std::size_t bytes
         if (!d.buffer || !s.buffer) return false;
         const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(bytes - done, std::min<std::uint64_t>(d.avail, s.avail)));
         if (!n) return false;
-        if (d.buffer == s.buffer && d.offset < s.offset + n && s.offset < d.offset + n) return false;
+        {
+            VkBuffer db = d.buffer, sb = s.buffer;
+            VkDeviceSize dof = d.offset, sof = s.offset;
+            place_of_locked(db, dof);
+            place_of_locked(sb, sof);
+            if (db == sb && dof < sof + n && sof < dof + n) return false;
+        }
         transfer_begin_locked();
         transfer_order_locked(s.buffer, s.offset, d.buffer, d.offset, n);
         VkBufferCopy region{s.offset, d.offset, n};
@@ -16061,9 +16303,11 @@ BufferMemory buffer_memory_for_report(VkBuffer b, bool offset_known, std::uint64
     }
     // Under g.mu from here: the guest memory imports, live and retired.
     for (std::uint32_t c = 0; c < gcn::kDmemChunks; ++c) {
-        for (const auto& p : g.dmem[c].imports) {
-            if (p && p->buffer == b) return import_memory_locked(*p, c, 0, "live", offset_known, offset);
-        }
+        const Chunk* found = nullptr;
+        g.dmem[c].each_import([&](const Chunk& p) {
+            if (p.buffer == b) found = &p;
+        });
+        if (found) return import_memory_locked(*found, c, 0, "live", offset_known, offset);
     }
     for (const auto& [va, c] : g.anon_imports) {
         if (c.buffer == b) return import_memory_locked(c, ~0u, va, "live", offset_known, offset);
@@ -16618,10 +16862,10 @@ void host_gpu_report() {
         std::size_t nlive = 0;
         {
             std::lock_guard<GpuMutex> lock(g.mu);
-            for (const DmemChunk& d : g.dmem) {
-                for (const auto& c : d.imports) live += c->size;
-                nlive += d.imports.size();
-            }
+            for (const DmemChunk& d : g.dmem) d.each_import([&](const Chunk& c) {
+                live += c.size;
+                ++nlive;
+            });
             for (const auto& kv : g.anon_imports) flex += kv.second.size;
         }
         using ull = unsigned long long;
@@ -16645,6 +16889,32 @@ void host_gpu_report() {
             host_log("gpu: device addresses let go kept for a fault's report: %llu events (the newest %llu kept)%s",
                      static_cast<ull>(g_va_next), static_cast<ull>(std::min<std::uint64_t>(g_va_next, kVaRing)),
                      g_va_keep_driver ? ", the driver's unbinds among them" : "");
+        }
+        if (!imports_whole()) {
+            std::lock_guard<GpuMutex> lock(g.mu);
+            const StraddleCounts& a = g_across;
+            std::uint64_t ahead_used = a.ahead_gone_used, live_n = 0, live_bytes = 0, wide_n = 0;
+            for (const DmemChunk& d : g.dmem) d.across.each([&](const ImportStraddles::Entry& e) {
+                ahead_used += e.ahead && e.bound.load(std::memory_order_relaxed);
+                ++live_n;
+                live_bytes += e.import->size;
+                wide_n += e.half == 0;
+            });
+            host_log("gpu: ranges across an import window's border (host/import_straddle.h, BBHOST_IMPORT_STRADDLE%s): straddling imports made "
+                     "%llu of 4 MiB, %llu of 8, %llu of 16, %llu of a span of their own (%llu MiB) - %llu (%llu MiB) by the import thread ahead of "
+                     "their use, %llu of them used since; %llu (%llu MiB) by what needed them; %llu taken over by a larger one, %llu dropped as one "
+                     "was made meanwhile, %llu let go idle (%llu MiB); live %llu (%llu MiB), %llu of them of a span of their own; imports over "
+                     "others, by the range that asked: across a border within 2 MiB of it %llu (%llu MiB), 4 %llu (%llu), 8 %llu (%llu), further "
+                     "%llu (%llu), inside a window %llu (%llu); buffers whose place is known %zu",
+                     g_straddle_on ? "" : "=0: one import over every window they touch", static_cast<ull>(a.made[0]), static_cast<ull>(a.made[1]),
+                     static_cast<ull>(a.made[2]), static_cast<ull>(a.made[3]), static_cast<ull>(a.made_bytes[3] >> 20), static_cast<ull>(a.ahead),
+                     static_cast<ull>(a.ahead_bytes >> 20), static_cast<ull>(ahead_used), static_cast<ull>(a.needed),
+                     static_cast<ull>(a.needed_bytes >> 20), static_cast<ull>(a.grown), static_cast<ull>(a.raced), static_cast<ull>(a.idle),
+                     static_cast<ull>(a.idle_bytes >> 20), static_cast<ull>(live_n), static_cast<ull>(live_bytes >> 20), static_cast<ull>(wide_n),
+                     static_cast<ull>(a.merges[0]), static_cast<ull>(a.merge_bytes[0] >> 20), static_cast<ull>(a.merges[1]),
+                     static_cast<ull>(a.merge_bytes[1] >> 20), static_cast<ull>(a.merges[2]), static_cast<ull>(a.merge_bytes[2] >> 20),
+                     static_cast<ull>(a.merges[3]), static_cast<ull>(a.merge_bytes[3] >> 20), static_cast<ull>(a.merges[4]),
+                     static_cast<ull>(a.merge_bytes[4] >> 20), g_import_places.size());
         }
         if (g_retire_mode.load(std::memory_order_relaxed) && !imports_whole()) {
             std::lock_guard<GpuMutex> lock(g.mu);

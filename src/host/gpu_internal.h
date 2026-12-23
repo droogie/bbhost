@@ -1,5 +1,6 @@
 #pragma once
 
+#include "host/import_straddle.h"
 #include "host/vertex_recorded.h"
 #include "host/gpu_mutex.h"
 #include <cstdio>
@@ -235,18 +236,21 @@ inline bool chunk_covers(const Chunk& c, std::uint64_t in, std::uint64_t bytes) 
 // GPU-visible mappings cover (gpu_span): the game's CPU-only heaps, the
 // never-allocated tail and the GPU heaps' untouched parts stay out of the
 // driver's pinned memory - what Windows counts as the process's shared GPU
-// memory. A range across windows gets one import of them all, widened to the
-// whole of every import it overlaps, which it replaces: those retire (their
-// windows move to the new one at once, their page-table entries once every
-// submission made before it has run - host/import_table.h - and they are freed
-// once the work recorded with them has run), so no page of a chunk stays
-// imported twice. An import may run on past its chunk's end into the next chunk's span
-// (kChunkOverlap), so a buffer across the seam lies in one import, as the
+// memory. A range across a window's border gets a straddling import beside the
+// windows' (host/import_straddle.h). With BBHOST_IMPORT_STRADDLE=0 it gets one
+// import of every window it touches, widened to the whole of every import it
+// overlaps, which it replaces: those retire (their windows move to the new one
+// at once, their page-table entries once every submission made before it has
+// run - host/import_table.h - and they are freed once the work recorded with
+// them has run). Either may run on past its chunk's end into the next chunk's
+// span (kChunkOverlap), so a buffer across the seam lies in one import, as the
 // whole spans' overlap gives. Only with BBHOST_IMPORT_WINDOWS=1 (the counted
 // fallback of the native path, gpu.cpp); otherwise each span is imported whole
 // when the mappings are made.
 constexpr std::uint32_t kImportWindowShift = 24;
 constexpr std::uint32_t kImportWindows = 1u << (gcn::kDmemChunkShift - kImportWindowShift);  // per chunk
+static_assert(kImportWindowShift == import_straddle::kWindowShift);
+using ImportStraddles = import_straddle::Table<Chunk, kImportWindows + 1>;
 struct DmemChunk {
     std::uint64_t span_lo = 0, span_hi = 0;      // what may be imported (gpu_span); empty: nothing
     std::vector<std::unique_ptr<Chunk>> imports;  // the live imports (retired ones go to a slot's dead_imports)
@@ -267,6 +271,17 @@ struct DmemChunk {
     // since it was last imported), for the windows imported again.
     std::atomic<std::uint64_t> used_ms[kImportWindows] = {};
     std::uint64_t retired_ms[kImportWindows] = {};
+    // The imports of ranges across a window's border, beside the windows'
+    // (host/import_straddle.h, gpu.cpp straddle_import_locked); no page-table
+    // entry names one. When one of a border last failed, as failed_ms.
+    ImportStraddles across;
+    std::uint64_t across_failed_ms[kImportWindows + 1] = {};
+    // Every live import, the straddling ones after the windows'.
+    template <class Fn>
+    void each_import(Fn fn) const {
+        for (const auto& p : imports) fn(*p);
+        across.each([&](const ImportStraddles::Entry& e) { fn(*e.import); });
+    }
 };
 // A plain device-addressable buffer (page tables, sink page).
 struct DevBuffer {
