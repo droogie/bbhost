@@ -117,6 +117,11 @@ gives the Binary Ninja address.
   integer argument registers and returns nonzero to skip the function.
   `prologue` is the function's first `n` bytes (at least 14, none of them
   rip-relative).
+  Place hooks in `bb_plugin_init` where you can: the game does not run yet
+  then. From a callback it works too (since v0.2.42 also with a game thread
+  inside the function at that moment) where the function begins with a one-byte
+  push: `55`, as nine in ten of the game's larger functions do. Another entry
+  is written over whole, and a thread inside those bytes then may crash.
 - `hook2(...)` (v8): the same with a `BbHookCtx`: integer and float argument
   registers, both writable, and the value a skipped call returns.
 - `call_guest(addr, regs)` (v8): calls a game function with up to six integer
