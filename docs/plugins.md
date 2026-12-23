@@ -13,9 +13,14 @@ be under a GPL-compatible license, with its source.
 
 ## Where plugins live
 
-bbhost loads every plugin in `<exe dir>/plugins` and `<data>/plugins`. A file
-in a later directory replaces one with the same name in an earlier one.
-`BBHOST_PLUGINS=0` loads none.
+bbhost loads every plugin in `<exe dir>/plugins`, in the player's own folder
+(`%APPDATA%/bbhost/plugins`, `~/.config/bbhost/plugins`), where the setup
+window's Get the official plugins puts its copies, and in `<data>/plugins`. A
+file in a later directory replaces one with the same name in an earlier one -
+but an official copy, signed with the release key, only while it is not the
+older of the two: an update of bbhost brings its own plugins, and a copy
+fetched for an earlier version does not take their place (the log says so:
+`plugin: ... is loaded in its place`). `BBHOST_PLUGINS=0` loads none.
 
 Plugins are enabled and disabled by name under `[plugins]` in `bbhost.toml`:
 

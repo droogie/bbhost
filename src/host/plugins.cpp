@@ -43,6 +43,7 @@
 #include "host/audio_crush.h"
 #include "host/bindings.h"
 #include "host/options.h"
+#include "host/plugin_files.h"
 #include "host/plugin_panel.h"
 #include "host/ruleset.h"
 #include "host/pixel_cutaway.h"
@@ -2035,6 +2036,43 @@ bool is_plugin_file(const std::string& n) {
 #endif
 }
 
+// The file of each plugin's name in `dirs` (host/plugin_files.h): a later folder's, but for an official copy fetched into
+// the player's folder that is older than the one the package brought. Only a name that lies in two folders is opened.
+std::map<std::string, std::string> plugin_files_of(const std::vector<std::string>& dirs, bool say) {
+    const bool signed_only = config_value("plugins.signed_only") == "true";
+    // 1: signed with the release key; 0: not signed; -1: changed since it was.
+    const auto signature = [](const std::string& path) {
+        const std::string sig = read_file(path + ".sig");
+        if (sig.empty()) return 0;
+        return updater::signature_ok(read_file(path), sig, updater::release_key()) ? 1 : -1;
+    };
+    return bbhost::plugin_files::pick(
+        dirs,
+        [](const std::string& dir) {
+            std::vector<std::string> names, out;
+            if (!host_list_dir(dir.c_str(), &names)) return out;
+            for (const std::string& n : names) {
+                if (is_plugin_file(n)) out.push_back(n);
+            }
+            return out;
+        },
+        [&](const std::string& path) { return signature(path) == 1; },
+        [&](const std::string& path) {
+            std::string version, err;
+            const int s = signature(path);
+            if (s < 0 || (s == 0 && signed_only)) return version;  // (plugins_load would refuse it)
+            void* h = open_lib(path, &err);
+            if (!h) return version;
+            const auto* info = static_cast<const BbPluginInfo*>(sym(h, "bb_plugin_info"));
+            if (info && info->version) version = info->version;
+            close_lib(h);
+            return version;
+        },
+        [&](const std::string& path, const std::string& version, const std::string& taken, const std::string& newer) {
+            if (say) host_log("plugin: %s is version %s; %s, version %s, is loaded in its place", path.c_str(), version.c_str(), taken.c_str(), newer.c_str());
+        });
+}
+
 }  // namespace
 
 // Other players connected to this world - their characters here or the game's
@@ -2081,14 +2119,7 @@ void plugins_load() {
             }
         }
     }
-    std::map<std::string, std::string> files;
-    for (const std::string& dir : dirs) {
-        std::vector<std::string> names;
-        if (!host_list_dir(dir.c_str(), &names)) continue;
-        for (const std::string& n : names) {
-            if (is_plugin_file(n)) files[n] = dir + "/" + n;
-        }
-    }
+    const std::map<std::string, std::string> files = plugin_files_of(dirs, true);
     // Official plugins carry <file>.sig: the release key's Ed25519 signature
     // over the file, made by the release workflow. A plugin with a signature
     // that does not verify was changed after signing and is not loaded;
@@ -2411,14 +2442,7 @@ std::vector<std::string> plugins_dirs() {
 }
 
 std::vector<PluginEntry> plugins_scan() {
-    std::map<std::string, std::string> files;
-    for (const std::string& dir : plugins_dirs()) {
-        std::vector<std::string> names;
-        if (!host_list_dir(dir.c_str(), &names)) continue;
-        for (const std::string& n : names) {
-            if (is_plugin_file(n)) files[n] = dir + "/" + n;
-        }
-    }
+    const std::map<std::string, std::string> files = plugin_files_of(plugins_dirs(), false);
     std::vector<PluginEntry> out;
     for (const auto& [name, path] : files) {
         PluginEntry e;

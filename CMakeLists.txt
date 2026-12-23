@@ -1218,6 +1218,10 @@ if(UNIX)
   target_include_directories(seen_once_test PRIVATE src include)
   target_link_libraries(seen_once_test PRIVATE Threads::Threads)
   add_test(NAME seen_once_test COMMAND seen_once_test)
+  # Which of two copies of a plugin is loaded: the later folder's, an official one only while it is not the older (host/plugin_files.h).
+  add_executable(plugin_files_test tests/plugin_files_test.cpp)
+  target_include_directories(plugin_files_test PRIVATE src include)
+  add_test(NAME plugin_files_test COMMAND plugin_files_test)
   # The number of the game's frame a GX call belongs to, by GX's own counts (hle/gx_frames.h).
   add_executable(gx_frames_test tests/gx_frames_test.cpp)
   target_include_directories(gx_frames_test PRIVATE src include)
