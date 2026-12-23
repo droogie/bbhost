@@ -2709,7 +2709,7 @@ void gx_resources_memory_released(std::uint64_t va, std::size_t len) {
         }
     }
     retire_memory(va, static_cast<std::uint32_t>(std::min<std::size_t>(len, 0xffffffffu)), 0);
-    if (n) gxvk::memory_released(va, len);
+    gxvk::memory_released(va, len);  // (whatever `n`: a buffer that starts before the range may reach into it)
     // The mirrors keep pages by their physical memory, which this range no
     // longer names: they hear of it as a write, and a range their map of the
     // guest's mappings no longer has copies every told page again.

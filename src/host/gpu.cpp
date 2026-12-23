@@ -1391,6 +1391,8 @@ std::unique_ptr<Chunk> make_import(std::uint32_t index, std::uint64_t lo, std::u
 Chunk* import_span(std::uint32_t index, std::uint64_t lo, std::uint64_t hi) {
     std::unique_ptr<Chunk> c = make_import(index, lo, hi);
     if (!c) return nullptr;
+    // (A span that grew is imported anew, beside the import it had: two buffers over the same memory.)
+    g_import_places.add(c->buffer, index * kChunkBytes + c->lo);
     g.dmem[index].imports.push_back(std::move(c));
     return g.dmem[index].imports.back().get();
 }
