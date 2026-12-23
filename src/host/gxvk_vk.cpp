@@ -96,7 +96,8 @@ std::uint64_t g_budget = ~0ull;
 bool budgeted() { return g_budget && g_budget != ~0ull; }  // a budget decided, and one there is
 std::uint64_t g_live_bytes = 0, g_live_peak = 0;  // device-local copies' ranges held now (dropped ones at once), and at most
 std::vector<std::pair<std::uint32_t, std::uint32_t>> g_placed_list;  // copies placed under a budget: (index, generation)
-std::uint32_t g_cur_flip = 0;                       // the flip at the current recording's start
+std::atomic<std::uint32_t> g_cur_flip{0};              // the flip at the current recording's start (a pool's draw asks too)
+inline std::uint32_t cur_flip() { return g_cur_flip.load(std::memory_order_relaxed); }
 std::uint64_t g_room_scan_serial = ~0ull;           // a recording whose room scan found too little idle: no second scan in it
 std::uint64_t g_last_shrink_flip = 0;
 std::atomic<std::uint64_t> g_dropped{0}, g_dropped_bytes{0}, g_over_budget{0}, g_shrinks{0}, g_shrunk_bytes{0}, g_blocks_given_back{0};
@@ -421,7 +422,7 @@ std::uint64_t drop_idle_locked(std::uint64_t want) {
     std::vector<std::pair<std::uint32_t, std::uint32_t>> who;
     live_copies_locked(copies, who);
     std::uint64_t dropped = 0;
-    for (const std::size_t i : gxvk_budget::victims(copies, g_cur_flip, want, idle_flips)) {
+    for (const std::size_t i : gxvk_budget::victims(copies, cur_flip(), want, idle_flips)) {
         BufferEntry* e = gxvk::entry_at(who[i].first);
         gxvk::Place was;
         // Not one a draw of the pool's bound since it was read as idle, which names its copy for some flips yet; nor one a
@@ -450,7 +451,7 @@ bool budget_room_locked(VkDeviceSize need) {
 // memory in two mappings - and it stays made, looked at again kRoomHoldFlips flips on; or retired meanwhile.
 int place_in_place_locked(BufferEntry& e, std::uint32_t handle) {
     const std::uint32_t index = gxvk::handle_index(handle), gen = gxvk::handle_gen(handle);
-    if (e.room_refused && g_cur_flip < e.room_retry_flip) {
+    if (e.room_refused && cur_flip() < e.room_retry_flip) {
         g_ip_held.fetch_add(1, std::memory_order_relaxed);
         return gxvk::kFallNoSource;
     }
@@ -458,7 +459,7 @@ int place_in_place_locked(BufferEntry& e, std::uint32_t handle) {
     if (!l.buffer || l.avail < e.bytes) {
         g_ip_refused.fetch_add(1, std::memory_order_relaxed);
         e.room_refused = true;
-        e.room_retry_flip = g_cur_flip + kRoomHoldFlips;
+        e.room_retry_flip = cur_flip() + kRoomHoldFlips;
         return gxvk::kFallNoSource;
     }
     e.placed_serial = g.flushes;
@@ -483,7 +484,7 @@ int place_locked(BufferEntry& e, std::uint32_t handle) {
     if (gxvk_in_place()) return place_in_place_locked(e, handle);
     const std::uint32_t index = gxvk::handle_index(handle), gen = gxvk::handle_gen(handle);
     // (Before the budget's room is made: a refused copy's hold drops no idle copy for a placement it then refuses.)
-    if (e.room_refused && g_cur_flip < e.room_retry_flip) {
+    if (e.room_refused && cur_flip() < e.room_retry_flip) {
         g_room_held.fetch_add(1, std::memory_order_relaxed);
         return gxvk::kFallNoRoom;
     }
@@ -499,7 +500,7 @@ int place_locked(BufferEntry& e, std::uint32_t handle) {
         if (g_room_retry) {  // kept made: placed by a binding once there is room
             g_room_refused.fetch_add(1, std::memory_order_relaxed);
             e.room_refused = true;
-            e.room_retry_flip = g_cur_flip + kRoomHoldFlips;
+            e.room_retry_flip = cur_flip() + kRoomHoldFlips;
             return gxvk::kFallNoRoom;
         }
         gxvk::retire(index, gen, gxvk::kRetireNoRoom);
@@ -613,10 +614,10 @@ int gxvk_resolve_locked(int use, std::uint32_t handle, std::uint64_t holder, std
         // Where the game keeps it: its import in use, for the rule that lets idle ones go - stored about once a second.
         const std::uint32_t tick = g_import_tick.load(std::memory_order_relaxed);
         if (e->last_flip.load(std::memory_order_relaxed) != tick) e->last_flip.store(tick, std::memory_order_relaxed);
-    } else if (budgeted() && e->last_flip.load(std::memory_order_relaxed) != g_cur_flip) {
+    } else if (budgeted() && e->last_flip.load(std::memory_order_relaxed) != cur_flip()) {
         // Under a budget, the flip it was bound at - by a run part's draw too, which places no copy but keeps the one it
         // binds from looking idle - stored only when it moves: once a flip for a copy many draws bind.
-        e->last_flip.store(g_cur_flip, std::memory_order_relaxed);
+        e->last_flip.store(cur_flip(), std::memory_order_relaxed);
     }
     out.buffer = reinterpret_cast<VkBuffer>(e->vk_buffer);
     out.offset = e->vk_offset + (va - e->memory);
@@ -659,7 +660,7 @@ void gxvk_disagree_locked(int kind, std::uint32_t handle) {
 void gxvk_begin_recording_locked() {
     if (!gxvk::buffers_on()) return;
     const std::uint64_t flip = hle_video_flip_count();
-    g_cur_flip = static_cast<std::uint32_t>(flip);
+    g_cur_flip.store(static_cast<std::uint32_t>(flip), std::memory_order_relaxed);
     // Under a budget: with video memory under the mirrors' cushion above the reserve, idle copies go - a block's worth
     // at most, twice a second - before the mirrors are refused room; an emptied block goes back once its ranges are free.
     if (budgeted() && flip >= g_last_shrink_flip + 30 && !vram_room_for(0, shadow_mirror_cushion())) {

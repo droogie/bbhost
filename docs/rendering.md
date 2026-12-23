@@ -1337,6 +1337,10 @@ twins too - read through their readers' paths under a lock their writers take
 exclusive (`src/host/cache_rw.h`). The table of the GPU writes still to land,
 asked at every binding, is one any thread reads without a lock
 (`src/host/page_serials.h`).
+A target let go leaves its map under that lock too, and its object stays
+readable for longer than a commit may use what was published of it. Memory the
+game keeps a table in is read by the command processor alone, which knows the
+writes still on their way to it: a draw that needs one is left to it.
 Whatever only the command processor's place in the walk answers - the pass,
 the barriers owed for what the draw samples, owed clears, a texture's refresh in
 the recording it lands in, occlusion queries, a cached set

@@ -1207,6 +1207,11 @@ if(UNIX)
   target_include_directories(frame_rules_test PRIVATE src include)
   target_link_libraries(frame_rules_test PRIVATE Threads::Threads)
   add_test(NAME frame_rules_test COMMAND frame_rules_test)
+  # What is said once, asked by several drawing threads at a time (host/seen_once.h).
+  add_executable(seen_once_test tests/seen_once_test.cpp)
+  target_include_directories(seen_once_test PRIVATE src include)
+  target_link_libraries(seen_once_test PRIVATE Threads::Threads)
+  add_test(NAME seen_once_test COMMAND seen_once_test)
   # The number of the game's frame a GX call belongs to, by GX's own counts (hle/gx_frames.h).
   add_executable(gx_frames_test tests/gx_frames_test.cpp)
   target_include_directories(gx_frames_test PRIVATE src include)

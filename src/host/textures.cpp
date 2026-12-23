@@ -4909,7 +4909,7 @@ VkSampler sampler_for(const std::uint32_t* s, bool compare) {
 VkSampler sampler_with_lod_bias(VkSampler base, float bias) {
     if (!base || bias == 0.0f) return base;
     // By the sampler and the bias in 1/256ths (the S#'s own steps). Read by a
-    // run part's draw, written in order (under g.mu).
+    // run part's draw and the pool's, written in order, under the readers' lock.
     static std::map<std::pair<VkSampler, std::int32_t>, VkSampler> biased;
     const auto key = std::make_pair(base, static_cast<std::int32_t>(bias * 256.0f + (bias < 0.0f ? -0.5f : 0.5f)));
     if (const auto it = biased.find(key); it != biased.end()) return it->second;
@@ -4926,6 +4926,7 @@ VkSampler sampler_with_lod_bias(VkSampler base, float bias) {
         else
             out = base;
     }
+    cache_rw::Write cw(cache_rw::kSamplers);  // stage 4b.1b's readers see it whole
     biased[key] = out;
     return out;
 }

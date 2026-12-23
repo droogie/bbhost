@@ -1858,7 +1858,7 @@ constexpr int kRunMostParts = 17;
 enum RunStop : int {
     kRunStopParams,     // more params slots than reserved for it
     kRunStopTargets,    // its targets' inputs differ from the run's first draw's
-    kRunStopTables,     // the page tables to rebuild, particle arguments to make
+    kRunStopTables,     // the page tables to rebuild, particle arguments to make, a table outside GX's ring to read
     kRunStopProgram,    // a program, fetch shader, translation or stage plan not made yet, or a lazy field unset
     kRunStopPipeline,   // its pipeline not made, still building, or a variant to queue or create
     kRunStopImages,     // a texture view or sampler not made yet, a region copy

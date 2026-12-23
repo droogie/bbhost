@@ -63,6 +63,7 @@
 #include "host/gxvk_lists_internal.h"
 #include "host/list_cb_memo.h"
 #include "host/list_segments.h"
+#include "host/seen_once.h"
 #include "host/gxvk_table.h"
 #include "host/gx_tables_ring.h"
 #include "host/draw_capture.h"
@@ -925,6 +926,21 @@ thread_local gx_ring::Arena::Cursor t_list_gx;
 bool gx_ring_holds(std::uint64_t base, std::uint64_t bytes) {
     const std::uint64_t lo = g_gx_ring.base;
     return lo && base >= lo && base + bytes <= lo + g_gx_ring.size;
+}
+// Guest memory a draw's resources are found through, as the draw sees it: with the writes still on their way to it
+// (read_guest_locked), which the submitting thread alone keeps. One of the pool's draws reads only the tables placed
+// for it in the ring, and stops at any other: it is made in order.
+bool read_guest_for_draw(std::uint64_t va, std::size_t bytes, void* out) {
+    if (list_draw()) {
+        if (!gx_ring_holds(va, bytes)) {
+            run_part_stop(kRunStopTables);
+            return false;
+        }
+        std::memcpy(out, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), bytes);
+        return true;
+    }
+    read_guest_locked(va, bytes, out);
+    return true;
 }
 std::atomic<std::uint64_t> g_vertex_tables{0}, g_gx_user_stages{0}, g_gx_user_fallbacks{0};
 // BBHOST_GX_COST=1: the renderer's GX work timed per
@@ -2112,6 +2128,7 @@ std::uint64_t g_max_rt_bytes = 0;
 std::unordered_set<std::uint64_t> g_htile_bases;
 
 void destroy_rt_image(RtImage& r) {
+    cache_rw::Write cw(cache_rw::kTargets);  // (no draw of the pool's reads it meanwhile; a caller that takes it off its map holds one already)
     if (copy_census::on()) copy_census::retire(r.base);
     // A pending copy out of it is made from this image (destroyed once the work in
     // flight has run); one into it is never made (BBHOST_COPY_ELIDE).
@@ -2253,11 +2270,28 @@ std::atomic<std::uint64_t> g_fill_pending{0}, g_fill_applied{0};
 // change: a target or snapshot made, dropped or replaced, or an unpadded
 // extent learned. target_image() reuses its last answer until then.
 std::atomic<std::uint64_t> g_rt_gen{1};  // (atomic: stage 4b.1b's pool reads it)
-// Stage 4b.1b: moved only where a target is let go or overwritten (g_rts'
-// erases, under cache_rw's exclusive lock) - a pool thread's published target
-// pointers stand while it has not moved, as the same objects (a target's
-// format and size are its object's for life).
+// Stage 4b.1b: moved where a target is let go, made or overwritten: the next
+// run publishes its targets for the pool anew (publish_run_targets_locked). A
+// commit made by an older publication needs no word of it: the targets it
+// names lie in the graveyard for longer than a publication may be used
+// (rt_bury_locked), and its splice asks that the run's targets are these very
+// objects (a target's format and size are its object's for life).
 std::atomic<std::uint64_t> g_rt_erase_gen{1};
+
+// A target or snapshot out of its map, the next one's place returned; a
+// target's object to the graveyard. Its images are let go before, while it is
+// the map's still (destroy_rt_image makes a copy pending out of it), and both
+// under one cache_rw::Write(kTargets): the pool's draws look the maps up.
+std::map<std::uint64_t, RtImage>::iterator rt_unlink_locked(std::map<std::uint64_t, RtImage>& m, std::map<std::uint64_t, RtImage>::iterator it) {
+    const auto next = std::next(it);
+    if (&m == &g_rts) {
+        g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);
+        rt_bury_locked(it);
+    } else {
+        m.erase(it);
+    }
+    return next;
+}
 
 // Milliseconds of a monotonic clock, for ages of a second and more (the
 // reuse retire's idle times, the once-a-second sweeps). On Linux the kernel's
@@ -2518,11 +2552,10 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
             // colour target here (the blur ping-pong dest). Keep those
             // pixels: destroying the snapshot and allocating a new image
             // left 0x1508e0000 black while 0x16ab40000 held the clinic.
+            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
             if (auto it = g_rts.find(base); it != g_rts.end()) {
-                cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-                g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (published targets are old from here: lists_commit checks)
                 destroy_rt_image(it->second);
-                rt_bury_locked(it);
+                rt_unlink_locked(g_rts, it);
                 ++g_rt_gen;
                 bump_view_epoch();
             }
@@ -2539,10 +2572,8 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
                          static_cast<unsigned long long>(base), width, height, format);
             }
             ++g_rt_gen;
-            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (published targets are old from here: lists_commit checks)
-            if (const auto old = g_rts.find(base); old != g_rts.end()) rt_bury_locked(old);  // (a new object, never one in place)
-            RtImage& kept = g_rts.emplace(base, std::move(promoted)).first->second;
+            g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (the next run publishes its targets anew)
+            RtImage& kept = g_rts.emplace(base, std::move(promoted)).first->second;  // (a new object: the old one is unlinked)
             g_max_rt_bytes = std::max<std::uint64_t>(g_max_rt_bytes, rt_size_bytes(kept));
             rt_written(kept);
             rt_take_generation(kept, gen);
@@ -2550,8 +2581,9 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
         }
         g.rt_replacements.fetch_add(1);
         take_fill(st->second);
+        cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
         destroy_rt_image(st->second);
-        g_snapshots.erase(st);
+        rt_unlink_locked(g_snapshots, st);
         ++g_rt_gen;
         bump_view_epoch();
     }
@@ -2614,11 +2646,10 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
             }
             g_rt_lost.fetch_add(1, std::memory_order_relaxed);
             take_fill(r);
-            destroy_rt_image(r);
         }
         cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-        g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (published targets are old from here: lists_commit checks)
-        rt_bury_locked(it);
+        if (!grow && !carry) destroy_rt_image(r);
+        rt_unlink_locked(g_rts, it);
         ++g_rt_gen;
         bump_view_epoch();
     }
@@ -2706,8 +2737,8 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
     }
     ++g_rt_gen;
     cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-    g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (published targets are old from here: lists_commit checks)
-    if (const auto old = g_rts.find(base); old != g_rts.end()) rt_bury_locked(old);  // (a new object, never one in place)
+    g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (the next run publishes its targets anew)
+    if (const auto old = g_rts.find(base); old != g_rts.end()) rt_unlink_locked(g_rts, old);  // (a new object, never one in place)
     RtImage& created = g_rts.emplace(base, r).first->second;
     g_max_rt_bytes = std::max<std::uint64_t>(g_max_rt_bytes, rt_size_bytes(created));
     rt_written(created);
@@ -3487,12 +3518,16 @@ int draw_ps_kind(const GfxPipeline& p) {
     return p.lean ? kDrawPsTranslated : kDrawPsFallback;
 }
 // Typed-load V#s (BufferBinding::indexed) whose DST_SEL is not X Y Z W: how
-// many bindings, and the first selects seen with their paths. Under g.mu.
-std::uint64_t g_typed_selects = 0;
-std::map<std::uint32_t, std::string> g_typed_select_seen;
+// many bindings, and the first selects seen with their paths.
+std::atomic<std::uint64_t> g_typed_selects{0};
+std::mutex g_typed_select_mu;
+std::map<std::uint32_t, std::string> g_typed_select_seen;  // under g_typed_select_mu
 void note_typed_select(std::uint32_t w3, const gcn::ResourcePath& path) {
-    ++g_typed_selects;
-    if (g_typed_select_seen.size() < 16) g_typed_select_seen.emplace(w3 & 0xfff, path.str());
+    bump(g_typed_selects);
+    static SeenOnce<64, 16> seen;
+    if (!seen.first(w3 & 0xfff)) return;
+    std::lock_guard<std::mutex> lk(g_typed_select_mu);
+    g_typed_select_seen.emplace(w3 & 0xfff, path.str());
 }
 
 // The draws whose vertex shader the lifter does not take (kDrawVsOther), by
@@ -14582,7 +14617,7 @@ bool resolve_resource_impl(const gcn::ResourcePath& path, const std::uint32_t* u
         const std::uint64_t addr = interp_base(cur, st.vsharp) + static_cast<std::uint64_t>(st.offset_dw) * 4;
         if (!hle_kernel_va_mapped(addr, 16)) return false;
         if (touched) touched->push_back({addr, 16});
-        read_guest_locked(addr, 16, cur);
+        if (!read_guest_for_draw(addr, 16, cur)) return false;
     }
     const std::uint64_t addr = interp_base(cur, path.final_vsharp) + static_cast<std::uint64_t>(path.final_offset_dw) * 4;
     if (!hle_kernel_va_mapped(addr, static_cast<std::size_t>(ndw) * 4)) return false;
@@ -14595,8 +14630,7 @@ bool resolve_resource_impl(const gcn::ResourcePath& path, const std::uint32_t* u
     }
     // The table was usually dumped by the constant engine a packet ago, into
     // the command stream rather than memory: read it as the draw will see it.
-    read_guest_locked(addr, static_cast<std::size_t>(ndw) * 4, out);
-    return true;
+    return read_guest_for_draw(addr, static_cast<std::size_t>(ndw) * 4, out);
 }
 
 // A GX draw's binding from the records its pending-state objects
@@ -15441,8 +15475,12 @@ bool rt_remake_locked(RtImage& r, bool existing_room, bool own = false) {
     }
     if (n.managed_layout) g_managed_images[n.image] = n.base;
     if (r.initialised) copy_layers_locked(r, n);
-    destroy_rt_image(r);
-    r = std::move(n);
+    {
+        cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+        g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (the next run publishes its targets anew)
+        destroy_rt_image(r);
+        r = std::move(n);
+    }
     ++g_rt_gen;
     bump_view_epoch();
     return true;
@@ -16728,13 +16766,16 @@ void render_report() {
     }
     {
         std::string seen;
-        for (const auto& [sel, path] : g_typed_select_seen) {
-            char b[24];
-            std::snprintf(b, sizeof(b), "%s%03x ", seen.empty() ? "" : ", ", sel);
-            seen += b + path;
+        {
+            std::lock_guard<std::mutex> lk(g_typed_select_mu);
+            for (const auto& [sel, path] : g_typed_select_seen) {
+                char b[24];
+                std::snprintf(b, sizeof(b), "%s%03x ", seen.empty() ? "" : ", ", sel);
+                seen += b + path;
+            }
         }
         host_log("render: typed loads through a V# whose DST_SEL is not X Y Z W (ignored, as the ISA's identity rule says): %llu bindings%s%s",
-                 static_cast<unsigned long long>(g_typed_selects), seen.empty() ? "" : "; selects ", seen.c_str());
+                 static_cast<unsigned long long>(g_typed_selects.load(std::memory_order_relaxed)), seen.empty() ? "" : "; selects ", seen.c_str());
     }
     if (!g_vs_other.empty()) {
         // The vertex shaders the lifter does not take, by draws: the 40 most
@@ -17282,6 +17323,7 @@ RtImage* make_copy_snapshot_locked(std::uint64_t src_base, std::uint64_t dst_bas
                  static_cast<unsigned long long>(src_base), static_cast<unsigned long long>(dst_base), r.width, r.height, r.format);
     }
     ++g_rt_gen;
+    cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers look the snapshots up too
     RtImage& made = g_snapshots.emplace(dst_base, r).first->second;
     g_max_rt_bytes = std::max<std::uint64_t>(g_max_rt_bytes, rt_size_bytes(made));
     rt_written(made);
@@ -17615,7 +17657,7 @@ void swap_target_images_locked(RtImage& a, RtImage& b) {
     std::swap(a.view, b.view);
     std::swap(a.memory, b.memory);
     std::swap(a.layer_views, b.layer_views);
-    std::swap(a.initialised, b.initialised);
+    if (a.initialised != b.initialised) std::swap(a.initialised, b.initialised);  // (equal as a rule, and read beside this thread)
     textures_swap_target_views_locked(a.base, b.base);
 }
 bool rt_swappable(const RtImage& a, const RtImage& b) {
@@ -18256,8 +18298,9 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
         if (st != g_snapshots.end() &&
             (st->second.format != snap_format || st->second.width != src.width || st->second.height != src.height)) {
             g.rt_replacements.fetch_add(1);
+            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
             destroy_rt_image(st->second);
-            g_snapshots.erase(st);
+            rt_unlink_locked(g_snapshots, st);
             ++g_rt_gen;
             bump_view_epoch();
             st = g_snapshots.end();
@@ -18275,9 +18318,8 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
         if (auto rt = g_rts.find(dst_base); rt != g_rts.end()) {
             g.rt_replacements.fetch_add(1);
             cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (published targets are old from here: lists_commit checks)
             destroy_rt_image(rt->second);
-            rt_bury_locked(rt);
+            rt_unlink_locked(g_rts, rt);
             ++g_rt_gen;
             bump_view_epoch();
         }
@@ -18537,13 +18579,13 @@ void stage_final_views(const gcn::TranslateResult& meta, const StageImages& pre,
             // target compares natively; anything in R32F (a colour target, a
             // snapshot of a depth target, a texture) does not on every driver.
             // Every bind counted by kind for the exit report.
-            static std::set<std::uint64_t> said;
+            static SeenOnce<64, 16> said;
             const std::uint64_t base = image_base(im);
             const auto rt = g_rts.find(base);
             const auto sn = rt == g_rts.end() ? g_snapshots.find(base) : g_snapshots.end();
             const int kind = rt != g_rts.end() ? (rt->second.depth ? 0 : 1) : sn != g_snapshots.end() ? 2 : 3;
             g_compare_binds[kind].fetch_add(1, std::memory_order_relaxed);
-            if (said.size() < 16 && said.insert(base).second) {
+            if (said.first(base)) {
                 static const char* const kinds[4] = {"a depth target", "a colour target", "a snapshot of a target", "a texture"};
                 host_log("render: %s binding %u compares against 0x%llx: %s", pipeline_name ? pipeline_name : "?", b.binding,
                          static_cast<unsigned long long>(base), kinds[kind]);
@@ -18558,10 +18600,18 @@ void stage_final_views(const gcn::TranslateResult& meta, const StageImages& pre,
         if (!view) {
             // A binding the shader reads that resolves to nothing is a black
             // texture in the output; say which pipeline and why, once each.
-            static std::set<std::string> seen;
-            char key[160];
-            std::snprintf(key, sizeof(key), "%s|%s|%u", pipeline_name ? pipeline_name : "?", b.path.str().c_str(), b.binding);
-            if (seen.size() < 60 && seen.insert(key).second) {
+            // Asked first by where its name and its binding lie (both stay): a binding met before makes no string.
+            static SeenOnce<4096, 2048> met;
+            static std::mutex seen_mu;
+            static std::set<std::string> seen;  // under seen_mu
+            const auto tell = [&] {
+                if (!met.first(reinterpret_cast<std::uintptr_t>(pipeline_name) * 0x9e3779b97f4a7c15ull ^ reinterpret_cast<std::uintptr_t>(&b))) return false;
+                char key[160];
+                std::snprintf(key, sizeof(key), "%s|%s|%u", pipeline_name ? pipeline_name : "?", b.path.str().c_str(), b.binding);
+                std::lock_guard<std::mutex> lk(seen_mu);
+                return seen.size() < 60 && seen.insert(key).second;
+            };
+            if (tell()) {
                 const std::uint64_t tbase = (static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xff) << 32)) << 8;
                 host_log("render: %s binding %u (%s) has no texture: %s, want dim %u%s, got dim %u%s",
                          pipeline_name ? pipeline_name : "?", b.binding, b.path.str().c_str(),
@@ -18789,8 +18839,9 @@ void render_retire_generation_locked(std::uint64_t base, std::size_t bytes, std:
                 // flight has run), not after the idle time.
                 ++g_gen_rebuild_n;
                 g_gen_rebuild_bytes += r.memory.size;
+                cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
                 retire_target_locked(it, k == 1);
-                it = m.erase(it);
+                it = rt_unlink_locked(m, it);
                 gone = true;
                 continue;
             }
@@ -18878,8 +18929,9 @@ ReuseRetired render_retire_reused_locked(std::uint64_t now_ms, std::uint64_t idl
                     continue;
                 }
                 if (r.dead_ms + idle_ms <= now_ms) {
+                    cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
                     retire_target_locked(it, snapshots);
-                    it = m.erase(it);
+                    it = rt_unlink_locked(m, it);
                     out.dead_n += 1;
                     continue;
                 }
@@ -18904,9 +18956,10 @@ ReuseRetired render_retire_reused_locked(std::uint64_t now_ms, std::uint64_t idl
             out.bytes += r.memory.size;
             if (g_reuse_retired_at.size() > 65536) g_reuse_retired_at.clear();
             g_reuse_retired_at[it->first] = now_ms;
+            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
             textures_drop_rt_regions_locked(it->first);
             destroy_rt_image(r);
-            it = m.erase(it);
+            it = rt_unlink_locked(m, it);
         }
         cursor = 0;  // the scan reached the end: the next one starts over
     };
@@ -19022,8 +19075,9 @@ void host_gpu_forget_region(std::uint64_t lo, std::uint64_t hi) {
         for (auto it = m.lower_bound(lo); it != m.end() && it->first < hi;) {
             ++n;
             bytes += it->second.memory.size;
+            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
             retire_target_locked(it, k == 1);
-            it = m.erase(it);
+            it = rt_unlink_locked(m, it);
         }
     }
     // And the texture images made from that memory, the shader-written ones
@@ -19874,8 +19928,11 @@ __attribute__((noinline)) void note_uniform_misfit_binding(const gcn::TranslateR
     static std::atomic<int> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) >= 12) return;
     std::uint64_t va = 0;
-    const bool imported = imported_bytes_locked(in.buffer, in.offset, std::min<VkDeviceSize>(in.range == VK_WHOLE_SIZE ? bytes : in.range, bytes), &va) != nullptr;
-    const char* where = in.buffer == g.sink.buffer ? "the sink" : imported ? "guest memory, imported, at guest" : "a copy (no guest address here)";
+    // (The imports are the submitting thread's to look up: one of the pool's draws says so.)
+    const bool ahead = list_draw();
+    const bool imported = !ahead && imported_bytes_locked(in.buffer, in.offset, std::min<VkDeviceSize>(in.range == VK_WHOLE_SIZE ? bytes : in.range, bytes), &va) != nullptr;
+    const char* where = in.buffer == g.sink.buffer ? "the sink" : ahead ? "not looked up (a draw made ahead)"
+                        : imported ? "guest memory, imported, at guest" : "a copy (no guest address here)";
     char range[24] = "whole", at[24] = "";
     if (in.range != VK_WHOLE_SIZE) std::snprintf(range, sizeof(range), "%llu", static_cast<unsigned long long>(in.range));
     if (imported) std::snprintf(at, sizeof(at), " 0x%llx", static_cast<unsigned long long>(va));
@@ -19989,6 +20046,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         const bool resolved = b.pointer ? resolve_resource_impl(b.path, user, 2, words)
                                         : resolve_via_plan(plan ? &plan->buffers[i] : nullptr, b.path, user, gx,
                                                            b.indexed || b.ranged || uniform_one || cb_census::on() ? 4 : 2, words);
+        if (!resolved && run_part_stopped()) return;  // (its table read in order: read_guest_for_draw)
         // The V#'s range in dwords: whether a uniform buffer may be bound there, and what the storage lean variant's lift
         // checks each dword against (gcn::cb_uniform_mask, TranslateOptions::cb_ranged_dwords).
         if (uniform_one) params.cb_stride[i] = resolved ? static_cast<std::uint32_t>(std::min<std::uint64_t>(gcn::vsharp_range_dwords(words[1], words[2]), 0xffffffffu)) : 0;
@@ -20742,10 +20800,10 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             // remembered by the binding, not by a string built each time.
             static std::mutex fail_mu;
             static std::set<std::string> fail_seen;
-            static std::unordered_set<std::uint64_t> fail_known;  // under g.mu: binding address and outcome
+            static SeenOnce<8192, 4096> fail_known;  // binding address and outcome
             const std::uint64_t known_key = reinterpret_cast<std::uintptr_t>(&b) ^ static_cast<std::uint64_t>(outcome);
             const char* why = outcome == kNoBase ? "no base" : outcome == kUnaligned ? "unaligned" : outcome == kUnmapped ? "not imported" : "too long";
-            const bool first = fail_known.size() < 4096 && fail_known.insert(known_key).second;
+            const bool first = fail_known.first(known_key);
             std::unique_lock<std::mutex> lk(fail_mu, std::defer_lock);
             if (first) lk.lock();
             const std::string what = first ? b.path.str() + " " + why : std::string();
@@ -21106,11 +21164,12 @@ void check_layout_copy(const std::string& ls, const FetchProgram& fetch, std::ui
 }
 
 bool vertex_format_usable(VkFormat f) {
-    static std::int8_t core[256];  // under g.mu: 0 not asked yet, 1 usable, -1 not
-    static std::unordered_map<int, bool> usable;
+    static std::atomic<std::int8_t> core[256] = {};  // 0 not asked yet, 1 usable, -1 not
+    static std::unordered_map<int, bool> usable;     // (changed under the readers' lock)
     const bool is_core = static_cast<std::uint32_t>(f) < 256;
-    if (is_core && core[f]) return core[f] > 0;
-    if (!is_core) {
+    if (is_core) {
+        if (const std::int8_t known = core[f].load(std::memory_order_relaxed)) return known > 0;
+    } else {
         const auto it = usable.find(f);
         if (it != usable.end()) return it->second;
     }
@@ -21118,8 +21177,12 @@ bool vertex_format_usable(VkFormat f) {
     VkFormatProperties fp{};
     vkGetPhysicalDeviceFormatProperties(g.phys, f, &fp);
     const bool ok = (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
-    if (is_core) core[f] = ok ? 1 : -1;
-    else usable[f] = ok;
+    if (is_core) {
+        core[f].store(ok ? 1 : -1, std::memory_order_relaxed);
+    } else {
+        cache_rw::Write cw(cache_rw::kFetch);
+        usable[f] = ok;
+    }
     return ok;
 }
 
@@ -21189,6 +21252,7 @@ bool vertex_table_from_memory(const std::vector<std::uint32_t>& fetch_words, std
         }
         if (!ok) l = Loads{};
         if (run_part_stop(kRunStopProgram)) return false;  // kept in order (BBHOST_RUN_COMMIT)
+        cache_rw::Write cw(cache_rw::kFetch);  // stage 4b.1b's readers find it whole
         it = by_fetch.emplace(fetch_hash, l).first;
     }
     const Loads& l = it->second;
@@ -21203,7 +21267,7 @@ bool vertex_table_from_memory(const std::vector<std::uint32_t>& fetch_words, std
         if (!((l.slots >> slot) & 1)) continue;
         const std::uint64_t at = table + 16ull * slot;
         if (!hle_kernel_va_mapped(at, 16)) return false;
-        read_guest_locked(at, 16, out.vtx_rec[slot]);
+        if (!read_guest_for_draw(at, 16, out.vtx_rec[slot])) return false;
         out.vtx_valid |= static_cast<std::uint16_t>(1u << slot);
     }
     bump(g_vertex_tables_read);
@@ -30782,8 +30846,10 @@ static bool draw_impl(const GpuDraw& d) {
             set_cache_next[st] = (set_cache_next[st] + 1) % kSetCacheWays;
         }
         if (g_render_cost_enabled) {
-            const bool set_repeated = note_stage_set(st, writes.data() + stage_writes, writes.size() - stage_writes);
-            note_stage_params(st, stage_params[st], set_repeated);
+            if (!part) {  // (what the stages repeat from draw to draw: the submitting thread's draws)
+                const bool set_repeated = note_stage_set(st, writes.data() + stage_writes, writes.size() - stage_writes);
+                note_stage_params(st, stage_params[st], set_repeated);
+            }
             draw_stamp.skip();
         }
     }
@@ -34481,6 +34547,8 @@ void lists_commit(std::uint64_t id) {
     if (locked) lock.lock();
     cache_rw::Read rd;
     if (!list_config_ok_locked()) return finish(kLwConfig);
+    // The publication's age once more: from here to the draw's end no grave is emptied (rt_bury_locked runs under the writers' lock).
+    if (pub_flip + kRtPubAge < hle_video_flip_count()) return finish(kLwRemade);
     lap(kCpLock);
     // (A target let go since it was published is still allocated - the graveyard - with its format and size as
     // published; the splice binds the commit only to a run whose targets are these very objects.)
@@ -36177,9 +36245,8 @@ void host_gpu_refill_selftest() {
     auto drop = [&] {
         if (auto it = g_rts.find(kBase); it != g_rts.end()) {
             cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (published targets are old from here: lists_commit checks)
             destroy_rt_image(it->second);
-            rt_bury_locked(it);
+            rt_unlink_locked(g_rts, it);
             ++g_rt_gen;
             bump_view_epoch();
         }
@@ -36249,9 +36316,8 @@ void host_gpu_refill_selftest() {
         for (const std::uint64_t b : {kBase, kInside}) {
             if (auto it = g_rts.find(b); it != g_rts.end()) {
                 cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-                g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (published targets are old from here: lists_commit checks)
                 destroy_rt_image(it->second);
-                rt_bury_locked(it);
+                rt_unlink_locked(g_rts, it);
             }
             if (g_pending_clears.erase(b)) ++g_pending_gen;
         }
