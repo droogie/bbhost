@@ -320,9 +320,8 @@ std::vector<Readback> g_readback_slots[kSlots];
 std::uint64_t g_readback_serial = ~0ull, g_readback_serial_bytes = 0;
 constexpr std::uint64_t kReadbackBytesPerRecording = 64ull << 20;
 
-// The buffer's bytes into its copy at `p`, in this recording's uploads.
+// The buffer's bytes into its copy at `p`, in the open recording's uploads.
 bool fill_locked(BufferEntry& e, const gxvk::Place& p, std::uint32_t handle) {
-    begin_recording_locked();
     const VkCommandBuffer cmd = shadow_upload_cmd_locked();
     if (!cmd) return false;
     VkBuffer src = VK_NULL_HANDLE;
@@ -492,6 +491,9 @@ int place_locked(BufferEntry& e, std::uint32_t handle) {
         g_over_budget.fetch_add(1, std::memory_order_relaxed);
         return gxvk::kFallBudget;
     }
+    // (Before a range is taken for its bytes: its buffer may have ended since the binding was read, see still_made().)
+    begin_recording_locked();
+    if (!gxvk::still_made(e, gen)) return gxvk::kFallRetired;
     gxvk::Place at;
     if (!pool_place_locked(e.bytes, at)) {
         if (g_room_retry) {  // kept made: placed by a binding once there is room

@@ -78,6 +78,12 @@ inline std::uint32_t handle_gen(std::uint32_t handle) { return (handle >> kIndex
 // flips before the command processor splices it. So an entry shows no place before its bytes are there, nor one it then
 // does not keep; and the range of one that was shown is not another's before those flips are over (gxvk_vk.cpp kEndFlips).
 
+// Whether the entry is still the buffer a binding named, not yet placed. Asked once the recording its copy goes in has begun:
+// a recording's beginning takes back every entry retired since the last one's (gxvk_begin_recording_locked), and one that shows
+// no place may be another buffer's from then on, its memory and its size others. While that recording is open none is taken
+// back: a yes stands for the entry's fields until the copy is recorded, whoever retires it meanwhile.
+inline bool still_made(const BufferEntry& e, std::uint32_t gen) { return e.word.load(std::memory_order_acquire) == ((gen << 8) | kEntryMade); }
+
 // Made -> placed at `p`. False when any thread retired it meanwhile: no draw has seen `p`, which stays the caller's.
 inline bool place(BufferEntry& e, std::uint32_t gen, const Place& p) {
     const cache_rw::Write cw(cache_rw::kBuffers);

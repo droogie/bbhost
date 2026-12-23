@@ -50,6 +50,71 @@ void test_steps() {
     CHECK(was.vk_buffer == 9 && was.vk_offset == 8 && was.block == kInPlaceBlock && !e.vk_buffer && e.block == kNoBlock);
 }
 
+// A copy's placement (gxvk_vk.cpp place_locked) and a buffer that ends at any moment of it, the next buffer made at once: the
+// recording the copy goes in takes the retired entry back as it begins, and its index is the next one's. Whatever the moment,
+// the range taken, the bytes copied into it and the range given back are the one buffer's.
+enum Moment { kNever, kBeforeRead, kBeforeBegin, kBeforeCopy, kBeforePlace, kMoments };
+struct Copy {
+    std::uint32_t taken = 0, copied = 0, given_back = 0;
+    std::uint64_t from = 0;
+    bool placed = false;
+};
+constexpr std::uint32_t kGen = 7;
+constexpr std::uint64_t kItsMemory = 0x1000, kNextMemory = 0x9000;
+
+// `asks`: the entry asked again once the recording has begun, before its range is taken (still_made); else begun as the copy
+// is recorded, the range taken for what the binding read.
+Copy play_copy(int ends, std::uint32_t next_bytes, bool asks) {
+    BufferEntry e;
+    e.memory = kItsMemory;
+    e.bytes = 4096;
+    e.word = (kGen << 8) | kEntryMade;
+    const auto game = [&](int now) {
+        if (now != ends) return;
+        e.retired_why = kRetireGone;
+        e.word = (kGen << 8) | kEntryRetired;
+    };
+    const auto begin_recording = [&] {
+        if (entry_state(e.word) != kEntryRetired) return;
+        CHECK(!e.vk_buffer);
+        e.memory = kNextMemory;
+        e.bytes = next_bytes;
+        e.word = ((kGen + 1) << 8) | kEntryMade;
+    };
+    Copy c;
+    game(kBeforeRead);
+    if (entry_state(e.word) != kEntryMade) return c;
+    game(kBeforeBegin);
+    if (asks) {
+        begin_recording();
+        if (!still_made(e, kGen)) return c;
+    }
+    c.taken = e.bytes;
+    game(kBeforeCopy);
+    if (!asks) begin_recording();
+    c.copied = e.bytes;
+    c.from = e.memory;
+    game(kBeforePlace);
+    c.placed = place(e, kGen, {77, 0, 0});
+    if (!c.placed) c.given_back = e.bytes;
+    return c;
+}
+
+void test_copies() {
+    bool went_wrong = false;
+    for (int ends = kNever; ends < kMoments; ++ends) {
+        for (const std::uint32_t next : {64u, 1u << 20}) {
+            const Copy c = play_copy(ends, next, true);
+            CHECK(c.placed == (ends == kNever));
+            CHECK(c.copied == c.taken && (!c.copied || c.from == kItsMemory));
+            CHECK(c.given_back == (c.placed ? 0 : c.taken));
+            const Copy d = play_copy(ends, next, false);
+            went_wrong |= d.copied != d.taken || d.given_back != (d.placed ? 0 : d.taken);
+        }
+    }
+    CHECK(went_wrong);  // (the play holds the case the question is there for)
+}
+
 constexpr std::size_t kEntries = 8, kRanges = 64;
 constexpr std::uint64_t kCommitAge = 4, kEndFlips = 8, kIdle = 6;
 constexpr std::uint64_t kDrawnAfter = 2;  // the flips after a buffer's end in which draws recorded before it still come
@@ -228,6 +293,7 @@ void play(std::uint32_t seed) {
 
 int main() {
     test_steps();
+    test_copies();
     cache_rw::g_readers = true;
     for (std::uint32_t s = 1; s <= 8 && !g_fail; ++s) play(s);
     if (!g_fail) CHECK(g_placed > 100 && g_filling > 10 && g_idled > 5 && g_spliced > 100 && g_after_end > 20);
