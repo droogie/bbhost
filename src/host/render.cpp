@@ -416,6 +416,17 @@ const std::map<std::string, std::uint32_t>& stage_walks(const ShaderStage& st) {
 
 // The sun shadow's blur, GXScreenSpaceShadow_Blur (host/post_tiles.h), behind the screen-space passes' vertex shader.
 constexpr const char* kShadowBlur = "061fbbf6+11ffdfb5";
+// The passes of the glow (host/glow_regions.h), glow_regions::Pass::Kind and one: the game's anti-aliasing (DLAA, whose
+// picture the glow is added to), PointSampleColor1, Sample13WeightforGlowKernel and Sample13WeightforGlow.
+std::uint8_t glow_pass_named(const std::string& name) {
+    static constexpr const char* kNames[] = {"dc609f83+da1faca9", "0b0acf50+f7229091", "0b0acf50+a61e325d", "0b0acf50+8c08444c"};
+    for (std::uint8_t k = 0; k < 4; ++k) {
+        if (name == kNames[k]) return static_cast<std::uint8_t>(k + 1);
+    }
+    return 0;
+}
+constexpr std::uint8_t kGlowBlur = glow_regions::Pass::kBlur + 1, kGlowAdd = glow_regions::Pass::kAdd + 1;
+constexpr VkFormat kGlowFormat = VK_FORMAT_B8G8R8A8_UNORM;  // each of its images', and the picture's
 struct GfxPipeline {
     // Once made, changed only by the command processor adopting an optimized relink (apply_relinks_locked), or
     // creating a deferred fallback under the readers' lock: stage 4b's pool reads it through handle_of().
@@ -440,10 +451,12 @@ struct GfxPipeline {
     // (ssr_unjitter_locked).
     bool ssr = false;
     // The sun shadow's blur (GXScreenSpaceShadow_Blur) with BBHOST_POST_TILES on (host/post_tiles.h), set when it is built:
-    // its draws are taken in order, by tiles where they can be. `tiles_bound`: the variant its last draw bound (under g.mu).
-    // In a variant: whether its pipeline for the tiles was asked for (under g.mu) and, once a worker has made it, the
-    // pipeline (tiles_pipeline_of()).
+    // its draws are taken in order, by tiles where they can be. `glow`: the same for the glow with BBHOST_GLOW_REGIONS on
+    // (glow_pass_named; 0: none of its passes), by regions. `tiles_bound`: the variant its last draw bound (under g.mu).
+    // In a variant: whether its pipeline for the tiles, or the regions, was asked for (under g.mu) and, once a worker has
+    // made it, the pipeline (tiles_pipeline_of()).
     bool shadow_blur = false;
+    std::uint8_t glow = 0;
     bool tiles_asked = false;
     GfxPipeline* tiles_bound = nullptr;
     VkPipeline tiles_pipeline = VK_NULL_HANDLE;
@@ -8037,6 +8050,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                                 bool cb_no_fallback, const VertexInputPlan* vertex_input, bool create = true, bool layout_only = false) {
     pl.name = vs_name + "+" + ps_name;
     pl.shadow_blur = post_tiles_mode() != post_tiles::kWhole && pl.name == kShadowBlur;
+    pl.glow = glow_regions_mode() != glow_regions::kWhole ? glow_pass_named(pl.name) : 0;
     pl.lean = cb_no_fallback;
     pl.hlsl_salted = false;  // set by each lifted stage keyed with its edited shaders' salt
     const PipelineBuildScope build_scope(pl, create ? "built" : "laid out");
@@ -13273,45 +13287,60 @@ std::uint32_t input_locations(const std::vector<std::uint32_t>& spirv) {
     }
     return mask;
 }
+// How a pass of the glow is laid over its target: a blur by its alpha, the addition by its alpha over all of what is there.
+VkPipelineColorBlendAttachmentState glow_blend(std::uint8_t pass) {
+    VkPipelineColorBlendAttachmentState b{};
+    b.blendEnable = VK_TRUE;
+    b.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    b.dstColorBlendFactor = pass == kGlowAdd ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    b.colorBlendOp = VK_BLEND_OP_ADD;
+    b.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    b.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    b.alphaBlendOp = VK_BLEND_OP_ADD;
+    b.colorWriteMask = 0xf;
+    return b;
+}
 // The sun shadow's blur by tiles (host/post_tiles.h): variant `v`'s pipeline with our vertex stage and a triangle list in
 // place of the game's quad - the game's pixel shader as `v` has it, its layout and its one target, and no state that
 // could keep a fragment out (shadow_blur_pass_locked asks the draw for the same). Its dynamic state is every pipeline's,
 // so that a bind of it leaves the values the draws around it set. Made by a worker (a job of type 12), or in place for a
 // second pass whose first is drawn already.
+// Or a pass of the glow by regions (host/glow_regions.h): the game's quad itself, by our vertex stage, once for each of
+// sixteen viewports, blended as the pass is (glow_pass_locked asks the draw for the same).
 void make_tiles_pipeline(GfxPipeline& v) {
-    const PipelineBuildScope build_scope(v, "for the shadow blur's tiles");
+    const PipelineBuildScope build_scope(v, v.glow ? "for the glow's regions" : "for the shadow blur's tiles");
     const auto t0 = std::chrono::steady_clock::now();
     VkPipeline made = VK_NULL_HANDLE;
-    // What our vertex stage gives the pixel shader: the texture coordinates, at location 1. And no pixel of a tile that it
-    // may leave as it was.
+    // What our vertex stage gives the pixel shader: the texture coordinates, at location 1 (the glow's, at 0). And no pixel
+    // of a tile that it may leave as it was.
     bool discard = true, branches = true;
     spirv_discard_branches(v.ps.meta().spirv, discard, branches);
-    const bool fits = v.ps.module && !v.clip_discard && !discard && !branches && input_locations(v.ps.meta().spirv) == 1u << 1;
-    if (fits && post_tiles_prepare()) {
+    const bool fits = v.ps.module && !v.clip_discard && !discard && !branches && input_locations(v.ps.meta().spirv) == (v.glow ? 1u << 0 : 1u << 1);
+    if (fits && (v.glow ? glow_regions_prepare() : post_tiles_prepare())) {
         VkPipelineShaderStageCreateInfo stages[2] = {};
         for (VkPipelineShaderStageCreateInfo& st : stages) {
             st.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
             st.pName = "main";
         }
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-        stages[0].module = post_tiles_vertex_stage();
+        stages[0].module = v.glow ? glow_regions_vertex_stage() : post_tiles_vertex_stage();
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
         stages[1].module = v.ps.module;
         const char* const owner = t_library_owner;
         t_library_owner = v.name.c_str();
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo ps_wave{};
         const bool ps_sized = fragment_stage_wave(v.ps.meta(), stages[1], ps_wave);
-        const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+        const VkFormat format = v.glow ? kGlowFormat : VK_FORMAT_R8G8B8A8_UNORM;
         const VkSpecializationMapEntry wide_entry{gcn::kWideTargetSpecId, 0, 4};
         const std::uint32_t wide = wide_targets({format});
         const VkSpecializationInfo wide_spec{1, &wide_entry, sizeof(wide), &wide};
         if (has_spec_constant(v.ps.meta().spirv, gcn::kWideTargetSpecId)) stages[1].pSpecializationInfo = &wide_spec;
         const VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        ia.topology = v.glow ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-        vp.viewportCount = 1;
-        vp.scissorCount = 1;
+        vp.viewportCount = v.glow ? glow_regions::kViewports : 1;
+        vp.scissorCount = vp.viewportCount;
         VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         rs.polygonMode = VK_POLYGON_MODE_FILL;
         rs.cullMode = VK_CULL_MODE_NONE;
@@ -13321,6 +13350,7 @@ void make_tiles_pipeline(GfxPipeline& v) {
         const VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         VkPipelineColorBlendAttachmentState blend{};
         blend.colorWriteMask = 0xf;
+        if (v.glow) blend = glow_blend(v.glow);
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
         cb.attachmentCount = 1;
         cb.pAttachments = &blend;
@@ -13361,11 +13391,12 @@ void make_tiles_pipeline(GfxPipeline& v) {
         t_library_owner = owner;
     }
     if (made) {
-        vk_debug_name(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<std::uint64_t>(made), (v.name + " (tiles)").c_str());
+        vk_debug_name(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<std::uint64_t>(made), (v.name + (v.glow ? " (regions)" : " (tiles)")).c_str());
         g.gfx_pipelines.fetch_add(1);
         std::atomic_ref<VkPipeline>(v.tiles_pipeline).store(made, std::memory_order_release);
     }
-    host_log("render: pipeline %s%s for the shadow blur's tiles: %s in %.1f ms on %s", v.name.c_str(), v.lean ? "" : " (fallback)",
+    host_log("render: pipeline %s%s for the %s: %s in %.1f ms on %s", v.name.c_str(), v.lean ? "" : " (fallback)",
+             v.glow ? "glow's regions" : "shadow blur's tiles",
              made ? "made" : fits ? "refused, its passes drawn whole," : "not for this pixel shader, its passes drawn whole,",
              static_cast<double>(work_us_since(t0)) / 1000.0,
              t_pipeline_worker ? "a worker" : "the command processor");
@@ -14919,11 +14950,13 @@ struct VeloPrevious {
 };
 VeloPrevious g_velo_previous;  // under g.mu (the draws that use it run in order)
 
-// The constant buffer `i` of a draw's stage at its base (0: none), resolved
-// as resolve_stage_buffers resolves it.
-std::uint64_t velo_matrix_base(const gcn::TranslateResult& meta, std::size_t i, const std::uint32_t* user, const GxStageRecords* gx) {
+// The constant buffer `i` of a draw's stage at its base (0: none, or one its
+// shader reads less than `dwords` of), resolved as resolve_stage_buffers
+// resolves it.
+std::uint64_t velo_matrix_base(const gcn::TranslateResult& meta, std::size_t i, const std::uint32_t* user, const GxStageRecords* gx,
+                               std::uint32_t dwords = 32) {
     const gcn::BufferBinding& b = meta.buffers[i];
-    if (b.written || b.max_dw < 32) return 0;
+    if (b.written || b.max_dw < dwords) return 0;
     const GxStagePlan* plan = gx && g_binding_plans ? &stage_plan(meta, *gx) : nullptr;
     std::uint32_t w[4] = {};
     const bool resolved = b.pointer ? resolve_resource_impl(b.path, user, 2, w)
@@ -14931,7 +14964,7 @@ std::uint64_t velo_matrix_base(const gcn::TranslateResult& meta, std::size_t i, 
     if (!resolved) return 0;
     const std::uint64_t hi = b.pointer ? w[1] : (w[1] & 0xff);
     const std::uint64_t base = static_cast<std::uint64_t>(w[0]) | (hi << 32);
-    return base && !(base & 3) && hle_kernel_va_mapped(base, 128) ? base : 0;
+    return base && !(base & 3) && hle_kernel_va_mapped(base, dwords * 4) ? base : 0;
 }
 
 // How far apart two of a mesh's matrices are, against their size: a draw's
@@ -24891,6 +24924,9 @@ static bool draw_impl(const GpuDraw& d);
 // whole as well, and compared (below).
 static thread_local int t_blur_drawn = -1;
 static void shadow_blur_compare(const GpuDraw& d);
+// BBHOST_GLOW_REGIONS=compare: the same for a pass of the glow: the target the last draw_impl drew by regions (0: none).
+static thread_local std::uint64_t t_glow_drawn = 0;
+static void glow_compare(const GpuDraw& d);
 
 // One tessellated draw: its preparation and its draw.
 static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
@@ -25043,6 +25079,7 @@ bool host_gpu_draw(const GpuDraw& d) {
             }
             const bool ok = draw_impl(d);
             if (t_blur_drawn >= 0) shadow_blur_compare(d);
+            if (t_glow_drawn) glow_compare(d);
             return ok;
         }
     }
@@ -25439,7 +25476,7 @@ bool run_diagnostics_on() {
         return false;
     }();
     return on || g_keep_verts || g_keep_input || g_order_target || vb_race_on() || gxvk::census() || unread_maps_comparing() ||
-           post_tiles_mode() == post_tiles::kCompare;
+           post_tiles_mode() == post_tiles::kCompare || glow_regions_mode() == glow_regions::kCompare;
 }
 
 // BBHOST_RUN_COMMIT=compare: a draw call into the digest, and a params block
@@ -26987,8 +27024,8 @@ bool shadow_blur_words(const GfxPipeline& pl, const DrawState& s, const GxStageR
 
 // Whether the draw's four vertices are the screen's corners as a strip takes
 // them, with the image's as texture coordinates, and the bytes the GPU reads:
-// what the tiles' vertex stage places its tiles by.
-int shadow_blur_quad(const GpuDraw& d, const VertexInputPlan* vi) {
+// what the tiles' vertex stage places its tiles by, and the glow's regions are cut from.
+int screen_quad_refusal(const GpuDraw& d, const VertexInputPlan* vi) {
     static constexpr float kCorners[4][4] = {{-1, 1, 0, 0}, {1, 1, 1, 0}, {-1, -1, 0, 1}, {1, -1, 1, 1}};  // x, y, u, v
     if (!vi || d.index_va || d.indirect_va || d.instance_count > 1 || d.index_count != 4) return kSbQuad;
     const gcn::VertexElement *pos = nullptr, *uv = nullptr;  // into v4..v7 and v8..v9
@@ -27052,7 +27089,7 @@ int shadow_blur_refusal_locked(const DrawState& s, const GpuDraw& d, const Verte
         in.vp_h != -static_cast<float>(target->height)) {
         return kSbViewport;
     }
-    if (const int why = shadow_blur_quad(d, vi); why >= 0) return why;
+    if (const int why = screen_quad_refusal(d, vi); why >= 0) return why;
     source = from;
     return -1;
 }
@@ -27117,8 +27154,8 @@ int shadow_blur_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipel
 }
 
 // The blur's variant as it was bound, for its next draws, and its pipeline for
-// the tiles asked of a worker.
-void shadow_blur_bound(GfxPipeline& pl, GfxPipeline& bound) {
+// the tiles asked of a worker (a pass of the glow's, for the regions: glow_bound).
+void note_tiles_bound(GfxPipeline& pl, GfxPipeline& bound) {
     pl.tiles_bound = &bound;
     if (bound.tiles_asked) return;
     bound.tiles_asked = true;
@@ -27128,7 +27165,7 @@ void shadow_blur_bound(GfxPipeline& pl, GfxPipeline& bound) {
     }
     PrecompileJob job;
     job.type = 12;
-    job.name = bound.name + " (tiles)";
+    job.name = bound.name + (bound.glow ? " (regions)" : " (tiles)");
     job.tiles = &bound;
     Precompiler& w = precompiler();
     {
@@ -27211,6 +27248,248 @@ std::string host_gpu_post_tiles_report(bool all) {
         out += "; " + post_tiles_compared_locked() + ", passes not drawn whole for it " + std::to_string(b.not_compared) +
                ", other draws at the second image " + std::to_string(b.strays);
     }
+    return out;
+}
+
+// ---- The glow by regions (BBHOST_GLOW_REGIONS, host/glow_regions.h) ----
+namespace {
+// Why a blur of the glow, or its addition to the picture, was drawn whole, as the game asks for it: the rules' own reasons
+// (glow_regions::Why), then what the renderer has against it.
+enum : int { kGrPipeline = glow_regions::kWhys, kGrSort, kGrHooks, kGrShaders, kGrDiagnostics, kGrQuery, kGrHdr, kGrCapture, kGrReasons };
+constexpr const char* kGrNames[kGrReasons] = {
+    "its state or constants",        "not of a glow followed",  "its target not a copy of its image", "the first through its images",
+    "reads further than the last",   "the picture's alpha",     "its pipeline not made",              "its regions not found",
+    "a plugin hooks draws",          "its shaders edited",      "a diagnostic's counters",            "an occlusion query",
+    "drawn again for HDR",           "captured"};
+
+struct GlowDraws {
+    glow_regions::Chain chain;
+    // Behind the last pass's draw: the place in the draws the next pass has (the game draws them one right behind the
+    // other), and the counts of what touches images, as that draw left them.
+    std::uint64_t next = 0, writes = 0, dispatches = 0, pending = 0;
+    const GfxPipeline* bound[2] = {};  // the variants the last blur and the last addition bound
+    int unsorted = -1;         // why this chain's regions were not looked for, or -1
+    std::uint64_t hooked = 0;  // the last flip a plugin's draw hook was seen, and one
+    std::uint64_t passes = 0, whole[kGrReasons] = {}, not_compared = 0;
+
+    bool drawn_whole(int why) {
+        if (whole[why]++ == 0) host_log("render: a pass of the glow drawn whole: %s", kGrNames[why]);
+        return false;
+    }
+    void drawn() {
+        next = draw_place() + 1;
+        writes = g_rt_writes;
+        dispatches = g.dispatches.load(std::memory_order_relaxed);
+        pending = g_pending_gen;
+    }
+    bool intact() const {
+        return next == draw_place() && writes == g_rt_writes_before_draw && dispatches == g.dispatches.load(std::memory_order_relaxed) &&
+               pending == g_pending_gen;
+    }
+};
+GlowDraws g_glow;  // under g.mu
+const bool g_glow_compare = glow_regions_mode() == glow_regions::kCompare;
+// compare: the target of the pass this draw_impl draws by regions, copied before it (glow_pass_locked; t_glow_drawn once
+// it is drawn); the image the pass is being drawn whole into (glow_compare).
+thread_local std::uint64_t t_glow_copied = 0;
+thread_local RtImage* t_glow_whole = nullptr;
+
+// The constants of a blur or of the addition as the GPU reads them (shadow_blur_words has the reasons): its pixel shader's
+// three buffers, told apart by how much of each it reads.
+bool glow_words(const GfxPipeline& pl, const DrawState& s, const GxStageRecords* gx, std::uint32_t (&offsets)[glow_regions::kTapWords],
+                std::uint32_t (&filter)[glow_regions::kFilterWords], std::uint32_t (&param)[2]) {
+    const gcn::TranslateResult& meta = pl.ps.meta();
+    const std::uint32_t params = pl.glow == kGlowBlur ? 2 : 1;
+    struct Want {
+        std::uint32_t* words;
+        std::uint32_t n;
+        bool found;
+    } want[] = {{offsets, glow_regions::kTapWords, false}, {filter, glow_regions::kFilterWords, false}, {param, params, false}};
+    for (std::size_t i = 0; i < meta.buffers.size(); ++i) {
+        if (meta.buffers[i].pointer) continue;  // the table they are found through
+        Want* const w = std::find_if(std::begin(want), std::end(want), [&](const Want& x) { return x.n == meta.buffers[i].max_dw; });
+        if (w == std::end(want) || w->found) return false;
+        const std::uint64_t base = velo_matrix_base(meta, i, s.ps_user, gx, w->n);
+        if (!base || !recorded_in_heap(base, w->n * 4)) return false;
+        std::memcpy(w->words, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), w->n * 4);
+        w->found = true;
+    }
+    return std::all_of(std::begin(want), std::end(want), [](const Want& x) { return x.found; });
+}
+
+// The pass this draw is, for the chain. Null, and the pass is plain; else what of it is not as the rules ask.
+const char* glow_pass_of_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages,
+                                const GxStageRecords* gx, glow_regions::Pass& p) {
+    using glow_regions::Pass;
+    p.kind = static_cast<Pass::Kind>(pl.glow - 1);
+    const RtImage* const target = s.color[0];
+    if (!target) return "no target";
+    p.to = target->base;
+    p.to_w = target->width;
+    p.to_h = target->height;
+    const auto eight = [](VkFormat f) { return f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_R8G8B8A8_UNORM; };
+    if (stages[1].images.size() != 1 || stages[1].samplers.size() != 1 || !stages[0].images.empty()) return "its images";
+    const StageImages::Image& im = stages[1].images[0];
+    const RtImage* const source = im.resolved && im.view ? rt_at_locked(image_base(im)) : nullptr;
+    if (!source) return "its image is no target's";
+    p.from = source->base;
+    p.from_w = source->width;
+    p.from_h = source->height;
+    p.eight = eight(source->format);
+    if (target->format != kGlowFormat || target->depth || target->layers != 1 || target->view_clear || s.color_layer[0] || s.depth) return "its target";
+    for (int t = 1; t < 8; ++t) {
+        if (s.color[t]) return "its targets";
+    }
+    if (pl.hlsl_salted || pl.pixel_cut_on || pl.snap_cells[0] != 0.0f) return "its shaders are edited";
+    if (p.kind == Pass::kOpaque || p.kind == Pass::kCopy) {
+        full_write::Input in = full_write_input(s, 0, pl, d, vi, pl.name);
+        if (pl.lean_variant && !pl.lean_variant->failed) pipeline_ps_rules(*pl.lean_variant, in.discard, in.branches);
+        if (const int fail = full_write::check(in); fail != full_write::kNone) return full_write::fail_name(fail);
+        if (p.kind == Pass::kOpaque) return nullptr;  // (its pixel shader's alpha is 1)
+    }
+    if (source == target || source->depth || source->layers != 1 || source->view_clear) return "its image";
+    ViewRecord vr;
+    if (!describe_view_locked(im.view, vr) || vr.image != source->image || vr.view_info.format != source->format) return "its image's view";
+    const VkImageSubresourceRange& sr = vr.view_info.subresourceRange;
+    const VkComponentMapping& map = vr.view_info.components;
+    const auto identity = [](VkComponentSwizzle c, VkComponentSwizzle self) { return c == VK_COMPONENT_SWIZZLE_IDENTITY || c == self; };
+    if (sr.baseMipLevel != 0 || sr.levelCount != 1 || sr.baseArrayLayer != 0 || sr.layerCount != 1 || !identity(map.r, VK_COMPONENT_SWIZZLE_R) ||
+        !identity(map.g, VK_COMPONENT_SWIZZLE_G) || !identity(map.b, VK_COMPONENT_SWIZZLE_B) || !identity(map.a, VK_COMPONENT_SWIZZLE_A)) {
+        return "its image's view";
+    }
+    VkSamplerCreateInfo sci{};
+    if (!stages[1].samplers[0] || !describe_sampler_locked(stages[1].samplers[0], sci) || sci.magFilter > VK_FILTER_LINEAR ||
+        sci.minFilter > VK_FILTER_LINEAR || sci.addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE ||
+        sci.addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE || sci.anisotropyEnable || sci.compareEnable || sci.unnormalizedCoordinates) {
+        return "its sampler";
+    }
+    if (screen_quad_refusal(d, vi) >= 0) return "its quad";
+    if (p.kind == Pass::kCopy) return nullptr;
+    if (!p.eight) return "its image's format";
+    full_write::Input in = full_write_state(s, 0);
+    const GfxFixedState f = fixed_state(s);
+    const VkPipelineColorBlendAttachmentState blend = glow_blend(pl.glow);
+    if (f.blends.size() != 1 || std::memcmp(&f.blends[0], &blend, sizeof(blend)) != 0) return "its blending";
+    in.blend = false;  // (known above)
+    if (s.rect || s.gs || s.tess_hw || s.topo != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP || s.vte_cntl != 0x43f || full_write::state(in) != full_write::kNone) {
+        return "its state";
+    }
+    if (in.vp_x != 0.0f || in.vp_y != static_cast<float>(target->height) || in.vp_w != static_cast<float>(target->width) ||
+        in.vp_h != -static_cast<float>(target->height)) {
+        return "its viewport";
+    }
+    std::uint32_t offsets[glow_regions::kTapWords], filter[glow_regions::kFilterWords], param[2] = {};
+    if (!glow_words(pl, s, gx, offsets, filter, param)) return "its constants' buffers";
+    const glow_regions::Taps taps = glow_regions::taps_of(offsets, filter);
+    float scale[2];
+    std::memcpy(scale, param, sizeof(scale));
+    if (!taps.known || !(p.kind == Pass::kBlur ? glow_regions::alpha_stays(taps, scale[1]) : glow_regions::adds_nothing(scale[0]))) return "its constants";
+    p.x = taps.x;
+    p.y = taps.y;
+    return nullptr;
+}
+
+// The variant a blur or the addition is bound with, and its pipeline for the regions asked for.
+void glow_bound(GfxPipeline& pl, GfxPipeline& bound) {
+    g_glow.bound[pl.glow == kGlowAdd] = &bound;
+    note_tiles_bound(pl, bound);
+}
+
+// Whether this draw, a pass of the glow, is drawn by regions - they are looked for here, before the copy of the chain's
+// first image - or whole, which any of them may be. In the draws' order, its target's pending copy made.
+bool glow_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages,
+                      const GxStageRecords* gx) {
+    GlowDraws& w = g_glow;
+    t_glow_copied = 0;
+    const std::uint64_t flip = hle_video_flip_count();
+    if (draw_hooks::on() || (d.gx_objects && d.gx_objects->edited)) w.hooked = flip + 1;
+    const bool hooked = w.hooked && flip + 1 - w.hooked < 8;  // (draws recorded before a hook went are still to come)
+    glow_regions::Pass p;
+    const char* const other = glow_pass_of_locked(s, d, pl, vi, stages, gx, p);
+    p.plain = !other && !hooked;
+    if (other && s.color[0] && s.color[0]->format == kGlowFormat) {  // (PointSampleColor1 makes other copies too)
+        static std::set<std::string> said;  // under g.mu
+        if (said.size() < 16 && said.insert(pl.name + other).second) {
+            host_log("render: the glow by regions: %s is not as its rules ask: %s (flip %llu)", pl.name.c_str(), other, static_cast<unsigned long long>(flip));
+        }
+    }
+    const bool intact = w.intact();
+    if (!intact) w.unsorted = -1;
+    const glow_regions::Chain::Answer a = w.chain.next(p, intact);
+    if (a.sort) {
+        const auto made = [](const GfxPipeline* v) { return v && tiles_pipeline_of(*v); };
+        w.unsorted = !made(w.bound[0]) || !made(w.bound[1]) ? kGrPipeline
+                   : g.oob.address                          ? kGrDiagnostics  // it reads the draws' word the regions' address goes in
+                                                            : -1;
+        if (w.unsorted < 0) {
+            RtImage* const source = rt_at_locked(p.from);
+            target_direct_locked(*source, false);
+            if (!glow_regions_sort_locked(stages[1].images[0].view, p.from_w, p.from_h, a.reach)) w.unsorted = kGrSort;
+        }
+        if (w.unsorted >= 0) w.chain.unsorted();
+    }
+    if (pl.glow < kGlowBlur) return false;
+    const int unsorted = w.unsorted;
+    if (pl.glow == kGlowAdd) w.unsorted = -1;  // (the chain's end)
+    ++w.passes;
+    if (hooked) return w.drawn_whole(kGrHooks);
+    if (pl.hlsl_salted || pl.pixel_cut_on || pl.snap_cells[0] != 0.0f) return w.drawn_whole(kGrShaders);
+    if (a.why == glow_regions::kFirst && unsorted >= 0) return w.drawn_whole(unsorted);
+    if (a.why != glow_regions::kByRegions) return w.drawn_whole(a.why);
+    if (!occlusion_draw_plain()) return w.drawn_whole(kGrQuery);
+    if (g_glow_compare) {
+        RtImage* const whole = post_tiles_whole_locked(2, *s.color[0]);
+        if (whole && record_target_copy_raw_locked(*s.color[0], *whole, p.to_w, p.to_h)) {
+            t_glow_copied = p.to;
+        } else {
+            ++w.not_compared;
+        }
+    }
+    return true;
+}
+}  // namespace
+
+// BBHOST_GLOW_REGIONS=compare: the pass just drawn by regions into t_glow_drawn drawn again whole, over the copy of what
+// was there before it, and the two compared.
+static void glow_compare(const GpuDraw& d) {
+    const std::uint64_t at = std::exchange(t_glow_drawn, 0);
+    RtImage *drawn = nullptr, *whole = nullptr;
+    {
+        std::lock_guard<GpuMutex> lock(g.mu);
+        drawn = rt_at_locked(at);
+        if (drawn) whole = post_tiles_whole_locked(2, *drawn);
+        if (!whole) ++g_glow.not_compared;
+    }
+    if (!whole) return;
+    t_glow_whole = whole;
+    const bool ok = draw_impl(d);
+    t_glow_whole = nullptr;
+    std::lock_guard<GpuMutex> lock(g.mu);
+    if (ok) {
+        glow_regions_compare_locked(*drawn, *whole);
+    } else {
+        ++g_glow.not_compared;
+    }
+    g_glow.drawn();  // the chain goes on behind it
+}
+
+// How the glow was drawn since the last time (`all`: in the run); empty with the switch off or no glow drawn.
+std::string host_gpu_glow_regions_report(bool all) {
+    if (glow_regions_mode() == glow_regions::kWhole) return std::string();
+    std::lock_guard<GpuMutex> lock(g.mu);
+    const GlowDraws& w = g_glow;
+    if (!w.passes) return std::string();
+    std::uint64_t whole = 0;
+    std::string why;
+    for (int k = 0; k < kGrReasons; ++k) {
+        if (!w.whole[k]) continue;
+        whole += w.whole[k];
+        why += std::string(why.empty() ? ": " : ", ") + kGrNames[k] + " " + std::to_string(w.whole[k]);
+    }
+    std::string out = "the glow (BBHOST_GLOW_REGIONS=" + std::string(g_glow_compare ? "compare" : "1") + "): " + std::to_string(w.passes - whole) + " of " +
+                      std::to_string(w.passes) + " passes by regions; whole " + std::to_string(whole) + why;
+    if (const std::string share = glow_regions_share_locked(all); !share.empty()) out += "; " + share;
+    if (g_glow_compare) out += "; " + glow_regions_compared_locked() + ", passes not drawn whole for it " + std::to_string(w.not_compared);
     return out;
 }
 
@@ -28184,7 +28463,8 @@ static bool draw_impl(const GpuDraw& d) {
         }
         return false;
     }
-    if (pl.shadow_blur && run_part_stop(kRunStopOrder)) return false;  // its two passes one behind the other (shadow_blur_pass_locked)
+    // Its passes one behind the other (shadow_blur_pass_locked, glow_pass_locked).
+    if ((pl.shadow_blur || pl.glow) && run_part_stop(kRunStopOrder)) return false;
     // A pipeline that reads memory through the page table could read a
     // copy-back's destination before its copy is in place (copy versions).
     if ((run && run->list) && (!stage_walks(pl.vs).empty() || !stage_walks(pl.ps).empty() || !stage_walks(pl.tess_ls).empty())) {
@@ -28269,6 +28549,27 @@ static bool draw_impl(const GpuDraw& d) {
         prefetch_stage_images(pl.ps.meta(), s.ps_user, stage_images[1], gx_stage[1], pl.paths_match[1] ? &key_stages[1] : nullptr);
         t_resolve_site = kSiteBuffers;
     }
+    // The glow by regions (BBHOST_GLOW_REGIONS): each of its passes noted, a blur or the addition drawn by them where it can be.
+    bool by_regions = false;
+    struct GlowPassEnd {
+        bool noted = false;
+        ~GlowPassEnd() {
+            if (!noted) return;
+            if (t_elide_drawn) {
+                g_glow.drawn();
+            } else {
+                g_glow.next = 0;  // left undrawn: what its images hold is not known
+            }
+        }
+    } glow_pass_end;
+    if (pl.glow) {
+        if (t_glow_whole) {
+            s.color[0] = t_glow_whole;  // compare: the pass whole, into an image of its own
+        } else {
+            glow_pass_end.noted = true;
+            by_regions = glow_pass_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images, gx_stage[1]);
+        }
+    }
     // Phase 2 B1: an exact point copy left undrawn, a pending copy in its place (in order only).
     if (!part && g_elide_draws && copy_elide_point_copy_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images)) return true;
     draw_stamp.to(kRenderCostPrefetch);
@@ -28350,6 +28651,7 @@ static bool draw_impl(const GpuDraw& d) {
     const bool capture = (!capture_past_range || capture_armed.load(std::memory_order_relaxed)) &&
                          capture_candidate(pl.name, d.index_count, hle_video_flip_count(), capture_lean && !capture_lean->failed, d.indirect_va,
                                            capture_variant);
+    if (capture && by_regions) by_regions = g_glow.drawn_whole(kGrCapture);
     std::vector<std::uint32_t> capture_tiles;  // the sun shadow's blur by tiles: the list the draw takes them from
     if (capture && tiles_pass >= 0) {
         capture_tiles = post_tiles_read_locked(tiles_pass);  // (settles too)
@@ -29103,6 +29405,7 @@ static bool draw_impl(const GpuDraw& d) {
         params.lds_address = g.oob.address;  // BBHOST_OOB_COUNT=1: the counters (gcn::set_oob_count); 0 otherwise
         if (st == 0 && particle_args) params.lds_address = particle_args;
         if (st == 0 && tiles_pass >= 0) params.lds_address = post_tiles_buffer().address + post_tiles::list_at(static_cast<std::uint32_t>(tiles_pass));
+        if (st == 0 && by_regions) params.lds_address = glow_regions_address();
         if (st == 0 && t_tess) {
             params.lds_address = 0;  // (no LDS ring: a tessellated draw's stages read none)
         }
@@ -30146,8 +30449,11 @@ static bool draw_impl(const GpuDraw& d) {
         if (gx_records) ++bind_pl->gx_draws;
     }
     if (d.gx_token && !part) ++bind_pl->token_draws;
-    // The sun shadow's blur by tiles: another variant than the last draw's may have no pipeline for them yet.
+    // The sun shadow's blur by tiles, the glow by regions: another variant than the last draw's may have no pipeline for
+    // them yet.
     if (tiles_pass == 0 && !tiles_pipeline_of(*bind_pl)) tiles_pass = g_blur.drawn_whole(kSbPipeline);
+    if (by_regions && !tiles_pipeline_of(*bind_pl)) by_regions = g_glow.drawn_whole(kGrPipeline);
+    if (by_regions && bind_pl->np_delta && nativeplus::delta_wanted()) by_regions = g_glow.drawn_whole(kGrHdr);
     CapturePtr capture_session;
     // (test) BBHOST_CAPTURE_PAST_RANGE=1: of the matching draws, only one whose constant offsets into a buffer the lifts read
     // as a uniform buffer pass its V#'s range (what reads 0 there: the storage lean variant's lift, or, with
@@ -31080,7 +31386,8 @@ static bool draw_impl(const GpuDraw& d) {
         }
     }
     // The sun shadow's blur by tiles: the variant's pipeline for them. (A second pass must have it, its first being drawn.)
-    if (pl.shadow_blur) shadow_blur_bound(pl, *bind_pl);
+    if (pl.shadow_blur) note_tiles_bound(pl, *bind_pl);
+    if (pl.glow >= kGlowBlur) glow_bound(pl, *bind_pl);
     if (tiles_pass >= 0) {
         if (!tiles_pipeline_of(*bind_pl)) make_tiles_pipeline(*bind_pl);
         if (const VkPipeline tiles = tiles_pipeline_of(*bind_pl)) {
@@ -31090,15 +31397,17 @@ static bool draw_impl(const GpuDraw& d) {
             tiles_pass = -1;
         }
     }
+    if (by_regions) bind_vk = tiles_pipeline_of(*bind_pl);  // (there: asked above, and none goes)
+    const bool our_quads = tiles_pass >= 0 || by_regions;
     if (rs.pipeline != bind_vk) {
-        cmds.bind_pipeline(bind_vk, bind_pl->raster_discard && tiles_pass < 0);
+        cmds.bind_pipeline(bind_vk, bind_pl->raster_discard && !our_quads);
         rs.pipeline = bind_vk;
         // A pipeline with this state static (the host tessellator's are built
         // whole) leaves the dynamic values invalid: the next library draw sets
         // them all again, not only what changed.
-        if (!bind_pl->library || tiles_pass >= 0) rs.library_set = false;
+        if (!bind_pl->library || our_quads) rs.library_set = false;
     }
-    if (bind_pl->library && tiles_pass < 0) {  // BBHOST_PIPELINE_LIBRARY: rasterizer, depth and stencil state per draw
+    if (bind_pl->library && !our_quads) {  // BBHOST_PIPELINE_LIBRARY: rasterizer, depth and stencil state per draw
         GfxFixedState d;
         fixed_raster_depth(s, d);
         DrawLibraryState now;
@@ -31714,6 +32023,14 @@ static bool draw_impl(const GpuDraw& d) {
             call.offset = post_tiles::command_at(static_cast<std::uint32_t>(tiles_pass));
             if (tiles_pass == 0) g_blur.tiles = true;
             if (g_blur_compare) t_blur_drawn = tiles_pass;
+        }
+        if (by_regions) {
+            call = DrawCall{};
+            call.kind = DrawCall::kRegions;
+            call.count = s.color[0]->width;
+            call.instances = s.color[0]->height;
+            rs.viewport_set = rs.scissor_set = false;  // it leaves viewports and scissors of its own
+            t_glow_drawn = t_glow_copied;
         }
         glitch_draw_locked(call);
         occlusion_draw_locked(call, count_vk, bind_vk);
@@ -32336,6 +32653,7 @@ static bool draw_impl(const GpuDraw& d) {
         r.prim = s.prim;
         r.cut = pl.pixel_cut_on;
         r.tiles = tiles_pass >= 0;
+        r.regions = by_regions;
         r.cb_uniform[0] = static_cast<std::uint16_t>(bind_pl->cb_uniform[0]);
         r.cb_uniform[1] = static_cast<std::uint16_t>(bind_pl->cb_uniform[1]);
         r.vp[0] = vp.x; r.vp[1] = vp.y; r.vp[2] = vp.width; r.vp[3] = vp.height;
@@ -35780,9 +36098,10 @@ bool host_gpu_dump_display(std::uint64_t display_va, const char* path, bool all_
                      static_cast<unsigned long long>(i), r.name, r.count, r.inst, r.prim, r.vp[0], r.vp[1], r.vp[2], r.vp[3], r.sc[0],
                      r.sc[1], r.sc[2], r.sc[3], static_cast<unsigned long long>(r.rt0), static_cast<unsigned long long>(r.depth),
                      static_cast<unsigned long long>(r.tex[0]), static_cast<unsigned long long>(r.tex[1]), static_cast<unsigned long long>(r.tex[2]),
-                     static_cast<unsigned long long>(r.tex[3]), r.blend0, r.depth_ctl, r.mask0, r.indexed ? " idx" : r.tiles ? " tiles" : "");
+                     static_cast<unsigned long long>(r.tex[3]), r.blend0, r.depth_ctl, r.mask0, r.indexed ? " idx" : r.tiles ? " tiles" : r.regions ? " regions" : "");
         }
         if (const std::string tiles = post_tiles_last_locked(); !tiles.empty()) host_log("  %s", tiles.c_str());
+        if (const std::string regions = glow_regions_last_locked(); !regions.empty()) host_log("  %s", regions.c_str());
     }
     // F12 (all_targets): the draw list and every texture it sampled, into a
     // file beside the images - so a dump is readable without the run's log.
@@ -35824,7 +36143,7 @@ bool host_gpu_dump_display(std::uint64_t display_va, const char* path, bool all_
                              static_cast<unsigned long long>(i), r.name, r.count, r.inst, r.prim, r.vp[0], r.vp[1], r.vp[2],
                              r.vp[3], static_cast<unsigned long long>(r.rt0), static_cast<unsigned long long>(r.depth), r.blend0,
                              r.depth_ctl, r.mask0, r.indexed ? " idx" : "");
-                std::fprintf(f, "smask=%08x colfmt=%08x %s", r.shader_mask, r.col_format, r.cut ? "cut " : r.tiles ? "tiles " : "");
+                std::fprintf(f, "smask=%08x colfmt=%08x %s", r.shader_mask, r.col_format, r.cut ? "cut " : r.tiles ? "tiles " : r.regions ? "regions " : "");
                 for (int k = 0; k < 7; ++k) {
                     if (r.rt[k]) std::fprintf(f, "rt%d=0x%llx ", k + 1, static_cast<unsigned long long>(r.rt[k]));
                 }

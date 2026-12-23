@@ -2929,6 +2929,7 @@ void record_draw_call(VkCommandBuffer cmd, const DrawCall& c) {
     case DrawCall::kIndirect: vkCmdDrawIndirect(cmd, c.buffer, c.offset, 1, 16); break;
     case DrawCall::kIndexed: vkCmdDrawIndexed(cmd, c.count, c.instances, 0, c.vertex_offset, 0); break;
     case DrawCall::kDirect: vkCmdDraw(cmd, c.count, c.instances, static_cast<std::uint32_t>(c.vertex_offset), 0); break;
+    case DrawCall::kRegions: record_glow_regions(cmd, c.count, c.instances); break;
     }
     if (c.query_pool) vkCmdEndQuery(cmd, c.query_pool, c.query);
     if (c.query_pipeline) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c.query_restore);

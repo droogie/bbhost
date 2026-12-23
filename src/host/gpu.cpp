@@ -6278,6 +6278,13 @@ bool init_locked() {
             f12.samplerMirrorClampToEdge = VK_TRUE;
             g.mirror_clamp = true;
         }
+        // The glow's regions (glow_regions.cpp): sixteen instances a draw, each cut to a region by a viewport of its own.
+        if (glow_regions_mode() != glow_regions::kWhole && supported.multiViewport && q12.shaderOutputViewportIndex &&
+            pp.properties.limits.maxViewports >= glow_regions::kViewports) {
+            f2.features.multiViewport = VK_TRUE;
+            f12.shaderOutputViewportIndex = VK_TRUE;
+            g.viewport_index = true;
+        }
         if (supported.shaderInt16) f2.features.shaderInt16 = VK_TRUE;
         g.has_f16_math = q12.shaderFloat16 && supported.shaderInt16;
         gcn::set_native_half_rtz(native);

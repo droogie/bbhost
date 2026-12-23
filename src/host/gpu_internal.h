@@ -98,6 +98,7 @@ void bb_cmd_pipeline_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPi
 #include "host/heap_compact.h"  // the compaction's blocks and items (global namespace)
 #include "host/gpu_markers.h"   // the ops between the draws, for a device-loss report (OpWindow below)
 #include "host/particle_path.h"  // which stages draw the GPU particles
+#include "host/glow_regions.h"   // the glow drawn only where something glows
 #include "host/heap_drain.h"    // the targets' drain and the keeper while the vertex copies are refused room
 
 namespace gpu {
@@ -416,6 +417,7 @@ struct Gpu {
     bool has_depth_bounds = false;        // VkPhysicalDeviceFeatures::depthBounds
     bool has_depth_bias_clamp = false;    // VkPhysicalDeviceFeatures::depthBiasClamp
     bool has_tessellation = false;        // VkPhysicalDeviceFeatures::tessellationShader
+    bool viewport_index = false;          // sixteen viewports or more, and a vertex shader may choose one (glow_regions.cpp)
     std::uint32_t subgroup_stages = 0;    // VkPhysicalDeviceSubgroupProperties::supportedStages
     // Pixel shaders at wave32 (gcn/wave.h):
     // decided at device creation (gpu.cpp), given to each fragment stage by
@@ -2509,9 +2511,10 @@ const DevBuffer& post_tiles_buffer();                     // the two passes' dra
 // The tiles of the image behind `shadow` (its size `width` x `height`, the blur's reach `reach` texels) sorted into that
 // buffer, outside a pass; false: not recorded.
 bool post_tiles_sort_locked(VkImageView shadow, std::uint32_t width, std::uint32_t height, int reach);
-// BBHOST_POST_TILES=compare: the image pass `pass` (0 or 1) is drawn whole into, of `like`'s size and format (null: none
-// could be made); `tiles`, the image the passes drew by tiles, compared with it, the differing texels counted on the GPU;
-// and the texels the first pass leaves out filled with a value no blur gives, so that nothing can read them unnoticed.
+// BBHOST_POST_TILES=compare: the image pass `pass` (0 or 1; 2 a pass of the glow, below) is drawn whole into, of `like`'s
+// size and format (null: none could be made); `tiles`, the image the passes drew by tiles, compared with it, the differing
+// texels counted on the GPU; and the texels the first pass leaves out filled with a value no blur gives, so that nothing
+// can read them unnoticed.
 RtImage* post_tiles_whole_locked(int pass, const RtImage& like);
 void post_tiles_compare_locked(RtImage& tiles, RtImage& whole);
 void post_tiles_stain_locked(RtImage& second);
@@ -2519,6 +2522,23 @@ std::string post_tiles_compared_locked();                 // copy_compare.cpp: h
 std::vector<std::uint32_t> post_tiles_read_locked(int pass);  // a draw capture's: a pass's list as its draw finds it, header first; settles the GPU
 std::string post_tiles_share_locked(bool all);            // the tiles drawn of the image's, since the last time (all: in the run)
 std::string post_tiles_last_locked();                     // the same for the last frame alone, behind a dump's draw list
+// BBHOST_GLOW_REGIONS (host/glow_regions.h: the glow drawn only where something glows; the draws' part is in render.cpp,
+// the rest in glow_regions.cpp).
+int glow_regions_mode();               // glow_regions::Mode
+bool glow_regions_prepare();           // any thread, once: what the functions below use; false: the device refused some of it
+VkShaderModule glow_regions_vertex_stage();  // the stage that draws the regions, by the bits at
+std::uint64_t glow_regions_address();        // this address
+// The regions something of the image behind `light` (its size `width` x `height`) comes to, `reach` texels around it, into
+// that buffer, outside a pass; false: not recorded.
+bool glow_regions_sort_locked(VkImageView light, std::uint32_t width, std::uint32_t height, const glow_regions::Reach& reach);
+// The draw of them over a target `width` x `height` (DrawCall::kRegions): it leaves viewports and scissors of its own set.
+void record_glow_regions(VkCommandBuffer cmd, std::uint32_t width, std::uint32_t height);
+// BBHOST_GLOW_REGIONS=compare: `regions`, what a pass left by regions, compared with the same pass drawn whole
+// (post_tiles_whole_locked), the differing texels counted on the GPU.
+void glow_regions_compare_locked(RtImage& regions, RtImage& whole);
+std::string glow_regions_compared_locked();     // copy_compare.cpp: how many compares, how many differed
+std::string glow_regions_share_locked(bool all);  // how much of the screen was drawn, since the last time (all: in the run)
+std::string glow_regions_last_locked();         // the same for the last frame alone, behind a dump's draw list
 bool copy_compare_comparable(VkFormat f);  // a format whose texels a fetch converts the same way for two images
 // Stage 7 (mw_copies.cpp): the middleware's known vertex and index bytes copied once each into a buffer of their own,
 // found again by their contents (their length and two hashes), wherever they lie now - made by the command processor
@@ -2571,6 +2591,7 @@ struct DrawRec {
     bool indexed;
     bool cut = false;  // its pixel stage the cutaway's twin (host/pixel_cutaway.h)
     bool tiles = false;  // the sun shadow's blur, drawn by tiles (host/post_tiles.h): `count` is the game's quad's
+    bool regions = false;  // a pass of the glow, drawn by regions (host/glow_regions.h): the same
     // What the geometry came from: the index buffer, the vertex bindings
     // (vertex-input draws; 0 for a draw that fetches in its shader), the
     // base vertex, and an indirect draw's arguments.
@@ -3649,7 +3670,8 @@ struct DrawLibraryState {
     std::uint32_t shading_rate = 0;  // under g.vrs: 0 one shade a pixel, 1 one a 2x2 block (Effects shading Half)
 };
 struct DrawCall {
-    enum Kind { kDirect, kIndexed, kIndirect, kIndexedIndirect } kind = kDirect;
+    // kRegions: the glow's regions (record_glow_regions) over a target `count` x `instances` pixels.
+    enum Kind { kDirect, kIndexed, kIndirect, kIndexedIndirect, kRegions } kind = kDirect;
     std::uint32_t count = 0, instances = 0;
     std::int32_t vertex_offset = 0;
     VkBuffer buffer = VK_NULL_HANDLE;  // indirect arguments

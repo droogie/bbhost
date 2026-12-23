@@ -723,6 +723,21 @@ while a plugin hooks draws, and wherever a pass is not what the rule was proved
 for; the exit report counts those by reason. In an F12 capture the image between
 the two passes shows older contents in the tiles that were left out: nothing but
 the second pass reads it.
+**The glow, where something glows.** The game takes what shines in the scene
+into an image of the screen's size, black everywhere else, halves it, blurs it
+four times and adds the result to the picture. Nearly all of that image is black
+in most places, and there those five passes put black over black and add
+nothing. With `BBHOST_GLOW_REGIONS=1` a compute pass finds the regions - the
+screen is taken as 8x8 of them - that the light of any texel can reach, and each
+blur, and the addition, is drawn in those alone: the game's own pixel shader
+over the game's own full-screen quad, cut to the regions by scissors, to the
+same result (`host/glow_regions.h` has the rule and why it holds). How far light
+reaches is taken from the glow before, so the first one through a set of images
+is drawn whole, as all are while a plugin hooks draws and wherever a pass is not
+what the rule was proved for. The addition also sets the picture's alpha to 1:
+it is drawn by regions where the picture is known to have that already, which is
+behind the game's own anti-aliasing and not with TAA, FSR or DLSS. The exit
+report counts the passes drawn whole by reason.
 A colour target a draw writes no channel of - its write mask, the game's cut to
 what the pixel shader exports, is empty - gets no blend state either. The game
 leaves blending on for targets a shader does not export: the G-buffer's puddle
@@ -2162,6 +2177,7 @@ another thread before the capture read it.
 | `BBHOST_COPY_ELIDE=compare` | the copies left unmade are made as well, and at each one's end its source is compared with its destination on the GPU: a difference is a write that reached the source unnoticed (counted and logged; `=0` makes every copy where the game asks for it) |
 | `BBHOST_UNREAD_MAPS=1`, `=compare` | the velocity map and the half- and quarter-size depths left out of the views nothing reads them in (off by default: **Maps nobody reads**, above). `compare` cannot draw both ways, since what differs is a map nothing reads: it draws them all and counts the draws that read one where `1` would have left it out, and 0 belongs in the exit report's `unread maps` line. One rule rests on the game's code alone: the effects that draw over the half-size depth (type 10001 of the effect files, eleven of the game's effects) keep the depths while one lives, and no test run has met one |
 | `BBHOST_POST_TILES=1`, `=compare` | the sun shadow's blur drawn over the tiles near a shadow's edge alone (off by default: **The sun shadow's blur, at the shadows' edges**, above). `compare` draws each pass whole as well, into images of its own, and compares the two results on the GPU: 0 differing, and 0 other draws at the second image, belong in the exit report's line, which has the share of the screen's tiles drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_POST_TILES_MUTANT=1` has the sort look at each tile alone and not around it, which `compare` must catch |
+| `BBHOST_GLOW_REGIONS=1`, `=compare` | the glow's blurs and its addition to the picture drawn in the regions something glows in, or near, alone (off by default: **The glow, where something glows**, above). `compare` draws each such pass whole as well, over a copy of what its target held, and compares the two on the GPU: 0 differing belongs in the exit report's line, which has the share of the screen drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_GLOW_REGIONS_MUTANT=1` takes light to reach no further than its own texel, which `compare` must catch |
 | `BBHOST_TEX_FORGET=compare` | with copies left unmade: at each exchange of two targets' images the tables of views are walked whole, each entry of either target looked up in the lists the exchange goes by, and each view given the other image's is resolved again at its next binding; both counts of differences belong at 0 |
 | `BBHOST_FP_CONTRACT=1` (`ps`, `cs`) | the game's pixel and compute shaders (or one of them) reach the driver without their `NoContraction` decorations, so it may fuse a multiply and the add after it (`src/host/fp_contract.h`): what the lifts' exact arithmetic costs a GPU whose only fast multiply-add is a fused one. A pixel shader that writes its depth and the stages that make positions keep theirs |
 | `BBHOST_CB_RANGE_CHECK=1` | a lifted shader checks each dword it reads from a uniform buffer against the buffer's range (0 at or past it), and a buffer shorter than what the shader reads is bound as a uniform buffer too. By default there is no check and such a buffer is left a storage buffer (each such pipeline named once in the log, and counted in the exit report). Translations and lifts made with it are kept apart in the cache |
