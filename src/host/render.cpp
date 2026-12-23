@@ -338,6 +338,9 @@ struct ShaderStage {
     std::shared_ptr<const gcn::TranslateResult> shared;
     gcn::TranslateResult own;
     bool lifted = false;  // BBHOST_DECOMP: spirv is the typed lift (gcn/lift.h)
+    // The host's own shader in the program's place, which reads none of the program's buffers (a plugin's G-buffer draw,
+    // DrawState::host_gbuffer): it runs in either pushed layout, whichever its pipeline's other stage takes (stage_cb_plan).
+    bool reads_no_buffers = false;
     const gcn::TranslateResult& meta() const { return shared ? *shared : own; }
     gcn::TranslateResult& fresh() {  // a translation made for this stage
         shared.reset();
@@ -376,7 +379,12 @@ StagePlan stage_cb_plan(const ShaderStage& st, gcn::Stage stage) {
     StagePlan p;
     const std::vector<gcn::BufferBinding>& b = st.meta().buffers;
     const std::size_t storage_slots = stage == gcn::Stage::Vertex ? gcn::kCbStorageSlotsVs : gcn::kCbStorageSlotsPs;
-    if (!g.cb_uniform_dwords || !st.lifted) return p;  // a translation: the storage layout's
+    if (!g.cb_uniform_dwords) return p;
+    if (st.reads_no_buffers) {  // (its program's buffers are pushed as storage buffers and left unread)
+        p.able = b.size() <= storage_slots;
+        return p;
+    }
+    if (!st.lifted) return p;  // a translation: the storage layout's
     const std::uint64_t declared = gcn::spirv_uniform_cb_bindings(st.meta().spirv);
     const gcn::CbUniformPlan rule = gcn::cb_uniform_plan(b, g.cb_uniform_dwords, stage);
     std::uint64_t expect = 0;
@@ -8638,6 +8646,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
             host.spirv = gbuffer_ambient_words(s.gbuffer_ambient, s.gbuffer_slots);
             pl.ps.fresh() = std::move(host);
             pl.ps.lifted = false;
+            pl.ps.reads_no_buffers = true;
             pl.ps.module = VK_NULL_HANDLE;
             if (!make_module(pl.ps.meta().spirv, pl.ps.module)) return fail("G-buffer PS module");
             pl.ps_key = fnv1a(&s.gbuffer_slots, sizeof(s.gbuffer_slots), pl.ps_key);
