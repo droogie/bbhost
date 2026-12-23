@@ -2,8 +2,9 @@
 // GPU: which of its constants the tiles are right for, an image's tiles at sizes
 // 8 does not divide, the buffer's places, where a tile's corners land - and the
 // claim itself: both passes drawn by the tiles the sort picks, over a second
-// image full of other texels, leave the first image as both drawn whole do.
-// Then the same with sorts that look less far, which must be caught.
+// image full of other texels, leave the first image as both drawn whole do; and
+// one pass drawn by its tiles, over a copy of what it reads, leaves what it does
+// drawn whole. Then the same with sorts that look less far, which must be caught.
 #include "post_tiles_reference.h"
 
 #include <cstdio>
@@ -67,12 +68,18 @@ void reach() {
         CHECK(with(4 * n + 2, 0.0f) == 4);
         CHECK(with(4 * n + 3, nan) == 4);  // (the shader reads no fourth word of a texel)
     }
-    // Twice the reach in blocks of four texels, never short of it.
+    // The passes' reach in blocks of four texels, never short of it.
     for (int r = 1; r <= kMostReach; ++r) {
-        CHECK(blocks_around(r) * kBlock >= 2 * static_cast<std::uint32_t>(r));
-        CHECK(blocks_around(r) * kBlock < 2 * static_cast<std::uint32_t>(r) + kBlock);
+        for (std::uint32_t passes = 1; passes <= kPasses; ++passes) {
+            const std::uint32_t texels = passes * static_cast<std::uint32_t>(r);
+            CHECK(blocks_around(r, passes) * kBlock >= texels);
+            CHECK(blocks_around(r, passes) * kBlock < texels + kBlock);
+        }
+        CHECK(blocks_around(r) == blocks_around(r, 2));
     }
     CHECK(blocks_around(kMostReach) == 4);  // what the shader has room for
+    // The lists: a blur's only pass draws the second's.
+    CHECK(list_of(kFirst) == 0 && list_of(kSecond) == 1 && list_of(kOnly) == 1);
 }
 
 void grid() {
@@ -102,6 +109,7 @@ void grid() {
         CHECK(all * kTileVertices <= std::numeric_limits<std::uint32_t>::max());
         const Sort push = sort_of(g, 4);
         CHECK(push.lists[0] * 4ull == list_at(0) && push.lists[1] * 4ull == list_at(1) && push.around == 2);
+        CHECK(sort_of(g, 4, 1).around == 1 && sort_of(g, 5, 1).around == 2 && sort_of(g, 4, 1).lists[1] == push.lists[1]);
         CHECK(sizeof(push) == 28);
     }
     // No tiles: the commands before the sort draw nothing.
@@ -183,15 +191,23 @@ void pass(const Image& from, Image& to, const std::uint32_t* words, const std::v
 }
 
 // Both passes drawn whole, once an image; then by tiles, over a second image
-// full of other texels: how many texels of the first come out different.
+// full of other texels: how many texels of the first come out different. And the
+// first pass alone, whole and by tiles over a copy of the image: how many of the
+// second.
 struct Blurred {
     const Image& a;
     std::array<std::uint32_t, kBlurWords> c;
-    Image whole;
-    Blurred(const Image& image, int radius) : a(image), c(constants(static_cast<float>(radius), 2, image.w, image.h)), whole(image) {
-        Image second(a.w, a.h);
-        pass(whole, second, c.data(), nullptr);
-        pass(second, whole, c.data(), nullptr);
+    Image whole, once;
+    Blurred(const Image& image, int radius) : a(image), c(constants(static_cast<float>(radius), 2, image.w, image.h)), whole(image), once(a.w, a.h) {
+        pass(whole, once, c.data(), nullptr);
+        pass(once, whole, c.data(), nullptr);
+    }
+    int differ_once(const Tiles& tiles) const {
+        Image by_tiles = a;
+        pass(a, by_tiles, c.data(), &tiles.drawn[list_of(kOnly)]);
+        int n = 0;
+        for (std::size_t k = 0; k < once.t.size(); ++k) n += once.t[k] != by_tiles.t[k];
+        return n;
     }
     int differ(const Tiles& tiles) const {
         Image by_tiles = a, stale(a.w, a.h);
@@ -216,6 +232,7 @@ void blur() {
         const Tiles t = sort(flat, blocks_around(4));
         CHECK(t.count(0) == 0 && t.count(1) == 0);
         CHECK(Blurred(flat, 2).differ(t) == 0);
+        CHECK(Blurred(flat, 2).differ_once(sort(flat, blocks_around(4, 1))) == 0);
     }
     // Two alphas everywhere: every tile in both passes.
     Image check(133, 71);
@@ -226,8 +243,8 @@ void blur() {
     CHECK(every.count(0) == every.drawn[0].size() && every.count(1) == every.drawn[1].size());
     // One texel of another alpha at each place of a tile and at the image's
     // corners, then images with shapes, at sizes 8 divides and does not.
-    std::uint64_t left_out = 0;
-    int short_caught[3] = {}, narrow_caught = 0;
+    std::uint64_t left_out = 0, left_out_once = 0;
+    int short_caught[3] = {}, narrow_caught = 0, once_caught[2] = {};
     std::uint32_t seed = 1;
     const auto check_image = [&](const Image& a, int radius) {
         const Tiles t = sort(a, blocks_around(2 * radius));
@@ -244,6 +261,13 @@ void blur() {
         Tiles narrow = t;
         narrow.drawn[0] = t.drawn[1];
         narrow_caught += whole.differ(narrow) > 0;
+        // One pass: the tiles within its own reach, which are among the two passes'; and sorts that look less far.
+        const Tiles o = sort(a, blocks_around(2 * radius, 1));
+        CHECK(whole.differ_once(o) == 0);
+        left_out_once += o.drawn[1].size() - o.count(1);
+        CHECK(o.count(1) <= t.count(1));
+        if (blocks_around(2 * radius, 1) > 1) once_caught[0] += whole.differ_once(sort(a, 1)) > 0;
+        once_caught[1] += whole.differ_once(sort(a, 0)) > 0;
     };
     for (int at = 0; at < 64; at += 3) {
         Image a(61, 45, {9, 100, 253, 255});
@@ -260,19 +284,25 @@ void blur() {
             for (const int shapes : {1, 4, 12}) check_image(shadows(s[0], s[1], shapes, seed++), radius);
         }
     }
-    CHECK(left_out > 20000);
+    CHECK(left_out > 20000 && left_out_once > left_out);
     CHECK(short_caught[1] > 0 && short_caught[2] > 0 && short_caught[0] > 0);
     CHECK(narrow_caught > 0);
+    CHECK(once_caught[0] > 0 && once_caught[1] > 0);
     // A screen, once.
     {
         const Image a = shadows(1366, 768, 6, 99);
         const Tiles t = sort(a, blocks_around(6));
+        const Tiles o = sort(a, blocks_around(6, 1));
         CHECK(t.count(1) > 0 && t.count(0) < t.drawn[0].size());
-        CHECK(Blurred(a, 3).differ(t) == 0);
-        std::printf("post tiles: 1366x768 with 6 shapes: %u and %u of %zu tiles drawn\n", t.count(0), t.count(1), t.drawn[0].size());
+        const Blurred whole(a, 3);
+        CHECK(whole.differ(t) == 0);
+        CHECK(whole.differ_once(o) == 0);
+        std::printf("post tiles: 1366x768 with 6 shapes: %u and %u of %zu tiles drawn, and %u by one pass\n", t.count(0), t.count(1), t.drawn[0].size(),
+                    o.count(1));
     }
-    std::printf("post tiles: controls caught: once the reach %d, a block %d, none around %d; the first pass no wider %d\n", short_caught[0],
-                short_caught[1], short_caught[2], narrow_caught);
+    std::printf("post tiles: controls caught: once the reach %d, a block %d, none around %d; the first pass no wider %d; of one pass a block %d, none "
+                "around %d\n",
+                short_caught[0], short_caught[1], short_caught[2], narrow_caught, once_caught[0], once_caught[1]);
 }
 }  // namespace
 

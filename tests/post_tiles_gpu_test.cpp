@@ -3,8 +3,9 @@
 // (shaders/post_tiles.vert), with a blur of the game's kind. For each image the
 // sort's lists and draw commands are the ones the plain C++ sort makes, and both
 // passes drawn by them, over a second image full of other texels, leave the
-// first exactly as the two drawn whole do. Every image goes through the one
-// buffer in one submission, as a game's frames do. Exit 77 without a device.
+// first exactly as the two drawn whole do. Then the same for a blur of one pass,
+// over a copy of the image it reads. Every image goes through the one buffer in
+// one submission, as a game's frames do. Exit 77 without a device.
 #include "host/shaders/post_tiles.spv.h"
 #include "host/shaders/post_tiles_vert.spv.h"
 #include "post_tiles_reference.h"
@@ -129,17 +130,19 @@ VkShaderModule module_of(const std::uint32_t* words, std::size_t bytes) {
     return m;
 }
 
-// One image: the four targets it is blurred in (by tiles and whole), what is
-// put in them, and what is read back.
-constexpr int kTiled = 0, kSecond = 1, kWholeOne = 2, kWholeSecond = 3;
+// One image: the targets it is blurred in (by tiles, whole, and the one pass by
+// tiles), what is put in them, and what is read back: the first by tiles and
+// whole, then the one pass by tiles and whole.
+constexpr int kTiled = 0, kTiledSecond = 1, kWholeOne = 2, kWholeSecond = 3, kOnce = 4, kTargets = 5;
+constexpr int kReadBack[4] = {kTiled, kWholeOne, kOnce, kWholeSecond};
 struct Case {
     std::string name;
     Image a;
     int radius = 2;
     Grid g;
-    Target t[4];
-    Buffer in, constants, out, lists;
-    VkDescriptorSet reads[4]{};  // each target as a pass's source
+    Target t[kTargets];
+    Buffer in, constants, out, lists[2];  // the lists of the two passes' sort and of the one's
+    VkDescriptorSet reads[kTargets]{};  // each target as a pass's source
     VkDescriptorSet sorted{};
 };
 
@@ -335,10 +338,11 @@ int main() {
     }
 
     const auto n = static_cast<std::uint32_t>(cases.size());
-    const VkDescriptorPoolSize sizes[5] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 5 * n}, {VK_DESCRIPTOR_TYPE_SAMPLER, 5 * n}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n},
-                                           {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4 * n}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1}};
+    const VkDescriptorPoolSize sizes[5] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, (kTargets + 1) * n}, {VK_DESCRIPTOR_TYPE_SAMPLER, (kTargets + 1) * n},
+                                           {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kTargets * n},
+                                           {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = 5 * n + 1;
+    dpi.maxSets = (kTargets + 1) * n + 1;
     dpi.poolSizeCount = 5;
     dpi.pPoolSizes = sizes;
     VkDescriptorPool pool{};
@@ -380,11 +384,11 @@ int main() {
         c.constants = make_buffer(kBlurWords * 4, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
         const auto words = constants(static_cast<float>(c.radius), 2, c.a.w, c.a.h);
         std::memcpy(c.constants.map, words.data(), kBlurWords * 4);
-        c.out = make_buffer(2 * bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
-        c.lists = make_buffer(kBufferBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+        c.out = make_buffer(std::size(kReadBack) * bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+        for (Buffer& b : c.lists) b = make_buffer(kBufferBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
         const VkDescriptorImageInfo si{sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
         const VkDescriptorBufferInfo ci{c.constants.buffer, 0, VK_WHOLE_SIZE};
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < kTargets; ++k) {
             const VkDescriptorImageInfo ii{VK_NULL_HANDLE, c.t[k].view, VK_IMAGE_LAYOUT_GENERAL};
             c.reads[k] = set_of(pixel_set);
             write(c.reads[k], 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii, nullptr);
@@ -434,22 +438,22 @@ int main() {
         vkCmdBeginRendering(cmd, &ri);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pass < 0 ? whole_pipeline : tile_pipeline);
         const VkDescriptorSet sets[2] = {vertex, c.reads[from]};
-        const std::uint32_t offset = pass < 0 ? 0 : 256u * static_cast<std::uint32_t>(pass);
+        const std::uint32_t offset = pass < 0 ? 0 : 256u * list_of(pass);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_layout, 0, 2, sets, 1, &offset);
         const VkViewport vp{0, static_cast<float>(c.g.height), static_cast<float>(c.g.width), -static_cast<float>(c.g.height), 0, 1};
         const VkRect2D sc{{0, 0}, {c.g.width, c.g.height}};
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &sc);
         if (pass < 0) vkCmdDraw(cmd, 4, 1, 0, 0);
-        else vkCmdDrawIndirect(cmd, tiles.buffer, command_at(static_cast<std::uint32_t>(pass)), 1, kCommandBytes);
+        else vkCmdDrawIndirect(cmd, tiles.buffer, command_at(list_of(pass)), 1, kCommandBytes);
         vkCmdEndRendering(cmd);
         after_pass();
     };
     for (auto& cp : cases) {
         Case& c = *cp;
         const VkDeviceSize bytes = 4ull * c.g.width * c.g.height;
-        VkImageMemoryBarrier ib[4];
-        for (int k = 0; k < 4; ++k) {
+        VkImageMemoryBarrier ib[kTargets];
+        for (int k = 0; k < kTargets; ++k) {
             ib[k] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
             ib[k].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             ib[k].newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -457,8 +461,8 @@ int main() {
             ib[k].image = c.t[k].image;
             ib[k].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         }
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 4, ib);
-        for (int k = 0; k < 4; ++k) {
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, kTargets, ib);
+        for (int k = 0; k < kTargets; ++k) {
             VkBufferImageCopy copy{};
             copy.bufferOffset = k == kTiled || k == kWholeOne ? 0 : bytes;
             copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -470,30 +474,41 @@ int main() {
         draw(c, kWholeOne, kWholeSecond, -1);
         draw(c, kWholeSecond, kWholeOne, -1);
         // By tiles: the commands put back to no tiles once the draws before
-        // have read them, the sort, the two draws (host/post_tiles.cpp's
-        // barriers).
-        barrier(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0);
-        vkCmdUpdateBuffer(cmd, tiles.buffer, 0, sizeof(kNoTiles), kNoTiles);
-        barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-        const Sort push = sort_of(c.g, 2 * c.radius);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sort_pipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sort_layout, 0, 1, &c.sorted, 0, nullptr);
-        vkCmdPushConstants(cmd, sort_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-        vkCmdDispatch(cmd, c.g.groups_x, c.g.groups_y, 1);
-        barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
-        draw(c, kTiled, kSecond, 0);
-        draw(c, kSecond, kTiled, 1);
-        const VkBufferCopy all{0, 0, kBufferBytes};
-        vkCmdCopyBuffer(cmd, tiles.buffer, c.lists.buffer, 1, &all);
-        for (int k = 0; k < 2; ++k) {
+        // have read them, the sort, the draws (host/post_tiles.cpp's barriers).
+        const auto sort_tiles = [&](std::uint32_t passes, const Buffer& lists) {
+            barrier(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0);
+            vkCmdUpdateBuffer(cmd, tiles.buffer, 0, sizeof(kNoTiles), kNoTiles);
+            barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            const Sort push = sort_of(c.g, 2 * c.radius, passes);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sort_pipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sort_layout, 0, 1, &c.sorted, 0, nullptr);
+            vkCmdPushConstants(cmd, sort_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+            vkCmdDispatch(cmd, c.g.groups_x, c.g.groups_y, 1);
+            barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+            const VkBufferCopy all{0, 0, kBufferBytes};
+            vkCmdCopyBuffer(cmd, tiles.buffer, lists.buffer, 1, &all);
+        };
+        // The one pass: over a copy of the image, which stays as it is.
+        sort_tiles(1, c.lists[1]);
+        VkImageCopy copied{};
+        copied.srcSubresource = copied.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copied.extent = {c.g.width, c.g.height, 1};
+        vkCmdCopyImage(cmd, c.t[kTiled].image, VK_IMAGE_LAYOUT_GENERAL, c.t[kOnce].image, VK_IMAGE_LAYOUT_GENERAL, 1, &copied);
+        barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        draw(c, kTiled, kOnce, kOnly);
+        // The two.
+        sort_tiles(2, c.lists[0]);
+        draw(c, kTiled, kTiledSecond, kFirst);
+        draw(c, kTiledSecond, kTiled, kSecond);
+        for (std::size_t k = 0; k < std::size(kReadBack); ++k) {
             VkBufferImageCopy copy{};
-            copy.bufferOffset = k ? bytes : 0;
+            copy.bufferOffset = k * bytes;
             copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             copy.imageExtent = {c.g.width, c.g.height, 1};
-            vkCmdCopyImageToBuffer(cmd, c.t[k ? kWholeOne : kTiled].image, VK_IMAGE_LAYOUT_GENERAL, c.out.buffer, 1, &copy);
+            vkCmdCopyImageToBuffer(cmd, c.t[kReadBack[k]].image, VK_IMAGE_LAYOUT_GENERAL, c.out.buffer, 1, &copy);
         }
     }
     barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
@@ -505,51 +520,58 @@ int main() {
     VK(vkQueueWaitIdle(g_queue));
 
     int failed = 0;
-    std::uint64_t left_out = 0;
+    std::uint64_t left_out[2] = {};  // by the second pass, by the only one
     for (auto& cp : cases) {
         Case& c = *cp;
         const std::size_t texels = c.a.t.size();
-        const Tiles want = sort(c.a, blocks_around(2 * c.radius));
         std::string wrong;
-        for (std::uint32_t p = 0; p < kPasses; ++p) {
-            std::uint32_t command[4], header[2];
-            std::memcpy(command, c.lists.map + command_at(p), sizeof(command));
-            std::memcpy(header, c.lists.map + list_at(p), sizeof(header));
-            const std::uint32_t count = want.count(static_cast<int>(p));
-            if (command[0] != kTileVertices * count || command[1] != 1 || command[2] || command[3]) {
-                wrong += " pass " + std::to_string(p) + "'s command (" + std::to_string(command[0]) + " vertices, wanted " + std::to_string(kTileVertices * count) + ")";
-                continue;
-            }
-            if (header[0] != c.g.width || header[1] != c.g.height) wrong += " pass " + std::to_string(p) + "'s size";
-            std::vector<std::uint32_t> list(count), expected;
-            if (count) std::memcpy(list.data(), c.lists.map + list_at(p) + kListHeaderBytes, 4ull * count);
-            for (std::uint32_t y = 0; y < c.g.tiles_y; ++y) {
-                for (std::uint32_t x = 0; x < c.g.tiles_x; ++x) {
-                    if (want.drawn[p][static_cast<std::size_t>(y) * c.g.tiles_x + x]) expected.push_back(x | y << 16);
+        for (int once = 0; once < 2; ++once) {
+            const std::uint8_t* const lists = c.lists[once].map;
+            const Tiles want = sort(c.a, blocks_around(2 * c.radius, once ? 1 : 2));
+            const std::string whose = once ? " of one, pass " : " pass ";
+            for (std::uint32_t p = 0; p < kPasses; ++p) {
+                std::uint32_t command[4], header[2];
+                std::memcpy(command, lists + command_at(p), sizeof(command));
+                std::memcpy(header, lists + list_at(p), sizeof(header));
+                const std::uint32_t count = want.count(static_cast<int>(p));
+                if (command[0] != kTileVertices * count || command[1] != 1 || command[2] || command[3]) {
+                    wrong += whose + std::to_string(p) + "'s command (" + std::to_string(command[0]) + " vertices, wanted " + std::to_string(kTileVertices * count) + ")";
+                    continue;
                 }
+                if (header[0] != c.g.width || header[1] != c.g.height) wrong += whose + std::to_string(p) + "'s size";
+                std::vector<std::uint32_t> list(count), expected;
+                if (count) std::memcpy(list.data(), lists + list_at(p) + kListHeaderBytes, 4ull * count);
+                for (std::uint32_t y = 0; y < c.g.tiles_y; ++y) {
+                    for (std::uint32_t x = 0; x < c.g.tiles_x; ++x) {
+                        if (want.drawn[p][static_cast<std::size_t>(y) * c.g.tiles_x + x]) expected.push_back(x | y << 16);
+                    }
+                }
+                std::sort(list.begin(), list.end());
+                std::sort(expected.begin(), expected.end());
+                if (list != expected) wrong += whose + std::to_string(p) + "'s list";
             }
-            std::sort(list.begin(), list.end());
-            std::sort(expected.begin(), expected.end());
-            if (list != expected) wrong += " pass " + std::to_string(p) + "'s list";
+            std::size_t differ = 0;
+            const std::uint8_t* const by_tiles = c.out.map + 4 * texels * (once ? 2 : 0);
+            const std::uint8_t* const whole = by_tiles + 4 * texels;
+            for (std::size_t k = 0; k < texels; ++k) differ += std::memcmp(by_tiles + 4 * k, whole + 4 * k, 4) != 0;
+            if (differ) wrong += " " + std::to_string(differ) + " texels differ" + (once ? " of one pass" : "");
+            left_out[once] += want.drawn[1].size() - want.count(1);
         }
-        std::size_t differ = 0;
-        for (std::size_t k = 0; k < texels; ++k) differ += std::memcmp(c.out.map + 4 * k, c.out.map + 4 * (texels + k), 4) != 0;
-        if (differ) wrong += " " + std::to_string(differ) + " texels differ";
-        left_out += want.drawn[1].size() - want.count(1);
         if (!wrong.empty()) {
             ++failed;
             std::printf("FAIL %s:%s\n", c.name.c_str(), wrong.c_str());
         }
     }
-    std::printf("post tiles: %zu images, %d failed; the second pass left %llu tiles out\n", cases.size(), failed, static_cast<unsigned long long>(left_out));
-    if (left_out < 1000) {
+    std::printf("post tiles: %zu images, %d failed; the second pass left %llu tiles out, the only one %llu\n", cases.size(), failed,
+                static_cast<unsigned long long>(left_out[0]), static_cast<unsigned long long>(left_out[1]));
+    if (left_out[0] < 1000 || left_out[1] < 1000) {
         std::puts("FAIL: hardly a tile was left out: nothing was checked");
         ++failed;
     }
 
     for (auto& cp : cases) {
         for (Target& t : cp->t) free_target(t);
-        for (Buffer* b : {&cp->in, &cp->constants, &cp->out, &cp->lists}) free_buffer(*b);
+        for (Buffer* b : {&cp->in, &cp->constants, &cp->out, &cp->lists[0], &cp->lists[1]}) free_buffer(*b);
     }
     free_buffer(tiles);
     free_buffer(params);

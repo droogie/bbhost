@@ -55,6 +55,7 @@ struct CountPending {
     std::uint32_t slot;
     std::uint64_t serial;  // g.flushes of the recording the sort is in
     std::uint32_t tiles;   // the image's
+    bool once;             // for a blur of one pass, which draws the second list
 };
 std::deque<CountPending> g_count_pending;  // under g.mu, oldest first
 std::uint32_t g_count_next = 0;
@@ -73,17 +74,20 @@ struct Share {
         }
     }
 };
-Share g_share_run, g_share_now, g_share_last;  // under g.mu: in the run, since the last report, and the last sort's alone
+// Under g.mu: in the run and since the last report, of the blurs of two passes and of those of one, and the last sort's alone.
+Share g_share_run[2], g_share_now[2], g_share_last;
+bool g_share_last_once = false;
 
 void harvest_counts_locked() {
     while (!g_count_pending.empty() && g_count_pending.front().serial < g.completed_submits) {
         const CountPending p = g_count_pending.front();
         g_count_pending.pop_front();
         const auto* const commands = static_cast<const std::uint32_t*>(g_tile_pass.counts.map) + 4 * post_tiles::kPasses * p.slot;
-        g_share_run.add(p.tiles, commands);
-        g_share_now.add(p.tiles, commands);
+        g_share_run[p.once].add(p.tiles, commands);
+        g_share_now[p.once].add(p.tiles, commands);
         g_share_last = Share{};
         g_share_last.add(p.tiles, commands);
+        g_share_last_once = p.once;
     }
 }
 
@@ -157,7 +161,7 @@ const std::vector<std::uint32_t>& post_tiles_vertex_spirv() {
 
 const DevBuffer& post_tiles_buffer() { return g_tile_pass.buffer; }
 
-bool post_tiles_sort_locked(VkImageView shadow, std::uint32_t width, std::uint32_t height, int reach) {
+bool post_tiles_sort_locked(VkImageView shadow, std::uint32_t width, std::uint32_t height, int reach, std::uint32_t passes) {
     const TilePass& t = g_tile_pass;
     const post_tiles::Grid grid = post_tiles::grid_of(width, height);
     if (!grid.fits) return false;
@@ -181,7 +185,7 @@ bool post_tiles_sort_locked(VkImageView shadow, std::uint32_t width, std::uint32
     w[2].pBufferInfo = &tiles;
     vkUpdateDescriptorSets(g.device, 3, w, 0, nullptr);
 
-    post_tiles::Sort sort = post_tiles::sort_of(grid, reach);
+    post_tiles::Sort sort = post_tiles::sort_of(grid, reach, passes);
     // BBHOST_POST_TILES_MUTANT=1 (checks): the sort looks at each tile alone, not around it - what compare must catch.
     static const bool mutant = [] {
         const char* e = std::getenv("BBHOST_POST_TILES_MUTANT");
@@ -224,7 +228,7 @@ bool post_tiles_sort_locked(VkImageView shadow, std::uint32_t width, std::uint32
         mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
         rec().pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-        g_count_pending.push_back({slot, g.flushes, grid.tiles_x * grid.tiles_y});
+        g_count_pending.push_back({slot, g.flushes, grid.tiles_x * grid.tiles_y, passes == 1});
     }
     return true;
 }
@@ -251,7 +255,7 @@ std::vector<std::uint32_t> post_tiles_read_locked(int pass) {
     mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     rec().pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     flush_locked();
-    const auto p = static_cast<std::uint32_t>(pass);
+    const std::uint32_t p = post_tiles::list_of(pass);
     const auto* const words = static_cast<const std::uint32_t*>(copy.map);
     const std::uint32_t n = std::min(words[post_tiles::command_at(p) / 4] / post_tiles::kTileVertices, post_tiles::kMostTiles);
     const std::uint32_t* const list = words + post_tiles::list_at(p) / 4;
@@ -260,15 +264,24 @@ std::vector<std::uint32_t> post_tiles_read_locked(int pass) {
 
 std::string post_tiles_share_locked(bool all) {
     harvest_counts_locked();
-    const Share s = all ? g_share_run : g_share_now;
-    if (!all) g_share_now = Share{};
-    if (!s.sorts) return std::string();
-    const auto percent = [&s](std::uint64_t n) { return 100.0 * static_cast<double>(n) / static_cast<double>(s.tiles); };
-    char b[240];
-    std::snprintf(b, sizeof(b), "%llu frames sorted, of their tiles %.2f%% drawn by the second pass (%.2f to %.2f a frame) and %.2f%% by the first (%.2f to %.2f)",
-                  static_cast<unsigned long long>(s.sorts), percent(s.drawn[1]), 100 * s.least[1], 100 * s.most[1], percent(s.drawn[0]),
-                  100 * s.least[0], 100 * s.most[0]);
-    return b;
+    std::string out;
+    for (const bool once : {false, true}) {
+        const Share s = all ? g_share_run[once] : g_share_now[once];
+        if (!all) g_share_now[once] = Share{};
+        if (!s.sorts) continue;
+        const auto percent = [&s](std::uint64_t n) { return 100.0 * static_cast<double>(n) / static_cast<double>(s.tiles); };
+        char b[240];
+        if (once) {
+            std::snprintf(b, sizeof(b), "%llu frames sorted for a blur of one pass, which draws %.2f%% of their tiles (%.2f to %.2f a frame) over a copy",
+                          static_cast<unsigned long long>(s.sorts), percent(s.drawn[1]), 100 * s.least[1], 100 * s.most[1]);
+        } else {
+            std::snprintf(b, sizeof(b), "%llu frames sorted, of their tiles %.2f%% drawn by the second pass (%.2f to %.2f a frame) and %.2f%% by the first (%.2f to %.2f)",
+                          static_cast<unsigned long long>(s.sorts), percent(s.drawn[1]), 100 * s.least[1], 100 * s.most[1], percent(s.drawn[0]),
+                          100 * s.least[0], 100 * s.most[0]);
+        }
+        out += (out.empty() ? "" : "; ") + std::string(b);
+    }
+    return out;
 }
 
 std::string post_tiles_last_locked() {
@@ -276,8 +289,13 @@ std::string post_tiles_last_locked() {
     const Share& s = g_share_last;
     if (!s.sorts) return std::string();
     char b[160];
-    std::snprintf(b, sizeof(b), "the sun shadow's blur by tiles: %llu tiles of %llu in its first pass, %llu in its second (the last frame that has run)",
-                  static_cast<unsigned long long>(s.drawn[0]), static_cast<unsigned long long>(s.tiles), static_cast<unsigned long long>(s.drawn[1]));
+    if (g_share_last_once) {
+        std::snprintf(b, sizeof(b), "the sun shadow's blur by tiles: %llu tiles of %llu in its one pass (the last frame that has run)",
+                      static_cast<unsigned long long>(s.drawn[1]), static_cast<unsigned long long>(s.tiles));
+    } else {
+        std::snprintf(b, sizeof(b), "the sun shadow's blur by tiles: %llu tiles of %llu in its first pass, %llu in its second (the last frame that has run)",
+                      static_cast<unsigned long long>(s.drawn[0]), static_cast<unsigned long long>(s.tiles), static_cast<unsigned long long>(s.drawn[1]));
+    }
     return b;
 }
 

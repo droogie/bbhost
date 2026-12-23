@@ -27095,7 +27095,7 @@ enum : int {
     kSbDiagnostics, kSbPipeline, kSbSort, kSbBehind, kSbOff, kSbReasons
 };
 constexpr const char* kSbNames[kSbReasons] = {
-    "the area's Blur Count is not 2", "its constants",         "its target",           "its image",
+    "the area's Blur Count not 1 or 2", "its constants",       "its target",           "its image",
     "its sampler",                    "its state",             "its viewport",         "its quad",
     "its quad's bytes not the GPU's", "an occlusion query",    "a plugin hooks draws", "its shaders edited",
     "a diagnostic's counters",        "its pipeline not made", "its tiles not sorted", "right behind another",
@@ -27222,10 +27222,12 @@ int shadow_blur_refusal_locked(const DrawState& s, const GpuDraw& d, const Verte
     return -1;
 }
 
-// The pass of a blur by tiles this draw is: 0 the first, its tiles sorted here,
-// 1 the second, -1 drawn whole. A second pass goes the way its first went; its
-// tiles are only right behind a first drawn from the same constants with
-// nothing in between (what the first leaves out of the second image is stale).
+// The pass of a blur by tiles this draw is (post_tiles::Pass), or -1: drawn
+// whole. The first's tiles are sorted here. A second pass goes the way its first
+// went; its tiles are only right behind a first drawn from the same constants
+// with nothing in between (what the first leaves out of the second image is
+// stale). A blur's only pass has the image it reads copied into its target here,
+// for the tiles it leaves out, and nothing is stale behind it.
 int shadow_blur_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages,
                             const GxStageRecords* gx) {
     ShadowBlur& b = g_blur;
@@ -27243,7 +27245,7 @@ int shadow_blur_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipel
         if (!b.tiles) return -1;  // the first was drawn whole
         if (why < 0 && known && source->image == b.second_image && s.color[0]->image == b.first_image && !source->view_clear &&
             !s.color[0]->view_clear && std::memcmp(words, b.words, sizeof(words)) == 0) {
-            return 1;
+            return post_tiles::kSecond;
         }
         b.lost("a second pass unlike its first");
         return -1;
@@ -27260,7 +27262,8 @@ int shadow_blur_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipel
     if (why >= 0) return b.drawn_whole(why);
     if (!known) return b.drawn_whole(kSbConstants);
     const post_tiles::Blur blur = post_tiles::blur_of(words, source->width, source->height);
-    if (blur.passes != post_tiles::kPasses) return b.drawn_whole(kSbCount);
+    const bool once = blur.passes == 1;
+    if (!once && blur.passes != post_tiles::kPasses) return b.drawn_whole(kSbCount);
     if (blur.reach <= 0) return b.drawn_whole(kSbConstants);
     if (b.off) return b.drawn_whole(kSbOff);
     if (behind) return b.drawn_whole(kSbBehind);
@@ -27270,7 +27273,11 @@ int shadow_blur_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipel
     if (!occlusion_draw_plain()) return b.drawn_whole(kSbQuery);
     if (!pl.tiles_bound || !tiles_pipeline_of(*pl.tiles_bound)) return b.drawn_whole(kSbPipeline);
     target_direct_locked(*source, false);
-    if (!post_tiles_sort_locked(stages[1].images[0].view, source->width, source->height, blur.reach)) return b.drawn_whole(kSbSort);
+    if (!post_tiles_sort_locked(stages[1].images[0].view, source->width, source->height, blur.reach, blur.passes)) return b.drawn_whole(kSbSort);
+    if (once) {
+        target_direct_locked(*s.color[0], true);
+        return record_target_copy_raw_locked(*source, *s.color[0], source->width, source->height) ? post_tiles::kOnly : b.drawn_whole(kSbSort);
+    }
     b.first_image = source->image;
     b.second_image = s.color[0]->image;
     std::memcpy(b.words, words, sizeof(words));
@@ -27278,7 +27285,7 @@ int shadow_blur_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipel
         ensure_initialised(*s.color[0]);
         post_tiles_stain_locked(*s.color[0]);
     }
-    return 0;
+    return post_tiles::kFirst;
 }
 
 // The blur's variant as it was bound, for its next draws, and its pipeline for
@@ -27323,9 +27330,10 @@ void shadow_blur_strays_locked(const DrawState& s, const StageImages* stages, co
 
 // BBHOST_POST_TILES=compare: pass t_blur_drawn, just drawn by tiles, drawn
 // again whole into an image of its own - the second from the first drawn
-// whole - and what the second pass left by tiles compared with it.
+// whole - and what the second pass, or the only one, left by tiles compared with it.
 static void shadow_blur_compare(const GpuDraw& d) {
     const int pass = t_blur_drawn;
+    const bool back = pass == post_tiles::kSecond;  // into the first image
     t_blur_drawn = -1;
     RtImage *drawn = nullptr, *whole = nullptr;
     {
@@ -27333,9 +27341,9 @@ static void shadow_blur_compare(const GpuDraw& d) {
         RtImage* const first = rt_at_locked(g_blur.first);
         RtImage* const second = rt_at_locked(g_blur.second);
         if (first && second) {
-            drawn = pass ? first : second;
-            whole = post_tiles_whole_locked(pass, *drawn);
-            if (pass && whole) {
+            drawn = back ? first : second;
+            whole = post_tiles_whole_locked(back ? 1 : 0, *drawn);
+            if (back && whole) {
                 RtImage* const from = post_tiles_whole_locked(0, *second);
                 if (!from || !from->initialised || !record_target_copy_raw_locked(*from, *second, second->width, second->height)) whole = nullptr;
             }
@@ -27350,7 +27358,7 @@ static void shadow_blur_compare(const GpuDraw& d) {
     g_blur.next = draw_place() + 1;  // (its own drawing counted)
     if (!ok) {
         ++g_blur.not_compared;
-    } else if (pass) {
+    } else if (pass != post_tiles::kFirst) {
         post_tiles_compare_locked(*drawn, *whole);
     }
 }
@@ -29260,7 +29268,8 @@ static bool draw_impl(const GpuDraw& d) {
     if (!look_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order
     // With no upscaler, the 3D drawn smaller brought up linearly (stretch_samplers).
     if (!stretch_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order
-    // The sun shadow's blur by tiles (BBHOST_POST_TILES): the pass this draw is, its first's tiles sorted before it.
+    // The sun shadow's blur by tiles (BBHOST_POST_TILES): the pass this draw is (post_tiles::Pass), its tiles sorted before
+    // the first and before an only one.
     int tiles_pass = -1;
     if (pl.shadow_blur) {
         if (t_blur_whole) {
@@ -30064,7 +30073,7 @@ static bool draw_impl(const GpuDraw& d) {
         std::memcpy(params.user_sgpr, st == 0 ? s.vs_user : s.ps_user, sizeof(params.user_sgpr));
         params.lds_address = g.oob.address;  // BBHOST_OOB_COUNT=1: the counters (gcn::set_oob_count); 0 otherwise
         if (st == 0 && particle_args) params.lds_address = particle_args;
-        if (st == 0 && tiles_pass >= 0) params.lds_address = post_tiles_buffer().address + post_tiles::list_at(static_cast<std::uint32_t>(tiles_pass));
+        if (st == 0 && tiles_pass >= 0) params.lds_address = post_tiles_buffer().address + post_tiles::list_at(post_tiles::list_of(tiles_pass));
         if (st == 0 && by_regions) params.lds_address = glow_regions_address();
         if (st == 1 && for_both && mix) std::memcpy(params.vertex_formats, pair->number, sizeof(pair->number));  // (kMergeAlpha; its own stage reads none)
         if (st == 0 && t_tess) {
@@ -31112,7 +31121,7 @@ static bool draw_impl(const GpuDraw& d) {
     if (d.gx_token && !part) ++bind_pl->token_draws;
     // The sun shadow's blur by tiles, the glow by regions: another variant than the last draw's may have no pipeline for
     // them yet.
-    if (tiles_pass == 0 && !tiles_pipeline_of(*bind_pl)) tiles_pass = g_blur.drawn_whole(kSbPipeline);
+    if (tiles_pass >= 0 && tiles_pass != post_tiles::kSecond && !tiles_pipeline_of(*bind_pl)) tiles_pass = g_blur.drawn_whole(kSbPipeline);
     if (by_regions && (!tiles_pipeline_of(*bind_pl) || (g_glow.alpha && !bind_pl->alpha_pipeline))) by_regions = g_glow.drawn_whole(kGrPipeline);
     if (by_regions && bind_pl->np_delta && nativeplus::delta_wanted()) by_regions = g_glow.drawn_whole(kGrHdr);
     if (for_both && !mix && (!tiles_pipeline_of(*bind_pl) || bind_pl->merge_binding != pl.tiles_bound->merge_binding)) {
@@ -32716,8 +32725,8 @@ static bool draw_impl(const GpuDraw& d) {
             call = DrawCall{};
             call.kind = DrawCall::kIndirect;
             call.buffer = post_tiles_buffer().buffer;
-            call.offset = post_tiles::command_at(static_cast<std::uint32_t>(tiles_pass));
-            if (tiles_pass == 0) g_blur.tiles = true;
+            call.offset = post_tiles::command_at(post_tiles::list_of(tiles_pass));
+            if (tiles_pass == post_tiles::kFirst) g_blur.tiles = true;
             if (g_blur_compare) t_blur_drawn = tiles_pass;
         }
         if (by_regions) {

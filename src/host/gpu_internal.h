@@ -2510,18 +2510,18 @@ bool post_tiles_prepare();                                // any thread, once: w
 VkShaderModule post_tiles_vertex_stage();                 // the stage that places a pass's tiles
 const std::vector<std::uint32_t>& post_tiles_vertex_spirv();
 const DevBuffer& post_tiles_buffer();                     // the two passes' draw arguments and lists (post_tiles::command_at, list_at)
-// The tiles of the image behind `shadow` (its size `width` x `height`, the blur's reach `reach` texels) sorted into that
-// buffer, outside a pass; false: not recorded.
-bool post_tiles_sort_locked(VkImageView shadow, std::uint32_t width, std::uint32_t height, int reach);
-// BBHOST_POST_TILES=compare: the image pass `pass` (0 or 1; 2 a pass of the glow and 3 a pair of draws, below) is drawn whole into, of `like`'s
-// size and format (null: none could be made); `tiles`, the image the passes drew by tiles, compared with it, the differing
-// texels counted on the GPU; and the texels the first pass leaves out filled with a value no blur gives, so that nothing
-// can read them unnoticed.
+// The tiles of the image behind `shadow` (its size `width` x `height`, the blur's reach `reach` texels, its passes 1 or 2)
+// sorted into that buffer, outside a pass; false: not recorded.
+bool post_tiles_sort_locked(VkImageView shadow, std::uint32_t width, std::uint32_t height, int reach, std::uint32_t passes);
+// BBHOST_POST_TILES=compare: the image pass `pass` (0, or a blur's only one, and 1; 2 a pass of the glow and 3 a pair of
+// draws, below) is drawn whole into, of `like`'s size and format (null: none could be made); `tiles`, the image the passes
+// drew by tiles, compared with it, the differing texels counted on the GPU; and the texels the first of two leaves out
+// filled with a value no blur gives, so that nothing can read them unnoticed.
 RtImage* post_tiles_whole_locked(int pass, const RtImage& like);
 void post_tiles_compare_locked(RtImage& tiles, RtImage& whole);
 void post_tiles_stain_locked(RtImage& second);
 std::string post_tiles_compared_locked();                 // copy_compare.cpp: how many compares, how many differed
-std::vector<std::uint32_t> post_tiles_read_locked(int pass);  // a draw capture's: a pass's list as its draw finds it, header first; settles the GPU
+std::vector<std::uint32_t> post_tiles_read_locked(int pass);  // a draw capture's: a pass's (post_tiles::Pass) list as its draw finds it, header first; settles the GPU
 std::string post_tiles_share_locked(bool all);            // the tiles drawn of the image's, since the last time (all: in the run)
 std::string post_tiles_last_locked();                     // the same for the last frame alone, behind a dump's draw list
 // BBHOST_GLOW_REGIONS (host/glow_regions.h: the glow drawn only where something glows; the draws' part is in render.cpp,

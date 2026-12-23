@@ -20,6 +20,10 @@
 // that alpha within the reach of the tile, and the second, which reads no
 // further, writes it back.
 //
+// Where the Blur Count is 1 the blur ends in the second image. Its one pass is
+// drawn by tiles over a copy of the image it reads: a tile with one alpha in it
+// and once the reach around it would be written as that image has it.
+//
 // What is drawn. The second pass draws every tile of 8x8 pixels that has two
 // alphas or more within twice the reach; the first every tile whose texels
 // those read: the same ones and the tiles around them (the reach is a tile at
@@ -28,7 +32,8 @@
 // vertex shader of ours places them (shaders/post_tiles.vert). In the second
 // image the tiles left out keep what an earlier frame left there: the game makes
 // that image for this blur, and nothing but its second pass reads it (the debug
-// menu's list of textures shows it, as "Shadow Buffer2").
+// menu's list of textures shows it, as "Shadow Buffer2"). A blur of one pass
+// draws the tiles that have two alphas or more within the reach.
 //
 // The rules here are all that is decided apart from the renderer:
 // tests/post_tiles_test.cpp checks them, the sort and the blur itself without
@@ -57,8 +62,13 @@ constexpr std::uint32_t kBlock = 4;              // the sort looks at blocks of 
 constexpr std::uint32_t kGroupTiles = 16;        // a workgroup of the sort takes 16x16 tiles
 constexpr int kMostReach = 8;                    // the furthest texel a pass may read along an axis: a tile
 constexpr std::uint32_t kMostTiles = 640 * 360;  // a list's room (5120x2880); a larger image is blurred whole
-constexpr std::uint32_t kPasses = 2;
+constexpr std::uint32_t kPasses = 2;              // of a blur whose second pass goes back, and the lists the sort makes
 constexpr std::uint32_t kTileVertices = 6;       // two triangles
+
+// A pass by tiles: the first or the second of two, or the only one. The last
+// draws the second's list, sorted for its own reach alone.
+enum Pass : int { kFirst = 0, kSecond = 1, kOnly = 2 };
+constexpr std::uint32_t list_of(int pass) { return pass == kFirst ? 0 : 1; }
 
 // The blur's constants as the game fills them (cbBlurParam, sub_12af4b0):
 // {A, B, 0, 0}, where a depth d is -B / (A - d) from the eye, then for each of
@@ -123,8 +133,10 @@ constexpr Grid grid_of(std::uint32_t width, std::uint32_t height) {
     return g;
 }
 
-// The blocks looked at on each side of a tile: twice the reach, rounded up.
-constexpr std::uint32_t blocks_around(int reach) { return (2 * static_cast<std::uint32_t>(reach) + kBlock - 1) / kBlock; }
+// The blocks looked at on each side of a tile: the reach of all the blur's passes, rounded up.
+constexpr std::uint32_t blocks_around(int reach, std::uint32_t passes = kPasses) {
+    return (passes * static_cast<std::uint32_t>(reach) + kBlock - 1) / kBlock;
+}
 
 // The buffer the sort writes: the two passes' VkDrawIndirectCommands, then for
 // each pass its list - the image's size, which the vertex shader places the
@@ -146,9 +158,9 @@ struct Sort {
     std::uint32_t lists[kPasses];  // each list's place in the buffer, in words
     std::uint32_t around;          // blocks_around
 };
-constexpr Sort sort_of(const Grid& g, int reach) {
+constexpr Sort sort_of(const Grid& g, int reach, std::uint32_t passes = kPasses) {
     return {g.width, g.height, g.tiles_x, g.tiles_y, {static_cast<std::uint32_t>(list_at(0) / 4), static_cast<std::uint32_t>(list_at(1) / 4)},
-            blocks_around(reach)};
+            blocks_around(reach, passes)};
 }
 
 }  // namespace post_tiles

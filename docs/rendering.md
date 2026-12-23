@@ -717,12 +717,14 @@ pass sorts the image into tiles of 8x8 pixels, and the game's own pixel shader
 draws both passes over the tiles near a shadow's edge alone, to the same result
 (`host/post_tiles.h` has the rule and why it holds). Shade the game is fading
 out, from 15 m to 25 or 30 m away in the areas looked at, is a gradient and is
-drawn as an edge is, so a view with much of it saves less. The passes are drawn
-whole, as the game asks for them, in the areas that blur once instead of twice,
-while a plugin hooks draws, and wherever a pass is not what the rule was proved
-for; the exit report counts those by reason. In an F12 capture the image between
-the two passes shows older contents in the tiles that were left out: nothing but
-the second pass reads it.
+drawn as an edge is, so a view with much of it saves less. Some areas (both
+Nightmares, the Hunter's Nightmare, Cainhurst, the chalice dungeons) blur once
+instead of twice, from the first image into the second: there the first is
+copied into the second and the one pass drawn over the copy by tiles. The passes
+are drawn whole, as the game asks for them, while a plugin hooks draws and
+wherever a pass is not what the rule was proved for; the exit report counts
+those by reason. In an F12 capture the image between two passes shows older
+contents in the tiles that were left out: nothing but the second pass reads it.
 **The glow, where something glows.** The game takes what shines in the scene
 into an image of the screen's size, black everywhere else, halves it, blurs it
 four times and adds the result to the picture. Nearly all of that image is black

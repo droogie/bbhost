@@ -2420,10 +2420,10 @@ void small_depths_install(ElfImage* image) {
 // sub_12af4b0(filter, context, params) softens the sun's shadow over the
 // screen: it fills the blur's constants, then draws the blur params +0x18
 // times - the area's Blur Count - from one image into the other and back. The
-// constants' first vector is {A, B, 0, 0}; the renderer draws the two passes of
-// a count of 2 by tiles (BBHOST_POST_TILES, host/post_tiles.h) and has to know
-// it before the first, so the count goes in the vector's last word, which the
-// shader does not read. At 0x12af602
+// constants' first vector is {A, B, 0, 0}; the renderer draws the passes by
+// tiles (BBHOST_POST_TILES, host/post_tiles.h), one another way than two, and
+// has to know how many there are before the first, so the count goes in the
+// vector's last word, which the shader does not read. At 0x12af602
 //
 //   vxorps    xmm0, xmm0, xmm0
 //   vmovaps   xmm1, [rbp-0x180]                 {A, B, 0, 0}
