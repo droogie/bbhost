@@ -454,12 +454,13 @@ struct GfxPipeline {
     // its draws are taken in order, by tiles where they can be. `glow`: the same for the glow with BBHOST_GLOW_REGIONS on
     // (glow_pass_named; 0: none of its passes), by regions. `tiles_bound`: the variant its last draw bound (under g.mu).
     // In a variant: whether its pipeline for the tiles, or the regions, was asked for (under g.mu) and, once a worker has
-    // made it, the pipeline (tiles_pipeline_of()).
+    // made it, the pipeline (tiles_pipeline_of()); the addition's other one, there before that: the picture's alpha alone,
+    // in the regions left out.
     bool shadow_blur = false;
     std::uint8_t glow = 0;
     bool tiles_asked = false;
     GfxPipeline* tiles_bound = nullptr;
-    VkPipeline tiles_pipeline = VK_NULL_HANDLE;
+    VkPipeline tiles_pipeline = VK_NULL_HANDLE, alpha_pipeline = VK_NULL_HANDLE;
     // A tessellated draw's control stage (made for the hull's constant factors,
     // or the game's hull lifted). The domain shader stays in `vs` - it binds
     // what a vertex stage binds, so every descriptor, prefetch and user-data
@@ -13306,11 +13307,12 @@ VkPipelineColorBlendAttachmentState glow_blend(std::uint8_t pass) {
 // so that a bind of it leaves the values the draws around it set. Made by a worker (a job of type 12), or in place for a
 // second pass whose first is drawn already.
 // Or a pass of the glow by regions (host/glow_regions.h): the game's quad itself, by our vertex stage, once for each of
-// sixteen viewports, blended as the pass is (glow_pass_locked asks the draw for the same).
+// sixteen viewports, blended as the pass is (glow_pass_locked asks the draw for the same) - and for the addition a second
+// one, over the regions it leaves out, that writes the alpha and nothing else (GlowDraws::alpha).
 void make_tiles_pipeline(GfxPipeline& v) {
     const PipelineBuildScope build_scope(v, v.glow ? "for the glow's regions" : "for the shadow blur's tiles");
     const auto t0 = std::chrono::steady_clock::now();
-    VkPipeline made = VK_NULL_HANDLE;
+    VkPipeline made = VK_NULL_HANDLE, alpha = VK_NULL_HANDLE;
     // What our vertex stage gives the pixel shader: the texture coordinates, at location 1 (the glow's, at 0). And no pixel
     // of a tile that it may leave as it was.
     bool discard = true, branches = true;
@@ -13388,7 +13390,28 @@ void make_tiles_pipeline(GfxPipeline& v) {
             fragment_stage_unsized(stages[1]);
             fragment_stage_wave_refused(create());
         }
+        if (made && v.glow == kGlowAdd) {
+            static constexpr VkBool32 kRest = VK_TRUE;
+            static constexpr VkSpecializationMapEntry kRestEntry{0, 0, sizeof(kRest)};
+            static constexpr VkSpecializationInfo kRestSpec{1, &kRestEntry, sizeof(kRest), &kRest};
+            stages[0].pSpecializationInfo = &kRestSpec;
+            stages[1] = VkPipelineShaderStageCreateInfo{};
+            stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+            stages[1].module = glow_regions_alpha_stage();
+            stages[1].pName = "main";
+            blend = {};
+            blend.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;
+            const VkPipeline regions = std::exchange(made, VK_NULL_HANDLE);
+            create();
+            alpha = std::exchange(made, regions);
+        }
         t_library_owner = owner;
+    }
+    if (alpha) {
+        vk_debug_name(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<std::uint64_t>(alpha), (v.name + " (the other regions' alpha)").c_str());
+        g.gfx_pipelines.fetch_add(1);
+        v.alpha_pipeline = alpha;  // (published with the one below)
     }
     if (made) {
         vk_debug_name(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<std::uint64_t>(made), (v.name + (v.glow ? " (regions)" : " (tiles)")).c_str());
@@ -27257,10 +27280,10 @@ namespace {
 // (glow_regions::Why), then what the renderer has against it.
 enum : int { kGrPipeline = glow_regions::kWhys, kGrSort, kGrHooks, kGrShaders, kGrDiagnostics, kGrQuery, kGrHdr, kGrCapture, kGrReasons };
 constexpr const char* kGrNames[kGrReasons] = {
-    "its state or constants",        "not of a glow followed",  "its target not a copy of its image", "the first through its images",
-    "reads further than the last",   "the picture's alpha",     "its pipeline not made",              "its regions not found",
-    "a plugin hooks draws",          "its shaders edited",      "a diagnostic's counters",            "an occlusion query",
-    "drawn again for HDR",           "captured"};
+    "its state or constants",      "not of a glow followed", "its target not a copy of its image", "the first through its images",
+    "reads further than the last", "its pipeline not made",  "its regions not found",              "a plugin hooks draws",
+    "its shaders edited",          "a diagnostic's counters", "an occlusion query",                "drawn again for HDR",
+    "captured"};
 
 struct GlowDraws {
     glow_regions::Chain chain;
@@ -27269,6 +27292,8 @@ struct GlowDraws {
     std::uint64_t next = 0, writes = 0, dispatches = 0, pending = 0;
     const GfxPipeline* bound[2] = {};  // the variants the last blur and the last addition bound
     int unsorted = -1;         // why this chain's regions were not looked for, or -1
+    bool alpha = false;        // the pass is an addition whose other regions are to be given their alpha
+    std::uint64_t alphas = 0;  // those drawn
     std::uint64_t hooked = 0;  // the last flip a plugin's draw hook was seen, and one
     std::uint64_t passes = 0, whole[kGrReasons] = {}, not_compared = 0;
 
@@ -27416,6 +27441,7 @@ bool glow_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& p
     const bool intact = w.intact();
     if (!intact) w.unsorted = -1;
     const glow_regions::Chain::Answer a = w.chain.next(p, intact);
+    w.alpha = a.alpha;
     if (a.sort) {
         const auto made = [](const GfxPipeline* v) { return v && tiles_pipeline_of(*v); };
         w.unsorted = !made(w.bound[0]) || !made(w.bound[1]) ? kGrPipeline
@@ -27488,6 +27514,7 @@ std::string host_gpu_glow_regions_report(bool all) {
     }
     std::string out = "the glow (BBHOST_GLOW_REGIONS=" + std::string(g_glow_compare ? "compare" : "1") + "): " + std::to_string(w.passes - whole) + " of " +
                       std::to_string(w.passes) + " passes by regions; whole " + std::to_string(whole) + why;
+    if (w.alphas) out += "; the picture's alpha written beside " + std::to_string(w.alphas) + " additions";
     if (const std::string share = glow_regions_share_locked(all); !share.empty()) out += "; " + share;
     if (g_glow_compare) out += "; " + glow_regions_compared_locked() + ", passes not drawn whole for it " + std::to_string(w.not_compared);
     return out;
@@ -30452,7 +30479,7 @@ static bool draw_impl(const GpuDraw& d) {
     // The sun shadow's blur by tiles, the glow by regions: another variant than the last draw's may have no pipeline for
     // them yet.
     if (tiles_pass == 0 && !tiles_pipeline_of(*bind_pl)) tiles_pass = g_blur.drawn_whole(kSbPipeline);
-    if (by_regions && !tiles_pipeline_of(*bind_pl)) by_regions = g_glow.drawn_whole(kGrPipeline);
+    if (by_regions && (!tiles_pipeline_of(*bind_pl) || (g_glow.alpha && !bind_pl->alpha_pipeline))) by_regions = g_glow.drawn_whole(kGrPipeline);
     if (by_regions && bind_pl->np_delta && nativeplus::delta_wanted()) by_regions = g_glow.drawn_whole(kGrHdr);
     CapturePtr capture_session;
     // (test) BBHOST_CAPTURE_PAST_RANGE=1: of the matching draws, only one whose constant offsets into a buffer the lifts read
@@ -32038,6 +32065,10 @@ static bool draw_impl(const GpuDraw& d) {
         t_elide_drawn = true;
         cmds.draw(call);
         if (bind_pl->np_delta && nativeplus::delta_wanted()) cmds.second_draw(bind_pl->np_delta, bind_vk, call);
+        if (by_regions && g_glow.alpha) {
+            cmds.second_draw(bind_pl->alpha_pipeline, bind_vk, call);
+            ++g_glow.alphas;
+        }
     }
     if (!g.profile_passes) profile_end_locked();
     if (digest) {

@@ -2,11 +2,13 @@
 // its proof: host/glow_regions.h). The draws themselves, and what they must hold
 // for it, are render.cpp's (glow_pass_locked); here is the rest: the compute
 // pass that finds the regions (shaders/glow_regions.comp), with its buffer; the
-// vertex stage that draws them (shaders/glow_regions.vert); the draw itself, a
-// scissor a region; and the share of the screen they come to.
+// vertex stage that draws them (shaders/glow_regions.vert); the pixel stage that
+// writes the picture's alpha in the others (shaders/glow_regions_alpha.frag); the
+// draw itself, a scissor a region; and the share of the screen they come to.
 #include "host/gpu_internal.h"
 #include "host/glow_regions.h"
 #include "host/shaders/glow_regions.spv.h"
+#include "host/shaders/glow_regions_alpha_frag.spv.h"
 #include "host/shaders/glow_regions_vert.spv.h"
 #include "log.h"
 
@@ -31,7 +33,7 @@ struct RegionPass {
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline sort = VK_NULL_HANDLE;
-    VkShaderModule vertex = VK_NULL_HANDLE;
+    VkShaderModule vertex = VK_NULL_HANDLE, alpha = VK_NULL_HANDLE;
     DevBuffer buffer;  // a bit a region, written again every frame
     DevBuffer counts;  // host-visible: the bits as each sort wrote them, for the share below
 } g_region_pass;
@@ -108,7 +110,11 @@ const char* make_region_pass() {
     ci.layout = t.layout;
     const bool made = vkCreateComputePipelines(g.device, PipelineCacheUse().cache, 1, &ci, nullptr, &t.sort) == VK_SUCCESS;
     vkDestroyShaderModule(g.device, module, nullptr);
-    if (!made || !make_module(k_glow_regions_vert_spv, sizeof(k_glow_regions_vert_spv), t.vertex)) return "its pipeline was refused";
+    if (!made) return "its pipeline was refused";
+    if (!make_module(k_glow_regions_vert_spv, sizeof(k_glow_regions_vert_spv), t.vertex) ||
+        !make_module(k_glow_regions_alpha_frag_spv, sizeof(k_glow_regions_alpha_frag_spv), t.alpha)) {
+        return "a shader of its draws was refused";
+    }
     MemOwner own_mem("glow regions");
     if (!create_dev_buffer(t.buffer, kRegionBytes, false)) return "its buffer was refused";
     if (counting() && !(create_dev_buffer(t.counts, kCountSlots * kRegionBytes, true) && t.counts.map)) return "its counts' buffer was refused";
@@ -132,6 +138,8 @@ bool glow_regions_prepare() {
 }
 
 VkShaderModule glow_regions_vertex_stage() { return g_region_pass.vertex; }
+
+VkShaderModule glow_regions_alpha_stage() { return g_region_pass.alpha; }
 
 std::uint64_t glow_regions_address() { return g_region_pass.buffer.address; }
 

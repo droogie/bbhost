@@ -4,10 +4,14 @@
 // For each case two frames of the glow's nine passes, by regions wherever the
 // chain lets them (all five such passes in the second frame), beside the same
 // passes drawn whole: every image comes out the same to the bit, and the regions
-// are the ones the plain C++ sort finds. All cases go through the one buffer in
+// are the ones the plain C++ sort finds. In every second case the picture has an
+// alpha of its own, as an anti-aliasing other than the game's leaves it, and the
+// regions the addition leaves out are given theirs
+// (shaders/glow_regions_alpha.frag). All cases go through the one buffer in
 // one submission, as a game's frames do. Exit 77 without a device.
 #include "glow_regions_reference.h"
 #include "host/shaders/glow_regions.spv.h"
+#include "host/shaders/glow_regions_alpha_frag.spv.h"
 #include "host/shaders/glow_regions_vert.spv.h"
 #include "shaders/glow_regions_pass_frag.spv.h"
 #include "shaders/glow_regions_quad_vert.spv.h"
@@ -155,12 +159,13 @@ struct Case {
     std::vector<Image> lights;    // the first image, a frame each
     std::vector<Image> pictures;  // the picture before the glow
     float spread = 3.0f, scale[2] = {5.0f, 3.0f};
+    bool opaque = true;  // the picture's alpha is 1 all over
     Target t[kWays][kImages];
     Buffer in, constants, out, regions;
     VkDeviceSize in_bytes = 0, out_bytes = 0;
     VkDescriptorSet reads[kWays][kImages]{}, sorted{};
     std::uint64_t want[kFrames]{};
-    int by_regions[kFrames]{};
+    int by_regions[kFrames]{}, alphas = 0;
 };
 VkDeviceSize bytes_of(const Case& c, int image) { return 4ull * static_cast<VkDeviceSize>(c.size[image][0] * c.size[image][1]); }
 
@@ -237,9 +242,12 @@ int main() {
             c->size[k][0] = half ? std::max(1, w / part) : w;
             c->size[k][1] = half ? std::max(1, h / part) : h;
         }
+        c->opaque = cases.size() % 2 == 0;
         for (int f = 0; f < kFrames; ++f) {
             c->lights.push_back(shining(w, h, lights, next_seed()));
             c->pictures.push_back(shining(w, h, 200, next_seed()));
+            if (c->opaque) continue;
+            for (Texel& t : c->pictures.back().t) t[3] = static_cast<std::uint8_t>(r());
         }
         cases.push_back(std::move(c));
     };
@@ -294,6 +302,7 @@ int main() {
     const VkShaderModule regions_module = module_of(k_glow_regions_vert_spv, sizeof(k_glow_regions_vert_spv));
     const VkShaderModule quad_module = module_of(k_glow_regions_quad_vert_spv, sizeof(k_glow_regions_quad_vert_spv));
     const VkShaderModule pass_module = module_of(k_glow_regions_pass_frag_spv, sizeof(k_glow_regions_pass_frag_spv));
+    const VkShaderModule alpha_module = module_of(k_glow_regions_alpha_frag_spv, sizeof(k_glow_regions_alpha_frag_spv));
     const auto stage_of = [](VkShaderStageFlagBits stage, VkShaderModule m) {
         VkPipelineShaderStageCreateInfo si{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         si.stage = stage;
@@ -307,13 +316,18 @@ int main() {
     VkPipeline sort_pipeline{};
     VK(vkCreateComputePipelines(g_device, VK_NULL_HANDLE, 1, &cpi, nullptr, &sort_pipeline));
     // The game's blending: a blur lays its colour over by its alpha, the addition adds its own; both leave their alpha.
-    const auto draw_pipeline = [&](bool by_regions, Pass::Kind kind) {
+    // `alpha`: the addition's second draw, the picture's alpha alone in the regions it leaves out.
+    const auto draw_pipeline = [&](bool by_regions, Pass::Kind kind, bool alpha) {
         VkPipelineShaderStageCreateInfo stages[2] = {stage_of(VK_SHADER_STAGE_VERTEX_BIT, by_regions ? regions_module : quad_module),
-                                                     stage_of(VK_SHADER_STAGE_FRAGMENT_BIT, pass_module)};
+                                                     stage_of(VK_SHADER_STAGE_FRAGMENT_BIT, alpha ? alpha_module : pass_module)};
+        const VkBool32 rest = VK_TRUE;
+        const VkSpecializationMapEntry rest_entry{0, 0, sizeof(rest)};
+        const VkSpecializationInfo rest_spec{1, &rest_entry, sizeof(rest), &rest};
+        if (alpha) stages[0].pSpecializationInfo = &rest_spec;
         const int value = kind - Pass::kCopy;
         const VkSpecializationMapEntry entry{0, 0, sizeof(value)};
         const VkSpecializationInfo spec{1, &entry, sizeof(value), &value};
-        stages[1].pSpecializationInfo = &spec;
+        if (!alpha) stages[1].pSpecializationInfo = &spec;
         const VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
         ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
@@ -330,6 +344,10 @@ int main() {
         blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         blend.colorWriteMask = 0xf;
+        if (alpha) {
+            blend = {};
+            blend.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;
+        }
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
         cb.attachmentCount = 1;
         cb.pAttachments = &blend;
@@ -358,8 +376,9 @@ int main() {
     };
     VkPipeline pipelines[2][3];
     for (int k = 0; k < 3; ++k) {
-        for (const bool by_regions : {false, true}) pipelines[by_regions][k] = draw_pipeline(by_regions, static_cast<Pass::Kind>(Pass::kCopy + k));
+        for (const bool by_regions : {false, true}) pipelines[by_regions][k] = draw_pipeline(by_regions, static_cast<Pass::Kind>(Pass::kCopy + k), false);
     }
+    const VkPipeline alpha_pipeline = draw_pipeline(true, Pass::kAdd, true);
 
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
@@ -473,7 +492,7 @@ int main() {
         mb.dstAccessMask = reads;
         vkCmdPipelineBarrier(cmd, from, to, 0, 1, &mb, 0, nullptr, 0, nullptr);
     };
-    const auto draw = [&](Case& c, int way, const Step& s, bool by_regions) {
+    const auto draw = [&](Case& c, int way, const Step& s, bool by_regions, bool alpha) {
         const auto w = static_cast<std::uint32_t>(c.size[s.to][0]), h = static_cast<std::uint32_t>(c.size[s.to][1]);
         VkRenderingAttachmentInfo ai{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         ai.imageView = c.t[way][s.to].view;
@@ -494,15 +513,16 @@ int main() {
         for (VkViewport& v : vp) v = {0, static_cast<float>(h), static_cast<float>(w), -static_cast<float>(h), 0, 1};
         if (by_regions) {
             vkCmdSetViewport(cmd, 0, kViewports, vp);
-            for (std::uint32_t d = 0; d < kDraws; ++d) {
+            for (std::uint32_t d = 0; d < (alpha ? 2 : 1) * kDraws; ++d) {
+                if (d == kDraws) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, alpha_pipeline);
                 VkRect2D sc[kViewports];
                 for (std::uint32_t k = 0; k < kViewports; ++k) {
-                    const std::uint32_t region = d * kViewports + k, x = region % kSide, y = region / kSide;
+                    const std::uint32_t region = d % kDraws * kViewports + k, x = region % kSide, y = region / kSide;
                     sc[k].offset = {static_cast<std::int32_t>(edge(x, w)), static_cast<std::int32_t>(edge(y, h))};
                     sc[k].extent = {edge(x + 1, w) - edge(x, w), edge(y + 1, h) - edge(y, h)};
                 }
                 vkCmdSetScissor(cmd, 0, kViewports, sc);
-                vkCmdDraw(cmd, 4, kViewports, 4 * d, 0);
+                vkCmdDraw(cmd, 4, kViewports, 4 * (d % kDraws), 0);
             }
         } else {
             const VkRect2D sc{{0, 0}, {w, h}};
@@ -546,9 +566,9 @@ int main() {
             upload(c, kLight, static_cast<VkDeviceSize>(f) * frame_bytes);
             upload(c, kPicture, static_cast<VkDeviceSize>(f) * frame_bytes + bytes_of(c, kLight));
             barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-            Pass opaque;
+            Pass opaque;  // the pass that drew the picture: with alpha 1, or not known to be
             opaque.kind = Pass::kOpaque;
-            opaque.plain = true;
+            opaque.plain = c.opaque;
             opaque.to = first_name + kPicture;
             chain.next(opaque, false);
             for (const Step& s : kSteps) {
@@ -589,8 +609,9 @@ int main() {
                 }
                 const bool by_regions = s.constants >= 0 && a.why == kByRegions;
                 c.by_regions[f] += by_regions;
-                draw(c, 0, s, by_regions);
-                draw(c, 1, s, false);
+                c.alphas += by_regions && a.alpha;
+                draw(c, 0, s, by_regions, a.alpha);
+                draw(c, 1, s, false, false);
             }
             VkDeviceSize to = static_cast<VkDeviceSize>(f) * kWays * c.out_bytes;
             for (auto& way : c.t) {
@@ -623,6 +644,7 @@ int main() {
         std::string wrong;
         if (c.by_regions[0]) wrong += " a pass of the first frame by regions";
         if (c.by_regions[1] != kConstants) wrong += " only " + std::to_string(c.by_regions[1]) + " passes of the second frame by regions";
+        if (c.alphas != !c.opaque) wrong += " the picture's alpha written " + std::to_string(c.alphas) + " times";
         std::uint64_t found = 0;
         std::memcpy(&found, c.regions.map + 8, 8);
         if (found != c.want[1]) {
@@ -669,7 +691,8 @@ int main() {
     for (auto& way : pipelines) {
         for (VkPipeline p : way) vkDestroyPipeline(g_device, p, nullptr);
     }
-    for (VkShaderModule m : {sort_module, regions_module, quad_module, pass_module}) vkDestroyShaderModule(g_device, m, nullptr);
+    vkDestroyPipeline(g_device, alpha_pipeline, nullptr);
+    for (VkShaderModule m : {sort_module, regions_module, quad_module, pass_module, alpha_module}) vkDestroyShaderModule(g_device, m, nullptr);
     for (VkPipelineLayout l : {sort_layout, draw_layout}) vkDestroyPipelineLayout(g_device, l, nullptr);
     for (VkDescriptorSetLayout l : {sort_set, vertex_set, pixel_set}) vkDestroyDescriptorSetLayout(g_device, l, nullptr);
     vkDestroyDevice(g_device, nullptr);

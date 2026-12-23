@@ -12,7 +12,7 @@
 # host/present_spv.h and host/overlay.cpp carry their own words.
 set -eu
 cd "$(dirname "$0")/.."
-graphics="src/host/shaders/stream_selftest.vert src/host/shaders/stream_selftest.frag src/host/shaders/capture_motion.vert src/host/shaders/capture_motion.frag src/host/shaders/gbuffer_flat.frag src/host/shaders/occlusion_count.frag src/host/shaders/ssr_composite.vert src/host/shaders/ssr_composite.frag src/host/shaders/post_tiles.vert src/host/shaders/glow_regions.vert tests/shaders/post_tiles_quad.vert tests/shaders/post_tiles_blur.frag tests/shaders/glow_regions_quad.vert tests/shaders/glow_regions_pass.frag"
+graphics="src/host/shaders/stream_selftest.vert src/host/shaders/stream_selftest.frag src/host/shaders/capture_motion.vert src/host/shaders/capture_motion.frag src/host/shaders/gbuffer_flat.frag src/host/shaders/occlusion_count.frag src/host/shaders/ssr_composite.vert src/host/shaders/ssr_composite.frag src/host/shaders/post_tiles.vert src/host/shaders/glow_regions.vert src/host/shaders/glow_regions_alpha.frag tests/shaders/post_tiles_quad.vert tests/shaders/post_tiles_blur.frag tests/shaders/glow_regions_quad.vert tests/shaders/glow_regions_pass.frag"
 if [ $# -gt 0 ]; then
     sources="$*"
 else

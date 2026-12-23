@@ -20,7 +20,8 @@
 //     already.
 //   - The addition adds 0 to the picture and sets its alpha to 1: nothing, when
 //     the picture's alpha is 1 all over, as the game's own anti-aliasing leaves
-//     it.
+//     it. Behind another one (TAA, FSR, DLSS) it is not, and the regions left out
+//     are given the alpha alone, by a pixel shader that reads nothing.
 // So a pixel is left as it was when the first image is black as far around it as
 // the passes up to its own read, one after the other (Chain keeps that sum).
 //
@@ -168,7 +169,6 @@ enum Why : int {
     kTarget,    // its target does not hold the copy of it
     kFirst,     // the first chain through these images: how far it reads is only known at its end
     kFurther,   // it reads further than the last one did
-    kAlpha,     // the picture's alpha is not known to be 1 all over
     kWhys
 };
 
@@ -182,6 +182,9 @@ public:
         Reach reach;
         // A blur or the addition: what keeps it whole, or kByRegions.
         int why = kUnknown;
+        // The addition: the picture's alpha is not known to be 1 all over. By regions, those it leaves out are to be
+        // given that.
+        bool alpha = false;
     };
 
     // The next pass. `intact`: nothing but this pass's own draw has touched any image since the last one.
@@ -259,7 +262,8 @@ public:
             } else {
                 const Reach r = behind(p, from->reach);
                 need(p, r);
-                a.why = opaque_ != p.to ? kAlpha : reaches(p, r, r);
+                a.why = reaches(p, r, r);
+                a.alpha = opaque_ != p.to;
                 remember();
             }
             // Its own alpha is 1, whole or not.

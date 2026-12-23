@@ -734,10 +734,10 @@ over the game's own full-screen quad, cut to the regions by scissors, to the
 same result (`host/glow_regions.h` has the rule and why it holds). How far light
 reaches is taken from the glow before, so the first one through a set of images
 is drawn whole, as all are while a plugin hooks draws and wherever a pass is not
-what the rule was proved for. The addition also sets the picture's alpha to 1:
-it is drawn by regions where the picture is known to have that already, which is
-behind the game's own anti-aliasing and not with TAA, FSR or DLSS. The exit
-report counts the passes drawn whole by reason.
+what the rule was proved for. The addition also sets the picture's alpha to 1.
+The game's own anti-aliasing has done that already; behind TAA, FSR or DLSS the
+regions left out are given their alpha by a second draw that writes nothing
+else. The exit report counts the passes drawn whole by reason.
 A colour target a draw writes no channel of - its write mask, the game's cut to
 what the pixel shader exports, is empty - gets no blend state either. The game
 leaves blending on for targets a shader does not export: the G-buffer's puddle

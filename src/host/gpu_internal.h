@@ -2526,8 +2526,9 @@ std::string post_tiles_last_locked();                     // the same for the la
 // the rest in glow_regions.cpp).
 int glow_regions_mode();               // glow_regions::Mode
 bool glow_regions_prepare();           // any thread, once: what the functions below use; false: the device refused some of it
-VkShaderModule glow_regions_vertex_stage();  // the stage that draws the regions, by the bits at
+VkShaderModule glow_regions_vertex_stage();  // the stage that draws the regions (specialized, the others), by the bits at
 std::uint64_t glow_regions_address();        // this address
+VkShaderModule glow_regions_alpha_stage();   // the pixel stage that writes the picture's alpha in the others
 // The regions something of the image behind `light` (its size `width` x `height`) comes to, `reach` texels around it, into
 // that buffer, outside a pass; false: not recorded.
 bool glow_regions_sort_locked(VkImageView light, std::uint32_t width, std::uint32_t height, const glow_regions::Reach& reach);
