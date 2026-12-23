@@ -1832,8 +1832,8 @@ for 3 s (the title's menus meet an uncapped game's 960 cap).
 each in turn (a check); `BBHOST_GXVK_LISTS_REST_LOG=1`: every window of the
 rule in the log.
 
-**The upload heap's vertex records (`BBHOST_GXVK_LISTS_VERTEX`, off by
-default while it is measured).** The pool refuses every tessellated draw -
+**The upload heap's vertex records (`BBHOST_GXVK_LISTS_VERTEX`, on since
+v0.2.41 where vertex data is copied as recorded, below).** The pool refuses every tessellated draw -
 10% of Old Yharnam's draws, 7-9% at Cainhurst's courtyard and the sewer pit -
 and the command processor draws them in order: committed too, the particles on
 the host's tessellator, with the hull factors and the programs the command
@@ -2084,8 +2084,7 @@ Yharnam, the Nightmare of Mensis and the Cainhurst courtyard (Old Yharnam
 92.8 to 98.3 fps), with the GPU's time, the frames and the frame pacing
 unchanged.
 
-**The upload heap (the stage's second part, off by default while it is
-measured).** GX's device gives its block pool one region - GX's upload heap,
+**The upload heap (the stage's second part, off by default).** GX's device gives its block pool one region - GX's upload heap,
 160 MiB, made by the pool's init, which is on the decomp list - and every
 renamed constant buffer, Map rename and ring allocation comes from it. The
 pool hands out from both ends of it: the deferred contexts from the heap's
