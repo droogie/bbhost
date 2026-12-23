@@ -53,6 +53,7 @@
 #include "host/held_memory.h"
 #include "host/gxvk.h"
 #include "host/list_resolve.h"
+#include "host/page_serials.h"
 #include "host/shadow_place.h"
 #include "host/shadow_copy_order.h"
 #include "host/vertex_plan.h"
@@ -2919,94 +2920,10 @@ const bool g_gpu_write_filter = [] {
     return !(e && e[0] == '0');
 }();
 
-// Page number -> the newest recording a GPU write to it went into. Rebuilt
-// with only the writes still to land when it is half full. In front of the
-// table, a filter of the 2 MiB regions its writes lie in: a bit of 4,096 (a
-// hash of the region, 512 bytes that stay in the L1 cache) set as a write is
-// noted and set again from the kept ones at a rebuild, so a clear bit says no
-// write in the table lies there and the table is not probed. Constant buffers
-// lie where GPU writes do not (GX's upload heap) and are asked about at every
-// binding - ~10,400 a frame at the Nightmare of Mensis on a Steam Deck, where
-// the probes were among the command processor's cache misses.
-class PageSerials {
-public:
-    explicit PageSerials(unsigned region_shift) : region_shift_(region_shift) {}
-    void note(std::uint64_t page, std::uint64_t serial) {
-        if ((used_ + 1) * 2 > slots_.size()) rebuild();
-        Slot& s = slots_[find(page + 1)];
-        if (!s.key) {
-            s.key = page + 1;  // 0: an empty slot
-            ++used_;
-        }
-        if (serial > s.serial) s.serial = serial;
-        mark(page);
-    }
-    bool pending(std::uint64_t page) const {
-        if (!used_) return false;
-        if (g_gpu_write_filter && !maybe(page)) return false;
-        const Slot& s = slots_[find(page + 1)];
-        return s.key && s.serial >= g.completed_submits;
-    }
-    // The latest recording a GPU write over the page was made in (0: none).
-    std::uint64_t latest(std::uint64_t page) const {
-        if (!used_) return 0;
-        const Slot& s = slots_[find(page + 1)];
-        return s.key ? s.serial : 0;
-    }
-    // The newest serial a rebuild let go of (landed writes leave the table):
-    // latest() cannot answer for a recording at or before it.
-    std::uint64_t dropped() const { return dropped_; }
-
-private:
-    struct Slot {
-        std::uint64_t key = 0, serial = 0;
-    };
-    unsigned filter_bit(std::uint64_t page) const {
-        return static_cast<unsigned>(((page >> region_shift_) * 0x9e3779b97f4a7c15ull) >> 52);
-    }
-    void mark(std::uint64_t page) {
-        const unsigned b = filter_bit(page);
-        filter_[b >> 6] |= std::uint64_t{1} << (b & 63);
-    }
-    bool maybe(std::uint64_t page) const {
-        const unsigned b = filter_bit(page);
-        return (filter_[b >> 6] >> (b & 63)) & 1;
-    }
-    std::uint64_t filter_[64] = {};
-    unsigned region_shift_;
-    std::vector<Slot> slots_;
-    std::size_t used_ = 0;
-    std::uint64_t dropped_ = 0;
-    unsigned bits_ = 10;
-    std::size_t find(std::uint64_t key) const {
-        const std::size_t mask = slots_.size() - 1;
-        std::size_t i = static_cast<std::size_t>((key * 0x9e3779b97f4a7c15ull) >> (64 - bits_));
-        while (slots_[i].key && slots_[i].key != key) i = (i + 1) & mask;
-        return i;
-    }
-    void rebuild() {
-        std::vector<Slot> old;
-        old.swap(slots_);
-        std::size_t keep = 0;
-        for (const Slot& s : old) keep += s.key && s.serial >= g.completed_submits;
-        while ((keep + 1) * 4 > (std::size_t{1} << bits_)) ++bits_;
-        slots_.assign(std::size_t{1} << bits_, Slot{});
-        used_ = 0;
-        std::fill(std::begin(filter_), std::end(filter_), std::uint64_t{0});
-        for (const Slot& s : old) {
-            if (!s.key) continue;
-            if (s.serial < g.completed_submits) {
-                dropped_ = std::max(dropped_, s.serial);
-                continue;
-            }
-            slots_[find(s.key)] = s;
-            ++used_;
-            mark(s.key - 1);
-        }
-    }
-};
-// (The region filter by 2 MiB: 64 KiB pages 5 bits under it, 4 KiB pages 9.)
-PageSerials g_gpu_write_pages{21 - kPageShift}, g_gpu_write_small{21 - kSmallShift};
+// (host/page_serials.h: read by a draw pool's threads too, beside this file's one writer under the lock. The region
+// filter by 2 MiB: 64 KiB pages 5 bits under it, 4 KiB pages 9.)
+using page_serials::PageSerials;
+PageSerials g_gpu_write_pages{21 - kPageShift, g_gpu_write_filter}, g_gpu_write_small{21 - kSmallShift, g_gpu_write_filter};
 }  // namespace
 
 // Without the lock, coarse (host/held_memory.h): by 2 MiB region, the newest recording a GPU write went into - what a
@@ -3078,21 +2995,22 @@ void gpu_writes_note_locked(std::uint64_t va, std::uint64_t bytes) {
     }
     g_region_serials.note(va, bytes, serial);
     if (bytes <= kSmallWrite) {
-        for (std::uint64_t p = va >> kSmallShift; p <= (va + bytes - 1) >> kSmallShift; ++p) g_gpu_write_small.note(p, serial);
+        for (std::uint64_t p = va >> kSmallShift; p <= (va + bytes - 1) >> kSmallShift; ++p) g_gpu_write_small.note(p, serial, g.completed_submits);
         return;
     }
     const std::uint64_t first = va >> kPageShift, last = (va + bytes - 1) >> kPageShift;
     if (last - first > (1u << 16)) return;  // 4 GiB: not a write anything makes
-    for (std::uint64_t p = first; p <= last; ++p) g_gpu_write_pages.note(p, serial);
+    for (std::uint64_t p = first; p <= last; ++p) g_gpu_write_pages.note(p, serial, g.completed_submits);
 }
 
 bool gpu_writes_pending_locked(std::uint64_t va, std::uint64_t bytes) {
     if (!bytes) return false;
+    const std::uint64_t landed = g.completed_submits;  // (an atomic: a pool's draw asks without the lock)
     for (std::uint64_t p = va >> kPageShift; p <= (va + bytes - 1) >> kPageShift; ++p) {
-        if (g_gpu_write_pages.pending(p)) return true;
+        if (g_gpu_write_pages.pending(p, landed)) return true;
     }
     for (std::uint64_t p = va >> kSmallShift; p <= (va + bytes - 1) >> kSmallShift; ++p) {
-        if (g_gpu_write_small.pending(p)) return true;
+        if (g_gpu_write_small.pending(p, landed)) return true;
     }
     return false;
 }
@@ -3102,9 +3020,10 @@ std::uint64_t gpu_writes_need_coarse(std::uint64_t va, std::uint64_t bytes) { re
 std::uint64_t gpu_writes_need_locked(std::uint64_t va, std::uint64_t bytes) {
     if (!bytes) return 0;
     std::uint64_t need = 0;
+    const std::uint64_t landed = g.completed_submits;
     const auto take = [&](const PageSerials& t, unsigned shift) {
         for (std::uint64_t p = va >> shift; p <= (va + bytes - 1) >> shift; ++p) {
-            if (t.pending(p)) need = std::max(need, t.latest(p) + 1);
+            if (t.pending(p, landed)) need = std::max(need, t.latest(p) + 1);
         }
     };
     take(g_gpu_write_pages, kPageShift);

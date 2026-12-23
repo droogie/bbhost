@@ -1332,8 +1332,11 @@ stored and commits it ahead of the command processor through the draw path
 itself, in a list mode - a run part's draw (as the run commit's parts make
 them) with its own packet, its params blocks kept as contents, its constant
 buffers' copies in an arena of its own, the targets the command processor last
-looked up for the same target names, and the caches read through their readers'
-paths under a lock their writers take exclusive (`src/host/cache_rw.h`).
+looked up for the same target names, and the caches - the GX buffers kept as
+twins too - read through their readers' paths under a lock their writers take
+exclusive (`src/host/cache_rw.h`). The table of the GPU writes still to land,
+asked at every binding, is one any thread reads without a lock
+(`src/host/page_serials.h`).
 Whatever only the command processor's place in the walk answers - the pass,
 the barriers owed for what the draw samples, owed clears, a texture's refresh in
 the recording it lands in, occlusion queries, a cached set

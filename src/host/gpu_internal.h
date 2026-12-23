@@ -413,7 +413,8 @@ struct Gpu {
         std::uint64_t serial = 0;  // value of `flushes` while it was recorded
     };
     std::map<std::uint64_t, PendingSpan> pending_writes;
-    std::uint64_t completed_submits = 0;  // submissions whose fence has retired, in order
+    // Submissions whose fence has retired, in order: moved under g.mu, read by a draw pool's threads without it.
+    std::atomic<std::uint64_t> completed_submits{0};
     bool has_depth_bounds = false;        // VkPhysicalDeviceFeatures::depthBounds
     bool has_depth_bias_clamp = false;    // VkPhysicalDeviceFeatures::depthBiasClamp
     bool has_tessellation = false;        // VkPhysicalDeviceFeatures::tessellationShader
@@ -2673,7 +2674,8 @@ bool gpu_wrote_since_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t
 // (they keep only writes still to land when they fill): gpu_wrote_since_locked
 // cannot answer for a serial at or before it.
 std::uint64_t gpu_writes_dropped_locked();
-// g.completed_submits as last stored, for readers without the lock (gpu.cpp).
+// g.completed_submits as published once the homes and imports of what retired are settled (gpu.cpp): for readers
+// without the lock that take those as done.
 extern std::atomic<std::uint64_t> g_completed_submits_seen;
 // The recording under way's submission + 1, 0 while none is open: set where
 // begin_recording_locked opens one and cleared where submit_locked ends it, for

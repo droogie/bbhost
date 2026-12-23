@@ -1290,6 +1290,12 @@ if(UNIX)
   add_executable(held_memory_test tests/held_memory_test.cpp)
   target_include_directories(held_memory_test PRIVATE src)
   add_test(NAME held_memory_test COMMAND held_memory_test)
+  # GPU writes by guest page, noted by one thread and asked by any: against a model, readers beside its rebuilds, with
+  # mutants (host/page_serials.h).
+  add_executable(page_serials_test tests/page_serials_test.cpp)
+  target_include_directories(page_serials_test PRIVATE src)
+  target_link_libraries(page_serials_test PRIVATE Threads::Threads)
+  add_test(NAME page_serials_test COMMAND page_serials_test)
   # The pipeline cache's file: another device's or driver version's told apart, and when it is written while the game runs
   # (host/pipeline_cache_file.h).
   add_executable(pipeline_cache_file_test tests/pipeline_cache_file_test.cpp)

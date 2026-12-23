@@ -50,6 +50,7 @@ enum Cache : int { kPrograms, kFetch, kPaths, kPlans, kViews, kSamplers, kCaches
                    // pipelines (g_gfx), the descriptor set cache.
                    kTargets = kCaches, kPipelines, kSets,
                    kBuffers,  // GX's buffers by handle: where a placed one's copy or import range goes (gxvk_vk.cpp)
+                   kTwins,    // GX's buffers kept as twins: their maps and the filter before them (gpu.cpp)
                    kKinds };
 
 // Each cache's writes so far (moved under the exclusive lock; a reader reads

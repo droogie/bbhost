@@ -142,7 +142,12 @@ A ThreadSanitizer build (`-DCMAKE_CXX_FLAGS=-fsanitize=thread`, the same in
 `CMAKE_C_FLAGS` and the linker flags) runs with the write watch off unless
 `BBHOST_WRITE_WATCH=1`: a write fault inside one of ThreadSanitizer's atomics on
 guest memory makes it wait on its own lock, which stopped such builds at the
-first loading screen.
+first loading screen. On a software driver (`VK_DRIVER_FILES`) with
+`BBHOST_RENDER_MIN=1` - everything recorded, no draw or dispatch given to the
+GPU, so a black picture with the host's threads at work as in play - a place
+takes about five minutes. Most of its reports are guest memory the game's own
+threads share; one where a draw pool's thread (`bb-list0`) meets the command
+processor in a table of the host's is a fault.
 
 ## Windows (cross-compiled)
 
