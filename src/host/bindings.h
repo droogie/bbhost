@@ -71,8 +71,8 @@ bool host_bindings_parse(const char* name, const char* value);
 // Writes the [keys] section.
 void host_bindings_save(std::FILE* f);
 
-// Bumped whenever any binding changes, so what a consumer built from them
-// (engine/key_prompts.h caches rewritten message text) knows to build again.
+// Bumped whenever any binding changes, so that who keeps something made from
+// them (host/controls_page.cpp: what was last saved) knows.
 std::uint64_t host_bindings_serial();
 
 int host_binding_key(int action);    // an SDL scancode, 0 when unbound

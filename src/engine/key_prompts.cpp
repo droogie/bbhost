@@ -5,6 +5,7 @@
 #include "engine/addr.h"
 #include "engine/graphics_patch.h"
 #include "engine/menu_pointer.h"
+#include "engine/message_lookup.h"
 #include "host/bindings.h"
 #include "host/options.h"
 #include "host/settings.h"
@@ -19,7 +20,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
-#include <vector>
+#include <unordered_set>
 
 namespace {
 
@@ -433,13 +434,13 @@ GUEST_ABI std::int64_t formatter_hook(std::uint64_t, std::uint64_t* saved) {
 // ("<?selectUD?>:Select <?conclusion?>:Enter <?cancel?>:Close", group 79).
 //
 // Both are message text, so both are rewritten where the text comes from:
-// `MsgRepositoryImp::LookupEntry`, guest 0x136f340. The hook does not change
-// the return value - it cannot, being an entry hook - it changes what the
-// lookup is about to find. An FMG category block keeps its strings as 8-byte
-// offsets from the block, and the lookup returns `block + offsets[index]`, so
-// writing a rewritten string's address into that slot as `host - block` makes
-// the game's own search hand out the port's string. It is done once per
-// message, and undone when a binding changes.
+// `MsgRepositoryImp::LookupEntry`, guest 0x136f340. The hook finds what the
+// lookup is about to return and, when that holds a button, returns the port's
+// text itself (engine/message_lookup.h), built for the keys as they are bound
+// now. Until v0.2.41 it wrote the port's text into the message block instead
+// and put the game's back when a binding or the device changed - by addresses
+// it had kept, also when the block was gone: another language chosen at the
+// title frees every one of them.
 constexpr std::uint64_t kLookupEntry = 0x136f340;
 constexpr std::uint8_t kLookupPrologue[] = {0x89, 0xf0, 0x48, 0x8b, 0x77, 0x08, 0x48, 0x8b,
                                             0x34, 0xc6, 0x31, 0xc0, 0x48, 0x85, 0xf6};
@@ -490,26 +491,8 @@ const Placeholder kPlaceholders[] = {
     {"slectMenuSwitch", nullptr, {kBindGestures, kNone, kNone, kNone}},
 };
 
-template <typename T>
-T rd(std::uint64_t va) {
-    T v{};
-    std::memcpy(&v, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), sizeof(v));
-    return v;
-}
-
-std::mutex g_msg_mu;
-// The slots rewritten, with what they held, so a rebinding can put the game's
-// own text back and have the next lookup build it again.
-struct Patched {
-    std::uint64_t slot;
-    std::uint64_t was;
-};
-std::vector<Patched> g_patched;
-std::atomic<std::size_t> g_patched_n{0};  // g_patched.size(), read without the lock
-std::vector<std::u16string*> g_strings;  // kept alive: the game holds the pointer
-std::unordered_map<std::uint64_t, char> g_examined;  // slot -> seen
-std::uint64_t g_msg_serial = 0;
-std::atomic<std::uint64_t> g_messages{0}, g_lookups{0}, g_slots{0}, g_examined_n{0};
+message_lookup::Kept g_texts;
+std::atomic<std::uint64_t> g_messages{0}, g_lookups{0};
 
 // The label for a placeholder or a tag, bracketed. Empty when nothing is bound.
 std::u16string bracketed(const char* fixed, const int action[4]) {
@@ -609,97 +592,42 @@ bool rewrite(const char16_t* in, std::u16string& out) {
     return any;
 }
 
-// The lookup's own search, so the hook knows which slot the game is about to
-// read. Any disagreement ends in 0 and the prompt keeps its glyph.
-std::uint64_t entry_slot(std::uint64_t repo, std::uint32_t version, std::uint32_t category, std::uint32_t entry,
-                         std::uint64_t* block) {
-    const std::uint64_t versions = rd<std::uint64_t>(repo + 8);
-    if (!versions) return 0;
-    const std::uint64_t cats = rd<std::uint64_t>(versions + std::uint64_t(version) * 8);
-    if (!cats) return 0;
-    const std::uint64_t b = rd<std::uint64_t>(cats + std::uint64_t(category) * 8);
-    if (!b) return 0;
-    const std::uint32_t ranges = rd<std::uint32_t>(b + 0x0c);
-    if (!ranges || ranges > (1u << 20)) return 0;
-    if (rd<std::uint32_t>(b + 0x2c) > entry) return 0;
-    std::uint32_t lo = 0, hi = ranges - 1;
-    if (rd<std::uint32_t>(b + std::uint64_t(hi) * 16 + 0x30) < entry) return 0;
-    for (int guard = 0; guard < 64 && lo <= hi; ++guard) {
-        const std::uint32_t mid = lo + (hi - lo) / 2;
-        const std::uint64_t r = b + std::uint64_t(mid) * 16;
-        if (rd<std::uint32_t>(r + 0x30) < entry) {
-            lo = mid + 1;
-            continue;
-        }
-        const std::uint32_t first = rd<std::uint32_t>(r + 0x2c);
-        if (first > entry) {
-            if (mid == 0) return 0;
-            hi = mid - 1;
-            continue;
-        }
-        const std::uint64_t offsets = rd<std::uint64_t>(b + 0x18);
-        if (!offsets) return 0;
-        const std::uint32_t index = entry - first + rd<std::uint32_t>(r + 0x28);
-        *block = b;
-        return offsets + std::uint64_t(index) * 8;
+// BBHOST_KEY_PROMPTS_TRACE=1: the first 400 messages looked up, each once.
+void trace_message(std::uint32_t category, std::uint32_t entry, const char16_t* text) {
+    static std::mutex mu;
+    static std::unordered_set<std::uint64_t> seen;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        if (seen.size() >= 400 || !seen.insert(std::uint64_t{category} << 32 | entry).second) return;
     }
-    return 0;
+    char was[140];
+    narrow(text, was, sizeof(was));
+    host_log("key prompts seen: category %u entry %u \"%s\"", category, entry, was);
 }
 
-GUEST_ABI std::int64_t lookup_hook(std::uint64_t, const std::uint64_t* saved) {
+// saved[] is r9, r8, rcx, rdx, rsi, rdi: the repository is rdi, the version
+// rsi, the category rdx, the entry rcx; saved[-1] is what a skipped call
+// returns (core/thunk.h).
+GUEST_ABI std::int64_t lookup_hook(std::uint64_t, std::uint64_t* saved) {
     g_lookups.fetch_add(1, std::memory_order_relaxed);
-    const bool wanted = prompts_wanted();
-    if (!wanted && g_patched_n.load(std::memory_order_relaxed) == 0) return 0;
-    std::uint64_t block = 0;
-    const std::uint64_t slot = entry_slot(saved[5], static_cast<std::uint32_t>(saved[4]),
-                                          static_cast<std::uint32_t>(saved[3]),
-                                          static_cast<std::uint32_t>(saved[2]), &block);
-    if (!slot) return 0;
-    g_slots.fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lock(g_msg_mu);
-    // A binding changed, or the player picked up the other device: the game's
-    // own text goes back, and whatever is looked up next is built again - with
-    // the new key, or left as the pad's glyph.
-    const std::uint64_t serial = host_bindings_serial() * 2 + (wanted ? 1 : 0);
-    if (serial != g_msg_serial) {
-        for (const Patched& p : g_patched) {
-            std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(p.slot)), &p.was, 8);
-        }
-        g_patched.clear();
-        g_patched_n.store(0, std::memory_order_relaxed);
-        g_examined.clear();
-        g_msg_serial = serial;
+    if (!prompts_wanted()) return 0;
+    const std::uint64_t repo = saved[5];
+    const auto version = static_cast<std::uint32_t>(saved[4]), category = static_cast<std::uint32_t>(saved[3]),
+               entry = static_cast<std::uint32_t>(saved[2]);
+    if (tracing_messages()) {
+        if (const char16_t* text = message_lookup::text_of(repo, version, category, entry)) trace_message(category, entry, text);
     }
-    if (!wanted) return 0;
-    if (!g_examined.emplace(slot, 1).second) return 0;
-    const std::uint64_t seen = g_examined_n.fetch_add(1, std::memory_order_relaxed);
-    const std::uint64_t off = rd<std::uint64_t>(slot);
-    if (!off) return 0;
-    const auto* text = reinterpret_cast<const char16_t*>(static_cast<std::uintptr_t>(block + off));
-    if (tracing_messages() && seen < 400) {
-        char was[140];
-        narrow(text, was, sizeof(was));
-        host_log("key prompts seen: category %u entry %u \"%s\"", static_cast<unsigned>(saved[3]),
-                 static_cast<unsigned>(saved[2]), was);
-    }
-    std::u16string built;
-    if (!rewrite(text, built)) return 0;
-    auto* kept = new std::u16string(built);
-    g_strings.push_back(kept);
-    const std::uint64_t at = reinterpret_cast<std::uint64_t>(kept->c_str());
-    const std::uint64_t rel = at - block;
-    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(slot)), &rel, 8);
-    g_patched.push_back({slot, off});
-    g_patched_n.store(g_patched.size(), std::memory_order_relaxed);
-    const std::uint64_t n = g_messages.fetch_add(1, std::memory_order_relaxed);
-    if (n == 0 || tracing_messages()) {
+    bool fresh = false;
+    const char16_t* const ours = message_lookup::answer(repo, version, category, entry, g_texts, &rewrite, &fresh);
+    if (!ours) return 0;  // the game's own text, by the game's own search
+    if (g_messages.fetch_add(1, std::memory_order_relaxed) == 0 || (fresh && tracing_messages())) {
         char was[120], now[120];
-        narrow(text, was, sizeof(was));
-        narrow(built.c_str(), now, sizeof(now));
-        host_log("key prompts: category %u entry %u: \"%s\" -> \"%s\"", static_cast<unsigned>(saved[3]),
-                 static_cast<unsigned>(saved[2]), was, now);
+        narrow(message_lookup::text_of(repo, version, category, entry), was, sizeof(was));
+        narrow(ours, now, sizeof(now));
+        host_log("key prompts: category %u entry %u: \"%s\" -> \"%s\"", category, entry, was, now);
     }
-    return 0;
+    saved[-1] = reinterpret_cast<std::uint64_t>(ours);
+    return 1;
 }
 
 // BBHOST_KEY_PROMPTS_TRACE=1: the rewrite over two lines of the game's own
@@ -754,11 +682,8 @@ void key_prompts_report() {
     const std::uint64_t n = g_rewritten.load(std::memory_order_relaxed);
     const std::uint64_t m = g_messages.load(std::memory_order_relaxed);
     if (!n && !m && !g_lookups.load(std::memory_order_relaxed)) return;
-    host_log("key prompts: %llu messages and %llu formatted glyphs named a key, %llu tags had no action "
-             "(%llu lookups, %llu found, %llu distinct)",
-             static_cast<unsigned long long>(m), static_cast<unsigned long long>(n),
-             static_cast<unsigned long long>(g_unknown.load()),
-             static_cast<unsigned long long>(g_lookups.load()),
-             static_cast<unsigned long long>(g_slots.load()),
-             static_cast<unsigned long long>(g_examined_n.load()));
+    host_log("key prompts: %llu messages (%zu texts of ours) and %llu formatted glyphs named a key, %llu tags had no action "
+             "(%llu lookups)",
+             static_cast<unsigned long long>(m), g_texts.size(), static_cast<unsigned long long>(n),
+             static_cast<unsigned long long>(g_unknown.load()), static_cast<unsigned long long>(g_lookups.load()));
 }
