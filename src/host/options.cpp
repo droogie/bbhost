@@ -129,6 +129,8 @@ enum SettingId {
     kMouseInvertY,
     kCamChase,
     kCamAutoRotate,
+    kCamAvoidWalls,
+    kCamRecentre,
     kDrawCursor,
     kButtonPrompts,
     kSelectHold,
@@ -436,6 +438,12 @@ Setting g_set[kSettingCount] = {
     {"cam_auto_rotate", "Camera auto-rotate", {"Off", "On", "KB&M only"}, 2,
      "The camera turning behind you by itself as you move. Off: always off. On: always on. KB&M only: off while you play "
      "with keyboard and mouse, and back on by itself when you use a controller.", false},
+    {"cam_avoid_walls", "Camera avoids walls", {"Off", "On", "Auto"}, 2,
+     "The camera turning away from a wall beside you. Auto: whenever Camera auto-rotate is on. Off or On: whatever that is set to.",
+     false},
+    {"cam_recentre", "Lock-on button recenters", {"Off", "On"}, 1,
+     "Pressing the lock-on button with no enemy to lock on to turns the camera behind you. Off: it leaves the camera alone.",
+     false},
     {"draw_cursor", "Draw the pointer", {"Off", "On"}, 1,
      "The host draws it; the game has no cursor of its own.", false},
     // The game's key guide and its tutorial notes name a pad button as an
@@ -954,6 +962,8 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kCameraHeight},
     {Row::Option, nullptr, kCamChase},
     {Row::Option, nullptr, kCamAutoRotate},
+    {Row::Option, nullptr, kCamAvoidWalls},
+    {Row::Option, nullptr, kCamRecentre},
     {Row::Header, "PC ENHANCEMENTS"},
     {Row::Option, nullptr, kChangeAppearance},
     {Row::Option, nullptr, kRebirth},
@@ -1501,6 +1511,8 @@ void apply(int id) {
         case kMouseInvertY:
         case kCamChase:
         case kCamAutoRotate:
+        case kCamAvoidWalls:
+        case kCamRecentre:
         case kDrawCursor:
         case kButtonPrompts:
         case kSelectHold:
@@ -1726,6 +1738,8 @@ void rebuild_settings() {
     h.mouse_invert_y = on_of(kMouseInvertY);
     h.cam_chase = index_of(kCamChase) == 2 ? 4 : index_of(kCamChase) == 1 ? 2 : 1;
     h.cam_auto_rotate = index_of(kCamAutoRotate) < 0 ? 2 : index_of(kCamAutoRotate);
+    h.cam_avoid_walls = index_of(kCamAvoidWalls) < 0 ? 2 : index_of(kCamAvoidWalls);
+    h.cam_recentre = on_of(kCamRecentre);
     h.draw_cursor = on_of(kDrawCursor);
     h.button_prompts = index_of(kButtonPrompts) < 0 ? 0 : index_of(kButtonPrompts);
     h.select_hold = on_of(kSelectHold);

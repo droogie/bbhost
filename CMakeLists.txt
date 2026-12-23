@@ -1567,6 +1567,12 @@ if(UNIX)
   # HashSet RemoveAlt on sets its own add builds - the same bytes with one entry a key, the right entry with two.
   bbhost_decomp_test(font_set_removal SOURCES src/engine/font_handle_set.cpp)
   bbhost_decomp_test(follow_camera SOURCES src/decomp/camera/follow_camera.cpp src/engine/mouse_camera_stubs.cpp ARGS 2000)
+  # What the camera settings hold, in our step alone: no eboot.
+  add_executable(follow_camera_hold_test tests/decomp/follow_camera_hold_test.cpp src/decomp/camera/follow_camera.cpp
+                 src/engine/mouse_camera_stubs.cpp)
+  target_include_directories(follow_camera_hold_test PRIVATE src include tests)
+  target_compile_options(follow_camera_hold_test PRIVATE -fno-stack-protector -ffp-contract=off)
+  add_test(NAME follow_camera_hold_test COMMAND follow_camera_hold_test)
   bbhost_decomp_test(sfx_ribbons SOURCES src/core/write_watch.cpp)
   bbhost_decomp_test(sfx_step_gate SOURCES src/decomp/sfx/node_update.cpp src/decomp/sfx/node_emit.cpp)
   bbhost_decomp_test(sfx_node_update SOURCES src/decomp/sfx/node_emit.cpp)

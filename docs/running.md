@@ -218,11 +218,15 @@ the game's own camera is back; touch the keyboard or mouse and it holds
 again. That is Camera Auto-Rotate's default, "KB&M only", on the PC
 Camera page (F9: PC Settings, Camera auto-rotate); On gives the mouse the game's
 own camera too, and Off holds the camera's own turns with a controller as
-well. Camera Chase, beside it, sets how fast the camera catches up with the
+well. Two more, in F9 and the setup window, set a part of it apart: Camera
+avoids walls keeps the turn away from walls on or off whatever Camera
+auto-rotate says (Auto goes with it), and Lock-on button recenters, Off, has
+Lock On with no target leave the camera where it is. Camera Chase, beside it, sets how fast the camera catches up with the
 character: Default is the game's own - the same at every frame rate - Fast
 twice as fast, Faster four times. It is the community's "Disable Camera
 Auto Rotation via Movement" patch made part of the camera - less its hold on
-the lock-on button's recentre; that patch, applied as before, still works as
+the lock-on button's recentre, and with the right stick turning the camera
+only as far as it is pushed while the character runs sideways; that patch, applied as before, still works as
 it always did, with any device.
 
 The character's name, a chalice glyph and the network password are typed in
