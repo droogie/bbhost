@@ -779,7 +779,7 @@ def do_run(args):
     argv = world_baseline.launch_argv([str(Path(args.bbhost).resolve()), "--config", str(pass_dir / "cfg" / "bbhost.toml")], args.numa_node)
     if args.cpus:
         # A smaller machine's stand-in (the Steam Deck: 8 threads): those CPUs only.
-        argv = ["numactl", "--physcpubind=" + args.cpus, "--membind=%d" % (args.numa_node or 0)] + argv[argv.index("--membind=%d" % args.numa_node) + 1:] \
+        argv = ["numactl", "--physcpubind=" + args.cpus, "--preferred=%d" % (args.numa_node or 0)] + argv[argv.index("--preferred=%d" % args.numa_node) + 1:] \
             if args.numa_node is not None else ["numactl", "--physcpubind=" + args.cpus] + argv
     lplan = {"kind": "tour", "argv": argv, "cwd": str(pass_dir), "settings": settings, "budget_s": budget}
     out.mkdir(parents=True, exist_ok=True)

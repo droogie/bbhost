@@ -48,7 +48,7 @@ class BaselineTest(unittest.TestCase):
         argv = ["build/bbhost", "--config", "bbhost.toml"]
         self.assertEqual(baseline.launch_argv(argv, None), argv)
         self.assertEqual(baseline.launch_argv(argv, 0),
-                         ["numactl", "--cpunodebind=0", "--membind=0", "build/bbhost", "--config", "bbhost.toml"])
+                         ["numactl", "--cpunodebind=0", "--preferred=0", "build/bbhost", "--config", "bbhost.toml"])
 
     def test_missing_boundary_is_not_assumed_to_be_300(self):
         summary = baseline.LogSummary()

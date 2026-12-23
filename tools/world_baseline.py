@@ -272,14 +272,17 @@ def run(args):
 
 
 def launch_argv(argv, numa_node):
-    """The command that starts bbhost: under numactl, bound to one node's CPUs and memory, when numa_node is set.
+    """The command that starts bbhost: under numactl, on one node's CPUs and with its memory first, when numa_node is set.
 
     On a two-socket host the scheduler otherwise moves the command processor's
     threads between nodes, and CPU-bound timings vary by 10-20% from run to run.
+    The node's memory is preferred, not insisted on (--membind): a node that
+    another program has filled would end the run, or another, out of memory
+    while the other node has room.
     """
     if numa_node is None:
         return list(argv)
-    return ["numactl", f"--cpunodebind={numa_node}", f"--membind={numa_node}", *argv]
+    return ["numactl", f"--cpunodebind={numa_node}", f"--preferred={numa_node}", *argv]
 
 
 def main():
