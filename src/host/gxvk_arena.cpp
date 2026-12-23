@@ -189,7 +189,7 @@ std::uint64_t done_submissions() {
 }
 
 // A hand-out over a record that looks still in flight, by the counts above: the GPU's own timeline read, and read
-// again for a short while. Where the GPU writes the labels (BBHOST_LABEL_LANDING=0, Windows' default) GX reads a
+// again for a short while. Where the GPU writes the labels (BBHOST_LABEL_LANDING=0) GX reads a
 // block's release label the moment the GPU has written it - before bbhost has looked at the timeline (the seen
 // count stays behind until it does) and a moment before the timeline's value itself moves, the label being written
 // inside the submission it ends. (Where the host writes them, the landing's count is raised before they land: no

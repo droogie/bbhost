@@ -10,9 +10,9 @@
 // hle_gx_arena_acquire at load) takes the first marker reading 0 with a
 // compare-and-swap to 1. Its callers: GX's command-buffer flush (ours,
 // decomp/gx/draw.cpp), gx_context_finish_recording (0x2aafd30) and
-// gx_context_retire_chunk_list (0x2ab0630). On Windows, where the labels are
-// GPU fills, these markers are 8-byte fills into the game's imported memory at
-// the end of every submission that retires a chunk.
+// gx_context_retire_chunk_list (0x2ab0630). With the labels left to the GPU
+// (BBHOST_LABEL_LANDING=0) these markers are 8-byte fills into the game's
+// imported memory at the end of every submission that retires a chunk.
 //
 // Nothing on the GPU reads a marker, and on the CPU only the acquire, which is
 // ours. So by default (BBHOST_GX_ARENA_COMPLETIONS=1) ours writes a token in the
@@ -24,7 +24,7 @@
 // chunk never lands after the chunk is handed out again, as the retirement's
 // order kept it before. =2 writes both, the token first, the room asked for
 // both at once, for the command processor to check the token's submission
-// against the label's; =0 (the default for now) writes the game's label. The
+// against the label's; =0 writes the game's label. The
 // tokens only where the acquire that stores their 0 is ours and the early free
 // (BBHOST_ARENA_EARLY_FREE, which frees a chunk at its label) is off.
 //

@@ -1,5 +1,5 @@
 // The command processor's labels written by the host once their submission
-// has run (BBHOST_LABEL_LANDING=1, the default but on Windows), instead of as
+// has run (BBHOST_LABEL_LANDING=1, the default), instead of as
 // GPU fills into imported guest memory at the end of the submission's command
 // buffer (BBHOST_LABEL_LANDING=0).
 //
@@ -68,7 +68,7 @@ struct Hooks {
     bool (*reused)(std::uint64_t va, std::uint32_t bytes, std::uint64_t epoch, Reused* out) = nullptr;
 };
 
-bool on();                       // BBHOST_LABEL_LANDING (default 1, 0 on Windows)
+bool on();                       // BBHOST_LABEL_LANDING (default 1)
 // BBHOST_LABEL_WAIT: a wait for the GPU's timeline made inside the driver
 // (block, the default but on Windows) or by reading the value and sleeping
 // between reads (poll) - the landing thread's, and a GX catch-up's

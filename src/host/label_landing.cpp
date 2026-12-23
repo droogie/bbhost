@@ -17,17 +17,14 @@
 namespace label_landing {
 namespace {
 
-// BBHOST_LABEL_LANDING: 1 lands, 0 keeps the GPU fills. By default it lands,
-// but on Windows, where the thread polls (below) and no Windows machine has
-// measured that yet.
+// BBHOST_LABEL_LANDING: 1 (the default) lands, 0 keeps the GPU fills. Windows
+// kept them until v0.2.41, until the thread that polls there (below) had been
+// measured: an RTX 3070 Ti and a Radeon 680M are as fast with either. A fill
+// can be late as a landing never is: into a command buffer the game has begun
+// again since it was recorded (gpu.cpp, fills_retired_locked, counts those).
 const bool g_on = [] {
     const char* e = std::getenv("BBHOST_LABEL_LANDING");
-    if (e && e[0]) return e[0] == '1';
-#if defined(_WIN32)
-    return false;
-#else
-    return true;
-#endif
+    return !(e && e[0] == '0');
 }();
 
 // BBHOST_LABEL_WAIT=block|poll: how the thread waits for the GPU. Block (the

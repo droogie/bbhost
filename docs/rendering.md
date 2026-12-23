@@ -110,22 +110,27 @@ a copy on the GPU to clear it, which ended the render pass at every begin, and
 the culling tests are drawn in one pass (`BBHOST_OCCLUSION_LANDED=0`: written
 by the GPU, as where the labels are GPU fills; `=compare`: written by the GPU
 and checked against what the host would write). The thread waits in the
-driver, or polls on Windows (`BBHOST_LABEL_WAIT`), where NVIDIA's driver holds its lock
-through that wait; there the labels are still GPU fills at the end of their
-submission's command buffer unless `BBHOST_LABEL_LANDING=1` (`=0` keeps the
-fills anywhere). Measured on Windows on the Radeon 8060S (AMD's driver,
-2026-10-29, the run commit on, the GPU the limit at 640x360): fills 200.0
-and 200.8 fps, landed with the thread polling 199.6 and 200.9, waiting in
-the driver (`BBHOST_LABEL_WAIT=block`, no lock trouble on AMD's driver)
-201.2 and 201.0; 2.5 million writes from 146,000 submissions in a 100-s
-run, landed 5.4-5.6 ms after the submit (p99 7.4 ms), none into a reused
-command buffer, the frame pacing the same. A label meant for a command buffer the game has begun
-writing again since the label's submission - YEBIS cycles two command buffers
-and reuses one without waiting for the GPU, so a GPU running behind lands the
-old round's fences on the new round's packets - is counted and not written:
-what it was written for is gone (`BBHOST_LABEL_REUSED_DROP=0` writes it
-anyway). As GPU fills, only those found reused when the fill is recorded can
-be left out. The chunk rounds this needs come from the host command lists, and
+driver, or polls on Windows (`BBHOST_LABEL_WAIT`), where NVIDIA's driver holds
+its lock through that wait. `BBHOST_LABEL_LANDING=0` leaves the labels to the
+GPU, as fills at the end of their submission's command buffer: on Windows that
+was the default until v0.2.41. The two are as fast there: on the Radeon 8060S
+(AMD's driver, the GPU the limit at 640x360) fills 200.0 and 200.8 fps, landed
+with the thread polling 199.6 and 200.9, waiting in the driver
+(`BBHOST_LABEL_WAIT=block`, no lock trouble on AMD's driver) 201.2 and 201.0 -
+2.5 million writes from 146,000 submissions in a 100-s run, landed 5.4-5.6 ms
+after the submit (p99 7.4 ms); on a laptop's GeForce RTX 3070 Ti at 1080p,
+Old and Central Yharnam, 150.8 and 155.1 fps with the fills and 153.0 and
+156.0 landed; on its Radeon 680M at 960x540 within 0.6% in four places. A
+label meant for a command buffer the game has begun writing again since the
+label's submission - YEBIS cycles two command buffers and reuses one without
+waiting for the GPU, so a GPU running behind lands the old round's fences on
+the new round's packets - is counted and not written: what it was written for
+is gone (`BBHOST_LABEL_REUSED_DROP=0` writes it anyway). As GPU fills, only
+those found reused when the fill is recorded can be left out; one the GPU
+gets to late goes into the new round's packets, a few to 150 of them in five
+of eight players' runs on Windows, just after an area's or a setting's new
+textures were made - which is why the host writes them there too since
+v0.2.42. The chunk rounds this needs come from the host command lists, and
 the exit report counts what was found (and the CP what it lost: a wait no
 value could pass, a token without its magic).
 
@@ -140,8 +145,8 @@ three of the game's callers reach. With `=1` the release writes a token in the
 label's place; the command processor queues the record with the submission the
 work before the token is recorded into, and the reclaim, before each walk,
 stores the 4 of every record whose submission has run - reading the timeline's
-value, never waiting on it. No label is recorded, landed or, on Windows, filled
-into the game's memory by the GPU for them. `=2` writes both, and the command
+value, never waiting on it. No label is recorded, landed or filled into the
+game's memory by the GPU for them. `=2` writes both, and the command
 processor checks release by release that the token's submission is the label's
 (a label lands one submission later when another thread submits the recording
 between the token and the label). In every mode each token's submission is
@@ -943,7 +948,7 @@ path at all:
 | Clears and target copies | native: tokens from GX's calls, in the view's terms; a whole copy is left unmade while its source keeps the picture |
 | Occlusion queries | native: tokens from GX's calls, measured by the renderer's own queries |
 | Pipeline drains | native: barrier tokens from GX's calls |
-| Labels and fences the game waits on | emulated: recorded by the command processor, written by the host once their submission has run (GPU fills on Windows for now) |
+| Labels and fences the game waits on | emulated: recorded by the command processor, written by the host once their submission has run |
 | Shaders | decompiled (lifted) to SPIR-V; a few refused programs translated (see below) |
 | The rings the CPU writes every draw (params, constant-buffer copies, rewritten vertex data, the middleware's geometry) | on a graphics card in video memory the CPU writes, each while its heap's budget has room (`BBHOST_RINGS_IN_VRAM=0`: host memory); `BBHOST_RINGS_STAGED=1` stages them instead - in video memory the CPU does not map, the ranges a submission's recording wrote copied across from host memory before its draws on a transfer queue of their own, its work waiting for them on a timeline (a card without a transfer-only queue family or timeline semaphores keeps them where they were; `=graphics` stages them with their copies on the graphics queue, a barrier after them, which cost an RTX 4070 2.4-4.3% of its frame rate at 2560x1600 where the GPU sets the pace); an integrated GPU's in its own memory |
 | Vertex and index data GX rewrites (its upload heap's renamed copies and ring, dynamic buffers) | copied once, as each draw records, into the vertex stream (below); a dynamic vertex or index buffer's copy-back made by the command processor in stream order |

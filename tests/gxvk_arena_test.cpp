@@ -43,7 +43,7 @@ std::uint64_t trailing() { return g_completed > g_lag ? g_completed - g_lag : 0;
 std::uint64_t g_serial = 0;
 std::uint64_t host_gpu_completed_submits_seen() { return trailing(); }
 std::uint64_t host_gpu_submissions_completed() { return g_completed; }  // the GPU's timeline: never behind
-// Labels written by the GPU (BBHOST_LABEL_LANDING=0, Windows): no count raised before they land, only the
+// Labels written by the GPU (BBHOST_LABEL_LANDING=0): no count raised before they land, only the
 // timeline itself knows a submission is done when GX reads its label.
 bool g_gpu_labels = false;
 namespace label_landing {
@@ -252,7 +252,7 @@ int check_all(bool say) {
                         "no violation found\n",
                         static_cast<unsigned long long>(seed), r.handouts, r.bindings, r.in_place);
     }
-    // Clean, with the labels written by the GPU (Windows): every count bbhost raises trails by up to three
+    // Clean, with the labels written by the GPU: every count bbhost raises trails by up to three
     // submissions; GX reuses a range once the GPU has written its label, which only the timeline knows of.
     for (std::uint64_t seed = 6; seed <= 7; ++seed) {
         g_lag = 3;

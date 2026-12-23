@@ -332,7 +332,7 @@ const bool g_submit_thread_on = [] {
 std::atomic<std::uint64_t> g_stream_submitted{0};
 std::atomic<std::uint64_t> g_foreign_submitted{0};
 std::atomic<bool> g_timeline_on{false};  // Gpu::timeline made: set once, before any submission
-// BBHOST_LABEL_LANDING (on by default but on Windows), with a timeline
+// BBHOST_LABEL_LANDING (on by default), with a timeline
 // semaphore to say when a submission has run: the command processor's labels
 // are written by the host then (label_landing.h); without one, or with
 // BBHOST_LABEL_LANDING=0, they stay GPU fills.
@@ -9677,7 +9677,7 @@ void landing_thread_start() {
 void start_label_landing() {
     if (!label_landing::on()) return;
     if (!g_timeline_on.load(std::memory_order_relaxed)) {
-        host_log("gpu: BBHOST_LABEL_LANDING=1 needs a timeline semaphore: the command processor's labels stay GPU fills");
+        host_log("gpu: the command processor's labels stay GPU fills: for the host to write them it takes a timeline semaphore");
         return;
     }
     label_landing::Hooks h;
@@ -9699,7 +9699,7 @@ void start_label_landing() {
     };
     label_landing::start(h);
     host_log("gpu: the command processor's labels are written by the host once their submission has run, not filled by the GPU "
-             "(BBHOST_LABEL_LANDING=1)");
+             "(BBHOST_LABEL_LANDING=0: the fills)");
 }
 
 // At submit: the labels this submission carries go to the landing, written
@@ -14450,7 +14450,7 @@ std::atomic<std::uint64_t> g_arena_retires_ordered{0};
 // had already written again when the fill was recorded (host_lists.h
 // rounds_since), and those of them within what its new round had written.
 std::atomic<std::uint64_t> g_fills_reused{0}, g_fills_reused_over{0}, g_fills_landed_over{0}, g_fills_landed_unsubmitted{0}, g_fills_dropped{0};
-// The labels and CP writes filled by the GPU into guest memory (BBHOST_LABEL_LANDING=0, Windows' default), by what
+// The labels and CP writes filled by the GPU into guest memory (BBHOST_LABEL_LANDING=0), by what
 // they write: [0] a command-arena chunk's marker (8 bytes onto it), [1] a 4-byte 4 (what GX's block-pool releases
 // write), [2] anything else; and the batches they came in (a submission's that filled any).
 std::atomic<std::uint64_t> g_label_fills[3] = {}, g_label_fill_batches{0};

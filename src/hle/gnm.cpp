@@ -735,7 +735,7 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
                  static_cast<unsigned long long>(now.transfers - last.transfers),
                  static_cast<unsigned long long>(now.transfer_batches - last.transfer_batches), hle_gnm_flush_reasons().c_str());
         {
-            // The labels over the window: the GPU's fills into guest memory (BBHOST_LABEL_LANDING=0, Windows' default)
+            // The labels over the window: the GPU's fills into guest memory (BBHOST_LABEL_LANDING=0)
             // by what they write, the writes the host landed, and the host completions stored in their place.
             static GpuLabelCounts last_l{};
             static DecompGxReclaimCounts last_r{};
