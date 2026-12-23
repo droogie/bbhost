@@ -357,13 +357,20 @@ struct Threads {
             completed.store(++number, std::memory_order_release);
         }
     }
+    // What makes "0 wrong" worth something: every case it is there for has happened.
+    bool did_enough() const { return read > 1000 && a.takes > 100 && away > 5 && kept > 100 && fell > 10; }
+    // For as long as that takes - `ms` at least, a minute at most (then it fails below): how much they do in a second is the machine's doing.
     void run(int ms) {
         g_step_yields = true;
         std::vector<std::thread> all;
         for (u32 i = 0; i < kPool; ++i) all.emplace_back([this, i] { pool(i); });
         all.emplace_back([this] { submit(); });
         all.emplace_back([this] { run_gpu(); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        const auto start = std::chrono::steady_clock::now();
+        const auto ran_for = [&] { return std::chrono::steady_clock::now() - start; };
+        while (ran_for() < std::chrono::milliseconds(ms) || (!did_enough() && ran_for() < std::chrono::seconds(60))) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
         stop = true;
         for (std::thread& t : all) t.join();
         g_step_yields = false;
@@ -374,7 +381,7 @@ struct Threads {
                     static_cast<unsigned long long>(wrong), static_cast<unsigned long long>(a.takes), static_cast<unsigned long long>(a.full),
                     static_cast<unsigned long long>(flip));
         check(wrong == 0, "every spliced piece holds what its commit wrote until its recording has run");
-        check(read > 1000 && a.takes > 100 && away > 5 && kept > 100 && fell > 10, "the threads did their work");
+        check(did_enough(), "the threads did their work");
     }
 };
 
