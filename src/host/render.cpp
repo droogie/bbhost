@@ -759,10 +759,9 @@ bool run_commit_with_arena() {
     const std::int64_t turn_s = run_commit_arena_turn_s();
     if (turn_s <= 0) return on;
     static const auto t0 = std::chrono::steady_clock::now();
-    static std::int64_t said = -1;  // under g.mu
+    static std::atomic<std::int64_t> said{-1};
     const std::int64_t turn = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count() / turn_s;
-    if (turn != said) {
-        said = turn;
+    if (said.exchange(turn, std::memory_order_relaxed) != turn) {
         host_log("render: run commit with the arena: %s (BBHOST_RUN_COMMIT_ARENA_AB, turn %lld)", turn & 1 ? "on" : "off", static_cast<long long>(turn));
     }
     return (turn & 1) != 0;
@@ -19080,6 +19079,7 @@ void host_gpu_forget_region(std::uint64_t lo, std::uint64_t hi) {
             it = rt_unlink_locked(m, it);
         }
     }
+    if (n) ++g_rt_gen;  // (as with every other one gone: what was looked up among them is looked up again)
     // And the texture images made from that memory, the shader-written ones
     // among them (nothing new is made there until the next YEBIS starts).
     const std::uint64_t images = textures_forget_region_locked(lo, hi);
@@ -25640,13 +25640,13 @@ bool run_diagnostics_on() {
     static const bool on = [] {
         const char* const vars[] = {"BBHOST_ONLY_PASS",   "BBHOST_SKIP_PASS",    "BBHOST_WATCH_PS_IMAGE", "BBHOST_TRACE_DRAW",
                                     "BBHOST_TRACE_TARGET", "BBHOST_DUMP_AT_DRAW", "BBHOST_PASS_BREAK",     "BBHOST_GLITCH_ORIGIN",
-                                    "BBHOST_LOG_FETCH",    "BBHOST_SHADOW_VERIFY"};
+                                    "BBHOST_LOG_FETCH",    "BBHOST_SHADOW_VERIFY", "BBHOST_PASS_WATCH"};
         for (const char* v : vars) {
             if (const char* e = std::getenv(v); e && *e) return true;
         }
         return false;
     }();
-    return on || g_keep_verts || g_keep_input || g_order_target || vb_race_on() || gxvk::census() || unread_maps_comparing() ||
+    return on || g_draw_census == 3 || g_keep_verts || g_keep_input || g_order_target || vb_race_on() || gxvk::census() || unread_maps_comparing() ||
            post_tiles_mode() == post_tiles::kCompare || glow_regions_mode() == glow_regions::kCompare ||
            merge_draws_mode() == merge_draws::kCompare;
 }
