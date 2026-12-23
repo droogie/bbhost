@@ -88,6 +88,33 @@ std::vector<const char*> signed_steps(int from, int to, const char* unit, bool s
 // The steps of a 0-100 slider ("0" to "100").
 std::vector<const char*> hundred() { return signed_steps(0, 100, "", false); }
 
+// The player's own resolutions, past the Resolution list's sizes: entries of
+// it like any other - saved by name, asked to be kept, gone back from - each
+// empty until a size is typed into it (resolution_named). A size keeps its
+// entry while it can still be shown, waited on or gone back to: the entries
+// are taken in turn.
+constexpr int kCustomSizes = 16;
+char g_custom_sizes[kCustomSizes][16] = {};
+constexpr int kCustomMinW = 640, kCustomMinH = 360, kCustomMaxW = 11520, kCustomMaxH = 4320;  // the list's own ends
+
+std::vector<const char*> with_custom_sizes(std::vector<const char*> sizes) {
+    for (const auto& s : g_custom_sizes) sizes.push_back(s);
+    return sizes;
+}
+
+// Why a size cannot be the game's; empty when it can. The pixels and the
+// shapes are the list's: up to 7680x4320's, from square to three 21:9 screens.
+std::string custom_size_problem(int w, int h) {
+    if (w < kCustomMinW || h < kCustomMinH || w > kCustomMaxW || h > kCustomMaxH)
+        return "From " + std::to_string(kCustomMinW) + "x" + std::to_string(kCustomMinH) + " to " + std::to_string(kCustomMaxW) + "x" +
+               std::to_string(kCustomMaxH) + ".";
+    if (w % 2 || h % 2) return "Both numbers need to be even.";
+    if (static_cast<long long>(w) * h > 7680ll * 4320) return "Too many pixels: at most as many as 7680x4320.";
+    if (w < h) return "Taller than wide is not supported.";
+    if (w * 6ll > h * 43ll) return "Too wide for its height: at most 43:6.";
+    return {};
+}
+
 // One setting. Everything here is a choice between a few named values: a
 // toggle is a choice of two, which keeps drawing and input to one case.
 struct Setting {
@@ -734,14 +761,14 @@ Setting g_set[kSettingCount] = {
     // 3D at that size and the HUD at the screen's (a Resolution below the
     // window's, engine/render_scale.cpp). The largest want a GPU to match - or
     // Upscaling below Native AA, which draws the 3D at a fraction of them.
-    {"resolution", "Resolution", {"640x360", "960x540", "1280x720", "1366x768", "1440x810", "1600x900", "1920x1080", "2560x1440",
+    {"resolution", "Resolution", with_custom_sizes({"640x360", "960x540", "1280x720", "1366x768", "1440x810", "1600x900", "1920x1080", "2560x1440",
                                   "2880x1620", "3200x1800", "3840x2160", "5120x2880", "7680x4320", "960x600", "1024x640",
                                   "1280x800", "1440x900", "1680x1050", "1920x1200", "2560x1600", "2880x1800", "3840x2400",
                                   "800x600", "1024x768", "1280x960", "1440x1080", "1600x1200", "2048x1536", "1280x1024",
                                   "1080x1080", "1440x1440", "1920x1920", "2560x1080", "3440x1440", "3840x1600", "5120x2160",
                                   "6880x2880", "3840x1200", "3840x1080", "5120x1440", "7680x2160", "4320x1200", "3840x960",
                                   "4800x1200", "5760x1200", "7680x1600", "5400x1080", "3840x720", "4800x900", "5760x1080",
-                                  "7680x1440", "11520x2160", "7680x1080", "10320x1440"}, 6,
+                                  "7680x1440", "11520x2160", "7680x1080", "10320x1440"}), 6,
      "What the game renders at. 1920x1080 is what it shipped with; ultrawide, super-ultrawide, multi-screen, 16:10, 4:3 and "
      "square screens are filled, the HUD kept 16:9 in the middle. Below the window's size only the 3D is drawn smaller: the "
      "menus, the HUD and the post effects stay at the window's, with any Upscaling choice, Off included. The largest sizes can need a restart: the memory for them "
@@ -1015,6 +1042,29 @@ std::array<int, kSettingCount> g_default_index = [] {
 // file keeps.
 int g_res_prev = -1;
 bool g_res_reverting = false;  // the change back itself asks nothing
+
+// How many of Resolution's entries are the list's; the player's own sizes follow.
+int listed_sizes() { return static_cast<int>(g_set[kResolution].values.size()) - kCustomSizes; }
+
+// The Resolution entry of a size as it is saved ("1600x1000"): the list's, or
+// one of the player's own, taken for it when no entry holds it yet. -1 when it
+// is no size the game can have. The presenter's to call, or the start's before
+// it runs.
+int resolution_named(const std::string& name, int shown = -1) {
+    const std::vector<const char*>& sizes = g_set[kResolution].values;
+    for (std::size_t v = 0; !name.empty() && v < sizes.size(); ++v)
+        if (name == sizes[v]) return static_cast<int>(v);
+    int w = 0, h = 0, end = 0;
+    if (name.size() > 11 || std::sscanf(name.c_str(), "%dx%d%n", &w, &h, &end) != 2 || static_cast<std::size_t>(end) != name.size() ||
+        !custom_size_problem(w, h).empty())
+        return -1;
+    static int next = 0;
+    if (listed_sizes() + next == shown) next = (next + 1) % kCustomSizes;
+    const int slot = next;
+    next = (next + 1) % kCustomSizes;
+    std::snprintf(g_custom_sizes[slot], sizeof(g_custom_sizes[slot]), "%dx%d", w, h);
+    return listed_sizes() + slot;
+}
 
 // Whether the resolution entry `index` changes while the game runs. One past
 // what this run's render-target heap was grown for at its start (5120x2160
@@ -1799,6 +1849,7 @@ void set_index(int id, int index, bool from_file) {
     Setting& s = g_set[id];
     const int n = static_cast<int>(s.values.size());
     index = ((index % n) + n) % n;
+    if (!*s.values[static_cast<std::size_t>(index)]) return;  // a resolution of the player's own not typed yet
     if (index == s.index && from_file) {
         return;
     }
@@ -1939,7 +1990,7 @@ void host_options_load() {
         for (std::size_t k = 0; !value.empty() && k < g_set[id].values.size(); ++k)
             if (value == g_set[id].values[k]) g_set[id].index = static_cast<int>(k);
     };
-    seed(kResolution, config().resolution);
+    if (const int v = resolution_named(config().resolution); v >= 0) g_set[kResolution].index = v;
     seed(kWindowMode, config().window_mode);
     seed(kModelDetail, config().model_detail);
     {
@@ -2067,6 +2118,13 @@ void host_options_load() {
             }
             for (int id = 0; id < kSettingCount; ++id) {
                 if (key != g_set[id].key) {
+                    continue;
+                }
+                if (id == kResolution) {
+                    if (const int v = resolution_named(val); v >= 0) {
+                        g_set[id].index = v;
+                        g_saved[static_cast<std::size_t>(id)] = true;
+                    }
                     continue;
                 }
                 for (std::size_t v = 0; v < g_set[id].values.size(); ++v) {
@@ -2546,7 +2604,8 @@ bool frame_rate_control(int* cap, bool* custom, int* custom_fps, float width) {
 // smallest to largest in each. The values stay plain WxH (saved by name and
 // read with %ux%u); kResolutionAspects runs parallel to them, and a list of
 // another length shows the bare sizes. The game's own list says the same
-// (tools/pc_option_messages.tsv, 117010-117077).
+// (tools/pc_option_messages.tsv, 117010-117077). The player's own sizes are
+// not in it (resolution_control).
 const char* const kResolutionAspects[] = {
     "16:9", "16:9", "16:9", "16:9", "16:9", "16:9", "16:9", "16:9", "16:9", "16:9", "16:9", "16:9", "16:9", "16:10",
     "16:10", "16:10", "16:10", "16:10", "16:10", "16:10", "16:10", "16:10", "4:3", "4:3", "4:3", "4:3", "4:3", "4:3",
@@ -2558,11 +2617,88 @@ const std::vector<const char*>& resolution_labels(const Setting& s) {
     static std::vector<const char*> labels;
     if (labels.empty()) {
         constexpr std::size_t kAspects = sizeof(kResolutionAspects) / sizeof(kResolutionAspects[0]);
-        for (std::size_t v = 0; v < s.values.size(); ++v)
-            text.push_back(s.values.size() == kAspects ? std::string("(") + kResolutionAspects[v] + ") " + s.values[v] : s.values[v]);
+        const auto listed = static_cast<std::size_t>(listed_sizes());
+        for (std::size_t v = 0; v < listed; ++v)
+            text.push_back(listed == kAspects ? std::string("(") + kResolutionAspects[v] + ") " + s.values[v] : s.values[v]);
         for (const std::string& t : text) labels.push_back(t.c_str());
     }
     return labels;
+}
+
+// Resolution's control, in `width`: the list - or, with Custom size ticked,
+// two fields for the player's own width and height, taken with Set or Enter -
+// and the tick box after it. `index` is the entry; true when it changed.
+bool resolution_control(int* index, float width) {
+    static const char* const kNote =
+        "Type your own width and height, then press Set or Enter. For a screen whose size is not in the list, or a size "
+        "between two of them. Even numbers from 640x360 to 11520x4320, square to 43:6.";
+    const Setting& s = g_set[kResolution];
+    const int listed = listed_sizes();
+    static int seen = -1, from_list = -1;  // the entry last drawn, and the last of the list's
+    static bool custom = false;
+    static int typed[2] = {0, 0};
+    if (*index != seen) {  // from the file, the game's own menu, going back, or here
+        seen = *index;
+        custom = *index >= listed;
+        if (!custom) from_list = *index;
+        std::sscanf(s.values[static_cast<std::size_t>(*index)], "%dx%d", &typed[0], &typed[1]);
+    }
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const char* const kBox = "Custom size";
+    const float box = ImGui::GetFrameHeight() + st.ItemInnerSpacing.x + ImGui::CalcTextSize(kBox).x;
+    const float field = std::max(ImGui::GetFrameHeight() * 2.0f, width - box - st.ItemSpacing.x);
+    const float x0 = ImGui::GetCursorScreenPos().x;
+    const int was = *index;
+    std::string problem;
+    ImGui::PushID("##resolution");
+    if (custom) {
+        const float set_w = ImGui::CalcTextSize("Set").x + st.FramePadding.x * 2.0f;
+        const float times_w = ImGui::CalcTextSize("x").x;
+        const float one = std::max(ImGui::GetFrameHeight(), (field - set_w - times_w - st.ItemInnerSpacing.x * 3.0f) * 0.5f);
+        bool take = false;
+        // In the setup window nothing changes until the game starts, so
+        // leaving a field takes it too: Play right after typing has the size.
+        const auto entered = [] {
+            return (ImGui::IsItemDeactivated() && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) ||
+                   (g_setup_page && ImGui::IsItemDeactivatedAfterEdit());
+        };
+        bool typing = false;  // a field has the keys: its number is `typed`'s once it is left
+        ImGui::SetNextItemWidth(one);
+        ImGui::InputInt("##width", &typed[0], 0, 0);
+        take |= entered();
+        typing |= ImGui::IsItemActive();
+        ui::tooltip_for_item("Width", kNote);
+        ImGui::SameLine(0, st.ItemInnerSpacing.x);
+        ImGui::TextUnformatted("x");
+        ImGui::SameLine(0, st.ItemInnerSpacing.x);
+        ImGui::SetNextItemWidth(one);
+        ImGui::InputInt("##height", &typed[1], 0, 0);
+        take |= entered();
+        typing |= ImGui::IsItemActive();
+        ui::tooltip_for_item("Height", kNote);
+        ImGui::SameLine(0, st.ItemInnerSpacing.x);
+        problem = custom_size_problem(typed[0], typed[1]);
+        const std::string name = std::to_string(typed[0]) + "x" + std::to_string(typed[1]);
+        const bool can = problem.empty() && name != s.values[static_cast<std::size_t>(*index)];
+        ImGui::BeginDisabled(!can && !typing);
+        take |= ImGui::Button("Set");
+        ImGui::EndDisabled();
+        if (take && can) {
+            // (A size of the list's is its own entry there.)
+            if (const int v = resolution_named(name, *index); v >= 0) *index = seen = v;
+            if (*index < listed) from_list = *index;
+        }
+    } else {
+        ImGui::SetNextItemWidth(field);
+        ui::combo("##v", index, resolution_labels(s).data(), listed);
+    }
+    ImGui::SameLine(0, st.ItemSpacing.x);
+    if (ImGui::Checkbox(kBox, &custom) && !custom && *index >= listed)
+        *index = from_list >= 0 ? from_list : std::min(g_default_index[kResolution], listed - 1);  // back to the list's
+    ui::tooltip_for_item(kBox, kNote);
+    if (custom && !problem.empty()) warn_line(problem, x0, width);
+    ImGui::PopID();
+    return *index != was;
 }
 
 void setting_row(int id, const char* label = nullptr, const char* note = nullptr, const char* const* names = nullptr) {
@@ -2640,9 +2776,15 @@ void setting_row(int id, const char* label = nullptr, const char* note = nullptr
         }
         ImGui::PopID();
         return;
-    } else if (id == kResolution || id == kMenuTextSize || id == kTextScale) {
+    } else if (id == kResolution) {
+        const float rw = std::min(std::round(420 * sc), w * 0.62f);
+        ImGui::SetCursorScreenPos(ImVec2(p.x + w - rw, p.y));
+        if (resolution_control(&want, rw)) change(id, want);
+        ImGui::PopID();
+        return;
+    } else if (id == kMenuTextSize || id == kTextScale) {
         ImGui::SetNextItemWidth(cw);
-        ui::combo("##v", &want, id == kResolution ? resolution_labels(s).data() : s.values.data(), n);
+        ui::combo("##v", &want, s.values.data(), n);
     } else if (n <= 4 || id == kShadowResolution || id == kUpscaler || id == kAnisotropicFiltering) {
         // Shadow resolution's six sizes and Upscaling's five (Off, TAA, FSR 3,
         // FSR 4, DLSS - a slider once TAA made five) as buttons too, as wide as
@@ -3405,6 +3547,12 @@ void output_for(int* w, int* h) {
 
 int host_opt_resolution_index() { return g_set[kResolution].index; }
 
+const char* host_opt_custom_resolution(int index) {
+    return index >= listed_sizes() && static_cast<std::size_t>(index) < g_set[kResolution].values.size()
+               ? g_set[kResolution].values[static_cast<std::size_t>(index)]
+               : nullptr;
+}
+
 const char* const* host_opt_resolution_labels(int* n) {
     const std::vector<const char*>& labels = resolution_labels(g_set[kResolution]);
     *n = static_cast<int>(labels.size());
@@ -3567,7 +3715,7 @@ int host_options_selftest(const std::string& dir) {
     {
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
         f << "# bbhost PC port options. Written by the options screen (F10).\n[options]\nversion = \"8\"\n"
-             "char_motion = \"Velocity map\"\ndebug_camera = \"On\"\nssr_quality = \"Half\"\n";
+             "char_motion = \"Velocity map\"\ndebug_camera = \"On\"\nssr_quality = \"Half\"\nresolution = \"1600x1000\"\n";
         if (!f) {
             std::printf("options selftest: cannot write %s\n", path.c_str());
             return 1;
@@ -3591,12 +3739,34 @@ int host_options_selftest(const std::string& dir) {
     check(host_opt_saved("char_motion"), "as the player's own choice");
     check(!host_settings_ref().char_motion, "with the characters' capture off");
     check(host_opt_index("ssr_quality") == 1, "the file's other setting reads as saved (ssr_quality Half)");
+    // A resolution of the player's own, which the list does not have.
+    int w = 0, h = 0;
+    const int own = host_opt_resolution_index();
+    check(host_opt_custom_resolution(own) && host_opt_resolution(&w, &h) && w == 1600 && h == 1000, "resolution = \"1600x1000\" is a custom size");
+    check(resolution_named("1600x1000") == own, "with one entry of its own");
+    check(resolution_named("1920x1080") == g_default_index[kResolution] && !host_opt_custom_resolution(resolution_named("1920x1080")),
+          "a size of the list is the list's");
+    bool all = true;
+    for (int v = 0; v < listed_sizes(); ++v) {
+        std::sscanf(g_set[kResolution].values[static_cast<std::size_t>(v)], "%dx%d", &w, &h);
+        all = all && custom_size_problem(w, h).empty();
+    }
+    check(all, "every size of the list could be typed");
+    all = true;
+    for (const char* no : {"", "Custom", "1600", "1600x", "1600x1000 ", "1600x1000x2", "-1600x1000", "1601x1000", "320x200", "1080x1920",
+                           "7682x1000", "11522x2160", "11520x4320", "99999999999x9"})
+        all = all && resolution_named(no) == -1;
+    check(all, "what is no size the game can have is not taken");
+    all = true;
+    for (int k = 0; k < 3 * kCustomSizes; ++k) all = all && resolution_named(std::to_string(1000 + 2 * k) + "x700", own) != own;
+    check(all && std::strcmp(host_opt_custom_resolution(own), "1600x1000") == 0, "the size shown keeps its entry however many are typed");
     host_options_save_now();
     std::ifstream in(path);  // text: the file is written as text (CRLF on Windows)
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     check(text.find("\nchar_motion = \"Off\"\n") != std::string::npos, "written back as char_motion = \"Off\"");
     check(text.find("Velocity map") == std::string::npos, "with no Velocity map left in the file");
     check(text.find("\nssr_quality = \"Half\"\n") != std::string::npos, "and ssr_quality = \"Half\" kept");
+    check(text.find("\nresolution = \"1600x1000\"\n") != std::string::npos, "and the custom resolution");
     check(text.find("debug_camera") == std::string::npos, "and the Debug camera's line, a setting that is gone, left out");
     // A patch that became a setting: read once, by a file (or none) from before the version that made it one.
     config_value_set("patches.disable-camera-auto-rotation", "true");

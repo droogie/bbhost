@@ -463,6 +463,7 @@ void add_text_row(void* dialog, std::uint8_t* value, std::uint32_t id, const cha
 struct Choice {
     std::int32_t value;
     std::uint32_t id;
+    const char16_t* text = nullptr;  // in place of the message, for one written while the game runs
 };
 
 // A pick-list row. Its entries are the 0x48-byte shape above with an int32
@@ -477,7 +478,7 @@ void add_list_row(void* dialog, void* value, std::uint32_t id, const Choice* cho
     alignas(16) std::uint8_t list[0x1000]{};
     for (int i = 0; i < count; ++i) {
         alignas(16) std::uint8_t entry[0x48];
-        make_entry(entry, choices[i].value, message_text(choices[i].id));
+        make_entry(entry, choices[i].value, choices[i].text ? choices[i].text : message_text(choices[i].id));
         hle_call_guest<std::int64_t>(guest_fn(kListAppend), &list, &entry);
         free_entries(entry, 1);
     }
@@ -637,7 +638,8 @@ std::int32_t g_frame_cap = 30;
 // six). Each entry's text is its size's message, which keeps its id whatever
 // its place. The game's list holds 32 entries (its append, sub_1f1c0c0,
 // panics past them): PC Graphics lists the `listed` ones and the size the
-// setting holds when it is another; F10 and the setup window list them all.
+// setting holds when it is another; F10 and the setup window list them all,
+// and take a size of the player's own there, which is no entry of these.
 struct ResolutionChoice {
     Choice choice;
     bool listed;  // in PC Graphics' list
@@ -1034,6 +1036,16 @@ GUEST_ABI void pc_graphics_handler(void* dialog, void* params) {
     int count = 0;
     for (const ResolutionChoice& r : kResolutions)
         if (r.listed || r.choice.value == g_resolution) listed[count++] = r.choice;
+    if (const char* own = host_opt_custom_resolution(g_resolution)) {
+        // The player's own (Custom size in F10 and the setup window). The
+        // entry points at the text for as long as the list is up.
+        static char16_t text[32];
+        const std::string s = std::string("(Custom) ") + own;
+        std::size_t n = 0;
+        for (; n < s.size() && n + 1 < std::size(text); ++n) text[n] = static_cast<unsigned char>(s[n]);
+        text[n] = 0;
+        listed[count++] = {g_resolution, 0, text};
+    }
     add_list_row(dialog, &g_resolution, kGfxResolution, listed, count, host_opt_default_resolution_index());
     log_rows("PCGraphics", dialog, kGraphicsRows, kGraphicsRows);
 }
