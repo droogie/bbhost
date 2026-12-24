@@ -578,6 +578,28 @@ fixes it:
 KERNEL=="udmabuf", TAG+="uaccess"
 ```
 
+**The picture freezes or stutters while the sound and the game go on.** The
+graphics card is full - a large effect close to the camera is enough on an
+older one. The game makes its frames, but the copy that puts each on the
+screen, or the display's own work on the card, waits behind them. Up to
+v0.2.41 an NVIDIA card with that much to do, or a Radeon of the RX 500 series
+under Windows, showed only part of the frames the game had made, three
+quarters and less. Since v0.2.42 each frame's copy goes right behind it,
+several at a time, and every frame is shown (`BBHOST_PRESENT_COPIES=1`: one at
+a time, as before; `BBHOST_PRESENT_LATER=0`: above 60 fps too a picture goes to
+the display with its copy, not once the copy has run). And where the display
+is late in handing an image back for the next picture, the graphics card waits
+for it before it goes on with the game, as it does in most games, which gives
+the display its turn on the card: 0.2 seconds for one picture at the most, and
+only in play with the game's window in front, not in a loading screen (NVIDIA
+under Windows; `BBHOST_PRESENT_CARD_WAIT=0`: never). The log then says
+`present: the display has not handed a picture's image back`. Every 300 frames
+its `present:` lines count the frames made and never shown (`dropped so far`),
+and the `gpu busy:` line says how long after its frame a picture was ready. If
+it happens all the same, choose a Frame rate the card can hold or a lower
+Resolution with an upscaler, try [Stay borderless](#display-and-frame-rate),
+and send the log.
+
 **The picture stops for seconds in fullscreen on Windows.** The game goes on
 behind it, but the display stops handing the window its images back; the log's
 `slow call: vkWaitForFences ... (the acquired image)` lines say for how long.

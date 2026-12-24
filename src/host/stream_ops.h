@@ -77,6 +77,7 @@ struct EndSubmit {
     std::uint64_t serial;  // Gpu::flushes of this submission
     VkCommandBuffer xfer;   // the staged rings' copies for the transfer queue (ended on the command processor), or null
     std::uint64_t ring_wait;  // the ring timeline's value its work waits for, 0 none
+    std::uint64_t wait_value;  // not 0: `wait` is a timeline semaphore, waited for until it has this value
 };
 struct ForeignSubmit {
     VkCommandBuffer cmd;
@@ -85,7 +86,8 @@ struct ForeignSubmit {
     std::uint32_t pad;
     VkSemaphore signal;
     VkFence fence;
-    std::uint64_t id;  // what host_gpu_wait_submitted waits for
+    std::uint64_t id;          // what host_gpu_wait_submitted waits for
+    std::uint64_t wait_value;  // not 0: `wait` is a timeline semaphore, waited for until it has this value
 };
 struct DrawState {
     std::uint64_t packet;  // the packet's number (recorder.cpp's packet ring)

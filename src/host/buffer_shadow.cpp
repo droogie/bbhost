@@ -244,6 +244,13 @@ std::uint32_t window_pages() {
     return pages;
 }
 std::uint64_t window_bytes() { return static_cast<std::uint64_t>(window_pages()) * kPageBytes; }
+// What a submission that reads pages just bound waits for: a timeline that
+// counts the binds. A binary semaphore's signal must depend on nothing still to
+// be signalled when a submission waits for it, and the bind may lie behind a
+// presenter's copy that waits on the card for its image (host/window.cpp).
+// Without timeline semaphores there is no such copy: a binary one a slot.
+VkSemaphore g_bind_tl = VK_NULL_HANDLE;
+std::uint64_t g_bind_value = 0;
 VkSemaphore g_bind_sem[kSlots] = {};
 
 // Without sparse binding a mirror was a whole chunk: 1 GiB of video memory for
@@ -3197,7 +3204,7 @@ VkCommandBuffer shadow_end_uploads_locked() {
 constexpr slow_calls::Site kBindLockSite{slow_calls::kQueueLock, "the buffer shadow's binds"};
 constexpr slow_calls::Site kBindSite{slow_calls::kBindSparse, "the buffer shadow's mirrors"};
 
-VkSemaphore shadow_bind_sparse_locked() {
+BindSignal shadow_bind_sparse_locked() {
     VkSparseBufferMemoryBindInfo infos[gcn::kDmemChunks];
     std::uint32_t n = 0;
     for (std::uint32_t c = 0; c < gcn::kDmemChunks; ++c) {
@@ -3208,13 +3215,22 @@ VkSemaphore shadow_bind_sparse_locked() {
         infos[n].pBinds = m.pending.data();
         ++n;
     }
-    if (!n) return VK_NULL_HANDLE;
-    VkSemaphore& sem = g_bind_sem[g.slot];
+    if (!n) return {};
+    const bool counted = g.timeline != VK_NULL_HANDLE;
+    VkSemaphore& sem = counted ? g_bind_tl : g_bind_sem[g.slot];
     if (!sem) {
+        VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        if (counted) sci.pNext = &st;
         if (vkCreateSemaphore(g.device, &sci, nullptr, &sem) != VK_SUCCESS) sem = VK_NULL_HANDLE;
     }
+    const BindSignal done{sem, sem && counted ? g_bind_value + 1 : 0};
+    VkTimelineSemaphoreSubmitInfo ti{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    ti.signalSemaphoreValueCount = 1;
+    ti.pSignalSemaphoreValues = &done.value;
     VkBindSparseInfo bsi{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+    if (done.value) bsi.pNext = &ti;
     bsi.bufferBindCount = n;
     bsi.pBufferBinds = infos;
     bsi.signalSemaphoreCount = sem ? 1 : 0;
@@ -3228,7 +3244,9 @@ VkSemaphore shadow_bind_sparse_locked() {
     static int logs = 0;
     if (r != VK_SUCCESS && logs++ < 5) host_log("buffer shadow: vkQueueBindSparse failed (%d)", r);
     for (std::uint32_t c = 0; c < gcn::kDmemChunks; ++c) g_mirrors[c].pending.clear();
-    return r == VK_SUCCESS ? sem : VK_NULL_HANDLE;
+    if (r != VK_SUCCESS) return {};
+    if (done.value) g_bind_value = done.value;
+    return done;
 }
 
 std::uint64_t shadow_mirror_cushion() { return g_cushion; }

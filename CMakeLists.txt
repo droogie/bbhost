@@ -1290,6 +1290,15 @@ if(UNIX)
   add_executable(present_target_test tests/present_target_test.cpp)
   target_include_directories(present_target_test PRIVATE src)
   add_test(NAME present_target_test COMMAND present_target_test)
+  # Who waits for the display, the presenting thread or the graphics card, and the slots of the copies under way
+  # (host/display_watch.h, host/present_slots.h).
+  add_executable(display_watch_test tests/display_watch_test.cpp)
+  target_include_directories(display_watch_test PRIVATE src)
+  add_test(NAME display_watch_test COMMAND display_watch_test)
+  # The presenting thread's turns, a picture's copy and its present apart, on an acted-out card and display (host/present_turns.h).
+  add_executable(present_turns_test tests/present_turns_test.cpp)
+  target_include_directories(present_turns_test PRIVATE src)
+  add_test(NAME present_turns_test COMMAND present_turns_test)
   # The vertex clamp's lookup, only where its result is used (host/vertex_clamp.h).
   add_executable(vertex_clamp_test tests/vertex_clamp_test.cpp)
   target_include_directories(vertex_clamp_test PRIVATE src)

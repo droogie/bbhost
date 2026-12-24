@@ -7,6 +7,7 @@
 
 #include "host/framegen.h"
 #include "host/gpu_internal.h"
+#include "host/present_slots.h"
 #include "host/shaders/nativeplus/nativeplus_spv.h"
 #include "log.h"
 
@@ -44,13 +45,14 @@ struct Present {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkSampler sampler = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    VkDescriptorSet set = VK_NULL_HANDLE;
+    // A set and a view for each picture whose copy can be under way (host/present_slots.h).
+    VkDescriptorSet sets[present_slots::kMost] = {};
     VkDescriptorSet hudless_set = VK_NULL_HANDLE;  // present_hudless's: the frame's is bound in the same command buffer
     Image layer;          // the overlay's and menus' layer, the swapchain's size
     Image dummy;          // 1x1 of zeros, bound where a frame has no picture or no HUD share
     bool dummy_ready = false;
-    VkImageView source_view = VK_NULL_HANDLE;  // the display image's, made each frame
-    VkImageView hudless_view = VK_NULL_HANDLE;  // frame generation's HUD-less copy's, made each frame it is drawn
+    VkImageView source_views[present_slots::kMost] = {};  // the display image's, made each frame
+    VkImageView hudless_view = VK_NULL_HANDLE;  // frame generation's HUD-less copy's, made each frame it is drawn (one copy at a time there)
     bool logged = false;
 } g_p;
 
@@ -128,22 +130,24 @@ bool build() {
     sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (vkCreateSampler(g_p.device, &sci, nullptr, &g_p.sampler) != VK_SUCCESS) return false;
-    // Two sets: the frame's, and the HUD-less picture's for frame generation (present_hudless).
-    const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2}};
+    // The frames' sets, a slot each, and the HUD-less picture's for frame generation (present_hudless).
+    constexpr std::uint32_t kSets = present_slots::kMost + 1;
+    const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kSets}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kSets}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpci.maxSets = 2;
+    dpci.maxSets = kSets;
     dpci.poolSizeCount = 2;
     dpci.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(g_p.device, &dpci, nullptr, &g_p.pool) != VK_SUCCESS) return false;
-    const VkDescriptorSetLayout layouts[2] = {g_p.dsl, g_p.dsl};
-    VkDescriptorSet sets[2] = {};
+    VkDescriptorSetLayout layouts[kSets];
+    for (VkDescriptorSetLayout& l : layouts) l = g_p.dsl;
+    VkDescriptorSet sets[kSets] = {};
     VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     dsai.descriptorPool = g_p.pool;
-    dsai.descriptorSetCount = 2;
+    dsai.descriptorSetCount = kSets;
     dsai.pSetLayouts = layouts;
     if (vkAllocateDescriptorSets(g_p.device, &dsai, sets) != VK_SUCCESS) return false;
-    g_p.set = sets[0];
-    g_p.hudless_set = sets[1];
+    for (unsigned i = 0; i < present_slots::kMost; ++i) g_p.sets[i] = sets[i];
+    g_p.hudless_set = sets[present_slots::kMost];
 
     VkShaderModule vs = module_of(nativeplus_spv::k_np_output_vert, sizeof(nativeplus_spv::k_np_output_vert));
     VkShaderModule fs = module_of(nativeplus_spv::k_np_output_frag, sizeof(nativeplus_spv::k_np_output_frag));
@@ -277,7 +281,9 @@ bool present_init(VkDevice device, VkPhysicalDevice phys, VkFormat swap_format, 
 void present_shutdown(VkDevice device) {
     if (!device) return;
     g_p.device = device;
-    if (g_p.source_view) vkDestroyImageView(device, g_p.source_view, nullptr);
+    for (VkImageView v : g_p.source_views) {
+        if (v) vkDestroyImageView(device, v, nullptr);
+    }
     if (g_p.hudless_view) vkDestroyImageView(device, g_p.hudless_view, nullptr);
     destroy_image(g_p.layer);
     destroy_image(g_p.dummy);
@@ -319,8 +325,8 @@ void present_layer_end(VkCommandBuffer cmd) {
 
 namespace {
 
-// A view of `src`'s image in `view` (the one there, last frame's, destroyed first: its commands
-// are done - the presenter's fence), null when it has no picture.
+// A view of `src`'s image in `view` (the one there, the slot's last, destroyed first: its commands
+// are done - the slot's fence, host/present_slots.h), null when it has no picture.
 void source_view(VkImageView& view, const PresentSource* src) {
     if (view) {
         vkDestroyImageView(g_p.device, view, nullptr);
@@ -410,7 +416,8 @@ void draw(VkCommandBuffer cmd, VkDescriptorSet set, VkImageView dst_view, VkExte
 void present_frame(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, VkExtent2D extent, VkRect2D shown, const PresentSource* src,
                    const HudShare* share, bool layer) {
     gpu_settings_update();
-    source_view(g_p.source_view, src);
+    VkImageView& view = g_p.source_views[present_slots::current];
+    source_view(view, src);
     if (!g_p.dummy_ready) {
         barrier(cmd, g_p.dummy.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -421,7 +428,7 @@ void present_frame(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, VkExt
                 VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         g_p.dummy_ready = true;
     }
-    const bool picture = g_p.source_view != VK_NULL_HANDLE;
+    const bool picture = view != VK_NULL_HANDLE;
     // The share is the display image's own, pixel for pixel (sampled with the picture's coordinates).
     const bool snap = picture && share && share->view && share->width == src->width && share->height == src->height;
 
@@ -440,7 +447,7 @@ void present_frame(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, VkExt
     to_colour.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                          0, 1, &written, 0, nullptr, 1, &to_colour);
-    draw(cmd, g_p.set, dst_view, extent, shown, src, g_p.source_view, snap ? share->view : VK_NULL_HANDLE, layer);
+    draw(cmd, g_p.sets[present_slots::current], dst_view, extent, shown, src, view, snap ? share->view : VK_NULL_HANDLE, layer);
     settings().live.store(picture && src->format == kChainFormat, std::memory_order_relaxed);
 }
 

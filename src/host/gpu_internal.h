@@ -2084,9 +2084,14 @@ void particle_args_before_draw_locked();
 void shadow_probe_locked(std::uint64_t va, std::uint64_t bytes, char* out, std::size_t n);
 VkCommandBuffer shadow_end_uploads_locked();
 // The sparse page binds this recording's copies need, issued on the queue
-// (vkQueueBindSparse); returns the semaphore the submission must wait on, or
-// VK_NULL_HANDLE when there were none. Call after shadow_end_uploads_locked.
-VkSemaphore shadow_bind_sparse_locked();
+// (vkQueueBindSparse); returns the semaphore the submission must wait on - a
+// timeline until it has `value`, or (0) a binary one - or VK_NULL_HANDLE when
+// there were none. Call after shadow_end_uploads_locked.
+struct BindSignal {
+    VkSemaphore sem = VK_NULL_HANDLE;
+    std::uint64_t value = 0;
+};
+BindSignal shadow_bind_sparse_locked();
 // The video memory the mirrors may hold, from g.local_budget, said once the
 // device is made: what is left above the room the images and targets need.
 void shadow_budget_locked();
@@ -3577,7 +3582,7 @@ std::string stream_last_op();  // for the device-loss and hang reports
 // otherwise) and `foreign_id` (kForeignSubmit's) are published once it went.
 void stream_submit_job(const VkCommandBuffer* cmds, std::uint32_t ncmds, VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal,
                        VkFence fence, std::uint32_t items, std::uint64_t serial, std::uint64_t foreign_id, VkCommandBuffer xfer = VK_NULL_HANDLE,
-                       std::uint64_t ring_wait = 0);
+                       std::uint64_t ring_wait = 0, std::uint64_t wait_value = 0);
 std::uint64_t stream_submitted_serial();  // the game submissions gone to the queue: the last one's serial + 1
 // What a submission costs on its way (recorder.cpp reports it): the command
 // buffers' begin and end, wherever they run; slot retirement and its fence
@@ -3638,7 +3643,8 @@ public:
     // takes.
     void begin(VkCommandBuffer cmd);
     void end_submit(const stream::EndSubmit& s);
-    std::uint64_t foreign_submit(VkCommandBuffer cmd, VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal, VkFence fence);
+    std::uint64_t foreign_submit(VkCommandBuffer cmd, VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal, VkFence fence,
+                                 std::uint64_t wait_value);
     void pipeline_barrier(VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags dep, std::uint32_t nmem,
                           const VkMemoryBarrier* mem, std::uint32_t nbuf, const VkBufferMemoryBarrier* buf, std::uint32_t nimg,
                           const VkImageMemoryBarrier* img);

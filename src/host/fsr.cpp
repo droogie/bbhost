@@ -9,6 +9,7 @@
 // else into an image of the output size and a 1:1 blit from it (BBHOST_FSR_DIRECT=0
 // always does that). BBHOST_UPSCALE=linear keeps the bilinear blit.
 #include "host/gpu_internal.h"
+#include "host/present_slots.h"
 #include "host/shaders/fsr_easu.spv.h"
 #include "host/shaders/fsr_easu_h.spv.h"
 #include "host/shaders/fsr_rcas.spv.h"
@@ -55,11 +56,14 @@ struct Target {
 // display buffer's is use 0; frame generation's HUD-less picture, upscaled the
 // same way in the same command buffer, has its own (use 1) - one use's sets
 // rewritten while the other's dispatches are still to run would change them.
+// The sets and the view a slot each: several pictures' copies can be under way
+// (host/present_slots.h). The targets are theirs together - each copy writes
+// and reads them behind the last one's, on one queue.
 struct FsrUse {
-    VkDescriptorSet easu_set = VK_NULL_HANDLE, rcas_set = VK_NULL_HANDLE;
+    VkDescriptorSet easu_sets[present_slots::kMost] = {}, rcas_sets[present_slots::kMost] = {};
     Target upscaled, sharpened;
     std::uint32_t width = 0, height = 0;
-    VkImageView source_view = VK_NULL_HANDLE;  // made each frame: the display images come and go
+    VkImageView source_views[present_slots::kMost] = {};  // made each frame: the display images come and go
 };
 constexpr unsigned kFsrUses = 2;
 
@@ -72,10 +76,10 @@ struct Fsr {
     VkSampler sampler = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     FsrUse use[kFsrUses];
-    // GPU time of the display's two passes, read back a frame later (after the
-    // presenter's fence) and logged every 300 frames.
+    // GPU time of the display's two passes, a pair a slot, read back when the
+    // slot is used again (after its fence) and logged every 300 frames.
     VkQueryPool queries = VK_NULL_HANDLE;
-    bool queried = false;
+    bool queried[present_slots::kMost] = {};
     std::uint64_t frames = 0;
     double total_us = 0;
 } g_fsr;
@@ -135,8 +139,8 @@ bool fsr_init_locked() {
     sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
     sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (vkCreateSampler(g.device, &sci, nullptr, &g_fsr.sampler) != VK_SUCCESS) return false;
-    // Two sets (EASU's, RCAS's) for each use.
-    constexpr std::uint32_t kSets = 2 * kFsrUses;
+    // Two sets (EASU's, RCAS's) for each use and slot.
+    constexpr std::uint32_t kSets = 2 * kFsrUses * present_slots::kMost;
     const VkDescriptorPoolSize sizes[3] = {
         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kSets}, {VK_DESCRIPTOR_TYPE_SAMPLER, kSets}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSets}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -152,22 +156,23 @@ bool fsr_init_locked() {
     dai.pSetLayouts = layouts;
     VkDescriptorSet sets[kSets] = {};
     if (vkAllocateDescriptorSets(g.device, &dai, sets) != VK_SUCCESS) return false;
-    for (unsigned u = 0; u < kFsrUses; ++u) {
-        g_fsr.use[u].easu_set = sets[2 * u];
-        g_fsr.use[u].rcas_set = sets[2 * u + 1];
+    const VkDescriptorSet* set = sets;
+    for (FsrUse& u : g_fsr.use) {
+        for (VkDescriptorSet& s : u.easu_sets) s = *set++;
+        for (VkDescriptorSet& s : u.rcas_sets) s = *set++;
     }
     VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    qci.queryCount = 2;
+    qci.queryCount = 2 * present_slots::kMost;
     if (vkCreateQueryPool(g.device, &qci, nullptr, &g_fsr.queries) != VK_SUCCESS) g_fsr.queries = VK_NULL_HANDLE;
     return true;
 }
 
-// Last frame's pass time, now that its command buffer has finished.
-void note_time() {
-    if (!g_fsr.queries || !g_fsr.queried) return;
+// The slot's last pass time, now that its command buffer has finished.
+void note_time(unsigned slot) {
+    if (!g_fsr.queries || !g_fsr.queried[slot]) return;
     std::uint64_t ts[2] = {};
-    if (vkGetQueryPoolResults(g.device, g_fsr.queries, 0, 2, sizeof(ts), ts, sizeof(ts[0]), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+    if (vkGetQueryPoolResults(g.device, g_fsr.queries, 2 * slot, 2, sizeof(ts), ts, sizeof(ts[0]), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
     g_fsr.total_us += static_cast<double>(ts[1] - ts[0]) * g.timestamp_period_ns / 1000.0;
     if (++g_fsr.frames % 300 == 0 && host_tooling()) {
         host_log("present: FSR 1 took %.2f ms of GPU time a frame (%ux%u)", g_fsr.total_us / 300.0 / 1000.0, g_fsr.use[0].width,
@@ -249,7 +254,8 @@ void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkIma
 // Upscales [src_x, src_y, sw x sh] of the display image `src` (its whole size
 // src_w x src_h, in GENERAL) into `area` of `dst` (in TRANSFER_DST_OPTIMAL);
 // false when it cannot, and the caller blits. On the presenter's command
-// buffer, recorded after its fence, so last frame's sets and images are free.
+// buffer, recorded after its slot's fence (host/present_slots.h), so the
+// slot's last sets and view are free.
 // `use`: 0 the display buffer, 1 frame generation's HUD-less picture (FsrUse).
 bool fsr_upscale_locked(VkCommandBuffer cmd, VkImage src, VkFormat src_format, std::uint32_t src_w, std::uint32_t src_h,
                         std::uint32_t src_x, std::uint32_t src_y, std::uint32_t sw, std::uint32_t sh, VkImage dst, VkRect2D area,
@@ -263,9 +269,14 @@ bool fsr_upscale_locked(VkCommandBuffer cmd, VkImage src, VkFormat src_format, s
     }
     if (!g_fsr.ok) return false;
     FsrUse& u = g_fsr.use[use];
-    if (use == 0) note_time();
+    const unsigned slot = present_slots::current;
+    const VkDescriptorSet easu_set = u.easu_sets[slot], rcas_set = u.rcas_sets[slot];
+    VkImageView& source_view = u.source_views[slot];
+    if (use == 0) note_time(slot);
     const std::uint32_t w = area.extent.width, h = area.extent.height;
     if (w != u.width || h != u.height) {
+        // The other slots' copies may still draw in the old ones.
+        if (u.width && present_slots::wait_all) present_slots::wait_all();
         destroy_target(u.upscaled);
         destroy_target(u.sharpened);
         u.width = u.height = 0;
@@ -279,22 +290,22 @@ bool fsr_upscale_locked(VkCommandBuffer cmd, VkImage src, VkFormat src_format, s
         u.height = h;
         host_log("present: FSR 1 from %ux%u to %ux%u%s", sw, sh, w, h, use ? " (frame generation's HUD-less picture)" : "");
     }
-    if (u.source_view) vkDestroyImageView(g.device, u.source_view, nullptr);
-    u.source_view = VK_NULL_HANDLE;
+    if (source_view) vkDestroyImageView(g.device, source_view, nullptr);
+    source_view = VK_NULL_HANDLE;
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = src;
     vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vci.format = src_format;
     vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(g.device, &vci, nullptr, &u.source_view) != VK_SUCCESS) {
-        u.source_view = VK_NULL_HANDLE;
+    if (vkCreateImageView(g.device, &vci, nullptr, &source_view) != VK_SUCCESS) {
+        source_view = VK_NULL_HANDLE;
         return false;
     }
-    write_set(u.easu_set, u.source_view, u.upscaled.view);
+    write_set(easu_set, source_view, u.upscaled.view);
     // RCAS straight into the swapchain image when it can take it: no copy of
     // the frame and no blit (on a Steam Deck ~0.1 ms of its GPU a frame).
     const bool direct = dst_view != VK_NULL_HANDLE;
-    write_set(u.rcas_set, u.upscaled.view, direct ? dst_view : u.sharpened.view);
+    write_set(rcas_set, u.upscaled.view, direct ? dst_view : u.sharpened.view);
 
     AU1 easu[16] = {};
     FsrEasuConOffset(easu, easu + 4, easu + 8, easu + 12, static_cast<AF1>(sw), static_cast<AF1>(sh), static_cast<AF1>(src_w),
@@ -310,19 +321,21 @@ bool fsr_upscale_locked(VkCommandBuffer cmd, VkImage src, VkFormat src_format, s
     // (The display's alone are timed.)
     const bool timed = use == 0 && g_fsr.queries;
     if (timed) {
-        vkCmdResetQueryPool(cmd, g_fsr.queries, 0, 2);
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_fsr.queries, 0);
-        g_fsr.queried = true;
+        vkCmdResetQueryPool(cmd, g_fsr.queries, 2 * slot, 2);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_fsr.queries, 2 * slot);
+        g_fsr.queried[slot] = true;
     }
-    // The display image as the game left it; the two targets from scratch.
+    // The display image as the game left it; the two targets from scratch, once
+    // the last copy (of another slot, maybe just ahead on this queue) is done
+    // with them.
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     image_barrier(cmd, u.upscaled.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
-                  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_fsr.easu);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_fsr.layout, 0, 1, &u.easu_set, 0, nullptr);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_fsr.layout, 0, 1, &easu_set, 0, nullptr);
     vkCmdPushConstants(cmd, g_fsr.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(easu), easu);
     vkCmdDispatch(cmd, groups_x, groups_y, 1);
     image_barrier(cmd, u.upscaled.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
@@ -333,10 +346,10 @@ bool fsr_upscale_locked(VkCommandBuffer cmd, VkImage src, VkFormat src_format, s
                       VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     } else {
         image_barrier(cmd, u.sharpened.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
-                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_fsr.rcas);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_fsr.layout, 0, 1, &u.rcas_set, 0, nullptr);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_fsr.layout, 0, 1, &rcas_set, 0, nullptr);
     vkCmdPushConstants(cmd, g_fsr.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rcas), rcas);
     vkCmdDispatch(cmd, groups_x, groups_y, 1);
     if (direct) {
@@ -345,7 +358,7 @@ bool fsr_upscale_locked(VkCommandBuffer cmd, VkImage src, VkFormat src_format, s
         image_barrier(cmd, dst, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT,
                       VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-        if (timed) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_fsr.queries, 1);
+        if (timed) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_fsr.queries, 2 * slot + 1);
         return true;
     }
     image_barrier(cmd, u.sharpened.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT,
@@ -358,7 +371,7 @@ bool fsr_upscale_locked(VkCommandBuffer cmd, VkImage src, VkFormat src_format, s
     blit.dstOffsets[1] = {area.offset.x + static_cast<int32_t>(w), area.offset.y + static_cast<int32_t>(h), 1};
     vkCmdBlitImage(cmd, u.sharpened.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                    VK_FILTER_NEAREST);
-    if (timed) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_fsr.queries, 1);
+    if (timed) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_fsr.queries, 2 * slot + 1);
     return true;
 }
 

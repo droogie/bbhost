@@ -8,6 +8,7 @@
 
 #include "host/overlay_font.h"
 #include "host/overlay_spv.h"
+#include "host/present_slots.h"
 #include "host/slow_calls.h"
 
 #include <algorithm>
@@ -56,12 +57,14 @@ VkDescriptorPool g_dpool = VK_NULL_HANDLE;
 VkDescriptorSet g_dset = VK_NULL_HANDLE;
 VkDeviceMemory g_vbo_mem = VK_NULL_HANDLE;
 void* g_vbo_map = nullptr;
-VkDeviceSize g_vbo_bytes = 0;
+VkDeviceSize g_vbo_bytes = 0;  // one slot's part of it
 VkFormat g_format = VK_FORMAT_UNDEFINED;
 int g_hdr = 0;              // Native+ HDR: 0 SDR, 1 HDR10, 2 scRGB (overlay_hdr.frag)
 float g_hdr_white = 203.0f;  // its white's nits there
 
 constexpr VkDeviceSize kVboBytes = 1024u * 1024u;  // 32k vertices a frame (the graphs, host/perf_graphs.h, up to 8.6k at their largest)
+// A part of the buffer for each picture whose copy can be under way (host/present_slots.h).
+constexpr VkDeviceSize kVboAll = kVboBytes * present_slots::kMost;
 
 // The atlas texel that is fully lit: a plain rectangle points every corner at
 // it, so one pipeline draws rectangles and glyphs alike.
@@ -407,7 +410,7 @@ bool host_overlay_init(VkDevice device, VkPhysicalDevice phys, VkFormat colour_f
     if (r != VK_SUCCESS) return false;
 
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bci.size = kVboBytes;
+    bci.size = kVboAll;
     bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (vkCreateBuffer(device, &bci, nullptr, &g_vbo) != VK_SUCCESS) return false;
@@ -420,7 +423,7 @@ bool host_overlay_init(VkDevice device, VkPhysicalDevice phys, VkFormat colour_f
     if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(device, &mai, nullptr, &g_vbo_mem) != VK_SUCCESS) return false;
     vkBindBufferMemory(device, g_vbo, g_vbo_mem, 0);
     if (vkMapMemory(device, g_vbo_mem, 0, req.size, 0, &g_vbo_map) != VK_SUCCESS) return false;
-    g_vbo_bytes = req.size;
+    g_vbo_bytes = kVboBytes;
     return upload_atlas(device, phys, queue, family);
 }
 
@@ -467,19 +470,21 @@ std::uint32_t host_overlay_record(VkCommandBuffer cmd, VkRect2D area, float disp
         t_late = nullptr;
     }
     std::uint32_t count = 0;
+    const VkDeviceSize off = present_slots::current * kVboBytes;
+    auto* const verts = reinterpret_cast<Vertex*>(static_cast<std::uint8_t*>(g_vbo_map) + off);
     {
-        // Straight into the vertex buffer: the presenter's fence says the GPU
-        // is done with what the last frame drew from it.
+        // Straight into the slot's part of the vertex buffer: its fence says
+        // the GPU is done with what its last copy drew from there.
         std::lock_guard<std::mutex> lk(g_mu);
         const VkDeviceSize bytes = g_shown.size() * sizeof(Vertex);
         if ((g_shown.empty() && late_verts.empty()) || bytes > g_vbo_bytes) return 0;
-        std::memcpy(g_vbo_map, g_shown.data(), bytes);
+        std::memcpy(verts, g_shown.data(), bytes);
         count = static_cast<std::uint32_t>(g_shown.size());
     }
     // The late list over the pump's (what does not fit is left off).
     const std::size_t room = static_cast<std::size_t>(g_vbo_bytes / sizeof(Vertex)) - count;
     const std::size_t extra = std::min(late_verts.size(), room - room % 3);
-    std::memcpy(static_cast<Vertex*>(g_vbo_map) + count, late_verts.data(), extra * sizeof(Vertex));
+    std::memcpy(verts + count, late_verts.data(), extra * sizeof(Vertex));
     count += static_cast<std::uint32_t>(extra);
     if (!count) return 0;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipeline);
@@ -498,7 +503,6 @@ std::uint32_t host_overlay_record(VkCommandBuffer cmd, VkRect2D area, float disp
         } hdr{g_hdr_white, g_hdr == 2 ? 1u : 0u};
         vkCmdPushConstants(cmd, g_layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(inv), sizeof(hdr), &hdr);
     }
-    const VkDeviceSize off = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &g_vbo, &off);
     vkCmdDraw(cmd, count, 1, 0, 0);
     return count;

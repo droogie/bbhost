@@ -978,9 +978,21 @@ void host_gpu_queue_unlock();
 // VkSemaphore to signal, VkFence): its ticket, or 0 when the thread is off
 // and the caller submits itself. The renderer's lock can go once it is
 // queued; host_gpu_wait_submitted(ticket) before presenting what it renders.
-std::uint64_t host_gpu_submit_presenter(void* cmd, void* wait, std::uint32_t wait_stage, void* signal, void* fence);
+// `wait_value` (not 0): `wait` is a timeline semaphore, waited for until it has
+// that value - the display's image, which the host lets the copy into
+// (host/window.cpp copy_wait_image).
+std::uint64_t host_gpu_submit_presenter(void* cmd, void* wait, std::uint32_t wait_stage, void* signal, void* fence,
+                                        std::uint64_t wait_value = 0);
+bool host_gpu_submits_apart();  // whether that thread runs
+// Whether the queue has come to the copy that waits for `wait_value` (one of the last few): it goes into the driver, and
+// everything the game had handed in before it has run.
+bool host_gpu_queue_at_presenter(std::uint64_t wait_value);
 void host_gpu_queue_lock_only();  // the queue's mutex without waiting for the thread (after host_gpu_wait_submitted)
 void host_gpu_wait_submitted(std::uint64_t ticket);
+bool host_gpu_submitted(std::uint64_t ticket);  // whether that has gone in (true for 0): no wait
+// Whether everything handed to the queue has run (BBHOST_TEST_PRESENT_STARVE's
+// display, host/window.cpp).
+bool host_gpu_queue_dry();
 // The presenter's own queue (host/window.cpp, BBHOST_PRESENT_OWN_QUEUE): its
 // copy of a frame goes on the second queue and waits there for the game's
 // submissions up to that frame on `host_gpu_timeline()` (the VkSemaphore the
@@ -1010,13 +1022,15 @@ struct GpuBusy {
     std::uint64_t cmdbufs = 0, presents = 0;
 };
 GpuBusy host_gpu_busy();
-// The presenter's command buffer (a VkCommandBuffer): its first command and
-// its last (before vkEndCommandBuffer), and once its fence has signalled - or
-// before the next one is recorded, which waits for it. Caller holds the lock
-// for the first two.
+// The presenter's command buffer (a VkCommandBuffer), the slot being
+// recorded's (host/present_slots.h): its first command and its last (before
+// vkEndCommandBuffer), and a slot's once its fence has signalled, in the order
+// they were recorded. Caller holds the lock for the first two. `frame_value`:
+// the timeline value the copied frame is done at (its PresentFlip::submit_need;
+// ~0 for a frame shown again).
 void host_gpu_busy_present_begin(void* cmd);
-void host_gpu_busy_present_end(void* cmd);
-void host_gpu_busy_present_done();
+void host_gpu_busy_present_end(void* cmd, std::uint64_t frame_value);
+void host_gpu_busy_present_done(unsigned slot);
 // The same command buffer's front-end word, at its start (`end` false) and at
 // its end, while the device-loss markers are on (host/gpu_markers.h): the
 // stream submits it in its order, so a loss can name it among the ops.

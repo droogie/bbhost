@@ -278,6 +278,7 @@ struct SubmitJob {
     std::uint32_t ncmds = 0;
     VkSemaphore wait = VK_NULL_HANDLE;
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    std::uint64_t wait_value = 0;  // not 0: `wait` is a timeline semaphore, until it has this value (the sparse binds', a presenter's copy's)
     VkSemaphore signal = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     std::uint32_t items = 0;
@@ -291,17 +292,19 @@ struct SubmitJob {
     std::uint64_t ring_wait = 0;
 };
 
-// A submission's waits: the sparse binds' semaphore (`wait`, binary) and the staged rings' copies on the transfer queue
-// (`ring`, the ring timeline's value: 0 none), into `si` - their values set in `tl` (TimelineSignal::add keeps them).
+// A submission's waits: the sparse binds' or the presenter's semaphore (`wait`, until `value`; 0: binary) and the staged
+// rings' copies on the transfer queue (`ring`, the ring timeline's value: 0 none), into `si` - their values set in `tl`
+// (TimelineSignal keeps them).
 struct SubmitWaits {
     VkSemaphore sems[2] = {};
     VkPipelineStageFlags stages[2] = {};
-    void set(VkSubmitInfo& si, std::uint64_t* wait_values, VkSemaphore wait, VkPipelineStageFlags wait_stage, std::uint64_t ring) {
+    void set(VkSubmitInfo& si, std::uint64_t* wait_values, VkSemaphore wait, VkPipelineStageFlags wait_stage, std::uint64_t value,
+             std::uint64_t ring) {
         std::uint32_t n = 0;
         if (wait) {
             sems[n] = wait;
             stages[n] = wait_stage;
-            wait_values[n++] = 0;
+            wait_values[n++] = value;
         }
         if (ring && ring_timeline()) {
             sems[n] = ring_timeline();
@@ -331,6 +334,12 @@ const bool g_submit_thread_on = [] {
 // the last kForeignSubmit id: published after vkQueueSubmit returned.
 std::atomic<std::uint64_t> g_stream_submitted{0};
 std::atomic<std::uint64_t> g_foreign_submitted{0};
+// For the presenter's last copies that wait for their image (their SubmitJob::wait_value): how many of the game's submissions
+// had gone to the queue before each (host_gpu_queue_at_presenter).
+struct PresenterAt {
+    std::atomic<std::uint64_t> wait_value{0}, behind{0};
+};
+PresenterAt g_presenter_at[8];
 std::atomic<bool> g_timeline_on{false};  // Gpu::timeline made: set once, before any submission
 // BBHOST_LABEL_LANDING (on by default), with a timeline
 // semaphore to say when a submission has run: the command processor's labels
@@ -362,6 +371,13 @@ struct TimelineSignal {
         ti.pNext = si.pNext;
         si.pNext = &ti;
     }
+    // A presenter's copy that waits for its image: its wait's value alone (what it signals is binary).
+    void add_wait(VkSubmitInfo& si) {
+        ti.waitSemaphoreValueCount = si.waitSemaphoreCount;
+        ti.pWaitSemaphoreValues = wait_values;
+        ti.pNext = si.pNext;
+        si.pNext = &ti;
+    }
 };
 
 // One job to the queue, under its lock; a failure is kept for the command
@@ -374,12 +390,18 @@ void submit_job_now(const SubmitJob& job) {
     const std::uint64_t ring = job.xfer && rings_xfer_submit(&job.xfer, 1, job.ring_wait) ? job.ring_wait : 0;
     TimelineSignal tl;
     SubmitWaits waits;
-    waits.set(si, tl.wait_values, job.wait, job.wait_stage, ring);
+    waits.set(si, tl.wait_values, job.wait, job.wait_stage, job.wait_value, ring);
     if (job.signal) {
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &job.signal;
     }
     tl.add(si, job.serial);
+    if (job.wait_value && job.serial == ~0ull) {
+        tl.add_wait(si);
+        PresenterAt& at = g_presenter_at[job.wait_value % std::size(g_presenter_at)];
+        at.behind.store(g_stream_submitted.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        at.wait_value.store(job.wait_value, std::memory_order_release);
+    }
     VkResult r;
     {
         slow_calls::Scope timed(kSubmitLockSite);
@@ -469,7 +491,7 @@ void submit_jobs_merged(const SubmitJob* jobs, std::uint32_t n) {
     if (nx && !rings_xfer_submit(xfers, nx, ring)) ring = 0;
     TimelineSignal tl;
     SubmitWaits waits;
-    waits.set(si, tl.wait_values, first.wait, first.wait_stage, ring);
+    waits.set(si, tl.wait_values, first.wait, first.wait_stage, first.wait_value, ring);
     tl.add(si, last.serial);
     VkResult r;
     std::uint32_t fences = 0;
@@ -1558,7 +1580,7 @@ void queue_drain() {
 
 void stream_submit_job(const VkCommandBuffer* cmds, std::uint32_t ncmds, VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal,
                        VkFence fence, std::uint32_t items, std::uint64_t serial, std::uint64_t foreign_id, VkCommandBuffer xfer,
-                       std::uint64_t ring_wait) {
+                       std::uint64_t ring_wait, std::uint64_t wait_value) {
     SubmitJob job;
     job.xfer = xfer;
     job.ring_wait = ring_wait;
@@ -1566,6 +1588,7 @@ void stream_submit_job(const VkCommandBuffer* cmds, std::uint32_t ncmds, VkSemap
     for (std::uint32_t k = 0; k < ncmds && k < 2; ++k) job.cmds[k] = cmds[k];
     job.wait = wait;
     job.wait_stage = wait_stage;
+    job.wait_value = wait_value;
     job.signal = signal;
     job.fence = fence;
     job.items = items;
@@ -11499,16 +11522,11 @@ void submit_locked() {
     const VkCommandBuffer rings_cmd = staged_rings_submit_locked(&rings_xfer_cmd, &rings_wait);
     const VkCommandBuffer uploads = shadow_end_uploads_locked();
     const VkCommandBuffer cmds[2] = {uploads ? uploads : rings_cmd, g.cmd_};
-    const VkSemaphore bind_sem = shadow_bind_sparse_locked();
+    const BindSignal bind = shadow_bind_sparse_locked();
     const VkPipelineStageFlags bind_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = cmds[0] ? 2 : 1;
     si.pCommandBuffers = cmds[0] ? cmds : &g.cmd_;
-    if (bind_sem) {
-        si.waitSemaphoreCount = 1;
-        si.pWaitSemaphores = &bind_sem;
-        si.pWaitDstStageMask = &bind_stage;
-    }
     Gpu::Slot& cur = g.slots[g.slot];
     cur.serial = g.flushes;
     {
@@ -11549,8 +11567,9 @@ void submit_locked() {
         es.cmds[0] = si.pCommandBuffers[0];
         if (es.ncmds > 1) es.cmds[1] = si.pCommandBuffers[1];
         es.items = g.queued;
-        es.wait = bind_sem;
+        es.wait = bind.sem;
         es.wait_stage = bind_stage;
+        es.wait_value = bind.value;
         es.fence = cur.fence;
         es.serial = cur.serial;
         es.xfer = rings_xfer_cmd;
@@ -11563,7 +11582,9 @@ void submit_locked() {
         job.ncmds = si.commandBufferCount;
         job.cmds[0] = si.pCommandBuffers[0];
         if (job.ncmds > 1) job.cmds[1] = si.pCommandBuffers[1];
-        job.wait = bind_sem;
+        job.wait = bind.sem;
+        job.wait_stage = bind_stage;
+        job.wait_value = bind.value;
         job.fence = cur.fence;
         job.items = g.queued;
         job.serial = cur.serial;
@@ -11577,7 +11598,7 @@ void submit_locked() {
         TimelineSignal tl;
         SubmitWaits waits;
         const std::uint64_t ring = rings_xfer_cmd && rings_xfer_submit(&rings_xfer_cmd, 1, rings_wait) ? rings_wait : 0;
-        waits.set(si, tl.wait_values, bind_sem, bind_stage, ring);
+        waits.set(si, tl.wait_values, bind.sem, bind_stage, bind.value, ring);
         tl.add(si, cur.serial);
         VkResult r;
         {
@@ -11970,20 +11991,21 @@ void host_gpu_queue_lock_only() {
     g.queue_mu.lock();
 }
 
-std::uint64_t host_gpu_submit_presenter(void* cmd, void* wait, std::uint32_t wait_stage, void* signal, void* fence) {
+std::uint64_t host_gpu_submit_presenter(void* cmd, void* wait, std::uint32_t wait_stage, void* signal, void* fence, std::uint64_t wait_value) {
     if (!g_sub_running) return 0;
     if (stream_on()) {
         // Into the stream behind the frame's kEndSubmit: a job given straight
         // to bb-submit could pass a submission the recorder has not handed
         // over yet. Published with a fence (R2): this thread recorded it.
         return kForeignTicket | rec().foreign_submit(static_cast<VkCommandBuffer>(cmd), static_cast<VkSemaphore>(wait), wait_stage,
-                                                     static_cast<VkSemaphore>(signal), static_cast<VkFence>(fence));
+                                                     static_cast<VkSemaphore>(signal), static_cast<VkFence>(fence), wait_value);
     }
     SubmitJob job;
     job.cmds[0] = static_cast<VkCommandBuffer>(cmd);
     job.ncmds = 1;
     job.wait = static_cast<VkSemaphore>(wait);
     job.wait_stage = wait_stage;
+    job.wait_value = wait_value;
     job.signal = static_cast<VkSemaphore>(signal);
     job.fence = static_cast<VkFence>(fence);
     return enqueue_submit(job);
@@ -12001,6 +12023,11 @@ void host_gpu_wait_submitted(std::uint64_t ticket) {
         return;
     }
     g_sub_idle.wait(lk, [ticket] { return g_sub_submitted.load(std::memory_order_acquire) >= ticket; });
+}
+
+bool host_gpu_submitted(std::uint64_t ticket) {
+    if (ticket & kForeignTicket) return g_foreign_submitted.load(std::memory_order_acquire) >= (ticket & ~kForeignTicket);
+    return g_sub_submitted.load(std::memory_order_acquire) >= ticket;
 }
 
 void host_gpu_wait_work_submitted(std::uint64_t need) {
@@ -12025,6 +12052,24 @@ void host_gpu_wait_work_submitted(std::uint64_t need) {
             host_sleep_us(20);
         }
     }
+}
+
+bool host_gpu_submits_apart() { return g_sub_running; }
+
+bool host_gpu_queue_at_presenter(std::uint64_t wait_value) {
+    const PresenterAt& at = g_presenter_at[wait_value % std::size(g_presenter_at)];
+    if (at.wait_value.load(std::memory_order_acquire) != wait_value) return false;  // (not handed over yet)
+    if (!g.timeline) return true;
+    std::uint64_t done = 0;
+    if (vkGetSemaphoreCounterValue(g.device, g.timeline, &done) != VK_SUCCESS) return true;  // (a lost device)
+    return done >= at.behind.load(std::memory_order_relaxed);
+}
+
+bool host_gpu_queue_dry() {
+    if (!g.timeline) return true;
+    std::uint64_t done = 0;
+    if (vkGetSemaphoreCounterValue(g.device, g.timeline, &done) != VK_SUCCESS) return true;  // (a lost device)
+    return done >= stream_submitted_serial();
 }
 
 bool host_gpu_submit_for_flip(std::uint64_t need) {
