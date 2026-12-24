@@ -191,6 +191,13 @@ void away() {
     CHECK(w.rest_until > t);
     for (int i = 0; i < 10; ++i) on_time(17 * kMs);
     CHECK(w.rest_until == 0 && w.rest == 0);
+    // Well for long when one is given up on: that counts for nothing after it, the first on time ends no rest.
+    CHECK(w.well_since && t - w.well_since >= display_watch::kWell);
+    display_watch::gave_up(w, t);
+    on_time(17 * kMs);
+    CHECK(w.rest_until > t);
+    for (int i = 0; i < 65; ++i) on_time(17 * kMs);
+    CHECK(w.rest_until == 0 && w.rest == 0);
     // An image that came back to the card: the display is there.
     display_watch::gave_up(w, t);
     display_watch::came_to_card(w, t, 3 * kMs);
@@ -218,7 +225,8 @@ void kept_back() {
     CHECK(left(h, t + 61 * kMs, 0) == 0);
     h.dry = 0;
     CHECK(left(h, t, 0) == 0 && left(h, t + 61 * kMs, 0) == 0);
-    // Given up on while the card was still busy with what lay before: the rest's end does not bring the wait back to life.
+    // The program gives up on another's image while the card is still busy with what lay before: no more time for this one.
+    // (Its thread asks no further then: window.cpp, copy_image_wait.)
     Watch w;
     display_watch::late(w, t);
     CHECK(left(h, t + 1 * kMs, display_watch::card_most(w, t + 1 * kMs)) == 1 * kMs);

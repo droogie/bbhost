@@ -257,6 +257,7 @@ constexpr slow_calls::Site kCompletionsValueSite{slow_calls::kSemaphoreValue, "t
 constexpr slow_calls::Site kTimelineWaitSite{slow_calls::kWaitSemaphores, "the timeline"};
 constexpr slow_calls::Site kPresenterTicketSite{slow_calls::kSubmitted, "the presenter's copy"};
 constexpr slow_calls::Site kFrameSubmittedSite{slow_calls::kSubmitted, "the frame's submissions"};
+constexpr slow_calls::Site kHandedInSite{slow_calls::kSubmitted, "a wait for the GPU"};
 constexpr slow_calls::Site kEndInPlaceSite{slow_calls::kEndCommands, "the command processor's"};
 constexpr slow_calls::Site kBeginInPlaceSite{slow_calls::kBeginCommands, "the command processor's"};
 // A wait bounded by a timeout this short is a poll step: its time past it is what counts.
@@ -9696,13 +9697,39 @@ std::uint64_t timeline_value() {
     if (vkGetSemaphoreCounterValue(g.device, g.timeline, &v) != VK_SUCCESS) return ~0ull;
     return v;
 }
-bool timeline_wait(std::uint64_t need, std::uint64_t timeout_ns) {
+// Until the submission that brings the timeline to `need` is with the driver: false when `timeout_ns` is over before (or the
+// device lost), else `timeout_ns` is what is left of it. A wait in the driver for a value whose submission is still to come
+// waits for an act of this program's: NVIDIA's driver on Windows was seen to hold a lock of its own through one, that very
+// submission and every other thread's call queued behind it (present_reads_wait), and the submission may be long in coming -
+// bb-submit keeps a picture's copy back, with all that lies behind it, while the display has its image (SubmitJob::hold).
+bool wait_handed_in(std::uint64_t need, std::uint64_t& timeout_ns) {
+    if (stream_submitted_serial() >= need) return true;
+    slow_calls::Scope timed(kHandedInSite, poll_slack(timeout_ns));  // ends after the lock is let go
+    const std::uint64_t until = host_clock_monotonic_ns() + timeout_ns;
+    std::unique_lock<std::mutex> lk(g_sub_mu);
+    while (stream_submitted_serial() < need) {
+        const std::uint64_t now = host_clock_monotonic_ns();
+        if (now >= until || g_device_lost.load(std::memory_order_relaxed)) return false;
+        // The thread tells of every submission; of a lost device, or with submissions made in place, nobody does.
+        const std::uint64_t most = g_sub_running ? 10'000'000 : 1'000'000;
+        g_sub_idle.wait_for(lk, std::chrono::nanoseconds(std::clamp<std::uint64_t>(until - now, 1'000'000, most)));
+    }
+    const std::uint64_t now = host_clock_monotonic_ns();
+    timeout_ns = until > now ? until - now : 0;
+    return true;
+}
+// Until `need` submissions have run (true: or none will any more), or `timeout_ns` is over: the driver's wait. Where label
+// waits poll (label_landing::waits_block: on Windows) it begins only once that submission is with the driver.
+std::atomic<std::uint64_t> g_waits_ahead{0};  // those that went to the driver before their submission had
+bool timeline_wait(std::uint64_t need, std::uint64_t timeout_ns, const slow_calls::Site& site) {
     if (g_device_lost.load(std::memory_order_relaxed)) return true;
+    if (!label_landing::waits_block() && !wait_handed_in(need, timeout_ns)) return g_device_lost.load(std::memory_order_relaxed);
+    if (stream_submitted_serial() < need) g_waits_ahead.fetch_add(1, std::memory_order_relaxed);
     VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wi.semaphoreCount = 1;
     wi.pSemaphores = &g.timeline;
     wi.pValues = &need;
-    slow_calls::Scope timed(kLandingWaitSite, poll_slack(timeout_ns));
+    slow_calls::Scope timed(site, poll_slack(timeout_ns));
     return vkWaitSemaphores(g.device, &wi, timeout_ns) == VK_SUCCESS;
 }
 void landing_thread_start() {
@@ -9720,7 +9747,7 @@ void start_label_landing() {
     label_landing::Hooks h;
     h.completed = timeline_value;
     h.submitted = stream_submitted_serial;
-    h.wait = timeline_wait;
+    h.wait = [](std::uint64_t need, std::uint64_t timeout_ns) { return timeline_wait(need, timeout_ns, kLandingWaitSite); };
     h.mapped = hle_kernel_va_mapped;
     h.thread_start = landing_thread_start;
     h.reused = [](std::uint64_t va, std::uint32_t bytes, std::uint64_t epoch, label_landing::Reused* out) {
@@ -12073,7 +12100,7 @@ void host_gpu_wait_work_submitted(std::uint64_t need) {
 bool host_gpu_submits_apart() { return g_sub_running; }
 
 bool host_gpu_queue_dry() {
-    if (!g.timeline) return true;
+    if (!g.timeline || g_sub_failed.load(std::memory_order_relaxed)) return true;  // (a submission that failed is never done)
     std::uint64_t done = 0;
     if (vkGetSemaphoreCounterValue(g.device, g.timeline, &done) != VK_SUCCESS) return true;  // (a lost device)
     return done >= stream_submitted_serial();
@@ -16677,14 +16704,7 @@ void* host_gpu_timeline() { return g_timeline_on.load(std::memory_order_acquire)
 void* host_gpu_present_timeline() { return g_timeline_on.load(std::memory_order_acquire) ? g.present_timeline : VK_NULL_HANDLE; }
 std::uint32_t host_gpu_vendor_id() { return g.vendor_id; }
 bool host_gpu_wait_completed_quiet(std::uint64_t need, std::uint64_t timeout_ns) {
-    if (!g_timeline_on.load(std::memory_order_acquire)) return false;
-    if (g_device_lost.load(std::memory_order_relaxed)) return true;
-    VkSemaphoreWaitInfo wi{};
-    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-    wi.semaphoreCount = 1;
-    wi.pSemaphores = &g.timeline;
-    wi.pValues = &need;
-    return vkWaitSemaphores(g.device, &wi, timeout_ns) == VK_SUCCESS;
+    return g_timeline_on.load(std::memory_order_acquire) && timeline_wait(need, timeout_ns, kTimelineWaitSite);
 }
 void host_gpu_present_reads_locked(std::uint64_t target) {
     if (!g.slot_count) return;
@@ -16698,15 +16718,7 @@ bool host_gpu_wait_completed(std::uint64_t need, std::uint64_t timeout_ns) {
         if (landing_on()) label_landing::land_through(~0ull);
         return true;
     }
-    VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
-    wi.semaphoreCount = 1;
-    wi.pSemaphores = &g.timeline;
-    wi.pValues = &need;
-    bool done;
-    {
-        slow_calls::Scope timed(kTimelineWaitSite, poll_slack(timeout_ns));
-        done = vkWaitSemaphores(g.device, &wi, timeout_ns) == VK_SUCCESS;
-    }
+    const bool done = timeline_wait(need, timeout_ns, kTimelineWaitSite);
     if (done && landing_on()) label_landing::land_through(need);  // its labels in memory before the caller reads it
     return done;
 }
@@ -16815,7 +16827,7 @@ bool timeline_poll(std::uint64_t need, std::uint64_t timeout_ns, const slow_call
 
 // The waits for the timeline at the sites host_gpu_wait_completed_at names, by site: the waits, those whose value
 // bb-submit had not handed to the driver yet when the wait began, those that ran out, and their time (all, the
-// longest). Each waits in the driver.
+// longest).
 const char* const kTimelineSiteName[kTimelineSites] = {"stage 0's catch-up step", "a CP write behind a label", "the vblank's frame"};
 struct TimelineSiteWaits {
     std::atomic<std::uint64_t> n{0}, unsubmitted{0}, timeouts{0}, us{0}, longest_us{0};
@@ -16968,9 +16980,13 @@ bool host_gpu_wait_completed_at(int site, std::uint64_t need, std::uint64_t time
     return done;
 }
 
+namespace gpu {
+std::uint64_t timeline_waits_ahead() { return g_waits_ahead.load(std::memory_order_relaxed); }
+}  // namespace gpu
+
 std::string host_gpu_timeline_sites_report() {
     std::string out = std::string("timeline waits by site (the driver's label waits ") + (label_landing::waits_block() ? "block" : "poll") +
-                      " here):";
+                      " here; " + std::to_string(g_waits_ahead.load()) + " waits of all went to the driver before their submission had):";
     for (int k = 0; k < kTimelineSites; ++k) {
         const TimelineSiteWaits& w = g_site_waits[k];
         char b[256];

@@ -2410,9 +2410,10 @@ Copied present_copy(Picture& pic, bool try_only) {
         ++g_pstats.submits_left;
     }
     pic.t_flushed = std::chrono::steady_clock::now();
-    // The copy before this one is in the driver, before the lock is taken: under it nothing waits for the submission
-    // thread (FSR's targets made again wait for every copy, host/present_slots.h wait_all). Not where that thread keeps
-    // one back for its image: what brings the image may be a picture this thread still holds.
+    // The copy before this one is in the driver before the lock is taken, so that the few waits for the submission thread
+    // made under it - FSR's targets made again (host/present_slots.h wait_all), new pictures of the menus - hold nobody up.
+    // Not where that thread keeps one back for its image: what brings the image may be a picture this thread still holds.
+    // (Such a wait then lasts as long as the card may stand for an image.)
     if (host_gpu_submitted(g_vk.kept_ticket)) host_gpu_wait_submitted(g_vk.last_ticket);
     // Its present waits for its copy where that is the way (host/present_turns.h), and behind the ones that do. (Here:
     // whether an overlay is in the process is looked for under no lock.)

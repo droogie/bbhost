@@ -73,7 +73,9 @@ bool on();                       // BBHOST_LABEL_LANDING (default 1)
 // (block, the default but on Windows) or by reading the value and sleeping
 // between reads (poll) - the landing thread's, and a GX catch-up's
 // (host_gpu_catch_up). NVIDIA's Windows driver holds its own lock through the
-// first kind when the value waited for is still to be submitted.
+// first kind when the value waited for is still to be submitted: with poll every
+// other wait for the timeline goes to the driver only once its submission is
+// there (gpu.cpp, timeline_wait).
 bool waits_block();
 void start(const Hooks& hooks);  // the landing thread (bb-labels), once
 // At submit (under the renderer's lock): the writes submission `serial`

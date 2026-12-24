@@ -3588,6 +3588,7 @@ void stream_submit_job(const VkCommandBuffer* cmds, std::uint32_t ncmds, VkSemap
                        VkFence fence, std::uint32_t items, std::uint64_t serial, std::uint64_t foreign_id, VkCommandBuffer xfer = VK_NULL_HANDLE,
                        std::uint64_t ring_wait = 0, std::uint64_t wait_value = 0, PresenterHold hold = nullptr, std::uint64_t hold_arg = 0);
 std::uint64_t stream_submitted_serial();  // the game submissions gone to the queue: the last one's serial + 1
+std::uint64_t timeline_waits_ahead();     // the waits for the timeline that went to the driver before their submission had
 // What a submission costs on its way (recorder.cpp reports it): the command
 // buffers' begin and end, wherever they run; slot retirement and its fence
 // wait.

@@ -189,21 +189,25 @@ after that store sets such a state back to the hand-out's, and the exit
 report's `gx pool held` line counts them: whether the game ever makes such a
 request (`BBHOST_GX_POOL_HELD=0` leaves the state as the game writes it).
 
-**Timeline waits by site.** Two of the host's waits for a submission - stage
+**Timeline waits by site.** Three of the host's waits for a submission - stage
 0's catch-up step (the block reclaim's and the discard rename's, a submission
-at a time) and a command processor write that waits for a label - wait in the
-driver for a value the command processor has handed over, which the thread
-that submits may not have handed to the driver yet; NVIDIA's Windows driver
-holds its lock through such a wait, and the submit for that very value waits
-behind it until the wait runs out (50 ms, 2 s). The exit report counts
-each site's waits (`gpu: timeline waits by site`): how many, how many began
-before their value was with the driver, ran out, their time and the longest.
-On an RTX 4070 under Linux (five places, 4.8 min) stage 0's step waited 6,356
-times, 496 of them for a value not yet with the driver, 4.8 s in all, 28 ms at
-most; on an RTX 3070 Ti Laptop GPU under Windows, in three long runs, 54,350,
-51,195 and 52,313 times, 15, 8 and 16 of them for a value not yet with the
-driver, none running out, the longest 17.8, 21.8 and 18.8 ms. No command
-processor write waited in either: the driver's own wait is right there too.
+at a time), a command processor write that waits for a label, and a flip's for
+its frame - may begin before the thread that submits has handed that
+submission to the driver. NVIDIA's Windows driver was seen to hold its lock
+through a wait for a value still to be submitted, and the submit for that very
+value waits behind it until the wait runs out. So where label waits poll (on
+Windows), every wait for the timeline waits on the host's side until the
+submission is with the driver, and in the driver for the GPU alone: also while
+`bb-submit` keeps a picture's copy back for its image, with all that lies
+behind it. The exit report counts each site's waits (`gpu: timeline waits by
+site`): how many, how many began before their value was with the driver, ran
+out, their time and the longest; and how many of all waits went to the driver
+before their submission had. On an RTX 4070 under Linux (five places, 4.8 min)
+stage 0's step waited 6,356 times, 496 of them for a value not yet with the
+driver, 4.8 s in all, 28 ms at most; on an RTX 3070 Ti Laptop GPU under
+Windows, in three long runs, 54,350, 51,195 and 52,313 times, 15, 8 and 16 of
+them for a value not yet with the driver, none running out, the longest 17.8,
+21.8 and 18.8 ms. No command processor write waited in either.
 
 **Recording.** The command processor leaves the Vulkan calls to a thread of
 its own, `bb-record`. Each draw goes into a packet, and most of its other

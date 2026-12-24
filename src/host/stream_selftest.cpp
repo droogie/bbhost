@@ -24,7 +24,9 @@
 // ways; timestamps; submissions and flushes at random points; the
 // presenter's path (host_gpu_submit_presenter: two submissions on a pool of
 // their own joined by a semaphore, the first copying what the game's last
-// submission wrote); a temporary buffer and image used and then destroyed
+// submission wrote - and kept back now and then, as while the display has its
+// image, with a submission of the game's behind it: a wait for that one runs
+// out until the copy is let go); a temporary buffer and image used and then destroyed
 // through the deferred lists. Every array handed to rec() or a packet is
 // overwritten with 0xCD right after the call: a record that kept a pointer
 // would replay garbage.
@@ -33,15 +35,18 @@
 // appended to the stream, a submission's end and begin, a store fence.
 
 #include "host/gpu_internal.h"
+#include "host/label_landing.h"
 #include "host/shaders/stream_selftest.spv.h"
 #include "host/shaders/stream_selftest_frag.spv.h"
 #include "host/shaders/stream_selftest_vert.spv.h"
 #include "host/stream_ops.h"
 
 #include "core/host_clock.h"
+#include "core/portable.h"
 #include "log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
@@ -134,7 +139,7 @@ constexpr Way kWays[] = {
 };
 
 struct RoundStats {
-    std::uint64_t steps = 0, submits = 0, flushes = 0, foreign = 0;
+    std::uint64_t steps = 0, submits = 0, flushes = 0, foreign = 0, kept = 0;
     std::uint64_t differences = 0;
     std::uint64_t occ_unresolved = 0, ts_unavailable = 0, ts_backwards = 0;
 };
@@ -755,6 +760,38 @@ struct Arm {
         rec().write_timestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r.ts_pool, ts_used++);
     }
 
+    // A presenter's copy kept back on the submission thread (host/gpu.h
+    // PresenterHold) until it is let go; 200 ms at most.
+    struct Kept {
+        std::atomic<bool> go{false}, over{false};
+        static void hold(std::uint64_t arg) {
+            Kept& k = *reinterpret_cast<Kept*>(arg);
+            for (int i = 0; i < 200 && !k.go.load(std::memory_order_acquire); ++i) host_sleep_us(1000);
+            k.over.store(true, std::memory_order_release);
+        }
+    };
+    // The game's next submission lies behind it, and a wait for that runs out
+    // while it is kept back - in the driver only where label waits block.
+    void behind(Kept& kept) {
+        begin_recording_locked();
+        fill();
+        full_barrier(s);
+        const std::uint64_t need = g.flushes + 1;
+        submit_locked();
+        ++st.submits;
+        const bool ran = host_gpu_wait_completed(need, 3'000'000);
+        if (ran && !kept.over.load(std::memory_order_acquire)) {
+            host_log("stream selftest: a submission ran ahead of the presenter's copy that is kept back before it");
+            failed = true;
+        }
+        kept.go.store(true, std::memory_order_release);
+        if (!ran && !host_gpu_wait_completed(need, 10'000'000'000ull)) {
+            host_log("stream selftest: the submission behind a copy kept back and let go never ran");
+            failed = true;
+        }
+        ++st.kept;
+    }
+
     // The presenter's path: the game's submission first, then a command
     // buffer recorded on this thread that copies what it wrote, signalling a
     // semaphore a second one waits for with a fence.
@@ -780,9 +817,14 @@ struct Arm {
         vkEndCommandBuffer(r.fcmd[0]);
         vkBeginCommandBuffer(r.fcmd[1], &bi);
         vkEndCommandBuffer(r.fcmd[1]);
-        const std::uint64_t t1 = host_gpu_submit_presenter(r.fcmd[0], nullptr, 0, r.fsem, nullptr);
+        Kept kept;
+        const bool keep = rng.below(2) && host_gpu_submits_apart();
+        const std::uint64_t t1 = host_gpu_submit_presenter(r.fcmd[0], nullptr, 0, r.fsem, nullptr, keep ? Kept::hold : nullptr,
+                                                           reinterpret_cast<std::uint64_t>(&kept));
         const std::uint64_t t2 =
             t1 ? host_gpu_submit_presenter(r.fcmd[1], r.fsem, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, nullptr, r.ffence) : 0;
+        std::copy_n(m.buf[0].begin() + src, 256, m.buf[kF].begin() + dst);
+        if (keep) behind(kept);
         if (t2) {
             host_gpu_wait_submitted(t2);
         } else {
@@ -810,7 +852,6 @@ struct Arm {
         }
         vkResetFences(g.device, 1, &r.ffence);
         vkResetCommandPool(g.device, r.fpool, 0);
-        std::copy_n(m.buf[0].begin() + src, 256, m.buf[kF].begin() + dst);
         ++st.foreign;
     }
 
@@ -1175,6 +1216,7 @@ int host_gpu_stream_selftest(int rounds) {
                 st.submits = ws.submits;
                 st.flushes = ws.flushes;
                 st.foreign = ws.foreign;
+                st.kept = ws.kept;
             }
             st.differences += ws.differences;
             st.occ_unresolved += ws.occ_unresolved;
@@ -1185,12 +1227,12 @@ int host_gpu_stream_selftest(int rounds) {
         failed_rounds += ok ? 0 : 1;
         ops += c1.ops - c0.ops;
         host_log("stream selftest: round %d/%d seed 0x%llx %s (%llu steps; threaded: %llu ops in %llu blocks, %llu draws, %llu submits, "
-                 "%llu flushes, %llu presenter submissions, %llu drains)",
+                 "%llu flushes, %llu presenter submissions, %llu of them kept back, %llu drains)",
                  round, rounds, static_cast<unsigned long long>(seed), ok ? "ok" : "FAILED", static_cast<unsigned long long>(st.steps),
                  static_cast<unsigned long long>(c1.ops - c0.ops), static_cast<unsigned long long>(c1.blocks - c0.blocks),
                  static_cast<unsigned long long>(c1.draws - c0.draws), static_cast<unsigned long long>(c1.submits - c0.submits),
                  static_cast<unsigned long long>(st.flushes), static_cast<unsigned long long>(st.foreign),
-                 static_cast<unsigned long long>(c1.drains - c0.drains));
+                 static_cast<unsigned long long>(st.kept), static_cast<unsigned long long>(c1.drains - c0.drains));
         total.differences += st.differences;
         total.occ_unresolved += st.occ_unresolved;
         total.ts_unavailable += st.ts_unavailable;
@@ -1213,7 +1255,12 @@ int host_gpu_stream_selftest(int rounds) {
              static_cast<unsigned long long>(held.left_out));
     if (g.ok && !failed_rounds) host_log("%s", benchmark(r).c_str());
     host_log("%s", recorder_report().c_str());
-    const bool pass = g.ok && !failed_rounds && !validation;
+    // Where label waits poll no wait goes to the driver for a submission that is not there yet (gpu.cpp, timeline_wait).
+    const std::uint64_t ahead = timeline_waits_ahead();
+    const bool waits_right = label_landing::waits_block() || !ahead;
+    host_log("stream selftest: %llu waits went to the driver before their submission had (label waits %s%s)",
+             static_cast<unsigned long long>(ahead), label_landing::waits_block() ? "block" : "poll", waits_right ? "" : ": NONE may");
+    const bool pass = g.ok && !failed_rounds && !validation && waits_right;
     host_log("stream selftest: %s", pass ? "pass" : "FAIL");
     return pass ? 0 : 1;
 }
