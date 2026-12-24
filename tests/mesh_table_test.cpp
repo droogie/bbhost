@@ -381,6 +381,114 @@ void at_once() {
     CHECK(mesh_table::counts().kept == a.kept);
 }
 
+// An index buffer that outlives most of the vertex buffers drawn with it: their meshes go, those of the others stay.
+void outlived() {
+    struct Vertices {
+        Memory m;
+        BufferEntry e;
+    };
+    const auto fresh = [](Vertices& v) {
+        made(v.e, v.m, kWords * 4);
+        fill_vertices(v.m, 0, v.e.number);
+    };
+    const mesh_table::Counts a = mesh_table::counts();
+    Memory im;
+    BufferEntry i;
+    fill_indices(im, 0, 0, false);
+    made(i, im, kWords * 4);
+    std::vector<std::unique_ptr<Vertices>> stay;
+    std::vector<const mesh_runs::Mesh*> meshes;
+    for (int k = 0; k < 12; ++k) {
+        stay.push_back(std::make_unique<Vertices>());
+        fresh(*stay.back());
+        CHECK(!mesh_table::find(draw_of(i, stay.back()->e)));
+    }
+    mesh_thread::settle();
+    for (const auto& v : stay) meshes.push_back(mesh_table::find(draw_of(i, v->e)));
+    ended(stay[0]->e);  // (... of which one has ended, and the draws before its end are still to come)
+    const auto all_there = [&] {
+        for (std::size_t k = 0; k < stay.size(); ++k) CHECK(meshes[k] && mesh_table::find(draw_of(i, stay[k]->e)) == meshes[k] && is_of(*meshes[k], stay[k]->e.number));
+    };
+    Rng g(11);
+    Vertices come;
+    constexpr u32 kCome = 2400;
+    u64 most = 0;
+    for (u32 k = 0; k < kCome; ++k) {
+        fresh(come);
+        mesh_table::Draw d = draw_of(i, come.e);
+        if (k % 3 == 1) d.position.buffer = &stay[1 + g.below(11)]->e;  // the part's alone goes
+        if (k % 3 == 2) d.part = {}, d.field = {};                      // the mesh is of one part
+        CHECK(!mesh_table::find(d));
+        if (g.below(4)) {
+            mesh_thread::settle();
+            CHECK(mesh_table::find(d));
+        }
+        ended(come.e);
+        taken_back(come.e);
+        most = std::max(most, mesh_table::counts().kept - a.kept);
+        if (k % 100 == 0) all_there();
+    }
+    mesh_thread::settle();
+    all_there();
+    const mesh_table::Counts b = mesh_table::counts();
+    CHECK(b.asked == a.asked + 12 + kCome && b.swept > a.swept + kCome - 260 && b.swept < a.swept + kCome);
+    CHECK(most <= 256 && most > 128);
+    // One that ends when it is due: with all it has.
+    const auto fill = [&] {
+        for (u32 k = 0; k < 256; ++k) {
+            mesh_table::Draw d = draw_of(i, stay[1]->e);
+            d.at = 6 * (k + 1);
+            d.count = 3;
+            CHECK(!mesh_table::find(d));
+        }
+        mesh_thread::settle();
+    };
+    ended(i);
+    taken_back(i);
+    CHECK(mesh_table::counts().kept == a.kept && mesh_table::counts().bytes == a.bytes);
+    made(i, im, kWords * 4);
+    fill();
+    ended(i);
+    taken_back(i);
+    CHECK(mesh_table::counts().kept == a.kept && mesh_table::counts().swept == b.swept);
+    // One whose meshes are all alive is looked through at twice as many each time, not at every new one.
+    made(i, im, kWords * 4);
+    fill();
+    taken_back(come.e);  // (... is swept of nothing)
+    std::vector<const mesh_runs::Mesh*> before;
+    for (u32 round = 0; round < 2; ++round) {
+        for (u32 k = 0; k < 256; ++k) {
+            mesh_table::Draw d = draw_of(i, stay[1]->e);
+            d.at = 6 * (k + 1);
+            d.count = 3;
+            const mesh_runs::Mesh* const m = mesh_table::find(d);
+            CHECK(m);
+            if (!round) before.push_back(m);
+            else CHECK(m == before[k]);
+        }
+        if (!round) taken_back(come.e);
+    }
+    CHECK(mesh_table::counts().swept == b.swept);
+    // ... and once it has gathered twice as many, others' that are gone go again. (Entries given back that no other has taken.)
+    std::vector<std::unique_ptr<BufferEntry>> once;
+    most = 0;
+    for (u32 k = 0; k < 700; ++k) {
+        once.push_back(std::make_unique<BufferEntry>());
+        made(*once.back(), come.m, kWords * 4);
+        CHECK(!mesh_table::find(draw_of(i, *once.back())));
+        mesh_thread::settle();
+        most = std::max(most, mesh_table::counts().kept - a.kept);
+        ended(*once.back());
+        taken_back(*once.back());
+    }
+    const u64 now = mesh_table::counts().swept - b.swept;
+    CHECK(now >= 510 && now < 700);  // (as many at a time as there are that live)
+    CHECK(most >= 512 && most <= 514);  // (... and the one being given back)
+    ended(i);
+    taken_back(i);
+    CHECK(mesh_table::counts().kept == a.kept);
+}
+
 // ---- all of them at once
 
 struct Slot {  // a mesh's two entries, and what the game says about them
@@ -391,6 +499,7 @@ struct Slot {  // a mesh's two entries, and what the game says about them
 
 void threads(int ms) {
     constexpr int kSlots = 6;
+    const u64 swept = mesh_table::counts().swept;
     std::vector<std::unique_ptr<Slot>> slots;
     std::mutex game;  // (the entries' making and ending, as the table's lock)
     const auto fresh = [&](Slot& s, Rng& g) {
@@ -408,6 +517,16 @@ void threads(int ms) {
         slots.push_back(std::make_unique<Slot>());
         fresh(*slots.back(), start);
     }
+    Memory every_im;  // the indices of an index buffer that is there all along, drawn with any slot's vertices
+    BufferEntry every;
+    fill_indices(every_im, 0, 0, false);
+    {
+        std::lock_guard<std::mutex> lk(game);
+        const u64 number = g_numbers;
+        made(every, every_im, kWords * 4);
+        every.number = ~u64{0};
+        g_numbers = number;
+    }
     std::atomic<bool> stop{false};
     std::atomic<u64> right{0}, none{0}, rounds{0};
     std::vector<std::thread> all;
@@ -421,7 +540,7 @@ void threads(int ms) {
                 const auto usable = [](u32 w) { return gxvk::entry_state(w) == gxvk::kEntryMade || gxvk::entry_state(w) == gxvk::kEntryPlaced; };
                 if (!usable(wi) || !usable(wv)) continue;
                 const u64 number = s.v.number.load(std::memory_order_relaxed);
-                const mesh_runs::Mesh* const m = mesh_table::find(draw_of(s.i, s.v));
+                const mesh_runs::Mesh* const m = mesh_table::find(draw_of(g.below(3) ? s.i : every, s.v));
                 if (!m) {
                     none.fetch_add(1, std::memory_order_relaxed);
                     continue;
@@ -471,10 +590,13 @@ void threads(int ms) {
         ended(s->i);
         taken_back(s->i);
     }
+    ended(every);
+    taken_back(every);
     const mesh_table::Counts c = mesh_table::counts();
     std::printf("mesh_table_test: %llu draws had their mesh, %llu not yet; %llu buffers came and went; %s\n", static_cast<unsigned long long>(right.load()),
                 static_cast<unsigned long long>(none.load()), static_cast<unsigned long long>(rounds.load()), mesh_table::report().c_str());
     CHECK(right > 1000 && rounds > 50 && c.ended > 0);
+    CHECK(rounds < 1000 || c.swept > swept);
     CHECK(c.kept == 0 && c.bytes == 0 && c.pieces == 0);
     CHECK(c.made + c.whole + c.ended == c.asked);
 }
@@ -488,6 +610,7 @@ int main() {
     refused();
     ends_while_read();
     at_once();
+    outlived();
     threads(1500);
     if (g_fail) std::printf("mesh_table_test: %d failures\n", g_fail.load());
     return g_fail ? 1 : 0;

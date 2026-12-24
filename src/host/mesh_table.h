@@ -15,7 +15,8 @@
 //
 // Draws ask on the pool's threads, which hold the caches shared (host/cache_rw.h), and on the command processor's. That one
 // alone takes buffers back, the pool's draws shut out, and with an index buffer its meshes: what find() returned is good for
-// as long as the draw that asked holds the caches.
+// as long as the draw that asked holds the caches. An index buffer can outlive many vertex buffers drawn with it; once it has
+// gathered some hundreds of meshes, those whose vertex buffers are gone go too.
 #include "host/mesh_runs.h"
 
 #include <cstddef>
@@ -47,7 +48,8 @@ struct Draw {
 // The draw's mesh. Null: it is drawn whole - its mesh is still to be made, or cannot be cut.
 const mesh_runs::Mesh* find(const Draw& d);
 
-// The entry is being taken back: its meshes go. The command processor's, the pool's draws shut out.
+// The entry of an index or a vertex buffer is being taken back: its meshes go. The command processor's, the pool's draws shut
+// out.
 void forget(gxvk::BufferEntry& e);
 
 // How the bytes are read, copied from where the game keeps them: false where nothing is mapped (host_read_safe). Set before
@@ -57,6 +59,7 @@ void read_with(Read read);
 
 struct Counts {
     std::uint64_t asked = 0, made = 0, whole = 0, ended = 0;   // cut; not to be cut; whose buffers had ended meanwhile
+    std::uint64_t swept = 0;                                   // of any of these, let go for their vertex buffers' end
     std::uint64_t triangles = 0, pieces = 0, bytes = 0, ns = 0;  // of the meshes cut so far; of those kept now; the maker's time
     std::uint64_t kept = 0;
 };

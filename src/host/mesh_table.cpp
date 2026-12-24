@@ -55,9 +55,10 @@ struct Node {
 };
 
 constexpr std::uint32_t kBucketBits = 6;
+constexpr std::uint32_t kSweepFrom = 256;  // meshes of one index buffer, before those of ended vertex buffers are looked for
 
 struct Tally {
-    std::atomic<std::uint64_t> asked{0}, made{0}, whole{0}, ended{0}, triangles{0}, pieces{0}, bytes{0}, ns{0}, kept{0};
+    std::atomic<std::uint64_t> asked{0}, made{0}, whole{0}, ended{0}, swept{0}, triangles{0}, pieces{0}, bytes{0}, ns{0}, kept{0};
 };
 Tally g_n;
 std::atomic<Read> g_read{&host_read_safe};
@@ -197,7 +198,59 @@ Source source_of(const gxvk::BufferEntry* e) {
 
 struct Meshes {
     std::atomic<Node*> bucket[1u << kBucketBits] = {};
+    std::atomic<std::uint32_t> nodes{0}, sweep_at{kSweepFrom};  // in all of them; as many as that, and it is swept
 };
+
+namespace {
+
+std::mutex g_due_mu;
+std::vector<gxvk::BufferEntry*> g_due;  // under it: the index buffers to sweep (an entry's memory is never given back)
+std::atomic<bool> g_any_due{false};
+
+// Whether the buffer is no more: its entry given back, or another's by now. (One that has only ended may still be bound for
+// the draws before its end.)
+bool gone(const Source& s) {
+    return gxvk::entry_state(s.entry->word.load(std::memory_order_acquire)) == gxvk::kEntryFree ||
+           s.entry->number.load(std::memory_order_relaxed) != s.number;
+}
+
+// The meshes of vertex buffers that are gone, out of the index buffers that have gathered many: one that outlives its vertex
+// buffers would keep them all, and every search would pass by them. At twice as many as were left, again.
+void sweep() {
+    std::vector<gxvk::BufferEntry*> due;
+    {
+        std::lock_guard<std::mutex> lk(g_due_mu);
+        due.swap(g_due);
+        g_any_due.store(false, std::memory_order_relaxed);
+    }
+    for (gxvk::BufferEntry* const e : due) {
+        Meshes* const of = e->meshes.load(std::memory_order_acquire);
+        if (!of) continue;  // (ended itself meanwhile)
+        std::uint32_t left = 0;
+        for (std::atomic<Node*>& b : of->bucket) {
+            Node* first = nullptr;
+            Node** end = &first;
+            for (Node* n = b.load(std::memory_order_acquire); n;) {
+                Node* const next = n->next;
+                if (gone(n->position) || (n->key.field.bytes && gone(n->part))) {
+                    let_go(n);
+                    g_n.swept.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    *end = n;
+                    end = &n->next;
+                    ++left;
+                }
+                n = next;
+            }
+            *end = nullptr;
+            b.store(first, std::memory_order_release);
+        }
+        of->nodes.store(left, std::memory_order_relaxed);
+        of->sweep_at.store(std::max(kSweepFrom, 2 * left), std::memory_order_relaxed);
+    }
+}
+
+}  // namespace
 
 const mesh_runs::Mesh* find(const Draw& d) {
     Key k;
@@ -210,7 +263,8 @@ const mesh_runs::Mesh* find(const Draw& d) {
         k.field = d.field;
         k.part = {d.part.buffer->number.load(std::memory_order_relaxed), d.part.at, d.part.stride};
     }
-    const std::uint32_t b = (d.at / 2) * 0x9e3779b1u >> (32 - kBucketBits);
+    // (By its vertices too: those of many vertex buffers may lie at one place of an index buffer.)
+    const std::uint32_t b = ((d.at / 2) * 0x9e3779b1u ^ static_cast<std::uint32_t>(k.position.buffer) * 0x85ebca6bu) >> (32 - kBucketBits);
     Meshes* of = d.indices->meshes.load(std::memory_order_acquire);
     if (!of) {
         auto* const first = new Meshes;
@@ -237,21 +291,28 @@ const mesh_runs::Mesh* find(const Draw& d) {
         }
     }
     g_n.asked.fetch_add(1, std::memory_order_relaxed);
+    if (of->nodes.fetch_add(1, std::memory_order_relaxed) + 1 == of->sweep_at.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lk(g_due_mu);
+        g_due.push_back(d.indices);
+        g_any_due.store(true, std::memory_order_relaxed);
+    }
     mesh_thread::later(&make, n);
     return nullptr;
 }
 
 void forget(gxvk::BufferEntry& e) {
-    Meshes* const of = e.meshes.exchange(nullptr, std::memory_order_acquire);
-    if (!of) return;
-    for (std::atomic<Node*>& b : of->bucket) {
-        for (Node* n = b.load(std::memory_order_acquire); n;) {
-            Node* const next = n->next;
-            let_go(n);
-            n = next;
+    if (Meshes* const of = e.meshes.exchange(nullptr, std::memory_order_acquire)) {
+        for (std::atomic<Node*>& b : of->bucket) {
+            for (Node* n = b.load(std::memory_order_acquire); n;) {
+                Node* const next = n->next;
+                let_go(n);
+                n = next;
+            }
         }
+        delete of;
     }
-    delete of;
+    // (Here, where the pool's draws are shut out; and no vertex buffer is ever gone but by this.)
+    if (g_any_due.load(std::memory_order_relaxed)) sweep();
 }
 
 void read_with(Read read) { g_read.store(read, std::memory_order_relaxed); }
@@ -263,6 +324,7 @@ Counts counts() {
     c.made = of(g_n.made);
     c.whole = of(g_n.whole);
     c.ended = of(g_n.ended);
+    c.swept = of(g_n.swept);
     c.triangles = of(g_n.triangles);
     c.pieces = of(g_n.pieces);
     c.bytes = of(g_n.bytes);
@@ -280,12 +342,12 @@ std::string report() {
         for (const auto& [why, n] : g_whys) whys += (whys.empty() ? " (" : ", ") + why + " " + std::to_string(n);
     }
     if (!whys.empty()) whys += ")";
-    char b[512];
+    char b[640];
     std::snprintf(b, sizeof b,
                   "meshes in runs of %u triangles: %llu asked for, %llu cut (%.1f M triangles, %.1f ms of bb-meshes' time), %llu drawn whole%s; "
-                  "%llu kept now, %.1f MiB, %llu pieces",
+                  "%llu let go for their vertex buffers' end, %llu kept now, %.1f MiB, %llu pieces",
                   mesh_runs::kRun, static_cast<ull>(c.asked), static_cast<ull>(c.made), static_cast<double>(c.triangles) / 1e6,
-                  static_cast<double>(c.ns) / 1e6, static_cast<ull>(c.whole + c.ended), whys.c_str(), static_cast<ull>(c.kept),
+                  static_cast<double>(c.ns) / 1e6, static_cast<ull>(c.whole + c.ended), whys.c_str(), static_cast<ull>(c.swept), static_cast<ull>(c.kept),
                   static_cast<double>(c.bytes) / (1 << 20), static_cast<ull>(c.pieces));
     return b;
 }
