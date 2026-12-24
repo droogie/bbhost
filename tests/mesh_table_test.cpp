@@ -5,6 +5,7 @@
 #include "host/cache_rw.h"
 #include "host/gxvk_table.h"
 #include "host/mesh_table.h"
+#include "host/mesh_thread.h"
 
 #include <atomic>
 #include <chrono>
@@ -151,7 +152,7 @@ void steps() {
     const mesh_table::Draw d = draw_of(p.i, p.v);
     const mesh_table::Counts c0 = mesh_table::counts();
     CHECK(!mesh_table::find(d));
-    mesh_table::settle();
+    mesh_thread::settle();
     const mesh_runs::Mesh* const m = mesh_table::find(d);
     CHECK(m && is_of(*m, p.v.number) && mesh_table::find(d) == m);
     CHECK(mesh_table::counts().asked == c0.asked + 1 && mesh_table::counts().made == c0.made + 1 && mesh_table::counts().kept == c0.kept + 1);
@@ -170,7 +171,7 @@ void steps() {
     others[7].field = {1, 1, 0, 8};
     others[8].field = {};
     for (const mesh_table::Draw& o : others) CHECK(!mesh_table::find(o));
-    mesh_table::settle();
+    mesh_thread::settle();
     std::vector<const mesh_runs::Mesh*> got;
     for (const mesh_table::Draw& o : others) {
         const mesh_runs::Mesh* const g = mesh_table::find(o);
@@ -191,7 +192,7 @@ void steps() {
             many[k] = mesh_table::find(small);
             CHECK(!many[k] == !round);
         }
-        mesh_table::settle();
+        mesh_thread::settle();
     }
     for (u32 k = 0; k < many.size(); ++k) CHECK(many[k] && many[k]->pieces.size() >= 1 && std::fabs(many[k]->whole[0].middle[1] - static_cast<float>(k)) < 1.6f);
 
@@ -200,7 +201,7 @@ void steps() {
     mesh_table::Draw placed = d;
     placed.count -= 6;
     CHECK(!mesh_table::find(placed));
-    mesh_table::settle();
+    mesh_thread::settle();
     CHECK(mesh_table::find(placed));
 
     // Another vertex buffer in the same entry, of the same generation: another mesh.
@@ -211,7 +212,7 @@ void steps() {
     fill_vertices(p.vm, 0, was + 1000);
     made(p.v, p.vm, kWords * 4);
     CHECK(!mesh_table::find(d));
-    mesh_table::settle();
+    mesh_thread::settle();
     const mesh_runs::Mesh* const n = mesh_table::find(d);
     CHECK(n && n != m && is_of(*n, was + 1000));
 
@@ -222,7 +223,7 @@ void steps() {
           mesh_table::counts().pieces == c0.pieces);
     made(p.i, p.im, kWords * 4);
     CHECK(!mesh_table::find(d));
-    mesh_table::settle();
+    mesh_thread::settle();
     CHECK(mesh_table::find(d));
     ended(p.i);
     taken_back(p.i);
@@ -237,7 +238,7 @@ void refused() {
     const auto whole = [&](const mesh_table::Draw& d) {
         const mesh_table::Counts a = mesh_table::counts();
         CHECK(!mesh_table::find(d));
-        mesh_table::settle();
+        mesh_thread::settle();
         const bool none = !mesh_table::find(d);
         const mesh_table::Counts b = mesh_table::counts();
         CHECK(none == (b.kept == a.kept));
@@ -282,7 +283,7 @@ void refused() {
         const mesh_table::Counts a = mesh_table::counts();
         g_unmapped = m;
         CHECK(!mesh_table::find(o));
-        mesh_table::settle();
+        mesh_thread::settle();
         g_unmapped = nullptr;
         CHECK(!mesh_table::find(o) && mesh_table::counts().ended == a.ended + 1 && mesh_table::counts().whole == a.whole);
     }
@@ -290,7 +291,7 @@ void refused() {
     o.count -= 3;
     const mesh_table::Counts a = mesh_table::counts();
     CHECK(!mesh_table::find(o));
-    mesh_table::settle();
+    mesh_thread::settle();
     CHECK(!mesh_table::find(o) && mesh_table::counts().ended == a.ended + 1);
     const std::string r = mesh_table::report();
     CHECK(r.find("an index past the vertices") != std::string::npos && r.find("a buffer of it had ended") != std::string::npos);
@@ -333,13 +334,13 @@ void ends_while_read() {
                 CHECK(!mesh_table::find(draw_of(p.i, p.v)));
                 // (Its entry given back while the mesh is made: the mesh goes when the maker is done with it.)
                 if (back) taken_back(p.i);
-                mesh_table::settle();
+                mesh_thread::settle();
                 g_between = nullptr;
                 thrown += mesh_table::counts().ended == a.ended + 1;
                 CHECK(mesh_table::counts().kept == a.kept && mesh_table::counts().made == a.made);
                 if (!back) {
                     CHECK(!mesh_table::find(draw_of(p.i, p.v)));
-                    mesh_table::settle();
+                    mesh_thread::settle();
                     taken_back(p.i);
                 }
             }
@@ -373,7 +374,7 @@ void at_once() {
         });
     }
     for (std::thread& t : all) t.join();
-    mesh_table::settle();
+    mesh_thread::settle();
     CHECK(mesh_table::counts().asked == a.asked + kDraws && mesh_table::counts().made == a.made + kDraws);
     ended(p.i);
     taken_back(p.i);
@@ -465,7 +466,7 @@ void threads(int ms) {
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
     stop = true;
     for (std::thread& t : all) t.join();
-    mesh_table::settle();
+    mesh_thread::settle();
     for (std::unique_ptr<Slot>& s : slots) {
         ended(s->i);
         taken_back(s->i);

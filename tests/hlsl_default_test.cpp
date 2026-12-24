@@ -122,6 +122,7 @@ int main() {
     CHECK(gcn::hlsl_interface_diff(plain.spirv, second.spirv).empty());
     std::vector<std::uint32_t> behind;
     CHECK(hlsl_lift_of(second.spirv, behind) && behind == plain.spirv);  // a refused pipeline is built from the lift
+    CHECK(hlsl_arithmetic_of(second.spirv) == plain.spirv && hlsl_arithmetic_of(plain.spirv) == plain.spirv);
     CHECK(g_hlsl.cached.load() == 1 && g_hlsl.taken.load() == 1);
     // BBHOST_HLSL_DUMP=1: the module's HLSL under the lift's hash.
     char name[40];
@@ -205,6 +206,7 @@ int main() {
     CHECK(edited.ok() && edited.spirv != plain.spirv);
     CHECK(g_hlsl_overrides.taken.load() == 1);
     CHECK(gcn::hlsl_interface_diff(plain.spirv, edited.spirv).empty());
+    CHECK(hlsl_lift_of(edited.spirv, behind) && behind == plain.spirv && hlsl_arithmetic_of(edited.spirv).empty());  // (it may do otherwise)
     const gcn::LiftResult x_lift = gcn::lift_pixel_shader(x.prog, x.o, x.ref);
     hlsl_name_next("c0ffee02");
     (void)lift_cached(false, x.prog, x.o, x.ref);
@@ -214,6 +216,7 @@ int main() {
     const gcn::LiftResult x_now = lift_cached(false, x.prog, x.o, x.ref);
     CHECK(g_hlsl_overrides.refused.load() == 1);
     CHECK(x_now.ok() && x_now.spirv != x_lift.spirv);  // refused: DXC's module of the lift, from the cache
+    CHECK(hlsl_arithmetic_of(x_now.spirv) == x_lift.spirv);
     hlsl_name_next("c0ffee02", salt_x);
     (void)lift_cached(false, x.prog, x.o, x.ref);
     CHECK(g_hlsl_overrides.refused.load() == 1);  // decided once a run

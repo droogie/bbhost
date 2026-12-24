@@ -144,6 +144,11 @@ void hlsl_set_folders(const std::string& bbhost_dir);
 // instead (render.cpp create_gfx_pipeline, gpu.cpp's compute pipelines): the
 // draw or dispatch is never skipped for it.
 bool hlsl_lift_of(const std::vector<std::uint32_t>& module, std::vector<std::uint32_t>& lift);
+// The words to read what a stage works out from (host/vertex_affine.h): the
+// lift's where `module` is DXC's of one, else the module's own. Empty where it
+// is an edited shader's, which may work out something else than the lift it
+// stands for, and where the lift is not to be had any more.
+std::vector<std::uint32_t> hlsl_arithmetic_of(const std::vector<std::uint32_t>& module);
 // Such a refusal (`what` was being built), with the number of stages built
 // from their lifts instead and whether the driver took that; counted by
 // `what` in the exit report's HLSL line.

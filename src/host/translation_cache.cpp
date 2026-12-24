@@ -1044,18 +1044,16 @@ void hlsl_remember_lift(const std::vector<std::uint32_t>& dxc_module, const Key*
     std::lock_guard<std::mutex> lk(g_hlsl_lift_of.mu);
     g_hlsl_lift_of.by_module.insert_or_assign(id, std::move(from));
 }
-}  // namespace
-
-bool hlsl_lift_of(const std::vector<std::uint32_t>& module, std::vector<std::uint32_t>& lift) {
+bool hlsl_from(const std::vector<std::uint32_t>& module, HlslLiftOf::From& from) {  // false: not one of DXC's
     if (!hlsl_on() || module.empty()) return false;
-    HlslLiftOf::From from;
-    {
-        const Key id = module_identity(module);
-        std::lock_guard<std::mutex> lk(g_hlsl_lift_of.mu);
-        const auto it = g_hlsl_lift_of.by_module.find(id);
-        if (it == g_hlsl_lift_of.by_module.end()) return false;
-        from = it->second;
-    }
+    const Key id = module_identity(module);
+    std::lock_guard<std::mutex> lk(g_hlsl_lift_of.mu);
+    const auto it = g_hlsl_lift_of.by_module.find(id);
+    if (it == g_hlsl_lift_of.by_module.end()) return false;
+    from = it->second;
+    return true;
+}
+bool hlsl_lift_from(HlslLiftOf::From& from, std::vector<std::uint32_t>& lift) {
     if (!from.cached) {
         lift = std::move(from.words);
         return !lift.empty();
@@ -1064,6 +1062,20 @@ bool hlsl_lift_of(const std::vector<std::uint32_t>& module, std::vector<std::uin
     if (!lookup(from.lift_key, [&](Reader& r) { return read_lift(r, l); }) || !l.ok()) return false;
     lift = std::move(l.spirv);
     return true;
+}
+}  // namespace
+
+bool hlsl_lift_of(const std::vector<std::uint32_t>& module, std::vector<std::uint32_t>& lift) {
+    HlslLiftOf::From from;
+    return hlsl_from(module, from) && hlsl_lift_from(from, lift);
+}
+
+std::vector<std::uint32_t> hlsl_arithmetic_of(const std::vector<std::uint32_t>& module) {
+    HlslLiftOf::From from;
+    if (!hlsl_from(module, from)) return module;
+    std::vector<std::uint32_t> lift;
+    if (from.override || !hlsl_lift_from(from, lift)) return {};
+    return lift;
 }
 
 void hlsl_note_override_refused(const std::vector<std::uint32_t>& module) {

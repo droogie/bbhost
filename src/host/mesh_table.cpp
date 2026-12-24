@@ -3,17 +3,16 @@
 
 #include "core/portable.h"
 #include "host/gxvk_table.h"
+#include "host/mesh_thread.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <map>
 #include <mutex>
-#include <thread>
+#include <string>
 #include <vector>
 
 namespace mesh_table {
@@ -84,40 +83,23 @@ bool alive(const Source& s) {
     return (state == gxvk::kEntryMade || state == gxvk::kEntryPlaced) && s.entry->number.load(std::memory_order_relaxed) == s.number;
 }
 
-struct Maker {
-    std::mutex mu;
-    std::condition_variable work, idle;
-    std::deque<Node*> asked;       // under mu
-    bool busy = false;             // under mu
-    std::map<std::string, std::uint64_t> whys;  // under mu: why meshes are drawn whole
+std::mutex g_whys_mu;
+std::map<std::string, std::uint64_t> g_whys;  // under it: why meshes are drawn whole
 
-    // The maker's own.
+// On bb-meshes (host/mesh_thread.h), one mesh at a time.
+struct Maker {
     std::vector<std::uint8_t> indices, position, part;
 
-    void run() {
-        host_thread_set_name("bb-meshes");
-        host_thread_below_normal();
-        std::unique_lock<std::mutex> lk(mu);
-        for (;;) {
-            if (asked.empty()) {
-                busy = false;
-                idle.notify_all();
-                work.wait(lk, [this] { return !asked.empty(); });
-            }
-            busy = true;
-            Node* const n = asked.front();
-            asked.pop_front();
-            lk.unlock();
-            const auto from = std::chrono::steady_clock::now();
-            const char* const why = make(*n);
-            g_n.ns.fetch_add(static_cast<std::uint64_t>(std::chrono::nanoseconds(std::chrono::steady_clock::now() - from).count()),
-                             std::memory_order_relaxed);
-            lk.lock();
-            if (why) ++whys[why];
-            lk.unlock();
-            let_go(n);
-            lk.lock();
+    void run(Node* n) {
+        const auto from = std::chrono::steady_clock::now();
+        const char* const why = make(*n);
+        g_n.ns.fetch_add(static_cast<std::uint64_t>(std::chrono::nanoseconds(std::chrono::steady_clock::now() - from).count()),
+                         std::memory_order_relaxed);
+        if (why) {
+            std::lock_guard<std::mutex> lk(g_whys_mu);
+            ++g_whys[why];
         }
+        let_go(n);
     }
 
     bool copy(const Source& s, std::uint64_t at, std::uint64_t bytes, std::vector<std::uint8_t>& to) {
@@ -201,13 +183,9 @@ struct Maker {
     }
 };
 
-Maker& maker() {
-    static Maker* const m = [] {
-        auto* const made = new Maker;  // never destroyed: its thread runs until the program's end
-        std::thread([made] { made->run(); }).detach();
-        return made;
-    }();
-    return *m;
+void make(void* n) {
+    static Maker* const m = new Maker;  // never destroyed: the thread runs until the program's end
+    m->run(static_cast<Node*>(n));
 }
 
 Source source_of(const gxvk::BufferEntry* e) {
@@ -259,12 +237,7 @@ const mesh_runs::Mesh* find(const Draw& d) {
         }
     }
     g_n.asked.fetch_add(1, std::memory_order_relaxed);
-    Maker& m = maker();
-    {
-        std::lock_guard<std::mutex> lk(m.mu);
-        m.asked.push_back(n);
-    }
-    m.work.notify_one();
+    mesh_thread::later(&make, n);
     return nullptr;
 }
 
@@ -282,12 +255,6 @@ void forget(gxvk::BufferEntry& e) {
 }
 
 void read_with(Read read) { g_read.store(read, std::memory_order_relaxed); }
-
-void settle() {
-    Maker& m = maker();
-    std::unique_lock<std::mutex> lk(m.mu);
-    m.idle.wait(lk, [&m] { return m.asked.empty() && !m.busy; });
-}
 
 Counts counts() {
     const auto of = [](const std::atomic<std::uint64_t>& a) { return a.load(std::memory_order_relaxed); };
@@ -309,9 +276,8 @@ std::string report() {
     if (!c.asked) return {};
     std::string whys;
     {
-        Maker& m = maker();
-        std::lock_guard<std::mutex> lk(m.mu);
-        for (const auto& [why, n] : m.whys) whys += (whys.empty() ? " (" : ", ") + why + " " + std::to_string(n);
+        std::lock_guard<std::mutex> lk(g_whys_mu);
+        for (const auto& [why, n] : g_whys) whys += (whys.empty() ? " (" : ", ") + why + " " + std::to_string(n);
     }
     if (!whys.empty()) whys += ")";
     char b[512];

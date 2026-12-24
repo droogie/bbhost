@@ -5,8 +5,8 @@
 //
 // A draw names its mesh by where its indices lie in the index buffer, and where the two elements a mesh is cut by - its
 // vertices' places, and the part each of them belongs to - lie in their vertex buffers. The first draw to ask for one gets
-// nothing and is drawn whole; a thread of our own then reads the buffers where the game keeps them and cuts the mesh, and the
-// draws from then on have it.
+// nothing and is drawn whole; bb-meshes then reads the buffers where the game keeps them and cuts the mesh (host/mesh_thread.h),
+// and the draws from then on have it.
 //
 // It has to be cut from the bytes the draws read. A buffer kept by handle never changes while it has its handle: one that is
 // written, or ends, is retired first, and its entry becomes another buffer's some flips later. So every buffer has a number
@@ -54,9 +54,6 @@ void forget(gxvk::BufferEntry& e);
 // the first draw.
 using Read = bool (*)(const void* from, void* to, std::size_t bytes);
 void read_with(Read read);
-
-// Waits until every mesh asked for so far is made or given up (the tests').
-void settle();
 
 struct Counts {
     std::uint64_t asked = 0, made = 0, whole = 0, ended = 0;   // cut; not to be cut; whose buffers had ended meanwhile
