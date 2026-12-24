@@ -41,6 +41,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -3243,6 +3244,76 @@ bool window_start_impl(int width, int height, const char* title) {
 
 MouseState host_mouse_state();
 
+#if defined(BBHOST_HAVE_SDL3) && defined(_WIN32)
+// The system's arrow, left over the game while it is meant to be hidden. Coming
+// back to the game (Alt+Tab, the taskbar) leaves one in the middle of the
+// picture, where relative mode holds the pointer, in two ways:
+//
+// - Windows still shows it. SDL asks for no cursor while another window can
+//   still own the pointer, and asking for the same cursor a second time changes
+//   nothing. So what Windows shows is looked at ten times a second.
+// - Windows has hidden it (GetCursorInfo) and it stays on the screen: seen when
+//   the return changes the display's mode, the desktop's to the game's, as the
+//   pointer is hidden. Nothing reports that one. So for a few seconds after
+//   every return the pointer is given a picture with nothing in it: two of
+//   them in turn, as only a change of cursor is passed on.
+std::chrono::steady_clock::time_point g_pointer_back{};  // when the focus came back
+int g_pointer_clears = -1;                                // the clears made since; -1: none due
+
+void hide_left_over_pointer() {
+    static std::chrono::steady_clock::time_point next{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next) return;
+    next = now + std::chrono::milliseconds(100);
+    // Over Remote Desktop SDL's hidden cursor is a blank one, not none.
+    if (GetSystemMetrics(SM_REMOTESESSION)) return;
+    const HWND hwnd = static_cast<HWND>(
+        SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    if (!hwnd || GetForegroundWindow() != hwnd) return;
+    // Over the picture only: a title bar and a border keep their own.
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci)) return;
+    POINT at = ci.ptScreenPos;
+    RECT client{};
+    if (WindowFromPoint(at) != hwnd || !ScreenToClient(hwnd, &at) || !GetClientRect(hwnd, &client) || !PtInRect(&client, at)) return;
+    static const std::array<HCURSOR, 2> blank = [] {
+        const int w = GetSystemMetrics(SM_CXCURSOR), h = GetSystemMetrics(SM_CYCURSOR);
+        const std::size_t bytes = static_cast<std::size_t>((w + 15) / 16 * 2) * static_cast<std::size_t>(h);
+        const std::vector<BYTE> keep(bytes, 0xff), flip(bytes, 0x00);  // every pixel the screen's own
+        std::array<HCURSOR, 2> c{};
+        for (HCURSOR& one : c) one = CreateCursor(GetModuleHandle(nullptr), 0, 0, w, h, keep.data(), flip.data());
+        return c;
+    }();
+    if ((ci.flags & CURSOR_SHOWING) && ci.hCursor && ci.hCursor != blank[0] && ci.hCursor != blank[1]) {
+        const bool asked_none = GetCursor() == nullptr;
+        SetCursor(LoadCursor(nullptr, IDC_ARROW));
+        SetCursor(nullptr);
+        static int logs = 0;
+        if (logs < 10) {
+            ++logs;
+            host_log("window: the system's pointer was left over the game at %ld,%ld%s; hidden again", static_cast<long>(at.x),
+                     static_cast<long>(at.y), asked_none ? " (hidden already, as far as this window knew)" : "");
+        }
+    }
+    if (g_pointer_clears < 0 || !blank[0] || !blank[1]) return;
+    // The mode's change and the swapchain's making again take a second or so.
+    constexpr int kClears = 40;  // four seconds
+    if (g_pointer_clears < kClears) {
+        SetCursor(blank[static_cast<std::size_t>(g_pointer_clears++ & 1)]);
+        return;
+    }
+    SetCursor(nullptr);
+    g_pointer_clears = -1;
+    static int logs = 0;
+    if (logs < 10) {
+        ++logs;
+        host_log("window: the pointer's picture cleared after the return, %.1f s",
+                 std::chrono::duration<double>(now - g_pointer_back).count());
+    }
+}
+#endif
+
 bool host_window_pump() {
 #if defined(BBHOST_HAVE_SDL3)
     if (!g_active) {
@@ -3497,6 +3568,12 @@ bool host_window_pump() {
             case SDL_EVENT_WINDOW_FOCUS_LOST: {
                 host_log("window: keyboard focus %s%s", e.type == SDL_EVENT_WINDOW_FOCUS_GAINED ? "gained" : "lost",
                          presenter_in_call().c_str());
+#if defined(_WIN32)
+                if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+                    g_pointer_back = std::chrono::steady_clock::now();
+                    g_pointer_clears = 0;
+                }
+#endif
                 // SDL restarted text input with the focus, and the IME with it.
                 std::lock_guard<std::mutex> lock(g_text_mu);
                 if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && g_text_on) ime_off_for_ascii_locked();
@@ -4049,7 +4126,11 @@ bool host_window_pump() {
         // arrow the moment the pad moves and brings it back with the mouse.
         const bool idle = !host_options_open() && !ingame_menu_open() && (std::chrono::steady_clock::now() - last > std::chrono::seconds(5) ||
                                                    host_input_device() == InputDevice::Pad);
-        const bool pointer = !host_mouse_relative() && !idle;
+        // Nor in the game's menus with Mouse in menus off: it does nothing
+        // there. What takes the mouse whatever that setting says keeps it.
+        const bool unused = !host_settings_ref().mouse_menu && !host_options_open() && !ingame_menu_open() &&
+                            !plugin_panel_shown();
+        const bool pointer = !host_mouse_relative() && !idle && !unused;
         const bool draw_cursor = host_settings_ref().draw_cursor;
         const bool ours = draw_cursor && pointer && !ingame_menu_open();  // the menu draws its own on top
         // The window system's, when it is the one in use. Relative mode hides
@@ -4060,6 +4141,9 @@ bool host_window_pump() {
             shown = system ? 1 : 0;
             if (system) SDL_ShowCursor(); else SDL_HideCursor();
         }
+#if defined(_WIN32)
+        if (!system) hide_left_over_pointer();
+#endif
         float mx = 0.0f, my = 0.0f;
         if (ours && host_mouse_position(mx, my)) host_overlay_cursor(mx, my);
     }
