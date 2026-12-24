@@ -450,17 +450,22 @@ void legacy_cpu_rewrite(ElfImage* image) {
              skipped ? "; some left as they are (above)" : "");
 }
 
+// Whether the region's bytes are its jump and the traps behind it.
+static bool jump_there(const Region& r) {
+    const auto* p = static_cast<const std::uint8_t*>(guest_ptr(*g_mem, r.lo));
+    const auto rel = static_cast<std::int32_t>(static_cast<std::int64_t>(r.code - (r.lo + 5)));
+    bool same = p[0] == 0xe9 && std::memcmp(p + 1, &rel, 4) == 0;
+    for (std::uint64_t a = r.lo + 5; same && a < r.hi; ++a) same = p[a - r.lo] == 0xcc;
+    return same;
+}
+
 void legacy_cpu_verify(const char* when) {
     if (g_regions.empty()) return;
     std::size_t live = 0, changed = 0;
     for (const Region& r : g_regions) {
         if (!r.live) continue;
         ++live;
-        const auto* p = static_cast<const std::uint8_t*>(guest_ptr(*g_mem, r.lo));
-        const auto rel = static_cast<std::int32_t>(static_cast<std::int64_t>(r.code - (r.lo + 5)));
-        bool same = p[0] == 0xe9 && std::memcmp(p + 1, &rel, 4) == 0;
-        for (std::uint64_t a = r.lo + 5; same && a < r.hi; ++a) same = p[a - r.lo] == 0xcc;
-        if (same) continue;
+        if (jump_there(r)) continue;
         if (++changed <= 20) {
             host_log("legacy cpu: the jump at 0x%llx (the game's %s) was written over (%s): a patch or hook wrote into a "
                      "rewritten site without legacy_cpu_release",
@@ -506,6 +511,11 @@ void legacy_cpu_release(std::uint64_t va, std::size_t n, const char* who) {
         host_log("legacy cpu: the rewritten %s at 0x%llx given up to %s, which takes its place (and copies it as a routine)",
                  legacy_family_name(kSites[it->site].family), static_cast<unsigned long long>(bn_of(it->lo)), who);
     }
+}
+
+void legacy_cpu_back(std::uint64_t va, std::size_t n) {
+    for (Region& r : g_regions)
+        if (!r.live && r.lo >= va && r.hi <= va + n && jump_there(r)) r.live = true;
 }
 
 #if defined(_WIN32)

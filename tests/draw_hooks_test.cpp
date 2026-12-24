@@ -8,8 +8,11 @@
 //     refused and counted);
 //   - a plugin off (its live switch) not called, and called again once on;
 //   - a hook that throws caught, never called again, the others still called;
-//   - in_call naming the plugin inside its hook only, and on_draw refused
-//     from inside a hook;
+//   - the thread's plugin_calls::t_in naming the plugin inside its hook
+//     only, also when that threw, and the callback around it again after it;
+//     on_draw refused from inside a hook;
+//   - two callbacks that take each other's away, a draw hook and one of
+//     host/plugin_calls.h's lists on another thread: neither waits for ever;
 //   - a removal while another thread is inside the hook: once on_draw(name,
 //     NULL, user) returns, the hook is not running and not called again -
 //     over hundreds of removals and re-adds against two calling threads;
@@ -30,10 +33,12 @@
 
 #include "decomp/gx/draw_tags.h"
 #include "engine/gx_state.h"
+#include "host/plugin_calls.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -69,12 +74,17 @@ struct Asked {
     std::string in_call;
 };
 
+std::string in_now() {
+    const plugin_calls::In in = plugin_calls::t_in;
+    return in.plugin ? std::string(in.plugin) + ":" + in.what : "";
+}
+
 void asking(const BbDraw* d, BbDrawEdit* e, void* user) {
     auto* a = static_cast<Asked*>(user);
     ++a->calls;
     a->size_seen = e->size;
     a->zeroed = a->zeroed && !e->drop && !e->style && !e->blend && !e->depth_stencil && !e->raster && !e->variant;
-    a->in_call = draw_hooks::in_call() ? draw_hooks::in_call() : "";
+    a->in_call = in_now();
     (void)d;
     e->drop = a->drop;
     e->style = a->style;
@@ -109,6 +119,24 @@ void slow(const BbDraw*, BbDrawEdit* e, void*) {
     g_calls.fetch_add(1);
     for (int k = 0; k < 2000; ++k) std::atomic_signal_fence(std::memory_order_seq_cst);  // a while, not optimized away
     g_inside.fetch_sub(1);
+}
+
+// Two callbacks that take each other's away: a draw hook on one thread, one of plugin_calls' lists on another. Each is
+// inside before either begins.
+plugin_calls::List<plugin_calls::Entry> g_others;
+std::atomic<int> g_both{0};
+void both_in() {
+    g_both.fetch_add(1);
+    while (g_both.load() < 2) std::this_thread::yield();
+}
+void takes_the_other(const BbDraw*, BbDrawEdit*, void*) {
+    both_in();
+    auto lk = g_others.lock();
+    g_others.remove(lk, [](const plugin_calls::Entry&) { return true; }, [] {});
+}
+void takes_the_draw_hook() {
+    both_in();
+    CHECK(draw_hooks::add("zeta", 7, nullptr, nullptr) == 0);
 }
 
 std::atomic<int> g_named{0};
@@ -181,7 +209,7 @@ int main() {
         CHECK(draw_hooks::call(d, &e));
         CHECK(first.calls == 1 && second.calls == 1);
         CHECK(first.size_seen == sizeof(BbDrawEdit) && first.zeroed && second.zeroed);
-        CHECK(first.in_call == "alpha" && second.in_call == "beta" && !draw_hooks::in_call());
+        CHECK(first.in_call == "alpha:on_draw hook" && second.in_call == "beta:on_draw hook" && in_now().empty());
         CHECK(e.drop);
         CHECK(e.style == (BB_DRAW_LINES | BB_DRAW_BLACK));
         CHECK(e.blend == blend1 && e.depth_stencil == 0 && e.raster == raster1);
@@ -251,7 +279,14 @@ int main() {
         draw_hooks::Edits e;
         draw_hooks::call(a_draw(), &e);
     }
-    CHECK(thrown == 1 && first.calls == 6 && second.calls == 5);
+    CHECK(thrown == 1 && first.calls == 6 && second.calls == 5 && in_now().empty());
+    {  // from inside another callback: that one's again after it
+        const plugin_calls::Inside outer("omega", "on_render hook");
+        draw_hooks::Edits e;
+        draw_hooks::call(a_draw(), &e);
+        CHECK(first.in_call == "alpha:on_draw hook" && in_now() == "omega:on_render hook");
+    }
+    CHECK(in_now().empty());
     // Registered again, the same fn and user: called again.
     CHECK(draw_hooks::add("gamma", 3, &throwing, &thrown) == 0);
     {
@@ -315,6 +350,40 @@ int main() {
     CHECK(g_after_removal.load() == 0);
     CHECK(races > 0);  // the case met a call in flight at least once
     CHECK(refused_after.load() > 0);
+
+    // Two callbacks that take each other's away.
+    for (int k = 0; k < 50; ++k) {
+        g_both = 0;
+        CHECK(draw_hooks::add("zeta", 7, &takes_the_other, nullptr) == 0);
+        const auto other = std::make_shared<plugin_calls::Entry>();
+        other->name = "eta";
+        {
+            const auto lk = g_others.lock();
+            g_others.add(other);
+        }
+        std::atomic<int> ended{0};
+        std::thread draws([&] {
+            draw_hooks::Edits e;
+            draw_hooks::call(a_draw(), &e);
+            ended.fetch_add(1);
+        });
+        std::thread others([&] {
+            auto lk = g_others.lock();
+            g_others.make(lk, other, "on_task callback", [](plugin_calls::Entry&) { takes_the_draw_hook(); });
+            ended.fetch_add(1);
+        });
+        for (int ms = 0; ended.load() < 2; ++ms) {
+            if (ms > 10000) {
+                std::printf("FAIL: the two callbacks wait for each other (round %d)\n", k);
+                std::fflush(stdout);
+                std::_Exit(1);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        draws.join();
+        others.join();
+        CHECK(!draw_hooks::on() && g_others.entries().empty());
+    }
 
     // The program names.
     draw_hooks::set_namer(&fake_namer);

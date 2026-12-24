@@ -7,7 +7,8 @@
 
 struct ElfImage;
 
-// Loads every plugin and calls its bb_plugin_init. Before register_hle().
+// Loads every plugin and calls its bb_plugin_init. After register_hle(), whose
+// functions a plugin may replace, and before the eboot is loaded.
 void plugins_load();
 // Calls every loaded plugin's bb_plugin_image. After hle_patch_guest().
 void plugins_image(ElfImage* image);

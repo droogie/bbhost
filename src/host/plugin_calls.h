@@ -1,6 +1,6 @@
 // The callbacks plugins register by name (host/task_hooks.cpp: the main
 // loop's points; host/script_hooks.cpp: the scripts' own instructions), and
-// the rules both kinds follow:
+// the rules both kinds follow (host/draw_hooks.cpp's have lists of their own):
 //   - one of a plugin that is off is not called; a plugin that goes takes
 //     its own along;
 //   - what remove() has taken away is not running once it returns and is not
@@ -23,13 +23,26 @@
 
 namespace plugin_calls {
 
-// The call this thread is in, for a crash report: the plugin and what it was
-// called as ("on_task callback"); null outside one.
+// The call this thread is in: the plugin and what it was called as ("on_task
+// callback"); null outside one. For a crash report, and for a removal, which
+// from inside any callback waits for none: on another thread one may be
+// waiting for this one.
 struct In {
     const char* plugin = nullptr;
     const char* what = nullptr;
 };
 inline thread_local In t_in;
+// In it from here to the end of the scope.
+class Inside {
+public:
+    Inside(const char* plugin, const char* what) : outer_(t_in) { t_in = {plugin, what}; }
+    ~Inside() { t_in = outer_; }
+    Inside(const Inside&) = delete;
+    Inside& operator=(const Inside&) = delete;
+
+private:
+    const In outer_;
+};
 
 struct Entry {
     std::string name;  // the plugin's
@@ -48,6 +61,7 @@ public:
     using Lock = std::unique_lock<std::mutex>;
 
     Lock lock() { return Lock(mu_); }
+    Lock try_lock() { return Lock(mu_, std::try_to_lock); }  // from where waiting for it might never end
     const std::vector<Ref>& entries() const { return entries_; }
     void add(Ref e) { entries_.push_back(std::move(e)); }
 
@@ -67,15 +81,15 @@ public:
     bool make(Lock& lk, const Ref& e, const char* what, Call call) {
         ++e->running;
         lk.unlock();
-        const In outer = t_in;
-        t_in = {e->name.c_str(), what};
         bool threw = false;
-        try {
-            call(*e);
-        } catch (...) {
-            threw = true;
+        {
+            const Inside in(e->name.c_str(), what);
+            try {
+                call(*e);
+            } catch (...) {
+                threw = true;
+            }
         }
-        t_in = outer;
         lk.lock();
         --e->running;
         returned_.notify_all();

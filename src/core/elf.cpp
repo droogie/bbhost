@@ -269,6 +269,7 @@ bool load_orbis_elf(const char* path, ElfImage* image, std::size_t arena) {
                     imp.name = lookup_nid_name(imp.nid);
                 }
                 *slot = bind_glob_dat(imp.name, imp.nid, r.r_offset, st_info);
+                if ((st_info & 0xf) == 2) image->imports.push_back(std::move(imp));  // STT_FUNC
                 ++globdat;
             } else {
                 ++other;
@@ -290,6 +291,7 @@ bool load_orbis_elf(const char* path, ElfImage* image, std::size_t arena) {
             }
             ImportReloc imp;
             imp.got_va = image->mem.slide + r.r_offset;
+            imp.plt = static_cast<int>(i);
             if (symtab + (sym_i + 1) * syment <= dynlib_size) {
                 Elf64_Sym sym{};
                 std::memcpy(&sym, dynlib + symtab + sym_i * syment, sizeof(sym));
@@ -297,17 +299,19 @@ bool load_orbis_elf(const char* path, ElfImage* image, std::size_t arena) {
                 imp.name = lookup_nid_name(imp.nid);
             }
             auto* slot = reinterpret_cast<std::uint64_t*>(guest_ptr(image->mem, imp.got_va));
-            *slot = bind_import(imp.name, imp.nid, imp.got_va, static_cast<int>(i));
+            *slot = bind_import(imp.name, imp.nid, imp.got_va, imp.plt);
             image->imports.push_back(std::move(imp));
         }
     }
-    std::size_t named = 0;
+    std::size_t bound = 0, named = 0;
     for (const auto& imp : image->imports) {
+        if (imp.plt < 0) continue;
+        ++bound;
         if (!imp.name.empty()) {
             ++named;
         }
     }
-    host_log("bound %zu JUMP_SLOT imports (%zu named)", image->imports.size(), named);
+    host_log("bound %zu JUMP_SLOT imports (%zu named)", bound, named);
 
     TlsRewriteStats tls_st;
     for (int i = 0; i < eh.e_phnum; ++i) {
@@ -339,6 +343,15 @@ bool load_orbis_elf(const char* path, ElfImage* image, std::size_t arena) {
              static_cast<unsigned long long>(image->init),
              static_cast<unsigned long long>(image->mem.slide));
     return true;
+}
+
+void rebind_import(ElfImage* image, const std::string& name) {
+    for (const ImportReloc& imp : image->imports) {
+        if (import_name(imp.name, imp.plt) != name) continue;
+        const std::uint64_t to = bind_import(imp.name, imp.nid, imp.got_va, imp.plt), page = imp.got_va & ~0xfffull;
+        guest_protect_rw(&image->mem, page, ((imp.got_va + 8 + 0xfff) & ~0xfffull) - page);
+        std::memcpy(guest_ptr(image->mem, imp.got_va), &to, 8);
+    }
 }
 
 void unload_elf(ElfImage* image) {

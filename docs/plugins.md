@@ -82,8 +82,13 @@ BB_PLUGIN_EXPORT int bb_plugin_image(const BbHostApi* api) {
 | `int bb_plugin_init(const BbHostApi*)` | before the eboot is loaded | `log`, `config`, `register_hle` |
 | `int bb_plugin_image(const BbHostApi*)` | after the eboot is loaded and bbhost's patches are in | everything else |
 
-Either entry point may be missing. Returning nonzero unloads the plugin with a
-log line. Everything a plugin logs is prefixed with `plugin:`.
+Either entry point may be missing. A plugin that returns nonzero is out, with a
+log line, and the game goes on as without it: its callbacks, its hooks, the
+bytes it has written or patched and the functions it has replaced until then
+go with it. Only what a call sets without the plugin's name stays
+(`draw_style`, `scene_filter`, `set_time_scale` and their like): make those
+calls when the start can no longer fail. Everything a plugin logs is prefixed
+with `plugin:`.
 
 The API only ever grows. A plugin checks that `api->version` is at least the
 version whose calls it makes, and `api->size` for fields a newer host
@@ -139,7 +144,8 @@ gives the Binary Ninja address.
 - `register_hle(name, fn)`: replaces bbhost's implementation of a PS4 system
   function by its export name. Only from `bb_plugin_init`. The game calls `fn`
   with the SysV ABI, so it must be declared `BB_GUEST_ABI` (Clang or GCC; not
-  possible with MSVC).
+  possible with MSVC). Before v0.3.0 bbhost's own implementation won wherever
+  it has one.
 
 **The engine's state**
 
@@ -741,6 +747,14 @@ An instruction says in `call->then` how its event goes on:
 - A condition's first argument is a byte, its group, as in the game's own: at
   0 the event waits for it there; 1 to 15 are groups that hold when all of
   their conditions do, -1 to -15 when one does.
+- `call->map`, `event`, `slot` and `line` say where the line stands. `map` has
+  a byte for each of the four numbers in a map's name: `m24_01_00_00` is
+  `0x18010000`. A byte `0xff` stands for them all: `0x18ffffff` is an area's
+  script (`m24.emevd`), `0xffffffff` `common.emevd`. `slot` is which of the
+  event's copies this is, -1 in events 0 and 50, which the game starts itself.
+- A callback may have the game end or restart the very event it is asked for,
+  through a function of the game's: that happens once it has returned, as if it
+  had answered `BB_EVENT_END` or `BB_EVENT_RESTART`.
 - A talk's arguments are numbers (`i` the whole number, `f` with its fraction)
   or texts (UTF-16); `call->entity` is the entity id of the one who talks.
 - `name` is the plugin's `BbPluginInfo` name, and the plugin must say that it
@@ -748,6 +762,8 @@ An instruction says in `call->then` how its event goes on:
 - `fn` may do what an `on_frame` callback may: it is on the game's main thread.
 - What nobody has claimed, or whose plugin is off, does what it does in the
   game: nothing. The log says so once for each number, and where the line is.
+  An event that already waits for such a condition waits on, until the number
+  is claimed again or the plugin is back on.
 - The same number again replaces the plugin's `fn`; `fn` `NULL` gives it back,
   and once that returns it is not running and is not called again. One that
   throws a C++ exception is caught where the host can catch it, named in the

@@ -120,6 +120,7 @@ add_executable(bbhost
   src/core/mods.cpp
   src/core/config_move.cpp
   src/engine/image_text.cpp
+  src/engine/image_changes.cpp
   src/core/sha256.cpp
   src/core/sfo.cpp
   src/core/image_file.cpp
@@ -1780,6 +1781,11 @@ if(UNIX)
   target_include_directories(script_hooks_test PRIVATE src include)
   target_link_libraries(script_hooks_test PRIVATE Threads::Threads)
   add_test(NAME script_hooks_test COMMAND script_hooks_test)
+  # What a plugin changed in the image before its start gave up, put back (tests/image_changes_test.cpp).
+  add_executable(image_changes_test tests/image_changes_test.cpp src/engine/image_changes.cpp src/engine/image_text.cpp src/core/memory.cpp)
+  target_include_directories(image_changes_test PRIVATE src include)
+  target_link_libraries(image_changes_test PRIVATE Threads::Threads)
+  add_test(NAME image_changes_test COMMAND image_changes_test)
   # The plugins' hooks: a list the game's threads read while one is added (host/stable_list.h), and the jump to one
   # written over an entry other threads run into (engine/entry_jump.h).
   add_executable(stable_list_test tests/stable_list_test.cpp)

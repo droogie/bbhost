@@ -13,6 +13,9 @@ inline bool register_callback(Callback fn, void* user) {
     return true;
 }
 
+// Taken away again: one of a plugin that is not to be loaded.
+inline void drop() { callback = nullptr; }
+
 inline void* get(void* character) {
     return character && callback ? callback(character, context) : nullptr;
 }

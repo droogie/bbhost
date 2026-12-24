@@ -19,7 +19,8 @@
 //   - from inside a callback: itself given back, another claimed;
 //   - given back by another thread while it runs: the call has ended when
 //     that returns;
-//   - a plugin unloaded: its lines go, the others stay.
+//   - a plugin unloaded: its lines go, the others stay;
+//   - the log names a line's script by its file and counts what was called.
 #include "host/script_hooks.h"
 
 #include "decomp/events/own_lines.h"
@@ -31,6 +32,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -62,13 +66,14 @@ namespace {
 
 namespace sh = script_hooks;
 int kEvents[4];  // four events, by their addresses
+std::uint32_t g_map = 0x18010000;
 
 BbEventCall line_of(std::int32_t bank, std::int32_t id, std::int32_t line, float step) {
     BbEventCall c{};
     c.size = sizeof c;
     c.bank = bank;
     c.id = id;
-    c.map = 0x18010000;
+    c.map = g_map;
     c.event = 12410800;
     c.line = line;
     c.step = step;
@@ -334,6 +339,41 @@ void inside() {
     heard();
 }
 
+// What the log says of them; the last test, for the log goes to a file from here on.
+void counted() {
+    const std::filesystem::path file = std::filesystem::temp_directory_path() / ("script_hooks_test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const bool to_file = std::freopen(file.string().c_str(), "w", stderr) != nullptr;
+    CHECK(to_file);
+    if (!to_file) return;
+    CHECK(sh::event_instruction("one", true, 3000, 1, line_a, nullptr) == 0 && sh::event_condition("one", true, 3000, 2, cond_yes, nullptr) == 0);
+    CHECK(sh::talk_function("one", true, 63, talk_answer, nullptr) == 0 && sh::talk_command("one", true, 90, talk_answer, nullptr) == 0);
+    g_map = 0x18ffffff;
+    ask(0, 3000, 1), ask(0, 3000, 1);
+    g_map = 0xffffffff;
+    ask(0, 3000, 2);  // the question whose it is: not a call
+    holds(3000, 2), holds(3000, 2), holds(3000, 2);
+    g_map = 0x1e00010c;
+    ask(0, 3999, 9);
+    talk(g_talks.function, 63);
+    sh::report();
+    std::fflush(stderr);
+    std::ifstream in(file);
+    const std::string log{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    for (const char* line : {"one: event instruction 3000[1] first met: m24, event 12410800, line 3\n",
+                             "one: event condition 3000[2] first met: common, event 12410800, line 5\n",
+                             "event instruction 3999[9] (m30_00_01_12, event 12410800, line 3) is no plugin's here: ",
+                             "one: event instruction 3000[1] was called 2 times\n", "one: event condition 3000[2] was called 3 times\n",
+                             "one: talk function 63 was called 1 times\n", "one: talk command 90 was called 0 times\n"})
+        if (log.find(line) == std::string::npos) {
+            std::printf("not in the log: %s\n", line);
+            CHECK(!"every line in the log");
+        }
+    in.close();
+    std::error_code e;
+    std::filesystem::remove(file, e);
+    sh::drop_plugin("one");
+}
+
 // Given back by another thread while the game's calls it.
 std::atomic<int> g_running{0};
 std::atomic<bool> g_alive{false};
@@ -396,7 +436,7 @@ int main() {
     off();
     inside();
     threads();
-    sh::report();
+    counted();
     std::printf("script_hooks_test: %s\n", g_failed ? "FAILED" : "ok");
     return g_failed ? 1 : 0;
 }

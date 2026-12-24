@@ -68,11 +68,19 @@ std::string text(const Claim& c) {
     return b;
 }
 
+// A script by its file's name: "m24_01_00_00", an area's "m24", "common".
+std::string script(std::uint32_t map) {
+    if (map == 0xffffffff) return "common";
+    std::string s = "m";
+    for (int shift = 24; shift >= 0 && (map >> shift & 0xff) != 0xff; shift -= 8) {
+        char b[8];
+        std::snprintf(b, sizeof b, shift == 24 ? "%02u" : "_%02u", map >> shift & 0xff);
+        s += b;
+    }
+    return s;
+}
 std::string place(const BbEventCall& c) {
-    char b[96];
-    std::snprintf(b, sizeof b, "m%02u_%02u_%02u_%02u, event %d, line %d", c.map >> 24, c.map >> 16 & 0xff, c.map >> 8 & 0xff, c.map & 0xff,
-                  c.event, c.line);
-    return b;
+    return script(c.map) + ", event " + std::to_string(c.event) + ", line " + std::to_string(c.line);
 }
 std::string place(const BbTalkCall& c) { return "the talk of " + std::to_string(c.entity); }
 
@@ -124,14 +132,17 @@ int claim(const char* name, bool gameplay, const Claim& c, void* user) {
 template <class Call>
 List::Ref owner(const Claim& c, const Call& call) {
     const List::Ref e = g_list.find([&](const Entry& x) { return x.claim.here(c); });
-    if (e && g_list.called(*e)) {
-        if (e->calls++ == 0) host_log("plugin: %s: %s first met: %s", e->name.c_str(), text(e->claim).c_str(), place(call).c_str());
-        return e;
-    }
+    if (e && g_list.called(*e)) return e;
     if (g_said.size() < 256 && g_said.insert({static_cast<int>(c.event() ? Kind::Instruction : c.kind), c.bank, c.id}).second)
         host_log("scripts: %s (%s) %s: left out, as the game leaves out what it does not know", text(e ? e->claim : c).c_str(), place(call).c_str(),
                  !e ? "is no plugin's here" : e->thrown ? ("threw in " + e->name).c_str() : ("belongs to " + e->name + ", which is off").c_str());
     return nullptr;
+}
+
+// About to be called for `call`.
+template <class Call>
+void met(Entry& e, const Call& call) {
+    if (e.calls++ == 0) host_log("plugin: %s: %s first met: %s", e.name.c_str(), text(e.claim).c_str(), place(call).c_str());
 }
 
 void threw(const Entry& e, const char* then) {
@@ -152,6 +163,7 @@ EventLineKind line(EventLine* l) {
     const List::Ref e = owner(Claim{Kind::Instruction, c.bank, c.id}, c);
     if (!e) return kEventLineNobodys;
     if (e->claim.kind == Kind::Condition) return kEventLineCondition;
+    met(*e, c);
     c.calls = now.calls;
     c.waited = now.waited;
     if (!g_list.make(lk, e, what(Kind::Instruction), [&](Entry& x) { x.claim.instruction(&c, x.user); })) {
@@ -167,6 +179,7 @@ bool condition(EventLine* l) {
     List::Lock lk = g_list.lock();
     const List::Ref e = owner(Claim{Kind::Condition, l->call.bank, l->call.id}, l->call);
     if (!e || e->claim.kind != Kind::Condition) return false;
+    met(*e, l->call);
     bool holds = false;
     if (!g_list.make(lk, e, what(Kind::Condition), [&](Entry& x) { holds = x.claim.condition(&l->call, x.user) != 0; }))
         threw(*e, "it does not hold from here on");
@@ -183,6 +196,7 @@ bool talk(Kind kind, BbTalkCall* c) {
     List::Lock lk = g_list.lock();
     const List::Ref e = owner(Claim{kind, 0, c->id}, *c);
     if (!e) return false;
+    met(*e, *c);
     const BbTalkValue zero = c->result;
     if (!g_list.make(lk, e, what(kind), [&](Entry& x) { x.claim.talk(c, x.user); })) {
         c->result = zero;
@@ -233,7 +247,8 @@ void drop_plugin(const std::string& name) {
 }
 
 void report() {
-    const List::Lock lk = g_list.lock();
+    const List::Lock lk = g_list.try_lock();
+    if (!lk.owns_lock()) return;  // SIGTERM (main.cpp) may have come to the thread that holds it
     for (const List::Ref& e : g_list.entries())
         host_log("plugin: %s: %s was called %llu times", e->name.c_str(), text(e->claim).c_str(), static_cast<unsigned long long>(e->calls));
 }

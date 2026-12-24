@@ -8,9 +8,10 @@
 #include <vector>
 
 struct ImportReloc {
-    std::uint64_t got_va = 0;
+    std::uint64_t got_va = 0;  // the slot, a runtime address
     std::string nid;
     std::string name;
+    int plt = -1;  // its place in the PLT (core/imports.h's import_name)
 };
 
 // A PT_LOAD of the image, at its ELF address (runtime = mem.slide + va).
@@ -24,7 +25,7 @@ struct ElfImage {
     std::uint64_t entry = 0;
     std::uint64_t init = 0;
     std::uint64_t fini = 0;
-    std::vector<ImportReloc> imports;
+    std::vector<ImportReloc> imports;  // the functions
     std::string sha256;  // hex digest of the ELF file, gates address-based patches
     std::vector<ElfSegment> segments;
     // The R_X86_64_RELATIVE relocations the loader applied: the slot and the
@@ -45,4 +46,7 @@ struct ElfImage {
 // arena: the bytes to reserve after the tail for core/legacy_cpu.h's routines
 // (legacy_cpu_arena_size()).
 bool load_orbis_elf(const char* path, ElfImage* image, std::size_t arena = 0);
+// The slots of the function `name` bound again, to what is registered for it now
+// (core/imports.h). Before the game runs.
+void rebind_import(ElfImage* image, const std::string& name);
 void unload_elf(ElfImage* image);

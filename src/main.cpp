@@ -42,7 +42,6 @@
 #endif
 #include "host/settings.h"
 #include "engine/debug_menu.h"
-#include "host/draw_hooks.h"
 #include "host/plugin_calls.h"
 #include "host/script_hooks.h"
 #include "host/plugins.h"
@@ -919,8 +918,7 @@ void on_segv(int sig, siginfo_t* info, void* ctx) {
     host_log("SIGSEGV pc=0x%llx addr=0x%llx (guest pc 0x%llx)", static_cast<unsigned long long>(pc),
              static_cast<unsigned long long>(addr), static_cast<unsigned long long>(legacy_cpu_guest_pc(pc)));
     legacy_cpu_crash_line(pc);
-    if (const char* plugin = draw_hooks::in_call()) host_log("  inside plugin %s's on_draw hook (plugin API 31)", plugin);
-    if (const plugin_calls::In in = plugin_calls::t_in; in.plugin) host_log("  inside plugin %s's %s (plugin API 32)", in.plugin, in.what);
+    if (const plugin_calls::In in = plugin_calls::t_in; in.plugin) host_log("  inside plugin %s's %s", in.plugin, in.what);
     host_log("  rax=%llx rdi=%llx rsi=%llx rdx=%llx rcx=%llx r8=%llx r13=%llx r15=%llx rsp=%llx rbp=%llx",
              static_cast<unsigned long long>(uc->uc_mcontext.gregs[REG_RAX]),
              static_cast<unsigned long long>(uc->uc_mcontext.gregs[REG_RDI]),
@@ -1477,8 +1475,8 @@ int main(int argc, char** argv) {
         std::_Exit(rc);  // the GPU's threads run on: no static destructors under them
     }
 #endif
-    plugins_load();  // before the HLE table is bound: a plugin may replace an import
     register_hle();
+    plugins_load();  // over bbhost's own functions, and before the eboot's imports are bound: a plugin may replace one
 
     ElfImage image{};
     if (!load_orbis_elf(eboot, &image, legacy_cpu_arena_size())) {

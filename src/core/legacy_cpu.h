@@ -76,6 +76,9 @@ int legacy_cpu_meets(std::uint64_t va, std::size_t n);
 // a patch) and holds whole regions only: they are given up, their routines
 // left unused, so the check above no longer counts them. `who` is logged.
 void legacy_cpu_release(std::uint64_t va, std::size_t n, const char* who);
+// The bytes of [va, va + n) are again what they were before such a change
+// (engine/image_changes.h): the regions whose jumps are back count again.
+void legacy_cpu_back(std::uint64_t va, std::size_t n);
 
 // The fault paths. Linux: from the SIGILL and SIGTRAP handlers, with their
 // ucontext_t; true when handled (the thread goes on). Windows: a vectored

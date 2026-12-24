@@ -14,8 +14,12 @@
  * plugins get the engine's layouts, symbols and typed params from
  * include/bbhost/ (bbhost/sdk.hpp is the entry point).
  *
- * Both return 0 to stay loaded; anything else unloads the plugin with a log
- * line. Everything is plain C with the platform's default calling
+ * Both return 0 to stay loaded. With anything else the plugin is out, with a
+ * log line, and the game goes on as without it: what it has registered,
+ * replaced or changed in the image until then goes with it. Only what a call
+ * sets without the plugin's name stays (draw_style, scene_filter,
+ * set_time_scale and their like): make those calls when the start can no
+ * longer fail. Everything is plain C with the platform's default calling
  * convention, except a function handed to register_hle: the game calls it
  * with the PS4's SysV ABI, so it must carry BB_GUEST_ABI (Clang and GCC on
  * Windows; MSVC cannot express it, so register_hle is not for MSVC-built
@@ -615,9 +619,11 @@ typedef void (*BbTaskFn)(const BbTask* task, void* user);
 typedef struct BbEventCall {
     uint32_t size;      /* the bytes filled */
     int32_t bank, id;   /* the instruction, bank[id] as the script writes it */
-    uint32_t map;       /* the script's map, packed like player_block; 0 for one of every map */
+    uint32_t map;       /* the script's: a byte each for the four numbers of a map's name, m24_01_00_00 being
+                           0x18010000. A byte of 0xff stands for them all: 0x18ffffff is an area's script
+                           (m24.emevd), 0xffffffff common.emevd */
     int32_t event;      /* the event the line is in, */
-    int32_t slot;       /* which of its copies this is, */
+    int32_t slot;       /* which of its copies this is (-1 in events 0 and 50, which the game starts itself), */
     int32_t line;       /* and the line's place in it, from 0 */
     uint32_t args_size;
     const void* args;   /* the line's arguments, args_size bytes, as the script lays them out: bb_event_i32() and
@@ -1531,12 +1537,18 @@ typedef struct BbHostApi {
      *   talk_command       fn does what the script asks as a state begins, goes
      *                      on or ends.
      *
+     * What a callback has the game's own functions do to the event it is asked
+     * for - end it, start it over - happens once it has returned, as if it had
+     * answered BB_EVENT_END or BB_EVENT_RESTART.
+     *
      * `name` is the plugin's BbPluginInfo name, and the plugin must say that
      * it changes the game (BB_PLUGIN_GAMEPLAY): its worlds are then its own
      * online. Banks from 3000 on are free for instructions and conditions,
      * which share their numbers; talk functions from 63 and commands from 88.
      * A number belongs to one plugin. A line nobody has claimed, or whose
      * plugin is off, does what it does in the game: nothing, once in the log.
+     * An event that already waits for a condition nobody answers any more
+     * waits on, until the number is claimed again or the plugin is back on.
      *
      * From bb_plugin_image on, any thread. The same number again replaces the
      * plugin's fn; fn NULL gives it back, and once that returns it is not
