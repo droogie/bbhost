@@ -96,6 +96,9 @@ struct Planes {
     F4 ax, ay, az;      // |nx|, |ny|, |nz|
 };
 constexpr float kSlack = 1.0f / (1 << 18);  // 64 times what one operation rounds by
+// The sides lie this much of the screen's half width (height) outside it: a card moves vertices by a part of a pixel, and
+// the upscaler the picture by up to half of one, and nothing here depends on how either treats what all but touches the edge.
+constexpr float kEdge = 1.0f / 256;
 // `reach`: at least the largest |x|, |y| and |z| any box asked about holds. False: a number is not finite.
 bool planes(const Matrix& m, const float reach[3], Planes& out);
 

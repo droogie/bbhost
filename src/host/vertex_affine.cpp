@@ -738,15 +738,16 @@ bool evaluate(const Recipe& r, const Buffer* buffers, std::uint32_t part, Matrix
 bool planes(const Matrix& m, const float reach[3], Planes& out) {
     bool finite = true;
     float n[4][4];  // by side: before x, y, z, and the rest with the slack in it
+    constexpr float kWide = 1.0f + kEdge;
     for (int side = 0; side < 4; ++side) {
         const int axis = side / 2;
-        const float sign = side % 2 ? -1.0f : 1.0f;  // w + x, w - x, w + y, w - y: below 0, past that side
-        float slack = m.sum[3][3] + m.sum[axis][3];
+        const float sign = side % 2 ? -1.0f : 1.0f;  // w + x, w - x, w + y, w - y (w made wider): below 0, past that side
+        float slack = kWide * m.sum[3][3] + m.sum[axis][3];
         for (int k = 0; k < 3; ++k) {
-            n[side][k] = m.at[3][k] + sign * m.at[axis][k];
-            slack += (m.sum[3][k] + m.sum[axis][k]) * reach[k];
+            n[side][k] = kWide * m.at[3][k] + sign * m.at[axis][k];
+            slack += (kWide * m.sum[3][k] + m.sum[axis][k]) * reach[k];
         }
-        n[side][3] = m.at[3][3] + sign * m.at[axis][3] + slack * kSlack + 1e-30f;
+        n[side][3] = kWide * m.at[3][3] + sign * m.at[axis][3] + slack * kSlack + 1e-30f;
         finite = finite && slack <= 1e30f;
     }
     out.nx = F4{n[0][0], n[1][0], n[2][0], n[3][0]};

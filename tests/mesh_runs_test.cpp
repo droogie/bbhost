@@ -30,6 +30,8 @@ namespace {
 
 using u32 = std::uint32_t;
 using namespace mesh_runs;
+// The sides' margin, written out (vertex_affine::kEdge).
+constexpr double kWide = 1 + 1.0 / 256;
 
 struct Rng {
     std::mt19937 g{20261224};
@@ -270,9 +272,9 @@ void views(Rng& g, const Made& m, const Mesh& mesh, int rounds, Total& t) {
                     bool clear = true;
                     for (const auto& [part, b] : boxes) {
                         const vertex_affine::Matrix& at = matrices[part];
-                        double most = at.at[3][3] + sign * at.at[side / 2][3], size = at.sum[3][3] + at.sum[side / 2][3];
+                        double most = kWide * at.at[3][3] + sign * at.at[side / 2][3], size = at.sum[3][3] + at.sum[side / 2][3];
                         for (int a = 0; a < 3; ++a) {
-                            const double c = at.at[3][a] + sign * at.at[side / 2][a];
+                            const double c = kWide * at.at[3][a] + sign * at.at[side / 2][a];
                             most += std::max(c * b.low[a], c * b.high[a]);
                             size += static_cast<double>(at.sum[3][a] + at.sum[side / 2][a]) * mesh.reach[a];
                         }
@@ -291,7 +293,7 @@ void views(Rng& g, const Made& m, const Mesh& mesh, int rounds, Total& t) {
                     const vertex_affine::Matrix& at = matrices.at(v.part);
                     double clip[4];
                     for (int r = 0; r < 4; ++r) clip[r] = static_cast<double>(at.at[r][0]) * v.at[0] + static_cast<double>(at.at[r][1]) * v.at[1] + static_cast<double>(at.at[r][2]) * v.at[2] + at.at[r][3];
-                    for (int side = 0; side < 4; ++side) past[side] = past[side] && clip[3] + (side % 2 ? -clip[side / 2] : clip[side / 2]) < 0;
+                    for (int side = 0; side < 4; ++side) past[side] = past[side] && kWide * clip[3] + (side % 2 ? -clip[side / 2] : clip[side / 2]) < 0;
                 }
                 CHECK(past[0] || past[1] || past[2] || past[3]);
                 ++t.triangles;

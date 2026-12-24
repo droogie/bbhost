@@ -583,6 +583,9 @@ void compare(Direct& direct, Numbers& n, const vertex_affine::Recipe& r, Rng& g,
     }
 }
 
+// The sides' margin, written out: vertex_affine::kEdge would follow a mistake in itself.
+constexpr double kWide = 1 + 1.0 / 256;
+
 // Boxes: what past() says against the points of the box, each worked out by the stage itself.
 void boxes(Direct& direct, Numbers& n, const vertex_affine::Recipe& r, Rng& g, u32 parts, const float cam[3], int rounds, Totals& t) {
     for (int k = 0; k < rounds; ++k) {
@@ -598,9 +601,9 @@ void boxes(Direct& direct, Numbers& n, const vertex_affine::Recipe& r, Rng& g, u
         if (k & 1) {  // one that all but touches a side: moved along its normal until its farthest corner lies there
             const int side = static_cast<int>(g.below(4));
             const double sign = side % 2 ? -1 : 1;
-            double c[3], most = m.at[3][3] + sign * m.at[side / 2][3], square = 0;
+            double c[3], most = kWide * m.at[3][3] + sign * m.at[side / 2][3], square = 0;
             for (int a = 0; a < 3; ++a) {
-                c[a] = m.at[3][a] + sign * m.at[side / 2][a];
+                c[a] = kWide * m.at[3][a] + sign * m.at[side / 2][a];
                 most += c[a] * b.middle[a] + std::fabs(c[a]) * b.half[a];
                 square += c[a] * c[a];
             }
@@ -615,9 +618,9 @@ void boxes(Direct& direct, Numbers& n, const vertex_affine::Recipe& r, Rng& g, u
         // The largest of each side's plane over the box, in doubles: how clearly it is outside.
         for (int side = 0; side < 4; ++side) {
             const double sign = side % 2 ? -1 : 1;
-            double most = m.at[3][3] + sign * m.at[side / 2][3], size = 0;
+            double most = kWide * m.at[3][3] + sign * m.at[side / 2][3], size = 0;
             for (int a = 0; a < 3; ++a) {
-                const double c = m.at[3][a] + sign * m.at[side / 2][a];
+                const double c = kWide * m.at[3][a] + sign * m.at[side / 2][a];
                 most += c * b.middle[a] + std::fabs(c) * b.half[a];
                 size += static_cast<double>(m.sum[3][a] + m.sum[side / 2][a]) * reach[a];
             }
@@ -644,7 +647,7 @@ void boxes(Direct& direct, Numbers& n, const vertex_affine::Recipe& r, Rng& g, u
             float c[4];
             CHECK(direct.run(n.direct, c));
             for (int side = 0; side < 4; ++side)
-                if ((out >> side) & 1) CHECK(c[3] + (side % 2 ? -c[side / 2] : c[side / 2]) < 0);
+                if ((out >> side) & 1) CHECK(kWide * c[3] + (side % 2 ? -c[side / 2] : c[side / 2]) < 0);
         }
     }
 }
