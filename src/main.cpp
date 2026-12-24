@@ -43,7 +43,8 @@
 #include "host/settings.h"
 #include "engine/debug_menu.h"
 #include "host/draw_hooks.h"
-#include "host/task_hooks.h"
+#include "host/plugin_calls.h"
+#include "host/script_hooks.h"
 #include "host/plugins.h"
 #include "host/sampler.h"
 #include "host/audio.h"
@@ -545,6 +546,8 @@ void exit_reports() {
     key_prompts_report();
     exit_step("decomp_report");
     decomp_report();
+    exit_step("script_hooks_report");
+    script_hooks::report();
     exit_step("mouse_camera_report");
     mouse_camera_report();
     exit_step("fmod_ring_report");
@@ -917,7 +920,7 @@ void on_segv(int sig, siginfo_t* info, void* ctx) {
              static_cast<unsigned long long>(addr), static_cast<unsigned long long>(legacy_cpu_guest_pc(pc)));
     legacy_cpu_crash_line(pc);
     if (const char* plugin = draw_hooks::in_call()) host_log("  inside plugin %s's on_draw hook (plugin API 31)", plugin);
-    if (const char* plugin = task_hooks::in_call()) host_log("  inside plugin %s's on_task callback (plugin API 32)", plugin);
+    if (const plugin_calls::In in = plugin_calls::t_in; in.plugin) host_log("  inside plugin %s's %s (plugin API 32)", in.plugin, in.what);
     host_log("  rax=%llx rdi=%llx rsi=%llx rdx=%llx rcx=%llx r8=%llx r13=%llx r15=%llx rsp=%llx rbp=%llx",
              static_cast<unsigned long long>(uc->uc_mcontext.gregs[REG_RAX]),
              static_cast<unsigned long long>(uc->uc_mcontext.gregs[REG_RDI]),

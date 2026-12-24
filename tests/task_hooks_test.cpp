@@ -1,4 +1,5 @@
-// Plugin API 32's on_task callbacks (host/task_hooks.cpp) on their own, with
+// Plugin API 32's on_task callbacks (host/task_hooks.cpp, with the rules of
+// host/plugin_calls.h) on their own, with
 // a stand-in for the runner that remembers which points are asked for and
 // reaches them as a frame does:
 //   - a group by the game's name and by the short one; one there is not, no
@@ -18,10 +19,11 @@
 //     call has, over hundreds of rounds against a thread that never stops
 //     reaching the point;
 //   - a plugin unloaded: its callbacks go, the others stay;
-//   - in_call names the plugin inside its callback only.
+//   - plugin_calls::t_in names the plugin inside its callback only.
 #include "host/task_hooks.h"
 
 #include "decomp/tasks/runner.h"
+#include "host/plugin_calls.h"
 
 #include <atomic>
 #include <chrono>
@@ -76,7 +78,7 @@ struct Seen {
 } g_seen;
 void say(const BbTask* t, void* user) {
     CHECK(t->size == sizeof(BbTask) && t->reserved == 0);
-    g_seen = {t->group, t->when, t->step, task_hooks::in_call() ? task_hooks::in_call() : ""};
+    g_seen = {t->group, t->when, t->step, plugin_calls::t_in.plugin ? plugin_calls::t_in.plugin : ""};
     g_said.emplace_back(static_cast<const char*>(user));
 }
 void twice(const BbTask* t, void* user) { say(t, user), say(t, user); }
@@ -112,7 +114,7 @@ void order() {
     frame(0.0125f);
     CHECK((said() == Said{"d", "c", "a", "b"}));
     CHECK(g_seen.group == "TaskLineIdx_InGame_MoveMapStep" && g_seen.when == BB_TASK_AFTER && g_seen.step == 0.0125f && g_seen.plugin == "two");
-    CHECK(task_hooks::in_call() == nullptr);
+    CHECK(plugin_calls::t_in.plugin == nullptr);
     CHECK(add("one", "MoveMapStep", BB_TASK_AFTER, nullptr, kA) == 0 && points() == 3);  // two's is still there
     CHECK(add("one", "PadStep", BB_TASK_AFTER, nullptr, kD) == 0 && points() == 2);
     frame();
@@ -155,7 +157,7 @@ void a_throw() {
     CHECK(add("one", "SoundStep", BB_TASK_AFTER, throws, nullptr) == 0 && points() == 2);
     frame();
     CHECK((said() == Said{"throws", "b", "throws"}));
-    CHECK(points() == 1 && task_hooks::in_call() == nullptr);  // nothing is left at the sound's
+    CHECK(points() == 1 && plugin_calls::t_in.plugin == nullptr);  // nothing is left at the sound's
     frame();
     CHECK((said() == Said{"b"}));
     g_throw = false;
@@ -172,7 +174,7 @@ void changes(const BbTask* t, void* user) {
     CHECK(add("one", "DrawBegin", BB_TASK_BEFORE, nullptr, user) == 0);  // itself
     CHECK(add("two", "DrawBegin", BB_TASK_BEFORE, nullptr, kB) == 0);    // the next one
     CHECK(add("one", "DrawBegin", BB_TASK_BEFORE, say, kD) == 0);        // a new one
-    CHECK(std::strcmp(task_hooks::in_call(), "one") == 0);
+    CHECK(std::strcmp(plugin_calls::t_in.plugin, "one") == 0);
 }
 void from_inside() {
     CHECK(add("one", "DrawBegin", BB_TASK_BEFORE, changes, kA) == 0 && add("two", "DrawBegin", BB_TASK_BEFORE, say, kB) == 0);

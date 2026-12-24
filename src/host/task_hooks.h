@@ -7,11 +7,9 @@
 // one the list runs as if there were none.
 //
 // Every call is on the game's main thread, one after the other in the order
-// they were registered. A removal (on_task with no fn, a plugin taken away)
-// from another thread waits until a call of that callback has returned, so
-// once it returns the callback is not running and is not called again. From
-// inside a callback nothing waits: it may take itself or another away, and
-// one it registers is called from the next time its point is reached.
+// they were registered. What a callback may do and what a removal promises:
+// host/plugin_calls.h. One that a callback registers is called from the next
+// time its point is reached.
 
 #include "bbhost_plugin.h"
 
@@ -29,8 +27,5 @@ int add(const char* name, const char* group, std::uint32_t when, BbTaskFn fn, vo
 void plugin_on(const std::string& name, bool on);
 // A plugin unloaded: its callbacks go.
 void drop_plugin(const std::string& name);
-
-// The plugin whose callback is running on this thread, or null (the crash report).
-const char* in_call();
 
 }  // namespace task_hooks

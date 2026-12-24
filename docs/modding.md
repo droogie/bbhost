@@ -483,6 +483,24 @@ bbhost's PC enhancements work this way and serve as examples:
 - `src/engine/rebirth.cpp` adds "Rebirth in the Nightmare" to the Altar of
   Despair's talk script and drives the level-up screen from it.
 
+A changed script goes into the mods folder like any other file:
+`dvdroot_ps4/event/m24_01_00_00.emevd.dcx`, or
+`dvdroot_ps4/script/talk/m21_00_00_00.talkesdbnd.dcx`, in the game's own
+format. [DarkScript 3](https://github.com/aintunez/DarkScript3) edits
+Bloodborne's event scripts, and
+[Soulstruct](https://github.com/grimrukh/soulstruct) turns event and talk
+scripts into Python and back.
+
+A script is not held to what the game's instructions can do. A plugin can add
+instructions and conditions to the event scripts and functions and commands to
+the talk scripts, and the script uses them by their numbers: `3000[0]`, with
+the arguments the plugin reads
+([plugins](plugins.md#lines-of-the-scripts-v32)). DarkScript 3 takes the
+instructions it knows from a file, `bb-common.emedf.json`, so each new one
+needs an entry there. Without the plugin such a line does nothing, and the log
+names it. A script that uses them and its plugin belong together: ship both in
+one mod.
+
 ## Tools
 
 The `tools/` folder has small, independent scripts for the game's formats:

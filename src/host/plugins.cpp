@@ -55,6 +55,7 @@
 #include "host/shader_overrides.h"
 #include "host/scene_look.h"
 #include "host/stable_list.h"
+#include "host/script_hooks.h"
 #include "host/task_hooks.h"
 #include "host/updater.h"
 #include "host/window.h"
@@ -1267,6 +1268,31 @@ int api_on_task(const char* name, const char* group, std::uint32_t when, BbTaskF
     }
     return task_hooks::add(name, group, when, fn, user);
 }
+
+// Plugin API 32's lines of the scripts (host/script_hooks.h): for a plugin
+// that says it changes the game, whose worlds are its own online.
+bool changes_the_game(const char* name) {
+    for (const Plugin& p : g_plugins)
+        if (name && p.name == name) return p.info && (p.info->flags & BB_PLUGIN_GAMEPLAY);
+    return false;
+}
+bool script_line_early(const char* name, const char* call) {
+    if (g_early) host_log("plugin: %s: %s before the image phase - refused (from bb_plugin_image on)", name ? name : "", call);
+    return g_early;
+}
+int api_event_instruction(const char* name, std::int32_t bank, std::int32_t id, BbEventInstructionFn fn, void* user) {
+    return script_line_early(name, "event_instruction") ? 1 : script_hooks::event_instruction(name, changes_the_game(name), bank, id, fn, user);
+}
+int api_event_condition(const char* name, std::int32_t bank, std::int32_t id, BbEventConditionFn fn, void* user) {
+    return script_line_early(name, "event_condition") ? 1 : script_hooks::event_condition(name, changes_the_game(name), bank, id, fn, user);
+}
+int api_talk_function(const char* name, std::int32_t id, BbTalkFn fn, void* user) {
+    return script_line_early(name, "talk_function") ? 1 : script_hooks::talk_function(name, changes_the_game(name), id, fn, user);
+}
+int api_talk_command(const char* name, std::int32_t id, BbTalkFn fn, void* user) {
+    return script_line_early(name, "talk_command") ? 1 : script_hooks::talk_command(name, changes_the_game(name), id, fn, user);
+}
+
 int api_on_draw(const char* name, BbDrawFn fn, void* user) { return draw_hooks::add(name, name ? shader_owner(name) : 0, fn, user); }
 
 int api_draw_texture_name(std::uint64_t view, std::uint32_t id, char* out, std::size_t n) {
@@ -1912,7 +1938,7 @@ const BbHostApi g_api = {
     &api_cutscene,
     &api_screen_shapes,
     &api_on_draw, &api_draw_texture_name, &api_draw_state, &api_draw_state_make,
-    &api_on_task,
+    &api_on_task, &api_event_instruction, &api_event_condition, &api_talk_function, &api_talk_command,
 };
 
 std::string read_file(const std::string& path) {
@@ -2170,6 +2196,7 @@ void plugins_load() {
             render_hooks_plugin_on(p.name, false);
             draw_hooks::plugin_on(p.name, false);
             task_hooks::plugin_on(p.name, false);
+            script_hooks::plugin_on(p.name, false);
         }
         if (const int aa = render_api::aa_of_flags(flags); aa != kAaNone) {
             std::lock_guard<std::mutex> lk(g_aa_mu);
@@ -2194,6 +2221,7 @@ void plugins_load() {
                 render_hooks_drop(p.name);  // what it registered goes with it
                 draw_hooks::drop_plugin(p.name);
                 task_hooks::drop_plugin(p.name);
+                script_hooks::drop_plugin(p.name);
                 {
                     std::lock_guard<std::mutex> lk(g_aa_mu);
                     g_aa_claims.erase(p.name);
@@ -2241,6 +2269,7 @@ void plugins_load() {
 
 void plugins_image(ElfImage* image) {
     g_image = image;
+    script_hooks::install();
     if (!g_plugins.empty() && api_eboot_is_109()) {
         world_pause_install(image);  // plugin API 29's world_pause
         static const std::uint8_t prologue[17] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
@@ -2264,6 +2293,7 @@ void plugins_image(ElfImage* image) {
                 render_hooks_drop(p.name);
                 draw_hooks::drop_plugin(p.name);
                 task_hooks::drop_plugin(p.name);
+                script_hooks::drop_plugin(p.name);
                 {
                     std::lock_guard<std::mutex> lk(g_aa_mu);
                     g_aa_claims.erase(p.name);
@@ -2365,6 +2395,7 @@ void plugins_frame() {
             if (render_hooks_plugin_on(r.name, on)) republish_settings();
             draw_hooks::plugin_on(r.name, on);
             task_hooks::plugin_on(r.name, on);
+            script_hooks::plugin_on(r.name, on);
             aa_update();
         } else if (r.kept) {
             const std::string raw = toml_value(r.value);

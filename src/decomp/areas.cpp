@@ -9,6 +9,7 @@ void decomp_event_interpreter_add();   // events/interpreter.cpp: the EMEVD inte
 void decomp_player_data_add();         // player/player_data.cpp: echoes, the level price, item discovery
 void decomp_item_lots_add();           // items/item_lots.cpp: the item-lot roll
 void decomp_talk_evaluator_add();      // talk/evaluator.cpp: the EzState expression evaluator
+void decomp_talk_commands_add();       // talk/commands.cpp: the talk scripts' commands past the game's own
 void decomp_chalice_ritual_add();      // chalice/ritual.cpp: a chalice ritual's roll, map uid and pairs
 void decomp_follow_camera_add();       // camera/follow_camera.cpp: ChrExFollowCam::Update
 void decomp_gx_flush_wait_add();       // gx/flush_wait.cpp: the render path's flush wait
@@ -59,6 +60,7 @@ void decomp_add_areas() {
     decomp_player_data_add();
     decomp_item_lots_add();
     decomp_talk_evaluator_add();
+    decomp_talk_commands_add();
     decomp_chalice_ritual_add();
     decomp_follow_camera_add();
     decomp_gx_flush_wait_add();

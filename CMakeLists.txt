@@ -108,6 +108,7 @@ add_executable(bbhost
   src/host/plugins.cpp
   src/host/draw_hooks.cpp
   src/host/task_hooks.cpp
+  src/host/script_hooks.cpp
   src/host/render_hooks.cpp
   src/host/shader_overrides.cpp
   src/host/scene_look.cpp
@@ -304,6 +305,13 @@ target_include_directories(bb_plugin_frame_points PRIVATE include)
 set_target_properties(bb_plugin_frame_points PROPERTIES OUTPUT_NAME frame_points PREFIX "" CXX_STANDARD 17)
 if(WIN32)
   target_link_options(bb_plugin_frame_points PRIVATE -static)
+endif()
+# The scripts' lines (plugin API 32), the same way.
+add_library(bb_plugin_script_lines MODULE examples/plugins/script_lines/script_lines.cpp)
+target_include_directories(bb_plugin_script_lines PRIVATE include)
+set_target_properties(bb_plugin_script_lines PROPERTIES OUTPUT_NAME script_lines PREFIX "" CXX_STANDARD 17)
+if(WIN32)
+  target_link_options(bb_plugin_script_lines PRIVATE -static)
 endif()
 # The in-game menu example (plugin API 29, docs/plugins.md's In-game menus,
 # which holds it whole - plugin_menu_docs_test checks they are the same).
@@ -697,6 +705,7 @@ set(BBHOST_DECOMP_SOURCES
   src/decomp/player/player_data.cpp
   src/decomp/items/item_lots.cpp
   src/decomp/talk/evaluator.cpp
+  src/decomp/talk/commands.cpp
   src/decomp/chalice/ritual.cpp
   src/decomp/camera/follow_camera.cpp
   src/decomp/gx/flush_wait.cpp
@@ -1641,9 +1650,12 @@ if(UNIX)
   bbhost_decomp_test(insn SOURCES src/decomp/insn.cpp)
   bbhost_decomp_test(insn_eboot SOURCES src/decomp/insn.cpp)
   bbhost_decomp_test(event_interpreter SOURCES src/decomp/events/flag_store.cpp)
+  # The scripts' lines that are a plugin's: in the event interpreter, and below in the talk scripts' evaluator and commands.
+  bbhost_decomp_test(event_own_lines SOURCES src/decomp/events/flag_store.cpp src/host/script_hooks.cpp)
   bbhost_decomp_test(player_data)
   bbhost_decomp_test(item_lots SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
-  bbhost_decomp_test(talk_evaluator SOURCES src/engine/esd.cpp LIBS gcn)
+  bbhost_decomp_test(talk_evaluator SOURCES src/engine/esd.cpp src/host/script_hooks.cpp LIBS gcn)
+  bbhost_decomp_test(talk_commands SOURCES src/host/script_hooks.cpp)
   bbhost_decomp_test(chalice_ritual)
   # Scaleform's font-handle set: the removal by pointer (engine/font_handle_set.h) against the game's
   # HashSet RemoveAlt on sets its own add builds - the same bytes with one entry a key, the right entry with two.
@@ -1763,6 +1775,11 @@ if(UNIX)
   target_include_directories(task_hooks_test PRIVATE src include)
   target_link_libraries(task_hooks_test PRIVATE Threads::Threads)
   add_test(NAME task_hooks_test COMMAND task_hooks_test)
+  # Plugin API 32's lines of the scripts on their own (tests/script_hooks_test.cpp).
+  add_executable(script_hooks_test tests/script_hooks_test.cpp src/host/script_hooks.cpp)
+  target_include_directories(script_hooks_test PRIVATE src include)
+  target_link_libraries(script_hooks_test PRIVATE Threads::Threads)
+  add_test(NAME script_hooks_test COMMAND script_hooks_test)
   # The plugins' hooks: a list the game's threads read while one is added (host/stable_list.h), and the jump to one
   # written over an entry other threads run into (engine/entry_jump.h).
   add_executable(stable_list_test tests/stable_list_test.cpp)

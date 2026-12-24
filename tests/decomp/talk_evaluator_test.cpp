@@ -14,14 +14,21 @@
 // denormals, the int range's edges, division by zero, strings). The
 // environment answers a hash of the call, sometimes with a new string.
 //
+// A plugin's functions (decomp/talk/own_calls.h, host/script_hooks.cpp): the
+// same, with the environment's place in the image the talk scripts' own.
+// Under the game's evaluator the environment answers every function; under
+// ours a plugin answers some from 63 on, from what it is given of the call.
+//
 // Stubbed in the image: the heap lookup a string's destruction asks
 // (sub_247b720: our allocator) and the wide-string imports. Skips without the
 // 1.09 eboot.
 #include "decomp/talk/evaluator.cpp"
 
+#include "decomp/events/own_lines.h"
 #include "eboot_kit.h"
 #include "engine/esd.h"
 #include "gcn/container.h"
+#include "host/script_hooks.h"
 #include "test_app0.h"
 
 #include <algorithm>
@@ -35,7 +42,13 @@
 
 #include <sys/mman.h>
 
-// What decomp.cpp provides in the game.
+// What the game's build provides.
+void* thunk_wrap(void* fn) { return fn; }
+int decomp_placed(const char* name) { return std::strcmp(name, "sub_2b73910") == 0; }
+void talk_command_host(bool (*)(BbTalkCall*)) {}
+bool talk_commands_asked() { return false; }
+void event_line_host(const EventLineHost&) {}
+bool event_lines_asked() { return false; }
 
 namespace {
 
@@ -234,10 +247,15 @@ float special_float(eboot_kit::Rng& r) {
 u64 garbage(eboot_kit::Rng& r) { return r.next() & 0xffffffff00000000ull; }
 
 struct Env {
-    void** vtable;
+    void* const* vtable;
     int machine_tag;
+    int pad;
+    std::int32_t entity;  // the one who talks
 };
+static_assert(offsetof(Env, entity) == 0x10, "as the talk scripts' environment has it");
+constexpr u64 kTalkTable = 0x575aab0, kTalkQuery = 0x243ad60;  // that environment's functions, and the one in slot 2
 void* g_env_vtable[3];
+void* const* g_env = g_env_vtable;  // the table the states' environments get
 
 struct State {
     Heap heap;
@@ -294,7 +312,7 @@ void build(State& s, u64 seed, int start) {
     std::memset(s.child, 0xab, sizeof s.child);
     Value ret = r.chance(0.2) ? Value{0x7fffffff, kInt, 0} : make_value(r, s, 0.2);
     std::memcpy(s.child + talk_script::kChildReturn, &ret, sizeof ret);
-    s.env = Env{g_env_vtable, 7};
+    s.env = Env{g_env, 7, 0, static_cast<std::int32_t>(2400000 + (seed & 0xffff))};
     auto put = [&](std::size_t off, const void* p) { std::memcpy(s.machine + off, &p, 8); };
     put(talk_script::kMachineVariables, s.vars);
     put(talk_script::kMachineArguments, s.args);
@@ -308,7 +326,92 @@ u64 mix(u64 h, u64 v) {
     return h;
 }
 
+// A plugin's function: what it is given, as a line and as a hash, and an
+// answer from that. The environment's stand-in for the same function gives
+// both from the game's call object.
+struct Seen {
+    std::string line;
+    u64 h;
+    void number(u32 type, u32 b) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, " | %u:%08x", type, b);
+        line += buf;
+        h = mix(mix(h, type), b);
+    }
+    void chars(const u16* t) {
+        line += " | 3:";
+        h = mix(h, kString);
+        for (; *t; ++t) {
+            line += std::to_string(*t) + ",";
+            h = mix(h, *t);
+        }
+    }
+};
+void answer(u64 h, u32* type, u32* b) {
+    eboot_kit::Rng r(h);
+    *type = r.chance(0.5) ? kFloat : kInt;
+    const float f = special_float(r);
+    if (*type == kFloat) std::memcpy(b, &f, 4);
+    else *b = r.u32();
+}
+Seen seen_of(std::int32_t id, int count, std::int32_t entity) {
+    return {"a plugin's " + std::to_string(id) + " n " + std::to_string(count) + " of " + std::to_string(entity), mix(static_cast<u32>(id), static_cast<u64>(count))};
+}
+
+constexpr std::int32_t kFirstOwn = 63, kOwn = 6;  // the functions a plugin has; the ones after them are nobody's
+int g_own_calls = 0, g_misgiven = 0, g_misled = 0;
+bool g_ours = false, g_claimed = false;  // our evaluator runs; the plugin has its functions
+
+void plugins_function(BbTalkCall* call, void* user) {
+    ++g_own_calls;
+    Seen s = seen_of(call->id, static_cast<int>(call->count) + 1, call->entity);
+    if (call->size != sizeof(BbTalkCall) || call->id != *static_cast<const std::int32_t*>(user) || call->result.type != BB_TALK_INT || call->result.i) ++g_misgiven;
+    for (u32 i = 0; i < call->count; ++i) {
+        const BbTalkValue& v = call->args[i];
+        u32 b = 0;
+        if (v.type == BB_TALK_TEXT) {
+            s.chars(v.text);
+            if (v.i || v.f != 0) ++g_misgiven;
+            continue;
+        }
+        if (v.text) ++g_misgiven;
+        if (v.type == BB_TALK_FLOAT) {
+            std::memcpy(&b, &v.f, 4);
+            if (v.f > -2147483648.0f && v.f < 2147483648.0f && v.i != static_cast<int>(v.f)) ++g_misgiven;
+        } else {
+            b = static_cast<u32>(v.i);
+            if (v.f != static_cast<float>(v.i)) ++g_misgiven;
+        }
+        s.number(v.type, b);
+    }
+    g_state->calls.push_back(s.line);
+    u32 b;
+    answer(s.h, &call->result.type, &b);
+    // The other one is nobody's business.
+    call->result.i = static_cast<std::int32_t>(call->result.type == BB_TALK_INT ? b : ~b);
+    if (call->result.type == BB_TALK_FLOAT) std::memcpy(&call->result.f, &b, 4);
+    else call->result.f = -12345.0f;
+}
+
 GUEST_ABI Value* env_query(Value* out, Env* env, Call* c, u8* machine) {
+    // The id as the game's functions get it, from the call object.
+    using Number = GUEST_ABI std::int32_t (*)(const Call*);
+    const std::int32_t id = g_env == g_env_vtable ? 0 : (*reinterpret_cast<Number* const*>(c))[2](c);
+    if (id >= kFirstOwn && id < kFirstOwn + kOwn) {
+        if (g_ours && g_claimed) ++g_misled;  // that is the plugin's to answer
+        Seen s = seen_of(id, static_cast<int>(c->count), env->entity);
+        for (int i = 1; i < c->count && i < 8; ++i) {
+            const Value& a = c->v[i];
+            if (a.type == kString) s.chars(reinterpret_cast<const u16*>((text(reinterpret_cast<const String*>(a.payload))).c_str()));
+            else if (a.type == kFloat || a.type == kInt) s.number(a.type, static_cast<u32>(a.payload));
+            else s.number(kInt, 0);  // a type nothing writes
+        }
+        g_state->calls.push_back(s.line);
+        u32 type, b;
+        answer(s.h, &type, &b);
+        *out = Value{b, type, 0};
+        return out;
+    }
     std::string line = "id " + std::to_string(static_cast<std::int32_t>(c->v[0].payload)) + " n " + std::to_string(c->count) +
                        " m " + std::to_string(env->machine_tag) + (machine == g_state->machine ? "" : " other machine");
     u64 h = static_cast<u32>(c->v[0].payload);
@@ -342,6 +445,7 @@ using Evaluate = GUEST_ABI Value* (*)(Value*, u8*, Context*, const u8*);
 
 Value run(State& s, bool game, const u8* code) {
     g_state = &s;
+    g_ours = !game;
     g_heap = &s.heap;
     Value out{0x5555555555555555ull, 0x55555555, 0x55555555};
     if (game) eboot_kit::fn<Evaluate>(0x2b73910)(&out, s.machine, &s.ctx, code);
@@ -462,6 +566,7 @@ struct Gen {
     std::vector<u8> out;
     int depth = 0;  // values this expression pushed and has not popped
     int max_depth = 0;
+    bool past = false;  // calls of functions past the talk scripts' own, too
 
     void emit(u8 b) { out.push_back(b); }
     void emit4(u32 v) {
@@ -511,7 +616,7 @@ struct Gen {
 
     // One value pushed, of `budget` nodes at most.
     void value(int budget) {
-        const int k = budget <= 1 ? r.range(0, 3) : r.range(0, 13);
+        const int k = budget <= 1 ? r.range(0, 3) : past && r.chance(0.3) ? 8 : r.range(0, 13);
         switch (k) {
         case 0: case 1: literal(); return;
         case 2: emit(static_cast<u8>(0xaf + r.range(0, 7))); pushed(1); return;
@@ -546,7 +651,20 @@ struct Gen {
         }
         case 8: case 9: {  // a call
             const int n = r.range(0, 6);
-            if (r.chance(0.8)) {
+            if (past && r.chance(0.5)) {
+                const int id = kFirstOwn + r.range(-2, kOwn + 2);
+                if (r.chance(0.8)) {
+                    emit(0x82);
+                    emit4(static_cast<u32>(id));
+                } else {
+                    emit(0x80);
+                    const float f = static_cast<float>(id) + (r.chance(0.5) ? 0.75f : 0.0f);
+                    u32 b;
+                    std::memcpy(&b, &f, 4);
+                    emit4(b);
+                }
+                pushed(1);
+            } else if (r.chance(0.8)) {
                 emit(static_cast<u8>(0x40 + r.range(0, 62)));
                 pushed(1);
             } else {
@@ -604,8 +722,9 @@ struct Gen {
     }
 };
 
-std::vector<u8> random_expression(eboot_kit::Rng& r) {
+std::vector<u8> random_expression(eboot_kit::Rng& r, bool past = false) {
     Gen g{r};
+    g.past = past;
     g.value(r.range(1, 24));
     g.emit(0xa1);
     return g.out;
@@ -737,5 +856,40 @@ int main() {
     }
     eboot_kit::guest_fp();
     std::printf("decomp_talk_evaluator: %d cases under the host's floating-point mode, %d differ\n", g_cases - before, g_bad - bad_before);
+
+    // A plugin's functions.
+    decomp_talk_evaluator_add();
+    script_hooks::install();
+    static std::int32_t ids[kOwn];
+    for (std::int32_t i = 0; i < kOwn; ++i) {
+        ids[i] = kFirstOwn + i;
+        if (script_hooks::talk_function("test_lines", true, ids[i], &plugins_function, &ids[i]) != 0) ++g_bad;
+    }
+    // Asked with the talk scripts' environment only: with another one's table
+    // every call is that one's.
+    int own_before = g_own_calls;
+    const int other = g_cases;
+    for (int i = 0; i < kFuzz / 6; ++i) {
+        const std::vector<u8> code = random_expression(r, true);
+        check(code, r.next());
+    }
+    if (g_own_calls != own_before) {
+        std::printf("decomp_talk_evaluator: %d calls of another environment went to the plugin\n", g_own_calls - own_before);
+        ++g_bad;
+    }
+    // The talk scripts' own: its table in the image, its function there the stand-in.
+    patch_jump(kTalkQuery, reinterpret_cast<const void*>(&env_query));
+    g_env = reinterpret_cast<void* const*>(eboot_kit::at(kTalkTable));
+    g_claimed = true;
+    const int own_cases = g_cases, own_bad = g_bad;
+    own_before = g_own_calls;
+    for (int i = 0; i < kFuzz; ++i) {
+        const std::vector<u8> code = random_expression(r, true);
+        check(code, r.next());
+    }
+    const int given = g_own_calls - own_before;
+    std::printf("decomp_talk_evaluator: %d cases with functions of a plugin's (%d calls of them, %d beside another environment's), %d differ, %d misgiven, %d not asked for\n",
+                g_cases - own_cases, given, g_cases - other, g_bad - own_bad, g_misgiven, g_misled);
+    if (g_misgiven || g_misled || given < kFuzz / 4) ++g_bad;
     return g_bad ? 1 : 0;
 }

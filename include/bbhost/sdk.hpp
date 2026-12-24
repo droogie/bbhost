@@ -182,6 +182,33 @@ public:
         return api->on_task(plugin, group, when, &Plugin::task_thunk, &tasks_.back()) == 0;
     }
 
+    // --- lines of the scripts (v32) ------------------------------------------
+    // An instruction or a condition of the event scripts, bank 3000 or higher,
+    // a function (63 and up) or a command (88 and up) of the talk scripts,
+    // carried out by `fn` (docs/plugins.md, "Lines of the scripts"). For a
+    // plugin that says it changes the game (BB_PLUGIN_GAMEPLAY). False on an
+    // older host, or refused (the log says why).
+    bool event_instruction(const char* plugin, std::int32_t bank, std::int32_t id, std::function<void(BbEventCall&)> fn) {
+        if (!scripts()) return false;
+        instructions_.push_back(std::move(fn));
+        return api->event_instruction(plugin, bank, id, &Plugin::instruction_thunk, &instructions_.back()) == 0;
+    }
+    bool event_condition(const char* plugin, std::int32_t bank, std::int32_t id, std::function<bool(const BbEventCall&)> fn) {
+        if (!scripts()) return false;
+        conditions_.push_back(std::move(fn));
+        return api->event_condition(plugin, bank, id, &Plugin::condition_thunk, &conditions_.back()) == 0;
+    }
+    bool talk_function(const char* plugin, std::int32_t id, std::function<void(BbTalkCall&)> fn) {
+        if (!scripts()) return false;
+        talks_.push_back(std::move(fn));
+        return api->talk_function(plugin, id, &Plugin::talk_thunk, &talks_.back()) == 0;
+    }
+    bool talk_command(const char* plugin, std::int32_t id, std::function<void(BbTalkCall&)> fn) {
+        if (!scripts()) return false;
+        talks_.push_back(std::move(fn));
+        return api->talk_command(plugin, id, &Plugin::talk_thunk, &talks_.back()) == 0;
+    }
+
     // --- the world -----------------------------------------------------------
     std::vector<BbChr> characters() const {
         std::size_t n = 0;
@@ -281,6 +308,12 @@ private:
         for (auto& f : static_cast<Plugin*>(self)->flags_) f(id, value != 0);
     }
     static void task_thunk(const BbTask* task, void* fn) { (*static_cast<std::function<void(const BbTask&)>*>(fn))(*task); }
+    bool scripts() const { return api->version >= 32 && api->size >= offsetof(BbHostApi, talk_command) + sizeof(api->talk_command); }
+    static void instruction_thunk(BbEventCall* call, void* fn) { (*static_cast<std::function<void(BbEventCall&)>*>(fn))(*call); }
+    static int condition_thunk(const BbEventCall* call, void* fn) {
+        return (*static_cast<std::function<bool(const BbEventCall&)>*>(fn))(*call) ? 1 : 0;
+    }
+    static void talk_thunk(BbTalkCall* call, void* fn) { (*static_cast<std::function<void(BbTalkCall&)>*>(fn))(*call); }
     static void camera_thunk(BbCamera* cam, void* self) {
         for (auto& f : static_cast<Plugin*>(self)->cameras_) f(*cam);
     }
@@ -288,7 +321,11 @@ private:
     std::vector<std::function<void(std::uint32_t)>> loads_;
     std::vector<std::function<void(std::uint32_t, bool)>> flags_;
     std::vector<std::function<void(BbCamera&)>> cameras_;
+    // Deques: the host keeps the address of each.
     std::deque<std::function<void(const BbTask&)>> tasks_;
+    std::deque<std::function<void(BbEventCall&)>> instructions_;
+    std::deque<std::function<bool(const BbEventCall&)>> conditions_;
+    std::deque<std::function<void(BbTalkCall&)>> talks_;
 };
 
 // The packed map block (player_block) as its parts: m24_01_00_00 = {24, 1, 0, 0}.
