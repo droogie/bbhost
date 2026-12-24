@@ -4126,7 +4126,11 @@ bool host_window_pump() {
         // arrow the moment the pad moves and brings it back with the mouse.
         const bool idle = !host_options_open() && !ingame_menu_open() && (std::chrono::steady_clock::now() - last > std::chrono::seconds(5) ||
                                                    host_input_device() == InputDevice::Pad);
-        const bool pointer = !host_mouse_relative() && !idle;
+        // Nor in the game's menus with Mouse in menus off: it does nothing
+        // there. What takes the mouse whatever that setting says keeps it.
+        const bool unused = !host_settings_ref().mouse_menu && !host_options_open() && !ingame_menu_open() &&
+                            !plugin_panel_shown();
+        const bool pointer = !host_mouse_relative() && !idle && !unused;
         const bool draw_cursor = host_settings_ref().draw_cursor;
         const bool ours = draw_cursor && pointer && !ingame_menu_open();  // the menu draws its own on top
         // The window system's, when it is the one in use. Relative mode hides

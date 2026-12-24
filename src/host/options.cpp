@@ -403,7 +403,7 @@ Setting g_set[kSettingCount] = {
     // On, as in DS3: a click only reaches the menus while one is open
     // (engine/menu_pointer.h), so it cannot swing a weapon in the world.
     {"mouse_menu", "Mouse in menus", {"Off", "On"}, 1,
-     "Click confirms, right-click goes back, the wheel moves the cursor.", false},
+     "Click confirms, right-click goes back, the wheel moves the cursor. Off hides the pointer in them too.", false},
     // On by default, and it only *disables* the automatic behaviour: the
     // mouse turns the camera whenever a menu is not open, which is what DS3
     // does and what a PC player expects. Off hands the camera back to the pad.
