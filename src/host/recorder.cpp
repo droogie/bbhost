@@ -888,7 +888,7 @@ void replay_block(const Block& b) {
         }
         case Op::kForeignSubmit: {
             const auto* r = reinterpret_cast<const stream::ForeignSubmit*>(p);
-            stream_submit_job(&r->cmd, 1, r->wait, r->wait_stage, r->signal, r->fence, 0, ~0ull, r->id, VK_NULL_HANDLE, 0, r->wait_value);
+            stream_submit_job(&r->cmd, 1, r->wait, r->wait_stage, r->signal, r->fence, 0, ~0ull, r->id, VK_NULL_HANDLE, 0, 0, r->hold, r->hold_arg);
             break;
         }
         case Op::kDrawState: {
@@ -2097,7 +2097,7 @@ void Rec::end_submit(const stream::EndSubmit& s) {
 }
 
 std::uint64_t Rec::foreign_submit(VkCommandBuffer cmd, VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal, VkFence fence,
-                                  std::uint64_t wait_value) {
+                                  PresenterHold hold, std::uint64_t hold_arg) {
     static std::uint64_t next = 0;  // under g.mu
     before_op(REC_SITE);
     std::uint8_t* at = append_record(Op::kForeignSubmit, sizeof(stream::ForeignSubmit));
@@ -2108,7 +2108,8 @@ std::uint64_t Rec::foreign_submit(VkCommandBuffer cmd, VkSemaphore wait, VkPipel
     r->wait_stage = wait_stage;
     r->signal = signal;
     r->fence = fence;
-    r->wait_value = wait_value;
+    r->hold = hold;
+    r->hold_arg = hold_arg;
     r->id = ++next;
     const std::uint64_t id = r->id;
     publish_block(true);  // (inline: replayed here, and the record may be reused after)

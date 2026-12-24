@@ -18,13 +18,21 @@
 // that time this thread sat in the wait for its image, every copy long run.
 // While the card waits, its queue is dry and the display has its turn.
 //
-// So this thread waits as long as the display's refresh rate can explain. An
-// image later than that is left to the card: its copy goes in at once and waits
-// there. The card then waits for every image that is not back yet, for a while,
-// before this thread is tried again. And where that does not bring an image
-// back either - a covered window, a screen switched off - the copy is let go
-// all the same (into an image the display still has: at worst it shows the new
-// picture a moment early), the game goes on, and this thread waits again.
+// So this thread waits as long as the display's refresh rate can explain. For
+// an image later than that the card waits: the copy is handed in at once, and
+// the submission thread keeps it back until the image is there, with all that
+// the game hands over behind it, so that the card runs dry. So it goes for every
+// image that is not back yet, for a while, before this thread is tried again.
+// And where that does not bring an image back either - a covered window, a
+// screen switched off - the copy goes in all the same (into an image the display
+// still has: at worst it shows the new picture a moment early), the game goes
+// on, and this thread waits again.
+//
+// It is this program that keeps the copy back, not the card's queue. NVIDIA's
+// driver may wait for that queue inside a present, in the kernel and with the
+// device's lock held, and a signal from here needs the same lock: a copy that
+// waited in the queue for a semaphore this program signals stopped a game for
+// good (2026-12-24).
 //
 // A display may also be slower than its refresh rate says and nothing be wrong
 // with it: V-Sync at half the rate, a window given 36 pictures a second on a
@@ -134,7 +142,22 @@ inline void came(Watch& w, const Wait& a, std::uint64_t now) {
 // before the one that was given up on).
 inline std::uint64_t card_most(const Watch& w, std::uint64_t now) { return now < w.rest_until ? 0 : kAway; }
 
-// An image came back to the card at `now`, `stood` after the card had come to its copy (0: before that).
+// The submission thread at a copy whose image the display still has.
+struct Hold {
+    std::uint64_t from = 0;  // when it came to the copy
+    std::uint64_t dry = 0;   // when all that was handed in before had run (0: not yet): the card has stood idle since then
+    std::uint64_t stood(std::uint64_t now) const { return dry ? now - dry : 0; }
+};
+// However long the card takes to run dry (a lost device, or worse): nothing waits longer than this for a picture.
+inline constexpr std::uint64_t kHoldMost = 5'000'000'000;
+// The image is not back at `now`, and the card may stand for it for `most`: how long until the next look, 0 where the copy
+// goes in all the same.
+inline std::uint64_t left(const Hold& h, std::uint64_t now, std::uint64_t most) {
+    if (h.stood(now) >= most || now - h.from >= kHoldMost) return 0;
+    return h.dry ? std::min<std::uint64_t>(most - h.stood(now), 5'000'000) : 1'000'000;
+}
+
+// An image came back to the card at `now`, `stood` after the card had run dry at its copy (0: before that).
 inline void came_to_card(Watch& w, std::uint64_t now, std::uint64_t stood) {
     // Two the card had to wait for, one right behind the other, lie as far apart as the display lets them. Further apart
     // than the card ever waits, something else lay between: a loading screen, another window in front.

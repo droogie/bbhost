@@ -245,10 +245,7 @@ std::uint32_t window_pages() {
 }
 std::uint64_t window_bytes() { return static_cast<std::uint64_t>(window_pages()) * kPageBytes; }
 // What a submission that reads pages just bound waits for: a timeline that
-// counts the binds. A binary semaphore's signal must depend on nothing still to
-// be signalled when a submission waits for it, and the bind may lie behind a
-// presenter's copy that waits on the card for its image (host/window.cpp).
-// Without timeline semaphores there is no such copy: a binary one a slot.
+// counts the binds; without timeline semaphores a binary one a slot.
 VkSemaphore g_bind_tl = VK_NULL_HANDLE;
 std::uint64_t g_bind_value = 0;
 VkSemaphore g_bind_sem[kSlots] = {};

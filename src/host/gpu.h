@@ -978,20 +978,18 @@ void host_gpu_queue_unlock();
 // VkSemaphore to signal, VkFence): its ticket, or 0 when the thread is off
 // and the caller submits itself. The renderer's lock can go once it is
 // queued; host_gpu_wait_submitted(ticket) before presenting what it renders.
-// `wait_value` (not 0): `wait` is a timeline semaphore, waited for until it has
-// that value - the display's image, which the host lets the copy into
-// (host/window.cpp copy_wait_image).
+// `hold` (not null): called with `hold_arg` by that thread when it has come to
+// the copy, everything before it handed in, and the copy goes in once it
+// returns - with whatever the game has handed over since still behind it
+// (host/window.cpp copy_image_wait: the display has the copy's image).
+using PresenterHold = void (*)(std::uint64_t arg);
 std::uint64_t host_gpu_submit_presenter(void* cmd, void* wait, std::uint32_t wait_stage, void* signal, void* fence,
-                                        std::uint64_t wait_value = 0);
+                                        PresenterHold hold = nullptr, std::uint64_t hold_arg = 0);
 bool host_gpu_submits_apart();  // whether that thread runs
-// Whether the queue has come to the copy that waits for `wait_value` (one of the last few): it goes into the driver, and
-// everything the game had handed in before it has run.
-bool host_gpu_queue_at_presenter(std::uint64_t wait_value);
 void host_gpu_queue_lock_only();  // the queue's mutex without waiting for the thread (after host_gpu_wait_submitted)
 void host_gpu_wait_submitted(std::uint64_t ticket);
 bool host_gpu_submitted(std::uint64_t ticket);  // whether that has gone in (true for 0): no wait
-// Whether everything handed to the queue has run (BBHOST_TEST_PRESENT_STARVE's
-// display, host/window.cpp).
+// Whether every submission of the game's that is in the driver has run.
 bool host_gpu_queue_dry();
 // The presenter's own queue (host/window.cpp, BBHOST_PRESENT_OWN_QUEUE): its
 // copy of a frame goes on the second queue and waits there for the game's

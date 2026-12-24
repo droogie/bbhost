@@ -15,9 +15,8 @@ const memory_policy::Policy& host_gpu_memory_policy() {
 }
 void host_gpu_queue_lock() {}
 void host_gpu_queue_unlock() {}
-std::uint64_t host_gpu_submit_presenter(void*, void*, std::uint32_t, void*, void*, std::uint64_t) { return 0; }
+std::uint64_t host_gpu_submit_presenter(void*, void*, std::uint32_t, void*, void*, PresenterHold, std::uint64_t) { return 0; }
 bool host_gpu_submits_apart() { return false; }
-bool host_gpu_queue_at_presenter(std::uint64_t) { return true; }
 void host_gpu_wait_submitted(std::uint64_t) {}
 bool host_gpu_submitted(std::uint64_t) { return true; }
 GpuBusy host_gpu_busy() { return {}; }

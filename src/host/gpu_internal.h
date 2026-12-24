@@ -3586,7 +3586,7 @@ std::string stream_last_op();  // for the device-loss and hang reports
 // otherwise) and `foreign_id` (kForeignSubmit's) are published once it went.
 void stream_submit_job(const VkCommandBuffer* cmds, std::uint32_t ncmds, VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal,
                        VkFence fence, std::uint32_t items, std::uint64_t serial, std::uint64_t foreign_id, VkCommandBuffer xfer = VK_NULL_HANDLE,
-                       std::uint64_t ring_wait = 0, std::uint64_t wait_value = 0);
+                       std::uint64_t ring_wait = 0, std::uint64_t wait_value = 0, PresenterHold hold = nullptr, std::uint64_t hold_arg = 0);
 std::uint64_t stream_submitted_serial();  // the game submissions gone to the queue: the last one's serial + 1
 // What a submission costs on its way (recorder.cpp reports it): the command
 // buffers' begin and end, wherever they run; slot retirement and its fence
@@ -3648,7 +3648,7 @@ public:
     void begin(VkCommandBuffer cmd);
     void end_submit(const stream::EndSubmit& s);
     std::uint64_t foreign_submit(VkCommandBuffer cmd, VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal, VkFence fence,
-                                 std::uint64_t wait_value);
+                                 PresenterHold hold, std::uint64_t hold_arg);
     void pipeline_barrier(VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags dep, std::uint32_t nmem,
                           const VkMemoryBarrier* mem, std::uint32_t nbuf, const VkBufferMemoryBarrier* buf, std::uint32_t nimg,
                           const VkImageMemoryBarrier* img);

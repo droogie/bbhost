@@ -197,11 +197,44 @@ void away() {
     CHECK(w.rest == 0 && w.on_card == 1 && w.stood_ns == 3 * kMs && w.longest_ns == 3 * kMs);
 }
 
+// A copy kept back until its image is there: for as long as the card may stand, counted from when it ran dry.
+void kept_back() {
+    using display_watch::Hold;
+    const auto left = [](const Hold& h, std::uint64_t now, std::uint64_t most) { return display_watch::left(h, now, most); };
+    const std::uint64_t t = 7000 * kMs, most = display_watch::kAway;
+    Hold h;
+    h.from = t;
+    // The card still has work: looked at every millisecond, and no time counts yet.
+    for (const std::uint64_t ms : {0ull, 1ull, 199ull, 200ull, 1000ull, 4999ull}) CHECK(left(h, t + ms * kMs, most) == 1 * kMs);
+    CHECK(h.stood(t + 300 * kMs) == 0);
+    CHECK(left(h, t + 5000 * kMs, most) == 0);  // never dry: a lost device
+    // Dry from 60 ms on: 200 more.
+    h.dry = t + 60 * kMs;
+    CHECK(h.stood(t + 60 * kMs) == 0 && h.stood(t + 75 * kMs) == 15 * kMs);
+    CHECK(left(h, t + 60 * kMs, most) == 5 * kMs && left(h, t + 250 * kMs, most) == 5 * kMs);  // (the program's end is looked for between)
+    CHECK(left(h, t + 257 * kMs, most) == 3 * kMs && left(h, t + 260 * kMs - 1, most) == 1);
+    CHECK(left(h, t + 260 * kMs, most) == 0 && left(h, t + 900 * kMs, most) == 0);
+    // Not at all while the presenting thread does the waiting, dry or not: a copy handed in before the one given up on.
+    CHECK(left(h, t + 61 * kMs, 0) == 0);
+    h.dry = 0;
+    CHECK(left(h, t, 0) == 0 && left(h, t + 61 * kMs, 0) == 0);
+    // Given up on while the card was still busy with what lay before: the rest's end does not bring the wait back to life.
+    Watch w;
+    display_watch::late(w, t);
+    CHECK(left(h, t + 1 * kMs, display_watch::card_most(w, t + 1 * kMs)) == 1 * kMs);
+    display_watch::gave_up(w, t + 2 * kMs);
+    CHECK(left(h, t + 3 * kMs, display_watch::card_most(w, t + 3 * kMs)) == 0);
+    // A card that ran dry late still stands no longer than five seconds after the copy's turn came.
+    h.dry = t + 4950 * kMs;
+    CHECK(left(h, t + 4999 * kMs, most) == 5 * kMs && left(h, t + 5000 * kMs, most) == 0);
+}
+
 // ---- The model ---------------------------------------------------------------
 // The card runs its queue in order: the game's frames, `frame` ms each, and the pictures' copies, which take no time but
-// may wait for their image. The game keeps one frame queued behind the one that runs (a full card), or makes one every
-// `cap` ms. The presenting thread has up to two copies under way. The display hands an image back `pace` ms after the
-// one before, or while it stands only once the card has had nothing to run for `turn` ms.
+// may be kept back for their image, and everything behind them with them. The game keeps one frame queued behind the one
+// that runs (a full card), or makes one every `cap` ms. The presenting thread has up to two copies under way. The display
+// hands an image back `pace` ms after the one before, or while it stands only once the card has had nothing to run for
+// `turn` ms.
 enum class Mode { kWell, kStands, kAway };
 struct Display {
     const char* what;
@@ -228,6 +261,7 @@ Seen minute(const Display& d, bool by_card, double seconds = 60) {
         bool back = true;      // the image is there
         double due = 0;        // when it comes by itself
         double reached = -1;   // when the card came to it
+        display_watch::Hold hold;
     };
     std::deque<Item> queue;
     Watch w;
@@ -258,9 +292,9 @@ Seen minute(const Display& d, bool by_card, double seconds = 60) {
         const bool blocked = !queue.empty() && queue.front().copy && queue.front().on_card && !queue.front().back;
         if (blocked) {
             Item& c = queue.front();
-            if (c.reached < 0) c.reached = now;
+            if (c.reached < 0) c.reached = now, c.hold.from = c.hold.dry = at;
             seen.idle += kTick;
-            if (ns(now - c.reached) >= display_watch::card_most(w, at)) {
+            if (!display_watch::left(c.hold, at, display_watch::card_most(w, at))) {
                 c.back = true;
                 display_watch::gave_up(w, at);
             }
@@ -303,7 +337,7 @@ Seen minute(const Display& d, bool by_card, double seconds = 60) {
             if (gives) {
                 kept->back = true;
                 dry = 0;
-                if (kept != &image) display_watch::came_to_card(w, at, kept->reached < 0 ? 0 : ns(now - kept->reached));
+                if (kept != &image) display_watch::came_to_card(w, at, kept->hold.stood(at));
             }
         }
         if (mode == Mode::kAway) was_there = false, returned = now;
@@ -443,6 +477,7 @@ int main() {
     pace();
     copies_first();
     away();
+    kept_back();
     displays();
     if (g_fail) {
         std::printf("display_watch_test: %d failed\n", g_fail);

@@ -86,8 +86,10 @@ struct ForeignSubmit {
     std::uint32_t pad;
     VkSemaphore signal;
     VkFence fence;
-    std::uint64_t id;          // what host_gpu_wait_submitted waits for
-    std::uint64_t wait_value;  // not 0: `wait` is a timeline semaphore, waited for until it has this value
+    std::uint64_t id;  // what host_gpu_wait_submitted waits for
+    // Not null: called with `hold_arg` by the thread that submits it, just before it does (host/gpu.h PresenterHold).
+    void (*hold)(std::uint64_t);
+    std::uint64_t hold_arg;
 };
 struct DrawState {
     std::uint64_t packet;  // the packet's number (recorder.cpp's packet ring)
