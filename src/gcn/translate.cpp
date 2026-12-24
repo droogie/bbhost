@@ -3926,8 +3926,8 @@ struct Translator {
                     // A particle the camera is inside reaches behind it: one
                     // corner with w at or below zero and the clipper stretches
                     // what is left across the frame. The game's own domain
-                    // shader fades those out; until that is understood, drop
-                    // the vertex (BBHOST_TESS_NEAR_CULL=0 keeps it).
+                    // shader fades those out. tess_near_cull drops such a
+                    // vertex; the host leaves it at 0, which keeps it.
                     Id bad = m.emit(spv::OpIsNan, t_bool, {comps[0]});
                     if (v_patch_culled) bad = m.emit(spv::OpLogicalOr, t_bool, {bad, m.load(t_bool, v_patch_culled)});
                     if (opt.tess_near_cull > 0.0f) {
