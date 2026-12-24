@@ -6325,7 +6325,7 @@ bool init_locked() {
     f2.features.vertexPipelineStoresAndAtomics = VK_TRUE;
     f2.features.pipelineStatisticsQuery = g.profile_stats ? VK_TRUE : VK_FALSE;
     glitch_device_features(f2.features);  // BBHOST_GLITCH=1 only: precise occlusion queries
-    occlusion_device_features(f2.features, dext, &f13.pNext);  // precise queries, conditional rendering
+    occlusion_device_features(f2.features);  // precise queries, a pipeline-statistics query
     // The culling proxies counted by their fragments (host/occlusion.cpp) take
     // a pipeline-statistics query each, and a command buffer cannot have two of
     // one type active (VUID-vkCmdBeginQuery-queryPool-01922): the profiler's,
@@ -14912,9 +14912,9 @@ bool host_gpu_mem_write_serial(std::uint64_t va, const void* data, std::size_t b
     return true;
 }
 
-bool host_gpu_mem_write_ordered(std::uint64_t va, const void* data, std::size_t bytes, std::uint64_t* serial) {
+bool host_gpu_mem_write_ordered(std::uint64_t va, const void* data, std::size_t bytes) {
     std::lock_guard<GpuMutex> lock(g.mu);
-    const ImportSite site("a label or CP write, ordered");
+    const ImportSite site("a write in the stream's order");
     if (!g.ok || !bytes || bytes > 65536) return false;
     if (surfaces_may_cover_locked(va, bytes) || find_render_target(va)) return false;
     Located loc;
@@ -14923,7 +14923,6 @@ bool host_gpu_mem_write_ordered(std::uint64_t va, const void* data, std::size_t 
     VkDeviceSize staging_offset = 0;
     if (!acquire_staging_locked(staging, bytes, staging_offset)) return false;
     std::memcpy(staging.map, data, bytes);
-    if (serial) *serial = g.flushes;  // the submission this write is recorded into
     std::optional<DrawCmds> own;
     if (!DrawCmds::open() && !stream_on()) own.emplace(!g.profile && !g.has_checkpoints);  // with the stream, ops of their own
     transfer_begin_locked();

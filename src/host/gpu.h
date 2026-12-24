@@ -461,11 +461,10 @@ void host_render_worker_jobs(std::uint64_t out[4]);
 // what comes after: on the GPU's timeline in stream order whatever its size,
 // not held back to the end of the command buffer as a small
 // host_gpu_mem_write_serial is, and seen by the reads made while recording (a
-// query's block cleared at its begin, a window of YEBIS's constants). False -
-// the caller writes on the CPU - when the range is not imported, is over
-// 64 KiB, or may hold a texture or a render target (their caches follow the
-// CPU's writes).
-bool host_gpu_mem_write_ordered(std::uint64_t va, const void* data, std::size_t bytes, std::uint64_t* serial);
+// window of YEBIS's constants). False - the caller writes on the CPU - when the
+// range is not imported, is over 64 KiB, or may hold a texture or a render
+// target (their caches follow the CPU's writes).
+bool host_gpu_mem_write_ordered(std::uint64_t va, const void* data, std::size_t bytes);
 // The submissions that must have run (host_gpu_submissions_completed) for every GPU write recorded into
 // [va, va+bytes) that is still to land to have landed - a shader's store, a copy, a fill, a CP write on the GPU's
 // timeline; 0 when none is. By the write tables' pages: a write beside the range in the same page counts too.
@@ -856,14 +855,11 @@ std::string host_gpu_shadow_report();
 // The draw recorder thread's counts (recorder.cpp), for the same report.
 std::string host_gpu_recorder_report();
 // Occlusion (occlusion.cpp). A ZPASS_DONE dump (EVENT_WRITE PIXEL_PIPE_STAT_DUMP,
-// index 1) at va: true when the real sample counters take it - written there
-// once the submission has run - false for the caller's fake (BBHOST_OCCLUSION=0,
+// index 1) at va; `begins_block`: a query's begin, whose block is cleared too.
+// True when the real sample counters take it - written there by the host once
+// the submission has run - false for the caller's fake (BBHOST_OCCLUSION=0,
 // memory not mapped).
-bool host_gpu_zpass_dump(std::uint64_t va);
-// A query's begin: its block cleared and dumped at, both as the host lands
-// them (BBHOST_OCCLUSION_LANDED). False: not landed by the host - the caller
-// clears the block in stream order on the GPU's timeline, then dumps.
-bool host_gpu_zpass_begin(std::uint64_t block);
+bool host_gpu_zpass_dump(std::uint64_t va, bool begins_block);
 std::string host_gpu_occlusion_report();  // the 300-flip line; empty when off
 // BBHOST_POST_TILES: how the sun shadow's blur was drawn - since the last call, or in the whole run (`all`); empty when off
 // (render.cpp).

@@ -420,8 +420,8 @@ void note_arena_write(std::uint64_t va, std::uint64_t value, std::size_t n) {
 }
 
 // shadow: tell the buffer shadow the CP wrote here; false when the write went
-// through host_gpu_mem_write_serial / _ordered, which told it already (under
-// the renderer's lock, which this would take a second time).
+// through host_gpu_mem_write_serial, which told it already (under the
+// renderer's lock, which this would take a second time).
 void record(std::uint64_t va, const void* src, std::size_t n, bool shadow = true) {
     if (shadow) host_gpu_shadow_cp_write(va, n);
     std::uint64_t v = 0;
@@ -953,33 +953,16 @@ void note_token_counters(const GpuDispatch& d) {
     if (any) g_tc_dispatches.fetch_add(1, std::memory_order_relaxed);
 }
 
-// An occlusion query's begin where the GPU writes the counts
-// (host_gpu_zpass_begin says no: BBHOST_OCCLUSION_LANDED=0): its 128-byte block
-// zeroed on the GPU's timeline, in stream order - after the dumps of the
-// block's last query, before this one's. Where the block is not in imported
-// memory, on the CPU.
-std::atomic<std::uint64_t> g_query_tokens[3] = {}, g_query_resets_cpu{0};
-void query_reset(std::uint64_t block) {
-    static const std::uint8_t kZeros[128] = {};
-    if (host_gpu_mem_write_ordered(block, kZeros, sizeof(kZeros), nullptr)) {
-        record(block, kZeros, sizeof(kZeros), false);
-        return;
-    }
-    if (!hle_kernel_va_mapped(block, sizeof(kZeros))) return;
-    g_query_resets_cpu.fetch_add(1, std::memory_order_relaxed);
-    store(block, kZeros, sizeof(kZeros));
-}
+std::atomic<std::uint64_t> g_query_tokens[3] = {};  // occlusion queries' begins, ends and other dumps
 
-// A pixel-pipe counter dump (an occlusion query's begin or end sample) to `va`:
-// the renderer's own occlusion query (host/occlusion.cpp), or, where it cannot
-// place one, the old rising count.
-void zpass_dump(std::uint64_t va) {
-    // The real counters (host/occlusion.cpp): the draws after the
-    // dump are measured by Vulkan occlusion queries and the GPU
-    // writes the counts here once it has run them, before the
-    // labels that follow. Nothing is written now - the game zeroed
-    // the block and reads it as not ready until then.
-    if (host_gpu_zpass_dump(va)) return;
+// A pixel-pipe counter dump (an occlusion query's begin or end sample) to `va`,
+// `begins` a query's begin: its block is cleared too. The renderer's own
+// occlusion queries measure the draws after it, and the host writes the count
+// there once the GPU has run them, ahead of the labels that follow
+// (host/occlusion.cpp) - until then the game reads the block as not ready. Where
+// they do not take it, the old rising count.
+void zpass_dump(std::uint64_t va, bool begins) {
+    if (host_gpu_zpass_dump(va, begins)) return;
     // Per pixel pipe: [this sample, the next one], 16 bytes apart.
     constexpr int kPixelPipes = 8;  // 16 on a Neo; the game reads as many as it wrote
     constexpr std::uint64_t kValid = 1ull << 63;
@@ -1005,13 +988,18 @@ void zpass_dump(std::uint64_t va) {
         // 0x256a2f0, YEBIS 0x15db3c0) want bit 63 in all 16 words,
         // so no query ever completed: GX culling entries stayed
         // pending and YEBIS's luminance analysis took an
-        // uninitialised count.
+        // uninitialised count. (A begin's block is cleared whole: no
+        // older end pairs with it.)
         const std::uint64_t word = now | kValid;
+        if (begins) {
+            const std::uint64_t none[2 * kPixelPipes] = {};
+            store(va, none, sizeof(none));
+        }
         for (int i = 0; i < kPixelPipes; ++i) store(va + 16 * static_cast<std::uint64_t>(i), &word, sizeof(word));
         static std::atomic<int> logs{0};
         if (logs.fetch_add(1) == 0) {
             host_log("HLE fake: the pixel-pipe counters an occlusion query samples are a rising count, not the pixels drawn "
-                     "(first dump to 0x%llx; BBHOST_OCCLUSION=0, or the block is not in imported memory)",
+                     "(first dump to 0x%llx; BBHOST_OCCLUSION=0, or the renderer could not take it)",
                      static_cast<unsigned long long>(va));
         }
     }
@@ -1431,18 +1419,12 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 g_barrier_tokens.fetch_add(1, std::memory_order_relaxed);
                 break;
             }
-            // An occlusion query's begin or end (decomp/gx/query_token.cpp):
-            // a begin's block reset on the GPU's timeline, in stream order
-            // with the dumps around it, then the dump.
+            // An occlusion query's begin or end (decomp/gx/query_token.cpp).
             if (n >= 3 && b[0] == kGxQueryMagic) {
                 const std::uint64_t block = (b[1] & ~7u) | (static_cast<std::uint64_t>(b[2]) << 32);
                 const unsigned kind = b[1] & 3;
                 g_query_tokens[kind < 3 ? kind : 2].fetch_add(1, std::memory_order_relaxed);
-                if (kind == 0) {
-                    if (host_gpu_zpass_begin(block)) break;  // the host clears the block and writes the count behind the submission
-                    query_reset(block);
-                }
-                zpass_dump(kind == 1 ? block + 8 : block);
+                zpass_dump(kind == 1 ? block + 8 : block, kind == 0);
                 break;
             }
             // A block-pool node's release (decomp/gx/block_release.cpp) or a
@@ -2825,9 +2807,8 @@ void hle_gnm_cp_report() {
              "drains walked as barrier tokens", labels, static_cast<unsigned long long>(g_wait_pending.load()),
              static_cast<unsigned long long>(g_barrier_tokens.load()));
     if (g_query_tokens[0].load() || g_query_tokens[1].load() || g_query_tokens[2].load()) {
-        host_log("cp: occlusion queries from their tokens: %llu begins (%llu blocks reset on the CPU: not in imported memory), %llu ends, "
-                 "%llu other dumps", static_cast<unsigned long long>(g_query_tokens[0].load()),
-                 static_cast<unsigned long long>(g_query_resets_cpu.load()), static_cast<unsigned long long>(g_query_tokens[1].load()),
+        host_log("cp: occlusion queries from their tokens: %llu begins, %llu ends, %llu other dumps",
+                 static_cast<unsigned long long>(g_query_tokens[0].load()), static_cast<unsigned long long>(g_query_tokens[1].load()),
                  static_cast<unsigned long long>(g_query_tokens[2].load()));
     }
 }

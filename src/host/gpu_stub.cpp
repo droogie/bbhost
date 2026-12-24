@@ -129,7 +129,7 @@ void host_gpu_note_shader_created(int, const std::uint8_t*, std::size_t, std::ui
 void host_gpu_shadow_cp_write(std::uint64_t, std::size_t) {}
 std::string host_gpu_shadow_report() { return {}; }
 std::string host_gpu_recorder_report() { return {}; }
-bool host_gpu_zpass_dump(std::uint64_t) { return false; }
+bool host_gpu_zpass_dump(std::uint64_t, bool) { return false; }
 std::string host_gpu_occlusion_report() { return {}; }
 std::string host_gpu_image_heap_report() { return {}; }
 void host_gpu_resources_report() {}

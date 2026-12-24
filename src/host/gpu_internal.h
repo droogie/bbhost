@@ -2763,7 +2763,7 @@ std::string glitch_report();
 // drew what they count.
 // BBHOST_OCCLUSION=0: the old fake (every query reads visible).
 bool occlusion_on();
-void occlusion_device_features(VkPhysicalDeviceFeatures& enable, std::vector<const char*>& exts, void** chain);  // before vkCreateDevice
+void occlusion_device_features(VkPhysicalDeviceFeatures& enable);  // before vkCreateDevice
 void occlusion_device_ready_locked();     // after the slots are made
 void occlusion_begin_recording_locked();  // a recording's first commands
 void occlusion_draw_entry();              // host_gpu_draw's start: the draw counted as issued

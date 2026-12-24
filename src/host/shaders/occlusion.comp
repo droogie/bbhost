@@ -10,7 +10,7 @@
 // Here the draws after a dump carry Vulkan occlusion queries, whose results
 // are copied (with availability) into a buffer, and this shader walks the
 // command processor's record of the stream in order - query, unmeasured
-// draw, dump, predicate - keeping the running total T the DBs would hold:
+// draw, dump - keeping the running total T the DBs would hold:
 //   - a query adds its samples (an unprecise device's "some" counts as many);
 //   - an unmeasured draw adds a large count, so any difference spanning it
 //     reads visible, never occluded;
@@ -19,13 +19,9 @@
 //     is unfocused or there is none (KyoPS4x #220), and a block left
 //     unwritten stays not ready for good - Bloodborne then never tests an
 //     object again, so one such query ended its culling for the session;
-//   - a held dump writes T into its word of the renderer's own buffer, from
-//     which the host lands it in the game's block once the submission has run
-//     (occlusion.cpp, land_dump);
-//   - a dump (BBHOST_OCCLUSION_LANDED=0) writes T split over the eight DBs,
-//     valid bit set, into guest memory by device address - always;
-//   - a predicate reads a block back and writes whether a predicated draw
-//     goes ahead, for VK_EXT_conditional_rendering.
+//   - a dump writes T into its word of the renderer's own buffer, from which
+//     the host lands it in the game's block, split over the eight DBs, once
+//     the submission has run (occlusion.cpp, land_dump).
 // One invocation does it all: a submission has a few hundred items, and they
 // must be taken in order. T and the open interval live in a small buffer of
 // their own, so they carry across command buffers on the one queue.
@@ -38,46 +34,30 @@ layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Items { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Results { uint64_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) buffer Words { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Held { uint64_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer State {
     uint64_t total;  // T
     uint64_t acc;    // samples since the last dump
     uint bad;        // a query since the last dump was not available (read visible)
     uint pad;
-    uint counters[12];
+    uint counters[4];
 };
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer Preds { uint v[]; };
 
 layout(push_constant) uniform Params {
     uint64_t items;    // this resolve's first item
     uint64_t results;  // {samples, available} per query, the slot's query 0 first
     uint64_t state;
-    uint64_t preds;    // two words a predicate: [0] draw (1) or not (0), [1] visible | unknown << 1
-    uint64_t held;     // a word a held dump: T
+    uint64_t held;     // a word a dump: T
     uint count;
     uint flags;  // bit 0: the queries are not precise
 } p;
 
-// Item kinds (occlusion.cpp, OccItem).
-const uint kQuery = 0u, kPoison = 1u, kDump = 2u, kPredicate = 3u, kDumpHeld = 4u;
+// Item kinds (occlusion.cpp, Item): x; y a query's number or a dump's word.
+const uint kQuery = 0u, kUnmeasuredDraw = 1u, kDump = 2u;
 // Counters (occlusion.cpp, the report).
-const uint kWritten = 0u, kNotReady = 1u, kUnavailable = 2u, kPairsVisible = 3u, kPairsOccluded = 4u;
-const uint kPredDraw = 5u, kPredSkip = 6u, kPredUnknown = 7u;
+const uint kWritten = 0u, kNotReady = 1u, kUnavailable = 2u;
 
-const uint64_t kValid = 1ul << 63;
 const uint64_t kUnmeasured = 0x2fffffful;  // what an unmeasured draw adds: plainly visible
-
-// The sum of a block's end - begin over its DBs, or false when a word is not valid.
-bool block_samples(uint64_t block, uint pipes, out uint64_t sum) {
-    Words w = Words(block);
-    sum = 0ul;
-    for (uint k = 0u; k < pipes; ++k) {
-        const uint64_t b = w.v[2u * k], e = w.v[2u * k + 1u];
-        if ((b & kValid) == 0ul || (e & kValid) == 0ul) return false;
-        sum += (e & ~kValid) - (b & ~kValid);
-    }
-    return true;
-}
 
 void main() {
     State s = State(p.state);
@@ -87,8 +67,7 @@ void main() {
     Results res = Results(p.results);
     for (uint i = 0u; i < p.count; ++i) {
         const uvec4 it = items.v[i];
-        const uint kind = it.x & 0xffu;
-        if (kind == kQuery) {
+        if (it.x == kQuery) {
             const uint64_t n = res.v[2u * it.y], available = res.v[2u * it.y + 1u];
             if (available == 0ul) {
                 bad = true;
@@ -97,49 +76,15 @@ void main() {
             } else {
                 acc += (p.flags & 1u) != 0u && n != 0ul ? kUnmeasured : n;
             }
-        } else if (kind == kPoison) {
+        } else if (it.x == kUnmeasuredDraw) {
             acc += kUnmeasured;
-        } else if (kind == kDumpHeld) {  // y: its word of the held buffer
+        } else if (it.x == kDump) {
             total += acc;
             acc = 0ul;
             if (bad) s.counters[kNotReady] += 1u;  // it reads visible
-            Words(p.held).v[it.y] = total;
+            Held(p.held).v[it.y] = total;
             s.counters[kWritten] += 1u;
             bad = false;
-        } else if (kind == kDump) {
-            total += acc;
-            acc = 0ul;
-            if (bad) s.counters[kNotReady] += 1u;  // written, reading visible
-            const uint pipes = (it.x >> 8) & 0xffu;
-            const uint64_t at = uint64_t(it.y) | (uint64_t(it.z) << 32);
-            Words w = Words(at);
-            const uint64_t share = total / uint64_t(pipes), extra = total % uint64_t(pipes);
-            for (uint k = 0u; k < pipes; ++k) w.v[2u * k] = (share + (uint64_t(k) < extra ? 1ul : 0ul)) | kValid;
-            s.counters[kWritten] += 1u;
-            if (it.w != 0u) Words(p.held).v[it.w - 1u] = total;  // BBHOST_OCCLUSION_LANDED=compare
-            // The second dump of a Gnm block (at +8): how the pair reads.
-            uint64_t sum;
-            if (((it.x >> 16) & 1u) != 0u && block_samples(at - 8ul, pipes, sum)) {
-                s.counters[sum != 0ul ? kPairsVisible : kPairsOccluded] += 1u;
-            }
-            bad = false;
-        } else if (kind == kPredicate) {
-            // x: kind | pipes << 8 | draw-if-visible << 16 | continue << 17; y, z: the block; w: the predicate.
-            const uint pipes = (it.x >> 8) & 0xffu;
-            const bool if_visible = ((it.x >> 16) & 1u) != 0u, cont = ((it.x >> 17) & 1u) != 0u;
-            Preds pr = Preds(p.preds);
-            uint seen = cont ? pr.v[2u * it.w + 1u] : 0u;
-            uint64_t sum;
-            if (block_samples(uint64_t(it.y) | (uint64_t(it.z) << 32), pipes, sum)) {
-                if (sum != 0ul) seen |= 1u;
-            } else {
-                seen |= 2u;
-            }
-            // Unknown draws: a wrong "occluded" would make geometry vanish.
-            const bool draw = (seen & 2u) != 0u || (((seen & 1u) != 0u) == if_visible);
-            pr.v[2u * it.w + 1u] = seen;
-            pr.v[2u * it.w] = draw ? 1u : 0u;
-            s.counters[(seen & 2u) != 0u ? kPredUnknown : draw ? kPredDraw : kPredSkip] += 1u;
         }
     }
     s.total = total;
