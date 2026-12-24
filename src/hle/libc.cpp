@@ -120,7 +120,8 @@ GUEST_ABI void hle_exit(int code) {
     run_guest_atexit();
     host_gpu_save_pipeline_cache_at_exit();
     hle_kernel_memory_report();
-    std::exit(code);
+    bb::guest_console::flush_all();
+    host_end_process(code);  // (not std::exit: the game's other threads and ours still run)
 }
 GUEST_ABI void hle_abort() { std::abort(); }
 

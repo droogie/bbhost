@@ -27,6 +27,7 @@
 #include "engine/sf_heap_probe.h"
 #include "guest_abi.h"
 #include "hle/fs.h"
+#include "hle/guest_console.h"
 #include "core/mods.h"
 #include "hle/hle.h"
 #include "hle/modules.h"
@@ -137,11 +138,7 @@ void exit_deadline(int code, double seconds) {
         host_log("exit: not done %.0f s on, at %s - the rest skipped (the renderer, the GPU or the driver is stuck), saves first, then the end",
                  seconds, at ? at : "its start");
         exit_wait_for_saves(false);
-        std::fflush(nullptr);
-#if defined(_WIN32)
-        TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
-#endif
-        _exit(code);
+        host_end_process(code);
     }).detach();
 }
 
@@ -295,13 +292,7 @@ void run_guest_start(GuestStart fn, void* argv, bool windowed) {
                 host_window_stop();
                 exit_step("write_pgo_profile (the window closed)");
                 write_pgo_profile();
-                std::fflush(nullptr);
-#if defined(_WIN32)
-                // Not ExitProcess (what _exit is here): it detaches every DLL
-                // under the loader lock, and a driver thread inside one hangs it.
-                TerminateProcess(GetCurrentProcess(), 0);
-#endif
-                _exit(0);
+                host_end_process(0);
             }
             if (fault_flip && hle_video_flip_count() >= fault_flip) {
                 // BBHOST_FAULT_AT_FLIP: a deliberate null write on this thread,
@@ -345,13 +336,7 @@ void run_guest_start(GuestStart fn, void* argv, bool windowed) {
                 if (!saved.load()) host_log("exit: the pipeline cache save did not finish in 5 s; leaving without it");
                 exit_step("write_pgo_profile");
                 write_pgo_profile();
-                std::fflush(nullptr);
-#if defined(_WIN32)
-                // Not ExitProcess: it detaches every DLL under the loader
-                // lock, and a guest or driver thread inside one hangs it.
-                TerminateProcess(GetCurrentProcess(), 0);
-#endif
-                _exit(0);
+                host_end_process(0);
             }
             // The window's input and events every 4 ms, on the high-resolution
             // timer: sleep_for is winpthreads' Sleep on Windows, a 15.6 ms
@@ -510,11 +495,7 @@ void device_lost_exit(bool windowed) {
         exit_step("waiting for the pipeline cache's save");
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    std::fflush(nullptr);
-#if defined(_WIN32)
-    TerminateProcess(GetCurrentProcess(), 3);
-#endif
-    _exit(3);
+    host_end_process(3);
 }
 
 void exit_reports() {
@@ -554,6 +535,8 @@ void exit_reports() {
     facegen_jobs_report();
     exit_step("sf_text_layout_report");
     sf_text_layout_report();
+    exit_step("the game's prints");
+    bb::guest_console::flush_all();
     exit_step("the reports written");
 }
 
@@ -573,7 +556,7 @@ __attribute__((no_stack_protector)) void on_term(int) {
 #else
 BOOL WINAPI on_console_ctrl(DWORD) {
     exit_reports();
-    _exit(0);
+    host_end_process(0);
     return TRUE;
 }
 #endif

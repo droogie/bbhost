@@ -153,8 +153,6 @@ bool write(std::FILE* f, const char* data, std::size_t n) {
         std::fwrite(data, 1, n, f);
         return true;
     }
-    static std::once_flag once;
-    std::call_once(once, [] { std::atexit(flush_all); });
     std::string out;
     {
         std::lock_guard<std::mutex> lk(s->mu);
@@ -181,7 +179,8 @@ void flush_all() {
         Stream* s = stream_of(f);
         std::string out;
         {
-            std::lock_guard<std::mutex> lk(s->mu);
+            std::unique_lock<std::mutex> lk(s->mu, std::try_to_lock);  // (a signal may end the program inside a write above)
+            if (!lk) continue;
             out = s->filter.flush_all(now_ms());
         }
         if (!out.empty()) std::fwrite(out.data(), 1, out.size(), f);

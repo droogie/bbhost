@@ -70,6 +70,14 @@ bool host_list_dir(const char* path, std::vector<std::string>* names) {
 #endif
 }
 
+void host_end_process(int code) {
+    std::fflush(nullptr);
+#if defined(_WIN32)
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+#endif
+    _exit(code);
+}
+
 std::uint64_t host_process_cpu_ms() {
 #if defined(_WIN32)
     FILETIME c, e, k, u;
