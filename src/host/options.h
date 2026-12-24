@@ -96,6 +96,9 @@ bool host_opt_motion_wanted();
 int host_opt_motion_rebuilt_bits();
 int host_opt_resolution_index();
 void host_opt_set_resolution_index(int i);
+// The size of a Resolution entry the player typed (Custom size), "1600x1000";
+// nullptr when the entry is one of the list's.
+const char* host_opt_custom_resolution(int index);
 // The Resolution list as its row shows it - "(16:9) 1920x1080", each size
 // after its aspect ratio - its length in *n, and the row's help text: for
 // the setup window's Display card, the same setting as the Graphics page's.

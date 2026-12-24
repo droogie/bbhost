@@ -592,7 +592,10 @@ old one's, that file included.
 
 The picture keeps its aspect ratio. The settings offer 16:9 sizes from
 640x360 to 3840x2160, 16:10 and 4:3 ones and ultrawide resolutions (21:9,
-32:9), and the resolution can be changed while playing. On a screen that is
+32:9), and the resolution can be changed while playing. For any other size,
+tick Custom size beside Resolution (F9's PC Settings or the setup window), type
+the width and the height and press Set: even numbers from 640x360 to
+11520x4320, no taller than square. On a screen that is
 not 16:9 the menus keep their 16:9 place in the middle, and their backgrounds
 reach the screen's edges. The game's movies keep their shape, black beside
 them.
