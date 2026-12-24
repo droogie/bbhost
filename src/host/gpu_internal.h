@@ -639,6 +639,11 @@ struct Gpu {
     // (fragmentShadingRateWithShaderSampleMask).
     bool vrs = false, vrs_depth_writes = false, vrs_sample_mask = false;
     PFN_vkCmdSetFragmentShadingRateKHR cmd_set_shading_rate = nullptr;
+    // The world's meshes drawn without their runs of triangles outside the view (host/mesh_runs.h; BBHOST_MESH_RUNS): 0 as
+    // the game draws them, 1 so, 2 so and checked. `cmd_draw_multi_indexed`: VK_EXT_multi_draw's, null where the device has
+    // it not (a draw a range).
+    int mesh_runs = 0;
+    PFN_vkCmdDrawMultiIndexedEXT cmd_draw_multi_indexed = nullptr;
     // VK_EXT_depth_clip_control (BBHOST_GL_CLIP_SPACE=0 turns it off): a draw
     // in GL's clip space (PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF clear) clips z
     // at -w as the PS4 does, not at 0 (GfxFixedState::gl_clip_space).
@@ -3165,6 +3170,11 @@ void homes_hz_copy_source();
 // list-mode draw bound it - live (or ended, within its grace), filled, and no
 // copy into it pending in this pass.
 bool homes_splice_ok(std::uint32_t handle);
+// What the home `handle` names holds from `base` on, for the CPU (host/home_bytes.h; under g.mesh_runs): up to `dwords`
+// dwords, how many (0: not known), and the `number` they stand under. On a pool's thread that is as far as the walk has
+// come: homes_bytes_hold asks at the draw's place whether it still is so.
+std::uint32_t homes_read_bytes(std::uint32_t handle, std::uint64_t base, std::uint32_t dwords, std::uint32_t* to, std::uint32_t* number);
+bool homes_bytes_hold(std::uint32_t handle, std::uint32_t number);
 // By address (no handle): [va, +bytes) inside a live home - `out` the home (filled first), `address` its device
 // address. With =compare, false (today's path is bound). `reads`: the caller only reads what it binds (else the home
 // counts as written: homes_read_locked).
@@ -3200,8 +3210,9 @@ void homes_end_meeting_locked(std::uint64_t va, std::uint64_t bytes);
 // there (the copy as today); kHomeCopyRefused: one across a home's edge (that home copied back and ended; the copy as
 // today).
 enum { kHomeCopyNotHome = 0, kHomeCopyTaken = 1, kHomeCopyRefused = 2 };
+// `cpu`: the same bytes in memory the CPU reads well, for what is kept of the home here (host/home_bytes.h); null, none.
 int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, VkDeviceSize src_off, const void* src_map,
-                         bool into_open_batch = false);
+                         bool into_open_batch = false, const void* cpu = nullptr);
 // ...from the CPU bytes at `from` (a copy the captures missed), staged now.
 int homes_copy_in_staged_locked(std::uint64_t dst, std::uint64_t bytes, const void* from);
 // Settled homes (BBHOST_GXVK_HOMES_FLUSH=cpu, host/gxvk_homes_settle.h): a copy-back captured at `at` in ring piece `piece`
@@ -3211,9 +3222,9 @@ int homes_settle_in_locked(std::uint64_t dst, std::uint64_t bytes, std::uint32_t
 // ...at a submission's retire, `completed` submissions done - before that is published to the GX threads, which reuse a
 // captures' piece once the newest submission that read it has completed: the ready homes' captures copied in by the CPU.
 void homes_retired_locked(std::uint64_t completed);
-// ...the captures' ring as gpu.cpp made it (a capture binds by its buffer and device address), and whether it is to lie
-// in host-cached memory (the homes settled: the CPU reads it).
-void homes_ring_made(VkBuffer buffer, VkDeviceAddress address);
+// ...the captures' ring as gpu.cpp made it (a capture binds by its buffer and device address; `cached`: in host-cached
+// memory), and whether it is to lie in host-cached memory (the homes settled: the CPU reads it).
+void homes_ring_made(VkBuffer buffer, VkDeviceAddress address, bool cached);
 bool homes_ring_cached();
 // A binding by address against the copies into homes still to land (as copy_version_lookup_locked's answers).
 int homes_pending_lookup_locked(std::uint64_t base, std::uint64_t bytes, Located* out);

@@ -16326,7 +16326,7 @@ std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::ui
                                                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)) &&
             g_capture_ring.map) {
             cb_capture::set_ring(g_capture_ring.map);
-            homes_ring_made(g_capture_ring.buffer, g_capture_ring.address);
+            homes_ring_made(g_capture_ring.buffer, g_capture_ring.address, cached);
             host_log("gxvk homes: the copy-back captures' ring made (%llu MiB%s)", static_cast<unsigned long long>(cb_capture::kRingBytes >> 20),
                      !cached                ? ""
                      : homes_ring_cached() ? ", in host-cached memory: the CPU settles the homes from it"
