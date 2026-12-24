@@ -448,7 +448,7 @@ if(Vulkan_FOUND)
   target_sources(bbhost PRIVATE src/host/gpu.cpp src/host/overlay_layers.cpp src/host/gpu_busy.cpp src/host/gpu_memtrack.cpp src/host/transfer_census.cpp src/host/gpu_mutex.cpp src/host/buffer_shadow.cpp src/host/gxvk_vk.cpp src/host/gxvk_homes_vk.cpp src/host/recorder.cpp src/host/bindless.cpp src/host/render.cpp src/host/vertex_snap.cpp src/host/vertex_cutaway.cpp src/host/pixel_cutaway.cpp src/host/textures.cpp src/host/depth_copy.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/upscaler.cpp src/host/upscaler_ffx.cpp src/host/upscale_pass.cpp src/host/ssr_pass.cpp src/host/glitch.cpp src/host/occlusion.cpp src/host/draw_capture.cpp src/host/stream_selftest.cpp
                                 src/host/nativeplus.cpp
                                 src/host/copy_census.cpp src/host/copy_compare.cpp src/host/post_tiles.cpp src/host/glow_regions.cpp src/host/merge_draws.cpp src/host/mw_copies.cpp
-                                src/host/vertex_affine.cpp src/host/mesh_runs.cpp src/host/mesh_table.cpp
+                                src/host/vertex_affine.cpp src/host/mesh_runs.cpp src/host/mesh_table.cpp src/host/home_bytes.cpp
                                 src/host/translation_cache.cpp src/host/dxc.cpp src/host/shader_bundles.cpp)
   target_link_libraries(bbhost PRIVATE Vulkan::Vulkan gcn replay_common)
   # FSR 4 on Linux through AMD's own Windows DLLs (host/pe_loader.h; experimental, off unless
@@ -2074,6 +2074,11 @@ if(UNIX)
     target_include_directories(mesh_table_test PRIVATE src)
     target_link_libraries(mesh_table_test PRIVATE Threads::Threads)
     add_test(NAME mesh_table_test COMMAND mesh_table_test)
+    # What a constant buffer's home holds, for the CPU (host/home_bytes.h): never one change's bytes under another's number.
+    add_executable(home_bytes_test tests/home_bytes_test.cpp src/host/home_bytes.cpp)
+    target_include_directories(home_bytes_test PRIVATE src)
+    target_link_libraries(home_bytes_test PRIVATE Threads::Threads)
+    add_test(NAME home_bytes_test COMMAND home_bytes_test)
     # A pixel shader given the colour of the copy drawn before it (host/merge_draws.h).
     add_executable(merge_draws_test tests/merge_draws_test.cpp src/host/merge_draws.cpp)
     target_include_directories(merge_draws_test PRIVATE src)
