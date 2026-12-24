@@ -3170,11 +3170,6 @@ void homes_hz_copy_source();
 // list-mode draw bound it - live (or ended, within its grace), filled, and no
 // copy into it pending in this pass.
 bool homes_splice_ok(std::uint32_t handle);
-// What the home `handle` names holds from `base` on, for the CPU (host/home_bytes.h; under g.mesh_runs): up to `dwords`
-// dwords, how many (0: not known), and the `number` they stand under. On a pool's thread that is as far as the walk has
-// come: homes_bytes_hold asks at the draw's place whether it still is so.
-std::uint32_t homes_read_bytes(std::uint32_t handle, std::uint64_t base, std::uint32_t dwords, std::uint32_t* to, std::uint32_t* number);
-bool homes_bytes_hold(std::uint32_t handle, std::uint32_t number);
 // By address (no handle): [va, +bytes) inside a live home - `out` the home (filled first), `address` its device
 // address. With =compare, false (today's path is bound). `reads`: the caller only reads what it binds (else the home
 // counts as written: homes_read_locked).

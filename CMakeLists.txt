@@ -449,7 +449,7 @@ if(Vulkan_FOUND)
                                 src/host/nativeplus.cpp
                                 src/host/copy_census.cpp src/host/copy_compare.cpp src/host/post_tiles.cpp src/host/glow_regions.cpp src/host/merge_draws.cpp src/host/mw_copies.cpp
                                 src/host/vertex_affine.cpp src/host/recipe_table.cpp src/host/mesh_runs.cpp src/host/mesh_table.cpp
-                               src/host/mesh_thread.cpp src/host/home_bytes.cpp
+                               src/host/mesh_thread.cpp src/host/home_bytes.cpp src/host/draw_runs.cpp
                                 src/host/translation_cache.cpp src/host/dxc.cpp src/host/shader_bundles.cpp)
   target_link_libraries(bbhost PRIVATE Vulkan::Vulkan gcn replay_common)
   # FSR 4 on Linux through AMD's own Windows DLLs (host/pe_loader.h; experimental, off unless
@@ -2086,6 +2086,13 @@ if(UNIX)
     target_include_directories(home_bytes_test PRIVATE src)
     target_link_libraries(home_bytes_test PRIVATE Threads::Threads)
     add_test(NAME home_bytes_test COMMAND home_bytes_test)
+    # What of a draw's mesh the GPU has to be given (host/draw_runs.h): every triangle left out is outside, and by numbers
+    # that are the draw's.
+    add_executable(draw_runs_test tests/draw_runs_test.cpp src/host/draw_runs.cpp src/host/mesh_runs.cpp
+                                  src/host/vertex_affine.cpp src/host/cache_rw.cpp)
+    target_include_directories(draw_runs_test PRIVATE src)
+    target_link_libraries(draw_runs_test PRIVATE ${SPIRV_TOOLS_LIB} Threads::Threads)
+    add_test(NAME draw_runs_test COMMAND draw_runs_test)
     # A pixel shader given the colour of the copy drawn before it (host/merge_draws.h).
     add_executable(merge_draws_test tests/merge_draws_test.cpp src/host/merge_draws.cpp)
     target_include_directories(merge_draws_test PRIVATE src)

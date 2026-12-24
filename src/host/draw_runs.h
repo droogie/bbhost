@@ -1,0 +1,84 @@
+#pragma once
+
+// What of a draw's mesh the GPU has to be given (host/draw_runs.cpp): a draw of one of the world's rigid meshes, cut down to
+// the runs of triangles that may be on the screen (host/mesh_runs.h).
+//
+// It brings together what others keep: the recipe of the vertex stage for the draw's shape (host/recipe_table.h), the mesh the
+// draw names, cut into runs (host/mesh_table.h), and the constant buffers' bytes, wherever the CPU can have them as the draw
+// will read them (Source). When one of these is missing the draw is drawn whole, as it always was; nothing waits here.
+#include "host/mesh_runs.h"
+#include "host/recipe_table.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace gxvk {
+struct BufferEntry;
+}
+
+namespace draw_runs {
+
+// Where the bytes of a constant buffer are for the CPU.
+struct Source {
+    enum Kind : std::uint8_t {
+        kUnknown,  // it cannot have them, or they may still change before the draw runs
+        kZero,     // the buffer is null: zeros
+        kMemory,   // at `base`, and they stay
+        kHome,     // in the home `home` names, where it holds what guest address `base` stands for (host/gxvk_homes.h)
+    };
+    Kind kind = kUnknown;
+    std::uint32_t bytes = 0;  // of the draw's binding
+    std::uint32_t home = 0;
+    std::uint64_t base = 0;
+};
+constexpr std::uint32_t kMostBuffers = 32, kMostElements = 16;
+
+// A vertex element as the draw's vertex stage gets it.
+struct Element {
+    const gxvk::BufferEntry* buffer = nullptr;  // null: it is not read from a buffer kept by handle (host/gxvk_table.h)
+    std::uint32_t at = 0, stride = 0;           // vertex 0's, in bytes from the buffer's beginning; from one to the next
+    std::uint8_t dfmt = 0;                      // its record's data format
+    bool packed = false;                        // gcn::VertexElement::packed
+};
+
+// An indexed draw of one instance of a list of triangles.
+struct Draw {
+    recipe_table::Stage* stage = nullptr;
+    const vertex_affine::Shape* shape = nullptr;
+    const Source* constants = nullptr;  // by the stage's constant buffer, kMostBuffers
+    const Element* elements = nullptr;  // by location, kMostElements
+    gxvk::BufferEntry* indices = nullptr;
+    std::uint32_t at = 0, count = 0;  // the first, in bytes from the buffer's beginning; how many
+    bool wide = false;                // of 32 bits, else 16
+    std::int32_t base = 0;            // added to each
+};
+
+constexpr std::uint32_t kMostHomes = 4;
+constexpr std::size_t kMostRanges = 1024;  // what every device with VK_EXT_multi_draw takes in one call
+struct Cut {
+    std::vector<mesh_runs::Range> ranges;  // to be drawn, in this order; none: nothing of the mesh is on the screen
+    // The homes whose bytes it rests on, and their numbers. A draw worked out ahead of the command processor's walk is drawn
+    // whole after all when one has another number at the draw's place (gpu::homes_bytes_hold).
+    std::uint32_t homes = 0;
+    struct Home {
+        std::uint32_t handle, number;
+    } home[kMostHomes];
+};
+// Whether some of the mesh can be left out; false: the draw is drawn whole. The caches it reads are held by who asks
+// (host/cache_rw.h), on whichever thread.
+bool cut(const Draw& d, Cut& out);
+
+struct Counts {
+    std::uint64_t asked = 0, triangles = 0;                // draws, and what they have
+    std::uint64_t cut = 0, nothing = 0, left_out = 0;      // of which some runs were left out, all of them; triangles left out
+    std::uint64_t ranges = 0;                              // in the draws that were cut
+    std::uint64_t all = 0;                                 // all of it may be seen
+    std::uint64_t recipe = 0, elsewhere = 0, elements = 0;  // drawn whole: no recipe (yet), constants the CPU cannot have, vertices
+    std::uint64_t mesh = 0, home = 0, numbers = 0;         // ... no mesh (yet), a home's bytes not known (yet), no matrix
+};
+Counts counts();
+// The report's line, empty before the first draw that asked.
+std::string report();
+
+}  // namespace draw_runs
