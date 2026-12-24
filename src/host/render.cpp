@@ -8513,7 +8513,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         if (vs_noted) note_sweep_hit(vs_key);
         if (vs_noted) {
             note_stage_translation(0, vs_words, vs_key, stage_lean);
-            note_vs_precompile_miss(vs_name, vs_in);
+            if (!ds_lift && !ds_native) note_vs_precompile_miss(vs_name, vs_in);  // (a domain shader is not compiled ahead)
             note_image_dims(0, vs_name, vs_prog, pl.vs.meta(), vs_dims);
             note_first_translation(0, vs_name);
             if (!gs_lift) note_vs_dependencies(vs_name, vs_words, vs_input, output_links, stage_lean, s, vs_dims, vs_sampler_modes);
@@ -9686,6 +9686,7 @@ struct Precompiler {
     std::atomic<std::uint64_t> clip_twins_queued{0}, clip_twins_built{0}, clip_twins_failed{0};
     std::unordered_set<std::uint64_t> vs_stage_keys;            // under mu
     std::atomic<std::uint64_t> vs_queued{0}, vs_done{0}, vs_failed{0}, vs_translate_us{0}, vs_library_us{0}, vs_stage_hits{0};
+    std::atomic<std::uint64_t> vs_domains{0};  // domain shaders, left to their hull draws' pipelines
     std::uint64_t vs_miss_not_ready = 0, vs_miss_queued = 0, vs_miss_compiling = 0, vs_miss_failed = 0, vs_miss_path = 0, vs_miss_comp = 0, vs_miss_rsrc = 0, vs_miss_out_cntl = 0,
                   vs_miss_formats = 0, vs_miss_elements = 0, vs_miss_dims = 0, vs_miss_modes = 0, vs_miss_other = 0;  // under mu
     std::vector<std::string> not_ready;                         // under mu: the first draw translations with no record
@@ -10765,6 +10766,7 @@ std::string translation_error_kind(const std::string& e) {
 // The shader sweep's results (shader_sweep_start).
 struct SweepStats {
     std::atomic<std::uint64_t> queued{0}, done{0}, skipped{0}, failed{0}, us{0}, eboot{0}, bundles{0};
+    std::atomic<std::uint64_t> domains{0};  // domain shaders, left to their hull draws' pipelines
     std::mutex mu;
     std::map<std::string, std::uint64_t> fail_reasons;  // under mu
     std::unordered_set<std::uint64_t> keys;              // under mu: the stage keys it compiled (and their twins)
@@ -11345,6 +11347,16 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
     rec.out_cntl = regs[8];
     const gcn::Program prog = gcn::decode(code.words.data(), code.words.size());
     if (!prog.errors.empty()) return give_up("decode");
+    // A domain shader: a container of the vertex type whose program reads its
+    // patch from the tessellation's local memory. Its stage takes the patch as
+    // its hull shader leaves it, so the pipeline of its hull draws makes it
+    // (the hull prebuild, the pipeline manifest, the draw), nothing here.
+    // (ds_swizzle_b32, 53, reads no memory: gcn/translate.cpp's uses_lds.)
+    if (std::any_of(prog.insts.begin(), prog.insts.end(),
+                    [](const gcn::Inst& in) { return in.enc == gcn::Enc::DS && !in.gds && in.op != 53; })) {
+        (job.sweep ? g_sweep_stats.domains : w.vs_domains).fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     gcn::TranslateOptions paths_options;  // as paths_for
     paths_options.stage = gcn::Stage::Vertex;
     paths_options.rsrc1 = rec.rsrc1;
@@ -11618,11 +11630,12 @@ void sweep_thread(int index) {
                     g_sweeper.finished = true;
                     std::ofstream(g_sweeper.stamp_path, std::ios::trunc)
                         << g_sweeper.stamp << "shaders " << g_sweeper.total << " compiled " << g_sweep_stats.done.load() << " skipped "
-                        << g_sweep_stats.skipped.load() << " failed " << g_sweep_stats.failed.load() << "\n";
-                    host_log("render: shader sweep: done, %llu compiled into the caches, %llu compiled by the game first, %llu failed; %.1f s "
-                             "after it started (%.1f s of its threads' time)",
+                        << g_sweep_stats.skipped.load() << " failed " << g_sweep_stats.failed.load() << " domain "
+                        << g_sweep_stats.domains.load() << "\n";
+                    host_log("render: shader sweep: done, %llu compiled into the caches, %llu compiled by the game first, %llu failed, %llu "
+                             "domain shaders left to their hull draws' pipelines; %.1f s after it started (%.1f s of its threads' time)",
                              static_cast<unsigned long long>(g_sweep_stats.done.load()), static_cast<unsigned long long>(g_sweep_stats.skipped.load()),
-                             static_cast<unsigned long long>(g_sweep_stats.failed.load()),
+                             static_cast<unsigned long long>(g_sweep_stats.failed.load()), static_cast<unsigned long long>(g_sweep_stats.domains.load()),
                              std::chrono::duration<double>(std::chrono::steady_clock::now() - g_sweeper.started).count(),
                              g_sweep_stats.us.load() / 1e6);
                 }
@@ -11743,7 +11756,8 @@ void compile_session_progress(std::uint64_t& total, std::uint64_t& done, std::ui
     }
     total = sweep_total + pre_done + pre_left;
     // What the sweep finished (a cancel drops the rest without doing it).
-    const std::uint64_t sweep_did = g_sweep_stats.done.load() + g_sweep_stats.skipped.load() + g_sweep_stats.failed.load();
+    const std::uint64_t sweep_did =
+        g_sweep_stats.done.load() + g_sweep_stats.skipped.load() + g_sweep_stats.failed.load() + g_sweep_stats.domains.load();
     done = std::min(sweep_did, sweep_total) + pre_done;
     (void)sweep_left;
     failed = g_sweep_stats.failed.load();
@@ -11791,12 +11805,14 @@ void shader_sweep_report() {
         left = g_sweeper.jobs.size() + static_cast<std::size_t>(g_sweeper.running);
     }
     host_log("render: shader sweep: %llu of %llu shaders (%llu the eboot's own, %llu the bundles') compiled into the caches (%.1f s of its "
-             "threads' time), %llu compiled by the game first, %llu failed, %zu left; stages a draw built that it had compiled %llu; "
+             "threads' time), %llu compiled by the game first, %llu failed, %llu domain shaders left to their hull draws' pipelines, %zu "
+             "left; stages a draw built that it had compiled %llu; "
              "%llu translations left out of the full translation cache%s%s",
              static_cast<unsigned long long>(g_sweep_stats.done.load()), static_cast<unsigned long long>(g_sweep_stats.queued.load()),
              static_cast<unsigned long long>(g_sweep_stats.eboot.load()), static_cast<unsigned long long>(g_sweep_stats.bundles.load()),
              g_sweep_stats.us.load() / 1e6, static_cast<unsigned long long>(g_sweep_stats.skipped.load()),
-             static_cast<unsigned long long>(g_sweep_stats.failed.load()), left, static_cast<unsigned long long>(g_sweep_stats.draw_hits.load()),
+             static_cast<unsigned long long>(g_sweep_stats.failed.load()), static_cast<unsigned long long>(g_sweep_stats.domains.load()), left,
+             static_cast<unsigned long long>(g_sweep_stats.draw_hits.load()),
              static_cast<unsigned long long>(translation_cache_bounded_left_out()), reasons.empty() ? "" : "; failed by reason:", reasons.c_str());
 }
 
@@ -12563,13 +12579,15 @@ void precompile_report() {
     host_log("render: vertex shaders compiled at creation: %llu clip-varying twins and %llu without vertex inputs among them "
              "(BBHOST_PREDICT_VARIANTS)", static_cast<unsigned long long>(g_vs_clip_twins.load()),
              static_cast<unsigned long long>(g_vs_fetchless.load()));
-    host_log("render: vertex shaders compiled at creation: %llu queued, %llu done, %llu failed (translate %.1f s, libraries %.1f s); "
+    host_log("render: vertex shaders compiled at creation: %llu queued, %llu done, %llu failed, %llu domain shaders left to their hull draws' "
+             "pipelines (translate %.1f s, libraries %.1f s); "
              "pipeline builds that found the stage ready %llu; no-fallback translations it did not serve: never queued %llu, still queued %llu, "
              "being compiled %llu, failed %llu, "
              "without vertex input %llu, VGPR_COMP_CNT %llu, resource registers %llu, output control %llu, constant formats %llu, "
              "elements %llu, image dims %llu, sampler modes %llu, other %llu",
              static_cast<unsigned long long>(w.vs_queued.load()), static_cast<unsigned long long>(w.vs_done.load()),
-             static_cast<unsigned long long>(w.vs_failed.load()), w.vs_translate_us.load() / 1e6, w.vs_library_us.load() / 1e6,
+             static_cast<unsigned long long>(w.vs_failed.load()), static_cast<unsigned long long>(w.vs_domains.load()),
+             w.vs_translate_us.load() / 1e6, w.vs_library_us.load() / 1e6,
              static_cast<unsigned long long>(w.vs_stage_hits.load()), static_cast<unsigned long long>(w.vs_miss_not_ready),
              static_cast<unsigned long long>(w.vs_miss_queued), static_cast<unsigned long long>(w.vs_miss_compiling),
              static_cast<unsigned long long>(w.vs_miss_failed), static_cast<unsigned long long>(w.vs_miss_path),
@@ -12608,7 +12626,7 @@ void precompile_report() {
     for (const std::string& n : w.not_ready) names += n;
     std::string reasons;
     for (const auto& [why, count] : w.fail_reasons) reasons += " " + why + " x" + std::to_string(count) + ";";
-    if (!reasons.empty()) host_log("render: pixel shaders not compiled at creation, by reason:%s", reasons.c_str());
+    if (!reasons.empty()) host_log("render: shaders not compiled at creation, by reason:%s", reasons.c_str());
     if (g_prebuild_report) g_prebuild_report();
     if (g_recipe_shadow_n[0].load() || g_recipe_shadow_n[1].load() || g_recipe_shadow_n[2].load()) {
         host_log("render: hull prebuild recipe shadow: synthesized recipes whose content key was the draw's: %llu; whose keys differ: %llu; "
