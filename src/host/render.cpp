@@ -10339,6 +10339,7 @@ std::atomic<UniformCounts*> g_uniform_counts{nullptr};
 thread_local UniformCounts* t_uniform_counts = nullptr;
 std::atomic<std::uint64_t> g_uniform_misfits{0};
 std::atomic<std::uint64_t> g_uniform_short{0};  // note_uniform_short
+std::atomic<std::uint64_t> g_uniform_padded{0};  // one shorter than what its stage reads, copied with zeros after its bytes (BBHOST_TOOLING=1)
 std::atomic<std::uint64_t> g_storage_lean_draws{0};  // drawn with it (counted with BBHOST_TOOLING=1)
 __attribute__((noinline)) UniformCounts& uniform_counts_made() {
     UniformCounts* const c = new UniformCounts;  // kept to the exit: the report sums every thread's
@@ -16720,8 +16721,9 @@ void render_report() {
                  static_cast<unsigned long long>(g_uniform_realigned.load()), static_cast<unsigned long long>(g.ubo_align),
                  static_cast<unsigned long long>(g_uniform_misfits.load()), static_cast<unsigned long long>(g_storage_lean_draws.load()));
         if (!gcn::cb_uniform_range_check())
-            host_log("render: %llu bindings whose V# is shorter than what their stage reads, left storage buffers",
-                     static_cast<unsigned long long>(g_uniform_short.load()));
+            host_log("render: constant buffers shorter than what their stage reads: %llu bindings copied with zeros after their bytes, %llu left "
+                     "storage buffers",
+                     static_cast<unsigned long long>(g_uniform_padded.load()), static_cast<unsigned long long>(g_uniform_short.load()));
         if (uniform_compare_on()) uniform_compare_report();
         uniform_refused_report();
     }
@@ -19949,8 +19951,9 @@ __attribute__((noinline)) void note_uniform_short(const gcn::TranslateResult& me
                  meta.buffers[i].max_dw, range_dw);
     if (named.size() >= 32) all.store(true, std::memory_order_relaxed);
 }
+// `padded`: the buffers bound where zeros follow the V#'s range as far as the stage reads.
 void resolve_uniform_forms(const gcn::TranslateResult& meta, const gcn::StageParams& params, const VkDescriptorBufferInfo* infos,
-                           std::uint32_t uniform, VkDescriptorBufferInfo* uniform_infos, std::uint32_t* uniform_ok) {
+                           std::uint32_t uniform, std::uint32_t padded, VkDescriptorBufferInfo* uniform_infos, std::uint32_t* uniform_ok) {
     const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>(meta.buffers.size(), gcn::kMaxBuffers));  // the params' arrays
     for (std::uint32_t m = uniform & params.cb_valid & ((1u << n) - 1u); m; m &= m - 1) {
         const std::uint32_t i = static_cast<std::uint32_t>(__builtin_ctz(m));
@@ -19963,9 +19966,9 @@ void resolve_uniform_forms(const gcn::TranslateResult& meta, const gcn::StagePar
             note_uniform_misfit_binding(meta, i, in, params.cb_bias_dw[i], first, bytes, end);
             continue;
         }
-        // Read with no range check in the shader: only where the V# holds every dword the stage reads. One that is not bound holds
-        // none and reads 0 everywhere, as the zeros bound for it do.
-        if (params.cb_stride[i] < meta.buffers[i].max_dw && in.buffer != g.zeros.buffer && !gcn::cb_uniform_range_check()) {
+        // Read with no range check in the shader: only where the V# holds every dword the stage reads, or zeros follow what it
+        // holds. One that is not bound holds none and reads 0 everywhere, as the zeros bound for it do.
+        if (params.cb_stride[i] < meta.buffers[i].max_dw && in.buffer != g.zeros.buffer && !((padded >> i) & 1) && !gcn::cb_uniform_range_check()) {
             note_uniform_short(meta, i, params.cb_stride[i]);
             continue;
         }
@@ -19984,18 +19987,21 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
     const auto source = [&](std::size_t i, draw_runs::Source::Kind kind, VkDeviceSize bytes, std::uint32_t home, std::uint64_t base) {
         if (sources && i < draw_runs::kMostBuffers) sources[i] = {kind, static_cast<std::uint32_t>(std::min<VkDeviceSize>(bytes, ~0u)), home, base};
     };
+    std::uint32_t padded = 0;  // the uniform candidates copied with zeros after a V# shorter than what the stage reads
     struct UniformForms {  // (filled once the loop is done - also past a `continue`)
         const gcn::TranslateResult& meta;
         const gcn::StageParams& params;
         std::vector<VkDescriptorBufferInfo>& infos;
         std::size_t first;
         std::uint32_t uniform;
+        const std::uint32_t& padded;
         VkDescriptorBufferInfo* out;
         std::uint32_t* ok;
         ~UniformForms() {
-            if (uniform && out && ok && infos.size() == first + meta.buffers.size()) resolve_uniform_forms(meta, params, infos.data() + first, uniform, out, ok);
+            if (uniform && out && ok && infos.size() == first + meta.buffers.size())
+                resolve_uniform_forms(meta, params, infos.data() + first, uniform, padded, out, ok);
         }
-    } uniform_forms{meta, params, infos, infos_first, uniform, uniform_infos, uniform_ok};
+    } uniform_forms{meta, params, infos, infos_first, uniform, padded, uniform_infos, uniform_ok};
     if (uniform_ok) *uniform_ok = 0;
     // Why V#s end up on the page-table path, logged every 200,000 resolves.
     enum { kBound, kNoBase, kUnaligned, kUnmapped, kTooLong, kOutcomes };
@@ -20083,10 +20089,17 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         const std::uint64_t base = resolved ? static_cast<std::uint64_t>(words[0]) | (hi << 32) : 0;
         if (bases) bases[i] = base;
         if (uniform_one && uniform_bases) uniform_bases[i] = base;
+        // A buffer of fewer bytes than the stage reads (16 of 20: the pixel stages bb10e440 and 1c3953c6 were compiled with a
+        // longer block than the game binds). What lies past its V#'s range reads 0 on the console. A storage buffer's lift
+        // checks the range; a uniform buffer's does not, so such a buffer is copied - its own copy, shared with no other
+        // binding - with zeros after its bytes. (None is bound from a home or where a GPU write is still to land over a whole
+        // tour of the game: one that is keeps its storage binding.)
+        const VkDeviceSize real = uniform_one ? std::min<VkDeviceSize>(bytes, VkDeviceSize{params.cb_stride[i]} * 4) : bytes;
+        const bool cut_short = real < bytes;
         // The run batching: the copy an earlier draw of this run took of the buffer (CbRunEntry). Its compare mode
         // resolves the binding as before and checks it against that copy (`run_at`).
         std::uint64_t run_at = ~0ull;
-        if (run_share && !b.pointer && !b.written && base && !(base & 3) && shape && bytes && bytes <= (1u << 20) &&
+        if (run_share && !b.pointer && !b.written && base && !(base & 3) && shape && bytes && bytes <= (1u << 20) && !cut_short &&
             (exact || g.ssbo_max_range >= kCbRingBytes) && !t_snapshot_cbs && t_draw_windows.empty() && !glitch_watching_draw()) {
             const CbRunEntry& e = cb_run_for(base);
             const SnapMemo& m = snap_memo_for(base);
@@ -20436,8 +20449,9 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             // integrated GPU - is copied into the ring as a realigned one is (the bytes as the draw records them, bound at
             // bias 0 on the ring's 256-byte step), where a copy may be taken: not a YEBIS window, no GPU write pending, not
             // a GPU-written version. The rest - memory a GPU write is still to land on, a window, a version - keep their
-            // place, and their draw takes the pipeline's storage lean variant (GfxPipeline::lean_storage_variant).
-            if (!realign && uniform_one && g.ubo_align > 4 && (binding_off & (g.ubo_align - 1)) != 0 && !in_window &&
+            // place, and their draw takes the pipeline's storage lean variant (GfxPipeline::lean_storage_variant). So with one
+            // that is cut short.
+            if (!realign && uniform_one && (cut_short || (g.ubo_align > 4 && (binding_off & (g.ubo_align - 1)) != 0)) && !in_window &&
                 version == kCopyVersionNone && (in_heap || !gpu_pending())) {
                 realign = true;
                 if (host_tooling()) bump(g_uniform_realigned);
@@ -20516,7 +20530,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                 // buffer anyway: the snapshot is bound where it is.
                 const bool whole_ring = !exact && snapshot && g.ssbo_max_range >= kScratch;
                 const bool list = t_run_draw && t_run_draw->list;
-                if (dedupe && snapshot && (whole_ring || exact) && scratch.map && !list) {
+                if (dedupe && snapshot && (whole_ring || exact) && scratch.map && !list && !cut_short) {
                     memo = draw_ctx() ? &draw_ctx()->cb_memo_for(base) : &snap_memo_for(base);
                     bool share = memo->base == base && memo->serial == g.record_serial && memo->lap == scratch_lap && memo->bytes >= bytes;
                     // A run part's draw (BBHOST_RUN_COMMIT) binds the copy the
@@ -20564,6 +20578,19 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         if (draw_ctx()) list_resolve::count(list_resolve::kCtxCbShared);
                     }
                 }
+                // The buffer's bytes into its copy, `n` of them (run on to the end of a line: below) - of one cut short its
+                // own, then zeros.
+                const auto copy_in = [&](std::uint8_t* to, VkDeviceSize n) {
+                    const void* const from = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base));
+                    if (!cut_short) {
+                        std::memcpy(to, from, n);
+                        return;
+                    }
+                    std::memcpy(to, from, real);
+                    std::memset(to + real, 0, n - real);
+                    padded |= 1u << i;
+                    if (host_tooling()) bump(g_uniform_padded);
+                };
                 if (list && scratch.map && outcome != kBound) {
                     // Stage 4b.1b's list mode (out of line: the pool's draws only): into the
                     // list arena (list_cb_take), bound as the ring is; false: the draw stops.
@@ -20575,7 +20602,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         VkDeviceSize copy_bytes = bytes;
                         if (g_wc_whole_lines) {
                             const VkDeviceSize lines = (bytes + 63) & ~VkDeviceSize{63};
-                            if (((base + bytes - 1) >> 12) == ((base + lines - 1) >> 12)) copy_bytes = lines;
+                            if (cut_short || ((base + bytes - 1) >> 12) == ((base + lines - 1) >> 12)) copy_bytes = lines;
                         }
                         VkDeviceSize at = 0;
                         // A buffer copied again for a draw of the same frame (its GX
@@ -20592,8 +20619,10 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         ListNotes& ln = *t_run_draw->list;
                         list_cb_memo::Entry& am = memo_tab[((base >> 4) ^ (base >> 13)) & 511];
                         const list_cb_memo::Share share =
-                            list_cb_memo::shares(am, base, bytes, copy_bytes, ln.call_flip,
-                                                 [](std::uint32_t seg) { return g_list_arena.segs.lap[seg].load(std::memory_order_acquire); });
+                            cut_short ? list_cb_memo::Share::kNo
+                                      : list_cb_memo::shares(am, base, bytes, copy_bytes, ln.call_flip, [](std::uint32_t seg) {
+                                            return g_list_arena.segs.lap[seg].load(std::memory_order_acquire);
+                                        });
                         if (share == list_cb_memo::Share::kChanged) bump(g_list_arena.changed);
                         if (share == list_cb_memo::Share::kYes && list_cb_keep(am.seg, am.lap, am.at + am.bytes, ln)) {
                             at = am.at;
@@ -20603,9 +20632,8 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                                 run_part_stop(kRunStopRing);
                                 return false;
                             }
-                            std::memcpy(static_cast<std::uint8_t*>(g_list_arena.ring->map) + g_list_arena.base + at,
-                                        reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), copy_bytes);
-                            am = list_cb_memo::make(base, copy_bytes, bytes, ln.call_flip, t_list_cb.lap, t_list_cb.seg, at);
+                            copy_in(static_cast<std::uint8_t*>(g_list_arena.ring->map) + g_list_arena.base + at, copy_bytes);
+                            if (!cut_short) am = list_cb_memo::make(base, copy_bytes, bytes, ln.call_flip, t_list_cb.lap, t_list_cb.seg, at);
                         }
                         const bool whole = whole_ring;
                         const VkDeviceSize in_ring = g_list_arena.base + at;  // (the arena lies in the ring's buffer)
@@ -20629,7 +20657,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     VkDeviceSize copy_bytes = bytes;
                     if (g_wc_whole_lines) {
                         const VkDeviceSize lines = (bytes + 63) & ~VkDeviceSize{63};
-                        if (((base + bytes - 1) >> 12) == ((base + lines - 1) >> 12)) copy_bytes = lines;
+                        if (cut_short || ((base + bytes - 1) >> 12) == ((base + lines - 1) >> 12)) copy_bytes = lines;
                     }
                     // The ring's next `n` bytes, round it when it runs out.
                     // A run part's draw (BBHOST_RUN_COMMIT): under the parts'
@@ -20694,10 +20722,9 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         at = take(copy_bytes);
                         staged_note(kStagedCb, at, copy_bytes);
                     }
-                    std::memcpy(static_cast<std::uint8_t*>(scratch.map) + at,
-                                reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), copy_bytes);
+                    copy_in(static_cast<std::uint8_t*>(scratch.map) + at, copy_bytes);
                     // (A snapshot's range holds no copy-back: the lookup above said so.)
-                    if (!snapshot && !known) copy_versions_overlay_locked(base, bytes, static_cast<std::uint8_t*>(scratch.map) + at);
+                    if (!snapshot && !known && real) copy_versions_overlay_locked(base, real, static_cast<std::uint8_t*>(scratch.map) + at);
                     // A snapshot binds the whole ring and is found by its
                     // dword bias: one descriptor for all of them. Bound at its
                     // own offset, every snapshot was a descriptor set never
@@ -20812,7 +20839,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         if (!run_part()) ++outcomes[outcome];
         // GX's renamed copies, its ring's tables and the middleware's known memory hold these bytes until the GPU is done with
         // them. (Of other memory the recording's first copy may be what is bound, and the copies' ring is not one to read.)
-        if (outcome == kBound && base && !b.written && !b.pointer && (known || in_heap)) source(i, draw_runs::Source::kMemory, bytes, 0, base);
+        if (outcome == kBound && base && !b.written && !b.pointer && (known || in_heap)) source(i, draw_runs::Source::kMemory, real, 0, base);
         if (run_digest_on()) {
             // One in the GX ring (a table GX built, placed apart by a part and
             // in order) by its bytes.
@@ -22349,7 +22376,9 @@ __attribute__((noinline)) void uniform_compare(const gcn::TranslateResult& meta,
             g_ucmp_not.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        if (std::memcmp(g_cb_ring_map + u.offset, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), n) == 0) {
+        // (One cut short: zeros after its bytes, as far as the stage reads.)
+        const bool rest_zero = std::all_of(g_cb_ring_map + u.offset + n, g_cb_ring_map + u.offset + bytes, [](std::uint8_t c) { return c == 0; });
+        if (rest_zero && std::memcmp(g_cb_ring_map + u.offset, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), n) == 0) {
             g_ucmp_same.fetch_add(1, std::memory_order_relaxed);
         } else if (g_ucmp_differ.fetch_add(1, std::memory_order_relaxed) < 8) {
             host_log("render: uniform compare: %s buffer %zu at 0x%llx: the ring's copy differs from the guest's bytes (flip %llu)",
