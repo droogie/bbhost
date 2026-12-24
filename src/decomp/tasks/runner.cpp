@@ -46,6 +46,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 
 using namespace decomp;
 
@@ -174,10 +175,14 @@ int group_of(u32 id) {
 
 inline u64 less(u64 a, u64 b) { return a - std::min(a, b); }
 
+// 11 seconds or more, by the processor: the machine slept, and its clock went
+// on meanwhile or began anew (which is less than nothing). In no sum.
+constexpr u64 kSlept = 1ull << 36;
+
 // From the clock's start to now, without the frame cap's wait in between.
 struct Clock {
     u64 t0 = __rdtsc(), c0 = g_capped.load(std::memory_order_relaxed);
-    u64 ticks() const { return less(__rdtsc() - t0, g_capped.load(std::memory_order_relaxed) - c0); }
+    u64 ticks() const { return less(less(__rdtsc(), t0), g_capped.load(std::memory_order_relaxed) - c0); }
 };
 
 // The walk has ended: it took `walk` ticks, and the way to it from the end of
@@ -193,13 +198,12 @@ void end_frame(u64 between, u64 called, u64 walk) {
     f.end.store(__rdtsc(), std::memory_order_relaxed);
     f.length.store(length, std::memory_order_relaxed);
     for (int g = 0; g < kTaskEntries; ++g) {
-        const u64 t = g_now[g];
-        f.ticks[g].store(static_cast<u32>(t >> 4), std::memory_order_relaxed);
-        if (!t) continue;
+        const u64 t = std::exchange(g_now[g], 0);
+        f.ticks[g].store(static_cast<u32>(std::min<u64>(t >> 4, 0xffffffffu)), std::memory_order_relaxed);
+        if (!t || length >= kSlept) continue;
         Entry& s = g_entries[g];
         add(s.ticks, t);
         if (t > s.longest.load(std::memory_order_relaxed)) s.longest.store(t, std::memory_order_relaxed);
-        g_now[g] = 0;
     }
     g_walk_end = f.end.load(std::memory_order_relaxed);
     g_capped_then = g_capped.load(std::memory_order_relaxed);
@@ -323,7 +327,7 @@ DECOMP_LEAF void task_walk(Walk* walk, const s32* runner) {
     Timeline* t = reinterpret_cast<Timeline*>(static_cast<std::uintptr_t>(walk->timeline));
     if (walk->last >= 0 && t->at > walk->last) return;
     const u64 called = g_now[kTaskCalls];
-    const u64 since = g_walk_end ? less(__rdtsc() - g_walk_end, g_capped.load(std::memory_order_relaxed) - g_capped_then) : 0;
+    const u64 since = g_walk_end ? less(less(__rdtsc(), g_walk_end), g_capped.load(std::memory_order_relaxed) - g_capped_then) : 0;
     const Clock clock;
     InGroup in;
     s32 entry = -1;
@@ -364,9 +368,15 @@ GUEST_ABI void point(u32 group, u32 after, u32 step) {
 
 // ---- The reports ---------------------------------------------------------------
 
+// The processor's clock by the host's, for good once a second of both has
+// gone by: later on the machine may have slept, which only one of them counts.
+std::atomic<double> g_per_ms{0};
 double ticks_per_ms() {
+    if (const double kept = g_per_ms.load(std::memory_order_relaxed); kept > 0) return kept;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_t0).count();
-    return ms > 0 ? static_cast<double>(__rdtsc() - g_tsc0) / ms : 1;
+    const double now = ms > 0 ? static_cast<double>(__rdtsc() - g_tsc0) / ms : 1;
+    if (ms >= 1000) g_per_ms.store(now, std::memory_order_relaxed);
+    return now;
 }
 
 const char* entry_name(int g) {
@@ -454,8 +464,13 @@ std::string task_loop_longest(double ms) {
     return s;
 }
 
-void task_loop_capped(std::uint64_t ticks) { add(g_capped, ticks); }
-void task_loop_called(std::uint64_t ticks) { g_now[kTaskCalls] += ticks; }
+void task_loop_capped(std::uint64_t ticks) {
+    if (ticks < kSlept) add(g_capped, ticks);
+    ticks_per_ms();  // once a frame from the start on: settled within its second
+}
+void task_loop_called(std::uint64_t ticks) {
+    if (ticks < kSlept) g_now[kTaskCalls] += ticks;
+}
 
 void task_loop_points(TaskPointFn fn) { g_point_fn.store(fn, std::memory_order_release); }
 bool task_loop_point(int group, bool after, bool on) {

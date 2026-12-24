@@ -41,8 +41,9 @@ std::string task_loop_longest(double ms);
 
 // The frame cap's wait, and what the plugins' callbacks between two walks
 // took (on_frame), in ticks of the processor's clock (__rdtsc). On the main
-// thread: the limiter (engine/frame_rate.cpp), which waits inside a task of
-// the last group, and plugins_frame (host/plugins.cpp).
+// thread, both from the frame-time manager, which the game calls before each
+// walk: the limiter (engine/frame_rate.cpp) and plugins_frame
+// (host/plugins.cpp).
 void task_loop_capped(std::uint64_t ticks);
 void task_loop_called(std::uint64_t ticks);
 

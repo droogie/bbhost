@@ -32,22 +32,24 @@ namespace {
 bb::Plugin g;
 
 // A frame's marks in the order they were made: on the main thread but for the
-// draws', which come from the threads that record them.
-enum What { kFrame, kBefore, kAfter, kCamera, kView, kFlag, kDraw };
-struct Mark {
-    What what;
-    int group;
-    std::chrono::steady_clock::time_point at;
-};
-Mark marks[1 << 15];
+// draws', which come from the threads that record them. A mark is one word,
+// so that the listing reads it whole or not at all: what (3 bits), the group
+// (8) and the nanoseconds since the plugin was loaded.
+enum What { kNone, kFrame, kBefore, kAfter, kCamera, kView, kFlag, kDraw };
+std::atomic<std::uint64_t> marks[1 << 15];
 std::atomic<int> used{0};
 std::atomic<bool> listing{false};
+const auto loaded = std::chrono::steady_clock::now();
+std::uint64_t listing_since = 0;
 float step = 0;
 
-void mark(What what, int group = -1) {
+std::uint64_t now() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - loaded).count());
+}
+void mark(What what, int group = 0) {
     if (!listing.load(std::memory_order_relaxed)) return;
     const int i = used.fetch_add(1, std::memory_order_relaxed);
-    if (i < static_cast<int>(std::size(marks))) marks[i] = {what, group, std::chrono::steady_clock::now()};
+    if (i < static_cast<int>(std::size(marks))) marks[i].store(what | static_cast<std::uint64_t>(group) << 3 | now() << 11, std::memory_order_relaxed);
 }
 
 const char* name_of(int group) { return bb::SPRJ_TASK_GROUP_NAMES[group]; }
@@ -55,24 +57,27 @@ const char* name_of(int group) { return bb::SPRJ_TASK_GROUP_NAMES[group]; }
 void write_listing(unsigned long long frame) {
     const int n = std::min(used.load(), static_cast<int>(std::size(marks)));
     // Between two groups no task runs: what comes there is before the next.
-    static const char* const kNames[] = {"", "", "", "on_camera", "on_view", "event flags", "draws"};
+    static const char* const kNames[] = {"", "", "", "", "on_camera", "on_view", "event flags", "draws"};
     std::map<What, std::map<std::string, int>> others;
     std::string groups;
     int in = -1;
-    std::chrono::steady_clock::time_point since;
+    std::uint64_t since = 0;
     for (int i = 0; i < n; ++i) {
-        const Mark& m = marks[i];
-        if (m.what == kBefore) {
-            in = m.group;
-            since = m.at;
-        } else if (m.what == kAfter) {
-            const double ms = std::chrono::duration<double, std::milli>(m.at - since).count();
+        const std::uint64_t m = marks[i].exchange(0, std::memory_order_relaxed), at = m >> 11;
+        const What what = static_cast<What>(m & 7);
+        const int group = static_cast<int>(m >> 3 & 0xff);
+        if (what == kNone || at < listing_since) continue;  // a draw's thread still at it, now or at the listing before
+        if (what == kBefore) {
+            in = group;
+            since = at;
+        } else if (what == kAfter) {
+            const double ms = static_cast<double>(at - since) / 1e6;
             char b[32] = "";
             if (ms >= 0.05) std::snprintf(b, sizeof b, " %.2f", ms);
-            groups += (groups.empty() ? "" : ", ") + std::string(name_of(m.group)) + b;
+            groups += (groups.empty() ? "" : ", ") + std::string(name_of(group)) + b;
             in = -1;
-        } else if (m.what != kFrame) {
-            ++others[m.what][in < 0 ? "between two groups" : name_of(in)];
+        } else if (what != kFrame) {
+            ++others[what][in < 0 ? "between two groups" : name_of(in)];
         }
     }
     g.log("frame %llu, its step %.4f s: %s", frame, step, groups.substr(0, 900).c_str());
@@ -96,6 +101,7 @@ extern "C" BB_PLUGIN_EXPORT int bb_plugin_image(const BbHostApi* api) {
         if (listing.exchange(false)) write_listing(frames);
         if (++frames % every) return;
         used = 0;
+        listing_since = now();
         listing = true;
         mark(kFrame);
     });

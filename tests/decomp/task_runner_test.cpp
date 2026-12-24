@@ -12,13 +12,20 @@
 //   - The clock around it: every group's tasks, time and waits are its own,
 //     the time between two frames is counted, the frame cap's wait is no
 //     group's, the ring names the longest frame, a group we do not know lands
-//     among the others, ids that change are found again.
+//     among the others, ids that change are found again; a frame in which the
+//     machine slept, its clock going on or beginning anew, is in no sum.
 //   - Callbacks: before and after their group, once a frame, also for a group
 //     with no task, in the order they were asked for, one added on the way.
 //   - Any runner but the first goes to the game's version.
 //
 // Six deliberate mistakes must be caught, and the entry holds the
 // instructions written against. Skips without the 1.09 eboot.
+#include <x86intrin.h>
+static unsigned long long g_clock_jump = 0;  // how far the processor's clock is from itself
+static inline unsigned long long jumped_rdtsc() { return __rdtsc() + g_clock_jump; }
+#undef __rdtsc
+#define __rdtsc() jumped_rdtsc()
+
 #define DECOMP_TASK_RUNNER_MUTANTS
 int g_runner_mutant = 0;
 #include "decomp/tasks/runner.cpp"
@@ -361,6 +368,12 @@ void spin(u64 us) {
     for (const u64 t0 = __rdtsc(); __rdtsc() - t0 < us * g_us;) _mm_pause();
 }
 
+void cap(u64 us) {
+    const u64 t0 = __rdtsc();
+    spin(us);
+    task_loop_capped(__rdtsc() - t0);
+}
+
 u64 all_ticks() {
     u64 n = 0;
     for (const Entry& e : g_entries) n += e.ticks.load();
@@ -379,16 +392,12 @@ void the_clock() {
     CHECK(totals().tasks[kTaskOthers] == none.tasks[kTaskOthers] + 2 && totals().frames == none.frames + 1);
     // Ten frames: two tasks in group 0, one of 300 us in the map's with a wait noted, one in the last; the map's of
     // the fourth frame lasts 5 ms. 200 us between two frames, and 150 us of a plugin's; 100 us of another's before the
-    // map's.
+    // map's. The frame cap waits 5 ms between two frames, as the game has it, and 1 ms in the last group's task.
     game_list(1000);
     g_tasks[0] = 2, g_tasks[18] = 1, g_tasks[75] = 1;
     push(kTaskGroups, 0, -1);  // the unknown group's, once
     g_inside = [](u64 id) {
-        if (id == 1000 + 75 * 7) {  // the frame cap's: 6 ms
-            const u64 t0 = __rdtsc();
-            spin(6000);
-            task_loop_capped(__rdtsc() - t0);
-        }
+        if (id == 1000 + 75 * 7) cap(1000);
         if (id != 1000 + 18 * 7) return;
         spin(g_frame_no == 3 ? 5000 : 300);
         g_fake_waits[g_frame_no % 3].fetch_add(1000000, std::memory_order_relaxed);
@@ -406,6 +415,7 @@ void the_clock() {
     push(kTaskGroups, 0, -1);
     for (g_frame_no = 0; g_frame_no < 10; ++g_frame_no) {
         spin(200);
+        cap(5000);
         const u64 t0 = __rdtsc();
         spin(150);
         task_loop_called(__rdtsc() - t0);
@@ -447,6 +457,56 @@ void the_clock() {
     // More frames than the ring keeps.
     for (int f = 0; f < 200; ++f) frame();
     CHECK(totals().frames - d.frames == 200 && !task_loop_longest(1000).empty());
+}
+
+// The machine sleeps in a group's task, in the frame cap's wait and in a
+// callback: an hour by the processor's clock, or that begins anew.
+void a_sleep() {
+    while (g_per_ms.load() == 0) {
+        spin(1000);
+        ticks_per_ms();
+    }
+    const double rate = ticks_per_ms();
+    const u64 hour = static_cast<u64>(rate * 3600e3);
+    static u64 jump;
+    static int where;
+    g_inside = [](u64 id) {
+        if (id == 1000 + 18 * 7 && where == 0) g_clock_jump += jump;
+    };
+    for (where = 0; where < 3; ++where) {
+        for (const bool anew : {false, true}) {
+            game_list(1000);
+            g_tasks[18] = 1;
+            jump = 0;
+            frame();
+            const TaskLoopTotals a = totals();
+            jump = anew ? 1000 - __rdtsc() : hour;
+            const u64 t0 = __rdtsc();
+            if (where) g_clock_jump += jump;
+            if (where == 1) task_loop_capped(__rdtsc() - t0);
+            if (where == 2) task_loop_called(__rdtsc() - t0);
+            frame();
+            const TaskLoopTotals b = totals();
+            CHECK(b.frames == a.frames + 1 && b.tasks[18] == a.tasks[18] + 1 && b.capped == a.capped);
+            for (int g = 0; g < kTaskEntries; ++g) CHECK(b.ms[g] - a.ms[g] < 1000 && b.longest[g] < 1000);
+            const std::string word = task_loop_longest(1e9);
+            if (anew) {
+                CHECK(std::atof(word.c_str()) < 1000);
+            } else {
+                for (int g = 0; g < kTaskEntries; ++g) CHECK(b.ms[g] == a.ms[g]);
+                // The ring says what it was in: 2^36 ticks of it, which its word can hold.
+                CHECK(word.rfind("3600", 0) == 0 && word.find(where ? ": between two frames " : ": MoveMapStep ") != std::string::npos);
+                CHECK(std::atof(word.c_str() + word.find_last_of(' ')) > static_cast<double>(kSlept) / rate * 0.99);
+            }
+            jump = 0;
+            frame();
+            const TaskLoopTotals c = totals();
+            CHECK(c.ms[18] > b.ms[18] && c.ms[18] - b.ms[18] < 1000 && c.longest[18] < 1000);  // and on as before
+            CHECK(ticks_per_ms() == rate);
+            for (u64 i = 0; i < kRing; ++i) frame();
+        }
+    }
+    g_inside = nullptr;
 }
 
 int g_to_original = 0;
@@ -517,6 +577,7 @@ int main() {
                 static_cast<ull>(n.walks), static_cast<ull>(n.entries), static_cast<ull>(n.tasks), static_cast<ull>(n.late), bad);
     CHECK(n.tasks > 100000 && n.late > 100000);
     the_clock();
+    a_sleep();
     several_runners();
     points();
     report();

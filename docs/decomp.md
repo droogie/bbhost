@@ -384,9 +384,9 @@ the drawing and the flip are tasks in named groups
 their order). With the walk as source each group has its time in the log
 ([performance](performance.md#reading-it)): what it took a frame, how much of
 that the main thread waited for others, its longest. The frame cap's wait
-lies inside the last group, `FrameEnd`, and is counted apart. A plugin gets
-its points in the frame from here (`on_task`), instead of from hooks on
-addresses.
+comes between two walks, in the game's frame-time manager, and is counted
+apart. A plugin gets its points in the frame from here (`on_task`), instead of
+from hooks on addresses.
 
 The game's walk can be shared by several runners that meet at some entries;
 this game has one, the main thread, and any other goes to the game's own
@@ -606,10 +606,10 @@ Switches for a run:
 | `BBHOST_DECOMP_COMPARE=1` | functions with a compare mode run it instead |
 | `BBHOST_GUEST_FALLBACK=1` | the game's image loaded at its fallback address (0x300000000) on Linux too, where Windows always has it (its own address is taken there before the program begins): code that uses a Binary Ninja address without the image's slide reads somewhere else then |
 
-The log says at start how many are ours ("decomp: 224 of 225 functions ours,
-1 the game's"), then names them in parts a log line holds: "decomp: the
+The log says at start how many are ours ("decomp: 223 of 223 functions ours,
+0 the game's"), then names them in parts a log line holds: "decomp: the
 game's (1/1): ..." for those switched off or not placed, then "decomp: ours
-(1/3): ...".
+(1/6): ...".
 
 The command processor runs only the packets the recording side notes as they
 are written (nothing walks the game's command buffers), so the writers that
