@@ -14,7 +14,14 @@
 //     end, the start - while the event is ended and started over from outside
 //     too, as the game's event system does it: each call at the line, with the
 //     count and the seconds that a small model of the rules says, none missing
-//     and none more.
+//     and none more;
+//   - instructions and conditions of a plugin's, every one of whose callbacks
+//     may have its own event ended or started over by the game's functions,
+//     as it is made, as it is asked again, with others beside it: each tick's
+//     calls are those the rules say, and nothing the event has given back to
+//     the heap is read or written - it is overwritten as it is freed;
+//   - the same done to an event by the callback of another one, which the
+//     first one's callback has updated.
 //
 // Skips without the 1.09 eboot.
 #define EVENT_WORLD_TEST "decomp_event_own_lines"
@@ -30,9 +37,9 @@
 void talk_call_host(const TalkCallHost&) {}
 bool talk_functions_asked() { return false; }
 bool talk_commands_asked() { return false; }
-// Both functions a plugin's line needs, ours.
-bool g_placed = true;
-int decomp_placed(const char*) { return g_placed ? 1 : 0; }
+// The three functions a plugin's line needs, ours - or one of them not.
+const char* g_not_placed = nullptr;
+int decomp_placed(const char* name) { return g_not_placed && std::strcmp(name, g_not_placed) == 0 ? 0 : 1; }
 
 namespace {
 
@@ -368,17 +375,22 @@ void model_line(BbEventCall* c, void*) {
     const int pick = rng.range(0, 99);
     if (pick < 3) {
         // The call itself has the event started over or ended, through the
-        // game's event system: what it answers after that is not looked at.
-        const bool restart = pick < 2;
-        const int from = m.line;
-        from_outside(g_ev, restart);
+        // game's event system - more than once, and the last word counts: as
+        // if it had answered so. What it does answer is not looked at.
+        bool restart = false;
+        for (int n = rng.range(1, 2); n-- > 0;) from_outside(g_ev, restart = rng.chance(0.6));
         c->then = static_cast<std::uint32_t>(rng.range(0, 3));
         c->skip = static_cast<std::uint32_t>(rng.range(0, 2));
         ++m.inner;
-        if (!restart) m.ended = true;
-        // As when an instruction of the game's does it: the step to the first
-        // line (or, at the first, to the second), and the loop's own after it.
-        else m.go(from > 0 ? 1 : 2);
+        if (restart) {
+            const bool first = m.line == 0;
+            m.line = 0;
+            m.fresh();
+            m.held = first;
+            m.tick_over = true;
+        } else {
+            m.ended = true;
+        }
         return;
     }
     if (pick < 35) {
@@ -476,7 +488,326 @@ void test_model(eboot_kit::Rng& rng) {
     if (g_model.again < 10000 || g_model.inner < 100 || restarts < 1000 || g_model.longest < 8) bad("too little was tried", g_model.again, g_model.inner);
 }
 
-// ---- 4. A few by hand -------------------------------------------------------------
+// ---- 4. Callbacks that move their own event ---------------------------------------
+
+// The heap as the game's: what is freed is another's. It is overwritten, and
+// must stay so.
+struct Block {
+    std::size_t at, size;
+    bool freed;
+};
+std::vector<Block> g_blocks;
+GUEST_ABI void* poison_alloc(void* heap, std::uint64_t size, std::uint64_t align) {
+    auto* const p = static_cast<std::uint8_t*>(heap_alloc(heap, size, align));
+    g_blocks.push_back({static_cast<std::size_t>(p - g_arena), static_cast<std::size_t>(size), false});
+    return p;
+}
+GUEST_ABI void poison_free(void*, void* p) {
+    const auto at = static_cast<std::size_t>(static_cast<std::uint8_t*>(p) - g_arena);
+    const auto b = std::find_if(g_blocks.begin(), g_blocks.end(), [&](const Block& x) { return x.at == at; });
+    if (b == g_blocks.end() || b->freed) {
+        bad("something is freed that is not the event's", static_cast<int>(at), b != g_blocks.end());
+        return;
+    }
+    b->freed = true;
+    std::memset(g_arena + b->at, 0xdd, b->size);
+}
+int freed_and_written() {
+    int n = 0;
+    for (const Block& b : g_blocks) {
+        if (!b.freed) continue;
+        for (std::size_t i = 0; i < b.size; ++i) n += g_arena[b.at + i] != 0xdd;
+    }
+    return n;
+}
+
+constexpr std::int32_t kMovingBank = 3700;  // [1], [2] instructions; [3], [4] conditions
+enum Moved { kStays, kStartsOver, kEnds };
+struct Asked {
+    bool condition;
+    std::int32_t line;
+    std::uint32_t calls;
+    float waited, step;
+    bool holds;
+    std::uint32_t then, skip;
+    Moved moved;
+};
+std::vector<Asked> g_tick;  // this tick's calls, in their order
+eboot_kit::Rng* g_dice = nullptr;
+double g_moves = 0;  // how often a callback moves its event
+
+Moved move_event() {
+    Moved m = kStays;
+    if (!g_dice->chance(g_moves)) return m;
+    for (int n = g_dice->range(1, 3); n-- > 0;) {
+        const bool restart = g_dice->chance(0.7);
+        // By the event system's function, or the event's own alone.
+        if (g_dice->chance(0.8)) from_outside(g_ev, restart);
+        else virt<EndFn>(g_ev, 0x30)(g_ev, restart ? 1u : 0u);
+        m = restart ? kStartsOver : kEnds;
+    }
+    return m;
+}
+int moving_condition(const BbEventCall* c, void*) {
+    const Moved m = move_event();
+    const bool holds = g_dice->chance(0.4);
+    g_tick.push_back({true, c->line, c->calls, c->waited, c->step, holds, 0, 0, m});
+    return holds;
+}
+void moving_instruction(BbEventCall* c, void*) {
+    const Moved m = move_event();
+    const int pick = g_dice->range(0, 9);
+    c->then = pick < 5 ? BB_EVENT_NEXT : pick < 8 ? BB_EVENT_AGAIN : pick < 9 ? BB_EVENT_RESTART : BB_EVENT_END;
+    c->skip = pick == 0 ? 1 : 0;
+    g_tick.push_back({false, c->line, c->calls, c->waited, c->step, false, c->then, c->skip, m});
+}
+
+// The rules, run over a tick's calls after it: true when they are the calls
+// that were due.
+struct Rules {
+    struct Condition {
+        int line;
+        bool main;  // in group 0
+        std::uint32_t calls;
+        float waited;
+        bool holds;
+        bool asked;
+    };
+    const Script* script = nullptr;
+    std::vector<Condition> live;
+    int line = 0;
+    std::uint32_t calls = 0;  // of the instruction the event waits at
+    float waited = 0;
+    bool ended = false;
+    int walked = 0, made = 0, moved_walking = 0, moved_made = 0, moved_doing = 0, at_first = 0;  // what was tried
+
+    void over() {  // from the first line, in the next tick
+        live.clear();
+        line = 0;
+        calls = 0;
+        waited = 0;
+    }
+    void move(Moved m) {
+        if (m == kEnds) ended = true;
+        else over();
+    }
+    bool tick(float dt) {
+        std::size_t at = 0;
+        const int count = static_cast<int>(script->lines.size());
+        Moved moved = kStays;
+        for (Condition& c : live) c.asked = false;
+        for (std::size_t n = live.size(); n-- > 0;) {
+            if (at >= g_tick.size()) return false;
+            const Asked& a = g_tick[at++];
+            const auto c = std::find_if(live.begin(), live.end(), [&](const Condition& x) { return x.line == a.line && !x.asked; });
+            if (!a.condition || c == live.end()) return false;
+            c->waited += dt;
+            if (a.calls != c->calls || bits(a.waited) != bits(c->waited) || bits(a.step) != bits(dt)) return false;
+            c->asked = true;
+            ++c->calls;
+            c->holds = a.holds;
+            ++walked;
+            if (a.moved != kStays) moved = a.moved, ++moved_walking;
+        }
+        if (moved != kStays) {
+            move(moved);
+            return at == g_tick.size();
+        }
+        for (;;) {
+            const bool any = std::any_of(live.begin(), live.end(), [](const Condition& c) { return c.main; });
+            if (std::any_of(live.begin(), live.end(), [](const Condition& c) { return c.main && !c.holds; })) break;  // it waits
+            if (any) live.clear();
+            if (line >= count) {
+                ended = true;
+                break;
+            }
+            const Line& l = script->lines[static_cast<std::size_t>(line)];
+            if (l.bank != kMovingBank) {  // a yield
+                ended = ++line >= count;
+                break;
+            }
+            if (at >= g_tick.size()) return false;
+            const Asked& a = g_tick[at++];
+            const bool condition = l.id >= 3;
+            if (a.condition != condition || a.line != line) return false;
+            if (a.moved != kStays && line == 0) ++at_first;
+            if (condition) {
+                if (a.calls || a.waited != 0 || a.step != 0) return false;
+                ++made;
+                if (a.moved != kStays) {
+                    ++moved_made;
+                    move(a.moved);
+                    break;
+                }
+                live.push_back({line, l.size == 0 || l.a[0] == 0, 1, 0, a.holds, false});
+                if (++line < count) continue;
+                ended = true;
+                break;
+            }
+            if (calls) waited += dt;
+            if (a.calls != calls || bits(a.waited) != bits(waited) || bits(a.step) != bits(dt)) return false;
+            if (a.moved != kStays) {
+                ++moved_doing;
+                move(a.moved);
+                break;
+            }
+            if (a.then == BB_EVENT_AGAIN) {
+                ++calls;
+                break;
+            }
+            calls = 0;
+            waited = 0;
+            if (a.then == BB_EVENT_END) {
+                ended = true;
+                break;
+            }
+            if (a.then == BB_EVENT_RESTART) {
+                over();
+                break;
+            }
+            line += 1 + static_cast<int>(a.skip);
+            if (line >= count) {
+                ended = true;
+                break;
+            }
+        }
+        return at == g_tick.size();
+    }
+};
+
+void test_moving(eboot_kit::Rng& rng) {
+    static const Op kLines[] = {{kMovingBank, 1, 2}, {kMovingBank, 2, 1}, {kMovingBank, 3, 3}, {kMovingBank, 4, 3}, {11, 0, 2}};
+    for (const std::int32_t id : {1, 2})
+        if (script_hooks::event_instruction(kPlugin, true, kMovingBank, id, &moving_instruction, nullptr) != 0) bad("a claim was refused", kMovingBank, id);
+    for (const std::int32_t id : {3, 4})
+        if (script_hooks::event_condition(kPlugin, true, kMovingBank, id, &moving_condition, nullptr) != 0) bad("a claim was refused", kMovingBank, id);
+    g_heap_vtable[0x58 / 8] = reinterpret_cast<void*>(&poison_alloc);
+    g_heap_vtable[0x70 / 8] = reinterpret_cast<void*>(&poison_free);
+    g_scripted = true;
+    g_dice = &rng;
+    place_ours();
+    Rules r;
+    int ticks = 0, outside = 0, ends = 0;
+    for (int round = 0; round < 8000 && g_bad <= 12; ++round) {
+        reset_arena();
+        g_blocks.clear();
+        Script s = random_script(rng, kLines, std::size(kLines), 8);
+        s.retired = false;
+        s.own_arguments = s.own_arguments && s.lines[s.replaced_line].bank == kMovingBank && s.lines[s.replaced_line].id < 3;
+        if (rng.chance(0.2)) {
+            // A condition without arguments, in group 0; not the one the event's own go into.
+            Line& l = s.lines[static_cast<std::size_t>(rng.range(0, static_cast<int>(s.lines.size()) - 1))];
+            if (l.bank == kMovingBank && l.id >= 3) l.size = 0;
+        }
+        g_moves = round % 4 ? 0.12 : 0.0;
+        g_ev = build(s);
+        r.script = &s;
+        r.over();
+        r.ended = false;
+        for (int tick = 0; tick < 40 && !r.ended; ++tick) {
+            // From outside too, where the game does it; at its first line the
+            // game's leads on to the second (test_model).
+            if (r.line > 0 && rng.chance(0.03)) {
+                from_outside(g_ev, true);
+                r.over();
+                ++outside;
+            }
+            const float dt = rng.chance(0.1) ? rng.uniform(0, 0.2f) : 0.0166666675f;
+            g_tick.clear();
+            update(g_ev, dt);
+            ++ticks;
+            const bool due = r.tick(dt);
+            const int written = freed_and_written();
+            const bool over = (g_ev->core.flags & 1) != 0;
+            if (!due || written || over != r.ended || (!over && g_ev->instruction_index != r.line)) {
+                if (++g_bad <= 12)
+                    std::printf("%s: moving, script %d, tick %d: %s; %d freed bytes written; the event is at %d (due %d)%s\n", kTest, round, tick,
+                                due ? "the calls are those due" : "a call is not one that is due", written, g_ev->instruction_index, r.line,
+                                over != r.ended ? (over ? ", ended early" : ", goes on past its end") : "");
+                break;
+            }
+        }
+        ends += r.ended;
+    }
+    g_heap_vtable[0x58 / 8] = reinterpret_cast<void*>(&heap_alloc);
+    g_heap_vtable[0x70 / 8] = reinterpret_cast<void*>(&heap_free);
+    std::printf("%s: moving their own event: %d ticks of 8000 scripts, %d ended; conditions made %d and asked again %d times; the event moved by one "
+                "as it was made %d times, as it was asked again %d, by an instruction %d, at the first line %d; from outside %d\n",
+                kTest, ticks, ends, r.made, r.walked, r.moved_made, r.moved_walking, r.moved_doing, r.at_first, outside);
+    if (r.moved_made < 1000 || r.moved_walking < 1000 || r.moved_doing < 1000 || r.at_first < 300 || outside < 300)
+        bad("too little was tried", r.moved_walking, r.moved_made);
+}
+
+// ---- 5. One event moved from another's callback ------------------------------------
+
+// The first event's callback has the second updated, and the second's has the
+// game end the first or start it over.
+constexpr std::int32_t kNestedBank = 3800;  // the first's [1] and condition [2], the second's [3]
+Ev *g_first = nullptr, *g_second = nullptr;
+bool g_over = false, g_nest = false;
+int g_nested = 0;
+void nest(float step) {
+    const std::int32_t line = g_first->instruction_index;
+    const std::uint16_t flags = g_first->core.flags;
+    update(g_second, step);
+    ++g_nested;
+    if (g_first->instruction_index != line || g_first->core.flags != flags) bad("nested: the first moved while its callback ran", line, g_first->instruction_index);
+}
+void first_instruction(BbEventCall* c, void*) { nest(c->step); }
+int first_condition(const BbEventCall* c, void*) {
+    if (g_nest) nest(c->step);
+    return 0;
+}
+void second_instruction(BbEventCall*, void*) { from_outside(g_first, g_over); }
+
+void test_nested() {
+    if (script_hooks::event_instruction(kPlugin, true, kNestedBank, 1, &first_instruction, nullptr) != 0 ||
+        script_hooks::event_condition(kPlugin, true, kNestedBank, 2, &first_condition, nullptr) != 0 ||
+        script_hooks::event_instruction(kPlugin, true, kNestedBank, 3, &second_instruction, nullptr) != 0)
+        bad("a claim was refused", kNestedBank, 0);
+    g_heap_vtable[0x58 / 8] = reinterpret_cast<void*>(&poison_alloc);
+    g_heap_vtable[0x70 / 8] = reinterpret_cast<void*>(&poison_free);
+    place_ours();
+    int n = 0;
+    for (const int when : {0, 1, 2}) {  // by its instruction; by its condition as it is made; and asked again
+        for (const bool over : {false, true}) {
+            reset_arena();
+            g_blocks.clear();
+            Script first, second;
+            first.who = {120, 1, 0x18010000u};
+            first.lines = {{11, 0, {}, 8}, {kNestedBank, when ? 2 : 1, {}, 1}, {11, 0, {}, 8}, {11, 0, {}, 8}};
+            second.who = {130, 2, 0x18010000u};
+            second.lines = {{kNestedBank, 3, {}, 0}, {11, 0, {}, 8}, {11, 0, {}, 8}};
+            g_first = build(first);
+            g_second = build(second);
+            g_over = over;
+            g_nested = 0;
+            g_nest = when != 2;
+            update(g_first, 0.5f);
+            if (when == 2) {  // made, not nested yet
+                update(g_first, 0.5f);
+                g_nest = true;
+            }
+            update(g_first, 0.5f);
+            const bool ended = (g_first->core.flags & 1) != 0;
+            if (g_nested != 1 || ended == over || (over && g_first->instruction_index != 0) || g_second->instruction_index != 2 ||
+                (g_second->core.flags & 1) || freed_and_written())
+                bad("nested: the first is not where the second's callback put it", when * 10 + over, g_first->instruction_index);
+            // And from there on as any other: a restarted one runs its first line again.
+            g_nest = false;
+            if (over) {
+                update(g_first, 0.5f);
+                if (g_first->instruction_index != 1 || (g_first->core.flags & 1)) bad("nested: it does not start over", when, g_first->instruction_index);
+            }
+            ++n;
+        }
+    }
+    g_heap_vtable[0x58 / 8] = reinterpret_cast<void*>(&heap_alloc);
+    g_heap_vtable[0x70 / 8] = reinterpret_cast<void*>(&heap_free);
+    std::printf("%s: one event moved from the callback of another's: %d ways\n", kTest, n);
+}
+
+// ---- 6. A few by hand -------------------------------------------------------------
 
 int g_asked = 0, g_done = 0;
 bool g_answer = false;
@@ -520,6 +851,7 @@ void test_by_hand() {
         bad("by hand: the condition's line", g_last.line, g_last.event);
     update(g_ev, 0.25f);
     expect("asked again", 2, 0, 1, 0.25f, 0.25f);
+    if (g_last.args || g_last.args_size) bad("by hand: arguments of a line without any", static_cast<int>(g_last.args_size), 0);
     // The plugin off: nobody asks, it does not hold, the time goes on.
     g_answer = true;
     script_hooks::plugin_on(kPlugin, false);
@@ -554,16 +886,20 @@ int main() {
     event_world_setup();
     decomp_event_interpreter_add();
     script_hooks::install();
-    // With the game's loop in place nothing can be claimed.
-    g_placed = false;
-    if (script_hooks::event_instruction(kPlugin, true, kModelBank, 1, &model_line, nullptr) != 2) bad("claimed under the game's interpreter", 0, 0);
-    g_placed = true;
+    // With one of the game's in place nothing can be claimed.
+    for (const char* name : {"emevd_dispatch_instruction", "SprjEmkEventIns::Update", "SprjEmkEventIns::EndOrRestart"}) {
+        g_not_placed = name;
+        if (script_hooks::event_instruction(kPlugin, true, kModelBank, 1, &model_line, nullptr) != 2) bad("claimed under the game's interpreter", 0, 0);
+    }
+    g_not_placed = nullptr;
 
     eboot_kit::Rng rng(0x4f574e4c);
     test_nobodys(rng);  // before anything is claimed
     test_twins(rng);
     test_nobodys(rng);  // and beside what is
     test_model(rng);
+    test_moving(rng);
+    test_nested();
     test_by_hand();
     std::printf("%s: %d differ\n", kTest, g_bad);
     return g_bad ? 1 : 0;

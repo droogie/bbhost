@@ -47,6 +47,13 @@
 // game's own - its constant one's table, with our update - in the game's
 // heap, freed by the game's Clear with the others of its group.
 //
+// A plugin's callback may call the game's functions, those that end an event
+// or start it over among them (sub_16efe90: EndOrRestart, then one step). On
+// its own event that would free the conditions while they are walked and move
+// the event away from under the line being carried out. EndOrRestart, ours,
+// puts it off until the callback has returned (Running, below); it is then
+// what the answers BB_EVENT_END and BB_EVENT_RESTART are.
+//
 // Everything these call stays the game's and is called at its address, so a
 // function switched off (BBHOST_DECOMP_OFF) is the game's for its callers here
 // too: the groups' and conditions' own updates, Advance, Holder::Clear, the
@@ -74,6 +81,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 using namespace decomp;
 
@@ -234,6 +242,47 @@ GUEST_ABI void tell_restarted(const void* event) {
     if (g_host.restarted) g_host.restarted(event);
 }
 
+// An event's update while it runs, the innermost first: there is another one
+// further out only when a plugin's callback has an event updated. The main
+// thread's alone.
+struct Running {
+    Ev* const ev;
+    Running* const outer;
+    bool asking = false;                  // a plugin's callback is being asked for the event
+    std::uint32_t later = BB_EVENT_NEXT;  // what one had the game do to it meanwhile: BB_EVENT_END, BB_EVENT_RESTART
+
+    explicit Running(Ev* e);
+    ~Running();
+    Running(const Running&) = delete;
+    Running& operator=(const Running&) = delete;
+};
+Running* g_running = nullptr;
+inline Running::Running(Ev* e) : ev(e), outer(g_running) { g_running = this; }
+inline Running::~Running() { g_running = outer; }
+
+// `fn` asked for `ev`.
+inline std::uint32_t ask(AskFn fn, Ev* ev, EventLine* line) {
+    if (!fn) return 0;
+    Running* const run = g_running && g_running->ev == ev ? g_running : nullptr;
+    if (run) run->asking = true;
+    const std::uint32_t answer = fn(line);
+    if (run) run->asking = false;
+    return answer;
+}
+
+// EndOrRestart's question: whether `ev`'s own callback asks. Then nothing
+// happens now - the step sub_16efe90 takes next included, which from a
+// distance of 0 leads nowhere - and the last word counts.
+inline bool put_off(Ev* ev, bool restart) {
+    for (Running* r = g_running; r; r = r->outer) {
+        if (r->ev != ev || !r->asking) continue;
+        r->later = restart ? BB_EVENT_RESTART : BB_EVENT_END;
+        ev->instruction_delta = 0;
+        return true;
+    }
+    return false;
+}
+
 // What the host is told of a line: the instruction and its arguments, its
 // event, the frame's step.
 void fill_line(EventLine* line, const Ev* ev, std::int32_t bank, std::int32_t id, const void* args, std::uint32_t size, float step) {
@@ -272,15 +321,15 @@ DECOMP_LEAF void own_condition_update(OwnCondition* c, const bb::FD4Time* time, 
     line.call.line = c->line;
     line.call.calls = c->calls;
     line.call.waited = c->waited;
-    const bool holds = g_ask_condition(&line) != 0;
+    const bool holds = ask(g_ask_condition, ev, &line) != 0;
     c->calls = line.call.calls;  // one more where somebody answered
     c->core.result_flags = static_cast<std::uint8_t>((c->core.result_flags & ~1u) | (holds ? 1u : 0u));
 }
 
-// As the game's condition instructions add theirs: made in the default heap,
-// asked once with no time gone by, and into the group its first argument
+// `line`'s condition, asked once: as the game's condition instructions add
+// theirs, made in the default heap and into the group its first argument
 // names (an argument-less one into group 0, where the event waits).
-void add_own_condition(Ev* ev, const EventLine& line) {
+void add_own_condition(Ev* ev, const EventLine& line, bool holds) {
     if (!g_own_table[0]) {
         const auto* const theirs = reinterpret_cast<const void* const*>(static_cast<std::uintptr_t>(game_address(kConstantTable)));
         for (std::size_t i = 7; i-- > 0;) g_own_table[i] = theirs[i];
@@ -295,10 +344,10 @@ void add_own_condition(Ev* ev, const EventLine& line) {
     c->bank = line.call.bank;
     c->id = line.call.id;
     c->line = line.call.line;
+    c->calls = line.call.calls;
     c->args_size = line.call.args_size;
     if (line.call.args_size) std::memcpy(c + 1, line.call.args, line.call.args_size);
-    const bb::FD4Time none{0, 0.0f};
-    own_condition_update(c, &none, ev);
+    c->core.result_flags = holds ? 1 : 0;
     const std::uint32_t group = line.call.args_size ? *static_cast<const std::uint8_t*>(line.call.args) : 0;
     game_function<AddConditionFn>(kAddCondition)(&ev->core.conditions, group, &c->core);
 }
@@ -312,25 +361,34 @@ u8 own_line(Ev* ev, float dt) {
     fill_line(&line, ev, in->bank, in->instruction_id, in->argument_size ? arguments(ev, in) : nullptr, in->argument_size, dt);
     line.again = waits(ev);
     ev->instruction_delta = 1;  // the next line, as Advance leaves it before a line's first dispatch
-    const std::uint32_t kind = g_ask_line ? g_ask_line(&line) : static_cast<std::uint32_t>(kEventLineNobodys);
+    const std::uint32_t kind = ask(g_ask_line, ev, &line);
     if (kind == kEventLineNobodys) {
         g_unknown.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
     g_own.fetch_add(1, std::memory_order_relaxed);
+    bool holds = false;
     if (kind == kEventLineCondition) {
-        add_own_condition(ev, line);
+        line.call.step = 0;  // asked as it is made: no time has gone by
+        holds = ask(g_ask_condition, ev, &line) != 0;
+    }
+    if (g_running && g_running->ev == ev && g_running->later != BB_EVENT_NEXT) {
+        line.call.then = std::exchange(g_running->later, BB_EVENT_NEXT);  // before what the call answered
+    } else if (ev->instruction != in) {
+        return 1;  // the call itself has moved the event
+    } else if (kind == kEventLineCondition) {
+        add_own_condition(ev, line, holds);
         return 1;
     }
-    if (ev->instruction != in) return 1;  // the call itself had the event ended or started over: it is elsewhere
     switch (line.call.then) {
     case BB_EVENT_AGAIN: ev->instruction_delta = 0; break;
     case BB_EVENT_END: virt<EndFn>(ev, 0x30)(ev, 0); break;
     case BB_EVENT_RESTART:
-        virt<EndFn>(ev, 0x30)(ev, 1);
         // From the first line the game's leads on to the second: here to the
-        // first again, in the next frame, as from any other.
+        // first again, in the next frame, as from any other. Said before, so
+        // that the host forgets that the event waited there.
         if (ev->instruction_index == 0) ev->instruction_delta = 0;
+        virt<EndFn>(ev, 0x30)(ev, 1);
         break;
     default: {
         // Past the event's last line it ends.
@@ -344,7 +402,10 @@ u8 own_line(Ev* ev, float dt) {
 }  // namespace
 
 void event_line_host(const EventLineHost& host) { g_host = host; }
-bool event_lines_asked() { return decomp_placed("emevd_dispatch_instruction") == 1 && decomp_placed("SprjEmkEventIns::Update") == 1; }
+bool event_lines_asked() {
+    return decomp_placed("emevd_dispatch_instruction") == 1 && decomp_placed("SprjEmkEventIns::Update") == 1 &&
+           decomp_placed("SprjEmkEventIns::EndOrRestart") != 0;  // (its compare run puts off as ours does)
+}
 
 // ---- In the game's place --------------------------------------------------
 
@@ -417,7 +478,17 @@ DECOMP_LEAF bool SprjEmkConditionGroup_Query(const Group* g) { return satisfied(
 // 0x16ecdc0: the interpreter loop (above). `time` is the frame's FD4Time.
 DECOMP_LEAF void SprjEmkEventIns_Update(Ev* ev, const bb::FD4Time* time) {
     Holder* h = &ev->core.conditions;
+    const Running run(ev);
     game_function<HolderUpdateFn>(kHolderUpdate)(h, time, ev);
+    if (run.later != BB_EVENT_NEXT) {
+        // A condition's callback had the event ended or started over: now, as
+        // sub_16efe90 does it.
+        virt<EndFn>(ev, 0x30)(ev, run.later == BB_EVENT_RESTART ? 1 : 0);
+        u8 more = 1;
+        game_function<AdvanceFn>(kAdvance)(&ev->runtime_data, &more);
+        h->current_instruction = ev->instruction_index;
+        return;
+    }
     for (;;) {
         const std::int32_t r = main_state(h);
         if (r <= 0) return;
@@ -479,6 +550,7 @@ struct Direct {
 
 // 0x16ed100: end the event (restart's low byte 0) or restart it.
 DECOMP_LEAF void SprjEmkEventIns_EndOrRestart(Ev* ev, std::uint32_t restart) {
+    if (put_off(ev, (restart & 0xff) != 0)) return;
     ev->core.conditions.remote_instruction = 0;
     ((restart & 0xff) ? g_restarted : g_ended).fetch_add(1, std::memory_order_relaxed);
     if (restart & 0xff) {
@@ -647,6 +719,7 @@ std::size_t restart_records(const void* system, void** out, std::size_t n) {
 }
 
 GUEST_ABI void compare_end(Ev* ev, std::uint32_t restart) {
+    if (put_off(ev, (restart & 0xff) != 0)) return;
     // Predicted from the event as it is now.
     const bool again = (restart & 0xff) != 0;
     const std::int32_t index = ev->instruction_index;
