@@ -25,6 +25,7 @@ constexpr std::uint32_t kMostParts = 64;  // a mesh of more is drawn whole
 // Where a vertex's element holds its part: of the `bytes` bytes at `byte`, the lowest first, `bits` bits from bit `shift`.
 struct Field {
     std::uint8_t byte = 0, bytes = 0, shift = 0, bits = 0;  // bytes 0: there is none
+    bool operator==(const Field&) const = default;
 };
 // The field of an element of data format `dfmt` (a vertex record's word 3) that a stage reads its part from, when it takes
 // `bits` bits from bit `shift` of dword `dword` of the attribute (vertex_affine::Recipe). `packed`: the attribute's dwords are

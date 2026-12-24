@@ -39,6 +39,7 @@ std::mutex g_mu;
 std::atomic<BufferEntry*> g_chunks[kChunks] = {};
 std::uint32_t g_next = 0;
 std::vector<std::uint32_t> g_free, g_retired_q;
+std::uint64_t g_numbers = 0;  // buffers made so far (BufferEntry::number)
 std::unordered_map<std::uint64_t, std::uint32_t> g_by_holder;
 std::map<std::uint64_t, std::uint32_t> g_by_memory;
 
@@ -216,6 +217,7 @@ void buffer_made(std::uint64_t holder, std::uint64_t memory, std::uint32_t bytes
             g_not_kept[why].fetch_add(1, std::memory_order_relaxed);
         } else {
             BufferEntry& e = *entry_at(index);
+            e.number.store(++g_numbers, std::memory_order_relaxed);
             e.holder = holder;
             e.memory = memory;
             e.bytes = bytes;
