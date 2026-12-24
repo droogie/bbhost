@@ -17,9 +17,8 @@ extern std::uint8_t g_retire_mode;
 
 // After the command-arena acquire's patch (hle/runtime.cpp): the mode asked
 // for, taken only where the acquire that stores the tokens' 0 is ours
-// (hle_gx_arena_acquire) and the early free (BBHOST_ARENA_EARLY_FREE, which
-// frees a chunk at its retirement's label) is off.
-void decomp_gx_arena_retire_settle(int requested, bool acquire_ours, bool early_free);
+// (hle_gx_arena_acquire).
+void decomp_gx_arena_retire_settle(int requested, bool acquire_ours);
 
 // gx_command_arena_retire_chunk (0x2ad3c80): (arena allocator, command buffer, chunk).
 GUEST_ABI std::uint64_t gx_command_arena_retire_chunk(std::uint64_t arena, std::uint64_t cb, std::uint64_t chunk);

@@ -595,7 +595,6 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
                      static_cast<unsigned long long>(sp), static_cast<unsigned long long>(loader), done);
         }
     }
-    hle_gnm_arena_flip();  // BBHOST_ARENA_MONITOR
     frame_stats_on_flip();  // BBHOST_FRAME_STATS
     const int n = g_flip_calls.fetch_add(1);
     // A flip that came BBHOST_STALL_MS (100 by default; 0 turns this off) or

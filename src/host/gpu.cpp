@@ -14843,19 +14843,6 @@ std::atomic<std::uint64_t> gpu::g_open_recording{0};
 thread_local std::uint64_t gpu::t_recorded_serial = ~0ull;
 
 
-// A host-GPU write whose destination covers a command-arena chunk's marker
-// (BBHOST_ARENA_MONITOR): nothing the renderer does should, so the first few
-// are logged with where they came from.
-void note_gpu_write_over_marker(const char* what, std::uint64_t dst, std::uint64_t src, std::size_t bytes) {
-    if (!hle_gnm_arena_monitor() || !hle_gx_arena_covers_marker(dst, bytes)) return;
-    static std::atomic<int> logs{0};
-    if (logs.fetch_add(1) < 32) {
-        host_log("arena: host GPU %s writes 0x%llx..0x%llx (%zu bytes, from 0x%llx) over a chunk marker", what,
-                 static_cast<unsigned long long>(dst), static_cast<unsigned long long>(dst + bytes), bytes,
-                 static_cast<unsigned long long>(src));
-    }
-}
-
 // The command processor's tag for the writes it makes (host_gpu_set_write_tag).
 thread_local std::uint64_t t_write_epoch = 0;
 thread_local const std::uint32_t* t_write_op = nullptr;
@@ -14870,11 +14857,6 @@ bool host_gpu_mem_write_serial(std::uint64_t va, const void* data, std::size_t b
     if (!g.ok || bytes > 65536) return false;
     if (serial) *serial = g.flushes;  // the submission this write is recorded into
     if (bytes <= 8) gxvk::arena_label(va, bytes, g.flushes);  // BBHOST_GXVK_COPYBACK_CHECK: a block's retire (a no-op without it)
-    if (hle_gnm_arena_monitor() && hle_gx_arena_covers_marker(va, bytes)) {
-        std::uint64_t v = 0;
-        std::memcpy(&v, data, bytes < 8 ? bytes : 8);
-        if (v > 2) note_gpu_write_over_marker("write", va, v, bytes);
-    }
     // Four or eight bytes are a label - "the work before this is done" - and
     // no data any shader reads: the host writes it once this submission has run
     // (label_landing.h), with no import and nothing recorded. Whatever reads it
@@ -15060,7 +15042,6 @@ bool host_gpu_counter_copy(std::uint64_t dst, std::uint64_t src, std::size_t byt
         if (!twin_candidate_holds(dst, bytes)) import_windows(dst, bytes);
         if (!locate_range(dst, bytes, d)) return false;
     }
-    note_gpu_write_over_marker("counter copy", dst, src, bytes);
     transfer_begin_locked();
     transfer_order_locked(sr.buffer, sr.offset, d.buffer, d.offset, bytes, true);
     VkBufferCopy region{sr.offset, d.offset, bytes};
@@ -15169,7 +15150,6 @@ bool host_gpu_copy_guest(std::uint64_t dst, std::uint64_t src, std::size_t bytes
         const bool captured = cap_at != cb_capture::kNone && g_capture_ring.buffer && cb_capture::piece_live(cap_piece);
         homes_copy_in_staged_locked(dst, bytes, captured ? cb_capture::bytes_at(cap_at) : reinterpret_cast<const void*>(static_cast<std::uintptr_t>(src)));
     }
-    note_gpu_write_over_marker("guest copy", dst, src, bytes);
     bool skip_target = false, by_resource = src_gen && copy_by_resource_on();
     if (by_resource) {
         HostImageRef ref;
@@ -15680,7 +15660,6 @@ bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
         if (!acquire_staging_locked(v.copy, bytes, v.offset)) return refuse(kCvOther);
         std::memcpy(v.copy.map, from, bytes);
     }
-    note_gpu_write_over_marker("guest copy", dst, src, bytes);
     gxvk::heap_written(gxvk::kHeapGuardCopyVersion, dst, bytes);  // a copy-back's destination is never GX's upload heap (stage 1d.1)
     // BBHOST_GXVK_HOMES=compare: the home takes the version's bytes too, on the GPU and in its mirror (stage 4b.3c).
     if (gxvk_homes::compare_on() && !home_settled) homes_copy_in_locked(dst, bytes, v.copy.buffer, v.offset, v.copy.map);

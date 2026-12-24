@@ -41,7 +41,6 @@
 #include <functional>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 #include <string>
 #include <tuple>
@@ -346,78 +345,10 @@ const std::uint64_t g_watch_hi = [] {
     return c ? std::strtoull(e, nullptr, 16) + std::strtoull(c + 1, nullptr, 16) : 0ull;
 }();
 
-// BBHOST_ARENA_MONITOR=1:
-// the game's command arena marks the last word of each chunk 0 free, 1 in use
-// or 2 retired, and a retired chunk is freed by an EVENT_WRITE_EOP of 0, which
-// we record on the GPU. Markers are learned from those writes (8 bytes of 0
-// onto a word holding 2); any other CP write over a known marker is logged.
-const bool g_arena_monitor = [] {
-    const char* e = std::getenv("BBHOST_ARENA_MONITOR");
-    return e && e[0] == '1';
-}();
-std::mutex g_arena_mu;
-std::set<std::uint64_t> g_arena_markers;
-std::atomic<std::uint64_t> g_arena_completions{0}, g_arena_foreign{0};
 std::atomic<std::uint64_t> g_arena_acquire_waits{0}, g_arena_acquire_wait_us{0}, g_arena_acquire_failed{0};  // hle_gx_arena_acquire
-std::atomic<std::uint64_t> g_arena_data_writes{0}, g_arena_data_bytes{0};  // non-EOP CP writes into arena chunks (monitor)
-// BBHOST_ARENA_EARLY_FREE=1 frees a retired chunk when the CP walks its zeroing
-// write (cp_write). Off by default: with the GX hooks armed, 2 of 3 runs
-// crashed in the GX heap's release pass or hung, against 0 of 2 with it off.
 // BBHOST_GX_HOST_COMPLETIONS=2: each label checked against the release token before it (host/host_completions.h).
 const bool g_completions_compare = host_completions::requested_mode(host_completions::kPoolRelease) == 2 ||
                                    host_completions::requested_mode(host_completions::kArenaRetire) == 2;
-const bool g_arena_early_free = [] {
-    const char* e = std::getenv("BBHOST_ARENA_EARLY_FREE");
-    return e && e[0] == '1';
-}();
-thread_local std::vector<std::uint64_t> t_arena_frees;  // markers to free when this CP job's walk ends
-std::atomic<std::uint64_t> g_arena_early_frees{0};
-// BBHOST_ARENA_MONITOR=1: the CP writes held back behind queued GPU work that
-// land inside command-arena chunks (labels), per chunk base, and when early free
-// last zeroed each chunk (under g_arena_mu). When a chunk is handed out again, a
-// queued value not in its memory yet means the GPU had not executed that write:
-// it will land in the new owner's chunk.
-struct ArenaQueuedWrite {
-    std::uint64_t va, value;
-    std::uint32_t bytes;
-    std::uint64_t serial;  // the host submission it is recorded into
-};
-struct ArenaChunkLife {
-    std::vector<ArenaQueuedWrite> queued;
-    std::chrono::steady_clock::time_point freed{};
-    std::uint64_t last_free_event = 0;  // g_arena_free_event at its latest early free (kept across hand-outs)
-};
-std::unordered_map<std::uint64_t, ArenaChunkLife> g_arena_life;
-std::atomic<std::uint64_t> g_arena_queued_writes[3] = {};  // value 1, value 4, other values
-// Hand-outs with a queued value not in memory (the guest may have rewritten it),
-// and with a write in a submission not yet completed (the hazard).
-std::atomic<std::uint64_t> g_arena_handed_out{0}, g_arena_handed_out_unlanded{0}, g_arena_handed_out_queued{0};
-// Early frees, numbered, and CP walks of a buffer in a chunk freed after the
-// walked job was submitted (the chunk may hold another owner's commands).
-std::atomic<std::uint64_t> g_arena_free_event{0}, g_arena_stale_walks{0};
-thread_local std::uint64_t t_job_free_event = ~0ull;  // the walked job's g_arena_free_event at submit; ~0: none
-
-std::uint64_t guest_u64(std::uint64_t va) { return *reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(va)); }
-
-// Runs before the write reaches guest memory, so the marker's old value is visible.
-void note_arena_write(std::uint64_t va, std::uint64_t value, std::size_t n) {
-    std::lock_guard<std::mutex> lk(g_arena_mu);
-    const bool completion = t_cur_op == kEventWriteEop && n == 8 && value == 0;
-    if (completion && !g_arena_markers.count(va) && hle_kernel_va_mapped(va, 8) && guest_u64(va) == 2) {
-        g_arena_markers.insert(va);
-    }
-    auto it = g_arena_markers.lower_bound(va >= 7 ? va - 7 : 0);
-    if (it == g_arena_markers.end() || *it >= va + n) return;
-    if (completion && *it == va) {
-        g_arena_completions.fetch_add(1);
-        return;
-    }
-    if (g_arena_foreign.fetch_add(1) < 32) {
-        host_log("arena: op 0x%02x writes 0x%llx (%zu bytes, value 0x%llx) over marker 0x%llx holding 0x%llx", t_cur_op,
-                 static_cast<unsigned long long>(va), n, static_cast<unsigned long long>(value), static_cast<unsigned long long>(*it),
-                 static_cast<unsigned long long>(guest_u64(*it)));
-    }
-}
 
 // shadow: tell the buffer shadow the CP wrote here; false when the write went
 // through host_gpu_mem_write_serial, which told it already (under the
@@ -426,15 +357,6 @@ void record(std::uint64_t va, const void* src, std::size_t n, bool shadow = true
     if (shadow) host_gpu_shadow_cp_write(va, n);
     std::uint64_t v = 0;
     std::memcpy(&v, src, n > 8 ? 8 : n);  // bytes keeps the full extent
-    if (g_arena_monitor) {
-        note_arena_write(va, v, n);
-        // Data the CP places inside command-arena chunks: what later draws
-        // may read from chunk memory.
-        if (t_cur_op != kEventWriteEop && hle_gx_arena_overlap(va, n, nullptr)) {
-            g_arena_data_writes.fetch_add(1);
-            g_arena_data_bytes.fetch_add(n);
-        }
-    }
     // Direct memory is also mapped at its GPU alias, which packets may address.
     static const std::uint64_t watch_alias = g_watch_hi ? hle_kernel_gpu_alias(g_watch_lo) : 0;
     const bool watched = g_watch_hi && ((va < g_watch_hi && va + n > g_watch_lo) ||
@@ -657,17 +579,6 @@ void note_label_write(std::uint64_t va, const void* src, std::size_t n) {
     std::memcpy(&v, src, n);
     const std::uint64_t i = g_label_next.fetch_add(1);
     g_label_ring[i % kLabelRing] = {va, v, t_cur_op, static_cast<std::uint32_t>(n)};
-    // BBHOST_ARENA_MONITOR: anything but zero written onto a chunk marker. The
-    // game writes 1 and 2 there itself; the CP should only ever write the 0 of
-    // a retired chunk's EVENT_WRITE_EOP.
-    if (g_arena_monitor && v != 0 && hle_gx_arena_marker(va)) {
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 64) {
-            host_log("arena: CP op 0x%02x writes %llu (%zu bytes) onto marker 0x%llx, walking 0x%llx..0x%llx",
-                     t_cur_op, static_cast<unsigned long long>(v), n, static_cast<unsigned long long>(va),
-                     static_cast<unsigned long long>(t_cb_lo), static_cast<unsigned long long>(t_cb_hi));
-        }
-    }
     if (g_trace_label && va == g_trace_label) {
         const std::uint64_t c = g_trace_label_writes.fetch_add(1);
         // The first forty, and after that every write of anything but zero -
@@ -678,70 +589,18 @@ void note_label_write(std::uint64_t va, const void* src, std::size_t n) {
     }
 }
 
-// BBHOST_ARENA_MONITOR=1: a write host_gpu_mem_write_serial held back, if it
-// lands in a command-arena chunk (not on its marker).
-void note_arena_queued(std::uint64_t va, const void* src, std::size_t n, std::uint64_t serial) {
-    std::uint64_t chunk = 0;
-    if (n > 8 || !hle_gx_arena_overlap(va, n, &chunk) || hle_gx_arena_marker(va)) return;
-    std::uint64_t value = 0;
-    std::memcpy(&value, src, n);
-    g_arena_queued_writes[value == 1 ? 0 : value == 4 ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lk(g_arena_mu);
-    std::vector<ArenaQueuedWrite>& queued = g_arena_life[chunk].queued;
-    for (ArenaQueuedWrite& w : queued) {
-        if (w.va == va) {
-            w.value = value;
-            w.bytes = static_cast<std::uint32_t>(n);
-            w.serial = serial;
-            return;
-        }
-    }
-    if (queued.size() < 256) queued.push_back({va, value, static_cast<std::uint32_t>(n), serial});
-}
-
 void cp_write(std::uint64_t va, const void* src, std::size_t n) {
-    // BBHOST_ARENA_MONITOR: a CP write of any size that covers a chunk marker
-    // with anything but the zero of a retired chunk's EVENT_WRITE_EOP.
-    if (g_arena_monitor && hle_gx_arena_covers_marker(va, n) && !(n == 8 && hle_gx_arena_marker(va))) {
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 64) {
-            std::uint64_t first = 0;
-            std::memcpy(&first, src, n < 8 ? n : 8);
-            host_log("arena: CP op 0x%02x writes %zu bytes at 0x%llx (first 0x%llx) across a chunk marker, walking "
-                     "0x%llx..0x%llx", t_cur_op, n, static_cast<unsigned long long>(va),
-                     static_cast<unsigned long long>(first), static_cast<unsigned long long>(t_cb_lo),
-                     static_cast<unsigned long long>(t_cb_hi));
-        }
-    }
     note_label_write(va, src, n);
     if (defer_if_in_command_buffer(va, src, n)) return;
     if (!hle_kernel_va_mapped(va, n)) {
         store(va, src, n);  // logs the skip
         return;
     }
-    // A command-arena chunk's retirement (EVENT_WRITE_EOP of 0 onto a marker
-    // holding 2) frees the chunk when this job's walk ends, not behind the
-    // queued GPU work like other fences. No GPU binding reads arena memory (0 of
-    // 14.6M constant, 2.2M index and 2.5k indirect bindings),
-    // and deferred, a retired chunk stayed unusable for 3-4 frames until the arena
-    // ran out (0x2ab0a98). Held to the end of the job because the chunk may be
-    // the one being walked.
-    if (g_arena_early_free && t_cur_op == kEventWriteEop && n == 8 && hle_gx_arena_marker(va)) {
-        std::uint64_t value = 0;
-        std::memcpy(&value, src, sizeof(value));
-        if (value == 0 && guest_u64(va) == 2) {
-            record(va, src, n);
-            g_exec_writes.fetch_add(1);
-            t_arena_frees.push_back(va);
-            return;
-        }
-    }
     std::uint64_t serial = 0;
     if (host_gpu_mem_write_serial(va, src, n, &serial)) {
         if (g_completions_compare) host_completions::compare_label(va, serial);  // BBHOST_GX_HOST_COMPLETIONS=2
         record(va, src, n, false);  // the shadow was told, under the lock the write took
         g_exec_writes.fetch_add(1, std::memory_order_relaxed);
-        if (g_arena_monitor) note_arena_queued(va, src, n, serial);
         if (n == 4 || n == 8) {
             std::lock_guard<std::mutex> lk(g_pending_mu);
             std::uint32_t lo, hi = 0;
@@ -755,25 +614,6 @@ void cp_write(std::uint64_t va, const void* src, std::size_t n) {
     g_flush_by_op[t_cur_op & 0xff].fetch_add(1);
     host_gpu_flush();
     store(va, src, n);
-}
-
-// The chunk frees cp_write collected during a job, applied once its walk is done.
-void apply_arena_frees() {
-    if (t_arena_frees.empty()) return;
-    for (const std::uint64_t va : t_arena_frees) {
-        auto* marker = reinterpret_cast<std::uint64_t*>(static_cast<std::uintptr_t>(va));
-        if (__sync_bool_compare_and_swap(marker, std::uint64_t{2}, std::uint64_t{0})) {
-            g_arena_early_frees.fetch_add(1);
-            std::uint64_t chunk = 0;
-            if (g_arena_monitor && hle_gx_arena_overlap(va, 8, &chunk)) {
-                std::lock_guard<std::mutex> lk(g_arena_mu);
-                ArenaChunkLife& life = g_arena_life[chunk];
-                life.freed = std::chrono::steady_clock::now();
-                life.last_free_event = g_arena_free_event.fetch_add(1) + 1;
-            }
-        }
-    }
-    t_arena_frees.clear();
 }
 
 void write_sel(std::uint64_t va, unsigned data_sel, std::uint32_t lo, std::uint32_t hi) {
@@ -1578,28 +1418,6 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
     }
 }
 
-// BBHOST_ARENA_MONITOR=1: a callee the CP runs for a job, read where the game
-// wrote it, in a command-arena chunk that early free released after that job
-// was submitted.
-void note_stale_walk(std::uint64_t va, std::uint64_t bytes, int depth) {
-    std::uint64_t chunk = 0;
-    if (!bytes || !hle_gx_arena_overlap(va, bytes, &chunk)) return;
-    std::uint64_t freed_event = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_arena_mu);
-        const auto it = g_arena_life.find(chunk);
-        if (it == g_arena_life.end()) return;
-        freed_event = it->second.last_free_event;
-    }
-    if (freed_event <= t_job_free_event) return;
-    if (g_arena_stale_walks.fetch_add(1) < 16) {
-        host_log("arena: CP runs 0x%llx (%llu bytes, depth %d) in chunk 0x%llx, early-freed (event %llu) after its job was "
-                 "submitted (event %llu)",
-                 static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes), depth, static_cast<unsigned long long>(chunk),
-                 static_cast<unsigned long long>(freed_event), static_cast<unsigned long long>(t_job_free_event));
-    }
-}
-
 // Per-packet statistics add up on the thread and reach the shared counters
 // once per command buffer: three locked increments a packet (~9000 packets
 // a frame) each waited for the stores before them to drain.
@@ -1690,7 +1508,6 @@ void call_program(std::uint64_t va, std::size_t dw, int depth) {
     items.reserve(packets.size());
     const auto* const base = reinterpret_cast<const std::uint32_t*>(copy.data());
     for (const host_lists::Packet& p : packets) items.push_back({base + p.at, p.n, 0, 0, nullptr});
-    if (t_job_free_event != ~0ull) note_stale_walk(va, bytes, depth + 1);
     const std::uint64_t saved_lo = t_ib_from_lo, saved_bytes = t_ib_from_bytes;
     t_ib_from_lo = va;
     t_ib_from_bytes = bytes;
@@ -1742,7 +1559,6 @@ struct Job {
     // entry there, and nothing of it runs.
     cp_handover::Handed handed;
     std::function<void()> done;
-    std::uint64_t free_event = 0;  // g_arena_free_event when submitted (BBHOST_ARENA_MONITOR)
     std::uint64_t seq = 0;         // its place among every submission (hle_gnm_submitted_total once it was counted)
     // The ranges as the game submitted them: where a program's packets came from, for the wait log.
     std::vector<std::pair<const void*, std::size_t>> origin{};
@@ -2012,7 +1828,6 @@ void cp_thread(Queue* q, int id) {
             }
         }
         cpu_profile_tick(profile);
-        t_job_free_event = g_arena_monitor ? job.free_event : ~0ull;
         t_cp_job_seq = job.seq;
         host_gpu_set_write_tag(job.round_seq, &t_cur_op);
         for (const auto& cb : job.cbs) note_command_buffer(reinterpret_cast<std::uintptr_t>(cb.first), cb.second);
@@ -2041,8 +1856,6 @@ void cp_thread(Queue* q, int id) {
             // A handed-over range's program; a range with none has no entry - counted at its submission, nothing run.
             if (const cp_handover::RangeProgram* const rp = job.handed.at(i, next_range)) run_range_program(job, i, *rp);
         }
-        apply_arena_frees();  // the job's ranges are all run
-        t_job_free_event = ~0ull;
         if (list_resolve::on()) list_resolve::split(list_resolve::kSplitSubmission);
         if (gxvk_lists::census() && id == 0) gxvk_lists::cp_submission_end();
         // Submit after every job: its labels - held back to the end of the
@@ -2232,7 +2045,6 @@ void hle_gnm_submit_async(int queue_id, const std::vector<std::pair<const void*,
         job.done = std::move(done);
         q->jobs.push_back(std::move(job));
     }
-    q->jobs.back().free_event = g_arena_free_event.load(std::memory_order_relaxed);
     q->jobs.back().round_seq = round_seq;
     ++q->submitted;
     q->pushed.store(q->submitted, std::memory_order_release);
@@ -2352,62 +2164,6 @@ std::uint64_t hle_gnm_cp_backlog() {
     return total;
 }
 
-namespace {
-
-// The known arena markers grouped into arenas with the state each marker holds
-// now. One arena's chunks share their offset within a 64 KiB alignment (the
-// two seen: ...018 and ...008 for 256 KiB chunks), and markers are learned out
-// of order, so the low 16 bits group them; distance does not. "Other" values
-// are chunks being filled: the in-use 1 is overwritten while a chunk is used.
-// Caller holds g_arena_mu.
-struct ArenaCount {
-    std::uint64_t first = 0;
-    unsigned markers = 0, free = 0, in_use = 0, retired = 0, other = 0;
-};
-
-std::vector<ArenaCount> arena_counts_locked() {
-    std::map<std::uint64_t, ArenaCount> by_offset;
-    for (const std::uint64_t m : g_arena_markers) {
-        if (!hle_kernel_va_mapped(m, 8)) continue;
-        ArenaCount& a = by_offset[m & 0xffff];
-        if (!a.markers) a.first = m;
-        ++a.markers;
-        const std::uint64_t v = guest_u64(m);
-        if (v == 0) ++a.free;
-        else if (v == 1) ++a.in_use;
-        else if (v == 2) ++a.retired;
-        else ++a.other;
-    }
-    std::vector<ArenaCount> out;
-    for (auto& [offset, a] : by_offset) out.push_back(a);
-    return out;
-}
-
-std::uint64_t g_arena_flips = 0, g_arena_last_low = 0;
-unsigned g_arena_min_free = ~0u;
-int g_arena_low_logs = 0;
-
-}  // namespace
-
-void hle_gnm_arena_flip() {
-    if (!g_arena_monitor) return;
-    const std::uint64_t backlog = hle_gnm_cp_backlog();
-    std::lock_guard<std::mutex> lk(g_arena_mu);
-    ++g_arena_flips;
-    for (const ArenaCount& a : arena_counts_locked()) {
-        if (a.markers < 16) continue;  // too little of the arena learned to judge
-        if (a.free < g_arena_min_free) g_arena_min_free = a.free;
-        if (a.free * 8 >= a.markers || g_arena_flips - g_arena_last_low < 30 || g_arena_low_logs >= 200) continue;
-        g_arena_last_low = g_arena_flips;
-        ++g_arena_low_logs;
-        host_log("arena: LOW at flip %llu: arena 0x%llx, %u markers known: %u free, %u in use, %u retired, %u other; "
-                 "completions %llu, foreign writes %llu, cp-backlog %llu",
-                 static_cast<unsigned long long>(g_arena_flips), static_cast<unsigned long long>(a.first), a.markers, a.free, a.in_use,
-                 a.retired, a.other, static_cast<unsigned long long>(g_arena_completions.load()),
-                 static_cast<unsigned long long>(g_arena_foreign.load()), static_cast<unsigned long long>(backlog));
-    }
-}
-
 std::string hle_gnm_arena_report() {
     std::string out;
     char buf[160];
@@ -2417,62 +2173,32 @@ std::string hle_gnm_arena_report() {
                       static_cast<unsigned long long>(g_arena_acquire_failed.load()));
         out += buf;
     }
-    if (const std::uint64_t frees = g_arena_early_frees.load()) {
-        std::snprintf(buf, sizeof(buf), " early frees %llu;", static_cast<unsigned long long>(frees));
-        out += buf;
-    }
-    if (!g_arena_monitor) return out;
-    std::lock_guard<std::mutex> lk(g_arena_mu);
-    for (const ArenaCount& a : arena_counts_locked()) {
-        std::snprintf(buf, sizeof(buf), " 0x%llx: %u known, %u free, %u in use, %u retired, %u other;",
-                      static_cast<unsigned long long>(a.first), a.markers, a.free, a.in_use, a.retired, a.other);
-        out += buf;
-    }
-    std::snprintf(buf, sizeof(buf), " min free %u, completions %llu, foreign writes %llu, data writes %llu (%llu KiB)",
-                  g_arena_min_free == ~0u ? 0u : g_arena_min_free, static_cast<unsigned long long>(g_arena_completions.load()),
-                  static_cast<unsigned long long>(g_arena_foreign.load()), static_cast<unsigned long long>(g_arena_data_writes.load()),
-                  static_cast<unsigned long long>(g_arena_data_bytes.load() / 1024));
-    out += buf;
-    char life[480];
-    std::snprintf(life, sizeof(life), "; queued writes into chunks: value 1 %llu, value 4 %llu, other %llu; chunks handed out %llu, "
-                  "with a queued value not in memory %llu, with a write in a submission not completed %llu; "
-                  "CP walks of chunks freed after their job was submitted %llu",
-                  static_cast<unsigned long long>(g_arena_queued_writes[0].load()), static_cast<unsigned long long>(g_arena_queued_writes[1].load()),
-                  static_cast<unsigned long long>(g_arena_queued_writes[2].load()), static_cast<unsigned long long>(g_arena_handed_out.load()),
-                  static_cast<unsigned long long>(g_arena_handed_out_unlanded.load()),
-                  static_cast<unsigned long long>(g_arena_handed_out_queued.load()),
-                  static_cast<unsigned long long>(g_arena_stale_walks.load()));
-    out += life;
-    g_arena_min_free = ~0u;
     return out;
 }
 
 namespace {
 
-// The command arenas the host acquire has seen: what the renderer and the
-// monitor test addresses against. An entry is written before the count that
-// publishes it, so readers take no lock.
-struct ArenaExtent {
-    std::uint64_t allocator = 0, base = 0, end = 0, chunk_bytes = 0;
-};
-ArenaExtent g_arena_extents[8];
-std::atomic<int> g_arena_extent_count{0};
-std::mutex g_arena_extent_mu;
+// The command arenas the host acquire has seen, told to the host lists once
+// each. An entry is written before the count that publishes it, so readers take
+// no lock.
+std::uint64_t g_arena_seen[8];  // their allocators
+std::atomic<int> g_arena_seen_count{0};
+std::mutex g_arena_seen_mu;
 
-void note_arena_extent(const std::uint64_t* allocator) {
+void note_arena(const std::uint64_t* allocator) {
     const std::uint64_t id = reinterpret_cast<std::uintptr_t>(allocator);
-    for (int i = 0, n = g_arena_extent_count.load(); i < n; ++i) {
-        if (g_arena_extents[i].allocator == id) return;
+    for (int i = 0, n = g_arena_seen_count.load(); i < n; ++i) {
+        if (g_arena_seen[i] == id) return;
     }
-    std::lock_guard<std::mutex> lk(g_arena_extent_mu);
-    const int n = g_arena_extent_count.load();
+    std::lock_guard<std::mutex> lk(g_arena_seen_mu);
+    const int n = g_arena_seen_count.load();
     for (int i = 0; i < n; ++i) {
-        if (g_arena_extents[i].allocator == id) return;
+        if (g_arena_seen[i] == id) return;
     }
     if (n == 8 || !allocator[1] || !allocator[2]) return;
     const std::uint64_t chunk_bytes = allocator[1] * 8;
-    g_arena_extents[n] = {id, allocator[3], allocator[3] + allocator[2] * chunk_bytes, chunk_bytes};
-    g_arena_extent_count.store(n + 1);
+    g_arena_seen[n] = id;
+    g_arena_seen_count.store(n + 1);
     host_lists::note_arena(allocator[3], chunk_bytes, allocator[2]);
     host_log("arena: allocator 0x%llx: %llu chunks of %llu KiB at 0x%llx", static_cast<unsigned long long>(id),
              static_cast<unsigned long long>(allocator[2]), static_cast<unsigned long long>(chunk_bytes / 1024),
@@ -2481,97 +2207,19 @@ void note_arena_extent(const std::uint64_t* allocator) {
 
 }  // namespace
 
-bool hle_gx_arena_overlap(std::uint64_t va, std::uint64_t bytes, std::uint64_t* chunk_base) {
-    for (int i = 0, n = g_arena_extent_count.load(); i < n; ++i) {
-        const ArenaExtent& a = g_arena_extents[i];
-        if (va < a.end && va + (bytes ? bytes : 1) > a.base) {
-            if (chunk_base) *chunk_base = va > a.base ? a.base + (va - a.base) / a.chunk_bytes * a.chunk_bytes : a.base;
-            return true;
-        }
-    }
-    return false;
-}
-
-bool hle_gx_arena_marker(std::uint64_t va) {
-    for (int i = 0, n = g_arena_extent_count.load(); i < n; ++i) {
-        const ArenaExtent& a = g_arena_extents[i];
-        if (va >= a.base && va + 8 <= a.end) return (va + 8 - a.base) % a.chunk_bytes == 0;
-    }
-    return false;
-}
-
-bool hle_gnm_arena_monitor() { return g_arena_monitor; }
-bool hle_gnm_arena_early_free() { return g_arena_early_free; }
-
-// Whether [va, va+bytes) covers a chunk's marker. The first few host-GPU
-// writes that do are logged by the caller: a marker is only ever written by
-// the game (0 -> 1 -> 2) and by the zeroing EVENT_WRITE_EOP.
-bool hle_gx_arena_covers_marker(std::uint64_t va, std::uint64_t bytes) {
-    for (int i = 0, n = g_arena_extent_count.load(); i < n; ++i) {
-        const ArenaExtent& a = g_arena_extents[i];
-        if (va >= a.end || va + bytes <= a.base) continue;
-        const std::uint64_t lo = va > a.base ? va : a.base;
-        const std::uint64_t hi = va + bytes < a.end ? va + bytes : a.end;
-        // The first marker at or after lo: base + k*chunk - 8.
-        const std::uint64_t k = (lo - a.base + 8 + a.chunk_bytes - 1) / a.chunk_bytes;
-        const std::uint64_t marker = a.base + k * a.chunk_bytes - 8;
-        if (k && marker >= lo && marker + 8 <= hi) return true;
-    }
-    return false;
-}
-
 // The game's command-arena acquire (guest 0x2ad3b80), patched to this at load
 // (runtime.cpp, 1.09 only; BBHOST_ARENA_WAIT=0 keeps the original). The scan is
 // the eboot's: from the chunk after the last one taken (+0x20), claim the first
 // marker holding 0 with a 0 -> 1 compare-and-swap and return 0; otherwise 1 when
 // some chunk is retired (2) and waiting for its completion, 2 when none is.
-// A retired chunk frees only when the host GPU executes the EVENT_WRITE_EOP
-// recorded behind the work that may still read it, which lags further than on
-// hardware, and several game threads take chunks in parallel. The refill
+// A retired chunk frees only once the submission that holds the work before its
+// retirement has run on the host GPU, which lags further than on hardware, and
+// several game threads take chunks in parallel. The refill
 // callback (sub_2aaf230) cannot handle a failure (0x2ab0a98 writes through
 // null), while sub_2aaf030 already retries with a yield: so a failed scan feeds
 // the GPU and scans again, for up to 10 s.
-// BBHOST_ARENA_MONITOR=1: a chunk just handed out, against the writes queued
-// into it during its previous life (note_arena_queued).
-void note_arena_handed_out(std::uint64_t chunk) {
-    // Read before g_arena_mu: every submission before this has run on the GPU.
-    const std::uint64_t completed = host_gpu_completed_submits();
-    std::lock_guard<std::mutex> lk(g_arena_mu);
-    g_arena_handed_out.fetch_add(1, std::memory_order_relaxed);
-    auto it = g_arena_life.find(chunk);
-    if (it == g_arena_life.end()) return;
-    ArenaChunkLife& life = it->second;
-    unsigned unlanded = 0, waiting = 0;
-    ArenaQueuedWrite example{};
-    std::uint64_t example_now = 0;
-    for (const ArenaQueuedWrite& w : life.queued) {
-        std::uint64_t now = 0;
-        std::memcpy(&now, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(w.va)), w.bytes);
-        if (now != w.value) ++unlanded;
-        if (w.serial < completed) continue;
-        if (!waiting) {
-            example = w;
-            example_now = now;
-        }
-        ++waiting;
-    }
-    if (unlanded) g_arena_handed_out_unlanded.fetch_add(1, std::memory_order_relaxed);
-    if (waiting && g_arena_handed_out_queued.fetch_add(1) < 16) {
-        const bool freed = life.freed.time_since_epoch().count() != 0;
-        const double ms = freed ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - life.freed).count() : -1.0;
-        host_log("arena: chunk 0x%llx handed out while %u of %zu CP writes into it wait in submissions not completed yet "
-                 "(0x%llx <- %llu in submission %llu, %llu completed, memory holds %llu); %s %.1f ms ago",
-                 static_cast<unsigned long long>(chunk), waiting, life.queued.size(), static_cast<unsigned long long>(example.va),
-                 static_cast<unsigned long long>(example.value), static_cast<unsigned long long>(example.serial),
-                 static_cast<unsigned long long>(completed), static_cast<unsigned long long>(example_now),
-                 freed ? "early-freed" : "not early-freed; timing unknown", ms);
-    }
-    life.queued.clear();
-    life.freed = {};
-}
-
 GUEST_ABI int hle_gx_arena_acquire(std::uint64_t* allocator, std::uint64_t* out) {
-    note_arena_extent(allocator);
+    note_arena(allocator);
     auto scan = [allocator, out]() -> int {
         const std::uint64_t chunk = allocator[1], count = allocator[2], base = allocator[3];
         if (!count) return 2;
@@ -2586,7 +2234,6 @@ GUEST_ABI int hle_gx_arena_acquire(std::uint64_t* allocator, std::uint64_t* out)
                     allocator[4] = idx;
                     *out = base + idx * chunk * 8;
                     host_lists::chunk_handed_out(*out, chunk * 8);
-                    if (g_arena_monitor) note_arena_handed_out(*out);
                     return 0;
                 }
             } else if (v == 2) {

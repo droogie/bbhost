@@ -33,7 +33,7 @@ namespace host_lists {
 void note(std::uint64_t cb, std::uint64_t va, std::uint32_t op);
 
 // Hosted: a GX command arena the arena's acquire met - `chunks` chunks of
-// `chunk_bytes` from `base` (hle_gx_arena_acquire, note_arena_extent).
+// `chunk_bytes` from `base` (hle_gx_arena_acquire).
 void note_arena(std::uint64_t base, std::uint64_t chunk_bytes, std::uint64_t chunks);
 
 // Hosted: GX's command arena handed out the chunk [chunk_va, + chunk_bytes)

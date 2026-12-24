@@ -19131,41 +19131,6 @@ void run_forget_recorded_locked() { g_recorded = RecordedState{}; }
 
 namespace {
 
-// BBHOST_ARENA_MONITOR=1: which GPU reads land in the game's command-arena
-// chunks. Storage-buffer
-// constants, index buffers and indirect arguments are read when the GPU
-// executes the draw, so a chunk freed when the CP walks its retirement could be
-// rewritten under a queued draw. Counts per kind, the first examples, and a
-// summary every 200,000 bindings.
-enum ArenaReadKind { kArenaConstants, kArenaIndex, kArenaIndirect, kArenaKinds };
-
-void note_arena_read(ArenaReadKind kind, std::uint64_t va, std::uint64_t bytes) {
-    static const bool on = hle_gnm_arena_monitor();
-    if (!on) return;
-    static std::atomic<std::uint64_t> total[kArenaKinds]{}, hits[kArenaKinds]{}, hit_bytes[kArenaKinds]{};
-    static std::atomic<std::uint64_t> checked{0};
-    static const char* const names[kArenaKinds] = {"constants", "index buffer", "indirect args"};
-    total[kind].fetch_add(1);
-    std::uint64_t chunk = 0;
-    if (hle_gx_arena_overlap(va, bytes, &chunk)) {
-        hits[kind].fetch_add(1);
-        hit_bytes[kind].fetch_add(bytes);
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 24) {
-            host_log("render: arena read: %s at 0x%llx (%llu bytes) in chunk 0x%llx", names[kind], static_cast<unsigned long long>(va),
-                     static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(chunk));
-        }
-    }
-    if (checked.fetch_add(1) % 200000 == 199999) {
-        host_log("render: arena reads: constants %llu of %llu (%llu KiB), index buffers %llu of %llu (%llu KiB), indirect %llu of %llu",
-                 static_cast<unsigned long long>(hits[kArenaConstants].load()), static_cast<unsigned long long>(total[kArenaConstants].load()),
-                 static_cast<unsigned long long>(hit_bytes[kArenaConstants].load() / 1024),
-                 static_cast<unsigned long long>(hits[kArenaIndex].load()), static_cast<unsigned long long>(total[kArenaIndex].load()),
-                 static_cast<unsigned long long>(hit_bytes[kArenaIndex].load() / 1024),
-                 static_cast<unsigned long long>(hits[kArenaIndirect].load()), static_cast<unsigned long long>(total[kArenaIndirect].load()));
-    }
-}
-
 // YEBIS's constant windows (host_gpu_draw_window): given at a draw's token,
 // before the draw, on the command processor's thread. The CPU writes each into
 // its ring slot at once, and the draw binds a copy taken as it records -
@@ -20801,7 +20766,6 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     std::snprintf(tag, sizeof(tag), "c:%s", t_draw_pipeline ? t_draw_pipeline : "constants");
                     vb_race_note_locked(tag, base, bytes);
                 }
-                note_arena_read(kArenaConstants, base, bytes);
                 // The draw writes this memory as it runs: no mirror copy made in
                 // this recording serves it as vertex or index data before that.
                 // (A live twin takes the stores: guest memory is not written.)
@@ -32803,7 +32767,6 @@ static bool draw_impl(const GpuDraw& d) {
                              : version == kCopyVersionInside                      ? slow_diag::kIdxVersion
                              : index_why == kLocServed || index_why == kLocTwin ? slow_diag::kIdxMirror
                                                                                   : slow_diag::kIdxHost;
-        note_arena_read(kArenaIndex, d.index_va, static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2));
         if (gxvk::census())
             gxvk::census_binding(gxvk::kUseIndex, d.gx_objects ? d.gx_objects->ib_obj : 0, d.index_va, index_bytes, t_gxvk_call_seq, g.flushes);
         if (glitch_watching_draw()) glitch_watch_read_locked(d.index_va, static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2), 1);
@@ -32909,7 +32872,6 @@ static bool draw_impl(const GpuDraw& d) {
             rs.index_type = VK_INDEX_TYPE_UINT32;
         }
         if (g_import_audit) audit_range(d.indirect_va, 16, kUseIndex);
-        note_arena_read(kArenaIndirect, d.indirect_va, 16);
         note_indirect_locked(d.indirect_va, 1, false);
         DrawCall call;
         const std::uint32_t per = (pl.gs_strip ? 1u : pl.gs_vertices / 4) * particle_unit_indices(key);  // a particle's indices
@@ -32951,7 +32913,6 @@ static bool draw_impl(const GpuDraw& d) {
             draw_failed(kFailIndirectArgs);
             return false;
         }
-        note_arena_read(kArenaIndirect, d.indirect_va, d.index_va ? 20 : 16);
         note_indirect_locked(d.indirect_va, d.index_va ? 2 : 1, false);
         DrawCall call;
         call.kind = d.index_va ? DrawCall::kIndexedIndirect : DrawCall::kIndirect;
