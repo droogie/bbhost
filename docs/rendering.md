@@ -224,8 +224,9 @@ have no fence each, the timeline semaphore's value says the same
 dispatched beside FSR 4's densest step (`BBHOST_FSR_DAMP`,
 `src/host/fsr_dispatch.h`). And on a loading screen or the title at most 200
 frames a second are upscaled (`BBHOST_UPSCALE_IDLE_FPS`, 0 no bound).
-`BBHOST_SUBMIT_FRAMES=1` (experimental) ends each group with its frame: more
-even frames.
+A group ends with its frame (`BBHOST_SUBMIT_FRAMES=0`: anywhere), since its work
+is only seen done at its end: on an RX 9070 XT at 500 fps the 1% low was about
+250 fps without this and about 420 with it.
 With any GPU, an FSR evaluation waits until the one three before it has run:
 FSR keeps the views of four evaluations and no more (`BBHOST_FSR_FRAMES=0`: no
 wait).

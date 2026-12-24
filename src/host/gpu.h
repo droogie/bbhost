@@ -1034,7 +1034,7 @@ void host_gpu_frame_recorded(std::uint32_t next);
 // copy on its own queue then waits on the GPU for a value already on its way.
 void host_gpu_wait_work_submitted(std::uint64_t need);
 // A frame ends in the submission `need` (host_gpu_work_needs) names
-// (BBHOST_SUBMIT_FRAMES: submissions handed over as one end with it).
+// (submissions handed over as one end with it: BBHOST_SUBMIT_FRAMES).
 void host_gpu_note_frame_end(std::uint64_t need);
 // The render target the game displays (its VA from sceVideoOutRegisterBuffers)
 // as an image to sample: VkImage, VkFormat, its size; false when the VA is not

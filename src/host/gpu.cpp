@@ -481,19 +481,22 @@ bool gpu_has_backlog() {
     return vkGetSemaphoreCounterValue(g.device, g.timeline, &v) == VK_SUCCESS && v < g_sub_before_last;  // (a lost device's: an error, or all ones)
 }
 
-// BBHOST_SUBMIT_FRAMES=1 (experimental, off by default): jobs handed over as
-// one end with the job a frame ends in. A merged submission's work is only
+// Jobs handed over as one end with the job a frame ends in, where submissions
+// are gathered (BBHOST_SUBMIT_FRAMES=0: not, =1: wherever they are merged). A merged submission's work is only
 // seen done at its end, so a frame ending inside one completes late, by however
 // much of the next frame went with it: on an RX 9070 XT at 500 fps the slowest
 // 1% of the frames took 1.9 times the average without this, 1.2 with it. Keyed
 // by the timeline's value the frame needs, its last job's serial + 1.
-const bool g_submit_by_frame = [] {
-    const char* e = std::getenv("BBHOST_SUBMIT_FRAMES");
-    return e && e[0] == '1';
-}();
+bool submit_by_frame() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_SUBMIT_FRAMES");
+        return e && *e ? e[0] != '0' : submit_gather_us() != 0;
+    }();
+    return on;
+}
 std::atomic<std::uint64_t> g_frame_ends[64];
 bool ends_frame(const SubmitJob& j) {
-    return g_submit_by_frame && j.serial != ~0ull && g_frame_ends[(j.serial + 1) % 64].load(std::memory_order_acquire) == j.serial + 1;
+    return submit_by_frame() && j.serial != ~0ull && g_frame_ends[(j.serial + 1) % 64].load(std::memory_order_acquire) == j.serial + 1;
 }
 
 // With the timeline semaphore and submissions gathered, a game submission
@@ -11884,7 +11887,7 @@ void host_gpu_wait_submitted(std::uint64_t ticket) {
 }
 
 void host_gpu_note_frame_end(std::uint64_t need) {
-    if (!g_submit_by_frame || !need || need == ~0ull) return;
+    if (!submit_by_frame() || !need || need == ~0ull) return;
     g_frame_ends[need % 64].store(need, std::memory_order_release);
 }
 
