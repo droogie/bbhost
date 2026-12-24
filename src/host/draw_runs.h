@@ -70,7 +70,8 @@ struct Cut {
 bool cut(const Draw& d, Cut& out);
 
 // BBHOST_MESH_RUNS_MUTANT, a planted mistake for BBHOST_MESH_RUNS=2 to find: 1, the screen's sides at four fifths of its half
-// width and height; 2, a draw worked out ahead is not asked at its place whether its homes still hold the same. 0: none.
+// width and height; 3, at 99 hundredths, a few pixels; 2, a draw worked out ahead is not asked at its place whether its homes still
+// hold the same (which showed nowhere yet: it happens, but not with anything moved far enough to see). 0: none.
 int mutant();
 
 struct Counts {

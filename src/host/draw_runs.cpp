@@ -130,8 +130,8 @@ bool cut(const Draw& d, Cut& out) {
     for (std::size_t k = 0; k < runs->parts.size(); ++k) {
         vertex_affine::Matrix m;
         if (!vertex_affine::evaluate(*r, bytes, runs->parts[k], m)) return whole(kNumbers);
-        if (mutant() == 1)
-            for (float& w : m.at[3]) w *= 0.8f;
+        if (mutant() == 1 || mutant() == 3)
+            for (float& w : m.at[3]) w *= mutant() == 1 ? 0.8f : 0.99f;
         if (!vertex_affine::planes(m, runs->reach, sides[k])) return whole(kNumbers);
     }
     mesh_runs::keep(*runs, sides, d.base, out.ranges);
