@@ -415,6 +415,10 @@ template <class F> void expect(std::uint64_t draw_runs::Counts::*why, const Setu
         if (k != why) others += after.*k - before.*k;
     CHECK(after.*why == before.*why + 1 && !others && after.asked == before.asked + 1 && after.left_out == before.left_out &&
           after.ranges == before.ranges);
+    // (Its triangles among those without a recipe, or among the others that could not be told.)
+    const u64 triangles = x.draw.count / 3, unread = why == &draw_runs::Counts::recipe ? triangles : 0;
+    CHECK(after.triangles == before.triangles + triangles && after.unread == before.unread + unread &&
+          after.untold == before.untold + (triangles - unread));
 }
 
 // What is remembered of a home is the bytes at one place of one home: here two views in one, and in two homes that go by the
@@ -632,8 +636,11 @@ int main() {
     CHECK(after.asked - before.asked == all.asked && after.triangles - before.triangles == all.triangles);
     CHECK(after.cut - before.cut == all.cut && after.nothing - before.nothing == all.nothing && after.all - before.all == all.all);
     CHECK(after.left_out - before.left_out == all.left_out && after.ranges - before.ranges == all.ranges);
+    CHECK(after.unread == before.unread && after.untold == before.untold);  // (all of these could be told)
     CHECK(all.cut > 1000 && all.nothing > 500 && all.all > 100);  // (each often enough to have been tried)
     CHECK(draw_runs::report().find(" cut (") != std::string::npos);
+    CHECK(draw_runs::lately().find(std::to_string(after.asked) + " draws; ") != std::string::npos);  // (since the beginning)
+    CHECK(draw_runs::lately().empty());
     std::printf("draw_runs_test: %llu draws, %llu cut, %llu with nothing left, %llu whole; %llu of %llu triangles left out\n",
                 static_cast<unsigned long long>(all.asked), static_cast<unsigned long long>(all.cut), static_cast<unsigned long long>(all.nothing),
                 static_cast<unsigned long long>(all.all), static_cast<unsigned long long>(all.left_out),

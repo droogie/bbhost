@@ -19,7 +19,9 @@ using vertex_affine::Buffer;
 using vertex_affine::Recipe;
 
 // Counted by draws on several threads: each has its own numbers, never given back, and the report adds them up.
-enum Count : int { kAsked, kTriangles, kCut, kNothing, kLeftOut, kRanges, kAll, kRecipe, kElsewhere, kElements, kMesh, kHome, kNumbers, kCounts };
+enum Count : int {
+    kAsked, kTriangles, kCut, kNothing, kLeftOut, kRanges, kAll, kRecipe, kElsewhere, kElements, kMesh, kHome, kNumbers, kUnread, kUntold, kCounts
+};
 struct Tally {
     std::atomic<std::uint64_t> n[kCounts] = {};
     Tally* next = nullptr;
@@ -77,6 +79,7 @@ bool cut(const Draw& d, Cut& out) {
     out.homes = 0;
     const auto whole = [&](Count why) {
         t.add(why);
+        if (why != kAll) t.add(why == kRecipe ? kUnread : kUntold, d.count / 3);
         out.ranges.clear();
         out.homes = 0;
         return false;
@@ -159,6 +162,8 @@ Counts counts() {
     c.mesh = n[kMesh];
     c.home = n[kHome];
     c.numbers = n[kNumbers];
+    c.unread = n[kUnread];
+    c.untold = n[kUntold];
     return c;
 }
 
@@ -170,12 +175,30 @@ std::string report() {
     char b[640];
     std::snprintf(b, sizeof b,
                   "meshes' triangles outside the view: %.1f M left out of the %.1f M (%.1f%%) in %llu draws asked about; %llu cut (%.1f ranges each), "
-                  "%llu with nothing left, %llu that may be seen whole; drawn whole for want of a recipe %llu, the constants' bytes %llu (a home's "
-                  "%llu), the vertices' buffers %llu, the mesh %llu, a matrix %llu",
+                  "%llu with nothing left, %llu that may be seen whole; drawn whole for want of a recipe %llu (%.1f M), the constants' bytes %llu (a "
+                  "home's %llu), the vertices' buffers %llu, the mesh %llu, a matrix %llu (%.1f M)",
                   static_cast<double>(c.left_out) / 1e6, static_cast<double>(c.triangles) / 1e6, of(c.left_out, c.triangles), static_cast<ull>(c.asked),
                   static_cast<ull>(c.cut), c.cut ? static_cast<double>(c.ranges) / static_cast<double>(c.cut) : 0.0, static_cast<ull>(c.nothing),
-                  static_cast<ull>(c.all), static_cast<ull>(c.recipe), static_cast<ull>(c.elsewhere + c.home), static_cast<ull>(c.home),
-                  static_cast<ull>(c.elements), static_cast<ull>(c.mesh), static_cast<ull>(c.numbers));
+                  static_cast<ull>(c.all), static_cast<ull>(c.recipe), static_cast<double>(c.unread) / 1e6, static_cast<ull>(c.elsewhere + c.home),
+                  static_cast<ull>(c.home), static_cast<ull>(c.elements), static_cast<ull>(c.mesh), static_cast<ull>(c.numbers),
+                  static_cast<double>(c.untold) / 1e6);
+    return b;
+}
+
+std::string lately() {
+    static Counts was;
+    const Counts now = counts();
+    const std::uint64_t asked = now.asked - was.asked;
+    if (!asked) return {};
+    const auto k = [](std::uint64_t to, std::uint64_t from) { return static_cast<unsigned long long>((to - from) / 1000); };
+    char b[400];
+    std::snprintf(b, sizeof b,
+                  "meshes' triangles outside the view: %llu k left out of %llu k in %llu draws; %llu cut into %llu ranges, %llu with nothing left; "
+                  "%llu k in draws without a recipe, %llu k in others that could not be told",
+                  k(now.left_out, was.left_out), k(now.triangles, was.triangles), static_cast<unsigned long long>(asked),
+                  static_cast<unsigned long long>(now.cut - was.cut), static_cast<unsigned long long>(now.ranges - was.ranges),
+                  static_cast<unsigned long long>(now.nothing - was.nothing), k(now.unread, was.unread), k(now.untold, was.untold));
+    was = now;
     return b;
 }
 

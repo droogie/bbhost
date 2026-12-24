@@ -21,8 +21,9 @@ namespace {
 constexpr std::uint32_t kQueries = 1u << 16;
 
 struct Asked {
-    const std::string* who = nullptr;  // the draw's pipeline; null: not in use
+    const std::string* who = nullptr;  // the draw's pipeline; null: not in use yet
     std::uint64_t flip = 0;
+    bool counted = false;  // its answer (by the report, while draws went on)
 };
 struct Check {
     std::mutex mu;
@@ -65,7 +66,7 @@ void record_left_out(VkCommandBuffer cmd, const DrawCall& call) {
     const std::uint32_t k = static_cast<std::uint32_t>(c.next++ % kQueries);
     if (c.pool) {
         if (c.asked[k].who) {
-            if (!read_locked(c, k)) ++c.unanswered;
+            if (!c.asked[k].counted && !read_locked(c, k)) ++c.unanswered;
             vkResetQueryPool(g.device, c.pool, k, 1);
         }
         c.asked[k] = {call.who, hle_video_flip_count()};
@@ -87,9 +88,9 @@ std::string left_out_report() {
     if (!c.next) return {};
     std::uint64_t open = 0;
     for (std::uint32_t k = 0; k < c.asked.size() && c.pool; ++k) {
-        if (!c.asked[k].who) continue;
-        if (!read_locked(c, k)) ++open;
-        c.asked[k].who = nullptr;
+        if (!c.asked[k].who || c.asked[k].counted) continue;
+        c.asked[k].counted = read_locked(c, k);
+        if (!c.asked[k].counted) ++open;
     }
     std::string s = "what the draws left out of their meshes, drawn to be checked: " + std::to_string(c.next) + " draws, " +
                     std::to_string(c.triangles / 1000000) + " M triangles; " + std::to_string(c.answered) + " answered, " + std::to_string(c.seen) +

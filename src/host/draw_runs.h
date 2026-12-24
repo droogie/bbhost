@@ -80,9 +80,12 @@ struct Counts {
     std::uint64_t all = 0;                                 // all of it may be seen
     std::uint64_t recipe = 0, elsewhere = 0, elements = 0;  // drawn whole: no recipe (yet), constants the CPU cannot have, vertices
     std::uint64_t mesh = 0, home = 0, numbers = 0;         // ... no mesh (yet), a home's bytes not known (yet), no matrix
+    std::uint64_t unread = 0, untold = 0;                  // the triangles of those without a recipe, and of the others
 };
 Counts counts();
-// The report's line, empty before the first draw that asked.
+// The report's line, empty before the first draw that asked; and the frame statistics' (BBHOST_FRAME_DETAIL), on the draws since
+// it was asked for last, by one thread.
 std::string report();
+std::string lately();
 
 }  // namespace draw_runs
