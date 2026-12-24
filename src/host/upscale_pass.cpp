@@ -60,7 +60,10 @@
 // scene (render.cpp). BBHOST_EMBERS=0 off.
 #include "hle/modules.h"
 #include "host/framegen.h"
+#include "engine/loading.h"
 #include "engine/render_scale.h"
+#include "core/host_clock.h"
+#include "host/fsr_dispatch.h"
 #include "host/gpu_internal.h"
 #include "host/shaders/camera_motion.spv.h"
 #include "host/shaders/capture_motion_frag.spv.h"
@@ -2202,6 +2205,42 @@ void upscale_velo_copy_locked(RtImage& velo) {
 
 namespace {
 
+// AMD's FSR keeps what an evaluation uses - its descriptor sets, its constants,
+// the views of the images it is handed - for four of them and no more
+// (FFX_MAX_QUEUED_FRAMES; its Vulkan backend destroys the views of the third
+// one back as it ends an evaluation), whatever frames in flight it is told of.
+// The host counts submissions, sixteen: with few of them a frame, uncapped,
+// that is more frames than FSR keeps, and the GPU would read views already
+// destroyed. So the evaluation three back has run before the next is recorded.
+// BBHOST_FSR_FRAMES=0: no wait, only counted.
+void fsr_frames_wait_locked() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_FSR_FRAMES");
+        return !(e && e[0] == '0');
+    }();
+    constexpr std::uint64_t kNone = ~0ull;
+    static std::uint64_t serials[3] = {kNone, kNone, kNone};  // the submissions of the last three evaluations
+    static std::uint64_t n = 0, over = 0, asked = 0, waited_us = 0;
+    std::uint64_t& oldest = serials[n % 3];
+    bool first = false;
+    // Mostly seen done already; the driver is asked only when not (a call into the system on Windows, every frame).
+    const bool ask = oldest != kNone && oldest < g.flushes && g.completed_submits <= oldest;
+    asked += ask;
+    if (ask && !host_gpu_wait_completed_quiet(oldest + 1, 0)) {
+        const std::uint64_t t0 = host_clock_monotonic_ns();
+        if (on) wait_submission_locked(oldest);
+        waited_us += (host_clock_monotonic_ns() - t0) / 1000;
+        first = !over++;
+    }
+    oldest = g.flushes;
+    ++n;
+    if (first || n == 1000 || n % 10000 == 0) {
+        host_log("upscaler: FSR had more than three frames queued on the GPU %llu times in %llu%s (%llu us in all; the driver asked %llu times)",
+                 static_cast<unsigned long long>(over), static_cast<unsigned long long>(n), on ? ", each time waiting for the oldest" : " (BBHOST_FSR_FRAMES=0: not waited for)",
+                 static_cast<unsigned long long>(waited_us), static_cast<unsigned long long>(asked));
+    }
+}
+
 bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter_y, const RtImage* glow, HookFrame& hf) {
     const int method = upscaler_method();
     // Frame generation with no upscaler running (Upscaling off, or one this
@@ -2292,6 +2331,25 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
             else
                 host_log("upscaler: %s at %ux%u (native, the scene's size), scene format %d, depth format %d",
                          method == 1 ? "DLAA" : method == kUpscaleTaa ? "TAA" : "FSR native AA", g_w, g_h, static_cast<int>(scene.format), static_cast<int>(depth.format));
+        }
+    }
+    // Outside the game's world - a loading screen, the title - frames go by as
+    // fast as the machine makes them, hundreds a second, each upscaled though
+    // little of it is seen, on a GPU near idle between two of them: there
+    // BBHOST_UPSCALE_IDLE_FPS=<n> (200 where steady_gpu_wanted, else and at 0 no
+    // bound) upscales at most n of them a second, and the others show the last
+    // picture made. The loaders, which step once a frame, run on as fast.
+    {
+        static const std::uint64_t idle_ns = [] {
+            const char* e = std::getenv("BBHOST_UPSCALE_IDLE_FPS");
+            const long n = e && *e ? std::strtol(e, nullptr, 10) : steady_gpu_wanted() ? 200 : 0;
+            return n > 0 ? 1000000000ull / static_cast<std::uint64_t>(std::clamp(n, 30l, 1000l)) : 0ull;
+        }();
+        static std::uint64_t last_ns = 0;
+        if (idle_ns && scaled && g_output_ready && !remade && !loading_in_world() && !framegen_active() && !render_hooks_on()) {
+            const std::uint64_t now = host_clock_monotonic_ns();
+            if (now - last_ns < idle_ns) return true;
+            last_ns = now;
         }
     }
     if (!depth_view_locked(depth)) return false;
@@ -2523,6 +2581,10 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     c.output = {g_output.image, g_output.view, VK_FORMAT_R16G16B16A16_SFLOAT,
                 g_output.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED};
     profile_begin_locked(method == kUpscaleTaa ? &g_prof_taa : &g_prof_bridge);
+    if (method == 2) {  // (FSR 3 and FSR 4)
+        fsr_frames_wait_locked();
+        fsr_dispatch::begin(!upscaler_fsr3_override());
+    }
     const bool ok = method == kUpscaleTaa
                         ? taa && record_taa(cb, scene, g_depth_view, depth_layout, jitter_x, jitter_y, c.reset,
                                             glow && glow->width == scene.width && glow->height == scene.height ? glow : nullptr, taa_motion,

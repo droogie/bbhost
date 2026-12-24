@@ -1971,7 +1971,9 @@ void host_gpu_recorder_paced(std::uint64_t wait_ns, float cap_fps, bool loading)
     const double cp = cp_now && cp_at ? static_cast<double>(cp_now - cp_at) / static_cast<double>(win_ns) : -1.0;
     cp_at = cp_now;
     const bool was = state.resting(), was_loading = win_loading;
-    const bool rest = recorder_rest::step(state, slack, gpu, cp, win_loading);
+    // (A GPU whose submissions are gathered is kept full by the recorder's being ahead: no rest there because the frame
+    // is the GPU's, only at a cap - as with the command processor busy all the time.)
+    const bool rest = recorder_rest::step(state, slack, gpu, steady_gpu_wanted() ? 1.0 : cp, win_loading);
     win_ns = win_wait = frames = 0;
     win_loading = false;
     if (rest == was) return;

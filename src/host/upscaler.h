@@ -41,7 +41,8 @@ bool upscaler_instance_retry(const VkInstanceCreateInfo* in, const VkInstanceCre
 const VkDeviceCreateInfo* upscaler_prepare_device(VkInstance instance, VkPhysicalDevice phys, const VkDeviceCreateInfo* in);
 void upscaler_device_done(VkResult r);
 // After the device: the vendors' runtimes started, and what can run logged.
-void upscaler_attach(VkInstance instance, VkPhysicalDevice phys, VkDevice device, std::uint32_t frames_in_flight);
+void upscaler_attach(VkInstance instance, VkPhysicalDevice phys, VkDevice device, std::uint32_t frames_in_flight,
+                     PFN_vkGetDeviceProcAddr procs = nullptr);  // what the runtimes find the device's functions with; null: Vulkan's
 // Whether the device should turn on compute shaders' derivative groups
 // (VK_KHR_compute_shader_derivatives' computeDerivativeGroupLinear), which
 // FSR 3's two pyramid shaders declare - DXC writes their QuadReadAcross*
