@@ -1222,6 +1222,10 @@ if(UNIX)
   add_executable(plugin_files_test tests/plugin_files_test.cpp)
   target_include_directories(plugin_files_test PRIVATE src include)
   add_test(NAME plugin_files_test COMMAND plugin_files_test)
+  # The plugins' list of the world's characters: the same as place by place, in a fraction of the reads (host/chr_sets.h).
+  add_executable(chr_sets_test tests/chr_sets_test.cpp)
+  target_include_directories(chr_sets_test PRIVATE src include)
+  add_test(NAME chr_sets_test COMMAND chr_sets_test)
   # The number of the game's frame a GX call belongs to, by GX's own counts (hle/gx_frames.h).
   add_executable(gx_frames_test tests/gx_frames_test.cpp)
   target_include_directories(gx_frames_test PRIVATE src include)

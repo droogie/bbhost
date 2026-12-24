@@ -42,6 +42,7 @@
 #include "hle/np.h"
 #include "host/audio_crush.h"
 #include "host/bindings.h"
+#include "host/chr_sets.h"
 #include "host/options.h"
 #include "host/plugin_files.h"
 #include "host/plugin_panel.h"
@@ -473,45 +474,10 @@ std::uint64_t world_chr_man() {
     return g_image && api_eboot_is_109() ? rp(runtime_of(bb::WORLD_CHR_MAN_SINGLETON_PTR.bn(), 8)) : 0;
 }
 
-bool fill_chr(std::uint64_t ins, std::uint64_t player_vtable, BbChr* c) {
-    std::uint64_t vt = 0;
-    if (!rd(ins, &vt) || !vt) return false;
-    *c = BbChr{};
-    c->ins = reinterpret_cast<void*>(static_cast<std::uintptr_t>(ins));
-    rd(ins + 0x08, &c->handle);
-    rd(ins + 0x78, &c->chr_type);
-    rd(ins + 0x88, &c->team_type);
-    const bool player = vt == player_vtable;
-    c->npc_param = -1;
-    if (!player) {
-        // NpcIns+0x3c8: the NpcParam reference its constructor fills (an id,
-        // then the row at +8; 0x1ce4870).
-        const std::uint64_t ref = rp(ins + 0x3c8);
-        std::int32_t id = -1;
-        if (ref && rd(ref, &id)) c->npc_param = id;
-    }
-    const std::uint64_t modules = rp(ins + 0x3b0);
-    const std::uint64_t data = modules ? rp(modules + 0x20) : 0;
-    const std::uint64_t phys = modules ? rp(modules + 0x68) : 0;
-    if (data) {
-        rd(data + 0xf8, &c->hp);
-        rd(data + 0xfc, &c->max_hp);
-        // The character id ("c2560"): a small-string wide string at +0x158.
-        std::uint16_t inl[8] = {};
-        std::uint64_t len = 0, cap = 0;
-        if (rd(data + 0x158, &inl) && rd(data + 0x168, &len) && rd(data + 0x170, &cap) && len && len <= 16) {
-            std::uint16_t w[16] = {};
-            bool ok = true;
-            if (cap <= 7) std::memcpy(w, inl, sizeof(inl));
-            else ok = host_read_safe(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(rp(data + 0x158))), w, len * 2);
-            if (ok && w[0] == 'c') {
-                for (std::uint64_t i = 1; i < len && w[i] >= '0' && w[i] <= '9'; ++i) c->model = c->model * 10 + (w[i] - '0');
-            }
-        }
-    }
-    if (phys) rd(phys + 0x1e0, &c->pos);
-    return true;
-}
+// For host/chr_sets.h, which walks the sets and reads a character in as few of these as it takes.
+const auto read_chr = [](std::uint64_t at, void* out, std::size_t bytes) {
+    return at && host_read_safe(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(at)), out, bytes);
+};
 
 int api_chr_list(BbChr* out, std::size_t max, std::size_t* count) {
     const std::uint64_t man = world_chr_man();
@@ -522,29 +488,22 @@ int api_chr_list(BbChr* out, std::size_t max, std::size_t* count) {
     std::size_t n = 0;
     const auto add = [&](std::uint64_t ins, bool is_main) {
         BbChr c;
-        if (!fill_chr(ins, player_vt, &c)) return;
+        if (!bbhost::chr_sets::fill(ins, player_vt, read_chr, &c)) return;
         c.is_player = is_main ? 1 : 0;
         if (out && n < max) out[n] = c;
         ++n;
     };
     add(main, true);
-    // The handle-indexed sets (WorldChrMan+0x850, 0x3e ChrSet pointers):
-    // every set a character can be looked up through, players' included.
-    for (std::size_t i = 0; i < 0x3e; ++i) {
-        const std::uint64_t set = rp(man + 0x850 + i * 8);
-        std::uint32_t cap = 0;
-        const std::uint64_t entries = set ? rp(set + 0x08) : 0;
-        if (!entries || !rd(set, &cap) || cap > 4096) continue;
-        for (std::uint32_t k = 0; k < cap; ++k) {
-            const std::uint64_t ins = rp(entries + k * 0x38);
-            if (!ins) continue;
-            bool dup = false;
-            for (std::uint64_t s2 : seen) dup = dup || s2 == ins;
-            if (dup) continue;
-            seen.push_back(ins);
-            add(ins, false);
+    // The handle-indexed sets: every set a character can be looked up
+    // through, players' included.
+    bbhost::chr_sets::each(man, read_chr, [&](std::uint64_t ins) {
+        for (const std::uint64_t s2 : seen) {
+            if (s2 == ins) return true;
         }
-    }
+        seen.push_back(ins);
+        add(ins, false);
+        return true;
+    });
     if (count) *count = n;
     return 0;
 }
@@ -572,12 +531,7 @@ bool chr_in_world(std::uint64_t ins) {
         const std::uint32_t at = handle & 0x3fff;
         if (entries && at < cap && rp(entries + at * 0x38) == ins) return true;
     }
-    for (std::size_t i = 0; i < 0x3e; ++i) {
-        const std::uint64_t entries = set_at(i, &cap);
-        for (std::uint32_t k = 0; entries && k < cap; ++k)
-            if (rp(entries + k * 0x38) == ins) return true;
-    }
-    return false;
+    return !bbhost::chr_sets::each(man, read_chr, [&](std::uint64_t other) { return other != ins; });
 }
 
 int api_sp_effect_apply(void* chr, std::int32_t id) {
