@@ -1924,9 +1924,23 @@ void light_grid_render_size_tick() {
 constexpr std::uint64_t kRendManSlot = 0x5940298;
 const std::uint64_t* g_rend_man = nullptr;
 
-// Written when the setting changes (or the render manager's settings are
-// made again), not held every frame: the debug menu's LodLvBias changes it in
-// between and keeps it.
+// The game makes those settings with every stage it enters (sub_22dc310, the
+// debug menu's "REND MAN/STAGEREND": 0x560 bytes, the bias 0) and ends them
+// when it leaves it, so the next ones can lie where the last ones lay.
+// Counted as they are made: until v0.2.42 their address alone told new ones
+// from old, and a place whose settings lay where the last one's had been (27
+// of 274 arrivals on the Steam Deck) kept the game's own detail.
+constexpr std::uint64_t kStageRendMake = 0x22dc310;
+// push rbp; mov rbp, rsp; push r15..r12; push rbx; sub rsp, 0xa8
+const std::uint8_t kStageRendMakePrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+                                               0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0xa8, 0x00, 0x00, 0x00};
+std::atomic<std::uint32_t> g_stages_made{0};
+
+GUEST_ABI std::int64_t stage_rend_made_hook(std::uint64_t, const std::uint64_t*) {
+    g_stages_made.fetch_add(1, std::memory_order_release);
+    return 0;
+}
+
 // BBHOST_ONEPASS=1 (a probe): the debug menu's "OnePass CubeShadow" (the
 // graphics manager's +0x78b3, copied each frame into the light shadow
 // manager's +0x190 at 0x26aff57) held on, and the light shadow manager's
@@ -1968,20 +1982,24 @@ void onepass_probe_tick() {
     }
 }
 
+// Written when the setting changes or a stage's settings are made, not held
+// every frame: the debug menu's LodLvBias changes it in between and keeps it.
 void lod_bias_tick() {
     if (!g_rend_man || !*g_rend_man) return;
     const int want = g_lod_bias.load(std::memory_order_relaxed);
     const std::uint64_t settings = *reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(*g_rend_man + 0x10));
     if (!settings) return;
+    const std::uint32_t stage = g_stages_made.load(std::memory_order_acquire);
     static std::uint64_t applied_at = 0;
+    static std::uint32_t applied_stage = 0;
     static int applied = 0;
-    if (settings == applied_at && want == applied) return;
+    if (settings == applied_at && stage == applied_stage && want == applied) return;
     applied_at = settings;
+    applied_stage = stage;
     applied = want;
     auto* bias = reinterpret_cast<std::int32_t*>(static_cast<std::uintptr_t>(settings + 0x530));
     if (*bias == want) return;
-    static std::atomic<int> logs{0};
-    if (logs.fetch_add(1) < 8) host_log("graphics: model detail bias %d -> %d", *bias, want);
+    host_log("graphics: model detail bias %d -> %d (stage %u)", *bias, want, stage);
     *bias = want;
 }
 
@@ -2564,6 +2582,12 @@ void live_install(ElfImage* image) {
         host_log("graphics: refused, 0x%llx is not the render-view prologue (or no room for its hook); SSAO "
                  "and AA stay on",
                  static_cast<unsigned long long>(kRenderView));
+    }
+    if (!install_prologue_hook(image, at(kStageRendMake), kStageRendMakePrologue, sizeof(kStageRendMakePrologue),
+                               reinterpret_cast<void*>(&stage_rend_made_hook))) {
+        host_log("graphics: refused, 0x%llx is not the stage settings' constructor (or no room for its hook); a stage whose "
+                 "settings lie where the last one's lay keeps the game's own model detail",
+                 static_cast<unsigned long long>(kStageRendMake));
     }
     if (!install_prologue_hook(image, at(kYebisRecord), kYebisRecordPrologue, sizeof(kYebisRecordPrologue),
                                reinterpret_cast<void*>(&yebis_record_hook))) {
