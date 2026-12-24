@@ -15,6 +15,7 @@
 #include "hle/modules.h"
 #include "decomp/decomp.h"
 #include "decomp/gx/block_reclaim.h"
+#include "decomp/tasks/runner.h"
 #include "host/draw_digest.h"
 #include "host/frame_stats.h"
 #include "host/gpu.h"
@@ -638,12 +639,16 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
                               static_cast<unsigned long long>((s.phase_ns[i] - prev.phase_ns[i]) / 1000000));
                 ph += buf;
             }
+            // The game's own part: its longest frame since the previous flip
+            // (one more than the gap: the drawing follows the main loop).
+            std::string loop = task_loop_longest(static_cast<double>(gap_ms) + 50);
+            if (!loop.empty()) loop = "; the main loop's longest frame " + loop;
             host_log("stall: flip #%d came %llu ms after the previous one (cp-backlog %llu); in between cp-thread ms:%s; graphics pipelines %llu, "
                      "draws %llu, dispatches %llu, texture uploads %llu, texture hashes %llu in %llu ms, surfaces replaced %llu; "
                      "texture ms: images %llu, staging %llu, untile %llu, record %llu, views %llu; pipeline ms: translate %llu, "
                      "modules %llu, create %llu; stage translations %llu, stages reused %llu; pipeline work ms: shader libraries "
                      "%llu (%llu), interface libraries %llu (%llu), links %llu (%llu), whole pipelines %llu (%llu), layouts %llu "
-                     "(%llu), waiting for a library %llu, compute pipelines %llu (%llu); imports waited for %llu in %llu ms",
+                     "(%llu), waiting for a library %llu, compute pipelines %llu (%llu); imports waited for %llu in %llu ms%s",
                      n, static_cast<unsigned long long>(gap_ms), static_cast<unsigned long long>(hle_gnm_cp_backlog()), ph.c_str(),
                      static_cast<unsigned long long>(s.pipelines - prev.pipelines), static_cast<unsigned long long>(s.draws - prev.draws),
                      static_cast<unsigned long long>(s.dispatches - prev.dispatches), static_cast<unsigned long long>(uploads - prev_uploads),
@@ -663,7 +668,8 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
                      static_cast<unsigned long long>((work[4] - prev_work[4]) / 1000), static_cast<unsigned long long>(work[10] - prev_work[10]),
                      static_cast<unsigned long long>((work[5] - prev_work[5]) / 1000),
                      static_cast<unsigned long long>((work[12] - prev_work[12]) / 1000), static_cast<unsigned long long>(work[13] - prev_work[13]),
-                     static_cast<unsigned long long>(import_n - prev_import_n), static_cast<unsigned long long>((import_us - prev_import_us) / 1000));
+                     static_cast<unsigned long long>(import_n - prev_import_n), static_cast<unsigned long long>((import_us - prev_import_us) / 1000),
+                     loop.c_str());
         }
         prev_import_n = import_n;
         prev_import_us = import_us;

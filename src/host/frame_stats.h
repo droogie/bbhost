@@ -17,6 +17,7 @@
 // Called on every flip the game submits.
 void frame_stats_on_flip();
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -50,6 +51,9 @@ std::uint64_t main_thread_waited_ns(int kind);
 // and the switch that times the main thread's waits without frame statistics.
 std::uint64_t main_thread_waited_total_ns(int kind);
 void frame_stats_time_main_waits();
+// The three counters themselves, for a reader that calls nothing of the host's
+// (decomp/tasks/runner.cpp).
+const std::atomic<std::uint64_t>* main_thread_waited_counters();
 
 // The main loop's work in each frame: from the game's frame-time manager
 // releasing one frame to its being called for the next (engine/frame_rate.cpp),

@@ -48,6 +48,7 @@ void decomp_sfx_camera_quad_add();     // sfx/camera_quad.cpp: the quads an effe
 void decomp_adaptive_mutex_add();      // sync/adaptive_mutex.cpp: DLAdaptiveMutex::Lock
 void decomp_ez_work_add();             // sync/ez_work.cpp: CSEzWork::ProcessOne - the work pools' job pop, and their node caches
 void decomp_job_group_add();           // sync/job_group.cpp: the work pools' job groups - a wait for one covers all its jobs
+void decomp_task_runner_add();         // tasks/runner.cpp: the main loop's call of a task, with its time by group
 void decomp_physics_ragdoll_drive_add();  // physics/ragdoll_drive.cpp: the ragdoll keyframe controller's drive, by the frame clock's step
 void decomp_chr_replay_manipulator_add();  // chr/replay_manipulator.cpp: the replay ghosts' update, by game time with the frame clock
 void decomp_chr_sync_add();               // chr/chr_sync.cpp: the local player's character sync, by game time with the frame clock
@@ -97,6 +98,7 @@ void decomp_add_areas() {
     decomp_adaptive_mutex_add();
     decomp_ez_work_add();
     decomp_job_group_add();
+    decomp_task_runner_add();
     decomp_physics_ragdoll_drive_add();
     decomp_chr_replay_manipulator_add();
     decomp_chr_sync_add();

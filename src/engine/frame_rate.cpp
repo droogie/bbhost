@@ -15,6 +15,7 @@
 #include "decomp/decomp.h"
 #include "decomp/sfx/step_gate.h"
 #include "decomp/sfx/node_emit.h"
+#include "decomp/tasks/runner.h"
 #include "decomp/gx/water_gate.h"
 #include "engine/np_test.h"
 #include "engine/event_flags.h"
@@ -49,6 +50,8 @@
 #include "host/settings.h"
 #include "host/window.h"
 #include "log.h"
+
+#include <x86intrin.h>
 
 #include <algorithm>
 #include <atomic>
@@ -2332,8 +2335,9 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
         RealClock clock;
         g_fast_target = converted && (g_bench_uncapped || loading_fast_now());
         const float target = pace_target();
-        const std::uint64_t wait_t0 = host_clock_monotonic_ns();
+        const std::uint64_t wait_t0 = host_clock_monotonic_ns(), wait_ticks = __rdtsc();
         sprj_flipper_update(f, clock, target);
+        task_loop_capped(__rdtsc() - wait_ticks);
         // The bottleneck meter (host/perf_meter.h): the limiter's wait and the
         // rate it held the frame to (none on a loading screen; the game's own 30).
         const std::uint64_t waited_t1 = host_clock_monotonic_ns();
