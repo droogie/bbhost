@@ -7287,6 +7287,9 @@ bool build_gs_vertex_stage(GfxPipeline& pl, std::string& why) {
 // of such a strip (key n | u << 16: a GS's emit gate shut), its triangles
 // below u - 2, the same indices, so the vertex stage runs for those vertices
 // alone. Grown by doubling; a replaced buffer stays (draws in flight read it).
+// With no room for it where the GPU reads it best, a list lies in host memory
+// (allocate_memory_or_host): one that found none left its draws out for as long
+// as the card was full.
 struct QuadIndices {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -7336,22 +7339,24 @@ VkBuffer quad_indices_locked(std::uint32_t key, std::uint64_t quads) {
             }
         }
     }
-    const bool mapped = (g.mem_props.memoryTypes[mai.memoryTypeIndex < g.mem_props.memoryTypeCount ? mai.memoryTypeIndex : 0].propertyFlags &
-                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-                        !staged;
     MemOwner own_mem("particle quad indices");
+    const std::uint32_t asked = mai.memoryTypeIndex;
+    bool made = allocate_memory_or_host(mai, req.memoryTypeBits, q.memory) && vkBindBufferMemory(g.device, q.buffer, q.memory, 0) == VK_SUCCESS;
+    const bool fell = made && mai.memoryTypeIndex != asked;  // to host memory the CPU writes, staged or not
+    const bool mapped = made && (fell || !staged) &&
+                        (g.mem_props.memoryTypes[mai.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
     void* map = nullptr;
     DevBuffer sb;
     VkDeviceSize so = 0;
     VkCommandBuffer up = VK_NULL_HANDLE;
-    if (!mapped) {
+    if (mapped) {
+        made = vkMapMemory(g.device, q.memory, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS;
+    } else if (made) {
         begin_recording_locked();
         up = shadow_upload_cmd_locked();
+        made = up && acquire_staging_locked(sb, bci.size, so);
     }
-    if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &q.memory) != VK_SUCCESS ||
-        vkBindBufferMemory(g.device, q.buffer, q.memory, 0) != VK_SUCCESS ||
-        (mapped ? vkMapMemory(g.device, q.memory, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS
-                : !up || !acquire_staging_locked(sb, bci.size, so))) {
+    if (!made) {
         if (q.memory) vkFreeMemory(g.device, q.memory, nullptr);
         vkDestroyBuffer(g.device, q.buffer, nullptr);
         return VK_NULL_HANDLE;
@@ -7375,11 +7380,12 @@ VkBuffer quad_indices_locked(std::uint32_t key, std::uint64_t quads) {
         vkCmdCopyBuffer(up, sb.buffer, q.buffer, 1, &region);
     }
     lists.push_back(q);
-    host_log("render: the particles' index list for %s holds %llu of them (%llu KiB)",
+    host_log("render: the particles' index list for %s holds %llu of them (%llu KiB)%s",
              !key ? "quads"
              : key >> 16 ? ("the first " + std::to_string(key >> 16) + " of strips of " + std::to_string(key & 0xffff)).c_str()
                          : ("strips of " + std::to_string(key)).c_str(),
-             static_cast<unsigned long long>(n), static_cast<unsigned long long>(bci.size >> 10));
+             static_cast<unsigned long long>(n), static_cast<unsigned long long>(bci.size >> 10),
+             fell ? ", in host memory: video memory had no room for it" : "");
     return q.buffer;
 }
 
@@ -7494,7 +7500,8 @@ std::uint32_t particle_gate_vertices_locked(const GfxPipeline& pl, const gcn::Tr
 }
 
 // A buffer with a device address, its memory of the first type that has
-// `want` (then `fallback`), mapped when host-visible.
+// `want` (then `fallback`; host memory where that has no room), mapped when
+// host-visible.
 VkBuffer addressed_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want, VkMemoryPropertyFlags fallback,
                           VkDeviceMemory& memory, VkDeviceAddress& address, std::uint8_t** map, const char* owner) {
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -7513,8 +7520,7 @@ VkBuffer addressed_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryP
     if (mai.memoryTypeIndex == UINT32_MAX) mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, fallback);
     MemOwner own_mem(owner);
     void* m = nullptr;
-    if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &memory) != VK_SUCCESS ||
-        vkBindBufferMemory(g.device, buffer, memory, 0) != VK_SUCCESS ||
+    if (!allocate_memory_or_host(mai, req.memoryTypeBits, memory) || vkBindBufferMemory(g.device, buffer, memory, 0) != VK_SUCCESS ||
         (map && vkMapMemory(g.device, memory, 0, VK_WHOLE_SIZE, 0, &m) != VK_SUCCESS)) {
         if (memory) vkFreeMemory(g.device, memory, nullptr);
         memory = VK_NULL_HANDLE;

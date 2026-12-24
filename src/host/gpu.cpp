@@ -3471,6 +3471,23 @@ std::uint32_t host_memory_type(std::uint32_t type_bits) {
     return UINT32_MAX;
 }
 
+bool allocate_memory_or_host(VkMemoryAllocateInfo& mai, std::uint32_t type_bits, VkDeviceMemory& memory) {
+    const std::uint32_t asked = mai.memoryTypeIndex;
+    if (asked < g.mem_props.memoryTypeCount && vkAllocateMemory(g.device, &mai, nullptr, &memory) == VK_SUCCESS) return true;
+    memory = VK_NULL_HANDLE;
+    const std::uint32_t host = vram_fallback_on() ? written_host_type(g.mem_props, type_bits) : UINT32_MAX;
+    if (host == UINT32_MAX || host == asked) return false;
+    mai.memoryTypeIndex = host;
+    if (vkAllocateMemory(g.device, &mai, nullptr, &memory) != VK_SUCCESS) {
+        memory = VK_NULL_HANDLE;
+        return false;
+    }
+    // (The buffer shadow gives its mirrors back, as for an image that found the card full.)
+    if (asked < g.mem_props.memoryTypeCount && g.mem_props.memoryTypes[asked].heapIndex == g.local_heap)
+        g.vram_short.store(true, std::memory_order_relaxed);
+    return true;
+}
+
 bool create_dev_buffer(DevBuffer& b, std::uint64_t size, bool host_visible, bool cached) {
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = size;
@@ -5725,6 +5742,7 @@ bool init_locked() {
         if (const char* e = std::getenv("BBHOST_TEST_VRAM_MB"); e && std::strtoull(e, nullptr, 10)) {
             bb_memory_test_limit(types, std::strtoull(e, nullptr, 10) << 20);
         }
+        bb_memory_test_fail(std::getenv("BBHOST_TEST_ALLOC_FAIL"));
     }
     g.timestamp_period_ns = props.limits.timestampPeriod;
     g.max_lds_bytes = props.limits.maxComputeSharedMemorySize;

@@ -1283,6 +1283,10 @@ bool ring_fits_budget(std::uint32_t type, VkDeviceSize bytes, const char* what, 
 void note_ring_placed(bool vram, VkDeviceSize bytes);
 std::string rings_placement_report();
 std::uint32_t find_memory_type(std::uint32_t type_bits, VkMemoryPropertyFlags want);
+// vkAllocateMemory in the type `mai` names or, where that has no room - a full card, or the few hundred MiB of its memory
+// the CPU writes, which every program on the machine shares - in host memory the CPU writes, which the GPU reads across the
+// bus: slower, but there. `mai.memoryTypeIndex` (UINT32_MAX: no such type) becomes the type it went to. False: in neither.
+bool allocate_memory_or_host(VkMemoryAllocateInfo& mai, std::uint32_t type_bits, VkDeviceMemory& memory);
 bool extract_program(std::uint64_t code_va, std::vector<std::uint32_t>& words, std::string& name);
 // A GX shader creator ran (render.cpp; host_gpu_note_shader_created).
 void note_shader_created(int stage, const std::uint8_t* container, std::size_t size, std::uint64_t flip);

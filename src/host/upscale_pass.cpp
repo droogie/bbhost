@@ -565,8 +565,8 @@ VkBuffer cap_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropert
     mai.allocationSize = req.size;
     mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, want);
     void* m = nullptr;
-    if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &memory) != VK_SUCCESS ||
-        vkBindBufferMemory(g.device, buffer, memory, 0) != VK_SUCCESS || (map && vkMapMemory(g.device, memory, 0, VK_WHOLE_SIZE, 0, &m) != VK_SUCCESS)) {
+    if (!allocate_memory_or_host(mai, req.memoryTypeBits, memory) || vkBindBufferMemory(g.device, buffer, memory, 0) != VK_SUCCESS ||
+        (map && vkMapMemory(g.device, memory, 0, VK_WHOLE_SIZE, 0, &m) != VK_SUCCESS)) {
         if (memory) vkFreeMemory(g.device, memory, nullptr);
         memory = VK_NULL_HANDLE;
         vkDestroyBuffer(g.device, buffer, nullptr);
