@@ -523,12 +523,12 @@ Hold held_turns() {
     h.auto_turn = held(1);  // the lock-on button's recentre: held only by the patch's own nop
     h.return_weight = held(2);
     h.wall_turn = held(3);
-    h.stick_pitch = load<u8>(game_address(kStickReadBack[0].bn)) == 0x90;
     // Trailing a character that runs sideways, the yaw read back adds the
     // trail's angle to the stick's turn (above): with auto-rotation held, that
     // is the camera following it round after all, for as long as the stick is
     // pushed.
     h.steady = (flags & mouse_camera::kSteadyHold) != 0;
+    h.stick_pitch = h.steady || load<u8>(game_address(kStickReadBack[0].bn)) == 0x90;
     h.stick_yaw = h.steady || load<u8>(game_address(kStickReadBack[1].bn)) == 0x90;
     h.recentre = (flags & mouse_camera::kNoRecentre) != 0;
     return h;
@@ -1153,6 +1153,7 @@ void steer_by_stick(FollowCam& cam, const Step& step, bool auto_turning) {
         if (!step.hold.stick_pitch) cam.pitch = pitch_along(to_focus, cam.pitch);
         if (!step.hold.stick_yaw) cam.yaw = yaw_along(to_focus, cam.yaw);
     }
+    const float pitch_before = cam.pitch;
     const float ramp = fast_turn_ramp(cam, step.stick, step.dt);
     mouse_camera::free_camera_ran();
     bool turned = step.stick_turns;
@@ -1168,7 +1169,15 @@ void steer_by_stick(FollowCam& cam, const Step& step, bool auto_turning) {
             turned = true;
     }
     if (turned) {
-        cam.pitch_reference = cam.pitch;
+        // The reference is the pitch the player chose. The pitch itself also
+        // leans with a slope or a run toward the camera (P11 reads it back every
+        // frame) and the return eases that out; taken as the reference while
+        // the stick turns, the lean would add up for as long as it is pushed.
+        // A steady hold moves the reference by the turn alone.
+        const bool at_limit = cam.pitch <= cam.pitch_min || cam.pitch >= cam.pitch_max;
+        cam.pitch_reference = step.hold.steady && !at_limit
+                                  ? wrap_angle(cam.pitch_reference + wrap_angle(cam.pitch - pitch_before))
+                                  : cam.pitch;
         cam.return_weight = 1.0f;
         cam.return_wait = cam.return_wait_time;
     }

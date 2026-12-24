@@ -114,11 +114,13 @@ bool make_game() {
 // ---- a camera ---------------------------------------------------------------
 
 constexpr float kDt = 1.0f / 30.0f, kDistance = 4.0f, kYawSpeed = 2.0f, kRelease = 0.5f;
-constexpr std::size_t kPoint = 0x100, kWeight = 0x130, kYaw = 0x144;
+constexpr std::size_t kPoint = 0x100, kWeight = 0x130, kPitch = 0x140, kYaw = 0x144,
+                      kPitchReference = 0x150;
 
 struct Camera {
     alignas(16) u8 b[0x350]{};
-    float x = 0.0f;  // the character's place across the view
+    float x = 0.0f, y = 0.0f, z = 0.0f;  // the character's place: across the view, up, and along it
+    float climb = 0.0f, ahead = 0.0f;    // and its speed up and along (m/s)
 
     // Behind the character, looking along +Z, at rest.
     Camera() {
@@ -160,7 +162,9 @@ struct Camera {
     // A frame: the character's run across the view (m/s) and the stick's yaw.
     void step(u32 flags, float run, float stick, void* world = nullptr) {
         x += run * kDt;
-        put3(g_physics, 0x1e0, x, 0, 0, 1);
+        y += climb * kDt;
+        z += ahead * kDt;
+        put3(g_physics, 0x1e0, x, y, z, 1);
         put(g_pad, 0x44, stick);
         std::memset(g_gsm, 0xff, sizeof g_gsm);
         mouse_camera::g_flags.store(flags);
@@ -168,6 +172,7 @@ struct Camera {
         follow_cam_update(b, g_chr, world, kDt);
     }
     float yaw() const { return get(b, kYaw); }
+    float pitch() const { return get(b, kPitch); }
     float weight() const { return get(b, kWeight); }
     // How far the camera stands from where it wants to be.
     float lag() const { return std::hypot(get(b, 0xf0) - get(b, kPoint), get(b, 0xf8) - get(b, kPoint + 8)); }
@@ -181,6 +186,21 @@ float sprint_turn(u32 flags, float run, float stick) {
     Camera c;
     for (int f = 0; f < 15; ++f) c.step(flags, run, stick);
     return c.yaw();
+}
+
+// Running or climbing with the stick over sideways alone for a second: how far
+// that moved the pitch from the one it had, looking down 17 degrees.
+float pan_pitch(u32 flags, float climb, float ahead) {
+    Camera c;
+    put(c.b, kPitch, 0.3f);
+    put(c.b, kPitchReference, 0.3f);
+    for (int f = 0; f < 90; ++f) c.step(flags, 0.0f, 0.0f);
+    c.climb = climb;
+    c.ahead = ahead;
+    for (int f = 0; f < 60; ++f) c.step(flags, 0.0f, 0.0f);
+    const float before = c.pitch();
+    for (int f = 0; f < 30; ++f) c.step(flags, 0.0f, 0.5f);
+    return c.pitch() - before;
 }
 
 }  // namespace
@@ -199,6 +219,19 @@ int main() {
         check(std::fabs(still - 0.5f * kYawSpeed * 0.5f) < 1e-3f, "the stick turns the camera at its speed");
         check(std::fabs(right - still) < 1e-3f && std::fabs(left - still) < 1e-3f, "and as far while the character runs sideways");
         check(std::fabs(patch_right - patch_left) > 0.2f, "which the read-back the patch leaves in does not");
+    }
+    {
+        const struct { const char* name; float climb, ahead; } moves[] = {
+            {"running away", 0.0f, 6.0f}, {"running toward the camera", 0.0f, -6.0f}, {"up a slope", 3.0f, 5.2f}, {"down one", -3.0f, 5.2f}};
+        float most = 0.0f, least_patch = 1e9f;
+        for (const auto& m : moves) {
+            const float held = pan_pitch(kHeld, m.climb, m.ahead), patch = pan_pitch(kPatch, m.climb, m.ahead);
+            std::printf("a second's pan, %s: the pitch moves %.3f rad; by the patch's hold %.3f\n", m.name, held, patch);
+            most = std::fmax(most, std::fabs(held));
+            least_patch = std::fmin(least_patch, std::fabs(patch));
+        }
+        check(most < 0.05f, "turning the camera sideways leaves its pitch, on the flat and on a slope");
+        check(least_patch > 0.1f, "which by the patch's hold it does not");
     }
     {
         Camera held, patch;

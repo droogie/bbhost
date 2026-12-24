@@ -90,9 +90,10 @@ enum : std::uint32_t {
     kHoldWallTurn = 8,
     // What the community patch leaves out, in our update only - the game's own
     // and a compare run's do not have it (kInGameToo): with auto-rotation held,
-    // the right stick turns the yaw the camera has instead of one read back
-    // from where it trails, and the return's weight keeps to free play, so
-    // lock-on and the recentre move as smoothly as the game's.
+    // the right stick turns the angles the camera has instead of ones read back
+    // from where it trails, the pitch leaning with a slope or a run is not taken
+    // for the player's, and the return's weight keeps to free play, so lock-on
+    // and the recentre move as smoothly as the game's.
     kSteadyHold = 16,
     // The lock-on button without a target leaves the camera where it is.
     kNoRecentre = 32,
