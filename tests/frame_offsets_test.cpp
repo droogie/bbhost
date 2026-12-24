@@ -183,7 +183,9 @@ void beside_a_writer() {
             }
         });
     }
-    for (std::uint32_t f = 0; f < 400000; ++f) {
+    // (On a busy machine the first 400,000 may be over before a reader has had its turn: until they have read some, then.)
+    const auto last = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    for (std::uint32_t f = 0; f < 400000 || (found.load(std::memory_order_relaxed) < 1000 && std::chrono::steady_clock::now() < last); ++f) {
         t.set(f + 3, {static_cast<float>(f + 3), -static_cast<float>(f + 3)});
         at.store(f, std::memory_order_relaxed);
     }
