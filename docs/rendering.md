@@ -1482,8 +1482,8 @@ Until v0.2.42 a thread that stood still for more than a few flips in the
 middle of a copy could lose its segment to another, and the splice asked
 before it marked.)
 Unset, the switch follows the constant buffers' homes: segments where the
-homes bind by handle, off elsewhere (a graphics card with
-`BBHOST_TIGHT_MEMORY=1`) with the reason in the log;
+homes bind by handle - since v0.3.0 on every device - off elsewhere with
+the reason in the log;
 the pool needs 6 hardware threads or more.
 `BBHOST_GXVK_LISTS=segments-compare` draws everything in order and compares
 each draw of a segment that would have been spliced with its commit. On an RTX
@@ -1497,8 +1497,8 @@ constant buffers' homes - and with them the segments and the copy-back
 captures they take - are on by default with a graphics card with room, or one
 with small video memory that has 5,000 MiB or more free at the start, and
 since v0.2.40 with less free too, the homes then in host memory
-(`BBHOST_GXVK_HOMES_SMALL`, below) - not with tight
-memory unless `BBHOST_GXVK_HOMES_SMALL=1` - at any frame rate since v0.2.40; before it, under Linux, only where the frame rate could
+(`BBHOST_GXVK_HOMES_SMALL`, below), and since v0.3.0 with tight
+memory, in host memory as well - at any frame rate since v0.2.40; before it, under Linux, only where the frame rate could
 gain from them, above 60 (a fixed rate above 60, or Display-Limited on a
 display above 60 Hz), which `BBHOST_GXVK_HOMES_RATE=0` keeps. Since v0.2.40
 the homes are also on by default on a smaller integrated GPU under Linux (a
@@ -1546,16 +1546,16 @@ level, the GPU's time 2.6% longer), no image pushed to host memory.
 
 **The setups the rule left on the old path: one switch each
 (`BBHOST_GXVK_HOMES_RATE`, `_APU`, `_SMALL`).** Linux at 60 fps and below
-(until v0.2.40), a card under 5,000 MiB free (until v0.2.40), a card taken as
-one with tight memory (none since v0.2.42, below) and an integrated GPU (a smaller one until v0.2.40
+(until v0.2.40), a card under 5,000 MiB free (until v0.2.40), a card with
+tight memory (until v0.3.0) and an integrated GPU (a smaller one until v0.2.40
 under Linux and v0.2.42 under Windows, one with room until v0.2.42) kept the path before the homes by
 default: each of their constant buffers was resolved through copy versions,
 twins and pending GPU writes on the command processor (and under Windows the
 run commit is on there). Each has a switch: 0 the rule before, 1 its homes on by default
 there, 2 (or `compare`) its homes made there in compare mode - today's path
 bound, each binding checked against the home's mirror. Unset, the rate's is 1
-since v0.2.40, `_SMALL`'s 1 since v0.2.40 under 5,000 MiB free (0 with tight
-memory) and `_APU`'s 1 on an integrated GPU (a smaller one, such as a Steam
+since v0.2.40, `_SMALL`'s 1 since v0.2.40 under 5,000 MiB free and since
+v0.3.0 with tight memory, and `_APU`'s 1 on an integrated GPU (a smaller one, such as a Steam
 Deck, since v0.2.40 under Linux and v0.2.42 under Windows; one with room since
 v0.2.42). Measured with alternating runs on an RTX 4070 (Linux) and the
 laptop's RTX 3070 Ti and Radeon 680M (Windows):
@@ -1593,12 +1593,17 @@ laptop's RTX 3070 Ti and Radeon 680M (Windows):
   Central Yharnam uncapped 2-6% slower with them.) `BBHOST_GXVK_HOMES_APU=0`
   turns them off, `=1` on.
 - `BBHOST_GXVK_HOMES_SMALL=1`, a discrete card under 5,000 MiB free or with
-  tight memory, its homes in host memory - unset, the same since v0.2.40 under
-  5,000 MiB free (`=0` the switch back). (Up to v0.2.41 a card with under 12
-  GiB in all its heaps - a 4 GB one in a PC with 16 GB of memory - was taken as
-  one with tight memory and kept the path before the homes, GX's buffers on
-  today's path and the pool's segments off with them; `BBHOST_TIGHT_MEMORY=1`
-  still takes a card so.) With a 4 GB card acted out (`BBHOST_TEST_VRAM_MB=2950`,
+  tight memory (all its heaps under 12 GiB), its homes in host memory - unset,
+  the same since v0.2.40 under 5,000 MiB free and since v0.3.0 with tight
+  memory (`=0` the switch back for both). With tight memory GX's buffers are
+  bound by handle beside them, where the game keeps them, as on a Steam Deck:
+  the pool commits no other draws (it took 92% of them), and nothing more is
+  held. The laptop's RTX 3070 Ti acted out as such a card
+  (`BBHOST_TIGHT_MEMORY=1 BBHOST_TEST_VRAM_MB=3245`, 1080p, uncapped) ran Old
+  Yharnam at 43.0 fps against 42.1 on the path before, the run commit's,
+  Central Yharnam at 32.0 against 31.4, Vicar Amelia's room at 85.9 against
+  82.1 and the Nightmare of Mensis at 22.3 against 22.3. With a 4 GB card
+  acted out (`BBHOST_TEST_VRAM_MB=2950`,
   1080p) the RTX 4070 under Linux ran Old Yharnam, Central Yharnam and the
   Nightmare of Mensis 1.9-2.7% faster than the old path uncapped and the same
   at 60 (59.9, the slowest frames the same), and the laptop's RTX 3070 Ti
@@ -1746,9 +1751,9 @@ segments without the run commit against the run commit:
 | taken as a card with room (`BBHOST_SMALL_VRAM=0`: whole imports) | +29% | +2.5% | +2.2% | +3.4% |
 
 As shipped, the shared GPU memory stayed at 2.1 GB (whole imports, on the
-second row, pinned 4.95 GB). Where the rule does not hold - an integrated GPU,
-a card with tight memory, and with `BBHOST_GXVK_HOMES_SMALL=0` a card under
-5,000 MiB free - the run commit
+second row, pinned 4.95 GB). Where the homes are off - with
+`BBHOST_GXVK_HOMES_APU=0` an integrated GPU, with `BBHOST_GXVK_HOMES_SMALL=0`
+a card under 5,000 MiB free or with tight memory - the run commit
 stays on by Windows' default, and works by the pool's duty rule (below). The homes are made as
 their buffers are, so the choice is made once, with the device at start: a
 frame rate changed in play (it changes at once, 30 included) leaves the
@@ -2036,8 +2041,8 @@ processor there 3.8% against 7.4%); on a Steam Deck the same three places at
 share of the CPU 0.4-0.8 points higher.
 
 **The run commit's duty (`BBHOST_RUN_COMMIT_REST`).** Where Windows' default
-keeps the run commit - tight memory, and with `BBHOST_GXVK_HOMES_SMALL=0` a
-card under 5,000 MiB free, or with `BBHOST_GXVK_HOMES_APU=0` an integrated
+keeps the run commit - with `BBHOST_GXVK_HOMES_SMALL=0` a card under 5,000 MiB
+free or with tight memory, with `BBHOST_GXVK_HOMES_APU=0` an integrated
 GPU - the same rule decides when it forks a run's parts, without the
 frame-rate experiments: it rests while a cap holds the frame and while the
 frame is the GPU's, and works anywhere else, as it did. Resting, no run is
@@ -2122,26 +2127,13 @@ start) their copies have a budget - an eighth of what is free, 256-512 MiB
 first and the pool gives room back before the buffer shadow's mirrors are
 refused: without the copies the mirrors carried the meshes, and at a 4 GB
 card's budget they were refused room and the draws read their vertices
-across the bus.
+across the bus. A discrete GPU with tight memory (under 12 GiB in all its
+heaps) reads GX's buffers where they are, with no buffer shadow - a copy would
+hold memory the system needs - by handle since v0.3.0
+(`BBHOST_GXVK_BUFFERS=0`: today's path).
 
-A graphics card's class goes by its video memory alone. Up to v0.2.41 one with
-under 12 GiB in all its heaps together was taken as one with tight memory, as a
-Steam Deck is - under Windows every 4 GB card in a PC with 16 GB of memory, half
-of which the GPU may share (a player's Radeon RX 570: 12,016 MiB in all). Such a
-card kept today's path with neither copies nor the buffer shadow:
-every draw read its vertices and indices across the bus, in every frame, while
-more than 1 GiB of the card's memory stayed unused. An RTX 4070 held to that
-card's 3,245 MiB free (`BBHOST_TEST_VRAM_MB`; 1080p, no frame cap) took 39.9,
-44.6, 17.1 and 73.5 ms of GPU time a frame so at Old Yharnam, Central Yharnam,
-Vicar Amelia's room and the Nightmare of Mensis, and takes 8.8, 10.1, 7.7 and
-8.7 as the card with small video memory it is, with 2.9 GB of it in use instead
-of 2.1. `BBHOST_TIGHT_MEMORY=1` still takes a card as one with tight memory. In
-a PC with 12 GB of memory or less a card with under 12 GiB in all its heaps
-keeps two of that class's limits, which spare the PC's memory rather than the
-card's: 256 MiB of upload staging made ready during loads instead of 768, and
-the render-target heap grown for live changes up to 1080p's pixels only.
-
-On a smaller integrated GPU a handle names no copy but the game's own memory
+On a smaller integrated GPU and with tight memory a handle names no copy but
+the game's own memory
 (`BBHOST_GXVK_IN_PLACE`, 1 there and 0 elsewhere unless given): at its first
 binding a buffer's memory is looked up once, for exactly its bytes, and the
 entry keeps the import that holds it and the offset - what today's path binds

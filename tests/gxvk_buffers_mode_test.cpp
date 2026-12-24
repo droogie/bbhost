@@ -1,12 +1,11 @@
 // BBHOST_GXVK_BUFFERS (host/gxvk.h, buffers_mode_for): unset or empty, GX's
-// buffers are bound by handle on a discrete GPU with room in its video memory,
-// on one with small video memory (within a budget, host/gxvk_budget.h) and on
-// an integrated GPU, and keep today's path with tight memory; a value given
-// holds on every device - 0 today's path, 1 by handle, 2 compared, "census"
-// (the census alone) today's path, and anything else today's path, as before
-// the default changed. And BBHOST_GXVK_IN_PLACE (in_place_for): what a handle
-// names is the game's own memory on a smaller integrated GPU, a copy
-// elsewhere; 1 and 0 hold anywhere.
+// buffers are bound by handle on every device (one with tight memory since
+// v0.3.0); a value given holds on every device - 0 today's path, 1 by handle,
+// 2 compared, "census" (the census alone) today's path, and anything else
+// today's path, as before the default changed. And BBHOST_GXVK_IN_PLACE
+// (in_place_for): what a handle names is the game's own memory on a smaller
+// integrated GPU and with tight memory, a copy elsewhere; 1 and 0 hold
+// anywhere.
 #include "host/gxvk.h"
 
 #include <cstdio>
@@ -25,7 +24,7 @@ int main() {
     };
     std::vector<Case> cases;
     for (const D d : kAll) {
-        const Buffers unset = d == D::kTight ? Buffers::kOff : Buffers::kOn;
+        const Buffers unset = Buffers::kOn;
         cases.push_back({nullptr, d, unset});
         cases.push_back({"", d, unset});
         cases.push_back({"0", d, Buffers::kOff});
@@ -44,7 +43,7 @@ int main() {
         }
     }
     for (const D d : kAll) {
-        const bool unset = d == D::kIntegrated;
+        const bool unset = d == D::kIntegrated || d == D::kTight;
         const struct {
             const char* env;
             bool want;

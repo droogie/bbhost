@@ -5640,7 +5640,7 @@ bool init_locked() {
         {
             // Stage 4b.2's switch follows the homes when it is unset (host/gxvk_lists.h settle). Off by their default,
             // the homes' own line said why (null: no second line).
-            // Nor where GX's buffers are on today's path (tight memory, a smaller integrated GPU with BBHOST_GXVK_BUFFERS=0:
+            // Nor where GX's buffers are on today's path (tight memory or a smaller integrated GPU, with BBHOST_GXVK_BUFFERS=0:
             // host/memory_policy.h): the pool's list mode stops at a vertex record no GX buffer's handle binds, which is nearly
             // every draw's there - on a Steam Deck, on that path until v0.2.42, with the segments forced it committed none
             // ('mirrors' 90-98% of the draws looked at) and cost 2-3% of the frame rate through the APU's power.
@@ -5657,7 +5657,7 @@ bool init_locked() {
                               : hm == gxvk_homes::Mode::kOff     ? "the constant buffers' homes are off (BBHOST_GXVK_HOMES=0)"
                               : hm == gxvk_homes::Mode::kCompare ? "the constant buffers' homes are compared, not bound (BBHOST_GXVK_HOMES=compare)"
                               : g.integrated                     ? "the homes are off on an integrated GPU"
-                              : g.tight                          ? "the homes are off with tight memory (BBHOST_GXVK_HOMES_SMALL=1 lets them in)"
+                              : g.tight                          ? "the homes are off with tight memory (BBHOST_GXVK_HOMES_SMALL=0)"
                                                                  : "the homes are off with small video memory, under 5,000 MiB free (BBHOST_GXVK_HOMES_SMALL=0)";
             // The pool is not started where this start's configuration has it refuse every draw it would commit
             // (bindless descriptors, decided below, or the heap in place: host/draw_path.h).

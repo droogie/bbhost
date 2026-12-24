@@ -53,11 +53,11 @@ namespace gxvk {
 // other vertex records (host/gxvk_lists.h): with it a Steam Deck's slow
 // frames are about a fifth shorter, and a Radeon 680M under Windows acted out
 // as a smaller one (BBHOST_TIGHT_MEMORY=1) runs 2-3% faster, its slowest frames
-// 11-16% shorter. Today's path (0) on a graphics card taken as one with tight
-// memory (BBHOST_TIGHT_MEMORY=1), where the draws read GX's buffers where they
-// are, across the bus. 0 today's path; 1 by handle on any GPU; 2 both,
-// compared; "census" the census alone (as BBHOST_GXVK_CENSUS=1, which can join
-// the others).
+// 11-16% shorter. On a discrete GPU with tight memory too since v0.3.0, in
+// place as well and for the same reason: an RTX 3070 Ti Laptop GPU acted out
+// as one ran 0.4-4.6% faster than on today's path (docs/rendering.md). 0
+// today's path; 1 by handle on any GPU; 2 both, compared; "census" the census
+// alone (as BBHOST_GXVK_CENSUS=1, which can join the others).
 // Read once, as the GX hooks are installed: the device's kind is asked before
 // the device is made (host_gpu_integrated, host_gpu_memory_tight,
 // host_gpu_small_vram).
@@ -69,14 +69,8 @@ enum class BuffersDevice : int { kRoomy, kIntegrated, kTight, kSmallVram, kInteg
 // The mode for the switch's value (null or empty: unset) on that device.
 inline Buffers buffers_mode_for(const char* env, BuffersDevice device) {
     if (env && *env) return env[0] == '1' ? Buffers::kOn : env[0] == '2' ? Buffers::kCompare : Buffers::kOff;
-    switch (device) {
-        case BuffersDevice::kRoomy:
-        case BuffersDevice::kSmallVram:
-        case BuffersDevice::kIntegrated:
-        case BuffersDevice::kIntegratedRoomy: return Buffers::kOn;
-        case BuffersDevice::kTight: break;
-    }
-    return Buffers::kOff;
+    (void)device;  // (every kind, since v0.3.0)
+    return Buffers::kOn;
 }
 
 // BBHOST_GXVK_IN_PLACE: what a handle names. 0, a copy of the buffer in video
@@ -87,12 +81,14 @@ inline Buffers buffers_mode_for(const char* env, BuffersDevice device) {
 // as the game's memory: read there as fast from either, the copies took a
 // Steam Deck 576 MiB and 192 MiB more of staging, and the new blocks and
 // their uploads made the first frame after a load 285 ms long where today's
-// path has 164. Elsewhere 0: a discrete GPU would read its vertices across
-// the bus, and one with 8 GiB or more of its own (above) reads the copies
-// faster.
+// path has 164. And 1 on a discrete GPU with tight memory, which reads its
+// vertices across the bus on today's path too: a copy would hold memory the
+// system needs. Elsewhere 0: a discrete GPU with room reads its copies in
+// video memory, and an integrated one with 8 GiB or more of its own (above)
+// reads the copies faster.
 inline bool in_place_for(const char* env, BuffersDevice device) {
     if (env && *env) return env[0] == '1';
-    return device == BuffersDevice::kIntegrated;
+    return device == BuffersDevice::kIntegrated || device == BuffersDevice::kTight;
 }
 
 // A GX buffer holder's spare dwords: +0x14, the reference count's upper half

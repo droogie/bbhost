@@ -151,9 +151,9 @@ void test_defaults() {
         p = decide(Device::kRoomy, win, 10800 * kMiB, true, none);
         CHECK(p.buffers == Buffers::kOn && p.budget == 0 && p.windows && !p.staging_return);
         CHECK(decide(Device::kIntegrated, win, 2048 * kMiB, true, none).staging_return == (win && apu_memory::kWindowsApuDefaults));
-        // Tight memory: today's path, whole imports, the staging kept.
+        // Tight memory: by handle where the game keeps them, no budget (since v0.3.0), whole imports, the staging kept.
         p = decide(Device::kTight, win, kSmallFree, false, none);
-        CHECK(p.buffers == Buffers::kOff && p.budget == 0 && !p.windows && !p.staging_return);
+        CHECK(p.buffers == Buffers::kOn && p.in_place && p.budget == 0 && !p.windows && !p.staging_return);
         CHECK(p.device == Device::kTight && p.windows_host == win && p.free_at_start == kSmallFree);
     }
 }
@@ -174,6 +174,9 @@ void test_switches() {
         CHECK(decide(Device::kIntegrated, win, kSmallFree, false, s).budget == 0);
         CHECK(decide(Device::kTight, win, kSmallFree, false, s).buffers == Buffers::kOn);
         CHECK(decide(Device::kTight, win, kSmallFree, false, s).budget == 0);
+        s.buffers = "0";
+        p = decide(Device::kTight, win, kSmallFree, false, s);
+        CHECK(p.buffers == Buffers::kOff && !p.in_place && p.budget == 0 && !p.windows && !p.staging_return);  // the path before v0.3.0
         s.buffers = "census";
         CHECK(decide(Device::kRoomy, win, kSmallFree, false, s).buffers == Buffers::kOff);
         s.buffers = "";
@@ -359,7 +362,8 @@ void test_describe() {
     CHECK(has(d, "room in its video memory (10800 MiB"));
     CHECK(has(d, "GX's buffers bound by handle;"));
     CHECK(has(d, "a 16 MB window at a time") && has(d, "the upload staging kept"));
-    CHECK(has(memory_policy::describe(decide(Device::kTight, false, kSmallFree, false, none), none), "imported whole"));
+    d = memory_policy::describe(decide(Device::kTight, false, kSmallFree, false, none), none);
+    CHECK(has(d, "tight memory (under 12 GiB in all its heaps);") && has(d, "bound by handle, where the game keeps them;") && has(d, "imported whole"));
     CHECK(!has(memory_policy::describe(decide(Device::kRoomy, false, 0, false, none), none), "MiB free"));  // no device asked
     d = memory_policy::describe(decide(Device::kIntegratedRoomy, true, 8192 * kMiB, false, none), none);
     CHECK(has(d, "8 GiB of video memory or more") && has(d, "from their copies in its video memory"));
@@ -386,6 +390,7 @@ void test_describe() {
     CHECK(decide(Device::kSmallVram, false, kSmallFree, false, none).budget && !decide(Device::kSmallVram, false, kSmallFree, false, at).budget);
     d = memory_policy::describe(decide(Device::kSmallVram, false, kSmallFree, false, at), at);
     CHECK(has(d, "bound by handle, where the game keeps them (BBHOST_GXVK_IN_PLACE);") && !has(d, "budget of"));
+    at.buffers = "0";
     CHECK(!decide(Device::kTight, false, kSmallFree, false, at).in_place);
     at.buffers = "2";
     d = memory_policy::describe(decide(Device::kTight, false, kSmallFree, false, at), at);

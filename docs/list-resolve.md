@@ -799,8 +799,8 @@ on the live save), 182.4 and 177.4 off against 182.0 and 184.5, and 200.9 on.
   three other places 2.2-4.0%; since 2026-11-09 wherever `BBHOST_GXVK_HOMES=1`
   binds the homes too, and by default at 60 and below as well (at a true 60
   they took 15-33 points of CPU less than the run commit, the frame the same).
-  It stays on everywhere else (a card taken as one with
-  tight memory, `BBHOST_TIGHT_MEMORY=1` since v0.2.42; a card under 5,000 MiB free until v0.2.40, and since
+  It stays on everywhere else (a card with
+  tight memory until v0.3.0 and one under 5,000 MiB free until v0.2.40, and since
   with `BBHOST_GXVK_HOMES_SMALL=0`; an integrated GPU until v0.2.42, and since
   with `BBHOST_GXVK_HOMES_APU=0`). `BBHOST_RUN_COMMIT=on` turns it on anywhere, `=0`
   (or `off`) commits every draw in order, the draw path then taking the same

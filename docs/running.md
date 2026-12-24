@@ -491,17 +491,17 @@ block back within seconds of an arrival, and the compaction takes what it
 leaves. The exit line `made in play` counts the image heap blocks that had to
 be made while the game played.
 
-On a graphics card, and on an integrated GPU with 8 GB of
+On other GPUs, unless memory is tight (under 12 GiB in all the GPU's heaps),
+and on an integrated GPU with 8 GB of
 video memory or more, the game's own immutable vertex and index buffers are
 bound from copies of their own, made in video memory as they are first
 drawn, so the command processor does not look each draw's bytes up; one
 that finds no room keeps the mirrors until a later draw finds room for it
 (`BBHOST_GXVK_ROOM_RETRY=0` leaves it on the mirrors for good, as before;
 `BBHOST_GXVK_BUFFERS=0` goes back to
-the mirrors for all of them; `=1` makes the copies with
-`BBHOST_TIGHT_MEMORY=1` too). On
-a smaller integrated GPU (a Steam Deck) each buffer's place in the
-game's memory is looked up once and kept, with no copy
+the mirrors for all of them). On
+a smaller integrated GPU (a Steam Deck) and with tight memory each buffer's
+place in the game's memory is looked up once and kept, with no copy
 (`BBHOST_GXVK_IN_PLACE=0` makes copies there, `=1` keeps the place on any
 GPU). With small video memory the copies have a
 budget - an eighth of the video memory free at the start,
