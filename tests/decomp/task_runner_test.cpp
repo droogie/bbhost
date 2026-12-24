@@ -361,6 +361,12 @@ void spin(u64 us) {
     for (const u64 t0 = __rdtsc(); __rdtsc() - t0 < us * g_us;) _mm_pause();
 }
 
+u64 all_ticks() {
+    u64 n = 0;
+    for (const Entry& e : g_entries) n += e.ticks.load();
+    return n;
+}
+
 int g_frame_no = 0;
 void the_clock() {
     g_us = static_cast<u64>(ticks_per_ms() / 1000);
@@ -370,9 +376,10 @@ void the_clock() {
     g_tasks[3] = 2;
     const TaskLoopTotals none = totals();
     frame();
-    CHECK(totals().tasks[kOther] == none.tasks[kOther] + 2 && totals().frames == none.frames + 1);
+    CHECK(totals().tasks[kTaskOthers] == none.tasks[kTaskOthers] + 2 && totals().frames == none.frames + 1);
     // Ten frames: two tasks in group 0, one of 300 us in the map's with a wait noted, one in the last; the map's of
-    // the fourth frame lasts 5 ms. 200 us between two frames.
+    // the fourth frame lasts 5 ms. 200 us between two frames, and 150 us of a plugin's; 100 us of another's before the
+    // map's.
     game_list(1000);
     g_tasks[0] = 2, g_tasks[18] = 1, g_tasks[75] = 1;
     push(kTaskGroups, 0, -1);  // the unknown group's, once
@@ -386,37 +393,57 @@ void the_clock() {
         spin(g_frame_no == 3 ? 5000 : 300);
         g_fake_waits[g_frame_no % 3].fetch_add(1000000, std::memory_order_relaxed);
     };
-    spin(200);
+    task_loop_points([](int group, bool after, float) {
+        CHECK(group == 18 && !after);
+        spin(100);
+    });
+    CHECK(task_loop_point(18, false, true));
+    frame();
     const TaskLoopTotals a = totals();
+    const u64 end = g_walk_end, capped = g_capped.load(), ticks = all_ticks();
+    game_list(1000);
+    g_tasks[0] = 2, g_tasks[18] = 1, g_tasks[75] = 1;
+    push(kTaskGroups, 0, -1);
     for (g_frame_no = 0; g_frame_no < 10; ++g_frame_no) {
-        if (g_frame_no) spin(200);
+        spin(200);
+        const u64 t0 = __rdtsc();
+        spin(150);
+        task_loop_called(__rdtsc() - t0);
         frame();
     }
     g_inside = nullptr;
+    CHECK(task_loop_point(18, false, false));
     const TaskLoopTotals b = totals();
+    // Every moment is one entry's, but for the few ticks between two looks at the clock.
+    const u64 took = g_walk_end - end - (g_capped.load() - capped), said = all_ticks() - ticks;
+    CHECK(said <= took && took - said < 1000 * g_us);
     CHECK(b.frames - a.frames == 10);
     CHECK(b.tasks[0] - a.tasks[0] == 20 && b.tasks[18] - a.tasks[18] == 10 && b.tasks[75] - a.tasks[75] == 10);
-    CHECK(b.tasks[kOther] - a.tasks[kOther] == 1 && b.tasks[42] == a.tasks[42]);
-    const double map = b.ms[18] - a.ms[18], between = b.between - a.between;
+    CHECK(b.tasks[kTaskOthers] - a.tasks[kTaskOthers] == 1 && b.tasks[42] == a.tasks[42]);
+    const double map = b.ms[18] - a.ms[18], between = b.ms[kTaskBetween] - a.ms[kTaskBetween];
+    const double calls = b.ms[kTaskCalls] - a.ms[kTaskCalls], list = b.ms[kTaskList] - a.ms[kTaskList];
     CHECK(map >= 7.6 && map < 60);
-    CHECK(b.ms[0] - a.ms[0] < map / 4 && b.ms[75] - a.ms[75] < map / 4 && b.walk - a.walk < map / 4);
+    CHECK(b.ms[0] - a.ms[0] < map / 4 && b.ms[75] - a.ms[75] < map / 4 && list < map / 4);
     CHECK(b.waited[18] - a.waited[18] > 9.99 && b.waited[18] - a.waited[18] < 10.01 && b.waited[0] == a.waited[0]);
     CHECK(b.longest[18] >= 4.9);
     CHECK(between >= 1.99 && between < 60);
+    CHECK(calls >= 2.49 && calls < 60);
     CHECK(b.capped - a.capped >= 59.9 && b.longest[75] < 1);
     const std::string word = task_loop_longest(1000);
     CHECK(word.find(" ms: MoveMapStep ") != std::string::npos);
     CHECK(task_loop_longest(0).empty());
     if (!g_quiet)
-        std::printf("%s: ten frames: the map %.3f ms, between them %.3f, the cap's wait %.3f, the list itself %.4f a frame; the longest: %s\n",
-                    kTest, map, between, b.capped - a.capped, (b.walk - a.walk) / 10, word.c_str());
+        std::printf("%s: ten frames: the map %.3f ms, between them %.3f, the callbacks %.3f, the cap's wait %.3f, the list itself %.4f a frame, "
+                    "unsaid %.4f in all; the longest: %s\n",
+                    kTest, map, between, calls, b.capped - a.capped, list / 10,
+                    static_cast<double>(took - said) / static_cast<double>(g_us) / 1000, word.c_str());
     // Another table (the ids change): found again.
     game_list(50000);
     g_tasks[40] = 1;
     const TaskLoopTotals c = totals();
     frame();
     const TaskLoopTotals d = totals();
-    CHECK(d.tasks[40] - c.tasks[40] == 1 && d.tasks[kOther] == c.tasks[kOther]);
+    CHECK(d.tasks[40] - c.tasks[40] == 1 && d.tasks[kTaskOthers] == c.tasks[kTaskOthers]);
     // More frames than the ring keeps.
     for (int f = 0; f < 200; ++f) frame();
     CHECK(totals().frames - d.frames == 200 && !task_loop_longest(1000).empty());
@@ -433,27 +460,38 @@ void several_runners() {
     CHECK(g_to_original == 1 && totals().frames == frames);
 }
 
+// A group's number before it, 100 more after it; 0 for a task of group 48, -1 for one of another.
 std::vector<int> g_order;
-void hooks() {
+void points() {
     game_list(1000);
-    static int n1 = 1, n2 = 2, n3 = 3, n4 = 4, n5 = 5;
-    static const auto say = [](void* u) { g_order.push_back(*static_cast<int*>(u)); };
-    CHECK(task_loop_hook(48, false, say, &n1) && task_loop_hook(48, false, say, &n2) && task_loop_hook(48, true, say, &n3));
-    CHECK(task_loop_hook(50, true, say, &n5));
-    CHECK(!task_loop_hook(-1, false, say, &n1) && !task_loop_hook(kTaskGroups, false, say, &n1) && !task_loop_hook(3, false, nullptr, &n1));
+    store<float>(game_address(kFrameStep), 0.0123f);
+    task_loop_points([](int group, bool after, float step) {
+        g_order.push_back(group + (after ? 100 : 0));
+        CHECK(step == 0.0123f);
+    });
+    CHECK(task_loop_point(48, false, true) && task_loop_point(48, true, true) && task_loop_point(50, true, true));
+    CHECK(!task_loop_point(-1, false, true) && !task_loop_point(kTaskGroups, false, true));
     g_tasks[47] = 1, g_tasks[48] = 2;
     g_inside = [](u64 id) { g_order.push_back(id == 1000 + 48 * 7 ? 0 : -1); };
     g_order.clear();
     frame();
-    CHECK((g_order == std::vector<int>{-1, 1, 2, 0, 0, 3, 5}));  // group 50 has no task: its hook runs all the same
+    CHECK((g_order == std::vector<int>{-1, 48, 0, 0, 148, 150}));  // group 50 has no task: its point is reached all the same
+    // One no longer asked for and another asked for while the list runs.
     g_inside = [](u64 id) {
         g_order.push_back(id == 1000 + 48 * 7 ? 0 : -1);
-        if (id == 1000 + 47 * 7) task_loop_hook(48, true, say, &n4);
+        if (id == 1000 + 47 * 7) task_loop_point(48, false, false), task_loop_point(49, false, true);
     };
     g_order.clear();
     frame();
-    CHECK((g_order == std::vector<int>{-1, 1, 2, 0, 0, 3, 4, 5}));
+    CHECK((g_order == std::vector<int>{-1, 0, 0, 148, 49, 150}));
     g_inside = nullptr;
+    // The names: the game's, and the short ones, each of one group.
+    for (int g = 0; g < kTaskGroups; ++g) {
+        CHECK(task_group_index(task_group_name(g)) == g && task_group_index(bb::SPRJ_TASK_GROUP_NAMES[g]) == g);
+        for (int h = 0; h < g; ++h) CHECK(std::strcmp(task_group_name(g), task_group_name(h)) != 0);
+    }
+    CHECK(task_group_index("MoveMapStep") == 18 && task_group_index("RemoStep") == 17 && task_group_index("movemapstep") == -1);
+    CHECK(task_group_index("") == -1 && task_group_index(nullptr) == -1);
 }
 
 }  // namespace
@@ -480,7 +518,7 @@ int main() {
     CHECK(n.tasks > 100000 && n.late > 100000);
     the_clock();
     several_runners();
-    hooks();
+    points();
     report();
     int caught = 0;
     const int real = g_failed;

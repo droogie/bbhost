@@ -1,4 +1,4 @@
-/* bbhost plugin API, version 31.
+/* bbhost plugin API, version 32.
  *
  * A plugin is a shared library (.so on Linux, .dll on Windows) in
  * <exe dir>/plugins or <data>/plugins. The host loads every one at start and
@@ -38,7 +38,7 @@
 extern "C" {
 #endif
 
-#define BB_PLUGIN_API_VERSION 31
+#define BB_PLUGIN_API_VERSION 32
 
 #if defined(_WIN32)
 #define BB_PLUGIN_EXPORT __declspec(dllexport)
@@ -593,6 +593,18 @@ typedef struct BbDrawEdit {
     BbDrawSwap swap[BB_DRAW_SWAPS];
 } BbDrawEdit;
 typedef void (*BbDrawFn)(const BbDraw* draw, BbDrawEdit* edit, void* user);
+/* Version 32: a point of the game's frame, as an on_task callback sees it.
+ * The host appends fields: check `size` for one newer than your build. */
+#define BB_TASK_BEFORE 0u /* before the group's first task */
+#define BB_TASK_AFTER 1u  /* after its last one */
+typedef struct BbTask {
+    uint32_t size;     /* the bytes filled */
+    uint32_t when;     /* BB_TASK_* */
+    const char* group; /* the group, by the game's name for it */
+    float step;        /* the seconds this frame moves the game by: what the game hands each of its tasks */
+    uint32_t reserved;
+} BbTask;
+typedef void (*BbTaskFn)(const BbTask* task, void* user);
 /* Version 31: the state descriptions draw_state reads and draw_state_make
  * takes - the engine's own, in Direct3D 11's terms, 0-based. Blend factors:
  * ZERO 0, ONE 1, SRC_COLOR 2, INV_SRC_COLOR 3, SRC_ALPHA 4, INV_SRC_ALPHA 5,
@@ -1410,6 +1422,27 @@ typedef struct BbHostApi {
      * time one is wanted), never per draw. 0 for a bad kind or size, or a full
      * table. Any thread. */
     uint32_t (*draw_state_make)(uint32_t kind, const void* desc, size_t size);
+    /* Version 32: the main loop's points. A frame of the game is one list of
+     * 76 task groups, run in the same order every frame on the game's main
+     * thread: the files, the pad, the menus, the map with its characters and
+     * event scripts, damage, physics, the camera, sound, cloth, the drawing
+     * (docs/plugins.md has the list, bbhost/engine/sprj/task.hpp the names).
+     * fn(task, user) is called before the tasks of `group` or after them
+     * (`when`, BB_TASK_*), once a frame, whether or not the group has any task
+     * in it. `group` is the game's name ("TaskLineIdx_InGame_MoveMapStep") or
+     * its last part ("MoveMapStep"); `name` the plugin's BbPluginInfo name.
+     *
+     * From bb_plugin_image on, any thread. Everything on_frame may do, fn may
+     * do. The same fn and user again for a point change nothing; fn NULL takes
+     * the one with that user away from it, and once that returns it is not
+     * running and is not called again (from inside a callback: not called
+     * again). Not called while the plugin is off. One that throws is caught
+     * where the host can and not called until it is registered again. What
+     * the callbacks take stands in the log's performance lines as "plugins'
+     * callbacks". 0 on success; 1 for a group there is not, or another bad
+     * argument; 2 when this run has the game's own version of the list
+     * (another eboot than 1.09's, BBHOST_DECOMP=0). */
+    int (*on_task)(const char* name, const char* group, uint32_t when, BbTaskFn fn, void* user);
 } BbHostApi;
 
 #define BB_SNAP_PIXELS 0xffffffffu /* version 18: scene_snap's grid the 3D's own pixels */

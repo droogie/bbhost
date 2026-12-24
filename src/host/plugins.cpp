@@ -21,6 +21,7 @@
 #include "engine/texture_origin.h"
 #include "decomp/events/flag_store.h"
 #include "decomp/gx/render_queue.h"
+#include "decomp/tasks/runner.h"
 #include "gcn/container.h"
 #include "engine/event_flags.h"
 #include "engine/player_data.h"
@@ -54,10 +55,13 @@
 #include "host/shader_overrides.h"
 #include "host/scene_look.h"
 #include "host/stable_list.h"
+#include "host/task_hooks.h"
 #include "host/updater.h"
 #include "host/window.h"
 #include "host/overlay.h"
 #include "log.h"
+
+#include <x86intrin.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1256,6 +1260,13 @@ int api_screen_shapes(const char* name, const BbScreenTri* tris, std::size_t n) 
 
 // Version 31: the game's draws one by one (host/draw_hooks.h, hle/gx_trace.cpp).
 int shader_owner(const char* name);
+int api_on_task(const char* name, const char* group, std::uint32_t when, BbTaskFn fn, void* user) {
+    if (g_early) {
+        host_log("plugin: %s: on_task before the image phase - refused (from bb_plugin_image on)", name ? name : "");
+        return 1;
+    }
+    return task_hooks::add(name, group, when, fn, user);
+}
 int api_on_draw(const char* name, BbDrawFn fn, void* user) { return draw_hooks::add(name, name ? shader_owner(name) : 0, fn, user); }
 
 int api_draw_texture_name(std::uint64_t view, std::uint32_t id, char* out, std::size_t n) {
@@ -1901,6 +1912,7 @@ const BbHostApi g_api = {
     &api_cutscene,
     &api_screen_shapes,
     &api_on_draw, &api_draw_texture_name, &api_draw_state, &api_draw_state_make,
+    &api_on_task,
 };
 
 std::string read_file(const std::string& path) {
@@ -2157,6 +2169,7 @@ void plugins_load() {
         if (p.visitor || p.dormant) {
             render_hooks_plugin_on(p.name, false);
             draw_hooks::plugin_on(p.name, false);
+            task_hooks::plugin_on(p.name, false);
         }
         if (const int aa = render_api::aa_of_flags(flags); aa != kAaNone) {
             std::lock_guard<std::mutex> lk(g_aa_mu);
@@ -2180,6 +2193,7 @@ void plugins_load() {
                 host_log("plugin: %s: init returned %d; unloaded", p.name.c_str(), r);
                 render_hooks_drop(p.name);  // what it registered goes with it
                 draw_hooks::drop_plugin(p.name);
+                task_hooks::drop_plugin(p.name);
                 {
                     std::lock_guard<std::mutex> lk(g_aa_mu);
                     g_aa_claims.erase(p.name);
@@ -2249,6 +2263,7 @@ void plugins_image(ElfImage* image) {
                 host_log("plugin: %s: image phase returned %d; unloaded", p.name.c_str(), r);
                 render_hooks_drop(p.name);
                 draw_hooks::drop_plugin(p.name);
+                task_hooks::drop_plugin(p.name);
                 {
                     std::lock_guard<std::mutex> lk(g_aa_mu);
                     g_aa_claims.erase(p.name);
@@ -2322,6 +2337,7 @@ void plugins_frame() {
         now = g_frame_callbacks;
         loads = g_world_callbacks;
     }
+    const std::uint64_t called = __rdtsc();
     for (const MenuRequest& r : requests) {
         if (r.action) {
             host_log("plugin: %s: action %s", r.name.c_str(), r.key.c_str());
@@ -2348,6 +2364,7 @@ void plugins_frame() {
             host_log("plugin: %s turned %s", r.name.c_str(), on ? "on" : "off");
             if (render_hooks_plugin_on(r.name, on)) republish_settings();
             draw_hooks::plugin_on(r.name, on);
+            task_hooks::plugin_on(r.name, on);
             aa_update();
         } else if (r.kept) {
             const std::string raw = toml_value(r.value);
@@ -2375,6 +2392,7 @@ void plugins_frame() {
     }
     host_plugin_pad_frame();  // the controller's presses since the last frame, the same for every reader (pad)
     for (const FrameCallback& c : now) c.fn(c.user);
+    task_loop_called(__rdtsc() - called);  // the plugins' part of the frame, in the performance lines (decomp/tasks/runner.h)
 }
 
 void plugins_event_flag(unsigned id, bool value) {

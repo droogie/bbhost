@@ -10,6 +10,7 @@
 #include "hle/fs.h"
 #include "hle/modules.h"
 #include "host/draw_hooks.h"
+#include "host/task_hooks.h"
 #include "log.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -107,6 +108,7 @@ void report(EXCEPTION_POINTERS* ep, DWORD tid) {
              static_cast<unsigned long>(r->ExceptionCode), kind, static_cast<unsigned>(tid));
     legacy_cpu_crash_line(pc);
     if (const char* plugin = draw_hooks::in_call()) host_log("  inside plugin %s's on_draw hook (plugin API 31)", plugin);
+    if (const char* plugin = task_hooks::in_call()) host_log("  inside plugin %s's on_task callback (plugin API 32)", plugin);
     host_log("  rax=%llx rdi=%llx rsi=%llx rdx=%llx rcx=%llx r8=%llx r13=%llx r15=%llx rsp=%llx rbp=%llx",
              static_cast<unsigned long long>(c->Rax), static_cast<unsigned long long>(c->Rdi),
              static_cast<unsigned long long>(c->Rsi), static_cast<unsigned long long>(c->Rdx),

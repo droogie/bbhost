@@ -107,6 +107,7 @@ add_executable(bbhost
   src/host/win_crash.cpp
   src/host/plugins.cpp
   src/host/draw_hooks.cpp
+  src/host/task_hooks.cpp
   src/host/render_hooks.cpp
   src/host/shader_overrides.cpp
   src/host/scene_look.cpp
@@ -296,6 +297,14 @@ endif()
 add_library(bb_plugin_hello MODULE examples/plugins/hello/hello.c)
 target_include_directories(bb_plugin_hello PRIVATE include)
 set_target_properties(bb_plugin_hello PROPERTIES OUTPUT_NAME hello PREFIX "")
+# The main loop's points (plugin API 32), in C++; under Windows with its own C++
+# runtime, as the official plugins.
+add_library(bb_plugin_frame_points MODULE examples/plugins/frame_points/frame_points.cpp)
+target_include_directories(bb_plugin_frame_points PRIVATE include)
+set_target_properties(bb_plugin_frame_points PROPERTIES OUTPUT_NAME frame_points PREFIX "" CXX_STANDARD 17)
+if(WIN32)
+  target_link_options(bb_plugin_frame_points PRIVATE -static)
+endif()
 # The in-game menu example (plugin API 29, docs/plugins.md's In-game menus,
 # which holds it whole - plugin_menu_docs_test checks they are the same).
 add_library(bb_plugin_menu_example MODULE examples/plugins/menu/menu.c)
@@ -1749,6 +1758,11 @@ if(UNIX)
   target_include_directories(draw_hooks_test PRIVATE src include)
   target_link_libraries(draw_hooks_test PRIVATE Threads::Threads)
   add_test(NAME draw_hooks_test COMMAND draw_hooks_test)
+  # Plugin API 32's callbacks at the main loop's points on their own (tests/task_hooks_test.cpp).
+  add_executable(task_hooks_test tests/task_hooks_test.cpp src/host/task_hooks.cpp)
+  target_include_directories(task_hooks_test PRIVATE src include)
+  target_link_libraries(task_hooks_test PRIVATE Threads::Threads)
+  add_test(NAME task_hooks_test COMMAND task_hooks_test)
   # The plugins' hooks: a list the game's threads read while one is added (host/stable_list.h), and the jump to one
   # written over an entry other threads run into (engine/entry_jump.h).
   add_executable(stable_list_test tests/stable_list_test.cpp)

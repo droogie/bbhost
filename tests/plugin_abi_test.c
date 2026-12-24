@@ -1,11 +1,12 @@
-/* The plugin API's version 31 structures as a C compiler lays them out - the
+/* The plugin API's version 32 structures as a C compiler lays them out - the
  * layout plugins are built against, which a host may append to and never
  * move: their sizes, the places of the fields read most, and the API table's
  * version 27 calls right after version 26's camera_zoom - the frame's three,
  * then the shaders' five, followed by version 28's camera target hook and
  * version 29's world pause, controller, world state and menus, ending with
- * its cutscene(), version 30's screen_shapes(), and version 31's draws:
- * on_draw(), draw_texture_name(), draw_state() and draw_state_make().
+ * its cutscene(), version 30's screen_shapes(), version 31's draws -
+ * on_draw(), draw_texture_name(), draw_state() and draw_state_make() - and
+ * version 32's on_task().
  * Built as C99, so the header stays C. */
 #include "bbhost_plugin.h"
 
@@ -66,7 +67,12 @@ _Static_assert(offsetof(BbHostApi, on_draw) == offsetof(BbHostApi, screen_shapes
 _Static_assert(offsetof(BbHostApi, draw_texture_name) == offsetof(BbHostApi, on_draw) + sizeof(void*), "draw_texture_name after on_draw");
 _Static_assert(offsetof(BbHostApi, draw_state) == offsetof(BbHostApi, draw_texture_name) + sizeof(void*), "draw_state after draw_texture_name");
 _Static_assert(offsetof(BbHostApi, draw_state_make) == offsetof(BbHostApi, draw_state) + sizeof(void*), "draw_state_make after draw_state");
-_Static_assert(sizeof(BbHostApi) == offsetof(BbHostApi, draw_state_make) + sizeof(void*), "draw_state_make ends the API table");
+_Static_assert(offsetof(BbHostApi, on_task) == offsetof(BbHostApi, draw_state_make) + sizeof(void*), "on_task after draw_state_make");
+_Static_assert(sizeof(BbHostApi) == offsetof(BbHostApi, on_task) + sizeof(void*), "on_task ends the API table");
+_Static_assert(offsetof(BbTask, when) == 4 && offsetof(BbTask, group) == 8 && offsetof(BbTask, step) == 8 + sizeof(void*) &&
+                   sizeof(BbTask) == 16 + sizeof(void*),
+               "BbTask");
+_Static_assert(BB_TASK_BEFORE == 0u && BB_TASK_AFTER == 1u, "a point's sides");
 _Static_assert(sizeof(BbDrawView) == 16 && offsetof(BbDrawView, id) == 8 && offsetof(BbDrawView, slot) == 13, "BbDrawView");
 _Static_assert(sizeof(BbDrawTarget) == 16 && offsetof(BbDrawTarget, width) == 12, "BbDrawTarget");
 _Static_assert(sizeof(BbDraw) == 752 && offsetof(BbDraw, category) == 20 && offsetof(BbDraw, frame) == 32 && offsetof(BbDraw, blend) == 36 &&

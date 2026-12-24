@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <string>
 #include <type_traits>
@@ -171,6 +172,16 @@ public:
         return cameras_.size() > 1 || api->on_camera(&Plugin::camera_thunk, this) == 0;
     }
 
+    // fn(task) at a point of the main loop's frame: before the tasks of one of
+    // its groups or after them (plugin API 32; bbhost/engine/sprj/task.hpp has
+    // the names, docs/plugins.md what to use them for). `plugin` is the
+    // plugin's own name (BbPluginInfo). False on an older host, or refused.
+    bool on_task(const char* plugin, const char* group, std::uint32_t when, std::function<void(const BbTask&)> fn) {
+        if (api->version < 32 || api->size < offsetof(BbHostApi, on_task) + sizeof(api->on_task)) return false;
+        tasks_.push_back(std::move(fn));  // a deque: the ones before it stay where they are
+        return api->on_task(plugin, group, when, &Plugin::task_thunk, &tasks_.back()) == 0;
+    }
+
     // --- the world -----------------------------------------------------------
     std::vector<BbChr> characters() const {
         std::size_t n = 0;
@@ -269,6 +280,7 @@ private:
     static void flag_thunk(std::uint32_t id, int value, void* self) {
         for (auto& f : static_cast<Plugin*>(self)->flags_) f(id, value != 0);
     }
+    static void task_thunk(const BbTask* task, void* fn) { (*static_cast<std::function<void(const BbTask&)>*>(fn))(*task); }
     static void camera_thunk(BbCamera* cam, void* self) {
         for (auto& f : static_cast<Plugin*>(self)->cameras_) f(*cam);
     }
@@ -276,6 +288,7 @@ private:
     std::vector<std::function<void(std::uint32_t)>> loads_;
     std::vector<std::function<void(std::uint32_t, bool)>> flags_;
     std::vector<std::function<void(BbCamera&)>> cameras_;
+    std::deque<std::function<void(const BbTask&)>> tasks_;
 };
 
 // The packed map block (player_block) as its parts: m24_01_00_00 = {24, 1, 0, 0}.

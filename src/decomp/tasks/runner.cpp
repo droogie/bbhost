@@ -33,7 +33,6 @@
 #include "decomp/decomp.h"
 #include "decomp/guest.h"
 
-#include "bbhost/engine/sprj/task.hpp"
 #include "core/thunk.h"
 #include "host/frame_stats.h"
 #include "log.h"
@@ -42,12 +41,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <mutex>
 #include <string>
-#include <vector>
 
 using namespace decomp;
 
@@ -59,8 +57,6 @@ extern int g_runner_mutant;
 #else
 #define MUTANT(n) false
 #endif
-
-static_assert(kTaskGroups == static_cast<int>(bb::SPRJ_TASK_GROUP_COUNT));
 
 namespace {
 
@@ -115,22 +111,16 @@ WalkFn g_original = nullptr;
 
 // ---- The clock --------------------------------------------------------------
 
-constexpr int kOther = kTaskGroups;  // a group we do not know
+std::atomic<bool> g_points[kTaskOthers + 1][2];  // [group][after]: asked for (task_loop_point)
+std::atomic<TaskPointFn> g_point_fn{nullptr};
+using PointFn = GUEST_ABI void (*)(u32 group, u32 after, u32 step);
+PointFn g_point = nullptr;  // point(), through a thunk
 
-struct Hook {
-    void (*fn)(void*);
-    void* user;
-    const Hook* next;
-};
-std::atomic<const Hook*> g_hooks[kTaskGroups + 1][2];  // [group][after]
-using RunFn = GUEST_ABI void (*)(const Hook* first);
-RunFn g_run_hooks = nullptr;  // a thunk
-
-struct Group {
+struct Entry {
     std::atomic<u64> tasks{0}, ticks{0}, waited{0}, longest{0};
 };
-Group g_groups[kTaskGroups + 1];
-std::atomic<u64> g_frames{0}, g_walk_ticks{0}, g_between{0};
+Entry g_entries[kTaskEntries];
+std::atomic<u64> g_frames{0};
 std::atomic<u64> g_capped{0};  // task_loop_capped
 
 // The last frames, for the word about a long one: the main thread fills
@@ -138,15 +128,16 @@ std::atomic<u64> g_capped{0};  // task_loop_capped
 constexpr u64 kRing = 64;
 struct Frame {
     std::atomic<u64> end{0}, length{0};
-    std::atomic<u32> ticks[kTaskGroups + 1];  // in 16s, so that a long one fits
+    std::atomic<u32> ticks[kTaskEntries];  // in 16s, so that a long one fits
 };
 Frame g_ring[kRing];
 
 // The frame being walked: the main thread's alone.
 u32 g_ids[kTaskGroups];  // the groups' ids, from the game's table
 int g_last_group = 0;    // the last one found: the next is most often its neighbour
-u64 g_walk_end = 0;      // the frame before's
-u64 g_now[kTaskGroups + 1];  // this frame's ticks
+u64 g_now[kTaskEntries];  // this frame's ticks
+u64 g_walk_end = 0;       // the end of the frame before, and g_capped then
+u64 g_capped_then = 0;
 
 const std::atomic<u64>* g_waits = nullptr;  // host/frame_stats.h's three counters of the main thread's waits
 u64 g_tsc0 = 0;
@@ -178,55 +169,70 @@ int group_of(u32 id) {
             if (g_ids[g] == id) return g_last_group = g;
         }
     }
-    return kOther;
+    return kTaskOthers;
 }
 
-// The walk has ended: into the totals and the ring. `capped`: of it, the
-// frame cap's wait.
-void end_frame(u64 begin, u64 end, u64 capped) {
-    const u64 n = g_frames.load(std::memory_order_relaxed), length = end - begin - std::min(capped, end - begin);
+inline u64 less(u64 a, u64 b) { return a - std::min(a, b); }
+
+// From the clock's start to now, without the frame cap's wait in between.
+struct Clock {
+    u64 t0 = __rdtsc(), c0 = g_capped.load(std::memory_order_relaxed);
+    u64 ticks() const { return less(__rdtsc() - t0, g_capped.load(std::memory_order_relaxed) - c0); }
+};
+
+// The walk has ended: it took `walk` ticks, and the way to it from the end of
+// the one before `between` and the callbacks' `called`. What no group and no
+// callback of the walk took is the list's own. Into the totals and the ring.
+void end_frame(u64 between, u64 called, u64 walk) {
+    const u64 n = g_frames.load(std::memory_order_relaxed), length = between + called + walk;
+    u64 in_walk = g_now[kTaskCalls] - called;
+    for (int g = 0; g <= kTaskOthers; ++g) in_walk += g_now[g];
+    g_now[kTaskList] = less(walk, in_walk);
+    g_now[kTaskBetween] = between;
     Frame& f = g_ring[n % kRing];
-    f.end.store(end, std::memory_order_relaxed);
+    f.end.store(__rdtsc(), std::memory_order_relaxed);
     f.length.store(length, std::memory_order_relaxed);
-    u64 in_groups = 0;
-    for (int g = 0; g <= kTaskGroups; ++g) {
+    for (int g = 0; g < kTaskEntries; ++g) {
         const u64 t = g_now[g];
-        in_groups += t;
         f.ticks[g].store(static_cast<u32>(t >> 4), std::memory_order_relaxed);
         if (!t) continue;
-        Group& s = g_groups[g];
+        Entry& s = g_entries[g];
         add(s.ticks, t);
         if (t > s.longest.load(std::memory_order_relaxed)) s.longest.store(t, std::memory_order_relaxed);
         g_now[g] = 0;
     }
-    add(g_walk_ticks, length - std::min(in_groups, length));
-    if (g_walk_end) add(g_between, begin - std::min(g_walk_end, begin));
-    g_walk_end = end;
+    g_walk_end = f.end.load(std::memory_order_relaxed);
+    g_capped_then = g_capped.load(std::memory_order_relaxed);
     g_frames.store(n + 1, std::memory_order_release);
 }
 
-// The group the walk is in: its hooks, and its time from its first hook to
-// its last, without the frame cap's wait.
+// The group the walk is in: the points before and after it, and its time
+// between them.
 struct InGroup {
     int group = -1;
-    u64 t0 = 0, w0 = 0, c0 = 0, tasks = 0;
+    u64 w0 = 0, tasks = 0;
+    Clock clock;
+    void point(u32 after) {
+        if (!g_points[group][after].load(std::memory_order_relaxed)) return;
+        const Clock call;
+        g_point(static_cast<u32>(group), after, load<u32>(game_address(kFrameStep)));
+        g_now[kTaskCalls] += call.ticks();
+    }
     void enter(u32 id) {
         if (id == 0) return;  // an empty entry
         group = group_of(id);
-        t0 = __rdtsc();
+        point(0);
         w0 = waited_ns();
-        c0 = g_capped.load(std::memory_order_relaxed);
         tasks = 0;
-        if (const Hook* h = g_hooks[group][0].load(std::memory_order_acquire)) g_run_hooks(h);
+        clock = Clock();
     }
     void leave() {
         if (group < 0) return;
-        if (const Hook* h = g_hooks[group][1].load(std::memory_order_acquire)) g_run_hooks(h);
-        Group& s = g_groups[group];
+        g_now[group] += clock.ticks();
+        Entry& s = g_entries[group];
         if (tasks) add(s.tasks, tasks);
         if (const u64 w = waited_ns() - w0) add(s.waited, w);
-        const u64 t = __rdtsc() - t0, capped = g_capped.load(std::memory_order_relaxed) - c0;
-        g_now[group] += t - std::min(capped, t);
+        point(1);
         group = -1;
     }
 };
@@ -316,7 +322,9 @@ DECOMP_LEAF void task_walk(Walk* walk, const s32* runner) {
     if (*runner != 0) return g_original(walk, runner);
     Timeline* t = reinterpret_cast<Timeline*>(static_cast<std::uintptr_t>(walk->timeline));
     if (walk->last >= 0 && t->at > walk->last) return;
-    const u64 begin = __rdtsc(), capped = g_capped.load(std::memory_order_relaxed);
+    const u64 called = g_now[kTaskCalls];
+    const u64 since = g_walk_end ? less(__rdtsc() - g_walk_end, g_capped.load(std::memory_order_relaxed) - g_capped_then) : 0;
+    const Clock clock;
     InGroup in;
     s32 entry = -1;
     u32 id = 0, how = 0;
@@ -347,11 +355,11 @@ DECOMP_LEAF void task_walk(Walk* walk, const s32* runner) {
         at = advance(t);
     }
     in.leave();
-    end_frame(begin, __rdtsc(), g_capped.load(std::memory_order_relaxed) - capped);
+    end_frame(less(since, called), called, clock.ticks());
 }
 
-GUEST_ABI void run_hooks(const Hook* first) {
-    for (const Hook* h = first; h; h = h->next) h->fn(h->user);
+GUEST_ABI void point(u32 group, u32 after, u32 step) {
+    if (const TaskPointFn fn = g_point_fn.load(std::memory_order_acquire)) fn(static_cast<int>(group), after != 0, std::bit_cast<float>(step));
 }
 
 // ---- The reports ---------------------------------------------------------------
@@ -361,22 +369,22 @@ double ticks_per_ms() {
     return ms > 0 ? static_cast<double>(__rdtsc() - g_tsc0) / ms : 1;
 }
 
-// "TaskLineIdx_InGame_MoveMapStep" is MoveMapStep to a reader.
-std::string short_name(int g) {
-    if (g >= kTaskGroups) return "others";
-    std::string n = bb::SPRJ_TASK_GROUP_NAMES[g];
-    for (const char* lead : {"TaskLineIdx_InGame_", "TaskLineIdx_"})
-        if (n.rfind(lead, 0) == 0) return n.substr(std::char_traits<char>::length(lead));
-    return n;
+const char* entry_name(int g) {
+    return g < kTaskGroups     ? task_group_name(g)
+           : g == kTaskCalls   ? "plugins' callbacks"
+           : g == kTaskBetween ? "between two frames"
+           : g == kTaskList    ? "the list itself"
+                               : "others";
 }
 
 void report() {
     TaskLoopTotals t;
     if (!task_loop_totals(&t) || !t.frames) return;
     const double n = static_cast<double>(t.frames);
-    host_log("decomp: the main loop by task group, ms a frame over %llu frames: %s; the list itself %.3f, between two frames %.3f; "
-             "the frame cap's wait %.2f",
-             static_cast<ull>(t.frames), task_loop_most({}, t, 12).c_str(), t.walk / n, t.between / n, t.capped / n);
+    double all = 0;
+    for (const double ms : t.ms) all += ms;
+    host_log("decomp: the main loop by task group, ms a frame over %llu frames: %.2f, of it %s; the list itself %.4f; the frame cap's wait %.2f",
+             static_cast<ull>(t.frames), all / n, task_loop_most({}, t, 12).c_str(), t.ms[kTaskList] / n, t.capped / n);
 }
 
 }  // namespace
@@ -385,32 +393,30 @@ bool task_loop_totals(TaskLoopTotals* out) {
     if (decomp_placed("sub_143d040") != 1) return false;
     const double k = 1 / ticks_per_ms();
     out->frames = g_frames.load(std::memory_order_acquire);
-    for (int g = 0; g <= kTaskGroups; ++g) {
-        const Group& s = g_groups[g];
+    for (int g = 0; g < kTaskEntries; ++g) {
+        const Entry& s = g_entries[g];
         out->tasks[g] = s.tasks.load(std::memory_order_relaxed);
         out->ms[g] = static_cast<double>(s.ticks.load(std::memory_order_relaxed)) * k;
         out->waited[g] = static_cast<double>(s.waited.load(std::memory_order_relaxed)) / 1e6;
         out->longest[g] = static_cast<double>(s.longest.load(std::memory_order_relaxed)) * k;
     }
     out->capped = static_cast<double>(g_capped.load(std::memory_order_relaxed)) * k;
-    out->walk = static_cast<double>(g_walk_ticks.load(std::memory_order_relaxed)) * k;
-    out->between = static_cast<double>(g_between.load(std::memory_order_relaxed)) * k;
     return true;
 }
 
 std::string task_loop_most(const TaskLoopTotals& from, const TaskLoopTotals& to, int n) {
     if (to.frames <= from.frames) return "";
     const double frames = static_cast<double>(to.frames - from.frames);
-    double ms[kTaskGroups + 1];
-    int order[kTaskGroups + 1];
-    for (int g = 0; g <= kTaskGroups; ++g) order[g] = g, ms[g] = (to.ms[g] - from.ms[g]) / frames;
-    std::sort(order, order + kTaskGroups + 1, [&](int a, int b) { return ms[a] > ms[b]; });
+    double ms[kTaskEntries];
+    int order[kTaskEntries];
+    for (int g = 0; g < kTaskEntries; ++g) order[g] = g, ms[g] = (to.ms[g] - from.ms[g]) / frames;
+    std::sort(order, order + kTaskEntries, [&](int a, int b) { return ms[a] > ms[b]; });
     std::string s;
     char b[48];
-    for (int i = 0; i < n && i <= kTaskGroups && ms[order[i]] >= 0.005; ++i) {
+    for (int i = 0; i < n && i < kTaskEntries && ms[order[i]] >= 0.005; ++i) {
         const int g = order[i];
         std::snprintf(b, sizeof b, " %.2f", ms[g]);
-        s += (s.empty() ? "" : ", ") + short_name(g) + b;
+        s += std::string(s.empty() ? "" : ", ") + entry_name(g) + b;
         if (const double w = (to.waited[g] - from.waited[g]) / frames; w >= 0.005) {
             std::snprintf(b, sizeof b, " (%.2f of it waiting)", w);
             s += b;
@@ -433,9 +439,9 @@ std::string task_loop_longest(double ms) {
     }
     if (!best) return "";
     const auto ticks = [&](int g) { return best->ticks[g].load(std::memory_order_relaxed); };
-    int order[kTaskGroups + 1];
-    for (int g = 0; g <= kTaskGroups; ++g) order[g] = g;
-    std::partial_sort(order, order + 4, order + kTaskGroups + 1, [&](int a, int b) { return ticks(a) > ticks(b); });
+    int order[kTaskEntries];
+    for (int g = 0; g < kTaskEntries; ++g) order[g] = g;
+    std::partial_sort(order, order + 4, order + kTaskEntries, [&](int a, int b) { return ticks(a) > ticks(b); });
     char b[32];
     std::snprintf(b, sizeof b, "%.1f ms", static_cast<double>(longest) / per_ms);
     std::string s = b;
@@ -443,29 +449,23 @@ std::string task_loop_longest(double ms) {
         const double t = static_cast<double>(static_cast<u64>(ticks(order[i])) << 4) / per_ms;
         if (t < 0.05) break;
         std::snprintf(b, sizeof b, " %.1f", t);
-        s += (i ? ", " : ": ") + short_name(order[i]) + b;
+        s += std::string(i ? ", " : ": ") + entry_name(order[i]) + b;
     }
     return s;
 }
 
 void task_loop_capped(std::uint64_t ticks) { add(g_capped, ticks); }
+void task_loop_called(std::uint64_t ticks) { g_now[kTaskCalls] += ticks; }
 
-bool task_loop_hook(int group, bool after, void (*fn)(void* user), void* user) {
-    if (group < 0 || group >= kTaskGroups || !fn || decomp_placed("sub_143d040") != 1) return false;
-    static std::mutex mu;
-    std::lock_guard<std::mutex> lock(mu);
-    // In the order they were asked for: the new one at the end of a list the
-    // main thread may be walking, made whole and put in place at once.
-    std::vector<const Hook*> have;
-    for (const Hook* h = g_hooks[group][after].load(std::memory_order_acquire); h; h = h->next) have.push_back(h);
-    const Hook* first = new Hook{fn, user, nullptr};
-    for (std::size_t i = have.size(); i-- > 0;) first = new Hook{have[i]->fn, have[i]->user, first};
-    g_hooks[group][after].store(first, std::memory_order_release);
+void task_loop_points(TaskPointFn fn) { g_point_fn.store(fn, std::memory_order_release); }
+bool task_loop_point(int group, bool after, bool on) {
+    if (group < 0 || group >= kTaskGroups || decomp_placed("sub_143d040") != 1) return false;
+    g_points[group][after].store(on, std::memory_order_release);
     return true;
 }
 
 void decomp_task_runner_add() {
-    g_run_hooks = reinterpret_cast<RunFn>(thunk_wrap(reinterpret_cast<void*>(&run_hooks)));
+    g_point = reinterpret_cast<PointFn>(thunk_wrap(reinterpret_cast<void*>(&point)));
     g_waits = main_thread_waited_counters();
     g_tsc0 = __rdtsc();
     g_t0 = std::chrono::steady_clock::now();
