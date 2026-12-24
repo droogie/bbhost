@@ -1760,14 +1760,18 @@ GUEST_ABI int hle_pad_read(int handle, std::uint8_t* st) {
         const HostSettings& hs = host_settings_ref();  // the snapshot as published: no copy, no lock
         const bool want = hs.mouse_camera && !host_options_open() && !ingame_menu_open() &&
                           !menu_pointer_in_menu() && !host_text_entry_open() && !plugin_panel_shown();
-        // What the follow camera turns by, and whether its own turns as the
-        // character moves are held (Camera auto-rotate): Off holds them with
+        // What the follow camera turns by, and which of its own turns are
+        // held. Those as the character moves (Camera auto-rotate): Off holds them with
         // every device; "KB&M only" while the keyboard and mouse were
         // used last and the mouse turns the camera - a controller picked up
-        // gives the game's camera back (engine/mouse_camera.h); On never.
-        mouse_camera_publish(hs.mouse_sens, hs.mouse_invert_x, hs.mouse_invert_y,
-                             hs.cam_auto_rotate == 0 ||
-                                 (hs.cam_auto_rotate == 2 && hs.mouse_camera && host_input_device() == InputDevice::KeyboardMouse));
+        // gives the game's camera back (engine/mouse_camera.h); On never. The
+        // turn away from walls goes with them unless its own setting says.
+        MouseCameraHold hold;
+        hold.auto_rotation = hs.cam_auto_rotate == 0 ||
+                             (hs.cam_auto_rotate == 2 && hs.mouse_camera && host_input_device() == InputDevice::KeyboardMouse);
+        hold.wall_turn = hs.cam_avoid_walls == 2 ? hold.auto_rotation : hs.cam_avoid_walls == 0;
+        hold.recentre = !hs.cam_recentre;
+        mouse_camera_publish(hs.mouse_sens, hs.mouse_invert_x, hs.mouse_invert_y, hold);
         frame_rate_step::g_camera_chase.store(hs.cam_chase, std::memory_order_relaxed);
         if (want != host_mouse_relative()) {
             host_mouse_set_relative(want);

@@ -83,10 +83,22 @@ inline std::atomic<std::uint64_t> g_counts{0};
 enum : std::uint32_t {
     kInvertX = 1,
     kInvertY = 2,
-    // The camera's own turns are held: the last input was the keyboard and
-    // mouse, the mouse turns the camera, and the auto-rotation setting is off.
+    // The camera's own turns are held (Camera auto-rotate): it does not follow
+    // the character round, nor does the pitch return's weight ramp down.
     kHoldAutoRotation = 4,
+    // Nor does it turn away from walls (Camera avoids walls).
+    kHoldWallTurn = 8,
+    // What the community patch leaves out, in our update only - the game's own
+    // and a compare run's do not have it (kInGameToo): with auto-rotation held,
+    // the right stick turns the angles the camera has instead of ones read back
+    // from where it trails, the pitch leaning with a slope or a run is not taken
+    // for the player's, and the return's weight keeps to free play, so lock-on
+    // and the recentre move as smoothly as the game's.
+    kSteadyHold = 16,
+    // The lock-on button without a target leaves the camera where it is.
+    kNoRecentre = 32,
 };
+inline constexpr std::uint32_t kInGameToo = kInvertX | kInvertY | kHoldAutoRotation | kHoldWallTurn;
 inline std::atomic<std::uint32_t> g_degrees_per_count{0};
 inline std::atomic<std::uint32_t> g_flags{0};
 
@@ -95,7 +107,7 @@ inline std::atomic<std::uint32_t> g_flags{0};
 struct Frame {
     float dx = 0.0f, dy = 0.0f;
     bool free_before = false;
-    bool hold = false;  // auto-rotation held in this update (kHoldAutoRotation as it began)
+    std::uint32_t flags = 0;  // g_flags as this update began: what it holds
 };
 inline Frame g_frame;
 
@@ -131,6 +143,11 @@ inline constexpr std::uint8_t kNop9[9] = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x
 // holds no turn of the camera's own, only R3's recentre. The patch's own nops
 // at it are still mirrored where a player applied them.
 inline constexpr unsigned kHeldWithMouse = 0b1101;
+// Those of them `flags` holds, a bit a site.
+inline constexpr unsigned held_sites(std::uint32_t flags) {
+    return ((flags & kHoldAutoRotation) ? 0b0101u : 0u) | ((flags & kHoldWallTurn) ? 0b1000u : 0u);
+}
+static_assert(held_sites(kHoldAutoRotation | kHoldWallTurn) == kHeldWithMouse);
 
 // Every camera update, first: this update's counts.
 inline void begin_update() {
@@ -139,8 +156,8 @@ inline void begin_update() {
     unpack(g_counts.exchange(0, std::memory_order_acq_rel), dx, dy);
     g_frame.dx = dx;
     g_frame.dy = dy;
-    g_frame.hold = (g_flags.load(std::memory_order_relaxed) & kHoldAutoRotation) != 0;
-    if (g_frame.hold) g_held.fetch_add(1, std::memory_order_relaxed);
+    g_frame.flags = g_flags.load(std::memory_order_relaxed);
+    if (g_frame.flags & kHoldAutoRotation) g_held.fetch_add(1, std::memory_order_relaxed);
     g_frame.free_before = __atomic_load_n(&bb_mouse_camera_free_now, __ATOMIC_RELAXED) != 0;
     __atomic_store_n(&bb_mouse_camera_free_now, 0, __ATOMIC_RELAXED);
     if (!g_frame.free_before) {
@@ -152,9 +169,9 @@ inline void begin_update() {
 // The free camera ran in this update.
 inline void free_camera_ran() { __atomic_store_n(&bb_mouse_camera_free_now, 1, __ATOMIC_RELAXED); }
 
-// Whether this update holds auto-rotation - fixed when it began, whatever the
-// pad read publishes meanwhile.
-inline bool held() { return g_frame.hold; }
+// What this update holds - fixed when it began, whatever the pad read
+// publishes meanwhile.
+inline std::uint32_t frame_flags() { return g_frame.flags; }
 
 // DS3's step, after the stick has turned the free camera: when the stick has
 // not, the pitch and yaw turn by this update's counts - an angle a count, no
