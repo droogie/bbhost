@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 
 namespace draw_runs {
@@ -60,6 +61,14 @@ const Held* held(const Source& s, std::uint32_t turn) {
 }
 
 }  // namespace
+
+int mutant() {
+    static const int m = [] {
+        const char* const e = std::getenv("BBHOST_MESH_RUNS_MUTANT");
+        return e ? std::atoi(e) : 0;
+    }();
+    return m;
+}
 
 bool cut(const Draw& d, Cut& out) {
     Tally& t = tally();
@@ -117,7 +126,10 @@ bool cut(const Draw& d, Cut& out) {
     vertex_affine::Planes sides[mesh_runs::kMostParts];
     for (std::size_t k = 0; k < runs->parts.size(); ++k) {
         vertex_affine::Matrix m;
-        if (!vertex_affine::evaluate(*r, bytes, runs->parts[k], m) || !vertex_affine::planes(m, runs->reach, sides[k])) return whole(kNumbers);
+        if (!vertex_affine::evaluate(*r, bytes, runs->parts[k], m)) return whole(kNumbers);
+        if (mutant() == 1)
+            for (float& w : m.at[3]) w *= 0.8f;
+        if (!vertex_affine::planes(m, runs->reach, sides[k])) return whole(kNumbers);
     }
     mesh_runs::keep(*runs, sides, d.base, out.ranges);
     std::uint32_t kept = 0;

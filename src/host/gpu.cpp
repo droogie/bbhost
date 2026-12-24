@@ -5816,6 +5816,7 @@ bool init_locked() {
                      stages, subp.supportedOperations);
         }
     }
+    bool multi_draw = false;  // VK_EXT_multi_draw, asked for with BBHOST_MESH_RUNS
     {
         // Shader-level compile paths: D3D11 titles compile
         // each stage once when it is created and keep state separate; these are
@@ -5871,6 +5872,21 @@ bool init_locked() {
             g.vrs = qr.pipelineFragmentShadingRate && !(e && e[0] == '0');
             g.vrs_depth_writes = pr.fragmentShadingRateWithShaderDepthStencilWrites == VK_TRUE;
             g.vrs_sample_mask = pr.fragmentShadingRateWithShaderSampleMask == VK_TRUE;
+        }
+        // The world's meshes drawn without what of them is off the screen (host/draw_runs.h; BBHOST_MESH_RUNS=1, =2 checked):
+        // what is left of a mesh is several ranges of its indices, drawn in one call where the device can.
+        if (const char* e = std::getenv("BBHOST_MESH_RUNS")) g.mesh_runs = e[0] == '1' ? 1 : e[0] == '2' ? 2 : 0;
+        if (g.mesh_runs && has("VK_EXT_multi_draw")) {
+            VkPhysicalDeviceMultiDrawFeaturesEXT qm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT};
+            VkPhysicalDeviceFeatures2 qf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            qf.pNext = &qm;
+            vkGetPhysicalDeviceFeatures2(g.phys, &qf);
+            VkPhysicalDeviceMultiDrawPropertiesEXT pm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 qp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            qp.pNext = &pm;
+            vkGetPhysicalDeviceProperties2(g.phys, &qp);
+            const char* e = std::getenv("BBHOST_MULTI_DRAW");
+            multi_draw = qm.multiDraw && pm.maxMultiDrawCount >= draw_runs::kMostRanges && !(e && e[0] == '0');
         }
         // GL's clip space (PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF clear: z clipped at
         // -w, not 0 - the point lights' cube shadows' casters): VK_EXT_depth_clip_control's
@@ -6029,6 +6045,7 @@ bool init_locked() {
     }
     if (g.dynamic_depth_clamp) dext.push_back("VK_EXT_extended_dynamic_state3");
     if (g.vrs) dext.push_back("VK_KHR_fragment_shading_rate");
+    if (multi_draw) dext.push_back("VK_EXT_multi_draw");
     if (g.has_depth_clip_control) dext.push_back("VK_EXT_depth_clip_control");
     if (g.compute_derivatives) dext.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
     if (g_want_present && has_swapchain) {
@@ -6096,6 +6113,12 @@ bool init_locked() {
     if (g.vrs) {
         fvrs.pNext = f13.pNext;
         f13.pNext = &fvrs;
+    }
+    VkPhysicalDeviceMultiDrawFeaturesEXT fmulti{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT};
+    fmulti.multiDraw = VK_TRUE;
+    if (multi_draw) {
+        fmulti.pNext = f13.pNext;
+        f13.pNext = &fmulti;
     }
     VkPhysicalDeviceDepthClipControlFeaturesEXT fdcc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
     fdcc.depthClipControl = VK_TRUE;
@@ -6220,6 +6243,7 @@ bool init_locked() {
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     f12.pNext = &f13;
     f12.bufferDeviceAddress = VK_TRUE;
+    f12.hostQueryReset = g.mesh_runs == 2;  // (draw_runs_check.cpp's queries; required by Vulkan 1.2)
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f2.pNext = &f12;
     f2.features.shaderInt64 = VK_TRUE;
@@ -6539,6 +6563,12 @@ bool init_locked() {
     host_log("gpu: variable-rate shading %s (Effects shading Half%s%s)", g.vrs ? "on, the pipeline rate per draw" : "not offered",
              g.vrs ? (g.vrs_depth_writes ? "; with depth-writing shaders too" : "; never with a depth-writing shader") : " runs Full",
              g.vrs ? (g.vrs_sample_mask ? ", and with the sample mask" : ", never with the sample mask") : "");
+    if (g.device && multi_draw)
+        g.cmd_draw_multi_indexed = reinterpret_cast<PFN_vkCmdDrawMultiIndexedEXT>(vkGetDeviceProcAddr(g.device, "vkCmdDrawMultiIndexedEXT"));
+    if (g.mesh_runs)
+        host_log("gpu: the world's meshes drawn without what of them is off the screen (BBHOST_MESH_RUNS=%d%s), the rest of one %s", g.mesh_runs,
+                 g.mesh_runs == 2 ? ": and checked" : "",
+                 g.cmd_draw_multi_indexed ? "in one call (VK_EXT_multi_draw)" : "in a call a range (no VK_EXT_multi_draw, or BBHOST_MULTI_DRAW=0)");
     if (g.device == VK_NULL_HANDLE) {
         host_log("gpu: device creation failed (needs Vulkan 1.3 dynamic rendering, bufferDeviceAddress, shaderInt64, geometry shaders, host memory import)");
         return false;

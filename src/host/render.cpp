@@ -54,6 +54,9 @@
 #include "host/shader_overrides.h"
 #include "host/translation_cache.h"
 #include "host/vertex_plan.h"
+#include "host/home_bytes.h"
+#include "host/mesh_table.h"
+#include "host/recipe_table.h"
 
 #include "host/cb_proof.h"
 #include "host/gxvk.h"
@@ -685,6 +688,9 @@ struct GfxPipeline {
     // whether its Vulkan pipeline was the one the manifest built at the start.
     std::shared_ptr<struct PipelineRecipe> recipe;
     bool prebuilt = false;
+    // Where its vertex stage puts a mesh (host/recipe_table.h), by the shape of a draw: made by the first draw that asks
+    // (runs_stage_of), on whichever thread, and never given back.
+    recipe_table::Stage* runs_stage = nullptr;
 };
 std::unordered_map<std::uint64_t, GfxPipeline> g_gfx;  // never erased, so references to pipelines stay valid
 
@@ -860,6 +866,9 @@ std::atomic<std::uint64_t> g_vertex_input_draws{0}, g_vertex_input_kept{0}, g_ve
 std::atomic<std::uint64_t> g_vertex_version_records{0};  // records a copy version held, bound there (not the mirrors' stale page)
 std::atomic<std::uint64_t> g_vertex_tables_with_input{0};  // vertex-input draws whose vertex shader still reads the table
 std::atomic<std::uint64_t> g_vertex_staged_records{0};  // plan_vertex_input: records copied into device memory for their draw
+// Draws of the pool whose mesh was cut down to what may be on the screen (cut_draw), spliced; and of them drawn whole after
+// all, a buffer they rested on holding other bytes at the draw's place than at its commit.
+std::atomic<std::uint64_t> g_cut_spliced{0}, g_cut_whole{0};
 // plan_vertex_input: records in host memory whose extent stopped at the end of
 // their GX buffer, and of those the ones the mirrors then kept (BBHOST_VERTEX_CLAMP).
 std::atomic<std::uint64_t> g_vertex_records_clamped{0}, g_vertex_clamped_mirrored{0};
@@ -4296,6 +4305,7 @@ struct VertexInputPlan {
     // By element: the guest address it reads at vertex 0 (a binding's va is its lowest element's, and a binding may hold
     // elements of several records copied side by side: RunDigest's vertex input).
     std::uint64_t el_va[16] = {};
+    std::uint32_t handle[16] = {};  // by element: the GX buffer it is bound from (host/gxvk.h), where `served` is kServedHandle
 };
 // BBHOST_SLOW_DIAG=1 (a diagnostic, off by default): where each draw's
 // vertex elements and indices are read from - by what served them, and so
@@ -16718,6 +16728,18 @@ void report_walk_census_locked() {
 // and those whose light block was not found (drawn with none: nothing).
 std::atomic<std::uint64_t> g_onepass_faced{0}, g_onepass_unfaced{0};
 
+// The exit report's lines on the world's meshes drawn without what of them is off the screen (host/draw_runs.h).
+void mesh_runs_report() {
+    for (const std::string& line : {draw_runs::report(), mesh_table::report(), recipe_table::report(), left_out_report()})
+        if (!line.empty()) host_log("render: %s", line.c_str());
+    const home_bytes::Counts h = home_bytes::counts();
+    using ull = unsigned long long;
+    host_log("render: what the constant buffers' homes hold, kept for the CPU: %llu of %llu changes taken (%llu MiB), %llu KiB kept; read %llu "
+             "times, not known %llu; draws cut by them ahead of their place %llu, drawn whole there after all %llu",
+             static_cast<ull>(h.taken), static_cast<ull>(h.changes), static_cast<ull>(h.taken_bytes >> 20), static_cast<ull>(h.kept_bytes >> 10),
+             static_cast<ull>(h.reads), static_cast<ull>(h.unknown), static_cast<ull>(g_cut_spliced.load()), static_cast<ull>(g_cut_whole.load()));
+}
+
 void render_report() {
     cross_vendor_report();
     ::publish_memo_report();
@@ -16739,6 +16761,7 @@ void render_report() {
     }
     cb_proof::report();
     cb_census::report();
+    if (g.mesh_runs) mesh_runs_report();
     if (g.cb_uniform_dwords) {
         const auto [uniform_draws, uniform_bindings] = uniform_counts_sum();
         host_log("render: constant buffers as uniform buffers: %llu draws pushed %llu of them; %llu copied onto the %llu-byte step from "
@@ -20004,8 +20027,13 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                            std::vector<VkDescriptorBufferInfo>& infos, const GxStageRecords* gx = nullptr, bool exact = false,
                            std::uint32_t* records = nullptr, std::uint64_t* bases = nullptr, std::uint32_t uniform = 0,
                            VkDescriptorBufferInfo* uniform_infos = nullptr, std::uint32_t* uniform_ok = nullptr,
-                           std::uint64_t* uniform_bases = nullptr) {
+                           std::uint64_t* uniform_bases = nullptr, draw_runs::Source* sources = nullptr) {
     const std::size_t infos_first = infos.size();
+    // `sources` (draw_runs::kMostBuffers of them): where the CPU has the bytes each buffer is bound with, for a draw that may
+    // leave out what of its mesh is off the screen. A buffer nothing is said of is one whose bytes it cannot have.
+    const auto source = [&](std::size_t i, draw_runs::Source::Kind kind, VkDeviceSize bytes, std::uint32_t home, std::uint64_t base) {
+        if (sources && i < draw_runs::kMostBuffers) sources[i] = {kind, static_cast<std::uint32_t>(std::min<VkDeviceSize>(bytes, ~0u)), home, base};
+    };
     struct UniformForms {  // (filled once the loop is done - also past a `continue`)
         const gcn::TranslateResult& meta;
         const gcn::StageParams& params;
@@ -20046,6 +20074,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
     for (std::size_t i = 0; i < meta.buffers.size(); ++i) {
         const gcn::BufferBinding& b = meta.buffers[i];
         VkDescriptorBufferInfo info{g.dummy_ssbo, 0, VK_WHOLE_SIZE};
+        source(i, draw_runs::Source::kUnknown, 0, 0, 0);
         if (b.unread) {  // nothing is reached through it (gs_es_unread_ring): the stand-in, which the layout asks for
             infos.push_back(info);
             params.cb_valid |= 1u << i;
@@ -20211,7 +20240,10 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                 }
                 return false;
             }();
-            if (bound) continue;
+            if (bound) {
+                source(i, draw_runs::Source::kHome, bytes, home_handle, base);  // (with the copy still pending in it, if there is one)
+                continue;
+            }
         }
         int outcome = !base ? kNoBase : (base & 3) || !shape ? kUnaligned : kUnmapped;
         // Past the longest binding the range takes the page table: no one buffer need hold it.
@@ -20341,6 +20373,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             params.cb_valid |= 1u << i;
             params.cb_bias_dw[i] = 0;
             outcome = kBound;
+            source(i, draw_runs::Source::kZero, bytes, 0, 0);
         } else if (loc.buffer || copy_only) {
             // (copy_only: no import - the snapshot below copies the guest bytes;
             // the base's place in an alignment step is the binding's would-be bias.)
@@ -20827,6 +20860,9 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             }
         }
         if (!run_part()) ++outcomes[outcome];
+        // GX's renamed copies, its ring's tables and the middleware's known memory hold these bytes until the GPU is done with
+        // them. (Of other memory the recording's first copy may be what is bound, and the copies' ring is not one to read.)
+        if (outcome == kBound && base && !b.written && !b.pointer && (known || in_heap)) source(i, draw_runs::Source::kMemory, bytes, 0, base);
         if (run_digest_on()) {
             // One in the GX ring (a table GX built, placed apart by a part and
             // in order) by its bytes.
@@ -21472,6 +21508,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
                 p.elements.push_back(ve);
                 // (bound after its buffer's end, the copy holds what the draw recorded and guest memory may be another's)
                 p.served[e] = ended_el[e] ? kServedUnknown : kServedHandle;
+                p.handle[e] = h;
                 bump(g_vtx_by_handle[0]);
                 placed[e] = {gxvk_plan_buffer(va), va, stride, fmt, va};
                 p.el_va[e] = va;
@@ -28291,6 +28328,89 @@ std::string host_gpu_merge_draws_report() {
     return out;
 }
 
+// ---- what of a world mesh is off the screen, left out of its draw (host/draw_runs.h) ----
+namespace {
+
+// Whether the draw is one to ask for: into the G-buffer, one instance of a list of enough triangles, and its vertex stage the
+// game's own and the last before the rasterizer. (Not with an edited shader: a mod's vertex stage may move a mesh as it likes,
+// and its pixel stage may count triangles. Not with a plugin's look, which moves the vertices after the stage has placed them.)
+bool runs_asked(const DrawState& s, const GpuDraw& d) {
+    return s.color[3] && s.depth && (s.depth_control & 6) == 6 && d.index_va && !d.indirect_va && d.instance_count == 1 &&
+           d.index_count >= 3 * mesh_table::kLeast && s.topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && !s.rect && s.vte_cntl == 0x43f && !s.gs &&
+           !s.tess_hw && !t_tess && !hlsl_salted(s) && !look_twin(s.snap_cells);
+}
+
+// At the splice of a draw whose mesh was cut: whether the buffer it rested on still holds the bytes it was cut by.
+bool cut_holds(const draw_runs::Cut::Home& h) { return homes_bytes_hold(h.handle, h.number) || draw_runs::mutant() == 2; }
+
+// The recipes of the vertex stage of `bound`, the variant of `pl` the draw is drawn with. Its constant buffers are numbered
+// as `pl`'s are, each at the binding the variant's layout gives it (as they are pushed, draw_impl).
+recipe_table::Stage* runs_stage_of(GfxPipeline& bound, const GfxPipeline& pl) {
+    std::atomic_ref<recipe_table::Stage*> kept(bound.runs_stage);
+    if (recipe_table::Stage* const there = kept.load(std::memory_order_acquire)) return there;
+    const std::vector<gcn::BufferBinding>& buffers = pl.vs.meta().buffers;
+    std::vector<std::uint32_t> bindings(buffers.size());
+    for (std::size_t k = 0; k < buffers.size(); ++k)
+        bindings[k] = bound.uniform_layout ? gcn::cb_binding_in_layout(buffers, bound.cb_uniform[0], k, gcn::Stage::Vertex) : buffers[k].binding;
+    // (Its words by themselves: what a pipeline's stage names may be another module by the time they are asked for.)
+    const std::shared_ptr<const gcn::TranslateResult> shared = bound.vs.shared;
+    recipe_table::Words words;
+    if (shared) words = [shared] { return hlsl_arithmetic_of(shared->spirv); };
+    else words = [own = bound.vs.own.spirv] { return hlsl_arithmetic_of(own); };
+    recipe_table::Stage* const made = recipe_table::make(std::move(words), std::move(bindings));
+    recipe_table::Stage* there = nullptr;
+    if (kept.compare_exchange_strong(there, made, std::memory_order_acq_rel)) return made;
+    recipe_table::drop(made);
+    return there;
+}
+
+// The call of a draw that asked, cut down to the runs of its mesh that may be on the screen; as it was where that cannot be
+// told. The ranges are this thread's until its next one. `notes`: the pool's draw's, for its splice.
+__attribute__((noinline)) void cut_draw(DrawCall& call, const GpuDraw& d, const GfxPipeline& pl, GfxPipeline& bound, const VertexInputPlan& vi,
+                                        const gcn::StageParams& params, const draw_runs::Source* sources, std::uint32_t index_handle,
+                                        ListNotes* notes) {
+    if (!bound.vs.lifted || bound.vs.reads_no_buffers || bound.tess_hw || bound.tess_native || bound.gs_native || bound.gs_as_vs) return;
+    vertex_affine::Shape shape;
+    static_assert(sizeof(shape.vertex_formats) == sizeof(params.vertex_formats) && sizeof(shape.cb_stride) == sizeof(params.cb_stride) &&
+                  sizeof(shape.cb_w3) == sizeof(params.cb_w3));
+    std::memcpy(shape.vertex_formats, params.vertex_formats, sizeof(shape.vertex_formats));
+    std::memcpy(shape.cb_stride, params.cb_stride, sizeof(shape.cb_stride));
+    std::memcpy(shape.cb_w3, params.cb_w3, sizeof(shape.cb_w3));
+    draw_runs::Element elements[draw_runs::kMostElements];
+    for (std::size_t e = 0; e < vi.elements.size() && e < vi.attributes.size() && e < draw_runs::kMostElements; ++e) {
+        if (vi.served[e] != kServedHandle || vi.elements[e].location != e) continue;
+        const gxvk::BufferEntry* const b = gxvk::entry_at(gxvk::handle_index(vi.handle[e]));
+        if (!b || vi.el_va[e] < b->memory || vi.el_va[e] - b->memory >= b->bytes) continue;
+        elements[e] = {b, static_cast<std::uint32_t>(vi.el_va[e] - b->memory), vi.bindings[vi.attributes[e].binding].stride,
+                       static_cast<std::uint8_t>((vi.elements[e].w3 >> 15) & 0xf), vi.elements[e].packed != 0};
+    }
+    gxvk::BufferEntry* const indices = gxvk::entry_at(gxvk::handle_index(index_handle));
+    if (!indices || d.index_va < indices->memory || d.index_va - indices->memory >= indices->bytes) return;
+    draw_runs::Draw r;
+    r.stage = runs_stage_of(bound, pl);
+    r.shape = &shape;
+    r.constants = sources;
+    r.elements = elements;
+    r.indices = indices;
+    r.at = static_cast<std::uint32_t>(d.index_va - indices->memory);
+    r.count = call.count;
+    r.wide = d.index_type == 1;
+    r.base = call.vertex_offset;
+    static thread_local draw_runs::Cut cut;
+    if (!draw_runs::cut(r, cut)) return;
+    call.cut = true;
+    call.nranges = static_cast<std::uint32_t>(cut.ranges.size());
+    call.ranges = cut.ranges.data();
+    if (g.mesh_runs == 2) call.who = &bound.name;
+    if (notes) {
+        static_assert(sizeof(notes->cut_home) == sizeof(cut.home));
+        notes->ncut_homes = cut.homes;
+        std::memcpy(notes->cut_home, cut.home, sizeof(cut.home));
+    }
+}
+
+}  // namespace
+
 static bool draw_impl(const GpuDraw& d) {
     g_draw_dummies = 0;  // the draw record takes the count of this draw's
     t_draw_pipeline = nullptr;
@@ -30216,6 +30336,11 @@ static bool draw_impl(const GpuDraw& d) {
 
     int reused_way[2] = {-1, -1};
     std::uint32_t stage_named[2] = {0, 0};  // user-data dwords each stage built from GX
+    // What of a world mesh is off the screen is left out (host/draw_runs.h): asked of the draw below, with what its vertex
+    // stage's constant buffers are bound with; null: the draw does not ask. And the buffer its indices are bound from.
+    static thread_local draw_runs::Source t_run_sources[draw_runs::kMostBuffers];
+    draw_runs::Source* run_sources = g.mesh_runs && use_vertex_input && !(part && !run->list) && runs_asked(s, d) ? t_run_sources : nullptr;
+    std::uint32_t run_indices = 0;
     bool camera_draw = false;  // its vertex stage reads the camera's view block (the upscaler's jitter)
     for (int st = 0; st < 2; ++st) {
         const gcn::TranslateResult& meta = st == 0 ? pl.vs.meta() : pl.ps.meta();
@@ -30546,7 +30671,7 @@ static bool draw_impl(const GpuDraw& d) {
         }
         resolve_stage_buffers(meta, params.user_sgpr, params, buffer_infos, onepass_given ? nullptr : gx_stage[st], cb_exact_bindings(), nullptr,
                               gate || camera || velo || census_cb ? gate_bases : nullptr, cb_uniform_cand[st], cb_uniform_infos[st],
-                              &cb_uniform_ok[st], cb_uniform_bases[st]);
+                              &cb_uniform_ok[st], cb_uniform_bases[st], st == 0 ? run_sources : nullptr);
         cb_census::t_stage = cb_census::kOther;
         if (census_cb) {
             t_census_cbs[st] = static_cast<std::uint32_t>(std::min<std::size_t>(meta.buffers.size(), 8));
@@ -31193,6 +31318,7 @@ static bool draw_impl(const GpuDraw& d) {
         // rewrite the stage's params and storage buffers in place (the draw's
         // sets are not bound yet).
         g_skip_rebuilds.fetch_add(1, std::memory_order_relaxed);
+        run_sources = nullptr;  // (its buffers are resolved again: drawn whole)
         std::vector<VkWriteDescriptorSet> rewrites;
         std::vector<VkDescriptorImageInfo> rewrite_infos;
         rewrite_infos.reserve(2 * image_writes + 4);
@@ -32594,6 +32720,7 @@ static bool draw_impl(const GpuDraw& d) {
                 if (gxvk_buffers_bind_mode()) {
                     loc = hl;
                     by_handle = true;
+                    run_indices = index_handle;
                 }
             }
         }
@@ -32874,6 +33001,8 @@ static bool draw_impl(const GpuDraw& d) {
         glitch_draw_locked(call);
         occlusion_draw_locked(call, count_vk, bind_vk);
         if (digest) run_digest_call(call);
+        if (run_sources && run_indices && !call.query_pool && !call.query_pipeline && !keep_back && !for_both && !stage_params[0].lds_address)
+            cut_draw(call, d, pl, *bind_pl, vertex_input, stage_params[0], run_sources, run_indices, run && run->list ? run->list : nullptr);
         t_elide_drawn = true;
         put_call(call);
         if (bind_pl->np_delta && nativeplus::delta_wanted()) cmds.second_draw(bind_pl->np_delta, bind_vk, call);
@@ -34929,7 +35058,12 @@ bool host_gpu_splice(std::uint64_t id) {
         alloc_params_slot_locked(n.params.p[k], out);
         offsets[k] = static_cast<std::uint32_t>(out.offset);
     }
-    recorder_splice_list_packet(n.packet_index, id, offsets, n.params.n);
+    // Its mesh was cut by what buffers held as it was committed: whole, where one of them has been written since.
+    bool whole = false;
+    for (std::uint32_t k = 0; k < n.ncut_homes && !whole; ++k) whole = !cut_holds(n.cut_home[k]);
+    if (n.ncut_homes) bump(g_cut_spliced);
+    if (whole) bump(g_cut_whole);
+    recorder_splice_list_packet(n.packet_index, id, offsets, n.params.n, whole);
     if (n.place.any) frame_place_note_locked(n.place);
     call_frame_note(n.call_frame, 1);
     // Staged rings: what of its segments' laps this draw reads and has not gone across goes with this recording.
@@ -35366,6 +35500,11 @@ struct Segment {
     };
     std::vector<Set> sets;
     std::vector<std::uint32_t> homes;
+    struct CutHome {
+        std::uint32_t member;
+        draw_runs::Cut::Home home;
+    };
+    std::vector<CutHome> cut_homes;  // the homes the members whose mesh was cut rest on (ListNotes::cut_home), member by member
     std::vector<std::pair<std::uint32_t, std::uint64_t>> cb_segs, pr_segs;  // the list arena's and the params region's segments, laps
     std::vector<std::uint64_t> cb_ends;  // how far into each of cb_segs the members' copies reach (staged rings)
     std::vector<ListNotes::Fill> fills;  // the members' dynamic buffers' ranges, filled at the splice (vertex data as recorded)
@@ -35673,6 +35812,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     sg.views.clear();
     sg.sets.clear();
     sg.homes.clear();
+    sg.cut_homes.clear();
     sg.cb_segs.clear();
     sg.cb_ends.clear();
     sg.gx_segs.clear();
@@ -35722,6 +35862,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         for (std::uint32_t i = 0; i < ln.nhomes; ++i) {
             if (!seen.find_or_put((4ull << 60) | ln.home[i], v)) sg.homes.push_back(ln.home[i]);
         }
+        for (std::uint32_t i = 0; i < ln.ncut_homes; ++i) sg.cut_homes.push_back({k, ln.cut_home[i]});
         for (std::uint32_t i = 0; i < ln.nsegs; ++i) {
             bool noted = false;
             for (std::size_t j = 0; j < sg.cb_segs.size(); ++j) {
@@ -36024,7 +36165,17 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     // Replayed by the recorder into the command buffer itself, chained.
     static thread_local std::uint64_t index[kSegMost];
     for (std::uint32_t k = 0; k < sg.count; ++k) index[k] = sg.ids[k] & (kListCommits - 1);
-    recorder_splice_list_run(index, sg.ids, sg.dyn, sg.count);
+    // (As host_gpu_splice: a member whose mesh was cut by bytes that are others by now is drawn whole.)
+    static thread_local bool whole[kSegMost];
+    std::fill_n(whole, sg.count, false);
+    for (std::size_t j = 0; j < sg.cut_homes.size(); ++j) {
+        const Segment::CutHome& c = sg.cut_homes[j];
+        if (!j || sg.cut_homes[j - 1].member != c.member) bump(g_cut_spliced);
+        if (whole[c.member] || cut_holds(c.home)) continue;
+        whole[c.member] = true;
+        bump(g_cut_whole);
+    }
+    recorder_splice_list_run(index, sg.ids, sg.dyn, whole, sg.count);
     // Staged rings: what of each segment's lap the members read and has not gone across goes with this recording.
     for (std::size_t j = 0; j < sg.cb_segs.size(); ++j)
         staged_note_arena(g_list_arena.base, ListCbArena::kSegment, sg.cb_segs[j].first, sg.cb_segs[j].second, sg.cb_ends[j]);

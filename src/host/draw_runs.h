@@ -69,6 +69,10 @@ struct Cut {
 // (host/cache_rw.h), on whichever thread.
 bool cut(const Draw& d, Cut& out);
 
+// BBHOST_MESH_RUNS_MUTANT, a planted mistake for BBHOST_MESH_RUNS=2 to find: 1, the screen's sides at four fifths of its half
+// width and height; 2, a draw worked out ahead is not asked at its place whether its homes still hold the same. 0: none.
+int mutant();
+
 struct Counts {
     std::uint64_t asked = 0, triangles = 0;                // draws, and what they have
     std::uint64_t cut = 0, nothing = 0, left_out = 0;      // of which some runs were left out, all of them; triangles left out

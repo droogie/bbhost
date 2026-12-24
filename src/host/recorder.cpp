@@ -257,6 +257,7 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
     VkDeviceSize vb_stride[kMaxVertexBindings] = {};
     DrawCall call{};
     bool draw = false;
+    std::vector<mesh_runs::Range> ranges;  // the call's (DrawCall::ranges)
     // Native+: the draw again with this pipeline, then second_restore bound back (DrawCmds::second_draw).
     VkPipeline second = VK_NULL_HANDLE, second_restore = VK_NULL_HANDLE;
     // AMD's buffer markers just before the draw, on a start after a lost
@@ -311,6 +312,8 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
         pushes = 0;
         vertex_buffers = 0;
         vb_strides = false;
+        // (There are 16 thousand list packets: each keeps room for a short list, a long one's goes back.)
+        if (ranges.capacity() > 32) std::vector<mesh_runs::Range>().swap(ranges);
     }
 };
 
@@ -685,8 +688,9 @@ std::uint64_t extent_word(const VkRect2D& r) { return static_cast<std::uint64_t>
 // params blocks' places in the pool's region (the packets keep their block
 // indices: one that falls back is spliced as before). Nothing in the packet is
 // written: it may be replayed again.
+// `whole`: its draw is drawn whole, cut or not.
 void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev = nullptr, const std::uint32_t* dyn = nullptr,
-                   const std::uint32_t* prev_dyn = nullptr) {
+                   const std::uint32_t* prev_dyn = nullptr, bool whole = false) {
     const std::uint32_t* const p_dyn = dyn ? dyn : p.dynamic;
     const std::uint32_t* const q_dyn = prev ? (prev_dyn ? prev_dyn : prev->dynamic) : nullptr;
     if (!p.taken_writes.empty()) {
@@ -804,8 +808,17 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev = 
         if (skipped) g_list_binds_skipped.fetch_add(skipped, std::memory_order_relaxed);
     }
     if (p.marker) gpu_write_markers(cmd, p.marker_value);
-    if (p.draw) record_draw_call(cmd, p.call);
-    if (p.draw && p.second) record_second_draw(cmd, p.second, p.second_restore, p.call);
+    if (p.draw) {
+        DrawCall all;
+        const DrawCall* call = &p.call;
+        if (whole && call->cut) {
+            all = p.call;
+            all.cut = false;
+            call = &all;
+        }
+        record_draw_call(cmd, *call);
+        if (p.second) record_second_draw(cmd, p.second, p.second_restore, *call);
+    }
     if (p.marker && p.draw && g.cmd_buffer_marker) {  // (host/gpu_markers.h: the ops after it are noted as after it)
         t_after = p.marker_value;
         trace_mark(p.marker_value);
@@ -901,7 +914,7 @@ void replay_block(const Block& b) {
             const auto* r = reinterpret_cast<const stream::ListDraw*>(p);
             op_marker(cmd, Op::kListDraw, r->index, r->id);
             const DrawPacket* const prev = r->chained && t_list_prev ? t_list_prev : nullptr;
-            replay_packet(g_list_packets[r->index], cmd, prev);
+            replay_packet(g_list_packets[r->index], cmd, prev, nullptr, nullptr, r->whole != 0);
             t_list_held.replayed(r->index, r->id, list_publish);  // (the packet before it is no one's `prev` now)
             t_list_prev = &g_list_packets[r->index];
             t_list_prev_kept = true;
@@ -917,7 +930,7 @@ void replay_block(const Block& b) {
             list_hold::Held held;  // as t_list_held: each packet published once the next is replayed
             for (std::uint32_t k = 0; k < r->n; ++k) {
                 DrawPacket& pk = g_list_packets[d[k].index % kListPackets];
-                replay_packet(pk, cmd, prev, d[k].dyn, prev_dyn);
+                replay_packet(pk, cmd, prev, d[k].dyn, prev_dyn, d[k].whole != 0);
                 held.replayed(d[k].index % kListPackets, d[k].id, list_publish);
                 prev = &pk;
                 prev_dyn = d[k].dyn;
@@ -1487,7 +1500,7 @@ bool recorder_list_packet_free(std::uint64_t index) {
     return !spliced || g_list_replayed[k].load(std::memory_order_acquire) == spliced;
 }
 
-void recorder_splice_list_packet(std::uint64_t index, std::uint64_t id, const std::uint32_t* params_offsets, std::uint32_t nparams) {
+void recorder_splice_list_packet(std::uint64_t index, std::uint64_t id, const std::uint32_t* params_offsets, std::uint32_t nparams, bool whole) {
     const std::uint64_t k = index % kListPackets;
     DrawPacket& p = g_list_packets[k];
     // Its params blocks' offsets: the commit put each block's index in the
@@ -1505,6 +1518,7 @@ void recorder_splice_list_packet(std::uint64_t index, std::uint64_t id, const st
     r->index = k;
     r->id = id;
     r->chained = chained ? 1 : 0;
+    r->whole = whole ? 1 : 0;
     last_appends = g_appends;
     last_inplace = g_inplace_seq;
     after_op();
@@ -1542,9 +1556,9 @@ std::uint32_t recorder_list_packet_dynamic(std::uint64_t index, std::uint32_t (&
 
 // The command processor: a segment's list packets replayed here inline, chained
 // - `n` of them, packet indices[k] spliced for token ids[k] with
-// dynamic offsets dyn[k]. Each packet is held from the pool until the recorder
+// dynamic offsets dyn[k], drawn whole where whole[k] says so. Each packet is held from the pool until the recorder
 // has replayed it (recorder_list_packet_free).
-void recorder_splice_list_run(const std::uint64_t* indices, const std::uint64_t* ids, const std::uint32_t (*dyn)[2], std::uint32_t n) {
+void recorder_splice_list_run(const std::uint64_t* indices, const std::uint64_t* ids, const std::uint32_t (*dyn)[2], const bool* whole, std::uint32_t n) {
     if (g_open) g_open->publish();
     for (std::uint32_t k = 0; k < n; ++k) g_list_spliced[indices[k] % kListPackets].store(ids[k], std::memory_order_release);
     std::uint8_t* at = append_record(Op::kListRun, round8(sizeof(stream::ListRun)) + round8(n * sizeof(stream::ListRunDraw)));
@@ -1553,7 +1567,8 @@ void recorder_splice_list_run(const std::uint64_t* indices, const std::uint64_t*
     r->pad = 0;
     auto* d = reinterpret_cast<stream::ListRunDraw*>(at);
     for (std::uint32_t k = 0; k < n; ++k) {
-        d[k].index = indices[k] % kListPackets;
+        d[k].index = static_cast<std::uint32_t>(indices[k] % kListPackets);
+        d[k].whole = whole[k] ? 1 : 0;
         d[k].id = ids[k];
         d[k].dyn[0] = dyn[k][0];
         d[k].dyn[1] = dyn[k][1];
@@ -2838,6 +2853,10 @@ void DrawCmds::draw(const DrawCall& call) {
     DrawPacket& p = *static_cast<DrawPacket*>(packet_);
     p.draw = true;
     p.call = call;
+    if (call.cut) {  // (its ranges are the caller's until here)
+        p.ranges.assign(call.ranges, call.ranges + call.nranges);
+        p.call.ranges = p.ranges.data();
+    }
 }
 
 bool DrawCmds::draw_held(const DrawCall& call, const void* pair) {
@@ -2994,6 +3013,19 @@ const bool g_render_min = [] {
     return e && e[0] == '1';
 }();
 
+// A draw of some ranges of its index list, in the list's order: in one call where the device has VK_EXT_multi_draw.
+void record_draw_ranges(VkCommandBuffer cmd, const DrawCall& c) {
+    static_assert(sizeof(mesh_runs::Range) == sizeof(VkMultiDrawIndexedInfoEXT) && offsetof(mesh_runs::Range, first) == offsetof(VkMultiDrawIndexedInfoEXT, firstIndex) &&
+                  offsetof(mesh_runs::Range, count) == offsetof(VkMultiDrawIndexedInfoEXT, indexCount) &&
+                  offsetof(mesh_runs::Range, base) == offsetof(VkMultiDrawIndexedInfoEXT, vertexOffset));
+    if (c.nranges > 1 && g.cmd_draw_multi_indexed) {
+        g.cmd_draw_multi_indexed(cmd, c.nranges, reinterpret_cast<const VkMultiDrawIndexedInfoEXT*>(c.ranges), c.instances, 0, sizeof(VkMultiDrawIndexedInfoEXT),
+                                 nullptr);
+        return;
+    }
+    for (std::uint32_t k = 0; k < c.nranges; ++k) vkCmdDrawIndexed(cmd, c.ranges[k].count, c.instances, c.ranges[k].first, c.ranges[k].base, 0);
+}
+
 void record_draw_call(VkCommandBuffer cmd, const DrawCall& c) {
     if (g_render_min) return;
     if (c.query_pipeline) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c.query_pipeline);
@@ -3001,7 +3033,14 @@ void record_draw_call(VkCommandBuffer cmd, const DrawCall& c) {
     switch (c.kind) {
     case DrawCall::kIndexedIndirect: vkCmdDrawIndexedIndirect(cmd, c.buffer, c.offset, 1, 20); break;
     case DrawCall::kIndirect: vkCmdDrawIndirect(cmd, c.buffer, c.offset, 1, 16); break;
-    case DrawCall::kIndexed: vkCmdDrawIndexed(cmd, c.count, c.instances, 0, c.vertex_offset, 0); break;
+    case DrawCall::kIndexed:
+        if (!c.cut) {
+            vkCmdDrawIndexed(cmd, c.count, c.instances, 0, c.vertex_offset, 0);
+            break;
+        }
+        record_draw_ranges(cmd, c);
+        if (c.who) record_left_out(cmd, c);
+        break;
     case DrawCall::kDirect: vkCmdDraw(cmd, c.count, c.instances, static_cast<std::uint32_t>(c.vertex_offset), 0); break;
     case DrawCall::kRegions: record_glow_regions(cmd, c.count, c.instances); break;
     }

@@ -13,6 +13,7 @@
 #include "host/gpu.h"
 #include "host/clear_parts.h"
 #include "host/copy_elide.h"
+#include "host/draw_runs.h"
 #include "host/frame_rules.h"
 #include "host/list_resolve.h"
 #include "host/moving_meshes.h"
@@ -1708,6 +1709,10 @@ struct ListNotes {
     std::uint32_t view_target = 0;    // bit k: view k is a render target's (no texture surface): it may be a managed depth view
     std::uint32_t nhomes = 0;
     std::uint32_t home[kMost] = {};   // constant buffers' homes it binds by handle (none with a copy pending)
+    // The homes whose bytes said which of its mesh's triangles are left out, with the numbers those bytes had (host/draw_runs.h):
+    // where one has another at the splice, the draw is drawn whole.
+    std::uint32_t ncut_homes = 0;
+    draw_runs::Cut::Home cut_home[draw_runs::kMostHomes] = {};
     std::uint32_t nsegs = 0;
     std::uint32_t seg[6] = {};        // the list arena's segments its constant-buffer (and S5: vertex) copies went into
     std::uint64_t seg_lap[6] = {};
@@ -1785,6 +1790,7 @@ struct ListNotes {
         set_key[0] = set_key[1] = 0;
         set[0] = set[1] = VK_NULL_HANDLE;
         nhomes = nsegs = ngx = 0;
+        ncut_homes = 0;
         arena_bytes = 0;
         place.clear();
         full = false;
@@ -3737,11 +3743,21 @@ struct DrawCall {
     // Counted by fragments (occlusion.cpp): the draw with this pipeline - its
     // own with the counting stage - bound, then query_restore bound again.
     VkPipeline query_pipeline = VK_NULL_HANDLE, query_restore = VK_NULL_HANDLE;
+    // An indexed draw cut down to what may be on the screen (host/draw_runs.h): these ranges of its index list, in order, and
+    // nothing at all where there is none.
+    bool cut = false;
+    std::uint32_t nranges = 0;
+    const mesh_runs::Range* ranges = nullptr;
+    const std::string* who = nullptr;  // checked (BBHOST_MESH_RUNS=2): its pipeline's name
 };
 constexpr std::uint32_t kMaxVertexBindings = 16;
 void record_library_state(VkCommandBuffer cmd, const DrawLibraryState& s, bool has_depth_bounds);
 void record_stencil_words(VkCommandBuffer cmd, const std::uint32_t words[6]);
 void record_draw_call(VkCommandBuffer cmd, const DrawCall& call);
+// BBHOST_MESH_RUNS=2 (draw_runs_check.cpp): what a cut call leaves out, drawn after it in a query that counts its samples; and
+// the report's line on all of them, empty before the first.
+void record_left_out(VkCommandBuffer cmd, const DrawCall& call);
+std::string left_out_report();
 // Native+ HDR: the draw again with `second` bound, then `restore` (DrawCmds::second_draw).
 void record_second_draw(VkCommandBuffer cmd, VkPipeline second, VkPipeline restore, const DrawCall& call);
 
@@ -3883,14 +3899,15 @@ void recorder_publish_appended();
 void* recorder_list_packet(std::uint64_t index);
 bool recorder_list_packet_free(std::uint64_t index);
 std::string recorder_list_report();  // chained list packets replayed, and the binds they left out
-void recorder_splice_list_packet(std::uint64_t index, std::uint64_t id, const std::uint32_t* params_offsets, std::uint32_t nparams);
+// (`whole`: a draw cut down to what may be on the screen is drawn whole after all.)
+void recorder_splice_list_packet(std::uint64_t index, std::uint64_t id, const std::uint32_t* params_offsets, std::uint32_t nparams, bool whole);
 // Stage 4b.2 (render.cpp lists_segment, host_gpu_splice_segment): whether a
 // list packet is a plain draw a segment takes as it is; and its dynamic
 // offsets' count and values (its params blocks' indices).
 bool recorder_list_packet_plain(std::uint64_t index);
 bool recorder_packet_replayed(std::uint64_t number);  // the recorder replayed draw packet `number`
 std::uint32_t recorder_list_packet_dynamic(std::uint64_t index, std::uint32_t (&out)[2]);
-void recorder_splice_list_run(const std::uint64_t* indices, const std::uint64_t* ids, const std::uint32_t (*dyn)[2], std::uint32_t n);
+void recorder_splice_list_run(const std::uint64_t* indices, const std::uint64_t* ids, const std::uint32_t (*dyn)[2], const bool* whole, std::uint32_t n);
 // The draw draw_impl is resolving, its packet started now if it has none
 // (render.cpp): a region copy made while its images are prefetched goes in it
 // with the pass end before it. Null outside a draw, or when it records in place.
