@@ -218,7 +218,7 @@ things keep the GPU's load even. `bb-submit` gathers: while the last queue
 submission has not begun, it waits up to 1,200 us (`BBHOST_SUBMIT_GATHER`, 0
 off) for the ones that follow and hands up to eight over as one, with up to 24
 in flight instead of 16, since the GPU rests a little between any two; at a
-frame cap, with the GPU's time to spare, it waits for none. Those submissions
+frame cap too, within a frame, while the GPU has that much ahead of it. Those submissions
 have no fence each, the timeline semaphore's value says the same
 (`BBHOST_SLOT_FENCES=1`: a fence each). A light piece of arithmetic is
 dispatched beside FSR 4's densest step (`BBHOST_FSR_DAMP`,

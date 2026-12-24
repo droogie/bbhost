@@ -455,7 +455,7 @@ namespace {
 // between any two submissions; with a whole one ahead of it, one that goes in
 // later is not one that starts later. Someone waiting for a submission to go in
 // (SubmitUrgent), a job that cannot be merged, or the GPU catching up ends the
-// wait: at a frame cap, with the GPU's time to spare, there is none.
+// wait. At a frame cap it still gathers within a frame, while the GPU has one ahead.
 std::uint32_t submit_gather_us() {
     static const std::uint32_t us = [] {
         const char* e = std::getenv("BBHOST_SUBMIT_GATHER");

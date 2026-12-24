@@ -301,10 +301,9 @@ in video memory, as every release up to v0.2.39 did.
 An overclocked or undervolted card can do it too: a setting that holds in
 other games may not hold in this one, so try the card at its defaults before
 anything else. On a discrete AMD card bbhost keeps the GPU's load more even,
-which helps such a card but does not make every setting safe: an RX 9070 XT at
--150 mV with FSR 4, which lost the device in under two minutes, ran for more
-than five, and still lost it now and then. `BBHOST_STEADY_GPU=0` turns that off
-(`=1` turns it on with any GPU).
+for its speed: it is not known to make such a setting any safer, and an
+undervolted RX 9070 XT lost the device with it and without it.
+`BBHOST_STEADY_GPU=0` turns that off (`=1` turns it on with any GPU).
 
 **A crash just after arriving somewhere, with `fmod ring:` in the log.** FMOD,
 the game's sound library, lists every sound it has loaded, and it frees the one
