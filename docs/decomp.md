@@ -13,15 +13,16 @@ the game runs.
 
 ## Where it stands
 
-The 1.09 executable has about 169,000 functions. In a default run today:
+The 1.09 executable has about 169,000 functions. In a default run (30 fps, no
+plugin; counted on 2026-12-24 from the running game's code against the eboot):
 
 | | Functions |
 |---|---|
-| Rewritten as source, on the decomp list (`src/decomp/`) | 226 |
-| Replaced by bbhost code outside the list (written before the list existed) | 4, and the YEBIS resource builder bypassed |
-| Hooked at the entry or at call sites (GX's writers and passes, the resource registry, live resolution, settings, key prompts, menus) | 109 |
-| **Taken over in all** | **316** |
-| With any code byte changed (including byte patches and redirected calls) | 337; 418 at 60 fps |
+| Rewritten as source, on the decomp list (`src/decomp/`) | 226, of which a default run places 223 |
+| Others whose first instructions lead into bbhost (hooks of GX's writers and passes, the resource registry, live resolution, settings, key prompts, menus; four functions replaced before the list existed) | 165 |
+| **Rewritten or hooked at the entry** | **388** |
+| With a byte changed further in only (redirected calls, byte patches) | 117; 197 at 60 fps |
+| **With any code byte changed** | **505; 588 at 60 fps** |
 | The game's own code | everything else |
 
 The TLS rewrite also changes one instruction at each of 17,127 sites in about
@@ -69,6 +70,15 @@ nobody has claimed do the same as under the game's interpreter to the byte
 event ended and started over from outside in between, each came at the line and
 with the count and the seconds a model of the rules gives. 37 of 37 deliberate
 mistakes caught.
+
+In the running game (Steam Deck, 60 fps, 2026-12-24) an event of eighteen
+lines added to Central Yharnam's script, fifteen of them a test plugin's, ran
+its three rounds: a wait of 2.0 s went on after 2.01, conditions of 1.5 and
+3.0 s held after 1.52 and 3.01, the three lines never to be reached were not,
+and it ended where the plugin ended it. The map's talk archive, with a command
+and a function of a plugin put into the first state of every group, brought
+both with their values. In v0.2.42, which has no such lines, the same scripts
+play on without them.
 
 The four flag functions (`flag_store.cpp`) are every read and write the game
 makes through its flag store - event scripts, Lua, talk scripts, the online
