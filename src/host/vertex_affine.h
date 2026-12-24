@@ -11,8 +11,8 @@
 // A Recipe is that arithmetic, taken from the module and not from a list of known shaders. read() follows gl_Position back
 // through the module's values. What the draw's shape decides - how each attribute's bits are read, a buffer's stride - is
 // worked out there and then; what is left must be sums and products of numbers from the constant buffers, with x, y and z
-// in them to the first degree. Anything else (skinning, wind, a position the vertex's number decides, a branch) and there is
-// no recipe: read() says why, and the mesh is drawn whole.
+// in them to the first degree. Anything else (skinning, wind, a position the vertex's number decides, a branch, a write to
+// memory, which a triangle left out would leave out too) and there is no recipe: read() says why, and the mesh is drawn whole.
 //
 // evaluate() then gives, for one draw's constant buffers and one part, the matrix; planes() the screen's four sides in the
 // mesh's own space; and past() which of them a box lies past.
@@ -96,6 +96,9 @@ struct Planes {
     F4 ax, ay, az;      // |nx|, |ny|, |nz|
 };
 constexpr float kSlack = 1.0f / (1 << 18);  // 64 times what one operation rounds by
+// ... which holds while no number is rounded more often than this on its way into the position: as often again by the GPU, and
+// some 12 times more until a box is said to lie past a side. A stage of more steps, one after another, has no recipe.
+constexpr unsigned kMostRounds = 26;
 // The sides lie this much of the screen's half width (height) outside it: a card moves vertices by a part of a pixel, and
 // the upscaler the picture by up to half of one, and nothing here depends on how either treats what all but touches the edge.
 constexpr float kEdge = 1.0f / 256;

@@ -1,8 +1,8 @@
 // BBHOST_MESH_RUNS=2: what the draws leave out of their meshes (host/draw_runs.h), drawn after them all the same.
 //
-// Each cut draw is followed by the ranges it left out, in an occlusion query of their own. So the picture is the one the game
-// draws, and a query that counted a sample stands for a draw that would have lacked something of it. (Nothing is counted of what
-// lies behind other things: that would not have been missed.) The report names the pipelines.
+// Each cut draw is followed by the ranges it left out, in an occlusion query of their own, at the depth nothing lies in front
+// of: a query that counted a sample stands for a draw that left out something of what is on the screen, hidden by other things
+// or not. With none the picture is the one the game draws. The report names the pipelines.
 #include "host/gpu_internal.h"
 #include "hle/modules.h"
 #include "log.h"
@@ -29,7 +29,7 @@ struct Check {
     std::mutex mu;
     VkQueryPool pool = VK_NULL_HANDLE;
     std::vector<Asked> asked;
-    std::uint64_t next = 0, triangles = 0;
+    std::uint64_t next = 0, triangles = 0, in_front = 0;
     std::uint64_t answered = 0, unanswered = 0, seen = 0, most = 0;
     std::map<std::string, std::uint64_t> seen_by;
 } g_check;
@@ -52,7 +52,7 @@ bool read_locked(Check& c, std::uint32_t k) {
 
 }  // namespace
 
-void record_left_out(VkCommandBuffer cmd, const DrawCall& call) {
+void record_left_out(VkCommandBuffer cmd, const DrawCall& call, const VkViewport* viewport) {
     Check& c = g_check;
     std::lock_guard<std::mutex> lock(c.mu);
     if (c.asked.empty()) {
@@ -72,6 +72,13 @@ void record_left_out(VkCommandBuffer cmd, const DrawCall& call) {
         c.asked[k] = {call.who, hle_video_flip_count()};
         vkCmdBeginQuery(cmd, c.pool, k, 0);
     }
+    const bool in_front = viewport && call.nearest >= 0.0f;
+    if (in_front) {
+        VkViewport v = *viewport;
+        v.minDepth = v.maxDepth = call.nearest;
+        vkCmdSetViewport(cmd, 0, 1, &v);
+        ++c.in_front;
+    }
     std::uint32_t at = 0;
     for (std::uint32_t n = 0; n <= call.nranges; ++n) {
         const std::uint32_t end = n < call.nranges ? call.ranges[n].first : call.count;
@@ -79,6 +86,7 @@ void record_left_out(VkCommandBuffer cmd, const DrawCall& call) {
         c.triangles += (end - at) / 3;
         if (n < call.nranges) at = end + call.ranges[n].count;
     }
+    if (in_front) vkCmdSetViewport(cmd, 0, 1, viewport);
     if (c.pool) vkCmdEndQuery(cmd, c.pool, k);
 }
 
@@ -92,8 +100,9 @@ std::string left_out_report() {
         c.asked[k].counted = read_locked(c, k);
         if (!c.asked[k].counted) ++open;
     }
-    std::string s = "what the draws left out of their meshes, drawn to be checked: " + std::to_string(c.next) + " draws, " +
-                    std::to_string(c.triangles / 1000000) + " M triangles; " + std::to_string(c.answered) + " answered, " + std::to_string(c.seen) +
+    std::string s = "what the draws left out of their meshes, drawn to be checked: " + std::to_string(c.next) + " draws (" +
+                    std::to_string(c.in_front) + " in front of all there was), " + std::to_string(c.triangles / 1000000) + " M triangles; " +
+                    std::to_string(c.answered) + " answered, " + std::to_string(c.seen) +
                     " of them with samples on the screen" + (c.seen ? " (at most " + std::to_string(c.most) + ")" : "") + ", " +
                     std::to_string(c.unanswered) + " never answered, " + std::to_string(open) + " not yet";
     std::vector<std::pair<std::uint64_t, std::string>> top;

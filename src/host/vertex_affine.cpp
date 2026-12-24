@@ -4,6 +4,7 @@
 #include "gcn/spirv.h"
 #include "gcn/translate.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -88,6 +89,14 @@ public:
         };
         for (Recipe::Step& s : m_out.steps) s = {place(s.dst), place(s.k), place(s.a), place(s.c)};
         for (std::uint16_t& r : m_out.out) r = place(r);
+        // How often a number is rounded on its way, at most: a product as often as its factors together and once more, a sum
+        // as often as the worse of the two and once more.
+        unsigned rounds[Recipe::kMostRegisters] = {};
+        for (std::size_t k = 0; k < m_out.steps.size(); ++k) {
+            const Recipe::Step& s = m_out.steps[k];
+            rounds[s.dst] = std::max(rounds[s.k] + rounds[s.a] + 1, rounds[s.c]) + 1 + m_more_rounds[k];
+            if (rounds[s.dst] > kMostRounds) return fail(why, "too many steps one after another");
+        }
         for (const Recipe::Whole& x : m_out.wholes) m_out.buffers |= 1u << x.buffer;
         for (const Recipe::Load& x : m_out.loads) m_out.buffers |= 1u << x.buffer;
         return true;
@@ -140,6 +149,8 @@ private:
         std::vector<u32> open;  // the merge blocks of the constructs the walk is inside
         u32 merges_next = 0;
         bool left = false, jumps = false;  // it may have ended already; a branch out of a construct, whose blocks may be skipped
+        bool writes = false;               // to something that is not its own: a buffer, an image, an address
+        const auto own = [](const Variable& v) { return v.storage == spv::ScOutput || v.storage == spv::ScPrivate || v.storage == spv::ScFunction; };
         for (std::size_t i = 5; i < w.size();) {
             const u32 n = w[i] >> 16, op = w[i] & 0xffff;
             if (!n || i + n > w.size()) return m_why = "a malformed instruction", false;
@@ -215,8 +226,12 @@ private:
             case spv::OpStore: {
                 if (n < 3) return m_why = "a malformed store", false;
                 const auto v = m_variables.find(a[1]);
-                if (v != m_variables.end()) v->second.stored.push_back(a[2]);
-                else m_partial_stores.push_back(a[1]);
+                if (v != m_variables.end()) {
+                    v->second.stored.push_back(a[2]);
+                    writes = writes || !own(v->second);
+                } else {
+                    m_partial_stores.push_back(a[1]);
+                }
                 if (a[1] == position) {
                     if (m_position_value) return m_why = "the position stored twice", false;
                     if (function != entry || !open.empty() || left || jumps) return m_why = "a branch decides the position", false;
@@ -224,6 +239,12 @@ private:
                 }
                 break;
             }
+            case spv::OpImageWrite: case spv::OpAtomicStore: case spv::OpAtomicExchange: case spv::OpAtomicCompareExchange:
+            case spv::OpAtomicIIncrement: case spv::OpAtomicIDecrement: case spv::OpAtomicIAdd: case spv::OpAtomicISub:
+            case spv::OpAtomicSMin: case spv::OpAtomicUMin: case spv::OpAtomicSMax: case spv::OpAtomicUMax: case spv::OpAtomicAnd:
+            case spv::OpAtomicOr: case spv::OpAtomicXor:
+                writes = true;
+                break;
             default: break;
             }
             // Its result, where it has one of its own type (all the value reader asks for). What comes before the types has
@@ -234,12 +255,33 @@ private:
         if (!position || !m_position_value) return m_why = "no store to the position", false;
         for (const u32 p : m_partial_stores) {  // a store through an access chain: that variable's values are not followed
             const auto d = m_defs.find(p);
-            if (d == m_defs.end() || d->second.op != spv::OpAccessChain) continue;
-            if (d->second.w[3] == position) return m_why = "the position stored in parts", false;
-            const auto v = m_variables.find(d->second.w[3]);
-            if (v != m_variables.end()) v->second.stored_in_part = true;
+            const auto v = d != m_defs.end() && d->second.op == spv::OpAccessChain ? m_variables.find(d->second.w[3]) : m_variables.end();
+            if (v == m_variables.end() || !own(v->second)) {
+                writes = writes || !lifts_own(p, 0);
+                continue;
+            }
+            if (v->first == position) return m_why = "the position stored in parts", false;
+            v->second.stored_in_part = true;
         }
+        if (writes) return m_why = "it writes to memory", false;
         return true;
+    }
+    // Whether an address comes from StageParams::lds_address: a copy of what the stage gives that the lift writes there, for a
+    // draw that has an address in it. (That draw is drawn whole: host/render.cpp, cut_draw's caller.)
+    bool lifts_own(u32 id, int depth) {
+        const auto d = m_defs.find(id);
+        if (d == m_defs.end() || depth > 16) return false;
+        const Ins& x = d->second;
+        if ((x.op == spv::OpAccessChain || x.op == spv::OpConvertUToPtr) && x.n > 3) return lifts_own(x.w[3], depth + 1);
+        if (x.op == spv::OpIAdd && x.n > 4) return lifts_own(x.w[3], depth + 1) || lifts_own(x.w[4], depth + 1);
+        if (x.op != spv::OpLoad || x.n < 4) return false;
+        const auto p = m_defs.find(x.w[3]);
+        if (p == m_defs.end() || p->second.op != spv::OpAccessChain || p->second.n != 5) return false;
+        const auto v = m_variables.find(p->second.w[3]);
+        const auto k = m_defs.find(p->second.w[4]);
+        if (v == m_variables.end() || v->second.set != 0 || v->second.binding != 0 || k == m_defs.end() || k->second.op != spv::OpConstant) return false;
+        const auto o = m_offsets.find({m_types[v->second.type].b, k->second.w[3]});
+        return o != m_offsets.end() && o->second == offsetof(gcn::StageParams, lds_address);
     }
     Value value(u32 id, int depth) {
         const auto m = m_memo.find(id);
@@ -383,9 +425,11 @@ private:
         case spv::OpFMul: return product(number(arg(0)), number(arg(1)), zero());
         case spv::OpFDiv: {
             const Value x = arg(0), y = arg(1);
-            if (x.kind == Value::kKnown && y.kind == Value::kKnown) return known(as_bits(as_float(x.bits) / as_float(y.bits)));
             if (y.kind != Value::kKnown || !(std::fabs(as_float(y.bits)) >= 1e-30f)) return none("a division");
-            return product(constant(1.0f / as_float(y.bits)), number(x), zero());
+            if (x.kind == Value::kKnown && !(x.bits & 0x7fffffff)) return x;
+            const Value v = product(constant(1.0f / as_float(y.bits)), number(x), zero());
+            if (v.kind == Value::kNumber) m_more_rounds.back() = 4;  // (a GPU's may be off by five times as much as its other operations)
+            return v;
         }
         case spv::OpExtInst: {
             if (a[3] != m_glsl) return none("an instruction of another set");
@@ -649,6 +693,7 @@ private:
             if (v->kind != Value::kNumber) return *v;
         if (m_slots.size() > Recipe::kMostRegisters) return none("too long");
         m_out.steps.push_back({0, k.reg, a.reg, c.reg});
+        m_more_rounds.push_back(0);
         const std::uint16_t r = slot(Slot::kStep, m_out.steps.size() - 1, affine(a.reg) || affine(c.reg));
         m_out.steps.back().dst = r;
         return reg(r);
@@ -672,6 +717,7 @@ private:
     std::unordered_map<u32, Type> m_types;
     std::map<std::pair<u32, u32>, u32> m_offsets;
     std::vector<u32> m_partial_stores;
+    std::vector<unsigned> m_more_rounds;  // of each step, beside its own two
     std::unordered_map<u32, Value> m_memo;
     std::vector<Slot> m_slots;
 };

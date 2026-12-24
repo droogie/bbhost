@@ -102,6 +102,7 @@ bool cut(const Draw& d, Cut& out) {
         const Element* const part = element(r->part, mesh.part);
         if (!part) return whole(kElements);
         mesh.field = mesh_runs::part_field(part->dfmt, part->packed, r->part_dword, r->part_shift, r->part_bits);
+        if (!mesh.field.bytes) return whole(kElements);
     }
     mesh.indices = d.indices;
     mesh.at = d.at;

@@ -226,9 +226,11 @@ private:
 
 const char* const kHead = R"(
                OpCapability Shader
+               OpCapability Int64
+               OpCapability PhysicalStorageBufferAddresses
           %1 = OpExtInstImport "GLSL.std.450"
-               OpMemoryModel Logical GLSL450
-               OpEntryPoint Vertex %main "main" %params %cb0 %cb2 %cb3 %in0 %in1 %gl_Position %gl_VertexIndex %other
+               OpMemoryModel PhysicalStorageBuffer64 GLSL450
+               OpEntryPoint Vertex %main "main" %params %like_params %cb0 %cb2 %cb3 %word %in0 %in1 %gl_Position %gl_VertexIndex %other
                OpDecorate %arr4 ArrayStride 16
                OpDecorate %arrblock ArrayStride 16
                OpDecorate %P Block
@@ -237,8 +239,16 @@ const char* const kHead = R"(
                OpMemberDecorate %P 2 Offset 160
                OpMemberDecorate %P 3 Offset 224
                OpMemberDecorate %P 4 Offset 288
+               OpMemberDecorate %P 5 Offset 8
+               OpMemberDecorate %P 6 Offset 0
+               OpDecorate %A Block
+               OpMemberDecorate %A 0 Offset 0
                OpDecorate %params DescriptorSet 0
                OpDecorate %params Binding 0
+               OpDecorate %like_params DescriptorSet 2
+               OpDecorate %like_params Binding 125
+               OpDecorate %word DescriptorSet 2
+               OpDecorate %word Binding 113
                OpDecorate %U Block
                OpMemberDecorate %U 0 Offset 0
                OpDecorate %cb0 DescriptorSet 2
@@ -295,9 +305,18 @@ const char* const kHead = R"(
         %fs0 = OpSpecConstant %u 0
         %fs1 = OpSpecConstant %u 0
        %arr4 = OpTypeArray %u4 %u4c
-          %P = OpTypeStruct %u %arr4 %arr4 %arr4 %arr4
+         %ul = OpTypeInt 64 0
+       %ul16 = OpConstant %ul 16
+      %pu_ul = OpTypePointer Uniform %ul
+          %A = OpTypeStruct %u
+       %pa_A = OpTypePointer PhysicalStorageBuffer %A
+       %pa_u = OpTypePointer PhysicalStorageBuffer %u
+          %P = OpTypeStruct %u %arr4 %arr4 %arr4 %arr4 %ul %ul
       %pu_P = OpTypePointer Uniform %P
      %params = OpVariable %pu_P Uniform
+%like_params = OpVariable %pu_P Uniform
+       %ps_A = OpTypePointer StorageBuffer %A
+       %word = OpVariable %ps_A StorageBuffer
    %arrblock = OpTypeArray %u4 %u4096
           %U = OpTypeStruct %arrblock
        %pu_U = OpTypePointer Uniform %U
@@ -896,6 +915,57 @@ void by_hand() {
         w.y = t.op("OpCompositeExtract %f " + t.op("OpLoad %v4 %v") + " 1");
         view_stage(t, w);
     }, bytes, "a variable written more than once");
+    // What it would leave out with a triangle: a word of a buffer, by a store or an atomic, before the position or after it.
+    for (const bool before : {false, true}) {
+        const auto writing = [before](const std::function<void(Text&)>& write) {
+            return [before, write](Text& t) {
+                if (before) write(t);
+                view_stage(t, world_stage(t, true));
+                if (!before) write(t);
+            };
+        };
+        bad("a store to a buffer", writing([](Text& t) { t.put("OpStore " + t.op("OpAccessChain %ps_u %cb2 %u0 %u5") + " %u1"); }), bytes, "it writes to memory");
+        bad("a store to a whole block", writing([](Text& t) { t.put("OpStore %word " + t.op("OpCompositeConstruct %A %u1")); }), bytes, "it writes to memory");
+        bad("a store by an address made", writing([](Text& t) {
+            t.put("OpStore " + t.op("OpCopyObject %ps_u " + t.op("OpAccessChain %ps_u %cb2 %u0 %u5")) + " %u1");
+        }), bytes, "it writes to memory", kBindings, false);
+        bad("an atomic", writing([](Text& t) { t.op("OpAtomicIAdd %u " + t.op("OpAccessChain %ps_u %cb2 %u0 %u5") + " %u1 %u0 %u1"); }), bytes, "it writes to memory");
+        bad("an atomic exchange", writing([](Text& t) { t.op("OpAtomicExchange %u " + t.op("OpAccessChain %ps_u %cb2 %u0 %u5") + " %u1 %u0 %u1"); }), bytes, "it writes to memory");
+        bad("an atomic store", writing([](Text& t) { t.put("OpAtomicStore " + t.op("OpAccessChain %ps_u %cb2 %u0 %u5") + " %u1 %u0 %u1"); }), bytes, "it writes to memory");
+    }
+    // The lift's own copy of the position, at the address the parameters hold for it; and one at any other address.
+    const auto copy = [](Text& t, const std::string& address) {
+        const std::string at = t.op("OpIMul %ul " + t.op("OpUConvert %ul " + t.op("OpLoad %u %gl_VertexIndex")) + " %ul16");
+        t.put("OpStore " + t.op("OpAccessChain %pa_u " + t.op("OpConvertUToPtr %pa_A " + t.op("OpIAdd %ul " + address + " " + at)) + " %u0") + " %u1 Aligned 4");
+    };
+    const auto held = [](Text& t, u32 member) { return t.op("OpLoad %ul " + t.op("OpAccessChain %pu_ul %params " + t.constant(member))); };
+    good("the lift's copy of what it gives", [&](Text& t) {
+        copy(t, held(t, 5));
+        view_stage(t, world_stage(t, true));
+        copy(t, t.op("OpIAdd %ul %ul16 " + held(t, 5)));
+    }, bytes, fourth, 3, 2);
+    bad("a store at another parameter's address", [&](Text& t) {
+        view_stage(t, world_stage(t, true));
+        copy(t, held(t, 5));
+        copy(t, held(t, 6));
+    }, bytes, "it writes to memory");
+    bad("a store at the address another block like it holds", [&](Text& t) {
+        copy(t, t.op("OpLoad %ul " + t.op("OpAccessChain %pu_ul %like_params " + t.constant(5))));
+        view_stage(t, world_stage(t, true));
+    }, bytes, "it writes to memory");
+    bad("a store at an address of the game's", [&](Text& t) {
+        copy(t, t.op("OpUConvert %ul " + t.uniform("%cb0", 7)));
+        view_stage(t, world_stage(t, true));
+    }, bytes, "it writes to memory");
+    bad("a store at an address the lift's is multiplied into", [&](Text& t) {
+        copy(t, t.op("OpIMul %ul %ul16 " + held(t, 5)));
+        view_stage(t, world_stage(t, true));
+    }, bytes, "it writes to memory");
+    good("an atomic read, and an output in parts", [](Text& t) {
+        t.op("OpAtomicLoad %u " + t.op("OpAccessChain %ps_u %cb2 %u0 %u5") + " %u1 %u0");
+        view_stage(t, world_stage(t, true));
+        t.put("OpStore " + t.op("OpAccessChain %po_f %other %u1") + " %f0");
+    }, bytes, fourth, 3, 2);
     bad("a branch's value", [](Text& t) {
         World w = world_stage(t, true);
         t.put("OpSelectionMerge %after None\nOpBranchConditional " + t.op("OpINotEqual %bool " + t.uniform("%cb0", 0) + " %u0") + " %then %otherwise\n%then = OpLabel\n"
@@ -911,21 +981,65 @@ void by_hand() {
     CHECK(!vertex_affine::read({0x07230203u, 0x10000, 0, 1, 0, 0}, kBindings, bytes, r, &why) && why == "a malformed instruction");
 }
 
-// As long as a recipe may be, and one step longer.
+// How often a number is rounded in a recipe's steps, at most (a division counted as a product).
+unsigned rounds(const vertex_affine::Recipe& r) {
+    std::map<unsigned, unsigned> of;
+    unsigned most = 0;
+    for (const vertex_affine::Recipe::Step& s : r.steps) most = std::max(most, of[s.dst] = std::max(of[s.k] + of[s.a] + 1, of[s.c]) + 1);
+    return most;
+}
+
+// As many steps one after another as the slack is good for, and more.
+void deepest() {
+    const vertex_affine::Shape shape = shape_of(kFloat3, kBytes);
+    for (const bool by_products : {false, true}) {
+        unsigned most = 0;
+        bool refused = false;
+        for (int extra = 0; extra < 40 && !refused; ++extra) {
+            Text t;
+            World w = world_stage(t, false);
+            std::string by = t.bits(t.uniform("%cb3", 40));
+            for (int k = 0; by_products && k < 4; ++k) w.y = t.op("OpFMul %f " + w.y + " %fhalf");  // (what both factors were rounded by counts)
+            for (int k = 0; k < extra; ++k) (by_products ? by : w.y) = t.op(std::string(by_products ? "OpFMul" : "OpFAdd") + " %f " + (by_products ? by : w.y) + " " + (k & 1 ? "%f2" : "%fhalf"));
+            if (by_products) w.y = t.op("OpFMul %f " + by + " " + w.y);
+            view_stage(t, w);
+            vertex_affine::Recipe r;
+            std::string why;
+            if (vertex_affine::read(assemble(t), kBindings, shape, r, &why)) {
+                CHECK(rounds(r) >= most);
+                most = rounds(r);
+            } else {
+                refused = true;
+                CHECK(why == "too many steps one after another");
+            }
+        }
+        CHECK(refused && most <= 26 && most >= 24);
+    }
+}
+
+// As long as a recipe may be, and longer.
 void longest() {
     const vertex_affine::Shape shape = shape_of(kFloat3, kBytes);
     std::size_t most = 0;
-    for (int extra = 80; extra < 200; ++extra) {
+    for (int extra = 60; extra < 200; ++extra) {
         Text t;
         World w = world_stage(t, false);
-        const std::string by = t.bits(t.uniform("%cb3", 40));
-        for (int k = 0; k < extra; ++k) w.y = t.op("OpFAdd %f " + w.y + " " + by);
+        // (Many numbers added up two by two, so that none goes through many sums.)
+        std::vector<std::string> many;
+        for (int k = 0; k < extra / 2; ++k) many.push_back(t.op("OpFMul %f " + t.bits(t.uniform("%cb3", static_cast<u32>(300 + k))) + " " + (extra & 1 && !k ? "%f2" : "%fhalf")));
+        while (many.size() > 1) {
+            std::vector<std::string> sums;
+            for (std::size_t k = 0; k + 1 < many.size(); k += 2) sums.push_back(t.op("OpFAdd %f " + many[k] + " " + many[k + 1]));
+            if (many.size() & 1) sums.push_back(many.back());
+            many = sums;
+        }
+        w.y = t.op("OpFAdd %f " + w.y + " " + many[0]);
         view_stage(t, w);
         vertex_affine::Recipe r;
         std::string why;
         const Module m = assemble(t);
         if (!vertex_affine::read(m, kBindings, shape, r, &why)) {
-            CHECK(why == "too long" && most == vertex_affine::Recipe::kMostRegisters);
+            CHECK(why == "too long" && most > vertex_affine::Recipe::kMostRegisters - 4);
             return;
         }
         most = vertex_affine::Recipe::kFirstFree + r.constants.size() + r.loads.size() + r.steps.size();
@@ -1000,6 +1114,7 @@ void folder(const char* dir, const char* classes_file) {
     Totals t;
     Rng g;
     std::size_t registers = 0, loads = 0, wholes = 0;
+    unsigned rounded = 0;
     std::vector<std::filesystem::path> paths;
     for (const auto& e : std::filesystem::directory_iterator(dir))
         if (e.path().string().ends_with(".vs.lift.spv")) paths.push_back(e.path());
@@ -1061,6 +1176,7 @@ void folder(const char* dir, const char* classes_file) {
         if (!ok) continue;
         ++found;
         registers = std::max(registers, vertex_affine::Recipe::kFirstFree + r.constants.size() + r.loads.size() + r.steps.size());
+        rounded = std::max(rounded, rounds(r));
         loads = std::max(loads, r.loads.size());
         wholes = std::max(wholes, r.wholes.size());
         told(m, bindings, shape, r, name.c_str());
@@ -1070,8 +1186,8 @@ void folder(const char* dir, const char* classes_file) {
             compare(direct, n, r, g, 8, t, name.c_str());
         }
     }
-    std::printf("%s: %d stages, %d with a recipe (at most %zu registers, %zu loads, %zu whole numbers); %llu vertices the same both ways (worst %.3f of the slack)\n",
-                dir, files, found, registers, loads, wholes, static_cast<unsigned long long>(t.vertices), t.worst);
+    std::printf("%s: %d stages, %d with a recipe (at most %zu registers, %zu loads, %zu whole numbers, a number rounded %u times); %llu vertices the same both ways (worst %.3f of the slack)\n",
+                dir, files, found, registers, loads, wholes, rounded, static_cast<unsigned long long>(t.vertices), t.worst);
     for (const auto& [c, said] : by_class)
         for (const auto& [what, n] : said) std::printf("  class %-2s %5d  %s%s\n", c.c_str(), n, what.c_str(), example.count(c + what) ? ("  (" + example[c + what] + ")").c_str() : "");
 }
@@ -1080,6 +1196,7 @@ void folder(const char* dir, const char* classes_file) {
 
 int main() {
     by_hand();
+    deepest();
     longest();
     short_buffers();
     std::printf("vertex_affine_test: %d refused; %llu vertices the same both ways (worst %.3f of the slack), %llu boxes, %llu outside (%llu clearly)\n", g_refused,

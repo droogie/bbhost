@@ -509,6 +509,9 @@ void whole() {
     expect(&Counts::elements, s, [](Setup&, E* e) { e[0].buffer = nullptr; });
     expect(&Counts::elements, s, [](Setup&, E* e) { e[1].buffer = nullptr; });
     expect(&Counts::elements, s, [](Setup&, E* e) { e[0].dfmt = 12; });
+    // (a part of 10 or 11 bits, or past the element's end)
+    for (const std::uint8_t dfmt : {0, 3, 6, 7, 8, 9, 15}) expect(&Counts::elements, s, [&](Setup&, E* e) { e[1].dfmt = dfmt; });
+    expect(&Counts::elements, s, [](Setup& x, E*) { x.stage.recipe.part_dword = 1; });
     expect(&Counts::elements, s, [](Setup& x, E*) { x.stage.recipe.position = 16; });
     expect(&Counts::elements, s, [](Setup& x, E*) { x.stage.recipe.part = 17; });
     t_mesh = nullptr;

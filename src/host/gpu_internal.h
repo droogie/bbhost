@@ -3752,14 +3752,15 @@ struct DrawCall {
     std::uint32_t nranges = 0;
     const mesh_runs::Range* ranges = nullptr;
     const std::string* who = nullptr;  // checked (BBHOST_MESH_RUNS=2): its pipeline's name
+    float nearest = -1.0f;             // ... and the depth that passes its depth test whatever is there (-1: none does)
 };
 constexpr std::uint32_t kMaxVertexBindings = 16;
 void record_library_state(VkCommandBuffer cmd, const DrawLibraryState& s, bool has_depth_bounds);
 void record_stencil_words(VkCommandBuffer cmd, const std::uint32_t words[6]);
-void record_draw_call(VkCommandBuffer cmd, const DrawCall& call);
+void record_draw_call(VkCommandBuffer cmd, const DrawCall& call, const VkViewport* viewport = nullptr);  // (null: not known here)
 // BBHOST_MESH_RUNS=2 (draw_runs_check.cpp): what a cut call leaves out, drawn after it in a query that counts its samples; and
 // the report's line on all of them, empty before the first.
-void record_left_out(VkCommandBuffer cmd, const DrawCall& call);
+void record_left_out(VkCommandBuffer cmd, const DrawCall& call, const VkViewport* viewport);
 std::string left_out_report();
 // Native+ HDR: the draw again with `second` bound, then `restore` (DrawCmds::second_draw).
 void record_second_draw(VkCommandBuffer cmd, VkPipeline second, VkPipeline restore, const DrawCall& call);

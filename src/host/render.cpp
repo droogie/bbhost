@@ -20374,7 +20374,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             params.cb_valid |= 1u << i;
             params.cb_bias_dw[i] = 0;
             outcome = kBound;
-            source(i, draw_runs::Source::kZero, bytes, 0, 0);
+            if (!b.written) source(i, draw_runs::Source::kZero, bytes, 0, 0);
         } else if (loc.buffer || copy_only) {
             // (copy_only: no import - the snapshot below copies the guest bytes;
             // the base's place in an alignment step is the binding's would-be bias.)
@@ -28369,7 +28369,7 @@ recipe_table::Stage* runs_stage_of(GfxPipeline& bound, const GfxPipeline& pl) {
 // told. The ranges are this thread's until its next one. `notes`: the pool's draw's, for its splice.
 __attribute__((noinline)) void cut_draw(DrawCall& call, const GpuDraw& d, const GfxPipeline& pl, GfxPipeline& bound, const VertexInputPlan& vi,
                                         const gcn::StageParams& params, const draw_runs::Source* sources, std::uint32_t index_handle,
-                                        ListNotes* notes) {
+                                        ListNotes* notes, std::uint32_t depth_control) {
     if (!bound.vs.lifted || bound.vs.reads_no_buffers || bound.tess_hw || bound.tess_native || bound.gs_native || bound.gs_as_vs) return;
     vertex_affine::Shape shape;
     static_assert(sizeof(shape.vertex_formats) == sizeof(params.vertex_formats) && sizeof(shape.cb_stride) == sizeof(params.cb_stride) &&
@@ -28402,7 +28402,11 @@ __attribute__((noinline)) void cut_draw(DrawCall& call, const GpuDraw& d, const 
     call.cut = true;
     call.nranges = static_cast<std::uint32_t>(cut.ranges.size());
     call.ranges = cut.ranges.data();
-    if (g.mesh_runs == 2) call.who = &bound.name;
+    if (g.mesh_runs == 2) {
+        call.who = &bound.name;
+        const std::uint32_t test = depth_control >> 4 & 7;  // DB_DEPTH_CONTROL's ZFUNC: 1 less, 3 or equal, 4 greater, 6 or equal
+        call.nearest = test == 1 || test == 3 ? 0.0f : test == 4 || test == 6 ? 1.0f : -1.0f;
+    }
     if (notes) {
         static_assert(sizeof(notes->cut_home) == sizeof(cut.home));
         notes->ncut_homes = cut.homes;
@@ -33003,7 +33007,8 @@ static bool draw_impl(const GpuDraw& d) {
         occlusion_draw_locked(call, count_vk, bind_vk);
         if (digest) run_digest_call(call);
         if (run_sources && run_indices && !call.query_pool && !call.query_pipeline && !keep_back && !for_both && !stage_params[0].lds_address)
-            cut_draw(call, d, pl, *bind_pl, vertex_input, stage_params[0], run_sources, run_indices, run && run->list ? run->list : nullptr);
+            cut_draw(call, d, pl, *bind_pl, vertex_input, stage_params[0], run_sources, run_indices, run && run->list ? run->list : nullptr,
+                     s.depth_control);
         t_elide_drawn = true;
         put_call(call);
         if (bind_pl->np_delta && nativeplus::delta_wanted()) cmds.second_draw(bind_pl->np_delta, bind_vk, call);

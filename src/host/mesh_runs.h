@@ -29,7 +29,8 @@ struct Field {
 };
 // The field of an element of data format `dfmt` (a vertex record's word 3) that a stage reads its part from, when it takes
 // `bits` bits from bit `shift` of dword `dword` of the attribute (vertex_affine::Recipe). `packed`: the attribute's dwords are
-// the element's bytes (gcn::VertexElement::packed); else each holds one component.
+// the element's bytes (gcn::VertexElement::packed); else each holds one component. None: it is not in the element (the
+// attribute has a 0 or a 1 of its own there), or it is of components of 10 or 11 bits, which are not read here.
 Field part_field(std::uint32_t dfmt, bool packed, std::uint32_t dword, std::uint32_t shift, std::uint32_t bits);
 // Whether the attribute's first three dwords are the element's first three floats, as a recipe reads its position.
 bool holds_position(std::uint32_t dfmt);

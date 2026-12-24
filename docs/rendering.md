@@ -790,15 +790,15 @@ device has `VK_EXT_multi_draw`. Where a vertex ends up is read out of the vertex
 shader: its translation is followed back from the position it puts out to the
 constants and the vertex that position is made of (`host/vertex_affine.h`). A
 shader that does anything but multiply the vertex by matrices - it bends a mesh
-over bones, or waves it in the wind - has its meshes drawn whole. The matrices
-are worked out of the constants the draw itself is given, so it holds for a
-plugin's camera as for the game's. A triangle wholly past one side of the screen
-covers no pixel, so the picture stays the same and the GPU is spared vertices it
-would have thrown away. A draw recorded ahead of its place notes which constant
-buffers its choice rests on, and is drawn whole after all if one of them has
-been written since. Draws with an edited shader or a plugin's look are never
-cut. The exit report says how much was left out, and why the other draws were
-drawn whole.
+over bones, or waves it in the wind, or writes to memory - has its meshes drawn
+whole. The matrices are worked out of the constants the draw itself is given, so
+it holds for a plugin's camera as for the game's. A triangle wholly past one
+side of the screen covers no pixel, so the picture stays the same and the GPU is
+spared vertices it would have thrown away. A draw recorded ahead of its place
+notes which constant buffers its choice rests on, and is drawn whole after all
+if one of them has been written since. Draws with an edited shader or a plugin's
+look are never cut. The exit report says how much was left out, and why the
+other draws were drawn whole.
 A colour target a draw writes no channel of - its write mask, the game's cut to
 what the pixel shader exports, is empty - gets no blend state either. The game
 leaves blending on for targets a shader does not export: the G-buffer's puddle
@@ -2361,7 +2361,7 @@ another thread before the capture read it.
 | `BBHOST_POST_TILES=0`, `=compare` | the sun shadow's blur drawn over the whole screen (by default over the tiles near a shadow's edge alone: **The sun shadow's blur, at the shadows' edges**, above). `compare` draws by tiles, and each pass whole as well, into images of its own, and compares the two results on the GPU: 0 differing, and 0 other draws at the second image, belong in the exit report's line, which has the share of the screen's tiles drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_POST_TILES_MUTANT=1` has the sort look at each tile alone and not around it, which `compare` must catch |
 | `BBHOST_GLOW_REGIONS=0`, `=compare` | the glow's blurs and its addition to the picture drawn over the whole screen (by default in the regions something glows in, or near, alone: **The glow, where something glows**, above). `compare` draws by regions, and each such pass whole as well, over a copy of what its target held, and compares the two on the GPU: 0 differing belongs in the exit report's line, which has the share of the screen drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_GLOW_REGIONS_MUTANT=1` takes light to reach no further than its own texel, which `compare` must catch |
 | `BBHOST_MERGE_DRAWS=0`, `=compare` | the depth of field's two pairs of draws over the whole screen drawn apart, as the game asks for them (by default each pair is made one draw: **Two draws of the depth of field in one**, above). `compare` makes each one, draws both as well, into another image, and compares the two on the GPU: 0 differing belongs in the exit report's line (with `BBHOST_TOOLING=1` as well). `copy` or `mix` makes one of the two pairs alone. `BBHOST_MERGE_DRAWS_MUTANT=1` reads the added texel one to the right, which `compare` must catch |
-| `BBHOST_MESH_RUNS=1`, `=2` | the world's meshes drawn without what of them is off the screen (**Scenery outside the view**, above). With `2` each draw is followed by what it left out, in an occlusion query of its own: 0 draws with samples on the screen belong in the exit report's line, which names the pipelines of others. `BBHOST_MESH_RUNS_MUTANT=1` takes the screen for a fifth narrower and lower than it is and `=3` for a hundredth, which `2` must catch; `=2` does not ask at a draw's place whether the constants it was cut by are still the same |
+| `BBHOST_MESH_RUNS=1`, `=2` | the world's meshes drawn without what of them is off the screen (**Scenery outside the view**, above). With `2` each draw is followed by what it left out, in an occlusion query of its own and in front of everything drawn so far: 0 draws with samples on the screen belong in the exit report's line, which names the pipelines of others. `BBHOST_MESH_RUNS_MUTANT=1` takes the screen for a fifth narrower and lower than it is and `=3` for a hundredth, which `2` must catch; `=2` does not ask at a draw's place whether the constants it was cut by are still the same |
 | `BBHOST_MULTI_DRAW=0` | the runs a cut mesh is drawn as in a draw call each, as on a device without `VK_EXT_multi_draw` |
 | `BBHOST_TEX_FORGET=compare` | with copies left unmade: at each exchange of two targets' images the tables of views are walked whole, each entry of either target looked up in the lists the exchange goes by, and each view given the other image's is resolved again at its next binding; both counts of differences belong at 0 |
 | `BBHOST_FP_CONTRACT=1` (`ps`, `cs`) | the game's pixel and compute shaders (or one of them) reach the driver without their `NoContraction` decorations, so it may fuse a multiply and the add after it (`src/host/fp_contract.h`): what the lifts' exact arithmetic costs a GPU whose only fast multiply-add is a fused one. A pixel shader that writes its depth and the stages that make positions keep theirs |

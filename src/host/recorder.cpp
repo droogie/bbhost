@@ -816,7 +816,7 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev = 
             all.cut = false;
             call = &all;
         }
-        record_draw_call(cmd, *call);
+        record_draw_call(cmd, *call, p.viewport ? &p.vp : nullptr);
         if (p.second) record_second_draw(cmd, p.second, p.second_restore, *call);
     }
     if (p.marker && p.draw && g.cmd_buffer_marker) {  // (host/gpu_markers.h: the ops after it are noted as after it)
@@ -3026,7 +3026,7 @@ void record_draw_ranges(VkCommandBuffer cmd, const DrawCall& c) {
     for (std::uint32_t k = 0; k < c.nranges; ++k) vkCmdDrawIndexed(cmd, c.ranges[k].count, c.instances, c.ranges[k].first, c.ranges[k].base, 0);
 }
 
-void record_draw_call(VkCommandBuffer cmd, const DrawCall& c) {
+void record_draw_call(VkCommandBuffer cmd, const DrawCall& c, const VkViewport* viewport) {
     if (g_render_min) return;
     if (c.query_pipeline) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c.query_pipeline);
     if (c.query_pool) vkCmdBeginQuery(cmd, c.query_pool, c.query, c.query_flags);
@@ -3039,7 +3039,7 @@ void record_draw_call(VkCommandBuffer cmd, const DrawCall& c) {
             break;
         }
         record_draw_ranges(cmd, c);
-        if (c.who) record_left_out(cmd, c);
+        if (c.who) record_left_out(cmd, c, viewport);
         break;
     case DrawCall::kDirect: vkCmdDraw(cmd, c.count, c.instances, static_cast<std::uint32_t>(c.vertex_offset), 0); break;
     case DrawCall::kRegions: record_glow_regions(cmd, c.count, c.instances); break;
