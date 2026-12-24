@@ -3370,6 +3370,9 @@ bool create_dummy_resources() {
     if (mai.memoryTypeIndex == UINT32_MAX) mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, 0);
     if (vkAllocateMemory(g.device, &mai, nullptr, &g.dummy_ssbo_mem) != VK_SUCCESS) return false;
     vkBindBufferMemory(g.device, g.dummy_ssbo, g.dummy_ssbo_mem, 0);
+    // The zeros a constant buffer that is not bound reads, and the page the page tables' unmapped entries name, which a store to unmapped
+    // memory lands in: both start as zeros (new device memory holds anything).
+    if (!create_dev_buffer(g.zeros, 1ull << gcn::kPageShift, false) || !create_dev_buffer(g.sink, 1ull << gcn::kPageShift, false)) return false;
     // Opaque black for missing T#s; zeros for an invalid T# (GCN sample of
     // type&8==0 returns 0). A=1 on that path scaled YEBIS blur to full strength.
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -3392,13 +3395,18 @@ bool create_dummy_resources() {
     VkClearColorValue zero{{0.0f, 0.0f, 0.0f, 0.0f}};
     vkCmdClearColorImage(g_cmd(), g.dummy_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &vci.subresourceRange);
     vkCmdClearColorImage(g_cmd(), g.dummy_zero_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &vci.subresourceRange);
+    vkCmdFillBuffer(g_cmd(), g.zeros.buffer, 0, VK_WHOLE_SIZE, 0);
+    vkCmdFillBuffer(g_cmd(), g.sink.buffer, 0, VK_WHOLE_SIZE, 0);
+    VkMemoryBarrier filled{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    filled.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    filled.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     for (int i = 0; i < 2; ++i) {
         b[i].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         b[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
         b[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         b[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     }
-    vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
+    vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &filled, 0,
                          nullptr, 2, b);
     vkEndCommandBuffer(g_cmd());
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -6895,8 +6903,7 @@ bool init_locked() {
     bool tables_made = false;
     {
         MemOwner own_mem("page tables");
-        tables_made = create_dev_buffer(g.l1, gcn::kL1Entries * 8, true) && create_dev_buffer(g.sink, 1ull << gcn::kPageShift, false) &&
-                      create_dev_buffer(g.sink_l2, gcn::kL2Entries * 8, true);
+        tables_made = create_dev_buffer(g.l1, gcn::kL1Entries * 8, true) && create_dev_buffer(g.sink_l2, gcn::kL2Entries * 8, true);
     }
     if (!tables_made) {
         host_log("gpu: page table buffers failed");
@@ -16632,6 +16639,7 @@ BufferMemory buffer_memory_for_report(VkBuffer b, bool offset_known, std::uint64
     const char* own = nullptr;
     if (g.l1.buffer == b) own = "the page tables' first level";
     else if (g.sink.buffer == b || g.sink_l2.buffer == b) own = "the page tables' sink page";
+    else if (g.zeros.buffer == b) own = "the zeros of a constant buffer that is not bound";
     else if (g.marker_buf.buffer == b) own = "the progress markers' buffer";
     else if (g.oob.buffer == b) own = "the out-of-bounds counters (BBHOST_OOB_COUNT)";
     else if (const char* staged = staged_ring_owner(b)) own = staged;

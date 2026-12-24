@@ -733,6 +733,7 @@ struct Gpu {
     std::uint64_t mirror_size = 0;
     DmemChunk dmem[gcn::kDmemChunks];
     DevBuffer l1, sink, sink_l2;
+    DevBuffer zeros;  // 64 KiB of zeros, never written after the start: what a constant buffer that is not bound reads (null_buffer)
     DevBuffer oob;  // BBHOST_OOB_COUNT=1: gcn::set_oob_count's counters (gcn::kOobSlots x kOobKinds dwords)
     std::map<std::uint32_t, DevBuffer> l2;          // by va >> 32
     std::map<std::uint64_t, Chunk> anon_imports;    // by va: imported flexible mappings
@@ -790,6 +791,8 @@ struct Gpu {
     std::atomic<std::uint64_t> phase_ns[kPhaseCount] = {};
 };
 extern Gpu g;
+// What a constant buffer that is not bound (a null V#) is given: zeros, or the page tables' sink where the shader stores to it.
+inline bool null_buffer(VkBuffer b) { return b == g.zeros.buffer || b == g.sink.buffer; }
 
 // Why host_gpu_draw returned without drawing (Gpu::draw_fail_why).
 enum DrawFail : int {

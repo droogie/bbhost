@@ -19958,7 +19958,7 @@ void report() {
 // draw to the stage's translation (the draw path's lean choice).
 // A uniform candidate left without its uniform form (the lean variant then gives way to the translation): why, for the
 // first ones - the first byte's place on the step, the binding's buffer (where it lies: guest memory imported, the
-// sink, or a copy - the ring, a version, the pool's arena) and its range against the stage's dwords.
+// zeros of one that is not bound, or a copy - the ring, a version, the pool's arena) and its range against the stage's dwords.
 __attribute__((noinline)) void note_uniform_misfit_binding(const gcn::TranslateResult& meta, std::uint32_t i, const VkDescriptorBufferInfo& in,
                                                            std::uint32_t bias_dw, VkDeviceSize first, VkDeviceSize bytes, VkDeviceSize end) {
     static std::atomic<int> told{0};
@@ -19967,7 +19967,7 @@ __attribute__((noinline)) void note_uniform_misfit_binding(const gcn::TranslateR
     // (The imports are the submitting thread's to look up: one of the pool's draws says so.)
     const bool ahead = list_draw();
     const bool imported = !ahead && imported_bytes_locked(in.buffer, in.offset, std::min<VkDeviceSize>(in.range == VK_WHOLE_SIZE ? bytes : in.range, bytes), &va) != nullptr;
-    const char* where = in.buffer == g.sink.buffer ? "the sink" : ahead ? "not looked up (a draw made ahead)"
+    const char* where = null_buffer(in.buffer) ? "not bound (zeros)" : ahead ? "not looked up (a draw made ahead)"
                         : imported ? "guest memory, imported, at guest" : "a copy (no guest address here)";
     char range[24] = "whole", at[24] = "";
     if (in.range != VK_WHOLE_SIZE) std::snprintf(range, sizeof(range), "%llu", static_cast<unsigned long long>(in.range));
@@ -20014,8 +20014,9 @@ void resolve_uniform_forms(const gcn::TranslateResult& meta, const gcn::StagePar
             note_uniform_misfit_binding(meta, i, in, params.cb_bias_dw[i], first, bytes, end);
             continue;
         }
-        // Read with no range check in the shader: only where the V# holds every dword the stage reads.
-        if (params.cb_stride[i] < meta.buffers[i].max_dw && !gcn::cb_uniform_range_check()) {
+        // Read with no range check in the shader: only where the V# holds every dword the stage reads. One that is not bound holds
+        // none and reads 0 everywhere, as the zeros bound for it do.
+        if (params.cb_stride[i] < meta.buffers[i].max_dw && in.buffer != g.zeros.buffer && !gcn::cb_uniform_range_check()) {
             note_uniform_short(meta, i, params.cb_stride[i]);
             continue;
         }
@@ -20364,12 +20365,12 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             }
         }
         if (g_import_audit && base) audit_range(base, bytes, loc.buffer && loc.avail >= bytes ? kUseBound : kUsePageTable);
-        if (resolved && !base && bytes <= g.sink.size) {  // a null V#'s stride does not matter: every read lands in the sink page
+        if (resolved && !base && bytes <= g.zeros.size) {  // a null V#'s stride does not matter: every read is of a zero
             // A null table (no slots bound) or a null V# (an unbound constant
             // buffer, which vertex shaders without an inlined fetch shader now
-            // bind) reads the sink page through the page table, so reading the
-            // sink buffer is the same.
-            put_place(info, g.sink.buffer, 0, bytes);
+            // bind) has no records: a read gives 0, a store is lost - in the page
+            // table's sink, where a walk would have taken it.
+            put_place(info, b.written ? g.sink.buffer : g.zeros.buffer, 0, bytes);
             params.cb_valid |= 1u << i;
             params.cb_bias_dw[i] = 0;
             outcome = kBound;
@@ -20895,7 +20896,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         }
         if (cb_census::on()) {
             const int source = info.buffer == g.dummy_ssbo                ? cb_census::kDummy
-                               : info.buffer == g.sink.buffer              ? cb_census::kSink
+                               : null_buffer(info.buffer)                  ? cb_census::kSink
                                : info.buffer == g_cb_ring && g_cb_ring     ? cb_census::kRingCopy
                                : in_heap                                   ? cb_census::kHeap
                                : version != kCopyVersionNone               ? cb_census::kVersion
