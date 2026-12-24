@@ -358,9 +358,8 @@ void hle_gx_copy_token(std::uint64_t id);
 constexpr std::uint32_t kGxYebisMagic = 0x42595242u;  // "BRYB"
 // GX's pipeline drain as a barrier token (decomp/gx/drain_token.cpp): a
 // two-dword NOP {kGxBarrierMagic} where gx_command_buffer_wait_for_eop wrote
-// its label, end-of-pipe event and wait. The command processor takes it as
-// that wait: what it writes to memory itself after it goes behind the work
-// before it, on the GPU's timeline.
+// its label, end-of-pipe event and wait. Nothing has to wait there: the
+// renderer orders its own work. The command processor counts it.
 constexpr std::uint32_t kGxBarrierMagic = 0x52424242u;  // "BBBR"
 // An occlusion query's begin or end as one token (decomp/gx/query_token.cpp):
 // {kGxQueryMagic, block | kind, block >> 32}, kind 0 a begin (the block reset,

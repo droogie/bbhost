@@ -15,8 +15,8 @@
 //   - it takes no CPU write through the guest's view (core/write_watch, as the
 //     texture cache does, checked once per recording): a write marks it dirty
 //     and the next draw that reads it copies it again;
-//   - the command processor writes nothing over it (DMA, WRITE_DATA: on the
-//     CPU, through record() in gnm_exec.cpp): the same;
+//   - the command processor writes nothing over it on the CPU (record() in
+//     gnm_exec.cpp): the same;
 //   - the GPU writes nothing over it (copy and fill dispatches, copy tokens):
 //     that write lands later in the command stream than any copy made now
 //     could, so such a page is never mirrored again.

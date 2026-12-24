@@ -114,10 +114,9 @@ GX-native draws: consecutive draws into the same targets (colour targets'
 bases, views, formats and resource generations; the depth target's when the
 draw tests or writes depth; a clear the draw asks for) with nothing between
 them that the command processor must do in order - a wait, a label, a copy,
-fill, upload or clear token, a dispatch, an occlusion query's token or dump,
-a YEBIS or Scaleform draw, a CP write, a call, the end of a submission. A GX
-pipeline drain's barrier token ends no run: it orders the command processor's
-own writes after the work before it, and no draw's resolution reads it.
+fill, upload or clear token, a dispatch, an occlusion query's token, a YEBIS
+or Scaleform draw, a call, the end of a submission. A GX pipeline drain's
+barrier token ends no run: the command processor does nothing at one.
 
 In the world (eleven 1,000-flip windows from the world's first full one):
 

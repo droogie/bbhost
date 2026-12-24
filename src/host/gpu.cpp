@@ -2987,7 +2987,7 @@ const Chunk* import_anon(std::uint64_t va, std::uint64_t len) {
     bci.pNext = &ext;
     bci.size = len;
     // Transfer-destination usage too, as a direct-memory import's (kImportUsage): locate() hands this buffer out for any
-    // range in the mapping, so a fill or a copy whose destination lies there (a label, a WRITE_DATA, a DMA, a GDS
+    // range in the mapping, so a fill or a copy whose destination lies there (a label, a window of constants, a GDS
     // counter's start) is recorded into it - legal only with the usage.
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
@@ -12317,8 +12317,8 @@ const bool g_store_log = std::getenv("BBHOST_STORE_LOG") != nullptr;
 std::atomic<std::uint64_t> g_store_logs{0};
 // GDS counters (GpuDispatch::gds): dispatches that counted in at least one
 // bound word, ones whose program counts in GDS with none bound, and the
-// starts written or copied into a word first.
-std::atomic<std::uint64_t> g_gds_dispatches{0}, g_gds_unbound{0}, g_gds_sets{0}, g_gds_copies{0}, g_gds_start_failed{0};
+// starts written into a word first.
+std::atomic<std::uint64_t> g_gds_dispatches{0}, g_gds_unbound{0}, g_gds_sets{0}, g_gds_start_failed{0};
 // BBHOST_GDS_TRACE=1: the first 64 dispatches that count in GDS, with their words.
 const bool g_gds_trace = [] {
     const char* e = std::getenv("BBHOST_GDS_TRACE");
@@ -12611,7 +12611,6 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
             const ImportSite site("a GDS counter word");
             for (const GpuDispatch::GdsCounter& c : d.gds) {
                 if (c.word && !twin_candidate_holds(c.word, 4)) import_windows(c.word, 4);
-                if (c.start == GpuDispatch::kGdsCopy && c.from && !twin_candidate_holds(c.from, 4)) import_windows(c.from, 4);
             }
         }
     }
@@ -12637,7 +12636,7 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
     }
     // The counters' starts go first, on the GPU's timeline: a set count (an
     // initial count of 0 for the buffer the dispatch appends to) written into
-    // the word, a count from another word copied in.
+    // the word.
     bool gds_bound = false;
     if (pl.meta.gds_counters) {
         for (const GpuDispatch::GdsCounter& c : d.gds) {
@@ -12645,10 +12644,10 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
             gds_bound = true;
             if (c.start == GpuDispatch::kGdsKeep) continue;
             if (counter_start_locked(c)) {
-                (c.start == GpuDispatch::kGdsSet ? g_gds_sets : g_gds_copies).fetch_add(1, std::memory_order_relaxed);
+                g_gds_sets.fetch_add(1, std::memory_order_relaxed);
             } else if (g_gds_start_failed.fetch_add(1, std::memory_order_relaxed) < 4) {
-                host_log("gpu: dispatch %s: the start of the GDS counter at 0x%llx (%s) could not be recorded: it counts on from what it holds",
-                         pl.name.c_str(), static_cast<unsigned long long>(c.word), c.start == GpuDispatch::kGdsSet ? "a set count" : "a copy");
+                host_log("gpu: dispatch %s: the count set for the GDS counter at 0x%llx could not be recorded: it counts on from what it holds",
+                         pl.name.c_str(), static_cast<unsigned long long>(c.word));
             }
         }
         if (gds_bound) {
@@ -12698,13 +12697,9 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
                 std::uint32_t now = 0;
                 if (hle_kernel_va_mapped(c.word, 4)) std::memcpy(&now, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(c.word)), 4);
                 std::snprintf(t, sizeof(t), " [GDS 0x%x] 0x%llx (holds %u on the CPU) %s", (d.gds_base + k) * 4, static_cast<unsigned long long>(c.word), now,
-                              c.start == GpuDispatch::kGdsKeep ? "kept" : c.start == GpuDispatch::kGdsSet ? "set to" : "copied from");
+                              c.start == GpuDispatch::kGdsKeep ? "kept" : "set to");
                 words += t;
                 if (c.start == GpuDispatch::kGdsSet) words += " " + std::to_string(c.value);
-                if (c.start == GpuDispatch::kGdsCopy) {
-                    std::snprintf(t, sizeof(t), " 0x%llx", static_cast<unsigned long long>(c.from));
-                    words += t;
-                }
             }
             host_log("gpu: GDS dispatch %s %ux%ux%u%s%s at flip %llu:%s", pl.name.c_str(), d.dim[0], d.dim[1], d.dim[2], d.indirect_va ? " indirect at " : "",
                      d.indirect_va ? std::to_string(d.indirect_va).c_str() : "", static_cast<unsigned long long>(hle_video_flip_count()),
@@ -13401,8 +13396,8 @@ void host_gpu_submit() {
 
 namespace {
 
-// Guest-memory transfers recorded in command order: the CP's label writes
-// and DMA land after the shader work queued before them, as on hardware.
+// Guest-memory transfers recorded in command order: they land after the
+// shader work queued before them, as on hardware.
 // Returns false when the range is not imported (caller writes it itself).
 bool locate_range(std::uint64_t va, std::size_t bytes, Located& loc) {
     if (bytes == 0 || (va & 3) || (bytes & 3)) return false;
@@ -13413,7 +13408,7 @@ bool locate_range(std::uint64_t va, std::size_t bytes, Located& loc) {
     return loc.buffer != VK_NULL_HANDLE && loc.avail >= bytes;
 }
 
-// A guest-memory transfer (a label write, a CP DMA) has to leave the render
+// A guest-memory transfer (a label write, a copy) has to leave the render
 // pass and fence itself against the shader work it follows. Doing that per
 // write cost three full pipeline barriers and a render-pass restart each, and
 // the world load does about five hundred of them a frame. Consecutive
@@ -14646,7 +14641,7 @@ void fills_retired_locked(Gpu::Slot& sl) {
     sl.fill_checks.clear();
 }
 
-// Replays the fence writes held back by host_gpu_mem_write at the end of the
+// Replays the fence writes held back by host_gpu_mem_write_serial at the end of the
 // command buffer, in the order the command processor made them.
 //
 // They are **fills**, not vkCmdUpdateBuffer. Replayed as updates, a label
@@ -15166,8 +15161,6 @@ void host_gpu_set_write_tag(std::uint64_t epoch, const std::uint32_t* op) {
     t_write_op = op;
 }
 
-bool host_gpu_mem_write(std::uint64_t va, const void* data, std::size_t bytes) { return host_gpu_mem_write_serial(va, data, bytes, nullptr); }
-
 bool host_gpu_mem_write_serial(std::uint64_t va, const void* data, std::size_t bytes, std::uint64_t* serial) {
     std::lock_guard<GpuMutex> lock(g.mu);
     const ImportSite site("a label or CP write");
@@ -15256,16 +15249,6 @@ bool host_gpu_mem_write_ordered(std::uint64_t va, const void* data, std::size_t 
     return true;
 }
 
-void host_gpu_read_guest(std::uint64_t va, std::size_t bytes, void* out) {
-    std::lock_guard<GpuMutex> lock(g.mu);
-    read_guest_locked(va, bytes, out);
-}
-
-bool host_gpu_writes_pending(std::uint64_t va, std::size_t bytes) {
-    std::lock_guard<GpuMutex> lock(g.mu);
-    return gpu_writes_pending_locked(va, bytes);
-}
-
 std::uint64_t host_gpu_writes_need(std::uint64_t va, std::size_t bytes) {
     // Most memory has had no GPU write near it lately: told without the renderer's lock (a release on a game thread
     // would otherwise wait behind the command processor's recording).
@@ -15273,11 +15256,6 @@ std::uint64_t host_gpu_writes_need(std::uint64_t va, std::size_t bytes) {
     if (!coarse || coarse <= host_gpu_submissions_completed()) return 0;
     std::lock_guard<GpuMutex> lock(g.mu);
     return g.ok ? gpu_writes_need_locked(va, bytes) : 0;
-}
-
-bool host_gpu_clear_target(std::uint64_t va, std::uint32_t value, std::size_t bytes) {
-    std::lock_guard<GpuMutex> lock(g.mu);
-    return g.ok && render_clear_by_fill_locked(va, bytes, value);
 }
 
 std::atomic<std::uint64_t> g_token_fills{0}, g_token_fills_unplaced{0};
@@ -15358,62 +15336,17 @@ bool host_gpu_yebis_texture_update(std::uint64_t memory, std::uint64_t gen, std:
     return textures_yebis_update(std::move(u));  // its own lock
 }
 
-bool host_gpu_mem_fill(std::uint64_t va, std::uint32_t value, std::size_t bytes) {
-    std::lock_guard<GpuMutex> lock(g.mu);
-    const ImportSite site("a CP fill");
-    if (!g.ok) return false;
-    Located loc;
-    if (!locate_range(va, bytes, loc)) return false;
-    note_gpu_write_over_marker("fill", va, value, bytes);
-    transfer_begin_locked();
-    transfer_order_locked(VK_NULL_HANDLE, 0, loc.buffer, loc.offset, bytes, true);
-    rec().fill_buffer(loc.buffer, loc.offset, bytes, value);
-    transfer_end_locked();
-    return true;
-}
-
-bool host_gpu_mem_copy(std::uint64_t dst, std::uint64_t src, std::size_t bytes) {
-    std::lock_guard<GpuMutex> lock(g.mu);
-    if (!g.ok) return false;
-    if (dst < src + bytes && src < dst + bytes) return false;  // overlapping: memmove on the host
-    Located d, sr;
-    {
-        const ImportSite site("a CP copy's destination");
-        if (!locate_range(dst, bytes, d)) return false;
-    }
-    {
-        const ImportSite site("a CP copy's source");
-        if (!locate_range(src, bytes, sr)) return false;
-    }
-    note_gpu_write_over_marker("copy", dst, src, bytes);
-    transfer_begin_locked();
-    transfer_order_locked(sr.buffer, sr.offset, d.buffer, d.offset, bytes, true);
-    VkBufferCopy region{sr.offset, d.offset, bytes};
-    rec().copy_buffer(sr.buffer, d.buffer, 1, &region);
-    transfer_end_locked();
-    return true;
-}
-
 namespace {
 
-// A GDS counter's start before the dispatch that counts in it
-// (GpuDispatch::gds): a set count filled into the word, or another word's
-// copied in, in the open transfer batch.
+// A count set for a GDS counter (GpuDispatch::gds) before the dispatch that
+// counts in it: filled into its word, in the open transfer batch.
 bool counter_start_locked(const GpuDispatch::GdsCounter& c) {
     const ImportSite site("a GDS counter's start");
     Located dst;
     if (!locate_range(c.word, 4, dst)) return false;
-    Located src;
-    if (c.start == GpuDispatch::kGdsCopy && !locate_range(c.from, 4, src)) return false;
     transfer_begin_locked();
-    if (c.start == GpuDispatch::kGdsSet) {
-        transfer_order_locked(VK_NULL_HANDLE, 0, dst.buffer, dst.offset, 4, true);
-        rec().fill_buffer(dst.buffer, dst.offset, 4, c.value);
-    } else {
-        transfer_order_locked(src.buffer, src.offset, dst.buffer, dst.offset, 4, true);
-        VkBufferCopy region{src.offset, dst.offset, 4};
-        rec().copy_buffer(src.buffer, dst.buffer, 1, &region);
-    }
+    transfer_order_locked(VK_NULL_HANDLE, 0, dst.buffer, dst.offset, 4, true);
+    rec().fill_buffer(dst.buffer, dst.offset, 4, c.value);
     transfer_end_locked();
     if (!twin_holds_live_locked(c.word, 4)) shadow_written_locked(c.word, 4, true);  // (a twin's write leaves guest memory)
     return true;
@@ -15421,7 +15354,7 @@ bool counter_start_locked(const GpuDispatch::GdsCounter& c) {
 
 }  // namespace
 
-std::atomic<std::uint64_t> g_counter_copies{0}, g_counter_fills{0};
+std::atomic<std::uint64_t> g_counter_copies{0};
 
 bool host_gpu_counter_copy(std::uint64_t dst, std::uint64_t src, std::size_t bytes) {
     std::lock_guard<GpuMutex> lock(g.mu);
@@ -15448,25 +15381,6 @@ bool host_gpu_counter_copy(std::uint64_t dst, std::uint64_t src, std::size_t byt
     transfer_end_locked();
     if (!twin_holds_live_locked(dst, bytes)) shadow_written_locked(dst, bytes, true);  // (a twin's write leaves guest memory)
     g_counter_copies.fetch_add(1, std::memory_order_relaxed);
-    return true;
-}
-
-bool host_gpu_counter_fill(std::uint64_t dst, std::uint32_t value, std::size_t bytes) {
-    std::lock_guard<GpuMutex> lock(g.mu);
-    const ImportSite site("a counter fill");
-    if (!g.ok || !bytes) return false;
-    twin_note_copy_target_locked(dst, bytes);  // a GX buffer the GPU writes (BBHOST_GX_TWINS=2)
-    twin_want_count_target_locked(dst, bytes);
-    if (!twin_candidate_holds(dst, bytes)) import_windows(dst, bytes);
-    Located d;
-    if (!locate_range(dst, bytes, d)) return false;
-    note_gpu_write_over_marker("counter fill", dst, value, bytes);
-    transfer_begin_locked();
-    transfer_order_locked(VK_NULL_HANDLE, 0, d.buffer, d.offset, bytes, true);
-    rec().fill_buffer(d.buffer, d.offset, bytes, value);
-    transfer_end_locked();
-    if (!twin_holds_live_locked(dst, bytes)) shadow_written_locked(dst, bytes, true);  // (a twin's write leaves guest memory)
-    g_counter_fills.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -16873,7 +16787,7 @@ bool timeline_poll(std::uint64_t need, std::uint64_t timeout_ns, const slow_call
 // The waits for the timeline at the sites host_gpu_wait_completed_at names, by site: the waits, those whose value
 // bb-submit had not handed to the driver yet when the wait began, those that ran out, and their time (all, the
 // longest).
-const char* const kTimelineSiteName[kTimelineSites] = {"stage 0's catch-up step", "a CP write behind a label", "the vblank's frame"};
+const char* const kTimelineSiteName[kTimelineSites] = {"stage 0's catch-up step", "the vblank's frame"};
 struct TimelineSiteWaits {
     std::atomic<std::uint64_t> n{0}, unsubmitted{0}, timeouts{0}, us{0}, longest_us{0};
 };
@@ -17422,12 +17336,11 @@ void host_gpu_report() {
                  static_cast<unsigned long long>(g_cs_records_failed.load()));
     }
     if (host_gpu_gds_counters()) {
-        host_log("gpu: GDS counters: %llu dispatches counted in bound words, %llu counted in GDS with none bound; %llu counts set and %llu copied "
-                 "in first (%llu could not be); %llu counter copies and %llu fills from the command processor",
+        host_log("gpu: GDS counters: %llu dispatches counted in bound words, %llu counted in GDS with none bound; %llu counts set first "
+                 "(%llu could not be); %llu counter copies",
                  static_cast<unsigned long long>(g_gds_dispatches.load()), static_cast<unsigned long long>(g_gds_unbound.load()),
-                 static_cast<unsigned long long>(g_gds_sets.load()), static_cast<unsigned long long>(g_gds_copies.load()),
-                 static_cast<unsigned long long>(g_gds_start_failed.load()), static_cast<unsigned long long>(g_counter_copies.load()),
-                 static_cast<unsigned long long>(g_counter_fills.load()));
+                 static_cast<unsigned long long>(g_gds_sets.load()), static_cast<unsigned long long>(g_gds_start_failed.load()),
+                 static_cast<unsigned long long>(g_counter_copies.load()));
     }
     if (g.cmd_buffer_marker && g.marker_buf.map) {
         // The words once the GPU has run all it was given (a lost device answers at once): with nothing in flight

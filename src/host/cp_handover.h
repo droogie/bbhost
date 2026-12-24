@@ -6,11 +6,11 @@
 // range with no list and more than NOPs in it, a list that filled up, a packet past the range's end, memory not
 // mapped. An indirect buffer's callee is taken the same way where the call is met, and a constant-engine buffer beside
 // a range is dropped when all it does stays in constant RAM (host_lists::ce_inert). What has no program - a range, a
-// callee, a constant-engine buffer that does more, a packet whose work needs the register file or the constant engine
-// (a draw or dispatch packet, a constant-RAM dump) - is counted by kind and why (NotRun), the first of each kind is
-// logged with its first dwords, and none of it runs: a range with none gets no entry in its job (Handed), so the
-// command processor has nothing to run for it. The exit report's `cp programs` line counts them; at the 12 places, on
-// every device, there are none.
+// callee, a constant-engine buffer that does more, a packet of a kind the command processor does not run (a draw or
+// dispatch packet, one that writes or moves memory, a constant-RAM dump) - is counted by kind and why (NotRun), the
+// first of each kind is logged with its first dwords, and none of it runs: a range with none gets no entry in its job
+// (Handed), so the command processor has nothing to run for it. The exit report's `cp programs` line counts them; at
+// the 12 places, on every device, there are none.
 //
 // Header-only: hle/gnm_exec.cpp builds a job's ranges with it on the submitting thread, and tests/cp_handover_test.cpp
 // checks it without the game.

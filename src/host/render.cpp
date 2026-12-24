@@ -16274,57 +16274,6 @@ RtImage* find_rt_for_fill(std::uint64_t va, std::size_t bytes) {
     return r;
 }
 
-// DMA fill: only when the bytes cover the image.
-bool clear_target_locked(std::uint64_t va, std::size_t bytes, const float rgba[4]) {
-    auto it = g_rts.find(va);
-    if (it == g_rts.end()) return false;
-    if (bytes < rt_size_bytes(it->second)) return false;
-    if (copy_elide_live()) copy_elide_touch_locked(va, copy_elide::kOverwrite);  // cleared whole (BBHOST_COPY_ELIDE)
-    rt_written(it->second);
-    clear_image_locked(it->second, rgba);
-    note_fill_last(it->second, va, bytes, rgba);
-    return true;
-}
-
-// The game clears targets with CP DMA fills of their memory; the image is
-// the target's real storage here, so clear that instead.
-bool render_clear_by_fill_locked(std::uint64_t va, std::size_t bytes, std::uint32_t value) {
-    auto it = g_rts.find(va);
-    if (it == g_rts.end()) return false;
-    RtImage& r = it->second;
-    float rgba[4] = {};
-    // A Native+ chain target's memory is the game's 8-bit format (RtImage::guest).
-    const VkFormat gf = rt_guest_format(r);
-    const bool bgra = gf == VK_FORMAT_B8G8R8A8_UNORM || gf == VK_FORMAT_B8G8R8A8_SRGB;
-    if (r.depth) {
-        float f;
-        std::memcpy(&f, &value, 4);
-        rgba[0] = r.format == VK_FORMAT_D32_SFLOAT || r.format == VK_FORMAT_D32_SFLOAT_S8_UINT ? f : static_cast<float>(value & 0xffffff) / 16777215.0f;
-    } else if (value != 0 && rt_guest_bytes_per_pixel(r) == 4 &&
-               (gf == VK_FORMAT_R8G8B8A8_UNORM || gf == VK_FORMAT_R8G8B8A8_SRGB || bgra)) {
-        // Unpacked as the memory layout the shader would see (RGBA order).
-        rgba[0] = (value & 0xff) / 255.0f;
-        rgba[1] = ((value >> 8) & 0xff) / 255.0f;
-        rgba[2] = ((value >> 16) & 0xff) / 255.0f;
-        rgba[3] = ((value >> 24) & 0xff) / 255.0f;
-        if (bgra) std::swap(rgba[0], rgba[2]);  // clear_target_locked swaps back for BGRA images
-    } else if (value != 0 && r.format == VK_FORMAT_R32_SFLOAT) {
-        std::memcpy(&rgba[0], &value, 4);
-    } else if (value != 0) {
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 6) {
-            host_log("render: clear of target 0x%llx (format %d) with 0x%08x approximated as zero", static_cast<unsigned long long>(va),
-                     r.format, value);
-        }
-    }
-    return clear_target_locked(va, bytes, rgba);
-}
-
-bool render_clear_target_locked(std::uint64_t va, std::size_t bytes, const float rgba[4]) {
-    return clear_target_locked(va, bytes, rgba);
-}
-
-
 // BBHOST_GX_CLEAR_VIEWS=1: what the fill path did with a clear being checked
 // against its clear token (defined with host_gpu_clear_view).
 void ccheck_note(const RtImage* r, bool cleared, std::uint32_t first, std::uint32_t count, const float* rgba, float depth, std::uint32_t stencil);
@@ -24978,17 +24927,6 @@ bool tess_prepare_locked(const GpuDraw& d, TessDraw& t) {
             plan_gx ? (static_cast<std::uint64_t>(plan_gx->vs_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(plan_gx->vs_pgm[0]) << 8) : 0;
         CachedProgram* ds = program_at(ds_va);
         if (ds) {
-            static const bool zpass_trace = [] {
-                const char* e = std::getenv("BBHOST_ZPASS_TRACE");
-                return e && e[0] == '1';
-            }();
-            if (zpass_trace) {
-                static std::atomic<int> dlogs{0};
-                if (dlogs.fetch_add(1) < 60) {
-                    host_log("zpass: patches from %s at draw %llu (%u patches)", ds->name.c_str(),
-                             static_cast<unsigned long long>(hle_gnm_draw_count()), t.count);
-                }
-            }
             static std::set<std::string> seen;
             if (seen.size() < 64 && seen.insert(ds->name).second) {
                 host_log("render: tessellated patches from domain shader %s at 0x%llx, %u cells a side", ds->name.c_str(),
@@ -34343,8 +34281,8 @@ struct SpliceCensus {
     std::atomic<std::uint64_t> split[list_resolve::kSplits + 1] = {};
 };
 SpliceCensus g_splice_census;
-const char* const kSplitName[list_resolve::kSplits + 1] = {"targets", "wait",  "label",      "copy",     "dispatch",  "query",      "other draw",
-                                                           "cp write", "predication", "constant engine", "call", "packet draw", "submission", "none"};
+const char* const kSplitName[list_resolve::kSplits + 1] = {"targets", "wait", "label", "copy", "dispatch", "query", "other draw", "call",
+                                                           "submission", "none"};
 // A count only the command processor adds to.
 void arr_bump(std::atomic<std::uint64_t>& a) { a.store(a.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
 void commit_times_flush(CommitTimes& t) {

@@ -53,8 +53,8 @@
 //   PERFECT_ZPASS_COUNTS); without it a nonzero result counts as plainly
 //   visible (NVIDIA's unprecise results are 0/1, and one sample read as
 //   "culled" was the best explanation of a black world on KyoPS4x, #219).
-// - SET_PREDICATION (PM4 0x20): the game sets no predicate; one that comes is
-//   logged once and its draws are drawn.
+// - No predication: the game sets no predicate (one it set would be counted
+//   as a packet not run, gnm_exec.cpp, and its draws drawn).
 //
 // - Counted by fragments, where the driver leaves occlusion queries undone.
 //   AMD's own driver completes none while the desktop is composited - the
@@ -210,7 +210,6 @@ struct Counts {
     std::uint32_t gpu[kGpuCounters] = {};
 };
 Counts g_counts;
-std::atomic<std::uint64_t> g_pred_sets{0};  // SET_PREDICATIONs that came (the game sets none): drawn
 
 // The host's landings of the counts (label_landing.h), on its thread or a
 // waiting one's.
@@ -551,11 +550,10 @@ std::string occlusion_report(bool totals) {
     int n = std::snprintf(buf, sizeof(buf),
                   "occlusion%s: %llu dumps (%llu fake: not imported; %llu lost), %llu queries (%llu counted by fragments), %llu unmeasured draws (%llu intervals read visible), %llu resolves; "
                   "on the GPU %llu dumps written, %llu of them read visible for a query not available (%llu queries), pairs %llu "
-                  "visible / %llu occluded (%.1f%% occluded); SET_PREDICATIONs %llu (drawn: the game sets none)",
+                  "visible / %llu occluded (%.1f%% occluded)",
                   totals ? " totals" : "", d(&Counts::dumps), d(&Counts::fake), d(&Counts::lost), d(&Counts::queries), d(&Counts::by_fragments),
                   d(&Counts::unmeasured), d(&Counts::unmeasured_intervals), d(&Counts::resolves), dg(kGpuWritten), dg(kGpuNotReady),
-                  dg(kGpuUnavailable), visible, occluded, visible + occluded ? 100.0 * static_cast<double>(occluded) / static_cast<double>(visible + occluded) : 0.0,
-                  static_cast<unsigned long long>(g_pred_sets.load(std::memory_order_relaxed)));
+                  dg(kGpuUnavailable), visible, occluded, visible + occluded ? 100.0 * static_cast<double>(occluded) / static_cast<double>(visible + occluded) : 0.0);
     if (totals && n > 0 && n < static_cast<int>(sizeof(buf)) && g_landed != kGpuWrites) {
         const auto v = [](const std::atomic<std::uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
         if (g_landed == kHostWrites) {
@@ -644,15 +642,6 @@ bool dump_at(std::uint64_t va, bool begins_block) {
 bool host_gpu_zpass_dump(std::uint64_t va) { return dump_at(va, false); }
 
 bool host_gpu_zpass_begin(std::uint64_t block) { return g_landed == kHostWrites && dump_at(block, true); }
-
-// The game sets no predicate (SET_PREDICATION, PM4 0x20); one that comes is counted and logged once, and its draws are
-// drawn - a wrong "occluded" would make geometry vanish.
-void host_gpu_set_predication(std::uint64_t block, unsigned op, bool draw_if_visible, bool cont) {
-    if (g_pred_sets.fetch_add(1, std::memory_order_relaxed) == 0) {
-        host_log("occlusion: SET_PREDICATION block 0x%llx operation %u (draw if visible %d, continue %d): not carried, its draws are drawn",
-                 static_cast<unsigned long long>(block), op, draw_if_visible ? 1 : 0, cont ? 1 : 0);
-    }
-}
 
 std::string host_gpu_occlusion_report() {
     if (!g_on) return {};

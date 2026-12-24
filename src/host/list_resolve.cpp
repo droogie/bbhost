@@ -223,8 +223,7 @@ constexpr int kShapes = 4;
 // Flips from a draw's GX call to the command processor reaching it: 0, 1, 2, 3 and more.
 constexpr int kLags = 4;
 
-const char* const kSplitName[kSplits] = {"targets",  "wait",        "label",       "copy",  "dispatch",    "query",
-                                         "YEBIS/Scaleform", "CP write", "predication", "constant engine", "call", "draw packet",
+const char* const kSplitName[kSplits] = {"targets", "wait", "label", "copy", "dispatch", "query", "YEBIS/Scaleform", "call",
                                          "submission end"};
 
 struct Counts {

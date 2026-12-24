@@ -39,8 +39,7 @@ using namespace detail;
 // list_split_of's kinds (list_resolve::Split), as the lines name them.
 constexpr int kKinds = list_resolve::kSplits;
 const char* const kKindName[kKinds] = {"targets", "waits",  "labels", "copies/fills/uploads/clears", "dispatches", "queries",
-                                       "YEBIS/Scaleform draws", "CP writes", "predication", "constant engine", "calls",
-                                       "draw packets", "submission ends"};
+                                       "YEBIS/Scaleform draws", "calls", "submission ends"};
 // render.cpp RunStop, in its order.
 constexpr int kEffects = 15;
 const char* const kEffectName[kEffects] = {"params", "targets", "tables", "program", "pipeline", "images", "buffers", "refresh",

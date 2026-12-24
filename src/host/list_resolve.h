@@ -8,10 +8,9 @@
 // GX-native draws: how many draws a run holds, what ends each run, how many
 // draws a GX command list (a GX context's stretch of draws) holds, and how
 // many flips lie between a draw's GX call and the command processor reaching
-// it. GX's pipeline drains (barrier tokens) are counted but end no run: they
-// order the command processor's own writes after the work before them, and
-// no draw's resolution reads them. Off by default (0): nothing is counted and
-// nothing changes.
+// it. GX's pipeline drains (barrier tokens) are counted but end no run: the
+// command processor does nothing at one. Off by default (0): nothing is
+// counted and nothing changes.
 #pragma once
 
 #include <atomic>
@@ -196,14 +195,10 @@ enum Split : int {
     kSplitWait,            // WAIT_REG_MEM
     kSplitLabel,           // EVENT_WRITE_EOP / EOS, RELEASE_MEM
     kSplitCopy,            // a GX copy, fill, upload, image copy, clear or CopyStructureCount token
-    kSplitDispatch,        // a dispatch token or packet
-    kSplitQuery,           // an occlusion query's token, a pixel-pipe dump
+    kSplitDispatch,        // a dispatch token
+    kSplitQuery,           // an occlusion query's token
     kSplitOtherDraw,       // a YEBIS or Scaleform draw token
-    kSplitCpWrite,         // WRITE_DATA, DMA_DATA
-    kSplitPredication,     // SET_PREDICATION
-    kSplitConstantEngine,  // the constant engine's RAM and counters
-    kSplitCall,            // INDIRECT_BUFFER(_CONST)
-    kSplitPacketDraw,      // a draw packet the hooks did not take
+    kSplitCall,            // INDIRECT_BUFFER, or a list's spans
     kSplitSubmission,      // the end of a submission's walk
     kSplits
 };

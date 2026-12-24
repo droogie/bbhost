@@ -396,7 +396,7 @@ struct Gpu {
     bool mirror_clamp = false;                // samplerMirrorClampToEdge, enabled
     bool in_transfer = false;                 // a coalesced run of guest-memory transfers is open
     // Fence writes held back to the end of the command buffer (see
-    // host_gpu_mem_write): recording them inline broke the render pass and
+    // host_gpu_mem_write_serial): recording them inline broke the render pass and
     // drained the pipeline hundreds of times a frame.
     struct SmallWrite {
         std::uint64_t va;
@@ -942,8 +942,8 @@ bool init_locked();
 // Closes an open run of guest-memory transfers (see transfer_begin_locked).
 // Must run before any work that reads what those transfers wrote.
 void transfer_flush_locked();
-// Records the fence writes host_gpu_mem_write held back, at the end of the
-// command buffer they belong to.
+// Records the fence writes host_gpu_mem_write_serial held back, at the end of
+// the command buffer they belong to.
 void flush_deferred_writes_locked();
 void flush_locked();       // submits and waits for every submission in flight
 void submit_locked();      // submits the current command buffer; waits only for the slot it moves to
@@ -2768,8 +2768,8 @@ std::string glitch_report();
 
 // ---- occlusion queries (occlusion.cpp) ----
 // The depth blocks' sample counters behind ZPASS_DONE dumps, from Vulkan
-// occlusion queries, written into guest memory on the GPU's timeline; a
-// SET_PREDICATION is counted and its draws drawn (the game sets none).
+// occlusion queries, written into guest memory behind the submission that
+// drew what they count.
 // BBHOST_OCCLUSION=0: the old fake (every query reads visible).
 bool occlusion_on();
 void occlusion_device_features(VkPhysicalDeviceFeatures& enable, std::vector<const char*>& exts, void** chain);  // before vkCreateDevice
@@ -3539,10 +3539,6 @@ bool render_blit_display_locked(VkCommandBuffer cmd, std::uint64_t display_va, V
 bool fsr_upscale_locked(VkCommandBuffer cmd, VkImage src, VkFormat src_format, std::uint32_t src_w, std::uint32_t src_h,
                         std::uint32_t src_x, std::uint32_t src_y, std::uint32_t sw, std::uint32_t sh, VkImage dst, VkRect2D area,
                         VkImageView dst_view = VK_NULL_HANDLE, unsigned use = 0);
-// A CP DMA fill that covers a render target: clear the image instead.
-bool render_clear_by_fill_locked(std::uint64_t va, std::size_t bytes, std::uint32_t value);
-// A render target whose memory a shader fills with one value: clear the image.
-bool render_clear_target_locked(std::uint64_t va, std::size_t bytes, const float rgba[4]);
 // A fill of a depth target's HTILE buffer: the clear happens at the next draw,
 // to the depth the fill word encodes and the stencil clear value the register
 // file held at the fill (`depth_clear` is DB_DEPTH_CLEAR then, for the check).

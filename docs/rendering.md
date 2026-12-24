@@ -54,8 +54,12 @@ Map and its queries' results, YEBIS's flush counter and Scaleform's fences are
 written with, which it records on the GPU's timeline - and a few waits outside
 GX (YEBIS's own drains, the flip's). No constant engine runs: the game's
 constant-engine buffers only write constant RAM that no dump reads, and are
-dropped. GX's pipeline drains are barrier tokens: the CP's own
-writes after one go behind the work before it, with no label and no wait.
+dropped. GX's pipeline drains are barrier tokens with no label and no wait,
+and nothing is done at one: the renderer orders the GPU's work itself, what a
+token writes to memory with it. A packet of any other kind - a draw or a
+dispatch, data written inline, moved or filled by the command processor,
+predication - is counted as not run and logged; a run through every map (375
+million draws) had none.
 Occlusion queries are tokens from GX's Begin and End, measured by the
 renderer's own queries. The packets nothing on the host reads - the cache
 flushes, the context registers, the shader prefetches, the compute stage's
@@ -189,25 +193,24 @@ after that store sets such a state back to the hand-out's, and the exit
 report's `gx pool held` line counts them: whether the game ever makes such a
 request (`BBHOST_GX_POOL_HELD=0` leaves the state as the game writes it).
 
-**Timeline waits by site.** Three of the host's waits for a submission - stage
+**Timeline waits by site.** Two of the host's waits for a submission - stage
 0's catch-up step (the block reclaim's and the discard rename's, a submission
-at a time), a command processor write that waits for a label, and a flip's for
-its frame - may begin before the thread that submits has handed that
-submission to the driver. NVIDIA's Windows driver was seen to hold its lock
-through a wait for a value still to be submitted, and the submit for that very
-value waits behind it until the wait runs out. So where label waits poll (on
-Windows), every wait for the timeline waits on the host's side until the
-submission is with the driver, and in the driver for the GPU alone: also while
-`bb-submit` keeps a picture's copy back for its image, with all that lies
-behind it. The exit report counts each site's waits (`gpu: timeline waits by
-site`): how many, how many began before their value was with the driver, ran
-out, their time and the longest; and how many of all waits went to the driver
-before their submission had. On an RTX 4070 under Linux (five places, 4.8 min)
-stage 0's step waited 6,356 times, 496 of them for a value not yet with the
-driver, 4.8 s in all, 28 ms at most; on an RTX 3070 Ti Laptop GPU under
-Windows, in three long runs, 54,350, 51,195 and 52,313 times, 15, 8 and 16 of
-them for a value not yet with the driver, none running out, the longest 17.8,
-21.8 and 18.8 ms. No command processor write waited in either.
+at a time) and a flip's for its frame - may begin before the thread that
+submits has handed that submission to the driver. NVIDIA's Windows driver was
+seen to hold its lock through a wait for a value still to be submitted, and
+the submit for that very value waits behind it until the wait runs out. So
+where label waits poll (on Windows), every wait for the timeline waits on the
+host's side until the submission is with the driver, and in the driver for the
+GPU alone: also while `bb-submit` keeps a picture's copy back for its image,
+with all that lies behind it. The exit report counts each site's waits (`gpu:
+timeline waits by site`): how many, how many began before their value was with
+the driver, ran out, their time and the longest; and how many of all waits
+went to the driver before their submission had. On an RTX 4070 under Linux
+(five places, 4.8 min) stage 0's step waited 6,356 times, 496 of them for a
+value not yet with the driver, 4.8 s in all, 28 ms at most; on an RTX 3070 Ti
+Laptop GPU under Windows, in three long runs, 54,350, 51,195 and 52,313 times,
+15, 8 and 16 of them for a value not yet with the driver, none running out,
+the longest 17.8, 21.8 and 18.8 ms.
 
 **Recording.** The command processor leaves the Vulkan calls to a thread of
 its own, `bb-record`. Each draw goes into a packet, and most of its other
